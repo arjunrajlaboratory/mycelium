@@ -13,10 +13,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is trusted (the user, their agent, and same-user state under `.mycelium/`
   and `.living/`), the three things Mycelium protects (no lost user work, no
   secrets in committed files, hooks that never hang or block a tool call),
-  what is out of scope, and a severity rule. The maintainer runbook, the
-  cross-host review checklist, and the `develop` and `codex-review` skills
-  point to it. A review finding outside the model is declined with a
-  one-line reason. Documentation only; no hook or script behaviour changes.
+  what is out of scope, and a severity rule. It also lists existing
+  behaviour that is stricter than the model and known gaps against it. The
+  maintainer runbook, the cross-host review checklist, and the `develop`
+  skill point to it. A review finding the model puts out of scope is
+  declined with a one-line reason. The `codex-review` skill now reads a
+  repository's stated threat model or review scope, if it has one, and
+  declines comments about cases that document puts out of scope. No hook or
+  script behaviour changes.
 
 ### Fixed
 

@@ -131,11 +131,13 @@ These recipes are for development checks. The release lifecycle audit
   only when a realistic input (one an agent or scientist would plausibly
   produce in normal use) leads to a protected harm: lost user data or notes,
   a secret in a committed file, or a hook that hangs, crashes the turn, or
-  blocks a tool call. Imprecise or missing lineage on unusual input is at
-  most a note. A finding outside the model (a same-user symlink, hard-link or
-  FIFO swap in the state directory, or command text written to fool the
-  detector) is declined with a one-line reason. It gets no fix, no
-  regression pattern, and no adversarial-matrix row.
+  blocks a tool call. A secret that reaches a committed file from command
+  text of any shape is also P1. Imprecise or missing lineage on unusual
+  input is at most a note. A finding the model puts out of scope (a
+  same-user symlink, hard-link or FIFO swap in the state directory, or
+  command text built to defeat the detector) is declined with a one-line
+  reason. It gets no fix, no regression pattern, and no adversarial-matrix
+  row.
 - Run an independent fresh-context reviewer alongside Codex for hook changes.
   Codex-clean has missed real regressions.
 - `codex review --base <ref>` takes no custom prompt. For a targeted pass, run
@@ -144,13 +146,15 @@ These recipes are for development checks. The release lifecycle audit
   origin/main < /dev/null`. Use `origin/main`: a local `main` is often stale.
   Start the instructions with the threat model, for example: "Read
   `docs/threat-model.md` first. Review `git diff origin/main...HEAD`. Report
-  only P1 and P2 findings as its section 5 defines them, and name the
-  realistic input for each. Do not report anything its section 4 puts out of
-  scope."
+  P1 and P2 findings as its section 5 defines them. For each, name the input
+  and say whether it is realistic or unusual but innocent. List notes in one
+  line each. Do not report what its section 4 declines."
 - Reviews of trust and emulation code find progressively narrower issues forever.
   Stop with "P1 findings reachable with realistic inputs", and state the design
   contract in the prompt (for example "refusing exotic input is intended").
-  The threat model is that contract, written down.
+  The threat model is that contract, written down. Its section 5 extends
+  the stopping rule to the P2 it defines, which is what the merge gate
+  counts.
 - When rounds stop converging, change the design rather than adding another
   heuristic: an exact-grammar reader that refuses everything else, an allowlist
   instead of a blocklist, positive proof instead of gap-by-default, warn-only

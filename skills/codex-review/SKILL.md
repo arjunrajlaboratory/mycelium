@@ -74,8 +74,10 @@ posting.
 ### Step 1 — Generalize each comment into an error pattern
 
 If the repository states a threat model or review scope (for example a
-`docs/threat-model.md`), read it first. For a comment outside it, change no
-code and name no pattern: say so in the Step 5 reply with a one-line reason.
+`docs/threat-model.md`), read it first. For a comment about a case that
+document explicitly puts out of scope, skip Steps 2 to 4: change no code and
+name no pattern, and give a one-line reason in the Step 5 reply. A comment
+about ordinary correctness stays in scope.
 
 For each Codex comment in scope, open the flagged code at its `file:line` and
 read enough surrounding context to understand *why* it is wrong. Then name the

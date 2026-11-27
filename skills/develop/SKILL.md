@@ -62,8 +62,9 @@ instances in the same pass and record the search coverage.
 If the finding exposes a new review category, add it to the cross-host checklist
 and its adversarial matrix. A repeated error pattern belongs in
 `references/regression-patterns.md` as well. This applies only to findings
-inside `../../docs/threat-model.md`. Decline one outside it with a one-line
-reason, and add no fix, pattern, or matrix row for it.
+the threat model (`../../docs/threat-model.md`) puts in scope. Decline one it
+puts out of scope with a one-line reason, and add no fix, pattern, or matrix
+row for it.
 
 ### 4. Implement the narrow cross-host fix
 
