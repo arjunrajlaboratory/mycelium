@@ -8,11 +8,11 @@ The goal is to review the exact release candidate as a system. Passing unit
 tests for an individual script is not sufficient when a change crosses host,
 hook, filesystem, or lifecycle boundaries.
 
-Read [`threat-model.md`](threat-model.md) first. It defines what counts as a
-finding and how severe it is. A finding it declines or rates a note adds no
-item or matrix row here, whatever step 5 below says. Its section 7
-names the main items and rows below that are stricter than the model. They
-still apply.
+Read [`threat-model.md`](threat-model.md) first, in the version on the base
+branch of the change under review. It defines what counts as a finding and
+how severe it is. A finding it declines or rates a note adds no item or
+matrix row here, whatever step 5 below says. Its section 7 names the main
+items and rows below that are stricter than the model. They still apply.
 
 ## How to Use This Checklist
 

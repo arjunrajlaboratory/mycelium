@@ -75,12 +75,17 @@ posting.
 
 If the repository states a threat model or review scope (for example a
 `docs/threat-model.md`), read it first, as it stands on the PR's base branch:
-a scope change made in the same PR does not decline that PR's findings. For a
-comment about a case that document explicitly puts out of scope, or rates as
-not needing a fix, skip Steps 2 to 4: change no code and name no pattern, and
-give a one-line reason in the Step 5 reply. A comment about ordinary
-correctness stays in scope, and a comment you already declined in an earlier
-reply counts as addressed.
+a scope change made in the same PR does not decline that PR's findings. Then
+sort the comments:
+
+- **Out of scope.** The document explicitly excludes the case. Skip Steps 2 to
+  4: change no code and name no pattern. Give a one-line reason in the Step 5
+  reply. A comment you already declined in an earlier reply counts as
+  addressed.
+- **No fix needed.** The document rates the case below what it requires a fix
+  for. Skip Steps 2 to 4 as well, and list it in the Step 5 reply as a
+  lower-priority risk for the maintainer to accept.
+- **In scope.** Everything else, including ordinary correctness.
 
 For each Codex comment in scope, open the flagged code at its `file:line` and
 read enough surrounding context to understand *why* it is wrong. Then name the
@@ -150,8 +155,10 @@ Draft a reply comment that summarizes, per Codex comment:
   itself useful signal). This is what tells Codex (and the human) that the whole
   class of mistake was handled, not just the one line.
 
-For a comment you declined in Step 1, give the one-line reason in place of
-these two parts.
+For a comment you sorted as out of scope or as needing no fix in Step 1, give
+that one line in place of these two parts. If no comment led to a change,
+leave `@codex review` out of the reply: a re-review of the same head would
+raise the same comments.
 
 **Gate the `@codex review` re-trigger on Codex access.** Appending `@codex
 review` to a comment only does something if the user has Codex access on the

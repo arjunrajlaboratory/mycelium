@@ -54,17 +54,18 @@ not a claim that all existing code meets them: section 8 lists known gaps.
    such as a command line, reaches a committed lineage manifest
    (`.living/log/data-lineage/`) only through the allowlist in
    `skills/core/scripts/lineage_redact.py`, which keeps a word only when
-   one of its rules vouches for it and masks the rest. Raw command text
-   stays in the state directory, where Mycelium writes a `.gitignore` that
-   excludes everything else if none exists. Repositories that use Mycelium
-   may be public and a pushed secret cannot be recalled, so this property
-   is not relaxed: command text of any shape counts, however odd or
-   contrived. Paths are structured data, not free text. Manifests publish
-   the script path, the working directory, the repository root, and the
-   paths of files a run was shown to use, and a session log lists the
-   files that changed. The property covers what Mycelium writes, not what
-   a person or agent types into a note. For command text, the accepted
-   limits are what the Redaction section of
+   one of its rules vouches for it and masks the rest. The raw command
+   text is queued in the state directory, where Mycelium writes, if none
+   exists, a `.gitignore` that ignores everything in the directory except
+   itself. Repositories that use Mycelium may be public and a pushed
+   secret cannot be recalled, so this property is not relaxed: command
+   text of any shape counts, however odd or contrived. Paths are
+   structured data, not free text. Manifests publish the script path, the
+   working directory, the repository root, and input and output paths
+   (masked when a record has no evidence and no size), and a session log
+   lists the files that changed. The property covers what Mycelium writes,
+   not what a person or agent types into a note. For command text, the
+   accepted limits are what the Redaction section of
    `skills/core/references/data-lineage.md` documents as kept, including
    its "Known limits of the allowlist" paragraph; a case it documents is
    not a finding.
@@ -102,9 +103,10 @@ documents that describe it.
 
 ## 4. Declined, or at most a note
 
-Kinds (a), (b), (d) and (e) are out of scope. A finding of one is declined
-unless a higher row of the table in section 5 applies. Kind (c) is in scope
-but is at most a note. Kinds (a) to (c) have each come up in past reviews.
+Every finding of a kind listed here is rated by the table in section 5,
+read from the top. Unless a higher row applies, kinds (a), (b), (d) and (e)
+are out of scope and declined, and kind (c) is in scope but only a note.
+Kinds (a) to (c) have each come up in past reviews.
 
 - **(a) A hostile local filesystem, planted by the same user or committed
   to the repository.** A symlink, hard link, or FIFO swapped into
@@ -118,8 +120,8 @@ but is at most a note. Kinds (a) to (c) have each come up in past reviews.
   no purpose in an analysis except to make the detector claim something
   false, for example `printf '; PY=python3'`, `hash -p` before a `cp`, or
   `env -S 'echo prefix' python a.py`. The agent is trusted, and the record
-  is kept for the user's benefit. The ordinary forms of the same constructs
-  (an `exit` guard, an exported `PATH`) are realistic input, and section 3
+  is kept for the user's benefit. Ordinary members of the same class (an
+  `exit` guard, an exported `PATH`) are realistic input, and section 3
   holds for them. Secrets are the exception: property 2 covers command text
   of any shape.
 - **(c) Unusual but valid shell whose only consequence is a less precise
@@ -156,13 +158,15 @@ Read the table from the top: the first row that applies is the rating. So
 contrived command text that leaks a secret is P1, and a regression of an
 existing defence against a section 4(a) case is P2, although both involve
 section 4 input. A finding that fits no row is a note. When a P2 comes from
-unusual input, fix it by refusing that class of input or recording it as
-unknown. Do not add a model of the one case.
+unusual input and is not a regression, fix it by refusing that class of
+input or recording it as unknown. Do not add a model of the one case.
 
 The checklist's "no unresolved P1 or P2" counts P1 and P2 as defined here,
 and a declined finding is resolved. A note is recorded in one line in the
 pull request and accepted there by the maintainer, which is what the merge
-gate's "lower-priority risk" item asks for.
+gate's "lower-priority risk" item asks for. When the only failing case of
+a checklist item is declined or a note, that line is the explanation the
+gate asks for.
 
 ## 6. How to use this file
 
@@ -175,8 +179,8 @@ gate's "lower-priority risk" item asks for.
   finding gets no code change, no test, no entry in
   `skills/develop/references/regression-patterns.md`, and no row in the
   adversarial matrix of `docs/cross-host-review-checklist.md`. A note is
-  handled as section 5 says: no fix is required, and it adds no pattern or
-  row.
+  recorded and accepted as section 5 says. It needs no fix, and it adds no
+  pattern or row.
 - **Change the model before the code.** If a declined class turns up in a
   real session, edit this file first, in its own change, and then fix it.
   A pull request is reviewed against the version of this file on its base
@@ -186,13 +190,14 @@ gate's "lower-priority risk" item asks for.
 
 The code and review documents predate this file and defend against more
 than it asks. Nothing below has been changed or removed, and all of it
-stays in force. Every existing checklist item and matrix row still
-applies, whether or not it is named below. New code follows the same
-conventions (step 4 of the `develop` skill). A regression of either is
-rated P2 (section 5). What this file changes is that a newly reported case
-of kind 4(a) or 4(b) is rated by section 5, and one that is declined adds
-no new defence, pattern, or row. The maintainer decides later what to keep
-as defence in depth. The list names the main places and is not complete.
+stays in force. Every existing checklist item, matrix row, and regression
+pattern still applies, whether or not it is named below. New code follows
+the same conventions (step 4 of the `develop` skill). A regression of
+either is rated P2 (section 5). What this file changes is that a newly
+reported case of kind 4(a) or 4(b) is rated by section 5, and one that is
+declined adds no new defence, pattern, or row. The maintainer decides
+later what to keep as defence in depth. The list names the main places and
+is not complete.
 
 - **Symlinked state is refused outright.** State preparation
   (`skills/core/hooks/mycelium_hook_state.py`) turns session tracking off
@@ -249,7 +254,7 @@ This is what review of this file turned up, not an audit.
   keeps the last 500 characters of extractor output) and the helper error
   files (`.living/log/.*.err`). The state directory's `.gitignore` is
   written only when none exists, so one that ignores less is left as it is,
-  and a failure to write it is ignored.
+  and state preparation ignores a failure to write it.
 - **Property 3.** Some lock waits have no deadline (`flock(LOCK_EX)` in the
   lineage event writer and the unowned-skip queue), `git status` runs with
   no timeout, each state preparation walks `.living/` and the state

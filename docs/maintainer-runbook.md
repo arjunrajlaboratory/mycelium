@@ -143,13 +143,15 @@ These recipes are for development checks. The release lifecycle audit
   `codex exec -s read-only "<instructions; run git diff origin/main...HEAD>" <
   /dev/null` next to `codex review -c sandbox_mode='"read-only"' --base
   origin/main < /dev/null`. Use `origin/main`: a local `main` is often stale.
-  Start the instructions with the threat model, for example: "Read
-  `docs/threat-model.md` first. Review `git diff origin/main...HEAD`. Report
-  P1 and P2 findings as its section 5 defines them. For each, name the input
-  and say whether it is realistic or unusual but innocent. List notes in one
-  line each. Do not report what its section 5 rates as declined." If the
-  branch itself changes the threat model, the version on its base branch
-  governs (the model's section 6).
+  Start the instructions with the threat model as it stands on the base
+  branch, which is the version that governs (the model's section 6). For
+  example: "Read the threat model with `git show
+  origin/main:docs/threat-model.md` first. Review `git diff
+  origin/main...HEAD`. Report P1 and P2 findings as its section 5 defines
+  them. For each, name the input and say whether it is realistic or unusual
+  but innocent. List notes in one line each. Do not report what its section
+  5 rates as declined." If the base branch has no threat model, leave those
+  sentences out and review against the checklist.
 - Reviews of trust and emulation code find progressively narrower issues forever.
   Stop with "P1 findings reachable with realistic inputs", and state the design
   contract in the prompt (for example "refusing exotic input is intended").
