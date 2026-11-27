@@ -127,15 +127,30 @@ These recipes are for development checks. The release lifecycle audit
 
 ## 3. Reviews
 
+- **Scope and severity come from `docs/threat-model.md`.** A finding is P1
+  only when a realistic input (one an agent or scientist would plausibly
+  produce in normal use) leads to a protected harm: lost user data or notes,
+  a secret in a committed file, or a hook that hangs, crashes the turn, or
+  blocks a tool call. Imprecise or missing lineage on unusual input is at
+  most a note. A finding outside the model (a same-user symlink, hard-link or
+  FIFO swap in the state directory, or command text written to fool the
+  detector) is declined with a one-line reason. It gets no fix, no
+  regression pattern, and no adversarial-matrix row.
 - Run an independent fresh-context reviewer alongside Codex for hook changes.
   Codex-clean has missed real regressions.
 - `codex review --base <ref>` takes no custom prompt. For a targeted pass, run
   `codex exec -s read-only "<instructions; run git diff origin/main...HEAD>" <
   /dev/null` next to `codex review -c sandbox_mode='"read-only"' --base
   origin/main < /dev/null`. Use `origin/main`: a local `main` is often stale.
+  Start the instructions with the threat model, for example: "Read
+  `docs/threat-model.md` first. Review `git diff origin/main...HEAD`. Report
+  only P1 and P2 findings as its section 5 defines them, and name the
+  realistic input for each. Do not report anything its section 4 puts out of
+  scope."
 - Reviews of trust and emulation code find progressively narrower issues forever.
   Stop with "P1 findings reachable with realistic inputs", and state the design
   contract in the prompt (for example "refusing exotic input is intended").
+  The threat model is that contract, written down.
 - When rounds stop converging, change the design rather than adding another
   heuristic: an exact-grammar reader that refuses everything else, an allowlist
   instead of a blocklist, positive proof instead of gap-by-default, warn-only

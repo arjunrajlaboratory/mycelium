@@ -73,6 +73,10 @@ posting.
 
 ### Step 1 — Generalize each comment into an error pattern
 
+If the repository states a threat model or review scope (for example a
+`docs/threat-model.md`), read it first. For a comment outside it, change no
+code and name no pattern: say so in the Step 5 reply with a one-line reason.
+
 For each Codex comment in scope, open the flagged code at its `file:line` and
 read enough surrounding context to understand *why* it is wrong. Then name the
 **underlying error pattern**, not just the literal line. Examples:

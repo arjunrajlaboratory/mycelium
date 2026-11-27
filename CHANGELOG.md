@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A written threat model for reviews.** `docs/threat-model.md` states who
+  is trusted (the user, their agent, and same-user state under `.mycelium/`
+  and `.living/`), the three things Mycelium protects (no lost user work, no
+  secrets in committed files, hooks that never hang or block a tool call),
+  what is out of scope, and a severity rule. The maintainer runbook, the
+  cross-host review checklist, and the `develop` and `codex-review` skills
+  point to it. A review finding outside the model is declined with a
+  one-line reason. Documentation only; no hook or script behaviour changes.
+
 ### Fixed
 
 - **A Bash or edit call that Claude Code refuses no longer marks the rest of

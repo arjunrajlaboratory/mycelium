@@ -8,6 +8,11 @@ The goal is to review the exact release candidate as a system. Passing unit
 tests for an individual script is not sufficient when a change crosses host,
 hook, filesystem, or lifecycle boundaries.
 
+Read [`threat-model.md`](threat-model.md) first. It defines what counts as a
+finding and how severe it is. A finding outside it is declined with a
+one-line reason and adds no item or matrix row here. Its last section lists
+the items and rows below that are stricter than the model.
+
 ## How to Use This Checklist
 
 1. Record the exact base commit and head commit being reviewed.
