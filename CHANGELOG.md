@@ -10,9 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **A written threat model for reviews.** `docs/threat-model.md` states who
-  is trusted (the user, their agent, and same-user state under `.mycelium/`
-  and `.living/`), the three things Mycelium protects (no lost user work, no
-  secrets in committed files, hooks that never hang or block a tool call),
+  is trusted (the user, their agent, the host, the chosen repository, and
+  same-user state under `.mycelium/` and `.living/`), the three things
+  Mycelium protects (no lost user work, no secrets in committed files,
+  hooks that never hang or block a tool call),
   what is out of scope, and a severity rule. It also lists existing
   behaviour that is stricter than the model and known gaps against it. The
   maintainer runbook, the cross-host review checklist, and the `develop`
