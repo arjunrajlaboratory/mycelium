@@ -47,9 +47,9 @@ not a claim that all existing code meets them: section 8 lists known gaps.
    only what the update is for, and a failed update leaves the original
    readable: write a replacement and rename it over the file, or append.
    Stop's handling of the session handoff is the designed exception. It
-   replaces a handoff it cannot accept with a generated one, and removes
-   old Stop-status lines from one it keeps, as section 4 of
-   `docs/cross-host-review-checklist.md` specifies.
+   replaces a handoff it cannot accept with a generated one, without
+   keeping the original, and removes old Stop-status lines from one it
+   keeps, as section 4 of `docs/cross-host-review-checklist.md` specifies.
 2. **No secrets in committed files.** Free text captured from a tool call,
    such as a command line, reaches a committed lineage manifest
    (`.living/log/data-lineage/`) only through the allowlist in
@@ -60,10 +60,11 @@ not a claim that all existing code meets them: section 8 lists known gaps.
    may be public and a pushed secret cannot be recalled, so this property
    is not relaxed: command text of any shape counts, however odd or
    contrived. Paths are structured data, not free text. Manifests publish
-   the script path, the working directory, and the paths of files a run
-   was shown to use, and a session log lists the files that changed. The
-   property covers what Mycelium writes, not what a person or agent types
-   into a note. Its accepted limits are what the Redaction section of
+   the script path, the working directory, the repository root, and the
+   paths of files a run was shown to use, and a session log lists the
+   files that changed. The property covers what Mycelium writes, not what
+   a person or agent types into a note. For command text, the accepted
+   limits are what the Redaction section of
    `skills/core/references/data-lineage.md` documents as kept, including
    its "Known limits of the allowlist" paragraph; a case it documents is
    not a finding.
@@ -101,9 +102,9 @@ documents that describe it.
 
 ## 4. Declined, or at most a note
 
-Kinds (a), (b), (d) and (e) are out of scope. A finding of one is declined,
-with the two exceptions in section 5. Kind (c) is in scope but is at most a
-note. Kinds (a) to (c) have each come up in past reviews.
+Kinds (a), (b), (d) and (e) are out of scope. A finding of one is declined
+unless a higher row of the table in section 5 applies. Kind (c) is in scope
+but is at most a note. Kinds (a) to (c) have each come up in past reviews.
 
 - **(a) A hostile local filesystem, planted by the same user or committed
   to the repository.** A symlink, hard link, or FIFO swapped into
@@ -140,25 +141,28 @@ transcript (`tools/lineage_replay.py` replays them), or unsurprising in one.
 State left by a crash or a concurrent session, and a malformed host
 payload, are realistic too (section 1). An **unusual but innocent** input
 is valid and has a purpose of its own, but is rare. A reviewer who claims
-P1 or P2 names the input and says which of the two it is. The secrets case
-needs only the shape of the command, with a placeholder for the secret; a
-real credential never goes in a review comment.
+P1 or P2 from an input names it and says which of the two it is. The
+secrets case needs only the shape of the command, with a placeholder for
+the secret; a real credential never goes in a review comment.
 
 | Severity | Condition |
 | --- | --- |
 | **P1** | A realistic input leads to one of the three protected harms in section 2. Or command text of any shape puts a secret in a committed file, beyond the accepted limits property 2 cites. |
-| **P2** | A realistic input makes Mycelium assert something false, or silently not do what its documentation says, with no protected harm. Or an unusual but innocent input leads to a protected harm or a false claim. |
-| **Note** | An unusual input whose only effect is lineage that is less precise, unresolved, or missing (section 4(c)), a visible refusal, or a redundant reminder. Not a merge blocker. |
-| **Declined** | Anything in section 4(a), (b), (d) or (e), whatever its consequence, with two exceptions. Command text that puts a secret in a committed file is rated by the P1 row even when contrived. A regression of an existing defence that section 7 keeps in force is a failed checklist item. |
+| **P2** | A realistic input makes Mycelium assert something false, or silently not do what its documentation says, with no protected harm. Or an unusual but innocent input leads to a protected harm or breaks the lineage contract in section 3: a false claim, or a detected command dropped silently. Or a change regresses a defence, or new code ignores a convention, that section 7 keeps in force. |
+| **Note** | An unusual input whose only effect is lineage that is less precise, unresolved, or not detected (section 4(c)), or a redundant reminder. Not a merge blocker. |
+| **Declined** | Anything else in section 4(a), (b), (d) or (e), whatever its consequence. |
 
-A finding that fits no row is a note. When a P2 comes from unusual input,
-fix it by refusing that class of input or recording it as unknown. Do not
-add a model of the one case.
+Read the table from the top: the first row that applies is the rating. So
+contrived command text that leaks a secret is P1, and a regression of an
+existing defence against a section 4(a) case is P2, although both involve
+section 4 input. A finding that fits no row is a note. When a P2 comes from
+unusual input, fix it by refusing that class of input or recording it as
+unknown. Do not add a model of the one case.
 
 The checklist's "no unresolved P1 or P2" counts P1 and P2 as defined here,
 and a declined finding is resolved. A note is recorded in one line in the
-pull request and accepted there, which is what the merge gate's
-"lower-priority risk" item asks for.
+pull request and accepted there by the maintainer, which is what the merge
+gate's "lower-priority risk" item asks for.
 
 ## 6. How to use this file
 
@@ -170,23 +174,25 @@ pull request and accepted there, which is what the merge gate's
   `docs/threat-model.md` section 4(a), same-user state swap." A declined
   finding gets no code change, no test, no entry in
   `skills/develop/references/regression-patterns.md`, and no row in the
-  adversarial matrix of `docs/cross-host-review-checklist.md`. A note needs
-  only its one-line record: no fix is required, and it adds no pattern or
+  adversarial matrix of `docs/cross-host-review-checklist.md`. A note is
+  handled as section 5 says: no fix is required, and it adds no pattern or
   row.
 - **Change the model before the code.** If a declined class turns up in a
   real session, edit this file first, in its own change, and then fix it.
+  A pull request is reviewed against the version of this file on its base
+  branch. If the base has none, the existing checklist applies alone.
 
 ## 7. Existing behaviour stricter than this model
 
 The code and review documents predate this file and defend against more
 than it asks. Nothing below has been changed or removed, and all of it
-stays in force. The checklist items and matrix rows still apply, new code
-follows the same conventions (step 4 of the `develop` skill), and a
-regression is a failed checklist item. What this file changes is that a
-newly reported case of kind 4(a) or 4(b) is rated by section 5, and one
-that is declined adds no new defence, pattern, or row. The maintainer
-decides later what to keep as defence in depth. The list names the main
-places and is not complete.
+stays in force. Every existing checklist item and matrix row still
+applies, whether or not it is named below. New code follows the same
+conventions (step 4 of the `develop` skill). A regression of either is
+rated P2 (section 5). What this file changes is that a newly reported case
+of kind 4(a) or 4(b) is rated by section 5, and one that is declined adds
+no new defence, pattern, or row. The maintainer decides later what to keep
+as defence in depth. The list names the main places and is not complete.
 
 - **Symlinked state is refused outright.** State preparation
   (`skills/core/hooks/mycelium_hook_state.py`) turns session tracking off
@@ -226,9 +232,8 @@ places and is not complete.
 ## 8. Known gaps against this model
 
 Checking this file against the code found places that do not yet meet
-section 2. They are listed here, not fixed, and none is rated: each needs
-an input that leads to the harm before it is a finding. This is what review
-of this file turned up, not an audit.
+section 2. They are listed here, not fixed, and not rated in this change.
+This is what review of this file turned up, not an audit.
 
 - **Property 1.** `install_convention.py` and `init_knowledge.py` rewrite a
   guidance or memory file in place instead of renaming a replacement over
@@ -238,7 +243,7 @@ of this file turned up, not an audit.
   pattern, and ordinary prose can match it ("Attempting to stop the
   optimizer from diverging"). Stop removes the session log of a turn with
   no recorded work without checking it for text the agent added.
-- **Property 2.** Stop writes files beside the manifests that do not pass
+- **Property 2.** Stop writes files under `.living/log/` that do not pass
   the allowlist, and initialization does not exclude them from git: the
   lineage status file (`.living/log/.data-lineage-status-<sid>.json`, which
   keeps the last 500 characters of extractor output) and the helper error
@@ -248,5 +253,6 @@ of this file turned up, not an audit.
 - **Property 3.** Some lock waits have no deadline (`flock(LOCK_EX)` in the
   lineage event writer and the unowned-skip queue), `git status` runs with
   no timeout, each state preparation walks `.living/` and the state
-  directory with no bound on their size, and the lineage extractor reads a
-  detected script with a plain read, so a FIFO at that path would block.
+  directory with no bound on their size, and the lineage event recorder
+  (`extract_data_lineage_event.py`) reads a detected script with a plain
+  read, so a FIFO at that path blocks it.

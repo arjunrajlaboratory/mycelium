@@ -150,6 +150,9 @@ Draft a reply comment that summarizes, per Codex comment:
   itself useful signal). This is what tells Codex (and the human) that the whole
   class of mistake was handled, not just the one line.
 
+For a comment you declined in Step 1, give the one-line reason in place of
+these two parts.
+
 **Gate the `@codex review` re-trigger on Codex access.** Appending `@codex
 review` to a comment only does something if the user has Codex access on the
 repo, so:
