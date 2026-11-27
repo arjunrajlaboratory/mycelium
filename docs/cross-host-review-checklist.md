@@ -9,8 +9,8 @@ tests for an individual script is not sufficient when a change crosses host,
 hook, filesystem, or lifecycle boundaries.
 
 Read [`threat-model.md`](threat-model.md) first. It defines what counts as a
-finding and how severe it is. A finding it puts out of scope is declined
-with a one-line reason and adds no item or matrix row here. Its section 7
+finding and how severe it is. A finding it declines or rates a note adds no
+item or matrix row here, whatever step 5 below says. Its section 7
 names the main items and rows below that are stricter than the model. They
 still apply.
 

@@ -21,8 +21,8 @@ Use this workflow to keep changes correct as a system on both supported hosts.
 Before editing, read `references/regression-patterns.md` and
 `../../docs/cross-host-review-checklist.md` completely. The checklist is the
 release gate; the regression patterns explain why its most important checks
-exist. Read `../../docs/threat-model.md` too: it says who is trusted, what
-Mycelium protects, and how to rate a finding.
+exist. Read `docs/threat-model.md` at the plugin root too: it says who is
+trusted, what Mycelium protects, and how to rate a finding.
 
 ## Workflow
 
@@ -62,9 +62,9 @@ instances in the same pass and record the search coverage.
 If the finding exposes a new review category, add it to the cross-host checklist
 and its adversarial matrix. A repeated error pattern belongs in
 `references/regression-patterns.md` as well. This applies only to findings
-the threat model (`../../docs/threat-model.md`) puts in scope. Decline one it
-puts out of scope with a one-line reason, and add no fix, pattern, or matrix
-row for it.
+the threat model rates P1 or P2. Decline one it puts out of scope with a
+one-line reason, record one it rates a note in one line, and add no pattern
+or matrix row for either.
 
 ### 4. Implement the narrow cross-host fix
 

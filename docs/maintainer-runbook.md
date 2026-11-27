@@ -127,18 +127,16 @@ These recipes are for development checks. The release lifecycle audit
 
 ## 3. Reviews
 
-- **Scope and severity come from `docs/threat-model.md`.** A finding is P1
+- **Scope and severity come from `docs/threat-model.md`.** Its section 5 is
+  the rule; where this summary differs, the model governs. A finding is P1
   only when a realistic input (one an agent or scientist would plausibly
   produce in normal use) leads to a protected harm: lost user data or notes,
   a secret in a committed file, or a hook that hangs, crashes the turn, or
-  blocks a tool call. A secret that reaches a committed file from command
-  text of any shape is also P1. Less precise or unrecognised lineage on
-  unusual input is at most a note. A finding the model puts out of scope
-  (a same-user symlink, hard-link or FIFO swap in the state directory or
-  `.living/`, or command text built to defeat the detector) is declined
-  with a one-line reason, unless it leaks a secret or regresses an existing
-  defence (the model's section 5). A declined finding gets no fix, no
-  regression pattern, and no adversarial-matrix row.
+  blocks a tool call. Less precise or missing lineage on unusual input is at
+  most a note. A finding the model declines (for example a same-user
+  symlink swap in the state directory, or command text built to defeat the
+  detector) gets a one-line reason and no fix, regression pattern, or
+  adversarial-matrix row.
 - Run an independent fresh-context reviewer alongside Codex for hook changes.
   Codex-clean has missed real regressions.
 - `codex review --base <ref>` takes no custom prompt. For a targeted pass, run
@@ -149,7 +147,9 @@ These recipes are for development checks. The release lifecycle audit
   `docs/threat-model.md` first. Review `git diff origin/main...HEAD`. Report
   P1 and P2 findings as its section 5 defines them. For each, name the input
   and say whether it is realistic or unusual but innocent. List notes in one
-  line each. Do not report what its section 5 rates as declined."
+  line each. Do not report what its section 5 rates as declined." If the
+  branch itself changes the threat model, have the reviewer use the version
+  on `origin/main` (`git show origin/main:docs/threat-model.md`).
 - Reviews of trust and emulation code find progressively narrower issues forever.
   Stop with "P1 findings reachable with realistic inputs", and state the design
   contract in the prompt (for example "refusing exotic input is intended").

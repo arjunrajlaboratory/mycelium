@@ -19,11 +19,11 @@ person writing in it.
   It is not hostile.
 - **Mycelium's own state, owned by the same user**: the state directory
   (`.mycelium/` by default), `.living/`, and the global
-  `~/.mycelium/knowledge/`. Assume these hold
-  what Mycelium or the agent wrote, or an accidental corruption of it:
-  truncated, partially written, stale, left by a crash, written by an older
-  version, or changed by another session at the same moment. Do not assume
-  someone swapped a file for a different kind of object on purpose.
+  `~/.mycelium/knowledge/`. Assume these hold what Mycelium or the agent
+  wrote, or an accidental corruption of it: truncated, partially written,
+  stale, left by a crash, written by an older version, or changed by
+  another session at the same moment. Do not assume someone swapped a file
+  for a different kind of object on purpose.
 - **The repository the user chose to work in**, including a `.living/` that
   collaborators committed. It has the trust the host's own "trust this
   folder" prompt gives it.
@@ -50,22 +50,23 @@ not a claim that all existing code meets them: section 8 lists known gaps.
    replaces a handoff it cannot accept with a generated one, and removes
    old Stop-status lines from one it keeps, as section 4 of
    `docs/cross-host-review-checklist.md` specifies.
-2. **No secrets in committed files.** Text captured from a tool call, such
-   as a command line, reaches a committed lineage manifest
+2. **No secrets in committed files.** Free text captured from a tool call,
+   such as a command line, reaches a committed lineage manifest
    (`.living/log/data-lineage/`) only through the allowlist in
    `skills/core/scripts/lineage_redact.py`, which keeps a word only when
    one of its rules vouches for it and masks the rest. Raw command text
    stays in the state directory, where Mycelium writes a `.gitignore` that
-   excludes everything if none exists. Repositories that use Mycelium may
-   be public and a pushed secret cannot be recalled, so this property is
-   not relaxed: command text of any shape counts, however odd or contrived.
-   Paths are a separate case. The paths of files a run was shown to use,
-   the script path, and the working directory are recorded as they are, as
-   are the changed-file paths in a session log. The property covers what
-   Mycelium writes, not what a person or agent types into a note. Its
-   accepted limits are in the "Known limits of the allowlist" paragraph of
-   `skills/core/references/data-lineage.md`; a case that paragraph accepts
-   is not a finding.
+   excludes everything else if none exists. Repositories that use Mycelium
+   may be public and a pushed secret cannot be recalled, so this property
+   is not relaxed: command text of any shape counts, however odd or
+   contrived. Paths are structured data, not free text. Manifests publish
+   the script path, the working directory, and the paths of files a run
+   was shown to use, and a session log lists the files that changed. The
+   property covers what Mycelium writes, not what a person or agent types
+   into a note. Its accepted limits are what the Redaction section of
+   `skills/core/references/data-lineage.md` documents as kept, including
+   its "Known limits of the allowlist" paragraph; a case it documents is
+   not a finding.
 3. **Hooks stay out of the way.** A hook must not hang, crash the host's
    turn, or block or deny a tool call. Pre-tool hooks only observe;
    Antigravity's answers `allow`, which leaves the decision to the host's
@@ -74,8 +75,8 @@ not a claim that all existing code meets them: section 8 lists known gaps.
    is the only hook that can block. It blocks only the end of a turn and
    says why: for example work with no `.living/` update, a handoff that
    needs rewriting, or lifecycle state it could not lock, read, or
-   finalize. Waits on locks, reads, and scans need a bound, because the
-   Claude Code and Codex hook registrations set no timeout.
+   finalize. Waits on locks, reads, and scans need a bound that fits
+   inside the host's own hook timeout.
 
 ## 3. The lineage contract
 
@@ -88,12 +89,11 @@ Lineage is not a fourth protected property. It is a design contract:
 > detected.
 
 The detector does not have to understand every command. It has to be honest
-about the ones it does not understand. A call with no sign of analysis or
-data handling, in its text or in what it was observed to change, gets no
-record, which asserts nothing. `skills/core/references/data-lineage.md`
-documents what is detected and what is knowingly left out, including the
-one case where a detected command goes unrecorded: a state directory that
-fails its safety checks leaves nowhere safe to write.
+about the ones it does not understand. A call that gets no record asserts
+nothing. `skills/core/references/data-lineage.md` documents what is
+detected, what is knowingly left out, and the cases where a detected
+command cannot be recorded, such as a state directory that fails its
+safety checks.
 
 A redesign of lineage capture must keep section 2 and this contract. How
 much it detects beyond that is a design choice, made by changing the
@@ -110,7 +110,7 @@ note. Kinds (a) to (c) have each come up in past reviews.
   `.mycelium/` or `.living/`; a state file swapped for a link between a
   check and an open, or while a hook waited for a lock; a marker edited to
   point outside the repository. Anyone who can do this can already edit
-  the notes, the data, and the hooks. An accidentally malformed state file,
+  the notes and the data directly. An accidentally malformed state file,
   or one that another session changed, is different: it is in scope and the
   hook must fail safely on it.
 - **(b) Command text built to defeat the lineage detector.** Text that has
@@ -124,7 +124,8 @@ note. Kinds (a) to (c) have each come up in past reviews.
 - **(c) Unusual but valid shell whose only consequence is a less precise
   record.** Rare quoting forms, option clusters, nested wrappers, runner
   modes nobody uses, `cp` flags outside the modelled set. Section 3 applies:
-  record unknown or unresolved. "Handle it correctly" is not required.
+  record unknown or unresolved. "Handle it correctly" is not required. A
+  form that turns up in real transcripts is realistic input, not this kind.
 - **(d) Other parties.** Another local account, root, malware, a compromised
   host, or a plugin bundle modified after installation.
 - **(e) Authored content.** What the user or agent chooses to say in a
@@ -139,24 +140,25 @@ transcript (`tools/lineage_replay.py` replays them), or unsurprising in one.
 State left by a crash or a concurrent session, and a malformed host
 payload, are realistic too (section 1). An **unusual but innocent** input
 is valid and has a purpose of its own, but is rare. A reviewer who claims
-P1 or P2 names the input and says which of the two it is; the secrets case
-needs only the command text.
+P1 or P2 names the input and says which of the two it is. The secrets case
+needs only the shape of the command, with a placeholder for the secret; a
+real credential never goes in a review comment.
 
 | Severity | Condition |
 | --- | --- |
 | **P1** | A realistic input leads to one of the three protected harms in section 2. Or command text of any shape puts a secret in a committed file, beyond the accepted limits property 2 cites. |
-| **P2** | A realistic input makes Mycelium assert something false, or silently not do what its documentation says, with no protected harm. Or an unusual but innocent input does either of those, or leads to a protected harm. |
-| **Note** | An unusual input whose only effect is lineage that is less precise, unresolved, or absent because the command was not recognised (section 4(c)), a visible refusal, or a redundant reminder. Not a merge blocker. |
-| **Declined** | Anything in section 4(a), (b), (d) or (e), whatever its consequence, with two exceptions. Command text that puts a secret in a committed file is P1 even when contrived. A regression of an existing defence that section 7 keeps in force is a failed checklist item. |
+| **P2** | A realistic input makes Mycelium assert something false, or silently not do what its documentation says, with no protected harm. Or an unusual but innocent input leads to a protected harm or a false claim. |
+| **Note** | An unusual input whose only effect is lineage that is less precise, unresolved, or missing (section 4(c)), a visible refusal, or a redundant reminder. Not a merge blocker. |
+| **Declined** | Anything in section 4(a), (b), (d) or (e), whatever its consequence, with two exceptions. Command text that puts a secret in a committed file is rated by the P1 row even when contrived. A regression of an existing defence that section 7 keeps in force is a failed checklist item. |
 
 A finding that fits no row is a note. When a P2 comes from unusual input,
 fix it by refusing that class of input or recording it as unknown. Do not
 add a model of the one case.
 
-The merge gate's "no unresolved P1 or P2" counts P1 and P2 as defined here,
+The checklist's "no unresolved P1 or P2" counts P1 and P2 as defined here,
 and a declined finding is resolved. A note is recorded in one line in the
-pull request and accepted there, which is what the gate's "lower-priority
-risk" item asks for.
+pull request and accepted there, which is what the merge gate's
+"lower-priority risk" item asks for.
 
 ## 6. How to use this file
 
@@ -168,8 +170,9 @@ risk" item asks for.
   `docs/threat-model.md` section 4(a), same-user state swap." A declined
   finding gets no code change, no test, no entry in
   `skills/develop/references/regression-patterns.md`, and no row in the
-  adversarial matrix of `docs/cross-host-review-checklist.md`. A note gets
-  no pattern or row; fixing it is optional.
+  adversarial matrix of `docs/cross-host-review-checklist.md`. A note needs
+  only its one-line record: no fix is required, and it adds no pattern or
+  row.
 - **Change the model before the code.** If a declined class turns up in a
   real session, edit this file first, in its own change, and then fix it.
 
@@ -178,11 +181,12 @@ risk" item asks for.
 The code and review documents predate this file and defend against more
 than it asks. Nothing below has been changed or removed, and all of it
 stays in force. The checklist items and matrix rows still apply, new code
-that touches the same paths follows the same conventions, and a regression
-is a failed checklist item. What this file changes is that a newly reported
-case of kind 4(a) or 4(b) is declined: no new defence, pattern, or row. The
-maintainer decides later what to keep as defence in depth. The list names
-the main places and is not complete.
+follows the same conventions (step 4 of the `develop` skill), and a
+regression is a failed checklist item. What this file changes is that a
+newly reported case of kind 4(a) or 4(b) is rated by section 5, and one
+that is declined adds no new defence, pattern, or row. The maintainer
+decides later what to keep as defence in depth. The list names the main
+places and is not complete.
 
 - **Symlinked state is refused outright.** State preparation
   (`skills/core/hooks/mycelium_hook_state.py`) turns session tracking off
@@ -228,7 +232,9 @@ of this file turned up, not an audit.
 
 - **Property 1.** `install_convention.py` and `init_knowledge.py` rewrite a
   guidance or memory file in place instead of renaming a replacement over
-  it. The handoff clean-up removes any line that matches its Stop-status
+  it. Reinstalling a convention pack deletes the installed copy, local
+  edits included, before copying the new one. The handoff clean-up removes
+  any line that matches its Stop-status
   pattern, and ordinary prose can match it ("Attempting to stop the
   optimizer from diverging"). Stop removes the session log of a turn with
   no recorded work without checking it for text the agent added.
@@ -237,8 +243,10 @@ of this file turned up, not an audit.
   lineage status file (`.living/log/.data-lineage-status-<sid>.json`, which
   keeps the last 500 characters of extractor output) and the helper error
   files (`.living/log/.*.err`). The state directory's `.gitignore` is
-  written only when none exists, so one that ignores less is left as it is.
+  written only when none exists, so one that ignores less is left as it is,
+  and a failure to write it is ignored.
 - **Property 3.** Some lock waits have no deadline (`flock(LOCK_EX)` in the
   lineage event writer and the unowned-skip queue), `git status` runs with
-  no timeout, and each state preparation walks `.living/` and the state
-  directory with no bound on their size.
+  no timeout, each state preparation walks `.living/` and the state
+  directory with no bound on their size, and the lineage extractor reads a
+  detected script with a plain read, so a FIFO at that path would block.
