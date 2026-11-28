@@ -26,7 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   clearing claims or recording `--full` passes, emits scoped
   `/mycelium:review --focus` plans between edits and full-pass reminders before
   finalizing, and blocks premature crystallization of `open` or `retracted`
-  claims via `gate-crystallize` in `crystallize-findings`.
+  claims, and of `conjecture` claims whose data or premises are known to be
+  bad, via `gate-crystallize` in `crystallize-findings`. A human can release a
+  flagged data asset with `unflag-asset --by --note`, and an unsafe path
+  (such as a symlinked data directory) blocks only the claims that use it.
   `skills/core/scripts/validate_structure.py` validates `.living/claims.json`
   when present and stays a complete no-op when absent.
 

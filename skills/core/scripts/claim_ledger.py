@@ -62,16 +62,19 @@ EXPECTED_REVIEW_CATEGORIES = CORE_REVIEW_CATEGORIES | OPTIONAL_REVIEW_CATEGORIES
 # Automated/agent identifiers refused for human-only `contingent` sign-off.
 # Unambiguous non-human tool/bot tokens reject even inside multi-word strings.
 _STRICT_AGENT_TOKENS = frozenset({
-    "agent", "assistant", "ai", "llm", "bot", "auto", "automated",
+    "agent", "assistant", "llm", "bot", "automated",
     "codex", "gpt", "chatgpt", "copilot", "antigravity", "mycelium",
 })
+# Short tokens that are also real given names ("Ai Tanaka", "Auto Kim"): reject only
+# when every token in the signer is automated.
+_AMBIGUOUS_AGENT_TOKENS = frozenset({"ai", "auto"})
 # Model/family tokens that may also occur as ordinary human first names (e.g. "Claude Bernard"):
 # reject when standalone or paired only with model/tool/version tokens.
 _MODEL_NAME_TOKENS = frozenset({
     "claude", "opus", "sonnet", "haiku", "fable", "gemini",
 })
 _MODEL_QUALIFIER_TOKENS = frozenset({
-    "code", "cli", "pro", "flash", "lite", "mini", "max", "ultra",
+    "code", "cli", "pro", "flash", "lite", "mini", "ultra",
     "turbo", "preview", "exp", "latest", "model", "v1", "v2", "v3", "v4", "v5",
 })
 
@@ -88,6 +91,14 @@ _SNAPSHOT_TAG_RE = re.compile(r"\*\*Claim ledger snapshot\s*:\*\*\s*(sha256:[0-9
 
 class ClaimLedgerError(ValueError):
     """Raised when `.living/claims.json` violates schema, containment, or sign-off invariants."""
+
+
+class UnsafePathError(ClaimLedgerError):
+    """A declared artifact path that exists on disk but is unsafe to read (symlink, special file).
+
+    Evaluation reports it as a `missing:unsafe_path:` reason on the claims that use the path,
+    so one bad path does not disable the whole ledger.
+    """
 
 
 def utc_now_iso() -> str:
@@ -173,17 +184,27 @@ def validate_human_signer(signer: str) -> str:
     has_model_token = any(t in _MODEL_NAME_TOKENS for t in tokens)
     all_automated_tokens = bool(tokens) and all(
         t in _STRICT_AGENT_TOKENS
+        or t in _AMBIGUOUS_AGENT_TOKENS
         or t in _MODEL_NAME_TOKENS
         or t in _MODEL_QUALIFIER_TOKENS
         or bool(re.fullmatch(r"v?\d+[a-z0-9]*", t))
         for t in tokens
     )
-    if is_strict_agent or (has_model_token and all_automated_tokens):
+    if is_strict_agent or all_automated_tokens:
         raise ClaimLedgerError(
             f"Refusing contingent sign-off by automated/agent identity {signer!r}; "
             "a human reviewer must explicitly accept contingent assumptions."
         )
     return clean
+
+
+def is_human_signer(signer: str | None) -> bool:
+    """Return True when `signer` passes `validate_human_signer`."""
+    try:
+        validate_human_signer(signer or "")
+    except ClaimLedgerError:
+        return False
+    return True
 
 
 def _reject_nul_bytes(raw_path: str | Path, label: str) -> None:
@@ -212,11 +233,11 @@ def _resolve_contained_path(raw_path: str, repo_root: Path) -> Path:
     for part in rel.parts[:-1]:
         current = current / part
         if current.is_symlink():
-            raise ClaimLedgerError(f"artifact path traverses symlink directory: {raw_path!r}")
+            raise UnsafePathError(f"artifact path traverses symlink directory: {raw_path!r}")
         if current.exists() and not current.is_dir():
-            raise ClaimLedgerError(f"artifact path traverses non-directory: {raw_path!r}")
+            raise UnsafePathError(f"artifact path traverses non-directory: {raw_path!r}")
     if candidate.is_symlink():
-        raise ClaimLedgerError(f"artifact path is a symlink: {raw_path!r}")
+        raise UnsafePathError(f"artifact path is a symlink: {raw_path!r}")
     try:
         meta = candidate.lstat()
     except FileNotFoundError:
@@ -224,8 +245,17 @@ def _resolve_contained_path(raw_path: str, repo_root: Path) -> Path:
     except OSError as exc:
         raise ClaimLedgerError(f"Cannot stat artifact path {raw_path!r}: {exc}") from exc
     if not (stat.S_ISREG(meta.st_mode) or stat.S_ISDIR(meta.st_mode)):
-        raise ClaimLedgerError(f"artifact path is a non-regular special file: {raw_path!r}")
+        raise UnsafePathError(f"artifact path is a non-regular special file: {raw_path!r}")
     return candidate
+
+
+def _resolve_or_unsafe(raw_path: str, repo_root: Path, missing: list[str]) -> Path | None:
+    """Resolve `raw_path`; on an unsafe on-disk path, record it in `missing` and return None."""
+    try:
+        return _resolve_contained_path(raw_path, repo_root)
+    except UnsafePathError as exc:
+        missing.append(f"unsafe_path:{raw_path} ({exc})")
+        return None
 
 
 def _require_contained_regular_file(path: Path, repo_root: Path, label: str) -> tuple[Path, str]:
@@ -342,7 +372,11 @@ class Assumption:
 
     @property
     def is_accepted(self) -> bool:
-        return bool(self.accepted_by and self.accepted_digest == self.content_digest())
+        return bool(
+            self.accepted_by
+            and is_human_signer(self.accepted_by)
+            and self.accepted_digest == self.content_digest()
+        )
 
     @classmethod
     def from_dict(cls, d: dict[str, Any], claim_id: str) -> "Assumption":
@@ -355,9 +389,12 @@ class Assumption:
             raise ClaimLedgerError(f"claim {claim_id}: assumption requires non-empty id and text")
         if kind not in ASSUMPTION_KINDS:
             raise ClaimLedgerError(f"claim {claim_id} assumption {aid}: invalid kind {kind!r}")
+        # Signer names are validated when signing (`accept_assumption`), not on load: a
+        # hand-edited name the check rejects makes that sign-off invalid during evaluation
+        # instead of making the whole ledger unloadable.
         accepted_by = d.get("accepted_by")
         if accepted_by is not None:
-            accepted_by = validate_human_signer(str(accepted_by))
+            accepted_by = str(accepted_by).strip() or None
         extras = {k: v for k, v in d.items() if k not in cls._KNOWN_KEYS}
         return cls(
             id=aid,
@@ -731,6 +768,41 @@ class ClaimLedger:
         asset.caveat = caveat.strip()
         asset.flagged_by = (flagged_by or "").strip() or "unknown"
         asset.flagged_at = flagged_at or utc_now_iso()
+        return asset
+
+    def unflag_data_asset(
+        self,
+        asset_id: str,
+        *,
+        unflagged_by: str,
+        note: str,
+        unflagged_at: str | None = None,
+    ) -> DataAsset:
+        """Human-only release of a flagged asset; keeps the old caveat in `unflag_history`."""
+        signer = validate_human_signer(unflagged_by)
+        if asset_id not in self.data_assets:
+            raise ClaimLedgerError(f"Unknown data_asset {asset_id!r}")
+        if not (note or "").strip():
+            raise ClaimLedgerError("unflag_data_asset requires a non-empty --note explaining why")
+        asset = self.data_assets[asset_id]
+        if asset.status != "flagged":
+            raise ClaimLedgerError(f"data_asset {asset_id!r} is not flagged")
+        history = asset.extras.get("unflag_history")
+        if not isinstance(history, list):
+            history = []
+        history.append({
+            "previous_caveat": asset.caveat,
+            "flagged_by": asset.flagged_by,
+            "flagged_at": asset.flagged_at,
+            "unflagged_by": signer,
+            "unflagged_at": unflagged_at or utc_now_iso(),
+            "note": note.strip(),
+        })
+        asset.extras["unflag_history"] = history
+        asset.status = "ok"
+        asset.caveat = ""
+        asset.flagged_by = None
+        asset.flagged_at = None
         return asset
 
     def resolve_finding(
@@ -1273,8 +1345,10 @@ def compute_claim_hash(
     anchor_method: str | None = None
     prose_hash: str | None = None
 
-    if claim.report:
-        rp = _resolve_contained_path(claim.report, repo_root)
+    rp = _resolve_or_unsafe(claim.report, repo_root, missing) if claim.report else None
+    if claim.report and rp is None:
+        pass
+    elif claim.report:
         sec_text, anchor_method, resolved_line = _extract_claim_section_located(
             rp, claim, report_cache=report_cache
         )
@@ -1294,8 +1368,10 @@ def compute_claim_hash(
 
     script_hashes: dict[str, str | None] = {}
     for s in sorted(set(claim.scripts)):
-        sp = _resolve_contained_path(s, repo_root)
-        if sp.is_file():
+        sp = _resolve_or_unsafe(s, repo_root, missing)
+        if sp is None:
+            script_hashes[s] = None
+        elif sp.is_file():
             script_hashes[s] = _sha256_file(sp, file_cache)
         else:
             script_hashes[s] = None
@@ -1303,8 +1379,10 @@ def compute_claim_hash(
 
     table_hashes: dict[str, str | None] = {}
     for t in sorted(set(claim.tables)):
-        tp = _resolve_contained_path(t, repo_root)
-        if tp.is_file():
+        tp = _resolve_or_unsafe(t, repo_root, missing)
+        if tp is None:
+            table_hashes[t] = None
+        elif tp.is_file():
             table_hashes[t] = _sha256_file(tp, file_cache)
         else:
             table_hashes[t] = None
@@ -1315,8 +1393,10 @@ def compute_claim_hash(
         a = ledger.data_assets[aid]
         path_hash = None
         if a.path:
-            ap = _resolve_contained_path(a.path, repo_root)
-            if ap.is_file():
+            ap = _resolve_or_unsafe(a.path, repo_root, missing)
+            if ap is None:
+                pass
+            elif ap.is_file():
                 path_hash = _sha256_file(ap, file_cache)
             else:
                 missing.append(f"data_asset:{aid}:{a.path}")
@@ -1435,10 +1515,14 @@ def evaluate_ledger(
     report_cache = _report_cache if _report_cache is not None else {}
     order = topological_order(ledger)
 
-    # Fail-closed containment/symlink/special-file check on every declared data_asset path.
+    # Fail-closed containment check on every declared data_asset path. On-disk hazards
+    # (symlinks, special files) only block the claims that use the asset; see compute_claim_hash.
     for asset in ledger.data_assets.values():
         if asset.path:
-            _resolve_contained_path(asset.path, root)
+            try:
+                _resolve_contained_path(asset.path, root)
+            except UnsafePathError:
+                pass
 
     desc = descendant_counts(ledger)
     cmap = ledger.claim_map()
@@ -1507,7 +1591,12 @@ def evaluate_ledger(
             else:
                 reasons.append(f"open_blocker:{fid}")
         for a in unaccepted:
-            if a.accepted_by and a.accepted_digest != a.content_digest():
+            if a.accepted_by and not is_human_signer(a.accepted_by):
+                reasons.append(
+                    f"unaccepted_assumption:{a.id} (signer {a.accepted_by!r} is not accepted as a "
+                    "human reviewer; requires human --by sign-off)"
+                )
+            elif a.accepted_by and a.accepted_digest != a.content_digest():
                 reasons.append(f"stale_assumption_signoff:{a.id} (wording changed; requires human re-sign-off)")
             else:
                 reasons.append(f"unaccepted_assumption:{a.id} (requires human --by sign-off)")
@@ -1562,7 +1651,11 @@ def evaluate_ledger(
         if c.report:
             by_report[c.report].append(c)
     for rep_rel, rclaims in sorted(by_report.items()):
-        rp = _resolve_contained_path(rep_rel, root)
+        try:
+            rp = _resolve_contained_path(rep_rel, root)
+        except UnsafePathError:
+            report_hashes[rep_rel] = None
+            continue
         if rp.is_file():
             report_hashes[rep_rel] = _sha256_file(rp, file_cache)
         else:
@@ -1603,6 +1696,18 @@ def evaluate_ledger(
     )
 
 
+# A conjecture is crystallizable as exploratory, but not when its data or premises are
+# known to be bad: missing or unsafe evidence, a flagged data asset, an open epistemic
+# finding, or a retracted upstream claim.
+_CONJECTURE_BLOCKING_PREFIXES = (
+    "missing:",
+    "flagged_data_asset:",
+    "open_blocker:",
+    "stale_contingent_finding:",
+    "upstream_retracted:",
+)
+
+
 def gate_crystallize(
     ledger: ClaimLedger,
     repo_root: Path,
@@ -1617,11 +1722,16 @@ def gate_crystallize(
         if cid not in ev.claims:
             raise ClaimLedgerError(f"Unknown claim id {cid!r}")
         cev = ev.claims[cid]
-        if cev.effective_state in ("open", "retracted"):
+        conjecture_blockers = (
+            [r for r in cev.reasons if r.startswith(_CONJECTURE_BLOCKING_PREFIXES)]
+            if cev.effective_state == "conjecture"
+            else []
+        )
+        if cev.effective_state in ("open", "retracted") or conjecture_blockers:
             blocked.append({
                 "claim_id": cid,
                 "effective_state": cev.effective_state,
-                "reasons": cev.reasons or [cev.effective_state],
+                "reasons": conjecture_blockers or cev.reasons or [cev.effective_state],
             })
         else:
             caveats = cev.own_assumptions + cev.inherited_assumptions
@@ -1639,6 +1749,7 @@ def gate_crystallize(
                     for a in caveats
                 ],
                 "exploratory": cev.effective_state == "conjecture",
+                "notes": list(cev.reasons),
             })
     return {
         "eligible": len(blocked) == 0,
@@ -2047,7 +2158,10 @@ def _artifacts_newer_than(paths: list[str], repo_root: Path, review_mtime_ns: in
     """Return repo-relative paths modified strictly after `review_mtime_ns`."""
     newer: list[str] = []
     for rel in sorted(set(paths)):
-        p = _resolve_contained_path(rel, repo_root)
+        try:
+            p = _resolve_contained_path(rel, repo_root)
+        except UnsafePathError:
+            continue  # reported as missing:unsafe_path on the claims that use it
         if p.is_file():
             st = _check_regular_file(p, "artifact")
             if st.st_mtime_ns > review_mtime_ns:
@@ -2344,13 +2458,29 @@ def ingest_review(
 
     ev_final = evaluate_ledger(ledger, root_abs, _file_cache=file_cache, _report_cache=report_cache)
 
+    if prior_review is None:
+        # Pin every claim whose evidence this review verifiably saw, not only the --clear
+        # list, so a later re-ingest of the same review can clear a claim once its
+        # blockers are resolved (e.g. accept-assumption + resolve --status accepted_contingent).
+        for cid in ev_final.topo_order:
+            if cid in verified_evidence:
+                continue
+            cev_pin = ev_final.claims[cid]
+            if _evidence_passes_snapshot_and_mtime(cid, cev_pin, cmap[cid]) is None:
+                verified_evidence[cid] = cev_pin.evidence_hash
+
     full_recorded = False
     full_skipped_reason: str | None = None
     if is_full_review:
         all_artifacts = _all_ledger_artifacts(ledger)
-        missing_artifacts = [
-            rel for rel in all_artifacts if not _resolve_contained_path(rel, root_abs).is_file()
-        ]
+        missing_artifacts = []
+        for rel in all_artifacts:
+            try:
+                present = _resolve_contained_path(rel, root_abs).is_file()
+            except UnsafePathError:
+                present = False
+            if not present:
+                missing_artifacts.append(rel)
         newer_artifacts = _artifacts_newer_than(all_artifacts, root_abs, rev_mtime_ns)
         if missing_artifacts:
             full_skipped_reason = f"missing_artifacts:{','.join(missing_artifacts)}"
@@ -2420,6 +2550,11 @@ def _resolve_root_and_path(args: argparse.Namespace) -> tuple[Path, Path]:
     if not path.is_absolute():
         path = root / path
     return root, path
+
+
+def _print_dry_run_note(args: argparse.Namespace) -> None:
+    if not args.write:
+        print("  (dry-run; nothing was saved; pass --write to persist updates)")
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
@@ -2564,8 +2699,7 @@ def _cmd_ingest_review(args: argparse.Namespace) -> int:
             print(f"  [not cleared] {sk['claim_id']}: {sk['reason']}")
         if summary["full_review_skipped"]:
             print(f"  [full review not recorded] {summary['full_review_skipped']}")
-        if not args.write:
-            print("  (dry-run; pass --write to persist updates)")
+        _print_dry_run_note(args)
     return 0
 
 
@@ -2578,6 +2712,7 @@ def _cmd_accept_assumption(args: argparse.Namespace) -> int:
         write=args.write,
     )
     print(f"accepted {args.claim}/{a.id} as contingent (by {a.accepted_by} at {a.accepted_at})")
+    _print_dry_run_note(args)
     return 0
 
 
@@ -2590,6 +2725,20 @@ def _cmd_flag_asset(args: argparse.Namespace) -> int:
         write=args.write,
     )
     print(f"flagged data_asset {asset.id}: {asset.caveat} (by {asset.flagged_by})")
+    _print_dry_run_note(args)
+    return 0
+
+
+def _cmd_unflag_asset(args: argparse.Namespace) -> int:
+    root, path = _resolve_root_and_path(args)
+    _, asset = mutate_ledger(
+        path,
+        root,
+        lambda ledger: ledger.unflag_data_asset(args.asset, unflagged_by=args.by, note=args.note),
+        write=args.write,
+    )
+    print(f"unflagged data_asset {asset.id} (by {args.by.strip()}): {args.note.strip()}")
+    _print_dry_run_note(args)
     return 0
 
 
@@ -2609,6 +2758,7 @@ def _cmd_resolve(args: argparse.Namespace) -> int:
         write=args.write,
     )
     print(f"marked {args.claim}/{f.id} -> {f.status}")
+    _print_dry_run_note(args)
     return 0
 
 
@@ -2672,6 +2822,17 @@ def main(argv: list[str] | None = None) -> int:
     _add_common_flags(p_flag)
     p_flag.add_argument("--write", action="store_true")
     p_flag.set_defaults(func=_cmd_flag_asset)
+
+    p_unflag = sub.add_parser(
+        "unflag-asset",
+        help="human-only release of a flagged data asset (keeps the old caveat in unflag_history)",
+    )
+    p_unflag.add_argument("asset")
+    p_unflag.add_argument("--by", required=True, help="human reviewer name (automated/agent identities rejected)")
+    p_unflag.add_argument("--note", required=True, help="why the flag no longer applies")
+    _add_common_flags(p_unflag)
+    p_unflag.add_argument("--write", action="store_true")
+    p_unflag.set_defaults(func=_cmd_unflag_asset)
 
     p_res = sub.add_parser("resolve", help="mark an attached finding resolved or accepted_contingent")
     p_res.add_argument("claim")

@@ -430,6 +430,17 @@ def check_claim_ledger(target_dir: Path, result: ValidationResult):
         result.error(f".living/claims.json: {exc}")
         return
 
+    # The ledger still loads with an agent-looking signer (that sign-off simply does not
+    # count), but structure validation reports it so a human re-signs.
+    for claim in ledger.claims:
+        for a in claim.assumptions:
+            if a.accepted_by and not claim_ledger.is_human_signer(a.accepted_by):
+                result.error(
+                    f".living/claims.json: claim {claim.id} assumption {a.id} is signed by "
+                    f"automated/agent identity {a.accepted_by!r}; a human must re-sign it "
+                    "with claim_ledger.py accept-assumption --by"
+                )
+
     open_asserted = [
         cid for cid in ev.topo_order
         if ev.claims[cid].declared_state == "asserted"

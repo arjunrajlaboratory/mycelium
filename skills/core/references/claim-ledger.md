@@ -20,7 +20,7 @@ and evaluates deterministically to one of five effective states:
 | --- | --- | --- |
 | `standing` | Reviewed, hash-synced to prose/scripts/tables/assets, zero open epistemic blockers, all upstream premises standing. | Yes |
 | `contingent` | Otherwise cleared, conditioned on one or more **human-accepted** assumptions (own or inherited from an upstream claim). | Yes — **must carry caveats verbatim** |
-| `conjecture` | Explicitly exploratory / unasserted (asserted downstream dependents stay `open` until promoted). | Yes (labeled exploratory) |
+| `conjecture` | Explicitly exploratory / unasserted (asserted downstream dependents stay `open` until promoted). | Yes (labeled exploratory), unless it has missing or unsafe evidence, a flagged `data_asset`, an open epistemic finding, or a retracted upstream claim |
 | `open` | Unreviewed, hash-drifted, missing files/assets, open epistemic finding, unaccepted or edited assumption, flagged `data_asset`, or `open`/`retracted`/`conjecture` upstream premise. | **Blocked** |
 | `retracted` | Withdrawn conclusion (automatically dirties downstream dependents). | **Blocked** |
 
@@ -29,7 +29,20 @@ and evaluates deterministically to one of five effective states:
 - **Transactional locking & containment:** Every `--write` command holds a single
   durable POSIX lock around load → mutate → atomic replace, and rejects symlinks,
   special files, and out-of-repo paths for the ledger, artifacts, and review reports.
-- **Human-only `contingent` sign-off bound to exact wording:** Automated or agent
+  An artifact or data-asset path that is a symlink, passes through a symlinked
+  directory, or is a special file is never read: it becomes a
+  `missing:unsafe_path:` reason on the claims that use it, and other claims are
+  unaffected. Track data kept behind a symlinked directory by `column` and
+  `description` (or a checksum file inside the repository) instead of by `path`.
+- **Dry runs:** Every mutating command (`plan-review`, `ingest-review`,
+  `accept-assumption`, `resolve`, `flag-asset`, `unflag-asset`) saves nothing
+  without `--write` and says so.
+- **Human-only `contingent` sign-off bound to exact wording:** Run
+  `accept-assumption` and `unflag-asset` only after the user has explicitly
+  accepted that exact caveat, or released that flag, in the conversation, and
+  pass the user's own name to `--by`. Never sign on the user's behalf or
+  infer acceptance from silence. The name check is a guard against obvious
+  agent identities, not proof of a human. Automated or agent
   signer identifiers are rejected by `accept-assumption --by`, open refuting
   findings (`refutes_assumption`) block sign-off, editing an assumption's text or
   kind invalidates its prior sign-off, and `resolve --status accepted_contingent`
@@ -114,5 +127,14 @@ python3 "$CLAIM_LEDGER" accept-assumption C8 a1 --by "PI Name" --write
 python3 "$CLAIM_LEDGER" resolve C8 F1 --status accepted_contingent --assumption a1 \
   --review .living/outputs/reviews/YYYY-MM-DD-review.md --write
 python3 "$CLAIM_LEDGER" flag-asset skcm_mut_count --caveat "44% 8-oxoG artifact" --by "PI Name" --write
+python3 "$CLAIM_LEDGER" unflag-asset skcm_mut_count --by "PI Name" \
+  --note "re-called with the artifact filter" --write
 python3 "$CLAIM_LEDGER" gate-crystallize C1 C8
 ```
+
+The first `ingest-review` of a report pins the evidence of every claim whose
+evidence matches the review-time snapshot, so after `accept-assumption` and
+`resolve --status accepted_contingent` you can rerun the same `ingest-review`
+with `--clear C8` to clear C8 without a new review. Unflagging an asset
+restores the claims that depended on it only if nothing else about the asset
+changed since they were cleared; if its file changed, they need review again.

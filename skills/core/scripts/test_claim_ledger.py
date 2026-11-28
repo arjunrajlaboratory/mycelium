@@ -19,6 +19,8 @@ import pytest
 
 import claim_ledger as cl
 
+pytestmark = pytest.mark.platform
+
 
 def _write(path: Path, text: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -255,9 +257,11 @@ def test_symlink_path_escape_fifo_and_invalid_utf8_rejection(tmp_path: Path) -> 
 
     # 3. Symlinked script, absolute path, '..' escape, unreferenced asset escape
     (repo / "analysis").mkdir()
+    # A symlinked script is never read; it blocks only its own claim (missing:unsafe_path).
     (repo / "analysis" / "link.py").symlink_to(outside_py)
-    with pytest.raises(cl.ClaimLedgerError, match="symlink"):
-        cl.evaluate_ledger(cl.ClaimLedger(claims=[cl.Claim(id="C1", title="Sym", scripts=["analysis/link.py"])]), repo)
+    ev_sym = cl.evaluate_ledger(cl.ClaimLedger(claims=[cl.Claim(id="C1", title="Sym", scripts=["analysis/link.py"])]), repo)
+    assert ev_sym.claims["C1"].effective_state == "open"
+    assert any(r.startswith("missing:unsafe_path:") and "symlink" in r for r in ev_sym.claims["C1"].reasons)
 
     with pytest.raises(cl.ClaimLedgerError, match="repo-relative"):
         cl.evaluate_ledger(cl.ClaimLedger(claims=[cl.Claim(id="C1", title="Abs", scripts=[str(outside_py)])]), repo)
@@ -287,8 +291,8 @@ def test_symlink_path_escape_fifo_and_invalid_utf8_rejection(tmp_path: Path) -> 
 
     fifo_script = repo / "analysis" / "pipe.py"
     os.mkfifo(fifo_script)
-    with pytest.raises(cl.ClaimLedgerError, match="special file"):
-        cl.evaluate_ledger(cl.ClaimLedger(claims=[cl.Claim(id="C1", title="Fifo", scripts=["analysis/pipe.py"])]), repo)
+    ev_fifo = cl.evaluate_ledger(cl.ClaimLedger(claims=[cl.Claim(id="C1", title="Fifo", scripts=["analysis/pipe.py"])]), repo)
+    assert any("special file" in r for r in ev_fifo.claims["C1"].reasons)
 
 
 def test_schema_validation_rejects_malformed_types_and_duplicates() -> None:
@@ -1279,3 +1283,145 @@ def test_skills_and_docs_strongly_recommend_claim_ledger() -> None:
 
 
 
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for the PR #186 review
+# ---------------------------------------------------------------------------
+
+
+def _review_with_major(snapshot: str, title: str = "# Review") -> str:
+    return _valid_review(
+        title=title,
+        snapshot=snapshot,
+        findings_body="### Empirical claims & results\n#### Major\n##### F1. Site label unverified\nBody.\n",
+        tally_overrides={"Empirical claims & results": (1, 0)},
+    )
+
+
+def test_documented_contingent_workflow_clears_claim_on_reingest(tmp_path: Path) -> None:
+    """bind F1 -> C2, clear C1, sign a1, resolve F1 contingent, re-ingest --clear C2 (claim-ledger.md)."""
+    repo, ledger = _basic_repo(tmp_path)
+    snap = cl.evaluate_ledger(ledger, repo).full_snapshot_hash
+    rev = _write(repo / ".living" / "outputs" / "reviews" / "r1.md", _review_with_major(snap))
+    first = cl.ingest_review(
+        ledger, rev, repo, bindings=cl.parse_bind_specs(["F1=C2:epistemic"]), clear_claims=["C1"],
+    )
+    assert first["cleared_claims"] == ["C1"]
+    ledger.accept_assumption("C2", "a1", accepted_by="Dr. Rivera")
+    ledger.resolve_finding("C2", "F1", status="accepted_contingent", assumption_id="a1")
+    second = cl.ingest_review(ledger, rev, repo, clear_claims=["C2"])
+    assert second["cleared_claims"] == ["C2"], second["clear_skipped"]
+    assert cl.evaluate_ledger(ledger, repo).claims["C2"].effective_state == "contingent"
+
+
+def test_gate_blocks_conjecture_with_flagged_asset_or_open_finding(tmp_path: Path) -> None:
+    repo, ledger = _basic_repo(tmp_path)
+    ledger.claims.append(
+        cl.Claim(id="C4", title="Exploratory on flagged data", declared_state="conjecture", data_assets=["cohort_mut"])
+    )
+    ledger.claims.append(cl.Claim(
+        id="C5", title="Exploratory with open finding", declared_state="conjecture",
+        findings=[cl.FindingLink(id="F9", summary="Wrong cohort", kind="epistemic", status="open")],
+    ))
+    ledger.claims.append(cl.Claim(id="C6", title="Plain exploratory idea", declared_state="conjecture"))
+    ledger.flag_data_asset("cohort_mut", caveat="44% 8-oxoG artifact", flagged_by="Dr. Rivera")
+
+    gate = cl.gate_crystallize(ledger, repo, ["C4", "C5", "C6"])
+    blocked = {b["claim_id"]: b for b in gate["blocked"]}
+    assert set(blocked) == {"C4", "C5"}
+    assert any("flagged_data_asset:cohort_mut" in r for r in blocked["C4"]["reasons"])
+    assert any("open_blocker:F9" in r for r in blocked["C5"]["reasons"])
+    assert [a["claim_id"] for a in gate["allowed"]] == ["C6"]
+    assert gate["allowed"][0]["exploratory"] is True
+
+
+def test_symlinked_data_directory_only_affects_claims_that_use_it(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    ext = tmp_path / "ext"
+    _write(ext / "big.csv", "a\n1\n")
+    repo.mkdir()
+    (repo / "data").symlink_to(ext, target_is_directory=True)
+    _write(repo / "analysis" / "ok.py", "print(1)\n")
+    ledger = cl.ClaimLedger(
+        data_assets={"big": cl.DataAsset(id="big", path="data/big.csv")},
+        claims=[
+            cl.Claim(id="C1", title="Unrelated", scripts=["analysis/ok.py"]),
+            cl.Claim(id="C2", title="Uses linked data", data_assets=["big"]),
+        ],
+    )
+    ev = cl.evaluate_ledger(ledger, repo)
+    assert not any("unsafe_path" in r for r in ev.claims["C1"].reasons)
+    assert any(r.startswith("missing:unsafe_path:") and "symlink" in r for r in ev.claims["C2"].reasons)
+    gate = cl.gate_crystallize(ledger, repo, ["C1"])
+    assert gate["blocked"][0]["reasons"] == ["unreviewed"]
+
+
+@pytest.mark.parametrize("cmd", [
+    ["accept-assumption", "C2", "a1", "--by", "Dr. Rivera"],
+    ["flag-asset", "cohort_mut", "--caveat", "drift", "--by", "Dr. Rivera"],
+    ["unflag-asset", "cohort_mut", "--by", "Dr. Rivera", "--note", "re-called"],
+])
+def test_mutating_commands_say_dry_run_without_write(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], cmd: list[str]
+) -> None:
+    repo, ledger = _basic_repo(tmp_path)
+    if cmd[0] == "unflag-asset":
+        ledger.flag_data_asset("cohort_mut", caveat="drift", flagged_by="Dr. Rivera")
+        cl.save_ledger(ledger, repo / ".living" / "claims.json", repo)
+    before = (repo / ".living" / "claims.json").read_text(encoding="utf-8")
+    assert cl.main([*cmd, "--repo", str(repo)]) == 0
+    assert "dry-run" in capsys.readouterr().out
+    assert (repo / ".living" / "claims.json").read_text(encoding="utf-8") == before
+
+
+def test_resolve_says_dry_run_without_write(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    repo, ledger = _basic_repo(tmp_path)
+    ledger.get_claim("C1").findings.append(cl.FindingLink(id="F1", summary="x", kind="epistemic"))
+    cl.save_ledger(ledger, repo / ".living" / "claims.json", repo)
+    assert cl.main(["resolve", "C1", "F1", "--repo", str(repo)]) == 0
+    assert "dry-run" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("name", ["Ai Tanaka", "Auto Kim", "Max Claude", "Claude Bernard"])
+def test_human_signer_accepts_real_names(name: str) -> None:
+    assert cl.validate_human_signer(name) == name
+
+
+@pytest.mark.parametrize("name", ["auto", "AI", "claude", "claude-code", "Claude Opus 5"])
+def test_human_signer_still_rejects_automated_names(name: str) -> None:
+    with pytest.raises(cl.ClaimLedgerError):
+        cl.validate_human_signer(name)
+
+
+def test_hand_edited_automated_signer_loads_but_does_not_count(tmp_path: Path) -> None:
+    repo, ledger = _basic_repo(tmp_path)
+    a1 = ledger.get_claim("C2").assumptions[0]
+    raw = ledger.to_dict()
+    raw["claims"][1]["assumptions"][0].update(
+        {"accepted_by": "claude", "accepted_at": "2026-01-01T00:00:00Z", "accepted_digest": a1.content_digest()}
+    )
+    loaded = cl.ClaimLedger.from_dict(raw)
+    reasons = cl.evaluate_ledger(loaded, repo).claims["C2"].reasons
+    assert any(r.startswith("unaccepted_assumption:a1") for r in reasons)
+
+
+def test_unflag_asset_restores_dependent_claims(tmp_path: Path) -> None:
+    repo, ledger = _basic_repo(tmp_path)
+    ledger.accept_assumption("C2", "a1", accepted_by="Dr. Rivera")
+    snap = cl.evaluate_ledger(ledger, repo).full_snapshot_hash
+    rev = _write(repo / ".living" / "outputs" / "reviews" / "r1.md", _valid_review(snapshot=snap))
+    cl.ingest_review(ledger, rev, repo, clear_claims=["C1", "C2", "C3"])
+    assert cl.evaluate_ledger(ledger, repo).claims["C3"].effective_state == "contingent"
+
+    ledger.flag_data_asset("cohort_mut", caveat="batch drift", flagged_by="Dr. Rivera")
+    assert cl.evaluate_ledger(ledger, repo).claims["C3"].effective_state == "open"
+    with pytest.raises(cl.ClaimLedgerError):
+        ledger.unflag_data_asset("cohort_mut", unflagged_by="agent", note="looks fine")
+    with pytest.raises(cl.ClaimLedgerError, match="note"):
+        ledger.unflag_data_asset("cohort_mut", unflagged_by="Dr. Rivera", note=" ")
+    ledger.unflag_data_asset("cohort_mut", unflagged_by="Dr. Rivera", note="drift was a plotting bug")
+    asset = ledger.data_assets["cohort_mut"]
+    assert asset.status == "ok" and asset.caveat == ""
+    assert asset.extras["unflag_history"][-1]["previous_caveat"] == "batch drift"
+    assert cl.evaluate_ledger(ledger, repo).claims["C3"].effective_state == "contingent"
