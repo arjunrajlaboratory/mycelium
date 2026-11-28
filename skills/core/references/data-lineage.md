@@ -583,10 +583,10 @@ load and pass through. `filters_detected` (0.9.7 regex text) is dropped.
 The event's `script`, and `cwd` and `repo_root`, are structured data and
 stay, whether or not they carry evidence. An input or output record's
 `path` and `rel_path` stay when the record has a hash, an observed change
-or a size. Otherwise nothing shows the file was ever there, and both become
-`<v>`. Events recorded before an upgrade get the same treatment
-when a new manifest consolidates them. A manifest without `text_policy` was
-written by 0.9.7 or earlier and still loads.
+or a size. Otherwise nothing shows the file was ever there, and whichever
+of the two is set becomes `<v>`. Events recorded before an upgrade get the
+same treatment when a new manifest consolidates them. A manifest without
+`text_policy` was written by 0.9.7 or earlier and still loads.
 
 Known limits of the allowlist. A secret is kept if it is exactly a
 vocabulary word, a fixed subcommand, a common or command-known option

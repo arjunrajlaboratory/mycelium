@@ -70,7 +70,8 @@ not a claim that all existing code meets them: section 8 lists known gaps.
    section of `skills/core/references/data-lineage.md` documents as kept.
    Read that section as a whole: its detailed rules take precedence over
    its "Known limits of the allowlist" summary. A case it documents as
-   kept is not a finding.
+   kept is not a finding. Widening what that section keeps is a change to
+   this property, and is made in this file first (section 6).
 3. **Hooks stay out of the way.** A hook must not hang, crash the host's
    turn, or block or deny a tool call. Pre-tool hooks only observe;
    Antigravity's answers `allow`, which leaves the decision to the host's
