@@ -6,9 +6,11 @@ description: >
   migrations, session accounting, shell execution detection, data lineage, or
   cross-host compatibility changes in the Mycelium source repository. Apply
   branch-wide error-pattern review, TDD, compatibility checks, and real-host
-  smoke testing. Do not use for maintaining an ordinary Mycelium-enabled
-  project, performing scientific analysis, or responding to an existing Codex
-  PR comment (use codex-review for that).
+  smoke testing. Use it also when rating, triaging, or declining a review
+  finding on Mycelium itself, which docs/threat-model.md governs. Do not use
+  for maintaining an ordinary Mycelium-enabled project, performing scientific
+  analysis, or responding to an existing Codex PR comment (use codex-review
+  for that).
 ---
 
 # Mycelium Development

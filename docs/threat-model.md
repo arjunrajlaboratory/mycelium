@@ -26,7 +26,11 @@ person writing in it.
   for a different kind of object on purpose.
 - **The repository the user chose to work in**, including a `.living/` that
   collaborators committed. It has the trust the host's own "trust this
-  folder" prompt gives it.
+  folder" prompt gives it. This bullet is provisional: the maintainer has
+  not yet decided whether content a collaborator commits is trusted this
+  far. Sections 4(a) and 4(e) follow it, so a finding that turns on hostile
+  collaborator content is declined for now, with a reason that names this
+  open point.
 
 The user's working tree is trusted but not tidy. Expect what real research
 projects contain: FIFOs, symlinks to shared storage, very large files,
@@ -135,9 +139,9 @@ Kinds (a) to (c) have each come up in past reviews.
   form that turns up in real transcripts is realistic input, not this kind.
 - **(d) Other parties.** Another local account, root, malware, a compromised
   host, or a plugin bundle modified after installation.
-- **(e) Authored content.** What the user or agent chooses to say in a
-  note, commit message, or script. How Mycelium handles the file that
-  holds it is still in scope.
+- **(e) Authored content.** What the user, the agent, or a collaborator
+  (section 1) chooses to say in a note, commit message, or script. How
+  Mycelium handles the file that holds it is still in scope.
 
 ## 5. Severity rule
 
@@ -172,7 +176,9 @@ assigns on its own scale is rated again by this table. A note is recorded
 in one line in the pull request and accepted there by the maintainer, which
 is what the merge gate's "lower-priority risk" item asks for. When the only
 failing case of a checklist item is declined or a note, that line is the
-explanation the gate asks for.
+explanation the gate asks for. A gap listed in section 8 is pre-existing:
+it counts as unresolved only for a change that touches it or makes it
+worse.
 
 ## 6. How to use this file
 
@@ -243,6 +249,8 @@ names the main places and is not complete.
 
 Checking this file against the code found places that do not yet meet
 section 2. They are listed here, not fixed, and not rated in this change.
+A listed gap blocks only a change that touches it or makes it worse. Met
+during other work, it is already tracked here and is not reported again.
 This is what review of this file turned up, not an audit.
 
 - **Property 1.** `install_convention.py` and `init_knowledge.py` rewrite a
