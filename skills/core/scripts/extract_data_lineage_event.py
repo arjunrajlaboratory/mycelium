@@ -571,6 +571,7 @@ def _shell_command_starts(command: str, masked: str,
     control = 0
     boundary = "^"
     at_start = True
+    operator_open = False  # `&&`, `||` or `|` with no command after it yet
     index = 0
     while index < length:
         char = masked[index]
@@ -581,6 +582,7 @@ def _shell_command_starts(command: str, masked: str,
                 continue
             if raw not in ";&|()`\n" and visible[index] != " ":
                 starts.append((index, boundary, depth + in_backtick, control))
+                operator_open = False
                 word = _COMMAND_WORD_AT_RX.match(masked, index)
                 if word is not None:
                     if word.group() in _CONTROL_OPEN_WORDS:
@@ -597,8 +599,13 @@ def _shell_command_starts(command: str, masked: str,
             in_backtick = not in_backtick
             boundary, at_start = "`", True
         elif char == "\n":
-            boundary, at_start = "\n", True
+            # `cond &&` at a line end still governs the next line's command
+            # (blank and comment lines between them included).
+            if not operator_open:
+                boundary = "\n"
+            at_start = True
         elif char == ";":
+            operator_open = False
             boundary, at_start = (";;" if masked[index + 1: index + 2] == ";" else ";"), True
             if boundary == ";;":
                 index += 1
@@ -611,9 +618,15 @@ def _shell_command_starts(command: str, masked: str,
                 pass  # `>|`
             elif following == char:
                 boundary, at_start = char * 2, True
+                operator_open = True
+                index += 1
+            elif char == "|" and following == "&":
+                boundary, at_start = "|", True  # `|&`: a pipe of both streams
+                operator_open = True
                 index += 1
             else:
                 boundary, at_start = char, True
+                operator_open = char == "|"
         index += 1
     return starts
 
@@ -696,12 +709,291 @@ def _plain_interpreter_literal(command: str, start: int) -> str | None:
     return value
 
 
+# --- An analysis script named through a literal variable ---
+# `S=scripts/run.py; python "$S"` and `D=scripts; python "$D/run.py"`: the
+# operand shapes modelled are `$S`, `${S}`, `$S/rest`, `${S}/rest` and their
+# double-quoted forms, as the script operand of python, Rscript, `R -f` and
+# `R --file=`. A single-quoted `'$S'` is literal text and matches nothing.
+_SHELL_NAME = r"[A-Za-z_][A-Za-z0-9_]*"
+_SCRIPT_VARIABLE_WORD = (
+    rf'(?P<var_word>"\$(?:\{{(?P<qb>{_SHELL_NAME})\}}|(?P<qn>{_SHELL_NAME}))'
+    r'(?P<qrest>/[^"$`\\\n]*)?"'
+    rf"|\$(?:\{{(?P<b>{_SHELL_NAME})\}}|(?P<n>{_SHELL_NAME}))"
+    r"(?P<rest>/[A-Za-z0-9_./+@%,:=-]*)?)"
+    r"(?=$|[\s;&|)<>])"
+)
+# (pattern, executable group, executable basename, script suffixes)
+_SCRIPT_VARIABLE_PATTERNS = (
+    (re.compile(rf"{_PYTHON_COMMAND}\s+{_PYTHON_FLAGS}{_SCRIPT_VARIABLE_WORD}"),
+     "python_exe", re.compile(_PYTHON_EXE_NAME), (".py",)),
+    (re.compile(rf"(?<![A-Za-z0-9_.-])(?P<rscript_exe>{_R_SCRIPT_EXE})\s+"
+                rf"{_NONTERMINAL_LONG_OPTIONS}{_SCRIPT_VARIABLE_WORD}"),
+     "rscript_exe", re.compile(r"Rscript"), (".R", ".r")),
+    (re.compile(rf"(?<![A-Za-z0-9_.-])(?P<r_exe>{_R_EXE})\s+"
+                rf"{_R_OPTIONS}(?:-f\s+|--file=){_SCRIPT_VARIABLE_WORD}"),
+     "r_exe", re.compile(r"R"), (".R", ".r")),
+)
+_BARE_WORD_BEFORE = r"(?<![^\s;&|()`])"
+_BARE_WORD_AFTER = r"(?=[\s;&|()<>]|$)"
+# Shell text in which no variable's value is followed at all: a function
+# (its body runs wherever it is called), a declaration builtin (namerefs,
+# readonly), arithmetic (`((S++))`), a changed IFS, `{S}>file`.
+# Shell text in which no variable's value is followed at all: a function
+# (its body runs wherever it is called), a declaration builtin (namerefs,
+# readonly), arithmetic (`((S++))`, `$[S=5]`), a changed IFS, `{S}>file`,
+# and any compound command (its nesting is not followed, so an assignment
+# inside one could be taken for a top-level one).
+_VARIABLE_UNTRACKABLE_WORDS = (
+    r"function|declare|typeset|local|readonly|integer|float|setopt|emulate"
+    r"|if|then|elif|else|fi|for|while|until|do|done|case|esac|select|repeat|coproc|\{|\}"
+)
+# Assigning expansions, which run inside double quotes too, so these are
+# looked for in text that keeps quoted words: arithmetic (`$((S=5))`,
+# `$[S=5]`, `${x[S=5]}`, `${x:S=1}`, `test -v "x[S=5]"`) and zsh's
+# `${S::=b.py}`. Also `export -u S` (zsh: upper-case the value).
+_VARIABLE_ASSIGNING_EXPANSION_RX = re.compile(
+    r"\(\(|\$\[|[A-Za-z0-9_]\[|\$\{[^}\n]*:|export[ \t]+-")
+_VARIABLE_UNTRACKABLE_RX = re.compile(
+    rf"{_BARE_WORD_BEFORE}(?:{_VARIABLE_UNTRACKABLE_WORDS}){_BARE_WORD_AFTER}"
+    rf"|(?<![A-Za-z0-9_])IFS(?![A-Za-z0-9_])"
+    rf"|\([ \t]*\)|\(\(|\$\[|\{{{_SHELL_NAME}\}}[<>]"
+    # Other arithmetic contexts (`x[S=7]=1`, `${{x[S=7]}}`, `[[ 0 -eq "S=7" ]]`)
+    # and zsh's assigning expansion (`${{S::=b.py}}`).
+    rf"|\[\[|[A-Za-z0-9_]\[|::="
+)
+# Words that can set a name without spelling it in shell text (`read` sets
+# REPLY, `mapfile` MAPFILE, `printf -vS` S, `source` anything): every value
+# assigned before one is forgotten. `.` as an ordinary argument (`ls .`)
+# forgets too, which only costs a detection.
+_VARIABLE_VOID_ALL_WORDS = (
+    r"eval|source|builtin|command|trap|alias|let|\."
+    r"|read|mapfile|readarray|getopts|wait|printf|print"
+)
+_VARIABLE_VOID_ALL_RX = re.compile(
+    rf"{_BARE_WORD_BEFORE}(?:{_VARIABLE_VOID_ALL_WORDS}){_BARE_WORD_AFTER}"
+)
+# Builtins that set a name given as an argument. A bare name is a mention
+# (`unset S`); a quoted or expanded argument could hide one (`unset "S"`).
+_VARIABLE_SETTER_WORDS = r"export|unset|set"
+_VARIABLE_SETTER_RX = re.compile(
+    rf"{_BARE_WORD_BEFORE}(?:{_VARIABLE_SETTER_WORDS}){_BARE_WORD_AFTER}"
+)
+# Any of those words, to count them with and without quoting: `\source`,
+# `'eval'` and `ev"al"` run the same builtin, and none shows in masked text.
+_VARIABLE_ANY_WORD_RX = re.compile(
+    rf"{_BARE_WORD_BEFORE}(?:{_VARIABLE_UNTRACKABLE_WORDS}|{_VARIABLE_VOID_ALL_WORDS}"
+    rf"|{_VARIABLE_SETTER_WORDS}){_BARE_WORD_AFTER}"
+)
+_SHELL_QUOTING_RX = re.compile(r"""['"\\]""")
+# Names the shell sets on its own (`read` with no name, each `cd`, each
+# command): an assignment in the text is not their last one.
+_SHELL_SET_NAMES = frozenset({
+    "_", "REPLY", "MAPFILE", "COPROC", "PWD", "OLDPWD", "CDPATH", "OPTARG", "OPTIND",
+    "OPTERR", "RANDOM", "SRANDOM", "LINENO", "SECONDS", "EPOCHSECONDS", "EPOCHREALTIME",
+    "PIPESTATUS", "FUNCNAME", "IFS", "PATH", "HOME", "ENV", "COLUMNS", "LINES", "HOSTNAME",
+    "UID", "EUID", "PPID", "SHLVL", "SHELLOPTS", "DIRSTACK", "GROUPS", "HISTCMD",
+    # zsh's (the Bash tool runs the user's shell).
+    "USERNAME", "HISTCHARS", "LOGNAME", "pipestatus", "status", "argv", "path", "cdpath",
+    "fpath", "manpath", "signals", "options", "reply", "match", "mbegin", "mend",
+    "histchars", "ERRNO", "FUNCNEST", "HISTSIZE", "SAVEHIST", "KEYTIMEOUT", "LISTMAX",
+    "MAILCHECK", "TRY_BLOCK_ERROR", "TRY_BLOCK_INTERRUPT", "ZLE_RPROMPT_INDENT",
+    "KEYBOARD_HACK", "TMOUT", "HISTFILESIZE",
+})
+# A command word the text does not spell (`$E args`, `"$LOAD" f`, `{eval,}
+# x`): it may be `eval` or `source`.
+_COMPUTED_WORD_START = frozenset("\"'$\\{`<>")
+_LITERAL_STATEMENT_END_RX = re.compile(r"[ \t]*(?:;(?!;)|\n|&&)")
+_UNQUOTED_EXPANSION_UNSAFE_RX = re.compile(r"[\s*?\[]")
+
+
+def _literal_statement(command: str, start: int) -> tuple[str | None, bool]:
+    """(the literal value at ``start``, just after `NAME=`; whether `&&`
+    ends the statement). The value is None unless the assignment is a whole
+    statement, ended by `;`, a newline or `&&`: a prefix assignment (`S=x
+    cmd`) does not set the name for a later command, and one in a pipeline
+    or background job (`S=x |`, `S=x &`) runs in a subshell. After `&&` the
+    value holds only for the rest of that list, since the list may be
+    backgrounded or piped as a whole (`S=x && job &`)."""
+    literal = _LITERAL_VALUE_RX.match(command, start)
+    if literal is None:
+        return None, False
+    end = _LITERAL_STATEMENT_END_RX.match(command, literal.end())
+    if end is None:
+        return None, False
+    return (next(g for g in literal.groups() if g is not None) or None,
+            end.group().endswith("&&"))
+
+
+def _expand_script_variables(command: str, cwd: Path) -> str:
+    """The command with each variable used as an interpreter's script operand
+    replaced by the literal it was assigned earlier in the same command, so
+    `S=scripts/run.py; python "$S"` is detected as the analysis run that
+    `python scripts/run.py` is. Strictly literal, and never a guess:
+
+    - the value is the LAST assignment to the name before the run, and that
+      assignment is a plain statement `NAME=literal` (bare, single- or
+      double-quoted, optionally `export`ed) with no expansion, substitution,
+      glob, tilde or concatenation in it, at the top level;
+    - an assignment reached through `&&` counts only for a run in the same
+      unbroken `&&` list (the run then implies the assignment happened);
+    - any other unquoted mention of the name (`for S in`, `read S`, `unset`,
+      `S+=`, a conditional, piped or nested assignment) voids it, as do the
+      words listed above for every name;
+    - the run itself is at the top level, outside loops and branches (a
+      later iteration could see another value);
+    - an unquoted `$S` is expanded only when the shell would neither split
+      nor glob the value;
+    - the result, resolved against the effective cwd the way a literal
+      script operand is, is an existing file with the interpreter's script
+      suffix.
+
+    Anything else is left as written (and is recorded as before). This is
+    independent of `_variable_script_path`, which reads `$P/skills/...` for
+    Mycelium's own helpers through the plugin-root pointer. One forward pass
+    over the command."""
+    if "$" not in command or "=" not in command:
+        return command
+    uses: list[tuple[re.Match[str], tuple[str, ...]]] = []
+    for pattern, group, basename, suffixes in _SCRIPT_VARIABLE_PATTERNS:
+        for match in _scan_word_pattern(pattern, command):
+            word = _decode_shell_word(match.group(group))
+            if word is not None and basename.fullmatch(Path(word).name) is not None:
+                uses.append((match, suffixes))
+    if not uses:
+        return command
+    without_heredocs = _blank_heredoc_bodies(command)
+    masked = _unquoted_shell_text(without_heredocs)
+    visible = _strip_unquoted_shell_comments(without_heredocs)
+    if masked is None or visible is None or _VARIABLE_UNTRACKABLE_RX.search(masked):
+        return command
+    if "$'" in visible or '$"' in visible:
+        return command  # ANSI-C and locale quoting are not modelled
+    if _VARIABLE_ASSIGNING_EXPANSION_RX.search(visible):
+        return command
+    if "<<" in command:
+        import io_observer
+
+        if io_observer.read_shell(command).uncertain:
+            return command  # where a heredoc body ends is in doubt
+    if (len(_VARIABLE_ANY_WORD_RX.findall(_SHELL_QUOTING_RX.sub("", visible)))
+            != len(_VARIABLE_ANY_WORD_RX.findall(masked))):
+        return command  # a quoted or escaped spelling of one of those words
+    starts = _shell_command_starts(command, masked, visible)
+    start_offsets = [start[0] for start in starts]
+    mentions = [(m.start(1), m.group(1)) for m in _VAR_MENTION_RX.finditer(masked)]
+    void_all = [m.start() for m in _VARIABLE_VOID_ALL_RX.finditer(masked)]
+    for setter in _VARIABLE_SETTER_RX.finditer(masked):
+        following = bisect.bisect_right(start_offsets, setter.start())
+        end = start_offsets[following] if following < len(start_offsets) else len(command)
+        segment = command[setter.start():end]
+        if "$" in segment or segment != masked[setter.start():end]:
+            void_all.append(setter.start())
+    void_all.sort()
+    uses.sort(key=lambda use: use[0].start())
+
+    values: dict[str, str | None] = {}
+    chained: set[str] = set()  # names set after `&&`: good within that list only
+    consumed = -1  # the offset of the name a modeled assignment just set
+    start_index = mention_index = void_index = 0
+    depth = control = 0
+
+    def forget(limit: int) -> None:
+        nonlocal mention_index, void_index
+        while void_index < len(void_all) and void_all[void_index] <= limit:
+            void_index += 1
+            values.clear()
+            chained.clear()
+        while mention_index < len(mentions) and mentions[mention_index][0] < limit:
+            position, name = mentions[mention_index]
+            mention_index += 1
+            if position != consumed:
+                values[name] = None
+
+    out: list[str] = []
+    last = 0
+    for match, suffixes in uses:
+        limit = match.start()
+        while start_index < len(starts) and starts[start_index][0] <= limit:
+            offset, boundary, depth, control = starts[start_index]
+            start_index += 1
+            forget(offset)
+            if boundary != "&&":
+                for name in chained:
+                    values[name] = None
+                chained.clear()
+            assignment = _VAR_ASSIGNMENT_AT_RX.match(command, offset)
+            if assignment is None:
+                # A redirection may stand first (`2>/dev/null $E args`).
+                if (command[offset] in _COMPUTED_WORD_START
+                        or re.match(r"[0-9]+[<>]", command[offset:offset + 12])):
+                    values.clear()
+                    chained.clear()
+                continue
+            name = assignment.group(1)
+            value, in_list = None, False
+            if boundary in ("^", ";", "\n", "&&") and depth == 0 and control == 0:
+                value, in_list = _literal_statement(command, assignment.end())
+            if value is None:
+                # Not a plain statement: a prefix assignment may stand before
+                # a computed command word (`X=1 $E args`).
+                following = (starts[start_index][0] if start_index < len(starts)
+                             else len(command))
+                if _COMPUTED_WORD_START.intersection(command[assignment.end():following]):
+                    values.clear()
+                    chained.clear()
+            values[name] = value
+            chained.discard(name)
+            if value is not None and (in_list or boundary == "&&"):
+                chained.add(name)
+            consumed = assignment.start(1)
+        forget(limit)
+        if depth or control or match.start("var_word") < last:
+            continue
+        if masked[limit] != command[limit] or visible[limit] != command[limit]:
+            continue  # the interpreter word is quoted, commented or heredoc text
+        before_operand = command[limit:match.start("var_word")]
+        if "\n" in before_operand:
+            continue  # a newline ended the interpreter's command
+        if "$" in before_operand or "`" in before_operand:
+            continue  # a word that may expand to nothing shifts the operand
+        quoted = match.group("qb") or match.group("qn")
+        name = quoted or match.group("b") or match.group("n")
+        value = values.get(name)
+        if value is None or name in _SHELL_SET_NAMES or name.startswith("BASH"):
+            continue
+        if not quoted and _UNQUOTED_EXPANSION_UNSAFE_RX.search(value):
+            continue
+        operand = value + (match.group("qrest") or match.group("rest") or "")
+        if operand.startswith("-") or "\0" in operand or not operand.endswith(suffixes):
+            continue
+        script = Path(operand)
+        if not script.is_absolute():
+            effective_cwd = _command_effective_cwd(command, limit, cwd)
+            if effective_cwd is None or _effective_cwd_unknown(command, limit, cwd):
+                continue
+            script = effective_cwd / script
+        try:
+            if not script.is_file():
+                continue
+        except (OSError, ValueError):
+            continue
+        out.append(command[last:match.start("var_word")])
+        out.append(shlex.quote(operand))
+        last = match.end("var_word")
+    if not out:
+        return command
+    out.append(command[last:])
+    return "".join(out)
+
+
 def _variable_script_path(command: str, offset: int, raw_path: str,
                           cwd: Path | None) -> Path | None:
     """`$P/skills/...` resolved through an assignment earlier in the same
     command: `P=$(cat .mycelium/plugin-root)` (read from the working
     directory) or `P=/literal/path`. None for anything else; this is used
-    only to recognize Mycelium's own helpers, never to infer analysis I/O."""
+    only to recognize Mycelium's own helpers, never to infer analysis I/O
+    (a literal variable naming an analysis script is expanded up front by
+    `_expand_script_variables`)."""
     match = re.fullmatch(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?(/.*)", raw_path)
     if match is None:
         return None
@@ -7646,87 +7938,19 @@ def _names_managed_utility(text: str) -> bool:
     return any(suffix in text for suffix in IGNORED_SCRIPT_SUFFIXES)
 
 
-def _heredoc_delimiter(line: str, index: int) -> tuple[str | None, int]:
-    """Read the delimiter word after `<<` / `<<-` at ``index`` with quote
-    removal (`EOF`, `'EOF'`, `E"OF"`, `\\EOF`), returning (word, end). The
-    word is None when it is missing or a quote does not close on the line."""
-    while index < len(line) and line[index] in " \t":
-        index += 1
-    parts: list[str] = []
-    while index < len(line) and line[index] not in " \t;&|<>()":
-        char = line[index]
-        if char == "\\":
-            parts.append(line[index + 1 : index + 2])
-            index += 2
-        elif char in "'\"":
-            close = line.find(char, index + 1)
-            if close < 0:
-                return None, len(line)
-            parts.append(line[index + 1 : close])
-            index = close + 1
-        else:
-            parts.append(char)
-            index += 1
-    word = "".join(parts)
-    return (word or None), index
-
-
-def _heredoc_starts(line: str, quote: str | None) -> tuple[list[tuple[str, bool]], str | None]:
-    """Heredoc delimiters opened by unquoted `<<` on one line, in order, and
-    the quote still open at its end. ``quote`` is the quote open at its
-    start, so a quoted multi-line argument that shows `cat <<EOF` opens
-    nothing."""
-    starts: list[tuple[str, bool]] = []
-    index = 0
-    while index < len(line):
-        char = line[index]
-        if quote is None:
-            if char == "\\":
-                index += 2
-                continue
-            if char in "'\"":
-                quote = char
-            elif char == "#" and (index == 0 or line[index - 1] in " \t;&|()"):
-                break
-            elif line.startswith("<<<", index):
-                index += 3  # a here-string: its word is data, not a delimiter
-                continue
-            elif line.startswith("<<", index):
-                strip_tabs = line.startswith("<<-", index)
-                word, index = _heredoc_delimiter(line, index + (3 if strip_tabs else 2))
-                if word is not None:
-                    starts.append((word, strip_tabs))
-                continue
-        elif char == quote:
-            quote = None
-        elif quote == '"' and char == "\\":
-            index += 1
-        index += 1
-    return starts, quote
-
-
 def _blank_heredoc_bodies(command: str) -> str:
     """The command with heredoc body lines blanked, offsets preserved.
 
     A body is data for the program reading it (a script, a README), not
     shell text, so `cat > NOTES.md <<EOF` followed by `python fit.py` names
-    no run. Quote state carries across lines. One pass: linear.
+    no run. The reader is the observer's, so the two cannot disagree about
+    where a body is.
     """
-    lines = command.split("\n")
-    pending: list[tuple[str, bool]] = []
-    quote: str | None = None
-    for number, line in enumerate(lines):
-        if pending:
-            delimiter, strip_tabs = pending[0]
-            candidate = line.lstrip("\t") if strip_tabs else line
-            if candidate == delimiter:
-                pending.pop(0)
-            # The terminator is not shell text either (`R` closing a heredoc
-            # is not an R run).
-            lines[number] = " " * len(line)
-            continue
-        pending, quote = _heredoc_starts(line, quote)
-    return "\n".join(lines)
+    if "<<" not in command:
+        return command
+    import io_observer
+
+    return io_observer.blank_heredoc_bodies(command)[0]
 
 
 def _interpreter_runs_named(command: str, cwd: Path) -> list[str]:
@@ -9348,6 +9572,8 @@ def main() -> int:
     # record keeps the command as written.
     args.recorded_bash_cmd = args.bash_cmd
     args.bash_cmd = _expand_interpreter_variables(args.bash_cmd)
+    # Likewise `S=scripts/run.py; python "$S"` is read as the literal run.
+    args.bash_cmd = _expand_script_variables(args.bash_cmd, Path(args.cwd))
     if args.data_command_to is not None and not (
         args.check_execution and args.host and args.host_session_id
     ):

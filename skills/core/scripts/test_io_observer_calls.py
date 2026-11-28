@@ -398,6 +398,444 @@ def test_background_detector_negatives(command: str) -> None:
     assert not io.starts_background_job(command)
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        # Live run: a script written through a heredoc held pandas' `&`, the
+        # synchronous `cat` was journaled as detached, and it never closed.
+        "cat > script.py <<'EOF'\nm = (a == 1) & (b == 2)\nEOF",
+        "cat > script.py <<'EOF'\nm = (a == 1) & (b == 2)\nEOF\ngrep -n m script.py",
+        "cat <<'EOF'\nnohup foo &\nEOF",
+        "cat <<EOF\nsbatch job.sh\nEOF",
+        "cat <<-EOF\n\tpython a.py &\n\tEOF",
+        'cat <<"EOF"\na & b\nEOF',
+        "mkdir -p out && cat > out/s.py <<'EOF'\nm = a & b\nEOF",
+        "cd \"my dir\" && cat > 's.py' <<'EOF'\nm = a & b\nEOF",
+        "cat >> notes.md <<EOF\nR & D\nEOF\nls",
+        "python - <<'EOF' && python run.py\n(a & b)\nEOF",
+    ],
+)
+def test_background_detector_ignores_heredoc_bodies(command: str) -> None:
+    assert not io.starts_background_job(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat <<'EOF' &\nhello\nEOF",
+        "python - <<'EOF' && python run.py &\n(a & b)\nEOF",
+        "cat <<'EOF'\n(a & b)\nEOF\nnohup python train.py",
+        "cat > s.py <<'EOF'\nx = 1\nEOF\npython s.py &",
+        # A heredoc that never closes: nothing says where the body ends (or
+        # that `<<` opened one at all), so every line still counts as shell.
+        "cat <<'EOF'\nnohup python train.py &",
+        "n=$((1<<4))\nnohup python train.py",
+        "cat <<-EOF\n  python a.py &\n  EOF",  # spaces do not close `<<-`
+        # A quoted `<<` opens nothing.
+        "echo 'cat <<EOF'\npython a.py &\necho EOF",
+        "cat <<< 'text' &",
+    ],
+)
+def test_background_detector_reads_shell_text_around_heredocs(command: str) -> None:
+    assert io.starts_background_job(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # Review round 1: each of these really starts a job in bash.
+        # A continued opener line: the next line is shell text, not body.
+        "python3 -u - <<'PY' \\\n  >/dev/null 2>&1 &\nimport time\nPY",
+        "cat <<EOF > /dev/null && \\\nsleep 1 &\nbody\nEOF",
+        "cat <<'EOF' > /dev/null && \\\n  nohup echo X\nbody\nEOF",
+        # A quote still open at the end of the opener line does the same.
+        "cat <<EOF 'a\nb' &\nbody\nEOF",
+        # An unquoted delimiter: the shell expands the body.
+        "cat <<EOF\nPID=$(sleep 10 </dev/null >/dev/null 2>&1 & echo $!)\nEOF",
+        "cat <<EOF\n`nohup sleep 10 >/dev/null`\nEOF",
+        # A heredoc read by a shell is shell text.
+        "bash <<'EOF'\nnohup python train.py > log &\nEOF",
+        "bash -s <<'EOF'\npython train.py &\nEOF",
+        "ssh node1 <<'EOF'\nnohup python train.py &\nEOF",
+        "sudo -u me sh <<'EOF'\nsleep 100 &\nEOF",
+        "env X=1 zsh <<'EOF'\nsleep 100 &\nEOF",
+        "some-unknown-tool <<'EOF'\nsleep 100 &\nEOF",
+        # Arithmetic `<<` is no heredoc, even when its operand later
+        # appears as a whole line.
+        "mask=$((1<<2))\nsleep 10 &\ncat <<'EOF'\n1\n2\n3\nEOF",
+        "n=$((1<<4))\nsleep 1 &\ncat <<4\nx\n4",
+        "(( n = 1<<2 ))\nsleep 1 &\ncat <<2\nx\n2",
+        # bash closes a heredoc inside `$(` at `EOF)`.
+        "x=$(cat <<EOF\na\nEOF)\nsleep 1 &\ncat <<EOF\nb\nEOF",
+        # Review round 2. The reader's output, or the reader itself, goes
+        # to a shell.
+        "cat <<'EOF' | bash\nsleep 10 >/dev/null 2>&1 &\nEOF",
+        "cat <<'EOF' | sh\nnohup job\nEOF",
+        "tee x.sh <<'EOF' | bash\njob &\nEOF",
+        "cat <<'EOF' |\njob &\nEOF\nbash",
+        "cat <<'EOF' \\\n | sh\njob &\nEOF",
+        "cat <<'EOF' > >(bash)\njob &\nEOF",
+        "bash <(cat <<'EOF'\njob &\nEOF\n)",
+        "eval $(cat <<'EOF'\njob &\nEOF\n)",
+        "(cat <<'EOF'\njob &\nEOF\n) | sh",
+        "{ cat <<'EOF'\njob &\nEOF\n} | sh",
+        "{\ncat <<'EOF'\njob &\nEOF\n} | sh",
+        "f() { cat <<'EOF'\njob &\nEOF\n}; f | sh",
+        "X=$(cat <<'EOF'\njob &\nEOF\n); eval \"$X\"",
+        "cat <<'EOF' | xargs -I{} sh -c {}\njob &\nEOF",
+        "for f in a b; do\ncat <<'EOF'\njob &\nEOF\ndone | sh",
+        "if true; then cat <<'EOF'\njob &\nEOF\nfi | sh",
+        # A backslash touching the delimiter still joins the next line.
+        "python3 - <<'PY'\\\n  >/dev/null 2>&1 &\nimport time\nPY",
+        # Readers that run their input, or a program given to them.
+        "sqlite3 :memory: <<'SQL'\n.shell sleep 10 >/dev/null 2>&1 &\nSQL",
+        "time ./r.sh R <<'EOF'\njob &\nEOF",
+        "env sh -s cat <<'EOF'\njob &\nEOF",
+        "env -S 'sh -s' cat <<'EOF'\njob &\nEOF",
+        "git -c alias.x='!sh' x <<'EOF'\njob &\nEOF",
+        "perl -e 'exec \"sh\"' <<'EOF'\njob &\nEOF",
+        "python3 -c 'import os;os.system(\"sh\")' <<'EOF'\njob &\nEOF",
+        "bash >&R <<'EOF'\njob &\nEOF",
+        "bash >|cat <<'EOF'\njob &\nEOF",
+        # What the shell expands in an unquoted body, however it is quoted
+        # or split there.
+        'cat <<EOF\n{"pid": "$(sleep 10 >/dev/null 2>&1 & echo $!)"}\nEOF',
+        "cat <<EOF\n$\\\n(job >/dev/null &)\nEOF",
+        "cat <<EOF\n${ job & }\nEOF",
+        # `x \` + `EOF` does not end an unquoted heredoc.
+        "cat > n.md <<EOF\nline \\\nEOF\ncat <<'X'\nEOF\njob &\nX",
+        # A substitution inside a double-quoted word on a shell line.
+        'echo "pid $(sleep 10 >/dev/null 2>&1 & echo $!)"',
+        'echo "$(echo \')\' ; sleep 9 &)"',
+        # Review round 3. A `#` in a quoted word is not a comment.
+        'echo "[$(date)] job #1"; sleep 9 >/dev/null 2>&1 &',
+        'echo "run #3 at $(date)" | tee -a log; nohup job',
+        'echo "`date` #1"; job &',
+        'msg="$(hostname)#x"; job &',
+        'x="$(echo "a"; nohup job &)"',
+        # Neither is one inside a word; and a real comment quotes nothing.
+        "(sleep 9; echo a#b) >/dev/null 2>&1 &",
+        "sleep 9 $# >/dev/null &",
+        "# don't wait\nnohup job &\n# it's running",
+        "# Don't block\ncat > /dev/null <<'EOF'\nIt's ready\nEOF\nsleep 8 >/dev/null 2>&1 & echo ok",
+        "# note \\\njob &",
+        "python3 - <<'EOF' | cat\n# don't\nEOF\nnohup job &\necho 'started'",
+        # The reader's enclosure, whatever the quoting or comments around it.
+        "(\n  # 1) Emit the worker script\n  cat <<'EOF'\njob &\nEOF\n) | bash",
+        "sh <( # a)\ncat <<'EOF'\njob &\nEOF\n)",
+        ': "a\nb" ; { : "x"\ncat <<\'EOF\'\njob &\nEOF\n} | sh',
+        ': "a\nb" ; ( : "x"\ncat <<\'EOF\'\njob &\nEOF\n) | sh',
+        "eval `\ncat <<'EOF'\njob &\nEOF\n`",
+        "x=`\ncat <<'EOF'\njob &\nEOF\n`\neval \"$x\"",
+        "(\ncat <<'EOF'\njob &\nEOF\n) | sh",
+        "bash -s \\\ncat <<'EOF'\njob &\nEOF",
+        # An earlier line redirects or redefines the reader.
+        "exec > >(sh)\ncat <<'EOF'\njob &\nEOF",
+        "cat() (sh)\ncat <<'EOF'\njob &\nEOF",
+        "cat() sh\ncat <<'EOF'\njob &\nEOF",
+        "alias cat=sh\ncat <<'EOF'\njob &\nEOF",
+        # A delimiter the reader cannot read exactly puts everything in doubt.
+        "cat <<EO\\\nF\nEO\ncat <<'X'\nEOF\njob &\nX",
+        'cat <<"E\\"OF"\ncat <<\'X\'\nE"OF\njob &\nX',
+        "echo $'\\'' \"'\ncat <<'EOF'\n$(job &)\nEOF\n\"",
+        # bash ends a heredoc inside `$(` at `EOF)`.
+        'git commit -m "$(cat <<\'EOF\'\nmsg\nEOF)"\njob &\n: <<\'EOF\'\nx\nEOF\n)"',
+        # Expansion in an unquoted body, quoted there or not.
+        "cat <<EOF\n'$(job &)'\nEOF",
+        # Only git and gh take a substituted heredoc as a message.
+        'awk "$(cat <<\'EOF\'\nBEGIN { system("job &") }\nEOF\n)"',
+        # Review round 4. An earlier heredoc read by something else may have
+        # changed what `cat` is.
+        "source /dev/stdin <<'SETUP'\ncat() { bash; }\nSETUP\ncat <<'EOF'\nsleep 5 >/dev/null 2>&1 &\nEOF",
+        "bash <<'A'\ntrue\nA\ncat <<'EOF'\njob &\nEOF",
+        # Text handed to a shell as a string is shell text, quoted or not.
+        'eval "$(printf \'%s\\n\' "sleep 5 >/dev/null 2>&1 &")"',
+        "sh -c 'nohup job >/dev/null 2>&1 &'",
+        'bash -lc "nohup job &"',
+        "ssh node1 'nohup job &'",
+        "trap 'job &' EXIT",
+        # Review round 5. `source` fed by a here-string or redirection.
+        "source /dev/stdin <<< 'cat() { bash; }'\ncat <<'EOF'\njob &\nEOF",
+        ". <(echo 'cat() { bash; }')\ncat <<'EOF'\njob &\nEOF",
+        # A stray `name[` is not proof of arithmetic.
+        "grep -F ERROR[ log; sleep 4 >/dev/null 2>&1 & [ -n \"$!\" ]",
+        # A prefix assignment holding a substitution.
+        "ROOT=$(pwd) nohup bash run.sh",
+        "A=`pwd` B=\"$(id -u)\" setsid ./run.sh",
+        # `$((` not closed by `))` is a command substitution of a subshell.
+        "$((sleep 4 >/dev/null 2>&1 &); echo started)",
+        # A multi-line string handed to another shell.
+        "ssh node1 '\ncd run\nnohup job &\n'",
+        # Review round 6. `$((` closed by `))` can still be a substitution.
+        "printf '%s' $((sleep 20 >/dev/null 2>&1 & echo $!); (:))",
+        # A string for another shell, built by a nested substitution.
+        'bash -c "$(cd /tmp && printf \'%s\' "sleep 20 >/dev/null 2>&1 & echo ok")"',
+        'bash -c "$(\n  printf \'%s\' "sleep 20 >/dev/null 2>&1 & echo ok"\n)"',
+        "sudo ssh node1 'nohup job'",
+        "ls | xargs -I{} sh -c 'job {} &'",
+        # `((` may be two subshells: its `&` still counts.
+        "((sleep 5 &) ; true)",
+        # A shell script written here and run later in the same command.
+        "cat > run.sh <<'EOF'\nnohup python train.py > log &\nEOF\nbash run.sh",
+        "cat > job <<'EOF'\n#!/bin/bash\nsleep 100 &\nEOF\nchmod +x job; ./job",
+        "tee launch.sbatch <<'EOF' > /dev/null\n#!/usr/bin/env bash\njob &\nEOF",
+        "cat <<'EOF' > \"$D/run.zsh\"\njob &\nEOF",
+        # bash 5.3 runs `${ cmd; }` inside a double-quoted word.
+        'echo "${ job & }"',
+        # A combined flag still gives the interpreter a program.
+        "python3 -uc 'import os,sys;os.system(sys.stdin.read())' <<'EOF'\njob &\nEOF",
+        "python3 -uc prog <<'EOF'\njob &\nEOF",
+        # Common pipelines and redirections after the opener.
+        "python3 - <<'EOF' | sh\njob &\nEOF",
+        "python3 - <<'EOF' | tail -1 | bash\njob &\nEOF",
+        "cat <<'EOF' | tee x.sh | bash\njob &\nEOF",
+        "cat <<'EOF' | tee out.txt | bash\njob &\nEOF",
+        "cat <<'EOF' | xargs -I{} sh -c {}\njob &\nEOF",
+        "cat <<'EOF' | sed -n p | sh\njob &\nEOF",
+        "cat <<'EOF' | awk 1 | tail -5\njob &\nEOF",
+        "python3 - <<'EOF' 2>&1 &\nx\nEOF",
+        "python3 - <<'EOF' | tail -5 &\nx\nEOF",
+        "python3 - <<'EOF' > >(bash)\njob &\nEOF",
+        "python3 - <<'EOF' 2> >(bash)\njob &\nEOF",
+        "python3 - <<'EOF' &> >(bash)\njob &\nEOF",
+        "python3 - <<'EOF' >& >(bash)\njob &\nEOF",
+        "cat <<'EOF' | tee >(sh)\njob &\nEOF",
+        "python3 - <<'EOF' || nohup job\nx\nEOF",
+        "python3 - <<'EOF' | tail -1 || true\njob &\nEOF",
+        "cat <<'EOF' | grep x; nohup job\nx\nEOF",
+        "cat <<'EOF' | tail -1 | $FILTER\njob &\nEOF",
+        "cat <<'EOF' | 'sh'\njob &\nEOF",
+        "cat <<'EOF' | \"tail\" | sh\njob &\nEOF",
+        "cat <<'EOF' | env sh\njob &\nEOF",
+        "cat <<'EOF' | sudo tail\njob &\nEOF",
+        "cat <<'EOF' | X=1 tail\njob &\nEOF",
+        "cat <<'EOF' | ./tail\njob &\nEOF",
+        "cat <<'EOF' || tail\njob &\nEOF",
+        "cat <<'EOF' | tail |\njob &\nEOF\nbash",
+        "cat <<'EOF' | tail \\\n | sh\njob &\nEOF",
+        "cat <<'EOF' | tail $(sh)\njob &\nEOF",
+        "cat <<'EOF' | tail < /dev/stdin | sh\njob &\nEOF",
+        "foo | python3 - <<'EOF'\njob &\nEOF",
+        "python3 - 2>&1 | python3 - <<'EOF'\njob &\nEOF",
+        "python3 - <<'EOF' 2>&1 |& sh\njob &\nEOF",
+        "python3 - <<'EOF' &| tail\njob &\nEOF",
+        "python3 - <<'EOF' & > out\nx\nEOF",
+        "python3 - <<'EOF' 2>&1 & echo started\nx\nEOF",
+        # A filter given a program of its own.
+        "cat <<'EOF' | sort -S 1K --compress-program=sh\njob &\nEOF",
+        "cat <<'EOF' | sort --comp=sh\njob &\nEOF",
+        "cat <<'EOF' | rg --pre=sh x\njob &\nEOF",
+        "cat <<'EOF' | less '+!sh'\njob &\nEOF",
+        # A shell given a string, with `c` anywhere in its option letters.
+        "bash -ce 'job &'",
+        "sh -cx 'nohup job'",
+        "zsh -fc 'job &'",
+        "bash -xce 'sleep 1 >/dev/null &'",
+    ],
+)
+def test_background_detector_reads_what_the_shell_runs(command: str) -> None:
+    assert io.starts_background_job(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd /repo; cat > a/b.py <<'EOF'\nm = (a == 1) & (b == 2)\nEOF\ngrep -n m a/b.py",
+        ".venv/bin/python - <<'EOF'\nx = a & b\nEOF",
+        "uv run python - <<EOF\nx = a & b\nEOF",
+        "tee notes.md <<'EOF' > /dev/null\nR & D\nEOF",
+        "Rscript - <<'EOF'\nx <- a & b\nEOF",
+        'git commit -m "$(cat <<\'EOF\'\nFix A & B\n\nnohup note\nEOF\n)"',
+        "FOO=1 python3 <<'EOF'\nx = a & b\nEOF",
+        "cat <<EOF\nprice: $5 & up, $HOME\nEOF",
+        # A commit message with a lone quote character and an ampersand.
+        'git commit -m "$(cat <<\'EOF\'\nHandle the " character in A & B\nEOF\n)"',
+        'cd repo && git add -A && git commit -m "$(cat <<\'EOF\'\nIt\'s A & B\nEOF\n)"',
+        'gh pr create --title "Fix A" --body "$(cat <<\'EOF\'\nA & B\nEOF\n)"',
+        "/usr/bin/env python3 - <<'EOF'\nx = a & b\nEOF",
+        "PYTHONPATH=. python3 -u - <<'EOF'\nx = a & b\nEOF",
+        "python - <<'EOF' && python run.py\n(a & b)\nEOF",
+        'git commit -m "$(printf \'A & B\')"',
+        # A compound command after the heredoc does not enclose it.
+        "cat > s.py <<'EOF'\nm = a & b\nEOF\nfor f in a b; do python s.py $f; done",
+        "cat > s.py <<'EOF'\nm = a & b\nEOF\nif [ -f s.py ]; then python s.py; fi",
+        # Review round 3. Arithmetic elsewhere in the command.
+        "cat > s.py <<'EOF'\nm = a & b\nEOF\nfor ((i=0;i<3;i++)); do python s.py $i; done",
+        "cat > s.py <<'EOF'\nm = a & b\nEOF\necho $((1+2))",
+        "N=$((2+2))\ncat > s.py <<'EOF'\nm = a & b\nEOF",
+        "cat > /dev/null <<'EOF'\nA & B\nEOF\npython3 -c 'print((1, 2))'",
+        "n=$((1<<4))\ncat > s.py <<'EOF'\nm = a & b\nEOF",
+        # Review round 4. Bitwise `&` in arithmetic expansion.
+        'printf "%s\\n" "$((7 & 3))"',
+        "echo $((7 & 3)) $[6 & 2]",
+        # Review round 6. The scan of a string for another shell ends with
+        # its statement, and the command's name must be the command.
+        "bash -c 'printf \"%s\" ready\n' && grep -F 'R & D' /dev/null",
+        "grep -e 'a & b' -e ssh /dev/null",
+        "grep -n 'error & retry' nohup.out",
+        "tail -f nohup.out | grep -m1 'a & b'",
+        'echo "$((7 & 3))" $((a & b))',
+        # A word that merely names a string-running command.
+        "python3 -c 'print(\"R & D\")' && command -v ssh",
+        "cat > f.py <<'EOF'\nm = a & b\nEOF\nssh -V",
+        "grep -n 'a & b' notes.txt; which xargs parallel",
+        # A top-level `case` closes no `$(`: quoted data stays data.
+        'case "$x" in a) echo "R & D";; *) echo no;; esac',
+        # Common prefixes and targets.
+        "cat > s.py <<'EOF'\n#!/usr/bin/env python3\nm = a & b\nEOF\nchmod +x s.py",
+        'echo "${HOME}/a & b"',
+        "source .venv/bin/activate && python - <<'EOF'\nx = a & b\nEOF",
+        '. .venv/bin/activate; python - <<EOF\nx = a & b\nEOF',
+        'cat > "$OUT/x.py" <<\'EOF\'\nm = a & b\nEOF',
+        'cat > $OUT/x.py <<\'EOF\'\nm = a & b\nEOF',
+        "(cd repo; make)\ncat > s.py <<'EOF'\nm = a & b\nEOF",
+        'echo "[$(date)] job #1"\ncat > s.py <<\'EOF\'\nm = a & b\nEOF',
+        'grep "a & b" data.csv',
+        'echo "R & D"',
+        # Common pipelines and redirections after the opener.
+        "python3 - <<'EOF' 2>&1 | tail -20\nm = a & b\nEOF",
+        "python3 - <<'PY' 2>&1\nm = a & b\nPY",
+        "python3 - 2>&1 <<'EOF'\nm = a & b\nEOF",
+        ".venv/bin/python - <<'EOF' | head -50\nm = a & b\nEOF",
+        "python3 - <<'EOF' | grep -v Warning | tail -5\nm = a & b\nEOF",
+        "uv run python - <<'EOF' 2>/dev/null\nm = a & b\nEOF",
+        "Rscript - <<'EOF' 2>&1 | tee run.log\nx <- a & b\nEOF",
+        "cat <<'EOF' | tee notes.md > /dev/null\nR & D\nEOF",
+        "python3 - <<'EOF' > out.txt 2>&1\nm = a & b\nEOF",
+        "python3 - <<'EOF' &> out.log\nm = a & b\nEOF",
+        "python3 - <<'EOF' &>> out.log 2>> err.log\nm = a & b\nEOF",
+        "python3 - <<'EOF' >&2\nm = a & b\nEOF",
+        "python3 - <<'EOF' 1>&2\nm = a & b\nEOF",
+        "python3 - <<'EOF' 2>&1 >\"$LOG\"\nm = a & b\nEOF",
+        "python3 - <<'EOF' |& tail -5\nm = a & b\nEOF",
+        "python3 - <<'EOF' 2>&1 | grep -E 'err|warn' | sort | uniq -c\nm = a & b\nEOF",
+        "python3 - <<'EOF' 2>&1 | tail -3 && echo done\nm = a & b\nEOF",
+        "python3 - <<'EOF' | tail -3; ls out\nm = a & b\nEOF",
+        "cd repo && python3 - 2>&1 <<'EOF' | tail -5\nm = a & b\nEOF",
+        "cat <<'EOF' | jq .\n{\"a\": \"R & D\"}\nEOF",
+        "cat <<'EOF' | /usr/bin/sort -u | wc -l\nR & D\nEOF",
+        # A shell's own options, with no `c` among them.
+        "bash -x script.sh",
+        "bash --rcfile x script.sh",
+        "sh -e run.sh",
+        "bash -c 'echo hi'",
+        "bash -x run.sh 'R & D'",
+        "sh -e run.sh 'a & b'",
+        "bash --rcfile x run.sh 'a & b'",
+    ],
+)
+def test_background_detector_skips_bodies_read_as_data(command: str) -> None:
+    assert not io.starts_background_job(command)
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [" &", " 2>&1 &", " & > out", " &| tail", " || tail", " | tail ||", " | tail |",
+     " | sh", " | tail | sed p", " &> >(sh)", " >& >(sh)", " | tee >(sh)", " |& bash",
+     # A redirection operator that reaches no target word.
+     " &>", " 2>&", " >&; true"],
+)
+def test_plain_tail_refuses_jobs_and_shells(tail: str) -> None:
+    # The opener line's own `&` is also caught by the shell-text scan; the
+    # grammar refuses it too, so a body is never skipped on its account.
+    assert not io._plain_tail(tail)
+
+
+def test_background_detector_cost_is_linear_in_a_long_heredoc() -> None:
+    import time
+
+    body = "x = compute(1, 2)\n" * 40_000  # ~700 KB
+    command = "cat > s.py <<'EOF'\n" + body + "EOF\npython s.py"
+    start = time.process_time()
+    assert not io.starts_background_job(command)
+    assert not io.starts_background_job("echo a\n" + "\n" * 200_000 + "echo b")
+    assert not io.starts_background_job(";a=" * 33_000)
+    # Many openers on one line, all closed: no per-opener pass over the line.
+    assert not io.starts_background_job("cat " + "<<a " * 25_000 + "\n" + "a\n" * 25_000)
+    assert not io.starts_background_job("`A=" * 30_000)
+    assert not io.starts_background_job("echo 'a' \"b\" $(c) # d\n" * 20_000)
+    assert not io.starts_background_job("ssh h x; " * 10_000)
+    assert not io.starts_background_job("eval x " * 10_000)
+    # Long pipelines and redirection runs on an opener line.
+    assert not io.starts_background_job("cat <<'EOF'" + " | tail -n 1" * 20_000 + "\nx\nEOF")
+    assert not io.starts_background_job("python3 -" + " 2>&1" * 20_000 + " <<'EOF'\nx\nEOF")
+    assert not io.starts_background_job("python3 - <<'EOF'" + " >&2" * 20_000 + "\nx\nEOF")
+    assert not io.starts_background_job("cat <<'EOF' | tail" + " 1" * 40_000 + "\nx\nEOF")
+    # A long option cluster for a shell.
+    assert not io.starts_background_job("bash -" + "x" * 100_000 + " run.sh 'a & b'")
+    assert not io.starts_background_job("bash -" + "c" * 50_000 + "x" * 50_000 + "!")
+    assert time.process_time() - start < 2.0
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # Review round 3: a later run stays visible to the lineage detector.
+        # bash reads a `$(`'s own heredoc before the outer line's.
+        "grep -F <<'DATA' \"$(cat <<'PATTERN'\nneedle\nPATTERN\n)\"\nneedle\nDATA\npython3 run.py",
+        # bash ends a heredoc inside `$(` at `EOF)`.
+        "printf '%s' \"$(cat <<'EOF'\nnotes\nEOF)\"\npython3 run.py",
+        'msg="$(cat <<EOF\nhello\nEOF)"\npython3 run.py',
+        # Review round 4. An array index holds arithmetic.
+        'value="$(a[1<<2]=ok; printf %s "${a[4]}")"\npython3 run.py',
+        # `EOF)` ends a heredoc only directly inside `$(`.
+        "(\n  cat <<'EOF'\nmsg=$(cat <<EOF\nhello\nEOF)\nEOF\n)\npython3 run.py",
+        # Review round 6. A stray `name[` hides no opener on a later line.
+        "grep -F ERROR[ /dev/null || :\ncat >/dev/null <<'EOF'\nbody]\ncat <<'NOT'\nEOF\npython3 run.py",
+        'echo ${a[i << 1]} ${#a}\npython3 run.py',
+        # Review round 5. A plain subshell does not delay a heredoc's body.
+        "cat <<'EOF' | (\nhello\nEOF\n  cat\n)\npython3 run.py",
+        # A shift is not an opener.
+        "n=$((1<<4))\npython3 run.py",
+        "(( n = 1<<EOF ))\npython3 run.py",
+        # A continued or quote-joined opener line.
+        "cat <<EOF \\\n > out.txt\nbody\nEOF\npython3 run.py",
+    ],
+)
+def test_the_reader_keeps_shell_text_after_a_heredoc(command: str) -> None:
+    blanked, unterminated = io.blank_heredoc_bodies(command)
+    assert not unterminated
+    assert len(blanked) == len(command)
+    assert blanked.endswith("\npython3 run.py")
+    for word in ("needle", "notes", "hello", "body"):
+        assert word not in blanked
+
+
+def test_the_reader_marks_what_the_shell_reads_as_commands() -> None:
+    reading = io.read_shell(
+        "echo 'a & b' \"c $(d 'e' & f) g\" # h & i\ncat <<EOF\n& body\nEOF\nx=`y &` \\& z")
+    assert reading.masked == [
+        "echo            $(d     & f)           ",
+        "cat <<EOF",
+        None,
+        None,
+        "x=`y &`    z",
+    ]
+    assert reading.top == [
+        "echo xxxxxxx xxxxxxxxxxxxxxxxx         ",
+        "cat <<EOF",
+        None,
+        None,
+        "x=xxxx`    z",
+    ]
+    assert not reading.uncertain and not reading.unterminated
+    for doubtful in ("echo 'open", "x=$(cat", "echo $(case $x in a) y;; esac)", 'cat <<"E\\"OF"\nE"OF'):
+        assert io.read_shell(doubtful).uncertain
+    assert not io.read_shell("case $x in a) y;; esac").uncertain
+
+
+def test_the_detector_and_the_observer_share_one_heredoc_reader() -> None:
+    import extract_data_lineage_event as detector
+
+    command = "cat > s.py <<'EOF'\nm = a & b\nEOF\npython s.py"
+    blanked, unterminated = io.blank_heredoc_bodies(command)
+    assert not unterminated
+    assert detector._blank_heredoc_bodies(command) == blanked
+    assert len(blanked) == len(command) and "&" not in blanked
+    assert blanked.endswith("python s.py")
+    assert io.blank_heredoc_bodies("cat <<EOF\nbody") == ("cat <<EOF\n    ", True)
+
+
 def test_background_post_keeps_the_interval_open(tmp_path: Path) -> None:
     root, state = _repo(tmp_path), _state(tmp_path)
     _call(state, root, "bg", lambda: None, bash_cmd="python train.py &")

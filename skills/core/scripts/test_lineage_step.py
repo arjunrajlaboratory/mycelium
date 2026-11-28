@@ -1177,6 +1177,11 @@ def test_the_real_assignment_still_decides(command: str, expected: str) -> None:
     f"PY={PY}; for PY in a; do :; done; $PY fit.py",
     f"PY={PY}; read -r PY < f; $PY fit.py",
     f"PY={PY}; export PY; unset PY; $PY fit.py",
+    # An operator at a line end still governs the next line's assignment.
+    f"PY={PY}; false &&\nPY=/opt/alt/bin/python3\n$PY fit.py",
+    f"PY={PY}; true ||\n\nPY=/opt/alt/bin/python3\n$PY fit.py",
+    f"PY={PY}; true | # c\nPY=/opt/alt/bin/python3\n$PY fit.py",
+    f"PY={PY}; true |&\nPY=/opt/alt/bin/python3\n$PY fit.py",
 ])
 def test_an_unmodeled_set_voids_the_name(command: str) -> None:
     assert ev._expand_interpreter_variables(command) == command
@@ -1424,5 +1429,18 @@ def test_a_look_alike_user_script_through_a_variable_is_not_exempt(tmp_path: Pat
     fake = tmp_path / "fake" / "skills" / "core" / "scripts"
     fake.mkdir(parents=True)
     (fake / "lineage_index.py").write_text("print('mine')\n")
-    stdout = _extract(tmp_path, f"P={tmp_path / 'fake'}; python3 $P/skills/core/scripts/lineage_index.py")
-    assert "unreadable_script" in stdout  # not silently treated as a Mycelium helper
+    script = "skills/core/scripts/lineage_index.py"
+    # A literal variable naming an existing script is read as the literal
+    # run: the user's script is recorded, not treated as a Mycelium helper.
+    events = tmp_path / "events.jsonl"
+    subprocess.run(
+        [sys.executable, str(HERE / "extract_data_lineage_event.py"), "--cwd", str(tmp_path),
+         "--ts", "2026-11-22T00:00:00Z", "--bash-cmd", f"P={tmp_path / 'fake'}; python3 $P/{script}",
+         "--bash-exit", "0", "--append-to", str(events)], capture_output=True, text=True, check=True)
+    (event,) = [json.loads(line) for line in events.read_text().splitlines() if line.strip()]
+    assert Path(event["script"]).resolve() == (fake / "lineage_index.py").resolve()
+    assert event["script_source"] == "print('mine')\n"
+    # A value this resolver does not model is still an unreadable script,
+    # reported, never exempt.
+    stdout = _extract(tmp_path, f"P={tmp_path / 'fake'}; P=$P; python3 $P/{script}")
+    assert "unreadable_script" in stdout
