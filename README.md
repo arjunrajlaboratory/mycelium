@@ -186,6 +186,15 @@ analysis code, `scitexlintr` for reports), recommends yes, and installs them on
 yes. The answer is recorded in `.living/linters.json`; projects set up earlier
 are asked the first time an analysis or report runs.
 
+Setup also strongly recommends enabling the **Claim Ledger** (`.living/claims.json`,
+see [`skills/core/references/claim-ledger.md`](skills/core/references/claim-ledger.md)),
+which tracks reviewed scientific conclusions, upstream script/table/data-asset
+staleness, human-accepted `contingent` caveats, and crystallization gates so
+unreviewed or invalidated conclusions are not silently promoted into
+`.living/findings/`. Existing projects without `.living/claims.json` continue
+unchanged and are prompted once when starting a multi-conclusion analysis,
+report, or findings crystallization.
+
 **Codex hook approval:** if you did not approve the plugin hooks during
 installation, trust all eight Mycelium command hooks now with the four steps
 under "Approve after the first start" above, and confirm with `hooks/list`.
@@ -303,6 +312,7 @@ project-root/
 ├── .claude/settings.local.json   # Claude hook registrations
 ├── .living/                      # The memory layer
 │   ├── INDEX.md                  # Knowledge summary with cluster routing
+│   ├── claims.json               # Claim ledger (strongly recommended): reviewed conclusions & staleness DAG
 │   ├── decisions.md              # Why choices were made
 │   ├── learnings.md              # Gotchas, surprises, insights
 │   ├── conventions.md            # Project-specific conventions (crystallized from learnings)

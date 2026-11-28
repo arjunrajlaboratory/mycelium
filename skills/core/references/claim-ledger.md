@@ -1,12 +1,15 @@
 # Claim Ledger (`.living/claims.json`)
 
-An optional, deterministic state layer for long-running multi-analysis Mycelium
-projects. It tracks which scientific conclusions have been reviewed, which
-assumptions or upstream caveats they rest on, and which claims go stale when an
-upstream script, prose section, or shared data asset changes.
+A **strongly recommended** (opt-in), deterministic state layer for multi-step
+and multi-session Mycelium projects. It tracks which scientific conclusions have
+been reviewed, which human-accepted assumptions or upstream caveats they rest
+on, and which claims go stale when an upstream script, prose section, or shared
+data asset changes.
 
-Existing Mycelium repositories continue unchanged when `.living/claims.json` is
-absent.
+Setup (`init`) strongly recommends enabling `.living/claims.json`, and
+`analyze`, `report`, and `crystallize-findings` suggest enabling it for
+multi-conclusion analyses when absent. Existing Mycelium repositories without
+`.living/claims.json` continue unchanged.
 
 ## Epistemic states
 

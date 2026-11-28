@@ -1261,4 +1261,21 @@ def test_finding_after_tally_extra_fields_list_anchor_boundary_and_restarted_num
     assert ev_res.coverage_warnings == [{"report": "analysis/restart.md", "untracked_conclusions": ["1"]}]
 
 
+def test_skills_and_docs_strongly_recommend_claim_ledger() -> None:
+    plugin_root = Path(__file__).resolve().parents[3]
+    targets = [
+        plugin_root / "skills" / "core" / "SKILL.md",
+        plugin_root / "skills" / "analyze" / "SKILL.md",
+        plugin_root / "skills" / "report" / "SKILL.md",
+        plugin_root / "skills" / "core" / "templates" / "MYCELIUM.md.template",
+        plugin_root / "skills" / "core" / "references" / "claim-ledger.md",
+        plugin_root / "README.md",
+    ]
+    for path in targets:
+        text = " ".join(path.read_text(encoding="utf-8").split()).lower()
+        assert ".living/claims.json" in text, path
+        assert "strongly recommend" in text or "strongly suggest" in text, path
+        assert "claim-ledger.md" in text or path.name == "claim-ledger.md", path
+
+
 
