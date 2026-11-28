@@ -12,17 +12,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A written threat model for reviews.** `docs/threat-model.md` states who
   is trusted (the user, their agent, the host, the chosen repository, and
   same-user state under `.mycelium/`, `.living/` and
-  `~/.mycelium/knowledge/`), the three things
-  Mycelium protects (no lost user work, no secrets in committed files,
-  hooks that never hang or block a tool call),
-  what is out of scope, and a severity rule. It also lists existing
-  behaviour that is stricter than the model and known gaps against it. The
-  maintainer runbook, the cross-host review checklist, and the `develop`
-  skill point to it. A review finding the model puts out of scope is
-  declined with a one-line reason. The `codex-review` skill now reads a
-  repository's stated threat model or review scope, if it has one, and
-  declines comments about cases that document puts out of scope. No hook or
-  script behaviour changes.
+  `~/.mycelium/knowledge/`), the three things Mycelium protects (no lost
+  user work, no secrets in committed files, hooks that never hang or block
+  a tool call), what is out of scope, and a severity rule. It also lists
+  existing behaviour that is stricter than the model and known gaps against
+  it. The maintainer runbook, the cross-host review checklist, and the
+  `develop` skill point to it. A review finding the model puts out of scope
+  is declined with a one-line reason. The lineage reference now says which
+  input and output paths a manifest masks. No hook or script behaviour
+  changes.
 
 ### Fixed
 

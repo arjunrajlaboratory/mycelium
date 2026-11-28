@@ -143,21 +143,18 @@ These recipes are for development checks. The release lifecycle audit
   `codex exec -s read-only "<instructions; run git diff origin/main...HEAD>" <
   /dev/null` next to `codex review -c sandbox_mode='"read-only"' --base
   origin/main < /dev/null`. Use `origin/main`: a local `main` is often stale.
-  Start the instructions with the threat model as it stands on the base
-  branch, which is the version that governs (the model's section 6). For
-  example: "Read the threat model with `git show
-  origin/main:docs/threat-model.md` first. Review `git diff
-  origin/main...HEAD`. Report P1 and P2 findings as its section 5 defines
-  them. For each, name the input and say whether it is realistic or unusual
-  but innocent. List notes in one line each. Do not report what its section
-  5 rates as declined." If the base branch has no threat model, leave those
-  sentences out and review against the checklist.
+  Start the instructions with the threat model, for example: "Read
+  `docs/threat-model.md` first. Review `git diff origin/main...HEAD`. Report
+  P1 and P2 findings as its section 5 defines them. For each, name the input
+  and say whether it is realistic or unusual but innocent, or name the
+  existing defence it regresses. List notes in one line each. Do not report
+  what its section 5 rates as declined."
 - Reviews of trust and emulation code find progressively narrower issues forever.
   Stop with "P1 findings reachable with realistic inputs", and state the design
   contract in the prompt (for example "refusing exotic input is intended").
-  The threat model is that contract, written down. Its section 5 extends
-  the stopping rule to the P2 it defines, which is what the merge gate
-  counts.
+  The threat model is that contract, written down. With it, the stopping
+  point is no P1 or P2 finding as its section 5 defines them, which is
+  what the merge gate counts.
 - When rounds stop converging, change the design rather than adding another
   heuristic: an exact-grammar reader that refuses everything else, an allowlist
   instead of a blocklist, positive proof instead of gap-by-default, warn-only

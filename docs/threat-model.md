@@ -47,9 +47,10 @@ not a claim that all existing code meets them: section 8 lists known gaps.
    only what the update is for, and a failed update leaves the original
    readable: write a replacement and rename it over the file, or append.
    Stop's handling of the session handoff is the designed exception. It
-   replaces a handoff it cannot accept with a generated one, without
-   keeping the original, and removes old Stop-status lines from one it
-   keeps, as section 4 of `docs/cross-host-review-checklist.md` specifies.
+   replaces a handoff it cannot accept with a generated one, and removes
+   old Stop-status lines from one it keeps, as section 4 of
+   `docs/cross-host-review-checklist.md` specifies. The replaced original
+   is not kept.
 2. **No secrets in committed files.** Free text captured from a tool call,
    such as a command line, reaches a committed lineage manifest
    (`.living/log/data-lineage/`) only through the allowlist in
@@ -60,12 +61,12 @@ not a claim that all existing code meets them: section 8 lists known gaps.
    itself. Repositories that use Mycelium may be public and a pushed
    secret cannot be recalled, so this property is not relaxed: command
    text of any shape counts, however odd or contrived. Paths are
-   structured data, not free text. Manifests publish the script path, the
-   working directory, the repository root, and input and output paths
-   (masked when a record has no evidence and no size), and a session log
-   lists the files that changed. The property covers what Mycelium writes,
-   not what a person or agent types into a note. For command text, the
-   accepted limits are what the Redaction section of
+   structured data, not free text, and have their own rule. Manifests
+   publish the script path and the repository root, and an input or output
+   path unless its record has no evidence and no size, in which case it is
+   masked. A session log lists the files that changed. The property covers
+   what Mycelium writes, not what a person or agent types into a note. For
+   command text, the accepted limits are what the Redaction section of
    `skills/core/references/data-lineage.md` documents as kept, including
    its "Known limits of the allowlist" paragraph; a case it documents is
    not a finding.
@@ -116,14 +117,14 @@ Kinds (a) to (c) have each come up in past reviews.
   the notes and the data directly. An accidentally malformed state file,
   or one that another session changed, is different: it is in scope and the
   hook must fail safely on it.
-- **(b) Command text built to defeat the lineage detector.** Text that has
-  no purpose in an analysis except to make the detector claim something
-  false, for example `printf '; PY=python3'`, `hash -p` before a `cp`, or
-  `env -S 'echo prefix' python a.py`. The agent is trusted, and the record
-  is kept for the user's benefit. Ordinary members of the same class (an
-  `exit` guard, an exported `PATH`) are realistic input, and section 3
-  holds for them. Secrets are the exception: property 2 covers command text
-  of any shape.
+- **(b) Command text built to defeat Mycelium.** Text that has no purpose
+  in an analysis except to make the detector claim something false or a
+  hook misbehave, for example `printf '; PY=python3'`, `hash -p` before a
+  `cp`, or `env -S 'echo prefix' python a.py`. The agent is trusted, and
+  the record is kept for the user's benefit. Ordinary members of the same
+  class (an `exit` guard, an exported `PATH`) are realistic input, and
+  section 3 holds for them. Secrets are the exception: property 2 covers
+  command text of any shape.
 - **(c) Unusual but valid shell whose only consequence is a less precise
   record.** Rare quoting forms, option clusters, nested wrappers, runner
   modes nobody uses, `cp` flags outside the modelled set. Section 3 applies:
@@ -143,7 +144,8 @@ transcript (`tools/lineage_replay.py` replays them), or unsurprising in one.
 State left by a crash or a concurrent session, and a malformed host
 payload, are realistic too (section 1). An **unusual but innocent** input
 is valid and has a purpose of its own, but is rare. A reviewer who claims
-P1 or P2 from an input names it and says which of the two it is. The
+P1 or P2 from an input names it and says which of the two it is. For a
+regression, the reviewer names the defence or convention instead. The
 secrets case needs only the shape of the command, with a placeholder for
 the secret; a real credential never goes in a review comment.
 
@@ -151,7 +153,7 @@ the secret; a real credential never goes in a review comment.
 | --- | --- |
 | **P1** | A realistic input leads to one of the three protected harms in section 2. Or command text of any shape puts a secret in a committed file, beyond the accepted limits property 2 cites. |
 | **P2** | A realistic input makes Mycelium assert something false, or silently not do what its documentation says, with no protected harm. Or an unusual but innocent input leads to a protected harm or breaks the lineage contract in section 3: a false claim, or a detected command dropped silently. Or a change regresses a defence, or new code ignores a convention, that section 7 keeps in force. |
-| **Note** | An unusual input whose only effect is lineage that is less precise, unresolved, or not detected (section 4(c)), or a redundant reminder. Not a merge blocker. |
+| **Note** | An unusual but innocent input whose only effect is lineage that is less precise, unresolved, or not detected (section 4(c)), or a redundant reminder. Not a merge blocker. |
 | **Declined** | Anything else in section 4(a), (b), (d) or (e), whatever its consequence. |
 
 Read the table from the top: the first row that applies is the rating. So
@@ -181,10 +183,8 @@ gate asks for.
   adversarial matrix of `docs/cross-host-review-checklist.md`. A note is
   recorded and accepted as section 5 says. It needs no fix, and it adds no
   pattern or row.
-- **Change the model before the code.** If a declined class turns up in a
-  real session, edit this file first, in its own change, and then fix it.
-  A pull request is reviewed against the version of this file on its base
-  branch. If the base has none, the existing checklist applies alone.
+- **Change the model before the code.** To start defending a class this
+  file declines, edit this file first, in its own change.
 
 ## 7. Existing behaviour stricter than this model
 
@@ -194,18 +194,18 @@ stays in force. Every existing checklist item, matrix row, and regression
 pattern still applies, whether or not it is named below. New code follows
 the same conventions (step 4 of the `develop` skill). A regression of
 either is rated P2 (section 5). What this file changes is that a newly
-reported case of kind 4(a) or 4(b) is rated by section 5, and one that is
+reported case of a section 4 kind is rated by section 5, and one that is
 declined adds no new defence, pattern, or row. The maintainer decides
 later what to keep as defence in depth. The list names the main places and
 is not complete.
 
 - **Symlinked state is refused outright.** State preparation
   (`skills/core/hooks/mycelium_hook_state.py`) turns session tracking off
-  when `.living/` or `.mycelium/` is a symlink or contains one, and
-  initialization and migration reject symlinks in managed targets.
-  `README.md` describes this as protection against a repository-controlled
-  path. It also refuses a user who links `.living/` to shared storage on
-  purpose.
+  when `.living/` or the state directory is a symlink, or when its scan
+  finds one inside, and initialization and migration reject symlinks in
+  managed targets. `README.md` describes this as protection against a
+  repository-controlled path. It also refuses a user who links `.living/`
+  to shared storage on purpose.
 - **State files are opened as if hostile.** `O_NOFOLLOW` opens of state
   files, some of them also nonblocking, in the hook library,
   `io_observer.py`, `mycelium_locks.py`, `finalize_handoff.py`,
@@ -244,10 +244,10 @@ This is what review of this file turned up, not an audit.
   guidance or memory file in place instead of renaming a replacement over
   it. Reinstalling a convention pack deletes the installed copy, local
   edits included, before copying the new one. The handoff clean-up removes
-  any line that matches its Stop-status
-  pattern, and ordinary prose can match it ("Attempting to stop the
-  optimizer from diverging"). Stop removes the session log of a turn with
-  no recorded work without checking it for text the agent added.
+  any line that matches its Stop-status pattern, and ordinary prose can
+  match it ("Attempting to stop the optimizer from diverging"). Stop
+  removes the session log of a turn with no recorded work without checking
+  it for text the agent added.
 - **Property 2.** Stop writes files under `.living/log/` that do not pass
   the allowlist, and initialization does not exclude them from git: the
   lineage status file (`.living/log/.data-lineage-status-<sid>.json`, which
