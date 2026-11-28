@@ -647,6 +647,15 @@ file count) outside Markdown code fences: an authored heading that merely
 resembles the footer, and a machine-shaped example inside a fence, must
 survive finalization byte-identical.
 
+**Recurrence (0.10.1 live run):** an observed call is open in two places: its
+journal interval and its lock-free open marker. `end_finished_background`
+closed the interval and left the marker, while the other closers (Post, turn
+end, a denied call) cleared both. Four finished jobs kept their markers, and
+once compaction dropped their intervals each marker would have counted as a
+running call again until its age bound. Every path that closes an interval
+clears its marker, and the test compacts the journal after the close before
+asking what is still open.
+
 ## 33. An emulated interpreter diverges from the real one
 
 **Failure:** A hook decides trust or ownership by predicting how another
@@ -749,6 +758,27 @@ before any mutation, rewrite only files carrying the defect's marker, and let
 the real parser (when installed) veto any rewrite that changes the parsed
 value. Keep every reviewer's adversarial input in one refusal table that runs
 with and without the optional parser.
+
+**Recurrence (0.10.1 live run):** the observer's background-job check removed
+quoted strings and comments from the command with two regular expressions,
+and read heredoc bodies as shell text, though the lineage detector already
+had a heredoc reader. A synchronous `cat > script.py <<'EOF'` whose body held
+pandas' `&` was journaled as a detached job that no host event ends, and
+every later call in the session was `overlap`. Skipping heredoc bodies with
+more pattern matching took four review rounds and never converged: each
+heuristic for "this body is data" missed a real job (`cat <<'EOF' | sh`, a
+continued opener line, `{ cat <<EOF ...; } | sh`, a `)` in a comment
+unbalancing a parenthesis count, a `#` exposed inside `"$(date) #1"`). What
+converged was the same move as #129. One tokenizer (`read_shell`) tracks
+quotes, comments, `$(`, backticks and subshells in a single pass and serves
+both the observer and the detector. A body is skipped only when its opener
+line matches an exact grammar, and anything the tokenizer does not model
+marks the reading uncertain, which scans the raw command. Keep each round's
+reproducers in the positive and negative tables in
+`test_io_observer_calls.py`. For a check where a miss is worse than a false
+positive, compare against the previous version on real shells: a "fix" that
+turns a True into a False needs proof, and a fuzzer that runs generated
+shell must cap its process count.
 
 ## 37. An exemption is wider than the evidence that justifies it
 
@@ -871,6 +901,16 @@ parse failure that also drops the event elsewhere.
 detected form with option variants before and after the payload, and assert
 both consumers (post-action and lineage) separately, so a form that vanishes
 from both cannot pass as exempt.
+
+**Recurrence (0.10.1 live run):** the script-operand resolver followed a
+variable in one shape for one purpose (`$P/skills/...`, to recognize
+Mycelium's own helpers), so `S=scripts/run.py; python "$S"` was recorded with
+no script. `_expand_script_variables` now follows the last plain literal
+statement for Python, Rscript and R, and requires an existing script file.
+Pair each positive with its neighbors that must not resolve: a dynamic or
+later reassignment, a loop variable, a prefix assignment, a single-quoted
+operand, an assignment in a branch, subshell, function or heredoc body, and
+an assignment after the run.
 
 ## 42. A hot-path scan repeats linear work per start or per match
 
