@@ -184,6 +184,10 @@ place. Otherwise no logging is needed.
 - Force-fitting a fix when the Codex comment is wrong. Codex can be mistaken; if
   the flagged code is actually correct, say so in the reply with the reasoning
   rather than introducing a worse change to satisfy the bot.
+- Fixing a case the project has decided not to defend. If the repository states
+  a threat model or review scope (for example a `docs/threat-model.md`) and it
+  puts the flagged case out of scope, give that as a one-line reason in the
+  reply instead of a fix.
 
 ## Cross-references inside this skill
 

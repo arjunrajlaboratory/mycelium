@@ -150,11 +150,11 @@ These recipes are for development checks. The release lifecycle audit
   existing defence it regresses. List notes in one line each. Do not report
   what its section 5 rates as declined."
 - Reviews of trust and emulation code find progressively narrower issues forever.
-  Stop with "P1 findings reachable with realistic inputs", and state the design
-  contract in the prompt (for example "refusing exotic input is intended").
-  The threat model is that contract, written down. With it, the stopping
-  point is no P1 or P2 finding as its section 5 defines them, which is
-  what the merge gate counts.
+  Stop when no P1 or P2 finding remains, as section 5 of
+  `docs/threat-model.md` defines them, and state the design contract in the
+  prompt (for example "refusing exotic input is intended"). The threat model
+  is that contract, written down, and its P1 and P2 are what the merge gate
+  counts.
 - When rounds stop converging, change the design rather than adding another
   heuristic: an exact-grammar reader that refuses everything else, an allowlist
   instead of a blocklist, positive proof instead of gap-by-default, warn-only

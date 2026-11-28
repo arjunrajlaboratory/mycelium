@@ -594,7 +594,8 @@ name, or a short number. It is also kept if the run's own source spells it
 as `--name` and it is passed to that run, or if it is shaped as a one-case
 assignment or loop name (`SECRETVALUE=1`), since it cannot be told apart
 from a variable. The `script` path, and the path of an input or output
-record that has evidence or a size, are published as recorded.
+record that has a hash, an observed change or a size, are published as
+recorded.
 
 `argv`, `script_args`, `params`, and a data command's `argv` keep at most
 4 KiB per word (`…[truncated]`); a clipped word is never kept in a

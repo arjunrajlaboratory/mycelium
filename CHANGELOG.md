@@ -18,7 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   existing behaviour that is stricter than the model and known gaps against
   it. The maintainer runbook, the cross-host review checklist, and the
   `develop` skill point to it. A review finding the model puts out of scope
-  is declined with a one-line reason. The lineage reference now says which
+  is declined with a one-line reason, and the `codex-review` skill lists
+  that as a case it does not fix. The lineage reference now says which
   input and output paths a manifest masks. No hook or script behaviour
   changes.
 

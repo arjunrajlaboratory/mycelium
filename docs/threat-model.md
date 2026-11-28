@@ -61,15 +61,16 @@ not a claim that all existing code meets them: section 8 lists known gaps.
    itself. Repositories that use Mycelium may be public and a pushed
    secret cannot be recalled, so this property is not relaxed: command
    text of any shape counts, however odd or contrived. Paths are
-   structured data, not free text, and have their own rule. Manifests
-   publish the script path and the repository root, and an input or output
-   path unless its record has no evidence and no size, in which case it is
-   masked. A session log lists the files that changed. The property covers
-   what Mycelium writes, not what a person or agent types into a note. For
-   command text, the accepted limits are what the Redaction section of
-   `skills/core/references/data-lineage.md` documents as kept, including
-   its "Known limits of the allowlist" paragraph; a case it documents is
-   not a finding.
+   structured data, not free text, and manifests publish them under their
+   own rules, which the same reference documents. For example, an input or
+   output path is masked when its record has no hash, no observed change,
+   and no size. A session log lists the files that changed. The property
+   covers what Mycelium writes, not what a person or agent types into a
+   note. For command text, the accepted limits are what the Redaction
+   section of `skills/core/references/data-lineage.md` documents as kept.
+   Read that section as a whole: its detailed rules take precedence over
+   its "Known limits of the allowlist" summary. A case it documents as
+   kept is not a finding.
 3. **Hooks stay out of the way.** A hook must not hang, crash the host's
    turn, or block or deny a tool call. Pre-tool hooks only observe;
    Antigravity's answers `allow`, which leaves the decision to the host's
@@ -92,7 +93,8 @@ Lineage is not a fourth protected property. It is a design contract:
 > detected.
 
 The detector does not have to understand every command. It has to be honest
-about the ones it does not understand. A call that gets no record asserts
+about the ones it does not understand. The contract holds for every input
+that section 4 does not decline. A call that gets no record asserts
 nothing. `skills/core/references/data-lineage.md` documents what is
 detected, what is knowingly left out, and the cases where a detected
 command cannot be recorded, such as a state directory that fails its
@@ -152,7 +154,7 @@ the secret; a real credential never goes in a review comment.
 | Severity | Condition |
 | --- | --- |
 | **P1** | A realistic input leads to one of the three protected harms in section 2. Or command text of any shape puts a secret in a committed file, beyond the accepted limits property 2 cites. |
-| **P2** | A realistic input makes Mycelium assert something false, or silently not do what its documentation says, with no protected harm. Or an unusual but innocent input leads to a protected harm or breaks the lineage contract in section 3: a false claim, or a detected command dropped silently. Or a change regresses a defence, or new code ignores a convention, that section 7 keeps in force. |
+| **P2** | A realistic input makes Mycelium assert something false, or fail to do what its documentation says, with no protected harm. Or an unusual but innocent input leads to a protected harm or breaks the lineage contract in section 3: a false claim, or a detected command dropped silently. Or a change regresses a defence, or new code ignores a convention, that section 7 keeps in force. |
 | **Note** | An unusual but innocent input whose only effect is lineage that is less precise, unresolved, or not detected (section 4(c)), or a redundant reminder. Not a merge blocker. |
 | **Declined** | Anything else in section 4(a), (b), (d) or (e), whatever its consequence. |
 
@@ -164,11 +166,12 @@ unusual input and is not a regression, fix it by refusing that class of
 input or recording it as unknown. Do not add a model of the one case.
 
 The checklist's "no unresolved P1 or P2" counts P1 and P2 as defined here,
-and a declined finding is resolved. A note is recorded in one line in the
-pull request and accepted there by the maintainer, which is what the merge
-gate's "lower-priority risk" item asks for. When the only failing case of
-a checklist item is declined or a note, that line is the explanation the
-gate asks for.
+and a declined finding is resolved. A label that a reviewer such as Codex
+assigns on its own scale is rated again by this table. A note is recorded
+in one line in the pull request and accepted there by the maintainer, which
+is what the merge gate's "lower-priority risk" item asks for. When the only
+failing case of a checklist item is declined or a note, that line is the
+explanation the gate asks for.
 
 ## 6. How to use this file
 
@@ -182,7 +185,8 @@ gate asks for.
   `skills/develop/references/regression-patterns.md`, and no row in the
   adversarial matrix of `docs/cross-host-review-checklist.md`. A note is
   recorded and accepted as section 5 says. It needs no fix, and it adds no
-  pattern or row.
+  pattern or row. This holds in every review workflow, including a reply
+  drafted with the `codex-review` skill.
 - **Change the model before the code.** To start defending a class this
   file declines, edit this file first, in its own change.
 
@@ -193,11 +197,11 @@ than it asks. Nothing below has been changed or removed, and all of it
 stays in force. Every existing checklist item, matrix row, and regression
 pattern still applies, whether or not it is named below. New code follows
 the same conventions (step 4 of the `develop` skill). A regression of
-either is rated P2 (section 5). What this file changes is that a newly
-reported case of a section 4 kind is rated by section 5, and one that is
-declined adds no new defence, pattern, or row. The maintainer decides
-later what to keep as defence in depth. The list names the main places and
-is not complete.
+either is rated P2 unless a higher row applies (section 5). What this file
+changes is that a newly reported case of a section 4 kind is rated by
+section 5, and one that is declined adds no new defence, pattern, or row.
+The maintainer decides later what to keep as defence in depth. The list
+names the main places and is not complete.
 
 - **Symlinked state is refused outright.** State preparation
   (`skills/core/hooks/mycelium_hook_state.py`) turns session tracking off
