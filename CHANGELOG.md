@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Optional Claim Ledger (`.living/claims.json`) for tracking reviewed scientific
+  conclusions, DAG staleness, human-accepted `contingent` caveats, and
+  crystallization gating.** `skills/core/scripts/claim_ledger.py` (documented in
+  `skills/core/references/claim-ledger.md`) lets long-running analyses link
+  numbered conclusions via stable HTML anchors (`<!-- claim:C4 -->`) or numbered
+  prefixes to upstream claims, scripts, tables, and shared `data_assets`. It
+  deterministically computes content-hash staleness, separates blocking
+  `epistemic` findings from non-blocking `hygiene` TODOs, requires a human
+  signer (`accept-assumption --by`, rejecting automated/agent identifiers and
+  refuted assumptions) before a claim can stand as `contingent`, emits scoped
+  `/mycelium:review --focus` plans between edits and full-pass reminders before
+  finalizing, and blocks premature crystallization of `open` or `retracted`
+  claims via `gate-crystallize` in `crystallize-findings`.
+  `skills/core/scripts/validate_structure.py` validates `.living/claims.json`
+  when present and stays a complete no-op when absent.
+
 ### Fixed
 
 - **A Bash or edit call that Claude Code refuses no longer marks the rest of

@@ -739,3 +739,135 @@ def test_validator_and_recurrence_select_the_same_field(name: str) -> None:
     [(_, _, validated)] = learning_mitigation_types("### [2026-10-01] Entry\n\n" + body)
     assert validated == "ambient-awareness"
     assert detect_recurrence._extract_mitigation_type(body) == "ambient-awareness"
+
+
+# ---------------------------------------------------------------------------
+# Optional Claim Ledger (`.living/claims.json`)
+# ---------------------------------------------------------------------------
+
+
+def _claim_ledger_result(target_dir: Path) -> ValidationResult:
+    from validate_structure import check_claim_ledger
+
+    result = ValidationResult()
+    check_claim_ledger(target_dir, result)
+    return result
+
+
+def test_absent_claim_ledger_is_a_quiet_noop(tmp_path: Path) -> None:
+    target = _living(tmp_path)
+    res = _claim_ledger_result(target)
+    assert res.errors == []
+    assert res.warnings == []
+
+
+def test_valid_standing_claim_ledger_passes_quietly(tmp_path: Path) -> None:
+    import claim_ledger
+
+    target = _living(tmp_path)
+    rep = target / "analysis" / "demo" / "REPORT.md"
+    rep.parent.mkdir(parents=True)
+    rep.write_text("## Conclusions\n\n<!-- claim:C1 -->\n### 1. First\nValue = 42.\n", encoding="utf-8")
+    script = target / "analysis" / "demo" / "run.py"
+    script.write_text("print(42)\n", encoding="utf-8")
+
+    ledger = claim_ledger.ClaimLedger(
+        analysis="demo",
+        claims=[
+            claim_ledger.Claim(
+                id="C1",
+                title="First",
+                report="analysis/demo/REPORT.md",
+                scripts=["analysis/demo/run.py"],
+            )
+        ],
+    )
+    ev = claim_ledger.evaluate_ledger(ledger, target)
+    ledger.claims[0].cleared_hash = ev.claims["C1"].current_hash
+    claim_ledger.save_ledger(ledger, target / ".living" / "claims.json", target)
+
+    res = _claim_ledger_result(target)
+    assert res.errors == []
+    assert res.warnings == []
+
+
+def test_open_claim_and_coverage_gap_emit_warnings_not_errors(tmp_path: Path) -> None:
+    import claim_ledger
+
+    target = _living(tmp_path)
+    rep = target / "analysis" / "demo" / "REPORT.md"
+    rep.parent.mkdir(parents=True)
+    rep.write_text(
+        "## Conclusions\n\n"
+        "### 1. Tracked\nBody 1.\n\n"
+        "### 2. Untracked\nBody 2.\n",
+        encoding="utf-8",
+    )
+    ledger = claim_ledger.ClaimLedger(
+        analysis="demo",
+        claims=[
+            claim_ledger.Claim(
+                id="C1",
+                title="Tracked",
+                report="analysis/demo/REPORT.md",
+                section="1",
+            )
+        ],
+    )
+    claim_ledger.save_ledger(ledger, target / ".living" / "claims.json", target)
+
+    res = _claim_ledger_result(target)
+    assert res.errors == []
+    assert any("1 open asserted claim" in w for w in res.warnings)
+    assert any("does not cover conclusion(s) [2]" in w for w in res.warnings)
+
+
+def test_cyclic_symlinked_and_agent_signed_claim_ledgers_are_errors(tmp_path: Path) -> None:
+    import json
+
+    # Cyclic DAG -> error
+    t_cyc = _living(
+        tmp_path / "cyc",
+        claims_json=json.dumps({
+            "schema_version": "mycelium-claims/0.1",
+            "claims": [
+                {"id": "C1", "title": "A", "depends_on": {"claims": ["C2"]}},
+                {"id": "C2", "title": "B", "depends_on": {"claims": ["C1"]}},
+            ],
+        }),
+    )
+    res_cyc = _claim_ledger_result(t_cyc)
+    assert len(res_cyc.errors) == 1
+    assert "cycle" in res_cyc.errors[0].lower()
+
+    # Agent-signed contingent assumption -> error
+    t_agent = _living(
+        tmp_path / "agent",
+        claims_json=json.dumps({
+            "schema_version": "mycelium-claims/0.1",
+            "claims": [{
+                "id": "C1",
+                "title": "A",
+                "assumptions": [{"id": "a1", "text": "proxy", "accepted_by": "claude-opus"}],
+            }],
+        }),
+    )
+    res_agent = _claim_ledger_result(t_agent)
+    assert len(res_agent.errors) == 1
+    assert "automated/agent" in res_agent.errors[0].lower()
+
+    # Symlinked .living/claims.json -> error
+    t_sym = _living(tmp_path / "sym")
+    outside = tmp_path / "outside.json"
+    outside.write_text('{"schema_version": "mycelium-claims/0.1", "claims": []}\n', encoding="utf-8")
+    (t_sym / ".living" / "claims.json").symlink_to(outside)
+    res_sym = _claim_ledger_result(t_sym)
+    assert len(res_sym.errors) == 1
+    assert "non-regular" in res_sym.errors[0].lower() or "symlink" in res_sym.errors[0].lower()
+
+    # Invalid UTF-8 in .living/claims.json -> error (not unhandled UnicodeDecodeError)
+    t_utf8 = _living(tmp_path / "utf8")
+    (t_utf8 / ".living" / "claims.json").write_bytes(b"\xff\xfe\x00invalid")
+    res_utf8 = _claim_ledger_result(t_utf8)
+    assert len(res_utf8.errors) == 1
+    assert "utf-8" in res_utf8.errors[0].lower()

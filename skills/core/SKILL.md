@@ -156,18 +156,19 @@ knowledge and optional domain steps below after the base scaffold succeeds.
 1. Dispatch a capable subagent with the following instructions:
 2. Read the current project's recent session log (`.living/log/` most recent file) and any generated analysis outputs.
 3. Identify scientific findings — empirical observations, validated/invalidated hypotheses, quantitative results, or methodological discoveries about the domain. **NOT** tooling/process insights (those go to `learnings.md`).
-4. For each finding, check for existing topics:
+4. **Claim-ledger gate (optional)**: If the repository maintains `.living/claims.json` (see `skills/core/references/claim-ledger.md`), run `python3 skills/core/scripts/claim_ledger.py gate-crystallize <claim_ids>` for the tracked claim(s) behind each finding before writing to `.living/findings/`. Do not crystallize `open` or `retracted` claims — surface their blocking reasons to the user instead. For `contingent` claims, carry every printed `required_caveats` entry verbatim into the finding entry; for `conjecture` claims, label the finding exploratory.
+5. For each finding, check for existing topics:
    a. Walk up from repo root to find meta-project (parent dir with `.living/`).
    b. Read `{meta-project}/.living/findings/INDEX.md` if it exists.
    c. Semantically match the finding against existing topics.
-5. Route each finding:
+6. Route each finding:
    - **Existing topic match** → append to `{project}/.living/findings/{topic-slug}.md` using the entry template from `skills/core/templates/findings-entry.md`.
    - **No match** → create new `{project}/.living/findings/{topic-slug}.md` using the topic template from `skills/core/templates/findings-topic.md`.
-6. **Topic naming principle**: Prefer broad scientific questions. No project names, organ names, species names, or method names in slugs. Test: "Would a researcher in a different system recognize this as relevant?"
-7. **After writing each finding**, upsert a row in `.living/findings/FINDINGS_REGISTRY.md`. If the file doesn't exist, create it from `skills/core/templates/findings-registry.md`, then run `python3 skills/core/scripts/upsert_table_row.py .living/findings/FINDINGS_REGISTRY.md F-NNN '| F-NNN | ... |'`. This locked helper matches the finding ID exactly and preserves concurrent rows. Columns: ID, Claim, Status, Topic (link to topic file), Implications, Tags, Last Updated.
-8. Run `python3 skills/core/scripts/crystallize_findings.py` to rebuild the cross-project INDEX.md and regenerate all per-project FINDINGS_REGISTRY.md files from the topic file source of truth.
-9. **Consolidation pass** (if invoked explicitly): Scan all topics across all projects, flag potential duplicates (overlapping tags or similar descriptions), and suggest merges to the user.
-10. Return single-line summary: "Added N findings to M topics (N new topics created)."
+7. **Topic naming principle**: Prefer broad scientific questions. No project names, organ names, species names, or method names in slugs. Test: "Would a researcher in a different system recognize this as relevant?"
+8. **After writing each finding**, upsert a row in `.living/findings/FINDINGS_REGISTRY.md`. If the file doesn't exist, create it from `skills/core/templates/findings-registry.md`, then run `python3 skills/core/scripts/upsert_table_row.py .living/findings/FINDINGS_REGISTRY.md F-NNN '| F-NNN | ... |'`. This locked helper matches the finding ID exactly and preserves concurrent rows. Columns: ID, Claim, Status, Topic (link to topic file), Implications, Tags, Last Updated.
+9. Run `python3 skills/core/scripts/crystallize_findings.py` to rebuild the cross-project INDEX.md and regenerate all per-project FINDINGS_REGISTRY.md files from the topic file source of truth.
+10. **Consolidation pass** (if invoked explicitly): Scan all topics across all projects, flag potential duplicates (overlapping tags or similar descriptions), and suggest merges to the user.
+11. Return single-line summary: "Added N findings to M topics (N new topics created)."
 
 ---
 

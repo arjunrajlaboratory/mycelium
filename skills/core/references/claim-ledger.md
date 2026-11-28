@@ -1,0 +1,115 @@
+# Claim Ledger (`.living/claims.json`)
+
+An optional, deterministic state layer for long-running multi-analysis Mycelium
+projects. It tracks which scientific conclusions have been reviewed, which
+assumptions or upstream caveats they rest on, and which claims go stale when an
+upstream script, prose section, or shared data asset changes.
+
+Existing Mycelium repositories continue unchanged when `.living/claims.json` is
+absent.
+
+## Epistemic states
+
+Each claim declares `declared_state` (`asserted`, `conjecture`, or `retracted`)
+and evaluates deterministically to one of five effective states:
+
+| Effective state | Meaning | Crystallizable? |
+| --- | --- | --- |
+| `standing` | Reviewed, hash-synced to prose/scripts/tables/assets, zero open epistemic blockers, all upstream premises standing. | Yes |
+| `contingent` | Otherwise cleared, conditioned on one or more **human-accepted** assumptions (own or inherited from an upstream claim). | Yes — **must carry caveats verbatim** |
+| `conjecture` | Explicitly exploratory / unasserted (asserted downstream dependents stay `open` until promoted). | Yes (labeled exploratory) |
+| `open` | Unreviewed, hash-drifted, missing files/assets, open epistemic finding, unaccepted or edited assumption, flagged `data_asset`, or `open`/`retracted`/`conjecture` upstream premise. | **Blocked** |
+| `retracted` | Withdrawn conclusion (automatically dirties downstream dependents). | **Blocked** |
+
+## Safety invariants
+
+- **Transactional locking & containment:** Every `--write` command holds a single
+  durable POSIX lock around load → mutate → atomic replace, and rejects symlinks,
+  special files, and out-of-repo paths for the ledger, artifacts, and review reports.
+- **Human-only `contingent` sign-off bound to exact wording:** Automated or agent
+  signer identifiers are rejected by `accept-assumption --by`, open refuting
+  findings (`refutes_assumption`) block sign-off, editing an assumption's text or
+  kind invalidates its prior sign-off, and `resolve --status accepted_contingent`
+  requires `--assumption <id>` pointing to a currently valid human-accepted caveat.
+- **Validated review ingestion & evidence binding:** `ingest-review` validates
+  `## Findings`, consecutive `F1..Fk` IDs, no misplaced findings or unclosed
+  fences, and the `## Finding tally` table before modifying the ledger. It
+  ignores metadata inside fenced code blocks, preserves explicit `--bind`
+  bindings on re-ingestion, reopens revised findings and hygiene TODOs whose
+  content changed under a reused ID, and refuses to clear claims or record
+  `--full` passes from stale reviews or without a review-time evidence snapshot
+  (`plan-review --write` + `--snapshot <sha256>`, or
+  `**Claim ledger snapshot:** <sha256>` in the report header).
+- **Epistemic blockers vs. hygiene TODOs:** Only `epistemic` findings block a
+  claim or crystallization. Hygiene items (missing manifests, path polish) route
+  to `hygiene_todos` without stalling scientific clearance.
+- **Stable prose anchors & full-report passes:** Link claims via invisible HTML
+  comments (`<!-- claim:C4 -->`) or conclusion-scoped numbered prefixes (`### 4.`,
+  `4. **...**`), never exact heading prose. Reportless claims hash their `title`.
+  `plan-review` emits `/mycelium:review <dir> --focus <dirty> --cleared <cleared>`
+  between edits (using `/mycelium:review`'s scoped-review protocol; if running an
+  older review skill without `--focus`, pass the dirty claim list in the prompt)
+  and triggers `full_report_pass` whenever any tracked or untracked prose in a
+  linked report changes.
+
+## Minimal `.living/claims.json`
+
+```json
+{
+  "schema_version": "mycelium-claims/0.1",
+  "analysis": "replication-and-robustness",
+  "data_assets": {
+    "skcm_mut_count": {
+      "column": "MUTATION_COUNT",
+      "status": "ok"
+    }
+  },
+  "claims": [
+    {
+      "id": "C1",
+      "title": "MSK panel coverage 24/25",
+      "report": "analysis/replication-and-robustness/REPLICATION_AND_ROBUSTNESS_RESULTS.md",
+      "section": "1",
+      "declared_state": "asserted",
+      "depends_on": {
+        "scripts": ["analysis/replication-and-robustness/scripts/01_msk_panel_coverage.py"],
+        "tables": ["analysis/replication-and-robustness/outputs/tables/msk_panel_coverage.csv"]
+      }
+    },
+    {
+      "id": "C8",
+      "title": "Melanoma UV dose and metastatic site",
+      "report": "analysis/replication-and-robustness/REPLICATION_AND_ROBUSTNESS_RESULTS.md",
+      "section": "8",
+      "declared_state": "asserted",
+      "depends_on": {
+        "scripts": ["analysis/replication-and-robustness/scripts/06_melanoma_burden_drivers.py"],
+        "tables": ["analysis/replication-and-robustness/outputs/tables/melanoma_tumor_features.csv"],
+        "data_assets": ["skcm_mut_count"]
+      }
+    }
+  ]
+}
+```
+
+## Common commands
+
+Run these from the **project repository root** (so `--repo` defaults to the
+project's `.living/claims.json`), pointing Python at the bundled script under
+the Mycelium plugin root (`$MYCELIUM_PLUGIN_ROOT`, the ancestor containing
+`.claude-plugin/` and `.codex-plugin/`):
+
+```bash
+CLAIM_LEDGER="$MYCELIUM_PLUGIN_ROOT/skills/core/scripts/claim_ledger.py"
+
+python3 "$CLAIM_LEDGER" init --analysis my-analysis
+python3 "$CLAIM_LEDGER" check
+python3 "$CLAIM_LEDGER" plan-review --analysis-dir analysis/my-analysis --write
+python3 "$CLAIM_LEDGER" ingest-review .living/outputs/reviews/YYYY-MM-DD-review.md \
+  --snapshot sha256:... --bind F1=C8:epistemic --bind F15=:hygiene --clear C1 --write
+python3 "$CLAIM_LEDGER" accept-assumption C8 a1 --by "PI Name" --write
+python3 "$CLAIM_LEDGER" resolve C8 F1 --status accepted_contingent --assumption a1 \
+  --review .living/outputs/reviews/YYYY-MM-DD-review.md --write
+python3 "$CLAIM_LEDGER" flag-asset skcm_mut_count --caveat "44% 8-oxoG artifact" --by "PI Name" --write
+python3 "$CLAIM_LEDGER" gate-crystallize C1 C8
+```
