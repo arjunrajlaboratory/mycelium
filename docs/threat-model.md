@@ -26,11 +26,11 @@ person writing in it.
   for a different kind of object on purpose.
 - **The repository the user chose to work in**, including a `.living/` that
   collaborators committed. It has the trust the host's own "trust this
-  folder" prompt gives it. This bullet is provisional: the maintainer has
-  not yet decided whether content a collaborator commits is trusted this
-  far. Sections 4(a) and 4(e) follow it, so a finding that turns on hostile
-  collaborator content is declined for now, with a reason that names this
-  open point.
+  folder" prompt gives it. Content that collaborators commit to the
+  repository is trusted, because it arrives through reviewed pull requests.
+  The trust rests on that review. Sections 4(a) and 4(e) follow from this
+  bullet, so a finding that turns on hostile collaborator content is
+  declined.
 
 The user's working tree is trusted but not tidy. Expect what real research
 projects contain: FIFOs, symlinks to shared storage, very large files,
@@ -178,7 +178,8 @@ is what the merge gate's "lower-priority risk" item asks for. When the only
 failing case of a checklist item is declined or a note, that line is the
 explanation the gate asks for. A gap listed in section 8 is pre-existing:
 it counts as unresolved only for a change that touches it or makes it
-worse.
+worse. It does not block an unrelated change, and it does not block a
+release.
 
 ## 6. How to use this file
 
@@ -249,9 +250,13 @@ names the main places and is not complete.
 
 Checking this file against the code found places that do not yet meet
 section 2. They are listed here, not fixed, and not rated in this change.
-A listed gap blocks only a change that touches it or makes it worse. Met
-during other work, it is already tracked here and is not reported again.
 This is what review of this file turned up, not an audit.
+
+A listed gap blocks a change only when the change touches that gap or makes
+it worse. A change unrelated to a gap is not blocked by it, and a release
+is not blocked merely because this list is not empty. A reviewer who meets
+a listed gap during other work does not report it again: it is already
+tracked here.
 
 - **Property 1.** `install_convention.py` and `init_knowledge.py` rewrite a
   guidance or memory file in place instead of renaming a replacement over
