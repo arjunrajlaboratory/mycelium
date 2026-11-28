@@ -6,8 +6,9 @@ description: >
   correctness questions, pre-merge review, tripwire testing, or conversational
   grill mode. Check stated results against output tables, and consult the
   bundled statistical, leakage, bioinformatics, documentation, LLM-failure, and
-  code-quality checklists; synthesize prioritized findings. Do not use for writing new analysis, reports, brainstorming, project
-  initialization, or pure software review with no analytical component.
+  code-quality checklists; synthesize prioritized findings. Do not use for
+  writing new analysis, reports, brainstorming, project initialization, or
+  pure software review with no analytical component.
 ---
 
 # Mycelium — Review
@@ -200,7 +201,12 @@ Each sub-agent (or in-line pass) gets:
 
 Give `results-and-claims` the results document(s), the output tables, and the
 registered values in addition to the diff, and do not give it any other
-specialist's findings. Tell it that it may run read-only Python or R against
+specialist's findings. When the results documents in scope hold more than six
+numbered conclusions, dispatch **two** `results-and-claims` sub-agents. Each
+builds the full claim ledger and runs the cross-conclusion checks on every
+conclusion, but runs the table scan, recomputation, and prose checks only on
+its half of the conclusions. Synthesis dedupes their cross-conclusion
+findings. Tell it that it may run read-only Python or R against
 those files from a temporary directory outside the repository, and that it
 is exempt from the diff-only rule (its checklist states the boundaries).
 
@@ -332,7 +338,8 @@ form:
 8. Derive every reported count from the final `##### F<n>.` headings. Add the
    required Finding tally table, then run the deterministic validator from the
    active skill bundle (resolving `skills/core/scripts/validate_review_report.py`
-   relative to the plugin root two directories above this `SKILL.md`, not
+   relative to the plugin root, the directory that holds `skills/` (two levels
+   above the `skills/review/` directory this `SKILL.md` is in), not
    `.mycelium/plugin-root`) before reporting or writing a handoff:
    `python3 "<plugin-root>/skills/core/scripts/validate_review_report.py" <report>`.
    If it fails, repair IDs, severities, or tallies and rerun it. Never copy an

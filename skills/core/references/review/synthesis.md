@@ -240,8 +240,8 @@ global counts from those headings. Run:
 python3 "<plugin-root>/skills/core/scripts/validate_review_report.py" <report>
 ```
 
-Resolve `<plugin-root>` from the active skill bundle (two directories above
-`skills/review/SKILL.md`), not from `.mycelium/plugin-root`, which may still
+Resolve `<plugin-root>` from the active skill bundle (the directory that holds
+`skills/`, two levels above `skills/review/`), not from `.mycelium/plugin-root`, which may still
 point to an earlier installed bundle after a plugin upgrade.
 
 Repair the report until it exits zero. Chat summaries and session handoffs must

@@ -144,8 +144,9 @@ These recipes are for development checks. The release lifecycle audit
   `claude -p "/mycelium:review <scope> --no-tripwires" --plugin-dir <frozen
   candidate> --settings '{"enabledPlugins":{"mycelium@mycelium":false}}'
   --output-format stream-json --verbose` in a disposable repository whose
-  `.mycelium/plugin-root` points at the same frozen candidate (otherwise the
-  installed validator checks the report). The final `result` event carries
+  `.mycelium/plugin-root` points at the same frozen candidate, so every
+  helper the run resolves through it, not only the report validator, comes
+  from the candidate. The final `result` event carries
   `total_cost_usd`, `duration_api_ms` and per-model `modelUsage`; the main
   thread's `Agent` tool calls show each specialist's `model` (absent means it
   inherited the primary). For regression runs on an earlier benchmark repo,

@@ -17,7 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   noise-floor estimates) where they could change a number, direction, or
   scope. It is exempt from the diff-only rule, runs without seeing the other
   specialists' findings, and self-skips when nothing in scope reports
-  results. Reports gain an **Empirical claims & results** category, and
+  results. A results document with more than six numbered conclusions gets
+  two `results-and-claims` sub-agents, each checking half the conclusions in
+  depth and all of them against one another. Reports gain an **Empirical
+  claims & results** category, and
   `validate_review_report.py` now requires its tally row (`0 | 0 | 0` when
   it skipped), so a report written to the six-category template no longer
   validates.
@@ -31,7 +34,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `doc-schema-fidelity`, and `code-quality` run on the host's lighter model
   when its sub-agent tool offers a per-agent model choice, and on the
   primary model otherwise or with `--all-frontier`. The three share one
-  sub-agent by default, so a full review dispatches five. The orchestrator
+  sub-agent by default, so a full review dispatches five (six when the
+  results document has more than six conclusions). The orchestrator
   writes one context pack (in-scope files, numbered conclusions, tables) that
   every sub-agent reads first, and each works to a rough call budget with
   batched reads. The report header records which tier each ran on.

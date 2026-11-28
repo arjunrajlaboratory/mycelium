@@ -335,6 +335,10 @@ def test_review_specialists_share_a_context_pack_and_effort_budget() -> None:
     assert "## Order of work" in claims
     assert claims.index("Cross-join the ledger") < claims.index("Targeted recomputation")
     assert "Record coverage" in claims
+    # Recall comes first: budgets limit wandering, never checklist coverage,
+    # and long results documents get two results-and-claims sub-agents.
+    assert "The budget limits wandering, not checking" in readme
+    assert "dispatch **two** `results-and-claims` sub-agents" in skill
 
 
 def test_review_validator_resolves_from_active_skill_bundle_not_stale_pointer() -> None:

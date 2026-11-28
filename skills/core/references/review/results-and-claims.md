@@ -151,7 +151,12 @@ conclusion** in the document.
   while another conclusion still uses that variable or track unchanged.
 - Two conclusions use different definitions, cohorts, or exclusion rules
   for the same named quantity, or the same patients or samples appear on
-  both sides of a comparison.
+  both sides of a comparison. Check the ID columns, not only the prose: one
+  patient can contribute several samples (primary and metastasis, several
+  timepoints).
+- A sample, track, or public dataset is used for a condition its own
+  metadata in the repository contradicts (an accession recorded as treated
+  or re-treated, used as untreated).
 - Two conclusions state conflicting directions or magnitudes for the same
   effect.
 - A conclusion re-fits, reduces, or subsets another conclusion's model or
@@ -180,6 +185,12 @@ Run targeted read-only recomputations where they could change the verdict.
 - **Fixed reference variance:** check whether a bootstrap or CI treated a
   reference cohort's estimate as fixed when that cohort is itself small; if
   feasible, recompute the joint interval.
+- **In-sample reference or null:** check where each baseline rate,
+  background spectrum, expected frequency, or null parameter (`p0`) is
+  estimated. If it comes from the same units it is tested against, or from
+  a set that includes units another conclusion showed are artifacts,
+  recompute it on a disjoint or cleaned set and report whether the result
+  moves.
 - **Missingness and dropout:** where a large share of units is uncalled,
   filtered, or failed, check whether the dropped units differ from the kept
   ones on the outcome or its drivers.

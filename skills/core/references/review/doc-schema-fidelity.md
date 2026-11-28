@@ -200,10 +200,11 @@ Your job is consistency, not correctness of the underlying choice.
 - Schema files: `schema.yaml`, Pandera definitions, Pydantic
   models, dataclass definitions
 
-When `results-and-claims` is running, it sweeps every number in the results
-prose against the output tables. Flag lost signs and uncomputed numbers where
-you meet them while checking docs against code, but do not sweep the tables
-yourself.
+Check every number and sign in the results prose against the
+registered-values file (`outputs/numbers.json` or its equivalent) and the
+script that writes it. `results-and-claims` checks the same numbers against
+the output tables; synthesis dedupes the overlap, so do not skip these
+checks on that account.
 
 ## Severity
 

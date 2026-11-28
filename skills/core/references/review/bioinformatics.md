@@ -119,6 +119,9 @@ synthesis dedupe.
 - Sample swap / mislabeling smell (sample IDs that don't match
   metadata; barcode collisions; replicate ordering changing across
   scripts)
+- Public-repository samples (GEO, SRA, ENCODE accessions) used for a
+  condition their recorded metadata contradicts: check the accession
+  annotations kept in the repository against how each track is labelled
 - Read trimming threshold inconsistent across samples
 - MAPQ threshold inconsistent across samples
 - Multi-mapped reads handled differently across samples

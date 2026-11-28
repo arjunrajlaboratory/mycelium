@@ -125,17 +125,18 @@ calls on checks that could change a finding, not on finding your way around.
 - Batch reads: print several files in one command, each with a header line,
   and search many files with one `grep -n` instead of one call per file.
   Read the parts of a long file you need with a line range.
-- Rough call budgets, as a guide rather than a hard stop:
+- Rough call budgets for orientation and reading:
   - the combined lighter-tier pass (`llm-failure-modes`,
-    `doc-schema-fidelity`, `code-quality`): about 10 calls, on in-scope code
-    and docs; do not sweep output tables (`results-and-claims` owns them);
+    `doc-schema-fidelity`, `code-quality`): about 15 calls;
   - each primary-tier code specialist (`stats-causal`,
-    `data-pipeline-leakage`, `bioinformatics`): about 12 calls;
-  - `results-and-claims`: about 20 calls, most of them on cross-checks and
+    `data-pipeline-leakage`, `bioinformatics`): about 15 calls;
+  - `results-and-claims`: about 25 calls, most of them on cross-checks and
     recomputation rather than reading.
-- Go past the guide only when a check already under way could change a
-  conclusion's number, direction, or scope. When the checklist is covered,
-  stop and report; list anything you could not check in `not_flagged`.
+- The budget limits wandering, not checking. Finding the issues matters more
+  than saving calls: never leave a checklist item unchecked to stay under the
+  guide, and go past it whenever a check could change a conclusion's number,
+  direction, or scope. When the checklist is covered, stop and report; list
+  anything you could not check in `not_flagged`.
 
 ## What every sub-agent should NOT flag
 
