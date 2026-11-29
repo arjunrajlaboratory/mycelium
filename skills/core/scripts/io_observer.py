@@ -27,6 +27,7 @@ written into the record or reported on stderr for the calling hook):
 from __future__ import annotations
 
 import argparse
+import collections
 import contextlib
 import fcntl
 import hashlib
@@ -2436,7 +2437,10 @@ def read_shell(command: str) -> ShellReading:
     bodies: list[HeredocBody] = []
     scan = _LineScan()
     waiting: list[tuple[str, bool, bool, tuple[_Frame, ...], int, bool]] = []
-    active: list[tuple[str, bool, bool, tuple[_Frame, ...], int, bool]] = []
+    # A deque: many heredocs opened on one line are each taken off the
+    # front, and a list's pop(0) made that quadratic.
+    active: collections.deque[tuple[str, bool, bool, tuple[_Frame, ...], int, bool]] = (
+        collections.deque())
     joined = False
     first: int | None = None
     body_joined = False
@@ -2450,7 +2454,7 @@ def read_shell(command: str) -> ShellReading:
                 first = number
             candidate = line.lstrip("\t") if strip_tabs else line
             if candidate == delimiter and not body_joined:
-                active.pop(0)
+                active.popleft()
                 bodies.append(HeredocBody(first, number, True, delimiter, quoted,
                                           opener_line, context, clean))
                 first, body_joined = None, False
@@ -2459,7 +2463,7 @@ def read_shell(command: str) -> ShellReading:
             if (context and context[-1][0] == "sub" and not body_joined
                     and candidate.startswith(delimiter + ")")):
                 # bash's ending for a heredoc inside `$(`; zsh reads on.
-                active.pop(0)
+                active.popleft()
                 bodies.append(HeredocBody(first, number - 1, False, delimiter, quoted,
                                           opener_line, context, clean))
                 scan.uncertain = True
@@ -2481,7 +2485,8 @@ def read_shell(command: str) -> ShellReading:
         joined = scan.quote is not None or continued
         if not joined and waiting and not active:
             depth = _substitution_depth(scan.frames)
-            active = [entry for entry in waiting if _substitution_depth(entry[3]) >= depth]
+            active = collections.deque(
+                entry for entry in waiting if _substitution_depth(entry[3]) >= depth)
             waiting = [entry for entry in waiting if _substitution_depth(entry[3]) < depth]
         number += 1
     if active and first is not None:

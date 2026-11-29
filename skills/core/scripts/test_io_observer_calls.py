@@ -764,7 +764,28 @@ def test_background_detector_cost_is_linear_in_a_long_heredoc() -> None:
     # A long option cluster for a shell.
     assert not io.starts_background_job("bash -" + "x" * 100_000 + " run.sh 'a & b'")
     assert not io.starts_background_job("bash -" + "c" * 50_000 + "x" * 50_000 + "!")
-    assert time.process_time() - start < 2.0
+    # About 1 s on a laptop; GitHub's Linux runner is about three times slower.
+    # The bound catches a quadratic blow-up, not ordinary machine speed.
+    assert time.process_time() - start < 8.0
+
+
+def test_background_detector_cost_grows_linearly_with_openers() -> None:
+    # Timing ratios, not absolute times, so the test holds on any machine.
+    # Quadrupling the openers on one line must not cost ~16x (quadratic, as
+    # a list's pop(0) on the heredoc queue once did); linear is ~4x.
+    import time
+
+    def cost(n: int) -> float:
+        command = "cat " + "<<a " * n + "\n" + "a\n" * n
+        best = float("inf")
+        for _ in range(3):
+            start = time.process_time()
+            assert not io.starts_background_job(command)
+            best = min(best, time.process_time() - start)
+        return best
+
+    small, large = cost(20_000), cost(80_000)
+    assert large < 8 * max(small, 0.005)
 
 
 @pytest.mark.parametrize(
