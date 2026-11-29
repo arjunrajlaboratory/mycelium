@@ -5,7 +5,8 @@ Each repository records once how it tracks analysis steps, in
 exits 2 while undecided: ask the user, and record the answer with
 `setup_workflow.py choose snakemake`, `choose dvc`, or `choose none`. If the
 status output says the repository already has files for one tool, propose
-that tool. `none` is a normal answer for a small or exploratory project.
+that tool; if it has files for both, say so and let the user pick. `none`
+is a normal answer for a small or exploratory project.
 Exit 0 means the repository has chosen: do not ask again unless the user
 wants to change it. Run the script from the repository root, or pass
 `--target-dir <repository root>` before `status` or `choose`. Commit
@@ -13,6 +14,12 @@ wants to change it. Run the script from the repository root, or pass
 again.
 
 With `none`, skip the rest of this guide.
+
+Before the first run through the tool in a repository that has no
+`Snakefile` or `dvc.yaml` yet, ask the user first: say that you will
+install the tool if it is missing, create its workflow files, and, for DVC,
+run `dvc init`. Do not ask again if they chose the tool in this
+conversation after hearing that.
 
 ## The rule
 
@@ -64,7 +71,7 @@ step, and the step is run through the tool.**
   `Path(out).parent.mkdir(parents=True, exist_ok=True)`. Git does not keep
   an empty `outputs/` folder, so a step that relies on one fails on a fresh
   clone under DVC.
-- **Run through the tool**, not `python script.py`. The tool reruns only
+- **Run through the tool**, not `python3 script.py`. The tool reruns only
   what is out of date, so rerunning everything is cheap.
 - **Workflow files use paths relative to the repository root, and the tool
   is run from the root.** Pass paths to scripts as arguments, as the
@@ -108,14 +115,14 @@ rule expression_fit_prepare:
         data="data/raw/counts.csv",
         script="analysis/expression-fit/scripts/prepare.py",
     output: "analysis/expression-fit/outputs/clean.csv"
-    shell: "python {input.script} {input.data} {output}"
+    shell: "python3 {input.script} {input.data} {output}"
 
 rule expression_fit_fit:
     input:
         data="analysis/expression-fit/outputs/clean.csv",
         script="analysis/expression-fit/scripts/fit.py",
     output: "analysis/expression-fit/outputs/summary.json"
-    shell: "python {input.script} {input.data} {output}"
+    shell: "python3 {input.script} {input.data} {output}"
 ```
 
 - Prefix rule names with the analysis name; rule names are global.
@@ -151,7 +158,7 @@ One `dvc.yaml` per analysis:
 stages:
   prepare:
     wdir: ../..
-    cmd: python analysis/expression-fit/scripts/prepare.py data/raw/counts.csv analysis/expression-fit/outputs/clean.csv
+    cmd: python3 analysis/expression-fit/scripts/prepare.py data/raw/counts.csv analysis/expression-fit/outputs/clean.csv
     deps:
       - data/raw/counts.csv
       - analysis/expression-fit/scripts/prepare.py
@@ -160,7 +167,7 @@ stages:
           cache: false
   fit:
     wdir: ../..
-    cmd: python analysis/expression-fit/scripts/fit.py analysis/expression-fit/outputs/clean.csv analysis/expression-fit/outputs/summary.json
+    cmd: python3 analysis/expression-fit/scripts/fit.py analysis/expression-fit/outputs/clean.csv analysis/expression-fit/outputs/summary.json
     deps:
       - analysis/expression-fit/outputs/clean.csv
       - analysis/expression-fit/scripts/fit.py

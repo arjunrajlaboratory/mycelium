@@ -65,9 +65,13 @@ These recipes are for development checks. The release lifecycle audit
   files from the plugin directory (the Read tool can). A failed
   `cp .../register_value.py analysis/_lib/` in such a run is the harness,
   not a Mycelium defect.
-- Useful flags: `--output-format stream-json --verbose --disable-slash-commands
-  < /dev/null`. Allow-list Bash narrowly; `Bash(bash run.sh)` does not cover
+- Useful flags: `--output-format stream-json --verbose < /dev/null`.
+  Allow-list Bash narrowly; `Bash(bash run.sh)` does not cover
   `bash analysis/x/run.sh`.
+- Do not add `--disable-slash-commands` to a run that should exercise
+  Mycelium: it disables all skills, plugin skills included, not only typed
+  slash commands (`claude --help`: "Disable all skills and commands"). It
+  is harmless only in a hooks-only run that needs no skill.
 - **Multi-turn.** For a per-turn Stop with no SessionStart in between, use
   `claude -p --input-format stream-json` with two user turns. `--resume` fires
   SessionStart and hides bugs that depend on a long-lived session.
