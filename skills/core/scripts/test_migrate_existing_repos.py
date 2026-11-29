@@ -1038,6 +1038,59 @@ class TestMigrateOne:
         assert repaired.count(WORKFLOW_PREFIX) == 1
         assert mig.ensure_cross_agent_guidance(fake_repo) is False
 
+    def test_workflow_tool_check_keeps_a_customized_rule(
+        self, fake_repo: Path
+    ) -> None:
+        mig.migrate_one(fake_repo)
+        guidance_path = fake_repo / "MYCELIUM.md"
+        canonical = guidance_path.read_text(encoding="utf-8")
+        line = next(l for l in canonical.splitlines() if l.startswith(WORKFLOW_PREFIX))
+        custom = canonical.replace(line, WORKFLOW_PREFIX + " DVC is required here.", 1)
+        guidance_path.write_text(custom, encoding="utf-8")
+
+        assert mig.ensure_cross_agent_guidance(fake_repo) is False
+        assert guidance_path.read_text(encoding="utf-8") == custom
+
+    def test_workflow_tool_check_ignores_fenced_example_of_run_sh_rule(
+        self, fake_repo: Path
+    ) -> None:
+        mig.migrate_one(fake_repo)
+        guidance_path = fake_repo / "MYCELIUM.md"
+        canonical = guidance_path.read_text(encoding="utf-8")
+        lines = canonical.splitlines(keepends=True)
+        run_sh = next(l for l in lines if l.startswith(RUN_SH_PREFIX))
+        without = [l for l in lines if not l.startswith(WORKFLOW_PREFIX)]
+        old = "".join(without)
+        example = "Example of an old rule:\n\n```markdown\n" + run_sh + "```\n\n"
+        old = old.replace("## Workflow\n", example + "## Workflow\n", 1)
+        assert old.count(run_sh) == 2
+        guidance_path.write_text(old, encoding="utf-8")
+
+        assert mig.ensure_cross_agent_guidance(fake_repo) is True
+        repaired = guidance_path.read_text(encoding="utf-8")
+        assert repaired.count(WORKFLOW_PREFIX) == 1
+        fence_end = repaired.index("```\n\n## Workflow")
+        assert repaired.index(WORKFLOW_PREFIX) > fence_end
+
+    def test_workflow_tool_check_ignores_run_sh_rule_in_four_backtick_example(
+        self, fake_repo: Path
+    ) -> None:
+        mig.migrate_one(fake_repo)
+        guidance_path = fake_repo / "MYCELIUM.md"
+        canonical = guidance_path.read_text(encoding="utf-8")
+        lines = canonical.splitlines(keepends=True)
+        run_sh = next(l for l in lines if l.startswith(RUN_SH_PREFIX))
+        # Only the example holds the rule: migration must not edit the example.
+        body = "".join(
+            l for l in lines if not l.startswith(WORKFLOW_PREFIX) and l != run_sh
+        )
+        example = "````markdown\n```text\n" + run_sh + "```\n````\n\n"
+        old = body.replace("## Workflow\n", example + "## Workflow\n", 1)
+        guidance_path.write_text(old, encoding="utf-8")
+
+        assert mig.ensure_cross_agent_guidance(fake_repo) is False
+        assert guidance_path.read_text(encoding="utf-8") == old
+
     def test_workflow_tool_check_skipped_when_anchor_line_customized(
         self, fake_repo: Path
     ) -> None:

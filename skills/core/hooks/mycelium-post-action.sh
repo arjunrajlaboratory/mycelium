@@ -134,22 +134,57 @@ fi
 LIVING_DIRECTIVE="${LIVING_DIRECTIVE//.mycelium\/last-session.md/${STATE_DIR}\/last-session.md}"
 if [[ -n "$LIVING_DIRECTIVE" ]]; then
   LIVING_DIRECTIVE="${LIVING_DIRECTIVE}\n\nCONCURRENT WRITER SAFETY: Mutate LOG_REGISTRY.md only with python3 $(mycelium_shell_word "${HERE}/../scripts/upsert_registry_row.py"). Mutate FINDINGS_REGISTRY.md and TODO_REGISTRY.md only with python3 $(mycelium_shell_word "${HERE}/../scripts/upsert_table_row.py"). Do not use an unlocked read/edit/write sequence for a shared table."
-  # The workflow-tool choice otherwise lives only in the analyze skill and in
-  # MYCELIUM.md, which a session can skip; this directive reaches every
-  # session at the moment its results are about to be kept.
-  if [[ ! -e "$LIVING_DIR/workflow.json" ]]; then
-    LIVING_DIRECTIVE="${LIVING_DIRECTIVE}\n\nWORKFLOW TOOL: This repository has not chosen how to track analysis steps (no .living/workflow.json). Before saving any of these results as kept outputs, run python3 $(mycelium_shell_word "${HERE}/../scripts/setup_workflow.py") --target-dir $(mycelium_shell_word "$REPO_ROOT") status and ask the user what it says to ask (Snakemake, DVC, or neither). A quick look that keeps nothing needs no choice."
+fi
+
+# Part 3: workflow-tool choice (no debounce). The choice otherwise lives only
+# in the analyze skill and MYCELIUM.md, which a session can skip. It is not
+# tied to the once-per-cycle reminder above: an edit can start that cycle
+# silently, and a scratch run would otherwise use it up.
+# Classify the recorded choice with bash builtins only (hooks pin their Python
+# launches): 0 chosen, 2 undecided, 3 unreadable. This mirrors
+# setup_workflow.py's load() loosely; the agent runs the real status check.
+WORKFLOW_DIRECTIVE=""
+WORKFLOW_HELPER="$HERE/../scripts/setup_workflow.py"
+WORKFLOW_FILE="$LIVING_DIR/workflow.json"
+WORKFLOW_TOOL_RE='"tool"[[:space:]]*:[[:space:]]*"(snakemake|dvc|none)"'
+WORKFLOW_CONFLICT_RE=$'(^|\n)(<<<<<<<|=======|>>>>>>>)'
+if [[ -L "$WORKFLOW_FILE" ]]; then
+  WORKFLOW_RC=3
+elif [[ ! -e "$WORKFLOW_FILE" ]]; then
+  WORKFLOW_RC=2
+elif [[ ! -f "$WORKFLOW_FILE" || ! -r "$WORKFLOW_FILE" ]]; then
+  WORKFLOW_RC=3
+else
+  WORKFLOW_JSON=""
+  IFS= read -r -d '' WORKFLOW_JSON < "$WORKFLOW_FILE" || true
+  if [[ "$WORKFLOW_JSON" =~ $WORKFLOW_TOOL_RE && ! "$WORKFLOW_JSON" =~ $WORKFLOW_CONFLICT_RE ]]; then
+    WORKFLOW_RC=0
+  else
+    WORKFLOW_RC=3
+  fi
+fi
+if [[ -f "$WORKFLOW_HELPER" ]]; then
+  WORKFLOW_STATUS_CMD="python3 $(mycelium_shell_word "$WORKFLOW_HELPER") --target-dir $(mycelium_shell_word "$REPO_ROOT") status"
+  if [[ "$WORKFLOW_RC" == 2 ]]; then
+    WORKFLOW_DIRECTIVE="WORKFLOW TOOL (read before the steps below): This repository has not chosen how to track analysis steps. Run ${WORKFLOW_STATUS_CMD} and ask the user what it says to ask (Snakemake, DVC, or neither) before keeping any result. Until they answer, treat what this command wrote as provisional: do not cite it in findings, registered values, or reports. If they choose Snakemake or DVC, rerun the analysis through a declared step before keeping its outputs. A quick look that keeps nothing needs no choice. A subagent does not ask the user: it reports this to the agent that started it."
+  elif [[ "$WORKFLOW_RC" == 3 ]]; then
+    WORKFLOW_DIRECTIVE="WORKFLOW TOOL (read before the steps below): .living/workflow.json does not hold a readable workflow choice. Run ${WORKFLOW_STATUS_CMD}, tell the user what it reports, and repair the file with them before keeping any result. Until then, treat what this command wrote as provisional; if the repaired choice is Snakemake or DVC, rerun the analysis through a declared step before keeping its outputs. A subagent does not ask the user: it reports this to the agent that started it."
   fi
 fi
 
 # Assemble and emit single JSON
-if [ -n "$LOG_DIRECTIVE" ] && [ -n "$LIVING_DIRECTIVE" ]; then
-  COMBINED="${LOG_DIRECTIVE}\n\n---\n\n${LIVING_DIRECTIVE}"
-elif [ -n "$LOG_DIRECTIVE" ]; then
-  COMBINED="$LOG_DIRECTIVE"
-elif [ -n "$LIVING_DIRECTIVE" ]; then
-  COMBINED="$LIVING_DIRECTIVE"
-else
+COMBINED=""
+# The session-log line stays first: hosts and tests read it as the opening line.
+for _part in "$LOG_DIRECTIVE" "$WORKFLOW_DIRECTIVE" "$LIVING_DIRECTIVE"; do
+  if [[ -n "$_part" ]]; then
+    if [[ -n "$COMBINED" ]]; then
+      COMBINED="${COMBINED}\n\n---\n\n${_part}"
+    else
+      COMBINED="$_part"
+    fi
+  fi
+done
+if [[ -z "$COMBINED" ]]; then
   exit 0
 fi
 

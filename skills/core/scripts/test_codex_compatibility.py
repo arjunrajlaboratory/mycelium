@@ -1211,9 +1211,45 @@ def test_post_action_asks_for_workflow_tool_when_undecided(tmp_path):
     repo = _repo(tmp_path)
     assert not (repo / ".living" / "workflow.json").exists()
     context = _post_action_context(repo)
-    assert "WORKFLOW TOOL:" in context
+    assert "WORKFLOW TOOL" in context
     assert "setup_workflow.py" in context
-    assert "status" in context
+    assert "provisional" in context
+    assert "subagent" in context.split("MYCELIUM POST-ACTION PROTOCOL")[0]
+    # The choice comes before the protocol's instructions to save outputs.
+    assert context.index("WORKFLOW TOOL") < context.index("MYCELIUM POST-ACTION PROTOCOL")
+
+
+def test_post_action_workflow_line_survives_the_bookkeeping_debounce(tmp_path):
+    # The bookkeeping reminder fires once per work cycle (and an edit can
+    # start the cycle silently); the workflow line must not be used up by it.
+    repo = _repo(tmp_path)
+    first = _post_action_context(repo)
+    assert "MYCELIUM POST-ACTION PROTOCOL" in first
+    second = _post_action_context(repo)
+    assert "MYCELIUM POST-ACTION PROTOCOL" not in second
+    assert "WORKFLOW TOOL" in second
+
+
+def test_post_action_asks_to_repair_an_unreadable_workflow_choice(tmp_path):
+    repo = _repo(tmp_path)
+    (repo / ".living" / "workflow.json").write_text("<<<<<<< HEAD\n", encoding="utf-8")
+    context = _post_action_context(repo)
+    assert "WORKFLOW TOOL" in context
+    assert "repair" in context
+    assert "provisional" in context and "rerun" in context
+
+
+def test_post_action_keeps_session_log_line_first_with_workflow_line(tmp_path):
+    repo = _repo(tmp_path)
+    start = _run_hook(
+        "mycelium-health.sh",
+        repo,
+        {"cwd": str(repo), "source": "startup", "turn_id": "wf-order-start"},
+    )
+    assert start.returncode == 0, start.stderr
+    context = _post_action_context(repo)
+    assert context.startswith("SESSION LOG UPDATE:")
+    assert context.index("WORKFLOW TOOL") < context.index("MYCELIUM POST-ACTION PROTOCOL")
 
 
 def test_post_action_omits_workflow_tool_line_once_chosen(tmp_path):
@@ -1223,7 +1259,7 @@ def test_post_action_omits_workflow_tool_line_once_chosen(tmp_path):
     )
     context = _post_action_context(repo)
     assert "MYCELIUM POST-ACTION PROTOCOL" in context
-    assert "WORKFLOW TOOL:" not in context
+    assert "WORKFLOW TOOL" not in context
 
 
 def test_post_action_session_log_directive_is_append_only(tmp_path):
