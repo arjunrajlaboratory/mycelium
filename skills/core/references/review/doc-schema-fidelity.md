@@ -117,6 +117,10 @@ Your job is consistency, not correctness of the underlying choice.
   don't exist or showed something different
 - Numerical claims in docs that disagree with numbers in the code
   outputs or `outputs/` files
+- Sign or direction lost between output and prose: a negative correlation or
+  effect reported without its minus sign, or `|r|` reported as `r`
+- Specific counts or percentages in results prose ("49 of 69") that no
+  script computes and no registered-values file records
 - Outdated "current state of the art" / "as of {date}" claims
   where the date is now stale
 
@@ -195,6 +199,12 @@ Your job is consistency, not correctness of the underlying choice.
 - Type stubs and `__init__.py` re-exports
 - Schema files: `schema.yaml`, Pandera definitions, Pydantic
   models, dataclass definitions
+
+Check every number and sign in the results prose against the
+registered-values file (`outputs/numbers.json` or its equivalent) and the
+script that writes it. `results-and-claims` checks the same numbers against
+the output tables; synthesis dedupes the overlap, so do not skip these
+checks on that account.
 
 ## Severity
 

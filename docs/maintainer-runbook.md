@@ -100,6 +100,15 @@ These recipes are for development checks. The release lifecycle audit
   **silently skipped**. Never run git inside an installed bundle, never edit
   trust records by hand, and never use `--dangerously-bypass-hook-trust` in an
   audit.
+- On Codex CLI 0.172.0 (one machine, 2026-11-28), launching the desktop app
+  after a reinstall rewrote every `trusted_content_hash` for the already
+  approved `mycelium@mycelium` hooks, with nobody approving: `hooks/list` went
+  from `modified` to `trusted` across the launch. Don't rely on it. Check
+  `hooks/list` after the launch and ask for approval only if it still says
+  `modified`.
+- Running hooks writes `__pycache__` files into the installed bundle. A hash
+  comparison after a run shows them as extra files; the source files must
+  still match.
 - `codex exec -C <dir>` appends a `[projects."<dir>"] trust_level` block to
   `~/.codex/config.toml`. Back the file up first and remove the block afterwards.
 - Initialize the test project from the **installed** bundle's `init_repo.py`,
@@ -156,6 +165,35 @@ These recipes are for development checks. The release lifecycle audit
   heuristic: an exact-grammar reader that refuses everything else, an allowlist
   instead of a blocklist, positive proof instead of gap-by-default, warn-only
   instead of blocking.
+- **Live-testing changes to `/mycelium:review` itself.** Run
+  `claude -p "/mycelium:review <scope> --no-tripwires" --plugin-dir <frozen
+  candidate> --settings '{"enabledPlugins":{"mycelium@mycelium":false}}'
+  --output-format stream-json --verbose` in a disposable repository whose
+  `.mycelium/plugin-root` points at the same frozen candidate, so every
+  helper the run resolves through it, not only the report validator, comes
+  from the candidate. The final `result` event carries
+  `total_cost_usd`, `duration_api_ms` and per-model `modelUsage`; the main
+  thread's `Agent` tool calls show each specialist's `model` (absent means it
+  inherited the primary). For regression runs on an earlier benchmark repo,
+  APFS-clone it (`cp -c -R`) and remove the earlier review's own outputs
+  first: its report, its session logs, and any learnings entry its Step 6
+  wrote. Score a synthetic fixture with planted defects and sound controls
+  before the expensive real-repo runs. Run it with `--permission-mode auto`,
+  not `--allowedTools "Bash(python3:*)"`: prefix rules do not match the
+  compound commands specialists write (`cd … && python3 …`, loops, variable
+  assignments), headless `-p` refuses the rest, and `results-and-claims`
+  then silently loses its recomputations. Check the `result` event's
+  `permission_denials` is empty before scoring a run. A full seven-specialist
+  run on a real analysis costs several dollars; check the org's spend
+  headroom before launching several in parallel.
+- A reviewer that fuzzes shell parsing against real shells must bound what it
+  runs: no generated function definitions or recursion, a few shells in
+  parallel, a timeout that kills the process group, and a cap on executed
+  commands. An unbounded fuzzer once filled the per-user process table. Decide
+  with the Python function first and run only the interesting commands.
+- For a check where a miss is worse than a false positive, ask the reviewer to
+  compare against the previous version (`git show HEAD:<file>`) and to rank
+  "was True, now False" above everything else.
 - When rewriting a test (for example to remove flakiness), run a mutation check:
   reintroduce the original bug and confirm the new test still fails.
 - **Codex on GitHub** (`chatgpt-codex-connector[bot]`) reviews on PR open, on

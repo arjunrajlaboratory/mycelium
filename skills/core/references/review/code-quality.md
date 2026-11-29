@@ -58,6 +58,9 @@ You do NOT own:
   scripts when one of them is the intended source of truth
 - A mapping that's hard-coded in code when it should live in a
   data file (`data/metadata/*.yaml`, etc.)
+- Two scripts that write the same key of a shared registry
+  (`outputs/numbers.json`, a results cache), so whichever runs last
+  silently overwrites the other's value
 
 ### Boolean flag pairs
 

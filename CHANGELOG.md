@@ -22,6 +22,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `.snakemake/`. Existing repositories are asked the first time an analysis
   runs; nothing changes for one that answers "neither".
 
+- **`/mycelium:review` checks each stated conclusion against its output
+  tables.** A seventh specialist, `results-and-claims`, works from the
+  results document down: it reads every row of each cited table, checks
+  conclusions against one another, and runs read-only recomputations
+  (leave-one-out, rank correlation, bootstrap, cluster-robust refits,
+  noise-floor estimates) where they could change a number, direction, or
+  scope. It is exempt from the diff-only rule, runs without seeing the other
+  specialists' findings, and self-skips when nothing in scope reports
+  results. A results document with more than six numbered conclusions gets
+  two `results-and-claims` sub-agents, each checking half the conclusions in
+  depth and all of them against one another. Reports gain an **Empirical
+  claims & results** category, and
+  `validate_review_report.py` now requires its tally row (`0 | 0 | 0` when
+  it skipped), so a report written to the six-category template no longer
+  validates.
+- **Scoped re-review.** `--focus C7,C8` (conclusion IDs or files), with an
+  optional `--cleared` list, reviews part of a large analysis in depth and
+  treats the rest as boundary context, filing findings outside the focus
+  only when something in the focus invalidates them. It runs in the main
+  session, with the `results-and-claims` pass done and recorded first,
+  because starting five sub-agents costs more than a narrow focus saves.
+- **Model tiers for review specialists.** `llm-failure-modes`,
+  `doc-schema-fidelity`, and `code-quality` run on the host's lighter model
+  when its sub-agent tool offers a per-agent model choice, and on the
+  primary model otherwise or with `--all-frontier`. The three share one
+  sub-agent by default, so a full review dispatches five (six when the
+  results document has more than six conclusions). The orchestrator
+  writes one context pack (in-scope files, numbered conclusions, tables) that
+  every sub-agent reads first, and each works to a rough call budget with
+  batched reads. The report header records which tier each ran on.
+- Review checklists gain in-sample empirical-null leakage, baseline-mask
+  row drops, subject overlap across compared groups, clustering carried
+  across sibling scripts, small-`n` correlation leverage, noise-dominated
+  derived classifications, dropped signs, and inline numbers no script
+  computes.
+
 ### Fixed
 
 - **Declared-workflow follow-ups.** When a repository has files for both
@@ -49,6 +85,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exact record leaves the call open, to close at turn end as before. This
   includes an interrupted call, a call that ran and failed, an unreadable
   line, and a subagent's call. Codex and Antigravity are unchanged.
+- **A script written through a heredoc is no longer taken for a background
+  job.** The observer's background check read heredoc bodies as shell text.
+  A foreground `cat > script.py <<'EOF'` whose body held `&` (pandas'
+  `(a == 1) & (b == 2)`) or a word such as `nohup` was recorded as a detached
+  job. No host event ends a detached job, so every later observation in the
+  session was `overlap` until the 24-hour age bound. The check now skips a
+  heredoc body when its opener line has one of two exact shapes: a plain
+  top-level `cat`, `tee`, `python`, `Rscript` or `R` command, or a
+  `git commit` / `gh pr` message given as `"$(cat <<'EOF'`. The command may
+  redirect (`2>&1`, `> out.txt`) and pipe into text filters such as `tail`,
+  `head`, `grep` or `tee` (`python3 - <<'EOF' 2>&1 | tail -20`). Every other
+  heredoc is still read as shell text: one read by a shell or `ssh`, piped
+  onward, inside a subshell or compound command, stored as a shell script,
+  or left open. The lineage detector uses the same heredoc reader.
+- **The background check reads shell text with a tokenizer.** It replaces
+  two regular expressions that removed quoted strings and then comments.
+  Jobs it now sees: one after a comment holding an apostrophe, one on a
+  line with `$#` or `a#b`, one inside `"$(...)"`, and one in a string given
+  to `eval`, `sh -c`, `ssh` or `trap`. A launcher word (`nohup`, `setsid`,
+  `sbatch`, ...) counts wherever it stands unquoted, so `ROOT=$(pwd) nohup
+  job` and `/usr/bin/nohup job` are seen. A bitwise `&` inside `$((...))` no
+  longer counts as a launch.
+- **A background job the host reports finished no longer leaves its open
+  marker behind.** At Stop, the observer ended the job's interval but kept
+  its marker file under `.mycelium/io/open/`. Once journal compaction dropped
+  the ended interval, the marker counted as a running call again, and later
+  observations were `overlap` until the marker aged out after 24 hours. The
+  marker is now removed when the job ends.
+- **An analysis script named through a shell variable in the same command is
+  recorded as an analysis run.** `S=scripts/run.py; python "$S"` and
+  `D=scripts; python "$D/run.py"` (also `Rscript`, `R -f`, and `R --file=`)
+  were recorded as a generic data command with no script or script hash. The
+  detector now follows a variable only when the last assignment before the
+  run is a plain literal statement at the top level and the result is an
+  existing script file. Anything it cannot follow exactly leaves the command
+  as before: a dynamic value (`S=$(...)`, `S=$OTHER`), a prefix assignment,
+  a compound command or function anywhere in the command, `eval`, `source`,
+  `read` or `printf` between the assignment and the run, an assignment
+  reached through `||` or a pipe, and names the shell sets itself. One
+  visible change: a user's own script reached through a literal variable
+  (`P=/some/dir; python3 $P/tool.py`) is now recorded as a run of that
+  script, where it was an unreadable-script warning before.
+- **An assignment after `&&`, `||` or `|` at a line end is no longer read as
+  unconditional.** `PY=/a/python; false &&` followed by `PY=/b/python` on
+  the next line made the detector record `/b/python` as the interpreter.
 
 ## [0.10.1] - 2026-11-25
 
