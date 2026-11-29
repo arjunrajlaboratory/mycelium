@@ -58,6 +58,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   derived classifications, dropped signs, and inline numbers no script
   computes.
 
+- **Claim Ledger (`.living/claims.json`), strongly recommended during `init`,
+  `analyze`, `report`, and `crystallize-findings` (opt-in for existing repos),
+  for tracking reviewed scientific conclusions, DAG staleness, human-accepted
+  `contingent` caveats, and crystallization gating.**
+  `skills/core/scripts/claim_ledger.py` (documented in
+  `skills/core/references/claim-ledger.md`) lets analyses link conclusions via
+  stable HTML anchors (`<!-- claim:C4 -->`) or conclusion-scoped numbered
+  prefixes to upstream claims, scripts, tables, and shared `data_assets`. It
+  deterministically computes content-hash staleness, separates blocking
+  `epistemic` findings from non-blocking `hygiene` TODOs, requires a human
+  signer (`accept-assumption --by`, rejecting automated/agent identifiers and
+  refuted assumptions, bound to exact assumption wording) before a claim can
+  stand as `contingent`, requires the review report to carry its review-time
+  evidence snapshot (`**Claim ledger snapshot:**` from `plan-review --write`)
+  before clearing claims or recording `--full` passes, keeps Major findings
+  that are not bound to a claim in `unmapped_findings` and blocks clearing
+  and crystallization until they are triaged, emits scoped
+  `/mycelium:review --focus` plans between edits and full-pass reminders before
+  finalizing, and blocks premature crystallization of `open` or `retracted`
+  claims, and of `conjecture` claims whose data or premises, at any depth
+  upstream, are known to be bad, via `gate-crystallize` in
+  `crystallize-findings`. A human can release a flagged data asset with
+  `unflag-asset --by --note`, and an unsafe or unreadable path (such as a
+  symlinked data directory, or a draft report with an unclosed code fence)
+  blocks only the claims that use it.
+  `skills/core/scripts/validate_structure.py` validates `.living/claims.json`
+  when present and stays a complete no-op when absent.
+
 ### Fixed
 
 - **Declared-workflow follow-ups.** When a repository has files for both

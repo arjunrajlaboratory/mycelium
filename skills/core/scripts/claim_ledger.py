@@ -1,0 +1,3003 @@
+#!/usr/bin/env python3
+"""Optional Claim Ledger (`.living/claims.json`) for Mycelium repositories.
+
+Tracks scientific conclusions, upstream claim/script/table/data-asset
+dependencies, human-accepted `contingent` assumptions, and review finding
+blockers so long multi-session analyses do not silently crystallize broken
+findings or lose track of stale conclusions when upstream scripts, prose,
+or shared inputs change.
+
+Pure Python 3.10+ stdlib only; shares `mycelium_locks.py` for fail-closed POSIX
+locking + atomic replacement and `markdown_fences.py` for CommonMark fence scanning.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import stat
+import sys
+from collections import Counter, defaultdict, deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, TypeVar
+
+import markdown_fences as fences
+from mycelium_locks import (
+    LockError,
+    atomic_write_text,
+    durable_path_lock,
+    preflight_target,
+)
+
+T = TypeVar("T")
+
+SCHEMA_VERSION = "mycelium-claims/0.1"
+DEFAULT_LEDGER_REL = Path(".living") / "claims.json"
+
+DECLARED_STATES = ("asserted", "conjecture", "retracted")
+EFFECTIVE_STATES = ("standing", "contingent", "conjecture", "open", "retracted")
+ASSUMPTION_KINDS = ("data_quality", "external_metadata", "modeling")
+FINDING_KINDS = ("epistemic", "hygiene")
+FINDING_STATUSES = ("open", "resolved", "accepted_contingent")
+ASSET_STATUSES = ("ok", "flagged")
+
+CORE_REVIEW_CATEGORIES = frozenset({
+    "Statistics & causal inference",
+    "Data pipeline & leakage",
+    "Bioinformatics",
+    "LLM coding antipatterns",
+    "Documentation & schema fidelity",
+    "Code quality",
+})
+OPTIONAL_REVIEW_CATEGORIES = frozenset({
+    "Empirical claims & results",
+})
+EXPECTED_REVIEW_CATEGORIES = CORE_REVIEW_CATEGORIES | OPTIONAL_REVIEW_CATEGORIES
+
+# Automated/agent identifiers refused for human-only `contingent` sign-off.
+# Unambiguous non-human tool/bot tokens reject even inside multi-word strings.
+_STRICT_AGENT_TOKENS = frozenset({
+    "agent", "assistant", "llm", "bot", "automated",
+    "codex", "gpt", "chatgpt", "copilot", "antigravity", "mycelium",
+    "anthropic", "openai", "xai", "grok", "deepseek", "qwen", "cursor", "windsurf",
+    "aider", "cline", "perplexity",
+})
+# Short tokens that are also real given names ("Ai Tanaka", "Auto Kim"): reject only
+# when every token in the signer is automated.
+_AMBIGUOUS_AGENT_TOKENS = frozenset({"ai", "auto"})
+# Model/family/product tokens that may also occur as ordinary human names (e.g. "Claude Bernard",
+# "Devin Smith"): reject when standalone or paired only with model/tool/version tokens.
+_MODEL_NAME_TOKENS = frozenset({
+    "claude", "opus", "sonnet", "haiku", "fable", "gemini", "gemma",
+    "devin", "jules", "llama", "mistral",
+})
+_MODEL_QUALIFIER_TOKENS = frozenset({
+    "code", "cli", "pro", "flash", "lite", "mini", "ultra",
+    "turbo", "preview", "exp", "latest", "model", "v1", "v2", "v3", "v4", "v5",
+})
+# Version-like tokens: "3", "4o", "v2", and OpenAI-style "o3" / "o4".
+_VERSION_TOKEN_RE = re.compile(r"v?\d+[a-z0-9]*|o\d+[a-z0-9]*")
+_SIGNER_SPLIT_RE = re.compile(r"[\s\-_/.:@()\[\]{},;'\"]+")
+# Text before a parenthetical or "for"/"on behalf of" names who actually signed:
+# "Claude (for the PI)" and "Claude for Dr. Rivera" are signed by Claude.
+_SIGNER_HEAD_RE = re.compile(r"[(\[{]|\bfor\b|\bon behalf\b")
+
+_ANCHOR_RE = re.compile(r"<!--\s*claim\s*:\s*([A-Za-z0-9_.-]+)\s*-->")
+_ATX_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
+_NUM_HEADING_RE = re.compile(r"^(#{1,6})\s+(\d+)\.\s+(.*)$")
+_NUM_LIST_RE = re.compile(r"^(\d+)\.\s+\*\*(.+)")
+_FINDING_RE = re.compile(r"^##### F(\d+)\.\s+(.+?)\s*$")
+_TABLE_ROW_RE = re.compile(r"^\|(.+)\|\s*$")
+_CLAIMS_TAG_RE = re.compile(r"\*\*Claims?\s*:\*\*\s*([^\n|*]+)", re.IGNORECASE)
+_BLOCKING_TAG_RE = re.compile(r"\*\*(?:Blocking|Type)\s*:\*\*\s*([A-Za-z]+)", re.IGNORECASE)
+_SNAPSHOT_TAG_RE = re.compile(r"\*\*Claim ledger snapshot\s*:\*\*\s*(sha256:[0-9a-f]{64})", re.IGNORECASE)
+
+
+class ClaimLedgerError(ValueError):
+    """Raised when `.living/claims.json` violates schema, containment, or sign-off invariants."""
+
+
+class UnsafePathError(ClaimLedgerError):
+    """A declared artifact path that exists on disk but is unsafe to read (symlink, special file).
+
+    Evaluation reports it as a `missing:unsafe_path:` reason on the claims that use the path,
+    so one bad path does not disable the whole ledger.
+    """
+
+
+def utc_now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _canonical_json(obj: Any) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def _sha256_text(text: str) -> str:
+    return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _check_regular_file(path: Path, label: str) -> os.stat_result:
+    try:
+        meta = path.lstat()
+    except OSError as exc:
+        raise ClaimLedgerError(f"Cannot stat {label} {path}: {exc}") from exc
+    if stat.S_ISLNK(meta.st_mode) or not stat.S_ISREG(meta.st_mode):
+        raise ClaimLedgerError(f"Unsafe non-regular {label}: {path}")
+    return meta
+
+
+def _read_regular_utf8(path: Path, label: str) -> str:
+    _check_regular_file(path, label)
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ClaimLedgerError(f"Cannot read UTF-8 {label} {path}: {exc}") from exc
+
+
+def _sha256_file(path: Path, digest_cache: dict[Path, str] | None = None) -> str:
+    if digest_cache is not None and path in digest_cache:
+        return digest_cache[path]
+    _check_regular_file(path, "file")
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+    except OSError as exc:
+        raise ClaimLedgerError(f"Cannot read file {path}: {exc}") from exc
+    digest = "sha256:" + h.hexdigest()
+    if digest_cache is not None:
+        digest_cache[path] = digest
+    return digest
+
+
+def _require_mapping(val: Any, context: str) -> dict[str, Any]:
+    if val is None:
+        return {}
+    if not isinstance(val, dict):
+        raise ClaimLedgerError(f"{context} must be a JSON object")
+    return val
+
+
+def _require_str_list(val: Any, context: str, *, dedupe: bool = True) -> list[str]:
+    if val is None:
+        return []
+    if not isinstance(val, list):
+        raise ClaimLedgerError(f"{context} must be a list of strings")
+    items: list[str] = []
+    seen: set[str] = set()
+    for raw in val:
+        if not isinstance(raw, str) or not raw.strip():
+            raise ClaimLedgerError(f"{context} entries must be non-empty strings")
+        s = raw.strip()
+        if not dedupe or s not in seen:
+            items.append(s)
+            seen.add(s)
+    return items
+
+
+def validate_human_signer(signer: str) -> str:
+    """Reject empty or automated/agent identifiers while allowing ordinary human names."""
+    clean = (signer or "").strip()
+    if not clean:
+        raise ClaimLedgerError("Human sign-off requires a non-empty --by signer name")
+    lower = clean.lower()
+    tokens = [t for t in _SIGNER_SPLIT_RE.split(lower) if t]
+    head_tokens = [t for t in _SIGNER_SPLIT_RE.split(_SIGNER_HEAD_RE.split(lower, maxsplit=1)[0]) if t]
+
+    def _automated(t: str) -> bool:
+        return (
+            t in _STRICT_AGENT_TOKENS
+            or t in _AMBIGUOUS_AGENT_TOKENS
+            or t in _MODEL_NAME_TOKENS
+            or t in _MODEL_QUALIFIER_TOKENS
+            or bool(_VERSION_TOKEN_RE.fullmatch(t))
+        )
+
+    is_strict_agent = any(t in _STRICT_AGENT_TOKENS for t in tokens)
+    all_automated_tokens = bool(tokens) and all(_automated(t) for t in tokens)
+    automated_head = bool(head_tokens) and all(_automated(t) for t in head_tokens)
+    if is_strict_agent or all_automated_tokens or automated_head:
+        raise ClaimLedgerError(
+            f"Refusing contingent sign-off by automated/agent identity {signer!r}; "
+            "a human reviewer must explicitly accept contingent assumptions."
+        )
+    return clean
+
+
+def is_human_signer(signer: str | None) -> bool:
+    """Return True when `signer` passes `validate_human_signer`."""
+    try:
+        validate_human_signer(signer or "")
+    except ClaimLedgerError:
+        return False
+    return True
+
+
+def _reject_nul_bytes(raw_path: str | Path, label: str) -> None:
+    if "\x00" in str(raw_path):
+        raise ClaimLedgerError(f"{label} must not contain NUL bytes")
+
+
+def _resolve_contained_path(raw_path: str, repo_root: Path) -> Path:
+    """Resolve `raw_path` strictly inside `repo_root`, rejecting escapes, symlinks, NULs, and special files."""
+    _reject_nul_bytes(raw_path, "artifact path")
+    s = (raw_path or "").strip()
+    if not s:
+        raise ClaimLedgerError("empty artifact path")
+    p = Path(s)
+    if p.is_absolute():
+        raise ClaimLedgerError(f"artifact path must be repo-relative, not absolute: {raw_path!r}")
+    if ".." in p.parts:
+        raise ClaimLedgerError(f"artifact path must not contain '..': {raw_path!r}")
+    root_abs = Path(os.path.abspath(repo_root))
+    candidate = Path(os.path.abspath(root_abs / p))
+    try:
+        rel = candidate.relative_to(root_abs)
+    except ValueError as exc:
+        raise ClaimLedgerError(f"artifact path escapes repository root: {raw_path!r}") from exc
+    current = root_abs
+    for part in rel.parts[:-1]:
+        current = current / part
+        if current.is_symlink():
+            raise UnsafePathError(f"artifact path traverses symlink directory: {raw_path!r}")
+        if current.exists() and not current.is_dir():
+            raise UnsafePathError(f"artifact path traverses non-directory: {raw_path!r}")
+    if candidate.is_symlink():
+        raise UnsafePathError(f"artifact path is a symlink: {raw_path!r}")
+    try:
+        meta = candidate.lstat()
+    except FileNotFoundError:
+        return candidate
+    except OSError as exc:
+        raise ClaimLedgerError(f"Cannot stat artifact path {raw_path!r}: {exc}") from exc
+    if not (stat.S_ISREG(meta.st_mode) or stat.S_ISDIR(meta.st_mode)):
+        raise UnsafePathError(f"artifact path is a non-regular special file: {raw_path!r}")
+    return candidate
+
+
+def _resolve_or_unsafe(raw_path: str, repo_root: Path, missing: list[str]) -> Path | None:
+    """Resolve `raw_path`; on an unsafe on-disk path, record it in `missing` and return None."""
+    try:
+        return _resolve_contained_path(raw_path, repo_root)
+    except UnsafePathError as exc:
+        missing.append(f"unsafe_path:{raw_path} ({exc})")
+        return None
+
+
+def _hash_or_unreadable(
+    path: Path, rel: str, file_cache: dict[Path, str] | None, missing: list[str]
+) -> str | None:
+    """Hash `path`; if it cannot be read, record `unreadable:` in `missing` and return None."""
+    try:
+        return _sha256_file(path, file_cache)
+    except ClaimLedgerError as exc:
+        missing.append(f"unreadable:{rel} ({exc})")
+        return None
+
+
+def _require_contained_regular_file(path: Path, repo_root: Path, label: str) -> tuple[Path, str]:
+    """Verify `path` is inside `repo_root` with real directory ancestors and is a regular file."""
+    _reject_nul_bytes(path, label)
+    root_abs = Path(os.path.abspath(repo_root))
+    target = Path(os.path.abspath(path if path.is_absolute() else root_abs / path))
+    try:
+        rel = target.relative_to(root_abs)
+    except ValueError as exc:
+        raise ClaimLedgerError(f"{label} escapes repository root: {path}") from exc
+    current = root_abs
+    for part in rel.parts[:-1]:
+        current = current / part
+        try:
+            meta = current.lstat()
+        except OSError as exc:
+            raise ClaimLedgerError(f"Cannot stat {label} ancestor {current}: {exc}") from exc
+        if stat.S_ISLNK(meta.st_mode) or not stat.S_ISDIR(meta.st_mode):
+            raise ClaimLedgerError(f"{label} traverses unsafe directory: {current}")
+    _check_regular_file(target, label)
+    return target, rel.as_posix()
+
+
+def _require_regular_ledger_path(path: Path, repo_root: Path) -> Path:
+    """Ensure the ledger path is inside `repo_root` and is not a symlink/non-regular file."""
+    _reject_nul_bytes(path, "claim ledger path")
+    target = Path(os.path.abspath(path))
+    root = Path(os.path.abspath(repo_root))
+    try:
+        preflight_target(target, root)
+    except (LockError, OSError) as exc:
+        raise ClaimLedgerError(str(exc)) from exc
+    return target
+
+
+# ---------------------------------------------------------------------------
+# Data model
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class DataAsset:
+    """Shared dataset, column, or cohort definition tracked across multiple claims."""
+
+    id: str
+    path: str | None = None
+    column: str | None = None
+    description: str = ""
+    status: str = "ok"
+    caveat: str = ""
+    flagged_by: str | None = None
+    flagged_at: str | None = None
+    extras: dict[str, Any] = field(default_factory=dict)
+
+    _KNOWN_KEYS = frozenset({
+        "path", "column", "description", "status", "caveat", "flagged_by", "flagged_at",
+    })
+
+    @classmethod
+    def from_dict(cls, asset_id: str, d: dict[str, Any]) -> "DataAsset":
+        if not isinstance(d, dict):
+            raise ClaimLedgerError(f"data_asset {asset_id}: entry must be a mapping")
+        status = str(d.get("status", "ok")).strip()
+        if status not in ASSET_STATUSES:
+            raise ClaimLedgerError(f"data_asset {asset_id}: invalid status {status!r}")
+        extras = {k: v for k, v in d.items() if k not in cls._KNOWN_KEYS}
+        return cls(
+            id=asset_id,
+            path=str(d["path"]) if d.get("path") else None,
+            column=str(d["column"]) if d.get("column") else None,
+            description=str(d.get("description") or ""),
+            status=status,
+            caveat=str(d.get("caveat") or ""),
+            flagged_by=str(d["flagged_by"]) if d.get("flagged_by") else None,
+            flagged_at=str(d["flagged_at"]) if d.get("flagged_at") else None,
+            extras=extras,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = dict(self.extras)
+        out["status"] = self.status
+        if self.path:
+            out["path"] = self.path
+        if self.column:
+            out["column"] = self.column
+        if self.description:
+            out["description"] = self.description
+        if self.caveat:
+            out["caveat"] = self.caveat
+        if self.flagged_by:
+            out["flagged_by"] = self.flagged_by
+        if self.flagged_at:
+            out["flagged_at"] = self.flagged_at
+        return out
+
+
+@dataclass
+class Assumption:
+    """Explicit caveat requiring human sign-off bound to exact wording for `contingent` state."""
+
+    id: str
+    text: str
+    kind: str = "external_metadata"
+    accepted_by: str | None = None
+    accepted_at: str | None = None
+    accepted_digest: str | None = None
+    extras: dict[str, Any] = field(default_factory=dict)
+
+    _KNOWN_KEYS = frozenset({"id", "text", "kind", "accepted_by", "accepted_at", "accepted_digest"})
+
+    def content_digest(self) -> str:
+        return _sha256_text(_canonical_json({"id": self.id, "text": self.text, "kind": self.kind}))
+
+    @property
+    def is_accepted(self) -> bool:
+        return bool(
+            self.accepted_by
+            and is_human_signer(self.accepted_by)
+            and self.accepted_digest == self.content_digest()
+        )
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any], claim_id: str) -> "Assumption":
+        if not isinstance(d, dict):
+            raise ClaimLedgerError(f"claim {claim_id}: assumption entry must be a mapping")
+        aid = str(d.get("id") or "").strip()
+        text = str(d.get("text") or "").strip()
+        kind = str(d.get("kind", "external_metadata")).strip()
+        if not aid or not text:
+            raise ClaimLedgerError(f"claim {claim_id}: assumption requires non-empty id and text")
+        if kind not in ASSUMPTION_KINDS:
+            raise ClaimLedgerError(f"claim {claim_id} assumption {aid}: invalid kind {kind!r}")
+        # Signer names are validated when signing (`accept_assumption`), not on load: a
+        # hand-edited name the check rejects makes that sign-off invalid during evaluation
+        # instead of making the whole ledger unloadable.
+        accepted_by = d.get("accepted_by")
+        if accepted_by is not None:
+            accepted_by = str(accepted_by).strip() or None
+        extras = {k: v for k, v in d.items() if k not in cls._KNOWN_KEYS}
+        return cls(
+            id=aid,
+            text=text,
+            kind=kind,
+            accepted_by=accepted_by,
+            accepted_at=str(d["accepted_at"]) if d.get("accepted_at") else None,
+            accepted_digest=str(d["accepted_digest"]) if d.get("accepted_digest") else None,
+            extras=extras,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = dict(self.extras)
+        out["id"] = self.id
+        out["text"] = self.text
+        out["kind"] = self.kind
+        if self.accepted_by:
+            out["accepted_by"] = self.accepted_by
+        if self.accepted_at:
+            out["accepted_at"] = self.accepted_at
+        if self.accepted_digest:
+            out["accepted_digest"] = self.accepted_digest
+        return out
+
+
+@dataclass
+class FindingLink:
+    """Explicitly bound `/mycelium:review` finding attached to a claim."""
+
+    id: str
+    summary: str
+    severity: str = "major"
+    kind: str = "epistemic"
+    status: str = "open"
+    review_report: str | None = None
+    category: str | None = None
+    refutes_assumption: str | None = None
+    resolved_note: str | None = None
+    finding_hash: str | None = None
+    accepted_assumption: str | None = None
+    explicit_bind: bool = False
+    extras: dict[str, Any] = field(default_factory=dict)
+
+    _KNOWN_KEYS = frozenset({
+        "id", "summary", "severity", "kind", "status", "review_report", "category",
+        "refutes_assumption", "resolved_note", "finding_hash", "accepted_assumption",
+        "explicit_bind",
+    })
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any], claim_id: str) -> "FindingLink":
+        if not isinstance(d, dict):
+            raise ClaimLedgerError(f"claim {claim_id}: finding entry must be a mapping")
+        fid = str(d.get("id") or "").strip()
+        if not fid:
+            raise ClaimLedgerError(f"claim {claim_id}: finding requires non-empty id")
+        sev = str(d.get("severity", "major")).strip().lower()
+        if sev not in ("major", "minor"):
+            raise ClaimLedgerError(f"claim {claim_id} finding {fid}: invalid severity {sev!r}")
+        kind = str(d.get("kind", "epistemic")).strip().lower()
+        if kind not in FINDING_KINDS:
+            raise ClaimLedgerError(f"claim {claim_id} finding {fid}: invalid kind {kind!r}")
+        status = str(d.get("status", "open")).strip().lower()
+        if status not in FINDING_STATUSES:
+            raise ClaimLedgerError(f"claim {claim_id} finding {fid}: invalid status {status!r}")
+        extras = {k: v for k, v in d.items() if k not in cls._KNOWN_KEYS}
+        return cls(
+            id=fid,
+            summary=str(d.get("summary") or ""),
+            severity=sev,
+            kind=kind,
+            status=status,
+            review_report=str(d["review_report"]) if d.get("review_report") else None,
+            category=str(d["category"]) if d.get("category") else None,
+            refutes_assumption=str(d["refutes_assumption"]) if d.get("refutes_assumption") else None,
+            resolved_note=str(d["resolved_note"]) if d.get("resolved_note") else None,
+            finding_hash=str(d["finding_hash"]) if d.get("finding_hash") else None,
+            accepted_assumption=str(d["accepted_assumption"]) if d.get("accepted_assumption") else None,
+            explicit_bind=bool(d.get("explicit_bind", False)),
+            extras=extras,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = dict(self.extras)
+        out.update({
+            "id": self.id,
+            "summary": self.summary,
+            "severity": self.severity,
+            "kind": self.kind,
+            "status": self.status,
+        })
+        if self.review_report:
+            out["review_report"] = self.review_report
+        if self.category:
+            out["category"] = self.category
+        if self.refutes_assumption:
+            out["refutes_assumption"] = self.refutes_assumption
+        if self.resolved_note:
+            out["resolved_note"] = self.resolved_note
+        if self.finding_hash:
+            out["finding_hash"] = self.finding_hash
+        if self.accepted_assumption:
+            out["accepted_assumption"] = self.accepted_assumption
+        if self.explicit_bind:
+            out["explicit_bind"] = True
+        return out
+
+    @property
+    def is_blocking(self) -> bool:
+        return self.kind == "epistemic" and self.status == "open"
+
+
+@dataclass
+class Claim:
+    """One tracked scientific conclusion."""
+
+    id: str
+    title: str
+    analysis: str = ""
+    report: str | None = None
+    section: str | None = None
+    declared_state: str = "asserted"
+    depends_on_claims: list[str] = field(default_factory=list)
+    scripts: list[str] = field(default_factory=list)
+    tables: list[str] = field(default_factory=list)
+    data_assets: list[str] = field(default_factory=list)
+    assumptions: list[Assumption] = field(default_factory=list)
+    findings: list[FindingLink] = field(default_factory=list)
+    cleared_hash: str | None = None
+    cleared_at: str | None = None
+    cleared_by_review: str | None = None
+    cleared_by_review_hash: str | None = None
+    extras: dict[str, Any] = field(default_factory=dict)
+
+    _KNOWN_KEYS = frozenset({
+        "id", "title", "analysis", "report", "section", "declared_state", "depends_on",
+        "assumptions", "findings", "cleared_hash", "cleared_at", "cleared_by_review",
+        "cleared_by_review_hash",
+    })
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "Claim":
+        if not isinstance(d, dict):
+            raise ClaimLedgerError("claim entry must be a mapping")
+        cid = str(d.get("id") or "").strip()
+        title = str(d.get("title") or "").strip()
+        if not cid:
+            raise ClaimLedgerError("claim missing non-empty id")
+        if not title:
+            raise ClaimLedgerError(f"claim {cid}: missing non-empty title")
+        state = str(d.get("declared_state", "asserted")).strip().lower()
+        if state not in DECLARED_STATES:
+            raise ClaimLedgerError(f"claim {cid}: invalid declared_state {state!r}")
+        dep = _require_mapping(d.get("depends_on"), f"claim {cid}: depends_on")
+        raw_assumptions = d.get("assumptions")
+        if raw_assumptions is not None and not isinstance(raw_assumptions, list):
+            raise ClaimLedgerError(f"claim {cid}: assumptions must be a list")
+        assumptions = [Assumption.from_dict(a, cid) for a in (raw_assumptions or [])]
+        seen_aids: set[str] = set()
+        for a in assumptions:
+            if a.id in seen_aids:
+                raise ClaimLedgerError(f"claim {cid}: duplicate assumption id {a.id!r}")
+            seen_aids.add(a.id)
+        raw_findings = d.get("findings")
+        if raw_findings is not None and not isinstance(raw_findings, list):
+            raise ClaimLedgerError(f"claim {cid}: findings must be a list")
+        findings = [FindingLink.from_dict(f, cid) for f in (raw_findings or [])]
+        extras = {k: v for k, v in d.items() if k not in cls._KNOWN_KEYS}
+        return cls(
+            id=cid,
+            title=title,
+            analysis=str(d.get("analysis") or ""),
+            report=str(d["report"]) if d.get("report") else None,
+            section=str(d["section"]) if d.get("section") is not None else None,
+            declared_state=state,
+            depends_on_claims=_require_str_list(dep.get("claims"), f"claim {cid}: depends_on.claims"),
+            scripts=_require_str_list(dep.get("scripts"), f"claim {cid}: depends_on.scripts"),
+            tables=_require_str_list(dep.get("tables"), f"claim {cid}: depends_on.tables"),
+            data_assets=_require_str_list(dep.get("data_assets"), f"claim {cid}: depends_on.data_assets"),
+            assumptions=assumptions,
+            findings=findings,
+            cleared_hash=str(d["cleared_hash"]) if d.get("cleared_hash") else None,
+            cleared_at=str(d["cleared_at"]) if d.get("cleared_at") else None,
+            cleared_by_review=str(d["cleared_by_review"]) if d.get("cleared_by_review") else None,
+            cleared_by_review_hash=str(d["cleared_by_review_hash"]) if d.get("cleared_by_review_hash") else None,
+            extras=extras,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = dict(self.extras)
+        out.update({
+            "id": self.id,
+            "title": self.title,
+            "declared_state": self.declared_state,
+        })
+        if self.analysis:
+            out["analysis"] = self.analysis
+        if self.report:
+            out["report"] = self.report
+        if self.section is not None:
+            out["section"] = self.section
+        dep: dict[str, list[str]] = {}
+        if self.depends_on_claims:
+            dep["claims"] = list(self.depends_on_claims)
+        if self.scripts:
+            dep["scripts"] = list(self.scripts)
+        if self.tables:
+            dep["tables"] = list(self.tables)
+        if self.data_assets:
+            dep["data_assets"] = list(self.data_assets)
+        if dep:
+            out["depends_on"] = dep
+        if self.assumptions:
+            out["assumptions"] = [a.to_dict() for a in self.assumptions]
+        if self.findings:
+            out["findings"] = [f.to_dict() for f in self.findings]
+        if self.cleared_hash:
+            out["cleared_hash"] = self.cleared_hash
+        if self.cleared_at:
+            out["cleared_at"] = self.cleared_at
+        if self.cleared_by_review:
+            out["cleared_by_review"] = self.cleared_by_review
+        if self.cleared_by_review_hash:
+            out["cleared_by_review_hash"] = self.cleared_by_review_hash
+        return out
+
+
+@dataclass
+class ClaimLedger:
+    """Top-level `.living/claims.json` ledger."""
+
+    schema_version: str = SCHEMA_VERSION
+    analysis: str = ""
+    claims: list[Claim] = field(default_factory=list)
+    data_assets: dict[str, DataAsset] = field(default_factory=dict)
+    hygiene_todos: list[dict[str, Any]] = field(default_factory=list)
+    ingested_reviews: dict[str, dict[str, Any]] = field(default_factory=dict)
+    review_snapshots: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Major review findings not yet bound to a claim or triaged as hygiene. While any
+    # remain, no claim can be cleared or crystallized.
+    unmapped_findings: list[dict[str, Any]] = field(default_factory=list)
+    last_full_review_at: str | None = None
+    last_full_review_report: str | None = None
+    last_full_review_hash: str | None = None
+    extras: dict[str, Any] = field(default_factory=dict)
+
+    _KNOWN_KEYS = frozenset({
+        "schema_version", "analysis", "claims", "data_assets", "hygiene_todos",
+        "ingested_reviews", "review_snapshots", "unmapped_findings", "last_full_review_at",
+        "last_full_review_report", "last_full_review_hash",
+    })
+
+    def claim_map(self) -> dict[str, Claim]:
+        return {c.id: c for c in self.claims}
+
+    def get_claim(self, claim_id: str) -> Claim:
+        cmap = self.claim_map()
+        if claim_id not in cmap:
+            raise ClaimLedgerError(f"Unknown claim id {claim_id!r}")
+        return cmap[claim_id]
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "ClaimLedger":
+        if not isinstance(d, dict):
+            raise ClaimLedgerError("Claim ledger root must be a JSON object")
+        version = str(d.get("schema_version", SCHEMA_VERSION))
+        if version != SCHEMA_VERSION:
+            raise ClaimLedgerError(f"Unsupported schema_version {version!r} (expected {SCHEMA_VERSION!r})")
+        raw_assets = _require_mapping(d.get("data_assets"), "data_assets")
+        assets = {
+            str(k): DataAsset.from_dict(str(k), _require_mapping(v, f"data_asset {k}"))
+            for k, v in raw_assets.items()
+        }
+        raw_claims = d.get("claims")
+        if raw_claims is None:
+            raw_claims = []
+        if not isinstance(raw_claims, list):
+            raise ClaimLedgerError("claims must be a list")
+        claims = [Claim.from_dict(c) for c in raw_claims]
+        seen: set[str] = set()
+        for c in claims:
+            if c.id in seen:
+                raise ClaimLedgerError(f"Duplicate claim id {c.id!r}")
+            seen.add(c.id)
+        raw_hygiene = d.get("hygiene_todos")
+        if raw_hygiene is not None:
+            if not isinstance(raw_hygiene, list) or not all(isinstance(h, dict) for h in raw_hygiene):
+                raise ClaimLedgerError("hygiene_todos must be a list of mappings")
+        raw_unmapped = d.get("unmapped_findings")
+        if raw_unmapped is not None:
+            if not isinstance(raw_unmapped, list) or not all(
+                isinstance(u, dict) and isinstance(u.get("id"), str) and isinstance(u.get("review_report"), str)
+                for u in raw_unmapped
+            ):
+                raise ClaimLedgerError("unmapped_findings must be a list of mappings with string id and review_report")
+        raw_reviews = _require_mapping(d.get("ingested_reviews"), "ingested_reviews")
+        validated_reviews = _validate_snapshot_map(raw_reviews, "ingested_reviews")
+        raw_snapshots = _require_mapping(d.get("review_snapshots"), "review_snapshots")
+        validated_snapshots = _validate_snapshot_map(raw_snapshots, "review_snapshots")
+        extras = {k: v for k, v in d.items() if k not in cls._KNOWN_KEYS}
+        return cls(
+            schema_version=version,
+            analysis=str(d.get("analysis") or ""),
+            claims=claims,
+            data_assets=assets,
+            hygiene_todos=list(raw_hygiene or []),
+            ingested_reviews=validated_reviews,
+            review_snapshots=validated_snapshots,
+            unmapped_findings=[dict(u) for u in raw_unmapped or []],
+            last_full_review_at=str(d["last_full_review_at"]) if d.get("last_full_review_at") else None,
+            last_full_review_report=str(d["last_full_review_report"]) if d.get("last_full_review_report") else None,
+            last_full_review_hash=str(d["last_full_review_hash"]) if d.get("last_full_review_hash") else None,
+            extras=extras,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = dict(self.extras)
+        out["schema_version"] = self.schema_version
+        if self.analysis:
+            out["analysis"] = self.analysis
+        if self.data_assets:
+            out["data_assets"] = {k: v.to_dict() for k, v in self.data_assets.items()}
+        out["claims"] = [c.to_dict() for c in self.claims]
+        if self.hygiene_todos:
+            out["hygiene_todos"] = list(self.hygiene_todos)
+        if self.ingested_reviews:
+            out["ingested_reviews"] = {k: dict(v) for k, v in self.ingested_reviews.items()}
+        if self.review_snapshots:
+            out["review_snapshots"] = {k: dict(v) for k, v in self.review_snapshots.items()}
+        if self.unmapped_findings:
+            out["unmapped_findings"] = [dict(u) for u in self.unmapped_findings]
+        if self.last_full_review_at:
+            out["last_full_review_at"] = self.last_full_review_at
+        if self.last_full_review_report:
+            out["last_full_review_report"] = self.last_full_review_report
+        if self.last_full_review_hash:
+            out["last_full_review_hash"] = self.last_full_review_hash
+        return out
+
+    def accept_assumption(
+        self,
+        claim_id: str,
+        assumption_id: str,
+        *,
+        accepted_by: str,
+        accepted_at: str | None = None,
+    ) -> Assumption:
+        """Human-only acceptance of an assumption bound to its exact text and kind."""
+        signer = validate_human_signer(accepted_by)
+        claim = self.get_claim(claim_id)
+        target = next((a for a in claim.assumptions if a.id == assumption_id), None)
+        if target is None:
+            raise ClaimLedgerError(f"claim {claim_id}: unknown assumption {assumption_id!r}")
+        refuting = [
+            f for f in claim.findings
+            if f.is_blocking and f.refutes_assumption == assumption_id
+        ]
+        if refuting:
+            ids = ", ".join(f.id for f in refuting)
+            raise ClaimLedgerError(
+                f"claim {claim_id} assumption {assumption_id}: cannot accept as contingent while "
+                f"open refutation finding(s) [{ids}] remain unresolved"
+            )
+        target.accepted_by = signer
+        target.accepted_at = accepted_at or utc_now_iso()
+        target.accepted_digest = target.content_digest()
+        return target
+
+    def flag_data_asset(
+        self,
+        asset_id: str,
+        *,
+        caveat: str,
+        flagged_by: str,
+        flagged_at: str | None = None,
+    ) -> DataAsset:
+        """Flag a shared data asset, invalidating every claim that depends on it."""
+        if asset_id not in self.data_assets:
+            raise ClaimLedgerError(f"Unknown data_asset {asset_id!r}")
+        if not (caveat or "").strip():
+            raise ClaimLedgerError("flag_data_asset requires a non-empty caveat")
+        asset = self.data_assets[asset_id]
+        asset.status = "flagged"
+        asset.caveat = caveat.strip()
+        asset.flagged_by = (flagged_by or "").strip() or "unknown"
+        asset.flagged_at = flagged_at or utc_now_iso()
+        return asset
+
+    def unflag_data_asset(
+        self,
+        asset_id: str,
+        *,
+        unflagged_by: str,
+        note: str,
+        unflagged_at: str | None = None,
+    ) -> DataAsset:
+        """Human-only release of a flagged asset; keeps the old caveat in `unflag_history`."""
+        signer = validate_human_signer(unflagged_by)
+        if asset_id not in self.data_assets:
+            raise ClaimLedgerError(f"Unknown data_asset {asset_id!r}")
+        if not (note or "").strip():
+            raise ClaimLedgerError("unflag_data_asset requires a non-empty --note explaining why")
+        asset = self.data_assets[asset_id]
+        if asset.status != "flagged":
+            raise ClaimLedgerError(f"data_asset {asset_id!r} is not flagged")
+        history = asset.extras.get("unflag_history")
+        if not isinstance(history, list):
+            history = []
+        history.append({
+            "previous_caveat": asset.caveat,
+            "flagged_by": asset.flagged_by,
+            "flagged_at": asset.flagged_at,
+            "unflagged_by": signer,
+            "unflagged_at": unflagged_at or utc_now_iso(),
+            "note": note.strip(),
+        })
+        asset.extras["unflag_history"] = history
+        asset.status = "ok"
+        asset.caveat = ""
+        asset.flagged_by = None
+        asset.flagged_at = None
+        return asset
+
+    def resolve_finding(
+        self,
+        claim_id: str,
+        finding_id: str,
+        *,
+        status: str = "resolved",
+        note: str | None = None,
+        assumption_id: str | None = None,
+        review_report: str | None = None,
+    ) -> FindingLink:
+        if status not in ("resolved", "accepted_contingent"):
+            raise ClaimLedgerError(f"Invalid resolution status {status!r}")
+        rev_filter = review_report
+        fid = finding_id
+        if "::" in finding_id and rev_filter is None:
+            rev_filter, fid = finding_id.rsplit("::", 1)
+        claim = self.get_claim(claim_id)
+        matches = [
+            f for f in claim.findings
+            if f.id == fid and (rev_filter is None or f.review_report == rev_filter)
+        ]
+        if not matches:
+            qual = f" in review {rev_filter!r}" if rev_filter else ""
+            raise ClaimLedgerError(f"claim {claim_id}: unknown finding {fid!r}{qual}")
+        if len(matches) > 1:
+            reports = ", ".join(sorted({f.review_report or "(unspecified)" for f in matches}))
+            raise ClaimLedgerError(
+                f"claim {claim_id}: ambiguous finding id {fid!r} matches {len(matches)} reviews "
+                f"[{reports}]; qualify with --review <report> or '<report>::{fid}'"
+            )
+        target = matches[0]
+        if status == "accepted_contingent":
+            if not assumption_id:
+                raise ClaimLedgerError(
+                    f"claim {claim_id} finding {fid}: status 'accepted_contingent' requires "
+                    "--assumption <id> referencing a human-accepted caveat"
+                )
+            assump = next((a for a in claim.assumptions if a.id == assumption_id), None)
+            if assump is None:
+                raise ClaimLedgerError(
+                    f"claim {claim_id} finding {fid}: unknown assumption {assumption_id!r}"
+                )
+            if target.refutes_assumption == assumption_id:
+                raise ClaimLedgerError(
+                    f"claim {claim_id} finding {fid}: cannot resolve a refutation of "
+                    f"assumption {assumption_id!r} as contingent on that same assumption"
+                )
+            if not assump.is_accepted:
+                raise ClaimLedgerError(
+                    f"claim {claim_id} finding {fid}: assumption {assumption_id!r} does not have a "
+                    "valid human sign-off matching its current wording; run accept-assumption --by first"
+                )
+            target.accepted_assumption = assumption_id
+        else:
+            target.accepted_assumption = None
+        target.status = status
+        if note:
+            target.resolved_note = note
+        return target
+
+
+# ---------------------------------------------------------------------------
+# Safe locked transactional I/O
+# ---------------------------------------------------------------------------
+
+
+def _serialize_ledger(ledger: ClaimLedger) -> str:
+    return json.dumps(ledger.to_dict(), indent=2, ensure_ascii=False) + "\n"
+
+
+def load_ledger(path: Path, repo_root: Path) -> ClaimLedger:
+    target = _require_regular_ledger_path(path, repo_root)
+    if not target.exists():
+        raise ClaimLedgerError(f"Claim ledger not found: {target}")
+    raw_text = _read_regular_utf8(target, "claim ledger")
+    try:
+        data = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise ClaimLedgerError(f"Invalid JSON in {target}: {exc}") from exc
+    return ClaimLedger.from_dict(data)
+
+
+def save_ledger(ledger: ClaimLedger, path: Path, repo_root: Path) -> None:
+    target = _require_regular_ledger_path(path, repo_root)
+    root = Path(os.path.abspath(repo_root))
+    content = _serialize_ledger(ledger)
+    try:
+        with durable_path_lock(target, root=root):
+            atomic_write_text(target, content, root=root)
+    except (LockError, OSError) as exc:
+        raise ClaimLedgerError(str(exc)) from exc
+
+
+def mutate_ledger(
+    path: Path,
+    repo_root: Path,
+    mutator: Callable[[ClaimLedger], T],
+    *,
+    write: bool = True,
+) -> tuple[ClaimLedger, T]:
+    """Run a ledger read-modify-write transaction under a single durable lock."""
+    target = _require_regular_ledger_path(path, repo_root)
+    root = Path(os.path.abspath(repo_root))
+    if not write:
+        ledger = load_ledger(target, root)
+        result = mutator(ledger)
+        return ledger, result
+    try:
+        with durable_path_lock(target, root=root):
+            ledger = load_ledger(target, root)
+            result = mutator(ledger)
+            atomic_write_text(target, _serialize_ledger(ledger), root=root)
+            return ledger, result
+    except (LockError, OSError) as exc:
+        raise ClaimLedgerError(str(exc)) from exc
+
+
+# ---------------------------------------------------------------------------
+# Stable Markdown prose extraction and coverage (fence-aware, conclusion-scoped)
+# ---------------------------------------------------------------------------
+
+
+def _validate_snapshot_map(raw: dict[str, Any], field_name: str) -> dict[str, dict[str, Any]]:
+    validated: dict[str, dict[str, Any]] = {}
+    for k, v in raw.items():
+        if not isinstance(v, dict):
+            raise ClaimLedgerError(f"{field_name}[{k!r}] must be a JSON object")
+        rec = dict(v)
+        ev_map = rec.get("evidence_hashes")
+        if ev_map is not None:
+            if not isinstance(ev_map, dict) or not all(
+                isinstance(cid, str) and isinstance(h, str) for cid, h in ev_map.items()
+            ):
+                raise ClaimLedgerError(
+                    f"{field_name}[{k!r}].evidence_hashes must be a mapping of claim IDs to digest strings"
+                )
+            rec["evidence_hashes"] = dict(ev_map)
+        fsh = rec.get("full_snapshot_hash")
+        if fsh is not None and not isinstance(fsh, str):
+            raise ClaimLedgerError(f"{field_name}[{k!r}].full_snapshot_hash must be a string")
+        validated[str(k)] = rec
+    return validated
+
+
+def _load_tagged_report(
+    report_path: Path,
+    report_cache: dict[Path, list[tuple[str, bool]]] | None = None,
+) -> list[tuple[str, bool]] | None:
+    if report_cache is not None and report_path in report_cache:
+        return report_cache[report_path]
+    if not report_path.is_file():
+        return None
+    raw_lines = _read_regular_utf8(report_path, "report").splitlines()
+    unclosed = fences.unclosed_fence_line(raw_lines)
+    if unclosed is not None:
+        raise ClaimLedgerError(f"Unclosed code fence at line {unclosed} in report {report_path}")
+    tagged = list(fences.mark_fenced(raw_lines))
+    if report_cache is not None:
+        report_cache[report_path] = tagged
+    return tagged
+
+
+def _conclusion_section_ranges(tagged: list[tuple[str, bool]]) -> list[tuple[int, int]]:
+    """Return `(start, end)` line spans of `## ...Conclusion...` sections, if any."""
+    ranges: list[tuple[int, int]] = []
+    n = len(tagged)
+    idx = 0
+    while idx < n:
+        line, is_fenced = tagged[idx]
+        if is_fenced:
+            idx += 1
+            continue
+        mh = _ATX_HEADING_RE.match(line)
+        if mh and len(mh.group(1)) <= 2 and "conclusion" in mh.group(2).lower():
+            level = len(mh.group(1))
+            end = n
+            for j in range(idx + 1, n):
+                l_j, f_j = tagged[j]
+                if f_j:
+                    continue
+                mh_j = _ATX_HEADING_RE.match(l_j)
+                if mh_j and len(mh_j.group(1)) <= level:
+                    end = j
+                    break
+            ranges.append((idx + 1, end))
+            idx = end
+            continue
+        idx += 1
+    return ranges
+
+
+def _index_in_ranges(idx: int, ranges: list[tuple[int, int]]) -> bool:
+    return any(start <= idx < end for start, end in ranges)
+
+
+def extract_claim_section(
+    report_path: Path,
+    claim: Claim,
+    *,
+    report_cache: dict[Path, list[tuple[str, bool]]] | None = None,
+) -> tuple[str | None, str | None]:
+    """Extract a claim's prose block via `<!-- claim:<id> -->` or conclusion-scoped number."""
+    text, method, _ = _extract_claim_section_located(report_path, claim, report_cache=report_cache)
+    return text, method
+
+
+def _extract_claim_section_located(
+    report_path: Path,
+    claim: Claim,
+    *,
+    report_cache: dict[Path, list[tuple[str, bool]]] | None = None,
+) -> tuple[str | None, str | None, int | None]:
+    """Extract `(section_text, anchor_method, resolved_line_index)` for a claim."""
+    tagged = _load_tagged_report(report_path, report_cache)
+    if tagged is None:
+        return None, None, None
+    raw_lines = [line for line, _ in tagged]
+
+    target_anchors = {claim.id}
+    if claim.section:
+        target_anchors.add(claim.section)
+    anchor_hits: list[tuple[int, str]] = []
+    for idx, (line, is_fenced) in enumerate(tagged):
+        if is_fenced:
+            continue
+        m = _ANCHOR_RE.search(line)
+        if m and m.group(1) in target_anchors:
+            anchor_hits.append((idx, m.group(1)))
+
+    if len(anchor_hits) > 1:
+        return None, "ambiguous_anchor", None
+    if len(anchor_hits) == 1:
+        idx, anchor_id = anchor_hits[0]
+        line = raw_lines[idx]
+        start_idx = idx
+        anchor_level = 2
+        scan_start = idx + 1
+        is_list_anchor = False
+        mh_self = _ATX_HEADING_RE.match(line)
+        if mh_self:
+            anchor_level = len(mh_self.group(1))
+        elif _NUM_LIST_RE.match(line):
+            is_list_anchor = True
+        else:
+            next_heading: tuple[int, int] | None = None
+            next_list_idx: int | None = None
+            for k in range(idx + 1, len(tagged)):
+                l_k, f_k = tagged[k]
+                if f_k:
+                    break
+                if not l_k.strip():
+                    continue
+                if _ANCHOR_RE.search(l_k):
+                    break
+                mh_next = _ATX_HEADING_RE.match(l_k)
+                if mh_next:
+                    next_heading = (k, len(mh_next.group(1)))
+                elif _NUM_LIST_RE.match(l_k):
+                    next_list_idx = k
+                break
+
+            prev_heading: tuple[int, int] | None = None
+            for p in range(idx - 1, -1, -1):
+                l_p, f_p = tagged[p]
+                if f_p:
+                    break
+                if not l_p.strip():
+                    continue
+                if _ANCHOR_RE.search(l_p):
+                    break
+                mh_prev = _ATX_HEADING_RE.match(l_p)
+                if mh_prev:
+                    prev_level = len(mh_prev.group(1))
+                    # Ignore enclosing section containers like `## Conclusions` when checking trailing placement.
+                    if not (prev_level <= 2 and "conclusion" in mh_prev.group(2).lower()):
+                        prev_heading = (p, prev_level)
+                break
+
+            if prev_heading is not None and (next_heading is not None or next_list_idx is not None):
+                return None, "ambiguous_anchor_placement", None
+            if next_heading is not None:
+                next_idx, next_level = next_heading
+                anchor_level = next_level
+                scan_start = next_idx + 1
+            elif next_list_idx is not None:
+                is_list_anchor = True
+                scan_start = next_list_idx + 1
+            elif prev_heading is not None:
+                prev_idx, prev_level = prev_heading
+                start_idx = prev_idx
+                anchor_level = prev_level
+        end = len(tagged)
+        for j in range(scan_start, len(tagged)):
+            l_j, f_j = tagged[j]
+            if f_j:
+                continue
+            if _ANCHOR_RE.search(l_j):
+                end = j
+                break
+            if is_list_anchor:
+                if _NUM_LIST_RE.match(l_j) or _ATX_HEADING_RE.match(l_j) or l_j.strip() == "---":
+                    end = j
+                    break
+            else:
+                mh_j = _ATX_HEADING_RE.match(l_j)
+                if mh_j and len(mh_j.group(1)) <= anchor_level:
+                    end = j
+                    break
+        return "\n".join(raw_lines[start_idx:end]).strip(), f"anchor:{anchor_id}", idx
+
+    sec_num: str | None = None
+    if claim.section and claim.section.strip().isdigit():
+        sec_num = claim.section.strip()
+    elif not claim.section:
+        m_id = re.fullmatch(r"[A-Za-z]+(\d+)", claim.id)
+        if m_id:
+            sec_num = m_id.group(1)
+
+    if sec_num is not None:
+        conc_ranges = _conclusion_section_ranges(tagged)
+        if not conc_ranges:
+            has_h2_sections = any(
+                not f and (mh := _ATX_HEADING_RE.match(ln)) is not None and len(mh.group(1)) == 2
+                for ln, f in tagged
+            )
+            if has_h2_sections:
+                return None, "unscoped_numbered_section", None
+            search_ranges = [(0, len(tagged))]
+        else:
+            search_ranges = conc_ranges
+
+        heading_matches: list[tuple[int, int]] = []
+        for start, stop in search_ranges:
+            for idx in range(start, stop):
+                line, is_fenced = tagged[idx]
+                if is_fenced:
+                    continue
+                mh = _NUM_HEADING_RE.match(line)
+                if mh and mh.group(2) == sec_num:
+                    heading_matches.append((idx, len(mh.group(1))))
+        if len(heading_matches) > 1:
+            return None, "ambiguous_heading_num", None
+        if len(heading_matches) == 1:
+            idx, level = heading_matches[0]
+            end = len(tagged)
+            for j in range(idx + 1, len(tagged)):
+                l_j, f_j = tagged[j]
+                if f_j:
+                    continue
+                mh_j = _ATX_HEADING_RE.match(l_j)
+                if mh_j and len(mh_j.group(1)) <= level:
+                    end = j
+                    break
+            return "\n".join(raw_lines[idx:end]).strip(), f"heading_num:{sec_num}", idx
+
+        list_matches: list[int] = []
+        for start, stop in search_ranges:
+            for idx in range(start, stop):
+                line, is_fenced = tagged[idx]
+                if is_fenced:
+                    continue
+                ml = _NUM_LIST_RE.match(line)
+                if ml and ml.group(1) == sec_num:
+                    list_matches.append(idx)
+        if len(list_matches) > 1:
+            return None, "ambiguous_list_num", None
+        if len(list_matches) == 1:
+            idx = list_matches[0]
+            end = len(tagged)
+            for j in range(idx + 1, len(tagged)):
+                l_j, f_j = tagged[j]
+                if f_j:
+                    continue
+                if _NUM_LIST_RE.match(l_j) or _ATX_HEADING_RE.match(l_j) or l_j.strip() == "---":
+                    end = j
+                    break
+            return "\n".join(raw_lines[idx:end]).strip(), f"list_num:{sec_num}", idx
+
+    return None, None, None
+
+
+def scan_report_conclusions(
+    report_path: Path,
+    *,
+    report_cache: dict[Path, list[tuple[str, bool]]] | None = None,
+) -> list[tuple[str, set[int]]]:
+    """Return `(canonical_label, line_indices)` for every anchored or numbered conclusion in `report_path`."""
+    tagged = _load_tagged_report(report_path, report_cache)
+    if tagged is None:
+        return []
+
+    conc_ranges = _conclusion_section_ranges(tagged)
+    if conc_ranges:
+        search_ranges = conc_ranges
+    else:
+        has_h2_sections = any(
+            not f and (mh := _ATX_HEADING_RE.match(ln)) is not None and len(mh.group(1)) == 2
+            for ln, f in tagged
+        )
+        search_ranges = [] if has_h2_sections else [(0, len(tagged))]
+    entries: list[tuple[str, set[int]]] = []
+    consumed_numbered_lines: set[int] = set()
+
+    # 1. Collect all HTML anchors and pair each with its exact line and any paired numbered heading/list line.
+    for idx, (line, is_fenced) in enumerate(tagged):
+        if is_fenced:
+            continue
+        m_anc = _ANCHOR_RE.search(line)
+        if not m_anc:
+            continue
+        anchor_id = m_anc.group(1)
+        loc_lines = {idx}
+        paired = False
+        if _NUM_HEADING_RE.match(line) or _NUM_LIST_RE.match(line):
+            consumed_numbered_lines.add(idx)
+            paired = True
+        else:
+            for k in range(idx + 1, len(tagged)):
+                l_k, f_k = tagged[k]
+                if f_k:
+                    break
+                if not l_k.strip():
+                    continue
+                if _ANCHOR_RE.search(l_k):
+                    break
+                if _NUM_HEADING_RE.match(l_k) or _NUM_LIST_RE.match(l_k):
+                    loc_lines.add(k)
+                    consumed_numbered_lines.add(k)
+                    paired = True
+                break
+            if not paired:
+                for p in range(idx - 1, -1, -1):
+                    l_p, f_p = tagged[p]
+                    if f_p:
+                        break
+                    if not l_p.strip():
+                        continue
+                    if _ANCHOR_RE.search(l_p):
+                        break
+                    if _NUM_HEADING_RE.match(l_p):
+                        loc_lines.add(p)
+                        consumed_numbered_lines.add(p)
+                    break
+        entries.append((anchor_id, loc_lines))
+
+    # 2. Collect unanchored numbered headings and numbered list conclusions per conclusion section.
+    for start, stop in search_ranges:
+        sec_headings: list[tuple[str, set[int]]] = []
+        sec_lists: list[tuple[str, set[int]]] = []
+        for idx in range(start, stop):
+            if idx in consumed_numbered_lines:
+                continue
+            line, is_fenced = tagged[idx]
+            if is_fenced:
+                continue
+            mh = _NUM_HEADING_RE.match(line)
+            if mh:
+                sec_headings.append((mh.group(2), {idx}))
+                continue
+            if conc_ranges:
+                ml = _NUM_LIST_RE.match(line)
+                if ml:
+                    sec_lists.append((ml.group(1), {idx}))
+        entries.extend(sec_headings if sec_headings else sec_lists)
+    return entries
+
+
+# ---------------------------------------------------------------------------
+# DAG evaluation, hashing, crystallization gate, and scoped-review planner
+# ---------------------------------------------------------------------------
+
+
+def topological_order(ledger: ClaimLedger) -> list[str]:
+    """Validate DAG integrity (no cycles, no dangling refs) and return roots-first order."""
+    cmap = ledger.claim_map()
+    indeg: dict[str, int] = {c.id: 0 for c in ledger.claims}
+    children: dict[str, list[str]] = defaultdict(list)
+
+    for c in ledger.claims:
+        for aid in c.data_assets:
+            if aid not in ledger.data_assets:
+                raise ClaimLedgerError(f"claim {c.id}: references unknown data_asset {aid!r}")
+        for up in c.depends_on_claims:
+            if up not in cmap:
+                raise ClaimLedgerError(f"claim {c.id}: depends on unknown claim {up!r}")
+            if up == c.id:
+                raise ClaimLedgerError(f"claim {c.id}: cannot depend on itself")
+            children[up].append(c.id)
+            indeg[c.id] += 1
+
+    q = deque([c.id for c in ledger.claims if indeg[c.id] == 0])
+    order: list[str] = []
+    while q:
+        nid = q.popleft()
+        order.append(nid)
+        for ch in children[nid]:
+            indeg[ch] -= 1
+            if indeg[ch] == 0:
+                q.append(ch)
+    if len(order) != len(ledger.claims):
+        cyclic = sorted(set(cmap) - set(order))
+        raise ClaimLedgerError(f"Claim DAG contains a cycle involving: {', '.join(cyclic)}")
+    return order
+
+
+def descendant_counts(ledger: ClaimLedger) -> dict[str, int]:
+    children: dict[str, list[str]] = defaultdict(list)
+    for c in ledger.claims:
+        for up in c.depends_on_claims:
+            children[up].append(c.id)
+    counts: dict[str, int] = {}
+    for c in ledger.claims:
+        seen: set[str] = set()
+        stack = list(children[c.id])
+        while stack:
+            cur = stack.pop()
+            if cur not in seen:
+                seen.add(cur)
+                stack.extend(children[cur])
+        counts[c.id] = len(seen)
+    return counts
+
+
+def compute_claim_hash(
+    claim: Claim,
+    ledger: ClaimLedger,
+    repo_root: Path,
+    *,
+    upstream_states: dict[str, str],
+    upstream_hashes: dict[str, str],
+    upstream_evidence_hashes: dict[str, str] | None = None,
+    file_cache: dict[Path, str] | None = None,
+    report_cache: dict[Path, list[tuple[str, bool]]] | None = None,
+    resolved_line_out: dict[str, int] | None = None,
+) -> tuple[str, str, list[str], str | None]:
+    """Compute `(current_hash, evidence_hash, missing, anchor_method)` for `claim`."""
+    missing: list[str] = []
+    anchor_method: str | None = None
+    prose_hash: str | None = None
+
+    rp = _resolve_or_unsafe(claim.report, repo_root, missing) if claim.report else None
+    if claim.report and rp is None:
+        pass
+    elif claim.report:
+        try:
+            sec_text, anchor_method, resolved_line = _extract_claim_section_located(
+                rp, claim, report_cache=report_cache
+            )
+        except ClaimLedgerError as exc:
+            # One unreadable or malformed report (an unclosed code fence in a draft, a file
+            # the user cannot read) blocks only the claims anchored in it.
+            missing.append(f"unreadable:{claim.report} ({exc})")
+            sec_text, anchor_method, resolved_line = None, "unreadable", None
+        if anchor_method == "unreadable":
+            pass
+        elif sec_text is None:
+            if anchor_method and (
+                anchor_method.startswith("ambiguous_") or anchor_method == "unscoped_numbered_section"
+            ):
+                missing.append(f"{anchor_method}:{claim.report}#{claim.section or claim.id}")
+            else:
+                missing.append(f"report_section:{claim.report}#{claim.section or claim.id}")
+        else:
+            prose_hash = _sha256_text(sec_text)
+            if resolved_line_out is not None and resolved_line is not None:
+                resolved_line_out[claim.id] = resolved_line
+    else:
+        prose_hash = _sha256_text(claim.title)
+
+    script_hashes: dict[str, str | None] = {}
+    for s in sorted(set(claim.scripts)):
+        sp = _resolve_or_unsafe(s, repo_root, missing)
+        if sp is None:
+            script_hashes[s] = None
+        elif sp.is_file():
+            script_hashes[s] = _hash_or_unreadable(sp, s, file_cache, missing)
+        else:
+            script_hashes[s] = None
+            missing.append(f"script:{s}")
+
+    table_hashes: dict[str, str | None] = {}
+    for t in sorted(set(claim.tables)):
+        tp = _resolve_or_unsafe(t, repo_root, missing)
+        if tp is None:
+            table_hashes[t] = None
+        elif tp.is_file():
+            table_hashes[t] = _hash_or_unreadable(tp, t, file_cache, missing)
+        else:
+            table_hashes[t] = None
+            missing.append(f"table:{t}")
+
+    asset_snapshot: dict[str, dict[str, Any]] = {}
+    for aid in sorted(set(claim.data_assets)):
+        a = ledger.data_assets[aid]
+        path_hash = None
+        if a.path:
+            ap = _resolve_or_unsafe(a.path, repo_root, missing)
+            if ap is None:
+                pass
+            elif ap.is_file():
+                path_hash = _hash_or_unreadable(ap, a.path, file_cache, missing)
+            else:
+                missing.append(f"data_asset:{aid}:{a.path}")
+        asset_snapshot[aid] = {
+            "status": a.status,
+            "caveat": a.caveat,
+            "path": a.path,
+            "column": a.column,
+            "description": a.description,
+            "path_hash": path_hash,
+        }
+
+    up_ev = upstream_evidence_hashes if upstream_evidence_hashes is not None else upstream_hashes
+    evidence_payload = {
+        "id": claim.id,
+        "declared_state": claim.declared_state,
+        "prose_hash": prose_hash,
+        "scripts": script_hashes,
+        "tables": table_hashes,
+        "data_assets": asset_snapshot,
+        # Hash assumption text/kind, NOT accepted_by/accepted_at/accepted_digest, so
+        # human sign-off on the reviewed wording promotes open -> contingent without
+        # redundant re-review, while editing text/kind invalidates BOTH hash and sign-off.
+        "assumptions": [{"id": a.id, "text": a.text, "kind": a.kind} for a in claim.assumptions],
+        "upstream_evidence": {
+            up: up_ev.get(up) for up in sorted(set(claim.depends_on_claims))
+        },
+    }
+    evidence_hash = _sha256_text(_canonical_json(evidence_payload))
+    full_payload = {
+        "evidence_hash": evidence_hash,
+        "upstream": {
+            up: {"state": upstream_states.get(up), "hash": upstream_hashes.get(up)}
+            for up in sorted(set(claim.depends_on_claims))
+        },
+    }
+    return _sha256_text(_canonical_json(full_payload)), evidence_hash, missing, anchor_method
+
+
+@dataclass
+class ClaimEvaluation:
+    claim_id: str
+    title: str
+    declared_state: str
+    effective_state: str
+    current_hash: str
+    evidence_hash: str
+    cleared_hash: str | None
+    hash_synced: bool
+    descendant_count: int
+    anchor_method: str | None
+    reasons: list[str] = field(default_factory=list)
+    open_blockers: list[str] = field(default_factory=list)
+    hygiene_items: list[str] = field(default_factory=list)
+    own_assumptions: list[dict[str, Any]] = field(default_factory=list)
+    inherited_assumptions: list[dict[str, Any]] = field(default_factory=list)
+    flagged_assets: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "claim_id": self.claim_id,
+            "title": self.title,
+            "declared_state": self.declared_state,
+            "effective_state": self.effective_state,
+            "current_hash": self.current_hash,
+            "evidence_hash": self.evidence_hash,
+            "cleared_hash": self.cleared_hash,
+            "hash_synced": self.hash_synced,
+            "descendant_count": self.descendant_count,
+            "anchor_method": self.anchor_method,
+            "reasons": self.reasons,
+            "open_blockers": self.open_blockers,
+            "hygiene_items": self.hygiene_items,
+            "own_assumptions": self.own_assumptions,
+            "inherited_assumptions": self.inherited_assumptions,
+            "flagged_assets": self.flagged_assets,
+        }
+
+
+@dataclass
+class EvaluationResult:
+    analysis: str
+    graph_hash: str
+    full_snapshot_hash: str
+    topo_order: list[str]
+    claims: dict[str, ClaimEvaluation]
+    coverage_warnings: list[dict[str, Any]] = field(default_factory=list)
+    hygiene_todos: list[dict[str, Any]] = field(default_factory=list)
+    unmapped_findings: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        counts: dict[str, int] = defaultdict(int)
+        for ev in self.claims.values():
+            counts[ev.effective_state] += 1
+        return {
+            "analysis": self.analysis,
+            "graph_hash": self.graph_hash,
+            "full_snapshot_hash": self.full_snapshot_hash,
+            "state_counts": dict(counts),
+            "topo_order": self.topo_order,
+            "claims": {cid: self.claims[cid].to_dict() for cid in self.topo_order},
+            "coverage_warnings": self.coverage_warnings,
+            "hygiene_todos": self.hygiene_todos,
+            "unmapped_findings": self.unmapped_findings,
+        }
+
+
+# Reasons that make a claim itself a known-bad premise for everything downstream.
+_OWN_BAD_PREMISE_PREFIXES = (
+    "missing:",
+    "flagged_data_asset:",
+    "open_blocker:",
+    "stale_contingent_finding:",
+)
+
+
+def evaluate_ledger(
+    ledger: ClaimLedger,
+    repo_root: Path,
+    *,
+    _file_cache: dict[Path, str] | None = None,
+    _report_cache: dict[Path, list[tuple[str, bool]]] | None = None,
+) -> EvaluationResult:
+    """Deterministically evaluate claim states, hashes, DAG propagation, and report coverage."""
+    root = Path(os.path.abspath(repo_root))
+    file_cache = _file_cache if _file_cache is not None else {}
+    report_cache = _report_cache if _report_cache is not None else {}
+    order = topological_order(ledger)
+
+    # Fail-closed containment check on every declared data_asset path. On-disk hazards
+    # (symlinks, special files) only block the claims that use the asset; see compute_claim_hash.
+    for asset in ledger.data_assets.values():
+        if asset.path:
+            try:
+                _resolve_contained_path(asset.path, root)
+            except UnsafePathError:
+                pass
+
+    desc = descendant_counts(ledger)
+    cmap = ledger.claim_map()
+
+    eff_states: dict[str, str] = {}
+    cur_hashes: dict[str, str] = {}
+    ev_hashes: dict[str, str] = {}
+    resolved_lines: dict[str, int] = {}
+    all_assumptions_by_claim: dict[str, list[dict[str, Any]]] = {}
+    # Known-bad premises (retracted claims, missing/unreadable evidence, flagged assets,
+    # open epistemic findings) anywhere upstream, carried down the whole DAG.
+    bad_roots: dict[str, list[str]] = {}
+    evals: dict[str, ClaimEvaluation] = {}
+
+    for cid in order:
+        c = cmap[cid]
+        chash, ehash, missing, anchor = compute_claim_hash(
+            c,
+            ledger,
+            root,
+            upstream_states=eff_states,
+            upstream_hashes=cur_hashes,
+            upstream_evidence_hashes=ev_hashes,
+            file_cache=file_cache,
+            report_cache=report_cache,
+            resolved_line_out=resolved_lines,
+        )
+        cur_hashes[cid] = chash
+        ev_hashes[cid] = ehash
+        hash_synced = bool(c.cleared_hash and c.cleared_hash == chash)
+
+        amap = {a.id: a for a in c.assumptions}
+        open_blockers: list[str] = []
+        stale_contingent_findings: list[str] = []
+        for f in c.findings:
+            if f.is_blocking:
+                open_blockers.append(f.id)
+            elif f.kind == "epistemic" and f.status == "accepted_contingent":
+                linked = amap.get(f.accepted_assumption or "")
+                if linked is None or not linked.is_accepted or f.refutes_assumption == linked.id:
+                    open_blockers.append(f.id)
+                    stale_contingent_findings.append(f.id)
+
+        hygiene_items = [f.id for f in c.findings if f.kind == "hygiene" and f.status == "open"]
+        flagged_assets = [aid for aid in c.data_assets if ledger.data_assets[aid].status == "flagged"]
+        unaccepted = [a for a in c.assumptions if not a.is_accepted]
+        accepted = [a for a in c.assumptions if a.is_accepted]
+
+        inherited: list[dict[str, Any]] = []
+        seen_inh: set[tuple[str, str]] = set()
+        for up in c.depends_on_claims:
+            for item in all_assumptions_by_claim.get(up, []):
+                key = (item["origin_claim"], item["id"])
+                if key not in seen_inh:
+                    seen_inh.add(key)
+                    inherited.append(item)
+
+        own_dicts = [{"origin_claim": cid, **a.to_dict()} for a in accepted]
+        all_assumptions_by_claim[cid] = own_dicts + inherited
+
+        reasons: list[str] = []
+        for m in missing:
+            reasons.append(f"missing:{m}")
+        for aid in flagged_assets:
+            reasons.append(f"flagged_data_asset:{aid} ({ledger.data_assets[aid].caveat})")
+        for fid in open_blockers:
+            if fid in stale_contingent_findings:
+                reasons.append(f"stale_contingent_finding:{fid} (requires valid human-accepted assumption)")
+            else:
+                reasons.append(f"open_blocker:{fid}")
+        for a in unaccepted:
+            if a.accepted_by and not is_human_signer(a.accepted_by):
+                reasons.append(
+                    f"unaccepted_assumption:{a.id} (signer {a.accepted_by!r} is not accepted as a "
+                    "human reviewer; requires human --by sign-off)"
+                )
+            elif a.accepted_by and a.accepted_digest != a.content_digest():
+                reasons.append(f"stale_assumption_signoff:{a.id} (wording changed; requires human re-sign-off)")
+            else:
+                reasons.append(f"unaccepted_assumption:{a.id} (requires human --by sign-off)")
+        for up in c.depends_on_claims:
+            up_st = eff_states[up]
+            if up_st in ("open", "retracted", "conjecture"):
+                reasons.append(f"upstream_{up_st}:{up}")
+            if up_st != "retracted" and bad_roots.get(up):
+                shown = "; ".join(bad_roots[up][:3]) + ("; ..." if len(bad_roots[up]) > 3 else "")
+                reasons.append(f"upstream_compromised:{up} ({shown})")
+
+        own_roots = [f"{cid} retracted"] if c.declared_state == "retracted" else [
+            f"{cid} {r}" for r in reasons if r.startswith(_OWN_BAD_PREMISE_PREFIXES)
+        ]
+        roots = list(own_roots)
+        for up in c.depends_on_claims:
+            for r in bad_roots.get(up, []):
+                if r not in roots:
+                    roots.append(r)
+        bad_roots[cid] = roots
+
+        if c.declared_state == "retracted":
+            eff = "retracted"
+        elif c.declared_state == "conjecture":
+            eff = "conjecture"
+            if not hash_synced and c.cleared_hash:
+                reasons.append("hash_changed_since_review")
+        else:
+            if not c.cleared_hash:
+                reasons.append("unreviewed")
+            elif not hash_synced:
+                reasons.append("hash_changed_since_review")
+            if reasons:
+                eff = "open"
+            elif own_dicts or inherited:
+                eff = "contingent"
+            else:
+                eff = "standing"
+
+        eff_states[cid] = eff
+        evals[cid] = ClaimEvaluation(
+            claim_id=cid,
+            title=c.title,
+            declared_state=c.declared_state,
+            effective_state=eff,
+            current_hash=chash,
+            evidence_hash=ehash,
+            cleared_hash=c.cleared_hash,
+            hash_synced=hash_synced,
+            descendant_count=desc[cid],
+            anchor_method=anchor,
+            reasons=reasons,
+            open_blockers=open_blockers,
+            hygiene_items=hygiene_items,
+            own_assumptions=own_dicts,
+            inherited_assumptions=inherited,
+            flagged_assets=flagged_assets,
+        )
+
+    # Report coverage check ($0) + full-report byte hashes for full-pass invalidation.
+    coverage_warnings: list[dict[str, Any]] = []
+    report_hashes: dict[str, str | None] = {}
+    by_report: dict[str, list[Claim]] = defaultdict(list)
+    for c in ledger.claims:
+        if c.report:
+            by_report[c.report].append(c)
+    for rep_rel, rclaims in sorted(by_report.items()):
+        try:
+            rp = _resolve_contained_path(rep_rel, root)
+        except UnsafePathError:
+            report_hashes[rep_rel] = None
+            continue
+        if not rp.is_file():
+            report_hashes[rep_rel] = None
+            continue
+        try:
+            report_hashes[rep_rel] = _sha256_file(rp, file_cache)
+            conclusions = scan_report_conclusions(rp, report_cache=report_cache)
+        except ClaimLedgerError:
+            # Reported as missing:unreadable: on the claims anchored in this report.
+            report_hashes.setdefault(rep_rel, None)
+            continue
+        if not conclusions:
+            continue
+        # Match coverage strictly by resolved section line locations (not bare numbers).
+        covered_lines: set[int] = {
+            resolved_lines[c.id] for c in rclaims if c.id in resolved_lines
+        }
+        missing_labels = [
+            label for label, loc_lines in conclusions if not (loc_lines & covered_lines)
+        ]
+        if missing_labels:
+            missing_sorted = sorted(
+                set(missing_labels),
+                key=lambda x: (int(x) if x.isdigit() else 9999, x),
+            )
+            coverage_warnings.append({"report": rep_rel, "untracked_conclusions": missing_sorted})
+
+    graph_hash = _sha256_text(_canonical_json({cid: cur_hashes[cid] for cid in order}))
+    full_snapshot_hash = _sha256_text(
+        _canonical_json({
+            "evidence_hashes": {cid: ev_hashes[cid] for cid in order},
+            "report_hashes": report_hashes,
+        })
+    )
+    return EvaluationResult(
+        analysis=ledger.analysis,
+        graph_hash=graph_hash,
+        full_snapshot_hash=full_snapshot_hash,
+        topo_order=order,
+        claims=evals,
+        coverage_warnings=coverage_warnings,
+        hygiene_todos=list(ledger.hygiene_todos),
+        unmapped_findings=[dict(u) for u in ledger.unmapped_findings],
+    )
+
+
+# A conjecture is crystallizable as exploratory, but not when its data or premises are
+# known to be bad: missing, unsafe or unreadable evidence, a flagged data asset, an open
+# epistemic finding, or a retracted or compromised claim anywhere upstream.
+_CONJECTURE_BLOCKING_PREFIXES = (
+    *_OWN_BAD_PREMISE_PREFIXES,
+    "upstream_retracted:",
+    "upstream_compromised:",
+)
+
+
+def _unmapped_reasons(unmapped: list[dict[str, Any]]) -> list[str]:
+    return [
+        f"unmapped_major:{u['review_report']}#{u['id']} (bind it with ingest-review "
+        f"--bind {u['id']}=<claim>:epistemic, or --bind {u['id']}=:hygiene if it affects no conclusion)"
+        for u in unmapped
+    ]
+
+
+def gate_crystallize(
+    ledger: ClaimLedger,
+    repo_root: Path,
+    claim_ids: list[str],
+) -> dict[str, Any]:
+    """Check whether `claim_ids` are eligible to crystallize into `.living/findings/`."""
+    ev = evaluate_ledger(ledger, repo_root)
+    allowed: list[dict[str, Any]] = []
+    blocked: list[dict[str, Any]] = []
+    unmapped_reasons = _unmapped_reasons(ev.unmapped_findings)
+
+    for cid in claim_ids:
+        if cid not in ev.claims:
+            raise ClaimLedgerError(f"Unknown claim id {cid!r}")
+        cev = ev.claims[cid]
+        conjecture_blockers = (
+            [r for r in cev.reasons if r.startswith(_CONJECTURE_BLOCKING_PREFIXES)]
+            if cev.effective_state == "conjecture"
+            else []
+        )
+        bad_state = cev.effective_state in ("open", "retracted") or bool(conjecture_blockers)
+        if bad_state or unmapped_reasons:
+            base = (conjecture_blockers or cev.reasons or [cev.effective_state]) if bad_state else []
+            blocked.append({
+                "claim_id": cid,
+                "effective_state": cev.effective_state,
+                "reasons": unmapped_reasons + base,
+            })
+        else:
+            caveats = cev.own_assumptions + cev.inherited_assumptions
+            allowed.append({
+                "claim_id": cid,
+                "effective_state": cev.effective_state,
+                "required_caveats": [
+                    {
+                        "origin_claim": a["origin_claim"],
+                        "id": a["id"],
+                        "kind": a["kind"],
+                        "text": a["text"],
+                        "accepted_by": a.get("accepted_by"),
+                    }
+                    for a in caveats
+                ],
+                "exploratory": cev.effective_state == "conjecture",
+                "notes": list(cev.reasons),
+            })
+    return {
+        "eligible": len(blocked) == 0,
+        "allowed": allowed,
+        "blocked": blocked,
+        "graph_hash": ev.graph_hash,
+    }
+
+
+def plan_review(
+    ledger: ClaimLedger,
+    repo_root: Path,
+    *,
+    analysis_dir: str | None = None,
+    full_pass_threshold: float = 0.70,
+) -> dict[str, Any]:
+    """Compute dirty blast radius and emit the recommended `/mycelium:review` command."""
+    ev = evaluate_ledger(ledger, repo_root)
+    topo_rank = {cid: idx for idx, cid in enumerate(ev.topo_order)}
+
+    dirty: list[str] = []
+    cleared: list[str] = []
+    conjectures: list[str] = []
+    retracted: list[str] = []
+    reasons: dict[str, list[str]] = {}
+
+    for cid in ev.topo_order:
+        cev = ev.claims[cid]
+        if cev.effective_state == "retracted":
+            retracted.append(cid)
+        elif cev.effective_state == "conjecture":
+            conjectures.append(cid)
+            if not cev.hash_synced or not cev.cleared_hash or cev.open_blockers or cev.flagged_assets:
+                dirty.append(cid)
+                reasons[cid] = cev.reasons or ["unreviewed_conjecture"]
+            else:
+                cleared.append(cid)
+        elif cev.effective_state == "open":
+            dirty.append(cid)
+            reasons[cid] = cev.reasons
+        else:
+            cleared.append(cid)
+
+    dirty.sort(key=lambda cid: (topo_rank[cid], -ev.claims[cid].descendant_count))
+
+    active_total = len(dirty) + len(cleared)
+    skip_frac = (len(cleared) / active_total) if active_total else 0.0
+    full_pass_due = ledger.last_full_review_hash != ev.full_snapshot_hash
+
+    target_dir = analysis_dir or (f"analysis/{ledger.analysis}" if ledger.analysis else ".")
+    if not dirty:
+        if full_pass_due:
+            mode = "full_report_pass"
+            cmd: str | None = f"/mycelium:review {target_dir}"
+        else:
+            mode = "clean"
+            cmd = None
+    elif active_total > 0 and (len(dirty) / active_total) >= full_pass_threshold:
+        mode = "full_report_pass"
+        cmd = f"/mycelium:review {target_dir}"
+    else:
+        mode = "scoped"
+        focus_arg = ",".join(dirty)
+        cleared_arg = f" --cleared {','.join(cleared)}" if cleared else ""
+        cmd = f"/mycelium:review {target_dir} --focus {focus_arg}{cleared_arg}"
+
+    return {
+        "mode": mode,
+        "dirty_claims": dirty,
+        "cleared_claims": cleared,
+        "conjecture_claims": conjectures,
+        "retracted_claims": retracted,
+        "skip_fraction": round(skip_frac, 4),
+        "full_pass_due": full_pass_due,
+        "recommended_command": cmd,
+        "priority_reasons": reasons,
+        "unmapped_findings": ev.unmapped_findings,
+        "graph_hash": ev.graph_hash,
+        "full_snapshot_hash": ev.full_snapshot_hash,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Review report validator, parser, and explicit binder (fence-aware)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ParsedFinding:
+    id: str
+    title: str
+    category: str
+    severity: str
+    finding_hash: str
+    declared_claims: list[str] = field(default_factory=list)
+    declared_kind: str | None = None
+    body: str = ""
+
+
+def _clean_tally_cell(value: str) -> str:
+    return value.strip().replace("**", "")
+
+
+def parse_review_report(path: Path, repo_root: Path | None = None) -> list[ParsedFinding]:
+    """Validate structure and parse findings from a 6- or 7-category Mycelium `/review` report."""
+    findings, _ = _parse_review_report_with_meta(path, repo_root)
+    return findings
+
+
+def _parse_review_report_with_meta(
+    path: Path, repo_root: Path | None = None
+) -> tuple[list[ParsedFinding], str | None]:
+    """Validate structure, parse findings, and extract optional `**Claim ledger snapshot:**` header."""
+    if repo_root is not None:
+        target, _ = _require_contained_regular_file(path, repo_root, "review report")
+    else:
+        target = path
+    raw_lines = _read_regular_utf8(target, "review report").splitlines()
+    unclosed = fences.unclosed_fence_line(raw_lines)
+    if unclosed is not None:
+        raise ClaimLedgerError(f"Invalid review report {path}: unclosed code fence at line {unclosed}")
+    tagged = list(fences.mark_fenced(raw_lines))
+
+    header_snapshot: str | None = None
+    for line, is_fenced in tagged:
+        if is_fenced:
+            continue
+        ms = _SNAPSHOT_TAG_RE.search(line)
+        if ms:
+            header_snapshot = ms.group(1)
+            break
+
+    tally_index = next(
+        (idx for idx, (line, is_fenced) in enumerate(tagged) if not is_fenced and line == "## Finding tally"),
+        None,
+    )
+    findings_index = next(
+        (idx for idx, (line, is_fenced) in enumerate(tagged) if not is_fenced and line == "## Findings"),
+        None,
+    )
+    if findings_index is None:
+        raise ClaimLedgerError(f"Invalid review report {path}: missing '## Findings' section")
+    if tally_index is None:
+        raise ClaimLedgerError(f"Invalid review report {path}: missing '## Finding tally' section")
+    if findings_index > tally_index:
+        raise ClaimLedgerError(
+            f"Invalid review report {path}: '## Findings' must precede '## Finding tally'"
+        )
+    extra_findings_after_tally = any(
+        not is_fenced and line == "## Findings"
+        for line, is_fenced in tagged[tally_index + 1:]
+    )
+    if extra_findings_after_tally:
+        raise ClaimLedgerError(
+            f"Invalid review report {path}: unexpected '## Findings' section after '## Finding tally'"
+        )
+    for line, is_fenced in tagged[tally_index + 1:]:
+        if is_fenced:
+            continue
+        m_after = _FINDING_RE.match(line)
+        if m_after:
+            raise ClaimLedgerError(
+                f"Invalid review report {path}: finding F{m_after.group(1)} appears after '## Finding tally'"
+            )
+
+    findings: list[ParsedFinding] = []
+    ids: list[int] = []
+    counts: Counter[tuple[str, str]] = Counter()
+    categories_seen: set[str] = set()
+    in_findings = False
+    category = ""
+    severity = ""
+    current_id = ""
+    current_title = ""
+    current_cat = ""
+    current_sev = ""
+    all_body_lines: list[str] = []
+    unfenced_body_lines: list[str] = []
+
+    def _flush() -> None:
+        nonlocal current_id, current_title, current_cat, current_sev, all_body_lines, unfenced_body_lines
+        if not current_id:
+            return
+        body = "\n".join(all_body_lines).strip()
+        unfenced_body = "\n".join(unfenced_body_lines).strip()
+        declared_claims: list[str] = []
+        declared_kind: str | None = None
+        mc = _CLAIMS_TAG_RE.search(unfenced_body)
+        if mc:
+            declared_claims = [
+                tok.strip() for tok in re.split(r"[,\s]+", mc.group(1).strip()) if tok.strip()
+            ]
+        mb = _BLOCKING_TAG_RE.search(unfenced_body)
+        if mb:
+            val = mb.group(1).strip().lower()
+            if val in ("yes", "true", "epistemic", "blocking"):
+                declared_kind = "epistemic"
+            elif val in ("no", "false", "hygiene", "todo", "nonblocking"):
+                declared_kind = "hygiene"
+        fhash = _sha256_text(
+            _canonical_json({
+                "id": current_id,
+                "title": current_title,
+                "category": current_cat,
+                "severity": current_sev,
+                "body": body,
+            })
+        )
+        findings.append(
+            ParsedFinding(
+                id=current_id,
+                title=current_title,
+                category=current_cat,
+                severity=current_sev,
+                finding_hash=fhash,
+                declared_claims=declared_claims,
+                declared_kind=declared_kind,
+                body=body,
+            )
+        )
+        current_id = ""
+        current_title = ""
+        current_cat = ""
+        current_sev = ""
+        all_body_lines = []
+        unfenced_body_lines = []
+
+    for idx, (line, is_fenced) in enumerate(tagged):
+        if idx >= tally_index:
+            _flush()
+            break
+        if is_fenced:
+            if current_id:
+                all_body_lines.append(line)
+            continue
+        if line == "## Findings":
+            in_findings = True
+            continue
+        if in_findings and line.startswith("## ") and line != "## Findings":
+            _flush()
+            in_findings = False
+            category = ""
+            severity = ""
+            continue
+        if not in_findings:
+            m_out = _FINDING_RE.match(line)
+            if m_out:
+                raise ClaimLedgerError(
+                    f"Invalid review report {path}: finding F{m_out.group(1)} appears outside '## Findings'"
+                )
+            continue
+        if line.startswith("### ") and not line.startswith("#### "):
+            _flush()
+            category = line[4:].strip()
+            categories_seen.add(category)
+            severity = ""
+            continue
+        if line in ("#### Major", "#### Minor"):
+            _flush()
+            severity = line[5:].strip()
+            continue
+        m = _FINDING_RE.match(line)
+        if m:
+            _flush()
+            if not category or severity not in ("Major", "Minor"):
+                raise ClaimLedgerError(
+                    f"Invalid review report {path}: finding F{m.group(1)} lacks category/severity context"
+                )
+            ids.append(int(m.group(1)))
+            counts[(category, severity)] += 1
+            current_id = f"F{m.group(1)}"
+            current_title = m.group(2).strip()
+            current_cat = category
+            current_sev = severity.lower()
+            continue
+        if current_id:
+            all_body_lines.append(line)
+            unfenced_body_lines.append(line)
+
+    _flush()
+
+    if ids != list(range(1, len(ids) + 1)):
+        raise ClaimLedgerError(
+            f"Invalid review report {path}: finding IDs must be unique and consecutive from F1"
+        )
+    unexpected_cats = sorted(categories_seen - EXPECTED_REVIEW_CATEGORIES)
+    if unexpected_cats:
+        raise ClaimLedgerError(
+            f"Invalid review report {path}: unexpected finding categories: {', '.join(unexpected_cats)}"
+        )
+
+    tally: dict[str, tuple[int, int, int]] = {}
+    for idx in range(tally_index + 1, len(tagged)):
+        line, is_fenced = tagged[idx]
+        if is_fenced:
+            continue
+        if line.startswith("## "):
+            break
+        mt = _TABLE_ROW_RE.match(line)
+        if not mt:
+            continue
+        cells = [_clean_tally_cell(c) for c in mt.group(1).split("|")]
+        if len(cells) != 4 or cells[0] in {"Category", "---"} or set(cells[0]) <= {"-", ":"}:
+            continue
+        if cells[0] in tally:
+            raise ClaimLedgerError(f"Invalid review report {path}: duplicate tally row for {cells[0]!r}")
+        try:
+            tally[cells[0]] = (int(cells[1]), int(cells[2]), int(cells[3]))
+        except ValueError as exc:
+            raise ClaimLedgerError(
+                f"Invalid review report {path}: non-numeric tally row for {cells[0]!r}"
+            ) from exc
+
+    unexpected_rows = sorted(set(tally) - EXPECTED_REVIEW_CATEGORIES - {"Total"})
+    if unexpected_rows:
+        raise ClaimLedgerError(
+            f"Invalid review report {path}: unexpected tally rows: {', '.join(unexpected_rows)}"
+        )
+
+    required_categories = set(CORE_REVIEW_CATEGORIES)
+    if (
+        "Empirical claims & results" in categories_seen
+        or "Empirical claims & results" in tally
+    ):
+        required_categories.add("Empirical claims & results")
+    missing_rows = sorted(required_categories - set(tally))
+    if missing_rows:
+        raise ClaimLedgerError(
+            f"Invalid review report {path}: missing category tally rows: {', '.join(missing_rows)}"
+        )
+
+    expected_total = (
+        sum(v for (_, sev), v in counts.items() if sev == "Major"),
+        sum(v for (_, sev), v in counts.items() if sev == "Minor"),
+        len(ids),
+    )
+    if tally.get("Total") != expected_total:
+        raise ClaimLedgerError(
+            f"Invalid review report {path}: global tally {tally.get('Total')} does not match findings {expected_total}"
+        )
+    for cat in sorted(required_categories):
+        expected = (
+            counts[(cat, "Major")],
+            counts[(cat, "Minor")],
+            counts[(cat, "Major")] + counts[(cat, "Minor")],
+        )
+        if tally.get(cat) != expected:
+            raise ClaimLedgerError(
+                f"Invalid review report {path}: category tally for {cat!r} {tally.get(cat)} does not match {expected}"
+            )
+
+    return findings, header_snapshot
+
+
+def parse_bind_specs(bind_args: list[str]) -> dict[str, tuple[list[str], str, str | None]]:
+    """Parse `--bind F4=C7,C8:epistemic[:refutes=a1]` or `--bind F15=:hygiene`."""
+    out: dict[str, tuple[list[str], str, str | None]] = {}
+    for raw in bind_args:
+        if "=" not in raw:
+            raise ClaimLedgerError(f"Invalid --bind spec {raw!r}; expected F_ID=CLAIMS:epistemic|hygiene")
+        fid, rhs = raw.split("=", 1)
+        fid = fid.strip()
+        parts = rhs.split(":")
+        claims_part = parts[0].strip()
+        kind = parts[1].strip().lower() if len(parts) >= 2 and parts[1].strip() else "epistemic"
+        if kind not in FINDING_KINDS:
+            raise ClaimLedgerError(f"Invalid kind {kind!r} in --bind {raw!r}")
+        refutes = None
+        for extra in parts[2:]:
+            if extra.startswith("refutes="):
+                refutes = extra.split("=", 1)[1].strip() or None
+        cids = [c.strip() for c in claims_part.split(",") if c.strip()]
+        if kind == "epistemic" and not cids:
+            raise ClaimLedgerError(
+                f"Invalid --bind {raw!r}: epistemic binding requires at least one claim ID "
+                "(use ':hygiene' for targetless TODOs)"
+            )
+        out[fid] = (cids, kind, refutes)
+    return out
+
+
+def _transitive_claim_artifacts(claim: Claim, ledger: ClaimLedger) -> list[str]:
+    """Collect all repo-relative artifact paths owned by `claim` and its transitive upstream claims."""
+    cmap = ledger.claim_map()
+    visited: set[str] = set()
+    stack = [claim.id]
+    paths: set[str] = set()
+    while stack:
+        cid = stack.pop()
+        if cid in visited or cid not in cmap:
+            continue
+        visited.add(cid)
+        cur = cmap[cid]
+        if cur.report:
+            paths.add(cur.report)
+        paths.update(cur.scripts)
+        paths.update(cur.tables)
+        for aid in cur.data_assets:
+            a = ledger.data_assets.get(aid)
+            if a and a.path:
+                paths.add(a.path)
+        stack.extend(cur.depends_on_claims)
+    return sorted(paths)
+
+
+def _artifacts_newer_than(paths: list[str], repo_root: Path, review_mtime_ns: int) -> list[str]:
+    """Return repo-relative paths modified strictly after `review_mtime_ns`."""
+    newer: list[str] = []
+    for rel in sorted(set(paths)):
+        try:
+            p = _resolve_contained_path(rel, repo_root)
+        except UnsafePathError:
+            continue  # reported as missing:unsafe_path on the claims that use it
+        if p.is_file():
+            try:
+                st = _check_regular_file(p, "artifact")
+            except ClaimLedgerError:
+                continue  # reported as missing:unreadable: on the claims that use it
+            if st.st_mtime_ns > review_mtime_ns:
+                newer.append(rel)
+    return newer
+
+
+def _all_ledger_artifacts(ledger: ClaimLedger) -> list[str]:
+    paths: set[str] = set()
+    for c in ledger.claims:
+        if c.report:
+            paths.add(c.report)
+        paths.update(c.scripts)
+        paths.update(c.tables)
+    for a in ledger.data_assets.values():
+        if a.path:
+            paths.add(a.path)
+    return sorted(paths)
+
+
+def _claim_has_ledger_only_evidence(claim: Claim, ledger: ClaimLedger) -> bool:
+    """Return True when `claim` (or an upstream premise) relies on evidence stored only inside claims.json."""
+    cmap = ledger.claim_map()
+    visited: set[str] = set()
+    stack = [claim.id]
+    while stack:
+        cid = stack.pop()
+        if cid in visited or cid not in cmap:
+            continue
+        visited.add(cid)
+        cur = cmap[cid]
+        if not cur.report:
+            return True
+        if cur.assumptions:
+            return True
+        for aid in cur.data_assets:
+            a = ledger.data_assets.get(aid)
+            if a and not a.path:
+                return True
+        stack.extend(cur.depends_on_claims)
+    return False
+
+
+def ingest_review(
+    ledger: ClaimLedger,
+    review_path: Path,
+    repo_root: Path,
+    *,
+    bindings: dict[str, tuple[list[str], str, str | None]] | None = None,
+    clear_claims: list[str] | None = None,
+    is_full_review: bool = False,
+    reviewed_at: str | None = None,
+    expected_snapshot: str | None = None,
+) -> dict[str, Any]:
+    """Validate and bind findings from a Mycelium `/review` report and stamp cleared hashes."""
+    root_abs = Path(os.path.abspath(repo_root))
+    target_rev, rev_rel = _require_contained_regular_file(review_path, root_abs, "review report")
+    rev_meta = _check_regular_file(target_rev, "review report")
+    rev_mtime_ns = rev_meta.st_mtime_ns
+    file_cache: dict[Path, str] = {}
+    report_cache: dict[Path, list[tuple[str, bool]]] = {}
+    rev_hash = _sha256_file(target_rev, file_cache)
+
+    parsed, header_snapshot = _parse_review_report_with_meta(target_rev, root_abs)
+    if expected_snapshot and header_snapshot and expected_snapshot != header_snapshot:
+        raise ClaimLedgerError(
+            f"--snapshot {expected_snapshot} conflicts with review report header snapshot {header_snapshot}"
+        )
+    # Only the snapshot written into the review report when the review was produced shows
+    # which evidence the review saw. --snapshot cross-checks that header and never stands
+    # in for it: a snapshot taken after the code changed would otherwise clear claims
+    # against code no reviewer read.
+    snap_id = header_snapshot
+    if snap_id is not None:
+        missing_snapshot_reason = ""
+    elif expected_snapshot:
+        missing_snapshot_reason = (
+            "missing_review_snapshot:the review report has no '**Claim ledger snapshot:** <sha256>' "
+            "header, and --snapshot alone cannot show what the review saw; re-run the review with the "
+            "snapshot from plan-review --write (taken before the review) in its header"
+        )
+    else:
+        missing_snapshot_reason = (
+            "missing_review_snapshot:embed '**Claim ledger snapshot:** <sha256>' from plan-review "
+            "--write, taken before the review ran, in the review report header"
+        )
+    mismatch_hint = " (evidence changed after the review; re-run the review, do not take a new snapshot)"
+
+    bind_map = bindings or {}
+    parsed_ids = {pf.id for pf in parsed}
+    unknown_binds = sorted(set(bind_map) - parsed_ids)
+    if unknown_binds:
+        raise ClaimLedgerError(
+            f"--bind references finding(s) not present in {rev_rel}: {', '.join(unknown_binds)}"
+        )
+
+    cmap = ledger.claim_map()
+    stored_by_fid: dict[str, list[tuple[str, FindingLink]]] = defaultdict(list)
+    for c in ledger.claims:
+        for f in c.findings:
+            if f.review_report == rev_rel:
+                stored_by_fid[f.id].append((c.id, f))
+
+    attached: list[dict[str, Any]] = []
+    hygiene_added: list[dict[str, Any]] = []
+    unmapped_majors: list[dict[str, Any]] = []
+    existing_hygiene_by_key = {
+        (h.get("review_report"), h.get("id")): h for h in ledger.hygiene_todos
+    }
+    existing_unmapped = {u["id"]: u for u in ledger.unmapped_findings if u["review_report"] == rev_rel}
+    still_unmapped: list[dict[str, Any]] = []
+
+    def _record_unmapped(pf: ParsedFinding) -> None:
+        unmapped_majors.append({"id": pf.id, "category": pf.category, "title": pf.title})
+        item = existing_unmapped.get(pf.id) or {"id": pf.id, "review_report": rev_rel}
+        item.update({
+            "severity": pf.severity,
+            "category": pf.category,
+            "summary": pf.title,
+            "finding_hash": pf.finding_hash,
+            "status": "open",
+        })
+        still_unmapped.append(item)
+
+    for pf in parsed:
+        stored_links = stored_by_fid.get(pf.id, [])
+        has_explicit_stored = any(f.explicit_bind for _, f in stored_links)
+        is_explicit_now = False
+        reconcile_superseded = False
+
+        if pf.id in bind_map:
+            target_claims, kind, refutes = bind_map[pf.id]
+            target_specs = [(cid, kind, refutes) for cid in target_claims]
+            is_explicit_now = True
+            reconcile_superseded = True
+        elif has_explicit_stored:
+            # Preserve explicit --bind overrides across re-ingestion until explicitly rebound.
+            target_specs = [(cid, f.kind, f.refutes_assumption) for cid, f in stored_links if f.explicit_bind]
+            kind = target_specs[0][1]
+            is_explicit_now = True
+        elif pf.declared_claims or pf.declared_kind:
+            kind = pf.declared_kind or ("epistemic" if pf.severity == "major" else "hygiene")
+            unknown_inline = [c for c in pf.declared_claims if c not in cmap]
+            if kind == "epistemic" and unknown_inline:
+                raise ClaimLedgerError(
+                    f"Finding {pf.id} in {rev_rel} references unknown claim ID(s): {', '.join(unknown_inline)}"
+                )
+            target_claims = [c for c in pf.declared_claims if c in cmap]
+            if kind == "epistemic" and not target_claims:
+                _record_unmapped(pf)
+                continue
+            target_specs = [(cid, kind, None) for cid in target_claims]
+            reconcile_superseded = True
+        elif stored_links:
+            target_specs = [(cid, f.kind, f.refutes_assumption) for cid, f in stored_links]
+            kind = stored_links[0][1].kind
+        else:
+            prev_h = existing_hygiene_by_key.get((rev_rel, pf.id))
+            triaged_as_hygiene = prev_h is not None and prev_h.get("finding_hash") == pf.finding_hash
+            if pf.severity == "major" and not triaged_as_hygiene:
+                _record_unmapped(pf)
+            continue
+
+        if reconcile_superseded and stored_links:
+            new_target_set = {cid for cid, _, _ in target_specs}
+            for old_cid, _ in stored_links:
+                if old_cid not in new_target_set:
+                    old_claim = cmap[old_cid]
+                    old_claim.findings = [
+                        f for f in old_claim.findings
+                        if not (f.id == pf.id and f.review_report == rev_rel)
+                    ]
+
+        if kind == "hygiene" and not target_specs:
+            key = (rev_rel, pf.id)
+            prev_h = existing_hygiene_by_key.get(key)
+            if prev_h is None:
+                item = {
+                    "id": pf.id,
+                    "severity": pf.severity,
+                    "category": pf.category,
+                    "summary": pf.title,
+                    "review_report": rev_rel,
+                    "status": "open",
+                    "finding_hash": pf.finding_hash,
+                }
+                ledger.hygiene_todos.append(item)
+                existing_hygiene_by_key[key] = item
+                hygiene_added.append(item)
+            elif prev_h.get("finding_hash") != pf.finding_hash:
+                prev_h["severity"] = pf.severity
+                prev_h["category"] = pf.category
+                prev_h["summary"] = pf.title
+                prev_h["finding_hash"] = pf.finding_hash
+                prev_h["status"] = "open"
+                hygiene_added.append(prev_h)
+            continue
+
+        for cid, link_kind, link_refutes in target_specs:
+            if cid not in cmap:
+                raise ClaimLedgerError(f"Binding for {pf.id} references unknown claim {cid!r}")
+            claim = cmap[cid]
+            if link_refutes and not any(a.id == link_refutes for a in claim.assumptions):
+                raise ClaimLedgerError(
+                    f"Binding for {pf.id} on {cid}: refutes unknown assumption {link_refutes!r}"
+                )
+            existing = next(
+                (f for f in claim.findings if f.id == pf.id and f.review_report == rev_rel),
+                None,
+            )
+            if existing is None:
+                claim.findings.append(
+                    FindingLink(
+                        id=pf.id,
+                        summary=pf.title,
+                        severity=pf.severity,
+                        kind=link_kind,
+                        status="open",
+                        review_report=rev_rel,
+                        category=pf.category,
+                        refutes_assumption=link_refutes,
+                        finding_hash=pf.finding_hash,
+                        explicit_bind=is_explicit_now,
+                    )
+                )
+            else:
+                changed = (
+                    existing.finding_hash != pf.finding_hash
+                    or existing.kind != link_kind
+                    or existing.refutes_assumption != link_refutes
+                )
+                existing.summary = pf.title
+                existing.severity = pf.severity
+                existing.category = pf.category
+                existing.kind = link_kind
+                existing.refutes_assumption = link_refutes
+                existing.finding_hash = pf.finding_hash
+                existing.explicit_bind = is_explicit_now
+                if changed:
+                    # Reopen revised/reused finding IDs rather than inheriting old resolutions.
+                    existing.status = "open"
+                    existing.resolved_note = None
+                    existing.accepted_assumption = None
+            attached.append({"finding_id": pf.id, "claim_id": cid, "kind": link_kind, "severity": pf.severity})
+
+    # Replace this review's unmapped entries: triaged or deleted findings drop out.
+    ledger.unmapped_findings = [
+        u for u in ledger.unmapped_findings if u["review_report"] != rev_rel
+    ] + still_unmapped
+    unmapped_block = _unmapped_reasons(ledger.unmapped_findings)
+
+    ts = reviewed_at or utc_now_iso()
+    clear_set = set(clear_claims or [])
+    for cid in clear_set:
+        if cid not in cmap:
+            raise ClaimLedgerError(f"--clear references unknown claim {cid!r}")
+
+    prior_review = ledger.ingested_reviews.get(rev_hash)
+    pinned_evidence: dict[str, str] = (
+        dict(prior_review.get("evidence_hashes") or {}) if prior_review else {}
+    )
+    pinned_full_hash: str | None = (
+        str(prior_review["full_snapshot_hash"])
+        if prior_review and prior_review.get("full_snapshot_hash")
+        else None
+    )
+    plan_snap = ledger.review_snapshots.get(snap_id) if snap_id else None
+
+    cleared_now: list[str] = []
+    clear_skipped: list[dict[str, Any]] = []
+    verified_evidence: dict[str, str] = {}
+    ev_cur = evaluate_ledger(ledger, root_abs, _file_cache=file_cache, _report_cache=report_cache)
+
+    def _evidence_passes_snapshot_and_mtime(cid: str, cev: ClaimEvaluation, claim: Claim) -> str | None:
+        """Return None if `cid` passes review-time snapshot + transitive mtime checks, else skip reason."""
+        if prior_review is not None:
+            if cid not in pinned_evidence:
+                return "stale_review:claim_missing_from_pinned_review"
+            if pinned_evidence[cid] != cev.evidence_hash:
+                return "stale_review:evidence_changed_since_review_ingested"
+        elif snap_id is not None:
+            if plan_snap is not None:
+                snap_ev = plan_snap.get("evidence_hashes") or {}
+                if cid not in snap_ev or snap_ev[cid] != cev.evidence_hash:
+                    return "stale_review:evidence_changed_since_snapshot" + mismatch_hint
+            elif snap_id not in (ev_cur.full_snapshot_hash, cev.evidence_hash):
+                return "stale_review:snapshot_mismatch" + mismatch_hint
+        else:
+            return missing_snapshot_reason
+        newer_artifacts = _artifacts_newer_than(
+            _transitive_claim_artifacts(claim, ledger), root_abs, rev_mtime_ns
+        )
+        if newer_artifacts:
+            return f"stale_review:artifact_modified_after_review:{','.join(newer_artifacts)}"
+        return None
+
+    for cid in ev_cur.topo_order:
+        if cid not in clear_set:
+            continue
+        if cleared_now:
+            # Reuses cached file/report digests (zero extra disk reads).
+            ev_cur = evaluate_ledger(ledger, root_abs, _file_cache=file_cache, _report_cache=report_cache)
+        cev = ev_cur.claims[cid]
+        claim = cmap[cid]
+        freshness_err = _evidence_passes_snapshot_and_mtime(cid, cev, claim)
+        if freshness_err is not None:
+            clear_skipped.append({"claim_id": cid, "reason": freshness_err})
+            continue
+        verified_evidence[cid] = cev.evidence_hash
+
+        if unmapped_block:
+            clear_skipped.append({"claim_id": cid, "reason": ";".join(unmapped_block)})
+            continue
+        if cev.open_blockers:
+            clear_skipped.append({"claim_id": cid, "reason": f"open_blockers:{','.join(cev.open_blockers)}"})
+            continue
+        if cev.flagged_assets:
+            clear_skipped.append({"claim_id": cid, "reason": f"flagged_assets:{','.join(cev.flagged_assets)}"})
+            continue
+        missing_reasons = [r for r in cev.reasons if r.startswith("missing:")]
+        if missing_reasons:
+            clear_skipped.append({"claim_id": cid, "reason": ";".join(missing_reasons)})
+            continue
+        upstream_bad = [
+            r for r in cev.reasons
+            if r.startswith(("upstream_open:", "upstream_retracted:", "upstream_conjecture:", "upstream_compromised:"))
+        ]
+        if upstream_bad:
+            clear_skipped.append({"claim_id": cid, "reason": ";".join(upstream_bad)})
+            continue
+
+        claim.cleared_hash = cev.current_hash
+        claim.cleared_at = ts
+        claim.cleared_by_review = rev_rel
+        claim.cleared_by_review_hash = rev_hash
+        cleared_now.append(cid)
+
+    ev_final = evaluate_ledger(ledger, root_abs, _file_cache=file_cache, _report_cache=report_cache)
+
+    if prior_review is None:
+        # Pin every claim whose evidence this review verifiably saw, not only the --clear
+        # list, so a later re-ingest of the same review can clear a claim once its
+        # blockers are resolved (e.g. accept-assumption + resolve --status accepted_contingent).
+        for cid in ev_final.topo_order:
+            if cid in verified_evidence:
+                continue
+            cev_pin = ev_final.claims[cid]
+            if _evidence_passes_snapshot_and_mtime(cid, cev_pin, cmap[cid]) is None:
+                verified_evidence[cid] = cev_pin.evidence_hash
+
+    full_recorded = False
+    full_skipped_reason: str | None = None
+    if is_full_review:
+        all_artifacts = _all_ledger_artifacts(ledger)
+        missing_artifacts = []
+        for rel in all_artifacts:
+            try:
+                present = _resolve_contained_path(rel, root_abs).is_file()
+            except UnsafePathError:
+                present = False
+            if not present:
+                missing_artifacts.append(rel)
+        newer_artifacts = _artifacts_newer_than(all_artifacts, root_abs, rev_mtime_ns)
+        if missing_artifacts:
+            full_skipped_reason = f"missing_artifacts:{','.join(missing_artifacts)}"
+        elif newer_artifacts:
+            full_skipped_reason = f"stale_review:artifact_modified_after_review:{','.join(newer_artifacts)}"
+        elif prior_review is not None:
+            if pinned_full_hash is None:
+                full_skipped_reason = "missing_review_snapshot:prior_review_not_verified_for_full_pass"
+            elif pinned_full_hash != ev_final.full_snapshot_hash:
+                full_skipped_reason = "stale_review:snapshot_changed_since_review_ingested"
+            else:
+                ledger.last_full_review_at = ts
+                ledger.last_full_review_report = rev_rel
+                ledger.last_full_review_hash = ev_final.full_snapshot_hash
+                full_recorded = True
+        elif snap_id is None:
+            full_skipped_reason = missing_snapshot_reason
+        elif snap_id != ev_final.full_snapshot_hash:
+            full_skipped_reason = "stale_review:snapshot_mismatch"
+        else:
+            ledger.last_full_review_at = ts
+            ledger.last_full_review_report = rev_rel
+            ledger.last_full_review_hash = ev_final.full_snapshot_hash
+            full_recorded = True
+
+    # Pin ONLY evidence verified by snapshot + freshness checks (never skipped/unverified evidence).
+    if prior_review is None and (verified_evidence or full_recorded):
+        pinned_rec: dict[str, Any] = {
+            "report": rev_rel,
+            "ingested_at": ts,
+            "evidence_hashes": (
+                {cid: ev_final.claims[cid].evidence_hash for cid in ev_final.topo_order}
+                if full_recorded
+                else dict(verified_evidence)
+            ),
+        }
+        if full_recorded:
+            pinned_rec["full_snapshot_hash"] = ev_final.full_snapshot_hash
+        ledger.ingested_reviews[rev_hash] = pinned_rec
+
+    return {
+        "review_report": rev_rel,
+        "review_hash": rev_hash,
+        "parsed_findings": len(parsed),
+        "attached": attached,
+        "hygiene_added": hygiene_added,
+        "unmapped_majors": unmapped_majors,
+        "unmapped_findings_open": len(ledger.unmapped_findings),
+        "cleared_claims": cleared_now,
+        "clear_skipped": clear_skipped,
+        "full_review_recorded": full_recorded,
+        "full_review_skipped": full_skipped_reason,
+        "graph_hash": ev_final.graph_hash,
+        "full_snapshot_hash": ev_final.full_snapshot_hash,
+        "state_counts": ev_final.to_dict()["state_counts"],
+    }
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def _resolve_root_and_path(args: argparse.Namespace) -> tuple[Path, Path]:
+    root = Path(args.repo).resolve() if getattr(args, "repo", None) else Path.cwd().resolve()
+    claims_arg = getattr(args, "claims", None)
+    path = Path(claims_arg) if claims_arg else (root / DEFAULT_LEDGER_REL)
+    if not path.is_absolute():
+        path = root / path
+    return root, path
+
+
+def _print_dry_run_note(args: argparse.Namespace) -> None:
+    """Say that nothing was saved; on stderr under --json so stdout stays valid JSON."""
+    if not args.write:
+        note = "  (dry-run; nothing was saved; pass --write to persist updates)"
+        print(note, file=sys.stderr if getattr(args, "json", False) else sys.stdout)
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    root, path = _resolve_root_and_path(args)
+    target = Path(os.path.abspath(path))
+    root_abs = Path(os.path.abspath(root))
+    try:
+        rel = target.relative_to(root_abs)
+    except ValueError as exc:
+        raise ClaimLedgerError(f"claim ledger path escapes repository root: {path}") from exc
+    cur = root_abs
+    for part in rel.parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink() or (cur.exists() and not cur.is_dir()):
+            raise ClaimLedgerError(f"unsafe non-directory ancestor for claim ledger: {cur}")
+    if target.is_symlink():
+        raise ClaimLedgerError(f"unsafe symlink target for claim ledger: {target}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with durable_path_lock(target, root=root_abs):
+            if target.exists() and not args.force:
+                print(
+                    f"error: claim ledger already exists at {target} (use --force to overwrite)",
+                    file=sys.stderr,
+                )
+                return 1
+            atomic_write_text(
+                target,
+                _serialize_ledger(ClaimLedger(analysis=args.analysis or "")),
+                root=root_abs,
+            )
+    except (LockError, OSError) as exc:
+        raise ClaimLedgerError(str(exc)) from exc
+    print(f"initialized {target}")
+    return 0
+
+
+def _cmd_check(args: argparse.Namespace) -> int:
+    root, path = _resolve_root_and_path(args)
+    ledger = load_ledger(path, root)
+    ev = evaluate_ledger(ledger, root)
+    if args.json:
+        print(json.dumps(ev.to_dict(), indent=2))
+    else:
+        print(f"claim_ledger check  analysis={ev.analysis or '(unnamed)'}  graph_hash={ev.graph_hash[:19]}")
+        for cid in ev.topo_order:
+            c = ev.claims[cid]
+            inh = f"  (+{len(c.inherited_assumptions)} inherited)" if c.inherited_assumptions else ""
+            deps = f"  [desc={c.descendant_count}]" if c.descendant_count else ""
+            print(f"  {cid:<8} {c.effective_state:<11} ({c.declared_state}){deps}{inh}  {c.title}")
+            for r in c.reasons:
+                print(f"             ! {r}")
+        for cw in ev.coverage_warnings:
+            print(f"  [coverage] {cw['report']}: untracked conclusion(s) {cw['untracked_conclusions']}")
+        if ev.hygiene_todos:
+            print(f"  [hygiene] {len(ev.hygiene_todos)} non-blocking todo item(s)")
+        for u in ev.unmapped_findings:
+            print(
+                f"  [unmapped Major] {u['review_report']}#{u['id']}: {u.get('summary', '')} "
+                "(blocks clearing and crystallization until bound or triaged as hygiene)"
+            )
+    has_open = any(c.effective_state == "open" for c in ev.claims.values())
+    return 1 if has_open or ev.unmapped_findings else 0
+
+
+def _cmd_gate_crystallize(args: argparse.Namespace) -> int:
+    root, path = _resolve_root_and_path(args)
+    ledger = load_ledger(path, root)
+    res = gate_crystallize(ledger, root, args.claim_ids)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        for item in res["allowed"]:
+            print(f"  ALLOW  {item['claim_id']} ({item['effective_state']})")
+            for cav in item["required_caveats"]:
+                print(
+                    f"           caveat [{cav['origin_claim']}/{cav['id']}, {cav['kind']}, "
+                    f"accepted by {cav['accepted_by']}]: {cav['text']}"
+                )
+        for item in res["blocked"]:
+            print(f"  BLOCK  {item['claim_id']} ({item['effective_state']}): {'; '.join(item['reasons'])}")
+    return 0 if res["eligible"] else 1
+
+
+def _cmd_plan_review(args: argparse.Namespace) -> int:
+    root, path = _resolve_root_and_path(args)
+
+    def _op(ledger: ClaimLedger) -> dict[str, Any]:
+        plan = plan_review(
+            ledger,
+            root,
+            analysis_dir=args.analysis_dir,
+            full_pass_threshold=args.full_threshold,
+        )
+        if args.write:
+            ev = evaluate_ledger(ledger, root)
+            ledger.review_snapshots[ev.full_snapshot_hash] = {
+                "created_at": utc_now_iso(),
+                "evidence_hashes": {cid: ev.claims[cid].evidence_hash for cid in ev.topo_order},
+                "full_snapshot_hash": ev.full_snapshot_hash,
+            }
+        return plan
+
+    _, plan = mutate_ledger(path, root, _op, write=args.write)
+    if args.json:
+        print(json.dumps(plan, indent=2))
+    else:
+        print(f"mode: {plan['mode']}  (skip_fraction={plan['skip_fraction']:.0%}, full_pass_due={plan['full_pass_due']})")
+        print(f"  snapshot: {plan['full_snapshot_hash']}")
+        print(f"  dirty ({len(plan['dirty_claims'])}):   {', '.join(plan['dirty_claims']) or '(none)'}")
+        print(f"  cleared ({len(plan['cleared_claims'])}): {', '.join(plan['cleared_claims']) or '(none)'}")
+        if plan["recommended_command"]:
+            print(f"  command: {plan['recommended_command']}")
+        for u in plan["unmapped_findings"]:
+            print(f"  [unmapped Major] {u['review_report']}#{u['id']}: {u.get('summary', '')}")
+    _print_dry_run_note(args)
+    return 0
+
+
+def _cmd_ingest_review(args: argparse.Namespace) -> int:
+    root, path = _resolve_root_and_path(args)
+    rev_path = Path(args.review)
+    if not rev_path.is_absolute():
+        rev_path = root / rev_path
+    bindings = parse_bind_specs(args.bind)
+    clear_list = [c.strip() for chunk in args.clear for c in chunk.split(",") if c.strip()]
+
+    def _op(ledger: ClaimLedger) -> dict[str, Any]:
+        return ingest_review(
+            ledger,
+            rev_path,
+            root,
+            bindings=bindings,
+            clear_claims=clear_list,
+            is_full_review=args.full,
+            expected_snapshot=args.snapshot,
+        )
+
+    _, summary = mutate_ledger(path, root, _op, write=args.write)
+    if args.json:
+        print(json.dumps(summary, indent=2))
+        _print_dry_run_note(args)
+    else:
+        print(
+            f"ingested {summary['parsed_findings']} findings from {summary['review_report']}: "
+            f"{len(summary['attached'])} bound, {len(summary['hygiene_added'])} hygiene, "
+            f"{len(summary['unmapped_majors'])} unmapped Major, {len(summary['cleared_claims'])} cleared"
+        )
+        for um in summary["unmapped_majors"]:
+            print(f"  [unmapped Major] {um['id']} ({um['category']}): {um['title']}")
+        for sk in summary["clear_skipped"]:
+            print(f"  [not cleared] {sk['claim_id']}: {sk['reason']}")
+        if summary["full_review_skipped"]:
+            print(f"  [full review not recorded] {summary['full_review_skipped']}")
+        _print_dry_run_note(args)
+    return 0
+
+
+def _cmd_accept_assumption(args: argparse.Namespace) -> int:
+    root, path = _resolve_root_and_path(args)
+    _, a = mutate_ledger(
+        path,
+        root,
+        lambda ledger: ledger.accept_assumption(args.claim, args.assumption, accepted_by=args.by),
+        write=args.write,
+    )
+    print(f"accepted {args.claim}/{a.id} as contingent (by {a.accepted_by} at {a.accepted_at})")
+    _print_dry_run_note(args)
+    return 0
+
+
+def _cmd_flag_asset(args: argparse.Namespace) -> int:
+    root, path = _resolve_root_and_path(args)
+    _, asset = mutate_ledger(
+        path,
+        root,
+        lambda ledger: ledger.flag_data_asset(args.asset, caveat=args.caveat, flagged_by=args.by),
+        write=args.write,
+    )
+    print(f"flagged data_asset {asset.id}: {asset.caveat} (by {asset.flagged_by})")
+    _print_dry_run_note(args)
+    return 0
+
+
+def _cmd_unflag_asset(args: argparse.Namespace) -> int:
+    root, path = _resolve_root_and_path(args)
+    _, asset = mutate_ledger(
+        path,
+        root,
+        lambda ledger: ledger.unflag_data_asset(args.asset, unflagged_by=args.by, note=args.note),
+        write=args.write,
+    )
+    print(f"unflagged data_asset {asset.id} (by {args.by.strip()}): {args.note.strip()}")
+    _print_dry_run_note(args)
+    return 0
+
+
+def _cmd_resolve(args: argparse.Namespace) -> int:
+    root, path = _resolve_root_and_path(args)
+    _, f = mutate_ledger(
+        path,
+        root,
+        lambda ledger: ledger.resolve_finding(
+            args.claim,
+            args.finding,
+            status=args.status,
+            note=args.note,
+            assumption_id=args.assumption,
+            review_report=args.review,
+        ),
+        write=args.write,
+    )
+    print(f"marked {args.claim}/{f.id} -> {f.status}")
+    _print_dry_run_note(args)
+    return 0
+
+
+def _add_common_flags(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--repo", help="repository root (default: current working directory)")
+    p.add_argument("--claims", help="path to claims.json (default: .living/claims.json)")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_init = sub.add_parser("init", help="initialize an empty .living/claims.json ledger")
+    _add_common_flags(p_init)
+    p_init.add_argument("--analysis", default="")
+    p_init.add_argument("--force", action="store_true")
+    p_init.set_defaults(func=_cmd_init)
+
+    p_check = sub.add_parser("check", help="evaluate claim DAG, hashes, coverage, and effective states")
+    _add_common_flags(p_check)
+    p_check.add_argument("--json", action="store_true")
+    p_check.set_defaults(func=_cmd_check)
+
+    p_gate = sub.add_parser("gate-crystallize", help="block crystallization of open/retracted claims and surface contingent caveats")
+    p_gate.add_argument("claim_ids", nargs="+", help="claim ID(s) to check before crystallizing into .living/findings/")
+    _add_common_flags(p_gate)
+    p_gate.add_argument("--json", action="store_true")
+    p_gate.set_defaults(func=_cmd_gate_crystallize)
+
+    p_plan = sub.add_parser("plan-review", help="compute dirty claims and emit `/mycelium:review --focus` command")
+    _add_common_flags(p_plan)
+    p_plan.add_argument("--analysis-dir", help="analysis directory for the recommended review command")
+    p_plan.add_argument("--full-threshold", type=float, default=0.70)
+    p_plan.add_argument("--write", action="store_true", help="persist pre-review evidence snapshot for ingest-review --snapshot")
+    p_plan.add_argument("--json", action="store_true")
+    p_plan.set_defaults(func=_cmd_plan_review)
+
+    p_ing = sub.add_parser("ingest-review", help="validate and bind findings from a `/mycelium:review` report and stamp cleared hashes")
+    p_ing.add_argument("review", help="repo-relative path to validated Mycelium review report")
+    _add_common_flags(p_ing)
+    p_ing.add_argument("--bind", action="append", default=[], help="F_ID=C1,C2:epistemic|hygiene[:refutes=ASSUMP_ID]")
+    p_ing.add_argument("--clear", action="append", default=[], help="comma-separated claim ID(s) to clear if unblocked")
+    p_ing.add_argument("--snapshot", help="review-time evidence snapshot sha256 from plan-review")
+    p_ing.add_argument("--full", action="store_true", help="record as a full top-down report-time review pass")
+    p_ing.add_argument("--write", action="store_true", help="persist updated ledger atomically")
+    p_ing.add_argument("--json", action="store_true")
+    p_ing.set_defaults(func=_cmd_ingest_review)
+
+    p_acc = sub.add_parser("accept-assumption", help="human-only sign-off for a claim's contingent assumption")
+    p_acc.add_argument("claim")
+    p_acc.add_argument("assumption")
+    p_acc.add_argument("--by", required=True, help="human reviewer name (automated/agent identities rejected)")
+    _add_common_flags(p_acc)
+    p_acc.add_argument("--write", action="store_true")
+    p_acc.set_defaults(func=_cmd_accept_assumption)
+
+    p_flag = sub.add_parser("flag-asset", help="flag a shared data asset so dependent claims become stale")
+    p_flag.add_argument("asset")
+    p_flag.add_argument("--caveat", required=True)
+    p_flag.add_argument("--by", required=True)
+    _add_common_flags(p_flag)
+    p_flag.add_argument("--write", action="store_true")
+    p_flag.set_defaults(func=_cmd_flag_asset)
+
+    p_unflag = sub.add_parser(
+        "unflag-asset",
+        help="human-only release of a flagged data asset (keeps the old caveat in unflag_history)",
+    )
+    p_unflag.add_argument("asset")
+    p_unflag.add_argument("--by", required=True, help="human reviewer name (automated/agent identities rejected)")
+    p_unflag.add_argument("--note", required=True, help="why the flag no longer applies")
+    _add_common_flags(p_unflag)
+    p_unflag.add_argument("--write", action="store_true")
+    p_unflag.set_defaults(func=_cmd_unflag_asset)
+
+    p_res = sub.add_parser("resolve", help="mark an attached finding resolved or accepted_contingent")
+    p_res.add_argument("claim")
+    p_res.add_argument("finding", help="finding ID (e.g. F1) or '<review_report>::F1'")
+    p_res.add_argument("--status", default="resolved", choices=("resolved", "accepted_contingent"))
+    p_res.add_argument("--assumption", help="human-accepted assumption ID (required for accepted_contingent)")
+    p_res.add_argument("--review", help="repo-relative review report path to disambiguate duplicate finding IDs")
+    p_res.add_argument("--note")
+    _add_common_flags(p_res)
+    p_res.add_argument("--write", action="store_true")
+    p_res.set_defaults(func=_cmd_resolve)
+
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except ClaimLedgerError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

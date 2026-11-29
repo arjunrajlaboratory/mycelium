@@ -1,0 +1,152 @@
+# Claim Ledger (`.living/claims.json`)
+
+A **strongly recommended** (opt-in), deterministic state layer for multi-step
+and multi-session Mycelium projects. It tracks which scientific conclusions have
+been reviewed, which human-accepted assumptions or upstream caveats they rest
+on, and which claims go stale when an upstream script, prose section, or shared
+data asset changes.
+
+Setup (`init`) strongly recommends enabling `.living/claims.json`, and
+`analyze`, `report`, and `crystallize-findings` suggest enabling it for
+multi-conclusion analyses when absent. Existing Mycelium repositories without
+`.living/claims.json` continue unchanged.
+
+## Epistemic states
+
+Each claim declares `declared_state` (`asserted`, `conjecture`, or `retracted`)
+and evaluates deterministically to one of five effective states:
+
+| Effective state | Meaning | Crystallizable? |
+| --- | --- | --- |
+| `standing` | Reviewed, hash-synced to prose/scripts/tables/assets, zero open epistemic blockers, all upstream premises standing. | Yes |
+| `contingent` | Otherwise cleared, conditioned on one or more **human-accepted** assumptions (own or inherited from an upstream claim). | Yes — **must carry caveats verbatim** |
+| `conjecture` | Explicitly exploratory / unasserted (asserted downstream dependents stay `open` until promoted). | Yes (labeled exploratory), unless it, or any claim upstream of it at any depth, has missing, unsafe, or unreadable evidence, a flagged `data_asset`, an open epistemic finding, or is retracted |
+| `open` | Unreviewed, hash-drifted, missing files/assets, open epistemic finding, unaccepted or edited assumption, flagged `data_asset`, or `open`/`retracted`/`conjecture` upstream premise. | **Blocked** |
+| `retracted` | Withdrawn conclusion (automatically dirties downstream dependents). | **Blocked** |
+
+## Safety invariants
+
+- **Transactional locking & containment:** Every `--write` command holds a single
+  durable POSIX lock around load → mutate → atomic replace, and rejects symlinks,
+  special files, and out-of-repo paths for the ledger, artifacts, and review reports.
+  An artifact or data-asset path that is a symlink, passes through a symlinked
+  directory, or is a special file is never read: it becomes a
+  `missing:unsafe_path:` reason on the claims that use it, and other claims are
+  unaffected. Track data kept behind a symlinked directory by `column` and
+  `description` (or a checksum file inside the repository) instead of by `path`.
+  Likewise, a file that cannot be read or a report with an unclosed code fence
+  becomes a `missing:unreadable:` reason on the claims that use it.
+- **Dry runs:** Every mutating command (`plan-review`, `ingest-review`,
+  `accept-assumption`, `resolve`, `flag-asset`, `unflag-asset`) saves nothing
+  without `--write` and says so (on stderr under `--json`).
+- **Human-only `contingent` sign-off bound to exact wording:** Run
+  `accept-assumption` and `unflag-asset` only after the user has explicitly
+  accepted that exact caveat, or released that flag, in the conversation, and
+  pass the user's own name to `--by`. Never sign on the user's behalf or
+  infer acceptance from silence. The name check is a guard against obvious
+  agent identities, not proof of a human. Automated or agent
+  signer identifiers are rejected by `accept-assumption --by`, open refuting
+  findings (`refutes_assumption`) block sign-off, editing an assumption's text or
+  kind invalidates its prior sign-off, and `resolve --status accepted_contingent`
+  requires `--assumption <id>` pointing to a currently valid human-accepted caveat.
+- **Validated review ingestion & evidence binding:** `ingest-review` validates
+  `## Findings`, consecutive `F1..Fk` IDs, no misplaced findings or unclosed
+  fences, and the `## Finding tally` table before modifying the ledger. It
+  ignores metadata inside fenced code blocks, preserves explicit `--bind`
+  bindings on re-ingestion, reopens revised findings and hygiene TODOs whose
+  content changed under a reused ID, and refuses to clear claims or record
+  `--full` passes from stale reviews or without a review-time evidence snapshot.
+- **Review-time snapshot in the report:** Run `plan-review --write` before the
+  review and put its snapshot in the review report header as
+  `**Claim ledger snapshot:** <sha256>`. Only that header can clear claims;
+  `--snapshot` on `ingest-review` is a cross-check that must match it. If
+  ingestion says the evidence changed since the snapshot, re-run the review.
+  Never take a new snapshot or edit the header to make an old review fit.
+- **Untagged Major findings block clearing:** `/mycelium:review` does not tag
+  findings with claim IDs, so bind every Major finding with
+  `--bind F<n>=<claim>:epistemic`, or `--bind F<n>=:hygiene` when it affects no
+  conclusion. Until then the finding is stored in `unmapped_findings`, `check`
+  exits non-zero, and no claim can be cleared or crystallized.
+- **Epistemic blockers vs. hygiene TODOs:** Only `epistemic` findings block a
+  claim or crystallization. Hygiene items (missing manifests, path polish) route
+  to `hygiene_todos` without stalling scientific clearance.
+- **Stable prose anchors & full-report passes:** Link claims via invisible HTML
+  comments (`<!-- claim:C4 -->`) or conclusion-scoped numbered prefixes (`### 4.`,
+  `4. **...**`), never exact heading prose. Reportless claims hash their `title`.
+  `plan-review` emits `/mycelium:review <dir> --focus <dirty> --cleared <cleared>`
+  between edits (using `/mycelium:review`'s scoped-review protocol; if running an
+  older review skill without `--focus`, pass the dirty claim list in the prompt)
+  and triggers `full_report_pass` whenever any tracked or untracked prose in a
+  linked report changes.
+
+## Minimal `.living/claims.json`
+
+```json
+{
+  "schema_version": "mycelium-claims/0.1",
+  "analysis": "replication-and-robustness",
+  "data_assets": {
+    "skcm_mut_count": {
+      "column": "MUTATION_COUNT",
+      "status": "ok"
+    }
+  },
+  "claims": [
+    {
+      "id": "C1",
+      "title": "MSK panel coverage 24/25",
+      "report": "analysis/replication-and-robustness/REPLICATION_AND_ROBUSTNESS_RESULTS.md",
+      "section": "1",
+      "declared_state": "asserted",
+      "depends_on": {
+        "scripts": ["analysis/replication-and-robustness/scripts/01_msk_panel_coverage.py"],
+        "tables": ["analysis/replication-and-robustness/outputs/tables/msk_panel_coverage.csv"]
+      }
+    },
+    {
+      "id": "C8",
+      "title": "Melanoma UV dose and metastatic site",
+      "report": "analysis/replication-and-robustness/REPLICATION_AND_ROBUSTNESS_RESULTS.md",
+      "section": "8",
+      "declared_state": "asserted",
+      "depends_on": {
+        "scripts": ["analysis/replication-and-robustness/scripts/06_melanoma_burden_drivers.py"],
+        "tables": ["analysis/replication-and-robustness/outputs/tables/melanoma_tumor_features.csv"],
+        "data_assets": ["skcm_mut_count"]
+      }
+    }
+  ]
+}
+```
+
+## Common commands
+
+Run these from the **project repository root** (so `--repo` defaults to the
+project's `.living/claims.json`), pointing Python at the bundled script under
+the Mycelium plugin root (`$MYCELIUM_PLUGIN_ROOT`, the ancestor containing
+`.claude-plugin/` and `.codex-plugin/`):
+
+```bash
+CLAIM_LEDGER="$MYCELIUM_PLUGIN_ROOT/skills/core/scripts/claim_ledger.py"
+
+python3 "$CLAIM_LEDGER" init --analysis my-analysis
+python3 "$CLAIM_LEDGER" check
+python3 "$CLAIM_LEDGER" plan-review --analysis-dir analysis/my-analysis --write
+# run the review; its report header carries **Claim ledger snapshot:** sha256:...
+python3 "$CLAIM_LEDGER" ingest-review .living/outputs/reviews/YYYY-MM-DD-review.md \
+  --bind F1=C8:epistemic --bind F15=:hygiene --clear C1 --write
+python3 "$CLAIM_LEDGER" accept-assumption C8 a1 --by "PI Name" --write
+python3 "$CLAIM_LEDGER" resolve C8 F1 --status accepted_contingent --assumption a1 \
+  --review .living/outputs/reviews/YYYY-MM-DD-review.md --write
+python3 "$CLAIM_LEDGER" flag-asset skcm_mut_count --caveat "44% 8-oxoG artifact" --by "PI Name" --write
+python3 "$CLAIM_LEDGER" unflag-asset skcm_mut_count --by "PI Name" \
+  --note "re-called with the artifact filter" --write
+python3 "$CLAIM_LEDGER" gate-crystallize C1 C8
+```
+
+The first `ingest-review` of a report pins the evidence of every claim whose
+evidence matches the review-time snapshot, so after `accept-assumption` and
+`resolve --status accepted_contingent` you can rerun the same `ingest-review`
+with `--clear C8` to clear C8 without a new review. Unflagging an asset
+restores the claims that depended on it only if nothing else about the asset
+changed since they were cleared; if its file changed, they need review again.
