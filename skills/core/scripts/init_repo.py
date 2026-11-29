@@ -341,20 +341,56 @@ def refresh_generated_guidance(content: str, canonical: str) -> str:
     # line: replacing the whole post-action section would overwrite repository
     # customizations, while leaving the legacy shared path contradicts the
     # session-scoped path injected by SessionStart.
-    session_summary_prefix = "10. **Session summary**:"
-    canonical_lines = canonical.splitlines(keepends=True)
-    replacement_lines = [
-        line for line in canonical_lines if line.startswith(session_summary_prefix)
-    ]
-    if len(replacement_lines) != 1:
-        return refreshed
+    refreshed = _refresh_exact_line(refreshed, canonical, "10. **Session summary**:")
 
-    current_lines = refreshed.splitlines(keepends=True)
+    # The workflow-tool rule must reach repositories initialized before it
+    # existed: a session that never loads the analyze skill otherwise keeps
+    # results without the repository ever choosing a tool. Insert it after the
+    # generated run.sh rule, and only when that rule is still verbatim.
+    return _refresh_exact_line(
+        refreshed,
+        canonical,
+        _WORKFLOW_RULE_PREFIX,
+        insert_after_prefix=_RUN_SH_RULE_PREFIX,
+    )
+
+
+_WORKFLOW_RULE_PREFIX = "- **Use the repository's workflow tool for kept results.**"
+_RUN_SH_RULE_PREFIX = "- Every analysis must have a `run.sh` or `run.py`"
+
+
+def _refresh_exact_line(
+    content: str,
+    canonical: str,
+    prefix: str,
+    *,
+    insert_after_prefix: str | None = None,
+) -> str:
+    """Replace the one line starting with `prefix` by the canonical line.
+
+    With `insert_after_prefix`, a missing line is inserted after the line
+    that starts with that prefix, provided it matches the canonical text.
+    """
+    canonical_lines = canonical.splitlines(keepends=True)
+    replacement = [line for line in canonical_lines if line.startswith(prefix)]
+    if len(replacement) != 1:
+        return content
+
+    current_lines = content.splitlines(keepends=True)
     for index, line in enumerate(current_lines):
-        if line.startswith(session_summary_prefix):
-            current_lines[index] = replacement_lines[0]
+        if line.startswith(prefix):
+            current_lines[index] = replacement[0]
             return "".join(current_lines)
-    return refreshed
+    if insert_after_prefix is None:
+        return content
+    anchor = [line for line in canonical_lines if line.startswith(insert_after_prefix)]
+    if len(anchor) != 1:
+        return content
+    for index, line in enumerate(current_lines):
+        if line == anchor[0]:
+            current_lines.insert(index + 1, replacement[0])
+            return "".join(current_lines)
+    return content
 
 
 def create_agent_guidance(target_dir: Path):

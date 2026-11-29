@@ -134,6 +134,12 @@ fi
 LIVING_DIRECTIVE="${LIVING_DIRECTIVE//.mycelium\/last-session.md/${STATE_DIR}\/last-session.md}"
 if [[ -n "$LIVING_DIRECTIVE" ]]; then
   LIVING_DIRECTIVE="${LIVING_DIRECTIVE}\n\nCONCURRENT WRITER SAFETY: Mutate LOG_REGISTRY.md only with python3 $(mycelium_shell_word "${HERE}/../scripts/upsert_registry_row.py"). Mutate FINDINGS_REGISTRY.md and TODO_REGISTRY.md only with python3 $(mycelium_shell_word "${HERE}/../scripts/upsert_table_row.py"). Do not use an unlocked read/edit/write sequence for a shared table."
+  # The workflow-tool choice otherwise lives only in the analyze skill and in
+  # MYCELIUM.md, which a session can skip; this directive reaches every
+  # session at the moment its results are about to be kept.
+  if [[ ! -e "$LIVING_DIR/workflow.json" ]]; then
+    LIVING_DIRECTIVE="${LIVING_DIRECTIVE}\n\nWORKFLOW TOOL: This repository has not chosen how to track analysis steps (no .living/workflow.json). Before saving any of these results as kept outputs, run python3 $(mycelium_shell_word "${HERE}/../scripts/setup_workflow.py") --target-dir $(mycelium_shell_word "$REPO_ROOT") status and ask the user what it says to ask (Snakemake, DVC, or neither). A quick look that keeps nothing needs no choice."
+  fi
 fi
 
 # Assemble and emit single JSON

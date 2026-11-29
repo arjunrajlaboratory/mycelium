@@ -68,6 +68,13 @@ These recipes are for development checks. The release lifecycle audit
 - Useful flags: `--output-format stream-json --verbose < /dev/null`.
   Allow-list Bash narrowly; `Bash(bash run.sh)` does not cover
   `bash analysis/x/run.sh`.
+- **Skill dispatch is not guaranteed.** With the same prompt, the agent loads
+  a skill in most runs but not all: "run the analysis in analysis/x" skipped
+  `analyze` in one of four runs. A rule every analysis session must follow
+  cannot live only in a skill; put it in the post-action directive (which
+  reaches every session after analysis code runs) or `MYCELIUM.md`. To test
+  that path, remove the skill from a copy of the candidate
+  (`rm -r <copy>/skills/analyze`) and run against that copy.
 - Do not add `--disable-slash-commands` to a run that should exercise
   Mycelium: it disables all skills, plugin skills included, not only typed
   slash commands (`claude --help`: "Disable all skills and commands"). It

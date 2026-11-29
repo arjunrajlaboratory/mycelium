@@ -1190,6 +1190,42 @@ def test_codex_post_tool_use_uses_nested_context(tmp_path):
     assert (repo / ".mycelium" / "mycelium-reminded.tmp").is_file()
 
 
+def _post_action_context(repo: Path) -> str:
+    result = _run_hook(
+        "mycelium-post-action.sh",
+        repo,
+        {
+            "cwd": str(repo),
+            "tool_name": "Bash",
+            "tool_input": {"command": "python analysis.py"},
+            "turn_id": "turn-wf",
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
+
+
+def test_post_action_asks_for_workflow_tool_when_undecided(tmp_path):
+    # A session that never loads the analyze skill must still meet the
+    # workflow-tool choice before it keeps results.
+    repo = _repo(tmp_path)
+    assert not (repo / ".living" / "workflow.json").exists()
+    context = _post_action_context(repo)
+    assert "WORKFLOW TOOL:" in context
+    assert "setup_workflow.py" in context
+    assert "status" in context
+
+
+def test_post_action_omits_workflow_tool_line_once_chosen(tmp_path):
+    repo = _repo(tmp_path)
+    (repo / ".living" / "workflow.json").write_text(
+        '{"workflow": {"tool": "none"}}\n', encoding="utf-8"
+    )
+    context = _post_action_context(repo)
+    assert "MYCELIUM POST-ACTION PROTOCOL" in context
+    assert "WORKFLOW TOOL:" not in context
+
+
 def test_post_action_session_log_directive_is_append_only(tmp_path):
     repo = _repo(tmp_path)
     start = _run_hook(
