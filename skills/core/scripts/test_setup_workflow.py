@@ -151,6 +151,20 @@ def test_undecided_status_names_a_tool_already_in_use(repo, capsys, marker, tool
     assert f"already has {tool} files" in capsys.readouterr().out
 
 
+def test_undecided_status_with_both_tools_reports_the_ambiguity_once(repo, capsys):
+    # Proposing both tools would be contradictory; the user has to pick.
+    for marker in ("Snakefile", "analysis/demo/dvc.yaml"):
+        path = repo / marker
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("")
+    assert run(repo, "status") == sw.EXIT_UNDECIDED
+    out = capsys.readouterr().out
+    assert "propose" not in out
+    assert "already has" not in out
+    assert out.count("both snakemake and dvc files") == 1
+    assert "ask the user which one to use" in out
+
+
 def test_undecided_status_names_no_tool_in_a_plain_repository(repo, capsys):
     run(repo, "status")
     assert "already has" not in capsys.readouterr().out

@@ -60,6 +60,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Declared-workflow follow-ups.** When a repository has files for both
+  Snakemake and DVC, `setup_workflow.py status` now says so once and tells
+  the agent to ask which to use, instead of proposing both. The `analyze`
+  skill and the workflow guide now have the agent ask the user before the
+  repository's first run through the chosen tool, saying what it will
+  install and create. The guide's example commands use `python3`, as the
+  rest of the documentation does. The maintainer runbook no longer lists
+  `--disable-slash-commands` among the flags for live tests: it disables
+  plugin skills too.
+
 - **A Bash or edit call that Claude Code refuses no longer marks the rest of
   the turn as overlapping (#178).** Claude Code runs `PreToolUse` before its
   permission check. A call it then refuses gets no Post and no other hook

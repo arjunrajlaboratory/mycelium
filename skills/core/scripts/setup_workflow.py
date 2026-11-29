@@ -114,8 +114,12 @@ def main(argv: list[str] | None = None) -> int:
                   "(Mycelium records what it can infer). Record the answer with "
                   "`setup_workflow.py choose snakemake`, `choose dvc`, or `choose none`, "
                   "then commit .living/workflow.json.")
-            for tool in tools_in_use(args.target_dir):
-                print(f"This repository already has {tool} files; propose {tool}.")
+            in_use = tools_in_use(args.target_dir)
+            if len(in_use) == 1:
+                print(f"This repository already has {in_use[0]} files; propose {in_use[0]}.")
+            elif in_use:
+                print(f"This repository has both {' and '.join(in_use)} files; say so and "
+                      "ask the user which one to use, without recommending either.")
             return EXIT_UNDECIDED
         print(f"workflow: {current}")
         return 0
