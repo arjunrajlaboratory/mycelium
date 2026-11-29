@@ -20,7 +20,7 @@ and evaluates deterministically to one of five effective states:
 | --- | --- | --- |
 | `standing` | Reviewed, hash-synced to prose/scripts/tables/assets, zero open epistemic blockers, all upstream premises standing. | Yes |
 | `contingent` | Otherwise cleared, conditioned on one or more **human-accepted** assumptions (own or inherited from an upstream claim). | Yes — **must carry caveats verbatim** |
-| `conjecture` | Explicitly exploratory / unasserted (asserted downstream dependents stay `open` until promoted). | Yes (labeled exploratory), unless it has missing or unsafe evidence, a flagged `data_asset`, an open epistemic finding, or a retracted upstream claim |
+| `conjecture` | Explicitly exploratory / unasserted (asserted downstream dependents stay `open` until promoted). | Yes (labeled exploratory), unless it, or any claim upstream of it at any depth, has missing, unsafe, or unreadable evidence, a flagged `data_asset`, an open epistemic finding, or is retracted |
 | `open` | Unreviewed, hash-drifted, missing files/assets, open epistemic finding, unaccepted or edited assumption, flagged `data_asset`, or `open`/`retracted`/`conjecture` upstream premise. | **Blocked** |
 | `retracted` | Withdrawn conclusion (automatically dirties downstream dependents). | **Blocked** |
 
@@ -34,9 +34,11 @@ and evaluates deterministically to one of five effective states:
   `missing:unsafe_path:` reason on the claims that use it, and other claims are
   unaffected. Track data kept behind a symlinked directory by `column` and
   `description` (or a checksum file inside the repository) instead of by `path`.
+  Likewise, a file that cannot be read or a report with an unclosed code fence
+  becomes a `missing:unreadable:` reason on the claims that use it.
 - **Dry runs:** Every mutating command (`plan-review`, `ingest-review`,
   `accept-assumption`, `resolve`, `flag-asset`, `unflag-asset`) saves nothing
-  without `--write` and says so.
+  without `--write` and says so (on stderr under `--json`).
 - **Human-only `contingent` sign-off bound to exact wording:** Run
   `accept-assumption` and `unflag-asset` only after the user has explicitly
   accepted that exact caveat, or released that flag, in the conversation, and
@@ -53,9 +55,18 @@ and evaluates deterministically to one of five effective states:
   ignores metadata inside fenced code blocks, preserves explicit `--bind`
   bindings on re-ingestion, reopens revised findings and hygiene TODOs whose
   content changed under a reused ID, and refuses to clear claims or record
-  `--full` passes from stale reviews or without a review-time evidence snapshot
-  (`plan-review --write` + `--snapshot <sha256>`, or
-  `**Claim ledger snapshot:** <sha256>` in the report header).
+  `--full` passes from stale reviews or without a review-time evidence snapshot.
+- **Review-time snapshot in the report:** Run `plan-review --write` before the
+  review and put its snapshot in the review report header as
+  `**Claim ledger snapshot:** <sha256>`. Only that header can clear claims;
+  `--snapshot` on `ingest-review` is a cross-check that must match it. If
+  ingestion says the evidence changed since the snapshot, re-run the review.
+  Never take a new snapshot or edit the header to make an old review fit.
+- **Untagged Major findings block clearing:** `/mycelium:review` does not tag
+  findings with claim IDs, so bind every Major finding with
+  `--bind F<n>=<claim>:epistemic`, or `--bind F<n>=:hygiene` when it affects no
+  conclusion. Until then the finding is stored in `unmapped_findings`, `check`
+  exits non-zero, and no claim can be cleared or crystallized.
 - **Epistemic blockers vs. hygiene TODOs:** Only `epistemic` findings block a
   claim or crystallization. Hygiene items (missing manifests, path polish) route
   to `hygiene_todos` without stalling scientific clearance.
@@ -121,8 +132,9 @@ CLAIM_LEDGER="$MYCELIUM_PLUGIN_ROOT/skills/core/scripts/claim_ledger.py"
 python3 "$CLAIM_LEDGER" init --analysis my-analysis
 python3 "$CLAIM_LEDGER" check
 python3 "$CLAIM_LEDGER" plan-review --analysis-dir analysis/my-analysis --write
+# run the review; its report header carries **Claim ledger snapshot:** sha256:...
 python3 "$CLAIM_LEDGER" ingest-review .living/outputs/reviews/YYYY-MM-DD-review.md \
-  --snapshot sha256:... --bind F1=C8:epistemic --bind F15=:hygiene --clear C1 --write
+  --bind F1=C8:epistemic --bind F15=:hygiene --clear C1 --write
 python3 "$CLAIM_LEDGER" accept-assumption C8 a1 --by "PI Name" --write
 python3 "$CLAIM_LEDGER" resolve C8 F1 --status accepted_contingent --assumption a1 \
   --review .living/outputs/reviews/YYYY-MM-DD-review.md --write

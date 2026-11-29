@@ -64,19 +64,28 @@ EXPECTED_REVIEW_CATEGORIES = CORE_REVIEW_CATEGORIES | OPTIONAL_REVIEW_CATEGORIES
 _STRICT_AGENT_TOKENS = frozenset({
     "agent", "assistant", "llm", "bot", "automated",
     "codex", "gpt", "chatgpt", "copilot", "antigravity", "mycelium",
+    "anthropic", "openai", "xai", "grok", "deepseek", "qwen", "cursor", "windsurf",
+    "aider", "cline", "perplexity",
 })
 # Short tokens that are also real given names ("Ai Tanaka", "Auto Kim"): reject only
 # when every token in the signer is automated.
 _AMBIGUOUS_AGENT_TOKENS = frozenset({"ai", "auto"})
-# Model/family tokens that may also occur as ordinary human first names (e.g. "Claude Bernard"):
-# reject when standalone or paired only with model/tool/version tokens.
+# Model/family/product tokens that may also occur as ordinary human names (e.g. "Claude Bernard",
+# "Devin Smith"): reject when standalone or paired only with model/tool/version tokens.
 _MODEL_NAME_TOKENS = frozenset({
-    "claude", "opus", "sonnet", "haiku", "fable", "gemini",
+    "claude", "opus", "sonnet", "haiku", "fable", "gemini", "gemma",
+    "devin", "jules", "llama", "mistral",
 })
 _MODEL_QUALIFIER_TOKENS = frozenset({
     "code", "cli", "pro", "flash", "lite", "mini", "ultra",
     "turbo", "preview", "exp", "latest", "model", "v1", "v2", "v3", "v4", "v5",
 })
+# Version-like tokens: "3", "4o", "v2", and OpenAI-style "o3" / "o4".
+_VERSION_TOKEN_RE = re.compile(r"v?\d+[a-z0-9]*|o\d+[a-z0-9]*")
+_SIGNER_SPLIT_RE = re.compile(r"[\s\-_/.:@()\[\]{},;'\"]+")
+# Text before a parenthetical or "for"/"on behalf of" names who actually signed:
+# "Claude (for the PI)" and "Claude for Dr. Rivera" are signed by Claude.
+_SIGNER_HEAD_RE = re.compile(r"[(\[{]|\bfor\b|\bon behalf\b")
 
 _ANCHOR_RE = re.compile(r"<!--\s*claim\s*:\s*([A-Za-z0-9_.-]+)\s*-->")
 _ATX_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
@@ -179,18 +188,22 @@ def validate_human_signer(signer: str) -> str:
     if not clean:
         raise ClaimLedgerError("Human sign-off requires a non-empty --by signer name")
     lower = clean.lower()
-    tokens = [t for t in re.split(r"[\s\-_/.:@]+", lower) if t]
+    tokens = [t for t in _SIGNER_SPLIT_RE.split(lower) if t]
+    head_tokens = [t for t in _SIGNER_SPLIT_RE.split(_SIGNER_HEAD_RE.split(lower, maxsplit=1)[0]) if t]
+
+    def _automated(t: str) -> bool:
+        return (
+            t in _STRICT_AGENT_TOKENS
+            or t in _AMBIGUOUS_AGENT_TOKENS
+            or t in _MODEL_NAME_TOKENS
+            or t in _MODEL_QUALIFIER_TOKENS
+            or bool(_VERSION_TOKEN_RE.fullmatch(t))
+        )
+
     is_strict_agent = any(t in _STRICT_AGENT_TOKENS for t in tokens)
-    has_model_token = any(t in _MODEL_NAME_TOKENS for t in tokens)
-    all_automated_tokens = bool(tokens) and all(
-        t in _STRICT_AGENT_TOKENS
-        or t in _AMBIGUOUS_AGENT_TOKENS
-        or t in _MODEL_NAME_TOKENS
-        or t in _MODEL_QUALIFIER_TOKENS
-        or bool(re.fullmatch(r"v?\d+[a-z0-9]*", t))
-        for t in tokens
-    )
-    if is_strict_agent or all_automated_tokens:
+    all_automated_tokens = bool(tokens) and all(_automated(t) for t in tokens)
+    automated_head = bool(head_tokens) and all(_automated(t) for t in head_tokens)
+    if is_strict_agent or all_automated_tokens or automated_head:
         raise ClaimLedgerError(
             f"Refusing contingent sign-off by automated/agent identity {signer!r}; "
             "a human reviewer must explicitly accept contingent assumptions."
@@ -255,6 +268,17 @@ def _resolve_or_unsafe(raw_path: str, repo_root: Path, missing: list[str]) -> Pa
         return _resolve_contained_path(raw_path, repo_root)
     except UnsafePathError as exc:
         missing.append(f"unsafe_path:{raw_path} ({exc})")
+        return None
+
+
+def _hash_or_unreadable(
+    path: Path, rel: str, file_cache: dict[Path, str] | None, missing: list[str]
+) -> str | None:
+    """Hash `path`; if it cannot be read, record `unreadable:` in `missing` and return None."""
+    try:
+        return _sha256_file(path, file_cache)
+    except ClaimLedgerError as exc:
+        missing.append(f"unreadable:{rel} ({exc})")
         return None
 
 
@@ -633,6 +657,9 @@ class ClaimLedger:
     hygiene_todos: list[dict[str, Any]] = field(default_factory=list)
     ingested_reviews: dict[str, dict[str, Any]] = field(default_factory=dict)
     review_snapshots: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Major review findings not yet bound to a claim or triaged as hygiene. While any
+    # remain, no claim can be cleared or crystallized.
+    unmapped_findings: list[dict[str, Any]] = field(default_factory=list)
     last_full_review_at: str | None = None
     last_full_review_report: str | None = None
     last_full_review_hash: str | None = None
@@ -640,7 +667,7 @@ class ClaimLedger:
 
     _KNOWN_KEYS = frozenset({
         "schema_version", "analysis", "claims", "data_assets", "hygiene_todos",
-        "ingested_reviews", "review_snapshots", "last_full_review_at",
+        "ingested_reviews", "review_snapshots", "unmapped_findings", "last_full_review_at",
         "last_full_review_report", "last_full_review_hash",
     })
 
@@ -680,6 +707,13 @@ class ClaimLedger:
         if raw_hygiene is not None:
             if not isinstance(raw_hygiene, list) or not all(isinstance(h, dict) for h in raw_hygiene):
                 raise ClaimLedgerError("hygiene_todos must be a list of mappings")
+        raw_unmapped = d.get("unmapped_findings")
+        if raw_unmapped is not None:
+            if not isinstance(raw_unmapped, list) or not all(
+                isinstance(u, dict) and isinstance(u.get("id"), str) and isinstance(u.get("review_report"), str)
+                for u in raw_unmapped
+            ):
+                raise ClaimLedgerError("unmapped_findings must be a list of mappings with string id and review_report")
         raw_reviews = _require_mapping(d.get("ingested_reviews"), "ingested_reviews")
         validated_reviews = _validate_snapshot_map(raw_reviews, "ingested_reviews")
         raw_snapshots = _require_mapping(d.get("review_snapshots"), "review_snapshots")
@@ -693,6 +727,7 @@ class ClaimLedger:
             hygiene_todos=list(raw_hygiene or []),
             ingested_reviews=validated_reviews,
             review_snapshots=validated_snapshots,
+            unmapped_findings=[dict(u) for u in raw_unmapped or []],
             last_full_review_at=str(d["last_full_review_at"]) if d.get("last_full_review_at") else None,
             last_full_review_report=str(d["last_full_review_report"]) if d.get("last_full_review_report") else None,
             last_full_review_hash=str(d["last_full_review_hash"]) if d.get("last_full_review_hash") else None,
@@ -713,6 +748,8 @@ class ClaimLedger:
             out["ingested_reviews"] = {k: dict(v) for k, v in self.ingested_reviews.items()}
         if self.review_snapshots:
             out["review_snapshots"] = {k: dict(v) for k, v in self.review_snapshots.items()}
+        if self.unmapped_findings:
+            out["unmapped_findings"] = [dict(u) for u in self.unmapped_findings]
         if self.last_full_review_at:
             out["last_full_review_at"] = self.last_full_review_at
         if self.last_full_review_report:
@@ -1349,10 +1386,18 @@ def compute_claim_hash(
     if claim.report and rp is None:
         pass
     elif claim.report:
-        sec_text, anchor_method, resolved_line = _extract_claim_section_located(
-            rp, claim, report_cache=report_cache
-        )
-        if sec_text is None:
+        try:
+            sec_text, anchor_method, resolved_line = _extract_claim_section_located(
+                rp, claim, report_cache=report_cache
+            )
+        except ClaimLedgerError as exc:
+            # One unreadable or malformed report (an unclosed code fence in a draft, a file
+            # the user cannot read) blocks only the claims anchored in it.
+            missing.append(f"unreadable:{claim.report} ({exc})")
+            sec_text, anchor_method, resolved_line = None, "unreadable", None
+        if anchor_method == "unreadable":
+            pass
+        elif sec_text is None:
             if anchor_method and (
                 anchor_method.startswith("ambiguous_") or anchor_method == "unscoped_numbered_section"
             ):
@@ -1372,7 +1417,7 @@ def compute_claim_hash(
         if sp is None:
             script_hashes[s] = None
         elif sp.is_file():
-            script_hashes[s] = _sha256_file(sp, file_cache)
+            script_hashes[s] = _hash_or_unreadable(sp, s, file_cache, missing)
         else:
             script_hashes[s] = None
             missing.append(f"script:{s}")
@@ -1383,7 +1428,7 @@ def compute_claim_hash(
         if tp is None:
             table_hashes[t] = None
         elif tp.is_file():
-            table_hashes[t] = _sha256_file(tp, file_cache)
+            table_hashes[t] = _hash_or_unreadable(tp, t, file_cache, missing)
         else:
             table_hashes[t] = None
             missing.append(f"table:{t}")
@@ -1397,7 +1442,7 @@ def compute_claim_hash(
             if ap is None:
                 pass
             elif ap.is_file():
-                path_hash = _sha256_file(ap, file_cache)
+                path_hash = _hash_or_unreadable(ap, a.path, file_cache, missing)
             else:
                 missing.append(f"data_asset:{aid}:{a.path}")
         asset_snapshot[aid] = {
@@ -1485,6 +1530,7 @@ class EvaluationResult:
     claims: dict[str, ClaimEvaluation]
     coverage_warnings: list[dict[str, Any]] = field(default_factory=list)
     hygiene_todos: list[dict[str, Any]] = field(default_factory=list)
+    unmapped_findings: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         counts: dict[str, int] = defaultdict(int)
@@ -1499,7 +1545,17 @@ class EvaluationResult:
             "claims": {cid: self.claims[cid].to_dict() for cid in self.topo_order},
             "coverage_warnings": self.coverage_warnings,
             "hygiene_todos": self.hygiene_todos,
+            "unmapped_findings": self.unmapped_findings,
         }
+
+
+# Reasons that make a claim itself a known-bad premise for everything downstream.
+_OWN_BAD_PREMISE_PREFIXES = (
+    "missing:",
+    "flagged_data_asset:",
+    "open_blocker:",
+    "stale_contingent_finding:",
+)
 
 
 def evaluate_ledger(
@@ -1532,6 +1588,9 @@ def evaluate_ledger(
     ev_hashes: dict[str, str] = {}
     resolved_lines: dict[str, int] = {}
     all_assumptions_by_claim: dict[str, list[dict[str, Any]]] = {}
+    # Known-bad premises (retracted claims, missing/unreadable evidence, flagged assets,
+    # open epistemic findings) anywhere upstream, carried down the whole DAG.
+    bad_roots: dict[str, list[str]] = {}
     evals: dict[str, ClaimEvaluation] = {}
 
     for cid in order:
@@ -1604,6 +1663,19 @@ def evaluate_ledger(
             up_st = eff_states[up]
             if up_st in ("open", "retracted", "conjecture"):
                 reasons.append(f"upstream_{up_st}:{up}")
+            if up_st != "retracted" and bad_roots.get(up):
+                shown = "; ".join(bad_roots[up][:3]) + ("; ..." if len(bad_roots[up]) > 3 else "")
+                reasons.append(f"upstream_compromised:{up} ({shown})")
+
+        own_roots = [f"{cid} retracted"] if c.declared_state == "retracted" else [
+            f"{cid} {r}" for r in reasons if r.startswith(_OWN_BAD_PREMISE_PREFIXES)
+        ]
+        roots = list(own_roots)
+        for up in c.depends_on_claims:
+            for r in bad_roots.get(up, []):
+                if r not in roots:
+                    roots.append(r)
+        bad_roots[cid] = roots
 
         if c.declared_state == "retracted":
             eff = "retracted"
@@ -1656,12 +1728,16 @@ def evaluate_ledger(
         except UnsafePathError:
             report_hashes[rep_rel] = None
             continue
-        if rp.is_file():
-            report_hashes[rep_rel] = _sha256_file(rp, file_cache)
-        else:
+        if not rp.is_file():
             report_hashes[rep_rel] = None
             continue
-        conclusions = scan_report_conclusions(rp, report_cache=report_cache)
+        try:
+            report_hashes[rep_rel] = _sha256_file(rp, file_cache)
+            conclusions = scan_report_conclusions(rp, report_cache=report_cache)
+        except ClaimLedgerError:
+            # Reported as missing:unreadable: on the claims anchored in this report.
+            report_hashes.setdefault(rep_rel, None)
+            continue
         if not conclusions:
             continue
         # Match coverage strictly by resolved section line locations (not bare numbers).
@@ -1693,19 +1769,26 @@ def evaluate_ledger(
         claims=evals,
         coverage_warnings=coverage_warnings,
         hygiene_todos=list(ledger.hygiene_todos),
+        unmapped_findings=[dict(u) for u in ledger.unmapped_findings],
     )
 
 
 # A conjecture is crystallizable as exploratory, but not when its data or premises are
-# known to be bad: missing or unsafe evidence, a flagged data asset, an open epistemic
-# finding, or a retracted upstream claim.
+# known to be bad: missing, unsafe or unreadable evidence, a flagged data asset, an open
+# epistemic finding, or a retracted or compromised claim anywhere upstream.
 _CONJECTURE_BLOCKING_PREFIXES = (
-    "missing:",
-    "flagged_data_asset:",
-    "open_blocker:",
-    "stale_contingent_finding:",
+    *_OWN_BAD_PREMISE_PREFIXES,
     "upstream_retracted:",
+    "upstream_compromised:",
 )
+
+
+def _unmapped_reasons(unmapped: list[dict[str, Any]]) -> list[str]:
+    return [
+        f"unmapped_major:{u['review_report']}#{u['id']} (bind it with ingest-review "
+        f"--bind {u['id']}=<claim>:epistemic, or --bind {u['id']}=:hygiene if it affects no conclusion)"
+        for u in unmapped
+    ]
 
 
 def gate_crystallize(
@@ -1717,6 +1800,7 @@ def gate_crystallize(
     ev = evaluate_ledger(ledger, repo_root)
     allowed: list[dict[str, Any]] = []
     blocked: list[dict[str, Any]] = []
+    unmapped_reasons = _unmapped_reasons(ev.unmapped_findings)
 
     for cid in claim_ids:
         if cid not in ev.claims:
@@ -1727,11 +1811,13 @@ def gate_crystallize(
             if cev.effective_state == "conjecture"
             else []
         )
-        if cev.effective_state in ("open", "retracted") or conjecture_blockers:
+        bad_state = cev.effective_state in ("open", "retracted") or bool(conjecture_blockers)
+        if bad_state or unmapped_reasons:
+            base = (conjecture_blockers or cev.reasons or [cev.effective_state]) if bad_state else []
             blocked.append({
                 "claim_id": cid,
                 "effective_state": cev.effective_state,
-                "reasons": conjecture_blockers or cev.reasons or [cev.effective_state],
+                "reasons": unmapped_reasons + base,
             })
         else:
             caveats = cev.own_assumptions + cev.inherited_assumptions
@@ -1826,6 +1912,7 @@ def plan_review(
         "full_pass_due": full_pass_due,
         "recommended_command": cmd,
         "priority_reasons": reasons,
+        "unmapped_findings": ev.unmapped_findings,
         "graph_hash": ev.graph_hash,
         "full_snapshot_hash": ev.full_snapshot_hash,
     }
@@ -2163,7 +2250,10 @@ def _artifacts_newer_than(paths: list[str], repo_root: Path, review_mtime_ns: in
         except UnsafePathError:
             continue  # reported as missing:unsafe_path on the claims that use it
         if p.is_file():
-            st = _check_regular_file(p, "artifact")
+            try:
+                st = _check_regular_file(p, "artifact")
+            except ClaimLedgerError:
+                continue  # reported as missing:unreadable: on the claims that use it
             if st.st_mtime_ns > review_mtime_ns:
                 newer.append(rel)
     return newer
@@ -2230,7 +2320,25 @@ def ingest_review(
         raise ClaimLedgerError(
             f"--snapshot {expected_snapshot} conflicts with review report header snapshot {header_snapshot}"
         )
-    snap_id = expected_snapshot or header_snapshot
+    # Only the snapshot written into the review report when the review was produced shows
+    # which evidence the review saw. --snapshot cross-checks that header and never stands
+    # in for it: a snapshot taken after the code changed would otherwise clear claims
+    # against code no reviewer read.
+    snap_id = header_snapshot
+    if snap_id is not None:
+        missing_snapshot_reason = ""
+    elif expected_snapshot:
+        missing_snapshot_reason = (
+            "missing_review_snapshot:the review report has no '**Claim ledger snapshot:** <sha256>' "
+            "header, and --snapshot alone cannot show what the review saw; re-run the review with the "
+            "snapshot from plan-review --write (taken before the review) in its header"
+        )
+    else:
+        missing_snapshot_reason = (
+            "missing_review_snapshot:embed '**Claim ledger snapshot:** <sha256>' from plan-review "
+            "--write, taken before the review ran, in the review report header"
+        )
+    mismatch_hint = " (evidence changed after the review; re-run the review, do not take a new snapshot)"
 
     bind_map = bindings or {}
     parsed_ids = {pf.id for pf in parsed}
@@ -2253,6 +2361,20 @@ def ingest_review(
     existing_hygiene_by_key = {
         (h.get("review_report"), h.get("id")): h for h in ledger.hygiene_todos
     }
+    existing_unmapped = {u["id"]: u for u in ledger.unmapped_findings if u["review_report"] == rev_rel}
+    still_unmapped: list[dict[str, Any]] = []
+
+    def _record_unmapped(pf: ParsedFinding) -> None:
+        unmapped_majors.append({"id": pf.id, "category": pf.category, "title": pf.title})
+        item = existing_unmapped.get(pf.id) or {"id": pf.id, "review_report": rev_rel}
+        item.update({
+            "severity": pf.severity,
+            "category": pf.category,
+            "summary": pf.title,
+            "finding_hash": pf.finding_hash,
+            "status": "open",
+        })
+        still_unmapped.append(item)
 
     for pf in parsed:
         stored_links = stored_by_fid.get(pf.id, [])
@@ -2279,7 +2401,7 @@ def ingest_review(
                 )
             target_claims = [c for c in pf.declared_claims if c in cmap]
             if kind == "epistemic" and not target_claims:
-                unmapped_majors.append({"id": pf.id, "category": pf.category, "title": pf.title})
+                _record_unmapped(pf)
                 continue
             target_specs = [(cid, kind, None) for cid in target_claims]
             reconcile_superseded = True
@@ -2287,8 +2409,10 @@ def ingest_review(
             target_specs = [(cid, f.kind, f.refutes_assumption) for cid, f in stored_links]
             kind = stored_links[0][1].kind
         else:
-            if pf.severity == "major":
-                unmapped_majors.append({"id": pf.id, "category": pf.category, "title": pf.title})
+            prev_h = existing_hygiene_by_key.get((rev_rel, pf.id))
+            triaged_as_hygiene = prev_h is not None and prev_h.get("finding_hash") == pf.finding_hash
+            if pf.severity == "major" and not triaged_as_hygiene:
+                _record_unmapped(pf)
             continue
 
         if reconcile_superseded and stored_links:
@@ -2373,6 +2497,12 @@ def ingest_review(
                     existing.accepted_assumption = None
             attached.append({"finding_id": pf.id, "claim_id": cid, "kind": link_kind, "severity": pf.severity})
 
+    # Replace this review's unmapped entries: triaged or deleted findings drop out.
+    ledger.unmapped_findings = [
+        u for u in ledger.unmapped_findings if u["review_report"] != rev_rel
+    ] + still_unmapped
+    unmapped_block = _unmapped_reasons(ledger.unmapped_findings)
+
     ts = reviewed_at or utc_now_iso()
     clear_set = set(clear_claims or [])
     for cid in clear_set:
@@ -2406,11 +2536,11 @@ def ingest_review(
             if plan_snap is not None:
                 snap_ev = plan_snap.get("evidence_hashes") or {}
                 if cid not in snap_ev or snap_ev[cid] != cev.evidence_hash:
-                    return "stale_review:evidence_changed_since_snapshot"
+                    return "stale_review:evidence_changed_since_snapshot" + mismatch_hint
             elif snap_id not in (ev_cur.full_snapshot_hash, cev.evidence_hash):
-                return "stale_review:snapshot_mismatch"
+                return "stale_review:snapshot_mismatch" + mismatch_hint
         else:
-            return "missing_review_snapshot:pass --snapshot or embed '**Claim ledger snapshot:** <sha256>' in review report"
+            return missing_snapshot_reason
         newer_artifacts = _artifacts_newer_than(
             _transitive_claim_artifacts(claim, ledger), root_abs, rev_mtime_ns
         )
@@ -2432,6 +2562,9 @@ def ingest_review(
             continue
         verified_evidence[cid] = cev.evidence_hash
 
+        if unmapped_block:
+            clear_skipped.append({"claim_id": cid, "reason": ";".join(unmapped_block)})
+            continue
         if cev.open_blockers:
             clear_skipped.append({"claim_id": cid, "reason": f"open_blockers:{','.join(cev.open_blockers)}"})
             continue
@@ -2444,7 +2577,7 @@ def ingest_review(
             continue
         upstream_bad = [
             r for r in cev.reasons
-            if r.startswith(("upstream_open:", "upstream_retracted:", "upstream_conjecture:"))
+            if r.startswith(("upstream_open:", "upstream_retracted:", "upstream_conjecture:", "upstream_compromised:"))
         ]
         if upstream_bad:
             clear_skipped.append({"claim_id": cid, "reason": ";".join(upstream_bad)})
@@ -2497,7 +2630,7 @@ def ingest_review(
                 ledger.last_full_review_hash = ev_final.full_snapshot_hash
                 full_recorded = True
         elif snap_id is None:
-            full_skipped_reason = "missing_review_snapshot:pass --snapshot or embed '**Claim ledger snapshot:** <sha256>' in review report"
+            full_skipped_reason = missing_snapshot_reason
         elif snap_id != ev_final.full_snapshot_hash:
             full_skipped_reason = "stale_review:snapshot_mismatch"
         else:
@@ -2528,6 +2661,7 @@ def ingest_review(
         "attached": attached,
         "hygiene_added": hygiene_added,
         "unmapped_majors": unmapped_majors,
+        "unmapped_findings_open": len(ledger.unmapped_findings),
         "cleared_claims": cleared_now,
         "clear_skipped": clear_skipped,
         "full_review_recorded": full_recorded,
@@ -2553,8 +2687,10 @@ def _resolve_root_and_path(args: argparse.Namespace) -> tuple[Path, Path]:
 
 
 def _print_dry_run_note(args: argparse.Namespace) -> None:
+    """Say that nothing was saved; on stderr under --json so stdout stays valid JSON."""
     if not args.write:
-        print("  (dry-run; nothing was saved; pass --write to persist updates)")
+        note = "  (dry-run; nothing was saved; pass --write to persist updates)"
+        print(note, file=sys.stderr if getattr(args, "json", False) else sys.stdout)
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
@@ -2611,7 +2747,13 @@ def _cmd_check(args: argparse.Namespace) -> int:
             print(f"  [coverage] {cw['report']}: untracked conclusion(s) {cw['untracked_conclusions']}")
         if ev.hygiene_todos:
             print(f"  [hygiene] {len(ev.hygiene_todos)} non-blocking todo item(s)")
-    return 1 if any(c.effective_state == "open" for c in ev.claims.values()) else 0
+        for u in ev.unmapped_findings:
+            print(
+                f"  [unmapped Major] {u['review_report']}#{u['id']}: {u.get('summary', '')} "
+                "(blocks clearing and crystallization until bound or triaged as hygiene)"
+            )
+    has_open = any(c.effective_state == "open" for c in ev.claims.values())
+    return 1 if has_open or ev.unmapped_findings else 0
 
 
 def _cmd_gate_crystallize(args: argparse.Namespace) -> int:
@@ -2662,6 +2804,9 @@ def _cmd_plan_review(args: argparse.Namespace) -> int:
         print(f"  cleared ({len(plan['cleared_claims'])}): {', '.join(plan['cleared_claims']) or '(none)'}")
         if plan["recommended_command"]:
             print(f"  command: {plan['recommended_command']}")
+        for u in plan["unmapped_findings"]:
+            print(f"  [unmapped Major] {u['review_report']}#{u['id']}: {u.get('summary', '')}")
+    _print_dry_run_note(args)
     return 0
 
 
@@ -2687,6 +2832,7 @@ def _cmd_ingest_review(args: argparse.Namespace) -> int:
     _, summary = mutate_ledger(path, root, _op, write=args.write)
     if args.json:
         print(json.dumps(summary, indent=2))
+        _print_dry_run_note(args)
     else:
         print(
             f"ingested {summary['parsed_findings']} findings from {summary['review_report']}: "

@@ -672,6 +672,12 @@ def test_review_validation_fenced_metadata_reopen_and_stale_review_rejection(tmp
     assert summary["parsed_findings"] == 3  # F99 inside fence ignored!
     assert [u["id"] for u in summary["unmapped_majors"]] == ["F2"]
     assert len(summary["hygiene_added"]) == 1 and summary["hygiene_added"][0]["id"] == "F3"
+    # The untagged Major F2 blocks every clear until it is bound or triaged.
+    assert summary["cleared_claims"] == []
+    assert all("unmapped_major" in s["reason"] for s in summary["clear_skipped"])
+    summary = cl.ingest_review(
+        ledger, rev1, repo, bindings=cl.parse_bind_specs(["F2=:hygiene"]), clear_claims=["C1", "C2", "C3"],
+    )
     # F1 stayed epistemic (fenced **Blocking:** no was ignored!), so C2 is blocked and C1 clears
     assert summary["cleared_claims"] == ["C1"]
     assert ledger.get_claim("C2").findings[0].kind == "epistemic"
@@ -875,6 +881,15 @@ def test_cli_end_to_end_subcommands(tmp_path: Path, capsys: pytest.CaptureFixtur
     plan_out = json.loads(capsys.readouterr().out)
     assert plan_out["mode"] == "full_report_pass"
     snap = plan_out["full_snapshot_hash"]
+    # The review runs after plan-review and records that snapshot in its header.
+    review_md.write_text(
+        _valid_review(
+            snapshot=snap,
+            findings_body="### Code quality\n#### Minor\n##### F1. Minor polish\n**Blocking:** no\nNote.\n",
+            tally_overrides={"Code quality": (0, 1)},
+        ),
+        encoding="utf-8",
+    )
 
     assert cl.main(["accept-assumption", "C2", "a1", "--by", "claude", "--repo", str(repo)]) == 1
     capsys.readouterr()
@@ -1130,16 +1145,17 @@ def test_ambiguous_trailing_anchor_misplaced_findings_unclosed_fences_and_mixed_
     with pytest.raises(cl.ClaimLedgerError, match="outside '## Findings'"):
         cl.parse_review_report(rev_misplaced, tmp_path)
 
-    # 3. Unclosed code fence in linked report raises ClaimLedgerError
+    # 3. Unclosed code fence in a linked report blocks the claims anchored in it
     _write(
         tmp_path / "analysis" / "unclosed.md",
         "## Conclusions\n\n### 1. First\n```python\nx = 1\n\n### 2. Swallowed\n",
     )
-    with pytest.raises(cl.ClaimLedgerError, match="Unclosed code fence"):
-        cl.evaluate_ledger(
-            cl.ClaimLedger(claims=[cl.Claim(id="C1", title="First", report="analysis/unclosed.md", section="1")]),
-            tmp_path,
-        )
+    ev_unclosed = cl.evaluate_ledger(
+        cl.ClaimLedger(claims=[cl.Claim(id="C1", title="First", report="analysis/unclosed.md", section="1")]),
+        tmp_path,
+    )
+    assert ev_unclosed.claims["C1"].effective_state == "open"
+    assert any("Unclosed code fence" in r for r in ev_unclosed.claims["C1"].reasons)
 
     # 4. Mixed numbered headings (Preliminary conclusions) + numbered list (Final conclusions) both checked
     _write(
@@ -1425,3 +1441,219 @@ def test_unflag_asset_restores_dependent_claims(tmp_path: Path) -> None:
     assert asset.status == "ok" and asset.caveat == ""
     assert asset.extras["unflag_history"][-1]["previous_caveat"] == "batch drift"
     assert cl.evaluate_ledger(ledger, repo).claims["C3"].effective_state == "contingent"
+
+
+# ---------------------------------------------------------------------------
+# Second review round: snapshot provenance, unmapped Majors, transitive
+# conjecture premises, per-claim read errors, dry-run notes, signer names
+# ---------------------------------------------------------------------------
+
+
+def _one_claim_repo(tmp_path: Path, *, scripts: list[str] | None = None) -> Path:
+    _write(tmp_path / "rep.md", "## Conclusions\n\n<!-- claim:C1 -->\n### 1. Effect\nEffect is real.\n")
+    for s in scripts or []:
+        _write(tmp_path / s, "print('v1')\n")
+    (tmp_path / ".living").mkdir()
+    cl.save_ledger(
+        cl.ClaimLedger(claims=[cl.Claim(id="C1", title="Effect", report="rep.md", scripts=list(scripts or []))]),
+        tmp_path / ".living" / "claims.json",
+        tmp_path,
+    )
+    return tmp_path
+
+
+def _cli_snapshot(repo: Path, capsys: pytest.CaptureFixture[str]) -> str:
+    assert cl.main(["plan-review", "--repo", str(repo), "--write", "--json"]) == 0
+    return json.loads(capsys.readouterr().out)["full_snapshot_hash"]
+
+
+def test_snapshot_taken_after_code_change_cannot_vouch_for_review(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A fresh --snapshot must not stand in for the snapshot the review actually saw."""
+    repo = _one_claim_repo(tmp_path, scripts=["s.py"])
+    _cli_snapshot(repo, capsys)
+    rev = _write(repo / ".living" / "outputs" / "reviews" / "R.md", _valid_review(include_7th=False))
+    _write(repo / "s.py", "print('v2 -- a different analysis')\n")  # code changes after the review
+    snap2 = _cli_snapshot(repo, capsys)
+    rev.write_text(rev.read_text(encoding="utf-8") + "\n## Notes\n- tagged\n", encoding="utf-8")
+    os.utime(rev)  # the review file is now newer than every artifact
+
+    assert cl.main([
+        "ingest-review", str(rev), "--repo", str(repo), "--snapshot", snap2, "--clear", "C1", "--write", "--json",
+    ]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["cleared_claims"] == []
+    assert "missing_review_snapshot" in out["clear_skipped"][0]["reason"]
+    ledger = cl.load_ledger(repo / ".living" / "claims.json", repo)
+    assert cl.evaluate_ledger(ledger, repo).claims["C1"].effective_state == "open"
+
+
+def test_header_snapshot_conflicting_with_cli_snapshot_is_refused(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _one_claim_repo(tmp_path, scripts=["s.py"])
+    snap1 = _cli_snapshot(repo, capsys)
+    rev = _write(repo / ".living" / "outputs" / "reviews" / "R.md", _valid_review(snapshot=snap1))
+    _write(repo / "s.py", "print('v2')\n")
+    snap2 = _cli_snapshot(repo, capsys)
+    ledger = cl.load_ledger(repo / ".living" / "claims.json", repo)
+    with pytest.raises(cl.ClaimLedgerError, match="conflicts"):
+        cl.ingest_review(ledger, rev, repo, clear_claims=["C1"], expected_snapshot=snap2)
+    res = cl.ingest_review(ledger, rev, repo, clear_claims=["C1"])
+    assert res["cleared_claims"] == []
+    assert "stale_review" in res["clear_skipped"][0]["reason"]
+
+
+def _review_with_untagged_major(snapshot: str) -> str:
+    return _valid_review(
+        include_7th=False,
+        snapshot=snapshot,
+        findings_body=(
+            "### Statistics & causal inference\n#### Major\n"
+            "##### F1. Section 1 effect is a pseudoreplication artifact\n"
+            "`rep.md:4`\n**Why it matters here**: invalidates conclusion 1.\n**Fix**: aggregate per donor.\n"
+        ),
+        tally_overrides={"Statistics & causal inference": (1, 0)},
+    )
+
+
+def test_unmapped_major_blocks_clear_and_is_stored(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    repo = _one_claim_repo(tmp_path)
+    snap = _cli_snapshot(repo, capsys)
+    rev = _write(repo / ".living" / "outputs" / "reviews" / "R.md", _review_with_untagged_major(snap))
+    path = repo / ".living" / "claims.json"
+
+    assert cl.main(["ingest-review", str(rev), "--repo", str(repo), "--clear", "C1", "--write", "--json"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["cleared_claims"] == []
+    assert "unmapped_major" in out["clear_skipped"][0]["reason"]
+    ledger = cl.load_ledger(path, repo)
+    assert [(u["id"], u["review_report"]) for u in ledger.unmapped_findings] == [("F1", ".living/outputs/reviews/R.md")]
+    assert "F1" in path.read_text(encoding="utf-8")
+
+    # The stored finding keeps blocking: check fails and the gate refuses.
+    assert cl.main(["check", "--repo", str(repo)]) == 1
+    assert "unmapped" in capsys.readouterr().out
+    gate = cl.gate_crystallize(ledger, repo, ["C1"])
+    assert gate["eligible"] is False
+    assert any("unmapped_major" in r for r in gate["blocked"][0]["reasons"])
+
+    # Re-ingesting without triage stores it once, not twice.
+    cl.ingest_review(ledger, rev, repo, clear_claims=["C1"])
+    assert len(ledger.unmapped_findings) == 1
+
+    # Binding it to the claim removes it from the unmapped list and makes it a blocker.
+    res = cl.ingest_review(ledger, rev, repo, bindings=cl.parse_bind_specs(["F1=C1:epistemic"]), clear_claims=["C1"])
+    assert ledger.unmapped_findings == []
+    assert res["cleared_claims"] == []
+    assert "open_blockers:F1" in res["clear_skipped"][0]["reason"]
+
+
+def test_unmapped_major_triaged_as_hygiene_stays_triaged(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    repo = _one_claim_repo(tmp_path)
+    snap = _cli_snapshot(repo, capsys)
+    rev = _write(repo / ".living" / "outputs" / "reviews" / "R.md", _review_with_untagged_major(snap))
+    ledger = cl.load_ledger(repo / ".living" / "claims.json", repo)
+    cl.ingest_review(ledger, rev, repo)
+    assert len(ledger.unmapped_findings) == 1
+    res = cl.ingest_review(ledger, rev, repo, bindings=cl.parse_bind_specs(["F1=:hygiene"]), clear_claims=["C1"])
+    assert ledger.unmapped_findings == []
+    assert res["cleared_claims"] == ["C1"]
+    again = cl.ingest_review(ledger, rev, repo)
+    assert again["unmapped_majors"] == [] and ledger.unmapped_findings == []
+
+
+def test_conjecture_gate_sees_bad_premises_more_than_one_hop_up(tmp_path: Path) -> None:
+    ledger = cl.ClaimLedger(
+        data_assets={"d": cl.DataAsset(id="d", column="x", status="flagged", caveat="bad batch")},
+        claims=[
+            cl.Claim(id="C1", title="withdrawn", declared_state="retracted"),
+            cl.Claim(id="C2", title="mid", depends_on_claims=["C1"]),
+            cl.Claim(id="C3", title="idea", declared_state="conjecture", depends_on_claims=["C2"]),
+            cl.Claim(id="C4", title="flagged", data_assets=["d"]),
+            cl.Claim(id="C5", title="mid2", depends_on_claims=["C4"]),
+            cl.Claim(id="C6", title="idea2", declared_state="conjecture", depends_on_claims=["C5"]),
+            cl.Claim(id="C7", title="clean idea", declared_state="conjecture"),
+        ],
+    )
+    gate = cl.gate_crystallize(ledger, tmp_path, ["C3", "C6", "C7"])
+    blocked = {b["claim_id"]: b["reasons"] for b in gate["blocked"]}
+    assert set(blocked) == {"C3", "C6"}
+    assert any("C1" in r for r in blocked["C3"])
+    assert any("flagged_data_asset:d" in r for r in blocked["C6"])
+    assert [a["claim_id"] for a in gate["allowed"]] == ["C7"]
+
+
+def test_unclosed_fence_in_one_report_only_affects_its_claims(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _write(tmp_path / "a" / "A.md", "## Conclusions\n\n<!-- claim:C1 -->\n### 1. Good\nok\n")
+    _write(tmp_path / "b" / "B.md", "## Conclusions\n\n<!-- claim:C2 -->\n### 1. Draft\n```python\nx=1\n")
+    ledger = cl.ClaimLedger(claims=[
+        cl.Claim(id="C1", title="good", report="a/A.md"),
+        cl.Claim(id="C2", title="draft", report="b/B.md"),
+    ])
+    snap = cl.evaluate_ledger(ledger, tmp_path).full_snapshot_hash
+    rev = _write(tmp_path / ".living" / "outputs" / "reviews" / "R.md", _valid_review(snapshot=snap))
+    cl.ingest_review(ledger, rev, tmp_path, clear_claims=["C1"])
+    cl.save_ledger(ledger, tmp_path / ".living" / "claims.json", tmp_path)
+
+    ev = cl.evaluate_ledger(ledger, tmp_path)
+    assert ev.claims["C1"].effective_state == "standing"
+    assert any(r.startswith("missing:unreadable:b/B.md") for r in ev.claims["C2"].reasons)
+    assert cl.main(["gate-crystallize", "C1", "--repo", str(tmp_path)]) == 0
+    capsys.readouterr()
+    assert cl.main(["plan-review", "--repo", str(tmp_path), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["dirty_claims"] == ["C2"]
+
+
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root can read mode-000 files")
+def test_unreadable_table_only_affects_its_claim(tmp_path: Path) -> None:
+    _write(tmp_path / "rep.md", "## Conclusions\n\n<!-- claim:C1 -->\n### 1. A\nok\n\n<!-- claim:C2 -->\n### 2. B\nok\n")
+    t = _write(tmp_path / "t.csv", "x\n1\n")
+    ledger = cl.ClaimLedger(claims=[
+        cl.Claim(id="C1", title="a", report="rep.md"),
+        cl.Claim(id="C2", title="b", report="rep.md", tables=["t.csv"]),
+    ])
+    snap = cl.evaluate_ledger(ledger, tmp_path).full_snapshot_hash
+    rev = _write(tmp_path / ".living" / "outputs" / "reviews" / "R.md", _valid_review(snapshot=snap))
+    cl.ingest_review(ledger, rev, tmp_path, clear_claims=["C1"])
+    os.chmod(t, 0)
+    try:
+        ev = cl.evaluate_ledger(ledger, tmp_path)
+        assert ev.claims["C1"].effective_state == "standing"
+        assert any(r.startswith("missing:unreadable:t.csv") for r in ev.claims["C2"].reasons)
+        assert cl.gate_crystallize(ledger, tmp_path, ["C1"])["eligible"] is True
+    finally:
+        os.chmod(t, 0o644)
+
+
+def test_plan_review_and_json_ingest_say_dry_run(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    repo = _one_claim_repo(tmp_path)
+    assert cl.main(["plan-review", "--repo", str(repo)]) == 0
+    assert "dry-run" in capsys.readouterr().out
+    assert cl.main(["plan-review", "--repo", str(repo), "--json"]) == 0
+    captured = capsys.readouterr()
+    json.loads(captured.out)  # stdout stays valid JSON
+    assert "dry-run" in captured.err
+    snap = cl.evaluate_ledger(cl.load_ledger(repo / ".living" / "claims.json", repo), repo).full_snapshot_hash
+    rev = _write(repo / ".living" / "outputs" / "reviews" / "R.md", _valid_review(snapshot=snap))
+    assert cl.main(["ingest-review", str(rev), "--repo", str(repo), "--json"]) == 0
+    captured = capsys.readouterr()
+    json.loads(captured.out)
+    assert "dry-run" in captured.err
+
+
+@pytest.mark.parametrize("name", [
+    "Anthropic Claude", "Claude (for the PI)", "Claude for Dr. Rivera", "o3", "OpenAI o3", "o4-mini",
+    "Grok", "Cursor", "Devin", "DeepSeek", "Qwen", "Jules", "Llama 3", "Mistral", "Gemini [agent]",
+])
+def test_human_signer_rejects_more_automated_names(name: str) -> None:
+    with pytest.raises(cl.ClaimLedgerError):
+        cl.validate_human_signer(name)
+
+
+@pytest.mark.parametrize("name", ["Devin Smith", "Jules Martin", "Claude Bernard (PI)", "Dr. Rivera (for the PI)"])
+def test_human_signer_accepts_names_sharing_model_tokens(name: str) -> None:
+    assert cl.validate_human_signer(name) == name
