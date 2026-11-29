@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Setup offers a declared workflow tool.** A repository can choose
+  Snakemake, DVC, or neither for its analysis steps; the answer is recorded
+  once in `.living/workflow.json` by `setup_workflow.py`. With a tool chosen,
+  the `analyze` skill has every kept result come from a declared step run
+  through the tool, as `skills/core/references/workflow-guide.md` describes.
+  Mycelium's lineage record does not yet read either tool's own record, and
+  the automatic reminder to record an analysis does not yet fire for
+  `dvc repro` (it does for `snakemake`); the guide tells the agent to
+  complete the protocol unprompted. The
+  file-change observer now skips `.dvc/`, as it already skipped
+  `.snakemake/`. Existing repositories are asked the first time an analysis
+  runs; nothing changes for one that answers "neither".
+
 - **Claim Ledger (`.living/claims.json`), strongly recommended during `init`,
   `analyze`, `report`, and `crystallize-findings` (opt-in for existing repos),
   for tracking reviewed scientific conclusions, DAG staleness, human-accepted
@@ -54,6 +67,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exact record leaves the call open, to close at turn end as before. This
   includes an interrupted call, a call that ran and failed, an unreadable
   line, and a subagent's call. Codex and Antigravity are unchanged.
+- **A script written through a heredoc is no longer taken for a background
+  job.** The observer's background check read heredoc bodies as shell text.
+  A foreground `cat > script.py <<'EOF'` whose body held `&` (pandas'
+  `(a == 1) & (b == 2)`) or a word such as `nohup` was recorded as a detached
+  job. No host event ends a detached job, so every later observation in the
+  session was `overlap` until the 24-hour age bound. The check now skips a
+  heredoc body when its opener line has one of two exact shapes: a plain
+  top-level `cat`, `tee`, `python`, `Rscript` or `R` command, or a
+  `git commit` / `gh pr` message given as `"$(cat <<'EOF'`. The command may
+  redirect (`2>&1`, `> out.txt`) and pipe into text filters such as `tail`,
+  `head`, `grep` or `tee` (`python3 - <<'EOF' 2>&1 | tail -20`). Every other
+  heredoc is still read as shell text: one read by a shell or `ssh`, piped
+  onward, inside a subshell or compound command, stored as a shell script,
+  or left open. The lineage detector uses the same heredoc reader.
+- **The background check reads shell text with a tokenizer.** It replaces
+  two regular expressions that removed quoted strings and then comments.
+  Jobs it now sees: one after a comment holding an apostrophe, one on a
+  line with `$#` or `a#b`, one inside `"$(...)"`, and one in a string given
+  to `eval`, `sh -c`, `ssh` or `trap`. A launcher word (`nohup`, `setsid`,
+  `sbatch`, ...) counts wherever it stands unquoted, so `ROOT=$(pwd) nohup
+  job` and `/usr/bin/nohup job` are seen. A bitwise `&` inside `$((...))` no
+  longer counts as a launch.
+- **A background job the host reports finished no longer leaves its open
+  marker behind.** At Stop, the observer ended the job's interval but kept
+  its marker file under `.mycelium/io/open/`. Once journal compaction dropped
+  the ended interval, the marker counted as a running call again, and later
+  observations were `overlap` until the marker aged out after 24 hours. The
+  marker is now removed when the job ends.
+- **An analysis script named through a shell variable in the same command is
+  recorded as an analysis run.** `S=scripts/run.py; python "$S"` and
+  `D=scripts; python "$D/run.py"` (also `Rscript`, `R -f`, and `R --file=`)
+  were recorded as a generic data command with no script or script hash. The
+  detector now follows a variable only when the last assignment before the
+  run is a plain literal statement at the top level and the result is an
+  existing script file. Anything it cannot follow exactly leaves the command
+  as before: a dynamic value (`S=$(...)`, `S=$OTHER`), a prefix assignment,
+  a compound command or function anywhere in the command, `eval`, `source`,
+  `read` or `printf` between the assignment and the run, an assignment
+  reached through `||` or a pipe, and names the shell sets itself. One
+  visible change: a user's own script reached through a literal variable
+  (`P=/some/dir; python3 $P/tool.py`) is now recorded as a run of that
+  script, where it was an unreadable-script warning before.
+- **An assignment after `&&`, `||` or `|` at a line end is no longer read as
+  unconditional.** `PY=/a/python; false &&` followed by `PY=/b/python` on
+  the next line made the detector record `/b/python` as the interpreter.
 
 ## [0.10.1] - 2026-11-25
 

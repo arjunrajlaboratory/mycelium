@@ -1028,6 +1028,30 @@ def test_a_jobs_end_outlives_journal_compaction(project: Path) -> None:
     assert isinstance(gap["journal"]["post_seq"], int)
 
 
+def test_a_finished_job_leaves_no_open_marker(project: Path) -> None:
+    # Live run: four finished jobs kept their markers, so once compaction
+    # dropped their intervals every later call overlapped them again.
+    state = project / ".mycelium"
+    launch(project, "bg", "task-1")
+    launch(project, "live", "task-2")
+    marker = io._open_marker_path(state, "claude", "s1", "bg")
+    running = io._open_marker_path(state, "claude", "s1", "live")
+    assert marker.exists() and running.exists()
+    assert io.end_finished_background(
+        state, host="claude", session="s1",
+        tasks=[{"id": "task-1", "status": "completed"},
+               {"id": "task-2", "status": "running"}]) == 1
+    assert not marker.exists()
+    assert running.exists()  # a job still running stays visible
+    journal = io.journal_path(state)
+    kept = [r for r in io._journal_records(journal) if r.get("call") != "bg"]
+    journal.write_text("".join(__import__("json").dumps(r) + "\n" for r in kept))
+    intervals = io._intervals(io._journal_records(journal))
+    assert io.unjournaled_open_calls(state, intervals, "me") == []
+    observation = bash(project, "c2", write_x(project, "A"))
+    assert "claude:bg" not in __import__("json").dumps(observation)
+
+
 def test_a_subagent_job_absent_from_the_snapshot_stays_open(project: Path) -> None:
     state = project / ".mycelium"
     io.pre(state, host="claude", session="s1", call_id="sub", tool="Bash", agent="agent-7",

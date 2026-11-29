@@ -57,6 +57,14 @@ These recipes are for development checks. The release lifecycle audit
   '{"enabledPlugins":{"mycelium@mycelium":false}}'` so the installed copy cannot
   answer instead. Prove which copy ran from the trace (the agent reads files
   under `<scratch>/cand`).
+- **An uncommitted candidate** can be tried the same way from a copy:
+  `git ls-files -z | rsync -a --from0 --files-from=- . <scratch>/cand/`
+  (after `git add -N` for new files; stage any deletions first, or rsync
+  stops on the missing file).
+- With `-p` and a narrow allow-list, the agent's shell cannot read or copy
+  files from the plugin directory (the Read tool can). A failed
+  `cp .../register_value.py analysis/_lib/` in such a run is the harness,
+  not a Mycelium defect.
 - Useful flags: `--output-format stream-json --verbose --disable-slash-commands
   < /dev/null`. Allow-list Bash narrowly; `Bash(bash run.sh)` does not cover
   `bash analysis/x/run.sh`.
@@ -88,6 +96,15 @@ These recipes are for development checks. The release lifecycle audit
   **silently skipped**. Never run git inside an installed bundle, never edit
   trust records by hand, and never use `--dangerously-bypass-hook-trust` in an
   audit.
+- On Codex CLI 0.172.0 (one machine, 2026-11-28), launching the desktop app
+  after a reinstall rewrote every `trusted_content_hash` for the already
+  approved `mycelium@mycelium` hooks, with nobody approving: `hooks/list` went
+  from `modified` to `trusted` across the launch. Don't rely on it. Check
+  `hooks/list` after the launch and ask for approval only if it still says
+  `modified`.
+- Running hooks writes `__pycache__` files into the installed bundle. A hash
+  comparison after a run shows them as extra files; the source files must
+  still match.
 - `codex exec -C <dir>` appends a `[projects."<dir>"] trust_level` block to
   `~/.codex/config.toml`. Back the file up first and remove the block afterwards.
 - Initialize the test project from the **installed** bundle's `init_repo.py`,
@@ -97,6 +114,10 @@ These recipes are for development checks. The release lifecycle audit
   `codex app-server` (`thread/start`, then `turn/start` twice). Filter
   `turn/completed` by the main thread id, because a subagent's completion arrives
   first. Codex subagent hooks carry the parent `session_id`.
+- Under `-s workspace-write`, tools that write outside the project fail.
+  DVC and Snakemake both do (their caches); see `workflow-guide.md` for
+  the settings. `codex sandbox -c 'sandbox_mode="workspace-write"' --
+  <command>` reproduces such a failure without a model turn.
 - `codex exec --json` shows only the `wait` item for subagents, not
   `spawn_agent`. Confirm subagent probes from `~/.codex/sessions/<date>/rollout-*.jsonl`.
 
@@ -140,6 +161,14 @@ These recipes are for development checks. The release lifecycle audit
   heuristic: an exact-grammar reader that refuses everything else, an allowlist
   instead of a blocklist, positive proof instead of gap-by-default, warn-only
   instead of blocking.
+- A reviewer that fuzzes shell parsing against real shells must bound what it
+  runs: no generated function definitions or recursion, a few shells in
+  parallel, a timeout that kills the process group, and a cap on executed
+  commands. An unbounded fuzzer once filled the per-user process table. Decide
+  with the Python function first and run only the interesting commands.
+- For a check where a miss is worse than a false positive, ask the reviewer to
+  compare against the previous version (`git show HEAD:<file>`) and to rank
+  "was True, now False" above everything else.
 - When rewriting a test (for example to remove flakiness), run a mutation check:
   reintroduce the original bug and confirm the new test still fails.
 - **Codex on GitHub** (`chatgpt-codex-connector[bot]`) reviews on PR open, on
