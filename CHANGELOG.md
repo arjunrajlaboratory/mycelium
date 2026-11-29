@@ -98,6 +98,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--disable-slash-commands` among the flags for live tests: it disables
   plugin skills too.
 
+- **Sessions that skip the `analyze` skill now still meet the workflow-tool
+  choice.** The rule to check `setup_workflow.py status` before running
+  analysis code, and to ask when the repository has not chosen, lived only
+  in the `analyze` skill. In a live test, an agent asked to run an existing
+  analysis did not load that skill and kept its results with no tool ever
+  chosen. Now, after every analysis run in a repository with no valid
+  choice, the post-action hook puts a workflow line ahead of its
+  bookkeeping protocol. The line says to run the check and ask the user, to treat
+  what the run wrote as provisional until then, and to rerun through a
+  declared step if they choose Snakemake or DVC. It asks for repair when
+  `.living/workflow.json` is unreadable. The rule is also in `MYCELIUM.md`'s
+  "While Working" list. Migrating an existing repository inserts it after
+  the generated `run.sh` rule. Migration never rewrites a workflow rule
+  that is already there.
+
 - **A Bash or edit call that Claude Code refuses no longer marks the rest of
   the turn as overlapping (#178).** Claude Code runs `PreToolUse` before its
   permission check. A call it then refuses gets no Post and no other hook
