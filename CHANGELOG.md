@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-11-29
+
 ### Added
 
 - **Setup offers a declared workflow tool.** A repository can choose
@@ -37,12 +39,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `validate_review_report.py` now requires its tally row (`0 | 0 | 0` when
   it skipped), so a report written to the six-category template no longer
   validates.
+
 - **Scoped re-review.** `--focus C7,C8` (conclusion IDs or files), with an
   optional `--cleared` list, reviews part of a large analysis in depth and
   treats the rest as boundary context, filing findings outside the focus
   only when something in the focus invalidates them. It runs in the main
   session, with the `results-and-claims` pass done and recorded first,
   because starting five sub-agents costs more than a narrow focus saves.
+
 - **Model tiers for review specialists.** `llm-failure-modes`,
   `doc-schema-fidelity`, and `code-quality` run on the host's lighter model
   when its sub-agent tool offers a per-agent model choice, and on the
@@ -52,6 +56,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   writes one context pack (in-scope files, numbered conclusions, tables) that
   every sub-agent reads first, and each works to a rough call budget with
   batched reads. The report header records which tier each ran on.
+
 - Review checklists gain in-sample empirical-null leakage, baseline-mask
   row drops, subject overlap across compared groups, clustering carried
   across sibling scripts, small-`n` correlation leverage, noise-dominated
@@ -128,6 +133,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exact record leaves the call open, to close at turn end as before. This
   includes an interrupted call, a call that ran and failed, an unreadable
   line, and a subagent's call. Codex and Antigravity are unchanged.
+
 - **A script written through a heredoc is no longer taken for a background
   job.** The observer's background check read heredoc bodies as shell text.
   A foreground `cat > script.py <<'EOF'` whose body held `&` (pandas'
@@ -142,6 +148,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   heredoc is still read as shell text: one read by a shell or `ssh`, piped
   onward, inside a subshell or compound command, stored as a shell script,
   or left open. The lineage detector uses the same heredoc reader.
+
 - **The background check reads shell text with a tokenizer.** It replaces
   two regular expressions that removed quoted strings and then comments.
   Jobs it now sees: one after a comment holding an apostrophe, one on a
@@ -150,12 +157,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `sbatch`, ...) counts wherever it stands unquoted, so `ROOT=$(pwd) nohup
   job` and `/usr/bin/nohup job` are seen. A bitwise `&` inside `$((...))` no
   longer counts as a launch.
+
 - **A background job the host reports finished no longer leaves its open
   marker behind.** At Stop, the observer ended the job's interval but kept
   its marker file under `.mycelium/io/open/`. Once journal compaction dropped
   the ended interval, the marker counted as a running call again, and later
   observations were `overlap` until the marker aged out after 24 hours. The
   marker is now removed when the job ends.
+
 - **An analysis script named through a shell variable in the same command is
   recorded as an analysis run.** `S=scripts/run.py; python "$S"` and
   `D=scripts; python "$D/run.py"` (also `Rscript`, `R -f`, and `R --file=`)
@@ -170,6 +179,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   visible change: a user's own script reached through a literal variable
   (`P=/some/dir; python3 $P/tool.py`) is now recorded as a run of that
   script, where it was an unreadable-script warning before.
+
 - **An assignment after `&&`, `||` or `|` at a line end is no longer read as
   unconditional.** `PY=/a/python; false &&` followed by `PY=/b/python` on
   the next line made the detector record `/b/python` as the interpreter.
