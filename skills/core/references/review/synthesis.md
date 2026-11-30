@@ -116,7 +116,11 @@ exist:
 - When `results-and-claims` ran split across Half A and Half B with
   partitioned shared documents, deduplicate any cross-half contradiction
   flagged from both sides into one root finding while keeping each half's
-  distinct findings on its assigned conclusions and shared documents.
+  distinct findings on its assigned conclusions and shared documents. Also
+  cross-check the two halves' merged claim ledgers (without redoing their
+  prose audits) for secondary/body-paragraph contradictions between shared
+  documents owned by opposite halves, and propagate any table owner's finding
+  or skipped check to dependent claims in the other half.
 
 ### Step 3 — Recalibrate severity
 
@@ -224,7 +228,11 @@ Keep unavailable evidence and skipped recomputations (such as untracked
 tables whose revision could not be verified, missing input files, or
 missing packages) out of "What was checked but is fine"; list them
 separately under **Checks not run / unavailable evidence** in `## Notes`
-so a zero tally never implies unverified claims were checked.
+so a zero tally never implies unverified claims were checked. In a split
+`results-and-claims` review, do not list an item under **Checks not run /
+unavailable evidence** merely because one half deferred it as assigned to the
+other half when the assigned half covered it; only genuinely skipped or
+unavailable checks belong there.
 
 ### Step 7 — Render
 

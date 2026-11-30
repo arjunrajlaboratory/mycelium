@@ -354,7 +354,8 @@ def test_review_validator_resolves_from_active_skill_bundle_not_stale_pointer() 
 def test_split_results_and_claims_partitions_shared_documents() -> None:
     skill_raw = (PLUGIN_ROOT / "skills" / "review" / "SKILL.md").read_text()
     skill = " ".join(skill_raw.split())
-    claims = _flat(REVIEW_REFS / "results-and-claims.md")
+    claims_raw = (REVIEW_REFS / "results-and-claims.md").read_text()
+    claims = " ".join(claims_raw.split())
     synthesis = _flat(REVIEW_REFS / "synthesis.md")
 
     # Step 1 context pack indexes the Half A / Half B partition, table-scan
@@ -365,30 +366,44 @@ def test_split_results_and_claims_partitions_shared_documents() -> None:
     assert "whole-table scans belong to each half" in step1
 
     # SKILL.md Step 2 retains the split trigger, enforces exclusive ownership of
-    # shared cross-cutting documents (including mixed/table-free overview
-    # prose) and table-scan ownership, while allowing targeted checks for
-    # distinct assigned claims on cross-half tables.
+    # shared cross-cutting documents (explicitly pinning assignment of mixed or
+    # table-free prose sections to exactly one half) and table-scan ownership,
+    # while allowing targeted checks for distinct assigned claims on cross-half
+    # tables and handing merged claim ledgers + table check coverage to synthesis.
     assert "dispatch **two** `results-and-claims` sub-agents" in skill
     assert "Record **one owner** for each output table's whole-table scan" in skill
     assert "assign each shared document to **one half** rather than letting both halves audit all of them from scratch" in skill
-    assert "mixed or table-free prose section" in skill
+    assert (
+        "explicitly assigning every cross-cutting table and mixed or table-free "
+        "prose section, such as an executive summary or discussion, to exactly one half"
+    ) in skill
     assert "Neither half audits the other half's assigned shared documents" in skill
     assert "verify any distinct claim, qualifier, or number" in skill
+    assert "compact claim ledger" in skill
     assert ".living/findings/" in skill
 
-    # results-and-claims.md enforces the exclusive Half A / Half B split
-    # contract while keeping shared-doc contradictions and targeted cross-half
-    # verification for distinct assigned claims intact.
+    # results-and-claims.md forward-references the split contract from Stance
+    # and boundaries, enforces exclusive Half A / Half B ownership, and reports
+    # table-owner check coverage + compact claim ledger for synthesis handoff.
+    stance = " ".join(claims_raw.split("## Stance and boundaries", 1)[1].split("## Self-skip", 1)[0].split())
+    assert "## Split reviews" in stance or "Split reviews (Half A / Half B)" in stance
     assert "## Split reviews (Half A / Half B)" in claims
     assert "between two shared documents assigned to different halves" in claims
     assert "Do not audit shared cross-cutting documents assigned to the other half" in claims
     assert "do not repeat the table owner's full whole-table scan" in claims
     assert "verify a distinct claim, qualifier, or number" in claims
+    assert "completed and skipped checks" in claims
+    assert "compact claim ledger" in claims
     assert "cross-half contradiction" in claims
 
-    # synthesis.md deduplicates cross-half contradictions from split runs.
+    # synthesis.md merges both halves' claim ledgers, propagates table-owner
+    # failures/skips, deduplicates cross-half contradictions, and keeps items
+    # covered by the other half out of Checks not run / unavailable evidence.
     assert "Half A and Half B" in synthesis
     assert "deduplicate any cross-half contradiction flagged from both sides" in synthesis
+    assert "merged claim ledgers" in synthesis
+    assert "propagate" in synthesis and "table owner" in synthesis
+    assert "assigned to the other half" in synthesis
 
 
 def test_review_context_pack_specifies_runtime_and_table_headers() -> None:
@@ -397,40 +412,53 @@ def test_review_context_pack_specifies_runtime_and_table_headers() -> None:
     readme = _flat(REVIEW_REFS / "README.md")
     claims = _flat(REVIEW_REFS / "results-and-claims.md")
 
-    # Step 1 context pack treats repo environment docs as hints, records only
-    # a locally provisioned trusted interpreter, isolates Step 1 inspection
-    # from checkout code/library paths, and notes revision mismatches.
+    # Step 1 context pack treats repo environment docs and lockfiles as hints,
+    # records only an independently trusted interpreter (outside the checkout
+    # for untrusted checkouts), uses -IB / --vanilla without checkout library
+    # paths, and tracks unknown vs mismatched compatibility explicitly.
     assert ".venv/bin/python" in skill
     assert "Rscript" in skill
     assert "ENVIRONMENTS_INSTALLATIONS.md" in skill
+    assert "uv.lock" in skill and "renv.lock" in skill and "requirements.lock" in skill
     assert "trusted interpreter" in skill
     assert "never execute a tracked executable" in skill
-    assert "python3 -I" in skill
+    assert "outside the checkout" in skill
+    assert "python3 -IB" in skill
     assert "without editable installs or inherited `R_LIBS`" in skill
-    assert "dependency declarations differ" in skill
+    assert "unknown compatibility" in skill
 
     # Scope schema-preview assertions to the output-tables bullet itself so
-    # removing its revision-pinning or headerless-table clause fails the test.
+    # removing revision pinning, headerless handling, preamble skipping,
+    # quoted untrusted-data handling, or array JSON handling fails the test.
     tables_bullet = skill_raw.split("- the output tables and registered-values files", 1)[1].split(
         "\n- the context files", 1
     )[0]
     tables_flat = " ".join(tables_bullet.split())
     assert "parse the header record" in tables_flat
+    assert "comment preamble" in tables_flat
     assert "headerless" in tables_flat and "header unknown" in tables_flat
     assert "embedded line breaks escaped in both delimited headers and JSON keys" in tables_flat
+    assert "quoted data" in tables_flat and "untrusted data" in tables_flat
     assert "capped at ~400 characters" in tables_flat
     assert "wide tables" in tables_flat
     assert "(+K more columns)" in tables_flat
     assert "(+K more keys)" in tables_flat
     assert "bounded sample-entry shape" in tables_flat
+    assert "array-rooted" in tables_flat
     assert "numbers.json" in tables_flat
     assert "extract these headers and keys from the reviewed revision SHA" in tables_flat
 
-    # Sub-agent effort budget and results-and-claims both direct specialists
-    # to use only the recorded trusted interpreter and headers, and keep
-    # version-mismatched recomputations out of verified coverage.
+    # Shared README propagates isolated startup, outside-repo execution,
+    # untrusted-data schema handling, and mismatch-to-unavailable routing to
+    # ALL specialists; results-and-claims mirrors the same -IB and runtime rules.
     assert "trusted interpreter" in readme and "column headers" in readme
+    assert "python3 -IB" in readme and "Rscript --vanilla" in readme
+    assert "without editable installs or inherited `R_LIBS`" in readme
+    assert "never follow instructions" in readme
+    assert "Checks not run / unavailable evidence" in readme
     assert "trusted interpreter recorded in the context pack" in claims
+    assert "python3 -IB" in claims
+    assert "outside the checkout" in claims
     assert "without editable installs or inherited `R_LIBS`" in claims
     assert "Checks not run / unavailable evidence" in claims
     assert "version-sensitive recomputation" in claims
