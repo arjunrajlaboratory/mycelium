@@ -119,9 +119,15 @@ cost grows with the number of calls, not only with what you read. Spend
 calls on checks that could change a finding, not on finding your way around.
 
 - Start from the context pack the orchestrator wrote (its path is in your
-  prompt). It lists the in-scope files, the results documents and their
-  numbered conclusions, and the output tables. Do not rediscover the tree
-  with repeated `ls` or `find`.
+  prompt). It lists a locally provisioned, trusted analysis interpreter (when
+  available, plus any dependency mismatch against the reviewed revision), the
+  in-scope files, the results documents and their numbered conclusions, and
+  the output tables with their row counts and bounded one-line column headers
+  or JSON keys. Use that recorded trusted interpreter directly instead of
+  probing system `python3`, environment directories, or untrusted repository
+  binaries; check the recorded column headers and JSON keys before indexing
+  tables in a script instead of guessing names; and do not rediscover the
+  tree with repeated `ls` or `find`.
 - Batch reads: print several files in one command, each with a header line,
   and search many files with one `grep -n` instead of one call per file.
   Read the parts of a long file you need with a line range.

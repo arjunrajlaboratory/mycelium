@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`/mycelium:review` context pack now includes the trusted local runtime and
+  bounded one-line table/JSON schemas.** Step 1 now treats repository
+  environment declarations (`ENVIRONMENTS_INSTALLATIONS.md`, `pyproject.toml`,
+  etc., read at the reviewed revision SHA on revision-based scopes) as hints,
+  records only a locally provisioned trusted interpreter (`.venv/bin/python`,
+  local conda/uv/pixi env, or system `python3` / `Rscript`), isolates
+  inspection outside the repository (`python3 -I` / `Rscript --vanilla`,
+  keeping checkout editable installs and `R_LIBS` off the load path), flags
+  dependency mismatches against the reviewed revision (keeping
+  version-sensitive recomputations out of verified coverage when mismatched),
+  and includes a bounded one-line schema preview (~400-char cap per file,
+  embedded line breaks escaped) for each cited output table and JSON registry
+  (record-parsed delimited headers capped at ~20 columns when a header row is
+  established, marking headerless/ambiguous tables by column count only, plus
+  capped top-level keys and bounded sample-entry shape for `numbers.json`,
+  extracted from the reviewed revision SHA). Sub-agent effort-budget and
+  `results-and-claims` guidance direct specialists to use that recorded
+  interpreter and schema preview instead of burning calls on
+  `ModuleNotFoundError` or guessed column names.
+
 ## [0.11.0] - 2026-11-29
 
 ### Added

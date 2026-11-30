@@ -349,3 +349,49 @@ def test_review_validator_resolves_from_active_skill_bundle_not_stale_pointer() 
         text = path.read_text()
         assert "validate_review_report.py" in text
         assert ".mycelium/plugin-root)/skills/core/scripts/validate_review_report.py" not in text
+
+
+def test_review_context_pack_specifies_runtime_and_table_headers() -> None:
+    skill_raw = (PLUGIN_ROOT / "skills" / "review" / "SKILL.md").read_text()
+    skill = " ".join(skill_raw.split())
+    readme = _flat(REVIEW_REFS / "README.md")
+    claims = _flat(REVIEW_REFS / "results-and-claims.md")
+
+    # Step 1 context pack treats repo environment docs as hints, records only
+    # a locally provisioned trusted interpreter, isolates Step 1 inspection
+    # from checkout code/library paths, and notes revision mismatches.
+    assert ".venv/bin/python" in skill
+    assert "Rscript" in skill
+    assert "ENVIRONMENTS_INSTALLATIONS.md" in skill
+    assert "trusted interpreter" in skill
+    assert "never execute a tracked executable" in skill
+    assert "python3 -I" in skill
+    assert "without editable installs or inherited `R_LIBS`" in skill
+    assert "dependency declarations differ" in skill
+
+    # Scope schema-preview assertions to the output-tables bullet itself so
+    # removing its revision-pinning or headerless-table clause fails the test.
+    tables_bullet = skill_raw.split("- the output tables and registered-values files", 1)[1].split(
+        "\n- the context files", 1
+    )[0]
+    tables_flat = " ".join(tables_bullet.split())
+    assert "parse the header record" in tables_flat
+    assert "headerless" in tables_flat and "header unknown" in tables_flat
+    assert "embedded line breaks escaped in both delimited headers and JSON keys" in tables_flat
+    assert "capped at ~400 characters" in tables_flat
+    assert "wide tables" in tables_flat
+    assert "(+K more columns)" in tables_flat
+    assert "(+K more keys)" in tables_flat
+    assert "bounded sample-entry shape" in tables_flat
+    assert "numbers.json" in tables_flat
+    assert "extract these headers and keys from the reviewed revision SHA" in tables_flat
+
+    # Sub-agent effort budget and results-and-claims both direct specialists
+    # to use only the recorded trusted interpreter and headers, and keep
+    # version-mismatched recomputations out of verified coverage.
+    assert "trusted interpreter" in readme and "column headers" in readme
+    assert "trusted interpreter recorded in the context pack" in claims
+    assert "without editable installs or inherited `R_LIBS`" in claims
+    assert "Checks not run / unavailable evidence" in claims
+    assert "version-sensitive recomputation" in claims
+    assert "column headers" in claims

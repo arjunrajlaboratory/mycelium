@@ -31,9 +31,26 @@ reading every row and recomputing what the prose asserts.
   as recomputations skipped for missing data or packages) explicitly so
   synthesis renders them under **Checks not run / unavailable evidence**
   instead of implying the claims were verified; read live files only for
-  working-tree or whole-directory reviews. Prefer standard libraries the project already uses (pandas,
-  numpy, scipy, statsmodels, or base R); if a package is missing, do the check
-  by hand or say it could not be run.
+  working-tree or whole-directory reviews. Use only the locally provisioned,
+  trusted interpreter recorded in the context pack (for example an untracked
+  `.venv/bin/python`, a local conda/uv environment, or system `python3` /
+  `Rscript` — never execute a tracked binary supplied by an untrusted
+  checkout, and run from outside the repository with isolated startup such as
+  `python3 -I` or `Rscript --vanilla` and without editable installs or
+  inherited `R_LIBS` paths pointing into the reviewed checkout so live
+  checkout code cannot load during a read-only review). When the context pack
+  flags a dependency mismatch against the
+  reviewed revision that could change a version-sensitive recomputation,
+  require a compatible runtime or a version-independent check before treating
+  agreement as verification or disagreement as a defect; otherwise report the
+  affected check under unavailable evidence (so synthesis lists it under
+  **Checks not run / unavailable evidence** rather than verified coverage).
+  Check the column headers and JSON keys listed in the context pack (or
+  inspect the header record once before indexing) rather than guessing column
+  names across repeated retries. Prefer standard libraries the project
+  already uses (pandas, numpy, scipy, statsmodels, or base R); if a package
+  is missing or no trusted interpreter is available, do the check by hand or
+  report it as unavailable.
 - **Exempt from the diff-only rule.** The shared rules under "What every
   sub-agent should NOT flag" in `README.md` ("don't flag pre-existing code
   that the diff didn't touch"; evidence limited to the diff) do not apply to

@@ -115,10 +115,48 @@ rediscovering the tree. Keep it to an index, not file contents:
 - the scope, reviewed revision (SHA/ref when reviewing a PR, commit, or range),
   and how the diff was obtained, plus the diff itself (or the path to a saved
   copy when it is large);
+- the project's analysis runtime(s) for read-only inspection and recomputation:
+  treat repository environment docs (`ENVIRONMENTS_INSTALLATIONS.md`,
+  `pyproject.toml`, `requirements*`, `environment.yml` — read from the
+  reviewed revision SHA on revision-based scopes) as **hints**, and record
+  only a locally provisioned, trusted interpreter (such as an untracked
+  `.venv/bin/python` or `venv/bin/python`, a local conda/mamba/uv/pixi
+  environment, or system `python3` / `Rscript`) — never execute a tracked
+  executable or unverified binary path supplied by an untrusted checkout or
+  PR. Run Step 1 inspection helpers from a temporary directory outside the
+  repository with isolated startup (for example `python3 -I` or
+  `Rscript --vanilla`) and without editable installs or inherited `R_LIBS`
+  paths pointing into the reviewed checkout, so checkout-controlled code
+  cannot load during a read-only review (when no isolated runtime can run a
+  check, report it as unavailable). When reviewing a revision whose tracked
+  dependency declarations differ from the local runtime, note the mismatch in
+  the context pack (or mark recomputations needing unavailable/mismatched
+  packages as unavailable) so sub-agents do not waste calls hitting
+  `ModuleNotFoundError` or mistake a library-version shift for an analysis
+  defect;
 - the in-scope files with their line counts;
 - the results document(s), with each stated conclusion's ID (or section
   heading and line number when unnumbered), heading, and line number;
-- the output tables and registered-values files, with their row counts;
+- the output tables and registered-values files, with their row counts and a
+  bounded one-line schema preview for each (header/keys only, never data
+  rows, capped at ~400 characters rendered per file with embedded line breaks
+  escaped in both delimited headers and JSON keys): for delimited tables
+  (`.tsv`, `.csv`, and compressed `.gz` equivalents) include the column names
+  only when the producer or format establishes a header row — parse the
+  header record with the table's delimiter and quoting rules, and for wide
+  tables with more than ~20 columns list the first ~20 column names plus
+  `(+K more columns)` so wide matrices do not bloat the pack; for headerless
+  formats (such as `.bed` or `.gff`) or when header presence is uncertain,
+  mark the file `headerless` or `header unknown` (with column count only)
+  instead of printing a data row. For JSON registries such as `numbers.json`,
+  list at most the first ~20 top-level keys plus `(+K more keys)` along with
+  a bounded sample-entry shape (capped in key count and rendered length so
+  ID-keyed registries stay compact; skip or note binary formats like
+  `.rds`/`.xlsx` if cheap column inspection is unavailable). For
+  revision-based scopes (PR, commit, commit range, or branch vs main),
+  extract these headers and keys from the reviewed revision SHA rather than
+  the live working tree, and mark untracked or generated artifacts
+  unavailable unless tied to that revision;
 - the context files (`.living/decisions.md`, `.living/learnings.md`,
   specifications, convention packs);
 - for a scoped review, the resolved focus and boundary sets.
