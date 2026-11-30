@@ -113,6 +113,10 @@ exist:
   the code line; cross-reference the other.
 - A cross-conclusion contradiction is one finding at its root, listing every
   conclusion it affects.
+- When `results-and-claims` ran split across Half A and Half B with
+  partitioned shared documents, deduplicate any cross-half contradiction
+  flagged from both sides into one root finding while keeping each half's
+  distinct findings on its assigned conclusions and shared documents.
 
 ### Step 3 — Recalibrate severity
 

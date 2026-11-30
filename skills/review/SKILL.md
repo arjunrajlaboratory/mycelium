@@ -121,7 +121,13 @@ rediscovering the tree. Keep it to an index, not file contents:
 - the output tables and registered-values files, with their row counts;
 - the context files (`.living/decisions.md`, `.living/learnings.md`,
   specifications, convention packs);
-- for a scoped review, the resolved focus and boundary sets.
+- for a scoped review, the resolved focus and boundary sets;
+- when `results-and-claims` splits into Half A and Half B, the explicit
+  partition (which conclusions/analyses, shared cross-cutting documents or
+  sections, and whole-table scans belong to each half) plus a concise index
+  of shared-document headline claims, cohort definitions, and caveats (with
+  `path:line` locations) so both halves can spot contradictions across shared
+  documents without auditing each other's files.
 
 For a scoped review, resolve the focus before dispatch:
 
@@ -202,13 +208,48 @@ Each sub-agent (or in-line pass) gets:
 Give `results-and-claims` the results document(s), the output tables, and the
 registered values in addition to the diff, and do not give it any other
 specialist's findings. When the results documents in scope hold more than six
-numbered conclusions, dispatch **two** `results-and-claims` sub-agents. Each
-builds the full claim ledger and runs the cross-conclusion checks on every
-conclusion, but runs the table scan, recomputation, and prose checks only on
-its half of the conclusions. Synthesis dedupes their cross-conclusion
-findings. Tell it that it may run read-only Python or R against
-those files from a temporary directory outside the repository, and that it
-is exempt from the diff-only rule (its checklist states the boundaries).
+numbered conclusions (or span multiple analysis results documents totaling
+more than six conclusions), dispatch **two** `results-and-claims` sub-agents
+(**Half A** and **Half B**) with an explicit partition recorded in the context
+pack and in each sub-agent's prompt:
+
+- **Primary conclusions, analyses, and table-scan ownership:** Half A owns
+  the first half of the conclusions (or analysis directories) for whole-table
+  scans, read-only recomputations, and per-sentence prose checks; Half B owns
+  the second half. Record **one owner** for each output table's whole-table
+  scan and baseline recomputations so a table cited by both halves is scanned
+  in full once.
+- **Shared cross-cutting documents:** When shared synthesis or governance
+  documents are also in scope — such as `.living/findings/`,
+  `ANALYSIS_MANIFEST.md`, `DATA_MANIFEST.md`, a combined project overview
+  report (HTML/PDF), slide deck, or `NEXT_STEPS.md` — assign each shared
+  document to **one half** rather than letting both halves audit all of them
+  from scratch (for example, Half A owns `.living/findings/` and manifests,
+  while Half B owns the project overview report and `NEXT_STEPS.md`; when a
+  single large overview document covers both halves' analyses, partition
+  **every** section — matching analysis sections to their table owners and
+  explicitly assigning every cross-cutting table and mixed or table-free
+  prose section, such as an executive summary or discussion, to exactly one
+  half so no claim goes unowned). Index each shared document's headline
+  claims, cohort definitions, and caveats (with `path:line`) in the context
+  pack before dispatch.
+- **Cross-half consistency:** Both halves still build a lightweight claim
+  ledger across every conclusion and shared-document headline claim, cohort
+  definition, and caveat indexed in the context pack, and check whether any
+  assigned conclusion or shared-document claim contradicts, ignores an
+  artifact exposed by, or disagrees in cohort or definition with any other
+  conclusion or shared-document claim — including those owned by the other
+  half. Neither half audits the other half's assigned shared documents or
+  duplicates the table owner's whole-table scan and baseline recomputations;
+  when an assigned primary or shared-document claim cites a table owned by
+  the other half, run only the targeted reads or checks needed to verify any
+  distinct claim, qualifier, or number (or a concrete cross-half
+  contradiction) not already covered by the table owner's pass. Synthesis
+  dedupes any cross-half finding flagged from both sides.
+
+Tell each `results-and-claims` sub-agent that it may run read-only Python or R
+against those files from a temporary directory outside the repository, and that
+it is exempt from the diff-only rule (its checklist states the boundaries).
 
 The seven specialists, their checklist files, and their default tier
 (rows 5–7 share the lighter pass):
