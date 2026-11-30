@@ -169,6 +169,10 @@ These recipes are for development checks. The release lifecycle audit
   with `$EVIDENCE` outside `<ws>` so the capture's own writes are not counted
   as session changes. `-p` must come last: `agy -p --output-format ...` takes
   the flag as the prompt.
+  The copy-paste commands, from the disposable repository through the
+  evidence checks and expected results, are the "Exact recipe" in
+  `skills/lifecycle-audit/references/antigravity-cli.md`; keep them current
+  when the audit changes.
 - **Keep the sandbox on.** Commands are credited only from a sandboxed step
   record. The CLI's settings may already enable it, so that runs without the
   flag leave sandboxed records too, but pass `--sandbox` anyway so the recipe
@@ -198,6 +202,11 @@ These recipes are for development checks. The release lifecycle audit
   `antigravity_app_store.command(cid, step, cmdline, root=(".gemini",
   "antigravity-cli", "conversations"))` (or `.edit(...)`). The `init` event
   of the stream names the conversation ID.
+- **`agy` 1.5.20's `write_file` has an `Append` argument** that no App
+  capture showed. The reader refuses it (fail closed), so an append is not
+  tracked, and `doctor --profile cli` then reports one unrecognised edit
+  record. Supporting it needs the append's record shape (kind OVERWRITE, path
+  in field 2, `Content` holding only the appended text, so no content digest).
 - **Probing a new `agy` version:** a throwaway workspace plugin at
   `<ws>/.agents/plugins/<name>/` (a `plugin.json` plus a `hooks.json` keyed by
   the plugin name, run with the plugin directory as cwd) that appends each

@@ -37,7 +37,8 @@ Host substitutions:
   CLI exposes one; otherwise record N/A and the observed limitation. Print mode
   never prompts: a refused tool call shows only in the event stream. Capture
   native evidence and accepted Stop receipts as specified in
-  `antigravity-cli.md`.
+  `antigravity-cli.md`, whose "Exact recipe" renders this prompt with the
+  exact CLI substitution text.
 
 Probe substitutions — the launcher selects these per the protocol's "Probe
 selection" section and must ensure the positive entry point exists in the
