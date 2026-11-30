@@ -131,16 +131,20 @@ rediscovering the tree. Keep it to an index, not file contents:
   in the context pack and run Step 1 inspection helpers from a temporary
   directory outside the repository with isolated, read-only startup (for
   example `python3 -IB` — `-B` prevents `__pycache__` writes inside a
-  repo-local `.venv` — or `Rscript --vanilla`) and without editable installs
-  or inherited `R_LIBS` paths pointing into the reviewed checkout, so
-  checkout-controlled code cannot load during a read-only review (when no
-  isolated runtime can run a check, report it as unavailable). Compare
-  relevant package versions against the reviewed SHA's lockfile and
-  declarations when present, recording a verified match, a mismatch, or
-  unknown compatibility separately in the context pack (and marking
-  recomputations needing unavailable or mismatched packages as unavailable)
-  so sub-agents do not waste calls hitting `ModuleNotFoundError` or mistake a
-  library-version shift for an analysis defect;
+  repo-local `.venv` — or `Rscript --vanilla`), without editable installs or
+  inherited `R_LIBS`, `R_LIBS_USER`, or `R_LIBS_SITE` paths pointing into the
+  reviewed checkout, and only after verifying that the R library search path
+  excludes the checkout, so checkout-controlled code cannot load during a
+  read-only review (when no isolated runtime or verified library path is
+  available, report the check as unavailable). Compare relevant package
+  versions against the lockfile and dependency declarations from the selected
+  review scope (the reviewed revision SHA on revision-based scopes, or the
+  live files on working-tree and whole-directory scopes) when present,
+  recording a verified match, a mismatch, or unknown compatibility separately
+  in the context pack (and marking recomputations needing unavailable or
+  mismatched packages as unavailable) so sub-agents do not waste calls hitting
+  `ModuleNotFoundError` or mistake a library-version shift for an analysis
+  defect;
 - the in-scope files with their line counts;
 - the results document(s), with each stated conclusion's ID (or section
   heading and line number when unnumbered), heading, and line number;
@@ -295,8 +299,8 @@ pack and in each sub-agent's prompt:
   distinct claim, qualifier, or number (or a concrete cross-half
   contradiction) not already covered by the table owner's pass. Each half
   also returns its compact claim ledger (including secondary/body claims from
-  its assigned shared documents) and the table owner's completed and skipped
-  checks in `not_flagged`, so synthesis can cross-check the merged claim
+  its assigned shared documents or assigned split-document sections) and the
+  table owner's completed and skipped checks in `not_flagged`, so synthesis can cross-check the merged claim
   ledgers for secondary cross-half contradictions, propagate table-owner
   failures or skipped checks to dependent claims in the other half, and
   dedupe any cross-half finding flagged from both sides.

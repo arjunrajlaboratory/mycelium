@@ -40,10 +40,13 @@ reading every row and recomputing what the prose asserts.
   library paths cannot be independently verified). Run from outside the
   repository with isolated, read-only startup such as `python3 -IB` (`-B`
   avoids writing `__pycache__` into a repo-local `.venv`) or
-  `Rscript --vanilla`, and without editable installs or inherited `R_LIBS`
-  paths pointing into the reviewed checkout so live checkout code cannot load
-  during a read-only review. When the context pack flags a dependency
-  mismatch or unknown compatibility against the reviewed revision (including
+  `Rscript --vanilla`, without editable installs or inherited `R_LIBS`,
+  `R_LIBS_USER`, or `R_LIBS_SITE` paths pointing into the reviewed checkout,
+  and only when R's library search path is verified to exclude the checkout so
+  live checkout code cannot load during a read-only review (if an isolated
+  runtime or verified library path is unavailable, report the check under
+  unavailable evidence). When the context pack flags a dependency mismatch or
+  unknown compatibility against the selected review scope (including
   lockfiles) that could change a version-sensitive recomputation, require a
   compatible runtime or a version-independent check before treating agreement
   as verification or disagreement as a defect; otherwise report the affected
@@ -303,11 +306,11 @@ and Half B) for a large or multi-analysis scope:
   flagged it too.
 - Include your compact claim ledger (covering assigned primary conclusions
   plus any non-headline/body claims encountered in your assigned shared
-  documents) and record the table owner's completed and skipped checks (with
-  the tables and dependent claims affected) in `not_flagged`, so synthesis
-  can merge both ledgers to spot secondary cross-half contradictions and
-  propagate any table-owner failure or skipped check to dependent claims in
-  the other half.
+  documents or assigned split-document sections) and record the table owner's
+  completed and skipped checks (with the tables and dependent claims
+  affected) in `not_flagged`, so synthesis can merge both ledgers to spot
+  secondary cross-half contradictions and propagate any table-owner failure
+  or skipped check to dependent claims in the other half.
 
 ## Skip-flag (false-positive control)
 

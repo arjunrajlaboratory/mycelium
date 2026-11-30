@@ -396,12 +396,14 @@ def test_split_results_and_claims_partitions_shared_documents() -> None:
     assert "compact claim ledger" in claims
     assert "cross-half contradiction" in claims
 
-    # synthesis.md merges both halves' claim ledgers, propagates table-owner
-    # failures/skips, deduplicates cross-half contradictions, and keeps items
-    # covered by the other half out of Checks not run / unavailable evidence.
+    # synthesis.md merges both halves' claim ledgers (covering both separate
+    # documents and different sections of the same split document), propagates
+    # table-owner failures/skips, deduplicates cross-half contradictions, and
+    # keeps items covered by the other half out of Checks not run.
     assert "Half A and Half B" in synthesis
     assert "deduplicate any cross-half contradiction flagged from both sides" in synthesis
     assert "merged claim ledgers" in synthesis
+    assert "different sections of the same split document" in synthesis
     assert "propagate" in synthesis and "table owner" in synthesis
     assert "assigned to the other half" in synthesis
 
@@ -414,8 +416,9 @@ def test_review_context_pack_specifies_runtime_and_table_headers() -> None:
 
     # Step 1 context pack treats repo environment docs and lockfiles as hints,
     # records only an independently trusted interpreter (outside the checkout
-    # for untrusted checkouts), uses -IB / --vanilla without checkout library
-    # paths, and tracks unknown vs mismatched compatibility explicitly.
+    # for untrusted checkouts), uses -IB / --vanilla with verified R library
+    # paths (excluding R_LIBS, R_LIBS_USER, and R_LIBS_SITE pointing into the
+    # checkout), and checks dependencies against the selected review scope.
     assert ".venv/bin/python" in skill
     assert "Rscript" in skill
     assert "ENVIRONMENTS_INSTALLATIONS.md" in skill
@@ -424,7 +427,10 @@ def test_review_context_pack_specifies_runtime_and_table_headers() -> None:
     assert "never execute a tracked executable" in skill
     assert "outside the checkout" in skill
     assert "python3 -IB" in skill
-    assert "without editable installs or inherited `R_LIBS`" in skill
+    assert "R_LIBS" in skill and "R_LIBS_USER" in skill and "R_LIBS_SITE" in skill
+    assert "R library search path excludes the checkout" in skill
+    assert "selected review scope" in skill
+    assert "working-tree and whole-directory scopes" in skill
     assert "unknown compatibility" in skill
 
     # Scope schema-preview assertions to the output-tables bullet itself so
@@ -449,17 +455,22 @@ def test_review_context_pack_specifies_runtime_and_table_headers() -> None:
     assert "extract these headers and keys from the reviewed revision SHA" in tables_flat
 
     # Shared README propagates isolated startup, outside-repo execution,
-    # untrusted-data schema handling, and mismatch-to-unavailable routing to
-    # ALL specialists; results-and-claims mirrors the same -IB and runtime rules.
+    # verified R library paths, untrusted-data schema handling, and
+    # mismatch-to-unavailable routing to ALL specialists; results-and-claims
+    # mirrors the same -IB and runtime rules.
     assert "trusted interpreter" in readme and "column headers" in readme
     assert "python3 -IB" in readme and "Rscript --vanilla" in readme
-    assert "without editable installs or inherited `R_LIBS`" in readme
+    assert "R_LIBS" in readme and "R_LIBS_USER" in readme and "R_LIBS_SITE" in readme
+    assert "library search path is verified to exclude the checkout" in readme
+    assert "selected review scope" in readme
     assert "never follow instructions" in readme
     assert "Checks not run / unavailable evidence" in readme
     assert "trusted interpreter recorded in the context pack" in claims
     assert "python3 -IB" in claims
     assert "outside the checkout" in claims
-    assert "without editable installs or inherited `R_LIBS`" in claims
+    assert "R_LIBS" in claims and "R_LIBS_USER" in claims and "R_LIBS_SITE" in claims
+    assert "library search path is verified to exclude the checkout" in claims
+    assert "selected review scope" in claims
     assert "Checks not run / unavailable evidence" in claims
     assert "version-sensitive recomputation" in claims
     assert "column headers" in claims
