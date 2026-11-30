@@ -408,6 +408,79 @@ def test_cli_stop_recovery_observes_an_edit_file_with_its_bytes_unknown(cli_proj
     assert written["after"]["sha256"] is None and "identity" not in written["after"], written
 
 
+# ---- write_file with Append (agy 1.5.20) ----------------------------------------------------------
+# Captured shape: args {Path, Content, Append: true}, a FileEdit of kind OVERWRITE whose path field
+# is the Path argument. Content is only the appended text, so it never proves the file's bytes.
+
+def append_args(path, **extra):
+    return dict({"Path": path, "Content": "appended line\n", "Append": True}, **extra)
+
+
+def test_cli_append_write_is_tracked_at_its_callback(native):
+    home, repo, payload, calls, db = native
+    target = str(repo / "sub/notes.md")
+    args = append_args(target)
+    db.put(7, edit_payload(target, kind=store.EDIT_OVERWRITE, args=args))
+    cli_host("PostToolUse", post(payload, 7, "write_file", args))
+    assert [(n, d["tool_input"]) for _, n, d in calls] == [
+        ("mycelium-activity-tracker.sh", {"file_path": target}), ("mycelium-io-observer.sh", {"file_path": target})]
+    assert not [c for c in cli_state(repo)["context"] if "does not recognise" in c]
+
+
+def test_cli_append_recovered_at_stop_has_its_bytes_unknown(cli_project):
+    home, repo, payload, db, session = cli_project
+    target = repo / "notes.txt"
+    target.write_text("first line\n")
+    args = append_args(str(target))
+    call = {"stepIdx": 7, "toolCall": {"name": "write_file", "args": args}}
+    run_wrapper(json.dumps(dict(payload, **call)), host=ag.CLI_HOST, env={"HOME": str(home)})
+    row = dict(args=args, kind=store.EDIT_OVERWRITE)
+    db.put(7, edit_payload(str(target), step=7, **row), status=2)  # still running at the callback
+    cli_host("PostToolUse", dict(payload, error="", **call))
+    target.write_text("first line\nappended line\n")
+    db.put(7, edit_payload(str(target), step=7, **row))
+    append(Path(payload["transcriptPath"]), step_index=7, source="MODEL", type="GENERIC", status="DONE")
+    cli_host("Stop", stop(payload))
+    observations = io._read_lines(io.observations_path(repo / ".mycelium", ag.CLI_HOST, session))
+    (edit,) = [o for o in observations if o["observation_id"] == f"{ag.CLI_HOST}:{ag.observer_call_id(7)}"]
+    (written,) = edit["changes"]["edited"]
+    assert written["path"] == "notes.txt"
+    assert written["after"]["sha256"] is None, written  # the appended text alone proves nothing
+    assert cli_state(repo)["edit_recovery"]["rejected"] == {}
+
+
+def test_store_reads_an_append_without_a_content_digest(home):
+    home, repo = home
+    db = CliStore(home)
+    target = str(repo / "notes.md")
+    try:
+        db.put(7, edit_payload(target, kind=store.EDIT_OVERWRITE, args=append_args(target)))
+        found = store.edit(CID, 7, "write_file", target, root=CLI_STORE)
+        assert found["kind"] == store.EDIT_OVERWRITE and found["content_sha256"] is None
+        db.put(8, edit_payload(target, step=8, kind=store.EDIT_OVERWRITE, args=append_args(target, Append=False)))
+        assert store.edit(CID, 8, "write_file", target, root=CLI_STORE)["content_sha256"] is not None
+        assert store.edit_shape_report(root=CLI_STORE)["status"] == "recognized"
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("case", ["append-as-create", "append-as-edit-kind", "append-and-overwrite",
+                                  "append-not-boolean"])
+def test_store_refuses_unobserved_append_shapes(home, case):
+    home, repo = home
+    db = CliStore(home)
+    target = str(repo / "notes.md")
+    args = {"append-and-overwrite": append_args(target, Overwrite=True),
+            "append-not-boolean": append_args(target, Append="yes")}.get(case, append_args(target))
+    kind = {"append-as-create": store.EDIT_CREATE, "append-as-edit-kind": store.EDIT_EDIT}.get(case, store.EDIT_OVERWRITE)
+    try:
+        db.put(7, edit_payload(target, kind=kind, args=args))
+        with pytest.raises(store.UnrecognizedShape):
+            store.edit(CID, 7, "write_file", target, root=CLI_STORE)
+    finally:
+        db.close()
+
+
 def test_real_cli_verified_command_reaches_lineage_and_one_accepted_receipt(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"])
     monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")

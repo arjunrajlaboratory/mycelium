@@ -83,8 +83,8 @@ CLI's own step record proves its working directory inside this project, its
 sandboxed run and its exit status. For any other command, Stop logs its
 output provenance as unverified; do not rerun a command or wait on it for that
 reason. An asynchronous command holds Stop, for a few attempts at most, until
-the CLI records its result. Only successful native `write_file` creations or overwrites and
-`edit_file` edits are tracked as edits; other edit tools are not. If an edit
+the CLI records its result. Only successful native `write_file` creations, overwrites or
+appends and `edit_file` edits are tracked as edits; other edit tools are not. If an edit
 callback is missed, a normal Stop recovers this request's verified edits from
 the CLI's step record once, before finalizing. Print mode (`agy -p`) never asks
 for approval: a tool call that needs one is refused without a prompt.

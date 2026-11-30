@@ -18,7 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   profile reuses the App's evidence rules but accepts only CLI conversations
   and reads only the CLI's own conversation store. Lifecycle state lives under
   `.mycelium/antigravity-cli/`. `doctor --profile cli` checks the CLI's edit
-  records. Because `agy -p` runs headless, the new
+  records. `agy` 1.5.20's `write_file` `Append` argument is tracked as an
+  overwrite of its path, without taking the file's bytes from the appended
+  text. Because `agy -p` runs headless, the new
   `lifecycle-audit` CLI profile can be run by an agent without a person at
   the App's window. App and IDE packages still refuse CLI conversations, and
   existing IDE and App installations are unchanged; no migration is needed.

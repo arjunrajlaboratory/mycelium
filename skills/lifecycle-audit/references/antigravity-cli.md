@@ -233,8 +233,10 @@ clean after the run.
 - The sub-agent's hooks refuse it in the log (its transcript missing at first,
   then `No explicit native user-turn identity`), and it leaves no state.
 - Seen in every recorded run and not a failure: the `rm` step's observation is
-  `overlap` with the still-open write step. Stop recovery may list a rejected
-  `.living/` write (bookkeeping paths are never tracked as edits).
+  `overlap` with the still-open write step.
+- `edit_recovery.rejected` is empty. A reason such as `native edit arguments
+  have unrecognised keys` means the CLI has a new edit-argument shape: decode
+  that step with the store reader and report it.
 - Approvals: not applicable (see Approvals below).
 
 ## Approvals

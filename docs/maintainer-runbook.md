@@ -203,10 +203,12 @@ These recipes are for development checks. The release lifecycle audit
   "antigravity-cli", "conversations"))` (or `.edit(...)`). The `init` event
   of the stream names the conversation ID.
 - **`agy` 1.5.20's `write_file` has an `Append` argument** that no App
-  capture showed. The reader refuses it (fail closed), so an append is not
-  tracked, and `doctor --profile cli` then reports one unrecognised edit
-  record. Supporting it needs the append's record shape (kind OVERWRITE, path
-  in field 2, `Content` holding only the appended text, so no content digest).
+  capture showed; the final-commit audit found it. The captured record is a
+  FileEdit of kind OVERWRITE whose path field is `Path`, and `Content` is
+  only the appended text, so the reader accepts exactly that shape without a
+  content digest and refuses every other `Append` combination. A new host
+  argument shows up first as `doctor`'s "unrecognised keys" census reason:
+  capture the real row, then extend the reader for that exact shape.
 - **Probing a new `agy` version:** a throwaway workspace plugin at
   `<ws>/.agents/plugins/<name>/` (a `plugin.json` plus a `hooks.json` keyed by
   the plugin name, run with the plugin directory as cwd) that appends each

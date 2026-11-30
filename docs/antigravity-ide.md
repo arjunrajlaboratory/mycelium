@@ -240,12 +240,13 @@ after any package change.
 - Lifecycle state lives under `.mycelium/antigravity-cli/` and
   `.mycelium/run/antigravity-cli/`. `doctor --profile cli` checks edit records
   in the CLI's own conversation store.
-- `agy` 1.5.20's `write_file` also takes an `Append` argument, which the App
-  captures never showed. An appending `write_file` is not tracked as an edit
-  (the adapter refuses argument keys it has not verified), and afterwards
-  `doctor --profile cli` reports `app_edit_records.status: "unrecognized"`
-  with `native edit arguments have unrecognised keys`. Appends to `.living/`
-  files are bookkeeping and are never tracked as edits anyway.
+- `agy` 1.5.20's `write_file` also takes an `Append` argument, which no App
+  capture has shown. An append is tracked as an edit, recorded as an overwrite
+  of its path. Its `Content` is only the appended text, so the file's
+  resulting bytes are never taken from it: an append recovered at Stop is
+  observed with its bytes unknown. Any other combination (`Append` with
+  `Overwrite: true`, a non-boolean `Append`, or another record kind) is
+  refused as an unrecognised shape.
 - Use the [CLI audit profile](../skills/lifecycle-audit/references/antigravity-cli.md),
   which runs headless, to verify native hook dispatch on the installed package.
   Its [exact recipe](../skills/lifecycle-audit/references/antigravity-cli.md#exact-recipe)

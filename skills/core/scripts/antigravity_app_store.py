@@ -53,7 +53,10 @@ COMMAND_ARGS = frozenset({"CommandLine", "WaitMsBeforeAsync", "toolSummary", "By
 # FileEdit kinds from the App's descriptor: CREATE=1, OVERWRITE=2, EDIT=3. Each
 # edit tool is accepted only with its captured argument keys and kinds.
 EDIT_CREATE, EDIT_OVERWRITE, EDIT_EDIT = 1, 2, 3
-EDIT_TOOLS = {"write_file": (frozenset({"Path", "Content", "Overwrite"}), frozenset({EDIT_CREATE, EDIT_OVERWRITE})),
+# write_file's Append argument was first captured from agy 1.5.20 (an append is recorded as an
+# OVERWRITE of its Path); no App capture has shown it.
+EDIT_TOOLS = {"write_file": (frozenset({"Path", "Content", "Overwrite", "Append"}),
+                             frozenset({EDIT_CREATE, EDIT_OVERWRITE})),
               "edit_file": (frozenset({"Path", "Replacement", "Target"}), frozenset({EDIT_EDIT}))}
 MAX_PAYLOAD = 1024 * 1024
 MAX_FIELDS = 4096
@@ -393,7 +396,8 @@ def _edit_from(cid, step, status, payload, tool_names, expected_path=None):
     """The shared edit validator for callback and recovery evidence.
 
     Only captured shapes are supported: write_file {Path, Content, Overwrite} as
-    CREATE or OVERWRITE, and edit_file {Path, Replacement, Target} as EDIT, each a
+    CREATE or OVERWRITE, write_file {Path, Content, Append: true} as OVERWRITE (agy
+    1.5.20), and edit_file {Path, Replacement, Target} as EDIT, each a
     built-in, terminal, typed FileEdit whose kind (field 1) and path (field 2)
     match the tool and its exact canonical ``Path`` argument. A callback also
     binds the hook's own path (``expected_path``).
@@ -409,13 +413,17 @@ def _edit_from(cid, step, status, payload, tool_names, expected_path=None):
     kind = _one(result, 1, 0, required=False)
     if kind not in kinds:
         raise UnrecognizedShape("native edit kind does not match its tool")
+    append = args.get("Append", False)
+    if not isinstance(append, bool) or (append and (args.get("Overwrite") is True or kind != EDIT_OVERWRITE)):
+        raise UnrecognizedShape("native append arguments do not match a captured append")
     try:
         recorded = _text(result, 2)
     except Unverified as error:  # absent, repeated or non-text path field: format drift
         raise UnrecognizedShape("native edit record has no single text path field") from error
     if recorded != path or not os.path.isabs(path) or os.path.normpath(path) != path:
         raise Unverified("native edit path is not canonical or differs from its arguments")
-    content = args.get("Content") if name == "write_file" else None
+    # An append's Content is only the appended text, so it never proves the file's bytes.
+    content = args.get("Content") if name == "write_file" and not append else None
     try:
         # Only a digest, never the content: it ties a later observed file to these bytes.
         digest = hashlib.sha256(content.encode("utf-8")).hexdigest() if isinstance(content, str) else None
