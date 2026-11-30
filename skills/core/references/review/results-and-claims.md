@@ -263,6 +263,38 @@ optional cleared set:
   `boundary:cross-conclusion`), and name the affected conclusion in the
   summary.
 
+## Split reviews (Half A / Half B)
+
+When the orchestrator dispatches two `results-and-claims` sub-agents (Half A
+and Half B) for a large or multi-analysis scope:
+
+- Build the lightweight claim ledger across every conclusion and
+  shared-document headline claim, cohort definition, and caveat listed in the
+  context pack so shared variables, caveats, and cohort definitions across
+  both halves — including between two shared documents assigned to different
+  halves — stay visible.
+- Run full whole-table scans (§1) and baseline recomputations (§3) only on
+  the output tables assigned to your half, and run per-sentence prose audits
+  (§4) only on your assigned half of conclusions/analyses and on your
+  **assigned shared cross-cutting documents** (for example,
+  `.living/findings/` and manifests for one half, or a combined overview
+  report and `NEXT_STEPS.md` for the other, or your assigned sections —
+  including any assigned mixed or table-free prose sections — when a single
+  overview document is split).
+- Do not audit shared cross-cutting documents assigned to the other half, and
+  do not repeat the table owner's full whole-table scan or equivalent
+  baseline recomputations for a table owned by the other half. When an
+  assigned primary conclusion or assigned shared document cites a table owned
+  by the other half, run only the targeted reads or checks needed to verify a
+  distinct claim, qualifier, or number that the table owner's pass would not
+  cover, or to confirm a concrete cross-half contradiction or shared-artifact
+  propagation that affects your own half.
+- When your half's conclusions or assigned shared documents contradict a
+  conclusion or shared-document claim owned by the other half (or rely on an
+  artifact/caveat the other half exposes), file the cross-half contradiction
+  once naming both sides and let synthesis deduplicate if the other half
+  flagged it too.
+
 ## Skip-flag (false-positive control)
 
 Severity calibration is the point of this review. A top-down critic left to

@@ -351,6 +351,46 @@ def test_review_validator_resolves_from_active_skill_bundle_not_stale_pointer() 
         assert ".mycelium/plugin-root)/skills/core/scripts/validate_review_report.py" not in text
 
 
+def test_split_results_and_claims_partitions_shared_documents() -> None:
+    skill_raw = (PLUGIN_ROOT / "skills" / "review" / "SKILL.md").read_text()
+    skill = " ".join(skill_raw.split())
+    claims = _flat(REVIEW_REFS / "results-and-claims.md")
+    synthesis = _flat(REVIEW_REFS / "synthesis.md")
+
+    # Step 1 context pack indexes the Half A / Half B partition, table-scan
+    # ownership, and shared-document headline claims/cohort definitions/caveats.
+    step1 = " ".join(skill_raw.split("### Step 1", 1)[1].split("### Step 2", 1)[0].split())
+    assert "when `results-and-claims` splits into Half A and Half B" in step1
+    assert "shared-document headline claims, cohort definitions, and caveats" in step1
+    assert "whole-table scans belong to each half" in step1
+
+    # SKILL.md Step 2 retains the split trigger, enforces exclusive ownership of
+    # shared cross-cutting documents (including mixed/table-free overview
+    # prose) and table-scan ownership, while allowing targeted checks for
+    # distinct assigned claims on cross-half tables.
+    assert "dispatch **two** `results-and-claims` sub-agents" in skill
+    assert "Record **one owner** for each output table's whole-table scan" in skill
+    assert "assign each shared document to **one half** rather than letting both halves audit all of them from scratch" in skill
+    assert "mixed or table-free prose section" in skill
+    assert "Neither half audits the other half's assigned shared documents" in skill
+    assert "verify any distinct claim, qualifier, or number" in skill
+    assert ".living/findings/" in skill
+
+    # results-and-claims.md enforces the exclusive Half A / Half B split
+    # contract while keeping shared-doc contradictions and targeted cross-half
+    # verification for distinct assigned claims intact.
+    assert "## Split reviews (Half A / Half B)" in claims
+    assert "between two shared documents assigned to different halves" in claims
+    assert "Do not audit shared cross-cutting documents assigned to the other half" in claims
+    assert "do not repeat the table owner's full whole-table scan" in claims
+    assert "verify a distinct claim, qualifier, or number" in claims
+    assert "cross-half contradiction" in claims
+
+    # synthesis.md deduplicates cross-half contradictions from split runs.
+    assert "Half A and Half B" in synthesis
+    assert "deduplicate any cross-half contradiction flagged from both sides" in synthesis
+
+
 def test_review_context_pack_specifies_runtime_and_table_headers() -> None:
     skill_raw = (PLUGIN_ROOT / "skills" / "review" / "SKILL.md").read_text()
     skill = " ".join(skill_raw.split())
