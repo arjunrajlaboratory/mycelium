@@ -334,7 +334,7 @@ def run_hook(name, data, root, plugin, *, timeout=12, batch=False, last_stop=Fal
         # Base hooks would keep state elsewhere, and dropping the override
         # instead would split the lifecycle lock from other hosts' sessions.
         raise RuntimeError("MYCELIUM_STATE_DIR is set, but the Antigravity adapter keeps lifecycle "
-                           "state only in .mycelium/; unset it in the App or IDE environment")
+                           "state only in .mycelium/; unset it in the IDE, App or `agy` environment")
     script = plugin / "skills/core/hooks" / name
     marker = root / ".mycelium/run" / host / data["session_id"] / "active-session-log.tmp"
     had_marker = marker.is_file()

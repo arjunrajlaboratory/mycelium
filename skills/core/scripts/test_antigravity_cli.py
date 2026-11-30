@@ -101,14 +101,23 @@ def test_cli_exact_native_conversation_is_admitted(home, doubles):
     ("antigravity-app", CLI_ROOT, "transcript_full.jsonl"),
     ("antigravity-ide", CLI_ROOT, "transcript_full.jsonl"),
 ])
-@pytest.mark.parametrize("event", ["PreInvocation", "PostToolUse", "Stop"])
-def test_foreign_native_root_is_refused_before_any_write(home, doubles, host, parts, name, event):
+@pytest.mark.parametrize("event", ["PreInvocation", "PreToolUse", "PostToolUse", "Stop"])
+def test_foreign_native_root_is_refused_before_any_workspace_probe(home, doubles, monkeypatch, host, parts, name,
+                                                                    event):
     home, repo = home
     payload = native_payload(home, repo, parts, name=name)
     payload = dict(stop(payload), stepIdx=2, toolCall={"name": "run_command", "args": {"CommandLine": "true"}})
     before_repo, before_home = tree(repo), tree(home)
+    probes = []
+    for probe in ("roots_for", "read_state", "durable_lock"):
+        monkeypatch.setattr(ag, probe, lambda *a, _probe=probe, **k: probes.append(_probe))
     with pytest.raises(ValueError):
-        ag.dispatch(event, payload, host=host)
+        if event == "PreToolUse":
+            ag.pre_tool_use(payload, host=host)
+        else:
+            ag.dispatch(event, payload, host=host)
+    # Host proof comes first: no workspace probe, state read or lock, and nothing written.
+    assert probes == []
     assert tree(repo) == before_repo and tree(home) == before_home and doubles == []
 
 
@@ -165,6 +174,18 @@ def test_cli_command_recorded_only_in_the_app_store_is_unresolved(native):
     assert "Antigravity App" not in unresolved["5"]
 
 
+def test_malformed_cli_pending_binding_is_refused_and_retained(native):
+    home, repo, payload, calls, db = native
+    path = repo / ".mycelium/antigravity-cli" / CID / "native-state.json"
+    value = json.loads(path.read_text())
+    value["turns"]["0"]["app_pending"] = {"5": {"command": COMMAND}}  # no call_id
+    path.write_text(json.dumps(value))
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="pending App command"):
+        cli_host("Stop", stop(payload))
+    assert path.read_bytes() == before
+
+
 def test_app_never_reads_the_cli_store(home, doubles):
     home, repo = home
     payload = native_payload(home, repo, APP_ROOT)
@@ -191,6 +212,26 @@ def test_verified_cli_edit_is_tracked(native, name, kind, args):
     cli_host("PostToolUse", post(payload, 7, name, args))
     assert [(n, d["tool_input"]) for _, n, d in calls] == [
         ("mycelium-activity-tracker.sh", {"file_path": target}), ("mycelium-io-observer.sh", {"file_path": target})]
+
+
+@pytest.mark.parametrize("name,kind,args", [
+    ("write_file", store.EDIT_CREATE, None),
+    ("edit_file", store.EDIT_EDIT, "replace"),
+])
+def test_cli_edit_recorded_only_in_the_app_store_is_not_tracked(native, name, kind, args):
+    home, repo, payload, calls, db = native
+    target = str(repo / "sub/notes.md")
+    args = {"Path": target, "Replacement": "new", "Target": "old"} if args == "replace" else edit_args(target)
+    app_db = Store(home)  # the App's store holds a matching edit row; the CLI's has none
+    try:
+        app_db.put(7, edit_payload(target, name=name, kind=kind, args=args))
+        cli_host("PostToolUse", post(payload, 7, name, args))
+        assert "mycelium-activity-tracker.sh" not in [n for _, n, _ in calls]
+        calls.clear()
+        cli_host("Stop", stop(payload))  # Stop recovery must not fall back to the App's store either
+    finally:
+        app_db.close()
+    assert "mycelium-activity-tracker.sh" not in [n for _, n, _ in calls]
 
 
 def test_cli_edit_shape_warning_names_the_cli_profile(native):
@@ -323,6 +364,25 @@ def test_cli_edit_credited_by_stop_recovery_uses_the_cli_store_and_batch(cli_pro
     assert (obs["status"], obs["outcome"]) == ("edit", "success"), obs
     assert [c["path"] for c in obs["changes"]["edited"]] == ["notes.txt"]
     assert cli_state(repo)["edit_recovery"]["status"] == "complete"
+
+
+def test_cli_stop_recovery_never_credits_an_edit_completed_only_in_the_app_store(cli_project):
+    home, repo, payload, db, session = cli_project
+    target = repo / "notes.txt"
+    call = {"stepIdx": 7, "toolCall": {"name": "write_file", "args": edit_args(str(target))}}
+    run_wrapper(json.dumps(dict(payload, **call)), host=ag.CLI_HOST, env={"HOME": str(home)})
+    db.put(7, edit_payload(str(target), step=7), status=2)  # the CLI's own row never completes
+    cli_host("PostToolUse", dict(payload, error="", **call))
+    target.write_text("synthetic content")
+    app_db = Store(home)  # the App's store holds the same conversation and step, completed
+    try:
+        app_db.put(7, edit_payload(str(target), step=7))
+        append(Path(payload["transcriptPath"]), step_index=7, source="MODEL", type="GENERIC", status="DONE")
+        cli_host("Stop", stop(payload))
+    finally:
+        app_db.close()
+    observations = io.observations_path(repo / ".mycelium", ag.CLI_HOST, session)
+    assert [o for o in io._read_lines(observations) if o.get("status") == "edit"] == []
 
 
 def test_cli_stop_recovery_observes_an_edit_file_with_its_bytes_unknown(cli_project):

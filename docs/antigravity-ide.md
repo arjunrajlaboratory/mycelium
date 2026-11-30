@@ -213,11 +213,13 @@ PY=/absolute/python3            # interpreter the hooks will use (venv allowed)
 python3 tools/antigravity.py install --profile cli \
   --destination "$WS/.agents/plugins/mycelium" --python "$PY"
 python3 tools/antigravity.py doctor --profile cli \
-  --destination "$WS/.agents/plugins/mycelium" --workspace "$WS"
+  --destination "$WS/.agents/plugins/mycelium"
 ```
 
 Run `agy` from `$WS` with the sandbox on (`agy --sandbox`, or the sandbox
-enabled in the CLI's settings). Commands are credited only from a sandboxed
+enabled in the CLI's settings) and ask it to set up Mycelium. Then rerun
+`doctor` with `--workspace "$WS"` to confirm opt-in; before initialization it
+reports `Git root has no .living opt-in`. Commands are credited only from a sandboxed
 step record, as in the App. Update, removal, Git-ignore and backup behavior
 are the App profile's, with `--profile cli`. Start a new `agy` conversation
 after any package change.
@@ -229,8 +231,8 @@ after any package change.
 - `agy` also loads global plugins from `~/.gemini/config/plugins`, the IDE
   profile's default destination. A workspace package named `mycelium` takes
   the place of a global plugin of the same name, so only the CLI package runs
-  (observed on `agy` 1.5.16). In a workspace without one, a global IDE or App
-  package refuses every CLI conversation and logs the refusal in
+  (observed on `agy` 1.5.16). In a workspace without one, a global Mycelium
+  package for another profile (normally the IDE's) refuses every CLI conversation and logs the refusal in
   `~/.gemini/antigravity-cli/cli.log`; that is expected.
 - Print mode (`agy -p`) never asks for approval: a tool call that needs one is
   refused without a prompt and the run still exits 0. Never use

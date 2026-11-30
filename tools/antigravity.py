@@ -291,16 +291,22 @@ def app_edit_records(profile="app"):
     """
     reader = SOURCE_ROOT / "skills/core/scripts/antigravity_app_store.py"
     root = profile_spec(profile)["store_root"]
+    write_bytecode = sys.dont_write_bytecode
     try:
+        sys.dont_write_bytecode = True  # a read-only diagnostic leaves the checkout untouched
         spec = importlib.util.spec_from_file_location("mycelium_antigravity_app_store", reader)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         return module.edit_shape_report(root=root) if root else module.edit_shape_report()
     except Exception as error:  # a diagnostic must not break the identity report
         return {"status": "unavailable", "reason": f"{type(error).__name__}: {error}"[:300]}
+    finally:
+        sys.dont_write_bytecode = write_bytecode
 
 
-def doctor(destination, *, workspace=None, profile="ide"):
+def doctor(destination, *, workspace=None, profile="ide", edit_records=True):
+    """Package identity (plus workspace readiness). EDIT_RECORDS adds the native edit-record
+    census, a diagnostic that snapshots recent stores; package operations skip it."""
     target = package_target(destination, profile)
     if not target.is_dir():
         return {"ok": False, "reason": "Package is not installed", "root": str(target)}
@@ -330,7 +336,7 @@ def doctor(destination, *, workspace=None, profile="ide"):
             "live_validation": "Package identity only; requires a separate natural-dispatch receipt"}
     if profile != "ide":
         report["profile"] = profile
-    if profile in WORKSPACE_PROFILES and content_ok:
+    if profile in WORKSPACE_PROFILES and content_ok and edit_records:
         report["app_edit_records"] = app_edit_records(profile)
         if report["app_edit_records"]["status"] == "unrecognized":
             report.setdefault("warnings", []).append(
@@ -344,7 +350,7 @@ def doctor(destination, *, workspace=None, profile="ide"):
 
 
 def require_owned(target, *, repair_permissions=False, profile="ide"):
-    report = doctor(target, profile=profile)
+    report = doctor(target, profile=profile, edit_records=False)
     if not report["ok"] and not (repair_permissions and report.get("content_ok")):
         raise ValueError("Refusing to replace/remove an unowned or modified package: " + json.dumps(report))
     return report
@@ -448,8 +454,8 @@ def install(destination, *, python=Path(sys.executable), source=SOURCE, dry_run=
     if dry_run:
         return {"dry_run": True, "target": str(target), "file_count": len(files)}
     if (target.exists() and (target / OWNERSHIP).read_bytes() == files[OWNERSHIP][0]
-            and doctor(target, profile=profile)["ok"]):
-        return doctor(target, profile=profile)
+            and doctor(target, profile=profile, edit_records=False)["ok"]):
+        return doctor(target, profile=profile, edit_records=False)
     target.parent.mkdir(parents=True, exist_ok=True)
     make_managed_dir(staging_parent, profile)
     stage = Path(tempfile.mkdtemp(prefix="candidate-", dir=staging_parent))
@@ -480,7 +486,7 @@ def install(destination, *, python=Path(sys.executable), source=SOURCE, dry_run=
     finally:
         if stage.exists() and not retain:
             shutil.rmtree(stage)
-    result = doctor(target, profile=profile)
+    result = doctor(target, profile=profile, edit_records=False)
     if (backup and profile in WORKSPACE_PROFILES and not repair_permissions and result["ok"]
             and is_exact_owned_generation(backup)):
         # The new generation is verified and the displaced one, inventoried just

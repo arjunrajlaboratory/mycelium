@@ -210,3 +210,19 @@ def test_installed_cli_hook_command_runs_with_exact_cli_identity_and_refuses_the
     assert (workspace / ".mycelium/run/antigravity-cli" / f"{CID}-turn-0/active-session-log.tmp").is_file()
     assert not (workspace / ".mycelium/antigravity-app").exists()
     assert package.doctor(target, workspace=workspace, profile="cli")["ok"]
+
+
+@pytest.mark.parametrize("profile", ["app", "cli"])
+def test_package_operations_never_scan_native_history(workspace, tmp_path, monkeypatch, profile):
+    # The edit-record census snapshots up to 20 native stores; it is a diagnostic for an
+    # explicit doctor run and never decides ownership, so install and uninstall skip it.
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    scans = []
+    monkeypatch.setattr(package, "app_edit_records", lambda *a, **k: scans.append(a) or {"status": "unavailable"})
+    target = cli_target(workspace)
+    package.install(target, python=PYTHON, profile=profile)
+    package.install(target, python=PYTHON, profile=profile)  # unchanged reinstall
+    package.uninstall(target, dry_run=True, profile=profile)
+    assert scans == []
+    assert package.doctor(target, profile=profile)["app_edit_records"]["status"] == "unavailable"
+    assert len(scans) == 1

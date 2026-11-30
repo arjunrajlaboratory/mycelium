@@ -29,7 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checks.** The App (and now CLI) edit-record diagnostic imported the
   workspace package's own store reader; it now uses this checkout's reader.
   A workspace package and its manifest are repository-controlled, so a
-  matching hash never made that code trusted.
+  matching hash never made that code trusted. That census, which snapshots
+  recent native stores, now runs only for an explicit `doctor`, not inside
+  `install` or `uninstall` ownership checks.
 - **Antigravity App guidance on unverifiable commands.** It said such a
   command leaves the work cycle unfinalized; Stop actually logs its output
   provenance as unverified and continues. The guidance now says so and tells

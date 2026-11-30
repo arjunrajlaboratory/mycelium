@@ -161,10 +161,11 @@ The CLI package is also workspace-local, with its own profile:
 python3 tools/antigravity.py install --profile cli \
   --destination /absolute/project/.agents/plugins/mycelium --python /absolute/python3
 python3 tools/antigravity.py doctor --profile cli \
-  --destination /absolute/project/.agents/plugins/mycelium --workspace /absolute/project
+  --destination /absolute/project/.agents/plugins/mycelium
 ```
 
-Run `agy --sandbox` from the project. See the [CLI section](docs/antigravity-ide.md#antigravity-cli-agy-separate-profile)
+Run `agy --sandbox` from the project and ask it to set up Mycelium. Then rerun
+`doctor` with `--workspace /absolute/project` to confirm opt-in. See the [CLI section](docs/antigravity-ide.md#antigravity-cli-agy-separate-profile)
 for its limits.
 
 **Antigravity IDE (development preview):**

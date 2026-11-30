@@ -187,7 +187,7 @@ These recipes are for development checks. The release lifecycle audit
   `~/.gemini/config/plugins` (the IDE profile's default destination) as well
   as the workspace's. A workspace package named `mycelium` replaces a global
   `mycelium` (1.5.16 then loads one hooks file, not two). Without one, a global
-  IDE or App package refuses every CLI event (`outside the exact Antigravity
+  Mycelium package for another profile (normally the IDE's) refuses every CLI event (`outside the exact Antigravity
   ... native root`) and logs it: expected noise, not a CLI-package failure.
   `agy plugin list` shows only global plugins.
 - **The stream's `init` tool list is not the model's tool names.** On 1.5.16
@@ -207,7 +207,9 @@ These recipes are for development checks. The release lifecycle audit
   An App or CLI package and its ownership manifest both live in the user's
   repository, so a matching hash proves consistency, not trust. `doctor`
   reads native records with the checkout's `antigravity_app_store.py`, as its
-  lifecycle-state check already did.
+  lifecycle-state check already did. That edit-record census copies recent
+  native stores, so only an explicit `doctor` runs it; `install` and
+  `uninstall` ownership checks skip it.
 
 ## 3. Reviews
 
