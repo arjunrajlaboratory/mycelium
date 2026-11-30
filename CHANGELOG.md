@@ -23,6 +23,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the App's window. App and IDE packages still refuse CLI conversations, and
   existing IDE and App installations are unchanged; no migration is needed.
 
+### Changed
+
+- **Split `results-and-claims` reviews now partition shared cross-cutting
+  documents and table-scan ownership between Half A and Half B.** When
+  `/mycelium:review` dispatches two `results-and-claims` sub-agents for large
+  or multi-analysis scopes, Step 1 indexes shared-document headline claims,
+  cohort definitions, and caveats (`path:line`) alongside the explicit
+  partition, assigning each shared document (`.living/findings/`,
+  `ANALYSIS_MANIFEST.md`, `DATA_MANIFEST.md`, combined overview HTML/PDF
+  reports, slide decks, `NEXT_STEPS.md`) and each output table's full
+  whole-table scan to one half (when splitting a single large overview
+  document, every section — including mixed or table-free prose — is assigned
+  to exactly one half). Both halves keep the full conclusion and
+  shared-document claim index in view to catch cross-half contradictions
+  (including between shared documents) and may still run targeted checks on a
+  cross-half table for any distinct claim or qualifier in an assigned
+  conclusion or shared document.
+
 ### Fixed
 
 - **`tools/antigravity.py doctor` no longer runs code from the package it
