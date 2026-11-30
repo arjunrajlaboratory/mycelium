@@ -2879,8 +2879,9 @@ def hook(state_dir: Path, repo_root: Path, host: str, raw: str) -> int:
                     # recorded, but never credited to this call as its own.
                     edit_result = "unknown"
         response = payload.get("tool_response")
-        # Only the Antigravity App adapter sets these; a native response never can.
-        adapter = response if host == "antigravity-app" and isinstance(response, dict) else {}
+        # Only the Antigravity App and CLI adapters set these; a native response never can.
+        adapter = (response if host in {"antigravity-app", "antigravity-cli"} and isinstance(response, dict)
+                   else {})
         expected = adapter.get(EXPECTED_SHA256_KEY)
         post(state_dir, host=host, session=session, call_id=call_id, tool=tool, agent=agent,
              repo_root=repo_root if edited is not None else None, edited=edited,

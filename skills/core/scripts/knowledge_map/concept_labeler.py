@@ -119,7 +119,7 @@ def _resolve_agent_cli(explicit_bin: str | None = None) -> tuple[list[str], str]
     # MYCELIUM_AGENT_CLI does not opt out); it never overrides an explicit
     # MYCELIUM_HOOK_HOST=claude or codex, or a binary passed by the caller.
     host = os.environ.get("MYCELIUM_HOOK_HOST")
-    if host in {"antigravity-ide", "antigravity-app"} or (
+    if host in {"antigravity-ide", "antigravity-app", "antigravity-cli"} or (
             host not in {"claude", "codex"} and not explicit_bin and
             (Path(__file__).resolve().parents[4] / ".antigravity-host").is_file()):
         return None

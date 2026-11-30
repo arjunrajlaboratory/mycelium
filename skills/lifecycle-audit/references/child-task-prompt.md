@@ -30,6 +30,14 @@ Host substitutions:
   only if the App exposes one; otherwise record N/A and the observed limitation.
   Capture native evidence and accepted Stop receipts as specified in
   `antigravity-app.md`, not the IDE profile.
+- **Antigravity CLI** (`agy`): the App's tools and arguments; commands use
+  `run_command` in the CLI sandbox (`agy --sandbox`) without `BypassSandbox`.
+  Deletion uses the narrow `rm -- MYCELIUM_HOOK_AUDIT_DISPOSABLE.tmp`
+  exception, since neither edit tool unlinks. Use a coding child only if the
+  CLI exposes one; otherwise record N/A and the observed limitation. Print mode
+  never prompts: a refused tool call shows only in the event stream. Capture
+  native evidence and accepted Stop receipts as specified in
+  `antigravity-cli.md`.
 
 Probe substitutions — the launcher selects these per the protocol's "Probe
 selection" section and must ensure the positive entry point exists in the
@@ -113,7 +121,8 @@ Launcher notes:
 
 - Capture the full event stream, not only the final message. Claude Code
   print mode returns only the last message; prefer `--output-format
-  stream-json` there. `codex exec` prints the full stream by default.
+  stream-json` there. `codex exec` prints the full stream by default. For
+  `agy`, use `--output-format stream-json` with `-p` as the last flag.
 - The subagent-probe verification is owned by the launcher: after natural
   Stop, confirm the primary session's marker, owner token, active log,
   baselines, and raw lineage were not consumed or duplicated by the child

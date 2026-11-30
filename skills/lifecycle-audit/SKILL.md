@@ -2,7 +2,7 @@
 name: lifecycle-audit
 description: >
   Run a black-box Mycelium lifecycle smoke test through a real Claude Code or
-  Codex CLI task, or an Antigravity IDE or App conversation. Use after plugin installation, hook, SessionStart,
+  Codex CLI task, or an Antigravity IDE, App, or CLI (agy) conversation. Use after plugin installation, hook, SessionStart,
   PostToolUse, Stop, activity tracking, handoff, or data-lineage changes; when
   automatic hooks appear not to fire; or before merging cross-host lifecycle
   work. Verify installed-build identity, natural dispatch, state transitions,
@@ -16,7 +16,9 @@ Resolve bundled paths relative to the Mycelium plugin root, two directories
 above this `SKILL.md`. Read `references/audit-protocol.md` completely before
 launching a host process. For Antigravity IDE, also read
 `references/antigravity-ide.md` completely; for the Antigravity App, read
-`references/antigravity-app.md` completely. Preserve the canonical probes while
+`references/antigravity-app.md` completely; for the Antigravity CLI (`agy`),
+read `references/antigravity-cli.md` and `references/antigravity-app.md`
+completely. Preserve the canonical probes while
 using that host's native event and evidence profile.
 
 This is a black-box integration audit. A manually invoked hook can diagnose hook
@@ -31,8 +33,8 @@ dispatched the hook.
   analytical project, capture a baseline and prohibit scientific code, data,
   output, report, and pre-existing `.living` edits.
 - Confirm the requested host is installed. For a CLI, inspect current help
-  rather than guessing flags; for Antigravity use the actual IDE or App under
-  test and its own native tools.
+  rather than guessing flags; for Antigravity use the actual IDE, App or CLI
+  under test and its own native tools.
 - Freeze the source checkout and installed artifact for the entire host run.
   Do not edit, reinstall, or replace an exercised hook while its process may be
   reading it.

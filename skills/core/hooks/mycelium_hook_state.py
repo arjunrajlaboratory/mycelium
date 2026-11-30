@@ -827,18 +827,18 @@ class State:
         if not valid_session_id(sid):
             raise OpFailed
         host = self.host
-        if host not in {"claude", "codex", "antigravity-ide", "antigravity-app"}:
+        if host not in {"claude", "codex", "antigravity-ide", "antigravity-app", "antigravity-cli"}:
             raise OpFailed
 
         run_state = f"{shared}/run/{host}/{sid}"
         flat_marker_file = shared + "/active-session-log.tmp"
         # Rolling-upgrade compatibility: a task started by the prior build
         # may still own the flat transaction. Route only an exact owner match.
-        # Antigravity App never wrote the flat layout, and its session
-        # identities can equal another Antigravity host's, so it never adopts
-        # flat state.
+        # The Antigravity App and CLI never wrote the flat layout, and their
+        # session identities can equal another Antigravity host's, so they
+        # never adopt flat state.
         if (
-            host != "antigravity-app"
+            host not in {"antigravity-app", "antigravity-cli"}
             and not exists(run_state)
             and not islink(run_state)
             and isfile(flat_marker_file)

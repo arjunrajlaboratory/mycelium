@@ -29,6 +29,9 @@ import stat
 import tempfile
 import time
 
+# The App's store. The Antigravity CLI keeps the same schema and wire shape under
+# its own root (~/.gemini/antigravity-cli/conversations, agy 1.5.16); callers pass
+# their host profile's root explicitly, so one host never reads another's store.
 STORE_ROOT = (".gemini", "antigravity", "conversations")
 USER_VERSION = 1
 COLUMNS = {"idx", "step_type", "status", "step_payload", "step_format"}
@@ -171,8 +174,8 @@ def _int32(value):
 
 # ---- Exact store access ------------------------------------------------------------------------
 
-def store_path(cid):
-    return Path.home().joinpath(*STORE_ROOT, f"{cid}.db")
+def store_path(cid, root=None):
+    return Path.home().joinpath(*(root or STORE_ROOT), f"{cid}.db")
 
 
 def _check_owned(path, *, directory=False):
@@ -242,9 +245,9 @@ def _snapshot(path, directory):
     raise Unverified("native store kept changing during its snapshot")
 
 
-def _session(cid, work):
+def _session(cid, work, root=None):
     """Run work(connection) on a query-only connection to a private snapshot of the exact store."""
-    path = store_path(cid)
+    path = store_path(cid, root)
     directory = None
     try:
         before = _validate(path)
@@ -282,14 +285,14 @@ def _session(cid, work):
     return result
 
 
-def read_row(cid, step):
+def read_row(cid, step, root=None):
     """(status, payload bytes) for exactly one native step row, or Unverified."""
     if not isinstance(step, int) or isinstance(step, bool) or step < 0:
         raise Unverified("invalid native step index")
     rows = _session(cid, lambda connection: connection.execute(
         "SELECT step_type, status, step_format, length(step_payload), "
         "CASE WHEN length(step_payload) <= ? THEN step_payload END FROM steps WHERE idx = ? LIMIT 2",
-        (MAX_PAYLOAD, step)).fetchall())
+        (MAX_PAYLOAD, step)).fetchall(), root)
     if not rows:
         raise Unverified("native step row missing")
     if len(rows) != 1:
@@ -309,9 +312,9 @@ def command_args_supported(args):
             args.get("IsDaemon", False) is False)
 
 
-def _tool_step(cid, step, tool_name, expected_type):
+def _tool_step(cid, step, tool_name, expected_type, root=None):
     """Read one exact row, then apply the shared identity checks."""
-    status, payload = read_row(cid, step)
+    status, payload = read_row(cid, step, root)
     return _decode_tool(cid, step, status, payload, {tool_name}, expected_type)[1:]
 
 
@@ -361,9 +364,9 @@ def _decode_tool(cid, step, status, payload, tool_names, expected_type):
     return name, call_id, args, fields(_one(typed, 2, 2)), response, source_step
 
 
-def command(cid, step, expected):
-    """Verified {call_id, cwd, exit_code, source_step} for one exact App run_command step."""
-    call_id, args, result, response, source_step = _tool_step(cid, step, "run_command", RUN_COMMAND_TYPE)
+def command(cid, step, expected, *, root=None):
+    """Verified {call_id, cwd, exit_code, source_step} for one exact App or CLI run_command step."""
+    call_id, args, result, response, source_step = _tool_step(cid, step, "run_command", RUN_COMMAND_TYPE, root)
     if not command_args_supported(args) or args.get("CommandLine") != expected:
         raise Unverified("native command arguments differ from the hook call")
     exit_code = _int32(_one(result, 1, 0, required=False) or 0)
@@ -422,11 +425,11 @@ def _edit_from(cid, step, status, payload, tool_names, expected_path=None):
             "content_sha256": digest}
 
 
-def edit(cid, step, tool_name, expected_path):
-    """Verified edit evidence for one exact App PostToolUse callback."""
+def edit(cid, step, tool_name, expected_path, *, root=None):
+    """Verified edit evidence for one exact App or CLI PostToolUse callback."""
     if tool_name not in EDIT_TOOLS:
         raise Unverified("unsupported native edit tool")
-    status, payload = read_row(cid, step)
+    status, payload = read_row(cid, step, root)
     return _edit_from(cid, step, status, payload, {tool_name}, expected_path)
 
 
@@ -439,7 +442,7 @@ SCAN_SECONDS = 2.0
 MAX_SCAN_REASONS = 32
 
 
-def recover_edits(cid, after, through, *, seconds=SCAN_SECONDS):
+def recover_edits(cid, after, through, *, seconds=SCAN_SECONDS, root=None):
     """Committed verified edits with ``after < idx <= through``, from one read-only snapshot.
 
     Returns {"status": "complete" | "truncated", "edits": [...], "rejected": {idx: reason}}.
@@ -485,7 +488,7 @@ def recover_edits(cid, after, through, *, seconds=SCAN_SECONDS):
             status = "truncated"
         return status, rows
 
-    status, rows = _session(cid, scan)
+    status, rows = _session(cid, scan, root)
     edits, rejected = [], {}
     for idx, row_status, size, payload, copies in rows:
         try:
@@ -506,8 +509,8 @@ MAX_SHAPE_CONVERSATIONS = 20
 MAX_SHAPE_ROWS = 200
 
 
-def edit_shape_report(*, max_conversations=MAX_SHAPE_CONVERSATIONS, max_rows=MAX_SHAPE_ROWS):
-    """Read-only census of completed built-in edit rows in the newest App stores.
+def edit_shape_report(*, max_conversations=MAX_SHAPE_CONVERSATIONS, max_rows=MAX_SHAPE_ROWS, root=None):
+    """Read-only census of completed built-in edit rows in the newest App (or ROOT) stores.
 
     status: "unavailable" (no readable store), "no-evidence" (no completed edit
     rows yet), "recognized" (every edit row has the assumed FileEdit shape), or
@@ -516,7 +519,7 @@ def edit_shape_report(*, max_conversations=MAX_SHAPE_CONVERSATIONS, max_rows=MAX
     import uuid
     report = {"status": "unavailable", "conversations_scanned": 0, "edit_rows": 0,
               "recognized": 0, "unrecognized": 0, "reasons": {}, "assumed_type": FILE_EDIT_TYPE}
-    directory = Path.home().joinpath(*STORE_ROOT)
+    directory = Path.home().joinpath(*(root or STORE_ROOT))
     try:
         if directory.is_symlink() or not directory.is_dir():
             return report
@@ -536,7 +539,7 @@ def edit_shape_report(*, max_conversations=MAX_SHAPE_CONVERSATIONS, max_rows=MAX
                 "SELECT idx, status, step_payload FROM steps WHERE step_type = ? AND step_format = ? "
                 "AND status = ? AND length(step_payload) <= ? AND (instr(step_payload, ?) > 0 OR "
                 "instr(step_payload, ?) > 0) ORDER BY idx DESC LIMIT ?",
-                (STEP_GENERIC, STEP_FORMAT, STATUS_DONE, MAX_PAYLOAD, *names, max_rows)).fetchall())
+                (STEP_GENERIC, STEP_FORMAT, STATUS_DONE, MAX_PAYLOAD, *names, max_rows)).fetchall(), root)
         except Unverified:
             continue
         report["conversations_scanned"] += 1

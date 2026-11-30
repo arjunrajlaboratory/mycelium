@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Antigravity CLI (`agy`) host profile.** `tools/antigravity.py install
+  --profile cli` installs a workspace-local package
+  (`<workspace>/.agents/plugins/<name>`, owner `mycelium-antigravity-cli`)
+  whose hooks run as host `antigravity-cli`. The CLI sends the App's hook
+  payloads and tool names and keeps the App's step-store format under its own
+  data root (`~/.gemini/antigravity-cli`; verified on `agy` 1.5.16, live audit on 1.5.20), so the
+  profile reuses the App's evidence rules but accepts only CLI conversations
+  and reads only the CLI's own conversation store. Lifecycle state lives under
+  `.mycelium/antigravity-cli/`. `doctor --profile cli` checks the CLI's edit
+  records. Because `agy -p` runs headless, the new
+  `lifecycle-audit` CLI profile can be run by an agent without a person at
+  the App's window. App and IDE packages still refuse CLI conversations, and
+  existing IDE and App installations are unchanged; no migration is needed.
+
+### Fixed
+
+- **`tools/antigravity.py doctor` no longer runs code from the package it
+  checks.** The App (and now CLI) edit-record diagnostic imported the
+  workspace package's own store reader; it now uses this checkout's reader.
+  A workspace package and its manifest are repository-controlled, so a
+  matching hash never made that code trusted.
+- **Antigravity App guidance on unverifiable commands.** It said such a
+  command leaves the work cycle unfinalized; Stop actually logs its output
+  provenance as unverified and continues. The guidance now says so and tells
+  the model not to rerun or wait on the command for that reason.
+
 ## [0.11.0] - 2026-11-29
 
 ### Added

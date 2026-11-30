@@ -915,7 +915,7 @@ def _agent_cli_command() -> tuple[list[str], str]:
     # MYCELIUM_AGENT_CLI does not opt out); it never overrides an explicit
     # MYCELIUM_HOOK_HOST=claude or codex.
     host = os.environ.get("MYCELIUM_HOOK_HOST")
-    if host in {"antigravity-ide", "antigravity-app"} or (
+    if host in {"antigravity-ide", "antigravity-app", "antigravity-cli"} or (
             host not in {"claude", "codex"} and
             (Path(__file__).resolve().parents[3] / ".antigravity-host").is_file()):
         raise FileNotFoundError("Antigravity uses its selected model; use --summary-heuristic or author the summary in Antigravity")
