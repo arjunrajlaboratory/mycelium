@@ -721,7 +721,8 @@ mycelium_cleanup_accepted_scoped_state() {
   # the native adapter can reconcile it without dispatching Stop again.
   local antigravity_host
   antigravity_host=$(mycelium_hook_host)
-  if [[ "$antigravity_host" == "antigravity-ide" || "$antigravity_host" == "antigravity-app" ]]; then
+  if [[ "$antigravity_host" == antigravity-ide || "$antigravity_host" == antigravity-app \
+        || "$antigravity_host" == antigravity-cli ]]; then
     python3 "$HERE/../scripts/antigravity_hooks.py" --record-accepted-stop \
       "$REPO_ROOT" "$HOST_SESSION_ID" "$antigravity_host"
   fi

@@ -20,8 +20,8 @@
 # Output: Silent (no stdout, no additionalContext).
 # Env override: MYCELIUM_DATA_HELPER may point at an alternate event extractor.
 # Strict capture: only the durable Antigravity adapters set
-# MYCELIUM_STRICT_CAPTURE=1 with MYCELIUM_HOOK_HOST=antigravity-ide or
-# antigravity-app. Then a missing or failing extractor in an owned transaction
+# MYCELIUM_STRICT_CAPTURE=1 with MYCELIUM_HOOK_HOST=antigravity-ide,
+# antigravity-app or antigravity-cli. Then a missing or failing extractor in an owned transaction
 # exits nonzero with its diagnostic on stderr, so the adapter retains an
 # unresolved outcome instead of the skip record other hosts get (the adapter
 # reports that gap itself). Every other host keeps the fail-open behavior
@@ -34,7 +34,8 @@ source "$HERE/mycelium-hook-lib.sh"
 
 STRICT_CAPTURE=0
 if [[ "${MYCELIUM_STRICT_CAPTURE:-}" == "1" ]] \
-  && [[ "$(mycelium_hook_host)" == "antigravity-ide" || "$(mycelium_hook_host)" == "antigravity-app" ]]; then
+  && [[ "$(mycelium_hook_host)" == antigravity-ide || "$(mycelium_hook_host)" == antigravity-app \
+        || "$(mycelium_hook_host)" == antigravity-cli ]]; then
   STRICT_CAPTURE=1
 fi
 # The block below silences stderr; strict diagnostics, and the shared

@@ -39,7 +39,7 @@ For analysis, report generation, idea brainstorming, and code review, direct the
 
 **Purpose**: Scaffold a new or existing repo into a mycelium-enabled living repository.
 
-**Antigravity IDE or App**: Use the short, executable sequence in
+**Antigravity IDE, App or CLI**: Use the short, executable sequence in
 `skills/core/references/antigravity-init.md` for an authorized initial scaffold.
 The shared initializer already creates the structure, manifests, guidance,
 core convention packs and skillpacks directory listed below; do those once.

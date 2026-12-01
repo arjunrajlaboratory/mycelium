@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Antigravity CLI (`agy`) host profile.** `tools/antigravity.py install
+  --profile cli` installs a workspace-local package
+  (`<workspace>/.agents/plugins/<name>`, owner `mycelium-antigravity-cli`)
+  whose hooks run as host `antigravity-cli`. The CLI sends the App's hook
+  payloads and tool names and keeps the App's step-store format under its own
+  data root (`~/.gemini/antigravity-cli`; verified on `agy` 1.5.16, live audit on 1.5.20), so the
+  profile reuses the App's evidence rules but accepts only CLI conversations
+  and reads only the CLI's own conversation store. Lifecycle state lives under
+  `.mycelium/antigravity-cli/`. `doctor --profile cli` checks the CLI's edit
+  records. `agy` 1.5.20's `write_file` `Append` argument is tracked as an
+  overwrite of its path, without taking the file's bytes from the appended
+  text. Because `agy -p` runs headless, the new
+  `lifecycle-audit` CLI profile can be run by an agent without a person at
+  the App's window. App and IDE packages still refuse CLI conversations, and
+  existing IDE and App installations are unchanged; no migration is needed.
+
 ### Changed
 
 - **Split `results-and-claims` reviews now partition shared cross-cutting
@@ -54,6 +72,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   guidance direct every specialist to use that recorded isolated invocation
   and schema preview instead of burning calls on `ModuleNotFoundError` or
   guessed column names.
+
+### Fixed
+
+- **`tools/antigravity.py doctor` no longer runs code from the package it
+  checks.** The App (and now CLI) edit-record diagnostic imported the
+  workspace package's own store reader; it now uses this checkout's reader.
+  A workspace package and its manifest are repository-controlled, so a
+  matching hash never made that code trusted. That census, which snapshots
+  recent native stores, now runs only for an explicit `doctor`, not inside
+  `install` or `uninstall` ownership checks. When the installed reader is not
+  this checkout's, the census reports `inconclusive` instead of describing
+  what this checkout, rather than the installed hooks, recognises.
+- **Antigravity App appends are tracked.** The App's `write_file` also
+  sends `Append: true`; the reader refused that argument, so App appends went
+  untracked and Stop recovery rejected them. Both hosts now accept the exact
+  captured append shape, with the file's bytes unknown at Stop recovery.
+- **Antigravity App guidance on unverifiable commands.** It said such a
+  command leaves the work cycle unfinalized; Stop actually logs its output
+  provenance as unverified and continues. The guidance now says so and tells
+  the model not to rerun or wait on the command for that reason.
 
 ## [0.11.0] - 2026-11-29
 
