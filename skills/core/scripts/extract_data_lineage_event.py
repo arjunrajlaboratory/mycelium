@@ -4,7 +4,7 @@
 Invoked by mycelium-data-tracker.sh after each Bash tool call. Detects
 analysis invocations (python/R/Rscript/jupyter/uv-run/poetry-run/conda-run,
 including inline -c and -e) and pipeline runners (`bash`/`sh` scripts,
-`./run.sh`, snakemake, sbatch, `nextflow run`), extracts script source, regex-scans for data
+`./run.sh`, snakemake, sbatch, `nextflow run`, `dvc repro`), extracts script source, regex-scans for data
 I/O and seeds, SHAs the script and the touched files AT EXECUTION TIME.
 
 If the command isn't an analysis or its script is unreadable, exits 0 silently.
@@ -246,15 +246,16 @@ RX_JUPYTER_SCRIPT_PATH = re.compile(
     rf"(?P<path>{_JUPYTER_SCRIPT_PATH})"
 )
 # Workflow engines and shell wrappers run analysis the interpreter patterns
-# never see: `bash run.sh`, `./run.sh`, `snakemake`, `sbatch`, `nextflow run`.
+# never see: `bash run.sh`, `./run.sh`, `snakemake`, `sbatch`, `nextflow run`,
+# `dvc repro`.
 # These regexes only locate candidate command words; each candidate must pass
 # the shared command-position and control-flow proofs, and its parsed argv
 # must not select a non-executing mode (dry run, syntax check, help, lint).
 _SHELL_RUNNER_NAMES = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
-_PIPELINE_RUNNER_NAMES = frozenset({"snakemake", "sbatch", "nextflow"})
+_PIPELINE_RUNNER_NAMES = frozenset({"snakemake", "sbatch", "nextflow", "dvc"})
 RX_RUNNER_COMMAND = re.compile(
     rf"(?<![A-Za-z0-9_.-])(?P<runner_exe>"
-    rf"{_shell_executable_pattern(r'(?:bash|sh|zsh|dash|ksh|snakemake|sbatch|nextflow)')})"
+    rf"{_shell_executable_pattern(r'(?:bash|sh|zsh|dash|ksh|snakemake|sbatch|nextflow|dvc)')})"
 )
 _SHELL_SCRIPT_PATH = _shell_path_pattern(r"\.sh")
 RX_SHELL_SCRIPT_COMMAND = re.compile(
@@ -298,6 +299,7 @@ _STATIC_MANAGED_SCRIPT_RELPATHS = frozenset(
         "crystallize_findings.py",
         "data_contract_check.py",
         "detect_recurrence.py",
+        "export_declared_steps.py",
         "extract_data_lineage.py",
         "extract_data_lineage_event.py",
         "finalize_handoff.py",
@@ -4347,6 +4349,180 @@ def _nextflow_detection(args: list[str], cwd: Path) -> _RunnerRun | None:
     return _RunnerRun(None, f"# Nextflow pipeline run: {pipeline}")
 
 
+# DVC (3.x) parses its command line with argparse defaults: a long option
+# may be any unambiguous prefix (`--dr` is `--dry`), and short flags cluster
+# (`-fh` is `-f -h`). Only `repro`, `exp run` (`experiments run`) and
+# `stage add --run` run stages now; `queue start` runs them later, in DVC's
+# own workers, which no hook brackets.
+_DVC_GLOBAL_LONG = {"--quiet": False, "--verbose": False, "--help": False,
+                    "--version": False, "--cd": True, "--wait-for-lock": False,
+                    "--cprofile": False, "--cprofile-dump": True, "--yappi": False,
+                    "--yappi-separate-threads": False, "--viztracer": False,
+                    "--viztracer-depth": True, "--viztracer-async": False,
+                    "--instrument": False, "--instrument-open": False, "--pdb": False}
+_DVC_GLOBAL_SHORT = {"q": False, "v": False, "h": False, "V": False}
+_DVC_REPRO_LONG = {"--force": False, "--interactive": False, "--single-item": False,
+                   "--pipeline": False, "--all-pipelines": False, "--recursive": False,
+                   "--downstream": False, "--force-downstream": False, "--pull": False,
+                   "--allow-missing": False, "--dry": False, "--keep-going": False,
+                   "--ignore-errors": False, "--glob": False, "--no-commit": False,
+                   "--no-run-cache": False, "--help": False}
+_DVC_REPRO_SHORT = {"f": False, "i": False, "s": False, "p": False, "P": False,
+                    "R": False, "k": False, "h": False}
+_DVC_EXP_RUN_LONG = {**_DVC_REPRO_LONG, "--name": True, "--set-param": True,
+                     "--queue": False, "--run-all": False, "--jobs": True, "--temp": False,
+                     "--copy-paths": True, "--message": True, "--no-hydra": False}
+_DVC_EXP_RUN_SHORT = {**_DVC_REPRO_SHORT, "n": True, "S": True, "j": True, "C": True,
+                      "m": True}
+_DVC_STAGE_ADD_LONG = {"--name": True, "--deps": True, "--outs": True,
+                       "--outs-no-cache": True, "--outs-persist": True,
+                       "--outs-persist-no-cache": True, "--metrics": True,
+                       "--metrics-no-cache": True, "--plots": True, "--plots-no-cache": True,
+                       "--params": True, "--wdir": True, "--desc": True, "--force": False,
+                       "--always-changed": False, "--run": False, "--help": False}
+_DVC_STAGE_ADD_SHORT = {"n": True, "d": True, "o": True, "O": True, "m": True, "M": True,
+                        "p": True, "w": True, "f": False, "h": False}
+_DVC_GROUP_LONG = {"--quiet": False, "--verbose": False, "--help": False}
+_DVC_GROUP_SHORT = {"q": False, "v": False, "h": False}
+
+
+class _DvcLevel(NamedTuple):
+    options: list[str]
+    positionals: list[str]
+    index: int
+
+
+def _dvc_parse(args: list[str], long_opts: dict[str, bool], short_opts: dict[str, bool],
+               *, stop_at_positional: bool, strict: bool = True) -> _DvcLevel | None:
+    """One argparse level of a DVC command line, or ``None`` when DVC would
+    run nothing there: help or a version, or (``strict``) an option it does
+    not accept. Long options resolve as argparse does (exact, else a unique
+    prefix). Options keep their order; ``--cd`` is also kept as
+    ``--cd=<dir>``. With ``stop_at_positional`` the first positional ends
+    the level (a subcommand, or `stage add`'s command)."""
+    options: list[str] = []
+    positionals: list[str] = []
+    index = 0
+    while index < len(args):
+        token = args[index]
+        if token == "--":
+            positionals.extend(args[index + 1:])
+            return _DvcLevel(options, positionals, len(args))
+        if token.startswith("--"):
+            name, has_value, value = token.partition("=")
+            matches = [o for o in long_opts if o.startswith(name)]
+            if name in long_opts:
+                resolved = name
+            elif len(matches) == 1:
+                resolved = matches[0]
+            elif strict:
+                return None  # unknown or ambiguous: argparse exits with an error
+            else:
+                resolved = name
+            if resolved in ("--help", "--version"):
+                return None
+            takes_value = long_opts.get(resolved, False)
+            if takes_value and not has_value:
+                if index + 1 >= len(args):
+                    return None if strict else _DvcLevel(options, positionals, len(args))
+                value = args[index + 1]
+            options.append(resolved)
+            if resolved == "--cd":
+                options.append("--cd=" + value)
+            index += 2 if takes_value and not has_value else 1
+            continue
+        if token.startswith("-") and len(token) > 1:
+            consumed = 1
+            for offset, letter in enumerate(token[1:]):
+                if letter in ("h", "V") and letter in short_opts:
+                    return None
+                if letter not in short_opts and strict:
+                    return None
+                options.append("-" + letter)
+                if short_opts.get(letter):
+                    if offset == len(token) - 2:
+                        consumed = 2  # the value is the next word
+                    break  # the rest of the cluster is the value
+            index += consumed
+            continue
+        if stop_at_positional:
+            return _DvcLevel(options, positionals + [token], index)
+        positionals.append(token)
+        index += 1
+    return _DvcLevel(options, positionals, index)
+
+
+def _dvc_detection(args: list[str], cwd: Path) -> _RunnerRun | None:
+    """Describe a DVC command that runs stages now, or ``None``. The entry
+    is the ``dvc.yaml`` named by the only target (a file, a folder holding
+    one, or ``file:stage``), or the one in the run directory when there is
+    no target. A bare stage name, two targets, or a run over several
+    pipelines (`-P`, `-R`, `--run-all`) names no single file."""
+    top = _dvc_parse(args, _DVC_GLOBAL_LONG, _DVC_GLOBAL_SHORT, stop_at_positional=True)
+    if top is None:
+        return None
+    cds = [o.split("=", 1)[1] for o in top.options if o.startswith("--cd=")]
+    run_dir = cds[-1] if cds else None  # argparse keeps the last
+    rest = args[top.index:]
+    command = rest[:1]
+    level: _DvcLevel | None
+    if command == ["repro"]:
+        level = _dvc_parse(rest[1:], _DVC_REPRO_LONG, _DVC_REPRO_SHORT,
+                           stop_at_positional=False)
+    elif command in (["exp"], ["experiments"], ["stage"]):
+        group = _dvc_parse(rest[1:], _DVC_GROUP_LONG, _DVC_GROUP_SHORT,
+                           stop_at_positional=True)
+        if group is None:
+            return None
+        sub = rest[1 + group.index:]
+        if command != ["stage"] and sub[:1] == ["run"]:
+            level = _dvc_parse(sub[1:], _DVC_EXP_RUN_LONG, _DVC_EXP_RUN_SHORT,
+                               stop_at_positional=False)
+        elif command == ["stage"] and sub[:1] == ["add"]:
+            level = _dvc_parse(sub[1:], _DVC_STAGE_ADD_LONG, _DVC_STAGE_ADD_SHORT,
+                               stop_at_positional=True, strict=False)
+            if level is None or "--run" not in level.options:
+                return None
+            level = _DvcLevel(level.options, [], level.index)  # the rest is its command
+        else:
+            return None
+    else:
+        return None
+    if level is None:
+        return None
+    options, targets = set(level.options), level.positionals
+    if "--dry" in options or ("--queue" in options and "--run-all" not in options):
+        return None
+    base = cwd
+    if run_dir is not None:
+        resolved = _resolve_runner_directory(run_dir, cwd)
+        root = _repository_root(cwd)
+        if resolved is None or (root is not None and not os.path.realpath(resolved).startswith(
+                os.path.realpath(root) + os.sep) and os.path.realpath(resolved)
+                != os.path.realpath(root)):
+            # Unknown, or another checkout (`--cd ../peer`): its files are not
+            # this checkout's to read or record.
+            return _RunnerRun(None, "# DVC pipeline run", None, True)
+        base = resolved
+    if options & {"--all-pipelines", "-P", "--recursive", "-R", "--run-all"} \
+            or len(targets) > 1:
+        return _RunnerRun(None, "# DVC pipeline run", run_dir)
+    target = targets[0] if targets else ""
+    path_part = target.rsplit(":", 1)[0]  # `dvc.yaml:stage` names a file and a stage
+    if not targets:
+        candidate: Path | None = Path("dvc.yaml")
+    elif path_part.endswith("dvc.yaml"):
+        candidate = Path(path_part)
+    elif (base / path_part / "dvc.yaml").is_file():
+        candidate = Path(path_part) / "dvc.yaml"
+    else:
+        candidate = None
+    if candidate is not None and (base / candidate).is_file():
+        entry = str(Path(run_dir) / candidate) if run_dir is not None else str(candidate)
+        return _RunnerRun(entry, None, run_dir)
+    return _RunnerRun(None, "# DVC pipeline run", run_dir)
+
+
 # getopt optional arguments must be attached, so these are flags when bare.
 _SBATCH_FLAG_SHORT = {"-H", "-I", "-k", "-O", "-Q", "-s", "-v", "-W"}
 _SBATCH_FLAG_LONG = {
@@ -4564,6 +4740,8 @@ def _runner_detection(
         return _nextflow_detection(args, cwd)
     if name == "sbatch":
         return _sbatch_detection(args, cwd)
+    if name == "dvc":
+        return _dvc_detection(args, cwd)
     return _RunnerRun(argv[0], None)
 
 
@@ -8361,12 +8539,14 @@ _NAME_RX = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _NON_RUN_WORDS = frozenset({"cd", "pushd", "popd", "export", "set", "source", ".", "unset"})
 
 
-_RUNNER_WORD_RX = re.compile(r"(?:^|[\s;&|(])((?:[\w./-]*/)?(?:snakemake|nextflow|sbatch))(?=\s|$)")
+_RUNNER_WORD_RX = re.compile(
+    r"(?:^|[\s;&|(])((?:[\w./-]*/)?(?:snakemake|nextflow|sbatch|dvc))(?=\s|$)")
 
 
 def _interpreter_name(token: str) -> str:
     name = os.path.basename(token)
-    for prefix in ("python", "Rscript", "R", "jupyter", "snakemake", "nextflow", "sbatch"):
+    for prefix in ("python", "Rscript", "R", "jupyter", "snakemake", "nextflow", "sbatch",
+                   "dvc"):
         if name == prefix or (prefix == "python" and re.fullmatch(r"python[0-9.]*", name)):
             return "python" if prefix == "python" else prefix
     return name

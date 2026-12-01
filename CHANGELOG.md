@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Declared workflow steps reach Mycelium's lineage record.** In a
+  repository that runs its analysis through Snakemake or DVC,
+  `export_declared_steps.py` translates the tool's own record (Snakemake's
+  `.snakemake/metadata/`, or each `dvc.yaml` with its `dvc.lock`) into a
+  committed record under `.living/log/declared-steps/`, one per `dvc.yaml`
+  or Snakemake rule: each step and its analysis, and each input and output
+  with its sha256, size and how far that hash can be
+  trusted (`matches-run` when the tool recorded the same content for the
+  run, `at-export` when it kept nothing to compare, `changed-since-run`
+  when the file changed or, for Snakemake, is newer than its job, and
+  states for files with no hash). Paths through a symbolic link or outside
+  the repository, including paths in a committed record, are never read. The record holds no command text, and is
+  rewritten only when its content changes. An export rewrites only its own
+  tool's records, each from its own source, and never removes one: steps
+  recorded from another checkout, or for a pipeline a sparse checkout
+  cannot see, are kept and checked against the files. Exports take turns
+  under a lock, and `export_declared_steps.py resolve` settles a merge
+  conflict in a record by keeping both sides' steps. A DVC parameter file
+  gets no hash, only whether the values a stage tracked still match. Snakemake runs the exporter from the
+  Snakefile's `onsuccess:` handler (skipped for `--touch`); after
+  `dvc repro` the agent or `run.sh`
+  runs it in the same command, and the post-action reminder gives the
+  command when a DVC run did not export. The workflow guide shows both. The lineage index reads the records as a third source: a
+  declared input is a read with `source: "declared"`, a declared output is
+  joined to the observed write of the same bytes (`declared_steps`), and
+  one no observation saw (a cluster job, another clone's run) is a
+  `declared` write that, like an inferred one, supersedes nothing.
+  `provenance-schema.json` gains `declared_steps`, `declared_step` and
+  `declared_file`, and additive values for `hash_origin`, index reads and
+  writes, and the `declared-write` reason. No existing field changes
+  meaning, and a repository with no workflow tool is unchanged.
+
+### Fixed
+
+- **`dvc repro` now counts as an analysis run**, as `snakemake` does: it
+  opens the post-action reminder and is recorded as one event naming its
+  `dvc.yaml`. `dvc exp run` (`experiments run`) and `dvc stage add --run`
+  count too, with options read as DVC reads them (abbreviated long options,
+  clustered short flags); `--dry`, help, `--queue` without `--run-all`,
+  and other `dvc` commands (`status`, `dag`, `init`, `queue start`) do not.
+  Committed records now keep `dvc repro` and `dvc exp run` as words instead
+  of placeholders.
+
 ## [0.11.0] - 2026-11-29
 
 ### Added

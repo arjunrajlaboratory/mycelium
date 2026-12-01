@@ -527,7 +527,8 @@ def codex_rollouts(sessions_dirs: Iterable[Path], root: Path,
 # and outside quoted text:
 #   (script)     an interpreter runs a program file: python/python3[.N],
 #                Rscript, R -f/--file/CMD BATCH/< file, jupyter nbconvert
-#                --execute or jupyter execute, snakemake, nextflow run;
+#                --execute or jupyter execute, snakemake, nextflow run,
+#                dvc repro, dvc exp run;
 #   (inline)     an interpreter runs code from the command: python -c,
 #                Rscript -e, R -e, or an interpreter fed a heredoc or pipe;
 #   (shell-data) any word names a data-like path: a data file extension
@@ -782,6 +783,33 @@ def _r_kind(name: str, args: list[str], fed: bool) -> str | None:
     return "inline" if fed else None
 
 
+def _dvc_kind(args: list[str]) -> str | None:
+    """`dvc repro`, `dvc exp run` and `dvc stage add --run` run stages now.
+    DVC reads options as argparse does: a long option may be cut short
+    (`--dr` is `--dry`) and short flags cluster (`-fh` holds `-h`)."""
+    def words(rest: list[str]) -> list[str]:
+        while rest and rest[0].startswith("-"):
+            rest = rest[2:] if rest[0] == "--cd" else rest[1:]
+        return rest
+
+    def has(option: str) -> bool:
+        return any(len(a) >= 4 and option.startswith(a.split("=")[0]) for a in args
+                   if a.startswith("--"))
+
+    rest = words(args)
+    if rest[:1] in (["exp"], ["experiments"]) and words(rest[1:])[:1] == ["run"]:
+        runs = True
+    elif rest[:1] == ["stage"] and words(rest[1:])[:1] == ["add"]:
+        runs = has("--run")
+    else:
+        runs = rest[:1] == ["repro"]
+    helps = any(a.startswith("-") and not a.startswith("--") and "h" in a for a in args)
+    if not runs or helps or has("--help") or has("--dry") \
+            or (has("--queue") and not has("--run-all")):
+        return None
+    return "script"
+
+
 def interpreter_kind(segment: str, fed: bool) -> str | None:
     words = _unwrap(_words(segment))
     if not words:
@@ -799,6 +827,8 @@ def interpreter_kind(segment: str, fed: bool) -> str | None:
         return "script"
     if name == "nextflow" and args[:1] == ["run"]:
         return "script"
+    if name == "dvc":
+        return _dvc_kind(args)
     return None
 
 

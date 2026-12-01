@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/arjunrajlaboratory/mycelium/skills/core/references/provenance-schema.json",
   "title": "Mycelium provenance records",
-  "description": "The record formats Mycelium writes for provenance: data-lineage manifests (v1 from 0.9.7 and earlier, v2 from 0.10.0), their events, data commands, skips and observations; the lineage index's query results; hash-linked report values and their checker findings; row and feature access records; and the sample ledger spec. Readers (Warrant) validate against the $defs entry points. Every field not listed as required is optional on read; a missing field means unknown, never a pass. Records carry hashes, sizes, paths and counts, never data content.",
+  "description": "The record formats Mycelium writes for provenance: data-lineage manifests (v1 from 0.9.7 and earlier, v2 from 0.10.0), their events, data commands, skips and observations; declared-step records exported from Snakemake or DVC; the lineage index's query results; hash-linked report values and their checker findings; row and feature access records; and the sample ledger spec. Readers (Warrant) validate against the $defs entry points. Every field not listed as required is optional on read; a missing field means unknown, never a pass. Records carry hashes, sizes, paths and counts, never data content.",
   "$defs": {
     "sha256": {
       "type": "string",
@@ -19,14 +19,16 @@
       ]
     },
     "hash_origin": {
-      "description": "How a hash was taken. pre-run-proven: the bytes at the path matched the call's Pre snapshot. hashed-at-post: the observer's stable hash at Post, without a pre-run proof. hook-post: the hook's plain digest at Post. observed: an observation's stable protocol hash of a call's output. query-identity-match: resolved later because the file still had the observed identity. unknown: an unlabelled (0.9.7) digest of unknown timing.",
+      "description": "How a hash was taken. pre-run-proven: the bytes at the path matched the call's Pre snapshot. hashed-at-post: the observer's stable hash at Post, without a pre-run proof. hook-post: the hook's plain digest at Post. observed: an observation's stable protocol hash of a call's output. query-identity-match: resolved later because the file still had the observed identity. unknown: an unlabelled (0.9.7) digest of unknown timing. declared-tool-verified: a declared step's file whose bytes match the hash the workflow tool recorded for the run. declared-at-export: a declared step's file hashed when its record was exported; the tool kept no hash to compare.",
       "enum": [
         "pre-run-proven",
         "hashed-at-post",
         "hook-post",
         "observed",
         "query-identity-match",
-        "unknown"
+        "unknown",
+        "declared-tool-verified",
+        "declared-at-export"
       ]
     },
     "file_record": {
@@ -1010,7 +1012,8 @@
               "coverage-unproven",
               "no-observations",
               "earlier-hash-unknown",
-              "later-write-hash-unknown"
+              "later-write-hash-unknown",
+              "declared-write"
             ]
           }
         },
@@ -1083,7 +1086,8 @@
         "evidence": {
           "enum": [
             "observed",
-            "inferred"
+            "inferred",
+            "declared"
           ]
         },
         "attribution": {
@@ -1091,7 +1095,8 @@
             "sole",
             "shared",
             "uncertain",
-            "inferred"
+            "inferred",
+            "declared"
           ]
         },
         "order_basis": {
@@ -1135,6 +1140,28 @@
             "hashed",
             "query-identity-match"
           ]
+        },
+        "declared_steps": {
+          "description": "Declared steps whose recorded output is these same bytes at this path: each step's declared_step event, with declared_hash_origin saying how far the declaration itself trusts those bytes (the write's own evidence stays observed).",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "event_id",
+              "declared_hash_origin"
+            ],
+            "properties": {
+              "event_id": {
+                "type": "string"
+              },
+              "declared_hash_origin": {
+                "enum": [
+                  "declared-tool-verified",
+                  "declared-at-export"
+                ]
+              }
+            }
+          }
         }
       }
     },
@@ -1166,6 +1193,22 @@
         },
         "checkout": {
           "const": "foreign"
+        },
+        "source": {
+          "description": "How the read was found: one of file_record's inferred sources, or declared (a workflow step's declared input).",
+          "enum": [
+            "inferred-static",
+            "inferred-repository",
+            "inferred-shell",
+            "declared",
+            null
+          ]
+        },
+        "hash_status": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       }
     },
@@ -1645,6 +1688,176 @@
         },
         "hashed_at": {
           "type": "string"
+        }
+      }
+    },
+    "declared_file": {
+      "description": "One input or output of a declared step. sha256 and size_bytes are null unless hash_status is matches-run, changed-since-run or at-export; for changed-since-run they describe the file now, not what the step used. linked: a symbolic link lies on the path, which is never read. params-match / params-changed: a DVC parameter file, never hashed; whether every value the lock tracked is still in it.",
+      "type": "object",
+      "required": [
+        "path",
+        "sha256",
+        "size_bytes",
+        "hash_status"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Repository-relative POSIX path, or the tool's own spelling when hash_status is external, outside-repository or unresolved."
+        },
+        "sha256": {
+          "$ref": "#/$defs/nullable_sha256"
+        },
+        "size_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "hash_status": {
+          "enum": [
+            "matches-run",
+            "changed-since-run",
+            "at-export",
+            "missing",
+            "directory",
+            "linked",
+            "external",
+            "outside-repository",
+            "unresolved",
+            "unreadable",
+            "params-match",
+            "params-changed"
+          ]
+        },
+        "tool_hash": {
+          "description": "The hash the workflow tool recorded for the run: DVC's md5 (a folder's ends in .dir), or Snakemake's input sha256.",
+          "type": "object",
+          "minProperties": 1,
+          "maxProperties": 1,
+          "properties": {
+            "md5": {
+              "type": "string"
+            },
+            "sha256": {
+              "$ref": "#/$defs/sha256"
+            }
+          },
+          "additionalProperties": false
+        },
+        "recorded": {
+          "description": "Set when a recorded step's file no longer matches what the record vouched for (hash_status changed-since-run or missing): the hash and status it vouched for, restored if the file is put back as it was.",
+          "type": "object",
+          "required": [
+            "sha256",
+            "hash_status"
+          ],
+          "properties": {
+            "sha256": {
+              "$ref": "#/$defs/sha256"
+            },
+            "size_bytes": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "hash_status": {
+              "enum": [
+                "matches-run",
+                "at-export"
+              ]
+            }
+          }
+        }
+      }
+    },
+    "declared_step": {
+      "description": "A step a workflow tool ran, translated from its own record. No command text or parameter values.",
+      "type": "object",
+      "required": [
+        "step_id",
+        "tool",
+        "step",
+        "workflow_file",
+        "analysis",
+        "inputs",
+        "outputs"
+      ],
+      "properties": {
+        "step_id": {
+          "type": "string",
+          "description": "dvc:<dvc.yaml path>:<stage>, or snakemake:<rule>:<output> for a one-output job and snakemake:<rule>:<first output>#<hash of all outputs> for several. The index names its event declared:<step_id>."
+        },
+        "tool": {
+          "enum": [
+            "dvc",
+            "snakemake"
+          ]
+        },
+        "step": {
+          "type": "string"
+        },
+        "workflow_file": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The dvc.yaml that declares the stage; null for Snakemake, whose metadata does not name the rule file."
+        },
+        "inputs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/declared_file"
+          }
+        },
+        "outputs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/declared_file"
+          }
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "analysis": {
+          "type": "string",
+          "description": "The analysis/<name>/ folder holding the step's outputs (else its workflow file), or _repository."
+        }
+      }
+    },
+    "declared_steps": {
+      "description": "A committed record under .living/log/declared-steps/<tool>/, written by export_declared_steps.py: one per DVC workflow file (source: its path) or Snakemake rule (source: the rule name), file name the URL-encoded source. An export rewrites only its own tool's records, each from its own source, and never removes one.",
+      "type": "object",
+      "required": [
+        "schema",
+        "tool",
+        "source",
+        "steps"
+      ],
+      "properties": {
+        "schema": {
+          "const": "mycelium.declared_steps.v1"
+        },
+        "tool": {
+          "enum": [
+            "dvc",
+            "snakemake"
+          ]
+        },
+        "source": {
+          "type": "string"
+        },
+        "steps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/declared_step"
+          }
         }
       }
     }

@@ -172,10 +172,26 @@ if [[ -f "$WORKFLOW_HELPER" ]]; then
   fi
 fi
 
+# Part 4: a DVC run in a repository that chose a tool goes into the
+# declared-step record. Snakemake exports from its own onsuccess handler; DVC
+# has none, so a run whose command did not export is followed by this line.
+# It is advice, matched on the command text: the detector above proved some
+# analysis ran, not which. Experiments run outside the workspace (`--temp`,
+# `--run-all`, `--queue`) get no export line: the workspace lock still
+# describes the previous run until one is applied.
+EXPORT_DIRECTIVE=""
+EXPORT_HELPER="$HERE/../scripts/export_declared_steps.py"
+DVC_RUN_RE='(^|[^[:alnum:]_./-])dvc([[:space:]]+(--cd[[:space:]]+[^[:space:]]+|-[^[:space:]]+))*[[:space:]]+(repro|exp([[:space:]]+-[^[:space:]]+)*[[:space:]]+run|experiments([[:space:]]+-[^[:space:]]+)*[[:space:]]+run|stage([[:space:]]+-[^[:space:]]+)*[[:space:]]+add)([[:space:]]|$)'
+DVC_ELSEWHERE_RE='(^|[[:space:]])--(temp|run-all|queue)([[:space:]=]|$)'
+if [[ "$WORKFLOW_RC" == 0 && -f "$EXPORT_HELPER" && "$COMMAND" =~ $DVC_RUN_RE \
+  && ! "$COMMAND" =~ $DVC_ELSEWHERE_RE && "$COMMAND" != *export_declared_steps.py* ]]; then
+  EXPORT_DIRECTIVE="DECLARED STEPS: Export this DVC run to Mycelium's record before keeping its results: python3 $(mycelium_shell_word "$EXPORT_HELPER") --root $(mycelium_shell_word "$REPO_ROOT") dvc (with the Python DVC is installed in). Then commit .living/log/declared-steps/ with the results. Next time run the exporter in the same command as dvc repro, as the workflow guide shows."
+fi
+
 # Assemble and emit single JSON
 COMBINED=""
 # The session-log line stays first: hosts and tests read it as the opening line.
-for _part in "$LOG_DIRECTIVE" "$WORKFLOW_DIRECTIVE" "$LIVING_DIRECTIVE"; do
+for _part in "$LOG_DIRECTIVE" "$WORKFLOW_DIRECTIVE" "$EXPORT_DIRECTIVE" "$LIVING_DIRECTIVE"; do
   if [[ -n "$_part" ]]; then
     if [[ -n "$COMBINED" ]]; then
       COMBINED="${COMBINED}\n\n---\n\n${_part}"

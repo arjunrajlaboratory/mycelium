@@ -1,0 +1,892 @@
+#!/usr/bin/env python3
+"""export_declared_steps — Mycelium's record of the steps a workflow tool ran.
+
+A repository that declares its analysis steps in Snakemake or DVC (see
+``references/workflow-guide.md``) already has the tool's own record of what
+each step read and wrote. This script translates that record into
+Mycelium's committed record, one file per DVC workflow file or Snakemake
+rule (the name is the URL-encoded workflow path or rule name)::
+
+    .living/log/declared-steps/dvc/analysis%2Fef%2Fdvc.yaml.json
+    .living/log/declared-steps/snakemake/<rule>.json
+
+A step cannot move out of its record, an export rewrites only its own
+tool's records, each from its own source, and no record is ever removed:
+a failed write leaves every other record whole, and a checkout that cannot
+see a pipeline (a sparse checkout, a collaborator's rule) leaves its record
+as it was. Each step names its analysis: the ``analysis/<name>/`` folder
+holding its outputs, else ``_repository``. The record holds no
+command text or parameter values (the workflow file holds the declaration,
+and a committed record keeps no unredacted command). Each input and output
+carries its sha256 and size and a ``hash_status`` saying how far that hash
+can be trusted:
+
+- ``matches-run``: the tool recorded this same content for the run (DVC's
+  md5, Snakemake's input checksum), so the sha256 is what the step used or
+  wrote;
+- ``at-export``: the tool kept no hash to compare (Snakemake outputs, large
+  Snakemake inputs, DVC 2 hashes, DVC parameter files), so the sha256 is the
+  file as it is now. A Snakemake output must still have the mtime Snakemake
+  recorded for it, and an input must be older than its job;
+- ``changed-since-run``: the tool recorded different content, or a
+  Snakemake file failed that time check. The sha256 is the file now, not
+  what the step used;
+- ``params-match`` / ``params-changed``: a DVC parameter file, never
+  hashed (one file serves many stages, each tracking its own keys): whether
+  every value the lock tracked is still in the file;
+- ``missing``, ``directory``, ``linked`` (a symbolic link on the way:
+  never read), ``external`` (a URL), ``outside-repository``, ``unresolved``
+  (a templated DVC ``wdir``), ``unreadable``: no hash.
+
+Where the tool's record comes from:
+
+- DVC: every ``dvc.yaml`` at the root and in ``analysis/*/``, with the
+  ``dvc.lock`` beside it. Lock paths are relative to the stage's ``wdir``,
+  which only ``dvc.yaml`` names. YAML is read with the parser DVC installs
+  (``ruamel.yaml``, else PyYAML), so run this with the project's Python.
+  A lock is committed and complete, so a workflow's record is rewritten from
+  it; a workflow without a lock, or not in this checkout, keeps its record.
+- Snakemake: ``.snakemake/metadata/``, one record per output; outputs of one
+  job (same rule and ``job_hash``) are one step, known by its set of
+  outputs. Outputs marked in ``.snakemake/incomplete/`` are skipped. The
+  metadata is local and covers only what ran in this checkout: a recorded
+  job is replaced only by this checkout's job of the same rule with the
+  same outputs, every one still as that job left it; otherwise it is kept
+  and checked against the files (a file that changed or went missing says
+  so, and is vouched for again if put back as it was).
+
+A record is rewritten only when its content changes, and holds no export
+time, so exporting again without a new run leaves git clean. Exports of a
+checkout take turns under a lock in ``.mycelium/``. A local cache of file
+hashes, keyed on size, mtime, ctime, inode and device, lives in the tool's
+own ignored folder (``.dvc/tmp/`` or ``.snakemake/``).
+
+Usage::
+
+    python3 export_declared_steps.py [--root DIR] dvc|snakemake
+    python3 export_declared_steps.py [--root DIR] resolve RECORD...   # after a merge conflict
+
+Run it after the tool: from Snakemake's ``onsuccess:`` handler, or after
+``dvc repro``. Exit status: 0 exported (or nothing to export), 3 not a
+Mycelium repository, a linked or unreadable record, or no YAML parser.
+Standard library only, apart from DVC's YAML parser. Run it from the
+plugin (``"$(cat .mycelium/plugin-root)/skills/core/scripts/..."``), not from
+a copy in the project: the lineage detector counts a project script as an
+analysis run.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import binascii
+import contextlib
+import hashlib
+import json
+import os
+import posixpath
+import stat
+import subprocess
+import sys
+import tempfile
+import urllib.parse
+from pathlib import Path
+from typing import Any, Callable, Iterator
+
+SCHEMA = "mycelium.declared_steps.v1"
+RECORD_DIR = Path(".living") / "log" / "declared-steps"
+REPOSITORY_GROUP = "_repository"
+EXIT_ERROR = 3
+_CHUNK = 1024 * 1024
+_CACHE_NAME = "mycelium-declared-steps-hashes.json"
+_LOCK_NAME = "declared-steps.lock"
+# A hash that says what the step used or wrote.
+CURRENT = frozenset({"matches-run", "at-export"})
+# Snakemake records each output's own mtime as its end time, and the job's
+# start before any input it reads is replaced, so only float noise is
+# allowed between them.
+_MTIME_SLACK = 1e-6
+
+
+class ExportError(Exception):
+    """A condition that stops the export without writing anything."""
+
+
+# --------------------------------------------------------------------------
+# Files
+
+
+def _hash_file(path: Path) -> tuple[str, str]:
+    """(sha256, md5) of a file, read once."""
+    sha, md5 = hashlib.sha256(), hashlib.md5()
+    with open(path, "rb") as handle:
+        while chunk := handle.read(_CHUNK):
+            sha.update(chunk)
+            md5.update(chunk)
+    return sha.hexdigest(), md5.hexdigest()
+
+
+def _linked(root: Path, rel: str) -> bool:
+    """Whether any component of ``rel`` under ``root`` is a symbolic link."""
+    current = root
+    for part in rel.split("/"):
+        current = current / part
+        if current.is_symlink():
+            return True
+    return False
+
+
+def _real_dir(root: Path, rel: str) -> Path | None:
+    """``root/rel`` when it is a directory reached through no link."""
+    path = root / rel
+    if _linked(root, rel) or not path.is_dir():
+        return None
+    return path
+
+
+class Hasher:
+    """Hashes files under the root, reusing a stat-keyed local cache."""
+
+    def __init__(self, root: Path, cache_dir: Path | None) -> None:
+        self.root = root
+        self.cache_path = cache_dir / _CACHE_NAME if cache_dir else None
+        self.cache: dict[str, list[Any]] = {}
+        self.used: dict[str, list[Any]] = {}
+        if self.cache_path and self.cache_path.is_file() and not self.cache_path.is_symlink():
+            try:
+                loaded = json.loads(self.cache_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    self.cache = loaded
+            except (OSError, ValueError):
+                self.cache = {}
+
+    def file(self, rel: str) -> dict[str, Any]:
+        """{"status", "sha256", "md5", "size", "mtime"} for a repository-
+        relative path. A path through a symbolic link is never read."""
+        if _linked(self.root, rel):
+            return {"status": "linked"}
+        path = self.root / rel
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            return {"status": "missing"}
+        except OSError:
+            return {"status": "unreadable"}
+        if stat.S_ISDIR(info.st_mode):
+            return {"status": "directory"}
+        if not stat.S_ISREG(info.st_mode):
+            return {"status": "unreadable"}
+        # ctime cannot be set back, so a rewrite with a restored mtime and
+        # the same size is still seen.
+        key = [info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino, info.st_dev]
+        cached = self.used.get(rel) or self.cache.get(rel)  # this run's, then the cache
+        if isinstance(cached, list) and len(cached) == 7 and cached[:5] == key:
+            sha, md5 = cached[5], cached[6]
+        else:
+            try:
+                sha, md5 = _hash_file(path)
+                after = path.stat()
+            except OSError:
+                return {"status": "unreadable"}
+            if [after.st_size, after.st_mtime_ns, after.st_ctime_ns, after.st_ino,
+                    after.st_dev] != key:
+                return {"status": "unreadable"}  # changed while it was read
+        self.used[rel] = key + [sha, md5]
+        return {"status": "hashed", "sha256": sha, "md5": md5, "size": info.st_size,
+                "mtime": info.st_mtime}
+
+    def save(self) -> None:
+        if not self.cache_path or self.used == self.cache:
+            return
+        try:
+            _atomic_write(self.cache_path, json.dumps(self.used, sort_keys=True))
+        except OSError:
+            pass  # a cache that cannot be saved only costs time
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    mode = path.stat().st_mode & 0o777 if path.exists() else 0o644
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _repo_path(root: Path, base: str, raw: str) -> tuple[str | None, str | None]:
+    """(repository-relative path, or None; status when it has none)."""
+    if "://" in raw:
+        return None, "external"
+    raw = posixpath.join(base.replace(os.sep, "/"), raw.replace(os.sep, "/"))
+    if posixpath.isabs(raw):
+        # An absolute path names a repository file only when it lies under
+        # the root as written or as resolved (macOS /private/var).
+        for prefix in dict.fromkeys((root.as_posix(), os.path.realpath(root))):
+            if raw.startswith(prefix.rstrip("/") + "/"):
+                raw = raw[len(prefix.rstrip("/")) + 1:]
+                break
+        else:
+            return None, "outside-repository"
+    # Resolve `..` one step at a time: `link/..` is the link's parent folder
+    # outside, not this repository's, so a link before `..` stops here.
+    parts: list[str] = []
+    for segment in raw.split("/"):
+        if segment in ("", "."):
+            continue
+        if segment == "..":
+            if not parts:
+                return None, "outside-repository"
+            if _linked(root, "/".join(parts)):
+                return None, "linked"
+            parts.pop()
+        else:
+            parts.append(segment)
+    if not parts:
+        return None, "outside-repository"
+    return "/".join(parts), None
+
+
+def _file_entry(hasher: Hasher, base: str, raw: str, tool_hash: dict[str, str] | None,
+                *, comparable: bool = True, unresolved: bool = False,
+                not_after: float | None = None,
+                exact_mtime: float | None = None) -> dict[str, Any]:
+    """One input or output. ``tool_hash`` is what the tool recorded for the
+    run ({"md5": ...} or {"sha256": ...}); ``comparable`` is False when that
+    hash was not taken over the plain bytes (DVC 2). ``not_after`` is a time
+    the file must not be newer than to be the one the run read (checked
+    before the tool's hash, which Snakemake may take after the job read the
+    file); ``exact_mtime`` is the mtime the tool recorded for a file it
+    wrote, which the file must still have."""
+    entry: dict[str, Any] = {"path": raw, "sha256": None, "size_bytes": None}
+    if unresolved:
+        entry["hash_status"] = "unresolved"
+    else:
+        rel, status = _repo_path(hasher.root, base, raw)
+        if rel is not None:
+            entry["path"] = rel
+            seen = hasher.file(rel)
+            status = seen["status"]
+            if status == "hashed":
+                entry["sha256"], entry["size_bytes"] = seen["sha256"], seen["size"]
+                if not_after is not None and seen["mtime"] > not_after + _MTIME_SLACK:
+                    status = "changed-since-run"  # replaced after the job started
+                elif exact_mtime is not None and \
+                        abs(seen["mtime"] - exact_mtime) > _MTIME_SLACK:
+                    status = "changed-since-run"  # not the file the job left
+                elif tool_hash:
+                    algo, value = next(iter(tool_hash.items()))
+                    if not comparable:
+                        status = "at-export"  # a normalised hash proves no bytes
+                    elif seen.get(algo) == value:
+                        status = "matches-run"
+                    else:
+                        status = "changed-since-run"
+                else:
+                    status = "at-export"
+        entry["hash_status"] = status
+    if tool_hash:
+        entry["tool_hash"] = dict(tool_hash)
+    return entry
+
+
+def _reverify(hasher: Hasher, step: dict[str, Any]) -> dict[str, Any]:
+    """A recorded step, with each hash it vouches for checked against the
+    file now. One that changed is `changed-since-run`, one that is gone
+    `missing`; the hash it vouched for moves to `recorded`, so a file put
+    back as it was is vouched for again. A recorded path is data: it gets
+    the same checks as the tool's own paths before anything is read."""
+    step = json.loads(json.dumps(step))
+    for direction in ("inputs", "outputs"):
+        for entry in step.get(direction) or []:
+            if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+                continue
+            recorded = entry.get("recorded") if isinstance(entry.get("recorded"), dict) \
+                else None
+            if recorded is None and entry.get("hash_status") in CURRENT \
+                    and isinstance(entry.get("sha256"), str):
+                recorded = {"sha256": entry["sha256"], "size_bytes": entry.get("size_bytes"),
+                            "hash_status": entry["hash_status"]}
+            if recorded is None or recorded.get("hash_status") not in CURRENT \
+                    or not isinstance(recorded.get("sha256"), str):
+                continue
+            rel, status = _repo_path(hasher.root, "", entry["path"])
+            seen = hasher.file(rel) if rel is not None else {"status": status}
+            entry.pop("recorded", None)
+            if seen["status"] == "hashed" and seen["sha256"] == recorded["sha256"]:
+                entry.update(sha256=recorded["sha256"], size_bytes=seen["size"],
+                             hash_status=recorded["hash_status"])
+            elif seen["status"] == "hashed":
+                entry.update(sha256=seen["sha256"], size_bytes=seen["size"],
+                             hash_status="changed-since-run", recorded=recorded)
+            else:
+                entry.update(sha256=None, size_bytes=None, hash_status=seen["status"],
+                             recorded=recorded)
+    return step
+
+
+def _analysis_of(paths: list[str]) -> str | None:
+    names = set()
+    for path in paths:
+        parts = path.split("/")
+        if len(parts) < 3 or parts[0] != "analysis" or parts[1] in ("", ".", ".."):
+            return None
+        names.add(parts[1])
+    return names.pop() if len(names) == 1 else None
+
+
+_NO_PATH = frozenset({"external", "outside-repository", "unresolved"})
+
+
+def _group_of(step: dict[str, Any]) -> str:
+    outputs = [o["path"] for o in step.get("outputs") or []
+               if isinstance(o, dict) and isinstance(o.get("path"), str)
+               and o.get("hash_status") not in _NO_PATH]
+    if outputs:
+        return _analysis_of(outputs) or REPOSITORY_GROUP
+    workflow = step.get("workflow_file") or ""
+    return _analysis_of([workflow]) or REPOSITORY_GROUP
+
+
+def _output_paths(step: dict[str, Any], statuses: frozenset[str] | None = None) -> set[str]:
+    return {o["path"] for o in step.get("outputs") or []
+            if isinstance(o, dict) and isinstance(o.get("path"), str)
+            and (statuses is None or o.get("hash_status") in statuses)}
+
+
+# --------------------------------------------------------------------------
+# DVC
+
+
+def _yaml_loader() -> Callable[[str], Any] | None:
+    try:
+        from ruamel.yaml import YAML  # type: ignore[import-not-found]
+
+        def load_ruamel(text: str) -> Any:
+            return YAML(typ="safe", pure=True).load(text)
+        return load_ruamel
+    except ImportError:
+        pass
+    try:
+        import yaml  # type: ignore[import-not-found]
+        return yaml.safe_load
+    except ImportError:
+        return None
+
+
+def _dvc_workflow_files(root: Path) -> list[str]:
+    found = []
+    candidates = [root / "dvc.yaml"] + sorted((root / "analysis").glob("*/dvc.yaml"))
+    for path in candidates:
+        rel = path.relative_to(root).as_posix()
+        if path.is_file() and not _linked(root, rel):
+            found.append(rel)
+    return found
+
+
+def _lock_hash(entry: dict[str, Any]) -> tuple[dict[str, str] | None, bool, bool]:
+    """(tool hash, comparable, is a directory) for one lock entry."""
+    md5 = entry.get("md5")
+    if not isinstance(md5, str):
+        return None, True, False
+    if md5.endswith(".dir"):
+        return {"md5": md5}, True, True
+    # DVC 3 writes `hash: md5` for plain-bytes md5; DVC 2 wrote none and
+    # hashed text files with line endings normalised.
+    return {"md5": md5}, entry.get("hash") == "md5", False
+
+
+_MISSING = object()
+
+
+def _lookup(tree: Any, dotted: str) -> Any:
+    """``a.b.c`` in nested mappings, as DVC names a parameter."""
+    node = tree
+    for part in dotted.split("."):
+        if not isinstance(node, dict) or part not in node:
+            return _MISSING
+        node = node[part]
+    return node
+
+
+def _params_entry(root: Path, base: str, raw: str, tracked: Any,
+                  load: Callable[[str], Any], *, unresolved: bool) -> dict[str, Any]:
+    """A parameter file as an input: no hash, and ``params-match`` when every
+    value the lock tracked for it is still in the file, else
+    ``params-changed`` (or why the file could not be read)."""
+    entry: dict[str, Any] = {"path": raw, "sha256": None, "size_bytes": None}
+    if unresolved:
+        entry["hash_status"] = "unresolved"
+        return entry
+    rel, status = _repo_path(root, base, raw)
+    if rel is None:
+        entry["hash_status"] = status
+        return entry
+    entry["path"] = rel
+    if _linked(root, rel):
+        entry["hash_status"] = "linked"
+        return entry
+    path = root / rel
+    if not path.is_file():
+        entry["hash_status"] = "missing" if not path.exists() else "unreadable"
+        return entry
+    try:
+        current = load(path.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001 - not YAML or JSON (a .py or .toml file)
+        entry["hash_status"] = "unreadable"
+        return entry
+    if not isinstance(tracked, dict):
+        entry["hash_status"] = "unreadable"
+        return entry
+    same = all(_lookup(current, key) == value for key, value in tracked.items())
+    entry["hash_status"] = "params-match" if same else "params-changed"
+    return entry
+
+
+def _dvc_steps(root: Path, hasher: Hasher,
+               warnings: list[str]) -> tuple[list[dict], set[str], set[str]]:
+    """(steps, workflows whose lock was read, workflows that exist)."""
+    load = _yaml_loader()
+    workflow_files = _dvc_workflow_files(root)
+    if workflow_files and load is None:
+        raise ExportError("no YAML parser: run this with the Python DVC is installed in "
+                          "(it provides ruamel.yaml)")
+    steps: list[dict[str, Any]] = []
+    read: set[str] = set()
+    for workflow in workflow_files:
+        folder = posixpath.dirname(workflow)
+        lock_rel = posixpath.join(folder, "dvc.lock") if folder else "dvc.lock"
+        lock_path = root / lock_rel
+        if not lock_path.is_file() or _linked(root, lock_rel):
+            continue  # nothing has run, or no lock to trust: recorded steps stay
+        try:
+            definition = load((root / workflow).read_text(encoding="utf-8")) or {}
+            lock = load(lock_path.read_text(encoding="utf-8")) or {}
+        except Exception as exc:  # noqa: BLE001 - any parser error
+            raise ExportError(f"cannot read {workflow} or its dvc.lock ({type(exc).__name__})")
+        stages = definition.get("stages") if isinstance(definition, dict) else None
+        locked = lock.get("stages") if isinstance(lock, dict) else None
+        if not isinstance(stages, dict) or not isinstance(locked, dict):
+            warnings.append(f"{workflow}: no stages; its recorded steps are kept")
+            continue
+        read.add(workflow)
+        for name, entry in sorted(locked.items(), key=lambda kv: str(kv[0])):
+            base_name = str(name).split("@", 1)[0]
+            stage = stages.get(base_name)
+            if not isinstance(stage, dict) or not isinstance(entry, dict):
+                warnings.append(f"{workflow}: locked stage {name} is not in dvc.yaml; skipped")
+                continue
+            body = stage.get("do") if isinstance(stage.get("do"), dict) else stage
+            wdir = body.get("wdir", ".")
+            step_warnings: list[str] = []
+            unresolved = not isinstance(wdir, str) or "${" in wdir
+            if unresolved:
+                step_warnings.append("wdir-unresolved")
+                base = folder
+            else:
+                base = posixpath.normpath(posixpath.join(folder, wdir))
+                base = "" if base == "." else base
+                if posixpath.isabs(base) or base == ".." or base.startswith("../"):
+                    step_warnings.append("wdir-outside-repository")
+            step: dict[str, Any] = {
+                "step_id": f"dvc:{workflow}:{name}", "tool": "dvc", "step": str(name),
+                "workflow_file": workflow, "inputs": [], "outputs": [],
+            }
+            for direction, key in (("inputs", "deps"), ("outputs", "outs")):
+                for item in entry.get(key) or []:
+                    if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+                        continue
+                    tool_hash, comparable, is_dir = _lock_hash(item)
+                    if is_dir:
+                        rel, status = (None, "unresolved") if unresolved else \
+                            _repo_path(root, base, item["path"])
+                        if rel is not None and _linked(root, rel):
+                            status = "linked"
+                        step[direction].append({
+                            "path": rel or item["path"], "sha256": None, "size_bytes": None,
+                            "hash_status": status or "directory", "tool_hash": tool_hash})
+                        continue
+                    step[direction].append(_file_entry(hasher, base, item["path"], tool_hash,
+                                                       comparable=comparable,
+                                                       unresolved=unresolved))
+            # Parameter files: DVC tracks chosen keys, not the bytes (one file
+            # may serve many stages, each reading other keys), so the file
+            # gets no hash, only whether the tracked values still match.
+            # Values are not copied.
+            params = entry.get("params")
+            for params_file in sorted(params) if isinstance(params, dict) else []:
+                if isinstance(params_file, str):
+                    step["inputs"].append(_params_entry(root, base, params_file,
+                                                        params[params_file], load,
+                                                        unresolved=unresolved))
+            if step_warnings:
+                step["warnings"] = step_warnings
+            step["analysis"] = _group_of(step)
+            steps.append(step)
+    return steps, read, set(workflow_files)
+
+
+# --------------------------------------------------------------------------
+# Snakemake
+
+
+def _b64_tree(folder: Path, warnings: list[str]) -> Iterator[tuple[str, Path]]:
+    """(decoded name, file) for every record Snakemake keeps in ``folder``.
+    Snakemake names a record by the urlsafe base64 of its output path, split
+    into ``@``-prefixed folders when longer than a file name may be."""
+    for dirpath, dirnames, filenames in os.walk(folder):
+        dirnames.sort()
+        parts = Path(dirpath).relative_to(folder).parts
+        prefix = "".join(part[1:] for part in parts if part.startswith("@"))
+        for filename in sorted(filenames):
+            if (Path(dirpath) / filename).is_symlink():
+                warnings.append(f"linked Snakemake record {filename}; skipped")
+                continue
+            encoded = prefix + filename
+            try:
+                name = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode()
+            except (binascii.Error, UnicodeDecodeError, ValueError):
+                warnings.append(f"unreadable Snakemake record {filename}; skipped")
+                continue
+            yield name, Path(dirpath) / filename
+
+
+def _snakemake_steps(root: Path, hasher: Hasher, warnings: list[str]) -> list[dict]:
+    meta = _real_dir(root, ".snakemake/metadata")
+    if meta is None:
+        warnings.append("no .snakemake/metadata: nothing has run in this checkout, or "
+                        "Snakemake keeps its records elsewhere (--persistence-backend, "
+                        "--directory); nothing exported")
+        return []
+    incomplete_dir = _real_dir(root, ".snakemake/incomplete")
+    incomplete = {name for name, _ in _b64_tree(incomplete_dir, warnings)} \
+        if incomplete_dir else set()
+    jobs: dict[tuple, dict[str, Any]] = {}
+    for output, path in _b64_tree(meta, warnings):
+        try:
+            body = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            warnings.append(f"unreadable Snakemake record for {output}; skipped")
+            continue
+        if not isinstance(body, dict) or body.get("incomplete") or output in incomplete \
+                or not isinstance(body.get("rule"), str):
+            continue
+        rel, _ = _repo_path(root, "", output)
+        if rel is None:
+            continue  # not a repository file
+        # A missing output stays in its job (a `temp()` output Snakemake has
+        # deleted keeps its metadata): the job is known by all its outputs.
+        key = (body["rule"], body.get("job_hash"), body.get("shellcmd"))
+        job = jobs.setdefault(key, {"body": body, "outputs": []})
+        job["outputs"].append((output, body))
+    steps = []
+    for (rule, _, _), job in jobs.items():
+        if not any((root / rel).exists() for raw, _ in job["outputs"]
+                   for rel in [_repo_path(root, "", raw)[0]] if rel):
+            continue  # every output is gone: a record of nothing here
+        body = job["body"]
+        start = body.get("starttime") if isinstance(body.get("starttime"), (int, float)) \
+            else None
+        checksums = body.get("input_checksums") if isinstance(body.get("input_checksums"),
+                                                                dict) else {}
+        inputs = []
+        for raw in body.get("input") or []:
+            if not isinstance(raw, str):
+                continue
+            recorded = checksums.get(raw)
+            tool_hash = None
+            if isinstance(recorded, str) and recorded.startswith("sha256:"):
+                tool_hash = {"sha256": recorded.split(":", 1)[1]}
+            # An input newer than the job's start is not the one it read.
+            inputs.append(_file_entry(hasher, "", raw, tool_hash, not_after=start))
+        # Snakemake hashes no output; it records each one's own mtime as its
+        # end time, so a file newer than that was rewritten after the job.
+        outputs = []
+        for raw, own in job["outputs"]:
+            end = own.get("endtime") if isinstance(own.get("endtime"), (int, float)) else None
+            outputs.append(_file_entry(hasher, "", raw, None, exact_mtime=end))
+        paths = sorted(o["path"] for o in outputs)
+        ident = paths[0] if len(paths) == 1 else \
+            f"{paths[0]}#{hashlib.sha256(chr(0).join(paths).encode()).hexdigest()[:8]}"
+        step = {"step_id": f"snakemake:{rule}:{ident}", "tool": "snakemake", "step": rule,
+                "workflow_file": None, "inputs": inputs, "outputs": outputs}
+        step["analysis"] = _group_of(step)
+        steps.append(step)
+    return steps
+
+
+# --------------------------------------------------------------------------
+# Records
+#
+# One record per thing a step cannot move out of: a DVC workflow file (its
+# steps come only from that file and its lock) or a Snakemake rule (its jobs
+# carry the rule's name). An export rewrites only its own tool's records,
+# each from its own source, and never removes one, so no step moves between
+# records, a failure leaves every other record whole, and a checkout that
+# cannot see a pipeline (a sparse checkout, a collaborator's rule) leaves
+# its record as it was.
+
+
+def record_path(tool: str, source: str) -> Path:
+    """Where the record for one DVC workflow file or Snakemake rule lives,
+    relative to the repository root."""
+    return RECORD_DIR / tool / f"{urllib.parse.quote(source, safe='')}.json"
+
+
+def _check_unlinked(root: Path) -> Path:
+    """The record folder, refusing any linked component inside the root."""
+    living = root / ".living"
+    if living.is_symlink() or not living.is_dir():
+        raise ExportError(f"{root} is not a Mycelium repository with a real .living/ folder")
+    current = root
+    for part in RECORD_DIR.parts:
+        current = current / part
+        if current.is_symlink():
+            raise ExportError(f"{current} is a symbolic link; records are only written "
+                              "inside the repository")
+        if current.exists() and not current.is_dir():
+            raise ExportError(f"{current} is not a folder")
+    return root / RECORD_DIR
+
+
+def _load_records(root: Path, tool: str) -> dict[str, dict[str, Any]]:
+    """{source: record} for one tool's records."""
+    folder = root / RECORD_DIR / tool
+    if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
+        raise ExportError(f"{folder} is not a real folder; records are only written "
+                          "inside the repository")
+    records: dict[str, dict[str, Any]] = {}
+    if not folder.is_dir():
+        return records
+    for path in sorted(folder.iterdir()):
+        if not path.name.endswith(".json") or path.name.startswith("."):
+            continue
+        if path.is_symlink() or not path.is_file():
+            raise ExportError(f"{path} is not a regular file; replace or remove it")
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ExportError(f"cannot read {path} ({type(exc).__name__}); fix or delete it, "
+                              "then export again")
+        if not isinstance(doc, dict) or doc.get("schema") != SCHEMA or \
+                doc.get("tool") != tool or not isinstance(doc.get("source"), str) or \
+                not isinstance(doc.get("steps"), list) or \
+                root / record_path(tool, doc["source"]) != path:
+            raise ExportError(f"{path} is not a {SCHEMA} record for {tool}; fix or delete it")
+        records[doc["source"]] = doc
+    return records
+
+
+def _render(tool: str, source: str, steps: list[dict[str, Any]]) -> str:
+    ordered = []
+    for step in sorted(steps, key=lambda s: str(s.get("step_id"))):
+        step = dict(step)
+        for direction in ("inputs", "outputs"):
+            step[direction] = sorted(step.get(direction) or [],
+                                     key=lambda f: str(f.get("path")))
+        ordered.append(step)
+    doc = {"schema": SCHEMA, "tool": tool, "source": source, "steps": ordered}
+    return json.dumps(doc, indent=2, sort_keys=True) + "\n"
+
+
+@contextlib.contextmanager
+def _export_lock(root: Path) -> Iterator[None]:
+    """Serialise exports of one checkout (Snakemake's handler and a DVC
+    export can overlap). Without `.mycelium/` or `fcntl`, runs unlocked."""
+    state = _real_dir(root, ".mycelium")
+    try:
+        import fcntl
+    except ImportError:  # pragma: no cover - Windows
+        fcntl = None  # type: ignore[assignment]
+    if state is None or fcntl is None:
+        yield
+        return
+    lock_path = state / _LOCK_NAME
+    if lock_path.is_symlink():
+        raise ExportError(f"{lock_path} is a symbolic link")
+    with open(lock_path, "a", encoding="utf-8") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def _snakemake_rule_steps(old: list[dict[str, Any]], new: list[dict[str, Any]],
+                          hasher: Hasher) -> list[dict[str, Any]]:
+    """One rule's jobs: a job is known by its set of outputs. A job this
+    checkout ran replaces the recorded job with the same outputs only when
+    it wrote every one of them as the files now are; otherwise the recorded
+    job stays (checked against the files) and the local one is not added
+    beside it. Recorded jobs with other outputs always stay."""
+    def key(step: dict[str, Any]) -> frozenset[str]:
+        return frozenset(_output_paths(step))
+
+    def fresh_job(step: dict[str, Any]) -> bool:
+        # Every output still as the job left it; one that is simply gone (a
+        # deleted `temp()` output) does not count against it.
+        statuses = {o.get("hash_status") for o in step.get("outputs") or []}
+        return bool(statuses & CURRENT) and statuses <= CURRENT | {"missing"}
+
+    fresh = {key(s): s for s in new if fresh_job(s)}
+    kept = [_reverify(hasher, s) for s in old if isinstance(s, dict) and key(s) not in fresh]
+    kept_keys = {key(s) for s in kept}
+    return kept + [s for s in new if key(s) in fresh or key(s) not in kept_keys]
+
+
+def _tracked(root: Path, rel: Path) -> bool:
+    """Whether git tracks ``rel`` (a record a sparse checkout left out).
+    Without git, or outside a repository, nothing is tracked."""
+    try:
+        result = subprocess.run(["git", "-C", str(root), "ls-files", "--", rel.as_posix()],
+                                capture_output=True, text=True, timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0 and bool(result.stdout.strip())
+
+
+def export(root: Path, tool: str) -> list[str]:
+    """Export and return report lines. Raises ExportError before any write."""
+    _check_unlinked(root)
+    with _export_lock(root):
+        previous = _load_records(root, tool)
+        warnings: list[str] = []
+        cache_dir = _real_dir(root, ".dvc/tmp" if tool == "dvc" else ".snakemake")
+        hasher = Hasher(root, cache_dir)
+        records: dict[str, list[dict[str, Any]]] = {}
+        if tool == "dvc":
+            new_steps, read, existing = _dvc_steps(root, hasher, warnings)
+            for workflow in sorted(read):
+                # The lock is the stages that ran; a recorded stage it lacks
+                # (an older lock restored, a stage renamed) is kept and
+                # checked against the files.
+                fresh = [s for s in new_steps if s["workflow_file"] == workflow]
+                ids = {s["step_id"] for s in fresh}
+                kept = [_reverify(hasher, s) for s in previous.get(workflow, {}).get("steps", [])
+                        if isinstance(s, dict) and s.get("step_id") not in ids]
+                records[workflow] = kept + fresh
+                for step in kept:
+                    warnings.append(f"{workflow}: recorded stage {step.get('step')} is not in "
+                                    "its dvc.lock (renamed, moved, or an older lock); kept. "
+                                    "Delete the record file and export again to retire it")
+            for workflow in sorted(set(previous) - existing):
+                warnings.append(f"{record_path(tool, workflow)} names {workflow}, which is not "
+                                "in this checkout; it is kept (delete it if the pipeline was "
+                                "removed)")
+        else:
+            new_steps = _snakemake_steps(root, hasher, warnings)
+            by_rule: dict[str, list[dict[str, Any]]] = {}
+            for step in new_steps:
+                by_rule.setdefault(step["step"], []).append(step)
+            for rule in sorted(set(by_rule) | set(previous)):
+                old = previous.get(rule, {}).get("steps", [])
+                records[rule] = _snakemake_rule_steps(old, by_rule.get(rule, []), hasher)
+        report = []
+        for source, steps in sorted(records.items()):
+            path = root / record_path(tool, source)
+            if not path.exists() and _tracked(root, record_path(tool, source)):
+                warnings.append(f"{record_path(tool, source)} is tracked by git but not in "
+                                "this checkout (a sparse checkout?); not written, so the "
+                                "committed record is not replaced")
+                continue
+            text = _render(tool, source, steps)
+            if path.exists() and path.read_text(encoding="utf-8") == text:
+                continue
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write(path, text)
+            report.append(f"wrote {path.relative_to(root)} ({len(steps)} steps)")
+        hasher.save()
+    if not report:
+        report.append(f"declared steps unchanged ({len(new_steps)} from {tool})")
+    return report + [f"warning: {w}" for w in warnings]
+
+
+def _git_stage(root: Path, stage: int, rel: str) -> dict[str, Any]:
+    result = subprocess.run(["git", "-C", str(root), "show", f":{stage}:{rel}"],
+                            capture_output=True, text=True, timeout=30, check=False)
+    if result.returncode != 0:
+        raise ExportError(f"{rel} has no {'our' if stage == 2 else 'their'} side in git's "
+                          "index: resolve only a record git reports as conflicted")
+    try:
+        doc = json.loads(result.stdout)
+    except ValueError:
+        raise ExportError(f"{'our' if stage == 2 else 'their'} side of {rel} is not JSON")
+    if not isinstance(doc, dict) or doc.get("schema") != SCHEMA or \
+            not isinstance(doc.get("steps"), list):
+        raise ExportError(f"a side of {rel} is not a {SCHEMA} record")
+    return doc
+
+
+def resolve(root: Path, rels: list[str]) -> list[str]:
+    """Settle a merge conflict in records: keep every step either side
+    recorded. A step both sides hold keeps this checkout's version; the
+    next export checks it against the files either way."""
+    _check_unlinked(root)
+    report = []
+    with _export_lock(root):
+        for rel in rels:
+            rel = posixpath.normpath(rel.replace(os.sep, "/"))
+            parts = rel.split("/")
+            if parts[:3] != list(RECORD_DIR.parts) or len(parts) != 5 or \
+                    parts[3] not in ("dvc", "snakemake") or not rel.endswith(".json"):
+                raise ExportError(f"{rel} is not a declared-step record")
+            path = root / rel
+            if path.is_symlink() or (path.exists() and not path.is_file()):
+                raise ExportError(f"{path} is not a regular file")
+            ours, theirs = _git_stage(root, 2, rel), _git_stage(root, 3, rel)
+            tool, source = parts[3], ours.get("source")
+            if (ours.get("tool"), theirs.get("tool")) != (tool, tool) or \
+                    theirs.get("source") != source or not isinstance(source, str) or \
+                    record_path(tool, source).as_posix() != rel:
+                raise ExportError(f"the two sides of {rel} are not the same record")
+            steps = {s["step_id"]: s for s in theirs["steps"]
+                     if isinstance(s, dict) and isinstance(s.get("step_id"), str)}
+            steps.update({s["step_id"]: s for s in ours["steps"]
+                          if isinstance(s, dict) and isinstance(s.get("step_id"), str)})
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write(path, _render(tool, source, list(steps.values())))
+            report.append(f"resolved {rel} ({len(steps)} steps from both sides); "
+                          f"run `git add {rel}`, then export again")
+    return report
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="export_declared_steps",
+                                     description=__doc__.split("\n\n")[0])
+    parser.add_argument("--root", type=Path, default=Path.cwd(),
+                        help="repository root (default: the current directory)")
+    parser.add_argument("tool", choices=("dvc", "snakemake", "resolve"),
+                        help="the tool to export from, or `resolve` for conflicted records")
+    parser.add_argument("records", nargs="*", help="for `resolve`: the conflicted records")
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return EXIT_ERROR if exc.code else 0
+    if (args.tool == "resolve") != bool(args.records):
+        print("export_declared_steps: `resolve` takes the conflicted record paths; "
+              "`dvc` and `snakemake` take none", file=sys.stderr)
+        return EXIT_ERROR
+    try:
+        root = Path(os.path.abspath(args.root))
+        lines = resolve(root, args.records) if args.tool == "resolve" else \
+            export(root, args.tool)
+    except ExportError as exc:
+        print(f"export_declared_steps: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    except OSError as exc:
+        print(f"export_declared_steps: {exc}; records already written stay, run it again",
+              file=sys.stderr)
+        return EXIT_ERROR
+    for line in lines:
+        print(line)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

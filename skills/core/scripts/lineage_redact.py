@@ -230,7 +230,7 @@ _COMMIT_COMMANDS = frozenset("""
 python python2 python3 pypy pypy3 ipython pytest Rscript R bash sh zsh dash ksh fish
 source . cat head tail less more cp mv ls mkdir rmdir rm touch ln chmod chown echo printf
 grep egrep fgrep rg sed awk gawk cut paste join sort uniq wc tr tee find xargs tar gzip
-gunzip zcat bzip2 bunzip2 xz unxz zstd unzip zip curl wget git make cmake snakemake
+gunzip zcat bzip2 bunzip2 xz unxz zstd unzip zip curl wget git make cmake snakemake dvc
 nextflow jupyter jupytext papermill quarto pandoc conda mamba micromamba uv uvx poetry pip
 pip3 pipx pixi npm npx node env time nohup cd pushd popd export unset set test [ true
 false exit return read sleep wait kill date pwd which type command exec builtin nice sudo
@@ -250,10 +250,11 @@ run exec install uninstall activate deactivate create remove update upgrade sync
 commit status diff log show checkout switch branch merge rebase pull push fetch clone init
 build test list info config help version clean reset restore stash tag remote worktree
 CMD BATCH notebook nbconvert lab console kernelspec execute render preview load unload
+repro exp
 """.split())
 # A subcommand after which the next operand may again be a command or
-# subcommand (`uv run python`, `R CMD BATCH`).
-_COMMIT_CHAIN = frozenset({"run", "exec", "CMD"})
+# subcommand (`uv run python`, `R CMD BATCH`, `dvc exp run`).
+_COMMIT_CHAIN = frozenset({"run", "exec", "CMD", "exp"})
 # Fixed operand words of test expressions and loops.
 _COMMIT_OPERAND_WORDS = frozenset({"-", "]", "]]", "=", "==", "!=", "in"})
 # Fixed values that are never anyone's data (`> /dev/null`).

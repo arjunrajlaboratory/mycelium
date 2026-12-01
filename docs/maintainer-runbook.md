@@ -243,6 +243,19 @@ These recipes are for development checks. The release lifecycle audit
   `.claude/settings.local.json`. Pass `--permission-mode default` too: a
   session otherwise inherits the user's default mode, such as `auto`, and the
   call may simply run.
+- **Does this command open the post-action reminder?** Ask the detector
+  directly, as the hook does:
+  `python3 skills/core/scripts/extract_data_lineage_event.py --cwd <project> --ts 2026-01-01T00:00:00+0000 --bash-cmd '<command>' --check-post-action --bash-exit 0`.
+  Exit 0 opens the reminder, 1 does not; 2 is an argument error, not an
+  answer. `is_analysis()` alone is only a coarse pre-filter (it says yes to
+  `echo snakemake`), so never test it as the decision.
+- **A Mycelium helper copied into a project is analysis.** The detector
+  trusts only helpers inside a verified plugin tree, or reached through the
+  documented `"$(cat .mycelium/plugin-root)/…"` form. The same file copied
+  into `analysis/_lib/` and run as a script opens the reminder and is
+  recorded as an analysis event. Guidance that tells agents to run a helper
+  by hand must use the pointer form; vendoring suits only code that analysis
+  scripts import (`register_value.py`).
 - **Worktree guards.** Some agent setups refuse shell commands that run `git`
   against another directory, or heredocs that mention git. Put the steps in a
   scratch script and run that.

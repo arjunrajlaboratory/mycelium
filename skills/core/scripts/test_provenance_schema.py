@@ -40,6 +40,7 @@ ENTRY_POINTS = {
     "manifest_v1", "manifest_v2", "analysis_event", "data_command", "skip", "observation",
     "file_record", "step", "lineage_index", "index_query_result", "report_fragment",
     "report_number", "value_source", "report_finding", "sample_ledger",
+    "declared_steps", "declared_step", "declared_file",
 }
 
 
@@ -156,6 +157,11 @@ def test_a_v1_manifest_validates_as_v1_not_v2() -> None:
         ("report_finding", {"schema": "mycelium.report_finding.v1", "code": "ok",
                             "severity": "error", "message": "m"}),
         ("step", {"env": {"X": 5}}),
+        ("declared_steps", {"schema": "mycelium.declared_steps.v1", "analysis": "a"}),
+        ("declared_file", {"path": "a", "sha256": None, "size_bytes": None,
+                           "hash_status": "fine"}),
+        ("declared_step", {"step_id": "x", "tool": "make", "step": "s", "workflow_file": None,
+                           "inputs": [], "outputs": []}),
     ],
 )
 def test_malformed_records_are_rejected(entry: str, document) -> None:
@@ -181,3 +187,56 @@ def test_access_records_and_multi_source_numbers_validate(tmp_path: Path) -> Non
     assert valid("report_fragment", json.loads((out / "numbers.json").read_text())) == []
     assert valid("access_record", {"name": "x", "axis": "column", "role": "used", "count": 1,
                                    "distinct": 1, "id_set_sha256": "a" * 64}) != []
+
+
+def test_declared_step_records_and_their_index_results_validate(tmp_path: Path) -> None:
+    """A real exported record (Snakemake and DVC), and index answers that
+    join a declared output to an observed write or carry it on its own."""
+    import export_declared_steps as eds
+    import lineage_index as li
+    import test_export_declared_steps as texp
+    import test_lineage_index as tli
+
+    root = tmp_path / "repo"
+    (root / ".living" / "log" / "data-lineage").mkdir(parents=True)
+    (root / ".mycelium").mkdir()
+    raw = texp.two_rule_snakemake(root)
+    if eds._yaml_loader() is not None:
+        texp.put(root, "data/raw/z.csv", "z")
+        texp.put(root, "analysis/zz/dvc.yaml", "stages:\n  s:\n    wdir: ../..\n    cmd: x\n")
+        texp.put(root, "analysis/zz/dvc.lock",
+                 "schema: '2.0'\nstages:\n  s:\n    cmd: x\n    deps:\n"
+                 + texp.lock_entry("data/raw/z.csv", b"z"))
+        assert eds.main(["--root", str(root), "dvc"]) == 0
+    assert eds.main(["--root", str(root), "snakemake"]) == 0
+    for record in sorted((root / eds.RECORD_DIR).rglob("*.json")):
+        assert valid("declared_steps", json.loads(record.read_text())) == [], record.name
+    # A re-checked step whose file went missing keeps what it vouched for.
+    gone = root / "analysis/ef/outputs/ok.txt"
+    kept = gone.read_bytes()
+    for meta in (root / ".snakemake" / "metadata").iterdir():
+        meta.unlink()
+    gone.unlink()
+    assert eds.main(["--root", str(root), "snakemake"]) == 0
+    doc = json.loads((root / eds.record_path("snakemake", "ef_fit")).read_text())
+    assert any("recorded" in o for s in doc["steps"] for o in s["outputs"])
+    assert valid("declared_steps", doc) == []
+    gone.write_bytes(kept)
+    out = "analysis/ef/outputs/summary.json"
+    tli.write_store(root, [tli.observation(root, "c1", created=[(out, texp.sha(raw[out]))],
+                                           pre=1, post=2)])
+    (root / "Snakefile").write_text("rule all:\n    input: []\n")
+    tli.write_manifest(root, "m1", actions=[tli.action(root, "e1", "c1",
+                                                       script=str(root / "Snakefile"))])
+    index = li.load(root)
+    joined = li.query_path(index, out)
+    assert joined["writes"][0]["declared_steps"][0]["declared_hash_origin"] == \
+        "declared-at-export"
+    alone = li.query_path(index, "analysis/ef/outputs/clean.csv")
+    assert alone["writes"][0]["evidence"] == "declared"
+    read = li.query_path(index, "data/raw/counts.csv")
+    assert read["readers"][0]["source"] == "declared"
+    for result in (joined, alone, read,
+                   li.query_event(index, "declared:" + doc["steps"][0]["step_id"]),
+                   li.query_hash(index, texp.sha(raw[out]))):
+        assert valid("index_query_result", json.loads(json.dumps(result, default=str))) == []

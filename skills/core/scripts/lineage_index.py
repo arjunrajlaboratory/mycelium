@@ -17,6 +17,14 @@ Sources, deduplicated by event and observation identity:
   checkout: Bash observations no event referenced, and edit-tool
   observations, which never reach a manifest. Stores are local evidence; an
   observation naming another checkout (a shared state directory) is ignored.
+- every declared-step record in ``.living/log/declared-steps/<tool>/*.json``
+  (written by ``export_declared_steps.py`` from Snakemake's or DVC's own
+  record). A declared input is a read with ``source: "declared"``. A
+  declared output whose hash matches the one observed call that wrote
+  those bytes at its path is joined to that write (``declared_steps``: a
+  content match, which an event query lists as ``matching_writes``); any
+  other is a ``declared`` write which, like an inferred one, never
+  supersedes.
 
 Writes come from observations, one set per tool call. Inferred outputs of
 calls with no observation are kept as *candidate* writes that never
@@ -67,12 +75,21 @@ if str(HERE) not in sys.path:
 
 import io_observer  # noqa: E402
 
-BUILDER_VERSION = 5  # 4: slim overlaps keep their background flag; 5: edits keep single_path
+BUILDER_VERSION = 6  # 4: slim overlaps keep their background flag; 5: edits keep single_path;
+#                     6: declared-step records
+DECLARED_SCHEMA = "mycelium.declared_steps.v1"
 INDEX_SCHEMA = "mycelium.lineage_index.v1"
 QUERY_SCHEMA = "mycelium.lineage_query.v1"
 DEFAULT_MAX_BYTES = 4 * 1024**3
 LOCK_TIMEOUT_SECONDS = 2.0
 MANIFEST_DIR = Path(".living") / "log" / "data-lineage"
+DECLARED_DIR = Path(".living") / "log" / "declared-steps"
+# How far a declared file's hash is trusted, as the index labels it. Any
+# other status (changed since the run, missing, a folder) gives no hash.
+_DECLARED_ORIGIN = {"matches-run": "declared-tool-verified", "at-export": "declared-at-export"}
+# Statuses whose path is the tool's own spelling, not a repository path.
+_DECLARED_NO_PATH = frozenset({"external", "outside-repository", "unresolved"})
+_SHA256_CHARS = frozenset("0123456789abcdef")
 V2_SCHEMA = "mycelium.data_lineage.manifest.v2"
 
 # Observation statuses that leave the call's file changes unknown.
@@ -120,11 +137,14 @@ def source_path(root: Path, state_dir: Path, name: str) -> Path:
     kind, _, rest = name.partition(":")
     if kind == "manifest":
         return root / MANIFEST_DIR / rest
+    if kind == "declared":
+        return root / DECLARED_DIR / rest
     return state_dir / "io" / "obs" / rest
 
 
 def list_sources(root: Path, state_dir: Path) -> dict[str, str]:
-    """{source name: identity key} for every manifest and observation store."""
+    """{source name: identity key} for every manifest, observation store and
+    declared-step record."""
     sources: dict[str, str] = {}
 
     def listing(path: Path, label: str) -> list[os.DirEntry]:
@@ -145,6 +165,34 @@ def list_sources(root: Path, state_dir: Path) -> dict[str, str]:
                 sources[f"manifest:{entry.name}"] = key
             else:
                 sources[f"unreadable:manifest/{entry.name}"] = "unreadable:irregular"
+    declared_linked = any((root / Path(*DECLARED_DIR.parts[:n])).is_symlink()
+                          for n in range(1, len(DECLARED_DIR.parts) + 1))
+    if declared_linked:
+        # Records reached through a link may be another checkout's.
+        sources["unreadable:declared-linked"] = "unreadable:linked"
+    # One folder per tool (`dvc/`, `snakemake/`), one record per workflow
+    # file or rule inside it.
+    for tool in [] if declared_linked else listing(root / DECLARED_DIR, "declared"):
+        if tool.name.startswith("."):
+            continue
+        try:
+            linked = tool.is_symlink()
+            is_dir = tool.is_dir(follow_symlinks=False)
+        except OSError:
+            linked, is_dir = False, False
+        if linked:
+            sources["unreadable:declared-linked"] = "unreadable:linked"
+            continue
+        if not is_dir:
+            continue
+        for entry in listing(Path(tool.path), f"declared/{tool.name}"):
+            if entry.name.endswith(".json") and not entry.name.startswith("."):
+                key = _identity_key(Path(entry.path))
+                if key:
+                    sources[f"declared:{tool.name}/{entry.name}"] = key
+                else:
+                    sources[f"unreadable:declared/{tool.name}/{entry.name}"] = \
+                        "unreadable:irregular"
     for host in listing(state_dir / "io" / "obs", "stores"):
         try:
             is_dir = host.is_dir(follow_symlinks=False)
@@ -262,7 +310,81 @@ def _read_origin(record: dict[str, Any]) -> str:
 
 def _empty() -> dict[str, Any]:
     return {"events": [], "reads": [], "candidates": [], "observations": [], "gaps": [],
-            "pending_gaps": [], "ends": []}
+            "pending_gaps": [], "ends": [], "declared_outputs": []}
+
+
+def _declared_path(raw: Any) -> str | None:
+    """A declared file's repository-relative path, or None for one that is
+    absolute, climbs out, or names a URL."""
+    if not isinstance(raw, str) or not raw or "://" in raw or os.path.isabs(raw):
+        return None
+    parts = raw.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    return raw
+
+
+def _declared_contribution(path: Path, name: str) -> dict[str, Any]:
+    """Reads and outputs of the steps a workflow tool ran, as exported."""
+    out = _empty()
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        out["gaps"].append({"kind": "declared-record-unreadable", "scope": "info",
+                            "source": name, "detail": type(exc).__name__})
+        return out
+    if not isinstance(doc, dict) or doc.get("schema") != DECLARED_SCHEMA or \
+            doc.get("tool") not in ("dvc", "snakemake") or \
+            not isinstance(doc.get("steps"), list):
+        out["gaps"].append({"kind": "declared-record-invalid", "scope": "info",
+                            "source": name})
+        return out
+    def text(value: Any) -> str | None:
+        return value if isinstance(value, str) else None
+
+    for step in doc["steps"]:
+        if not isinstance(step, dict) or not isinstance(step.get("step_id"), str):
+            continue
+        ident = f"declared:{step['step_id']}"
+        ref = {
+            "event_id": ident, "kind": "declared_step", "manifest": None, "source": name,
+            "session_id": None, "host": None, "host_session_id": None, "agent_id": None,
+            "ts": None, "ts_ns": None, "script": None, "bash_exit": None,
+            "tool_outcome": None, "observation_id": None, "observation_status": None,
+            "call": None,
+            "workflow": {"tool": text(step.get("tool")), "step": text(step.get("step")),
+                         "file": text(step.get("workflow_file"))},
+            # Every output the step declares, with or without a usable hash
+            # (a folder, a file changed since the run).
+            "declared_outputs": [],
+        }
+        out["events"].append(ref)
+        for direction in ("inputs", "outputs"):
+            files = step.get(direction)
+            for file_rec in files if isinstance(files, list) else []:
+                if not isinstance(file_rec, dict):
+                    continue
+                status = text(file_rec.get("hash_status"))
+                rel = _declared_path(file_rec.get("path"))
+                if rel is None or status is None or status in _DECLARED_NO_PATH:
+                    continue
+                if direction == "outputs":
+                    ref["declared_outputs"].append({"path": rel, "hash_status": status})
+                origin = _DECLARED_ORIGIN.get(status)
+                digest = file_rec.get("sha256")
+                digest = digest if origin and isinstance(digest, str) and len(digest) == 64 \
+                    and set(digest) <= _SHA256_CHARS else None
+                if direction == "inputs":
+                    out["reads"].append({
+                        "event_id": ident, "path": rel, "frame": "repo", "sha256": digest,
+                        "hash_origin": origin if digest else "unknown",
+                        "hash_status": status,
+                        "pre_run_proven": None, "source": "declared"})
+                elif digest:
+                    out["declared_outputs"].append({
+                        "event_id": ident, "path": rel, "sha256": digest,
+                        "hash_origin": origin, "tool": text(step.get("tool"))})
+    return out
 
 
 def _manifest_contribution(path: Path, name: str, root_real: str) -> dict[str, Any]:
@@ -444,6 +566,10 @@ def _slim_observation(record: dict[str, Any]) -> dict[str, Any]:
 
 def contribution(root: Path, state_dir: Path, name: str) -> dict[str, Any]:
     root_real = os.path.realpath(root)
+    if name == "unreadable:declared-linked":
+        out = _empty()
+        out["gaps"].append({"kind": "declared-records-linked", "scope": "info", "source": name})
+        return out
     if name.startswith("unreadable:"):
         out = _empty()
         out["gaps"].append({"kind": "source-unreadable", "scope": "repo", "source": name})
@@ -451,6 +577,8 @@ def contribution(root: Path, state_dir: Path, name: str) -> dict[str, Any]:
     path = source_path(root, state_dir, name)
     if name.startswith("manifest:"):
         return _manifest_contribution(path, name.partition(":")[2], root_real)
+    if name.startswith("declared:"):
+        return _declared_contribution(path, name)
     return _store_contribution(path, name)
 
 
@@ -658,6 +786,7 @@ class Index:
 
     def _aggregate(self) -> None:
         candidates: list[dict[str, Any]] = []
+        declared_outputs: list[dict[str, Any]] = []
         pending_gaps: list[dict[str, Any]] = []
         all_observed: set[str] = set()
         reads: dict[tuple, dict[str, Any]] = {}
@@ -668,6 +797,7 @@ class Index:
             for read in part.get("reads", []):
                 reads.setdefault((read["event_id"], read["path"], read.get("sha256")), read)
             candidates.extend(part.get("candidates", []))
+            declared_outputs.extend(part.get("declared_outputs", []))
             self.gaps.extend(part.get("gaps", []))
             pending_gaps.extend(part.get("pending_gaps", []))
             for end in part.get("ends", []):
@@ -782,6 +912,56 @@ class Index:
                 "ts": cand.get("ts"), "ts_ns": cand.get("ts_ns"),
                 "observed_change": cand.get("observed_change"),
             })
+        self._join_declared(declared_outputs)
+
+    def _join_declared(self, outputs: list[dict[str, Any]]) -> None:
+        """Credit each declared output to the observed write of the same
+        bytes at its path; with none, it is a write of its own that carries
+        no order and supersedes nothing (`record_status`)."""
+        observed: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for write in self.writes:
+            if write.get("evidence") == "observed" and write.get("action") == "written" \
+                    and isinstance(write.get("sha256"), str):
+                observed.setdefault((write["path"], write["sha256"]), []).append(write)
+
+        def ran_tool(write: dict[str, Any], tool: Any) -> bool:
+            # The call's recorded event ran the tool on a workflow file: a
+            # copy of the same bytes (`cp` of a collaborator's output) is no
+            # evidence of the step's run, and must not take its place.
+            for event_id in write.get("events") or []:
+                script = (self.events.get(event_id) or {}).get("script")
+                name = os.path.basename(script) if isinstance(script, str) else ""
+                if tool == "dvc" and name == "dvc.yaml":
+                    return True
+                if tool == "snakemake" and (name in ("Snakefile", "snakefile")
+                                            or name.endswith(".smk")):
+                    return True
+            return False
+        seen: set[tuple[str, str, str]] = set()
+        for out in outputs:
+            key = (out["event_id"], out["path"], out["sha256"])
+            if key in seen:
+                continue
+            seen.add(key)
+            matches = observed.get((out["path"], out["sha256"]))
+            # Matching bytes name the run only when one observed call wrote
+            # them; with several, nothing says which was the step's.
+            if matches and len({w.get("call") for w in matches}) == 1 \
+                    and all(ran_tool(w, out.get("tool")) for w in matches):
+                for write in matches:
+                    steps = write.setdefault("declared_steps", [])
+                    if all(s["event_id"] != out["event_id"] for s in steps):
+                        # The observation is the evidence for the write; the
+                        # declaration's own trust in these bytes is kept.
+                        steps.append({"event_id": out["event_id"],
+                                      "hash_origin": out["hash_origin"]})
+                continue
+            self.writes.append({
+                "path": out["path"], "frame": "repo", "sha256": out["sha256"],
+                "hash_origin": out["hash_origin"], "action": "written",
+                "evidence": "declared", "call": None, "events": [out["event_id"]],
+                "attribution": "declared", "journal": None, "ts": None, "ts_ns": None,
+            })
 
     def _never_ran(self, other: dict[str, Any], journal: dict[str, Any] | None) -> bool:
         """Whether an observation's overlapping call is one the current
@@ -886,7 +1066,9 @@ class Index:
         """The lineage verdict for one write, from the record alone."""
         path = write["path"]
         if write.get("evidence") != "observed":
-            return {"status": "unknown", "reasons": ["inferred-write"]}
+            reason = "declared-write" if write.get("evidence") == "declared" \
+                else "inferred-write"
+            return {"status": "unknown", "reasons": [reason]}
         mine = write.get("sha256")
         deleted = write.get("action") == "deleted"
         later_diff: list[dict[str, Any]] = []
@@ -1270,6 +1452,10 @@ def _write_summary(write: dict[str, Any], index: Index) -> dict[str, Any]:
         "incomplete": bool(write.get("incomplete")), "source": write.get("source"),
         "tool": write.get("tool"), "tool_outcome": write.get("tool_outcome"),
         "events": [index.events.get(e, {"event_id": e}) for e in write.get("events") or []],
+        **({"declared_steps": [{**index.events.get(s["event_id"], {"event_id": s["event_id"]}),
+                                "declared_hash_origin": s["hash_origin"]}
+                               for s in write["declared_steps"]]}
+           if write.get("declared_steps") else {}),
         "journal": journal, "order_basis": "journal" if journal else "clock",
         "observed_at": write.get("observed_at"), "ts": write.get("ts"),
     }
@@ -1320,7 +1506,8 @@ def query_hash(index: Index, sha256: str, *, disk: bool = True,
                                                  "readers": []})
         entry["writes"].append({**_write_summary(write, index),
                                 **index.write_status(write, disk=disk, max_bytes=max_bytes)})
-    order = {"pre-run-proven": 0, "hashed-at-post": 1, "observed": 1, "hook-post": 2,
+    order = {"pre-run-proven": 0, "hashed-at-post": 1, "observed": 1,
+             "declared-tool-verified": 1, "hook-post": 2, "declared-at-export": 2,
              "unknown": 3}
     for read in sorted(readers, key=lambda r: order.get(r.get("hash_origin"), 4)):
         entry = paths.setdefault(read["path"], {"path": read["path"], "writes": [],
@@ -1359,13 +1546,21 @@ def query_path(index: Index, path: str, *, disk: bool = True,
             path = spelled
     writes = index.writes_at(path)
     readers = [r for r in index.reads if r["path"] == path]
+    # Outputs a step declares with no hash to place (a folder, a file
+    # changed since the run) are still named.
+    declared = [{"event": ref, "hash_status": out["hash_status"]}
+                for ref in index.events.values() if ref.get("kind") == "declared_step"
+                for out in ref.get("declared_outputs") or [] if out.get("path") == path
+                and not any(path == w["path"] and ref["event_id"] in (w.get("events") or [])
+                            for w in writes)]
     history = [{**_write_summary(w, index), **index.write_status(w, disk=disk,
                                                                  max_bytes=max_bytes)}
                for w in writes]
     result: dict[str, Any] = {
         "schema": QUERY_SCHEMA, "selector": {"path": selector},
-        "found": bool(writes or readers), "writes": history,
+        "found": bool(writes or readers or declared), "writes": history,
         "readers": [{**r, "event": index.events.get(r["event_id"])} for r in readers],
+        **({"declared_outputs": declared} if declared else {}),
         "coverage": _coverage(index),
     }
     if not writes:
@@ -1380,14 +1575,24 @@ def query_event(index: Index, event_id: str, *, disk: bool = True,
     ref = index.events.get(event_id)
     reads = [r for r in index.reads if r["event_id"] == event_id]
     writes = [w for w in index.writes if event_id in (w.get("events") or [])]
-    return {
+    # Observed writes of the same bytes a declared step recorded: a content
+    # match, not evidence that the call was the step's run.
+    matching = [w for w in index.writes if w not in writes
+                and any(s["event_id"] == event_id for s in w.get("declared_steps") or [])]
+
+    def summary(w: dict[str, Any]) -> dict[str, Any]:
+        return {**_write_summary(w, index), **index.write_status(w, disk=disk,
+                                                                 max_bytes=max_bytes)}
+
+    result = {
         "schema": QUERY_SCHEMA, "selector": {"event": event_id},
         "found": ref is not None, "event": ref, "reads": reads,
-        "writes": [{**_write_summary(w, index), **index.write_status(w, disk=disk,
-                                                                     max_bytes=max_bytes)}
-                   for w in writes],
+        "writes": [summary(w) for w in writes],
         "coverage": _coverage(index),
     }
+    if matching:
+        result["matching_writes"] = [summary(w) for w in matching]
+    return result
 
 
 def _coverage(index: Index) -> dict[str, Any]:
@@ -1397,6 +1602,7 @@ def _coverage(index: Index) -> dict[str, Any]:
     return {
         "manifests": sum(1 for s in index.sources if s.startswith("manifest:")),
         "stores": sum(1 for s in index.sources if s.startswith("store:")),
+        "declared_records": sum(1 for s in index.sources if s.startswith("declared:")),
         "events": len(index.events), "observed_calls": len(index.observations),
         "writes": len(index.writes), "reads": len(index.reads), "gaps": kinds,
     }
@@ -1418,6 +1624,27 @@ def _repo_root(start: Path) -> Path:
     return start
 
 
+def _step_label(event: dict[str, Any] | None) -> str | None:
+    workflow = (event or {}).get("workflow")
+    if not isinstance(workflow, dict):
+        return None
+    where = f" ({workflow['file']})" if workflow.get("file") else ""
+    return f"declared step {workflow.get('tool')} {workflow.get('step')}{where}"
+
+
+def _write_lines(write: dict[str, Any], indent: str) -> None:
+    for event in write.get("events") or []:
+        label = _step_label(event)
+        if label:
+            origin = f" [{write.get('hash_origin')}]" if write.get("evidence") == "declared" \
+                else ""
+            print(f"{indent}by {label}{origin}")
+    for event in write.get("declared_steps") or []:
+        label = _step_label(event)
+        if label:
+            print(f"{indent}declared by {label} [{event.get('declared_hash_origin')}]")
+
+
 def _print_text(result: dict[str, Any]) -> None:
     selector = result.get("selector", {})
     print(f"query {json.dumps(selector)}: {'found' if result.get('found') else 'nothing recorded'}")
@@ -1426,6 +1653,7 @@ def _print_text(result: dict[str, Any]) -> None:
         for write in entry.get("writes", []):
             print(f"    written by call {write.get('call')} -> {write['status']}"
                   f" (record: {write['record']['status']}, disk: {write.get('disk', '-')})")
+            _write_lines(write, "      ")
             sup = write["record"].get("superseded_by")
             if sup:
                 print(f"      superseded by call {sup.get('call')} ({sup.get('action')})")
@@ -1434,14 +1662,18 @@ def _print_text(result: dict[str, Any]) -> None:
         for read in entry.get("readers", []):
             event = read.get("event") or {}
             print(f"    read by {read['event_id']} [{read.get('hash_origin')}]"
-                  f" {event.get('script') or ''}")
+                  f" {event.get('script') or _step_label(event) or ''}")
         if not entry.get("writes"):
             print(f"    no recorded write; disk: {entry.get('disk', '-')}")
     for write in result.get("writes", []):
         print(f"  write {write.get('call')} {write.get('action')} {write.get('sha256')}"
               f" -> {write['status']}")
+        _write_lines(write, "    ")
     for read in result.get("readers", []):
-        print(f"  read by {read['event_id']} [{read.get('hash_origin')}]")
+        print(f"  read by {read['event_id']} [{read.get('hash_origin')}]"
+              f" {_step_label(read.get('event')) or ''}".rstrip())
+    for item in result.get("declared_outputs", []):
+        print(f"  declared by {_step_label(item.get('event'))} [{item.get('hash_status')}]")
     gaps = result.get("coverage", {}).get("gaps") or {}
     if gaps:
         print("  gaps in the record: " + ", ".join(f"{k}={v}" for k, v in sorted(gaps.items())))
