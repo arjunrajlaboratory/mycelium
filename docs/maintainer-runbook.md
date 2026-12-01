@@ -154,8 +154,8 @@ These recipes are for development checks. The release lifecycle audit
   missing sandbox sub-message. Run at least two App conversations: models vary
   their tool arguments.
 - **App edit callbacks arrive before the edit's row is committed.** In every
-  App 2.36.0 run, a `write_file`/`edit_file` PostToolUse found its store row
-  still RUNNING. So the edit is closed by the next call's PreToolUse (from the
+  App 2.36.0 run, and in `agy` 1.5.20, a `write_file`/`edit_file` PostToolUse
+  found its store row still RUNNING. So the edit is closed by the next call's PreToolUse (from the
   store) or by Stop recovery, never by its own callback. To check a lineage
   verdict that names an edit as `overlapping`, compare in
   `.mycelium/io/calls.ndjson` the edit's `post` `seq` with the command's
@@ -175,6 +175,17 @@ These recipes are for development checks. The release lifecycle audit
   replaces an App audit. `agy -p` never prompts, so it cannot test approvals.
 
 ### Antigravity CLI (`agy`)
+
+- **Use `agy` headless as the default live check** for hook, lineage, and
+  native-store changes. The App and the CLI share the hook adapter and the
+  store format, and `agy` reproduces the App's timing: on `agy` 1.5.20 an
+  edit's PostToolUse also came 37–200 s after the edit's row was DONE, which
+  gave the same `shared` write-then-run verdict as App 2.36.0. An agent can run
+  the check end to end, with no one at a window. Run a candidate and its base
+  commit as an A/B pair. Drive a second turn with `--conversation <cid> -p
+  ...`, taking the ID from the first run's `init` event. Run the App once per
+  release, or after an App update, and for anything `agy -p` cannot show,
+  such as approvals, permission modes, and the App's UI.
 
 - **Agents can run it headless.** Install with `tools/antigravity.py install
   --profile cli --destination <ws>/.agents/plugins/mycelium` into a disposable
