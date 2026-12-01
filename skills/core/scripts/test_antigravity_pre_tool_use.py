@@ -1222,7 +1222,7 @@ def test_app_write_file_whose_file_no_longer_holds_its_content_is_closed_with_by
 
 
 @pytest.mark.parametrize("case", ["still-running", "failed", "outside-root", "protected", "other-step",
-                                  "unrecognised-shape", "no-time"])
+                                  "unrecognised-shape", "no-time", "protected-case-alias"])
 def test_app_edit_not_proven_done_before_the_next_pre_keeps_the_command_shared(app_project, monkeypatch, case):
     """Only the App's own record of a completed, verified edit of this root closes it early (the
     store's Path is authoritative, as for Stop recovery). Anything else leaves the interval
@@ -1232,7 +1232,9 @@ def test_app_edit_not_proven_done_before_the_next_pre_keeps_the_command_shared(a
     script = repo / "analysis.py"
     args = {"Path": str(script), "Content": SCRIPT, "Overwrite": True}
     outside, protected = str(home / "elsewhere.py"), str(repo / ".living/notes.md")
+    alias = str(repo / ".Living/notes.md")  # `.living` on a case-insensitive volume
     rows = {"failed": edit_payload(str(script), step=7, status=7, result=False, args=args),
+            "protected-case-alias": edit_payload(alias, step=7, args=dict(args, Path=alias)),
             "outside-root": edit_payload(outside, step=7, args=dict(args, Path=outside)),
             "protected": edit_payload(protected, step=7, args=dict(args, Path=protected)),
             "other-step": edit_payload(str(script), step=6, args=args),
@@ -1254,8 +1256,9 @@ def test_app_edit_closed_only_in_its_own_work_cycle_and_root(app_project):
            tool="Write", repo_root=repo)
     from test_antigravity_app_native import edit_payload
     db.put(7, edit_payload(str(repo / "analysis.py"), step=7))
-    command, _ = _run_script(app_project)
+    command, observations = _run_script(app_project)
     assert [o["call"] for o in command["overlapping"]] == [ag.observer_call_id(7)], command
+    assert _edit_observations(observations) == []  # nor closed under this session's name
 
 
 def test_ide_pre_never_reads_an_app_store(project, monkeypatch):
@@ -1356,3 +1359,155 @@ def test_cli_script_written_then_run_reads_the_cli_store_only(cli_project):
     assert len(_edit_observations(observations, host=ag.CLI_HOST)) == 1
     write = index_status(repo, "out.csv")
     assert (write["attribution"], write["record"]["status"]) == ("sole", "current-in-record"), write
+
+
+# ---- Review round: bounds, exact steps, publish-once ----------------------------------------
+
+
+def test_app_append_whose_file_holds_only_the_appended_text_still_records_its_bytes_unknown(app_project):
+    """An append to an empty file leaves exactly its Content on disk; that is still no proof."""
+    home, repo, payload, db, session = app_project
+    script = repo / "analysis.py"
+    _write_script(app_project, args={"Path": str(script), "Content": "# appended\n", "Append": True},
+                  on_disk="# appended\n")
+    ag.pre_tool_use(dict(payload, **app_command_call(9)), ag.APP_HOST)
+    observations = io._read_lines(io.observations_path(repo / ".mycelium", ag.APP_HOST, session))
+    (edit,) = _edit_observations(observations)
+    assert edit["changes"]["edited"][0]["after"]["sha256"] is None, edit
+
+
+def test_app_edit_under_a_nested_root_is_not_closed_for_the_outer_root(app_project):
+    from test_antigravity_app import CID
+    from test_antigravity_app_native import edit_payload
+    home, repo, payload, db, session = app_project
+    (root,) = ag.roots_for(payload)
+    inner = root / "sub"
+    inner.mkdir()
+    target = inner / "analysis.py"
+    args = {"Path": str(target), "Content": SCRIPT, "Overwrite": True}
+    ag.pre_tool_use(dict(payload, stepIdx=7, toolCall={"name": "write_file", "args": args}), ag.APP_HOST)
+    target.write_text(SCRIPT)
+    db.put(7, edit_payload(str(target), step=7, args=args))
+    deadline = time.monotonic() + ag.PRE_TOOL_SECONDS
+    assert ag.close_settled_app_edits(CID, root, [root, inner], session, 0, 9, deadline) == []
+    assert ag.close_settled_app_edits(CID, root, [root], session, 0, 9, deadline) == [7]
+
+
+def test_app_late_callback_after_an_early_close_whose_observation_was_lost_adds_none(app_project, monkeypatch):
+    """The early close reached the journal but its observation append failed. The late callback
+    must not close the edit again: it would hash the file now, after the command rewrote it, and
+    reuse the early journal end (first post wins), claiming the command's bytes as the edit's."""
+    home, repo, payload, db, session = app_project
+    call = _write_script(app_project, name="edit_file")
+    real = io.append_line
+
+    def lose_edit_observations(path, record, **kwargs):
+        if record.get("status") == "edit":
+            raise OSError("disk full")
+        return real(path, record, **kwargs)
+
+    monkeypatch.setattr(io, "append_line", lose_edit_observations)
+    ag.pre_tool_use(dict(payload, **app_command_call(9)), ag.APP_HOST)
+    monkeypatch.setattr(io, "append_line", real)
+    (repo / "analysis.py").write_text("bytes the command wrote\n")
+    ag.dispatch("PostToolUse", dict(payload, error="", **call), host=ag.APP_HOST)
+    assert _native_state(repo)["turns"]["0"]["actions"].get(f"7:{ag.ACTIVITY_HOOK}") == "done"
+    observations = io._read_lines(io.observations_path(repo / ".mycelium", ag.APP_HOST, session))
+    assert _edit_observations(observations) == []
+    journal = io._read_lines(repo / ".mycelium/io/calls.ndjson")
+    assert [r["ev"] for r in journal if r.get("call") == ag.observer_call_id(7)] == ["pre", "post"]
+
+
+def test_app_two_closers_racing_for_one_edit_publish_once(app_project, monkeypatch):
+    """A parallel PreToolUse (or the late callback) closes the edit between this close's check
+    and its post: the journal's `once` makes the second post a no-op."""
+    from test_antigravity_app import CID
+    home, repo, payload, db, session = app_project
+    _write_script(app_project)
+    (root,) = ag.roots_for(payload)
+    real = io.post
+
+    def racing(*args, **kwargs):
+        monkeypatch.setattr(io, "post", real)
+        real(*args, **dict(kwargs, expected_sha256=None, bytes_unknown=True))  # the other closer
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(io, "post", racing)
+    deadline = time.monotonic() + ag.PRE_TOOL_SECONDS
+    assert ag.close_settled_app_edits(CID, root, [root], session, 0, 9, deadline) == []
+    observations = io._read_lines(io.observations_path(repo / ".mycelium", ag.APP_HOST, session))
+    (edit,) = _edit_observations(observations)
+    assert edit["changes"]["edited"][0]["after"]["sha256"] is None  # the first closer's record
+    journal = io._read_lines(repo / ".mycelium/io/calls.ndjson")
+    assert [r["ev"] for r in journal if r.get("call") == ag.observer_call_id(7)] == ["pre", "post"]
+
+
+def test_app_early_close_bounds_its_store_copy_by_the_spare_time(app_project, monkeypatch):
+    home, repo, payload, db, session = app_project
+    _write_script(app_project)
+    seen = []
+    real = ag.app_store._copy
+    monkeypatch.setattr(ag.app_store, "_copy", lambda s, t, d: (seen.append(d), real(s, t, d))[1])
+    deadline = time.monotonic() + ag.PRE_TOOL_SECONDS
+    ag.pre_tool_use(dict(payload, **app_command_call(9)), ag.APP_HOST, deadline=deadline)
+    assert seen and all(d is not None and d <= deadline - 0.5 for d in seen), (seen, deadline)
+
+
+def test_store_snapshot_past_its_deadline_gives_up_and_leaves_no_copy(app_project, monkeypatch, tmp_path):
+    import tempfile
+    from test_antigravity_app import CID
+    home, repo, payload, db, session = app_project
+    _write_script(app_project)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    with pytest.raises(ag.app_store.Unverified, match="no time left"):
+        ag.app_store.recover_edits(CID, 6, 7, seconds=0, bound_snapshot=True)
+    assert not list(tmp_path.glob("mycelium-app-store-*"))
+
+
+def test_app_close_reads_only_the_open_edit_steps(app_project, monkeypatch):
+    """Rows nobody asked about (edits already closed) cannot use up the scan's row bound and
+    hide the edit that is ready to close."""
+    from test_antigravity_app_native import edit_payload
+    home, repo, payload, db, session = app_project
+    stuck = repo / "stuck.py"
+    stuck_args = {"Path": str(stuck), "Content": "x = 1\n", "Overwrite": True}
+    ag.pre_tool_use(dict(payload, stepIdx=3, toolCall={"name": "write_file", "args": stuck_args}),
+                    ag.APP_HOST)
+    db.put(3, edit_payload(str(stuck), step=3, status=2, args=stuck_args))  # never completes
+    for step in (4, 5, 6):  # completed edits of this conversation that are not open
+        other = repo / f"other{step}.py"
+        db.put(step, edit_payload(str(other), step=step, args={"Path": str(other), "Content": "y\n",
+                                                                "Overwrite": True}))
+    monkeypatch.setattr(ag.app_store, "MAX_SCAN_ROWS", 1)
+    _write_script(app_project)
+    command, observations = _run_script(app_project)
+    assert len(_edit_observations(observations)) == 1
+    assert [o["call"] for o in command["overlapping"]] == [ag.observer_call_id(3)], command
+
+
+def test_app_edit_left_open_is_looked_up_at_only_a_few_later_calls(app_project, monkeypatch):
+    """Each lookup copies the whole store: a failed or never-completing edit must not make every
+    later call of the turn pay for it."""
+    home, repo, payload, db, session = app_project
+    _write_script(app_project, done=False)
+    calls = []
+    real = ag.app_store.recover_edits
+    monkeypatch.setattr(ag.app_store, "recover_edits", lambda *a, **k: (calls.append(a), real(*a, **k))[1])
+    for step in range(9, 9 + ag.APP_PRE_EDIT_CLOSE_TRIES + 2):
+        ag.pre_tool_use(dict(payload, **app_command_call(step)), ag.APP_HOST)
+    assert len(calls) == ag.APP_PRE_EDIT_CLOSE_TRIES
+
+
+def test_store_copy_stops_mid_file_at_its_deadline():
+    import io as stdio
+
+    class Slow(stdio.BytesIO):
+        def read(self, size=-1):
+            time.sleep(0.05)
+            return super().read(size)
+
+    chunk = ag.app_store.SNAPSHOT_CHUNK
+    sink = stdio.BytesIO()
+    with pytest.raises(ag.app_store.Unverified, match="no time left"):
+        ag.app_store._copy(Slow(b"x" * chunk * 20), sink, time.monotonic() + 0.2)
+    assert 0 < len(sink.getvalue()) < chunk * 20

@@ -106,8 +106,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exactly its `Content`, and is otherwise recorded as written with its bytes
   unknown. An edit the store does not prove done, or one there is no time
   for in the PreToolUse budget, stays open, and the verdict stays `shared`.
-  The edit's late callback and Stop recovery still credit its activity, but
-  never record a second observation of it. The `agy` CLI profile does the
+  The store copy this needs is bounded by the same budget, reads only the
+  open edits' steps, and is tried at no more than three later calls per edit.
+  The edit's late callback and Stop recovery still credit its activity. Of
+  all the closers of one edit, only the first to reach the I/O journal
+  records an observation, so a later one never adds bytes it hashed after
+  another call ran. A protected directory now also matches in another
+  letter case (`.Living` on a case-insensitive volume). The `agy` CLI profile does the
   same from its own store, and an append (whose `Content` is only the added
   text) is always recorded with its bytes unknown.
 

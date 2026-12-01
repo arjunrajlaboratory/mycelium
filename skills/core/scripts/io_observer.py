@@ -439,6 +439,10 @@ class LockTimeout(OSError):
     """A state lock stayed busy past the bound; the caller records a gap."""
 
 
+class AlreadyClosed(Exception):
+    """A ``once`` post found its call's interval already ended by an earlier post."""
+
+
 @contextlib.contextmanager
 def _locked(path: Path) -> Iterator[None]:
     """Hold the stable `<path>.lock` (never through a symlink), waiting at
@@ -712,6 +716,7 @@ def journal_event(
     observe: bool = False,
     task: str | None = None,
     detached: bool = False,
+    once: bool = False,
 ) -> tuple[int, dict[str, Interval], list[Interval]]:
     """Append one event under the journal lock.
 
@@ -724,6 +729,11 @@ def journal_event(
     starts empty. Sequence numbers are comparable only within one id: a
     deleted journal restarts at 1 under a new id. With ``meta``, the id is
     stored there as ``journal_id``.
+
+    With ``once``, a ``post`` for a call whose interval an earlier ``post`` already
+    ended raises AlreadyClosed and appends nothing: of several closers racing for the
+    same call (an adapter's early close, a late callback, Stop recovery), only the
+    first to reach the journal publishes, and it hashed while the interval was open.
     """
     path = journal_path(state_dir)
     _check_dir(state_dir / "io", path.parent)
@@ -742,6 +752,10 @@ def journal_event(
         intervals = _intervals(records)
         expired: list[Interval] = []
         own_key = interval_key(host, session, call)
+        if once and event == "post":
+            own = intervals.get(own_key)
+            if own is not None and own.post_seq is not None and not own.expired:
+                raise AlreadyClosed(call)
         for key, interval in intervals.items():
             if interval.post_seq is not None or key == own_key:
                 continue
@@ -1747,6 +1761,7 @@ def post(
     bytes_unknown: bool = False,
     single_path: bool = False,
     transcript: Any = None,
+    once: bool = False,
 ) -> dict[str, Any] | None:
     """Close the call's interval and, for Bash, build its observation.
 
@@ -1756,6 +1771,8 @@ def post(
     that only needed its interval closed. ``transcript`` is a Claude
     session's transcript path: a call it shows refused (one run in parallel
     with this one) is closed first, so it is not listed as overlapping.
+    With ``once`` (see `journal_event`), a call another post already closed
+    is left as it is: nothing is journaled or published, and None returned.
     """
     if host == "claude" and transcript is not None:
         with contextlib.suppress(Exception):
@@ -1790,7 +1807,10 @@ def post(
             # the index sees a closed call with none on record: a gap.
             observe=repo_root is not None,
             task=task_id if background else None,
+            once=once,
         )
+    except AlreadyClosed:
+        return None
     except LockTimeout:
         journal_error = "lock-timeout"
     except OSError:
@@ -2889,7 +2909,11 @@ def hook(state_dir: Path, repo_root: Path, host: str, raw: str) -> int:
              expected_sha256=expected if isinstance(expected, str) and _SHA256_RX.fullmatch(expected) else None,
              bytes_unknown=adapter.get(BYTES_UNKNOWN_KEY) is True,
              single_path=adapter.get(SINGLE_PATH_KEY) is True,
-             transcript=payload.get("transcript_path"))
+             transcript=payload.get("transcript_path"),
+             # These adapters may close an edit early, from the next call's PreToolUse
+             # (`close_settled_app_edits`): a callback or Stop recovery after that must
+             # not close it again with bytes hashed later.
+             once=host in {"antigravity-app", "antigravity-cli"} and edited is not None)
     if host == "claude" and event == "PreToolUse":
         # A call this session's host refused since the last hook ran: closed
         # now, so it is not counted as running beside the calls that follow.

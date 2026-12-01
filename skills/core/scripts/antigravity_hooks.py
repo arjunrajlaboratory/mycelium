@@ -147,6 +147,14 @@ EDITS = {"write_to_file", "replace_file_content", "multi_replace_file_content"}
 # App edit tools with captured typed native evidence (successful built-in edits).
 APP_EDITS = set(app_store.EDIT_TOOLS)
 PROTECTED = {".agents", "_agents", ".agent", ".mycelium", ".living"}
+_PROTECTED_FOLDED = {name.casefold() for name in PROTECTED}
+
+
+def protected_part(relative):
+    """Whether a root-relative path is the root itself or lies in a protected directory.
+    Compared case-folded: on a case-insensitive volume `.Living` is `.living`."""
+    parts = Path(relative).parts
+    return not parts or parts[0].casefold() in _PROTECTED_FOLDED
 
 
 def file_sha256(path, limit=app_store.MAX_SCAN_BYTES, deadline=None):
@@ -629,7 +637,10 @@ def edit_observation_recorded(root, host, session_id, step):
     would hash the file again, later, when it may hold another call's bytes."""
     try:
         import io_observer
-        store = io_observer.observations_path(observer_state_dir(root), host, session_id)
+        state_dir = observer_state_dir(root)
+        store = io_observer.observations_path(state_dir, host, session_id)
+        if not io_observer._io_dir_chain_safe(state_dir / "io", store.parent):
+            return False  # nothing trustworthy on record; the journal's `once` still guards
         observation = f"{host}:{observer_call_id(step)}"
         return any(record.get("observation_id") == observation and record.get("status") == "edit"
                    for record in io_observer._read_lines(store))
@@ -947,7 +958,7 @@ def _dispatch(event, payload, plugin_root, host):
                 if contained_root(found["path"], roots) != root:
                     return False
                 relative = Path(found["path"]).relative_to(root)
-                return bool(relative.parts) and relative.parts[0] not in PROTECTED
+                return not protected_part(relative)
 
             def credit_app_edit(found, step_index):
                 """Direct-callback activity credit; one durable action key per step."""
@@ -1324,8 +1335,11 @@ PRE_FAULTS = {"crash", "slow", "hang", "exit"}
 # close_settled_app_edits). It keeps this much of its deadline for its own call (journal
 # append and snapshot walk), considers at most this many open edits, and hashes an edited
 # file for its Content digest only up to this size (a larger one is recorded unhashed).
+# An edit still open after this many later calls' PreToolUse (a failed, still running or
+# unrecognised edit) is no longer looked up: each lookup copies the whole store.
 APP_PRE_EDIT_CLOSE_RESERVE_SECONDS = 0.6
 APP_PRE_EDIT_CLOSE_MAX = 16
+APP_PRE_EDIT_CLOSE_TRIES = 3
 APP_PRE_EDIT_HASH_MAX_BYTES = 4 * 1024 * 1024
 _OBSERVER_CALL = re.compile(r"ag-step-([0-9]+)")
 
@@ -1403,8 +1417,11 @@ def close_settled_app_edits(cid, root, roots, session, user_step, step, deadline
     checks that digest again); otherwise (an `edit_file` or an append) it is recorded as
     written with its bytes unknown.
     An edit the store does not prove done (still running, failed, another shape), or one
-    there is no time for, stays open, so later calls stay `shared` with it. Returns the
-    closed steps.
+    there is no time for, stays open, so later calls stay `shared` with it. The store copy
+    is bounded by the same spare time, so this never costs the new call its own interval.
+    Of several closers of one edit (a parallel PreToolUse, the late callback, Stop
+    recovery) only the first to reach the journal publishes (`io_observer.post`'s
+    ``once``). Returns the closed steps.
     """
     import io_observer
 
@@ -1414,26 +1431,32 @@ def close_settled_app_edits(cid, root, roots, session, user_step, step, deadline
     if spare() <= 0:
         return []
     state_dir = observer_state_dir(root)
-    intervals = io_observer._intervals(io_observer._journal_records(io_observer.journal_path(state_dir)))
+    journal = io_observer.journal_path(state_dir)
+    if not io_observer._io_dir_chain_safe(state_dir / "io", journal.parent):
+        return []
+    records = io_observer._journal_records(journal)
+    later_pres = sorted(r["seq"] for r in records if r.get("ev") == "pre" and r.get("session") == session
+                        and integer(r.get("seq")))
     open_edits = []
-    for interval in intervals.values():
+    for interval in io_observer._intervals(records).values():
         match = _OBSERVER_CALL.fullmatch(interval.call)
         if (match and interval.host == host and interval.session == session and interval.tool == "Write"
                 and interval.post_seq is None and not interval.background
-                and user_step < int(match.group(1)) < step):
+                and user_step < int(match.group(1)) < step
+                and sum(seq > interval.pre_seq for seq in later_pres) < APP_PRE_EDIT_CLOSE_TRIES):
             open_edits.append(int(match.group(1)))
     open_edits = sorted(open_edits)[-APP_PRE_EDIT_CLOSE_MAX:]
     if not open_edits or spare() <= 0:
         return []
-    scan = app_store.recover_edits(cid, open_edits[0] - 1, open_edits[-1],
-                                   seconds=min(app_store.SCAN_SECONDS, spare()), root=store_root(host))
+    scan = app_store.recover_edits(cid, open_edits[0] - 1, open_edits[-1], steps=open_edits,
+                                   seconds=min(app_store.SCAN_SECONDS, spare()), root=store_root(host),
+                                   bound_snapshot=True)
     closed = []
     for found in scan["edits"]:
         edited, path = found["step"], found["path"]
         if edited not in open_edits or found["source_step"] != edited or contained_root(path, roots) != root:
             continue
-        relative = Path(path).relative_to(root)
-        if not relative.parts or relative.parts[0] in PROTECTED or any(c in path for c in "\0\r\n"):
+        if protected_part(Path(path).relative_to(root)) or any(c in path for c in "\0\r\n"):
             continue
         if spare() <= 0:
             break
@@ -1444,11 +1467,11 @@ def close_settled_app_edits(cid, root, roots, session, user_step, step, deadline
                                               deadline=deadline - APP_PRE_EDIT_CLOSE_RESERVE_SECONDS) == digest
         if spare() <= 0:
             break
-        io_observer.post(state_dir, host=host, session=session, call_id=observer_call_id(edited),
-                         tool="Write", repo_root=root, edited=[(path, "written")], outcome="success",
-                         expected_sha256=digest if proven else None, bytes_unknown=not proven,
-                         single_path=True)
-        closed.append(edited)
+        if io_observer.post(state_dir, host=host, session=session, call_id=observer_call_id(edited),
+                            tool="Write", repo_root=root, edited=[(path, "written")], outcome="success",
+                            expected_sha256=digest if proven else None, bytes_unknown=not proven,
+                            single_path=True, once=True) is not None:
+            closed.append(edited)
     return closed
 
 
@@ -1515,8 +1538,7 @@ def _pre_tool_use(payload, host, deadline):
         root = contained_root(raw, roots)
         if root is None:
             return []
-        relative = Path(raw).relative_to(root)
-        if not relative.parts or relative.parts[0] in PROTECTED:
+        if protected_part(Path(raw).relative_to(root)):
             return []
         targets = [root]
     records = transcript_records(transcript)
@@ -1540,7 +1562,7 @@ def _pre_tool_use(payload, host, deadline):
                     continue  # no work cycle was ever started: nothing to key the call to
                 session = f"{cid}-turn-{user_step}"
                 if app and turn["status"] == "active":
-                    try:  # before this call's interval opens; never blocks observing it
+                    try:  # before this call's interval opens, within a reserve kept for it
                         close_settled_app_edits(cid, root, roots, session, user_step, step, deadline, host)
                     except Exception as error:
                         print(f"Mycelium Antigravity PreToolUse ({root}): earlier edits: "
