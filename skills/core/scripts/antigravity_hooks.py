@@ -624,6 +624,19 @@ def target_root(payload, roots):
     return None
 
 
+def edit_observation_recorded(root, host, session_id, step):
+    """Whether an edit observation of this native step is already on record. A second one
+    would hash the file again, later, when it may hold another call's bytes."""
+    try:
+        import io_observer
+        store = io_observer.observations_path(observer_state_dir(root), host, session_id)
+        observation = f"{host}:{observer_call_id(step)}"
+        return any(record.get("observation_id") == observation and record.get("status") == "edit"
+                   for record in io_observer._read_lines(store))
+    except Exception:
+        return False
+
+
 def observer_turn_end(root, session_id):
     """Close this work cycle's observer intervals that got no Post; best effort, never raises.
 
@@ -891,6 +904,9 @@ def _dispatch(event, payload, plugin_root, host):
                         pending.pop(step_key, None)
                         save()
 
+            def edit_observed(step_index):
+                return edit_observation_recorded(root, host, session_id, step_index)
+
             def observe_edit(step_index, path, timeout=12, expected_sha256=None, bytes_unknown=False,
                              single_path=False):
                 """Close a successful edit's observer interval (opened by PreToolUse) with its
@@ -906,6 +922,8 @@ def _dispatch(event, payload, plugin_root, host):
                     return
                 turn["actions"][action] = "done"
                 save()
+                if edit_observed(step_index):
+                    return  # a later call's PreToolUse already closed it (close_settled_app_edits)
                 try:
                     run_hook("mycelium-io-observer.sh", dict(
                         data, hook_event_name="PostToolUse", tool_name="Write",
@@ -1028,7 +1046,7 @@ def _dispatch(event, payload, plugin_root, host):
                     step, path = found["step"], found["path"]
                     if not edit_target(found, step) or f"{step}:io-observer" in turn["actions"]:
                         continue
-                    if any(c in path for c in "\0\r\n"):
+                    if any(c in path for c in "\0\r\n") or edit_observed(step):
                         continue
                     credited = turn["actions"].get(f"{step}:{ACTIVITY_HOOK}") == "done"
                     if not credited and not tracker_ignores(Path(path).relative_to(root).as_posix()):
@@ -1302,6 +1320,14 @@ PRE_LOCK_SECONDS = 0.5  # journal lock wait; the observer's default (2 s) exceed
 PRE_FAULT_FILE = ".mycelium/antigravity-pre-fault"
 PRE_FAULT_ENV = "MYCELIUM_ANTIGRAVITY_PRE_FAULT"
 PRE_FAULTS = {"crash", "slow", "hang", "exit"}
+# An App PreToolUse first closes earlier edits the App's store proves done (see
+# close_settled_app_edits). It keeps this much of its deadline for its own call (journal
+# append and snapshot walk), considers at most this many open edits, and hashes an edited
+# file for its Content digest only up to this size (a larger one is recorded unhashed).
+APP_PRE_EDIT_CLOSE_RESERVE_SECONDS = 0.6
+APP_PRE_EDIT_CLOSE_MAX = 16
+APP_PRE_EDIT_HASH_MAX_BYTES = 4 * 1024 * 1024
+_OBSERVER_CALL = re.compile(r"ag-step-([0-9]+)")
 
 
 def observer_call_id(step):
@@ -1355,6 +1381,75 @@ def _file_fault(roots):
         if word in PRE_FAULTS:
             return word
     return None
+
+
+def close_settled_app_edits(cid, root, roots, session, user_step, step, deadline, host=APP_HOST):
+    """Close this work cycle's earlier edits that the host's own store (App or CLI) proves done.
+
+    Runs at an App or CLI PreToolUse, before the new call's interval opens. The App
+    delivers an edit's PostToolUse while the edit's step row is still RUNNING (every live
+    App 2.36.0 run), so the callback cannot verify it and its interval stays open until
+    Stop recovery. Every call in between is then journaled beside the edit: a script written
+    and then run gets its outputs attributed `shared`.
+
+    An edit interval of this session (``user_step < k < step``) is closed here only when
+    the store's committed row ``k`` is a terminal, built-in, typed FileEdit for that same
+    step, whose canonical path lies in this root outside the protected directories: the
+    validator Stop recovery uses. The row is read before this close is journaled, and the
+    new call cannot start before its PreToolUse returns, so the edit finished first. The
+    close is the edit observation the callback would have made, only later: any call that
+    ran beside the edit until now is still listed as overlapping it. As at Stop, the path
+    is hashed only for a `write_file` whose file holds exactly its Content (the observer
+    checks that digest again); otherwise (an `edit_file` or an append) it is recorded as
+    written with its bytes unknown.
+    An edit the store does not prove done (still running, failed, another shape), or one
+    there is no time for, stays open, so later calls stay `shared` with it. Returns the
+    closed steps.
+    """
+    import io_observer
+
+    def spare():
+        return deadline - time.monotonic() - APP_PRE_EDIT_CLOSE_RESERVE_SECONDS
+
+    if spare() <= 0:
+        return []
+    state_dir = observer_state_dir(root)
+    intervals = io_observer._intervals(io_observer._journal_records(io_observer.journal_path(state_dir)))
+    open_edits = []
+    for interval in intervals.values():
+        match = _OBSERVER_CALL.fullmatch(interval.call)
+        if (match and interval.host == host and interval.session == session and interval.tool == "Write"
+                and interval.post_seq is None and not interval.background
+                and user_step < int(match.group(1)) < step):
+            open_edits.append(int(match.group(1)))
+    open_edits = sorted(open_edits)[-APP_PRE_EDIT_CLOSE_MAX:]
+    if not open_edits or spare() <= 0:
+        return []
+    scan = app_store.recover_edits(cid, open_edits[0] - 1, open_edits[-1],
+                                   seconds=min(app_store.SCAN_SECONDS, spare()), root=store_root(host))
+    closed = []
+    for found in scan["edits"]:
+        edited, path = found["step"], found["path"]
+        if edited not in open_edits or found["source_step"] != edited or contained_root(path, roots) != root:
+            continue
+        relative = Path(path).relative_to(root)
+        if not relative.parts or relative.parts[0] in PROTECTED or any(c in path for c in "\0\r\n"):
+            continue
+        if spare() <= 0:
+            break
+        if edit_observation_recorded(root, host, session, edited):
+            continue  # a parallel PreToolUse closed it first
+        digest = found.get("content_sha256")
+        proven = bool(digest) and file_sha256(path, limit=APP_PRE_EDIT_HASH_MAX_BYTES,
+                                              deadline=deadline - APP_PRE_EDIT_CLOSE_RESERVE_SECONDS) == digest
+        if spare() <= 0:
+            break
+        io_observer.post(state_dir, host=host, session=session, call_id=observer_call_id(edited),
+                         tool="Write", repo_root=root, edited=[(path, "written")], outcome="success",
+                         expected_sha256=digest if proven else None, bytes_unknown=not proven,
+                         single_path=True)
+        closed.append(edited)
+    return closed
 
 
 def pre_tool_use(payload, host=HOST, *, deadline=None):
@@ -1444,6 +1539,12 @@ def _pre_tool_use(payload, host, deadline):
                 if turn is None:
                     continue  # no work cycle was ever started: nothing to key the call to
                 session = f"{cid}-turn-{user_step}"
+                if app and turn["status"] == "active":
+                    try:  # before this call's interval opens; never blocks observing it
+                        close_settled_app_edits(cid, root, roots, session, user_step, step, deadline, host)
+                    except Exception as error:
+                        print(f"Mycelium Antigravity PreToolUse ({root}): earlier edits: "
+                              f"{one_line(error, 300)}", file=sys.stderr)
                 state_dir = observer_state_dir(root)
                 if root in unobserved or turn["status"] != "active":
                     # Late or unowned (no Post will close it), or never observable: journal

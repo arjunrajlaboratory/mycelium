@@ -92,6 +92,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   command leaves the work cycle unfinalized; Stop actually logs its output
   provenance as unverified and continues. The guidance now says so and tells
   the model not to rerun or wait on the command for that reason.
+- **Antigravity App: a script written and then run gets a certain producer
+  for its outputs.** The App delivers an edit's PostToolUse while the edit's
+  step is still running, so the edit stayed open until Stop recovery. Every
+  later call of the turn ran beside it, and the outputs of the command that
+  ran the new script were attributed `shared` with the edit. Each App
+  PreToolUse now first closes this work cycle's earlier edits that the App's
+  own conversation store records as completed. It uses the same checks as
+  Stop recovery: a DONE, built-in, typed FileEdit for that exact step, in
+  this project and outside `.living`, `.mycelium` and `.agents`. The edit is
+  closed before the new call starts, so that call no longer overlaps it. As
+  at Stop, the edited file is hashed only for a `write_file` whose file holds
+  exactly its `Content`, and is otherwise recorded as written with its bytes
+  unknown. An edit the store does not prove done, or one there is no time
+  for in the PreToolUse budget, stays open, and the verdict stays `shared`.
+  The edit's late callback and Stop recovery still credit its activity, but
+  never record a second observation of it. The `agy` CLI profile does the
+  same from its own store, and an append (whose `Content` is only the added
+  text) is always recorded with its bytes unknown.
 
 ## [0.11.0] - 2026-11-29
 

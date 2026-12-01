@@ -153,6 +153,22 @@ These recipes are for development checks. The release lifecycle audit
   as a model sending `run_command` with an unexpected `IsDaemon` key or a
   missing sandbox sub-message. Run at least two App conversations: models vary
   their tool arguments.
+- **App edit callbacks arrive before the edit's row is committed.** In every
+  App 2.36.0 run, a `write_file`/`edit_file` PostToolUse found its store row
+  still RUNNING. So the edit is closed by the next call's PreToolUse (from the
+  store) or by Stop recovery, never by its own callback. To check a lineage
+  verdict that names an edit as `overlapping`, compare in
+  `.mycelium/io/calls.ndjson` the edit's `post` `seq` with the command's
+  `pre` `seq`. Then read the edit row's completion time: its step metadata
+  (`step_payload` field 5) holds `completed_at` in field 8, a protobuf
+  Timestamp. Read it through `antigravity_app_store._session`, which works
+  on a private copy. If the edit completed before the command's `pre`
+  `wall_ns` but its `post` still came later, the early close did not run or
+  did not verify the row. The PreToolUse wrapper discards the helper's
+  stderr, so ask the store instead:
+  `antigravity_app_store.recover_edits(cid, k - 1, k)` names the reason in
+  `rejected`. If it verifies now, the row was probably not yet committed when
+  the command's PreToolUse read it.
 - **The `agy` CLI is its own host, not an App stand-in.** It has its own
   profile (`--profile cli`, host `antigravity-cli`, data root
   `~/.gemini/antigravity-cli`). A CLI audit certifies the CLI only; it never
