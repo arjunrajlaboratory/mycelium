@@ -69,12 +69,14 @@ checklist paths), cover both checklists explicitly so data-pipeline checks do
 not crowd out LLM failure modes, and emit each finding **once per root cause**
 under the category that owns its root mechanism (still file independent
 defects separately even if they occur on the same source line): use `Data
-pipeline & leakage` for splitting/contamination, joins, generic
-missingness/dedup, or ML evaluation, and use `LLM coding antipatterns` for
-silent exception/warning suppression, unwired QC/confounders, vacuous guards,
-hardcoded loader stubs, silent coercions/auto-cleanup, hallucinated/deprecated
-APIs, smuggled defaults, reward hacking, sycophancy/caveat drift, or
-fabricated outputs. When dispatched standalone (for example under
+pipeline & leakage` for splitting/contamination, joins, `dropna()` / imputer /
+MNAR missingness, dedup, or ML evaluation, and use `LLM coding antipatterns`
+for silent exception/warning suppression, unwired QC/confounders, vacuous
+guards, hardcoded loader stubs, silent missing-value substitutions and
+coercions (`fillna(0)`, `fillna('unknown')`, `errors='coerce'`,
+`.get(default)`), unrequested auto-cleanup, hallucinated/deprecated APIs,
+smuggled defaults, reward hacking, sycophancy/caveat drift, or fabricated
+outputs. When dispatched standalone (for example under
 `--all-frontier` or a software-only scope, receiving only this checklist
 path), cover only this checklist and do not run `data-pipeline-leakage`.
 

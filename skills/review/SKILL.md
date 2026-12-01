@@ -225,8 +225,9 @@ If a cap cannot cover the dispatch, say so and offer a scoped review instead.
 A scoped review is the exception: it runs in-line by default (see "Scoped
 review" below). If dispatch reports
 `agent thread limit reached`, wait for an active specialist to finish and retry
-the undispatched specialist once; if capacity remains unavailable, run that
-checklist in-line. If the `Agent` tool is *not* available (common when this
+the undispatched sub-agent once; if capacity remains unavailable, run every
+checklist assigned to that dispatch in-line (so a failed paired dispatch still
+runs both of its checklists). If the `Agent` tool is *not* available (common when this
 skill runs from inside a sub-agent context that doesn't expose it), execute
 each specialist's checklist in-line: read each checklist file in turn, apply it
 to the diff, collect findings, then proceed to synthesis. In-line, run

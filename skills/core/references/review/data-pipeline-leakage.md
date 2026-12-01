@@ -137,14 +137,19 @@ checklist and do not run `llm-failure-modes`.
 - "0" used as a missing-value sentinel that flows into computations
 - Missing-not-at-random treated as missing-at-random
 - `fillna('unknown')` that becomes a category with strange behavior in
-  downstream stratification
+  downstream stratification *(when running paired with `llm-failure-modes`,
+  file silent constant/string missing-value substitutions such as `fillna(0)`
+  or `fillna('unknown')` under `LLM coding antipatterns` so the same
+  substitution has one clear owner)*
 - Whole-row dropping when column-wise or per-analysis dropping was the
   right answer
 
 ### Duplicates, dedup, units
 
-- `drop_duplicates()` without specifying the key, on data where rows
-  are intentional repeats (biological replicates, paired observations)
+- `drop_duplicates()` without specifying the intended key — either dropping
+  legitimate repeats (biological replicates, paired observations) or retaining
+  duplicate records on the intended key when non-key metadata columns differ
+  (silently double-counting samples)
 - Dedup on patient ID dropping legitimate repeat measurements
 - Units silently mixed (mg vs g, raw counts vs CPM vs TPM vs log-TPM,
   cm vs m, USD vs EUR)
