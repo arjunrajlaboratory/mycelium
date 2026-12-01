@@ -41,6 +41,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   writes, and the `declared-write` reason. No existing field changes
   meaning, and a repository with no workflow tool is unchanged.
 
+### Changed
+
+- **Split `results-and-claims` reviews now partition shared cross-cutting
+  documents and table-scan ownership between Half A and Half B.** When
+  `/mycelium:review` dispatches two `results-and-claims` sub-agents for large
+  or multi-analysis scopes, Step 1 indexes shared-document headline claims,
+  cohort definitions, and caveats (`path:line`) alongside the explicit
+  partition, assigning each shared document (`.living/findings/`,
+  `ANALYSIS_MANIFEST.md`, `DATA_MANIFEST.md`, combined overview HTML/PDF
+  reports, slide decks, `NEXT_STEPS.md`) and each output table's full
+  whole-table scan to one half (when splitting a single large overview
+  document, every section — including mixed or table-free prose — is assigned
+  to exactly one half). Both halves keep the full conclusion and
+  shared-document claim index in view to catch cross-half contradictions
+  (including between shared documents), may run targeted checks on a
+  cross-half table for any distinct claim or qualifier in an assigned
+  conclusion or shared document, and return their compact claim ledgers and
+  table-owner check coverage so synthesis can cross-check merged ledgers for
+  secondary contradictions, propagate table-owner failures or skips to
+  dependent claims in the other half, and avoid listing delegated checks as
+  unavailable evidence.
+
+- **`/mycelium:review` context pack now includes the trusted local runtime and
+  bounded one-line table/JSON schemas.** Step 1 now treats repository
+  environment declarations and lockfiles (`ENVIRONMENTS_INSTALLATIONS.md`,
+  `pyproject.toml`, `requirements*`, `requirements.lock`, `uv.lock`,
+  `renv.lock`, `environment.yml`, read at the reviewed revision SHA on
+  revision-based scopes) as hints, records only an independently trusted
+  local interpreter (using a runtime outside the checkout on untrusted
+  checkouts when an in-repo `.venv`'s startup/library paths cannot be
+  verified), isolates inspection and specialist checks outside the repository
+  (`python3 -IB` / `Rscript --vanilla`, keeping bytecode writes, checkout
+  editable installs, and inherited `R_LIBS` off the checkout), records
+  dependency match, mismatch, or unknown compatibility against the reviewed
+  revision (routing mismatched/unknown version-sensitive checks to
+  **Checks not run / unavailable evidence** across all specialists), and
+  includes a bounded one-line schema preview (~400-char cap per file,
+  embedded line breaks escaped, labels serialized as quoted untrusted data)
+  for each cited output table and JSON registry (skipping `#`-comment
+  preambles and capping record-parsed headers at ~20 columns when a header
+  row is established, marking headerless/ambiguous tables by column count
+  only, plus capped top-level keys or array element counts and bounded
+  sample-entry shape for `numbers.json`, extracted from the reviewed revision
+  SHA). Sub-agent effort-budget (`README.md`) and `results-and-claims`
+  guidance direct every specialist to use that recorded isolated invocation
+  and schema preview instead of burning calls on `ModuleNotFoundError` or
+  guessed column names.
+
 ### Fixed
 
 - **`dvc repro` now counts as an analysis run**, as `snakemake` does: it
