@@ -173,6 +173,14 @@ These recipes are for development checks. The release lifecycle audit
   evidence checks and expected results, are the "Exact recipe" in
   `skills/lifecycle-audit/references/antigravity-cli.md`; keep them current
   when the audit changes.
+- **Copy-paste recipes must fail safe in macOS zsh.** Interactive zsh treats
+  a trailing `# comment` as arguments (`interactivecomments` is off by
+  default), so `VAR=value  # note` leaves `VAR` unset. Keep comments out of
+  doc blocks a user pastes, or say to run them in `bash`. Wrap any block that
+  writes files in `( set -eu; ... )` with explicit checks (`test ! -e "$W"`),
+  and never follow that subshell with `&&` or `||`: bash ignores `set -e`
+  inside a command whose status is tested. Test the failure paths, not only
+  the clean run (`zsh -f -i < block.sh` reproduces a paste).
 - **Keep the sandbox on.** Commands are credited only from a sandboxed step
   record. The CLI's settings may already enable it, so that runs without the
   flag leave sandboxed records too, but pass `--sandbox` anyway so the recipe
@@ -202,11 +210,14 @@ These recipes are for development checks. The release lifecycle audit
   `antigravity_app_store.command(cid, step, cmdline, root=(".gemini",
   "antigravity-cli", "conversations"))` (or `.edit(...)`). The `init` event
   of the stream names the conversation ID.
-- **`agy` 1.5.20's `write_file` has an `Append` argument** that no App
-  capture showed; the final-commit audit found it. The captured record is a
-  FileEdit of kind OVERWRITE whose path field is `Path`, and `Content` is
-  only the appended text, so the reader accepts exactly that shape without a
-  content digest and refuses every other `Append` combination. A new host
+- **`write_file` has an `Append` argument.** The final-commit `agy` audit
+  found it; the App's own store held the same shape all along, unnoticed
+  because no App audit had appended. The record is a FileEdit of kind
+  OVERWRITE whose path field is `Path`, and `Content` is only the appended
+  text, so the reader accepts exactly `{Path, Content, Append: true}` without
+  a content digest and refuses every other `Append` combination. Before
+  calling a shape host-specific, run the census over the other host's real
+  store (`edit_shape_report()` for the App, `root=` the CLI's for `agy`). A new host
   argument shows up first as `doctor`'s "unrecognised keys" census reason:
   capture the real row, then extend the reader for that exact shape.
 - **Probing a new `agy` version:** a throwaway workspace plugin at
@@ -220,7 +231,10 @@ These recipes are for development checks. The release lifecycle audit
   reads native records with the checkout's `antigravity_app_store.py`, as its
   lifecycle-state check already did. That edit-record census copies recent
   native stores, so only an explicit `doctor` runs it; `install` and
-  `uninstall` ownership checks skip it.
+  `uninstall` ownership checks skip it. Because the census uses the
+  checkout's reader, it runs only when the installed reader is byte-identical
+  to it; otherwise it reports `inconclusive` rather than describing shapes
+  the installed hooks may still refuse.
 
 ## 3. Reviews
 

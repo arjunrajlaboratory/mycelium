@@ -53,8 +53,9 @@ COMMAND_ARGS = frozenset({"CommandLine", "WaitMsBeforeAsync", "toolSummary", "By
 # FileEdit kinds from the App's descriptor: CREATE=1, OVERWRITE=2, EDIT=3. Each
 # edit tool is accepted only with its captured argument keys and kinds.
 EDIT_CREATE, EDIT_OVERWRITE, EDIT_EDIT = 1, 2, 3
-# write_file's Append argument was first captured from agy 1.5.20 (an append is recorded as an
-# OVERWRITE of its Path); no App capture has shown it.
+# write_file's Append argument was captured from agy 1.5.20 and from the App's own store as
+# exactly {Path, Content, Append: true} (Content a string), recorded as an OVERWRITE of its Path.
+APPEND_ARGS = frozenset({"Path", "Content", "Append"})
 EDIT_TOOLS = {"write_file": (frozenset({"Path", "Content", "Overwrite", "Append"}),
                              frozenset({EDIT_CREATE, EDIT_OVERWRITE})),
               "edit_file": (frozenset({"Path", "Replacement", "Target"}), frozenset({EDIT_EDIT}))}
@@ -397,7 +398,7 @@ def _edit_from(cid, step, status, payload, tool_names, expected_path=None):
 
     Only captured shapes are supported: write_file {Path, Content, Overwrite} as
     CREATE or OVERWRITE, write_file {Path, Content, Append: true} as OVERWRITE (agy
-    1.5.20), and edit_file {Path, Replacement, Target} as EDIT, each a
+    1.5.20 and the App), and edit_file {Path, Replacement, Target} as EDIT, each a
     built-in, terminal, typed FileEdit whose kind (field 1) and path (field 2)
     match the tool and its exact canonical ``Path`` argument. A callback also
     binds the hook's own path (``expected_path``).
@@ -414,7 +415,8 @@ def _edit_from(cid, step, status, payload, tool_names, expected_path=None):
     if kind not in kinds:
         raise UnrecognizedShape("native edit kind does not match its tool")
     append = args.get("Append", False)
-    if not isinstance(append, bool) or (append and (args.get("Overwrite") is True or kind != EDIT_OVERWRITE)):
+    if append is not False and (append is not True or set(args) != APPEND_ARGS or kind != EDIT_OVERWRITE
+                                or not isinstance(args["Content"], str)):
         raise UnrecognizedShape("native append arguments do not match a captured append")
     try:
         recorded = _text(result, 2)

@@ -228,7 +228,9 @@ def test_cli_edit_recorded_only_in_the_app_store_is_not_tracked(native, name, ki
         cli_host("PostToolUse", post(payload, 7, name, args))
         assert "mycelium-activity-tracker.sh" not in [n for _, n, _ in calls]
         calls.clear()
-        cli_host("Stop", stop(payload))  # Stop recovery must not fall back to the App's store either
+        # The transcript reaches step 7, so Stop recovery scans it; it must not use the App's store.
+        append(Path(payload["transcriptPath"]), step_index=7, source="MODEL", type="GENERIC", status="DONE")
+        cli_host("Stop", stop(payload))
     finally:
         app_db.close()
     assert "mycelium-activity-tracker.sh" not in [n for _, n, _ in calls]
@@ -416,6 +418,17 @@ def append_args(path, **extra):
     return dict({"Path": path, "Content": "appended line\n", "Append": True}, **extra)
 
 
+def test_cli_async_command_holds_stop_with_the_cli_label(native):
+    home, repo, payload, calls, db = native
+    db.put(5, command_payload(str(repo / "sub"), status=2, completed=False, typed=False, block=False))
+    cli_host("PostToolUse", cmd(payload))
+    blocked = cli_host("Stop", stop(payload))
+    assert blocked["decision"] == "continue"
+    assert blocked["reason"].startswith("Antigravity CLI command steps 5 are still running")
+    assert "App" not in blocked["reason"]
+    assert data_calls(calls) == []
+
+
 def test_cli_append_write_is_tracked_at_its_callback(native):
     home, repo, payload, calls, db = native
     target = str(repo / "sub/notes.md")
@@ -465,18 +478,38 @@ def test_store_reads_an_append_without_a_content_digest(home):
 
 
 @pytest.mark.parametrize("case", ["append-as-create", "append-as-edit-kind", "append-and-overwrite",
-                                  "append-not-boolean"])
+                                  "append-and-overwrite-false", "append-not-boolean", "append-without-content",
+                                  "append-with-non-text-content"])
 def test_store_refuses_unobserved_append_shapes(home, case):
     home, repo = home
     db = CliStore(home)
     target = str(repo / "notes.md")
     args = {"append-and-overwrite": append_args(target, Overwrite=True),
-            "append-not-boolean": append_args(target, Append="yes")}.get(case, append_args(target))
+            "append-and-overwrite-false": append_args(target, Overwrite=False),
+            "append-not-boolean": append_args(target, Append="yes"),
+            "append-without-content": {"Path": target, "Append": True},
+            "append-with-non-text-content": append_args(target, Content=7)}.get(case, append_args(target))
     kind = {"append-as-create": store.EDIT_CREATE, "append-as-edit-kind": store.EDIT_EDIT}.get(case, store.EDIT_OVERWRITE)
     try:
         db.put(7, edit_payload(target, kind=kind, args=args))
         with pytest.raises(store.UnrecognizedShape):
             store.edit(CID, 7, "write_file", target, root=CLI_STORE)
+    finally:
+        db.close()
+
+
+def test_app_store_reads_the_same_append_shape(home):
+    # The App's own store holds the same captured append record as agy's.
+    home, repo = home
+    db = Store(home)
+    target = str(repo / "notes.md")
+    try:
+        db.put(7, edit_payload(target, kind=store.EDIT_OVERWRITE, args=append_args(target)))
+        assert store.edit(CID, 7, "write_file", target)["content_sha256"] is None
+        assert store.edit_shape_report()["status"] == "recognized"
+        db.put(8, edit_payload(target, step=8, kind=store.EDIT_OVERWRITE, args=append_args(target, Overwrite=True)))
+        with pytest.raises(store.UnrecognizedShape, match="captured append"):
+            store.edit(CID, 8, "write_file", target)
     finally:
         db.close()
 

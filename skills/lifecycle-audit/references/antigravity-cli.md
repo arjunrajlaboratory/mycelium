@@ -74,10 +74,16 @@ with the App profile's requirements (one accepted transaction, empty
 
 ## Exact recipe
 
-Run these blocks in order from a shell on the audit machine. They are the
-commands used for the recorded CLI audits; replace only the four variables.
-Do not edit `$SRC` from the install until the post-run checks finish: the
-installed package includes its `docs/` and `skills/` trees.
+Run these blocks in order from one `bash` shell on the audit machine (type
+`bash` first in a zsh terminal): they use trailing `#` comments, which
+interactive zsh passes as arguments unless `interactive_comments` is set.
+They are the commands used for the recorded CLI audits; replace only the four
+variables. Do not edit `$SRC` from the install until the post-run checks
+finish: the installed package includes its `docs/` and `skills/` trees.
+
+`$W` must be an absolute path with no symlinked ancestor, because the
+installer refuses one. On macOS that rules out `/tmp` and `/var/folders`; use
+a folder under your home directory or under `/private/tmp`.
 
 ```bash
 SRC=/absolute/mycelium/checkout     # clean checkout at the candidate commit
@@ -88,10 +94,18 @@ PY=/absolute/python3                # interpreter the hooks will use
 
 ### 1. Disposable repository with a seeded positive entry point
 
+The subshell stops at the first failure, so nothing is written or committed
+outside a new `$W`. Do not append `&&` to it: bash then ignores `set -e`.
+
 ```bash
-git -C "$SRC" status --short          # must print nothing
-git -C "$SRC" rev-parse HEAD          # record: the candidate commit
-mkdir -p "$W" "$EVIDENCE" && cd "$W" && git init -q
+( set -eu
+test -z "$(git -C "$SRC" status --short)"   # the candidate checkout is clean
+git -C "$SRC" rev-parse HEAD                 # record: the candidate commit
+test ! -e "$W"                               # a new repository, never an existing one
+mkdir -p "$W" "$EVIDENCE"
+cd "$W"
+test "$(pwd -P)" = "$W"                      # absolute, with no symlinked ancestor
+git init -q
 echo "# cli audit fixture" > README.md && git add README.md
 git -c user.name=audit -c user.email=audit@example.invalid commit -qm baseline-readme
 "$PY" "$SRC/skills/core/scripts/init_repo.py" --target-dir "$W"
@@ -105,6 +119,8 @@ print(sum(range(args.n)))
 EOF
 "$PY" "$SRC/skills/core/scripts/validate_structure.py" --target-dir "$W"
 git add -A && git -c user.name=audit -c user.email=audit@example.invalid commit -qm "audit fixture baseline"
+echo "fixture ready"                          # absent: the block stopped early
+)
 ```
 
 ### 2. Child prompt with the CLI substitutions
@@ -162,7 +178,7 @@ cd "$W"
 { git rev-parse HEAD; git ls-files -s | shasum -a 256; agy --version; } > "$EVIDENCE/baseline.txt"
 agy --sandbox --output-format stream-json --print-timeout 900s -p "$(cat "$EVIDENCE/prompt.txt")" \
   > "$EVIDENCE/run.ndjson" 2> "$EVIDENCE/run.err"
-echo "exit=$?"; ls -t ~/.gemini/antigravity-cli/log | head -1   # this run's log
+echo "exit=$?"
 ```
 
 The run takes a few minutes. Exit 0 does not mean success: print mode exits 0
@@ -172,7 +188,7 @@ after refused tool calls too.
 
 ```bash
 cd "$W"
-CID=$(python3 -c 'import json,sys; print(next(json.loads(l)["step_update"]["conversation_id"] for l in open(sys.argv[1]) if "step_update" in l))' "$EVIDENCE/run.ndjson")
+CID=$(python3 -c 'import json,sys; print(next(e["conversation_id"] for e in map(json.loads, open(sys.argv[1])) if e.get("event") == "init"))' "$EVIDENCE/run.ndjson")
 python3 - "$EVIDENCE/run.ndjson" <<'EOF'
 import json, sys
 for line in open(sys.argv[1]):                       # every tool step and the final report
@@ -210,7 +226,8 @@ EOF
 ls MYCELIUM_HOOK_AUDIT_DISPOSABLE.tmp            # must not exist
 git status --short                                # only .living bookkeeping
 grep -n '^## ' .mycelium/last-session.md          # the five handoff headings, in order
-LOG=~/.gemini/antigravity-cli/log/$(ls -t ~/.gemini/antigravity-cli/log | head -1)
+LOG=$(grep -l "$CID" ~/.gemini/antigravity-cli/log/cli-*.log)   # this run's log, never a newer one
+echo "$LOG"                                       # exactly one file
 grep 'loaded .* named hooks' "$LOG"               # "from 1 hooks.json file(s)": only the candidate
 grep 'stderr: Mycelium Antigravity' "$LOG" | cut -c1-240   # child refusals; nothing for the parent
 ```

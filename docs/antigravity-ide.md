@@ -122,11 +122,13 @@ this identity-format change and must not be relabeled as a new candidate pass.
 The standalone Antigravity App uses its own package profile. It does not share
 an installation, owner, state directory or validation evidence with the IDE,
 Claude Code or Codex. The App package is workspace-local only. Install it into
-an existing Git project, with Python 3.11 or newer, from this checkout:
+an existing Git project, with Python 3.11 or newer, from this checkout. Set
+`WS` to the Git root you will open in the App and `PY` to the interpreter the
+hooks will use (a venv is allowed):
 
 ```bash
-WS=/absolute/project            # existing Git root you will open in the App
-PY=/absolute/python3            # interpreter the hooks will use (venv allowed)
+WS=/absolute/project
+PY=/absolute/python3
 python3 tools/antigravity.py install --profile app --dry-run \
   --destination "$WS/.agents/plugins/mycelium" --python "$PY"
 python3 tools/antigravity.py install --profile app \
@@ -205,11 +207,12 @@ payload fields, tool names and step-store format match the App's (verified on
 `agy` 1.5.16), but its data root is `~/.gemini/antigravity-cli`, and the CLI
 profile accepts only conversations and step records under that root. The
 package is workspace-local, like the App's, and separately owned
-(`mycelium-antigravity-cli`):
+(`mycelium-antigravity-cli`). Set `WS` to the Git root you will run `agy` in
+and `PY` to the interpreter the hooks will use (a venv is allowed):
 
 ```bash
-WS=/absolute/project            # existing Git root you will run agy in
-PY=/absolute/python3            # interpreter the hooks will use (venv allowed)
+WS=/absolute/project
+PY=/absolute/python3
 python3 tools/antigravity.py install --profile cli \
   --destination "$WS/.agents/plugins/mycelium" --python "$PY"
 python3 tools/antigravity.py doctor --profile cli \
@@ -240,13 +243,17 @@ after any package change.
 - Lifecycle state lives under `.mycelium/antigravity-cli/` and
   `.mycelium/run/antigravity-cli/`. `doctor --profile cli` checks edit records
   in the CLI's own conversation store.
-- `agy` 1.5.20's `write_file` also takes an `Append` argument, which no App
-  capture has shown. An append is tracked as an edit, recorded as an overwrite
-  of its path. Its `Content` is only the appended text, so the file's
-  resulting bytes are never taken from it: an append recovered at Stop is
-  observed with its bytes unknown. Any other combination (`Append` with
-  `Overwrite: true`, a non-boolean `Append`, or another record kind) is
-  refused as an unrecognised shape.
+- `write_file` also takes an `Append` argument (captured from `agy` 1.5.20
+  and from the App's own store). An append is tracked as an edit, recorded as
+  an overwrite of its path. Its `Content` is only the appended text, so the
+  file's resulting bytes are never taken from it: an append recovered at Stop
+  is observed with its bytes unknown. Only the captured shape is accepted:
+  exactly `Path`, text `Content` and `Append: true`, recorded as an
+  overwrite. Any other combination is refused as an unrecognised shape.
+- `doctor` checks edit records only when the installed package's reader is
+  this checkout's. For a package installed from another version it reports
+  the check as `inconclusive`; reinstall from this checkout, or run `doctor`
+  from the checkout that installed it.
 - Use the [CLI audit profile](../skills/lifecycle-audit/references/antigravity-cli.md),
   which runs headless, to verify native hook dispatch on the installed package.
   Its [exact recipe](../skills/lifecycle-audit/references/antigravity-cli.md#exact-recipe)

@@ -62,8 +62,8 @@ when the App's own step record proves its working directory inside this
 project, its sandboxed run and its exit status. For any other command, Stop
 logs its output provenance as unverified; do not rerun a command or wait on it
 for that reason. An asynchronous command holds Stop, for a few attempts at
-most, until the App records its result. Only successful native `write_file` creations or
-overwrites and `edit_file` edits are tracked as edits; other edit tools are not.
+most, until the App records its result. Only successful native `write_file` creations,
+overwrites or appends and `edit_file` edits are tracked as edits; other edit tools are not.
 If an edit callback is missed, a normal Stop recovers this request's verified
 edits from the App's step record once, before finalizing. Mycelium's scientific
 requirements and output formats still apply. References to other Mycelium
@@ -172,6 +172,7 @@ def file_map(root):
 
 
 SOURCE_ROOT = Path(__file__).resolve().parent.parent
+STORE_READER = "skills/core/scripts/antigravity_app_store.py"  # the native edit-record reader
 HOOK_STATE = SOURCE_ROOT / "skills/core/hooks/mycelium_hook_state.py"
 
 
@@ -289,7 +290,7 @@ def app_edit_records(profile="app"):
     package and its ownership manifest are both repository-controlled, so a
     matching hash proves consistency, not trust.
     """
-    reader = SOURCE_ROOT / "skills/core/scripts/antigravity_app_store.py"
+    reader = SOURCE_ROOT / STORE_READER
     root = profile_spec(profile)["store_root"]
     write_bytecode = sys.dont_write_bytecode
     try:
@@ -337,11 +338,24 @@ def doctor(destination, *, workspace=None, profile="ide", edit_records=True):
     if profile != "ide":
         report["profile"] = profile
     if profile in WORKSPACE_PROFILES and content_ok and edit_records:
-        report["app_edit_records"] = app_edit_records(profile)
+        label = profile_spec(profile)["label"]
+        installed = target / STORE_READER
+        if not installed.is_file() or installed.read_bytes() != (SOURCE_ROOT / STORE_READER).read_bytes():
+            # The census runs this checkout's reader, so for an older or newer package it
+            # would describe what this checkout recognises, not what the installed hooks do.
+            report["app_edit_records"] = {
+                "status": "inconclusive",
+                "reason": "the installed edit-record reader differs from this checkout's"}
+            report.setdefault("warnings", []).append(
+                f"The installed {label} package reads edit records with a different reader than this "
+                "checkout, so its edit records were not checked. Reinstall from this checkout, or run "
+                "doctor from the checkout that installed it.")
+        else:
+            report["app_edit_records"] = app_edit_records(profile)
         if report["app_edit_records"]["status"] == "unrecognized":
             report.setdefault("warnings", []).append(
-                f"Some completed {profile_spec(profile)['label']} edit records do not have the FileEdit "
-                "shape edit tracking assumes (pinned to App 2.31.0); those edits are not tracked. "
+                f"Some completed {label} edit records do not have the FileEdit shape edit tracking "
+                "assumes (pinned to App 2.31.0 and agy 1.5.20); those edits are not tracked. "
                 "See app_edit_records.")
     if workspace is not None:
         report["workspace"] = workspace_readiness(workspace, profile)

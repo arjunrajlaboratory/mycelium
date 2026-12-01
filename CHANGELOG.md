@@ -81,7 +81,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A workspace package and its manifest are repository-controlled, so a
   matching hash never made that code trusted. That census, which snapshots
   recent native stores, now runs only for an explicit `doctor`, not inside
-  `install` or `uninstall` ownership checks.
+  `install` or `uninstall` ownership checks. When the installed reader is not
+  this checkout's, the census reports `inconclusive` instead of describing
+  what this checkout, rather than the installed hooks, recognises.
+- **Antigravity App appends are tracked.** The App's `write_file` also
+  sends `Append: true`; the reader refused that argument, so App appends went
+  untracked and Stop recovery rejected them. Both hosts now accept the exact
+  captured append shape, with the file's bytes unknown at Stop recovery.
 - **Antigravity App guidance on unverifiable commands.** It said such a
   command leaves the work cycle unfinalized; Stop actually logs its output
   provenance as unverified and continues. The guidance now says so and tells

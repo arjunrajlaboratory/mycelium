@@ -176,7 +176,46 @@ def test_doctor_never_runs_code_from_the_workspace_package_it_checks(workspace, 
     report = package.doctor(target, workspace=workspace, profile=profile)
     assert report["content_ok"]  # the planted reader matches its manifest
     assert not sentinel.exists()
-    assert report["app_edit_records"]["status"] == "unavailable"  # read by the trusted reader
+    assert report["app_edit_records"]["status"] == "inconclusive"  # never read with either reader
+
+
+def test_edit_record_census_leaves_no_bytecode_beside_the_reader(tmp_path, monkeypatch):
+    # The census is a read-only diagnostic: loading the reader must not write __pycache__
+    # into the checkout, and the interpreter's own setting is restored afterwards.
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    checkout = tmp_path / "checkout"
+    reader = checkout / package.STORE_READER
+    reader.parent.mkdir(parents=True)
+    reader.write_bytes((package.SOURCE_ROOT / package.STORE_READER).read_bytes())
+    monkeypatch.setattr(package, "SOURCE_ROOT", checkout)
+    monkeypatch.setattr(sys, "dont_write_bytecode", False)
+    assert package.app_edit_records("cli")["status"] == "unavailable"
+    assert sorted(p.name for p in reader.parent.iterdir()) == [reader.name]
+    assert sys.dont_write_bytecode is False
+
+
+@pytest.mark.parametrize("profile", ["app", "cli"])
+def test_doctor_census_is_inconclusive_for_a_package_with_another_reader(workspace, tmp_path, monkeypatch,
+                                                                          profile):
+    # A package installed from an older checkout keeps its own reader; this checkout's
+    # census would describe shapes the running hooks may still refuse (such as agy appends).
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    target = cli_target(workspace)
+    package.install(target, python=PYTHON, profile=profile)
+    scans = []
+    monkeypatch.setattr(package, "app_edit_records", lambda *a, **k: scans.append(a) or {"status": "recognized"})
+    assert package.doctor(target, profile=profile)["app_edit_records"]["status"] == "recognized"
+    reader = target / package.STORE_READER
+    older = reader.read_bytes().replace(b'"Append"', b'"Unused"')
+    assert older != reader.read_bytes()
+    reader.write_bytes(older)
+    manifest = json.loads((target / package.OWNERSHIP).read_text())
+    manifest["files"][package.STORE_READER] = package.file_map(target)[package.STORE_READER]
+    (target / package.OWNERSHIP).write_text(json.dumps(manifest))
+    report = package.doctor(target, profile=profile)
+    assert report["content_ok"] and len(scans) == 1
+    assert report["app_edit_records"]["status"] == "inconclusive"
+    assert any("different reader" in w and "Reinstall" in w for w in report["warnings"])
 
 
 def test_installed_cli_hook_command_runs_with_exact_cli_identity_and_refuses_the_app_root(workspace, tmp_path):
