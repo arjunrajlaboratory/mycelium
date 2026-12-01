@@ -516,18 +516,25 @@ def test_llm_failure_modes_runs_on_primary_tier_with_data_pipeline_leakage() -> 
     assert "the two lighter-tier checklists (`doc-schema-fidelity`, `code-quality`)" in scoped
 
     # Splitting combined passes for --all-frontier or software-only scopes must
-    # split both the primary pair and the lighter pair explicitly.
+    # split both the primary pair and the lighter pair explicitly and pass the
+    # paired vs. standalone mode so standalone agents do not duplicate peer work.
     step2 = " ".join(skill_raw.split("### Step 2", 1)[1].split("#### Model tiers", 1)[0].split())
     assert "`data-pipeline-leakage` apart from `llm-failure-modes`" in step2
     assert "`doc-schema-fidelity` apart from `code-quality`" in step2
+    assert "whether the pass is paired or standalone" in step2
     assert "three paths for the lighter pass" not in skill
     assert "the three lighter-tier checklists" not in skill
     assert "the three lighter-tier ones" not in readme
 
-    # Paired-pass non-crowding & category ownership rules in both checklists.
+    # Paired-pass non-crowding, standalone-mode boundary, and root-cause
+    # (not same-line) deduplication rules in both checklists.
     assert "Data pipeline & leakage" in llm and "LLM coding antipatterns" in llm
     assert "Data pipeline & leakage" in pipeline and "LLM coding antipatterns" in pipeline
     assert "crowd out" in llm and "crowds out" in pipeline
+    assert "dispatched standalone" in llm and "dispatched standalone" in pipeline
+    assert "never flag the same line under both" not in llm
+    assert "same root cause" in llm and "same root cause" in pipeline
+    assert "dropna(subset=" in pipeline and "without an accounting note" in pipeline
 
     # High-value LLM failure modes added from real-world audits: unwired QC /
     # confounders, vacuous assertions/guards/positive controls, hardcoded stubs.

@@ -37,11 +37,16 @@ You do NOT own:
   reward hacking, and caveat drift — `llm-failure-modes`
 - Documentation drift — `doc-schema-fidelity`
 
-**Paired primary-tier execution.** By default you run in the same primary-tier
-sub-agent as `llm-failure-modes`. Cover both checklists explicitly so neither
-checklist crowds out the other, and emit each finding **once** under the
+**Paired vs. standalone primary-tier execution.** Only when dispatched as a
+paired primary-tier pass alongside `llm-failure-modes` (receiving both
+checklist paths), cover both checklists explicitly so neither checklist crowds
+out the other, and emit each finding **once per root cause** under the
 category that owns its root mechanism (`Data pipeline & leakage` vs. `LLM
-coding antipatterns`).
+coding antipatterns`; do not emit duplicate findings for the same root cause
+under both categories, while still flagging independent defects on the same
+line). When dispatched standalone (for example under `--all-frontier` or a
+software-only scope, receiving only this checklist path), cover only this
+checklist and do not run `llm-failure-modes`.
 
 ## Checklist — what to flag
 
@@ -126,6 +131,8 @@ coding antipatterns`).
 ### Missing values
 
 - `dropna()` before splitting train/test (changes the n)
+- `dropna()` (including targeted `dropna(subset=[...])`) that changes `n`
+  without an accounting note logging how many observations were excluded
 - Imputer fit on the full dataset
 - "0" used as a missing-value sentinel that flows into computations
 - Missing-not-at-random treated as missing-at-random

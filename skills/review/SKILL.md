@@ -245,7 +245,9 @@ Each sub-agent (or in-line pass) gets:
 3. The path to its checklist reference: `skills/core/references/review/<agent>.md`
    (two paths for the combined `data-pipeline-leakage` + `llm-failure-modes`
    primary pass, and two paths for the `doc-schema-fidelity` + `code-quality`
-   lighter pass)
+   lighter pass), stating explicitly whether the pass is paired or standalone
+   so standalone sub-agents cover only their own checklist and never repeat
+   their companion's pass
 4. A clear instruction to follow the output contract in
    `skills/core/references/review/README.md` exactly. The required
    fields per finding are `severity` (`major | minor`), `file`, `line`

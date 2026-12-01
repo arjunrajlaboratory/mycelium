@@ -63,15 +63,20 @@ You do NOT own:
   default-parameter smuggling is yours; flag and let synthesis dedupe)
 - Documentation drift — `doc-schema-fidelity`
 
-**Paired primary-tier execution.** By default you run in the same primary-tier
-sub-agent as `data-pipeline-leakage`. Cover both checklists explicitly so
-data-pipeline checks do not crowd out LLM failure modes, and emit each finding
-**once** under the category that owns its root mechanism: use `Data pipeline &
-leakage` for splitting/contamination, joins, generic missingness/dedup, or ML
-evaluation, and use `LLM coding antipatterns` for silent exception/warning
-suppression, unwired QC/confounders, vacuous guards, hardcoded loader stubs,
-silent coercions/auto-cleanup, hallucinated/deprecated APIs, smuggled defaults,
-reward hacking, sycophancy/caveat drift, or fabricated outputs.
+**Paired vs. standalone primary-tier execution.** Only when dispatched as a
+paired primary-tier pass alongside `data-pipeline-leakage` (receiving both
+checklist paths), cover both checklists explicitly so data-pipeline checks do
+not crowd out LLM failure modes, and emit each finding **once per root cause**
+under the category that owns its root mechanism (still file independent
+defects separately even if they occur on the same source line): use `Data
+pipeline & leakage` for splitting/contamination, joins, generic
+missingness/dedup, or ML evaluation, and use `LLM coding antipatterns` for
+silent exception/warning suppression, unwired QC/confounders, vacuous guards,
+hardcoded loader stubs, silent coercions/auto-cleanup, hallucinated/deprecated
+APIs, smuggled defaults, reward hacking, sycophancy/caveat drift, or
+fabricated outputs. When dispatched standalone (for example under
+`--all-frontier` or a software-only scope, receiving only this checklist
+path), cover only this checklist and do not run `data-pipeline-leakage`.
 
 ## Checklist — what to flag
 
@@ -139,7 +144,9 @@ reward hacking, sycophancy/caveat drift, or fabricated outputs.
 
 *(When running paired with `data-pipeline-leakage`, route train/test `dropna`
 and generic missingness/dedup pipeline bugs to `Data pipeline & leakage` and
-keep silent LLM coercions here — never flag the same line under both.)*
+keep silent LLM coercions here — do not emit duplicate findings for the same
+root cause under both categories, while still flagging independent defects on
+the same line.)*
 
 - `fillna(constant)` where the constant is not scientifically
   equivalent to "missing here" (e.g., `fillna(0)` on RNA-seq that
