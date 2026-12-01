@@ -32,7 +32,16 @@ You do NOT own:
 - scRNA-seq-specific pipeline issues (double dipping, ambient RNA,
   doublets) — `bioinformatics` (but generic group leakage with
   patient/donor IDs is yours to flag and let synthesis dedupe)
+- Silent exception/warning suppression, unwired QC/confounders, vacuous
+  guards, hardcoded loader stubs, hallucinated APIs, smuggled defaults,
+  reward hacking, and caveat drift — `llm-failure-modes`
 - Documentation drift — `doc-schema-fidelity`
+
+**Paired primary-tier execution.** By default you run in the same primary-tier
+sub-agent as `llm-failure-modes`. Cover both checklists explicitly so neither
+checklist crowds out the other, and emit each finding **once** under the
+category that owns its root mechanism (`Data pipeline & leakage` vs. `LLM
+coding antipatterns`).
 
 ## Checklist — what to flag
 
