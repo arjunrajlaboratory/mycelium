@@ -53,6 +53,10 @@ Examples:
 - Smuggled-default parameter on a load-bearing analytical choice
 - Caveats present early that have disappeared in the final version
 - `try/except`-driven silent fallback to a different model
+- QC, confounder, or filter variable computed but silently left unwired from
+  the downstream model or feature builder
+- Vacuous assertion, guard, or positive-control check that passes even when
+  the invariant fails
 - Duplicate source of truth on a load-bearing mapping
 - Required env var or external service not documented
 - Misleading axis truncation in a published figure
@@ -268,8 +272,8 @@ reuse this validated tally; never maintain a second hand-count.
 **Scope**: <PR / commit range / working tree / pasted diff / analysis directory>
   (scoped review: add `; focus: <IDs or files>; cleared: <IDs or files>`)
 **Files reviewed**: N
-**Sub-agents run**: 7 specialists in <n> sub-agents (lighter tier: <names>,
-  or "all on the primary model"; list any skipped and why)
+**Sub-agents run**: 7 specialists in <n> sub-agents (primary paired pass: <names>;
+  lighter tier: <names>, or "all on the primary model"; list any skipped and why)
 
 ## Key decisions in this analysis
 

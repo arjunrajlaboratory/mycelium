@@ -27,6 +27,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Promoted `llm-failure-modes` to the primary tier (paired with
+  `data-pipeline-leakage`) and narrowed the lighter pass to
+  `doc-schema-fidelity` + `code-quality`.** `/mycelium:review` keeps all seven
+  specialist checklists in five sub-agents by default, moving
+  `llm-failure-modes` out of the 3-checklist lighter-tier bundle (where easier
+  doc/style diffs crowded out semantic control-flow checks) into a combined
+  primary-tier pass with `data-pipeline-leakage` (~20-call orientation budget,
+  explicit non-crowding and single-category ownership rules, and clean
+  splitting under `--all-frontier` or software-only scopes). Added explicit
+  checks to `llm-failure-modes.md` (and `synthesis.md`'s Major ladder) for
+  unwired QC/confounder variables, vacuous assertions/guards/positive
+  controls, and hardcoded/stubbed parsers masquerading as metadata loaders.
+
 - **Split `results-and-claims` reviews now partition shared cross-cutting
   documents and table-scan ownership between Half A and Half B.** When
   `/mycelium:review` dispatches two `results-and-claims` sub-agents for large
