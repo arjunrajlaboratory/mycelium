@@ -196,6 +196,38 @@ def test_status_is_read_from_the_live_capture_shapes(env: dict) -> None:
         assert code2 is None and status2 == "unknown"
 
 
+def test_codex_credit_through_the_real_dispatcher_and_hooks(env: dict) -> None:
+    repo, sid = env["repo"], "s-cx-dispatch"
+    run_env = {**os.environ, "PLUGIN_ROOT": str(PLUGIN_ROOT), "HOME": str(env["home"]),
+               "MYCELIUM_ACTIVE_RECALL": "1", "MYCELIUM_FEDERATED_RECALL": "0", "MYCELIUM_GLOBAL_RECALL": "0",
+               "PYTHONDONTWRITEBYTECODE": "1"}
+    for k in ("CLAUDE_PROJECT_DIR", "CODEX_HOME", "MYCELIUM_STOP_ACCEPTED"):
+        run_env.pop(k, None)
+    disp = PLUGIN_ROOT / "hooks" / "mycelium-codex-dispatch.sh"
+    # The dispatcher acts only inside a git repository.
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    subprocess.run([*git, "init", "-q"], cwd=repo, check=True)
+    subprocess.run([*git, "add", "-A"], cwd=repo, check=True)
+    subprocess.run([*git, "commit", "-qm", "base"], cwd=repo, check=True)
+
+    def hook(payload: dict) -> None:
+        p = subprocess.run([str(disp), "mycelium-active-recall.sh"],
+                           input=json.dumps({"session_id": sid, "cwd": str(repo), "turn_id": "t-1", **payload}),
+                           text=True, capture_output=True, cwd=repo, env=run_env, timeout=60)
+        assert p.returncode == 0, p.stderr
+
+    hook({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": CMD}})
+    hook({"hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_input": {"command": CMD},
+          "tool_response": FAIL, "tool_use_id": _record(env, CMD, 1), "transcript_path": str(env["transcript"])})
+    hook({"hook_event_name": "PreToolUse", "tool_name": "apply_patch", "tool_input": {"command": PATCH}})
+    (repo / "src" / "fix.py").write_text("x = 2\n", encoding="utf-8")
+    hook({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": CMD}})
+    hook({"hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_input": {"command": CMD},
+          "tool_response": "qc ok\n", "tool_use_id": _record(env, CMD, 0), "transcript_path": str(env["transcript"])})
+    ev = repo / ".mycelium" / "sessions" / sid / "active-recall-events.jsonl"
+    events = [json.loads(ln).get("event") for ln in ev.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert "verified_crash_resolved" in events, events
+
 def test_codex_pass_that_prints_error_words_is_a_pass(env: dict) -> None:
     """Captured case: output says "error:" but Codex recorded exit 0. Without the transcript
     this re-run stays open and is blamed at Stop; with it, the fix is a verified pass."""

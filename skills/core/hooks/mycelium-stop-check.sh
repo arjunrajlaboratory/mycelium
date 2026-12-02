@@ -730,6 +730,26 @@ mycelium_cleanup_accepted_scoped_state() {
   rmdir "$STATE_DIR" 2>/dev/null || true
 }
 
+_mycelium_codex_active_recall_stop() {
+  [[ "$(mycelium_hook_host)" == "codex" && "${MYCELIUM_ACTIVE_RECALL:-1}" == "1" ]] || return 0
+  local _ar_hook="$HERE/mycelium-active-recall.sh"
+  [[ -x "$_ar_hook" ]] || return 0
+  local _target_root=""
+  if [[ -d "$REPO_ROOT/.living" && ! -L "$REPO_ROOT/.living" ]]; then
+    _target_root="$REPO_ROOT"
+  elif [[ -n "${LIVING_DIR:-}" && -d "$LIVING_DIR" && ! -L "$LIVING_DIR" ]]; then
+    _target_root="$(cd "$(dirname "$LIVING_DIR")" 2>/dev/null && pwd || true)"
+  fi
+  [[ -n "$_target_root" && -d "$_target_root/.living" && ! -L "$_target_root/.living" ]] || return 0
+  local _shared="${MYCELIUM_SHARED_STATE_DIR:-$_target_root/.mycelium}"
+  if [[ -f "$_shared/active-recall-state.json" ]] || compgen -G "$_shared/sessions/*/active-recall-state.json" >/dev/null 2>&1; then
+    (
+      cd "$_target_root" 2>/dev/null || true
+      MYCELIUM_STOP_ACCEPTED=1 printf '%s' "$INPUT" | MYCELIUM_STOP_ACCEPTED=1 "$_ar_hook" >/dev/null 2>&1 || true
+    )
+  fi
+}
+
 # Explain a handoff the agent wrote this transaction but that the finalizer
 # would reject, once per transaction, instead of replacing it silently. The
 # marker holds the transaction's session ID, so a retry that still fails falls
@@ -1327,6 +1347,7 @@ if [ ! -f "$REMINDER_FILE" ] && [ ! -f "$ACTIVITY_FILE" ]; then
   rm -f "$STATE_DIR/living-reminder-baseline.json"
   mycelium_accept_lineage_session
   mycelium_cleanup_accepted_scoped_state
+  _mycelium_codex_active_recall_stop
   mycelium_emit_accepted_stop "" "$LINEAGE_GAP_MSG" || true
   exit 0
 fi
@@ -1389,6 +1410,7 @@ if [ "$LIVING_UPDATED" = true ]; then
   ENHANCE_MSG=".living/ updated. The accepted handoff was published to ${MYCELIUM_SHARED_STATE_DIR}/last-session.md, and the deterministic LOG_REGISTRY summary is in place."
   mycelium_accept_lineage_session
   mycelium_cleanup_accepted_scoped_state
+  _mycelium_codex_active_recall_stop
   mycelium_emit_accepted_stop "$ENHANCE_MSG" "$LINEAGE_GAP_MSG" || true
   exit 0
 fi

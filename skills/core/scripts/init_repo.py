@@ -1310,7 +1310,7 @@ def install_codex_hooks(target_dir: Path):
     print(
         "  Codex action required after plugin install or upgrade: fully quit "
         "the Codex desktop app if it is running and open it again, then trust "
-        "all eight Mycelium hooks (only "
+        "all twelve Mycelium hooks (only "
         "the mycelium@mycelium ones), then exit Codex and restart it. On "
         "Codex 0.169.0 the first desktop-app start after an install changed "
         "the installed plugin and voided earlier approval, and the CLI's "
