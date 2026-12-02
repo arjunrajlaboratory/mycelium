@@ -609,9 +609,12 @@ LOG_EOF
     # --counts-only if the script is too old to know the new flag.
     GENERATE_INDEX_SCRIPT="$HERE/../scripts/generate_index.py"
     if [[ "$REOPEN" != true ]] && [ -f "$GENERATE_INDEX_SCRIPT" ]; then
-      python3 "$GENERATE_INDEX_SCRIPT" --living-dir "$LIVING_DIR" --summary-heuristic >/dev/null 2>&1 \
-        || python3 "$GENERATE_INDEX_SCRIPT" --living-dir "$LIVING_DIR" --counts-only >/dev/null 2>&1 \
-        || true
+      _INDEX_ERR=$(python3 "$GENERATE_INDEX_SCRIPT" --living-dir "$LIVING_DIR" --summary-heuristic 2>&1 >/dev/null) \
+        || {
+          _INDEX_REASON=$(printf '%s\n' "$_INDEX_ERR" | awk 'NF{l=$0} END{print l}' | tr -d '\r"\\' | cut -c1-120)
+          python3 "$GENERATE_INDEX_SCRIPT" --living-dir "$LIVING_DIR" --counts-only >/dev/null 2>&1 || true
+          MESSAGES="${MESSAGES}KNOWLEDGE MAP REFRESH FAILED: ${_INDEX_REASON:-unknown error}\n\n"
+        }
     fi
 
     # Snapshot the repository only after SessionStart's own log/INDEX writes.
@@ -665,6 +668,11 @@ if [ "$SOURCE" != "startup" ]; then
   exit 0
 fi
 
+_HANDOFF_PIECE=""
+_LOG_PIECE=""
+_FINDINGS_INDEX_PIECE=""
+_MAP_PIECE=""
+
 # --- Session resume: load last-session.md if recent ---
 SESSION_FILE="$STATE_DIR/last-session.md"
 if [[ ! -f "$SESSION_FILE" && "$STATE_DIR" != "$MYCELIUM_SHARED_STATE_DIR" ]]; then
@@ -683,6 +691,7 @@ if [ -f "$SESSION_FILE" ]; then
         || echo "recent")
       SYSTEM_MESSAGE="SESSION RESUME (${SESSION_DATE}):\n${SESSION_CONTENT}"
       # Add full content to agent context via MESSAGES accumulator
+      _HANDOFF_PIECE="$SESSION_CONTENT"
       MESSAGES="${MESSAGES}${SESSION_CONTENT}\n\nPresent the user with a 1-2 sentence reminder of the above before proceeding.\n\n"
     fi
   fi
@@ -697,6 +706,7 @@ if [ -d "$SESSION_LOG_DIR" ] && [ -f "$SESSION_LOG_DIR/LOG_REGISTRY.md" ]; then
     HEADER="| Date | Session ID | Project | Branch | Duration | Files Changed | Summary | Key Outputs | Status | Tags | Log |"
     SEPARATOR="|------|-----------|---------|--------|----------|---------------|---------|-------------|--------|------|-----|"
     LOG_CONTEXT="RECENT SESSION LOG (${PROJECT_SLUG}):\n${HEADER}\n${SEPARATOR}\n${RECENT_ROWS}\n\nFull logs: .living/log/"
+    _LOG_PIECE="$LOG_CONTEXT"
     MESSAGES="${MESSAGES}${LOG_CONTEXT}\n\n"
   fi
 fi
@@ -717,6 +727,7 @@ if [ -d "$LIVING_DIR/findings" ]; then
   # Load cross-project findings index if it exists
   if [ -n "$META_ROOT" ] && [ -f "$META_ROOT/.living/findings/INDEX.md" ]; then
     FINDINGS_INDEX=$(cat "$META_ROOT/.living/findings/INDEX.md")
+    _FINDINGS_INDEX_PIECE="$FINDINGS_INDEX"
     MESSAGES="${MESSAGES}${FINDINGS_INDEX}\n\n"
   fi
 
@@ -849,10 +860,44 @@ PY
     if grep -q "<!-- BEGIN KNOWLEDGE SUMMARY -->" "$INDEX_FILE" 2>/dev/null; then
       KNOWLEDGE_SUMMARY=$(awk '/<!-- BEGIN KNOWLEDGE SUMMARY -->/{found=1; next} /<!-- END KNOWLEDGE SUMMARY -->/{exit} found{print}' "$INDEX_FILE" 2>/dev/null)
       if [ -n "$KNOWLEDGE_SUMMARY" ]; then
+        _MAP_PIECE="$KNOWLEDGE_SUMMARY"
         MESSAGES="${MESSAGES}KNOWLEDGE MAP (read .living/INDEX.md for full details):\n${KNOWLEDGE_SUMMARY}\n\nReview relevant clusters before making decisions in those areas.\n\n"
       fi
     fi
     # If file exists but has no sentinels (legacy format), skip — don't load the whole file
+  fi
+fi
+
+# --- Cap SessionStart channels at conservative character limits ---
+# Route both additionalContext and systemMessage through the shared hook budgeter
+# so both channels stay bounded on mature repositories.
+_MAX_SESSION_CHARS="${MYCELIUM_SESSION_START_MAX_CHARS:-6000}"
+_MAX_SYSTEM_CHARS="${MYCELIUM_SYSTEM_MESSAGE_MAX_CHARS:-4000}"
+[[ "$_MAX_SESSION_CHARS" =~ ^[0-9]+$ ]] || _MAX_SESSION_CHARS=6000
+[[ "$_MAX_SYSTEM_CHARS" =~ ^[0-9]+$ ]] || _MAX_SYSTEM_CHARS=4000
+_HOOK_BUDGET_SCRIPT="$HERE/../scripts/hook_budget.py"
+if [ -f "$_HOOK_BUDGET_SCRIPT" ] && {
+  (( _MAX_SESSION_CHARS > 0 && ${#MESSAGES} > _MAX_SESSION_CHARS )) \
+  || (( _MAX_SYSTEM_CHARS > 0 && ${#SYSTEM_MESSAGE} > _MAX_SYSTEM_CHARS ));
+}; then
+  _NEW_MESSAGES=""
+  _NEW_SYSTEM=""
+  _BUDGET_OK=""
+  {
+    IFS= read -r -d '' _NEW_MESSAGES || true
+    IFS= read -r -d '' _NEW_SYSTEM || true
+    IFS= read -r -d '' _BUDGET_OK || true
+  } < <(
+    printf '%s\0%s\0%s\0%s\0%s\0%s' \
+      "$MESSAGES" "$SYSTEM_MESSAGE" "$_FINDINGS_INDEX_PIECE" "$_MAP_PIECE" "$_LOG_PIECE" "$_HANDOFF_PIECE" \
+      | python3 -I "$_HOOK_BUDGET_SCRIPT" \
+          --mode session-start \
+          --max-context "$_MAX_SESSION_CHARS" \
+          --max-system "$_MAX_SYSTEM_CHARS" 2>/dev/null || true
+  )
+  if [[ "$_BUDGET_OK" == "OK" ]]; then
+    MESSAGES="$_NEW_MESSAGES"
+    SYSTEM_MESSAGE="$_NEW_SYSTEM"
   fi
 fi
 
