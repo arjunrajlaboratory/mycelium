@@ -664,19 +664,12 @@ if [[ "$REOPEN" == true ]]; then
   exit 0
 fi
 
-# Only run .living/ health checks on fresh session starts
-if [ "$SOURCE" != "startup" ]; then
-  # Emit any accumulated messages (e.g. knowledge audit) and exit
-  if [ -n "$MESSAGES" ]; then
-    mycelium_emit_context "SessionStart" "$MESSAGES"
-  fi
-  exit 0
-fi
-
 _HANDOFF_PIECE=""
 _LOG_PIECE=""
 _FINDINGS_INDEX_PIECE=""
 _MAP_PIECE=""
+
+if [ "$SOURCE" = "startup" ]; then
 
 # --- Session resume: load last-session.md if recent ---
 SESSION_FILE="$STATE_DIR/last-session.md"
@@ -876,6 +869,50 @@ PY
     _ESC_LINE=$(python3 -I "$HERE/../scripts/recall_attribution.py" report --repo "$REPO_ROOT" --summary-line --local-only 2>/dev/null || true)
     if [ -n "$_ESC_LINE" ]; then
       MESSAGES="${MESSAGES}${_ESC_LINE}\n\n"
+    fi
+  fi
+fi
+elif [ "$SOURCE" = "compact" ]; then
+  # 1. Reset active-recall dedupe & char budget on compaction (zero Python overhead when absent)
+  if [ "${MYCELIUM_ACTIVE_RECALL:-1}" = "1" ] && [ -f "$HERE/../scripts/active_recall.py" ]; then
+    _RECALL_SID=""
+    if [ -n "${HOST_SESSION_ID:-}" ] && [ "${#HOST_SESSION_ID}" -le 128 ]; then
+      _RECALL_SID="$HOST_SESSION_ID"
+    fi
+    if [ -n "$_RECALL_SID" ]; then
+      _RECALL_STATE_PATH="$REPO_ROOT/.mycelium/sessions/${_RECALL_SID}/active-recall-state.json"
+    else
+      _RECALL_STATE_PATH="$REPO_ROOT/.mycelium/active-recall-state.json"
+    fi
+    if [ -f "$_RECALL_STATE_PATH" ] && [ ! -L "$_RECALL_STATE_PATH" ]; then
+      if [ -n "$_RECALL_SID" ]; then
+        python3 -I "$HERE/../scripts/active_recall.py" compact-reset --repo-root "$REPO_ROOT" --session-id "$_RECALL_SID" >/dev/null 2>&1 || true
+      else
+        python3 -I "$HERE/../scripts/active_recall.py" compact-reset --repo-root "$REPO_ROOT" >/dev/null 2>&1 || true
+      fi
+    fi
+  fi
+
+  # 2. Remind the compacted model of the append-only active session log path
+  if [ -f "$ACTIVE_LOG_FILE" ] && [ ! -L "$ACTIVE_LOG_FILE" ]; then
+    _COMPACT_LOG_PATH=$(head -n 1 "$ACTIVE_LOG_FILE" 2>/dev/null || true)
+    if [ -n "$_COMPACT_LOG_PATH" ]; then
+      case "$MESSAGES" in
+        *"$_COMPACT_LOG_PATH"*) ;;
+        *) MESSAGES="${MESSAGES}ACTIVE SESSION LOG (append-only; do not rewrite header): ${_COMPACT_LOG_PATH}\n\n" ;;
+      esac
+    fi
+  fi
+
+  # 3. Re-inject only the compact KNOWLEDGE MAP (skipping stale last-session.md, LOG_REGISTRY.md, and counts)
+  if [ -d "$LIVING_DIR" ] && [ ! -L "$LIVING_DIR" ]; then
+    INDEX_FILE="$LIVING_DIR/INDEX.md"
+    if [ -f "$INDEX_FILE" ] && [ ! -L "$INDEX_FILE" ] && grep -q "<!-- BEGIN KNOWLEDGE SUMMARY -->" "$INDEX_FILE" 2>/dev/null; then
+      KNOWLEDGE_SUMMARY=$(awk '/<!-- BEGIN KNOWLEDGE SUMMARY -->/{found=1; next} /<!-- END KNOWLEDGE SUMMARY -->/{exit} found{print}' "$INDEX_FILE" 2>/dev/null)
+      if [ -n "$KNOWLEDGE_SUMMARY" ]; then
+        _MAP_PIECE="$KNOWLEDGE_SUMMARY"
+        MESSAGES="${MESSAGES}KNOWLEDGE MAP (re-injected after compaction; read .living/INDEX.md for full details):\n${KNOWLEDGE_SUMMARY}\n\n"
+      fi
     fi
   fi
 fi

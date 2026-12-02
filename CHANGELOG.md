@@ -147,6 +147,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `~/.mycelium`. Re-running `evaluate --all-sessions` stays idempotent past
     1000 sessions.
 
+- **Compaction-aware session continuity & recall reset** (`mycelium-health.sh`,
+  `active_recall.py compact-reset`, `antigravity_hooks.py`). On `SessionStart`
+  with `source="compact"` (covered by a unit test that drives the hook with a
+  Claude Code payload; Codex goes through the same path; not yet checked in a
+  live compaction) and after Antigravity `CHECKPOINT`
+  compaction steps, Mycelium resets session recall dedupe and char budgets so
+  previously injected rules can re-fire when lost to compaction (while keeping
+  attribution telemetry and unresolved crash recovery intact), reminds the
+  compacted context of any active append-only session log, and re-injects only
+  the bounded `KNOWLEDGE MAP` cluster summary from `.living/INDEX.md`.
+
 - **Antigravity CLI (`agy`) host profile.** `tools/antigravity.py install
   --profile cli` installs a workspace-local package
   (`<workspace>/.agents/plugins/<name>`, owner `mycelium-antigravity-cli`)

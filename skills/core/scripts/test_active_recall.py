@@ -1532,3 +1532,112 @@ def test_compaction_reset_clears_dedupe_and_budget_while_preserving_history(tmp_
     sym_res = ar.reset_session_for_compaction(repo, session_id=sid)
     assert sym_res["status"] == "noop"
     assert sym_res["reason"] == "refused_symlink"
+
+
+def test_session_start_compact_resets_recall_and_injects_knowledge_map(tmp_path: Path) -> None:
+    repo = _make_sample_repo(tmp_path)
+    (repo / ".living" / "INDEX.md").write_text(
+        "# Living Index\n\n"
+        "<!-- BEGIN KNOWLEDGE SUMMARY -->\n"
+        "- **spatial**: Preserve zero-count spots in `score_neighborhood.py`.\n"
+        "<!-- END KNOWLEDGE SUMMARY -->\n",
+        encoding="utf-8",
+    )
+    (repo / ".living" / "log" / "LOG_REGISTRY.md").write_text(
+        "| Date | Session ID | Project | Branch | Duration | Files Changed | Summary | Key Outputs | Status | Tags | Log |\n"
+        "|------|-----------|---------|--------|----------|---------------|---------|-------------|--------|------|-----|\n"
+        "| 2026-11-29 | s0 | sample-repo | main | 5m | 1 | REGISTRY-MARKER-DO-NOT-LOAD | - | done | - | log.md |\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True)
+
+    health_hook = PLUGIN_ROOT / "skills" / "core" / "hooks" / "mycelium-health.sh"
+    sid = "sess-health-compact"
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    env = {**os.environ, "HOME": str(fake_home), "MYCELIUM_ACTIVE_RECALL": "1"}
+
+    start = subprocess.run(
+        ["bash", str(health_hook)],
+        input=json.dumps({"cwd": str(repo), "source": "startup", "session_id": sid}),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "REGISTRY-MARKER-DO-NOT-LOAD" in start.stdout
+    state_dir = repo / ".mycelium" / "run" / "claude" / sid
+    (state_dir / "last-session.md").write_text("LAST-SESSION-MARKER-DO-NOT-LOAD\n", encoding="utf-8")
+    (state_dir / "handoff-finalization-pending.tmp").write_text("pending-ts\n", encoding="utf-8")
+    active_log = Path((state_dir / "active-session-log.tmp").read_text(encoding="utf-8").splitlines()[0])
+
+    # Trigger active recall before compaction
+    hit1 = ar.run_active_recall({
+        "hook_event_name": "UserPromptSubmit",
+        "session_id": sid,
+        "cwd": str(repo),
+        "prompt": "Check quantile_norm_zero_safe in analysis/spatial/score_neighborhood.py",
+    })
+    assert hit1["status"] == "hit"
+
+    # source="resume" does NOT reset active recall or re-inject KNOWLEDGE MAP
+    resume = subprocess.run(
+        ["bash", str(health_hook)],
+        input=json.dumps({"cwd": str(repo), "source": "resume", "session_id": sid}),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "KNOWLEDGE MAP" not in resume.stdout
+    recall_state_path = repo / ".mycelium" / "sessions" / sid / "active-recall-state.json"
+    assert json.loads(recall_state_path.read_text(encoding="utf-8"))["compactions"] == 0
+
+    # source="compact" resets active recall, injects ACTIVE SESSION LOG + KNOWLEDGE MAP, and skips stale startup-only blocks
+    compact = subprocess.run(
+        ["bash", str(health_hook)],
+        input=json.dumps({"cwd": str(repo), "source": "compact", "session_id": sid}),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload = json.loads(compact.stdout)
+    ctx = payload["hookSpecificOutput"]["additionalContext"]
+    assert "SESSION HANDOFF PATH:" in ctx
+    assert f"ACTIVE SESSION LOG (append-only; do not rewrite header): {active_log}" in ctx
+    assert "KNOWLEDGE MAP (re-injected after compaction; read .living/INDEX.md for full details):" in ctx
+    idx_text = (repo / ".living" / "INDEX.md").read_text(encoding="utf-8")
+    summary_body = idx_text.split("<!-- BEGIN KNOWLEDGE SUMMARY -->", 1)[1].split("<!-- END KNOWLEDGE SUMMARY -->", 1)[0].strip()
+    assert summary_body in ctx
+    assert "REGISTRY-MARKER-DO-NOT-LOAD" not in ctx
+    assert "LAST-SESSION-MARKER-DO-NOT-LOAD" not in ctx
+    assert (state_dir / "active-session-log.tmp").is_file()
+    assert (state_dir / "handoff-finalization-pending.tmp").is_file()
+
+    recall_after = json.loads(recall_state_path.read_text(encoding="utf-8"))
+    assert recall_after["compactions"] == 1
+    assert recall_after["injected_ids"] == []
+    assert recall_after["total_chars_injected"] == 0
+
+    # Bounded by MYCELIUM_SESSION_START_MAX_CHARS on huge INDEX.md blocks
+    big_lines = "\n".join(f"- **cluster-{i}**: rule summary line {i} " + ("x" * 60) for i in range(60))
+    (repo / ".living" / "INDEX.md").write_text(
+        f"# Living Index\n\n<!-- BEGIN KNOWLEDGE SUMMARY -->\n{big_lines}\n<!-- END KNOWLEDGE SUMMARY -->\n",
+        encoding="utf-8",
+    )
+    capped = subprocess.run(
+        ["bash", str(health_hook)],
+        input=json.dumps({"cwd": str(repo), "source": "compact", "session_id": sid}),
+        env={**env, "MYCELIUM_SESSION_START_MAX_CHARS": "1800"},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    capped_ctx = json.loads(capped.stdout)["hookSpecificOutput"]["additionalContext"]
+    assert len(capped_ctx) <= 1800
+    assert "SESSION HANDOFF PATH:" in capped_ctx
