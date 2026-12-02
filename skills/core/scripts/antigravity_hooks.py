@@ -150,11 +150,29 @@ PROTECTED = {".agents", "_agents", ".agent", ".mycelium", ".living"}
 _PROTECTED_FOLDED = {name.casefold() for name in PROTECTED}
 
 
-def protected_part(relative):
+def protected_part(root, relative):
     """Whether a root-relative path is the root itself or lies in a protected directory.
-    Compared case-folded: on a case-insensitive volume `.Living` is `.living`."""
+
+    A spelling that differs only in case (`.Living`) is protected only when it names a
+    protected directory as stored on disk, as on a case-insensitive volume. A directory
+    actually named `.Living` is project data, which the command observer watches like any
+    other: skipping edits there would hide them from the commands that run beside them."""
     parts = Path(relative).parts
-    return not parts or parts[0].casefold() in _PROTECTED_FOLDED
+    if not parts:
+        return True
+    first = parts[0]
+    if first in PROTECTED:
+        return True
+    folded = first.casefold()
+    if folded not in _PROTECTED_FOLDED:
+        return False
+    try:
+        alias = os.lstat(Path(root) / first)
+        return any(name in PROTECTED and name.casefold() == folded
+                   and os.path.samestat(alias, os.lstat(Path(root) / name))
+                   for name in os.listdir(root))
+    except OSError:
+        return False  # nothing there yet: a new directory of that spelling
 
 
 def file_sha256(path, limit=app_store.MAX_SCAN_BYTES, deadline=None):
@@ -958,7 +976,7 @@ def _dispatch(event, payload, plugin_root, host):
                 if contained_root(found["path"], roots) != root:
                     return False
                 relative = Path(found["path"]).relative_to(root)
-                return not protected_part(relative)
+                return not protected_part(root, relative)
 
             def credit_app_edit(found, step_index):
                 """Direct-callback activity credit; one durable action key per step."""
@@ -1188,7 +1206,7 @@ def _dispatch(event, payload, plugin_root, host):
                         complete_commands()
                 elif name in EDITS and not payload.get("error") and step.get("status") == "DONE":
                     relative = Path(args["TargetFile"]).relative_to(root)
-                    if relative.parts and relative.parts[0] not in {".agents", "_agents", ".agent", ".mycelium", ".living"}:
+                    if not protected_part(root, relative):
                         data.update(tool_name="Write", tool_input={"file_path": args["TargetFile"]}, tool_response={"success": True})
                         hooks = ["mycelium-activity-tracker.sh"]
                         apply_hooks(hooks, data, boundary)
@@ -1435,17 +1453,27 @@ def close_settled_app_edits(cid, root, roots, session, user_step, step, deadline
     if not io_observer._io_dir_chain_safe(state_dir / "io", journal.parent):
         return []
     records = io_observer._journal_records(journal)
-    later_pres = sorted(r["seq"] for r in records if r.get("ev") == "pre" and r.get("session") == session
-                        and integer(r.get("seq")))
-    open_edits = []
+    candidates = {}
     for interval in io_observer._intervals(records).values():
         match = _OBSERVER_CALL.fullmatch(interval.call)
         if (match and interval.host == host and interval.session == session and interval.tool == "Write"
                 and interval.post_seq is None and not interval.background
-                and user_step < int(match.group(1)) < step
-                and sum(seq > interval.pre_seq for seq in later_pres) < APP_PRE_EDIT_CLOSE_TRIES):
-            open_edits.append(int(match.group(1)))
-    open_edits = sorted(open_edits)[-APP_PRE_EDIT_CLOSE_MAX:]
+                and user_step < int(match.group(1)) < step):
+            candidates[int(match.group(1))] = interval.pre_seq
+    candidates = sorted(candidates.items())[-APP_PRE_EDIT_CLOSE_MAX:]
+    # Earlier lookups of an edit: the journaled PreToolUse of each later step of this cycle
+    # (a `start_unknown` pre, written for a call whose own never reached the journal, looked
+    # nothing up). Counted only for the few edits kept above, so a long turn stays cheap.
+    lookups = []
+    for record in records:
+        match = _OBSERVER_CALL.fullmatch(str(record.get("call")))
+        if (match and record.get("ev") == "pre" and record.get("host") == host
+                and record.get("session") == session and not record.get("start_unknown")
+                and integer(record.get("seq"))):
+            lookups.append((record["seq"], int(match.group(1))))
+    open_edits = [edited for edited, pre_seq in candidates
+                  if sum(seq > pre_seq and later > edited for seq, later in lookups)
+                  < APP_PRE_EDIT_CLOSE_TRIES]
     if not open_edits or spare() <= 0:
         return []
     scan = app_store.recover_edits(cid, open_edits[0] - 1, open_edits[-1], steps=open_edits,
@@ -1456,7 +1484,7 @@ def close_settled_app_edits(cid, root, roots, session, user_step, step, deadline
         edited, path = found["step"], found["path"]
         if edited not in open_edits or found["source_step"] != edited or contained_root(path, roots) != root:
             continue
-        if protected_part(Path(path).relative_to(root)) or any(c in path for c in "\0\r\n"):
+        if protected_part(root, Path(path).relative_to(root)) or any(c in path for c in "\0\r\n"):
             continue
         if spare() <= 0:
             break
@@ -1467,10 +1495,15 @@ def close_settled_app_edits(cid, root, roots, session, user_step, step, deadline
                                               deadline=deadline - APP_PRE_EDIT_CLOSE_RESERVE_SECONDS) == digest
         if spare() <= 0:
             break
-        if io_observer.post(state_dir, host=host, session=session, call_id=observer_call_id(edited),
-                            tool="Write", repo_root=root, edited=[(path, "written")], outcome="success",
-                            expected_sha256=digest if proven else None, bytes_unknown=not proven,
-                            single_path=True, once=True) is not None:
+        # Its lock waits stop where the reserve starts; a post that cannot reach the journal
+        # in time publishes nothing (`once`) and the edit stays open.
+        with io_observer.lock_deadline(deadline - APP_PRE_EDIT_CLOSE_RESERVE_SECONDS):
+            published = io_observer.post(
+                state_dir, host=host, session=session, call_id=observer_call_id(edited), tool="Write",
+                repo_root=root, edited=[(path, "written")], outcome="success",
+                expected_sha256=digest if proven else None, bytes_unknown=not proven,
+                single_path=True, once=True)
+        if published is not None:
             closed.append(edited)
     return closed
 
@@ -1538,7 +1571,7 @@ def _pre_tool_use(payload, host, deadline):
         root = contained_root(raw, roots)
         if root is None:
             return []
-        if protected_part(Path(raw).relative_to(root)):
+        if protected_part(root, Path(raw).relative_to(root)):
             return []
         targets = [root]
     records = transcript_records(transcript)
@@ -1603,6 +1636,10 @@ def pre_tool_main(args, host):
 
     def expire(_signum, _frame):
         os.write(1, PRE_ALLOW.encode())
+        try:
+            app_store.discard_snapshots()  # an early close's store copy, if it was mid-read
+        except Exception:
+            pass
         os._exit(0)
 
     try:

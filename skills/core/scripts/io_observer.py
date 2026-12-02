@@ -443,16 +443,37 @@ class AlreadyClosed(Exception):
     """A ``once`` post found its call's interval already ended by an earlier post."""
 
 
+# A monotonic time no lock wait runs past, while set (see `lock_deadline`).
+_LOCK_DEADLINE: float | None = None
+
+
+@contextlib.contextmanager
+def lock_deadline(deadline: float) -> Iterator[None]:
+    """Within the block, no lock wait runs past ``deadline`` (a monotonic
+    time). A hook that closes another call on the way to recording its own
+    keeps its remaining time for its own."""
+    global _LOCK_DEADLINE
+    saved = _LOCK_DEADLINE
+    _LOCK_DEADLINE = deadline if saved is None else min(saved, deadline)
+    try:
+        yield
+    finally:
+        _LOCK_DEADLINE = saved
+
+
 @contextlib.contextmanager
 def _locked(path: Path) -> Iterator[None]:
     """Hold the stable `<path>.lock` (never through a symlink), waiting at
-    most LOCK_WAIT_SECONDS: a hook must not stall behind another hook."""
+    most LOCK_WAIT_SECONDS (and never past `lock_deadline`): a hook must not
+    stall behind another hook."""
     flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
     fd = os.open(f"{path}.lock", flags, 0o644)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError("lock is not a regular file")
         deadline = time.monotonic() + LOCK_WAIT_SECONDS
+        if _LOCK_DEADLINE is not None:
+            deadline = min(deadline, _LOCK_DEADLINE)
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1773,6 +1794,9 @@ def post(
     with this one) is closed first, so it is not listed as overlapping.
     With ``once`` (see `journal_event`), a call another post already closed
     is left as it is: nothing is journaled or published, and None returned.
+    So is a ``once`` post that cannot reach the journal: unable to check for
+    an earlier close, it publishes nothing, and its call stays open for a
+    later closer (Stop recovery) rather than claiming bytes hashed now.
     """
     if host == "claude" and transcript is not None:
         with contextlib.suppress(Exception):
@@ -1812,8 +1836,12 @@ def post(
     except AlreadyClosed:
         return None
     except LockTimeout:
+        if once:
+            return None
         journal_error = "lock-timeout"
     except OSError:
+        if once:
+            return None
         journal_error = "journal-unavailable"
     if not background and journal_error is None:
         # A background job may still be running: its marker stays until

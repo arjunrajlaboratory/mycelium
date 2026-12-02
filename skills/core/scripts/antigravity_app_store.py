@@ -225,6 +225,16 @@ def _file_identity(path):
 
 
 SNAPSHOT_CHUNK = 1024 * 1024
+# Private snapshot directories not yet removed (see `discard_snapshots`).
+_LIVE_SNAPSHOTS = set()
+
+
+def discard_snapshots():
+    """Remove the snapshot directories still in use. A hook past its hard deadline calls this
+    before it exits without unwinding, so no copy of the store is left in the temp directory."""
+    for directory in list(_LIVE_SNAPSHOTS):
+        shutil.rmtree(directory, ignore_errors=True)
+        _LIVE_SNAPSHOTS.discard(directory)
 
 
 def _copy(source, target, deadline):
@@ -263,6 +273,8 @@ def _snapshot(path, directory, deadline=None):
                     _copy(source, target, deadline)
         except FileNotFoundError:
             continue
+        if deadline is not None and time.monotonic() > deadline:
+            raise Unverified("no time left to snapshot the native store")  # the last read ran over
         if (_file_identity(path), _file_identity(wal)) == before:
             return copy
     raise Unverified("native store kept changing during its snapshot")
@@ -277,15 +289,21 @@ def _session(cid, work, root=None, deadline=None):
     try:
         before = _validate(path)
         directory = tempfile.mkdtemp(prefix="mycelium-app-store-")
+        _LIVE_SNAPSHOTS.add(directory)
         copy = _snapshot(path, directory, deadline)
         connection = sqlite3.connect(copy.as_uri(), uri=True, timeout=1, isolation_level=None)
+        if hasattr(sqlite3, "SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE"):  # Python 3.12+
+            # Closing the copy would otherwise checkpoint its WAL into it: time a hook lacks.
+            connection.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
     except (OSError, sqlite3.Error) as error:
         if directory:
             shutil.rmtree(directory, ignore_errors=True)
+            _LIVE_SNAPSHOTS.discard(directory)
         raise Unverified(f"native store unavailable ({type(error).__name__})") from error
     except Unverified:
         if directory:
             shutil.rmtree(directory, ignore_errors=True)
+            _LIVE_SNAPSHOTS.discard(directory)
         raise
     try:
         connection.execute("PRAGMA query_only = ON")
@@ -302,6 +320,7 @@ def _session(cid, work, root=None, deadline=None):
     finally:
         connection.close()
         shutil.rmtree(directory, ignore_errors=True)
+        _LIVE_SNAPSHOTS.discard(directory)
     try:
         if _validate(path) != before:
             raise Unverified("native store changed identity during read")
