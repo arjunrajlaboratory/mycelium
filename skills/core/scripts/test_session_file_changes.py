@@ -49,7 +49,9 @@ def test_worktree_content_fingerprint_uses_current_snapshot_schema(
     # Schema 3 bounds content reads; a small tree is still fully fingerprinted.
     assert baseline["schema_version"] == SCHEMA_VERSION == 3
     assert isinstance(baseline["snapshot_started_ns"], int)
-    assert baseline["files"]["preexisting.txt"]["stat"]["content"]["sha256"]
+    stat = baseline["files"]["preexisting.txt"]["stat"]
+    assert stat["content"]["sha256"]
+    assert isinstance(stat["ctime_ns"], int) and isinstance(stat["ino"], int)
 
 
 def test_changes_to_preexisting_dirty_files_are_detected(tmp_path: Path) -> None:
@@ -272,3 +274,253 @@ def test_mycelium_runtime_state_is_always_omitted(tmp_path: Path) -> None:
     state.write_text("runtime state\n")
 
     assert collect_changes(repo, baseline) == []
+
+
+def test_schema_2_legacy_baseline_remains_compatible(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    dirty = repo / "README.md"
+    dirty.write_text("dirty-before\n")
+    untracked = repo / "preexisting.txt"
+    untracked.write_text("before\n")
+
+    current = build_snapshot(repo)
+    legacy = {
+        "schema_version": 2,
+        "head": current["head"],
+        "head_reflog_entries": current["head_reflog_entries"],
+        "files": {
+            path: {
+                "status": entry["status"],
+                "previous_path": entry["previous_path"],
+                "stat": {
+                    "mode": entry["stat"]["mode"],
+                    "size": entry["stat"]["size"],
+                    "mtime_ns": entry["stat"]["mtime_ns"],
+                    "content": entry["stat"]["content"],
+                },
+            }
+            for path, entry in current["files"].items()
+        },
+        "living_files": current["living_files"],
+    }
+    assert collect_changes(repo, legacy) == []
+
+    original_times = untracked.stat().st_atime_ns, untracked.stat().st_mtime_ns
+    untracked.write_text("after!\n")
+    os.utime(untracked, ns=original_times)
+    assert collect_changes(repo, legacy) == ["preexisting.txt"]
+
+
+def test_giant_untracked_dir_is_bounded_and_handles_mutations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_TOTAL_FILE_CAP", "25")
+    repo = _repo(tmp_path)
+
+    huge = repo / "huge_outputs"
+    huge.mkdir()
+    for idx in range(25):
+        (huge / f"out_{idx:02d}.txt").write_text(f"row {idx}\n")
+
+    small = repo / "small_notes"
+    small.mkdir()
+    for idx in range(3):
+        (small / f"note_{idx}.txt").write_text(f"note {idx}\n")
+
+    baseline = build_snapshot(repo)
+    assert "huge_outputs/" in baseline["overflow_dirs"]
+    assert not any(p.startswith("huge_outputs/") for p in baseline["files"])
+    assert "small_notes/note_0.txt" in baseline["files"]
+
+    # Untouched repo reports zero changes
+    assert collect_changes(repo, baseline) == []
+
+    # Activity-tracked edit inside an overflow dir is still reported
+    activity = repo / ".mycelium" / "mycelium-session-activity.tmp"
+    activity.parent.mkdir()
+    activity.write_text(f"{huge / 'out_00.txt'}\n")
+    assert collect_changes(repo, baseline, activity_file=activity) == ["huge_outputs/out_00.txt"]
+
+    # Staging/adding a file inside an overflow dir is detected
+    _git(repo, "add", "huge_outputs/out_01.txt")
+    assert collect_changes(repo, baseline) == ["huge_outputs/out_01.txt"]
+    _git(repo, "reset", "-q", "HEAD", "huge_outputs/out_01.txt")
+
+    # New giant untracked dir at Stop does not push untouched small_notes into overflow
+    new_huge = repo / "aaa_new_huge"
+    new_huge.mkdir()
+    for idx in range(15):
+        (new_huge / f"gen_{idx}.txt").write_text("x\n")
+    assert collect_changes(repo, baseline) == ["aaa_new_huge/"]
+    for idx in range(15):
+        (new_huge / f"gen_{idx}.txt").unlink()
+    new_huge.rmdir()
+
+    # Shrinking an overflow dir below cap reports the directory itself, not all surviving files
+    for idx in range(20):
+        (huge / f"out_{idx:02d}.txt").unlink()
+    assert collect_changes(repo, baseline) == ["huge_outputs/"]
+
+    # Deleting remaining files / dir still reports the directory
+    for idx in range(20, 25):
+        (huge / f"out_{idx:02d}.txt").unlink()
+    huge.rmdir()
+    assert collect_changes(repo, baseline) == ["huge_outputs/"]
+
+
+def test_small_untracked_dir_respects_gitignore_nested_git_and_symlinks(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    (repo / ".gitignore").write_text("*.ignored\n")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-q", "-m", "add gitignore")
+
+    tree = repo / "untracked_tree"
+    sub = tree / "sub"
+    sub.mkdir(parents=True)
+    (sub / "kept.txt").write_text("keep\n")
+    (sub / "skip.ignored").write_text("ignore\n")
+    (tree / "link_to_sub").symlink_to(sub)
+
+    nested = repo / "nested_repo"
+    nested.mkdir()
+    _git(nested, "init", "-q")
+    (nested / "inside.txt").write_text("inside\n")
+
+    baseline = build_snapshot(repo)
+    assert "untracked_tree/sub/kept.txt" in baseline["files"]
+    assert "untracked_tree/link_to_sub" in baseline["files"]
+    assert baseline["files"]["untracked_tree/link_to_sub"]["stat"]["content"]["kind"] == "symlink"
+    assert "untracked_tree/sub/skip.ignored" not in baseline["files"]
+    assert "nested_repo/" in baseline["files"]
+    assert "nested_repo/inside.txt" not in baseline["files"]
+    assert collect_changes(repo, baseline) == []
+
+
+def test_snapshot_content_byte_budget_skips_oversized_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MYCELIUM_SNAPSHOT_CONTENT_BUDGET_BYTES", "10")
+    # A file written just before the snapshot is racy, and an unhashed racy file
+    # counts as changed; treat it as settled so the byte budget is what is tested.
+    import session_file_changes as sfc
+
+    monkeypatch.setattr(sfc, "RACY_MARGIN_NS", 0)
+    repo = _repo(tmp_path)
+    big = repo / "big.bin"
+    big.write_bytes(b"0123456789abcdef")
+
+    baseline = build_snapshot(repo)
+    assert baseline["files"]["big.bin"]["stat"]["content"] is None
+    assert collect_changes(repo, baseline) == []
+
+    big.write_bytes(b"0123456789abcdeg")
+    assert collect_changes(repo, baseline) == ["big.bin"]
+
+
+def test_total_cap_boundary_stability_prevents_false_positives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Growth eviction: growing d1/ must never push untouched d2/ into overflow.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_TOTAL_FILE_CAP", "15")
+    growth_dir = tmp_path / "growth"
+    growth_dir.mkdir()
+    repo = _repo(growth_dir)
+    for name in ("d1", "d2"):
+        d = repo / name
+        d.mkdir()
+        for idx in range(6):
+            (d / f"f_{idx}.txt").write_text("x\n")
+    baseline = build_snapshot(repo)
+    assert baseline["overflow_dirs"] == {}
+
+    for idx in range(6, 9):
+        (repo / "d1" / f"f_{idx}.txt").write_text("x\n")
+    assert collect_changes(repo, baseline) == ["d1/f_6.txt", "d1/f_7.txt", "d1/f_8.txt"]
+
+    # Growing d1/ past dir_cap reports only ["d1/"], not untouched d2/ or phantom deletes.
+    for idx in range(9, 12):
+        (repo / "d1" / f"f_{idx}.txt").write_text("x\n")
+    assert collect_changes(repo, baseline) == ["d1/"]
+
+    # 2. Deletion un-overflow: deleting a/ must never un-overflow untouched c/ (reason == total_cap).
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_TOTAL_FILE_CAP", "12")
+    repo2_dir = tmp_path / "deletion"
+    repo2_dir.mkdir()
+    repo2 = _repo(repo2_dir)
+    for name in ("a", "b", "c"):
+        d = repo2 / name
+        d.mkdir()
+        for idx in range(6):
+            (d / f"f_{idx}.txt").write_text("x\n")
+    baseline2 = build_snapshot(repo2)
+    assert baseline2["overflow_dirs"]["c/"]["reason"] == "total_cap"
+    assert collect_changes(repo2, baseline2) == []
+
+    for idx in range(6):
+        (repo2 / "a" / f"f_{idx}.txt").unlink()
+    (repo2 / "a").rmdir()
+    assert collect_changes(repo2, baseline2) == [f"a/f_{idx}.txt" for idx in range(6)]
+
+    # Deleting c/ itself IS detected.
+    for idx in range(6):
+        (repo2 / "c" / f"f_{idx}.txt").unlink()
+    (repo2 / "c").rmdir()
+    assert collect_changes(repo2, baseline2) == [f"a/f_{idx}.txt" for idx in range(6)] + ["c/"]
+
+
+def test_loose_untracked_files_in_tracked_dir_are_capped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_TOTAL_FILE_CAP", "25")
+    repo = _repo(tmp_path)
+
+    outputs = repo / "outputs"
+    outputs.mkdir()
+    (outputs / "README.md").write_text("tracked readme\n")
+    _git(repo, "add", "outputs/README.md")
+    _git(repo, "commit", "-q", "-m", "track outputs readme")
+
+    for idx in range(25):
+        (outputs / f"row_{idx:02d}.csv").write_text(f"{idx}\n")
+    sub = outputs / "scripts"
+    sub.mkdir()
+    (sub / "helper.py").write_text("x = 1\n")
+
+    baseline = build_snapshot(repo)
+    assert baseline["overflow_dirs"]["outputs/"]["kind"] == "loose_dir"
+    assert baseline["overflow_dirs"]["outputs/"]["reason"] == "dir_cap"
+    assert "outputs/scripts/helper.py" in baseline["files"]
+    assert not any(p.startswith("outputs/row_") for p in baseline["files"])
+    assert collect_changes(repo, baseline) == []
+
+    # Tracked edits, subdir edits, and staging inside outputs/ are still detected.
+    (outputs / "scripts" / "helper.py").write_text("x = 2\n")
+    assert collect_changes(repo, baseline) == ["outputs/scripts/helper.py"]
+    (outputs / "scripts" / "helper.py").write_text("x = 1\n")
+    baseline = build_snapshot(repo)
+
+    (outputs / "README.md").write_text("updated readme\n")
+    assert collect_changes(repo, baseline) == ["outputs/README.md"]
+    _git(repo, "checkout", "--", "outputs/README.md")
+
+    _git(repo, "add", "outputs/row_00.csv")
+    assert collect_changes(repo, baseline) == ["outputs/row_00.csv"]
+    _git(repo, "reset", "-q", "HEAD", "outputs/row_00.csv")
+
+    # Root-level loose untracked files > dir_cap cap under "./" without hiding README.md.
+    for idx in range(12):
+        (repo / f"root_{idx:02d}.tmp").write_text("r\n")
+    assert collect_changes(repo, baseline) == ["./"]
+    baseline_with_root = build_snapshot(repo)
+    assert baseline_with_root["overflow_dirs"]["./"]["kind"] == "loose_dir"
+    (repo / "README.md").write_text("edited root readme\n")
+    assert collect_changes(repo, baseline_with_root) == ["README.md"]
+    _git(repo, "checkout", "--", "README.md")
+
+    # Shrinking outputs/ loose files below dir_cap reports only ["outputs/"].
+    for idx in range(20):
+        (outputs / f"row_{idx:02d}.csv").unlink()
+    assert collect_changes(repo, baseline_with_root) == ["outputs/"]

@@ -487,7 +487,7 @@ REGISTRY_EOF
     MAX_SESSION_NUM=0
     for _f in "$LOG_DIR"/${TODAY}-*.md; do
       [ -f "$_f" ] || continue
-      _SESSION_BASENAME=$(basename "$_f")
+      _SESSION_BASENAME="${_f##*/}"
       if [[ "$_SESSION_BASENAME" =~ ^${TODAY}-([0-9]+)-.*\.md$ ]]; then
         _SESSION_NUM_VALUE=$((10#${BASH_REMATCH[1]}))
         if (( _SESSION_NUM_VALUE > MAX_SESSION_NUM )); then
@@ -533,7 +533,7 @@ REGISTRY_EOF
       [ -f "$_pf" ] && PREV_LOG="$_pf"
     done
     if [ -n "$PREV_LOG" ]; then
-      PREV_LINK="$(basename "$PREV_LOG")"
+      PREV_LINK="${PREV_LOG##*/}"
     else
       PREV_LINK="(first session)"
     fi
@@ -653,6 +653,11 @@ elif [[ "$FRESH_PRIMARY_SESSION" == true ]]; then
   rm -f "$_CARRIED_TS_FILE"
 fi
 
+# Release lifecycle and session locks before read-only context/summary assembly
+# so concurrent starts or Stop hooks never wait behind summary formatting.
+mycelium_release_session_lock
+mycelium_release_stop_lock
+
 # A reopen is silent: the PostToolUse hook that asked for it reports to the
 # model itself, with this transaction's log path.
 if [[ "$REOPEN" == true ]]; then
@@ -737,8 +742,9 @@ if [ -d "$LIVING_DIR/findings" ]; then
     # Count topic files (excluding INDEX.md and FINDINGS_REGISTRY.md)
     TOPIC_COUNT=0
     for _tf in "$LIVING_DIR/findings/"*.md; do
-      _bn=$(basename "$_tf")
-      if [ "$_bn" != "INDEX.md" ] && [ "$_bn" != "FINDINGS_REGISTRY.md" ] && [ -f "$_tf" ]; then
+      [ -f "$_tf" ] || continue
+      _bn="${_tf##*/}"
+      if [ "$_bn" != "INDEX.md" ] && [ "$_bn" != "FINDINGS_REGISTRY.md" ]; then
         TOPIC_COUNT=$((TOPIC_COUNT + 1))
       fi
     done
@@ -806,12 +812,17 @@ PY
   DECISIONS_COUNT=${DECISIONS_COUNT:-0}
   CONVENTIONS_COUNT=${CONVENTIONS_COUNT:-0}
 
-  # Count session logs (exclude registry files)
+  # Count session logs (exclude registry files) and locate the most recent log in one pass
   SESSION_LOG_COUNT=0
+  MOST_RECENT_LOG=""
   if [ -d "$LOG_DIR" ]; then
     for _lf in "$LOG_DIR"/*.md; do
-      _bn=$(basename "$_lf" 2>/dev/null || true)
-      [ -f "$_lf" ] && [ "$_bn" != "LOG_REGISTRY.md" ] && [ "$_bn" != "REGISTRY.md" ] && SESSION_LOG_COUNT=$((SESSION_LOG_COUNT + 1))
+      [ -f "$_lf" ] || continue
+      _bn="${_lf##*/}"
+      if [ "$_bn" != "LOG_REGISTRY.md" ] && [ "$_bn" != "REGISTRY.md" ]; then
+        SESSION_LOG_COUNT=$((SESSION_LOG_COUNT + 1))
+        MOST_RECENT_LOG="$_lf"
+      fi
     done
   fi
 
@@ -819,26 +830,19 @@ PY
   FINDINGS_COUNT=0
   if [ -d "$LIVING_DIR/findings" ]; then
     for _ff in "$LIVING_DIR/findings"/*.md; do
-      _ffbn=$(basename "$_ff")
-      [ -f "$_ff" ] && [ "$_ffbn" != "INDEX.md" ] && [ "$_ffbn" != "FINDINGS_REGISTRY.md" ] && FINDINGS_COUNT=$((FINDINGS_COUNT + 1))
+      [ -f "$_ff" ] || continue
+      _ffbn="${_ff##*/}"
+      [ "$_ffbn" != "INDEX.md" ] && [ "$_ffbn" != "FINDINGS_REGISTRY.md" ] && FINDINGS_COUNT=$((FINDINGS_COUNT + 1))
     done
   fi
 
   # Extract a brief highlight from the most recent session log
   LAST_SESSION_DATE=""
   LAST_SESSION_SNIPPET=""
-  if [ -d "$LOG_DIR" ] && [ "$SESSION_LOG_COUNT" -gt 0 ]; then
-    # Find the most recently modified session log
-    MOST_RECENT_LOG=""
-    for _lf in "$LOG_DIR"/*.md; do
-      _bn=$(basename "$_lf" 2>/dev/null || true)
-      [ -f "$_lf" ] && [ "$_bn" != "LOG_REGISTRY.md" ] && [ "$_bn" != "REGISTRY.md" ] && MOST_RECENT_LOG="$_lf"
-    done
-    if [ -n "$MOST_RECENT_LOG" ]; then
-      LAST_SESSION_DATE=$(basename "$MOST_RECENT_LOG" | cut -d'-' -f1-3)
-      # Extract first timestamped entry content (bullet lines after the first ### HH:MM header)
-      LAST_SESSION_SNIPPET=$(awk '/^### [0-9][0-9]:[0-9][0-9]/{found=1; next} found && /^-/{print; count++; if(count>=2) exit} found && /^###/{exit}' "$MOST_RECENT_LOG" 2>/dev/null | head -2 | sed 's/^- //' | tr '\n' ' ' | sed 's/  */ /g;s/ $//')
-    fi
+  if [ -n "$MOST_RECENT_LOG" ]; then
+    LAST_SESSION_DATE=$(printf '%s\n' "${MOST_RECENT_LOG##*/}" | cut -d'-' -f1-3)
+    # Extract first timestamped entry content (bullet lines after the first ### HH:MM header)
+    LAST_SESSION_SNIPPET=$(awk '/^### [0-9][0-9]:[0-9][0-9]/{found=1; next} found && /^-/{print; count++; if(count>=2) exit} found && /^###/{exit}' "$MOST_RECENT_LOG" 2>/dev/null | head -2 | sed 's/^- //' | tr '\n' ' ' | sed 's/  */ /g;s/ $//')
   fi
 
   # Build summary line
