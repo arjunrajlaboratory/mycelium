@@ -5,6 +5,12 @@
 
 **Category**: [gotcha|edge-case|insight|failure|tip]
 
+**Rule**: [One-line actionable rule to follow next time.]
+
+**Applies when**: [Optional — concrete trigger, file, or condition where this rule applies.]
+
+**Does NOT apply when**: [Optional — explicit exclusion boundary.]
+
 **What happened**: [Describe what was observed or encountered.]
 
 **Why it matters**: [Why this is worth recording — what could go wrong if forgotten?]
