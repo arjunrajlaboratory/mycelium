@@ -105,6 +105,11 @@ def unresolved_reason(turn):
             (" Unfinished hook actions: " + ", ".join(running) + "." if running else ""))
 
 
+def unrecoverable_startup(turn):
+    """Whether this work cycle is uncertain solely because startup never completed."""
+    return bool(turn.get("uncertain") and turn.get("actions", {}).get("startup") == "running")
+
+
 def save_then_raise(save, error):
     """Persist a recorded failure, then raise it; never let a failed save hide it."""
     try:
@@ -1284,7 +1289,16 @@ def _dispatch(event, payload, plugin_root, host):
                     save()
                 if result.get("decision") == "block":
                     reason = str(result.get("reason", "Mycelium work remains incomplete"))
-                    if turn["retries"] < MAX_STOP_RETRIES:
+                    if unrecoverable_startup(turn):
+                        # Startup is never redispatched, so retrying Stop cannot settle it.
+                        turn["status"] = "incomplete"
+                        turn["reason"] = reason
+                        print(
+                            "Mycelium startup failed; marking work cycle incomplete without retrying Stop: "
+                            f"{one_line(reason, 500)}",
+                            file=sys.stderr,
+                        )
+                    elif turn["retries"] < MAX_STOP_RETRIES:
                         turn["retries"] += 1
                         reasons.append(reason)
                     else:

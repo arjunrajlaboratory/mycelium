@@ -75,6 +75,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Bounded SessionStart work, and Antigravity start-up failures no longer
+  loop.**
+  - `mycelium-health.sh` no longer forks a `basename` subprocess per file in
+    its log and findings loops (it uses `${var##*/}`), scans the session-log
+    directory once for both the count and the most recent log, and releases
+    `mycelium-session.lock` and then `mycelium-stop.lock` (the reverse of the
+    order they were taken) before the read-only summary and context
+    assembly, so concurrent starts and Stop hooks do not wait behind it.
+  - `session_file_changes.py` lists untracked files with
+    `git status --untracked-files=normal` and expands an untracked directory
+    only while it holds at most `MYCELIUM_UNTRACKED_DIR_FILE_CAP` files
+    (default 500) and the expanded total stays within
+    `MYCELIUM_UNTRACKED_TOTAL_FILE_CAP` (default 2000); loose untracked files
+    in one tracked directory obey the same caps. A capped directory is
+    recorded in the snapshot's new optional `overflow_dirs` map and is
+    reported as that directory when it appears, disappears or shrinks back
+    under its cap. Directories keep the form they had at the snapshot, so
+    growth elsewhere never pushes an untouched directory into overflow.
+    Edits inside a capped directory are still seen through activity records,
+    tracked paths and staging. The snapshot schema stays 3 (schema 2 is
+    still read), and baselines are written as compact JSON. A baseline
+    written before this change has no `overflow_dirs`; a directory that is
+    over its cap at the next Stop is then reported as changed.
+  - The Antigravity adapter marks a work cycle `incomplete` on its first
+    Stop when it is unresolved because start-up never finished (start-up is
+    never redispatched), instead of blocking Stop three more times.
+
 - **`tools/antigravity.py doctor` no longer runs code from the package it
   checks.** The App (and now CLI) edit-record diagnostic imported the
   workspace package's own store reader; it now uses this checkout's reader.
