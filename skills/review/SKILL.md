@@ -20,11 +20,13 @@ relative to the user's working repository.
 Review code, analysis, or documentation changes for the kinds of mistakes that
 matter in scientific data work. Two modes plus one opt-in follow-up:
 
-- **Default**: run seven specialist checklists in sub-agents (the three
-  mechanical ones share one lighter-tier sub-agent), parallelized up to the
-  host capacity and run in waves when necessary, then synthesize a single
-  prioritized report. Add `--focus` (and optionally `--cleared`) to re-review
-  only some conclusions or files of a large analysis; see "Scoped review".
+- **Default**: run seven specialist checklists in five sub-agents
+  (`data-pipeline-leakage` and `llm-failure-modes` share one primary-tier pass;
+  `doc-schema-fidelity` and `code-quality` share one lighter-tier pass),
+  parallelized up to the host capacity and run in waves when necessary, then
+  synthesize a single prioritized report. Add `--focus` (and optionally
+  `--cleared`) to re-review only some conclusions or files of a large analysis;
+  see "Scoped review".
 - **`grill`**: walk the user through every consequential analytical decision
   conversationally, one question at a time.
 - **Tripwires (opt-in, offered after default)**: perturb inputs and verify
@@ -198,13 +200,17 @@ For a scoped review, resolve the focus before dispatch:
 ### Step 2 — Dispatch the specialists in parallel (or run their checklists in-line)
 
 The seven specialist checklists run in five sub-agents: one each for
-`results-and-claims`, `stats-causal`, `data-pipeline-leakage`, and
-`bioinformatics`, and one **lighter pass** that applies the
-`llm-failure-modes`, `doc-schema-fidelity`, and `code-quality` checklists in
-turn and returns their findings under their own categories. Split the
-lighter pass into three sub-agents only with `--all-frontier` or when the
-change is mostly software (no results document in scope), where those
-checklists carry the review.
+`results-and-claims`, `stats-causal`, and `bioinformatics`; one combined
+primary-tier pass that applies `data-pipeline-leakage` and `llm-failure-modes`
+and returns findings under each checklist's own category; and one **lighter
+pass** that applies the mechanical `doc-schema-fidelity` and `code-quality`
+checklists in turn and returns their findings under their own categories. Split
+the two combined passes into separate sub-agents (`data-pipeline-leakage` apart
+from `llm-failure-modes`, and `doc-schema-fidelity` apart from `code-quality`)
+only with `--all-frontier` (all on the primary model) or when the change is
+mostly software (no results document in scope), where `llm-failure-modes`
+(primary tier) and `doc-schema-fidelity` / `code-quality` (lighter tier, or
+primary with `--all-frontier`) carry the review.
 
 If the `Agent` tool is available to you, schedule these sub-agents while
 respecting the host capacity (subagent_type `general-purpose` is fine; for very
@@ -219,8 +225,9 @@ If a cap cannot cover the dispatch, say so and offer a scoped review instead.
 A scoped review is the exception: it runs in-line by default (see "Scoped
 review" below). If dispatch reports
 `agent thread limit reached`, wait for an active specialist to finish and retry
-the undispatched specialist once; if capacity remains unavailable, run that
-checklist in-line. If the `Agent` tool is *not* available (common when this
+the undispatched sub-agent once; if capacity remains unavailable, run every
+checklist assigned to that dispatch in-line (so a failed paired dispatch still
+runs both of its checklists). If the `Agent` tool is *not* available (common when this
 skill runs from inside a sub-agent context that doesn't expose it), execute
 each specialist's checklist in-line: read each checklist file in turn, apply it
 to the diff, collect findings, then proceed to synthesis. In-line, run
@@ -237,7 +244,11 @@ Each sub-agent (or in-line pass) gets:
    `skills/core/references/review/README.md`
 2. Any context files the pack does not already list
 3. The path to its checklist reference: `skills/core/references/review/<agent>.md`
-   (three paths for the lighter pass)
+   (two paths for the combined `data-pipeline-leakage` + `llm-failure-modes`
+   primary pass, and two paths for the `doc-schema-fidelity` + `code-quality`
+   lighter pass), stating explicitly whether the pass is paired or standalone
+   so standalone sub-agents cover only their own checklist and never repeat
+   their companion's pass
 4. A clear instruction to follow the output contract in
    `skills/core/references/review/README.md` exactly. The required
    fields per finding are `severity` (`major | minor`), `file`, `line`
@@ -310,26 +321,26 @@ against those files from a temporary directory outside the repository, and that
 it is exempt from the diff-only rule (its checklist states the boundaries).
 
 The seven specialists, their checklist files, and their default tier
-(rows 5–7 share the lighter pass):
+(rows 3–4 share one primary-tier pass; rows 6–7 share the lighter pass):
 
 | # | Sub-agent | Checklist file | Tier | Focus |
 |---|-----------|----------------|------|-------|
 | 1 | **results-and-claims** | `skills/core/references/review/results-and-claims.md` | primary | Each stated conclusion against every row of its output tables; cross-conclusion consistency; read-only sensitivity, clustering, and noise-floor recomputation; per-sentence prose fidelity |
 | 2 | **stats-causal** | `skills/core/references/review/stats-causal.md` | primary | Test selection, multiple comparisons, p-hacking, causal claims, effect-size reporting, study design |
 | 3 | **data-pipeline-leakage** | `skills/core/references/review/data-pipeline-leakage.md` | primary | Train/test contamination, time-series look-ahead, joins, missing values, dedup, units, batch effects, ML evaluation |
-| 4 | **bioinformatics** | `skills/core/references/review/bioinformatics.md` | primary | Gene names, reference genome, scRNA-seq pipeline, RNA-seq DE, double dipping, pseudoreplication |
-| 5 | **llm-failure-modes** | `skills/core/references/review/llm-failure-modes.md` | lighter | Try/except antipatterns, hallucinated APIs, default-parameter smuggling, sycophancy/forking-paths drift, fabricated tool output |
+| 4 | **llm-failure-modes** | `skills/core/references/review/llm-failure-modes.md` | primary | Try/except and warning suppression, unwired QC/confounder variables, vacuous guards, hardcoded loader stubs, hallucinated APIs, default-parameter smuggling, sycophancy/forking-paths drift, fabricated tool output |
+| 5 | **bioinformatics** | `skills/core/references/review/bioinformatics.md` | primary | Gene names, reference genome, scRNA-seq pipeline, RNA-seq DE, double dipping, pseudoreplication |
 | 6 | **doc-schema-fidelity** | `skills/core/references/review/doc-schema-fidelity.md` | lighter | Docstrings/specs/schemas/READMEs vs reality, definition drift, comment freshness, undocumented behavior |
 | 7 | **code-quality** | `skills/core/references/review/code-quality.md` | lighter | Duplicate sources of truth, boolean flag pairs, misleading names, premature abstractions, secrets, import hacks, BC cruft, file organization, logging consistency |
 
 `results-and-claims` and `stats-causal` are the primary reviewers of an
 analysis, not optional extras. When host capacity or budget forces a choice,
 and in scoped or lightweight runs, those two always run, on the primary tier;
-the mechanical specialists (`llm-failure-modes`, `doc-schema-fidelity`,
-`code-quality`) run on the lighter tier or on the changed or focused files
-only. `results-and-claims` self-skips with the one line "no empirical
-results or output tables in scope" when there is no results document, output table, or
-registered-values file in scope (a pure software or infrastructure change).
+the mechanical specialists (`doc-schema-fidelity`, `code-quality`) run on the
+lighter tier or on the changed or focused files only. `results-and-claims`
+self-skips with the one line "no empirical results or output tables in scope"
+when there is no results document, output table, or registered-values file in
+scope (a pure software or infrastructure change).
 
 The bioinformatics agent should self-skip with a one-line "no biology here" if
 the diff doesn't touch genomic data — don't spawn it if the project clearly
@@ -344,10 +355,11 @@ Finding tally.
 The specialists whose checks need the most judgement run on the
 **primary** tier: the model this session already uses. That is
 `results-and-claims`, `stats-causal`, `data-pipeline-leakage`,
+`llm-failure-modes` (paired with `data-pipeline-leakage` by default),
 `bioinformatics`, and the Step 3 synthesis, which you do yourself.
 
-The more mechanical specialists, `llm-failure-modes`, `doc-schema-fidelity`,
-and `code-quality`, run on the **lighter** tier when the host lets you choose
+The more mechanical specialists, `doc-schema-fidelity` and `code-quality`,
+run on the **lighter** tier when the host lets you choose
 a model per sub-agent. Pick the host's faster, cheaper general model by the
 alias the host documents (on Claude Code, for example, the sub-agent tool's
 `sonnet` alias). Never write a versioned model ID into a dispatch. Fall back
@@ -360,10 +372,11 @@ to the primary model, without failing the review, when:
 - the session's primary model is already the host's lighter model.
 
 Record what actually ran in the report header's **Sub-agents run** line,
-for example `7 specialists in 5 sub-agents (lighter tier, one pass:
-llm-failure-modes, doc-schema-fidelity, code-quality)` or `7 specialists in
-5 sub-agents, all on the primary model (no per-agent model choice on this
-host)`, plus any self-skips.
+for example `7 specialists in 5 sub-agents (primary paired pass:
+data-pipeline-leakage, llm-failure-modes; lighter tier, one pass:
+doc-schema-fidelity, code-quality)` or `7 specialists in 5 sub-agents, all on
+the primary model (no per-agent model choice on this host)`, plus any
+self-skips.
 
 #### Scoped review
 
@@ -376,8 +389,9 @@ in-line:
 1. Run the `results-and-claims` checklist first, on the primary model,
    before reading any other checklist, and write its findings to a scratch
    file outside the repository.
-2. Then run `stats-causal`, `data-pipeline-leakage`, `bioinformatics`, and
-   the three lighter-tier checklists on the focused files, adding their
+2. Then run `stats-causal`, `data-pipeline-leakage`, `llm-failure-modes`,
+   `bioinformatics`, and the two lighter-tier checklists
+   (`doc-schema-fidelity`, `code-quality`) on the focused files, adding their
    findings without editing the first pass's.
 3. Synthesize as usual. Record the mode on the **Sub-agents run** line, for
    example `7 specialists in-line (scoped review; results-and-claims run
@@ -457,8 +471,8 @@ scoped review). The structure:
 **Scope**: <PR / commit range / working tree / pasted diff / analysis directory>
   (scoped review: add `; focus: C7, C8; cleared: C1–C6`)
 **Files reviewed**: N
-**Sub-agents run**: 7 specialists in <n> sub-agents (lighter tier: <names>,
-  or "all on the primary model"; list any skipped and why)
+**Sub-agents run**: 7 specialists in <n> sub-agents (primary paired pass: <names>;
+  lighter tier: <names>, or "all on the primary model"; list any skipped and why)
 
 ## Key decisions in this analysis
 
