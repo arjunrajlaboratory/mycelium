@@ -870,6 +870,14 @@ PY
     fi
     # If file exists but has no sentinels (legacy format), skip — don't load the whole file
   fi
+  # --- Surface active-recall escalation alerts when recall-ledger.json exists ---
+  # Zero Python overhead on fresh repos without a recall-ledger.json file.
+  if [ -f "$REPO_ROOT/.mycelium/recall-ledger.json" ] && [ ! -L "$REPO_ROOT/.mycelium/recall-ledger.json" ] && [ -f "$HERE/../scripts/recall_attribution.py" ]; then
+    _ESC_LINE=$(python3 -I "$HERE/../scripts/recall_attribution.py" report --repo "$REPO_ROOT" --summary-line --local-only 2>/dev/null || true)
+    if [ -n "$_ESC_LINE" ]; then
+      MESSAGES="${MESSAGES}${_ESC_LINE}\n\n"
+    fi
+  fi
 fi
 
 # --- Cap SessionStart channels at conservative character limits ---

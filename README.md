@@ -361,11 +361,12 @@ Every directory has a descriptive manifest — a registry of its contents with s
 
 ## Hooks — Automated Enforcement
 
-Mycelium ships nine hook scripts and registers the supported subset for each host:
+Mycelium ships ten hook scripts and registers the supported subset for each host:
 
 | Hook | Event | Purpose |
 |------|-------|---------|
 | `mycelium-health.sh` | SessionStart | Loads session resume context, refreshes INDEX.md counts, injects knowledge summaries, triggers daily knowledge audit, checks for pending cross-project transfers |
+| `mycelium-active-recall.sh` | UserPromptSubmit; PreToolUse; PostToolUse (errors & recovery); PostToolUseFailure; Stop | Retrieves relevant repo rules/lessons via FTS5/BM25 (`MYCELIUM_ACTIVE_RECALL=1` default), attributes outcomes into `.mycelium/recall-ledger.json`, and supports opt-in parent/global recall |
 | `mycelium-post-action.sh` | PostToolUse (shell) | Detects code execution (Python/R/Jupyter, plus shell-script, Snakemake, Slurm `sbatch`, and Nextflow runs) and injects the full 10-step post-action protocol. Debounced per work cycle. |
 | `mycelium-activity-tracker.sh` | PostToolUse (file edits) | Silently tracks file modifications so edit-only sessions are also enforced |
 | `mycelium-read-tracker.sh` | PostToolUse (Read) | Logs `.living/` file access for consumption telemetry |
@@ -410,6 +411,9 @@ Mycelium includes a three-tier knowledge system that routes agents to the right 
 1. **Agent guidance routing** — `CLAUDE.md` and `AGENTS.md` point to the canonical protocol and project index.
 2. **INDEX.md summaries** (injected at session start) — knowledge clusters per project, refreshed automatically. The default is a fast heuristic regenerated at every SessionStart in <1s; an opt-in LLM mode produces richer cluster narratives when desired. That mode uses a local Claude or Codex CLI; set `MYCELIUM_AGENT_CLI` to choose one explicitly.
 3. **Global domain files** (`~/.mycelium/knowledge/`) — provider-neutral cross-project knowledge organized by domain. Legacy `~/.claude/knowledge/` files are migrated without overwriting newer files.
+4. **Active Recall & Opt-In Grounded Federation** (`active_recall.py`, `memory_index.py`, `federated_recall.py`, `recall_attribution.py`) — local SQLite FTS5/BM25 retrieval surfaces compact Stage-1 pills on user prompts, allowlisted commands/edits, and shell errors, with on-demand expansion via `recall_lessons.py --expand ID ...` (default `--living-dir .living`). Local repo active recall is **on by default** (set `MYCELIUM_ACTIVE_RECALL=0` to disable), while parent federation (`MYCELIUM_FEDERATED_RECALL=1` for ancestor `.living/` lookup) and global recall (`MYCELIUM_GLOBAL_RECALL=1` for `~/.mycelium/knowledge/` lookup) are **off by default**.
+
+**Privacy & Cross-Project Data Boundaries:** Local active recall (`MYCELIUM_ACTIVE_RECALL`, default ON) uses the repository's own `.living/` files as its memory, reads project files to detect changes and, on Codex, the tail of Codex's own session transcript (under `$CODEX_HOME/sessions`) for exit statuses. It writes state only under `.mycelium/`, plus one short-lived temp file in `$TMPDIR` that the shell hook removes. Enabling `MYCELIUM_FEDERATED_RECALL=1` or `MYCELIUM_GLOBAL_RECALL=1` allows ancestor `.living/` directories or `~/.mycelium/knowledge/*.md` to inject matching rules into prompts and records anonymized per-key injection/recovery counts in `~/.mycelium/global-recall-ledger.json`. Proactive global injection is gated by `Status` (`owner-confirmed`, `active`, `auto-verified`) and `Scope`; unreviewed global entries and entries with a free-text `Scope` never fire proactively (only on matching confirmed failures, labelled), and entries containing project-restricted scopes or user home paths are excluded. A lesson earns crash-recovery credit only when the exact failing command passes again, by an explicit exit status, after an observed change (an in-repo file's content changed, or a package/git step reported a change in its output); a plain retry, a no-op git step or a response with no readable exit status earns nothing. Quarantine counts only failures of the same command, either a repeat failure after the lesson was shown or a failure right after a warning shown before exactly that command (a later verified pass cancels them), pauses only unprompted reminders, and can be lifted with `recall_attribution.py release <id>`; released failures still count against promotion.
 
 This replaces the naive approach of loading all `.living/` files at session start, which doesn't scale past the first few sessions.
 

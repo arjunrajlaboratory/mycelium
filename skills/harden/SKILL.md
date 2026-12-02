@@ -49,7 +49,8 @@ learning per run.
   a test can read too: show it with "(check moves to a test)". If it checks a
   value only the running script holds, skip it and say why: it needs a code
   change and a re-run through `$mycelium:analyze`.
-- Show at most five, newest first: date, title, and the candidate in one line.
+- First check `.mycelium/recall-ledger.json` (or run `recall_attribution.py report --repo . --json`): any `ambient-awareness` candidate flagged `needs_structural_hardening` (repeated `post_injection_error` observed after recall) takes top priority ahead of newest-first candidates.
+- Show at most five, newest first (after any `needs_structural_hardening` items): date, title, and the candidate in one line.
   The user picks one. If none qualifies, say so and stop.
 
 ## 2. Place the test
