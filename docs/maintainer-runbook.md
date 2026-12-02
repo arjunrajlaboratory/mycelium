@@ -65,6 +65,10 @@ These recipes are for development checks. The release lifecycle audit
   files from the plugin directory (the Read tool can). A failed
   `cp .../register_value.py analysis/_lib/` in such a run is the harness,
   not a Mycelium defect.
+- Agents often call a venv's tools by absolute path (`/…/venv/bin/dvc
+  repro`). A `Bash(dvc:*)` allow-list entry does not cover that, so add the
+  path forms too, or the refusal looks like an agent failure. Any hook that
+  matches a tool name in command text must accept a path before it.
 - Useful flags: `--output-format stream-json --verbose < /dev/null`.
   Allow-list Bash narrowly; `Bash(bash run.sh)` does not cover
   `bash analysis/x/run.sh`.
@@ -125,6 +129,11 @@ These recipes are for development checks. The release lifecycle audit
   `codex app-server` (`thread/start`, then `turn/start` twice). Filter
   `turn/completed` by the main thread id, because a subagent's completion arrives
   first. Codex subagent hooks carry the parent `session_id`.
+- A natural "add an analysis" prompt often ends its first turn with a
+  question (the analyze skill asks before a repository's first pipeline or
+  offers a planning step). That is the skill working, not a stall: answer in
+  the same thread with `codex exec resume`, or `agy --conversation <cid> -p`
+  on the Antigravity CLI. A fresh task would skip what it was waiting on.
 - Under `-s workspace-write`, tools that write outside the project fail.
   DVC and Snakemake both do (their caches); see `workflow-guide.md` for
   the settings. `codex sandbox -c 'sandbox_mode="workspace-write"' --
