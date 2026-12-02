@@ -120,6 +120,12 @@ APP_STOP_BUDGET_SECONDS = 35
 # Time kept for shared finalization after a Stop-time native edit scan.
 APP_FINALIZE_RESERVE_SECONDS = 20
 APP_RECOVERY_ACTION_SECONDS = 12  # the shared per-hook default
+# Leave headroom inside the 45-second timeout Mycelium's installer sets for the
+# PreInvocation hook (tools/antigravity.py), for
+# large-repo startup snapshots (e.g., workspace repos with >100k untracked files),
+# active recall, and multi-root state writes.
+STARTUP_BUDGET_SECONDS = 35
+STARTUP_TIMEOUT_SECONDS = 30
 # A recovery batch starts only with at least this much real tracker allowance.
 APP_RECOVERY_BATCH_MIN_SECONDS = 5
 APP_RECOVERY_OBSERVE_MIN_SECONDS = 1  # one edit observation (a few hashes, no walk)
@@ -662,6 +668,8 @@ def _dispatch(event, payload, plugin_root, host):
     native_store = profile(host)["store_root"]
     app_stop_deadline = (time.monotonic() + APP_STOP_BUDGET_SECONDS
                          if native_store is not None and event == "Stop" else None)
+    startup_deadline = (time.monotonic() + STARTUP_BUDGET_SECONDS
+                        if event == "PreInvocation" else None)
     cid = identity(payload)
     # Host proof precedes every workspace probe, state read, lock, or write.
     transcript = native_transcript(payload, cid, host)
@@ -780,7 +788,19 @@ def _dispatch(event, payload, plugin_root, host):
                 turn["actions"]["startup"] = "running"
                 save()
                 try:
-                    result = run_hook("mycelium-health.sh", data, root, plugin_root)
+                    startup_timeout = (
+                        min(STARTUP_TIMEOUT_SECONDS, max(1.0, startup_deadline - time.monotonic()))
+                        if startup_deadline is not None
+                        else STARTUP_TIMEOUT_SECONDS
+                    )
+                    result = run_hook(
+                        "mycelium-health.sh",
+                        data,
+                        root,
+                        plugin_root,
+                        timeout=startup_timeout,
+                        kill_group=True,
+                    )
                 except Exception as exc:
                     # As in apply_hooks: startup stays running and is never
                     # redispatched, but the retained state says why.
