@@ -319,9 +319,15 @@ and `.agents`. The observer's call id is `ag-step-<stepIdx>` in the session
 `<conversation>-turn-<user step>`, the same keys the adapter's PostToolUse
 derives, so the data tracker's Post closes the same call. That includes a
 `RUNNING` command settled later, an App command settled from its step record,
-and a successful edit, which gets an edit observation. The App can deliver an
-edit's PostToolUse while its step is still running; Stop-time recovery then
-credits the edit and records its edit observation. That observation
+and a successful edit, which gets an edit observation. The App delivers an
+edit's PostToolUse while its step is still running. The next App PreToolUse
+in the same work cycle therefore first closes earlier edits that the App's
+conversation store records as DONE, verified FileEdits in that root. It does
+this before the new call's interval opens, so a command that runs a
+just-written script is not journaled beside the edit. An edit still running
+there, or one the PreToolUse budget leaves no time for, stays open until
+Stop-time recovery. Recovery then credits the edit and records its edit
+observation. That observation
 vouches for every other path, because an App edit changes only its one
 verified `Path`. Its own path is hashed only for a `write_file` whose file
 still holds exactly its `Content`, since the observation is made at Stop.

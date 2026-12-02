@@ -1155,6 +1155,16 @@ response loss after real Stop effects; assert final hashes, one action, and no
 redispatch. Test the generated hook launcher and child Python against venv-only
 packages. Retain unresolved outcomes when the required evidence is unavailable.
 
+**Recurrence (Antigravity App 2.36.0, 0.11.0 audit):** the App delivers every
+`write_file`/`edit_file` PostToolUse while the edit's store row is still
+RUNNING. Leaving that edit for Stop recovery kept its observer interval open
+across every later call of the turn, so a script written and then run had its
+outputs attributed `shared` with the edit. Settle such a step at the next
+point where its terminal evidence can be read and the ordering is still
+provable (the next call's PreToolUse, before that call's interval opens), not
+at Stop. Keep it open when the evidence does not prove it done. A later
+callback or recovery must not observe it a second time.
+
 ## 50. A hook resolves the repository from its own process directory
 
 **Failure:** Claude Code runs a linked-worktree session's hooks in the main
