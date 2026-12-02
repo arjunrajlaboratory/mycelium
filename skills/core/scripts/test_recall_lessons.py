@@ -387,3 +387,23 @@ class TestFollow:
         assert result.returncode == 0
         assert "Revert to edgeR" in result.stdout
         assert "Switch differential-expression model" in result.stdout
+
+    def test_cli_expand_defaults_living_dir_and_accepts_multiple_ids(self, tmp_path: Path) -> None:
+        ld = tmp_path / ".living"
+        ld.mkdir()
+        _seed(ld)
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(_SCRIPT_DIR / "recall_lessons.py"),
+                "--expand",
+                "L-1",
+                "D-1",
+            ],
+            cwd=str(tmp_path),
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode == 0, res.stderr
+        assert "Body of L-1." in res.stdout
+        assert "Rationale of D-1." in res.stdout
