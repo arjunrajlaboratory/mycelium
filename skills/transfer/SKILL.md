@@ -130,6 +130,33 @@ Report constraints:
 date -u +"%Y-%m-%dT%H:%M:%SZ" > {meta-project}/.living/outputs/knowledge-transfers/.last-run
 ```
 
+## Grounded Global Promotion & Hygiene
+
+Alongside subproject cross-pollination, copy objectively verified, portable learnings into `~/.mycelium/knowledge/{domain}.md` and triage/audit global health. Promotion is deliberately conservative:
+
+- `promote --apply` writes `Status: unreviewed`. An unreviewed global entry is never pushed unprompted; it appears only on a confirmed failure whose message matches it, labelled as not verified.
+- A local candidate needs at least two exact re-run credits in its own project (the same failing command passed again after a real change) and no repeat failures. Cross-project candidates are similar learnings in two or more sibling projects; the umbrella's own `.living/`, transferred or promoted copies, learnings that name a sibling project as their origin, and near-verbatim copies of the same rule do not count as independent.
+- Only `triage-global --apply` upgrades an entry to `Status: auto-verified`, and only when the global ledger shows exact re-run credits from at least two distinct projects (checkouts sharing a path, git directory or first-parent root commit count as one; projects that merged the same third-party history, and a shallow clone, count separately) with no repeat failures. Expect this to be rare: credit needs a plain single command (or a test run piped into `tail`/`head`) that fails, is fixed, and passes again.
+- Both write commands refuse unless `MYCELIUM_GLOBAL_RECALL=1` is set or `--confirm` is passed.
+- `auto-verified` stamped by an older similarity rule counts only as an unreviewed hint; `triage-global --apply` relabels it. If the global ledger cannot be read, triage and audit report entries as unmeasured and change nothing. User-set statuses (rejected, contradicted, invalidated, on hold, superseded) are never re-promoted.
+- `release` lifts a pause only; released failures still block verified-helpful, promotion and `auto-verified`.
+
+```bash
+# Preview objective local & cross-project promotion candidates (read-only):
+python3 "$PLUGIN_ROOT/skills/core/scripts/federated_recall.py" promote --repo . --json
+
+# Apply deduplicated promotions into ~/.mycelium/knowledge/ as Status: unreviewed
+# (refuses unless MYCELIUM_GLOBAL_RECALL=1 or --confirm):
+python3 "$PLUGIN_ROOT/skills/core/scripts/federated_recall.py" promote --repo . --apply --json
+
+# Classify ~/.mycelium/knowledge/ by status, scope, portability and evidence (read-only by default);
+# --apply upgrades only entries with exact re-run credits from 2+ projects (same guard as above):
+python3 "$PLUGIN_ROOT/skills/core/scripts/federated_recall.py" triage-global --json
+
+# Audit global entries against global-recall-ledger.json:
+python3 "$PLUGIN_ROOT/skills/core/scripts/federated_recall.py" audit-global --json
+```
+
 ## Constraints
 
 - Total runtime target: <2 minutes
