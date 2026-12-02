@@ -760,6 +760,7 @@ def find_mycelium_hooks_dir() -> Path | None:
 
 MYCELIUM_HOOK_BASENAMES = {
     "mycelium-health.sh",
+    "mycelium-active-recall.sh",
     "mycelium-post-action.sh",
     "mycelium-stop-check.sh",
     "mycelium-activity-tracker.sh",
@@ -779,6 +780,7 @@ ALL_MYCELIUM_HOOK_BASENAMES = (
 
 CLAUDE_HOOK_SPECS = (
     ("SessionStart", "", "mycelium-health.sh"),
+    ("UserPromptSubmit", "", "mycelium-active-recall.sh"),
     ("PostToolUse", "Bash", "mycelium-post-action.sh"),
     ("PostToolUse", "Edit|Write", "mycelium-activity-tracker.sh"),
     ("PostToolUse", "Read", "mycelium-read-tracker.sh"),
@@ -789,7 +791,11 @@ CLAUDE_HOOK_SPECS = (
     ("PreToolUse", f"Bash|{CLAUDE_EDIT_TOOLS_MATCHER}", "mycelium-io-observer.sh"),
     ("PostToolUse", CLAUDE_EDIT_TOOLS_MATCHER, "mycelium-io-observer.sh"),
     ("PostToolUseFailure", CLAUDE_EDIT_TOOLS_MATCHER, "mycelium-io-observer.sh"),
+    ("PreToolUse", f"Bash|{CLAUDE_EDIT_TOOLS_MATCHER}", "mycelium-active-recall.sh"),
+    ("PostToolUse", "Bash", "mycelium-active-recall.sh"),
+    ("PostToolUseFailure", "Bash", "mycelium-active-recall.sh"),
     ("Stop", "", "mycelium-stop-check.sh"),
+    ("Stop", "", "mycelium-active-recall.sh"),
 )
 
 
@@ -1199,9 +1205,29 @@ def install_claude_hooks(target_dir: Path):
         catch_all["hooks"].append(_hook_entry(stop_hook))
         print("  Registered: Stop → mycelium-stop-check.sh")
 
+    # --- Active Recall: mycelium-active-recall.sh ---
+    # Seeded on UserPromptSubmit; `_normalize_claude_hook_locations` distributes
+    # all 5 canonical specs (UserPromptSubmit, PreToolUse, PostToolUse,
+    # PostToolUseFailure, Stop). Fails open; on by default for local repo
+    # memory (set MYCELIUM_ACTIVE_RECALL=0 to disable).
+    active_recall_hook = str(hooks_dir / "mycelium-active-recall.sh")
+    if (hooks_dir / "mycelium-active-recall.sh").exists() and not any(
+        _has_hook(groups, "mycelium-active-recall.sh") for groups in hooks.values()
+    ):
+        ups = hooks.setdefault("UserPromptSubmit", [])
+        catch_all = next((e for e in ups if e.get("matcher", "") == ""), None)
+        if catch_all is None:
+            catch_all = {"matcher": "", "hooks": []}
+            ups.append(catch_all)
+        catch_all["hooks"].append(_hook_entry(active_recall_hook))
+        print("  Registered: Active Recall → mycelium-active-recall.sh")
+
     # Older installs may have a valid script under the wrong matcher or event.
     # Normalize after filling gaps so migration both detects and repairs them.
     _normalize_claude_hook_locations(hooks)
+    for group in hooks.get("Stop", []):
+        if isinstance(group, dict) and isinstance(group.get("hooks"), list):
+            _put_hook_first(group["hooks"], "mycelium-stop-check.sh")
 
     rendered = json.dumps(settings, indent=2) + "\n"
     if rendered != original_content:
