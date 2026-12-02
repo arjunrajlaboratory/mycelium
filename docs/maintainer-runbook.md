@@ -153,9 +153,88 @@ These recipes are for development checks. The release lifecycle audit
   as a model sending `run_command` with an unexpected `IsDaemon` key or a
   missing sandbox sub-message. Run at least two App conversations: models vary
   their tool arguments.
-- **The `agy` CLI cannot stand in for the App.** `agy -p` runs commands,
-  including `rm`, without approval prompts, and the CLI (data root
-  `~/.gemini/antigravity-cli`) is not a supported host profile.
+- **The `agy` CLI is its own host, not an App stand-in.** It has its own
+  profile (`--profile cli`, host `antigravity-cli`, data root
+  `~/.gemini/antigravity-cli`). A CLI audit certifies the CLI only; it never
+  replaces an App audit. `agy -p` never prompts, so it cannot test approvals.
+
+### Antigravity CLI (`agy`)
+
+- **Agents can run it headless.** Install with `tools/antigravity.py install
+  --profile cli --destination <ws>/.agents/plugins/mycelium` into a disposable
+  workspace, run `doctor --profile cli --destination
+  <ws>/.agents/plugins/mycelium --workspace <ws>`, then launch from `<ws>`:
+  `agy --sandbox --output-format stream-json --print-timeout 600s -p "$(cat
+  "$EVIDENCE/prompt.txt")" > "$EVIDENCE/run.ndjson" 2> "$EVIDENCE/run.err"`,
+  with `$EVIDENCE` outside `<ws>` so the capture's own writes are not counted
+  as session changes. `-p` must come last: `agy -p --output-format ...` takes
+  the flag as the prompt.
+  The copy-paste commands, from the disposable repository through the
+  evidence checks and expected results, are the "Exact recipe" in
+  `skills/lifecycle-audit/references/antigravity-cli.md`; keep them current
+  when the audit changes.
+- **Copy-paste recipes must fail safe in macOS zsh.** Interactive zsh treats
+  a trailing `# comment` as arguments (`interactivecomments` is off by
+  default), so `VAR=value  # note` leaves `VAR` unset. Keep comments out of
+  doc blocks a user pastes, or say to run them in `bash`. Wrap any block that
+  writes files in `( set -eu; ... )` with explicit checks (`test ! -e "$W"`),
+  and never follow that subshell with `&&` or `||`: bash ignores `set -e`
+  inside a command whose status is tested. Test the failure paths, not only
+  the clean run (`zsh -f -i < block.sh` reproduces a paste).
+- **Keep the sandbox on.** Commands are credited only from a sandboxed step
+  record. The CLI's settings may already enable it, so that runs without the
+  flag leave sandboxed records too, but pass `--sandbox` anyway so the recipe
+  does not depend on those settings. Never pass
+  `--dangerously-skip-permissions`.
+- **Print mode refuses silently.** A tool call needing approval is
+  soft-denied, and the run still exits 0. Read the `stream-json` events
+  (`step_update` carries each step's tool, arguments and state) before
+  blaming dispatch.
+- **Hook failures are in the run's log**, not the stream:
+  `~/.gemini/antigravity-cli/cli.log` for the latest run, kept as
+  `~/.gemini/antigravity-cli/log/cli-<timestamp>.log`. Look for
+  `hooks_manager.go] loaded N named hooks`, `command_hook_executor` and
+  `hook ... failed` lines.
+- **Same-named plugins shadow.** `agy` loads global plugins from
+  `~/.gemini/config/plugins` (the IDE profile's default destination) as well
+  as the workspace's. A workspace package named `mycelium` replaces a global
+  `mycelium` (1.5.16 then loads one hooks file, not two). Without one, a global
+  Mycelium package for another profile (normally the IDE's) refuses every CLI event (`outside the exact Antigravity
+  ... native root`) and logs it: expected noise, not a CLI-package failure.
+  `agy plugin list` shows only global plugins.
+- **The stream's `init` tool list is not the model's tool names.** On 1.5.16
+  it lists `view_file`, `write_to_file` and others, while the hooks and
+  `step_update` events carry `read_file`, `write_file` and `edit_file`. Match
+  on the hook names.
+- **Read the CLI's own step record** with
+  `antigravity_app_store.command(cid, step, cmdline, root=(".gemini",
+  "antigravity-cli", "conversations"))` (or `.edit(...)`). The `init` event
+  of the stream names the conversation ID.
+- **`write_file` has an `Append` argument.** The final-commit `agy` audit
+  found it; the App's own store held the same shape all along, unnoticed
+  because no App audit had appended. The record is a FileEdit of kind
+  OVERWRITE whose path field is `Path`, and `Content` is only the appended
+  text, so the reader accepts exactly `{Path, Content, Append: true}` without
+  a content digest and refuses every other `Append` combination. Before
+  calling a shape host-specific, run the census over the other host's real
+  store (`edit_shape_report()` for the App, `root=` the CLI's for `agy`). A new host
+  argument shows up first as `doctor`'s "unrecognised keys" census reason:
+  capture the real row, then extend the reader for that exact shape.
+- **Probing a new `agy` version:** a throwaway workspace plugin at
+  `<ws>/.agents/plugins/<name>/` (a `plugin.json` plus a `hooks.json` keyed by
+  the plugin name, run with the plugin directory as cwd) that appends each
+  payload to a file shows which events fire and their fields. Then decode the
+  steps with the reader above.
+- **Diagnostics run this checkout's code, never the inspected package's.**
+  An App or CLI package and its ownership manifest both live in the user's
+  repository, so a matching hash proves consistency, not trust. `doctor`
+  reads native records with the checkout's `antigravity_app_store.py`, as its
+  lifecycle-state check already did. That edit-record census copies recent
+  native stores, so only an explicit `doctor` runs it; `install` and
+  `uninstall` ownership checks skip it. Because the census uses the
+  checkout's reader, it runs only when the installed reader is byte-identical
+  to it; otherwise it reports `inconclusive` rather than describing shapes
+  the installed hooks may still refuse.
 
 ## 3. Reviews
 

@@ -32,7 +32,21 @@ You do NOT own:
 - scRNA-seq-specific pipeline issues (double dipping, ambient RNA,
   doublets) — `bioinformatics` (but generic group leakage with
   patient/donor IDs is yours to flag and let synthesis dedupe)
+- Silent exception/warning suppression, unwired QC/confounders, vacuous
+  guards, hardcoded loader stubs, hallucinated APIs, smuggled defaults,
+  reward hacking, and caveat drift — `llm-failure-modes`
 - Documentation drift — `doc-schema-fidelity`
+
+**Paired vs. standalone primary-tier execution.** Only when dispatched as a
+paired primary-tier pass alongside `llm-failure-modes` (receiving both
+checklist paths), cover both checklists explicitly so neither checklist crowds
+out the other, and emit each finding **once per root cause** under the
+category that owns its root mechanism (`Data pipeline & leakage` vs. `LLM
+coding antipatterns`; do not emit duplicate findings for the same root cause
+under both categories, while still flagging independent defects on the same
+line). When dispatched standalone (for example under `--all-frontier` or a
+software-only scope, receiving only this checklist path), cover only this
+checklist and do not run `llm-failure-modes`.
 
 ## Checklist — what to flag
 
@@ -117,18 +131,25 @@ You do NOT own:
 ### Missing values
 
 - `dropna()` before splitting train/test (changes the n)
+- `dropna()` (including targeted `dropna(subset=[...])`) that changes `n`
+  without an accounting note logging how many observations were excluded
 - Imputer fit on the full dataset
 - "0" used as a missing-value sentinel that flows into computations
 - Missing-not-at-random treated as missing-at-random
 - `fillna('unknown')` that becomes a category with strange behavior in
-  downstream stratification
+  downstream stratification *(when running paired with `llm-failure-modes`,
+  file silent constant/string missing-value substitutions such as `fillna(0)`
+  or `fillna('unknown')` under `LLM coding antipatterns` so the same
+  substitution has one clear owner)*
 - Whole-row dropping when column-wise or per-analysis dropping was the
   right answer
 
 ### Duplicates, dedup, units
 
-- `drop_duplicates()` without specifying the key, on data where rows
-  are intentional repeats (biological replicates, paired observations)
+- `drop_duplicates()` without specifying the intended key — either dropping
+  legitimate repeats (biological replicates, paired observations) or retaining
+  duplicate records on the intended key when non-key metadata columns differ
+  (silently double-counting samples)
 - Dedup on patient ID dropping legitimate repeat measurements
 - Units silently mixed (mg vs g, raw counts vs CPM vs TPM vs log-TPM,
   cm vs m, USD vs EUR)

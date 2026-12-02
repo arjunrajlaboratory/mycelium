@@ -322,7 +322,7 @@ def test_review_specialists_share_a_context_pack_and_effort_budget() -> None:
     assert "context pack" in skill and "context pack" in readme
     assert "## Working within an effort budget" in readme
     assert "Batch reads" in readme
-    # The three mechanical checklists share one lighter-tier sub-agent.
+    # The two mechanical checklists share one lighter-tier sub-agent.
     assert "lighter pass" in skill
     # A spend cap is not a reason to give up results-and-claims' independence
     # in a full review; a scoped review runs in-line with that pass first.
@@ -474,3 +474,82 @@ def test_review_context_pack_specifies_runtime_and_table_headers() -> None:
     assert "Checks not run / unavailable evidence" in claims
     assert "version-sensitive recomputation" in claims
     assert "column headers" in claims
+
+
+def test_llm_failure_modes_runs_on_primary_tier_with_data_pipeline_leakage() -> None:
+    skill_raw = (PLUGIN_ROOT / "skills" / "review" / "SKILL.md").read_text()
+    skill = " ".join(skill_raw.split())
+    readme = _flat(REVIEW_REFS / "README.md")
+    llm = _flat(REVIEW_REFS / "llm-failure-modes.md")
+    pipeline = _flat(REVIEW_REFS / "data-pipeline-leakage.md")
+    synthesis = _flat(REVIEW_REFS / "synthesis.md")
+
+    # SKILL.md pairs data-pipeline-leakage + llm-failure-modes on the primary
+    # tier and keeps only doc-schema-fidelity + code-quality on the lighter
+    # tier (still 7 specialists in 5 sub-agents by default).
+    tiers_section = " ".join(
+        skill_raw.split("#### Model tiers", 1)[1].split("#### Scoped review", 1)[0].split()
+    )
+    primary_para, rest = tiers_section.split("The more mechanical specialists", 1)
+    lighter_para = rest.split("Record what actually ran", 1)[0]
+    assert "`llm-failure-modes` (paired with `data-pipeline-leakage` by default)" in primary_para
+    assert "`llm-failure-modes`" not in lighter_para
+    assert ", `doc-schema-fidelity` and `code-quality`, run on the **lighter** tier" in lighter_para
+    assert "| **llm-failure-modes** | `skills/core/references/review/llm-failure-modes.md` | primary |" in skill
+    assert "| **doc-schema-fidelity** | `skills/core/references/review/doc-schema-fidelity.md` | lighter |" in skill
+    assert "| **code-quality** | `skills/core/references/review/code-quality.md` | lighter |" in skill
+    assert (
+        "the combined lighter-tier pass (`doc-schema-fidelity`, `code-quality`)"
+        in readme
+    )
+    assert (
+        "the combined primary-tier pass (`data-pipeline-leakage`, `llm-failure-modes`)"
+        in readme
+    )
+
+    # Scoped in-line reviews still run llm-failure-modes explicitly alongside
+    # the other primary checklists and only two lighter-tier checklists.
+    scoped = " ".join(
+        skill_raw.split("#### Scoped review", 1)[1].split("With `--focus`", 1)[0].split()
+    )
+    assert "`llm-failure-modes`" in scoped
+    assert "the two lighter-tier checklists (`doc-schema-fidelity`, `code-quality`)" in scoped
+
+    # Default paired dispatch + explicit split condition (--all-frontier or
+    # software-only scopes only), paired vs. standalone dispatch mode, and
+    # thread-limit fallback running every checklist in a failed dispatch.
+    step2 = " ".join(skill_raw.split("### Step 2", 1)[1].split("#### Model tiers", 1)[0].split())
+    assert "The seven specialist checklists run in five sub-agents" in step2
+    assert (
+        "Split the two combined passes into separate sub-agents "
+        "(`data-pipeline-leakage` apart from `llm-failure-modes`, and "
+        "`doc-schema-fidelity` apart from `code-quality`) only with "
+        "`--all-frontier` (all on the primary model) or when the change is "
+        "mostly software (no results document in scope)"
+    ) in step2
+    assert "run every checklist assigned to that dispatch in-line" in step2
+    assert "whether the pass is paired or standalone" in step2
+    assert "three paths for the lighter pass" not in skill
+    assert "the three lighter-tier checklists" not in skill
+    assert "the three lighter-tier ones" not in readme
+
+    # Paired-pass non-crowding, standalone-mode boundary, root-cause (not
+    # same-line) deduplication, dropna/dedup retention, and silent-filler owner.
+    assert "Data pipeline & leakage" in llm and "LLM coding antipatterns" in llm
+    assert "Data pipeline & leakage" in pipeline and "LLM coding antipatterns" in pipeline
+    assert "crowd out" in llm and "crowds out" in pipeline
+    assert "dispatched standalone" in llm and "dispatched standalone" in pipeline
+    assert "never flag the same line under both" not in llm
+    assert "same root cause" in llm and "same root cause" in pipeline
+    assert "dropna(subset=" in pipeline and "without an accounting note" in pipeline
+    assert "retaining duplicate records on the intended key" in pipeline
+    assert "fillna('unknown')" in llm
+    assert "file silent constant/string missing-value substitutions" in pipeline
+
+    # High-value LLM failure modes added from real-world audits: unwired QC /
+    # confounders, vacuous assertions/guards/positive controls, hardcoded stubs.
+    assert "Unwired QC, confounders, and helper outputs" in llm
+    assert "Vacuous assertions, guards, and positive controls" in llm
+    assert "Hardcoded or stubbed" in llm
+    assert "unwired" in synthesis.lower()
+    assert "vacuous assertion, guard, or positive-control" in synthesis.lower()

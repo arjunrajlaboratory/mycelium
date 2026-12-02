@@ -1,4 +1,4 @@
-# Initialize Mycelium in Antigravity IDE or App
+# Initialize Mycelium in Antigravity IDE, App or CLI
 
 Use this sequence when the user has requested initialization in a Git project
 that does not yet contain `.living/`. If the project already has files, follow
@@ -41,7 +41,7 @@ set -e
 The initializer creates the standard directories and manifests, living layer,
 portable guidance, core convention packs, skillpacks directory and existing-host
 compatibility hooks. Do not manually recreate those outputs or reinstall the
-same packs. The native Antigravity IDE or App plugin already supplies its hooks;
+same packs. The native Antigravity IDE, App or CLI plugin already supplies its hooks;
 initialization does not need another entry in the user's `.agents/hooks.json`.
 Preserve unrelated `.agents/hooks.json` entries, `.vscode/settings.json`, and
 user-authored guidance. Inspect a relevant error if a command fails; routine

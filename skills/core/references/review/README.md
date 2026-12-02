@@ -1,7 +1,9 @@
 # Review checklists
 
 These files are loaded by the sub-agents dispatched from `/mycelium:review`
-(seven specialist checklists; the three lighter-tier ones share one sub-agent).
+(seven specialist checklists in five sub-agents: `data-pipeline-leakage` and
+`llm-failure-modes` share one primary-tier pass, and `doc-schema-fidelity` and
+`code-quality` share one lighter-tier pass).
 The main skill (`skills/review/SKILL.md`) does NOT read them directly — it passes
 the path to the appropriate sub-agent.
 
@@ -10,11 +12,11 @@ the path to the appropriate sub-agent.
 | File | Purpose | Loaded by |
 |------|---------|-----------|
 | `stats-causal.md` | Statistical and causal-inference errors | stats-causal sub-agent |
-| `data-pipeline-leakage.md` | Data wrangling, leakage, ML evaluation | data-pipeline-leakage sub-agent |
+| `data-pipeline-leakage.md` | Data wrangling, leakage, ML evaluation | combined primary-tier pass (`data-pipeline-leakage` + `llm-failure-modes`, or standalone with `--all-frontier` / software-only) |
+| `llm-failure-modes.md` | LLM-specific code antipatterns | combined primary-tier pass (`data-pipeline-leakage` + `llm-failure-modes`, or standalone with `--all-frontier` / software-only) |
 | `bioinformatics.md` | Genomics, scRNA-seq, gene names | bioinformatics sub-agent |
-| `llm-failure-modes.md` | LLM-specific code antipatterns | llm-failure-modes sub-agent |
-| `doc-schema-fidelity.md` | Doc/spec/schema vs reality | doc-schema-fidelity sub-agent |
-| `code-quality.md` | API design, secrets, BC, organization | code-quality sub-agent |
+| `doc-schema-fidelity.md` | Doc/spec/schema vs reality | combined lighter-tier pass (`doc-schema-fidelity` + `code-quality`, or standalone with `--all-frontier` / software-only) |
+| `code-quality.md` | API design, secrets, BC, organization | combined lighter-tier pass (`doc-schema-fidelity` + `code-quality`, or standalone with `--all-frontier` / software-only) |
 | `results-and-claims.md` | Top-down check of each stated conclusion against the output tables, by read-only recomputation | results-and-claims sub-agent |
 | `synthesis.md` | How to synthesize, dedupe, calibrate severity | main skill |
 | `grill-mode.md` | Conversational grilling protocol | main skill |
@@ -143,10 +145,14 @@ calls on checks that could change a finding, not on finding your way around.
   and search many files with one `grep -n` instead of one call per file.
   Read the parts of a long file you need with a line range.
 - Rough call budgets for orientation and reading:
-  - the combined lighter-tier pass (`llm-failure-modes`,
-    `doc-schema-fidelity`, `code-quality`): about 15 calls;
-  - each primary-tier code specialist (`stats-causal`,
-    `data-pipeline-leakage`, `bioinformatics`): about 15 calls;
+  - the combined lighter-tier pass (`doc-schema-fidelity`, `code-quality`):
+    about 15 calls;
+  - each standalone primary-tier code specialist (`stats-causal`,
+    `bioinformatics`): about 15 calls;
+  - the combined primary-tier pass (`data-pipeline-leakage`,
+    `llm-failure-modes`): about 20 calls — check both checklists explicitly and
+    emit each finding under its owning checklist's category so neither
+    checklist crowds out the other;
   - `results-and-claims`: about 25 calls, most of them on cross-checks and
     recomputation rather than reading.
 - The budget limits wandering, not checking. Finding the issues matters more
