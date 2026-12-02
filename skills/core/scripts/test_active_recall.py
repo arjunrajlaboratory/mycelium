@@ -706,6 +706,236 @@ def test_command_redirection_and_task_notification_are_skipped(tmp_path: Path) -
     assert parsed["skip_reason"] == "internal_notification"
 
 
+def test_antigravity_preinvocation_active_recall_and_stop_attribution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import antigravity_hooks as ag
+
+    home = tmp_path / "home"
+    cid = "11111111-1111-4111-8111-111111111111"
+    t_dir = home / ".gemini" / "antigravity-ide" / "brain" / cid / ".system_generated" / "logs"
+    t_dir.mkdir(parents=True)
+    transcript = t_dir / "transcript.jsonl"
+    transcript.write_text(
+        json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "Fix quantile_norm_zero_safe zero guard in analysis/spatial/score_neighborhood.py",
+        }) + "\n",
+        encoding="utf-8",
+    )
+
+    repo = _make_sample_repo(tmp_path)
+    (repo / ".living" / "conventions.md").write_text("# Conventions\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.email=t@e.invalid", "-c", "user.name=t", "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.email=t@e.invalid", "-c", "user.name=t", "commit", "-q", "-m", "baseline"], check=True)
+
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("MYCELIUM_ACTIVE_RECALL", "0")
+    monkeypatch.setenv("MYCELIUM_FEDERATED_RECALL", "0")
+    monkeypatch.setenv("MYCELIUM_GLOBAL_RECALL", "0")
+    payload = {
+        "conversationId": cid,
+        "initialNumSteps": 1,
+        "artifactDirectoryPath": str(t_dir.parents[1]),
+        "transcriptPath": str(transcript),
+        "workspacePaths": [str(repo)],
+    }
+
+    res_off = ag.dispatch("PreInvocation", payload, plugin_root=PLUGIN_ROOT)
+    msg_off = res_off["injectSteps"][0]["ephemeralMessage"]
+    assert "MYCELIUM RECALL PILLS" not in msg_off
+
+    cid_on = "22222222-2222-4222-8222-222222222222"
+    t_dir_on = home / ".gemini" / "antigravity-ide" / "brain" / cid_on / ".system_generated" / "logs"
+    t_dir_on.mkdir(parents=True)
+    transcript_on = t_dir_on / "transcript.jsonl"
+    transcript_on.write_text(transcript.read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.delenv("MYCELIUM_ACTIVE_RECALL", raising=False)
+    payload_on = {
+        "conversationId": cid_on,
+        "initialNumSteps": 1,
+        "artifactDirectoryPath": str(t_dir_on.parents[1]),
+        "transcriptPath": str(transcript_on),
+        "workspacePaths": [str(repo)],
+    }
+
+    res_pre = ag.dispatch("PreInvocation", payload_on, plugin_root=PLUGIN_ROOT)
+    msg = res_pre["injectSteps"][0]["ephemeralMessage"]
+    assert "L-1" in msg
+    assert "MYCELIUM RECALL PILLS" in msg
+
+    ev_log = repo / ".mycelium" / "sessions" / cid_on / "active-recall-events.jsonl"
+    assert ev_log.is_file()
+    assert len(ev_log.read_text(encoding="utf-8").splitlines()) == 1
+
+    res_pre2 = ag.dispatch("PreInvocation", {**payload_on, "initialNumSteps": 2}, plugin_root=PLUGIN_ROOT)
+    assert res_pre2["injectSteps"][0]["ephemeralMessage"] == msg
+    assert len(ev_log.read_text(encoding="utf-8").splitlines()) == 1
+
+    res_stop = ag.dispatch(
+        "Stop",
+        {**payload_on, "fullyIdle": True, "terminationReason": "NO_TOOL_CALL"},
+        plugin_root=PLUGIN_ROOT,
+    )
+    assert res_stop == {}
+    ledger_path = repo / ".mycelium" / "recall-ledger.json"
+    assert ledger_path.is_file()
+    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    entries = ledger.get("entries", {})
+    assert any(k.startswith("local:") and v.get("entry_id") == "L-1" and v.get("times_injected", 0) >= 1 for k, v in entries.items())
+
+
+def test_antigravity_cli_store_backed_active_recall_and_stop_attribution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #192 antigravity-cli host dispatches opt-in PreInvocation prompt/tool_error recall and Stop ledger attribution."""
+    import uuid
+    import antigravity_hooks as ah
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("MYCELIUM_FEDERATED_RECALL", "0")
+    monkeypatch.setenv("MYCELIUM_GLOBAL_RECALL", "0")
+
+    repo = _make_sample_repo(tmp_path)
+    (repo / "scripts").mkdir(parents=True, exist_ok=True)
+    (repo / "scripts" / "run_step.py").write_text("# step\n", encoding="utf-8")
+    (repo / "scripts" / "export_shards.py").write_text("# export\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / ".living" / "learnings.md").write_text(
+        "# Learnings\n\n"
+        "### [2026-11-20] StreamableHTTPSessionError on duplicate MCP mount\n"
+        "- **Category:** debugging\n"
+        "- **Tags:** mcp, streamable-http, mount-namespace\n"
+        "- **Applies To:** `scripts/run_step.py`\n"
+        "- **Fix:** Reuse the existing session manager cleanly.\n"
+        "- **Status:** active\n",
+        encoding="utf-8",
+    )
+
+    cid_off = str(uuid.uuid4())
+    t_off_dir = fake_home / ".gemini" / "antigravity-cli" / "brain" / cid_off / ".system_generated" / "logs"
+    t_off_dir.mkdir(parents=True)
+    t_off = t_off_dir / "transcript_full.jsonl"
+    user_content = (
+        "<USER_REQUEST>\n"
+        "Fix the Float64 Parquet precision bug in score_neighborhood.py before export.\n"
+        "</USER_REQUEST>\n"
+        "<ADDITIONAL_METADATA>\n"
+        "The user's OS version is mac.\n"
+        "</ADDITIONAL_METADATA>"
+    )
+    t_off.write_text(
+        json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "content": user_content}) + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MYCELIUM_ACTIVE_RECALL", "0")
+    pre_off = ah.dispatch(
+        "PreInvocation",
+        {
+            "conversationId": cid_off,
+            "workspacePaths": [str(repo)],
+            "artifactDirectoryPath": str(t_off_dir.parents[1]),
+            "transcriptPath": str(t_off),
+            "initialNumSteps": 1,
+        },
+        plugin_root=PLUGIN_ROOT,
+        host=ah.CLI_HOST,
+    )
+    msg_off = "\n".join(step.get("ephemeralMessage", "") for step in pre_off.get("injectSteps", []))
+    assert "Antigravity CLI" in msg_off
+    assert "MYCELIUM RECALL PILLS" not in msg_off
+
+    monkeypatch.delenv("MYCELIUM_ACTIVE_RECALL", raising=False)
+    cid = str(uuid.uuid4())
+    logs_dir = fake_home / ".gemini" / "antigravity-cli" / "brain" / cid / ".system_generated" / "logs"
+    logs_dir.mkdir(parents=True)
+    transcript = logs_dir / "transcript_full.jsonl"
+    records = [
+        {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "content": user_content},
+    ]
+    transcript.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+    pre0 = ah.dispatch(
+        "PreInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(repo)],
+            "artifactDirectoryPath": str(logs_dir.parents[1]),
+            "transcriptPath": str(transcript),
+            "initialNumSteps": 1,
+        },
+        plugin_root=PLUGIN_ROOT,
+        host=ah.CLI_HOST,
+    )
+    msg0 = "\n".join(step.get("ephemeralMessage", "") for step in pre0.get("injectSteps", []))
+    assert "Antigravity CLI" in msg0
+    assert "D-1" in msg0 or "Float64" in msg0
+
+    records.extend([
+        {
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+        },
+        {
+            "step_index": 2,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": (
+                "Created At: 2026-11-29T14:00:00-05:00\n"
+                "Completed At: 2026-11-29T14:00:00-05:00\n"
+                "Command exited with code 1.\n\n"
+                "Command output:\n"
+                "StreamableHTTPSessionError: duplicate mount namespace collision\n"
+            ),
+        },
+    ])
+    transcript.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+    pre3 = ah.dispatch(
+        "PreInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(repo)],
+            "artifactDirectoryPath": str(logs_dir.parents[1]),
+            "transcriptPath": str(transcript),
+            "initialNumSteps": 3,
+        },
+        plugin_root=PLUGIN_ROOT,
+        host=ah.CLI_HOST,
+    )
+    msg3 = "\n".join(step.get("ephemeralMessage", "") for step in pre3.get("injectSteps", []))
+    assert "L-1" in msg3
+
+    stop_res = ah.dispatch(
+        "Stop",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(repo)],
+            "artifactDirectoryPath": str(logs_dir.parents[1]),
+            "transcriptPath": str(transcript),
+            "fullyIdle": True,
+            "terminationReason": "NO_TOOL_CALL",
+        },
+        plugin_root=PLUGIN_ROOT,
+        host=ah.CLI_HOST,
+    )
+    assert stop_res == {}
+    ledger_path = repo / ".mycelium" / "recall-ledger.json"
+    assert ledger_path.is_file()
+    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    entries = ledger.get("entries", {})
+    assert any(k.startswith("local:") and v.get("entry_id") == "L-1" and v.get("times_injected", 0) >= 1 for k, v in entries.items())
+
+
 def test_readonly_shell_output_ignored_while_compound_python_error_recalls_and_preserves_recovery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1166,6 +1396,22 @@ def test_global_alone_confirmed_failure_per_cmd_recovery_multiline_and_reactive_
     })
     assert c_hit["status"] == "hit"
     assert "L-2" in c_hit["injected_ids"]
+
+
+def test_codex_dispatcher_optout_and_home_no_log_boundary(tmp_path: Path) -> None:
+    fake_home = tmp_path / "home"
+    (fake_home / ".mycelium").mkdir(parents=True)
+    # No .living in repo -> running mycelium-active-recall with MYCELIUM_ACTIVE_RECALL=0 exits 0 cleanly
+    codex_disp = PLUGIN_ROOT / "hooks" / "mycelium-codex-dispatch.sh"
+    res = subprocess.run(
+        ["bash", str(codex_disp), "mycelium-active-recall.sh"],
+        input=json.dumps({"cwd": str(tmp_path), "hook_event_name": "UserPromptSubmit", "prompt": "hello world"}),
+        env={**os.environ, "HOME": str(fake_home), "MYCELIUM_ACTIVE_RECALL": "0"},
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0
+    assert not (fake_home / ".mycelium" / "last-recall-error.log").exists()
 
 
 def test_compaction_reset_clears_dedupe_and_budget_while_preserving_history(tmp_path: Path) -> None:

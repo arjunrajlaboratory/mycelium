@@ -60,7 +60,7 @@ After approving the hooks (below), start a new task. Codex can invoke the
 bundled skills implicitly, through the plugin picker, or explicitly by skill
 name.
 
-Before the first Mycelium task, approve all eight Mycelium plugin hooks with
+Before the first Mycelium task, approve all twelve Mycelium plugin hooks with
 the four steps under "Approve after the first start" below, so the approved
 `SessionStart` hook is present from process startup. The hooks are bundled
 with the plugin and resolve through Codex's dynamic `PLUGIN_ROOT`; they do not
@@ -99,12 +99,12 @@ That changed the installed contents and voided any approval given before it.
 So, after `codex plugin add`:
 
 1. Fully quit the desktop app if it is running, then open it.
-2. Trust the eight Mycelium hooks, and only those (see "Where to approve").
+2. Trust the twelve Mycelium hooks, and only those (see "Where to approve").
 3. Fully quit and reopen the app, and restart any open Codex CLI sessions.
 4. Confirm that the Mycelium hooks are still trusted: in Settings → Hooks, the
    Mycelium hooks under From Plugins should need no review (other hooks you
    left pending don't matter), and `hooks/list` from `codex app-server` for
-   your project should list all eight `mycelium@mycelium` hooks, each with
+   your project should list all twelve `mycelium@mycelium` hooks, each with
    `trustStatus` `trusted`.
 
 In that observation, the installed copy then stayed the same across restarts
@@ -218,7 +218,7 @@ unchanged and are prompted once when starting a multi-conclusion analysis,
 report, or findings crystallization.
 
 **Codex hook approval:** if you did not approve the plugin hooks during
-installation, trust all eight Mycelium command hooks now with the four steps
+installation, trust all twelve Mycelium command hooks now with the four steps
 under "Approve after the first start" above, and confirm with `hooks/list`.
 You can open `/hooks` in a current CLI (run `codex update` if it is absent) to
 look at them, but on Codex 0.169.0 approving there saved incomplete approvals
@@ -385,12 +385,26 @@ Claude hooks are registered per repository by `init_repo.py`. Codex hooks are
 bundled once with the plugin in `hooks/hooks.json`; a small dispatcher no-ops
 outside Mycelium repositories, refreshes `.mycelium/plugin-root`, and invokes
 the shared scripts through Codex's dynamic `PLUGIN_ROOT`. Codex users must
-trust all eight Mycelium command hooks (from the desktop app on Codex 0.169.0,
+trust all twelve Mycelium command hooks (from the desktop app on Codex 0.169.0,
 after its first start following the install; see "Approve after the first
 start"), and repeat this after every Mycelium upgrade or reinstall. Codex exposes shell and unified-exec work
 under the `Bash` matcher and file edits as `apply_patch`; read telemetry is
 Claude-only because Codex does not expose its internal file reads to
-`PostToolUse`.
+`PostToolUse`. Codex reports both failed and passing shell runs through
+`PostToolUse`. Its `tool_response` carries only the output text, so active
+recall reads a shell run's exit status from Codex's own session transcript
+(the record matching the hook's `tool_use_id`; only files under
+`$CODEX_HOME/sessions` are read). That read happens only when the hook starts
+Python: for a `PostToolUse` whose input shows no error text, with no recovery
+pending for the session, the dispatcher returns first, so a run that fails
+without printing error text (for example `test -f` or `grep -q`) is not seen.
+Claude reports failures separately through `PostToolUseFailure`. On
+Antigravity (`--profile ide`, `--profile app`, or `--profile cli`), local
+active recall (on by default; opt-out via `MYCELIUM_ACTIVE_RECALL=0`) runs once
+per turn at `PreInvocation` (prompt and prior transcript tool errors) and
+attributes outcomes at `Stop`; an exit-0 re-run of a failed command is logged
+as a pass, but Antigravity never earns credit because the adapter does not
+forward edit events to recall, so no change is observed.
 
 SessionStart snapshots any pre-existing dirty or untracked work. Stop therefore
 records only files changed during the current task, blocks immediately when
