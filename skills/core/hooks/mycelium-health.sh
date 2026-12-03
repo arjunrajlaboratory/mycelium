@@ -871,6 +871,14 @@ PY
       MESSAGES="${MESSAGES}${_ESC_LINE}\n\n"
     fi
   fi
+  # --- Surface automated hardening queue when hardening-queue.json exists ---
+  # Zero Python overhead on fresh repos without a hardening-queue.json file.
+  if [ "${MYCELIUM_HARDENING_QUEUE:-1}" = "1" ] && [ ! -L "$REPO_ROOT/.mycelium" ] && [ -f "$REPO_ROOT/.mycelium/hardening-queue.json" ] && [ ! -L "$REPO_ROOT/.mycelium/hardening-queue.json" ] && [ -f "$HERE/../scripts/hardening_queue.py" ]; then
+    _HQ_LINE=$(python3 -I "$HERE/../scripts/hardening_queue.py" summary-line --repo "$REPO_ROOT" --max-chars 400 --refresh 2>/dev/null || true)
+    if [ -n "$_HQ_LINE" ]; then
+      MESSAGES="${MESSAGES}${_HQ_LINE}\n\n"
+    fi
+  fi
 fi
 elif [ "$SOURCE" = "compact" ]; then
   # 1. Reset active-recall dedupe & char budget on compaction (zero Python overhead when absent)

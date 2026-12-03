@@ -9,6 +9,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Tier 2 Automated Hardening Queue (`hardening_queue.py`, `detect_recurrence.py`
+  speedup, Stop/Start integration, `/mycelium:harden`).** Replaced repeated
+  per-entry file opens and $O(N^2)$ similarity loops in `detect_recurrence.py`
+  with single-pass slicing, precomputed TF-IDF norms, and exact inverted-index /
+  Cauchy-Schwarz filtering (dropping cold scans on ~1,300 learnings from ~11s to
+  <400ms with exact cluster parity). `Stop` (`active_recall.py`,
+  `mycelium-stop-check.sh`) incrementally builds
+  `.mycelium/hardening-queue.json` from `recall_violated`, `recurring_cluster`,
+  and concrete `unshipped_candidate` learnings (supporting both plain and
+  bulleted metadata), `SessionStart` (`mycelium-health.sh --refresh`) refreshes
+  stale queues if `.living/learnings.md` changed externally and surfaces the top
+  pending items under budget, and `/mycelium:harden` supports persistent
+  `dismiss` / `undismiss` and automatic retirement once shipped.
+
+- **Tier 2 Diff-Scoped Auto-`scilintr` (`auto_lint.py`, `mycelium-auto-lint.sh`,
+  Claude Code, Codex, and Antigravity wiring).** Runs `scilintr` on
+  edited `.py`/`.R`/`.r` analysis files when a repository has opted in via
+  `.living/linters.json` (`setup_linters.py enable`) and `scilintr` is
+  installed (`MYCELIUM_AUTO_LINT=0` or `setup_linters.py disable` to disable),
+  fast-exiting in pure bash on tests/docs/internal directories and scoping
+  tracked-file findings strictly to lines touched in the current `git diff`
+  (±2 lines). Emits concise non-blocking advisories, respects `# ANALYSIS_OK[...]`
+  waivers, sweeps pending Antigravity App/CLI writes at `PreInvocation` when
+  `PostToolUse` fired while `RUNNING`, and records fixes vs. waivers in
+  per-session `auto-lint-events.jsonl`.
+
 - **Progressive-accession active recall & opt-in grounded federation**
   (`memory_index.py`, `active_recall.py`, `recall_lessons.py --expand`,
   `recall_attribution.py`, `federated_recall.py`). Repo-local Stage-1

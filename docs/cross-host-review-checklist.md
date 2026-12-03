@@ -48,12 +48,13 @@ hook, filesystem, or lifecycle boundaries.
 - [ ] Every shared skill has valid `agents/openai.yaml` metadata.
 - [ ] `hooks/hooks.json` parses and remains the plugin-level source of Codex
       lifecycle registration.
-- [ ] The Codex hook configuration contains the intended twelve command
+- [ ] The Codex hook configuration contains the intended thirteen command
       registrations: SessionStart; UserPromptSubmit active recall; the I/O
       observer and active recall on PreToolUse for Bash and for `apply_patch`;
       three Bash PostToolUse handlers (`mycelium-post-action.sh`,
       `mycelium-data-tracker.sh`, `mycelium-active-recall.sh`); the activity
-      tracker and the I/O observer on `apply_patch` PostToolUse; and Stop.
+      tracker, auto-linter (`mycelium-auto-lint.sh`), and the I/O observer on
+      `apply_patch` PostToolUse; and Stop.
 - [ ] Every PreToolUse handler is observation only: it exits 0 on every
       path and writes only under `.mycelium/io/` after the shared-state
       containment check. On Claude and Codex it prints nothing and emits no

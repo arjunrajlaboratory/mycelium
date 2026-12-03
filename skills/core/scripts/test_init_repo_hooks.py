@@ -386,7 +386,12 @@ class TestInstallClaudeHooksIdempotent:
         # observer, new since this install, is added from the hooks dir.
         assert len(cmds) == len(ir.CLAUDE_HOOK_SPECS)
         for cmd in cmds:
-            if Path(cmd).name not in ("mycelium-stop-check.sh", "mycelium-io-observer.sh", "mycelium-active-recall.sh"):
+            if Path(cmd).name not in (
+                "mycelium-stop-check.sh",
+                "mycelium-io-observer.sh",
+                "mycelium-active-recall.sh",
+                "mycelium-auto-lint.sh",
+            ):
                 assert "/marketplaces/" in cmd
         stop_handlers = result["hooks"]["Stop"][0]["hooks"]
         assert [Path(handler["command"]).name for handler in stop_handlers] == [

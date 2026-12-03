@@ -1054,6 +1054,56 @@ def _dispatch(event, payload, plugin_root, host):
                     print(f"Mycelium Antigravity: edit observation for step {step_index}: "
                           f"{one_line(exc, 300)}", file=sys.stderr)
 
+            def lint_edit(step_index, path):
+                """Run diff-scoped scilintr best-effort on edited Python/R files; never blocks Stop."""
+                if Path(path).suffix not in {".py", ".R", ".r"}:
+                    return
+                if os.environ.get("MYCELIUM_AUTO_LINT", "1").strip() != "1":
+                    return
+                action = f"{step_index}:auto-lint"
+                if action in turn["actions"]:
+                    return
+                turn["actions"][action] = "done"
+                save()
+                try:
+                    rel_prefix = None
+                    try:
+                        rel_prefix = f"MYCELIUM AUTO-LINT (scilintr — {Path(path).relative_to(root).as_posix()}):"
+                    except ValueError:
+                        pass
+                    result = run_hook(
+                        "mycelium-auto-lint.sh",
+                        dict(
+                            data,
+                            hook_event_name="PostToolUse",
+                            tool_name="Write",
+                            tool_input={"file_path": path},
+                            tool_response={"success": True},
+                        ),
+                        root,
+                        plugin_root,
+                        timeout=8,
+                        kill_group=True,
+                    )
+                    advisory = context(result)
+                    changed = False
+                    if rel_prefix:
+                        filtered = [c for c in turn["context"] if not c.startswith(rel_prefix)]
+                        if len(filtered) != len(turn["context"]):
+                            turn["context"] = filtered
+                            changed = True
+                    if advisory and advisory not in turn["context"]:
+                        turn["context"].append(advisory)
+                        changed = True
+                    if changed:
+                        save()
+                except Exception as exc:
+                    print(
+                        f"Mycelium Antigravity: auto-lint for step {step_index}: "
+                        f"{one_line(exc, 300)}",
+                        file=sys.stderr,
+                    )
+
             def edit_target(found, step_index):
                 """Whether one verified native edit earns activity credit in this root."""
                 if found["source_step"] != step_index or step_index <= user_step:
@@ -1070,6 +1120,7 @@ def _dispatch(event, payload, plugin_root, host):
                                 dict(data, tool_name="Write", tool_input={"file_path": found["path"]},
                                      tool_response={"success": True}), step_index)
                     observe_edit(step_index, found["path"], single_path=True)
+                    lint_edit(step_index, found["path"])
 
             def recover_app_edits(scan):
                 """One shared-tracker batch for this root's verified, not yet recorded native edits.
@@ -1355,6 +1406,21 @@ def _dispatch(event, payload, plugin_root, host):
                         except Exception:
                             pass
                         forward_recall_passes(boundary)
+                if app and boundary > user_step and os.environ.get("MYCELIUM_AUTO_LINT", "1").strip() == "1":
+                    try:
+                        lint_scan = app_store.recover_edits(
+                            cid, user_step, boundary, seconds=0.5, root=native_store
+                        )
+                        for found in lint_scan.get("edits") or ():
+                            edit_step = found.get("step")
+                            if (
+                                edit_step is not None
+                                and f"{edit_step}:auto-lint" not in turn["actions"]
+                                and edit_target(found, edit_step)
+                            ):
+                                lint_edit(edit_step, found["path"])
+                    except Exception:
+                        pass
                 save()  # Persist acknowledgement, active recall, and any singleton migration.
                 label = profile(host)["label"]
                 guidance = (f"MYCELIUM — {label}. Project: {root}. Read {root}/MYCELIUM.md "
@@ -1437,6 +1503,7 @@ def _dispatch(event, payload, plugin_root, host):
                         apply_hooks(hooks, data, boundary)
                         hooks = []
                         observe_edit(boundary, args["TargetFile"])
+                        lint_edit(boundary, args["TargetFile"])
                 elif name == "view_file" and not payload.get("error"):
                     data.update(tool_name="Read", tool_input={"file_path": args["AbsolutePath"]}, tool_response={})
                     hooks = ["mycelium-read-tracker.sh"]
