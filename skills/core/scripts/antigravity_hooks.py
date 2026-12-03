@@ -423,6 +423,11 @@ def transcript_records(path):
             retained["tool_error"] = tool_error
         if command_pass:
             retained["command_pass"] = True
+            for out_k in ("stdout", "output", "content"):
+                out_v = record.get(out_k)
+                if isinstance(out_v, str) and out_v.strip():
+                    retained["command_output"] = out_v.strip()[-2000:]
+                    break
         if tool_error or command_pass:
             for meta_k in ("command", "cwd"):
                 meta_v = record.get(meta_k)
@@ -1367,13 +1372,16 @@ def _dispatch(event, payload, plugin_root, host):
                             continue
                         try:
                             import active_recall as _ar
+                            resp_payload: dict[str, Any] = {"exit_code": 0}
+                            if rec.get("command_output"):
+                                resp_payload["stdout"] = rec["command_output"]
                             _ar.run_active_recall({
                                 "hook_event_name": "PostToolUse",
                                 "session_id": cid,
                                 "cwd": str(root),
                                 "tool_name": "Bash",
                                 "tool_input": {"command": rec["command"]},
-                                "tool_response": {"exit_code": 0},
+                                "tool_response": resp_payload,
                             })
                         except Exception:
                             pass
@@ -1720,6 +1728,21 @@ def _dispatch(event, payload, plugin_root, host):
                             })
                         except Exception:
                             pass
+                    if os.environ.get("MYCELIUM_AUTO_LINT", "1").strip() == "1":
+                        try:
+                            _turn_sid = f"{cid}-turn-{user_step}"
+                            _has_al = any(
+                                (root / ".mycelium" / "sessions" / s / "auto-lint-state.json").is_file()
+                                for s in (_turn_sid, cid)
+                            )
+                            if _has_al:
+                                import auto_lint as _al
+                                for _s in (_turn_sid, cid):
+                                    _sp = root / ".mycelium" / "sessions" / _s / "auto-lint-state.json"
+                                    if _sp.is_file() and not _sp.is_symlink():
+                                        _al.record_stop_summary(root, _s)
+                        except Exception:
+                            pass
                 save()
     if event == "PreInvocation" and injected:
         return {"injectSteps": [{"ephemeralMessage": "\n\n".join(injected)}]}
@@ -2021,6 +2044,23 @@ def _pre_tool_use(payload, host, deadline):
                                     background=detached, detached=detached, walk_seconds=seconds)
                 except io_observer.LockTimeout:
                     pass  # the snapshot (if any) is still taken and records the journal gap
+                try:
+                    sentinel = root / ".mycelium" / ".pending-recovery"
+                    if (
+                        os.environ.get("MYCELIUM_ACTIVE_RECALL", "1").strip() == "1"
+                        and sentinel.is_file()
+                        and not sentinel.is_symlink()
+                    ):
+                        import active_recall as _ar
+                        _ar.note_pre_tool_use_for_pending(
+                            root,
+                            session_id=cid,
+                            tool_name="Bash" if command is not None else "Write",
+                            tool_input={"command": command} if command is not None else {"file_path": raw},
+                            cwd=str(args.get("Cwd") or root) if command is not None else str(root),
+                        )
+                except Exception:
+                    pass
                 observed.append((root, session, call_id))
             except Exception as error:
                 print(f"Mycelium Antigravity PreToolUse ({root}): {one_line(error, 300)}", file=sys.stderr)

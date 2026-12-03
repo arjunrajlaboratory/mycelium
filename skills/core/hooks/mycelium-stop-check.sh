@@ -765,6 +765,30 @@ _mycelium_refresh_hardening_queue() {
   python3 -I "$_hq_script" refresh --repo "$_target_root" >/dev/null 2>&1 || true
 }
 
+_mycelium_auto_lint_stop_summary() {
+  [ "${MYCELIUM_AUTO_LINT:-1}" = "1" ] || return 0
+  local _al_script="${SCRIPT_DIR:-$HERE/..}/scripts/auto_lint.py"
+  [ -f "$_al_script" ] || return 0
+  local _target_root=""
+  if [ -d "$REPO_ROOT/.living" ] && [ ! -L "$REPO_ROOT/.living" ]; then
+    _target_root="$REPO_ROOT"
+  elif [ -n "${LIVING_DIR:-}" ] && [ -d "$LIVING_DIR" ] && [ ! -L "$LIVING_DIR" ]; then
+    _target_root="$(cd "$(dirname "$LIVING_DIR")" 2>/dev/null && pwd || true)"
+  fi
+  [ -n "$_target_root" ] && [ -d "$_target_root/.living" ] && [ ! -L "$_target_root/.living" ] || return 0
+  local _shared="${MYCELIUM_SHARED_STATE_DIR:-$_target_root/.mycelium}"
+  local _sid=""
+  if [ -n "${HOST_SESSION_ID:-}" ] && mycelium_valid_session_id "$HOST_SESSION_ID" 2>/dev/null; then
+    _sid="$HOST_SESSION_ID"
+  fi
+  if [ -n "$_sid" ] && [ -f "$_shared/sessions/${_sid}/auto-lint-state.json" ] && [ ! -L "$_shared/sessions/${_sid}/auto-lint-state.json" ]; then
+    python3 -I "$_al_script" stop-summary --repo "$_target_root" --session-id "$_sid" --max-chars 350 2>/dev/null || true
+  elif [ -f "$_shared/auto-lint-state.json" ] && [ ! -L "$_shared/auto-lint-state.json" ]; then
+    python3 -I "$_al_script" stop-summary --repo "$_target_root" --max-chars 350 2>/dev/null || true
+  fi
+  return 0
+}
+
 # Explain a handoff the agent wrote this transaction but that the finalizer
 # would reject, once per transaction, instead of replacing it silently. The
 # marker holds the transaction's session ID, so a retry that still fails falls
@@ -1364,7 +1388,8 @@ if [ ! -f "$REMINDER_FILE" ] && [ ! -f "$ACTIVITY_FILE" ]; then
   mycelium_cleanup_accepted_scoped_state
   _mycelium_codex_active_recall_stop
   _mycelium_refresh_hardening_queue
-  mycelium_emit_accepted_stop "" "$LINEAGE_GAP_MSG" || true
+  _AUTO_LINT_SUMMARY=$(_mycelium_auto_lint_stop_summary || true)
+  mycelium_emit_accepted_stop "$_AUTO_LINT_SUMMARY" "$LINEAGE_GAP_MSG" || true
   exit 0
 fi
 
@@ -1428,6 +1453,10 @@ if [ "$LIVING_UPDATED" = true ]; then
   mycelium_cleanup_accepted_scoped_state
   _mycelium_codex_active_recall_stop
   _mycelium_refresh_hardening_queue
+  _AUTO_LINT_SUMMARY=$(_mycelium_auto_lint_stop_summary || true)
+  if [ -n "$_AUTO_LINT_SUMMARY" ]; then
+    ENHANCE_MSG="${ENHANCE_MSG}"$'\n'"${_AUTO_LINT_SUMMARY}"
+  fi
   mycelium_emit_accepted_stop "$ENHANCE_MSG" "$LINEAGE_GAP_MSG" || true
   exit 0
 fi

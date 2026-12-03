@@ -1,0 +1,544 @@
+"""Tests for Phase 3: Antigravity edit-attribution parity, auto-lint Stop summary,
+adaptive health scorecard, and bold-tag / hardening-queue hygiene.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+import pytest
+
+pytestmark = pytest.mark.platform
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+_HOOKS_DIR = _SCRIPT_DIR.parent / "hooks"
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+import active_recall as ar  # noqa: E402
+import adaptive_health as ah  # noqa: E402
+import auto_lint as al  # noqa: E402
+import detect_recurrence as dr  # noqa: E402
+import generate_index as gi  # noqa: E402
+import hardening_queue as hq  # noqa: E402
+import recall_attribution as ra  # noqa: E402
+
+
+def _load_ag():
+    spec = importlib.util.spec_from_file_location(
+        "antigravity_hooks", _SCRIPT_DIR / "antigravity_hooks.py"
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _init_repo(tmp_path: Path, name: str = "repo") -> Path:
+    repo = tmp_path / name
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.name", "Test"], check=True
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "test@example.com"],
+        check=True,
+    )
+    (repo / ".living").mkdir()
+    (repo / ".mycelium").mkdir()
+    (repo / "README.md").write_text("init\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True
+    )
+    return repo
+
+
+def _setup_antigravity_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    ag = _load_ag()
+    cid = "b0000000-0000-4000-8000-000000000002"
+    repo = _init_repo(tmp_path, "ag_repo")
+    script = repo / "nan_fix.py"
+    script.write_text("weights = [float('nan')]\n", encoding="utf-8")
+
+    (repo / ".living" / "learnings.md").write_text(
+        "# Learnings\n\n"
+        "### [2026-11-20] Filter NaN weights\n"
+        "- **Rule:** Filter NaN weights before computing weighted means; otherwise `ValueError: Input contains NaN weights`.\n"
+        "- **Tags:** scipy, crash\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("MYCELIUM_ACTIVE_RECALL", "1")
+    monkeypatch.setenv("MYCELIUM_FEDERATED_RECALL", "0")
+    monkeypatch.setenv("MYCELIUM_GLOBAL_RECALL", "0")
+    monkeypatch.setenv("MYCELIUM_AUTO_LINT", "0")
+
+    brain = tmp_path / "home/.gemini/antigravity-ide/brain" / cid
+    logs = brain / ".system_generated/logs"
+    logs.mkdir(parents=True)
+    transcript = logs / "transcript_full.jsonl"
+    transcript.write_text(
+        json.dumps(
+            {
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    payload = {
+        "conversationId": cid,
+        "workspacePaths": [str(repo)],
+        "artifactDirectoryPath": str(brain),
+        "transcriptPath": str(transcript),
+        "invocationNum": 0,
+        "initialNumSteps": 1,
+        "modelName": "gemini-3.8-flash-high",
+    }
+
+    def fake_run_hook(name, data, root, plugin, **_kw):
+        if name == "mycelium-health.sh":
+            return {"hookSpecificOutput": {"additionalContext": "NATIVE-START"}}
+        return {}
+
+    monkeypatch.setattr(ag, "run_hook", fake_run_hook)
+    return ag, cid, repo, transcript, payload, script
+
+
+def _append_step(transcript: Path, **rec) -> None:
+    with transcript.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(rec) + "\n")
+
+
+# ---------------------------------------------------------------------------
+# Phase 3A: Antigravity edit-attribution parity
+# ---------------------------------------------------------------------------
+
+
+def test_antigravity_real_edit_then_passing_rerun_earns_credit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fail -> PreToolUse edit + file change -> PreToolUse rerun + output -> credit=1."""
+    ag, cid, repo, transcript, p, script = _setup_antigravity_env(tmp_path, monkeypatch)
+    cmd = "pytest tests/test_nan_weights.py"
+
+    ag.dispatch("PreInvocation", dict(p, lastUserInput="fix the nan weights test"))
+    _append_step(
+        transcript,
+        step_index=1,
+        source="MODEL",
+        type="RUN_COMMAND",
+        status="ERROR",
+        exit_code=1,
+        command=cmd,
+        error="ValueError: Input contains NaN weights",
+    )
+    # Failure reaches active recall and creates .pending-recovery sentinel.
+    ag.dispatch("PreInvocation", dict(p, initialNumSteps=2, lastUserInput="fix the nan weights test"))
+    assert (repo / ".mycelium" / ".pending-recovery").is_file()
+
+    # Model prepares to edit nan_fix.py -> PreToolUse snaps original file digest.
+    observed = ag._pre_tool_use(
+        {
+            **p,
+            "stepIdx": 2,
+            "toolCall": {
+                "name": "replace_file_content",
+                "args": {"TargetFile": str(script)},
+            },
+        },
+        ag.HOST,
+        time.monotonic() + 2.0,
+    )
+    assert observed, "PreToolUse must observe edit step on active turn"
+    script.write_text("weights = [1.0, 2.0]\n", encoding="utf-8")
+    _append_step(transcript, step_index=2, source="MODEL", type="CODE_ACTION", status="DONE")
+
+    # Model re-runs the exact failed command -> PreToolUse freezes pre_run_change=True.
+    ag._pre_tool_use(
+        {
+            **p,
+            "stepIdx": 3,
+            "toolCall": {
+                "name": "run_command",
+                "args": {"CommandLine": cmd, "Cwd": str(repo)},
+            },
+        },
+        ag.HOST,
+        time.monotonic() + 2.0,
+    )
+    _append_step(
+        transcript,
+        step_index=3,
+        source="MODEL",
+        type="RUN_COMMAND",
+        status="DONE",
+        exit_code=0,
+        command=cmd,
+        output="1 passed in 0.14s\n",
+    )
+    ag.dispatch(
+        "Stop",
+        dict(p, initialNumSteps=4, fullyIdle=True, terminationReason="NO_TOOL_CALL", executionNum=0),
+    )
+
+    ledger = ra.load_ledger(repo)["entries"]
+    assert ledger, "ledger must be populated"
+    resolved_total = sum(e.get("verified_crash_resolved", 0) for e in ledger.values())
+    assert resolved_total == 1, f"expected verified_crash_resolved==1, got {ledger}"
+    assert all(e.get("post_injection_error", 0) == 0 for e in ledger.values())
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["no_edit_plain_retry", "noop_same_content_edit", "missing_test_output"],
+)
+def test_antigravity_credit_negative_controls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Antigravity must never award credit without both a real change and valid pass output."""
+    ag, cid, repo, transcript, p, script = _setup_antigravity_env(tmp_path, monkeypatch)
+    cmd = "pytest tests/test_nan_weights.py"
+
+    ag.dispatch("PreInvocation", dict(p, lastUserInput="fix the nan weights test"))
+    _append_step(
+        transcript,
+        step_index=1,
+        source="MODEL",
+        type="RUN_COMMAND",
+        status="ERROR",
+        exit_code=1,
+        command=cmd,
+        error="ValueError: Input contains NaN weights",
+    )
+    ag.dispatch("PreInvocation", dict(p, initialNumSteps=2, lastUserInput="fix the nan weights test"))
+
+    if case == "noop_same_content_edit":
+        ag._pre_tool_use(
+            {
+                **p,
+                "stepIdx": 2,
+                "toolCall": {"name": "replace_file_content", "args": {"TargetFile": str(script)}},
+            },
+            ag.HOST,
+            time.monotonic() + 2.0,
+        )
+        # Re-write identical bytes (no real change).
+        script.write_text(script.read_text(encoding="utf-8"), encoding="utf-8")
+    elif case == "missing_test_output":
+        ag._pre_tool_use(
+            {
+                **p,
+                "stepIdx": 2,
+                "toolCall": {"name": "replace_file_content", "args": {"TargetFile": str(script)}},
+            },
+            ag.HOST,
+            time.monotonic() + 2.0,
+        )
+        script.write_text("weights = [1.0]\n", encoding="utf-8")
+
+    ag._pre_tool_use(
+        {
+            **p,
+            "stepIdx": 3,
+            "toolCall": {"name": "run_command", "args": {"CommandLine": cmd, "Cwd": str(repo)}},
+        },
+        ag.HOST,
+        time.monotonic() + 2.0,
+    )
+    rerun = {
+        "step_index": 3,
+        "source": "MODEL",
+        "type": "RUN_COMMAND",
+        "status": "DONE",
+        "exit_code": 0,
+        "command": cmd,
+    }
+    if case != "missing_test_output":
+        rerun["output"] = "1 passed in 0.10s\n"
+    _append_step(transcript, **rerun)
+
+    ag.dispatch(
+        "Stop",
+        dict(p, initialNumSteps=4, fullyIdle=True, terminationReason="NO_TOOL_CALL", executionNum=0),
+    )
+    ledger = ra.load_ledger(repo)["entries"]
+    assert sum(e.get("verified_crash_resolved", 0) for e in ledger.values()) == 0
+
+
+# ---------------------------------------------------------------------------
+# Phase 3B (part 1): Auto-lint Stop summary & telemetry
+# ---------------------------------------------------------------------------
+
+
+def _seed_lint_state(
+    repo: Path, session_id: str, relpath: str, findings: list[dict]
+) -> Path:
+    sdir = repo / ".mycelium" / "sessions" / session_id
+    sdir.mkdir(parents=True, exist_ok=True)
+    sp = sdir / "auto-lint-state.json"
+    sp.write_text(
+        json.dumps(
+            {
+                "files": {
+                    relpath: {
+                        "active_findings": findings,
+                        "emitted_keys": [
+                            [f["rule"], f["line"], f["line_hash"]] for f in findings
+                        ],
+                    }
+                },
+                "updated_at": "2026-12-03T00:00:00+00:00",
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return sp
+
+
+def test_auto_lint_stop_summary_logs_once_and_resets_on_reedit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_repo(tmp_path)
+    (repo / "analysis.py").write_text("try:\n    pass\nexcept Exception:\n    pass\n")
+    findings = [
+        {
+            "line": 3,
+            "rule": "broad-exception",
+            "msg": "broad except Exception",
+            "line_hash": "abc123",
+        }
+    ]
+    sid = "sess-stop-1"
+    _seed_lint_state(repo, sid, "analysis.py", findings)
+
+    res1 = al.record_stop_summary(repo, sid, max_chars=350)
+    assert res1["status"] == "unresolved"
+    assert res1["unresolved_count"] == 1
+    assert "MYCELIUM AUTO-LINT SUMMARY:" in res1["summary_line"]
+    assert "broad-exception x1" in res1["summary_line"]
+    assert "analysis.py:3" in res1["summary_line"]
+    assert len(res1["summary_line"]) <= 350
+
+    events_path = repo / ".mycelium" / "sessions" / sid / "auto-lint-events.jsonl"
+    events = [json.loads(ln) for ln in events_path.read_text().splitlines() if ln.strip()]
+    assert [e["event"] for e in events] == ["unresolved_at_stop"]
+
+    # Repeated Stop without a new edit must not double-log or re-emit.
+    res2 = al.record_stop_summary(repo, sid, max_chars=350)
+    assert res2["status"] == "clean"
+    assert res2["summary_line"] == ""
+    assert len(events_path.read_text().splitlines()) == 1
+
+    # Deleted file is silently skipped.
+    (repo / "analysis.py").unlink()
+    _seed_lint_state(repo, "sess-deleted", "analysis.py", findings)
+    res_del = al.record_stop_summary(repo, "sess-deleted")
+    assert res_del["unresolved_count"] == 0
+
+    # Stop hook script surfaces summary cleanly without blocking.
+    sid2 = "sess-stop-hook"
+    (repo / "analysis2.py").write_text("x = 1\n")
+    _seed_lint_state(repo, sid2, "analysis2.py", findings)
+    hook_env = {**os.environ, "MYCELIUM_AUTO_LINT": "1", "MYCELIUM_HARDENING_QUEUE": "0"}
+    subprocess.run(
+        [str(_HOOKS_DIR / "mycelium-health.sh")],
+        input=json.dumps({"session_id": sid2, "cwd": str(repo), "source": "startup"}),
+        text=True,
+        capture_output=True,
+        env=hook_env,
+        check=True,
+    )
+    stop_hook = _HOOKS_DIR / "mycelium-stop-check.sh"
+    proc = subprocess.run(
+        [str(stop_hook)],
+        input=json.dumps({"session_id": sid2, "cwd": str(repo), "stop_hook_active": False}),
+        text=True,
+        capture_output=True,
+        env=hook_env,
+        check=False,
+    )
+    assert proc.returncode == 0
+    assert "decision" not in proc.stdout or '"block"' not in proc.stdout
+    assert "MYCELIUM AUTO-LINT SUMMARY:" in proc.stdout
+
+
+def test_auto_lint_stop_summary_symlink_refusal(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    sid = "sess-sym"
+    sdir = repo / ".mycelium" / "sessions" / sid
+    sdir.mkdir(parents=True)
+    target = tmp_path / "outside.json"
+    target.write_text('{"files": {}}', encoding="utf-8")
+    (sdir / "auto-lint-state.json").symlink_to(target)
+    res = al.record_stop_summary(repo, sid)
+    assert res["status"] == "no_state"
+    assert res["summary_line"] == ""
+
+
+# ---------------------------------------------------------------------------
+# Phase 3B (part 2): Cross-session adaptive health scorecard
+# ---------------------------------------------------------------------------
+
+
+def test_adaptive_health_aggregates_and_flags_noisy_rules(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    s1 = repo / ".mycelium" / "sessions" / "s1"
+    s2 = repo / ".mycelium" / "sessions" / "s2"
+    s1.mkdir(parents=True)
+    s2.mkdir(parents=True)
+
+    # unconsumed-cli-flag: 5 fixed / 5 -> high-value (fix_rate=1.0)
+    # broad-exception: 0 fixed, 3 waived, 3 unresolved_at_stop -> noisy (fix_rate=0.0, outcomes=6)
+    s1_events = [
+        {"event": "clean_edit", "relpath": "a.py"},
+        {"event": "flagged", "relpath": "b.py", "rules": ["unconsumed-cli-flag"] * 5},
+        *[{"event": "resolved_fixed", "relpath": "b.py", "rule": "unconsumed-cli-flag"} for _ in range(5)],
+    ]
+    s2_events = [
+        {"event": "flagged", "relpath": "c.py", "rules": ["broad-exception"] * 6},
+        *[{"event": "resolved_waived", "relpath": "c.py", "rule": "broad-exception"} for _ in range(3)],
+        *[{"event": "unresolved_at_stop", "relpath": "c.py", "rule": "broad-exception"} for _ in range(3)],
+    ]
+    (s1 / "auto-lint-events.jsonl").write_text("\n".join(json.dumps(e) for e in s1_events) + "\n")
+    (s2 / "auto-lint-events.jsonl").write_text("\n".join(json.dumps(e) for e in s2_events) + "\n")
+
+    (repo / ".mycelium" / "recall-ledger.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "3",
+                "entries": {
+                    "k1": {
+                        "outcomes": {
+                            "verified_crash_resolved": 3,
+                            "post_injection_error": 1,
+                            "injected_proactive": 4,
+                            "injected_reactive_unresolved": 0,
+                        },
+                        "quarantined": False,
+                        "escalation": "verified_helpful",
+                    }
+                },
+            }
+        )
+    )
+    (repo / ".mycelium" / "hardening-queue.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "1",
+                "total_pending": 4,
+                "shipped_count": 2,
+                "counts_by_source": {
+                    "recall_violated": 1,
+                    "recurring_cluster": 1,
+                    "unshipped_candidate": 2,
+                },
+                "items": [],
+                "dismissed": {"uc:old": {"reason": "deferred"}},
+            }
+        )
+    )
+
+    data = ah.build_adaptive_health(repo, min_rule_samples=5, noisy_fix_rate_max=0.20)
+    assert data["ok"] is True
+    assert data["recall"]["verified_crash_resolved"] == 3
+    assert data["recall"]["resolution_rate"] == pytest.approx(0.75)
+    assert data["auto_lint"]["sessions_with_lint"] == 2
+    assert data["auto_lint"]["clean_edits"] == 1
+    assert data["auto_lint"]["per_rule"]["unconsumed-cli-flag"]["fix_rate"] == pytest.approx(1.0)
+    assert data["auto_lint"]["per_rule"]["broad-exception"]["ignore_rate"] == pytest.approx(0.5)
+    assert [n["rule"] for n in data["auto_lint"]["noisy_rules"]] == ["broad-exception"]
+    assert data["hardening_queue"]["shipped_count"] == 2
+    assert data["hardening_queue"]["conversion_rate"] == pytest.approx(2 / 7, rel=1e-3)
+
+    report_txt = ah.format_report(data)
+    assert "MYCELIUM ADAPTIVE HEALTH" in report_txt
+    assert "broad-exception" in report_txt
+    alert = ah.format_summary_line(data, max_chars=320)
+    assert "MYCELIUM TELEMETRY ALERT" in alert
+    assert "broad-exception" in alert
+
+    # CLI --json sanity
+    cli = subprocess.run(
+        [sys.executable, str(_SCRIPT_DIR / "adaptive_health.py"), "report", "--repo", str(repo), "--json"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    parsed_cli = json.loads(cli.stdout)
+    assert parsed_cli["recall"]["verified_crash_resolved"] == 3
+
+    # Empty repo fails open
+    empty_repo = _init_repo(tmp_path, "empty_repo")
+    empty_data = ah.build_adaptive_health(empty_repo)
+    assert empty_data["ok"] is True
+    assert ah.format_summary_line(empty_data) == ""
+
+
+# ---------------------------------------------------------------------------
+# Phase 3B (part 3): Bold-colon tags & hardening queue hygiene
+# ---------------------------------------------------------------------------
+
+
+def test_bold_colon_tags_and_hardening_queue_shipped_count(tmp_path: Path) -> None:
+    # 1. Direct tag line parsing
+    assert gi.parse_tag_line("**Tags:** openalex, bibliometrics, query-design") == [
+        "openalex",
+        "bibliometrics",
+        "query-design",
+    ]
+    assert gi.parse_tag_line("- **Tags:** [foo, `bar`, *baz*]") == ["foo", "bar", "baz"]
+
+    # 2. End-to-end across detect_recurrence & hardening_queue
+    repo = _init_repo(tmp_path, "tags_repo")
+    learnings = repo / ".living" / "learnings.md"
+    learnings.write_text(
+        "# Learnings\n\n"
+        "### [2026-11-01] OpenAlex Title and Abstract Query Bug\n"
+        "- **Rule:** Never join title terms with raw AND across disparate fields.\n"
+        "- **Tags:** openalex, bibliometrics, query-design\n"
+        "- **mitigation_type:** ambient-awareness\n"
+        "- **structural_mitigation_candidate:** Add tests/test_openalex.py query builder check\n\n"
+        "### [2026-11-02] OpenAlex Title and Abstract Co-occurrence Trap\n"
+        "- **Rule:** Never join title terms with raw AND across disparate fields in OpenAlex.\n"
+        "- **Tags:** openalex, bibliometrics, query-design\n"
+        "- **mitigation_type:** ambient-awareness\n\n"
+        "### [2026-12-01] Shipped Learning Example\n"
+        "- **Rule:** Validate CSV headers.\n"
+        "- **mitigation_type:** structural\n"
+        "- **structural_mitigation_candidate:** tests/test_csv.py. Shipped: tests/test_csv.py\n\n"
+        "### [2026-12-02] Newer Concrete Candidate\n"
+        "- **Rule:** Check schema columns.\n"
+        "- **mitigation_type:** ambient-awareness\n"
+        "- **structural_mitigation_candidate:** Add tests/test_schema_cols.py\n\n"
+        "### [2026-10-15] Older Concrete Candidate\n"
+        "- **Rule:** Check row counts.\n"
+        "- **mitigation_type:** ambient-awareness\n"
+        "- **structural_mitigation_candidate:** Add tests/test_row_counts.py\n",
+        encoding="utf-8",
+    )
+
+    recs = dr.collect_learning_records(learnings)
+    assert recs[0]["tags"] == ["openalex", "bibliometrics", "query-design"]
+
+    qres = hq.refresh_queue(repo, force=True)
+    assert qres["ok"] is True
+    assert qres["shipped_count"] == 1
+    assert "**" not in qres["items"][0]["title"]
+    assert qres["counts_by_source"]["recurring_cluster"] == 1
+    assert qres["counts_by_source"]["unshipped_candidate"] == 2
+    uc_dates = [it["date"] for it in qres["items"] if it["source"] == "unshipped_candidate"]
+    assert uc_dates == ["2026-12-02", "2026-10-15"]

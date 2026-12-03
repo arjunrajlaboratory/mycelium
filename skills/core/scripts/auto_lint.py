@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+from collections import Counter
 from datetime import datetime, timezone
 import fnmatch
 import hashlib
@@ -684,7 +685,18 @@ def _load_state(state_path: Path) -> dict[str, Any]:
                 and len(k) == 3
                 and isinstance(k[1], int)
             ]
-            files[rel] = {"active_findings": active, "emitted_keys": emitted}
+            stop_reported = [
+                [str(k[0]), int(k[1]), str(k[2])]
+                for k in (rec.get("stop_reported_keys") or [])
+                if isinstance(k, list)
+                and len(k) == 3
+                and isinstance(k[1], int)
+            ]
+            files[rel] = {
+                "active_findings": active,
+                "emitted_keys": emitted,
+                "stop_reported_keys": stop_reported,
+            }
     return {"files": files, "updated_at": str(raw.get("updated_at", ""))}
 
 
@@ -989,6 +1001,7 @@ def run_auto_lint(
             state["files"][relpath] = {
                 "active_findings": all_findings,
                 "emitted_keys": [[r, ln, h] for r, ln, h in updated_emitted],
+                "stop_reported_keys": [],
             }
         state["updated_at"] = now_iso
         return run_blocks, run_events, run_flagged
@@ -1038,6 +1051,114 @@ def run_auto_lint(
     }
 
 
+def record_stop_summary(
+    repo_root: Path,
+    session_id: str = "",
+    *,
+    max_chars: int = 350,
+) -> dict[str, Any]:
+    """Log unaddressed active findings at Stop (deduplicated) and return 1-line summary."""
+    if os.environ.get("MYCELIUM_AUTO_LINT", "1").strip() != "1":
+        return {"status": "disabled", "unresolved_count": 0, "summary_line": ""}
+    try:
+        resolved_root = repo_root.resolve()
+    except OSError:
+        return {"status": "invalid_root", "unresolved_count": 0, "summary_line": ""}
+
+    mycelium_dir = resolved_root / ".mycelium"
+    if _safe_is_symlink(repo_root) or _safe_is_symlink(mycelium_dir) or not mycelium_dir.is_dir():
+        return {"status": "no_state", "unresolved_count": 0, "summary_line": ""}
+
+    sid = _sanitize_session_id(session_id)
+    state_dir = (mycelium_dir / "sessions" / sid) if sid else mycelium_dir
+    if _path_has_symlink_component(state_dir, stop_at=resolved_root):
+        return {"status": "symlink_refused", "unresolved_count": 0, "summary_line": ""}
+    state_path = state_dir / "auto-lint-state.json"
+    events_path = state_dir / "auto-lint-events.jsonl"
+    if _safe_is_symlink(state_path) or not state_path.is_file() or _safe_is_symlink(events_path):
+        return {"status": "no_state", "unresolved_count": 0, "summary_line": ""}
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    newly_unaddressed: list[tuple[str, str, int]] = []
+    stop_events: list[dict[str, Any]] = []
+
+    try:
+        with durable_path_lock(state_path, root=resolved_root, timeout=3.0):
+            fresh_state = _load_state(state_path)
+            files = fresh_state.get("files") or {}
+            for relpath in sorted(files):
+                rec = files[relpath]
+                active = rec.get("active_findings") or []
+                if not active:
+                    continue
+                target_file = resolved_root / relpath
+                if (
+                    _path_has_symlink_component(target_file, stop_at=resolved_root)
+                    or not target_file.is_file()
+                ):
+                    continue
+                reported_set = {
+                    (str(k[0]), int(k[1]), str(k[2]))
+                    for k in (rec.get("stop_reported_keys") or [])
+                    if isinstance(k, list) and len(k) == 3 and isinstance(k[1], int)
+                }
+                for f in active:
+                    key = _finding_key(f)
+                    if key not in reported_set:
+                        reported_set.add(key)
+                        rule = str(f["rule"])
+                        line_no = int(f["line"])
+                        newly_unaddressed.append((relpath, rule, line_no))
+                        stop_events.append(
+                            {
+                                "ts": now_iso,
+                                "session_id": sid or "shared",
+                                "event": "unresolved_at_stop",
+                                "relpath": relpath,
+                                "rule": rule,
+                                "line": line_no,
+                            }
+                        )
+                rec["stop_reported_keys"] = [
+                    [r, ln, h] for r, ln, h in sorted(reported_set)
+                ]
+            if stop_events:
+                fresh_state["updated_at"] = now_iso
+                atomic_write_text(
+                    state_path,
+                    json.dumps(fresh_state, indent=2) + "\n",
+                    root=resolved_root,
+                )
+                _append_events(events_path, stop_events)
+    except (OSError, LockError, ValueError):
+        return {"status": "lock_error", "unresolved_count": 0, "summary_line": ""}
+
+    if not newly_unaddressed:
+        return {"status": "clean", "unresolved_count": 0, "summary_line": ""}
+
+    rule_counts = Counter(rule for _, rule, _ in newly_unaddressed)
+    files_count = len({rel for rel, _, _ in newly_unaddressed})
+    rules_part = ", ".join(
+        f"{rule} x{cnt}"
+        for rule, cnt in sorted(rule_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:4]
+    )
+    first_rel, _, first_line = newly_unaddressed[0]
+    raw_line = (
+        f"MYCELIUM AUTO-LINT SUMMARY: {len(newly_unaddressed)} unaddressed scilintr "
+        f"finding(s) in {files_count} file(s) ({rules_part}; e.g. {first_rel}:{first_line}). "
+        "Fix or waive with # ANALYSIS_OK[rule]: <reason>."
+    )
+    summary_line = hb.budget_channel(raw_line, max(40, int(max_chars)), marker="...")
+    return {
+        "status": "unresolved",
+        "unresolved_count": len(newly_unaddressed),
+        "file_count": files_count,
+        "rules": dict(rule_counts),
+        "events_written": len(stop_events),
+        "summary_line": summary_line,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Diff-scoped auto-scilintr PostToolUse hook."
@@ -1045,6 +1166,15 @@ def main() -> None:
     sub = parser.add_subparsers(dest="cmd", required=True)
     p_hook = sub.add_parser("hook", help="Handle one PostToolUse hook payload on stdin.")
     p_hook.add_argument("--event", default=None)
+
+    p_stop = sub.add_parser(
+        "stop-summary",
+        help="Record unresolved active findings at Stop and emit a 1-line summary.",
+    )
+    p_stop.add_argument("--repo", type=Path, default=Path.cwd())
+    p_stop.add_argument("--session-id", default="")
+    p_stop.add_argument("--max-chars", type=int, default=350)
+    p_stop.add_argument("--json", action="store_true")
 
     args = parser.parse_args()
     if args.cmd == "hook":
@@ -1059,6 +1189,16 @@ def main() -> None:
         except Exception as exc:  # fail-open hook boundary
             sys.stderr.write(f"auto_lint hook error: {exc}\n")
             sys.exit(1)
+    elif args.cmd == "stop-summary":
+        res = record_stop_summary(
+            args.repo,
+            args.session_id,
+            max_chars=args.max_chars,
+        )
+        if args.json:
+            sys.stdout.write(json.dumps(res, indent=2) + "\n")
+        elif res.get("summary_line"):
+            sys.stdout.write(res["summary_line"] + "\n")
 
 
 if __name__ == "__main__":

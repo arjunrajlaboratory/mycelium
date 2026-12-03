@@ -214,9 +214,9 @@ def _extract_learnings_metadata(learnings_path: Path, repo_root: Path) -> list[d
                 status = "archived"
 
         tags = [
-            t.strip()
+            t.strip().strip("*`").strip()
             for t in str(entry.get("tags_raw") or "").split(",")
-            if t.strip()
+            if t.strip().strip("*`").strip()
         ]
         mitigation_type = dr.normalize_mitigation_type(str(entry.get("mitigation_type") or ""))
 
@@ -261,10 +261,11 @@ def _is_covered(rec: dict[str, Any], covered: set[str]) -> bool:
     return bool(_entry_keys(rec) & covered)
 
 
-def _sort_key(item: dict[str, Any]) -> tuple[int, float, str]:
+def _sort_key(item: dict[str, Any]) -> tuple[int, float, int, str]:
     return (
         -int(item.get("priority", 0)),
         -float(item.get("score", 0.0)),
+        -_date_sort_score(str(item.get("date") or "")),
         str(item.get("entry_id") or item.get("id") or ""),
     )
 
@@ -461,6 +462,12 @@ def _build_queue_data(
     dismissed_clean = dict(existing_dismissed)
     active_items = [it for it in all_items if it["id"] not in dismissed_clean]
     total_pending = len(active_items)
+    shipped_count = sum(1 for r in records if r.get("has_shipped"))
+    counts_by_source = {
+        "recall_violated": sum(1 for it in active_items if it.get("source") == "recall_violated"),
+        "recurring_cluster": sum(1 for it in active_items if it.get("source") == "recurring_cluster"),
+        "unshipped_candidate": sum(1 for it in active_items if it.get("source") == "unshipped_candidate"),
+    }
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -468,6 +475,8 @@ def _build_queue_data(
         "learnings_sig": learnings_sig,
         "ledger_sig": ledger_sig,
         "recurrence_total_entries": len(records),
+        "shipped_count": shipped_count,
+        "counts_by_source": counts_by_source,
         "total_pending": total_pending,
         "items": active_items[:MAX_STORED_ITEMS],
         "dismissed": dismissed_clean,
@@ -503,6 +512,7 @@ def refresh_queue(repo_root: Path, *, force: bool = False) -> dict[str, Any]:
             and existing.get("learnings_sig") == learnings_sig
             and existing.get("ledger_sig") == ledger_sig
             and isinstance(existing.get("items"), list)
+            and isinstance(existing.get("shipped_count"), int)
         ):
             return {
                 **existing,
@@ -523,6 +533,7 @@ def refresh_queue(repo_root: Path, *, force: bool = False) -> dict[str, Any]:
                 and existing.get("learnings_sig") == learnings_sig
                 and existing.get("ledger_sig") == ledger_sig
                 and isinstance(existing.get("items"), list)
+                and isinstance(existing.get("shipped_count"), int)
             ):
                 return {
                     **existing,

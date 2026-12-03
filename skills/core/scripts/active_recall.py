@@ -2161,6 +2161,43 @@ def _note_pending_event(
         return
 
 
+def note_pre_tool_use_for_pending(
+    repo_root: Path,
+    *,
+    session_id: str,
+    tool_name: str,
+    tool_input: dict[str, Any],
+    cwd: str = "",
+) -> bool:
+    """Record pre-edit file digests or freeze pre-run state when recovery is pending."""
+    if os.environ.get("MYCELIUM_ACTIVE_RECALL", "1").strip() != "1":
+        return False
+    sentinel_path = repo_root / PENDING_SENTINEL_REL
+    try:
+        if sentinel_path.is_symlink() or not sentinel_path.is_file():
+            return False
+    except OSError:
+        return False
+    if not isinstance(tool_input, dict):
+        return False
+    cwd_hint = cwd or str(repo_root)
+    snap = edit_target_paths(tool_name, tool_input, repo_root, cwd_hint)
+    own = ""
+    if not snap and isinstance(tool_input.get("command"), str):
+        snap = bash_snapshot_paths(tool_input["command"], repo_root, cwd_hint)
+        own = command_identity(tool_input["command"], cwd=cwd_hint, repo_root=repo_root)
+    if not (snap or own):
+        return False
+    _note_pending_event(
+        repo_root,
+        {"session_id": _sanitize_session_id(session_id)},
+        snapshot_paths=snap,
+        snapshot_exclude_identity=own,
+        freeze_identity=own,
+    )
+    return True
+
+
 def _resolve_pending_recovery_if_active(
     repo_root: Path,
     parsed: dict[str, Any],

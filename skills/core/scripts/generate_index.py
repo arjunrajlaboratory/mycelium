@@ -487,10 +487,11 @@ def update_index_counts_only(living_dir: Path) -> None:
 # --summary-heuristic helpers (no LLM)
 # ---------------------------------------------------------------------------
 
-# Matches lines like "**Tags**: foo, bar", "Tags: [foo, bar]", "Tags: foo".
-# The [\s>]* prefix allows blockquoted entries.
+# Matches lines like "**Tags**: foo, bar", "- **Tags:** foo, bar", "Tags: [foo, bar]", "Tags: foo".
+# The [\s>]* prefix allows blockquoted entries and optional bullet markers.
 _TAG_LINE_RE = re.compile(
-    r"^[\s>]*\*?\*?Tags\*?\*?\s*:\s*(.+?)\s*$", re.IGNORECASE
+    r"^[\s>]*(?:[-*]\s+)?(?:\*\*Tags\s*:\*\*|\*Tags\s*:\*|\*{0,2}Tags\*{0,2}\s*:)\s*(.+?)\s*$",
+    re.IGNORECASE,
 )
 # An entry heading leads with its date, in either the documented
 # ``[YYYY-MM-DD]`` form or the bare form used by older initialized repositories.
@@ -532,7 +533,7 @@ def parse_tag_line(text: str) -> list[str]:
         raw = raw[1:-1].strip()
     if not raw:
         return []
-    return [t.strip() for t in raw.split(",") if t.strip()]
+    return [t.strip().strip("*`").strip() for t in raw.split(",") if t.strip().strip("*`").strip()]
 
 
 def collect_entries(path: Path, file_type: str, prefix: str) -> list[dict]:
