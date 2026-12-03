@@ -12,6 +12,8 @@ import time
 
 import pytest
 
+pytestmark = pytest.mark.platform
+
 _SCRIPT_DIR = Path(__file__).resolve().parent
 _PLUGIN_ROOT = _SCRIPT_DIR.parents[2]
 _HOOKS_DIR = _SCRIPT_DIR.parent / "hooks"
