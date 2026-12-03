@@ -19,7 +19,7 @@ fi
 
 HOOK_NAME="${1:-}"
 case "$HOOK_NAME" in
-  mycelium-health.sh|mycelium-active-recall.sh|mycelium-post-action.sh|mycelium-data-tracker.sh|mycelium-activity-tracker.sh|mycelium-io-observer.sh|mycelium-data-lineage-stop.sh|mycelium-stop-check.sh)
+  mycelium-health.sh|mycelium-active-recall.sh|mycelium-auto-lint.sh|mycelium-post-action.sh|mycelium-data-tracker.sh|mycelium-activity-tracker.sh|mycelium-io-observer.sh|mycelium-data-lineage-stop.sh|mycelium-stop-check.sh)
     ;;
   *)
     printf 'Unknown Mycelium Codex hook: %s\n' "$HOOK_NAME" >&2
@@ -40,8 +40,16 @@ fi
 if [[ "$HOOK_NAME" == "mycelium-active-recall.sh" && "${MYCELIUM_ACTIVE_RECALL:-1}" != "1" ]]; then
   exit 0
 fi
+if [[ "$HOOK_NAME" == "mycelium-auto-lint.sh" && "${MYCELIUM_AUTO_LINT:-1}" != "1" ]]; then
+  exit 0
+fi
 
 INPUT=$(cat)
+if [[ "$HOOK_NAME" == "mycelium-auto-lint.sh" ]]; then
+  if [[ -z "$INPUT" ]] || ! [[ "$INPUT" =~ \.(py|[Rr])([^A-Za-z0-9_]|$) ]]; then
+    exit 0
+  fi
+fi
 if [[ "$HOOK_NAME" == "mycelium-active-recall.sh" ]]; then
   if [[ -z "$INPUT" ]]; then
     exit 0

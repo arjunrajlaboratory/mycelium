@@ -60,7 +60,7 @@ After approving the hooks (below), start a new task. Codex can invoke the
 bundled skills implicitly, through the plugin picker, or explicitly by skill
 name.
 
-Before the first Mycelium task, approve all twelve Mycelium plugin hooks with
+Before the first Mycelium task, approve all thirteen Mycelium plugin hooks with
 the four steps under "Approve after the first start" below, so the approved
 `SessionStart` hook is present from process startup. The hooks are bundled
 with the plugin and resolve through Codex's dynamic `PLUGIN_ROOT`; they do not
@@ -99,12 +99,12 @@ That changed the installed contents and voided any approval given before it.
 So, after `codex plugin add`:
 
 1. Fully quit the desktop app if it is running, then open it.
-2. Trust the twelve Mycelium hooks, and only those (see "Where to approve").
+2. Trust the thirteen Mycelium hooks, and only those (see "Where to approve").
 3. Fully quit and reopen the app, and restart any open Codex CLI sessions.
 4. Confirm that the Mycelium hooks are still trusted: in Settings → Hooks, the
    Mycelium hooks under From Plugins should need no review (other hooks you
    left pending don't matter), and `hooks/list` from `codex app-server` for
-   your project should list all twelve `mycelium@mycelium` hooks, each with
+   your project should list all thirteen `mycelium@mycelium` hooks, each with
    `trustStatus` `trusted`.
 
 In that observation, the installed copy then stayed the same across restarts
@@ -220,7 +220,7 @@ unchanged and are prompted once when starting a multi-conclusion analysis,
 report, or findings crystallization.
 
 **Codex hook approval:** if you did not approve the plugin hooks during
-installation, trust all twelve Mycelium command hooks now with the four steps
+installation, trust all thirteen Mycelium command hooks now with the four steps
 under "Approve after the first start" above, and confirm with `hooks/list`.
 You can open `/hooks` in a current CLI (run `codex update` if it is absent) to
 look at them, but on Codex 0.169.0 approving there saved incomplete approvals
@@ -363,7 +363,7 @@ Every directory has a descriptive manifest — a registry of its contents with s
 
 ## Hooks — Automated Enforcement
 
-Mycelium ships ten hook scripts and registers the supported subset for each host:
+Mycelium ships eleven hook scripts and registers the supported subset for each host:
 
 | Hook | Event | Purpose |
 |------|-------|---------|
@@ -371,6 +371,7 @@ Mycelium ships ten hook scripts and registers the supported subset for each host
 | `mycelium-active-recall.sh` | UserPromptSubmit; PreToolUse; PostToolUse (errors & recovery); PostToolUseFailure; Stop | Retrieves relevant repo rules/lessons via FTS5/BM25 (`MYCELIUM_ACTIVE_RECALL=1` default), attributes outcomes into `.mycelium/recall-ledger.json`, and supports opt-in parent/global recall |
 | `mycelium-post-action.sh` | PostToolUse (shell) | Detects code execution (Python/R/Jupyter, plus shell-script, Snakemake, DVC, Slurm `sbatch`, and Nextflow runs) and injects the full 10-step post-action protocol. Debounced per work cycle. |
 | `mycelium-activity-tracker.sh` | PostToolUse (file edits) | Silently tracks file modifications so edit-only sessions are also enforced |
+| `mycelium-auto-lint.sh` | PostToolUse (file edits) | Runs diff-scoped `scilintr` on edited `.py`/`.R`/`.r` analysis files when opted in via `.living/linters.json` (`setup_linters.py enable`) and installed (`MYCELIUM_AUTO_LINT=0` or `setup_linters.py disable` to disable). Fails open |
 | `mycelium-read-tracker.sh` | PostToolUse (Read) | Logs `.living/` file access for consumption telemetry |
 | `mycelium-stop-check.sh` | Stop | Serializes data-lineage consolidation, auto-finalizes session logs, blocks session end if `.living/` wasn't updated after significant work, reminds about session summary |
 | `mycelium-io-observer.sh` | PreToolUse (shell, file edits); PostToolUse (file edits; Claude also PostToolUseFailure) | Before each shell call, takes a stat snapshot of the watched repository scope; the shell PostToolUse (and, on Claude, PostToolUseFailure) diffs it to record which files were created, modified, or deleted during the call, for data lineage. These are changes observed while the call ran, not proof that it caused them; overlapping hooked calls are flagged. File-edit calls are only journaled (start and end), so overlapping calls can be flagged; they get no snapshot. Silent; never blocks a tool call. |
@@ -387,7 +388,7 @@ Claude hooks are registered per repository by `init_repo.py`. Codex hooks are
 bundled once with the plugin in `hooks/hooks.json`; a small dispatcher no-ops
 outside Mycelium repositories, refreshes `.mycelium/plugin-root`, and invokes
 the shared scripts through Codex's dynamic `PLUGIN_ROOT`. Codex users must
-trust all twelve Mycelium command hooks (from the desktop app on Codex 0.169.0,
+trust all thirteen Mycelium command hooks (from the desktop app on Codex 0.169.0,
 after its first start following the install; see "Approve after the first
 start"), and repeat this after every Mycelium upgrade or reinstall. Codex exposes shell and unified-exec work
 under the `Bash` matcher and file edits as `apply_patch`; read telemetry is

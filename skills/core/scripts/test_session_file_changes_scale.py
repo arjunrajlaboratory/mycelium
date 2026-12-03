@@ -835,3 +835,45 @@ def test_content_budget_caps_reads_from_a_growing_file(
     assert bytes_read <= 1
     if phase == "snapshot":
         assert fingerprint is None
+
+
+def test_overflow_dirs_detects_edits_in_persistent_and_total_cap_dirs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Edits/additions inside dir_cap and total_cap overflow_dirs must be reported without file opens."""
+    repo = _repo(tmp_path)
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "3")
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_TOTAL_FILE_CAP", "4")
+
+    # Alphabetical order of new candidates:
+    #   dir_a (1 file) -> expanded (total_expanded=1, remaining=3 >= dir_cap=3)
+    #   dir_b (5 files) -> exceeds dir_cap -> overflow reason="dir_cap"
+    #   dir_c (2 files) -> expanded (total_expanded=3, remaining=1 < dir_cap=3)
+    #   dir_d (2 files) -> exceeds remaining total_cap (1) -> overflow reason="total_cap"
+    for name, count in (("dir_a", 1), ("dir_b", 5), ("dir_c", 2), ("dir_d", 2)):
+        d = repo / name
+        d.mkdir()
+        for i in range(count):
+            (d / f"f{i}.txt").write_text(f"{name}-{i}\n", encoding="utf-8")
+    time.sleep(0.02)
+
+    _no_racy_margin(monkeypatch)
+    baseline = build_snapshot(repo)
+    assert baseline["overflow_dirs"]["dir_b/"]["reason"] == "dir_cap"
+    assert baseline["overflow_dirs"]["dir_d/"]["reason"] == "total_cap"
+
+    # Untouched tree must still report 0 changes and perform 0 file opens in overflow dirs
+    spy_clean = _ReadSpy(monkeypatch, repo / "dir_d")
+    assert collect_changes(repo, baseline) == []
+    assert spy_clean.opened == []
+
+    # Mutate an existing file inside total_cap dir_d AND add a new file inside dir_cap dir_b
+    time.sleep(0.02)
+    (repo / "dir_d" / "f0.txt").write_text("dir_d-0-edited-in-place\n", encoding="utf-8")
+    (repo / "dir_b" / "f99.txt").write_text("dir_b-new\n", encoding="utf-8")
+
+    spy_d = _ReadSpy(monkeypatch, repo / "dir_d")
+    changes = collect_changes(repo, baseline)
+    assert spy_d.opened == []
+    assert "dir_b/" in changes
+    assert "dir_d/" in changes

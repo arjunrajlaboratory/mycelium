@@ -2468,3 +2468,35 @@ else:
 print(json.dumps(payload))
 PY
 }
+
+# Walk up from $1 looking for a non-symlink repo root with both .living/ and
+# .mycelium/ directories, stopping at .git, /, or $HOME.
+mycelium_find_repo_root_with_mycelium() {
+  local dir="$1"
+  local parent=""
+  local home_dir="${HOME:-}"
+  while [[ "$dir" == */ && "$dir" != "/" ]]; do
+    dir="${dir%/}"
+  done
+  while [[ "$home_dir" == */ && "$home_dir" != "/" ]]; do
+    home_dir="${home_dir%/}"
+  done
+  while [[ -n "$dir" && "$dir" != "/" && "$dir" != "$home_dir" ]]; do
+    if [[ -d "$dir/.living" && ! -L "$dir/.living" ]]; then
+      if [[ -d "$dir/.mycelium" && ! -L "$dir/.mycelium" ]]; then
+        printf '%s' "$dir"
+        return 0
+      fi
+      return 1
+    fi
+    if [[ -e "$dir/.git" || -L "$dir/.git" ]]; then
+      return 1
+    fi
+    parent="${dir%/*}"
+    if [[ "$parent" == "$dir" ]]; then
+      break
+    fi
+    dir="$parent"
+  done
+  return 1
+}

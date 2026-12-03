@@ -43,9 +43,13 @@ if str(_SCRIPT_DIR) not in sys.path:
 import memory_index  # noqa: E402
 from mycelium_locks import (  # noqa: E402
     LockError,
+    _VALID_SESSION_ID_RE,
     atomic_write_text,
     coordination_root_for,
     durable_path_lock,
+    path_has_symlink_component as _path_has_symlink_component,
+    safe_is_symlink as _safe_is_symlink,
+    sanitize_session_id as _validate_session_id,
 )
 
 LEDGER_SCHEMA_VERSION = "3"
@@ -68,45 +72,8 @@ ESCALATION_LABELS = (
     "none",
 )
 
-_VALID_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
-
-
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _safe_is_symlink(path: Path) -> bool:
-    try:
-        return path.is_symlink()
-    except OSError:
-        return True
-
-
-def _path_has_symlink_component(path: Path, stop_at: Path | None = None) -> bool:
-    cur = path
-    resolved_stop = stop_at.resolve() if stop_at is not None else None
-    while True:
-        if _safe_is_symlink(cur):
-            return True
-        if resolved_stop is not None:
-            try:
-                if cur == stop_at or cur.resolve() == resolved_stop:
-                    break
-            except OSError:
-                break
-        if cur.parent == cur:
-            break
-        cur = cur.parent
-    return False
-
-
-def _validate_session_id(session_id: str | None) -> str:
-    text = (session_id or "").strip()
-    if not text or not _VALID_SESSION_ID_RE.match(text):
-        return ""
-    if ".." in text or "/" in text or "\\" in text:
-        return ""
-    return text
 
 
 def find_repo_root(start: Path) -> Path | None:

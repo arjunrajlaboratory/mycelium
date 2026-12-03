@@ -761,6 +761,7 @@ def find_mycelium_hooks_dir() -> Path | None:
 MYCELIUM_HOOK_BASENAMES = {
     "mycelium-health.sh",
     "mycelium-active-recall.sh",
+    "mycelium-auto-lint.sh",
     "mycelium-post-action.sh",
     "mycelium-stop-check.sh",
     "mycelium-activity-tracker.sh",
@@ -793,6 +794,7 @@ CLAUDE_HOOK_SPECS = (
     ("PostToolUseFailure", CLAUDE_EDIT_TOOLS_MATCHER, "mycelium-io-observer.sh"),
     ("PreToolUse", f"Bash|{CLAUDE_EDIT_TOOLS_MATCHER}", "mycelium-active-recall.sh"),
     ("PostToolUse", "Bash", "mycelium-active-recall.sh"),
+    ("PostToolUse", CLAUDE_EDIT_TOOLS_MATCHER, "mycelium-auto-lint.sh"),
     ("PostToolUseFailure", "Bash", "mycelium-active-recall.sh"),
     ("Stop", "", "mycelium-stop-check.sh"),
     ("Stop", "", "mycelium-active-recall.sh"),
@@ -1222,6 +1224,21 @@ def install_claude_hooks(target_dir: Path):
         catch_all["hooks"].append(_hook_entry(active_recall_hook))
         print("  Registered: Active Recall → mycelium-active-recall.sh")
 
+    # --- PostToolUse: mycelium-auto-lint.sh (edit tools) ---
+    auto_lint_hook = str(hooks_dir / "mycelium-auto-lint.sh")
+    if (hooks_dir / "mycelium-auto-lint.sh").exists() and not any(
+        _has_hook(groups, "mycelium-auto-lint.sh") for groups in hooks.values()
+    ):
+        edit_entry = next(
+            (e for e in post_tool if e.get("matcher") == CLAUDE_EDIT_TOOLS_MATCHER),
+            None,
+        )
+        if edit_entry is None:
+            edit_entry = {"matcher": CLAUDE_EDIT_TOOLS_MATCHER, "hooks": []}
+            post_tool.append(edit_entry)
+        edit_entry["hooks"].append(_hook_entry(auto_lint_hook))
+        print("  Registered: PostToolUse (edit tools) → mycelium-auto-lint.sh")
+
     # Older installs may have a valid script under the wrong matcher or event.
     # Normalize after filling gaps so migration both detects and repairs them.
     _normalize_claude_hook_locations(hooks)
@@ -1310,7 +1327,7 @@ def install_codex_hooks(target_dir: Path):
     print(
         "  Codex action required after plugin install or upgrade: fully quit "
         "the Codex desktop app if it is running and open it again, then trust "
-        "all twelve Mycelium hooks (only "
+        "all thirteen Mycelium hooks (only "
         "the mycelium@mycelium ones), then exit Codex and restart it. On "
         "Codex 0.169.0 the first desktop-app start after an install changed "
         "the installed plugin and voided earlier approval, and the CLI's "

@@ -31,7 +31,12 @@ if str(_SCRIPT_DIR) not in sys.path:
 
 import hook_budget as hb  # noqa: E402
 import memory_index as mi  # noqa: E402
-from mycelium_locks import LockError, atomic_write_text, durable_path_lock  # noqa: E402
+from mycelium_locks import (  # noqa: E402
+    LockError,
+    atomic_write_text,
+    durable_path_lock,
+    find_living_repo_root as _shared_find_living_repo_root,
+)
 
 DEFAULT_TURN_MAX_CHARS = 1600
 DEFAULT_ANCHOR_MAX_CHARS = 1200
@@ -183,25 +188,7 @@ def _env_int(name: str, default: int) -> int:
 
 def _find_living_repo_root(cwd: Path) -> Path | None:
     """Walk up from cwd looking for a non-symlink `.living/` directory, stopping at `.git`."""
-    try:
-        cur = Path(os.path.abspath(cwd))
-    except OSError:
-        return None
-    for candidate in (cur, *cur.parents):
-        living = candidate / ".living"
-        git_marker = candidate / ".git"
-        try:
-            if living.is_symlink():
-                return None
-            if living.is_dir():
-                if candidate.is_symlink():
-                    return None
-                return candidate
-            if git_marker.exists() or git_marker.is_symlink():
-                return None
-        except OSError:
-            return None
-    return None
+    return _shared_find_living_repo_root(cwd, resolve_cwd=False)
 
 
 def _is_internal_path(raw_path: str, repo_root: Path | None = None) -> bool:
@@ -2382,6 +2369,14 @@ def _run_stop_attribution(
             mi.build_index(living_dir, db_p)
     except Exception:
         pass
+
+    if os.environ.get("MYCELIUM_HARDENING_QUEUE", "1").strip() == "1":
+        try:
+            import hardening_queue as hq
+
+            hq.refresh_queue(repo_root)
+        except Exception:
+            pass
 
     evaluated = attr.get("evaluated") or []
     post_errors = [e for e in evaluated if e.get("outcome") == "post_injection_error"]

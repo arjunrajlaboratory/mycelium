@@ -1570,6 +1570,40 @@ def parse_living_entries(living_dir: Path) -> list[dict[str, Any]]:
     return entries
 
 
+sanitize_store_slug = _sanitize_store_slug
+parse_authored_status = _parse_authored_status
+extract_field_value = _extract_field_value
+
+
+def parse_learnings_entries(
+    learnings_path: Path, repo_root: Path | None = None
+) -> list[dict[str, Any]]:
+    """Parse ``.living/learnings.md`` with canonical keys and supersession resolution."""
+    if not learnings_path.is_file() or learnings_path.is_symlink():
+        return []
+    entries, _ = _parse_single_file(learnings_path, "learnings", "L", repo_tree=None)
+    if not entries:
+        return []
+    resolve_supersessions(entries)
+
+    resolved_root = (
+        repo_root if repo_root is not None else learnings_path.resolve().parents[1]
+    )
+    store_slug = _sanitize_store_slug(resolved_root.name)
+    seen_stable: dict[str, int] = {}
+    for entry in entries:
+        base_sid = str(
+            entry.get("stable_id")
+            or compute_stable_id("learnings", entry["title"], entry["date"])
+        )
+        cnt = seen_stable.get(base_sid, 0) + 1
+        seen_stable[base_sid] = cnt
+        sid = base_sid if cnt == 1 else f"{base_sid}-{cnt}"
+        entry["stable_id"] = sid
+        entry["canonical_key"] = make_canonical_key("local", store_slug, sid)
+    return entries
+
+
 def default_db_path(living_dir: Path) -> Path:
     return living_dir.resolve().parent / ".mycelium" / "memory-index.sqlite"
 

@@ -19,36 +19,6 @@ if [[ -z "$INPUT" ]]; then
   exit 0
 fi
 
-_find_repo_root_with_mycelium() {
-  local dir="$1"
-  local parent=""
-  local home_dir="${HOME:-}"
-  while [[ "$dir" == */ && "$dir" != "/" ]]; do
-    dir="${dir%/}"
-  done
-  while [[ "$home_dir" == */ && "$home_dir" != "/" ]]; do
-    home_dir="${home_dir%/}"
-  done
-  while [[ -n "$dir" && "$dir" != "/" && "$dir" != "$home_dir" ]]; do
-    if [[ -d "$dir/.living" && ! -L "$dir/.living" ]]; then
-      if [[ -d "$dir/.mycelium" && ! -L "$dir/.mycelium" ]]; then
-        printf '%s' "$dir"
-        return 0
-      fi
-      return 1
-    fi
-    if [[ -e "$dir/.git" || -L "$dir/.git" ]]; then
-      return 1
-    fi
-    parent="${dir%/*}"
-    if [[ "$parent" == "$dir" ]]; then
-      break
-    fi
-    dir="$parent"
-  done
-  return 1
-}
-
 _extract_session_id() {
   if [[ "$INPUT" =~ \"(session_id|sessionId)\"[[:space:]]*:[[:space:]]*\"([^\"]+)\" ]]; then
     printf '%s' "${BASH_REMATCH[2]}"
@@ -122,11 +92,23 @@ else
 fi
 
 if [[ "$_RC" -ne 0 ]] || [[ -n "$_ERR_FILE" && -s "$_ERR_FILE" ]]; then
+  if ! declare -F mycelium_find_repo_root_with_mycelium >/dev/null 2>&1 && [[ -f "$HERE/mycelium-hook-lib.sh" ]]; then
+    source "$HERE/mycelium-hook-lib.sh" 2>/dev/null || true
+  fi
   _LOG_ROOT=""
-  if _LOG_ROOT=$(_find_repo_root_with_mycelium "$PWD"); then
-    :
-  elif [[ "$INPUT" =~ \"cwd\"[[:space:]]*:[[:space:]]*\"([^\"\\]+)\" ]]; then
-    _LOG_ROOT=$(_find_repo_root_with_mycelium "${BASH_REMATCH[1]}" || true)
+  if declare -F mycelium_find_repo_root_with_mycelium >/dev/null 2>&1; then
+    if _LOG_ROOT=$(mycelium_find_repo_root_with_mycelium "$PWD"); then
+      :
+    elif [[ "$INPUT" =~ \"cwd\"[[:space:]]*:[[:space:]]*\"([^\"\\]+)\" ]]; then
+      _LOG_ROOT=$(mycelium_find_repo_root_with_mycelium "${BASH_REMATCH[1]}" || true)
+    fi
+  else
+    for _CAND in "$PWD" "$([[ "$INPUT" =~ \"cwd\"[[:space:]]*:[[:space:]]*\"([^\"\\]+)\" ]] && printf '%s' "${BASH_REMATCH[1]}")"; do
+      if [[ -n "$_CAND" && -d "$_CAND/.living" && ! -L "$_CAND/.living" && -d "$_CAND/.mycelium" && ! -L "$_CAND/.mycelium" ]]; then
+        _LOG_ROOT="$_CAND"
+        break
+      fi
+    done
   fi
   if [[ -n "$_LOG_ROOT" ]]; then
     _LOG_PATH="$_LOG_ROOT/.mycelium/last-recall-error.log"
