@@ -152,9 +152,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   PreToolUse interval, the App and `agy` callback, the early close at a later
   PreToolUse, Stop recovery and the IDE PostToolUse), so the command's write
   is `shared`. A folder that does not exist yet is judged by the spelling
-  that will create it. Activity credit is unchanged and still follows the
-  path's spelling, as the shared activity tracker does. No migration is
-  needed.
+  that will create it. The observer skips only folders, so an edit of a
+  root-level file or link named `.living` or `.mycelium` is observed too.
+  Activity credit is unchanged and still follows the path's spelling, as the
+  shared activity tracker does. No migration is needed.
 
 ## [0.11.0] - 2026-11-29
 

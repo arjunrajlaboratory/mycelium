@@ -166,13 +166,17 @@ def protected_part(root, relative, names=PROTECTED, by_spelling=True):
     also judges by spelling. Without it (``edit_unobserved``) the answer follows only the
     directory's name on disk, which is what the command observer's walk compares with its
     excluded names: `.living` reaching a directory stored as `.Living` does not count. A
-    directory that does not exist yet is created under the spelling the path uses."""
+    directory that does not exist yet is created under the spelling the path uses. The walk
+    excludes only directories, so without ``by_spelling`` a file or link of that name (or the
+    path naming one) is walked like any other file and does not count either."""
     parts = Path(relative).parts
     if not parts:
         return True
     first = parts[0]
     if by_spelling and first in names:
         return True
+    if not by_spelling and len(parts) == 1:
+        return False  # the path names `.living` itself: a file there is walked
     folded = first.casefold()
     if folded not in {name.casefold() for name in names}:
         return False
@@ -182,6 +186,8 @@ def protected_part(root, relative, names=PROTECTED, by_spelling=True):
         return first in names  # nothing there yet: a new directory of that spelling
     except OSError:
         return False
+    if not by_spelling and not stat.S_ISDIR(reached.st_mode):
+        return False  # a file, or a link the walk lists but never follows
     try:
         return any(name in names and name.casefold() == folded
                    and os.path.samestat(reached, os.lstat(Path(root) / name))

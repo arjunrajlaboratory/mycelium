@@ -697,6 +697,55 @@ def test_app_edit_spelled_as_living_into_a_capitalized_directory_is_closed_early
     assert ag.close_settled_app_edits(CID, root, [root], session, 0, 9, time.monotonic() + 1.5) == [7]
 
 
+def test_edit_unobserved_observes_a_file_or_link_named_like_a_protected_folder(tmp_path):
+    """The walk excludes `.living` and `.mycelium` only as directories: a file of that name is
+    listed, and a link of that name is listed but never followed, so whatever it points at in
+    the project is walked under its own name. An edit of either keeps its interval. Credit is
+    unchanged, by spelling."""
+    root = tmp_path / "root"
+    (root / "data").mkdir(parents=True)
+    assert not ag.edit_unobserved(root, Path(".mycelium"))  # would create a file of that name
+    (root / ".mycelium").write_text("not a directory")
+    assert not ag.edit_unobserved(root, Path(".mycelium"))
+    (root / ".living").symlink_to("data", target_is_directory=True)
+    assert not ag.edit_unobserved(root, Path(".living/notes.md"))
+    assert ag.protected_part(root, Path(".living/notes.md"))
+    (root / "data" / "notes.md").write_text("x")
+    entries = io.walk(root).entries
+    assert {".mycelium", ".living", "data/notes.md"} <= set(entries), entries
+    (root / ".living").unlink()
+    (root / ".living").mkdir()
+    assert ag.edit_unobserved(root, Path(".living/notes.md"))
+
+
+def test_ide_living_edit_beside_a_command_is_never_claimed_through_a_scope_root(project):
+    """A `root .living` line in `.mycelium/io/scope` makes the walk list `.living`, where an edit
+    opens no interval, but the observer judges each change by `watch_status`, which never
+    watches `.living`: the change is a coverage change, never a write the command can claim."""
+    home, repo = project
+    (repo / ".mycelium" / "io").mkdir(parents=True, exist_ok=True)
+    (repo / ".mycelium" / "io" / "scope").write_text("root .living\n")
+    transcript, payload = native(home, repo)
+    ag.dispatch("PreInvocation", payload)
+    run_wrapper(json.dumps(dict(payload, **command_call(repo, 1))), env={"HOME": str(home)})
+    append(transcript, step_index=1, source="MODEL", type="RUN_COMMAND", status="RUNNING")
+    ag.dispatch("PostToolUse", dict(payload, error="", **command_call(repo, 1)))
+    target = repo / ".living" / "scope-seed.md"
+    edit = {"stepIdx": 2, "toolCall": {"name": "write_to_file", "args": {"TargetFile": str(target)}}}
+    run_wrapper(json.dumps(dict(payload, **edit)), env={"HOME": str(home)})
+    target.write_text("notes\n")
+    append(transcript, step_index=2, source="MODEL", type="CODE_ACTION", status="DONE")
+    ag.dispatch("PostToolUse", dict(payload, error="", **edit))
+    run_analysis(repo)
+    transcript.write_text("\n".join(json.dumps(r) for r in (
+        USER, {"step_index": 1, "source": "MODEL", "type": "RUN_COMMAND", "status": "DONE", "exit_code": 0},
+        {"step_index": 2, "source": "MODEL", "type": "CODE_ACTION", "status": "DONE"})) + "\n")
+    ag.dispatch("PreInvocation", dict(payload, initialNumSteps=3))
+    assert command_writes(repo, "out.csv", 1)  # the command was observed
+    writes = li.query_path(li.load(repo, write=False), ".living/scope-seed.md")["writes"]
+    assert writes == [], writes
+
+
 def test_command_after_its_work_cycle_ended_is_journaled_unobserved(project):
     home, repo = project
     transcript, payload = native(home, repo)
