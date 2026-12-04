@@ -330,3 +330,167 @@ def test_unresolved_repository_path_still_reads_subfolder_notes(
     assert "sub/.living/learnings.md" in baseline["nested_living_files"]
     _append(repo / "sub" / ".living" / "learnings.md")
     assert sfc.living_changed(alias, baseline) is True
+
+
+def test_collect_scopes_unattributed_changes_to_session_subproject(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "3")
+    repo = _repo(tmp_path)
+    (repo / "root_only.txt").write_text("v1\n")
+    (repo / "other" / "work.py").write_text("x = 1\n")
+    (repo / "sub-extra").mkdir()
+    (repo / "sub-extra" / "work.py").write_text("x = 1\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "track siblings")
+
+    baseline = _baseline_from(repo, repo / "sub", monkeypatch)
+    assert baseline["nested_living_roots"] == ["sub"]
+
+    # Unattributed mutations outside sub/: tracked edits, sibling .living/,
+    # prefix-neighbor sub-extra/, root file, overflow dir, and a commit in other/.
+    (repo / "other" / "work.py").write_text("x = 2\n")
+    _git(repo, "add", "other/work.py")
+    _git(repo, "commit", "-q", "-m", "sibling commit")
+    (repo / "other" / "work.py").write_text("x = 3\n")
+    _append(repo / "other" / ".living" / "decisions.md")
+    (repo / "root_only.txt").write_text("v2\n")
+    (repo / "sub-extra" / "work.py").write_text("x = 2\n")
+    other_overflow = repo / "other_overflow"
+    other_overflow.mkdir()
+    for idx in range(5):
+        (other_overflow / f"f_{idx}.txt").write_text("x\n")
+
+    assert sfc.collect_changes(repo, baseline) == []
+
+    # Unattributed shell edit inside sub/ IS detected.
+    (repo / "sub" / "shell_edit.py").write_text("print(1)\n")
+    assert sfc.collect_changes(repo, baseline) == ["sub/shell_edit.py"]
+
+
+def test_collect_keeps_explicit_activity_outside_subproject(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _repo(tmp_path)
+    (repo / "other" / "shared.py").write_text("x = 1\n")
+    (repo / "other" / "unrelated.py").write_text("y = 1\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "track other files")
+
+    baseline = _baseline_from(repo, repo / "sub", monkeypatch)
+    (repo / "other" / "shared.py").write_text("x = 2\n")
+    (repo / "other" / "unrelated.py").write_text("y = 2\n")
+
+    activity_file = tmp_path / "activity.tmp"
+    activity_file.write_text(f"{repo / 'other' / 'shared.py'}\n", encoding="utf-8")
+
+    assert sfc.collect_changes(repo, baseline, activity_file=activity_file) == [
+        "other/shared.py"
+    ]
+
+
+def test_collect_uses_deepest_nested_root_in_chain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _repo(tmp_path)
+    _notes(repo / "sub" / "deep")
+    (repo / "sub" / "sibling.py").write_text("a = 1\n")
+    (repo / "sub" / "deep" / "inner.py").write_text("b = 1\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "nested deep project")
+
+    baseline = _baseline_from(repo, repo / "sub" / "deep" / "deeper", monkeypatch)
+    assert baseline["nested_living_roots"] == ["sub", "sub/deep"]
+
+    (repo / "sub" / "sibling.py").write_text("a = 2\n")
+    (repo / "sub" / "deep" / "inner.py").write_text("b = 2\n")
+    assert sfc.collect_changes(repo, baseline) == ["sub/deep/inner.py"]
+
+
+def test_collect_detects_rename_out_of_subproject(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _repo(tmp_path)
+    (repo / "sub" / "move_me.py").write_text("z = 1\n")
+    _git(repo, "add", "sub/move_me.py")
+    _git(repo, "commit", "-q", "-m", "track move_me")
+
+    baseline = _baseline_from(repo, repo / "sub", monkeypatch)
+    _git(repo, "mv", "sub/move_me.py", "other/moved.py")
+
+    assert sfc.collect_changes(repo, baseline) == ["other/moved.py"]
+
+
+def test_collect_own_untracked_overflow_subproject_still_detects_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "6")
+    repo = _repo(tmp_path)
+    untracked_sub = repo / "untracked_sub"
+    _notes(untracked_sub)
+    (untracked_sub / ".mycelium").mkdir()
+    (untracked_sub / ".mycelium" / "lock").write_text("1\n")
+    for idx in range(8):
+        (untracked_sub / f"file-{idx:03d}.txt").write_text(f"v{idx}\n")
+
+    baseline = sfc.build_snapshot(repo, session_dirs=[str(untracked_sub)])
+    assert baseline["nested_living_roots"] == ["untracked_sub"]
+    assert "untracked_sub/" in baseline["overflow_dirs"]
+
+    (untracked_sub / ".mycelium" / "lock").write_text("2\n")
+    assert sfc.collect_changes(repo, baseline) == []
+
+    (untracked_sub / "file-000.txt").write_text("changed\n")
+    assert sfc.collect_changes(repo, baseline) == ["untracked_sub/"]
+
+
+def test_collect_detects_committed_rename_out_of_subproject_and_ancestor_overflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _repo(tmp_path)
+    (repo / "sub" / "move_me.py").write_text("z = 1\n")
+    _git(repo, "add", "sub/move_me.py")
+    _git(repo, "commit", "-q", "-m", "track move_me")
+
+    baseline = _baseline_from(repo, repo / "sub", monkeypatch)
+    _git(repo, "mv", "sub/move_me.py", "other/moved.py")
+    _git(repo, "commit", "-q", "-m", "move out of sub")
+
+    # Normal git log path must report source path sub/move_me.py even when destination is in other/.
+    assert sfc.collect_changes(repo, baseline) == ["sub/move_me.py"]
+
+    # Non-empty foreign_commits branch must also detect the committed move.
+    ledger = repo / ".mycelium" / "write-attribution.ndjson"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    sfc.record_writes(
+        repo,
+        ledger,
+        host="claude",
+        session_id="other-sid",
+        paths=[],
+        now_ns=None,
+    )
+    ledger.write_text(
+        '{"commit":"' + ("0" * 40) + '","host":"claude","kind":"commit","session":"other-sid","ts_ns":'
+        + str(int(baseline["snapshot_started_ns"])) + ',"v":1}\n',
+        encoding="utf-8",
+    )
+    assert sfc.collect_changes(
+        repo,
+        baseline,
+        host="codex",
+        session_id="sub-sid",
+        attribution_ledger=ledger,
+    ) == ["sub/move_me.py"]
+
+    # Ancestor overflow directory covering subproject alpha must remain visible.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "4")
+    alpha = repo / "projects" / "alpha"
+    _notes(alpha)
+    for idx in range(6):
+        (alpha / f"out-{idx}.txt").write_text(f"d{idx}\n")
+
+    alpha_baseline = sfc.build_snapshot(repo, session_dirs=[str(alpha)])
+    assert "projects/" in alpha_baseline["overflow_dirs"]
+    (alpha / "out-0.txt").write_text("modified\n")
+    assert sfc.collect_changes(repo, alpha_baseline) == ["projects/"]

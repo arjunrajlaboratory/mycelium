@@ -1121,6 +1121,16 @@ def _dispatch(event, payload, plugin_root, host):
                                      tool_response={"success": True}), step_index)
                     observe_edit(step_index, found["path"], single_path=True)
                     lint_edit(step_index, found["path"])
+                elif (
+                    found["source_step"] == step_index
+                    and step_index > user_step
+                    and contained_root(found["path"], roots) == root
+                    and Path(found["path"]).relative_to(root).parts[:1] == (".living",)
+                    and f"{step_index}:living-attr" not in turn["actions"]
+                ):
+                    record_living_attribution(root, host, session_id, [found["path"]])
+                    turn["actions"][f"{step_index}:living-attr"] = "done"
+                    save()
 
             def recover_app_edits(scan):
                 """One shared-tracker batch for this root's verified, not yet recorded native edits.
@@ -1131,8 +1141,30 @@ def _dispatch(event, payload, plugin_root, host):
                 are never redispatched.
                 """
                 selected, rejected = [], {}
+                living_attr = []
+                living_attr_steps = []
                 for found in scan["edits"]:
                     step = found["step"]
+                    if (
+                        found["source_step"] == step
+                        and step > user_step
+                        and contained_root(found["path"], roots) == root
+                        and f"{step}:living-attr" not in turn["actions"]
+                    ):
+                        rel_posix = Path(found["path"]).relative_to(root).as_posix()
+                        if rel_posix.startswith(".living/") or "/.living/" in rel_posix:
+                            expected_digest = found.get("content_sha256")
+                            if expected_digest:
+                                hash_deadline = (
+                                    app_stop_deadline - APP_FINALIZE_RESERVE_SECONDS
+                                    if app_stop_deadline is not None
+                                    else None
+                                )
+                                if file_sha256(found["path"], deadline=hash_deadline) != expected_digest:
+                                    turn["actions"][f"{step}:living-attr"] = "skipped"
+                                    continue
+                            living_attr.append(found["path"])
+                            living_attr_steps.append(step)
                     if not edit_target(found, step) or f"{step}:{ACTIVITY_HOOK}" in turn["actions"]:
                         continue
                     path = found["path"]
@@ -1147,6 +1179,17 @@ def _dispatch(event, payload, plugin_root, host):
                         rejected[str(step)] = "native edit path is not valid UTF-8"
                         continue
                     selected.append((step, path))
+                if living_attr:
+                    record_living_attribution(
+                        root, host, session_id, living_attr, preserve_foreign_owned=True
+                    )
+                    for step in living_attr_steps:
+                        turn["actions"][f"{step}:living-attr"] = "done"
+                if living_attr or any(
+                    turn["actions"].get(f"{f['step']}:living-attr") == "skipped"
+                    for f in scan["edits"]
+                ):
+                    save()
                 if not selected:
                     return scan["status"], scan.get("reason", ""), [], rejected
                 remaining = app_stop_deadline - time.monotonic() - APP_FINALIZE_RESERVE_SECONDS
@@ -1504,6 +1547,10 @@ def _dispatch(event, payload, plugin_root, host):
                         hooks = []
                         observe_edit(boundary, args["TargetFile"])
                         lint_edit(boundary, args["TargetFile"])
+                    elif relative.parts and relative.parts[0] == ".living" and f"{boundary}:living-attr" not in turn["actions"]:
+                        record_living_attribution(root, host, session_id, [args["TargetFile"]])
+                        turn["actions"][f"{boundary}:living-attr"] = "done"
+                        save()
                 elif name == "view_file" and not payload.get("error"):
                     data.update(tool_name="Read", tool_input={"file_path": args["AbsolutePath"]}, tool_response={})
                     hooks = ["mycelium-read-tracker.sh"]
@@ -1668,6 +1715,30 @@ PRE_FAULTS = {"crash", "slow", "hang", "exit"}
 def observer_call_id(step):
     """The I/O observer's call id for one native tool step; Pre and Post derive it alike."""
     return f"ag-step-{step}"
+
+
+def record_living_attribution(root, host, session_id, paths, *, preserve_foreign_owned=False):
+    """Best-effort write of verified ``.living/`` edits to ``write-attribution.ndjson``."""
+    unique = [p for p in dict.fromkeys(paths) if isinstance(p, str) and p]
+    if not unique:
+        return
+    try:
+        state_dir = observer_state_dir(root)
+    except (OSError, RuntimeError, ValueError):
+        return
+    try:
+        import session_file_changes
+
+        session_file_changes.record_writes(
+            Path(root),
+            state_dir / "write-attribution.ndjson",
+            host=host,
+            session_id=session_id,
+            paths=unique,
+            preserve_foreign_owned=preserve_foreign_owned,
+        )
+    except (ImportError, OSError) as exc:
+        print(f"Mycelium Antigravity: living attribution error: {one_line(exc, 200)}", file=sys.stderr)
 
 
 def observer_state_dir(root):

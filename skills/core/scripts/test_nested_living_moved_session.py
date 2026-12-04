@@ -44,7 +44,7 @@ def _checkouts(tmp_path: Path) -> tuple[Path, Path]:
         for name in ("learnings.md", "decisions.md", "conventions.md"):
             (folder / ".living" / name).write_text(f"# {name}\n")
     (main / "sub" / "work.py").write_text("x = 0\n")
-    (main / "other.py").write_text("y = 0\n")
+    (main / "sub" / "other.py").write_text("y = 0\n")
     (main / ".gitignore").write_text(".mycelium/\n.claude/\n")
     _git("-C", str(main), "add", "-A")
     _git("-C", str(main), "commit", "-q", "-m", "init")
@@ -82,8 +82,8 @@ def _moved_session(tmp_path: Path, host: str, in_folder: bool):
                  {"cwd": str(main / "sub"), "session_id": SID,
                   "source": "startup", "hook_event_name": "SessionStart"})
     assert start.returncode == 0, start.stderr
-    # A shell edit in the old checkout: no hook sees it.
-    (main / "other.py").write_text("y = 1\n")
+    # A shell edit inside the session's subproject in the old checkout: no hook sees it.
+    (main / "sub" / "other.py").write_text("y = 1\n")
     base = {"cwd": str(sub), "session_id": SID}
     (sub / "work.py").write_text("x = 1\n")
     edit = _run(host, "mycelium-activity-tracker.sh", proc_cwd,

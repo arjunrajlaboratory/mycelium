@@ -210,3 +210,82 @@ def test_unavailable_subproject_notes_do_not_satisfy_stop(
     original.rename(living)
     _note(living, "reflection recorded")
     assert not _blocked(session.stop())
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+def test_readonly_subproject_session_ignores_sibling_subproject_changes(
+    tmp_path, host, in_folder
+):
+    repo = _repo(tmp_path)
+    other_big = repo / "other_big"
+    (other_big / ".living").mkdir(parents=True)
+    (other_big / ".living" / "decisions.md").write_text("# decisions\n")
+    (other_big / ".mycelium" / "sessions" / "s1").mkdir(parents=True)
+    (other_big / ".mycelium" / "sessions" / "s1" / "state.json").write_text("{}\n")
+    for idx in range(5):
+        (other_big / f"file_{idx}.txt").write_text(f"{idx}\n")
+    (repo / "other" / "sibling.py").write_text("s = 0\n")
+    subprocess.run(["git", "-C", str(repo), "add", "other/sibling.py"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t",
+         "commit", "-q", "-m", "track sibling"],
+        check=True,
+    )
+
+    cap_env = {"MYCELIUM_UNTRACKED_DIR_FILE_CAP": "3"}
+    session = Session(repo, host, in_folder, "sub-readonly")
+    start_res = session.run(
+        "mycelium-health.sh",
+        {"source": "startup", "hook_event_name": "SessionStart"},
+        extra_env=cap_env,
+    )
+    assert start_res.returncode == 0, start_res.stderr
+
+    # Turn 1: sibling subproject changes (both .living, .mycelium, and tracked files);
+    # this session stays 100% read-only.
+    (other_big / ".living" / "decisions.md").write_text("# decisions\nupdated\n")
+    (other_big / ".mycelium" / "sessions" / "s1" / "state.json").write_text('{"n":1}\n')
+    (repo / "other" / "sibling.py").write_text("s = 1\n")
+
+    stop1 = session.run(
+        "mycelium-stop-check.sh",
+        {"hook_event_name": "Stop", "stop_hook_active": False},
+        extra_env=cap_env,
+    )
+    assert stop1.returncode == 0, stop1.stderr
+    assert not _blocked(stop1), stop1.stdout
+    assert stop1.stdout == "", stop1.stdout
+    assert sorted(p.name for p in (repo / ".living" / "log").iterdir()) == ["LOG_REGISTRY.md"]
+
+    # Turn 2 (carried baseline, no active transaction): more sibling edits -> still quiet.
+    (other_big / ".mycelium" / "sessions" / "s1" / "state.json").write_text('{"n":2}\n')
+    (other_big / "file_0.txt").write_text("changed\n")
+    stop2 = session.run(
+        "mycelium-stop-check.sh",
+        {"hook_event_name": "Stop", "stop_hook_active": False},
+        extra_env=cap_env,
+    )
+    assert stop2.returncode == 0, stop2.stderr
+    assert not _blocked(stop2), stop2.stdout
+    assert stop2.stdout == "", stop2.stdout
+    assert not (session.run_dir / "active-session-log.tmp").exists()
+
+    # Turn 3: notes-only edit in root .living/ -> accepted, and carried baseline refreshed.
+    _note(repo / ".living", "root note without work")
+    stop3 = session.run(
+        "mycelium-stop-check.sh",
+        {"hook_event_name": "Stop", "stop_hook_active": False},
+        extra_env=cap_env,
+    )
+    assert stop3.returncode == 0, stop3.stderr
+    assert not _blocked(stop3), stop3.stdout
+
+    # Turn 4: shell-only edit inside sub/ with no new .living/ update -> must block.
+    (session.folder / "work.py").write_text("x = 99\n")
+    stop4 = session.run(
+        "mycelium-stop-check.sh",
+        {"hook_event_name": "Stop", "stop_hook_active": False},
+        extra_env=cap_env,
+    )
+    assert stop4.returncode == 0, stop4.stderr
+    assert _blocked(stop4), stop4.stdout

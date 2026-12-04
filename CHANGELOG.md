@@ -218,6 +218,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Cross-provider same-folder isolation, subproject-scoped Stop change
+  detection, and runtime-directory exclusion (`session_file_changes.py`,
+  `mycelium-stop-check.sh`, `mycelium-activity-tracker.sh`,
+  `mycelium-hook-lib.sh`, `io_observer.py`, `antigravity_hooks.py`).**
+  - When a session baseline records `nested_living_roots`, `collect_changes()`
+    now scopes unattributed worktree, overflow-directory, and commit diffs to
+    the session's deepest subproject root(s) (preserving both staged worktree
+    and committed `--no-renames` renames out of those roots, matching ancestor
+    overflow directories that contain them, and still reporting explicit
+    `Edit`/`Write`/`apply_patch` activity anywhere in the repository).
+    `mycelium_stop_reopen_for_shell_changes` refreshes
+    `next-turn-baseline.json` when root `.living/` changes while `collect`
+    returns empty.
+  - Provider runtime directories (`.mycelium/`, `.claude/`, `.codex/`) at any
+    depth are excluded from untracked-directory counting, bounded
+    overflow-directory digests, untracked entries in
+    `read_worktree_state_bounded`, and `collect_changes()`, while `.living/` is
+    skipped in both untracked-directory counting and bounded overflow-directory
+    digests so sibling notes or runtime files do not trigger Stop blocks.
+  - Concurrent sessions across Claude Code, Codex, and Antigravity in the same
+    folder now record exact-stat file writes and commit SHAs into a locked,
+    compacted, hardlink- and symlink-safe `.mycelium/write-attribution.ndjson`
+    ledger (via `mycelium-activity-tracker.sh` after lock/ownership checks,
+    `io_observer.py` for non-overlapping `Bash` runs — including `"rewritten"`
+    files and `.living/` updates — and provenance-verified edit observations,
+    `antigravity_hooks.py` for verified `.living/` edits, and solo accepted
+    `Stop` with `--preserve-foreign-owned`, skipped while peer sessions are live
+    so Stop never re-stats a peer's newer edits). Both `collect_changes()` and
+    enforcement-path `living_changed()` exclude foreign exact-stat writes and
+    commits without suppressing any session's own explicit or modified edits.
+
 - **Bounded SessionStart work, and Antigravity start-up failures no longer
   loop.**
   - `mycelium-health.sh` no longer forks a `basename` subprocess per file in

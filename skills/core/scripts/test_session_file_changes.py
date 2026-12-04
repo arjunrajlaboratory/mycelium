@@ -524,3 +524,730 @@ def test_loose_untracked_files_in_tracked_dir_are_capped(
     for idx in range(20):
         (outputs / f"row_{idx:02d}.csv").unlink()
     assert collect_changes(repo, baseline_with_root) == ["outputs/"]
+
+
+def test_nested_mycelium_runtime_state_is_omitted_everywhere(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "5")
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_TOTAL_FILE_CAP", "25")
+    repo = _repo(tmp_path)
+
+    tracked_sub = repo / "tracked_sub"
+    tracked_sub.mkdir()
+    (tracked_sub / "work.py").write_text("x = 1\n")
+    _git(repo, "add", "tracked_sub/work.py")
+    _git(repo, "commit", "-q", "-m", "add tracked sub")
+    (tracked_sub / ".mycelium" / "locks").mkdir(parents=True)
+    (tracked_sub / ".mycelium" / "locks" / "a.lock").write_text("1\n")
+    (tracked_sub / ".mycelium" / "memory-index.sqlite").write_text("db1\n")
+
+    small_sub = repo / "small_sub"
+    (small_sub / ".mycelium").mkdir(parents=True)
+    (small_sub / "a.py").write_text("a = 1\n")
+    (small_sub / ".mycelium" / "recall-ledger.json").write_text("{}\n")
+
+    big_sub = repo / "big_sub"
+    (big_sub / ".mycelium" / "locks").mkdir(parents=True)
+    (big_sub / ".mycelium" / "sessions" / "s1").mkdir(parents=True)
+    (big_sub / ".mycelium" / "locks" / "l.lock").write_text("1\n")
+    (big_sub / ".mycelium" / "sessions" / "s1" / "state.json").write_text("{}\n")
+    for idx in range(8):
+        (big_sub / f"file-{idx:03d}.txt").write_text(f"row {idx}\n")
+
+    # Paired positive/negative: substring-similar folder names must still be tracked.
+    (repo / "sub" / ".mycelium-backup").mkdir(parents=True)
+    (repo / "sub" / "mycelium").mkdir(parents=True)
+
+    baseline = build_snapshot(repo)
+    assert "big_sub/" in baseline["overflow_dirs"]
+    assert not any(".mycelium/" in p or p.endswith("/.mycelium") for p in baseline["files"])
+
+    # Mutate files inside nested .mycelium/ in all three layouts.
+    (tracked_sub / ".mycelium" / "locks" / "new.lock").write_text("2\n")
+    (tracked_sub / ".mycelium" / "memory-index.sqlite").write_text("db2\n")
+    (small_sub / ".mycelium" / "recall-ledger.json").write_text('{"n": 1}\n')
+    (small_sub / ".mycelium" / "extra.tmp").write_text("tmp\n")
+    (big_sub / ".mycelium" / "locks" / "new.lock").write_text("2\n")
+    (big_sub / ".mycelium" / "sessions" / "s1" / "state.json").write_text('{"x": 1}\n')
+
+    assert collect_changes(repo, baseline) == []
+
+    # Real file mutation inside big_sub still reports big_sub/, and non-.mycelium
+    # lookalike folders are still detected.
+    (big_sub / "file-000.txt").write_text("changed\n")
+    (repo / "sub" / ".mycelium-backup" / "x.txt").write_text("keep\n")
+    (repo / "sub" / "mycelium" / "x.txt").write_text("keep\n")
+    assert collect_changes(repo, baseline) == [
+        "big_sub/",
+        "sub/.mycelium-backup/x.txt",
+        "sub/mycelium/x.txt",
+    ]
+
+
+def test_provider_runtime_dirs_are_omitted_everywhere(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "5")
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_TOTAL_FILE_CAP", "25")
+    repo = _repo(tmp_path)
+
+    (repo / ".claude").mkdir()
+    (repo / ".claude" / "session-state.tmp").write_text("s1\n")
+    (repo / ".codex").mkdir()
+    (repo / ".codex" / "tmp.json").write_text("{}\n")
+    (repo / "sub" / ".claude").mkdir(parents=True)
+    (repo / "sub" / ".claude" / "settings.local.json").write_text("{}\n")
+    (repo / "sub" / ".codex").mkdir(parents=True)
+    (repo / "sub" / ".codex" / "state.json").write_text("{}\n")
+
+    overflow = repo / "overflow_proj"
+    (overflow / ".claude").mkdir(parents=True)
+    (overflow / ".codex").mkdir(parents=True)
+    (overflow / ".living").mkdir(parents=True)
+    (overflow / ".claude" / "session-state.tmp").write_text("1\n")
+    (overflow / ".codex" / "state.json").write_text("1\n")
+    (overflow / ".living" / "learnings.md").write_text("# L\n")
+    for idx in range(7):
+        (overflow / f"f_{idx:02d}.txt").write_text("row\n")
+
+    (repo / ".claude-notes").mkdir()
+
+    baseline = build_snapshot(repo)
+    assert "overflow_proj/" in baseline["overflow_dirs"]
+
+    (repo / ".claude" / "session-state.tmp").write_text("s2\n")
+    (repo / ".claude" / "new.tmp").write_text("new\n")
+    (repo / ".codex" / "tmp.json").write_text('{"n": 1}\n')
+    (repo / "sub" / ".claude" / "settings.local.json").write_text('{"n": 1}\n')
+    (repo / "sub" / ".codex" / "state.json").write_text('{"n": 1}\n')
+    (overflow / ".claude" / "session-state.tmp").write_text("2\n")
+    (overflow / ".codex" / "state.json").write_text("2\n")
+    (overflow / ".living" / "learnings.md").write_text("# L\n### note\n")
+
+    assert collect_changes(repo, baseline) == []
+
+    (repo / ".claude-notes" / "x.txt").write_text("real note\n")
+    assert collect_changes(repo, baseline) == [".claude-notes/x.txt"]
+
+
+def test_write_attribution_excludes_exact_foreign_writes_and_keeps_own_or_modified(
+    tmp_path: Path,
+) -> None:
+    import session_file_changes as sfc
+
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    repo = _repo(repo_root)
+    (repo / "removed.py").write_text("bye = 1\n")
+    _git(repo, "add", "removed.py")
+    _git(repo, "commit", "-q", "-m", "add removed.py")
+
+    baseline_b = build_snapshot(repo)
+    ledger = repo / ".mycelium" / "write-attribution.ndjson"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+
+    # Provider A (claude) creates/updates shared.py and deletes removed.py.
+    (repo / "shared.py").write_text("a = 1\n")
+    (repo / "removed.py").unlink()
+    written = sfc.record_writes(
+        repo,
+        ledger,
+        host="claude",
+        session_id="sid-a",
+        paths=["shared.py", "removed.py"],
+    )
+    assert written == 2
+
+    # Session B (codex) ignores A's exact writes, while A still sees its own writes.
+    assert (
+        collect_changes(
+            repo,
+            baseline_b,
+            host="codex",
+            session_id="sid-b",
+            attribution_ledger=ledger,
+        )
+        == []
+    )
+    assert collect_changes(
+        repo,
+        baseline_b,
+        host="claude",
+        session_id="sid-a",
+        attribution_ledger=ledger,
+    ) == ["removed.py", "shared.py"]
+
+    # If Session B modifies shared.py via shell (stat changes), B sees it again.
+    (repo / "shared.py").write_text("a = 1\nb = 2\n")
+    assert collect_changes(
+        repo,
+        baseline_b,
+        host="codex",
+        session_id="sid-b",
+        attribution_ledger=ledger,
+    ) == ["shared.py"]
+
+    # Explicit activity for B is never excluded even if ledger matches disk stat.
+    (repo / "foreign_explicit.py").write_text("x = 1\n")
+    sfc.record_writes(
+        repo,
+        ledger,
+        host="claude",
+        session_id="sid-a",
+        paths=["foreign_explicit.py"],
+    )
+    act = repo / ".mycelium" / "activity-b.tmp"
+    act.write_text(f"{repo / 'foreign_explicit.py'}\n", encoding="utf-8")
+    assert collect_changes(
+        repo,
+        baseline_b,
+        activity_file=act,
+        host="codex",
+        session_id="sid-b",
+        attribution_ledger=ledger,
+    ) == ["foreign_explicit.py", "shared.py"]
+
+    # Symlinked ledger path must fail closed (never read or write outside).
+    probe_ledger = tmp_path / "probe.ndjson"
+    assert (
+        sfc.record_writes(
+            repo,
+            probe_ledger,
+            host="claude",
+            session_id="sid-other",
+            paths=["shared.py"],
+        )
+        == 1
+    )
+    outside = tmp_path / "outside.ndjson"
+    outside_text = probe_ledger.read_text(encoding="utf-8")
+    outside.write_text(outside_text, encoding="utf-8")
+    bad_ledger = repo / ".mycelium" / "bad-attribution.ndjson"
+    bad_ledger.symlink_to(outside)
+    assert (
+        sfc.record_writes(
+            repo,
+            bad_ledger,
+            host="claude",
+            session_id="sid-a",
+            paths=["shared.py"],
+        )
+        == 0
+    )
+    assert outside.read_text(encoding="utf-8") == outside_text
+    assert collect_changes(
+        repo,
+        baseline_b,
+        host="codex",
+        session_id="sid-b",
+        attribution_ledger=bad_ledger,
+    ) == ["foreign_explicit.py", "removed.py", "shared.py"]
+
+
+def test_write_attribution_excludes_foreign_commits_only(tmp_path: Path) -> None:
+    import session_file_changes as sfc
+
+    repo = _repo(tmp_path)
+    (repo / "claude_only.py").write_text("c = 0\n")
+    (repo / "codex_only.py").write_text("x = 0\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "base")
+
+    start_ts = int(time.time())
+    baseline_a = build_snapshot(repo)
+    baseline_b = build_snapshot(repo)
+    ledger = repo / ".mycelium" / "write-attribution.ndjson"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+
+    # Provider A modifies and commits claude_only.py, then records its writes/commit.
+    (repo / "claude_only.py").write_text("c = 1\n")
+    _git(repo, "add", "claude_only.py")
+    _git(repo, "commit", "-q", "-m", "claude commit")
+    sfc.record_writes(
+        repo,
+        ledger,
+        host="claude",
+        session_id="sid-a",
+        paths=["claude_only.py"],
+        baseline=baseline_a,
+        start_ts=start_ts,
+    )
+
+    assert (
+        collect_changes(
+            repo,
+            baseline_b,
+            start_ts=start_ts,
+            host="codex",
+            session_id="sid-b",
+            attribution_ledger=ledger,
+        )
+        == []
+    )
+
+    # Now Provider B modifies and commits codex_only.py.
+    (repo / "codex_only.py").write_text("x = 1\n")
+    _git(repo, "add", "codex_only.py")
+    _git(repo, "commit", "-q", "-m", "codex commit")
+    assert collect_changes(
+        repo,
+        baseline_b,
+        start_ts=start_ts,
+        host="codex",
+        session_id="sid-b",
+        attribution_ledger=ledger,
+    ) == ["codex_only.py"]
+
+
+def test_write_attribution_rejects_hardlink_and_symlink_ancestor_ledger(
+    tmp_path: Path,
+) -> None:
+    import session_file_changes as sfc
+
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    repo = _repo(repo_root)
+    baseline = build_snapshot(repo)
+    (repo / "shared.py").write_text("x = 1\n")
+
+    # Hardlink ledger must fail closed on both read and write.
+    probe_ledger = tmp_path / "probe.ndjson"
+    assert (
+        sfc.record_writes(
+            repo,
+            probe_ledger,
+            host="claude",
+            session_id="sid-other",
+            paths=["shared.py"],
+        )
+        == 1
+    )
+    outside = tmp_path / "outside.ndjson"
+    outside_text = probe_ledger.read_text(encoding="utf-8")
+    outside.write_text(outside_text, encoding="utf-8")
+    hardlink_ledger = repo / ".mycelium" / "hardlink-attribution.ndjson"
+    hardlink_ledger.parent.mkdir(parents=True, exist_ok=True)
+    os.link(outside, hardlink_ledger)
+    assert (
+        sfc.record_writes(
+            repo,
+            hardlink_ledger,
+            host="claude",
+            session_id="sid-a",
+            paths=["shared.py"],
+        )
+        == 0
+    )
+    assert outside.read_text(encoding="utf-8") == outside_text
+    assert collect_changes(
+        repo,
+        baseline,
+        host="codex",
+        session_id="sid-b",
+        attribution_ledger=hardlink_ledger,
+    ) == ["shared.py"]
+
+    # Multi-segment state dir whose ancestor is a symlink outside repo must fail closed.
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    state_dir = outside_dir / "state"
+    state_dir.mkdir()
+    (repo / "sub").symlink_to(outside_dir)
+    nested_ledger = repo / "sub" / "state" / "write-attribution.ndjson"
+    assert (
+        sfc.record_writes(
+            repo,
+            nested_ledger,
+            host="claude",
+            session_id="sid-a",
+            paths=["shared.py"],
+        )
+        == 0
+    )
+    assert not nested_ledger.exists()
+
+
+def test_write_attribution_compacts_duplicates_expires_ttl_and_keeps_commits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import session_file_changes as sfc
+
+    monkeypatch.setattr(sfc, "WRITE_ATTRIBUTION_MAX_FILES", 2)
+    monkeypatch.setattr(sfc, "WRITE_ATTRIBUTION_MAX_COMMITS", 2)
+
+    repo = _repo(tmp_path)
+    (repo / "a.py").write_text("a = 1\n")
+    (repo / "b.py").write_text("b = 1\n")
+    (repo / "c.py").write_text("c = 1\n")
+    baseline = build_snapshot(repo)
+    _git(repo, "add", "a.py")
+    _git(repo, "commit", "-q", "-m", "commit a")
+
+    ledger = repo / ".mycelium" / "write-attribution.ndjson"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    base_ns = 10 * sfc.WRITE_ATTRIBUTION_TTL_NS
+
+    assert (
+        sfc.record_writes(
+            repo,
+            ledger,
+            host="claude",
+            session_id="sid-a",
+            paths=["a.py"],
+            baseline=baseline,
+            now_ns=base_ns,
+        )
+        == 2  # a.py + commit
+    )
+    # Repeated writes to a.py collapse into one entry instead of evicting commits.
+    for step in range(4):
+        assert (
+            sfc.record_writes(
+                repo,
+                ledger,
+                host="claude",
+                session_id="sid-a",
+                paths=["a.py"],
+                now_ns=base_ns + step + 1,
+            )
+            == 1
+        )
+    # Two newer paths exceed MAX_FILES=2, evicting old a.py file entry,
+    # while keeping commit entries in their separate MAX_COMMITS budget.
+    assert (
+        sfc.record_writes(
+            repo,
+            ledger,
+            host="claude",
+            session_id="sid-a",
+            paths=["b.py", "c.py"],
+            now_ns=base_ns + 100,
+        )
+        == 2
+    )
+    latest_files, commit_owners = sfc._load_attribution_state(ledger, repo_root=repo)
+    assert set(latest_files) == {"b.py", "c.py"}
+    assert len(commit_owners) == 1
+
+    # Advancing past TTL prunes expired entries on the next write.
+    future_ns = base_ns + sfc.WRITE_ATTRIBUTION_TTL_NS + 1_000_000
+    assert (
+        sfc.record_writes(
+            repo,
+            ledger,
+            host="claude",
+            session_id="sid-a",
+            paths=["b.py"],
+            now_ns=future_ns,
+        )
+        == 1
+    )
+    latest_after_ttl, commits_after_ttl = sfc._load_attribution_state(ledger, repo_root=repo)
+    assert set(latest_after_ttl) == {"b.py"}
+    assert commits_after_ttl == {}
+
+
+def test_write_attribution_preserves_leaf_symlink_identity(tmp_path: Path) -> None:
+    import session_file_changes as sfc
+
+    repo = _repo(tmp_path)
+    (repo / "real.txt").write_text("target\n")
+    (repo / "real_dir").mkdir()
+    (repo / "real_dir" / "f.txt").write_text("nested\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "real targets")
+
+    baseline_b = build_snapshot(repo)
+    ledger = repo / ".mycelium" / "write-attribution.ndjson"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+
+    (repo / "link.txt").symlink_to("real.txt")
+    (repo / "link_dir").symlink_to("real_dir")
+    assert (
+        sfc.record_writes(
+            repo,
+            ledger,
+            host="claude",
+            session_id="sid-a",
+            paths=[str(repo / "link.txt"), str(repo / "link_dir")],
+        )
+        == 2
+    )
+    latest_files, _ = sfc._load_attribution_state(ledger, repo_root=repo)
+    assert set(latest_files) == {"link.txt", "link_dir"}
+    assert (
+        collect_changes(
+            repo,
+            baseline_b,
+            host="codex",
+            session_id="sid-b",
+            attribution_ledger=ledger,
+        )
+        == []
+    )
+
+
+def test_session_commit_shas_does_not_claim_historical_checkout_commit(
+    tmp_path: Path,
+) -> None:
+    import session_file_changes as sfc
+
+    repo = _repo(tmp_path)
+    old_env = {
+        **os.environ,
+        "GIT_AUTHOR_DATE": "2020-01-01T00:00:00Z",
+        "GIT_COMMITTER_DATE": "2020-01-01T00:00:00Z",
+    }
+    (repo / "old.txt").write_text("old branch\n")
+    subprocess.run(["git", "-C", str(repo), "checkout", "-q", "-b", "old-branch"], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "old.txt"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-q", "-m", "old commit"],
+        check=True,
+        env=old_env,
+    )
+    subprocess.run(["git", "-C", str(repo), "checkout", "-q", "-"], check=True)
+    (repo / "main.txt").write_text("main\n")
+    _git(repo, "add", "main.txt")
+    _git(repo, "commit", "-q", "-m", "main commit")
+
+    start_ts = int(time.time())
+    baseline_head = sfc._head(repo)
+    subprocess.run(["git", "-C", str(repo), "checkout", "-q", "old-branch"], check=True)
+
+    assert sfc._session_commit_shas(repo, baseline_head, None, start_ts) == []
+
+
+def test_living_changed_ignores_foreign_living_write_and_tracks_own(
+    tmp_path: Path,
+) -> None:
+    import session_file_changes as sfc
+
+    repo = _repo(tmp_path)
+    (repo / ".living").mkdir()
+    (repo / ".living" / "learnings.md").write_text("# Learnings\n")
+    baseline_b = build_snapshot(repo)
+
+    ledger = repo / ".mycelium" / "write-attribution.ndjson"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    (repo / ".living" / "learnings.md").write_text("# Learnings\n- from A\n")
+    assert (
+        sfc.record_writes(
+            repo,
+            ledger,
+            host="claude",
+            session_id="sid-a",
+            paths=[".living/learnings.md"],
+        )
+        == 1
+    )
+
+    assert sfc.living_changed(repo, baseline_b) is True
+    assert (
+        sfc.living_changed(
+            repo,
+            baseline_b,
+            host="codex",
+            session_id="sid-b",
+            attribution_ledger=ledger,
+        )
+        is False
+    )
+    assert (
+        sfc.living_changed(
+            repo,
+            baseline_b,
+            host="claude",
+            session_id="sid-a",
+            attribution_ledger=ledger,
+        )
+        is True
+    )
+
+    # Once B also writes to learnings.md, stat changes and B sees its own update.
+    (repo / ".living" / "learnings.md").write_text("# Learnings\n- from A\n- from B\n")
+    assert (
+        sfc.living_changed(
+            repo,
+            baseline_b,
+            host="codex",
+            session_id="sid-b",
+            attribution_ledger=ledger,
+        )
+        is True
+    )
+
+
+def test_committed_paths_uses_first_parent_when_foreign_commits_present(
+    tmp_path: Path,
+) -> None:
+    import session_file_changes as sfc
+
+    repo = _repo(tmp_path)
+    (repo / "base.txt").write_text("0\n")
+    _git(repo, "add", "base.txt")
+    _git(repo, "commit", "-q", "-m", "base")
+
+    # Side branch commit created strictly before Session A's start_ts / baseline.
+    _git(repo, "checkout", "-q", "-b", "side")
+    (repo / "side_only.txt").write_text("side\n")
+    _git(repo, "add", "side_only.txt")
+    _git(repo, "commit", "-q", "-m", "side branch work")
+    _git(repo, "checkout", "-q", "-")
+
+    baseline_a = build_snapshot(repo)
+    ledger = repo / ".mycelium" / "write-attribution.ndjson"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+
+    # Foreign actor merges the side branch (recorded as a foreign commit).
+    _git(repo, "merge", "--no-ff", "-q", "-m", "merge side", "side")
+    merge_sha = sfc._head(repo)
+    assert merge_sha is not None
+    ledger.write_text(
+        f'{{"commit":"{merge_sha}","host":"claude","kind":"commit","session":"sid-a","ts_ns":{int(baseline_a["snapshot_started_ns"])},"v":1}}\n',
+        encoding="utf-8",
+    )
+
+    # Even without start_ts, --first-parent skips side_only.txt after excluding the merge commit.
+    assert (
+        collect_changes(
+            repo,
+            baseline_a,
+            host="codex",
+            session_id="sid-b",
+            attribution_ledger=ledger,
+        )
+        == []
+    )
+
+
+def test_pre_baseline_foreign_live_write_kept_when_staged_while_stale_deletion_pruned(
+    tmp_path: Path,
+) -> None:
+    import session_file_changes as sfc
+
+    repo = _repo(tmp_path)
+    (repo / "b.py").write_text("b = 0\n")
+    (repo / "recreated.py").write_text("r = 0\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "base")
+
+    ledger = repo / ".mycelium" / "write-attribution.ndjson"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+
+    # Well before baseline A (> RACY_MARGIN_NS earlier):
+    # - Session B edits b.py (stays dirty with exact stat S_B)
+    # - Session B deleted recreated.py earlier, then someone recreated it before A started.
+    old_ns = 1_000_000_000
+    (repo / "b.py").write_text("b = 1\n")
+    assert (
+        sfc.record_writes(
+            repo, ledger, host="claude", session_id="sid-b", paths=["b.py"], now_ns=old_ns
+        )
+        == 1
+    )
+    (repo / "recreated.py").unlink()
+    assert (
+        sfc.record_writes(
+            repo,
+            ledger,
+            host="claude",
+            session_id="sid-b",
+            paths=["recreated.py"],
+            now_ns=old_ns + 1,
+        )
+        == 1
+    )
+    (repo / "recreated.py").write_text("r = 1\n")
+
+    baseline_a = build_snapshot(repo)
+    baseline_a["snapshot_started_ns"] = old_ns + 60 * 1_000_000_000
+
+    # After A starts: Session B stages b.py (stat unchanged), and Session A deletes recreated.py.
+    _git(repo, "add", "b.py")
+    (repo / "recreated.py").unlink()
+
+    assert collect_changes(
+        repo,
+        baseline_a,
+        host="codex",
+        session_id="sid-a",
+        attribution_ledger=ledger,
+    ) == ["recreated.py"]
+
+
+def test_record_writes_preserve_foreign_owned_and_unborn_head_and_loose_overflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import session_file_changes as sfc
+
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    repo = _repo(repo_root)
+    (repo / "shared.py").write_text("x = 1\n")
+    ledger = repo / ".mycelium" / "write-attribution.ndjson"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    assert (
+        sfc.record_writes(
+            repo, ledger, host="codex", session_id="sid-b", paths=["shared.py"], now_ns=100
+        )
+        == 1
+    )
+    # preserve_foreign_owned=True must not overwrite sid-b's matching live state.
+    assert (
+        sfc.record_writes(
+            repo,
+            ledger,
+            host="claude",
+            session_id="sid-a",
+            paths=["shared.py"],
+            now_ns=200,
+            preserve_foreign_owned=True,
+        )
+        == 0
+    )
+    latest, _ = sfc._load_attribution_state(ledger, repo_root=repo)
+    assert (latest["shared.py"]["host"], latest["shared.py"]["session"]) == ("codex", "sid-b")
+
+    # Unresolved symlink alias over an intermediate symlink component inside repo fails closed.
+    outside = tmp_path / "outside_dir"
+    outside.mkdir()
+    (repo / "sym_inside").symlink_to(outside)
+    alias_repo = tmp_path / "repo_alias"
+    alias_repo.symlink_to(repo)
+    assert (
+        sfc.record_writes(
+            repo,
+            alias_repo / "sym_inside" / "state" / "write-attribution.ndjson",
+            host="claude",
+            session_id="sid-a",
+            paths=["shared.py"],
+        )
+        == 0
+    )
+
+    # Unborn-HEAD repo parity for _session_commit_shas.
+    unborn = tmp_path / "unborn"
+    unborn.mkdir()
+    _git(unborn, "init", "-q")
+    _git(unborn, "config", "user.email", "test@example.com")
+    _git(unborn, "config", "user.name", "Test")
+    start_ts = int(time.time()) - 5
+    (unborn / "first.txt").write_text("hi\n")
+    _git(unborn, "add", "first.txt")
+    _git(unborn, "commit", "-q", "-m", "initial")
+    assert sfc._session_commit_shas(unborn, None, None, start_ts) == [sfc._head(unborn)]
+
+    # Root loose_dir overflow ("./") must not leak into nested subproject scope_roots.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "3")
+    sub = repo / "sub"
+    (sub / ".living").mkdir(parents=True)
+    for name in ("learnings.md", "decisions.md", "conventions.md"):
+        (sub / ".living" / name).write_text(f"# {name}\n")
+    for idx in range(5):
+        (repo / f"root-loose-{idx}.txt").write_text(f"{idx}\n")
+    sub_baseline = sfc.build_snapshot(repo, session_dirs=[str(sub)])
+    assert "./" in sub_baseline["overflow_dirs"]
+    (repo / "root-loose-0.txt").write_text("changed root loose\n")
+    assert sfc.collect_changes(repo, sub_baseline) == []

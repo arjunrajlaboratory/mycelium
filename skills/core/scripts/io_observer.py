@@ -31,6 +31,7 @@ import collections
 import contextlib
 import fcntl
 import hashlib
+import importlib.util
 import json
 import marshal
 import os
@@ -50,7 +51,108 @@ DEFAULT_ENTRY_CAP = 250_000
 DEFAULT_WALK_SECONDS = 3.0
 DEFAULT_HASH_SECONDS = 2.0
 DEFAULT_CHANGE_CAP = 1_000
+WRITE_ATTRIBUTION_CAP = DEFAULT_CHANGE_CAP
 HASH_CHUNK = 1 << 20
+
+_SFC_UNLOADED = object()
+_SFC_CACHE: Any = _SFC_UNLOADED
+
+
+def _load_session_file_changes() -> Any | None:
+    """Import sibling ``session_file_changes`` once without mutating ``sys.path``."""
+    global _SFC_CACHE
+    if _SFC_CACHE is not _SFC_UNLOADED:
+        return _SFC_CACHE
+    existing = sys.modules.get("session_file_changes")
+    if existing is not None:
+        _SFC_CACHE = existing
+        return existing
+    candidate = Path(__file__).resolve().parent / "session_file_changes.py"
+    if not candidate.is_file():
+        _SFC_CACHE = None
+        return None
+    spec = importlib.util.spec_from_file_location("session_file_changes", candidate)
+    if spec is None or spec.loader is None:
+        _SFC_CACHE = None
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["session_file_changes"] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop("session_file_changes", None)
+        raise
+    _SFC_CACHE = mod
+    return mod
+
+
+def _snapshot_living_stats(repo_root: Path) -> dict[str, tuple[int, int, int, int, int]]:
+    """Return bounded lstat metadata tuples for root ``.living/`` lifecycle files."""
+    living = repo_root / ".living"
+    try:
+        if not living.is_dir() or living.is_symlink():
+            return {}
+    except OSError:
+        return {}
+    stats_out: dict[str, tuple[int, int, int, int, int]] = {}
+    candidates: list[Path] = [
+        living / name for name in ("learnings.md", "decisions.md", "conventions.md")
+    ]
+    findings = living / "findings"
+    try:
+        if findings.is_dir() and not findings.is_symlink():
+            for entry in sorted(findings.rglob("*"))[:256]:
+                if not entry.is_symlink() and entry.is_file():
+                    candidates.append(entry)
+    except OSError:
+        pass
+    for path in candidates:
+        try:
+            if path.is_symlink():
+                continue
+            st = os.lstat(path)
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            rel = path.relative_to(repo_root).as_posix()
+            stats_out[rel] = (
+                int(st.st_mode),
+                int(st.st_size),
+                int(st.st_mtime_ns),
+                int(st.st_ctime_ns),
+                int(st.st_ino),
+            )
+        except (OSError, ValueError):
+            continue
+    return stats_out
+
+
+def _record_write_attribution(
+    state_dir: Path, repo_root: Path, host: str, session: str, paths: list[str]
+) -> None:
+    """Best-effort write of attributed paths to ``write-attribution.ndjson``."""
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for rel in paths:
+        if isinstance(rel, str) and rel and rel not in seen:
+            seen.add(rel)
+            deduped.append(rel)
+            if len(deduped) >= WRITE_ATTRIBUTION_CAP:
+                break
+    if not deduped:
+        return
+    try:
+        sfc = _load_session_file_changes()
+        if sfc is None:
+            return
+        sfc.record_writes(
+            repo_root,
+            state_dir / "write-attribution.ndjson",
+            host=host,
+            session_id=session,
+            paths=deduped,
+        )
+    except (ImportError, OSError) as exc:
+        print(f"Mycelium io_observer: write attribution failed: {exc}", file=sys.stderr)
 # A conservative read+hash throughput used to decide, before opening a
 # file, whether the remaining budget can finish it.
 HASH_BYTES_PER_SECOND = 300 * 1024 * 1024
@@ -1438,8 +1540,13 @@ def pre(
     write_snapshot(
         snapshot_path(state_dir, host, session, call_id),
         snap,
-        {"pre_seq": seq, "taken_ns": taken_ns, "repo_root": str(repo_root),
-         "journal_error": journal_error},
+        {
+            "pre_seq": seq,
+            "taken_ns": taken_ns,
+            "repo_root": str(repo_root),
+            "journal_error": journal_error,
+            "living_stats": _snapshot_living_stats(repo_root),
+        },
         io_root=io_root,
     )
 
@@ -2014,7 +2121,21 @@ def post(
         observation["status"] = "no-known-overlap"
     with contextlib.suppress(OSError):
         flush_cache(state_dir, new_cache)
-    _publish(state_dir, host, session, observation, snap_file)
+    living_diff: list[str] | None = None
+    if (
+        observation.get("status") == "no-known-overlap"
+        and observation.get("tool") == "Bash"
+        and not observation.get("overlapping")
+        and isinstance(meta.get("living_stats"), dict)
+    ):
+        before_living = meta["living_stats"]
+        after_living = _snapshot_living_stats(root)
+        living_diff = sorted(
+            path
+            for path in (set(before_living) | set(after_living))
+            if before_living.get(path) != after_living.get(path)
+        )
+    _publish(state_dir, host, session, observation, snap_file, extra_attr_paths=living_diff)
     return observation
 
 
@@ -3350,7 +3471,10 @@ def _publish_edit(
     With ``single_path`` (an adapter's assertion that the tool can change only
     the one path it names), a successful edit with exactly one written target
     and nothing deleted or refused is marked `single_path`: the index may then
-    let it account for every other path whatever its interval."""
+    let it account for every other path whatever its interval.
+
+    For successful non-overlapping, unexpired edits, also records the written
+    and deleted paths in ``write-attribution.ndjson`` best-effort."""
     written, deleted, refused = edit_changes
     own_key = interval_key(host, session, call_id)
     own = intervals.get(own_key)
@@ -3402,6 +3526,31 @@ def _publish_edit(
     with contextlib.suppress(OSError):
         append_line(observations_path(state_dir, host, session), observation,
                     io_root=state_dir / "io")
+    if (
+        outcome == "success"
+        and journal_error is None
+        and not observation["overlapping"]
+        and not (own is not None and own.expired)
+    ):
+        attr_paths = [
+            entry["path"]
+            for entry in written
+            if isinstance(entry, dict)
+            and isinstance(entry.get("path"), str)
+            and entry["path"]
+            and (entry.get("after") or {}).get("hash_status") != "unavailable"
+        ] + [
+            entry["path"]
+            for entry in deleted
+            if isinstance(entry, dict) and isinstance(entry.get("path"), str) and entry["path"]
+        ]
+        _record_write_attribution(
+            state_dir,
+            Path(observation["repo_root"]),
+            host,
+            session,
+            attr_paths,
+        )
     return observation
 
 
@@ -3417,16 +3566,54 @@ def _sole_link(path: str) -> bool:
 
 
 def _publish(
-    state_dir: Path, host: str, session: str, observation: dict[str, Any], snap_file: Path
+    state_dir: Path,
+    host: str,
+    session: str,
+    observation: dict[str, Any],
+    snap_file: Path,
+    *,
+    extra_attr_paths: list[str] | None = None,
 ) -> None:
     """Append the observation to its session's store, then retire the
     snapshot: it is renamed to `.done` only once its observation is
     durable, so the extractor can still prove its inferred inputs against
-    it, and the sweep never mistakes it for an unresolved call."""
+    it, and the sweep never mistakes it for an unresolved call.
+
+    For non-overlapping ``Bash`` observations, also records up to
+    ``WRITE_ATTRIBUTION_CAP`` changed paths in ``write-attribution.ndjson``
+    best-effort."""
     append_line(observations_path(state_dir, host, session), observation,
                 io_root=state_dir / "io")
     with contextlib.suppress(OSError):
         os.replace(snap_file, done_snapshot_path(snap_file))
+    if (
+        observation.get("status") == "no-known-overlap"
+        and observation.get("tool") == "Bash"
+        and not observation.get("overlapping")
+        and isinstance(observation.get("changes"), dict)
+        and isinstance(observation.get("repo_root"), str)
+    ):
+        changes = observation["changes"]
+        attr_paths: list[str] = []
+        for bucket in ("created", "modified", "rewritten", "deleted"):
+            items = changes.get(bucket)
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                rel = item.get("path")
+                if isinstance(rel, str) and rel:
+                    attr_paths.append(rel)
+        if extra_attr_paths:
+            attr_paths.extend(extra_attr_paths)
+        _record_write_attribution(
+            state_dir,
+            Path(observation["repo_root"]),
+            host,
+            session,
+            attr_paths,
+        )
 
 
 # --------------------------------------------------------------------------
