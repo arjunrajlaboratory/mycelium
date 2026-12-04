@@ -345,7 +345,8 @@ def roots_for(payload):
 
 _USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 _ADDITIONAL_METADATA_RE = re.compile(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", re.DOTALL)
-_CLI_CMD_EXIT_RE = re.compile(r"(?:^|\n)Command exited with code ([1-9][0-9]*)\.")
+_CLI_CMD_EXIT_RE = re.compile(r"(?:^|\n)[ \t]*(?:The )?[Cc]ommand exited with code ([1-9][0-9]*)\.")
+_CLI_CMD_PASS_RE = re.compile(r"(?:^|\n)[ \t]*(?:The )?[Cc]ommand exited with code 0\.")
 _CLI_TIMESTAMP_RE = re.compile(r"^(?:Created At|Completed At): [^\n]*\n?", re.MULTILINE)
 
 
@@ -392,6 +393,7 @@ def transcript_records(path):
             stream.readline()  # Discard an incomplete leading record.
         content = stream.read(MAX_TRANSCRIPT_BYTES)
     records = []
+    planned_commands: dict[int, dict[str, str]] = {}
     for line in content.splitlines():
         try:
             record = json.loads(line)
@@ -399,6 +401,20 @@ def transcript_records(path):
             raise ValueError("Native transcript contains an incomplete record")
         if not isinstance(record, dict) or not integer(record.get("step_index")):
             raise ValueError("Invalid native transcript step")
+        if record.get("type") == "PLANNER_RESPONSE" and isinstance(record.get("tool_calls"), list):
+            for off, tc in enumerate(record["tool_calls"], 1):
+                if (
+                    isinstance(tc, dict)
+                    and tc.get("name") == "run_command"
+                    and isinstance(tc.get("args"), dict)
+                ):
+                    cmd = tc["args"].get("CommandLine")
+                    if isinstance(cmd, str) and cmd.strip() and len(cmd) <= 65536:
+                        meta = {"command": cmd.strip()[:1000]}
+                        cwd = tc["args"].get("Cwd")
+                        if isinstance(cwd, str) and cwd.strip() and len(cwd) <= 1000:
+                            meta["cwd"] = cwd.strip()[:1000]
+                        planned_commands[int(record["step_index"]) + off] = meta
         # Never retain or reinterpret model reasoning as execution evidence.
         retained = {key: record[key] for key in
                     ("step_index", "source", "type", "status", "exit_code") if key in record}
@@ -415,10 +431,20 @@ def transcript_records(path):
                 retained["user_prompt"] = cleaned
         tool_error = _extract_transcript_tool_error(record)
         exit_code = record.get("exit_code")
-        # A finished command step with an explicit integer exit 0 is a pass by the
-        # transcript's own contract; keep its command so active recall can log it.
-        command_pass = (not tool_error and record.get("type") == "RUN_COMMAND" and
-                        record.get("status") == "DONE" and type(exit_code) is int and exit_code == 0)
+        planned = planned_commands.get(int(record["step_index"]))
+        raw_content = record.get("content") if isinstance(record.get("content"), str) else ""
+        has_cmd_meta = (
+            isinstance(record.get("command"), str) and bool(record["command"].strip())
+        ) or bool(planned)
+        # A finished command step with an explicit exit 0 (typed RUN_COMMAND exit_code or
+        # structured CLI/App GENERIC step paired with Command exited with code 0.) is a pass
+        # by the transcript's own contract; keep its command so active recall can log it.
+        command_pass = False
+        if not tool_error and record.get("status") == "DONE":
+            if record.get("type") == "RUN_COMMAND" and type(exit_code) is int and exit_code == 0:
+                command_pass = True
+            elif record.get("type") == "GENERIC" and has_cmd_meta and _CLI_CMD_PASS_RE.search(raw_content):
+                command_pass = True
         if tool_error:
             retained["tool_error"] = tool_error
         if command_pass:
@@ -426,26 +452,45 @@ def transcript_records(path):
             for out_k in ("stdout", "output", "content"):
                 out_v = record.get(out_k)
                 if isinstance(out_v, str) and out_v.strip():
-                    retained["command_output"] = out_v.strip()[-2000:]
-                    break
+                    cleaned_out = _CLI_TIMESTAMP_RE.sub("", out_v) if out_k == "content" else out_v
+                    if cleaned_out.strip():
+                        retained["command_output"] = cleaned_out.strip()[-2000:]
+                        break
         if tool_error or command_pass:
             for meta_k in ("command", "cwd"):
                 meta_v = record.get(meta_k)
                 if isinstance(meta_v, str) and meta_v.strip():
                     retained[meta_k] = meta_v.strip()[:1000]
+            if planned and (
+                record.get("type") == "RUN_COMMAND"
+                or (
+                    record.get("type") == "GENERIC"
+                    and (
+                        bool(_CLI_CMD_EXIT_RE.search(raw_content))
+                        or bool(_CLI_CMD_PASS_RE.search(raw_content))
+                        or record.get("status") == "ERROR"
+                    )
+                )
+            ):
+                if "command" not in retained and "command" in planned:
+                    retained["command"] = planned["command"]
+                if "cwd" not in retained and "cwd" in planned:
+                    retained["cwd"] = planned["cwd"]
         records.append(retained)
     return records
 
 
-def same_recall_command(a, b):
+def same_recall_command(a, b, *, repo_root=None, cwd_a=None, cwd_b=None):
     """True when two retained commands have the same active-recall command identity."""
     if not isinstance(a, str) or not isinstance(b, str) or not a.strip() or not b.strip():
         return False
     try:
         import active_recall as _ar
-        return _ar.command_identity(a) == _ar.command_identity(b)
+        return _ar.command_identity(a, repo_root=repo_root, cwd=cwd_a) == _ar.command_identity(
+            b, repo_root=repo_root, cwd=cwd_b
+        )
     except Exception:
-        return a.strip() == b.strip()
+        return (a.strip(), cwd_a) == (b.strip(), cwd_b)
 
 
 def hook_environment(host, plugin, *, batch=False):
@@ -1349,8 +1394,18 @@ def _dispatch(event, payload, plugin_root, host):
 
             def failed_before(rec):
                 """True when an earlier retained failure ran exactly this command."""
-                return any(int(r["step_index"]) < int(rec["step_index"]) and r.get("tool_error") and
-                           same_recall_command(r.get("command"), rec.get("command")) for r in records)
+                return any(
+                    int(r["step_index"]) < int(rec["step_index"])
+                    and r.get("tool_error")
+                    and same_recall_command(
+                        r.get("command"),
+                        rec.get("command"),
+                        repo_root=root,
+                        cwd_a=r.get("cwd") or str(root),
+                        cwd_b=rec.get("cwd") or str(root),
+                    )
+                    for r in records
+                )
 
             def forward_recall_passes(upper):
                 """Offer each exit-0 re-run of a failed command in this work cycle to active recall once.
@@ -1378,7 +1433,7 @@ def _dispatch(event, payload, plugin_root, host):
                             _ar.run_active_recall({
                                 "hook_event_name": "PostToolUse",
                                 "session_id": cid,
-                                "cwd": str(root),
+                                "cwd": rec.get("cwd") or str(root),
                                 "tool_name": "Bash",
                                 "tool_input": {"command": rec["command"]},
                                 "tool_response": resp_payload,
@@ -1470,7 +1525,7 @@ def _dispatch(event, payload, plugin_root, host):
                             _err_payload: dict[str, Any] = {
                                 "hook_event_name": "PostToolUseFailure",
                                 "session_id": cid,
-                                "cwd": str(root),
+                                "cwd": err_rec.get("cwd") or str(root),
                                 "error": err_rec["tool_error"],
                             }
                             # A failure after an exit-0 run of the same command (since that
@@ -1478,14 +1533,27 @@ def _dispatch(event, payload, plugin_root, host):
                             # does not forward edit events, so no change between them is observed;
                             # it is neither a repeat failure nor a credited fix.
                             err_step = int(err_rec["step_index"])
+                            err_cwd = err_rec.get("cwd") or str(root)
                             try:
                                 prior_fail = max((int(r["step_index"]) for r in records
                                                   if int(r["step_index"]) < err_step and r.get("tool_error")
-                                                  and same_recall_command(r.get("command"), err_rec.get("command"))),
+                                                  and same_recall_command(
+                                                      r.get("command"),
+                                                      err_rec.get("command"),
+                                                      repo_root=root,
+                                                      cwd_a=r.get("cwd") or str(root),
+                                                      cwd_b=err_cwd,
+                                                  )),
                                                  default=None)
                                 passed_between = prior_fail is not None and any(
                                     prior_fail < int(r["step_index"]) < err_step and r.get("command_pass")
-                                    and same_recall_command(r.get("command"), err_rec.get("command"))
+                                    and same_recall_command(
+                                        r.get("command"),
+                                        err_rec.get("command"),
+                                        repo_root=root,
+                                        cwd_a=r.get("cwd") or str(root),
+                                        cwd_b=err_cwd,
+                                    )
                                     for r in records)
                             except Exception:
                                 passed_between = False  # unknown: keep the failure as it was
@@ -1715,6 +1783,8 @@ def _dispatch(event, payload, plugin_root, host):
                 else:
                     turn["status"] = "accepted"
                     turn["context"] = []
+
+                def _finalize_adaptive_telemetry():
                     if os.environ.get("MYCELIUM_ACTIVE_RECALL", "1").strip() == "1":
                         forward_recall_passes(boundary)
                     if ((turn.get("active_recall_step") is not None or turn.get("active_recall_err_step") is not None) and
@@ -1740,9 +1810,15 @@ def _dispatch(event, payload, plugin_root, host):
                                 for _s in (_turn_sid, cid):
                                     _sp = root / ".mycelium" / "sessions" / _s / "auto-lint-state.json"
                                     if _sp.is_file() and not _sp.is_symlink():
-                                        _al.record_stop_summary(root, _s)
+                                        _al_res = _al.record_stop_summary(root, _s)
+                                        _summary = (_al_res or {}).get("summary_line") or ""
+                                        if _summary:
+                                            print(_summary, file=sys.stderr)
                         except Exception:
                             pass
+
+                if turn["status"] in ("accepted", "incomplete"):
+                    _finalize_adaptive_telemetry()
                 save()
     if event == "PreInvocation" and injected:
         return {"injectSteps": [{"ephemeralMessage": "\n\n".join(injected)}]}

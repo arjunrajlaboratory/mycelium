@@ -527,7 +527,7 @@ def parse_tag_line(text: str) -> list[str]:
     m = _TAG_LINE_RE.match(text)
     if not m:
         return []
-    raw = m.group(1).strip()
+    raw = re.sub(r"<!--.*?-->", "", m.group(1), flags=re.DOTALL).strip()
     # Strip surrounding brackets if present
     if raw.startswith("[") and raw.endswith("]"):
         raw = raw[1:-1].strip()

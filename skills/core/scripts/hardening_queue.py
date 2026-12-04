@@ -462,7 +462,15 @@ def _build_queue_data(
     dismissed_clean = dict(existing_dismissed)
     active_items = [it for it in all_items if it["id"] not in dismissed_clean]
     total_pending = len(active_items)
-    shipped_count = sum(1 for r in records if r.get("has_shipped"))
+    shipped_count = sum(
+        1
+        for r in records
+        if str(r.get("status") or "active").lower() not in _INACTIVE_STATUSES
+        and (
+            bool(r.get("has_shipped"))
+            or str(r.get("mitigation_type") or "").lower() == "structural"
+        )
+    )
     counts_by_source = {
         "recall_violated": sum(1 for it in active_items if it.get("source") == "recall_violated"),
         "recurring_cluster": sum(1 for it in active_items if it.get("source") == "recurring_cluster"),
@@ -650,6 +658,24 @@ def dismiss_item(repo_root: Path, item_id: str, reason: str = "") -> dict[str, A
             prev_pending = int(data.get("total_pending", len(items)) or len(items))
             was_truncated = prev_pending > len(items)
             total_pending_out = max(len(new_items), prev_pending - 1)
+            if not was_truncated:
+                data["counts_by_source"] = {
+                    "recall_violated": sum(
+                        1 for it in new_items if it.get("source") == "recall_violated"
+                    ),
+                    "recurring_cluster": sum(
+                        1 for it in new_items if it.get("source") == "recurring_cluster"
+                    ),
+                    "unshipped_candidate": sum(
+                        1 for it in new_items if it.get("source") == "unshipped_candidate"
+                    ),
+                }
+            else:
+                counts = dict(data.get("counts_by_source") or {})
+                src = str(match.get("source") or "")
+                if src in counts:
+                    counts[src] = max(0, int(counts.get(src, 0) or 0) - 1)
+                data["counts_by_source"] = counts
             data["items"] = new_items
             data["dismissed"] = dismissed
             data["total_pending"] = total_pending_out

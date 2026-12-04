@@ -933,12 +933,23 @@ def run_auto_lint(
                 (str(k[0]), int(k[1]), str(k[2]))
                 for k in (prev_rec.get("emitted_keys") or [])
             }
+            prev_stop_reported_set = {
+                (str(k[0]), int(k[1]), str(k[2]))
+                for k in (prev_rec.get("stop_reported_keys") or [])
+                if isinstance(k, list) and len(k) == 3 and isinstance(k[1], int)
+            }
+            prev_stop_rule_lines = {
+                (r, ln) for r, ln, _ in prev_stop_reported_set
+            }
+            prev_stop_rule_hashes = {
+                (r, h) for r, _, h in prev_stop_reported_set if h
+            }
 
             current_rule_lines = {(f["rule"], f["line"]) for f in all_findings}
             current_rule_hashes = {(f["rule"], f["line_hash"]) for f in all_findings}
             current_all_keys = {_finding_key(f) for f in all_findings}
 
-            # Resolution tracking against ALL unwaived findings on relpath
+            # Resolution tracking against session-scoped findings on relpath
             for pf in prev_active:
                 p_rule = str(pf["rule"])
                 p_line = int(pf["line"])
@@ -995,13 +1006,45 @@ def run_auto_lint(
                     }
                 )
 
+            touched_keys = {_finding_key(f) for f in touched}
+            prev_active_rule_lines = {
+                (str(pf["rule"]), int(pf["line"])) for pf in prev_active
+            }
+            prev_active_rule_hashes = {
+                (str(pf["rule"]), str(pf.get("line_hash", "")))
+                for pf in prev_active
+                if pf.get("line_hash")
+            }
+            scoped_active = [
+                f
+                for f in all_findings
+                if _finding_key(f) in touched_keys
+                or (str(f["rule"]), int(f["line"])) in prev_active_rule_lines
+                or (
+                    bool(f.get("line_hash"))
+                    and (str(f["rule"]), str(f.get("line_hash", ""))) in prev_active_rule_hashes
+                )
+            ]
+            retained_stop_reported = {
+                _finding_key(f)
+                for f in scoped_active
+                if _finding_key(f) in prev_stop_reported_set
+                or (str(f["rule"]), int(f["line"])) in prev_stop_rule_lines
+                or (
+                    bool(f.get("line_hash"))
+                    and (str(f["rule"]), str(f.get("line_hash", ""))) in prev_stop_rule_hashes
+                )
+            }
+
             retained_emitted = prev_emitted_set & current_all_keys
             newly_emitted = {_finding_key(f) for f in new_touched}
             updated_emitted = sorted(retained_emitted | newly_emitted)
             state["files"][relpath] = {
-                "active_findings": all_findings,
+                "active_findings": scoped_active,
                 "emitted_keys": [[r, ln, h] for r, ln, h in updated_emitted],
-                "stop_reported_keys": [],
+                "stop_reported_keys": [
+                    [r, ln, h] for r, ln, h in sorted(retained_stop_reported)
+                ],
             }
         state["updated_at"] = now_iso
         return run_blocks, run_events, run_flagged
@@ -1081,6 +1124,8 @@ def record_stop_summary(
     now_iso = datetime.now(timezone.utc).isoformat()
     newly_unaddressed: list[tuple[str, str, int]] = []
     stop_events: list[dict[str, Any]] = []
+    cmd_cache: dict[str, list[str] | None] = {}
+    state_dirty = False
 
     try:
         with durable_path_lock(state_path, root=resolved_root, timeout=3.0):
@@ -1097,12 +1142,56 @@ def record_stop_summary(
                     or not target_file.is_file()
                 ):
                     continue
+                try:
+                    lines = target_file.read_text(encoding="utf-8", errors="replace").splitlines()
+                except OSError:
+                    continue
+                tracked, intervals = _get_diff_intervals(resolved_root, relpath)
+                if tracked and not intervals:
+                    still_active: list[dict[str, Any]] = []
+                else:
+                    ext = target_file.suffix
+                    if ext not in cmd_cache:
+                        cmd_cache[ext] = _resolve_linter_cmd(ext)
+                    cmd_prefix = cmd_cache[ext]
+                    live_findings = (
+                        _run_scilintr(cmd_prefix, target_file, lines)
+                        if cmd_prefix is not None
+                        else None
+                    )
+                    if live_findings is not None:
+                        live_rule_lines = {(f["rule"], f["line"]) for f in live_findings}
+                        live_rule_hashes = {
+                            (f["rule"], f["line_hash"])
+                            for f in live_findings
+                            if f.get("line_hash")
+                        }
+                        still_active = [
+                            f
+                            for f in active
+                            if (str(f["rule"]), int(f["line"])) in live_rule_lines
+                            or (
+                                bool(f.get("line_hash"))
+                                and (str(f["rule"]), str(f.get("line_hash", "")))
+                                in live_rule_hashes
+                            )
+                        ]
+                    else:
+                        still_active = [
+                            f
+                            for f in active
+                            if 1 <= int(f["line"]) <= len(lines)
+                            and not _has_waiver_near(lines, int(f["line"]))
+                        ]
+                if len(still_active) != len(active):
+                    rec["active_findings"] = still_active
+                    state_dirty = True
                 reported_set = {
                     (str(k[0]), int(k[1]), str(k[2]))
                     for k in (rec.get("stop_reported_keys") or [])
                     if isinstance(k, list) and len(k) == 3 and isinstance(k[1], int)
                 }
-                for f in active:
+                for f in still_active:
                     key = _finding_key(f)
                     if key not in reported_set:
                         reported_set.add(key)
@@ -1122,14 +1211,15 @@ def record_stop_summary(
                 rec["stop_reported_keys"] = [
                     [r, ln, h] for r, ln, h in sorted(reported_set)
                 ]
-            if stop_events:
+            if stop_events or state_dirty:
                 fresh_state["updated_at"] = now_iso
                 atomic_write_text(
                     state_path,
                     json.dumps(fresh_state, indent=2) + "\n",
                     root=resolved_root,
                 )
-                _append_events(events_path, stop_events)
+                if stop_events:
+                    _append_events(events_path, stop_events)
     except (OSError, LockError, ValueError):
         return {"status": "lock_error", "unresolved_count": 0, "summary_line": ""}
 

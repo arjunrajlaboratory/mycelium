@@ -351,7 +351,7 @@ def test_auto_lint_stop_summary_logs_once_and_resets_on_reedit(
 
     # Stop hook script surfaces summary cleanly without blocking.
     sid2 = "sess-stop-hook"
-    (repo / "analysis2.py").write_text("x = 1\n")
+    (repo / "analysis2.py").write_text("try:\n    pass\nexcept Exception:\n    pass\n")
     _seed_lint_state(repo, sid2, "analysis2.py", findings)
     hook_env = {**os.environ, "MYCELIUM_AUTO_LINT": "1", "MYCELIUM_HARDENING_QUEUE": "0"}
     subprocess.run(
@@ -542,3 +542,379 @@ def test_bold_colon_tags_and_hardening_queue_shipped_count(tmp_path: Path) -> No
     assert qres["counts_by_source"]["unshipped_candidate"] == 2
     uc_dates = [it["date"] for it in qres["items"] if it["source"] == "unshipped_candidate"]
     assert uc_dates == ["2026-12-02", "2026-10-15"]
+
+
+# ---------------------------------------------------------------------------
+# Phase 3 Fixes: Real App/CLI/IDE transcripts, auto_lint Stop accuracy, queue
+# ---------------------------------------------------------------------------
+
+
+def test_antigravity_cli_generic_transcript_shape_earns_credit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real App/CLI GENERIC transcript (no top-level command/exit_code) earns credit via PLANNER_RESPONSE."""
+    ag, cid, repo, _ide_tx, p, script = _setup_antigravity_env(tmp_path, monkeypatch)
+    brain = tmp_path / "home/.gemini/antigravity-cli/brain" / cid
+    logs = brain / ".system_generated/logs"
+    logs.mkdir(parents=True)
+    transcript = logs / "transcript_full.jsonl"
+    transcript.write_text(
+        json.dumps(
+            {
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    cli_p = {
+        **p,
+        "artifactDirectoryPath": str(brain),
+        "transcriptPath": str(transcript),
+    }
+    cmd = "pytest tests/test_nan_weights.py"
+
+    ag.dispatch("PreInvocation", dict(cli_p, lastUserInput="fix nan weights"), host="antigravity-cli")
+    _append_step(
+        transcript,
+        step_index=1,
+        source="MODEL",
+        type="PLANNER_RESPONSE",
+        status="DONE",
+        tool_calls=[{"name": "run_command", "args": {"CommandLine": cmd}}],
+    )
+    _append_step(
+        transcript,
+        step_index=2,
+        source="MODEL",
+        type="GENERIC",
+        status="DONE",
+        content="Created At: 2026-12-03\nCommand exited with code 1.\n\nCommand output:\nValueError: Input contains NaN weights\n",
+    )
+    ag.dispatch(
+        "PreInvocation",
+        dict(cli_p, initialNumSteps=3, lastUserInput="fix nan weights"),
+        host="antigravity-cli",
+    )
+    assert (repo / ".mycelium" / ".pending-recovery").is_file()
+
+    observed = ag.pre_tool_use(
+        {
+            **cli_p,
+            "stepIdx": 3,
+            "toolCall": {"name": "edit_file", "args": {"Path": str(script)}},
+        },
+        "antigravity-cli",
+        deadline=time.monotonic() + 2.0,
+    )
+    assert observed
+    script.write_text("weights = [1.0, 2.0]\n", encoding="utf-8")
+
+    ag.pre_tool_use(
+        {
+            **cli_p,
+            "stepIdx": 4,
+            "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+        },
+        "antigravity-cli",
+        deadline=time.monotonic() + 2.0,
+    )
+    _append_step(
+        transcript,
+        step_index=4,
+        source="MODEL",
+        type="PLANNER_RESPONSE",
+        status="DONE",
+        tool_calls=[
+            {"name": "read_file", "args": {"Path": str(repo / "README.md")}},
+            {"name": "run_command", "args": {"CommandLine": cmd}},
+        ],
+    )
+    # Guard: read_file containing "Command exited with code 0." is NOT a command_pass.
+    _append_step(
+        transcript,
+        step_index=5,
+        source="MODEL",
+        type="GENERIC",
+        status="DONE",
+        content="Command exited with code 0.\n1 passed\n",
+    )
+    _append_step(
+        transcript,
+        step_index=6,
+        source="MODEL",
+        type="GENERIC",
+        status="DONE",
+        content="Created At: 2026-12-03\nCommand exited with code 0.\n\nCommand output:\n1 passed in 0.14s\n",
+    )
+    recs = ag.transcript_records(transcript)
+    by_idx = {r["step_index"]: r for r in recs}
+    assert by_idx[2].get("command") == cmd
+    assert not by_idx[5].get("command_pass")
+    assert by_idx[6].get("command_pass") is True
+    assert by_idx[6].get("command") == cmd
+
+    ag.dispatch(
+        "Stop",
+        dict(
+            cli_p,
+            initialNumSteps=7,
+            fullyIdle=True,
+            terminationReason="NO_TOOL_CALL",
+            executionNum=0,
+        ),
+        host="antigravity-cli",
+    )
+    ledger = ra.load_ledger(repo)["entries"]
+    assert sum(e.get("verified_crash_resolved", 0) for e in ledger.values()) == 1
+
+
+def test_antigravity_ide_subdir_cwd_without_top_level_cmd_earns_credit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real IDE RUN_COMMAND (no top-level command/cwd) + subdir Cwd earns credit consistently."""
+    ag, cid, repo, transcript, p, script = _setup_antigravity_env(tmp_path, monkeypatch)
+    sub = repo / "sub"
+    sub.mkdir()
+    cmd = "pytest test_sub.py"
+
+    ag.dispatch("PreInvocation", dict(p, lastUserInput="fix subdir test"))
+    _append_step(
+        transcript,
+        step_index=1,
+        source="MODEL",
+        type="PLANNER_RESPONSE",
+        status="DONE",
+        tool_calls=[{"name": "run_command", "args": {"CommandLine": cmd, "Cwd": str(sub)}}],
+    )
+    _append_step(
+        transcript,
+        step_index=2,
+        source="MODEL",
+        type="RUN_COMMAND",
+        status="ERROR",
+        exit_code=1,
+        output="ValueError: Input contains NaN weights",
+    )
+    ag.dispatch("PreInvocation", dict(p, initialNumSteps=3, lastUserInput="fix subdir test"))
+    assert (repo / ".mycelium" / ".pending-recovery").is_file()
+
+    ag._pre_tool_use(
+        {
+            **p,
+            "stepIdx": 3,
+            "toolCall": {"name": "replace_file_content", "args": {"TargetFile": str(script)}},
+        },
+        ag.HOST,
+        time.monotonic() + 2.0,
+    )
+    script.write_text("weights = [1.0]\n", encoding="utf-8")
+
+    ag._pre_tool_use(
+        {
+            **p,
+            "stepIdx": 4,
+            "toolCall": {"name": "run_command", "args": {"CommandLine": cmd, "Cwd": str(sub)}},
+        },
+        ag.HOST,
+        time.monotonic() + 2.0,
+    )
+    _append_step(
+        transcript,
+        step_index=4,
+        source="MODEL",
+        type="PLANNER_RESPONSE",
+        status="DONE",
+        tool_calls=[{"name": "run_command", "args": {"CommandLine": cmd, "Cwd": str(sub)}}],
+    )
+    _append_step(
+        transcript,
+        step_index=5,
+        source="MODEL",
+        type="RUN_COMMAND",
+        status="DONE",
+        exit_code=0,
+        output="1 passed in 0.08s\n",
+    )
+    ag.dispatch(
+        "Stop",
+        dict(p, initialNumSteps=6, fullyIdle=True, terminationReason="NO_TOOL_CALL", executionNum=0),
+    )
+    ledger = ra.load_ledger(repo)["entries"]
+    assert sum(e.get("verified_crash_resolved", 0) for e in ledger.values()) == 1
+
+
+def test_antigravity_stop_logs_lint_on_terminal_incomplete_but_not_retrying_block(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Intermediate retrying Stop block skips unresolved_at_stop; terminal incomplete Stop logs it."""
+    ag, cid, repo, transcript, p, script = _setup_antigravity_env(tmp_path, monkeypatch)
+    (repo / ".living" / "linters.json").write_text('{"linters": {"scilintr": true}}\n', encoding="utf-8")
+    monkeypatch.setenv("MYCELIUM_AUTO_LINT", "1")
+    script.write_text("try:\n    pass\nexcept Exception:\n    pass\n", encoding="utf-8")
+    ag.dispatch("PreInvocation", dict(p, lastUserInput="edit"))
+
+    turn_sid = f"{cid}-turn-0"
+    al.run_auto_lint(
+        {
+            "cwd": str(repo),
+            "session_id": turn_sid,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Write",
+            "tool_input": {"file_path": str(script)},
+        }
+    )
+
+    monkeypatch.setattr(
+        ag,
+        "run_hook",
+        lambda name, data, root, plugin, **_kw: {"decision": "block", "reason": "need living update"}
+        if name == "mycelium-stop-check.sh"
+        else {},
+    )
+    # Retrying block (retries 0..2): must NOT emit unresolved_at_stop yet.
+    ag.dispatch(
+        "Stop",
+        dict(p, initialNumSteps=1, fullyIdle=True, terminationReason="NO_TOOL_CALL"),
+    )
+    events_path = repo / ".mycelium" / "sessions" / turn_sid / "auto-lint-events.jsonl"
+    events_mid = [json.loads(ln)["event"] for ln in events_path.read_text().splitlines() if ln.strip()]
+    assert "unresolved_at_stop" not in events_mid
+
+    # Exhaust Stop retries -> terminal incomplete Stop MUST finalize unresolved_at_stop.
+    for _ in range(ag.MAX_STOP_RETRIES):
+        ag.dispatch(
+            "Stop",
+            dict(p, initialNumSteps=1, fullyIdle=True, terminationReason="NO_TOOL_CALL"),
+        )
+    events_end = [json.loads(ln)["event"] for ln in events_path.read_text().splitlines() if ln.strip()]
+    assert events_end.count("unresolved_at_stop") >= 1
+
+
+def test_auto_lint_legacy_isolation_checkout_reverify_and_turn2_dedup(
+    tmp_path: Path,
+) -> None:
+    repo = _init_repo(tmp_path, "al_fix_repo")
+    (repo / ".living" / "linters.json").write_text('{"linters": {"scilintr": true}}\n', encoding="utf-8")
+    mod = repo / "mod.py"
+    original = (
+        "def legacy_bad():\n"
+        "    try:\n"
+        "        return 1\n"
+        "    except Exception:\n"
+        "        pass\n\n"
+        "def helper():\n"
+        "    return 1\n"
+    )
+    mod.write_text(original, encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "mod.py"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "add mod"], check=True)
+
+    # 1. Edit unrelated helper() cleanly -> legacy broad-exception/silent-pass must NOT leak at Stop.
+    mod.write_text(original.replace("def helper():\n    return 1\n", "def helper():\n    return 2\n"), encoding="utf-8")
+    sid1 = "sess-legacy"
+    r_clean = al.run_auto_lint(
+        {
+            "cwd": str(repo),
+            "session_id": sid1,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Edit",
+            "tool_input": {"file_path": str(mod)},
+        }
+    )
+    assert r_clean["events"][0]["event"] == "clean_edit"
+    stop_clean = al.record_stop_summary(repo, sid1)
+    assert stop_clean["unresolved_count"] == 0
+
+    # 2. Introduce a new violation in helper(), Stop reports once, Turn 2 edits another line
+    # WITHOUT resolving the violation -> Turn 2 Stop must NOT duplicate Turn 1's Stop event.
+    sid2 = "sess-turn2"
+    bad_helper = original.replace(
+        "def helper():\n    return 1\n",
+        "def helper():\n    try:\n        return 1\n    except Exception:\n        pass\n",
+    )
+    mod.write_text(bad_helper, encoding="utf-8")
+    al.run_auto_lint(
+        {
+            "cwd": str(repo),
+            "session_id": sid2,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Edit",
+            "tool_input": {"file_path": str(mod)},
+        }
+    )
+    s1 = al.record_stop_summary(repo, sid2)
+    assert s1["unresolved_count"] >= 1
+    first_count = s1["unresolved_count"]
+
+    mod.write_text(bad_helper + "\ndef helper2():\n    return 3\n", encoding="utf-8")
+    al.run_auto_lint(
+        {
+            "cwd": str(repo),
+            "session_id": sid2,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Edit",
+            "tool_input": {"file_path": str(mod)},
+        }
+    )
+    s2 = al.record_stop_summary(repo, sid2)
+    assert s2["unresolved_count"] == 0
+    ev2 = [
+        json.loads(ln)["event"]
+        for ln in (repo / ".mycelium" / "sessions" / sid2 / "auto-lint-events.jsonl")
+        .read_text()
+        .splitlines()
+        if ln.strip()
+    ]
+    assert ev2.count("unresolved_at_stop") == first_count
+
+    # 3. Reverting via git checkout before Stop clears stale unresolved_at_stop.
+    sid3 = "sess-checkout"
+    mod.write_text(bad_helper, encoding="utf-8")
+    al.run_auto_lint(
+        {
+            "cwd": str(repo),
+            "session_id": sid3,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Edit",
+            "tool_input": {"file_path": str(mod)},
+        }
+    )
+    subprocess.run(["git", "-C", str(repo), "checkout", "--", "mod.py"], check=True)
+    s3 = al.record_stop_summary(repo, sid3)
+    assert s3["unresolved_count"] == 0
+
+
+def test_hardening_queue_structural_count_dismiss_sync_and_comment_tags(tmp_path: Path) -> None:
+    assert gi.parse_tag_line("**Tags:** <!-- inline note -->") == []
+
+    repo = _init_repo(tmp_path, "hq_fixes")
+    (repo / ".living" / "learnings.md").write_text(
+        "# Learnings\n\n"
+        "### [2026-12-01] Structural Without Literal Marker\n"
+        "- **Rule:** Always pass validate=.\n"
+        "- **mitigation_type:** structural\n"
+        "- **structural_mitigation_candidate:** tests/test_merge.py\n\n"
+        "### [2026-12-02] Pending Candidate\n"
+        "- **Rule:** Check null weights.\n"
+        "- **mitigation_type:** ambient-awareness\n"
+        "- **structural_mitigation_candidate:** tests/test_weights.py\n",
+        encoding="utf-8",
+    )
+    q = hq.refresh_queue(repo, force=True)
+    assert q["shipped_count"] == 1
+    assert q["total_pending"] == 1
+    assert q["counts_by_source"]["unshipped_candidate"] == 1
+
+    dres = hq.dismiss_item(repo, "L-2", reason="tested elsewhere")
+    assert dres["ok"] is True
+    assert dres["total_pending"] == 0
+    stored = json.loads((repo / ".mycelium" / "hardening-queue.json").read_text())
+    assert stored["counts_by_source"] == {
+        "recall_violated": 0,
+        "recurring_cluster": 0,
+        "unshipped_candidate": 0,
+    }
