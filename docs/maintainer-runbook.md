@@ -132,8 +132,9 @@ These recipes are for development checks. The release lifecycle audit
 - A natural "add an analysis" prompt often ends its first turn with a
   question (the analyze skill asks before a repository's first pipeline or
   offers a planning step). That is the skill working, not a stall: answer in
-  the same thread with `codex exec resume`, or `agy --conversation <cid> -p`
-  on the Antigravity CLI. A fresh task would skip what it was waiting on.
+  the same thread with `codex exec resume`, or on the Antigravity CLI with
+  `agy --sandbox --conversation <cid> -p '<reply>'` (the `init` event names
+  `<cid>`). A fresh task would skip what it was waiting on.
 - Under `-s workspace-write`, tools that write outside the project fail.
   DVC and Snakemake both do (their caches); see `workflow-guide.md` for
   the settings. `codex sandbox -c 'sandbox_mode="workspace-write"' --

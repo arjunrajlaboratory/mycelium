@@ -175,14 +175,16 @@ fi
 # Part 4: a DVC run in a repository that chose a tool goes into the
 # declared-step record. Snakemake exports from its own onsuccess handler; DVC
 # has none, so a run whose command did not export is followed by this line.
-# DVC may be called by path (a venv's bin/dvc).
+# DVC may be called by path (a venv's bin/dvc), quoted or not.
 # It is advice, matched on the command text: the detector above proved some
 # analysis ran, not which. Experiments run outside the workspace (`--temp`,
 # `--run-all`, `--queue`) get no export line: the workspace lock still
 # describes the previous run until one is applied.
 EXPORT_DIRECTIVE=""
 EXPORT_HELPER="$HERE/../scripts/export_declared_steps.py"
-DVC_RUN_RE='(^|[^[:alnum:]_./-])([^[:space:];&|()<>]*/)?dvc([[:space:]]+(--cd[[:space:]]+[^[:space:]]+|-[^[:space:]]+))*[[:space:]]+(repro|exp([[:space:]]+-[^[:space:]]+)*[[:space:]]+run|experiments([[:space:]]+-[^[:space:]]+)*[[:space:]]+run|stage([[:space:]]+-[^[:space:]]+)*[[:space:]]+add)([[:space:]]|$)'
+DVC_Q="[\"']"
+DVC_WORD="(${DVC_Q}([^\"']*/)?dvc${DVC_Q}|([^[:space:];&|()<>\"']*/)?dvc)"
+DVC_RUN_RE='(^|[^[:alnum:]_./-])'"$DVC_WORD"'([[:space:]]+(--cd[[:space:]]+[^[:space:]]+|-[^[:space:]]+))*[[:space:]]+(repro|exp([[:space:]]+-[^[:space:]]+)*[[:space:]]+run|experiments([[:space:]]+-[^[:space:]]+)*[[:space:]]+run|stage([[:space:]]+-[^[:space:]]+)*[[:space:]]+add)([[:space:]]|$)'
 DVC_ELSEWHERE_RE='(^|[[:space:]])--(temp|run-all|queue)([[:space:]=]|$)'
 if [[ "$WORKFLOW_RC" == 0 && -f "$EXPORT_HELPER" && "$COMMAND" =~ $DVC_RUN_RE \
   && ! "$COMMAND" =~ $DVC_ELSEWHERE_RE && "$COMMAND" != *export_declared_steps.py* ]]; then

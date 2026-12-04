@@ -5087,6 +5087,13 @@ def test_post_action_asks_for_the_declared_step_export_after_dvc(tmp_path):
     # A venv's DVC called by path is still DVC (seen in a live session).
     assert "DECLARED STEPS" in context_for("/opt/env/bin/dvc repro analysis/ef/dvc.yaml")
     assert "DECLARED STEPS" in context_for("./venv/bin/dvc repro analysis/ef/dvc.yaml")
-    assert "DECLARED STEPS" not in context_for("/opt/env/bin/notdvc repro analysis/ef/dvc.yaml")
+    assert "DECLARED STEPS" in context_for(
+        '"/opt/Project Files/.venv/bin/dvc" repro analysis/ef/dvc.yaml')
+    assert "DECLARED STEPS" in context_for("'dvc' repro analysis/ef/dvc.yaml")
+    # Past the analysis gate, so the text match itself must refuse these.
+    assert "DECLARED STEPS" not in context_for(
+        'python analysis.py && echo "/opt/env/bin/notdvc repro analysis/ef/dvc.yaml"')
+    assert "DECLARED STEPS" not in context_for(
+        'python analysis.py && cat analysis/ef/dvc.yaml')
     # Outside the workspace the lock is stale until an experiment is applied.
     assert "DECLARED STEPS" not in context_for("dvc exp run --temp analysis/ef/dvc.yaml")
