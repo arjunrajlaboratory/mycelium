@@ -408,7 +408,7 @@ Codex's dynamic `PLUGIN_ROOT` and no-ops outside repositories with `.living/`.
 
 | Hook | Event | Purpose |
 |------|-------|---------|
-| `mycelium-health.sh` | SessionStart | Loads `.mycelium/last-session.md` for session resume (agent + user); warns if `.living/` is missing or incomplete; records session timestamp; triggers the daily knowledge audit if `~/.mycelium/knowledge/.last-audit` is >24h old, unreadable, or in the future (the stamp is the first token of line 1, e.g. `1791826296 daily-audit`) |
+| `mycelium-health.sh` | SessionStart | Loads `.mycelium/last-session.md` for session resume (agent + user); warns if `.living/` is missing or incomplete; records session timestamp; surfaces active-recall escalations, hardening queue items, and low-yield `scilintr` telemetry alerts; triggers the daily knowledge audit if `~/.mycelium/knowledge/.last-audit` is >24h old, unreadable, or in the future (the stamp is the first token of line 1, e.g. `1791826296 daily-audit`) |
 | `mycelium-post-action.sh` | PostToolUse (shell) | Detects code execution and directs the active agent to run the full post-action protocol |
 | `mycelium-stop-check.sh` | Stop | Consolidates data lineage synchronously, checks `.living/` was updated after significant work, and warns if the session summary was not written |
 

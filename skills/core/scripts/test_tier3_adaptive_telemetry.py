@@ -1586,3 +1586,316 @@ def test_round2_health_fail_open_v3_deletion_and_antigravity_cancelled_err(
         + e.get("post_injection_error", 0)
         for e in ledger.values()
     ) >= 1
+
+
+def _write_health_repo_scaffold(
+    tmp_path: Path,
+    name: str,
+    *,
+    linters_text: str | None = '{"linters": {"scilintr": true}}\n',
+) -> Path:
+    repo = _init_repo(tmp_path, name)
+    for fname, title in (
+        ("decisions.md", "Decisions"),
+        ("learnings.md", "Learnings"),
+        ("conventions.md", "Conventions"),
+    ):
+        (repo / ".living" / fname).write_text(f"# {title}\n", encoding="utf-8")
+    (repo / ".living" / "log").mkdir(exist_ok=True)
+    (repo / ".living" / "findings").mkdir(exist_ok=True)
+    if linters_text is not None:
+        (repo / ".living" / "linters.json").write_text(linters_text, encoding="utf-8")
+    return repo
+
+
+def _write_lint_events(path: Path, rows: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "".join(json.dumps(r) + "\n" for r in rows),
+        encoding="utf-8",
+    )
+
+
+def _run_health_hook(
+    repo: Path,
+    *,
+    source: str = "startup",
+    session_id: str = "telemetry-sess",
+    extra_env: dict[str, str] | None = None,
+) -> dict:
+    env = os.environ.copy()
+    env.setdefault("HOME", str(repo.parent / "_home"))
+    Path(env["HOME"]).mkdir(parents=True, exist_ok=True)
+    env["MYCELIUM_HARDENING_QUEUE"] = "0"
+    if extra_env:
+        env.update(extra_env)
+    proc = subprocess.run(
+        ["bash", str(_HOOKS_DIR / "mycelium-health.sh")],
+        input=json.dumps({"cwd": str(repo), "source": source, "session_id": session_id}),
+        text=True,
+        capture_output=True,
+        cwd=repo,
+        env=env,
+        check=True,
+    )
+    return json.loads(proc.stdout) if proc.stdout.strip() else {}
+
+
+def test_session_start_surfaces_noisy_rule_alert_and_respects_gates(
+    tmp_path: Path,
+) -> None:
+    """SessionStart surfaces anomaly-only MYCELIUM TELEMETRY ALERT when noisy rules recur."""
+    noisy_rows_s1 = [
+        {"event": "flagged", "relpath": "analysis/a.py", "rules": ["broad-exception"]},
+        {"event": "unresolved_at_stop", "relpath": "analysis/a.py", "rule": "broad-exception"},
+        {"event": "unresolved_at_stop", "relpath": "analysis/b.py", "rule": "broad-exception"},
+        {"event": "unresolved_at_stop", "relpath": "analysis/c.py", "rule": "broad-exception"},
+    ]
+    noisy_rows_s2 = [
+        {"event": "flagged", "relpath": "analysis/d.py", "rules": ["broad-exception"]},
+        {"event": "unresolved_at_stop", "relpath": "analysis/d.py", "rule": "broad-exception"},
+        {"event": "unresolved_at_stop", "relpath": "analysis/e.py", "rule": "broad-exception"},
+    ]
+
+    # 1. Opted in via scilintr + 2 session logs -> alert emitted
+    repo = _write_health_repo_scaffold(tmp_path, "ah_hook_enabled")
+    _write_lint_events(repo / ".mycelium" / "sessions" / "s1" / "auto-lint-events.jsonl", noisy_rows_s1)
+    _write_lint_events(repo / ".mycelium" / "sessions" / "s2" / "auto-lint-events.jsonl", noisy_rows_s2)
+
+    out_enabled = _run_health_hook(repo, session_id="t-enabled")
+    ctx_enabled = out_enabled["hookSpecificOutput"]["additionalContext"]
+    assert "MYCELIUM TELEMETRY ALERT: low-yield scilintr rule(s)" in ctx_enabled
+    assert "broad-exception (0/5 fixed across 2 sessions, 5 ignored)" in ctx_enabled
+
+    # 2. Works for R linter (scilintr-r) as well
+    repo_r = _write_health_repo_scaffold(
+        tmp_path, "ah_hook_r", linters_text='{"linters": {"scilintr-r": true}}\n'
+    )
+    _write_lint_events(repo_r / ".mycelium" / "sessions" / "s1" / "auto-lint-events.jsonl", noisy_rows_s1)
+    _write_lint_events(repo_r / ".mycelium" / "sessions" / "s2" / "auto-lint-events.jsonl", noisy_rows_s2)
+    ctx_r = _run_health_hook(repo_r, session_id="t-r")["hookSpecificOutput"]["additionalContext"]
+    assert "MYCELIUM TELEMETRY ALERT" in ctx_r
+
+    # 3. Works when 1 shared auto-lint-events.jsonl + 1 session log provide 2 logs
+    repo_shared = _write_health_repo_scaffold(tmp_path, "ah_hook_shared")
+    _write_lint_events(repo_shared / ".mycelium" / "auto-lint-events.jsonl", noisy_rows_s1)
+    _write_lint_events(
+        repo_shared / ".mycelium" / "sessions" / "s2" / "auto-lint-events.jsonl", noisy_rows_s2
+    )
+    ctx_shared = _run_health_hook(repo_shared, session_id="t-shared")["hookSpecificOutput"]["additionalContext"]
+    assert "MYCELIUM TELEMETRY ALERT" in ctx_shared
+    assert "broad-exception (0/5 fixed across 2 sessions, 5 ignored)" in ctx_shared
+
+    # 4. Suppress via kill switches MYCELIUM_ADAPTIVE_HEALTH=0 and MYCELIUM_AUTO_LINT=0
+    ctx_no_ah = _run_health_hook(
+        repo, session_id="t-off-ah", extra_env={"MYCELIUM_ADAPTIVE_HEALTH": "0"}
+    )["hookSpecificOutput"]["additionalContext"]
+    assert "MYCELIUM TELEMETRY ALERT" not in ctx_no_ah
+
+    ctx_no_al = _run_health_hook(
+        repo, session_id="t-off-al", extra_env={"MYCELIUM_AUTO_LINT": "0"}
+    )["hookSpecificOutput"]["additionalContext"]
+    assert "MYCELIUM TELEMETRY ALERT" not in ctx_no_al
+
+    # 5. Never emits on source="compact" or source="reopen"
+    ctx_compact = _run_health_hook(repo, source="compact", session_id="t-enabled")[
+        "hookSpecificOutput"
+    ]["additionalContext"]
+    assert "MYCELIUM TELEMETRY ALERT" not in ctx_compact
+    out_reopen = _run_health_hook(repo, source="reopen", session_id="t-enabled")
+    assert out_reopen == {}
+
+    # 6. Respects tight MYCELIUM_SESSION_START_MAX_CHARS budget without error
+    ctx_capped = _run_health_hook(
+        repo, session_id="t-cap", extra_env={"MYCELIUM_SESSION_START_MAX_CHARS": "2000"}
+    )["hookSpecificOutput"]["additionalContext"]
+    assert len(ctx_capped) <= 2000
+
+    # 7. Silent when linters.json disables scilintr or is absent
+    repo_dis = _write_health_repo_scaffold(
+        tmp_path, "ah_hook_disabled", linters_text='{"linters": {"scilintr": false}}\n'
+    )
+    _write_lint_events(repo_dis / ".mycelium" / "sessions" / "s1" / "auto-lint-events.jsonl", noisy_rows_s1)
+    _write_lint_events(repo_dis / ".mycelium" / "sessions" / "s2" / "auto-lint-events.jsonl", noisy_rows_s2)
+    ctx_dis = _run_health_hook(repo_dis, session_id="t-dis")["hookSpecificOutput"]["additionalContext"]
+    assert "MYCELIUM TELEMETRY ALERT" not in ctx_dis
+
+    repo_abs = _write_health_repo_scaffold(tmp_path, "ah_hook_absent", linters_text=None)
+    _write_lint_events(repo_abs / ".mycelium" / "sessions" / "s1" / "auto-lint-events.jsonl", noisy_rows_s1)
+    _write_lint_events(repo_abs / ".mycelium" / "sessions" / "s2" / "auto-lint-events.jsonl", noisy_rows_s2)
+    ctx_abs = _run_health_hook(repo_abs, session_id="t-abs")["hookSpecificOutput"]["additionalContext"]
+    assert "MYCELIUM TELEMETRY ALERT" not in ctx_abs
+
+    # 8. Silent when rule is healthy (>20% fixed), when only 1 session log exists, or when empty
+    repo_healthy = _write_health_repo_scaffold(tmp_path, "ah_hook_healthy")
+    _write_lint_events(
+        repo_healthy / ".mycelium" / "sessions" / "s1" / "auto-lint-events.jsonl",
+        [
+            {"event": "resolved_fixed", "relpath": "analysis/a.py", "rule": "broad-exception"},
+            {"event": "resolved_fixed", "relpath": "analysis/b.py", "rule": "broad-exception"},
+            {"event": "unresolved_at_stop", "relpath": "analysis/c.py", "rule": "broad-exception"},
+        ],
+    )
+    _write_lint_events(
+        repo_healthy / ".mycelium" / "sessions" / "s2" / "auto-lint-events.jsonl",
+        [
+            {"event": "unresolved_at_stop", "relpath": "analysis/d.py", "rule": "broad-exception"},
+            {"event": "unresolved_at_stop", "relpath": "analysis/e.py", "rule": "broad-exception"},
+        ],
+    )
+    ctx_healthy = _run_health_hook(repo_healthy, session_id="t-healthy")[
+        "hookSpecificOutput"
+    ]["additionalContext"]
+    assert "MYCELIUM TELEMETRY ALERT" not in ctx_healthy
+
+    repo_one = _write_health_repo_scaffold(tmp_path, "ah_hook_one")
+    _write_lint_events(
+        repo_one / ".mycelium" / "sessions" / "s1" / "auto-lint-events.jsonl",
+        noisy_rows_s1 + noisy_rows_s2,
+    )
+    ctx_one = _run_health_hook(repo_one, session_id="t-one")["hookSpecificOutput"]["additionalContext"]
+    assert "MYCELIUM TELEMETRY ALERT" not in ctx_one
+
+    repo_empty = _write_health_repo_scaffold(tmp_path, "ah_hook_empty")
+    (repo_empty / ".mycelium" / "sessions" / "s1").mkdir(parents=True)
+    (repo_empty / ".mycelium" / "sessions" / "s2").mkdir(parents=True)
+    (repo_empty / ".mycelium" / "sessions" / "s1" / "auto-lint-events.jsonl").write_text("", encoding="utf-8")
+    (repo_empty / ".mycelium" / "sessions" / "s2" / "auto-lint-events.jsonl").write_text("", encoding="utf-8")
+    ctx_empty = _run_health_hook(repo_empty, session_id="t-empty")["hookSpecificOutput"]["additionalContext"]
+    assert "MYCELIUM TELEMETRY ALERT" not in ctx_empty
+
+
+def test_session_start_telemetry_alert_symlinks_corrupt_and_build_summary_line(
+    tmp_path: Path,
+) -> None:
+    """Symlink safety, corrupt inputs, build_summary_line isolation, and single-line sanitization."""
+    outside_target = tmp_path / "outside.json"
+    outside_target.write_text('{"linters": {"scilintr": true}}\n', encoding="utf-8")
+    outside_events = tmp_path / "outside.jsonl"
+    _write_lint_events(
+        outside_events,
+        [
+            {"event": "unresolved_at_stop", "relpath": "a.py", "rule": "broad-exception"}
+            for _ in range(5)
+        ],
+    )
+
+    # 1. Symlinked .living/linters.json refused
+    repo_sym_l = _write_health_repo_scaffold(tmp_path, "ah_sym_linters", linters_text=None)
+    (repo_sym_l / ".living" / "linters.json").symlink_to(outside_target)
+    _write_lint_events(
+        repo_sym_l / ".mycelium" / "sessions" / "s1" / "auto-lint-events.jsonl",
+        [{"event": "unresolved_at_stop", "relpath": "a.py", "rule": "broad-exception"} for _ in range(3)],
+    )
+    _write_lint_events(
+        repo_sym_l / ".mycelium" / "sessions" / "s2" / "auto-lint-events.jsonl",
+        [{"event": "unresolved_at_stop", "relpath": "b.py", "rule": "broad-exception"} for _ in range(2)],
+    )
+    ctx_sym_l = _run_health_hook(repo_sym_l, session_id="t-sym-l")["hookSpecificOutput"][
+        "additionalContext"
+    ]
+    assert "MYCELIUM TELEMETRY ALERT" not in ctx_sym_l
+    assert al.is_any_linter_enabled(repo_sym_l) is False
+    assert (
+        ah.build_summary_line(repo_sym_l, only_if_linter_enabled=True) == ""
+    )
+
+    # 2. Symlinked session dir and symlinked event file ignored
+    repo_sym_s = _write_health_repo_scaffold(tmp_path, "ah_sym_sess")
+    outside_sdir = tmp_path / "outside_sdir"
+    _write_lint_events(
+        outside_sdir / "auto-lint-events.jsonl",
+        [{"event": "unresolved_at_stop", "relpath": "a.py", "rule": "broad-exception"} for _ in range(5)],
+    )
+    (repo_sym_s / ".mycelium" / "sessions").mkdir(parents=True)
+    (repo_sym_s / ".mycelium" / "sessions" / "s1").symlink_to(outside_sdir)
+    s2 = repo_sym_s / ".mycelium" / "sessions" / "s2"
+    s2.mkdir(parents=True)
+    (s2 / "auto-lint-events.jsonl").symlink_to(outside_events)
+    ctx_sym_s = _run_health_hook(repo_sym_s, session_id="t-sym-s")["hookSpecificOutput"][
+        "additionalContext"
+    ]
+    assert "MYCELIUM TELEMETRY ALERT" not in ctx_sym_s
+
+    # 3. Corrupt linters.json and corrupt JSONL lines fail open
+    repo_corrupt = _write_health_repo_scaffold(
+        tmp_path, "ah_corrupt", linters_text="{broken-json"
+    )
+    (repo_corrupt / ".mycelium" / "sessions" / "s1").mkdir(parents=True)
+    (repo_corrupt / ".mycelium" / "sessions" / "s2").mkdir(parents=True)
+    (repo_corrupt / ".mycelium" / "sessions" / "s1" / "auto-lint-events.jsonl").write_text(
+        "{corrupt\n", encoding="utf-8"
+    )
+    (repo_corrupt / ".mycelium" / "sessions" / "s2" / "auto-lint-events.jsonl").write_text(
+        "{still-corrupt\n", encoding="utf-8"
+    )
+    ctx_corrupt = _run_health_hook(repo_corrupt, session_id="t-corrupt")[
+        "hookSpecificOutput"
+    ]["additionalContext"]
+    assert "MYCELIUM SUMMARY" in ctx_corrupt
+    assert "MYCELIUM TELEMETRY ALERT" not in ctx_corrupt
+
+    # 4. Unit + CLI: --only-if-linter-enabled gating vs report history, unused malformed ledgers, newline sanitization
+    repo_unit = _write_health_repo_scaffold(
+        tmp_path, "ah_unit", linters_text='{"linters": {"scilintr": true}}\n'
+    )
+    _write_lint_events(
+        repo_unit / ".mycelium" / "sessions" / "s1" / "auto-lint-events.jsonl",
+        [
+            {"event": "unresolved_at_stop", "relpath": "a.py", "rule": "weird\nrule\tname"},
+            {"event": "unresolved_at_stop", "relpath": "a.py", "rule": "weird\nrule\tname"},
+            {"event": "unresolved_at_stop", "relpath": "a.py", "rule": "weird\nrule\tname"},
+        ],
+    )
+    _write_lint_events(
+        repo_unit / ".mycelium" / "sessions" / "s2" / "auto-lint-events.jsonl",
+        [
+            {"event": "unresolved_at_stop", "relpath": "b.py", "rule": "weird\nrule\tname"},
+            {"event": "unresolved_at_stop", "relpath": "b.py", "rule": "weird\nrule\tname"},
+        ],
+    )
+    # Break recall-ledger.json and hardening-queue.json on purpose: build_summary_line skips both
+    (repo_unit / ".mycelium" / "recall-ledger.json").write_text("{corrupt", encoding="utf-8")
+    (repo_unit / ".mycelium" / "hardening-queue.json").write_text("{corrupt", encoding="utf-8")
+
+    line_enabled = ah.build_summary_line(repo_unit, only_if_linter_enabled=True)
+    assert "MYCELIUM TELEMETRY ALERT" in line_enabled
+    assert "weird rule name" in line_enabled
+    assert "\n" not in line_enabled
+
+    # Disable linter: summary-line --only-if-linter-enabled returns "", but report still includes historical noisy_rules
+    (repo_unit / ".living" / "linters.json").write_text(
+        '{"linters": {"scilintr": false}}\n', encoding="utf-8"
+    )
+    cli_sum_off = subprocess.run(
+        [
+            sys.executable,
+            str(_SCRIPT_DIR / "adaptive_health.py"),
+            "summary-line",
+            "--repo",
+            str(repo_unit),
+            "--only-if-linter-enabled",
+        ],
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert cli_sum_off.stdout == ""
+
+    cli_sum_unfiltered = subprocess.run(
+        [
+            sys.executable,
+            str(_SCRIPT_DIR / "adaptive_health.py"),
+            "summary-line",
+            "--repo",
+            str(repo_unit),
+        ],
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert "MYCELIUM TELEMETRY ALERT" in cli_sum_unfiltered.stdout
+    assert "\n" not in cli_sum_unfiltered.stdout.strip()
+
+    report_data = ah.build_adaptive_health(repo_unit)
+    assert len(report_data["auto_lint"]["noisy_rules"]) == 1

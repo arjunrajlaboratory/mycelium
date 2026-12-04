@@ -879,6 +879,34 @@ PY
       MESSAGES="${MESSAGES}${_HQ_LINE}\n\n"
     fi
   fi
+  # --- Surface adaptive telemetry alert when low-yield scilintr rules recur ---
+  # Zero Python overhead unless scilintr is configured and >=2 auto-lint logs exist.
+  if [ "${MYCELIUM_ADAPTIVE_HEALTH:-1}" = "1" ] \
+    && [ "${MYCELIUM_AUTO_LINT:-1}" = "1" ] \
+    && [ ! -L "$LIVING_DIR" ] \
+    && [ -f "$LIVING_DIR/linters.json" ] && [ ! -L "$LIVING_DIR/linters.json" ] \
+    && [ ! -L "$REPO_ROOT/.mycelium" ] \
+    && [ -f "$HERE/../scripts/adaptive_health.py" ]; then
+    _AL_LOG_COUNT=0
+    if [ -f "$REPO_ROOT/.mycelium/auto-lint-events.jsonl" ] && [ -s "$REPO_ROOT/.mycelium/auto-lint-events.jsonl" ] && [ ! -L "$REPO_ROOT/.mycelium/auto-lint-events.jsonl" ]; then
+      _AL_LOG_COUNT=$(( _AL_LOG_COUNT + 1 ))
+    fi
+    if [ "$_AL_LOG_COUNT" -lt 2 ] && [ -d "$REPO_ROOT/.mycelium/sessions" ] && [ ! -L "$REPO_ROOT/.mycelium/sessions" ]; then
+      for _al_ev in "$REPO_ROOT/.mycelium/sessions"/*/auto-lint-events.jsonl; do
+        [ -f "$_al_ev" ] && [ -s "$_al_ev" ] && [ ! -L "$_al_ev" ] && [ ! -L "${_al_ev%/*}" ] || continue
+        _AL_LOG_COUNT=$(( _AL_LOG_COUNT + 1 ))
+        if [ "$_AL_LOG_COUNT" -ge 2 ]; then
+          break
+        fi
+      done
+    fi
+    if [ "$_AL_LOG_COUNT" -ge 2 ]; then
+      _AH_LINE=$(python3 -I "$HERE/../scripts/adaptive_health.py" summary-line --repo "$REPO_ROOT" --max-chars 320 --only-if-linter-enabled 2>/dev/null || true)
+      if [ -n "$_AH_LINE" ]; then
+        MESSAGES="${MESSAGES}${_AH_LINE}\n\n"
+      fi
+    fi
+  fi
 fi
 elif [ "$SOURCE" = "compact" ]; then
   # 1. Reset active-recall dedupe & char budget on compaction (zero Python overhead when absent)

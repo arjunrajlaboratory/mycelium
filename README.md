@@ -367,7 +367,7 @@ Mycelium ships eleven hook scripts and registers the supported subset for each h
 
 | Hook | Event | Purpose |
 |------|-------|---------|
-| `mycelium-health.sh` | SessionStart | Loads session resume context, refreshes INDEX.md counts, injects knowledge summaries, triggers daily knowledge audit, checks for pending cross-project transfers; on `source="compact"`, resets active-recall dedupe/budget and re-injects only the active session log pointer and compact knowledge map |
+| `mycelium-health.sh` | SessionStart | Loads session resume context, refreshes INDEX.md counts, injects knowledge summaries, triggers daily knowledge audit, checks for pending cross-project transfers, and on `startup` surfaces anomaly-only low-yield `scilintr` rule telemetry alerts when enabled (`MYCELIUM_ADAPTIVE_HEALTH=0` or `MYCELIUM_AUTO_LINT=0` to disable); on `source="compact"`, resets active-recall dedupe/budget and re-injects only the active session log pointer and compact knowledge map |
 | `mycelium-active-recall.sh` | UserPromptSubmit; PreToolUse; PostToolUse (errors & recovery); PostToolUseFailure; Stop | Retrieves relevant repo rules/lessons via FTS5/BM25 (`MYCELIUM_ACTIVE_RECALL=1` default), attributes outcomes into `.mycelium/recall-ledger.json`, and supports opt-in parent/global recall |
 | `mycelium-post-action.sh` | PostToolUse (shell) | Detects code execution (Python/R/Jupyter, plus shell-script, Snakemake, DVC, Slurm `sbatch`, and Nextflow runs) and injects the full 10-step post-action protocol. Debounced per work cycle. |
 | `mycelium-activity-tracker.sh` | PostToolUse (file edits) | Silently tracks file modifications so edit-only sessions are also enforced |

@@ -24,6 +24,7 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
+import auto_lint  # noqa: E402
 import hook_budget as hb  # noqa: E402
 from mycelium_locks import (  # noqa: E402
     find_living_repo_root,
@@ -506,7 +507,7 @@ def format_summary_line(data: dict[str, Any], *, max_chars: int = 320) -> str:
     if not noisy:
         return ""
     parts = [
-        f"{r['rule']} ({r['fixed']}/{r['total_outcomes']} fixed across "
+        f"{' '.join(str(r['rule']).split())} ({r['fixed']}/{r['total_outcomes']} fixed across "
         f"{r.get('sessions', 0)} sessions, {r['unresolved_at_stop']} ignored)"
         for r in noisy[:3]
     ]
@@ -516,6 +517,37 @@ def format_summary_line(data: dict[str, Any], *, max_chars: int = 320) -> str:
         "waivers where justified, or adjust linters via setup_linters.py."
     )
     return hb.budget_channel(raw, max(40, int(max_chars)), marker="...")
+
+
+def build_summary_line(
+    repo_root: Path,
+    *,
+    max_chars: int = 320,
+    min_rule_samples: int = 5,
+    min_rule_sessions: int = 2,
+    noisy_fix_rate_max: float = 0.20,
+    only_if_linter_enabled: bool = False,
+) -> str:
+    """Build concise noisy-rule anomaly alert without reading recall or hardening ledgers."""
+    try:
+        resolved = repo_root.resolve()
+    except OSError:
+        resolved = repo_root
+
+    mycelium_dir = resolved / ".mycelium"
+    if _safe_is_symlink(repo_root) or _safe_is_symlink(mycelium_dir):
+        return ""
+    if only_if_linter_enabled and not auto_lint.is_any_linter_enabled(resolved):
+        return ""
+
+    al = _collect_auto_lint_metrics(
+        mycelium_dir,
+        resolved,
+        min_rule_samples=max(1, int(min_rule_samples)),
+        min_rule_sessions=max(1, int(min_rule_sessions)),
+        noisy_fix_rate_max=float(noisy_fix_rate_max),
+    )
+    return format_summary_line({"auto_lint": al}, max_chars=max_chars)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -539,23 +571,35 @@ def main(argv: list[str] | None = None) -> int:
     p_sum.add_argument("--min-rule-samples", type=int, default=5)
     p_sum.add_argument("--min-rule-sessions", type=int, default=2)
     p_sum.add_argument("--noisy-fix-rate-max", type=float, default=0.20)
+    p_sum.add_argument(
+        "--only-if-linter-enabled",
+        action="store_true",
+        help="Return empty unless at least one scilintr linter is enabled in .living/linters.json.",
+    )
 
     args = parser.parse_args(argv)
     resolved = find_living_repo_root(args.repo) or args.repo.resolve()
-    data = build_adaptive_health(
-        resolved,
-        min_rule_samples=args.min_rule_samples,
-        min_rule_sessions=args.min_rule_sessions,
-        noisy_fix_rate_max=args.noisy_fix_rate_max,
-    )
 
     if args.cmd == "report":
+        data = build_adaptive_health(
+            resolved,
+            min_rule_samples=args.min_rule_samples,
+            min_rule_sessions=args.min_rule_sessions,
+            noisy_fix_rate_max=args.noisy_fix_rate_max,
+        )
         if args.json:
             sys.stdout.write(json.dumps(data, indent=2) + "\n")
         else:
             sys.stdout.write(format_report(data) + "\n")
     elif args.cmd == "summary-line":
-        line = format_summary_line(data, max_chars=args.max_chars)
+        line = build_summary_line(
+            resolved,
+            max_chars=args.max_chars,
+            min_rule_samples=args.min_rule_samples,
+            min_rule_sessions=args.min_rule_sessions,
+            noisy_fix_rate_max=args.noisy_fix_rate_max,
+            only_if_linter_enabled=args.only_if_linter_enabled,
+        )
         if line:
             sys.stdout.write(line + "\n")
     return 0

@@ -150,6 +150,12 @@ def _is_linter_enabled_for_ext(ext: str, policy: dict[str, bool]) -> bool:
     return False
 
 
+def is_any_linter_enabled(repo_root: Path) -> bool:
+    """Return True when at least one scilintr linter is enabled in `.living/linters.json`."""
+    policy = _read_linters_policy(repo_root)
+    return policy.get("scilintr") is True or policy.get("scilintr-r") is True
+
+
 def _resolve_linter_cmd(ext: str) -> list[str] | None:
     """Return command prefix for linting `ext`, or None if linter is unavailable."""
     if ext == ".py":

@@ -46,7 +46,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `hardening_queue.py`).** Added `adaptive_health.py` (`report [--json]`, `summary-line`)
   computing cross-session recall resolution rates (including unresolved reactive
   injections and schema-v3 mirror fallback), deduplicated `auto_lint` fix/waive/ignore
-  rates with low-yield rule alerts, and hardening conversion metrics. Added Stop-time
+  rates with low-yield rule alerts, and hardening conversion metrics. Added `is_any_linter_enabled`
+  in `auto_lint.py` and `build_summary_line` in `adaptive_health.py`, and wired `mycelium-health.sh`
+  to surface anomaly-only `MYCELIUM TELEMETRY ALERT` lines at `SessionStart` via
+  `adaptive_health.py summary-line --only-if-linter-enabled` (zero Python overhead unless
+  `.living/linters.json` is configured and >=2 auto-lint logs exist; opt-out via
+  `MYCELIUM_ADAPTIVE_HEALTH=0` or `MYCELIUM_AUTO_LINT=0`). Added Stop-time
   `auto_lint.py stop-summary` reporting (scoped to session-touched findings, deduplicated
   across multi-turn Stops, and re-verified against `git checkout` / live lint state before
   recording `unresolved_at_stop`), plus `MYCELIUM_AUTO_LINT` Stop summaries in
