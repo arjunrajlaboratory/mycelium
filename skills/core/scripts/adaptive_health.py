@@ -41,8 +41,26 @@ def _read_json_safe(path: Path, repo_root: Path) -> Any:
         return None
 
 
+def _safe_int(value: Any, default: int = 0) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def _collect_recall_metrics(mycelium_dir: Path, repo_root: Path) -> dict[str, Any]:
     raw = _read_json_safe(mycelium_dir / "recall-ledger.json", repo_root)
+    if not (isinstance(raw, dict) and str(raw.get("schema_version") or "") == "3"):
+        mirror = _read_json_safe(mycelium_dir / "recall-ledger.v3.json", repo_root)
+        raw = (
+            mirror
+            if (isinstance(mirror, dict) and str(mirror.get("schema_version") or "") == "3")
+            else None
+        )
     entries = raw.get("entries") if isinstance(raw, dict) else None
     if not isinstance(entries, dict):
         return {
@@ -72,15 +90,16 @@ def _collect_recall_metrics(mycelium_dir: Path, repo_root: Path) -> dict[str, An
         if rec.get("escalation") == "needs_structural_hardening":
             needs_hardening += 1
         outcomes = rec.get("outcomes")
-        if isinstance(outcomes, dict):
-            verified += int(outcomes.get("verified_crash_resolved", 0) or 0)
-            errors += int(outcomes.get("post_injection_error", 0) or 0)
-            proactive += int(outcomes.get("injected_proactive", 0) or 0)
-            reactive_unresolved += int(
-                outcomes.get("injected_reactive_unresolved", 0) or 0
-            )
+        out_dict = outcomes if isinstance(outcomes, dict) else {}
+        verified += _safe_int(out_dict.get("verified_crash_resolved"))
+        errors += max(
+            _safe_int(rec.get("post_injection_error")),
+            _safe_int(out_dict.get("post_injection_error")),
+        )
+        proactive += _safe_int(out_dict.get("injected_proactive"))
+        reactive_unresolved += _safe_int(out_dict.get("injected_reactive_unresolved"))
 
-    denom = verified + errors
+    denom = verified + errors + reactive_unresolved
     return {
         "present": True,
         "entries_count": len(entries),
@@ -129,6 +148,7 @@ def _collect_auto_lint_metrics(
     flagged_runs = 0
     file_flag_counts: Counter[str] = Counter()
     rule_buckets: dict[str, dict[str, int]] = {}
+    sessions_per_rule: dict[str, set[str]] = {}
 
     def _bucket(rule: str) -> dict[str, int]:
         if rule not in rule_buckets:
@@ -145,6 +165,20 @@ def _collect_auto_lint_metrics(
             lines = evf.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
             continue
+        sid_key = evf.parent.name if evf.parent != mycelium_dir else "_shared"
+        file_buckets: dict[str, dict[str, int]] = {}
+
+        def _fbucket(rule: str) -> dict[str, int]:
+            if rule not in file_buckets:
+                file_buckets[rule] = {
+                    "flagged": 0,
+                    "fixed": 0,
+                    "waived": 0,
+                    "unresolved_at_stop": 0,
+                }
+            sessions_per_rule.setdefault(rule, set()).add(sid_key)
+            return file_buckets[rule]
+
         for raw_line in lines:
             if not raw_line.strip():
                 continue
@@ -166,21 +200,32 @@ def _collect_auto_lint_metrics(
                     for r in rules:
                         rs = str(r).strip()
                         if rs:
-                            _bucket(rs)["flagged"] += 1
+                            _fbucket(rs)["flagged"] += 1
                             if relpath:
                                 file_flag_counts[relpath] += 1
             elif etype == "resolved_fixed":
                 rs = str(ev.get("rule") or "").strip()
                 if rs:
-                    _bucket(rs)["fixed"] += 1
+                    fb = _fbucket(rs)
+                    fb["fixed"] += 1
+                    if ev.get("supersedes_stop") and fb["unresolved_at_stop"] > 0:
+                        fb["unresolved_at_stop"] -= 1
             elif etype == "resolved_waived":
                 rs = str(ev.get("rule") or "").strip()
                 if rs:
-                    _bucket(rs)["waived"] += 1
+                    fb = _fbucket(rs)
+                    fb["waived"] += 1
+                    if ev.get("supersedes_stop") and fb["unresolved_at_stop"] > 0:
+                        fb["unresolved_at_stop"] -= 1
             elif etype == "unresolved_at_stop":
                 rs = str(ev.get("rule") or "").strip()
                 if rs:
-                    _bucket(rs)["unresolved_at_stop"] += 1
+                    _fbucket(rs)["unresolved_at_stop"] += 1
+
+        for rule, fcounts in file_buckets.items():
+            dst = _bucket(rule)
+            for k in ("flagged", "fixed", "waived", "unresolved_at_stop"):
+                dst[k] += fcounts[k]
 
     per_rule: dict[str, dict[str, Any]] = {}
     noisy_rules: list[dict[str, Any]] = []
@@ -197,6 +242,7 @@ def _collect_auto_lint_metrics(
         )
         entry = {
             **counts,
+            "sessions": len(sessions_per_rule.get(rule, ())),
             "total_outcomes": total_outcomes,
             "fix_rate": fix_rate,
             "waive_rate": waive_rate,
@@ -243,15 +289,15 @@ def _collect_hardening_metrics(mycelium_dir: Path, repo_root: Path) -> dict[str,
     items = raw.get("items") or []
     dismissed = raw.get("dismissed")
     dismissed_count = len(dismissed) if isinstance(dismissed, dict) else 0
-    total_pending = int(raw.get("total_pending", len(items)) or 0)
-    shipped_count = int(raw.get("shipped_count", 0) or 0)
+    total_pending = _safe_int(raw.get("total_pending"), len(items))
+    shipped_count = _safe_int(raw.get("shipped_count"), 0)
 
     raw_counts = raw.get("counts_by_source")
     if isinstance(raw_counts, dict):
         by_source = {
-            "recall_violated": int(raw_counts.get("recall_violated", 0) or 0),
-            "recurring_cluster": int(raw_counts.get("recurring_cluster", 0) or 0),
-            "unshipped_candidate": int(raw_counts.get("unshipped_candidate", 0) or 0),
+            "recall_violated": _safe_int(raw_counts.get("recall_violated"), 0),
+            "recurring_cluster": _safe_int(raw_counts.get("recurring_cluster"), 0),
+            "unshipped_candidate": _safe_int(raw_counts.get("unshipped_candidate"), 0),
         }
     else:
         counted = Counter(
@@ -394,7 +440,8 @@ def format_summary_line(data: dict[str, Any], *, max_chars: int = 320) -> str:
     ]
     raw = (
         "MYCELIUM TELEMETRY ALERT: low-yield scilintr rule(s) "
-        f"({'; '.join(parts)}). Review or suppress noisy rules in .living/linters.json."
+        f"({'; '.join(parts)}). Review recurring findings, add # ANALYSIS_OK[rule] "
+        "waivers where justified, or adjust linters via setup_linters.py."
     )
     return hb.budget_channel(raw, max(40, int(max_chars)), marker="...")
 

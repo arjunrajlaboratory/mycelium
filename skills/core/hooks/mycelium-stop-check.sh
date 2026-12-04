@@ -783,7 +783,7 @@ _mycelium_auto_lint_stop_summary() {
   fi
   if [ -n "$_sid" ] && [ -f "$_shared/sessions/${_sid}/auto-lint-state.json" ] && [ ! -L "$_shared/sessions/${_sid}/auto-lint-state.json" ]; then
     python3 -I "$_al_script" stop-summary --repo "$_target_root" --session-id "$_sid" --max-chars 350 2>/dev/null || true
-  elif [ -f "$_shared/auto-lint-state.json" ] && [ ! -L "$_shared/auto-lint-state.json" ]; then
+  elif [ -z "$_sid" ] && [ -f "$_shared/auto-lint-state.json" ] && [ ! -L "$_shared/auto-lint-state.json" ]; then
     python3 -I "$_al_script" stop-summary --repo "$_target_root" --max-chars 350 2>/dev/null || true
   fi
   return 0

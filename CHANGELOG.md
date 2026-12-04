@@ -41,6 +41,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   writes, and the `declared-write` reason. No existing field changes
   meaning, and a repository with no workflow tool is unchanged.
 
+- **Tier 3 Adaptive Telemetry, Antigravity Edit-Attribution Parity, and Queue Hygiene
+  (`adaptive_health.py`, `auto_lint.py`, `antigravity_hooks.py`, `generate_index.py`,
+  `hardening_queue.py`).** Added `adaptive_health.py` (`report [--json]`, `summary-line`)
+  computing cross-session recall resolution rates (including unresolved reactive
+  injections and schema-v3 mirror fallback), deduplicated `auto_lint` fix/waive/ignore
+  rates with low-yield rule alerts, and hardening conversion metrics. Added Stop-time
+  `auto_lint.py stop-summary` reporting (scoped to session-touched findings, deduplicated
+  across multi-turn Stops, and re-verified against `git checkout` / live lint state before
+  recording `unresolved_at_stop`), plus `MYCELIUM_AUTO_LINT` Stop summaries in
+  `mycelium-stop-check.sh` and `antigravity_hooks.py`. Enabled Antigravity edit-snapshot
+  crash-recovery credit (`verified_crash_resolved`) across IDE, App, and CLI via
+  `PreToolUse` snapshots and `PLANNER_RESPONSE.tool_calls` command matching, fixed
+  bold-colon / inline-comment tag parsing in `generate_index.py` and `hardening_queue.py`,
+  and included active `mitigation_type: structural` entries in `shipped_count`.
+
 - **Tier 2 Automated Hardening Queue (`hardening_queue.py`, `detect_recurrence.py`
   speedup, Stop/Start integration, `/mycelium:harden`).** Replaced repeated
   per-entry file opens and $O(N^2)$ similarity loops in `detect_recurrence.py`
@@ -106,11 +121,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     A plain retry closes as `recovered_without_change`; other passing shapes
     (a pure `&&` chain, for example) close as `recovered_unverifiable`: logged
     as a pass, no credit. In real transcripts many failing commands are
-    heredocs, pipes or chains, so credit is deliberately rare. Antigravity never
-    earns credit because its adapter does not forward edit events to recall, so
-    no change is observed; when its transcript carries
-    the command, an exit-0 re-run of a failed command is logged as a pass, and
-    a failure after that pass is neutral for blame.
+    in the same directory or inside a heredoc, pipe, or chain, so credit is
+    deliberately rare. On Antigravity (IDE, App, and CLI), `PreToolUse`
+    snapshots pre-edit and command digests while `transcript_records` pairs
+    structured `PLANNER_RESPONSE.tool_calls` command metadata with explicit
+    exit-0 / `"Command exited with code 0."` results, so verified post-edit
+    re-runs earn `verified_crash_resolved` credit at parity with Claude Code
+    and Codex, and a failure after a plain retry remains neutral for blame.
   - Quarantine counts only the same command failing again after the lesson was
     shown (or right after a warning before exactly that command), uses net
     evidence (failures minus credits), pauses only unprompted pushes, and is

@@ -4,8 +4,9 @@
 The model is deliberately not a routing input. Native USER_EXPLICIT transcript
 steps identify work cycles; invocationNum and fullyIdle do not identify turns.
 PreToolUse is observation only (``pre_tool_use``): it always answers
-``{"decision": "allow"}``, which defers to the host's own approval policy, and
-only opens the I/O observer's interval for the call. It never grants permissions.
+``{"decision": "allow"}``, which defers to the host's own approval policy,
+opens the I/O observer's interval for the call, and snapshots pre-edit/command
+digests when error recovery is pending. It never grants permissions.
 
 The host profile comes from the package's hook command (``--host``; the IDE is
 the default). A package label alone is not host proof: every event must also
@@ -348,6 +349,18 @@ _ADDITIONAL_METADATA_RE = re.compile(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_META
 _CLI_CMD_EXIT_RE = re.compile(r"(?:^|\n)[ \t]*(?:The )?[Cc]ommand exited with code ([1-9][0-9]*)\.")
 _CLI_CMD_PASS_RE = re.compile(r"(?:^|\n)[ \t]*(?:The )?[Cc]ommand exited with code 0\.")
 _CLI_TIMESTAMP_RE = re.compile(r"^(?:Created At|Completed At): [^\n]*\n?", re.MULTILINE)
+_CMD_HEADER_SPLIT_RE = re.compile(r"\n[ \t]*(?:Command output|Output):")
+
+
+def _transcript_command_header(raw):
+    """Isolate wrapper header lines preceding command stdout to prevent output spoofing."""
+    if not isinstance(raw, str):
+        return ""
+    parts = _CMD_HEADER_SPLIT_RE.split(raw, maxsplit=1)
+    if len(parts) > 1:
+        return parts[0]
+    stripped = _CLI_TIMESTAMP_RE.sub("", raw)
+    return "\n".join([ln for ln in stripped.splitlines() if ln.strip()][:4])
 
 
 def _clean_user_prompt(raw):
@@ -374,9 +387,18 @@ def _extract_transcript_tool_error(record):
         if isinstance(detail, str) and detail.strip():
             text += "\n" + detail.strip()
         return text[:2000]
+    if (
+        record.get("type") == "RUN_COMMAND"
+        and isinstance(exit_code, int)
+        and not isinstance(exit_code, bool)
+        and exit_code == 0
+        and record.get("status") != "ERROR"
+    ):
+        return ""
     if record.get("type") in ("GENERIC", "RUN_COMMAND"):
         raw = record.get("content")
-        if isinstance(raw, str) and (_CLI_CMD_EXIT_RE.search(raw) or record.get("status") == "ERROR"):
+        header = _transcript_command_header(raw)
+        if isinstance(raw, str) and (_CLI_CMD_EXIT_RE.search(header) or record.get("status") == "ERROR"):
             cleaned = _CLI_TIMESTAMP_RE.sub("", raw).strip()
             if cleaned:
                 return cleaned[:2000]
@@ -410,7 +432,7 @@ def transcript_records(path):
                 ):
                     cmd = tc["args"].get("CommandLine")
                     if isinstance(cmd, str) and cmd.strip() and len(cmd) <= 65536:
-                        meta = {"command": cmd.strip()[:1000]}
+                        meta = {"command": cmd.strip()[:65536]}
                         cwd = tc["args"].get("Cwd")
                         if isinstance(cwd, str) and cwd.strip() and len(cwd) <= 1000:
                             meta["cwd"] = cwd.strip()[:1000]
@@ -433,6 +455,7 @@ def transcript_records(path):
         exit_code = record.get("exit_code")
         planned = planned_commands.get(int(record["step_index"]))
         raw_content = record.get("content") if isinstance(record.get("content"), str) else ""
+        header = _transcript_command_header(raw_content)
         has_cmd_meta = (
             isinstance(record.get("command"), str) and bool(record["command"].strip())
         ) or bool(planned)
@@ -443,7 +466,7 @@ def transcript_records(path):
         if not tool_error and record.get("status") == "DONE":
             if record.get("type") == "RUN_COMMAND" and type(exit_code) is int and exit_code == 0:
                 command_pass = True
-            elif record.get("type") == "GENERIC" and has_cmd_meta and _CLI_CMD_PASS_RE.search(raw_content):
+            elif record.get("type") == "GENERIC" and has_cmd_meta and _CLI_CMD_PASS_RE.search(header):
                 command_pass = True
         if tool_error:
             retained["tool_error"] = tool_error
@@ -457,17 +480,19 @@ def transcript_records(path):
                         retained["command_output"] = cleaned_out.strip()[-2000:]
                         break
         if tool_error or command_pass:
-            for meta_k in ("command", "cwd"):
-                meta_v = record.get(meta_k)
-                if isinstance(meta_v, str) and meta_v.strip():
-                    retained[meta_k] = meta_v.strip()[:1000]
+            cmd_val = record.get("command")
+            if isinstance(cmd_val, str) and cmd_val.strip():
+                retained["command"] = cmd_val.strip()[:65536]
+            cwd_val = record.get("cwd")
+            if isinstance(cwd_val, str) and cwd_val.strip():
+                retained["cwd"] = cwd_val.strip()[:1000]
             if planned and (
                 record.get("type") == "RUN_COMMAND"
                 or (
                     record.get("type") == "GENERIC"
                     and (
-                        bool(_CLI_CMD_EXIT_RE.search(raw_content))
-                        or bool(_CLI_CMD_PASS_RE.search(raw_content))
+                        bool(_CLI_CMD_EXIT_RE.search(header))
+                        or bool(_CLI_CMD_PASS_RE.search(header))
                         or record.get("status") == "ERROR"
                     )
                 )
@@ -1200,6 +1225,7 @@ def _dispatch(event, payload, plugin_root, host):
                         "mycelium-auto-lint.sh",
                         dict(
                             data,
+                            session_id=cid,
                             hook_event_name="PostToolUse",
                             tool_name="Write",
                             tool_input={"file_path": path},
@@ -1410,10 +1436,9 @@ def _dispatch(event, payload, plugin_root, host):
             def forward_recall_passes(upper):
                 """Offer each exit-0 re-run of a failed command in this work cycle to active recall once.
 
-                Antigravity reports failures to Mycelium only through the transcript, so a
-                passing re-run is otherwise never seen and a later Stop would read the
-                earlier failures as unresolved. A forwarded pass is logged (never credited
-                here: no change step is observed) and closes the pending failure.
+                Antigravity forwards pre-edit/command digest snapshots from PreToolUse and
+                passes with command output here at PreInvocation/Stop so verified post-edit
+                re-runs earn crash-recovery credit at parity with Claude Code and Codex.
                 """
                 try:  # Fail open: recall bookkeeping never breaks the lifecycle.
                     cursor = turn.get("active_recall_pass_step")
@@ -1528,10 +1553,8 @@ def _dispatch(event, payload, plugin_root, host):
                                 "cwd": err_rec.get("cwd") or str(root),
                                 "error": err_rec["tool_error"],
                             }
-                            # A failure after an exit-0 run of the same command (since that
-                            # command last failed) is forwarded without its command: the adapter
-                            # does not forward edit events, so no change between them is observed;
-                            # it is neither a repeat failure nor a credited fix.
+                            # A failure after an exit-0 re-run of the same command with no observed
+                            # edit/change in between is treated as neutral for repeat blame.
                             err_step = int(err_rec["step_index"])
                             err_cwd = err_rec.get("cwd") or str(root)
                             try:
@@ -1672,9 +1695,48 @@ def _dispatch(event, payload, plugin_root, host):
             elif event == "Stop":
                 if payload.get("fullyIdle") is not True:
                     continue
+
+                def _finalize_adaptive_telemetry():
+                    if os.environ.get("MYCELIUM_ACTIVE_RECALL", "1").strip() == "1":
+                        forward_recall_passes(boundary)
+                    if ((turn.get("active_recall_step") is not None or turn.get("active_recall_err_step") is not None) and
+                            os.environ.get("MYCELIUM_ACTIVE_RECALL", "1").strip() == "1"):
+                        try:
+                            import active_recall as _ar
+                            _ar.run_active_recall({
+                                "hook_event_name": "Stop",
+                                "session_id": cid,
+                                "cwd": str(root),
+                            })
+                        except Exception:
+                            pass
+                    if os.environ.get("MYCELIUM_AUTO_LINT", "1").strip() == "1":
+                        try:
+                            _turn_sid = f"{cid}-turn-{user_step}"
+                            _has_al = any(
+                                (root / ".mycelium" / "sessions" / s / "auto-lint-state.json").is_file()
+                                for s in (cid, _turn_sid)
+                            )
+                            if _has_al:
+                                import auto_lint as _al
+                                seen_al: set[str] = set()
+                                for _s in (cid, _turn_sid):
+                                    if _s in seen_al:
+                                        continue
+                                    seen_al.add(_s)
+                                    _sp = root / ".mycelium" / "sessions" / _s / "auto-lint-state.json"
+                                    if _sp.is_file() and not _sp.is_symlink():
+                                        _al_res = _al.record_stop_summary(root, _s)
+                                        _summary = (_al_res or {}).get("summary_line") or ""
+                                        if _summary:
+                                            print(_summary, file=sys.stderr)
+                        except Exception:
+                            pass
+
                 if payload.get("terminationReason") not in {"NO_TOOL_CALL", "model_stop"} or payload.get("error"):
                     turn["status"] = "incomplete"
                     turn["reason"] = "Native cancellation, limit, or error; lifecycle evidence retained"
+                    _finalize_adaptive_telemetry()
                     save()
                     continue
                 if app:
@@ -1783,39 +1845,6 @@ def _dispatch(event, payload, plugin_root, host):
                 else:
                     turn["status"] = "accepted"
                     turn["context"] = []
-
-                def _finalize_adaptive_telemetry():
-                    if os.environ.get("MYCELIUM_ACTIVE_RECALL", "1").strip() == "1":
-                        forward_recall_passes(boundary)
-                    if ((turn.get("active_recall_step") is not None or turn.get("active_recall_err_step") is not None) and
-                            os.environ.get("MYCELIUM_ACTIVE_RECALL", "1").strip() == "1"):
-                        try:
-                            import active_recall as _ar
-                            _ar.run_active_recall({
-                                "hook_event_name": "Stop",
-                                "session_id": cid,
-                                "cwd": str(root),
-                            })
-                        except Exception:
-                            pass
-                    if os.environ.get("MYCELIUM_AUTO_LINT", "1").strip() == "1":
-                        try:
-                            _turn_sid = f"{cid}-turn-{user_step}"
-                            _has_al = any(
-                                (root / ".mycelium" / "sessions" / s / "auto-lint-state.json").is_file()
-                                for s in (_turn_sid, cid)
-                            )
-                            if _has_al:
-                                import auto_lint as _al
-                                for _s in (_turn_sid, cid):
-                                    _sp = root / ".mycelium" / "sessions" / _s / "auto-lint-state.json"
-                                    if _sp.is_file() and not _sp.is_symlink():
-                                        _al_res = _al.record_stop_summary(root, _s)
-                                        _summary = (_al_res or {}).get("summary_line") or ""
-                                        if _summary:
-                                            print(_summary, file=sys.stderr)
-                        except Exception:
-                            pass
 
                 if turn["status"] in ("accepted", "incomplete"):
                     _finalize_adaptive_telemetry()

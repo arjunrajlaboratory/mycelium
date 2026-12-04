@@ -411,10 +411,12 @@ without printing error text (for example `test -f` or `grep -q`) is not seen.
 Claude reports failures separately through `PostToolUseFailure`. On
 Antigravity (`--profile ide`, `--profile app`, or `--profile cli`), local
 active recall (on by default; opt-out via `MYCELIUM_ACTIVE_RECALL=0`) runs once
-per turn at `PreInvocation` (prompt and prior transcript tool errors) and
-attributes outcomes at `Stop`; an exit-0 re-run of a failed command is logged
-as a pass, but Antigravity never earns credit because the adapter does not
-forward edit events to recall, so no change is observed.
+per turn at `PreInvocation` (prompt and prior transcript tool errors), snapshots
+pre-edit and command digests during `PreToolUse` when crash recovery is pending,
+and attributes outcomes at `Stop` (and `PreInvocation` for prior exit-0 passes);
+when a passing re-run matches a prior failure after an observed edit or change,
+Antigravity awards `verified_crash_resolved` credit with full parity across IDE,
+App, and CLI.
 
 SessionStart snapshots any pre-existing dirty or untracked work. Stop therefore
 records only files changed during the current task, blocks immediately when

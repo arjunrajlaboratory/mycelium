@@ -959,17 +959,23 @@ def run_auto_lint(
                 )
                 if not still_present:
                     waived = _has_waiver_near(lines, p_line)
-                    run_events.append(
-                        {
-                            "ts": now_iso,
-                            "session_id": session_id or "shared",
-                            "event": "resolved_waived" if waived else "resolved_fixed",
-                            "relpath": relpath,
-                            "rule": p_rule,
-                            "line": p_line,
-                            "msg": str(pf.get("msg", "")),
-                        }
+                    was_stop_reported = (
+                        (p_rule, p_line, p_hash) in prev_stop_reported_set
+                        or (p_rule, p_line) in prev_stop_rule_lines
+                        or (bool(p_hash) and (p_rule, p_hash) in prev_stop_rule_hashes)
                     )
+                    ev: dict[str, Any] = {
+                        "ts": now_iso,
+                        "session_id": session_id or "shared",
+                        "event": "resolved_waived" if waived else "resolved_fixed",
+                        "relpath": relpath,
+                        "rule": p_rule,
+                        "line": p_line,
+                        "msg": str(pf.get("msg", "")),
+                    }
+                    if was_stop_reported:
+                        ev["supersedes_stop"] = True
+                    run_events.append(ev)
 
             new_touched = [
                 f for f in touched if _finding_key(f) not in prev_emitted_set
@@ -1136,7 +1142,13 @@ def record_stop_summary(
                 active = rec.get("active_findings") or []
                 if not active:
                     continue
-                target_file = resolved_root / relpath
+                if Path(relpath).is_absolute():
+                    continue
+                try:
+                    target_file = Path(os.path.abspath(resolved_root / relpath))
+                    target_file.relative_to(resolved_root)
+                except (ValueError, OSError):
+                    continue
                 if (
                     _path_has_symlink_component(target_file, stop_at=resolved_root)
                     or not target_file.is_file()
@@ -1146,6 +1158,13 @@ def record_stop_summary(
                     lines = target_file.read_text(encoding="utf-8", errors="replace").splitlines()
                 except OSError:
                     continue
+                reported_set = {
+                    (str(k[0]), int(k[1]), str(k[2]))
+                    for k in (rec.get("stop_reported_keys") or [])
+                    if isinstance(k, list) and len(k) == 3 and isinstance(k[1], int)
+                }
+                reported_rule_lines = {(r, ln) for r, ln, _ in reported_set}
+                reported_rule_hashes = {(r, h) for r, _, h in reported_set if h}
                 tracked, intervals = _get_diff_intervals(resolved_root, relpath)
                 if tracked and not intervals:
                     still_active: list[dict[str, Any]] = []
@@ -1166,16 +1185,40 @@ def record_stop_summary(
                             for f in live_findings
                             if f.get("line_hash")
                         }
-                        still_active = [
-                            f
-                            for f in active
-                            if (str(f["rule"]), int(f["line"])) in live_rule_lines
-                            or (
+                        still_active = []
+                        resolved_at_stop: list[dict[str, Any]] = []
+                        for f in active:
+                            in_live = (str(f["rule"]), int(f["line"])) in live_rule_lines or (
                                 bool(f.get("line_hash"))
                                 and (str(f["rule"]), str(f.get("line_hash", "")))
                                 in live_rule_hashes
                             )
-                        ]
+                            if in_live:
+                                still_active.append(f)
+                            else:
+                                resolved_at_stop.append(f)
+                        for pf in resolved_at_stop:
+                            p_rule = str(pf["rule"])
+                            p_line = int(pf["line"])
+                            p_hash = str(pf.get("line_hash", ""))
+                            waived = _has_waiver_near(lines, p_line)
+                            was_stop_reported = (
+                                (p_rule, p_line, p_hash) in reported_set
+                                or (p_rule, p_line) in reported_rule_lines
+                                or (bool(p_hash) and (p_rule, p_hash) in reported_rule_hashes)
+                            )
+                            res_ev: dict[str, Any] = {
+                                "ts": now_iso,
+                                "session_id": sid or "shared",
+                                "event": "resolved_waived" if waived else "resolved_fixed",
+                                "relpath": relpath,
+                                "rule": p_rule,
+                                "line": p_line,
+                                "msg": str(pf.get("msg", "")),
+                            }
+                            if was_stop_reported:
+                                res_ev["supersedes_stop"] = True
+                            stop_events.append(res_ev)
                     else:
                         still_active = [
                             f
@@ -1186,11 +1229,6 @@ def record_stop_summary(
                 if len(still_active) != len(active):
                     rec["active_findings"] = still_active
                     state_dirty = True
-                reported_set = {
-                    (str(k[0]), int(k[1]), str(k[2]))
-                    for k in (rec.get("stop_reported_keys") or [])
-                    if isinstance(k, list) and len(k) == 3 and isinstance(k[1], int)
-                }
                 for f in still_active:
                     key = _finding_key(f)
                     if key not in reported_set:
@@ -1208,8 +1246,24 @@ def record_stop_summary(
                                 "line": line_no,
                             }
                         )
+                still_exact = {_finding_key(f) for f in still_active}
+                still_rule_lines = {(str(f["rule"]), int(f["line"])) for f in still_active}
+                still_rule_hashes = {
+                    (str(f["rule"]), str(f.get("line_hash", "")))
+                    for f in still_active
+                    if f.get("line_hash")
+                }
+                pruned_reported = {
+                    k
+                    for k in reported_set
+                    if k in still_exact
+                    or (k[0], k[1]) in still_rule_lines
+                    or (bool(k[2]) and (k[0], k[2]) in still_rule_hashes)
+                }
+                if len(pruned_reported) != len(rec.get("stop_reported_keys") or []):
+                    state_dirty = True
                 rec["stop_reported_keys"] = [
-                    [r, ln, h] for r, ln, h in sorted(reported_set)
+                    [r, ln, h] for r, ln, h in sorted(pruned_reported)
                 ]
             if stop_events or state_dirty:
                 fresh_state["updated_at"] = now_iso

@@ -918,3 +918,387 @@ def test_hardening_queue_structural_count_dismiss_sync_and_comment_tags(tmp_path
         "recurring_cluster": 0,
         "unshipped_candidate": 0,
     }
+
+
+# ---------------------------------------------------------------------------
+# Round 2 Review Fixes: Schema v3, denominators, Stop reconciliation, safety
+# ---------------------------------------------------------------------------
+
+
+def test_adaptive_health_resolution_rate_schema_v3_mirror_and_malformed_json(
+    tmp_path: Path,
+) -> None:
+    """F1/F9/F13: include reactive_unresolved + lifetime errors, reject pre-v3 / use v3 mirror, fail open."""
+    repo = _init_repo(tmp_path, "ah_v3_repo")
+    myc = repo / ".mycelium"
+
+    # 1. Pre-v3 recall-ledger without v3 mirror -> ignored (present=False)
+    (myc / "recall-ledger.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "2",
+                "entries": {
+                    "k1": {
+                        "outcomes": {"verified_crash_resolved": 99, "post_injection_error": 0}
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    h_old = ah.build_adaptive_health(repo)
+    assert h_old["recall"]["present"] is False
+    assert h_old["recall"]["verified_crash_resolved"] == 0
+
+    # 2. v3 mirror rescues downgraded live ledger; lifetime post_injection_error & reactive_unresolved counted;
+    #    non-numeric malformed strings safely coerce to 0.
+    (myc / "recall-ledger.v3.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "3",
+                "entries": {
+                    "k1": {
+                        "post_injection_error": 2,
+                        "outcomes": {
+                            "verified_crash_resolved": 1,
+                            "post_injection_error": 0,
+                            "injected_reactive_unresolved": 7,
+                            "injected_proactive": "bad-int",
+                        },
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (myc / "hardening-queue.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "1",
+                "total_pending": "not-a-number",
+                "shipped_count": True,
+                "items": [],
+                "dismissed": {},
+                "counts_by_source": {"recall_violated": "x", "recurring_cluster": 0, "unshipped_candidate": 0},
+            }
+        ),
+        encoding="utf-8",
+    )
+    h = ah.build_adaptive_health(repo)
+    assert h["recall"]["present"] is True
+    assert h["recall"]["verified_crash_resolved"] == 1
+    assert h["recall"]["post_injection_error"] == 2
+    assert h["recall"]["injected_reactive_unresolved"] == 7
+    assert h["recall"]["injected_proactive"] == 0
+    # denom = 1 verified + 2 lifetime errors + 7 reactive_unresolved = 10 -> 0.1
+    assert h["recall"]["resolution_rate"] == pytest.approx(0.1)
+    assert h["hardening_queue"]["present"] is True
+    assert h["hardening_queue"]["total_pending"] == 0
+    assert h["hardening_queue"]["shipped_count"] == 0
+
+
+def test_auto_lint_supersedes_stop_reconciliation_external_fix_and_checkout_prune(
+    tmp_path: Path,
+) -> None:
+    """F2/F6: multi-turn fix supersedes Stop without double count; external fix & checkout prune work."""
+    repo = _init_repo(tmp_path, "al_supersede_repo")
+    (repo / ".living" / "linters.json").write_text('{"linters": {"scilintr": true}}\n')
+    mod = repo / "work.py"
+    mod.write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "work.py"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
+
+    # Turn 1: introduce violation -> Stop 1 logs unresolved_at_stop
+    mod.write_text("import pandas as pd\ndf = pd.merge(a, b)\n", encoding="utf-8")
+    sid = "sess-super"
+    al.run_auto_lint(
+        {
+            "cwd": str(repo),
+            "session_id": sid,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Edit",
+            "tool_input": {"file_path": str(mod)},
+        }
+    )
+    st1 = al.record_stop_summary(repo, sid)
+    assert st1["unresolved_count"] == 1
+
+    # Turn 2: fix violation -> resolved_fixed carries supersedes_stop=True -> health shows fixed=1, unres=0, fix_rate=1.0
+    mod.write_text("import pandas as pd\ndf = pd.merge(a, b, validate='one_to_one')\n", encoding="utf-8")
+    r_fix = al.run_auto_lint(
+        {
+            "cwd": str(repo),
+            "session_id": sid,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Edit",
+            "tool_input": {"file_path": str(mod)},
+        }
+    )
+    assert r_fix["events"][0]["event"] == "resolved_fixed"
+    assert r_fix["events"][0].get("supersedes_stop") is True
+    health = ah.build_adaptive_health(repo)
+    st = health["auto_lint"]["per_rule"]["unchecked-merge"]
+    assert st["fixed"] == 1 and st["unresolved_at_stop"] == 0
+    assert st["fix_rate"] == pytest.approx(1.0)
+    assert st["ignore_rate"] == pytest.approx(0.0)
+    assert st["sessions"] == 1
+
+    # F2 external/Bash fix before Stop logs resolved_fixed directly at Stop (and supersedes_stop after Turn 1 Stop)
+    sid_ext = "sess-ext"
+    ext_f = repo / "ext.py"
+    ext_f.write_text("import pandas as pd\ndf = pd.merge(a, b)\n", encoding="utf-8")
+    al.run_auto_lint(
+        {
+            "cwd": str(repo),
+            "session_id": sid_ext,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Write",
+            "tool_input": {"file_path": str(ext_f)},
+        }
+    )
+    al.record_stop_summary(repo, sid_ext)
+    # Fix via shell outside Edit tool
+    ext_f.write_text("import pandas as pd\ndf = pd.merge(a, b, validate='many_to_one')\n", encoding="utf-8")
+    st_ext = al.record_stop_summary(repo, sid_ext)
+    assert st_ext["unresolved_count"] == 0
+    ev_ext = [
+        json.loads(ln)
+        for ln in (repo / ".mycelium" / "sessions" / sid_ext / "auto-lint-events.jsonl")
+        .read_text()
+        .splitlines()
+        if ln.strip()
+    ]
+    assert any(e["event"] == "resolved_fixed" and e.get("supersedes_stop") is True for e in ev_ext)
+
+    # F6 git checkout revert prunes stop_reported_keys so re-introducing the same line later still alerts
+    sid_chk = "sess-reintro"
+    mod.write_text("import pandas as pd\ndf = pd.merge(a, b)\n", encoding="utf-8")
+    al.run_auto_lint(
+        {
+            "cwd": str(repo),
+            "session_id": sid_chk,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Edit",
+            "tool_input": {"file_path": str(mod)},
+        }
+    )
+    assert al.record_stop_summary(repo, sid_chk)["unresolved_count"] == 1
+    subprocess.run(["git", "-C", str(repo), "checkout", "--", "work.py"], check=True)
+    assert al.record_stop_summary(repo, sid_chk)["unresolved_count"] == 0
+    mod.write_text("import pandas as pd\ndf = pd.merge(a, b)\n", encoding="utf-8")
+    al.run_auto_lint(
+        {
+            "cwd": str(repo),
+            "session_id": sid_chk,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Edit",
+            "tool_input": {"file_path": str(mod)},
+        }
+    )
+    assert al.record_stop_summary(repo, sid_chk)["unresolved_count"] == 1
+
+
+def test_antigravity_cross_turn_lint_cancelled_stop_header_spoof_and_long_cmd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F2/F5/F10/F12: Antigravity cross-turn lint fix, cancelled Stop finalization, header scoping, >1000-char cmd."""
+    ag, cid, repo, transcript, p, script = _setup_antigravity_env(tmp_path, monkeypatch)
+    (repo / ".living" / "linters.json").write_text('{"linters": {"scilintr": true}}\n')
+    monkeypatch.setenv("MYCELIUM_AUTO_LINT", "1")
+    monkeypatch.setattr(
+        ag,
+        "run_hook",
+        lambda name, data, root, plugin, **_kw: (
+            al.run_auto_lint(data).get("hook_output") or {}
+            if name == "mycelium-auto-lint.sh"
+            else {"hookSpecificOutput": {"additionalContext": "OK"}}
+            if name == "mycelium-health.sh"
+            else {}
+        ),
+    )
+
+    # 1. Conversation-scoped cross-turn Antigravity lint fix (Turn 0 flag -> Stop -> Turn 1 fix)
+    long_cmd = "python3 -c \"import nan_fix\" # " + ("x" * 1200)
+    ag.dispatch("PreInvocation", dict(p, lastUserInput="fix nan"))
+    _append_step(
+        transcript,
+        step_index=1,
+        source="MODEL",
+        type="PLANNER_RESPONSE",
+        status="DONE",
+        tool_calls=[{"name": "run_command", "args": {"CommandLine": long_cmd}}],
+    )
+    _append_step(
+        transcript,
+        step_index=2,
+        source="MODEL",
+        type="RUN_COMMAND",
+        status="ERROR",
+        exit_code=1,
+        output="ValueError: Input contains NaN weights",
+    )
+    ag.dispatch("PreInvocation", dict(p, initialNumSteps=3, lastUserInput="fix nan"))
+
+    ag.pre_tool_use(
+        {**p, "stepIdx": 3, "toolCall": {"name": "replace_file_content", "args": {"TargetFile": str(script)}}},
+        ag.HOST,
+        deadline=time.monotonic() + 2.0,
+    )
+    script.write_text("import pandas as pd\ndf = pd.merge(a, b)\n", encoding="utf-8")
+    _append_step(transcript, step_index=3, source="MODEL", type="CODE_ACTION", status="DONE")
+    ag.dispatch(
+        "PostToolUse",
+        dict(p, stepIdx=3, error="", toolCall={"name": "replace_file_content", "args": {"TargetFile": str(script)}}),
+    )
+    ag.dispatch("Stop", dict(p, initialNumSteps=4, fullyIdle=True, terminationReason="NO_TOOL_CALL"))
+
+    # Turn 1: fix lint issue, run >1000-char passing command whose stdout includes spoof text, then cancelled Stop (F5)
+    _append_step(transcript, step_index=5, source="USER_EXPLICIT", type="USER_INPUT", status="DONE")
+    ag.dispatch("PreInvocation", dict(p, initialNumSteps=6, lastUserInput="fix merge"))
+    ag.pre_tool_use(
+        {**p, "stepIdx": 6, "toolCall": {"name": "replace_file_content", "args": {"TargetFile": str(script)}}},
+        ag.HOST,
+        deadline=time.monotonic() + 2.0,
+    )
+    script.write_text("import pandas as pd\ndf = pd.merge(a, b, validate='one_to_one')\n", encoding="utf-8")
+    _append_step(transcript, step_index=6, source="MODEL", type="CODE_ACTION", status="DONE")
+    ag.dispatch(
+        "PostToolUse",
+        dict(p, stepIdx=6, error="", toolCall={"name": "replace_file_content", "args": {"TargetFile": str(script)}}),
+    )
+    ag.pre_tool_use(
+        {**p, "stepIdx": 7, "toolCall": {"name": "run_command", "args": {"CommandLine": long_cmd, "Cwd": str(repo)}}},
+        ag.HOST,
+        deadline=time.monotonic() + 2.0,
+    )
+    _append_step(
+        transcript,
+        step_index=7,
+        source="MODEL",
+        type="PLANNER_RESPONSE",
+        status="DONE",
+        tool_calls=[{"name": "run_command", "args": {"CommandLine": long_cmd, "Cwd": str(repo)}}],
+    )
+    # F10 guard: RUN_COMMAND with exit_code=0 and stdout printing "Command exited with code 1." stays command_pass=True
+    _append_step(
+        transcript,
+        step_index=8,
+        source="MODEL",
+        type="RUN_COMMAND",
+        status="DONE",
+        exit_code=0,
+        content="Command exited with code 0.\n\nCommand output:\nCommand exited with code 1.\n1 passed in 0.1s\n",
+    )
+    # F5: Cancelled Stop still finalizes adaptive telemetry
+    ag.dispatch(
+        "Stop",
+        dict(p, initialNumSteps=9, fullyIdle=True, terminationReason="USER_CANCELLED", error="cancelled"),
+    )
+    ledger = ra.load_ledger(repo)["entries"]
+    assert sum(e.get("verified_crash_resolved", 0) for e in ledger.values()) == 1
+    assert sum(e.get("post_injection_error", 0) for e in ledger.values()) == 0
+    health = ah.build_adaptive_health(repo)
+    assert health["auto_lint"]["per_rule"]["unchecked-merge"]["fixed"] == 1
+    assert health["auto_lint"]["per_rule"]["unchecked-merge"]["unresolved_at_stop"] == 0
+
+
+def test_review_safety_and_tag_cluster_isolation_checks(tmp_path: Path) -> None:
+    """F7/F8/F10/F15/F18: comment-only tags, session Stop isolation, GENERIC header, alert copy, path containment."""
+    # F7: comment-only **Tags:** in learnings does not cluster via hardening_queue
+    r_tag = _init_repo(tmp_path, "tag_cluster_repo")
+    (r_tag / ".living" / "learnings.md").write_text(
+        "# Learnings\n\n"
+        "### [2026-12-01] Unrelated Alpha Entry\n"
+        "- **Rule:** Check missing IDs before merge.\n"
+        "- **Tags:** <!-- placeholder -->\n"
+        "- **mitigation_type:** ambient-awareness\n\n"
+        "### [2026-12-02] Totally Different Beta Entry\n"
+        "- **Rule:** Sort dates chronologically for time series.\n"
+        "- **Tags:** <!-- placeholder -->\n"
+        "- **mitigation_type:** ambient-awareness\n",
+        encoding="utf-8",
+    )
+    hq_res = hq.refresh_queue(r_tag, force=True)
+    assert hq_res["counts_by_source"]["recurring_cluster"] == 0
+
+    # F8: mycelium-stop-check.sh with HOST_SESSION_ID ignores un-sessioned root auto-lint-state.json
+    r_iso = _init_repo(tmp_path, "iso_stop_repo")
+    (r_iso / "root_bad.py").write_text("import pandas as pd\ndf = pd.merge(a, b)\n", encoding="utf-8")
+    (r_iso / ".mycelium" / "auto-lint-state.json").write_text(
+        json.dumps(
+            {
+                "files": {
+                    "root_bad.py": {
+                        "active_findings": [
+                            {"line": 2, "rule": "unchecked-merge", "msg": "m", "line_hash": "h"}
+                        ],
+                        "emitted_keys": [["unchecked-merge", 2, "h"]],
+                        "stop_reported_keys": [],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    hook_env = {**os.environ, "MYCELIUM_AUTO_LINT": "1", "MYCELIUM_HARDENING_QUEUE": "0"}
+    subprocess.run(
+        [str(_HOOKS_DIR / "mycelium-health.sh")],
+        input=json.dumps({"session_id": "sess-isolated", "cwd": str(r_iso), "source": "startup"}),
+        text=True,
+        capture_output=True,
+        env=hook_env,
+        check=True,
+    )
+    proc = subprocess.run(
+        [str(_HOOKS_DIR / "mycelium-stop-check.sh")],
+        input=json.dumps({"session_id": "sess-isolated", "cwd": str(r_iso), "stop_hook_active": False}),
+        text=True,
+        capture_output=True,
+        env=hook_env,
+        check=True,
+    )
+    assert "MYCELIUM AUTO-LINT SUMMARY:" not in proc.stdout
+
+    # F10: GENERIC stdout containing "Command exited with code 1." after "Command output:" does not beat header exit 0
+    ag = _load_ag()
+    tx = tmp_path / "hdr.jsonl"
+    tx.write_text(
+        "\n".join(
+            [
+                json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE"}),
+                json.dumps({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                            "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest t.py"}}]}),
+                json.dumps({"step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+                            "content": "Created At: 2026-12-04\nCommand exited with code 0.\n\nCommand output:\nCommand exited with code 1.\n1 passed\n"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    recs = ag.transcript_records(tx)
+    assert recs[2].get("command_pass") is True
+    assert not recs[2].get("tool_error")
+
+    # F15: alert text does not recommend nonexistent per-rule .living/linters.json suppression
+    alert = ah.format_summary_line(
+        {
+            "auto_lint": {
+                "noisy_rules": [
+                    {"rule": "broad-exception", "fixed": 0, "total_outcomes": 5, "unresolved_at_stop": 5}
+                ]
+            }
+        }
+    )
+    assert ".living/linters.json" not in alert
+    assert "ANALYSIS_OK" in alert
+
+    # F18: traversal relpath in auto-lint-state.json is safely skipped
+    outside = tmp_path / "escape.py"
+    outside.write_text("import pandas as pd\ndf = pd.merge(a, b)\n", encoding="utf-8")
+    _seed_lint_state(
+        r_tag,
+        "sess-trav",
+        "../escape.py",
+        [{"line": 2, "rule": "unchecked-merge", "msg": "m", "line_hash": "h"}],
+    )
+    assert al.record_stop_summary(r_tag, "sess-trav")["unresolved_count"] == 0

@@ -213,9 +213,12 @@ def _extract_learnings_metadata(learnings_path: Path, repo_root: Path) -> list[d
             if raw_status.startswith("archived"):
                 status = "archived"
 
+        raw_tags = re.sub(r"<!--.*?-->", "", str(entry.get("tags_raw") or ""), flags=re.DOTALL).strip()
+        if raw_tags.startswith("[") and raw_tags.endswith("]"):
+            raw_tags = raw_tags[1:-1].strip()
         tags = [
             t.strip().strip("*`").strip()
-            for t in str(entry.get("tags_raw") or "").split(",")
+            for t in raw_tags.split(",")
             if t.strip().strip("*`").strip()
         ]
         mitigation_type = dr.normalize_mitigation_type(str(entry.get("mitigation_type") or ""))

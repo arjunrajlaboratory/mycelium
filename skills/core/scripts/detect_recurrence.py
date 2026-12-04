@@ -47,10 +47,6 @@ _MITIGATION_LINE_RE = re.compile(
     r"^[\s>]*(?:[-*]\s+)?(?:\*\*mitigation_type\s*:\*\*|\*mitigation_type\s*:\*|\*{0,2}mitigation_type\*{0,2}\s*:)\s*(.+?)\s*$",
     re.IGNORECASE,
 )
-_TAGS_BULLET_LINE_RE = re.compile(
-    r"^\s*[-*]\s+(?:\*\*Tags\s*:\*\*|\*Tags\s*:\*|\*{0,2}Tags\*{0,2}\s*:)\s*(.+?)\s*$",
-    re.IGNORECASE,
-)
 _COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _MD_STRIP_RE = re.compile(r"\*+|`+|_{1,2}|#+")
 _TOKEN_RE = re.compile(r"[a-z][a-z0-9\-]{2,}")
