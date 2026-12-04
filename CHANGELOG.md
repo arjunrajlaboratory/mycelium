@@ -142,6 +142,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   at the next PreToolUse, like any other. Edits under `.living` and
   `.mycelium`, which the observer never walks, are still not observed. No
   migration is needed.
+- **An Antigravity edit spelled `.living/...` into a folder stored as
+  `.Living` is now observed.** On a case-insensitive volume such a path
+  lands in `.Living`, which the command observer walks, because it skips
+  only folders whose name on disk is exactly `.living` or `.mycelium`. The
+  adapter skipped the edit's interval by its spelling, so a command running
+  beside it recorded the edit's bytes as its own sole, current write. The
+  adapter now decides by the folder's name on disk in every path (the
+  PreToolUse interval, the App and `agy` callback, the early close at a later
+  PreToolUse, Stop recovery and the IDE PostToolUse), so the command's write
+  is `shared`. A folder that does not exist yet is judged by the spelling
+  that will create it. Activity credit is unchanged and still follows the
+  path's spelling, as the shared activity tracker does. No migration is
+  needed.
 
 ## [0.11.0] - 2026-11-29
 

@@ -1366,9 +1366,15 @@ and `current-in-record` for bytes the command never wrote.
 **Invariant:** Activity credit and I/O observation are separate decisions
 with separate exclusion lists. Skip a call's observer interval only where
 the observer can never see what the call writes, and derive or test that
-list against the observer's own exclusions so the two cannot drift. A case
-variant counts as an excluded folder only when it is that folder on disk. A call
-that may write a path the observer watches always leaves an interval, even
+list against the observer's own exclusions so the two cannot drift. Match
+names the way the observer does: by the folder's name as stored on disk, not
+by the call's spelling. On a case-insensitive volume an edit spelled
+`.living/notes.md` lands in a folder stored as `.Living`, which the observer
+walks, so it must be observed; an edit spelled `.Living/notes.md` into a
+folder stored as `.living` must not. Only a folder that does not exist yet is
+judged by its spelling, which is the name it will be created under. (Activity
+credit may keep following the spelling, as the shared activity tracker does:
+it decides no lineage.) A call that may write a path the observer watches always leaves an interval, even
 when it earns no credit.
 
 **Regression evidence:** For each adapter path that can skip an edit (the
@@ -1380,4 +1386,7 @@ closed with its edit observation it is not `current-in-record`, while the
 edit still earns no activity credit. (While an App edit is still open, the
 index lists it as an open call and may keep the write `current-in-record`,
 as for any open edit.) Assert that the unobserved folders equal the
-protected folders the observer excludes.
+protected folders the observer excludes. On a case-insensitive volume, store
+the folder as `.Living`, spell the edit `.living/...`, and assert the same
+for every path; on a case-sensitive volume, assert that `.Living/...` beside
+a separate `.living` folder stays observed.

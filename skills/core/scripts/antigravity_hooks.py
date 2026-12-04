@@ -155,36 +155,46 @@ PROTECTED = {".agents", "_agents", ".agent", ".mycelium", ".living"}
 UNOBSERVED_EDIT_DIRS = {".mycelium", ".living"}
 
 
-def protected_part(root, relative, names=PROTECTED):
+def protected_part(root, relative, names=PROTECTED, by_spelling=True):
     """Whether a root-relative path is the root itself or lies in one of ``names`` (by default
     the protected directories, which earn no activity credit).
 
-    A spelling that differs only in case (`.Living`) is protected only when it names a
-    protected directory as stored on disk, as on a case-insensitive volume. A directory
-    actually named `.Living` is project data, which the command observer watches like any
-    other: skipping edits there would hide them from the commands that run beside them."""
+    A spelling that differs only in case (`.Living`) counts only when it reaches a directory
+    stored on disk under one of ``names``, as on a case-insensitive volume; a directory
+    actually named `.Living` is project data. With ``by_spelling`` an exact spelling counts
+    whatever the directory is stored as: activity credit, which the shared activity tracker
+    also judges by spelling. Without it (``edit_unobserved``) the answer follows only the
+    directory's name on disk, which is what the command observer's walk compares with its
+    excluded names: `.living` reaching a directory stored as `.Living` does not count. A
+    directory that does not exist yet is created under the spelling the path uses."""
     parts = Path(relative).parts
     if not parts:
         return True
     first = parts[0]
-    if first in names:
+    if by_spelling and first in names:
         return True
     folded = first.casefold()
     if folded not in {name.casefold() for name in names}:
         return False
     try:
-        alias = os.lstat(Path(root) / first)
+        reached = os.lstat(Path(root) / first)
+    except FileNotFoundError:
+        return first in names  # nothing there yet: a new directory of that spelling
+    except OSError:
+        return False
+    try:
         return any(name in names and name.casefold() == folded
-                   and os.path.samestat(alias, os.lstat(Path(root) / name))
+                   and os.path.samestat(reached, os.lstat(Path(root) / name))
                    for name in os.listdir(root))
     except OSError:
-        return False  # nothing there yet: a new directory of that spelling
+        return False  # the name on disk is unproven: observe the edit
 
 
 def edit_unobserved(root, relative):
     """Whether an edit at this root-relative path opens no observer interval and gets no edit
-    observation: only the root itself and the protected directories the observer never walks."""
-    return protected_part(root, relative, UNOBSERVED_EDIT_DIRS)
+    observation: only the root itself and the protected directories the observer never walks,
+    judged as the observer judges them, by the directory's name on disk."""
+    return protected_part(root, relative, UNOBSERVED_EDIT_DIRS, by_spelling=False)
 
 
 def file_sha256(path, limit=app_store.MAX_SCAN_BYTES, deadline=None):

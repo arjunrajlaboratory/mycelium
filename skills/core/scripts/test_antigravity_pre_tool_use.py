@@ -494,9 +494,9 @@ def command_writes(repo, path, call):
     return found
 
 
-def assert_command_shared(repo, call):
+def assert_command_shared(repo, call, path=AGENT_FILE):
     """The command ran beside the protected edit: never the sole writer of the edit's file."""
-    (write,) = command_writes(repo, AGENT_FILE, call)
+    (write,) = command_writes(repo, path, call)
     assert write["attribution"] == "shared", write
     assert write["record"]["status"] != "current-in-record", write
 
@@ -563,6 +563,138 @@ def test_app_protected_edit_beside_a_command_leaves_the_command_shared(app_proje
     assert (write["attribution"], write["record"]["status"]) == ("shared", "current-in-record"), write
     assert f"7:{ag.ACTIVITY_HOOK}" not in turn_actions(repo, ag.APP_HOST)
     assert not [p for p in (repo / ".mycelium/io/open").rglob("*") if p.is_file()]
+
+
+# ---- A protected name spelled differently from the directory on disk ----------------------------
+#
+# The command observer skips only the exact names in EXCLUDED_DIR_NAMES, as listed on disk. On a
+# case-insensitive volume whose directory is stored as `.Living`, an edit spelled
+# `.living/notes.md` lands in a directory the observer walks, so it must be observed: with no
+# interval, a command running beside it claimed the edit's bytes as sole and current-in-record.
+
+ALIAS_SPELLING = ".living/case-alias.md"  # how the edit names it
+ALIAS_ON_DISK = ".Living/case-alias.md"  # how the observer's walk lists it
+
+
+def store_living_as_capitalized(repo):
+    """Rename the project's `.living` to `.Living` on disk, or skip on a case-sensitive volume,
+    where `.living/...` cannot reach `.Living`."""
+    if not _case_insensitive(repo):
+        pytest.skip("`.living` reaches `.Living` only on a case-insensitive volume")
+    (repo / ".living").rename(repo / ".living-renaming")
+    (repo / ".living-renaming").rename(repo / ".Living")
+    assert ".Living" in os.listdir(repo) and ".living" not in os.listdir(repo)
+
+
+def test_ide_edit_spelled_as_living_into_a_capitalized_directory_leaves_the_command_shared(project):
+    home, repo = project
+    store_living_as_capitalized(repo)
+    transcript, payload = native(home, repo)
+    ag.dispatch("PreInvocation", payload)
+    run_wrapper(json.dumps(dict(payload, **command_call(repo, 1))), env={"HOME": str(home)})
+    append(transcript, step_index=1, source="MODEL", type="RUN_COMMAND", status="RUNNING")
+    ag.dispatch("PostToolUse", dict(payload, error="", **command_call(repo, 1)))
+    target = repo / ALIAS_SPELLING
+    edit = {"stepIdx": 2, "toolCall": {"name": "write_to_file", "args": {"TargetFile": str(target)}}}
+    run_wrapper(json.dumps(dict(payload, **edit)), env={"HOME": str(home)})
+    target.write_text("x = 1\n")
+    append(transcript, step_index=2, source="MODEL", type="CODE_ACTION", status="DONE")
+    ag.dispatch("PostToolUse", dict(payload, error="", **edit))
+    run_analysis(repo)
+    transcript.write_text("\n".join(json.dumps(r) for r in (
+        USER, {"step_index": 1, "source": "MODEL", "type": "RUN_COMMAND", "status": "DONE", "exit_code": 0},
+        {"step_index": 2, "source": "MODEL", "type": "CODE_ACTION", "status": "DONE"})) + "\n")
+    ag.dispatch("PreInvocation", dict(payload, initialNumSteps=3))
+    assert_command_shared(repo, 1, ALIAS_ON_DISK)
+    assert f"2:{ag.ACTIVITY_HOOK}" not in turn_actions(repo, ag.HOST)  # credit still by spelling
+
+
+@pytest.mark.parametrize("recovered", [False, True], ids=["callback", "stop-recovery"])
+def test_app_edit_spelled_as_living_into_a_capitalized_directory_leaves_the_command_shared(
+        app_project, recovered):
+    from test_antigravity_app_native import command_payload, edit_args, edit_payload
+    home, repo, payload, db, session = app_project
+    store_living_as_capitalized(repo)
+    command = app_command_call(5)
+    run_wrapper(json.dumps(dict(payload, **command)), host=ag.APP_HOST, env={"HOME": str(home)})
+    if recovered:  # the callback arrives while the step row is still running
+        _running_edit(app_project, path=ALIAS_SPELLING)
+    else:
+        target = repo / ALIAS_SPELLING
+        call = {"stepIdx": 7, "toolCall": {"name": "write_file", "args": edit_args(str(target))}}
+        run_wrapper(json.dumps(dict(payload, **call)), host=ag.APP_HOST, env={"HOME": str(home)})
+        target.write_text("synthetic content")
+        db.put(7, edit_payload(str(target), step=7))
+        ag.dispatch("PostToolUse", dict(payload, error="", **call), host=ag.APP_HOST)
+    run_analysis(repo)
+    db.put(5, command_payload(str(repo), step=5, command="python3 analysis.py"))
+    ag.dispatch("PostToolUse", dict(payload, error="", **command), host=ag.APP_HOST)
+    if recovered:
+        ag.dispatch("Stop", _stop(payload), host=ag.APP_HOST)
+    assert_command_shared(repo, 5, ALIAS_ON_DISK)
+    edits = [o for o in io._read_lines(io.observations_path(repo / ".mycelium", ag.APP_HOST, session))
+             if o["observation_id"] == f"{ag.APP_HOST}:{ag.observer_call_id(7)}"]
+    assert [(o["status"], o["outcome"]) for o in edits] == [("edit", "success")], edits
+    assert not [p for p in (repo / ".mycelium/io/open").rglob("*") if p.is_file()]
+    assert f"7:{ag.ACTIVITY_HOOK}" not in turn_actions(repo, ag.APP_HOST)  # credit still by spelling
+
+
+def test_edit_unobserved_agrees_with_the_observer_walk_on_every_spelling(tmp_path):
+    """An edit goes unobserved exactly when the root-level directory it lands in is listed on disk
+    under a name the observer's walk skips (or does not exist yet and will be created under one)."""
+    root = tmp_path / "root"
+    root.mkdir()
+    # Nothing on disk yet: the edit creates the directory under the spelling it uses.
+    assert ag.edit_unobserved(root, Path(".living/notes.md"))
+    assert not ag.edit_unobserved(root, Path(".Living/notes.md"))
+    (root / ".Living").mkdir()
+    (root / ".Agents").mkdir()
+    walked = {entry.name for entry in os.scandir(root)
+              if entry.is_dir(follow_symlinks=False) and entry.name not in io.EXCLUDED_DIR_NAMES}
+    assert walked == {".Living", ".Agents"}
+    assert not ag.edit_unobserved(root, Path(".Living/notes.md"))
+    if _case_insensitive(root):
+        # `.living/notes.md` lands in `.Living`, which the walk lists and enters.
+        assert not ag.edit_unobserved(root, Path(".living/notes.md"))
+        # Activity credit still follows the spelling, as the shared activity tracker does.
+        assert ag.protected_part(root, Path(".living/notes.md"))
+        assert ag.protected_part(root, Path(".agents/x.json"))
+    else:
+        assert ag.edit_unobserved(root, Path(".living/notes.md"))  # creates a separate `.living`
+        (root / ".living").mkdir()  # a second, distinct directory, which the walk skips
+        assert ag.edit_unobserved(root, Path(".living/notes.md"))
+        assert not ag.edit_unobserved(root, Path(".Living/notes.md"))
+
+
+def test_edit_whose_directory_name_on_disk_is_unproven_is_observed(tmp_path, monkeypatch):
+    """When the root cannot be listed, the name `.living/...` reaches on disk is unknown, and the
+    observer may walk it once listing works again: the edit keeps its interval. Credit is
+    unchanged, by spelling."""
+    root = tmp_path / "root"
+    (root / ".living").mkdir(parents=True)
+    assert ag.edit_unobserved(root, Path(".living/notes.md"))
+
+    def unlistable(_path):
+        raise PermissionError("root")
+    monkeypatch.setattr(ag.os, "listdir", unlistable)
+    assert not ag.edit_unobserved(root, Path(".living/notes.md"))
+    assert ag.protected_part(root, Path(".living/notes.md"))
+
+
+def test_app_edit_spelled_as_living_into_a_capitalized_directory_is_closed_early(app_project):
+    """The early close at the next call's PreToolUse applies the same on-disk rule: the edit
+    opened an interval, so a settled edit there is closed, not left open until Stop."""
+    from test_antigravity_app import CID
+    from test_antigravity_app_native import edit_payload
+    home, repo, payload, db, session = app_project
+    store_living_as_capitalized(repo)
+    target = repo / ALIAS_SPELLING
+    args = {"Path": str(target), "Content": "x = 1\n", "Overwrite": True}
+    ag.pre_tool_use(dict(payload, stepIdx=7, toolCall={"name": "write_file", "args": args}), ag.APP_HOST)
+    target.write_text("x = 1\n")
+    db.put(7, edit_payload(str(target), step=7, args=args))
+    (root,) = ag.roots_for(payload)
+    assert ag.close_settled_app_edits(CID, root, [root], session, 0, 9, time.monotonic() + 1.5) == [7]
 
 
 def test_command_after_its_work_cycle_ended_is_journaled_unobserved(project):
