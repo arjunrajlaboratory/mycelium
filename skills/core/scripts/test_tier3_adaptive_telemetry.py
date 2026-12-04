@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import time
@@ -452,14 +453,28 @@ def test_adaptive_health_aggregates_and_flags_noisy_rules(tmp_path: Path) -> Non
         )
     )
 
+    data_single = ah.build_adaptive_health(repo, min_rule_samples=5, noisy_fix_rate_max=0.20)
+    assert data_single["ok"] is True
+    assert data_single["auto_lint"]["noisy_rules"] == []  # single-session burst does not alert under min_rule_sessions=2
+
+    # Add a second session hitting broad-exception -> noisy rule spans 2 sessions and alerts
+    s3 = repo / ".mycelium" / "sessions" / "s3"
+    s3.mkdir(parents=True)
+    (s3 / "auto-lint-events.jsonl").write_text(
+        json.dumps({"event": "flagged", "relpath": "d.py", "rules": ["broad-exception"]}) + "\n"
+        + json.dumps({"event": "unresolved_at_stop", "relpath": "d.py", "rule": "broad-exception"}) + "\n",
+        encoding="utf-8",
+    )
+
     data = ah.build_adaptive_health(repo, min_rule_samples=5, noisy_fix_rate_max=0.20)
     assert data["ok"] is True
     assert data["recall"]["verified_crash_resolved"] == 3
     assert data["recall"]["resolution_rate"] == pytest.approx(0.75)
-    assert data["auto_lint"]["sessions_with_lint"] == 2
+    assert data["auto_lint"]["sessions_with_lint"] == 3
     assert data["auto_lint"]["clean_edits"] == 1
     assert data["auto_lint"]["per_rule"]["unconsumed-cli-flag"]["fix_rate"] == pytest.approx(1.0)
-    assert data["auto_lint"]["per_rule"]["broad-exception"]["ignore_rate"] == pytest.approx(0.5)
+    assert data["auto_lint"]["per_rule"]["broad-exception"]["sessions"] == 2
+    assert data["auto_lint"]["per_rule"]["broad-exception"]["ignore_rate"] == pytest.approx(4 / 7, rel=1e-3)
     assert [n["rule"] for n in data["auto_lint"]["noisy_rules"]] == ["broad-exception"]
     assert data["hardening_queue"]["shipped_count"] == 2
     assert data["hardening_queue"]["conversion_rate"] == pytest.approx(2 / 7, rel=1e-3)
@@ -470,6 +485,7 @@ def test_adaptive_health_aggregates_and_flags_noisy_rules(tmp_path: Path) -> Non
     alert = ah.format_summary_line(data, max_chars=320)
     assert "MYCELIUM TELEMETRY ALERT" in alert
     assert "broad-exception" in alert
+    assert "2 sessions" in alert
 
     # CLI --json sanity
     cli = subprocess.run(
@@ -1073,7 +1089,7 @@ def test_auto_lint_supersedes_stop_reconciliation_external_fix_and_checkout_prun
     # F6 git checkout revert prunes stop_reported_keys so re-introducing the same line later still alerts
     sid_chk = "sess-reintro"
     mod.write_text("import pandas as pd\ndf = pd.merge(a, b)\n", encoding="utf-8")
-    al.run_auto_lint(
+    reintro_res = al.run_auto_lint(
         {
             "cwd": str(repo),
             "session_id": sid_chk,
@@ -1082,11 +1098,12 @@ def test_auto_lint_supersedes_stop_reconciliation_external_fix_and_checkout_prun
             "tool_input": {"file_path": str(mod)},
         }
     )
+    assert reintro_res.get("hook_output") is not None
     assert al.record_stop_summary(repo, sid_chk)["unresolved_count"] == 1
     subprocess.run(["git", "-C", str(repo), "checkout", "--", "work.py"], check=True)
     assert al.record_stop_summary(repo, sid_chk)["unresolved_count"] == 0
     mod.write_text("import pandas as pd\ndf = pd.merge(a, b)\n", encoding="utf-8")
-    al.run_auto_lint(
+    reintro_res = al.run_auto_lint(
         {
             "cwd": str(repo),
             "session_id": sid_chk,
@@ -1095,6 +1112,7 @@ def test_auto_lint_supersedes_stop_reconciliation_external_fix_and_checkout_prun
             "tool_input": {"file_path": str(mod)},
         }
     )
+    assert reintro_res.get("hook_output") is not None
     assert al.record_stop_summary(repo, sid_chk)["unresolved_count"] == 1
 
 
@@ -1302,3 +1320,269 @@ def test_review_safety_and_tag_cluster_isolation_checks(tmp_path: Path) -> None:
         [{"line": 2, "rule": "unchecked-merge", "msg": "m", "line_hash": "h"}],
     )
     assert al.record_stop_summary(r_tag, "sess-trav")["unresolved_count"] == 0
+
+
+def test_round2_hardening_conversion_entry_level_and_dismissed_pruning(tmp_path: Path) -> None:
+    """R2 F1: entry-level conversion_rate across recurring clusters and dismissed-item pruning on ship."""
+    repo = _init_repo(tmp_path, "hq_conv")
+    learnings = repo / ".living" / "learnings.md"
+    learnings.write_text(
+        "# Learnings\n\n"
+        "### [2026-11-01] Dropna drops patient rows silently\n"
+        "**Tags**: [pandas, cohort]\n"
+        "**mitigation_type**: ambient-awareness\n"
+        "Using pandas dropna removed cohort rows without logging attrition.\n\n"
+        "### [2026-11-02] Dropna removes control patient rows silently\n"
+        "**Tags**: [pandas, cohort]\n"
+        "**mitigation_type**: ambient-awareness\n"
+        "Using pandas dropna removed control cohort rows without logging attrition.\n\n"
+        "### [2026-11-03] Already shipped check\n"
+        "**Tags**: [schema]\n"
+        "**mitigation_type**: structural\n"
+        "**structural_mitigation_candidate**: In `tests/test_schema.py`, assert cols. Shipped: tests/test_schema.py\n",
+        encoding="utf-8",
+    )
+    q1 = hq.refresh_queue(repo, force=True)
+    assert q1["total_pending"] == 1  # single recurring_cluster item covering 2 entries
+    assert q1["pending_entry_count"] == 2
+    assert q1["shipped_count"] == 1
+    h1 = ah.build_adaptive_health(repo)["hardening_queue"]
+    assert h1["pending_entry_count"] == 2
+    assert h1["conversion_rate"] == pytest.approx(1 / 3, rel=1e-3)
+
+    # Dismissing the recurring cluster item tracks its 2 member entries as dismissed;
+    # later shipping one member retires the cluster & prunes the stale dismissed key.
+    cluster_id = q1["items"][0]["id"]
+    dres = hq.dismiss_item(repo, cluster_id, reason="triaged")
+    assert dres["ok"] is True
+    h2 = ah.build_adaptive_health(repo)["hardening_queue"]
+    assert h2["dismissed_entry_count"] == 2
+    assert h2["conversion_rate"] == pytest.approx(1 / 3, rel=1e-3)
+
+    text = learnings.read_text(encoding="utf-8").replace(
+        "**mitigation_type**: ambient-awareness\nUsing pandas dropna removed cohort rows",
+        "**mitigation_type**: structural\n**structural_mitigation_candidate**: Shipped: tests/test_cohort.py\nUsing pandas dropna removed cohort rows",
+    )
+    learnings.write_text(text, encoding="utf-8")
+    q3 = hq.refresh_queue(repo, force=True)
+    assert q3["dismissed"] == {}
+    assert q3["dismissed_entry_count"] == 0
+    assert q3["shipped_count"] == 2
+    h3 = ah.build_adaptive_health(repo)["hardening_queue"]
+    assert h3["conversion_rate"] == pytest.approx(1.0)
+
+
+@pytest.mark.skipif(shutil.which("scilintr") is None, reason="scilintr CLI not installed")
+def test_round2_auto_lint_one_to_one_duplicates_and_adjacent_shift(tmp_path: Path) -> None:
+    """R2 F3/F6: duplicate identical-context resolution + adjacent line edit during shift."""
+    repo = _init_repo(tmp_path, "al_r2")
+    (repo / ".living" / "linters.json").write_text('{"linters": {"scilintr": true}}\n')
+    script = repo / "dup.py"
+    script.write_text("x0 = 0\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "dup.py"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "add dup"], check=True)
+
+    sid = "sess-dup"
+    # 1. Two identical-context pd.merge(a, b) calls; Stop marks both unresolved_at_stop
+    script.write_text(
+        "import pandas as pd\n"
+        "df1 = pd.merge(a, b)\n"
+        "mid = 1\n"
+        "df2 = pd.merge(a, b)\n",
+        encoding="utf-8",
+    )
+    al.run_auto_lint(
+        {
+            "cwd": str(repo),
+            "session_id": sid,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Edit",
+            "tool_input": {"file_path": str(script)},
+        }
+    )
+    # Force Stop with identical context to verify 1-to-1 resolution when one copy is later fixed
+    assert al.record_stop_summary(repo, sid)["unresolved_count"] == 2
+
+    # Fix ONLY the first occurrence; insert an adjacent line above the second while shifting it!
+    script.write_text(
+        "import pandas as pd\n"
+        "df1 = pd.merge(a, b, validate='one_to_one')\n"
+        "mid = 2\n"
+        "extra_adjacent = 99\n"
+        "df2 = pd.merge(a, b)\n",
+        encoding="utf-8",
+    )
+    al.run_auto_lint(
+        {
+            "cwd": str(repo),
+            "session_id": sid,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Edit",
+            "tool_input": {"file_path": str(script)},
+        }
+    )
+    stop2 = al.record_stop_summary(repo, sid)
+    assert stop2["unresolved_count"] == 0
+
+    ev_lines = [
+        json.loads(ln)
+        for ln in (repo / ".mycelium" / "sessions" / sid / "auto-lint-events.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if ln.strip()
+    ]
+    fixed_evs = [e for e in ev_lines if e["event"] == "resolved_fixed"]
+    assert len(fixed_evs) == 1
+    assert fixed_evs[0].get("supersedes_stop") is True
+    assert len([e for e in ev_lines if e["event"] == "unresolved_at_stop"]) == 2
+
+    # 2. Adjacent ±1 edit paired with a line shift preserves single-line hash (no spurious resolved_fixed)
+    sid_adj = "sess-adj"
+    adj = repo / "adj.py"
+    adj.write_text("import pandas as pd\nx = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "adj.py"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "add adj"], check=True)
+    adj.write_text("import pandas as pd\ny = 2\ndf = pd.merge(a, c)\n", encoding="utf-8")
+    al.run_auto_lint(
+        {
+            "cwd": str(repo),
+            "session_id": sid_adj,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Edit",
+            "tool_input": {"file_path": str(adj)},
+        }
+    )
+    assert al.record_stop_summary(repo, sid_adj)["unresolved_count"] == 1
+    adj.write_text("import pandas as pd\ny = 3\nz = 4\ndf = pd.merge(a, c)\n", encoding="utf-8")
+    al.run_auto_lint(
+        {
+            "cwd": str(repo),
+            "session_id": sid_adj,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Edit",
+            "tool_input": {"file_path": str(adj)},
+        }
+    )
+    adj_evs = [
+        json.loads(ln)
+        for ln in (repo / ".mycelium" / "sessions" / sid_adj / "auto-lint-events.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if ln.strip()
+    ]
+    assert not any(e["event"] == "resolved_fixed" for e in adj_evs)
+
+
+def test_round2_health_fail_open_v3_deletion_and_antigravity_cancelled_err(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2 F5/F7/F8/F9: corrupt Infinity/negative JSON, deleted v3 ledger, header/read_file spoof, cancelled Stop error forwarding."""
+    # F7 & F8: corrupt floats/Infinity/negatives fail open; deleted recall-ledger.json hides stale v3 mirror
+    repo = _init_repo(tmp_path, "health_r2")
+    (repo / ".mycelium" / "recall-ledger.v3.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "3",
+                "entries": {
+                    "k_stale": {
+                        "outcomes": {
+                            "verified_crash_resolved": 5,
+                            "post_injection_error": 0,
+                            "injected_reactive_unresolved": 0,
+                        }
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    h_deleted = ah.build_adaptive_health(repo)
+    assert h_deleted["recall"]["present"] is False
+    assert h_deleted["recall"]["verified_crash_resolved"] == 0
+
+    (repo / ".mycelium" / "recall-ledger.json").write_text(
+        '{"schema_version": "3", "entries": {"k1": {"outcomes": {"verified_crash_resolved": Infinity, "post_injection_error": -4, "injected_reactive_unresolved": 2.9}}}}',
+        encoding="utf-8",
+    )
+    (repo / ".mycelium" / "hardening-queue.json").write_text(
+        '{"schema_version": "1", "shipped_count": Infinity, "total_pending": -2, "items": [], "dismissed": {}}',
+        encoding="utf-8",
+    )
+    h_corrupt = ah.build_adaptive_health(repo)
+    assert h_corrupt["ok"] is True
+    assert h_corrupt["recall"]["verified_crash_resolved"] == 0
+    assert h_corrupt["recall"]["post_injection_error"] == 0
+    assert h_corrupt["hardening_queue"]["shipped_count"] == 0
+    assert h_corrupt["hardening_queue"]["total_pending"] == 0
+
+    # F9: read_file without command metadata containing "Command exited with code 1." is NOT tool_error,
+    # and line-1 "Output:\nCommand exited with code 1." does not trigger false tool_error.
+    ag, cid, ag_repo, transcript, p, script = _setup_antigravity_env(tmp_path, monkeypatch)
+
+    ag.dispatch("PreInvocation", dict(p, lastUserInput="fix nan weights"))
+    _append_step(
+        transcript,
+        step_index=1,
+        source="MODEL",
+        type="PLANNER_RESPONSE",
+        status="DONE",
+        tool_calls=[
+            {"name": "read_file", "args": {"Path": str(ag_repo / "README.md")}},
+            {"name": "run_command", "args": {"CommandLine": "python3 run_job.py"}},
+        ],
+    )
+    _append_step(
+        transcript,
+        step_index=2,
+        source="MODEL",
+        type="GENERIC",
+        status="DONE",
+        content=(
+            "Created At: 2026-12-04T00:00:00Z\n"
+            "Command exited with code 1.\n\n"
+            "Command output:\n"
+            "some doc note quoting wrapper output\n"
+        ),
+    )
+    _append_step(
+        transcript,
+        step_index=3,
+        source="MODEL",
+        type="GENERIC",
+        status="DONE",
+        content="Output:\nCommand exited with code 1.\n",
+    )
+    recs = ag.transcript_records(transcript)
+    by_idx = {r["step_index"]: r for r in recs}
+    assert not by_idx[2].get("tool_error")
+    assert not by_idx[3].get("tool_error")
+
+    # F5: Cancelled Stop immediately after a failing RUN_COMMAND (no intermediate PreInvocation)
+    # still forwards PostToolUseFailure before Stop ledger attribution.
+    _append_step(
+        transcript,
+        step_index=4,
+        source="MODEL",
+        type="PLANNER_RESPONSE",
+        status="DONE",
+        tool_calls=[{"name": "run_command", "args": {"CommandLine": "python3 run_job.py"}}],
+    )
+    _append_step(
+        transcript,
+        step_index=5,
+        source="MODEL",
+        type="RUN_COMMAND",
+        status="ERROR",
+        exit_code=1,
+        output="ValueError: Input contains NaN weights",
+    )
+    ag.dispatch(
+        "Stop",
+        dict(p, initialNumSteps=6, fullyIdle=True, terminationReason="USER_CANCELLED", error="cancelled"),
+    )
+    ledger = ra.load_ledger(ag_repo)["entries"]
+    assert sum(
+        (e.get("outcomes") or {}).get("injected_reactive_unresolved", 0)
+        + e.get("post_injection_error", 0)
+        for e in ledger.values()
+    ) >= 1

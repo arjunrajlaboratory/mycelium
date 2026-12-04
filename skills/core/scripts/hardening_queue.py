@@ -37,6 +37,7 @@ if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
 import detect_recurrence as dr  # noqa: E402
+import generate_index as gi  # noqa: E402
 import hook_budget as hb  # noqa: E402
 import markdown_fences as fences  # noqa: E402
 import memory_index as mi  # noqa: E402
@@ -213,14 +214,7 @@ def _extract_learnings_metadata(learnings_path: Path, repo_root: Path) -> list[d
             if raw_status.startswith("archived"):
                 status = "archived"
 
-        raw_tags = re.sub(r"<!--.*?-->", "", str(entry.get("tags_raw") or ""), flags=re.DOTALL).strip()
-        if raw_tags.startswith("[") and raw_tags.endswith("]"):
-            raw_tags = raw_tags[1:-1].strip()
-        tags = [
-            t.strip().strip("*`").strip()
-            for t in raw_tags.split(",")
-            if t.strip().strip("*`").strip()
-        ]
+        tags = gi.parse_tag_values(str(entry.get("tags_raw") or ""))
         mitigation_type = dr.normalize_mitigation_type(str(entry.get("mitigation_type") or ""))
 
         cand = _extract_candidate_text(body)
@@ -271,6 +265,24 @@ def _sort_key(item: dict[str, Any]) -> tuple[int, float, int, str]:
         -_date_sort_score(str(item.get("date") or "")),
         str(item.get("entry_id") or item.get("id") or ""),
     )
+
+
+def _item_entry_keys(item: dict[str, Any]) -> set[str]:
+    """Return unique entry identifiers represented by one queue/dismissed record."""
+    member_ids = item.get("member_ids")
+    if isinstance(member_ids, list) and member_ids:
+        keys = {str(m).strip() for m in member_ids if str(m).strip()}
+        if keys:
+            return keys
+    for field in ("entry_id", "stable_id", "canonical_key", "id"):
+        val = str(item.get(field) or "").strip()
+        if val:
+            return {val}
+    return set()
+
+
+def _strict_nonneg_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
 
 
 def _build_queue_data(
@@ -462,9 +474,24 @@ def _build_queue_data(
 
     all_items.sort(key=_sort_key)
 
-    dismissed_clean = dict(existing_dismissed)
+    all_item_ids = {str(it["id"]) for it in all_items}
+    dismissed_clean = {
+        k: v for k, v in existing_dismissed.items() if k in all_item_ids
+    }
     active_items = [it for it in all_items if it["id"] not in dismissed_clean]
     total_pending = len(active_items)
+
+    pending_entry_keys: set[str] = set()
+    for it in active_items:
+        pending_entry_keys.update(_item_entry_keys(it))
+    dismissed_entry_keys: set[str] = set()
+    for it in all_items:
+        if it["id"] in dismissed_clean:
+            dismissed_entry_keys.update(_item_entry_keys(it))
+    dismissed_entry_keys -= pending_entry_keys
+    pending_entry_count = len(pending_entry_keys)
+    dismissed_entry_count = len(dismissed_entry_keys)
+
     shipped_count = sum(
         1
         for r in records
@@ -487,6 +514,8 @@ def _build_queue_data(
         "ledger_sig": ledger_sig,
         "recurrence_total_entries": len(records),
         "shipped_count": shipped_count,
+        "pending_entry_count": pending_entry_count,
+        "dismissed_entry_count": dismissed_entry_count,
         "counts_by_source": counts_by_source,
         "total_pending": total_pending,
         "items": active_items[:MAX_STORED_ITEMS],
@@ -523,7 +552,9 @@ def refresh_queue(repo_root: Path, *, force: bool = False) -> dict[str, Any]:
             and existing.get("learnings_sig") == learnings_sig
             and existing.get("ledger_sig") == ledger_sig
             and isinstance(existing.get("items"), list)
-            and isinstance(existing.get("shipped_count"), int)
+            and _strict_nonneg_int(existing.get("shipped_count"))
+            and _strict_nonneg_int(existing.get("pending_entry_count"))
+            and _strict_nonneg_int(existing.get("dismissed_entry_count"))
         ):
             return {
                 **existing,
@@ -544,7 +575,9 @@ def refresh_queue(repo_root: Path, *, force: bool = False) -> dict[str, Any]:
                 and existing.get("learnings_sig") == learnings_sig
                 and existing.get("ledger_sig") == ledger_sig
                 and isinstance(existing.get("items"), list)
-                and isinstance(existing.get("shipped_count"), int)
+                and _strict_nonneg_int(existing.get("shipped_count"))
+                and _strict_nonneg_int(existing.get("pending_entry_count"))
+                and _strict_nonneg_int(existing.get("dismissed_entry_count"))
             ):
                 return {
                     **existing,
@@ -673,6 +706,16 @@ def dismiss_item(repo_root: Path, item_id: str, reason: str = "") -> dict[str, A
                         1 for it in new_items if it.get("source") == "unshipped_candidate"
                     ),
                 }
+                pending_keys: set[str] = set()
+                for it in new_items:
+                    pending_keys.update(_item_entry_keys(it))
+                dismissed_keys: set[str] = set()
+                for rec in dismissed.values():
+                    if isinstance(rec, dict):
+                        dismissed_keys.update(_item_entry_keys(rec))
+                dismissed_keys -= pending_keys
+                data["pending_entry_count"] = len(pending_keys)
+                data["dismissed_entry_count"] = len(dismissed_keys)
             else:
                 counts = dict(data.get("counts_by_source") or {})
                 src = str(match.get("source") or "")

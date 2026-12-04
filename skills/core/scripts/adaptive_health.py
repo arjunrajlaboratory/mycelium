@@ -42,25 +42,26 @@ def _read_json_safe(path: Path, repo_root: Path) -> Any:
 
 
 def _safe_int(value: Any, default: int = 0) -> int:
-    if value is None or isinstance(value, bool):
+    if value is None or isinstance(value, (bool, float)):
         return default
-    if isinstance(value, int):
-        return value
     try:
-        return int(value)
-    except (TypeError, ValueError):
+        parsed = int(value)
+    except (TypeError, ValueError, OverflowError):
         return default
+    return max(0, parsed)
 
 
 def _collect_recall_metrics(mycelium_dir: Path, repo_root: Path) -> dict[str, Any]:
     raw = _read_json_safe(mycelium_dir / "recall-ledger.json", repo_root)
-    if not (isinstance(raw, dict) and str(raw.get("schema_version") or "") == "3"):
+    if isinstance(raw, dict) and str(raw.get("schema_version") or "") != "3":
         mirror = _read_json_safe(mycelium_dir / "recall-ledger.v3.json", repo_root)
         raw = (
             mirror
             if (isinstance(mirror, dict) and str(mirror.get("schema_version") or "") == "3")
             else None
         )
+    elif not isinstance(raw, dict):
+        raw = None
     entries = raw.get("entries") if isinstance(raw, dict) else None
     if not isinstance(entries, dict):
         return {
@@ -118,6 +119,7 @@ def _collect_auto_lint_metrics(
     repo_root: Path,
     *,
     min_rule_samples: int,
+    min_rule_sessions: int = 2,
     noisy_fix_rate_max: float,
 ) -> dict[str, Any]:
     event_files: list[Path] = []
@@ -227,6 +229,8 @@ def _collect_auto_lint_metrics(
             for k in ("flagged", "fixed", "waived", "unresolved_at_stop"):
                 dst[k] += fcounts[k]
 
+    min_samples = max(1, int(min_rule_samples))
+    min_sessions = max(1, int(min_rule_sessions))
     per_rule: dict[str, dict[str, Any]] = {}
     noisy_rules: list[dict[str, Any]] = []
     for rule, counts in sorted(rule_buckets.items()):
@@ -249,7 +253,11 @@ def _collect_auto_lint_metrics(
             "ignore_rate": ignore_rate,
         }
         per_rule[rule] = entry
-        if total_outcomes >= min_rule_samples and fix_rate <= noisy_fix_rate_max:
+        if (
+            total_outcomes >= min_samples
+            and entry["sessions"] >= min_sessions
+            and fix_rate <= noisy_fix_rate_max
+        ):
             noisy_rules.append({"rule": rule, **entry})
 
     noisy_rules.sort(key=lambda r: (r["fix_rate"], -r["total_outcomes"], r["rule"]))
@@ -269,6 +277,20 @@ def _collect_auto_lint_metrics(
     }
 
 
+def _entry_keys(rec: dict[str, Any], fallback_key: str = "") -> set[str]:
+    """Return unique learning entry identifiers represented by one queue/dismissed record."""
+    member_ids = rec.get("member_ids")
+    if isinstance(member_ids, list) and member_ids:
+        keys = {str(m).strip() for m in member_ids if str(m).strip()}
+        if keys:
+            return keys
+    for field in ("entry_id", "stable_id", "canonical_key", "id"):
+        val = str(rec.get(field) or "").strip()
+        if val:
+            return {val}
+    return {fallback_key} if fallback_key else set()
+
+
 def _collect_hardening_metrics(mycelium_dir: Path, repo_root: Path) -> dict[str, Any]:
     raw = _read_json_safe(mycelium_dir / "hardening-queue.json", repo_root)
     if not isinstance(raw, dict) or not isinstance(raw.get("items"), list):
@@ -277,6 +299,8 @@ def _collect_hardening_metrics(mycelium_dir: Path, repo_root: Path) -> dict[str,
             "total_pending": 0,
             "stored_count": 0,
             "dismissed_count": 0,
+            "pending_entry_count": 0,
+            "dismissed_entry_count": 0,
             "shipped_count": 0,
             "by_source": {
                 "recall_violated": 0,
@@ -291,6 +315,42 @@ def _collect_hardening_metrics(mycelium_dir: Path, repo_root: Path) -> dict[str,
     dismissed_count = len(dismissed) if isinstance(dismissed, dict) else 0
     total_pending = _safe_int(raw.get("total_pending"), len(items))
     shipped_count = _safe_int(raw.get("shipped_count"), 0)
+
+    pending_keys: set[str] = set()
+    for it in items:
+        if isinstance(it, dict):
+            pending_keys.update(_entry_keys(it))
+
+    raw_pending_entries = raw.get("pending_entry_count")
+    if (
+        isinstance(raw_pending_entries, int)
+        and not isinstance(raw_pending_entries, bool)
+        and raw_pending_entries >= 0
+    ):
+        pending_entry_count = raw_pending_entries
+    elif len(items) == total_pending:
+        pending_entry_count = len(pending_keys)
+    else:
+        pending_entry_count = total_pending
+
+    raw_dismissed_entries = raw.get("dismissed_entry_count")
+    if (
+        isinstance(raw_dismissed_entries, int)
+        and not isinstance(raw_dismissed_entries, bool)
+        and raw_dismissed_entries >= 0
+    ):
+        dismissed_entry_count = raw_dismissed_entries
+    elif isinstance(dismissed, dict):
+        dismissed_keys: set[str] = set()
+        for k, v in dismissed.items():
+            if isinstance(v, dict):
+                dismissed_keys.update(_entry_keys(v, str(k)))
+            elif str(k).strip():
+                dismissed_keys.add(str(k).strip())
+        dismissed_keys -= pending_keys
+        dismissed_entry_count = len(dismissed_keys)
+    else:
+        dismissed_entry_count = dismissed_count
 
     raw_counts = raw.get("counts_by_source")
     if isinstance(raw_counts, dict):
@@ -311,12 +371,14 @@ def _collect_hardening_metrics(mycelium_dir: Path, repo_root: Path) -> dict[str,
             "unshipped_candidate": counted.get("unshipped_candidate", 0),
         }
 
-    denom = shipped_count + total_pending + dismissed_count
+    denom = shipped_count + pending_entry_count + dismissed_entry_count
     return {
         "present": True,
         "total_pending": total_pending,
         "stored_count": len(items),
         "dismissed_count": dismissed_count,
+        "pending_entry_count": pending_entry_count,
+        "dismissed_entry_count": dismissed_entry_count,
         "shipped_count": shipped_count,
         "by_source": by_source,
         "conversion_rate": round(shipped_count / denom, 4) if denom > 0 else 0.0,
@@ -327,6 +389,7 @@ def build_adaptive_health(
     repo_root: Path,
     *,
     min_rule_samples: int = 5,
+    min_rule_sessions: int = 2,
     noisy_fix_rate_max: float = 0.20,
 ) -> dict[str, Any]:
     """Compute cross-session adaptive telemetry health metrics for ``repo_root``."""
@@ -335,18 +398,24 @@ def build_adaptive_health(
     except OSError:
         resolved = repo_root
 
+    eff_min_samples = max(1, int(min_rule_samples))
+    eff_min_sessions = max(1, int(min_rule_sessions))
     mycelium_dir = resolved / ".mycelium"
     if _safe_is_symlink(repo_root) or _safe_is_symlink(mycelium_dir):
         return {
             "ok": False,
             "skipped_symlink": True,
             "repo_root": str(resolved),
+            "min_rule_samples": eff_min_samples,
+            "min_rule_sessions": eff_min_sessions,
+            "noisy_fix_rate_max": float(noisy_fix_rate_max),
             "recall": _collect_recall_metrics(Path("/nonexistent"), resolved),
             "auto_lint": _collect_auto_lint_metrics(
                 Path("/nonexistent"),
                 resolved,
-                min_rule_samples=min_rule_samples,
-                noisy_fix_rate_max=noisy_fix_rate_max,
+                min_rule_samples=eff_min_samples,
+                min_rule_sessions=eff_min_sessions,
+                noisy_fix_rate_max=float(noisy_fix_rate_max),
             ),
             "hardening_queue": _collect_hardening_metrics(Path("/nonexistent"), resolved),
         }
@@ -354,13 +423,15 @@ def build_adaptive_health(
     return {
         "ok": True,
         "repo_root": str(resolved),
-        "min_rule_samples": int(min_rule_samples),
+        "min_rule_samples": eff_min_samples,
+        "min_rule_sessions": eff_min_sessions,
         "noisy_fix_rate_max": float(noisy_fix_rate_max),
         "recall": _collect_recall_metrics(mycelium_dir, resolved),
         "auto_lint": _collect_auto_lint_metrics(
             mycelium_dir,
             resolved,
-            min_rule_samples=max(1, int(min_rule_samples)),
+            min_rule_samples=eff_min_samples,
+            min_rule_sessions=eff_min_sessions,
             noisy_fix_rate_max=float(noisy_fix_rate_max),
         ),
         "hardening_queue": _collect_hardening_metrics(mycelium_dir, resolved),
@@ -435,7 +506,8 @@ def format_summary_line(data: dict[str, Any], *, max_chars: int = 320) -> str:
     if not noisy:
         return ""
     parts = [
-        f"{r['rule']} ({r['fixed']}/{r['total_outcomes']} fixed, {r['unresolved_at_stop']} ignored)"
+        f"{r['rule']} ({r['fixed']}/{r['total_outcomes']} fixed across "
+        f"{r.get('sessions', 0)} sessions, {r['unresolved_at_stop']} ignored)"
         for r in noisy[:3]
     ]
     raw = (
@@ -456,6 +528,7 @@ def main(argv: list[str] | None = None) -> int:
     p_rep.add_argument("--repo", type=Path, default=Path.cwd())
     p_rep.add_argument("--json", action="store_true")
     p_rep.add_argument("--min-rule-samples", type=int, default=5)
+    p_rep.add_argument("--min-rule-sessions", type=int, default=2)
     p_rep.add_argument("--noisy-fix-rate-max", type=float, default=0.20)
 
     p_sum = sub.add_parser(
@@ -464,6 +537,7 @@ def main(argv: list[str] | None = None) -> int:
     p_sum.add_argument("--repo", type=Path, default=Path.cwd())
     p_sum.add_argument("--max-chars", type=int, default=320)
     p_sum.add_argument("--min-rule-samples", type=int, default=5)
+    p_sum.add_argument("--min-rule-sessions", type=int, default=2)
     p_sum.add_argument("--noisy-fix-rate-max", type=float, default=0.20)
 
     args = parser.parse_args(argv)
@@ -471,6 +545,7 @@ def main(argv: list[str] | None = None) -> int:
     data = build_adaptive_health(
         resolved,
         min_rule_samples=args.min_rule_samples,
+        min_rule_sessions=args.min_rule_sessions,
         noisy_fix_rate_max=args.noisy_fix_rate_max,
     )
 

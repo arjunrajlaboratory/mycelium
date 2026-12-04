@@ -2161,6 +2161,34 @@ def _note_pending_event(
         return
 
 
+def _note_pre_tool_snapshots(
+    repo_root: Path,
+    session_id: str,
+    tool_name: str,
+    tool_input: dict[str, Any],
+    cwd_hint: str,
+    command_identity_override: str = "",
+) -> bool:
+    """Record pre-edit file digests or pre-run frozen state for pending recovery."""
+    snap = edit_target_paths(tool_name, tool_input, repo_root, cwd_hint)
+    own = ""
+    if not snap and isinstance(tool_input.get("command"), str):
+        snap = bash_snapshot_paths(tool_input["command"], repo_root, cwd_hint)
+        own = command_identity_override or command_identity(
+            tool_input["command"], cwd=cwd_hint, repo_root=repo_root
+        )
+    if not (snap or own):
+        return False
+    _note_pending_event(
+        repo_root,
+        {"session_id": _sanitize_session_id(session_id)},
+        snapshot_paths=snap,
+        snapshot_exclude_identity=own,
+        freeze_identity=own,
+    )
+    return True
+
+
 def note_pre_tool_use_for_pending(
     repo_root: Path,
     *,
@@ -2180,22 +2208,13 @@ def note_pre_tool_use_for_pending(
         return False
     if not isinstance(tool_input, dict):
         return False
-    cwd_hint = cwd or str(repo_root)
-    snap = edit_target_paths(tool_name, tool_input, repo_root, cwd_hint)
-    own = ""
-    if not snap and isinstance(tool_input.get("command"), str):
-        snap = bash_snapshot_paths(tool_input["command"], repo_root, cwd_hint)
-        own = command_identity(tool_input["command"], cwd=cwd_hint, repo_root=repo_root)
-    if not (snap or own):
-        return False
-    _note_pending_event(
+    return _note_pre_tool_snapshots(
         repo_root,
-        {"session_id": _sanitize_session_id(session_id)},
-        snapshot_paths=snap,
-        snapshot_exclude_identity=own,
-        freeze_identity=own,
+        session_id,
+        tool_name,
+        tool_input,
+        cwd or str(repo_root),
     )
-    return True
 
 
 def _resolve_pending_recovery_if_active(
@@ -2495,20 +2514,14 @@ def run_active_recall(
                 raw_ti = {}
         tool_nm = parsed["tool_name"] or str(payload.get("tool_name") or "")
         if isinstance(raw_ti, dict):
-            cwd_hint = parsed.get("cwd") or payload.get("cwd")
-            snap = edit_target_paths(tool_nm, raw_ti, repo_root, cwd_hint)
-            own = ""
-            if not snap and isinstance(raw_ti.get("command"), str):
-                snap = bash_snapshot_paths(raw_ti["command"], repo_root, cwd_hint)
-                own = str(parsed.get("command_identity") or "")
-            if snap or own:
-                _note_pending_event(
-                    repo_root,
-                    parsed,
-                    snapshot_paths=snap,
-                    snapshot_exclude_identity=own,
-                    freeze_identity=own,
-                )
+            _note_pre_tool_snapshots(
+                repo_root,
+                str(parsed.get("session_id") or ""),
+                tool_nm,
+                raw_ti,
+                str(parsed.get("cwd") or payload.get("cwd") or repo_root),
+                command_identity_override=str(parsed.get("command_identity") or ""),
+            )
     elif (
         parsed["event"] in ("PostToolUse", "PostToolUseFailure")
         and parsed.get("confirmed_failure")

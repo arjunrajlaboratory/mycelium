@@ -446,10 +446,8 @@ def _line_in_intervals(line: int, intervals: list[tuple[int, int]]) -> bool:
 
 
 def _line_context_hash(lines: list[str], line_no: int) -> str:
-    """Sha256 (16 hex chars) of source line ±1 stripped for change-sensitive dedupe."""
-    lo = max(0, line_no - 2)
-    hi = min(len(lines), line_no + 1)
-    snippet = "\n".join(ln.strip() for ln in lines[lo:hi])
+    """Sha256 (16 hex chars) of the stripped flagged line for shift-resilient dedupe."""
+    snippet = lines[line_no - 1].strip() if 1 <= line_no <= len(lines) else ""
     return hashlib.sha256(snippet.encode("utf-8", errors="replace")).hexdigest()[:16]
 
 
@@ -717,6 +715,157 @@ def _finding_key(f: dict[str, Any]) -> tuple[str, int, str]:
     return (str(f["rule"]), int(f["line"]), str(f["line_hash"]))
 
 
+def _parse_key_list(raw_keys: Any) -> list[tuple[str, int, str]]:
+    parsed: list[tuple[str, int, str]] = []
+    for k in raw_keys or ():
+        if (
+            isinstance(k, (list, tuple))
+            and len(k) == 3
+            and isinstance(k[1], int)
+            and not isinstance(k[1], bool)
+        ):
+            parsed.append((str(k[0]), int(k[1]), str(k[2])))
+    return parsed
+
+
+def _consume_matching_key(
+    pool: list[tuple[str, int, str]],
+    rule: str,
+    line_no: int,
+    line_hash: str,
+) -> tuple[str, int, str] | None:
+    """Pop one matching `(rule, line, line_hash)` token from `pool` (exact, line, then hash)."""
+    for idx, tok in enumerate(pool):
+        if tok == (rule, line_no, line_hash):
+            return pool.pop(idx)
+    for idx, tok in enumerate(pool):
+        if tok[0] == rule and tok[1] == line_no:
+            return pool.pop(idx)
+    if line_hash:
+        for idx, tok in enumerate(pool):
+            if tok[0] == rule and tok[2] == line_hash:
+                return pool.pop(idx)
+    return None
+
+
+def _match_findings_one_to_one(
+    prior: list[dict[str, Any]],
+    current: list[dict[str, Any]],
+) -> tuple[dict[int, int], set[int]]:
+    """Match prior findings to current findings 1-to-1 by `(rule, line)` then `(rule, line_hash)`."""
+    matched: dict[int, int] = {}
+    used_cur: set[int] = set()
+
+    for pi, pf in enumerate(prior):
+        p_rule = str(pf["rule"])
+        p_line = int(pf["line"])
+        for ci, cf in enumerate(current):
+            if ci in used_cur:
+                continue
+            if str(cf["rule"]) == p_rule and int(cf["line"]) == p_line:
+                matched[pi] = ci
+                used_cur.add(ci)
+                break
+
+    for pi, pf in enumerate(prior):
+        if pi in matched:
+            continue
+        p_rule = str(pf["rule"])
+        p_hash = str(pf.get("line_hash", ""))
+        if not p_hash:
+            continue
+        for ci, cf in enumerate(current):
+            if ci in used_cur:
+                continue
+            if str(cf["rule"]) == p_rule and str(cf.get("line_hash", "")) == p_hash:
+                matched[pi] = ci
+                used_cur.add(ci)
+                break
+
+    return matched, used_cur
+
+
+def _reconcile_prior_findings(
+    prior: list[dict[str, Any]],
+    current: list[dict[str, Any]],
+    raw_reported_keys: Any,
+    *,
+    lines: list[str],
+    relpath: str,
+    session_id: str,
+    now_iso: str,
+) -> tuple[list[dict[str, Any]], set[int], set[tuple[str, int, str]], list[dict[str, Any]]]:
+    """Reconcile prior findings and `stop_reported_keys` against `current` 1-to-1."""
+    matched, used_cur = _match_findings_one_to_one(prior, current)
+    reported_pool = _parse_key_list(raw_reported_keys)
+    retained_reported: set[tuple[str, int, str]] = set()
+    surviving: list[dict[str, Any]] = []
+    unresolved_prior: list[dict[str, Any]] = []
+
+    for pi, pf in enumerate(prior):
+        ci = matched.get(pi)
+        if ci is not None:
+            cf = current[ci]
+            surviving.append(cf)
+            tok = _consume_matching_key(
+                reported_pool,
+                str(pf["rule"]),
+                int(pf["line"]),
+                str(pf.get("line_hash", "")),
+            )
+            if tok is None:
+                tok = _consume_matching_key(
+                    reported_pool,
+                    str(cf["rule"]),
+                    int(cf["line"]),
+                    str(cf.get("line_hash", "")),
+                )
+            if tok is not None:
+                retained_reported.add(_finding_key(cf))
+        else:
+            unresolved_prior.append(pf)
+
+    events: list[dict[str, Any]] = []
+    for pf in unresolved_prior:
+        p_rule = str(pf["rule"])
+        p_line = int(pf["line"])
+        p_hash = str(pf.get("line_hash", ""))
+        waived = _has_waiver_near(lines, p_line)
+        was_stop_reported = (
+            _consume_matching_key(reported_pool, p_rule, p_line, p_hash) is not None
+        )
+        ev: dict[str, Any] = {
+            "ts": now_iso,
+            "session_id": session_id or "shared",
+            "event": "resolved_waived" if waived else "resolved_fixed",
+            "relpath": relpath,
+            "rule": p_rule,
+            "line": p_line,
+            "msg": str(pf.get("msg", "")),
+        }
+        if was_stop_reported:
+            ev["supersedes_stop"] = True
+        events.append(ev)
+
+    return surviving, used_cur, retained_reported, events
+
+
+def _prune_keys_against_findings(
+    raw_keys: Any,
+    findings: list[dict[str, Any]],
+) -> set[tuple[str, int, str]]:
+    """Retain keys 1-to-1 corresponding to `findings`, normalized to current keys."""
+    pool = _parse_key_list(raw_keys)
+    kept: set[tuple[str, int, str]] = set()
+    for f in findings:
+        tok = _consume_matching_key(
+            pool, str(f["rule"]), int(f["line"]), str(f.get("line_hash", ""))
+        )
+        if tok is not None:
+            kept.add(_finding_key(f))
+    return kept
+
+
 def _format_file_block(
     relpath: str, displayed: list[dict[str, Any]], extra_count: int
 ) -> str:
@@ -929,53 +1078,20 @@ def run_auto_lint(
 
             prev_rec = state["files"].get(relpath) or {}
             prev_active: list[dict[str, Any]] = prev_rec.get("active_findings") or []
-            prev_emitted_set = {
-                (str(k[0]), int(k[1]), str(k[2]))
-                for k in (prev_rec.get("emitted_keys") or [])
-            }
-            prev_stop_reported_set = {
-                (str(k[0]), int(k[1]), str(k[2]))
-                for k in (prev_rec.get("stop_reported_keys") or [])
-                if isinstance(k, list) and len(k) == 3 and isinstance(k[1], int)
-            }
-            prev_stop_rule_lines = {
-                (r, ln) for r, ln, _ in prev_stop_reported_set
-            }
-            prev_stop_rule_hashes = {
-                (r, h) for r, _, h in prev_stop_reported_set if h
-            }
-
-            current_rule_lines = {(f["rule"], f["line"]) for f in all_findings}
-            current_rule_hashes = {(f["rule"], f["line_hash"]) for f in all_findings}
+            prev_emitted_set = set(_parse_key_list(prev_rec.get("emitted_keys")))
             current_all_keys = {_finding_key(f) for f in all_findings}
 
-            # Resolution tracking against session-scoped findings on relpath
-            for pf in prev_active:
-                p_rule = str(pf["rule"])
-                p_line = int(pf["line"])
-                p_hash = str(pf.get("line_hash", ""))
-                still_present = (p_rule, p_line) in current_rule_lines or (
-                    bool(p_hash) and (p_rule, p_hash) in current_rule_hashes
-                )
-                if not still_present:
-                    waived = _has_waiver_near(lines, p_line)
-                    was_stop_reported = (
-                        (p_rule, p_line, p_hash) in prev_stop_reported_set
-                        or (p_rule, p_line) in prev_stop_rule_lines
-                        or (bool(p_hash) and (p_rule, p_hash) in prev_stop_rule_hashes)
-                    )
-                    ev: dict[str, Any] = {
-                        "ts": now_iso,
-                        "session_id": session_id or "shared",
-                        "event": "resolved_waived" if waived else "resolved_fixed",
-                        "relpath": relpath,
-                        "rule": p_rule,
-                        "line": p_line,
-                        "msg": str(pf.get("msg", "")),
-                    }
-                    if was_stop_reported:
-                        ev["supersedes_stop"] = True
-                    run_events.append(ev)
+            # Resolution tracking against session-scoped findings on relpath (1-to-1)
+            _, matched_cur_indices, retained_stop_reported, res_events = _reconcile_prior_findings(
+                prev_active,
+                all_findings,
+                prev_rec.get("stop_reported_keys"),
+                lines=lines,
+                relpath=relpath,
+                session_id=session_id,
+                now_iso=now_iso,
+            )
+            run_events.extend(res_events)
 
             new_touched = [
                 f for f in touched if _finding_key(f) not in prev_emitted_set
@@ -1013,34 +1129,11 @@ def run_auto_lint(
                 )
 
             touched_keys = {_finding_key(f) for f in touched}
-            prev_active_rule_lines = {
-                (str(pf["rule"]), int(pf["line"])) for pf in prev_active
-            }
-            prev_active_rule_hashes = {
-                (str(pf["rule"]), str(pf.get("line_hash", "")))
-                for pf in prev_active
-                if pf.get("line_hash")
-            }
             scoped_active = [
                 f
-                for f in all_findings
-                if _finding_key(f) in touched_keys
-                or (str(f["rule"]), int(f["line"])) in prev_active_rule_lines
-                or (
-                    bool(f.get("line_hash"))
-                    and (str(f["rule"]), str(f.get("line_hash", ""))) in prev_active_rule_hashes
-                )
+                for ci, f in enumerate(all_findings)
+                if _finding_key(f) in touched_keys or ci in matched_cur_indices
             ]
-            retained_stop_reported = {
-                _finding_key(f)
-                for f in scoped_active
-                if _finding_key(f) in prev_stop_reported_set
-                or (str(f["rule"]), int(f["line"])) in prev_stop_rule_lines
-                or (
-                    bool(f.get("line_hash"))
-                    and (str(f["rule"]), str(f.get("line_hash", ""))) in prev_stop_rule_hashes
-                )
-            }
 
             retained_emitted = prev_emitted_set & current_all_keys
             newly_emitted = {_finding_key(f) for f in new_touched}
@@ -1158,16 +1251,10 @@ def record_stop_summary(
                     lines = target_file.read_text(encoding="utf-8", errors="replace").splitlines()
                 except OSError:
                     continue
-                reported_set = {
-                    (str(k[0]), int(k[1]), str(k[2]))
-                    for k in (rec.get("stop_reported_keys") or [])
-                    if isinstance(k, list) and len(k) == 3 and isinstance(k[1], int)
-                }
-                reported_rule_lines = {(r, ln) for r, ln, _ in reported_set}
-                reported_rule_hashes = {(r, h) for r, _, h in reported_set if h}
                 tracked, intervals = _get_diff_intervals(resolved_root, relpath)
                 if tracked and not intervals:
                     still_active: list[dict[str, Any]] = []
+                    reported_set: set[tuple[str, int, str]] = set()
                 else:
                     ext = target_file.suffix
                     if ext not in cmd_cache:
@@ -1179,46 +1266,16 @@ def record_stop_summary(
                         else None
                     )
                     if live_findings is not None:
-                        live_rule_lines = {(f["rule"], f["line"]) for f in live_findings}
-                        live_rule_hashes = {
-                            (f["rule"], f["line_hash"])
-                            for f in live_findings
-                            if f.get("line_hash")
-                        }
-                        still_active = []
-                        resolved_at_stop: list[dict[str, Any]] = []
-                        for f in active:
-                            in_live = (str(f["rule"]), int(f["line"])) in live_rule_lines or (
-                                bool(f.get("line_hash"))
-                                and (str(f["rule"]), str(f.get("line_hash", "")))
-                                in live_rule_hashes
-                            )
-                            if in_live:
-                                still_active.append(f)
-                            else:
-                                resolved_at_stop.append(f)
-                        for pf in resolved_at_stop:
-                            p_rule = str(pf["rule"])
-                            p_line = int(pf["line"])
-                            p_hash = str(pf.get("line_hash", ""))
-                            waived = _has_waiver_near(lines, p_line)
-                            was_stop_reported = (
-                                (p_rule, p_line, p_hash) in reported_set
-                                or (p_rule, p_line) in reported_rule_lines
-                                or (bool(p_hash) and (p_rule, p_hash) in reported_rule_hashes)
-                            )
-                            res_ev: dict[str, Any] = {
-                                "ts": now_iso,
-                                "session_id": sid or "shared",
-                                "event": "resolved_waived" if waived else "resolved_fixed",
-                                "relpath": relpath,
-                                "rule": p_rule,
-                                "line": p_line,
-                                "msg": str(pf.get("msg", "")),
-                            }
-                            if was_stop_reported:
-                                res_ev["supersedes_stop"] = True
-                            stop_events.append(res_ev)
+                        still_active, _, reported_set, res_events = _reconcile_prior_findings(
+                            active,
+                            live_findings,
+                            rec.get("stop_reported_keys"),
+                            lines=lines,
+                            relpath=relpath,
+                            session_id=sid,
+                            now_iso=now_iso,
+                        )
+                        stop_events.extend(res_events)
                     else:
                         still_active = [
                             f
@@ -1226,7 +1283,10 @@ def record_stop_summary(
                             if 1 <= int(f["line"]) <= len(lines)
                             and not _has_waiver_near(lines, int(f["line"]))
                         ]
-                if len(still_active) != len(active):
+                        reported_set = _prune_keys_against_findings(
+                            rec.get("stop_reported_keys"), still_active
+                        )
+                if still_active != active:
                     rec["active_findings"] = still_active
                     state_dirty = True
                 for f in still_active:
@@ -1246,25 +1306,17 @@ def record_stop_summary(
                                 "line": line_no,
                             }
                         )
-                still_exact = {_finding_key(f) for f in still_active}
-                still_rule_lines = {(str(f["rule"]), int(f["line"])) for f in still_active}
-                still_rule_hashes = {
-                    (str(f["rule"]), str(f.get("line_hash", "")))
-                    for f in still_active
-                    if f.get("line_hash")
-                }
-                pruned_reported = {
-                    k
-                    for k in reported_set
-                    if k in still_exact
-                    or (k[0], k[1]) in still_rule_lines
-                    or (bool(k[2]) and (k[0], k[2]) in still_rule_hashes)
-                }
-                if len(pruned_reported) != len(rec.get("stop_reported_keys") or []):
+                next_reported = [[r, ln, h] for r, ln, h in sorted(reported_set)]
+                if next_reported != (rec.get("stop_reported_keys") or []):
+                    rec["stop_reported_keys"] = next_reported
                     state_dirty = True
-                rec["stop_reported_keys"] = [
-                    [r, ln, h] for r, ln, h in sorted(pruned_reported)
-                ]
+                pruned_emitted = _prune_keys_against_findings(
+                    rec.get("emitted_keys"), still_active
+                )
+                next_emitted = [[r, ln, h] for r, ln, h in sorted(pruned_emitted)]
+                if next_emitted != (rec.get("emitted_keys") or []):
+                    rec["emitted_keys"] = next_emitted
+                    state_dirty = True
             if stop_events or state_dirty:
                 fresh_state["updated_at"] = now_iso
                 atomic_write_text(

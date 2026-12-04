@@ -512,6 +512,16 @@ _HEURISTIC_FOOTER = (
 )
 
 
+def parse_tag_values(raw_text: str) -> list[str]:
+    """Parse a raw tag field value (with optional comments, brackets, or markdown) into tags."""
+    raw = re.sub(r"<!--.*?-->", "", raw_text or "", flags=re.DOTALL).strip()
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1].strip()
+    if not raw:
+        return []
+    return [t.strip().strip("*`").strip() for t in raw.split(",") if t.strip().strip("*`").strip()]
+
+
 def parse_tag_line(text: str) -> list[str]:
     """Extract tag names from a 'Tags:' line.
 
@@ -527,13 +537,7 @@ def parse_tag_line(text: str) -> list[str]:
     m = _TAG_LINE_RE.match(text)
     if not m:
         return []
-    raw = re.sub(r"<!--.*?-->", "", m.group(1), flags=re.DOTALL).strip()
-    # Strip surrounding brackets if present
-    if raw.startswith("[") and raw.endswith("]"):
-        raw = raw[1:-1].strip()
-    if not raw:
-        return []
-    return [t.strip().strip("*`").strip() for t in raw.split(",") if t.strip().strip("*`").strip()]
+    return parse_tag_values(m.group(1))
 
 
 def collect_entries(path: Path, file_type: str, prefix: str) -> list[dict]:
