@@ -146,12 +146,18 @@ EVENTS = {"PreInvocation", "PostToolUse", "PostInvocation", "Stop"}
 EDITS = {"write_to_file", "replace_file_content", "multi_replace_file_content"}
 # App edit tools with captured typed native evidence (successful built-in edits).
 APP_EDITS = set(app_store.EDIT_TOOLS)
+# Edits here earn no activity credit: agent configuration and Mycelium's own state.
 PROTECTED = {".agents", "_agents", ".agent", ".mycelium", ".living"}
-_PROTECTED_FOLDED = {name.casefold() for name in PROTECTED}
+# The protected folders the command observer never walks (io_observer.EXCLUDED_DIR_NAMES). An edit
+# there opens no observer interval, since no command's change list can ever include its bytes.
+# Every other edit is observed, protected or not: an edit with no interval lets a command running
+# beside it claim the edit's bytes as its own, sole and current-in-record.
+UNOBSERVED_EDIT_DIRS = {".mycelium", ".living"}
 
 
-def protected_part(root, relative):
-    """Whether a root-relative path is the root itself or lies in a protected directory.
+def protected_part(root, relative, names=PROTECTED):
+    """Whether a root-relative path is the root itself or lies in one of ``names`` (by default
+    the protected directories, which earn no activity credit).
 
     A spelling that differs only in case (`.Living`) is protected only when it names a
     protected directory as stored on disk, as on a case-insensitive volume. A directory
@@ -161,18 +167,24 @@ def protected_part(root, relative):
     if not parts:
         return True
     first = parts[0]
-    if first in PROTECTED:
+    if first in names:
         return True
     folded = first.casefold()
-    if folded not in _PROTECTED_FOLDED:
+    if folded not in {name.casefold() for name in names}:
         return False
     try:
         alias = os.lstat(Path(root) / first)
-        return any(name in PROTECTED and name.casefold() == folded
+        return any(name in names and name.casefold() == folded
                    and os.path.samestat(alias, os.lstat(Path(root) / name))
                    for name in os.listdir(root))
     except OSError:
         return False  # nothing there yet: a new directory of that spelling
+
+
+def edit_unobserved(root, relative):
+    """Whether an edit at this root-relative path opens no observer interval and gets no edit
+    observation: only the root itself and the protected directories the observer never walks."""
+    return protected_part(root, relative, UNOBSERVED_EDIT_DIRS)
 
 
 def file_sha256(path, limit=app_store.MAX_SCAN_BYTES, deadline=None):
@@ -969,21 +981,29 @@ def _dispatch(event, payload, plugin_root, host):
                     print(f"Mycelium Antigravity: edit observation for step {step_index}: "
                           f"{one_line(exc, 300)}", file=sys.stderr)
 
+            def edit_relative(found, step_index):
+                """One verified native edit's path relative to this root, or None if not this root's."""
+                if found["source_step"] != step_index or step_index <= user_step:
+                    return None
+                if contained_root(found["path"], roots) != root:
+                    return None
+                return Path(found["path"]).relative_to(root)
+
             def edit_target(found, step_index):
                 """Whether one verified native edit earns activity credit in this root."""
-                if found["source_step"] != step_index or step_index <= user_step:
-                    return False
-                if contained_root(found["path"], roots) != root:
-                    return False
-                relative = Path(found["path"]).relative_to(root)
-                return not protected_part(root, relative)
+                relative = edit_relative(found, step_index)
+                return relative is not None and not protected_part(root, relative)
 
             def credit_app_edit(found, step_index):
-                """Direct-callback activity credit; one durable action key per step."""
-                if edit_target(found, step_index):
+                """Direct-callback activity credit (one durable action key per step) and observation."""
+                relative = edit_relative(found, step_index)
+                if relative is None:
+                    return
+                if not protected_part(root, relative):
                     apply_hooks([ACTIVITY_HOOK],
                                 dict(data, tool_name="Write", tool_input={"file_path": found["path"]},
                                      tool_response={"success": True}), step_index)
+                if not edit_unobserved(root, relative):
                     observe_edit(step_index, found["path"], single_path=True)
 
             def recover_app_edits(scan):
@@ -1064,8 +1084,8 @@ def _dispatch(event, payload, plugin_root, host):
                 only a `write_file` whose file still holds exactly its Content is hashed
                 (the observer re-checks that digest); any other edit is recorded as a
                 write of the path with its bytes unknown. Only edits with recorded
-                activity (or that the tracker ignores, which the callback observes too)
-                qualify. Optional work: it runs only in the Stop's last root, so no later
+                activity (or that earn none: tracker-ignored or protected paths, which
+                the callback observes too) qualify. Optional work: it runs only in the Stop's last root, so no later
                 root's required recovery waits on it, and only within the budget left
                 before finalization.
                 """
@@ -1073,12 +1093,15 @@ def _dispatch(event, payload, plugin_root, host):
                     return
                 for found in scan["edits"]:
                     step, path = found["step"], found["path"]
-                    if not edit_target(found, step) or f"{step}:io-observer" in turn["actions"]:
+                    relative = edit_relative(found, step)
+                    if relative is None or edit_unobserved(root, relative) or \
+                            f"{step}:io-observer" in turn["actions"]:
                         continue
                     if any(c in path for c in "\0\r\n") or edit_observed(step):
                         continue
                     credited = turn["actions"].get(f"{step}:{ACTIVITY_HOOK}") == "done"
-                    if not credited and not tracker_ignores(Path(path).relative_to(root).as_posix()):
+                    if not credited and not protected_part(root, relative) and \
+                            not tracker_ignores(relative.as_posix()):
                         continue
                     spare = app_stop_deadline - time.monotonic() - APP_FINALIZE_RESERVE_SECONDS
                     if spare < APP_RECOVERY_OBSERVE_MIN_SECONDS:
@@ -1207,10 +1230,9 @@ def _dispatch(event, payload, plugin_root, host):
                 elif name in EDITS and not payload.get("error") and step.get("status") == "DONE":
                     relative = Path(args["TargetFile"]).relative_to(root)
                     if not protected_part(root, relative):
-                        data.update(tool_name="Write", tool_input={"file_path": args["TargetFile"]}, tool_response={"success": True})
-                        hooks = ["mycelium-activity-tracker.sh"]
-                        apply_hooks(hooks, data, boundary)
-                        hooks = []
+                        apply_hooks([ACTIVITY_HOOK], dict(data, tool_name="Write", tool_input={
+                            "file_path": args["TargetFile"]}, tool_response={"success": True}), boundary)
+                    if not edit_unobserved(root, relative):
                         observe_edit(boundary, args["TargetFile"])
                 elif name == "view_file" and not payload.get("error"):
                     data.update(tool_name="Read", tool_input={"file_path": args["AbsolutePath"]}, tool_response={})
@@ -1426,8 +1448,8 @@ def close_settled_app_edits(cid, root, roots, session, user_step, step, deadline
 
     An edit interval of this session (``user_step < k < step``) is closed here only when
     the store's committed row ``k`` is a terminal, built-in, typed FileEdit for that same
-    step, whose canonical path lies in this root outside the protected directories: the
-    validator Stop recovery uses. The row is read before this close is journaled, and the
+    step, whose canonical path lies in this root outside the directories the observer never
+    walks (``edit_unobserved``): the validator Stop recovery uses. The row is read before this close is journaled, and the
     new call cannot start before its PreToolUse returns, so the edit finished first. The
     close is the edit observation the callback would have made, only later: any call that
     ran beside the edit until now is still listed as overlapping it. As at Stop, the path
@@ -1484,7 +1506,7 @@ def close_settled_app_edits(cid, root, roots, session, user_step, step, deadline
         edited, path = found["step"], found["path"]
         if edited not in open_edits or found["source_step"] != edited or contained_root(path, roots) != root:
             continue
-        if protected_part(root, Path(path).relative_to(root)) or any(c in path for c in "\0\r\n"):
+        if edit_unobserved(root, Path(path).relative_to(root)) or any(c in path for c in "\0\r\n"):
             continue
         if spare() <= 0:
             break
@@ -1571,7 +1593,7 @@ def _pre_tool_use(payload, host, deadline):
         root = contained_root(raw, roots)
         if root is None:
             return []
-        if protected_part(root, Path(raw).relative_to(root)):
+        if edit_unobserved(root, Path(raw).relative_to(root)):
             return []
         targets = [root]
     records = transcript_records(transcript)

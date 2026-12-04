@@ -113,7 +113,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   PreToolUse now first closes this work cycle's earlier edits that the App's
   own conversation store records as completed. It uses the same checks as
   Stop recovery: a DONE, built-in, typed FileEdit for that exact step, in
-  this project and outside `.living`, `.mycelium` and `.agents`. The edit is
+  this project and outside `.living` and `.mycelium`. The edit is
   closed before the new call starts, so that call no longer overlaps it. As
   at Stop, the edited file is hashed only for a `write_file` whose file holds
   exactly its `Content`, and is otherwise recorded as written with its bytes
@@ -131,6 +131,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that is only named `.Living` is observed like any other. The `agy` CLI profile does the
   same from its own store, and an append (whose `Content` is only the added
   text) is always recorded with its bytes unknown.
+- **Antigravity edits under `.agents`, `_agents` or `.agent` no longer let a
+  command beside them claim their bytes.** The adapter gives no activity
+  credit for edits in those folders, and it also skipped observing them, but
+  the command observer still watches them. A command running beside such an
+  App, `agy` or IDE edit then recorded the edit's file as its own sole,
+  current write. Those edits now open and close an observer interval with an
+  edit observation, still without activity credit, so the command's write is
+  `shared`. An App or `agy` edit there that has settled is also closed early
+  at the next PreToolUse, like any other. Edits under `.living` and
+  `.mycelium`, which the observer never walks, are still not observed. No
+  migration is needed.
 
 ## [0.11.0] - 2026-11-29
 
