@@ -331,7 +331,8 @@ LINEAGE_HOOK="$HERE/mycelium-data-lineage-stop.sh"
 # The lineage phase may leave an advisory access note (access_note.py); only
 # the one it writes during this Stop is read.
 ACCESS_NOTE_FILE="$STATE_DIR/access-note.tmp"
-rm -f "$ACCESS_NOTE_FILE" 2>/dev/null || true
+DECLARED_NOTE_FILE="$STATE_DIR/declared-note.tmp"
+rm -f "$ACCESS_NOTE_FILE" "$DECLARED_NOTE_FILE" 2>/dev/null || true
 if [[ -s "$STATE_DIR/mycelium-data-events.tmp" ]]; then
   if [[ ! -x "$LINEAGE_HOOK" ]] \
     || ! printf '%s' "$INPUT" | "$LINEAGE_HOOK"; then
@@ -405,19 +406,48 @@ if [[ -f "$ACCESS_NOTE_FILE" && ! -L "$ACCESS_NOTE_FILE" ]] \
   fi
 fi
 rm -f "$ACCESS_NOTE_FILE" 2>/dev/null || true
+# The advisory declared-steps note (declared_note.py), read the same way: its
+# first line is the note, the rest `key<TAB>path<TAB>sha` lines.
+DECLARED_NOTE=""
+DECLARED_NOTE_KEYS=""
+if [[ -f "$DECLARED_NOTE_FILE" && ! -L "$DECLARED_NOTE_FILE" ]] \
+  && (( $(mycelium_file_size "$DECLARED_NOTE_FILE" 2>/dev/null || echo 99999) < 65536 )); then
+  { IFS= read -r DECLARED_NOTE || true; } < "$DECLARED_NOTE_FILE" 2>/dev/null || DECLARED_NOTE=""
+  if [[ "$DECLARED_NOTE" == "DECLARED STEPS NOTE: "* ]] && (( ${#DECLARED_NOTE} <= 2000 )); then
+    DECLARED_NOTE_KEYS=$(grep $'^key\t' "$DECLARED_NOTE_FILE" 2>/dev/null | cut -f2-) || DECLARED_NOTE_KEYS=""
+  else
+    DECLARED_NOTE=""
+  fi
+fi
+rm -f "$DECLARED_NOTE_FILE" 2>/dev/null || true
+# mycelium__remember_note_keys HELPER CACHE KEYS: record the named keys so the
+# same file at the same content is not named again. The helper writes the
+# cache: a regular file only, through an exclusively created temporary file,
+# under its own deadline. Never fails.
+mycelium__remember_note_keys() {
+  local helper="$1" cache="$2" lines="$3" key="" keys=()
+  [[ -n "$lines" && -n "${MYCELIUM_SHARED_STATE_DIR:-}" \
+    && -d "$MYCELIUM_SHARED_STATE_DIR" ]] || return 0
+  while IFS= read -r key; do
+    [[ -z "$key" ]] || keys+=("$key")
+  done <<< "$lines"
+  python3 "$helper" --remember "$MYCELIUM_SHARED_STATE_DIR/$cache" \
+    ${keys[@]+"${keys[@]}"} >/dev/null 2>&1 || true
+  return 0
+}
 # mycelium_emit_accepted_stop MESSAGE [GAP]: the accepting Stop's output.
 # Everything an accepted Stop says goes to `systemMessage`, on every host:
 # MESSAGE (the routine ".living/ updated" confirmation), GAP (a lineage gap
-# or unrecorded-events warning) and the access note. On Claude,
+# or unrecorded-events warning) and the access and declared-steps notes. On Claude,
 # `additionalContext` on a Stop makes the model take another turn; a live run
 # showed that turn opening a new transaction whose fallback handoff replaced
 # the one just accepted. A Stop that finalized a transaction has already
 # written GAP into its session log and published handoff, which the next
-# session reads. A Stop with none of these stays silent. The note's keys are
-# then remembered so the same script at the same content is not named again.
+# session reads. A Stop with none of these stays silent. The notes' keys are
+# then remembered so the same file at the same content is not named again.
 # Never fails.
 mycelium_emit_accepted_stop() {
-  local message="$1" gap="${2:-}" seen="" escaped="" user=""
+  local message="$1" gap="${2:-}" escaped="" user=""
   # One line per part: Claude Code shows each line of a Stop's
   # `systemMessage` as its own "Stop says:" line, so a blank separator line
   # would show as an empty one.
@@ -428,6 +458,9 @@ mycelium_emit_accepted_stop() {
   if [[ -n "$ACCESS_NOTE" ]]; then
     user="${user:+$user$'\n'}$ACCESS_NOTE"
   fi
+  if [[ -n "$DECLARED_NOTE" ]]; then
+    user="${user:+$user$'\n'}$DECLARED_NOTE"
+  fi
   if [[ -n "$user" ]]; then
     escaped=$(mycelium_json_dumps_stdin "$user" 2>/dev/null) || return 0
     [[ -n "$escaped" ]] || return 0
@@ -435,18 +468,15 @@ mycelium_emit_accepted_stop() {
   else
     return 0
   fi
-  [[ -n "$ACCESS_NOTE" ]] || return 0
-  # The helper writes the cache: a regular file only, through an exclusively
-  # created temporary file, under its own deadline.
-  if [[ -n "$ACCESS_NOTE_KEYS" && -n "${MYCELIUM_SHARED_STATE_DIR:-}" \
-    && -d "$MYCELIUM_SHARED_STATE_DIR" ]]; then
-    local keys=()
-    while IFS= read -r seen; do
-      [[ -z "$seen" ]] || keys+=("$seen")
-    done <<< "$ACCESS_NOTE_KEYS"
-    python3 "${MYCELIUM_ACCESS_NOTE_HELPER:-$HERE/../scripts/access_note.py}" \
-      --remember "$MYCELIUM_SHARED_STATE_DIR/access-note-seen.tsv" \
-      ${keys[@]+"${keys[@]}"} >/dev/null 2>&1 || true
+  if [[ -n "$ACCESS_NOTE" ]]; then
+    mycelium__remember_note_keys \
+      "${MYCELIUM_ACCESS_NOTE_HELPER:-$HERE/../scripts/access_note.py}" \
+      access-note-seen.tsv "$ACCESS_NOTE_KEYS"
+  fi
+  if [[ -n "$DECLARED_NOTE" ]]; then
+    mycelium__remember_note_keys \
+      "${MYCELIUM_DECLARED_NOTE_HELPER:-$HERE/../scripts/declared_note.py}" \
+      declared-note-seen.tsv "$DECLARED_NOTE_KEYS"
   fi
   return 0
 }

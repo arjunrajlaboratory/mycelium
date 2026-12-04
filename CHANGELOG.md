@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Stop names files no declared step lists.** In a repository that chose
+  Snakemake or DVC, an accepting Stop adds an advisory `DECLARED STEPS
+  NOTE` naming files this session's commands wrote that git does not
+  ignore and no declared step's record lists with those bytes: export a
+  declared run not yet exported, produce a kept result through a rule or
+  stage, or ignore scratch such as logs and benchmarks. It never blocks,
+  skips the workflow files and Mycelium's own, says nothing when it cannot
+  judge (a write seen alongside another command, a moved file, a file
+  changed since it was written, an unreadable or missing record), and names
+  each file once at the same content.
 - **Declared workflow steps reach Mycelium's lineage record.** In a
   repository that runs its analysis through Snakemake or DVC,
   `export_declared_steps.py` translates the tool's own record (Snakemake's
