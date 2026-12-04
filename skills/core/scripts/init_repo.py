@@ -341,20 +341,84 @@ def refresh_generated_guidance(content: str, canonical: str) -> str:
     # line: replacing the whole post-action section would overwrite repository
     # customizations, while leaving the legacy shared path contradicts the
     # session-scoped path injected by SessionStart.
-    session_summary_prefix = "10. **Session summary**:"
-    canonical_lines = canonical.splitlines(keepends=True)
-    replacement_lines = [
-        line for line in canonical_lines if line.startswith(session_summary_prefix)
-    ]
-    if len(replacement_lines) != 1:
-        return refreshed
+    refreshed = _refresh_exact_line(refreshed, canonical, "10. **Session summary**:")
 
-    current_lines = refreshed.splitlines(keepends=True)
+    # The workflow-tool rule must reach repositories initialized before it
+    # existed: a session that never loads the analyze skill otherwise keeps
+    # results without the repository ever choosing a tool.
+    return _insert_workflow_rule(refreshed, canonical)
+
+
+_WORKFLOW_RULE_PREFIX = "- **Use the repository's workflow tool for kept results.**"
+_RUN_SH_RULE_PREFIX = "- Every analysis must have a `run.sh` or `run.py`"
+
+
+def _refresh_exact_line(content: str, canonical: str, prefix: str) -> str:
+    """Replace the one line starting with `prefix` by the canonical line."""
+    replacement = [
+        line for line in canonical.splitlines(keepends=True) if line.startswith(prefix)
+    ]
+    if len(replacement) != 1:
+        return content
+    current_lines = content.splitlines(keepends=True)
     for index, line in enumerate(current_lines):
-        if line.startswith(session_summary_prefix):
-            current_lines[index] = replacement_lines[0]
+        if line.startswith(prefix):
+            current_lines[index] = replacement[0]
             return "".join(current_lines)
-    return refreshed
+    return content
+
+
+def _unfenced_lines(lines: list[str]) -> list[tuple[int, str]]:
+    """Return `(index, line)` for lines outside CommonMark code fences.
+
+    A fence opens with three or more backticks or tildes and closes only with
+    a run of the same character at least as long, so a four-backtick example
+    that shows a three-backtick block stays one fence.
+    """
+    out: list[tuple[int, str]] = []
+    fence_char = ""
+    fence_len = 0
+    for index, line in enumerate(lines):
+        stripped = line.lstrip(" ")
+        indent = len(line) - len(stripped)
+        run_char = stripped[:1]
+        run_len = len(stripped) - len(stripped.lstrip(run_char)) if run_char in ("`", "~") else 0
+        if not fence_char:
+            if indent <= 3 and run_len >= 3:
+                fence_char, fence_len = run_char, run_len
+                continue
+            out.append((index, line))
+        elif (
+            indent <= 3
+            and run_char == fence_char
+            and run_len >= fence_len
+            and not stripped[run_len:].strip()
+        ):
+            fence_char, fence_len = "", 0
+    return out
+
+
+def _insert_workflow_rule(content: str, canonical: str) -> str:
+    """Insert the workflow-tool rule after the generated run.sh rule.
+
+    Insert only: a repository that already has the rule, edited or not,
+    keeps its text. Insert only when the run.sh rule appears exactly once
+    outside code fences, verbatim, so authored examples are never rewritten.
+    """
+    canonical_lines = canonical.splitlines(keepends=True)
+    rule = [line for line in canonical_lines if line.startswith(_WORKFLOW_RULE_PREFIX)]
+    anchor = [line for line in canonical_lines if line.startswith(_RUN_SH_RULE_PREFIX)]
+    if len(rule) != 1 or len(anchor) != 1:
+        return content
+    current_lines = content.splitlines(keepends=True)
+    live = _unfenced_lines(current_lines)
+    if any(line.startswith(_WORKFLOW_RULE_PREFIX) for _, line in live):
+        return content
+    matches = [index for index, line in live if line == anchor[0]]
+    if len(matches) != 1:
+        return content
+    current_lines.insert(matches[0] + 1, rule[0])
+    return "".join(current_lines)
 
 
 def create_agent_guidance(target_dir: Path):
@@ -1565,8 +1629,12 @@ def main():
         "  3. Choose the scientific linters (ask the user; recommend yes): "
         "see the core skill's linter step"
     )
-    print("  4. Run validate_structure.py to confirm setup")
-    print("  5. Start working — the repo is now alive!")
+    print(
+        "  4. Offer a workflow tool (Snakemake, DVC, or neither): "
+        "see the core skill's workflow step"
+    )
+    print("  5. Run validate_structure.py to confirm setup")
+    print("  6. Start working — the repo is now alive!")
 
 
 if __name__ == "__main__":

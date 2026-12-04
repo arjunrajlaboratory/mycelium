@@ -153,6 +153,21 @@ step record in the shape of App 2.31.0, which live audits confirmed on App
 you rely on it. See the [App section](docs/antigravity-ide.md#standalone-antigravity-app-separate-profile)
 for updates, removal and limitations.
 
+**Antigravity CLI (`agy`, development preview, separate profile):**
+
+The CLI package is also workspace-local, with its own profile:
+
+```bash
+python3 tools/antigravity.py install --profile cli \
+  --destination /absolute/project/.agents/plugins/mycelium --python /absolute/python3
+python3 tools/antigravity.py doctor --profile cli \
+  --destination /absolute/project/.agents/plugins/mycelium
+```
+
+Run `agy --sandbox` from the project and ask it to set up Mycelium. Then rerun
+`doctor` with `--workspace /absolute/project` to confirm opt-in. See the [CLI section](docs/antigravity-ide.md#antigravity-cli-agy-separate-profile)
+for its limits.
+
 **Antigravity IDE (development preview):**
 
 From a clone of this repository, with Python 3.11 or newer:
@@ -180,11 +195,27 @@ memory layer, canonical `MYCELIUM.md` guidance, and thin `CLAUDE.md` and
 `AGENTS.md` adapters. **Core convention packs** (`robust-analysis`,
 `report-generator`, and `idea-generator`) are installed automatically.
 
+Setup also offers a declared workflow tool for analysis steps: Snakemake, DVC,
+or neither. With one chosen, results that are kept come from steps whose
+inputs and outputs are declared and that are run through the tool, so what a
+result depends on is stated, and only out-of-date steps rerun. The answer is
+recorded in `.living/workflow.json`; see
+[`workflow-guide.md`](skills/core/references/workflow-guide.md).
+
 Setup also asks whether the project should use Mycelium's scientific linters
 ([`scilintr`](https://github.com/arjunrajlaboratory/scilintr) for Python and R
 analysis code, `scitexlintr` for reports), recommends yes, and installs them on
 yes. The answer is recorded in `.living/linters.json`; projects set up earlier
 are asked the first time an analysis or report runs.
+
+Setup also strongly recommends enabling the **Claim Ledger** (`.living/claims.json`,
+see [`skills/core/references/claim-ledger.md`](skills/core/references/claim-ledger.md)),
+which tracks reviewed scientific conclusions, upstream script/table/data-asset
+staleness, human-accepted `contingent` caveats, and crystallization gates so
+unreviewed or invalidated conclusions are not silently promoted into
+`.living/findings/`. Existing projects without `.living/claims.json` continue
+unchanged and are prompted once when starting a multi-conclusion analysis,
+report, or findings crystallization.
 
 **Codex hook approval:** if you did not approve the plugin hooks during
 installation, trust all eight Mycelium command hooks now with the four steps
@@ -303,6 +334,7 @@ project-root/
 ├── .claude/settings.local.json   # Claude hook registrations
 ├── .living/                      # The memory layer
 │   ├── INDEX.md                  # Knowledge summary with cluster routing
+│   ├── claims.json               # Claim ledger (strongly recommended): reviewed conclusions & staleness DAG
 │   ├── decisions.md              # Why choices were made
 │   ├── learnings.md              # Gotchas, surprises, insights
 │   ├── conventions.md            # Project-specific conventions (crystallized from learnings)
@@ -340,7 +372,7 @@ Mycelium ships nine hook scripts and registers the supported subset for each hos
 | `mycelium-stop-check.sh` | Stop | Serializes data-lineage consolidation, auto-finalizes session logs, blocks session end if `.living/` wasn't updated after significant work, reminds about session summary |
 | `mycelium-io-observer.sh` | PreToolUse (shell, file edits); PostToolUse (file edits; Claude also PostToolUseFailure) | Before each shell call, takes a stat snapshot of the watched repository scope; the shell PostToolUse (and, on Claude, PostToolUseFailure) diffs it to record which files were created, modified, or deleted during the call, for data lineage. These are changes observed while the call ran, not proof that it caused them; overlapping hooked calls are flagged. File-edit calls are only journaled (start and end), so overlapping calls can be flagged; they get no snapshot. Silent; never blocks a tool call. |
 | `mycelium-data-tracker.sh` | PostToolUse (shell; Claude also PostToolUseFailure) | Captures analysis data-lineage events, joining each with the file observation for that call |
-| `mycelium-antigravity-pre.sh` | PreToolUse (Antigravity IDE and App: `run_command`, file edits) | Runs the I/O observer's pre-snapshot through the Antigravity adapter, then always prints `{"decision": "allow"}` (which defers to the host's own approval policy) and exits 0, even if the observer crashes or hangs (a watchdog ends it in about 2 s). Never approves, denies or rewrites a call. |
+| `mycelium-antigravity-pre.sh` | PreToolUse (Antigravity IDE, App and CLI: `run_command`, file edits) | Runs the I/O observer's pre-snapshot through the Antigravity adapter, then always prints `{"decision": "allow"}` (which defers to the host's own approval policy) and exits 0, even if the observer crashes or hangs (a watchdog ends it in about 2 s). Never approves, denies or rewrites a call. |
 | `mycelium-data-lineage-stop.sh` | Internal Stop phase | Consolidates session data-lineage events synchronously inside `mycelium-stop-check.sh`; it is not registered as a sibling command hook |
 
 Each identified Claude Code or Codex root receives a private runtime directory

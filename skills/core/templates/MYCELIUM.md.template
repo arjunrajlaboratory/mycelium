@@ -44,6 +44,7 @@ No domain conventions installed yet. Install with mycelium's `install-convention
 ├── todo/               — Future work items and ideas (see todo/TODO_REGISTRY.md)
 └── .living/            — Repository memory layer
     ├── INDEX.md                    — Auto-regenerated knowledge map (read first)
+    ├── claims.json                 — Claim ledger (strongly recommended): reviewed conclusions, DAG staleness, contingent caveats
     ├── decisions.md
     ├── learnings.md
     ├── conventions.md              — Repo-specific overrides
@@ -82,6 +83,8 @@ No domain conventions installed yet. Install with mycelium's `install-convention
 - **Do not subset data** without explicit user confirmation and justification
 - Use marimo for exploration (start from `$(cat .mycelium/plugin-root)/skills/core/templates/marimo-notebook-header.py`), Python scripts for reproducible pipelines
 - Every analysis must have a `run.sh` or `run.py` that reproduces final outputs
+- **Use the repository's workflow tool for kept results.** Once per session, before running analysis code, run `python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/setup_workflow.py" status` from the repository root. Exit 2 means the repository has not chosen between Snakemake, DVC, and neither: ask the user and follow the instructions it prints before you keep any result. With Snakemake or DVC, ask before the repository's first run through the tool, and have every kept result come from a declared step run through it, as `$(cat .mycelium/plugin-root)/skills/core/references/workflow-guide.md` describes
+- **Maintain `.living/claims.json` (strongly recommended)** for multi-conclusion or multi-session analyses (`$(cat .mycelium/plugin-root)/skills/core/references/claim-ledger.md`): anchor conclusions (`<!-- claim:C1 -->`), run `python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/claim_ledger.py" plan-review --analysis-dir analysis/<name> --write` before `/mycelium:review`, and run `python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/claim_ledger.py" gate-crystallize <ids>` before promoting findings to `.living/findings/`
 
 ### After Every Significant Action (Post-Action Hook Protocol)
 
@@ -174,6 +177,7 @@ When using subagent-driven development (main context coordinates, subagents impl
 |------|---------|
 | `ENVIRONMENTS_INSTALLATIONS.md` | How to set up the environment |
 | `.living/INDEX.md` | Auto-regenerated knowledge map — entry point for `.living/` |
+| `.living/claims.json` | Claim ledger (strongly recommended) — reviewed conclusions, staleness DAG, contingent caveats, crystallization gate |
 | `.living/decisions.md` | Why choices were made |
 | `.living/learnings.md` | Accumulated insights and gotchas |
 | `.living/conventions.md` | Repo-specific convention overrides |

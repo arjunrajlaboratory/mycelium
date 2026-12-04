@@ -21,10 +21,11 @@ INPUT=$(cat)
 
 mycelium_payload_preload INPUT 'edit:' 'get:cwd' 'opt:session_id'
 
-# Optional structured batch (Antigravity App Stop recovery only): tool_input.file_paths
-# plus mycelium_activity_batch {id, count, sha256}. Batch mode is selected only by
-# the App adapter, which sets MYCELIUM_ANTIGRAVITY_ACTIVITY_BATCH=1 for that one
-# call under MYCELIUM_HOOK_HOST=antigravity-app. Payload text never selects it, so
+# Optional structured batch (Antigravity App or CLI Stop recovery only):
+# tool_input.file_paths plus mycelium_activity_batch {id, count, sha256}. Batch mode
+# is selected only by the App or CLI adapter, which sets
+# MYCELIUM_ANTIGRAVITY_ACTIVITY_BATCH=1 for that one call under
+# MYCELIUM_HOOK_HOST=antigravity-app or antigravity-cli. Payload text never selects it, so
 # a Claude or Codex edit that mentions the field name is tracked like any other.
 # Every entry must already be an exact canonical eligible path inside the
 # repository; the whole batch is refused before any state change otherwise. An
@@ -34,7 +35,7 @@ BATCH=0
 BATCH_ACK=""
 BATCH_COUNT=0
 if [[ "${MYCELIUM_ANTIGRAVITY_ACTIVITY_BATCH:-}" == "1" \
-  && "$(mycelium_hook_host)" == "antigravity-app" ]]; then
+  && ( "$(mycelium_hook_host)" == "antigravity-app" || "$(mycelium_hook_host)" == "antigravity-cli" ) ]]; then
   BATCH=1
 fi
 batch_fail() {

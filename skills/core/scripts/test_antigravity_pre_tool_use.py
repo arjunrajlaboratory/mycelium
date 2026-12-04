@@ -1118,3 +1118,598 @@ def test_edit_post_after_its_interval_expired_claims_no_bytes(tmp_path):
     for obs in edits:
         assert all(w["after"]["sha256"] is None for w in obs["changes"]["edited"]), obs
         assert "single_path" not in obs, obs
+
+
+# ---- Write a script, then run it: the App's edit callback always finds its row running ---------
+#
+# Live App 2.36.0 (audits ag-0.11.0-1 and -2): every write_file/edit_file PostToolUse found its
+# step row still RUNNING, so the edit's interval stayed open until Stop recovery. The command that
+# ran the script next was therefore journaled beside the edit, and its output got `shared`
+# attribution. The App's store showed each edit DONE before that command's PreToolUse.
+
+SCRIPT = ("import csv\nrows = list(csv.reader(open('data/x.csv')))\n"
+          "open('out.csv', 'w').write('rows\\n%d\\n' % len(rows))\n")
+
+
+def _write_script(app_project, *, step=7, name="write_file", done=True, row=None, on_disk=SCRIPT,
+                  host=ag.APP_HOST, args=None):
+    """Step STEP edits analysis.py; its callback finds the row RUNNING (as in every live App run).
+    With DONE the row is then committed (before the next call's Pre), else it stays RUNNING."""
+    from test_antigravity_app_native import edit_payload, replace_args
+    from antigravity_app_store import EDIT_EDIT, EDIT_OVERWRITE
+    home, repo, payload, db, session = app_project
+    script = repo / "analysis.py"
+    if args is None:
+        args = (replace_args(str(script)) if name == "edit_file" else
+                {"Path": str(script), "Content": SCRIPT, "Overwrite": True})
+    shape = dict(name=name, args=args, call_id=f"call-edit-{step}",
+                 kind=EDIT_EDIT if name == "edit_file" else EDIT_OVERWRITE)
+    call = {"stepIdx": step, "toolCall": {"name": name, "args": args}}
+    ag.pre_tool_use(dict(payload, **call), host)
+    db.put(step, edit_payload(str(script), step=step, status=2, **shape))
+    ag.dispatch("PostToolUse", dict(payload, error="", **call), host=host)
+    script.write_text(on_disk)
+    if done:
+        db.put(step, row if row is not None else edit_payload(str(script), step=step, **shape))
+    return call
+
+
+def _run_script(app_project, *, step=9, between=None, host=ag.APP_HOST):
+    from test_antigravity_app_native import command_payload
+    home, repo, payload, db, session = app_project
+    call = app_command_call(step)
+    ag.pre_tool_use(dict(payload, **call), host)
+    if between:
+        between()
+    run_analysis(repo)
+    db.put(step, command_payload(str(repo), step=step, command="python3 analysis.py", call_id=f"call-{step}"))
+    ag.dispatch("PostToolUse", dict(payload, error="", **call), host=host)
+    observations = io._read_lines(io.observations_path(repo / ".mycelium", host, session))
+    (command,) = [o for o in observations if o["observation_id"] == f"{host}:{ag.observer_call_id(step)}"]
+    return command, observations
+
+
+def _edit_observations(observations, step=7, host=ag.APP_HOST):
+    return [o for o in observations if o["observation_id"] == f"{host}:{ag.observer_call_id(step)}"]
+
+
+def test_app_script_written_then_run_gives_its_output_a_sole_certain_producer(app_project):
+    home, repo, payload, db, session = app_project
+    _write_script(app_project)
+    command, observations = _run_script(app_project)
+    assert (command["status"], command["overlapping"]) == ("no-known-overlap", []), command
+    (edit,) = _edit_observations(observations)
+    assert (edit["status"], edit["outcome"], edit.get("single_path")) == ("edit", "success", True), edit
+    (written,) = edit["changes"]["edited"]
+    assert written["path"] == "analysis.py"
+    import hashlib
+    assert written["after"]["sha256"] == hashlib.sha256(SCRIPT.encode()).hexdigest()  # Content, proven
+    # The edit closed before the command's interval opened, in the journal's own order.
+    assert edit["journal"]["post_seq"] < command["journal"]["pre_seq"], (edit["journal"], command["journal"])
+    write = index_status(repo, "out.csv")
+    assert (write["attribution"], write["record"]["status"]) == ("sole", "current-in-record"), write
+    # Stop recovery credits the edit's activity but never observes it a second time.
+    append(Path(payload["transcriptPath"]), step_index=9, source="MODEL", type="GENERIC", status="DONE")
+    ag.dispatch("Stop", _stop(payload), host=ag.APP_HOST)
+    observations = io._read_lines(io.observations_path(repo / ".mycelium", ag.APP_HOST, session))
+    assert len(_edit_observations(observations)) == 1
+    assert _native_state(repo)["turns"]["0"]["actions"].get(f"7:{ag.ACTIVITY_HOOK}") == "done"
+    write = index_status(repo, "out.csv")
+    assert (write["attribution"], write["record"]["status"]) == ("sole", "current-in-record"), write
+
+
+def test_app_edit_file_closed_at_the_next_pre_records_its_bytes_unknown(app_project):
+    """No Content digest ties an edit_file to bytes: its path is recorded as written, unhashed,
+    as Stop recovery would. The command's output still gets its sole producer."""
+    home, repo, payload, db, session = app_project
+    _write_script(app_project, name="edit_file")
+    command, observations = _run_script(app_project)
+    assert command["status"] == "no-known-overlap", command
+    (edit,) = _edit_observations(observations)
+    assert edit["changes"]["edited"] == [{"path": "analysis.py", "after": {"sha256": None,
+                                                                           "hash_status": "unavailable"}}]
+    write = index_status(repo, "out.csv")
+    assert (write["attribution"], write["record"]["status"]) == ("sole", "current-in-record"), write
+
+
+def test_app_write_file_whose_file_no_longer_holds_its_content_is_closed_with_bytes_unknown(app_project):
+    home, repo, payload, db, session = app_project
+    _write_script(app_project, on_disk=SCRIPT + "# changed by something else\n")
+    command, observations = _run_script(app_project)
+    (edit,) = _edit_observations(observations)
+    assert edit["changes"]["edited"][0]["after"]["sha256"] is None, edit
+    assert command["status"] == "no-known-overlap", command
+
+
+@pytest.mark.parametrize("case", ["still-running", "failed", "outside-root", "protected", "other-step",
+                                  "unrecognised-shape", "no-time", "protected-case-alias"])
+def test_app_edit_not_proven_done_before_the_next_pre_keeps_the_command_shared(app_project, monkeypatch, case):
+    """Only the App's own record of a completed, verified edit of this root closes it early (the
+    store's Path is authoritative, as for Stop recovery). Anything else leaves the interval
+    open, and the command that ran beside it stays `shared`."""
+    from test_antigravity_app_native import edit_payload
+    home, repo, payload, db, session = app_project
+    script = repo / "analysis.py"
+    args = {"Path": str(script), "Content": SCRIPT, "Overwrite": True}
+    outside, protected = str(home / "elsewhere.py"), str(repo / ".living/notes.md")
+    alias = str(repo / ".Living/notes.md")  # `.living` on a case-insensitive volume
+    rows = {"failed": edit_payload(str(script), step=7, status=7, result=False, args=args),
+            "protected-case-alias": edit_payload(alias, step=7, args=dict(args, Path=alias)),
+            "outside-root": edit_payload(outside, step=7, args=dict(args, Path=outside)),
+            "protected": edit_payload(protected, step=7, args=dict(args, Path=protected)),
+            "other-step": edit_payload(str(script), step=6, args=args),
+            "unrecognised-shape": edit_payload(str(script), step=7, args=dict(args, Mode="x"))}
+    if case == "no-time":
+        monkeypatch.setattr(ag, "APP_PRE_EDIT_CLOSE_RESERVE_SECONDS", ag.PRE_TOOL_SECONDS)
+    if case == "protected-case-alias" and not _case_insensitive(repo):
+        pytest.skip("`.Living` aliases `.living` only on a case-insensitive volume")
+    _write_script(app_project, done=case != "still-running", row=rows.get(case))
+    command, observations = _run_script(app_project)
+    assert [o["call"] for o in command["overlapping"]] == [ag.observer_call_id(7)], command
+    assert _edit_observations(observations) == []
+    assert index_status(repo, "out.csv")["attribution"] == "shared"
+
+
+def test_app_edit_closed_only_in_its_own_work_cycle_and_root(app_project):
+    """An open edit of another session (an earlier work cycle) is never closed by this one's Pre."""
+    home, repo, payload, db, session = app_project
+    state_dir = repo / ".mycelium"
+    io.pre(state_dir, host=ag.APP_HOST, session="a-different-session", call_id=ag.observer_call_id(7),
+           tool="Write", repo_root=repo)
+    from test_antigravity_app_native import edit_payload
+    db.put(7, edit_payload(str(repo / "analysis.py"), step=7))
+    command, observations = _run_script(app_project)
+    assert [o["call"] for o in command["overlapping"]] == [ag.observer_call_id(7)], command
+    assert _edit_observations(observations) == []  # nor closed under this session's name
+
+
+def test_ide_pre_never_reads_an_app_store(project, monkeypatch):
+    home, repo = project
+    transcript, payload = native(home, repo)
+    ag.dispatch("PreInvocation", payload)
+    monkeypatch.setattr(ag.app_store, "recover_edits", lambda *a, **k: pytest.fail("IDE read the App store"))
+    ag.pre_tool_use(dict(payload, stepIdx=1, toolCall={"name": "write_to_file", "args": {
+        "TargetFile": str(repo / "analysis.py")}}))
+    ag.pre_tool_use(dict(payload, **command_call(repo, 2)))
+
+
+def test_app_late_edit_callback_after_an_early_close_credits_activity_without_a_second_observation(app_project):
+    from test_antigravity_app_native import edit_payload
+    from antigravity_app_store import EDIT_OVERWRITE
+    home, repo, payload, db, session = app_project
+    call = _write_script(app_project)
+    _run_script(app_project)
+    (repo / "analysis.py").write_text("bytes from a later call\n")
+    # The callback is redelivered once the row is committed: activity credit only.
+    ag.dispatch("PostToolUse", dict(payload, error="", **call), host=ag.APP_HOST)
+    assert _native_state(repo)["turns"]["0"]["actions"].get(f"7:{ag.ACTIVITY_HOOK}") == "done"
+    observations = io._read_lines(io.observations_path(repo / ".mycelium", ag.APP_HOST, session))
+    (edit,) = _edit_observations(observations)
+    import hashlib
+    assert edit["changes"]["edited"][0]["after"]["sha256"] == hashlib.sha256(SCRIPT.encode()).hexdigest()
+
+
+def test_app_sequential_edits_are_each_closed_by_the_next_calls_pre(app_project):
+    """Live run ag-0.11.0-2, turn 135: three edit_file steps, then the command that ran them."""
+    from test_antigravity_app_native import edit_payload, replace_args
+    from antigravity_app_store import EDIT_EDIT
+    home, repo, payload, db, session = app_project
+    for step in (5, 6, 7):
+        target = repo / f"part{step}.py"
+        args = replace_args(str(target))
+        call = {"stepIdx": step, "toolCall": {"name": "edit_file", "args": args}}
+        ag.pre_tool_use(dict(payload, **call), ag.APP_HOST)
+        row = dict(name="edit_file", args=args, kind=EDIT_EDIT, call_id=f"call-edit-{step}")
+        db.put(step, edit_payload(str(target), step=step, status=2, **row))
+        ag.dispatch("PostToolUse", dict(payload, error="", **call), host=ag.APP_HOST)
+        target.write_text("new text\n")
+        db.put(step, edit_payload(str(target), step=step, **row))
+    command, observations = _run_script(app_project, step=9)
+    assert command["status"] == "no-known-overlap", command
+    edits = {o["observation_id"]: o for o in observations if o["status"] == "edit"}
+    assert sorted(edits) == [f"{ag.APP_HOST}:{ag.observer_call_id(s)}" for s in (5, 6, 7)]
+    # Each was closed by the next call's Pre, so the edits do not overlap one another either.
+    assert all(o["overlapping"] == [] for o in edits.values()), edits
+    write = index_status(repo, "out.csv")
+    assert (write["attribution"], write["record"]["status"]) == ("sole", "current-in-record"), write
+
+
+def test_app_wrapper_closes_the_settled_edit_within_its_bound_and_still_answers_allow(app_project):
+    home, repo, payload, db, session = app_project
+    _write_script(app_project)
+    call = app_command_call(9)
+    result, elapsed = run_wrapper(json.dumps(dict(payload, **call)), host=ag.APP_HOST, env={"HOME": str(home)})
+    assert (result.returncode, result.stdout) == (0, ALLOW) and elapsed < HARD_BOUND
+    journal = io._read_lines(repo / ".mycelium/io/calls.ndjson")
+    order = [(r["ev"], r["call"]) for r in journal if r.get("ev") in ("pre", "post")]
+    assert order[-2:] == [("post", ag.observer_call_id(7)), ("pre", ag.observer_call_id(9))], order
+    assert list((repo / ".mycelium/io/pre").rglob("*.snap")), "the command's own snapshot was still taken"
+
+
+def test_app_append_closed_at_the_next_pre_records_its_bytes_unknown(app_project):
+    """#192's exact append shape: Content is only the appended text, so it proves no bytes."""
+    home, repo, payload, db, session = app_project
+    script = repo / "analysis.py"
+    _write_script(app_project, args={"Path": str(script), "Content": "# appended\n", "Append": True},
+                  on_disk=SCRIPT + "# appended\n")
+    command, observations = _run_script(app_project)
+    assert command["status"] == "no-known-overlap", command
+    (edit,) = _edit_observations(observations)
+    assert edit["changes"]["edited"][0]["after"]["sha256"] is None, edit
+    write = index_status(repo, "out.csv")
+    assert (write["attribution"], write["record"]["status"]) == ("sole", "current-in-record"), write
+
+
+@pytest.fixture
+def cli_project(project):
+    from test_antigravity_cli import CLI_ROOT, CliStore
+    from test_antigravity_app import CID as CLI_CID
+    home, repo = project
+    transcript, payload = native(home, repo, parts=CLI_ROOT, cid=CLI_CID)
+    ag.dispatch("PreInvocation", payload, host=ag.CLI_HOST)
+    db = CliStore(home, cid=CLI_CID)
+    yield home, repo, payload, db, f"{CLI_CID}-turn-0"
+    db.close()
+
+
+def test_cli_script_written_then_run_reads_the_cli_store_only(cli_project):
+    """The CLI host closes a settled edit from its own store, never the App's."""
+    home, repo, payload, db, session = cli_project
+    _write_script(cli_project, host=ag.CLI_HOST)
+    command, observations = _run_script(cli_project, host=ag.CLI_HOST)
+    assert command["status"] == "no-known-overlap", command
+    assert len(_edit_observations(observations, host=ag.CLI_HOST)) == 1
+    write = index_status(repo, "out.csv")
+    assert (write["attribution"], write["record"]["status"]) == ("sole", "current-in-record"), write
+
+
+# ---- Review round: bounds, exact steps, publish-once ----------------------------------------
+
+
+def test_app_append_whose_file_holds_only_the_appended_text_still_records_its_bytes_unknown(app_project):
+    """An append to an empty file leaves exactly its Content on disk; that is still no proof."""
+    home, repo, payload, db, session = app_project
+    script = repo / "analysis.py"
+    _write_script(app_project, args={"Path": str(script), "Content": "# appended\n", "Append": True},
+                  on_disk="# appended\n")
+    ag.pre_tool_use(dict(payload, **app_command_call(9)), ag.APP_HOST)
+    observations = io._read_lines(io.observations_path(repo / ".mycelium", ag.APP_HOST, session))
+    (edit,) = _edit_observations(observations)
+    assert edit["changes"]["edited"][0]["after"]["sha256"] is None, edit
+
+
+def test_app_edit_under_a_nested_root_is_not_closed_for_the_outer_root(app_project):
+    from test_antigravity_app import CID
+    from test_antigravity_app_native import edit_payload
+    home, repo, payload, db, session = app_project
+    (root,) = ag.roots_for(payload)
+    inner = root / "sub"
+    inner.mkdir()
+    target = inner / "analysis.py"
+    args = {"Path": str(target), "Content": SCRIPT, "Overwrite": True}
+    ag.pre_tool_use(dict(payload, stepIdx=7, toolCall={"name": "write_file", "args": args}), ag.APP_HOST)
+    target.write_text(SCRIPT)
+    db.put(7, edit_payload(str(target), step=7, args=args))
+    deadline = time.monotonic() + ag.PRE_TOOL_SECONDS
+    assert ag.close_settled_app_edits(CID, root, [root, inner], session, 0, 9, deadline) == []
+    assert ag.close_settled_app_edits(CID, root, [root], session, 0, 9, deadline) == [7]
+
+
+def test_app_late_callback_after_an_early_close_whose_observation_was_lost_adds_none(app_project, monkeypatch):
+    """The early close reached the journal but its observation append failed. The late callback
+    must not close the edit again: it would hash the file now, after the command rewrote it, and
+    reuse the early journal end (first post wins), claiming the command's bytes as the edit's."""
+    home, repo, payload, db, session = app_project
+    call = _write_script(app_project, name="edit_file")
+    real = io.append_line
+
+    def lose_edit_observations(path, record, **kwargs):
+        if record.get("status") == "edit":
+            raise OSError("disk full")
+        return real(path, record, **kwargs)
+
+    monkeypatch.setattr(io, "append_line", lose_edit_observations)
+    ag.pre_tool_use(dict(payload, **app_command_call(9)), ag.APP_HOST)
+    monkeypatch.setattr(io, "append_line", real)
+    (repo / "analysis.py").write_text("bytes the command wrote\n")
+    ag.dispatch("PostToolUse", dict(payload, error="", **call), host=ag.APP_HOST)
+    assert _native_state(repo)["turns"]["0"]["actions"].get(f"7:{ag.ACTIVITY_HOOK}") == "done"
+    observations = io._read_lines(io.observations_path(repo / ".mycelium", ag.APP_HOST, session))
+    assert _edit_observations(observations) == []
+    journal = io._read_lines(repo / ".mycelium/io/calls.ndjson")
+    assert [r["ev"] for r in journal if r.get("call") == ag.observer_call_id(7)] == ["pre", "post"]
+
+
+def test_app_two_closers_racing_for_one_edit_publish_once(app_project, monkeypatch):
+    """A parallel PreToolUse (or the late callback) closes the edit between this close's check
+    and its post: the journal's `once` makes the second post a no-op."""
+    from test_antigravity_app import CID
+    home, repo, payload, db, session = app_project
+    _write_script(app_project)
+    (root,) = ag.roots_for(payload)
+    real = io.post
+
+    def racing(*args, **kwargs):
+        monkeypatch.setattr(io, "post", real)
+        real(*args, **dict(kwargs, expected_sha256=None, bytes_unknown=True))  # the other closer
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(io, "post", racing)
+    deadline = time.monotonic() + ag.PRE_TOOL_SECONDS
+    assert ag.close_settled_app_edits(CID, root, [root], session, 0, 9, deadline) == []
+    observations = io._read_lines(io.observations_path(repo / ".mycelium", ag.APP_HOST, session))
+    (edit,) = _edit_observations(observations)
+    assert edit["changes"]["edited"][0]["after"]["sha256"] is None  # the first closer's record
+    journal = io._read_lines(repo / ".mycelium/io/calls.ndjson")
+    assert [r["ev"] for r in journal if r.get("call") == ag.observer_call_id(7)] == ["pre", "post"]
+
+
+def test_app_early_close_bounds_its_store_copy_by_the_spare_time(app_project, monkeypatch):
+    home, repo, payload, db, session = app_project
+    _write_script(app_project)
+    seen = []
+    real = ag.app_store._copy
+    monkeypatch.setattr(ag.app_store, "_copy", lambda s, t, d: (seen.append(d), real(s, t, d))[1])
+    deadline = time.monotonic() + ag.PRE_TOOL_SECONDS
+    ag.pre_tool_use(dict(payload, **app_command_call(9)), ag.APP_HOST, deadline=deadline)
+    # The test store never checkpoints: the database and its WAL are each copied, both bounded.
+    assert len(seen) == 2 and all(d is not None and d <= deadline - 0.5 for d in seen), (seen, deadline)
+
+
+def test_store_snapshot_past_its_deadline_gives_up_and_leaves_no_copy(app_project, monkeypatch, tmp_path):
+    import tempfile
+    from test_antigravity_app import CID
+    home, repo, payload, db, session = app_project
+    _write_script(app_project)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    with pytest.raises(ag.app_store.Unverified, match="no time left"):
+        ag.app_store.recover_edits(CID, 6, 7, seconds=0, bound_snapshot=True)
+    assert not list(tmp_path.glob("mycelium-app-store-*"))
+
+
+def test_app_close_reads_only_the_open_edit_steps(app_project, monkeypatch):
+    """Rows nobody asked about (edits already closed) cannot use up the scan's row bound and
+    hide the edit that is ready to close."""
+    from test_antigravity_app_native import edit_payload
+    home, repo, payload, db, session = app_project
+    stuck = repo / "stuck.py"
+    stuck_args = {"Path": str(stuck), "Content": "x = 1\n", "Overwrite": True}
+    ag.pre_tool_use(dict(payload, stepIdx=3, toolCall={"name": "write_file", "args": stuck_args}),
+                    ag.APP_HOST)
+    db.put(3, edit_payload(str(stuck), step=3, status=2, args=stuck_args))  # never completes
+    for step in (4, 5, 6):  # completed edits of this conversation that are not open
+        other = repo / f"other{step}.py"
+        db.put(step, edit_payload(str(other), step=step, args={"Path": str(other), "Content": "y\n",
+                                                                "Overwrite": True}))
+    monkeypatch.setattr(ag.app_store, "MAX_SCAN_ROWS", 1)
+    _write_script(app_project)
+    command, observations = _run_script(app_project)
+    assert len(_edit_observations(observations)) == 1
+    assert [o["call"] for o in command["overlapping"]] == [ag.observer_call_id(3)], command
+
+
+def test_app_edit_left_open_is_looked_up_at_only_a_few_later_calls(app_project, monkeypatch):
+    """Each lookup copies the whole store: a failed or never-completing edit must not make every
+    later call of the turn pay for it."""
+    home, repo, payload, db, session = app_project
+    _write_script(app_project, done=False)
+    calls = []
+    real = ag.app_store.recover_edits
+    monkeypatch.setattr(ag.app_store, "recover_edits", lambda *a, **k: (calls.append(a), real(*a, **k))[1])
+    for step in range(9, 14):
+        ag.pre_tool_use(dict(payload, **app_command_call(step)), ag.APP_HOST)
+    assert len(calls) == 3
+
+
+def test_store_copy_stops_mid_file_at_its_deadline():
+    import io as stdio
+
+    class Slow(stdio.BytesIO):
+        def read(self, size=-1):
+            time.sleep(0.05)
+            return super().read(size)
+
+    chunk = ag.app_store.SNAPSHOT_CHUNK
+    sink = stdio.BytesIO()
+    with pytest.raises(ag.app_store.Unverified, match="no time left"):
+        ag.app_store._copy(Slow(b"x" * chunk * 20), sink, time.monotonic() + 0.2)
+    assert 0 < len(sink.getvalue()) < chunk * 20
+
+
+def _case_insensitive(directory):
+    """Whether `directory` (holding `.living`) is on a case-insensitive volume."""
+    return (Path(directory) / ".LIVING").exists()
+
+
+def test_protected_part_follows_the_directory_on_disk(tmp_path):
+    """A case variant of a protected name is protected only as an alias of that directory on
+    disk. A directory actually named `.Agents` or `.Living` is project data, watched by the
+    command observer like any other, so the adapter must observe edits there too."""
+    root = tmp_path / "root"
+    (root / ".living").mkdir(parents=True)
+    for relative in ("", ".living/notes.md", ".agents/x.py", ".mycelium/io/calls.ndjson"):
+        assert ag.protected_part(root, Path(relative)), relative
+    assert not ag.protected_part(root, Path("analysis.py"))
+    assert not ag.protected_part(root, Path(".Agents/x.py"))  # nothing there yet: a new directory
+    (root / ".Agents").mkdir()
+    assert not ag.protected_part(root, Path(".Agents/x.py"))  # `.agents` does not exist
+    if _case_insensitive(root):
+        assert ag.protected_part(root, Path(".Living/notes.md"))  # the same directory as `.living`
+    else:
+        (root / ".Living").mkdir()  # a second, distinct directory
+        assert not ag.protected_part(root, Path(".Living/notes.md"))
+
+
+def test_app_edit_in_a_directory_only_named_like_a_protected_one_is_closed_early(app_project):
+    """`.Agents` here is not `.agents`: the edit's interval opens at its Pre and closes at the
+    next call's, so the command after it is not left `shared` with it."""
+    from test_antigravity_app import CID
+    from test_antigravity_app_native import edit_payload
+    home, repo, payload, db, session = app_project
+    target = repo / ".Agents" / "tool.py"
+    target.parent.mkdir()
+    args = {"Path": str(target), "Content": "x = 1\n", "Overwrite": True}
+    ag.pre_tool_use(dict(payload, stepIdx=7, toolCall={"name": "write_file", "args": args}), ag.APP_HOST)
+    target.write_text("x = 1\n")
+    db.put(7, edit_payload(str(target), step=7, args=args))
+    (root,) = ag.roots_for(payload)
+    assert ag.close_settled_app_edits(CID, root, [root], session, 0, 9, time.monotonic() + 1.5) == [7]
+
+
+def test_app_edit_through_a_case_alias_of_living_opens_no_interval_and_earns_no_credit(app_project):
+    """`.Living/notes.md` on a case-insensitive volume is `.living/notes.md`: neither the edit's
+    PreToolUse nor its callback or Stop recovery treats it as project work."""
+    home, repo, payload, db, session = app_project
+    if not _case_insensitive(repo):
+        pytest.skip("needs a case-insensitive volume")
+    _running_edit(app_project, path=".Living/notes.md")
+    journal = io._read_lines(repo / ".mycelium/io/calls.ndjson") if (repo / ".mycelium/io/calls.ndjson").exists() else []
+    assert not [r for r in journal if r.get("call") == ag.observer_call_id(7)]
+    ag.dispatch("Stop", _stop(payload), host=ag.APP_HOST)
+    assert _native_state(repo)["turns"]["0"]["actions"].get(f"7:{ag.ACTIVITY_HOOK}") is None
+
+
+def test_app_close_reads_no_journal_through_a_linked_io_directory(app_project, monkeypatch):
+    from test_antigravity_app import CID
+    home, repo, payload, db, session = app_project
+    _write_script(app_project)
+    io_dir = repo / ".mycelium" / "io"
+    moved = repo.parent / "io-elsewhere"
+    io_dir.rename(moved)
+    io_dir.symlink_to(moved, target_is_directory=True)
+    monkeypatch.setattr(ag.app_store, "recover_edits", lambda *a, **k: pytest.fail("read through a link"))
+    (root,) = ag.roots_for(payload)
+    assert ag.close_settled_app_edits(CID, root, [root], session, 0, 9, time.monotonic() + 1.5) == []
+
+
+def test_edit_observation_behind_a_linked_directory_is_not_trusted(app_project):
+    home, repo, payload, db, session = app_project
+    _write_script(app_project)
+    _run_script(app_project)  # closes the edit early, with its observation
+    assert ag.edit_observation_recorded(repo, ag.APP_HOST, session, 7)
+    obs_dir = io.observations_path(repo / ".mycelium", ag.APP_HOST, session).parent
+    moved = repo.parent / "obs-elsewhere"
+    obs_dir.rename(moved)
+    obs_dir.symlink_to(moved, target_is_directory=True)
+    assert not ag.edit_observation_recorded(repo, ag.APP_HOST, session, 7)
+
+
+def test_lookups_counted_are_only_later_steps_own_pre_tool_use(app_project, monkeypatch):
+    """A `start_unknown` pre (written by a Post whose Pre never reached the journal) and a
+    late Pre of an earlier step looked nothing up, so they do not use up the edit's tries."""
+    home, repo, payload, db, session = app_project
+    _write_script(app_project, done=False)
+    state_dir = repo / ".mycelium"
+    for step in (5, 6):  # earlier steps whose Pre arrives after the edit's
+        io.pre(state_dir, host=ag.APP_HOST, session=session, call_id=ag.observer_call_id(step),
+               tool="Bash", repo_root=None, snapshot=False)
+    io.post(state_dir, host=ag.APP_HOST, session=session, call_id=ag.observer_call_id(8), tool="Bash")
+    calls = []
+    real = ag.app_store.recover_edits
+    monkeypatch.setattr(ag.app_store, "recover_edits", lambda *a, **k: (calls.append(a), real(*a, **k))[1])
+    for step in range(9, 14):
+        ag.pre_tool_use(dict(payload, **app_command_call(step)), ag.APP_HOST)
+    assert len(calls) == 3
+
+
+def test_once_post_that_cannot_reach_the_journal_publishes_nothing(app_project, monkeypatch):
+    """Unable to check for an earlier close, a `once` post leaves the call open for a later
+    closer instead of publishing bytes hashed now (a plain post still publishes, unbounded)."""
+    import fcntl
+    home, repo, payload, db, session = app_project
+    state_dir = repo / ".mycelium"
+    (repo / "notes.txt").write_text("x\n")
+    for step in (7, 8):
+        io.pre(state_dir, host=ag.APP_HOST, session=session, call_id=ag.observer_call_id(step),
+               tool="Write", repo_root=repo, snapshot=False)
+    monkeypatch.setattr(io, "LOCK_WAIT_SECONDS", 0.05)
+    fd = os.open(f"{io.journal_path(state_dir)}.lock", os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        kwargs = dict(host=ag.APP_HOST, session=session, tool="Write", repo_root=repo,
+                      edited=[(str(repo / "notes.txt"), "written")], bytes_unknown=True, single_path=True)
+        assert io.post(state_dir, call_id=ag.observer_call_id(7), once=True, **kwargs) is None
+        assert io.post(state_dir, call_id=ag.observer_call_id(8), **kwargs) is not None
+    finally:
+        os.close(fd)
+    observations = io._read_lines(io.observations_path(state_dir, ag.APP_HOST, session))
+    assert [o["observation_id"] for o in observations] == [f"{ag.APP_HOST}:{ag.observer_call_id(8)}"]
+
+
+def test_early_close_lock_waits_stop_where_the_reserve_starts(app_project, monkeypatch):
+    """A busy journal cannot make the close eat the reserve kept for the call's own interval."""
+    import fcntl
+    from test_antigravity_app import CID
+    home, repo, payload, db, session = app_project
+    _write_script(app_project)
+    (root,) = ag.roots_for(payload)
+    monkeypatch.setattr(io, "LOCK_WAIT_SECONDS", 2.0)
+    fd = os.open(f"{io.journal_path(repo / '.mycelium')}.lock", os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        start = time.monotonic()
+        deadline = start + ag.PRE_TOOL_SECONDS
+        assert ag.close_settled_app_edits(CID, root, [root], session, 0, 9, deadline) == []
+        assert time.monotonic() < deadline - ag.APP_PRE_EDIT_CLOSE_RESERVE_SECONDS + 0.2
+    finally:
+        os.close(fd)
+    assert io._LOCK_DEADLINE is None
+
+
+def test_store_snapshot_whose_last_read_ran_past_its_deadline_gives_up(app_project, monkeypatch, tmp_path):
+    from test_antigravity_app import CID
+    home, repo, payload, db, session = app_project
+    _write_script(app_project)
+    real = ag.app_store._copy
+
+    def slow_last_read(source, target, deadline):
+        real(source, target, None)
+        time.sleep(max(0.0, deadline - time.monotonic()) + 0.01)
+
+    monkeypatch.setattr(ag.app_store, "_copy", slow_last_read)
+    with pytest.raises(ag.app_store.Unverified, match="no time left"):
+        ag.app_store.recover_edits(CID, 6, 7, seconds=0.2, bound_snapshot=True)
+
+
+def test_store_snapshot_in_use_is_registered_for_the_deadline_handler(app_project):
+    """The PreToolUse deadline handler exits without unwinding; it removes the live copies."""
+    from test_antigravity_app import CID
+    home, repo, payload, db, session = app_project
+    _write_script(app_project)
+    seen = []
+
+    def work(connection):
+        seen.extend(ag.app_store._LIVE_SNAPSHOTS)
+        ag.app_store.discard_snapshots()
+        return None
+
+    ag.app_store._session(CID, work)
+    assert len(seen) == 1 and not Path(seen[0]).exists()
+    assert not ag.app_store._LIVE_SNAPSHOTS
+
+
+@pytest.mark.parametrize("folder", [".Living", ".Agents"])
+def test_ide_edit_pre_and_post_agree_on_a_case_variant_of_a_protected_folder(project, folder):
+    """The IDE's Pre and Post apply one rule: an alias of `.living` (a case-insensitive volume)
+    is neither journaled nor observed; a folder only named like `.agents` is both."""
+    home, repo = project
+    transcript, payload = native(home, repo)
+    ag.dispatch("PreInvocation", payload)
+    if folder == ".Living" and not _case_insensitive(repo):
+        pytest.skip("`.Living` aliases `.living` only on a case-insensitive volume")
+    target = repo / folder / "notes.md"
+    target.parent.mkdir(exist_ok=True)
+    call = {"stepIdx": 1, "toolCall": {"name": "write_to_file", "args": {"TargetFile": str(target)}}}
+    run_wrapper(json.dumps(dict(payload, **call)), env={"HOME": str(home)})
+    target.write_text("x\n")
+    append(transcript, step_index=1, source="MODEL", type="CODE_ACTION", status="DONE")
+    ag.dispatch("PostToolUse", dict(payload, error="", **call))
+    store = io.observations_path(repo / ".mycelium", ag.HOST, f"{CID}-turn-0")
+    observations = io._read_lines(store) if store.exists() else []
+    journal = repo / ".mycelium/io/calls.ndjson"
+    events = [r["ev"] for r in (io._read_lines(journal) if journal.exists() else [])
+              if r.get("call") == ag.observer_call_id(1)]
+    if folder == ".Living":
+        assert (observations, events) == ([], [])
+    else:
+        assert [o["status"] for o in observations] == ["edit"] and events == ["pre", "post"], events

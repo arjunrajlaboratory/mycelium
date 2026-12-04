@@ -1,6 +1,6 @@
 {
   "name": "mycelium",
-  "version": "0.10.1+codex.20261125105445",
+  "version": "0.11.0+codex.20261129110705",
   "description": "Self-documenting, self-improving framework for analytical repositories",
   "author": {
     "name": "Arjun Raj Laboratory",

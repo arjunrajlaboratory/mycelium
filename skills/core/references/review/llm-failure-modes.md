@@ -17,6 +17,15 @@ job is to find these silent biases.
 
 You own:
 - `try/except` and warning-suppression antipatterns in analysis code
+- Unwired QC, confounders, and helper outputs ("computed-then-discarded"
+  variables, QC audit tables, or filter masks that never reach the downstream
+  model or feature builder)
+- Vacuous assertions, guards, and positive controls (checks whose condition
+  is trivially true, tests the wrong variable/scope, or passes even when the
+  invariant is broken)
+- Hardcoded or stubbed logic masquerading as a parser or loader (helpers
+  whose name or interface purports to parse raw metadata/files while silently
+  using a hardcoded mapping or stale fallback)
 - Default-value coercions (`fillna`, `dropna`, `astype`, `.get(default)`,
   `errors='coerce'`) that silently rewrite data
 - Schema hallucination — code referencing columns/keys/fields that don't
@@ -48,10 +57,28 @@ You own:
 
 You do NOT own:
 - Statistical interpretation — `stats-causal`
-- Train/test contamination — `data-pipeline-leakage`
+- Train/test contamination, splitting, joins, and ML evaluation —
+  `data-pipeline-leakage`
 - Bioinformatics-specific defaults — `bioinformatics` (but generic
   default-parameter smuggling is yours; flag and let synthesis dedupe)
 - Documentation drift — `doc-schema-fidelity`
+
+**Paired vs. standalone primary-tier execution.** Only when dispatched as a
+paired primary-tier pass alongside `data-pipeline-leakage` (receiving both
+checklist paths), cover both checklists explicitly so data-pipeline checks do
+not crowd out LLM failure modes, and emit each finding **once per root cause**
+under the category that owns its root mechanism (still file independent
+defects separately even if they occur on the same source line): use `Data
+pipeline & leakage` for splitting/contamination, joins, `dropna()` / imputer /
+MNAR missingness, dedup, or ML evaluation, and use `LLM coding antipatterns`
+for silent exception/warning suppression, unwired QC/confounders, vacuous
+guards, hardcoded loader stubs, silent missing-value substitutions and
+coercions (`fillna(0)`, `fillna('unknown')`, `errors='coerce'`,
+`.get(default)`), unrequested auto-cleanup, hallucinated/deprecated APIs,
+smuggled defaults, reward hacking, sycophancy/caveat drift, or fabricated
+outputs. When dispatched standalone (for example under
+`--all-frontier` or a software-only scope, receiving only this checklist
+path), cover only this checklist and do not run `data-pipeline-leakage`.
 
 ## Checklist — what to flag
 
@@ -81,19 +108,57 @@ You do NOT own:
 - `check=False` on Pandera / Pydantic / similar validation
 - `assume_unique=True` shortcuts on numpy operations
 
+### Unwired QC, confounders, and helper outputs
+
+- A QC table, audit flag, confounder covariate (such as GC fraction, batch,
+  sequencing depth, or library size), or filter mask is computed and then
+  silently unused, overwritten, or never passed into the downstream feature
+  builder, model, or filter — so the script appears to control for the
+  confounder or QC gate while the analysis runs without it
+- A helper returns `(result, qc_info)` or computes summary checks whose
+  return value or warning flag is ignored by every caller
+- A CLI/config knob or covariate argument is accepted in the signature but
+  never referenced in the body
+
+### Vacuous assertions, guards, and positive controls
+
+- An `assert`, synthesis guard, or sanity check whose condition is trivially
+  true (e.g., comparing a derived quantity to itself, checking `len(df) >= 0`,
+  or guarding only non-emptiness when sign, range, or key alignment is the
+  actual invariant)
+- A positive-control or negative-control check wired to the wrong variable,
+  a synthetic placeholder, or an unguarded path so it passes even when the
+  analysis pipeline is broken
+- A validation threshold loosened or wrapped in a fallback so a failing check
+  never halts the script
+
+### Hardcoded or stubbed parsers and loaders
+
+- A function or pipeline step whose name or interface claims to parse raw
+  files, sample sheets, or external metadata (for example GEO SOFT files or
+  reference manifests) but silently substitutes a hardcoded dictionary or
+  static table instead of reading the input
+- Silent fallback from real input parsing to a baked-in lookup table when a
+  file or field is missing (flag the silent hardcoded substitute here; let
+  `doc-schema-fidelity` own any separate docstring-only mismatch)
+
 ### Default-value coercions that rewrite data
+
+*(When running paired with `data-pipeline-leakage`, route train/test `dropna`
+and generic missingness/dedup pipeline bugs to `Data pipeline & leakage` and
+keep silent LLM coercions here — do not emit duplicate findings for the same
+root cause under both categories, while still flagging independent defects on
+the same line.)*
 
 - `fillna(constant)` where the constant is not scientifically
   equivalent to "missing here" (e.g., `fillna(0)` on RNA-seq that
   conflates "not detected" with "not measured")
-- `dropna()` that changes n without an accounting note
 - `astype(int)` that truncates floats
 - `.get(key, default)` on data dictionaries where the default would
   flow downstream as a real value
-- Silent string fillers: `'unknown'`, `'NA'`, `'-'`, `'N/A'` joined to
-  other tables and propagating into stratified analyses
-- Type coercion that crosses a precision boundary (datetime → string,
-  float → int, object → category) without preserving meaning
+- Silent string fillers (`'unknown'`, `'NA'`, `'-'`, `'N/A'`) or type
+  coercions (`errors='coerce'`, datetime → string, float → int, object →
+  category) that silently rewrite bad values without preserving meaning
 
 ### Schema hallucination
 
@@ -124,13 +189,14 @@ You do NOT own:
 
 ### Auto-cleanup not requested
 
+*(Generic whole-row `dropna()` and keyless `drop_duplicates()` bugs belong
+under `data-pipeline-leakage` when running paired; keep unrequested semantic
+rewrites below here.)*
+
 - `df.columns = df.columns.str.lower().str.replace(' ', '_')` on
   data with case-sensitive identifiers (gene names, sample IDs)
-- `df.drop_duplicates()` without a key argument or comment justifying
-  it
 - `df = df[df['value'] > 0]` that silently drops zero-expression
   observations
-- `df.dropna()` whole-row when column-wise was the right answer
 - Re-z-scoring data that's already normalized; normalizing across
   the wrong axis; normalizing log-counts as if they were linear
 - `df.sort_values('date')` that breaks an implicit row-index
@@ -251,6 +317,11 @@ reference to a sensitivity analysis.
 
 - `try/except` patterns; bare `except:`
 - `warnings.filterwarnings`, `np.seterr`, pandas warning suppressions
+- Computed QC tables, covariates, filter masks, or `assert`/guard helpers —
+  trace whether each actually reaches the downstream model or fails when
+  broken
+- Metadata/file-loader functions — check whether they actually parse the
+  named input or silently return a hardcoded mapping
 - `fillna`, `dropna`, `astype`, `.get(`, `errors=`, `default=`
 - `KMeans`, `leiden`, `train_test_split`, `Adam`, hard-coded
   thresholds (look for `0.05`, `0.1`, `1.0`, `0.001`, `5`, `8`, `10`,
@@ -263,12 +334,15 @@ reference to a sensitivity analysis.
 Two levels only.
 
 - **Major** — fix this. Hallucinated function call or parameter
-  (e.g., `errors='coerce'` on `pd.read_csv`); fabricated numbers in
-  a report or commit message; reward-hacking edits to data; silent
-  data substitution that changes the conclusion; broad warning
-  suppression at module scope; `try/except`-driven silent fallback
-  to a different model; smuggled-default parameter on a load-bearing
-  analytical choice; caveats that disappeared between iterations;
+  (e.g., `errors='coerce'` on `pd.read_csv`); unwired QC table, confounder
+  covariate, or filter mask that leaves an advertised control unapplied;
+  vacuous assertion, guard, or positive-control check that passes even when
+  the invariant fails; hardcoded/stubbed metadata lookup silently replacing
+  claimed file parsing; fabricated numbers in a report or commit message;
+  reward-hacking edits to data; silent data substitution that changes the
+  conclusion; broad warning suppression at module scope; `try/except`-driven
+  silent fallback to a different model; smuggled-default parameter on a
+  load-bearing analytical choice; caveats that disappeared between iterations;
   schema hallucination on an actual column reference.
 - **Minor** — consider improving. `fillna` / `dropna` defaults that
   should be documented but don't change the conclusion; auto-cleanup

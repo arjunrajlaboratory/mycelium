@@ -2,7 +2,7 @@
 
 Use the installed Antigravity App, its selected model and native tools, in its
 Default sandbox. The App is a separate target from the Antigravity IDE and CLI;
-an IDE, Claude Code or Codex audit does not certify it. Follow the IDE profile
+an IDE, CLI, Claude Code or Codex audit does not certify it. Follow the IDE profile
 (`antigravity-ide.md`) for preparation, freezing and evidence retention,
 with the App differences below.
 

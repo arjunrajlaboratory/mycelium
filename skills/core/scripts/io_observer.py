@@ -27,6 +27,7 @@ written into the record or reported on stderr for the calling hook):
 from __future__ import annotations
 
 import argparse
+import collections
 import contextlib
 import fcntl
 import hashlib
@@ -66,6 +67,7 @@ EXCLUDED_DIR_NAMES = frozenset(
         "__pycache__",
         ".ipynb_checkpoints",
         ".snakemake",
+        ".dvc",
         ".pytest_cache",
         ".mypy_cache",
         ".ruff_cache",
@@ -437,16 +439,41 @@ class LockTimeout(OSError):
     """A state lock stayed busy past the bound; the caller records a gap."""
 
 
+class AlreadyClosed(Exception):
+    """A ``once`` post found its call's interval already ended by an earlier post."""
+
+
+# A monotonic time no lock wait runs past, while set (see `lock_deadline`).
+_LOCK_DEADLINE: float | None = None
+
+
+@contextlib.contextmanager
+def lock_deadline(deadline: float) -> Iterator[None]:
+    """Within the block, no lock wait runs past ``deadline`` (a monotonic
+    time). A hook that closes another call on the way to recording its own
+    keeps its remaining time for its own."""
+    global _LOCK_DEADLINE
+    saved = _LOCK_DEADLINE
+    _LOCK_DEADLINE = deadline if saved is None else min(saved, deadline)
+    try:
+        yield
+    finally:
+        _LOCK_DEADLINE = saved
+
+
 @contextlib.contextmanager
 def _locked(path: Path) -> Iterator[None]:
     """Hold the stable `<path>.lock` (never through a symlink), waiting at
-    most LOCK_WAIT_SECONDS: a hook must not stall behind another hook."""
+    most LOCK_WAIT_SECONDS (and never past `lock_deadline`): a hook must not
+    stall behind another hook."""
     flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
     fd = os.open(f"{path}.lock", flags, 0o644)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError("lock is not a regular file")
         deadline = time.monotonic() + LOCK_WAIT_SECONDS
+        if _LOCK_DEADLINE is not None:
+            deadline = min(deadline, _LOCK_DEADLINE)
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -710,6 +737,7 @@ def journal_event(
     observe: bool = False,
     task: str | None = None,
     detached: bool = False,
+    once: bool = False,
 ) -> tuple[int, dict[str, Interval], list[Interval]]:
     """Append one event under the journal lock.
 
@@ -722,6 +750,11 @@ def journal_event(
     starts empty. Sequence numbers are comparable only within one id: a
     deleted journal restarts at 1 under a new id. With ``meta``, the id is
     stored there as ``journal_id``.
+
+    With ``once``, a ``post`` for a call whose interval an earlier ``post`` already
+    ended raises AlreadyClosed and appends nothing: of several closers racing for the
+    same call (an adapter's early close, a late callback, Stop recovery), only the
+    first to reach the journal publishes, and it hashed while the interval was open.
     """
     path = journal_path(state_dir)
     _check_dir(state_dir / "io", path.parent)
@@ -740,6 +773,10 @@ def journal_event(
         intervals = _intervals(records)
         expired: list[Interval] = []
         own_key = interval_key(host, session, call)
+        if once and event == "post":
+            own = intervals.get(own_key)
+            if own is not None and own.post_seq is not None and not own.expired:
+                raise AlreadyClosed(call)
         for key, interval in intervals.items():
             if interval.post_seq is not None or key == own_key:
                 continue
@@ -914,6 +951,10 @@ def end_finished_background(state_dir: Path, *, host: str, session: str,
     # The end also goes to the session's store: compaction drops the ended
     # interval from the journal, and the bound must outlive it.
     for call, end_seq in ends:
+        # The job is over, so nothing is left for its marker to announce;
+        # left behind, it would overlap every call once compaction drops
+        # the interval that hides it.
+        clear_open_marker(state_dir, host, session, call)
         with contextlib.suppress(OSError):
             append_line(observations_path(state_dir, host, session),
                         {"kind": "background-end", "observation_id": f"{host}:{call}",
@@ -1741,6 +1782,7 @@ def post(
     bytes_unknown: bool = False,
     single_path: bool = False,
     transcript: Any = None,
+    once: bool = False,
 ) -> dict[str, Any] | None:
     """Close the call's interval and, for Bash, build its observation.
 
@@ -1750,6 +1792,11 @@ def post(
     that only needed its interval closed. ``transcript`` is a Claude
     session's transcript path: a call it shows refused (one run in parallel
     with this one) is closed first, so it is not listed as overlapping.
+    With ``once`` (see `journal_event`), a call another post already closed
+    is left as it is: nothing is journaled or published, and None returned.
+    So is a ``once`` post that cannot reach the journal: unable to check for
+    an earlier close, it publishes nothing, and its call stays open for a
+    later closer (Stop recovery) rather than claiming bytes hashed now.
     """
     if host == "claude" and transcript is not None:
         with contextlib.suppress(Exception):
@@ -1784,10 +1831,17 @@ def post(
             # the index sees a closed call with none on record: a gap.
             observe=repo_root is not None,
             task=task_id if background else None,
+            once=once,
         )
+    except AlreadyClosed:
+        return None
     except LockTimeout:
+        if once:
+            return None
         journal_error = "lock-timeout"
     except OSError:
+        if once:
+            return None
         journal_error = "journal-unavailable"
     if not background and journal_error is None:
         # A background job may still be running: its marker stays until
@@ -2070,12 +2124,684 @@ def prove_inputs(
 
 _SESSION_ID_RX = re.compile(r"[A-Za-z0-9._-]{1,200}")
 _EDIT_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch"})
-_QUOTED_RX = re.compile(r"""'[^']*'|"(?:\\.|[^"\\])*"|\\.""", re.S)
 _BACKGROUND_AMP_RX = re.compile(r"(?<![&>|<])&(?![&>])")
 _BACKGROUND_WORD_RX = re.compile(
-    r"(?:^|[;&|(\n]|&&|\|\|)\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*"
-    r"(?:nohup|setsid|disown|sbatch|qsub|bsub|screen\s+-d|tmux\s+new(?:-session)?\s+-d)\b"
+    # A launcher as a word of its own, at any position: the text searched
+    # holds no quoted data or comments, and what stands before the word
+    # (`ROOT=$(pwd) nohup`, `env X=1 nohup`, `/usr/bin/nohup`) need not be
+    # parsed. Mentioning one unquoted (`which nohup`) counts as a launch.
+    # A quote may touch the word where raw text is searched (`sh -c 'nohup x'`).
+    r"(?<![^\s;&|(`'\"])(?:[A-Za-z0-9_.~/-]*/)?"
+    r"(?:nohup|setsid|disown|sbatch|qsub|bsub|screen\s+-d|tmux\s+new(?:-session)?\s+-d)"
+    r"(?=[\s;&|()<>`'\"]|$)"  # a word, not the start of one (`nohup.out`)
 )
+
+
+# --------------------------------------------------------------------------
+# A reader for shell text: which characters the shell reads as commands
+# (not quoted data, not a comment), and where heredoc bodies lie. One
+# tokenizer serves the background check here and the lineage detector's
+# heredoc blanking, so the two cannot disagree about what a region is.
+
+class HeredocBody(NamedTuple):
+    first: int        # index of the first body line
+    last: int         # index of the last line that is not shell text
+    closed: bool      # `last` is the terminator line
+    delimiter: str
+    quoted: bool      # a quoted delimiter: the shell does not expand the body
+    opener_line: int  # index of the line holding this `<<`
+    context: tuple[tuple[str, str | None], ...]  # what encloses the `<<`
+    clean_line: bool  # the opener line starts a command line of its own
+
+
+class ShellReading(NamedTuple):
+    lines: list[str]
+    masked: list[str | None]  # per line: its shell text; None for a body line
+    top: list[str | None]     # the same, with all but top-level text as `x`
+    open_at_start: list[bool]  # per line: it starts inside a quote, `$(` or `(`
+    bodies: list[HeredocBody]
+    unterminated: bool        # a heredoc still open, or owed its body, at the end
+    uncertain: bool           # the text holds something this reader does not model
+
+
+# An enclosing construct: (kind, the quote to restore when it closes).
+# Kinds: "sub" `$(`, "tick" a backtick, "paren" `(`, "arith" `$((`, "index"
+# `$[`, "param" `${`, "index?" `name[` (an array index, or a stray bracket:
+# it ends at the next blank), and "arith?" a bare `((` (an arithmetic
+# command, or two subshells). The reader's state between lines is the open
+# quote (None, `'`, `"`, or `$'`), these frames, and the open parentheses
+# of an "arith".
+_ARITHMETIC_FRAMES = ("arith", "index", "index?", "arith?", "param")
+# Frames whose text another parser reads: a heredoc opened outside one
+# waits for it to close before its body starts.
+_SUBSTITUTION_FRAMES = ("sub", "tick")
+_Frame = tuple[str, "str | None"]
+_UNQUOTED_SPECIAL_RX = re.compile(r"""['"\\$()#<`\[\]}]""")
+_DOUBLE_QUOTED_SPECIAL_RX = re.compile(r"""["\\$`]""")
+_ANSI_QUOTED_SPECIAL_RX = re.compile(r"""['\\]""")
+# `case` patterns close with an unmatched `)`, which this reader would take
+# for the end of an enclosing `$(` or subshell (where there is one).
+_UNMODELLED_WORD_RX = re.compile(r"(?<![^\s;&|()`])(?:case|esac)(?=[\s;&|()`]|$)")
+
+
+def _heredoc_delimiter(line: str, index: int) -> tuple[str | None, int, bool, bool]:
+    """Read the delimiter word after `<<` / `<<-` at ``index`` with quote
+    removal (`EOF`, `'EOF'`, `E"OF"`, `\\EOF`), returning (word, end,
+    quoted, exact). The word is None when it is missing or a quote does not
+    close on the line. ``exact`` is False for a spelling whose reading here
+    may differ from the shell's (an escape inside a quoted part, an
+    expansion, a backslash that joins the next line into the word)."""
+    while index < len(line) and line[index] in " \t":
+        index += 1
+    parts: list[str] = []
+    quoted = False
+    exact = True
+    while index < len(line) and line[index] not in " \t;&|<>()":
+        char = line[index]
+        if char == "\\":
+            if index + 1 == len(line):
+                exact = False
+                break
+            quoted = True
+            parts.append(line[index + 1])
+            index += 2
+        elif char in "'\"":
+            quoted = True
+            close = line.find(char, index + 1)
+            if close < 0:
+                return None, len(line), quoted, False
+            part = line[index + 1 : close]
+            if char == '"' and "\\" in part:
+                exact = False
+            parts.append(part)
+            index = close + 1
+        else:
+            if char in "$`":
+                exact = False
+            parts.append(char)
+            index += 1
+    word = "".join(parts)
+    return (word or None), index, quoted, exact and bool(word)
+
+
+class _Emitted(list):  # type: ignore[type-arg]
+    """A line's shell text in pieces, and beside it the same pieces with
+    everything inside a quote or an enclosing construct as `x`."""
+
+    def __init__(self, scan: "_LineScan") -> None:
+        super().__init__()
+        self.scan = scan
+        self.top: list[str] = []
+
+    def append(self, text: str) -> None:
+        super().append(text)
+        nested = self.scan.quote is not None or bool(self.scan.frames)
+        self.top.append("x" * len(text) if nested else text)
+
+
+class _LineScan:
+    """Reads shell lines one after another, carrying quote and nesting
+    state across them."""
+
+    def __init__(self) -> None:
+        self.quote: str | None = None
+        self.frames: list[_Frame] = []
+        self.arith_depth = 0
+        self.arith_plain = True  # no `;` or inner `(` in the open `$((`
+        self.uncertain = False
+        self.nested = False  # a `$(`, backtick or `(` was opened somewhere
+
+    def clean(self) -> bool:
+        return self.quote is None and not self.frames
+
+    def read(
+        self, line: str
+    ) -> tuple[str, str, list[tuple[str, bool, bool, tuple[_Frame, ...]]], bool]:
+        """(the line's shell text, its top-level text, the heredocs it opens
+        as (delimiter, strip tabs, quoted, context), whether a trailing
+        backslash joins the next line to it). Shell text keeps every character the shell
+        reads as command text and blanks quoted data, escapes and comments;
+        offsets are kept. Text inside `$(` and backticks is command text
+        even within a double-quoted word."""
+        out = _Emitted(self)
+        starts: list[tuple[str, bool, bool, tuple[_Frame, ...]]] = []
+        continued = False
+        index = 0
+        length = len(line)
+
+        def blank(end: int) -> None:
+            out.append(" " * (end - index))
+
+        # A bitwise `&` in arithmetic starts nothing. In `$[` that is
+        # certain; in `$((` only when `))` closes it on this line with no
+        # `;` or inner parenthesis before (`$((cmd &); (:))` is a command
+        # substitution).
+        arithmetic_ampersands: list[int] = []
+
+        def keep(text: str) -> None:
+            if self.frames:
+                kind = self.frames[-1][0]
+                if kind == "index?" and (" " in text or "\t" in text):
+                    self.quote = self.frames.pop()[1]  # a stray bracket
+                elif kind == "index":
+                    text = text.replace("&", " ")
+                elif kind == "arith":
+                    if ";" in text:
+                        self.arith_plain = False
+                    if "&" in text:
+                        arithmetic_ampersands.append(len(out))
+            out.append(text)
+
+        while index < length:
+            quote = self.quote
+            if quote == "'":
+                close = line.find("'", index)
+                end = length if close < 0 else close + 1
+                blank(end)
+                index = end
+                if close >= 0:
+                    self.quote = None
+                continue
+            if quote == "$'":
+                found = _ANSI_QUOTED_SPECIAL_RX.search(line, index)
+                if found is None:
+                    blank(length)
+                    index = length
+                elif found.group() == "\\":
+                    blank(min(length, found.start() + 2))
+                    index = min(length, found.start() + 2)
+                else:
+                    blank(found.end())
+                    index = found.end()
+                    self.quote = None
+                continue
+            special = (_DOUBLE_QUOTED_SPECIAL_RX if quote == '"'
+                       else _UNQUOTED_SPECIAL_RX).search(line, index)
+            if special is None:
+                if quote == '"':
+                    blank(length)
+                else:
+                    keep(line[index:])
+                index = length
+                break
+            at = special.start()
+            if quote == '"':
+                blank(at)
+            else:
+                keep(line[index:at])
+            index = at
+            char = line[at]
+            if char == "\\":
+                continued = quote is None and at + 1 == length
+                blank(min(length, at + 2))
+                index = min(length, at + 2)
+            elif char == "$":
+                if line.startswith("$((", at):
+                    self._open("arith", 2)
+                    out.append("$((")
+                    index = at + 3
+                elif line.startswith("$(", at):
+                    self._open("sub")
+                    out.append("$(")
+                    index = at + 2
+                elif line.startswith("$[", at):
+                    self._open("index")
+                    out.append("$[")
+                    index = at + 2
+                elif quote is None and line.startswith("${", at):
+                    self._open("param")  # no redirection inside `${...}`
+                    out.append("${")
+                    index = at + 2
+                elif quote is None and line.startswith("$'", at):
+                    self.quote = "$'"
+                    blank(at + 2)
+                    index = at + 2
+                else:
+                    if quote == '"' and line[at + 1 : at + 3] in ("{ ", "{\t", "{|", "{"):
+                        self.uncertain = True  # bash 5.3's `${ cmd; }`
+                    out.append(" " if quote == '"' else "$")
+                    index = at + 1
+            elif char == "`":
+                if self.frames and self.frames[-1][0] == "tick":
+                    self.quote = self.frames.pop()[1]
+                else:
+                    self._open("tick")
+                out.append("`")
+                index = at + 1
+            elif quote == '"':
+                self.quote = None  # the closing `"`
+                out.append(" ")
+                index = at + 1
+            elif char in "'\"":
+                self.quote = char
+                out.append(" ")
+                index = at + 1
+            elif char == "(":
+                if self.frames and self.frames[-1][0] in ("arith", "arith?"):
+                    self.arith_depth += 1
+                    self.arith_plain = False
+                elif line.startswith("((", at):
+                    self._open("arith?", 2)
+                    out.append("((")
+                    index = at + 2
+                    continue
+                else:
+                    self._open("paren")
+                out.append("(")
+                index = at + 1
+            elif char == ")":
+                if self.frames and self.frames[-1][0] in ("arith", "arith?"):
+                    self.arith_depth -= 1
+                    if self.arith_depth == 0:
+                        kind, self.quote = self.frames.pop()
+                        if kind == "arith" and self.arith_plain and line[at - 1 : at] == ")":
+                            for position in arithmetic_ampersands:
+                                out[position] = out[position].replace("&", " ")
+                        arithmetic_ampersands.clear()
+                elif self.frames and self.frames[-1][0] in ("sub", "paren"):
+                    self.quote = self.frames.pop()[1]
+                out.append(")")
+                index = at + 1
+            elif char == "[":
+                # `name[`: an array index, which holds arithmetic (`a[1<<2]`).
+                if at and (line[at - 1].isalnum() or line[at - 1] == "_") and not (
+                        self.frames and self.frames[-1][0] in _ARITHMETIC_FRAMES):
+                    self._open("index?")
+                out.append("[")
+                index = at + 1
+            elif char == "]":
+                if self.frames and self.frames[-1][0] in ("index", "index?"):
+                    self.quote = self.frames.pop()[1]
+                out.append("]")
+                index = at + 1
+            elif char == "}":
+                if self.frames and self.frames[-1][0] == "param":
+                    self.quote = self.frames.pop()[1]
+                out.append("}")
+                index = at + 1
+            elif char == "#":
+                if (at == 0 or line[at - 1] in " \t;&|()`") and not (
+                        self.frames and self.frames[-1][0] in _ARITHMETIC_FRAMES):
+                    blank(length)
+                    index = length
+                    continued = False
+                    break
+                out.append("#")
+                index = at + 1
+            elif self.frames and self.frames[-1][0] in _ARITHMETIC_FRAMES:
+                out.append("<")  # a shift or comparison, not a redirection
+                index = at + 1
+            elif line.startswith("<<<", at):
+                out.append("<<<")  # a here-string: its word is data
+                index = at + 3
+            elif line.startswith("<<", at):
+                strip_tabs = line.startswith("<<-", at)
+                word, end, quoted, exact = _heredoc_delimiter(
+                    line, at + (3 if strip_tabs else 2))
+                if not exact:
+                    self.uncertain = True
+                if word is not None:
+                    starts.append((word, strip_tabs, quoted, tuple(self.frames)))
+                out.append(line[at:end])
+                index = end
+            else:
+                out.append("<")
+                index = at + 1
+        if self.frames and self.frames[-1][0] == "index?":
+            self.quote = self.frames.pop()[1]  # a stray bracket ends with its line
+        return "".join(out), "".join(out.top), starts, continued
+
+    def _open(self, kind: str, arith_depth: int = 0) -> None:
+        self.frames.append((kind, self.quote))
+        self.quote = None
+        if kind in ("sub", "tick", "paren", "arith?"):
+            self.nested = True
+        if kind in ("arith", "arith?"):
+            self.arith_depth = arith_depth
+            self.arith_plain = True
+
+
+def _substitution_depth(frames: "list[_Frame] | tuple[_Frame, ...]") -> int:
+    return sum(1 for kind, _ in frames if kind in _SUBSTITUTION_FRAMES)
+
+
+def read_shell(command: str) -> ShellReading:
+    """Read a command's lines as the shell does: which text is command text
+    and where each heredoc body lies.
+
+    A body starts after the line that ends the opener's command line: a
+    line joined by a trailing backslash, or inside a quote left open, is
+    still shell text, and a heredoc opened outside a `$(` that is still
+    open waits until that closes (its own heredocs come first; a plain
+    subshell delays nothing). In an
+    unquoted heredoc a backslash joins body lines too, so `x \\` + `EOF`
+    does not end it. Inside `$(`, bash also ends a heredoc at `EOF)`; the
+    rest of that line is shell text. Linear in the command's length.
+    """
+    lines = command.split("\n")
+    masked: list[str | None] = [None] * len(lines)
+    top: list[str | None] = [None] * len(lines)
+    open_at_start = [False] * len(lines)
+    bodies: list[HeredocBody] = []
+    scan = _LineScan()
+    waiting: list[tuple[str, bool, bool, tuple[_Frame, ...], int, bool]] = []
+    # A deque: many heredocs opened on one line are each taken off the
+    # front, and a list's pop(0) made that quadratic.
+    active: collections.deque[tuple[str, bool, bool, tuple[_Frame, ...], int, bool]] = (
+        collections.deque())
+    joined = False
+    first: int | None = None
+    body_joined = False
+    number = 0
+    offset = 0  # where shell text starts on the current line
+    while number < len(lines):
+        line = lines[number]
+        if active:
+            delimiter, strip_tabs, quoted, context, opener_line, clean = active[0]
+            if first is None:
+                first = number
+            candidate = line.lstrip("\t") if strip_tabs else line
+            if candidate == delimiter and not body_joined:
+                active.popleft()
+                bodies.append(HeredocBody(first, number, True, delimiter, quoted,
+                                          opener_line, context, clean))
+                first, body_joined = None, False
+                number += 1
+                continue
+            if (context and context[-1][0] == "sub" and not body_joined
+                    and candidate.startswith(delimiter + ")")):
+                # bash's ending for a heredoc inside `$(`; zsh reads on.
+                active.popleft()
+                bodies.append(HeredocBody(first, number - 1, False, delimiter, quoted,
+                                          opener_line, context, clean))
+                scan.uncertain = True
+                first, body_joined = None, False
+                offset = len(line) - len(candidate) + len(delimiter)
+            else:
+                trailing = len(line) - len(line.rstrip("\\"))
+                body_joined = not quoted and trailing % 2 == 1
+                number += 1
+                continue
+        clean = not joined and scan.clean() and offset == 0
+        open_at_start[number] = not scan.clean()
+        text, top_text, starts, continued = scan.read(line[offset:])
+        masked[number] = " " * offset + text
+        top[number] = " " * offset + top_text
+        offset = 0
+        waiting.extend((word, strip_tabs, quoted, context, number, clean)
+                       for word, strip_tabs, quoted, context in starts)
+        joined = scan.quote is not None or continued
+        if not joined and waiting and not active:
+            depth = _substitution_depth(scan.frames)
+            active = collections.deque(
+                entry for entry in waiting if _substitution_depth(entry[3]) >= depth)
+            waiting = [entry for entry in waiting if _substitution_depth(entry[3]) < depth]
+        number += 1
+    if active and first is not None:
+        delimiter, _, quoted, context, opener_line, clean = active[0]
+        bodies.append(HeredocBody(first, len(lines) - 1, False, delimiter, quoted,
+                                  opener_line, context, clean))
+    shell_text = "\n".join(text for text in masked if text is not None)
+    uncertain = (scan.uncertain or not scan.clean()
+                 or (scan.nested and _UNMODELLED_WORD_RX.search(shell_text) is not None))
+    return ShellReading(lines, masked, top, open_at_start, bodies,
+                        bool(active or waiting), uncertain)
+
+
+def blank_heredoc_bodies(command: str) -> tuple[str, bool]:
+    """The command with heredoc body lines blanked, offsets preserved, and
+    whether a heredoc was still open at the end of the text.
+
+    A body is data for the program reading it (a script, a README), not
+    shell text; the terminator is not shell text either (`R` closing a
+    heredoc is not an R run). An unterminated heredoc has every following
+    line blanked; a caller that must not miss shell text there checks the
+    flag.
+    """
+    reading = read_shell(command)
+    lines = list(reading.lines)
+    for body in reading.bodies:
+        for number in range(body.first, body.last + 1):
+            lines[number] = " " * len(lines[number])
+    return "\n".join(lines), reading.unterminated
+
+
+# --- Which heredoc bodies the background check may skip ---
+# A body is skipped only when its opener line has one of two exact shapes,
+# so nothing the shell could run is ever dropped. Every other heredoc (a
+# shell reading it, a pipe after it, a reader this grammar does not know)
+# is read as shell text, as all of them were before.
+#
+#   plain:  [cmd && | cmd; ]... [NAME=v ]... READER [args] <<[-]DELIM TAIL
+#           with READER one of cat, tee, python, Rscript, R (optionally
+#           through `env`, `uv run`, `poetry run`, `pixi run`), at the top
+#           level of the command
+#   TAIL:   [args] [| FILTER [args]]... [; | && plain list]
+#           with FILTER a bare name (or one in a system bin directory) from
+#           _TEXT_FILTERS: programs that pass text on and never run it
+#   quoted: [...; ] git commit|tag ... "$(cat <<[-]'DELIM'
+#           [...; ] gh pr|issue|release ... "$(cat <<[-]'DELIM'
+#           closed by a line starting `)"`
+#
+# Words are plain characters, simple quoted literals, or a variable: no
+# command substitution, single `&`, parenthesis, brace or backslash
+# anywhere on the line, and no pipe except into a FILTER after the heredoc
+# (`|&` counts as a pipe there). Redirections in the plain form may hold an
+# `&` only as `>&T`, `N>&T`, `&>T` or `&>>T`, T a plain word: never a lone
+# `&` and never `>(...)`. A pipe before the reader, into anything not a
+# FILTER (a shell, `sed`, `xargs`, a quoted or computed name), `||`, or a
+# lone `&` after the heredoc leaves the body to be read as shell text. No
+# earlier line may open a compound command or change what a name or a
+# stream means (`exec`, `alias`, a function).
+_SIMPLE_WORD_RX = re.compile(
+    r"""'[^']*'|"(?:[^"$`\\]|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})*\""""
+    r"""|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}""")
+_PLAIN_TEXT = r"[ \tA-Za-z0-9_./=,:@%+~>\x00-]"  # \x00 stands for a simple word
+_PLAIN_LIST_RX = re.compile(rf"(?:{_PLAIN_TEXT}|;|&&)*")
+# A redirection whose operator holds an `&` but starts no job (`2>&1`,
+# `>&2`, `&>log`, `&>>log`); it reads as `>`. The operator must reach a
+# plain target word, so `& >x`, `&>(sh)`, `>& >(sh)` and a lone `&` keep
+# their `&` and are refused.
+_AMPERSAND_REDIRECT_RX = re.compile(r"(?:>&|&>>?)(?=[ \t]*[A-Za-z0-9_./=,:@%+~\x00-])")
+_PIPE_STAGE_RX = re.compile(rf"{_PLAIN_TEXT}*")
+# Programs that only pass text on: none runs its input or a program named
+# in its arguments, except through the options listed below. Not sed, awk,
+# perl, xargs, env, sudo, time, less or more (`!cmd`), or any shell.
+_TEXT_FILTERS = frozenset({
+    "head", "tail", "grep", "egrep", "fgrep", "rg", "tee", "sort", "uniq", "wc",
+    "cat", "cut", "tr", "nl", "column", "fold", "jq", "tac", "rev",
+})
+_TEXT_FILTER_DIRS = frozenset({"", "/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"})
+# Options through which a filter runs a program (`sort --compress-program`,
+# accepted abbreviated down to `--co`; `rg --pre`). A quoted or variable
+# word could spell one, so such a filter takes none.
+_FILTER_PROGRAM_OPTIONS = {"sort": "--co", "rg": "--pre"}
+_HEREDOC_OPERATOR_RX = re.compile(
+    r"<<-?[ \t]*(?:(?P<q>['\"])(?P<quoted>[A-Za-z_][A-Za-z0-9_]*)(?P=q)"
+    r"|(?P<bare>[A-Za-z_][A-Za-z0-9_]*))")
+_ENCLOSING_WORDS = (r"if|then|elif|else|fi|for|while|until|do|done|case|esac|select|repeat"
+                    r"|function|coproc|\{|\}")
+# Words an opener line may not hold: compound commands, and commands that
+# run their arguments.
+_COMPOUND_WORD_RX = re.compile(
+    rf"(?<![^\s;&|()])(?:{_ENCLOSING_WORDS}|time|eval|exec|!)(?=[\s;&|()]|$)")
+# Shell text on an earlier line after which no body is skipped: a compound
+# command whose output may go on to a shell (`{ cat <<EOF ...; } | sh`), or
+# a change to what `cat` or a stream means (`exec > >(sh)`, `cat() { sh; }`).
+_POISON_RX = re.compile(
+    rf"(?<![^\s;&|()`])(?:{_ENCLOSING_WORDS}|exec|eval|alias|trap)(?=[\s;&|()`]|$)"
+    r"|\([ \t]*\)"
+    # `source` reading anything but a named file (`<<<`, `<(`, /dev/stdin).
+    r"|(?<![^\s;&|()`])(?:source|\.)[ \t][^\n;&|]*(?:<|/dev/)")
+_ASSIGNMENT_WORD_RX = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+_SCRIPT_READER_RX = re.compile(r"python[0-9.]*|Rscript|R")
+# Interpreter options that take no value and no program.
+_SCRIPT_READER_FLAGS = frozenset({
+    "-", "-u", "-B", "-I", "-s", "-S", "-E", "-O", "-OO", "-q", "-b", "-v",
+    "--vanilla", "--no-save", "--no-restore", "--no-echo", "--quiet", "--slave",
+    "--no-environ", "--no-site-file", "--no-init-file",
+})
+_SHELL_WORD_RX = re.compile(
+    r"(?:ba|z|da|k|c|tc|fi)?sh|ssh|su|sudo|doas|docker|podman|kubectl|srun|salloc|at|batch"
+    r"|crontab|parallel|xargs|expect|tmux|screen|nohup|setsid|sbatch|qsub|bsub|nsenter"
+    r"|chroot|script|watch|timeout")
+_SUBSTITUTION_CALLER_RX = re.compile(
+    r"git[ \t]+(?:commit|tag)(?=[ \t])|gh[ \t]+(?:pr|issue|release)(?=[ \t])")
+_BODY_EXPANSION_RX = re.compile(r"`|\$[({]")
+# A body stored as a shell script may be run by a later line (`bash run.sh`,
+# `./job`): its `&` then starts a job from this same command.
+_SHELL_SCRIPT_NAME_RX = re.compile(
+    r"\.(?:sh|bash|zsh|ksh|csh|command|slurm|sbatch|pbs|sge|lsf|job)(?![A-Za-z0-9_])")
+_SHELL_SHEBANG_RX = re.compile(r"#![^\n]*(?<![A-Za-z0-9_])(?:ba|z|da|k|c|tc)?sh(?![A-Za-z0-9_])")
+
+
+def _plain_command(text: str) -> list[str] | None:
+    """The words of the last command in ``text`` (simple words already
+    replaced) when ``text`` is a `;`/`&&` list of plain commands with no
+    compound command in it; None otherwise."""
+    if not _PLAIN_LIST_RX.fullmatch(text) or _COMPOUND_WORD_RX.search(text):
+        return None
+    words = [os.path.basename(word) for word in re.split(r";|&&", text)[-1].split()]
+    while words and _ASSIGNMENT_WORD_RX.match(words[0]):
+        words.pop(0)
+    if any(_SHELL_WORD_RX.fullmatch(word) for word in words):
+        return None
+    return words
+
+
+def _reads_data(words: list[str]) -> bool:
+    """True for `cat`, `tee`, and a script interpreter reading its program
+    or its input from the heredoc (not one given a program in its options)."""
+    if words[:1] == ["env"]:
+        words = words[1:]
+        while words and _ASSIGNMENT_WORD_RX.match(words[0]):
+            words.pop(0)
+    elif len(words) > 1 and words[0] in ("uv", "poetry", "pixi") and words[1] == "run":
+        words = words[2:]
+    if not words:
+        return False
+    if words[0] in ("cat", "tee"):
+        return True
+    return (_SCRIPT_READER_RX.fullmatch(words[0]) is not None
+            and all(word in _SCRIPT_READER_FLAGS or not word.startswith("-")
+                    for word in words[1:]))
+
+
+def _plain_tail(tail: str) -> bool:
+    """True when the opener line's text after the heredoc operator is the
+    TAIL of the plain form: words and redirections, then pipes into text
+    filters only, then an optional `;`/`&&` list of plain commands."""
+    text = _AMPERSAND_REDIRECT_RX.sub(">", _SIMPLE_WORD_RX.sub("\0", tail)).replace("|&", "|")
+    later = re.search(r";|&&", text)
+    pipeline, rest = (text, "") if later is None else (text[: later.start()],
+                                                      text[later.end():])
+    if not _PLAIN_LIST_RX.fullmatch(rest):
+        return False
+    first, *stages = pipeline.split("|")
+    if not _PIPE_STAGE_RX.fullmatch(first):
+        return False
+    for stage in stages:
+        words = stage.split()
+        if not _PIPE_STAGE_RX.fullmatch(stage) or not words or "\0" in words[0]:
+            return False
+        name = os.path.basename(words[0])
+        if name not in _TEXT_FILTERS or os.path.dirname(words[0]) not in _TEXT_FILTER_DIRS:
+            return False
+        option = _FILTER_PROGRAM_OPTIONS.get(name)
+        if option and any("\0" in word or word.startswith(option) for word in words[1:]):
+            return False
+    return True
+
+
+def _heredoc_read_as_data(body: HeredocBody, lines: list[str]) -> bool:
+    """True when the opener line has one of the two shapes above and the
+    shell substitutes nothing into the body."""
+    line = lines[body.opener_line]
+    if not body.clean_line or not body.closed:
+        return False
+    operator = _HEREDOC_OPERATOR_RX.search(line)
+    if operator is None:
+        return False
+    head = _SIMPLE_WORD_RX.sub("\0", line[: operator.start()])
+    tail = line[operator.end():]
+    if _SHELL_SCRIPT_NAME_RX.search(line) or _SHELL_SHEBANG_RX.match(lines[body.first]):
+        return False
+    if not body.context:
+        words = _plain_command(_AMPERSAND_REDIRECT_RX.sub(">", head))
+        if words is None or not _reads_data(words) or not _plain_tail(tail):
+            return False
+        if body.quoted:
+            return True
+        # An unquoted delimiter: the shell runs `$(...)`, `${ ...; }` and
+        # backticks in the body, and a backslash can split one across lines.
+        return not any(_BODY_EXPANSION_RX.search(lines[number])
+                       or lines[number].endswith("\\")
+                       for number in range(body.first, body.last))
+    if (body.context != (("sub", '"'),) or not body.quoted or tail.strip()
+            or not head.endswith('"$(cat ')):
+        return False
+    words_text = head[: -len('"$(cat ')]
+    if _plain_command(words_text) is None:
+        return False
+    caller = re.split(r";|&&", words_text)[-1].lstrip()
+    closing = lines[body.last + 1] if body.last + 1 < len(lines) else ""
+    return (_SUBSTITUTION_CALLER_RX.match(caller) is not None
+            and closing.lstrip(" \t").startswith(')"'))
+
+
+# Commands that run a string argument as shell text: what is quoted data to
+# this shell is a command to the one they start. The named ones count as
+# the command of a statement (after assignments and wrappers such as
+# `sudo`); a shell with `-c` counts anywhere (`docker exec c sh -c '...'`).
+_RUNS_A_STRING_RX = re.compile(
+    r"^[ \t(]*(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S*|sudo|env|time|command|exec|builtin|nice)[ \t]+)*"
+    r"(?:[A-Za-z0-9_.~/-]*/)?(?:eval|trap|ssh|xargs|parallel|watch)(?=[ \t]|$)"
+    # `c` anywhere in one cluster of option letters (`-c`, `-lc`, `-ce`);
+    # the first `c` is the one matched, so the cluster is read once.
+    r"|(?<![A-Za-z0-9_.-])(?:ba|z|da|k|c|tc|fi)?sh[ \t](?:[^\n]*[ \t])?"
+    r"-[A-Zabd-z]*c[A-Za-z]*(?=[ \t]|$)"
+    r"|(?<![A-Za-z0-9_.-])su[ \t](?:[^\n]*[ \t])?-c(?=[ \t]|$)")
+_STATEMENT_END_RX = re.compile(r"[;&|]")
+
+
+def _string_given_to_a_shell_launches(reading: ShellReading) -> bool:
+    """True when a statement that hands a string to another shell (`eval`,
+    `sh -c`, `ssh`) holds a launch anywhere in its text, quoted or not.
+
+    A statement runs between top-level operators: one inside a quoted word
+    or a `$(` belongs to the string. It goes on through the following lines
+    while a quote or `$(` stays open, and ends at the first top-level
+    operator after that closes.
+    """
+    for number, top in enumerate(reading.top):
+        if top is None or reading.open_at_start[number]:
+            continue
+        masked = reading.masked[number] or ""
+        raw = reading.lines[number]
+        start = 0
+        ends = [found.start() for found in _STATEMENT_END_RX.finditer(top)] + [len(top)]
+        for position, end in enumerate(ends):
+            if _RUNS_A_STRING_RX.search(masked[start:end]):
+                parts = [raw[start:end]]
+                if position == len(ends) - 1:
+                    following = number + 1
+                    while (following < len(reading.lines)
+                           and reading.open_at_start[following]):
+                        text = reading.lines[following]
+                        later = reading.top[following]
+                        cut = _STATEMENT_END_RX.search(later) if later is not None else None
+                        parts.append(text[: cut.start()] if cut else text)
+                        following += 1
+                        if cut:
+                            break
+                if _launches_job("\n".join(parts)):
+                    return True
+            start = end + 1
+    return False
+
+
+def _launches_job(text: str) -> bool:
+    return bool(_BACKGROUND_AMP_RX.search(text) or _BACKGROUND_WORD_RX.search(text))
 
 
 def starts_background_job(command: str) -> bool:
@@ -2084,10 +2810,43 @@ def starts_background_job(command: str) -> bool:
     Deliberately broad: a false positive only downgrades the observation
     to `background`; a miss would let a still-running job's later writes
     pass as nothing.
+
+    The check reads the command's shell text: not quoted data, not
+    comments, and not a heredoc body that is provably data (a script being
+    written, with its `&`; see the grammar above). A body not proven to be
+    data is read whole, quotes and all, since whatever runs it has its own
+    quoting. When the reading itself is in doubt (a quote or heredoc that
+    never closes, a construct the reader does not model), every character
+    of the command counts; so does every character of a statement that
+    hands a string to another shell (`eval`, `sh -c`, `ssh`).
     """
-    unquoted = _QUOTED_RX.sub(" ", command)
-    unquoted = re.sub(r"#[^\n]*", " ", unquoted)
-    return bool(_BACKGROUND_AMP_RX.search(unquoted) or _BACKGROUND_WORD_RX.search(unquoted))
+    reading = read_shell(command)
+    if reading.uncertain or reading.unterminated:
+        return _launches_job(command)
+    shell_text = "\n".join(text for text in reading.masked if text is not None)
+    if _launches_job(shell_text):
+        return True
+    if _string_given_to_a_shell_launches(reading):
+        return True
+    opened: dict[int, int] = {}
+    for body in reading.bodies:
+        opened[body.opener_line] = opened.get(body.opener_line, 0) + 1
+    poisoned_from = len(reading.lines)
+    for number, text in enumerate(reading.masked):
+        if text is not None and _POISON_RX.search(text):
+            poisoned_from = number + 1  # lines after this one
+            break
+    for body in sorted(reading.bodies, key=lambda found: found.opener_line):
+        if (opened[body.opener_line] == 1 and body.opener_line < poisoned_from
+                and _heredoc_read_as_data(body, reading.lines)):
+            continue
+        # Read by something this grammar does not know (a shell, `source`):
+        # it may also have changed what a later reader's name means.
+        poisoned_from = min(poisoned_from, body.opener_line + 1)
+        end = body.last if body.closed else body.last + 1
+        if _launches_job("\n".join(reading.lines[body.first:end])):
+            return True
+    return False
 
 
 def _payload_string(payload: dict[str, Any], *keys: str) -> str | None:
@@ -2168,8 +2927,9 @@ def hook(state_dir: Path, repo_root: Path, host: str, raw: str) -> int:
                     # recorded, but never credited to this call as its own.
                     edit_result = "unknown"
         response = payload.get("tool_response")
-        # Only the Antigravity App adapter sets these; a native response never can.
-        adapter = response if host == "antigravity-app" and isinstance(response, dict) else {}
+        # Only the Antigravity App and CLI adapters set these; a native response never can.
+        adapter = (response if host in {"antigravity-app", "antigravity-cli"} and isinstance(response, dict)
+                   else {})
         expected = adapter.get(EXPECTED_SHA256_KEY)
         post(state_dir, host=host, session=session, call_id=call_id, tool=tool, agent=agent,
              repo_root=repo_root if edited is not None else None, edited=edited,
@@ -2177,7 +2937,11 @@ def hook(state_dir: Path, repo_root: Path, host: str, raw: str) -> int:
              expected_sha256=expected if isinstance(expected, str) and _SHA256_RX.fullmatch(expected) else None,
              bytes_unknown=adapter.get(BYTES_UNKNOWN_KEY) is True,
              single_path=adapter.get(SINGLE_PATH_KEY) is True,
-             transcript=payload.get("transcript_path"))
+             transcript=payload.get("transcript_path"),
+             # These adapters may close an edit early, from the next call's PreToolUse
+             # (`close_settled_app_edits`): a callback or Stop recovery after that must
+             # not close it again with bytes hashed later.
+             once=host in {"antigravity-app", "antigravity-cli"} and edited is not None)
     if host == "claude" and event == "PreToolUse":
         # A call this session's host refused since the last hook ran: closed
         # now, so it is not counted as running beside the calls that follow.

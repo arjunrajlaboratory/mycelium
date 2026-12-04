@@ -13,6 +13,7 @@ import re
 import sys
 from pathlib import Path
 
+import claim_ledger
 import markdown_fences as fences
 from detect_recurrence import _MITIGATION_LINE_RE
 
@@ -417,6 +418,51 @@ def check_agent_guidance(target_dir: Path, result: ValidationResult):
         )
 
 
+def check_claim_ledger(target_dir: Path, result: ValidationResult):
+    """Validate optional `.living/claims.json` when present (no-op if absent)."""
+    ledger_path = target_dir / ".living" / "claims.json"
+    if not ledger_path.exists() and not ledger_path.is_symlink():
+        return
+    try:
+        ledger = claim_ledger.load_ledger(ledger_path, target_dir)
+        ev = claim_ledger.evaluate_ledger(ledger, target_dir)
+    except claim_ledger.ClaimLedgerError as exc:
+        result.error(f".living/claims.json: {exc}")
+        return
+
+    # The ledger still loads with an agent-looking signer (that sign-off simply does not
+    # count), but structure validation reports it so a human re-signs.
+    for claim in ledger.claims:
+        for a in claim.assumptions:
+            if a.accepted_by and not claim_ledger.is_human_signer(a.accepted_by):
+                result.error(
+                    f".living/claims.json: claim {claim.id} assumption {a.id} is signed by "
+                    f"automated/agent identity {a.accepted_by!r}; a human must re-sign it "
+                    "with claim_ledger.py accept-assumption --by"
+                )
+
+    open_asserted = [
+        cid for cid in ev.topo_order
+        if ev.claims[cid].declared_state == "asserted"
+        and ev.claims[cid].effective_state == "open"
+    ]
+    if open_asserted:
+        shown = ", ".join(open_asserted[:_MAX_REPORTED_LINES])
+        if len(open_asserted) > _MAX_REPORTED_LINES:
+            shown += f", and {len(open_asserted) - _MAX_REPORTED_LINES} more"
+        noun = "claim" if len(open_asserted) == 1 else "claims"
+        result.warning(
+            f".living/claims.json has {len(open_asserted)} open asserted {noun} "
+            f"({shown}); run claim_ledger.py check or plan-review before crystallizing findings."
+        )
+
+    for cw in ev.coverage_warnings:
+        untracked = ", ".join(cw["untracked_conclusions"])
+        result.warning(
+            f".living/claims.json does not cover conclusion(s) [{untracked}] in {cw['report']}"
+        )
+
+
 def check_data_structure(target_dir: Path, result: ValidationResult):
     """Check data directory subdirectories."""
     data_dir = target_dir / "data"
@@ -445,6 +491,9 @@ def main():
 
     print("Checking learning mitigation types...")
     check_learning_mitigation_types(target_dir, result)
+
+    print("Checking optional claim ledger...")
+    check_claim_ledger(target_dir, result)
 
     print("Checking top-level directories...")
     check_top_level_directories(target_dir, result)

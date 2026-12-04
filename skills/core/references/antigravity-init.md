@@ -1,4 +1,4 @@
-# Initialize Mycelium in Antigravity IDE or App
+# Initialize Mycelium in Antigravity IDE, App or CLI
 
 Use this sequence when the user has requested initialization in a Git project
 that does not yet contain `.living/`. If the project already has files, follow
@@ -41,7 +41,7 @@ set -e
 The initializer creates the standard directories and manifests, living layer,
 portable guidance, core convention packs, skillpacks directory and existing-host
 compatibility hooks. Do not manually recreate those outputs or reinstall the
-same packs. The native Antigravity IDE or App plugin already supplies its hooks;
+same packs. The native Antigravity IDE, App or CLI plugin already supplies its hooks;
 initialization does not need another entry in the user's `.agents/hooks.json`.
 Preserve unrelated `.agents/hooks.json` entries, `.vscode/settings.json`, and
 user-authored guidance. Inspect a relevant error if a command fails; routine
@@ -59,6 +59,12 @@ Then settle the scientific linters (the core skill's step 4a): ask the user,
 recommending yes, and record the answer with
 `"$MYCELIUM_PYTHON" "$MYCELIUM_PLUGIN_ROOT/skills/core/scripts/setup_linters.py" --target-dir "$MYCELIUM_WORKSPACE" enable`
 (or `disable`).
+Then settle the workflow tool (the core skill's step 4b). Run
+`"$MYCELIUM_PYTHON" "$MYCELIUM_PLUGIN_ROOT/skills/core/scripts/setup_workflow.py" --target-dir "$MYCELIUM_WORKSPACE" status`.
+Exit 0 means it is already chosen. On exit 2, ask the user (proposing a tool
+the output says is already in use) and record the answer with the same
+command ending in `choose snakemake`, `choose dvc`, or `choose none`. Set the
+three variables again in that shell call; they do not carry over.
 Do not invoke external coding agents to generate the index or initialize the
 project. An offline setup pass does not prove native skill selection, automatic
 hook dispatch or session completion.

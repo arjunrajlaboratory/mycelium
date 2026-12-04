@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Antigravity CLI (`agy`) host profile.** `tools/antigravity.py install
+  --profile cli` installs a workspace-local package
+  (`<workspace>/.agents/plugins/<name>`, owner `mycelium-antigravity-cli`)
+  whose hooks run as host `antigravity-cli`. The CLI sends the App's hook
+  payloads and tool names and keeps the App's step-store format under its own
+  data root (`~/.gemini/antigravity-cli`; verified on `agy` 1.5.16, live audit on 1.5.20), so the
+  profile reuses the App's evidence rules but accepts only CLI conversations
+  and reads only the CLI's own conversation store. Lifecycle state lives under
+  `.mycelium/antigravity-cli/`. `doctor --profile cli` checks the CLI's edit
+  records. `agy` 1.5.20's `write_file` `Append` argument is tracked as an
+  overwrite of its path, without taking the file's bytes from the appended
+  text. Because `agy -p` runs headless, the new
+  `lifecycle-audit` CLI profile can be run by an agent without a person at
+  the App's window. App and IDE packages still refuse CLI conversations, and
+  existing IDE and App installations are unchanged; no migration is needed.
+
 - **A written threat model for reviews.** `docs/threat-model.md` states who
   is trusted (the user, their agent, the host, the chosen repository, and
   same-user state under `.mycelium/`, `.living/` and
@@ -23,7 +39,223 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which input and output paths a manifest masks. No hook or script
   behaviour changes.
 
+### Changed
+
+- **Promoted `llm-failure-modes` to the primary tier (paired with
+  `data-pipeline-leakage`) and narrowed the lighter pass to
+  `doc-schema-fidelity` + `code-quality`.** `/mycelium:review` keeps all seven
+  specialist checklists in five sub-agents by default, moving
+  `llm-failure-modes` out of the 3-checklist lighter-tier bundle (where easier
+  doc/style diffs crowded out semantic control-flow checks) into a combined
+  primary-tier pass with `data-pipeline-leakage` (~20-call orientation budget,
+  explicit non-crowding and single-category ownership rules, and clean
+  splitting under `--all-frontier` or software-only scopes). Added explicit
+  checks to `llm-failure-modes.md` (and `synthesis.md`'s Major ladder) for
+  unwired QC/confounder variables, vacuous assertions/guards/positive
+  controls, and hardcoded/stubbed parsers masquerading as metadata loaders.
+
+- **Split `results-and-claims` reviews now partition shared cross-cutting
+  documents and table-scan ownership between Half A and Half B.** When
+  `/mycelium:review` dispatches two `results-and-claims` sub-agents for large
+  or multi-analysis scopes, Step 1 indexes shared-document headline claims,
+  cohort definitions, and caveats (`path:line`) alongside the explicit
+  partition, assigning each shared document (`.living/findings/`,
+  `ANALYSIS_MANIFEST.md`, `DATA_MANIFEST.md`, combined overview HTML/PDF
+  reports, slide decks, `NEXT_STEPS.md`) and each output table's full
+  whole-table scan to one half (when splitting a single large overview
+  document, every section — including mixed or table-free prose — is assigned
+  to exactly one half). Both halves keep the full conclusion and
+  shared-document claim index in view to catch cross-half contradictions
+  (including between shared documents), may run targeted checks on a
+  cross-half table for any distinct claim or qualifier in an assigned
+  conclusion or shared document, and return their compact claim ledgers and
+  table-owner check coverage so synthesis can cross-check merged ledgers for
+  secondary contradictions, propagate table-owner failures or skips to
+  dependent claims in the other half, and avoid listing delegated checks as
+  unavailable evidence.
+
+- **`/mycelium:review` context pack now includes the trusted local runtime and
+  bounded one-line table/JSON schemas.** Step 1 now treats repository
+  environment declarations and lockfiles (`ENVIRONMENTS_INSTALLATIONS.md`,
+  `pyproject.toml`, `requirements*`, `requirements.lock`, `uv.lock`,
+  `renv.lock`, `environment.yml`, read at the reviewed revision SHA on
+  revision-based scopes) as hints, records only an independently trusted
+  local interpreter (using a runtime outside the checkout on untrusted
+  checkouts when an in-repo `.venv`'s startup/library paths cannot be
+  verified), isolates inspection and specialist checks outside the repository
+  (`python3 -IB` / `Rscript --vanilla`, keeping bytecode writes, checkout
+  editable installs, and inherited `R_LIBS` off the checkout), records
+  dependency match, mismatch, or unknown compatibility against the reviewed
+  revision (routing mismatched/unknown version-sensitive checks to
+  **Checks not run / unavailable evidence** across all specialists), and
+  includes a bounded one-line schema preview (~400-char cap per file,
+  embedded line breaks escaped, labels serialized as quoted untrusted data)
+  for each cited output table and JSON registry (skipping `#`-comment
+  preambles and capping record-parsed headers at ~20 columns when a header
+  row is established, marking headerless/ambiguous tables by column count
+  only, plus capped top-level keys or array element counts and bounded
+  sample-entry shape for `numbers.json`, extracted from the reviewed revision
+  SHA). Sub-agent effort-budget (`README.md`) and `results-and-claims`
+  guidance direct every specialist to use that recorded isolated invocation
+  and schema preview instead of burning calls on `ModuleNotFoundError` or
+  guessed column names.
+
 ### Fixed
+
+- **`tools/antigravity.py doctor` no longer runs code from the package it
+  checks.** The App (and now CLI) edit-record diagnostic imported the
+  workspace package's own store reader; it now uses this checkout's reader.
+  A workspace package and its manifest are repository-controlled, so a
+  matching hash never made that code trusted. That census, which snapshots
+  recent native stores, now runs only for an explicit `doctor`, not inside
+  `install` or `uninstall` ownership checks. When the installed reader is not
+  this checkout's, the census reports `inconclusive` instead of describing
+  what this checkout, rather than the installed hooks, recognises.
+- **Antigravity App appends are tracked.** The App's `write_file` also
+  sends `Append: true`; the reader refused that argument, so App appends went
+  untracked and Stop recovery rejected them. Both hosts now accept the exact
+  captured append shape, with the file's bytes unknown at Stop recovery.
+- **Antigravity App guidance on unverifiable commands.** It said such a
+  command leaves the work cycle unfinalized; Stop actually logs its output
+  provenance as unverified and continues. The guidance now says so and tells
+  the model not to rerun or wait on the command for that reason.
+- **Antigravity App: a script written and then run gets a certain producer
+  for its outputs.** The App delivers an edit's PostToolUse while the edit's
+  step is still running, so the edit stayed open until Stop recovery. Every
+  later call of the turn ran beside it, and the outputs of the command that
+  ran the new script were attributed `shared` with the edit. Each App
+  PreToolUse now first closes this work cycle's earlier edits that the App's
+  own conversation store records as completed. It uses the same checks as
+  Stop recovery: a DONE, built-in, typed FileEdit for that exact step, in
+  this project and outside `.living`, `.mycelium` and `.agents`. The edit is
+  closed before the new call starts, so that call no longer overlaps it. As
+  at Stop, the edited file is hashed only for a `write_file` whose file holds
+  exactly its `Content`, and is otherwise recorded as written with its bytes
+  unknown. An edit the store does not prove done, or one there is no time
+  for in the PreToolUse budget, stays open, and the verdict stays `shared`.
+  The store copy and the close's lock waits are bounded by the same budget,
+  and a copy cut off by the deadline is removed. The close reads only the
+  open edits' steps, and looks an edit up at no more than three later calls.
+  The edit's late callback and Stop recovery still credit its activity. Of
+  all the closers of one edit, only the first to reach the I/O journal
+  records an observation, so a later one never adds bytes it hashed after
+  another call ran; a closer that cannot reach the journal records none. A
+  protected directory now also matches another letter case when it is the
+  same directory on disk (`.Living` on a case-insensitive volume); a folder
+  that is only named `.Living` is observed like any other. The `agy` CLI profile does the
+  same from its own store, and an append (whose `Content` is only the added
+  text) is always recorded with its bytes unknown.
+
+## [0.11.0] - 2026-11-29
+
+### Added
+
+- **Setup offers a declared workflow tool.** A repository can choose
+  Snakemake, DVC, or neither for its analysis steps; the answer is recorded
+  once in `.living/workflow.json` by `setup_workflow.py`. With a tool chosen,
+  the `analyze` skill has every kept result come from a declared step run
+  through the tool, as `skills/core/references/workflow-guide.md` describes.
+  Mycelium's lineage record does not yet read either tool's own record, and
+  the automatic reminder to record an analysis does not yet fire for
+  `dvc repro` (it does for `snakemake`); the guide tells the agent to
+  complete the protocol unprompted. The
+  file-change observer now skips `.dvc/`, as it already skipped
+  `.snakemake/`. Existing repositories are asked the first time an analysis
+  runs; nothing changes for one that answers "neither".
+
+- **`/mycelium:review` checks each stated conclusion against its output
+  tables.** A seventh specialist, `results-and-claims`, works from the
+  results document down: it reads every row of each cited table, checks
+  conclusions against one another, and runs read-only recomputations
+  (leave-one-out, rank correlation, bootstrap, cluster-robust refits,
+  noise-floor estimates) where they could change a number, direction, or
+  scope. It is exempt from the diff-only rule, runs without seeing the other
+  specialists' findings, and self-skips when nothing in scope reports
+  results. A results document with more than six numbered conclusions gets
+  two `results-and-claims` sub-agents, each checking half the conclusions in
+  depth and all of them against one another. Reports gain an **Empirical
+  claims & results** category, and
+  `validate_review_report.py` now requires its tally row (`0 | 0 | 0` when
+  it skipped), so a report written to the six-category template no longer
+  validates.
+
+- **Scoped re-review.** `--focus C7,C8` (conclusion IDs or files), with an
+  optional `--cleared` list, reviews part of a large analysis in depth and
+  treats the rest as boundary context, filing findings outside the focus
+  only when something in the focus invalidates them. It runs in the main
+  session, with the `results-and-claims` pass done and recorded first,
+  because starting five sub-agents costs more than a narrow focus saves.
+
+- **Model tiers for review specialists.** `llm-failure-modes`,
+  `doc-schema-fidelity`, and `code-quality` run on the host's lighter model
+  when its sub-agent tool offers a per-agent model choice, and on the
+  primary model otherwise or with `--all-frontier`. The three share one
+  sub-agent by default, so a full review dispatches five (six when the
+  results document has more than six conclusions). The orchestrator
+  writes one context pack (in-scope files, numbered conclusions, tables) that
+  every sub-agent reads first, and each works to a rough call budget with
+  batched reads. The report header records which tier each ran on.
+
+- Review checklists gain in-sample empirical-null leakage, baseline-mask
+  row drops, subject overlap across compared groups, clustering carried
+  across sibling scripts, small-`n` correlation leverage, noise-dominated
+  derived classifications, dropped signs, and inline numbers no script
+  computes.
+
+- **Claim Ledger (`.living/claims.json`), strongly recommended during `init`,
+  `analyze`, `report`, and `crystallize-findings` (opt-in for existing repos),
+  for tracking reviewed scientific conclusions, DAG staleness, human-accepted
+  `contingent` caveats, and crystallization gating.**
+  `skills/core/scripts/claim_ledger.py` (documented in
+  `skills/core/references/claim-ledger.md`) lets analyses link conclusions via
+  stable HTML anchors (`<!-- claim:C4 -->`) or conclusion-scoped numbered
+  prefixes to upstream claims, scripts, tables, and shared `data_assets`. It
+  deterministically computes content-hash staleness, separates blocking
+  `epistemic` findings from non-blocking `hygiene` TODOs, requires a human
+  signer (`accept-assumption --by`, rejecting automated/agent identifiers and
+  refuted assumptions, bound to exact assumption wording) before a claim can
+  stand as `contingent`, requires the review report to carry its review-time
+  evidence snapshot (`**Claim ledger snapshot:**` from `plan-review --write`)
+  before clearing claims or recording `--full` passes, keeps Major findings
+  that are not bound to a claim in `unmapped_findings` and blocks clearing
+  and crystallization until they are triaged, emits scoped
+  `/mycelium:review --focus` plans between edits and full-pass reminders before
+  finalizing, and blocks premature crystallization of `open` or `retracted`
+  claims, and of `conjecture` claims whose data or premises, at any depth
+  upstream, are known to be bad, via `gate-crystallize` in
+  `crystallize-findings`. A human can release a flagged data asset with
+  `unflag-asset --by --note`, and an unsafe or unreadable path (such as a
+  symlinked data directory, or a draft report with an unclosed code fence)
+  blocks only the claims that use it.
+  `skills/core/scripts/validate_structure.py` validates `.living/claims.json`
+  when present and stays a complete no-op when absent.
+
+### Fixed
+
+- **Declared-workflow follow-ups.** When a repository has files for both
+  Snakemake and DVC, `setup_workflow.py status` now says so once and tells
+  the agent to ask which to use, instead of proposing both. The `analyze`
+  skill and the workflow guide now have the agent ask the user before the
+  repository's first run through the chosen tool, saying what it will
+  install and create. The guide's example commands use `python3`, as the
+  rest of the documentation does. The maintainer runbook no longer lists
+  `--disable-slash-commands` among the flags for live tests: it disables
+  plugin skills too.
+
+- **Sessions that skip the `analyze` skill now still meet the workflow-tool
+  choice.** The rule to check `setup_workflow.py status` before running
+  analysis code, and to ask when the repository has not chosen, lived only
+  in the `analyze` skill. In a live test, an agent asked to run an existing
+  analysis did not load that skill and kept its results with no tool ever
+  chosen. Now, after every analysis run in a repository with no valid
+  choice, the post-action hook puts a workflow line ahead of its
+  bookkeeping protocol. The line says to run the check and ask the user, to treat
+  what the run wrote as provisional until then, and to rerun through a
+  declared step if they choose Snakemake or DVC. It asks for repair when
+  `.living/workflow.json` is unreadable. The rule is also in `MYCELIUM.md`'s
+  "While Working" list. Migrating an existing repository inserts it after
+  the generated `run.sh` rule. Migration never rewrites a workflow rule
+  that is already there.
 
 - **A Bash or edit call that Claude Code refuses no longer marks the rest of
   the turn as overlapping (#178).** Claude Code runs `PreToolUse` before its
@@ -40,6 +272,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exact record leaves the call open, to close at turn end as before. This
   includes an interrupted call, a call that ran and failed, an unreadable
   line, and a subagent's call. Codex and Antigravity are unchanged.
+
+- **A script written through a heredoc is no longer taken for a background
+  job.** The observer's background check read heredoc bodies as shell text.
+  A foreground `cat > script.py <<'EOF'` whose body held `&` (pandas'
+  `(a == 1) & (b == 2)`) or a word such as `nohup` was recorded as a detached
+  job. No host event ends a detached job, so every later observation in the
+  session was `overlap` until the 24-hour age bound. The check now skips a
+  heredoc body when its opener line has one of two exact shapes: a plain
+  top-level `cat`, `tee`, `python`, `Rscript` or `R` command, or a
+  `git commit` / `gh pr` message given as `"$(cat <<'EOF'`. The command may
+  redirect (`2>&1`, `> out.txt`) and pipe into text filters such as `tail`,
+  `head`, `grep` or `tee` (`python3 - <<'EOF' 2>&1 | tail -20`). Every other
+  heredoc is still read as shell text: one read by a shell or `ssh`, piped
+  onward, inside a subshell or compound command, stored as a shell script,
+  or left open. The lineage detector uses the same heredoc reader.
+
+- **The background check reads shell text with a tokenizer.** It replaces
+  two regular expressions that removed quoted strings and then comments.
+  Jobs it now sees: one after a comment holding an apostrophe, one on a
+  line with `$#` or `a#b`, one inside `"$(...)"`, and one in a string given
+  to `eval`, `sh -c`, `ssh` or `trap`. A launcher word (`nohup`, `setsid`,
+  `sbatch`, ...) counts wherever it stands unquoted, so `ROOT=$(pwd) nohup
+  job` and `/usr/bin/nohup job` are seen. A bitwise `&` inside `$((...))` no
+  longer counts as a launch.
+
+- **A background job the host reports finished no longer leaves its open
+  marker behind.** At Stop, the observer ended the job's interval but kept
+  its marker file under `.mycelium/io/open/`. Once journal compaction dropped
+  the ended interval, the marker counted as a running call again, and later
+  observations were `overlap` until the marker aged out after 24 hours. The
+  marker is now removed when the job ends.
+
+- **An analysis script named through a shell variable in the same command is
+  recorded as an analysis run.** `S=scripts/run.py; python "$S"` and
+  `D=scripts; python "$D/run.py"` (also `Rscript`, `R -f`, and `R --file=`)
+  were recorded as a generic data command with no script or script hash. The
+  detector now follows a variable only when the last assignment before the
+  run is a plain literal statement at the top level and the result is an
+  existing script file. Anything it cannot follow exactly leaves the command
+  as before: a dynamic value (`S=$(...)`, `S=$OTHER`), a prefix assignment,
+  a compound command or function anywhere in the command, `eval`, `source`,
+  `read` or `printf` between the assignment and the run, an assignment
+  reached through `||` or a pipe, and names the shell sets itself. One
+  visible change: a user's own script reached through a literal variable
+  (`P=/some/dir; python3 $P/tool.py`) is now recorded as a run of that
+  script, where it was an unreadable-script warning before.
+
+- **An assignment after `&&`, `||` or `|` at a line end is no longer read as
+  unconditional.** `PY=/a/python; false &&` followed by `PY=/b/python` on
+  the next line made the detector record `/b/python` as the interpreter.
 
 ## [0.10.1] - 2026-11-25
 

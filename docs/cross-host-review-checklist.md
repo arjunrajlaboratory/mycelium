@@ -60,7 +60,11 @@ apply.
       tracker and the I/O observer on `apply_patch` PostToolUse; and Stop.
 - [ ] Every PreToolUse handler is observation only: it exits 0 on every
       path and writes only under `.mycelium/io/` after the shared-state
-      containment check. On Claude and Codex it prints nothing and emits no
+      containment check. The one exception is Antigravity's private
+      snapshot of the host's own conversation store, in a temporary
+      directory that it removes before returning, or from its deadline
+      handler when the deadline cuts it off; the copy is bounded by the
+      handler's deadline. On Claude and Codex it prints nothing and emits no
       permission decision. On Antigravity, which requires a decision, it
       prints exactly `{"decision": "allow"}` (defer to the host's policy) on
       every path, including a crash, a hang past its bound and a malformed
@@ -622,6 +626,12 @@ apply.
       unrelated tables in later appendices.
 - [ ] All required category rows are validated, including zero-finding
       categories, and unexpected finding or tally categories are rejected.
+- [ ] The report templates in `skills/review/SKILL.md` and `synthesis.md`
+      list exactly the validator's categories, and every specialist in the
+      dispatch table has a checklist file (a contract test pins both).
+- [ ] Review instructions name model tiers by role or host alias, never a
+      versioned model ID, and fall back to the primary model when a host
+      has no per-agent model choice.
 
 ## Required Adversarial Regression Matrix
 
@@ -641,7 +651,9 @@ exercise them.
 | An async native command overwrites an existing output after its first hook | No output snapshot is finalized while RUNNING; matching terminal evidence produces one action with the final observed hash, while unavailable completion remains unresolved. |
 | The Antigravity PreToolUse helper crashes, prints another decision, exits silently, cannot start, or hangs with SIGALRM blocked | The packaged wrapper still prints exactly `{"decision": "allow"}` and exits 0 within about 2 s; a live App run shows prompts, "Always Allow" grants and denials unchanged. |
 | An Antigravity PreToolUse arrives for a foreign native root, an unsupported tool or a protected edit path | Nothing under `.mycelium/io` is written; the answer is still `allow`. |
+| An App edit's callback found its row RUNNING, and a later command runs the edited script | At the command's PreToolUse the edit is closed only if the App store's row for that exact step is a DONE, verified FileEdit in this root. The command's output is then `sole`. A row that is still running, failed, of another shape or step, outside the root, or with no time left keeps the edit open, and the output stays `shared`. The late callback, Stop recovery and a parallel PreToolUse add no second observation: the journal accepts only the first close (`once`). The store copy and the close's lock waits stay inside the PreToolUse budget, and an edit is looked up at only a few later calls. A closer that cannot reach the journal publishes nothing. A case variant of a protected folder is skipped only when it is that folder on disk: Pre, callback, Stop recovery and the IDE's Post agree. |
 | An Antigravity command the Pre cannot observe still runs (App `IsDaemon`/`BypassSandbox`/unknown argument, IDE `Cwd` outside the project, or an inactive work cycle) and writes while a later foreground call runs | It is journaled without a snapshot as a background call, which turn end leaves open; the later call is marked overlapping, and the index never gives its write `current-in-record` with sole attribution. |
+| A new Antigravity host profile is added (as the CLI joined the App), or a conversation, transcript or step store belongs to another Antigravity host | Every literal host list in the shell hooks, `mycelium_hook_state.py`, `io_observer.py` and the agent-CLI guards names the new host, each guarded by a test that fails when its entry is removed. Each store-backed profile reads only its own native store, and another host's conversation root is refused before any write. |
 | A Stop result is lost after the real finalizer completes | The adapter reconciles an identity-bound acceptance receipt without dispatching again; a missing or mismatched receipt retains an uncertain outcome. |
 | A native host's SQLite store is read while its writer is live, and after it exits | Every App file (database, `-wal`, `-shm`) is byte- and mtime-identical afterwards and no file is created: reads go through a private snapshot, because a `mode=ro` WAL reader still writes `-shm`. |
 | A Claude or Codex edit mentions an adapter-only field name, or reaches the Antigravity package through the shared plugin-root pointer | Host-specific modes are chosen from adapter-set environment, never payload text or a package marker that overrides an explicit host. |

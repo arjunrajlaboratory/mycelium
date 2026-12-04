@@ -39,7 +39,7 @@ For analysis, report generation, idea brainstorming, and code review, direct the
 
 **Purpose**: Scaffold a new or existing repo into a mycelium-enabled living repository.
 
-**Antigravity IDE or App**: Use the short, executable sequence in
+**Antigravity IDE, App or CLI**: Use the short, executable sequence in
 `skills/core/references/antigravity-init.md` for an authorized initial scaffold.
 The shared initializer already creates the structure, manifests, guidance,
 core convention packs and skillpacks directory listed below; do those once.
@@ -53,6 +53,8 @@ knowledge and optional domain steps below after the base scaffold succeeds.
 3. **Existing repo**: Run in restructure mode — audit current structure, propose migration plan, ask user to confirm before proceeding.
 4. **Auto-install core convention packs**: Scan `network/conventions/*/CONVENTION_PACK.yaml` for packs with `core: true` and install each one using `skills/core/scripts/install_convention.py`. Currently the core packs are `robust-analysis`, `report-generator`, and `idea-generator`. These provide batteries-included practices every repo should have.
 4a. **Scientific linters (ask, recommend yes)**: Mycelium lints analysis code with `scilintr` (Python, or the CRAN package for R) and reports with `scitexlintr`, from https://github.com/arjunrajlaboratory/scilintr. Ask the user whether to use them in this repository, recommending yes, and record the answer with `python3 skills/core/scripts/setup_linters.py enable` or `... disable` (it writes `.living/linters.json`; commit it). On yes, install what is missing now: `python3 skills/core/scripts/check_linter_versions.py scilintr "scitexlintr>=0.2"` prints the install command for each missing package; for R code, `install.packages("scilintr")`.
+4b. **Workflow tool (ask)**: Offer to track analysis steps with a declared workflow tool: Snakemake (declared rules; standard in genomics, handles cluster runs), DVC (declared stages with content hashes in a committed lock file), or neither. Once the scaffold exists, run `python3 skills/core/scripts/setup_workflow.py status` from the repository root. Exit 0 means the repository already chose: keep that answer and do not ask again. On exit 2, if the output says the repository already has files for one tool, propose that tool, and otherwise present the three without pressing. Record the answer with `python3 skills/core/scripts/setup_workflow.py choose snakemake` (or `choose dvc`, or `choose none`); it writes `.living/workflow.json`, which you commit. On Snakemake or DVC, install the tool in the project environment and follow `skills/core/references/workflow-guide.md`.
+4c. **Claim ledger (ask in plain text, strongly recommend yes)**: Mycelium tracks scientific conclusions, upstream script/table/data-asset dependencies, human-accepted `contingent` caveats, and crystallization gates in `.living/claims.json` (see `skills/core/references/claim-ledger.md`). If `.living/claims.json` already exists, preserve it without prompting or reinitializing. Otherwise, ask the user in plain text whether to enable `.living/claims.json` in this repository, **strongly recommending yes** — it prevents unreviewed or stale conclusions from crystallizing into `.living/findings/` and drives scoped re-reviews after upstream edits. On yes, run `python3 skills/core/scripts/claim_ledger.py init` (with `--repo <project-root>`) and commit `.living/claims.json`. If the user declines, note the opt-out in `.living/decisions.md` so later sessions do not re-ask.
 5. **Set up skillpacks directory**: Create `skillpacks/` with `.gitignore` and `README.md`. This is where external skill repos (bioSkills, scientific-agent-skills, Autonomous-Science) are cloned for use by the `skill-bridge` convention. The repos are inert reference libraries — never installed as agent skill packs. Prompt the user to clone the repos:
    ```bash
    cd skillpacks/
@@ -156,18 +158,19 @@ knowledge and optional domain steps below after the base scaffold succeeds.
 1. Dispatch a capable subagent with the following instructions:
 2. Read the current project's recent session log (`.living/log/` most recent file) and any generated analysis outputs.
 3. Identify scientific findings — empirical observations, validated/invalidated hypotheses, quantitative results, or methodological discoveries about the domain. **NOT** tooling/process insights (those go to `learnings.md`).
-4. For each finding, check for existing topics:
+4. **Claim-ledger gate (strongly recommended)**: If the repository maintains `.living/claims.json` (see `skills/core/references/claim-ledger.md`), run `python3 skills/core/scripts/claim_ledger.py gate-crystallize <claim_ids>` for the tracked claim(s) behind each finding before writing to `.living/findings/`. Do not crystallize `open` or `retracted` claims — surface their blocking reasons to the user instead. For `contingent` claims, carry every printed `required_caveats` entry verbatim into the finding entry; for `conjecture` claims, label the finding exploratory. Run `accept-assumption` (or `unflag-asset`) only after the user explicitly accepts that exact caveat (or releases that flag) in the conversation, with the user's own name as `--by`; never sign on their behalf. If `.living/claims.json` is absent and no prior opt-out is recorded in `.living/decisions.md`, **strongly recommend** initializing it (`python3 skills/core/scripts/claim_ledger.py init`) and tracking the conclusions before promoting findings from multi-step or multi-session analyses; if the user declines, log the opt-out in `.living/decisions.md` so later sessions do not re-ask.
+5. For each finding, check for existing topics:
    a. Walk up from repo root to find meta-project (parent dir with `.living/`).
    b. Read `{meta-project}/.living/findings/INDEX.md` if it exists.
    c. Semantically match the finding against existing topics.
-5. Route each finding:
+6. Route each finding:
    - **Existing topic match** → append to `{project}/.living/findings/{topic-slug}.md` using the entry template from `skills/core/templates/findings-entry.md`.
    - **No match** → create new `{project}/.living/findings/{topic-slug}.md` using the topic template from `skills/core/templates/findings-topic.md`.
-6. **Topic naming principle**: Prefer broad scientific questions. No project names, organ names, species names, or method names in slugs. Test: "Would a researcher in a different system recognize this as relevant?"
-7. **After writing each finding**, upsert a row in `.living/findings/FINDINGS_REGISTRY.md`. If the file doesn't exist, create it from `skills/core/templates/findings-registry.md`, then run `python3 skills/core/scripts/upsert_table_row.py .living/findings/FINDINGS_REGISTRY.md F-NNN '| F-NNN | ... |'`. This locked helper matches the finding ID exactly and preserves concurrent rows. Columns: ID, Claim, Status, Topic (link to topic file), Implications, Tags, Last Updated.
-8. Run `python3 skills/core/scripts/crystallize_findings.py` to rebuild the cross-project INDEX.md and regenerate all per-project FINDINGS_REGISTRY.md files from the topic file source of truth.
-9. **Consolidation pass** (if invoked explicitly): Scan all topics across all projects, flag potential duplicates (overlapping tags or similar descriptions), and suggest merges to the user.
-10. Return single-line summary: "Added N findings to M topics (N new topics created)."
+7. **Topic naming principle**: Prefer broad scientific questions. No project names, organ names, species names, or method names in slugs. Test: "Would a researcher in a different system recognize this as relevant?"
+8. **After writing each finding**, upsert a row in `.living/findings/FINDINGS_REGISTRY.md`. If the file doesn't exist, create it from `skills/core/templates/findings-registry.md`, then run `python3 skills/core/scripts/upsert_table_row.py .living/findings/FINDINGS_REGISTRY.md F-NNN '| F-NNN | ... |'`. This locked helper matches the finding ID exactly and preserves concurrent rows. Columns: ID, Claim, Status, Topic (link to topic file), Implications, Tags, Last Updated.
+9. Run `python3 skills/core/scripts/crystallize_findings.py` to rebuild the cross-project INDEX.md and regenerate all per-project FINDINGS_REGISTRY.md files from the topic file source of truth.
+10. **Consolidation pass** (if invoked explicitly): Scan all topics across all projects, flag potential duplicates (overlapping tags or similar descriptions), and suggest merges to the user.
+11. Return single-line summary: "Added N findings to M topics (N new topics created)."
 
 ---
 

@@ -122,11 +122,13 @@ this identity-format change and must not be relabeled as a new candidate pass.
 The standalone Antigravity App uses its own package profile. It does not share
 an installation, owner, state directory or validation evidence with the IDE,
 Claude Code or Codex. The App package is workspace-local only. Install it into
-an existing Git project, with Python 3.11 or newer, from this checkout:
+an existing Git project, with Python 3.11 or newer, from this checkout. Set
+`WS` to the Git root you will open in the App and `PY` to the interpreter the
+hooks will use (a venv is allowed):
 
 ```bash
-WS=/absolute/project            # existing Git root you will open in the App
-PY=/absolute/python3            # interpreter the hooks will use (venv allowed)
+WS=/absolute/project
+PY=/absolute/python3
 python3 tools/antigravity.py install --profile app --dry-run \
   --destination "$WS/.agents/plugins/mycelium" --python "$PY"
 python3 tools/antigravity.py install --profile app \
@@ -198,11 +200,70 @@ Limitations of the App preview:
 - Use the [App audit profile](../skills/lifecycle-audit/references/antigravity-app.md)
   to verify native hook dispatch on the installed package.
 
+## Antigravity CLI (`agy`, separate profile)
+
+The Antigravity CLI (`agy`) has its own package profile. Its hook events,
+payload fields, tool names and step-store format match the App's (verified on
+`agy` 1.5.16), but its data root is `~/.gemini/antigravity-cli`, and the CLI
+profile accepts only conversations and step records under that root. The
+package is workspace-local, like the App's, and separately owned
+(`mycelium-antigravity-cli`). Set `WS` to the Git root you will run `agy` in
+and `PY` to the interpreter the hooks will use (a venv is allowed):
+
+```bash
+WS=/absolute/project
+PY=/absolute/python3
+python3 tools/antigravity.py install --profile cli \
+  --destination "$WS/.agents/plugins/mycelium" --python "$PY"
+python3 tools/antigravity.py doctor --profile cli \
+  --destination "$WS/.agents/plugins/mycelium"
+```
+
+Run `agy` from `$WS` with the sandbox on (`agy --sandbox`, or the sandbox
+enabled in the CLI's settings) and ask it to set up Mycelium. Then rerun
+`doctor` with `--workspace "$WS"` to confirm opt-in; before initialization it
+reports `Git root has no .living opt-in`. Commands are credited only from a sandboxed
+step record, as in the App. Update, removal, Git-ignore and backup behavior
+are the App profile's, with `--profile cli`. Start a new `agy` conversation
+after any package change.
+
+- Install the profile of the host you will run in that project. A CLI package
+  refuses App and IDE conversations, and an App or IDE package refuses CLI
+  conversations, before touching state. Running the App and the CLI on one
+  project, with both packages installed, has not been validated.
+- `agy` also loads global plugins from `~/.gemini/config/plugins`, the IDE
+  profile's default destination. A workspace package named `mycelium` takes
+  the place of a global plugin of the same name, so only the CLI package runs
+  (observed on `agy` 1.5.16). In a workspace without one, a global Mycelium
+  package for another profile (normally the IDE's) refuses every CLI conversation and logs the refusal in
+  `~/.gemini/antigravity-cli/cli.log`; that is expected.
+- Print mode (`agy -p`) never asks for approval: a tool call that needs one is
+  refused without a prompt and the run still exits 0. Never use
+  `--dangerously-skip-permissions` with Mycelium.
+- Lifecycle state lives under `.mycelium/antigravity-cli/` and
+  `.mycelium/run/antigravity-cli/`. `doctor --profile cli` checks edit records
+  in the CLI's own conversation store.
+- `write_file` also takes an `Append` argument (captured from `agy` 1.5.20
+  and from the App's own store). An append is tracked as an edit, recorded as
+  an overwrite of its path. Its `Content` is only the appended text, so the
+  file's resulting bytes are never taken from it: an append recovered at Stop
+  is observed with its bytes unknown. Only the captured shape is accepted:
+  exactly `Path`, text `Content` and `Append: true`, recorded as an
+  overwrite. Any other combination is refused as an unrecognised shape.
+- `doctor` checks edit records only when the installed package's reader is
+  this checkout's. For a package installed from another version it reports
+  the check as `inconclusive`; reinstall from this checkout, or run `doctor`
+  from the checkout that installed it.
+- Use the [CLI audit profile](../skills/lifecycle-audit/references/antigravity-cli.md),
+  which runs headless, to verify native hook dispatch on the installed package.
+  Its [exact recipe](../skills/lifecycle-audit/references/antigravity-cli.md#exact-recipe)
+  has every command, from the disposable repository to the evidence checks.
+
 ## Native lifecycle contract
 
 The verified development target is macOS Antigravity IDE 2.5.5, editor 1.107.0,
 extension 0.2.0. The separate Antigravity application and CLI require their own
-validation. The implementation follows the IDE's
+validation (the CLI profile above has its own). The implementation follows the IDE's
 [plugin](https://antigravity.google/docs/ide/plugins/),
 [skill](https://antigravity.google/docs/ide/skills/), and
 [hook](https://antigravity.google/docs/ide/hooks/) contracts, with native event
@@ -258,9 +319,15 @@ and `.agents`. The observer's call id is `ag-step-<stepIdx>` in the session
 `<conversation>-turn-<user step>`, the same keys the adapter's PostToolUse
 derives, so the data tracker's Post closes the same call. That includes a
 `RUNNING` command settled later, an App command settled from its step record,
-and a successful edit, which gets an edit observation. The App can deliver an
-edit's PostToolUse while its step is still running; Stop-time recovery then
-credits the edit and records its edit observation. That observation
+and a successful edit, which gets an edit observation. The App delivers an
+edit's PostToolUse while its step is still running. The next App PreToolUse
+in the same work cycle therefore first closes earlier edits that the App's
+conversation store records as DONE, verified FileEdits in that root. It does
+this before the new call's interval opens, so a command that runs a
+just-written script is not journaled beside the edit. An edit still running
+there, or one the PreToolUse budget leaves no time for, stays open until
+Stop-time recovery. Recovery then credits the edit and records its edit
+observation. That observation
 vouches for every other path, because an App edit changes only its one
 verified `Path`. Its own path is hashed only for a `write_file` whose file
 still holds exactly its `Content`, since the observation is made at Stop.
@@ -361,7 +428,9 @@ or workflow certification.
 
 The [IDE lifecycle audit](../skills/lifecycle-audit/references/antigravity-ide.md)
 documents the native probes and receipt checks. The [App lifecycle audit](../skills/lifecycle-audit/references/antigravity-app.md)
-covers the separate App step-record format and sandboxed command evidence.
+covers the separate App step-record format and sandboxed command evidence, and the
+[CLI lifecycle audit](../skills/lifecycle-audit/references/antigravity-cli.md) runs
+the same checks headless through `agy -p`.
 
 ## Scientific validation boundaries
 
