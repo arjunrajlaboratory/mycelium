@@ -1624,9 +1624,11 @@ def _run_health_hook(
     extra_env: dict[str, str] | None = None,
 ) -> dict:
     env = os.environ.copy()
-    env.setdefault("HOME", str(repo.parent / "_home"))
+    env["HOME"] = str(repo.parent / "_home")
     Path(env["HOME"]).mkdir(parents=True, exist_ok=True)
     env["MYCELIUM_HARDENING_QUEUE"] = "0"
+    env["MYCELIUM_ADAPTIVE_HEALTH"] = "1"
+    env["MYCELIUM_AUTO_LINT"] = "1"
     if extra_env:
         env.update(extra_env)
     proc = subprocess.run(
