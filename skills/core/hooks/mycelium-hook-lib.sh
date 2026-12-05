@@ -1372,6 +1372,32 @@ raise SystemExit(1)
 PY
 }
 
+# The post-action protocol is shown once per work cycle, on the cycle's first
+# analysis run, whatever opened the cycle (an edit usually does). This marker
+# says it was shown; every cycle start removes it. Only post-action reads it:
+# Stop never does, so it cannot change when Stop blocks or waives.
+MYCELIUM_PROTOCOL_SHOWN_NAME="post-action-protocol-shown.tmp"
+mycelium_clear_protocol_shown() {
+  rm -f "$STATE_DIR/$MYCELIUM_PROTOCOL_SHOWN_NAME" 2>/dev/null || true
+}
+# mycelium_protocol_shown: this cycle's first analysis run already showed it.
+mycelium_protocol_shown() {
+  local marker="$STATE_DIR/$MYCELIUM_PROTOCOL_SHOWN_NAME"
+  [[ -f "$marker" && ! -L "$marker" ]]
+}
+# mycelium_mark_protocol_shown: best effort. A marker that cannot be written
+# means the protocol is shown again on the next run, never that it is lost.
+mycelium_mark_protocol_shown() {
+  local marker="$STATE_DIR/$MYCELIUM_PROTOCOL_SHOWN_NAME" temp=""
+  mycelium_is_plain_state_file_slot "$STATE_DIR" "$marker" || return 1
+  temp=$(mktemp "$STATE_DIR/.post-action-protocol-shown.XXXXXX" 2>/dev/null) || return 1
+  if mv -f "$temp" "$marker" 2>/dev/null; then
+    return 0
+  fi
+  rm -f "$temp"
+  return 1
+}
+
 mycelium_refresh_work_cycle() {
   local repo_root="$1"
   local helper="$2"
@@ -1415,6 +1441,7 @@ mycelium_note_recovered_work() {
   stamp=$(head -n 1 "$STATE_DIR/session-start-ts.tmp" 2>/dev/null || true)
   [[ "$stamp" =~ ^[0-9]{1,18}$ ]] || stamp=$(date +%s)
   rm -f "$STATE_DIR/living-reminder-baseline.json" 2>/dev/null || true
+  mycelium_clear_protocol_shown
   temp=$(mktemp "$STATE_DIR/.mycelium-reminded.XXXXXX" 2>/dev/null) || return 1
   if printf '%s\n' "$stamp" > "$temp" && mv -f "$temp" "$reminder" 2>/dev/null; then
     return 0
@@ -1433,6 +1460,7 @@ mycelium_start_work_cycle() {
   local session_dir="${3:-}"
   local baseline_file="$STATE_DIR/living-reminder-baseline.json"
   local status=0
+  mycelium_clear_protocol_shown
   if [[ -f "$helper" ]]; then
     python3 "$helper" living-snapshot \
       --repo-root "$repo_root" \
