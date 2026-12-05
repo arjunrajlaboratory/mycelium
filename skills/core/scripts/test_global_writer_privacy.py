@@ -180,7 +180,7 @@ def _global_store_directives() -> dict[str, str]:
     post = (HOOKS / "mycelium-post-action.sh").read_text(encoding="utf-8")
     health = (HOOKS / "mycelium-health.sh").read_text(encoding="utf-8")
     # Step 4 names the writer; its KNOWLEDGE PROMOTION part runs its global subcommand.
-    promotion = re.search(r"4\. LEARNINGS:.*?\\n5\. DECISIONS", post)
+    promotion = re.search(r"4\. LEARNINGS:.*?\$\{MYCELIUM_NL\}5\. DECISIONS", post)
     audit = re.search(r"KNOWLEDGE AUDIT DUE .*?\(2\) STALENESS", health)
     skill = SKILL.read_text(encoding="utf-8")
     crystallize = re.search(r"5\. \*\*Promote transferable knowledge\*\*.*?\n6\. ", skill, re.S)
