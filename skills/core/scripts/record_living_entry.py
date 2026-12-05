@@ -156,6 +156,27 @@ def _refresh_index_if_present(living_dir: Path) -> None:
         pass
 
 
+def _closing_fence(text: str) -> str:
+    """The line that closes a code fence left open at the end of ``text``, or ""."""
+    if text.startswith("﻿"):
+        text = text[1:]
+    fence: fences.Fence | None = None
+    for line in text.splitlines():
+        if fence is not None:
+            if fences.closes(line, fence):
+                fence = None
+            continue
+        fence = fences.opening_fence(line)
+    if fence is None:
+        return ""
+    prefix = "> " * fence.quote_depth
+    prefix += " " * max(0, fence.column - fences.visual_column(prefix))
+    closer = prefix + fence.marker
+    if not fences.closes(closer, fence):  # pragma: no cover - defensive
+        raise ValueError("The file ends inside a code fence that could not be closed; close it, then record again.")
+    return closer
+
+
 def append_in_place(
     target: Path,
     default_header: str,
@@ -205,11 +226,18 @@ def append_in_place(
         if head and not head.endswith("\n"):
             head += "\n"
         has_content = bool((prior + head).strip())
-        # Re-read the true last byte right before writing: something may have
-        # been appended since ``existing`` was read.
+        # Re-read the file right before writing: something may have been
+        # appended since ``existing`` was read.
         size_now = os.fstat(fd).st_size
-        last = os.pread(fd, 1, size_now - 1) if size_now else b""
+        current = os.pread(fd, size_now, 0) if size_now else b""
+        last = current[-1:]
         lead = "\n" if last and last != b"\n" else ""
+        # A code fence left open at the end would swallow the new entry, so it
+        # is closed first. An unclosed fence already runs to the end of the
+        # file, so closing it there changes nothing above it.
+        closer = _closing_fence(current.decode("utf-8", errors="replace"))
+        if closer:
+            lead += f"{closer}\n"
         separator = "\n" if has_content else ""
         data = f"{lead}{head}{separator}{block.rstrip()}\n".encode("utf-8")
         view = memoryview(data)
@@ -475,8 +503,12 @@ def record_finding(
     use_date = _validate_date(date or _today_utc())
 
     def _cell(val: str, fallback: str = "-") -> str:
-        s = re.sub(r"\s+", " ", val).strip().replace("|", "/")
-        return s or fallback
+        # The fallback is escaped too: a `|` in it would split the table row.
+        for raw in (val, fallback):
+            s = re.sub(r"\s+", " ", raw).strip().replace("|", "/")
+            if s:
+                return s
+        return "-"
 
     c_claim = _clean_line(claim, "--claim")
     c_imp = _clean_line(implications, "--implications")
