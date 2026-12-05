@@ -379,6 +379,13 @@ Mycelium ships eleven hook scripts and registers the supported subset for each h
 | `mycelium-antigravity-pre.sh` | PreToolUse (Antigravity IDE, App and CLI: `run_command`, file edits) | Runs the I/O observer's pre-snapshot through the Antigravity adapter, then always prints `{"decision": "allow"}` (which defers to the host's own approval policy) and exits 0, even if the observer crashes or hangs (a watchdog ends it in about 2 s). Never approves, denies or rewrites a call. |
 | `mycelium-data-lineage-stop.sh` | Internal Stop phase | Consolidates session data-lineage events synchronously inside `mycelium-stop-check.sh`; it is not registered as a sibling command hook |
 
+The hardening queue (`hardening_queue.py`) has its own switch. When
+`.living/learnings.md` exists, each accepted Stop refreshes
+`.mycelium/hardening-queue.json`, and a `startup` SessionStart shows its top
+pending items in one line of at most 400 characters. `MYCELIUM_HARDENING_QUEUE=0`
+turns off both the refresh and that line; `MYCELIUM_ACTIVE_RECALL=0` and
+`MYCELIUM_AUTO_LINT=0` do not.
+
 Each identified Claude Code or Codex root receives a private runtime directory
 and an exact handoff path in lifecycle context. Concurrent roots share durable
 knowledge and registries through locked writers; accepted Stop publishes only

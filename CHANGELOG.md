@@ -263,6 +263,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Auto-lint no longer counts a file it could not lint as fixed.** `scilintr`
+  exits 0 with no output on a Python file it cannot parse, so a syntax error
+  used to close every earlier finding in that file as `resolved_fixed` and log
+  a `clean_edit`. A Python file that scilintr cannot decode or parse (checked
+  under scilintr's own Python, since syntax differs between versions), a
+  linter exit 1 with no readable finding (a crash, or an R error), a timeout,
+  an unreadable file, and a linter that is enabled but not installed now each
+  write one
+  `lint_unmeasured` event (`phase`, `reason`, and the number of findings still
+  `pending`) and leave earlier findings active. The hardening queue's own
+  switch, `MYCELIUM_HARDENING_QUEUE=0`, is now documented, and the Codex docs
+  say thirteen plugin hooks, matching `hooks/hooks.json`.
+
 - **`dvc repro` now counts as an analysis run**, as `snakemake` does: it
   opens the post-action reminder and is recorded as one event naming its
   `dvc.yaml`. `dvc exp run` (`experiments run`) and `dvc stage add --run`

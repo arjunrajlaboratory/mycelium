@@ -858,9 +858,21 @@ def test_r_scilintr_exit_2_and_non01_stdout_fail_open_without_false_clean_pass(
             "tool_input": {"file_path": str(script)},
         }
     )
-    assert res["status"] == "no_diff_hunks"
+    # Not measured: no output, the earlier finding stays active, and the gap is
+    # recorded as `lint_unmeasured` rather than silently skipped.
+    assert res["status"] == "unmeasured"
     assert res["hook_output"] is None
-    assert not (state_dir / "auto-lint-events.jsonl").exists()
+    rows = [
+        json.loads(line)
+        for line in (state_dir / "auto-lint-events.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert [(r["event"], r["reason"], r["pending"]) for r in rows] == [
+        ("lint_unmeasured", "linter_error", 1)
+    ]
+    assert json.loads(state_path.read_text(encoding="utf-8"))["files"]["analysis.R"][
+        "active_findings"
+    ][0]["rule"] == "unchecked-io"
 
 
 def test_write_oserror_fallback_does_not_duplicate_output_or_events(

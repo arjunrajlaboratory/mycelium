@@ -17,6 +17,7 @@ Stdlib-only and Python 3.9+ compatible.
 from __future__ import annotations
 
 import argparse
+import ast
 from datetime import datetime, timezone
 import fnmatch
 import hashlib
@@ -465,6 +466,21 @@ def _run_scilintr(
     cmd_prefix: list[str], abs_path: Path, lines: list[str]
 ) -> list[dict[str, Any]] | None:
     """Invoke scilintr on `abs_path` and parse findings; return None on tool failure."""
+    return _lint_file(cmd_prefix, abs_path, lines)[0]
+
+
+def _lint_file(
+    cmd_prefix: list[str], abs_path: Path, lines: list[str]
+) -> tuple[list[dict[str, Any]] | None, str]:
+    """Return `(findings, "")`, or `(None, reason)` when the linter could not measure the file.
+
+    An empty result counts as "measured clean" only when the linter exited 0 and,
+    for Python, the file parses: scilintr exits 0 with no output on a file it
+    cannot parse, so without the parse check a syntax error would read as clean
+    and close every earlier finding as fixed. Exit 1 means "findings reported";
+    exit 1 with nothing parseable is a crash (an R error exits 1) or an output
+    format this parser does not understand.
+    """
     try:
         proc = subprocess.run(
             [*cmd_prefix, str(abs_path)],
@@ -473,11 +489,13 @@ def _run_scilintr(
             timeout=SCILINTR_TIMEOUT_SECONDS,
             check=False,
         )
+    except subprocess.TimeoutExpired:
+        return None, "timeout"
     except (OSError, subprocess.SubprocessError):
-        return None
+        return None, "linter_error"
 
     if proc.returncode not in (0, 1):
-        return None
+        return None, "linter_error"
 
     findings: list[dict[str, Any]] = []
     for raw_line in proc.stdout.splitlines():
@@ -495,7 +513,114 @@ def _run_scilintr(
                 "line_hash": _line_context_hash(lines, line_no),
             }
         )
-    return findings
+    if proc.returncode == 1 and not findings:
+        return None, "linter_error"
+    if not findings and abs_path.suffix == ".py":
+        reason = _python_parse_status(cmd_prefix, abs_path)
+        if reason:
+            return None, reason
+    return findings, ""
+
+
+# Exit 3: not decodable, exit 4: not parseable, as scilintr reads and parses a file
+# (`Path.read_text()` then `ast.parse`); it skips such a file silently.
+_PARSE_CHECK_SRC = (
+    "import ast, sys\n"
+    "from pathlib import Path\n"
+    "p = Path(sys.argv[1])\n"
+    "try:\n"
+    "    src = p.read_text()\n"
+    "except UnicodeDecodeError:\n"
+    "    sys.exit(3)\n"
+    "try:\n"
+    "    ast.parse(src, filename=str(p))\n"
+    "except SyntaxError:\n"
+    "    sys.exit(4)\n"
+)
+
+
+def _linter_python(cmd_prefix: list[str]) -> list[str] | None:
+    """The Python interpreter scilintr runs under, or None when it cannot be told.
+
+    Read from `python -m scilintr`, or from the `#!` line of the `scilintr` script
+    (also `#!/usr/bin/env python3`). Any other launcher returns None.
+    """
+    if len(cmd_prefix) >= 3 and cmd_prefix[1:3] == ["-m", "scilintr"]:
+        return [cmd_prefix[0]]
+    if not cmd_prefix:
+        return None
+    try:
+        with open(cmd_prefix[0], "rb") as fh:
+            first = fh.readline(512)
+    except OSError:
+        return None
+    if not first.startswith(b"#!"):
+        return None
+    parts = first[2:].decode("utf-8", "replace").split()
+    if parts and os.path.basename(parts[0]) == "env" and len(parts) == 2:
+        found = shutil.which(parts[1])
+        parts = [found] if found else []
+    if len(parts) != 1 or not os.path.basename(parts[0]).startswith("python"):
+        return None
+    return [parts[0]]
+
+
+def _python_parse_status(cmd_prefix: list[str], abs_path: Path) -> str:
+    """"" when scilintr could have read and parsed `abs_path`; otherwise the reason it could not.
+
+    scilintr exits 0 with no output on a file it cannot decode or parse, so an
+    empty result is "measured clean" only after this check. The check runs under
+    scilintr's own interpreter where it can be found, because syntax accepted by
+    one Python version is rejected by another; otherwise it runs in this process.
+    """
+    interp = _linter_python(cmd_prefix)
+    if interp:
+        try:
+            res = subprocess.run(
+                [*interp, "-I", "-c", _PARSE_CHECK_SRC, str(abs_path)],
+                capture_output=True,
+                text=True,
+                timeout=SCILINTR_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return "timeout"
+        except (OSError, subprocess.SubprocessError):
+            res = None
+        if res is not None:
+            if res.returncode == 0:
+                return ""
+            if res.returncode == 3:
+                return "decode_error"
+            if res.returncode == 4:
+                return "parse_error"
+        # The interpreter did not run or crashed: fall back to this process.
+    try:
+        src = abs_path.read_text()
+    except UnicodeDecodeError:
+        return "decode_error"
+    except OSError:
+        return "unreadable"
+    try:
+        ast.parse(src, filename=str(abs_path))
+    except (SyntaxError, ValueError):
+        return "parse_error"
+    return ""
+
+
+def _unmeasured_event(
+    now_iso: str, session_id: str, relpath: str, phase: str, reason: str, pending: int
+) -> dict[str, Any]:
+    """One `lint_unmeasured` row: the linter could not measure `relpath`; not an outcome."""
+    return {
+        "ts": now_iso,
+        "session_id": session_id or "shared",
+        "event": "lint_unmeasured",
+        "relpath": relpath,
+        "phase": phase,
+        "reason": reason,
+        "pending": int(pending),
+    }
 
 
 def _resolve_state_dir(repo_root: Path, session_id: str) -> tuple[Path | None, bool]:
@@ -661,6 +786,7 @@ def run_auto_lint(
 
     cmd_cache: dict[str, list[str] | None] = {}
     candidates: list[tuple[Path, str, list[str]]] = []
+    missing_linter: list[str] = []
     for raw_p in raw_paths:
         resolved = _resolve_repo_file(
             raw_p,
@@ -680,10 +806,12 @@ def run_auto_lint(
             cmd_cache[ext] = _resolve_linter_cmd(ext)
         cmd_prefix = cmd_cache[ext]
         if cmd_prefix is None:
+            # Enabled for this file type but no linter to run: a coverage gap, not "clean".
+            missing_linter.append(relpath)
             continue
         candidates.append((cand, relpath, cmd_prefix))
 
-    if not candidates:
+    if not candidates and not missing_linter:
         return {"status": "no_eligible_files", "hook_output": None}
 
     existing_state = (
@@ -691,6 +819,17 @@ def run_auto_lint(
         if state_path is not None
         else {"files": {}, "updated_at": ""}
     )
+
+    def _pending(relpath: str) -> int:
+        return len((existing_state["files"].get(relpath) or {}).get("active_findings") or [])
+
+    unmeasured_ts = datetime.now(timezone.utc).isoformat()
+    unmeasured: list[dict[str, Any]] = [
+        _unmeasured_event(
+            unmeasured_ts, session_id, rel, "edit", "linter_missing", _pending(rel)
+        )
+        for rel in missing_linter
+    ]
 
     analyzed: list[dict[str, Any]] = []
     for cand, relpath, cmd_prefix in candidates:
@@ -705,10 +844,26 @@ def run_auto_lint(
         try:
             lines = cand.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
+            unmeasured.append(
+                _unmeasured_event(
+                    unmeasured_ts, session_id, relpath, "edit", "unreadable", len(prev_active)
+                )
+            )
             continue
 
-        all_findings = _run_scilintr(cmd_prefix, cand, lines)
+        all_findings, unmeasured_reason = _lint_file(cmd_prefix, cand, lines)
         if all_findings is None:
+            # Not measured: keep earlier findings active instead of closing them as fixed.
+            unmeasured.append(
+                _unmeasured_event(
+                    unmeasured_ts,
+                    session_id,
+                    relpath,
+                    "edit",
+                    unmeasured_reason or "linter_error",
+                    len(prev_active),
+                )
+            )
             continue
 
         if tracked:
@@ -734,6 +889,14 @@ def run_auto_lint(
         )
 
     if not analyzed:
+        if unmeasured:
+            if writable and events_path is not None and state_path is not None:
+                try:
+                    with durable_path_lock(state_path, root=repo_root, timeout=3.0):
+                        _append_events(events_path, unmeasured)
+                except (OSError, LockError):
+                    pass
+            return {"status": "unmeasured", "events": unmeasured, "hook_output": None}
         return {"status": "no_diff_hunks", "hook_output": None}
 
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -843,11 +1006,12 @@ def run_auto_lint(
                     json.dumps(fresh_state, indent=2) + "\n",
                     root=repo_root,
                 )
-                _append_events(events_path, all_events)
+                _append_events(events_path, unmeasured + all_events)
         except (OSError, LockError):
             blocks, all_events, total_flagged = _process_with_state(existing_state)
     else:
         blocks, all_events, total_flagged = _process_with_state(existing_state)
+    all_events = unmeasured + all_events
 
     if not blocks:
         return {
