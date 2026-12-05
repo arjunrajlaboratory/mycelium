@@ -107,8 +107,20 @@ def unresolved_reason(turn):
 
 
 def unrecoverable_startup(turn):
-    """Whether this work cycle is uncertain solely because startup never completed."""
-    return bool(turn.get("uncertain") and turn.get("actions", {}).get("startup") == "running")
+    """Whether this work cycle is uncertain because startup failed.
+
+    A startup failure records its cause with the "startup: " prefix (state
+    written before uncertain_cause existed keeps it in last_hook_error). Any
+    other cause, such as an interrupted Stop check, can still be settled by
+    retrying Stop, even when startup is left marked running.
+    """
+    cause = turn.get("uncertain_cause") or turn.get("last_hook_error")
+    return bool(
+        turn.get("uncertain")
+        and turn.get("actions", {}).get("startup") == "running"
+        and isinstance(cause, str)
+        and cause.startswith("startup: ")
+    )
 
 
 def save_then_raise(save, error):
