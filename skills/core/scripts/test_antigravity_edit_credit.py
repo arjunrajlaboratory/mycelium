@@ -272,6 +272,7 @@ def test_nothing_is_forwarded_when_the_repository_opted_out(agy):
     assert seen == [], seen
     state = json.loads((repo / ".mycelium" / "antigravity-cli" / CID / "native-state.json").read_text())
     assert not state.get("recall_edits"), state.get("recall_edits")
+    assert not state.get("recall_commands"), state.get("recall_commands")
 
 
 def test_nothing_is_forwarded_when_recall_is_off(agy, monkeypatch):
@@ -323,7 +324,7 @@ def test_recall_ignores_an_unverified_post_edit(tmp_path, monkeypatch):
 # ---- IDE: a finished edit call is the verified edit -------------------------------------------
 
 
-def test_ide_fail_edit_pass_earns_credit(tmp_path, monkeypatch):
+def ide_fail_edit_pass(tmp_path, monkeypatch):
     from test_antigravity_hooks import ag as ide, append as ide_append, native as ide_native
 
     repo, transcript, p, _calls = ide_native.__wrapped__(tmp_path, monkeypatch)
@@ -348,4 +349,24 @@ def test_ide_fail_edit_pass_earns_credit(tmp_path, monkeypatch):
                command=CMD, cwd=str(repo))
     ide.dispatch("PostToolUse", dict(p, stepIdx=3, error="", toolCall=run_cmd))
     ide.dispatch("PreInvocation", dict(p, initialNumSteps=4))
+    return repo
+
+
+def test_ide_fail_edit_pass_earns_credit(tmp_path, monkeypatch):
+    repo = ide_fail_edit_pass(tmp_path, monkeypatch)
     assert outcomes(repo).count("verified_crash_resolved") == 1, events(repo)
+
+
+def test_ide_records_no_recall_commands_when_opted_out(tmp_path, monkeypatch):
+    from test_antigravity_hooks import ag as ide
+    real = ide.dispatch
+
+    def opted_out_first(event, payload, *a, **kw):
+        living = Path(payload["workspacePaths"][0]) / ".living"
+        (living / "active-recall.json").write_text('{"active_recall": false}\n', encoding="utf-8")
+        return real(event, payload, *a, **kw)
+
+    monkeypatch.setattr(ide, "dispatch", opted_out_first)
+    repo = ide_fail_edit_pass(tmp_path, monkeypatch)
+    state = json.loads(next((repo / ".mycelium").glob("antigravity*/*/native-state.json")).read_text())
+    assert not state.get("recall_commands") and not state.get("recall_edits"), state

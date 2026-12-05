@@ -1210,7 +1210,7 @@ def _dispatch(event, payload, plugin_root, host):
                     # Bind first and keep the pending entry until every capture action
                     # is journaled, so an interruption here is retried, never dropped.
                     bindings[step_key] = call
-                    if value["root"] == root:
+                    if value["root"] == root and recall_active():
                         note_recall_command(state, step_key, command, value["cwd"])
                     save()
                     hooks = ["mycelium-data-tracker.sh", "mycelium-post-action.sh"]
@@ -1787,7 +1787,8 @@ def _dispatch(event, payload, plugin_root, host):
                 step = next((r for r in records if r["step_index"] == boundary), {})
                 hooks = []
                 if name == "run_command":
-                    if note_recall_command(state, boundary, args.get("CommandLine"), args.get("Cwd")):
+                    if recall_active() and note_recall_command(state, boundary, args.get("CommandLine"),
+                                                               args.get("Cwd")):
                         save()
                     if step.get("type") != "RUN_COMMAND" or step.get("status") not in {"DONE", "RUNNING"}:
                         turn["last_native_error"] = str(payload.get("error") or "Execution evidence unavailable")
