@@ -298,6 +298,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   switch, `MYCELIUM_HARDENING_QUEUE=0`, is now documented, and the Codex docs
   say thirteen plugin hooks, matching `hooks/hooks.json`.
 
+- **The adaptive health scorecard no longer turns "no data" into a
+  confident 0.0% and no longer raises false telemetry alerts.** A missing or
+  unreadable ledger, queue or log now shows as absent or unreadable with an
+  `n/a` rate, an old queue with no shipped count shows `shipped=unknown`,
+  and flagged findings with no outcome yet and linter runs that could not
+  measure are counted. The SessionStart alert no longer counts the pooled
+  log as a session, and findings that were all waived are not called noisy.
+
 - **`dvc repro` now counts as an analysis run**, as `snakemake` does: it
   opens the post-action reminder and is recorded as one event naming its
   `dvc.yaml`. `dvc exp run` (`experiments run`) and `dvc stage add --run`

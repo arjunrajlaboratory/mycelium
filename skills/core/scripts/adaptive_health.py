@@ -42,6 +42,33 @@ def _read_json_safe(path: Path, repo_root: Path) -> Any:
         return None
 
 
+def _read_json_status(path: Path, repo_root: Path) -> tuple[str, Any]:
+    """Return ``(status, data)``; status is ``absent``, ``unreadable`` or ``ok``.
+
+    Absent (no file) and unreadable (symlink violation, I/O error, corrupt JSON)
+    are different facts and must not both look like "measured zero".
+    """
+    try:
+        if _path_has_symlink_component(path, stop_at=repo_root):
+            return "unreadable", None
+        if not path.exists() and not path.is_symlink():
+            return "absent", None
+        if not path.is_file():
+            return "unreadable", None
+        return "ok", json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return "unreadable", None
+
+
+def _rate(num: int, denom: int) -> float | None:
+    """A rate, or None when the denominator is empty (never a confident 0.0)."""
+    return round(num / denom, 4) if denom > 0 else None
+
+
+def _pct(value: Any, fmt: str = ".1%") -> str:
+    return "n/a" if value is None else format(value, fmt)
+
+
 def _safe_int(value: Any, default: int = 0) -> int:
     if value is None or isinstance(value, (bool, float)):
         return default
@@ -53,20 +80,26 @@ def _safe_int(value: Any, default: int = 0) -> int:
 
 
 def _collect_recall_metrics(mycelium_dir: Path, repo_root: Path) -> dict[str, Any]:
-    raw = _read_json_safe(mycelium_dir / "recall-ledger.json", repo_root)
-    if isinstance(raw, dict) and str(raw.get("schema_version") or "") != "3":
-        mirror = _read_json_safe(mycelium_dir / "recall-ledger.v3.json", repo_root)
-        raw = (
-            mirror
-            if (isinstance(mirror, dict) and str(mirror.get("schema_version") or "") == "3")
-            else None
-        )
-    elif not isinstance(raw, dict):
+    status, raw = _read_json_status(mycelium_dir / "recall-ledger.json", repo_root)
+    reason = ""
+    if status == "ok" and isinstance(raw, dict) and str(raw.get("schema_version") or "") != "3":
+        m_status, mirror = _read_json_status(mycelium_dir / "recall-ledger.v3.json", repo_root)
+        if m_status == "ok" and isinstance(mirror, dict) and str(mirror.get("schema_version") or "") == "3":
+            raw = mirror
+        else:
+            raw = None
+            status, reason = "unreadable", "unsupported_schema_without_v3_mirror"
+    elif status == "ok" and not isinstance(raw, dict):
         raw = None
+        status, reason = "unreadable", "not_an_object"
     entries = raw.get("entries") if isinstance(raw, dict) else None
-    if not isinstance(entries, dict):
+    if status == "ok" and not isinstance(entries, dict):
+        status, reason = "unreadable", "entries_missing"
+    if status != "ok":
         return {
             "present": False,
+            "status": status,
+            "reason": reason,
             "entries_count": 0,
             "verified_crash_resolved": 0,
             "post_injection_error": 0,
@@ -74,7 +107,7 @@ def _collect_recall_metrics(mycelium_dir: Path, repo_root: Path) -> dict[str, An
             "injected_reactive_unresolved": 0,
             "quarantined_count": 0,
             "needs_hardening_count": 0,
-            "resolution_rate": 0.0,
+            "resolution_rate": None,
         }
 
     verified = 0
@@ -104,6 +137,8 @@ def _collect_recall_metrics(mycelium_dir: Path, repo_root: Path) -> dict[str, An
     denom = verified + errors + reactive_unresolved
     return {
         "present": True,
+        "status": "ok",
+        "reason": "",
         "entries_count": len(entries),
         "verified_crash_resolved": verified,
         "post_injection_error": errors,
@@ -111,7 +146,7 @@ def _collect_recall_metrics(mycelium_dir: Path, repo_root: Path) -> dict[str, An
         "injected_reactive_unresolved": reactive_unresolved,
         "quarantined_count": quarantined,
         "needs_hardening_count": needs_hardening,
-        "resolution_rate": round(verified / denom, 4) if denom > 0 else 0.0,
+        "resolution_rate": _rate(verified, denom),
     }
 
 
@@ -149,37 +184,38 @@ def _collect_auto_lint_metrics(
     total_events = 0
     clean_edits = 0
     flagged_runs = 0
+    unmeasured_rows = 0
+    unmeasured_by_reason: Counter[str] = Counter()
+    corrupt_lines = 0
+    unreadable_files = 0
     file_flag_counts: Counter[str] = Counter()
     rule_buckets: dict[str, dict[str, int]] = {}
     sessions_per_rule: dict[str, set[str]] = {}
+    real_sessions_with_rows: set[str] = set()
+    _KEYS = ("flagged", "fixed", "waived", "unresolved_at_stop", "withdrawn_reverted")
 
     def _bucket(rule: str) -> dict[str, int]:
         if rule not in rule_buckets:
-            rule_buckets[rule] = {
-                "flagged": 0,
-                "fixed": 0,
-                "waived": 0,
-                "unresolved_at_stop": 0,
-            }
+            rule_buckets[rule] = {k: 0 for k in _KEYS}
         return rule_buckets[rule]
 
     for evf in event_files:
         try:
             lines = evf.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
+            unreadable_files += 1
             continue
-        sid_key = evf.parent.name if evf.parent != mycelium_dir else "_shared"
+        # The pooled file at .mycelium/ is not a session; only per-session
+        # directories count toward min_rule_sessions.
+        is_shared = evf.parent == mycelium_dir
+        sid_key = evf.parent.name
         file_buckets: dict[str, dict[str, int]] = {}
 
         def _fbucket(rule: str) -> dict[str, int]:
             if rule not in file_buckets:
-                file_buckets[rule] = {
-                    "flagged": 0,
-                    "fixed": 0,
-                    "waived": 0,
-                    "unresolved_at_stop": 0,
-                }
-            sessions_per_rule.setdefault(rule, set()).add(sid_key)
+                file_buckets[rule] = {k: 0 for k in _KEYS}
+            if not is_shared:
+                sessions_per_rule.setdefault(rule, set()).add(sid_key)
             return file_buckets[rule]
 
         for raw_line in lines:
@@ -188,14 +224,22 @@ def _collect_auto_lint_metrics(
             try:
                 ev = json.loads(raw_line)
             except ValueError:
+                corrupt_lines += 1
                 continue
             if not isinstance(ev, dict):
+                corrupt_lines += 1
                 continue
             etype = str(ev.get("event") or "")
             total_events += 1
+            if not is_shared:
+                real_sessions_with_rows.add(sid_key)
             relpath = str(ev.get("relpath") or "")
             if etype == "clean_edit":
                 clean_edits += 1
+            elif etype == "lint_unmeasured":
+                # The linter could not measure: a coverage gap, not an outcome.
+                unmeasured_rows += 1
+                unmeasured_by_reason[str(ev.get("reason") or "unknown")] += 1
             elif etype == "flagged":
                 flagged_runs += 1
                 rules = ev.get("rules") or []
@@ -224,54 +268,88 @@ def _collect_auto_lint_metrics(
                 rs = str(ev.get("rule") or "").strip()
                 if rs:
                     _fbucket(rs)["unresolved_at_stop"] += 1
+            elif etype == "withdrawn_reverted":
+                rs = str(ev.get("rule") or "").strip()
+                if rs:
+                    _fbucket(rs)["withdrawn_reverted"] += 1
 
         for rule, fcounts in file_buckets.items():
             dst = _bucket(rule)
-            for k in ("flagged", "fixed", "waived", "unresolved_at_stop"):
+            for k in _KEYS:
                 dst[k] += fcounts[k]
 
     min_samples = max(1, int(min_rule_samples))
     min_sessions = max(1, int(min_rule_sessions))
     per_rule: dict[str, dict[str, Any]] = {}
     noisy_rules: list[dict[str, Any]] = []
+    flagged_total = 0
+    outcomes_total = 0
+    flagged_without_outcome = 0
     for rule, counts in sorted(rule_buckets.items()):
         total_outcomes = (
-            counts["fixed"] + counts["waived"] + counts["unresolved_at_stop"]
+            counts["fixed"]
+            + counts["waived"]
+            + counts["unresolved_at_stop"]
+            + counts["withdrawn_reverted"]
         )
-        fix_rate = round(counts["fixed"] / total_outcomes, 4) if total_outcomes > 0 else 0.0
-        waive_rate = round(counts["waived"] / total_outcomes, 4) if total_outcomes > 0 else 0.0
-        ignore_rate = (
-            round(counts["unresolved_at_stop"] / total_outcomes, 4)
-            if total_outcomes > 0
-            else 0.0
-        )
+        # A reverted edit is neither fixed nor ignored, so the noisy test judges
+        # only outcomes where the agent either handled the finding or left it.
+        judged = counts["fixed"] + counts["waived"] + counts["unresolved_at_stop"]
+        no_outcome = max(0, counts["flagged"] - total_outcomes)
+        flagged_total += counts["flagged"]
+        outcomes_total += total_outcomes
+        flagged_without_outcome += no_outcome
+        fix_rate = _rate(counts["fixed"], total_outcomes)
         entry = {
             **counts,
             "sessions": len(sessions_per_rule.get(rule, ())),
             "total_outcomes": total_outcomes,
+            "flagged_without_outcome": no_outcome,
             "fix_rate": fix_rate,
-            "waive_rate": waive_rate,
-            "ignore_rate": ignore_rate,
+            "waive_rate": _rate(counts["waived"], total_outcomes),
+            "ignore_rate": _rate(counts["unresolved_at_stop"], total_outcomes),
+            "withdrawn_rate": _rate(counts["withdrawn_reverted"], total_outcomes),
+            # fixed + waived: findings the agent dealt with on purpose.
+            "handled_rate": _rate(counts["fixed"] + counts["waived"], judged),
         }
         per_rule[rule] = entry
         if (
-            total_outcomes >= min_samples
+            judged >= min_samples
             and entry["sessions"] >= min_sessions
-            and fix_rate <= noisy_fix_rate_max
+            and entry["handled_rate"] is not None
+            and entry["handled_rate"] <= noisy_fix_rate_max
         ):
             noisy_rules.append({"rule": rule, **entry})
 
-    noisy_rules.sort(key=lambda r: (r["fix_rate"], -r["total_outcomes"], r["rule"]))
+    noisy_rules.sort(
+        key=lambda r: (r["handled_rate"], -r["total_outcomes"], r["rule"])
+    )
     file_hotspots = [
         {"relpath": rel, "flagged": cnt}
         for rel, cnt in file_flag_counts.most_common(10)
     ]
 
+    if not event_files:
+        status = "absent"
+    elif unreadable_files == len(event_files) or (total_events == 0 and corrupt_lines > 0):
+        status = "unreadable"
+    else:
+        status = "ok"
+
     return {
+        "status": status,
         "sessions_with_lint": len(event_files),
+        "distinct_sessions": len(real_sessions_with_rows),
+        "unreadable_files": unreadable_files,
+        "corrupt_lines": corrupt_lines,
         "total_events": total_events,
         "clean_edits": clean_edits,
         "flagged_runs": flagged_runs,
+        "flagged_total": flagged_total,
+        "outcomes_total": outcomes_total,
+        "flagged_without_outcome": flagged_without_outcome,
+        "lint_unmeasured_count": unmeasured_rows,
+        "lint_unmeasured_by_reason": dict(sorted(unmeasured_by_reason.items())),
         "per_rule": per_rule,
         "file_hotspots": file_hotspots,
         "noisy_rules": noisy_rules,
@@ -293,29 +371,39 @@ def _entry_keys(rec: dict[str, Any], fallback_key: str = "") -> set[str]:
 
 
 def _collect_hardening_metrics(mycelium_dir: Path, repo_root: Path) -> dict[str, Any]:
-    raw = _read_json_safe(mycelium_dir / "hardening-queue.json", repo_root)
-    if not isinstance(raw, dict) or not isinstance(raw.get("items"), list):
+    status, raw = _read_json_status(mycelium_dir / "hardening-queue.json", repo_root)
+    if status == "ok" and (not isinstance(raw, dict) or not isinstance(raw.get("items"), list)):
+        status = "unreadable"
+    if status != "ok":
         return {
             "present": False,
+            "status": status,
             "total_pending": 0,
             "stored_count": 0,
             "dismissed_count": 0,
             "pending_entry_count": 0,
             "dismissed_entry_count": 0,
-            "shipped_count": 0,
+            "shipped_count": None,
             "by_source": {
                 "recall_violated": 0,
                 "recurring_cluster": 0,
                 "unshipped_candidate": 0,
             },
-            "conversion_rate": 0.0,
+            "conversion_rate": None,
         }
 
     items = raw.get("items") or []
     dismissed = raw.get("dismissed")
     dismissed_count = len(dismissed) if isinstance(dismissed, dict) else 0
     total_pending = _safe_int(raw.get("total_pending"), len(items))
-    shipped_count = _safe_int(raw.get("shipped_count"), 0)
+    raw_shipped = raw.get("shipped_count")
+    # A queue written before shipped_count existed (or with a malformed value)
+    # does not say how many shipped: unknown, not zero.
+    shipped_count: int | None = (
+        raw_shipped
+        if isinstance(raw_shipped, int) and not isinstance(raw_shipped, bool) and raw_shipped >= 0
+        else None
+    )
 
     pending_keys: set[str] = set()
     for it in items:
@@ -372,9 +460,10 @@ def _collect_hardening_metrics(mycelium_dir: Path, repo_root: Path) -> dict[str,
             "unshipped_candidate": counted.get("unshipped_candidate", 0),
         }
 
-    denom = shipped_count + pending_entry_count + dismissed_entry_count
+    denom = (shipped_count or 0) + pending_entry_count + dismissed_entry_count
     return {
         "present": True,
+        "status": "ok",
         "total_pending": total_pending,
         "stored_count": len(items),
         "dismissed_count": dismissed_count,
@@ -382,7 +471,9 @@ def _collect_hardening_metrics(mycelium_dir: Path, repo_root: Path) -> dict[str,
         "dismissed_entry_count": dismissed_entry_count,
         "shipped_count": shipped_count,
         "by_source": by_source,
-        "conversion_rate": round(shipped_count / denom, 4) if denom > 0 else 0.0,
+        "conversion_rate": (
+            _rate(shipped_count, denom) if shipped_count is not None else None
+        ),
     }
 
 
@@ -447,21 +538,23 @@ def format_report(data: dict[str, Any]) -> str:
 
     lines = [f"MYCELIUM ADAPTIVE HEALTH ({data.get('repo_root', '')})"]
     lines.append(
-        "- Recall: "
+        f"- Recall [{recall.get('status', 'absent')}]: "
         f"{recall.get('entries_count', 0)} entries | "
         f"verified_resolved={recall.get('verified_crash_resolved', 0)} | "
         f"post_error={recall.get('post_injection_error', 0)} | "
         f"proactive={recall.get('injected_proactive', 0)} | "
         f"reactive_unresolved={recall.get('injected_reactive_unresolved', 0)} | "
         f"quarantined={recall.get('quarantined_count', 0)} | "
-        f"resolution_rate={recall.get('resolution_rate', 0.0):.1%}"
+        f"resolution_rate={_pct(recall.get('resolution_rate'))}"
     )
     lines.append(
-        "- Auto-lint: "
+        f"- Auto-lint [{al.get('status', 'absent')}]: "
         f"{al.get('sessions_with_lint', 0)} log(s) | "
         f"{al.get('clean_edits', 0)} clean edits | "
         f"{al.get('flagged_runs', 0)} flagged runs | "
-        f"{len(al.get('per_rule') or {})} rules seen"
+        f"{len(al.get('per_rule') or {})} rules seen | "
+        f"flagged_without_outcome={al.get('flagged_without_outcome', 0)} | "
+        f"lint_unmeasured={al.get('lint_unmeasured_count', 0)}"
     )
     per_rule = al.get("per_rule") or {}
     if per_rule:
@@ -471,13 +564,14 @@ def format_report(data: dict[str, Any]) -> str:
         ):
             lines.append(
                 f"  - {rule}: flagged={st['flagged']}, fixed={st['fixed']}, "
-                f"waived={st['waived']}, unresolved_at_stop={st['unresolved_at_stop']} "
-                f"(fix_rate={st['fix_rate']:.0%}, outcomes={st['total_outcomes']})"
+                f"waived={st['waived']}, unresolved_at_stop={st['unresolved_at_stop']}, "
+                f"withdrawn_reverted={st.get('withdrawn_reverted', 0)} "
+                f"(fix_rate={_pct(st['fix_rate'], '.0%')}, outcomes={st['total_outcomes']})"
             )
     noisy = al.get("noisy_rules") or []
     if noisy:
         noisy_desc = ", ".join(
-            f"{r['rule']} ({r['fix_rate']:.0%} fixed over {r['total_outcomes']})"
+            f"{r['rule']} ({r['fixed']} fixed, {r['waived']} waived of {r['total_outcomes']})"
             for r in noisy
         )
         lines.append(f"  - Noisy rule candidates: {noisy_desc}")
@@ -487,15 +581,16 @@ def format_report(data: dict[str, Any]) -> str:
         lines.append(f"  - File hotspots: {top_files}")
 
     by_src = hq.get("by_source") or {}
+    shipped = hq.get("shipped_count")
     lines.append(
-        "- Hardening queue: "
+        f"- Hardening queue [{hq.get('status', 'absent')}]: "
         f"pending={hq.get('total_pending', 0)} "
         f"(recall_violated={by_src.get('recall_violated', 0)}, "
         f"recurring={by_src.get('recurring_cluster', 0)}, "
         f"candidate={by_src.get('unshipped_candidate', 0)}) | "
         f"dismissed={hq.get('dismissed_count', 0)} | "
-        f"shipped={hq.get('shipped_count', 0)} | "
-        f"conversion_rate={hq.get('conversion_rate', 0.0):.1%}"
+        f"shipped={'unknown' if shipped is None else shipped} | "
+        f"conversion_rate={_pct(hq.get('conversion_rate'))}"
     )
     return "\n".join(lines)
 
@@ -508,13 +603,24 @@ def format_summary_line(data: dict[str, Any], *, max_chars: int = 320) -> str:
         return ""
     parts = [
         f"{' '.join(str(r['rule']).split())} ({r['fixed']}/{r['total_outcomes']} fixed across "
-        f"{r.get('sessions', 0)} sessions, {r['unresolved_at_stop']} ignored)"
+        f"{r.get('sessions', 0)} sessions, {r['unresolved_at_stop']} ignored"
+        + (f", {r['waived']} waived" if r.get("waived") else "")
+        + ")"
         for r in noisy[:3]
     ]
+    if any(r.get("waived") for r in noisy):
+        advice = (
+            "Some findings were already waived; review the ones still ignored "
+            "or adjust linters via setup_linters.py."
+        )
+    else:
+        advice = (
+            "Review recurring findings, add # ANALYSIS_OK[rule] "
+            "waivers where justified, or adjust linters via setup_linters.py."
+        )
     raw = (
         "MYCELIUM TELEMETRY ALERT: low-yield scilintr rule(s) "
-        f"({'; '.join(parts)}). Review recurring findings, add # ANALYSIS_OK[rule] "
-        "waivers where justified, or adjust linters via setup_linters.py."
+        f"({'; '.join(parts)}). {advice}"
     )
     return hb.budget_channel(raw, max(40, int(max_chars)), marker="...")
 

@@ -880,7 +880,9 @@ PY
     fi
   fi
   # --- Surface adaptive telemetry alert when low-yield scilintr rules recur ---
-  # Zero Python overhead unless scilintr is configured and >=2 auto-lint logs exist.
+  # Zero Python overhead unless scilintr is configured and >=2 per-session auto-lint
+  # logs exist. The pooled .mycelium/auto-lint-events.jsonl is not a session and
+  # does not count toward the gate.
   if [ "${MYCELIUM_ADAPTIVE_HEALTH:-1}" = "1" ] \
     && [ "${MYCELIUM_AUTO_LINT:-1}" = "1" ] \
     && [ ! -L "$LIVING_DIR" ] \
@@ -888,9 +890,6 @@ PY
     && [ ! -L "$REPO_ROOT/.mycelium" ] \
     && [ -f "$HERE/../scripts/adaptive_health.py" ]; then
     _AL_LOG_COUNT=0
-    if [ -f "$REPO_ROOT/.mycelium/auto-lint-events.jsonl" ] && [ -s "$REPO_ROOT/.mycelium/auto-lint-events.jsonl" ] && [ ! -L "$REPO_ROOT/.mycelium/auto-lint-events.jsonl" ]; then
-      _AL_LOG_COUNT=$(( _AL_LOG_COUNT + 1 ))
-    fi
     if [ "$_AL_LOG_COUNT" -lt 2 ] && [ -d "$REPO_ROOT/.mycelium/sessions" ] && [ ! -L "$REPO_ROOT/.mycelium/sessions" ]; then
       for _al_ev in "$REPO_ROOT/.mycelium/sessions"/*/auto-lint-events.jsonl; do
         [ -f "$_al_ev" ] && [ -s "$_al_ev" ] && [ ! -L "$_al_ev" ] && [ ! -L "${_al_ev%/*}" ] || continue

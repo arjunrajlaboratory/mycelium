@@ -432,7 +432,7 @@ def test_adaptive_health_aggregates_and_flags_noisy_rules(tmp_path: Path) -> Non
     s2.mkdir(parents=True)
 
     # unconsumed-cli-flag: 5 fixed / 5 -> high-value (fix_rate=1.0)
-    # broad-exception: 0 fixed, 3 waived, 3 unresolved_at_stop -> noisy (fix_rate=0.0, outcomes=6)
+    # broad-exception: 0 fixed, 1 waived, 5 unresolved_at_stop -> noisy (waived counts as handled)
     s1_events = [
         {"event": "clean_edit", "relpath": "a.py"},
         {"event": "flagged", "relpath": "b.py", "rules": ["unconsumed-cli-flag"] * 5},
@@ -440,8 +440,8 @@ def test_adaptive_health_aggregates_and_flags_noisy_rules(tmp_path: Path) -> Non
     ]
     s2_events = [
         {"event": "flagged", "relpath": "c.py", "rules": ["broad-exception"] * 6},
-        *[{"event": "resolved_waived", "relpath": "c.py", "rule": "broad-exception"} for _ in range(3)],
-        *[{"event": "unresolved_at_stop", "relpath": "c.py", "rule": "broad-exception"} for _ in range(3)],
+        *[{"event": "resolved_waived", "relpath": "c.py", "rule": "broad-exception"} for _ in range(1)],
+        *[{"event": "unresolved_at_stop", "relpath": "c.py", "rule": "broad-exception"} for _ in range(5)],
     ]
     (s1 / "auto-lint-events.jsonl").write_text("\n".join(json.dumps(e) for e in s1_events) + "\n")
     (s2 / "auto-lint-events.jsonl").write_text("\n".join(json.dumps(e) for e in s2_events) + "\n")
@@ -503,7 +503,7 @@ def test_adaptive_health_aggregates_and_flags_noisy_rules(tmp_path: Path) -> Non
     assert data["auto_lint"]["clean_edits"] == 1
     assert data["auto_lint"]["per_rule"]["unconsumed-cli-flag"]["fix_rate"] == pytest.approx(1.0)
     assert data["auto_lint"]["per_rule"]["broad-exception"]["sessions"] == 2
-    assert data["auto_lint"]["per_rule"]["broad-exception"]["ignore_rate"] == pytest.approx(4 / 7, rel=1e-3)
+    assert data["auto_lint"]["per_rule"]["broad-exception"]["ignore_rate"] == pytest.approx(6 / 7, rel=1e-3)
     assert [n["rule"] for n in data["auto_lint"]["noisy_rules"]] == ["broad-exception"]
     assert data["hardening_queue"]["shipped_count"] == 2
     assert data["hardening_queue"]["conversion_rate"] == pytest.approx(2 / 7, rel=1e-3)
@@ -1041,7 +1041,8 @@ def test_adaptive_health_resolution_rate_schema_v3_mirror_and_malformed_json(
     assert h["recall"]["resolution_rate"] == pytest.approx(0.1)
     assert h["hardening_queue"]["present"] is True
     assert h["hardening_queue"]["total_pending"] == 0
-    assert h["hardening_queue"]["shipped_count"] == 0
+    # shipped_count was a bool (malformed): unknown, not zero
+    assert h["hardening_queue"]["shipped_count"] is None
 
 
 def test_auto_lint_supersedes_stop_reconciliation_external_fix_and_checkout_prune(
@@ -1547,7 +1548,7 @@ def test_round2_health_fail_open_v3_deletion_and_antigravity_cancelled_err(
     assert h_corrupt["ok"] is True
     assert h_corrupt["recall"]["verified_crash_resolved"] == 0
     assert h_corrupt["recall"]["post_injection_error"] == 0
-    assert h_corrupt["hardening_queue"]["shipped_count"] == 0
+    assert h_corrupt["hardening_queue"]["shipped_count"] is None  # malformed: unknown, not 0
     assert h_corrupt["hardening_queue"]["total_pending"] == 0
 
     # F9: read_file without command metadata containing "Command exited with code 1." is NOT tool_error,
@@ -1723,15 +1724,14 @@ def test_session_start_surfaces_noisy_rule_alert_and_respects_gates(
     ctx_r = _run_health_hook(repo_r, session_id="t-r")["hookSpecificOutput"]["additionalContext"]
     assert "MYCELIUM TELEMETRY ALERT" in ctx_r
 
-    # 3. Works when 1 shared auto-lint-events.jsonl + 1 session log provide 2 logs
+    # 3. A pooled shared log is not a session: shared + 1 session log must not alert
     repo_shared = _write_health_repo_scaffold(tmp_path, "ah_hook_shared")
     _write_lint_events(repo_shared / ".mycelium" / "auto-lint-events.jsonl", noisy_rows_s1)
     _write_lint_events(
         repo_shared / ".mycelium" / "sessions" / "s2" / "auto-lint-events.jsonl", noisy_rows_s2
     )
     ctx_shared = _run_health_hook(repo_shared, session_id="t-shared")["hookSpecificOutput"]["additionalContext"]
-    assert "MYCELIUM TELEMETRY ALERT" in ctx_shared
-    assert "broad-exception (0/5 fixed across 2 sessions, 5 ignored)" in ctx_shared
+    assert "MYCELIUM TELEMETRY ALERT" not in ctx_shared
 
     # 4. Suppress via kill switches MYCELIUM_ADAPTIVE_HEALTH=0 and MYCELIUM_AUTO_LINT=0
     ctx_no_ah = _run_health_hook(
