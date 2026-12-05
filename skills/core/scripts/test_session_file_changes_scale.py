@@ -877,3 +877,58 @@ def test_overflow_dirs_detects_edits_in_persistent_and_total_cap_dirs(
     assert spy_d.opened == []
     assert "dir_b/" in changes
     assert "dir_d/" in changes
+
+
+def _many_dirs(repo: Path, dirs: int, files: int) -> None:
+    for d in range(dirs):
+        folder = repo / f"gen_{d:04d}"
+        folder.mkdir()
+        for i in range(files):
+            (folder / f"f{i}.txt").write_text("x\n")
+
+
+def test_untracked_paths_held_stay_bounded_by_the_total_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Many directories each under dir_cap must not all be listed path by path.
+
+    Only the groups the total cap lets expand may have their paths read into
+    memory; the rest are ranked by count alone.
+    """
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_TOTAL_FILE_CAP", "20")
+    repo = _repo(tmp_path)
+    _many_dirs(repo, 40, 9)
+    (repo / "notes.py").write_text("n = 1\n")
+
+    decoded: list[str] = []
+    real_decode = sfc._decode_path
+
+    def counting_decode(raw: bytes) -> str:
+        path = real_decode(raw)
+        decoded.append(path)
+        return path
+
+    monkeypatch.setattr(sfc, "_decode_path", counting_decode)
+    files, overflow = sfc.read_worktree_state_bounded(repo)
+
+    untracked_files = [p for p in decoded if p.startswith("gen_") and not p.endswith("/")]
+    # 360 untracked files in all; at most the total cap of them may be held.
+    assert len(untracked_files) <= 20
+    assert "notes.py" in files
+    assert len([p for p in files if p.startswith("gen_")]) == 18  # two 9-file dirs
+    assert len(overflow) == 38
+    assert all(meta["reason"] == "total_cap" for meta in overflow.values())
+
+
+def test_thousands_of_small_untracked_dirs_stay_fast(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _many_dirs(repo, 3000, 1)
+
+    started = time.monotonic()
+    baseline = build_snapshot(repo)
+    elapsed = time.monotonic() - started
+
+    assert len([p for p in baseline["files"] if p.startswith("gen_")]) == 2000
+    assert len(baseline["overflow_dirs"]) == 1000
+    assert elapsed < 20, elapsed

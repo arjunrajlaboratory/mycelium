@@ -566,6 +566,29 @@ def test_gitignored_files_do_not_cap_an_untracked_dir(
     assert "big/" in build_snapshot(repo)["overflow_dirs"]
 
 
+def test_git_recount_past_its_time_budget_caps_the_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A directory whose plain walk passes the cap is recounted with git, which
+    # walks all its unignored files first. That recount has a time budget; a
+    # directory still uncounted when it runs out is capped, not walked on.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    repo = _repo(tmp_path)
+    (repo / ".gitignore").write_text(".venv/\n")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-q", "-m", "ignore venv")
+    venv = repo / "proj" / ".venv"
+    venv.mkdir(parents=True)
+    for idx in range(30):
+        (venv / f"mod_{idx:02d}.py").write_text("x\n")
+    (repo / "proj" / "main.py").write_text("print(1)\n")
+
+    assert build_snapshot(repo)["overflow_dirs"] == {}
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_COUNT_BUDGET_MS", "0")
+    capped = build_snapshot(repo)["overflow_dirs"]
+    assert list(capped) == ["proj/"] and capped["proj/"]["reason"] == "dir_cap"
+
+
 def test_total_cap_never_swallows_small_dirs_or_root_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
