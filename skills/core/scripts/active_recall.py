@@ -2315,11 +2315,18 @@ def _note_pending_event(
     freeze_identity: str = "",
     bash_change_identity: str = "",
     failed_identity: str = "",
+    proposed_by: str = "",
+    completed_identity: str = "",
 ) -> None:
     """Track what happens between a failure and its re-run.
 
     - ``snapshot_paths``: an edit tool is about to touch these project files; record
       their current digest (first one wins) so the re-run can tell whether they changed.
+    - ``proposed_by``: the snapshots come from this shell command, which has not run
+      yet. They are kept apart as a proposal and count only once that command
+      completes successfully (``completed_identity``); if it fails
+      (``failed_identity``) they are dropped, so a write that failed half-way
+      (`cat missing > cfg` truncates cfg, then exits 1) is never a fix.
     - ``bash_change_identity``: a mutating shell command SUCCEEDED; it counts as a change
       for every pending command except itself (a re-run never proves its own fix).
     - ``snapshot_exclude_identity``: the snapshots come from this command itself, so
@@ -2344,13 +2351,35 @@ def _note_pending_event(
                 return
             touched = False
             for ident, rec in pending.items():
+                snaps = rec.get("snapshots") if isinstance(rec.get("snapshots"), dict) else {}
+                proposals = rec.get("proposed_snapshots") if isinstance(rec.get("proposed_snapshots"), dict) else {}
                 if snapshot_paths and ident != snapshot_exclude_identity:
-                    snaps = rec.get("snapshots") if isinstance(rec.get("snapshots"), dict) else {}
-                    for rel in snapshot_paths:
-                        if rel not in snaps and len(snaps) < _MAX_SNAPSHOTS_PER_RECORD:
-                            snaps[rel] = _file_digest(repo_root / rel)
-                            touched = True
-                    rec["snapshots"] = snaps
+                    if proposed_by:
+                        prop = proposals.get(proposed_by) if isinstance(proposals.get(proposed_by), dict) else {}
+                        for rel in snapshot_paths:
+                            if rel not in snaps and rel not in prop and len(prop) < _MAX_SNAPSHOTS_PER_RECORD:
+                                prop[rel] = _file_digest(repo_root / rel)
+                                touched = True
+                        if prop:
+                            proposals[proposed_by] = prop
+                    else:
+                        for rel in snapshot_paths:
+                            if rel not in snaps and len(snaps) < _MAX_SNAPSHOTS_PER_RECORD:
+                                snaps[rel] = _file_digest(repo_root / rel)
+                                touched = True
+                if completed_identity and isinstance(proposals.get(completed_identity), dict):
+                    for rel, digest in proposals.pop(completed_identity).items():
+                        if isinstance(rel, str) and rel not in snaps and len(snaps) < _MAX_SNAPSHOTS_PER_RECORD:
+                            snaps[rel] = digest
+                    touched = True
+                if failed_identity and failed_identity in proposals:
+                    proposals.pop(failed_identity, None)
+                    touched = True
+                rec["snapshots"] = snaps
+                if proposals:
+                    rec["proposed_snapshots"] = proposals
+                else:
+                    rec.pop("proposed_snapshots", None)
                 if bash_change_identity and ident != bash_change_identity and not rec.get("change_seen"):
                     rec["change_seen"] = True
                     touched = True
@@ -2694,6 +2723,7 @@ def run_active_recall(
                     snapshot_paths=snap,
                     snapshot_exclude_identity=own,
                     freeze_identity=own,
+                    proposed_by=own,
                 )
     elif (
         parsed["event"] in ("PostToolUse", "PostToolUseFailure")
@@ -2707,14 +2737,21 @@ def run_active_recall(
         and parsed.get("run_status") == "pass"
         and not parsed.get("background")
         and not parsed.get("interrupted")
-        and bash_success_change(
+    ):
+        # The command completed: its proposed snapshots now count, and a package or
+        # git step that reports a change counts as one for every other record.
+        changed = bash_success_change(
             str(parsed.get("raw_command") or ""),
             str(parsed.get("change_text") or ""),
             repo_root,
             parsed.get("cwd") or None,
         )
-    ):
-        _note_pending_event(repo_root, parsed, bash_change_identity=str(parsed["command_identity"]))
+        _note_pending_event(
+            repo_root,
+            parsed,
+            completed_identity=str(parsed["command_identity"]),
+            bash_change_identity=str(parsed["command_identity"]) if changed else "",
+        )
     if parsed["event"] == "Stop":
         return _run_stop_attribution(
             repo_root,

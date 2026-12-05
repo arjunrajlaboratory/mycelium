@@ -156,3 +156,34 @@ def test_old_rows_without_a_match_reason_are_not_blame(repo: Path) -> None:
     res = ra.evaluate_session(repo, sid, update_ledger=False)
     assert res["counts"]["post_injection_error"] == 0
 
+
+# --- C. A write that failed proposes a snapshot that never earns credit ------------------
+
+
+def _write_then(repo: Path, sid: str, cmd: str, ok: bool) -> None:
+    cfg = repo / "src" / "config.ini"
+    _pre(repo, sid, cmd)
+    cfg.write_text("" if not ok else "a = 2\n", encoding="utf-8")  # what the shell did to the file
+    if ok:
+        _pass(repo, sid, cmd, stdout="")
+    else:
+        _fail(repo, sid, cmd, err="cat: missing.ini: No such file or directory")
+
+
+def test_failed_write_does_not_count_as_a_fix(repo: Path) -> None:
+    (repo / "src" / "config.ini").write_text("a = 1\n", encoding="utf-8")
+    sid = "s-c-fail"
+    assert _fail(repo, sid, SCORE)["status"] == "hit"
+    _write_then(repo, sid, "cat missing.ini > src/config.ini", ok=False)
+    _pre(repo, sid, SCORE)
+    assert _pass(repo, sid, SCORE)["status"] != "verified_crash_resolved"
+
+
+def test_successful_write_still_counts_as_a_fix(repo: Path) -> None:
+    """Positive control: the same write, completed, is a change the re-run can credit."""
+    (repo / "src" / "config.ini").write_text("a = 1\n", encoding="utf-8")
+    sid = "s-c-ok"
+    assert _fail(repo, sid, SCORE)["status"] == "hit"
+    _write_then(repo, sid, "printf 'a = 2\\n' > src/config.ini", ok=True)
+    _pre(repo, sid, SCORE)
+    assert _pass(repo, sid, SCORE)["status"] == "verified_crash_resolved"
