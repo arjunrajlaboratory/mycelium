@@ -41,6 +41,112 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   writes, and the `declared-write` reason. No existing field changes
   meaning, and a repository with no workflow tool is unchanged.
 
+- **Progressive-accession active recall & opt-in grounded federation**
+  (`memory_index.py`, `active_recall.py`, `recall_lessons.py --expand`,
+  `recall_attribution.py`, `federated_recall.py`). Repo-local Stage-1
+  FTS5/BM25 rule & crash-recovery recall is **on by default** across Claude
+  Code, Codex, and Antigravity (`MYCELIUM_ACTIVE_RECALL=0` to disable), while
+  parent meta-project (`MYCELIUM_FEDERATED_RECALL=1`) and global knowledge
+  (`MYCELIUM_GLOBAL_RECALL=1`) remain strict opt-in with anonymized global
+  telemetry, exact-command crash recovery tracking, and automatic quarantine
+  for repeatedly failing entries.
+  - Crash credit (`verified_crash_resolved`) requires the exact same command
+    (hashed with its working directory; heredoc bodies keep their whitespace,
+    so a re-indented heredoc is a different command) to pass again after an
+    observed change: an in-repo file whose content or mode differs from its
+    snapshot taken before an Edit/Write or a file-writing shell step (including
+    `cat <<'EOF' > file`), or a package/git step whose stdout or stderr reports
+    a non-zero change. `git checkout`/`restore`/`rm`/`mv` and `git apply`/`patch`
+    count only by the content of the files they name, so no-op steps (restoring
+    a clean file, `git apply --check`, `Already on 'main'`, zero counts) are not
+    changes. The re-run's own writes, reverted, failed, hidden or no-op writes,
+    and background or interrupted runs do not count. Pass or fail is decided by
+    one explicit exit status from the host's response (nested
+    `metadata.exit_code`, JSON text, Codex code-mode parts, `Exit code: N`
+    headers, or Claude's separate failure event); error words in a passing
+    run's output do not turn it into a failure. Codex's Bash `PostToolUse`
+    sends only the output text (a silent exit 3 and a silent exit 0 are both
+    empty), so for Codex the status is read from its own session transcript:
+    the `item_completed` record whose id is the hook's `tool_use_id`, which is
+    already written when the hook runs (codex-cli 0.171.0). Only a regular,
+    unlinked `.jsonl` under `$CODEX_HOME/sessions` (default `~/.codex/sessions`)
+    is read, and only its last 2 MB. A response whose status still cannot be
+    read is never credited: with error words (or a Codex "Process running"
+    notice) it stays open; without them it is logged as a pass with no credit
+    (`recovered_unverifiable`), since holding it open blamed every lesson whose
+    fix then passed (observed on Codex). Credit also needs
+    a shape whose success is visible: one command, `CMD; echo "exit=$?"`, or a
+    test runner piped only into `tail`/`head` showing at least one passed test.
+    A plain retry closes as `recovered_without_change`; other passing shapes
+    (a pure `&&` chain, for example) close as `recovered_unverifiable`: logged
+    as a pass, no credit. In real transcripts many failing commands are
+    heredocs, pipes or chains, so credit is deliberately rare. Antigravity never
+    earns credit because its adapter does not forward edit events to recall, so
+    no change is observed; when its transcript carries
+    the command, an exit-0 re-run of a failed command is logged as a pass, and
+    a failure after that pass is neutral for blame.
+  - Quarantine counts only the same command failing again after the lesson was
+    shown (or right after a warning before exactly that command), uses net
+    evidence (failures minus credits), pauses only unprompted pushes, and is
+    released with `recall_attribution.py release` (the advisory's
+    `tier:store/ID` form works). Only failures since that command's last
+    verified fix count, so a lucky retry with no change does not reset them. A
+    pass in a later turn cancels repeat-failure blame recorded at an earlier
+    Stop (records too old for credit are kept for 24 hours for this). `release`
+    lifts the pause only: released failures stop counting toward the pause but
+    stay in the lifetime count, still block "verified helpful", local promotion
+    and global `auto-verified`, and keep the `needs_structural_hardening`
+    label; ledgers released by pre-release builds of this feature are read the
+    same way. A child
+    project's pause of a parent or global lesson suppresses its unprompted push
+    in that project. Global quarantine and `auto-verified` both need evidence
+    from two distinct projects. Checkouts sharing a path, git directory or
+    first-parent root commit count as one, so merging an unrelated history
+    does not split a project; two projects that merged the same third-party
+    history, and a shallow clone, count separately.
+    Known limits: a change is any project edit, not necessarily the one the
+    lesson suggested; a script that writes files itself is not seen as a
+    change; a fix made after `cd` inside the same command (`cd sub && sed -i
+    ...`) is not seen; real fixes applied with `git reset --hard <ref>`,
+    `git stash pop`/`apply`, `git restore .`/`checkout .`, `checkout -b` or a
+    detached checkout earn no credit; an exit-0 re-run that still prints the
+    recorded failure is logged as a pass without credit; a "just retry" lesson
+    never earns credit and is blamed when the session ends on a failure that
+    followed a successful retry.
+  - `promote --apply` writes `Status: unreviewed` and, like `triage-global
+    --apply`, refuses without `MYCELIUM_GLOBAL_RECALL=1` or `--confirm`; both
+    take the same lock for a domain file. Promote finds the credited learning
+    by canonical key only and skips it when the key is gone, and a promoted
+    entry's `Last validated` is the date of its verified credit (or the
+    promotion date). Triage rewrites only the evidenced entries and only the
+    Status line the parser reads, keeping every other byte (U+2028, form feeds,
+    non-UTF-8 neighbours). User-set statuses such as rejected, contradicted,
+    invalidated, on hold, held or superseded are never read as unreviewed,
+    shown as hints or promoted again; `held-out`/`hold-out` statuses are not
+    holds. `auto-verified` counts only when the schema-3 global ledger shows
+    exact re-run credits from two distinct projects; entries stamped by a
+    pre-release similarity rule are shown only as unreviewed hints, and `triage-global
+    --apply` relabels them `unreviewed` and lists them. When the global ledger
+    exists but cannot be read, or an entry's record is malformed, triage and
+    audit report it as unmeasured (`ledger_state`, `auto_verified_unmeasured`)
+    and `--apply` leaves those entries unchanged.
+    Cross-project recurrence ignores the umbrella `.living/`, learnings that
+    name a sibling project as their origin (including a `Source project` field
+    or a path naming the sibling), and near-verbatim copies.
+  - The recall ledger is schema 3. No released version has shipped a recall ledger;
+    ledgers and credit records written by pre-release builds of this feature
+    are ignored (a local pre-v3 ledger is archived once to
+    `recall-ledger.pre-v3.json`), because they were scored by a looser rule.
+    Every write also keeps a schema-3 mirror (`.mycelium/recall-ledger.v3.json`,
+    `~/.mycelium/global-recall-ledger.v3.json`); when a pre-release build rewrites a
+    ledger, the next write here keeps the rewritten file as
+    `<ledger>.downgraded-<hash>.json`, restores the mirror and notes it in
+    `.mycelium/last-recall-error.log`. Known limit: until that next write,
+    readers see an empty ledger, and the mirror exists only after this build's
+    first write; install one build on every host that shares a project or
+    `~/.mycelium`. Re-running `evaluate --all-sessions` stays idempotent past
+    1000 sessions.
+
 - **Antigravity CLI (`agy`) host profile.** `tools/antigravity.py install
   --profile cli` installs a workspace-local package
   (`<workspace>/.agents/plugins/<name>`, owner `mycelium-antigravity-cli`)
@@ -128,6 +234,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and other `dvc` commands (`status`, `dag`, `init`, `queue start`) do not.
   Committed records now keep `dvc repro` and `dvc exp run` as words instead
   of placeholders.
+
+- **Bounded SessionStart work, and Antigravity start-up failures no longer
+  loop.**
+  - `mycelium-health.sh` no longer forks a `basename` subprocess per file in
+    its log and findings loops (it uses `${var##*/}`), scans the session-log
+    directory once for both the count and the most recent log, and releases
+    `mycelium-session.lock` and then `mycelium-stop.lock` (the reverse of the
+    order they were taken) before the read-only summary and context
+    assembly, so concurrent starts and Stop hooks do not wait behind it.
+  - `session_file_changes.py` lists untracked files with
+    `git status --untracked-files=normal` and expands an untracked directory
+    only while it holds at most `MYCELIUM_UNTRACKED_DIR_FILE_CAP` files
+    (default 500) and the expanded total stays within
+    `MYCELIUM_UNTRACKED_TOTAL_FILE_CAP` (default 2000); loose untracked files
+    in one tracked directory obey the same caps. A capped directory is
+    recorded in the snapshot's new optional `overflow_dirs` map and is
+    reported as that directory when it appears, disappears or shrinks back
+    under its cap. Directories keep the form they had at the snapshot, so
+    growth elsewhere never pushes an untouched directory into overflow.
+    Edits inside a capped directory are still seen through activity records,
+    tracked paths and staging. The snapshot schema stays 3 (schema 2 is
+    still read), and baselines are written as compact JSON. A baseline
+    written before this change has no `overflow_dirs`; a directory that is
+    over its cap at the next Stop is then reported as changed.
+  - The Antigravity adapter marks a work cycle `incomplete` on its first
+    Stop when it is unresolved because start-up never finished (start-up is
+    never redispatched), instead of blocking Stop three more times.
 
 - **`tools/antigravity.py doctor` no longer runs code from the package it
   checks.** The App (and now CLI) edit-record diagnostic imported the
