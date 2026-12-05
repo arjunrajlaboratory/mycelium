@@ -59,6 +59,10 @@ _ACTIVE_HOST = contextvars.ContextVar("antigravity_host", default=HOST)
 UNRESOLVED_TEMPLATE = ("{label} command step without authoritative workspace, working-directory, "
                        "and exit evidence; output provenance is not recorded")
 APP_UNRESOLVED = UNRESOLVED_TEMPLATE.format(label="Antigravity App")
+# The App or CLI step store holds this exact call, and the host itself says it did not finish
+# (failed, cancelled, cleared, ...): not missing evidence, so the record says which.
+HOST_NOT_DONE_TEMPLATE = ("{label} command step the host reported as not done: {reason}; "
+                          "output provenance is not recorded")
 UNRESOLVED_HOOK = "A Mycelium hook has an unresolved outcome. Inspect retained native-state.json before retrying."
 
 
@@ -146,6 +150,10 @@ STARTUP_BUDGET_SECONDS = 35
 STARTUP_TIMEOUT_SECONDS = 30
 # A recovery batch starts only with at least this much real tracker allowance.
 APP_RECOVERY_BATCH_MIN_SECONDS = 5
+# The host's reasons for commands that got a Pre and no Post are read from one store snapshot,
+# for at most this long, and only while the Stop-time edit scan, a recovery batch and
+# finalization still fit after it; otherwise those steps keep their generic record.
+APP_UNPOSTED_LOOKUP_SECONDS = 2.0
 APP_RECOVERY_OBSERVE_MIN_SECONDS = 1  # one edit observation (a few hashes, no walk)
 ACTIVITY_HOOK = "mycelium-activity-tracker.sh"
 # Set only by this adapter, only for its Stop-recovery batch. The shared tracker
@@ -358,6 +366,8 @@ def roots_for(payload):
 _USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 _ADDITIONAL_METADATA_RE = re.compile(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", re.DOTALL)
 _CLI_TIMESTAMP_RE = re.compile(r"^(?:Created At|Completed At): [^\n]*\n?", re.MULTILINE)
+# The transcript record types a host gives the messages this adapter injects (see transcript_records).
+INJECTED_RECORD_TYPES = frozenset({"EPHEMERAL_MESSAGE", "SYSTEM_MESSAGE"})
 # The host's own exit line heads a command record's content, after its timestamp lines
 # (agy 1.5.22: GENERIC records whose only exit evidence is this text). Anchored to the
 # start, so a line the program printed under "Command output:" is never read as status.
@@ -528,7 +538,12 @@ def transcript_records(path):
         # Never retain or reinterpret model reasoning as execution evidence.
         retained = {key: record[key] for key in
                     ("step_index", "source", "type", "status", "exit_code") if key in record}
-        if record.get("source") == "SYSTEM_SDK" and record.get("type") == "EPHEMERAL_MESSAGE":
+        # A message this adapter injected (PreInvocation injectSteps), as the host recorded it:
+        # EPHEMERAL_MESSAGE in the IDE and older Apps, SYSTEM_MESSAGE in App 2.36 and agy 1.5.25.
+        # Its tokens acknowledge delivery, so a queued reminder is sent once, not on every
+        # PreInvocation until Stop. Only the host's own SYSTEM_SDK records count: a model or
+        # tool record that quotes a token proves nothing.
+        if record.get("source") == "SYSTEM_SDK" and record.get("type") in INJECTED_RECORD_TYPES:
             retained["delivered_reminders"] = re.findall(
                 r"\[Mycelium reminder ([A-Za-z0-9-]+)\]", str(record.get("content", "")))
         if record.get("type") == "CHECKPOINT" and record.get("status") == "DONE":
@@ -712,10 +727,15 @@ def append_session_log(root, session_id, entry, host=None):
 
 
 def append_unverified_provenance(root, session_id, label, steps, host=None):
-    """Record unverified command provenance in the active session log (native state also keeps it)."""
+    """Record unverified command provenance in the active session log (native state also keeps it).
+
+    STEPS maps each step to its recorded reason; a step the host itself reported as not done
+    gets its own line, so a host failure reads differently from missing evidence."""
+    reported = "".join(f"- Step {step}: {steps[step]}\n" for step in sorted(steps, key=int)
+                       if isinstance(steps, dict) and " the host reported as not done: " in str(steps[step]))
     return append_session_log(root, session_id, (
         f"\n### {time.strftime('%H:%M')} — Unverified command provenance ({label})\n"
-        f"- Steps: {', '.join(sorted(steps, key=int))}\n"
+        f"- Steps: {', '.join(sorted(steps, key=int))}\n" + reported +
         "- Mycelium could not verify where, how, or with what exit status these native command steps "
         "ran, or they were still running when the Stop allowance ended. No lineage was recorded for "
         "them; treat their outputs' provenance as unverified.\n"), host)
@@ -953,6 +973,30 @@ def edit_observation_recorded(root, host, session_id, step):
         return False
 
 
+def unposted_command_steps(root, session_id):
+    """Native steps of this work cycle's run_command calls that got a PreToolUse and no Post.
+
+    Read from the I/O observer's journal, where each PreToolUse opened an interval keyed by
+    the step (ag-step-N): one still open, or closed only by expiry, never had its Post. Best
+    effort: an unreadable journal yields none."""
+    try:
+        import io_observer
+        state_dir = observer_state_dir(root)
+        journal = io_observer.journal_path(state_dir)
+        if not io_observer._io_dir_chain_safe(state_dir / "io", journal.parent) or not journal.is_file():
+            return []
+        steps = set()
+        for interval in io_observer._intervals(io_observer._journal_records(journal)).values():
+            match = _OBSERVER_CALL.fullmatch(interval.call)
+            if (match and interval.tool == "Bash" and interval.host == active_host() and
+                    interval.session == session_id and (interval.post_seq is None or interval.expired)):
+                steps.add(int(match.group(1)))
+        return sorted(steps)
+    except Exception as exc:
+        print(f"Mycelium Antigravity: unposted calls: {one_line(exc, 300)}", file=sys.stderr)
+        return []
+
+
 def observer_turn_end(root, session_id):
     """Close this work cycle's observer intervals that got no Post; best effort, never raises.
 
@@ -1016,7 +1060,8 @@ def _dispatch(event, payload, plugin_root, host):
     app_kind, app_read, evidence = None, None, {}
 
     def app_command(step, command):
-        """Cached (kind, value) for one App command step; kind is pending, verified or unresolved."""
+        """Cached (kind, value) for one App command step; kind is pending, verified, not_done (the
+        host's own row says this call did not finish) or unresolved."""
         if (step, command) not in evidence:
             try:
                 found = app_store.command(cid, step, command, root=native_store)
@@ -1025,6 +1070,8 @@ def _dispatch(event, payload, plugin_root, host):
                     ("unresolved", None)
             except app_store.Pending as running:
                 outcome = ("pending", running.call_id)
+            except app_store.NotDone as not_done:  # this exact call, and the host says it did not finish
+                outcome = ("not_done", {"call_id": not_done.call_id, "reason": str(not_done)[:300]})
             except app_store.Unverified:
                 outcome = ("unresolved", None)
             evidence[(step, command)] = outcome
@@ -1208,13 +1255,16 @@ def _dispatch(event, payload, plugin_root, host):
                     pending.pop(step_key, None)
                     save()
                     return
-                call = value if kind == "pending" else value["call_id"] if kind == "verified" else None
+                call = value if kind == "pending" else value["call_id"] if kind in ("verified", "not_done") else None
                 bound = bindings.get(step_key, expected_call)
                 reused = any(c == call and s != step_key for s, c in bindings.items())
                 stale = kind == "verified" and value["source_step"] < user_step
-                if kind == "unresolved" or (bound and call != bound) or reused or stale:
+                if kind in ("unresolved", "not_done") or (bound and call != bound) or reused or stale:
                     pending.pop(step_key, None)
-                    unresolved[step_key] = UNRESOLVED_TEMPLATE.format(label=label)
+                    # The host's reason only for the exact call this step is (or was) bound to.
+                    reported = kind == "not_done" and not reused and (not bound or call == bound)
+                    unresolved[step_key] = (HOST_NOT_DONE_TEMPLATE.format(label=label, reason=value["reason"])
+                                            if reported else UNRESOLVED_TEMPLATE.format(label=label))
                     save()
                 elif kind == "pending":
                     pending[step_key] = {"command": command, "call_id": call}
@@ -1235,6 +1285,46 @@ def _dispatch(event, payload, plugin_root, host):
                     if value["root"] != root or all(f"{step_key}:{h}" in turn["actions"] for h in hooks):
                         pending.pop(step_key, None)
                         save()
+
+            def record_unposted_commands():
+                """A run_command that got a PreToolUse and never a Post (killed, sent to the
+                background and stopped, denied) has no settle; if the host's own row says this
+                exact call did not finish, record that reason as settle_app_command would. Never
+                Pending: a RUNNING row here may be a background job, and Stop does not wait on it."""
+                known = (set(turn["unresolved_commands"]) | set(turn["app_pending"]) | set(turn["app_bindings"])
+                         | {a.split(":", 1)[0] for a in turn["actions"]})
+                steps = [step for step in unposted_command_steps(root, session_id)
+                         if str(step) not in known and step > user_step]
+                wanted = [step for step in steps if ("unposted", step) not in evidence]
+                if wanted:
+                    # One snapshot for every step (and every root) of this dispatch, inside the
+                    # shared Stop budget: each snapshot copies the whole store and its WAL.
+                    lookup_deadline = min(time.monotonic() + APP_UNPOSTED_LOOKUP_SECONDS,
+                                          app_stop_deadline - APP_FINALIZE_RESERVE_SECONDS
+                                          - app_store.SCAN_SECONDS - APP_RECOVERY_BATCH_MIN_SECONDS)
+                    found = app_store.unposted_command_statuses(cid, wanted, root=native_store,
+                                                                deadline=lookup_deadline)
+                    for step in wanted:
+                        evidence[("unposted", step)] = found.get(step)
+                changed = False
+                for step in steps:
+                    not_done = evidence[("unposted", step)]
+                    if not_done is not None:
+                        turn["unresolved_commands"][str(step)] = HOST_NOT_DONE_TEMPLATE.format(
+                            label=label, reason=str(not_done)[:300])
+                        changed = True
+                if changed:
+                    save()
+
+            def record_unverified_provenance():
+                """Record, once, every unresolved command not yet in unverified provenance."""
+                record = turn.setdefault("unverified_provenance", {})
+                unverified = {k: v for k, v in turn.get("unresolved_commands", {}).items() if k not in record}
+                if unverified:
+                    # No agent action can settle these, so they never hold Stop: record them explicitly.
+                    append_unverified_provenance(root, session_id, profile(host)["label"], unverified)
+                    record.update(unverified)
+                    save()
 
             def edit_observed(step_index):
                 return edit_observation_recorded(root, host, session_id, step_index)
@@ -1972,10 +2062,16 @@ def _dispatch(event, payload, plugin_root, host):
             elif event == "Stop":
                 if payload.get("fullyIdle") is not True:
                     continue
+                if app:
+                    record_unposted_commands()
                 if payload.get("terminationReason") not in {"NO_TOOL_CALL", "model_stop"} or payload.get("error"):
                     turn["status"] = "incomplete"
                     turn["reason"] = "Native cancellation, limit, or error; lifecycle evidence retained"
                     save()
+                    # A cancelled turn is not finalized, but a command the host already reported
+                    # as not done (one interrupted before its Post, say) is settled history:
+                    # record it now, as a completed Stop would.
+                    record_unverified_provenance()
                     continue
                 if app:
                     # Recover committed native edits whose callback was not delivered,
@@ -2007,13 +2103,7 @@ def _dispatch(event, payload, plugin_root, host):
                             unresolved.setdefault(step_key, FINAL_PENDING)
                             del turn[pending_key][step_key]
                     save()
-                record = turn.setdefault("unverified_provenance", {})
-                unverified = {k: v for k, v in turn.get("unresolved_commands", {}).items() if k not in record}
-                if unverified:
-                    # No agent action can settle these, so they never hold Stop: record them explicitly.
-                    append_unverified_provenance(root, session_id, profile(host)["label"], unverified)
-                    record.update(unverified)
-                    save()
+                record_unverified_provenance()
                 if turn["uncertain"]:
                     result = {"decision": "block", "reason": unresolved_reason(turn)}
                 elif capture_deferred:

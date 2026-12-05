@@ -69,6 +69,27 @@ _ERROR_SIGNAL_RE = re.compile(
 _CUSTOM_EXCEPTION_RE = re.compile(
     r"\b[A-Z][A-Za-z0-9_]{2,60}(?:Error|Exception)\b(?:\s*:|\()"
 )
+_SIGNATURE_MAX = 100
+# A message-less Python exception name (a traceback ending "AssertionError"); a diagnostic code
+# such as OUT_OF_MEMORY or NODE_FAIL is not one, and still names its failure.
+_BARE_EXCEPTION_RE = re.compile(
+    r"(?:[a-z_][a-z0-9_]*\.)*[a-z0-9_]*(?:error|exception|warning|exit|interrupt|iteration)")
+_TRACEBACK_HEADER_RE = re.compile(r"Traceback \(most recent call last\):")
+# A traceback's exception line: an unindented (optionally module-qualified) exception name,
+# then ": message" or nothing. The last one after the header is the exception raised.
+_TRACEBACK_FINAL_RE = re.compile(
+    r"^(?:[A-Za-z_][A-Za-z0-9_]*\.)*"
+    r"(?P<name>[A-Za-z_][A-Za-z0-9_]*(?:Error|Exception|Exit|Interrupt|Warning|Iteration))"
+    r"(?P<rest>:[^\n]*)?[ \t\r]*$",
+    re.MULTILINE,
+)
+# A host's own status lines around a command's output (Claude "Exit code 1", Codex "Exit code: 1",
+# "Wall time: ...", "Output:", Antigravity "Command exited with code 1.", "Command output:").
+# Every failure of that host shares them, so they are never an error signature.
+_HOST_STATUS_LINE_RE = re.compile(
+    r"(?:exit code:? -?\d+|command exited with code -?\d+\.?|wall time: [^\n]*|(?:command )?output:)$",
+    re.IGNORECASE,
+)
 _COMPOUND_EXIT_RE = re.compile(
     r"\b(?:exit|exit_code|returncode)\s*=\s*[1-9]\d*\b",
     re.IGNORECASE,
@@ -1296,25 +1317,38 @@ def _file_digest(path: Path) -> str:
 
 
 def extract_error_signature(error_text: str) -> str:
-    """Extract normalized exception/error signature for exact-command re-run checks."""
+    """Extract normalized exception/error signature for exact-command re-run checks.
+
+    For a Python traceback it is the final exception line, without the module path
+    ("keyerror: 'umi_count'"), never the "Traceback (most recent call last):" header,
+    which every Python failure shares and no lesson names.
+    """
     if not error_text:
         return ""
+    header = _TRACEBACK_HEADER_RE.search(error_text)
+    if header:
+        final = None
+        for final in _TRACEBACK_FINAL_RE.finditer(error_text, header.end()):
+            pass
+        if final:
+            line = f"{final.group('name')}{final.group('rest') or ''}"  # a bare exception has no message
+            return re.sub(r"\s+", " ", line).strip().lower()[:_SIGNATURE_MAX]
     m = _ERROR_SIGNAL_RE.search(error_text)
     if m:
         line_start = error_text.rfind("\n", 0, m.start()) + 1
         line_end = error_text.find("\n", m.start())
         line = error_text[line_start : (line_end if line_end != -1 else len(error_text))]
-        return re.sub(r"\s+", " ", line).strip().lower()[:100]
+        return re.sub(r"\s+", " ", line).strip().lower()[:_SIGNATURE_MAX]
     cm = _CUSTOM_EXCEPTION_RE.search(error_text)
     if cm:
         line_start = error_text.rfind("\n", 0, cm.start()) + 1
         line_end = error_text.find("\n", cm.start())
         line = error_text[line_start : (line_end if line_end != -1 else len(error_text))]
-        return re.sub(r"\s+", " ", line).strip().lower()[:100]
+        return re.sub(r"\s+", " ", line).strip().lower()[:_SIGNATURE_MAX]
     for ln in error_text.splitlines():
         s = re.sub(r"\s+", " ", ln).strip()
-        if len(s) >= 8:
-            return s.lower()[:100]
+        if len(s) >= 8 and not _HOST_STATUS_LINE_RE.match(s):
+            return s.lower()[:_SIGNATURE_MAX]
     return ""
 
 
@@ -2346,10 +2380,14 @@ def _matched_error(match: dict[str, Any], error_signature: str) -> bool:
     """Did this lesson match the failure's error itself (not only its path or command)?"""
     if any(str(r).startswith("error:") for r in (match.get("matched_by") or [])):
         return True
-    if len(error_signature) < 8:
+    if len(error_signature) < 8 or _BARE_EXCEPTION_RE.fullmatch(error_signature):
+        # A bare exception name (a traceback ending "AssertionError") names no particular
+        # failure: every lesson that mentions the type would be blamed for it.
         return False
-    core = f"{match.get('title') or ''} {match.get('rule_summary') or ''}".lower()
-    return error_signature in re.sub(r"\s+", " ", core)
+    core = re.sub(r"\s+", " ", f"{match.get('title') or ''} {match.get('rule_summary') or ''}".lower())
+    if len(error_signature) >= _SIGNATURE_MAX:  # cut mid-message, so the lesson's text runs on
+        return error_signature in core
+    return mi.error_text_contains(core, error_signature)
 
 
 def _record_pending_recovery(

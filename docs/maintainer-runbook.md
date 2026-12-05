@@ -327,6 +327,64 @@ These recipes are for development checks. The release lifecycle audit
   the plugin name, run with the plugin directory as cwd) that appends each
   payload to a file shows which events fire and their fields. Then decode the
   steps with the reader above.
+- **Injected reminders are acknowledged from the host's transcript.** The
+  adapter re-sends a queued post-action reminder at every PreInvocation
+  until the host's own transcript shows it delivered. The proof is a
+  `SYSTEM_SDK` record carrying its `[Mycelium reminder <token>]`. The IDE
+  and older Apps record the injected message as `EPHEMERAL_MESSAGE`. App
+  2.36 and `agy` 1.5.25 record it as `SYSTEM_MESSAGE`. Before both were
+  accepted (`INJECTED_RECORD_TYPES`), live runs got the whole 11–14 KB
+  block about seven times per turn. After a host update, count which
+  `(source, type)` records carry the token in a few recent transcripts. A
+  reminder injected more than once means the acknowledgement no longer
+  matches. Model records that quote a token never count.
+- **Step status values.** The `status` column of a step row uses the
+  hosts' `CortexStepStatus` enum. Both App 2.36.0 and `agy` 1.5.25 embed
+  the same one: UNSPECIFIED 0, PENDING 1, RUNNING 2, DONE 3, INVALID 4,
+  CLEARED 5, CANCELED 6, ERROR 7, GENERATING 8, WAITING 9, QUEUED 11 and
+  INTERRUPTED 12. Only DONE rows carry a readable typed result.
+  - **CLEARED** is the App trimming a long conversation's history. It is a
+    contiguous run of the oldest steps (idx 0 up to a boundary, DONE after
+    it), whose responses keep only a stub with no typed result. It looks
+    like "every step is status 5" if you print only the first rows of a big
+    store.
+  - **ERROR** rows carry an error message in step field 31.
+  - **CANCELED** rows (seen on `run_command`) have neither a typed result
+    nor field 31.
+
+  The reader handles them as follows (`DONE_STATUSES`, `PENDING_STATUSES`,
+  `IN_PROGRESS_STATUSES`, `KNOWN_STATUSES` in `antigravity_app_store.py`):
+  - DONE is read as finished.
+  - Only RUNNING is `Pending`, so Stop waits for it. It is the only
+    in-progress value ever seen on a tool row at Stop.
+  - PENDING, GENERATING, WAITING and QUEUED are unverified ("in progress,
+    not observed at Stop"), so the command is recorded as unresolved and
+    Stop is not held. A row waiting for an approval that never comes, or
+    left queued, may never move, and holding Stop for it would only burn
+    the retries. If a host update shows one of them routinely moving on to
+    DONE at Stop, add it to `PENDING_STATUSES`, with a test.
+  - Everything else is unverified, with the reason named.
+
+  `doctor`'s `app_edit_records` reports `statuses` and `unknown_statuses`.
+  `statuses` counts, by value, only the edit and command calls the reader
+  verifies (`CENSUS_TOOLS`: `write_file`, `edit_file`, `run_command`; generic
+  step type and format, non-NULL status). A row's call name is matched as its
+  encoded field (tag `0x12`, the length, the name) in the first 512 bytes. In
+  App 2.36.0 and `agy` 1.5.25 rows it sits at bytes 48 to 56, and it always
+  agreed with the decoded name. So a new status on another tool, such as
+  `read_file`, raises no warning. `doctor` warns on `unknown_statuses`,
+  because such edits and commands would go untracked.
+
+  After an App or `agy` update, re-check the enum:
+  1. Run `doctor`.
+  2. Extract the enum from the binary's embedded descriptor. Search the
+     `language_server` binary (App: inside the app bundle's
+     `Contents/Resources/bin`) for `CORTEX_STEP_STATUS_` and parse the
+     serialized `EnumDescriptorProto` around it. The names alone do not
+     give the numbers.
+  3. Do a structure-only census of a few stores. For each status, record
+     whether rows have field 140.2.6 (the typed result), field 31 and
+     metadata field 8 (`completed_at`). Never copy step content.
 - **Diagnostics run this checkout's code, never the inspected package's.**
   An App or CLI package and its ownership manifest both live in the user's
   repository, so a matching hash proves consistency, not trust. `doctor`
@@ -430,6 +488,16 @@ These recipes are for development checks. The release lifecycle audit
   Exit 0 opens the reminder, 1 does not; 2 is an argument error, not an
   answer. `is_analysis()` alone is only a coarse pre-filter (it says yes to
   `echo snakemake`), so never test it as the decision.
+- **The protocol is shown once per work cycle, not once per cycle start.**
+  An Edit/Write hook opens the work cycle too, so tying the protocol to
+  "this run opened the cycle" hid it in the usual edit-then-run flow (live
+  Claude Code runs never saw it). `post-action-protocol-shown.tmp` records
+  that this cycle's first analysis run showed it; every cycle start clears
+  it, and Stop never reads it. When checking a live run for the protocol,
+  edit a file before the first analysis command.
+  A SessionStart with source `compact`, `resume` or `clear` (Claude and
+  Codex; the Antigravity adapter always sends `startup`) clears only this
+  marker, so the next run shows the protocol again in the same cycle.
 - **A Mycelium helper copied into a project is analysis.** The detector
   trusts only helpers inside a verified plugin tree, or reached through the
   documented `"$(cat .mycelium/plugin-root)/…"` form. The same file copied

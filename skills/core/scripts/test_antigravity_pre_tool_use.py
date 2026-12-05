@@ -394,6 +394,248 @@ def test_app_edit_pre_and_post_record_a_successful_edit(app_project):
     assert not [p for p in (repo / ".mycelium/io/open").rglob("*") if p.is_file()]
 
 
+# ---- A command that got its PreToolUse and never a PostToolUse -------------------------------------
+
+def app_turn(repo):
+    from test_antigravity_app import CID as APP_CID
+    state = repo / ".mycelium/antigravity-app" / APP_CID / "native-state.json"
+    return json.loads(state.read_text())["turns"]["0"]
+
+
+def app_stop(payload):
+    return ag.dispatch("Stop", dict(payload, fullyIdle=True, terminationReason="NO_TOOL_CALL", error=""),
+                       host=ag.APP_HOST)
+
+
+@pytest.mark.parametrize("status,words", [(6, "native step was cancelled (status 6)"),
+                                          (7, "native step failed (status 7)"),
+                                          (9, "WAITING (in progress, not observed at Stop) (status 9)")])
+def test_app_command_with_a_pre_and_no_post_keeps_the_hosts_reason(app_project, status, words):
+    """Live agy: a command sent to the background and killed got a Pre and no Post. Its own
+    native row said CANCELED, yet nothing recorded why; Stop now records the host's reason."""
+    from test_antigravity_app_native import command_payload
+    home, repo, payload, db, session = app_project
+    command = "sleep 120"
+    ag.pre_tool_use(dict(payload, **app_command_call(5, command)), ag.APP_HOST)
+    db.put(5, command_payload(str(repo), step=5, command=command, status=status, completed=False,
+                              typed=False, block=False))
+    result = app_stop(payload)
+    assert "still running" not in json.dumps(result)  # never held as if it might finish
+    turn = app_turn(repo)
+    reason = turn["unresolved_commands"]["5"]
+    assert "the host reported as not done" in reason and words in reason
+    assert turn["app_pending"] == {}
+    if turn["status"] == "accepted":
+        assert turn["unverified_provenance"]["5"] == reason
+
+
+@pytest.mark.parametrize("case", ["running", "done", "another-tool", "bypass", "no-row"])
+def test_app_command_with_a_pre_and_no_post_records_nothing_without_a_definite_host_status(app_project, case):
+    """RUNNING may be a background job (Stop never waits on it); DONE, another tool's row, a row
+    whose own command is unsupported, or no row at all say nothing about why no Post came."""
+    from test_antigravity_app_native import command_payload, edit_payload
+    home, repo, payload, db, session = app_project
+    ag.pre_tool_use(dict(payload, **app_command_call(5)), ag.APP_HOST)
+    row = {"running": lambda: command_payload(str(repo), step=5, status=2, completed=False, typed=False,
+                                              block=False),
+           "done": lambda: command_payload(str(repo), step=5),
+           "another-tool": lambda: edit_payload(str(repo / "a.md"), step=5, name="read_file", status=6),
+           "bypass": lambda: command_payload(str(repo), step=5, status=6, typed=False, block=False, args={
+               "CommandLine": "python3 analysis.py", "BypassSandbox": True}),
+           "no-row": None}[case]
+    if row:
+        db.put(5, row())
+    result = app_stop(payload)
+    assert "still running" not in json.dumps(result)
+    turn = app_turn(repo)
+    assert "5" not in turn["unresolved_commands"] and turn["app_pending"] == {}
+
+
+def test_app_command_settled_at_its_post_is_not_recorded_again_at_stop(app_project):
+    from test_antigravity_app_native import command_payload
+    home, repo, payload, db, session = app_project
+    call = app_command_call(5)
+    ag.pre_tool_use(dict(payload, **call), ag.APP_HOST)
+    db.put(5, command_payload(str(repo), step=5, status=7, typed=False, block=False))
+    ag.dispatch("PostToolUse", dict(payload, error="", **call), host=ag.APP_HOST)
+    first = app_turn(repo)["unresolved_commands"]["5"]
+    app_stop(payload)
+    assert app_turn(repo)["unresolved_commands"] == {"5": first}
+
+
+def cancelled_stop(payload):
+    return ag.dispatch("Stop", dict(payload, fullyIdle=True, terminationReason="CANCELLED", error=""),
+                       host=ag.APP_HOST)
+
+
+def count_snapshots(monkeypatch):
+    calls = []
+    real = ag.app_store._snapshot
+
+    def counted(*args, **kwargs):
+        calls.append(args)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(ag.app_store, "_snapshot", counted)
+    return calls
+
+
+def put_unposted_commands(payload, db, repo, steps):
+    from test_antigravity_app_native import command_payload
+    for step in steps:
+        command = f"sleep {step}"
+        ag.pre_tool_use(dict(payload, **app_command_call(step, command)), ag.APP_HOST)
+        db.put(step, command_payload(str(repo), step=step, command=command, status=6, completed=False,
+                                     typed=False, block=False))
+
+
+def test_many_commands_with_a_pre_and_no_post_are_read_from_one_store_snapshot(app_project, monkeypatch):
+    """Each lookup copied the whole native store and WAL again (up to 512 MiB a copy)."""
+    home, repo, payload, db, session = app_project
+    steps = range(5, 13)
+    put_unposted_commands(payload, db, repo, steps)
+    snapshots = count_snapshots(monkeypatch)
+    cancelled_stop(payload)  # no edit recovery follows a cancelled Stop: only the lookups snapshot
+    assert len(snapshots) == 1
+    unresolved = app_turn(repo)["unresolved_commands"]
+    assert sorted(unresolved, key=int) == [str(step) for step in steps]
+    assert all("native step was cancelled (status 6)" in reason for reason in unresolved.values())
+
+
+def test_commands_with_a_pre_and_no_post_are_not_read_without_time_for_finalization(app_project, monkeypatch):
+    """The lookups ran before edit recovery and ignored the shared Stop deadline. Without time for
+    the edit scan, a recovery batch and finalization after them, they are skipped and each step
+    keeps its generic record."""
+    home, repo, payload, db, session = app_project
+    put_unposted_commands(payload, db, repo, range(5, 9))
+    monkeypatch.setattr(ag, "APP_STOP_BUDGET_SECONDS", ag.APP_FINALIZE_RESERVE_SECONDS
+                        + ag.app_store.SCAN_SECONDS + ag.APP_RECOVERY_BATCH_MIN_SECONDS)
+    snapshots = count_snapshots(monkeypatch)
+    cancelled_stop(payload)
+    assert snapshots == []
+    assert app_turn(repo)["unresolved_commands"] == {}
+
+
+def test_unposted_lookup_gives_up_at_its_deadline(app_project, monkeypatch):
+    home, repo, payload, db, session = app_project
+    put_unposted_commands(payload, db, repo, [5])
+    snapshots = count_snapshots(monkeypatch)
+    assert ag.app_store.unposted_command_statuses(ag.identity(payload), [5], root=ag.app_store.STORE_ROOT,
+                                                  deadline=time.monotonic() - 1) == {}
+    assert snapshots == []
+    found = ag.app_store.unposted_command_statuses(ag.identity(payload), [5], root=ag.app_store.STORE_ROOT,
+                                                   deadline=time.monotonic() + 30)
+    assert list(found) == [5] and len(snapshots) == 1
+
+
+def count_payload_bytes(monkeypatch):
+    """Payload bytes the store queries hand back to Python, however they are fetched."""
+    read = []
+    real = ag.app_store._session
+
+    def blob_bytes(row):
+        n = sum(len(v) for v in row if isinstance(v, (bytes, bytearray)))
+        read.append(n)
+        return row
+
+    class Cursor:
+        def __init__(self, cursor):
+            self.cursor = cursor
+
+        def __iter__(self):
+            return (blob_bytes(row) for row in self.cursor)
+
+        def fetchall(self):
+            return [blob_bytes(row) for row in self.cursor.fetchall()]
+
+        def fetchmany(self, *args):
+            return [blob_bytes(row) for row in self.cursor.fetchmany(*args)]
+
+        def fetchone(self):
+            row = self.cursor.fetchone()
+            return row if row is None else blob_bytes(row)
+
+    class Connection:
+        def __init__(self, connection):
+            self.connection = connection
+
+        def execute(self, *args):
+            return Cursor(self.connection.execute(*args))
+
+        def __getattr__(self, name):
+            return getattr(self.connection, name)
+
+    monkeypatch.setattr(ag.app_store, "_session", lambda cid, work, root=None, deadline=None: real(
+        cid, lambda connection: work(Connection(connection)), root, deadline))
+    return read
+
+
+def test_unposted_lookup_rejects_a_duplicated_step_without_reading_its_payloads(app_project, monkeypatch):
+    """The batch query fetched every row at each index: duplicates loaded all their payloads."""
+    from test_antigravity_app_native import command_payload
+    home, repo, payload, db, session = app_project
+    put_unposted_commands(payload, db, repo, [6])
+    copy = command_payload(str(repo), step=5, command="sleep 5", status=6, completed=False, typed=False,
+                           block=False)
+    for _ in range(20):
+        db.add(5, copy, status=6)
+    read = count_payload_bytes(monkeypatch)
+    found = ag.app_store.unposted_command_statuses(ag.identity(payload), [5, 6], root=ag.app_store.STORE_ROOT)
+    assert list(found) == [6]
+    assert sum(read) < 2 * len(copy)  # step 6's payload only, never step 5's copies
+
+
+def test_unposted_lookup_stops_at_its_byte_bound(app_project, monkeypatch):
+    from test_antigravity_app_native import command_payload
+    home, repo, payload, db, session = app_project
+    put_unposted_commands(payload, db, repo, range(5, 11))
+    size = len(command_payload(str(repo), step=5, command="sleep 5", status=6, completed=False, typed=False,
+                               block=False))
+    monkeypatch.setattr(ag.app_store, "MAX_UNPOSTED_BYTES", 2 * size + size // 2)
+    read = count_payload_bytes(monkeypatch)
+    found = ag.app_store.unposted_command_statuses(ag.identity(payload), range(5, 11), root=ag.app_store.STORE_ROOT)
+    assert sorted(found) == [5, 6]
+    assert sum(read) <= ag.app_store.MAX_UNPOSTED_BYTES
+
+
+def test_unposted_lookup_stops_decoding_at_its_deadline(app_project, monkeypatch):
+    home, repo, payload, db, session = app_project
+    put_unposted_commands(payload, db, repo, range(5, 9))
+    decoded = []
+    real = ag.app_store._decode_tool
+
+    def slow(*args, **kwargs):
+        decoded.append(args[1])
+        if len(decoded) == 1:
+            time.sleep(1.2)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(ag.app_store, "_decode_tool", slow)
+    found = ag.app_store.unposted_command_statuses(ag.identity(payload), range(5, 9), root=ag.app_store.STORE_ROOT,
+                                                   deadline=time.monotonic() + 1.0)
+    assert decoded == [5] and list(found) == [5]
+
+
+def test_a_cancelled_stop_records_the_hosts_reason_for_an_interrupted_command(app_project):
+    """The App or agy interrupts a command before its Post and reports a fully idle CANCELLED
+    Stop. The turn stays incomplete (not finalized), but the host's reason reaches unverified
+    provenance and the session log, as the CHANGELOG says."""
+    home, repo, payload, db, session = app_project
+    put_unposted_commands(payload, db, repo, [5])
+    result = cancelled_stop(payload)
+    assert "decision" not in result
+    turn = app_turn(repo)
+    assert turn["status"] == "incomplete"
+    reason = turn["unresolved_commands"]["5"]
+    assert "the host reported as not done" in reason
+    assert turn["unverified_provenance"] == {"5": reason}
+    marker = repo / ".mycelium/run" / ag.APP_HOST / session / "active-session-log.tmp"
+    log = Path(marker.read_text().splitlines()[0]).read_text()
+    assert log.count("Unverified command provenance") == 1 and f"- Step 5: {reason}\n" in log
+    cancelled_stop(payload)  # recorded once
+    assert Path(marker.read_text().splitlines()[0]).read_text().count("Unverified command provenance") == 1
+
+
 @pytest.mark.parametrize("profile", ["ide", "app"])
 def test_installed_package_doctors_and_its_pre_command_answers_allow(tmp_path, profile):
     sys.path.insert(0, str(ag.PLUGIN / "tools"))

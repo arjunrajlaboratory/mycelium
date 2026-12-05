@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -30,6 +31,8 @@ pytestmark = pytest.mark.platform
 HERE = Path(__file__).resolve().parent
 HOOKS_DIR = HERE.parent / "hooks"
 RECORD = HERE / "record_living_entry.py"
+# Commands below run through a shell: quote the interpreter path.
+PY = shlex.quote(sys.executable)
 
 
 def _repo(tmp_path: Path) -> Path:
@@ -98,7 +101,7 @@ def _recovered_edit(repo, sid, path: Path):
 
 def _record_decision(host, repo, sid, step):
     _command(host, repo, sid,
-             f"{sys.executable} {RECORD} decision --living-dir .living "
+             f"{PY} {shlex.quote(str(RECORD))} decision --living-dir .living "
              "--title 'Read n_umi in every QC script' "
              "--context 'mito_qc.py read the old column.' "
              "--decision 'Read n_umi directly.' "
@@ -122,9 +125,9 @@ def test_decision_recorded_before_a_late_credited_edit_satisfies_stop(tmp_path):
     # only when Stop recovers it, after the decision was recorded.
     sid2 = "baf6d6f0-a6dc-4e26-adbc-3af2db710eb5-turn-50"
     _start(host, repo, sid2)
-    _command(host, repo, sid2, f"{sys.executable} analysis/qc/mito_qc.py", 61)
+    _command(host, repo, sid2, f"{PY} analysis/qc/mito_qc.py", 61)
     script.write_text("print('mito ok v2')\n")
-    _command(host, repo, sid2, f"{sys.executable} analysis/qc/mito_qc.py", 67)
+    _command(host, repo, sid2, f"{PY} analysis/qc/mito_qc.py", 67)
     _record_decision(host, repo, sid2, 70)
     _recovered_edit(repo, sid2, script)
 
@@ -141,7 +144,7 @@ def test_late_credited_edit_without_a_living_update_is_still_blocked(tmp_path, w
     _start(host, repo, sid)
     script.write_text("print('mito ok v2')\n")
     if with_run:
-        _command(host, repo, sid, f"{sys.executable} analysis/qc/mito_qc.py", 3)
+        _command(host, repo, sid, f"{PY} analysis/qc/mito_qc.py", 3)
     _recovered_edit(repo, sid, script)
     for retry in (False, True):
         res = _out(_stop(host, repo, sid, retry=retry))
@@ -154,7 +157,7 @@ def test_analysis_run_that_changed_nothing_is_asked_once(tmp_path, host):
     repo = _repo(tmp_path)
     sid = "zero-change"
     _start(host, repo, sid)
-    _command(host, repo, sid, f"{sys.executable} analysis/qc/mito_qc.py", 1)
+    _command(host, repo, sid, f"{PY} analysis/qc/mito_qc.py", 1)
 
     first = _out(_stop(host, repo, sid))
     assert first.get("decision") == "block"
@@ -170,7 +173,7 @@ def test_analysis_run_that_changed_nothing_is_asked_once(tmp_path, host):
                           capture_output=True, text=True, check=True).stdout == ""
 
     # The next work cycle asks again.
-    _command(host, repo, sid, f"{sys.executable} analysis/qc/mito_qc.py", 2)
+    _command(host, repo, sid, f"{PY} analysis/qc/mito_qc.py", 2)
     assert _out(_stop(host, repo, sid)).get("decision") == "block"
 
 
@@ -180,7 +183,7 @@ def test_run_that_changed_project_files_is_still_blocked_on_every_retry(tmp_path
     sid = "real-change"
     _start(host, repo, sid)
     _command(host, repo, sid,
-             f"{sys.executable} -c \"open('analysis/qc/out.csv','w').write('a\\n')\"", 1)
+             f"{PY} -c \"open('analysis/qc/out.csv','w').write('a\\n')\"", 1)
     for retry in (False, True, True):
         res = _out(_stop(host, repo, sid, retry=retry))
         assert res.get("decision") == "block"
@@ -239,7 +242,7 @@ def test_failed_change_comparison_is_never_waived(tmp_path, host):
     sid = "collect-fails"
     _hook(host, "mycelium-health.sh", repo,
           {"source": "startup", "session_id": sid, "hook_event_name": "SessionStart"}, env)
-    command = f"{sys.executable} analysis/qc/mito_qc.py"
+    command = f"{PY} analysis/qc/mito_qc.py"
     subprocess.run(command, shell=True, cwd=repo, check=True, capture_output=True)
     _hook(host, "mycelium-post-action.sh", repo,
           {"session_id": sid, "hook_event_name": "PostToolUse", "tool_name": "Bash",

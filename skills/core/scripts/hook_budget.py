@@ -50,18 +50,17 @@ def trim_lines(text: str, budget: int, suffix_fmt: str) -> str:
     return candidate if len(candidate) < len(text) else text[:budget]
 
 
-_LOG_FOOTER = "\\n\\nFull logs: .living/log/"
+_LOG_FOOTER = "\n\nFull logs: .living/log/"
 
 
 def _split_log_piece(text: str) -> list[str]:
     """Split mycelium-health.sh's session-log block into its lines.
 
-    The hook joins the title, header and separator with literal backslash-n
-    escapes, then the registry rows with real newlines, and ends with a
-    literal-escaped footer. Only those fixed joins are split, so a row whose
-    own text holds a backslash-n (``C:\\new``) stays one row.
+    The hook joins the title, header, separator and registry rows with real
+    newlines and ends with the footer. A row whose own text holds a
+    backslash-n (``C:\\new``) is one line: only real newlines split it.
     """
-    head = text.split("\\n", 3)
+    head = text.split("\n", 3)
     if len(head) < 4:
         return [text]
     rows = head[3]
@@ -131,7 +130,7 @@ def budget_session_start(
                 messages = messages.replace(findings_idx, trimmed, 1)
 
         if len(messages) > max_context_chars and log_piece and log_piece in messages:
-            # Mixed literal-escape and real-newline joins; see _split_log_piece.
+            # See _split_log_piece.
             raw_lines = _split_log_piece(log_piece)
             if len(raw_lines) > 1:
                 body_lines = raw_lines[3:]
@@ -139,8 +138,8 @@ def budget_session_start(
                 if len(data_lines) > 2:
                     kept_rows = data_lines[-2:]
                     trimmed_log = (
-                        "\\n".join(raw_lines[:3] + kept_rows)
-                        + "\\n[trimmed — older rows omitted; full logs: .living/log/]"
+                        "\n".join(raw_lines[:3] + kept_rows)
+                        + "\n[trimmed — older rows omitted; full logs: .living/log/]"
                     )
                     if len(trimmed_log) < len(log_piece):
                         messages = messages.replace(log_piece, trimmed_log, 1)

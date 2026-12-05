@@ -1006,6 +1006,18 @@ def _record_snapshot_content(
         stat["content"] = _content_fingerprint(repo_root / path, scanned=stat)
 
 
+def _status_moved(before: Any, after: dict[str, Any] | None) -> bool:
+    """The path's git status (or rename source) differs from the baseline's."""
+    if not isinstance(before, dict):
+        return False
+    if after is None:
+        return True
+    return (
+        before.get("status") != after["status"]
+        or before.get("previous_path") != after["previous_path"]
+    )
+
+
 _CHANGED = "changed"
 _UNCHANGED = "unchanged"
 _MUST_VERIFY = "must-verify"
@@ -1044,6 +1056,7 @@ class _ContentComparator:
             "MYCELIUM_COLLECT_CONTENT_BUDGET_FILES", COLLECT_CONTENT_BUDGET_FILES
         )
         self.snapshot_ns = baseline.get("snapshot_started_ns")
+        self._kept: dict[str, bool] = {}
         # Schema 2 records no snapshot time. The session start (written before
         # SessionStart took the snapshot) bounds it from below; the baseline
         # file's own write time is the fallback when no start is known.
@@ -1096,6 +1109,56 @@ class _ContentComparator:
         if isinstance(content, dict) and content.get("kind") == "file":
             return _MAY_VERIFY
         return _UNCHANGED
+
+    def keeps_baseline_bytes(self, path: str, before: Any) -> bool:
+        """True when ``path`` provably holds the file the baseline recorded.
+
+        For paths whose git status moved without the file changing: a dirty
+        or untracked file committed, staged or added since the snapshot (by
+        the user between turns, say) is not a change to the project. Proof
+        needs the recorded mode (an executable bit is a change even with the
+        same bytes) and a recorded content fingerprint; anything else (no
+        fingerprint, a size, mode or type change, an unreadable file) is not
+        proof. A path recorded as deleted keeps its state while it is absent.
+        Reads are charged to this comparator's budget, and a path past it is
+        not proven, so it counts as changed: never hide work to save a read.
+        Each path is decided once per collect (the worktree comparison and
+        the commit history both ask).
+        """
+        if path in self._kept:
+            return self._kept[path]
+        try:
+            kept = self._keeps_baseline_bytes(path, before)
+        except Exception:  # noqa: BLE001 - a decision must never abort Stop
+            kept = False
+        self._kept[path] = kept
+        return kept
+
+    def _keeps_baseline_bytes(self, path: str, before: Any) -> bool:
+        if not isinstance(before, dict) or "stat" not in before:
+            return False
+        old = before["stat"]
+        new = _metadata(self.repo_root, path)
+        if old is None:
+            return new is None
+        if not isinstance(old, dict) or new is None:
+            return False
+        if not _is_int(old.get("mode")) or old["mode"] != new["mode"]:
+            return False
+        expected = old.get("content")
+        if not isinstance(expected, dict):
+            return False
+        kind = expected.get("kind")
+        if kind == "file":
+            if expected.get("size") != new["size"]:
+                return False
+            if self.files_left <= 0 or new["size"] > self.bytes_left:
+                return False
+            self.files_left -= 1
+            self.bytes_left -= new["size"]
+        elif kind != "symlink":
+            return False
+        return _content_fingerprint(self.repo_root / path, scanned=new) == expected
 
     def content_differs(
         self, path: str, before: dict[str, Any], after: dict[str, Any], required: bool
@@ -1586,22 +1649,38 @@ def collect_changes(
     """
     excludes = excludes or set()
     changed: set[str] = _activity_paths(repo_root, activity_file)
+    # One comparator, so one content budget and one decision per path, for
+    # both the worktree comparison and the commit history below.
+    comparator = (
+        _ContentComparator(repo_root, baseline, start_ts, legacy_reference_ns)
+        if baseline is not None
+        else None
+    )
     try:
-        _collect_worktree_changes(
-            repo_root, baseline, start_ts, legacy_reference_ns, changed
-        )
+        _collect_worktree_changes(repo_root, baseline, comparator, changed, start_ts)
     except GitFailed as exc:
         if failures is None:
             raise
         failures.append(str(exc))
     try:
+        committed = _committed_paths(
+            repo_root,
+            baseline.get("head") if baseline else None,
+            baseline.get("head_reflog_entries") if baseline else None,
+            start_ts,
+        )
+        # A file that was already dirty or untracked at the snapshot and was
+        # committed with exactly those bytes changed status, not content. A
+        # file clean at the snapshot has no recorded bytes and still counts.
+        baseline_files = baseline.get("files", {}) if baseline else {}
+        if not isinstance(baseline_files, dict):
+            baseline_files = {}
         changed.update(
-            _committed_paths(
-                repo_root,
-                baseline.get("head") if baseline else None,
-                baseline.get("head_reflog_entries") if baseline else None,
-                start_ts,
-            )
+            path
+            for path in committed
+            if path in changed
+            or comparator is None
+            or not comparator.keeps_baseline_bytes(path, baseline_files.get(path))
         )
     except GitFailed as exc:
         if failures is None:
@@ -1619,9 +1698,9 @@ def collect_changes(
 def _collect_worktree_changes(
     repo_root: Path,
     baseline: dict[str, Any] | None,
-    start_ts: int | None,
-    legacy_reference_ns: int | None,
+    comparator: _ContentComparator | None,
     changed: set[str],
+    start_ts: int | None = None,
 ) -> None:
     """Add the worktree's session-local changes (against the baseline) to ``changed``."""
     if baseline is not None:
@@ -1646,9 +1725,8 @@ def _collect_worktree_changes(
                 baseline_overflow[shared_overflow], current_overflow[shared_overflow]
             ):
                 changed.add(shared_overflow)
-        comparator = _ContentComparator(
-            repo_root, baseline, start_ts, legacy_reference_ns
-        )
+        if comparator is None:
+            comparator = _ContentComparator(repo_root, baseline, start_ts, None)
         must_verify: list[str] = []
         may_verify: list[tuple[tuple[int, int], str]] = []
         for path in sorted(set(current) | set(baseline_files)):
@@ -1669,6 +1747,13 @@ def _collect_worktree_changes(
             ):
                 continue
             decision = comparator.classify(before, after)
+            if (
+                decision == _CHANGED
+                and _status_moved(before, after)
+                and comparator.keeps_baseline_bytes(path, before)
+            ):
+                # Committed, staged or added with the same bytes: no change.
+                continue
             if decision == _CHANGED:
                 changed.add(path)
             elif decision == _MUST_VERIFY:
