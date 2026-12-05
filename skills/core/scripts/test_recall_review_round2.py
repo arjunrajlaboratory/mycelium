@@ -1,0 +1,199 @@
+"""Second review round on the active-recall fixes.
+
+- The shell opt-out walk always ends, even for a relative payload cwd.
+- The shell short-circuits only on an exact `{"active_recall": false}`; any other
+  content is left to the Python router.
+- A quoted `|`, `;` or `&&` is a word, so the redirect after it is still seen.
+- An opted-out repository is read-only on every hook path (compaction included).
+- install-hooks and uninstall-hooks check the choice file before any write.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+import active_recall as ar  # noqa: E402
+from mycelium_locks import LockError  # noqa: E402
+from test_active_recall import RECALL_HOOK, _make_sample_repo, _run_hook  # noqa: E402
+
+pytestmark = pytest.mark.platform
+
+PROMPT = "Fix quantile_norm_zero_safe bug in analysis/spatial/score_neighborhood.py"
+
+
+@pytest.fixture()
+def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("MYCELIUM_ACTIVE_RECALL", raising=False)
+    monkeypatch.setenv("MYCELIUM_FEDERATED_RECALL", "0")
+    monkeypatch.setenv("MYCELIUM_GLOBAL_RECALL", "0")
+    return _make_sample_repo(tmp_path)
+
+
+def _choice(repo: Path) -> Path:
+    return repo / ".living" / "active-recall.json"
+
+
+def _tree(root: Path) -> dict[str, str]:
+    out = {}
+    for p in sorted(root.rglob("*")):
+        if p.is_file() and not p.is_symlink() and "locks" not in p.parts:
+            out[p.relative_to(root).as_posix()] = p.read_bytes().hex()
+    return out
+
+
+# --- 1. relative cwd ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("opted_out", [False, True])
+def test_relative_payload_cwd_never_hangs(repo: Path, opted_out: bool) -> None:
+    (repo / "skills").mkdir()
+    if opted_out:
+        _choice(repo).write_text('{"active_recall": false}\n', encoding="utf-8")
+    payload = {"hook_event_name": "UserPromptSubmit", "session_id": "s-rel", "cwd": "skills", "prompt": PROMPT}
+    proc = subprocess.run(["bash", str(RECALL_HOOK)], input=json.dumps(payload), text=True,
+                          capture_output=True, cwd=repo, timeout=20, check=False)
+    assert proc.returncode == 0
+    assert ("L-1" in proc.stdout) is (not opted_out)
+
+
+# --- 2. the shell defers anything but an exact false -----------------------------
+
+
+@pytest.mark.parametrize(
+    ("content", "on"),
+    [
+        ('{"active_reca\\u006cl": true}\n', True),   # valid JSON, enabled; no literal key text
+        ('{"active_recall": true}\n', True),
+        ('{"active_recall" :\n   true }\n', True),
+        ('{ "active_recall" : false }\n', False),
+        ('{"active_recall": false, "note": "x"}\n', False),  # Python decides
+        ("{broken", False),
+    ],
+)
+def test_shell_defers_to_python_except_on_an_exact_false(repo: Path, content: str, on: bool) -> None:
+    _choice(repo).write_text(content, encoding="utf-8")
+    proc = _run_hook({"hook_event_name": "UserPromptSubmit", "session_id": "s-j", "cwd": str(repo),
+                      "prompt": PROMPT}, repo)
+    assert proc.returncode == 0
+    assert ("L-1" in proc.stdout) is on
+    assert ar.repo_opted_out(repo) is (not on)
+
+
+# --- 3. quoted operators are words --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("step", "snapshotted"),
+    [
+        ("printf '%s\\n' '|' > config.txt", ["config.txt"]),
+        ('echo "a;b" > config.txt', ["config.txt"]),
+        ("echo 'x && y' > config.txt", ["config.txt"]),
+        ("echo x\\|y > config.txt", ["config.txt"]),
+        ("echo '>' x > config.txt", ["config.txt"]),
+        ("python3 run.py '|' > out.txt", []),
+        ("echo hi | python3 run.py > out.txt", []),
+    ],
+)
+def test_quoted_operators_are_words(repo: Path, step: str, snapshotted: list) -> None:
+    assert sorted(ar.bash_snapshot_paths(step, repo, repo)) == sorted(snapshotted)
+
+
+# --- 4. opted out is read-only ---------------------------------------------------------
+
+
+def _seed_state(repo: Path, sid: str) -> None:
+    assert "L-1" in _run_hook({"hook_event_name": "UserPromptSubmit", "session_id": sid, "cwd": str(repo),
+                               "prompt": PROMPT}, repo).stdout
+    (repo / ".mycelium" / ".pending-recovery").write_text(json.dumps({sid: int(time.time())}) + "\n",
+                                                          encoding="utf-8")
+
+
+def test_compaction_reset_is_read_only_when_opted_out(repo: Path) -> None:
+    sid = "s-cmp"
+    _seed_state(repo, sid)
+    _choice(repo).write_text('{"active_recall": false}\n', encoding="utf-8")
+    before = _tree(repo / ".mycelium")
+    for session in (sid, ""):
+        res = ar.reset_session_for_compaction(repo, session)
+        assert res["status"] == "noop" and res.get("reason") == "opted_out"
+    assert _tree(repo / ".mycelium") == before
+
+
+def test_router_is_read_only_when_opted_out(repo: Path) -> None:
+    sid = "s-ro"
+    _seed_state(repo, sid)
+    _choice(repo).write_text('{"active_recall": false}\n', encoding="utf-8")
+    before = _tree(repo / ".mycelium")
+    for payload in (
+        {"hook_event_name": "UserPromptSubmit", "prompt": PROMPT},
+        {"hook_event_name": "PreToolUse", "tool_name": "Edit",
+         "tool_input": {"file_path": str(repo / "analysis" / "spatial" / "score_neighborhood.py")}},
+        {"hook_event_name": "PostToolUseFailure", "tool_name": "Bash", "tool_input": {"command": "python3 x.py"},
+         "error": "Exit code 1\nValueError: Input contains NaN weights"},
+        {"hook_event_name": "Stop", "stop_hook_active": False},
+    ):
+        res = ar.run_active_recall({"session_id": sid, "cwd": str(repo), **payload})
+        assert res["status"] == "disabled_by_repo"
+    assert _tree(repo / ".mycelium") == before  # the sentinel is left to uninstall-hooks
+
+
+def test_uninstall_hooks_still_clears_the_sentinel(repo: Path) -> None:
+    _seed_state(repo, "s-un")
+    ar.install_hooks(repo)
+    ar.uninstall_hooks(repo)
+    assert not (repo / ".mycelium" / ".pending-recovery").exists()
+
+
+# --- 5. the choice file is checked before any write -------------------------------------
+
+
+@pytest.mark.parametrize("kind", ["symlink", "directory"])
+@pytest.mark.parametrize("command", ["install", "uninstall"])
+def test_bad_choice_file_refuses_before_any_write(repo: Path, tmp_path: Path, kind: str, command: str) -> None:
+    ar.install_hooks(repo)
+    settings = repo / ".claude" / "settings.local.json"
+    if command == "install":
+        settings.write_text('{"hooks": {}}\n', encoding="utf-8")  # install would add five
+    before = settings.read_bytes()
+    if kind == "symlink":
+        outside = tmp_path / "outside.json"
+        outside.write_text('{"active_recall": false}\n', encoding="utf-8")
+        _choice(repo).symlink_to(outside)
+    else:
+        _choice(repo).mkdir()
+    with pytest.raises(LockError):
+        (ar.install_hooks if command == "install" else ar.uninstall_hooks)(repo)
+    assert settings.read_bytes() == before
+    if kind == "symlink":
+        assert (tmp_path / "outside.json").read_text(encoding="utf-8") == '{"active_recall": false}\n'
+
+
+# --- the choice file is read at most 4 KB ----------------------------------------------
+
+
+def test_oversized_choice_file_is_read_no_further(repo: Path, capsys: pytest.CaptureFixture) -> None:
+    big = 256 * 1024 * 1024
+    with _choice(repo).open("wb") as fh:  # sparse: cheap to make, slow to read whole
+        fh.seek(big)
+        fh.write(b'{"active_recall": true}\n')
+    t0 = time.monotonic()
+    assert ar.repo_opted_out(repo) is True  # malformed: off
+    assert time.monotonic() - t0 < 0.5
+    assert "larger than 4096 bytes" in capsys.readouterr().err
+    t0 = time.monotonic()
+    proc = _run_hook({"hook_event_name": "UserPromptSubmit", "session_id": "s-big", "cwd": str(repo),
+                      "prompt": PROMPT}, repo)
+    elapsed = time.monotonic() - t0
+    assert proc.returncode == 0 and "L-1" not in proc.stdout
+    assert elapsed < 3, elapsed
