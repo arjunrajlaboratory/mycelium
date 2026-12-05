@@ -383,6 +383,62 @@ def test_store_reads_a_steps_start_and_completion_times():
     assert store._step_time_ns(b"\xff", store.STEP_STARTED_AT) is None  # malformed: no time, no error
 
 
+def run_async(repo, payload, db, step, *, command=CMD):
+    """A command whose callback finds its row RUNNING (an async run). Returns `finish(code,
+    output)`, which later completes the row and adds its transcript record."""
+    started = clock(step)[0]
+    db.put(step, command_payload(str(repo / "sub"), step=step, status=store.STATUS_RUNNING, call_id=f"call-{step}",
+                                 command=command, times=(started, None)))
+    cli_host("PostToolUse", cmd(payload, step=step, command=command))
+
+    def finish(code, output, done=None):
+        db.put(step, command_payload(str(repo / "sub"), step=step, exit_code=code, call_id=f"call-{step}",
+                                     command=command, times=(started, done or T + 100 * SECOND)))
+        append(Path(payload["transcriptPath"]),
+               **generic(step, f"Command exited with code {code}.\n\nCommand output:\n{output}"))
+    return finish
+
+
+@pytest.mark.parametrize("new_edit", [True, False])
+def test_async_failure_after_a_later_edit_is_still_looked_up(agy, new_edit):
+    """A is pending; A runs again (still running) and edit 3 reaches recall; then A's step 2
+    fails. That failure is past the mark of what was offered, but it is A's own final result:
+    it is looked up and resets A, so edit 3 (before it) is never A's fix."""
+    repo, payload, db, seen = agy
+    pre(payload, 1)
+    run(repo, payload, db, 1, 1, f"{NAN}\n")
+    pre(payload, 2)
+    finish = run_async(repo, payload, db, 2)
+    edit(repo, payload, db, 3)
+    pre(payload, 4)  # edit 3 is offered: a change for A's pending record
+    finish(1, f"{NAN}\n")
+    pre(payload, 5)
+    assert [s for s in seen if s[0] == "PostToolUseFailure"] == [("PostToolUseFailure", "Bash", CMD)] * 2, seen
+    rerun = 5
+    if new_edit:
+        edit(repo, payload, db, 5)
+        pre(payload, 6)
+        rerun = 6
+    run(repo, payload, db, rerun, 0, "ok\n")
+    cli_host("Stop", stop(payload, initialNumSteps=rerun + 1))
+    assert outcomes(repo) == ["verified_crash_resolved" if new_edit else "recovered_without_change"], events(repo)
+
+
+def test_async_pass_after_a_later_edit_earns_no_credit(agy):
+    """A's re-run started before edit 3 and passed after it reached recall: never its fix."""
+    repo, payload, db, seen = agy
+    pre(payload, 1)
+    run(repo, payload, db, 1, 1, f"{NAN}\n")
+    pre(payload, 2)
+    finish = run_async(repo, payload, db, 2)
+    edit(repo, payload, db, 3)
+    pre(payload, 4)
+    finish(0, "ok\n")
+    pre(payload, 5)
+    cli_host("Stop", stop(payload, initialNumSteps=5))
+    assert "verified_crash_resolved" not in outcomes(repo), events(repo)
+
+
 OTHER = "python3 other_check.py"
 
 

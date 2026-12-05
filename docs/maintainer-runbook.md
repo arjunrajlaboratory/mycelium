@@ -306,7 +306,16 @@ These recipes are for development checks. The release lifecycle audit
     the re-run row's field 32. Field 32 is the time the host started the
     call: in a batch the host runs in order, it is the previous call's
     `completed_at` plus about 2 ms. `recall_edits` and `recall_commands`
-    store these as `completed_ns` and `started_ns`.
+    store these as `completed_ns` and `started_ns`. Known limit: the time
+    check runs only against the re-run that follows the edit. An edit always
+    reaches recall ahead of a failure that comes after it in step order. If an
+    unrelated command B fails between them, the edit can still count for A's
+    re-run even when that re-run started before the edit finished.
+  - **Async runs.** A command's own result is tracked by its step, in
+    `active_recall_result_floor` and `active_recall_result_steps`, not by the
+    mark. So a command that fails after a later edit has reached recall still
+    has its failure looked up. An async re-run that passes after a later edit
+    has reached recall is closed without being offered: no credit.
 - **Probing a new `agy` version:** a throwaway workspace plugin at
   `<ws>/.agents/plugins/<name>/` (a `plugin.json` plus a `hooks.json` keyed by
   the plugin name, run with the plugin directory as cwd) that appends each
