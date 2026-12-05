@@ -347,3 +347,33 @@ def test_shortened_advisories_keep_their_first_sentence_and_the_tail() -> None:
         messages, advisory_pieces=[handoff, audit, transfer], max_context_chars=len(messages)
     )
     assert same == messages
+
+
+def test_shortening_the_advisories_alone_leaves_the_whole_map() -> None:
+    audit = "KNOWLEDGE AUDIT DUE (30h since last): Dispatch the audit subagent. " + "Task. " * 200
+    handoff = "## What was worked on\n" + "\n".join(f"- Step {i} done." for i in range(30))
+    map_piece = (
+        "## By topic\n"
+        + "\n".join(f"- topic-{i}: 4 entries" for i in range(20))
+        + "\n\n## By tag\n"
+        + "\n".join(f"- tag-{i}: 2 entries" for i in range(20))
+    )
+    messages = (
+        audit + "\\n\\n" + handoff + "\\n\\n"
+        + "MYCELIUM SUMMARY: 3 learnings.\\n\\n"
+        + "KNOWLEDGE MAP (read .living/INDEX.md):\\n" + map_piece + "\\n\\n"
+    )
+    saving = len(audit) - len(hb.shorten_advisory(audit))
+    cap = len(messages) - saving + 50  # the shortened audit alone fits
+    out, _ = hb.budget_session_start(
+        messages,
+        map_piece=map_piece,
+        handoff_piece=handoff,
+        advisory_pieces=[audit],
+        max_context_chars=cap,
+    )
+    assert len(out) <= cap
+    assert "KNOWLEDGE AUDIT DUE (30h since last): Dispatch the audit subagent." in out
+    assert map_piece in out  # "## By tag" included
+    assert handoff in out
+    assert "[trimmed" not in out

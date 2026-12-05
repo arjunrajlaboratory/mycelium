@@ -130,6 +130,33 @@ def budget_session_start(
             if len(trimmed) < len(findings_idx):
                 messages = messages.replace(findings_idx, trimmed, 1)
 
+        if len(messages) > max_context_chars and log_piece and log_piece in messages:
+            # Mixed literal-escape and real-newline joins; see _split_log_piece.
+            raw_lines = _split_log_piece(log_piece)
+            if len(raw_lines) > 1:
+                body_lines = raw_lines[3:]
+                data_lines = [ln for ln in body_lines if ln.startswith("|")]
+                if len(data_lines) > 2:
+                    kept_rows = data_lines[-2:]
+                    trimmed_log = (
+                        "\\n".join(raw_lines[:3] + kept_rows)
+                        + "\\n[trimmed — older rows omitted; full logs: .living/log/]"
+                    )
+                    if len(trimmed_log) < len(log_piece):
+                        messages = messages.replace(log_piece, trimmed_log, 1)
+
+        # The fixed directives (handoff path, knowledge audit, transfer) sit
+        # near the head of the context, where the head-keeping hard cut would
+        # keep them and drop the summary and map behind. Shorten them,
+        # longest first, to their opening sentence before trimming the map
+        # or the handoff, which then shed only what is still over. Older
+        # session-log rows (full copies in .living/log/) go before them.
+        for piece in sorted(advisory_pieces, key=len, reverse=True):
+            if len(messages) <= max_context_chars:
+                break
+            if piece and piece in messages:
+                messages = messages.replace(piece, shorten_advisory(piece), 1)
+
         if len(messages) > max_context_chars and map_piece and map_piece in messages:
             candidate_map = map_piece
             if "## By tag" in candidate_map:
@@ -151,21 +178,6 @@ def budget_session_start(
             if len(candidate_map) < len(map_piece):
                 messages = messages.replace(map_piece, candidate_map, 1)
 
-        if len(messages) > max_context_chars and log_piece and log_piece in messages:
-            # Mixed literal-escape and real-newline joins; see _split_log_piece.
-            raw_lines = _split_log_piece(log_piece)
-            if len(raw_lines) > 1:
-                body_lines = raw_lines[3:]
-                data_lines = [ln for ln in body_lines if ln.startswith("|")]
-                if len(data_lines) > 2:
-                    kept_rows = data_lines[-2:]
-                    trimmed_log = (
-                        "\\n".join(raw_lines[:3] + kept_rows)
-                        + "\\n[trimmed — older rows omitted; full logs: .living/log/]"
-                    )
-                    if len(trimmed_log) < len(log_piece):
-                        messages = messages.replace(log_piece, trimmed_log, 1)
-
         if len(messages) > max_context_chars and handoff_piece and handoff_piece in messages:
             excess = len(messages) - max_context_chars
             budget = max(400, len(handoff_piece) - excess)
@@ -178,16 +190,6 @@ def budget_session_start(
                 )
                 if len(trimmed_handoff) < len(handoff_piece):
                     messages = messages.replace(handoff_piece, trimmed_handoff, 1)
-
-        # The fixed directives (handoff path, knowledge audit, transfer) sit
-        # near the head of the context, so the head-keeping cut below would
-        # drop the summary and map behind them. Shorten them first, longest
-        # first, to their opening sentence.
-        for piece in sorted(advisory_pieces, key=len, reverse=True):
-            if len(messages) <= max_context_chars:
-                break
-            if piece and piece in messages:
-                messages = messages.replace(piece, shorten_advisory(piece), 1)
 
         messages = budget_channel(
             messages,
