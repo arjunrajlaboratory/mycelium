@@ -59,6 +59,10 @@ _ACTIVE_HOST = contextvars.ContextVar("antigravity_host", default=HOST)
 UNRESOLVED_TEMPLATE = ("{label} command step without authoritative workspace, working-directory, "
                        "and exit evidence; output provenance is not recorded")
 APP_UNRESOLVED = UNRESOLVED_TEMPLATE.format(label="Antigravity App")
+# The App or CLI step store holds this exact call, and the host itself says it did not finish
+# (failed, cancelled, cleared, ...): not missing evidence, so the record says which.
+HOST_NOT_DONE_TEMPLATE = ("{label} command step the host reported as not done: {reason}; "
+                          "output provenance is not recorded")
 UNRESOLVED_HOOK = "A Mycelium hook has an unresolved outcome. Inspect retained native-state.json before retrying."
 
 
@@ -712,10 +716,15 @@ def append_session_log(root, session_id, entry, host=None):
 
 
 def append_unverified_provenance(root, session_id, label, steps, host=None):
-    """Record unverified command provenance in the active session log (native state also keeps it)."""
+    """Record unverified command provenance in the active session log (native state also keeps it).
+
+    STEPS maps each step to its recorded reason; a step the host itself reported as not done
+    gets its own line, so a host failure reads differently from missing evidence."""
+    reported = "".join(f"- Step {step}: {steps[step]}\n" for step in sorted(steps, key=int)
+                       if isinstance(steps, dict) and " the host reported as not done: " in str(steps[step]))
     return append_session_log(root, session_id, (
         f"\n### {time.strftime('%H:%M')} — Unverified command provenance ({label})\n"
-        f"- Steps: {', '.join(sorted(steps, key=int))}\n"
+        f"- Steps: {', '.join(sorted(steps, key=int))}\n" + reported +
         "- Mycelium could not verify where, how, or with what exit status these native command steps "
         "ran, or they were still running when the Stop allowance ended. No lineage was recorded for "
         "them; treat their outputs' provenance as unverified.\n"), host)
@@ -1016,7 +1025,8 @@ def _dispatch(event, payload, plugin_root, host):
     app_kind, app_read, evidence = None, None, {}
 
     def app_command(step, command):
-        """Cached (kind, value) for one App command step; kind is pending, verified or unresolved."""
+        """Cached (kind, value) for one App command step; kind is pending, verified, not_done (the
+        host's own row says this call did not finish) or unresolved."""
         if (step, command) not in evidence:
             try:
                 found = app_store.command(cid, step, command, root=native_store)
@@ -1025,6 +1035,8 @@ def _dispatch(event, payload, plugin_root, host):
                     ("unresolved", None)
             except app_store.Pending as running:
                 outcome = ("pending", running.call_id)
+            except app_store.NotDone as not_done:  # this exact call, and the host says it did not finish
+                outcome = ("not_done", {"call_id": not_done.call_id, "reason": str(not_done)[:300]})
             except app_store.Unverified:
                 outcome = ("unresolved", None)
             evidence[(step, command)] = outcome
@@ -1208,13 +1220,16 @@ def _dispatch(event, payload, plugin_root, host):
                     pending.pop(step_key, None)
                     save()
                     return
-                call = value if kind == "pending" else value["call_id"] if kind == "verified" else None
+                call = value if kind == "pending" else value["call_id"] if kind in ("verified", "not_done") else None
                 bound = bindings.get(step_key, expected_call)
                 reused = any(c == call and s != step_key for s, c in bindings.items())
                 stale = kind == "verified" and value["source_step"] < user_step
-                if kind == "unresolved" or (bound and call != bound) or reused or stale:
+                if kind in ("unresolved", "not_done") or (bound and call != bound) or reused or stale:
                     pending.pop(step_key, None)
-                    unresolved[step_key] = UNRESOLVED_TEMPLATE.format(label=label)
+                    # The host's reason only for the exact call this step is (or was) bound to.
+                    reported = kind == "not_done" and not reused and (not bound or call == bound)
+                    unresolved[step_key] = (HOST_NOT_DONE_TEMPLATE.format(label=label, reason=value["reason"])
+                                            if reported else UNRESOLVED_TEMPLATE.format(label=label))
                     save()
                 elif kind == "pending":
                     pending[step_key] = {"command": command, "call_id": call}

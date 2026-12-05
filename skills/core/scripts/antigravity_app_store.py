@@ -115,6 +115,27 @@ class UnrecognizedShape(Unverified):
     """
 
 
+class NotDone(Unverified):
+    """The exact native call's own row has a status other than DONE (cleared, cancelled, failed,
+    interrupted, in progress but not observed at Stop, or unknown). Unlike missing or
+    mismatched evidence, the host reported what became of the step; ``status`` is its value."""
+
+    def __init__(self, message, status, call_id, call_args=None):
+        super().__init__(message)
+        self.status = status
+        self.call_id = call_id
+        self.call_args = call_args  # the call's own arguments (a dict), or None if unreadable
+
+
+def _not_done_args(call):
+    """A not-done row's call arguments, so a caller can check the row is its call; else None."""
+    try:
+        args = json.loads(_text(call, 3, limit=MAX_TEXT))
+    except (Unverified, TypeError, ValueError):
+        return None
+    return args if isinstance(args, dict) else None
+
+
 class Pending(Exception):
     """The exact native call exists but has not reached a terminal state."""
 
@@ -426,12 +447,13 @@ def _decode_tool(cid, step, status, payload, tool_names, expected_type):
     if status in PENDING_STATUSES:
         raise Pending(call_id)
     if status in IN_PROGRESS_STATUSES:
-        raise Unverified(f"native step status {STATUS_NAMES[status]} (in progress, not observed at Stop) "
-                         f"(status {status})")
+        raise NotDone(f"native step status {STATUS_NAMES[status]} (in progress, not observed at Stop) "
+                      f"(status {status})", status, call_id, _not_done_args(call))
     if status not in DONE_STATUSES:
         # Before any typed decode: a cleared, cancelled or failed row has no typed result, and
         # that is not an unrecognised edit shape.
-        raise Unverified(f"{_NOT_DONE_REASONS.get(status, 'native step did not complete')} (status {status})")
+        raise NotDone(f"{_NOT_DONE_REASONS.get(status, 'native step did not complete')} (status {status})",
+                      status, call_id, _not_done_args(call))
     _message(metadata, 8)  # completed_at must be present on a terminal row
     try:
         response = _message(_message(root, 140), 2)
@@ -461,8 +483,14 @@ def command(cid, step, expected, *, root=None):
     """Verified {call_id, cwd, exit_code, source_step, started_ns} for one exact App or CLI run_command
     step (``started_ns``: when the host started it, or None)."""
     status, payload = read_row(cid, step, root)
-    call_id, args, result, response, source_step = _decode_tool(
-        cid, step, status, payload, {"run_command"}, RUN_COMMAND_TYPE)[1:]
+    try:
+        call_id, args, result, response, source_step = _decode_tool(
+            cid, step, status, payload, {"run_command"}, RUN_COMMAND_TYPE)[1:]
+    except NotDone as not_done:
+        # The host's status describes this hook call only if the row is that exact command.
+        if not command_args_supported(not_done.call_args) or not_done.call_args.get("CommandLine") != expected:
+            raise Unverified("native command arguments differ from the hook call") from not_done
+        raise
     if not command_args_supported(args) or args.get("CommandLine") != expected:
         raise Unverified("native command arguments differ from the hook call")
     exit_code = _int32(_one(result, 1, 0, required=False) or 0)
