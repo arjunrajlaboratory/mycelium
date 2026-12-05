@@ -367,6 +367,27 @@ _HOST_EXIT_HEADER_RE = re.compile(
 # adapter verified (App/CLI native step store) or received (IDE run_command call) per step.
 RECALL_COMMANDS_MAX = 128
 RECALL_COMMAND_MAX_CHARS = 4096
+# A passing re-run's own output, forwarded beside its verified exit status: the tail recall
+# reads from any host's tool response (its last 6000 characters), where a test runner's
+# summary line is.
+RECALL_OUTPUT_MAX_CHARS = 6000
+_HOST_OUTPUT_LABEL_RE = re.compile(r"\A\s*Command output:[ \t]*\n?")
+
+
+def _command_output(record):
+    """A finished command record's program output (its tail), never its exit evidence.
+
+    An IDE ``RUN_COMMAND`` record carries it as ``output``; an App or agy ``GENERIC`` record
+    has it after the host's exit header, under ``Command output:``.
+    """
+    raw = record.get("output") if record.get("type") == "RUN_COMMAND" else None
+    if not isinstance(raw, str):
+        content = record.get("content")
+        match = _HOST_EXIT_HEADER_RE.match(content) if isinstance(content, str) else None
+        if not match:
+            return ""
+        raw = _HOST_OUTPUT_LABEL_RE.sub("", content[match.end():], count=1)
+    return raw.strip()[-RECALL_OUTPUT_MAX_CHARS:]
 
 
 def _host_exit_code(record):
@@ -518,6 +539,9 @@ def transcript_records(path):
             retained["tool_error"] = tool_error
         if command_pass:
             retained["command_pass"] = True
+            output = _command_output(record)
+            if output:
+                retained["pass_output"] = output
         if record.get("type") == "RUN_COMMAND" or host_exit is not None:
             retained["command_step"] = True  # a command ran; other tool errors are not recall failures
         if tool_error or command_pass:
@@ -1563,7 +1587,10 @@ def _dispatch(event, payload, plugin_root, host):
                                     "cwd": recall_cwd(item),
                                     "tool_name": "Bash",
                                     "tool_input": {"command": rec_command(item)},
-                                    "tool_response": {"exit_code": 0},
+                                    # The exit status is the verified one; the output only
+                                    # shows recall what the run printed (a test summary).
+                                    "tool_response": dict({"exit_code": 0}, **(
+                                        {"stdout": item["pass_output"]} if item.get("pass_output") else {})),
                                 })
                             except Exception:
                                 pass

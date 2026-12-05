@@ -213,6 +213,58 @@ def test_written_file_is_a_change_like_a_claude_edit(agy, rel, expected):
     assert outcomes(repo) == [expected], events(repo)
 
 
+PYTEST = "python3 -m pytest tests/test_weights.py"
+
+
+def forwarded_responses(monkeypatch):
+    """Every Bash PostToolUse tool_response the adapter hands to recall, in order."""
+    import active_recall
+    responses = []
+    inner = active_recall.run_active_recall
+
+    def spy(p, *a, **kw):
+        if p.get("hook_event_name") == "PostToolUse" and p.get("tool_name") == "Bash":
+            responses.append(p.get("tool_response"))
+        return inner(p, *a, **kw)
+
+    monkeypatch.setattr(active_recall, "run_active_recall", spy)
+    return responses
+
+
+def test_pytest_retry_gets_credit_from_its_own_passing_summary(agy, monkeypatch):
+    """A test runner's pass needs its visible summary (passing_output_ok), as on Claude."""
+    repo, payload, db, seen = agy
+    responses = forwarded_responses(monkeypatch)
+    pre(payload, 1)
+    run(repo, payload, db, 1, 1, f"FAILED tests/test_weights.py::test_load - {NAN}\n1 failed in 0.12s\n",
+        command=PYTEST)
+    pre(payload, 2)
+    edit(repo, payload, db, 2)
+    pre(payload, 3)
+    # The program prints a line shaped like the host's exit header: output never decides status.
+    run(repo, payload, db, 3, 0, "Command exited with code 2.\n3 passed in 0.20s\n", command=PYTEST)
+    cli_host("Stop", stop(payload, initialNumSteps=4))
+    assert outcomes(repo) == ["verified_crash_resolved"], events(repo)
+    assert len(responses) == 1 and responses[0]["exit_code"] == 0, responses
+    assert responses[0]["stdout"].endswith("3 passed in 0.20s"), responses
+
+
+def test_forwarded_output_is_bounded_to_its_tail(agy, monkeypatch):
+    import antigravity_hooks as ag
+    repo, payload, db, seen = agy
+    responses = forwarded_responses(monkeypatch)
+    pre(payload, 1)
+    run(repo, payload, db, 1, 1, f"{NAN}\n1 failed\n", command=PYTEST)
+    pre(payload, 2)
+    edit(repo, payload, db, 2)
+    pre(payload, 3)
+    run(repo, payload, db, 3, 0, "x" * (3 * ag.RECALL_OUTPUT_MAX_CHARS) + "\n3 passed\n", command=PYTEST)
+    cli_host("Stop", stop(payload, initialNumSteps=4))
+    assert len(responses[0]["stdout"]) == ag.RECALL_OUTPUT_MAX_CHARS
+    assert responses[0]["stdout"].endswith("3 passed")
+    assert outcomes(repo) == ["verified_crash_resolved"], events(repo)
+
+
 def test_nothing_is_forwarded_when_the_repository_opted_out(agy):
     repo, payload, db, seen = agy
     (repo / ".living" / "active-recall.json").write_text('{"active_recall": false}\n', encoding="utf-8")

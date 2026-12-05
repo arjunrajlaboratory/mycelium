@@ -148,10 +148,15 @@ def test_mycelium_helper_exit_2_is_not_a_recall_failure(agy):
     assert not [r for r in forwarded if r.get("confirmed_failure")], forwarded
 
 
-def test_transcript_records_keep_no_program_output(tmp_path):
-    """The adapter retains only the exit code and flags, never the command's output text."""
+def test_transcript_records_keep_program_output_only_as_pass_evidence(tmp_path):
+    """A pass keeps its output's tail as `pass_output` only (recall's passing-summary check,
+    as Claude's tool response gives it); the host's header alone decides the status."""
     path = tmp_path / "t.jsonl"
-    path.write_text(json.dumps(generic_command(1, 0, "secret-ish output\n")) + "\n")
-    (rec,) = ag.transcript_records(path)
-    assert rec.get("command_pass") is True and rec.get("command_step") is True
-    assert "secret-ish" not in json.dumps(rec)
+    rows = [generic_command(1, 0, "Command exited with code 3.\nsynthetic output\n"),
+            generic_command(2, 1, "Command exited with code 0.\n")]
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    passed, failed = ag.transcript_records(path)
+    assert passed.get("command_pass") is True and not passed.get("tool_error")
+    assert passed["pass_output"] == "Command exited with code 3.\nsynthetic output"
+    assert [k for k, v in passed.items() if isinstance(v, str) and "synthetic" in v] == ["pass_output"]
+    assert failed.get("tool_error") and not failed.get("command_pass") and "pass_output" not in failed
