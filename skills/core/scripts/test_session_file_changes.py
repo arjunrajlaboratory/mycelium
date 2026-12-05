@@ -706,6 +706,74 @@ def test_untracked_counting_never_enters_an_ignored_subdir(
     assert time.monotonic() - started < 4
 
 
+def test_capped_dir_summary_covers_only_what_git_lists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A capped directory's fingerprint is built from git's untracked listing,
+    # so ignored logs and caches changing inside it are not session work, and
+    # the directory is never read in the hook process.
+    import session_file_changes as sfc
+
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    repo = _repo(tmp_path)
+    (repo / ".gitignore").write_text("*.log\ntmp/\n")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-q", "-m", "ignore logs")
+    big = repo / "big"
+    (big / "tmp").mkdir(parents=True)
+    for idx in range(11):
+        (big / f"f_{idx:02d}.txt").write_text("x\n")
+    (big / "cache.log").write_text("start\n")
+    (big / "tmp" / "scratch.bin").write_bytes(b"\0")
+    time.sleep(0.02)
+
+    entered: list[str] = []
+    real_scandir = os.scandir
+
+    def watching_scandir(path: Any = ".") -> Any:
+        if os.fspath(path).startswith(str(big)):
+            entered.append(os.fspath(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(sfc.os, "scandir", watching_scandir)
+    baseline = build_snapshot(repo)
+    assert list(baseline["overflow_dirs"]) == ["big/"]
+
+    time.sleep(0.02)
+    (big / "cache.log").write_text("start\nmore output, appended\n")
+    (big / "tmp" / "scratch.bin").write_bytes(b"\0\1")
+    (big / "tmp" / "new.bin").write_bytes(b"\0")
+    (big / "rotated.log").write_text("new log\n")
+    assert collect_changes(repo, baseline) == []
+
+    # Untracked files git does list are still covered.
+    (big / "f_00.txt").write_text("edited, longer\n")
+    assert collect_changes(repo, baseline) == ["big/"]
+    (big / "f_00.txt").unlink()
+    assert collect_changes(repo, baseline) == ["big/"]
+    assert entered == []
+
+
+def test_capped_dir_summary_past_its_timeout_never_invents_a_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A listing that runs out of time leaves the fingerprint unknown; Stop
+    # then compares the directory's own metadata instead of reporting it.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_EXPANDED_RECOUNT_TIMEOUT_MS", "0")
+    repo = _repo(tmp_path)
+    big = repo / "big"
+    big.mkdir()
+    for idx in range(11):
+        (big / f"f_{idx:02d}.txt").write_text("x\n")
+    time.sleep(0.02)
+    baseline = build_snapshot(repo)
+    assert baseline["overflow_dirs"]["big/"]["summary"] == {"unknown": True}
+    assert collect_changes(repo, baseline) == []
+    (big / "f_99.txt").write_text("new\n")
+    assert collect_changes(repo, baseline) == ["big/"]
+
+
 @pytest.mark.parametrize("vanishes", ["new", "kept"])
 def test_untracked_dir_vanishing_after_status_does_not_crash(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, vanishes: str
