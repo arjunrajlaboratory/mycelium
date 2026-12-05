@@ -496,12 +496,48 @@ def test_absolute_path_detector_pairs() -> None:
         assert fr._has_absolute_path(text), text
     for text in (
         "and/or", "src/model/fit.py", "https://example.org/a/b", "./rel/x", "s/a/b/", "/tmp", "TCP/IP",
-        # well-known system locations and a ratio are not private paths
-        "send stderr to /dev/null", "#!/usr/bin/env python3", "read (/proc/self/status)", "~5/10 runs flaked",
-        "/usr/local/bin/python3", "/bin/sh -c", "/sys/fs/cgroup", "pipe to /dev/stdout", "2>/dev/stderr",
-        "/dev/tty", "/usr/bin/git",
+        # the allowlist (device files, one executable under a bin dir) and a ratio
+        "send stderr to /dev/null", "#!/usr/bin/env python3", "~5/10 runs flaked",
+        "/usr/local/bin/python3", "/bin/sh -c", "pipe to /dev/stdout", "2>/dev/stderr",
+        "/dev/tty", "/usr/bin/git", "run `/usr/local/bin/Rscript`", "end with /dev/null.",
     ):
         assert not fr._has_absolute_path(text), text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "file:///tmp/x.csv",
+        "see <file:///tmp/customer/cohort.csv>",
+        "file://localhost/srv/x.csv",
+        "smb://server/share/cohort.csv",
+        "/proc/self/root/tmp/x.csv",
+        "/proc/self/status",
+        "/sys/x",
+        "/sys/fs/cgroup",
+        "/tmp/x",
+        "/usr/bin/../../home/u/x",
+        "/usr/bin/x/y",
+        "path:/srv/a/b",
+        "'/opt/lab/x'",
+        "//server/share/x",
+    ],
+)
+def test_strict_allowlist_refuses_every_other_path(text: str) -> None:
+    assert fr._has_absolute_path(text), text
+
+
+@pytest.mark.parametrize("path", ["file:///tmp/customer/cohort.csv", "/proc/self/root/tmp/customer/cohort.csv"])
+def test_url_and_proc_root_paths_are_refused_and_reported(tmp_path: Path, isolated_home: Path, path: str) -> None:
+    gdir = tmp_path / "global"
+    gdir.mkdir()
+    repo = _credited_local_repo(
+        tmp_path, f"Always pass `timeout=15` to `requests.get` before writing {path} in batch workers."
+    )
+    res = fr.apply_promotions(repo, global_dir=gdir, confirm=True)
+    assert res["promoted"] == []
+    assert [r["reason"] for r in res["skipped_private"]] == ["absolute_path"]
+    assert "cohort.csv" not in "".join(p.read_text(encoding="utf-8") for p in gdir.glob("*.md"))
 
 
 def test_user_writable_and_data_locations_are_not_exempt() -> None:

@@ -70,26 +70,27 @@ _HYPHEN_LIB_RE = re.compile(r"\b[a-z][a-z0-9]*(?:-[a-z0-9]+){1,4}\b", re.IGNOREC
 _PRIVATE_USER_PATH_RE = re.compile(
     r"(?:(?:/Users/|/home/)[A-Za-z0-9._-]+/|[A-Za-z]:\\+Users\\+[A-Za-z0-9._-]+\\+)"
 )
-# Any absolute or home-relative path: `/mnt/x/y`, `~/x`, `~user/x`, `C:\x`, `C:/x`,
-# `\\host\share`. A POSIX path needs two segments (a lone `/tmp` names no private
-# data) and must not follow a word character, `.`, `:` or `/` (so `and/or`, `./x/y`,
-# `s/a/b/` and URLs do not match). `~5/10` is a ratio, not a home path.
+# Path refusal is a strict allowlist: find every absolute-path-like token, and allow
+# one only when it is exactly a path in _ALLOWED_SYSTEM_PATH_RE. Tokens are: any URL
+# that is not an http(s) web address with a host (`file:///tmp/x`, `smb://host/x`);
+# a POSIX path of two or more segments not glued to a word or a relative `.`/`~`
+# (so `and/or`, `./x/y` and `s/a/b/` are not paths); `~/x` and `~user/x` (`~5/10`
+# is a ratio); `C:\x` and `C:/x`; and `\\host\share`.
 _PATH_STOP = r"""\s`'"()<>|,;"""
+_URL_RE = re.compile(rf"(?<![\w.+-])([A-Za-z][A-Za-z0-9+.-]*)://([^{_PATH_STOP}]*)")
+_WEB_URL_HOST_RE = re.compile(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*(?::\d+)?(?:[/?#]|$)")
 _ABSOLUTE_PATH_RE = re.compile(
-    rf"(?<![\w:/.~-])(?P<posix>/[^{_PATH_STOP}/]+/[^{_PATH_STOP}]*)"
+    rf"(?<![\w.~-])(?P<posix>/[^{_PATH_STOP}/]+/[^{_PATH_STOP}]*)"
     rf"|(?<![\w/])~(?:[A-Za-z_][A-Za-z0-9._-]*)?/[^{_PATH_STOP}]"
     rf"|(?<![A-Za-z0-9])[A-Za-z]:[\\/]+[^{_PATH_STOP}]"
     rf"|(?<![\w\\])\\\\[^\s\\]+\\[^{_PATH_STOP}]"
 )
-# Exact system paths that cannot name anyone's data and recur in generic learnings
-# (`2>/dev/null`, `#!/usr/bin/env python3`, `/proc/self/status`): device and pseudo
-# files, and an executable directly under a bin directory. Locations that can hold
-# data (/tmp, /var, /etc, /dev/shm, /proc/<pid>, deeper paths under bin) are refused.
-_SYSTEM_PATH_EXEMPT_RE = re.compile(
+# The only paths that may reach the shared store: device files, and one executable
+# directly under a bin directory (`#!/usr/bin/env python3`). Nothing else, not
+# /proc/self or /sys (`/proc/self/root/...` reaches the whole filesystem).
+_ALLOWED_SYSTEM_PATH_RE = re.compile(
     r"/dev/(?:null|stdout|stderr|stdin|tty|zero|random|urandom)"
-    r"|/proc/self(?:/[\w.-]+)*"
-    r"|/sys(?:/[\w.:-]+)+"
-    r"|(?:/usr/local/bin|/usr/bin|/bin)/[\w.+-]+"
+    r"|(?:/usr/local/bin|/usr/bin|/bin)/[A-Za-z0-9._+-]+"
 )
 _GENERIC_PROJECT_ONLY_RE = re.compile(
     r"(?:\b(?:only\s+(?:for|in|applies\s+to)\s+(?:this|the\s+current|our)\s+(?:project|repo|repository|codebase)|"
@@ -274,9 +275,16 @@ def _has_absolute_path(text: str) -> bool:
         return False
     if _PRIVATE_USER_PATH_RE.search(text):
         return True
-    for m in _ABSOLUTE_PATH_RE.finditer(text):
+    # URLs first: an http(s) address with a host is a web link; any other URL
+    # (file://, smb://, an empty host) names a location and is refused. Web links
+    # are then blanked so their paths are not read as filesystem paths.
+    for m in _URL_RE.finditer(text):
+        if m.group(1).lower() not in {"http", "https"} or not _WEB_URL_HOST_RE.match(m.group(2)):
+            return True
+    rest = _URL_RE.sub(lambda m: " " * len(m.group(0)), text)
+    for m in _ABSOLUTE_PATH_RE.finditer(rest):
         posix = m.group("posix")
-        if posix and _SYSTEM_PATH_EXEMPT_RE.fullmatch(posix.rstrip(".:!?")):
+        if posix and _ALLOWED_SYSTEM_PATH_RE.fullmatch(posix.rstrip(".:!?")):
             continue
         return True
     return False
