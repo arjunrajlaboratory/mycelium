@@ -3060,15 +3060,62 @@ def install_hooks(repo_root: Path, hooks_dir: Path | None = None) -> dict[str, A
     repo_root = repo_root.resolve()
     settings_path = _check_claude_settings_safety(repo_root)
     choice_path = repo_root / ACTIVE_RECALL_SETTINGS_REL
+    # Installing on purpose opts a repository back in after `uninstall-hooks`.
+    opt_back_in = False
     if choice_path.exists() or choice_path.is_symlink():
-        _preflight_choice_target(repo_root)  # before the first write, so nothing is half done
-    settings_path.parent.mkdir(parents=True, exist_ok=True)
+        _preflight_choice_target(repo_root)
+        opt_back_in = repo_opted_out(repo_root)
     if settings_path.parent.is_symlink() or settings_path.is_symlink():
         raise LockError(f"Refusing symlinked Claude hook settings path: {settings_path}")
 
     resolved_hooks_dir = (hooks_dir or (_SCRIPT_DIR.parent / "hooks")).resolve()
     hook_cmd = str(resolved_hooks_dir / ACTIVE_RECALL_HOOK_BASENAME)
+    registered: list[str] = []
 
+    def apply_settings() -> None:
+        settings_path.parent.mkdir(parents=True, exist_ok=True)
+        if settings_path.parent.is_symlink() or settings_path.is_symlink():
+            raise LockError(f"Refusing symlinked Claude hook settings path: {settings_path}")
+        _register_in_settings(repo_root, settings_path, hook_cmd, registered)
+
+    if opt_back_in:
+        _with_choice_first(repo_root, enabled=True, apply=apply_settings)
+    else:
+        apply_settings()
+    return {
+        "settings_path": str(settings_path),
+        "hook_command": hook_cmd,
+        "registered": registered,
+        "recorded_choice": str(choice_path) if opt_back_in else "",
+    }
+
+
+def _with_choice_first(repo_root: Path, *, enabled: bool, apply: Any) -> None:
+    """Record the choice, then run ``apply`` (the settings change); undo the choice if it fails.
+
+    The choice file is the durable record, so it is written first: a `.living/` that
+    cannot take it stops the command before the settings change, and a settings write
+    that fails afterwards puts the previous choice (or its absence) back.
+    """
+    path = repo_root / ACTIVE_RECALL_SETTINGS_REL
+    previous = path.read_bytes() if (path.is_file() and not path.is_symlink()) else None
+    record_repo_choice(repo_root, enabled=enabled)
+    try:
+        apply()
+    except BaseException:
+        try:
+            if previous is None:
+                path.unlink()
+            else:
+                atomic_write_text(path, previous.decode("utf-8", errors="replace"), root=repo_root)
+        except OSError:
+            pass
+        raise
+
+
+def _register_in_settings(
+    repo_root: Path, settings_path: Path, hook_cmd: str, registered: list[str]
+) -> None:
     with durable_path_lock(settings_path, root=repo_root):
         if settings_path.exists():
             data = json.loads(settings_path.read_text(encoding="utf-8"))
@@ -3081,7 +3128,6 @@ def install_hooks(repo_root: Path, hooks_dir: Path | None = None) -> dict[str, A
         if not isinstance(hooks, dict):
             raise ValueError(f"Unexpected hooks type in {settings_path}")
 
-        registered: list[str] = []
         for event_name, matcher in CLAUDE_ACTIVE_RECALL_SPECS:
             entries = hooks.setdefault(event_name, [])
             if not isinstance(entries, list):
@@ -3120,32 +3166,14 @@ def install_hooks(repo_root: Path, hooks_dir: Path | None = None) -> dict[str, A
             root=repo_root,
         )
 
-    # Installing on purpose opts a repository back in after `uninstall-hooks`.
-    choice = ""
-    settings_file = repo_root / ACTIVE_RECALL_SETTINGS_REL
-    if (settings_file.exists() or settings_file.is_symlink()) and repo_opted_out(repo_root):
-        choice = str(record_repo_choice(repo_root, enabled=True))
-    return {
-        "settings_path": str(settings_path),
-        "hook_command": hook_cmd,
-        "registered": registered,
-        "recorded_choice": choice,
-    }
 
-
-def _record_opt_out(repo_root: Path) -> str:
-    """Record the opt-out and drop the recovery sentinel; '' when there is no `.living/`."""
-    living = repo_root / ".living"
-    if living.is_symlink() or not living.is_dir():
-        return ""
-    path = record_repo_choice(repo_root, enabled=False)
+def _drop_recovery_sentinel(repo_root: Path) -> None:
     sentinel = repo_root / PENDING_SENTINEL_REL
     try:
         if sentinel.is_file() and not sentinel.is_symlink() and not (repo_root / ".mycelium").is_symlink():
             sentinel.unlink()
     except OSError:
         pass
-    return str(path)
 
 
 def uninstall_hooks(repo_root: Path) -> dict[str, Any]:
@@ -3158,12 +3186,25 @@ def uninstall_hooks(repo_root: Path) -> dict[str, Any]:
     """
     repo_root = repo_root.resolve()
     settings_path = _check_claude_settings_safety(repo_root)
-    # Check where the choice goes before the first write, so a bad target leaves
-    # the settings untouched instead of a half-done uninstall.
-    _preflight_choice_target(repo_root)
-    if not settings_path.exists():
-        return {"settings_path": str(settings_path), "removed": 0, "recorded_choice": _record_opt_out(repo_root)}
+    # The opt-out is written first (see `_with_choice_first`): a target that cannot
+    # take it stops the command with the settings untouched, never half uninstalled.
+    has_living = _preflight_choice_target(repo_root)
+    result = {"settings_path": str(settings_path), "removed": 0, "recorded_choice": ""}
 
+    def apply_settings() -> None:
+        if settings_path.exists():
+            result["removed"] = _unregister_in_settings(repo_root, settings_path)
+
+    if has_living:
+        _with_choice_first(repo_root, enabled=False, apply=apply_settings)
+        result["recorded_choice"] = str(repo_root / ACTIVE_RECALL_SETTINGS_REL)
+        _drop_recovery_sentinel(repo_root)
+    else:
+        apply_settings()
+    return result
+
+
+def _unregister_in_settings(repo_root: Path, settings_path: Path) -> int:
     removed = 0
     with durable_path_lock(settings_path, root=repo_root):
         data = json.loads(settings_path.read_text(encoding="utf-8"))
@@ -3201,8 +3242,7 @@ def uninstall_hooks(repo_root: Path) -> dict[str, Any]:
             json.dumps(data, indent=2) + "\n",
             root=repo_root,
         )
-
-    return {"settings_path": str(settings_path), "removed": removed, "recorded_choice": _record_opt_out(repo_root)}
+    return removed
 
 
 def reset_session_for_compaction(

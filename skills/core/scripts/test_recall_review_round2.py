@@ -179,6 +179,50 @@ def test_bad_choice_file_refuses_before_any_write(repo: Path, tmp_path: Path, ki
         assert (tmp_path / "outside.json").read_text(encoding="utf-8") == '{"active_recall": false}\n'
 
 
+@pytest.mark.parametrize("command", ["install", "uninstall"])
+def test_unwritable_living_leaves_settings_untouched(repo: Path, command: str) -> None:
+    """`.claude` writable, `.living` read-only: the choice write fails, so the
+    settings must not change (no half-done install or uninstall)."""
+    import os
+
+    ar.install_hooks(repo)
+    settings = repo / ".claude" / "settings.local.json"
+    if command == "install":
+        _choice(repo).write_text('{"active_recall": false}\n', encoding="utf-8")  # install must clear it
+        settings.write_text('{"hooks": {}}\n', encoding="utf-8")
+    before = settings.read_bytes()
+    choice_before = _choice(repo).read_bytes() if _choice(repo).exists() else None
+    living = repo / ".living"
+    os.chmod(living, 0o555)
+    try:
+        if os.access(living, os.W_OK):
+            pytest.skip("running with privileges that ignore directory modes")
+        with pytest.raises((OSError, LockError)):
+            (ar.install_hooks if command == "install" else ar.uninstall_hooks)(repo)
+    finally:
+        os.chmod(living, 0o755)
+    assert settings.read_bytes() == before
+    assert (_choice(repo).read_bytes() if _choice(repo).exists() else None) == choice_before
+
+
+def test_choice_is_rolled_back_when_the_settings_write_fails(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ar.install_hooks(repo)
+    settings = repo / ".claude" / "settings.local.json"
+    before = settings.read_bytes()
+    real_write = ar.atomic_write_text
+
+    def failing_write(path, *args, **kwargs):
+        if Path(path).name == "settings.local.json":
+            raise OSError("disk full")
+        return real_write(path, *args, **kwargs)
+
+    monkeypatch.setattr(ar, "atomic_write_text", failing_write)
+    with pytest.raises(OSError):
+        ar.uninstall_hooks(repo)
+    assert not _choice(repo).exists()  # no opt-out recorded for an uninstall that did not happen
+    assert settings.read_bytes() == before
+
+
 # --- the choice file is read at most 4 KB ----------------------------------------------
 
 
