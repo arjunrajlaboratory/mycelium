@@ -216,3 +216,73 @@ def test_observation_hooks_start_the_pinned_number_of_interpreters(tmp_path):
         assert result.returncode == 0, (label, result.stderr)
         observed[label] = counts
     assert observed == EXPECTED_OBSERVED, observed
+
+
+# Auto-lint runs in every repository a Codex or Antigravity user opens. A
+# repository that has not opted in through `.living/linters.json` must not pay
+# for a Python start on each .py or .R edit; when in doubt the shell defers to
+# Python, which makes the final decision.
+AUTO_LINT_CASES: list[tuple[str, str | None, str, int]] = [
+    # label, linters.json text (None: absent), edited file, expected launches
+    ("no linters.json", None, "a.py", 0),
+    ("linters disabled", '{"linters": {"scilintr": false, "scilintr-r": false}}', "a.py", 0),
+    ("undecided top-level", "{}", "b.R", 0),
+    ("opted in (py)", '{"linters": {"scilintr": true}}', "a.py", 1),
+    ("opted in (R, top-level)", '{"scilintr-r" :\n true}', "b.R", 1),
+    # An escape the shell does not decode: Python decides.
+    ("escaped key", '{"scil\\u0069ntr": true}', "a.py", 1),
+]
+
+
+@pytest.mark.parametrize("label,linters,edited,expected", AUTO_LINT_CASES,
+                         ids=[c[0] for c in AUTO_LINT_CASES])
+def test_auto_lint_starts_no_python_unless_the_repository_opted_in(
+    tmp_path, label, linters, edited, expected
+):
+    repo = tmp_path / "repo"
+    (repo / "analysis").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / ".living").mkdir()
+    if linters is not None:
+        (repo / ".living" / "linters.json").write_text(linters)
+    target = repo / "analysis" / edited
+    target.write_text("x = 1\n")
+    env, log = _shim(tmp_path)
+    env["MYCELIUM_AUTO_LINT"] = "1"
+    env["MYCELIUM_SCILINTR_BIN"] = ""  # never run a real linter here
+    env["MYCELIUM_RSCRIPT_BIN"] = ""
+    payload = {"session_id": "s1", "cwd": str(repo / "analysis"),
+               "hook_event_name": "PostToolUse", "tool_name": "Edit",
+               "tool_input": {"file_path": str(target)},
+               "tool_response": {"success": True}}
+    result, (launches, _) = _run("mycelium-auto-lint.sh", payload, env, repo, log)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
+    assert launches == expected, label
+
+
+def test_auto_lint_reads_the_opt_in_of_the_payload_cwd(tmp_path):
+    """The process directory is another, opted-in repository; the payload's is not."""
+    other = tmp_path / "other"
+    (other / ".living").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(other)], check=True)
+    (other / ".living" / "linters.json").write_text('{"scilintr": true}')
+    repo = tmp_path / "repo"
+    (repo / ".living").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / "a.py").write_text("x = 1\n")
+    env, log = _shim(tmp_path)
+    env["MYCELIUM_AUTO_LINT"] = "1"
+    env["MYCELIUM_SCILINTR_BIN"] = ""
+    payload = {"session_id": "s1", "cwd": str(repo), "hook_event_name": "PostToolUse",
+               "tool_name": "Edit", "tool_input": {"file_path": str(repo / "a.py")},
+               "tool_response": {"success": True}}
+    result, (launches, _) = _run("mycelium-auto-lint.sh", payload, env, other, log)
+    assert result.returncode == 0, result.stderr
+    assert launches == 0
+    # And the reverse: payload in the opted-in repository, process elsewhere.
+    (other / "a.py").write_text("x = 1\n")
+    payload = dict(payload, cwd=str(other), tool_input={"file_path": str(other / "a.py")})
+    result, (launches, _) = _run("mycelium-auto-lint.sh", payload, env, repo, log)
+    assert result.returncode == 0, result.stderr
+    assert launches == 1

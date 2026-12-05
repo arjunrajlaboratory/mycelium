@@ -29,6 +29,8 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
 from typing import Any
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
@@ -51,6 +53,9 @@ MAX_CONTEXT_CHARS = 1200
 MAX_UNTRACKED_FINDINGS = 5
 SCILINTR_TIMEOUT_SECONDS = 3.0
 GIT_TIMEOUT_SECONDS = 2.0
+# Overall budget for one hook call: files not reached in time are recorded as
+# `lint_unmeasured` with reason `timeout` instead of linted one after another.
+LINT_BUDGET_SECONDS = 10.0
 
 _PATCH_FILE_RE = re.compile(
     r"^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+?)\s*$", re.MULTILINE
@@ -149,6 +154,17 @@ def _is_linter_enabled_for_ext(ext: str, policy: dict[str, bool]) -> bool:
     return False
 
 
+def linter_opted_in(repo_root: Path, ext: str | None = None) -> bool:
+    """Whether `repo_root` opted in to auto-lint for `ext`, or for any file type when None.
+
+    A cheap gate for callers (the Antigravity adapter) that would otherwise do
+    expensive work before `run_auto_lint` reaches the same policy check.
+    """
+    policy = _read_linters_policy(Path(repo_root))
+    exts = (ext,) if ext is not None else (".py", ".R")
+    return any(_is_linter_enabled_for_ext(e, policy) for e in exts)
+
+
 def _resolve_linter_cmd(ext: str) -> list[str] | None:
     """Return command prefix for linting `ext`, or None if linter is unavailable."""
     if ext == ".py":
@@ -166,7 +182,9 @@ def _resolve_linter_cmd(ext: str) -> list[str] | None:
             return [which]
         try:
             if importlib.util.find_spec("scilintr") is not None:
-                return [sys.executable, "-m", "scilintr"]
+                # Isolated (-I): never import a `scilintr/` from the working
+                # directory or PYTHONPATH in place of the installed package.
+                return [sys.executable, "-I", "-m", "scilintr"]
         except (ImportError, ValueError, OSError):
             pass
         return None
@@ -185,7 +203,9 @@ def _resolve_linter_cmd(ext: str) -> list[str] | None:
             rscript = shutil.which("Rscript")
         if not rscript:
             return None
-        return [rscript, "-e", _R_SCILINTR_EXPR]
+        # --vanilla: never source the edited repository's .Rprofile or .Renviron
+        # (or restore its .RData); the linter also runs from a neutral directory.
+        return [rscript, "--vanilla", "-e", _R_SCILINTR_EXPR]
 
     return None
 
@@ -469,8 +489,19 @@ def _run_scilintr(
     return _lint_file(cmd_prefix, abs_path, lines)[0]
 
 
+def _timeout_until(deadline: float | None) -> float:
+    """One linter call's timeout: the per-call limit, cut short by the hook's overall deadline."""
+    if deadline is None:
+        return SCILINTR_TIMEOUT_SECONDS
+    return min(SCILINTR_TIMEOUT_SECONDS, deadline - time.monotonic())
+
+
 def _lint_file(
-    cmd_prefix: list[str], abs_path: Path, lines: list[str]
+    cmd_prefix: list[str],
+    abs_path: Path,
+    lines: list[str],
+    *,
+    deadline: float | None = None,
 ) -> tuple[list[dict[str, Any]] | None, str]:
     """Return `(findings, "")`, or `(None, reason)` when the linter could not measure the file.
 
@@ -480,15 +511,25 @@ def _lint_file(
     and close every earlier finding as fixed. Exit 1 means "findings reported";
     exit 1 with nothing parseable is a crash (an R error exits 1) or an output
     format this parser does not understand.
+
+    The linter runs from an empty temporary directory, never the edited
+    repository: R reads `.Rprofile`, `.Renviron` and `.RData` from its working
+    directory, and Python puts it on `sys.path`. `abs_path` is absolute, so the
+    working directory does not change what is linted.
     """
+    timeout = _timeout_until(deadline)
+    if timeout <= 0:
+        return None, "timeout"
     try:
-        proc = subprocess.run(
-            [*cmd_prefix, str(abs_path)],
-            capture_output=True,
-            text=True,
-            timeout=SCILINTR_TIMEOUT_SECONDS,
-            check=False,
-        )
+        with tempfile.TemporaryDirectory(prefix="mycelium-lint-") as neutral_cwd:
+            proc = subprocess.run(
+                [*cmd_prefix, str(abs_path)],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+                cwd=neutral_cwd,
+            )
     except subprocess.TimeoutExpired:
         return None, "timeout"
     except (OSError, subprocess.SubprocessError):
@@ -516,7 +557,7 @@ def _lint_file(
     if proc.returncode == 1 and not findings:
         return None, "linter_error"
     if not findings and abs_path.suffix == ".py":
-        reason = _python_parse_status(cmd_prefix, abs_path)
+        reason = _python_parse_status(cmd_prefix, abs_path, deadline=deadline)
         if reason:
             return None, reason
     return findings, ""
@@ -542,10 +583,14 @@ _PARSE_CHECK_SRC = (
 def _linter_python(cmd_prefix: list[str]) -> list[str] | None:
     """The Python interpreter scilintr runs under, or None when it cannot be told.
 
-    Read from `python -m scilintr`, or from the `#!` line of the `scilintr` script
-    (also `#!/usr/bin/env python3`). Any other launcher returns None.
+    Read from `python [-I] -m scilintr`, or from the `#!` line of the `scilintr`
+    script (also `#!/usr/bin/env python3`). Any other launcher returns None.
     """
-    if len(cmd_prefix) >= 3 and cmd_prefix[1:3] == ["-m", "scilintr"]:
+    if (
+        len(cmd_prefix) >= 3
+        and cmd_prefix[-2:] == ["-m", "scilintr"]
+        and all(opt.startswith("-") and opt != "-m" for opt in cmd_prefix[1:-2])
+    ):
         return [cmd_prefix[0]]
     if not cmd_prefix:
         return None
@@ -565,7 +610,9 @@ def _linter_python(cmd_prefix: list[str]) -> list[str] | None:
     return [parts[0]]
 
 
-def _python_parse_status(cmd_prefix: list[str], abs_path: Path) -> str:
+def _python_parse_status(
+    cmd_prefix: list[str], abs_path: Path, *, deadline: float | None = None
+) -> str:
     """"" when scilintr could have read and parsed `abs_path`; otherwise the reason it could not.
 
     scilintr exits 0 with no output on a file it cannot decode or parse, so an
@@ -575,14 +622,19 @@ def _python_parse_status(cmd_prefix: list[str], abs_path: Path) -> str:
     """
     interp = _linter_python(cmd_prefix)
     if interp:
+        timeout = _timeout_until(deadline)
+        if timeout <= 0:
+            return "timeout"
         try:
-            res = subprocess.run(
-                [*interp, "-I", "-c", _PARSE_CHECK_SRC, str(abs_path)],
-                capture_output=True,
-                text=True,
-                timeout=SCILINTR_TIMEOUT_SECONDS,
-                check=False,
-            )
+            with tempfile.TemporaryDirectory(prefix="mycelium-lint-") as neutral_cwd:
+                res = subprocess.run(
+                    [*interp, "-I", "-c", _PARSE_CHECK_SRC, str(abs_path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    check=False,
+                    cwd=neutral_cwd,
+                )
         except subprocess.TimeoutExpired:
             return "timeout"
         except (OSError, subprocess.SubprocessError):
@@ -727,6 +779,7 @@ def run_auto_lint(
     cwd_fallback: Path | None = None,
 ) -> dict[str, Any]:
     """Run diff-scoped auto-scilintr for one PostToolUse payload."""
+    deadline = time.monotonic() + LINT_BUDGET_SECONDS
     if os.environ.get("MYCELIUM_AUTO_LINT", "1").strip() != "1":
         return {"status": "disabled", "hook_output": None}
     if not isinstance(payload, dict):
@@ -833,6 +886,15 @@ def run_auto_lint(
 
     analyzed: list[dict[str, Any]] = []
     for cand, relpath, cmd_prefix in candidates:
+        if time.monotonic() >= deadline:
+            # Over the hook's overall budget: record the rest instead of linting
+            # files one after another (a multi-file apply_patch).
+            unmeasured.append(
+                _unmeasured_event(
+                    unmeasured_ts, session_id, relpath, "edit", "timeout", _pending(relpath)
+                )
+            )
+            continue
         tracked, intervals = _get_diff_intervals(repo_root, relpath)
         prev_rec = existing_state["files"].get(relpath) or {}
         prev_active = prev_rec.get("active_findings") or []
@@ -851,7 +913,9 @@ def run_auto_lint(
             )
             continue
 
-        all_findings, unmeasured_reason = _lint_file(cmd_prefix, cand, lines)
+        all_findings, unmeasured_reason = _lint_file(
+            cmd_prefix, cand, lines, deadline=deadline
+        )
         if all_findings is None:
             # Not measured: keep earlier findings active instead of closing them as fixed.
             unmeasured.append(
