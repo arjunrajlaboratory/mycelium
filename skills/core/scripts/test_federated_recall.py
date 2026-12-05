@@ -1,0 +1,351 @@
+"""Unit and adversarial contract tests for grounded-automation federated recall."""
+
+from __future__ import annotations
+
+import json
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+import federated_recall as fr  # noqa: E402
+import memory_index as mi  # noqa: E402
+import record_living_entry as rle  # noqa: E402
+
+
+def _setup_hierarchy(tmp_path: Path) -> tuple[Path, Path, Path]:
+    parent = tmp_path / "workspace"
+    (parent / ".living").mkdir(parents=True)
+    (parent / ".living" / "decisions.md").write_text("# Decisions\n", encoding="utf-8")
+    (parent / ".living" / "learnings.md").write_text(
+        "# Learnings\n\n"
+        "### [2026-11-01] Parent tarfile AppleDouble filter\n"
+        "- **Rule:** Always pass `filter='data'` or skip `._` members in `tarfile` extraction.\n"
+        "- **Tags:** tarfile, parent\n",
+        encoding="utf-8",
+    )
+
+    child = parent / "sub_repo"
+    (child / ".living").mkdir(parents=True)
+    (child / ".living" / "decisions.md").write_text("# Decisions\n", encoding="utf-8")
+    (child / ".living" / "learnings.md").write_text(
+        "# Learnings\n\n"
+        "### [2026-11-02] Local pandas float64 merge rule\n"
+        "- **Rule:** Cast merge keys to `float64` in `pandas` joins.\n"
+        "- **Tags:** pandas, merge\n",
+        encoding="utf-8",
+    )
+
+    gdir = tmp_path / "global_knowledge"
+    gdir.mkdir(parents=True)
+    (gdir / "python-patterns.md").write_text(
+        "# Python Patterns\n\n"
+        "### [2026-11-03] Unreviewed pandas gotcha should never push proactively\n"
+        "**What:** Never mutate DataFrame slices during `pandas` groupby.\n"
+        "**Scope:** ProjectA only\n"
+        "**Status:** unreviewed\n"
+        "**Tags:** pandas\n\n"
+        "### [2026-11-04] Active project-restricted ProjectA rule\n"
+        "**What:** Always pass `verify_project_a=True` to `pandas` loader.\n"
+        "**Scope:** ProjectA only\n"
+        "**Status:** active\n"
+        "**Tags:** pandas\n\n"
+        "### [2026-11-05] Owner-confirmed portable pydantic extra=ignore rule\n"
+        "**What:** Set `extra=\"ignore\"` in `pydantic-settings` `SettingsConfigDict`.\n"
+        "**Scope:** transferable\n"
+        "**Status:** owner-confirmed\n"
+        "**Tags:** pydantic-settings\n\n"
+        "### [2026-11-06] Unreviewed concrete crash hint for StreamableHTTPSessionError\n"
+        "**What:** Reuse mount namespace cleanly when `StreamableHTTPSessionError: duplicate mount` occurs.\n"
+        "**Scope:** transferable\n"
+        "**Status:** unreviewed\n"
+        "**Tags:** fastmcp\n",
+        encoding="utf-8",
+    )
+    return parent, child, gdir
+
+
+def test_unreviewed_and_project_restricted_global_blocked_proactively(tmp_path: Path) -> None:
+    _, child, gdir = _setup_hierarchy(tmp_path)
+
+    # Proactive turn query on pandas: BOTH unreviewed and `ProjectA only` active entries MUST be blocked!
+    res = fr.query_federated(
+        child / ".living",
+        mode="turn",
+        prompt="Use pandas groupby and merge in sub_repo",
+        include_parent=True,
+        include_global=True,
+        global_dir=gdir,
+        is_error_event=False,
+    )
+    global_hits = [m for m in res["matches"] if m["tier"] == "global"]
+    assert global_hits == [], f"Unexpected unvetted/out-of-scope global hits: {global_hits}"
+
+    # Proactive turn query on pydantic-settings hits ONLY the owner-confirmed transferable entry
+    res2 = fr.query_federated(
+        child / ".living",
+        mode="turn",
+        prompt="Configure pydantic-settings SettingsConfigDict for env_file",
+        include_parent=True,
+        include_global=True,
+        global_dir=gdir,
+        is_error_event=False,
+    )
+    g2 = [m for m in res2["matches"] if m["tier"] == "global"]
+    assert len(g2) == 1
+    assert g2[0]["entry_id"] == "G-python-patterns-3"
+    assert g2[0]["status"] == "owner-confirmed"
+
+    # Reactive error lane CAN surface an unreviewed entry ONLY on a confirmed failure
+    # whose message matches a concrete error anchor.
+    def _err_query(confirmed: bool) -> list[dict]:
+        r = fr.query_federated(
+            child / ".living",
+            mode="anchor",
+            error="StreamableHTTPSessionError: duplicate mount",
+            include_parent=True,
+            include_global=True,
+            global_dir=gdir,
+            is_error_event=True,
+            confirmed_failure=confirmed,
+        )
+        return [m for m in r["matches"] if m["tier"] == "global"]
+
+    assert _err_query(False) == []
+    g_err = _err_query(True)
+    assert len(g_err) == 1
+    assert g_err[0]["entry_id"] == "G-python-patterns-4"
+    assert "unreviewed: not verified, check before applying" in g_err[0]["tier_label"]
+
+
+def test_opt_in_defaults_keep_parent_and_global_off_unless_enabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, child, gdir = _setup_hierarchy(tmp_path)
+    monkeypatch.delenv("MYCELIUM_FEDERATED_RECALL", raising=False)
+    monkeypatch.delenv("MYCELIUM_GLOBAL_RECALL", raising=False)
+
+    res = fr.query_federated(
+        child / ".living",
+        mode="turn",
+        prompt="tarfile filter data and pydantic-settings SettingsConfigDict",
+        global_dir=gdir,
+    )
+    assert res["tier_counts"]["parent"] == 0
+    assert res["tier_counts"]["global"] == 0
+
+
+def test_cross_tier_canonical_key_isolation_prevents_l1_collision(tmp_path: Path) -> None:
+    _, child, gdir = _setup_hierarchy(tmp_path)
+
+    # Excluding local L-1 (either by bare L-1 or by local canonical key) MUST NOT suppress parent L-1!
+    res_bare = fr.query_federated(
+        child / ".living",
+        mode="turn",
+        prompt="Extract tarfile bundle and skip AppleDouble members",
+        exclude_ids=["L-1"],
+        include_parent=True,
+        include_global=False,
+        global_dir=gdir,
+    )
+    parent_hits = [m for m in res_bare["matches"] if m["tier"] == "parent"]
+    assert len(parent_hits) == 1
+    assert parent_hits[0]["entry_id"] == "L-1"
+    assert parent_hits[0]["canonical_key"].startswith("parent:workspace:")
+
+    local_entries = mi.parse_living_entries(child / ".living")
+    local_ckey = local_entries[0]["canonical_key"]
+    assert local_ckey.startswith("local:sub_repo:")
+    res_ckey = fr.query_federated(
+        child / ".living",
+        mode="turn",
+        prompt="Extract tarfile bundle and skip AppleDouble members",
+        exclude_ids=[local_ckey],
+        include_parent=True,
+        include_global=False,
+        global_dir=gdir,
+    )
+    assert any(m["tier"] == "parent" and m["entry_id"] == "L-1" for m in res_ckey["matches"])
+
+
+def test_promotion_writes_unreviewed_behind_guard_and_triage_needs_two_projects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    parent, child, gdir = _setup_hierarchy(tmp_path)
+    monkeypatch.setenv("MYCELIUM_GLOBAL_KNOWLEDGE_DIR", str(gdir))
+
+    # Add a local entry with verified_crash_resolved == 2 in ledger -> eligible for promotion
+    rle.record_learning(
+        child / ".living",
+        title="Pass timeout=15 in requests.get helpers",
+        category="gotcha",
+        rule="Always pass `timeout=15` to `requests.get` to prevent infinite hangs.",
+        what_happened="Unbounded requests.get hung workers.",
+        why_it_matters="Stalls batch jobs.",
+        tags=["requests", "timeout"],
+        date="2026-11-18",
+    )
+    entries = mi.parse_living_entries(child / ".living")
+    target = next(e for e in entries if "requests.get" in e["title"])
+    (child / ".mycelium").mkdir(parents=True, exist_ok=True)
+    (child / ".mycelium" / "recall-ledger.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "3",
+                "entries": {
+                    target["canonical_key"]: {
+                        "canonical_key": target["canonical_key"],
+                        "tier": "local",
+                        "entry_id": target["entry_id"],
+                        "title": target["title"],
+                        "verified_crash_resolved": 2,
+                        "post_injection_error": 0,
+                        "quarantined": False,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Without the global opt-in or an explicit confirm, nothing is written.
+    monkeypatch.delenv("MYCELIUM_GLOBAL_RECALL", raising=False)
+    before = {p.name: p.read_text(encoding="utf-8") for p in gdir.glob("*.md")}
+    refused = fr.apply_promotions(child, global_dir=gdir)
+    assert refused["ok"] is False and refused["reason"] == "global_writes_disabled"
+    assert {p.name: p.read_text(encoding="utf-8") for p in gdir.glob("*.md")} == before
+    assert fr.triage_global_knowledge(gdir, apply=True)["reason"] == "global_writes_disabled"
+
+    promo = fr.apply_promotions(child, global_dir=gdir, confirm=True)
+    assert promo["ok"] is True
+    assert len(promo["promoted"]) == 1
+
+    # One project's credits are not enough: the copy is unreviewed. Its heading keeps the
+    # source date (identity); Last validated is the promotion date, so it is not stale.
+    parsed_g = {e["title"]: e for e in fr.parse_global_knowledge(gdir)}
+    promoted_entry = parsed_g["Pass timeout=15 in requests.get helpers"]
+    assert promoted_entry["status"] == "unreviewed"
+    gtext = Path(promoted_entry["path"]).read_text(encoding="utf-8")
+    assert "### [2026-11-18] Pass timeout=15 in requests.get helpers" in gtext
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    assert f"**Last validated:** {today}" in gtext
+
+    # Dry-run triage: well-formed entries without two-project credits stay blocked.
+    triage_dry = fr.triage_global_knowledge(gdir, apply=False)
+    assert triage_dry["ok"] is True
+    assert triage_dry["applied"] is False
+    assert triage_dry["counts"]["owner_confirmed"] == 1
+    assert triage_dry["counts"]["auto_verified"] == 0
+    assert triage_dry["counts"]["unreviewed_eligible"] == 0
+    assert triage_dry["block_reasons"].get("needs_exact_rerun_credits_in_2_projects", 0) >= 1
+
+    # Credits from two distinct projects (and no repeat failures) make it eligible.
+    fr.global_ledger_path(gdir).write_text(
+        json.dumps(
+            {
+                "schema_version": "3",
+                "entries": {
+                    promoted_entry["canonical_key"]: {
+                        "verified_crash_resolved": 2,
+                        "post_injection_error": 0,
+                        "projects_helped": ["proj:aaaa", "proj:bbbb"],
+                        "quarantined": False,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert fr.triage_global_knowledge(gdir, apply=False)["counts"]["unreviewed_eligible"] == 1
+    applied = fr.triage_global_knowledge(gdir, apply=True, confirm=True)
+    assert applied["upgraded_to_auto_verified"] == 1
+    gtext = Path(promoted_entry["path"]).read_text(encoding="utf-8")
+    assert gtext.count("**Status:**") == gtext.count("### [")
+    parsed_g = {e["title"]: e for e in fr.parse_global_knowledge(gdir)}
+    assert parsed_g["Pass timeout=15 in requests.get helpers"]["status"] == "auto-verified"
+    assert fr.triage_global_knowledge(gdir, apply=True, confirm=True)["upgraded_to_auto_verified"] == 0
+    healthy = fr.audit_global_knowledge(gdir)["verified_healthy"]
+    assert [r["title"] for r in healthy] == ["Pass timeout=15 in requests.get helpers"]
+
+
+def test_mycelium_knowledge_dir_env_fallback_surfaces_unreviewed_crash_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, repo, gdir = _setup_hierarchy(tmp_path)
+    (gdir / "data-pipelines.md").write_text(
+        "# Data Pipelines\n\n"
+        "### [2026-10-12] StreamableHTTPSessionError duplicate mount fix\n"
+        "- **What:** Reuse existing session manager on `StreamableHTTPSessionError`.\n"
+        "- **When useful:** `StreamableHTTPSessionError: duplicate mount namespace`\n"
+        "- **Scope:** general\n"
+        "- **Tags:** StreamableHTTPSessionError\n"
+        "- **Status:** unreviewed\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("MYCELIUM_GLOBAL_KNOWLEDGE_DIR", raising=False)
+    monkeypatch.setenv("MYCELIUM_KNOWLEDGE_DIR", str(gdir))
+    monkeypatch.setenv("MYCELIUM_FEDERATED_RECALL", "1")
+    monkeypatch.setenv("MYCELIUM_GLOBAL_RECALL", "1")
+
+    resolved = fr.resolve_global_knowledge_dir()
+    assert resolved == gdir.resolve()
+
+    fed = fr.query_federated(
+        repo / ".living",
+        mode="anchor",
+        error="StreamableHTTPSessionError: duplicate mount namespace",
+        is_error_event=True,
+        confirmed_failure=True,
+    )
+    assert any(m["entry_id"] == "G-data-pipelines-1" for m in fed["matches"])
+
+
+def test_portability_generic_project_scope_windows_path_and_hash_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert fr._classify_scope("Only for this project")[0] == "project_restricted"
+    assert fr._classify_scope("Specific to this repo")[0] == "project_restricted"
+    assert fr._has_private_user_path(r"C:\Users\alice\data\input.csv") is True
+    ok, reasons = fr.assess_global_portability(
+        {
+            "status": "active",
+            "scope_kind": "domain_scoped",
+            "rule_summary": r"Read C:\Users\alice\data.csv via pandas.read_csv",
+            "anchors": [("symbol", "pandas.read_csv", "pandas.read_csv")],
+            "title": "Windows path rule",
+        }
+    )
+    assert ok is False
+    assert "private_path" in reasons
+
+    # `#` in parent repo path must open RO SQLite cleanly
+    parent = tmp_path / "Parent#Dir"
+    p_living = parent / ".living"
+    p_living.mkdir(parents=True)
+    (p_living / "learnings.md").write_text(
+        "# Learnings\n\n### [2026-11-20] Parent SQLite hash path check\n"
+        "- **Rule:** Always pass `encoding='utf-8'` with `pandas.read_csv`.\n",
+        encoding="utf-8",
+    )
+    (p_living / "decisions.md").write_text("# Decisions\n", encoding="utf-8")
+    mi.build_index(p_living)
+    assert mi._is_index_fresh(p_living, mi.default_db_path(p_living)) is True
+
+    child = parent / "ChildRepo"
+    (child / ".living").mkdir(parents=True)
+    (child / ".living" / "learnings.md").write_text("# Learnings\n", encoding="utf-8")
+    (child / ".living" / "decisions.md").write_text("# Decisions\n", encoding="utf-8")
+    monkeypatch.setenv("MYCELIUM_FEDERATED_RECALL", "1")
+    fed = fr.query_federated(
+        child / ".living",
+        mode="turn",
+        prompt="How should pandas.read_csv set encoding?",
+        include_parent=True,
+        include_global=False,
+    )
+    assert any(m.get("tier") == "parent" for m in fed["matches"])

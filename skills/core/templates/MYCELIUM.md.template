@@ -106,7 +106,7 @@ When the post-action hook asks for a session log entry, add it to the named `.li
 ### Automated Enforcement
 
 During `init`, Mycelium registers seven of its bundled hook scripts for Claude
-Code in repository-local settings. Codex uses eight plugin-bundled Codex command hooks, so initialization
+Code in repository-local settings. Codex uses twelve plugin-bundled Codex command hooks, so initialization
 does not create or depend on a project-local `.codex/hooks.json`:
 
 | Hook | Event | What it does |
@@ -123,7 +123,7 @@ The PostToolUse hook ensures the protocol runs automatically after analysis/data
 
 Codex requires approval for each plugin command hook, and it binds that
 approval to the installed plugin's contents. After every Mycelium install,
-upgrade, or reinstall, review and trust all eight Mycelium hooks in this order:
+upgrade, or reinstall, review and trust all twelve Mycelium hooks in this order:
 fully quit the Codex desktop app if it is running and open it again, trust only
 the `mycelium@mycelium` hooks, then
 fully exit and reopen it and start a fresh task. Until approval, Codex skips the

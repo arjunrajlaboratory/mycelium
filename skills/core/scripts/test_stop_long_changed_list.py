@@ -17,6 +17,12 @@ Nothing resets the work cycle, so every later Stop fails the same way. A
 session can reach such a list without doing anything unusual: Stop charges
 every path that changed in the repository since the work cycle began, so a
 bulk copy or a job that writes a few thousand outputs is enough.
+
+An untracked folder that holds more files than MYCELIUM_UNTRACKED_DIR_FILE_CAP
+(default 500) is counted as one changed entry named after the folder, so
+start-up and Stop do not walk it file by file. These tests check that form,
+and, with the cap raised above N_FILES, the exact per-file count and the long
+path list it produces.
 """
 
 from __future__ import annotations
@@ -39,6 +45,8 @@ N_FILES = 1500
 LONG_DIR = "outputs/" + "d" * 100
 # Sorts first, so it is always among the names Stop shows.
 DASH_NAME = "-dash.py"
+# Git reports an untracked folder by its top untracked directory.
+BULK_ENTRY = "outputs"
 
 
 def _git(*args: str) -> None:
@@ -151,7 +159,60 @@ def _finalized(root: Path, host: str = "claude") -> str:
     return (root / ".living" / "log" / "LOG_REGISTRY.md").read_text()
 
 
+def _raise_dir_cap(monkeypatch) -> None:
+    # Above N_FILES, so the folder is listed file by file again.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", str(N_FILES + 500))
+
+
 def test_a_long_change_list_still_blocks_then_finalizes(tmp_path, restore_signals):
+    """Over the per-folder cap, the bulk folder is one entry and Stop still
+    blocks, names it, blocks again on a retry and then finalizes."""
+    root = _repo(tmp_path)
+    _start(root, restore_signals)
+    _edit(root, root / "analysis.py", "x = 2\n", restore_signals)
+    (root / DASH_NAME).write_text("y = 1\n")  # a shell write, no hook
+    _bulk_outputs(root)
+
+    stop = _stop(root, False, restore_signals)
+    assert _blocked(stop), stop.stdout
+    reason = json.loads(stop.stdout)["reason"]
+    assert "3 files changed" in reason
+    named = re.search(r"files changed \((.*?)\) but", reason)
+    assert named, reason
+    names = named.group(1).split(", ")
+    assert sorted(names) == sorted([DASH_NAME, "analysis.py", BULK_ENTRY])
+
+    # A retry before .living/ changes blocks again instead of failing open.
+    stop = _stop(root, True, restore_signals)
+    assert _blocked(stop), stop.stdout
+
+    with (root / ".living" / "learnings.md").open("a") as handle:
+        handle.write("\n- A job wrote many outputs; Stop must still finalize.\n")
+    stop = _stop(root, True, restore_signals)
+    assert not _blocked(stop), stop.stdout
+
+    registry = _finalized(root)
+    # The summary names the first three entries and counts the rest; the
+    # count now includes .living/learnings.md as well.
+    row = re.search(r"\| (\d+) \| [^|]*\(\+(\d+) more\)", registry)
+    assert row, registry
+    assert int(row.group(1)) == 4
+    assert int(row.group(2)) == 1
+    published = [p for p in root.rglob("last-session.md")
+                 if "run" not in p.relative_to(root).parts]
+    assert published, "the accepted handoff was not published"
+    handoff = published[0].read_text()
+    assert handoff.count("- Modified `") == 4
+    assert f"- Modified `{DASH_NAME}`" in handoff
+    assert f"- Modified `{BULK_ENTRY}`" in handoff
+
+
+def test_a_raised_folder_cap_still_counts_every_file(
+    tmp_path, restore_signals, monkeypatch
+):
+    """With the cap raised above N_FILES, Stop counts each file, and the long
+    path list it handles still blocks and then finalizes."""
+    _raise_dir_cap(monkeypatch)
     root = _repo(tmp_path)
     _start(root, restore_signals)
     _edit(root, root / "analysis.py", "x = 2\n", restore_signals)
@@ -223,7 +284,10 @@ def test_odd_names_and_a_long_activity_list_do_not_fail_triage(
     _finalized(root)
 
 
-def test_a_long_change_list_blocks_on_codex(tmp_path):
+@pytest.mark.parametrize("raised_cap", [False, True])
+def test_a_long_change_list_blocks_on_codex(tmp_path, monkeypatch, raised_cap):
+    if raised_cap:
+        _raise_dir_cap(monkeypatch)
     root = _repo(tmp_path)
     _start(root, True, "codex")
     _edit(root, root / "analysis.py", "x = 2\n", True, "codex")
@@ -231,7 +295,11 @@ def test_a_long_change_list_blocks_on_codex(tmp_path):
     for active in (False, True):
         stop = _stop(root, active, True, "codex")
         assert _blocked(stop), stop.stdout
-        assert f"{N_FILES + 1} files changed" in json.loads(stop.stdout)["reason"]
+        reason = json.loads(stop.stdout)["reason"]
+        if raised_cap:
+            assert f"{N_FILES + 1} files changed" in reason
+        else:
+            assert f"2 files changed (analysis.py, {BULK_ENTRY})" in reason
 
 
 def test_a_lone_name_starting_with_a_dash_blocks_then_finalizes(tmp_path):
