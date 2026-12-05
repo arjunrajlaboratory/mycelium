@@ -1,0 +1,126 @@
+"""Stop's best-effort helpers run only after the lifecycle and session locks are released.
+
+Codex active-recall attribution and the hardening-queue refresh can be slow
+(an index rebuild, a busy queue lock). Run while Stop still held the
+repository lifecycle lock and the session lock, they made another root's
+SessionStart or Stop time out after this transaction had already finished.
+A stand-in python3 records which Mycelium locks exist whenever either helper
+starts.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+from test_codex_compatibility import _repo, _run_plugin_hook  # noqa: E402
+
+pytestmark = pytest.mark.platform
+
+LEARNINGS = (
+    "# Learnings\n\n"
+    "### [2026-11-20] Guard codex_exec_batch against stdin hang\n"
+    "- **Rule:** Always pass `stdin=subprocess.DEVNULL` when calling `codex exec` in batch mode.\n"
+    "- **Tags:** codex, subprocess, stdin\n"
+)
+
+PROBE = """#!/bin/sh
+case "$*" in
+  *hardening_queue.py*) helper=hardening_queue ;;
+  *active_recall.py*) [ -n "${MYCELIUM_STOP_ACCEPTED+x}" ] && helper=active_recall_stop ;;
+esac
+if [ -n "${helper:-}" ]; then
+  held=$(find "$PROBE_REPO/.mycelium" -type d \\( -name mycelium-stop.lock -o -name mycelium-session.lock \\) 2>/dev/null | tr '\\n' ' ')
+  printf '%s|%s\\n' "$helper" "$held" >> "$PROBE_LOG"
+fi
+exec "$REAL_PYTHON3" "$@"
+"""
+
+
+@pytest.fixture()
+def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
+    monkeypatch.delenv("MYCELIUM_ACTIVE_RECALL", raising=False)
+    monkeypatch.delenv("MYCELIUM_HARDENING_QUEUE", raising=False)
+    r = _repo(tmp_path)
+    (r / ".living" / "learnings.md").write_text(LEARNINGS, encoding="utf-8")
+    git = ["git", "-C", str(r), "-c", "user.email=t@e.invalid", "-c", "user.name=t"]
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "baseline"], check=True)
+    return r
+
+
+def _env(repo: Path, tmp_path: Path) -> dict[str, str]:
+    fake = tmp_path / "probe-bin"
+    fake.mkdir(exist_ok=True)
+    python3 = fake / "python3"
+    python3.write_text(PROBE, encoding="utf-8")
+    python3.chmod(python3.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    real = shutil.which("python3")
+    assert real
+    return {
+        "MYCELIUM_GLOBAL_RECALL": "0",
+        "MYCELIUM_FEDERATED_RECALL": "0",
+        "PATH": f"{fake}{os.pathsep}{os.environ['PATH']}",
+        "REAL_PYTHON3": real,
+        "PROBE_REPO": str(repo),
+        "PROBE_LOG": str(tmp_path / "probe.log"),
+    }
+
+
+def _hook(repo: Path, env: dict[str, str], name: str, payload: dict) -> subprocess.CompletedProcess:
+    res = _run_plugin_hook(name, repo, {"cwd": str(repo), **payload}, extra_env=env)
+    assert res.returncode == 0, res.stderr
+    return res
+
+
+def _probes(tmp_path: Path) -> list[tuple[str, str]]:
+    log = tmp_path / "probe.log"
+    if not log.exists():
+        return []
+    return [tuple(line.split("|", 1)) for line in log.read_text().splitlines()]  # type: ignore[misc]
+
+
+@pytest.mark.parametrize("exit_kind", ["accepted_read_only", "accepted_living_updated", "blocked"])
+def test_stop_helpers_run_without_lifecycle_or_session_locks(
+    repo: Path, tmp_path: Path, exit_kind: str
+) -> None:
+    env = _env(repo, tmp_path)
+    sid = f"codex-{exit_kind}"
+    _hook(repo, env, "mycelium-health.sh", {"session_id": sid, "source": "startup"})
+    _hook(repo, env, "mycelium-active-recall.sh",
+          {"hook_event_name": "UserPromptSubmit", "session_id": sid,
+           "prompt": "Write codex_exec_batch wrapper using subprocess to run codex exec"})
+    if exit_kind != "accepted_read_only":
+        (repo / "analysis.py").write_text("print(1)\n", encoding="utf-8")
+        _hook(repo, env, "mycelium-post-action.sh",
+              {"session_id": sid, "tool_name": "Bash",
+               "tool_input": {"command": "python analysis.py"}, "turn_id": "t1"})
+    if exit_kind == "accepted_living_updated":
+        learnings = repo / ".living" / "learnings.md"
+        learnings.write_text(learnings.read_text(encoding="utf-8") + "\nVerified.\n", encoding="utf-8")
+
+    res = _hook(repo, env, "mycelium-stop-check.sh", {"hook_event_name": "Stop", "session_id": sid})
+    assert ('"decision": "block"' in res.stdout) == (exit_kind == "blocked")
+
+    probes = _probes(tmp_path)
+    helpers = {helper for helper, _ in probes}
+    assert "active_recall_stop" in helpers
+    if exit_kind != "blocked":
+        assert "hardening_queue" in helpers
+    assert [(helper, held) for helper, held in probes if held.strip()] == []
+    # Nothing is left behind: every lock was released exactly once.
+    leftover = [p for p in (repo / ".mycelium").rglob("*.lock") if p.is_dir()]
+    assert leftover == []

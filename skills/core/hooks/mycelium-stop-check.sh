@@ -765,6 +765,18 @@ mycelium_cleanup_accepted_scoped_state() {
   rmdir "$STATE_DIR" 2>/dev/null || true
 }
 
+# The accepted transaction is complete: release the lifecycle and session
+# locks before the best-effort follow-up (recall attribution, the hardening
+# queue), which keeps its own file locks. Held through that work, they made
+# another root's SessionStart or Stop time out after this transaction had
+# already finished. Each release forgets its lock before removing it, so the
+# EXIT trap's later release does nothing and never removes a lock a successor
+# has taken since. The EXIT trap itself releases both before recall runs.
+mycelium_release_lifecycle_locks() {
+  mycelium_release_session_lock
+  mycelium_release_stop_lock
+}
+
 _mycelium_refresh_hardening_queue() {
   [ "${MYCELIUM_HARDENING_QUEUE:-1}" = "1" ] || return 0
   local _hq_script="${SCRIPT_DIR:-$HERE/..}/scripts/hardening_queue.py"
@@ -1377,6 +1389,7 @@ if [ ! -f "$REMINDER_FILE" ] && [ ! -f "$ACTIVITY_FILE" ]; then
   rm -f "$STATE_DIR/living-reminder-baseline.json"
   mycelium_accept_lineage_session
   mycelium_cleanup_accepted_scoped_state
+  mycelium_release_lifecycle_locks
   _mycelium_codex_active_recall_stop accepted
   _mycelium_refresh_hardening_queue
   mycelium_emit_accepted_stop "" "$LINEAGE_GAP_MSG" || true
@@ -1441,6 +1454,7 @@ if [ "$LIVING_UPDATED" = true ]; then
   ENHANCE_MSG=".living/ updated. The accepted handoff was published to ${MYCELIUM_SHARED_STATE_DIR}/last-session.md, and the deterministic LOG_REGISTRY summary is in place."
   mycelium_accept_lineage_session
   mycelium_cleanup_accepted_scoped_state
+  mycelium_release_lifecycle_locks
   _mycelium_codex_active_recall_stop accepted
   _mycelium_refresh_hardening_queue
   mycelium_emit_accepted_stop "$ENHANCE_MSG" "$LINEAGE_GAP_MSG" || true
