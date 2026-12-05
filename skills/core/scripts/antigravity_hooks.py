@@ -362,6 +362,8 @@ def roots_for(payload):
 _USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 _ADDITIONAL_METADATA_RE = re.compile(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", re.DOTALL)
 _CLI_TIMESTAMP_RE = re.compile(r"^(?:Created At|Completed At): [^\n]*\n?", re.MULTILINE)
+# The transcript record types a host gives the messages this adapter injects (see transcript_records).
+INJECTED_RECORD_TYPES = frozenset({"EPHEMERAL_MESSAGE", "SYSTEM_MESSAGE"})
 # The host's own exit line heads a command record's content, after its timestamp lines
 # (agy 1.5.22: GENERIC records whose only exit evidence is this text). Anchored to the
 # start, so a line the program printed under "Command output:" is never read as status.
@@ -532,7 +534,12 @@ def transcript_records(path):
         # Never retain or reinterpret model reasoning as execution evidence.
         retained = {key: record[key] for key in
                     ("step_index", "source", "type", "status", "exit_code") if key in record}
-        if record.get("source") == "SYSTEM_SDK" and record.get("type") == "EPHEMERAL_MESSAGE":
+        # A message this adapter injected (PreInvocation injectSteps), as the host recorded it:
+        # EPHEMERAL_MESSAGE in the IDE and older Apps, SYSTEM_MESSAGE in App 2.36 and agy 1.5.25.
+        # Its tokens acknowledge delivery, so a queued reminder is sent once, not on every
+        # PreInvocation until Stop. Only the host's own SYSTEM_SDK records count: a model or
+        # tool record that quotes a token proves nothing.
+        if record.get("source") == "SYSTEM_SDK" and record.get("type") in INJECTED_RECORD_TYPES:
             retained["delivered_reminders"] = re.findall(
                 r"\[Mycelium reminder ([A-Za-z0-9-]+)\]", str(record.get("content", "")))
         if record.get("type") == "CHECKPOINT" and record.get("status") == "DONE":
