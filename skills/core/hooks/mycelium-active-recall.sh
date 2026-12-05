@@ -45,7 +45,10 @@ _has_pending_recovery() {
         return 0
       fi
     fi
-    if [[ -e "$dir/.git" || -L "$dir/.git" ]] && [[ ! -d "$dir/.living" ]]; then
+    # A nested git checkout inside a Mycelium repository (a vendored tool, a submodule)
+    # does not end the search for this session's sentinel: the router continues the
+    # session in the enclosing repository that holds its state.
+    if [[ -z "$sid" ]] && [[ -e "$dir/.git" || -L "$dir/.git" ]] && [[ ! -d "$dir/.living" ]]; then
       break
     fi
     parent="${dir%/*}"

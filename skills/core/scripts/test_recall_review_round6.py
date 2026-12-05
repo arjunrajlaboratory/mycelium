@@ -226,3 +226,47 @@ def test_subagent_budget_is_its_own(repo: Path, monkeypatch: pytest.MonkeyPatch)
     state = json.loads((_sdir(repo, sid) / "active-recall-state.json").read_text(encoding="utf-8")) \
         if (_sdir(repo, sid) / "active-recall-state.json").is_file() else {}
     assert not state.get("total_chars_injected"), "a subagent's injection is not charged to the parent"
+
+
+# --- G. After `cd` into a nested git checkout, the session's own repository still answers ---
+
+
+def test_nested_checkout_falls_back_to_the_enclosing_session_repo(repo: Path) -> None:
+    nested = repo / "external" / "tool"
+    (nested / ".git").mkdir(parents=True)
+    sid = "s-g"
+    _fail(repo, sid, SCORE)
+    _fail(repo, sid, SCORE)
+    prompt = _run(repo, {"hook_event_name": "UserPromptSubmit", "session_id": sid, "cwd": str(nested),
+                         "prompt": "Filter NaN weights before quantile_transform"})
+    assert prompt["status"] != "not_mycelium_repo"
+    stop = _run(repo, {"hook_event_name": "Stop", "session_id": sid, "cwd": str(nested), "stop_hook_active": False})
+    assert stop["status"] == "stop_evaluated"
+    assert (repo / ".mycelium" / "recall-ledger.json").is_file()
+    assert not (nested / ".mycelium").exists()
+
+
+def test_shell_fast_path_sees_a_pending_rerun_from_a_nested_checkout(repo: Path) -> None:
+    """The zero-Python PostToolUse path must not stop at the nested `.git` either."""
+    from test_active_recall import _run_hook
+
+    nested = repo / "external" / "tool"
+    (nested / ".git").mkdir(parents=True)
+    sid = "s-g-shell"
+    cmd = "python3 ../../analysis/spatial/score_neighborhood.py"
+    _run(repo, {"hook_event_name": "UserPromptSubmit", "session_id": sid, "prompt": "Filter NaN weights"})
+    assert _fail(repo, sid, cmd, cwd=str(nested))["status"] == "hit"
+    assert (repo / ".mycelium" / ".pending-recovery").is_file()
+    proc = _run_hook({"hook_event_name": "PostToolUse", "session_id": sid, "cwd": str(nested), "tool_name": "Bash",
+                      "tool_input": {"command": cmd}, "tool_response": {"stdout": "ok\n", **CLAUDE_OK}}, nested)
+    assert proc.returncode == 0
+    assert [r for r in _events(repo, sid) if str(r.get("event", "")).startswith("recovered_")], _events(repo, sid)
+
+
+def test_nested_checkout_without_session_state_starts_nothing(repo: Path) -> None:
+    nested = repo / "external" / "tool"
+    (nested / ".git").mkdir(parents=True)
+    res = _run(repo, {"hook_event_name": "UserPromptSubmit", "session_id": "s-g-new", "cwd": str(nested),
+                      "prompt": "Filter NaN weights before quantile_transform"})
+    assert res["status"] == "not_mycelium_repo"
+    assert not _sdir(repo, "s-g-new").exists() and not (nested / ".mycelium").exists()

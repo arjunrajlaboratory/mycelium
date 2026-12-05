@@ -258,6 +258,38 @@ def _find_living_repo_root(cwd: Path) -> Path | None:
     return _shared_find_living_repo_root(cwd, resolve_cwd=False)
 
 
+def _enclosing_session_repo(cwd: Path, session_id: str) -> Path | None:
+    """The nearest enclosing Mycelium repository that already holds this session's state.
+
+    After `cd` into a nested git checkout (a vendored tool, a submodule) inside a
+    Mycelium repository, the plain walk stops at the nested `.git` and finds nothing.
+    Recall that this session started in the enclosing repository continues there;
+    a repository with no state for this session is never started from a nested cwd.
+    """
+    if not session_id:
+        return None
+    try:
+        cur = Path(os.path.abspath(cwd))
+    except (OSError, ValueError):
+        return None
+    for candidate in (cur, *cur.parents):
+        try:
+            living = candidate / ".living"
+            mycelium = candidate / ".mycelium"
+            sessions = mycelium / "sessions"
+            sdir = sessions / session_id
+            if (
+                living.is_dir() and not living.is_symlink()
+                and mycelium.is_dir() and not mycelium.is_symlink()
+                and sessions.is_dir() and not sessions.is_symlink()
+                and sdir.is_dir() and not sdir.is_symlink()
+            ):
+                return candidate
+        except OSError:
+            return None
+    return None
+
+
 def _is_internal_path(raw_path: str, repo_root: Path | None = None) -> bool:
     s = raw_path.strip().replace("\\", "/")
     if not s:
@@ -2703,6 +2735,10 @@ def run_active_recall(
         cwd_path = cwd_fallback or Path.cwd()
 
     repo_root = _find_living_repo_root(cwd_path)
+    if repo_root is None:
+        repo_root = _enclosing_session_repo(
+            cwd_path, _sanitize_session_id(payload.get("session_id") or payload.get("sessionId") or "")
+        )
     if repo_root is None:
         return {"status": "not_mycelium_repo", "hook_output": None, "elapsed_ms": 0.0}
     if repo_opted_out(repo_root):
