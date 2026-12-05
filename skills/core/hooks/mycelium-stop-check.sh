@@ -931,7 +931,7 @@ mycelium_cleanup_accepted_scoped_state() {
   # flat (legacy) state directory as much as a scoped one. Never fatal: a
   # directory at this path must not fail an accepted Stop.
   rm -f "$STATE_DIR/handoff-check-blocked.tmp" "$STATE_DIR/.last-session.snapshot" \
-    "$STATE_DIR/.last-session.fallback" 2>/dev/null || true
+    "$STATE_DIR/.last-session.fallback" "$STATE_DIR/zero-change-asked.tmp" 2>/dev/null || true
   if [[ "${MYCELIUM_SESSION_SCOPED:-false}" != true \
     || "$STATE_DIR" == "$MYCELIUM_SHARED_STATE_DIR" ]]; then
     return 0
@@ -980,6 +980,39 @@ _mycelium_refresh_hardening_queue() {
   [ -n "$_target_root" ] && [ -d "$_target_root/.living" ] && [ ! -L "$_target_root/.living" ] || return 0
   [ -f "$_target_root/.living/learnings.md" ] && [ ! -L "$_target_root/.living/learnings.md" ] || return 0
   python3 -I "$_hq_script" refresh --repo "$_target_root" >/dev/null 2>&1 || true
+}
+
+# A work cycle whose only work was an analysis run that changed no project
+# file (no edit, no changed, untracked or capped path, no unrecorded work) is
+# asked for a reflection once. Blocking it on every retry left an agent with
+# nothing worth recording only two ways out: filler in .living/, or the host
+# overriding the hook. The marker holds the cycle's reminder stamp and the
+# transaction's log, so the next cycle or transaction is asked again. A cycle
+# that changed project files is never softened. Marker problems fail closed:
+# the caller then blocks as before.
+mycelium_zero_change_marker() { printf '%s\n' "$STATE_DIR/zero-change-asked.tmp"; }
+mycelium_zero_change_already_asked() {
+  local marker
+  marker=$(mycelium_zero_change_marker)
+  [[ -f "$marker" && ! -L "$marker" ]] || return 1
+  [[ "$(head -n 1 "$marker" 2>/dev/null || true)" == "$1 ${LOG_PATH:-}" ]]
+}
+mycelium_mark_zero_change_asked() {
+  local marker temp=""
+  marker=$(mycelium_zero_change_marker)
+  [[ ! -L "$marker" && ! -d "$marker" ]] || return 1
+  temp=$(mktemp "$STATE_DIR/.zero-change-asked.XXXXXX" 2>/dev/null) || return 1
+  if printf '%s\n' "$1 ${LOG_PATH:-}" > "$temp" && mv -f "$temp" "$marker" 2>/dev/null; then
+    return 0
+  fi
+  rm -f "$temp"
+  return 1
+}
+mycelium_block_for_zero_change() {
+  local reason
+  reason="STOP BLOCKED — this turn ran analysis but changed no project files, and .living/ was not updated. If the run taught something worth keeping (a result, a decision, a gotcha), record it in learnings/decisions/conventions/findings and update ${HANDOFF_PATH}. If there is nothing worth recording, do not invent an entry: end your turn again and Stop will accept it. This is asked once per round of work."
+  reason=$(mycelium_with_lineage_gap "$reason")
+  mycelium_emit_stop_block "$reason" || true
 }
 
 # Explain a handoff the agent wrote this transaction but that the finalizer
@@ -1189,7 +1222,15 @@ if [[ "$ACTIVE_MARKER_VALID" == true ]]; then
         LIVING_BASELINE_FILE="$SESSION_BASELINE_FILE"
       fi
       if ! mycelium_living_changed \
-        "$REPO_ROOT" "$LIVING_BASELINE_FILE" "$SESSION_CHANGES_SCRIPT" "$WORK_TS"; then
+        "$REPO_ROOT" "$LIVING_BASELINE_FILE" "$SESSION_CHANGES_SCRIPT" "$WORK_TS" \
+        && ! { [ "$FILES_CHANGED" -eq 0 ] && [ "$ACTIVITY_COUNT" -eq 0 ] \
+          && [ -z "$UNRECORDED_MSG" ] \
+          && mycelium_zero_change_already_asked "$WORK_TS"; }; then
+        if [ "$FILES_CHANGED" -eq 0 ] && [ "$ACTIVITY_COUNT" -eq 0 ] \
+          && [ -z "$UNRECORDED_MSG" ] && mycelium_mark_zero_change_asked "$WORK_TS"; then
+          mycelium_block_for_zero_change
+          exit 0
+        fi
         FILE_NAMES=$(printf '%s\n' "$SESSION_CHANGED_FILES" | mycelium_first_names 15 \
           | LC_ALL=C tr '\n' ',' | LC_ALL=C sed 's/,$//; s/,/, /g')
         REASON="STOP BLOCKED — ${FILES_CHANGED} files changed (${FILE_NAMES}) but .living/ not updated. Run mycelium session-end protocol: triage to learnings/decisions/conventions/findings, then update ${HANDOFF_PATH}."
@@ -1621,8 +1662,24 @@ fi
 
 # --- Session-end triage (short signals — full protocol is in the mycelium skill) ---
 
+# A cycle with no changed project file is asked once (see
+# mycelium_zero_change_already_asked); ending the turn again accepts it. Only
+# when this Stop's transaction pass counted the session's changed files
+# (FILES_CHANGED, which includes Bash-written and untracked paths): without
+# that count, zero edits do not prove zero changes.
+ZERO_CHANGE_ACCEPTED=false
+if [ "$LIVING_UPDATED" != true ] && [ "${FILE_COUNT:-0}" -eq 0 ] \
+  && [ -n "${FILES_CHANGED:-}" ] && [ "$FILES_CHANGED" -eq 0 ] && [ -z "$UNRECORDED_MSG" ]; then
+  if mycelium_zero_change_already_asked "$WORK_TS"; then
+    ZERO_CHANGE_ACCEPTED=true
+  elif mycelium_mark_zero_change_asked "$WORK_TS"; then
+    mycelium_block_for_zero_change
+    exit 0
+  fi
+fi
+
 # If any was updated after the post-action hook fired, protocol was followed
-if [ "$LIVING_UPDATED" = true ]; then
+if [ "$LIVING_UPDATED" = true ] || [ "$ZERO_CHANGE_ACCEPTED" = true ]; then
   if mycelium_block_for_late_unrecorded; then
     exit 0
   fi
@@ -1642,6 +1699,9 @@ if [ "$LIVING_UPDATED" = true ]; then
   rm -f "$STATE_DIR/living-reminder-baseline.json"
 
   ENHANCE_MSG=".living/ updated. The accepted handoff was published to ${MYCELIUM_SHARED_STATE_DIR}/last-session.md, and the deterministic LOG_REGISTRY summary is in place."
+  if [ "$LIVING_UPDATED" != true ]; then
+    ENHANCE_MSG="Nothing recorded in .living/: this round of work changed no project files. The accepted handoff was published to ${MYCELIUM_SHARED_STATE_DIR}/last-session.md, and the deterministic LOG_REGISTRY summary is in place."
+  fi
   mycelium_accept_lineage_session
   mycelium_cleanup_accepted_scoped_state
   mycelium_release_lifecycle_locks

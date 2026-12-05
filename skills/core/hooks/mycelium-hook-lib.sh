@@ -1390,6 +1390,29 @@ mycelium_refresh_work_cycle() {
   return 0
 }
 
+# mycelium_note_recovered_work: record work whose place in the turn is unknown
+# (edits Antigravity's Stop recovery credits after the turn's commands). An
+# open cycle is left as it is, even if .living/ changed since it began: the
+# edit may have come before that update. With no cycle, the reminder is stamped
+# at the turn's start and no .living/ fingerprint is taken, so Stop compares
+# .living/ against the turn's own baseline and any update made during the turn
+# counts. The caller holds the session lock.
+mycelium_note_recovered_work() {
+  local reminder="$STATE_DIR/mycelium-reminded.tmp"
+  local stamp="" temp=""
+  [[ ! -f "$reminder" ]] || return 0
+  [[ ! -d "$reminder" || -L "$reminder" ]] || return 1
+  stamp=$(head -n 1 "$STATE_DIR/session-start-ts.tmp" 2>/dev/null || true)
+  [[ "$stamp" =~ ^[0-9]{1,18}$ ]] || stamp=$(date +%s)
+  rm -f "$STATE_DIR/living-reminder-baseline.json" 2>/dev/null || true
+  temp=$(mktemp "$STATE_DIR/.mycelium-reminded.XXXXXX" 2>/dev/null) || return 1
+  if printf '%s\n' "$stamp" > "$temp" && mv -f "$temp" "$reminder" 2>/dev/null; then
+    return 0
+  fi
+  rm -f "$temp"
+  return 1
+}
+
 # mycelium_start_work_cycle REPO_ROOT HELPER [SESSION_DIR]: fingerprint .living/ now and
 # stamp the reminder, so only a .living/ update made after this point can
 # satisfy Stop. The caller holds the session lock. Returns nonzero when the
