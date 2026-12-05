@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -2799,7 +2800,17 @@ def run_active_recall(
     )
 
     state_dir, writable = _resolve_state_dir(repo_root, parsed["session_id"])
-    state_path = (state_dir / "active-recall-state.json") if state_dir else None
+    # A subagent (Claude events carry `agent_id`) has its own context window, so its
+    # dedupe and budget are its own: a lesson shown to a subagent was never seen by the
+    # parent. Telemetry, pending recovery records and Stop attribution stay session-wide:
+    # a fix made by one agent and re-run by another is still that session's evidence.
+    agent_id = str(payload.get("agent_id") or "") if isinstance(payload.get("agent_id"), str) else ""
+    state_name = (
+        f"active-recall-state.agent-{hashlib.sha256(agent_id.encode()).hexdigest()[:16]}.json"
+        if agent_id
+        else "active-recall-state.json"
+    )
+    state_path = (state_dir / state_name) if state_dir else None
     telemetry_path = (state_dir / "active-recall-events.jsonl") if state_dir else None
     lock_target = (state_dir / "active-recall.lock") if state_dir else None
 
@@ -3082,6 +3093,7 @@ def run_active_recall(
                     {
                         "ts": fresh_state["updated_at"],
                         "session_id": parsed["session_id"] or "shared",
+                        "agent_id": agent_id[:128],
                         "event": parsed["event"],
                         "tool_name": parsed["tool_name"],
                         "mode": parsed["mode"],

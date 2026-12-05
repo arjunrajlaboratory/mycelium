@@ -201,3 +201,28 @@ def test_newline_and_space_give_different_identities(repo: Path) -> None:
     assert ident("echo 'a\nb'") != ident("echo 'a b'")
     # A line continuation is still a space.
     assert ident("python3 check.py \\\n  --fast") == ident("python3 check.py --fast")
+
+
+# --- F. Subagents keep their own dedupe and budget; attribution stays session-wide ---------
+
+
+def test_subagent_lesson_does_not_dedupe_the_parent(repo: Path) -> None:
+    sid = "s-f"
+    sub = _fail(repo, sid, "pytest tests/test_a.py", agent_id="a1b2", agent_type="general-purpose")
+    assert sub["status"] == "hit"
+    main = _fail(repo, sid, "pytest tests/test_b.py")
+    assert main["status"] == "hit" and main["chars_injected"] > 0, "the parent never saw the lesson"
+    # A second subagent failure is deduped within that subagent only.
+    again = _fail(repo, sid, "pytest tests/test_c.py", agent_id="a1b2")
+    assert again["status"] == "deduped"
+    # One session: every event is in the session's telemetry, and Stop evaluates them together.
+    rows = [r for r in _events(repo, sid) if r.get("event") == "PostToolUseFailure"]
+    assert len(rows) == 3 and [r.get("agent_id", "") for r in rows] == ["a1b2", "", "a1b2"]
+
+
+def test_subagent_budget_is_its_own(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sid = "s-f-budget"
+    _fail(repo, sid, "pytest tests/test_a.py", agent_id="sub-1")
+    state = json.loads((_sdir(repo, sid) / "active-recall-state.json").read_text(encoding="utf-8")) \
+        if (_sdir(repo, sid) / "active-recall-state.json").is_file() else {}
+    assert not state.get("total_chars_injected"), "a subagent's injection is not charged to the parent"
