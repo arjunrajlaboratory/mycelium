@@ -55,7 +55,7 @@ hook, filesystem, or lifecycle boundaries.
       `mycelium-data-tracker.sh`, `mycelium-active-recall.sh`); the activity
       tracker, auto-linter (`mycelium-auto-lint.sh`), and the I/O observer on
       `apply_patch` PostToolUse; and Stop.
-- [ ] Every PreToolUse handler is observation only: it exits 0 on every
+- [ ] The I/O observer's PreToolUse handler is observation only: it exits 0 on every
       path and writes only under `.mycelium/io/` after the shared-state
       containment check. The one exception is Antigravity's private
       snapshot of the host's own conversation store, in a temporary
@@ -69,6 +69,17 @@ hook, filesystem, or lifecycle boundaries.
       `permissionOverrides`; the wrapper, not the Python helper, prints it.
       A change to this handler needs a live App check that prompts, "Always
       Allow" grants and denials are unchanged.
+- [ ] The active-recall PreToolUse handler (`mycelium-active-recall.sh`, on
+      Claude and Codex) is not observation only, and the observer's rules above
+      do not cover it. It exits 0 on every path and never emits a permission
+      decision, but it writes outside `.mycelium/io/`: per-session state, events
+      and pending-recovery records under `.mycelium/sessions/<id>/`, the
+      repository's `.mycelium/.pending-recovery` sentinel, lock files under
+      `.mycelium/locks/`, and the memory index `.mycelium/memory-index.sqlite`.
+      It may print `hookSpecificOutput.additionalContext` with matching lessons.
+      Its lock waits are short and fail open, its Claude registrations carry a
+      `timeout`, and a repository opted out in `.living/active-recall.json`
+      gets no output and no writes.
 - [ ] A Bash call's observation runs before session gating, so a lock
       timeout, a missing transaction, or a foreign owner never costs it; an
       observation that cannot be made says `unavailable` with a reason and

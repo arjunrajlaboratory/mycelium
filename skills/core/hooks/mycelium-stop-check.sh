@@ -166,6 +166,40 @@ mycelium_stop_reopen_for_unrecorded_work() {
   mycelium_reopen_post_tool_transaction "$REPO_ROOT" "$INPUT"
 }
 
+# Codex has no separate active-recall Stop registration, so this hook runs the
+# recall Stop attribution (ledger update, recovery-sentinel cleanup) once per
+# Stop on every exit after the state call: accepted, blocked, a child session,
+# no transaction for this session (a read-only turn), or a state failure. The
+# accepted paths call it before their own follow-up work, with `accepted`; the
+# EXIT trap covers the rest. Claude registers active recall on Stop itself, so
+# this does nothing there. Fails open and prints nothing, so no exit's output or
+# status changes.
+_MYCELIUM_AR_STOP_DONE=""
+_mycelium_codex_active_recall_stop() {
+  [[ -z "$_MYCELIUM_AR_STOP_DONE" ]] || return 0
+  _MYCELIUM_AR_STOP_DONE=1
+  [[ "$(mycelium_hook_host)" == "codex" && "${MYCELIUM_ACTIVE_RECALL:-1}" == "1" ]] || return 0
+  local _ar_hook="$HERE/mycelium-active-recall.sh"
+  local _accepted=0
+  [[ "${1:-}" == accepted ]] && _accepted=1
+  [[ -x "$_ar_hook" ]] || return 0
+  local _target_root=""
+  if [[ -n "${REPO_ROOT:-}" && -d "$REPO_ROOT/.living" && ! -L "$REPO_ROOT/.living" ]]; then
+    _target_root="$REPO_ROOT"
+  elif [[ -n "${LIVING_DIR:-}" && -d "$LIVING_DIR" && ! -L "$LIVING_DIR" ]]; then
+    _target_root="$(cd "$(dirname "$LIVING_DIR")" 2>/dev/null && pwd || true)"
+  fi
+  [[ -n "$_target_root" && -d "$_target_root/.living" && ! -L "$_target_root/.living" ]] || return 0
+  local _shared="${MYCELIUM_SHARED_STATE_DIR:-$_target_root/.mycelium}"
+  if [[ -f "$_shared/active-recall-state.json" ]] || compgen -G "$_shared/sessions/*/active-recall-state.json" >/dev/null 2>&1; then
+    (
+      cd "$_target_root" 2>/dev/null || true
+      printf '%s' "${INPUT:-}" | MYCELIUM_STOP_ACCEPTED="$_accepted" "$_ar_hook" >/dev/null 2>&1 || true
+    ) || true
+  fi
+  return 0
+}
+
 # One state call runs the whole entry sequence below; a lock that is already
 # held falls back to the bash retry loop and resumes the remaining checks.
 #
@@ -204,8 +238,9 @@ else
 fi
 # Release whatever the state call takes even if this hook is killed while it
 # waits: the lifecycle lock is recorded before any wait for the session lock.
-# Both releases do nothing for a lock that was never taken.
-trap 'mycelium_release_session_lock; mycelium_release_stop_lock' EXIT
+# Both releases do nothing for a lock that was never taken. Recall attribution
+# runs after them, so it never holds up another lifecycle hook.
+trap 'mycelium_release_session_lock; mycelium_release_stop_lock; _mycelium_codex_active_recall_stop' EXIT
 if ! mycelium__state "$REPO_ROOT" "$INPUT" "${_STOP_OPS[@]}"; then
   _STOP_FAILED="$MYCELIUM__STATE_FAILED"
   mycelium__state_release_held
@@ -728,26 +763,6 @@ mycelium_cleanup_accepted_scoped_state() {
   fi
   mycelium_release_session_lock
   rmdir "$STATE_DIR" 2>/dev/null || true
-}
-
-_mycelium_codex_active_recall_stop() {
-  [[ "$(mycelium_hook_host)" == "codex" && "${MYCELIUM_ACTIVE_RECALL:-1}" == "1" ]] || return 0
-  local _ar_hook="$HERE/mycelium-active-recall.sh"
-  [[ -x "$_ar_hook" ]] || return 0
-  local _target_root=""
-  if [[ -d "$REPO_ROOT/.living" && ! -L "$REPO_ROOT/.living" ]]; then
-    _target_root="$REPO_ROOT"
-  elif [[ -n "${LIVING_DIR:-}" && -d "$LIVING_DIR" && ! -L "$LIVING_DIR" ]]; then
-    _target_root="$(cd "$(dirname "$LIVING_DIR")" 2>/dev/null && pwd || true)"
-  fi
-  [[ -n "$_target_root" && -d "$_target_root/.living" && ! -L "$_target_root/.living" ]] || return 0
-  local _shared="${MYCELIUM_SHARED_STATE_DIR:-$_target_root/.mycelium}"
-  if [[ -f "$_shared/active-recall-state.json" ]] || compgen -G "$_shared/sessions/*/active-recall-state.json" >/dev/null 2>&1; then
-    (
-      cd "$_target_root" 2>/dev/null || true
-      MYCELIUM_STOP_ACCEPTED=1 printf '%s' "$INPUT" | MYCELIUM_STOP_ACCEPTED=1 "$_ar_hook" >/dev/null 2>&1 || true
-    )
-  fi
 }
 
 _mycelium_refresh_hardening_queue() {
@@ -1362,7 +1377,7 @@ if [ ! -f "$REMINDER_FILE" ] && [ ! -f "$ACTIVITY_FILE" ]; then
   rm -f "$STATE_DIR/living-reminder-baseline.json"
   mycelium_accept_lineage_session
   mycelium_cleanup_accepted_scoped_state
-  _mycelium_codex_active_recall_stop
+  _mycelium_codex_active_recall_stop accepted
   _mycelium_refresh_hardening_queue
   mycelium_emit_accepted_stop "" "$LINEAGE_GAP_MSG" || true
   exit 0
@@ -1426,7 +1441,7 @@ if [ "$LIVING_UPDATED" = true ]; then
   ENHANCE_MSG=".living/ updated. The accepted handoff was published to ${MYCELIUM_SHARED_STATE_DIR}/last-session.md, and the deterministic LOG_REGISTRY summary is in place."
   mycelium_accept_lineage_session
   mycelium_cleanup_accepted_scoped_state
-  _mycelium_codex_active_recall_stop
+  _mycelium_codex_active_recall_stop accepted
   _mycelium_refresh_hardening_queue
   mycelium_emit_accepted_stop "$ENHANCE_MSG" "$LINEAGE_GAP_MSG" || true
   exit 0

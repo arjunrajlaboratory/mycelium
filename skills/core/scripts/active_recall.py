@@ -173,6 +173,45 @@ CLAUDE_ACTIVE_RECALL_SPECS = (
     ("Stop", ""),
 )
 PENDING_SENTINEL_REL = Path(".mycelium") / ".pending-recovery"
+# The repository's recorded choice, beside `.living/linters.json` and committed like
+# it, so it survives migrations. init_repo.py reads the same file (keep in step).
+ACTIVE_RECALL_SETTINGS_REL = Path(".living") / "active-recall.json"
+# Claude Code `timeout` (seconds) on every active-recall registration; init_repo.py
+# sets the same value. The hook's own work is bounded well inside it.
+ACTIVE_RECALL_HOOK_TIMEOUT_SECONDS = 15
+# The hook's own lock waits: short, and a wait that runs out skips that work (fail open).
+HOOK_LOCK_TIMEOUT_SECONDS = 2.0
+
+
+def repo_opted_out(repo_root: Path) -> bool:
+    """True when the repository has opted out of active recall.
+
+    Absent `.living/active-recall.json`: on (the default). `{"active_recall": true}`:
+    on. Anything else there (false, another value, malformed, unreadable, a link) is
+    off: a file in that place means someone chose.
+    """
+    path = repo_root / ACTIVE_RECALL_SETTINGS_REL
+    try:
+        if not path.exists() and not path.is_symlink():
+            return False
+        if path.is_symlink() or not path.is_file():
+            return True
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    return not (isinstance(data, dict) and data.get("active_recall") is True)
+
+
+def record_repo_choice(repo_root: Path, *, enabled: bool) -> Path:
+    """Record the repository's active-recall choice (atomic; refuses links)."""
+    path = repo_root / ACTIVE_RECALL_SETTINGS_REL
+    living = repo_root / ".living"
+    if living.is_symlink() or not living.is_dir():
+        raise LockError(f"Refusing to record active-recall choice without a real .living/: {living}")
+    if path.is_symlink():
+        raise LockError(f"Refusing symlinked active-recall settings: {path}")
+    atomic_write_text(path, json.dumps({"active_recall": enabled}, indent=2) + "\n", root=repo_root)
+    return path
 
 
 def _env_int(name: str, default: int) -> int:
@@ -871,11 +910,83 @@ def _success_visible_segments(command: str) -> list[list[str]]:
     return out
 
 
+# Steps whose output is text taken from the command line itself (a here-doc, quoted
+# text) or files they are given, never the result of running a program.
+_VERBATIM_WRITERS = frozenset({"echo", "printf", "cat", "tee"})
+# Steps that only make a place for output; never a fix (see `bash_snapshot_paths`).
+_OUTPUT_PLACE_MAKERS = frozenset({"mkdir", "tee"})
+_OUT_REDIRECT_OPS = frozenset({">", ">>", ">|"})
+
+
+def _redirect_segments(command: str) -> list[tuple[list[str], list[tuple[str, str]], bool]]:
+    """Split a command into simple commands for redirect analysis.
+
+    Returns ``(words, redirects, verbatim)`` per simple command: its argv words with
+    every redirection removed, its redirections as ``(operator, target)`` (an output
+    redirect of a numbered descriptor such as ``2>`` is reported as ``"fd>"``), and
+    whether it and every command before it in its pipeline are verbatim writers.
+    """
+    flat = _strip_heredoc_bodies(_join_line_continuations(command), keep_opener_tail=True)
+    try:
+        lexer = shlex.shlex(flat, posix=True, punctuation_chars=";&|<>\n")
+        lexer.whitespace = " \t\r"
+        lexer.whitespace_split = True
+        toks = list(lexer)
+    except ValueError:
+        return []
+    out: list[tuple[list[str], list[tuple[str, str]], bool]] = []
+    words: list[str] = []
+    redirs: list[tuple[str, str]] = []
+    pipeline_verbatim = True
+
+    def close(next_op: str) -> None:
+        nonlocal words, redirs, pipeline_verbatim
+        if words or redirs:
+            exe, _ = _segment_executable_and_args(words)
+            pipeline_verbatim = pipeline_verbatim and exe in _VERBATIM_WRITERS
+            out.append((words, redirs, pipeline_verbatim))
+        words, redirs = [], []
+        if next_op.replace("\n", "") not in {"|", "|&"}:
+            pipeline_verbatim = True  # a new pipeline starts
+
+    i = 0
+    while i < len(toks):
+        tok = toks[i]
+        if tok and all(c in ";&|\n" for c in tok):
+            close(tok)
+            i += 1
+            continue
+        if tok and all(c in "<>&|" for c in tok):
+            target = toks[i + 1] if i + 1 < len(toks) else ""
+            op = tok
+            if tok in _OUT_REDIRECT_OPS and words and re.fullmatch(r"\d+", words[-1]):
+                words.pop()  # `2> err.log`: a numbered descriptor, not stdout
+                op = "fd>"
+            redirs.append((op, target))
+            i += 2
+            continue
+        words.append(tok)
+        i += 1
+    close(";")
+    return out
+
+
 def bash_snapshot_paths(command: str, repo_root: Path | None = None, cwd: str | Path | None = None) -> list[str]:
-    """Project files a shell command may write (file tools, in-place edits, redirects).
+    """Project files a shell command may change as a fix (file tools, in-place edits).
 
     These are snapshotted before the command runs, so a change is judged by content:
     a failed, hidden or no-op write is not a change.
+
+    Rule: only a change the step itself authors counts as a fix. That is an in-place
+    edit (sed -i, perl -i, patch, git checkout/restore/apply), a file tool that places,
+    removes or alters existing content (cp, mv, rm, ln, touch, truncate, chmod, unzip,
+    rsync), or a stdout redirect or tee target whose bytes come only from the command
+    line: every step of its pipeline up to the write is echo, printf, cat or tee
+    (`cat > fix.py <<'EOF'`, `echo x | tee cfg.ini`). A redirect or tee target fed by
+    any other program (`pytest > log 2>&1`, `run.py | tee out.txt`, `pytest | cat > log`)
+    is that program's output artifact, and `mkdir` only makes a place for output, so
+    neither is snapshotted and neither can make a later pass of another command read
+    as fixed.
     """
     if not isinstance(command, str) or not command.strip():
         return []
@@ -885,6 +996,19 @@ def bash_snapshot_paths(command: str, repo_root: Path | None = None, cwd: str | 
         rel = _path_inside_repo(raw, repo_root, cwd)
         if rel and rel not in out:
             out.append(rel)
+
+    for words, redirs, verbatim in _redirect_segments(command):
+        exe, args = _segment_executable_and_args(words)
+        for op, target in redirs:
+            if op in _OUT_REDIRECT_OPS and verbatim:
+                add(target)
+            elif op == "<" and exe == "patch":
+                for patched in _patch_targets(target, repo_root, cwd):
+                    add(patched)
+        if exe == "tee" and verbatim:
+            for a in args:
+                if a and not a.startswith("-"):
+                    add(a)
 
     for seg in _split_shell_segments(command, keep_opener_tail=True):
         exe, args = _segment_executable_and_args(seg)
@@ -908,23 +1032,12 @@ def bash_snapshot_paths(command: str, repo_root: Path | None = None, cwd: str | 
                 elif a.startswith("--input="):
                     for target in _patch_targets(a.split("=", 1)[1], repo_root, cwd):
                         add(target)
+        elif exe in _OUTPUT_PLACE_MAKERS:
+            continue  # tee targets are judged with redirects above; mkdir never counts
         elif exe in _FILE_MUTATORS or exe in _FILE_EDITING_EXES:
             for a in args:
                 if a and not a.startswith("-"):
                     add(a)
-    flat = _strip_heredoc_bodies(_join_line_continuations(command), keep_opener_tail=True)
-    try:
-        lexer = shlex.shlex(flat, posix=True, punctuation_chars=";&|<>")
-        lexer.whitespace_split = True
-        toks = list(lexer)
-    except ValueError:
-        toks = []
-    for i, tok in enumerate(toks[:-1]):
-        if tok in {">", ">>", ">|"} and (i == 0 or not re.fullmatch(r"\d+|&", toks[i - 1])):
-            add(toks[i + 1])
-        elif tok == "<" and "patch" in toks[:i]:
-            for target in _patch_targets(toks[i + 1], repo_root, cwd):
-                add(target)
     return out[:_MAX_SNAPSHOTS_PER_RECORD]
 
 
@@ -1894,7 +2007,7 @@ def _update_pending_sentinel(repo_root: Path, session_key: str, *, active: bool)
     now_ts = int(time.time())
     stale_cutoff = now_ts - PENDING_BLAME_WINDOW_SECONDS
     try:
-        with durable_path_lock(sentinel_path, root=repo_root, timeout=3.0):
+        with durable_path_lock(sentinel_path, root=repo_root, timeout=HOOK_LOCK_TIMEOUT_SECONDS):
             if sentinel_path.is_symlink():
                 return
             current: dict[str, int] = {}
@@ -2029,12 +2142,19 @@ def _record_pending_recovery(
     failing_files: list[str],
     now_iso: str,
     cwd: str | Path | None = None,
+    identity: str = "",
 ) -> None:
-    """Record a pending recovery for the exact failing command (hash only, never its text)."""
+    """Record a pending recovery for the exact failing command (hash only, never its text).
+
+    ``command`` must be the whole command, never the truncated query text, and
+    ``identity`` the identity the hook computed from it: the re-run, reset and
+    snapshot paths all look the record up by that identity, so a record keyed by a
+    truncated command would never be found and never close.
+    """
     pending_path = state_dir / "pending-error-recovery.json"
     if pending_path.is_symlink():
         return
-    ident = command_identity(command, repo_root, cwd)
+    ident = identity or command_identity(command, repo_root, cwd)
     if not ident:
         return
     raw = _read_pending_file(pending_path)
@@ -2116,7 +2236,7 @@ def _note_pending_event(
     if pending_path.is_symlink() or not pending_path.is_file():
         return
     try:
-        with durable_path_lock(state_dir / "active-recall.lock", root=repo_root):
+        with durable_path_lock(state_dir / "active-recall.lock", root=repo_root, timeout=HOOK_LOCK_TIMEOUT_SECONDS):
             raw = _read_pending_file(pending_path)
             if raw.get("status") != "pending":
                 return
@@ -2193,7 +2313,7 @@ def _resolve_pending_recovery_if_active(
         if not pending and writable:
             # Every record aged out or came from an older build: close the file and sentinel.
             try:
-                with durable_path_lock(state_dir / "active-recall.lock", root=repo_root):
+                with durable_path_lock(state_dir / "active-recall.lock", root=repo_root, timeout=HOOK_LOCK_TIMEOUT_SECONDS):
                     _write_pending_payload(
                         repo_root, pending_path, parsed["session_id"], {},
                         [str(x) for x in raw.get("resolved_entry_ids", []) if isinstance(x, str) and x],
@@ -2235,7 +2355,7 @@ def _resolve_pending_recovery_if_active(
     still_pending = True
     if writable:
         try:
-            with durable_path_lock(state_dir / "active-recall.lock", root=repo_root):
+            with durable_path_lock(state_dir / "active-recall.lock", root=repo_root, timeout=HOOK_LOCK_TIMEOUT_SECONDS):
                 latest = _read_pending_file(pending_path) or raw
                 latest_pending = _load_pending_by_cmd(latest, include_expired=True)
                 latest_pending.pop(ident, None)
@@ -2447,6 +2567,16 @@ def run_active_recall(
     repo_root = _find_living_repo_root(cwd_path)
     if repo_root is None:
         return {"status": "not_mycelium_repo", "hook_output": None, "elapsed_ms": 0.0}
+    if repo_opted_out(repo_root):
+        # Recorded opt-out: do nothing. Drop a recovery sentinel left from before it,
+        # so the shell fast path stops starting Python for it.
+        sentinel = repo_root / PENDING_SENTINEL_REL
+        try:
+            if sentinel.is_file() and not sentinel.is_symlink() and not (repo_root / ".mycelium").is_symlink():
+                sentinel.unlink()
+        except OSError:
+            pass
+        return {"status": "disabled_by_repo", "hook_output": None, "elapsed_ms": 0.0}
 
     parsed = parse_hook_payload(payload, event_override=event_override, repo_root=repo_root)
     if parsed["event"] == "PreToolUse":
@@ -2545,7 +2675,7 @@ def run_active_recall(
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         if writable and telemetry_path is not None and lock_target is not None:
             try:
-                with durable_path_lock(lock_target, root=repo_root):
+                with durable_path_lock(lock_target, root=repo_root, timeout=HOOK_LOCK_TIMEOUT_SECONDS):
                     _append_telemetry_line(
                         telemetry_path,
                         {
@@ -2694,7 +2824,7 @@ def run_active_recall(
 
     if writable and state_path is not None and telemetry_path is not None and lock_target is not None:
         try:
-            with durable_path_lock(lock_target, root=repo_root):
+            with durable_path_lock(lock_target, root=repo_root, timeout=HOOK_LOCK_TIMEOUT_SECONDS):
                 fresh_state = _load_state(state_path)
                 seen_id_field = "error_injected_ids" if is_error_event else "injected_ids"
                 seen_key_field = "error_injected_keys" if is_error_event else "injected_keys"
@@ -2777,11 +2907,14 @@ def run_active_recall(
                         pend_ids,
                         pend_keys,
                         parsed["tool_name"],
-                        parsed["command"],
+                        # The whole command and its identity, not the query text
+                        # (`command` is cut to 1500 characters for the query).
+                        str(parsed.get("raw_command") or parsed["command"]),
                         parsed["error"],
                         parsed["files"],
                         fresh_state["updated_at"],
                         cwd=parsed.get("cwd"),
+                        identity=str(parsed.get("command_identity") or ""),
                     )
                 _append_telemetry_line(
                     telemetry_path,
@@ -2897,12 +3030,19 @@ def install_hooks(repo_root: Path, hooks_dir: Path | None = None) -> dict[str, A
                         == ACTIVE_RECALL_HOOK_BASENAME
                     ):
                         handler["command"] = hook_cmd
+                        handler.setdefault("timeout", ACTIVE_RECALL_HOOK_TIMEOUT_SECONDS)
                         already = True
             if not already:
                 entries.append(
                     {
                         "matcher": matcher,
-                        "hooks": [{"type": "command", "command": hook_cmd}],
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": hook_cmd,
+                                "timeout": ACTIVE_RECALL_HOOK_TIMEOUT_SECONDS,
+                            }
+                        ],
                     }
                 )
             registered.append(f"{event_name}:{matcher or '*'}")
@@ -2913,15 +3053,46 @@ def install_hooks(repo_root: Path, hooks_dir: Path | None = None) -> dict[str, A
             root=repo_root,
         )
 
-    return {"settings_path": str(settings_path), "hook_command": hook_cmd, "registered": registered}
+    # Installing on purpose opts a repository back in after `uninstall-hooks`.
+    choice = ""
+    settings_file = repo_root / ACTIVE_RECALL_SETTINGS_REL
+    if (settings_file.exists() or settings_file.is_symlink()) and repo_opted_out(repo_root):
+        choice = str(record_repo_choice(repo_root, enabled=True))
+    return {
+        "settings_path": str(settings_path),
+        "hook_command": hook_cmd,
+        "registered": registered,
+        "recorded_choice": choice,
+    }
+
+
+def _record_opt_out(repo_root: Path) -> str:
+    """Record the opt-out and drop the recovery sentinel; '' when there is no `.living/`."""
+    living = repo_root / ".living"
+    if living.is_symlink() or not living.is_dir():
+        return ""
+    path = record_repo_choice(repo_root, enabled=False)
+    sentinel = repo_root / PENDING_SENTINEL_REL
+    try:
+        if sentinel.is_file() and not sentinel.is_symlink() and not (repo_root / ".mycelium").is_symlink():
+            sentinel.unlink()
+    except OSError:
+        pass
+    return str(path)
 
 
 def uninstall_hooks(repo_root: Path) -> dict[str, Any]:
-    """Remove only `mycelium-active-recall.sh` registrations from `.claude/settings.local.json`."""
+    """Remove only `mycelium-active-recall.sh` registrations from `.claude/settings.local.json`,
+    and record the opt-out in `.living/active-recall.json`.
+
+    The record is what makes the choice last: init and migrate leave the hooks out while
+    it says so, and the hook does nothing (Codex and Antigravity run plugin-bundled hooks
+    that a repository cannot unregister). `install-hooks` records the repository back in.
+    """
     repo_root = repo_root.resolve()
     settings_path = _check_claude_settings_safety(repo_root)
     if not settings_path.exists():
-        return {"settings_path": str(settings_path), "removed": 0}
+        return {"settings_path": str(settings_path), "removed": 0, "recorded_choice": _record_opt_out(repo_root)}
 
     removed = 0
     with durable_path_lock(settings_path, root=repo_root):
@@ -2961,7 +3132,7 @@ def uninstall_hooks(repo_root: Path) -> dict[str, Any]:
             root=repo_root,
         )
 
-    return {"settings_path": str(settings_path), "removed": removed}
+    return {"settings_path": str(settings_path), "removed": removed, "recorded_choice": _record_opt_out(repo_root)}
 
 
 def reset_session_for_compaction(
@@ -3023,7 +3194,7 @@ def reset_session_for_compaction(
 
         lock_target = state_dir / "active-recall.lock"
         telemetry_path = state_dir / "active-recall-events.jsonl"
-        with durable_path_lock(lock_target, root=resolved_root):
+        with durable_path_lock(lock_target, root=resolved_root, timeout=HOOK_LOCK_TIMEOUT_SECONDS):
             if state_path.is_symlink() or not state_path.is_file():
                 return {
                     "status": "noop",
@@ -3211,7 +3382,12 @@ def main() -> None:
         print(json.dumps(res, indent=2) if args.json else f"Installed {len(res['registered'])} hook specs -> {res['settings_path']}")
     elif args.cmd == "uninstall-hooks":
         res = uninstall_hooks(args.repo_root)
-        print(json.dumps(res, indent=2) if args.json else f"Removed {res['removed']} hook handlers from {res['settings_path']}")
+        print(
+            json.dumps(res, indent=2)
+            if args.json
+            else f"Removed {res['removed']} hook handlers from {res['settings_path']}"
+            + (f"; opt-out recorded in {res['recorded_choice']}" if res.get("recorded_choice") else "")
+        )
     elif args.cmd == "status":
         res = collect_status(args.repo_root, session_id=args.session_id)
         if args.json:
