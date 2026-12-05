@@ -6,9 +6,11 @@ description: >
   migrations, session accounting, shell execution detection, data lineage, or
   cross-host compatibility changes in the Mycelium source repository. Apply
   branch-wide error-pattern review, TDD, compatibility checks, and real-host
-  smoke testing. Do not use for maintaining an ordinary Mycelium-enabled
-  project, performing scientific analysis, or responding to an existing Codex
-  PR comment (use codex-review for that).
+  smoke testing. Use it also when rating, triaging, or declining a review
+  finding on Mycelium itself, which docs/threat-model.md governs. Do not use
+  for maintaining an ordinary Mycelium-enabled project, performing scientific
+  analysis, or responding to an existing Codex PR comment (use codex-review
+  for that).
 ---
 
 # Mycelium Development
@@ -21,7 +23,8 @@ Use this workflow to keep changes correct as a system on both supported hosts.
 Before editing, read `references/regression-patterns.md` and
 `../../docs/cross-host-review-checklist.md` completely. The checklist is the
 release gate; the regression patterns explain why its most important checks
-exist.
+exist. Read `docs/threat-model.md` at the plugin root too: it says who is
+trusted, what Mycelium protects, and how to rate a finding.
 
 ## Workflow
 
@@ -60,7 +63,10 @@ instances in the same pass and record the search coverage.
 
 If the finding exposes a new review category, add it to the cross-host checklist
 and its adversarial matrix. A repeated error pattern belongs in
-`references/regression-patterns.md` as well.
+`references/regression-patterns.md` as well. This applies only to findings
+the threat model rates P1 or P2. Decline one it puts out of scope with a
+one-line reason, record one it rates a note in one line, and add no pattern
+or matrix row for either.
 
 ### 4. Implement the narrow cross-host fix
 
