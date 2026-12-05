@@ -24,7 +24,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 SCHEMA_VERSION = 3
 # Schema 2 baselines (a content hash for every dirty and untracked file) are
@@ -300,73 +300,6 @@ _OUT_OF_TIME = object()
 _STICKY_CAP_REASONS = ("total_cap", "count_budget")
 
 
-def _bounded_dir_summary(full_dir: Path, limit: int) -> dict[str, Any]:
-    """Return a deterministic, O(limit) metadata-only digest for an overflow directory."""
-    cap = max(0, int(limit))
-    op_cap = max(cap * 4, 2000)
-    visited = 0
-    ops = 0
-    truncated = False
-    digest = hashlib.sha256()
-    root_str = str(full_dir)
-    root_prefix = root_str if root_str.endswith(os.sep) else root_str + os.sep
-    stack = [root_str]
-
-    while stack and not truncated:
-        current = stack.pop()
-        try:
-            with os.scandir(current) as listing:
-                children = sorted(listing, key=lambda e: e.name)
-        except OSError:
-            return {"error": True}
-
-        subdirs: list[str] = []
-        for entry in children:
-            rel = (
-                entry.path[len(root_prefix):]
-                if entry.path.startswith(root_prefix)
-                else entry.name
-            )
-            try:
-                is_dir = entry.is_dir(follow_symlinks=False)
-                st = entry.stat(follow_symlinks=False)
-            except OSError:
-                return {"error": True}
-
-            if is_dir:
-                if entry.name == ".git" or os.path.lexists(os.path.join(entry.path, ".git")):
-                    continue
-                ops += 1
-                if ops > op_cap:
-                    truncated = True
-                    break
-                digest.update(
-                    f"d\0{rel}\0{st.st_mode}\0{st.st_mtime_ns}\0{st.st_ctime_ns}\0{st.st_ino}\n".encode(
-                        "utf-8", errors="surrogateescape"
-                    )
-                )
-                subdirs.append(entry.path)
-            else:
-                if visited >= cap:
-                    truncated = True
-                    break
-                visited += 1
-                ops += 1
-                digest.update(
-                    f"f\0{rel}\0{st.st_mode}\0{st.st_size}\0{st.st_mtime_ns}\0{st.st_ctime_ns}\0{st.st_ino}\n".encode(
-                        "utf-8", errors="surrogateescape"
-                    )
-                )
-        for sd in reversed(subdirs):
-            stack.append(sd)
-
-    return {
-        "visited": visited,
-        "truncated": truncated,
-        "digest": digest.hexdigest(),
-    }
-
-
 def _bounded_paths_summary(
     repo_root: Path, paths: list[str], limit: int
 ) -> dict[str, Any]:
@@ -399,24 +332,26 @@ def _overflow_changed(before: Any, after: Any) -> bool:
     a_stat = after.get("stat")
     if not isinstance(b_stat, dict) or not isinstance(a_stat, dict):
         return True
-    # Tracked-file operations (e.g., `git checkout` or atomic writes) touch a
-    # loose_dir parent's mtime/size without altering its untracked files; its
-    # loose-file summary captures additions, deletions, and metadata edits.
-    is_loose = before.get("kind") == "loose_dir" and after.get("kind") == "loose_dir"
-    stat_fields = (
-        ("mode", "ino")
-        if is_loose
-        else ("mode", "size", "mtime_ns", "ctime_ns", "ino")
-    )
-    for field in stat_fields:
-        if b_stat.get(field) != a_stat.get(field):
-            return True
     b_sum = before.get("summary")
     a_sum = after.get("summary")
     if not isinstance(b_sum, dict) or not isinstance(a_sum, dict):
         return True
     if b_sum.get("error") or a_sum.get("error"):
         return True
+    # A summary covers only what git lists: additions, deletions and metadata
+    # edits of untracked files. The directory's own mtime and size also move
+    # for ignored files (a rotated log) and tracked-file operations (a
+    # checkout, an atomic write), so they are compared only when a listing ran
+    # out of time and left no summary to compare.
+    if b_sum.get("unknown") or a_sum.get("unknown"):
+        stat_fields: tuple[str, ...] = ("mode", "size", "mtime_ns", "ctime_ns", "ino")
+    else:
+        stat_fields = ("mode", "ino")
+    for field in stat_fields:
+        if b_stat.get(field) != a_stat.get(field):
+            return True
+    if b_sum.get("unknown") or a_sum.get("unknown"):
+        return False
     return b_sum != a_sum
 
 
@@ -524,6 +459,8 @@ def read_worktree_state_bounded(
         else:
             candidate_dirs.append((path, rel_dir))
 
+    summarize: list[str] = []  # capped directories, fingerprinted at the end
+
     def _overflow_entry(
         rel_dir: str,
         reason: str,
@@ -531,19 +468,21 @@ def read_worktree_state_bounded(
         *,
         paths: list[str] | None = None,
     ) -> dict[str, Any]:
-        summary = (
-            _bounded_paths_summary(repo_root, paths, dir_cap)
-            if kind == "loose_dir" and paths is not None
-            else _bounded_dir_summary(repo_root / rel_dir, dir_cap)
-        )
-        return {
+        entry: dict[str, Any] = {
             "status": "??",
             "capped": True,
             "reason": reason,
             "kind": kind,
             "stat": _metadata(repo_root, rel_dir),
-            "summary": summary,
+            "summary": None,
         }
+        if kind == "loose_dir" and paths is not None:
+            entry["summary"] = _bounded_paths_summary(repo_root, paths, dir_cap)
+        else:
+            # Fingerprinted from git's listing in one batch at the end.
+            summarize.append(rel_dir)
+            entry["_summarize"] = rel_dir
+        return entry
 
     def _expand(paths: list[str]) -> None:
         for p in paths:
@@ -686,7 +625,167 @@ def read_worktree_state_bounded(
             _expand(relisted_paths[rel_dir])
         else:
             overflow_dirs[path] = _overflow_entry(rel_dir, "count_budget", "untracked_dir")
+    summaries = _untracked_summaries(repo_root, summarize, dir_cap, recount_timeout_s)
+    for meta in overflow_dirs.values():
+        pending_dir = meta.pop("_summarize", None)
+        if pending_dir is not None:
+            meta["summary"] = summaries.get(pending_dir, {"error": True})
     return entries, overflow_dirs
+
+
+_UNTRACKED_CHUNK = 200
+
+
+def _stream_untracked(
+    repo_root: Path,
+    chunk: list[str],
+    timeout: float,
+    owners: dict[bytes, str],
+    visit: Callable[[str, bytes], None],
+    *,
+    cached: bool = False,
+) -> str:
+    """Stream git's untracked listing under ``chunk``, calling ``visit(dir, raw path)``.
+
+    With ``cached`` the index entries under ``chunk`` are listed too: every
+    path git does not ignore. ``owners`` maps each directory's encoded name
+    plus "/" to the directory. Returns "ok", "failed" (git could not run or
+    exited nonzero) or "timeout". git runs in its own process group, killed
+    as a whole after ``timeout`` seconds, so neither git nor a child holding
+    its output can stall the read. Nothing here reads a directory in this
+    process.
+    """
+    if timeout <= 0:
+        return "timeout"
+    try:
+        process = subprocess.Popen(
+            [
+                "git",
+                "-C",
+                str(repo_root),
+                "ls-files",
+                "--others",
+                *(("--cached",) if cached else ()),
+                "--exclude-standard",
+                "-z",
+                "--",
+                *chunk,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=_git_env(),
+            start_new_session=hasattr(os, "killpg"),
+        )
+    except OSError:
+        return "failed"
+    assert process.stdout is not None
+    timed_out: list[bool] = []
+
+    def expire() -> None:
+        timed_out.append(True)
+        try:
+            if hasattr(os, "killpg"):
+                os.killpg(process.pid, signal.SIGKILL)
+            else:
+                process.kill()
+        except OSError:
+            pass
+
+    timer = threading.Timer(timeout, expire) if timeout != math.inf else None
+    if timer is not None:
+        timer.start()
+    pending = b""
+    prefix = b""
+    owner: str | None = None
+    try:
+        with process.stdout:
+            while True:
+                block = process.stdout.read(65536)
+                if not block:
+                    break
+                records = (pending + block).split(b"\0")
+                pending = records.pop()
+                for raw in records:
+                    if owner is None or not raw.startswith(prefix):
+                        index = raw.find(b"/")
+                        while index != -1 and raw[: index + 1] not in owners:
+                            index = raw.find(b"/", index + 1)
+                        if index == -1:
+                            continue
+                        prefix = raw[: index + 1]
+                        owner = owners[prefix]
+                    visit(owner, raw)
+    finally:
+        if timer is not None:
+            timer.cancel()
+        returncode = process.wait()
+    if timed_out:
+        return "timeout"
+    return "ok" if returncode == 0 else "failed"
+
+
+def _untracked_summaries(
+    repo_root: Path, rel_dirs: list[str], limit: int, call_timeout: float
+) -> dict[str, dict[str, Any]]:
+    """Fingerprint capped directories from the paths git does not ignore in them.
+
+    git lists the untracked and index paths under each directory (index
+    paths too, so staging a file inside does not change the fingerprint).
+    Each summary holds the number of listed paths and a digest of the path
+    and metadata of the first ``limit`` of them in git's order, so ignored
+    logs and caches changing inside never count, and no directory is read in
+    this process. A listing that runs out of time gives ``{"unknown": True}``
+    (compare the directory's own metadata instead); one git fails on, or a
+    listed path that cannot be read, gives ``{"error": True}`` (changed).
+    """
+    root = os.fsencode(repo_root)
+    ordered = sorted(set(rel_dirs))
+    owners = {os.fsencode(rel_dir) + b"/": rel_dir for rel_dir in ordered}
+    # git prints the index paths, then the untracked ones, each run sorted. The
+    # fingerprint covers the ``limit`` smallest paths of both runs together, so
+    # a file staged inside moves between runs without changing it. Only the
+    # first ``limit`` of each run can be among them, which bounds memory.
+    listed: dict[str, int] = {}
+    picks: dict[str, list[bytes]] = {}
+    run_state: dict[str, list[Any]] = {}  # owner -> [last path, paths kept in this run]
+
+    def visit(owner: str, raw: bytes) -> None:
+        listed[owner] = listed.get(owner, 0) + 1
+        state = run_state.setdefault(owner, [b"", 0])
+        if raw < state[0]:
+            state[1] = 0  # the listing started its next sorted run
+        state[0] = raw
+        if state[1] < limit:
+            state[1] += 1
+            picks.setdefault(owner, []).append(raw)
+
+    def summarize(rel_dir: str) -> dict[str, Any]:
+        digest = hashlib.sha256()
+        for raw in sorted(picks.pop(rel_dir, []))[:limit]:
+            try:
+                st = os.lstat(os.path.join(root, raw.rstrip(b"/")))
+            except OSError:
+                return {"error": True}
+            digest.update(
+                raw
+                + f"\0{st.st_mode}\0{st.st_size}\0{st.st_mtime_ns}\0{st.st_ctime_ns}\0{st.st_ino}\n".encode()
+            )
+        count = listed.get(rel_dir, 0)
+        return {"listed": count, "truncated": count > limit, "digest": digest.hexdigest()}
+
+    summaries: dict[str, dict[str, Any]] = {}
+    for start in range(0, len(ordered), _UNTRACKED_CHUNK):
+        chunk = ordered[start : start + _UNTRACKED_CHUNK]
+        outcome = _stream_untracked(repo_root, chunk, call_timeout, owners, visit, cached=True)
+        for rel_dir in chunk:
+            if outcome == "timeout":
+                summaries[rel_dir] = {"unknown": True}
+            elif outcome == "failed":
+                summaries[rel_dir] = {"error": True}
+            else:
+                summaries[rel_dir] = summarize(rel_dir)
+            picks.pop(rel_dir, None)
+    return summaries
 
 
 def _untracked_under(
@@ -753,88 +852,28 @@ def _untracked_under(
             counts[rel_dir] = outcome
             kept_total -= len(kept_raw.pop(rel_dir, []))
 
-    chunk_size = 200
-    for start in range(0, len(ordered), chunk_size):
-        chunk = ordered[start : start + chunk_size]
+    for start in range(0, len(ordered), _UNTRACKED_CHUNK):
+        chunk = ordered[start : start + _UNTRACKED_CHUNK]
         timeout = call_timeout if call_timeout is not None else math.inf
         if deadline is not None:
             timeout = min(timeout, deadline - time.monotonic())
-        if timeout <= 0:
-            fail(chunk, _OUT_OF_TIME)
-            continue
-        try:
-            process = subprocess.Popen(
-                [
-                    "git",
-                    "-C",
-                    str(repo_root),
-                    "ls-files",
-                    "--others",
-                    "--exclude-standard",
-                    "-z",
-                    "--",
-                    *chunk,
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                env=_git_env(),
-                start_new_session=hasattr(os, "killpg"),
-            )
-        except OSError:
-            fail(chunk, None)
-            continue
-        assert process.stdout is not None
-        timed_out: list[bool] = []
+        run: list[Any] = [None, []]  # owner of the current run, its kept paths
 
-        def expire(process: subprocess.Popen[bytes] = process) -> None:
-            timed_out.append(True)
-            try:
-                if hasattr(os, "killpg"):
-                    os.killpg(process.pid, signal.SIGKILL)
-                else:
-                    process.kill()
-            except OSError:
-                pass
+        def visit(owner: str, raw: bytes, run: list[Any] = run) -> None:
+            if owner != run[0]:
+                if run[0] is not None:
+                    finish(run[0], run[1])
+                run[0], run[1] = owner, []
+            counts[owner] += 1
+            if counts[owner] <= limit:
+                run[1].append(raw)
 
-        timer = threading.Timer(timeout, expire) if timeout != math.inf else None
-        if timer is not None:
-            timer.start()
-        pending = b""
-        prefix = b""
-        owner: str | None = None
-        raws: list[bytes] = []
-        try:
-            with process.stdout:
-                while True:
-                    block = process.stdout.read(65536)
-                    if not block:
-                        break
-                    records = (pending + block).split(b"\0")
-                    pending = records.pop()
-                    for raw in records:
-                        if owner is None or not raw.startswith(prefix):
-                            index = raw.find(b"/")
-                            while index != -1 and raw[: index + 1] not in owners:
-                                index = raw.find(b"/", index + 1)
-                            if index == -1:
-                                continue
-                            if owner is not None:
-                                finish(owner, raws)
-                            prefix = raw[: index + 1]
-                            owner = owners[prefix]
-                            raws = []
-                        counts[owner] += 1
-                        if counts[owner] <= limit:
-                            raws.append(raw)
-            if owner is not None:
-                finish(owner, raws)
-        finally:
-            if timer is not None:
-                timer.cancel()
-            returncode = process.wait()
-        if timed_out:
+        outcome = _stream_untracked(repo_root, chunk, timeout, owners, visit)
+        if outcome == "ok" and run[0] is not None:
+            finish(run[0], run[1])
+        if outcome == "timeout":
             fail(chunk, _OUT_OF_TIME)
-        elif returncode != 0:
+        elif outcome == "failed":
             fail(chunk, None)
     for rel_dir, count in counts.items():
         if _is_int(count) and count > limit:

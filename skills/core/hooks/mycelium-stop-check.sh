@@ -173,8 +173,13 @@ mycelium_stop_reopen_for_unrecorded_work() {
 # accepted paths call it before their own follow-up work, with `accepted`; the
 # EXIT trap covers the rest. Claude registers active recall on Stop itself, so
 # this does nothing there. Fails open and prints nothing, so no exit's output or
-# status changes.
+# status changes. On an accepted Stop the router's recall advisory (lessons
+# paused or due for structural hardening), which Claude shows from its own
+# Stop registration, is kept in _MYCELIUM_AR_ADVISORY as one line of at most
+# 600 characters for mycelium_emit_accepted_stop; other exits have already
+# written their output, so theirs is dropped.
 _MYCELIUM_AR_STOP_DONE=""
+_MYCELIUM_AR_ADVISORY=""
 _mycelium_codex_active_recall_stop() {
   [[ -z "$_MYCELIUM_AR_STOP_DONE" ]] || return 0
   _MYCELIUM_AR_STOP_DONE=1
@@ -192,10 +197,28 @@ _mycelium_codex_active_recall_stop() {
   [[ -n "$_target_root" && -d "$_target_root/.living" && ! -L "$_target_root/.living" ]] || return 0
   local _shared="${MYCELIUM_SHARED_STATE_DIR:-$_target_root/.mycelium}"
   if [[ -f "$_shared/active-recall-state.json" ]] || compgen -G "$_shared/sessions/*/active-recall-state.json" >/dev/null 2>&1; then
-    (
-      cd "$_target_root" 2>/dev/null || true
-      printf '%s' "${INPUT:-}" | MYCELIUM_STOP_ACCEPTED="$_accepted" "$_ar_hook" >/dev/null 2>&1 || true
-    ) || true
+    if (( _accepted )); then
+      local _ar_out="" _ar_msg=""
+      _ar_out=$(
+        cd "$_target_root" 2>/dev/null || true
+        printf '%s' "${INPUT:-}" | MYCELIUM_STOP_ACCEPTED=1 "$_ar_hook" 2>/dev/null | head -c 8192
+      ) || true
+      if [[ -n "$_ar_out" ]]; then
+        _ar_msg=$(printf '%s' "$_ar_out" | mycelium_json_get_optional_string systemMessage 2>/dev/null) \
+          || _ar_msg=""
+        _ar_msg=${_ar_msg//$'\r'/ }
+        _ar_msg=${_ar_msg//$'\n'/ }
+        # The router budgets it to 600 characters; never cut one mid-character.
+        if (( ${#_ar_msg} <= 2400 )); then
+          _MYCELIUM_AR_ADVISORY="$_ar_msg"
+        fi
+      fi
+    else
+      (
+        cd "$_target_root" 2>/dev/null || true
+        printf '%s' "${INPUT:-}" | MYCELIUM_STOP_ACCEPTED="$_accepted" "$_ar_hook" >/dev/null 2>&1 || true
+      ) || true
+    fi
   fi
   return 0
 }
@@ -443,7 +466,8 @@ rm -f "$ACCESS_NOTE_FILE" 2>/dev/null || true
 # mycelium_emit_accepted_stop MESSAGE [GAP]: the accepting Stop's output.
 # Everything an accepted Stop says goes to `systemMessage`, on every host:
 # MESSAGE (the routine ".living/ updated" confirmation), GAP (a lineage gap
-# or unrecorded-events warning) and the access note. On Claude,
+# or unrecorded-events warning), the access note and, on Codex, the recall
+# advisory. On Claude,
 # `additionalContext` on a Stop makes the model take another turn; a live run
 # showed that turn opening a new transaction whose fallback handoff replaced
 # the one just accepted. A Stop that finalized a transaction has already
@@ -463,9 +487,16 @@ mycelium_emit_accepted_stop() {
   if [[ -n "$ACCESS_NOTE" ]]; then
     user="${user:+$user$'\n'}$ACCESS_NOTE"
   fi
-  if [[ -n "$user" ]]; then
+  # Codex's recall advisory (see _mycelium_codex_active_recall_stop) comes
+  # last, and is dropped rather than lose the rest if it cannot be encoded.
+  if [[ -n "${_MYCELIUM_AR_ADVISORY:-}" ]]; then
+    escaped=$(mycelium_json_dumps_stdin "${user:+$user$'\n'}$_MYCELIUM_AR_ADVISORY" 2>/dev/null) \
+      || escaped=""
+  fi
+  if [[ -z "$escaped" && -n "$user" ]]; then
     escaped=$(mycelium_json_dumps_stdin "$user" 2>/dev/null) || return 0
-    [[ -n "$escaped" ]] || return 0
+  fi
+  if [[ -n "$escaped" ]]; then
     mycelium__fast_write "{\"systemMessage\": $escaped}"$'\n' || return 0
   else
     return 0
@@ -763,6 +794,18 @@ mycelium_cleanup_accepted_scoped_state() {
   fi
   mycelium_release_session_lock
   rmdir "$STATE_DIR" 2>/dev/null || true
+}
+
+# The accepted transaction is complete: release the lifecycle and session
+# locks before the best-effort follow-up (recall attribution, the hardening
+# queue), which keeps its own file locks. Held through that work, they made
+# another root's SessionStart or Stop time out after this transaction had
+# already finished. Each release forgets its lock before removing it, so the
+# EXIT trap's later release does nothing and never removes a lock a successor
+# has taken since. The EXIT trap itself releases both before recall runs.
+mycelium_release_lifecycle_locks() {
+  mycelium_release_session_lock
+  mycelium_release_stop_lock
 }
 
 _mycelium_refresh_hardening_queue() {
@@ -1377,6 +1420,7 @@ if [ ! -f "$REMINDER_FILE" ] && [ ! -f "$ACTIVITY_FILE" ]; then
   rm -f "$STATE_DIR/living-reminder-baseline.json"
   mycelium_accept_lineage_session
   mycelium_cleanup_accepted_scoped_state
+  mycelium_release_lifecycle_locks
   _mycelium_codex_active_recall_stop accepted
   _mycelium_refresh_hardening_queue
   mycelium_emit_accepted_stop "" "$LINEAGE_GAP_MSG" || true
@@ -1441,6 +1485,7 @@ if [ "$LIVING_UPDATED" = true ]; then
   ENHANCE_MSG=".living/ updated. The accepted handoff was published to ${MYCELIUM_SHARED_STATE_DIR}/last-session.md, and the deterministic LOG_REGISTRY summary is in place."
   mycelium_accept_lineage_session
   mycelium_cleanup_accepted_scoped_state
+  mycelium_release_lifecycle_locks
   _mycelium_codex_active_recall_stop accepted
   _mycelium_refresh_hardening_queue
   mycelium_emit_accepted_stop "$ENHANCE_MSG" "$LINEAGE_GAP_MSG" || true
