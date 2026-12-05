@@ -153,3 +153,126 @@ def test_a_repeated_traceback_named_by_the_lesson_is_blamed(repo, fields: str) -
 def test_a_different_key_is_never_blamed_on_the_lesson(repo, fields: str, key: str) -> None:
     """Another key, even one that starts with the lesson's key, is another error."""
     assert fail_twice(repo(fields), "s-other", key).get("L-1") != "post_injection_error"
+
+
+# --- Precision: details that are part of the message tell errors apart -------------------
+
+IMPORT_ALPHA = "ImportError: cannot import name 'Widget' from 'alpha'"
+IMPORT_BETA = "ImportError: cannot import name 'Widget' from 'beta'"
+
+
+@pytest.mark.parametrize("prose,anchor", [
+    (f"Running it raises {IMPORT_ALPHA} when the old alpha package is installed.",
+     "importerror: cannot import name 'widget' from 'alpha'"),
+    (f"{IMPORT_ALPHA} (/opt/alpha/__init__.py) means alpha is too old.",
+     "importerror: cannot import name 'widget' from 'alpha' (/opt/alpha/__init__.py) means alpha is too old"),
+    ("ModuleNotFoundError: No module named 'alpha.widgets' in the base env",
+     "modulenotfounderror: no module named 'alpha.widgets'"),
+    ("FileNotFoundError: [Errno 2] No such file or directory: 'data/raw/a.csv' when the export is skipped.",
+     "filenotfounderror: [errno 2] no such file or directory: 'data/raw/a.csv'"),
+    ("FileNotFoundError: No such file or directory: 'my data. v2.csv' in the run",
+     "filenotfounderror: no such file or directory: 'my data. v2.csv'"),
+])
+def test_a_prose_anchor_keeps_what_is_part_of_the_message(prose: str, anchor: str) -> None:
+    assert errors(prose) == [anchor]
+
+
+@pytest.mark.parametrize("anchor_prose,error,match", [
+    (f"It raises {IMPORT_ALPHA} when alpha is old.", IMPORT_ALPHA, True),
+    (f"It raises {IMPORT_ALPHA} when alpha is old.", IMPORT_BETA, False),
+    ("ModuleNotFoundError: No module named 'alpha' in the base env",
+     "ModuleNotFoundError: No module named 'alpha'", True),
+    ("ModuleNotFoundError: No module named 'alpha' in the base env",
+     "ModuleNotFoundError: No module named 'alphabet'", False),
+    ("ModuleNotFoundError: No module named 'alpha' in the base env",
+     "ModuleNotFoundError: No module named 'alpha.widgets'", False),
+    ("FileNotFoundError: [Errno 2] No such file or directory: 'data/raw/a.csv' when the export is skipped.",
+     "FileNotFoundError: [Errno 2] No such file or directory: 'data/raw/a.csv'", True),
+    ("FileNotFoundError: [Errno 2] No such file or directory: 'data/raw/a.csv' when the export is skipped.",
+     "FileNotFoundError: [Errno 2] No such file or directory: 'data/raw/b.csv'", False),
+    ("FileNotFoundError: data/raw/a.csv in the QC step", "FileNotFoundError: data/raw/a.csv.gz", False),
+    ("FileNotFoundError: data/raw/a.csv in the QC step", "FileNotFoundError: data/raw/a.csv\n", True),
+])
+def test_an_anchor_matches_only_its_own_error(anchor_prose: str, error: str, match: bool) -> None:
+    (anchor,) = errors(anchor_prose)
+    assert mi.error_text_contains(error.lower(), anchor) is match
+
+
+def test_an_error_anchor_never_matches_inside_another_word() -> None:
+    assert not mi.error_text_contains("valueerror: sample sheet is missing lane 3.",
+                                      "error: sample sheet is missing lane 3")
+    assert mi.error_text_contains("error: sample sheet is missing lane 3.\n", "error: sample sheet is missing lane 3")
+
+
+IMPORT_RULE = (f"- **Rule:** Pin alpha to 2.x; with alpha 1.x the run raises {IMPORT_ALPHA} "
+               "when it starts.\n")
+
+
+def import_traceback(module: str) -> str:
+    return ("Traceback (most recent call last):\n"
+            '  File "analysis/qc/run_qc.py", line 1, in <module>\n'
+            f"    from {module} import Widget\n"
+            f"ImportError: cannot import name 'Widget' from '{module}' (/opt/{module}/__init__.py)")
+
+
+def fail_twice_with(repo: Path, sid: str, error: str) -> dict:
+    for _ in range(2):
+        ar.run_active_recall({"cwd": str(repo), "hook_event_name": "PostToolUseFailure", "session_id": sid,
+                              "tool_name": "Bash", "tool_input": {"command": QC}, "error": "Exit code 1\n" + error})
+    res = ra.evaluate_session(repo, sid, update_ledger=False)
+    return {e["entry_id"]: e["outcome"] for e in res["evaluated"]}
+
+
+def test_an_import_failure_from_another_module_is_never_blamed(repo) -> None:
+    r = repo(IMPORT_RULE)
+    assert fail_twice_with(r, "s-alpha", import_traceback("alpha")).get("L-1") == "post_injection_error"
+    assert fail_twice_with(r, "s-beta", import_traceback("beta")).get("L-1") != "post_injection_error"
+
+
+# --- A traceback ending in a bare exception ------------------------------------------------
+
+BARE = ("Traceback (most recent call last):\n"
+        '  File "analysis/qc/run_qc.py", line 2, in <module>\n'
+        "    assert counts.sum() > 0\n"
+        "AssertionError")
+
+
+def test_a_bare_exception_signature_is_its_name() -> None:
+    assert ar.extract_error_signature("Exit code 1\n" + BARE) == "assertionerror"
+    assert ar.extract_error_signature(BARE + "\n") == "assertionerror"
+
+
+def test_a_bare_exception_names_no_lesson() -> None:
+    """Every lesson mentioning AssertionError would otherwise be blamed for any assertion."""
+    lesson = {"title": "QC counts", "rule_summary": "An AssertionError here means counts are empty."}
+    assert not ar._matched_error(lesson, "assertionerror")
+    assert ar._matched_error({"title": "x", "rule_summary": "raises keyerror: 'umi_count' early"},
+                             "keyerror: 'umi_count'")
+    assert not ar._matched_error({"title": "x", "rule_summary": "raises keyerror: 'umi_count_raw' early"},
+                                 "keyerror: 'umi_count'")
+
+
+def test_a_signature_cut_at_its_limit_still_matches_the_lesson_that_quotes_it_whole() -> None:
+    message = "ValueError: " + "the sample sheet lists lanes that the flow cell does not have " * 3
+    signature = ar.extract_error_signature("Traceback (most recent call last):\n" + message)
+    assert len(signature) == ar._SIGNATURE_MAX
+    assert ar._matched_error({"title": "x", "rule_summary": message}, signature)
+
+
+@pytest.mark.parametrize("prints_traceback,outcome", [(True, "recovered_unverifiable"),
+                                                       (False, "verified_crash_resolved")])
+def test_a_pass_that_still_prints_the_bare_traceback_earns_no_credit(repo, prints_traceback, outcome) -> None:
+    r = repo(PROSE_RULE)
+    sid = "s-bare"
+    run = {"cwd": str(r), "session_id": sid, "tool_name": "Bash", "tool_input": {"command": QC}}
+    ar.run_active_recall({**run, "hook_event_name": "PostToolUseFailure", "error": "Exit code 1\n" + BARE})
+    target = r / "analysis/qc/run_qc.py"
+    ar.run_active_recall({"cwd": str(r), "session_id": sid, "hook_event_name": "PreToolUse", "tool_name": "Edit",
+                          "tool_input": {"file_path": str(target), "old_string": "a", "new_string": "b"}})
+    target.write_text("# fixed\n", encoding="utf-8")
+    stdout = ("warning: retried after\n" + BARE + "\n" if prints_traceback else "") + "qc ok\n"
+    ar.run_active_recall({**run, "hook_event_name": "PostToolUse",
+                          "tool_response": {"stdout": stdout, "stderr": "", "interrupted": False,
+                                            "isImage": False, "noOutputExpected": False}})
+    events = (r / ".mycelium/sessions" / sid / "active-recall-events.jsonl").read_text(encoding="utf-8")
+    assert f'"event": "{outcome}"' in events, events[-600:]

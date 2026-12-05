@@ -60,7 +60,8 @@ from mycelium_locks import LockError, durable_path_lock, preflight_target  # noq
 # Schema "g4": owner terminal statuses (rejected, contradicted, invalidated, held) get their own labels.
 # Schema "g5": rebuild indexes made before the round-6 parser fixes (a leading BOM, status rules).
 # Schema "g6": an error anchor taken from prose ends with the exception message (memory_index m7).
-GLOBAL_SCHEMA_VERSION = "g6"
+# Schema "g7": error anchors keep the details that are part of the message (memory_index m8).
+GLOBAL_SCHEMA_VERSION = "g7"
 GLOBAL_TIER_DISCOUNT = 0.6
 PARENT_TIER_DISCOUNT = 0.4
 STALE_PENALTY = 0.35
@@ -1120,7 +1121,7 @@ def query_global_index(
                 """
             ):
                 a_norm = row["a_norm"]
-                if len(a_norm) >= 8 and a_norm in err_low:
+                if len(a_norm) >= 8 and mi.error_text_contains(err_low, a_norm):
                     cand = ensure_cand(row)
                     tag = f"error:{a_norm}"
                     if tag not in cand["matched_anchors"]:

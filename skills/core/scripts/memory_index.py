@@ -41,7 +41,8 @@ import markdown_fences as fences  # noqa: E402
 # m6: conventions are `##` entries, HTML comments and a leading BOM are dropped,
 #     status comes only from Status or a heading marker.
 # m7: an error anchor taken from prose ends with the exception message, not the line.
-SCHEMA_VERSION = "m7"
+# m8: ... and keeps the details that are part of the message (from 'alpha', quoted paths).
+SCHEMA_VERSION = "m8"
 
 
 def _norm_title_id(title: str) -> str:
@@ -272,28 +273,77 @@ _ERROR_PROSE_BOUNDARY_RE = re.compile(
 )
 
 
+def _quoted_spans(text: str) -> list[tuple[int, int]] | None:
+    """The quoted spans of an error message ('name', "path"), or None if a quote is left open.
+
+    A quote opens after a non-word character and closes before one, so an apostrophe inside
+    a word (can't) is neither."""
+    spans: list[tuple[int, int]] = []
+    i = 0
+    while i < len(text):
+        quote = text[i]
+        if quote in "'\"" and (i == 0 or not text[i - 1].isalnum()):
+            j = i + 1
+            while j < len(text) and not (text[j] == quote and (j + 1 == len(text) or not text[j + 1].isalnum())):
+                j += 1
+            if j >= len(text):
+                return None
+            spans.append((i, j))
+            i = j + 1
+            continue
+        i += 1
+    return spans
+
+
 def _error_anchor(text: str) -> str:
     """An error quoted in lesson prose, cut to the error itself, or "" if nothing specific is left.
 
-    The anchor must be a substring of the real error to match it, so it ends with the
-    exception message: at the closing quote of a quoted message (``KeyError: 'umi_count'``),
-    otherwise at the first prose boundary (" from ", " in ", " when ", ". ", ...). A bare
-    exception name with no message left would match every error of that type, so it is dropped.
+    The anchor must be a substring of the real error to match it, so the sentence around the
+    error is cut away at a prose boundary (" from ", " in ", " when ", " because ", " while ",
+    ". ", "; "). Nothing that can be part of the message is cut, so the details that tell one
+    error from another stay:
+    - a boundary inside a quoted span, or followed by a quoted or bracketed token, belongs to the
+      message ("cannot import name 'Widget' from 'alpha'", "... in ['x']") and is kept;
+    - a closing quote is kept, so 'umi_count' never matches 'umi_count_raw';
+    - with a quote left open, nothing is cut (a longer anchor only matches less).
+    A bare exception name with no message left would match every error of that type, so it
+    is dropped.
     """
     err = re.sub(r"\s+", " ", text).strip(" `")
     head, sep, message = err.partition(":")
     if not sep:
         return ""
     message = message.strip()
-    if message[:1] in ("'", '"'):
-        close = message.find(message[0], 1)
-        message = message[: close + 1] if close > 1 else ""
-    else:
-        cut = _ERROR_PROSE_BOUNDARY_RE.search(message)
-        message = (message[: cut.start()] if cut else message).rstrip(" .,;:'\"")
+    spans = _quoted_spans(message)
+    if spans is not None:
+        for cut in _ERROR_PROSE_BOUNDARY_RE.finditer(message):
+            inside = any(start < cut.start() < end for start, end in spans)
+            if not inside and message[cut.end():cut.end() + 1] not in ("'", '"', "[", "("):
+                message = message[: cut.start()]
+                break
+    message = message.rstrip(" .,;:")
     if len(message) < 3 or not re.search(r"[A-Za-z0-9]", message):
         return ""
     return f"{head.strip()}: {message}"
+
+
+# A match that runs on into the same word or path (umi_count -> umi_count_raw, a.csv -> a.csv.gz)
+# is another error; so is one that starts inside a word (error: -> valueerror:).
+_ERROR_RUN_ON_RE = re.compile(r"[A-Za-z0-9_]|[./\\-][A-Za-z0-9_]")
+
+
+def error_text_contains(text: str, needle: str) -> bool:
+    """Does TEXT (lowercased) contain the error NEEDLE as a whole error, not a prefix of a longer one?"""
+    start = 0
+    while needle:
+        i = text.find(needle, start)
+        if i < 0:
+            return False
+        before = text[i - 1] if i else ""
+        if not (before.isalnum() or before == "_") and not _ERROR_RUN_ON_RE.match(text, i + len(needle)):
+            return True
+        start = i + 1
+    return False
 
 
 _CAMEL_ERROR_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]{2,60}(?:Error|Exception))\b")
@@ -2661,7 +2711,7 @@ def query_index(
                 """
             ):
                 a_norm = row["a_norm"]
-                if len(a_norm) >= 8 and a_norm in err_low:
+                if len(a_norm) >= 8 and error_text_contains(err_low, a_norm):
                     cand = ensure_candidate(row)
                     tag = f"error:{a_norm}"
                     if tag not in cand["matched_anchors"]:

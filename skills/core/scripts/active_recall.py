@@ -69,6 +69,8 @@ _ERROR_SIGNAL_RE = re.compile(
 _CUSTOM_EXCEPTION_RE = re.compile(
     r"\b[A-Z][A-Za-z0-9_]{2,60}(?:Error|Exception)\b(?:\s*:|\()"
 )
+_SIGNATURE_MAX = 100
+_BARE_EXCEPTION_RE = re.compile(r"[a-z_][a-z0-9_]*")
 _TRACEBACK_HEADER_RE = re.compile(r"Traceback \(most recent call last\):")
 # A traceback's exception line: an unindented (optionally module-qualified) exception name,
 # then ": message" or nothing. The last one after the header is the exception raised.
@@ -1326,24 +1328,24 @@ def extract_error_signature(error_text: str) -> str:
         for final in _TRACEBACK_FINAL_RE.finditer(error_text, header.end()):
             pass
         if final:
-            line = f"{final.group('name')}{final.group('rest')}"
-            return re.sub(r"\s+", " ", line).strip().lower()[:100]
+            line = f"{final.group('name')}{final.group('rest') or ''}"  # a bare exception has no message
+            return re.sub(r"\s+", " ", line).strip().lower()[:_SIGNATURE_MAX]
     m = _ERROR_SIGNAL_RE.search(error_text)
     if m:
         line_start = error_text.rfind("\n", 0, m.start()) + 1
         line_end = error_text.find("\n", m.start())
         line = error_text[line_start : (line_end if line_end != -1 else len(error_text))]
-        return re.sub(r"\s+", " ", line).strip().lower()[:100]
+        return re.sub(r"\s+", " ", line).strip().lower()[:_SIGNATURE_MAX]
     cm = _CUSTOM_EXCEPTION_RE.search(error_text)
     if cm:
         line_start = error_text.rfind("\n", 0, cm.start()) + 1
         line_end = error_text.find("\n", cm.start())
         line = error_text[line_start : (line_end if line_end != -1 else len(error_text))]
-        return re.sub(r"\s+", " ", line).strip().lower()[:100]
+        return re.sub(r"\s+", " ", line).strip().lower()[:_SIGNATURE_MAX]
     for ln in error_text.splitlines():
         s = re.sub(r"\s+", " ", ln).strip()
         if len(s) >= 8 and not _HOST_STATUS_LINE_RE.match(s):
-            return s.lower()[:100]
+            return s.lower()[:_SIGNATURE_MAX]
     return ""
 
 
@@ -2375,10 +2377,14 @@ def _matched_error(match: dict[str, Any], error_signature: str) -> bool:
     """Did this lesson match the failure's error itself (not only its path or command)?"""
     if any(str(r).startswith("error:") for r in (match.get("matched_by") or [])):
         return True
-    if len(error_signature) < 8:
+    if len(error_signature) < 8 or _BARE_EXCEPTION_RE.fullmatch(error_signature):
+        # A bare exception name (a traceback ending "AssertionError") names no particular
+        # failure: every lesson that mentions the type would be blamed for it.
         return False
-    core = f"{match.get('title') or ''} {match.get('rule_summary') or ''}".lower()
-    return error_signature in re.sub(r"\s+", " ", core)
+    core = re.sub(r"\s+", " ", f"{match.get('title') or ''} {match.get('rule_summary') or ''}".lower())
+    if len(error_signature) >= _SIGNATURE_MAX:  # cut mid-message, so the lesson's text runs on
+        return error_signature in core
+    return mi.error_text_contains(core, error_signature)
 
 
 def _record_pending_recovery(
