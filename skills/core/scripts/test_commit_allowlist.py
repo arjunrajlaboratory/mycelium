@@ -480,6 +480,9 @@ def test_a_source_spelled_option_of_the_fixed_shape_is_kept_for_the_interpreter(
     ("git status && git qZ8xLmN3pQ7r", f"git status && git {V}"),
     ("env OMP_NUM_THREADS=2 nohup Rscript a.R", f"env OMP_NUM_THREADS=2 nohup Rscript {V}"),
     ("if test -f x; then echo; fi", f"if test -f {V}; then echo; fi"),
+    # `dvc repro` is an analysis run: the record keeps what ran, not a value.
+    ("dvc repro qZ8xLmN3pQ7r", f"dvc repro {V}"),
+    ("dvc exp run -S lr=0.1", "dvc exp run -S lr=0.1"),
 ])
 def test_a_command_word_is_kept_only_from_the_vocabulary(command: str, expected: str) -> None:
     assert lr.commit_safe_command(command, set()) == expected

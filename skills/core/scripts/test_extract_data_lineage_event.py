@@ -3147,6 +3147,92 @@ def test_runner_rejects_non_executing_forms(tmp_path: Path, command: str) -> Non
     assert _runner_detections(command, tmp_path) == [], command
 
 
+@pytest.mark.parametrize(
+    "command,expected",
+    [
+        ("dvc repro analysis/ef/dvc.yaml", "analysis/ef/dvc.yaml"),
+        ("dvc repro analysis/ef/dvc.yaml:fit", "analysis/ef/dvc.yaml"),
+        ("dvc repro -f analysis/ef", "analysis/ef/dvc.yaml"),
+        ("dvc -q repro analysis/ef/dvc.yaml", "analysis/ef/dvc.yaml"),
+        ("dvc repro", "dvc.yaml"),
+        ("dvc exp run analysis/ef/dvc.yaml -S lr=0.1", "analysis/ef/dvc.yaml"),
+        ("DVC_SITE_CACHE_DIR=/x dvc repro analysis/ef/dvc.yaml", "analysis/ef/dvc.yaml"),
+        ("dvc repro analysis/ef/dvc.yaml && python3 export.py dvc", "analysis/ef/dvc.yaml"),
+        ("dvc --wait-for-lock repro analysis/ef/dvc.yaml", "analysis/ef/dvc.yaml"),
+        ("dvc -vv repro analysis/ef/dvc.yaml", "analysis/ef/dvc.yaml"),
+        ("dvc experiments run analysis/ef/dvc.yaml", "analysis/ef/dvc.yaml"),
+        ("dvc exp run --temp --copy-paths data analysis/ef/dvc.yaml", "analysis/ef/dvc.yaml"),
+        ("dvc exp run -C data analysis/ef/dvc.yaml", "analysis/ef/dvc.yaml"),
+        ("dvc stage add -n s -d a.csv -o b.csv --run python3 x.py", "dvc.yaml"),
+        # Options may sit between the words of a nested command.
+        ("dvc exp -q run analysis/ef/dvc.yaml", "analysis/ef/dvc.yaml"),
+        ("dvc stage -q add --run -n s python3 x.py", "dvc.yaml"),
+        # With two `--cd`, DVC uses the last.
+        ("dvc --cd nowhere --cd analysis/ef repro", "analysis/ef/dvc.yaml"),
+    ],
+)
+def test_runner_dvc_reproduction_names_its_dvc_yaml(
+    tmp_path: Path, command: str, expected: str
+) -> None:
+    for name in ("dvc.yaml", "analysis/ef/dvc.yaml"):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text("stages: {}\n")
+    detections = [d for d in _runner_detections(command, tmp_path)
+                  if d[0] is None or d[0].name == "dvc.yaml"]
+    assert detections == [(tmp_path / expected, None)], command
+    assert is_analysis(command), command
+
+
+def test_runner_dvc_without_a_named_pipeline_is_still_detected(tmp_path: Path) -> None:
+    # `-P` and `-R` run more than one pipeline, even with a root dvc.yaml.
+    (tmp_path / "dvc.yaml").write_text("stages: {}\n")
+    (tmp_path / "data").mkdir()
+    for command in ("dvc repro -P", "dvc repro -P dvc.yaml", "dvc repro -R .",
+                    "dvc repro prepare", "dvc exp run --run-all --queue",
+                    # Two pipelines named: no single entry.
+                    "dvc repro dvc.yaml data"):
+        (detection,) = _runner_detections(command, tmp_path)
+        assert detection[0] is None and "DVC" in detection[1], command
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "dvc repro --dry analysis/ef/dvc.yaml",
+        "dvc repro -h",
+        "dvc --version",
+        "dvc status",
+        "dvc dag",
+        "dvc init",
+        "dvc exp show",
+        "dvc exp run --queue analysis/ef/dvc.yaml",
+        "dvc exp run --dry",
+        "echo dvc repro",
+        # argparse accepts unambiguous abbreviations and short clusters.
+        "dvc repro --dr analysis/ef/dvc.yaml",
+        "dvc exp run --que analysis/ef/dvc.yaml",
+        "dvc repro -fh analysis/ef/dvc.yaml",
+        "dvc stage add -n s -d a.csv python3 x.py",
+        # Queued experiments run later, in DVC's own workers.
+        "dvc queue start",
+        # DVC rejects an option it does not know, and runs nothing.
+        "dvc repro --no-such-option analysis/ef/dvc.yaml",
+    ],
+)
+def test_runner_dvc_rejects_non_executing_forms(tmp_path: Path, command: str) -> None:
+    # `is_analysis` is only the coarse pre-filter (it names `echo snakemake`
+    # too); the post-action decision is a proven detection.
+    (tmp_path / "dvc.yaml").write_text("stages: {}\n")
+    assert _runner_detections(command, tmp_path) == [], command
+
+
+def test_the_declared_step_exporter_is_a_managed_helper(tmp_path: Path) -> None:
+    exporter = lineage_event._EXECUTING_PLUGIN_ROOT / "skills/core/scripts/export_declared_steps.py"
+    assert exporter.is_file()
+    assert "export_declared_steps.py" in lineage_event._STATIC_MANAGED_SCRIPT_RELPATHS
+    assert _runner_detections(f"python3 {exporter} dvc", tmp_path) == []
+
+
 def test_runner_failed_conditional_branch_is_not_proven(tmp_path: Path) -> None:
     (tmp_path / "run.sh").write_text("echo hi\n")
     assert _runner_detections("false && bash run.sh", tmp_path, bash_exit=1) == []
@@ -6372,3 +6458,20 @@ def test_new_resolution_over_budget_keeps_mains_records(
     assert event["io_detection"] == "static"
     assert sorted(Path(r["path"]).name for r in event["outputs"]) == sorted(
         f"lit{i}.txt" for i in range(60))
+
+
+def test_runner_dvc_in_another_checkout_reads_nothing_there(tmp_path: Path) -> None:
+    # `dvc --cd ../peer repro` runs a sibling clone's pipeline: its dvc.yaml
+    # is not read into this checkout's record, and the run is still noted.
+    import subprocess
+
+    mine, peer = tmp_path / "mine", tmp_path / "peer"
+    for root in (mine, peer):
+        (root / "analysis" / "ef").mkdir(parents=True)
+        (root / "analysis" / "ef" / "dvc.yaml").write_text("stages: {}\n")
+    subprocess.run(["git", "init", "-q", str(mine)], check=True)
+    (detection,) = _runner_detections("dvc --cd ../peer repro analysis/ef/dvc.yaml", mine)
+    assert detection[0] is None and "DVC" in detection[1]
+    # Inside the checkout, `--cd` still names the pipeline.
+    (inside,) = _runner_detections("dvc --cd analysis/ef repro", mine)
+    assert inside[0] == mine / "analysis" / "ef" / "dvc.yaml"

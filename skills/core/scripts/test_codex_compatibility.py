@@ -1190,14 +1190,14 @@ def test_codex_post_tool_use_uses_nested_context(tmp_path):
     assert (repo / ".mycelium" / "mycelium-reminded.tmp").is_file()
 
 
-def _post_action_context(repo: Path) -> str:
+def _post_action_context(repo: Path, command: str = "python analysis.py") -> str:
     result = _run_hook(
         "mycelium-post-action.sh",
         repo,
         {
             "cwd": str(repo),
             "tool_name": "Bash",
-            "tool_input": {"command": "python analysis.py"},
+            "tool_input": {"command": command},
             "turn_id": "turn-wf",
         },
     )
@@ -5053,3 +5053,47 @@ def test_codex_session_in_a_subproject_records_its_own_living_folder(
 
     assert stop.returncode == 0, stop.stderr
     assert _stop_blocked(stop) is blocked, stop.stdout
+
+
+def test_post_action_asks_for_the_declared_step_export_after_dvc(tmp_path):
+    # Snakemake exports from its own onsuccess handler; a DVC run needs the
+    # exporter afterwards, and a session that skipped the guide must hear it.
+    repo = _repo(tmp_path)
+    (repo / ".living" / "workflow.json").write_text(
+        '{"workflow": {"tool": "dvc"}}\n', encoding="utf-8")
+    (repo / "analysis" / "ef").mkdir(parents=True)
+    (repo / "analysis" / "ef" / "dvc.yaml").write_text("stages: {}\n", encoding="utf-8")
+
+    def context_for(command: str) -> str:
+        # Once the bookkeeping reminder has fired, a call may add nothing.
+        result = _run_hook("mycelium-post-action.sh", repo, {
+            "cwd": str(repo), "tool_name": "Bash", "tool_input": {"command": command},
+            "turn_id": "turn-wf"})
+        assert result.returncode == 0, result.stderr
+        if not result.stdout.strip():
+            return ""
+        return json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
+
+    context = context_for("dvc repro analysis/ef/dvc.yaml")
+    assert "DECLARED STEPS" in context
+    assert "export_declared_steps.py" in context and " dvc" in context
+    # The line is not used up by the once-per-cycle reminder.
+    assert "DECLARED STEPS" in context_for("dvc repro analysis/ef/dvc.yaml")
+    assert "DECLARED STEPS" not in context_for(
+        'dvc repro analysis/ef/dvc.yaml && python3 '
+        '"$(cat .mycelium/plugin-root)/skills/core/scripts/export_declared_steps.py" dvc')
+    assert "DECLARED STEPS" not in context_for("python analysis.py")
+    assert "DECLARED STEPS" in context_for("dvc --cd analysis/ef repro")
+    # A venv's DVC called by path is still DVC (seen in a live session).
+    assert "DECLARED STEPS" in context_for("/opt/env/bin/dvc repro analysis/ef/dvc.yaml")
+    assert "DECLARED STEPS" in context_for("./venv/bin/dvc repro analysis/ef/dvc.yaml")
+    assert "DECLARED STEPS" in context_for(
+        '"/opt/Project Files/.venv/bin/dvc" repro analysis/ef/dvc.yaml')
+    assert "DECLARED STEPS" in context_for("'dvc' repro analysis/ef/dvc.yaml")
+    # Past the analysis gate, so the text match itself must refuse these.
+    assert "DECLARED STEPS" not in context_for(
+        'python analysis.py && echo "/opt/env/bin/notdvc repro analysis/ef/dvc.yaml"')
+    assert "DECLARED STEPS" not in context_for(
+        'python analysis.py && cat analysis/ef/dvc.yaml')
+    # Outside the workspace the lock is stale until an experiment is applied.
+    assert "DECLARED STEPS" not in context_for("dvc exp run --temp analysis/ef/dvc.yaml")

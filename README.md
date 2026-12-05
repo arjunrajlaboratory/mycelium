@@ -200,7 +200,9 @@ or neither. With one chosen, results that are kept come from steps whose
 inputs and outputs are declared and that are run through the tool, so what a
 result depends on is stated, and only out-of-date steps rerun. The answer is
 recorded in `.living/workflow.json`; see
-[`workflow-guide.md`](skills/core/references/workflow-guide.md).
+[`workflow-guide.md`](skills/core/references/workflow-guide.md). After each
+run, the tool's own record of what each step read and wrote is exported to
+`.living/log/declared-steps/`, which Mycelium's lineage index reads.
 
 Setup also asks whether the project should use Mycelium's scientific linters
 ([`scilintr`](https://github.com/arjunrajlaboratory/scilintr) for Python and R
@@ -366,7 +368,7 @@ Mycelium ships nine hook scripts and registers the supported subset for each hos
 | Hook | Event | Purpose |
 |------|-------|---------|
 | `mycelium-health.sh` | SessionStart | Loads session resume context, refreshes INDEX.md counts, injects knowledge summaries, triggers daily knowledge audit, checks for pending cross-project transfers |
-| `mycelium-post-action.sh` | PostToolUse (shell) | Detects code execution (Python/R/Jupyter, plus shell-script, Snakemake, Slurm `sbatch`, and Nextflow runs) and injects the full 10-step post-action protocol. Debounced per work cycle. |
+| `mycelium-post-action.sh` | PostToolUse (shell) | Detects code execution (Python/R/Jupyter, plus shell-script, Snakemake, DVC, Slurm `sbatch`, and Nextflow runs) and injects the full 10-step post-action protocol. Debounced per work cycle. |
 | `mycelium-activity-tracker.sh` | PostToolUse (file edits) | Silently tracks file modifications so edit-only sessions are also enforced |
 | `mycelium-read-tracker.sh` | PostToolUse (Read) | Logs `.living/` file access for consumption telemetry |
 | `mycelium-stop-check.sh` | Stop | Serializes data-lineage consolidation, auto-finalizes session logs, blocks session end if `.living/` wasn't updated after significant work, reminds about session summary |

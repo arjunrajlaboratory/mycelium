@@ -89,6 +89,11 @@ def test_absolute_patterns_do_not_depend_on_this_machine():
     "Rscript --version",
     "R CMD INSTALL pkg",
     "snakemake -n",
+    "dvc status",
+    "dvc repro --dry",
+    "dvc repro --dr x/dvc.yaml",
+    "dvc repro -fh",
+    "dvc stage add -n s python3 x.py",
     "git status",
     "pip install -r requirements.txt",
     "ls .living/log/data-lineage/",
@@ -393,3 +398,12 @@ def test_replay_counts_events_skips_and_misses(tmp_path, monkeypatch):
     for c in cmds:
         assert c not in text
     assert list(scratch.iterdir()) == []
+
+
+@pytest.mark.parametrize("command", ["dvc repro analysis/ef/dvc.yaml", "dvc exp run",
+                                     "dvc -q repro analysis/ef/dvc.yaml",
+                                     "dvc --cd sub experiments run",
+                                     "dvc stage add -n s --run python3 x.py",
+                                     "dvc exp run --run-all --queue"])
+def test_dvc_reproduction_runs_a_pipeline(command):
+    assert replay.classify(command) == "script"

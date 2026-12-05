@@ -23,12 +23,21 @@ forward pass, linear in the command. The event keeps the command as written.
 Pipeline runners are detected too, recording their entry point as the event's
 script: a shell script run as `bash`/`sh`/`zsh run.sh` or `./run.sh`, the
 Snakefile a `snakemake` run uses (`-s`/`--snakefile`, else the default lookup),
-an `sbatch` job script, and the `main.nf` of `nextflow run`. Non-executing modes
+an `sbatch` job script, the `main.nf` of `nextflow run`, and the `dvc.yaml`
+that `dvc repro`, `dvc exp run` (`experiments run`) or `dvc stage add
+--run` runs (the first target: a file, a folder holding one, or
+`file:stage`; the one in the run directory when there is no target). DVC's
+options are read as its argparse does: any unambiguous prefix of a long
+option, and clustered short flags.
+Non-executing modes
 are not runs and are ignored, including those selected by an option's value:
 `bash -n`/`-c`/`-s`/`-D`, `--dump-strings`, `--pretty-print`, `-o noexec`, and
 any option or `-o`/`-O` name the shell would reject; snakemake dry runs, `--executor dryrun` or
 `touch`, and graph/lint/list/unlock/touch modes; `nextflow run`
-`-preview`/`-stub-run` and non-`run` subcommands; and `sbatch`
+`-preview`/`-stub-run` and non-`run` subcommands; other `dvc` commands
+(`status`, `dag`, `init`; `queue start`, whose runs happen later in DVC's
+own workers), `stage add` without `--run`, and `--dry`, help, or `--queue`
+without `--run-all`; and `sbatch`
 `--test-only`/`--help` (on the command line or in the script's `#SBATCH`
 header). Entry points and run directories follow each runner's own rules:
 Snakemake reads the Snakefile in the invocation directory and runs under
@@ -45,7 +54,9 @@ every active profile agrees. `bash script` falls back to `PATH` when the script
 is not in the cwd, as bash does. Redirection I/O numbers (`bash 2>err run.sh`)
 are consumed with their operator. When no entry file
 can be named (`sbatch --wrap`, a remote `nextflow run nf-core/<pipeline>`, a
-snakemake run with no Snakefile found) the run is still recorded, with a
+snakemake run with no Snakefile found, a DVC run over several pipelines
+(`-P`, `-R`, `--run-all`) or naming a bare stage)
+the run is still recorded, with a
 descriptive `script_source` and `io_detection: "unresolved"`. The scripts these
 runners launch internally are not visible to the hook. If static scanning
 cannot resolve any file paths, the execution is retained as unresolved with an
@@ -62,6 +73,7 @@ leaves a minimal `data_command` record instead (see
 | `skills/core/hooks/mycelium-stop-check.sh` | Registered Stop command. Runs lineage consolidation synchronously, retains state when blocked, and rotates it after Stop is accepted. |
 | `skills/core/scripts/extract_data_lineage_event.py` | Per-event extractor (called by tracker hook). |
 | `skills/core/scripts/extract_data_lineage.py` | Manifest assembler (called by stop hook). |
+| `skills/core/scripts/export_declared_steps.py` | Translates Snakemake's or DVC's own record into declared-step records (run by the workflow, never by a hook; see the workflow guide). |
 
 Both hooks resolve their Python sibling via
 `$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../scripts/<file>.py`, so they
@@ -81,6 +93,8 @@ UUID fallback if mycelium hasn't recorded an active session):
 .living/
   log/
     data-lineage/<sid>.json                 # consolidated manifest
+    declared-steps/dvc/<dvc.yaml path>.json # declared workflow steps (committed),
+    declared-steps/snakemake/<rule>.json    #   one per workflow file or rule
     .data-lineage-status-<sid>.json         # status sentinel (20-file cap)
 ```
 
@@ -719,9 +733,54 @@ python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/lineage_index.py" quer
 python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/lineage_index.py" query --event <event_id>
 ```
 
-**Sources.** It reads every manifest and every local observation store.
-Observation stores include edit-tool observations (Write, Edit, apply_patch
-by path) and Bash calls no event referenced.
+**Sources.** It reads every manifest, every local observation store, and
+every declared-step record. Observation stores include edit-tool
+observations (Write, Edit, apply_patch by path) and Bash calls no event
+referenced.
+
+**Declared steps.** In a repository that runs its analysis through
+Snakemake or DVC (`workflow-guide.md`), `export_declared_steps.py` writes
+one record per DVC workflow file (`.living/log/declared-steps/dvc/`, the
+URL-encoded `dvc.yaml` path) or Snakemake rule (`.../snakemake/<rule>.json`)
+from the tool's own record: each step and its analysis, and each input and
+output with its sha256, size and
+`hash_status` (`matches-run` when the tool recorded the same content for
+the run; `at-export` when it kept nothing to compare; `changed-since-run`,
+`missing`, `directory` and a few others carry no usable hash). Each step is
+an event `declared:<step_id>` of kind `declared_step`, with
+`workflow: {tool, step, file}`. Only `matches-run` and `at-export` hashes
+reach the index (`hash_origin` `declared-tool-verified` or
+`declared-at-export`):
+
+- a declared input is a read with `source: "declared"` (a `linked` or
+  `missing` one too, with no hash; a path that is not a repository path,
+  such as an `unresolved` templated one, is left out);
+- a declared output with the same bytes as an observed write at its path
+  is joined to that write, which keeps its observed evidence and gains
+  `declared_steps`, each with its `declared_hash_origin`. Only when one
+  observed call wrote those bytes there, and that call's recorded event ran
+  the tool (its script is a `dvc.yaml`, a Snakefile or a `.smk` file):
+  otherwise nothing says which call was the step's run (a `cp` of a
+  collaborator's output writes the same bytes), and the declaration stays
+  a write of its own. Even
+  one such call is only a content match (it may have copied a
+  collaborator's file), so `query --event` lists it under
+  `matching_writes`, apart from the step's own `writes`;
+- a declared output no observation saw (a cluster job, a run in another
+  clone) is a write with `evidence: "declared"`. Like an inferred write it
+  has no order: it supersedes nothing, its own status is `unknown`
+  (`declared-write`), and an observed write at the same path with other
+  bytes becomes `unknown` (`order-unproven`), since either may be the
+  later one.
+
+The step's event lists every output it declares under `declared_outputs`,
+hash or not (a folder, a file changed since the run), and a path query for
+such an output names the step under `declared_outputs`. A digest that is
+not 64 hex characters counts as no hash. An unreadable or
+malformed record, or a record folder reached through a symbolic link (never
+followed), is an informational gap (`declared-record-unreadable`,
+`declared-record-invalid`, `declared-records-linked`): what it held is
+missing from the answer, but it clouds no verdict.
 
 **Writes.** These come from observations, one set per call. A manifest
 committed from another checkout contributes readers but never writes.
@@ -731,7 +790,7 @@ committed from another checkout contributes readers but never writes.
 - a **record** status: `current-in-record`, `superseded` (naming the
   superseding call), `superseded-unverified`, or `unknown` with reasons
   (`order-unproven`, `gap`, `unwatched-path`, `write-hash-unknown`,
-  `inferred-write`, …);
+  `inferred-write`, `declared-write`, …);
 - a separate **disk** result: `match`, `differs`, `missing`, `unverified`.
 
 The headline is `current` only when both agree. Supersession needs journal
