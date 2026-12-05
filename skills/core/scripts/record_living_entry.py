@@ -562,7 +562,9 @@ def record_global_learning(
     if raw_dom not in VALID_GLOBAL_DOMAINS and not _GLOBAL_DOMAIN_RE.match(raw_dom):
         raise ValueError(f"Invalid global --domain {domain!r}")
 
-    target_dir = global_dir if global_dir is not None else (Path.home() / ".mycelium" / "knowledge")
+    # Same resolution as promotion: --global-dir, then MYCELIUM_GLOBAL_KNOWLEDGE_DIR /
+    # MYCELIUM_KNOWLEDGE_DIR, then ~/.mycelium/knowledge.
+    target_dir = fr.global_knowledge_dir_candidate(global_dir)
     if target_dir.is_symlink():
         raise LockError(f"Refusing symlinked global knowledge directory: {target_dir}")
     if target_dir.parent.is_symlink():

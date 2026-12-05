@@ -106,6 +106,14 @@ def test_global_learning_append_keeps_a_concurrent_printf_append(tmp_path: Path,
     assert "Appended by printf" in text and "Second global" in text
 
 
+def test_global_learning_default_dir_honours_knowledge_dir_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    kdir = tmp_path / "custom-knowledge"
+    monkeypatch.setenv("MYCELIUM_KNOWLEDGE_DIR", str(kdir))
+    res = rle.record_global_learning(None, domain="python-patterns", title="Env dir", what="w.", evidence="e.", when_useful="u.")
+    assert Path(res["path"]).parent == kdir.resolve()
+    assert not (tmp_path / "home" / ".mycelium").exists()
+
+
 def test_append_keeps_bom_mode_and_missing_final_newline(tmp_path: Path) -> None:
     living = _living(tmp_path)
     target = living / "learnings.md"
