@@ -15,9 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ignore and no declared step's record lists with those bytes: export a
   declared run not yet exported, produce a kept result through a rule or
   stage, or ignore scratch such as logs and benchmarks. It never blocks,
-  skips the workflow files and Mycelium's own, says nothing when it cannot
-  judge (a write seen alongside another command, a moved file, a file
-  changed since it was written, an unreadable or missing record), and names
+  skips the workflow files, environment lockfiles and Mycelium's own, says
+  nothing when it cannot judge (a write seen alongside another command, a
+  moved file, a file changed since it was written, an unreadable record, or
+  a record git tracks that this checkout lacks), and names
   each file once at the same content.
 - **Declared workflow steps reach Mycelium's lineage record.** In a
   repository that runs its analysis through Snakemake or DVC,

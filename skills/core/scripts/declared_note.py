@@ -14,7 +14,8 @@ same file at the same content is never named again (``--seen``).
 
 What counts as a written file, conservatively:
 
-- a ``created``, ``modified`` or ``rewritten`` change, with its sha256, in
+- a ``created`` or ``modified`` change (a ``rewritten`` one keeps the same
+  bytes, so it never counts), with its sha256, in
   an observation the observer saw alone (``no-known-overlap``): the last
   one for each path. A later ``deleted`` change, a write in an overlapping
   or background observation, or the path's appearance in a rename
@@ -73,7 +74,11 @@ from access_note import (  # noqa: E402 — shared bounded reads and seen cache
 WRITE_KINDS = ("created", "modified", "rewritten")
 EXCLUDED_TOP = frozenset({".living", ".mycelium", ".git", ".snakemake", ".dvc",
                           ".agents", ".claude", ".codex", ".gemini"})
-EXCLUDED_NAMES = frozenset({"dvc.yaml", "dvc.lock", "snakefile", ".gitignore", ".dvcignore"})
+EXCLUDED_NAMES = frozenset({"dvc.yaml", "dvc.lock", "snakefile", ".gitignore", ".dvcignore",
+                            # Environment lockfiles a `uv run` or `pixi run` may
+                            # refresh: neither a result nor scratch to ignore.
+                            "uv.lock", "pixi.lock", "poetry.lock", "renv.lock",
+                            "pdm.lock", "conda-lock.yml", "package-lock.json"})
 EXCLUDED_SUFFIXES = (".dvc", ".smk")
 VOUCHING = frozenset({"matches-run", "at-export"})
 RECORD_DIR = Path(".living/log/declared-steps")

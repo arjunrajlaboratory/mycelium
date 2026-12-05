@@ -307,7 +307,8 @@ through a rule or stage, run it, and export), or scratch, including a
 rule's `log:` or `benchmark:` file, which the records do not list (add it
 to `.gitignore`). The note is advice and never blocks. It skips ignored
 files, the tools' own files (`dvc.yaml`, `dvc.lock`, `*.dvc`, Snakefiles,
-`*.smk`, `.snakemake/`, `.dvc/`) and Mycelium's, and anything it cannot
+`*.smk`, `.snakemake/`, `.dvc/`), environment lockfiles such as `uv.lock`
+and `pixi.lock`, and Mycelium's, and anything it cannot
 judge: a write seen alongside another command, a moved file, a file changed
 since it was written, or a declared record it cannot read or that this
 checkout leaves out. A file is named once at the same content.

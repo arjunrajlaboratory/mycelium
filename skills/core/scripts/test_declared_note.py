@@ -381,6 +381,16 @@ def test_snakefile_in_any_spelling_is_bookkeeping(tmp_path):
     assert _note(repo, _manifest(repo, _obs(1, created=changes))) == []
 
 
+def test_environment_lockfiles_are_not_named(tmp_path):
+    repo = _repo(tmp_path, "snakemake")
+    changes = [_write(repo, rel, b"lock\n") for rel in
+               ("uv.lock", "envs/pixi.lock", "analysis/fit/renv.lock")]
+    kept = _write(repo, "analysis/fit/outputs/means.csv", b"x\n")
+    lines = _note(repo, _manifest(repo, _obs(1, created=changes + [kept])))
+    assert lines and "1 file(s)" in lines[0] and "means.csv" in lines[0]
+    assert not any(".lock" in line for line in lines)
+
+
 def test_ignored_name_with_a_carriage_return_stays_ignored(tmp_path):
     repo = _repo(tmp_path)
     (repo / ".gitignore").write_text("scratch*\n")
