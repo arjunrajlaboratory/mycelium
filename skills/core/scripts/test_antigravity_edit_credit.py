@@ -192,29 +192,25 @@ def test_failed_edit_earns_no_credit(agy):
     assert outcomes(repo) == ["recovered_without_change"], events(repo)
 
 
-def test_writing_an_output_file_earns_no_credit(agy):
+@pytest.mark.parametrize(("rel", "expected"), [
+    # As on Claude, where an Edit of results/summary.csv is a change
+    # (test_rerun_rewriting_a_snapshotted_file_is_not_its_own_fix): the "program output
+    # earns no credit" rule covers shell redirects and pipes only.
+    ("results/x.csv", "verified_crash_resolved"),
+    ("sub/clean_weights.py", "verified_crash_resolved"),
+    # Mycelium's own files are never a fix.
+    (".mycelium/scratch.json", "recovered_without_change"),
+])
+def test_written_file_is_a_change_like_a_claude_edit(agy, rel, expected):
     repo, payload, db, seen = agy
     pre(payload, 1)
     run(repo, payload, db, 1, 1, f"{NAN}\n")
     pre(payload, 2)
-    write(repo, payload, db, 2, "results/x.csv")
+    write(repo, payload, db, 2, rel)
     pre(payload, 3)
     run(repo, payload, db, 3, 0, "3 passed\n")
     cli_host("Stop", stop(payload, initialNumSteps=4))
-    assert outcomes(repo) == ["recovered_without_change"], events(repo)
-
-
-def test_writing_a_project_file_earns_credit(agy):
-    """Positive control for the output rule: a new source file is a change."""
-    repo, payload, db, seen = agy
-    pre(payload, 1)
-    run(repo, payload, db, 1, 1, f"{NAN}\n")
-    pre(payload, 2)
-    write(repo, payload, db, 2, "sub/clean_weights.py")
-    pre(payload, 3)
-    run(repo, payload, db, 3, 0, "3 passed\n")
-    cli_host("Stop", stop(payload, initialNumSteps=4))
-    assert outcomes(repo) == ["verified_crash_resolved"], events(repo)
+    assert outcomes(repo) == [expected], events(repo)
 
 
 def test_nothing_is_forwarded_when_the_repository_opted_out(agy):

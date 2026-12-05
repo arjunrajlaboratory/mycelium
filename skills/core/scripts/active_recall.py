@@ -878,29 +878,6 @@ def _path_inside_repo(raw: str, repo_root: Path | None, cwd: str | Path | None) 
     return rel
 
 
-# Folders that hold a program's results. A verified after-the-fact edit there (an
-# Antigravity write_file of results/x.csv) is an output, not a fix: it never makes a later
-# pass of a failed command read as fixed. Claude and Codex edits are judged by their
-# before-snapshots, as before (a snapshotted file that changed counts wherever it is).
-_OUTPUT_DIR_NAMES = frozenset({"results", "outputs", "output", "figures", "figs", "plots"})
-
-
-def is_output_location(rel: str) -> bool:
-    """True for a repo-relative path inside a results folder (or `data/processed/`)."""
-    low = rel.replace("\\", "/").lower()
-    return any(part in _OUTPUT_DIR_NAMES for part in low.split("/")[:-1]) or low.startswith("data/processed/")
-
-
-def edit_change_paths(
-    tool_name: str,
-    tool_input: dict[str, Any],
-    repo_root: Path | None = None,
-    cwd: str | Path | None = None,
-) -> list[str]:
-    """The project files an edit tool changes that can count as a fix (no output files)."""
-    return [rel for rel in edit_target_paths(tool_name, tool_input, repo_root, cwd) if not is_output_location(rel)]
-
-
 def edit_target_paths(
     tool_name: str,
     tool_input: dict[str, Any],
@@ -2855,7 +2832,8 @@ def _verified_edit(payload: dict[str, Any], parsed: dict[str, Any], repo_root: P
 
     Only an adapter that learns of edits after the fact sets ``mycelium_verified_edit``
     (it forwards only edits its native step store proves done); Claude and Codex edits
-    are judged by their before-snapshots instead. Internal and output files never count.
+    are judged by their before-snapshots instead. Any project file counts, as a changed
+    snapshot does there; internal files (`.living/`, `.mycelium/` and the like) never do.
     """
     tool_name = parsed.get("tool_name") or str(payload.get("tool_name") or "")
     resp = payload.get("tool_response")
@@ -2864,7 +2842,7 @@ def _verified_edit(payload: dict[str, Any], parsed: dict[str, Any], repo_root: P
         return False
     if resp.get("mycelium_verified_edit") is not True or resp.get("success") is not True:
         return False
-    return bool(edit_change_paths(tool_name, tool_input, repo_root, parsed.get("cwd") or None))
+    return bool(edit_target_paths(tool_name, tool_input, repo_root, parsed.get("cwd") or None))
 
 
 def run_active_recall(

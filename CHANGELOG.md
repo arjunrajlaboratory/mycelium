@@ -122,9 +122,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     edit it has verified succeeded (the native step store on the App and agy, a
     finished edit call on the IDE) as a change, in step order with the failures
     and re-runs: a failure, then an edit, then the identical command passing
-    earns credit; an edit before the failure, a failed edit, or a write into a
-    results folder (`results/`, `outputs/`, `figures/`, `data/processed/` and
-    similar) does not. Its adapter reads a command step's exit status from
+    earns credit; an edit before the failure or a failed edit does not. As on
+    Claude and Codex, any project file the agent edits counts as a change, a
+    results file included; only output a program writes through a shell
+    redirect or pipe is excluded. Its adapter reads a command step's exit status from
     the host's own `Command exited with code N.` line at the head of the
     transcript record (never from the program's output), and the command and
     working directory from its own record of that step (the native step store

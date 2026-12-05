@@ -1515,8 +1515,8 @@ def _dispatch(event, payload, plugin_root, host):
                 fact (the transcript and the native step store), so they reach recall here,
                 in step order, each step once: a failure at step i, a verified edit at
                 j > i and the identical command passing at k > j earn credit as they would
-                on Claude; an edit before the failure, a failed edit (never verified) or a
-                write into a results folder does not. Each kind keeps its own cursor in the
+                on Claude; an edit before the failure or a failed edit (never verified)
+                does not. Each kind keeps its own cursor in the
                 turn, so a re-entered hook never forwards a step twice; an edit verified
                 only after a later pass was forwarded is skipped (no credit, never a guess).
                 """
