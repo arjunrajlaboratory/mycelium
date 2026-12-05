@@ -15,8 +15,8 @@ import argparse
 import hashlib
 import heapq
 import json
-import math
 import os
+import signal
 import stat as stat_module
 import subprocess
 import tempfile
@@ -72,6 +72,12 @@ UNTRACKED_TOTAL_FILE_CAP = 2_000
 # for those recounts; a directory still uncounted then is capped. Override with
 # MYCELIUM_UNTRACKED_COUNT_BUDGET_MS.
 UNTRACKED_COUNT_BUDGET_MS = 250
+# At Stop a directory the snapshot expanded is recounted past that budget, so
+# running out of it never reads as a change, but under this timeout of its
+# own: a recount slower than this means the directory grew a large tree, and
+# it is treated as over the cap. Override with
+# MYCELIUM_UNTRACKED_EXPANDED_RECOUNT_TIMEOUT_MS.
+UNTRACKED_EXPANDED_RECOUNT_TIMEOUT_MS = 2_000
 LIVING_FILES = ("learnings.md", "decisions.md", "conventions.md")
 
 
@@ -306,9 +312,9 @@ def _count_untracked_dir(
     with git, whose listing is read as it arrives and abandoned past ``limit``.
     git walks such a directory's unignored files before it prints anything
     (it skips ignored directories), so these counts share one time budget,
-    ending at ``deadline`` (a ``time.monotonic()`` value; ``math.inf`` for
-    none). A directory still uncounted then returns ``_OUT_OF_TIME``, which
-    callers must not read as a change in the directory.
+    ending at ``deadline`` (a ``time.monotonic()`` value). A directory still
+    uncounted then returns ``_OUT_OF_TIME``; git and anything it started are
+    killed as a group.
     """
     raw = _count_dir_entries(repo_root / rel_dir, limit)
     if raw is not None:
@@ -332,9 +338,21 @@ def _count_untracked_dir(
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             env=_git_env(),
+            start_new_session=hasattr(os, "killpg"),
         )
     except OSError:
         return None
+
+    def _kill() -> None:
+        # A child that kept the output pipe open would block the read below.
+        try:
+            if hasattr(os, "killpg"):
+                os.killpg(process.pid, signal.SIGKILL)
+            else:
+                process.kill()
+        except OSError:
+            pass
+
     count = 0
     over = False
     assert process.stdout is not None
@@ -343,11 +361,10 @@ def _count_untracked_dir(
 
     def _expire() -> None:
         timed_out.append(True)
-        process.kill()
+        _kill()
 
-    timer = threading.Timer(timeout, _expire) if timeout != math.inf else None
-    if timer is not None:
-        timer.start()
+    timer = threading.Timer(timeout, _expire)
+    timer.start()
     try:
         while True:
             block = process.stdout.read(65536)
@@ -358,10 +375,9 @@ def _count_untracked_dir(
                 over = True
                 break
     finally:
-        if timer is not None:
-            timer.cancel()
+        timer.cancel()
         if over:
-            process.kill()
+            _kill()
         process.stdout.close()
         returncode = process.wait()
     if over:
@@ -546,6 +562,9 @@ def read_worktree_state_bounded(
     count_budget_s = _env_int(
         "MYCELIUM_UNTRACKED_COUNT_BUDGET_MS", UNTRACKED_COUNT_BUDGET_MS
     ) / 1000
+    recount_timeout_s = _env_int(
+        "MYCELIUM_UNTRACKED_EXPANDED_RECOUNT_TIMEOUT_MS", UNTRACKED_EXPANDED_RECOUNT_TIMEOUT_MS
+    ) / 1000
 
     baseline_overflow = baseline_overflow or {}
     known_untracked_overflow = {
@@ -650,16 +669,19 @@ def read_worktree_state_bounded(
 
     # Whether the recount budget lasts must not change what Stop reports: a
     # directory keeps its snapshot form unless a count proves it crossed
-    # dir_cap. Hence an expanded one is recounted without the budget (it was
-    # small at the snapshot), and one capped for the budget stays capped.
+    # dir_cap. Hence an expanded one is recounted past the budget (it was
+    # small at the snapshot) under its own timeout, and one capped for the
+    # budget stays capped.
     # 1. Directories expanded at the snapshot stay expanded unless they exceed dir_cap.
     prior_expanded = sorted((p, r) for p, r in candidate_dirs if p in expanded_prefixes)
     new_candidates = sorted((p, r) for p, r in candidate_dirs if p not in expanded_prefixes)
     for path, rel_dir in prior_expanded:
         count = _count_untracked_dir(repo_root, rel_dir, dir_cap, count_deadline)
         if count is _OUT_OF_TIME:
-            count = _count_untracked_dir(repo_root, rel_dir, dir_cap, math.inf)
-        if count is None:
+            count = _count_untracked_dir(
+                repo_root, rel_dir, dir_cap, time.monotonic() + recount_timeout_s
+            )
+        if count is None or count is _OUT_OF_TIME:
             overflow_dirs[path] = _overflow_entry(rel_dir, "dir_cap", "untracked_dir")
         else:
             kept_dirs.append(rel_dir)

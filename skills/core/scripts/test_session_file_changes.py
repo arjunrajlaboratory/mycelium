@@ -641,6 +641,39 @@ def test_slow_status_or_spent_recount_budget_never_invents_changes(
     assert collect_changes(repo, capped) == []
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="uses sh and process groups")
+def test_stop_recount_of_an_expanded_dir_is_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A directory the snapshot expanded is recounted at Stop past the shared
+    # budget, but under its own timeout: a recount that stalls (a tree that
+    # grew huge) is killed with any children and the directory is reported.
+    import session_file_changes as sfc
+
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    repo = _repo(tmp_path)
+    _ignored_venv_project(repo)
+    baseline = build_snapshot(repo)
+    assert baseline["overflow_dirs"] == {}
+
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_COUNT_BUDGET_MS", "0")
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_EXPANDED_RECOUNT_TIMEOUT_MS", "300")
+    real_popen = subprocess.Popen
+
+    def stalling_popen(args, *rest, **kwargs):
+        if isinstance(args, list) and "ls-files" in args and args[-2:] == ["--", "proj"]:
+            # sh's child keeps git's output open: only a group kill ends it.
+            args = ["sh", "-c", 'sleep 10 & wait; exec "$@"', "sh", *args]
+        return real_popen(args, *rest, **kwargs)
+
+    monkeypatch.setattr(sfc.subprocess, "Popen", stalling_popen)
+    started = time.monotonic()
+    changes = collect_changes(repo, baseline)
+    elapsed = time.monotonic() - started
+    assert changes == ["proj/"]
+    assert elapsed < 5, elapsed
+
+
 @pytest.mark.parametrize("vanishes", ["new", "kept"])
 def test_untracked_dir_vanishing_after_status_does_not_crash(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, vanishes: str
