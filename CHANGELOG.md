@@ -298,6 +298,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The post-action protocol now reaches the agent after an edit.** An edit
+  opened the work cycle, so when the agent then ran its analysis, the
+  post-action hook decided the cycle was already open and stayed silent. In
+  the most common flow (edit a script, then run it) the protocol never
+  appeared. It is now shown once per work cycle, on the first analysis run,
+  whether an edit or a run opened the cycle, on Claude Code, Codex and
+  Antigravity.
+- **Antigravity step status is read by the hosts' own names.** The App and
+  agy store a step status from the same list (pending, running, done,
+  cleared, cancelled, error, and others). Only done counts as finished, as
+  before. Steps the App cleared from old history, cancelled steps and
+  failed steps are now reported as unverified, with the reason. Pending,
+  generating, waiting and queued steps are treated as still running.
+  `doctor` counts the status values it finds and warns about any it does
+  not know, so a host update that adds one is noticed.
+
 - **Review fixes for the SessionStart, memory, recall and auto-lint work.**
   - **Auto-lint never runs repository code.** R linting used to start
     `Rscript` in the edited repository, so a cloned repository that
