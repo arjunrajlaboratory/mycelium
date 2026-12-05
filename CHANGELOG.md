@@ -300,8 +300,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     next time, and indexes built before this release rebuild once. Finding
     IDs are unique across topic files.
   - **The global knowledge store keeps projects private.** Promotion refuses
-    an entry that contains any absolute path and no longer writes project
-    names into global entries. Scanning sibling projects needs the
+    an entry that contains a data path (anything but exact system paths such
+    as `/dev/null` or `/usr/bin/env`) and no longer writes project names into
+    global entries. Scanning sibling projects needs the
     federation opt-in. A git worktree no longer treats its own main checkout
     as a parent project. The agent asks the user before passing `--confirm`.
   - **Active recall credits and blames correctly.** A command longer than
