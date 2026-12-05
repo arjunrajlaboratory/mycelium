@@ -322,7 +322,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Recall blames a lesson that names a Python error in plain prose.** A
   traceback's error is now read from its last line (`KeyError: 'umi_count'`)
   rather than its header, and an error quoted in a lesson's text ends at the
-  error message. Before, a repeated failure that a lesson described in a
+  error message (an error the lesson writes in a code span is kept whole).
+  Before, a repeated failure that a lesson described in a
   sentence was never matched to it, so the lesson never escalated. Host status
   lines such as "exit code 1" no longer count as an error to match. Recall
   indexes rebuild once.
@@ -330,7 +331,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   App or agy reports a command as cancelled, failed, cleared or still in
   progress, the unverified provenance record and the session log say so,
   instead of reporting missing evidence. This includes a command that was
-  killed or interrupted before its post-tool hook ran.
+  killed or interrupted before its post-tool hook ran, including when the
+  turn itself ends cancelled.
 - **Antigravity sends each queued reminder once.** agy and the App record an
   injected reminder as a system message, which Mycelium did not accept as
   proof of delivery, so the full reminder was sent again before every model

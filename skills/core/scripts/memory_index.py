@@ -43,7 +43,8 @@ import markdown_fences as fences  # noqa: E402
 # m7: an error anchor taken from prose ends with the exception message, not the line.
 # m8: ... and keeps the details that are part of the message (from 'alpha', quoted paths).
 # m9: ... and ends at a quoted value that the lesson's prose follows ('batch' means ...).
-SCHEMA_VERSION = "m9"
+# m10: ... only when clear explanation follows it, and an error in a code span stays whole.
+SCHEMA_VERSION = "m10"
 
 
 def _norm_title_id(title: str) -> str:
@@ -274,10 +275,15 @@ _ERROR_PROSE_BOUNDARY_RE = re.compile(
 )
 
 
-# What may follow a quoted value inside an exception message (see _error_anchor).
-_MESSAGE_GOES_ON_RE = re.compile(
-    r"\s*(?:->\s*)?(?:[^\s'\"\[(]+\s+){0,4}['\"\[(]"
-    r"|\s+(?:object|codec)\b|\s+is\s+not\b|\s+not\s+in\b"
+# Words after a quoted value that are clearly the lesson explaining the error, not more of its
+# message (see _error_anchor). Message words ("is", "was", "has", "must", "object", "not",
+# "to", "before", "after", "prior") are not here: "name 'label' is assigned to before global
+# declaration" and "name 'label' is used prior to global declaration" are different errors.
+_PROSE_AFTER_VALUE_RE = re.compile(
+    r",?\s+(?:means?|meant|meaning|which|happens|indicates|implies|signals|suggests|tells|shows|"
+    r"appears|occurs|arises|comes|usually|typically|often|whenever|when|because|if|unless|"
+    r"(?:is|was|gets|got)\s+(?:raised|thrown|caused|reported|printed))\b",
+    re.IGNORECASE,
 )
 
 
@@ -303,7 +309,7 @@ def _quoted_spans(text: str) -> list[tuple[int, int]] | None:
     return spans
 
 
-def _error_anchor(text: str) -> str:
+def _error_anchor(text: str, literal: bool = False) -> str:
     """An error quoted in lesson prose, cut to the error itself, or "" if nothing specific is left.
 
     The anchor must be a substring of the real error to match it, so the sentence around the
@@ -313,9 +319,12 @@ def _error_anchor(text: str) -> str:
     - a boundary inside a quoted span, or followed by a quoted or bracketed token, belongs to the
       message ("cannot import name 'Widget' from 'alpha'", "... in ['x']") and is kept;
     - a closing quote is kept, so 'umi_count' never matches 'umi_count_raw';
-    - a quoted value ends the message unless the message's own grammar goes on after it, so
-      "KeyError: 'batch' means the manifest skipped it" is "KeyError: 'batch'";
+    - a quoted value ends the message only when clear explanation follows it, so
+      "KeyError: 'batch' means the manifest skipped it" is "KeyError: 'batch'" but "name 'label'
+      is assigned to before global declaration" stays whole;
     - with a quote left open, nothing is cut (a longer anchor only matches less).
+    A LITERAL error (one the lesson wrote in a code span) is the lesson's own copy of the
+    message and is kept whole.
     A bare exception name with no message left would match every error of that type, so it
     is dropped.
     """
@@ -324,22 +333,19 @@ def _error_anchor(text: str) -> str:
     if not sep:
         return ""
     message = message.strip()
-    spans = _quoted_spans(message)
+    spans = None if literal else _quoted_spans(message)
     if spans is not None:
         for _, end in spans:
-            # After a quoted value the message goes on only in its own grammar: words linking it
-            # to the next quoted or bracketed value ("from 'alpha'", "and 'str'", "has no
-            # attribute 'x'", "(path)"), or Python's own phrasing after a type ("'NoneType'
-            # object is not ..."). Anything else ("'batch' means ...") is the lesson's prose.
-            # A value that closes a list or call ("['sample_column']") keeps its brackets.
+            # Cut after a quoted value only where the lesson clearly starts explaining it
+            # ("'batch' means ..."); anything else may be more of the message, and a longer
+            # anchor only matches less. A value that closes a list or call
+            # ("['sample_column']") keeps its brackets.
             stop = end + 1
             while stop < len(message) and message[stop] in ")]}":
                 stop += 1
-            rest = message[stop:]
-            if not rest.strip(" .,;:") or _MESSAGE_GOES_ON_RE.match(rest):
-                continue
-            message = message[:stop]
-            break
+            if _PROSE_AFTER_VALUE_RE.match(message, stop):
+                message = message[:stop]
+                break
         for cut in _ERROR_PROSE_BOUNDARY_RE.finditer(message):
             inside = any(start < cut.start() < end for start, end in spans)
             if not inside and message[cut.end():cut.end() + 1] not in ("'", '"', "[", "("):
@@ -818,7 +824,12 @@ def extract_anchors(
                 add("symbol", tok, tok.lower())
 
     for m in _ERROR_LINE_RE.finditer(no_urls):
-        err = _error_anchor(m.group(0))
+        # Inside a code span (an odd number of backticks earlier on its line, and the match
+        # ends at the closing one) the error is the lesson's literal copy: keep it whole.
+        line_start = no_urls.rfind("\n", 0, m.start()) + 1
+        literal = (no_urls[m.end():m.end() + 1] == "`"
+                   and no_urls.count("`", line_start, m.start()) % 2 == 1)
+        err = _error_anchor(m.group(0), literal)
         if len(err) >= 8:
             add("error", err, err.lower())
 

@@ -286,6 +286,37 @@ def test_the_import_pair_still_never_cross_matches() -> None:
     assert not mi.error_text_contains(IMPORT_BETA.lower() + " (/opt/beta/__init__.py)", alpha)
 
 
+LABEL_ASSIGNED = "SyntaxError: name 'label' is assigned to before global declaration"
+LABEL_USED = "SyntaxError: name 'label' is used prior to global declaration"
+
+
+def label_traceback(message: str) -> str:
+    return ('  File "analysis/qc/run_qc.py", line 9\n    global label\n    ^^^^^^^^^^^^\n' + message)
+
+
+@pytest.mark.parametrize("lesson", [
+    f"- **Rule:** Python stops with `{LABEL_ASSIGNED}`; move the global line up.\n",
+    f"- **Rule:** Python stops with {LABEL_ASSIGNED} when the global line comes late.\n",
+])
+def test_the_text_after_a_quoted_name_tells_two_errors_apart(repo, lesson: str) -> None:
+    """Cut at 'label', both lessons' anchors also matched the different error 'is used prior to'."""
+    assert errors(lesson) == [LABEL_ASSIGNED.lower()]
+    r = repo(lesson)
+    assert fail_twice_with(r, "s-assigned", label_traceback(LABEL_ASSIGNED)).get("L-1") == "post_injection_error"
+    assert fail_twice_with(r, "s-used", label_traceback(LABEL_USED)).get("L-1") != "post_injection_error"
+
+
+@pytest.mark.parametrize("lesson,anchor", [
+    # A code span is the lesson's own copy of the error: kept whole, prose words and all.
+    ("Python stops with `KeyError: 'batch' if missing` here.", "keyerror: 'batch' if missing"),
+    # In prose, words that may be more of the message keep the anchor whole.
+    ("A KeyError: 'batch' was not found here", "keyerror: 'batch' was not found here"),
+    ("A KeyError: 'batch', which means the manifest is old", "keyerror: 'batch'"),
+])
+def test_only_clear_explanation_ends_an_anchor_at_a_quoted_value(lesson: str, anchor: str) -> None:
+    assert errors(lesson) == [anchor]
+
+
 # --- Diagnostic codes are not bare exceptions ------------------------------------------------
 
 @pytest.mark.parametrize("signature,lesson,blamed", [
@@ -296,6 +327,8 @@ def test_the_import_pair_still_never_cross_matches() -> None:
     ("systemexit", "A SystemExit from the CLI wrapper.", False),
     ("stopiteration", "StopIteration from an empty reader.", False),
     ("userwarning", "UserWarning about dtypes.", False),
+    ("exception", "A bare Exception from the plugin loader.", False),
+    ("builtins.exception", "A bare Exception from the plugin loader.", False),
 ])
 def test_only_a_message_less_exception_name_is_a_bare_exception(signature: str, lesson: str, blamed: bool) -> None:
     assert ar._matched_error({"title": "x", "rule_summary": lesson}, signature) is blamed

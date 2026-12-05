@@ -62,7 +62,9 @@ from mycelium_locks import LockError, durable_path_lock, preflight_target  # noq
 # Schema "g6": an error anchor taken from prose ends with the exception message (memory_index m7).
 # Schema "g7": error anchors keep the details that are part of the message (memory_index m8).
 # Schema "g8": a quoted value followed by prose ends the error anchor (memory_index m9).
-GLOBAL_SCHEMA_VERSION = "g8"
+# Schema "g9": an error in a code span stays whole; prose is cut after a quoted value only
+# before clear explanation (memory_index m10).
+GLOBAL_SCHEMA_VERSION = "g9"
 GLOBAL_TIER_DISCOUNT = 0.6
 PARENT_TIER_DISCOUNT = 0.4
 STALE_PENALTY = 0.35
