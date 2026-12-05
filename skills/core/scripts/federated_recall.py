@@ -1237,16 +1237,6 @@ def query_global_index(
                 or (ckey and ckey.lower() in excluded_lower)
                 or (sid and sid.lower() in excluded_lower)
             )
-            if is_excluded:
-                if has_any_anchor or (mode == "turn" and matched_core >= 2):
-                    suppressed_excluded += 1
-                    excluded_matched_ids.append(eid)
-                    excluded_matches.append(
-                        mi.excluded_match(eid, sid, ckey, row, cand, tier="global", domain=row["domain"])
-                    )
-                    if ckey:
-                        excluded_matched_keys.append(ckey)
-                continue
 
             if mode == "anchor":
                 if not has_any_anchor:
@@ -1287,6 +1277,18 @@ def query_global_index(
                 )
                 if not has_error and base_score < eff_min:
                     continue
+
+            if is_excluded:
+                # Already shown: reported apart, but only past the same relevance gate a
+                # fresh lesson must pass, so an unrelated failure never reaches it.
+                suppressed_excluded += 1
+                excluded_matched_ids.append(eid)
+                excluded_matches.append(
+                    mi.excluded_match(eid, sid, ckey, row, cand, tier="global", domain=row["domain"])
+                )
+                if ckey:
+                    excluded_matched_keys.append(ckey)
+                continue
 
             stale_pen = STALE_PENALTY if bool(row["is_stale"]) else 0.0
             total_score = base_score - stale_pen + score_offset
@@ -1543,6 +1545,10 @@ def query_federated(
     resolved_local = mi._validate_living_dir(living_dir)
     repo_root = resolved_local.parent
     local_excl, parent_excl, global_excl = _split_exclusions_by_tier(exclude_ids)
+    # Each tier returns a wider pool than the display limit: the title dedupe and the
+    # pause filter below can drop several of a tier's top lessons, and the limit applies
+    # to what is left after them.
+    tier_pool = max(max_results * 3, 10) if max_results > 0 else 0
     fed_cache_dir = cache_dir if cache_dir is not None else (repo_root / ".mycelium" / "federated-cache")
 
     if include_parent is None:
@@ -1562,7 +1568,7 @@ def query_federated(
         error=error,
         db_path=local_db_path,
         exclude_ids=local_excl,
-        max_results=max_results,
+        max_results=tier_pool,
         max_chars=max_chars,
         min_score=min_score,
         include_superseded=include_superseded,
@@ -1617,7 +1623,7 @@ def query_federated(
                     error=error,
                     db_path=p_db,
                     exclude_ids=_parent_exclusions_for_store(parent_excl, parent_name),
-                    max_results=max_results,
+                    max_results=tier_pool,
                     max_chars=max_chars,
                     min_score=min_score,
                     include_superseded=include_superseded,
@@ -1680,7 +1686,7 @@ def query_federated(
                     command=command,
                     error=error,
                     exclude_ids=global_excl,
-                    max_results=max_results,
+                    max_results=tier_pool,
                     max_chars=max_chars,
                     db_path=g_db,
                     detail_level=detail_level,

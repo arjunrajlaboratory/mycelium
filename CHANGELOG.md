@@ -361,7 +361,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     (`data_formats.md` beside `data-formats.md`) no longer silently turn off
     the global tier, an index build checks its sources again before
     publishing and is serialized by a lock, and lessons already shown from a
-    parent project no longer take its result slots. The hardening queue and
+    parent project no longer take its result slots. Federated recall applies
+    its result limit after merging the tiers, so lessons dropped as
+    same-titled duplicates or paused no longer leave the result short. The hardening queue and
     the recall report match learnings by their stable key, so reordering
     `learnings.md` no longer attaches one learning's evidence or dismissal
     to another.
