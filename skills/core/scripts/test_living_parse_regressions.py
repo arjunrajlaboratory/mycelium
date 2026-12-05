@@ -324,3 +324,58 @@ def test_pipe_in_claim_keeps_the_ledger_row_intact(tmp_path: Path) -> None:
     ]
     assert len(rows) == 1
     assert rows[0].count("|") == 7
+
+
+# The parser changes above change what an index holds, so an index built by the
+# previous parser version must be rebuilt even when no source file changed.
+PREVIOUS_LOCAL_SCHEMA = "m5"
+PREVIOUS_GLOBAL_SCHEMA = "g4"
+
+
+def _mark_as_previous_version(db: Path, version: str) -> None:
+    """Make an index look as if the previous parser built it, with a marker row."""
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'", (version,))
+        conn.execute("INSERT INTO meta (key, value) VALUES ('built_by_previous_parser', '1')")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _meta(db: Path) -> dict[str, str]:
+    conn = sqlite3.connect(db)
+    try:
+        return dict(conn.execute("SELECT key, value FROM meta").fetchall())
+    finally:
+        conn.close()
+
+
+def test_local_index_from_the_previous_parser_is_rebuilt(tmp_path: Path) -> None:
+    living = _living(tmp_path, learnings=COMMENTED)
+    mi.build_index(living)
+    db = mi.default_db_path(living)
+    _mark_as_previous_version(db, PREVIOUS_LOCAL_SCHEMA)
+
+    mi.query_index(living, prompt="normalize bulk RNA counts with TPM before differential expression")
+    meta = _meta(db)
+    assert meta["schema_version"] == mi.SCHEMA_VERSION
+    assert "built_by_previous_parser" not in meta
+
+
+def test_global_index_from_the_previous_parser_is_rebuilt(tmp_path: Path) -> None:
+    import federated_recall as fr
+
+    gdir = tmp_path / "global"
+    rle.record_global_learning(
+        gdir, domain="python-patterns", title="Pass a timeout to every HTTP call",
+        what="requests.get without a timeout can hang.", evidence="A job stalled.", when_useful="Calling HTTP.",
+    )
+    fr.build_global_index(gdir)
+    db = fr.default_global_db_path(gdir)
+    _mark_as_previous_version(db, PREVIOUS_GLOBAL_SCHEMA)
+
+    fr.build_global_index(gdir)
+    meta = _meta(db)
+    assert meta["schema_version"] == fr.GLOBAL_SCHEMA_VERSION
+    assert "built_by_previous_parser" not in meta

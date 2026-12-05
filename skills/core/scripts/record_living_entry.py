@@ -610,7 +610,7 @@ def refuse_private_global_text(fields: list[str], project_names: list[str]) -> N
     """
     import federated_recall as fr
 
-    reason = fr._private_text_reason("\n".join(f for f in fields if f), project_names)
+    reason = fr.private_text_reason("\n".join(f for f in fields if f), project_names)
     if reason:
         raise ValueError(
             f"refusing to write to the global store: {_PRIVATE_GLOBAL_REASONS.get(reason, reason)} "
@@ -954,6 +954,13 @@ def main() -> None:
     p_g.add_argument("--tag", dest="tags", action="append", default=[])
     p_g.add_argument("--promoted-by", default="mycelium")
     p_g.add_argument("--date", default=None)
+    p_g.add_argument(
+        "--source-root",
+        type=Path,
+        default=None,
+        help="Root of the project the learning came from, when it is not the working directory; "
+        "its project names are refused too.",
+    )
     p_g.add_argument("--json", action="store_true")
 
     args = parser.parse_args()
@@ -1030,10 +1037,18 @@ def main() -> None:
                 sys.exit(1)
         elif args.cmd == "global":
             # Agents write the shared store through this command, so it refuses
-            # what promotion refuses before anything is written.
+            # what promotion refuses before anything is written. A learning
+            # copied from another project (the audit backfill runs from a parent
+            # checkout) names that project with --source-root; its names are
+            # checked as well as the ones around the working directory.
+            project_names = _current_project_names(Path.cwd())
+            if args.source_root is not None:
+                if not args.source_root.is_dir():
+                    raise ValueError(f"--source-root must be an existing directory: {args.source_root}")
+                project_names += [args.source_root.resolve().name, *_current_project_names(args.source_root)]
             refuse_private_global_text(
                 [args.title, args.what, args.evidence, args.when_useful, args.scope, args.promoted_by, *args.tags],
-                _current_project_names(Path.cwd()),
+                list(dict.fromkeys(project_names)),
             )
             res = record_global_learning(
                 args.global_dir,

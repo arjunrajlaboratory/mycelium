@@ -55,8 +55,11 @@ import markdown_fences as fences  # noqa: E402
 import memory_index as mi  # noqa: E402
 from mycelium_locks import LockError, durable_path_lock, preflight_target  # noqa: E402
 
+# Also the parser version: bump it whenever parsing changes what an index holds,
+# so an index built by an older parser is rebuilt even when no source changed.
 # Schema "g4": owner terminal statuses (rejected, contradicted, invalidated, held) get their own labels.
-GLOBAL_SCHEMA_VERSION = "g4"
+# Schema "g5": rebuild indexes made before the round-6 parser fixes (a leading BOM, status rules).
+GLOBAL_SCHEMA_VERSION = "g5"
 GLOBAL_TIER_DISCOUNT = 0.6
 PARENT_TIER_DISCOUNT = 0.4
 STALE_PENALTY = 0.35
@@ -2073,7 +2076,7 @@ def scan_promotion_candidates(
                 if tkey in global_titles:
                     continue
                 if _passes_local_portability_gate(live):
-                    reason = _private_text_reason(_promotable_text(live), [])
+                    reason = private_text_reason(_promotable_text(live), [])
                     if reason:
                         skipped_private.append(
                             {"canonical_key": str(live.get("canonical_key") or key),
@@ -2185,7 +2188,7 @@ def scan_promotion_candidates(
                 # names no path and no project; a cluster without one is refused.
                 names = sorted(cluster_projects)
                 reasons = [
-                    _private_text_reason(f"{e.get('title') or ''}\n{e.get('rule_summary') or ''}", names)
+                    private_text_reason(f"{e.get('title') or ''}\n{e.get('rule_summary') or ''}", names)
                     for e in cluster_ents
                 ]
                 clean = [e for e, r in zip(cluster_ents, reasons) if not r]
@@ -2224,8 +2227,11 @@ def _promotable_text(entry: dict[str, Any]) -> str:
     return "\n".join(str(entry.get(k) or "") for k in ("title", "rule_summary", "applies_when", "tags_raw"))
 
 
-def _private_text_reason(text: str, project_names: list[str]) -> str:
-    """Why text may not go to the shared store ("absolute_path", "names_a_project"), or ""."""
+def private_text_reason(text: str, project_names: list[str]) -> str:
+    """Why text may not go to the shared store ("absolute_path", "names_a_project"), or "".
+
+    Public: promotion and `record_living_entry.py global` share this one check.
+    """
     if _has_absolute_path(text):
         return "absolute_path"
     if _names_a_project(text, project_names):

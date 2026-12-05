@@ -38,7 +38,9 @@ import markdown_fences as fences  # noqa: E402
 # Also the parser version: bump it whenever parsing changes what an index holds,
 # so an index built by an older parser is rebuilt even when no source changed.
 # m5: Supersedes picks the best title match; findings keep their authored F-NNN.
-SCHEMA_VERSION = "m5"
+# m6: conventions are `##` entries, HTML comments and a leading BOM are dropped,
+#     status comes only from Status or a heading marker.
+SCHEMA_VERSION = "m6"
 
 
 def _norm_title_id(title: str) -> str:

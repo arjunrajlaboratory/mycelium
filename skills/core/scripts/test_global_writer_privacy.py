@@ -39,7 +39,7 @@ def _run_global(monkeypatch: pytest.MonkeyPatch, cwd: Path, gdir: Path, **fields
         "evidence": "A batch job stalled overnight on one slow host.",
         "when-useful": "Writing code that calls remote HTTP services.",
     }
-    args.update({k.replace("_", "-"): v for k, v in fields.items()})
+    args.update({k.replace("_", "-"): v for k, v in fields.items()})  # e.g. source_root -> --source-root
     argv = ["record_living_entry.py", "global", "--global-dir", str(gdir)]
     for key, value in args.items():
         argv += [f"--{key}", value]
@@ -109,6 +109,70 @@ def test_naming_the_main_checkout_from_a_worktree_is_refused(
     code = _run_global(monkeypatch, worktree, gdir, evidence="Seen in cellatlas-pilot batch jobs.")
     assert code != 0
     assert _store_text(gdir) == ""
+
+
+# The audit backfill runs from a parent checkout but promotes a child's learning.
+def _umbrella(tmp_path: Path) -> tuple[Path, Path]:
+    parent = _project(tmp_path, "lab-umbrella")
+    child = parent / "clinic-cohort-study"
+    (child / ".living").mkdir(parents=True)
+    return parent, child
+
+
+def test_source_root_project_name_is_refused_from_a_parent_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    gdir = tmp_path / "global"
+    parent, child = _umbrella(tmp_path)
+    title = "Timeouts in clinic-cohort-study loaders"
+    code = _run_global(monkeypatch, parent, gdir, title=title, source_root=str(child))
+    assert code != 0
+    assert "names_a_project" in capsys.readouterr().err
+    assert _store_text(gdir) == ""
+
+
+def test_source_root_still_checks_the_cwd_projects(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    gdir = tmp_path / "global"
+    parent, child = _umbrella(tmp_path)
+    other = _project(tmp_path, "unrelated-place")
+    code = _run_global(monkeypatch, parent, gdir, evidence="Seen in lab-umbrella jobs.", source_root=str(other))
+    assert code != 0
+    assert _store_text(gdir) == ""
+
+
+def test_clean_entry_with_a_source_root_is_written(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    gdir = tmp_path / "global"
+    parent, child = _umbrella(tmp_path)
+    assert _run_global(monkeypatch, parent, gdir, source_root=str(child)) == 0
+    assert "Pass a timeout to every HTTP call" in _store_text(gdir)
+
+
+@pytest.mark.parametrize("kind", ["missing", "file"])
+def test_source_root_must_be_a_real_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], kind: str
+) -> None:
+    gdir = tmp_path / "global"
+    parent, _child = _umbrella(tmp_path)
+    bad = tmp_path / "nowhere"
+    if kind == "file":
+        bad.write_text("x", encoding="utf-8")
+    code = _run_global(monkeypatch, parent, gdir, source_root=str(bad))
+    assert code != 0
+    assert "--source-root must be an existing directory" in capsys.readouterr().err
+    assert _store_text(gdir) == ""
+
+
+def test_audit_directive_passes_each_entry_source_root() -> None:
+    audit = _global_store_directives()["health"]
+    assert "--source-root" in audit
+
+
+def test_private_text_reason_is_public() -> None:
+    import federated_recall as fr
+
+    assert fr.private_text_reason("see /mnt/x.csv", []) == "absolute_path"
+    assert fr.private_text_reason("seen in cellatlas-pilot", ["cellatlas-pilot"]) == "names_a_project"
+    assert fr.private_text_reason("pass a timeout", ["cellatlas-pilot"]) == ""
 
 
 # The directives that tell agents to write the global store.
