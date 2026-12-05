@@ -81,9 +81,16 @@ _ABSOLUTE_PATH_RE = re.compile(
     rf"|(?<![A-Za-z0-9])[A-Za-z]:[\\/]+[^{_PATH_STOP}]"
     rf"|(?<![\w\\])\\\\[^\s\\]+\\[^{_PATH_STOP}]"
 )
-# Standard system locations name no one's data and recur in generic learnings
-# (`2>/dev/null`, `#!/usr/bin/env python3`, `/proc/self/status`).
-_SYSTEM_PATH_PREFIXES = ("/dev/", "/proc/", "/sys/", "/usr/bin/", "/usr/local/bin/", "/bin/", "/etc/", "/tmp/")
+# Exact system paths that cannot name anyone's data and recur in generic learnings
+# (`2>/dev/null`, `#!/usr/bin/env python3`, `/proc/self/status`): device and pseudo
+# files, and an executable directly under a bin directory. Locations that can hold
+# data (/tmp, /var, /etc, /dev/shm, /proc/<pid>, deeper paths under bin) are refused.
+_SYSTEM_PATH_EXEMPT_RE = re.compile(
+    r"/dev/(?:null|stdout|stderr|stdin|tty|zero|random|urandom)"
+    r"|/proc/self(?:/[\w.-]+)*"
+    r"|/sys(?:/[\w.:-]+)+"
+    r"|(?:/usr/local/bin|/usr/bin|/bin)/[\w.+-]+"
+)
 _GENERIC_PROJECT_ONLY_RE = re.compile(
     r"(?:\b(?:only\s+(?:for|in|applies\s+to)\s+(?:this|the\s+current|our)\s+(?:project|repo|repository|codebase)|"
     r"(?:this|current)\s+(?:project|repo|repository|codebase)\s+only|"
@@ -269,7 +276,7 @@ def _has_absolute_path(text: str) -> bool:
         return True
     for m in _ABSOLUTE_PATH_RE.finditer(text):
         posix = m.group("posix")
-        if posix and posix.startswith(_SYSTEM_PATH_PREFIXES):
+        if posix and _SYSTEM_PATH_EXEMPT_RE.fullmatch(posix.rstrip(".:!?")):
             continue
         return True
     return False
