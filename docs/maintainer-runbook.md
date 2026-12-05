@@ -265,6 +265,16 @@ These recipes are for development checks. The release lifecycle audit
   store (`edit_shape_report()` for the App, `root=` the CLI's for `agy`). A new host
   argument shows up first as `doctor`'s "unrecognised keys" census reason:
   capture the real row, then extend the reader for that exact shape.
+- **Transcript command records are `GENERIC`, not `RUN_COMMAND`.** On `agy`
+  1.5.22 and in recent App transcripts every command step is a `GENERIC`
+  record with only `content, created_at, source, status, step_index, type`;
+  its exit status is the host's `Command exited with code N.` line after the
+  timestamp lines, and the program's output follows `Command output:`. The
+  command and cwd are not in the record, so recall takes them from the
+  adapter's own per-step record (`recall_commands` in `native-state.json`),
+  filled from the verified native step. Unit fixtures with typed
+  `RUN_COMMAND` records and an integer `exit_code` (the IDE 2.5.5 capture)
+  do not exercise this shape; build fixtures that copy the real one.
 - **Probing a new `agy` version:** a throwaway workspace plugin at
   `<ws>/.agents/plugins/<name>/` (a `plugin.json` plus a `hooks.json` keyed by
   the plugin name, run with the plugin directory as cwd) that appends each
