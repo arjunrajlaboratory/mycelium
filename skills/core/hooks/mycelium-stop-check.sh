@@ -957,7 +957,7 @@ mycelium_cleanup_accepted_scoped_state() {
   # directory at this path must not fail an accepted Stop.
   rm -f "$STATE_DIR/handoff-check-blocked.tmp" "$STATE_DIR/.last-session.snapshot" \
     "$STATE_DIR/.last-session.fallback" "$STATE_DIR/zero-change-asked.tmp" \
-    "$STATE_DIR/unrecorded-work-pending.tmp" 2>/dev/null || true
+    "$STATE_DIR/unrecorded-work-pending.tmp" "$STATE_DIR/$MYCELIUM_PROTOCOL_SHOWN_NAME" 2>/dev/null || true
   if [[ "${MYCELIUM_SESSION_SCOPED:-false}" != true \
     || "$STATE_DIR" == "$MYCELIUM_SHARED_STATE_DIR" ]]; then
     return 0

@@ -430,6 +430,13 @@ These recipes are for development checks. The release lifecycle audit
   Exit 0 opens the reminder, 1 does not; 2 is an argument error, not an
   answer. `is_analysis()` alone is only a coarse pre-filter (it says yes to
   `echo snakemake`), so never test it as the decision.
+- **The protocol is shown once per work cycle, not once per cycle start.**
+  An Edit/Write hook opens the work cycle too, so tying the protocol to
+  "this run opened the cycle" hid it in the usual edit-then-run flow (live
+  Claude Code runs never saw it). `post-action-protocol-shown.tmp` records
+  that this cycle's first analysis run showed it; every cycle start clears
+  it, and Stop never reads it. When checking a live run for the protocol,
+  edit a file before the first analysis command.
 - **A Mycelium helper copied into a project is analysis.** The detector
   trusts only helpers inside a verified plugin tree, or reached through the
   documented `"$(cat .mycelium/plugin-root)/…"` form. The same file copied

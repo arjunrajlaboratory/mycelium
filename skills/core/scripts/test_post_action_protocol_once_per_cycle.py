@@ -1,0 +1,165 @@
+"""The post-action protocol reaches the agent once per work cycle.
+
+The protocol (record learnings and decisions with record_living_entry.py,
+promote transferable lessons) used to be shown only when the analysis run
+itself opened the work cycle. An edit opens the cycle too, so in the common
+edit-then-run flow the run found the cycle already open and showed nothing:
+live Claude Code runs never saw the protocol. It is now shown on the first
+analysis run of each cycle, whatever opened the cycle, and never again in
+that cycle.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+pytestmark = pytest.mark.platform
+
+HERE = Path(__file__).resolve().parent
+HOOKS_DIR = HERE.parent / "hooks"
+RECORD = HERE / "record_living_entry.py"
+PROTOCOL = "MYCELIUM POST-ACTION PROTOCOL"
+HOSTS = ["claude", "codex", "antigravity-cli"]
+
+
+def _sid(host: str, name: str) -> str:
+    if host.startswith("antigravity"):
+        return "baf6d6f0-a6dc-4e26-adbc-3af2db710eb5-turn-0"
+    return name
+
+
+def _repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    living = repo / ".living"
+    living.mkdir()
+    for name in ("learnings.md", "decisions.md", "conventions.md"):
+        (living / name).write_text(f"# {name.split('.')[0].title()}\n")
+    qc = repo / "analysis" / "qc"
+    qc.mkdir(parents=True)
+    (qc / "mito_qc.py").write_text("print('mito ok')\n")
+    git = ["git", "-C", str(repo), "-c", "user.email=t@e.invalid", "-c", "user.name=t"]
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "baseline"], check=True)
+    return repo.resolve()
+
+
+def _hook(host: str, name: str, repo: Path, payload: dict) -> subprocess.CompletedProcess:
+    env = os.environ.copy()
+    env["MYCELIUM_HOOK_HOST"] = host
+    res = subprocess.run([str(HOOKS_DIR / name)], cwd=repo,
+                         input=json.dumps({"cwd": str(repo), **payload}),
+                         text=True, capture_output=True, env=env, check=False, timeout=120)
+    assert res.returncode == 0, res.stderr
+    return res
+
+
+def _start(host: str, repo: Path, sid: str) -> None:
+    _hook(host, "mycelium-health.sh", repo,
+          {"source": "startup", "session_id": sid, "hook_event_name": "SessionStart"})
+
+
+def _edit(host: str, repo: Path, sid: str, text: str) -> None:
+    script = repo / "analysis" / "qc" / "mito_qc.py"
+    script.write_text(text)
+    _hook(host, "mycelium-activity-tracker.sh", repo,
+          {"session_id": sid, "hook_event_name": "PostToolUse", "tool_name": "Edit",
+           "tool_input": {"file_path": str(script)}, "tool_response": {"success": True}})
+
+
+def _run(host: str, repo: Path, sid: str, step: int, command: str | None = None) -> str:
+    """An analysis command the host ran; returns its post-action hook's output."""
+    command = command or f"{sys.executable} analysis/qc/mito_qc.py"
+    ran = subprocess.run(command, shell=True, cwd=repo, capture_output=True, text=True)
+    assert ran.returncode == 0, ran.stderr
+    return _hook(host, "mycelium-post-action.sh", repo,
+                 {"session_id": sid, "hook_event_name": "PostToolUse", "tool_name": "Bash",
+                  "tool_use_id": f"call-{step}", "tool_input": {"command": command},
+                  "tool_response": {"exit_code": 0, "stdout": ran.stdout}}).stdout
+
+
+def _stop(host: str, repo: Path, sid: str, *, retry: bool = False) -> dict:
+    res = _hook(host, "mycelium-stop-check.sh", repo,
+                {"session_id": sid, "hook_event_name": "Stop", "stop_hook_active": retry})
+    return json.loads(res.stdout) if res.stdout.strip() else {}
+
+
+@pytest.mark.parametrize("host", HOSTS)
+def test_edit_then_run_shows_the_protocol_once(tmp_path, host):
+    repo = _repo(tmp_path)
+    sid = _sid(host, "edit-then-run")
+    _start(host, repo, sid)
+
+    _edit(host, repo, sid, "print('mito ok v2')\n")
+    first = _run(host, repo, sid, 1)
+    assert PROTOCOL in first, first
+    assert "record_living_entry.py" in first
+
+    # Not on every command, and not again in the same cycle.
+    assert PROTOCOL not in _run(host, repo, sid, 2)
+    _edit(host, repo, sid, "print('mito ok v3')\n")
+    assert PROTOCOL not in _run(host, repo, sid, 3)
+
+
+@pytest.mark.parametrize("host", HOSTS)
+def test_run_that_opens_the_cycle_still_shows_it_once(tmp_path, host):
+    repo = _repo(tmp_path)
+    sid = _sid(host, "run-first")
+    _start(host, repo, sid)
+    assert PROTOCOL in _run(host, repo, sid, 1)
+    _edit(host, repo, sid, "print('mito ok v2')\n")
+    assert PROTOCOL not in _run(host, repo, sid, 2)
+
+
+@pytest.mark.parametrize("host", HOSTS)
+def test_a_new_cycle_after_a_living_update_shows_it_again(tmp_path, host):
+    repo = _repo(tmp_path)
+    sid = _sid(host, "two-cycles")
+    _start(host, repo, sid)
+    _edit(host, repo, sid, "print('mito ok v2')\n")
+    assert PROTOCOL in _run(host, repo, sid, 1)
+    learnings = repo / ".living" / "learnings.md"
+    learnings.write_text(learnings.read_text() + "\n- the QC script prints its status\n")
+
+    # The .living/ update closed the cycle: the next edit opens a new one,
+    # and its first run is told again.
+    _edit(host, repo, sid, "print('mito ok v3')\n")
+    assert PROTOCOL in _run(host, repo, sid, 2)
+    assert PROTOCOL not in _run(host, repo, sid, 3)
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+def test_showing_the_protocol_adds_no_stop_block(tmp_path, host):
+    """Edit, run, record the lesson: Stop accepts on the first try, as
+    before. Showing the protocol leaves no Stop-visible state behind."""
+    repo = _repo(tmp_path)
+    sid = _sid(host, "accepts")
+    _start(host, repo, sid)
+    _edit(host, repo, sid, "print('mito ok v2')\n")
+    assert PROTOCOL in _run(host, repo, sid, 1)
+    _run(host, repo, sid, 2,
+         f"{sys.executable} {RECORD} learning --living-dir .living --help >/dev/null")
+    learnings = repo / ".living" / "learnings.md"
+    learnings.write_text(learnings.read_text() + "\n- the QC script prints its status\n")
+    assert _stop(host, repo, sid).get("decision") is None
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+def test_zero_change_waiver_is_unchanged(tmp_path, host):
+    """A run that changed nothing is asked once and then accepted, whether or
+    not the protocol was shown in its cycle."""
+    repo = _repo(tmp_path)
+    sid = _sid(host, "zero-change")
+    _start(host, repo, sid)
+    assert PROTOCOL in _run(host, repo, sid, 1)
+    first = _stop(host, repo, sid)
+    assert first.get("decision") == "block"
+    assert "end your turn again" in first["reason"]
+    assert _stop(host, repo, sid, retry=True).get("decision") is None

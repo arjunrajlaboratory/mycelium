@@ -120,9 +120,14 @@ REMINDER_FILE="$STATE_DIR/mycelium-reminded.tmp"
 mkdir -p "$STATE_DIR"
 
 SESSION_CHANGES_HELPER="${MYCELIUM_SESSION_CHANGES_HELPER:-$HERE/../scripts/session_file_changes.py}"
+# The cycle's first analysis run shows the protocol, also when an edit
+# opened the cycle before it (the usual edit-then-run flow). Later runs in
+# the same cycle do not; a new cycle (after a .living/ update) clears the mark.
+mycelium_refresh_work_cycle "$REPO_ROOT" "$SESSION_CHANGES_HELPER" "$SESSION_CWD" || true
 SHOULD_REMIND=false
-if mycelium_refresh_work_cycle "$REPO_ROOT" "$SESSION_CHANGES_HELPER" "$SESSION_CWD"; then
+if ! mycelium_protocol_shown; then
   SHOULD_REMIND=true
+  mycelium_mark_protocol_shown || true
 fi
 
 if [[ "$SHOULD_REMIND" == true ]]; then
