@@ -1255,6 +1255,12 @@ def resolve_supersessions(entries: list[dict[str, Any]]) -> None:
                     best_prior["superseded_by"] = entry["entry_id"]
 
 
+def finding_number(fid: str) -> int | None:
+    """The number in a finding ID (`F-002` and `F-2` are both 2), else None."""
+    m = re.fullmatch(r"F-0*(\d+)", fid.strip(), re.IGNORECASE)
+    return int(m.group(1)) if m else None
+
+
 def _iter_finding_files(living_dir: Path) -> list[Path]:
     """Return validated non-index finding markdown files inside `.living/findings/`."""
     fdir = living_dir / "findings"
@@ -1438,6 +1444,7 @@ def _parse_finding_file(
                     fallback_explicit_id=f"{path.stem}:{fid_tok}",
                 )
             )
+            out[-1]["authored_fid"] = fid_tok
         return out, stats
 
     if dated_h3:
@@ -1521,15 +1528,35 @@ def _parse_living_with_stats(
 
     f_entries: list[dict[str, Any]] = []
     f_stats = {"canonical_entries": 0, "legacy_entries": 0, "bullet_entries": 0, "skipped_sections": 0}
-    f_canon_seq = 0
+    parsed_findings: list[tuple[int, Path, list[dict[str, Any]]]] = []
     for fidx, fp in enumerate(f_paths, start=1):
         ents, st = _parse_finding_file(fp, fidx, repo_tree=tree)
         for k in f_stats:
             f_stats[k] += st.get(k, 0)
+        parsed_findings.append((fidx, fp, ents))
+    # An authored `## F-NNN` keeps its ID, so `--expand F-002` finds it. IDs are
+    # project-wide; an authored number already taken by an earlier topic file
+    # (older projects numbered per file) is qualified by its topic stem.
+    used_f_nums: set[int] = set()
+    for _fidx, fp, ents in parsed_findings:
+        for fe in ents:
+            fid = str(fe.pop("authored_fid", "") or "").upper()
+            num = finding_number(fid)
+            if num is None:
+                continue
+            if num in used_f_nums:
+                fe["entry_id"] = f"{fp.stem}:{fid}"
+            else:
+                used_f_nums.add(num)
+                fe["entry_id"] = fid
+    f_canon_seq = 0
+    for fidx, _fp, ents in parsed_findings:
         for fe in ents:
             eid = str(fe["entry_id"])
             if re.fullmatch(rf"F{fidx}-\d+", eid):
                 f_canon_seq += 1
+                while f_canon_seq in used_f_nums:
+                    f_canon_seq += 1
                 fe["entry_id"] = f"F-{f_canon_seq}"
             fe["file_order"] = len(f_entries) + 1
             f_entries.append(fe)

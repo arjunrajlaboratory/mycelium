@@ -421,6 +421,21 @@ def record_decision(
     }
 
 
+_F_HEADING_RE = re.compile(r"^##\s+F-(\d+)\b")
+
+
+def _max_finding_number(living_dir: Path) -> int:
+    """Highest F-NNN authored in any topic file of this project's findings/."""
+    best = 0
+    for path in mi._iter_finding_files(living_dir):
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        for line, fenced in fences.mark_fenced(lines):
+            m = None if fenced else _F_HEADING_RE.match(line)
+            if m:
+                best = max(best, int(m.group(1)))
+    return best
+
+
 def record_finding(
     living_dir: Path,
     *,
@@ -479,22 +494,17 @@ def record_finding(
         f"# {slug}\n"
     )
     root = coordination_root_for(target)
-    with durable_path_lock(target, root=root):
+    # Finding IDs are project-wide (FINDINGS_REGISTRY.md is keyed by F-NNN), so
+    # every finding writer takes one lock for the findings directory first.
+    with durable_path_lock(findings_dir / ".finding-ids", root=root), durable_path_lock(target, root=root):
         existing_text: str | None = None
         if target.exists():
             st = target.lstat()
             if not stat.S_ISREG(st.st_mode):
                 raise LockError(f"Unsafe non-regular findings file: {target}")
             existing_text = target.read_text(encoding="utf-8")
-        existing = existing_text if existing_text is not None else header
 
-        existing_nums = [
-            int(m.group(1))
-            for line in existing.splitlines()
-            for m in [re.match(r"^##\s+F-(\d+)\b", line)]
-            if m
-        ]
-        next_num = (max(existing_nums) + 1) if existing_nums else 1
+        next_num = _max_finding_number(living_dir) + 1
         fid = f"F-{next_num:03d}"
 
         block_lines = [
