@@ -507,6 +507,16 @@ finally:
     os.close(fd)
 '
 
+# mycelium_is_plain_state_file_slot DIR PATH: DIR is a real (unlinked)
+# directory, PATH is directly inside it, and PATH is a regular, unlinked file
+# or does not exist. Only then can a temp file be moved onto PATH with
+# `mv -f` without following a link into, or replacing, something else.
+mycelium_is_plain_state_file_slot() {
+  [[ -d "$1" && ! -L "$1" ]] || return 1
+  [[ "$(dirname "$2")" == "$1" ]] || return 1
+  [[ ! -L "$2" ]] || return 1
+  [[ ! -e "$2" || -f "$2" ]]
+}
 mycelium_unrecorded_events() {
   python3 -c "$MYCELIUM__PY_UNRECORDED_EVENTS" "$@"
 }
@@ -1390,6 +1400,29 @@ mycelium_refresh_work_cycle() {
   return 0
 }
 
+# mycelium_note_recovered_work: record work whose place in the turn is unknown
+# (edits Antigravity's Stop recovery credits after the turn's commands). An
+# open cycle is left as it is, even if .living/ changed since it began: the
+# edit may have come before that update. With no cycle, the reminder is stamped
+# at the turn's start and no .living/ fingerprint is taken, so Stop compares
+# .living/ against the turn's own baseline and any update made during the turn
+# counts. The caller holds the session lock.
+mycelium_note_recovered_work() {
+  local reminder="$STATE_DIR/mycelium-reminded.tmp"
+  local stamp="" temp=""
+  [[ ! -f "$reminder" ]] || return 0
+  [[ ! -d "$reminder" || -L "$reminder" ]] || return 1
+  stamp=$(head -n 1 "$STATE_DIR/session-start-ts.tmp" 2>/dev/null || true)
+  [[ "$stamp" =~ ^[0-9]{1,18}$ ]] || stamp=$(date +%s)
+  rm -f "$STATE_DIR/living-reminder-baseline.json" 2>/dev/null || true
+  temp=$(mktemp "$STATE_DIR/.mycelium-reminded.XXXXXX" 2>/dev/null) || return 1
+  if printf '%s\n' "$stamp" > "$temp" && mv -f "$temp" "$reminder" 2>/dev/null; then
+    return 0
+  fi
+  rm -f "$temp"
+  return 1
+}
+
 # mycelium_start_work_cycle REPO_ROOT HELPER [SESSION_DIR]: fingerprint .living/ now and
 # stamp the reminder, so only a .living/ update made after this point can
 # satisfy Stop. The caller holds the session lock. Returns nonzero when the
@@ -1651,8 +1684,21 @@ mycelium_release_session_lock() {
   mycelium_release_directory_lock "$lock_dir"
 }
 
+# Same precedence as federated_recall.global_knowledge_dir_candidate:
+# MYCELIUM_GLOBAL_KNOWLEDGE_DIR, then MYCELIUM_KNOWLEDGE_DIR (each trimmed; blank
+# counts as unset), then ~/.mycelium/knowledge.
 mycelium_knowledge_dir() {
-  printf '%s\n' "${MYCELIUM_KNOWLEDGE_DIR:-$HOME/.mycelium/knowledge}"
+  local name value
+  for name in MYCELIUM_GLOBAL_KNOWLEDGE_DIR MYCELIUM_KNOWLEDGE_DIR; do
+    value="${!name:-}"
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    if [[ -n "$value" ]]; then
+      printf '%s\n' "$value"
+      return
+    fi
+  done
+  printf '%s\n' "$HOME/.mycelium/knowledge"
 }
 
 mycelium_file_mtime() {
@@ -2467,4 +2513,36 @@ else:
         payload["systemMessage"] = system_message
 print(json.dumps(payload))
 PY
+}
+
+# Walk up from $1 looking for a non-symlink repo root with both .living/ and
+# .mycelium/ directories, stopping at .git, /, or $HOME.
+mycelium_find_repo_root_with_mycelium() {
+  local dir="$1"
+  local parent=""
+  local home_dir="${HOME:-}"
+  while [[ "$dir" == */ && "$dir" != "/" ]]; do
+    dir="${dir%/}"
+  done
+  while [[ "$home_dir" == */ && "$home_dir" != "/" ]]; do
+    home_dir="${home_dir%/}"
+  done
+  while [[ -n "$dir" && "$dir" != "/" && "$dir" != "$home_dir" ]]; do
+    if [[ -d "$dir/.living" && ! -L "$dir/.living" ]]; then
+      if [[ -d "$dir/.mycelium" && ! -L "$dir/.mycelium" ]]; then
+        printf '%s' "$dir"
+        return 0
+      fi
+      return 1
+    fi
+    if [[ -e "$dir/.git" || -L "$dir/.git" ]]; then
+      return 1
+    fi
+    parent="${dir%/*}"
+    if [[ "$parent" == "$dir" ]]; then
+      break
+    fi
+    dir="$parent"
+  done
+  return 1
 }

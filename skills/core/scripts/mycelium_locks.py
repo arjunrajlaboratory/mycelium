@@ -18,6 +18,69 @@ class LockError(RuntimeError):
     """A shared mutation could not establish its safety boundary."""
 
 
+_VALID_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
+
+def safe_is_symlink(path: Path) -> bool:
+    """Return True if `path` is a symlink or cannot be inspected safely."""
+    try:
+        return path.is_symlink()
+    except OSError:
+        return True
+
+
+def path_has_symlink_component(path: Path, stop_at: Path | None = None) -> bool:
+    """Return True if `path` or any ancestor up to `stop_at` is a symlink."""
+    cur = path
+    resolved_stop = stop_at.resolve() if stop_at is not None else None
+    while True:
+        if safe_is_symlink(cur):
+            return True
+        if resolved_stop is not None:
+            try:
+                if cur == stop_at or cur.resolve() == resolved_stop:
+                    break
+            except OSError:
+                break
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return False
+
+
+def sanitize_session_id(raw_sid: object) -> str:
+    """Validate and return a safe single-segment session identifier, else ''."""
+    sid = str(raw_sid).strip() if isinstance(raw_sid, str) else ""
+    if not sid or sid in {".", ".."} or not _VALID_SESSION_ID_RE.match(sid):
+        return ""
+    if ".." in sid or "/" in sid or "\\" in sid:
+        return ""
+    return sid
+
+
+def find_living_repo_root(cwd: Path, *, resolve_cwd: bool = True) -> Path | None:
+    """Walk up from `cwd` looking for a non-symlink `.living/` dir, stopping at `.git`."""
+    try:
+        cur = cwd.resolve() if (resolve_cwd and cwd.exists()) else Path(os.path.abspath(cwd))
+    except OSError:
+        return None
+    for candidate in (cur, *cur.parents):
+        living = candidate / ".living"
+        git_marker = candidate / ".git"
+        try:
+            if safe_is_symlink(living):
+                return None
+            if living.is_dir():
+                if safe_is_symlink(candidate):
+                    return None
+                return candidate
+            if git_marker.exists() or safe_is_symlink(git_marker):
+                return None
+        except OSError:
+            return None
+    return None
+
+
 def _regular_or_absent(path: Path) -> int | None:
     try:
         metadata = path.lstat()

@@ -5,6 +5,8 @@ Scans all .md files in the given .living/ directory and produces a summary
 table with entry counts, last-modified dates, and key topics.
 """
 
+from __future__ import annotations
+
 import argparse
 import os
 import re

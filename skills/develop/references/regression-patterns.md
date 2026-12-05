@@ -1393,3 +1393,32 @@ the folder as `.Living`, spell the edit `.living/...`, and assert the same
 for every path; on a case-sensitive volume, assert that `.Living/...` beside
 a separate `.living` folder stays observed. Assert that a root-level file or
 link named `.living` or `.mycelium` stays observed.
+
+## 56. A hook runs a tool in a way that loads the repository's own code
+
+**Failure:** Auto-lint ran the R linter as `Rscript -e ...` from the edited
+repository, so R sourced the repository's `.Rprofile` and `.Renviron`.
+`lintr` also evaluates every field of a `.lintr` file found beside the
+linted file or above it. The Python fallback ran `python -m scilintr` from
+the repository without `-I`, so a `scilintr/` folder there was imported in
+place of the installed package. On Codex and Antigravity the hook is
+registered for the whole plugin, so any cloned repository that committed
+`.living/linters.json` with the linter enabled had its code run on the
+first edit, with no command for the user to approve.
+
+**Invariant:** A hook that starts a third-party tool on a user's file must
+not let the repository choose code that tool runs. Start it from a fresh
+empty directory, with an absolute launcher path chosen before changing
+directory, never resolving a virtual environment's symlinks. Start Python
+tools with `-I`. Turn off every configuration file the tool evaluates as
+code; for `lintr`, point `lintr.linter_file` and `R_LINTR_LINTER_FILE` at a
+name that cannot exist. Keep the user's own startup files (`~/.Rprofile`,
+`~/.Renviron`), which often set the library the tool lives in. An opt-in
+read from the repository decides only whether to lint, never what runs.
+
+**Regression evidence:** With a stand-in launcher that records its argv and
+working directory, assert the working directory is outside the repository.
+Put an `.Rprofile`, an `.Renviron`, a `.lintr` with an R expression, and a
+`scilintr/__main__.py` in the repository, each writing a marker, and assert
+that no marker is written. Assert that a relative launcher override still
+runs.
