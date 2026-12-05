@@ -2096,7 +2096,24 @@ def _default_state() -> dict[str, Any]:
     }
 
 
+def _str_list(value: Any) -> list[str]:
+    """The non-empty strings of a list; any other value (null, a number, a string) is empty."""
+    return [x for x in value if isinstance(x, str) and x] if isinstance(value, list) else []
+
+
+def _count(value: Any) -> int:
+    """A non-negative count; a malformed value (`"12a"`, a list, a bool) reads as zero."""
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return max(0, value)
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return 0
+
+
 def _load_state(state_path: Path) -> dict[str, Any]:
+    """Session state, type-checked: a malformed value reads as empty and the next write repairs it."""
     if not state_path.exists() or state_path.is_symlink():
         return _default_state()
     try:
@@ -2106,18 +2123,18 @@ def _load_state(state_path: Path) -> dict[str, Any]:
     if not isinstance(raw, dict):
         return _default_state()
     dirty = raw.get("preexisting_dirty_files")
-    inj_ids = [str(x) for x in raw.get("injected_ids", []) if isinstance(x, str)]
-    err_ids = [str(x) for x in raw.get("error_injected_ids", []) if isinstance(x, str)]
-    inj_keys = [str(x) for x in raw.get("injected_keys", []) if isinstance(x, str)] or list(inj_ids)
-    err_keys = [str(x) for x in raw.get("error_injected_keys", []) if isinstance(x, str)] or list(err_ids)
+    inj_ids = _str_list(raw.get("injected_ids"))
+    err_ids = _str_list(raw.get("error_injected_ids"))
+    inj_keys = _str_list(raw.get("injected_keys")) or list(inj_ids)
+    err_keys = _str_list(raw.get("error_injected_keys")) or list(err_ids)
     return {
         "injected_ids": inj_ids,
         "error_injected_ids": err_ids,
         "injected_keys": inj_keys,
         "error_injected_keys": err_keys,
-        "total_chars_injected": int(raw.get("total_chars_injected", 0) or 0),
-        "invocations": int(raw.get("invocations", 0) or 0),
-        "compactions": int(raw.get("compactions", 0) or 0),
+        "total_chars_injected": _count(raw.get("total_chars_injected")),
+        "invocations": _count(raw.get("invocations")),
+        "compactions": _count(raw.get("compactions")),
         "last_compacted_at": str(raw.get("last_compacted_at", "")),
         "updated_at": str(raw.get("updated_at", "")),
         "base_commit": str(raw.get("base_commit", "")),
@@ -2227,7 +2244,26 @@ def _load_pending_by_cmd(
         age = (now_ts - created) if created is not None else 0.0
         if age > PENDING_BLAME_WINDOW_SECONDS or (age > PENDING_MAX_AGE_SECONDS and not include_expired):
             continue
-        out[ident] = dict(rec)
+        clean = dict(rec)
+        # Type-check what later steps iterate; a malformed value reads as empty.
+        for field in ("entry_ids", "canonical_keys", "error_matched_keys"):
+            clean[field] = _str_list(rec.get(field))
+        snaps = rec.get("snapshots")
+        clean["snapshots"] = (
+            {k: v for k, v in snaps.items() if isinstance(k, str) and isinstance(v, str)}
+            if isinstance(snaps, dict)
+            else {}
+        )
+        props = rec.get("proposed_snapshots")
+        if isinstance(props, dict):
+            clean["proposed_snapshots"] = {
+                who: {k: v for k, v in prop.items() if isinstance(k, str) and isinstance(v, str)}
+                for who, prop in props.items()
+                if isinstance(who, str) and isinstance(prop, dict)
+            }
+        else:
+            clean.pop("proposed_snapshots", None)
+        out[ident] = clean
     return out
 
 
@@ -2238,7 +2274,12 @@ def _read_pending_file(pending_path: Path) -> dict[str, Any]:
         raw = json.loads(pending_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
-    return raw if isinstance(raw, dict) else {}
+    if not isinstance(raw, dict):
+        return {}
+    for field in ("resolved_entry_ids", "resolved_keys"):
+        if field in raw:
+            raw[field] = _str_list(raw.get(field))
+    return raw
 
 
 def _write_pending_payload(
@@ -3050,6 +3091,7 @@ def run_active_recall(
         formatted = ""
         status = "budget_exhausted"
 
+    state_recorded = False
     if writable and state_path is not None and telemetry_path is not None and lock_target is not None:
         try:
             with durable_path_lock(lock_target, root=repo_root, timeout=HOOK_LOCK_TIMEOUT_SECONDS):
@@ -3122,6 +3164,7 @@ def run_active_recall(
                     json.dumps(fresh_state, indent=2) + "\n",
                     root=repo_root,
                 )
+                state_recorded = True
                 # Arm recovery tracking whenever a lesson is in play for this failure:
                 # newly shown, or already shown this session and matched again. Otherwise
                 # the later pass is never logged and the repeat failure reads as blame.
@@ -3187,7 +3230,14 @@ def run_active_recall(
                     },
                 )
         except (OSError, LockError):
-            pass
+            if not state_recorded:
+                # The lock timed out (or the state write failed) before dedupe, budget
+                # and pending were recorded: show nothing for this event, so nothing is
+                # shown that the session does not know it showed.
+                formatted = ""
+                matched_ids, matched_keys, matched_items = [], [], []
+                session_chars_after = total_chars_before
+                status = "lock_timeout"
 
     hook_output = (
         {
@@ -3591,9 +3641,9 @@ def collect_status(repo_root: Path, session_id: str | None = None) -> dict[str, 
         st = str(ev_row.get("status", "unknown"))
         by_event[ev_name] = by_event.get(ev_name, 0) + 1
         by_status[st] = by_status.get(st, 0) + 1
-        total_chars += int(ev_row.get("chars_injected", 0) or 0)
-        total_deduped += int(ev_row.get("deduped_count", 0) or 0)
-        for eid in ev_row.get("injected_ids", []):
+        total_chars += _count(ev_row.get("chars_injected"))
+        total_deduped += _count(ev_row.get("deduped_count"))
+        for eid in _str_list(ev_row.get("injected_ids")):
             unique_ids.add(str(eid))
 
     return {
