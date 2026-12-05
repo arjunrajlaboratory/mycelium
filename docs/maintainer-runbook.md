@@ -341,14 +341,23 @@ These recipes are for development checks. The release lifecycle audit
   - **CANCELED** rows (seen on `run_command`) have neither a typed result
     nor field 31.
 
-  The reader handles them as follows (`DONE_STATUSES`,
+  The reader handles them as follows (`DONE_STATUSES`, `PENDING_STATUSES`,
   `IN_PROGRESS_STATUSES`, `KNOWN_STATUSES` in `antigravity_app_store.py`):
   - DONE is read as finished.
-  - The in-progress values are `Pending`.
+  - Only RUNNING is `Pending`, so Stop waits for it. It is the only
+    in-progress value ever seen on a tool row at Stop.
+  - PENDING, GENERATING, WAITING and QUEUED are unverified ("in progress,
+    not observed at Stop"), so the command is recorded as unresolved and
+    Stop is not held. A row waiting for an approval that never comes, or
+    left queued, may never move, and holding Stop for it would only burn
+    the retries. If a host update shows one of them routinely moving on to
+    DONE at Stop, add it to `PENDING_STATUSES`, with a test.
   - Everything else is unverified, with the reason named.
 
-  `doctor`'s `app_edit_records` reports `statuses` (a count of every step
-  row by value) and `unknown_statuses`, and warns on the latter.
+  `doctor`'s `app_edit_records` reports `statuses` and `unknown_statuses`.
+  `statuses` counts, by value, only the tool step rows the reader decodes
+  (generic step type and format, non-NULL status). `doctor` warns on
+  `unknown_statuses`.
 
   After an App or `agy` update, re-check the enum:
   1. Run `doctor`.

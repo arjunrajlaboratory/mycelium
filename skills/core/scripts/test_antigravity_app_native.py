@@ -199,6 +199,22 @@ def test_red_async_command_is_pending_until_the_same_row_is_terminal(native):
     assert turn["status"] == "accepted" and turn["app_pending"] == {}
 
 
+@pytest.mark.parametrize("status", [9, 11])  # WAITING, QUEUED
+def test_a_waiting_or_queued_command_never_holds_stop(native, status):
+    """Only RUNNING was ever seen on a command row at Stop. A row waiting for an approval that
+    never comes, or left queued, may never move: it is recorded unresolved, and Stop is not held
+    to its retry limit as if it were still running."""
+    home, repo, payload, calls, db = native
+    db.put(5, command_payload(str(repo), status=status, completed=False, typed=False, block=False))
+    app("PostToolUse", cmd(payload))
+    turn = state_of(repo)
+    assert turn["app_pending"] == {} and "5" in turn["unresolved_commands"]
+    result = app("Stop", stop(payload))
+    assert "still running" not in json.dumps(result)
+    assert result.get("decision") not in ("block", "continue"), result
+    assert data_calls(calls) == [] and state_of(repo)["status"] == "accepted"
+
+
 def test_native_shaped_async_row_with_bypass_false_verifies_after_exit_7(native):
     """Mirrors the captured async shape: BypassSandbox false, WaitMsBeforeAsync 1, running then exit 7."""
     home, repo, payload, calls, db = native
