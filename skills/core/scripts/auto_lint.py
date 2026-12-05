@@ -203,9 +203,11 @@ def _resolve_linter_cmd(ext: str) -> list[str] | None:
             rscript = shutil.which("Rscript")
         if not rscript:
             return None
-        # --vanilla: never source the edited repository's .Rprofile or .Renviron
-        # (or restore its .RData); the linter also runs from a neutral directory.
-        return [rscript, "--vanilla", "-e", _R_SCILINTR_EXPR]
+        # The linter runs from a fresh empty directory (see _lint_file), so R never
+        # finds the edited repository's ./.Rprofile, ./.Renviron or ./.RData. The
+        # user's own ~/.Rprofile and ~/.Renviron still load: they often set the
+        # library that holds scilintr. --vanilla would skip those too.
+        return [rscript, "-e", _R_SCILINTR_EXPR]
 
     return None
 

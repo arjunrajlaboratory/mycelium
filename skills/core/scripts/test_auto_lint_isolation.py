@@ -82,7 +82,7 @@ def _hook_env(extra: dict[str, str]) -> dict[str, str]:
 # ---- 1. R never sources the repository's startup files ------------------------------------------
 
 
-def test_rscript_runs_vanilla_from_a_neutral_directory(tmp_path: Path) -> None:
+def test_rscript_never_reads_the_repository_startup_files(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path, {"scilintr-r": True})
     marker = tmp_path / "rprofile-ran"
     (repo / ".Rprofile").write_text(f'file.create("{marker}")\n', encoding="utf-8")
@@ -91,7 +91,7 @@ def test_rscript_runs_vanilla_from_a_neutral_directory(tmp_path: Path) -> None:
     script.write_text("x <- read.csv('a.csv')\n", encoding="utf-8")
 
     # A stand-in for Rscript: records argv and cwd, and behaves like R by sourcing
-    # (here: running) ./.Rprofile unless startup files are disabled.
+    # (here: running) ./.Rprofile from its working directory.
     log = tmp_path / "rscript-calls.jsonl"
     fake_r = tmp_path / "Rscript"
     fake_r.write_text(
@@ -99,8 +99,7 @@ def test_rscript_runs_vanilla_from_a_neutral_directory(tmp_path: Path) -> None:
         f'"{sys.executable}" -c \'import json,os,sys; '
         f'open(sys.argv[1], "a").write(json.dumps({{"argv": sys.argv[2:], "cwd": os.getcwd()}}) + "\\n")\' '
         f'"{log}" "$@"\n'
-        'vanilla=0; for a in "$@"; do case "$a" in --vanilla|--no-init-file) vanilla=1;; esac; done\n'
-        f'if [ "$vanilla" = 0 ] && [ -f .Rprofile ]; then : > "{marker}"; fi\n'
+        f'if [ -f .Rprofile ]; then : > "{marker}"; fi\n'
         'target=""; for a in "$@"; do target="$a"; done\n'
         'printf "%s:1:1: [R001] sample R finding\\n" "$target"\n'
         "exit 1\n",
@@ -124,9 +123,9 @@ def test_rscript_runs_vanilla_from_a_neutral_directory(tmp_path: Path) -> None:
     calls = [json.loads(x) for x in log.read_text(encoding="utf-8").splitlines()]
     assert len(calls) == 1
     argv, cwd = calls[0]["argv"], Path(calls[0]["cwd"]).resolve()
-    assert "--vanilla" in argv
-    # Options precede the expression; the file path stays the trailing argument.
-    assert argv.index("--vanilla") < argv.index("-e")
+    # No --vanilla: the user's own ~/.Rprofile may set the library holding scilintr.
+    # The neutral working directory is what keeps the repository's files out.
+    assert "--vanilla" not in argv
     assert argv[-1] == str(script)
     real_repo = repo.resolve()
     assert cwd != real_repo and real_repo not in cwd.parents
