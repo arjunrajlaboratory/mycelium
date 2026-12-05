@@ -479,6 +479,24 @@ def _decode_tool(cid, step, status, payload, tool_names, expected_type):
     return name, call_id, args, fields(_one(typed, 2, 2)), response, source_step
 
 
+def unposted_command_status(cid, step, *, root=None):
+    """The host's own NotDone for a run_command step that got a PreToolUse and no PostToolUse, else None.
+
+    With no Post there is no hook command line to compare, so the row must be this exact call by
+    every other check (conversation, step, built-in run_command) and carry a supported command of
+    its own. Only a definite not-done status is returned: a RUNNING row may still finish, and a
+    DONE row, an unreadable row or another call says nothing about why no Post came.
+    """
+    try:
+        status, payload = read_row(cid, step, root)
+        _decode_tool(cid, step, status, payload, {"run_command"}, RUN_COMMAND_TYPE)
+    except NotDone as not_done:
+        return not_done if command_args_supported(not_done.call_args) else None
+    except (Pending, Unverified):
+        return None
+    return None
+
+
 def command(cid, step, expected, *, root=None):
     """Verified {call_id, cwd, exit_code, source_step, started_ns} for one exact App or CLI run_command
     step (``started_ns``: when the host started it, or None)."""

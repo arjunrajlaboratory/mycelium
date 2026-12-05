@@ -362,6 +362,8 @@ def roots_for(payload):
 _USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 _ADDITIONAL_METADATA_RE = re.compile(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", re.DOTALL)
 _CLI_TIMESTAMP_RE = re.compile(r"^(?:Created At|Completed At): [^\n]*\n?", re.MULTILINE)
+# The transcript record types a host gives the messages this adapter injects (see transcript_records).
+INJECTED_RECORD_TYPES = frozenset({"EPHEMERAL_MESSAGE", "SYSTEM_MESSAGE"})
 # The host's own exit line heads a command record's content, after its timestamp lines
 # (agy 1.5.22: GENERIC records whose only exit evidence is this text). Anchored to the
 # start, so a line the program printed under "Command output:" is never read as status.
@@ -532,7 +534,12 @@ def transcript_records(path):
         # Never retain or reinterpret model reasoning as execution evidence.
         retained = {key: record[key] for key in
                     ("step_index", "source", "type", "status", "exit_code") if key in record}
-        if record.get("source") == "SYSTEM_SDK" and record.get("type") == "EPHEMERAL_MESSAGE":
+        # A message this adapter injected (PreInvocation injectSteps), as the host recorded it:
+        # EPHEMERAL_MESSAGE in the IDE and older Apps, SYSTEM_MESSAGE in App 2.36 and agy 1.5.25.
+        # Its tokens acknowledge delivery, so a queued reminder is sent once, not on every
+        # PreInvocation until Stop. Only the host's own SYSTEM_SDK records count: a model or
+        # tool record that quotes a token proves nothing.
+        if record.get("source") == "SYSTEM_SDK" and record.get("type") in INJECTED_RECORD_TYPES:
             retained["delivered_reminders"] = re.findall(
                 r"\[Mycelium reminder ([A-Za-z0-9-]+)\]", str(record.get("content", "")))
         if record.get("type") == "CHECKPOINT" and record.get("status") == "DONE":
@@ -962,6 +969,30 @@ def edit_observation_recorded(root, host, session_id, step):
         return False
 
 
+def unposted_command_steps(root, session_id):
+    """Native steps of this work cycle's run_command calls that got a PreToolUse and no Post.
+
+    Read from the I/O observer's journal, where each PreToolUse opened an interval keyed by
+    the step (ag-step-N): one still open, or closed only by expiry, never had its Post. Best
+    effort: an unreadable journal yields none."""
+    try:
+        import io_observer
+        state_dir = observer_state_dir(root)
+        journal = io_observer.journal_path(state_dir)
+        if not io_observer._io_dir_chain_safe(state_dir / "io", journal.parent) or not journal.is_file():
+            return []
+        steps = set()
+        for interval in io_observer._intervals(io_observer._journal_records(journal)).values():
+            match = _OBSERVER_CALL.fullmatch(interval.call)
+            if (match and interval.tool == "Bash" and interval.host == active_host() and
+                    interval.session == session_id and (interval.post_seq is None or interval.expired)):
+                steps.add(int(match.group(1)))
+        return sorted(steps)
+    except Exception as exc:
+        print(f"Mycelium Antigravity: unposted calls: {one_line(exc, 300)}", file=sys.stderr)
+        return []
+
+
 def observer_turn_end(root, session_id):
     """Close this work cycle's observer intervals that got no Post; best effort, never raises.
 
@@ -1250,6 +1281,25 @@ def _dispatch(event, payload, plugin_root, host):
                     if value["root"] != root or all(f"{step_key}:{h}" in turn["actions"] for h in hooks):
                         pending.pop(step_key, None)
                         save()
+
+            def record_unposted_commands():
+                """A run_command that got a PreToolUse and never a Post (killed, sent to the
+                background and stopped, denied) has no settle; if the host's own row says this
+                exact call did not finish, record that reason as settle_app_command would. Never
+                Pending: a RUNNING row here may be a background job, and Stop does not wait on it."""
+                known = (set(turn["unresolved_commands"]) | set(turn["app_pending"]) | set(turn["app_bindings"])
+                         | {a.split(":", 1)[0] for a in turn["actions"]})
+                changed = False
+                for step in unposted_command_steps(root, session_id):
+                    if str(step) in known or step <= user_step:
+                        continue
+                    not_done = app_store.unposted_command_status(cid, step, root=native_store)
+                    if not_done is not None:
+                        turn["unresolved_commands"][str(step)] = HOST_NOT_DONE_TEMPLATE.format(
+                            label=label, reason=str(not_done)[:300])
+                        changed = True
+                if changed:
+                    save()
 
             def edit_observed(step_index):
                 return edit_observation_recorded(root, host, session_id, step_index)
@@ -1987,6 +2037,8 @@ def _dispatch(event, payload, plugin_root, host):
             elif event == "Stop":
                 if payload.get("fullyIdle") is not True:
                     continue
+                if app:
+                    record_unposted_commands()
                 if payload.get("terminationReason") not in {"NO_TOOL_CALL", "model_stop"} or payload.get("error"):
                     turn["status"] = "incomplete"
                     turn["reason"] = "Native cancellation, limit, or error; lifecycle evidence retained"

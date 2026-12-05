@@ -327,6 +327,17 @@ These recipes are for development checks. The release lifecycle audit
   the plugin name, run with the plugin directory as cwd) that appends each
   payload to a file shows which events fire and their fields. Then decode the
   steps with the reader above.
+- **Injected reminders are acknowledged from the host's transcript.** The
+  adapter re-sends a queued post-action reminder at every PreInvocation
+  until the host's own transcript shows it delivered. The proof is a
+  `SYSTEM_SDK` record carrying its `[Mycelium reminder <token>]`. The IDE
+  and older Apps record the injected message as `EPHEMERAL_MESSAGE`. App
+  2.36 and `agy` 1.5.25 record it as `SYSTEM_MESSAGE`. Before both were
+  accepted (`INJECTED_RECORD_TYPES`), live runs got the whole 11–14 KB
+  block about seven times per turn. After a host update, count which
+  `(source, type)` records carry the token in a few recent transcripts. A
+  reminder injected more than once means the acknowledgement no longer
+  matches. Model records that quote a token never count.
 - **Step status values.** The `status` column of a step row uses the
   hosts' `CortexStepStatus` enum. Both App 2.36.0 and `agy` 1.5.25 embed
   the same one: UNSPECIFIED 0, PENDING 1, RUNNING 2, DONE 3, INVALID 4,

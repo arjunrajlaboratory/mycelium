@@ -394,6 +394,75 @@ def test_app_edit_pre_and_post_record_a_successful_edit(app_project):
     assert not [p for p in (repo / ".mycelium/io/open").rglob("*") if p.is_file()]
 
 
+# ---- A command that got its PreToolUse and never a PostToolUse -------------------------------------
+
+def app_turn(repo):
+    from test_antigravity_app import CID as APP_CID
+    state = repo / ".mycelium/antigravity-app" / APP_CID / "native-state.json"
+    return json.loads(state.read_text())["turns"]["0"]
+
+
+def app_stop(payload):
+    return ag.dispatch("Stop", dict(payload, fullyIdle=True, terminationReason="NO_TOOL_CALL", error=""),
+                       host=ag.APP_HOST)
+
+
+@pytest.mark.parametrize("status,words", [(6, "native step was cancelled (status 6)"),
+                                          (7, "native step failed (status 7)"),
+                                          (9, "WAITING (in progress, not observed at Stop) (status 9)")])
+def test_app_command_with_a_pre_and_no_post_keeps_the_hosts_reason(app_project, status, words):
+    """Live agy: a command sent to the background and killed got a Pre and no Post. Its own
+    native row said CANCELED, yet nothing recorded why; Stop now records the host's reason."""
+    from test_antigravity_app_native import command_payload
+    home, repo, payload, db, session = app_project
+    command = "sleep 120"
+    ag.pre_tool_use(dict(payload, **app_command_call(5, command)), ag.APP_HOST)
+    db.put(5, command_payload(str(repo), step=5, command=command, status=status, completed=False,
+                              typed=False, block=False))
+    result = app_stop(payload)
+    assert "still running" not in json.dumps(result)  # never held as if it might finish
+    turn = app_turn(repo)
+    reason = turn["unresolved_commands"]["5"]
+    assert "the host reported as not done" in reason and words in reason
+    assert turn["app_pending"] == {}
+    if turn["status"] == "accepted":
+        assert turn["unverified_provenance"]["5"] == reason
+
+
+@pytest.mark.parametrize("case", ["running", "done", "another-tool", "bypass", "no-row"])
+def test_app_command_with_a_pre_and_no_post_records_nothing_without_a_definite_host_status(app_project, case):
+    """RUNNING may be a background job (Stop never waits on it); DONE, another tool's row, a row
+    whose own command is unsupported, or no row at all say nothing about why no Post came."""
+    from test_antigravity_app_native import command_payload, edit_payload
+    home, repo, payload, db, session = app_project
+    ag.pre_tool_use(dict(payload, **app_command_call(5)), ag.APP_HOST)
+    row = {"running": lambda: command_payload(str(repo), step=5, status=2, completed=False, typed=False,
+                                              block=False),
+           "done": lambda: command_payload(str(repo), step=5),
+           "another-tool": lambda: edit_payload(str(repo / "a.md"), step=5, name="read_file", status=6),
+           "bypass": lambda: command_payload(str(repo), step=5, status=6, typed=False, block=False, args={
+               "CommandLine": "python3 analysis.py", "BypassSandbox": True}),
+           "no-row": None}[case]
+    if row:
+        db.put(5, row())
+    result = app_stop(payload)
+    assert "still running" not in json.dumps(result)
+    turn = app_turn(repo)
+    assert "5" not in turn["unresolved_commands"] and turn["app_pending"] == {}
+
+
+def test_app_command_settled_at_its_post_is_not_recorded_again_at_stop(app_project):
+    from test_antigravity_app_native import command_payload
+    home, repo, payload, db, session = app_project
+    call = app_command_call(5)
+    ag.pre_tool_use(dict(payload, **call), ag.APP_HOST)
+    db.put(5, command_payload(str(repo), step=5, status=7, typed=False, block=False))
+    ag.dispatch("PostToolUse", dict(payload, error="", **call), host=ag.APP_HOST)
+    first = app_turn(repo)["unresolved_commands"]["5"]
+    app_stop(payload)
+    assert app_turn(repo)["unresolved_commands"] == {"5": first}
+
+
 @pytest.mark.parametrize("profile", ["ide", "app"])
 def test_installed_package_doctors_and_its_pre_command_answers_allow(tmp_path, profile):
     sys.path.insert(0, str(ag.PLUGIN / "tools"))

@@ -998,6 +998,44 @@ def test_reminder_already_injected_does_not_block_stop(native, monkeypatch):
     assert state_of(repo)["status"] == "accepted"
 
 
+def injected(result):
+    return "\n".join(step.get("ephemeralMessage", "") for step in result.get("injectSteps", []))
+
+
+@pytest.mark.parametrize("record_type", ["SYSTEM_MESSAGE", "EPHEMERAL_MESSAGE"])
+def test_a_queued_reminder_is_injected_once(native, monkeypatch, record_type):
+    """Live App 2.36 and agy 1.5.25 record an injected message as SYSTEM_SDK SYSTEM_MESSAGE.
+    Only EPHEMERAL_MESSAGE acknowledged delivery, so the full post-action block (11-14 KB) was
+    injected again at every PreInvocation until Stop. Once the host shows it, it is not re-sent."""
+    home, repo, payload, calls, db = native
+    remind_and_block(monkeypatch, calls)
+    db.put(5, command_payload(str(repo)))
+    app("PostToolUse", cmd(payload))
+    (token,) = state_of(repo)["reminders"]
+    first = injected(app("PreInvocation", dict(payload, initialNumSteps=6)))
+    assert first.count(f"[Mycelium reminder {token}]") == 1 and "POST-ACTION: append to learnings" in first
+    write_transcript(Path(payload["transcriptPath"]), [USER, {
+        "step_index": 6, "source": "SYSTEM_SDK", "type": record_type, "status": "DONE", "content": first}])
+    second = injected(app("PreInvocation", dict(payload, initialNumSteps=7)))
+    assert "[Mycelium reminder" not in second and "POST-ACTION" not in second
+    assert state_of(repo)["reminders"] == {}
+
+
+@pytest.mark.parametrize("source,record_type", [("MODEL", "GENERIC"), ("MODEL", "PLANNER_RESPONSE"),
+                                                ("SYSTEM_SDK", "USER_INPUT")])
+def test_a_reminder_quoted_by_anything_but_the_host_is_not_delivered(native, monkeypatch, source, record_type):
+    home, repo, payload, calls, db = native
+    remind_and_block(monkeypatch, calls)
+    db.put(5, command_payload(str(repo)))
+    app("PostToolUse", cmd(payload))
+    (token,) = state_of(repo)["reminders"]
+    write_transcript(Path(payload["transcriptPath"]), [USER, {
+        "step_index": 6, "source": source, "type": record_type, "status": "DONE",
+        "content": f"[Mycelium reminder {token}] quoted"}])
+    again = injected(app("PreInvocation", dict(payload, initialNumSteps=7)))
+    assert again.count(f"[Mycelium reminder {token}]") == 1 and token in state_of(repo)["reminders"]
+
+
 def test_reminder_at_the_final_stop_allowance_is_logged_not_held(native, monkeypatch):
     home, repo, payload, calls, db = native
     remind_and_block(monkeypatch, calls, stop_blocks=ag.MAX_STOP_RETRIES)
