@@ -200,7 +200,9 @@ or neither. With one chosen, results that are kept come from steps whose
 inputs and outputs are declared and that are run through the tool, so what a
 result depends on is stated, and only out-of-date steps rerun. The answer is
 recorded in `.living/workflow.json`; see
-[`workflow-guide.md`](skills/core/references/workflow-guide.md).
+[`workflow-guide.md`](skills/core/references/workflow-guide.md). After each
+run, the tool's own record of what each step read and wrote is exported to
+`.living/log/declared-steps/`, which Mycelium's lineage index reads.
 
 Setup also asks whether the project should use Mycelium's scientific linters
 ([`scilintr`](https://github.com/arjunrajlaboratory/scilintr) for Python and R
@@ -367,7 +369,7 @@ Mycelium ships eleven hook scripts and registers the supported subset for each h
 |------|-------|---------|
 | `mycelium-health.sh` | SessionStart | Loads session resume context, refreshes INDEX.md counts, injects knowledge summaries, triggers daily knowledge audit, checks for pending cross-project transfers; on `source="compact"`, resets active-recall dedupe/budget and re-injects only the active session log pointer and compact knowledge map |
 | `mycelium-active-recall.sh` | UserPromptSubmit; PreToolUse; PostToolUse (errors & recovery); PostToolUseFailure; Stop | Retrieves relevant repo rules/lessons via FTS5/BM25 (`MYCELIUM_ACTIVE_RECALL=1` default), attributes outcomes into `.mycelium/recall-ledger.json`, and supports opt-in parent/global recall |
-| `mycelium-post-action.sh` | PostToolUse (shell) | Detects code execution (Python/R/Jupyter, plus shell-script, Snakemake, Slurm `sbatch`, and Nextflow runs) and injects the full 10-step post-action protocol. Debounced per work cycle. |
+| `mycelium-post-action.sh` | PostToolUse (shell) | Detects code execution (Python/R/Jupyter, plus shell-script, Snakemake, DVC, Slurm `sbatch`, and Nextflow runs) and injects the full 10-step post-action protocol. Debounced per work cycle. |
 | `mycelium-activity-tracker.sh` | PostToolUse (file edits) | Silently tracks file modifications so edit-only sessions are also enforced |
 | `mycelium-auto-lint.sh` | PostToolUse (file edits) | Runs diff-scoped `scilintr` on edited `.py`/`.R`/`.r` analysis files when opted in via `.living/linters.json` (`setup_linters.py enable`) and installed (`MYCELIUM_AUTO_LINT=0` or `setup_linters.py disable` to disable). Fails open |
 | `mycelium-read-tracker.sh` | PostToolUse (Read) | Logs `.living/` file access for consumption telemetry |

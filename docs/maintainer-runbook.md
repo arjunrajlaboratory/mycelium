@@ -65,6 +65,10 @@ These recipes are for development checks. The release lifecycle audit
   files from the plugin directory (the Read tool can). A failed
   `cp .../register_value.py analysis/_lib/` in such a run is the harness,
   not a Mycelium defect.
+- Agents often call a venv's tools by absolute path (`/…/venv/bin/dvc
+  repro`). A `Bash(dvc:*)` allow-list entry does not cover that, so add the
+  path forms too, or the refusal looks like an agent failure. Any hook that
+  matches a tool name in command text must accept a path before it.
 - Useful flags: `--output-format stream-json --verbose < /dev/null`.
   Allow-list Bash narrowly; `Bash(bash run.sh)` does not cover
   `bash analysis/x/run.sh`.
@@ -125,6 +129,12 @@ These recipes are for development checks. The release lifecycle audit
   `codex app-server` (`thread/start`, then `turn/start` twice). Filter
   `turn/completed` by the main thread id, because a subagent's completion arrives
   first. Codex subagent hooks carry the parent `session_id`.
+- A natural "add an analysis" prompt often ends its first turn with a
+  question (the analyze skill asks before a repository's first pipeline or
+  offers a planning step). That is the skill working, not a stall: answer in
+  the same thread with `codex exec resume`, or on the Antigravity CLI with
+  `agy --sandbox --conversation <cid> -p '<reply>'` (the `init` event names
+  `<cid>`). A fresh task would skip what it was waiting on.
 - Under `-s workspace-write`, tools that write outside the project fail.
   DVC and Snakemake both do (their caches); see `workflow-guide.md` for
   the settings. `codex sandbox -c 'sandbox_mode="workspace-write"' --
@@ -153,12 +163,45 @@ These recipes are for development checks. The release lifecycle audit
   as a model sending `run_command` with an unexpected `IsDaemon` key or a
   missing sandbox sub-message. Run at least two App conversations: models vary
   their tool arguments.
+- **App edit callbacks arrive before the edit's row is committed.** In every
+  App 2.36.0 run, a `write_file`/`edit_file` PostToolUse found its store row
+  still RUNNING. On `agy` 1.5.20 the callback did not close the edit either:
+  without the early close below, only Stop recovery did. So the edit is closed by the next call's PreToolUse (from the
+  store) or by Stop recovery, never by its own callback. To check a lineage
+  verdict that names an edit as `overlapping`, compare in
+  `.mycelium/io/calls.ndjson` the edit's `post` `seq` with the command's
+  `pre` `seq`. Then read the edit row's completion time: its step metadata
+  (`step_payload` field 5) holds `completed_at` in field 8, a protobuf
+  Timestamp. Read it through `antigravity_app_store._session`, which works
+  on a private copy. If the edit completed before the command's `pre`
+  `wall_ns` but its `post` still came later, the early close did not run or
+  did not verify the row. The PreToolUse wrapper discards the helper's
+  stderr, so ask the store instead:
+  `antigravity_app_store.recover_edits(cid, k - 1, k)` names the reason in
+  `rejected` (for an `agy` run, pass `root=(".gemini", "antigravity-cli",
+  "conversations")`). If it verifies now, the row was probably not yet
+  committed when the command's PreToolUse read it.
 - **The `agy` CLI is its own host, not an App stand-in.** It has its own
   profile (`--profile cli`, host `antigravity-cli`, data root
   `~/.gemini/antigravity-cli`). A CLI audit certifies the CLI only; it never
   replaces an App audit. `agy -p` never prompts, so it cannot test approvals.
 
 ### Antigravity CLI (`agy`)
+
+- **Use `agy` headless as the default live check** for hook, lineage, and
+  native-store changes. The App and the CLI share the hook adapter and the
+  store format, and `agy` reproduces the App's timing. On `agy` 1.5.20 an
+  edit's interval stayed open until Stop recovery, 37–200 s after the row's
+  `completed_at`, which gave the same `shared` write-then-run verdict as App
+  2.36.0. With the early close, the candidate run closed every edit at the
+  next call's PreToolUse. An agent can run
+  the check end to end, with no one at a window. Run a candidate and its base
+  commit as an A/B pair. Drive a second turn with `--conversation <cid> -p
+  ...`, taking the ID from the first run's `init` event. Run the App once per
+  release, or after an App update, and for anything `agy -p` cannot show,
+  such as approvals, permission modes, and the App's UI. A change to the
+  PreToolUse handler still needs the App approval check that the review
+  checklist requires before it ships.
 
 - **Agents can run it headless.** Install with `tools/antigravity.py install
   --profile cli --destination <ws>/.agents/plugins/mycelium` into a disposable
@@ -322,6 +365,19 @@ These recipes are for development checks. The release lifecycle audit
   `.claude/settings.local.json`. Pass `--permission-mode default` too: a
   session otherwise inherits the user's default mode, such as `auto`, and the
   call may simply run.
+- **Does this command open the post-action reminder?** Ask the detector
+  directly, as the hook does:
+  `python3 skills/core/scripts/extract_data_lineage_event.py --cwd <project> --ts 2026-01-01T00:00:00+0000 --bash-cmd '<command>' --check-post-action --bash-exit 0`.
+  Exit 0 opens the reminder, 1 does not; 2 is an argument error, not an
+  answer. `is_analysis()` alone is only a coarse pre-filter (it says yes to
+  `echo snakemake`), so never test it as the decision.
+- **A Mycelium helper copied into a project is analysis.** The detector
+  trusts only helpers inside a verified plugin tree, or reached through the
+  documented `"$(cat .mycelium/plugin-root)/…"` form. The same file copied
+  into `analysis/_lib/` and run as a script opens the reminder and is
+  recorded as an analysis event. Guidance that tells agents to run a helper
+  by hand must use the pointer form; vendoring suits only code that analysis
+  scripts import (`register_value.py`).
 - **Worktree guards.** Some agent setups refuse shell commands that run `git`
   against another directory, or heredocs that mention git. Put the steps in a
   scratch script and run that.

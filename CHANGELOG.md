@@ -152,6 +152,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   compacted context of any active append-only session log, and re-injects only
   the bounded `KNOWLEDGE MAP` cluster summary from `.living/INDEX.md`.
 
+- **Declared workflow steps reach Mycelium's lineage record.** In a
+  repository that runs its analysis through Snakemake or DVC,
+  `export_declared_steps.py` translates the tool's own record (Snakemake's
+  `.snakemake/metadata/`, or each `dvc.yaml` with its `dvc.lock`) into a
+  committed record under `.living/log/declared-steps/`, one per `dvc.yaml`
+  or Snakemake rule: each step and its analysis, and each input and output
+  with its sha256, size and how far that hash can be
+  trusted (`matches-run` when the tool recorded the same content for the
+  run, `at-export` when it kept nothing to compare, `changed-since-run`
+  when the file changed or, for Snakemake, is newer than its job, and
+  states for files with no hash). Paths through a symbolic link or outside
+  the repository, including paths in a committed record, are never read. The record holds no command text, and is
+  rewritten only when its content changes. An export rewrites only its own
+  tool's records, each from its own source, and never removes one: steps
+  recorded from another checkout, or for a pipeline a sparse checkout
+  cannot see, are kept and checked against the files. Exports take turns
+  under a lock, and `export_declared_steps.py resolve` settles a merge
+  conflict in a record by keeping both sides' steps. A DVC parameter file
+  gets no hash, only whether the values a stage tracked still match. Snakemake runs the exporter from the
+  Snakefile's `onsuccess:` handler (skipped for `--touch`); after
+  `dvc repro` the agent or `run.sh`
+  runs it in the same command, and the post-action reminder gives the
+  command when a DVC run did not export. The workflow guide shows both. The lineage index reads the records as a third source: a
+  declared input is a read with `source: "declared"`, a declared output is
+  joined to the observed write of the same bytes (`declared_steps`), and
+  one no observation saw (a cluster job, another clone's run) is a
+  `declared` write that, like an inferred one, supersedes nothing.
+  `provenance-schema.json` gains `declared_steps`, `declared_step` and
+  `declared_file`, and additive values for `hash_origin`, index reads and
+  writes, and the `declared-write` reason. No existing field changes
+  meaning, and a repository with no workflow tool is unchanged.
+
 - **Antigravity CLI (`agy`) host profile.** `tools/antigravity.py install
   --profile cli` installs a workspace-local package
   (`<workspace>/.agents/plugins/<name>`, owner `mycelium-antigravity-cli`)
@@ -169,6 +201,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   existing IDE and App installations are unchanged; no migration is needed.
 
 ### Changed
+
+- **Promoted `llm-failure-modes` to the primary tier (paired with
+  `data-pipeline-leakage`) and narrowed the lighter pass to
+  `doc-schema-fidelity` + `code-quality`.** `/mycelium:review` keeps all seven
+  specialist checklists in five sub-agents by default, moving
+  `llm-failure-modes` out of the 3-checklist lighter-tier bundle (where easier
+  doc/style diffs crowded out semantic control-flow checks) into a combined
+  primary-tier pass with `data-pipeline-leakage` (~20-call orientation budget,
+  explicit non-crowding and single-category ownership rules, and clean
+  splitting under `--all-frontier` or software-only scopes). Added explicit
+  checks to `llm-failure-modes.md` (and `synthesis.md`'s Major ladder) for
+  unwired QC/confounder variables, vacuous assertions/guards/positive
+  controls, and hardcoded/stubbed parsers masquerading as metadata loaders.
 
 - **Split `results-and-claims` reviews now partition shared cross-cutting
   documents and table-scan ownership between Half A and Half B.** When
@@ -276,6 +321,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     Stop when it is unresolved because start-up never finished (start-up is
     never redispatched), instead of blocking Stop three more times.
 
+- **`dvc repro` now counts as an analysis run**, as `snakemake` does: it
+  opens the post-action reminder and is recorded as one event naming its
+  `dvc.yaml`. `dvc exp run` (`experiments run`) and `dvc stage add --run`
+  count too, with options read as DVC reads them (abbreviated long options,
+  clustered short flags); `--dry`, help, `--queue` without `--run-all`,
+  and other `dvc` commands (`status`, `dag`, `init`, `queue start`) do not.
+  Committed records now keep `dvc repro` and `dvc exp run` as words instead
+  of placeholders.
+
 - **`tools/antigravity.py doctor` no longer runs code from the package it
   checks.** The App (and now CLI) edit-record diagnostic imported the
   workspace package's own store reader; it now uses this checkout's reader.
@@ -293,6 +347,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   command leaves the work cycle unfinalized; Stop actually logs its output
   provenance as unverified and continues. The guidance now says so and tells
   the model not to rerun or wait on the command for that reason.
+- **Antigravity App: a script written and then run gets a certain producer
+  for its outputs.** The App delivers an edit's PostToolUse while the edit's
+  step is still running, so the edit stayed open until Stop recovery. Every
+  later call of the turn ran beside it, and the outputs of the command that
+  ran the new script were attributed `shared` with the edit. Each App
+  PreToolUse now first closes this work cycle's earlier edits that the App's
+  own conversation store records as completed. It uses the same checks as
+  Stop recovery: a DONE, built-in, typed FileEdit for that exact step, in
+  this project and outside `.living` and `.mycelium`. The edit is
+  closed before the new call starts, so that call no longer overlaps it. As
+  at Stop, the edited file is hashed only for a `write_file` whose file holds
+  exactly its `Content`, and is otherwise recorded as written with its bytes
+  unknown. An edit the store does not prove done, or one there is no time
+  for in the PreToolUse budget, stays open, and the verdict stays `shared`.
+  The store copy and the close's lock waits are bounded by the same budget,
+  and a copy cut off by the deadline is removed. The close reads only the
+  open edits' steps, and looks an edit up at no more than three later calls.
+  The edit's late callback and Stop recovery still credit its activity. Of
+  all the closers of one edit, only the first to reach the I/O journal
+  records an observation, so a later one never adds bytes it hashed after
+  another call ran; a closer that cannot reach the journal records none. A
+  protected directory now also matches another letter case when it is the
+  same directory on disk (`.Living` on a case-insensitive volume); a folder
+  that is only named `.Living` is observed like any other. The `agy` CLI profile does the
+  same from its own store, and an append (whose `Content` is only the added
+  text) is always recorded with its bytes unknown.
+- **Antigravity edits under `.agents`, `_agents` or `.agent` no longer let a
+  command beside them claim their bytes.** The adapter gives no activity
+  credit for edits in those folders, and it also skipped observing them, but
+  the command observer still watches them. A command running beside such an
+  App, `agy` or IDE edit then recorded the edit's file as its own sole,
+  current write. Those edits now open and close an observer interval with an
+  edit observation, still without activity credit, so the command's write is
+  `shared`. An App or `agy` edit there that has settled is also closed early
+  at the next PreToolUse, like any other. Edits under `.living` and
+  `.mycelium`, which the observer never walks, are still not observed. No
+  migration is needed.
+- **An Antigravity edit spelled `.living/...` into a folder stored as
+  `.Living` is now observed.** On a case-insensitive volume such a path
+  lands in `.Living`, which the command observer walks, because it skips
+  only folders whose name on disk is exactly `.living` or `.mycelium`. The
+  adapter skipped the edit's interval by its spelling, so a command running
+  beside it recorded the edit's bytes as its own sole, current write. The
+  adapter now decides by the folder's name on disk in every path (the
+  PreToolUse interval, the App and `agy` callback, the early close at a later
+  PreToolUse, Stop recovery and the IDE PostToolUse), so the command's write
+  is `shared`. A folder that does not exist yet is judged by the spelling
+  that will create it. The observer skips only folders, so an edit of a
+  root-level file or link named `.living` or `.mycelium` is observed too.
+  Activity credit is unchanged and still follows the path's spelling, as the
+  shared activity tracker does. No migration is needed.
 
 ## [0.11.0] - 2026-11-29
 

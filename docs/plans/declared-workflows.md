@@ -1,7 +1,9 @@
 # Declared workflows: offering Snakemake or DVC at setup
 
-Status: 2026-11-27. Phase 1 is implemented on this branch, except the two
-items marked "deferred" in its table; phases 2 and 3 are proposals. The statements
+Status: 2026-11-30. Phase 1 shipped in 0.11.0, except the two items marked
+"deferred" in its table. Phase 2 is being implemented on
+`feat/declared-workflows-phase2`, to the design below; phase 3 is a
+proposal. The statements
 about what each tool records were checked by running a two-step example
 (plus one 3 MB input) in Snakemake 9.27.2 and DVC 3.67.1 on macOS; see
 "What the trial showed". Cluster runs, Windows, and R were not tried.
@@ -167,34 +169,138 @@ tool's record is translated into Mycelium's, not handed to Warrant as is.
 
 ### Design
 
-1. **A step record.** One small committed JSON file per analysis,
-   `analysis/<name>/outputs/steps.json`, listing each declared step that
-   has run: tool, step name, command, and inputs and outputs with sha256
-   and size. For DVC it is derived from `dvc.lock` (hash each listed file
-   once, computing md5 and sha256 together; where the md5 matches the lock,
-   the sha256 is the content the step used). Lock paths are relative to
-   the stage's `wdir`, which only `dvc.yaml` records, so the reader needs
-   both files. For Snakemake it is written
-   by an exporter at the end of a run.
-2. **The exporter runs off the hook path.** `export_declared_steps.py` is
-   run by the workflow itself (an `onsuccess:` handler in the Snakefile
-   template; a final DVC stage or a plain call after `dvc repro`), so it
-   does not depend on the agent remembering and adds nothing to
-   PostToolUse or Stop.
-3. **The index reads step records as a third source**, beside manifests
-   and observation stores. A declared input becomes a read with
-   `source: "declared"`; a declared output becomes a write that the
-   observer's change list for the same call can confirm.
-4. **Two additive schema changes**: `declared` joins the `source` values
-   of a file record (today `inferred-static`, `inferred-repository`,
-   `inferred-shell`), and an event or index entry may carry
-   `workflow: {tool, step, file}`. No existing field changes meaning.
-5. **The lifecycle is untouched.** A `snakemake` or `dvc repro` call is
-   still one Bash call that the observer brackets and the reminder logic
-   sees as today.
+Decided 2026-11-30, when phase 2 started.
 
-Roughly: the exporter and the `dvc.lock` reader (300 to 400 lines with
-tests), the index source (100 to 200), the schema and its documentation.
+1. **A step record per workflow file or rule, committed beside the
+   manifests.** `export_declared_steps.py` writes one file per DVC
+   `dvc.yaml` (`.living/log/declared-steps/dvc/<encoded path>.json`) and
+   per Snakemake rule (`.../snakemake/<rule>.json`): tool, step name,
+   workflow file, the step's analysis (the `analysis/<name>/` folder
+   holding its outputs, else `_repository`), and each input and output
+   with its sha256, size and how far that hash can be trusted (below). No
+   command text or parameter values: the workflow file holds the
+   declaration, and committed records keep commands only after redaction,
+   which the exporter cannot do. The record lives under `.living/log/` and
+   not in `outputs/`, so a DVC stage that declares a whole folder cannot
+   delete it and the rule that every kept output comes from a declared
+   step does not apply to it. A file is written only when its content
+   changes, with no export time, so rerunning the exporter without a new
+   run leaves git clean.
+
+   *Why per workflow file or rule, not per analysis* (changed after three
+   review rounds): with records per analysis, a step could move between
+   files, so a failure part way, a sparse checkout, or a merge across
+   checkouts could lose it, and every fix exposed another case. A step
+   cannot leave its workflow file or rule, an export rewrites only its own
+   tool's records, each from its own source, and nothing is ever removed.
+2. **One exporter for both tools, run with the project's Python.**
+   DVC: read each `dvc.yaml` and the `dvc.lock` beside it (the root and
+   `analysis/*/`). Lock paths are relative to the stage's `wdir`, which
+   only `dvc.yaml` records. The YAML parser is the one DVC itself installs
+   (`ruamel.yaml`, else PyYAML); the index never parses YAML. Snakemake:
+   read `.snakemake/metadata/`, one record per output; outputs of one job
+   share `rule` and `job_hash` and become one step. Records marked
+   `incomplete` (in the record or under `.snakemake/incomplete/`), and
+   records whose output no longer exists, are skipped. Paths through a
+   symbolic link, or outside the repository (an absolute `wdir`), are
+   never read.
+   The exporter runs from the plugin through `.mycelium/plugin-root`, never
+   from a copy in the project: a copy goes stale, and the detector counts a
+   project script as an analysis run (it trusts only the plugin's own
+   helpers), so a by-hand export would reopen the post-action reminder. A
+   clone without Mycelium skips the export. It writes nothing outside
+   `.living/log/declared-steps/`.
+3. **How far a hash is trusted** (`hash_status` of each file):
+   - `matches-run`: the tool recorded this content for the run (DVC's md5,
+     or Snakemake's input checksum, equals the file now), so the sha256 is
+     the content the step used or wrote.
+   - `changed-since-run`: the tool recorded different content.
+   - `at-export`: the tool kept no hash to compare (Snakemake outputs,
+     Snakemake inputs above its checksum size limit, DVC parameter files),
+     so the sha256 is the file at export time. A Snakemake output must
+     still have the mtime Snakemake recorded as its end time, and an input
+     must be older than its job's start; otherwise it is
+     `changed-since-run`, so a hand edit after the run is never credited
+     to the rule.
+   - `params-match` / `params-changed`: a DVC parameter file, never
+     hashed, since one file serves several stages each tracking its own
+     keys; whether every value the lock tracked is still in it.
+   - `missing`, `directory` (a declared folder; not hashed), `linked`,
+     `external`, `outside-repository`, `unresolved`, `unreadable`.
+
+   `snakemake --touch` and `dvc commit` rewrite the tool's record without
+   running anything, and the exporter cannot tell. The guide's `onsuccess:`
+   handler skips `--touch` runs; the guide forbids both for marking results
+   current and says to rerun if they were used.
+   DVC 2 lock entries without `hash: md5` used a line-ending-normalised md5,
+   which proves no exact bytes: such an entry is always `at-export`.
+4. **Merging, so one checkout cannot erase another's record.** DVC's lock
+   is committed, so a workflow's record is rewritten from it; a recorded
+   stage the lock lacks (an older lock restored) is kept and checked
+   against the files, and a workflow with no lock, or not in this checkout
+   (a sparse checkout, a removed pipeline: the export warns), keeps its
+   record. A record git tracks but the checkout left out is never
+   recreated. Snakemake's
+   metadata is local and covers only what ran in this checkout. Within a
+   rule's record, a job is known by its set of outputs:
+   - a recorded job is replaced only by this checkout's job with the same
+     outputs, every one that exists still as that job left it
+     (`matches-run` or `at-export`); a deleted `temp()` output keeps its
+     place in the set, since Snakemake keeps its metadata. A local job that
+     fails that never stands beside the recorded one;
+   - otherwise the recorded job is kept, and its hashes are checked against
+     the files (the same path checks as the tool's): a changed file is
+     `changed-since-run`, a missing one `missing`, and the hash it vouched
+     for moves to `recorded`, so a file put back as it was is vouched for
+     again. It is never dropped, since its files may be a collaborator's;
+     deleting the record file and exporting again retires it.
+
+   Exports of one checkout take turns under a lock in `.mycelium/`. A
+   Snakemake job with several outputs is named by its first output and a
+   short hash of them all. A merge conflict in a record is settled by
+   `export_declared_steps.py resolve`, which keeps every step either side
+   recorded;
+   a renamed or moved stage keeps its old step, with a warning, until its
+   record is deleted.
+
+5. **Triggering, off the hook path.** Snakemake: the `onsuccess:` handler
+   in the main Snakefile calls the exporter, never failing the run if it
+   is missing. DVC: the command that runs `dvc repro` (`run.sh`, or the
+   agent) runs the exporter after it. Nothing is added to PostToolUse or
+   Stop.
+6. **The index reads step records as a third source**, beside manifests
+   and observation stores. A declared input becomes a read with
+   `source: "declared"`. A declared output whose sha256 matches an observed
+   write at the same path is joined to it: the write keeps its observed
+   evidence and gains the step (`declared_steps`, each keeping its own
+   `declared_hash_origin`). A declared output with no matching observation
+   becomes a write with `evidence: "declared"`, which, like an inferred
+   write, never supersedes anything on its own. The join needs exactly
+   one observed call with those bytes at that path, whose recorded event
+   ran the tool on a workflow file, and is still a content match: an event
+   query lists such writes as `matching_writes`, apart from the step's
+   own. A matching `cp` never stands in for the step's run. Entries with no
+   repository path (`unresolved`, `external`, `outside-repository`) are
+   left out; a record folder behind a link is not followed.
+7. **Warrant can read either.** The step record gets its own stable entry
+   point in `provenance-schema.json` (`declared_steps`), and the index's
+   query results carry the joined steps. Whether Warrant reads committed
+   records or the index, it sees declared steps; manifests are unchanged.
+8. **Additive schema changes only:** `declared` joins the `source` values
+   of a file record; `declared_steps` is a new definition; `hash_origin`
+   gains `declared-tool-verified` and `declared-at-export`; an index write
+   may carry `declared_steps` and `evidence: "declared"`. No existing field
+   changes meaning.
+9. **`dvc repro` counts as an analysis run** for the post-action reminder,
+   as `snakemake` already does (the phase 1 leftover), as do `dvc exp run`
+   and `dvc stage add --run`. In a repository that chose a tool, a DVC run
+   whose command did not export gets the export command in the reminder.
+   `dvc queue start` is not detected: its runs happen later, in DVC's
+   workers. A `wdir` changed without a rerun is read against the new
+   folder, as DVC itself does; the guide says to rerun first.
+
+Roughly: the exporter (300 to 400 lines with tests), the index source (100
+to 200), the detector change, the schema and its documentation.
 
 ## Phase 3: checks and clean-up
 
@@ -215,23 +321,20 @@ reader can always tell a declared edge from an inferred one.
 
 ## Open questions
 
-1. **What does Warrant read?** If it reads index query results, design
-   point 3 is enough. If it reads committed manifests directly, step
-   records must also be folded into manifests, or Warrant must read
-   `steps.json`.
+1. **What does Warrant read?** Settled by design point 7: the step record
+   is its own schema entry point and also reaches the index, so either
+   reader sees it.
 2. **Should the offer recommend a tool?** Proposed: neutral, except when a
    workflow file already exists.
 3. **Which tool for whom.** Snakemake fits the field and cluster work. DVC
    fits provenance better: its lock file is committed and already carries
-   content hashes, so it needs no exporter.
+   content hashes, so its exporter needs no run-time hook.
 4. **Cluster jobs.** Outputs that appear after the Bash call returns are
    invisible to the observer. A step record still covers them, which is a
    reason to prefer declaration for cluster work, but the exporter must run
    when the jobs finish.
-5. **Reading YAML.** `dvc.lock` needs a real YAML parser and Mycelium's
-   scripts avoid third-party imports. The simplest answer is to run the
-   exporter with the project's own Python, where DVC has already installed
-   one.
+5. **Reading YAML.** Settled by design point 2: the exporter runs with
+   the project's Python and DVC's own YAML parser.
 6. **Small-input checksums in Snakemake.** For a large input the exporter
    can only hash the file as it is at export time, so it cannot tell
    whether the file changed between the run and the export. Running the
@@ -243,9 +346,8 @@ reader can always tell a declared edge from an inferred one.
 
 1. Done: both tools run on a two-step example (see "What the trial
    showed"). Still to try: an R step, a cluster run, and a real project.
-2. Phase 1. Done on Claude Code with a live setup and one DVC analysis;
-   still to do: a live Codex run, a live Snakemake analysis, and making
-   `dvc repro` count as an analysis run.
-3. Answer open question 1 with whoever builds Warrant.
-4. Phase 2 for DVC first (no exporter needed), then Snakemake.
-5. Phase 3 as needed.
+2. Done: phase 1, shipped in 0.11.0, with live runs on Claude Code, Codex,
+   and Opus 5.5 sessions.
+3. Phase 2, both tools in one branch: the exporter, the index source, the
+   schema, `dvc repro` recognition.
+4. Phase 3 as needed.

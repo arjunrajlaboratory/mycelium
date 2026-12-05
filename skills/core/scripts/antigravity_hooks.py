@@ -158,7 +158,61 @@ EVENTS = {"PreInvocation", "PostToolUse", "PostInvocation", "Stop"}
 EDITS = {"write_to_file", "replace_file_content", "multi_replace_file_content"}
 # App edit tools with captured typed native evidence (successful built-in edits).
 APP_EDITS = set(app_store.EDIT_TOOLS)
+# Edits here earn no activity credit: agent configuration and Mycelium's own state.
 PROTECTED = {".agents", "_agents", ".agent", ".mycelium", ".living"}
+# The protected folders the command observer never walks (io_observer.EXCLUDED_DIR_NAMES). An edit
+# there opens no observer interval, since no command's change list can ever include its bytes.
+# Every other edit is observed, protected or not: an edit with no interval lets a command running
+# beside it claim the edit's bytes as its own, sole and current-in-record.
+UNOBSERVED_EDIT_DIRS = {".mycelium", ".living"}
+
+
+def protected_part(root, relative, names=PROTECTED, by_spelling=True):
+    """Whether a root-relative path is the root itself or lies in one of ``names`` (by default
+    the protected directories, which earn no activity credit).
+
+    A spelling that differs only in case (`.Living`) counts only when it reaches a directory
+    stored on disk under one of ``names``, as on a case-insensitive volume; a directory
+    actually named `.Living` is project data. With ``by_spelling`` an exact spelling counts
+    whatever the directory is stored as: activity credit, which the shared activity tracker
+    also judges by spelling. Without it (``edit_unobserved``) the answer follows only the
+    directory's name on disk, which is what the command observer's walk compares with its
+    excluded names: `.living` reaching a directory stored as `.Living` does not count. A
+    directory that does not exist yet is created under the spelling the path uses. The walk
+    excludes only directories, so without ``by_spelling`` a file or link of that name (or the
+    path naming one) is walked like any other file and does not count either."""
+    parts = Path(relative).parts
+    if not parts:
+        return True
+    first = parts[0]
+    if by_spelling and first in names:
+        return True
+    if not by_spelling and len(parts) == 1:
+        return False  # the path names `.living` itself: a file there is walked
+    folded = first.casefold()
+    if folded not in {name.casefold() for name in names}:
+        return False
+    try:
+        reached = os.lstat(Path(root) / first)
+    except FileNotFoundError:
+        return first in names  # nothing there yet: a new directory of that spelling
+    except OSError:
+        return False
+    if not by_spelling and not stat.S_ISDIR(reached.st_mode):
+        return False  # a file, or a link the walk lists but never follows
+    try:
+        return any(name in names and name.casefold() == folded
+                   and os.path.samestat(reached, os.lstat(Path(root) / name))
+                   for name in os.listdir(root))
+    except OSError:
+        return False  # the name on disk is unproven: observe the edit
+
+
+def edit_unobserved(root, relative):
+    """Whether an edit at this root-relative path opens no observer interval and gets no edit
+    observation: only the root itself and the protected directories the observer never walks,
+    judged as the observer judges them, by the directory's name on disk."""
+    return protected_part(root, relative, UNOBSERVED_EDIT_DIRS, by_spelling=False)
 
 
 def file_sha256(path, limit=app_store.MAX_SCAN_BYTES, deadline=None):
@@ -742,6 +796,22 @@ def target_root(payload, roots):
     return None
 
 
+def edit_observation_recorded(root, host, session_id, step):
+    """Whether an edit observation of this native step is already on record. A second one
+    would hash the file again, later, when it may hold another call's bytes."""
+    try:
+        import io_observer
+        state_dir = observer_state_dir(root)
+        store = io_observer.observations_path(state_dir, host, session_id)
+        if not io_observer._io_dir_chain_safe(state_dir / "io", store.parent):
+            return False  # nothing trustworthy on record; the journal's `once` still guards
+        observation = f"{host}:{observer_call_id(step)}"
+        return any(record.get("observation_id") == observation and record.get("status") == "edit"
+                   for record in io_observer._read_lines(store))
+    except Exception:
+        return False
+
+
 def observer_turn_end(root, session_id):
     """Close this work cycle's observer intervals that got no Post; best effort, never raises.
 
@@ -1023,6 +1093,9 @@ def _dispatch(event, payload, plugin_root, host):
                         pending.pop(step_key, None)
                         save()
 
+            def edit_observed(step_index):
+                return edit_observation_recorded(root, host, session_id, step_index)
+
             def observe_edit(step_index, path, timeout=12, expected_sha256=None, bytes_unknown=False,
                              single_path=False):
                 """Close a successful edit's observer interval (opened by PreToolUse) with its
@@ -1038,6 +1111,8 @@ def _dispatch(event, payload, plugin_root, host):
                     return
                 turn["actions"][action] = "done"
                 save()
+                if edit_observed(step_index):
+                    return  # a later call's PreToolUse already closed it (close_settled_app_edits)
                 try:
                     run_hook("mycelium-io-observer.sh", dict(
                         data, hook_event_name="PostToolUse", tool_name="Write",
@@ -1053,6 +1128,14 @@ def _dispatch(event, payload, plugin_root, host):
                 except Exception as exc:
                     print(f"Mycelium Antigravity: edit observation for step {step_index}: "
                           f"{one_line(exc, 300)}", file=sys.stderr)
+
+            def edit_relative(found, step_index):
+                """One verified native edit's path relative to this root, or None if not this root's."""
+                if found["source_step"] != step_index or step_index <= user_step:
+                    return None
+                if contained_root(found["path"], roots) != root:
+                    return None
+                return Path(found["path"]).relative_to(root)
 
             def lint_edit(step_index, path):
                 """Run diff-scoped scilintr best-effort on edited Python/R files; never blocks Stop."""
@@ -1106,19 +1189,19 @@ def _dispatch(event, payload, plugin_root, host):
 
             def edit_target(found, step_index):
                 """Whether one verified native edit earns activity credit in this root."""
-                if found["source_step"] != step_index or step_index <= user_step:
-                    return False
-                if contained_root(found["path"], roots) != root:
-                    return False
-                relative = Path(found["path"]).relative_to(root)
-                return bool(relative.parts) and relative.parts[0] not in PROTECTED
+                relative = edit_relative(found, step_index)
+                return relative is not None and not protected_part(root, relative)
 
             def credit_app_edit(found, step_index):
-                """Direct-callback activity credit; one durable action key per step."""
-                if edit_target(found, step_index):
+                """Direct-callback activity credit (one durable action key per step) and observation."""
+                relative = edit_relative(found, step_index)
+                if relative is None:
+                    return
+                if not protected_part(root, relative):
                     apply_hooks([ACTIVITY_HOOK],
                                 dict(data, tool_name="Write", tool_input={"file_path": found["path"]},
                                      tool_response={"success": True}), step_index)
+                if not edit_unobserved(root, relative):
                     observe_edit(step_index, found["path"], single_path=True)
                     lint_edit(step_index, found["path"])
                 elif (
@@ -1243,8 +1326,8 @@ def _dispatch(event, payload, plugin_root, host):
                 only a `write_file` whose file still holds exactly its Content is hashed
                 (the observer re-checks that digest); any other edit is recorded as a
                 write of the path with its bytes unknown. Only edits with recorded
-                activity (or that the tracker ignores, which the callback observes too)
-                qualify. Optional work: it runs only in the Stop's last root, so no later
+                activity (or that earn none: tracker-ignored or protected paths, which
+                the callback observes too) qualify. Optional work: it runs only in the Stop's last root, so no later
                 root's required recovery waits on it, and only within the budget left
                 before finalization.
                 """
@@ -1252,12 +1335,15 @@ def _dispatch(event, payload, plugin_root, host):
                     return
                 for found in scan["edits"]:
                     step, path = found["step"], found["path"]
-                    if not edit_target(found, step) or f"{step}:io-observer" in turn["actions"]:
+                    relative = edit_relative(found, step)
+                    if relative is None or edit_unobserved(root, relative) or \
+                            f"{step}:io-observer" in turn["actions"]:
                         continue
-                    if any(c in path for c in "\0\r\n"):
+                    if any(c in path for c in "\0\r\n") or edit_observed(step):
                         continue
                     credited = turn["actions"].get(f"{step}:{ACTIVITY_HOOK}") == "done"
-                    if not credited and not tracker_ignores(Path(path).relative_to(root).as_posix()):
+                    if not credited and not protected_part(root, relative) and \
+                            not tracker_ignores(relative.as_posix()):
                         continue
                     spare = app_stop_deadline - time.monotonic() - APP_FINALIZE_RESERVE_SECONDS
                     if spare < APP_RECOVERY_OBSERVE_MIN_SECONDS:
@@ -1540,11 +1626,10 @@ def _dispatch(event, payload, plugin_root, host):
                         complete_commands()
                 elif name in EDITS and not payload.get("error") and step.get("status") == "DONE":
                     relative = Path(args["TargetFile"]).relative_to(root)
-                    if relative.parts and relative.parts[0] not in {".agents", "_agents", ".agent", ".mycelium", ".living"}:
-                        data.update(tool_name="Write", tool_input={"file_path": args["TargetFile"]}, tool_response={"success": True})
-                        hooks = ["mycelium-activity-tracker.sh"]
-                        apply_hooks(hooks, data, boundary)
-                        hooks = []
+                    if not protected_part(root, relative):
+                        apply_hooks([ACTIVITY_HOOK], dict(data, tool_name="Write", tool_input={
+                            "file_path": args["TargetFile"]}, tool_response={"success": True}), boundary)
+                    if not edit_unobserved(root, relative):
                         observe_edit(boundary, args["TargetFile"])
                         lint_edit(boundary, args["TargetFile"])
                     elif relative.parts and relative.parts[0] == ".living" and f"{boundary}:living-attr" not in turn["actions"]:
@@ -1710,6 +1795,17 @@ PRE_LOCK_SECONDS = 0.5  # journal lock wait; the observer's default (2 s) exceed
 PRE_FAULT_FILE = ".mycelium/antigravity-pre-fault"
 PRE_FAULT_ENV = "MYCELIUM_ANTIGRAVITY_PRE_FAULT"
 PRE_FAULTS = {"crash", "slow", "hang", "exit"}
+# An App PreToolUse first closes earlier edits the App's store proves done (see
+# close_settled_app_edits). It keeps this much of its deadline for its own call (journal
+# append and snapshot walk), considers at most this many open edits, and hashes an edited
+# file for its Content digest only up to this size (a larger one is recorded unhashed).
+# An edit still open after this many later calls' PreToolUse (a failed, still running or
+# unrecognised edit) is no longer looked up: each lookup copies the whole store.
+APP_PRE_EDIT_CLOSE_RESERVE_SECONDS = 0.6
+APP_PRE_EDIT_CLOSE_MAX = 16
+APP_PRE_EDIT_CLOSE_TRIES = 3
+APP_PRE_EDIT_HASH_MAX_BYTES = 4 * 1024 * 1024
+_OBSERVER_CALL = re.compile(r"ag-step-([0-9]+)")
 
 
 def observer_call_id(step):
@@ -1789,6 +1885,99 @@ def _file_fault(roots):
     return None
 
 
+def close_settled_app_edits(cid, root, roots, session, user_step, step, deadline, host=APP_HOST):
+    """Close this work cycle's earlier edits that the host's own store (App or CLI) proves done.
+
+    Runs at an App or CLI PreToolUse, before the new call's interval opens. The App
+    delivers an edit's PostToolUse while the edit's step row is still RUNNING (every live
+    App 2.36.0 run), so the callback cannot verify it and its interval stays open until
+    Stop recovery. Every call in between is then journaled beside the edit: a script written
+    and then run gets its outputs attributed `shared`.
+
+    An edit interval of this session (``user_step < k < step``) is closed here only when
+    the store's committed row ``k`` is a terminal, built-in, typed FileEdit for that same
+    step, whose canonical path lies in this root outside the directories the observer never
+    walks (``edit_unobserved``): the validator Stop recovery uses. The row is read before this close is journaled, and the
+    new call cannot start before its PreToolUse returns, so the edit finished first. The
+    close is the edit observation the callback would have made, only later: any call that
+    ran beside the edit until now is still listed as overlapping it. As at Stop, the path
+    is hashed only for a `write_file` whose file holds exactly its Content (the observer
+    checks that digest again); otherwise (an `edit_file` or an append) it is recorded as
+    written with its bytes unknown.
+    An edit the store does not prove done (still running, failed, another shape), or one
+    there is no time for, stays open, so later calls stay `shared` with it. The store copy
+    is bounded by the same spare time, so this never costs the new call its own interval.
+    Of several closers of one edit (a parallel PreToolUse, the late callback, Stop
+    recovery) only the first to reach the journal publishes (`io_observer.post`'s
+    ``once``). Returns the closed steps.
+    """
+    import io_observer
+
+    def spare():
+        return deadline - time.monotonic() - APP_PRE_EDIT_CLOSE_RESERVE_SECONDS
+
+    if spare() <= 0:
+        return []
+    state_dir = observer_state_dir(root)
+    journal = io_observer.journal_path(state_dir)
+    if not io_observer._io_dir_chain_safe(state_dir / "io", journal.parent):
+        return []
+    records = io_observer._journal_records(journal)
+    candidates = {}
+    for interval in io_observer._intervals(records).values():
+        match = _OBSERVER_CALL.fullmatch(interval.call)
+        if (match and interval.host == host and interval.session == session and interval.tool == "Write"
+                and interval.post_seq is None and not interval.background
+                and user_step < int(match.group(1)) < step):
+            candidates[int(match.group(1))] = interval.pre_seq
+    candidates = sorted(candidates.items())[-APP_PRE_EDIT_CLOSE_MAX:]
+    # Earlier lookups of an edit: the journaled PreToolUse of each later step of this cycle
+    # (a `start_unknown` pre, written for a call whose own never reached the journal, looked
+    # nothing up). Counted only for the few edits kept above, so a long turn stays cheap.
+    lookups = []
+    for record in records:
+        match = _OBSERVER_CALL.fullmatch(str(record.get("call")))
+        if (match and record.get("ev") == "pre" and record.get("host") == host
+                and record.get("session") == session and not record.get("start_unknown")
+                and integer(record.get("seq"))):
+            lookups.append((record["seq"], int(match.group(1))))
+    open_edits = [edited for edited, pre_seq in candidates
+                  if sum(seq > pre_seq and later > edited for seq, later in lookups)
+                  < APP_PRE_EDIT_CLOSE_TRIES]
+    if not open_edits or spare() <= 0:
+        return []
+    scan = app_store.recover_edits(cid, open_edits[0] - 1, open_edits[-1], steps=open_edits,
+                                   seconds=min(app_store.SCAN_SECONDS, spare()), root=store_root(host),
+                                   bound_snapshot=True)
+    closed = []
+    for found in scan["edits"]:
+        edited, path = found["step"], found["path"]
+        if edited not in open_edits or found["source_step"] != edited or contained_root(path, roots) != root:
+            continue
+        if edit_unobserved(root, Path(path).relative_to(root)) or any(c in path for c in "\0\r\n"):
+            continue
+        if spare() <= 0:
+            break
+        if edit_observation_recorded(root, host, session, edited):
+            continue  # a parallel PreToolUse closed it first
+        digest = found.get("content_sha256")
+        proven = bool(digest) and file_sha256(path, limit=APP_PRE_EDIT_HASH_MAX_BYTES,
+                                              deadline=deadline - APP_PRE_EDIT_CLOSE_RESERVE_SECONDS) == digest
+        if spare() <= 0:
+            break
+        # Its lock waits stop where the reserve starts; a post that cannot reach the journal
+        # in time publishes nothing (`once`) and the edit stays open.
+        with io_observer.lock_deadline(deadline - APP_PRE_EDIT_CLOSE_RESERVE_SECONDS):
+            published = io_observer.post(
+                state_dir, host=host, session=session, call_id=observer_call_id(edited), tool="Write",
+                repo_root=root, edited=[(path, "written")], outcome="success",
+                expected_sha256=digest if proven else None, bytes_unknown=not proven,
+                single_path=True, once=True)
+        if published is not None:
+            closed.append(edited)
+    return closed
+
+
 def pre_tool_use(payload, host=HOST, *, deadline=None):
     """Open the observer's interval for one native call; return [(root, session, call)] observed.
 
@@ -1852,8 +2041,7 @@ def _pre_tool_use(payload, host, deadline):
         root = contained_root(raw, roots)
         if root is None:
             return []
-        relative = Path(raw).relative_to(root)
-        if not relative.parts or relative.parts[0] in PROTECTED:
+        if edit_unobserved(root, Path(raw).relative_to(root)):
             return []
         targets = [root]
     records = transcript_records(transcript)
@@ -1876,6 +2064,12 @@ def _pre_tool_use(payload, host, deadline):
                 if turn is None:
                     continue  # no work cycle was ever started: nothing to key the call to
                 session = f"{cid}-turn-{user_step}"
+                if app and turn["status"] == "active":
+                    try:  # before this call's interval opens, within a reserve kept for it
+                        close_settled_app_edits(cid, root, roots, session, user_step, step, deadline, host)
+                    except Exception as error:
+                        print(f"Mycelium Antigravity PreToolUse ({root}): earlier edits: "
+                              f"{one_line(error, 300)}", file=sys.stderr)
                 state_dir = observer_state_dir(root)
                 if root in unobserved or turn["status"] != "active":
                     # Late or unowned (no Post will close it), or never observable: journal
@@ -1912,6 +2106,10 @@ def pre_tool_main(args, host):
 
     def expire(_signum, _frame):
         os.write(1, PRE_ALLOW.encode())
+        try:
+            app_store.discard_snapshots()  # an early close's store copy, if it was mid-read
+        except Exception:
+            pass
         os._exit(0)
 
     try:

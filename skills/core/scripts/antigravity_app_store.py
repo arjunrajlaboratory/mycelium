@@ -224,11 +224,40 @@ def _file_identity(path):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
 
-def _snapshot(path, directory):
-    """Copy the store and its WAL with plain reads; both must be unchanged across the copy."""
+SNAPSHOT_CHUNK = 1024 * 1024
+# Private snapshot directories not yet removed (see `discard_snapshots`).
+_LIVE_SNAPSHOTS = set()
+
+
+def discard_snapshots():
+    """Remove the snapshot directories still in use. A hook past its hard deadline calls this
+    before it exits without unwinding, so no copy of the store is left in the temp directory."""
+    for directory in list(_LIVE_SNAPSHOTS):
+        shutil.rmtree(directory, ignore_errors=True)
+        _LIVE_SNAPSHOTS.discard(directory)
+
+
+def _copy(source, target, deadline):
+    """copyfileobj, but checked against ``deadline`` (a monotonic time) between chunks."""
+    while True:
+        if deadline is not None and time.monotonic() > deadline:
+            raise Unverified("no time left to snapshot the native store")
+        chunk = source.read(SNAPSHOT_CHUNK)
+        if not chunk:
+            return
+        target.write(chunk)
+
+
+def _snapshot(path, directory, deadline=None):
+    """Copy the store and its WAL with plain reads; both must be unchanged across the copy.
+
+    With ``deadline`` (a monotonic time), a copy or retry that would run past it raises
+    Unverified instead: a hook with a hard bound gives up rather than overrun it."""
     wal = path.with_name(path.name + "-wal")
     copy = Path(directory) / "store.db"
     for _ in range(SNAPSHOT_ATTEMPTS):
+        if deadline is not None and time.monotonic() > deadline:
+            raise Unverified("no time left to snapshot the native store")
         before = (_file_identity(path), _file_identity(wal))
         if before[0] is None:
             raise Unverified("native store unavailable")
@@ -238,33 +267,43 @@ def _snapshot(path, directory):
             stale.unlink(missing_ok=True)
         try:
             with open(path, "rb") as source, open(copy, "xb") as target:
-                shutil.copyfileobj(source, target)
+                _copy(source, target, deadline)
             if before[1] is not None:
                 with open(wal, "rb") as source, open(copy.with_name("store.db-wal"), "xb") as target:
-                    shutil.copyfileobj(source, target)
+                    _copy(source, target, deadline)
         except FileNotFoundError:
             continue
+        if deadline is not None and time.monotonic() > deadline:
+            raise Unverified("no time left to snapshot the native store")  # the last read ran over
         if (_file_identity(path), _file_identity(wal)) == before:
             return copy
     raise Unverified("native store kept changing during its snapshot")
 
 
-def _session(cid, work, root=None):
-    """Run work(connection) on a query-only connection to a private snapshot of the exact store."""
+def _session(cid, work, root=None, deadline=None):
+    """Run work(connection) on a query-only connection to a private snapshot of the exact store.
+
+    ``deadline`` (a monotonic time) bounds the snapshot copy; see `_snapshot`."""
     path = store_path(cid, root)
     directory = None
     try:
         before = _validate(path)
         directory = tempfile.mkdtemp(prefix="mycelium-app-store-")
-        copy = _snapshot(path, directory)
+        _LIVE_SNAPSHOTS.add(directory)
+        copy = _snapshot(path, directory, deadline)
         connection = sqlite3.connect(copy.as_uri(), uri=True, timeout=1, isolation_level=None)
+        if hasattr(sqlite3, "SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE"):  # Python 3.12+
+            # Closing the copy would otherwise checkpoint its WAL into it: time a hook lacks.
+            connection.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
     except (OSError, sqlite3.Error) as error:
         if directory:
             shutil.rmtree(directory, ignore_errors=True)
+            _LIVE_SNAPSHOTS.discard(directory)
         raise Unverified(f"native store unavailable ({type(error).__name__})") from error
     except Unverified:
         if directory:
             shutil.rmtree(directory, ignore_errors=True)
+            _LIVE_SNAPSHOTS.discard(directory)
         raise
     try:
         connection.execute("PRAGMA query_only = ON")
@@ -281,6 +320,7 @@ def _session(cid, work, root=None):
     finally:
         connection.close()
         shutil.rmtree(directory, ignore_errors=True)
+        _LIVE_SNAPSHOTS.discard(directory)
     try:
         if _validate(path) != before:
             raise Unverified("native store changed identity during read")
@@ -452,17 +492,30 @@ SCAN_SECONDS = 2.0
 MAX_SCAN_REASONS = 32
 
 
-def recover_edits(cid, after, through, *, seconds=SCAN_SECONDS, root=None):
+MAX_EXACT_STEPS = 64
+
+
+def recover_edits(cid, after, through, *, seconds=SCAN_SECONDS, root=None, steps=None,
+                  bound_snapshot=False):
     """Committed verified edits with ``after < idx <= through``, from one read-only snapshot.
 
     Returns {"status": "complete" | "truncated", "edits": [...], "rejected": {idx: reason}}.
     The type marker is only a coarse SQL prefilter; every candidate passes the shared
     validator. A store that cannot be read raises Unverified; a scan that hits a row,
     byte, work, or time bound reports ``truncated`` and is never complete.
+
+    ``steps`` limits the scan to those exact indexes (within the range), so rows nobody
+    asked about cannot use up its row and byte bounds. With ``bound_snapshot``, ``seconds``
+    bounds the snapshot copy too, not only the query (a hook under a hard deadline).
     """
     for value in (after, through):
         if not isinstance(value, int) or isinstance(value, bool) or value < -1:
             raise Unverified("invalid recovery range")
+    if steps is not None:
+        steps = sorted(set(steps))
+        if not steps or len(steps) > MAX_EXACT_STEPS or not all(
+                isinstance(k, int) and not isinstance(k, bool) and k >= 0 for k in steps):
+            raise Unverified("invalid recovery steps")
     marker = FILE_EDIT_TYPE.encode()
     deadline = time.monotonic() + max(0.0, seconds)
     work = {"steps": 0}
@@ -481,8 +534,11 @@ def recover_edits(cid, after, through, *, seconds=SCAN_SECONDS, root=None):
                 # Uniqueness over every row with this idx, in the same statement snapshot.
                 "(SELECT count(*) FROM steps AS other WHERE other.idx = steps.idx) "
                 "FROM steps WHERE idx > ? AND idx <= ? AND step_type = ? AND step_format = ? AND status = ? "
-                "AND instr(step_payload, ?) > 0 ORDER BY idx LIMIT ?",
-                (MAX_PAYLOAD, after, through, STEP_GENERIC, STEP_FORMAT, STATUS_DONE, marker, MAX_SCAN_ROWS + 1))
+                "AND instr(step_payload, ?) > 0"
+                + (f" AND idx IN ({', '.join('?' * len(steps))})" if steps is not None else "")
+                + " ORDER BY idx LIMIT ?",
+                (MAX_PAYLOAD, after, through, STEP_GENERIC, STEP_FORMAT, STATUS_DONE, marker,
+                 *(steps or ()), MAX_SCAN_ROWS + 1))
             for row in cursor:
                 if len(rows) == MAX_SCAN_ROWS:
                     status = "truncated"
@@ -498,7 +554,7 @@ def recover_edits(cid, after, through, *, seconds=SCAN_SECONDS, root=None):
             status = "truncated"
         return status, rows
 
-    status, rows = _session(cid, scan, root)
+    status, rows = _session(cid, scan, root, deadline if bound_snapshot else None)
     edits, rejected = [], {}
     for idx, row_status, size, payload, copies in rows:
         try:

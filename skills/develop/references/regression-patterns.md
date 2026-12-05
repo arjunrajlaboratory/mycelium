@@ -1155,6 +1155,16 @@ response loss after real Stop effects; assert final hashes, one action, and no
 redispatch. Test the generated hook launcher and child Python against venv-only
 packages. Retain unresolved outcomes when the required evidence is unavailable.
 
+**Recurrence (Antigravity App 2.36.0, 0.11.0 audit):** the App delivers every
+`write_file`/`edit_file` PostToolUse while the edit's store row is still
+RUNNING. Leaving that edit for Stop recovery kept its observer interval open
+across every later call of the turn, so a script written and then run had its
+outputs attributed `shared` with the edit. Settle such a step at the next
+point where its terminal evidence can be read and the ordering is still
+provable (the next call's PreToolUse, before that call's interval opens), not
+at Stop. Keep it open when the evidence does not prove it done. A later
+callback or recovery must not observe it a second time.
+
 ## 50. A hook resolves the repository from its own process directory
 
 **Failure:** Claude Code runs a linked-worktree session's hooks in the main
@@ -1340,3 +1350,46 @@ finalize. Include a Git commit with invalid UTF-8 in a basename and in a
 parent directory under a UTF-8 locale. Check that Stop still blocks and
 shows the valid basename and the escaped invalid byte, then accepts after
 reflection and preserves the escaped full paths in the finalized log.
+
+## 55. A credit exclusion is reused as an observation exclusion
+
+**Failure:** The Antigravity adapter kept one set of protected folders
+(`.agents`, `_agents`, `.agent`, `.mycelium`, `.living`) to deny activity
+credit to agent-configuration edits, and used the same set to skip the
+edit's observer interval. The command observer walks every folder outside
+its own `EXCLUDED_DIR_NAMES`, which names only `.mycelium` and `.living` of
+the five. An App, `agy` or IDE edit to `.agents/scripts/config.py` therefore
+opened no interval, and a command running beside it recorded the edit's
+bytes as its own change with `no-known-overlap`: the index answered `sole`
+and `current-in-record` for bytes the command never wrote.
+
+**Invariant:** Activity credit and I/O observation are separate decisions
+with separate exclusion lists. Skip a call's observer interval only where
+the observer can never see what the call writes, and derive or test that
+list against the observer's own exclusions so the two cannot drift. Match
+names the way the observer does: by the folder's name as stored on disk, not
+by the call's spelling. On a case-insensitive volume an edit spelled
+`.living/notes.md` lands in a folder stored as `.Living`, which the observer
+walks, so it must be observed; an edit spelled `.Living/notes.md` into a
+folder stored as `.living` must not. Only a folder that does not exist yet is
+judged by its spelling, which is the name it will be created under. The
+observer excludes folders, not files: a root-level file or link named
+`.living` is walked, so an edit of it is observed. (Activity
+credit may keep following the spelling, as the shared activity tracker does:
+it decides no lineage.) A call that may write a path the observer watches always leaves an interval, even
+when it earns no credit.
+
+**Regression evidence:** For each adapter path that can skip an edit (the
+PreToolUse interval, the direct callback, the early close at a later
+PreToolUse, Stop recovery, and the IDE PostToolUse), run a command beside
+a protected-folder edit the observer watches. Assert that the command's
+write of that file is never `sole`, and that once the edit is settled and
+closed with its edit observation it is not `current-in-record`, while the
+edit still earns no activity credit. (While an App edit is still open, the
+index lists it as an open call and may keep the write `current-in-record`,
+as for any open edit.) Assert that the unobserved folders equal the
+protected folders the observer excludes. On a case-insensitive volume, store
+the folder as `.Living`, spell the edit `.living/...`, and assert the same
+for every path; on a case-sensitive volume, assert that `.Living/...` beside
+a separate `.living` folder stays observed. Assert that a root-level file or
+link named `.living` or `.mycelium` stays observed.
