@@ -827,12 +827,15 @@ mycelium_consume_reported_unrecorded() {
 # block, with the exact recorder command, so an agent need not read this
 # hook to find out. Stop checks the content of .living/learnings.md,
 # decisions.md, conventions.md and findings/ against the cycle's start.
+# The command between backticks runs as printed (a `learning|decision|...`
+# alternative would run as a shell pipeline); the other subcommands are named
+# in prose.
 mycelium_living_howto() {
   local helper living lead="Record what this work taught"
   helper=$(cd "$HERE/../scripts" 2>/dev/null && pwd)/record_living_entry.py
   living="${REPO_ROOT:-.}/.living"
   [[ "${1:-}" != record ]] || lead="record it"
-  printf '%s as a new entry in .living/learnings.md, decisions.md, conventions.md or findings/ (that is what Stop checks): python3 %q learning|decision|finding --living-dir %q (--help lists the fields). Append new entries; never edit or extend an existing one in place. Then update %s.' \
+  printf '%s as a new entry in .living/learnings.md, decisions.md, conventions.md or findings/ (that is what Stop checks). Run `python3 %q learning --living-dir %q --help` to see the fields of a learning, then run it again with those fields in place of --help; the decision and finding subcommands work the same way. Append new entries; never edit or extend an existing one in place. Then update %s.' \
     "$lead" "$helper" "$living" "$HANDOFF_PATH"
 }
 # mycelium_with_unrecorded REASON FILE_COUNT: append the unrecorded-work
