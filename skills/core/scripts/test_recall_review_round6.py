@@ -350,3 +350,149 @@ def test_report_follows_a_reordered_learning_by_identity(repo: Path) -> None:
     (repo / ".living" / "learnings.md").write_text("# Learnings\n\n" + _LESSON_B + _LESSON_A, encoding="utf-8")
     row = _report_row(repo, ckey)
     assert row["title"].startswith("Lesson A") and row["entry_id"] == "L-2"
+
+
+# --- I. Malformed state, pending, telemetry and ledger values never escape as exceptions ---
+
+
+@pytest.mark.parametrize("bad", ['{"total_chars_injected": "12a"}', '{"injected_ids": null}', '{"injected_ids": 5}',
+                                 '{"invocations": [1]}', '{"error_injected_keys": "abc"}', '[]'])
+def test_malformed_state_is_reset_and_repaired(repo: Path, bad: str) -> None:
+    sid = "s-i-state"
+    _fail(repo, sid, SCORE)
+    st = _sdir(repo, sid) / "active-recall-state.json"
+    st.write_text(bad, encoding="utf-8")
+    res = _fail(repo, sid, "pytest tests/test_other.py")
+    assert res["status"] in {"hit", "deduped", "miss"}
+    repaired = json.loads(st.read_text(encoding="utf-8"))
+    assert isinstance(repaired["total_chars_injected"], int) and isinstance(repaired["injected_ids"], list)
+
+
+@pytest.mark.parametrize("field,value", [("entry_ids", 7), ("canonical_keys", "k"), ("snapshots", [1]),
+                                         ("error_matched_keys", 3)])
+def test_malformed_pending_record_values_do_not_raise(repo: Path, field: str, value: object) -> None:
+    sid = "s-i-pend"
+    _fail(repo, sid, SCORE)
+    pp = _sdir(repo, sid) / "pending-error-recovery.json"
+    data = json.loads(pp.read_text(encoding="utf-8"))
+    for rec in data["pending_by_cmd"].values():
+        rec[field] = value
+    data["resolved_entry_ids"] = 3
+    pp.write_text(json.dumps(data), encoding="utf-8")
+    _edit(repo, sid)
+    _fail(repo, sid, SCORE)
+    _pre(repo, sid, SCORE)
+    _pass(repo, sid, SCORE)
+    assert _stop(repo, sid)["status"] == "stop_evaluated"
+
+
+@pytest.mark.parametrize("row", [
+    {"event": "verified_crash_resolved", "command_identity": "cmd:x", "canonical_keys": 5},
+    {"event": "PostToolUseFailure", "hook_event": "PostToolUseFailure", "confirmed_failure": True,
+     "command_identity": "cmd:y", "deduped_keys": 7, "error_matched_keys": "z", "injected_hits": {"a": 1}},
+    {"event": "PostToolUseFailure", "confirmed_failure": True, "injected_ids": 4, "injected_hits": [3, None]},
+])
+def test_malformed_telemetry_rows_are_skipped_at_stop(repo: Path, row: dict) -> None:
+    sid = "s-i-tel"
+    _fail(repo, sid, SCORE)
+    with (_sdir(repo, sid) / "active-recall-events.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row) + "\n")
+    assert _stop(repo, sid)["status"] == "stop_evaluated"
+
+
+@pytest.mark.parametrize("field,value", [
+    ("outcomes", {"post_injection_error": "x"}),
+    ("outcomes", []),
+    ("times_injected", "n/a"),
+    ("released_post_injection_error", [2]),
+])
+def test_malformed_ledger_values_are_read_as_zero(repo: Path, field: str, value: object) -> None:
+    _fail(repo, "s-i-l1", SCORE)
+    _fail(repo, "s-i-l1", SCORE)
+    assert _stop(repo, "s-i-l1")["status"] == "stop_evaluated"
+    lp = repo / ".mycelium" / "recall-ledger.json"
+    led = json.loads(lp.read_text(encoding="utf-8"))
+    for rec in led["entries"].values():
+        rec[field] = value
+    led["session_outcomes"] = {"s-old": 5}
+    lp.write_text(json.dumps(led), encoding="utf-8")
+    (repo / ".mycelium" / "recall-ledger.v3.json").write_text(json.dumps(led), encoding="utf-8")
+    ra.build_report(repo, include_promotion=False)
+    _fail(repo, "s-i-l2", SCORE)
+    res = _stop(repo, "s-i-l2")
+    assert res["status"] == "stop_evaluated" and res["ledger_updated"]
+    repaired = json.loads(lp.read_text(encoding="utf-8"))
+    for rec in repaired["entries"].values():
+        assert all(isinstance(v, int) for v in rec["outcomes"].values())
+
+
+# --- J. A lock timeout on the main write emits nothing for that event ---------------------
+
+
+def test_lock_timeout_emits_nothing(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import contextlib
+
+    sid = "s-j"
+    _run(repo, {"hook_event_name": "UserPromptSubmit", "session_id": sid, "prompt": "unrelated words"})
+
+    @contextlib.contextmanager
+    def busy(*_a, **_kw):
+        raise ar.LockError("timed out")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(ar, "durable_path_lock", busy)
+    res = _fail(repo, sid, SCORE)
+    assert res["hook_output"] is None and res["chars_injected"] == 0 and not res["injected_ids"]
+    monkeypatch.undo()
+    monkeypatch.setenv("HOME", str(repo.parent / "home"))
+    monkeypatch.setenv("MYCELIUM_ACTIVE_RECALL", "1")
+    monkeypatch.setenv("MYCELIUM_HARDENING_QUEUE", "0")
+    again = _fail(repo, sid, SCORE)
+    assert again["status"] == "hit", "nothing was recorded as shown, so the next event shows it"
+
+
+# --- M. Re-evaluating a released session moves the released count, not a live one --------
+
+
+def test_reevaluating_a_released_session_leaves_live_failures_alone(repo: Path) -> None:
+    item = {"canonical_key": "local:sample_repo:abc", "tier": "local", "store": "sample_repo", "stable_id": "abc",
+            "entry_id": "L-9", "source_file": "learnings", "title": "t", "mitigation_type": "ambient-awareness",
+            "status": "active", "evidence": []}
+    assert ra._apply_to_ledger(repo, "s-old", [{**item, "outcome": "post_injection_error"}])[0]
+    assert ra.release_entry(repo, "local:sample_repo:abc")["ok"]
+    assert ra._apply_to_ledger(repo, "s-new", [{**item, "outcome": "post_injection_error"}])[0]
+    # The released session is re-evaluated (a later pass cancelled its blame).
+    assert ra._apply_to_ledger(repo, "s-old", [{**item, "outcome": "injected_reactive_unresolved"}])[0]
+    rec = ra.load_ledger(repo)["entries"]["local:sample_repo:abc"]
+    assert rec["outcomes"]["post_injection_error"] == 1, "s-new's live failure still counts"
+    assert int(rec.get("released_post_injection_error", 0)) == 0, "the released failure was withdrawn"
+
+
+# --- N. The global ledger keeps at most 1000 sessions, like the local one ----------------
+
+
+def test_global_ledger_trims_sessions_and_never_recounts_them(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    gdir = tmp_path / "home" / ".mycelium" / "knowledge"
+    gdir.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("MYCELIUM_GLOBAL_KNOWLEDGE_DIR", str(gdir))
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    item = {"canonical_key": "global:python:g1", "tier": "global", "store": "python", "stable_id": "g1",
+            "entry_id": "G-python-1", "title": "t", "outcome": "injected_proactive"}
+    import federated_recall as fr
+
+    path = fr.global_ledger_path(gdir)
+    assert ra._apply_to_global_ledger(proj, "s-0", [item])
+    led = json.loads(path.read_text(encoding="utf-8"))
+    led["sessions_seen"] += [f"sess:{i:012x}" for i in range(1100)]
+    led["session_outcomes"].update({f"sess:{i:012x}": {} for i in range(1100)})
+    path.write_text(json.dumps(led), encoding="utf-8")
+    assert ra._apply_to_global_ledger(proj, "s-1", [item])
+    led = json.loads(path.read_text(encoding="utf-8"))
+    assert len(led["sessions_seen"]) == 1000 and len(led["session_outcomes"]) <= 1000
+    before = led["entries"]["global:python:g1"]["times_injected"]
+    assert ra._apply_to_global_ledger(proj, "s-0", [item]), "s-0 was trimmed"
+    led = json.loads(path.read_text(encoding="utf-8"))
+    assert led["entries"]["global:python:g1"]["times_injected"] == before, "a trimmed session is not counted twice"
+
