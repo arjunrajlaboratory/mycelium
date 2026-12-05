@@ -124,3 +124,53 @@ def test_stop_helpers_run_without_lifecycle_or_session_locks(
     # Nothing is left behind: every lock was released exactly once.
     leftover = [p for p in (repo / ".mycelium").rglob("*.lock") if p.is_dir()]
     assert leftover == []
+
+
+ADVISORY = (
+    "Mycelium recall advisory — Consider structural hardening "
+    "(failed across multiple sessions): L-1"
+)
+ADVISORY_PROBE = """#!/bin/sh
+case "$*" in
+  *active_recall.py*)
+    if [ -n "${MYCELIUM_STOP_ACCEPTED+x}" ]; then
+      cat >/dev/null
+      printf '%s\\n' "$PROBE_ADVISORY"
+      exit 0
+    fi ;;
+esac
+exec "$REAL_PYTHON3" "$@"
+"""
+
+
+@pytest.mark.parametrize("exit_kind", ["accepted_living_updated", "blocked"])
+def test_codex_recall_advisory_reaches_accepted_stop_output_only(
+    repo: Path, tmp_path: Path, exit_kind: str
+) -> None:
+    """The recall Stop's advisory went to /dev/null; an accepted Stop now shows it."""
+    env = _env(repo, tmp_path)
+    env["PROBE_ADVISORY"] = json.dumps({"systemMessage": ADVISORY})
+    (tmp_path / "probe-bin" / "python3").write_text(ADVISORY_PROBE, encoding="utf-8")
+    sid = f"codex-advisory-{exit_kind}"
+    _hook(repo, env, "mycelium-health.sh", {"session_id": sid, "source": "startup"})
+    _hook(repo, env, "mycelium-active-recall.sh",
+          {"hook_event_name": "UserPromptSubmit", "session_id": sid,
+           "prompt": "Write codex_exec_batch wrapper using subprocess to run codex exec"})
+    (repo / "analysis.py").write_text("print(1)\n", encoding="utf-8")
+    _hook(repo, env, "mycelium-post-action.sh",
+          {"session_id": sid, "tool_name": "Bash",
+           "tool_input": {"command": "python analysis.py"}, "turn_id": "t1"})
+    if exit_kind == "accepted_living_updated":
+        learnings = repo / ".living" / "learnings.md"
+        learnings.write_text(learnings.read_text(encoding="utf-8") + "\nVerified.\n", encoding="utf-8")
+
+    res = _hook(repo, env, "mycelium-stop-check.sh", {"hook_event_name": "Stop", "session_id": sid})
+    output = json.loads(res.stdout)  # still exactly one JSON document
+    if exit_kind == "blocked":
+        assert output["decision"] == "block"
+        assert "recall advisory" not in res.stdout
+    else:
+        assert "decision" not in output
+        lines = output["systemMessage"].splitlines()
+        assert lines[0].startswith(".living/ updated.")
+        assert lines[-1] == ADVISORY
