@@ -1651,8 +1651,21 @@ mycelium_release_session_lock() {
   mycelium_release_directory_lock "$lock_dir"
 }
 
+# Same precedence as federated_recall.global_knowledge_dir_candidate:
+# MYCELIUM_GLOBAL_KNOWLEDGE_DIR, then MYCELIUM_KNOWLEDGE_DIR (each trimmed; blank
+# counts as unset), then ~/.mycelium/knowledge.
 mycelium_knowledge_dir() {
-  printf '%s\n' "${MYCELIUM_KNOWLEDGE_DIR:-$HOME/.mycelium/knowledge}"
+  local name value
+  for name in MYCELIUM_GLOBAL_KNOWLEDGE_DIR MYCELIUM_KNOWLEDGE_DIR; do
+    value="${!name:-}"
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    if [[ -n "$value" ]]; then
+      printf '%s\n' "$value"
+      return
+    fi
+  done
+  printf '%s\n' "$HOME/.mycelium/knowledge"
 }
 
 mycelium_file_mtime() {

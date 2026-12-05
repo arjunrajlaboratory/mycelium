@@ -70,17 +70,20 @@ _HYPHEN_LIB_RE = re.compile(r"\b[a-z][a-z0-9]*(?:-[a-z0-9]+){1,4}\b", re.IGNOREC
 _PRIVATE_USER_PATH_RE = re.compile(
     r"(?:(?:/Users/|/home/)[A-Za-z0-9._-]+/|[A-Za-z]:\\+Users\\+[A-Za-z0-9._-]+\\+)"
 )
-# Any absolute or home-relative path: `/mnt/x/y`, `~/x`, `C:\x`, `C:/x`, `\\host\share`.
-# A POSIX path needs two segments (a lone `/tmp` names no private data) and must not
-# follow a word character, `.`, `:` or `/` (so `and/or`, `./x/y`, `s/a/b/` and URLs
-# do not match).
+# Any absolute or home-relative path: `/mnt/x/y`, `~/x`, `~user/x`, `C:\x`, `C:/x`,
+# `\\host\share`. A POSIX path needs two segments (a lone `/tmp` names no private
+# data) and must not follow a word character, `.`, `:` or `/` (so `and/or`, `./x/y`,
+# `s/a/b/` and URLs do not match). `~5/10` is a ratio, not a home path.
 _PATH_STOP = r"""\s`'"()<>|,;"""
 _ABSOLUTE_PATH_RE = re.compile(
-    rf"(?<![\w:/.~-])/[^{_PATH_STOP}/]+/"
-    rf"|(?<![\w/])~[A-Za-z0-9._-]*/[^{_PATH_STOP}]"
+    rf"(?<![\w:/.~-])(?P<posix>/[^{_PATH_STOP}/]+/[^{_PATH_STOP}]*)"
+    rf"|(?<![\w/])~(?:[A-Za-z_][A-Za-z0-9._-]*)?/[^{_PATH_STOP}]"
     rf"|(?<![A-Za-z0-9])[A-Za-z]:[\\/]+[^{_PATH_STOP}]"
     rf"|(?<![\w\\])\\\\[^\s\\]+\\[^{_PATH_STOP}]"
 )
+# Standard system locations name no one's data and recur in generic learnings
+# (`2>/dev/null`, `#!/usr/bin/env python3`, `/proc/self/status`).
+_SYSTEM_PATH_PREFIXES = ("/dev/", "/proc/", "/sys/", "/usr/bin/", "/usr/local/bin/", "/bin/", "/etc/", "/tmp/")
 _GENERIC_PROJECT_ONLY_RE = re.compile(
     r"(?:\b(?:only\s+(?:for|in|applies\s+to)\s+(?:this|the\s+current|our)\s+(?:project|repo|repository|codebase)|"
     r"(?:this|current)\s+(?:project|repo|repository|codebase)\s+only|"
@@ -260,7 +263,16 @@ def _has_absolute_path(text: str) -> bool:
     from one machine (`/mnt/clinic/cohort/visits.csv`) can name private data
     and does not help another project, so a promotion carrying one is refused.
     """
-    return bool(text and (_ABSOLUTE_PATH_RE.search(text) or _PRIVATE_USER_PATH_RE.search(text)))
+    if not text:
+        return False
+    if _PRIVATE_USER_PATH_RE.search(text):
+        return True
+    for m in _ABSOLUTE_PATH_RE.finditer(text):
+        posix = m.group("posix")
+        if posix and posix.startswith(_SYSTEM_PATH_PREFIXES):
+            continue
+        return True
+    return False
 
 
 def assess_global_portability(entry: dict[str, Any]) -> tuple[bool, list[str]]:
@@ -1288,7 +1300,10 @@ def find_parent_living_dirs(repo_root: Path, max_depth: int = 3) -> list[Path]:
     own_git = _git_common_dir(root_res)
     layout_main = _claude_worktree_main(root_res)
     cur = root_res.parent
-    for _ in range(max_depth):
+    budget = max_depth
+    restarted = False
+    while budget > 0:
+        budget -= 1
         if cur == cur.parent or cur == home_res:
             break
         if _safe_is_symlink(cur):
@@ -1296,10 +1311,20 @@ def find_parent_living_dirs(repo_root: Path, max_depth: int = 3) -> list[Path]:
         cand = cur / ".living"
         try:
             same_repo = cur == layout_main or (own_git is not None and _git_common_dir(cur) == own_git)
-            if not same_repo and not _safe_is_symlink(cand) and cand.is_dir():
-                parents.append(cand)
         except OSError:
-            pass
+            same_repo = False
+        if same_repo:
+            # The session's own main checkout: not a parent, but its parents
+            # are this worktree's parents too. Walk on from it with a full budget.
+            if not restarted:
+                restarted = True
+                budget = max_depth
+        else:
+            try:
+                if not _safe_is_symlink(cand) and cand.is_dir():
+                    parents.append(cand)
+            except OSError:
+                pass
         cur = cur.parent
     return parents
 
@@ -1599,8 +1624,6 @@ def _passes_local_portability_gate(live: dict[str, Any]) -> bool:
     rule_sum = str(live.get("rule_summary") or "").strip()
     if len(rule_sum) < 12:
         return False
-    if _has_absolute_path(f"{title}\n{rule_sum}\n{live.get('applies_when', '')}\n{live.get('tags_raw', '')}"):
-        return False
     scope_kind, _ = _classify_scope(str(live.get("applies_when") or ""))
     if scope_kind == "project_restricted":
         return False
@@ -1854,6 +1877,9 @@ def scan_promotion_candidates(
     # and point at a different learning once an earlier one is removed.
     by_ckey: dict[str, dict[str, Any]] = {}
     skipped_missing: list[dict[str, Any]] = []
+    # Candidates refused because their text names a path or a project: reported,
+    # never dropped silently.
+    skipped_private: list[dict[str, Any]] = []
     if living_dir.is_dir() and not _safe_is_symlink(living_dir):
         try:
             for e in mi.parse_living_entries(living_dir):
@@ -1905,6 +1931,13 @@ def scan_promotion_candidates(
                 if tkey in global_titles:
                     continue
                 if _passes_local_portability_gate(live):
+                    reason = _private_text_reason(_promotable_text(live), [])
+                    if reason:
+                        skipped_private.append(
+                            {"canonical_key": str(live.get("canonical_key") or key),
+                             "entry_id": str(live.get("entry_id") or eid), "title": title, "reason": reason}
+                        )
+                        continue
                     local_candidates.append(
                         {
                             "canonical_key": str(live.get("canonical_key") or key),
@@ -1979,6 +2012,7 @@ def scan_promotion_candidates(
             cluster_refs = [
                 {"project": proj_i, "entry_id": ent_i["entry_id"], "title": ent_i["title"], "date": ent_i.get("date", "")}
             ]
+            cluster_ents = [ent_i]
             for jdx in range(idx + 1, len(proj_entries)):
                 if jdx in visited:
                     continue
@@ -2002,12 +2036,27 @@ def scan_promotion_candidates(
                     cluster_refs.append(
                         {"project": proj_j, "entry_id": ent_j["entry_id"], "title": ent_j["title"], "date": ent_j.get("date", "")}
                     )
+                    cluster_ents.append(ent_j)
             if len(cluster_projects) >= 2:
                 visited.add(idx)
+                # The wording written to the global store is the first one that
+                # names no path and no project; a cluster without one is refused.
+                names = sorted(cluster_projects)
+                reasons = [
+                    _private_text_reason(f"{e.get('title') or ''}\n{e.get('rule_summary') or ''}", names)
+                    for e in cluster_ents
+                ]
+                clean = [e for e, r in zip(cluster_ents, reasons) if not r]
+                if not clean:
+                    skipped_private.append(
+                        {"title": ent_i["title"], "project_count": len(cluster_projects), "reason": reasons[0]}
+                    )
+                    continue
+                rep_ent = clean[0]
                 cross_candidates.append(
                     {
-                        "title": ent_i["title"],
-                        "rule_summary": ent_i.get("rule_summary") or ent_i["title"],
+                        "title": rep_ent["title"],
+                        "rule_summary": rep_ent.get("rule_summary") or rep_ent["title"],
                         "distinct_projects": sorted(cluster_projects),
                         "project_count": len(cluster_projects),
                         "occurrences": cluster_refs[:8],
@@ -2023,8 +2072,23 @@ def scan_promotion_candidates(
         "global_knowledge_entries": len(global_entries),
         "candidate_global_promotion": local_candidates,
         "skipped_missing_entries": skipped_missing,
+        "skipped_private": skipped_private,
         "cross_project_candidates": cross_candidates,
     }
+
+
+def _promotable_text(entry: dict[str, Any]) -> str:
+    """The fields of a learning that promotion copies into the global store."""
+    return "\n".join(str(entry.get(k) or "") for k in ("title", "rule_summary", "applies_when", "tags_raw"))
+
+
+def _private_text_reason(text: str, project_names: list[str]) -> str:
+    """Why text may not go to the shared store ("absolute_path", "names_a_project"), or ""."""
+    if _has_absolute_path(text):
+        return "absolute_path"
+    if _names_a_project(text, project_names):
+        return "names_a_project"
+    return ""
 
 
 def _names_a_project(text: str, project_names: list[str]) -> bool:
@@ -2116,7 +2180,7 @@ def apply_promotions(
     promoted: list[dict[str, Any]] = []
     skipped_duplicates: list[dict[str, Any]] = []
     skipped_missing: list[dict[str, Any]] = list(scan.get("skipped_missing_entries") or [])
-    skipped_private: list[dict[str, Any]] = []
+    skipped_private: list[dict[str, Any]] = list(scan.get("skipped_private") or [])
     errors: list[str] = []
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 

@@ -188,6 +188,13 @@ def append_in_place(
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise LockError(f"Unsafe non-regular target file: {target}")
+        if st.st_nlink != 1:
+            # An in-place append would also change every other name for these
+            # bytes (another checkout, a backup); the old replace detached it.
+            raise LockError(
+                f"Refusing hard-linked target file: {target} "
+                "(copy it to break the link, then record again)"
+            )
         if created:
             os.fchmod(fd, default_mode)
             prior = ""

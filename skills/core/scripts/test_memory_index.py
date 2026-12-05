@@ -734,6 +734,28 @@ def test_edit_during_build_leaves_index_stale(tmp_path: Path, monkeypatch) -> No
     assert stats["total_entries"] == 2
 
 
+def test_index_built_by_the_previous_parser_is_rebuilt(tmp_path: Path) -> None:
+    """The parser's supersession and finding-ID rules changed; an index stamped
+    with the previous version must not pass as fresh when no file changed."""
+    import sqlite3
+
+    living = _make_living(
+        tmp_path,
+        learnings="# Learnings\n\n### [2026-01-01] First rule\n- **Rule:** one.\n",
+        decisions="# Decisions\n",
+    )
+    db = tmp_path / "idx.sqlite"
+    mi.build_index(living, db, force=True)
+    assert mi._is_index_fresh(living, db) is True
+    conn = sqlite3.connect(str(db))
+    conn.execute("UPDATE meta SET value = 'm4' WHERE key = 'schema_version'")
+    conn.commit()
+    conn.close()
+    assert mi._is_index_fresh(living, db) is False
+    assert mi.build_index(living, db)["rebuilt"] is True
+    assert mi._is_index_fresh(living, db) is True
+
+
 def test_supersedes_title_prefers_exact_match_over_earlier_prefix(tmp_path: Path) -> None:
     """A short earlier title that is a substring of the cited one must not win."""
     living = _make_living(
