@@ -315,6 +315,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as unverified and does not hold Stop. `doctor` counts the status values
   of the edit and command steps Mycelium reads, and warns about any it
   does not know, so a host update that adds one is noticed.
+- **The post-action protocol is shown again after the agent loses context.**
+  After a compaction, resume or `/clear` inside an open work cycle, the next
+  analysis run shows the protocol again. A hook that fails to deliver the
+  protocol no longer uses it up for the cycle.
+- **Recall blames a lesson that names a Python error in plain prose.** A
+  traceback's error is now read from its last line (`KeyError: 'umi_count'`)
+  rather than its header, and an error quoted in a lesson's text ends at the
+  error message. Before, a repeated failure that a lesson described in a
+  sentence was never matched to it, so the lesson never escalated. Host status
+  lines such as "exit code 1" no longer count as an error to match. Recall
+  indexes rebuild once.
+- **Antigravity keeps the host's reason for an unfinished command.** When the
+  App or agy reports a command as cancelled, failed, cleared or still in
+  progress, the unverified provenance record and the session log say so,
+  instead of reporting missing evidence.
+- **Editing `.living/` and project files in one patch counts as the update.**
+  A Codex `apply_patch` that changed a project file and `.living/` together
+  restarted the work cycle after the patch, so Stop then said `.living/` was
+  not updated.
+- **Hook context shows real line breaks.** SessionStart and post-action text
+  reached the agent with literal `\n` sequences on every host.
+- **A `.living/ not updated` block says what satisfies it.** It names the
+  files Stop checks, gives the `record_living_entry.py` command, and asks for
+  new entries rather than edits to existing ones.
 
 - **Review fixes for the SessionStart, memory, recall and auto-lint work.**
   - **Auto-lint never runs repository code.** R linting used to start
