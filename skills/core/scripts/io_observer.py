@@ -2930,12 +2930,16 @@ def hook(state_dir: Path, repo_root: Path, host: str, raw: str) -> int:
         # Only the Antigravity App and CLI adapters set these; a native response never can.
         adapter = (response if host in {"antigravity-app", "antigravity-cli"} and isinstance(response, dict)
                    else {})
+        # The IDE adapter builds its edit responses too, and sets only bytes_unknown, which
+        # withdraws a claim (an edit through a link or an alias is never hashed) and adds none.
+        withheld = (response if host in {"antigravity-app", "antigravity-cli", "antigravity-ide"}
+                    and isinstance(response, dict) else {})
         expected = adapter.get(EXPECTED_SHA256_KEY)
         post(state_dir, host=host, session=session, call_id=call_id, tool=tool, agent=agent,
              repo_root=repo_root if edited is not None else None, edited=edited,
              outcome=edit_result,
              expected_sha256=expected if isinstance(expected, str) and _SHA256_RX.fullmatch(expected) else None,
-             bytes_unknown=adapter.get(BYTES_UNKNOWN_KEY) is True,
+             bytes_unknown=withheld.get(BYTES_UNKNOWN_KEY) is True,
              single_path=adapter.get(SINGLE_PATH_KEY) is True,
              transcript=payload.get("transcript_path"),
              # These adapters may close an edit early, from the next call's PreToolUse

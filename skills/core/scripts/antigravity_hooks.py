@@ -149,8 +149,9 @@ APP_EDITS = set(app_store.EDIT_TOOLS)
 # Edits here earn no activity credit: agent configuration and Mycelium's own state.
 PROTECTED = {".agents", "_agents", ".agent", ".mycelium", ".living"}
 # The protected folders the command observer never walks (io_observer.EXCLUDED_DIR_NAMES). An edit
-# there opens no observer interval, since no command's change list can ever include its bytes.
-# Every other edit is observed, protected or not: an edit with no interval lets a command running
+# of a file there with no other name opens no observer interval, since no command's change list
+# can ever include its bytes. Every other edit is observed, protected or not, wherever its path
+# reaches the file from (``observed_edit_roots``): an edit with no interval lets a command running
 # beside it claim the edit's bytes as its own, sole and current-in-record.
 UNOBSERVED_EDIT_DIRS = {".mycelium", ".living"}
 
@@ -197,10 +198,95 @@ def protected_part(root, relative, names=PROTECTED, by_spelling=True):
 
 
 def edit_unobserved(root, relative):
-    """Whether an edit at this root-relative path opens no observer interval and gets no edit
-    observation: only the root itself and the protected directories the observer never walks,
-    judged as the observer judges them, by the directory's name on disk."""
+    """Whether an edit at this root-relative path (spelled with no link) lands where the
+    observer never walks: only the root itself and the protected directories it skips, judged
+    as the observer judges them, by the directory's name on disk. A hard-linked file there is
+    still observed (``observed_edit_roots``): its other names may be walked files."""
     return protected_part(root, relative, UNOBSERVED_EDIT_DIRS, by_spelling=False)
+
+
+def _hard_linked(path):
+    """Whether ``path`` (its final component not followed) is a regular file with other names,
+    which may be files the observer walks. A file whose links cannot be counted is presumed so."""
+    try:
+        info = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False  # nothing there yet: the edit creates a file with one name
+    except (OSError, ValueError):
+        return True
+    return stat.S_ISREG(info.st_mode) and info.st_nlink > 1
+
+
+def _physical_place(raw, roots):
+    """(root, root-relative path) of the file an absolute path reaches, else None.
+
+    Judged by what is on disk, not by spelling: links are followed and `..` applied as the
+    kernel applies them (``os.path.realpath``), and the root is found by directory identity,
+    so a case or Unicode alias of a root's spelling matches it. The deepest such directory
+    wins, so a nested root is preferred to the one around it. The relative path is spelled
+    as the resolved path spells it below the root, with no link in it."""
+    identities = {}
+    for root in roots:
+        try:
+            info = os.stat(root)
+        except OSError:
+            continue
+        identities.setdefault((info.st_dev, info.st_ino), root)
+    try:
+        real = os.path.realpath(raw)
+    except (OSError, ValueError):
+        return None
+    ancestor = real
+    while True:
+        try:
+            info = os.lstat(ancestor)
+        except (OSError, ValueError):
+            info = None  # not there yet: the edit creates it
+        if info is not None and stat.S_ISDIR(info.st_mode) and (info.st_dev, info.st_ino) in identities:
+            return identities[(info.st_dev, info.st_ino)], Path(os.path.relpath(real, ancestor))
+        parent = os.path.dirname(ancestor)
+        if parent == ancestor:
+            return None
+        ancestor = parent
+
+
+def observed_edit_roots(raw, roots):
+    """The opted-in roots whose command observer may walk the file an edit at ``raw`` writes:
+    {root: (path the edit observation names, direct)}. An edit opens an observer interval in
+    each, and is closed there with an edit observation; in no other root.
+
+    ``direct`` only for a path spelled exactly under its root with no link and no other name
+    (``contained_root``, one hard link): only such an edit may be hashed or vouch for other
+    paths (single_path), as today. Any other path is judged by the file it reaches on disk
+    (``_physical_place``): a case or Unicode alias of the root, a link inside or outside the
+    checkout, a `..`, or a link from `.living` into watched files. It is observed in the root it
+    lands in, named as the walk names it, with its bytes unknown; whether it lands in a
+    directory the observer never walks follows that physical place, not the spelling. A
+    hard-linked file may be any root's walked file under another name, so it is observed in
+    every root, never hashed. Activity credit is not decided here: it still follows the exact
+    spelling (``contained_root``), so an indirect edit earns none.
+    """
+    if not isinstance(raw, str) or not os.path.isabs(raw) or "\0" in raw:
+        return {}
+    observed = {}
+    root, found = contained_root(raw, roots), _physical_place(raw, roots)
+    if root is not None and (found is None or found[0] == root):
+        place = (root, Path(raw).relative_to(root), raw, True)
+    else:
+        # Not spelled exactly, or spelled under an outer root while it lands in a nested one
+        # (`/outer/model/...` for a nested root stored as `/outer/Model`).
+        place = (found[0], found[1], str(found[0] / found[1]), False) if found else None
+    if place is not None and not edit_unobserved(place[0], place[1]):
+        observed[place[0]] = (place[2], place[3])
+    try:
+        linked = _hard_linked(str(place[0] / place[1]) if place else os.path.realpath(raw))
+    except (OSError, ValueError):
+        linked = True
+    if linked:
+        # The root it lands in first: PreToolUse opens intervals in this order, within its bound.
+        first = [place[0]] if place else []
+        observed = {other: (observed.get(other, (raw,))[0], False) for other in first + list(roots)}
+    return observed
 
 
 def file_sha256(path, limit=app_store.MAX_SCAN_BYTES, deadline=None):
@@ -678,6 +764,22 @@ def target_root(payload, roots):
     return None
 
 
+def ide_targets(payload, roots):
+    """The roots one IDE PostToolUse is handled in. An edit's: the root its exact spelling lies
+    in (activity credit, as before) and every root its PreToolUse opened an interval in
+    (``observed_edit_roots``), so a path through a link or an alias of the root closes the
+    interval it opened instead of failing on the link. Any other call's: ``target_root``."""
+    call = payload.get("toolCall")
+    args = call.get("args") if isinstance(call, dict) else None
+    raw = args.get("TargetFile") if isinstance(args, dict) and call.get("name") in EDITS else None
+    if not isinstance(raw, str):
+        return [target_root(payload, roots)]
+    if not os.path.isabs(raw):
+        raise ValueError("Antigravity paths must be absolute and contain no traversal")
+    exact, observed = contained_root(raw, roots), observed_edit_roots(raw, roots)
+    return [root for root in roots if root == exact or root in observed]
+
+
 def edit_observation_recorded(root, host, session_id, step):
     """Whether an edit observation of this native step is already on record. A second one
     would hash the file again, later, when it may hold another call's bytes."""
@@ -801,7 +903,7 @@ def _dispatch(event, payload, plugin_root, host):
     if event == "PostToolUse" and app:
         app_kind, targets, app_read = app_tool(payload, roots)
     elif event == "PostToolUse":
-        targets = [target_root(payload, roots)]
+        targets = ide_targets(payload, roots)
     # A later root's receipt must not fail preflight after an earlier root starts.
     for root in roots:
         prior = read_state(directories[root] / "native-state.json", cid)
@@ -1010,17 +1112,24 @@ def _dispatch(event, payload, plugin_root, host):
                 relative = edit_relative(found, step_index)
                 return relative is not None and not protected_part(root, relative)
 
+            def observed_target(found, step_index):
+                """(path to name, direct) for one verified native edit observed in this root, else
+                None: placed as its PreToolUse placed it (``observed_edit_roots``)."""
+                if found["source_step"] != step_index or step_index <= user_step:
+                    return None
+                return observed_edit_roots(found["path"], roots).get(root)
+
             def credit_app_edit(found, step_index):
                 """Direct-callback activity credit (one durable action key per step) and observation."""
                 relative = edit_relative(found, step_index)
-                if relative is None:
-                    return
-                if not protected_part(root, relative):
+                if relative is not None and not protected_part(root, relative):
                     apply_hooks([ACTIVITY_HOOK],
                                 dict(data, tool_name="Write", tool_input={"file_path": found["path"]},
                                      tool_response={"success": True}), step_index)
-                if not edit_unobserved(root, relative):
-                    observe_edit(step_index, found["path"], single_path=True)
+                target = observed_target(found, step_index)
+                if target is not None:
+                    # Only a direct path may vouch for other paths or be hashed.
+                    observe_edit(step_index, target[0], single_path=target[1], bytes_unknown=not target[1])
 
             def recover_app_edits(scan):
                 """One shared-tracker batch for this root's verified, not yet recorded native edits.
@@ -1109,20 +1218,23 @@ def _dispatch(event, payload, plugin_root, host):
                     return
                 for found in scan["edits"]:
                     step, path = found["step"], found["path"]
-                    relative = edit_relative(found, step)
-                    if relative is None or edit_unobserved(root, relative) or \
-                            f"{step}:io-observer" in turn["actions"]:
+                    target = observed_target(found, step)
+                    if target is None or f"{step}:io-observer" in turn["actions"]:
                         continue
-                    if any(c in path for c in "\0\r\n") or edit_observed(step):
+                    named, direct = target
+                    if any(c in path + named for c in "\0\r\n") or edit_observed(step):
                         continue
-                    credited = turn["actions"].get(f"{step}:{ACTIVITY_HOOK}") == "done"
-                    if not credited and not protected_part(root, relative) and \
-                            not tracker_ignores(relative.as_posix()):
-                        continue
+                    if direct:
+                        # An indirect edit earns no credit by design, so it never waits for one.
+                        relative = Path(path).relative_to(root)
+                        credited = turn["actions"].get(f"{step}:{ACTIVITY_HOOK}") == "done"
+                        if not credited and not protected_part(root, relative) and \
+                                not tracker_ignores(relative.as_posix()):
+                            continue
                     spare = app_stop_deadline - time.monotonic() - APP_FINALIZE_RESERVE_SECONDS
                     if spare < APP_RECOVERY_OBSERVE_MIN_SECONDS:
                         return  # the rest close as turn-ended, never as a guessed edit
-                    digest = found.get("content_sha256")
+                    digest = found.get("content_sha256") if direct else None
                     # The probe ends with one observation's minimum to spare beyond the
                     # observation's own, so a probe that overshoots its deadline a little
                     # still leaves the edit observed (with its bytes unknown).
@@ -1132,9 +1244,9 @@ def _dispatch(event, payload, plugin_root, host):
                     spare = app_stop_deadline - time.monotonic() - APP_FINALIZE_RESERVE_SECONDS
                     if spare < APP_RECOVERY_OBSERVE_MIN_SECONDS:
                         return  # hashing used the allowance; finalization keeps its reserve
-                    observe_edit(step, path, timeout=min(APP_RECOVERY_ACTION_SECONDS, spare),
+                    observe_edit(step, named, timeout=min(APP_RECOVERY_ACTION_SECONDS, spare),
                                  expected_sha256=digest if proven else None, bytes_unknown=not proven,
-                                 single_path=True)
+                                 single_path=direct)
 
             def complete_commands():
                 for step_key, command in list(turn["pending_commands"].items()):
@@ -1244,12 +1356,15 @@ def _dispatch(event, payload, plugin_root, host):
                         save()
                         complete_commands()
                 elif name in EDITS and not payload.get("error") and step.get("status") == "DONE":
-                    relative = Path(args["TargetFile"]).relative_to(root)
-                    if not protected_part(root, relative):
-                        apply_hooks([ACTIVITY_HOOK], dict(data, tool_name="Write", tool_input={
-                            "file_path": args["TargetFile"]}, tool_response={"success": True}), boundary)
-                    if not edit_unobserved(root, relative):
-                        observe_edit(boundary, args["TargetFile"])
+                    raw = args["TargetFile"]
+                    if contained_root(raw, roots) == root:  # credit follows the exact spelling
+                        relative = Path(raw).relative_to(root)
+                        if not protected_part(root, relative):
+                            apply_hooks([ACTIVITY_HOOK], dict(data, tool_name="Write", tool_input={
+                                "file_path": raw}, tool_response={"success": True}), boundary)
+                    target = observed_edit_roots(raw, roots).get(root)
+                    if target is not None:
+                        observe_edit(boundary, target[0], bytes_unknown=not target[1])
                 elif name == "view_file" and not payload.get("error"):
                     data.update(tool_name="Read", tool_input={"file_path": args["AbsolutePath"]}, tool_response={})
                     hooks = ["mycelium-read-tracker.sh"]
@@ -1464,8 +1579,10 @@ def close_settled_app_edits(cid, root, roots, session, user_step, step, deadline
 
     An edit interval of this session (``user_step < k < step``) is closed here only when
     the store's committed row ``k`` is a terminal, built-in, typed FileEdit for that same
-    step, whose canonical path lies in this root outside the directories the observer never
-    walks (``edit_unobserved``): the validator Stop recovery uses. The row is read before this close is journaled, and the
+    step, whose path reaches a file this root's observer may walk (``observed_edit_roots``, as
+    its PreToolUse placed it): the validator Stop recovery uses. An edit that reaches the file
+    indirectly (an alias, a link, a hard link) is named as the walk names it, with its bytes
+    unknown and no ``single_path``. The row is read before this close is journaled, and the
     new call cannot start before its PreToolUse returns, so the edit finished first. The
     close is the edit observation the callback would have made, only later: any call that
     ran beside the edit until now is still listed as overlapping it. As at Stop, the path
@@ -1520,16 +1637,19 @@ def close_settled_app_edits(cid, root, roots, session, user_step, step, deadline
     closed = []
     for found in scan["edits"]:
         edited, path = found["step"], found["path"]
-        if edited not in open_edits or found["source_step"] != edited or contained_root(path, roots) != root:
+        if edited not in open_edits or found["source_step"] != edited:
             continue
-        if edit_unobserved(root, Path(path).relative_to(root)) or any(c in path for c in "\0\r\n"):
+        # Placed as its PreToolUse placed it: only a root whose observer may walk its file.
+        target = observed_edit_roots(path, roots).get(root)
+        if target is None or any(c in path + target[0] for c in "\0\r\n"):
             continue
+        named, direct = target
         if spare() <= 0:
             break
         if edit_observation_recorded(root, host, session, edited):
             continue  # a parallel PreToolUse closed it first
-        digest = found.get("content_sha256")
-        proven = bool(digest) and file_sha256(path, limit=APP_PRE_EDIT_HASH_MAX_BYTES,
+        digest = found.get("content_sha256") if direct else None
+        proven = bool(digest) and file_sha256(named, limit=APP_PRE_EDIT_HASH_MAX_BYTES,
                                               deadline=deadline - APP_PRE_EDIT_CLOSE_RESERVE_SECONDS) == digest
         if spare() <= 0:
             break
@@ -1538,9 +1658,9 @@ def close_settled_app_edits(cid, root, roots, session, user_step, step, deadline
         with io_observer.lock_deadline(deadline - APP_PRE_EDIT_CLOSE_RESERVE_SECONDS):
             published = io_observer.post(
                 state_dir, host=host, session=session, call_id=observer_call_id(edited), tool="Write",
-                repo_root=root, edited=[(path, "written")], outcome="success",
+                repo_root=root, edited=[(named, "written")], outcome="success",
                 expected_sha256=digest if proven else None, bytes_unknown=not proven,
-                single_path=True, once=True)
+                single_path=direct, once=True)
         if published is not None:
             closed.append(edited)
     return closed
@@ -1605,13 +1725,10 @@ def _pre_tool_use(payload, host, deadline):
             targets, unobserved = (([root], []) if root and Path(args["Cwd"]).is_dir()
                                    else ([], list(roots)))
     else:
-        raw = args.get("Path" if app else "TargetFile")
-        root = contained_root(raw, roots)
-        if root is None:
+        # Every root whose observer may walk the file it writes, however the path reaches it.
+        targets = list(observed_edit_roots(args.get("Path" if app else "TargetFile"), roots))
+        if not targets:
             return []
-        if edit_unobserved(root, Path(raw).relative_to(root)):
-            return []
-        targets = [root]
     records = transcript_records(transcript)
     observed_turns = [r["step_index"] for r in records
                       if r.get("source") == "USER_EXPLICIT" and r.get("type") == "USER_INPUT"]
