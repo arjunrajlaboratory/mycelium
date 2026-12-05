@@ -270,7 +270,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     run on the first `.R` edit. Every linter now runs from a fresh empty
     directory, and the `python -m scilintr` fallback runs isolated (`-I`),
     so a `scilintr/` folder in the repository cannot stand in for the
-    installed one. The user's own `~/.Rprofile` and `~/.Renviron` still load.
+    installed one. R linting also ignores `.lintr` files, which `lintr`
+    evaluates as R code. The user's own `~/.Rprofile` and `~/.Renviron`
+    still load.
   - **Repositories that have not opted in pay nothing for auto-lint.** The
     hook reads `.living/linters.json` before starting Python, and the
     Antigravity adapter no longer copies the App store or lints for a
@@ -295,7 +297,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     rewriting it, and the rewrites that remain (global triage) start over
     if the file changed underneath them. The memory index records a file's
     fingerprint before parsing it, so an edit during a build is picked up
-    next time. Finding IDs are unique across topic files.
+    next time, and indexes built before this release rebuild once. Finding
+    IDs are unique across topic files.
   - **The global knowledge store keeps projects private.** Promotion refuses
     an entry that contains any absolute path and no longer writes project
     names into global entries. Scanning sibling projects needs the
@@ -308,9 +311,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     Codex, every Stop now settles recall, not only accepted ones.
   - **Active recall can be turned off for good, and is time-bounded.**
     `active_recall.py uninstall-hooks` records the choice in
-    `.living/active-recall.json`, and init and migrate respect it. The hook
-    registrations carry a 15 s timeout, and lock waits inside the hook are
-    2 s, after which the work is skipped.
+    `.living/active-recall.json`, and init, migrate and every hook path
+    respect it without writing anything. The hook registrations carry a
+    15 s timeout, and lock waits inside the hook are 2 s, after which the
+    work is skipped.
 
 - **Auto-lint no longer counts a file it could not lint as fixed.** `scilintr`
   exits 0 with no output on a Python file it cannot parse, so a syntax error
