@@ -258,6 +258,55 @@ def test_edit_found_late_never_lands_between_a_failure_and_its_rerun(agy):
     assert outcomes(repo) == ["recovered_without_change"], events(repo)
 
 
+@pytest.mark.parametrize("pre_tool_use", [False, True])
+def test_edit_committed_after_its_callback_still_earns_credit(agy, pre_tool_use):
+    """agy's real order: the edit's callback sees its row RUNNING, the row commits later, and
+    the next hook (the re-run's PreToolUse, then a PreInvocation) comes before Stop. The
+    re-run is forwarded at that PreInvocation, so the edit must be recovered before it."""
+    import antigravity_hooks as ag
+    repo, payload, db, seen = agy
+    pre(payload, 1)
+    run(repo, payload, db, 1, 1, f"{NAN}\n")
+    pre(payload, 2)
+    commit = running_edit(repo, payload, db, 2)
+    commit()
+    if pre_tool_use:  # read-only on native state: its early close records nothing for recall
+        ag.pre_tool_use(cmd(payload, step=3, command=CMD), host=ag.CLI_HOST)
+    run(repo, payload, db, 3, 0, "ok\n")
+    pre(payload, 4)  # forwards the pass
+    assert outcomes(repo) == ["verified_crash_resolved"], events(repo)
+    cli_host("Stop", stop(payload, initialNumSteps=4))
+    assert outcomes(repo) == ["verified_crash_resolved"], events(repo)
+    assert len([s for s in seen if s[1] == "Edit"]) == 1, seen
+
+
+def test_edit_still_running_when_the_pass_is_forwarded_earns_no_credit(agy):
+    repo, payload, db, seen = agy
+    pre(payload, 1)
+    run(repo, payload, db, 1, 1, f"{NAN}\n")
+    pre(payload, 2)
+    commit = running_edit(repo, payload, db, 2)
+    run(repo, payload, db, 3, 0, "ok\n")
+    pre(payload, 4)
+    commit()
+    cli_host("Stop", stop(payload, initialNumSteps=4))
+    assert outcomes(repo) == ["recovered_without_change"], events(repo)
+
+
+def test_recovery_before_a_pass_never_forwards_an_edit_before_the_failure(agy):
+    repo, payload, db, seen = agy
+    pre(payload, 1)
+    commit = running_edit(repo, payload, db, 1)
+    run(repo, payload, db, 2, 1, f"{NAN}\n")
+    pre(payload, 3)
+    commit()
+    run(repo, payload, db, 3, 0, "ok\n")
+    pre(payload, 4)
+    cli_host("Stop", stop(payload, initialNumSteps=4))
+    assert not [s for s in seen if s[1] == "Edit"], seen
+    assert outcomes(repo) == ["recovered_without_change"], events(repo)
+
+
 OTHER = "python3 other_check.py"
 
 

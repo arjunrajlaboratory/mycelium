@@ -371,6 +371,9 @@ RECALL_COMMAND_MAX_CHARS = 4096
 # reads from any host's tool response (its last 6000 characters), where a test runner's
 # summary line is.
 RECALL_OUTPUT_MAX_CHARS = 6000
+# The store sweep for edits committed after their callback, before a failure or re-run is
+# offered to recall at a PreInvocation (the snapshot copy included).
+RECALL_RECOVERY_SECONDS = 1.0
 _HOST_OUTPUT_LABEL_RE = re.compile(r"\A\s*Command output:[ \t]*\n?")
 
 
@@ -1547,6 +1550,31 @@ def _dispatch(event, payload, plugin_root, host):
                     "active_recall_edit_step", "active_recall_pass_step", "active_recall_err_step")
                     if turn.get(key) is not None])
 
+            def recover_recall_edits(after, through):
+                """Note this root's committed, verified native edits with ``after < step <= through``.
+
+                On the App and agy an edit's callback arrives while its row is still RUNNING,
+                so it verifies nothing; the next call's PreToolUse may close the edit, but is
+                read-only on native state, and Stop recovery comes too late for a re-run that
+                a PreInvocation forwards first. So before a failure or a re-run is offered to
+                recall, the store is swept, as Stop recovery sweeps it, for the edits since
+                the last offered step. One bounded scan per range and dispatch; a store that
+                cannot be read in time adds nothing (no credit, never a guess).
+                """
+                if through <= after:
+                    return
+                key = ("recall-recovery", after, through)
+                if key not in evidence:
+                    try:
+                        evidence[key] = app_store.recover_edits(
+                            cid, after, through, seconds=RECALL_RECOVERY_SECONDS, root=native_store,
+                            bound_snapshot=True)
+                    except Exception:
+                        evidence[key] = {"edits": []}
+                for found in evidence[key].get("edits") or ():
+                    if edit_relative(found, found["step"]) is not None:
+                        remember_edit(found["step"], found["path"])
+
             def forward_recall_steps(upper):
                 """Offer this work cycle's verified edits, failures and exit-0 re-runs to recall, in step order.
 
@@ -1565,6 +1593,12 @@ def _dispatch(event, payload, plugin_root, host):
                     if not recall_active():
                         return
                     lower = recall_mark()
+                    if app and event != "Stop":  # Stop's own recovery ran before this
+                        due = [int(r["step_index"]) for r in records
+                               if lower < int(r["step_index"]) <= upper + 1 and (recall_failure(r) or (
+                                   r.get("command_pass") and rec_command(r) and failed_before(r)))]
+                        if due:
+                            recover_recall_edits(lower, min(upper, max(due)))
                     steps = []
                     for step_key, entry in recall_edits(state).items():
                         step = int(step_key)
