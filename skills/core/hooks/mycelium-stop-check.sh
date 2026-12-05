@@ -212,11 +212,14 @@ _mycelium_codex_active_recall_stop() {
       (( ${#_ar_msg} <= 2400 )) || _ar_msg=""
     fi
   fi
-  # An opted-out repository keeps any saved advisory untouched and unshown.
-  _mycelium_ar_recall_enabled "$_target_root" || return 0
+  # A fresh advisory follows the router, which produced it only where recall
+  # is on. A kept one is shown and deleted only if this repository has not
+  # opted out since; otherwise it stays untouched. The router's rule is asked
+  # only when such a file is there, so most Stops start no Python for it.
   _pending=$(_mycelium_ar_pending_file "$_shared") || _pending=""
   if (( _accepted )); then
-    if [[ -n "$_pending" ]]; then
+    if [[ -n "$_pending" && -f "$_pending" && ! -L "$_pending" ]] \
+      && _mycelium_ar_recall_enabled "$_target_root"; then
       _saved=$(_mycelium_ar_take_pending "$_pending") || _saved=""
     fi
     _MYCELIUM_AR_ADVISORY=$(_mycelium_ar_merge_lines "$_saved" "$_ar_msg") || _MYCELIUM_AR_ADVISORY=""
@@ -312,18 +315,22 @@ _mycelium_ar_save_pending() {
   return 0
 }
 # _mycelium_ar_recall_enabled ROOT: the repository has not opted out of
-# active recall. The router's rule: no `.living/active-recall.json` is on, and
-# so is one saying {"active_recall": true}; anything else in that place
-# (false, malformed, a link, over 4 KB) is off. Only the exact form (spacing
-# aside) counts as on here, so in any doubt a kept advisory stays untouched.
+# active recall, by the router's own rule (active_recall.repo_opted_out), not
+# a shell imitation of its JSON reading. No settings file is on without
+# starting Python. The check runs under a 2-second alarm and prints nothing;
+# a failure or timeout counts as opted out, so a kept advisory then stays
+# untouched for a later Stop.
 _mycelium_ar_recall_enabled() {
-  local cfg="$1/.living/active-recall.json" text=""
+  local root="$1" cfg="$1/.living/active-recall.json"
   [[ -e "$cfg" || -L "$cfg" ]] || return 0
-  [[ -f "$cfg" && ! -L "$cfg" ]] || return 1
-  IFS= read -r -d '' -n 4097 text < "$cfg" 2>/dev/null || true
-  (( ${#text} <= 4096 )) || return 1
-  text="${text//[[:space:]]/}"
-  [[ "$text" == '{"active_recall":true}' ]]
+  python3 -I -c '
+import signal, sys
+from pathlib import Path
+signal.alarm(2)
+sys.path.insert(0, sys.argv[1])
+from active_recall import repo_opted_out
+sys.exit(1 if repo_opted_out(Path(sys.argv[2])) else 0)
+' "$HERE/../scripts" "$root" >/dev/null 2>&1 </dev/null
 }
 
 # One state call runs the whole entry sequence below; a lock that is already

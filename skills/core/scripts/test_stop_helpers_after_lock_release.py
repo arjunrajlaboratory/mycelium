@@ -341,17 +341,77 @@ def test_pending_advisory_helpers_need_the_project_state_dir(tmp_path: Path) -> 
     assert res.stdout.strip() == "refused"
 
 
+@pytest.mark.parametrize("setting", [
+    '{"active_recall": false}\n',
+    # Spaces inside a key are not spacing: the router reads no
+    # "active_recall" here, which is an opt-out.
+    '{"active _recall": true}\n',
+])
 def test_opted_out_repo_neither_shows_nor_deletes_a_kept_advisory(
-    repo: Path, tmp_path: Path
+    repo: Path, tmp_path: Path, setting: str
 ) -> None:
     sid = "codex-advisory-opted-out"
     env = _blocked_turn_with_advisory(repo, tmp_path, sid)
     kept = _pending_advisories(repo)
     assert len(kept) == 1
-    (repo / ".living" / "active-recall.json").write_text('{"active_recall": false}\n', encoding="utf-8")
+    (repo / ".living" / "active-recall.json").write_text(setting, encoding="utf-8")
 
     output = _accept_retry(repo, env, sid)
 
     assert "recall advisory" not in output.get("systemMessage", "")
     assert _pending_advisories(repo) == kept
     assert ADVISORY in kept[0].read_text(encoding="utf-8")
+
+
+COUNTING_ADVISORY_PROBE = """#!/bin/sh
+case "$*" in
+  *repo_opted_out*) printf 'opt-out check\\n' >> "$PROBE_LOG" ;;
+  *active_recall.py*)
+    if [ "${MYCELIUM_STOP_ACCEPTED:-}" = 0 ]; then
+      cat >/dev/null
+      printf '%s\\n' "$PROBE_ADVISORY"
+      exit 0
+    fi ;;
+esac
+exec "$REAL_PYTHON3" "$@"
+"""
+
+
+def test_kept_advisory_follows_the_routers_own_opt_out_rule(repo: Path, tmp_path: Path) -> None:
+    """Valid JSON the router reads as enabled (another key beside
+    active_recall) keeps and delivers the advisory. The router's rule is asked
+    only when a kept advisory is there to handle, so a Stop without one stays
+    free of the extra Python start."""
+    (repo / ".living" / "active-recall.json").write_text(
+        '{"active_recall": true, "note": "x"}\n', encoding="utf-8")
+    sid = "codex-advisory-router-rule"
+    env = _env(repo, tmp_path)
+    env["PROBE_ADVISORY"] = json.dumps({"systemMessage": ADVISORY})
+    (tmp_path / "probe-bin" / "python3").write_text(COUNTING_ADVISORY_PROBE, encoding="utf-8")
+    log = tmp_path / "probe.log"
+
+    def checks() -> int:
+        return log.read_text().count("opt-out check") if log.exists() else 0
+
+    _hook(repo, env, "mycelium-health.sh", {"session_id": sid, "source": "startup"})
+    _hook(repo, env, "mycelium-active-recall.sh",
+          {"hook_event_name": "UserPromptSubmit", "session_id": sid,
+           "prompt": "Write codex_exec_batch wrapper using subprocess to run codex exec"})
+    (repo / "analysis.py").write_text("print(1)\n", encoding="utf-8")
+    _hook(repo, env, "mycelium-post-action.sh",
+          {"session_id": sid, "tool_name": "Bash",
+           "tool_input": {"command": "python analysis.py"}, "turn_id": "t1"})
+    blocked = _hook(repo, env, "mycelium-stop-check.sh", {"hook_event_name": "Stop", "session_id": sid})
+    assert json.loads(blocked.stdout)["decision"] == "block"
+    # The router produced it, so it was enabled: kept without asking again.
+    assert len(_pending_advisories(repo)) == 1
+    assert checks() == 0
+
+    output = _accept_retry(repo, env, sid)
+    assert output["systemMessage"].splitlines()[-1] == ADVISORY
+    assert _pending_advisories(repo) == []
+    assert checks() == 1
+
+    later = _hook(repo, env, "mycelium-stop-check.sh", {"hook_event_name": "Stop", "session_id": sid})
+    assert "recall advisory" not in later.stdout
+    assert checks() == 1
