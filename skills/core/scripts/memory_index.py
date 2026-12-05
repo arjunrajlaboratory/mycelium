@@ -1859,8 +1859,10 @@ def build_index(
             "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
         }
 
-    entries, repo_tree, parse_stats = _parse_living_with_stats(living_dir)
+    # Fingerprint before parsing: an edit that lands mid-build then leaves the
+    # stored fingerprint behind the file, so the next query rebuilds.
     fp = _source_fingerprints(living_dir)
+    entries, repo_tree, parse_stats = _parse_living_with_stats(living_dir)
 
     target_db.parent.mkdir(parents=True, exist_ok=True)
     _validate_db_path(target_db, repo_root=resolved_living.parent)
@@ -2200,8 +2202,8 @@ def _open_query_connection(
         return conn, build_info
     except (PermissionError, OSError, sqlite3.OperationalError):
         t0 = time.perf_counter()
-        entries, repo_tree, parse_stats = _parse_living_with_stats(living_dir)
         fp = _source_fingerprints(living_dir)
+        entries, repo_tree, parse_stats = _parse_living_with_stats(living_dir)
         conn = sqlite3.connect(":memory:")
         conn.row_factory = sqlite3.Row
         counts = _populate_connection(conn, entries, fp, repo_tree, parse_stats)

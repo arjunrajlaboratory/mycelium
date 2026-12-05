@@ -707,6 +707,33 @@ def test_bold_colon_status_canonical_findings_hash_path_and_liveness(tmp_path: P
     assert "L-2" not in ctx
 
 
+def test_edit_during_build_leaves_index_stale(tmp_path: Path, monkeypatch) -> None:
+    """Fingerprints are taken before parsing, so an edit made mid-build is not
+    recorded as already indexed."""
+    living = _make_living(
+        tmp_path,
+        learnings="# Learnings\n\n### [2026-01-01] First rule\n- **Rule:** one.\n",
+        decisions="# Decisions\n",
+    )
+    real_parse = mi._parse_living_with_stats
+
+    def parse_then_edit(living_dir):
+        result = real_parse(living_dir)
+        with (living_dir / "learnings.md").open("a", encoding="utf-8") as fh:
+            fh.write("\n### [2026-01-02] Second rule\n- **Rule:** two.\n")
+        return result
+
+    monkeypatch.setattr(mi, "_parse_living_with_stats", parse_then_edit)
+    db = tmp_path / "idx.sqlite"
+    mi.build_index(living, db, force=True)
+    monkeypatch.setattr(mi, "_parse_living_with_stats", real_parse)
+
+    assert mi._is_index_fresh(living, db) is False
+    stats = mi.build_index(living, db)
+    assert stats["rebuilt"] is True
+    assert stats["total_entries"] == 2
+
+
 def test_supersedes_title_prefers_exact_match_over_earlier_prefix(tmp_path: Path) -> None:
     """A short earlier title that is a substring of the cited one must not win."""
     living = _make_living(
