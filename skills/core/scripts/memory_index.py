@@ -2742,63 +2742,6 @@ def query_index(
                 or (ckey and ckey.lower() in excluded_lower)
                 or (sid and sid.lower() in excluded_lower)
             )
-            if is_excluded:
-                # Only count entries that would otherwise pass relevance filters as deduped.
-                anchor_score = cand["anchor_score"]
-                bm25_norm = (cand["bm25_score"] / idf_denom) * small_corpus_boost
-                matched_core = cand["matched_core_terms"]
-                if total_entries <= 5 and matched_core >= 2:
-                    bm25_norm = max(bm25_norm, min(2.6, 1.1 * matched_core))
-                matched_title = cand["matched_title_terms"]
-                has_strong = bool(cand["has_core_strong_anchor"])
-                title_bonus = (
-                    0.85 * min(3, matched_title)
-                    if (matched_core >= 2 or matched_title >= 2)
-                    else 0.0
-                )
-                if mode == "anchor":
-                    src_b = (
-                        0.35 if row["source_file"] == "conventions"
-                        else (0.3 if row["source_file"] == "decisions" else 0.0)
-                    )
-                    if cand["matched_anchors"] and (has_strong or (anchor_score + src_b) >= anchor_min_score):
-                        if not (liveness == "missing_target" and not has_strong):
-                            suppressed_excluded += 1
-                            excluded_matched_ids.append(eid)
-                            excluded_matches.append(excluded_match(eid, sid, ckey, row, cand))
-                            if ckey:
-                                excluded_matched_keys.append(ckey)
-                else:
-                    qualifies = has_strong or (
-                        (cand["matched_anchors"] and (len(cand["matched_anchors"]) >= 2 or matched_core >= 1))
-                        or matched_core >= 2
-                    )
-                    eff_min = (
-                        max(min_score, 6.8)
-                        if (anchor_score == 0.0 and matched_core == 2 and matched_title <= 1)
-                        else min_score
-                    )
-                    live_pen = 1.5 if liveness == "missing_target" else 0.0
-                    turn_total = (
-                        anchor_score
-                        + bm25_norm * 1.4
-                        + 0.35 * max(0, matched_core - 1)
-                        + (0.7 * max(0, matched_core - 2) if q_terms and matched_core >= len(q_terms) * 0.5 else 0.0)
-                        + title_bonus
-                        + (0.25 if row["source_file"] == "decisions" else 0.0)
-                        - live_pen
-                    )
-                    if qualifies and (
-                        (has_strong and liveness != "missing_target")
-                        or turn_total >= eff_min
-                    ):
-                        suppressed_excluded += 1
-                        excluded_matched_ids.append(eid)
-                        excluded_matches.append(excluded_match(eid, sid, ckey, row, cand))
-                        if ckey:
-                            excluded_matched_keys.append(ckey)
-                continue
-
             anchor_score = cand["anchor_score"]
             bm25_score = cand["bm25_score"]
             bm25_norm = (bm25_score / idf_denom) * small_corpus_boost
@@ -2861,6 +2804,16 @@ def query_index(
                 )
                 if (not has_strong_anchor or liveness == "missing_target") and total_score < eff_min:
                     continue
+
+            if is_excluded:
+                # Already shown: counted and reported apart, but only past the same
+                # relevance gate a fresh lesson must pass.
+                suppressed_excluded += 1
+                excluded_matched_ids.append(eid)
+                excluded_matches.append(excluded_match(eid, sid, ckey, row, cand))
+                if ckey:
+                    excluded_matched_keys.append(ckey)
+                continue
 
             matched_by = list(cand["matched_anchors"])
             if matched_terms > 0:
