@@ -53,7 +53,7 @@ if str(_SCRIPT_DIR) not in sys.path:
 
 import markdown_fences as fences  # noqa: E402
 import memory_index as mi  # noqa: E402
-from mycelium_locks import durable_path_lock, preflight_target  # noqa: E402
+from mycelium_locks import LockError, durable_path_lock, preflight_target  # noqa: E402
 
 # Schema "g4": owner terminal statuses (rejected, contradicted, invalidated, held) get their own labels.
 GLOBAL_SCHEMA_VERSION = "g4"
@@ -455,8 +455,35 @@ def _split_keep_terminators(text: str) -> tuple[list[str], list[str]]:
 
 
 def _global_reader_lines(data: bytes) -> list[str]:
-    """The lines the global parser reads: UTF-8 with replacement, split by str.splitlines()."""
-    return data.decode("utf-8", errors="replace").splitlines()
+    """The lines the global parser reads: UTF-8 with replacement, split by str.splitlines().
+
+    A leading UTF-8 byte-order mark is dropped, so it cannot hide the first heading.
+    Line count and indices are unchanged, so the writer's byte view stays aligned.
+    """
+    text = data.decode("utf-8", errors="replace")
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    return text.splitlines()
+
+
+def _global_id_slug(stem: str, domain_slug: str, claimed: set[str]) -> str:
+    """The domain part of ``G-<domain>-<n>`` for one file, unique across the store.
+
+    The first file whose name reduces to a slug keeps it, so the hyphenated files
+    the writer creates keep their usual IDs. A later file with the same slug (a
+    legacy ``data_formats.md`` next to ``data-formats.md``) uses its own stem; if
+    that is taken too, a dotted suffix no ordinary slug or stem can produce.
+    """
+    stem_slug = re.sub(r"[^a-z0-9_-]+", "-", stem.lower()).strip("-")
+    for cand in (domain_slug, stem_slug):
+        if cand and cand not in claimed:
+            claimed.add(cand)
+            return cand
+    n = 2
+    while f"{domain_slug}.{n}" in claimed:
+        n += 1
+    claimed.add(f"{domain_slug}.{n}")
+    return f"{domain_slug}.{n}"
 
 
 def _global_h3_indices(lines: list[str]) -> list[tuple[int, str]]:
@@ -471,6 +498,14 @@ def _global_h3_indices(lines: list[str]) -> list[tuple[int, str]]:
     return out
 
 
+def _global_block_lines(lines: list[str], start: int, end: int) -> list[str]:
+    """One entry's lines (heading first) without trailing blank lines, as the parser reads it."""
+    block = lines[start:end]
+    while block and not block[-1].strip():
+        block.pop()
+    return block
+
+
 def parse_global_knowledge(global_dir: Path) -> list[dict[str, Any]]:
     """Parse all domain `.md` files inside `~/.mycelium/knowledge/` safely."""
     resolved = resolve_global_knowledge_dir(global_dir)
@@ -481,6 +516,7 @@ def parse_global_knowledge(global_dir: Path) -> list[dict[str, Any]]:
     entries: list[dict[str, Any]] = []
     file_order = 0
     seen_stable_per_domain: dict[str, int] = {}
+    claimed_id_slugs: set[str] = set()
 
     for path in _iter_global_domain_files(resolved):
         domain = path.stem
@@ -489,14 +525,13 @@ def parse_global_knowledge(global_dir: Path) -> list[dict[str, Any]]:
             raw_lines = _global_reader_lines(path.read_bytes())
         except OSError:
             continue
+        id_slug = _global_id_slug(domain, domain_slug, claimed_id_slugs)
 
         h3_indices = _global_h3_indices(raw_lines)
 
         for ordinal, (idx, heading) in enumerate(h3_indices, start=1):
             end_idx = h3_indices[ordinal][0] if ordinal < len(h3_indices) else len(raw_lines)
-            block_lines = raw_lines[idx:end_idx]
-            while block_lines and not block_lines[-1].strip():
-                block_lines.pop()
+            block_lines = _global_block_lines(raw_lines, idx, end_idx)
             body_lines = block_lines[1:]
             body_only = "\n".join(body_lines)
 
@@ -542,7 +577,7 @@ def parse_global_knowledge(global_dir: Path) -> list[dict[str, Any]]:
             anchor_src = "\n".join([clean_title, rule_summary, when_useful, tags_raw])
             anchors = _extract_global_anchors(anchor_src)
             file_order += 1
-            entry_id = f"G-{domain_slug}-{ordinal}"
+            entry_id = f"G-{id_slug}-{ordinal}"
 
             base_sid = mi.compute_stable_id(
                 f"global:{domain_slug}", clean_title, date_str, explicit_id
@@ -766,13 +801,43 @@ def _populate_global_connection(
     return {"total_entries": len(entries), "anchors_count": len(anchor_rows)}
 
 
+# A hook-path query waits this long for another builder, then answers from memory.
+GLOBAL_INDEX_HOOK_LOCK_WAIT = 2.0
+_GLOBAL_BUILD_ATTEMPTS = 3
+
+
+def _fresh_global_index_info(target_db: Path, t0: float) -> dict[str, Any]:
+    conn = sqlite3.connect(f"{Path(target_db).resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        total = conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0]
+    finally:
+        conn.close()
+    return {
+        "ok": True,
+        "rebuilt": False,
+        "db_path": str(target_db),
+        "db_mode": "disk",
+        "total_entries": total,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
+
+
 def build_global_index(
     global_dir: Path | None = None,
     db_path: Path | None = None,
     *,
     force: bool = False,
+    lock_timeout: float | None = None,
 ) -> dict[str, Any]:
-    """Compile `~/.mycelium/knowledge/*.md` into SQLite FTS5 + anchor sidecar index."""
+    """Compile `~/.mycelium/knowledge/*.md` into SQLite FTS5 + anchor sidecar index.
+
+    Builders of one index file hold one durable lock across fingerprint, parse and
+    publish. The source fingerprint is taken before parsing and checked again just
+    before the rename: if a domain file changed in between, the build starts over
+    (and gives up after a few tries), so an index never pairs old rules with a new
+    fingerprint. ``lock_timeout`` bounds the wait for another builder (hook paths
+    pass a short one); on timeout nothing is published and ``reason`` says so.
+    """
     resolved = resolve_global_knowledge_dir(global_dir)
     if resolved is None:
         return {"ok": False, "reason": "global_dir_unavailable", "total_entries": 0}
@@ -782,63 +847,64 @@ def build_global_index(
 
     t0 = time.perf_counter()
     if not force and _is_global_index_fresh(resolved, target_db):
-        conn = sqlite3.connect(f"{Path(target_db).resolve().as_uri()}?mode=ro", uri=True)
-        try:
-            total = conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0]
-        finally:
-            conn.close()
-        return {
-            "ok": True,
-            "rebuilt": False,
-            "db_path": str(target_db),
-            "db_mode": "disk",
-            "total_entries": total,
-            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-        }
+        return _fresh_global_index_info(target_db, t0)
 
-    entries = parse_global_knowledge(resolved)
-    sources_fp = _global_fingerprints(resolved)
     target_db.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=".global-memory-index-", suffix=".sqlite.tmp", dir=str(target_db.parent)
-    )
-    os.close(fd)
-    tmp_path = Path(tmp_name)
     try:
-        conn = sqlite3.connect(str(tmp_path))
-        try:
-            counts = _populate_global_connection(conn, entries, sources_fp)
-        finally:
-            conn.close()
-        os.replace(str(tmp_path), str(target_db))
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
-
-    return {
-        "ok": True,
-        "rebuilt": True,
-        "db_path": str(target_db),
-        "db_mode": "disk",
-        "total_entries": counts["total_entries"],
-        "anchors_count": counts["anchors_count"],
-        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-    }
+        with durable_path_lock(target_db, root=target_db.parent, timeout=lock_timeout):
+            # Another builder may have published while this one waited.
+            if not force and _is_global_index_fresh(resolved, target_db):
+                return _fresh_global_index_info(target_db, t0)
+            for _attempt in range(_GLOBAL_BUILD_ATTEMPTS):
+                sources_fp = _global_fingerprints(resolved)
+                entries = parse_global_knowledge(resolved)
+                fd, tmp_name = tempfile.mkstemp(
+                    prefix=".global-memory-index-", suffix=".sqlite.tmp", dir=str(target_db.parent)
+                )
+                os.close(fd)
+                tmp_path = Path(tmp_name)
+                try:
+                    conn = sqlite3.connect(str(tmp_path))
+                    try:
+                        counts = _populate_global_connection(conn, entries, sources_fp)
+                    finally:
+                        conn.close()
+                    if _global_fingerprints(resolved) != sources_fp:
+                        tmp_path.unlink(missing_ok=True)
+                        continue  # a domain file changed mid-build: rebuild from the new bytes
+                    os.replace(str(tmp_path), str(target_db))
+                except Exception:
+                    tmp_path.unlink(missing_ok=True)
+                    raise
+                return {
+                    "ok": True,
+                    "rebuilt": True,
+                    "db_path": str(target_db),
+                    "db_mode": "disk",
+                    "total_entries": counts["total_entries"],
+                    "anchors_count": counts["anchors_count"],
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                }
+            return {"ok": False, "reason": "sources_kept_changing", "total_entries": 0}
+    except LockError as exc:
+        return {"ok": False, "reason": "index_lock_unavailable", "error": str(exc), "total_entries": 0}
 
 
 def _open_global_connection(
-    global_dir: Path, target_db: Path
+    global_dir: Path, target_db: Path, *, lock_timeout: float | None = GLOBAL_INDEX_HOOK_LOCK_WAIT
 ) -> tuple[sqlite3.Connection, dict[str, Any]]:
     try:
-        build_info = build_global_index(global_dir, db_path=target_db, force=False)
+        build_info = build_global_index(global_dir, db_path=target_db, force=False, lock_timeout=lock_timeout)
         if not build_info.get("ok"):
             raise OSError(build_info.get("reason", "build_failed"))
         conn = sqlite3.connect(f"{Path(target_db).resolve().as_uri()}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
         return conn, build_info
     except (PermissionError, OSError, sqlite3.OperationalError):
-        entries = parse_global_knowledge(global_dir)
+        # Unwritable, busy or unstable disk index: answer from an in-memory copy
+        # of the current files and publish nothing.
         sources_fp = _global_fingerprints(global_dir)
+        entries = parse_global_knowledge(global_dir)
         conn = sqlite3.connect(":memory:")
         conn.row_factory = sqlite3.Row
         counts = _populate_global_connection(conn, entries, sources_fp)
@@ -1412,6 +1478,29 @@ def _split_exclusions_by_tier(
     return local_excl, parent_excl, global_excl
 
 
+def _parent_exclusions_for_store(parent_excl: list[str], parent_name: str) -> list[str]:
+    """Translate ``parent:<store>:<stable-id>`` exclusions into that parent's own ``local:`` keys.
+
+    The parent's index keys its entries ``local:<store>:<stable-id>``, so the
+    child's ``parent:`` keys must be rewritten before the parent query, or
+    already-shown lessons keep filling the parent's result slots. Keys for
+    another store are dropped.
+    """
+    prefix = f"parent:{mi.sanitize_store_slug(parent_name)}:"
+    out: list[str] = []
+    for tok in parent_excl:
+        if tok.lower().startswith(prefix):
+            sid = tok[len(prefix):]
+            if sid:
+                out.append(mi.make_canonical_key("local", parent_name, sid))
+    return out
+
+
+def _tier_error(exc: BaseException) -> str:
+    """A one-line reason for a tier that failed, kept short for the result payload."""
+    return f"{type(exc).__name__}: {exc}"[:200]
+
+
 def query_federated(
     living_dir: Path,
     *,
@@ -1491,6 +1580,9 @@ def query_federated(
     # in the child's own ledger) holds wherever the child queries that lesson.
     child_paused = set() if include_quarantined else mi._load_quarantined_keys(repo_root)
 
+    # A tier that fails is left out of the answer; the reason is kept here, not printed.
+    tier_errors: dict[str, str] = {}
+
     # Tier 2: Parent meta-project(s)
     parent_matches: list[dict[str, Any]] = []
     if include_parent and has_portable_signal:
@@ -1500,6 +1592,7 @@ def query_federated(
                 p_db: Path | None = existing_p_db
             else:
                 p_db = _resolve_read_db_path(p_living, cache_dir=fed_cache_dir, prefix="parent")
+            parent_name = p_living.parent.name
             try:
                 p_res = mi.query_index(
                     p_living,
@@ -1509,7 +1602,7 @@ def query_federated(
                     command=command,
                     error=error,
                     db_path=p_db,
-                    exclude_ids=parent_excl,
+                    exclude_ids=_parent_exclusions_for_store(parent_excl, parent_name),
                     max_results=max_results,
                     max_chars=max_chars,
                     min_score=min_score,
@@ -1517,9 +1610,9 @@ def query_federated(
                     include_quarantined=include_quarantined,
                     detail_level=detail_level,
                 )
-            except Exception:
+            except Exception as exc:
+                tier_errors[f"parent:{parent_name}"] = _tier_error(exc)
                 continue
-            parent_name = p_living.parent.name
             for m in p_res.get("matches", []):
                 item = dict(m)
                 sid = str(item.get("stable_id") or item.get("entry_id") or "")
@@ -1587,8 +1680,8 @@ def query_federated(
                         excluded_keys.append(dk)
                 suppressed_excl += int(g_res.get("suppressed_excluded", 0))
                 suppressed_sup += int(g_res.get("suppressed_superseded", 0))
-            except Exception:
-                pass
+            except Exception as exc:
+                tier_errors["global"] = _tier_error(exc)
 
     # Merge with tier-priority and canonical_key + normalized-title dedup (`local > parent > global`)
     all_raw = local_matches + parent_matches + global_matches
@@ -1641,6 +1734,7 @@ def query_federated(
         "suppressed_excluded": suppressed_excl,
         "suppressed_superseded": suppressed_sup,
         "formatted_context": formatted,
+        "tier_errors": tier_errors,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }
 
@@ -2392,7 +2486,7 @@ _REWRITE_ATTEMPTS = 5
 
 
 def _rewrite_status_lines(fpath: Path, changes: list[tuple[dict[str, Any], str]], lock_root: Path) -> None:
-    """Set the Status of exactly these entries (located by heading line), nothing else.
+    """Set the Status of exactly these entries (located by heading and body), nothing else.
 
     Each entry's Status line is found with the parser's own locator
     (memory_index._locate_field_line over the parser's block), so exactly the line the
@@ -2431,14 +2525,31 @@ def _status_rewrite(data: bytes, changes: list[tuple[dict[str, Any], str]]) -> b
     h3_idx = [i for i, _ in h3]
     heading_at = dict(h3)
 
+    end_of = {i: (h3_idx[k + 1] if k + 1 < len(h3_idx) else len(view)) for k, i in enumerate(h3_idx)}
+
     replace: dict[int, str] = {}
     inserts: list[tuple[int, str]] = []
+    claimed: set[int] = set()
     for item, new_status in changes:
-        start = int(item.get("line_no", 0) or 0) - 1
-        if start not in heading_at or heading_at[start] != str(item.get("raw_heading") or "").strip():
+        # Locate the entry by heading plus body on these bytes, never by the line it
+        # was parsed at: a same-titled entry inserted above must not be relabelled.
+        heading = str(item.get("raw_heading") or "").strip()
+        recorded = int(item.get("line_no", 0) or 0) - 1
+        if "body" in item:
+            body = str(item.get("body") or "")
+            hits = [
+                i for i in h3_idx
+                if i not in claimed
+                and heading_at[i] == heading
+                and "\n".join(_global_block_lines(view, i, end_of[i])[1:]) == body
+            ]
+        else:
+            hits = [recorded] if recorded in heading_at and heading_at[recorded] == heading else []
+        if not hits:
             continue
-        pos = h3_idx.index(start)
-        end = h3_idx[pos + 1] if pos + 1 < len(h3_idx) else len(view)
+        start = min(hits, key=lambda i: (abs(i - recorded), i))
+        claimed.add(start)
+        end = end_of[start]
         hit = mi._locate_field_line(view[start + 1 : end], ("Status",))
         if hit is not None:
             j = start + 1 + hit[0]
@@ -2578,6 +2689,7 @@ def _triage_pass(resolved: Path, *, apply: bool) -> dict[str, Any]:
 
     upgraded_count = 0
     relabelled: list[dict[str, Any]] = []
+    failure: dict[str, str] = {}
     if apply and (eligible_entries or unbacked_entries):
         by_path: dict[Path, list[tuple[dict[str, Any], str]]] = {}
         for e in eligible_entries:
@@ -2585,11 +2697,22 @@ def _triage_pass(resolved: Path, *, apply: bool) -> dict[str, Any]:
         for e in unbacked_entries:
             by_path.setdefault(Path(e["path"]), []).append((e, "unreviewed"))
         lock_root = resolved.parent
-        for fpath, changes in by_path.items():
-            if _safe_is_symlink(fpath) or not fpath.is_file():
-                continue
-            _rewrite_status_lines(fpath, changes, lock_root)
-        build_global_index(resolved, force=True)
+        # Files may already be rewritten when a later step fails, so every failure
+        # below is reported together with what the files now say, never raised past it.
+        try:
+            for fpath, changes in by_path.items():
+                if _safe_is_symlink(fpath) or not fpath.is_file():
+                    continue
+                _rewrite_status_lines(fpath, changes, lock_root)
+        except (OSError, RuntimeError) as exc:
+            failure = {"reason": "global_write_failed", "error": _tier_error(exc)}
+        if not failure:
+            try:
+                built = build_global_index(resolved, force=True)
+                if not built.get("ok"):
+                    failure = {"reason": "index_rebuild_failed", "error": str(built.get("reason") or "build_failed")}
+            except Exception as exc:
+                failure = {"reason": "index_rebuild_failed", "error": _tier_error(exc)}
         # Count what the parser now reads, so the report can never overstate changes.
         after = {e["canonical_key"]: e for e in parse_global_knowledge(resolved)}
         upgraded_count = sum(
@@ -2600,7 +2723,8 @@ def _triage_pass(resolved: Path, *, apply: bool) -> dict[str, Any]:
         ]
 
     return {
-        "ok": True,
+        "ok": not failure,
+        **failure,
         "global_dir": str(resolved),
         "applied": bool(apply),
         "upgraded_to_auto_verified": upgraded_count,
@@ -2817,6 +2941,14 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(res, indent=2))
         else:
             msg = f"Global triage: {res.get('counts') or res.get('reason')}"
+            if res.get("counts") and res.get("reason"):
+                msg += (
+                    f"\nNot finished ({res['reason']}: {res.get('error', '')}). The changes listed "
+                    "below are already in the files; the index rebuilds on the next query."
+                    if res["reason"] == "index_rebuild_failed"
+                    else f"\nNot finished ({res['reason']}: {res.get('error', '')}). Only the changes "
+                    "listed below were written; run triage again to finish."
+                )
             if res.get("applied"):
                 msg += f"\nUpgraded to auto-verified: {res.get('upgraded_to_auto_verified', 0)}"
             relabelled = res.get("relabelled_to_unreviewed") or []

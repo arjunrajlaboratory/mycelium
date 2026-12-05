@@ -692,3 +692,157 @@ def test_dismiss_item_refreshes_when_queue_exceeds_max_stored_items(tmp_path: Pa
     new_ids = {it["id"] for it in updated["items"]}
     assert first_id not in new_ids
     assert len(new_ids - prev_ids) == 1
+
+
+# --- Recall-violated items are identified by canonical key, never by L-N position ---
+
+
+_HQ_LEARNINGS = {
+    "alpha": (
+        "### [2026-11-01] Alpha timeout hang in http client\n"
+        "**Tags**: [http]\n"
+        "**mitigation_type**: ambient-awareness\n"
+        "**structural_mitigation_candidate**: In `tests/test_http.py`, assert timeout=15 is passed.\n"
+        "Missing timeout caused a hang.\n"
+    ),
+    "beta": (
+        "### [2026-11-02] Beta barcode swap in plate three\n"
+        "**Tags**: [plate]\n"
+        "**mitigation_type**: ambient-awareness\n"
+        "**structural_mitigation_candidate**: In `tests/test_plate.py`, assert plate3 A1 maps to BC01.\n"
+        "Wells A1 and A2 swapped barcodes.\n"
+    ),
+    "gamma": (
+        "### [2026-11-03] Gamma schema duplicate sample ids\n"
+        "**Tags**: [schema]\n"
+        "**mitigation_type**: ambient-awareness\n"
+        "Duplicate sample_id rows broke the downstream join.\n"
+    ),
+}
+
+
+def _hq_repo(tmp_path: Path, order: list[str]) -> Path:
+    repo = tmp_path / "rv_identity_repo"
+    (repo / ".living" / "log").mkdir(parents=True, exist_ok=True)
+    (repo / ".mycelium").mkdir(parents=True, exist_ok=True)
+    _hq_write(repo, order)
+    return repo
+
+
+def _hq_write(repo: Path, order: list[str]) -> dict[str, dict]:
+    text = "# Learnings\n\n" + "\n".join(_HQ_LEARNINGS[k] for k in order)
+    (repo / ".living" / "learnings.md").write_text(text, encoding="utf-8")
+    entries = mi.parse_living_entries(repo / ".living")
+    return {k: next(e for e in entries if e["title"].startswith(k.capitalize())) for k in order}
+
+
+def _hq_ledger(repo: Path, rows: dict[str, dict]) -> None:
+    """rows: canonical_key -> {entry_id, title} of learnings with repeated post-injection errors."""
+    entries = {
+        ckey: {
+            "canonical_key": ckey,
+            "entry_id": row["entry_id"],
+            "tier": "local",
+            "source_file": "learnings",
+            "mitigation_type": "ambient-awareness",
+            "status": "active",
+            "title": row["title"],
+            "times_injected": 2,
+            "post_injection_error": 2,
+            "verified_crash_resolved": 0,
+            "outcomes": {"post_injection_error": 2},
+            "escalation": "needs_structural_hardening",
+            "quarantined": True,
+        }
+        for ckey, row in rows.items()
+    }
+    ledger = {
+        "schema_version": ra.LEDGER_SCHEMA_VERSION,
+        "updated_at": "2026-11-10T00:00:00Z",
+        "sessions_seen": ["s1", "s2"],
+        "session_outcomes": {},
+        "entries": entries,
+    }
+    (repo / ".mycelium" / "recall-ledger.json").write_text(json.dumps(ledger, indent=2), encoding="utf-8")
+
+
+def _rv(items: list[dict]) -> list[dict]:
+    return [it for it in items if it["source"] == "recall_violated"]
+
+
+def test_rv_failure_evidence_is_not_attached_to_whichever_learning_has_its_old_position(tmp_path: Path) -> None:
+    repo = _hq_repo(tmp_path, ["alpha", "gamma"])
+    gamma = _hq_write(repo, ["alpha", "gamma"])["gamma"]
+    assert gamma["entry_id"] == "L-2"
+    # Gamma failed twice after recall; then a branch switch replaces it with Beta at L-2.
+    _hq_ledger(repo, {gamma["canonical_key"]: {"entry_id": "L-2", "title": gamma["title"]}})
+    beta = _hq_write(repo, ["alpha", "beta"])["beta"]
+    assert beta["entry_id"] == "L-2"
+
+    rv = _rv(hq.refresh_queue(repo, force=True)["items"])
+    assert all(it["entry_id"] != "L-2" for it in rv), rv
+    assert all(it.get("structural_mitigation_candidate", "") != hq._extract_candidate_text(beta["body"]) for it in rv)
+    assert [it["title"] for it in rv] == [gamma["title"]]
+    assert [it["id"] for it in rv] == [f"rv:{gamma['canonical_key']}"]
+
+
+def test_rv_positive_control_matches_the_learning_by_canonical_key_after_a_reorder(tmp_path: Path) -> None:
+    repo = _hq_repo(tmp_path, ["alpha", "gamma"])
+    gamma = _hq_write(repo, ["alpha", "gamma"])["gamma"]
+    _hq_ledger(repo, {gamma["canonical_key"]: {"entry_id": "L-2", "title": gamma["title"]}})
+    # A merge inserts Beta above, so Gamma moves to L-3: the item follows Gamma.
+    now = _hq_write(repo, ["alpha", "beta", "gamma"])
+    rv = _rv(hq.refresh_queue(repo, force=True)["items"])
+    assert [(it["entry_id"], it["title"]) for it in rv] == [("L-3", now["gamma"]["title"])]
+
+
+def test_rv_dismissal_follows_the_learning_not_its_position(tmp_path: Path) -> None:
+    repo = _hq_repo(tmp_path, ["alpha", "gamma"])
+    first = _hq_write(repo, ["alpha", "gamma"])
+    _hq_ledger(repo, {first["alpha"]["canonical_key"]: {"entry_id": "L-1", "title": first["alpha"]["title"]}})
+    assert [it["entry_id"] for it in _rv(hq.refresh_queue(repo, force=True)["items"])] == ["L-1"]
+    assert hq.dismiss_item(repo, "L-1", reason="covered")["ok"] is True
+
+    # Beta is inserted above Alpha and also starts failing after recall.
+    now = _hq_write(repo, ["beta", "alpha", "gamma"])
+    _hq_ledger(repo, {
+        first["alpha"]["canonical_key"]: {"entry_id": "L-1", "title": first["alpha"]["title"]},
+        now["beta"]["canonical_key"]: {"entry_id": "L-1", "title": now["beta"]["title"]},
+    })
+    rv = _rv(hq.refresh_queue(repo, force=True)["items"])
+    assert [(it["entry_id"], it["title"]) for it in rv] == [("L-1", now["beta"]["title"])]
+
+
+def test_legacy_positional_dismissal_is_honoured_only_while_its_canonical_key_matches(tmp_path: Path) -> None:
+    repo = _hq_repo(tmp_path, ["beta", "alpha", "gamma"])
+    now = _hq_write(repo, ["beta", "alpha", "gamma"])
+    alpha_key, beta_key = now["alpha"]["canonical_key"], now["beta"]["canonical_key"]
+    _hq_ledger(repo, {
+        alpha_key: {"entry_id": "L-2", "title": now["alpha"]["title"]},
+        beta_key: {"entry_id": "L-1", "title": now["beta"]["title"]},
+    })
+    # A queue written by the old code dismissed Alpha while it sat at L-1. Its
+    # signatures still match, so only the schema bump makes it rebuild.
+    legacy = {
+        "schema_version": "1",
+        "learnings_sig": hq._file_sig(repo / ".living" / "learnings.md", repo.resolve()),
+        "ledger_sig": hq._file_sig(repo / ".mycelium" / "recall-ledger.json", repo.resolve()),
+        "items": [],
+        "total_pending": 0,
+        "dismissed": {
+            "rv:L-1": {
+                "id": "rv:L-1", "source": "recall_violated", "entry_id": "L-1",
+                "stable_id": now["alpha"]["stable_id"], "canonical_key": alpha_key,
+                "title": now["alpha"]["title"], "reason": "covered", "dismissed_at": "2026-11-09T00:00:00Z",
+            }
+        },
+    }
+    (repo / ".mycelium" / "hardening-queue.json").write_text(json.dumps(legacy), encoding="utf-8")
+
+    res = hq.refresh_queue(repo)
+    assert res["cached"] is False
+    rv = _rv(res["items"])
+    # Beta now holds L-1 but was never dismissed; Alpha (now L-2) stays dismissed.
+    assert [(it["entry_id"], it["title"]) for it in rv] == [("L-1", now["beta"]["title"])]
+    assert f"rv:{alpha_key}" in res["dismissed"]
+    assert "rv:L-1" not in res["dismissed"]
