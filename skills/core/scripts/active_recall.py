@@ -1498,11 +1498,19 @@ def _extract_error_info(
         if isinstance(ev, int) and not isinstance(ev, bool):
             exit_code = ev
             break
+    transcript_tried = False
+    if exit_code is None and event == "PostToolUse" and isinstance(resp, str):
+        # Codex 0.171 sends the command's raw output as a string. Its own transcript
+        # record is structured exit evidence, so it wins over anything that text says
+        # ("Exit code: 0", `{"exit_code": 0}` printed by the program). Header parsing
+        # below is the fallback only when no transcript record exists.
+        exit_code = _codex_transcript_exit_code(payload)
+        transcript_tried = True
     if exit_code is None:
         exit_code = _envelope_exit_code(resp)
     if exit_code is None:
         exit_code = _exit_code_from_header(payload.get("tool_output"))
-    if exit_code is None and event == "PostToolUse":
+    if exit_code is None and event == "PostToolUse" and not transcript_tried:
         # Codex sends no status in the hook input; its own transcript has it.
         exit_code = _codex_transcript_exit_code(payload)
 
