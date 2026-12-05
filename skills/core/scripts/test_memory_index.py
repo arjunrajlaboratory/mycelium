@@ -705,3 +705,62 @@ def test_bold_colon_status_canonical_findings_hash_path_and_liveness(tmp_path: P
     assert len(delivered) == 1
     assert delivered[0]["entry_id"] == "L-1"
     assert "L-2" not in ctx
+
+
+def test_supersedes_title_prefers_exact_match_over_earlier_prefix(tmp_path: Path) -> None:
+    """A short earlier title that is a substring of the cited one must not win."""
+    living = _make_living(
+        tmp_path,
+        decisions=(
+            "# Decisions\n\n"
+            "### [2025-01-01] Normalization\n"
+            "- **Decision:** Normalize by library size.\n\n"
+            "### [2025-02-01] Normalization for batch 2\n"
+            "- **Decision:** Use spike-ins for batch 2.\n\n"
+            "### [2025-03-01] Batch 2 uses library size after all\n"
+            "- **Supersedes**: [2025-02-01] Normalization for batch 2\n"
+            "- **Decision:** Spike-ins were degraded; revert.\n"
+        ),
+    )
+    by_title = {e["title"]: e for e in mi.parse_living_entries(living)}
+    assert by_title["Normalization"]["status"] == "active"
+    assert by_title["Normalization for batch 2"]["status"] == "superseded"
+    assert by_title["Normalization for batch 2"]["superseded_by"] == "D-3"
+
+
+def test_supersedes_title_uses_cited_date_between_equal_titles(tmp_path: Path) -> None:
+    living = _make_living(
+        tmp_path,
+        decisions=(
+            "# Decisions\n\n"
+            "### [2025-01-01] Reference genome choice\n"
+            "- **Decision:** GRCh37.\n\n"
+            "### [2025-02-01] Reference genome choice\n"
+            "- **Decision:** GRCh38.\n\n"
+            "### [2025-03-01] Switch to T2T\n"
+            "- **Supersedes**: [2025-02-01] Reference genome choice\n"
+            "- **Decision:** T2T-CHM13.\n"
+        ),
+    )
+    by_date = {e["date"]: e for e in mi.parse_living_entries(living)}
+    assert by_date["2025-01-01"]["status"] == "active"
+    assert by_date["2025-02-01"]["status"] == "superseded"
+
+
+def test_supersedes_fuzzy_title_picks_closest_not_first(tmp_path: Path) -> None:
+    living = _make_living(
+        tmp_path,
+        decisions=(
+            "# Decisions\n\n"
+            "### [2025-01-01] Filter low-quality cells\n"
+            "- **Decision:** 200 genes.\n\n"
+            "### [2025-02-01] Filter low-quality cells by mitochondrial fraction\n"
+            "- **Decision:** mito < 20%.\n\n"
+            "### [2025-03-01] Relax mito threshold\n"
+            "- **Supersedes**: Filter low-quality cells by mitochondrial fraction (v1)\n"
+            "- **Decision:** mito < 25%.\n"
+        ),
+    )
+    by_title = {e["title"]: e for e in mi.parse_living_entries(living)}
+    assert by_title["Filter low-quality cells"]["status"] == "active"
+    assert by_title["Filter low-quality cells by mitochondrial fraction"]["status"] == "superseded"

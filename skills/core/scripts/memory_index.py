@@ -1209,7 +1209,13 @@ def resolve_supersessions(entries: list[dict[str, Any]]) -> None:
                         prior["status"] = "superseded"
                         prior["superseded_by"] = entry["entry_id"]
 
-                # 2. Title match against earlier entries in the same source file
+                # 2. Title match against earlier entries in the same source file.
+                # Rank every qualifying earlier entry rather than taking the
+                # first hit: a cited date that agrees beats one that does not,
+                # an exact title beats a substring beats word overlap, a closer
+                # length beats a looser one, and a later entry breaks ties.
+                date_m = re.match(r"^\[?(\d{4}-\d{2}-\d{2})\]?", target)
+                cited_date = date_m.group(1) if date_m else ""
                 clean_target = re.sub(r"^\[?\d{4}-\d{2}-\d{2}\]?\s*[-:—]*\s*", "", target).strip()
                 t_cf = clean_target.casefold()
                 t_words = _norm_title_words(clean_target)
@@ -1217,24 +1223,32 @@ def resolve_supersessions(entries: list[dict[str, Any]]) -> None:
                     continue
 
                 best_prior: dict[str, Any] | None = None
-                best_overlap = 0.0
+                best_rank: tuple[Any, ...] | None = None
                 for prior in same_group:
                     if prior["file_order"] >= entry["file_order"]:
                         continue
                     p_cf = prior["title"].casefold()
-                    if p_cf == t_cf or (len(t_cf) >= 14 and (t_cf in p_cf or p_cf in t_cf)):
-                        best_prior = prior
-                        best_overlap = 1.0
-                        break
-                    p_words = _norm_title_words(prior["title"])
-                    if len(t_words) >= 3 and len(p_words) >= 3:
+                    if p_cf == t_cf:
+                        kind, closeness = 3, 1.0
+                    elif len(t_cf) >= 14 and (t_cf in p_cf or p_cf in t_cf):
+                        shorter, longer = sorted((len(t_cf), len(p_cf)))
+                        kind, closeness = 2, shorter / longer if longer else 0.0
+                    else:
+                        p_words = _norm_title_words(prior["title"])
+                        if not (len(t_words) >= 3 and len(p_words) >= 3):
+                            continue
                         inter = len(t_words & p_words)
                         union = len(t_words | p_words)
                         jaccard = inter / union if union else 0.0
                         recall = inter / min(len(t_words), len(p_words))
-                        if jaccard >= 0.55 and recall >= 0.70 and jaccard > best_overlap:
-                            best_overlap = jaccard
-                            best_prior = prior
+                        if not (jaccard >= 0.55 and recall >= 0.70):
+                            continue
+                        kind, closeness = 1, jaccard
+                    date_agrees = 1 if cited_date and prior.get("date") == cited_date else 0
+                    rank = (date_agrees, kind, closeness, prior["file_order"])
+                    if best_rank is None or rank > best_rank:
+                        best_rank = rank
+                        best_prior = prior
 
                 if best_prior is not None:
                     best_prior["status"] = "superseded"
