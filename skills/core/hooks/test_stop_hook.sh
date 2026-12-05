@@ -381,7 +381,8 @@ echo "TEST 9: Block JSON contains correct routing rule text"
   for needle in \
     ".living/ not updated" \
     ".living/learnings.md, decisions.md, conventions.md or findings/" \
-    "record_living_entry.py learning|decision|finding --living-dir" \
+    "record_living_entry.py learning --living-dir" \
+    "the decision and finding subcommands work the same way" \
     "never edit or extend an existing one in place" \
     "last-session.md"
   do

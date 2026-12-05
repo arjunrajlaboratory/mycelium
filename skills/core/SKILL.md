@@ -358,7 +358,7 @@ knowledge and optional domain steps below after the base scaffold succeeds.
 
 The session log the post-action hook names (`.living/log/<date>-<nnn>-<project>.md`) is hook-owned and append-only: append to it; never rewrite it (Stop needs its header). Rewriting it with a whole-file write drops the YAML frontmatter Stop finalizes, and Stop then blocks until the header is restored.
 
-Write `.living/` entries with `python3 skills/core/scripts/record_living_entry.py learning|decision|finding` (`--help` on each lists its fields): it validates the fields, takes the file lock, and appends without rewriting the file. The templates in `skills/core/templates/` remain the format reference for anything written by hand.
+Write `.living/` entries with `python3 skills/core/scripts/record_living_entry.py learning` (or the `decision` or `finding` subcommand; `--help` on each lists its fields): it validates the fields, takes the file lock, and appends without rewriting the file. The templates in `skills/core/templates/` remain the format reference for anything written by hand.
 
 1. **Update manifests**: Update the relevant manifest (`ANALYSIS_MANIFEST.md`, `DATA_MANIFEST.md`, etc.) with new/changed entries.
 2. **Update documentation**: Update or create the UPPER_SNAKE_CASE.md file in the affected subfolder with current status, key findings, open questions.

@@ -1414,6 +1414,15 @@ mycelium_refresh_work_cycle() {
   local reminder_ts=0
   local should_refresh=false
 
+  # A cycle opened without a fingerprint (mycelium_note_recovered_work) is
+  # judged by Stop against the turn's snapshot, which also records the
+  # subproject notes folders on the session's path. Judge it the same way
+  # here: root-only mtimes would miss a subproject's update, and the cycle
+  # would never restart for later work.
+  if [[ ! -f "$baseline_file" ]]; then
+    baseline_file="$STATE_DIR/session-file-baseline.json"
+  fi
+
   if [[ ! -f "$reminder_file" ]]; then
     should_refresh=true
   else

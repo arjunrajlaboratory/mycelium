@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -84,7 +85,7 @@ def test_session_start_and_post_action_context_has_real_newlines(tmp_path, host)
         assert LITERAL not in text, text
         assert "\n\n" in text
 
-    command = f"{sys.executable} analysis/qc/mito_qc.py"
+    command = f"{shlex.quote(sys.executable)} analysis/qc/mito_qc.py"
     subprocess.run(command, shell=True, cwd=repo, check=True, capture_output=True)
     post = _hook(host, "mycelium-post-action.sh", repo,
                  {"session_id": sid, "hook_event_name": "PostToolUse", "tool_name": "Bash",

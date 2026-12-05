@@ -7,7 +7,9 @@ paragraphs inside an existing learning of an append-only log.
 
 from __future__ import annotations
 
+import re
 import shlex
+import subprocess
 import sys
 from pathlib import Path
 
@@ -23,7 +25,7 @@ pytestmark = pytest.mark.platform
 def test_block_names_what_satisfies_it(tmp_path):
     """A live Codex agent read this hook's source to learn what Stop wanted,
     then extended an existing learning in place. The block itself names the
-    files Stop checks and the exact recorder command."""
+    files Stop checks and a recorder command that runs exactly as printed."""
     repo = _repo(tmp_path)
     sid = "howto"
     _start(repo, sid)
@@ -32,9 +34,23 @@ def test_block_names_what_satisfies_it(tmp_path):
     assert "but .living/ not updated" in reason
     for name in (".living/learnings.md", "decisions.md", "conventions.md", "findings/"):
         assert name in reason
-    command = reason.split("python3 ", 1)[1].split(" (--help", 1)[0]
-    words = shlex.split(command.replace("learning|decision|finding", "learning"))
-    assert Path(words[0]).name == "record_living_entry.py" and Path(words[0]).is_file()
-    assert words[1:] == ["learning", "--living-dir", str(repo / ".living")]
+    commands = re.findall(r"`([^`]*)`", reason)
+    assert len(commands) == 1, reason
+    words = shlex.split(commands[0])
+    assert words[0] == "python3"
+    assert Path(words[1]).name == "record_living_entry.py" and Path(words[1]).is_file()
+    assert words[2:] == ["learning", "--living-dir", str(repo / ".living"), "--help"]
+    # Run as printed: the shell would run the same words (no pipeline, no
+    # unquoted metacharacters), and it lists a learning's fields.
+    shown = subprocess.run(commands[0], shell=True, cwd=repo, capture_output=True,
+                           text=True, check=False, timeout=60)
+    assert shown.returncode == 0, shown.stderr
+    assert "--title" in shown.stdout and "--why-it-matters" in shown.stdout
+    # The prose names the other entry types as subcommands of the same tool.
+    assert "the decision and finding subcommands work the same way" in reason
+    for other in ("decision", "finding"):
+        alt = subprocess.run([*words[:2], other, *words[3:]], cwd=repo, capture_output=True,
+                             text=True, check=False, timeout=60)
+        assert alt.returncode == 0, alt.stderr
     assert "never edit or extend an existing one in place" in reason
     assert "last-session.md" in reason

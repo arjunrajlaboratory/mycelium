@@ -333,12 +333,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Editing `.living/` and project files in one patch counts as the update.**
   A Codex `apply_patch` that changed a project file and `.living/` together
   restarted the work cycle after the patch, so Stop then said `.living/` was
-  not updated.
+  not updated. Only notes Stop reads count (the repository's `.living/`, or
+  the session's own subproject's), and they cover that patch alone: the next
+  edit or run without notes starts a new work cycle, also when the patch
+  opened the cycle and its notes were in a subproject.
 - **Hook context shows real line breaks.** SessionStart and post-action text
   reached the agent with literal `\n` sequences on every host.
 - **A `.living/ not updated` block says what satisfies it.** It names the
-  files Stop checks, gives the `record_living_entry.py` command, and asks for
-  new entries rather than edits to existing ones.
+  files Stop checks, gives a `record_living_entry.py` command that runs as
+  printed, and asks for new entries rather than edits to existing ones.
 
 - **Review fixes for the SessionStart, memory, recall and auto-lint work.**
   - **Auto-lint never runs repository code.** R linting used to start
