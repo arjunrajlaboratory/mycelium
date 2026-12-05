@@ -823,6 +823,18 @@ mycelium_consume_reported_unrecorded() {
       "$UNRECORDED_KEPT_GEN" >/dev/null 2>&1 || true
   fi
 }
+# mycelium_living_howto [record]: what satisfies a ".living/ not updated"
+# block, with the exact recorder command, so an agent need not read this
+# hook to find out. Stop checks the content of .living/learnings.md,
+# decisions.md, conventions.md and findings/ against the cycle's start.
+mycelium_living_howto() {
+  local helper living lead="Record what this work taught"
+  helper=$(cd "$HERE/../scripts" 2>/dev/null && pwd)/record_living_entry.py
+  living="${REPO_ROOT:-.}/.living"
+  [[ "${1:-}" != record ]] || lead="record it"
+  printf '%s as a new entry in .living/learnings.md, decisions.md, conventions.md or findings/ (that is what Stop checks): python3 %q learning|decision|finding --living-dir %q (--help lists the fields). Append new entries; never edit or extend an existing one in place. Then update %s.' \
+    "$lead" "$helper" "$living" "$HANDOFF_PATH"
+}
 # mycelium_with_unrecorded REASON FILE_COUNT: append the unrecorded-work
 # sentence. When no file change was seen at all, the "0 files changed" lead
 # would contradict it, so the lead is replaced.
@@ -833,7 +845,7 @@ mycelium_with_unrecorded() {
     return 0
   fi
   if [[ "${2:-0}" == 0 ]]; then
-    reason="STOP BLOCKED — work this turn could not be fully recorded and .living/ was not updated. Run mycelium session-end protocol: triage to learnings/decisions/conventions/findings, then update ${HANDOFF_PATH}."
+    reason="STOP BLOCKED — work this turn could not be fully recorded and .living/ was not updated. $(mycelium_living_howto)"
   fi
   printf '%s\n\n%s' "$reason" "$UNRECORDED_MSG"
 }
@@ -1048,7 +1060,7 @@ mycelium_mark_zero_change_asked() {
 }
 mycelium_block_for_zero_change() {
   local reason
-  reason="STOP BLOCKED — this turn ran analysis but changed no project files, and .living/ was not updated. If the run taught something worth keeping (a result, a decision, a gotcha), record it in learnings/decisions/conventions/findings and update ${HANDOFF_PATH}. If there is nothing worth recording, do not invent an entry: end your turn again and Stop will accept it. This is asked once per round of work."
+  reason="STOP BLOCKED — this turn ran analysis but changed no project files, and .living/ was not updated. If the run taught something worth keeping (a result, a decision, a gotcha), $(mycelium_living_howto record) If there is nothing worth recording, do not invent an entry: end your turn again and Stop will accept it. This is asked once per round of work."
   reason=$(mycelium_with_lineage_gap "$reason")
   mycelium_emit_stop_block "$reason" || true
 }
@@ -1286,10 +1298,10 @@ if [[ "$ACTIVE_MARKER_VALID" == true ]]; then
         fi
         FILE_NAMES=$(printf '%s\n' "$SESSION_CHANGED_FILES" | mycelium_first_names 15 \
           | LC_ALL=C tr '\n' ',' | LC_ALL=C sed 's/,$//; s/,/, /g')
-        REASON="STOP BLOCKED — ${FILES_CHANGED} files changed (${FILE_NAMES}) but .living/ not updated. Run mycelium session-end protocol: triage to learnings/decisions/conventions/findings, then update ${HANDOFF_PATH}."
+        REASON="STOP BLOCKED — ${FILES_CHANGED} files changed (${FILE_NAMES}) but .living/ not updated. $(mycelium_living_howto)"
         if [ "$COLLECT_FAILED" -eq 1 ]; then
           if [ "$FILES_CHANGED" -eq 0 ]; then
-            REASON="STOP BLOCKED — Mycelium could not compare the repository with its state at session start (a git command failed), so this turn's changes are unknown, and .living/ was not updated. Run mycelium session-end protocol: triage to learnings/decisions/conventions/findings, then update ${HANDOFF_PATH}."
+            REASON="STOP BLOCKED — Mycelium could not compare the repository with its state at session start (a git command failed), so this turn's changes are unknown, and .living/ was not updated. $(mycelium_living_howto)"
           else
             REASON="${REASON} The comparison with the session-start state failed part-way (a git command failed), so other files may have changed too."
           fi
@@ -1776,7 +1788,7 @@ if [ "$LIVING_UPDATED" = true ] || [ "$ZERO_CHANGE_ACCEPTED" = true ]; then
 fi
 
 # Block: work happened but .living/ was never updated
-REASON="STOP BLOCKED — ${FILE_COUNT} files changed (${FILE_NAMES}) but .living/ not updated. Run mycelium session-end protocol: triage to learnings/decisions/conventions/findings, then update ${HANDOFF_PATH}."
+REASON="STOP BLOCKED — ${FILE_COUNT} files changed (${FILE_NAMES}) but .living/ not updated. $(mycelium_living_howto)"
 REASON=$(mycelium_with_unrecorded "$REASON" "$FILE_COUNT")
 REASON=$(mycelium_with_lineage_gap "$REASON")
 

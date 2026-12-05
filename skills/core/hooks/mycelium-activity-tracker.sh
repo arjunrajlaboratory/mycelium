@@ -133,9 +133,16 @@ fi
 # Decided before the state gate: only an edit to an eligible project file may
 # reopen a live host session whose earlier turn's Stop closed its transaction.
 ELIGIBLE_PATHS=()
+# This call itself wrote a reflection (a Codex apply_patch can change a
+# project file and .living/ together). See the work-cycle step below.
+CALL_UPDATED_LIVING=0
+LIVING_REFLECTION_RE='(^|/)\.living/((learnings|decisions|conventions)\.md|findings/.+)$'
 while IFS= read -r FILE_PATH; do
   [[ -z "$FILE_PATH" ]] && continue
 
+  if [[ "$FILE_PATH" =~ $LIVING_REFLECTION_RE ]]; then
+    CALL_UPDATED_LIVING=1
+  fi
   # Avoid circular enforcement and ignore local agent/runtime configuration.
   if [[ "$FILE_PATH" == .living/* || "$FILE_PATH" == *"/.living/"* ||
         "$FILE_PATH" == .mycelium/* || "$FILE_PATH" == *"/.mycelium/"* ||
@@ -224,6 +231,13 @@ if [[ "$BATCH" == 1 ]]; then
   # the turn (record_living_entry.py, say). Fingerprinting .living/ now would
   # discount that update. They never restart a cycle; see
   # mycelium_note_recovered_work.
+  mycelium_note_recovered_work || true
+elif [[ "$CALL_UPDATED_LIVING" == 1 ]]; then
+  # The same call changed project files and a .living/ reflection file, so
+  # its edits come with their reflection. Fingerprinting .living/ now would
+  # take that update into the new cycle's baseline and Stop would report
+  # ".living/ not updated". Keep an open cycle as it is; with none, open one
+  # without a fingerprint, so Stop compares .living/ with the turn's start.
   mycelium_note_recovered_work || true
 else
   mycelium_refresh_work_cycle "$REPO_ROOT" "$SESSION_CHANGES_HELPER" "$SESSION_CWD" || true

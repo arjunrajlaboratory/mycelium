@@ -1307,6 +1307,11 @@ mycelium__plain_cell() {
   MYCELIUM__CELL="$trimmed"
 }
 
+# A line break for directive text. Hook context is JSON-encoded when it is
+# emitted, so a backslash-n written into the text reaches the agent as those
+# two characters, not a newline: join directive text with this instead.
+MYCELIUM_NL=$'\n'
+
 # mycelium_json_dumps_stdin VALUE: print json.dumps of VALUE as an
 # interpreter reading it from stdin would, failing as that would.
 mycelium_json_dumps_stdin() {

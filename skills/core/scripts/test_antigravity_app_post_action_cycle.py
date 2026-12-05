@@ -8,6 +8,7 @@ mycelium_note_recovered_work; or the direct edit callback), a verified analysis 
 settled, and its queued reminder carries the protocol. The next analysis command of the same
 cycle does not repeat it. Store rows and paths are synthetic.
 """
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -21,7 +22,7 @@ from test_antigravity_app_native import Store, command_payload, edit_args, edit_
 pytestmark = pytest.mark.platform
 
 PROTOCOL = "MYCELIUM POST-ACTION PROTOCOL"
-RUN = f"{sys.executable} analysis/qc/mito_qc.py"
+RUN = f"{shlex.quote(sys.executable)} analysis/qc/mito_qc.py"
 
 
 @pytest.fixture
