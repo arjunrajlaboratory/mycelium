@@ -336,6 +336,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     respect it without writing anything. The hook registrations carry a
     15 s timeout, and lock waits inside the hook are 2 s, after which the
     work is skipped.
+  - **R auto-lint measures the edited file.** `scilintr`'s R `main(file)`
+    lists no files for a file path, so every `.R` edit used to be recorded
+    as clean. The hook now lints the one file with scilintr's own per-file
+    rules and waivers, and a lintr error or an unparseable file is recorded
+    as unmeasured, never clean. A git error while working out the changed
+    lines is also recorded as unmeasured, instead of linting the whole file
+    or reading an empty diff.
+  - **Conventions are all indexed, and an entry's status comes only from its
+    Status field.** Every `## ` heading in `conventions.md` is an entry, as
+    the start-up count already assumed; short one-line conventions and ones
+    titled "Testing" or "Notes" used to be dropped. A word such as
+    `[obsolete]` in an entry's text or code no longer retires it, entries
+    inside HTML comments are not indexed, a leading byte-order mark no
+    longer hides the first entry, and recall's column weights apply to the
+    intended columns. The writer closes an unclosed code fence before
+    appending, so its new entry can be read back.
+  - **Agent-written global entries go through the privacy check.** The
+    post-action and audit directives and the core skill now tell the agent
+    to use `record_living_entry.py global`, which refuses the same paths,
+    private links and project names that promotion refuses. They no longer
+    ask the agent to cite the source project.
+  - **The global store is sturdier.** Two domain files with the same slug
+    (`data_formats.md` beside `data-formats.md`) no longer silently turn off
+    the global tier, an index build checks its sources again before
+    publishing and is serialized by a lock, and lessons already shown from a
+    parent project no longer take its result slots. The hardening queue and
+    the recall report match learnings by their stable key, so reordering
+    `learnings.md` no longer attaches one learning's evidence or dismissal
+    to another.
+  - **Recall blames a lesson only for failures it matched.** A lesson shown
+    because it names the file being run is not blamed when that run fails
+    for another reason. On Codex the transcript's exit status beats text in
+    the command's output, a failed write no longer earns recovery credit, and
+    a subagent's recall dedupe and budget no longer suppress the main
+    agent's. After `cd` into a nested git checkout, Stop still settles the
+    session in the enclosing project. Recalled text is introduced as project
+    notes to treat as data, and tag-like markup in it is neutralized.
+  - **The Stop check releases its locks before recall and queue upkeep**, so
+    a slow index rebuild cannot make another project's start-up or Stop wait.
+    A capped untracked folder is fingerprinted from git's own listing, so an
+    ignored log or cache file changing inside it no longer reopens Stop.
 
 - **Auto-lint no longer counts a file it could not lint as fixed.** `scilintr`
   exits 0 with no output on a Python file it cannot parse, so a syntax error
