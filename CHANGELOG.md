@@ -298,6 +298,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   switch, `MYCELIUM_HARDENING_QUEUE=0`, is now documented, and the Codex docs
   say thirteen plugin hooks, matching `hooks/hooks.json`.
 
+- **Auto-lint's Stop summary now rules only on a fresh measurement and no
+  longer drops findings.** Stop used to read "no difference from `HEAD`" as
+  "the edit was reverted" and silently clear every finding in a file, so
+  committing a file with its finding still in it lost the finding, and a
+  commit that fixed it was not counted as fixed. When a file's first open
+  finding appears, auto-lint now records that file's committed content; Stop
+  calls an edit reverted (`withdrawn_reverted`, its own outcome) only when the
+  file is back to exactly that content, and otherwise lints the file again and
+  reconciles. When the linter is missing, crashes or times out at Stop, or the
+  file was deleted or cannot be read, the findings stay active and one
+  `lint_unmeasured` row (`phase: stop`) is written, instead of an
+  `unresolved_at_stop` taken from the old result or nothing at all. A
+  `withdrawn_reverted` row after an earlier Stop replaces that Stop's
+  `unresolved_at_stop` in the scorecard.
+
 - **The adaptive health scorecard no longer turns "no data" into a
   confident 0.0% and no longer raises false telemetry alerts.** A missing or
   unreadable ledger, queue or log now shows as absent or unreadable with an

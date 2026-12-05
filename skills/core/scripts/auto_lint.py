@@ -447,6 +447,31 @@ def _get_diff_intervals(
     return True, intervals
 
 
+def _git_object(repo_root: Path, args: list[str]) -> str | None:
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(repo_root), *args],
+            capture_output=True,
+            text=True,
+            timeout=GIT_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    out = res.stdout.strip()
+    return out if res.returncode == 0 and out else None
+
+
+def _git_blob_at_head(repo_root: Path, relpath: str) -> str | None:
+    """Blob id of `relpath` in HEAD, or None (untracked, unborn HEAD, or git failed)."""
+    return _git_object(repo_root, ["rev-parse", "--verify", "-q", f"HEAD:./{relpath}"])
+
+
+def _git_blob_of_worktree(repo_root: Path, relpath: str) -> str | None:
+    """Blob id the working-tree `relpath` would have if added, or None if git failed."""
+    return _git_object(repo_root, ["hash-object", "--", relpath])
+
+
 def _line_in_intervals(line: int, intervals: list[tuple[int, int]]) -> bool:
     return any(lo <= line <= hi for lo, hi in intervals)
 
@@ -701,6 +726,9 @@ def _load_state(state_path: Path) -> dict[str, Any]:
                 "emitted_keys": emitted,
                 "stop_reported_keys": stop_reported,
             }
+            for opt in ("stop_unmeasured", "base_blob"):
+                if isinstance(rec.get(opt), str):
+                    files[rel][opt] = rec[opt]
     return {"files": files, "updated_at": str(raw.get("updated_at", ""))}
 
 
@@ -1144,13 +1172,22 @@ def run_auto_lint(
             retained_emitted = prev_emitted_set & current_all_keys
             newly_emitted = {_finding_key(f) for f in new_touched}
             updated_emitted = sorted(retained_emitted | newly_emitted)
-            state["files"][relpath] = {
+            new_rec: dict[str, Any] = {
                 "active_findings": scoped_active,
                 "emitted_keys": [[r, ln, h] for r, ln, h in updated_emitted],
                 "stop_reported_keys": [
                     [r, ln, h] for r, ln, h in sorted(retained_stop_reported)
                 ],
             }
+            if scoped_active:
+                # The file's committed content when its first open finding appeared. Stop
+                # calls an edit reverted only when the file is back to exactly this content.
+                # "" means no baseline (untracked, unborn HEAD, older state): never inferred.
+                if prev_active:
+                    new_rec["base_blob"] = str(prev_rec.get("base_blob") or "")
+                else:
+                    new_rec["base_blob"] = _git_blob_at_head(repo_root, relpath) or ""
+            state["files"][relpath] = new_rec
         state["updated_at"] = now_iso
         return run_blocks, run_events, run_flagged
 
@@ -1232,6 +1269,16 @@ def record_stop_summary(
     cmd_cache: dict[str, list[str] | None] = {}
     state_dirty = False
 
+    def _note_stop_unmeasured(rec: dict[str, Any], relpath: str, reason: str, pending: int) -> None:
+        # One row per file and reason until the file is measured again, so repeated
+        # Stops in one session do not multiply the gap.
+        nonlocal state_dirty
+        if rec.get("stop_unmeasured") == reason:
+            return
+        rec["stop_unmeasured"] = reason
+        state_dirty = True
+        stop_events.append(_unmeasured_event(now_iso, sid, relpath, "stop", reason, pending))
+
     try:
         with durable_path_lock(state_path, root=resolved_root, timeout=3.0):
             fresh_state = _load_state(state_path)
@@ -1248,50 +1295,72 @@ def record_stop_summary(
                     target_file.relative_to(resolved_root)
                 except (ValueError, OSError):
                     continue
-                if (
-                    _path_has_symlink_component(target_file, stop_at=resolved_root)
-                    or not target_file.is_file()
-                ):
+                if _path_has_symlink_component(target_file, stop_at=resolved_root):
+                    _note_stop_unmeasured(rec, relpath, "unsafe_path", len(active))
+                    continue
+                if not target_file.is_file():
+                    # Deleted or renamed: nothing to measure. Recorded, not dropped.
+                    _note_stop_unmeasured(rec, relpath, "file_missing", len(active))
                     continue
                 try:
                     lines = target_file.read_text(encoding="utf-8", errors="replace").splitlines()
                 except OSError:
+                    _note_stop_unmeasured(rec, relpath, "unreadable", len(active))
                     continue
-                tracked, intervals = _get_diff_intervals(resolved_root, relpath)
-                if tracked and not intervals:
+                base_blob = str(rec.get("base_blob") or "")
+                if base_blob and _git_blob_of_worktree(resolved_root, relpath) == base_blob:
+                    # Back to exactly the committed content the findings were raised
+                    # against: the edit was reverted. Neither fixed nor left behind.
+                    reported_pool = _parse_key_list(rec.get("stop_reported_keys"))
+                    for f in active:
+                        ev: dict[str, Any] = {
+                            "ts": now_iso,
+                            "session_id": sid or "shared",
+                            "event": "withdrawn_reverted",
+                            "relpath": relpath,
+                            "rule": str(f["rule"]),
+                            "line": int(f["line"]),
+                            "msg": str(f.get("msg", "")),
+                        }
+                        if _consume_matching_key(
+                            reported_pool, str(f["rule"]), int(f["line"]), str(f.get("line_hash", ""))
+                        ) is not None:
+                            ev["supersedes_stop"] = True
+                        stop_events.append(ev)
                     still_active: list[dict[str, Any]] = []
                     reported_set: set[tuple[str, int, str]] = set()
                 else:
+                    # Anything else (changed, committed, untracked, no baseline): lint the
+                    # file again before ruling on any finding.
                     ext = target_file.suffix
                     if ext not in cmd_cache:
                         cmd_cache[ext] = _resolve_linter_cmd(ext)
                     cmd_prefix = cmd_cache[ext]
-                    live_findings = (
-                        _run_scilintr(cmd_prefix, target_file, lines)
-                        if cmd_prefix is not None
-                        else None
-                    )
-                    if live_findings is not None:
-                        still_active, _, reported_set, res_events = _reconcile_prior_findings(
-                            active,
-                            live_findings,
-                            rec.get("stop_reported_keys"),
-                            lines=lines,
-                            relpath=relpath,
-                            session_id=sid,
-                            now_iso=now_iso,
-                        )
-                        stop_events.extend(res_events)
+                    if cmd_prefix is None:
+                        live_findings, unmeasured_reason = None, "linter_missing"
                     else:
-                        still_active = [
-                            f
-                            for f in active
-                            if 1 <= int(f["line"]) <= len(lines)
-                            and not _has_waiver_near(lines, int(f["line"]))
-                        ]
-                        reported_set = _prune_keys_against_findings(
-                            rec.get("stop_reported_keys"), still_active
+                        live_findings, unmeasured_reason = _lint_file(cmd_prefix, target_file, lines)
+                    if live_findings is None:
+                        # Not measured: keep the findings active, and do not call them
+                        # unresolved on the strength of an old result.
+                        _note_stop_unmeasured(
+                            rec, relpath, unmeasured_reason or "linter_error", len(active)
                         )
+                        continue
+                    still_active, _, reported_set, res_events = _reconcile_prior_findings(
+                        active,
+                        live_findings,
+                        rec.get("stop_reported_keys"),
+                        lines=lines,
+                        relpath=relpath,
+                        session_id=sid,
+                        now_iso=now_iso,
+                    )
+                    stop_events.extend(res_events)
+                if rec.pop("stop_unmeasured", None) is not None:
+                    state_dirty = True
+                if not still_active and rec.pop("base_blob", None) is not None:
+                    state_dirty = True
                 if still_active != active:
                     rec["active_findings"] = still_active
                     state_dirty = True

@@ -384,7 +384,9 @@ The hardening queue (`hardening_queue.py`) has its own switch. When
 `.mycelium/hardening-queue.json`, and a `startup` SessionStart shows its top
 pending items in one line of at most 400 characters. `MYCELIUM_HARDENING_QUEUE=0`
 turns off both the refresh and that line; `MYCELIUM_ACTIVE_RECALL=0` and
-`MYCELIUM_AUTO_LINT=0` do not.
+`MYCELIUM_AUTO_LINT=0` do not. The SessionStart telemetry alert about
+low-yield `scilintr` rules (`adaptive_health.py`) is off when either
+`MYCELIUM_ADAPTIVE_HEALTH=0` or `MYCELIUM_AUTO_LINT=0` is set.
 
 Each identified Claude Code or Codex root receives a private runtime directory
 and an exact handoff path in lifecycle context. Concurrent roots share durable

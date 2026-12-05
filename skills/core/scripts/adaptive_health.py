@@ -271,7 +271,10 @@ def _collect_auto_lint_metrics(
             elif etype == "withdrawn_reverted":
                 rs = str(ev.get("rule") or "").strip()
                 if rs:
-                    _fbucket(rs)["withdrawn_reverted"] += 1
+                    fb = _fbucket(rs)
+                    fb["withdrawn_reverted"] += 1
+                    if ev.get("supersedes_stop") and fb["unresolved_at_stop"] > 0:
+                        fb["unresolved_at_stop"] -= 1
 
         for rule, fcounts in file_buckets.items():
             dst = _bucket(rule)
