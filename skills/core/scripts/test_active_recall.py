@@ -1377,15 +1377,16 @@ def test_global_alone_confirmed_failure_per_cmd_recovery_multiline_and_reactive_
 
     # 5. Exhausted proactive budget STILL permits reactive crash recall via reserve
     s_resv = "s-reserve"
-    monkeypatch.setenv("MYCELIUM_RECALL_SESSION_MAX_CHARS", "150")
+    # 300 characters: one framed pill fits and spends the whole proactive budget.
+    monkeypatch.setenv("MYCELIUM_RECALL_SESSION_MAX_CHARS", "300")
     p_hit = ar.run_active_recall({
         "hook_event_name": "UserPromptSubmit",
         "session_id": s_resv,
         "cwd": str(repo),
         "prompt": "Check quantile_norm_zero_safe in analysis/spatial/score_neighborhood.py",
     })
-    assert p_hit["status"] == "hit"
-    # Proactive prompt is now over 150-char budget, but reactive crash uses +2400 reserve
+    assert p_hit["status"] == "hit" and p_hit["session_chars_total"] >= 300
+    # The proactive budget is spent, but a reactive crash uses the +2400 reserve
     c_hit = ar.run_active_recall({
         "hook_event_name": "PostToolUseFailure",
         "session_id": s_resv,

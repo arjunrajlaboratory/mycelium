@@ -272,7 +272,7 @@ def _inject_hostile_lesson(repo: Path) -> None:
         "- **Tags:** scipy, crash\n"), encoding="utf-8")
 
 
-@pytest.mark.parametrize("cap", [None, "300"])
+@pytest.mark.parametrize("cap", [None, "600"])
 def test_injected_notes_are_framed_as_data_and_cannot_close_host_tags(
     repo: Path, monkeypatch: pytest.MonkeyPatch, cap: str | None
 ) -> None:

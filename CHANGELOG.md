@@ -372,7 +372,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     a subagent's recall dedupe and budget no longer suppress the main
     agent's. After `cd` into a nested git checkout, Stop still settles the
     session in the enclosing project. Recalled text is introduced as project
-    notes to treat as data, and tag-like markup in it is neutralized.
+    notes to treat as data, and tag-like markup in it is neutralized. That
+    introduction counts toward the character budget, and a lesson is
+    recorded as shown only when its own line fits. A lesson that matched a
+    failure's error still counts as matching it on later repeats, even when
+    the display had room for only one lesson at a time.
   - **The Stop check releases its locks before recall and queue upkeep**, so
     a slow index rebuild cannot make another project's start-up or Stop wait.
     A capped untracked folder is fingerprinted from git's own listing, so an
