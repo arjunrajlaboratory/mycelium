@@ -871,11 +871,83 @@ def _success_visible_segments(command: str) -> list[list[str]]:
     return out
 
 
+# Steps whose output is text taken from the command line itself (a here-doc, quoted
+# text) or files they are given, never the result of running a program.
+_VERBATIM_WRITERS = frozenset({"echo", "printf", "cat", "tee"})
+# Steps that only make a place for output; never a fix (see `bash_snapshot_paths`).
+_OUTPUT_PLACE_MAKERS = frozenset({"mkdir", "tee"})
+_OUT_REDIRECT_OPS = frozenset({">", ">>", ">|"})
+
+
+def _redirect_segments(command: str) -> list[tuple[list[str], list[tuple[str, str]], bool]]:
+    """Split a command into simple commands for redirect analysis.
+
+    Returns ``(words, redirects, verbatim)`` per simple command: its argv words with
+    every redirection removed, its redirections as ``(operator, target)`` (an output
+    redirect of a numbered descriptor such as ``2>`` is reported as ``"fd>"``), and
+    whether it and every command before it in its pipeline are verbatim writers.
+    """
+    flat = _strip_heredoc_bodies(_join_line_continuations(command), keep_opener_tail=True)
+    try:
+        lexer = shlex.shlex(flat, posix=True, punctuation_chars=";&|<>\n")
+        lexer.whitespace = " \t\r"
+        lexer.whitespace_split = True
+        toks = list(lexer)
+    except ValueError:
+        return []
+    out: list[tuple[list[str], list[tuple[str, str]], bool]] = []
+    words: list[str] = []
+    redirs: list[tuple[str, str]] = []
+    pipeline_verbatim = True
+
+    def close(next_op: str) -> None:
+        nonlocal words, redirs, pipeline_verbatim
+        if words or redirs:
+            exe, _ = _segment_executable_and_args(words)
+            pipeline_verbatim = pipeline_verbatim and exe in _VERBATIM_WRITERS
+            out.append((words, redirs, pipeline_verbatim))
+        words, redirs = [], []
+        if next_op.replace("\n", "") not in {"|", "|&"}:
+            pipeline_verbatim = True  # a new pipeline starts
+
+    i = 0
+    while i < len(toks):
+        tok = toks[i]
+        if tok and all(c in ";&|\n" for c in tok):
+            close(tok)
+            i += 1
+            continue
+        if tok and all(c in "<>&|" for c in tok):
+            target = toks[i + 1] if i + 1 < len(toks) else ""
+            op = tok
+            if tok in _OUT_REDIRECT_OPS and words and re.fullmatch(r"\d+", words[-1]):
+                words.pop()  # `2> err.log`: a numbered descriptor, not stdout
+                op = "fd>"
+            redirs.append((op, target))
+            i += 2
+            continue
+        words.append(tok)
+        i += 1
+    close(";")
+    return out
+
+
 def bash_snapshot_paths(command: str, repo_root: Path | None = None, cwd: str | Path | None = None) -> list[str]:
-    """Project files a shell command may write (file tools, in-place edits, redirects).
+    """Project files a shell command may change as a fix (file tools, in-place edits).
 
     These are snapshotted before the command runs, so a change is judged by content:
     a failed, hidden or no-op write is not a change.
+
+    Rule: only a change the step itself authors counts as a fix. That is an in-place
+    edit (sed -i, perl -i, patch, git checkout/restore/apply), a file tool that places,
+    removes or alters existing content (cp, mv, rm, ln, touch, truncate, chmod, unzip,
+    rsync), or a stdout redirect or tee target whose bytes come only from the command
+    line: every step of its pipeline up to the write is echo, printf, cat or tee
+    (`cat > fix.py <<'EOF'`, `echo x | tee cfg.ini`). A redirect or tee target fed by
+    any other program (`pytest > log 2>&1`, `run.py | tee out.txt`, `pytest | cat > log`)
+    is that program's output artifact, and `mkdir` only makes a place for output, so
+    neither is snapshotted and neither can make a later pass of another command read
+    as fixed.
     """
     if not isinstance(command, str) or not command.strip():
         return []
@@ -885,6 +957,19 @@ def bash_snapshot_paths(command: str, repo_root: Path | None = None, cwd: str | 
         rel = _path_inside_repo(raw, repo_root, cwd)
         if rel and rel not in out:
             out.append(rel)
+
+    for words, redirs, verbatim in _redirect_segments(command):
+        exe, args = _segment_executable_and_args(words)
+        for op, target in redirs:
+            if op in _OUT_REDIRECT_OPS and verbatim:
+                add(target)
+            elif op == "<" and exe == "patch":
+                for patched in _patch_targets(target, repo_root, cwd):
+                    add(patched)
+        if exe == "tee" and verbatim:
+            for a in args:
+                if a and not a.startswith("-"):
+                    add(a)
 
     for seg in _split_shell_segments(command, keep_opener_tail=True):
         exe, args = _segment_executable_and_args(seg)
@@ -908,23 +993,12 @@ def bash_snapshot_paths(command: str, repo_root: Path | None = None, cwd: str | 
                 elif a.startswith("--input="):
                     for target in _patch_targets(a.split("=", 1)[1], repo_root, cwd):
                         add(target)
+        elif exe in _OUTPUT_PLACE_MAKERS:
+            continue  # tee targets are judged with redirects above; mkdir never counts
         elif exe in _FILE_MUTATORS or exe in _FILE_EDITING_EXES:
             for a in args:
                 if a and not a.startswith("-"):
                     add(a)
-    flat = _strip_heredoc_bodies(_join_line_continuations(command), keep_opener_tail=True)
-    try:
-        lexer = shlex.shlex(flat, posix=True, punctuation_chars=";&|<>")
-        lexer.whitespace_split = True
-        toks = list(lexer)
-    except ValueError:
-        toks = []
-    for i, tok in enumerate(toks[:-1]):
-        if tok in {">", ">>", ">|"} and (i == 0 or not re.fullmatch(r"\d+|&", toks[i - 1])):
-            add(toks[i + 1])
-        elif tok == "<" and "patch" in toks[:i]:
-            for target in _patch_targets(toks[i + 1], repo_root, cwd):
-                add(target)
     return out[:_MAX_SNAPSHOTS_PER_RECORD]
 
 
@@ -2029,12 +2103,19 @@ def _record_pending_recovery(
     failing_files: list[str],
     now_iso: str,
     cwd: str | Path | None = None,
+    identity: str = "",
 ) -> None:
-    """Record a pending recovery for the exact failing command (hash only, never its text)."""
+    """Record a pending recovery for the exact failing command (hash only, never its text).
+
+    ``command`` must be the whole command, never the truncated query text, and
+    ``identity`` the identity the hook computed from it: the re-run, reset and
+    snapshot paths all look the record up by that identity, so a record keyed by a
+    truncated command would never be found and never close.
+    """
     pending_path = state_dir / "pending-error-recovery.json"
     if pending_path.is_symlink():
         return
-    ident = command_identity(command, repo_root, cwd)
+    ident = identity or command_identity(command, repo_root, cwd)
     if not ident:
         return
     raw = _read_pending_file(pending_path)
@@ -2777,11 +2858,14 @@ def run_active_recall(
                         pend_ids,
                         pend_keys,
                         parsed["tool_name"],
-                        parsed["command"],
+                        # The whole command and its identity, not the query text
+                        # (`command` is cut to 1500 characters for the query).
+                        str(parsed.get("raw_command") or parsed["command"]),
                         parsed["error"],
                         parsed["files"],
                         fresh_state["updated_at"],
                         cwd=parsed.get("cwd"),
+                        identity=str(parsed.get("command_identity") or ""),
                     )
                 _append_telemetry_line(
                     telemetry_path,
