@@ -524,3 +524,108 @@ def test_loose_untracked_files_in_tracked_dir_are_capped(
     for idx in range(20):
         (outputs / f"row_{idx:02d}.csv").unlink()
     assert collect_changes(repo, baseline_with_root) == ["outputs/"]
+
+
+def test_gitignored_files_do_not_cap_an_untracked_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The per-directory cap counts what git would list as untracked. An
+    # ignored virtualenv inside an uncommitted project must not cap it, or a
+    # plain edit of the project's own code goes unreported.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    repo = _repo(tmp_path)
+    (repo / ".gitignore").write_text(".venv/\n*.pyc\n")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-q", "-m", "ignore venv")
+
+    proj = repo / "proj"
+    venv = proj / ".venv" / "lib"
+    venv.mkdir(parents=True)
+    for idx in range(30):
+        (venv / f"mod_{idx:02d}.py").write_text("x\n")
+    for idx in range(30):
+        (proj / f"cache_{idx:02d}.pyc").write_bytes(b"\0")
+    main = proj / "main.py"
+    main.write_text("print('v1')\n")
+    time.sleep(0.02)
+
+    baseline = build_snapshot(repo)
+    assert baseline["overflow_dirs"] == {}
+    assert "proj/main.py" in baseline["files"]
+
+    time.sleep(0.02)
+    main.write_text("print('v2, longer')\n")
+    assert collect_changes(repo, baseline) == ["proj/main.py"]
+
+    # A directory with more untracked (not ignored) files than the cap is
+    # still capped.
+    big = repo / "big"
+    big.mkdir()
+    for idx in range(11):
+        (big / f"f_{idx:02d}.txt").write_text("x\n")
+    assert "big/" in build_snapshot(repo)["overflow_dirs"]
+
+
+def test_total_cap_never_swallows_small_dirs_or_root_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Directories that sort first by name must not use up the total cap and
+    # leave later small directories and the root's loose files capped.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_TOTAL_FILE_CAP", "18")
+    repo = _repo(tmp_path)
+    for name in ("a", "b"):
+        d = repo / name
+        d.mkdir()
+        for idx in range(9):
+            (d / f"f_{idx}.txt").write_text("x\n")
+    (repo / "notes.py").write_text("notes = 1\n")
+    (repo / "zz").mkdir()
+    (repo / "zz" / "s.py").write_text("s = 1\n")
+    time.sleep(0.02)
+
+    baseline = build_snapshot(repo)
+    # The total cap still bounds the expansion: one of the two big dirs is capped.
+    assert list(baseline["overflow_dirs"]) == ["b/"]
+    assert baseline["overflow_dirs"]["b/"]["reason"] == "total_cap"
+    assert {"notes.py", "zz/s.py"} <= set(baseline["files"])
+    assert collect_changes(repo, baseline) == []
+
+    time.sleep(0.02)
+    (repo / "new_analysis.py").write_text("y = 2\n")
+    (repo / "notes.py").write_text("notes = 2, edited\n")
+    (repo / "zz" / "s.py").write_text("s = 2, edited\n")
+    assert collect_changes(repo, baseline) == ["new_analysis.py", "notes.py", "zz/s.py"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="names are not valid on Windows")
+def test_directory_names_are_never_read_as_pathspec_magic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Untracked directory names are passed to git as literal paths: pathspec
+    # magic must not hide their files or empty the rest of the batch, and a
+    # glob must not pull in a capped directory's files.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    repo = _repo(tmp_path)
+    names = (":(top)odd", ":(foo)x", "br[ack", "[ab]", "st*r", "sp ace", "plain")
+    for name in names:
+        d = repo / name
+        d.mkdir()
+        (d / "f.txt").write_text("x\n")
+    big = repo / "a"
+    big.mkdir()
+    for idx in range(11):
+        (big / f"f_{idx:02d}.txt").write_text("x\n")
+    time.sleep(0.02)
+
+    baseline = build_snapshot(repo)
+    assert list(baseline["overflow_dirs"]) == ["a/"]
+    for name in names:
+        assert f"{name}/f.txt" in baseline["files"], name
+    assert not any(p.startswith("a/") for p in baseline["files"])
+    assert collect_changes(repo, baseline) == []
+
+    time.sleep(0.02)
+    for name in names:
+        (repo / name / "f.txt").write_text("edited, longer\n")
+    assert collect_changes(repo, baseline) == sorted(f"{name}/f.txt" for name in names)
