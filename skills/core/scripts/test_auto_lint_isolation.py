@@ -132,6 +132,47 @@ def test_rscript_never_reads_the_repository_startup_files(tmp_path: Path) -> Non
     assert not marker.exists()
 
 
+def test_rscript_never_reads_a_repository_lintr_config(tmp_path: Path) -> None:
+    """lintr evaluates `.lintr` fields as R code, found from the linted file's own
+    directory upward (also `.lintr.R` and `.github/linters/`), whatever the cwd.
+    The expression points lintr at a config name that cannot exist on disk (a
+    path component longer than NAME_MAX), before scilintr loads lintr."""
+    repo = _init_repo(tmp_path, {"scilintr-r": True})
+    (repo / ".lintr").write_text('encoding: {cat("pwned"); "UTF-8"}\n', encoding="utf-8")
+    script = repo / "analysis.R"
+    script.write_text("x <- 1\n", encoding="utf-8")
+    log = tmp_path / "rscript-argv.json"
+    fake_r = tmp_path / "Rscript"
+    fake_r.write_text(
+        "#!/bin/sh\n"
+        f'"{sys.executable}" -c \'import json,sys; json.dump(sys.argv[2:], open(sys.argv[1], "w"))\' '
+        f'"{log}" "$@"\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_r.chmod(0o755)
+    proc = subprocess.run(
+        [str(HOOK_PATH)],
+        cwd=repo,
+        input=json.dumps(_payload(repo, script)),
+        text=True,
+        capture_output=True,
+        env=_hook_env({"MYCELIUM_RSCRIPT_BIN": str(fake_r)}),
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    argv = json.loads(log.read_text(encoding="utf-8"))
+    expr = argv[argv.index("-e") + 1]
+    option = expr.find("options(lintr.linter_file = ")
+    env_var = expr.find("Sys.setenv(R_LINTR_LINTER_FILE = ")
+    first_load = min(expr.find("requireNamespace("), expr.find("scilintr::"))
+    assert 0 <= option < first_load, expr
+    assert 0 <= env_var < first_load, expr
+    # The name: one path component longer than any filesystem allows.
+    assert 'strrep("x", 300)' in expr, expr
+    assert ".lintr" not in expr
+
+
 # ---- 2. `python -m scilintr` never imports a repository-local package ----------------------------
 
 
@@ -381,3 +422,121 @@ def test_overall_budget_records_remaining_files_as_timeout(
     assert timed_out == ["b.py", "c.py"]
     assert res["status"] == "flagged"
     assert "a.py" in res["hook_output"]["hookSpecificOutput"]["additionalContext"]
+
+
+# ---- 5. A launcher named relative to the hook's directory still runs from the neutral one -------
+
+
+def _finding_linter(path: Path, rule: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        f'#!/bin/sh\nfor a in "$@"; do t="$a"; done\necho "$t:1:1: [{rule}] found"\nexit 1\n',
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+
+
+@pytest.mark.parametrize("how", ["scilintr-env", "rscript-env", "relative-path-entry"])
+def test_relative_launcher_is_anchored_to_the_hook_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    repo = _init_repo(tmp_path, {"scilintr": True, "scilintr-r": True})
+    # The launcher is a symlink, as a venv's bin/ entries are; it must be made
+    # absolute without being resolved to its target.
+    real = tmp_path / "elsewhere" / "real-linter"
+    _finding_linter(real, "rel-rule")
+    name = "Rscript" if how == "rscript-env" else "scilintr"
+    link = repo / ".venv" / "bin" / name
+    link.parent.mkdir(parents=True)
+    link.symlink_to(real)
+    monkeypatch.chdir(repo)  # hosts run hooks from the project directory
+    monkeypatch.setenv("MYCELIUM_AUTO_LINT", "1")
+    monkeypatch.delenv("MYCELIUM_SCILINTR_BIN", raising=False)
+    monkeypatch.delenv("MYCELIUM_RSCRIPT_BIN", raising=False)
+    ext = ".R" if how == "rscript-env" else ".py"
+    if how == "scilintr-env":
+        monkeypatch.setenv("MYCELIUM_SCILINTR_BIN", "./.venv/bin/scilintr")
+    elif how == "rscript-env":
+        monkeypatch.setenv("MYCELIUM_RSCRIPT_BIN", "./.venv/bin/Rscript")
+    else:
+        monkeypatch.setenv("PATH", f".venv/bin{os.pathsep}{os.environ['PATH']}")
+
+    cmd = al._resolve_linter_cmd(ext)
+    assert cmd is not None
+    assert cmd[0] == os.path.abspath(link)  # absolute, symlink kept
+    assert os.path.isabs(cmd[0]) and Path(cmd[0]).is_symlink()
+
+    script = repo / f"analysis{ext}"
+    script.write_text("x = 1\n", encoding="utf-8")
+    res = al.run_auto_lint(_payload(repo, script))
+    assert res["status"] == "flagged", (res, _events(repo))
+    assert "[rel-rule]" in res["hook_output"]["hookSpecificOutput"]["additionalContext"]
+
+
+# ---- 6. Diff collection is bounded by the deadline and never reads a timeout as "unchanged" ------
+
+
+def _slow_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seconds: float) -> None:
+    """`git diff` sleeps; every other git command is the real one."""
+    real_git = shutil.which("git")
+    assert real_git
+    bin_dir = tmp_path / "slow-git-bin"
+    bin_dir.mkdir()
+    shim = bin_dir / "git"
+    shim.write_text(
+        "#!/bin/sh\n"
+        f'for a in "$@"; do [ "$a" = diff ] && sleep {seconds}; done\n'
+        f'exec "{real_git}" "$@"\n',
+        encoding="utf-8",
+    )
+    shim.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+
+
+def _tracked_edit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, Path]:
+    repo = _init_repo(tmp_path, {"scilintr": True})
+    script = repo / "analysis.py"
+    script.write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "init"], check=True)
+    script.write_text("x = 1\ny = 2\n", encoding="utf-8")
+    log = tmp_path / "lint-calls.log"
+    linter = tmp_path / "linter"
+    linter.write_text(f'#!/bin/sh\necho "$1" >> "{log}"\nexit 0\n', encoding="utf-8")
+    linter.chmod(0o755)
+    monkeypatch.setenv("MYCELIUM_SCILINTR_BIN", str(linter))
+    monkeypatch.setenv("MYCELIUM_AUTO_LINT", "1")
+    return repo, script, log
+
+
+def test_git_diff_timeout_is_unmeasured_not_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, script, log = _tracked_edit(tmp_path, monkeypatch)
+    _slow_git(tmp_path, monkeypatch, 5)
+    monkeypatch.setattr(al, "GIT_TIMEOUT_SECONDS", 0.3)
+    res = al.run_auto_lint(_payload(repo, script))
+    assert res["status"] == "unmeasured", res
+    rows = [e for e in _events(repo) if e["event"] == "lint_unmeasured"]
+    assert [(r["relpath"], r["reason"]) for r in rows] == [("analysis.py", "timeout")]
+    assert not log.exists()
+
+
+def test_git_diff_is_cut_off_at_the_overall_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    repo, script, log = _tracked_edit(tmp_path, monkeypatch)
+    _slow_git(tmp_path, monkeypatch, 5)
+    # Each git call alone may take 2 s, but only 0.5 s of the hook's budget is left.
+    monkeypatch.setattr(al, "GIT_TIMEOUT_SECONDS", 2.0)
+    monkeypatch.setattr(al, "LINT_BUDGET_SECONDS", 0.5)
+    started = time.monotonic()
+    res = al.run_auto_lint(_payload(repo, script))
+    elapsed = time.monotonic() - started
+    assert elapsed < 1.5, elapsed
+    assert res["status"] == "unmeasured", res
+    rows = [e for e in _events(repo) if e["event"] == "lint_unmeasured"]
+    assert [(r["relpath"], r["reason"]) for r in rows] == [("analysis.py", "timeout")]
+    assert not log.exists()

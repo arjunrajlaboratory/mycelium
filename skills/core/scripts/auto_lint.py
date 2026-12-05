@@ -100,7 +100,17 @@ EXCLUDED_FILENAME_GLOBS = (
     "test_*.r",
 )
 
+# lintr finds `.lintr` (or `.lintr.R`, also under `.github/linters/`) from the
+# linted file's own directory upward, whatever the working directory, and
+# evaluates its fields as R code: an untrusted repository could run code. Point
+# it at a config name that can never exist (one path component longer than any
+# filesystem allows), before scilintr loads lintr; the env var is lintr's
+# default for that option. This also skips the user's own `~/.lintr`.
+# Known upstream no-op (scilintr's R package, not fixed here): `main(file)`
+# calls `lint_project(file)`, which lists no files for a file path.
 _R_SCILINTR_EXPR = (
+    'local({ nf <- strrep("x", 300); Sys.setenv(R_LINTR_LINTER_FILE = nf); '
+    "options(lintr.linter_file = nf) }); "
     'if (!requireNamespace("scilintr", quietly = TRUE)) quit(status = 2); '
     "scilintr::main()"
 )
@@ -165,8 +175,32 @@ def linter_opted_in(repo_root: Path, ext: str | None = None) -> bool:
     return any(_is_linter_enabled_for_ext(e, policy) for e in exts)
 
 
+def _anchored(launcher: str | None) -> str | None:
+    """`launcher` made absolute against this process's directory, symlinks kept.
+
+    The linter runs from an empty temporary directory, so a launcher named
+    relative to the hook's directory (`./.venv/bin/scilintr`, or one found
+    through a relative PATH entry) must be anchored first. It is not resolved:
+    a venv's `bin/python` is a symlink whose name selects the venv.
+    """
+    if not launcher:
+        return None
+    return os.path.abspath(launcher)
+
+
 def _resolve_linter_cmd(ext: str) -> list[str] | None:
-    """Return command prefix for linting `ext`, or None if linter is unavailable."""
+    """Return command prefix for linting `ext`, or None if linter is unavailable.
+
+    The launcher (first element) is always an absolute path.
+    """
+    cmd = _resolve_linter_cmd_unanchored(ext)
+    if not cmd:
+        return None
+    first = _anchored(cmd[0])
+    return [first, *cmd[1:]] if first else None
+
+
+def _resolve_linter_cmd_unanchored(ext: str) -> list[str] | None:
     if ext == ".py":
         if "MYCELIUM_SCILINTR_BIN" in os.environ:
             env_bin = os.environ["MYCELIUM_SCILINTR_BIN"].strip()
@@ -412,54 +446,71 @@ def _parse_diff_intervals(diff_text: str) -> list[tuple[int, int]]:
     return intervals
 
 
-def _get_diff_intervals(
-    repo_root: Path, relpath: str
-) -> tuple[bool, list[tuple[int, int]]]:
-    """Return `(is_tracked, touched_line_intervals)` for `relpath`."""
+class _GitTimeout(Exception):
+    """A git call hit its timeout or the hook's overall deadline."""
+
+
+def _git(repo_root: Path, args: list[str], deadline: float | None) -> subprocess.CompletedProcess[str]:
+    """Run one git command, bounded by GIT_TIMEOUT_SECONDS and the remaining budget."""
+    timeout = GIT_TIMEOUT_SECONDS
+    if deadline is not None:
+        timeout = min(timeout, deadline - time.monotonic())
+        if timeout <= 0:
+            raise _GitTimeout()
     try:
-        ls_res = subprocess.run(
-            ["git", "-C", str(repo_root), "ls-files", "--error-unmatch", "--", relpath],
+        return subprocess.run(
+            ["git", "-C", str(repo_root), *args],
             capture_output=True,
             text=True,
-            timeout=GIT_TIMEOUT_SECONDS,
+            timeout=timeout,
             check=False,
         )
+    except subprocess.TimeoutExpired as exc:
+        raise _GitTimeout() from exc
+
+
+def _get_diff_intervals(
+    repo_root: Path, relpath: str, *, deadline: float | None = None
+) -> tuple[bool, list[tuple[int, int]], str]:
+    """Return `(is_tracked, touched_line_intervals, failure)` for `relpath`.
+
+    `failure` is "" when the diff was read, so empty intervals really mean "no
+    changes". Otherwise it names why the diff is unknown ("timeout" for a git
+    timeout or the hook's deadline, "git_error" when git could not run), and
+    the caller must record the file as unmeasured rather than unchanged.
+    """
+    try:
+        ls_res = _git(repo_root, ["ls-files", "--error-unmatch", "--", relpath], deadline)
+    except _GitTimeout:
+        return False, [], "timeout"
     except (OSError, subprocess.SubprocessError):
-        return False, []
+        return False, [], ""  # no usable git: linted whole, as an untracked file
 
     if ls_res.returncode != 0:
-        return False, []
+        return False, [], ""
 
     try:
-        diff_res = subprocess.run(
-            ["git", "-C", str(repo_root), "diff", "-U0", "HEAD", "--", relpath],
-            capture_output=True,
-            text=True,
-            timeout=GIT_TIMEOUT_SECONDS,
-            check=False,
-        )
+        diff_res = _git(repo_root, ["diff", "-U0", "HEAD", "--", relpath], deadline)
+    except _GitTimeout:
+        return True, [], "timeout"
     except (OSError, subprocess.SubprocessError):
-        return True, []
+        return True, [], "git_error"
 
     if diff_res.returncode == 0:
-        return True, _parse_diff_intervals(diff_res.stdout)
+        return True, _parse_diff_intervals(diff_res.stdout), ""
 
     # Unborn HEAD fallback: combine unstaged and staged diffs.
     intervals: list[tuple[int, int]] = []
     for extra in ((), ("--cached",)):
         try:
-            res = subprocess.run(
-                ["git", "-C", str(repo_root), "diff", *extra, "-U0", "--", relpath],
-                capture_output=True,
-                text=True,
-                timeout=GIT_TIMEOUT_SECONDS,
-                check=False,
-            )
-            if res.returncode == 0:
-                intervals.extend(_parse_diff_intervals(res.stdout))
+            res = _git(repo_root, ["diff", *extra, "-U0", "--", relpath], deadline)
+        except _GitTimeout:
+            return True, [], "timeout"
         except (OSError, subprocess.SubprocessError):
-            continue
-    return True, intervals
+            return True, [], "git_error"
+        if res.returncode == 0:
+            intervals.extend(_parse_diff_intervals(res.stdout))
+    return True, intervals, ""
 
 
 def _line_in_intervals(line: int, intervals: list[tuple[int, int]]) -> bool:
@@ -606,7 +657,7 @@ def _linter_python(cmd_prefix: list[str]) -> list[str] | None:
     parts = first[2:].decode("utf-8", "replace").split()
     if parts and os.path.basename(parts[0]) == "env" and len(parts) == 2:
         found = shutil.which(parts[1])
-        parts = [found] if found else []
+        parts = [os.path.abspath(found)] if found else []
     if len(parts) != 1 or not os.path.basename(parts[0]).startswith("python"):
         return None
     return [parts[0]]
@@ -897,9 +948,19 @@ def run_auto_lint(
                 )
             )
             continue
-        tracked, intervals = _get_diff_intervals(repo_root, relpath)
+        tracked, intervals, diff_failure = _get_diff_intervals(
+            repo_root, relpath, deadline=deadline
+        )
         prev_rec = existing_state["files"].get(relpath) or {}
         prev_active = prev_rec.get("active_findings") or []
+        if diff_failure:
+            # The diff is unknown, not empty: never read it as "no changes".
+            unmeasured.append(
+                _unmeasured_event(
+                    unmeasured_ts, session_id, relpath, "edit", diff_failure, len(prev_active)
+                )
+            )
+            continue
 
         if tracked and not intervals and not prev_active:
             # No changes relative to HEAD and no prior active findings to check resolution.
