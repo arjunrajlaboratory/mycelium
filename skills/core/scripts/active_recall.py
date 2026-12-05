@@ -278,13 +278,37 @@ def _neutralize_tags(text: str) -> str:
     return _TAG_OPENER_RE.sub("\u2039", text)
 
 
-def _present_recall(text: str, cap: int) -> str:
-    """Injected recall text: framed as repository data, tags neutralized, within ``cap``."""
-    if not text:
-        return ""
-    return hb.budget_channel(
-        f"{RECALL_DATA_FRAME}\n{_neutralize_tags(text)}", cap, marker="\n... [trimmed]"
-    )
+# Lessons are selected without a display limit; the display is fitted afterwards.
+_SELECT_ALL_CHARS = 1_000_000
+
+
+def _lesson_line_whole(body: str, entry_id: str) -> bool:
+    """The lesson's own line survived formatting: its id, the bracket, and some text after."""
+    pat = rf"^- \[{re.escape(entry_id)} \|[^\]\n]*\] \S"
+    return re.search(pat, body, re.MULTILINE) is not None
+
+
+def _fit_recall(
+    items: list[dict[str, Any]], cap: int, *, detail_level: str
+) -> tuple[str, list[dict[str, Any]]]:
+    """Injected recall text and the lessons it really carries, all within ``cap``.
+
+    The "project notes" frame is reserved before the lessons are laid out, and the text
+    is never clipped afterwards: a lesson counts as shown only if its line is in the
+    output, so a lesson cut to nothing is never recorded as shown (or blamed).
+    Tag openers are neutralized at the same length, so the caps hold.
+    """
+    room = cap - len(RECALL_DATA_FRAME) - 1
+    n = len(items)
+    while n > 0 and room > 0:
+        body, delivered = mi._format_context_with_items(items[:n], room, detail_level=detail_level)
+        text = f"{RECALL_DATA_FRAME}\n{_neutralize_tags(body)}"
+        if delivered and len(text) <= cap and all(
+            _lesson_line_whole(body, str(m.get("entry_id") or "")) for m in delivered
+        ):
+            return text, delivered
+        n = min(n, len(delivered)) - 1
+    return "", []
 
 
 def _enclosing_session_repo(cwd: Path, session_id: str) -> Path | None:
@@ -3012,7 +3036,7 @@ def run_active_recall(
     federated_enabled = os.environ.get("MYCELIUM_FEDERATED_RECALL", "0").strip() == "1"
     global_enabled = os.environ.get("MYCELIUM_GLOBAL_RECALL", "0").strip() == "1"
 
-    def _query(exclude: list[str], n_results: int) -> dict[str, Any]:
+    def _query(exclude: list[str], n_results: int, max_chars: int) -> dict[str, Any]:
         if federated_enabled or global_enabled:
             import federated_recall as fr
 
@@ -3025,7 +3049,7 @@ def run_active_recall(
                 error=parsed["error"],
                 exclude_ids=exclude,
                 max_results=n_results,
-                max_chars=effective_cap,
+                max_chars=max_chars,
                 detail_level=detail_level,
                 include_parent=federated_enabled,
                 include_global=global_enabled,
@@ -3042,13 +3066,18 @@ def run_active_recall(
             error=parsed["error"],
             exclude_ids=exclude,
             max_results=n_results,
-            max_chars=effective_cap,
+            max_chars=max_chars,
             detail_level=detail_level,
             include_quarantined=confirmed_error,
         )
 
+    # One query, with no display limit and without the session's exclusions: every
+    # candidate comes back with its match reasons, including lessons already shown (the
+    # exclusions are applied here). The ranking does not depend on exclusions, so the
+    # first `max_results` lessons not yet shown are the ones an excluding query returns.
+    n_query = max(50, max_results + len(exclude_keys))
     try:
-        qres = _query(exclude_keys, max_results)
+        qres = _query([], n_query, _SELECT_ALL_CHARS)
     except ValueError:
         # Symlink violation inside .living or .mycelium -> fail-open silent
         return {
@@ -3057,10 +3086,6 @@ def run_active_recall(
             "hook_output": None,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
-
-    # Note: Re-check lock-serialized state before finalizing matches to prevent parallel
-    # race duplicates across simultaneous tool calls in the same session.
-    formatted = _present_recall(qres.get("formatted_context", "") or "", effective_cap)
 
     def _item_key(m: dict[str, Any]) -> str:
         ck = str(m.get("canonical_key") or "").strip()
@@ -3072,9 +3097,23 @@ def run_active_recall(
             str(m.get("stable_id") or m.get("entry_id") or ""),
         )
 
-    matched_ids = [m["entry_id"] for m in qres.get("matches", [])]
-    matched_keys = [_item_key(m) for m in qres.get("matches", [])]
-    matched_items = list(qres.get("matches", []))
+    excl_lower = {str(k).lower() for k in exclude_keys}
+    excl_upper = {str(k).upper() for k in exclude_keys}
+
+    def _already_shown(m: dict[str, Any]) -> bool:
+        # The same identities the index's own exclusion honours: canonical key, and for
+        # this repository's lessons (or bare global `G-` ids) the display or stable id.
+        if _item_key(m).lower() in excl_lower:
+            return True
+        tier = str(m.get("tier") or "local")
+        eid = str(m.get("entry_id") or "")
+        sid = str(m.get("stable_id") or "")
+        if tier == "local":
+            return eid.upper() in excl_upper or bool(sid and sid.lower() in excl_lower)
+        return tier == "global" and eid.upper().startswith("G-") and eid.upper() in excl_upper
+
+    candidates = [m for m in (qres.get("matches") or []) if isinstance(m, dict) and m.get("entry_id")]
+    fresh: list[dict[str, Any]] = []
     deduped_ids: list[str] = [
         str(eid) for eid in (qres.get("excluded_matched_ids") or []) if isinstance(eid, str) and eid
     ]
@@ -3082,28 +3121,42 @@ def run_active_recall(
         str(k) for k in (qres.get("excluded_matched_keys") or []) if isinstance(k, str) and k
     ]
     deduped_cnt = int(qres.get("suppressed_excluded", 0))
+    for m in candidates:
+        if _already_shown(m):
+            deduped_ids.append(str(m["entry_id"]))
+            deduped_keys.append(_item_key(m))
+            deduped_cnt += 1
+        else:
+            fresh.append(m)
+    selected = fresh[:max_results] if max_results > 0 else fresh
+
+    # Note: Re-check lock-serialized state before finalizing matches to prevent parallel
+    # race duplicates across simultaneous tool calls in the same session.
+    formatted, delivered = _fit_recall(selected, effective_cap, detail_level=detail_level)
+    matched_items = list(delivered)
+    matched_ids = [m["entry_id"] for m in matched_items]
+    matched_keys = [_item_key(m) for m in matched_items]
     suppressed_sup = int(qres.get("suppressed_superseded", 0))
     query_ms = float(qres.get("elapsed_ms", 0.0))
     db_mode = str(qres.get("db_mode", "disk"))
 
     # Why each lesson matched this failure. Only a lesson that matched the error text or
     # its signature may be blamed for it; one matched by path or command alone was shown
-    # for context and says nothing about this failure. Already-shown (deduped) lessons
-    # carry no reasons, so they are re-matched once without the session's exclusions.
+    # for context and says nothing about this failure. The reasons come from the one
+    # query above, for every candidate, shown before or not, whatever fits the display.
     error_matched: set[str] = set()
     if confirmed_error:
         err_sig = extract_error_signature(parsed["error"])
-        reason_items = list(qres.get("matches", []))
-        if deduped_keys:
-            try:
-                reason_items += list(_query([], max(50, len(deduped_keys) + max_results)).get("matches", []))
-            except Exception:
-                pass
-        for m in reason_items:
+        for m in candidates:
             if _matched_error(m, err_sig):
                 error_matched.add(_item_key(m).lower())
 
-    status = "hit" if matched_ids else ("deduped" if deduped_cnt > 0 else "miss")
+    if matched_ids:
+        status = "hit"
+    elif selected:
+        status = "budget_exhausted"  # lessons matched, but none fits what is left
+    else:
+        status = "deduped" if deduped_cnt > 0 else "miss"
     session_chars_after = total_chars_before
     if budget_shadow:
         # Show nothing; keep only lessons already shown in this session's error lane.
@@ -3136,16 +3189,17 @@ def run_active_recall(
                     formatted = ""
                     status = "budget_exhausted"
                 elif matched_items:
-                    still_new = [m for m in qres["matches"] if _item_key(m).lower() not in already_seen_keys]
-                    if len(still_new) < len(qres["matches"]):
-                        for m in qres["matches"]:
+                    shown_now = list(matched_items)
+                    still_new = [m for m in shown_now if _item_key(m).lower() not in already_seen_keys]
+                    if len(still_new) < len(shown_now):
+                        for m in shown_now:
                             mk = _item_key(m)
                             if mk.lower() in already_seen_keys:
                                 if m["entry_id"] not in deduped_ids:
                                     deduped_ids.append(m["entry_id"])
                                 if mk not in deduped_keys:
                                     deduped_keys.append(mk)
-                        deduped_cnt += len(qres["matches"]) - len(still_new)
+                        deduped_cnt += len(shown_now) - len(still_new)
 
                     fresh_rem = (
                         effective_session_cap - fresh_state["total_chars_injected"]
@@ -3153,13 +3207,9 @@ def run_active_recall(
                         else per_event_cap
                     )
                     re_cap = max(0, min(per_event_cap, fresh_rem))
-                    if len(still_new) < len(qres["matches"]) or len(formatted) > re_cap:
-                        if still_new and re_cap >= 120:
-                            re_fmt, delivered_new = mi._format_context_with_items(
-                                still_new, re_cap, detail_level=detail_level
-                            )
-                            formatted = _present_recall(re_fmt, re_cap)
-                            still_new = delivered_new
+                    if len(still_new) < len(shown_now) or len(formatted) > re_cap:
+                        if still_new:
+                            formatted, still_new = _fit_recall(still_new, re_cap, detail_level=detail_level)
                         else:
                             formatted = ""
                             still_new = []
