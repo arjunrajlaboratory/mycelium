@@ -20,6 +20,10 @@ import federated_recall as fr  # noqa: E402
 import memory_index as mi  # noqa: E402
 import record_living_entry as rle  # noqa: E402
 
+# Runs git and the bash hook library (worktree parents, knowledge-dir resolver),
+# so it runs in the macOS CI job too.
+pytestmark = pytest.mark.platform
+
 
 def _setup_hierarchy(tmp_path: Path) -> tuple[Path, Path, Path]:
     parent = tmp_path / "workspace"
@@ -494,9 +498,32 @@ def test_absolute_path_detector_pairs() -> None:
         "and/or", "src/model/fit.py", "https://example.org/a/b", "./rel/x", "s/a/b/", "/tmp", "TCP/IP",
         # well-known system locations and a ratio are not private paths
         "send stderr to /dev/null", "#!/usr/bin/env python3", "read (/proc/self/status)", "~5/10 runs flaked",
-        "/usr/local/bin/python3", "/bin/sh -c", "/etc/hosts", "/tmp/x.lock", "/sys/fs/cgroup",
+        "/usr/local/bin/python3", "/bin/sh -c", "/sys/fs/cgroup", "pipe to /dev/stdout", "2>/dev/stderr",
+        "/dev/tty", "/usr/bin/git",
     ):
         assert not fr._has_absolute_path(text), text
+
+
+def test_user_writable_and_data_locations_are_not_exempt() -> None:
+    """Only device files, /proc/self, /sys and executables are exempt: /tmp, /var
+    and /etc can hold anyone's data."""
+    for text in (
+        "/tmp/customer/cohort.csv", "/tmp/x.lock", "/etc/hosts", "/var/lib/clinic/visits.db",
+        "/dev/shm/cohort.csv", "/proc/1234/environ", "/usr/bin/data/cohort.csv", "/usr/share/lab/x.csv",
+    ):
+        assert fr._has_absolute_path(text), text
+
+
+def test_tmp_data_path_is_refused_and_reported(tmp_path: Path, isolated_home: Path) -> None:
+    gdir = tmp_path / "global"
+    gdir.mkdir()
+    repo = _credited_local_repo(
+        tmp_path, "Always pass `timeout=15` to `requests.get` before writing /tmp/customer/cohort.csv in batch workers."
+    )
+    res = fr.apply_promotions(repo, global_dir=gdir, confirm=True)
+    assert res["promoted"] == []
+    assert [r["reason"] for r in res["skipped_private"]] == ["absolute_path"]
+    assert "cohort.csv" not in "".join(p.read_text(encoding="utf-8") for p in gdir.glob("*.md"))
 
 
 def test_generic_system_path_learning_is_still_promoted(tmp_path: Path, isolated_home: Path) -> None:
