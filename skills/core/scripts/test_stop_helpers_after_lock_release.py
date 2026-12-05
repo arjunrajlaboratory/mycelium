@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -241,3 +242,116 @@ def test_codex_recall_advisory_from_a_blocked_stop_reaches_the_next_accepted_sto
     # A later accepted Stop of the same session does not repeat it.
     later = _hook(repo, env, "mycelium-stop-check.sh", {"hook_event_name": "Stop", "session_id": sid})
     assert "recall advisory" not in later.stdout
+
+
+def _blocked_turn_with_advisory(repo: Path, tmp_path: Path, sid: str) -> dict[str, str]:
+    env = _env(repo, tmp_path)
+    env["PROBE_ADVISORY"] = json.dumps({"systemMessage": ADVISORY})
+    (tmp_path / "probe-bin" / "python3").write_text(BLOCKED_ONLY_ADVISORY_PROBE, encoding="utf-8")
+    _hook(repo, env, "mycelium-health.sh", {"session_id": sid, "source": "startup"})
+    _hook(repo, env, "mycelium-active-recall.sh",
+          {"hook_event_name": "UserPromptSubmit", "session_id": sid,
+           "prompt": "Write codex_exec_batch wrapper using subprocess to run codex exec"})
+    (repo / "analysis.py").write_text("print(1)\n", encoding="utf-8")
+    _hook(repo, env, "mycelium-post-action.sh",
+          {"session_id": sid, "tool_name": "Bash",
+           "tool_input": {"command": "python analysis.py"}, "turn_id": "t1"})
+    blocked = _hook(repo, env, "mycelium-stop-check.sh", {"hook_event_name": "Stop", "session_id": sid})
+    assert json.loads(blocked.stdout)["decision"] == "block"
+    return env
+
+
+def _accept_retry(repo: Path, env: dict[str, str], sid: str) -> dict:
+    learnings = repo / ".living" / "learnings.md"
+    learnings.write_text(learnings.read_text(encoding="utf-8") + "\nVerified.\n", encoding="utf-8")
+    accepted = _hook(repo, env, "mycelium-stop-check.sh",
+                     {"hook_event_name": "Stop", "session_id": sid, "stop_hook_active": True})
+    output = json.loads(accepted.stdout)
+    assert "decision" not in output
+    return output
+
+
+HOOK = _SCRIPT_DIR.parent / "hooks" / "mycelium-stop-check.sh"
+
+
+def _advisory_helpers(tmp_path: Path) -> Path:
+    """The hook's own pending-advisory helpers, to call one at a time. An
+    accepted Stop never runs while `.mycelium/` holds a link today (an
+    earlier check ends it first), so the helpers must hold on their own."""
+    text = HOOK.read_text(encoding="utf-8")
+    funcs = re.findall(r"^_mycelium_ar_(?!stop)\w+\(\) \{\n.*?^\}\n", text, re.M | re.S)
+    assert len(funcs) >= 5
+    lib = tmp_path / "ar-helpers.sh"
+    lib.write_text("".join(funcs), encoding="utf-8")
+    return lib
+
+
+def _call_helpers(lib: Path, sid: str, body: str) -> subprocess.CompletedProcess:
+    script = f"set -euo pipefail\nHOST_SESSION_ID={sid}\nsource {lib}\n{body}\n"
+    return subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+
+
+@pytest.mark.parametrize("linked", ["dir", "file"])
+def test_pending_advisory_helpers_never_reach_outside_the_project(
+    tmp_path: Path, linked: str
+) -> None:
+    """A linked recall-advisory-pending/ (or <sid>.txt) must not let Stop
+    read, replace, prune or delete a file outside the project."""
+    sid = "codex-advisory-linked"
+    shared = tmp_path / "repo" / ".mycelium"
+    pending_dir = shared / "recall-advisory-pending"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    planted = outside / f"{sid}.txt"
+    planted.write_text("Mycelium recall advisory — planted\n", encoding="utf-8")
+    old = outside / "old.txt"
+    old.write_text("keep\n", encoding="utf-8")
+    os.utime(old, (1_600_000_000, 1_600_000_000))
+    if linked == "dir":
+        shared.mkdir(parents=True)
+        pending_dir.symlink_to(outside, target_is_directory=True)
+    else:
+        pending_dir.mkdir(parents=True)
+        (pending_dir / f"{sid}.txt").symlink_to(planted)
+    lib = _advisory_helpers(tmp_path)
+
+    taken = _call_helpers(lib, sid, f'f=$(_mycelium_ar_pending_file "{shared}") || exit 0\n'
+                                    '_mycelium_ar_take_pending "$f"')
+    saved = _call_helpers(lib, sid, f'f=$(_mycelium_ar_pending_file "{shared}") || exit 0\n'
+                                    '_mycelium_ar_save_pending "$f" "Mycelium recall advisory — new"')
+
+    assert taken.returncode == 0 and saved.returncode == 0, taken.stderr + saved.stderr
+    assert "planted" not in taken.stdout
+    assert planted.read_text(encoding="utf-8") == "Mycelium recall advisory — planted\n"
+    assert sorted(p.name for p in outside.iterdir()) == [f"{sid}.txt", "old.txt"]
+
+
+def test_pending_advisory_helpers_need_the_project_state_dir(tmp_path: Path) -> None:
+    """Only a real `.mycelium/` holds kept advisories."""
+    sid = "codex-advisory-elsewhere"
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    lib = _advisory_helpers(tmp_path)
+    res = _call_helpers(lib, sid, f'_mycelium_ar_pending_file "{elsewhere}" || echo refused')
+    assert res.stdout.strip() == "refused"
+    linked = tmp_path / "repo" / ".mycelium"
+    linked.parent.mkdir()
+    linked.symlink_to(elsewhere, target_is_directory=True)
+    res = _call_helpers(lib, sid, f'_mycelium_ar_pending_file "{linked}" || echo refused')
+    assert res.stdout.strip() == "refused"
+
+
+def test_opted_out_repo_neither_shows_nor_deletes_a_kept_advisory(
+    repo: Path, tmp_path: Path
+) -> None:
+    sid = "codex-advisory-opted-out"
+    env = _blocked_turn_with_advisory(repo, tmp_path, sid)
+    kept = _pending_advisories(repo)
+    assert len(kept) == 1
+    (repo / ".living" / "active-recall.json").write_text('{"active_recall": false}\n', encoding="utf-8")
+
+    output = _accept_retry(repo, env, sid)
+
+    assert "recall advisory" not in output.get("systemMessage", "")
+    assert _pending_advisories(repo) == kept
+    assert ADVISORY in kept[0].read_text(encoding="utf-8")

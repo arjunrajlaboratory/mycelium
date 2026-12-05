@@ -212,6 +212,8 @@ _mycelium_codex_active_recall_stop() {
       (( ${#_ar_msg} <= 2400 )) || _ar_msg=""
     fi
   fi
+  # An opted-out repository keeps any saved advisory untouched and unshown.
+  _mycelium_ar_recall_enabled "$_target_root" || return 0
   _pending=$(_mycelium_ar_pending_file "$_shared") || _pending=""
   if (( _accepted )); then
     if [[ -n "$_pending" ]]; then
@@ -227,29 +229,46 @@ _mycelium_codex_active_recall_stop() {
 # A recall advisory from a Stop that did not accept is kept for the same
 # session's next accepted Stop: the router speaks on a turn's first Stop, which
 # Codex often blocks, and the retry (stop_hook_active) gets none. One regular
-# file per session id under recall-advisory-pending/, at most two distinct
-# lines of 2400 characters, replaced through a temporary file and deleted when
-# an accepted Stop takes it. Files untouched for 7 days are pruned. Session
-# ids outside [A-Za-z0-9._-]{1,128} keep nothing. Each helper fails open.
+# file per session id under .mycelium/recall-advisory-pending/, at most two
+# distinct lines of 2400 characters, replaced through a temporary file and
+# deleted when an accepted Stop takes it. Files untouched for 7 days are
+# pruned. Session ids outside [A-Za-z0-9._-]{1,128} keep nothing. Nothing is
+# read, written, pruned or deleted unless `.mycelium/` and the pending
+# directory are real directories this user owns (no links) and the file is a
+# regular file, so no cleanup can reach outside the project. Each helper
+# fails open.
 _mycelium_ar_pending_file() {
   local shared="$1" sid="${HOST_SESSION_ID:-}"
   [[ "$sid" =~ ^[A-Za-z0-9._-]{1,128}$ && "$sid" != "." && "$sid" != ".." ]] || return 1
-  [[ -d "$shared" && ! -L "$shared" ]] || return 1
+  shared="${shared%/}"
+  [[ "${shared##*/}" == ".mycelium" && -d "$shared" && ! -L "$shared" && -O "$shared" ]] || return 1
   printf '%s/recall-advisory-pending/%s.txt' "$shared" "$sid"
 }
+# _mycelium_ar_pending_dir_safe FILE: the pending directory holding FILE and
+# its parent `.mycelium/` are real directories owned by this user.
+_mycelium_ar_pending_dir_safe() {
+  local dir="${1%/*}"
+  local shared="${dir%/*}"
+  [[ "${dir##*/}" == "recall-advisory-pending" && "${shared##*/}" == ".mycelium" ]] || return 1
+  [[ -d "$shared" && ! -L "$shared" && -O "$shared" ]] || return 1
+  [[ -d "$dir" && ! -L "$dir" && -O "$dir" ]] || return 1
+}
 # _mycelium_ar_read_pending FILE: print a kept advisory (nothing if the file
-# is not a regular file or is over the bound).
+# or its directory is unsafe, or the file is over the bound).
 _mycelium_ar_read_pending() {
   local file="$1" saved=""
-  [[ -f "$file" && ! -L "$file" && -d "${file%/*}" && ! -L "${file%/*}" ]] || return 0
+  _mycelium_ar_pending_dir_safe "$file" || return 0
+  [[ -f "$file" && ! -L "$file" && -O "$file" ]] || return 0
   saved=$(head -c 4803 -- "$file" 2>/dev/null) || saved=""
   (( ${#saved} <= 4801 )) || saved=""
   printf '%s' "$saved"
 }
 _mycelium_ar_take_pending() {
   local file="$1"
+  _mycelium_ar_pending_dir_safe "$file" || return 0
+  [[ -f "$file" && ! -L "$file" && -O "$file" ]] || return 0
   _mycelium_ar_read_pending "$file"
-  [[ -L "$file" || -d "$file" ]] || rm -f -- "$file" 2>/dev/null || true
+  rm -f -- "$file" 2>/dev/null || true
   return 0
 }
 # _mycelium_ar_merge_lines TEXT...: the last two distinct non-empty lines of
@@ -276,17 +295,35 @@ _mycelium_ar_save_pending() {
   local file="$1" message="$2" dir="" merged="" tmp=""
   dir="${file%/*}"
   [[ ! -L "$dir" ]] || return 0
-  mkdir -p -- "$dir" 2>/dev/null || return 0
-  [[ -d "$dir" && ! -L "$dir" && ! -d "$file" ]] || return 0
+  [[ -e "$dir" ]] || mkdir -- "$dir" 2>/dev/null || return 0
+  _mycelium_ar_pending_dir_safe "$file" || return 0
+  if [[ -e "$file" || -L "$file" ]]; then
+    [[ -f "$file" && ! -L "$file" && -O "$file" ]] || return 0
+  fi
   find "$dir" -maxdepth 1 -type f -name '*.txt' -mtime +7 -exec rm -f {} + 2>/dev/null || true
   merged=$(_mycelium_ar_merge_lines "$(_mycelium_ar_read_pending "$file")" "$message") || return 0
   [[ -n "$merged" ]] || return 0
   tmp=$(mktemp "$dir/.pending.XXXXXX" 2>/dev/null) || return 0
-  if printf '%s\n' "$merged" > "$tmp" 2>/dev/null && mv -f -- "$tmp" "$file" 2>/dev/null; then
+  if printf '%s\n' "$merged" > "$tmp" 2>/dev/null \
+    && _mycelium_ar_pending_dir_safe "$file" && mv -f -- "$tmp" "$file" 2>/dev/null; then
     return 0
   fi
   rm -f -- "$tmp" 2>/dev/null || true
   return 0
+}
+# _mycelium_ar_recall_enabled ROOT: the repository has not opted out of
+# active recall. The router's rule: no `.living/active-recall.json` is on, and
+# so is one saying {"active_recall": true}; anything else in that place
+# (false, malformed, a link, over 4 KB) is off. Only the exact form (spacing
+# aside) counts as on here, so in any doubt a kept advisory stays untouched.
+_mycelium_ar_recall_enabled() {
+  local cfg="$1/.living/active-recall.json" text=""
+  [[ -e "$cfg" || -L "$cfg" ]] || return 0
+  [[ -f "$cfg" && ! -L "$cfg" ]] || return 1
+  IFS= read -r -d '' -n 4097 text < "$cfg" 2>/dev/null || true
+  (( ${#text} <= 4096 )) || return 1
+  text="${text//[[:space:]]/}"
+  [[ "$text" == '{"active_recall":true}' ]]
 }
 
 # One state call runs the whole entry sequence below; a lock that is already
