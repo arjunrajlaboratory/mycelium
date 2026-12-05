@@ -275,6 +275,16 @@ These recipes are for development checks. The release lifecycle audit
   filled from the verified native step. Unit fixtures with typed
   `RUN_COMMAND` records and an integer `exit_code` (the IDE 2.5.5 capture)
   do not exercise this shape; build fixtures that copy the real one.
+  Edit steps are `GENERIC` too, with only the host's summary after the
+  timestamps (`Made N replacement in <path> starting at line N (+N/-N
+  lines).` for `edit_file`, `Created file.` for a new `write_file`). That
+  text proves nothing: recall gets an edit only when the adapter has
+  verified it in the native step store (or the IDE's finished edit call).
+  The adapter notes it in `recall_edits` in `native-state.json` and forwards
+  it in step order with the failures and passes. To check credit live, look
+  for `verified_crash_resolved` in the session's
+  `active-recall-events.jsonl`. A `recovered_without_change` after a
+  fail, edit, pass sequence means the edit never reached recall.
 - **Probing a new `agy` version:** a throwaway workspace plugin at
   `<ws>/.agents/plugins/<name>/` (a `plugin.json` plus a `hooks.json` keyed by
   the plugin name, run with the plugin directory as cwd) that appends each

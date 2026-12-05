@@ -117,9 +117,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     A plain retry closes as `recovered_without_change`; other passing shapes
     (a pure `&&` chain, for example) close as `recovered_unverifiable`: logged
     as a pass, no credit. In real transcripts many failing commands are
-    heredocs, pipes or chains, so credit is deliberately rare. Antigravity never
-    earns credit because its adapter does not forward edit events to recall, so
-    no change is observed. Its adapter reads a command step's exit status from
+    heredocs, pipes or chains, so credit is deliberately rare. On Antigravity,
+    where edits are reported only after they finish, the adapter forwards each
+    edit it has verified succeeded (the native step store on the App and agy, a
+    finished edit call on the IDE) as a change, in step order with the failures
+    and re-runs: a failure, then an edit, then the identical command passing
+    earns credit; an edit before the failure, a failed edit, or a write into a
+    results folder (`results/`, `outputs/`, `figures/`, `data/processed/` and
+    similar) does not. Its adapter reads a command step's exit status from
     the host's own `Command exited with code N.` line at the head of the
     transcript record (never from the program's output), and the command and
     working directory from its own record of that step (the native step store

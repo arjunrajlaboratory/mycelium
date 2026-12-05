@@ -1,0 +1,303 @@
+"""Active recall credit on Antigravity: verified native edit steps reach recall as changes.
+
+On the App and agy every tool step is a ``GENERIC`` transcript record (keys ``content,
+created_at, source, status, step_index, type``). A command's exit status is only the host's
+header line (``Command exited with code N.``); an edit's record carries only the host's own
+summary (``Made N replacement in <path> ...`` for edit_file, ``Created file.`` for a new
+write_file). Neither proves the edit: the adapter verifies it in the native step store (a
+typed FileEdit), and only such a verified edit is forwarded to recall, in step order with
+the failures and passes. Everything here is synthetic and only copies those shapes.
+"""
+import json
+from pathlib import Path
+
+import pytest
+
+import antigravity_app_store as store
+import recall_attribution as ra
+from test_antigravity_app import CID, home, native_payload, doubles, stop, post  # noqa: F401
+from test_antigravity_app_native import command_payload, edit_payload
+from test_antigravity_cli import CLI_ROOT, CliStore, cli_host, cmd
+from test_antigravity_pre_tool_use import append
+
+pytestmark = pytest.mark.platform
+
+CMD = "python3 check_weights.py"
+NAN = "ValueError: Input contains NaN weights"
+T0 = "Created At: 2026-01-01T00:00:00Z\nCompleted At: 2026-01-01T00:00:01Z\n"
+
+
+def generic(step, content, status="DONE"):
+    return {"step_index": step, "source": "MODEL", "type": "GENERIC", "status": status,
+            "created_at": "2026-01-01T00:00:00Z", "content": T0 + content}
+
+
+@pytest.fixture
+def agy(home, doubles, monkeypatch):  # noqa: F811
+    home, repo = home
+    (repo / "sub").mkdir()
+    (repo / "sub" / "weights.py").write_text("w = load()\n", encoding="utf-8")
+    (repo / ".living" / "learnings.md").write_text(
+        "# Learnings\n\n"
+        "### [2026-11-20] Filter NaN weights\n"
+        f"- **Rule:** Filter NaN weights first; otherwise `{NAN}`.\n"
+        "- **Tags:** scipy, crash\n",
+        encoding="utf-8",
+    )
+    for key, value in (("MYCELIUM_ACTIVE_RECALL", "1"), ("MYCELIUM_FEDERATED_RECALL", "0"),
+                       ("MYCELIUM_GLOBAL_RECALL", "0"), ("MYCELIUM_HARDENING_QUEUE", "0")):
+        monkeypatch.setenv(key, value)
+    payload = native_payload(home, repo, CLI_ROOT)
+    db = CliStore(home)
+    import active_recall
+    seen = []
+    real = active_recall.run_active_recall
+
+    def spy(p, *a, **kw):
+        if p.get("hook_event_name") in ("PostToolUse", "PostToolUseFailure"):
+            ti = p.get("tool_input") or {}
+            seen.append((p["hook_event_name"], p.get("tool_name"), ti.get("command") or ti.get("file_path")))
+        return real(p, *a, **kw)
+
+    monkeypatch.setattr(active_recall, "run_active_recall", spy)
+    yield repo, payload, db, seen
+    db.close()
+
+
+def run(repo, payload, db, step, code, output="", *, command=CMD):
+    db.put(step, command_payload(str(repo / "sub"), step=step, exit_code=code, call_id=f"call-{step}",
+                                 command=command))
+    append(Path(payload["transcriptPath"]),
+           **generic(step, f"Command exited with code {code}.\n\nCommand output:\n{output}"))
+    cli_host("PostToolUse", cmd(payload, step=step, command=command))
+
+
+def edit(repo, payload, db, step, rel="sub/weights.py", *, ok=True):
+    """An edit_file step: its native row (a typed FileEdit when it succeeded) and its record."""
+    target = repo / rel
+    args = {"Path": str(target), "Replacement": "w = load().dropna()", "Target": "w = load()"}
+    if ok:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("w = load().dropna()\n", encoding="utf-8")
+        db.put(step, edit_payload(str(target), step=step, name="edit_file", kind=store.EDIT_EDIT, args=args,
+                                  call_id=f"call-{step}"))
+        append(Path(payload["transcriptPath"]),
+               **generic(step, f"Made 1 replacement in {target} starting at line 1 (+1/-1 lines)."))
+        cli_host("PostToolUse", post(payload, step, "edit_file", args))
+    else:
+        db.put(step, edit_payload(str(target), step=step, name="edit_file", kind=store.EDIT_EDIT, args=args,
+                                  call_id=f"call-{step}", status=4, result=False))
+        append(Path(payload["transcriptPath"]),
+               **generic(step, "target content not found in file", status="ERROR"))
+        cli_host("PostToolUse", post(payload, step, "edit_file", args, error="target content not found"))
+
+
+def write(repo, payload, db, step, rel):
+    target = repo / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("synthetic,1\n", encoding="utf-8")
+    db.put(step, edit_payload(str(target), step=step, name="write_file", call_id=f"call-{step}"))
+    append(Path(payload["transcriptPath"]), **generic(step, "Created file."))
+    cli_host("PostToolUse", post(payload, step, "write_file",
+                                 {"Path": str(target), "Content": "synthetic content", "Overwrite": False}))
+
+
+def pre(payload, n):
+    cli_host("PreInvocation", dict(payload, initialNumSteps=n))
+
+
+def events(repo):
+    rows = []
+    for path in sorted((repo / ".mycelium" / "sessions").glob("*/active-recall-events.jsonl")):
+        rows += [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    return rows
+
+
+def outcomes(repo):
+    return [r["event"] for r in events(repo) if str(r.get("event", "")).startswith(("recovered_", "verified_"))]
+
+
+def lesson(repo):
+    return next(iter(ra.load_ledger(repo)["entries"].values()), {})
+
+
+def fail_edit_pass(agy, *, one_batch=False):
+    repo, payload, db, seen = agy
+    pre(payload, 1)
+    run(repo, payload, db, 1, 1, f"Traceback (most recent call last):\n{NAN}\n")
+    if not one_batch:
+        pre(payload, 2)
+    edit(repo, payload, db, 2)
+    if not one_batch:
+        pre(payload, 3)
+    run(repo, payload, db, 3, 0, "3 passed\n")
+    pre(payload, 4)
+    assert cli_host("Stop", stop(payload, initialNumSteps=4)) == {}
+    return repo, seen
+
+
+@pytest.mark.parametrize("one_batch", [False, True])
+def test_fail_edit_identical_pass_earns_credit(agy, one_batch):
+    repo, seen = fail_edit_pass(agy, one_batch=one_batch)
+    target = str(repo / "sub" / "weights.py")
+    assert [s for s in seen if s[0] != "Stop"] == [
+        ("PostToolUseFailure", "Bash", CMD), ("PostToolUse", "Edit", target), ("PostToolUse", "Bash", CMD)], seen
+    assert outcomes(repo) == ["verified_crash_resolved"], events(repo)
+    rec = lesson(repo)
+    assert rec.get("outcomes", {}).get("verified_crash_resolved") == 1, rec
+
+
+def test_no_step_is_forwarded_twice(agy):
+    repo, seen = fail_edit_pass(agy)
+    payload = agy[1]
+    pre(payload, 4)  # hook re-entry after the turn: nothing new
+    cli_host("Stop", stop(payload, initialNumSteps=4))
+    assert len([s for s in seen if s[1] == "Edit"]) == 1
+    assert len([s for s in seen if s[0] == "PostToolUse" and s[1] == "Bash"]) == 1
+
+
+def test_fail_then_pass_without_an_edit_earns_no_credit(agy):
+    repo, payload, db, seen = agy
+    pre(payload, 1)
+    run(repo, payload, db, 1, 1, f"{NAN}\n")
+    pre(payload, 2)
+    run(repo, payload, db, 2, 0, "3 passed\n")
+    cli_host("Stop", stop(payload, initialNumSteps=3))
+    assert outcomes(repo) == ["recovered_without_change"], events(repo)
+
+
+def test_edit_before_the_failure_earns_no_credit(agy):
+    repo, payload, db, seen = agy
+    pre(payload, 1)
+    edit(repo, payload, db, 1)
+    run(repo, payload, db, 2, 1, f"{NAN}\n")
+    pre(payload, 3)
+    run(repo, payload, db, 3, 0, "3 passed\n")
+    cli_host("Stop", stop(payload, initialNumSteps=4))
+    order = [s[1] for s in seen]
+    assert order.index("Edit") < order.index("Bash"), seen
+    assert outcomes(repo) == ["recovered_without_change"], events(repo)
+
+
+def test_failed_edit_earns_no_credit(agy):
+    repo, payload, db, seen = agy
+    pre(payload, 1)
+    run(repo, payload, db, 1, 1, f"{NAN}\n")
+    pre(payload, 2)
+    edit(repo, payload, db, 2, ok=False)
+    pre(payload, 3)
+    run(repo, payload, db, 3, 0, "3 passed\n")
+    cli_host("Stop", stop(payload, initialNumSteps=4))
+    assert not [s for s in seen if s[1] == "Edit"], seen
+    assert outcomes(repo) == ["recovered_without_change"], events(repo)
+
+
+def test_writing_an_output_file_earns_no_credit(agy):
+    repo, payload, db, seen = agy
+    pre(payload, 1)
+    run(repo, payload, db, 1, 1, f"{NAN}\n")
+    pre(payload, 2)
+    write(repo, payload, db, 2, "results/x.csv")
+    pre(payload, 3)
+    run(repo, payload, db, 3, 0, "3 passed\n")
+    cli_host("Stop", stop(payload, initialNumSteps=4))
+    assert outcomes(repo) == ["recovered_without_change"], events(repo)
+
+
+def test_writing_a_project_file_earns_credit(agy):
+    """Positive control for the output rule: a new source file is a change."""
+    repo, payload, db, seen = agy
+    pre(payload, 1)
+    run(repo, payload, db, 1, 1, f"{NAN}\n")
+    pre(payload, 2)
+    write(repo, payload, db, 2, "sub/clean_weights.py")
+    pre(payload, 3)
+    run(repo, payload, db, 3, 0, "3 passed\n")
+    cli_host("Stop", stop(payload, initialNumSteps=4))
+    assert outcomes(repo) == ["verified_crash_resolved"], events(repo)
+
+
+def test_nothing_is_forwarded_when_the_repository_opted_out(agy):
+    repo, payload, db, seen = agy
+    (repo / ".living" / "active-recall.json").write_text('{"active_recall": false}\n', encoding="utf-8")
+    fail_edit_pass(agy)
+    assert seen == [], seen
+    state = json.loads((repo / ".mycelium" / "antigravity-cli" / CID / "native-state.json").read_text())
+    assert not state.get("recall_edits"), state.get("recall_edits")
+
+
+def test_nothing_is_forwarded_when_recall_is_off(agy, monkeypatch):
+    repo, payload, db, seen = agy
+    monkeypatch.setenv("MYCELIUM_ACTIVE_RECALL", "0")
+    fail_edit_pass(agy)
+    assert seen == [], seen
+
+
+def test_edit_table_is_bounded(agy):
+    import antigravity_hooks as ag
+    state = {}
+    for step in range(ag.RECALL_COMMANDS_MAX + 20):
+        ag.note_recall_edit(state, step, f"/tmp/p{step}.py")
+    assert len(state["recall_edits"]) == ag.RECALL_COMMANDS_MAX
+    assert min(map(int, state["recall_edits"])) == 20
+    assert not ag.note_recall_edit(state, 999, "/" + "x" * ag.RECALL_COMMAND_MAX_CHARS)
+    assert not ag.note_recall_edit(state, 1000, "relative/path.py")
+    state["recall_edits"] = {"1": "not a dict"}
+    assert ag.recall_edits(state) == {}
+
+
+def test_recall_ignores_an_unverified_post_edit(tmp_path, monkeypatch):
+    """Recall's own rule: only an edit the adapter verified (and that succeeded) is a change."""
+    import active_recall as ar
+    from test_active_recall import _make_sample_repo
+
+    monkeypatch.setenv("HOME", str(tmp_path / "h"))
+    monkeypatch.setenv("MYCELIUM_ACTIVE_RECALL", "1")
+    monkeypatch.setenv("MYCELIUM_HARDENING_QUEUE", "0")
+    repo = _make_sample_repo(tmp_path)
+    (repo / "fix.py").write_text("x = 1\n", encoding="utf-8")
+    base = {"cwd": str(repo), "session_id": "s-post-edit"}
+    score = "python3 analysis/spatial/score_neighborhood.py"
+    for response, expect in (({"success": True}, "recovered_without_change"),
+                             ({"success": False, "mycelium_verified_edit": True}, "recovered_without_change"),
+                             ({"success": True, "mycelium_verified_edit": True}, "verified_crash_resolved")):
+        sid = f"s-{len(response)}-{response['success']}"
+        b = dict(base, session_id=sid)
+        ar.run_active_recall(dict(b, hook_event_name="PostToolUseFailure", tool_name="Bash",
+                                  tool_input={"command": score}, error=f"Exit code 1\n{NAN}"))
+        ar.run_active_recall(dict(b, hook_event_name="PostToolUse", tool_name="Edit",
+                                  tool_input={"file_path": str(repo / "fix.py")}, tool_response=response))
+        res = ar.run_active_recall(dict(b, hook_event_name="PostToolUse", tool_name="Bash",
+                                        tool_input={"command": score}, tool_response={"exit_code": 0}))
+        assert res["status"] == expect, (response, res)
+
+
+# ---- IDE: a finished edit call is the verified edit -------------------------------------------
+
+
+def test_ide_fail_edit_pass_earns_credit(tmp_path, monkeypatch):
+    from test_antigravity_hooks import ag as ide, append as ide_append, native as ide_native
+
+    repo, transcript, p, _calls = ide_native.__wrapped__(tmp_path, monkeypatch)
+    (repo / ".living" / "learnings.md").write_text(
+        "# Learnings\n\n### [2026-11-20] Filter NaN weights\n"
+        f"- **Rule:** Filter NaN weights first; otherwise `{NAN}`.\n- **Tags:** scipy\n", encoding="utf-8")
+    (repo / "weights.py").write_text("w = load()\n", encoding="utf-8")
+    for key, value in (("MYCELIUM_ACTIVE_RECALL", "1"), ("MYCELIUM_FEDERATED_RECALL", "0"),
+                       ("MYCELIUM_GLOBAL_RECALL", "0"), ("MYCELIUM_HARDENING_QUEUE", "0")):
+        monkeypatch.setenv(key, value)
+    run_cmd = {"name": "run_command", "args": {"CommandLine": CMD, "Cwd": str(repo)}}
+    ide.dispatch("PreInvocation", p)
+    ide_append(transcript, step_index=1, source="MODEL", type="RUN_COMMAND", status="DONE", exit_code=1,
+               output=NAN, command=CMD, cwd=str(repo))
+    ide.dispatch("PostToolUse", dict(p, stepIdx=1, error="", toolCall=run_cmd))
+    ide.dispatch("PreInvocation", dict(p, initialNumSteps=2))
+    (repo / "weights.py").write_text("w = load().dropna()\n", encoding="utf-8")
+    ide_append(transcript, step_index=2, source="MODEL", type="REPLACE_FILE_CONTENT", status="DONE")
+    ide.dispatch("PostToolUse", dict(p, stepIdx=2, error="", toolCall={
+        "name": "replace_file_content", "args": {"TargetFile": str(repo / "weights.py")}}))
+    ide_append(transcript, step_index=3, source="MODEL", type="RUN_COMMAND", status="DONE", exit_code=0,
+               command=CMD, cwd=str(repo))
+    ide.dispatch("PostToolUse", dict(p, stepIdx=3, error="", toolCall=run_cmd))
+    ide.dispatch("PreInvocation", dict(p, initialNumSteps=4))
+    assert outcomes(repo).count("verified_crash_resolved") == 1, events(repo)

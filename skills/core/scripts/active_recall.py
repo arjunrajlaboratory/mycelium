@@ -878,6 +878,29 @@ def _path_inside_repo(raw: str, repo_root: Path | None, cwd: str | Path | None) 
     return rel
 
 
+# Folders that hold a program's results. A verified after-the-fact edit there (an
+# Antigravity write_file of results/x.csv) is an output, not a fix: it never makes a later
+# pass of a failed command read as fixed. Claude and Codex edits are judged by their
+# before-snapshots, as before (a snapshotted file that changed counts wherever it is).
+_OUTPUT_DIR_NAMES = frozenset({"results", "outputs", "output", "figures", "figs", "plots"})
+
+
+def is_output_location(rel: str) -> bool:
+    """True for a repo-relative path inside a results folder (or `data/processed/`)."""
+    low = rel.replace("\\", "/").lower()
+    return any(part in _OUTPUT_DIR_NAMES for part in low.split("/")[:-1]) or low.startswith("data/processed/")
+
+
+def edit_change_paths(
+    tool_name: str,
+    tool_input: dict[str, Any],
+    repo_root: Path | None = None,
+    cwd: str | Path | None = None,
+) -> list[str]:
+    """The project files an edit tool changes that can count as a fix (no output files)."""
+    return [rel for rel in edit_target_paths(tool_name, tool_input, repo_root, cwd) if not is_output_location(rel)]
+
+
 def edit_target_paths(
     tool_name: str,
     tool_input: dict[str, Any],
@@ -2448,6 +2471,7 @@ def _note_pending_event(
     snapshot_exclude_identity: str = "",
     freeze_identity: str = "",
     bash_change_identity: str = "",
+    edit_change: bool = False,
     failed_identity: str = "",
     proposed_by: str = "",
     completed_identity: str = "",
@@ -2468,6 +2492,9 @@ def _note_pending_event(
     - ``freeze_identity``: that pending command is about to be re-run; record now
       whether a change was observed, so files the re-run writes itself never count.
     - ``failed_identity``: that pending command failed again; forget earlier changes.
+    - ``edit_change``: an edit the host's adapter verified after it succeeded (Antigravity
+      reports edits only once they are done, so no before-snapshot exists): a change for
+      every pending command.
     """
     state_dir, writable = _resolve_state_dir(repo_root, parsed["session_id"])
     if state_dir is None or not writable:
@@ -2514,6 +2541,9 @@ def _note_pending_event(
                     rec["proposed_snapshots"] = proposals
                 else:
                     rec.pop("proposed_snapshots", None)
+                if edit_change and not rec.get("change_seen"):
+                    rec["change_seen"] = True
+                    touched = True
                 if bash_change_identity and ident != bash_change_identity and not rec.get("change_seen"):
                     rec["change_seen"] = True
                     touched = True
@@ -2820,6 +2850,23 @@ def _run_stop_attribution(
     }
 
 
+def _verified_edit(payload: dict[str, Any], parsed: dict[str, Any], repo_root: Path) -> bool:
+    """A PostToolUse edit that a host adapter verified succeeded, on a file that can be a fix.
+
+    Only an adapter that learns of edits after the fact sets ``mycelium_verified_edit``
+    (it forwards only edits its native step store proves done); Claude and Codex edits
+    are judged by their before-snapshots instead. Internal and output files never count.
+    """
+    tool_name = parsed.get("tool_name") or str(payload.get("tool_name") or "")
+    resp = payload.get("tool_response")
+    tool_input = payload.get("tool_input")
+    if tool_name not in _EDIT_TOOL_NAMES or not isinstance(resp, dict) or not isinstance(tool_input, dict):
+        return False
+    if resp.get("mycelium_verified_edit") is not True or resp.get("success") is not True:
+        return False
+    return bool(edit_change_paths(tool_name, tool_input, repo_root, parsed.get("cwd") or None))
+
+
 def run_active_recall(
     payload: dict[str, Any],
     *,
@@ -2879,6 +2926,10 @@ def run_active_recall(
                     freeze_identity=own,
                     proposed_by=own,
                 )
+    elif parsed["event"] == "PostToolUse" and _verified_edit(payload, parsed, repo_root):
+        # A host adapter's verified, successful edit (Antigravity): a change, as a
+        # before-snapshot that now differs is for Claude and Codex.
+        _note_pending_event(repo_root, parsed, edit_change=True)
     elif (
         parsed["event"] in ("PostToolUse", "PostToolUseFailure")
         and parsed.get("confirmed_failure")
