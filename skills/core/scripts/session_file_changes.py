@@ -50,6 +50,17 @@ SNAPSHOT_CONTENT_BUDGET_BYTES = 256 * 1024 * 1024
 # fingerprinted set.
 COLLECT_CONTENT_BUDGET_FILES = 20_000
 COLLECT_CONTENT_BUDGET_BYTES = 256 * 1024 * 1024
+# Listing every untracked file (``--untracked-files=all``) made SessionStart
+# and Stop walk whole generated trees. Untracked directories are expanded only
+# while they hold at most UNTRACKED_DIR_FILE_CAP files and the expanded total
+# stays within UNTRACKED_TOTAL_FILE_CAP; loose untracked files in one tracked
+# directory obey the same caps. A capped directory is recorded once in the
+# snapshot's ``overflow_dirs`` and reported as that directory when it appears,
+# disappears or (for a per-directory cap) shrinks back under the cap. Changes
+# inside it are still seen through activity records, tracked paths and staging.
+# Both caps take a MYCELIUM_-prefixed environment override like the budgets.
+UNTRACKED_DIR_FILE_CAP = 500
+UNTRACKED_TOTAL_FILE_CAP = 2_000
 LIVING_FILES = ("learnings.md", "decisions.md", "conventions.md")
 
 
@@ -226,21 +237,10 @@ def _session_reflog_change_paths(
     return changed
 
 
-def read_worktree_state(repo_root: Path) -> dict[str, dict[str, Any]]:
-    """Return porcelain status plus file metadata, keyed by repository path.
-
-    No file content is read here; see ``_record_snapshot_content`` and
-    ``_ContentComparator`` for the bounded content checks.
-    """
-    payload = _run_git(
-        repo_root,
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--untracked-files=all",
-    )
+def _parse_porcelain_records(payload: bytes) -> list[tuple[str, str, str | None]]:
+    """Split ``git status --porcelain=v1 -z`` output into (status, path, previous)."""
     fields = payload.split(b"\0")
-    entries: dict[str, dict[str, Any]] = {}
+    records: list[tuple[str, str, str | None]] = []
     index = 0
     while index < len(fields):
         record = fields[index]
@@ -254,12 +254,262 @@ def read_worktree_state(repo_root: Path) -> dict[str, dict[str, Any]]:
             if index < len(fields) and fields[index]:
                 previous_path = _decode_path(fields[index])
                 index += 1
-        entries[path] = {
-            "status": status,
-            "previous_path": previous_path,
-            "stat": _metadata(repo_root, path),
+        records.append((status, path, previous_path))
+    return records
+
+
+def _count_untracked_dir(full_dir: Path, limit: int) -> int | None:
+    """Return the number of non-directory entries if it is at most ``limit``, else None."""
+    count = 0
+    stack = [str(full_dir)]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as listing:
+                for entry in listing:
+                    if entry.is_dir(follow_symlinks=False):
+                        if entry.name == ".git" or os.path.lexists(os.path.join(entry.path, ".git")):
+                            continue
+                        stack.append(entry.path)
+                    else:
+                        count += 1
+                        if count > limit:
+                            return None
+        except OSError:
+            return None
+    return count
+
+
+def _loose_parent(path: str) -> str:
+    slash = path.rfind("/")
+    return path[: slash + 1] if slash != -1 else "./"
+
+
+def _path_in_overflow(path: str, directory: str, meta: Any) -> bool:
+    if isinstance(meta, dict) and meta.get("kind") == "loose_dir":
+        return _loose_parent(path) == directory
+    return path != directory and path.startswith(directory)
+
+
+def read_worktree_state_bounded(
+    repo_root: Path,
+    *,
+    baseline_overflow: dict[str, Any] | None = None,
+    expanded_prefixes: set[str] | frozenset[str] = frozenset(),
+    expanded_loose_parents: set[str] | frozenset[str] = frozenset(),
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Return (files, overflow_dirs), expanding large untracked trees only within the caps.
+
+    No file content is read here; see ``_record_snapshot_content`` and
+    ``_ContentComparator`` for the bounded content checks. At Stop the
+    baseline's overflow directories and its expanded directories are passed
+    in, so a directory keeps the form it had at the snapshot unless it crossed
+    its own cap: growth elsewhere never pushes an untouched directory into
+    overflow, and a deletion never pulls a total-capped one out of it.
+    """
+    dir_cap = _env_int("MYCELIUM_UNTRACKED_DIR_FILE_CAP", UNTRACKED_DIR_FILE_CAP)
+    total_cap = _env_int("MYCELIUM_UNTRACKED_TOTAL_FILE_CAP", UNTRACKED_TOTAL_FILE_CAP)
+
+    baseline_overflow = baseline_overflow or {}
+    known_untracked_overflow = {
+        d: m for d, m in baseline_overflow.items()
+        if not (isinstance(m, dict) and m.get("kind") == "loose_dir")
+    }
+    known_loose_overflow = {
+        d: m for d, m in baseline_overflow.items()
+        if isinstance(m, dict) and m.get("kind") == "loose_dir"
+    }
+
+    payload = _run_git(
+        repo_root,
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=normal",
+    )
+    entries: dict[str, dict[str, Any]] = {}
+    overflow_dirs: dict[str, dict[str, Any]] = {}
+    prior_overflow_dirs: list[tuple[str, str]] = []
+    candidate_dirs: list[tuple[str, str]] = []
+    loose_by_parent: dict[str, list[str]] = {}
+    split_overflow_files: dict[str, list[str]] = {}
+    split_overflow_dirs: dict[str, list[str]] = {}
+
+    for status, path, previous_path in _parse_porcelain_records(payload):
+        if status != "??":
+            entries[path] = {
+                "status": status,
+                "previous_path": previous_path,
+                "stat": _metadata(repo_root, path.rstrip("/") if path.endswith("/") else path),
+            }
+            continue
+
+        matched_overflow = next(
+            (d for d in known_untracked_overflow if path != d and path.startswith(d)),
+            None,
+        )
+        if matched_overflow is not None:
+            if path.endswith("/"):
+                split_overflow_dirs.setdefault(matched_overflow, []).append(path.rstrip("/"))
+            else:
+                split_overflow_files.setdefault(matched_overflow, []).append(path)
+            continue
+
+        if not path.endswith("/"):
+            loose_by_parent.setdefault(_loose_parent(path), []).append(path)
+            continue
+
+        rel_dir = path.rstrip("/")
+        if rel_dir == ".mycelium" or rel_dir.startswith(".mycelium/"):
+            continue
+        full_dir = repo_root / rel_dir
+        if os.path.lexists(full_dir / ".git"):
+            entries[path] = {
+                "status": "??",
+                "previous_path": None,
+                "stat": _metadata(repo_root, rel_dir),
+            }
+        elif path in known_untracked_overflow:
+            prior_overflow_dirs.append((path, rel_dir))
+        else:
+            candidate_dirs.append((path, rel_dir))
+
+    small_dirs: list[str] = []
+    total_expanded = 0
+
+    def _overflow_entry(rel_dir: str, reason: str, kind: str) -> dict[str, Any]:
+        return {
+            "status": "??",
+            "capped": True,
+            "reason": reason,
+            "kind": kind,
+            "stat": _metadata(repo_root, rel_dir),
         }
-    return entries
+
+    # 1. Directories expanded at the snapshot stay expanded unless they exceed dir_cap.
+    prior_expanded = sorted((p, r) for p, r in candidate_dirs if p in expanded_prefixes)
+    new_candidates = sorted((p, r) for p, r in candidate_dirs if p not in expanded_prefixes)
+    for path, rel_dir in prior_expanded:
+        count = _count_untracked_dir(repo_root / rel_dir, dir_cap)
+        if count is None:
+            overflow_dirs[path] = _overflow_entry(rel_dir, "dir_cap", "untracked_dir")
+        else:
+            small_dirs.append(rel_dir)
+            total_expanded += count
+
+    # 2. Directories capped at the snapshot: total_cap ones stay capped while
+    #    present; dir_cap ones re-check dir_cap so shrinking below it is seen.
+    for path, rel_dir in sorted(prior_overflow_dirs):
+        prior_meta = known_untracked_overflow[path]
+        prior_reason = prior_meta.get("reason", "dir_cap") if isinstance(prior_meta, dict) else "dir_cap"
+        if prior_reason == "total_cap":
+            overflow_dirs[path] = _overflow_entry(rel_dir, "total_cap", "untracked_dir")
+        else:
+            count = _count_untracked_dir(repo_root / rel_dir, dir_cap)
+            if count is None:
+                overflow_dirs[path] = _overflow_entry(rel_dir, "dir_cap", "untracked_dir")
+            else:
+                small_dirs.append(rel_dir)
+                total_expanded += count
+
+    # 3. A capped directory that git now lists piecemeal (a file inside it was staged).
+    for d in sorted(set(split_overflow_files) | set(split_overflow_dirs)):
+        rel_dir = d.rstrip("/")
+        prior_meta = known_untracked_overflow[d]
+        prior_reason = prior_meta.get("reason", "dir_cap") if isinstance(prior_meta, dict) else "dir_cap"
+        if prior_reason == "total_cap" or _count_untracked_dir(repo_root / rel_dir, dir_cap) is None:
+            overflow_dirs[d] = _overflow_entry(
+                rel_dir, "total_cap" if prior_reason == "total_cap" else "dir_cap", "untracked_dir"
+            )
+        else:
+            for p in split_overflow_files.get(d, []):
+                entries[p] = {
+                    "status": "??",
+                    "previous_path": None,
+                    "stat": _metadata(repo_root, p),
+                }
+            small_dirs.extend(split_overflow_dirs.get(d, []))
+
+    # 4. New untracked directories are bounded by dir_cap and the remaining total_cap.
+    for path, rel_dir in new_candidates:
+        remaining = max(0, total_cap - total_expanded)
+        limit = min(dir_cap, remaining)
+        count = _count_untracked_dir(repo_root / rel_dir, limit)
+        if count is None:
+            reason = "dir_cap" if remaining >= dir_cap else "total_cap"
+            overflow_dirs[path] = _overflow_entry(rel_dir, reason, "untracked_dir")
+        else:
+            small_dirs.append(rel_dir)
+            total_expanded += count
+
+    # 5. Loose untracked files in tracked directories, grouped by parent directory.
+    ordered_loose = sorted(
+        loose_by_parent,
+        key=lambda p: (
+            0 if p in known_loose_overflow else (1 if p in expanded_loose_parents else 2),
+            p,
+        ),
+    )
+    for parent in ordered_loose:
+        paths = loose_by_parent[parent]
+        stat_rel = "." if parent == "./" else parent.rstrip("/")
+        if parent in known_loose_overflow:
+            prior_meta = known_loose_overflow[parent]
+            prior_reason = prior_meta.get("reason", "dir_cap") if isinstance(prior_meta, dict) else "dir_cap"
+            if prior_reason == "total_cap" or len(paths) > dir_cap:
+                overflow_dirs[parent] = _overflow_entry(
+                    stat_rel, "total_cap" if prior_reason == "total_cap" else "dir_cap", "loose_dir"
+                )
+                continue
+        elif parent in expanded_loose_parents:
+            if len(paths) > dir_cap:
+                overflow_dirs[parent] = _overflow_entry(stat_rel, "dir_cap", "loose_dir")
+                continue
+        else:
+            if len(paths) > dir_cap:
+                overflow_dirs[parent] = _overflow_entry(stat_rel, "dir_cap", "loose_dir")
+                continue
+            if total_expanded + len(paths) > total_cap:
+                overflow_dirs[parent] = _overflow_entry(stat_rel, "total_cap", "loose_dir")
+                continue
+
+        for p in paths:
+            entries[p] = {
+                "status": "??",
+                "previous_path": None,
+                "stat": _metadata(repo_root, p),
+            }
+        total_expanded += len(paths)
+
+    chunk_size = 200
+    for start in range(0, len(small_dirs), chunk_size):
+        chunk = small_dirs[start : start + chunk_size]
+        listed = _run_git(
+            repo_root,
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            *chunk,
+        )
+        for rel_path in _decode_paths(listed):
+            stat_path = rel_path.rstrip("/") if rel_path.endswith("/") else rel_path
+            entries[rel_path] = {
+                "status": "??",
+                "previous_path": None,
+                "stat": _metadata(repo_root, stat_path),
+            }
+    return entries, overflow_dirs
+
+
+def read_worktree_state(repo_root: Path) -> dict[str, dict[str, Any]]:
+    """Return porcelain status plus file metadata, keyed by repository path.
+
+    Untracked trees are expanded only within the caps; see
+    ``read_worktree_state_bounded``. No file content is read here.
+    """
+    return read_worktree_state_bounded(repo_root)[0]
 
 
 def _is_racy(stat: dict[str, Any], reference_ns: int, margin_ns: int) -> bool:
@@ -673,7 +923,7 @@ def build_snapshot(repo_root: Path, session_dirs: Iterable[str] = ()) -> dict[st
     # path's metadata was read has a ctime at or beyond this reference.
     started_ns = time.time_ns()
     reflog = _head_reflog(repo_root)
-    files = read_worktree_state(repo_root)
+    files, overflow_dirs = read_worktree_state_bounded(repo_root)
     _record_snapshot_content(repo_root, files, started_ns)
     return {
         "schema_version": SCHEMA_VERSION,
@@ -681,6 +931,7 @@ def build_snapshot(repo_root: Path, session_dirs: Iterable[str] = ()) -> dict[st
         "head": _head(repo_root),
         "head_reflog_entries": len(reflog) if reflog is not None else None,
         "files": files,
+        "overflow_dirs": overflow_dirs,
         "living_files": read_living_state(repo_root),
         **_nested_living_baseline(repo_root, session_dirs),
     }
@@ -693,7 +944,7 @@ def _write_payload(output: Path, payload: dict[str, Any]) -> None:
     )
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=2, sort_keys=True)
+            json.dump(payload, handle, separators=(",", ":"), sort_keys=True)
             handle.write("\n")
         os.replace(temporary_name, output)
     finally:
@@ -719,6 +970,7 @@ def write_living_snapshot(
             "schema_version": SCHEMA_VERSION,
             "snapshot_started_ns": time.time_ns(),
             "files": {},
+            "overflow_dirs": {},
             "living_files": read_living_state(repo_root),
             **_nested_living_baseline(repo_root, session_dirs),
         },
@@ -742,6 +994,8 @@ def load_snapshot(path: Path | None) -> dict[str, Any] | None:
         if not _is_int(started) or started < 0:
             return None
     if not isinstance(value.get("files"), dict):
+        return None
+    if "overflow_dirs" in value and not isinstance(value["overflow_dirs"], dict):
         return None
     return value
 
@@ -860,6 +1114,25 @@ def _committed_paths(
     return _decode_paths(payload)
 
 
+def _expanded_dir_prefixes(baseline_files: dict[str, Any]) -> set[str]:
+    prefixes: set[str] = set()
+    for path, entry in baseline_files.items():
+        if not isinstance(entry, dict) or entry.get("status") != "??":
+            continue
+        parts = path.split("/")
+        for i in range(1, len(parts)):
+            prefixes.add("/".join(parts[:i]) + "/")
+    return prefixes
+
+
+def _expanded_loose_parents(baseline_files: dict[str, Any]) -> set[str]:
+    return {
+        _loose_parent(path)
+        for path, entry in baseline_files.items()
+        if isinstance(entry, dict) and entry.get("status") == "??" and not path.endswith("/")
+    }
+
+
 def collect_changes(
     repo_root: Path,
     baseline: dict[str, Any] | None,
@@ -871,11 +1144,24 @@ def collect_changes(
 ) -> list[str]:
     """Return a sorted, de-duplicated list of session-local paths."""
     excludes = excludes or set()
-    current = read_worktree_state(repo_root)
-    baseline_files = baseline.get("files", {}) if baseline else {}
     changed: set[str] = _activity_paths(repo_root, activity_file)
 
     if baseline is not None:
+        baseline_files = baseline.get("files", {})
+        raw_overflow = baseline.get("overflow_dirs")
+        baseline_overflow = raw_overflow if isinstance(raw_overflow, dict) else {}
+        current, current_overflow = read_worktree_state_bounded(
+            repo_root,
+            baseline_overflow=baseline_overflow,
+            expanded_prefixes=_expanded_dir_prefixes(baseline_files),
+            expanded_loose_parents=_expanded_loose_parents(baseline_files),
+        )
+        # A capped directory that appeared or disappeared is reported once, as
+        # the directory; its files are not also reported one by one.
+        disappeared_overflow = set(baseline_overflow) - set(current_overflow)
+        new_overflow = set(current_overflow) - set(baseline_overflow)
+        changed.update(disappeared_overflow)
+        changed.update(new_overflow)
         comparator = _ContentComparator(
             repo_root, baseline, start_ts, legacy_reference_ns
         )
@@ -883,7 +1169,22 @@ def collect_changes(
         may_verify: list[tuple[tuple[int, int], str]] = []
         for path in sorted(set(current) | set(baseline_files)):
             before = baseline_files.get(path)
-            decision = comparator.classify(before, current.get(path))
+            after = current.get(path)
+            if (
+                before is None
+                and isinstance(after, dict)
+                and after.get("status") == "??"
+                and any(_path_in_overflow(path, d, baseline_overflow[d]) for d in disappeared_overflow)
+            ):
+                continue
+            if (
+                after is None
+                and isinstance(before, dict)
+                and before.get("status") == "??"
+                and any(_path_in_overflow(path, d, current_overflow[d]) for d in new_overflow)
+            ):
+                continue
+            decision = comparator.classify(before, after)
             if decision == _CHANGED:
                 changed.add(path)
             elif decision == _MUST_VERIFY:
@@ -901,8 +1202,9 @@ def collect_changes(
             ):
                 changed.add(path)
     elif start_ts is not None:
+        current, current_overflow = read_worktree_state_bounded(repo_root)
         threshold_ns = start_ts * 1_000_000_000
-        for path, entry in current.items():
+        for path, entry in (*current.items(), *current_overflow.items()):
             stat = entry.get("stat")
             if isinstance(stat, dict) and int(stat.get("mtime_ns", 0)) > threshold_ns:
                 changed.add(path)

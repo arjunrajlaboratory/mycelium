@@ -11,6 +11,17 @@
         ]
       }
     ],
+    "UserPromptSubmit": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ -n \"${PLUGIN_ROOT:-}\" ]; then \"${PLUGIN_ROOT}/hooks/mycelium-codex-dispatch.sh\" mycelium-active-recall.sh; fi"
+          }
+        ]
+      }
+    ],
     "PreToolUse": [
       {
         "matcher": "Bash",
@@ -18,6 +29,10 @@
           {
             "type": "command",
             "command": "if [ -n \"${PLUGIN_ROOT:-}\" ]; then \"${PLUGIN_ROOT}/hooks/mycelium-codex-dispatch.sh\" mycelium-io-observer.sh; fi"
+          },
+          {
+            "type": "command",
+            "command": "if [ -n \"${PLUGIN_ROOT:-}\" ]; then \"${PLUGIN_ROOT}/hooks/mycelium-codex-dispatch.sh\" mycelium-active-recall.sh; fi"
           }
         ]
       },
@@ -27,6 +42,10 @@
           {
             "type": "command",
             "command": "if [ -n \"${PLUGIN_ROOT:-}\" ]; then \"${PLUGIN_ROOT}/hooks/mycelium-codex-dispatch.sh\" mycelium-io-observer.sh; fi"
+          },
+          {
+            "type": "command",
+            "command": "if [ -n \"${PLUGIN_ROOT:-}\" ]; then \"${PLUGIN_ROOT}/hooks/mycelium-codex-dispatch.sh\" mycelium-active-recall.sh; fi"
           }
         ]
       }
@@ -42,6 +61,10 @@
           {
             "type": "command",
             "command": "if [ -n \"${PLUGIN_ROOT:-}\" ]; then \"${PLUGIN_ROOT}/hooks/mycelium-codex-dispatch.sh\" mycelium-data-tracker.sh; fi"
+          },
+          {
+            "type": "command",
+            "command": "if [ -n \"${PLUGIN_ROOT:-}\" ]; then \"${PLUGIN_ROOT}/hooks/mycelium-codex-dispatch.sh\" mycelium-active-recall.sh; fi"
           }
         ]
       },
