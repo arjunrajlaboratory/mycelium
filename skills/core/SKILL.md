@@ -70,11 +70,11 @@ knowledge and optional domain steps below after the base scaffold succeeds.
 11. **Bootstrap knowledge system**: If `~/.mycelium/knowledge/` does not exist, run `skills/core/scripts/init_knowledge.py` to set up the global progressive disclosure knowledge system. The script also appends the Global Knowledge Domains routing table to every `~/.claude/projects/*/memory/MEMORY.md` (idempotent — skips files where the header is already present). Generate `.living/INDEX.md` for the newly scaffolded project using `skills/core/scripts/generate_index.py --summary-heuristic`.
 12. Create `todo/` directory with `TODO_REGISTRY.md` (registry table) and `TODO_ITEM_TEMPLATE.md` (template for individual items). Copy these from the mycelium `todo/` directory.
 13. After completion: run `skills/core/scripts/validate_structure.py` to confirm everything is correct.
-14. **Codex only**: Mycelium's eight command hooks are bundled with the plugin and use
+14. **Codex only**: Mycelium's twelve command hooks are bundled with the plugin and use
     Codex's dynamic `PLUGIN_ROOT`; initialization must not write versioned
     plugin-cache paths into `.codex/hooks.json`. Codex binds hook approval to
     the installed plugin's contents, so after every plugin install, upgrade, or
-    reinstall tell the user to review and trust the eight plugin hooks, fully
+    reinstall tell the user to review and trust the twelve plugin hooks, fully
     exit Codex, and restart it so the approved hook set is loaded at
     SessionStart. On Codex 0.169.0, terminal `/hooks` was observed to save an
     incomplete approval (the hooks show as trusted but are still skipped);
@@ -297,7 +297,7 @@ knowledge and optional domain steps below after the base scaffold succeeds.
 2. Each action is idempotent — re-running on an already-migrated repo is a no-op.
 3. Use `--dry-run` first to preview changes.
 4. **Codex only**: after a real migration following plugin install or upgrade,
-   tell the user to review and trust all eight Mycelium plugin hooks (from the
+   tell the user to review and trust all twelve Mycelium plugin hooks (from the
    Codex desktop app, after its first start following the install; see step
    14 of init), fully exit Codex, and restart it.
 
@@ -402,7 +402,7 @@ The session log the post-action hook names (`.living/log/<date>-<nnn>-<project>.
 ### Automated Enforcement (Claude Code and Codex Hooks)
 
 Mycelium ships shared hook scripts in `skills/core/hooks/`. `init_repo.py`
-registers Claude hooks in `.claude/settings.local.json`. Codex discovers eight
+registers Claude hooks in `.claude/settings.local.json`. Codex discovers twelve
 plugin-bundled command hooks from `hooks/hooks.json`; their dispatcher uses
 Codex's dynamic `PLUGIN_ROOT` and no-ops outside repositories with `.living/`.
 
@@ -418,7 +418,7 @@ Codex's dynamic `PLUGIN_ROOT` and no-ops outside repositories with `.living/`.
 
 Codex requires each exact plugin command hook to be reviewed and trusted, and
 it binds each approval to the installed plugin's contents, so after first
-install and after every plugin upgrade or reinstall, approve all eight Mycelium
+install and after every plugin upgrade or reinstall, approve all twelve Mycelium
 hooks in order: fully quit the desktop app if it is running and start it again,
 trust only the `mycelium@mycelium`
 hooks, then fully exit and restart it (on 0.169.0 the first start after a
@@ -460,7 +460,7 @@ Quick checks an agent or human can run to confirm mycelium is wired correctly:
 | Check | Command / location | Expected |
 |-------|--------------------|----------|
 | Claude hooks installed | `cat .claude/settings.local.json` | SessionStart, PreToolUse, PostToolUse, PostToolUseFailure, and Stop registrations present |
-| Codex hooks bundled | Inspect the installed plugin's `hooks/hooks.json` | Eight `PLUGIN_ROOT`-based SessionStart, PreToolUse, PostToolUse, and Stop command hooks present |
+| Codex hooks bundled | Inspect the installed plugin's `hooks/hooks.json` | Twelve `PLUGIN_ROOT`-based SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, and Stop command hooks present (active recall runs on UserPromptSubmit, PreToolUse Bash/apply_patch, and PostToolUse Bash) |
 | Codex hooks trusted | Send `hooks/list` to `codex app-server` (terminal `/hooks` can show hooks as active while they are skipped) | Every `mycelium@mycelium` hook reports `trustStatus` `trusted`; recheck after every plugin upgrade or reinstall |
 | Hooks dispatching | Start a fresh root task in the project | Its context contains a `SESSION HANDOFF PATH:` line from SessionStart |
 | INDEX.md has knowledge summary | `grep "BEGIN KNOWLEDGE SUMMARY" .living/INDEX.md` | Match present |

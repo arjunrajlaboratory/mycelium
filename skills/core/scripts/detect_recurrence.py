@@ -44,9 +44,14 @@ import markdown_fences as fences  # noqa: E402
 # Constants
 # ---------------------------------------------------------------------------
 _MITIGATION_LINE_RE = re.compile(
-    r"^[\s>]*\*?\*?mitigation_type\*?\*?\s*:\s*(.+?)\s*$", re.IGNORECASE
+    r"^[\s>]*(?:[-*]\s+)?\*?\*?mitigation_type\*?\*?\s*:\s*(.+?)\s*$", re.IGNORECASE
+)
+_TAGS_BULLET_LINE_RE = re.compile(
+    r"^\s*[-*]\s+\*?\*?Tags\*?\*?\s*:\s*(.+?)\s*$", re.IGNORECASE
 )
 _COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_MD_STRIP_RE = re.compile(r"\*+|`+|_{1,2}|#+")
+_TOKEN_RE = re.compile(r"[a-z][a-z0-9\-]{2,}")
 _STOPWORDS = frozenset(
     [
         "a",
@@ -131,12 +136,31 @@ def _slice_entry_text(path: Path, header_prefix: str, header_line_no: int) -> st
         for n, (raw, fenced) in enumerate(fences.mark_fenced(fh), start=1):
             if n < header_line_no:
                 continue
-            if n > header_line_no and not fenced and raw.startswith(header_prefix):
-                break
+            if n > header_line_no and not fenced:
+                if raw.startswith(header_prefix) or (
+                    header_prefix == "## " and raw.startswith("### ")
+                ):
+                    break
             lines.append(raw.rstrip("\n"))
     while lines and lines[-1].strip() == "":
         lines.pop()
     return "\n".join(lines)
+
+
+def normalize_mitigation_type(raw: str) -> str:
+    """Normalize a mitigation_type string including common typo variants."""
+    val = (raw or "").strip().strip("*`\"'").lower()
+    if not val:
+        return "unknown"
+    if val in {"structural", "convention", "ambient-awareness"}:
+        return val
+    if val.startswith("ambient"):
+        return "ambient-awareness"
+    if val in {"struct", "structual"}:
+        return "structural"
+    if val in {"conv", "checklist"}:
+        return "convention"
+    return val
 
 
 def _extract_mitigation_type(text: str) -> str:
@@ -147,22 +171,14 @@ def _extract_mitigation_type(text: str) -> str:
     indented code example. Only the value handling differs: this reader maps
     common typos to a type, the validator does not.
     """
+    if "mitigation_type" not in text.lower():
+        return "unknown"
     for _, line, indent in fences.visible_lines(text.splitlines()):
         if indent >= 4:
             continue
         m = _MITIGATION_LINE_RE.match(line)
         if m:
-            val = m.group(1).strip().strip("*`\"'").lower()
-            if val in {"structural", "convention", "ambient-awareness"}:
-                return val
-            # Accept common typo variants
-            if val.startswith("ambient"):
-                return "ambient-awareness"
-            if val in {"struct", "structual"}:
-                return "structural"
-            if val in {"conv", "checklist"}:
-                return "convention"
-            return val  # preserve unknown values verbatim
+            return normalize_mitigation_type(m.group(1))
     return "unknown"
 
 
@@ -215,6 +231,32 @@ def _collect_with_fallback(path: Path) -> list[dict]:
     return merged
 
 
+def _slice_from_lines(
+    fenced_lines: list[tuple[str, bool]],
+    header_prefix: str,
+    header_line_no: int,
+    next_line_no: int | None = None,
+) -> str:
+    """Slice an entry block from pre-read ``(line_text, fenced)`` tuples."""
+    lines: list[str] = []
+    n_total = len(fenced_lines)
+    start_idx = max(0, header_line_no - 1)
+    for idx in range(start_idx, n_total):
+        line_text, fenced = fenced_lines[idx]
+        line_no = idx + 1
+        if next_line_no is not None and line_no >= next_line_no:
+            break
+        if line_no > header_line_no and not fenced:
+            if line_text.startswith(header_prefix) or (
+                header_prefix == "## " and line_text.startswith("### ")
+            ):
+                break
+        lines.append(line_text)
+    while lines and lines[-1].strip() == "":
+        lines.pop()
+    return "\n".join(lines)
+
+
 def collect_learning_records(path: Path) -> list[dict]:
     """Parse learnings.md into enriched records including mitigation_type and body text.
 
@@ -226,16 +268,35 @@ def collect_learning_records(path: Path) -> list[dict]:
     (legacy pre-feature format) via ``_collect_with_fallback``.
     """
     base = _collect_with_fallback(path)
-    # Now fetch body text + mitigation_type for each entry
+    if not base:
+        return []
+    with path.open(encoding="utf-8", errors="replace") as fh:
+        fenced_lines = [
+            (raw.rstrip("\n"), fenced) for raw, fenced in fences.mark_fenced(fh)
+        ]
     records = []
-    for e in base:
+    for idx, e in enumerate(base):
         # Determine header prefix based on which scan found this entry
         header_prefix = "## " if str(e["id"]).startswith("L-legacy-") else "### "
-        body = _slice_entry_text(path, header_prefix, e["line_no"])
+        next_line_no = base[idx + 1]["line_no"] if idx + 1 < len(base) else None
+        body = _slice_from_lines(fenced_lines, header_prefix, e["line_no"], next_line_no)
+        tags = list(e.get("tags") or [])
+        if not tags:
+            for _, ln, indent in fences.visible_lines(body.splitlines()):
+                if indent >= 4:
+                    continue
+                tm = _TAGS_BULLET_LINE_RE.match(ln)
+                if tm:
+                    raw_t = tm.group(1).strip()
+                    if raw_t.startswith("[") and raw_t.endswith("]"):
+                        raw_t = raw_t[1:-1].strip()
+                    tags = [t.strip() for t in raw_t.split(",") if t.strip()]
+                    break
         mitigation_type = _extract_mitigation_type(body)
         records.append(
             {
                 **e,
+                "tags": tags,
                 "mitigation_type": mitigation_type,
                 "body": body,
             }
@@ -252,10 +313,9 @@ def _tokenize(text: str) -> list[str]:
     """Lowercase, strip markdown formatting, split into word tokens."""
     # Strip HTML comments and markdown bold/italic markers
     text = _COMMENT_RE.sub(" ", text)
-    text = re.sub(r"\*+|`+|_{1,2}|#+", " ", text)
-    # Keep only word characters
-    tokens = re.findall(r"[a-z][a-z0-9\-]{1,}", text.lower())
-    return [t for t in tokens if t not in _STOPWORDS and len(t) > 2]
+    text = _MD_STRIP_RE.sub(" ", text)
+    # Keep only word characters of length >= 3
+    return [t for t in _TOKEN_RE.findall(text.lower()) if t not in _STOPWORDS]
 
 
 def _build_tfidf(records: list[dict]) -> list[dict]:
@@ -281,25 +341,35 @@ def _build_tfidf(records: list[dict]) -> list[dict]:
     for term, freq in df.items():
         idf[term] = math.log((1 + n_docs) / (1 + freq)) + 1.0
 
-    # TF-IDF vectors (raw counts × idf; not L2-normalised yet — normalise at similarity time)
+    # TF-IDF vectors (raw counts × idf; cache L2 norm for fast exact cosine)
     for i, r in enumerate(records):
         tf = tf_per_doc[i]
         vec: dict[str, float] = {term: count * idf[term] for term, count in tf.items()}
         r["tfidf"] = vec
+        r["_tfidf_norm"] = math.sqrt(sum(v * v for v in vec.values()))
 
     return records
 
 
-def _cosine(vec_a: dict[str, float], vec_b: dict[str, float]) -> float:
+def _cosine(
+    vec_a: dict[str, float],
+    vec_b: dict[str, float],
+    norm_a: float | None = None,
+    norm_b: float | None = None,
+) -> float:
     """Cosine similarity between two sparse TF-IDF vectors."""
     if not vec_a or not vec_b:
         return 0.0
-    common = set(vec_a) & set(vec_b)
-    if not common:
+    if len(vec_a) > len(vec_b):
+        vec_a, vec_b = vec_b, vec_a
+        norm_a, norm_b = norm_b, norm_a
+    dot = sum(w_a * vec_b[term] for term, w_a in vec_a.items() if term in vec_b)
+    if dot == 0.0:
         return 0.0
-    dot = sum(vec_a[t] * vec_b[t] for t in common)
-    norm_a = math.sqrt(sum(v * v for v in vec_a.values()))
-    norm_b = math.sqrt(sum(v * v for v in vec_b.values()))
+    if norm_a is None:
+        norm_a = math.sqrt(sum(v * v for v in vec_a.values()))
+    if norm_b is None:
+        norm_b = math.sqrt(sum(v * v for v in vec_b.values()))
     if norm_a == 0 or norm_b == 0:
         return 0.0
     return dot / (norm_a * norm_b)
@@ -310,15 +380,22 @@ def _cosine(vec_a: dict[str, float], vec_b: dict[str, float]) -> float:
 # ---------------------------------------------------------------------------
 
 
+def _jaccard_sets(set_a: frozenset[str] | set[str], set_b: frozenset[str] | set[str]) -> float:
+    """Jaccard similarity between two pre-lowercased tag sets."""
+    if not set_a and not set_b:
+        return 0.0
+    intersection = len(set_a & set_b)
+    if intersection == 0:
+        return 0.0
+    union = len(set_a) + len(set_b) - intersection
+    return intersection / union if union else 0.0
+
+
 def _jaccard(tags_a: list[str], tags_b: list[str]) -> float:
     """Jaccard similarity between two tag sets. Returns 0.0 if both empty."""
     set_a = {t.lower() for t in tags_a}
     set_b = {t.lower() for t in tags_b}
-    if not set_a and not set_b:
-        return 0.0
-    intersection = len(set_a & set_b)
-    union = len(set_a | set_b)
-    return intersection / union if union else 0.0
+    return _jaccard_sets(set_a, set_b)
 
 
 # ---------------------------------------------------------------------------
@@ -331,7 +408,12 @@ def _combined_sim(
 ) -> tuple[float, float, float]:
     """Return (combined, tag_sim, term_sim)."""
     tag_sim = _jaccard(a["tags"], b["tags"])
-    term_sim = _cosine(a.get("tfidf", {}), b.get("tfidf", {}))
+    term_sim = _cosine(
+        a.get("tfidf", {}),
+        b.get("tfidf", {}),
+        norm_a=a.get("_tfidf_norm"),
+        norm_b=b.get("_tfidf_norm"),
+    )
     combined = tag_weight * tag_sim + term_weight * term_sim
     return combined, tag_sim, term_sim
 
@@ -339,6 +421,148 @@ def _combined_sim(
 # ---------------------------------------------------------------------------
 # Cluster construction (union-find over threshold pairs)
 # ---------------------------------------------------------------------------
+
+
+def _unified_allpairs_candidates(
+    records: list[dict],
+    tag_sets: list[frozenset[str]],
+    norms: list[float],
+    threshold: float,
+) -> set[tuple[int, int]]:
+    """Exact unified tag+term AllPairs candidate filter when tag postings are dense."""
+    sqrt_half = math.sqrt(0.5)
+    vecs: list[dict[tuple[int, str], float]] = []
+    df: dict[tuple[int, str], int] = defaultdict(int)
+    for i, r in enumerate(records):
+        v: dict[tuple[int, str], float] = {}
+        ts = tag_sets[i]
+        if ts:
+            tw = math.sqrt(0.5 / len(ts))
+            for t in ts:
+                k = (0, t)
+                v[k] = tw
+                df[k] += 1
+        ni = norms[i]
+        if ni > 0.0:
+            scale = sqrt_half / ni
+            for term, w in r.get("tfidf", {}).items():
+                k = (1, term)
+                v[k] = w * scale
+                df[k] += 1
+        vecs.append(v)
+
+    tau_sq = max(0.0, threshold - 1e-9) ** 2
+    rare_postings: dict[tuple[int, str], list[int]] = defaultdict(list)
+    for j, v in enumerate(vecs):
+        if not v:
+            continue
+        ordered = sorted(v.keys(), key=lambda k: -df[k])
+        s_sq = 0.0
+        in_prefix = True
+        for k in ordered:
+            if in_prefix:
+                w = v[k]
+                if s_sq + w * w < tau_sq:
+                    s_sq += w * w
+                    continue
+                in_prefix = False
+            rare_postings[k].append(j)
+
+    candidates: set[tuple[int, int]] = set()
+    for i, v in enumerate(vecs):
+        if not v:
+            continue
+        seen_j: set[int] = set()
+        for k in v:
+            for j in rare_postings.get(k, ()):
+                if i != j and j not in seen_j:
+                    seen_j.add(j)
+                    candidates.add((i, j) if i < j else (j, i))
+    return candidates
+
+
+def _candidate_pairs(
+    records: list[dict],
+    tag_sets: list[frozenset[str]],
+    norms: list[float],
+    threshold: float,
+) -> set[tuple[int, int]]:
+    """Return exact candidate index pairs ``(i, j)`` with ``i < j`` that can reach ``threshold``.
+
+    Uses an inverted index over lowercase tags plus an exact Cauchy-Schwarz
+    prefix filter (AllPairs) over TF-IDF terms when ``threshold > 0.0``:
+      - Any pair sharing >= 1 tag is included via ``tag_postings`` (unless tag
+        postings are very dense, in which case ``_unified_allpairs_candidates``
+        also prefix-filters frequent tags cleanly).
+      - Any pair sharing 0 tags has ``combined = 0.5 * term_sim``, so it can only
+        reach ``threshold`` if ``term_sim >= 2 * threshold``. When ``2 * threshold <= 1``,
+        omitting each document's most-frequent terms whose squared unit norm sums to
+        ``< (2 * threshold - 1e-9)^2`` cannot miss any pair with ``term_sim >= 2 * threshold``.
+      - When ``2 * threshold > 1.0`` (``threshold > 0.5``), no tag-disjoint pair can
+        reach ``threshold`` because ``0.5 * 1.0 = 0.5 < threshold``.
+    """
+    candidates: set[tuple[int, int]] = set()
+    tag_postings: dict[str, list[int]] = defaultdict(list)
+    for i, ts in enumerate(tag_sets):
+        for t in ts:
+            tag_postings[t].append(i)
+
+    total_tag_pairs = sum(len(p) * (len(p) - 1) // 2 for p in tag_postings.values())
+    if total_tag_pairs > 50000:
+        return _unified_allpairs_candidates(records, tag_sets, norms, threshold)
+
+    for plist in tag_postings.values():
+        m = len(plist)
+        for a in range(m):
+            ia = plist[a]
+            for b in range(a + 1, m):
+                candidates.add((ia, plist[b]))
+
+    tau = 2.0 * threshold
+    if tau <= 1.0 + 1e-9:
+        df: dict[str, int] = defaultdict(int)
+        for r in records:
+            for term in r.get("tfidf", {}):
+                df[term] += 1
+
+        effective_tau = min(1.0, tau)
+        tau_sq = max(0.0, effective_tau - 1e-9) ** 2
+        rare_postings: dict[str, list[int]] = defaultdict(list)
+        for j, r in enumerate(records):
+            nj = norms[j]
+            if nj == 0.0:
+                continue
+            vec = r.get("tfidf", {})
+            if not vec:
+                continue
+            ordered = sorted(vec.keys(), key=lambda t: -df[t])
+            s_sq = 0.0
+            inv_norm_sq = 1.0 / (nj * nj)
+            in_prefix = True
+            for term in ordered:
+                if in_prefix:
+                    w = vec[term]
+                    add_sq = (w * w) * inv_norm_sq
+                    if s_sq + add_sq < tau_sq:
+                        s_sq += add_sq
+                        continue
+                    in_prefix = False
+                rare_postings[term].append(j)
+
+        for i, r in enumerate(records):
+            if norms[i] == 0.0:
+                continue
+            vec = r.get("tfidf", {})
+            if not vec:
+                continue
+            seen_j: set[int] = set()
+            for term in vec:
+                for j in rare_postings.get(term, ()):
+                    if i != j and j not in seen_j:
+                        seen_j.add(j)
+                        candidates.add((i, j) if i < j else (j, i))
+
+    return candidates
 
 
 def _union_find_cluster(
@@ -368,11 +592,32 @@ def _union_find_cluster(
     def union(x: int, y: int) -> None:
         parent[find(x)] = find(y)
 
+    tag_sets = [frozenset(t.lower() for t in r["tags"]) for r in records]
+    norms = [
+        r["_tfidf_norm"]
+        if "_tfidf_norm" in r
+        else math.sqrt(sum(v * v for v in r.get("tfidf", {}).values()))
+        for r in records
+    ]
+    tfidfs = [r.get("tfidf", {}) for r in records]
+
+    def _pair_sim(i: int, j: int) -> tuple[float, float, float]:
+        tag_sim = _jaccard_sets(tag_sets[i], tag_sets[j])
+        term_sim = _cosine(tfidfs[i], tfidfs[j], norms[i], norms[j])
+        return 0.5 * tag_sim + 0.5 * term_sim, tag_sim, term_sim
+
     # Similarity matrix (sparse — only pairs exceeding threshold)
     sim_store: dict[tuple[int, int], tuple[float, float, float]] = {}
-    for i in range(n):
-        for j in range(i + 1, n):
-            combined, tag_sim, term_sim = _combined_sim(records[i], records[j])
+    if threshold <= 0.0:
+        for i in range(n):
+            for j in range(i + 1, n):
+                combined, tag_sim, term_sim = _pair_sim(i, j)
+                if combined >= threshold:
+                    union(i, j)
+                    sim_store[(i, j)] = (combined, tag_sim, term_sim)
+    else:
+        for i, j in _candidate_pairs(records, tag_sets, norms, threshold):
+            combined, tag_sim, term_sim = _pair_sim(i, j)
             if combined >= threshold:
                 union(i, j)
                 sim_store[(i, j)] = (combined, tag_sim, term_sim)
@@ -397,14 +642,24 @@ def _union_find_cluster(
                 sims = sim_store.get(key)
                 if sims is None:
                     # Compute on-demand if union merged via intermediary
-                    sims = _combined_sim(records[rep], records[idx])
+                    sims = _pair_sim(rep, idx)
                 cluster.append((records[idx], sims[0], sims[1], sims[2]))
         # Cohesion check: discard chain-linked clusters
-        validated, avg_cohesion = _validate_cohesion(
-            cluster, records, cohesion_threshold
-        )
-        if validated:
-            clusters.append((validated, avg_cohesion))
+        total = 0.0
+        count = 0
+        for a_i in range(len(members)):
+            ia = members[a_i]
+            for b_i in range(a_i + 1, len(members)):
+                ib = members[b_i]
+                key = (ia, ib) if ia < ib else (ib, ia)
+                sims = sim_store.get(key)
+                if sims is None:
+                    sims = _pair_sim(ia, ib)
+                total += sims[0]
+                count += 1
+        avg_cohesion = total / count if count else 1.0
+        if avg_cohesion >= cohesion_threshold:
+            clusters.append((cluster, avg_cohesion))
 
     return clusters
 
@@ -412,6 +667,19 @@ def _union_find_cluster(
 # ---------------------------------------------------------------------------
 # Cluster cohesion validation
 # ---------------------------------------------------------------------------
+
+
+def cluster_max_pairwise_sim(members: list[dict]) -> float:
+    """Compute maximum combined similarity across all unordered pairs in ``members``."""
+    if len(members) < 2:
+        return 0.0
+    best = 0.0
+    for i in range(len(members)):
+        for j in range(i + 1, len(members)):
+            combined, _, _ = _combined_sim(members[i], members[j])
+            if combined > best:
+                best = combined
+    return best
 
 
 def _avg_pairwise_sim(members: list[int], records: list[dict]) -> float:

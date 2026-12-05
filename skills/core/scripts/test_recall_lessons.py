@@ -387,3 +387,87 @@ class TestFollow:
         assert result.returncode == 0
         assert "Revert to edgeR" in result.stdout
         assert "Switch differential-expression model" in result.stdout
+
+    def test_cli_expand_defaults_living_dir_and_accepts_multiple_ids(self, tmp_path: Path) -> None:
+        ld = tmp_path / ".living"
+        ld.mkdir()
+        _seed(ld)
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(_SCRIPT_DIR / "recall_lessons.py"),
+                "--expand",
+                "L-1",
+                "D-1",
+            ],
+            cwd=str(tmp_path),
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode == 0, res.stderr
+        assert "Body of L-1." in res.stdout
+        assert "Rationale of D-1." in res.stdout
+
+    def test_system_python39_import_and_expand_optin_boundaries(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        if Path("/usr/bin/python3").exists():
+            py_res = subprocess.run(
+                ["/usr/bin/python3", str(_SCRIPT_DIR / "recall_lessons.py"), "--help"],
+                capture_output=True,
+                text=True,
+            )
+            assert py_res.returncode == 0, py_res.stderr
+
+        parent = tmp_path / "ParentOrg"
+        p_living = parent / ".living"
+        p_living.mkdir(parents=True)
+        (p_living / "learnings.md").write_text(
+            "# Learnings\n\n### [2026-10-01] Parent-only rule\n**Rule**: Never leak parent.\n",
+            encoding="utf-8",
+        )
+        (p_living / "decisions.md").write_text("# Decisions\n", encoding="utf-8")
+
+        gdir = tmp_path / "global_k"
+        gdir.mkdir()
+        (gdir / "python.md").write_text(
+            "# Python\n\n### [2026-10-02] Global rule\n**What:** Global tip.\n**Scope:** general\n",
+            encoding="utf-8",
+        )
+
+        child = parent / "ChildRepo"
+        c_living = child / ".living"
+        (c_living / "findings").mkdir(parents=True)
+        (c_living / "learnings.md").write_text("# Learnings\n", encoding="utf-8")
+        (c_living / "decisions.md").write_text("# Decisions\n", encoding="utf-8")
+        (c_living / "findings" / "cohort_alpha.md").write_text(
+            "# Cohort Alpha\n\n## F-001: Alpha holds\n**Status:** active\n**Claim:** Holds.\n",
+            encoding="utf-8",
+        )
+
+        monkeypatch.setenv("MYCELIUM_FEDERATED_RECALL", "0")
+        monkeypatch.setenv("MYCELIUM_GLOBAL_RECALL", "0")
+        monkeypatch.setenv("MYCELIUM_GLOBAL_KNOWLEDGE_DIR", str(gdir))
+
+        # With opt-ins OFF, parent L-1 and global G-python-1 MUST NOT leak
+        assert rl.expand_entries(c_living, ["L-1", "G-python-1"]) == []
+
+        # Finding source_path uses exact topic filename, not findings.md
+        f_exp = rl.expand_entries(c_living, ["F-1"])
+        assert len(f_exp) == 1
+        assert f_exp[0]["source_path"].endswith(".living/findings/cohort_alpha.md")
+
+        # Parent expansion uses parent: canonical_key when opted in
+        p_exp = rl.expand_entries(c_living, ["L-1"], include_parent=True)
+        assert len(p_exp) == 1
+        assert p_exp[0]["canonical_key"].startswith("parent:")
+
+        # Symlinked --living-dir rejected before .resolve()
+        sym_living = tmp_path / "sym_living"
+        sym_living.symlink_to(c_living)
+        sym_cli = subprocess.run(
+            [sys.executable, str(_SCRIPT_DIR / "recall_lessons.py"), "--living-dir", str(sym_living), "--expand", "F-1"],
+            capture_output=True,
+            text=True,
+        )
+        assert sym_cli.returncode == 2

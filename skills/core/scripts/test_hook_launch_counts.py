@@ -29,8 +29,9 @@ EXPECTED = {
     # payload preload, state runner, then generate_index, the session
     # baseline snapshot, and the fence-aware entry counts.
     "SessionStart": (5, 1),
-    # payload preload, state runner, edited-path resolution, living snapshot.
-    "activity tracker (Edit)": (4, 1),
+    # payload preload, state runner, edited-path resolution, living snapshot,
+    # and write-attribution ledger recording.
+    "activity tracker (Edit)": (5, 1),
     # payload preload, analysis detector, state runner, living-changed check.
     "post-action (analysis)": (4, 1),
     # payload preload, state runner, lineage event extractor.
@@ -45,10 +46,11 @@ EXPECTED = {
     "Stop (blocked)": (8, 2),
     # The accepted Stop repeats the lineage phase and the change checks, then
     # decodes the branch, encodes the summary cell (it holds a space), and
-    # runs the registry upsert, both finalizers, and a last living-changed.
+    # runs the registry upsert, both finalizers, accepted write-attribution
+    # recording, a last living-changed, and the hardening-queue refresh.
     # A turn with work then snapshots the baseline the next turn of the same
     # host session starts from (hosts run Stop after every turn).
-    "Stop (accepted)": (15, 2),
+    "Stop (accepted)": (17, 2),
 }
 
 
@@ -173,9 +175,10 @@ EXPECTED_OBSERVED: dict[str, tuple[int, int]] = {
     # The unobserved tracker's three, plus the shared-state check and the
     # observer's Post (walk, diff, hashing) before session gating.
     "data tracker (observed)": (5, 2),
-    # A Stop with lineage to consolidate, plus the shared-state check and
-    # the observer's turn-end (Claude only, and only once `io/` exists).
-    "Stop (observed)": (13, 3),
+    # A Stop with lineage to consolidate, plus the shared-state check,
+    # the observer's turn-end (Claude only, and only once `io/` exists),
+    # and the hardening-queue refresh.
+    "Stop (observed)": (14, 3),
 }
 
 

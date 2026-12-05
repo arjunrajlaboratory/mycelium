@@ -15,12 +15,25 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import stat as stat_module
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable
+
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+from mycelium_locks import (  # noqa: E402
+    LockError,
+    atomic_write_text,
+    durable_path_lock,
+    path_has_symlink_component,
+)
 
 SCHEMA_VERSION = 3
 # Schema 2 baselines (a content hash for every dirty and untracked file) are
@@ -50,6 +63,17 @@ SNAPSHOT_CONTENT_BUDGET_BYTES = 256 * 1024 * 1024
 # fingerprinted set.
 COLLECT_CONTENT_BUDGET_FILES = 20_000
 COLLECT_CONTENT_BUDGET_BYTES = 256 * 1024 * 1024
+# Listing every untracked file (``--untracked-files=all``) made SessionStart
+# and Stop walk whole generated trees. Untracked directories are expanded only
+# while they hold at most UNTRACKED_DIR_FILE_CAP files and the expanded total
+# stays within UNTRACKED_TOTAL_FILE_CAP; loose untracked files in one tracked
+# directory obey the same caps. A capped directory is recorded once in the
+# snapshot's ``overflow_dirs`` and reported as that directory when it appears,
+# disappears or (for a per-directory cap) shrinks back under the cap. Changes
+# inside it are still seen through activity records, tracked paths and staging.
+# Both caps take a MYCELIUM_-prefixed environment override like the budgets.
+UNTRACKED_DIR_FILE_CAP = 500
+UNTRACKED_TOTAL_FILE_CAP = 2_000
 LIVING_FILES = ("learnings.md", "decisions.md", "conventions.md")
 
 
@@ -167,10 +191,30 @@ def _head_reflog(repo_root: Path) -> list[tuple[str, str]] | None:
     return records
 
 
+_REFLOG_CONTENT_ACTIONS = (
+    "commit:",
+    "commit (initial):",
+    "commit (amend):",
+    "commit (merge):",
+    "merge ",
+    "merge:",
+    "cherry-pick:",
+    "revert:",
+    "rebase (pick):",
+    "rebase (reword):",
+    "rebase (edit):",
+    "rebase (squash):",
+    "rebase (fixup):",
+    "rebase (continue):",
+)
+
+
 def _session_reflog_change_paths(
     repo_root: Path,
     baseline_head: str,
     baseline_reflog_entries: int,
+    *,
+    foreign_commits: frozenset[str] = frozenset(),
 ) -> set[str] | None:
     """Replay content-producing HEAD transitions after the snapshot.
 
@@ -192,29 +236,14 @@ def _session_reflog_change_paths(
     session_records = list(reversed(records[:new_entry_count]))
     previous_head = baseline_head
     changed: set[str] = set()
-    content_actions = (
-        "commit:",
-        "commit (initial):",
-        "commit (amend):",
-        "commit (merge):",
-        "merge ",
-        "merge:",
-        "cherry-pick:",
-        "revert:",
-        "rebase (pick):",
-        "rebase (reword):",
-        "rebase (edit):",
-        "rebase (squash):",
-        "rebase (fixup):",
-        "rebase (continue):",
-    )
     for current_head, action in session_records:
-        if action.startswith(content_actions):
+        if action.startswith(_REFLOG_CONTENT_ACTIONS) and current_head not in foreign_commits:
             changed.update(
                 _decode_paths(
                     _run_git(
                         repo_root,
                         "diff",
+                        "--no-renames",
                         "--name-only",
                         "-z",
                         previous_head,
@@ -226,21 +255,10 @@ def _session_reflog_change_paths(
     return changed
 
 
-def read_worktree_state(repo_root: Path) -> dict[str, dict[str, Any]]:
-    """Return porcelain status plus file metadata, keyed by repository path.
-
-    No file content is read here; see ``_record_snapshot_content`` and
-    ``_ContentComparator`` for the bounded content checks.
-    """
-    payload = _run_git(
-        repo_root,
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--untracked-files=all",
-    )
+def _parse_porcelain_records(payload: bytes) -> list[tuple[str, str, str | None]]:
+    """Split ``git status --porcelain=v1 -z`` output into (status, path, previous)."""
     fields = payload.split(b"\0")
-    entries: dict[str, dict[str, Any]] = {}
+    records: list[tuple[str, str, str | None]] = []
     index = 0
     while index < len(fields):
         record = fields[index]
@@ -254,12 +272,442 @@ def read_worktree_state(repo_root: Path) -> dict[str, dict[str, Any]]:
             if index < len(fields) and fields[index]:
                 previous_path = _decode_path(fields[index])
                 index += 1
-        entries[path] = {
-            "status": status,
-            "previous_path": previous_path,
-            "stat": _metadata(repo_root, path),
+        records.append((status, path, previous_path))
+    return records
+
+
+_IGNORED_RUNTIME_DIRS = frozenset({".mycelium", ".claude", ".codex"})
+_OVERFLOW_SKIP_DIRS = _IGNORED_RUNTIME_DIRS | frozenset({".git", ".living"})
+
+WRITE_ATTRIBUTION_VERSION = 1
+WRITE_ATTRIBUTION_MAX_FILES = 1500
+WRITE_ATTRIBUTION_MAX_COMMITS = 500
+WRITE_ATTRIBUTION_TTL_NS = 24 * 60 * 60 * 1_000_000_000
+WRITE_ATTRIBUTION_MAX_READ_BYTES = 4 * 1024 * 1024
+_SAFE_ATTR_ID = re.compile(r"^[A-Za-z0-9._-]{1,200}$")
+
+
+def _is_ignored_runtime_path(path: str) -> bool:
+    """Return True if ``path`` is or lies inside any provider runtime dir."""
+    return any(part in _IGNORED_RUNTIME_DIRS for part in path.rstrip("/").split("/"))
+
+
+_is_mycelium_path = _is_ignored_runtime_path
+
+
+def _count_untracked_dir(full_dir: Path, limit: int) -> int | None:
+    """Return the number of non-directory entries if it is at most ``limit``, else None."""
+    count = 0
+    stack = [str(full_dir)]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as listing:
+                for entry in listing:
+                    if entry.name in _OVERFLOW_SKIP_DIRS:
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        if os.path.lexists(os.path.join(entry.path, ".git")):
+                            continue
+                        stack.append(entry.path)
+                    else:
+                        count += 1
+                        if count > limit:
+                            return None
+        except OSError:
+            return None
+    return count
+
+
+def _bounded_dir_summary(full_dir: Path, limit: int) -> dict[str, Any]:
+    """Return a deterministic, O(limit) metadata-only digest for an overflow directory."""
+    cap = max(0, int(limit))
+    op_cap = max(cap * 4, 2000)
+    visited = 0
+    ops = 0
+    truncated = False
+    digest = hashlib.sha256()
+    root_str = str(full_dir)
+    root_prefix = root_str if root_str.endswith(os.sep) else root_str + os.sep
+    stack = [root_str]
+
+    while stack and not truncated:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as listing:
+                children = sorted(listing, key=lambda e: e.name)
+        except OSError:
+            return {"error": True}
+
+        subdirs: list[str] = []
+        for entry in children:
+            if entry.name in _OVERFLOW_SKIP_DIRS:
+                continue
+            rel = (
+                entry.path[len(root_prefix):]
+                if entry.path.startswith(root_prefix)
+                else entry.name
+            )
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                return {"error": True}
+
+            if is_dir:
+                if os.path.lexists(os.path.join(entry.path, ".git")):
+                    continue
+                ops += 1
+                if ops > op_cap:
+                    truncated = True
+                    break
+                digest.update(
+                    f"d\0{rel}\0{st.st_mode}\0{st.st_mtime_ns}\0{st.st_ctime_ns}\0{st.st_ino}\n".encode(
+                        "utf-8", errors="surrogateescape"
+                    )
+                )
+                subdirs.append(entry.path)
+            else:
+                if visited >= cap:
+                    truncated = True
+                    break
+                visited += 1
+                ops += 1
+                digest.update(
+                    f"f\0{rel}\0{st.st_mode}\0{st.st_size}\0{st.st_mtime_ns}\0{st.st_ctime_ns}\0{st.st_ino}\n".encode(
+                        "utf-8", errors="surrogateescape"
+                    )
+                )
+        for sd in reversed(subdirs):
+            stack.append(sd)
+
+    return {
+        "visited": visited,
+        "truncated": truncated,
+        "digest": digest.hexdigest(),
+    }
+
+
+def _bounded_paths_summary(
+    repo_root: Path, paths: list[str], limit: int
+) -> dict[str, Any]:
+    """Return a deterministic, O(limit) metadata-only digest for loose-dir paths."""
+    ordered = sorted(paths)
+    cap = max(0, int(limit))
+    digest = hashlib.sha256()
+    for rel in ordered[:cap]:
+        try:
+            st = (repo_root / rel).lstat()
+        except OSError:
+            return {"error": True}
+        digest.update(
+            f"f\0{rel}\0{st.st_mode}\0{st.st_size}\0{st.st_mtime_ns}\0{st.st_ctime_ns}\0{st.st_ino}\n".encode(
+                "utf-8", errors="surrogateescape"
+            )
+        )
+    return {
+        "entry_count": len(ordered),
+        "truncated": len(ordered) > cap,
+        "digest": digest.hexdigest(),
+    }
+
+
+def _overflow_changed(before: Any, after: Any) -> bool:
+    """Return True if a shared overflow_dirs entry changed between baseline and current."""
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return True
+    b_stat = before.get("stat")
+    a_stat = after.get("stat")
+    if not isinstance(b_stat, dict) or not isinstance(a_stat, dict):
+        return True
+    # Tracked-file operations (e.g., `git checkout` or atomic writes) touch a
+    # loose_dir parent's mtime/size without altering its untracked files; its
+    # loose-file summary captures additions, deletions, and metadata edits.
+    is_loose = before.get("kind") == "loose_dir" and after.get("kind") == "loose_dir"
+    stat_fields = (
+        ("mode", "ino")
+        if is_loose
+        else ("mode", "size", "mtime_ns", "ctime_ns", "ino")
+    )
+    for field in stat_fields:
+        if b_stat.get(field) != a_stat.get(field):
+            return True
+    b_sum = before.get("summary")
+    a_sum = after.get("summary")
+    if not isinstance(b_sum, dict) or not isinstance(a_sum, dict):
+        return True
+    if b_sum.get("error") or a_sum.get("error"):
+        return True
+    return b_sum != a_sum
+
+
+def _loose_parent(path: str) -> str:
+    slash = path.rfind("/")
+    return path[: slash + 1] if slash != -1 else "./"
+
+
+def _path_in_overflow(path: str, directory: str, meta: Any) -> bool:
+    if isinstance(meta, dict) and meta.get("kind") == "loose_dir":
+        return _loose_parent(path) == directory
+    return path != directory and path.startswith(directory)
+
+
+def read_worktree_state_bounded(
+    repo_root: Path,
+    *,
+    baseline_overflow: dict[str, Any] | None = None,
+    baseline_files: dict[str, Any] | None = None,
+    expanded_prefixes: set[str] | frozenset[str] = frozenset(),
+    expanded_loose_parents: set[str] | frozenset[str] = frozenset(),
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Return (files, overflow_dirs), expanding large untracked trees only within the caps.
+
+    No file content is read here; see ``_record_snapshot_content`` and
+    ``_ContentComparator`` for the bounded content checks. At Stop the
+    baseline's overflow directories and its expanded directories are passed
+    in, so a directory keeps the form it had at the snapshot unless it crossed
+    its own cap: growth elsewhere never pushes an untouched directory into
+    overflow, and a deletion never pulls a total-capped one out of it.
+    """
+    dir_cap = _env_int("MYCELIUM_UNTRACKED_DIR_FILE_CAP", UNTRACKED_DIR_FILE_CAP)
+    total_cap = _env_int("MYCELIUM_UNTRACKED_TOTAL_FILE_CAP", UNTRACKED_TOTAL_FILE_CAP)
+
+    baseline_overflow = baseline_overflow or {}
+    known_untracked_overflow = {
+        d: m for d, m in baseline_overflow.items()
+        if not (isinstance(m, dict) and m.get("kind") == "loose_dir")
+    }
+    known_loose_overflow = {
+        d: m for d, m in baseline_overflow.items()
+        if isinstance(m, dict) and m.get("kind") == "loose_dir"
+    }
+
+    payload = _run_git(
+        repo_root,
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=normal",
+    )
+    entries: dict[str, dict[str, Any]] = {}
+    overflow_dirs: dict[str, dict[str, Any]] = {}
+    prior_overflow_dirs: list[tuple[str, str]] = []
+    candidate_dirs: list[tuple[str, str]] = []
+    loose_by_parent: dict[str, list[str]] = {}
+    split_overflow_files: dict[str, list[str]] = {}
+    split_overflow_dirs: dict[str, list[str]] = {}
+
+    for status, path, previous_path in _parse_porcelain_records(payload):
+        if status != "??":
+            entries[path] = {
+                "status": status,
+                "previous_path": previous_path,
+                "stat": _metadata(repo_root, path.rstrip("/") if path.endswith("/") else path),
+            }
+            continue
+
+        if _is_mycelium_path(path):
+            continue
+
+        matched_overflow = next(
+            (d for d in known_untracked_overflow if path != d and path.startswith(d)),
+            None,
+        )
+        if matched_overflow is not None:
+            if path.endswith("/"):
+                split_overflow_dirs.setdefault(matched_overflow, []).append(path.rstrip("/"))
+            else:
+                split_overflow_files.setdefault(matched_overflow, []).append(path)
+            continue
+
+        if not path.endswith("/"):
+            loose_by_parent.setdefault(_loose_parent(path), []).append(path)
+            continue
+
+        rel_dir = path.rstrip("/")
+        if _is_mycelium_path(rel_dir):
+            continue
+        full_dir = repo_root / rel_dir
+        if os.path.lexists(full_dir / ".git"):
+            entries[path] = {
+                "status": "??",
+                "previous_path": None,
+                "stat": _metadata(repo_root, rel_dir),
+            }
+        elif path in known_untracked_overflow:
+            prior_overflow_dirs.append((path, rel_dir))
+        else:
+            candidate_dirs.append((path, rel_dir))
+
+    small_dirs: list[str] = []
+    total_expanded = 0
+
+    def _overflow_entry(
+        rel_dir: str,
+        reason: str,
+        kind: str,
+        *,
+        paths: list[str] | None = None,
+    ) -> dict[str, Any]:
+        summary = (
+            _bounded_paths_summary(repo_root, paths, dir_cap)
+            if kind == "loose_dir" and paths is not None
+            else _bounded_dir_summary(repo_root / rel_dir, dir_cap)
+        )
+        return {
+            "status": "??",
+            "capped": True,
+            "reason": reason,
+            "kind": kind,
+            "stat": _metadata(repo_root, rel_dir),
+            "summary": summary,
         }
-    return entries
+
+    # 1. Directories expanded at the snapshot stay expanded unless they exceed dir_cap.
+    prior_expanded = sorted((p, r) for p, r in candidate_dirs if p in expanded_prefixes)
+    new_candidates = sorted((p, r) for p, r in candidate_dirs if p not in expanded_prefixes)
+    for path, rel_dir in prior_expanded:
+        count = _count_untracked_dir(repo_root / rel_dir, dir_cap)
+        if count is None:
+            overflow_dirs[path] = _overflow_entry(rel_dir, "dir_cap", "untracked_dir")
+        else:
+            small_dirs.append(rel_dir)
+            total_expanded += count
+
+    # 2. Directories capped at the snapshot: total_cap ones stay capped while
+    #    present; dir_cap ones re-check dir_cap so shrinking below it is seen.
+    for path, rel_dir in sorted(prior_overflow_dirs):
+        prior_meta = known_untracked_overflow[path]
+        prior_reason = prior_meta.get("reason", "dir_cap") if isinstance(prior_meta, dict) else "dir_cap"
+        if prior_reason == "total_cap":
+            overflow_dirs[path] = _overflow_entry(rel_dir, "total_cap", "untracked_dir")
+        else:
+            count = _count_untracked_dir(repo_root / rel_dir, dir_cap)
+            if count is None:
+                overflow_dirs[path] = _overflow_entry(rel_dir, "dir_cap", "untracked_dir")
+            else:
+                small_dirs.append(rel_dir)
+                total_expanded += count
+
+    # 3. A capped directory that git now lists piecemeal (a file inside it was staged).
+    for d in sorted(set(split_overflow_files) | set(split_overflow_dirs)):
+        rel_dir = d.rstrip("/")
+        prior_meta = known_untracked_overflow[d]
+        prior_reason = prior_meta.get("reason", "dir_cap") if isinstance(prior_meta, dict) else "dir_cap"
+        if prior_reason == "total_cap" or _count_untracked_dir(repo_root / rel_dir, dir_cap) is None:
+            overflow_dirs[d] = _overflow_entry(
+                rel_dir, "total_cap" if prior_reason == "total_cap" else "dir_cap", "untracked_dir"
+            )
+        else:
+            for p in split_overflow_files.get(d, []):
+                entries[p] = {
+                    "status": "??",
+                    "previous_path": None,
+                    "stat": _metadata(repo_root, p),
+                }
+            small_dirs.extend(split_overflow_dirs.get(d, []))
+
+    # 4. New untracked directories are bounded by dir_cap and the remaining total_cap.
+    for path, rel_dir in new_candidates:
+        remaining = max(0, total_cap - total_expanded)
+        limit = min(dir_cap, remaining)
+        count = _count_untracked_dir(repo_root / rel_dir, limit)
+        if count is None:
+            reason = "dir_cap" if remaining >= dir_cap else "total_cap"
+            overflow_dirs[path] = _overflow_entry(rel_dir, reason, "untracked_dir")
+        else:
+            small_dirs.append(rel_dir)
+            total_expanded += count
+
+    # 5. Loose untracked files in tracked directories, grouped by parent directory.
+    staged_loose_by_parent: dict[str, list[str]] = {}
+    if baseline_files is not None:
+        for p, entry in entries.items():
+            if (
+                not p.endswith("/")
+                and p not in baseline_files
+                and str(entry.get("status", ""))[:1] == "A"
+            ):
+                staged_loose_by_parent.setdefault(_loose_parent(p), []).append(p)
+    ordered_loose = sorted(
+        loose_by_parent,
+        key=lambda p: (
+            0 if p in known_loose_overflow else (1 if p in expanded_loose_parents else 2),
+            p,
+        ),
+    )
+    for parent in ordered_loose:
+        paths = loose_by_parent[parent]
+        summary_paths = paths + staged_loose_by_parent.get(parent, [])
+        stat_rel = "." if parent == "./" else parent.rstrip("/")
+        if parent in known_loose_overflow:
+            prior_meta = known_loose_overflow[parent]
+            prior_reason = prior_meta.get("reason", "dir_cap") if isinstance(prior_meta, dict) else "dir_cap"
+            if prior_reason == "total_cap" or len(paths) > dir_cap:
+                overflow_dirs[parent] = _overflow_entry(
+                    stat_rel,
+                    "total_cap" if prior_reason == "total_cap" else "dir_cap",
+                    "loose_dir",
+                    paths=summary_paths,
+                )
+                continue
+        elif parent in expanded_loose_parents:
+            if len(paths) > dir_cap:
+                overflow_dirs[parent] = _overflow_entry(
+                    stat_rel, "dir_cap", "loose_dir", paths=paths
+                )
+                continue
+        else:
+            if len(paths) > dir_cap:
+                overflow_dirs[parent] = _overflow_entry(
+                    stat_rel, "dir_cap", "loose_dir", paths=paths
+                )
+                continue
+            if total_expanded + len(paths) > total_cap:
+                overflow_dirs[parent] = _overflow_entry(
+                    stat_rel, "total_cap", "loose_dir", paths=paths
+                )
+                continue
+
+        for p in paths:
+            entries[p] = {
+                "status": "??",
+                "previous_path": None,
+                "stat": _metadata(repo_root, p),
+            }
+        total_expanded += len(paths)
+
+    chunk_size = 200
+    for start in range(0, len(small_dirs), chunk_size):
+        chunk = small_dirs[start : start + chunk_size]
+        listed = _run_git(
+            repo_root,
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            *chunk,
+        )
+        for rel_path in _decode_paths(listed):
+            if _is_mycelium_path(rel_path):
+                continue
+            stat_path = rel_path.rstrip("/") if rel_path.endswith("/") else rel_path
+            entries[rel_path] = {
+                "status": "??",
+                "previous_path": None,
+                "stat": _metadata(repo_root, stat_path),
+            }
+    return entries, overflow_dirs
+
+
+def read_worktree_state(repo_root: Path) -> dict[str, dict[str, Any]]:
+    """Return porcelain status plus file metadata, keyed by repository path.
+
+    Untracked trees are expanded only within the caps; see
+    ``read_worktree_state_bounded``. No file content is read here.
+    """
+    return read_worktree_state_bounded(repo_root)[0]
 
 
 def _is_racy(stat: dict[str, Any], reference_ns: int, margin_ns: int) -> bool:
@@ -668,12 +1116,51 @@ def _baseline_nested_roots(baseline: dict[str, Any]) -> list[str]:
     return roots
 
 
+def _session_scope_roots(baseline: dict[str, Any] | None) -> tuple[str, ...]:
+    """Return the deepest subproject roots recorded in ``baseline``, if any."""
+    if baseline is None:
+        return ()
+    roots = _baseline_nested_roots(baseline)
+    if not roots:
+        return ()
+    return tuple(
+        root
+        for root in roots
+        if not any(other.startswith(root + "/") for other in roots)
+    )
+
+
+def _in_scope_roots(path: str, scope_roots: tuple[str, ...]) -> bool:
+    """Return True when ``scope_roots`` is empty or ``path`` lies under one of them."""
+    if not scope_roots:
+        return True
+    normalized = path.rstrip("/")
+    return any(
+        normalized == root or normalized.startswith(root + "/")
+        for root in scope_roots
+    )
+
+
+def _overflow_overlaps_scope_roots(
+    overflow_dir: str, scope_roots: tuple[str, ...], meta: Any = None
+) -> bool:
+    """Return True when an overflow directory is inside or covers any scope root."""
+    if not scope_roots or _in_scope_roots(overflow_dir, scope_roots):
+        return True
+    if isinstance(meta, dict) and meta.get("kind") == "loose_dir":
+        return False
+    normalized = overflow_dir.rstrip("/")
+    if overflow_dir == "./" or normalized in {"", "."}:
+        return True
+    return any(root.startswith(normalized + "/") for root in scope_roots)
+
+
 def build_snapshot(repo_root: Path, session_dirs: Iterable[str] = ()) -> dict[str, Any]:
     # Taken before any path is observed, so every write that lands after a
     # path's metadata was read has a ctime at or beyond this reference.
     started_ns = time.time_ns()
     reflog = _head_reflog(repo_root)
-    files = read_worktree_state(repo_root)
+    files, overflow_dirs = read_worktree_state_bounded(repo_root)
     _record_snapshot_content(repo_root, files, started_ns)
     return {
         "schema_version": SCHEMA_VERSION,
@@ -681,6 +1168,7 @@ def build_snapshot(repo_root: Path, session_dirs: Iterable[str] = ()) -> dict[st
         "head": _head(repo_root),
         "head_reflog_entries": len(reflog) if reflog is not None else None,
         "files": files,
+        "overflow_dirs": overflow_dirs,
         "living_files": read_living_state(repo_root),
         **_nested_living_baseline(repo_root, session_dirs),
     }
@@ -693,7 +1181,7 @@ def _write_payload(output: Path, payload: dict[str, Any]) -> None:
     )
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=2, sort_keys=True)
+            json.dump(payload, handle, separators=(",", ":"), sort_keys=True)
             handle.write("\n")
         os.replace(temporary_name, output)
     finally:
@@ -719,6 +1207,7 @@ def write_living_snapshot(
             "schema_version": SCHEMA_VERSION,
             "snapshot_started_ns": time.time_ns(),
             "files": {},
+            "overflow_dirs": {},
             "living_files": read_living_state(repo_root),
             **_nested_living_baseline(repo_root, session_dirs),
         },
@@ -743,15 +1232,57 @@ def load_snapshot(path: Path | None) -> dict[str, Any] | None:
             return None
     if not isinstance(value.get("files"), dict):
         return None
+    if "overflow_dirs" in value and not isinstance(value["overflow_dirs"], dict):
+        return None
     return value
 
 
-def living_changed(repo_root: Path, baseline: dict[str, Any] | None) -> bool | None:
+def living_changed(
+    repo_root: Path,
+    baseline: dict[str, Any] | None,
+    *,
+    host: str | None = None,
+    session_id: str | None = None,
+    attribution_ledger: Path | None = None,
+) -> bool | None:
     """Return lifecycle-content change state, or None for an old baseline."""
     if baseline is None or not isinstance(baseline.get("living_files"), dict):
         return None
-    if read_living_state(repo_root) != baseline["living_files"]:
-        return True
+    actor = _valid_attribution_actor(host, session_id)
+    latest_files: dict[str, dict[str, Any]] = {}
+    use_attr = actor is not None and attribution_ledger is not None
+    if use_attr:
+        min_ts_ns = 0
+        if _is_int(baseline.get("snapshot_started_ns")):
+            min_ts_ns = max(0, int(baseline["snapshot_started_ns"]) - RACY_MARGIN_NS)
+        latest_files, _ = _load_attribution_state(
+            attribution_ledger, min_ts_ns=min_ts_ns, repo_root=repo_root
+        )
+    resolved_root = repo_root.resolve()
+
+    def _is_foreign_living(rel: str) -> bool:
+        if not use_attr or actor is None:
+            return False
+        rec = latest_files.get(rel)
+        return (
+            rec is not None
+            and (rec["host"], rec["session"]) != actor
+            and _matches_recorded_file_state(resolved_root, rel, rec, None)
+        )
+
+    base_living = baseline["living_files"]
+    cur_living = read_living_state(repo_root)
+    if not use_attr:
+        if cur_living != base_living:
+            return True
+    else:
+        for rel, fp in cur_living.items():
+            if fp != base_living.get(rel) and not _is_foreign_living(rel):
+                return True
+        for rel in base_living:
+            if rel not in cur_living and not _is_foreign_living(rel):
+                return True
+
     # Subfolder notes are compared over the folder list the baseline recorded,
     # never one re-derived now, so a session that moves between folders cannot
     # turn a folder's absence into a change. Baselines from earlier runtimes
@@ -763,7 +1294,10 @@ def living_changed(repo_root: Path, baseline: dict[str, Any] | None) -> bool | N
     # A disappeared or rejected folder has no current evidence of reflection.
     # Require a new or changed artifact in a folder we can still inspect.
     current = read_nested_living_state(repo_root, roots)
-    return any(fingerprint != nested.get(path) for path, fingerprint in current.items())
+    return any(
+        fingerprint != nested.get(path) and not _is_foreign_living(path)
+        for path, fingerprint in current.items()
+    )
 
 
 def _normalize_repo_path(repo_root: Path, raw_path: str) -> str | None:
@@ -776,6 +1310,23 @@ def _normalize_repo_path(repo_root: Path, raw_path: str) -> str | None:
         return candidate.resolve(strict=False).relative_to(
             repo_root.resolve(strict=False)
         ).as_posix()
+    except (OSError, ValueError):
+        return None
+
+
+def _normalize_repo_path_unfollowed(repo_root: Path, raw_path: str) -> str | None:
+    """Normalize a repo-relative or repo-contained path without following leaf symlinks."""
+    if not raw_path or "\0" in raw_path:
+        return None
+    try:
+        resolved_root = repo_root.resolve()
+        candidate = Path(raw_path)
+        if not candidate.is_absolute():
+            candidate = resolved_root / candidate
+        if candidate.name in {"", ".", ".."}:
+            return None
+        rel_parent = candidate.parent.resolve(strict=False).relative_to(resolved_root)
+        return candidate.name if rel_parent == Path(".") else (rel_parent / candidate.name).as_posix()
     except (OSError, ValueError):
         return None
 
@@ -794,11 +1345,497 @@ def _activity_paths(repo_root: Path, activity_file: Path | None) -> set[str]:
     }
 
 
+def _valid_attribution_actor(
+    host: str | None, session_id: str | None
+) -> tuple[str, str] | None:
+    if not isinstance(host, str) or not isinstance(session_id, str):
+        return None
+    h = host.strip()
+    s = session_id.strip()
+    if (
+        not h
+        or not s
+        or h in {".", ".."}
+        or s in {".", ".."}
+        or not _SAFE_ATTR_ID.fullmatch(h)
+        or not _SAFE_ATTR_ID.fullmatch(s)
+    ):
+        return None
+    return (h, s)
+
+
+def _ledger_stop_at_repo_root(ledger: Path, repo_root: Path | None) -> Path | None:
+    if repo_root is None:
+        return None
+    abs_ledger = Path(os.path.abspath(ledger))
+    resolved_root = repo_root.resolve()
+    for anchor in (Path(os.path.abspath(repo_root)), resolved_root):
+        try:
+            abs_ledger.relative_to(anchor)
+            return anchor
+        except ValueError:
+            continue
+    for parent in abs_ledger.parents:
+        try:
+            if parent.resolve() == resolved_root:
+                return parent
+        except OSError:
+            continue
+    return None
+
+
+def _safe_ledger_path(ledger: Path, repo_root: Path | None = None) -> bool:
+    try:
+        parent = ledger.parent
+        if parent.is_symlink() or not parent.is_dir():
+            return False
+        if ledger.is_symlink():
+            return False
+        stop_at = _ledger_stop_at_repo_root(ledger, repo_root)
+        if stop_at is not None and path_has_symlink_component(
+            Path(os.path.abspath(ledger)), stop_at=stop_at
+        ):
+            return False
+        if ledger.exists():
+            st = os.lstat(ledger)
+            if not stat_module.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                return False
+    except OSError:
+        return False
+    return True
+
+
+def _ledger_lock_root(ledger: Path, repo_root: Path | None = None) -> Path:
+    stop_at = _ledger_stop_at_repo_root(ledger, repo_root)
+    if stop_at is not None:
+        return stop_at
+    parent = ledger.parent
+    return parent.parent if parent.name == ".mycelium" else parent
+
+
+def _read_ledger_lines(ledger: Path, *, repo_root: Path | None = None) -> list[str] | None:
+    if not _safe_ledger_path(ledger, repo_root=repo_root):
+        return None
+    if not ledger.exists():
+        return []
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    fd = -1
+    try:
+        fd = os.open(ledger, flags)
+        st = os.fstat(fd)
+        if (
+            not stat_module.S_ISREG(st.st_mode)
+            or st.st_nlink != 1
+            or st.st_size > WRITE_ATTRIBUTION_MAX_READ_BYTES
+        ):
+            return None
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks).decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _commit_timestamp(repo_root: Path, sha: str) -> int | None:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "show", "-s", "--format=%ct", sha],
+            check=False,
+            capture_output=True,
+        )
+    except OSError:
+        return None
+    if proc.returncode != 0:
+        return None
+    text = proc.stdout.decode("ascii", errors="ignore").strip()
+    try:
+        return int(text)
+    except ValueError:
+        return None
+
+
+def _session_commit_shas(
+    repo_root: Path,
+    baseline_head: str | None,
+    baseline_reflog_entries: int | None,
+    start_ts: int | None,
+) -> list[str]:
+    current_head = _head(repo_root)
+    if current_head is None:
+        return []
+    if baseline_head is None:
+        if start_ts is None:
+            return []
+        return [
+            line.decode("ascii", errors="ignore").strip()
+            for line in _run_git(
+                repo_root, "rev-list", "--first-parent", f"--since=@{start_ts}", "HEAD"
+            ).splitlines()
+            if line.strip()
+        ]
+    is_descendant = _is_ancestor(repo_root, baseline_head, current_head)
+    if (
+        (current_head == baseline_head or not is_descendant)
+        and _is_int(baseline_reflog_entries)
+    ):
+        records = _head_reflog(repo_root)
+        if records is not None and len(records) >= baseline_reflog_entries:
+            new_entry_count = len(records) - baseline_reflog_entries
+            shas: list[str] = []
+            for sha, action in reversed(records[:new_entry_count]):
+                if action.startswith(_REFLOG_CONTENT_ACTIONS) and sha not in shas:
+                    shas.append(sha)
+            return shas
+    if current_head == baseline_head:
+        return []
+    rev_args = ["rev-list", "--first-parent", f"{baseline_head}..{current_head}"]
+    if start_ts is not None:
+        rev_args.append(f"--since=@{start_ts}")
+    shas = [
+        line.decode("ascii", errors="ignore").strip()
+        for line in _run_git(repo_root, *rev_args).splitlines()
+        if line.strip()
+    ]
+    if not shas and not is_descendant and current_head != baseline_head:
+        if start_ts is None:
+            return [current_head]
+        commit_ts = _commit_timestamp(repo_root, current_head)
+        if commit_ts is not None and commit_ts >= start_ts:
+            return [current_head]
+    return shas
+
+
+def record_writes(
+    repo_root: Path,
+    ledger: Path,
+    *,
+    host: str,
+    session_id: str,
+    paths: Iterable[str] = (),
+    baseline: dict[str, Any] | None = None,
+    start_ts: int | None = None,
+    now_ns: int | None = None,
+    preserve_foreign_owned: bool = False,
+) -> int:
+    """Record exact on-disk file states and commits attributed to one session."""
+    resolved_root = repo_root.resolve()
+    actor = _valid_attribution_actor(host, session_id)
+    if actor is None or not _safe_ledger_path(ledger, repo_root=resolved_root):
+        return 0
+    ts_ns = time.time_ns() if now_ns is None else int(now_ns)
+
+    explicit_paths: list[str] = []
+    explicit_set: set[str] = set()
+    auto_living_paths: list[str] = []
+    seen_paths: set[str] = set()
+
+    def _normalize_candidate(raw_path: str) -> str | None:
+        if not raw_path or raw_path.endswith("/"):
+            return None
+        rel = _normalize_repo_path_unfollowed(resolved_root, raw_path)
+        if not rel or rel in seen_paths or _is_ignored_runtime_path(rel):
+            return None
+        target = resolved_root / rel
+        try:
+            if not target.is_symlink() and target.is_dir():
+                return None
+        except OSError:
+            return None
+        return rel
+
+    for raw in paths:
+        rel = _normalize_candidate(raw)
+        if rel is not None:
+            seen_paths.add(rel)
+            explicit_paths.append(rel)
+            explicit_set.add(rel)
+
+    commit_shas: list[str] = []
+    if baseline is not None:
+        base_living = baseline.get("living_files")
+        if isinstance(base_living, dict):
+            cur_living = read_living_state(resolved_root)
+            for rel, fp in cur_living.items():
+                if fp != base_living.get(rel):
+                    norm = _normalize_candidate(rel)
+                    if norm is not None:
+                        seen_paths.add(norm)
+                        auto_living_paths.append(norm)
+            for rel in base_living:
+                if rel not in cur_living:
+                    norm = _normalize_candidate(rel)
+                    if norm is not None:
+                        seen_paths.add(norm)
+                        auto_living_paths.append(norm)
+        roots = _baseline_nested_roots(baseline)
+        base_nested = baseline.get("nested_living_files")
+        if roots and isinstance(base_nested, dict):
+            cur_nested = read_nested_living_state(resolved_root, roots)
+            for rel, fp in cur_nested.items():
+                if fp != base_nested.get(rel):
+                    norm = _normalize_candidate(rel)
+                    if norm is not None:
+                        seen_paths.add(norm)
+                        auto_living_paths.append(norm)
+            for rel in base_nested:
+                if rel not in cur_nested and "/.living/" in rel:
+                    nested_dir = resolved_root / rel.split("/.living/", 1)[0] / ".living"
+                    if nested_dir.is_dir() and not nested_dir.is_symlink():
+                        norm = _normalize_candidate(rel)
+                        if norm is not None:
+                            seen_paths.add(norm)
+                            auto_living_paths.append(norm)
+        raw_reflog = baseline.get("head_reflog_entries")
+        commit_shas = _session_commit_shas(
+            resolved_root,
+            baseline.get("head") if isinstance(baseline.get("head"), str) else None,
+            raw_reflog if _is_int(raw_reflog) else None,
+            start_ts,
+        )
+
+    if not explicit_paths and not auto_living_paths and not commit_shas:
+        return 0
+
+    actor_host, actor_sid = actor
+    lock_root = _ledger_lock_root(ledger, repo_root=resolved_root)
+    cutoff = ts_ns - WRITE_ATTRIBUTION_TTL_NS
+    try:
+        with durable_path_lock(ledger, root=lock_root, timeout=2.0):
+            existing_lines = _read_ledger_lines(ledger, repo_root=resolved_root)
+            if existing_lines is None:
+                return 0
+
+            existing_files: dict[str, dict[str, Any]] = {}
+            existing_commits: dict[str, dict[str, Any]] = {}
+            for line in existing_lines:
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict) or rec.get("v") != WRITE_ATTRIBUTION_VERSION:
+                    continue
+                rec_actor = _valid_attribution_actor(rec.get("host"), rec.get("session"))
+                rec_ts = rec.get("ts_ns")
+                if rec_actor is None or not _is_int(rec_ts) or rec_ts < cutoff:
+                    continue
+                kind = rec.get("kind")
+                if kind == "file":
+                    path = rec.get("path")
+                    if not isinstance(path, str) or not path:
+                        continue
+                    prev = existing_files.get(path)
+                    if prev is None or rec_ts >= prev["ts_ns"]:
+                        existing_files[path] = {
+                            "v": WRITE_ATTRIBUTION_VERSION,
+                            "kind": "file",
+                            "host": rec_actor[0],
+                            "session": rec_actor[1],
+                            "path": path,
+                            "stat": rec.get("stat"),
+                            "deleted": rec.get("deleted") is True,
+                            "ts_ns": rec_ts,
+                        }
+                elif kind == "commit":
+                    sha = rec.get("commit")
+                    if isinstance(sha, str) and sha and sha not in existing_commits:
+                        existing_commits[sha] = {
+                            "v": WRITE_ATTRIBUTION_VERSION,
+                            "kind": "commit",
+                            "host": rec_actor[0],
+                            "session": rec_actor[1],
+                            "commit": sha,
+                            "ts_ns": rec_ts,
+                        }
+
+            def _owned_by_other_on_disk(rel: str) -> bool:
+                prev = existing_files.get(rel)
+                if prev is None:
+                    return False
+                if (prev["host"], prev["session"]) == actor:
+                    return False
+                return _matches_recorded_file_state(resolved_root, rel, prev, None)
+
+            selected_paths: list[str] = [
+                rel
+                for rel in explicit_paths
+                if not (preserve_foreign_owned and _owned_by_other_on_disk(rel))
+            ]
+            for rel in auto_living_paths:
+                if rel not in explicit_set and _owned_by_other_on_disk(rel):
+                    continue
+                selected_paths.append(rel)
+
+            written_count = 0
+            for rel in selected_paths:
+                meta = _metadata(resolved_root, rel)
+                existing_files[rel] = {
+                    "v": WRITE_ATTRIBUTION_VERSION,
+                    "kind": "file",
+                    "host": actor_host,
+                    "session": actor_sid,
+                    "path": rel,
+                    "stat": meta,
+                    "deleted": meta is None,
+                    "ts_ns": ts_ns,
+                }
+                written_count += 1
+
+            for sha in commit_shas:
+                if sha in existing_commits:
+                    continue
+                touched = _decode_paths(
+                    _run_git(
+                        resolved_root,
+                        "diff-tree",
+                        "--no-commit-id",
+                        "--name-only",
+                        "-r",
+                        "-z",
+                        "--root",
+                        "-m",
+                        "--first-parent",
+                        sha,
+                    )
+                )
+                if any(_owned_by_other_on_disk(path) for path in touched):
+                    continue
+                existing_commits[sha] = {
+                    "v": WRITE_ATTRIBUTION_VERSION,
+                    "kind": "commit",
+                    "host": actor_host,
+                    "session": actor_sid,
+                    "commit": sha,
+                    "ts_ns": ts_ns,
+                }
+                written_count += 1
+
+            if written_count == 0:
+                return 0
+
+            file_records = sorted(existing_files.values(), key=lambda r: r["ts_ns"])
+            if len(file_records) > WRITE_ATTRIBUTION_MAX_FILES:
+                file_records = file_records[-WRITE_ATTRIBUTION_MAX_FILES:]
+            commit_records = sorted(existing_commits.values(), key=lambda r: r["ts_ns"])
+            if len(commit_records) > WRITE_ATTRIBUTION_MAX_COMMITS:
+                commit_records = commit_records[-WRITE_ATTRIBUTION_MAX_COMMITS:]
+
+            compacted = sorted(
+                (*file_records, *commit_records), key=lambda r: r["ts_ns"]
+            )
+            serialized = [
+                json.dumps(rec, separators=(",", ":"), sort_keys=True)
+                for rec in compacted
+            ]
+            atomic_write_text(
+                ledger,
+                "\n".join(serialized) + "\n",
+                root=lock_root,
+                default_mode=0o600,
+            )
+            return written_count
+    except (LockError, OSError):
+        return 0
+
+
+def _load_attribution_state(
+    ledger: Path | None,
+    *,
+    min_ts_ns: int = 0,
+    repo_root: Path | None = None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, tuple[str, str]]]:
+    if ledger is None:
+        return {}, {}
+    lines = _read_ledger_lines(ledger, repo_root=repo_root)
+    if not lines:
+        return {}, {}
+
+    latest_files: dict[str, dict[str, Any]] = {}
+    commit_owners: dict[str, tuple[str, str]] = {}
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict) or rec.get("v") != WRITE_ATTRIBUTION_VERSION:
+            continue
+        actor = _valid_attribution_actor(rec.get("host"), rec.get("session"))
+        ts_ns = rec.get("ts_ns")
+        if actor is None or not _is_int(ts_ns):
+            continue
+        kind = rec.get("kind")
+        if kind == "file":
+            path = rec.get("path")
+            if not isinstance(path, str) or not path:
+                continue
+            prev = latest_files.get(path)
+            if prev is None or ts_ns >= prev["ts_ns"]:
+                latest_files[path] = {
+                    "host": actor[0],
+                    "session": actor[1],
+                    "stat": rec.get("stat"),
+                    "deleted": rec.get("deleted") is True,
+                    "ts_ns": ts_ns,
+                }
+        elif kind == "commit":
+            sha = rec.get("commit")
+            if isinstance(sha, str) and sha and sha not in commit_owners:
+                commit_owners[sha] = actor
+    if min_ts_ns > 0:
+        latest_files = {
+            path: rec
+            for path, rec in latest_files.items()
+            if not (rec["deleted"] and rec["ts_ns"] < min_ts_ns)
+        }
+    return latest_files, commit_owners
+
+
+def _matches_recorded_file_state(
+    repo_root: Path,
+    path: str,
+    record: dict[str, Any],
+    current_entry: dict[str, Any] | None,
+) -> bool:
+    live_stat = (
+        current_entry.get("stat")
+        if isinstance(current_entry, dict)
+        else _metadata(repo_root, path)
+    )
+    if live_stat is None:
+        return record.get("deleted") is True and record.get("stat") is None
+    rec_stat = record.get("stat")
+    if not isinstance(rec_stat, dict) or not isinstance(live_stat, dict):
+        return False
+    return all(
+        _is_int(rec_stat.get(k)) and rec_stat.get(k) == live_stat.get(k)
+        for k in ("mode", "size", "mtime_ns", "ctime_ns", "ino")
+    )
+
+
 def _committed_paths(
     repo_root: Path,
     baseline_head: str | None,
     baseline_reflog_entries: int | None,
     start_ts: int | None,
+    *,
+    foreign_commits: frozenset[str] = frozenset(),
 ) -> set[str]:
     current_head = _head(repo_root)
     if current_head is None:
@@ -807,12 +1844,13 @@ def _committed_paths(
         is_descendant = _is_ancestor(repo_root, baseline_head, current_head)
         if (
             (current_head == baseline_head or not is_descendant)
-            and isinstance(baseline_reflog_entries, int)
+            and _is_int(baseline_reflog_entries)
         ):
             reflog_paths = _session_reflog_change_paths(
                 repo_root,
                 baseline_head,
                 baseline_reflog_entries,
+                foreign_commits=foreign_commits,
             )
             if reflog_paths is not None:
                 return reflog_paths
@@ -820,14 +1858,46 @@ def _committed_paths(
         if current_head == baseline_head:
             return set()
 
-        log_args = ["log", f"{baseline_head}..{current_head}"]
-        if start_ts is not None:
-            # A HEAD transition may be only a checkout of an existing branch.
-            # Restrict the range to commits created during this session so the
-            # destination branch's older history is not reported as new work.
-            log_args.append(f"--since=@{start_ts}")
-        log_args.extend(("--name-only", "-z", "--pretty=format:"))
-        committed = _decode_paths(_run_git(repo_root, *log_args))
+        if foreign_commits:
+            rev_args = ["rev-list", "--first-parent", f"{baseline_head}..{current_head}"]
+            if start_ts is not None:
+                rev_args.append(f"--since=@{start_ts}")
+            shas = [
+                line.decode("ascii", errors="ignore").strip()
+                for line in _run_git(repo_root, *rev_args).splitlines()
+                if line.strip()
+            ]
+            committed: set[str] = set()
+            for sha in shas:
+                if sha in foreign_commits:
+                    continue
+                committed.update(
+                    _decode_paths(
+                        _run_git(
+                            repo_root,
+                            "diff-tree",
+                            "--no-commit-id",
+                            "--name-only",
+                            "-r",
+                            "-z",
+                            "--root",
+                            "-m",
+                            "--first-parent",
+                            sha,
+                        )
+                    )
+                )
+        else:
+            log_args = ["log", f"{baseline_head}..{current_head}"]
+            if start_ts is not None:
+                # A HEAD transition may be only a checkout of an existing branch.
+                # Restrict the range to commits created during this session so the
+                # destination branch's older history is not reported as new work.
+                log_args.append(f"--since=@{start_ts}")
+            log_args.extend(
+                ("-m", "--first-parent", "--no-renames", "--name-only", "-z", "--pretty=format:")
+            )
+            committed = _decode_paths(_run_git(repo_root, *log_args))
         if not is_descendant:
             # Amend/rebase/branch-switch transitions rewrite ancestry. Commit
             # path lists can then contain unchanged historical files, while a
@@ -838,6 +1908,7 @@ def _committed_paths(
                 _run_git(
                     repo_root,
                     "diff",
+                    "--no-renames",
                     "--name-only",
                     "-z",
                     baseline_head,
@@ -847,10 +1918,42 @@ def _committed_paths(
             committed.intersection_update(tree_delta)
         return committed
     elif start_ts is not None:
+        if foreign_commits:
+            shas = [
+                line.decode("ascii", errors="ignore").strip()
+                for line in _run_git(
+                    repo_root, "rev-list", "--first-parent", f"--since=@{start_ts}", "HEAD"
+                ).splitlines()
+                if line.strip()
+            ]
+            committed_no_base: set[str] = set()
+            for sha in shas:
+                if sha in foreign_commits:
+                    continue
+                committed_no_base.update(
+                    _decode_paths(
+                        _run_git(
+                            repo_root,
+                            "diff-tree",
+                            "--no-commit-id",
+                            "--name-only",
+                            "-r",
+                            "-z",
+                            "--root",
+                            "-m",
+                            "--first-parent",
+                            sha,
+                        )
+                    )
+                )
+            return committed_no_base
         payload = _run_git(
             repo_root,
             "log",
             f"--since=@{start_ts}",
+            "-m",
+            "--first-parent",
+            "--no-renames",
             "--name-only",
             "-z",
             "--pretty=format:",
@@ -858,6 +1961,25 @@ def _committed_paths(
     else:
         payload = _run_git(repo_root, "ls-tree", "-r", "--name-only", "-z", current_head)
     return _decode_paths(payload)
+
+
+def _expanded_dir_prefixes(baseline_files: dict[str, Any]) -> set[str]:
+    prefixes: set[str] = set()
+    for path, entry in baseline_files.items():
+        if not isinstance(entry, dict) or entry.get("status") != "??":
+            continue
+        parts = path.split("/")
+        for i in range(1, len(parts)):
+            prefixes.add("/".join(parts[:i]) + "/")
+    return prefixes
+
+
+def _expanded_loose_parents(baseline_files: dict[str, Any]) -> set[str]:
+    return {
+        _loose_parent(path)
+        for path, entry in baseline_files.items()
+        if isinstance(entry, dict) and entry.get("status") == "??" and not path.endswith("/")
+    }
 
 
 def collect_changes(
@@ -868,14 +1990,64 @@ def collect_changes(
     excludes: set[str] | None = None,
     exclude_prefixes: tuple[str, ...] = (".mycelium/",),
     legacy_reference_ns: int | None = None,
+    host: str | None = None,
+    session_id: str | None = None,
+    attribution_ledger: Path | None = None,
 ) -> list[str]:
     """Return a sorted, de-duplicated list of session-local paths."""
     excludes = excludes or set()
-    current = read_worktree_state(repo_root)
-    baseline_files = baseline.get("files", {}) if baseline else {}
-    changed: set[str] = _activity_paths(repo_root, activity_file)
+    explicit_activity: set[str] = _activity_paths(repo_root, activity_file)
+    unattributed: set[str] = set()
+    scope_roots = _session_scope_roots(baseline)
+    actor = _valid_attribution_actor(host, session_id)
+    latest_files: dict[str, dict[str, Any]] = {}
+    foreign_commits: frozenset[str] = frozenset()
+    if actor is not None and attribution_ledger is not None:
+        min_ts_ns = 0
+        if baseline is not None and _is_int(baseline.get("snapshot_started_ns")):
+            min_ts_ns = max(0, int(baseline["snapshot_started_ns"]) - RACY_MARGIN_NS)
+        elif _is_int(start_ts):
+            min_ts_ns = max(0, int(start_ts) * 1_000_000_000 - RACY_MARGIN_NS)
+        latest_files, commit_owners = _load_attribution_state(
+            attribution_ledger, min_ts_ns=min_ts_ns, repo_root=repo_root
+        )
+        foreign_commits = frozenset(
+            sha for sha, owner in commit_owners.items() if owner != actor
+        )
 
+    current: dict[str, dict[str, Any]] = {}
     if baseline is not None:
+        baseline_files = baseline.get("files", {})
+        raw_overflow = baseline.get("overflow_dirs")
+        baseline_overflow = raw_overflow if isinstance(raw_overflow, dict) else {}
+        current, current_overflow = read_worktree_state_bounded(
+            repo_root,
+            baseline_overflow=baseline_overflow,
+            baseline_files=baseline_files,
+            expanded_prefixes=_expanded_dir_prefixes(baseline_files),
+            expanded_loose_parents=_expanded_loose_parents(baseline_files),
+        )
+        # A capped directory that appeared or disappeared is reported once, as
+        # the directory; its files are not also reported one by one.
+        disappeared_overflow = {
+            d
+            for d in (set(baseline_overflow) - set(current_overflow))
+            if _overflow_overlaps_scope_roots(d, scope_roots, baseline_overflow[d])
+        }
+        new_overflow = {
+            d
+            for d in (set(current_overflow) - set(baseline_overflow))
+            if _overflow_overlaps_scope_roots(d, scope_roots, current_overflow[d])
+        }
+        unattributed.update(disappeared_overflow)
+        unattributed.update(new_overflow)
+        for shared_overflow in sorted(set(baseline_overflow) & set(current_overflow)):
+            if _overflow_overlaps_scope_roots(
+                shared_overflow, scope_roots, current_overflow[shared_overflow]
+            ) and _overflow_changed(
+                baseline_overflow[shared_overflow], current_overflow[shared_overflow]
+            ):
+                unattributed.add(shared_overflow)
         comparator = _ContentComparator(
             repo_root, baseline, start_ts, legacy_reference_ns
         )
@@ -883,9 +2055,35 @@ def collect_changes(
         may_verify: list[tuple[tuple[int, int], str]] = []
         for path in sorted(set(current) | set(baseline_files)):
             before = baseline_files.get(path)
-            decision = comparator.classify(before, current.get(path))
+            after = current.get(path)
+            in_scope = _in_scope_roots(path, scope_roots)
+            if not in_scope and scope_roots:
+                prev_after = after.get("previous_path") if isinstance(after, dict) else None
+                prev_before = before.get("previous_path") if isinstance(before, dict) else None
+                in_scope = (
+                    isinstance(prev_after, str) and _in_scope_roots(prev_after, scope_roots)
+                ) or (
+                    isinstance(prev_before, str) and _in_scope_roots(prev_before, scope_roots)
+                )
+            if not in_scope:
+                continue
+            if (
+                before is None
+                and isinstance(after, dict)
+                and after.get("status") == "??"
+                and any(_path_in_overflow(path, d, baseline_overflow[d]) for d in disappeared_overflow)
+            ):
+                continue
+            if (
+                after is None
+                and isinstance(before, dict)
+                and before.get("status") == "??"
+                and any(_path_in_overflow(path, d, current_overflow[d]) for d in new_overflow)
+            ):
+                continue
+            decision = comparator.classify(before, after)
             if decision == _CHANGED:
-                changed.add(path)
+                unattributed.add(path)
             elif decision == _MUST_VERIFY:
                 must_verify.append(path)
             elif decision == _MAY_VERIFY:
@@ -894,32 +2092,55 @@ def collect_changes(
             if comparator.content_differs(
                 path, baseline_files[path], current[path], required=True
             ):
-                changed.add(path)
+                unattributed.add(path)
         for _, path in sorted(may_verify):
             if comparator.content_differs(
                 path, baseline_files[path], current[path], required=False
             ):
-                changed.add(path)
+                unattributed.add(path)
     elif start_ts is not None:
+        current, current_overflow = read_worktree_state_bounded(repo_root)
         threshold_ns = start_ts * 1_000_000_000
-        for path, entry in current.items():
+        for path, entry in (*current.items(), *current_overflow.items()):
             stat = entry.get("stat")
             if isinstance(stat, dict) and int(stat.get("mtime_ns", 0)) > threshold_ns:
-                changed.add(path)
+                unattributed.add(path)
 
-    changed.update(
-        _committed_paths(
+    unattributed.update(
+        p
+        for p in _committed_paths(
             repo_root,
             baseline.get("head") if baseline else None,
             baseline.get("head_reflog_entries") if baseline else None,
             start_ts,
+            foreign_commits=foreign_commits,
         )
+        if _in_scope_roots(p, scope_roots)
     )
+    if actor is not None and latest_files:
+        resolved_root = repo_root.resolve()
+        unattributed = {
+            p
+            for p in unattributed
+            if not (
+                p not in explicit_activity
+                and p in latest_files
+                and (latest_files[p]["host"], latest_files[p]["session"]) != actor
+                and _matches_recorded_file_state(
+                    resolved_root,
+                    p,
+                    latest_files[p],
+                    current.get(p) if baseline is not None else None,
+                )
+            )
+        }
+    changed = explicit_activity | unattributed
     return sorted(
         path
         for path in changed
         if path
         and path not in excludes
+        and not _is_ignored_runtime_path(path)
         and not any(path.startswith(prefix) for prefix in exclude_prefixes)
     )
 
@@ -950,10 +2171,27 @@ def _build_parser() -> argparse.ArgumentParser:
     collect_parser.add_argument("--start-ts", type=int)
     collect_parser.add_argument("--exclude", action="append", default=[])
     collect_parser.add_argument("--exclude-prefix", action="append", default=[])
+    collect_parser.add_argument("--host")
+    collect_parser.add_argument("--session-id")
+    collect_parser.add_argument("--attribution-ledger", type=Path)
+
+    record_parser = subparsers.add_parser("record-writes")
+    record_parser.add_argument("--repo-root", type=Path, required=True)
+    record_parser.add_argument("--ledger", type=Path, required=True)
+    record_parser.add_argument("--host", required=True)
+    record_parser.add_argument("--session-id", required=True)
+    record_parser.add_argument("--baseline", type=Path)
+    record_parser.add_argument("--start-ts", type=int)
+    record_parser.add_argument("--paths-stdin", action="store_true")
+    record_parser.add_argument("--preserve-foreign-owned", action="store_true")
+    record_parser.add_argument("paths", nargs="*")
 
     living_parser = subparsers.add_parser("living-changed")
     living_parser.add_argument("--repo-root", type=Path, required=True)
     living_parser.add_argument("--baseline", type=Path, required=True)
+    living_parser.add_argument("--host")
+    living_parser.add_argument("--session-id")
+    living_parser.add_argument("--attribution-ledger", type=Path)
 
     # Prints the subproject notes roots a baseline recorded, one per line
     # (none when absent or malformed), so a shell caller can tell a notes
@@ -974,6 +2212,25 @@ def main() -> int:
         write_living_snapshot(repo_root, args.output, args.session_dir)
         return 0
 
+    if args.command == "record-writes":
+        raw_paths = list(args.paths)
+        if args.paths_stdin:
+            raw_paths.extend(
+                line for line in sys.stdin.read().splitlines() if line.strip()
+            )
+        baseline = load_snapshot(args.baseline) if args.baseline is not None else None
+        record_writes(
+            repo_root,
+            args.ledger,
+            host=args.host,
+            session_id=args.session_id,
+            paths=raw_paths,
+            baseline=baseline,
+            start_ts=args.start_ts,
+            preserve_foreign_owned=args.preserve_foreign_owned,
+        )
+        return 0
+
     if args.command == "nested-living-roots":
         baseline = load_snapshot(args.baseline)
         if baseline is not None:
@@ -983,7 +2240,13 @@ def main() -> int:
         return 0
 
     if args.command == "living-changed":
-        changed = living_changed(repo_root, load_snapshot(args.baseline))
+        changed = living_changed(
+            repo_root,
+            load_snapshot(args.baseline),
+            host=args.host,
+            session_id=args.session_id,
+            attribution_ledger=args.attribution_ledger,
+        )
         if changed is None:
             return 2
         return 0 if changed else 1
@@ -1003,6 +2266,9 @@ def main() -> int:
         excludes=set(args.exclude),
         exclude_prefixes=(".mycelium/", *args.exclude_prefix),
         legacy_reference_ns=legacy_reference_ns,
+        host=args.host,
+        session_id=args.session_id,
+        attribution_ledger=args.attribution_ledger,
     )
     for path in changes:
         print(path)

@@ -119,8 +119,31 @@ mycelium_stop_reopen_for_shell_changes() {
   if [[ "$start_ts" =~ ^[0-9]{1,18}$ ]]; then
     collect_args+=(--start-ts "$start_ts")
   fi
+  if [[ -n "${HOST_SESSION_ID:-}" && -n "${MYCELIUM_SHARED_STATE_DIR:-}" \
+    && -f "$MYCELIUM_SHARED_STATE_DIR/write-attribution.ndjson" \
+    && ! -L "$MYCELIUM_SHARED_STATE_DIR/write-attribution.ndjson" ]]; then
+    collect_args+=(
+      --host "$(mycelium_hook_host)"
+      --session-id "$HOST_SESSION_ID"
+      --attribution-ledger "$MYCELIUM_SHARED_STATE_DIR/write-attribution.ndjson"
+    )
+  fi
   changed=$(python3 "$helper" "${collect_args[@]}" 2>/dev/null) || return 1
-  [[ -n "$changed" ]] || return 1
+  if [[ -z "$changed" ]]; then
+    # Root .living/ is outside a subproject session's collect scope, so a
+    # notes-only update there leaves `changed` empty. Refresh the carried
+    # baseline if any tracked .living/ changed so a later turn's work cannot
+    # reuse an earlier reflection.
+    if python3 "$helper" living-changed --repo-root "$REPO_ROOT" \
+      --baseline "$carried" >/dev/null 2>&1; then
+      python3 "$helper" snapshot --repo-root "$REPO_ROOT" \
+        ${SESSION_CWD:+--session-dir "$SESSION_CWD"} --output "$carried.tmp" \
+        >/dev/null 2>&1 && mv -f "$carried.tmp" "$carried" \
+        && printf '%s\n' "$(date +%s)" > "$state_dir/next-turn-start-ts.tmp"
+      rm -f "$carried.tmp"
+    fi
+    return 1
+  fi
   # A subproject's own .living/ on the session's path (recorded in the
   # carried baseline) holds notes too, not project work. Unreadable: none.
   nested_roots=$(python3 "$helper" nested-living-roots --repo-root "$REPO_ROOT" \
@@ -730,6 +753,41 @@ mycelium_cleanup_accepted_scoped_state() {
   rmdir "$STATE_DIR" 2>/dev/null || true
 }
 
+_mycelium_codex_active_recall_stop() {
+  [[ "$(mycelium_hook_host)" == "codex" && "${MYCELIUM_ACTIVE_RECALL:-1}" == "1" ]] || return 0
+  local _ar_hook="$HERE/mycelium-active-recall.sh"
+  [[ -x "$_ar_hook" ]] || return 0
+  local _target_root=""
+  if [[ -d "$REPO_ROOT/.living" && ! -L "$REPO_ROOT/.living" ]]; then
+    _target_root="$REPO_ROOT"
+  elif [[ -n "${LIVING_DIR:-}" && -d "$LIVING_DIR" && ! -L "$LIVING_DIR" ]]; then
+    _target_root="$(cd "$(dirname "$LIVING_DIR")" 2>/dev/null && pwd || true)"
+  fi
+  [[ -n "$_target_root" && -d "$_target_root/.living" && ! -L "$_target_root/.living" ]] || return 0
+  local _shared="${MYCELIUM_SHARED_STATE_DIR:-$_target_root/.mycelium}"
+  if [[ -f "$_shared/active-recall-state.json" ]] || compgen -G "$_shared/sessions/*/active-recall-state.json" >/dev/null 2>&1; then
+    (
+      cd "$_target_root" 2>/dev/null || true
+      MYCELIUM_STOP_ACCEPTED=1 printf '%s' "$INPUT" | MYCELIUM_STOP_ACCEPTED=1 "$_ar_hook" >/dev/null 2>&1 || true
+    )
+  fi
+}
+
+_mycelium_refresh_hardening_queue() {
+  [ "${MYCELIUM_HARDENING_QUEUE:-1}" = "1" ] || return 0
+  local _hq_script="${SCRIPT_DIR:-$HERE/..}/scripts/hardening_queue.py"
+  [ -f "$_hq_script" ] || return 0
+  local _target_root=""
+  if [ -d "$REPO_ROOT/.living" ] && [ ! -L "$REPO_ROOT/.living" ]; then
+    _target_root="$REPO_ROOT"
+  elif [ -n "${LIVING_DIR:-}" ] && [ -d "$LIVING_DIR" ] && [ ! -L "$LIVING_DIR" ]; then
+    _target_root="$(cd "$(dirname "$LIVING_DIR")" 2>/dev/null && pwd || true)"
+  fi
+  [ -n "$_target_root" ] && [ -d "$_target_root/.living" ] && [ ! -L "$_target_root/.living" ] || return 0
+  [ -f "$_target_root/.living/learnings.md" ] && [ ! -L "$_target_root/.living/learnings.md" ] || return 0
+  python3 -I "$_hq_script" refresh --repo "$_target_root" >/dev/null 2>&1 || true
+}
+
 # Explain a handoff the agent wrote this transaction but that the finalizer
 # would reject, once per transaction, instead of replacing it silently. The
 # marker holds the transaction's session ID, so a retry that still fails falls
@@ -880,6 +938,15 @@ if [[ "$ACTIVE_MARKER_VALID" == true ]]; then
       # SessionStart regenerates this shared derived index. A second root's
       # startup must not make an otherwise idle transaction look like user work.
       _CHANGE_ARGS+=(--exclude ".living/INDEX.md")
+      if [[ -n "${HOST_SESSION_ID:-}" && -n "${MYCELIUM_SHARED_STATE_DIR:-}" \
+        && -f "$MYCELIUM_SHARED_STATE_DIR/write-attribution.ndjson" \
+        && ! -L "$MYCELIUM_SHARED_STATE_DIR/write-attribution.ndjson" ]]; then
+        _CHANGE_ARGS+=(
+          --host "$(mycelium_hook_host)"
+          --session-id "$HOST_SESSION_ID"
+          --attribution-ledger "$MYCELIUM_SHARED_STATE_DIR/write-attribution.ndjson"
+        )
+      fi
       SESSION_CHANGED_FILES=$(python3 "$SESSION_CHANGES_SCRIPT" "${_CHANGE_ARGS[@]}" 2>/dev/null || true)
     else
       # Compatibility fallback for an incomplete/older installation.
@@ -937,7 +1004,8 @@ if [[ "$ACTIVE_MARKER_VALID" == true ]]; then
         LIVING_BASELINE_FILE="$SESSION_BASELINE_FILE"
       fi
       if ! mycelium_living_changed \
-        "$REPO_ROOT" "$LIVING_BASELINE_FILE" "$SESSION_CHANGES_SCRIPT" "$WORK_TS"; then
+        "$REPO_ROOT" "$LIVING_BASELINE_FILE" "$SESSION_CHANGES_SCRIPT" "$WORK_TS" \
+        "${HOST_SESSION_ID:-}" "${MYCELIUM_SHARED_STATE_DIR:-}"; then
         FILE_NAMES=$(printf '%s\n' "$SESSION_CHANGED_FILES" | mycelium_first_names 15 \
           | LC_ALL=C tr '\n' ',' | LC_ALL=C sed 's/,$//; s/,/, /g')
         REASON="STOP BLOCKED — ${FILES_CHANGED} files changed (${FILE_NAMES}) but .living/ not updated. Run mycelium session-end protocol: triage to learnings/decisions/conventions/findings, then update ${HANDOFF_PATH}."
@@ -1305,6 +1373,67 @@ if [ ! -d "$LIVING_DIR" ]; then
   exit 0
 fi
 
+# Return 0 when another active session has a live transaction under SHARED/run.
+mycelium_has_other_live_sessions() {
+  local shared="${1:-}"
+  local self_sid="${2:-}"
+  local self_host="${MYCELIUM_SESSION_HOST:-$(mycelium_hook_host)}"
+  local marker=""
+  local sid_dir=""
+  local sid=""
+  local host_dir=""
+  local host=""
+  [[ -n "$shared" && -d "$shared/run" && ! -L "$shared/run" ]] || return 1
+  for marker in "$shared"/run/*/*/active-session-log.tmp; do
+    [[ -f "$marker" && ! -L "$marker" ]] || continue
+    sid_dir=${marker%/*}
+    sid=${sid_dir##*/}
+    host_dir=${sid_dir%/*}
+    host=${host_dir##*/}
+    if [[ -z "$self_sid" || "$host" != "$self_host" || "$sid" != "$self_sid" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Record accepted session writes and commits into the shared cross-provider
+# write-attribution ledger so concurrent sessions in the same folder do not
+# blame each other for this session's finished work. When another session is
+# currently live in the same repo, skip Stop-time re-statting/claiming so
+# accepted Stop cannot steal peer edits or commits (mid-turn Edit/IO hooks
+# already attribute concurrent sessions' writes as they occur).
+mycelium_record_accepted_writes() {
+  local helper="${MYCELIUM_SESSION_CHANGES_HELPER:-$SCRIPT_DIR/scripts/session_file_changes.py}"
+  local shared="${MYCELIUM_SHARED_STATE_DIR:-}"
+  local baseline_file="${SESSION_BASELINE_FILE:-$STATE_DIR/session-file-baseline.json}"
+  local args=()
+  [[ -n "${HOST_SESSION_ID:-}" && -n "$shared" && -d "$shared" && ! -L "$shared" ]] || return 0
+  [[ -f "$helper" ]] || return 0
+  if [[ "${TURN_HAD_WORK:-0}" != 1 && "${FILES_CHANGED:-0}" -le 0 ]]; then
+    return 0
+  fi
+  if mycelium_has_other_live_sessions "$shared" "$HOST_SESSION_ID"; then
+    return 0
+  fi
+  args=(
+    record-writes
+    --repo-root "$REPO_ROOT"
+    --ledger "$shared/write-attribution.ndjson"
+    --host "$(mycelium_hook_host)"
+    --session-id "$HOST_SESSION_ID"
+    --paths-stdin
+    --preserve-foreign-owned
+  )
+  if [[ -n "$baseline_file" && -f "$baseline_file" && ! -L "$baseline_file" ]]; then
+    args+=(--baseline "$baseline_file")
+  fi
+  if [[ "${START_TS:-}" =~ ^[0-9]{1,18}$ ]]; then
+    args+=(--start-ts "$START_TS")
+  fi
+  printf '%s\n' "${SESSION_CHANGED_FILES:-}" | python3 "$helper" "${args[@]}" >/dev/null 2>&1 || true
+}
+
 # Check if any work was done this session.
 # Work detected by: mycelium-reminded.tmp (analysis or Edit/Write, or an
 # unrecorded work event taken above) or mycelium-session-activity.tmp.
@@ -1318,6 +1447,7 @@ if [ ! -f "$REMINDER_FILE" ] && [ ! -f "$ACTIVITY_FILE" ]; then
     mycelium_block_for_carried_baseline
     exit 0
   fi
+  mycelium_record_accepted_writes
   mycelium_consume_reported_unrecorded
   rm -f "$ACTIVE_LOG_FILE"
   rm -f "$ACTIVE_OWNER_FILE"
@@ -1327,6 +1457,8 @@ if [ ! -f "$REMINDER_FILE" ] && [ ! -f "$ACTIVITY_FILE" ]; then
   rm -f "$STATE_DIR/living-reminder-baseline.json"
   mycelium_accept_lineage_session
   mycelium_cleanup_accepted_scoped_state
+  _mycelium_codex_active_recall_stop
+  _mycelium_refresh_hardening_queue
   mycelium_emit_accepted_stop "" "$LINEAGE_GAP_MSG" || true
   exit 0
 fi
@@ -1350,7 +1482,8 @@ if [[ ! -f "$LIVING_BASELINE_FILE" ]]; then
 fi
 SESSION_CHANGES_SCRIPT="${MYCELIUM_SESSION_CHANGES_HELPER:-$SCRIPT_DIR/scripts/session_file_changes.py}"
 if mycelium_living_changed \
-  "$REPO_ROOT" "$LIVING_BASELINE_FILE" "$SESSION_CHANGES_SCRIPT" "$REMINDER_TS"; then
+  "$REPO_ROOT" "$LIVING_BASELINE_FILE" "$SESSION_CHANGES_SCRIPT" "$REMINDER_TS" \
+  "${HOST_SESSION_ID:-}" "${MYCELIUM_SHARED_STATE_DIR:-}"; then
   LIVING_UPDATED=true
 fi
 
@@ -1375,6 +1508,7 @@ if [ "$LIVING_UPDATED" = true ]; then
     mycelium_block_for_carried_baseline
     exit 0
   fi
+  mycelium_record_accepted_writes
   mycelium_consume_reported_unrecorded
   # Clean up reminder file — cycle complete
   rm -f "$REMINDER_FILE"
@@ -1389,6 +1523,8 @@ if [ "$LIVING_UPDATED" = true ]; then
   ENHANCE_MSG=".living/ updated. The accepted handoff was published to ${MYCELIUM_SHARED_STATE_DIR}/last-session.md, and the deterministic LOG_REGISTRY summary is in place."
   mycelium_accept_lineage_session
   mycelium_cleanup_accepted_scoped_state
+  _mycelium_codex_active_recall_stop
+  _mycelium_refresh_hardening_queue
   mycelium_emit_accepted_stop "$ENHANCE_MSG" "$LINEAGE_GAP_MSG" || true
   exit 0
 fi

@@ -133,12 +133,12 @@ fi
 # Decided before the state gate: only an edit to an eligible project file may
 # reopen a live host session whose earlier turn's Stop closed its transaction.
 ELIGIBLE_PATHS=()
+ALL_TRACKED_FOR_ATTR=()
 while IFS= read -r FILE_PATH; do
   [[ -z "$FILE_PATH" ]] && continue
 
-  # Avoid circular enforcement and ignore local agent/runtime configuration.
-  if [[ "$FILE_PATH" == .living/* || "$FILE_PATH" == *"/.living/"* ||
-        "$FILE_PATH" == .mycelium/* || "$FILE_PATH" == *"/.mycelium/"* ||
+  # Ignore local agent/runtime configuration and generated artifacts.
+  if [[ "$FILE_PATH" == .mycelium/* || "$FILE_PATH" == *"/.mycelium/"* ||
         "$FILE_PATH" == .claude/* || "$FILE_PATH" == *"/.claude/"* ||
         "$FILE_PATH" == .codex/* || "$FILE_PATH" == *"/.codex/"* ]]; then
     continue
@@ -148,6 +148,13 @@ while IFS= read -r FILE_PATH; do
         "$FILE_PATH" == *"/__pycache__/"* ||
         "$FILE_PATH" == *".pyc" ||
         "$FILE_PATH" == *".lock" ]]; then
+    continue
+  fi
+
+  ALL_TRACKED_FOR_ATTR+=("$FILE_PATH")
+
+  # Avoid circular enforcement for .living/ note updates.
+  if [[ "$FILE_PATH" == .living/* || "$FILE_PATH" == *"/.living/"* ]]; then
     continue
   fi
 
@@ -192,7 +199,43 @@ if isinstance(command, str):
 if [[ "$BATCH" == 1 && "${#ELIGIBLE_PATHS[@]}" != "$BATCH_COUNT" ]]; then
   batch_fail "${#ELIGIBLE_PATHS[@]} of $BATCH_COUNT entries are eligible; no acknowledgement" 70
 fi
+
+record_attr_paths() {
+  local attr_sid="${1:-}"
+  local attr_helper="${MYCELIUM_SESSION_CHANGES_HELPER:-$HERE/../scripts/session_file_changes.py}"
+  local attr_shared=""
+  (( ${#ALL_TRACKED_FOR_ATTR[@]} > 0 )) || return 0
+  [[ -n "$attr_sid" && -f "$attr_helper" ]] || return 0
+  attr_shared="${MYCELIUM_SHARED_STATE_DIR:-}"
+  if [[ -z "$attr_shared" ]]; then
+    attr_shared=$(mycelium__checked_shared_state_dir "$REPO_ROOT" 2>/dev/null) || return 0
+  fi
+  [[ -n "$attr_shared" && -d "$attr_shared" && ! -L "$attr_shared" ]] || return 0
+  printf '%s\n' "${ALL_TRACKED_FOR_ATTR[@]}" \
+    | python3 "$attr_helper" record-writes \
+      --repo-root "$REPO_ROOT" \
+      --ledger "$attr_shared/write-attribution.ndjson" \
+      --host "${MYCELIUM_SESSION_HOST:-$(mycelium_hook_host)}" \
+      --session-id "$attr_sid" \
+      --paths-stdin >/dev/null 2>&1 || true
+}
+
 if (( ${#ELIGIBLE_PATHS[@]} == 0 )); then
+  if (( ${#ALL_TRACKED_FOR_ATTR[@]} > 0 )); then
+    _ATTR_SID=$(mycelium_json_get_optional_string 'session_id' INPUT 2>/dev/null || true)
+    if [[ -n "$_ATTR_SID" ]] \
+      && _ATTR_SHARED=$(mycelium__checked_shared_state_dir "$REPO_ROOT" 2>/dev/null); then
+      _ATTR_RUN="$_ATTR_SHARED/run/$(mycelium_hook_host)/$_ATTR_SID"
+      if mycelium_prepare_post_tool_state "$REPO_ROOT" "$INPUT" >/dev/null 2>&1; then
+        record_attr_paths "${MYCELIUM_HOST_SESSION_ID:-$_ATTR_SID}"
+      elif mycelium_valid_session_id "$_ATTR_SID" \
+        && [[ -d "$_ATTR_RUN" && ! -L "$_ATTR_RUN" ]] \
+        && [[ ! -e "$_ATTR_RUN/active-session-log.tmp" && ! -L "$_ATTR_RUN/active-session-log.tmp" ]] \
+        && [[ -f "$_ATTR_RUN/next-turn-baseline.json" && ! -L "$_ATTR_RUN/next-turn-baseline.json" ]]; then
+        record_attr_paths "$_ATTR_SID"
+      fi
+    fi
+  fi
   exit 0
 fi
 
@@ -219,6 +262,9 @@ done
 # edits cannot be accepted using an older lifecycle update.
 SESSION_CHANGES_HELPER="${MYCELIUM_SESSION_CHANGES_HELPER:-$HERE/../scripts/session_file_changes.py}"
 mycelium_refresh_work_cycle "$REPO_ROOT" "$SESSION_CHANGES_HELPER" "$SESSION_CWD" || true
+if [[ "$BATCH" != 1 ]]; then
+  record_attr_paths "${MYCELIUM_HOST_SESSION_ID:-$(mycelium_json_get_optional_string 'session_id' INPUT 2>/dev/null || true)}"
+fi
 
 if [[ "$BATCH" == 1 ]]; then
   printf '%s\n' "$BATCH_ACK"

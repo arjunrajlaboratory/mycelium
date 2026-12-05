@@ -1134,6 +1134,11 @@ mycelium__take_moved_from() {
         --exclude ".living/log/LOG_REGISTRY.md" --exclude-prefix ".living/log/" \
         --exclude ".living/INDEX.md")
       [[ "$start_ts" =~ ^[0-9]{1,18}$ ]] && collect_args+=(--start-ts "$start_ts")
+      if [[ -n "${sid:-}" && -f "$shared/write-attribution.ndjson" \
+        && ! -L "$shared/write-attribution.ndjson" ]]; then
+        collect_args+=(--host "$(mycelium_hook_host)" --session-id "$sid" \
+          --attribution-ledger "$shared/write-attribution.ndjson")
+      fi
       if [[ ! -f "$run/session-file-baseline.json" \
         || -L "$run/session-file-baseline.json" || ! -f "$helper" ]] \
         || ! changes=$(python3 "$helper" "${collect_args[@]}" 2>/dev/null); then
@@ -1319,12 +1324,27 @@ mycelium_living_changed() {
   local baseline_file="$2"
   local helper="$3"
   local reminder_ts="${4:-0}"
+  local session_id="${5:-}"
+  local shared_dir="${6:-}"
   local helper_status=2
+  local cmd=()
 
   if [[ -f "$helper" && -f "$baseline_file" ]]; then
-    if python3 "$helper" living-changed \
-      --repo-root "$repo_root" \
-      --baseline "$baseline_file" >/dev/null 2>&1; then
+    cmd=(
+      python3 "$helper" living-changed
+      --repo-root "$repo_root"
+      --baseline "$baseline_file"
+    )
+    if [[ -n "$session_id" && -n "$shared_dir" \
+      && -f "$shared_dir/write-attribution.ndjson" \
+      && ! -L "$shared_dir/write-attribution.ndjson" ]]; then
+      cmd+=(
+        --host "${MYCELIUM_SESSION_HOST:-$(mycelium_hook_host)}"
+        --session-id "$session_id"
+        --attribution-ledger "$shared_dir/write-attribution.ndjson"
+      )
+    fi
+    if "${cmd[@]}" >/dev/null 2>&1; then
       return 0
     else
       helper_status=$?
@@ -1378,7 +1398,9 @@ mycelium_refresh_work_cycle() {
   else
     reminder_ts=$(head -1 "$reminder_file" 2>/dev/null || echo 0)
     if mycelium_living_changed \
-      "$repo_root" "$baseline_file" "$helper" "$reminder_ts"; then
+      "$repo_root" "$baseline_file" "$helper" "$reminder_ts" \
+      "${MYCELIUM_HOST_SESSION_ID:-${HOST_SESSION_ID:-}}" \
+      "${MYCELIUM_SHARED_STATE_DIR:-}"; then
       should_refresh=true
     fi
   fi
@@ -2467,4 +2489,36 @@ else:
         payload["systemMessage"] = system_message
 print(json.dumps(payload))
 PY
+}
+
+# Walk up from $1 looking for a non-symlink repo root with both .living/ and
+# .mycelium/ directories, stopping at .git, /, or $HOME.
+mycelium_find_repo_root_with_mycelium() {
+  local dir="$1"
+  local parent=""
+  local home_dir="${HOME:-}"
+  while [[ "$dir" == */ && "$dir" != "/" ]]; do
+    dir="${dir%/}"
+  done
+  while [[ "$home_dir" == */ && "$home_dir" != "/" ]]; do
+    home_dir="${home_dir%/}"
+  done
+  while [[ -n "$dir" && "$dir" != "/" && "$dir" != "$home_dir" ]]; do
+    if [[ -d "$dir/.living" && ! -L "$dir/.living" ]]; then
+      if [[ -d "$dir/.mycelium" && ! -L "$dir/.mycelium" ]]; then
+        printf '%s' "$dir"
+        return 0
+      fi
+      return 1
+    fi
+    if [[ -e "$dir/.git" || -L "$dir/.git" ]]; then
+      return 1
+    fi
+    parent="${dir%/*}"
+    if [[ "$parent" == "$dir" ]]; then
+      break
+    fi
+    dir="$parent"
+  done
+  return 1
 }
