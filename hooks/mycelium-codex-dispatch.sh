@@ -19,7 +19,7 @@ fi
 
 HOOK_NAME="${1:-}"
 case "$HOOK_NAME" in
-  mycelium-health.sh|mycelium-post-action.sh|mycelium-data-tracker.sh|mycelium-activity-tracker.sh|mycelium-io-observer.sh|mycelium-data-lineage-stop.sh|mycelium-stop-check.sh)
+  mycelium-health.sh|mycelium-active-recall.sh|mycelium-auto-lint.sh|mycelium-post-action.sh|mycelium-data-tracker.sh|mycelium-activity-tracker.sh|mycelium-io-observer.sh|mycelium-data-lineage-stop.sh|mycelium-stop-check.sh)
     ;;
   *)
     printf 'Unknown Mycelium Codex hook: %s\n' "$HOOK_NAME" >&2
@@ -37,7 +37,61 @@ if [[ ! -x "$SCRIPT" ]]; then
   exit 127
 fi
 
+if [[ "$HOOK_NAME" == "mycelium-active-recall.sh" && "${MYCELIUM_ACTIVE_RECALL:-1}" != "1" ]]; then
+  exit 0
+fi
+if [[ "$HOOK_NAME" == "mycelium-auto-lint.sh" && "${MYCELIUM_AUTO_LINT:-1}" != "1" ]]; then
+  exit 0
+fi
+
 INPUT=$(cat)
+if [[ "$HOOK_NAME" == "mycelium-auto-lint.sh" ]]; then
+  if [[ -z "$INPUT" ]] || ! [[ "$INPUT" =~ \.(py|[Rr])([^A-Za-z0-9_]|$) ]]; then
+    exit 0
+  fi
+fi
+if [[ "$HOOK_NAME" == "mycelium-active-recall.sh" ]]; then
+  if [[ -z "$INPUT" ]]; then
+    exit 0
+  fi
+  if [[ "$INPUT" =~ \"(hook_event_name|event|hookEventName)\"[[:space:]]*:[[:space:]]*\"PostToolUse\" ]] \
+    && ! [[ "$INPUT" =~ \"(hook_event_name|event|hookEventName)\"[[:space:]]*:[[:space:]]*\"PostToolUseFailure\" ]]; then
+    if ! [[ "$INPUT" =~ ([Tt]raceback|[Ee][Rr][Rr][Oo][Rr]:|[Ff][Aa][Tt][Aa][Ll]:|[Ee]xception|[Ff][Aa][Ii][Ll][Ee][Dd]|[Pp]ermission[[:space:]]+denied|[Nn]o[[:space:]]+such[[:space:]]+file|command[[:space:]]+not[[:space:]]+found|[Ss]yntax[Ee]rror|[Mm]odule[Nn]ot[Ff]ound[Ee]rror|exit=[1-9][0-9]*|exit_code=[1-9][0-9]*|\"is_error\"[[:space:]]*:[[:space:]]*true|\"exit_code\"[[:space:]]*:[[:space:]]*-?[1-9][0-9]*|\"exitCode\"[[:space:]]*:[[:space:]]*-?[1-9][0-9]*|\"returncode\"[[:space:]]*:[[:space:]]*-?[1-9][0-9]*|\"exit_status\"[[:space:]]*:[[:space:]]*-?[1-9][0-9]*) ]]; then
+      _FAST_CWD="$PWD"
+      _CWD_OK=1
+      if [[ "$INPUT" =~ \"cwd\"[[:space:]]*:[[:space:]]*\"([^\"\\]+)\" ]]; then
+        _FAST_CWD="${BASH_REMATCH[1]}"
+      elif [[ "$INPUT" =~ \"cwd\"[[:space:]]*:[[:space:]]*\" ]]; then
+        _CWD_OK=0
+      fi
+      if [[ "$_CWD_OK" == "1" ]]; then
+        _CHECK_DIR="$_FAST_CWD"
+        _HAS_PENDING=0
+        _SID=""
+        if [[ "$INPUT" =~ \"(session_id|sessionId)\"[[:space:]]*:[[:space:]]*\"([^\"]+)\" ]]; then
+          _SID="${BASH_REMATCH[2]}"
+        fi
+        while [[ -n "$_CHECK_DIR" && "$_CHECK_DIR" != "/" ]]; do
+          if [[ -e "$_CHECK_DIR/.mycelium/.pending-recovery" ]]; then
+            if [[ -z "$_SID" ]] || grep -Fq "\"$_SID\"" "$_CHECK_DIR/.mycelium/.pending-recovery" 2>/dev/null; then
+              _HAS_PENDING=1
+              break
+            fi
+          fi
+          if [[ -e "$_CHECK_DIR/.git" || -L "$_CHECK_DIR/.git" ]] && [[ ! -d "$_CHECK_DIR/.living" ]]; then
+            break
+          fi
+          _NEXT_DIR="${_CHECK_DIR%/*}"
+          [[ "$_NEXT_DIR" == "$_CHECK_DIR" ]] && break
+          _CHECK_DIR="$_NEXT_DIR"
+        done
+        if [[ "$_HAS_PENDING" == "0" ]]; then
+          exit 0
+        fi
+      fi
+    fi
+  fi
+fi
 SESSION_CWD=$(printf '%s' "$INPUT" | python3 -c '
 import json, sys
 try:

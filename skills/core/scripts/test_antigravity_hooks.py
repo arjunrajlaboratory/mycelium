@@ -288,3 +288,344 @@ def test_post_action_context_is_acknowledged_before_the_negative_neighbor(native
     post["toolCall"]["args"]["CommandLine"] = 'env -S "echo prefix" python3 analysis.py'
     ag.dispatch("PostToolUse", post)
     assert "POST-ACTION-MARKER" not in json.dumps(ag.dispatch("PreInvocation", dict(p, initialNumSteps=7)))
+
+
+def test_antigravity_active_recall_uses_conversation_id_and_bounded_errors(native, monkeypatch):
+    repo, transcript, p, _calls = native
+    (repo / ".living" / "learnings.md").write_text(
+        "# Learnings\n\n"
+        "### [2026-11-20] Check pandas NaN weights\n"
+        "- **Rule:** Validate `nan_weights.py` with pytest.\n"
+        "- **Applies when:** ValueError: Input contains NaN weights\n",
+        encoding="utf-8",
+    )
+    (repo / "nan_weights.py").write_text("# mod\n", encoding="utf-8")
+    monkeypatch.setenv("MYCELIUM_ACTIVE_RECALL", "1")
+    monkeypatch.setenv("MYCELIUM_FEDERATED_RECALL", "0")
+    monkeypatch.setenv("MYCELIUM_GLOBAL_RECALL", "0")
+
+    import active_recall as ar
+    seen_sids: list[str] = []
+    orig_run = ar.run_active_recall
+
+    def _spy(payload_in, *args, **kwargs):
+        if payload_in.get("session_id"):
+            seen_sids.append(payload_in["session_id"])
+        return orig_run(payload_in, *args, **kwargs)
+
+    monkeypatch.setattr(ar, "run_active_recall", _spy)
+    r1 = ag.dispatch("PreInvocation", dict(p, lastUserInput="Check nan_weights.py with pytest"))
+    assert "MYCELIUM RECALL PILLS" in json.dumps(r1)
+    append(transcript, step_index=2, source="MODEL", type="RUN_COMMAND", status="ERROR",
+           exit_code=1, error="ValueError: Input contains NaN weights", command="pytest nan_weights.py")
+    # Future step 99 beyond initialNumSteps=3 MUST NOT leak into turn 1 error recall
+    append(transcript, step_index=99, source="MODEL", type="RUN_COMMAND", status="ERROR",
+           exit_code=1, error="KeyError: 'future_leak'")
+    append(transcript, step_index=3, source="USER_EXPLICIT", type="USER_INPUT", status="DONE")
+    r2 = ag.dispatch("PreInvocation", dict(p, initialNumSteps=4, lastUserInput="Fix failure"))
+    txt2 = json.dumps(r2)
+    assert "future_leak" not in txt2
+    assert all(sid == CID for sid in seen_sids)
+
+
+def test_startup_hook_uses_bounded_startup_timeout_and_kill_group(native, monkeypatch):
+    repo, _transcript, payload, _calls = native
+    recorded: list[dict] = []
+
+    def spy_run_hook(name, data, root, plugin, **kwargs):
+        recorded.append({"name": name, **kwargs})
+        if name == "mycelium-health.sh":
+            return {"hookSpecificOutput": {"additionalContext": "NATIVE-START"}}
+        return {}
+
+    monkeypatch.setattr(ag, "run_hook", spy_run_hook)
+    ag.dispatch("PreInvocation", payload)
+    health_calls = [c for c in recorded if c["name"] == "mycelium-health.sh"]
+    assert len(health_calls) == 1
+    assert 12 < health_calls[0]["timeout"] <= ag.STARTUP_TIMEOUT_SECONDS
+    assert health_calls[0]["kill_group"] is True
+
+
+def test_antigravity_checkpoint_compaction_resets_recall_and_injects_knowledge_map(native, monkeypatch):
+    repo, transcript, p, _calls = native
+    (repo / ".living" / "learnings.md").write_text(
+        "# Learnings\n\n"
+        "### [2026-11-20] Check pandas NaN weights\n"
+        "- **Rule:** Validate `nan_weights.py` with pytest.\n"
+        "- **Applies when:** ValueError: Input contains NaN weights\n",
+        encoding="utf-8",
+    )
+    (repo / ".living" / "INDEX.md").write_text(
+        "# Living Index\n\n"
+        "<!-- BEGIN KNOWLEDGE SUMMARY -->\n"
+        "- Cluster A: validate pandas NaN weights.\n"
+        "<!-- END KNOWLEDGE SUMMARY -->\n",
+        encoding="utf-8",
+    )
+    (repo / "nan_weights.py").write_text("# mod\n", encoding="utf-8")
+    monkeypatch.setenv("MYCELIUM_ACTIVE_RECALL", "1")
+    monkeypatch.setenv("MYCELIUM_FEDERATED_RECALL", "0")
+    monkeypatch.setenv("MYCELIUM_GLOBAL_RECALL", "0")
+
+    r1 = ag.dispatch("PreInvocation", dict(p, lastUserInput="Check nan_weights.py with pytest"))
+    txt1 = json.dumps(r1)
+    assert "MYCELIUM RECALL PILLS" in txt1
+    state_file = repo / ".mycelium" / "sessions" / CID / "active-recall-state.json"
+    assert state_file.is_file()
+
+    # Second PreInvocation in the same turn without compaction keeps active-recall deduped
+    r2 = ag.dispatch("PreInvocation", dict(p, lastUserInput="Check nan_weights.py with pytest"))
+    assert "COMPACTION" not in json.dumps(r2)
+
+    # A non-compaction CHECKPOINT must NOT reset active recall
+    append(transcript, step_index=2, source="SYSTEM", type="CHECKPOINT", status="DONE",
+           content="User edited plan file.")
+    ag.dispatch("PreInvocation", dict(p, initialNumSteps=3, lastUserInput="Check nan_weights.py with pytest"))
+    st_mid = json.loads(state_file.read_text(encoding="utf-8"))
+    assert st_mid["compactions"] == 0
+
+    # A compaction CHECKPOINT resets recall state, allows re-injection, and surfaces KNOWLEDGE MAP if missing
+    state_obj = json.loads((repo / ".mycelium" / "antigravity-ide" / CID / "native-state.json").read_text())
+    first_turn_key = next(iter(state_obj["turns"]))
+    state_obj["turns"][first_turn_key]["context"] = ["STARTUP-NO-MAP"]
+    (repo / ".mycelium" / "antigravity-ide" / CID / "native-state.json").write_text(json.dumps(state_obj))
+
+    append(
+        transcript,
+        step_index=3,
+        source="SYSTEM",
+        type="CHECKPOINT",
+        status="DONE",
+        content="# Resuming from a compaction\n\nYou are continuing work on the task.",
+    )
+    r3 = ag.dispatch("PreInvocation", dict(p, initialNumSteps=4, lastUserInput="Check nan_weights.py with pytest"))
+    txt3 = json.dumps(r3)
+    assert "KNOWLEDGE MAP (re-injected after compaction" in txt3
+    assert "Cluster A: validate pandas NaN weights." in txt3
+    assert "MYCELIUM RECALL PILLS" in txt3
+    st_after = json.loads(state_file.read_text(encoding="utf-8"))
+    assert st_after["compactions"] == 1
+    assert st_after["injected_ids"]  # freshly re-populated on re-injection
+
+    # Subsequent PreInvocation on the same compaction step stays idempotent (no second reset)
+    ag.dispatch("PreInvocation", dict(p, initialNumSteps=4, lastUserInput="Check nan_weights.py with pytest"))
+    st_again = json.loads(state_file.read_text(encoding="utf-8"))
+    assert st_again["compactions"] == 1
+
+
+_NO_PASS = object()
+
+
+def _antigravity_fail_fix_fail(repo, transcript, p, *, command=None, rerun=_NO_PASS):
+    """One conversation: the lesson's error, a fix and an exit-0 re-run, then a later-turn failure.
+
+    ``rerun`` overrides the step-3 re-run record's extra fields; by default it is the
+    captured shape (exit 0, no command). ``None`` leaves the re-run out entirely.
+    """
+    err = {"error": "ValueError: Input contains NaN weights"}
+    if command:
+        err["command"] = command
+    ag.dispatch("PreInvocation", dict(p, lastUserInput="run the nan weights tests"))
+    append(transcript, step_index=1, source="MODEL", type="RUN_COMMAND", status="ERROR", exit_code=1, **err)
+    ag.dispatch("PreInvocation", dict(p, initialNumSteps=2, lastUserInput="run the nan weights tests"))
+    append(transcript, step_index=2, source="MODEL", type="CODE_ACTION", status="DONE")
+    if rerun is _NO_PASS:
+        rerun = {"exit_code": 0}
+    if rerun is not None:
+        append(transcript, step_index=3, source="MODEL", type="RUN_COMMAND", status="DONE", **rerun)
+    else:
+        append(transcript, step_index=3, source="MODEL", type="CODE_ACTION", status="DONE")
+    ag.dispatch("Stop", dict(p, initialNumSteps=4, fullyIdle=True, terminationReason="NO_TOOL_CALL", executionNum=0))
+    append(transcript, step_index=4, source="USER_EXPLICIT", type="USER_INPUT", status="DONE")
+    ag.dispatch("PreInvocation", dict(p, initialNumSteps=5, lastUserInput="now add the new cohort"))
+    append(transcript, step_index=5, source="MODEL", type="RUN_COMMAND", status="ERROR", exit_code=1, **err)
+    ag.dispatch("PreInvocation", dict(p, initialNumSteps=6, lastUserInput="now add the new cohort"))
+    ag.dispatch("Stop", dict(p, initialNumSteps=6, fullyIdle=True, terminationReason="NO_TOOL_CALL", executionNum=0))
+
+
+def test_antigravity_captured_run_command_shape_never_blames_a_helpful_lesson(native, monkeypatch):
+    """Check on the captured IDE 2.5.5 record shape (no top-level `command`).
+
+    Antigravity forwards failures only, so a pass is never seen; with the captured shape
+    a failure carries no command identity, so the same-command repeat rule cannot fire
+    and a lesson that helped is neither credited nor blamed.
+    """
+    repo, transcript, p, _calls = native
+    (repo / ".living" / "learnings.md").write_text(
+        "# Learnings\n\n"
+        "### [2026-11-20] Filter NaN weights\n"
+        "- **Rule:** Filter NaN weights first; otherwise `ValueError: Input contains NaN weights`.\n"
+        "- **Tags:** scipy, crash\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MYCELIUM_ACTIVE_RECALL", "1")
+    monkeypatch.setenv("MYCELIUM_FEDERATED_RECALL", "0")
+    monkeypatch.setenv("MYCELIUM_GLOBAL_RECALL", "0")
+    _antigravity_fail_fix_fail(repo, transcript, p)
+
+    import recall_attribution as ra
+    events = [json.loads(ln) for ln in (repo / ".mycelium" / "sessions" / CID / "active-recall-events.jsonl")
+              .read_text(encoding="utf-8").splitlines() if ln.strip()]
+    shown = [e for e in events if e.get("event") == "PostToolUseFailure" and e.get("injected_ids")]
+    assert shown, "control: the failure reached active recall and showed the lesson"
+    entries = list(ra.load_ledger(repo)["entries"].values())
+    assert entries, "control: Stop attribution ran and wrote the ledger"
+    assert all(e.get("post_injection_error", 0) == 0 and not e.get("quarantined") for e in entries)
+
+
+def _nan_lesson(repo, monkeypatch):
+    (repo / ".living" / "learnings.md").write_text(
+        "# Learnings\n\n"
+        "### [2026-11-20] Filter NaN weights\n"
+        "- **Rule:** Filter NaN weights first; otherwise `ValueError: Input contains NaN weights`.\n"
+        "- **Tags:** scipy, crash\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MYCELIUM_ACTIVE_RECALL", "1")
+    monkeypatch.setenv("MYCELIUM_FEDERATED_RECALL", "0")
+    monkeypatch.setenv("MYCELIUM_GLOBAL_RECALL", "0")
+
+
+def _recall_events(repo):
+    path = repo / ".mycelium" / "sessions" / CID / "active-recall-events.jsonl"
+    return [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+
+_RERUN_CMD = "pytest tests/test_nan_weights.py"
+
+
+@pytest.mark.parametrize("rerun, blamed", [
+    # The transcript holds the exit-0 re-run of the same command; it must reach
+    # attribution as a pass so the later-turn failure is not counted as a repeat.
+    pytest.param({"exit_code": 0, "command": _RERUN_CMD}, False, id="same_command_exit0_pass"),
+    pytest.param({"exit_code": 0, "command": "  " + _RERUN_CMD + "  "}, False, id="same_command_padded"),
+    # Controls: no re-run, a pass of another command, or a re-run with no usable exit
+    # status leave the repeat-failure rule as it was.
+    pytest.param(None, True, id="no_rerun_still_blamed"),
+    pytest.param({"exit_code": 0, "command": "pytest tests/other.py"}, True, id="other_command_pass"),
+    pytest.param({"command": _RERUN_CMD}, True, id="rerun_without_exit_code"),
+    pytest.param({"exit_code": True, "command": _RERUN_CMD}, True, id="rerun_bool_exit_code"),
+])
+def test_antigravity_forwarded_pass_decides_repeat_blame(native, monkeypatch, rerun, blamed):
+    """A lesson that helped is not blamed on Antigravity where Claude would credit it."""
+    repo, transcript, p, _calls = native
+    _nan_lesson(repo, monkeypatch)
+    _antigravity_fail_fix_fail(repo, transcript, p, command=_RERUN_CMD, rerun=rerun)
+
+    import recall_attribution as ra
+    events = _recall_events(repo)
+    assert [e for e in events if e.get("event") == "PostToolUseFailure" and e.get("injected_ids")], \
+        "control: the failure reached active recall and showed the lesson"
+    entries = list(ra.load_ledger(repo)["entries"].values())
+    assert entries, "control: Stop attribution ran and wrote the ledger"
+    errors = sum(e.get("post_injection_error", 0) for e in entries)
+    assert (errors > 0) is blamed, (rerun, entries)
+    assert not any(e.get("verified_crash_resolved") for e in entries), \
+        "no observed change step on Antigravity, so a pass is never credited"
+    if not blamed:
+        assert [e for e in events if e.get("event") == "recovered_unverifiable"], "the pass was logged"
+        later = [e for e in events if e.get("event") == "PostToolUseFailure"][-1]
+        assert later.get("confirmed_failure") and not later.get("command_identity"), \
+            "the later failure still reaches recall, without a repeat-failure identity"
+
+
+def _forwarded_passes(monkeypatch):
+    import active_recall
+    calls = []
+    real = active_recall.run_active_recall
+
+    def spy(payload, *a, **kw):
+        if payload.get("hook_event_name") == "PostToolUse":
+            calls.append((payload.get("tool_input") or {}).get("command"))
+        return real(payload, *a, **kw)
+
+    monkeypatch.setattr(active_recall, "run_active_recall", spy)
+    return calls
+
+
+def test_antigravity_pass_is_forwarded_once(native, monkeypatch):
+    """Repeated PreInvocations and the Stop forward one exit-0 re-run a single time."""
+    repo, transcript, p, _calls = native
+    _nan_lesson(repo, monkeypatch)
+    calls = _forwarded_passes(monkeypatch)
+    _antigravity_fail_fix_fail(repo, transcript, p, command=_RERUN_CMD,
+                               rerun={"exit_code": 0, "command": _RERUN_CMD})
+    ag.dispatch("PreInvocation", dict(p, initialNumSteps=6, lastUserInput="now add the new cohort"))
+    assert calls == [_RERUN_CMD], calls
+    logged = [e for e in _recall_events(repo) if e.get("event") == "recovered_unverifiable"]
+    assert len(logged) == 1, logged
+
+
+def test_antigravity_only_reruns_of_failed_commands_are_forwarded(native, monkeypatch):
+    """An exit-0 command that never failed is not sent to active recall."""
+    repo, transcript, p, _calls = native
+    _nan_lesson(repo, monkeypatch)
+    calls = _forwarded_passes(monkeypatch)
+    _antigravity_fail_fix_fail(repo, transcript, p, command=_RERUN_CMD,
+                               rerun={"exit_code": 0, "command": "ls -la"})
+    assert calls == [], calls
+
+
+def test_antigravity_pass_after_two_failures_in_one_turn_cancels_blame(native, monkeypatch):
+    """Fail, fail, fix, exit-0 re-run, Stop: the pass closes both failures (no blame, no credit)."""
+    repo, transcript, p, _calls = native
+    _nan_lesson(repo, monkeypatch)
+    err = {"error": "ValueError: Input contains NaN weights", "command": _RERUN_CMD}
+    ag.dispatch("PreInvocation", dict(p, lastUserInput="run the nan weights tests"))
+    append(transcript, step_index=1, source="MODEL", type="RUN_COMMAND", status="ERROR", exit_code=1, **err)
+    ag.dispatch("PreInvocation", dict(p, initialNumSteps=2, lastUserInput="run the nan weights tests"))
+    append(transcript, step_index=2, source="MODEL", type="RUN_COMMAND", status="ERROR", exit_code=1, **err)
+    ag.dispatch("PreInvocation", dict(p, initialNumSteps=3, lastUserInput="run the nan weights tests"))
+    append(transcript, step_index=3, source="MODEL", type="CODE_ACTION", status="DONE")
+    append(transcript, step_index=4, source="MODEL", type="RUN_COMMAND", status="DONE", exit_code=0,
+           command=_RERUN_CMD)
+    ag.dispatch("Stop", dict(p, initialNumSteps=5, fullyIdle=True, terminationReason="NO_TOOL_CALL", executionNum=0))
+
+    import recall_attribution as ra
+    entries = list(ra.load_ledger(repo)["entries"].values())
+    assert entries, "control: Stop attribution ran and wrote the ledger"
+    assert all(e.get("post_injection_error", 0) == 0 for e in entries), entries
+    assert not any(e.get("verified_crash_resolved") for e in entries), entries
+
+
+def test_antigravity_pass_forwarding_fails_open(native, monkeypatch):
+    """A crash while matching re-runs never breaks dispatch or the lesson; Stop is still accepted."""
+    repo, transcript, p, _calls = native
+    _nan_lesson(repo, monkeypatch)
+
+    def boom(*_a, **_kw):
+        raise RuntimeError("matching failed")
+
+    monkeypatch.setattr(ag, "same_recall_command", boom)
+    _antigravity_fail_fix_fail(repo, transcript, p, command=_RERUN_CMD,
+                               rerun={"exit_code": 0, "command": _RERUN_CMD})
+    state = json.loads(next((repo / ".mycelium").rglob("native-state.json")).read_text())
+    assert {t["status"] for t in state["turns"].values()} == {"accepted"}, state["turns"]
+    shown = [e for e in _recall_events(repo) if e.get("event") == "PostToolUseFailure" and e.get("injected_ids")]
+    assert shown, "the failure still reached active recall and showed the lesson"
+
+
+def test_antigravity_pass_is_forwarded_at_preinvocation_before_the_failure(native, monkeypatch):
+    """A pass and a later failure seen by one PreInvocation reach recall in transcript order."""
+    repo, transcript, p, _calls = native
+    _nan_lesson(repo, monkeypatch)
+    import active_recall
+    seen = []
+    real = active_recall.run_active_recall
+
+    def spy(payload, *a, **kw):
+        if payload.get("hook_event_name") in ("PostToolUse", "PostToolUseFailure"):
+            seen.append((payload["hook_event_name"], (payload.get("tool_input") or {}).get("command")))
+        return real(payload, *a, **kw)
+
+    monkeypatch.setattr(active_recall, "run_active_recall", spy)
+    err = {"error": "ValueError: Input contains NaN weights", "command": _RERUN_CMD}
+    ag.dispatch("PreInvocation", dict(p, lastUserInput="run the nan weights tests"))
+    append(transcript, step_index=1, source="MODEL", type="RUN_COMMAND", status="ERROR", exit_code=1, **err)
+    ag.dispatch("PreInvocation", dict(p, initialNumSteps=2, lastUserInput="run the nan weights tests"))
+    append(transcript, step_index=2, source="MODEL", type="RUN_COMMAND", status="DONE", exit_code=0,
+           command=_RERUN_CMD)
+    append(transcript, step_index=3, source="MODEL", type="RUN_COMMAND", status="ERROR", exit_code=1, **err)
+    ag.dispatch("PreInvocation", dict(p, initialNumSteps=4, lastUserInput="run the nan weights tests"))
+    assert seen == [("PostToolUseFailure", _RERUN_CMD), ("PostToolUse", _RERUN_CMD),
+                    ("PostToolUseFailure", None)], seen
