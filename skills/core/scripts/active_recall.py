@@ -173,6 +173,45 @@ CLAUDE_ACTIVE_RECALL_SPECS = (
     ("Stop", ""),
 )
 PENDING_SENTINEL_REL = Path(".mycelium") / ".pending-recovery"
+# The repository's recorded choice, beside `.living/linters.json` and committed like
+# it, so it survives migrations. init_repo.py reads the same file (keep in step).
+ACTIVE_RECALL_SETTINGS_REL = Path(".living") / "active-recall.json"
+# Claude Code `timeout` (seconds) on every active-recall registration; init_repo.py
+# sets the same value. The hook's own work is bounded well inside it.
+ACTIVE_RECALL_HOOK_TIMEOUT_SECONDS = 15
+# The hook's own lock waits: short, and a wait that runs out skips that work (fail open).
+HOOK_LOCK_TIMEOUT_SECONDS = 2.0
+
+
+def repo_opted_out(repo_root: Path) -> bool:
+    """True when the repository has opted out of active recall.
+
+    Absent `.living/active-recall.json`: on (the default). `{"active_recall": true}`:
+    on. Anything else there (false, another value, malformed, unreadable, a link) is
+    off: a file in that place means someone chose.
+    """
+    path = repo_root / ACTIVE_RECALL_SETTINGS_REL
+    try:
+        if not path.exists() and not path.is_symlink():
+            return False
+        if path.is_symlink() or not path.is_file():
+            return True
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    return not (isinstance(data, dict) and data.get("active_recall") is True)
+
+
+def record_repo_choice(repo_root: Path, *, enabled: bool) -> Path:
+    """Record the repository's active-recall choice (atomic; refuses links)."""
+    path = repo_root / ACTIVE_RECALL_SETTINGS_REL
+    living = repo_root / ".living"
+    if living.is_symlink() or not living.is_dir():
+        raise LockError(f"Refusing to record active-recall choice without a real .living/: {living}")
+    if path.is_symlink():
+        raise LockError(f"Refusing symlinked active-recall settings: {path}")
+    atomic_write_text(path, json.dumps({"active_recall": enabled}, indent=2) + "\n", root=repo_root)
+    return path
 
 
 def _env_int(name: str, default: int) -> int:
@@ -1968,7 +2007,7 @@ def _update_pending_sentinel(repo_root: Path, session_key: str, *, active: bool)
     now_ts = int(time.time())
     stale_cutoff = now_ts - PENDING_BLAME_WINDOW_SECONDS
     try:
-        with durable_path_lock(sentinel_path, root=repo_root, timeout=3.0):
+        with durable_path_lock(sentinel_path, root=repo_root, timeout=HOOK_LOCK_TIMEOUT_SECONDS):
             if sentinel_path.is_symlink():
                 return
             current: dict[str, int] = {}
@@ -2197,7 +2236,7 @@ def _note_pending_event(
     if pending_path.is_symlink() or not pending_path.is_file():
         return
     try:
-        with durable_path_lock(state_dir / "active-recall.lock", root=repo_root):
+        with durable_path_lock(state_dir / "active-recall.lock", root=repo_root, timeout=HOOK_LOCK_TIMEOUT_SECONDS):
             raw = _read_pending_file(pending_path)
             if raw.get("status") != "pending":
                 return
@@ -2274,7 +2313,7 @@ def _resolve_pending_recovery_if_active(
         if not pending and writable:
             # Every record aged out or came from an older build: close the file and sentinel.
             try:
-                with durable_path_lock(state_dir / "active-recall.lock", root=repo_root):
+                with durable_path_lock(state_dir / "active-recall.lock", root=repo_root, timeout=HOOK_LOCK_TIMEOUT_SECONDS):
                     _write_pending_payload(
                         repo_root, pending_path, parsed["session_id"], {},
                         [str(x) for x in raw.get("resolved_entry_ids", []) if isinstance(x, str) and x],
@@ -2316,7 +2355,7 @@ def _resolve_pending_recovery_if_active(
     still_pending = True
     if writable:
         try:
-            with durable_path_lock(state_dir / "active-recall.lock", root=repo_root):
+            with durable_path_lock(state_dir / "active-recall.lock", root=repo_root, timeout=HOOK_LOCK_TIMEOUT_SECONDS):
                 latest = _read_pending_file(pending_path) or raw
                 latest_pending = _load_pending_by_cmd(latest, include_expired=True)
                 latest_pending.pop(ident, None)
@@ -2528,6 +2567,16 @@ def run_active_recall(
     repo_root = _find_living_repo_root(cwd_path)
     if repo_root is None:
         return {"status": "not_mycelium_repo", "hook_output": None, "elapsed_ms": 0.0}
+    if repo_opted_out(repo_root):
+        # Recorded opt-out: do nothing. Drop a recovery sentinel left from before it,
+        # so the shell fast path stops starting Python for it.
+        sentinel = repo_root / PENDING_SENTINEL_REL
+        try:
+            if sentinel.is_file() and not sentinel.is_symlink() and not (repo_root / ".mycelium").is_symlink():
+                sentinel.unlink()
+        except OSError:
+            pass
+        return {"status": "disabled_by_repo", "hook_output": None, "elapsed_ms": 0.0}
 
     parsed = parse_hook_payload(payload, event_override=event_override, repo_root=repo_root)
     if parsed["event"] == "PreToolUse":
@@ -2626,7 +2675,7 @@ def run_active_recall(
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         if writable and telemetry_path is not None and lock_target is not None:
             try:
-                with durable_path_lock(lock_target, root=repo_root):
+                with durable_path_lock(lock_target, root=repo_root, timeout=HOOK_LOCK_TIMEOUT_SECONDS):
                     _append_telemetry_line(
                         telemetry_path,
                         {
@@ -2775,7 +2824,7 @@ def run_active_recall(
 
     if writable and state_path is not None and telemetry_path is not None and lock_target is not None:
         try:
-            with durable_path_lock(lock_target, root=repo_root):
+            with durable_path_lock(lock_target, root=repo_root, timeout=HOOK_LOCK_TIMEOUT_SECONDS):
                 fresh_state = _load_state(state_path)
                 seen_id_field = "error_injected_ids" if is_error_event else "injected_ids"
                 seen_key_field = "error_injected_keys" if is_error_event else "injected_keys"
@@ -2981,12 +3030,19 @@ def install_hooks(repo_root: Path, hooks_dir: Path | None = None) -> dict[str, A
                         == ACTIVE_RECALL_HOOK_BASENAME
                     ):
                         handler["command"] = hook_cmd
+                        handler.setdefault("timeout", ACTIVE_RECALL_HOOK_TIMEOUT_SECONDS)
                         already = True
             if not already:
                 entries.append(
                     {
                         "matcher": matcher,
-                        "hooks": [{"type": "command", "command": hook_cmd}],
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": hook_cmd,
+                                "timeout": ACTIVE_RECALL_HOOK_TIMEOUT_SECONDS,
+                            }
+                        ],
                     }
                 )
             registered.append(f"{event_name}:{matcher or '*'}")
@@ -2997,15 +3053,46 @@ def install_hooks(repo_root: Path, hooks_dir: Path | None = None) -> dict[str, A
             root=repo_root,
         )
 
-    return {"settings_path": str(settings_path), "hook_command": hook_cmd, "registered": registered}
+    # Installing on purpose opts a repository back in after `uninstall-hooks`.
+    choice = ""
+    settings_file = repo_root / ACTIVE_RECALL_SETTINGS_REL
+    if (settings_file.exists() or settings_file.is_symlink()) and repo_opted_out(repo_root):
+        choice = str(record_repo_choice(repo_root, enabled=True))
+    return {
+        "settings_path": str(settings_path),
+        "hook_command": hook_cmd,
+        "registered": registered,
+        "recorded_choice": choice,
+    }
+
+
+def _record_opt_out(repo_root: Path) -> str:
+    """Record the opt-out and drop the recovery sentinel; '' when there is no `.living/`."""
+    living = repo_root / ".living"
+    if living.is_symlink() or not living.is_dir():
+        return ""
+    path = record_repo_choice(repo_root, enabled=False)
+    sentinel = repo_root / PENDING_SENTINEL_REL
+    try:
+        if sentinel.is_file() and not sentinel.is_symlink() and not (repo_root / ".mycelium").is_symlink():
+            sentinel.unlink()
+    except OSError:
+        pass
+    return str(path)
 
 
 def uninstall_hooks(repo_root: Path) -> dict[str, Any]:
-    """Remove only `mycelium-active-recall.sh` registrations from `.claude/settings.local.json`."""
+    """Remove only `mycelium-active-recall.sh` registrations from `.claude/settings.local.json`,
+    and record the opt-out in `.living/active-recall.json`.
+
+    The record is what makes the choice last: init and migrate leave the hooks out while
+    it says so, and the hook does nothing (Codex and Antigravity run plugin-bundled hooks
+    that a repository cannot unregister). `install-hooks` records the repository back in.
+    """
     repo_root = repo_root.resolve()
     settings_path = _check_claude_settings_safety(repo_root)
     if not settings_path.exists():
-        return {"settings_path": str(settings_path), "removed": 0}
+        return {"settings_path": str(settings_path), "removed": 0, "recorded_choice": _record_opt_out(repo_root)}
 
     removed = 0
     with durable_path_lock(settings_path, root=repo_root):
@@ -3045,7 +3132,7 @@ def uninstall_hooks(repo_root: Path) -> dict[str, Any]:
             root=repo_root,
         )
 
-    return {"settings_path": str(settings_path), "removed": removed}
+    return {"settings_path": str(settings_path), "removed": removed, "recorded_choice": _record_opt_out(repo_root)}
 
 
 def reset_session_for_compaction(
@@ -3107,7 +3194,7 @@ def reset_session_for_compaction(
 
         lock_target = state_dir / "active-recall.lock"
         telemetry_path = state_dir / "active-recall-events.jsonl"
-        with durable_path_lock(lock_target, root=resolved_root):
+        with durable_path_lock(lock_target, root=resolved_root, timeout=HOOK_LOCK_TIMEOUT_SECONDS):
             if state_path.is_symlink() or not state_path.is_file():
                 return {
                     "status": "noop",
@@ -3295,7 +3382,12 @@ def main() -> None:
         print(json.dumps(res, indent=2) if args.json else f"Installed {len(res['registered'])} hook specs -> {res['settings_path']}")
     elif args.cmd == "uninstall-hooks":
         res = uninstall_hooks(args.repo_root)
-        print(json.dumps(res, indent=2) if args.json else f"Removed {res['removed']} hook handlers from {res['settings_path']}")
+        print(
+            json.dumps(res, indent=2)
+            if args.json
+            else f"Removed {res['removed']} hook handlers from {res['settings_path']}"
+            + (f"; opt-out recorded in {res['recorded_choice']}" if res.get("recorded_choice") else "")
+        )
     elif args.cmd == "status":
         res = collect_status(args.repo_root, session_id=args.session_id)
         if args.json:

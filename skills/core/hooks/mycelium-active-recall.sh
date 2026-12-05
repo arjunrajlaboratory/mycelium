@@ -4,9 +4,10 @@
 # Handles UserPromptSubmit, PreToolUse, PostToolUse (errors & exact-command
 # crash recovery), PostToolUseFailure, and Stop. Always fails open (exit 0),
 # emits no permissionDecision or Stop block, exits in pure bash without
-# spawning Python when MYCELIUM_ACTIVE_RECALL=0 or on clean passing
-# PostToolUse calls when no crash recovery is pending, and records a bounded
-# error breadcrumb to .mycelium/last-recall-error.log on unexpected crashes.
+# spawning Python when MYCELIUM_ACTIVE_RECALL=0, in a repository that recorded
+# an opt-out in .living/active-recall.json, or on clean passing PostToolUse
+# calls when no crash recovery is pending, and records a bounded error
+# breadcrumb to .mycelium/last-recall-error.log on unexpected crashes.
 
 set -uo pipefail
 
@@ -75,6 +76,50 @@ if [[ "$INPUT" =~ \"(hook_event_name|event|hookEventName)\"[[:space:]]*:[[:space
       exit 0
     fi
   fi
+fi
+
+# A repository that recorded an opt-out (`.living/active-recall.json` without
+# `"active_recall": true`, written by `active_recall.py uninstall-hooks`) gets
+# nothing, without starting Python. Codex and Antigravity run this hook from
+# the plugin, so a repository cannot unregister it there. The walk mirrors the
+# Python router's (payload cwd, else $PWD; nearest real .living/, stopping at
+# .git), and the router checks the same file, so this only saves the start.
+_repo_opted_out() {
+  local dir="$1"
+  local parent=""
+  local cfg=""
+  while [[ "$dir" == */ && "$dir" != "/" ]]; do
+    dir="${dir%/}"
+  done
+  while [[ -n "$dir" ]]; do
+    if [[ -L "$dir/.living" ]]; then
+      return 1
+    fi
+    if [[ -d "$dir/.living" ]]; then
+      cfg="$dir/.living/active-recall.json"
+      [[ -e "$cfg" || -L "$cfg" ]] || return 1
+      if [[ -f "$cfg" && ! -L "$cfg" ]] \
+        && tr -d '[:space:]' < "$cfg" 2>/dev/null | grep -Fq '"active_recall":true'; then
+        return 1
+      fi
+      return 0
+    fi
+    if [[ -e "$dir/.git" || -L "$dir/.git" ]]; then
+      return 1
+    fi
+    [[ "$dir" == "/" ]] && return 1
+    parent="${dir%/*}"
+    [[ -n "$parent" ]] || parent="/"
+    dir="$parent"
+  done
+  return 1
+}
+if [[ "$INPUT" =~ \"cwd\"[[:space:]]*:[[:space:]]*\"([^\"\\]+)\" ]]; then
+  if [[ -d "${BASH_REMATCH[1]}" ]] && _repo_opted_out "${BASH_REMATCH[1]}"; then
+    exit 0
+  fi
+elif ! [[ "$INPUT" =~ \"cwd\" ]] && _repo_opted_out "$PWD"; then
+  exit 0
 fi
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
