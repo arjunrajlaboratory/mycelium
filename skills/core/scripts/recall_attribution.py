@@ -72,6 +72,12 @@ ESCALATION_LABELS = (
     "none",
 )
 
+# Stop-time ledger writes run inside a hook with a 15 s budget. Waiting longer than
+# this for another session's lock skips the write (LockError is caught); the
+# session is attributed again at its next Stop.
+HOOK_LEDGER_LOCK_TIMEOUT = 2.0
+
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -762,7 +768,7 @@ def _apply_to_ledger(
     escalations_report: list[dict[str, Any]] = []
 
     try:
-        with durable_path_lock(ledger_path, root=coord_root, timeout=5.0):
+        with durable_path_lock(ledger_path, root=coord_root, timeout=HOOK_LEDGER_LOCK_TIMEOUT):
             _recover_downgraded_ledger(ledger_path, coord_root)
             _archive_incompatible_ledger(ledger_path, coord_root)
             ledger = load_ledger(repo_root)
@@ -914,7 +920,7 @@ def _apply_to_global_ledger(
     coord_root = g_ledger_path.parent
     try:
         coord_root.mkdir(parents=True, exist_ok=True)
-        with durable_path_lock(g_ledger_path, root=coord_root, timeout=3.0):
+        with durable_path_lock(g_ledger_path, root=coord_root, timeout=HOOK_LEDGER_LOCK_TIMEOUT):
             _recover_downgraded_ledger(g_ledger_path, coord_root)
             _archive_incompatible_ledger(g_ledger_path, coord_root)
             if g_ledger_path.is_file() and not _safe_is_symlink(g_ledger_path):
