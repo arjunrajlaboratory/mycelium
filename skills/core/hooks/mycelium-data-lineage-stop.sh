@@ -172,6 +172,31 @@ mycelium__write_access_note() {
 }
 mycelium__write_access_note || true
 
+# Advisory declared-steps note (declared workflows, phase 3): in a repository
+# that chose Snakemake or DVC, files this session's commands wrote that no
+# declared step's record lists. Same contract as the access note: shown only
+# by an accepting Stop, never blocking, and the helper fails open. It starts
+# only when the repository has a workflow choice and the manifest holds a
+# non-empty created, modified or rewritten list.
+mycelium__write_declared_note() {
+  local note_file="$STATE_DIR/declared-note.tmp" seen=()
+  rm -f "$note_file" 2>/dev/null || return 0
+  [[ "$EXIT_CODE" -eq 0 ]] || return 0
+  # A regular file only: never read it here (a FIFO would stall Stop); the
+  # helper reads it under its own deadline.
+  [[ -f "$REPO_ROOT/.living/workflow.json" && ! -L "$REPO_ROOT/.living/workflow.json" ]] || return 0
+  grep -Eq '"(created|modified|rewritten)": \[$' "$OUT_FILE" 2>/dev/null || return 0
+  if [[ -n "${MYCELIUM_SHARED_STATE_DIR:-}" && -d "$MYCELIUM_SHARED_STATE_DIR" ]]; then
+    seen=(--seen "$MYCELIUM_SHARED_STATE_DIR/declared-note-seen.tsv")
+  fi
+  python3 "${MYCELIUM_DECLARED_NOTE_HELPER:-$HERE/../scripts/declared_note.py}" \
+    --manifest "$OUT_FILE" --repo-root "$REPO_ROOT" \
+    ${seen[@]+"${seen[@]}"} > "$note_file" 2>/dev/null \
+    || rm -f "$note_file" 2>/dev/null
+  return 0
+}
+mycelium__write_declared_note || true
+
 # Write structured status sentinel via Python (handles quoting safely).
 EVENTS_SIZE=$(mycelium_file_size "$EVENTS_FILE")
 WALL=$((END - START))

@@ -2,8 +2,9 @@
 
 Status: 2026-11-30. Phase 1 shipped in 0.11.0, except the two items marked
 "deferred" in its table. Phase 2 is being implemented on
-`feat/declared-workflows-phase2`, to the design below; phase 3 is a
-proposal. The statements
+`feat/declared-workflows-phase2`, to the design below; phase 3's Stop
+note is on `feat/declared-workflows-phase3`, and its other items are
+proposals. The statements
 about what each tool records were checked by running a two-step example
 (plus one 3 MB input) in Snakemake 9.27.2 and DVC 3.67.1 on macOS; see
 "What the trial showed". Cluster runs, Windows, and R were not tried.
@@ -305,7 +306,23 @@ to 200), the detector change, the schema and its documentation.
 ## Phase 3: checks and clean-up
 
 - **Advisory at Stop**, warn-only like the access note: a kept output
-  changed in this session and no declared step lists it.
+  changed in this session and no declared step lists it. Implemented on
+  `feat/declared-workflows-phase3` (`declared_note.py`). Scope, decided
+  2026-12-04: any file a session's observed command created, modified or
+  rewrote that git does not ignore, not only files under an `outputs/`
+  folder, since a kept result can live anywhere and `.gitignore` is the
+  project's own statement of what is scratch. A file counts as declared
+  when a record lists its path with no hash (a folder, a linked or missing
+  file), lists a folder above it, or vouches for the same bytes
+  (`matches-run`, `at-export`, or the `recorded` hash of a
+  `changed-since-run` entry), compared case-folded. Only observations the
+  observer saw alone count, and a rename candidate drops its paths. The
+  note says nothing when any record is unreadable or malformed, when git
+  tracks a record the checkout leaves out, when the file's identity
+  changed after it was observed, or when git cannot answer within its time
+  limit. Known gap, accepted: Snakemake `log:` and `benchmark:` files are
+  not in the records, so the note names them until they are ignored; the
+  guide says so.
 - **Staleness for reports**: `check_report_values.py --explain` can say
   which declared step produced a stale source and what to rerun.
 - **Remove the runner models** (`snakemake` profiles, `sbatch` headers)
