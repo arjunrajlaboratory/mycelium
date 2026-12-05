@@ -2182,12 +2182,33 @@ def _anchor_weight(kind: str, mode: str) -> float:
     )
 
 
+# With ``exact`` set, a clipped lesson keeps at least this much of its title text.
+_EXACT_MIN_TITLE_CHARS = 12
+
+
+def _exact_clip(heading: str, block: str, title: str, avail: int) -> str | None:
+    """``block`` cut to ``avail``, or None when that loses the heading or all title text."""
+    need = len(heading) + max(1, min(len(title.strip()), _EXACT_MIN_TITLE_CHARS))
+    if avail < need:
+        return None
+    return block[:avail].rstrip()
+
+
 def _format_context_with_items(
     matches: list[dict[str, Any]],
     max_chars: int,
     *,
     detail_level: str = "full",
+    exact: bool = False,
 ) -> tuple[str, list[dict[str, Any]]]:
+    """Recall text and the lessons it carries.
+
+    By default the first lesson is always kept, clipped to a minimum block (72 or 80
+    characters) even past ``max_chars``. With ``exact`` the text never exceeds
+    ``max_chars``: a lesson is clipped only to the room left, and is left out (and not
+    returned) unless its whole heading, id and tag included, and some title text fit.
+    The returned lessons are then exactly the ones whose text was emitted.
+    """
     if not matches or max_chars <= 0:
         return "", []
     if detail_level == "pill":
@@ -2226,18 +2247,27 @@ def _format_context_with_items(
                     pill_body = t_part
             else:
                 pill_body = _clip_word(summary or title, 180)
-            pill_line = f"- [{m['entry_id']} | {tier_tag}] {pill_body}"
+            pill_heading = f"- [{m['entry_id']} | {tier_tag}] "
+            pill_line = f"{pill_heading}{pill_body}"
             if reasons:
                 pill_line = f"{pill_line} ({reasons})"
             add_len = 1 + len(pill_line)
             if len(blocks) > 1 and used + add_len > max_chars:
                 break
             if len(blocks) == 1 and used + add_len > max_chars:
-                avail = max(72, max_chars - used - 1)
-                pill_line = pill_line[:avail].rstrip()
+                if exact:
+                    clipped = _exact_clip(pill_heading, pill_line, pill_body, max_chars - used - 1)
+                    if clipped is None:
+                        break
+                    pill_line = clipped
+                else:
+                    avail = max(72, max_chars - used - 1)
+                    pill_line = pill_line[:avail].rstrip()
             blocks.append(pill_line)
             delivered.append(m)
             used += 1 + len(pill_line)
+        if exact and not delivered:
+            return "", []
         return "\n".join(blocks), delivered
 
     header = "MYCELIUM ACTIVE RECALL — Verify scope before applying (ignore if out of scope):"
@@ -2250,7 +2280,8 @@ def _format_context_with_items(
         reasons = ", ".join(m["matched_by"][:3])
         tier_label = str(m.get("tier_label") or "")
         tier_part = f"{tier_label} | " if (tier_label and tier_label != "local") else ""
-        lines = [f"- [{m['entry_id']} | {tier_part}{date_str} | {reasons}] {m['title']}"]
+        heading = f"- [{m['entry_id']} | {tier_part}{date_str} | {reasons}] "
+        lines = [f"{heading}{m['title']}"]
         lines.append(f"  Rule: {m['rule_summary']}")
         res_text = str(m.get("resolution") or "").strip()
         if res_text and res_text != str(m.get("rule_summary") or "").strip():
@@ -2264,12 +2295,20 @@ def _format_context_with_items(
         if len(blocks) > 1 and used + add_len > max_chars:
             break
         if len(blocks) == 1 and used + add_len > max_chars:
-            avail = max(80, max_chars - used - 1)
-            entry_block = entry_block[:avail].rstrip()
+            if exact:
+                clipped = _exact_clip(heading, entry_block, str(m["title"] or ""), max_chars - used - 1)
+                if clipped is None:
+                    break
+                entry_block = clipped
+            else:
+                avail = max(80, max_chars - used - 1)
+                entry_block = entry_block[:avail].rstrip()
         blocks.append(entry_block)
         delivered.append(m)
         used += 1 + len(entry_block)
 
+    if exact and not delivered:
+        return "", []
     return "\n".join(blocks), delivered
 
 
@@ -2351,6 +2390,29 @@ def _load_quarantined_keys(repo_root: Path) -> set[str]:
             if isinstance(ckey, str) and ckey:
                 out.add(ckey.lower())
     return out
+
+
+def excluded_match(
+    eid: str, sid: str, ckey: str, row: Any, cand: dict[str, Any], **extra: Any
+) -> dict[str, Any]:
+    """An already-shown lesson that matched this query, with its reasons.
+
+    Kept apart from the display results and never cut by ``max_results``, so a caller
+    can still tell which already-shown lessons matched (and why) however many new
+    lessons outrank them.
+    """
+    matched_by = list(cand["matched_anchors"])
+    if cand.get("matched_terms", 0) > 0:
+        matched_by.append(f"terms:{cand['matched_terms']}")
+    return {
+        "entry_id": eid,
+        "stable_id": sid,
+        "canonical_key": ckey,
+        "title": row["title"],
+        "rule_summary": row["rule_summary"],
+        "matched_by": matched_by,
+        **extra,
+    }
 
 
 def query_index(
@@ -2642,6 +2704,7 @@ def query_index(
         suppressed_excluded = 0
         excluded_matched_ids: list[str] = []
         excluded_matched_keys: list[str] = []
+        excluded_matches: list[dict[str, Any]] = []
         scored: list[dict[str, Any]] = []
         for eid, cand in candidates.items():
             row = cand["row"]
@@ -2702,6 +2765,7 @@ def query_index(
                         if not (liveness == "missing_target" and not has_strong):
                             suppressed_excluded += 1
                             excluded_matched_ids.append(eid)
+                            excluded_matches.append(excluded_match(eid, sid, ckey, row, cand))
                             if ckey:
                                 excluded_matched_keys.append(ckey)
                 else:
@@ -2730,6 +2794,7 @@ def query_index(
                     ):
                         suppressed_excluded += 1
                         excluded_matched_ids.append(eid)
+                        excluded_matches.append(excluded_match(eid, sid, ckey, row, cand))
                         if ckey:
                             excluded_matched_keys.append(ckey)
                 continue
@@ -2858,6 +2923,7 @@ def query_index(
             "suppressed_excluded": suppressed_excluded,
             "excluded_matched_ids": excluded_matched_ids,
             "excluded_matched_keys": excluded_matched_keys,
+            "excluded_matches": excluded_matches,
             "matches": delivered_top,
             "formatted_context": formatted,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),

@@ -282,33 +282,23 @@ def _neutralize_tags(text: str) -> str:
 _SELECT_ALL_CHARS = 1_000_000
 
 
-def _lesson_line_whole(body: str, entry_id: str) -> bool:
-    """The lesson's own line survived formatting: its id, the bracket, and some text after."""
-    pat = rf"^- \[{re.escape(entry_id)} \|[^\]\n]*\] \S"
-    return re.search(pat, body, re.MULTILINE) is not None
-
-
 def _fit_recall(
     items: list[dict[str, Any]], cap: int, *, detail_level: str
 ) -> tuple[str, list[dict[str, Any]]]:
     """Injected recall text and the lessons it really carries, all within ``cap``.
 
-    The "project notes" frame is reserved before the lessons are laid out, and the text
-    is never clipped afterwards: a lesson counts as shown only if its line is in the
-    output, so a lesson cut to nothing is never recorded as shown (or blamed).
-    Tag openers are neutralized at the same length, so the caps hold.
+    The "project notes" frame is reserved before the lessons are laid out. The formatter
+    (in exact mode) never exceeds the room left and returns only the lessons whose
+    heading and some title text it emitted, so a lesson cut to nothing is never recorded
+    as shown (or blamed). Tag openers are neutralized at the same length, so caps hold.
     """
     room = cap - len(RECALL_DATA_FRAME) - 1
-    n = len(items)
-    while n > 0 and room > 0:
-        body, delivered = mi._format_context_with_items(items[:n], room, detail_level=detail_level)
-        text = f"{RECALL_DATA_FRAME}\n{_neutralize_tags(body)}"
-        if delivered and len(text) <= cap and all(
-            _lesson_line_whole(body, str(m.get("entry_id") or "")) for m in delivered
-        ):
-            return text, delivered
-        n = min(n, len(delivered)) - 1
-    return "", []
+    if not items or room <= 0:
+        return "", []
+    body, delivered = mi._format_context_with_items(items, room, detail_level=detail_level, exact=True)
+    if not delivered:
+        return "", []
+    return f"{RECALL_DATA_FRAME}\n{_neutralize_tags(body)}", delivered
 
 
 def _enclosing_session_repo(cwd: Path, session_id: str) -> Path | None:
@@ -3071,13 +3061,12 @@ def run_active_recall(
             include_quarantined=confirmed_error,
         )
 
-    # One query, with no display limit and without the session's exclusions: every
-    # candidate comes back with its match reasons, including lessons already shown (the
-    # exclusions are applied here). The ranking does not depend on exclusions, so the
-    # first `max_results` lessons not yet shown are the ones an excluding query returns.
-    n_query = max(50, max_results + len(exclude_keys))
+    # One query, with no display limit. The index applies the session's exclusions in
+    # each tier, before any cross-tier title dedupe, and reports the already-shown lessons
+    # that matched apart from the results, with their reasons and never cut by the result
+    # limit: every candidate's reasons come from this one query.
     try:
-        qres = _query([], n_query, _SELECT_ALL_CHARS)
+        qres = _query(exclude_keys, max_results, _SELECT_ALL_CHARS)
     except ValueError:
         # Symlink violation inside .living or .mycelium -> fail-open silent
         return {
@@ -3097,23 +3086,10 @@ def run_active_recall(
             str(m.get("stable_id") or m.get("entry_id") or ""),
         )
 
-    excl_lower = {str(k).lower() for k in exclude_keys}
-    excl_upper = {str(k).upper() for k in exclude_keys}
-
-    def _already_shown(m: dict[str, Any]) -> bool:
-        # The same identities the index's own exclusion honours: canonical key, and for
-        # this repository's lessons (or bare global `G-` ids) the display or stable id.
-        if _item_key(m).lower() in excl_lower:
-            return True
-        tier = str(m.get("tier") or "local")
-        eid = str(m.get("entry_id") or "")
-        sid = str(m.get("stable_id") or "")
-        if tier == "local":
-            return eid.upper() in excl_upper or bool(sid and sid.lower() in excl_lower)
-        return tier == "global" and eid.upper().startswith("G-") and eid.upper() in excl_upper
-
     candidates = [m for m in (qres.get("matches") or []) if isinstance(m, dict) and m.get("entry_id")]
-    fresh: list[dict[str, Any]] = []
+    excluded_matches = [
+        m for m in (qres.get("excluded_matches") or []) if isinstance(m, dict) and m.get("entry_id")
+    ]
     deduped_ids: list[str] = [
         str(eid) for eid in (qres.get("excluded_matched_ids") or []) if isinstance(eid, str) and eid
     ]
@@ -3121,14 +3097,7 @@ def run_active_recall(
         str(k) for k in (qres.get("excluded_matched_keys") or []) if isinstance(k, str) and k
     ]
     deduped_cnt = int(qres.get("suppressed_excluded", 0))
-    for m in candidates:
-        if _already_shown(m):
-            deduped_ids.append(str(m["entry_id"]))
-            deduped_keys.append(_item_key(m))
-            deduped_cnt += 1
-        else:
-            fresh.append(m)
-    selected = fresh[:max_results] if max_results > 0 else fresh
+    selected = candidates[:max_results] if max_results > 0 else candidates
 
     # Note: Re-check lock-serialized state before finalizing matches to prevent parallel
     # race duplicates across simultaneous tool calls in the same session.
@@ -3147,7 +3116,7 @@ def run_active_recall(
     error_matched: set[str] = set()
     if confirmed_error:
         err_sig = extract_error_signature(parsed["error"])
-        for m in candidates:
+        for m in [*candidates, *excluded_matches]:
             if _matched_error(m, err_sig):
                 error_matched.add(_item_key(m).lower())
 

@@ -1170,6 +1170,7 @@ def query_global_index(
         suppressed_scope = 0
         excluded_matched_ids: list[str] = []
         excluded_matched_keys: list[str] = []
+        excluded_matches: list[dict[str, Any]] = []
         scored: list[dict[str, Any]] = []
 
         for eid, cand in candidates.items():
@@ -1240,6 +1241,9 @@ def query_global_index(
                 if has_any_anchor or (mode == "turn" and matched_core >= 2):
                     suppressed_excluded += 1
                     excluded_matched_ids.append(eid)
+                    excluded_matches.append(
+                        mi.excluded_match(eid, sid, ckey, row, cand, tier="global", domain=row["domain"])
+                    )
                     if ckey:
                         excluded_matched_keys.append(ckey)
                 continue
@@ -1340,6 +1344,7 @@ def query_global_index(
             "matches": top,
             "excluded_matched_ids": excluded_matched_ids,
             "excluded_matched_keys": excluded_matched_keys,
+            "excluded_matches": excluded_matches,
             "suppressed_excluded": suppressed_excluded,
             "suppressed_superseded": suppressed_superseded,
             "suppressed_unreviewed": suppressed_unreviewed,
@@ -1575,6 +1580,12 @@ def query_federated(
     excluded_matched: list[str] = list(res_local.get("excluded_matched_ids") or [])
     excluded_keys: list[str] = list(res_local.get("excluded_matched_keys") or [])
     suppressed_excl = int(res_local.get("suppressed_excluded", 0))
+    # Already-shown lessons that matched, with their reasons, from every tier. Exclusions
+    # apply inside each tier, before the cross-tier title dedupe below, so an unseen
+    # parent or global twin of a shown local lesson still comes through.
+    excluded_matches: list[dict[str, Any]] = [
+        {**m, "tier": "local"} for m in (res_local.get("excluded_matches") or []) if isinstance(m, dict)
+    ]
     suppressed_sup = int(res_local.get("suppressed_superseded", 0))
 
     has_portable_signal = bool((prompt or "").strip() or (command or "").strip() or (error or "").strip())
@@ -1636,6 +1647,16 @@ def query_federated(
                 pck = mi.make_canonical_key("parent", parent_name, psid)
                 if pck not in excluded_keys:
                     excluded_keys.append(pck)
+            for em in p_res.get("excluded_matches") or []:
+                if not isinstance(em, dict):
+                    continue
+                psid = str(em.get("stable_id") or em.get("entry_id") or "")
+                excluded_matches.append({
+                    **em,
+                    "tier": "parent",
+                    "domain": parent_name,
+                    "canonical_key": mi.make_canonical_key("parent", parent_name, psid),
+                })
             suppressed_excl += int(p_res.get("suppressed_excluded", 0))
             suppressed_sup += int(p_res.get("suppressed_superseded", 0))
 
@@ -1681,6 +1702,7 @@ def query_federated(
                 for dk in g_res.get("excluded_matched_keys") or []:
                     if dk not in excluded_keys:
                         excluded_keys.append(dk)
+                excluded_matches += [m for m in (g_res.get("excluded_matches") or []) if isinstance(m, dict)]
                 suppressed_excl += int(g_res.get("suppressed_excluded", 0))
                 suppressed_sup += int(g_res.get("suppressed_superseded", 0))
             except Exception as exc:
@@ -1734,6 +1756,7 @@ def query_federated(
         "matches": delivered_top,
         "excluded_matched_ids": excluded_matched,
         "excluded_matched_keys": excluded_keys,
+        "excluded_matches": excluded_matches,
         "suppressed_excluded": suppressed_excl,
         "suppressed_superseded": suppressed_sup,
         "formatted_context": formatted,
