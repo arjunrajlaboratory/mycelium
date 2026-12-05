@@ -306,12 +306,28 @@ def test_the_text_after_a_quoted_name_tells_two_errors_apart(repo, lesson: str) 
     assert fail_twice_with(r, "s-used", label_traceback(LABEL_USED)).get("L-1") != "post_injection_error"
 
 
+def test_a_conjunction_before_another_quoted_value_is_part_of_the_message() -> None:
+    """Cut at 'batch', the anchor also matched the error about 'schema'."""
+    mode = "ValueError: invalid 'batch' when 'mode' is strict"
+    schema = "ValueError: invalid 'batch' when 'schema' is strict"
+    (anchor,) = errors(f"The loader raises {mode}. Set the mode first.")
+    assert anchor == mode.lower()
+    assert mi.error_text_contains(mode.lower(), anchor)
+    assert not mi.error_text_contains(schema.lower(), anchor)
+
+
 @pytest.mark.parametrize("lesson,anchor", [
     # A code span is the lesson's own copy of the error: kept whole, prose words and all.
     ("Python stops with `KeyError: 'batch' if missing` here.", "keyerror: 'batch' if missing"),
     # In prose, words that may be more of the message keep the anchor whole.
     ("A KeyError: 'batch' was not found here", "keyerror: 'batch' was not found here"),
     ("A KeyError: 'batch', which means the manifest is old", "keyerror: 'batch'"),
+    # A comma and advice after the value is the lesson talking.
+    ("The loader hit KeyError: 'batch', so regenerate the manifest.", "keyerror: 'batch'"),
+    ("The loader hit KeyError: 'batch', then stopped.", "keyerror: 'batch'"),
+    ("The loader hit KeyError: 'batch', because the manifest is old.", "keyerror: 'batch'"),
+    # A conjunction with no quoted value after it is the lesson too.
+    ("A KeyError: 'batch' if the manifest is old", "keyerror: 'batch'"),
 ])
 def test_only_clear_explanation_ends_an_anchor_at_a_quoted_value(lesson: str, anchor: str) -> None:
     assert errors(lesson) == [anchor]

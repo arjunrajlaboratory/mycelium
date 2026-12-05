@@ -44,7 +44,8 @@ import markdown_fences as fences  # noqa: E402
 # m8: ... and keeps the details that are part of the message (from 'alpha', quoted paths).
 # m9: ... and ends at a quoted value that the lesson's prose follows ('batch' means ...).
 # m10: ... only when clear explanation follows it, and an error in a code span stays whole.
-SCHEMA_VERSION = "m10"
+# m11: ... or a comma and advice; a conjunction before another quoted value is the message's.
+SCHEMA_VERSION = "m11"
 
 
 def _norm_title_id(title: str) -> str:
@@ -279,12 +280,19 @@ _ERROR_PROSE_BOUNDARY_RE = re.compile(
 # message (see _error_anchor). Message words ("is", "was", "has", "must", "object", "not",
 # "to", "before", "after", "prior") are not here: "name 'label' is assigned to before global
 # declaration" and "name 'label' is used prior to global declaration" are different errors.
+# A comma and advice ("'batch', so regenerate it") or explanation ("'batch' means ...") always
+# ends the message; a conjunction ("when", "if") does only when no quoted value follows it, since
+# "invalid 'batch' when 'mode' is strict" and "... when 'schema' is strict" are different errors.
 _PROSE_AFTER_VALUE_RE = re.compile(
-    r",?\s+(?:means?|meant|meaning|which|happens|indicates|implies|signals|suggests|tells|shows|"
-    r"appears|occurs|arises|comes|usually|typically|often|whenever|when|because|if|unless|"
+    r",\s*(?:so|which|because|then)\b"
+    r"|,?\s+(?:means?|meant|meaning|which|happens|indicates|implies|signals|suggests|tells|shows|"
+    r"appears|occurs|arises|comes|usually|typically|often|"
     r"(?:is|was|gets|got)\s+(?:raised|thrown|caused|reported|printed))\b",
     re.IGNORECASE,
 )
+_CONJUNCTION_AFTER_VALUE_RE = re.compile(r",?\s+(?:whenever|when|because|if|unless)\b", re.IGNORECASE)
+# Up to four words, then another quoted or bracketed value: still the message.
+_QUOTED_CONTINUATION_RE = re.compile(r",?\s*(?:->\s*)?(?:[^\s'\"\[(]+\s+){0,4}['\"\[(]")
 
 
 def _quoted_spans(text: str) -> list[tuple[int, int]] | None:
@@ -343,7 +351,9 @@ def _error_anchor(text: str, literal: bool = False) -> str:
             stop = end + 1
             while stop < len(message) and message[stop] in ")]}":
                 stop += 1
-            if _PROSE_AFTER_VALUE_RE.match(message, stop):
+            if _PROSE_AFTER_VALUE_RE.match(message, stop) or (
+                    _CONJUNCTION_AFTER_VALUE_RE.match(message, stop)
+                    and not _QUOTED_CONTINUATION_RE.match(message, stop)):
                 message = message[:stop]
                 break
         for cut in _ERROR_PROSE_BOUNDARY_RE.finditer(message):
