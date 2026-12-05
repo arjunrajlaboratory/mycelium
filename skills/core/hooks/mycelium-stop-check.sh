@@ -328,8 +328,9 @@ fi
 # Release whatever the state call takes even if this hook is killed while it
 # waits: the lifecycle lock is recorded before any wait for the session lock.
 # Both releases do nothing for a lock that was never taken. Recall attribution
-# runs after them, so it never holds up another lifecycle hook.
-trap 'mycelium_release_session_lock; mycelium_release_stop_lock; _mycelium_codex_active_recall_stop' EXIT
+# runs after them, so it never holds up another lifecycle hook. The note-cache
+# lock (mycelium_emit_accepted_stop) is released too if the hook dies holding it.
+trap '${_MYCELIUM_NOTE_CACHE_LOCK:+mycelium_release_note_cache_lock}; mycelium_release_session_lock; mycelium_release_stop_lock; _mycelium_codex_active_recall_stop' EXIT
 if ! mycelium__state "$REPO_ROOT" "$INPUT" "${_STOP_OPS[@]}"; then
   _STOP_FAILED="$MYCELIUM__STATE_FAILED"
   mycelium__state_release_held
@@ -600,6 +601,14 @@ mycelium_emit_accepted_stop() {
   else
     return 0
   fi
+  [[ -n "$ACCESS_NOTE$DECLARED_NOTE" && -n "${MYCELIUM_SHARED_STATE_DIR:-}" ]] || return 0
+  # Accepted Stops of different sessions run this after releasing their
+  # lifecycle locks, so two can read and replace the same note cache at once
+  # and one would drop the other's keys. One shared lock covers both caches;
+  # if it is not free within about two seconds, nothing is remembered and
+  # the note may be named once more.
+  mycelium_acquire_directory_lock "$MYCELIUM_SHARED_STATE_DIR" note-cache.lock \
+    _MYCELIUM_NOTE_CACHE_LOCK 40 2>/dev/null || return 0
   if [[ -n "$ACCESS_NOTE" ]]; then
     mycelium__remember_note_keys \
       "${MYCELIUM_ACCESS_NOTE_HELPER:-$HERE/../scripts/access_note.py}" \
@@ -610,6 +619,16 @@ mycelium_emit_accepted_stop() {
       "${MYCELIUM_DECLARED_NOTE_HELPER:-$HERE/../scripts/declared_note.py}" \
       declared-note-seen.tsv "$DECLARED_NOTE_KEYS"
   fi
+  mycelium_release_note_cache_lock
+  return 0
+}
+_MYCELIUM_NOTE_CACHE_LOCK=""
+# Idempotent: forget the lock before removing it, so the EXIT trap never
+# removes one this hook no longer holds.
+mycelium_release_note_cache_lock() {
+  local lock="$_MYCELIUM_NOTE_CACHE_LOCK"
+  _MYCELIUM_NOTE_CACHE_LOCK=""
+  [[ -z "$lock" ]] || mycelium_release_directory_lock "$lock" 2>/dev/null || true
   return 0
 }
 # Post-tool events of this transaction that a hook could not record (its
