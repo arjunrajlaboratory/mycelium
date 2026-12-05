@@ -205,6 +205,15 @@ These recipes are for development checks. The release lifecycle audit
   PreToolUse handler still needs the App approval check that the review
   checklist requires before it ships.
 
+- **Edits credited by Stop recovery arrive after every command of the turn.**
+  On `agy` an edit's activity often reaches Mycelium only at Stop, so lifecycle
+  code must not read arrival order as step order: a recovered edit once
+  started a fresh work cycle after a decision the agent had already recorded,
+  and Stop said ".living/ not updated" while listing `decisions.md`. The
+  activity tracker's batch mode now never restarts a cycle. To check a live
+  `state` poll, compare when an edit's step joins the `edits` list with its
+  step index.
+
 - **Agents can run it headless.** Install with `tools/antigravity.py install
   --profile cli --destination <ws>/.agents/plugins/mycelium` into a disposable
   workspace, run `doctor --profile cli --destination
