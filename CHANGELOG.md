@@ -112,7 +112,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     the command, an exit-0 re-run of a failed command is logged as a pass, and
     a failure after that pass is neutral for blame.
   - Quarantine counts only the same command failing again after the lesson was
-    shown (or right after a warning before exactly that command), uses net
+    shown (or right after a warning before exactly that command), and only
+    when the lesson matched that failure's error text or signature: a lesson
+    shown because it names the file or command is context, not blame. It uses net
     evidence (failures minus credits), pauses only unprompted pushes, and is
     released with `recall_attribution.py release` (the advisory's
     `tier:store/ID` form works). Only failures since that command's last

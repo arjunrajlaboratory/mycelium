@@ -360,9 +360,13 @@ def evaluate_session(
     # failure that merely shares an error class never counts against a lesson.
     #   proactive_cmd[ckey]  -> [(idx, identity)] PreToolUse injections on a Bash command
     #   error_cmd[ckey]      -> [(idx, identity)] confirmed failures where ckey was shown or re-matched
+    #   blame_cmd[ckey]      -> the subset where ckey matched the error text or signature itself;
+    #                           only these count as blame (a path or command match is context,
+    #                           and rows without a recorded reason never blame)
     #   pass_idx[identity]   -> [idx] passes of that exact command (credited or not)
     proactive_cmd: dict[str, list[tuple[int, str]]] = {}
     error_cmd: dict[str, list[tuple[int, str]]] = {}
+    blame_cmd: dict[str, list[tuple[int, str]]] = {}
     pass_idx: dict[str, list[int]] = {}
     verified_pass_idx: dict[str, list[int]] = {}
 
@@ -392,6 +396,13 @@ def evaluate_session(
         is_confirmed_error_ev = is_error_ev and has_confirmed_failure
         is_command_warning = hook_ev == "PreToolUse" and bool(ident)
 
+        raw_err_keys = ev.get("error_matched_keys")
+        error_matched = (
+            {k.strip().lower() for k in raw_err_keys if isinstance(k, str) and k.strip()}
+            if isinstance(raw_err_keys, list)
+            else set()
+        )
+
         raw_hits = ev.get("injected_hits") or ev.get("hits") or []
         if not raw_hits and ev.get("injected_ids"):
             raw_hits = [{"entry_id": str(eid)} for eid in ev.get("injected_ids") if isinstance(eid, str) and eid]
@@ -409,6 +420,8 @@ def evaluate_session(
                 proactive_cmd.setdefault(ckey, []).append((idx, ident))
             if is_confirmed_error_ev:
                 error_cmd.setdefault(ckey, []).append((idx, ident))
+                if ckey.lower() in error_matched:
+                    blame_cmd.setdefault(ckey, []).append((idx, ident))
 
         if is_command_warning:
             # Already shown earlier this session and re-matched right before this exact command.
@@ -435,11 +448,13 @@ def evaluate_session(
                         {"entry_id": dk, "canonical_key": dk, "_hook_event": hook_ev}
                     )
                 error_cmd.setdefault(dk, []).append((idx, ident))
+                if dk.lower() in error_matched:
+                    blame_cmd.setdefault(dk, []).append((idx, ident))
 
     def _passed_after(identity: str, after_idx: int) -> bool:
         return any(p > after_idx for p in pass_idx.get(identity, []))
 
-    for ckey, errs in error_cmd.items():
+    for ckey, errs in blame_cmd.items():
         by_ident: dict[str, list[int]] = {}
         for ei, ident in errs:
             if ident:

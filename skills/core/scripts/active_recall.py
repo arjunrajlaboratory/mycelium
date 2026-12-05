@@ -2208,6 +2208,16 @@ def _write_pending_payload(
     atomic_write_text(pending_path, json.dumps(payload, indent=2) + "\n", root=repo_root)
 
 
+def _matched_error(match: dict[str, Any], error_signature: str) -> bool:
+    """Did this lesson match the failure's error itself (not only its path or command)?"""
+    if any(str(r).startswith("error:") for r in (match.get("matched_by") or [])):
+        return True
+    if len(error_signature) < 8:
+        return False
+    core = f"{match.get('title') or ''} {match.get('rule_summary') or ''}".lower()
+    return error_signature in re.sub(r"\s+", " ", core)
+
+
 def _record_pending_recovery(
     repo_root: Path,
     state_dir: Path,
@@ -2221,8 +2231,12 @@ def _record_pending_recovery(
     now_iso: str,
     cwd: str | Path | None = None,
     identity: str = "",
+    error_matched_keys: list[str] | None = None,
 ) -> None:
     """Record a pending recovery for the exact failing command (hash only, never its text).
+
+    ``error_matched_keys`` are the lessons that matched this failure's error text or
+    signature (not only its path or command); only those may be blamed for it.
 
     ``command`` must be the whole command, never the truncated query text, and
     ``identity`` the identity the hook computed from it: the re-run, reset and
@@ -2250,9 +2264,16 @@ def _record_pending_recovery(
         if ckey and ckey not in rec_keys:
             rec_keys.append(ckey)
 
+    prev_err = prev.get("error_matched_keys")
+    rec_err_keys = [str(x) for x in prev_err if isinstance(x, str) and x] if isinstance(prev_err, list) else []
+    for ckey in error_matched_keys or []:
+        if ckey and ckey not in rec_err_keys:
+            rec_err_keys.append(ckey)
+
     pending[ident] = {
         "entry_ids": rec_ids,
         "canonical_keys": rec_keys,
+        "error_matched_keys": rec_err_keys,
         "tool_name": tool_name,
         "command_identity": ident,
         "command_fingerprint": command_fingerprint(command, failing_files, repo_root=repo_root, cwd=cwd),
@@ -2803,19 +2824,20 @@ def run_active_recall(
 
     federated_enabled = os.environ.get("MYCELIUM_FEDERATED_RECALL", "0").strip() == "1"
     global_enabled = os.environ.get("MYCELIUM_GLOBAL_RECALL", "0").strip() == "1"
-    try:
+
+    def _query(exclude: list[str], n_results: int) -> dict[str, Any]:
         if federated_enabled or global_enabled:
             import federated_recall as fr
 
-            qres = fr.query_federated(
+            return fr.query_federated(
                 living_dir,
                 mode=parsed["mode"],
                 prompt=parsed["prompt"],
                 files=parsed["files"],
                 command=parsed["command"],
                 error=parsed["error"],
-                exclude_ids=exclude_keys,
-                max_results=max_results,
+                exclude_ids=exclude,
+                max_results=n_results,
                 max_chars=effective_cap,
                 detail_level=detail_level,
                 include_parent=federated_enabled,
@@ -2824,20 +2846,22 @@ def run_active_recall(
                 confirmed_failure=bool(parsed.get("confirmed_failure")),
                 include_quarantined=confirmed_error,
             )
-        else:
-            qres = mi.query_index(
-                living_dir,
-                mode=parsed["mode"],
-                prompt=parsed["prompt"],
-                files=parsed["files"],
-                command=parsed["command"],
-                error=parsed["error"],
-                exclude_ids=exclude_keys,
-                max_results=max_results,
-                max_chars=effective_cap,
-                detail_level=detail_level,
-                include_quarantined=confirmed_error,
-            )
+        return mi.query_index(
+            living_dir,
+            mode=parsed["mode"],
+            prompt=parsed["prompt"],
+            files=parsed["files"],
+            command=parsed["command"],
+            error=parsed["error"],
+            exclude_ids=exclude,
+            max_results=n_results,
+            max_chars=effective_cap,
+            detail_level=detail_level,
+            include_quarantined=confirmed_error,
+        )
+
+    try:
+        qres = _query(exclude_keys, max_results)
     except ValueError:
         # Symlink violation inside .living or .mycelium -> fail-open silent
         return {
@@ -2876,6 +2900,23 @@ def run_active_recall(
     suppressed_sup = int(qres.get("suppressed_superseded", 0))
     query_ms = float(qres.get("elapsed_ms", 0.0))
     db_mode = str(qres.get("db_mode", "disk"))
+
+    # Why each lesson matched this failure. Only a lesson that matched the error text or
+    # its signature may be blamed for it; one matched by path or command alone was shown
+    # for context and says nothing about this failure. Already-shown (deduped) lessons
+    # carry no reasons, so they are re-matched once without the session's exclusions.
+    error_matched: set[str] = set()
+    if confirmed_error:
+        err_sig = extract_error_signature(parsed["error"])
+        reason_items = list(qres.get("matches", []))
+        if deduped_keys:
+            try:
+                reason_items += list(_query([], max(50, len(deduped_keys) + max_results)).get("matches", []))
+            except Exception:
+                pass
+        for m in reason_items:
+            if _matched_error(m, err_sig):
+                error_matched.add(_item_key(m).lower())
 
     status = "hit" if matched_ids else ("deduped" if deduped_cnt > 0 else "miss")
     session_chars_after = total_chars_before
@@ -2971,6 +3012,7 @@ def run_active_recall(
                 # the later pass is never logged and the repeat failure reads as blame.
                 pend_ids = list(dict.fromkeys([*(matched_ids if formatted else []), *deduped_ids]))
                 pend_keys = list(dict.fromkeys([*(matched_keys if formatted else []), *deduped_keys]))
+                err_keys = [k for k in pend_keys if k.lower() in error_matched]
                 if is_error_event and parsed.get("confirmed_failure") and pend_keys:
                     _record_pending_recovery(
                         repo_root,
@@ -2987,6 +3029,7 @@ def run_active_recall(
                         fresh_state["updated_at"],
                         cwd=parsed.get("cwd"),
                         identity=str(parsed.get("command_identity") or ""),
+                        error_matched_keys=err_keys,
                     )
                 _append_telemetry_line(
                     telemetry_path,
@@ -3006,6 +3049,7 @@ def run_active_recall(
                         "injected_keys": matched_keys,
                         "deduped_ids": deduped_ids,
                         "deduped_keys": deduped_keys,
+                        "error_matched_keys": err_keys,
                         "injected_hits": [
                             {
                                 "entry_id": m["entry_id"],

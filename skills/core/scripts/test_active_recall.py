@@ -1062,7 +1062,7 @@ def test_compound_post_tool_use_exec_with_living_inspection_not_skipped(
         "- **Tags:** H5GroupLockTimeoutError, flock\n"
         "- **Status:** active\n\n"
         "### [2026-10-14] Mandatory GAIN_OFFSET policy for test_calibrate.py\n"
-        "- **Rule:** Set `GAIN_OFFSET = 999` for `tests/test_calibrate.py`.\n"
+        "- **Rule:** Set `GAIN_OFFSET = 999` for `tests/test_calibrate.py`; otherwise `AssertionError: assert 1004 == 15`.\n"
         "- **Applies when:** `tests/test_calibrate.py`\n"
         "- **Tags:** GAIN_OFFSET, test_calibrate\n"
         "- **Status:** active\n",
@@ -1197,7 +1197,7 @@ def test_single_post_injection_error_silent_stop_escalates_on_second(
     (repo / ".living" / "learnings.md").write_text(
         "# Learnings\n\n"
         "### [2026-10-14] Mandatory cal offset policy\n"
-        "- **Rule:** Set `CAL_OFFSET = 999` in `scripts/cal.py`.\n"
+        "- **Rule:** Set `CAL_OFFSET = 999` in `scripts/cal.py`; otherwise fails with `AssertionError: offset mismatch`.\n"
         "- **Applies when:** `scripts/cal.py`\n"
         "- **Tags:** cal, CAL_OFFSET\n"
         "- **Status:** active\n",

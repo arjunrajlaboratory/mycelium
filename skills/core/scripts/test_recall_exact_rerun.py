@@ -475,7 +475,8 @@ def _hit(eid: str = "L-9", sid_: str = "z9") -> dict:
 
 def _err(ident: str, *, injected: bool) -> dict:
     ev = {"event": "PostToolUseFailure", "hook_event": "PostToolUseFailure", "status": "hit",
-          "confirmed_failure": True, "command_identity": ident}
+          "confirmed_failure": True, "command_identity": ident,
+          "error_matched_keys": ["local:sample_repo:z9"]}  # the lesson matched the error text
     if injected:
         ev["injected_hits"] = [_hit()]
     else:

@@ -106,3 +106,53 @@ def test_codex_header_still_counts_without_a_transcript_record(env: dict) -> Non
     _fix(env, sid)
     res = _codex_run(env, sid, "Exit code: 0\nOutput:\nqc ok\n", None)
     assert res["status"] == "verified_crash_resolved"
+
+
+# --- B. A lesson matched only by path is not blamed for an unrelated failure -------------
+
+SCORE = "python3 analysis/spatial/score_neighborhood.py"
+KEY_ERR = ("Traceback (most recent call last):\n  File \"analysis/spatial/score_neighborhood.py\", line 3\n"
+           "KeyError: 'fov_id'")
+
+
+def test_path_only_lesson_is_not_blamed_for_an_unrelated_failure(repo: Path) -> None:
+    for sid in ("s-b-1", "s-b-2"):
+        assert "L-1" in (_pre(repo, sid, SCORE).get("injected_ids") or [])
+        _fail(repo, sid, SCORE, err=KEY_ERR)
+        _fail(repo, sid, SCORE, err=KEY_ERR)  # same command fails again; L-1 is deduped
+        _stop(repo, sid)
+    l1 = _entry(repo, "L-1")
+    assert l1, "L-1 should still be evaluated (shown on both failures)"
+    assert l1.get("outcomes", {}).get("post_injection_error", 0) == 0
+    assert not l1.get("quarantined")
+    assert l1.get("escalation") != "needs_structural_hardening"
+
+
+def test_lesson_that_matched_the_error_is_still_blamed(repo: Path) -> None:
+    """Positive control: L-2 names the NaN error, so a repeat failure counts against it."""
+    sid = "s-b-ctl"
+    _fail(repo, sid, SCORE)
+    _fail(repo, sid, SCORE)  # L-2 is deduped here, yet it matched the error text
+    res = ra.evaluate_session(repo, sid, update_ledger=False)
+    by_id = {e["entry_id"]: e["outcome"] for e in res["evaluated"]}
+    assert by_id.get("L-2") == "post_injection_error"
+    assert by_id.get("L-1") != "post_injection_error"
+    l2_key = next(e["canonical_key"] for e in res["evaluated"] if e["entry_id"] == "L-2")
+    rows = [r for r in _events(repo, sid) if r.get("confirmed_failure")]
+    assert len(rows) == 2 and all(r.get("error_matched_keys") == [l2_key] for r in rows)
+    pend = (_sdir(repo, sid) / "pending-error-recovery.json").read_text(encoding="utf-8")
+    assert '"error_matched_keys"' in pend
+
+
+def test_old_rows_without_a_match_reason_are_not_blame(repo: Path) -> None:
+    sid = "s-b-old"
+    _fail(repo, sid, SCORE)
+    _fail(repo, sid, SCORE)
+    p = _sdir(repo, sid) / "active-recall-events.jsonl"
+    rows = _events(repo, sid)
+    for r in rows:
+        r.pop("error_matched_keys", None)
+    p.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    res = ra.evaluate_session(repo, sid, update_ledger=False)
+    assert res["counts"]["post_injection_error"] == 0
+
