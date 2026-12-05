@@ -1551,15 +1551,64 @@ def _dispatch(event, payload, plugin_root, host):
                 return bool(rec.get("tool_error") and is_command(rec) and (
                     not rec_cwd(rec) or contained_root(rec_cwd(rec), roots) in (None, root)))
 
+            def recall_cursor(key):
+                """One recall cursor of this work cycle (the highest step of a kind offered), or None."""
+                value = turn.get(key)
+                return value if integer(value) else None
+
+            def advance_cursor(key, step):
+                turn[key] = max(step, recall_cursor(key) if recall_cursor(key) is not None else step)
+
             def recall_mark():
                 """The highest step of this work cycle already offered to recall, of any kind.
 
-                Nothing at or below it is ever forwarded: recall would see it out of order, and
+                No edit at or below it is ever forwarded: recall would see it out of order, and
                 an edit verified only later must never land between a failure and its re-run.
+                A command's own result is tracked by its step instead (`result_offered`).
                 """
-                return max([user_step] + [int(turn[key]) for key in (
-                    "active_recall_edit_step", "active_recall_pass_step", "active_recall_err_step")
-                    if turn.get(key) is not None])
+                return max([user_step] + [c for c in (recall_cursor(key) for key in (
+                    "active_recall_edit_step", "active_recall_pass_step", "active_recall_err_step"))
+                    if c is not None])
+
+            def result_floor():
+                """Steps at or below this have had their command results offered (or never will)."""
+                floor = turn.get("active_recall_result_floor")
+                if integer(floor):
+                    return floor
+                # A work cycle begun before results were tracked: its cursors stand in.
+                return max([user_step] + [c for c in (recall_cursor("active_recall_err_step"),
+                                                      recall_cursor("active_recall_pass_step")) if c is not None])
+
+            def result_steps():
+                steps = turn.get("active_recall_result_steps")
+                return {s for s in steps if integer(s)} if isinstance(steps, list) else set()
+
+            def result_offered(step):
+                """Whether this command step's own final result already reached recall.
+
+                Tracked per step, not by the mark: a command still running when a later step
+                was offered (an async run) must still have its failure looked up when it ends.
+                """
+                return step <= result_floor() or step in result_steps()
+
+            def offer_result(step):
+                floor = result_floor()
+                steps = sorted(s for s in result_steps() | {step} if s > floor)
+                if len(steps) > RECALL_COMMANDS_MAX:
+                    floor, steps = steps[-RECALL_COMMANDS_MAX - 1], steps[-RECALL_COMMANDS_MAX:]
+                turn["active_recall_result_floor"] = floor
+                turn["active_recall_result_steps"] = steps
+
+            def recall_result(rec):
+                """'fail' or 'pass' for a command result recall still has to see, else None."""
+                step = int(rec["step_index"])
+                if step <= user_step or result_offered(step):
+                    return None
+                if recall_failure(rec):
+                    return "fail"
+                if rec.get("command_pass") and rec_command(rec) and failed_before(rec):
+                    return "pass"
+                return None
 
             def finished_before(edit_entry, rec):
                 """Whether a verified edit is shown to have finished before a re-run started.
@@ -1621,10 +1670,10 @@ def _dispatch(event, payload, plugin_root, host):
                     lower = recall_mark()
                     if app and event != "Stop":  # Stop's own recovery ran before this
                         due = [int(r["step_index"]) for r in records
-                               if lower < int(r["step_index"]) <= upper + 1 and (recall_failure(r) or (
-                                   r.get("command_pass") and rec_command(r) and failed_before(r)))]
+                               if int(r["step_index"]) <= upper + 1 and recall_result(r)]
                         if due:
                             recover_recall_edits(lower, min(upper, max(due)))
+                    edited_through = recall_cursor("active_recall_edit_step")
                     steps = []
                     for step_key, entry in recall_edits(state).items():
                         step = int(step_key)
@@ -1632,12 +1681,14 @@ def _dispatch(event, payload, plugin_root, host):
                             steps.append((step, "edit", entry))
                     for rec in records:
                         step = int(rec["step_index"])
-                        if not lower < step <= upper:
-                            continue
-                        if recall_failure(rec):
-                            steps.append((step, "fail", rec))
-                        elif rec.get("command_pass") and rec_command(rec) and failed_before(rec):
-                            steps.append((step, "pass", rec))
+                        kind = recall_result(rec) if step <= upper else None
+                        if kind == "pass" and edited_through is not None and edited_through > step:
+                            # An async re-run that passed after a later edit already reached
+                            # recall: it started before that edit, so it is never its fix.
+                            # Closed here unoffered, as Claude leaves a background run.
+                            offer_result(step)
+                        elif kind:
+                            steps.append((step, kind, rec))
                     # An edit reaches recall before a re-run only if it finished before the
                     # re-run started; otherwise right after it, so it still counts for later
                     # re-runs. Before a failure, every edit held so far goes first.
@@ -1686,8 +1737,10 @@ def _dispatch(event, payload, plugin_root, host):
                                 })
                         except Exception:
                             pass
-                        turn[{"edit": "active_recall_edit_step", "fail": "active_recall_err_step",
-                              "pass": "active_recall_pass_step"}[kind]] = step
+                        advance_cursor({"edit": "active_recall_edit_step", "fail": "active_recall_err_step",
+                                        "pass": "active_recall_pass_step"}[kind], step)
+                        if kind != "edit":
+                            offer_result(step)
                 except Exception:
                     pass
 
@@ -1749,10 +1802,11 @@ def _dispatch(event, payload, plugin_root, host):
                         except Exception:
                             pass
                 if recall_enabled:
-                    min_err_step = recall_mark()
-                    err_rec = next((r for r in reversed(records)
-                                    if min_err_step < int(r["step_index"]) <= boundary and recall_failure(r)),
-                                   None)
+                    # The latest failure whose result recall has not seen, an async run's
+                    # included even when later steps were offered while it ran.
+                    err_rec = max((r for r in records
+                                   if int(r["step_index"]) <= boundary and recall_result(r) == "fail"),
+                                  key=lambda r: int(r["step_index"]), default=None)
                     # Edits, passes and earlier failures before the latest failure go first, so
                     # the order matches the transcript.
                     forward_recall_steps(int(err_rec["step_index"]) - 1 if err_rec is not None else boundary)
@@ -1786,7 +1840,8 @@ def _dispatch(event, payload, plugin_root, host):
                                 _err_payload["tool_name"] = "Bash"
                                 _err_payload["tool_input"] = {"command": rec_command(err_rec)}
                             _ar_err = _ar.run_active_recall(_err_payload)
-                            turn["active_recall_err_step"] = err_rec["step_index"]
+                            advance_cursor("active_recall_err_step", int(err_rec["step_index"]))
+                            offer_result(int(err_rec["step_index"]))
                             _ar_err_ctx = context(_ar_err.get("hook_output") or {})
                             if _ar_err_ctx and _ar_err_ctx not in turn["context"]:
                                 turn["context"].append(_ar_err_ctx)
