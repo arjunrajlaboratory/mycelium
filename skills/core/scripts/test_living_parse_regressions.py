@@ -189,6 +189,34 @@ def test_title_weight_applies_to_the_title_column(tmp_path: Path) -> None:
     assert scores["Zorblax layer handling"] / scores["Plot styling notes"] > 1.5
 
 
+def test_query_index_ranks_by_the_intended_column_weights(tmp_path: Path) -> None:
+    """The weights decide the order `query_index` returns.
+
+    A title match cannot show the shift: the heading is also in the body, so it
+    scores title + body = 3.0 + 1.0 with the right weights and 2.0 + 2.0 with
+    the shifted ones, and the title bonus keeps it first either way. An anchor
+    match against a tags match does show it. Each term also sits in the body.
+    Right weights: anchors 2.5 + body 1.0 beat tags 2.0 + body 1.0. Shifted
+    weights gave anchors 1.0 + body 2.0 against tags 2.5 + body 2.0, so the
+    tags entry ranked first.
+    """
+    filler = "".join(
+        f"### [2024-02-{i + 1:02d}] Other {i}\n**Rule**: unrelated topic number {i} on reviewers.\n\n" for i in range(10)
+    )
+    living = _living(
+        tmp_path,
+        learnings=(
+            "# Learnings\n\n"
+            "### [2024-01-01] Plot styling notes\n**Rule**: Use the lab palette for every figure.\n"
+            "**Tags**: zorblax, quuxify, frobnicate\n\n"
+            "### [2024-01-02] Figure export notes\n**Rule**: Export every figure as vector PDF.\n"
+            "**Applies when**: `zorblax_quuxify_frobnicate.py` runs.\n\n" + filler
+        ),
+    )
+    res = mi.query_index(living, prompt="zorblax quuxify frobnicate", max_results=10, min_score=0.0)
+    assert [m["title"] for m in res["matches"]] == ["Figure export notes", "Plot styling notes"]
+
+
 # 5. The writer closes a fence left open at the end of the file.
 @pytest.mark.parametrize(
     "tail",
