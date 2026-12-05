@@ -572,6 +572,52 @@ def record_finding(
     }
 
 
+_PRIVATE_GLOBAL_REASONS = {
+    "absolute_path": "it names a filesystem path or a non-public URL",
+    "names_a_project": "it names this project",
+}
+
+
+def _current_project_names(start: Path) -> list[str]:
+    """Names of the projects around ``start``: every enclosing directory with a
+    `.living/`, and the main checkout of a worktree among them."""
+    import federated_recall as fr
+
+    names: list[str] = []
+    home = Path.home().resolve()
+    here = start.resolve()
+    for directory in (here, *here.parents):
+        if directory == home:
+            break
+        if not (directory / ".living").is_dir():
+            continue
+        names.append(directory.name)
+        main = fr._claude_worktree_main(directory)
+        if main is not None:
+            names.append(main.name)
+        common = fr._git_common_dir(directory)
+        if common is not None and common.name == ".git":
+            names.append(common.parent.name)
+    return list(dict.fromkeys(n for n in names if n))
+
+
+def refuse_private_global_text(fields: list[str], project_names: list[str]) -> None:
+    """Raise ValueError when text bound for the shared global store names a
+    filesystem path, a non-public URL or one of ``project_names``.
+
+    The same check promotion applies (federated_recall), so an entry an agent
+    writes directly cannot carry what a promoted one may not.
+    """
+    import federated_recall as fr
+
+    reason = fr._private_text_reason("\n".join(f for f in fields if f), project_names)
+    if reason:
+        raise ValueError(
+            f"refusing to write to the global store: {_PRIVATE_GLOBAL_REASONS.get(reason, reason)} "
+            f"({reason}). Describe the pattern and its evidence generically, then record again."
+        )
+
+
 def record_global_learning(
     global_dir: Path | None = None,
     *,
@@ -983,6 +1029,12 @@ def main() -> None:
             if not res["valid"] or (args.strict and res["warning_count"] > 0):
                 sys.exit(1)
         elif args.cmd == "global":
+            # Agents write the shared store through this command, so it refuses
+            # what promotion refuses before anything is written.
+            refuse_private_global_text(
+                [args.title, args.what, args.evidence, args.when_useful, args.scope, args.promoted_by, *args.tags],
+                _current_project_names(Path.cwd()),
+            )
             res = record_global_learning(
                 args.global_dir,
                 domain=args.domain,
