@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -349,3 +352,243 @@ def test_portability_generic_project_scope_windows_path_and_hash_parent(
         include_global=False,
     )
     assert any(m.get("tier") == "parent" for m in fed["matches"])
+
+
+# --- Promotion privacy, sibling opt-in, worktree parents, global dir ------------------
+
+_PROMO_RULE = "Always pass `timeout=15` to `requests.get` so stalled sockets cannot hang batch workers."
+_PROMO_TITLE = "Pass timeout to requests get helpers in batch workers"
+
+
+def _promo_learning(title: str, rule: str) -> str:
+    return (
+        f"### [2026-11-10] {title}\n"
+        "- **Category:** gotcha\n"
+        f"- **Rule:** {rule}\n"
+        "- **Tags:** requests, timeout\n\n"
+    )
+
+
+def _promo_project(root: Path, name: str, title: str, rule: str) -> None:
+    living = root / name / ".living"
+    living.mkdir(parents=True, exist_ok=True)
+    (living / "decisions.md").write_text("# Decisions\n", encoding="utf-8")
+    (living / "learnings.md").write_text("# Learnings\n\n" + _promo_learning(title, rule), encoding="utf-8")
+
+
+def _two_sibling_lab(tmp_path: Path, alpha_rule: str = _PROMO_RULE) -> Path:
+    root = tmp_path / "lab"
+    _promo_project(root, "alphaproj", _PROMO_TITLE, alpha_rule)
+    _promo_project(
+        root,
+        "betaproj",
+        "Pass timeout to requests get helpers in batch workers jobs",
+        "Set `timeout=15` on every `requests.get` call; a dead server otherwise blocks the scraper.",
+    )
+    return root
+
+
+@pytest.fixture()
+def isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("MYCELIUM_KNOWLEDGE_DIR", raising=False)
+    monkeypatch.delenv("MYCELIUM_GLOBAL_KNOWLEDGE_DIR", raising=False)
+    monkeypatch.delenv("MYCELIUM_FEDERATED_RECALL", raising=False)
+    monkeypatch.delenv("MYCELIUM_GLOBAL_RECALL", raising=False)
+    return home
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/mnt/clinic/cohort_unpublished/mrn_visits.csv",
+        "~/cohort/mrn_visits.csv",
+        r"C:\cohort\mrn_visits.csv",
+    ],
+)
+def test_cross_project_promotion_refuses_absolute_paths(tmp_path: Path, isolated_home: Path, path: str) -> None:
+    rule = f"Always pass `timeout=15` to `requests.get` when reading {path} so stalled sockets cannot hang batch workers."
+    root = _two_sibling_lab(tmp_path, alpha_rule=rule)
+    gdir = tmp_path / "global"
+    gdir.mkdir()
+    res = fr.apply_promotions(
+        root / "alphaproj", global_dir=gdir, siblings_root=root, include_cross_project=True, confirm=True
+    )
+    written = "".join(p.read_text(encoding="utf-8") for p in gdir.glob("*.md"))
+    assert "mrn_visits" not in written
+    assert res["promoted"] == []
+
+
+def test_cross_project_promotion_writes_counts_not_project_names(tmp_path: Path, isolated_home: Path) -> None:
+    root = _two_sibling_lab(tmp_path)
+    gdir = tmp_path / "global"
+    gdir.mkdir()
+    res = fr.apply_promotions(
+        root / "alphaproj", global_dir=gdir, siblings_root=root, include_cross_project=True, confirm=True
+    )
+    assert len(res["promoted"]) == 1  # positive control: the clean cluster is promoted
+    written = "".join(p.read_text(encoding="utf-8") for p in gdir.glob("*.md"))
+    assert "alphaproj" not in written and "betaproj" not in written
+    assert "2 projects" in written
+
+
+def test_cross_project_promotion_refuses_text_naming_a_sibling(tmp_path: Path, isolated_home: Path) -> None:
+    rule = "Always pass `timeout=15` to `requests.get` in betaproj loaders so stalled sockets cannot hang batch workers."
+    root = _two_sibling_lab(tmp_path, alpha_rule=rule)
+    gdir = tmp_path / "global"
+    gdir.mkdir()
+    res = fr.apply_promotions(
+        root / "alphaproj", global_dir=gdir, siblings_root=root, include_cross_project=True, confirm=True
+    )
+    written = "".join(p.read_text(encoding="utf-8") for p in gdir.glob("*.md"))
+    assert "betaproj" not in written
+    assert [s["reason"] for s in res["skipped_private"]] == ["names_a_project"]
+
+
+def _credited_local_repo(tmp_path: Path, rule: str) -> Path:
+    repo = tmp_path / "clinicstudy"
+    (repo / ".living").mkdir(parents=True)
+    (repo / ".mycelium").mkdir()
+    (repo / ".living" / "learnings.md").write_text("# Learnings\n\n" + _promo_learning(_PROMO_TITLE, rule), encoding="utf-8")
+    (repo / ".living" / "decisions.md").write_text("# Decisions\n", encoding="utf-8")
+    (t,) = [e for e in mi.parse_living_entries(repo / ".living") if e["source_file"] == "learnings"]
+    (repo / ".mycelium" / "recall-ledger.json").write_text(
+        json.dumps({"schema_version": "3", "entries": {t["canonical_key"]: {
+            "canonical_key": t["canonical_key"], "tier": "local", "entry_id": t["entry_id"], "title": t["title"],
+            "verified_crash_resolved": 2, "post_injection_error": 0, "quarantined": False}}}),
+        encoding="utf-8",
+    )
+    return repo
+
+
+def test_local_promotion_omits_project_name_and_refuses_paths(tmp_path: Path, isolated_home: Path) -> None:
+    gdir = tmp_path / "global"
+    gdir.mkdir()
+    clean = _credited_local_repo(tmp_path / "a", _PROMO_RULE)
+    assert len(fr.apply_promotions(clean, global_dir=gdir, confirm=True)["promoted"]) == 1
+    written = "".join(p.read_text(encoding="utf-8") for p in gdir.glob("*.md"))
+    assert "clinicstudy" not in written
+
+    gdir2 = tmp_path / "global2"
+    gdir2.mkdir()
+    leaky = _credited_local_repo(
+        tmp_path / "b", "Always pass `timeout=15` to `requests.get` for /srv/clinic/mrn/visits.csv downloads in batch workers."
+    )
+    res = fr.apply_promotions(leaky, global_dir=gdir2, confirm=True)
+    assert res["promoted"] == []
+    assert "visits.csv" not in "".join(p.read_text(encoding="utf-8") for p in gdir2.glob("*.md"))
+
+
+def test_absolute_path_detector_pairs() -> None:
+    for text in ("/mnt/a/b.csv", "~/x/y", "~bob/x", r"C:\x\y", "C:/x", r"\\host\share\x", "(/var/lib/x)"):
+        assert fr._has_absolute_path(text), text
+    for text in ("and/or", "src/model/fit.py", "https://example.org/a/b", "./rel/x", "s/a/b/", "/tmp", "TCP/IP"):
+        assert not fr._has_absolute_path(text), text
+
+
+def _umbrella_lab(tmp_path: Path) -> Path:
+    root = _two_sibling_lab(tmp_path)
+    (root / ".living").mkdir()
+    (root / ".living" / "learnings.md").write_text("# Learnings\n", encoding="utf-8")
+    (root / ".living" / "decisions.md").write_text("# Decisions\n", encoding="utf-8")
+    return root
+
+
+def test_sibling_scan_needs_federation_opt_in(
+    tmp_path: Path, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _umbrella_lab(tmp_path)
+    gdir = tmp_path / "global"
+    gdir.mkdir()
+    off = fr.scan_promotion_candidates(root / "alphaproj", global_dir=gdir)
+    assert off["cross_project_candidates"] == []
+
+    explicit = fr.scan_promotion_candidates(root / "alphaproj", siblings_root=root, global_dir=gdir)
+    assert len(explicit["cross_project_candidates"]) == 1
+
+    monkeypatch.setenv("MYCELIUM_FEDERATED_RECALL", "1")
+    on = fr.scan_promotion_candidates(root / "alphaproj", global_dir=gdir)
+    assert len(on["cross_project_candidates"]) == 1
+
+
+def _git(*args: str, cwd: Path | None = None, home: Path) -> None:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(HOME=str(home), GIT_CONFIG_NOSYSTEM="1",
+               GIT_AUTHOR_NAME="T", GIT_AUTHOR_EMAIL="t@example.invalid",
+               GIT_COMMITTER_NAME="T", GIT_COMMITTER_EMAIL="t@example.invalid")
+    subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True)
+
+
+def _living_at(path: Path) -> None:
+    (path / ".living").mkdir(parents=True, exist_ok=True)
+    (path / ".living" / "learnings.md").write_text("# Learnings\n", encoding="utf-8")
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+def test_worktree_does_not_read_its_own_main_checkout_as_parent(tmp_path: Path, isolated_home: Path) -> None:
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    _git("init", "-q", "-b", "main", str(proj), home=isolated_home)
+    _living_at(proj)
+    (proj / ".gitignore").write_text(".claude/\n", encoding="utf-8")
+    _git("add", "-A", cwd=proj, home=isolated_home)
+    _git("commit", "-q", "-m", "init", cwd=proj, home=isolated_home)
+    wt = proj / ".claude" / "worktrees" / "feat"
+    _git("worktree", "add", "-q", "-b", "feat", str(wt), cwd=proj, home=isolated_home)
+    assert (wt / ".git").is_file()
+    assert fr.find_parent_living_dirs(wt) == []
+
+
+def test_claude_worktree_layout_without_git_metadata_is_not_a_parent(tmp_path: Path, isolated_home: Path) -> None:
+    proj = tmp_path / "proj"
+    _living_at(proj)
+    wt = proj / ".claude" / "worktrees" / "feat"
+    _living_at(wt)
+    assert fr.find_parent_living_dirs(wt) == []
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+def test_positive_control_nested_clone_in_meta_project_keeps_its_parent(tmp_path: Path, isolated_home: Path) -> None:
+    meta = tmp_path / "meta"
+    meta.mkdir()
+    _git("init", "-q", "-b", "main", str(meta), home=isolated_home)
+    _living_at(meta)
+    child = meta / "child"
+    child.mkdir()
+    _git("init", "-q", "-b", "main", str(child), home=isolated_home)
+    _living_at(child)
+    assert fr.find_parent_living_dirs(child) == [(meta / ".living")]
+
+
+def test_promotion_honours_knowledge_dir_env_when_absent(
+    tmp_path: Path, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _credited_local_repo(tmp_path, _PROMO_RULE)
+    kdir = tmp_path / "custom-knowledge"
+    monkeypatch.setenv("MYCELIUM_KNOWLEDGE_DIR", str(kdir))
+    res = fr.apply_promotions(repo, confirm=True)
+    assert len(res["promoted"]) == 1
+    assert list(kdir.glob("*.md"))
+    assert not (isolated_home / ".mycelium").exists()
+
+
+def test_promotion_refuses_a_knowledge_dir_that_is_not_a_directory(
+    tmp_path: Path, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _credited_local_repo(tmp_path, _PROMO_RULE)
+    kfile = tmp_path / "not-a-dir"
+    kfile.write_text("x", encoding="utf-8")
+    monkeypatch.setenv("MYCELIUM_KNOWLEDGE_DIR", str(kfile))
+    res = fr.apply_promotions(repo, confirm=True)
+    assert res["ok"] is False and res["reason"] == "global_dir_unavailable"
+    assert not (isolated_home / ".mycelium").exists()
+
+
+def test_global_writes_disabled_hint_says_to_ask_the_user(isolated_home: Path, tmp_path: Path) -> None:
+    res = fr.apply_promotions(tmp_path)
+    assert res["reason"] == "global_writes_disabled"
+    assert "ask the user" in res["hint"].lower() and "explicitly" in res["hint"]
+    tri = fr.triage_global_knowledge(tmp_path, apply=True)
+    assert tri["reason"] == "global_writes_disabled" and tri["hint"] == res["hint"]
