@@ -105,3 +105,49 @@ def test_committing_a_file_clean_at_the_baseline_is_still_a_change(tmp_path):
     (repo / "old.txt").write_text("changed in the session\n")
     _git(repo, "commit", "-q", "-am", "session work")
     assert _collect(repo, baseline) == ["old.txt"]
+
+
+def test_an_executable_bit_with_the_same_bytes_is_a_change(tmp_path):
+    repo = _repo(tmp_path)
+    baseline = build_snapshot(repo)
+    (repo / "README.md").chmod(0o755)
+    _git(repo, "add", "README.md")
+    assert _collect(repo, baseline) == ["README.md"]
+    _git(repo, "commit", "-q", "-m", "make it executable")
+    assert _collect(repo, baseline) == ["README.md"]
+
+
+def test_status_flip_reads_are_charged_to_the_budget(tmp_path, monkeypatch):
+    """Past the Stop content budget a status flip is not proven unchanged, so
+    the file counts as changed rather than being read anyway."""
+    repo = _repo(tmp_path)
+    baseline = build_snapshot(repo)
+    _git(repo, "commit", "-q", "-am", "commit between turns")
+    monkeypatch.setenv("MYCELIUM_COLLECT_CONTENT_BUDGET_BYTES", "0")
+    reads = _count_reads(monkeypatch)
+    assert _collect(repo, baseline) == ["README.md"]
+    assert reads == []
+
+
+def test_a_committed_flip_is_read_once(tmp_path, monkeypatch):
+    """The worktree comparison and the commit history share one decision."""
+    repo = _repo(tmp_path)
+    baseline = build_snapshot(repo)
+    _git(repo, "commit", "-q", "-am", "commit between turns")
+    reads = _count_reads(monkeypatch)
+    assert _collect(repo, baseline) == []
+    assert reads.count("README.md") == 1
+
+
+def _count_reads(monkeypatch) -> list[str]:
+    import session_file_changes as module
+
+    reads: list[str] = []
+    original = module._content_fingerprint
+
+    def counting(path, *args, **kwargs):
+        reads.append(Path(path).name)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(module, "_content_fingerprint", counting)
+    return reads
