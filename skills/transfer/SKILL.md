@@ -74,6 +74,12 @@ For each identified transfer, **automatically append** the learning to the targe
 
 **Category**: [gotcha|edge-case|insight|failure|tip]
 
+**Rule**: [One-line actionable rule to follow in this project]
+
+**Applies when**: [Optional — concrete trigger or scope]
+
+**Does NOT apply when**: [Optional — explicit exclusion boundary]
+
 **What happened**: [Adapted description — rewritten for the target project's context, not copy-pasted verbatim from source]
 
 **Why it matters**: [Why this is relevant to THIS project specifically]
