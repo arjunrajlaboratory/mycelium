@@ -111,6 +111,8 @@ These recipes are for development checks. The release lifecycle audit
   **silently skipped**. Never run git inside an installed bundle, never edit
   trust records by hand, and never use `--dangerously-bypass-hook-trust` in an
   audit.
+- An upgrade that adds hooks leaves the new hooks untrusted, so they do not
+  run until the user approves them; release notes for such an upgrade must say so.
 - On Codex CLI 0.172.0 (one machine, 2026-11-28), launching the desktop app
   after a reinstall rewrote every `trusted_content_hash` for the already
   approved `mycelium@mycelium` hooks, with nobody approving: `hooks/list` went
