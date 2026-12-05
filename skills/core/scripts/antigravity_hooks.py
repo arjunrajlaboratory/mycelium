@@ -962,6 +962,30 @@ def edit_observation_recorded(root, host, session_id, step):
         return False
 
 
+def unposted_command_steps(root, session_id):
+    """Native steps of this work cycle's run_command calls that got a PreToolUse and no Post.
+
+    Read from the I/O observer's journal, where each PreToolUse opened an interval keyed by
+    the step (ag-step-N): one still open, or closed only by expiry, never had its Post. Best
+    effort: an unreadable journal yields none."""
+    try:
+        import io_observer
+        state_dir = observer_state_dir(root)
+        journal = io_observer.journal_path(state_dir)
+        if not io_observer._io_dir_chain_safe(state_dir / "io", journal.parent) or not journal.is_file():
+            return []
+        steps = set()
+        for interval in io_observer._intervals(io_observer._journal_records(journal)).values():
+            match = _OBSERVER_CALL.fullmatch(interval.call)
+            if (match and interval.tool == "Bash" and interval.host == active_host() and
+                    interval.session == session_id and (interval.post_seq is None or interval.expired)):
+                steps.add(int(match.group(1)))
+        return sorted(steps)
+    except Exception as exc:
+        print(f"Mycelium Antigravity: unposted calls: {one_line(exc, 300)}", file=sys.stderr)
+        return []
+
+
 def observer_turn_end(root, session_id):
     """Close this work cycle's observer intervals that got no Post; best effort, never raises.
 
@@ -1250,6 +1274,25 @@ def _dispatch(event, payload, plugin_root, host):
                     if value["root"] != root or all(f"{step_key}:{h}" in turn["actions"] for h in hooks):
                         pending.pop(step_key, None)
                         save()
+
+            def record_unposted_commands():
+                """A run_command that got a PreToolUse and never a Post (killed, sent to the
+                background and stopped, denied) has no settle; if the host's own row says this
+                exact call did not finish, record that reason as settle_app_command would. Never
+                Pending: a RUNNING row here may be a background job, and Stop does not wait on it."""
+                known = (set(turn["unresolved_commands"]) | set(turn["app_pending"]) | set(turn["app_bindings"])
+                         | {a.split(":", 1)[0] for a in turn["actions"]})
+                changed = False
+                for step in unposted_command_steps(root, session_id):
+                    if str(step) in known or step <= user_step:
+                        continue
+                    not_done = app_store.unposted_command_status(cid, step, root=native_store)
+                    if not_done is not None:
+                        turn["unresolved_commands"][str(step)] = HOST_NOT_DONE_TEMPLATE.format(
+                            label=label, reason=str(not_done)[:300])
+                        changed = True
+                if changed:
+                    save()
 
             def edit_observed(step_index):
                 return edit_observation_recorded(root, host, session_id, step_index)
@@ -1987,6 +2030,8 @@ def _dispatch(event, payload, plugin_root, host):
             elif event == "Stop":
                 if payload.get("fullyIdle") is not True:
                     continue
+                if app:
+                    record_unposted_commands()
                 if payload.get("terminationReason") not in {"NO_TOOL_CALL", "model_stop"} or payload.get("error"):
                     turn["status"] = "incomplete"
                     turn["reason"] = "Native cancellation, limit, or error; lifecycle evidence retained"
