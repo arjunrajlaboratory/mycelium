@@ -327,6 +327,39 @@ These recipes are for development checks. The release lifecycle audit
   the plugin name, run with the plugin directory as cwd) that appends each
   payload to a file shows which events fire and their fields. Then decode the
   steps with the reader above.
+- **Step status values.** The `status` column of a step row uses the
+  hosts' `CortexStepStatus` enum. Both App 2.36.0 and `agy` 1.5.25 embed
+  the same one: UNSPECIFIED 0, PENDING 1, RUNNING 2, DONE 3, INVALID 4,
+  CLEARED 5, CANCELED 6, ERROR 7, GENERATING 8, WAITING 9, QUEUED 11 and
+  INTERRUPTED 12. Only DONE rows carry a readable typed result.
+  - **CLEARED** is the App trimming a long conversation's history. It is a
+    contiguous run of the oldest steps (idx 0 up to a boundary, DONE after
+    it), whose responses keep only a stub with no typed result. It looks
+    like "every step is status 5" if you print only the first rows of a big
+    store.
+  - **ERROR** rows carry an error message in step field 31.
+  - **CANCELED** rows (seen on `run_command`) have neither a typed result
+    nor field 31.
+
+  The reader handles them as follows (`DONE_STATUSES`,
+  `IN_PROGRESS_STATUSES`, `KNOWN_STATUSES` in `antigravity_app_store.py`):
+  - DONE is read as finished.
+  - The in-progress values are `Pending`.
+  - Everything else is unverified, with the reason named.
+
+  `doctor`'s `app_edit_records` reports `statuses` (a count of every step
+  row by value) and `unknown_statuses`, and warns on the latter.
+
+  After an App or `agy` update, re-check the enum:
+  1. Run `doctor`.
+  2. Extract the enum from the binary's embedded descriptor. Search the
+     `language_server` binary (App: inside the app bundle's
+     `Contents/Resources/bin`) for `CORTEX_STEP_STATUS_` and parse the
+     serialized `EnumDescriptorProto` around it. The names alone do not
+     give the numbers.
+  3. Do a structure-only census of a few stores. For each status, record
+     whether rows have field 140.2.6 (the typed result), field 31 and
+     metadata field 8 (`completed_at`). Never copy step content.
 - **Diagnostics run this checkout's code, never the inspected package's.**
   An App or CLI package and its ownership manifest both live in the user's
   repository, so a matching hash proves consistency, not trust. `doctor`

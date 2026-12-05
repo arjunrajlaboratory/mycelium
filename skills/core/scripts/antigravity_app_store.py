@@ -36,7 +36,26 @@ STORE_ROOT = (".gemini", "antigravity", "conversations")
 USER_VERSION = 1
 COLUMNS = {"idx", "step_type", "status", "step_payload", "step_format"}
 STEP_GENERIC, STEP_FORMAT = 132, 0
-STATUS_RUNNING, STATUS_DONE = 2, 3
+# The hosts' own CortexStepStatus enum, as App 2.36.0 and agy 1.5.25 embed it (their serialized
+# protobuf descriptor). Only DONE is a finished call with a readable typed result. CLEARED is the
+# host's trimmed history: a run of a long conversation's oldest steps whose typed results it
+# removed (seen only on the App). CANCELED and ERROR rows have no typed result; ERROR carries an
+# error message (step field 31). A value outside this table is reported by doctor.
+STATUS_UNSPECIFIED, STATUS_PENDING, STATUS_RUNNING, STATUS_DONE, STATUS_INVALID = 0, 1, 2, 3, 4
+STATUS_CLEARED, STATUS_CANCELED, STATUS_ERROR, STATUS_GENERATING, STATUS_WAITING = 5, 6, 7, 8, 9
+STATUS_QUEUED, STATUS_INTERRUPTED = 11, 12
+DONE_STATUSES = frozenset({STATUS_DONE})
+# Not finished yet: the same call may still reach DONE (or fail), so it is Pending, never unresolved.
+IN_PROGRESS_STATUSES = frozenset({STATUS_PENDING, STATUS_RUNNING, STATUS_GENERATING, STATUS_WAITING,
+                                  STATUS_QUEUED})
+KNOWN_STATUSES = DONE_STATUSES | IN_PROGRESS_STATUSES | {
+    STATUS_UNSPECIFIED, STATUS_INVALID, STATUS_CLEARED, STATUS_CANCELED, STATUS_ERROR, STATUS_INTERRUPTED}
+_DONE_ORDER = tuple(sorted(DONE_STATUSES))
+_DONE_SQL = ", ".join("?" * len(_DONE_ORDER))
+_NOT_DONE_REASONS = {STATUS_CLEARED: "native step content was cleared by the host",
+                     STATUS_CANCELED: "native step was cancelled",
+                     STATUS_ERROR: "native step failed",
+                     STATUS_INTERRUPTED: "native step was interrupted"}
 TOOL_SOURCE_BUILTIN = 1
 RUN_COMMAND_TYPE = "type.googleapis.com/exa.cortex.core.tools.RunCommand"
 # ASSUMPTION: this type URL is inferred from the "FileEdit typed Any" evidence by
@@ -395,10 +414,12 @@ def _decode_tool(cid, step, status, payload, tool_names, expected_type):
         raise Unverified("native step belongs to a different conversation or step")
     if _one(metadata, 38, 0) != TOOL_SOURCE_BUILTIN:
         raise Unverified("native tool is not built in")
-    if status == STATUS_RUNNING:
+    if status in IN_PROGRESS_STATUSES:
         raise Pending(call_id)
-    if status != STATUS_DONE:
-        raise Unverified("native step did not complete")
+    if status not in DONE_STATUSES:
+        # Before any typed decode: a cleared, cancelled or failed row has no typed result, and
+        # that is not an unrecognised edit shape.
+        raise Unverified(f"{_NOT_DONE_REASONS.get(status, 'native step did not complete')} (status {status})")
     _message(metadata, 8)  # completed_at must be present on a terminal row
     try:
         response = _message(_message(root, 140), 2)
@@ -553,11 +574,11 @@ def recover_edits(cid, after, through, *, seconds=SCAN_SECONDS, root=None, steps
                 "SELECT idx, status, length(step_payload), CASE WHEN length(step_payload) <= ? THEN step_payload END, "
                 # Uniqueness over every row with this idx, in the same statement snapshot.
                 "(SELECT count(*) FROM steps AS other WHERE other.idx = steps.idx) "
-                "FROM steps WHERE idx > ? AND idx <= ? AND step_type = ? AND step_format = ? AND status = ? "
-                "AND instr(step_payload, ?) > 0"
+                "FROM steps WHERE idx > ? AND idx <= ? AND step_type = ? AND step_format = ? "
+                f"AND status IN ({_DONE_SQL}) AND instr(step_payload, ?) > 0"
                 + (f" AND idx IN ({', '.join('?' * len(steps))})" if steps is not None else "")
                 + " ORDER BY idx LIMIT ?",
-                (MAX_PAYLOAD, after, through, STEP_GENERIC, STEP_FORMAT, STATUS_DONE, marker,
+                (MAX_PAYLOAD, after, through, STEP_GENERIC, STEP_FORMAT, *_DONE_ORDER, marker,
                  *(steps or ()), MAX_SCAN_ROWS + 1))
             for row in cursor:
                 if len(rows) == MAX_SCAN_ROWS:
@@ -600,11 +621,14 @@ def edit_shape_report(*, max_conversations=MAX_SHAPE_CONVERSATIONS, max_rows=MAX
 
     status: "unavailable" (no readable store), "no-evidence" (no completed edit
     rows yet), "recognized" (every edit row has the assumed FileEdit shape), or
-    "unrecognized" (at least one does not, so such edits go untracked).
+    "unrecognized" (at least one does not, so such edits go untracked). ``statuses`` counts
+    every step row by status value; ``unknown_statuses`` lists values outside the hosts'
+    known enum (KNOWN_STATUSES), which this reader would treat as not done.
     """
     import uuid
     report = {"status": "unavailable", "conversations_scanned": 0, "edit_rows": 0,
-              "recognized": 0, "unrecognized": 0, "reasons": {}, "assumed_type": FILE_EDIT_TYPE}
+              "recognized": 0, "unrecognized": 0, "reasons": {}, "assumed_type": FILE_EDIT_TYPE,
+              "statuses": {}, "unknown_statuses": []}
     directory = Path.home().joinpath(*(root or STORE_ROOT))
     try:
         if directory.is_symlink() or not directory.is_dir():
@@ -621,14 +645,23 @@ def edit_shape_report(*, max_conversations=MAX_SHAPE_CONVERSATIONS, max_rows=MAX
     names = tuple(name.encode() for name in EDIT_TOOLS)
     for _, cid in sorted(stores, reverse=True)[:max_conversations]:
         try:
-            rows = _session(cid, lambda connection: connection.execute(
+            rows, census = _session(cid, lambda connection: (connection.execute(
                 "SELECT idx, status, step_payload FROM steps WHERE step_type = ? AND step_format = ? "
-                "AND status = ? AND length(step_payload) <= ? AND (instr(step_payload, ?) > 0 OR "
+                f"AND status IN ({_DONE_SQL}) AND length(step_payload) <= ? AND (instr(step_payload, ?) > 0 OR "
                 "instr(step_payload, ?) > 0) ORDER BY idx DESC LIMIT ?",
-                (STEP_GENERIC, STEP_FORMAT, STATUS_DONE, MAX_PAYLOAD, *names, max_rows)).fetchall(), root)
+                (STEP_GENERIC, STEP_FORMAT, *_DONE_ORDER, MAX_PAYLOAD, *names, max_rows)).fetchall(),
+                # Every step's status, so a value the host adds after an update is visible.
+                connection.execute("SELECT status, count(*) FROM steps GROUP BY status").fetchall()), root)
         except Unverified:
             continue
         report["conversations_scanned"] += 1
+        for status, count in census:
+            key = str(status)
+            report["statuses"][key] = report["statuses"].get(key, 0) + count
+            value = status if isinstance(status, int) else str(status)  # the report is JSON
+            if value not in KNOWN_STATUSES and value not in report["unknown_statuses"]:
+                report["unknown_statuses"].append(value)
+                report["unknown_statuses"].sort(key=lambda v: (isinstance(v, str), str(v).zfill(20)))
         for idx, status, payload in rows:
             try:
                 _edit_from(cid, idx, status, payload, EDIT_TOOLS)
