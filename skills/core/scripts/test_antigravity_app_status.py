@@ -15,6 +15,9 @@ from test_antigravity_app_native import COMMAND, Store, command_payload, edit_ar
 pytestmark = pytest.mark.platform
 
 IN_PROGRESS = {"PENDING": 1, "RUNNING": 2, "GENERATING": 8, "WAITING": 9, "QUEUED": 11}
+# In progress, but never seen on a tool row at Stop: may never move on (an approval never given,
+# a row left queued), so they are unverified, never Pending.
+UNOBSERVED_IN_PROGRESS = {"PENDING": 1, "GENERATING": 8, "WAITING": 9, "QUEUED": 11}
 NOT_DONE = {"UNSPECIFIED": 0, "INVALID": 4, "CLEARED": 5, "CANCELED": 6, "ERROR": 7, "INTERRUPTED": 12,
             "UNKNOWN": 13}
 
@@ -25,6 +28,8 @@ def test_the_host_enum_is_named():
             store.STATUS_WAITING, store.STATUS_QUEUED, store.STATUS_INTERRUPTED) == (1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12)
     assert store.DONE_STATUSES == frozenset({3})
     assert store.IN_PROGRESS_STATUSES == frozenset(IN_PROGRESS.values())
+    assert store.PENDING_STATUSES == frozenset({2})
+    assert store.IN_PROGRESS_STATUSES <= store.KNOWN_STATUSES
 
 
 def cleared(payload):
@@ -41,16 +46,30 @@ def db(home):  # noqa: F811
     db.close()
 
 
-@pytest.mark.parametrize("name", sorted(IN_PROGRESS))
-def test_an_in_progress_step_is_pending_never_unresolved(db, name):
+def test_a_running_step_is_pending(db):
     repo, db = db
     target = str(repo / "a.md")
-    db.put(5, command_payload(str(repo), step=5, status=IN_PROGRESS[name]))
-    db.put(7, edit_payload(target, status=IN_PROGRESS[name]))
+    db.put(5, command_payload(str(repo), step=5, status=2))
+    db.put(7, edit_payload(target, status=2))
     with pytest.raises(store.Pending):
         store.command(CID, 5, COMMAND)
     with pytest.raises(store.Pending):
         store.edit(CID, 7, "write_file", target)
+
+
+@pytest.mark.parametrize("name", sorted(UNOBSERVED_IN_PROGRESS))
+def test_other_in_progress_steps_are_unverified_and_named(db, name):
+    repo, db = db
+    target = str(repo / "a.md")
+    status = UNOBSERVED_IN_PROGRESS[name]
+    db.put(5, command_payload(str(repo), step=5, status=status))
+    db.put(7, edit_payload(target, status=status))
+    for read in (lambda: store.command(CID, 5, COMMAND), lambda: store.edit(CID, 7, "write_file", target)):
+        with pytest.raises(store.Unverified) as caught:
+            read()
+        assert not isinstance(caught.value, (store.Pending, store.UnrecognizedShape))
+        assert f"status {name} (in progress, not observed at Stop)" in str(caught.value)
+        assert f"(status {status})" in str(caught.value)
 
 
 @pytest.mark.parametrize("name", sorted(NOT_DONE))
@@ -101,3 +120,16 @@ def test_doctor_census_counts_statuses_and_flags_unknown_values(db):
     db.put(4, edit_payload(target, step=4, status=13))
     report = store.edit_shape_report()
     assert report["unknown_statuses"] == [13]
+
+
+def test_doctor_census_counts_only_the_tool_steps_the_reader_decodes(db):
+    """Other step types and NULL statuses are not read by the adapter, so they are not counted
+    (and an odd value on them is no reason to warn)."""
+    repo, db = db
+    target = str(repo / "a.md")
+    db.put(1, edit_payload(target, step=1))
+    db.put(2, edit_payload(target, step=2), status=13, step_type=15)  # not a tool step
+    db.put(3, edit_payload(target, step=3), status=13, step_format=1)  # another format
+    db.db.execute("INSERT INTO steps VALUES (4, 132, NULL, x'', 0, x'', x'')")
+    report = store.edit_shape_report()
+    assert report["statuses"] == {"3": 1} and report["unknown_statuses"] == []

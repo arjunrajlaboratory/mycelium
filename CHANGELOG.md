@@ -309,10 +309,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   agy store a step status from the same list (pending, running, done,
   cleared, cancelled, error, and others). Only done counts as finished, as
   before. Steps the App cleared from old history, cancelled steps and
-  failed steps are now reported as unverified, with the reason. Pending,
-  generating, waiting and queued steps are treated as still running.
-  `doctor` counts the status values it finds and warns about any it does
-  not know, so a host update that adds one is noticed.
+  failed steps are now reported as unverified, with the reason. Only a
+  running step makes Stop wait. A step left pending, generating, waiting
+  (for an approval, say) or queued may never move on, so it is recorded
+  as unverified and does not hold Stop. `doctor` counts the status values
+  of the edit and command steps Mycelium reads, and warns about any it
+  does not know, so a host update that adds one is noticed.
 
 - **Review fixes for the SessionStart, memory, recall and auto-lint work.**
   - **Auto-lint never runs repository code.** R linting used to start

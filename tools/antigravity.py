@@ -360,9 +360,9 @@ def doctor(destination, *, workspace=None, profile="ide", edit_records=True):
         unknown = report["app_edit_records"].get("unknown_statuses")
         if unknown:
             report.setdefault("warnings", []).append(
-                f"{label} step records use status values this reader does not know "
-                f"({', '.join(map(str, unknown))}); such steps are read as not done, so their edits "
-                "and commands go untracked. Re-check the host's step-status enum (maintainer "
+                f"{label} tool step records (the edit and command steps Mycelium reads) use status "
+                f"values this reader does not know ({', '.join(map(str, unknown))}); such steps are "
+                "read as not done, so those edits and commands go untracked. Re-check the host's step-status enum (maintainer "
                 "runbook, Antigravity step status values).")
     if workspace is not None:
         report["workspace"] = workspace_readiness(workspace, profile)

@@ -44,10 +44,19 @@ STEP_GENERIC, STEP_FORMAT = 132, 0
 STATUS_UNSPECIFIED, STATUS_PENDING, STATUS_RUNNING, STATUS_DONE, STATUS_INVALID = 0, 1, 2, 3, 4
 STATUS_CLEARED, STATUS_CANCELED, STATUS_ERROR, STATUS_GENERATING, STATUS_WAITING = 5, 6, 7, 8, 9
 STATUS_QUEUED, STATUS_INTERRUPTED = 11, 12
+STATUS_NAMES = {STATUS_UNSPECIFIED: "UNSPECIFIED", STATUS_PENDING: "PENDING", STATUS_RUNNING: "RUNNING",
+                STATUS_DONE: "DONE", STATUS_INVALID: "INVALID", STATUS_CLEARED: "CLEARED",
+                STATUS_CANCELED: "CANCELED", STATUS_ERROR: "ERROR", STATUS_GENERATING: "GENERATING",
+                STATUS_WAITING: "WAITING", STATUS_QUEUED: "QUEUED", STATUS_INTERRUPTED: "INTERRUPTED"}
 DONE_STATUSES = frozenset({STATUS_DONE})
-# Not finished yet: the same call may still reach DONE (or fail), so it is Pending, never unresolved.
+# The host's not-yet-finished values, all known to doctor.
 IN_PROGRESS_STATUSES = frozenset({STATUS_PENDING, STATUS_RUNNING, STATUS_GENERATING, STATUS_WAITING,
                                   STATUS_QUEUED})
+# Only RUNNING is Pending (Stop waits for it): it is the one in-progress value ever seen on a tool
+# row at Stop, and a call the host runs does move on from it. A row WAITING for an approval that
+# never comes, or left QUEUED, may never move, so the other in-progress values are Unverified
+# (recorded as unresolved) rather than holding Stop to its retry limit.
+PENDING_STATUSES = frozenset({STATUS_RUNNING})
 KNOWN_STATUSES = DONE_STATUSES | IN_PROGRESS_STATUSES | {
     STATUS_UNSPECIFIED, STATUS_INVALID, STATUS_CLEARED, STATUS_CANCELED, STATUS_ERROR, STATUS_INTERRUPTED}
 _DONE_ORDER = tuple(sorted(DONE_STATUSES))
@@ -414,8 +423,11 @@ def _decode_tool(cid, step, status, payload, tool_names, expected_type):
         raise Unverified("native step belongs to a different conversation or step")
     if _one(metadata, 38, 0) != TOOL_SOURCE_BUILTIN:
         raise Unverified("native tool is not built in")
-    if status in IN_PROGRESS_STATUSES:
+    if status in PENDING_STATUSES:
         raise Pending(call_id)
+    if status in IN_PROGRESS_STATUSES:
+        raise Unverified(f"native step status {STATUS_NAMES[status]} (in progress, not observed at Stop) "
+                         f"(status {status})")
     if status not in DONE_STATUSES:
         # Before any typed decode: a cleared, cancelled or failed row has no typed result, and
         # that is not an unrecognised edit shape.
@@ -622,8 +634,9 @@ def edit_shape_report(*, max_conversations=MAX_SHAPE_CONVERSATIONS, max_rows=MAX
     status: "unavailable" (no readable store), "no-evidence" (no completed edit
     rows yet), "recognized" (every edit row has the assumed FileEdit shape), or
     "unrecognized" (at least one does not, so such edits go untracked). ``statuses`` counts
-    every step row by status value; ``unknown_statuses`` lists values outside the hosts'
-    known enum (KNOWN_STATUSES), which this reader would treat as not done.
+    the tool step rows this reader decodes (generic step type and format, non-NULL status)
+    by status value; ``unknown_statuses`` lists those values outside the hosts' known enum
+    (KNOWN_STATUSES), which this reader would treat as not done.
     """
     import uuid
     report = {"status": "unavailable", "conversations_scanned": 0, "edit_rows": 0,
@@ -650,8 +663,11 @@ def edit_shape_report(*, max_conversations=MAX_SHAPE_CONVERSATIONS, max_rows=MAX
                 f"AND status IN ({_DONE_SQL}) AND length(step_payload) <= ? AND (instr(step_payload, ?) > 0 OR "
                 "instr(step_payload, ?) > 0) ORDER BY idx DESC LIMIT ?",
                 (STEP_GENERIC, STEP_FORMAT, *_DONE_ORDER, MAX_PAYLOAD, *names, max_rows)).fetchall(),
-                # Every step's status, so a value the host adds after an update is visible.
-                connection.execute("SELECT status, count(*) FROM steps GROUP BY status").fetchall()), root)
+                # The status of every tool step this reader decodes, so a value the host adds
+                # after an update is visible. Other step types and NULL statuses are not read.
+                connection.execute(
+                    "SELECT status, count(*) FROM steps WHERE step_type = ? AND step_format = ? "
+                    "AND status IS NOT NULL GROUP BY status", (STEP_GENERIC, STEP_FORMAT)).fetchall()), root)
         except Unverified:
             continue
         report["conversations_scanned"] += 1
