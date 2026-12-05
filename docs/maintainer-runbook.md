@@ -284,7 +284,20 @@ These recipes are for development checks. The release lifecycle audit
   it in step order with the failures and passes. To check credit live, look
   for `verified_crash_resolved` in the session's
   `active-recall-events.jsonl`. A `recovered_without_change` after a
-  fail, edit, pass sequence means the edit never reached recall.
+  fail, edit, pass sequence means the edit never reached recall, or reached
+  it too late. Two things to check:
+  - **When the edit entered `recall_edits`.** Poll `native-state.json` and
+    compare that moment with `active_recall_pass_step`. The edit's callback
+    usually finds its row RUNNING. The PreToolUse early close does not write
+    native state, so the adapter sweeps the store for committed edits before
+    a PreInvocation forwards a failure or a re-run. An edit noted only at
+    Stop means that sweep missed it.
+  - **The step times.** An edit counts for a re-run in the same invocation
+    only if its row's `completed_at` (step metadata field 8) is earlier than
+    the re-run row's field 32. Field 32 is the time the host started the
+    call: in a batch the host runs in order, it is the previous call's
+    `completed_at` plus about 2 ms. `recall_edits` and `recall_commands`
+    store these as `completed_ns` and `started_ns`.
 - **Probing a new `agy` version:** a throwaway workspace plugin at
   `<ws>/.agents/plugins/<name>/` (a `plugin.json` plus a `hooks.json` keyed by
   the plugin name, run with the plugin directory as cwd) that appends each

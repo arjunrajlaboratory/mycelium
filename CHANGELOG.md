@@ -122,14 +122,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     edit it has verified succeeded (the native step store on the App and agy, a
     finished edit call on the IDE) as a change, in step order with the failures
     and re-runs: a failure, then an edit, then the identical command passing
-    earns credit; an edit before the failure or a failed edit does not. As on
+    earns credit; an edit before the failure, a failed edit, or an edit that
+    the native step store does not show finished before the re-run started
+    (its `completed_at` before the re-run's start time) does not. An edit whose
+    callback arrived while its step was still running (usual on the App and
+    agy) is recovered from the store before a re-run is forwarded. Every
+    failure reaches recall in step order, so a command that fails again
+    forgets the edits before it; only the latest failure of an invocation is
+    shown to the agent. Nothing is ever forwarded behind a step recall has
+    already seen. As on
     Claude and Codex, any project file the agent edits counts as a change, a
     results file included; only output a program writes through a shell
-    redirect or pipe is excluded. Its adapter reads a command step's exit status from
+    redirect or pipe is excluded. A passing re-run's own output (its last
+    6000 characters) goes with it, so a test runner's passing summary can earn
+    credit. Its adapter reads a command step's exit status from
     the host's own `Command exited with code N.` line at the head of the
     transcript record (never from the program's output), and the command and
     working directory from its own record of that step (the native step store
-    on the App and agy, the `run_command` call on the IDE). An exit-0 re-run
+    on the App and agy, the `run_command` call on the IDE), kept only while
+    recall is on for the repository. An exit-0 re-run
     of a failed command, in the same directory, is logged as a pass, and a
     failure after that pass is neutral for blame. Errors from steps that ran
     no command (a read of a missing file, say) are not sent to recall.
