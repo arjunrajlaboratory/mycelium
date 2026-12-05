@@ -165,7 +165,10 @@ def test_rscript_never_reads_a_repository_lintr_config(tmp_path: Path) -> None:
     expr = argv[argv.index("-e") + 1]
     option = expr.find("options(lintr.linter_file = ")
     env_var = expr.find("Sys.setenv(R_LINTR_LINTER_FILE = ")
-    first_load = min(expr.find("requireNamespace("), expr.find("scilintr::"))
+    first_load = min(
+        i for i in (expr.find("requireNamespace("), expr.find("scilintr::"), expr.find("lintr::"))
+        if i >= 0
+    )
     assert 0 <= option < first_load, expr
     assert 0 <= env_var < first_load, expr
     # The name: one path component longer than any filesystem allows.
@@ -414,7 +417,9 @@ def test_overall_budget_records_remaining_files_as_timeout(
         }
     )
     linted = [Path(x).name for x in log.read_text(encoding="utf-8").splitlines()]
-    assert linted == ["a.py", "b.py"], linted
+    # b.py starts with at most 1 s left (or, on a loaded machine, none) and is
+    # cut off either way; c.py is never started.
+    assert linted in (["a.py"], ["a.py", "b.py"]), linted
     timed_out = sorted(
         e["relpath"] for e in _events(repo)
         if e["event"] == "lint_unmeasured" and e["reason"] == "timeout"

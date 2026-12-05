@@ -105,14 +105,40 @@ EXCLUDED_FILENAME_GLOBS = (
 # evaluates its fields as R code: an untrusted repository could run code. Point
 # it at a config name that can never exist (one path component longer than any
 # filesystem allows), before scilintr loads lintr; the env var is lintr's
-# default for that option. This also skips the user's own `~/.lintr`.
-# Known upstream no-op (scilintr's R package, not fixed here): `main(file)`
-# calls `lint_project(file)`, which lists no files for a file path.
+# default for that option. This also skips the user's own `~/.lintr`, and
+# `parse_settings = FALSE` keeps lintr from reading any config at all.
+#
+# The edited file is linted on its own. scilintr's R `main(file)` calls
+# `lint_project(file)`, which lists no files for a file path, so it reports
+# nothing (an upstream bug); and the exported `lint_file()` turns any lintr
+# error into an empty result. Both would read as "measured clean" and close
+# earlier findings. So this runs lintr with scilintr's own per-file linters and
+# waivers, and exits with a status that cannot mean "clean" whenever it could
+# not measure: 2 package missing, 3 driver error (including scilintr internals
+# this expects being absent), 4 the file does not parse. Exit 0 is clean and 1
+# means findings, printed as `file:line:col: [rule] message`.
 _R_SCILINTR_EXPR = (
     'local({ nf <- strrep("x", 300); Sys.setenv(R_LINTR_LINTER_FILE = nf); '
     "options(lintr.linter_file = nf) }); "
     'if (!requireNamespace("scilintr", quietly = TRUE)) quit(status = 2); '
-    "scilintr::main()"
+    "local({ "
+    "p <- commandArgs(trailingOnly = TRUE)[1]; "
+    'ns <- asNamespace("scilintr"); '
+    'need <- c("per_file_linters", "lint_to_finding", "apply_waivers"); '
+    "if (is.na(p) || !file.exists(p) || "
+    "!all(vapply(need, exists, logical(1), envir = ns, inherits = FALSE))) quit(status = 3); "
+    "lints <- tryCatch(lintr::lint(p, linters = ns$per_file_linters(), cache = FALSE, "
+    "parse_settings = FALSE), error = function(e) NULL); "
+    "if (is.null(lints)) quit(status = 3); "
+    'if (any(vapply(lints, function(l) identical(as.character(l$linter), "error"), '
+    "logical(1)))) quit(status = 4); "
+    "fs <- tryCatch(ns$apply_waivers(lapply(lints, ns$lint_to_finding), "
+    'paste(readLines(p, warn = FALSE), collapse = "\\n")), error = function(e) NULL); '
+    "if (is.null(fs)) quit(status = 3); "
+    'for (f in fs) cat(sprintf("%s:%d:1: [%s] %s\\n", f$file, as.integer(f$line), '
+    'f$rule, gsub("[\\r\\n]+", " ", f$message))); '
+    "quit(status = if (length(fs)) 1L else 0L) "
+    "})"
 )
 
 
@@ -476,18 +502,30 @@ def _get_diff_intervals(
 
     `failure` is "" when the diff was read, so empty intervals really mean "no
     changes". Otherwise it names why the diff is unknown ("timeout" for a git
-    timeout or the hook's deadline, "git_error" when git could not run), and
-    the caller must record the file as unmeasured rather than unchanged.
+    timeout or the hook's deadline, "git_error" when git failed), and the
+    caller must record the file as unmeasured rather than unchanged.
+
+    Only two git outcomes are scope rather than failure: a path git does not
+    track (linted whole, as untracked) and an unborn HEAD (the unstaged and
+    staged diffs stand in for `diff HEAD`). A repository with no `.git`
+    anywhere is untracked too. Any other nonzero exit (an unreadable index, a
+    failing diff) or a git that cannot start is a failure, never "untracked"
+    and never "no changes".
     """
     try:
         ls_res = _git(repo_root, ["ls-files", "--error-unmatch", "--", relpath], deadline)
     except _GitTimeout:
         return False, [], "timeout"
     except (OSError, subprocess.SubprocessError):
-        return False, [], ""  # no usable git: linted whole, as an untracked file
+        return (False, [], "") if not _has_git_dir(repo_root) else (False, [], "git_error")
 
+    # Exit statuses, not messages (git localizes them): `--error-unmatch` exits 1
+    # for a path it does not track; a fatal error (unreadable index, not a
+    # repository) exits 128.
+    if ls_res.returncode == 1:
+        return False, [], ""  # not tracked: scope, not failure
     if ls_res.returncode != 0:
-        return False, [], ""
+        return (False, [], "") if not _has_git_dir(repo_root) else (False, [], "git_error")
 
     try:
         diff_res = _git(repo_root, ["diff", "-U0", "HEAD", "--", relpath], deadline)
@@ -499,7 +537,17 @@ def _get_diff_intervals(
     if diff_res.returncode == 0:
         return True, _parse_diff_intervals(diff_res.stdout), ""
 
-    # Unborn HEAD fallback: combine unstaged and staged diffs.
+    # `diff HEAD` failed: only an unborn HEAD (which resolves to nothing, quietly)
+    # falls back to the unstaged and staged diffs.
+    try:
+        head_res = _git(repo_root, ["rev-parse", "--verify", "--quiet", "HEAD"], deadline)
+    except _GitTimeout:
+        return True, [], "timeout"
+    except (OSError, subprocess.SubprocessError):
+        return True, [], "git_error"
+    if head_res.returncode != 1 or head_res.stdout.strip() or head_res.stderr.strip():
+        return True, [], "git_error"
+
     intervals: list[tuple[int, int]] = []
     for extra in ((), ("--cached",)):
         try:
@@ -508,9 +556,21 @@ def _get_diff_intervals(
             return True, [], "timeout"
         except (OSError, subprocess.SubprocessError):
             return True, [], "git_error"
-        if res.returncode == 0:
-            intervals.extend(_parse_diff_intervals(res.stdout))
+        if res.returncode != 0:
+            return True, [], "git_error"
+        intervals.extend(_parse_diff_intervals(res.stdout))
     return True, intervals, ""
+
+
+def _has_git_dir(repo_root: Path) -> bool:
+    """Whether `repo_root` or an ancestor holds `.git` (a git repository is expected)."""
+    for candidate in (repo_root, *repo_root.parents):
+        try:
+            if os.path.lexists(candidate / ".git"):
+                return True
+        except OSError:
+            return True
+    return False
 
 
 def _line_in_intervals(line: int, intervals: list[tuple[int, int]]) -> bool:
@@ -588,6 +648,8 @@ def _lint_file(
     except (OSError, subprocess.SubprocessError):
         return None, "linter_error"
 
+    if proc.returncode == 4 and abs_path.suffix in (".R", ".r"):
+        return None, "parse_error"  # the R driver's "does not parse" (see _R_SCILINTR_EXPR)
     if proc.returncode not in (0, 1):
         return None, "linter_error"
 
