@@ -302,3 +302,51 @@ def test_nested_checkout_without_session_state_starts_nothing(repo: Path) -> Non
     assert res["status"] == "not_mycelium_repo"
     assert not _sdir(repo, "s-g-new").exists() and not (nested / ".mycelium").exists()
 
+
+# --- Q. The report never relabels a ledger row from whichever learning now holds its L-N ----
+
+_LESSON_A = ("### [2026-11-10] Lesson A about quantile norm\n- **Category:** gotcha\n"
+             "- **Rule:** Rule A.\n- **mitigation_type:** ambient-awareness\n- **Tags:** a\n\n")
+_LESSON_B = ("### [2026-11-12] Lesson B about plotting\n- **Category:** gotcha\n"
+             "- **Rule:** Rule B.\n- **mitigation_type:** structural\n- **Status:** active\n- **Tags:** b\n\n")
+
+
+def _ledger_row_for_a(repo: Path) -> str:
+    import memory_index as mi
+
+    (repo / ".living" / "learnings.md").write_text("# Learnings\n\n" + _LESSON_A + _LESSON_B, encoding="utf-8")
+    a = next(e for e in mi.parse_living_entries(repo / ".living") if e["title"].startswith("Lesson A"))
+    assert a["entry_id"] == "L-1"
+    for sid in ("s-q1", "s-q2"):  # two sessions: the row needs structural hardening
+        ok, err, _ = ra._apply_to_ledger(repo, sid, [{
+            "canonical_key": a["canonical_key"], "tier": "local", "store": repo.name, "stable_id": a["stable_id"],
+            "entry_id": "L-1", "source_file": "learnings", "title": a["title"],
+            "mitigation_type": "ambient-awareness", "status": "active", "outcome": "post_injection_error",
+            "evidence": [],
+        }])
+        assert ok, err
+    return a["canonical_key"]
+
+
+def _report_row(repo: Path, ckey: str) -> dict:
+    rep = ra.build_report(repo)
+    rows = [r for r in rep["needs_structural_hardening"] if r.get("canonical_key") == ckey]
+    assert len(rows) == 1, rep
+    return rows[0]
+
+
+def test_report_does_not_borrow_the_new_occupant_of_a_removed_learnings_position(repo: Path) -> None:
+    ckey = _ledger_row_for_a(repo)
+    # A branch switch drops lesson A; lesson B is now L-1.
+    (repo / ".living" / "learnings.md").write_text("# Learnings\n\n" + _LESSON_B, encoding="utf-8")
+    row = _report_row(repo, ckey)
+    assert row["title"].startswith("Lesson A")
+    assert row["mitigation_type"] == "ambient-awareness"
+    assert row.get("entry_id", "") == "", "a learning not in this checkout shows no L-N"
+
+
+def test_report_follows_a_reordered_learning_by_identity(repo: Path) -> None:
+    ckey = _ledger_row_for_a(repo)
+    (repo / ".living" / "learnings.md").write_text("# Learnings\n\n" + _LESSON_B + _LESSON_A, encoding="utf-8")
+    row = _report_row(repo, ckey)
+    assert row["title"].startswith("Lesson A") and row["entry_id"] == "L-2"

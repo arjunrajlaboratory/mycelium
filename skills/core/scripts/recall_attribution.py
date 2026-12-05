@@ -220,6 +220,11 @@ def compute_escalation_and_quarantine(
 def _load_living_entry_maps(
     repo_root: Path,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Current learnings by canonical key and by stable id.
+
+    Never by ``L-N``: that is a position a branch switch or merge reassigns, so a
+    lookup by it would relabel one learning's record with another's fields.
+    """
     living_dir = repo_root / ".living"
     if not living_dir.is_dir() or _safe_is_symlink(living_dir):
         return {}, {}
@@ -228,13 +233,24 @@ def _load_living_entry_maps(
     except Exception:
         return {}, {}
     by_ckey: dict[str, dict[str, Any]] = {}
-    by_eid: dict[str, dict[str, Any]] = {}
+    by_sid: dict[str, dict[str, Any]] = {}
     for e in entries:
         if e.get("canonical_key"):
             by_ckey[str(e["canonical_key"])] = e
-        if e.get("entry_id"):
-            by_eid[str(e["entry_id"])] = e
-    return by_ckey, by_eid
+        if e.get("stable_id"):
+            by_sid[str(e["stable_id"])] = e
+    return by_ckey, by_sid
+
+
+def _live_entry(
+    ckey: str, by_ckey: dict[str, dict[str, Any]], by_sid: dict[str, dict[str, Any]]
+) -> dict[str, Any] | None:
+    """The current learning for a canonical key: by the key, then by the stable id inside it."""
+    live = by_ckey.get(ckey)
+    if live is None and ckey.count(":") >= 2:
+        sid = ckey.split(":", 2)[2]
+        live = by_sid.get(sid) if sid else None
+    return live
 
 
 def _load_session_events(session_dir: Path, repo_root: Path) -> list[dict[str, Any]]:
@@ -478,7 +494,7 @@ def evaluate_session(
                     warned_then_crashed.add(ckey)
                     break
 
-    by_ckey, by_eid = _load_living_entry_maps(repo_root)
+    by_ckey, by_sid = _load_living_entry_maps(repo_root)
 
     evaluated: list[dict[str, Any]] = []
     counts = {k: 0 for k in OUTCOMES}
@@ -496,7 +512,7 @@ def evaluate_session(
         status = "active"
 
         if tier == "local":
-            live = by_ckey.get(ckey) or by_eid.get(display_id)
+            live = _live_entry(ckey, by_ckey, by_sid)
             if live:
                 display_id = str(live.get("entry_id") or display_id)
                 stable_id = str(live.get("stable_id") or stable_id)
@@ -1110,9 +1126,9 @@ def build_report(
     ledger = load_ledger(repo_root)
     entries = list(ledger["entries"].values())
     if refresh_living and entries:
-        by_ckey, by_eid = _load_living_entry_maps(repo_root)
+        by_ckey, by_sid = _load_living_entry_maps(repo_root)
     else:
-        by_ckey, by_eid = {}, {}
+        by_ckey, by_sid = {}, {}
 
     by_escalation: dict[str, list[dict[str, Any]]] = {
         "needs_structural_hardening": [],
@@ -1126,9 +1142,13 @@ def build_report(
         ckey = str(rec.get("canonical_key") or "")
         eid = str(rec.get("entry_id") or "")
         tier = str(rec.get("tier") or "local")
-        live = (by_ckey.get(ckey) or by_eid.get(eid)) if tier == "local" else None
+        live = _live_entry(ckey, by_ckey, by_sid) if tier == "local" else None
+        if tier == "local" and refresh_living and live is None:
+            # Not in this checkout under that identity: keep the ledger's own title and
+            # mitigation, with no L-N, rather than borrow whatever holds that position now.
+            rec["entry_id"] = ""
         if live is not None:
-            rec["entry_id"] = str(live.get("entry_id") or eid)
+            rec["entry_id"] = str(live.get("entry_id") or "")
             rec["mitigation_type"] = str(live.get("mitigation_type") or rec.get("mitigation_type", "unknown"))
             rec["status"] = str(live.get("status") or rec.get("status", "active"))
             rec["source_file"] = str(live.get("source_file") or rec.get("source_file", "learnings"))
@@ -1238,7 +1258,11 @@ def format_escalation_summary_line(report: dict[str, Any]) -> str:
         rows = report.get(key) or []
         if not rows:
             continue
-        ids = ", ".join(str(r.get("entry_id") or "") for r in rows[:4] if r.get("entry_id"))
+        ids = ", ".join(
+            str(r.get("entry_id") or r.get("canonical_key") or "")
+            for r in rows[:4]
+            if r.get("entry_id") or r.get("canonical_key")
+        )
         more = ", ..." if len(rows) > 4 else ""
         parts.append(f"{len(rows)} {label} [{ids}{more}] ({action})")
     if not parts:
