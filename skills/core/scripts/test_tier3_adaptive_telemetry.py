@@ -62,6 +62,35 @@ def _init_repo(tmp_path: Path, name: str = "repo") -> Path:
     return repo
 
 
+def _install_fake_scilintr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Path:
+    """Install a hermetic fake scilintr CLI stub for CI runners lacking scilintr."""
+    stub = tmp_path / "fake_scilintr.py"
+    stub.write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib, sys\n"
+        "target = pathlib.Path(sys.argv[-1])\n"
+        "lines = target.read_text(encoding='utf-8').splitlines()\n"
+        "hits = []\n"
+        "for idx, ln in enumerate(lines, 1):\n"
+        "    win = lines[max(0, idx - 5):idx]\n"
+        "    if any('# ANALYSIS_OK[' in w for w in win):\n"
+        "        continue\n"
+        "    if 'except Exception:' in ln:\n"
+        "        hits.append(f'{target}:{idx}:1: [broad-exception] broad except Exception')\n"
+        "    elif 'pd.merge(' in ln and 'validate=' not in ln:\n"
+        "        hits.append(f'{target}:{idx}:1: [unchecked-merge] pd.merge missing validate')\n"
+        "for h in hits:\n"
+        "    print(h)\n"
+        "sys.exit(1 if hits else 0)\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    monkeypatch.setenv("MYCELIUM_SCILINTR_BIN", str(stub))
+    return stub
+
+
 def _setup_antigravity_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     ag = _load_ag()
     cid = "b0000000-0000-4000-8000-000000000002"
@@ -768,6 +797,7 @@ def test_antigravity_stop_logs_lint_on_terminal_incomplete_but_not_retrying_bloc
 ) -> None:
     """Intermediate retrying Stop block skips unresolved_at_stop; terminal incomplete Stop logs it."""
     ag, cid, repo, transcript, p, script = _setup_antigravity_env(tmp_path, monkeypatch)
+    _install_fake_scilintr(tmp_path, monkeypatch)
     (repo / ".living" / "linters.json").write_text('{"linters": {"scilintr": true}}\n', encoding="utf-8")
     monkeypatch.setenv("MYCELIUM_AUTO_LINT", "1")
     script.write_text("try:\n    pass\nexcept Exception:\n    pass\n", encoding="utf-8")
@@ -811,8 +841,9 @@ def test_antigravity_stop_logs_lint_on_terminal_incomplete_but_not_retrying_bloc
 
 
 def test_auto_lint_legacy_isolation_checkout_reverify_and_turn2_dedup(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _install_fake_scilintr(tmp_path, monkeypatch)
     repo = _init_repo(tmp_path, "al_fix_repo")
     (repo / ".living" / "linters.json").write_text('{"linters": {"scilintr": true}}\n', encoding="utf-8")
     mod = repo / "mod.py"
@@ -1014,9 +1045,10 @@ def test_adaptive_health_resolution_rate_schema_v3_mirror_and_malformed_json(
 
 
 def test_auto_lint_supersedes_stop_reconciliation_external_fix_and_checkout_prune(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """F2/F6: multi-turn fix supersedes Stop without double count; external fix & checkout prune work."""
+    _install_fake_scilintr(tmp_path, monkeypatch)
     repo = _init_repo(tmp_path, "al_supersede_repo")
     (repo / ".living" / "linters.json").write_text('{"linters": {"scilintr": true}}\n')
     mod = repo / "work.py"
@@ -1121,6 +1153,7 @@ def test_antigravity_cross_turn_lint_cancelled_stop_header_spoof_and_long_cmd(
 ) -> None:
     """F2/F5/F10/F12: Antigravity cross-turn lint fix, cancelled Stop finalization, header scoping, >1000-char cmd."""
     ag, cid, repo, transcript, p, script = _setup_antigravity_env(tmp_path, monkeypatch)
+    _install_fake_scilintr(tmp_path, monkeypatch)
     (repo / ".living" / "linters.json").write_text('{"linters": {"scilintr": true}}\n')
     monkeypatch.setenv("MYCELIUM_AUTO_LINT", "1")
     monkeypatch.setattr(
@@ -1372,9 +1405,11 @@ def test_round2_hardening_conversion_entry_level_and_dismissed_pruning(tmp_path:
     assert h3["conversion_rate"] == pytest.approx(1.0)
 
 
-@pytest.mark.skipif(shutil.which("scilintr") is None, reason="scilintr CLI not installed")
-def test_round2_auto_lint_one_to_one_duplicates_and_adjacent_shift(tmp_path: Path) -> None:
+def test_round2_auto_lint_one_to_one_duplicates_and_adjacent_shift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """R2 F3/F6: duplicate identical-context resolution + adjacent line edit during shift."""
+    _install_fake_scilintr(tmp_path, monkeypatch)
     repo = _init_repo(tmp_path, "al_r2")
     (repo / ".living" / "linters.json").write_text('{"linters": {"scilintr": true}}\n')
     script = repo / "dup.py"
@@ -1624,6 +1659,16 @@ def _run_health_hook(
     extra_env: dict[str, str] | None = None,
 ) -> dict:
     env = os.environ.copy()
+    for inherited_var in (
+        "MYCELIUM_KNOWLEDGE_DIR",
+        "MYCELIUM_SESSION_START_MAX_CHARS",
+        "MYCELIUM_SYSTEM_MESSAGE_MAX_CHARS",
+        "MYCELIUM_STATE_DIR",
+        "MYCELIUM_SHARED_STATE_DIR",
+        "STATE_DIR",
+        "MYCELIUM_HOOK_HOST",
+    ):
+        env.pop(inherited_var, None)
     env["HOME"] = str(repo.parent / "_home")
     Path(env["HOME"]).mkdir(parents=True, exist_ok=True)
     env["MYCELIUM_HARDENING_QUEUE"] = "0"
@@ -1708,10 +1753,12 @@ def test_session_start_surfaces_noisy_rule_alert_and_respects_gates(
     assert out_reopen == {}
 
     # 6. Respects tight MYCELIUM_SESSION_START_MAX_CHARS budget without error
+    tight_cap = max(250, len(ctx_enabled) - 200)
     ctx_capped = _run_health_hook(
-        repo, session_id="t-cap", extra_env={"MYCELIUM_SESSION_START_MAX_CHARS": "2000"}
+        repo, session_id="t-cap", extra_env={"MYCELIUM_SESSION_START_MAX_CHARS": str(tight_cap)}
     )["hookSpecificOutput"]["additionalContext"]
-    assert len(ctx_capped) <= 2000
+    assert len(ctx_capped) <= tight_cap
+    assert len(ctx_capped) < len(ctx_enabled)
 
     # 7. Silent when linters.json disables scilintr or is absent
     repo_dis = _write_health_repo_scaffold(
