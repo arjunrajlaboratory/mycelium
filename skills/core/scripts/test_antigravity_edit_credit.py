@@ -60,6 +60,17 @@ def agy(home, doubles, monkeypatch):  # noqa: F811
         return real(p, *a, **kw)
 
     monkeypatch.setattr(active_recall, "run_active_recall", spy)
+    import antigravity_hooks as ag
+    doubled = ag.run_hook
+
+    def acknowledging(name, data, *a, **kw):
+        # Stop recovery's activity batch needs the tracker's exact acknowledgement.
+        result = doubled(name, data, *a, **kw)
+        if kw.get("batch"):
+            return {"mycelium_activity_batch": dict(data["mycelium_activity_batch"], status="recorded")}
+        return result
+
+    monkeypatch.setattr(ag, "run_hook", acknowledging)
     yield repo, payload, db, seen
     db.close()
 
@@ -90,6 +101,25 @@ def edit(repo, payload, db, step, rel="sub/weights.py", *, ok=True):
         append(Path(payload["transcriptPath"]),
                **generic(step, "target content not found in file", status="ERROR"))
         cli_host("PostToolUse", post(payload, step, "edit_file", args, error="target content not found"))
+
+
+def running_edit(repo, payload, db, step, rel="sub/weights.py"):
+    """An edit_file whose PostToolUse arrives while its native row is still RUNNING (as on agy
+    1.5.22 and App 2.36.0): the callback can verify nothing. Returns `commit()`, which later
+    commits the row (DONE, a typed FileEdit) with no further callback."""
+    target = repo / rel
+    args = {"Path": str(target), "Replacement": "w = load().dropna()", "Target": "w = load()"}
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("w = load().dropna()\n", encoding="utf-8")
+    row = dict(step=step, name="edit_file", kind=store.EDIT_EDIT, args=args, call_id=f"call-{step}")
+    db.put(step, edit_payload(str(target), status=store.STATUS_RUNNING, **row))
+    cli_host("PostToolUse", post(payload, step, "edit_file", args))
+
+    def commit():
+        db.put(step, edit_payload(str(target), **row))
+        append(Path(payload["transcriptPath"]),
+               **generic(step, f"Made 1 replacement in {target} starting at line 1 (+1/-1 lines)."))
+    return commit
 
 
 def write(repo, payload, db, step, rel):
@@ -213,6 +243,56 @@ def test_written_file_is_a_change_like_a_claude_edit(agy, rel, expected):
     assert outcomes(repo) == [expected], events(repo)
 
 
+def test_edit_found_late_never_lands_between_a_failure_and_its_rerun(agy):
+    """Edit 1 is verified only at Stop; failure 2 was already forwarded; pass 3 is first seen
+    at Stop. The edit came before the failure, so it is never forwarded after it."""
+    repo, payload, db, seen = agy
+    pre(payload, 1)
+    commit = running_edit(repo, payload, db, 1)
+    run(repo, payload, db, 2, 1, f"{NAN}\n")
+    pre(payload, 3)  # forwards failure 2; edit 1's row is still running
+    commit()
+    run(repo, payload, db, 3, 0, "ok\n")
+    cli_host("Stop", stop(payload, initialNumSteps=4))
+    assert not [s for s in seen if s[1] == "Edit"], seen
+    assert outcomes(repo) == ["recovered_without_change"], events(repo)
+
+
+OTHER = "python3 other_check.py"
+
+
+def test_every_repeat_failure_resets_the_change_seen_before_it(agy):
+    """A pending; one invocation holds an edit, A failing again, and B failing. Only B is
+    shown to the agent, but A's repeat failure still forgets the edit before it."""
+    repo, payload, db, seen = agy
+    pre(payload, 1)
+    run(repo, payload, db, 1, 1, f"{NAN}\n")
+    pre(payload, 2)
+    edit(repo, payload, db, 2)
+    run(repo, payload, db, 3, 1, f"{NAN}\n")
+    run(repo, payload, db, 4, 1, "KeyError: 'synthetic_column'\n", command=OTHER)
+    pre(payload, 5)
+    run(repo, payload, db, 5, 0, "ok\n")
+    cli_host("Stop", stop(payload, initialNumSteps=6))
+    assert outcomes(repo) == ["recovered_without_change"], events(repo)
+    shown = [s for s in seen if s[0] == "PostToolUseFailure"]
+    assert shown == [("PostToolUseFailure", "Bash", CMD), ("PostToolUseFailure", "Bash", OTHER)], seen
+
+
+def test_a_repeat_failure_after_the_last_invocation_still_resets_credit(agy):
+    """A fails, is edited, fails again and passes, all after the last PreInvocation: Stop
+    applies the repeat failure in step order before the pass."""
+    repo, payload, db, seen = agy
+    pre(payload, 1)
+    run(repo, payload, db, 1, 1, f"{NAN}\n")
+    pre(payload, 2)
+    edit(repo, payload, db, 2)
+    run(repo, payload, db, 3, 1, f"{NAN}\n")
+    run(repo, payload, db, 4, 0, "ok\n")
+    cli_host("Stop", stop(payload, initialNumSteps=5))
+    assert outcomes(repo) == ["recovered_without_change"], events(repo)
+
+
 PYTEST = "python3 -m pytest tests/test_weights.py"
 
 
@@ -319,6 +399,32 @@ def test_recall_ignores_an_unverified_post_edit(tmp_path, monkeypatch):
         res = ar.run_active_recall(dict(b, hook_event_name="PostToolUse", tool_name="Bash",
                                         tool_input={"command": score}, tool_response={"exit_code": 0}))
         assert res["status"] == expect, (response, res)
+
+
+def test_repeat_failure_bookkeeping_resets_change_and_shows_nothing(tmp_path, monkeypatch):
+    import active_recall as ar
+    from test_active_recall import _make_sample_repo
+
+    monkeypatch.setenv("HOME", str(tmp_path / "h"))
+    monkeypatch.setenv("MYCELIUM_ACTIVE_RECALL", "1")
+    monkeypatch.setenv("MYCELIUM_HARDENING_QUEUE", "0")
+    repo = _make_sample_repo(tmp_path)
+    (repo / "fix.py").write_text("x = 1\n", encoding="utf-8")
+    b = {"cwd": str(repo), "session_id": "s-bookkeeping"}
+    score = "python3 analysis/spatial/score_neighborhood.py"
+    failure = dict(b, hook_event_name="PostToolUseFailure", tool_name="Bash", tool_input={"command": score},
+                   error=f"Exit code 1\n{NAN}")
+    ar.run_active_recall(failure)
+    ar.run_active_recall(dict(b, hook_event_name="PostToolUse", tool_name="Edit",
+                              tool_input={"file_path": str(repo / "fix.py")},
+                              tool_response={"success": True, "mycelium_verified_edit": True}))
+    logged = len(events(repo))
+    assert ar.note_repeat_failure(failure) is True
+    assert len(events(repo)) == logged  # bookkeeping only: nothing shown or logged
+    res = ar.run_active_recall(dict(b, hook_event_name="PostToolUse", tool_name="Bash",
+                                    tool_input={"command": score}, tool_response={"exit_code": 0}))
+    assert res["status"] == "recovered_without_change", res
+    assert ar.note_repeat_failure(dict(failure, tool_input={})) is False  # no command, nothing to reset
 
 
 # ---- IDE: a finished edit call is the verified edit -------------------------------------------

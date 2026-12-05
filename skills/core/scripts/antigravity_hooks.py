@@ -1532,55 +1532,75 @@ def _dispatch(event, payload, plugin_root, host):
                 return any(int(r["step_index"]) < int(rec["step_index"]) and r.get("tool_error") and
                            is_command(r) and same_run(r, rec) for r in records)
 
+            def recall_failure(rec):
+                """A command failure recall tracks for this root (the step's own cwd, if known, is here)."""
+                return bool(rec.get("tool_error") and is_command(rec) and (
+                    not rec_cwd(rec) or contained_root(rec_cwd(rec), roots) in (None, root)))
+
+            def recall_mark():
+                """The highest step of this work cycle already offered to recall, of any kind.
+
+                Nothing at or below it is ever forwarded: recall would see it out of order, and
+                an edit verified only later must never land between a failure and its re-run.
+                """
+                return max([user_step] + [int(turn[key]) for key in (
+                    "active_recall_edit_step", "active_recall_pass_step", "active_recall_err_step")
+                    if turn.get(key) is not None])
+
             def forward_recall_steps(upper):
-                """Offer this work cycle's verified edits and exit-0 re-runs to active recall, in step order.
+                """Offer this work cycle's verified edits, failures and exit-0 re-runs to recall, in step order.
 
                 Antigravity reports failures, edits and passes to Mycelium only after the
                 fact (the transcript and the native step store), so they reach recall here,
-                in step order, each step once: a failure at step i, a verified edit at
-                j > i and the identical command passing at k > j earn credit as they would
-                on Claude; an edit before the failure or a failed edit (never verified)
-                does not. Each kind keeps its own cursor in the
-                turn, so a re-entered hook never forwards a step twice; an edit verified
-                only after a later pass was forwarded is skipped (no credit, never a guess).
+                in step order, each step once and never below the mark of what was already
+                offered (`recall_mark`): a failure at step i, a verified edit at j > i and
+                the identical command passing at k > j earn credit as they would on Claude;
+                an edit before the failure, a failed edit (never verified), or an edit
+                verified only after a later step was offered does not. Only the latest
+                failure of an invocation is shown to the agent (its caller forwards that one
+                in full); every other failure here reaches recall's bookkeeping only, so a
+                pending command that failed again forgets the edits before it.
                 """
                 try:  # Fail open: recall bookkeeping never breaks the lifecycle.
                     if not recall_active():
                         return
-                    pass_cursor = turn.get("active_recall_pass_step")
-                    edit_cursor = turn.get("active_recall_edit_step")
-                    pass_lower = max(user_step, int(pass_cursor) if pass_cursor is not None else -1)
-                    edit_lower = max(user_step, int(edit_cursor) if edit_cursor is not None else -1)
+                    lower = recall_mark()
                     steps = []
                     for step_key, entry in recall_edits(state).items():
                         step = int(step_key)
-                        if edit_lower < step <= upper:
+                        if lower < step <= upper:
                             steps.append((step, "edit", entry))
                     for rec in records:
                         step = int(rec["step_index"])
-                        if (pass_lower < step <= upper and rec.get("command_pass") and rec_command(rec)
-                                and failed_before(rec)):
-                            steps.append((step, "pass", rec))
-                    for step, kind, item in sorted(steps, key=lambda x: (x[0], x[1])):
-                        if kind == "edit":
-                            if contained_root(item["path"], roots) == root:
-                                try:
-                                    import active_recall as _ar
-                                    _ar.run_active_recall({
-                                        "hook_event_name": "PostToolUse",
-                                        "session_id": cid,
-                                        "cwd": str(root),
-                                        "tool_name": "Edit",
-                                        "tool_input": {"file_path": item["path"]},
-                                        "tool_response": {"success": True, "mycelium_verified_edit": True},
-                                    })
-                                except Exception:
-                                    pass
-                            turn["active_recall_edit_step"] = step
+                        if not lower < step <= upper:
                             continue
-                        if not (rec_cwd(item) and contained_root(rec_cwd(item), roots) not in (None, root)):
-                            try:
-                                import active_recall as _ar
+                        if recall_failure(rec):
+                            steps.append((step, "fail", rec))
+                        elif rec.get("command_pass") and rec_command(rec) and failed_before(rec):
+                            steps.append((step, "pass", rec))
+                    import active_recall as _ar
+                    for step, kind, item in sorted(steps, key=lambda x: (x[0], x[1])):
+                        try:
+                            if kind == "edit" and contained_root(item["path"], roots) == root:
+                                _ar.run_active_recall({
+                                    "hook_event_name": "PostToolUse",
+                                    "session_id": cid,
+                                    "cwd": str(root),
+                                    "tool_name": "Edit",
+                                    "tool_input": {"file_path": item["path"]},
+                                    "tool_response": {"success": True, "mycelium_verified_edit": True},
+                                })
+                            elif kind == "fail" and rec_command(item):
+                                _ar.note_repeat_failure({
+                                    "hook_event_name": "PostToolUseFailure",
+                                    "session_id": cid,
+                                    "cwd": recall_cwd(item),
+                                    "tool_name": "Bash",
+                                    "tool_input": {"command": rec_command(item)},
+                                    "error": item["tool_error"],
+                                })
+                            elif kind == "pass" and not (
+                                    rec_cwd(item) and contained_root(rec_cwd(item), roots) not in (None, root)):
                                 _ar.run_active_recall({
                                     "hook_event_name": "PostToolUse",
                                     "session_id": cid,
@@ -1592,9 +1612,10 @@ def _dispatch(event, payload, plugin_root, host):
                                     "tool_response": dict({"exit_code": 0}, **(
                                         {"stdout": item["pass_output"]} if item.get("pass_output") else {})),
                                 })
-                            except Exception:
-                                pass
-                        turn["active_recall_pass_step"] = step
+                        except Exception:
+                            pass
+                        turn[{"edit": "active_recall_edit_step", "fail": "active_recall_err_step",
+                              "pass": "active_recall_pass_step"}[kind]] = step
                 except Exception:
                     pass
 
@@ -1656,24 +1677,12 @@ def _dispatch(event, payload, plugin_root, host):
                         except Exception:
                             pass
                 if recall_enabled:
-                    last_err_step = turn.get("active_recall_err_step")
-                    min_err_step = max(user_step, int(last_err_step) if last_err_step is not None else -1)
-                    err_rec = next(
-                        (
-                            r
-                            for r in reversed(records)
-                            if min_err_step < int(r["step_index"]) <= boundary
-                            and r.get("tool_error")
-                            and is_command(r)
-                            and (
-                                not rec_cwd(r)
-                                or contained_root(rec_cwd(r), roots) in (None, root)
-                            )
-                        ),
-                        None,
-                    )
-                    # Edits and passes before the latest failure go first, so the order matches
-                    # the transcript.
+                    min_err_step = recall_mark()
+                    err_rec = next((r for r in reversed(records)
+                                    if min_err_step < int(r["step_index"]) <= boundary and recall_failure(r)),
+                                   None)
+                    # Edits, passes and earlier failures before the latest failure go first, so
+                    # the order matches the transcript.
                     forward_recall_steps(int(err_rec["step_index"]) - 1 if err_rec is not None else boundary)
                     if err_rec is not None:
                         try:

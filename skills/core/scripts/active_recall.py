@@ -2845,6 +2845,43 @@ def _verified_edit(payload: dict[str, Any], parsed: dict[str, Any], repo_root: P
     return bool(edit_target_paths(tool_name, tool_input, repo_root, parsed.get("cwd") or None))
 
 
+def _payload_repo_root(payload: dict[str, Any], cwd_fallback: Path | None = None) -> Path | None:
+    """The Mycelium repository a hook payload belongs to (its cwd, else its session's), or None."""
+    cwd_raw = payload.get("cwd") if isinstance(payload.get("cwd"), str) else ""
+    cwd_path = Path(cwd_raw) if cwd_raw else (cwd_fallback or Path.cwd())
+    if not cwd_path.exists():
+        cwd_path = cwd_fallback or Path.cwd()
+    repo_root = _find_living_repo_root(cwd_path)
+    if repo_root is None:
+        repo_root = _enclosing_session_repo(
+            cwd_path, _sanitize_session_id(payload.get("session_id") or payload.get("sessionId") or "")
+        )
+    return repo_root
+
+
+def note_repeat_failure(payload: dict[str, Any]) -> bool:
+    """Apply one confirmed command failure to recovery bookkeeping only; True if applied.
+
+    For a host adapter that learns of failures after the fact and shows the agent only the
+    latest one (Antigravity): every other confirmed failure still reaches this, in step
+    order, so a pending command that failed again forgets the changes seen before it, as
+    the failure path of `run_active_recall` does. Nothing is queried, shown, charged to
+    the budget or logged, and no pending record is created.
+    """
+    if os.environ.get("MYCELIUM_ACTIVE_RECALL", "1").strip() != "1" or _session_id_invalid(payload):
+        return False
+    repo_root = _payload_repo_root(payload)
+    if repo_root is None or repo_opted_out(repo_root):
+        return False
+    parsed = parse_hook_payload(payload, repo_root=repo_root)
+    if parsed["event"] not in ("PostToolUse", "PostToolUseFailure") or not (
+        parsed.get("confirmed_failure") and parsed.get("command_identity")
+    ):
+        return False
+    _note_pending_event(repo_root, parsed, failed_identity=str(parsed["command_identity"]))
+    return True
+
+
 def run_active_recall(
     payload: dict[str, Any],
     *,
@@ -2862,16 +2899,7 @@ def run_active_recall(
         # the shared state, or Stop picking another session, would mix sessions.
         return {"status": "invalid_session_id", "hook_output": None, "elapsed_ms": 0.0}
 
-    cwd_raw = payload.get("cwd") if isinstance(payload.get("cwd"), str) else ""
-    cwd_path = Path(cwd_raw) if cwd_raw else (cwd_fallback or Path.cwd())
-    if not cwd_path.exists():
-        cwd_path = cwd_fallback or Path.cwd()
-
-    repo_root = _find_living_repo_root(cwd_path)
-    if repo_root is None:
-        repo_root = _enclosing_session_repo(
-            cwd_path, _sanitize_session_id(payload.get("session_id") or payload.get("sessionId") or "")
-        )
+    repo_root = _payload_repo_root(payload, cwd_fallback)
     if repo_root is None:
         return {"status": "not_mycelium_repo", "hook_output": None, "elapsed_ms": 0.0}
     if repo_opted_out(repo_root):
