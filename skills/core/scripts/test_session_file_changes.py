@@ -586,7 +586,90 @@ def test_git_recount_past_its_time_budget_caps_the_dir(
     assert build_snapshot(repo)["overflow_dirs"] == {}
     monkeypatch.setenv("MYCELIUM_UNTRACKED_COUNT_BUDGET_MS", "0")
     capped = build_snapshot(repo)["overflow_dirs"]
-    assert list(capped) == ["proj/"] and capped["proj/"]["reason"] == "dir_cap"
+    assert list(capped) == ["proj/"] and capped["proj/"]["reason"] == "count_budget"
+
+
+def _ignored_venv_project(repo: Path) -> None:
+    (repo / ".gitignore").write_text(".venv/\n")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-q", "-m", "ignore venv")
+    venv = repo / "proj" / ".venv"
+    venv.mkdir(parents=True)
+    for idx in range(30):
+        (venv / f"mod_{idx:02d}.py").write_text("x\n")
+    (repo / "proj" / "main.py").write_text("print(1)\n")
+    time.sleep(0.02)
+
+
+def test_slow_status_or_spent_recount_budget_never_invents_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Whether git's recount of a directory fits its time budget must not
+    # decide what Stop reports: an untouched directory keeps its snapshot form.
+    import session_file_changes as sfc
+
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_COUNT_BUDGET_MS", "200")
+    repo = _repo(tmp_path)
+    _ignored_venv_project(repo)
+    baseline = build_snapshot(repo)
+    assert baseline["overflow_dirs"] == {}
+
+    # 1. The budget starts after git status, however long status takes.
+    real_run_git = sfc._run_git
+
+    def slow_status(root: Path, *args: str) -> bytes:
+        if args and args[0] == "status":
+            time.sleep(0.3)
+        return real_run_git(root, *args)
+
+    monkeypatch.setattr(sfc, "_run_git", slow_status)
+    assert collect_changes(repo, baseline) == []
+    monkeypatch.setattr(sfc, "_run_git", real_run_git)
+
+    # 2. A directory the snapshot expanded stays expanded when the budget is spent.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_COUNT_BUDGET_MS", "0")
+    assert collect_changes(repo, baseline) == []
+    (repo / "proj" / "main.py").write_text("print('edited, longer')\n")
+    assert collect_changes(repo, baseline) == ["proj/main.py"]
+
+    # 3. A directory capped only because the budget was spent stays capped
+    #    at Stop, even when the recount then succeeds.
+    capped = build_snapshot(repo)
+    assert capped["overflow_dirs"]["proj/"]["reason"] == "count_budget"
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_COUNT_BUDGET_MS", "200")
+    assert collect_changes(repo, capped) == []
+
+
+@pytest.mark.parametrize("vanishes", ["new", "kept"])
+def test_untracked_dir_vanishing_after_status_does_not_crash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, vanishes: str
+) -> None:
+    import shutil
+
+    import session_file_changes as sfc
+
+    repo = _repo(tmp_path)
+    gone = repo / "gone"
+    gone.mkdir()
+    (gone / "f.txt").write_text("x\n")
+    (repo / "stays").mkdir()
+    (repo / "stays" / "s.txt").write_text("s\n")
+    baseline = build_snapshot(repo) if vanishes == "kept" else None
+
+    real_untracked_under = sfc._untracked_under
+
+    def vanish_first(root: Path, rel_dirs: list[str], **kwargs):
+        if gone.exists() and "gone" in rel_dirs:
+            shutil.rmtree(gone)
+        return real_untracked_under(root, rel_dirs, **kwargs)
+
+    monkeypatch.setattr(sfc, "_untracked_under", vanish_first)
+    if baseline is None:
+        files = build_snapshot(repo)["files"]
+        assert "stays/s.txt" in files and not any(p.startswith("gone") for p in files)
+    else:
+        assert collect_changes(repo, baseline) == ["gone/f.txt"]
 
 
 def test_total_cap_never_swallows_small_dirs_or_root_files(
