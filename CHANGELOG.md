@@ -401,6 +401,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     a slow index rebuild cannot make another project's start-up or Stop wait.
     A capped untracked folder is fingerprinted from git's own listing, so an
     ignored log or cache file changing inside it no longer reopens Stop.
+  - **Stop no longer loops on a round of work that changed nothing.** An
+    analysis run that changed no project files used to block every Stop
+    until the host gave up (Claude Code overrode it after nine blocks) or
+    the agent wrote a filler entry. Stop now asks once, says that ending the
+    turn again is fine when there is nothing worth recording, and accepts
+    the retry. The waiver needs proof: a successful comparison against a
+    readable baseline, no edits, and no work that a hook failed to record.
+    A round that changed files is blocked as before.
+  - **On Antigravity, an edit credited late no longer hides a `.living`
+    update.** When Stop recovers an edit after the agent had already
+    recorded a decision, Stop used to report ".living/ not updated" while
+    naming `decisions.md` among the changed files.
 
 - **Auto-lint no longer counts a file it could not lint as fixed.** `scilintr`
   exits 0 with no output on a Python file it cannot parse, so a syntax error
