@@ -133,15 +133,16 @@ fi
 # Decided before the state gate: only an edit to an eligible project file may
 # reopen a live host session whose earlier turn's Stop closed its transaction.
 ELIGIBLE_PATHS=()
-# This call itself wrote a reflection (a Codex apply_patch can change a
-# project file and .living/ together). See the work-cycle step below.
-CALL_UPDATED_LIVING=0
+# Reflection files this call itself wrote (a Codex apply_patch can change a
+# project file and .living/ together). Which of them Stop reads is decided
+# under the session lock; see the work-cycle step below.
+CALL_REFLECTION_PATHS=()
 LIVING_REFLECTION_RE='(^|/)\.living/((learnings|decisions|conventions)\.md|findings/.+)$'
 while IFS= read -r FILE_PATH; do
   [[ -z "$FILE_PATH" ]] && continue
 
   if [[ "$FILE_PATH" =~ $LIVING_REFLECTION_RE ]]; then
-    CALL_UPDATED_LIVING=1
+    CALL_REFLECTION_PATHS+=("$FILE_PATH")
   fi
   # Avoid circular enforcement and ignore local agent/runtime configuration.
   if [[ "$FILE_PATH" == .living/* || "$FILE_PATH" == *"/.living/"* ||
@@ -225,6 +226,34 @@ done
 # work. If the prior cycle was already documented, refresh it so subsequent
 # edits cannot be accepted using an older lifecycle update.
 SESSION_CHANGES_HELPER="${MYCELIUM_SESSION_CHANGES_HELPER:-$HERE/../scripts/session_file_changes.py}"
+
+# call_wrote_stop_notes: this call wrote a reflection file that Stop reads.
+# Stop reads the root's .living/ and the subproject notes folders recorded in
+# the baseline it compares against: the cycle's fingerprint, or the turn's
+# snapshot when the cycle has none (or no cycle is open yet). Notes anywhere
+# else, such as another project's, are no reflection for this work.
+LIVING_REFLECTION_AT_ROOT_RE='^\.living/((learnings|decisions|conventions)\.md|findings/.+)$'
+call_wrote_stop_notes() {
+  (( ${#CALL_REFLECTION_PATHS[@]} > 0 )) || return 1
+  local baseline="$STATE_DIR/living-reminder-baseline.json"
+  local roots="" root="" path=""
+  if [[ ! -f "$STATE_DIR/mycelium-reminded.tmp" || ! -f "$baseline" ]]; then
+    baseline="$STATE_DIR/session-file-baseline.json"
+  fi
+  if [[ -f "$baseline" && -f "$SESSION_CHANGES_HELPER" ]]; then
+    roots=$(python3 "$SESSION_CHANGES_HELPER" nested-living-roots \
+      --repo-root "$REPO_ROOT" --baseline "$baseline" 2>/dev/null) || roots=""
+  fi
+  for path in "${CALL_REFLECTION_PATHS[@]}"; do
+    [[ "$path" =~ $LIVING_REFLECTION_AT_ROOT_RE ]] && return 0
+    while IFS= read -r root; do
+      [[ -n "$root" && "$path" == "$root/"* ]] || continue
+      [[ "${path#"$root/"}" =~ $LIVING_REFLECTION_AT_ROOT_RE ]] && return 0
+    done <<<"$roots"
+  done
+  return 1
+}
+
 if [[ "$BATCH" == 1 ]]; then
   # Antigravity's Stop recovery credits these edits after every command of the
   # turn, so they may have preceded a .living/ update the agent made later in
@@ -232,12 +261,15 @@ if [[ "$BATCH" == 1 ]]; then
   # discount that update. They never restart a cycle; see
   # mycelium_note_recovered_work.
   mycelium_note_recovered_work || true
-elif [[ "$CALL_UPDATED_LIVING" == 1 ]]; then
-  # The same call changed project files and a .living/ reflection file, so
+elif call_wrote_stop_notes; then
+  # The same call changed project files and a reflection file Stop reads, so
   # its edits come with their reflection. Fingerprinting .living/ now would
   # take that update into the new cycle's baseline and Stop would report
   # ".living/ not updated". Keep an open cycle as it is; with none, open one
   # without a fingerprint, so Stop compares .living/ with the turn's start.
+  # The reflection covers this call's edits only: the next call without one
+  # sees .living/ changed since that baseline and starts a fresh cycle (see
+  # mycelium_refresh_work_cycle).
   mycelium_note_recovered_work || true
 else
   mycelium_refresh_work_cycle "$REPO_ROOT" "$SESSION_CHANGES_HELPER" "$SESSION_CWD" || true

@@ -791,7 +791,13 @@ or image beside the media shipped unchecked. The slide gate accepted any
 `data-fig-ref` while the runtime fills only `.slide-figure[data-fig-ref]`,
 and the data gate accepted any `<script data-sci-data>` while the runtime
 reads only `type="application/json"` — both passed while the page rendered
-blank figures.
+blank figures. The activity tracker kept an already documented work cycle
+open for any Codex patch that also wrote a file under some `.living/`,
+including another subproject's notes that Stop never reads, so Stop accepted
+the patch's code on the strength of the earlier reflection. A cycle that
+patch opened without a fingerprint was then judged by root-only mtimes while
+Stop judged it by the turn's snapshot, which also covers the session's
+subproject notes, so later unreflected edits never started a new cycle.
 
 **Invariant:** An exemption's scope is exactly the scope of its evidence
 (the hashed span, the signed file, the tested path) — never the enclosing
@@ -803,7 +809,10 @@ spellings a finding rather than silently accepted.
 outside the vouched span but inside the exempt container, and require a
 finding. For each consumer selector, feed the gate a near-miss (missing
 class, missing type) and require a finding, plus a test that asserts the
-consumer's selector strings still match what the gate enforces.
+consumer's selector strings still match what the gate enforces. For a hook
+that decides ahead of Stop whether work was reflected on, use the baseline
+and notes folders Stop will compare against, and test the folder Stop does
+not read (a sibling project's `.living/`) beside the one it does.
 
 ## 38. A directive delegates a keyed write without supplying the key
 
