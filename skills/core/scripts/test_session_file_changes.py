@@ -5,6 +5,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).parent))
 from session_file_changes import SCHEMA_VERSION, build_snapshot, collect_changes
@@ -672,6 +673,37 @@ def test_stop_recount_of_an_expanded_dir_is_bounded(
     elapsed = time.monotonic() - started
     assert changes == ["proj/"]
     assert elapsed < 5, elapsed
+
+
+def test_untracked_counting_never_enters_an_ignored_subdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An ignored directory can be a stalled network mount: git skips it, but
+    # any directory read inside the hook process could block for good, where
+    # no timer can interrupt it. Counting untracked files must leave it alone.
+    import session_file_changes as sfc
+
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    repo = _repo(tmp_path)
+    _ignored_venv_project(repo)
+    stalled = str(repo / "proj" / ".venv")
+    entered: list[str] = []
+    real_scandir = os.scandir
+
+    def stalling_scandir(path: Any = ".") -> Any:
+        if os.fspath(path).startswith(stalled):
+            entered.append(os.fspath(path))
+            time.sleep(5)
+        return real_scandir(path)
+
+    monkeypatch.setattr(sfc.os, "scandir", stalling_scandir)
+    started = time.monotonic()
+    baseline = build_snapshot(repo)
+    assert baseline["overflow_dirs"] == {}
+    (repo / "proj" / "main.py").write_text("print('edited, longer')\n")
+    assert collect_changes(repo, baseline) == ["proj/main.py"]
+    assert entered == []
+    assert time.monotonic() - started < 4
 
 
 @pytest.mark.parametrize("vanishes", ["new", "kept"])

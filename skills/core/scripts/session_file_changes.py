@@ -15,6 +15,7 @@ import argparse
 import hashlib
 import heapq
 import json
+import math
 import os
 import signal
 import stat as stat_module
@@ -67,15 +68,16 @@ COLLECT_CONTENT_BUDGET_BYTES = 256 * 1024 * 1024
 # Both caps take a MYCELIUM_-prefixed environment override like the budgets.
 UNTRACKED_DIR_FILE_CAP = 500
 UNTRACKED_TOTAL_FILE_CAP = 2_000
-# A directory whose plain walk passes UNTRACKED_DIR_FILE_CAP is recounted with
-# git so ignored files do not count. One read shares this many milliseconds
-# for those recounts; a directory still uncounted then is capped. Override with
+# Untracked directories are counted by git alone (it skips ignored paths, and
+# nothing is read in the hook process). Counting directories new since the
+# snapshot shares this many milliseconds per read; one still uncounted then is
+# capped with reason "count_budget". Override with
 # MYCELIUM_UNTRACKED_COUNT_BUDGET_MS.
-UNTRACKED_COUNT_BUDGET_MS = 250
-# At Stop a directory the snapshot expanded is recounted past that budget, so
-# running out of it never reads as a change, but under this timeout of its
-# own: a recount slower than this means the directory grew a large tree, and
-# it is treated as over the cap. Override with
+UNTRACKED_COUNT_BUDGET_MS = 2_000
+# At Stop the directories the snapshot already sized are counted under this
+# timeout per git call instead, so the budget running out never reads as a
+# change: a count slower than this means a directory grew a large tree, and it
+# is treated as over the cap. Override with
 # MYCELIUM_UNTRACKED_EXPANDED_RECOUNT_TIMEOUT_MS.
 UNTRACKED_EXPANDED_RECOUNT_TIMEOUT_MS = 2_000
 LIVING_FILES = ("learnings.md", "decisions.md", "conventions.md")
@@ -292,121 +294,10 @@ def _parse_porcelain_records(payload: bytes) -> list[tuple[str, str, str | None]
     return records
 
 
-# Returned by _count_untracked_dir when its time budget ran out first.
+# A count from _untracked_under whose git listing ran out of time.
 _OUT_OF_TIME = object()
 # Caps that say nothing about a directory's own size; they hold while it exists.
 _STICKY_CAP_REASONS = ("total_cap", "count_budget")
-
-
-def _count_untracked_dir(
-    repo_root: Path, rel_dir: str, limit: int, deadline: float
-) -> Any:
-    """Return whether git lists at most ``limit`` untracked paths under ``rel_dir``.
-
-    Returns an upper bound on that number when it is within ``limit``, else
-    None. The cap must count what git would list, so ignored files (a
-    virtualenv or caches inside an uncommitted project) never cap a directory
-    and hide edits to its real files. A cheap walk that stops after ``limit``
-    entries settles most directories: it counts ignored files too, so passing
-    it proves git lists no more. Only a directory that fails it is counted
-    with git, whose listing is read as it arrives and abandoned past ``limit``.
-    git walks such a directory's unignored files before it prints anything
-    (it skips ignored directories), so these counts share one time budget,
-    ending at ``deadline`` (a ``time.monotonic()`` value). A directory still
-    uncounted then returns ``_OUT_OF_TIME``; git and anything it started are
-    killed as a group.
-    """
-    raw = _count_dir_entries(repo_root / rel_dir, limit)
-    if raw is not None:
-        return raw
-    timeout = deadline - time.monotonic()
-    if timeout <= 0:
-        return _OUT_OF_TIME
-    try:
-        process = subprocess.Popen(
-            [
-                "git",
-                "-C",
-                str(repo_root),
-                "ls-files",
-                "--others",
-                "--exclude-standard",
-                "-z",
-                "--",
-                rel_dir,
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            env=_git_env(),
-            start_new_session=hasattr(os, "killpg"),
-        )
-    except OSError:
-        return None
-
-    def _kill() -> None:
-        # A child that kept the output pipe open would block the read below.
-        try:
-            if hasattr(os, "killpg"):
-                os.killpg(process.pid, signal.SIGKILL)
-            else:
-                process.kill()
-        except OSError:
-            pass
-
-    count = 0
-    over = False
-    assert process.stdout is not None
-    # A killed git closes its output, which ends the read with a failed status.
-    timed_out: list[bool] = []
-
-    def _expire() -> None:
-        timed_out.append(True)
-        _kill()
-
-    timer = threading.Timer(timeout, _expire)
-    timer.start()
-    try:
-        while True:
-            block = process.stdout.read(65536)
-            if not block:
-                break
-            count += block.count(b"\0")
-            if count > limit:
-                over = True
-                break
-    finally:
-        timer.cancel()
-        if over:
-            _kill()
-        process.stdout.close()
-        returncode = process.wait()
-    if over:
-        return None
-    if timed_out:
-        return _OUT_OF_TIME
-    return count if returncode == 0 else None
-
-
-def _count_dir_entries(full_dir: Path, limit: int) -> int | None:
-    """Return the number of non-directory entries if it is at most ``limit``, else None."""
-    count = 0
-    stack = [str(full_dir)]
-    while stack:
-        current = stack.pop()
-        try:
-            with os.scandir(current) as listing:
-                for entry in listing:
-                    if entry.is_dir(follow_symlinks=False):
-                        if entry.name == ".git" or os.path.lexists(os.path.join(entry.path, ".git")):
-                            continue
-                        stack.append(entry.path)
-                    else:
-                        count += 1
-                        if count > limit:
-                            return None
-        except OSError:
-            return None
-    return count
 
 
 def _bounded_dir_summary(full_dir: Path, limit: int) -> dict[str, Any]:
@@ -633,11 +524,6 @@ def read_worktree_state_bounded(
         else:
             candidate_dirs.append((path, rel_dir))
 
-    # Directories kept expanded whatever the total (they had that form at the
-    # snapshot), and new directories within dir_cap that compete for the total.
-    kept_dirs: list[str] = []
-    new_dirs: list[tuple[str, str]] = []
-
     def _overflow_entry(
         rel_dir: str,
         reason: str,
@@ -667,89 +553,75 @@ def read_worktree_state_bounded(
                 "stat": _metadata(repo_root, p.rstrip("/") if p.endswith("/") else p),
             }
 
-    # Whether the recount budget lasts must not change what Stop reports: a
+    # Untracked directories are counted only by git, which skips ignored
+    # paths, in a subprocess killed with its process group at a timeout. No
+    # directory is read in this process: an ignored network mount that stalls
+    # would block it where no timer can interrupt the call.
+    #
+    # Whether a count finishes in time must not change what Stop reports: a
     # directory keeps its snapshot form unless a count proves it crossed
-    # dir_cap. Hence an expanded one is recounted past the budget (it was
-    # small at the snapshot) under its own timeout, and one capped for the
-    # budget stays capped.
-    # 1. Directories expanded at the snapshot stay expanded unless they exceed dir_cap.
+    # dir_cap. Directories the snapshot already sized are counted under a
+    # timeout of their own (a directory that grew enough to make git take
+    # that long did change), and one capped for the budget stays capped.
     prior_expanded = sorted((p, r) for p, r in candidate_dirs if p in expanded_prefixes)
     new_candidates = sorted((p, r) for p, r in candidate_dirs if p not in expanded_prefixes)
-    for path, rel_dir in prior_expanded:
-        count = _count_untracked_dir(repo_root, rel_dir, dir_cap, count_deadline)
-        if count is _OUT_OF_TIME:
-            count = _count_untracked_dir(
-                repo_root, rel_dir, dir_cap, time.monotonic() + recount_timeout_s
-            )
-        if count is None or count is _OUT_OF_TIME:
-            overflow_dirs[path] = _overflow_entry(rel_dir, "dir_cap", "untracked_dir")
-        else:
-            kept_dirs.append(rel_dir)
-
-    # 2. Directories capped at the snapshot: total_cap and count_budget ones
-    #    stay capped while present; dir_cap ones re-check dir_cap so
-    #    shrinking below it is seen.
+    recounted: list[tuple[str, str]] = list(prior_expanded)
     for path, rel_dir in sorted(prior_overflow_dirs):
         prior_meta = known_untracked_overflow[path]
         prior_reason = prior_meta.get("reason", "dir_cap") if isinstance(prior_meta, dict) else "dir_cap"
         if prior_reason in _STICKY_CAP_REASONS:
             overflow_dirs[path] = _overflow_entry(rel_dir, prior_reason, "untracked_dir")
-            continue
-        count = _count_untracked_dir(repo_root, rel_dir, dir_cap, count_deadline)
-        if count is None or count is _OUT_OF_TIME:
-            overflow_dirs[path] = _overflow_entry(rel_dir, "dir_cap", "untracked_dir")
         else:
-            kept_dirs.append(rel_dir)
-
-    # 3. A capped directory that git now lists piecemeal (a file inside it was staged).
+            recounted.append((path, rel_dir))
+    # A capped directory that git now lists piecemeal (a file inside it was
+    # staged) is recounted as a whole.
     for d in sorted(set(split_overflow_files) | set(split_overflow_dirs)):
-        rel_dir = d.rstrip("/")
         prior_meta = known_untracked_overflow[d]
         prior_reason = prior_meta.get("reason", "dir_cap") if isinstance(prior_meta, dict) else "dir_cap"
-        if prior_reason in _STICKY_CAP_REASONS or _count_untracked_dir(
-            repo_root, rel_dir, dir_cap, count_deadline
-        ) in (None, _OUT_OF_TIME):
-            overflow_dirs[d] = _overflow_entry(
-                rel_dir,
-                prior_reason if prior_reason in _STICKY_CAP_REASONS else "dir_cap",
-                "untracked_dir",
-            )
+        if prior_reason in _STICKY_CAP_REASONS:
+            overflow_dirs[d] = _overflow_entry(d.rstrip("/"), prior_reason, "untracked_dir")
         else:
-            _expand(split_overflow_files.get(d, []))
-            kept_dirs.extend(split_overflow_dirs.get(d, []))
+            recounted.append((d, d.rstrip("/")))
 
-    # 4. New untracked directories over dir_cap are capped; the rest compete
-    #    for the total in step 6.
+    # 1. Directories expanded or dir_cap-capped at the snapshot are expanded
+    #    while within dir_cap (so shrinking below it is seen), else capped.
+    total_expanded = 0
+    recounts, recount_listed = _untracked_under(
+        repo_root,
+        [rel_dir for _, rel_dir in recounted],
+        keep_budget=None,
+        limit=dir_cap,
+        call_timeout=recount_timeout_s,
+    )
+    for path, rel_dir in recounted:
+        if _is_int(recounts[rel_dir]):
+            _expand(recount_listed[rel_dir])
+            total_expanded += len(recount_listed[rel_dir])
+        else:
+            overflow_dirs[path] = _overflow_entry(rel_dir, "dir_cap", "untracked_dir")
+
+    # 2. New directories over dir_cap are capped. The rest compete by exact
+    #    count; the listing keeps paths only for the smallest ones that fit in
+    #    what is left of the total, so memory stays bounded by the total cap.
+    new_counts, new_listed = _untracked_under(
+        repo_root,
+        [rel_dir for _, rel_dir in new_candidates],
+        keep_budget=max(0, total_cap - total_expanded),
+        limit=dir_cap,
+        deadline=count_deadline,
+    )
+    # (count, overflow key, kind, path for the overflow stat, loose paths or None)
+    competing: list[tuple[int, str, str, str, list[str] | None]] = []
     for path, rel_dir in new_candidates:
-        count = _count_untracked_dir(repo_root, rel_dir, dir_cap, count_deadline)
+        count = new_counts[rel_dir]
         if count is _OUT_OF_TIME:
             overflow_dirs[path] = _overflow_entry(rel_dir, "count_budget", "untracked_dir")
         elif count is None:
             overflow_dirs[path] = _overflow_entry(rel_dir, "dir_cap", "untracked_dir")
         else:
-            new_dirs.append((path, rel_dir))
+            competing.append((count, path, "untracked_dir", rel_dir, None))
 
-    total_expanded = 0
-    kept_listed = _untracked_under(repo_root, kept_dirs, keep_budget=None)[1]
-    for rel_dir in kept_dirs:
-        _expand(kept_listed[rel_dir])
-        total_expanded += len(kept_listed[rel_dir])
-
-    # New directories compete by exact count. One streamed listing counts them
-    # all but keeps paths only for the smallest ones that fit in what is left
-    # of the total, so memory stays bounded by the total cap.
-    new_counts, new_listed = _untracked_under(
-        repo_root,
-        [rel_dir for _, rel_dir in new_dirs],
-        keep_budget=max(0, total_cap - total_expanded),
-    )
-    # (count, overflow key, kind, path for the overflow stat, loose paths or None)
-    competing: list[tuple[int, str, str, str, list[str] | None]] = [
-        (new_counts[rel_dir], path, "untracked_dir", rel_dir, None)
-        for path, rel_dir in new_dirs
-    ]
-
-    # 5. Loose untracked files in tracked directories, grouped by parent directory.
+    # 3. Loose untracked files in tracked directories, grouped by parent directory.
     staged_loose_by_parent: dict[str, list[str]] = {}
     if baseline_files is not None:
         for p, entry in entries.items():
@@ -785,47 +657,67 @@ def read_worktree_state_bounded(
         _expand(paths)
         total_expanded += len(paths)
 
-    # 6. The total cap. New groups (untracked directories and loose files of
+    # 4. The total cap. New groups (untracked directories and loose files of
     #    one directory) are expanded smallest first, so the total collapses
     #    the largest new groups and never a small directory or a few root
     #    files that merely sort after big directories by name. Groups kept
     #    from the snapshot were counted first and are never collapsed here.
-    chosen_dirs: list[str] = []
+    chosen: list[tuple[str, str]] = []
     for count, key, kind, stat_rel, paths in sorted(competing, key=lambda item: item[:2]):
         if total_expanded + count > total_cap:
             overflow_dirs[key] = _overflow_entry(stat_rel, "total_cap", kind, paths=paths)
             continue
         total_expanded += count
         if paths is None:
-            chosen_dirs.append(stat_rel)
+            chosen.append((key, stat_rel))
         else:
             _expand(paths)
     # The chosen directories are a smallest-first run within the budget, so
     # the listing above kept them; relist any it could not (a failed batch or
     # an unexpected listing order).
-    missing = [rel_dir for rel_dir in chosen_dirs if rel_dir not in new_listed]
-    new_listed.update(_untracked_under(repo_root, missing, keep_budget=None)[1])
-    for rel_dir in chosen_dirs:
-        _expand(new_listed[rel_dir])
+    missing = [rel_dir for _, rel_dir in chosen if rel_dir not in new_listed]
+    relisted, relisted_paths = _untracked_under(
+        repo_root, missing, keep_budget=None, limit=dir_cap, call_timeout=recount_timeout_s
+    )
+    for path, rel_dir in chosen:
+        if rel_dir in new_listed:
+            _expand(new_listed[rel_dir])
+        elif _is_int(relisted[rel_dir]):
+            _expand(relisted_paths[rel_dir])
+        else:
+            overflow_dirs[path] = _overflow_entry(rel_dir, "count_budget", "untracked_dir")
     return entries, overflow_dirs
 
 
 def _untracked_under(
-    repo_root: Path, rel_dirs: list[str], *, keep_budget: int | None
-) -> tuple[dict[str, int], dict[str, list[str]]]:
+    repo_root: Path,
+    rel_dirs: list[str],
+    *,
+    keep_budget: int | None,
+    limit: int,
+    deadline: float | None = None,
+    call_timeout: float | None = None,
+) -> tuple[dict[str, Any], dict[str, list[str]]]:
     """Count the paths git lists as untracked under each directory, keeping some.
 
-    The directories are disjoint and each holds at most dir_cap untracked
-    paths. git's listing is read as it streams. With ``keep_budget`` None every
-    directory's paths are kept. Otherwise paths are kept only for the
+    Returns (counts, kept). A count is the number of paths when it is at most
+    ``limit``, None past ``limit`` or when git failed, and ``_OUT_OF_TIME``
+    when git had not finished by ``deadline`` (a ``time.monotonic()`` value
+    shared by all batches) or within ``call_timeout`` seconds of a batch's
+    start. git runs in its own process group, killed as a whole at the time
+    limit, so neither git nor a child holding its output can stall the read.
+
+    git's listing is read as it streams; no directory holds more than
+    ``limit`` + 1 paths in memory. With ``keep_budget`` None the paths of
+    every directory within ``limit`` are kept (an empty list for one that
+    vanished after git status). Otherwise paths are kept only for the
     smallest directories (by count, then name) whose counts sum to at most
     ``keep_budget``: whenever the kept paths exceed it, the largest kept
     directory is dropped. git lists each directory's paths together, so a
     directory is weighed once complete, and memory stays within
-    ``keep_budget`` plus one directory. A batch git fails on contributes
-    nothing.
+    ``keep_budget`` plus one directory.
     """
-    counts: dict[str, int] = {rel_dir: 0 for rel_dir in rel_dirs}
+    counts: dict[str, Any] = {rel_dir: 0 for rel_dir in rel_dirs}
     kept_raw: dict[str, list[bytes]] = {}
     kept_total = 0
     finished: set[str] = set()
@@ -836,6 +728,9 @@ def _untracked_under(
 
     def finish(owner: str, raws: list[bytes]) -> None:
         nonlocal kept_total
+        if counts[owner] > limit:
+            kept_total -= len(kept_raw.pop(owner, []))
+            return
         if keep_budget is None:
             kept_raw.setdefault(owner, []).extend(raws)
             return
@@ -847,14 +742,26 @@ def _untracked_under(
         kept_raw[owner] = raws
         kept_total += len(raws)
         heapq.heappush(largest, (-len(raws), -rank[owner], owner))
-        while keep_budget is not None and kept_total > keep_budget and largest:
+        while kept_total > keep_budget and largest:
             _, _, dropped = heapq.heappop(largest)
             if dropped in kept_raw:
                 kept_total -= len(kept_raw.pop(dropped))
 
+    def fail(chunk: list[str], outcome: Any) -> None:
+        nonlocal kept_total
+        for rel_dir in chunk:
+            counts[rel_dir] = outcome
+            kept_total -= len(kept_raw.pop(rel_dir, []))
+
     chunk_size = 200
     for start in range(0, len(ordered), chunk_size):
         chunk = ordered[start : start + chunk_size]
+        timeout = call_timeout if call_timeout is not None else math.inf
+        if deadline is not None:
+            timeout = min(timeout, deadline - time.monotonic())
+        if timeout <= 0:
+            fail(chunk, _OUT_OF_TIME)
+            continue
         try:
             process = subprocess.Popen(
                 [
@@ -871,47 +778,72 @@ def _untracked_under(
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 env=_git_env(),
+                start_new_session=hasattr(os, "killpg"),
             )
         except OSError:
+            fail(chunk, None)
             continue
         assert process.stdout is not None
+        timed_out: list[bool] = []
+
+        def expire(process: subprocess.Popen[bytes] = process) -> None:
+            timed_out.append(True)
+            try:
+                if hasattr(os, "killpg"):
+                    os.killpg(process.pid, signal.SIGKILL)
+                else:
+                    process.kill()
+            except OSError:
+                pass
+
+        timer = threading.Timer(timeout, expire) if timeout != math.inf else None
+        if timer is not None:
+            timer.start()
         pending = b""
         prefix = b""
         owner: str | None = None
         raws: list[bytes] = []
-        with process.stdout:
-            while True:
-                block = process.stdout.read(65536)
-                if not block:
-                    break
-                records = (pending + block).split(b"\0")
-                pending = records.pop()
-                for raw in records:
-                    if owner is None or not raw.startswith(prefix):
-                        index = raw.find(b"/")
-                        while index != -1 and raw[: index + 1] not in owners:
-                            index = raw.find(b"/", index + 1)
-                        if index == -1:
-                            continue
-                        if owner is not None:
-                            finish(owner, raws)
-                        prefix = raw[: index + 1]
-                        owner = owners[prefix]
-                        raws = []
-                    counts[owner] += 1
-                    raws.append(raw)
-        if owner is not None:
-            finish(owner, raws)
-        if process.wait() != 0:
-            for rel_dir in chunk:
-                counts[rel_dir] = 0
-                kept_total -= len(kept_raw.pop(rel_dir, []))
+        try:
+            with process.stdout:
+                while True:
+                    block = process.stdout.read(65536)
+                    if not block:
+                        break
+                    records = (pending + block).split(b"\0")
+                    pending = records.pop()
+                    for raw in records:
+                        if owner is None or not raw.startswith(prefix):
+                            index = raw.find(b"/")
+                            while index != -1 and raw[: index + 1] not in owners:
+                                index = raw.find(b"/", index + 1)
+                            if index == -1:
+                                continue
+                            if owner is not None:
+                                finish(owner, raws)
+                            prefix = raw[: index + 1]
+                            owner = owners[prefix]
+                            raws = []
+                        counts[owner] += 1
+                        if counts[owner] <= limit:
+                            raws.append(raw)
+            if owner is not None:
+                finish(owner, raws)
+        finally:
+            if timer is not None:
+                timer.cancel()
+            returncode = process.wait()
+        if timed_out:
+            fail(chunk, _OUT_OF_TIME)
+        elif returncode != 0:
+            fail(chunk, None)
+    for rel_dir, count in counts.items():
+        if _is_int(count) and count > limit:
+            counts[rel_dir] = None
     kept = {rel_dir: [_decode_path(raw) for raw in raws] for rel_dir, raws in kept_raw.items()}
     if keep_budget is None:
-        # Every directory gets an entry, even one that vanished after git
-        # status (it lists nothing) or whose paths could not be kept.
         for rel_dir in rel_dirs:
-            kept.setdefault(rel_dir, [])
+            if _is_int(counts[rel_dir]):
+                kept.setdefault(rel_dir, [])
     return counts, kept
 
 
