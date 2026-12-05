@@ -234,6 +234,7 @@ def test_oversized_choice_file_is_read_no_further(repo: Path, capsys: pytest.Cap
     t0 = time.monotonic()
     assert ar.repo_opted_out(repo) is True  # malformed: off
     assert time.monotonic() - t0 < 0.5
+    assert ar.repo_opted_out(repo, warn=True) is True
     assert "larger than 4096 bytes" in capsys.readouterr().err
     t0 = time.monotonic()
     proc = _run_hook({"hook_event_name": "UserPromptSubmit", "session_id": "s-big", "cwd": str(repo),

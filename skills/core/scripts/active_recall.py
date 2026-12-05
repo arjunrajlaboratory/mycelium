@@ -37,6 +37,7 @@ from mycelium_locks import (  # noqa: E402
     atomic_write_text,
     durable_path_lock,
     find_living_repo_root as _shared_find_living_repo_root,
+    sanitize_session_id,
 )
 
 DEFAULT_TURN_MAX_CHARS = 1600
@@ -186,13 +187,15 @@ HOOK_LOCK_TIMEOUT_SECONDS = 2.0
 ACTIVE_RECALL_SETTINGS_MAX_BYTES = 4096
 
 
-def repo_opted_out(repo_root: Path) -> bool:
+def repo_opted_out(repo_root: Path, *, warn: bool = False) -> bool:
     """True when the repository has opted out of active recall.
 
     Absent `.living/active-recall.json`: on (the default). `{"active_recall": true}`:
     on. Anything else there (false, another value, malformed, unreadable, a link,
     larger than ACTIVE_RECALL_SETTINGS_MAX_BYTES) is off: a file in that place means
     someone chose. At most that many bytes are read, since every hook reads it.
+    ``warn`` (the CLI) notes an oversized file on stderr; hook paths stay silent,
+    since the shell hook reads any stderr as a crash and logs it on every event.
     """
     path = repo_root / ACTIVE_RECALL_SETTINGS_REL
     try:
@@ -203,6 +206,8 @@ def repo_opted_out(repo_root: Path) -> bool:
         with path.open("rb") as fh:
             raw = fh.read(ACTIVE_RECALL_SETTINGS_MAX_BYTES + 1)
         if len(raw) > ACTIVE_RECALL_SETTINGS_MAX_BYTES:
+            if not warn:
+                return True
             sys.stderr.write(
                 f"active_recall: {path} is larger than {ACTIVE_RECALL_SETTINGS_MAX_BYTES} bytes; "
                 "treating it as malformed (active recall off)\n"
@@ -1717,11 +1722,19 @@ def _response_output_text(payload: dict[str, Any], *, include_stderr: bool = Fal
 
 
 def _sanitize_session_id(raw_sid: Any) -> str:
-    """Return a safe session ID token or empty string for shared-state fallback."""
-    session_id = str(raw_sid).strip() if isinstance(raw_sid, str) else ""
-    if not _VALID_SESSION_ID_RE.match(session_id):
-        return ""
-    return session_id
+    """Return a safe single-segment session ID, or empty string (missing or invalid).
+
+    The shared validator: no `..`, no separators, 1-128 safe characters.
+    """
+    return sanitize_session_id(raw_sid)
+
+
+def _session_id_invalid(payload: dict[str, Any]) -> bool:
+    """An id is present but unusable: the event is skipped, never filed under another id."""
+    raw = payload.get("session_id") or payload.get("sessionId")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return False
+    return not sanitize_session_id(raw)
 
 
 def parse_hook_payload(
@@ -2689,6 +2702,17 @@ def _run_stop_attribution(
     t0: float,
 ) -> dict[str, Any]:
     """Evaluate closed-loop attribution on ``Stop`` and update recall-ledger cleanly."""
+    if not parsed["session_id"]:
+        # No session id: this event's state is the shared fallback, which is not a
+        # session; evaluating "the latest session" would attribute someone else's.
+        return {
+            "status": "stop_skipped",
+            "event": "Stop",
+            "mode": "stop",
+            "reason": "no_session_id",
+            "hook_output": None,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
     try:
         import recall_attribution as ra
 
@@ -2793,6 +2817,11 @@ def run_active_recall(
 
     if os.environ.get("MYCELIUM_ACTIVE_RECALL", "1").strip() != "1":
         return {"status": "disabled", "hook_output": None, "elapsed_ms": 0.0}
+
+    if _session_id_invalid(payload):
+        # A present but invalid id (`..`, a path, too long) is skipped: filing it under
+        # the shared state, or Stop picking another session, would mix sessions.
+        return {"status": "invalid_session_id", "hook_output": None, "elapsed_ms": 0.0}
 
     cwd_raw = payload.get("cwd") if isinstance(payload.get("cwd"), str) else ""
     cwd_path = Path(cwd_raw) if cwd_raw else (cwd_fallback or Path.cwd())
@@ -3282,7 +3311,7 @@ def install_hooks(repo_root: Path, hooks_dir: Path | None = None) -> dict[str, A
     opt_back_in = False
     if choice_path.exists() or choice_path.is_symlink():
         _preflight_choice_target(repo_root)
-        opt_back_in = repo_opted_out(repo_root)
+        opt_back_in = repo_opted_out(repo_root, warn=True)
     if settings_path.parent.is_symlink() or settings_path.is_symlink():
         raise LockError(f"Refusing symlinked Claude hook settings path: {settings_path}")
 

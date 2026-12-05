@@ -496,3 +496,39 @@ def test_global_ledger_trims_sessions_and_never_recounts_them(tmp_path: Path, mo
     led = json.loads(path.read_text(encoding="utf-8"))
     assert led["entries"]["global:python:g1"]["times_injected"] == before, "a trimmed session is not counted twice"
 
+
+# --- K. A present but invalid session id skips the event; only a missing one falls back ----
+
+
+@pytest.mark.parametrize("sid", ["..", "conv..1", "a/b", "x" * 200, "has space"])
+def test_invalid_session_id_skips_the_event(repo: Path, sid: str) -> None:
+    res = _fail(repo, sid, SCORE)
+    assert res["status"] == "invalid_session_id" and res["hook_output"] is None
+    stop = _stop(repo, sid)
+    assert stop["status"] == "invalid_session_id"
+    mycelium = repo / ".mycelium"
+    assert not (mycelium / "active-recall-state.json").exists()
+    assert not (mycelium / "sessions").exists() or not any((mycelium / "sessions").iterdir())
+    assert not (mycelium / "recall-ledger.json").exists()
+
+
+def test_missing_session_id_stop_never_evaluates_another_session(repo: Path) -> None:
+    _fail(repo, "s-k-other", SCORE)
+    _fail(repo, "s-k-other", SCORE)
+    res = _run(repo, {"hook_event_name": "Stop", "stop_hook_active": False})
+    assert res["status"] != "stop_evaluated" or not res.get("evaluated_count")
+    assert not (repo / ".mycelium" / "recall-ledger.json").exists(), "s-k-other was not attributed by proxy"
+
+
+# --- L. The oversized choice file opts out silently on the hook path ----------------------
+
+
+def test_oversized_choice_file_is_silent_on_the_hook_path(repo: Path) -> None:
+    from test_active_recall import _run_hook
+
+    (repo / ".living" / "active-recall.json").write_text('{"active_recall": true, "pad": "' + "x" * 5000 + '"}')
+    (repo / ".mycelium").mkdir(exist_ok=True)
+    proc = _run_hook({"hook_event_name": "UserPromptSubmit", "session_id": "s-l", "cwd": str(repo),
+                      "prompt": "Filter NaN weights"}, repo)
+    assert proc.returncode == 0 and proc.stdout.strip() in ("", "{}")
+    assert not (repo / ".mycelium" / "last-recall-error.log").exists()
