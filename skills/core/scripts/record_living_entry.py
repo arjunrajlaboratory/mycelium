@@ -1,0 +1,905 @@
+#!/usr/bin/env python3
+"""Schema-validated write-side helper and linter for `.living/` entries.
+
+Normalizes learnings, decisions, and findings at write time so agents emit
+predictable structure (explicit 1-line Rule, clean scope/anchors, unambiguous
+Supersedes links) rather than relying on fragile free-form prose heuristics.
+
+Stdlib-only and Python 3.9+ compatible.
+"""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import re
+import stat
+import sys
+from typing import Any
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+import markdown_fences as fences  # noqa: E402
+import memory_index as mi  # noqa: E402
+from mycelium_locks import (  # noqa: E402
+    LockError,
+    atomic_write_text,
+    coordination_root_for,
+    durable_path_lock,
+)
+
+VALID_CATEGORIES = ("gotcha", "edge-case", "insight", "failure", "tip")
+VALID_MITIGATIONS = ("structural", "convention", "ambient-awareness")
+VALID_DECISION_STATUSES = ("active", "provisional", "held", "shelved", "rejected")
+VALID_FINDING_STATUSES = ("preliminary", "supported", "robust", "contradicted")
+VALID_DIRECTIONS = ("supports", "contradicts", "refines")
+VALID_GLOBAL_DOMAINS = (
+    "python-patterns",
+    "debugging-patterns",
+    "external-apis",
+    "data-pipelines",
+    "testing-patterns",
+    "git-workflows",
+    "environment-setup",
+    "figure-standards",
+    "scientific-analysis",
+    "llm-patterns",
+    "writing-conventions",
+    "publishing-workflows",
+    "spatial-biology",
+    "data-formats",
+    "architecture-patterns",
+    "output-workflows",
+    "documentation",
+    "visualization",
+    "conventions",
+)
+_GLOBAL_DOMAIN_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,40}$")
+
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_POSITIONAL_ID_RE = re.compile(r"\b[LD]-(?:legacy-|bullet-)?\d+\b", re.IGNORECASE)
+_AMBIGUOUS_NONE_RE = re.compile(
+    r"^(?:none|n/?a|no|nothing|null)\b\s*[;,:]\s*\S+", re.IGNORECASE
+)
+_PRESCRIPTIVE_KEYS = (
+    "rule", "operational rule", "general principle", "correction",
+    "actual root cause", "root cause", "fix", "resolution",
+    "bottom line", "key rule", "takeaway", "implication", "implications",
+)
+
+
+def _today_utc() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def _clean_line(val: str, field_name: str, *, allow_empty: bool = False) -> str:
+    cleaned = re.sub(r"\s+", " ", val).strip()
+    if not cleaned and not allow_empty:
+        raise ValueError(f"{field_name} must not be empty")
+    return cleaned
+
+
+def _validate_date(date_str: str) -> str:
+    d = date_str.strip()
+    if not _DATE_RE.match(d):
+        raise ValueError(f"Invalid YYYY-MM-DD date: {date_str!r}")
+    try:
+        datetime.strptime(d, "%Y-%m-%d")
+    except ValueError:
+        raise ValueError(f"Invalid YYYY-MM-DD date: {date_str!r}") from None
+    return d
+
+
+def _normalize_anchor_arg(raw: str, repo_root: Path) -> str:
+    s = raw.strip().strip("`'\"")
+    if not s:
+        return ""
+    p = Path(s)
+    if p.is_absolute():
+        try:
+            s = p.resolve().relative_to(repo_root.resolve()).as_posix()
+        except ValueError:
+            s = s.replace("\\", "/")
+    else:
+        s = s.replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    return s
+
+
+def _validate_supersedes(raw: str, *, forbid_positional: bool) -> str:
+    val = _clean_line(raw, "--supersedes", allow_empty=True)
+    if not val:
+        return "none"
+    if _AMBIGUOUS_NONE_RE.match(val):
+        raise ValueError(
+            "Ambiguous --supersedes value starting with 'none; ...': "
+            "use --supersedes 'none' and pass additive links via --related."
+        )
+    if forbid_positional and val.lower() not in {"none", "n/a", "-"}:
+        if _POSITIONAL_ID_RE.search(val):
+            raise ValueError(
+                "Positional ID (e.g. D-7) is forbidden in decision --supersedes; "
+                "cite exact '[YYYY-MM-DD] Heading Title' per decision-status.md."
+            )
+    return val
+
+
+def _ensure_regular_living_file(target: Path, header_text: str) -> None:
+    living = target.parent
+    if living.is_symlink():
+        raise LockError(f"Refusing symlinked .living directory: {living}")
+    if not living.exists():
+        living.mkdir(parents=True, exist_ok=True)
+    if living.is_symlink() or not living.is_dir():
+        raise LockError(f"Unsafe .living path: {living}")
+    if target.is_symlink():
+        raise LockError(f"Refusing symlinked target file: {target}")
+    if target.exists():
+        st = target.lstat()
+        if not stat.S_ISREG(st.st_mode):
+            raise LockError(f"Unsafe non-regular target file: {target}")
+
+
+def _refresh_index_if_present(living_dir: Path) -> None:
+    """Eagerly rebuild existing `.mycelium/memory-index.sqlite` fail-open."""
+    try:
+        db_p = mi.default_db_path(living_dir)
+        if db_p.is_file() and not db_p.is_symlink():
+            mi.build_index(living_dir, db_p)
+    except Exception:
+        pass
+
+
+def _append_markdown_entry(target: Path, default_header: str, block: str) -> int:
+    """Append a normalized markdown entry atomically under durable_path_lock."""
+    _ensure_regular_living_file(target, default_header)
+    root = coordination_root_for(target)
+    with durable_path_lock(target, root=root):
+        if target.is_symlink():
+            raise LockError(f"Refusing symlinked target file: {target}")
+        if target.exists():
+            st = target.lstat()
+            if not stat.S_ISREG(st.st_mode):
+                raise LockError(f"Unsafe non-regular target file: {target}")
+            existing = target.read_text(encoding="utf-8")
+        else:
+            existing = default_header
+        if existing and not existing.endswith("\n"):
+            existing += "\n"
+        separator = "\n" if existing.strip() else ""
+        start_line = existing.count("\n") + (1 if separator else 0) + 1
+        updated = f"{existing}{separator}{block.rstrip()}\n"
+        atomic_write_text(target, updated, root=root)
+    return start_line
+
+
+def record_learning(
+    living_dir: Path,
+    *,
+    title: str,
+    category: str,
+    rule: str,
+    what_happened: str,
+    why_it_matters: str,
+    resolution: str = "",
+    applies_when: str = "",
+    not_applies_when: str = "",
+    anchors: list[str] | None = None,
+    tags: list[str] | None = None,
+    mitigation_type: str = "ambient-awareness",
+    candidate: str = "",
+    supersedes: str = "",
+    related: str = "",
+    source: str = "",
+    date: str | None = None,
+) -> dict[str, Any]:
+    mi._validate_living_dir(living_dir)
+    if category not in VALID_CATEGORIES:
+        raise ValueError(f"Invalid --category {category!r}; choose from {VALID_CATEGORIES}")
+    if mitigation_type not in VALID_MITIGATIONS:
+        raise ValueError(
+            f"Invalid --mitigation-type {mitigation_type!r}; choose from {VALID_MITIGATIONS}"
+        )
+
+    use_date = _validate_date(date or _today_utc())
+    c_title = _clean_line(title, "--title")
+    c_rule = _clean_line(rule, "--rule")
+    c_what = _clean_line(what_happened, "--what-happened")
+    c_why = _clean_line(why_it_matters, "--why-it-matters")
+    c_res = _clean_line(resolution, "--resolution", allow_empty=True)
+    c_app = _clean_line(applies_when, "--applies-when", allow_empty=True)
+    c_not_app = _clean_line(not_applies_when, "--not-applies-when", allow_empty=True)
+    c_cand = _clean_line(candidate, "--candidate", allow_empty=True)
+    c_sup = _validate_supersedes(supersedes, forbid_positional=False) if supersedes else ""
+    c_rel = _clean_line(related, "--related", allow_empty=True)
+    c_src = _clean_line(source, "--source", allow_empty=True)
+
+    repo_root = living_dir.resolve().parent
+    norm_anchors = [
+        a for a in (_normalize_anchor_arg(x, repo_root) for x in (anchors or [])) if a
+    ]
+    clean_tags = [t.strip().strip("#") for t in (tags or []) if t.strip()]
+
+    lines = [
+        f"### [{use_date}] {c_title}",
+        "",
+        f"**Category**: {category}",
+        f"**Rule**: {c_rule}",
+    ]
+    if c_app:
+        lines.append(f"**Applies when**: {c_app}")
+    if c_not_app:
+        lines.append(f"**Does NOT apply when**: {c_not_app}")
+    if norm_anchors:
+        lines.append("**Anchors**: " + ", ".join(f"`{a}`" for a in norm_anchors))
+    if c_sup and c_sup.lower() != "none":
+        lines.append(f"**Supersedes**: {c_sup}")
+    if c_rel:
+        lines.append(f"**Related**: {c_rel}")
+    lines.extend(
+        [
+            "",
+            f"**What happened**: {c_what}",
+            "",
+            f"**Why it matters**: {c_why}",
+        ]
+    )
+    if c_res:
+        lines.extend(["", f"**Resolution**: {c_res}"])
+    if clean_tags:
+        lines.extend(["", "**Tags**: [" + ", ".join(clean_tags) + "]"])
+    lines.extend(["", f"**mitigation_type**: {mitigation_type}"])
+    if c_cand:
+        lines.extend(["", f"**structural_mitigation_candidate**: {c_cand}"])
+    if c_src:
+        lines.extend(["", f"source: {c_src}"])
+
+    target = living_dir / "learnings.md"
+    line_no = _append_markdown_entry(target, "# Learnings\n", "\n".join(lines))
+    _refresh_index_if_present(living_dir)
+    return {
+        "kind": "learning",
+        "path": str(target),
+        "line_no": line_no,
+        "heading": f"### [{use_date}] {c_title}",
+        "anchors": norm_anchors,
+        "tags": clean_tags,
+    }
+
+
+def record_decision(
+    living_dir: Path,
+    *,
+    title: str,
+    context: str,
+    decision: str,
+    status: str = "active",
+    supersedes: str = "none",
+    related: str = "",
+    scope: str = "",
+    revisit_when: str = "",
+    resolved_by: str = "",
+    alternatives: list[str] | None = None,
+    rationale: str = "",
+    consequences: str = "",
+    tags: list[str] | None = None,
+    date: str | None = None,
+) -> dict[str, Any]:
+    mi._validate_living_dir(living_dir)
+    if status not in VALID_DECISION_STATUSES:
+        raise ValueError(
+            f"Invalid --status {status!r}; choose from {VALID_DECISION_STATUSES}"
+        )
+
+    use_date = _validate_date(date or _today_utc())
+    c_title = _clean_line(title, "--title")
+    c_ctx = _clean_line(context, "--context")
+    c_dec = _clean_line(decision, "--decision")
+    c_sup = _validate_supersedes(supersedes, forbid_positional=True)
+    c_rel = _clean_line(related, "--related", allow_empty=True)
+    c_scope = _clean_line(scope, "--scope", allow_empty=True) or "Project-wide unless narrowed."
+    c_rev = _clean_line(revisit_when, "--revisit-when", allow_empty=True) or "New evidence invalidates the rationale."
+    c_res_by = _clean_line(resolved_by, "--resolved-by", allow_empty=True)
+    c_rat = _clean_line(rationale, "--rationale", allow_empty=True)
+    c_cons = _clean_line(consequences, "--consequences", allow_empty=True)
+    clean_tags = [t.strip().strip("#") for t in (tags or []) if t.strip()]
+
+    lines = [
+        f"### [{use_date}] {c_title}",
+        "",
+        f"**Context**: {c_ctx}",
+        "",
+        f"**Decision**: {c_dec}",
+        "",
+        f"**Status**: {status}",
+        "",
+        f"**Supersedes**: {c_sup}",
+    ]
+    if c_rel:
+        lines.extend(["", f"**Related**: {c_rel}"])
+    lines.extend(
+        [
+            "",
+            f"**Scope**: {c_scope}",
+            "",
+            f"**Revisit when**: {c_rev}",
+        ]
+    )
+    if c_res_by:
+        lines.extend(["", f"**Resolved-by**: {c_res_by}"])
+    if alternatives:
+        lines.extend(["", "**Alternatives considered**:"])
+        for alt in alternatives:
+            c_alt = _clean_line(alt, "--alternative")
+            lines.append(f"- {c_alt}")
+    if c_rat:
+        lines.extend(["", f"**Rationale**: {c_rat}"])
+    if c_cons:
+        lines.extend(["", f"**Consequences**: {c_cons}"])
+    if clean_tags:
+        lines.extend(["", "**Tags**: [" + ", ".join(clean_tags) + "]"])
+
+    target = living_dir / "decisions.md"
+    line_no = _append_markdown_entry(target, "# Decisions\n", "\n".join(lines))
+    _refresh_index_if_present(living_dir)
+    return {
+        "kind": "decision",
+        "path": str(target),
+        "line_no": line_no,
+        "heading": f"### [{use_date}] {c_title}",
+        "status": status,
+        "supersedes": c_sup,
+    }
+
+
+def record_finding(
+    living_dir: Path,
+    *,
+    topic: str,
+    claim: str,
+    implications: str,
+    status: str = "preliminary",
+    tags: list[str] | None = None,
+    session: str = "manual",
+    dataset: str = "repo",
+    project: str = "",
+    result: str = "",
+    direction: str = "supports",
+    date: str | None = None,
+    description: str = "",
+) -> dict[str, Any]:
+    mi._validate_living_dir(living_dir)
+    if status not in VALID_FINDING_STATUSES:
+        raise ValueError(
+            f"Invalid --status {status!r}; choose from {VALID_FINDING_STATUSES}"
+        )
+    if direction not in VALID_DIRECTIONS:
+        raise ValueError(
+            f"Invalid --direction {direction!r}; choose from {VALID_DIRECTIONS}"
+        )
+
+    slug = re.sub(r"[^a-z0-9_-]+", "-", topic.strip().lower()).strip("-")
+    if not slug:
+        raise ValueError("--topic must produce a non-empty slug")
+    use_date = _validate_date(date or _today_utc())
+
+    def _cell(val: str, fallback: str = "-") -> str:
+        s = re.sub(r"\s+", " ", val).strip().replace("|", "/")
+        return s or fallback
+
+    c_claim = _clean_line(claim, "--claim")
+    c_imp = _clean_line(implications, "--implications")
+    clean_tags = [t.strip().strip("#") for t in (tags or []) if t.strip()]
+    proj_name = project.strip() or living_dir.resolve().parent.name
+
+    findings_dir = living_dir / "findings"
+    if findings_dir.is_symlink():
+        raise LockError(f"Refusing symlinked findings directory: {findings_dir}")
+    findings_dir.mkdir(parents=True, exist_ok=True)
+    target = findings_dir / f"{slug}.md"
+    if target.is_symlink():
+        raise LockError(f"Refusing symlinked findings topic file: {target}")
+
+    header = (
+        f"---\n"
+        f"topic: {slug}\n"
+        f"description: {_cell(description, f'Empirical findings on {slug}')}\n"
+        f"last_updated: {use_date}\n"
+        f"status: active\n"
+        f"---\n\n"
+        f"# {slug}\n"
+    )
+    root = coordination_root_for(target)
+    with durable_path_lock(target, root=root):
+        if target.exists():
+            st = target.lstat()
+            if not stat.S_ISREG(st.st_mode):
+                raise LockError(f"Unsafe non-regular findings file: {target}")
+            existing = target.read_text(encoding="utf-8")
+        else:
+            existing = header
+
+        existing_nums = [
+            int(m.group(1))
+            for line in existing.splitlines()
+            for m in [re.match(r"^##\s+F-(\d+)\b", line)]
+            if m
+        ]
+        next_num = (max(existing_nums) + 1) if existing_nums else 1
+        fid = f"F-{next_num:03d}"
+
+        block_lines = [
+            f"## {fid}: {mi._clip_word(c_claim, 100)}",
+            f"**Status:** {status}",
+            f"**Claim:** {c_claim}",
+            f"**Implications:** {c_imp}",
+            "**Tags:** " + (", ".join(clean_tags) if clean_tags else slug),
+            "",
+            "### Evidence Ledger",
+            "| Date | Run/Session | Dataset | Project | Result | Direction |",
+            "|------|-------------|---------|---------|--------|-----------|",
+            f"| {use_date} | {_cell(session)} | {_cell(dataset)} | {_cell(proj_name)} | {_cell(result, c_claim)} | {direction} |",
+        ]
+        if existing and not existing.endswith("\n"):
+            existing += "\n"
+        separator = "\n" if existing.strip() else ""
+        start_line = existing.count("\n") + (1 if separator else 0) + 1
+        updated = f"{existing}{separator}" + "\n".join(block_lines) + "\n"
+        atomic_write_text(target, updated, root=root)
+
+    _refresh_index_if_present(living_dir)
+    return {
+        "kind": "finding",
+        "finding_id": fid,
+        "path": str(target),
+        "line_no": start_line,
+        "status": status,
+    }
+
+
+def record_global_learning(
+    global_dir: Path | None = None,
+    *,
+    domain: str,
+    title: str,
+    what: str,
+    evidence: str,
+    when_useful: str,
+    scope: str = "cross-project",
+    status: str = "unreviewed",
+    tags: list[str] | None = None,
+    promoted_by: str = "mycelium",
+    date: str | None = None,
+    last_validated: str | None = None,
+) -> dict[str, Any]:
+    """Append a deduplicated domain-file learning to global `~/.mycelium/knowledge/`.
+
+    `date` is the heading date (part of the entry's identity); `last_validated`
+    defaults to it. A title already in the store under any status (including
+    superseded, rejected or held ones) is never appended again.
+    """
+    import federated_recall as fr
+
+    raw_dom = domain.strip().lower()
+    if raw_dom.endswith(".md"):
+        raw_dom = raw_dom[:-3]
+    if raw_dom not in VALID_GLOBAL_DOMAINS and not _GLOBAL_DOMAIN_RE.match(raw_dom):
+        raise ValueError(f"Invalid global --domain {domain!r}")
+
+    target_dir = global_dir if global_dir is not None else (Path.home() / ".mycelium" / "knowledge")
+    if target_dir.is_symlink():
+        raise LockError(f"Refusing symlinked global knowledge directory: {target_dir}")
+    if target_dir.parent.is_symlink():
+        raise LockError(f"Refusing symlinked global parent directory: {target_dir.parent}")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    resolved_gdir = target_dir.resolve()
+    target = resolved_gdir / f"{raw_dom}.md"
+    if target.is_symlink():
+        raise LockError(f"Refusing symlinked global file: {target}")
+
+    use_date = _validate_date(date or _today_utc())
+    validated_date = _validate_date(last_validated) if last_validated else use_date
+    c_title = _clean_line(title, "--title")
+    c_what = _clean_line(what, "--what")
+    c_ev = _clean_line(evidence, "--evidence")
+    c_when = _clean_line(when_useful, "--when-useful")
+    c_scope = _clean_line(scope, "--scope", allow_empty=True) or "cross-project"
+    c_status = _clean_line(status, "--status", allow_empty=True) or "unreviewed"
+    clean_tags = [t.strip().strip("#") for t in (tags or []) if t.strip()]
+
+    # Title-level deduplication and append inside a directory-wide global write lock
+    new_key = fr._norm_title_key(c_title)
+    lines = [
+        f"### [{use_date}] {c_title}",
+        "",
+        f"**What:** {c_what}",
+        f"**Evidence:** {c_ev}",
+        f"**When useful:** {c_when}",
+        f"**Scope:** {c_scope}",
+        f"**Status:** {c_status}",
+        f"**Last validated:** {validated_date}",
+        f"**Promoted:** {promoted_by}",
+    ]
+    if clean_tags:
+        lines.append("**Tags:** " + ", ".join(clean_tags))
+    block = "\n".join(lines)
+
+    default_hdr = f"# {raw_dom.replace('-', ' ').title()}\n"
+    lock_root = resolved_gdir.parent
+    # The same lock triage-global holds for its whole read-classify-write.
+    global_lock_path = fr.global_write_lock_path(resolved_gdir)
+    with durable_path_lock(global_lock_path, root=lock_root):
+        existing_entries = fr.parse_global_knowledge(resolved_gdir)
+        for ex in existing_entries:
+            if fr._norm_title_key(str(ex.get("title") or "")) == new_key:
+                return {
+                    "kind": "global",
+                    "status": "duplicate",
+                    "skipped": True,
+                    "existing_id": ex["entry_id"],
+                    "domain": raw_dom,
+                    "title": c_title,
+                    "path": str(resolved_gdir / f"{ex['domain']}.md"),
+                }
+
+        if target.exists():
+            st = target.lstat()
+            if not stat.S_ISREG(st.st_mode):
+                raise LockError(f"Unsafe non-regular global file: {target}")
+            existing = target.read_text(encoding="utf-8")
+        else:
+            existing = default_hdr
+        if existing and not existing.endswith("\n"):
+            existing += "\n"
+        separator = "\n" if existing.strip() else ""
+        line_no = existing.count("\n") + (1 if separator else 0) + 1
+        updated = f"{existing}{separator}{block}\n"
+        atomic_write_text(target, updated, root=lock_root)
+
+    try:
+        gdb = fr.default_global_db_path(resolved_gdir)
+        if gdb.is_file() and not gdb.is_symlink():
+            fr.build_global_index(resolved_gdir, db_path=gdb, force=True)
+    except Exception:
+        pass
+
+    return {
+        "kind": "global",
+        "status": "recorded",
+        "skipped": False,
+        "domain": raw_dom,
+        "path": str(target),
+        "line_no": line_no,
+        "heading": f"### [{use_date}] {c_title}",
+    }
+
+
+def validate_living(living_dir: Path) -> dict[str, Any]:
+    """Audit `.living/` markdown logs for structural and semantic write drift."""
+    issues: list[dict[str, Any]] = []
+
+    def add_issue(severity: str, code: str, file_name: str, line: int, message: str) -> None:
+        issues.append(
+            {
+                "severity": severity,
+                "code": code,
+                "file": file_name,
+                "line": line,
+                "message": message,
+            }
+        )
+
+    if living_dir.is_symlink():
+        add_issue("error", "symlink_violation", ".living", 0, f"Symlinked directory: {living_dir}")
+        return {"valid": False, "error_count": 1, "warning_count": 0, "issues": issues}
+
+    if not living_dir.is_dir():
+        add_issue("error", "missing_living_dir", ".living", 0, f"Directory not found: {living_dir}")
+        return {"valid": False, "error_count": 1, "warning_count": 0, "issues": issues}
+
+    for fname, prefix in (("learnings.md", "L"), ("decisions.md", "D")):
+        fpath = living_dir / fname
+        if fpath.is_symlink():
+            add_issue("error", "symlink_violation", fname, 0, f"Symlinked file refused: {fpath}")
+            continue
+        if not fpath.is_file():
+            continue
+
+        raw_lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
+        unclosed = fences.unclosed_fence_line(raw_lines)
+        if unclosed is not None:
+            add_issue(
+                "warning",
+                "unclosed_code_fence",
+                fname,
+                unclosed,
+                f"Code fence opened at line {unclosed} is never closed",
+            )
+
+        entries, stats = mi._parse_single_file(fpath, fname.replace(".md", ""), prefix)
+
+        # Identify non-canonical H2 entries and bullet-dated items via parsed IDs
+        for e in entries:
+            eid = e["entry_id"]
+            if "-legacy-" in eid:
+                add_issue(
+                    "warning",
+                    "non_canonical_h2_entry",
+                    fname,
+                    e["line_no"],
+                    f"Entry uses '##' instead of canonical '### [YYYY-MM-DD] ...': {e['raw_heading'][:80]}",
+                )
+            elif "-bullet-" in eid:
+                add_issue(
+                    "warning",
+                    "bullet_dated_learning",
+                    fname,
+                    e["line_no"],
+                    f"Standalone dated bullet instead of canonical '### [YYYY-MM-DD]' entry: {e['title'][:80]}",
+                )
+
+            body_lines = e["body"].splitlines()[1:]
+            if fname == "learnings.md" and eid.startswith("L-") and "-bullet-" not in eid:
+                fields = mi._collect_bold_fields(body_lines)
+                has_prescriptive = any(
+                    any(h in k for h in _PRESCRIPTIVE_KEYS) for k, _ in fields
+                )
+                if not has_prescriptive:
+                    add_issue(
+                        "warning",
+                        "missing_rule_summary",
+                        fname,
+                        e["line_no"],
+                        f"Learning '{e['title'][:70]}' lacks an explicit **Rule** / **Resolution** / **Fix** field",
+                    )
+
+            for offset, ln, indent in fences.visible_lines(body_lines):
+                if indent >= 4:
+                    continue
+                lm = mi._SUPERSEDES_LINE_RE.match(ln)
+                if not lm:
+                    continue
+                sval = lm.group(1).strip()
+                abs_line = e["line_no"] + offset + 1
+                if _AMBIGUOUS_NONE_RE.match(sval):
+                    add_issue(
+                        "error",
+                        "ambiguous_supersedes_negation",
+                        fname,
+                        abs_line,
+                        f"Ambiguous **Supersedes** begins with negation followed by text: {sval[:80]}",
+                    )
+                if fname == "decisions.md" and sval.lower() not in {"none", "n/a", "-"}:
+                    if not mi._NEGATION_PREFIX_RE.match(sval) and _POSITIONAL_ID_RE.search(sval):
+                        add_issue(
+                            "warning",
+                            "positional_supersedes_id",
+                            fname,
+                            abs_line,
+                            f"Decision **Supersedes** cites positional ID instead of '[YYYY-MM-DD] Title': {sval[:80]}",
+                        )
+
+        if stats["skipped_sections"] > 0:
+            add_issue(
+                "warning",
+                "skipped_short_h2_sections",
+                fname,
+                0,
+                f"{stats['skipped_sections']} short non-boilerplate '##' section(s) skipped",
+            )
+
+    findings_dir = living_dir / "findings"
+    if findings_dir.is_symlink():
+        add_issue("error", "symlink_violation", "findings", 0, f"Symlinked findings dir: {findings_dir}")
+    elif findings_dir.is_dir():
+        for tf in sorted(findings_dir.glob("*.md")):
+            if tf.name in {"INDEX.md", "FINDINGS_REGISTRY.md"}:
+                continue
+            if tf.is_symlink():
+                add_issue("error", "symlink_violation", f"findings/{tf.name}", 0, f"Symlinked topic file: {tf}")
+                continue
+            unclosed = fences.unclosed_fence_line(
+                tf.read_text(encoding="utf-8", errors="replace").splitlines()
+            )
+            if unclosed is not None:
+                add_issue(
+                    "warning",
+                    "unclosed_code_fence",
+                    f"findings/{tf.name}",
+                    unclosed,
+                    f"Unclosed code fence at line {unclosed}",
+                )
+
+    err_cnt = sum(1 for i in issues if i["severity"] == "error")
+    warn_cnt = sum(1 for i in issues if i["severity"] == "warning")
+    return {
+        "valid": err_cnt == 0,
+        "error_count": err_cnt,
+        "warning_count": warn_cnt,
+        "issues": issues,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Schema-validated write-side entry recorder and linter for .living/."
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_l = sub.add_parser("learning", help="Append a canonical learning entry.")
+    p_l.add_argument("--living-dir", required=True, type=Path)
+    p_l.add_argument("--title", required=True)
+    p_l.add_argument("--category", required=True, choices=VALID_CATEGORIES)
+    p_l.add_argument("--rule", required=True)
+    p_l.add_argument("--what-happened", required=True)
+    p_l.add_argument("--why-it-matters", required=True)
+    p_l.add_argument("--resolution", default="")
+    p_l.add_argument("--applies-when", default="")
+    p_l.add_argument("--not-applies-when", default="")
+    p_l.add_argument("--anchor", dest="anchors", action="append", default=[])
+    p_l.add_argument("--tag", dest="tags", action="append", default=[])
+    p_l.add_argument("--mitigation-type", default="ambient-awareness", choices=VALID_MITIGATIONS)
+    p_l.add_argument("--candidate", default="")
+    p_l.add_argument("--supersedes", default="")
+    p_l.add_argument("--related", default="")
+    p_l.add_argument("--source", default="")
+    p_l.add_argument("--date", default=None)
+    p_l.add_argument("--json", action="store_true")
+
+    p_d = sub.add_parser("decision", help="Append a canonical decision entry.")
+    p_d.add_argument("--living-dir", required=True, type=Path)
+    p_d.add_argument("--title", required=True)
+    p_d.add_argument("--context", required=True)
+    p_d.add_argument("--decision", required=True)
+    p_d.add_argument("--status", default="active", choices=VALID_DECISION_STATUSES)
+    p_d.add_argument("--supersedes", default="none")
+    p_d.add_argument("--related", default="")
+    p_d.add_argument("--scope", default="")
+    p_d.add_argument("--revisit-when", default="")
+    p_d.add_argument("--resolved-by", default="")
+    p_d.add_argument("--alternative", dest="alternatives", action="append", default=[])
+    p_d.add_argument("--rationale", default="")
+    p_d.add_argument("--consequences", default="")
+    p_d.add_argument("--tag", dest="tags", action="append", default=[])
+    p_d.add_argument("--date", default=None)
+    p_d.add_argument("--json", action="store_true")
+
+    p_f = sub.add_parser("finding", help="Append a canonical empirical finding entry.")
+    p_f.add_argument("--living-dir", required=True, type=Path)
+    p_f.add_argument("--topic", required=True)
+    p_f.add_argument("--claim", required=True)
+    p_f.add_argument("--implications", required=True)
+    p_f.add_argument("--status", default="preliminary", choices=VALID_FINDING_STATUSES)
+    p_f.add_argument("--tag", dest="tags", action="append", default=[])
+    p_f.add_argument("--session", default="manual")
+    p_f.add_argument("--dataset", default="repo")
+    p_f.add_argument("--project", default="")
+    p_f.add_argument("--result", default="")
+    p_f.add_argument("--direction", default="supports", choices=VALID_DIRECTIONS)
+    p_f.add_argument("--description", default="")
+    p_f.add_argument("--date", default=None)
+    p_f.add_argument("--json", action="store_true")
+
+    p_v = sub.add_parser("validate", help="Audit .living/ entries for write drift.")
+    p_v.add_argument("--living-dir", required=True, type=Path)
+    p_v.add_argument("--strict", action="store_true")
+    p_v.add_argument("--json", action="store_true")
+
+    p_g = sub.add_parser("global", help="Append a deduplicated global learning to ~/.mycelium/knowledge.")
+    p_g.add_argument("--global-dir", type=Path, default=None)
+    p_g.add_argument("--domain", required=True)
+    p_g.add_argument("--title", required=True)
+    p_g.add_argument("--what", required=True)
+    p_g.add_argument("--evidence", required=True)
+    p_g.add_argument("--when-useful", required=True)
+    p_g.add_argument("--scope", default="cross-project")
+    p_g.add_argument("--status", default="unreviewed")
+    p_g.add_argument("--tag", dest="tags", action="append", default=[])
+    p_g.add_argument("--promoted-by", default="mycelium")
+    p_g.add_argument("--date", default=None)
+    p_g.add_argument("--json", action="store_true")
+
+    args = parser.parse_args()
+    try:
+        if args.cmd == "learning":
+            res = record_learning(
+                args.living_dir,
+                title=args.title,
+                category=args.category,
+                rule=args.rule,
+                what_happened=args.what_happened,
+                why_it_matters=args.why_it_matters,
+                resolution=args.resolution,
+                applies_when=args.applies_when,
+                not_applies_when=args.not_applies_when,
+                anchors=args.anchors,
+                tags=args.tags,
+                mitigation_type=args.mitigation_type,
+                candidate=args.candidate,
+                supersedes=args.supersedes,
+                related=args.related,
+                source=args.source,
+                date=args.date,
+            )
+            print(json.dumps(res, indent=2) if args.json else f"Recorded {res['heading']} -> {res['path']}:{res['line_no']}")
+        elif args.cmd == "decision":
+            res = record_decision(
+                args.living_dir,
+                title=args.title,
+                context=args.context,
+                decision=args.decision,
+                status=args.status,
+                supersedes=args.supersedes,
+                related=args.related,
+                scope=args.scope,
+                revisit_when=args.revisit_when,
+                resolved_by=args.resolved_by,
+                alternatives=args.alternatives,
+                rationale=args.rationale,
+                consequences=args.consequences,
+                tags=args.tags,
+                date=args.date,
+            )
+            print(json.dumps(res, indent=2) if args.json else f"Recorded {res['heading']} -> {res['path']}:{res['line_no']}")
+        elif args.cmd == "finding":
+            res = record_finding(
+                args.living_dir,
+                topic=args.topic,
+                claim=args.claim,
+                implications=args.implications,
+                status=args.status,
+                tags=args.tags,
+                session=args.session,
+                dataset=args.dataset,
+                project=args.project,
+                result=args.result,
+                direction=args.direction,
+                description=args.description,
+                date=args.date,
+            )
+            print(json.dumps(res, indent=2) if args.json else f"Recorded {res['finding_id']} -> {res['path']}:{res['line_no']}")
+        elif args.cmd == "validate":
+            res = validate_living(args.living_dir)
+            if args.json:
+                print(json.dumps(res, indent=2))
+            else:
+                print(
+                    f"validate: {'OK' if res['valid'] else 'FAILED'} "
+                    f"({res['error_count']} errors, {res['warning_count']} warnings)"
+                )
+                for iss in res["issues"][:25]:
+                    print(f"  [{iss['severity']}] {iss['file']}:{iss['line']} {iss['code']}: {iss['message']}")
+            if not res["valid"] or (args.strict and res["warning_count"] > 0):
+                sys.exit(1)
+        elif args.cmd == "global":
+            res = record_global_learning(
+                args.global_dir,
+                domain=args.domain,
+                title=args.title,
+                what=args.what,
+                evidence=args.evidence,
+                when_useful=args.when_useful,
+                scope=args.scope,
+                status=args.status,
+                tags=args.tags,
+                promoted_by=args.promoted_by,
+                date=args.date,
+            )
+            if args.json:
+                print(json.dumps(res, indent=2))
+            elif res.get("skipped"):
+                print(f"Skipped duplicate global entry ({res['existing_id']}) at {res['path']}")
+            else:
+                print(f"Promoted global {res['heading']} -> {res['path']}:{res['line_no']}")
+    except (ValueError, LockError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()
