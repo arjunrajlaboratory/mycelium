@@ -283,7 +283,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     counted by what git lists, not by every file on disk. The total cap
     collapses the largest new folders first, never a small one or the
     files at the root. Folder names are passed to git literally, so a name
-    such as `:(top)x` no longer hides its files.
+    such as `:(top)x` no longer hides its files. Counting goes through git
+    under a time limit, never an in-process walk that a stalled mount could
+    hang.
   - **SessionStart keeps the summary and the knowledge map under its cap.**
     The long one-off notices (handoff path, audit due, transfer due) are
     shortened to their first sentence before the summary or the map is cut.
@@ -300,9 +302,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     next time, and indexes built before this release rebuild once. Finding
     IDs are unique across topic files.
   - **The global knowledge store keeps projects private.** Promotion refuses
-    an entry that contains a data path (anything but exact system paths such
-    as `/dev/null` or `/usr/bin/env`) and no longer writes project names into
-    global entries. Scanning sibling projects needs the
+    an entry that names any path (other than a device file such as
+    `/dev/null` or a program in `/usr/bin`) or any URL other than a public
+    web link, and no longer writes project names into global entries. Scanning sibling projects needs the
     federation opt-in. A git worktree no longer treats its own main checkout
     as a parent project. The agent asks the user before passing `--confirm`.
   - **Active recall credits and blames correctly.** A command longer than
