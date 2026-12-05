@@ -70,6 +70,17 @@ _HYPHEN_LIB_RE = re.compile(r"\b[a-z][a-z0-9]*(?:-[a-z0-9]+){1,4}\b", re.IGNOREC
 _PRIVATE_USER_PATH_RE = re.compile(
     r"(?:(?:/Users/|/home/)[A-Za-z0-9._-]+/|[A-Za-z]:\\+Users\\+[A-Za-z0-9._-]+\\+)"
 )
+# Any absolute or home-relative path: `/mnt/x/y`, `~/x`, `C:\x`, `C:/x`, `\\host\share`.
+# A POSIX path needs two segments (a lone `/tmp` names no private data) and must not
+# follow a word character, `.`, `:` or `/` (so `and/or`, `./x/y`, `s/a/b/` and URLs
+# do not match).
+_PATH_STOP = r"""\s`'"()<>|,;"""
+_ABSOLUTE_PATH_RE = re.compile(
+    rf"(?<![\w:/.~-])/[^{_PATH_STOP}/]+/"
+    rf"|(?<![\w/])~[A-Za-z0-9._-]*/[^{_PATH_STOP}]"
+    rf"|(?<![A-Za-z0-9])[A-Za-z]:[\\/]+[^{_PATH_STOP}]"
+    rf"|(?<![\w\\])\\\\[^\s\\]+\\[^{_PATH_STOP}]"
+)
 _GENERIC_PROJECT_ONLY_RE = re.compile(
     r"(?:\b(?:only\s+(?:for|in|applies\s+to)\s+(?:this|the\s+current|our)\s+(?:project|repo|repository|codebase)|"
     r"(?:this|current)\s+(?:project|repo|repository|codebase)\s+only|"
@@ -242,6 +253,16 @@ def _has_private_user_path(text: str) -> bool:
     return bool(text and _PRIVATE_USER_PATH_RE.search(text))
 
 
+def _has_absolute_path(text: str) -> bool:
+    """True when text names any absolute or home-relative filesystem path.
+
+    Checked before anything is written to the shared global store: a path
+    from one machine (`/mnt/clinic/cohort/visits.csv`) can name private data
+    and does not help another project, so a promotion carrying one is refused.
+    """
+    return bool(text and (_ABSOLUTE_PATH_RE.search(text) or _PRIVATE_USER_PATH_RE.search(text)))
+
+
 def assess_global_portability(entry: dict[str, Any]) -> tuple[bool, list[str]]:
     """Deterministic portability & safety audit for a global entry."""
     reasons: list[str] = []
@@ -273,18 +294,20 @@ def assess_global_portability(entry: dict[str, Any]) -> tuple[bool, list[str]]:
     return len(reasons) == 0, reasons
 
 
+def global_knowledge_dir_candidate(override: Path | None = None) -> Path:
+    """The global store path named by the caller, the environment, or the default."""
+    if override is not None:
+        return override
+    env_dir = (
+        os.environ.get("MYCELIUM_GLOBAL_KNOWLEDGE_DIR", "").strip()
+        or os.environ.get("MYCELIUM_KNOWLEDGE_DIR", "").strip()
+    )
+    return Path(env_dir) if env_dir else Path.home() / ".mycelium" / "knowledge"
+
+
 def resolve_global_knowledge_dir(override: Path | None = None) -> Path | None:
     """Resolve `~/.mycelium/knowledge` (or `MYCELIUM_GLOBAL_KNOWLEDGE_DIR` / `MYCELIUM_KNOWLEDGE_DIR`)."""
-    cand = override
-    if cand is None:
-        env_dir = (
-            os.environ.get("MYCELIUM_GLOBAL_KNOWLEDGE_DIR", "").strip()
-            or os.environ.get("MYCELIUM_KNOWLEDGE_DIR", "").strip()
-        )
-        if env_dir:
-            cand = Path(env_dir)
-        else:
-            cand = Path.home() / ".mycelium" / "knowledge"
+    cand = global_knowledge_dir_candidate(override)
     try:
         stop = cand.parent.parent if cand.parent.parent != cand.parent else None
         if _has_symlink_ancestor(cand, stop_at=stop):
@@ -1206,11 +1229,65 @@ def scope_raw_val(row: sqlite3.Row) -> str:
         return ""
 
 
+def federation_enabled() -> bool:
+    """The parent/sibling tier opt-in: MYCELIUM_FEDERATED_RECALL=1."""
+    return os.environ.get("MYCELIUM_FEDERATED_RECALL", "0").strip() == "1"
+
+
+def _git_common_dir(root: Path) -> Path | None:
+    """The shared git directory of the checkout at *root*, without running git.
+
+    A main checkout's `.git` is that directory. A linked worktree's `.git` is a
+    file (`gitdir: <main>/.git/worktrees/<name>`) whose admin directory holds a
+    `commondir` file pointing back at the shared one.
+    """
+    dotgit = root / ".git"
+    try:
+        if _safe_is_symlink(dotgit):
+            return None
+        if dotgit.is_dir():
+            return dotgit.resolve()
+        if not dotgit.is_file():
+            return None
+        m = re.match(r"gitdir:\s*(.+)", dotgit.read_text(encoding="utf-8", errors="replace")[:4096].strip())
+        if not m:
+            return None
+        gitdir = Path(m.group(1).strip())
+        if not gitdir.is_absolute():
+            gitdir = root / gitdir
+        commondir = gitdir / "commondir"
+        if commondir.is_file():
+            common = Path(commondir.read_text(encoding="utf-8", errors="replace").strip())
+            return (common if common.is_absolute() else gitdir / common).resolve()
+        return gitdir.resolve()
+    except OSError:
+        return None
+
+
+def _claude_worktree_main(repo_root: Path) -> Path | None:
+    """The main checkout for a `<main>/.claude/worktrees/<name>` layout, else None."""
+    wt_dir = repo_root.parent
+    if wt_dir.name == "worktrees" and wt_dir.parent.name == ".claude":
+        return wt_dir.parent.parent
+    return None
+
+
 def find_parent_living_dirs(repo_root: Path, max_depth: int = 3) -> list[Path]:
-    """Walk up from *repo_root* collecting parent meta-project `.living/` dirs."""
+    """Walk up from *repo_root* collecting parent meta-project `.living/` dirs.
+
+    An ancestor that is the same repository is not a parent project: a git
+    worktree at `proj/.claude/worktrees/feat` would otherwise read its own main
+    checkout `proj/.living` as a parent tier. Same repository means the same
+    shared git directory, or (without git metadata) the `.claude/worktrees`
+    layout. A different repository nested inside a meta-project directory is
+    still a child of that meta-project: the umbrella layout has no other marker.
+    """
     parents: list[Path] = []
     home_res = Path.home().resolve()
-    cur = repo_root.resolve().parent
+    root_res = repo_root.resolve()
+    own_git = _git_common_dir(root_res)
+    layout_main = _claude_worktree_main(root_res)
+    cur = root_res.parent
     for _ in range(max_depth):
         if cur == cur.parent or cur == home_res:
             break
@@ -1218,7 +1295,8 @@ def find_parent_living_dirs(repo_root: Path, max_depth: int = 3) -> list[Path]:
             break
         cand = cur / ".living"
         try:
-            if not _safe_is_symlink(cand) and cand.is_dir():
+            same_repo = cur == layout_main or (own_git is not None and _git_common_dir(cur) == own_git)
+            if not same_repo and not _safe_is_symlink(cand) and cand.is_dir():
                 parents.append(cand)
         except OSError:
             pass
@@ -1298,7 +1376,7 @@ def query_federated(
     fed_cache_dir = cache_dir if cache_dir is not None else (repo_root / ".mycelium" / "federated-cache")
 
     if include_parent is None:
-        include_parent = os.environ.get("MYCELIUM_FEDERATED_RECALL", "0").strip() == "1"
+        include_parent = federation_enabled()
     if include_global is None:
         include_global = os.environ.get("MYCELIUM_GLOBAL_RECALL", "0").strip() == "1"
 
@@ -1521,7 +1599,7 @@ def _passes_local_portability_gate(live: dict[str, Any]) -> bool:
     rule_sum = str(live.get("rule_summary") or "").strip()
     if len(rule_sum) < 12:
         return False
-    if _has_private_user_path(f"{title}\n{rule_sum}\n{live.get('applies_when', '')}"):
+    if _has_absolute_path(f"{title}\n{rule_sum}\n{live.get('applies_when', '')}\n{live.get('tags_raw', '')}"):
         return False
     scope_kind, _ = _classify_scope(str(live.get("applies_when") or ""))
     if scope_kind == "project_restricted":
@@ -1601,6 +1679,15 @@ def _norm_rule_text(entry: dict[str, Any], strip_names: set[str] | None = None) 
     toks = re.findall(r"[a-z0-9_]+(?:\.[a-z0-9_]+)*", str(entry.get("rule_summary") or "").lower())
     names = {n.lower() for n in (strip_names or set())}
     return " ".join(t for t in toks if t not in names)
+
+
+# `--confirm` is the user's consent to write to a store every project reads; an
+# agent must not supply it on its own.
+GLOBAL_WRITES_DISABLED_HINT = (
+    "global writes are off. Ask the user whether to write to the shared global store "
+    "(~/.mycelium/knowledge) and pass --confirm only after they explicitly agree; "
+    "or the user can set MYCELIUM_GLOBAL_RECALL=1"
+)
 
 
 def global_writes_allowed(confirm: bool = False) -> bool:
@@ -1833,9 +1920,14 @@ def scan_promotion_candidates(
 
     # 2. Independent cross-subproject recurrence across sibling .living/learnings.md
     cross_candidates: list[dict[str, Any]] = []
-    search_root = siblings_root.resolve() if siblings_root is not None else (
-        find_parent_living_dirs(repo_root)[0].parent if find_parent_living_dirs(repo_root) else None
-    )
+    # Reading sibling projects needs the same opt-in as reading the parent tier
+    # (MYCELIUM_FEDERATED_RECALL=1), or an explicit --siblings-root.
+    search_root: Path | None = None
+    if siblings_root is not None:
+        search_root = siblings_root.resolve()
+    elif federation_enabled():
+        parent_livings = find_parent_living_dirs(repo_root)
+        search_root = parent_livings[0].parent if parent_livings else None
     if search_root is not None and search_root.is_dir() and not _safe_is_symlink(search_root):
         skip_names = {".git", "node_modules", "__pycache__", ".venv", "venv", "data", "outputs"}
         # The umbrella's own `.living` aggregates its children, so it is not an
@@ -1935,6 +2027,15 @@ def scan_promotion_candidates(
     }
 
 
+def _names_a_project(text: str, project_names: list[str]) -> bool:
+    """True when text names one of these projects as a whole word (names under 4 chars ignored)."""
+    for name in project_names:
+        name = str(name or "").strip()
+        if len(name) >= 4 and re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", text, re.IGNORECASE):
+            return True
+    return False
+
+
 def _infer_global_domain(entry_text: str) -> str:
     low = entry_text.lower()
     rules = (
@@ -1974,7 +2075,7 @@ def apply_promotions(
         return {
             "ok": False,
             "reason": "global_writes_disabled",
-            "hint": "set MYCELIUM_GLOBAL_RECALL=1 or pass --confirm",
+            "hint": GLOBAL_WRITES_DISABLED_HINT,
             "promoted": [],
             "skipped_duplicates": [],
             "skipped_missing_entries": [],
@@ -1983,7 +2084,23 @@ def apply_promotions(
     repo_root = repo_root.resolve()
     resolved_gdir = resolve_global_knowledge_dir(global_dir)
     if resolved_gdir is None:
-        resolved_gdir = global_dir if global_dir is not None else (Path.home() / ".mycelium" / "knowledge")
+        # Not there yet: create the directory the caller or the environment named
+        # (MYCELIUM_GLOBAL_KNOWLEDGE_DIR / MYCELIUM_KNOWLEDGE_DIR), never silently
+        # fall back to ~/.mycelium/knowledge. Refuse a path that exists but is not
+        # a usable directory, or that sits under a symlink.
+        cand = global_knowledge_dir_candidate(global_dir)
+        stop = cand.parent.parent if cand.parent.parent != cand.parent else None
+        if cand.exists() or _safe_is_symlink(cand) or _has_symlink_ancestor(cand, stop_at=stop):
+            return {
+                "ok": False,
+                "reason": "global_dir_unavailable",
+                "global_dir": str(cand),
+                "promoted": [],
+                "skipped_duplicates": [],
+                "skipped_missing_entries": [],
+                "errors": [],
+            }
+        resolved_gdir = cand
     scan = scan_promotion_candidates(
         repo_root,
         siblings_root=siblings_root,
@@ -1999,6 +2116,7 @@ def apply_promotions(
     promoted: list[dict[str, Any]] = []
     skipped_duplicates: list[dict[str, Any]] = []
     skipped_missing: list[dict[str, Any]] = list(scan.get("skipped_missing_entries") or [])
+    skipped_private: list[dict[str, Any]] = []
     errors: list[str] = []
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
@@ -2017,11 +2135,15 @@ def apply_promotions(
             continue
         title = str(live.get("title") or cand.get("title") or "").strip()
         what = str(live.get("rule_summary") or title).strip()
-        when_useful = str(live.get("applies_when") or f"Generalizable pattern from {repo_root.name} ({eid})").strip()
+        when_useful = str(live.get("applies_when") or "Generalizable pattern from one project's learnings.").strip()
         tags = [t.strip() for t in str(live.get("tags_raw") or "").split(",") if t.strip()]
+        if _has_absolute_path("\n".join([title, what, when_useful, *tags])):
+            skipped_private.append({"entry_id": eid, "title": title, "reason": "absolute_path"})
+            continue
         domain = domain_override or _infer_global_domain(f"{title}\n{what}\n{' '.join(tags)}")
+        # No project names in the shared store; the scan result keeps the source.
         evidence = (
-            f"Promoted from {repo_root.name} {eid}: the exact failing command passed again "
+            "Promoted from one project's learning: the exact failing command passed again "
             f"after a change {cand.get('verified_crash_resolved', 0)} time(s), with "
             f"{cand.get('post_injection_error', 0)} repeat failure(s). One project only; "
             "unreviewed until credited in a second project."
@@ -2052,7 +2174,13 @@ def apply_promotions(
         for cc in scan.get("cross_project_candidates") or []:
             title = str(cc.get("title") or "").strip()
             what = str(cc.get("rule_summary") or title).strip()
-            projs = ", ".join(cc.get("distinct_projects") or [])
+            n_projects = int(cc.get("project_count", 0) or 0)
+            if _has_absolute_path(f"{title}\n{what}"):
+                skipped_private.append({"title": title, "reason": "absolute_path"})
+                continue
+            if _names_a_project(f"{title}\n{what}", cc.get("distinct_projects") or []):
+                skipped_private.append({"title": title, "reason": "names_a_project"})
+                continue
             domain = domain_override or _infer_global_domain(f"{title}\n{what}")
             try:
                 res = rle.record_global_learning(
@@ -2060,11 +2188,12 @@ def apply_promotions(
                     domain=domain,
                     title=title,
                     what=what,
+                    # Counts only: sibling project names stay out of the shared store.
                     evidence=(
-                        f"Similar learnings recorded in {cc.get('project_count', 0)} projects: {projs}. "
+                        f"Similar learnings recorded independently in {n_projects} projects. "
                         "Text similarity only; unreviewed until credited by exact re-runs."
                     ),
-                    when_useful=f"Recurring pattern across {projs}.",
+                    when_useful=f"Recurring pattern seen in {n_projects} projects.",
                     scope="transferable",
                     status="unreviewed",
                     tags=[domain, "cross-project"],
@@ -2086,6 +2215,7 @@ def apply_promotions(
         "promoted": promoted,
         "skipped_duplicates": skipped_duplicates,
         "skipped_missing_entries": skipped_missing,
+        "skipped_private": skipped_private,
         "errors": errors,
     }
 
@@ -2095,8 +2225,29 @@ def apply_promotions(
 _STATUS_PREFIX_RE = re.compile(r"^(\s*(?:[-*]\s*)?)(?=\*\*)")
 
 
-def _atomic_write_bytes(target: Path, content: bytes, *, root: Path) -> None:
-    """Replace one existing regular file atomically with exact bytes, keeping its mode."""
+class _ConcurrentChange(Exception):
+    """The file changed between our read and our replace; redo the edit."""
+
+
+def _file_state(path: Path) -> tuple[int, int, str]:
+    """(size, mtime_ns, sha256) of a file, for detecting a write we did not make."""
+    st = os.lstat(path)
+    return st.st_size, st.st_mtime_ns, hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _atomic_write_bytes(
+    target: Path,
+    content: bytes,
+    *,
+    root: Path,
+    expect: tuple[int, int, str] | None = None,
+) -> None:
+    """Replace one existing regular file atomically with exact bytes, keeping its mode.
+
+    With ``expect`` (the state read before the edit), the file is checked again
+    after the replacement is fully written and right before the rename; if it
+    changed, nothing is replaced and ``_ConcurrentChange`` is raised.
+    """
     target = Path(os.path.abspath(target))
     preflight_target(target, Path(os.path.abspath(root)))
     st = os.lstat(target)
@@ -2109,6 +2260,8 @@ def _atomic_write_bytes(target: Path, content: bytes, *, root: Path) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(temporary, stat.S_IMODE(st.st_mode))
+        if expect is not None and _file_state(target) != expect:
+            raise _ConcurrentChange(str(target))
         os.replace(temporary, target)
         directory_fd = os.open(target.parent, os.O_RDONLY)
         try:
@@ -2123,6 +2276,9 @@ def _atomic_write_bytes(target: Path, content: bytes, *, root: Path) -> None:
         raise
 
 
+_REWRITE_ATTEMPTS = 5
+
+
 def _rewrite_status_lines(fpath: Path, changes: list[tuple[dict[str, Any], str]], lock_root: Path) -> None:
     """Set the Status of exactly these entries (located by heading line), nothing else.
 
@@ -2133,12 +2289,30 @@ def _rewrite_status_lines(fpath: Path, changes: list[tuple[dict[str, Any], str]]
     any `#`/`##` section heading. Every other byte round-trips: line terminators
     (including U+2028 and form feed) and bytes that are not valid UTF-8.
     """
-    data = fpath.read_bytes()
+    # Agents append to these files outside the lock (``printf >>``). Redo the
+    # edit on fresh bytes when the file changed between our read and the rename.
+    for _attempt in range(_REWRITE_ATTEMPTS):
+        before = os.lstat(fpath)
+        data = fpath.read_bytes()
+        expect = (before.st_size, before.st_mtime_ns, hashlib.sha256(data).hexdigest())
+        out = _status_rewrite(data, changes)
+        if out is None or out == data:
+            return
+        try:
+            _atomic_write_bytes(fpath, out, root=lock_root, expect=expect)
+            return
+        except _ConcurrentChange:
+            continue
+    raise RuntimeError(f"{fpath} kept changing during triage; retry later")
+
+
+def _status_rewrite(data: bytes, changes: list[tuple[dict[str, Any], str]]) -> bytes | None:
+    """Return ``data`` with the requested Status lines set, or None if unmappable."""
     text = data.decode("utf-8", errors="surrogateescape")
     texts, ends = _split_keep_terminators(text)
     view = _global_reader_lines(data)
     if len(view) != len(texts):
-        return  # cannot map the parser's lines onto the file's bytes; refuse to write
+        return None  # cannot map the parser's lines onto the file's bytes; refuse to write
     dominant = "\r\n" if text.count("\r\n") * 2 > text.count("\n") else "\n"
     fenced = [f for _, f in fences.mark_fenced(view)]
     h3 = _global_h3_indices(view)
@@ -2178,9 +2352,7 @@ def _rewrite_status_lines(fpath: Path, changes: list[tuple[dict[str, Any], str]]
             new_end = ""
         texts.insert(ins, new_text)
         ends.insert(ins, new_end)
-    out = "".join(t + e for t, e in zip(texts, ends)).encode("utf-8", errors="surrogateescape")
-    if out != data:
-        _atomic_write_bytes(fpath, out, root=lock_root)
+    return "".join(t + e for t, e in zip(texts, ends)).encode("utf-8", errors="surrogateescape")
 
 
 def _entry_ref(e: dict[str, Any]) -> dict[str, Any]:
@@ -2212,7 +2384,7 @@ def triage_global_knowledge(
         return {
             "ok": False,
             "reason": "global_writes_disabled",
-            "hint": "set MYCELIUM_GLOBAL_RECALL=1 or pass --confirm",
+            "hint": GLOBAL_WRITES_DISABLED_HINT,
             "total_entries": 0,
         }
     if not apply:
@@ -2438,7 +2610,7 @@ def main(argv: list[str] | None = None) -> int:
     p_pr.add_argument("--apply", action="store_true")
     p_pr.add_argument("--domain", default=None)
     p_pr.add_argument("--include-cross-project", action="store_true")
-    p_pr.add_argument("--confirm", action="store_true", help="Allow writing to the global store without MYCELIUM_GLOBAL_RECALL=1.")
+    p_pr.add_argument("--confirm", action="store_true", help="Allow writing to the global store without MYCELIUM_GLOBAL_RECALL=1. Pass only after the user explicitly agrees.")
     p_pr.add_argument("--json", action="store_true")
 
     p_tr = sub.add_parser("triage-global", help="Classify global knowledge by status, scope, and portability.")
@@ -2448,7 +2620,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Upgrade well-formed entries with exact re-run credits from 2+ projects to Status: auto-verified.",
     )
-    p_tr.add_argument("--confirm", action="store_true", help="Allow writing to the global store without MYCELIUM_GLOBAL_RECALL=1.")
+    p_tr.add_argument("--confirm", action="store_true", help="Allow writing to the global store without MYCELIUM_GLOBAL_RECALL=1. Pass only after the user explicitly agrees.")
     p_tr.add_argument("--json", action="store_true")
 
     p_au = sub.add_parser("audit-global", help="Audit global entries against recall ledger.")
@@ -2500,6 +2672,12 @@ def main(argv: list[str] | None = None) -> int:
                     if res.get("reason")
                     else f"Promoted {len(res['promoted'])} entry(s) as unreviewed"
                     + _skipped_missing_text(res.get("skipped_missing_entries") or [])
+                    + (
+                        f"\nRefused {len(res['skipped_private'])} entry(s) that name a filesystem path "
+                        "or a project; edit the learning to remove it before promoting."
+                        if res.get("skipped_private")
+                        else ""
+                    )
                 )
             )
             return 0 if res.get("ok") else 1

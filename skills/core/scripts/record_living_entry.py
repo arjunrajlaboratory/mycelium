@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import re
 import stat
@@ -27,9 +28,9 @@ import markdown_fences as fences  # noqa: E402
 import memory_index as mi  # noqa: E402
 from mycelium_locks import (  # noqa: E402
     LockError,
-    atomic_write_text,
     coordination_root_for,
     durable_path_lock,
+    preflight_target,
 )
 
 VALID_CATEGORIES = ("gotcha", "edge-case", "insight", "failure", "tip")
@@ -155,27 +156,90 @@ def _refresh_index_if_present(living_dir: Path) -> None:
         pass
 
 
+def append_in_place(
+    target: Path,
+    default_header: str,
+    block: str,
+    *,
+    root: Path,
+    existing: str | None = None,
+    default_mode: int = 0o644,
+) -> int:
+    """Append ``block`` to ``target`` with one O_APPEND write, never rewriting it.
+
+    The caller holds ``durable_path_lock``, but that lock only orders our own
+    writers: agents also append to these files with ``printf >>``. Reading the
+    file and replacing it would drop any such append that lands in between, so
+    the existing bytes are never rewritten. A missing file is created with
+    ``default_header`` and ``default_mode``; an existing file keeps its mode and
+    any byte-order mark. ``existing`` is the caller's read of the file, used
+    only to decide the separator. Returns the 1-based line where ``block`` starts.
+    """
+    target = Path(os.path.abspath(target))
+    preflight_target(target, Path(os.path.abspath(root)))
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    created = False
+    try:
+        fd = os.open(target, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_EXCL | nofollow, default_mode)
+        created = True
+    except FileExistsError:
+        fd = os.open(target, os.O_RDWR | os.O_APPEND | nofollow)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise LockError(f"Unsafe non-regular target file: {target}")
+        if created:
+            os.fchmod(fd, default_mode)
+            prior = ""
+            head = default_header
+        else:
+            prior = existing if existing is not None else os.pread(fd, st.st_size, 0).decode("utf-8", errors="replace")
+            head = ""
+        if head and not head.endswith("\n"):
+            head += "\n"
+        has_content = bool((prior + head).strip())
+        # Re-read the true last byte right before writing: something may have
+        # been appended since ``existing`` was read.
+        size_now = os.fstat(fd).st_size
+        last = os.pread(fd, 1, size_now - 1) if size_now else b""
+        lead = "\n" if last and last != b"\n" else ""
+        separator = "\n" if has_content else ""
+        data = f"{lead}{head}{separator}{block.rstrip()}\n".encode("utf-8")
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+        os.fsync(fd)
+        end = os.lseek(fd, 0, os.SEEK_CUR)
+        start_offset = end - len(data)
+        before = os.pread(fd, start_offset, 0) if start_offset > 0 else b""
+        prefix_len = len(f"{lead}{head}{separator}".encode("utf-8"))
+        start_line = before.count(b"\n") + data[:prefix_len].count(b"\n") + 1
+    finally:
+        os.close(fd)
+    if created:
+        directory_fd = os.open(target.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    return start_line
+
+
 def _append_markdown_entry(target: Path, default_header: str, block: str) -> int:
-    """Append a normalized markdown entry atomically under durable_path_lock."""
+    """Append a normalized markdown entry in place under durable_path_lock."""
     _ensure_regular_living_file(target, default_header)
     root = coordination_root_for(target)
     with durable_path_lock(target, root=root):
         if target.is_symlink():
             raise LockError(f"Refusing symlinked target file: {target}")
+        existing: str | None = None
         if target.exists():
             st = target.lstat()
             if not stat.S_ISREG(st.st_mode):
                 raise LockError(f"Unsafe non-regular target file: {target}")
             existing = target.read_text(encoding="utf-8")
-        else:
-            existing = default_header
-        if existing and not existing.endswith("\n"):
-            existing += "\n"
-        separator = "\n" if existing.strip() else ""
-        start_line = existing.count("\n") + (1 if separator else 0) + 1
-        updated = f"{existing}{separator}{block.rstrip()}\n"
-        atomic_write_text(target, updated, root=root)
-    return start_line
+        return append_in_place(target, default_header, block, root=root, existing=existing)
 
 
 def record_learning(
@@ -357,6 +421,21 @@ def record_decision(
     }
 
 
+_F_HEADING_RE = re.compile(r"^##\s+F-(\d+)\b")
+
+
+def _max_finding_number(living_dir: Path) -> int:
+    """Highest F-NNN authored in any topic file of this project's findings/."""
+    best = 0
+    for path in mi._iter_finding_files(living_dir):
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        for line, fenced in fences.mark_fenced(lines):
+            m = None if fenced else _F_HEADING_RE.match(line)
+            if m:
+                best = max(best, int(m.group(1)))
+    return best
+
+
 def record_finding(
     living_dir: Path,
     *,
@@ -415,22 +494,17 @@ def record_finding(
         f"# {slug}\n"
     )
     root = coordination_root_for(target)
-    with durable_path_lock(target, root=root):
+    # Finding IDs are project-wide (FINDINGS_REGISTRY.md is keyed by F-NNN), so
+    # every finding writer takes one lock for the findings directory first.
+    with durable_path_lock(findings_dir / ".finding-ids", root=root), durable_path_lock(target, root=root):
+        existing_text: str | None = None
         if target.exists():
             st = target.lstat()
             if not stat.S_ISREG(st.st_mode):
                 raise LockError(f"Unsafe non-regular findings file: {target}")
-            existing = target.read_text(encoding="utf-8")
-        else:
-            existing = header
+            existing_text = target.read_text(encoding="utf-8")
 
-        existing_nums = [
-            int(m.group(1))
-            for line in existing.splitlines()
-            for m in [re.match(r"^##\s+F-(\d+)\b", line)]
-            if m
-        ]
-        next_num = (max(existing_nums) + 1) if existing_nums else 1
+        next_num = _max_finding_number(living_dir) + 1
         fid = f"F-{next_num:03d}"
 
         block_lines = [
@@ -445,12 +519,9 @@ def record_finding(
             "|------|-------------|---------|---------|--------|-----------|",
             f"| {use_date} | {_cell(session)} | {_cell(dataset)} | {_cell(proj_name)} | {_cell(result, c_claim)} | {direction} |",
         ]
-        if existing and not existing.endswith("\n"):
-            existing += "\n"
-        separator = "\n" if existing.strip() else ""
-        start_line = existing.count("\n") + (1 if separator else 0) + 1
-        updated = f"{existing}{separator}" + "\n".join(block_lines) + "\n"
-        atomic_write_text(target, updated, root=root)
+        start_line = append_in_place(
+            target, header, "\n".join(block_lines), root=root, existing=existing_text
+        )
 
     _refresh_index_if_present(living_dir)
     return {
@@ -491,7 +562,9 @@ def record_global_learning(
     if raw_dom not in VALID_GLOBAL_DOMAINS and not _GLOBAL_DOMAIN_RE.match(raw_dom):
         raise ValueError(f"Invalid global --domain {domain!r}")
 
-    target_dir = global_dir if global_dir is not None else (Path.home() / ".mycelium" / "knowledge")
+    # Same resolution as promotion: --global-dir, then MYCELIUM_GLOBAL_KNOWLEDGE_DIR /
+    # MYCELIUM_KNOWLEDGE_DIR, then ~/.mycelium/knowledge.
+    target_dir = fr.global_knowledge_dir_candidate(global_dir)
     if target_dir.is_symlink():
         raise LockError(f"Refusing symlinked global knowledge directory: {target_dir}")
     if target_dir.parent.is_symlink():
@@ -547,19 +620,13 @@ def record_global_learning(
                     "path": str(resolved_gdir / f"{ex['domain']}.md"),
                 }
 
+        existing: str | None = None
         if target.exists():
             st = target.lstat()
             if not stat.S_ISREG(st.st_mode):
                 raise LockError(f"Unsafe non-regular global file: {target}")
             existing = target.read_text(encoding="utf-8")
-        else:
-            existing = default_hdr
-        if existing and not existing.endswith("\n"):
-            existing += "\n"
-        separator = "\n" if existing.strip() else ""
-        line_no = existing.count("\n") + (1 if separator else 0) + 1
-        updated = f"{existing}{separator}{block}\n"
-        atomic_write_text(target, updated, root=lock_root)
+        line_no = append_in_place(target, default_hdr, block, root=lock_root, existing=existing)
 
     try:
         gdb = fr.default_global_db_path(resolved_gdir)
