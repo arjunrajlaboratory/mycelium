@@ -263,6 +263,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Review fixes for the SessionStart, memory, recall and auto-lint work.**
+  - **Auto-lint never runs repository code.** R linting used to start
+    `Rscript` in the edited repository, so a cloned repository that
+    enabled `scilintr-r` in `.living/linters.json` had its own `.Rprofile`
+    run on the first `.R` edit. Every linter now runs from a fresh empty
+    directory, and the `python -m scilintr` fallback runs isolated (`-I`),
+    so a `scilintr/` folder in the repository cannot stand in for the
+    installed one. The user's own `~/.Rprofile` and `~/.Renviron` still load.
+  - **Repositories that have not opted in pay nothing for auto-lint.** The
+    hook reads `.living/linters.json` before starting Python, and the
+    Antigravity adapter no longer copies the App store or lints for a
+    repository that has not opted in. A hook call lints for at most 10 s;
+    files left over are recorded as unmeasured.
+  - **The Stop check no longer misses edits under the untracked-file caps.**
+    A new folder that holds a large ignored tree (`.venv`, `node_modules`) is
+    counted by what git lists, not by every file on disk. The total cap
+    collapses the largest new folders first, never a small one or the
+    files at the root. Folder names are passed to git literally, so a name
+    such as `:(top)x` no longer hides its files.
+  - **SessionStart keeps the summary and the knowledge map under its cap.**
+    The long one-off notices (handoff path, audit due, transfer due) are
+    shortened to their first sentence before the summary or the map is cut.
+    A start-up file with an invalid byte no longer turns the cap off.
+  - **A Supersedes line retires the decision it names.** A short earlier
+    title that happened to be part of the cited one used to be retired
+    instead, hiding a live decision from recall. The cited date and exact
+    titles now decide.
+  - **Writes to `.living` no longer drop concurrent appends.** Recording a
+    learning, decision or finding now appends to the file instead of
+    rewriting it, and the rewrites that remain (global triage) start over
+    if the file changed underneath them. The memory index records a file's
+    fingerprint before parsing it, so an edit during a build is picked up
+    next time. Finding IDs are unique across topic files.
+  - **The global knowledge store keeps projects private.** Promotion refuses
+    an entry that contains any absolute path and no longer writes project
+    names into global entries. Scanning sibling projects needs the
+    federation opt-in. A git worktree no longer treats its own main checkout
+    as a parent project. The agent asks the user before passing `--confirm`.
+  - **Active recall credits and blames correctly.** A command longer than
+    1500 characters used to leave its failure open, so a lesson that helped
+    was blamed and could be quarantined. Writing a program's output to a log
+    or results file no longer counts as the fix that made a rerun pass. On
+    Codex, every Stop now settles recall, not only accepted ones.
+  - **Active recall can be turned off for good, and is time-bounded.**
+    `active_recall.py uninstall-hooks` records the choice in
+    `.living/active-recall.json`, and init and migrate respect it. The hook
+    registrations carry a 15 s timeout, and lock waits inside the hook are
+    2 s, after which the work is skipped.
+
 - **Auto-lint no longer counts a file it could not lint as fixed.** `scilintr`
   exits 0 with no output on a Python file it cannot parse, so a syntax error
   used to close every earlier finding in that file as `resolved_fixed` and log
