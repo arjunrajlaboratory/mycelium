@@ -470,6 +470,9 @@ These recipes are for development checks. The release lifecycle audit
   that this cycle's first analysis run showed it; every cycle start clears
   it, and Stop never reads it. When checking a live run for the protocol,
   edit a file before the first analysis command.
+  A SessionStart with source `compact`, `resume` or `clear` (Claude and
+  Codex; the Antigravity adapter always sends `startup`) clears only this
+  marker, so the next run shows the protocol again in the same cycle.
 - **A Mycelium helper copied into a project is analysis.** The detector
   trusts only helpers inside a verified plugin tree, or reached through the
   documented `"$(cat .mycelium/plugin-root)/…"` form. The same file copied

@@ -359,6 +359,16 @@ if [ "$FRESH_PRIMARY_SESSION" = true ] \
   rm -f "$STATE_DIR/mycelium-session-activity.tmp"
 fi
 
+# Compaction, resume and /clear drop the post-action protocol from the
+# agent's context while its work cycle stays open. Forget only that it was
+# shown, so the cycle's next analysis run shows it again; the cycle itself
+# (reminder, baseline, activity) is kept. Claude and Codex report these
+# sources; the Antigravity adapter always sends startup, and an unknown or
+# missing source changes nothing.
+case "$SOURCE" in
+  compact | resume | clear) mycelium_clear_protocol_shown ;;
+esac
+
 # --- Scheduled-job stamp parsing (knowledge audit and transfer) ---
 # A stamp file's first whitespace-delimited token on line 1 is the stamp; any
 # later tokens or lines are labels. Agents have written the label on its own

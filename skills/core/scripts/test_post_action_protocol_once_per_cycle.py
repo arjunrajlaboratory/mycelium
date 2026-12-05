@@ -163,3 +163,62 @@ def test_zero_change_waiver_is_unchanged(tmp_path, host):
     assert first.get("decision") == "block"
     assert "end your turn again" in first["reason"]
     assert _stop(host, repo, sid, retry=True).get("decision") is None
+
+
+def _session_start(host: str, repo: Path, sid: str, source: str | None) -> None:
+    payload = {"session_id": sid, "hook_event_name": "SessionStart"}
+    if source is not None:
+        payload["source"] = source
+    _hook(host, "mycelium-health.sh", repo, payload)
+
+
+def _cycle_state(run: Path) -> dict:
+    """The open work cycle, which a SessionStart inside it must keep."""
+    names = ("mycelium-reminded.tmp", "living-reminder-baseline.json",
+             "mycelium-session-activity.tmp", "active-session-log.tmp")
+    return {name: (run / name).read_bytes() for name in names if (run / name).exists()}
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+@pytest.mark.parametrize("source", ["compact", "resume", "clear"])
+def test_lost_context_shows_the_protocol_again_in_the_same_cycle(tmp_path, host, source):
+    """Compaction, resume and /clear drop the protocol from the agent's
+    context while the cycle stays open: its next run is told again, and the
+    cycle itself is unchanged."""
+    repo = _repo(tmp_path)
+    sid = _sid(host, f"lost-{source}")
+    _start(host, repo, sid)
+    run = repo / ".mycelium" / "run" / host / sid
+    _edit(host, repo, sid, "print('mito ok v2')\n")
+    assert PROTOCOL in _run(host, repo, sid, 1)
+    marker = run / "post-action-protocol-shown.tmp"
+    assert marker.is_file()
+    cycle = _cycle_state(run)
+    assert "mycelium-reminded.tmp" in cycle
+
+    _session_start(host, repo, sid, source)
+    assert not marker.exists()
+    assert _cycle_state(run) == cycle
+
+    assert PROTOCOL in _run(host, repo, sid, 2)
+    assert PROTOCOL not in _run(host, repo, sid, 3)
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+@pytest.mark.parametrize("source", ["startup", "reopen", "mystery", None])
+def test_other_session_starts_keep_the_shown_mark(tmp_path, host, source):
+    """A startup inside the open cycle (its transaction is still active, so
+    it is not a fresh primary session), Mycelium's own reopen, and an
+    unknown or missing source leave the mark and the cycle alone."""
+    repo = _repo(tmp_path)
+    sid = _sid(host, f"keeps-{source}")
+    _start(host, repo, sid)
+    run = repo / ".mycelium" / "run" / host / sid
+    _edit(host, repo, sid, "print('mito ok v2')\n")
+    assert PROTOCOL in _run(host, repo, sid, 1)
+    cycle = _cycle_state(run)
+
+    _session_start(host, repo, sid, source)
+    assert (run / "post-action-protocol-shown.tmp").is_file()
+    assert _cycle_state(run) == cycle
+    assert PROTOCOL not in _run(host, repo, sid, 2)
