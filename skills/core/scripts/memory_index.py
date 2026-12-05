@@ -42,7 +42,8 @@ import markdown_fences as fences  # noqa: E402
 #     status comes only from Status or a heading marker.
 # m7: an error anchor taken from prose ends with the exception message, not the line.
 # m8: ... and keeps the details that are part of the message (from 'alpha', quoted paths).
-SCHEMA_VERSION = "m8"
+# m9: ... and ends at a quoted value that the lesson's prose follows ('batch' means ...).
+SCHEMA_VERSION = "m9"
 
 
 def _norm_title_id(title: str) -> str:
@@ -273,6 +274,13 @@ _ERROR_PROSE_BOUNDARY_RE = re.compile(
 )
 
 
+# What may follow a quoted value inside an exception message (see _error_anchor).
+_MESSAGE_GOES_ON_RE = re.compile(
+    r"\s*(?:->\s*)?(?:[^\s'\"\[(]+\s+){0,4}['\"\[(]"
+    r"|\s+(?:object|codec)\b|\s+is\s+not\b|\s+not\s+in\b"
+)
+
+
 def _quoted_spans(text: str) -> list[tuple[int, int]] | None:
     """The quoted spans of an error message ('name', "path"), or None if a quote is left open.
 
@@ -305,6 +313,8 @@ def _error_anchor(text: str) -> str:
     - a boundary inside a quoted span, or followed by a quoted or bracketed token, belongs to the
       message ("cannot import name 'Widget' from 'alpha'", "... in ['x']") and is kept;
     - a closing quote is kept, so 'umi_count' never matches 'umi_count_raw';
+    - a quoted value ends the message unless the message's own grammar goes on after it, so
+      "KeyError: 'batch' means the manifest skipped it" is "KeyError: 'batch'";
     - with a quote left open, nothing is cut (a longer anchor only matches less).
     A bare exception name with no message left would match every error of that type, so it
     is dropped.
@@ -316,6 +326,20 @@ def _error_anchor(text: str) -> str:
     message = message.strip()
     spans = _quoted_spans(message)
     if spans is not None:
+        for _, end in spans:
+            # After a quoted value the message goes on only in its own grammar: words linking it
+            # to the next quoted or bracketed value ("from 'alpha'", "and 'str'", "has no
+            # attribute 'x'", "(path)"), or Python's own phrasing after a type ("'NoneType'
+            # object is not ..."). Anything else ("'batch' means ...") is the lesson's prose.
+            # A value that closes a list or call ("['sample_column']") keeps its brackets.
+            stop = end + 1
+            while stop < len(message) and message[stop] in ")]}":
+                stop += 1
+            rest = message[stop:]
+            if not rest.strip(" .,;:") or _MESSAGE_GOES_ON_RE.match(rest):
+                continue
+            message = message[:stop]
+            break
         for cut in _ERROR_PROSE_BOUNDARY_RE.finditer(message):
             inside = any(start < cut.start() < end for start, end in spans)
             if not inside and message[cut.end():cut.end() + 1] not in ("'", '"', "[", "("):

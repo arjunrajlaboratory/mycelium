@@ -70,7 +70,10 @@ _CUSTOM_EXCEPTION_RE = re.compile(
     r"\b[A-Z][A-Za-z0-9_]{2,60}(?:Error|Exception)\b(?:\s*:|\()"
 )
 _SIGNATURE_MAX = 100
-_BARE_EXCEPTION_RE = re.compile(r"[a-z_][a-z0-9_]*")
+# A message-less Python exception name (a traceback ending "AssertionError"); a diagnostic code
+# such as OUT_OF_MEMORY or NODE_FAIL is not one, and still names its failure.
+_BARE_EXCEPTION_RE = re.compile(
+    r"(?:[a-z_][a-z0-9_]*\.)*[a-z_][a-z0-9_]*(?:error|exception|warning|exit|interrupt|iteration)")
 _TRACEBACK_HEADER_RE = re.compile(r"Traceback \(most recent call last\):")
 # A traceback's exception line: an unindented (optionally module-qualified) exception name,
 # then ": message" or nothing. The last one after the header is the exception raised.

@@ -229,6 +229,78 @@ def test_an_import_failure_from_another_module_is_never_blamed(repo) -> None:
     assert fail_twice_with(r, "s-beta", import_traceback("beta")).get("L-1") != "post_injection_error"
 
 
+# --- A message that is a single quoted value ends at its closing quote ----------------------
+
+BATCH_RULE = "- **Rule:** A KeyError: 'batch' means the manifest skipped that column; re-export it.\n"
+
+
+def batch_traceback(key: str = "batch") -> str:
+    return ("Traceback (most recent call last):\n"
+            '  File "analysis/qc/run_qc.py", line 4, in <module>\n'
+            f"    frame['{key}']\nKeyError: '{key}'")
+
+
+@pytest.mark.parametrize("prose,anchor", [
+    ("A KeyError: 'batch' means the manifest skipped that column.", "keyerror: 'batch'"),
+    ("KeyError: 'batch' is raised until the manifest is re-exported", "keyerror: 'batch'"),
+    ('KeyError: "batch" shows up when the manifest skipped it', 'keyerror: "batch"'),
+    ("TypeError: 'NoneType' object is not subscriptable when the frame is empty",
+     "typeerror: 'nonetype' object is not subscriptable"),
+    ("AttributeError: 'DataFrame' object has no attribute 'umi' means the column was renamed",
+     "attributeerror: 'dataframe' object has no attribute 'umi'"),
+    ("KeyError: ['sample_column'] means the sheet uses the old header",
+     "keyerror: ['sample_column']"),
+    ("The loader raises `KeyError: ['sample_column']` when the sheet uses the old header.",
+     "keyerror: ['sample_column']"),
+])
+def test_a_quoted_value_ends_where_the_message_grammar_ends(prose: str, anchor: str) -> None:
+    assert errors(prose) == [anchor]
+
+
+def test_a_lesson_naming_a_quoted_key_is_found_for_its_traceback(tmp_path: Path) -> None:
+    living = tmp_path / "repo/.living"
+    living.mkdir(parents=True)
+    (living / "learnings.md").write_text(
+        "# Learnings\n\n### [2026-11-21] Manifest columns\n- **Category:** failure\n" + BATCH_RULE +
+        "- **Tags:** manifest\n", encoding="utf-8")
+    db = tmp_path / "idx.sqlite"
+    mi.build_index(living, db)
+    res = mi.query_index(living, mode="anchor", error=batch_traceback(), db_path=db)
+    hit = next((m for m in res["matches"] if m["entry_id"] == "L-1"), None)
+    assert hit is not None, res["matches"]
+    assert any(str(r).startswith("error:keyerror: 'batch'") for r in hit["matched_by"]), hit["matched_by"]
+    other = mi.query_index(living, mode="anchor", error=batch_traceback("batch_id"), db_path=db)
+    assert not any(str(r).startswith("error:") for m in other["matches"] for r in m["matched_by"])
+
+
+def test_a_repeated_quoted_key_traceback_is_blamed_on_the_lesson_that_explains_it(repo) -> None:
+    r = repo(BATCH_RULE)
+    assert fail_twice_with(r, "s-batch", batch_traceback()).get("L-1") == "post_injection_error"
+    assert fail_twice_with(r, "s-batch-id", batch_traceback("batch_id")).get("L-1") != "post_injection_error"
+
+
+def test_the_import_pair_still_never_cross_matches() -> None:
+    (alpha,) = errors(f"It raises {IMPORT_ALPHA} means alpha is too old.")
+    assert alpha == "importerror: cannot import name 'widget' from 'alpha'"
+    assert mi.error_text_contains(IMPORT_ALPHA.lower() + " (/opt/alpha/__init__.py)", alpha)
+    assert not mi.error_text_contains(IMPORT_BETA.lower() + " (/opt/beta/__init__.py)", alpha)
+
+
+# --- Diagnostic codes are not bare exceptions ------------------------------------------------
+
+@pytest.mark.parametrize("signature,lesson,blamed", [
+    ("out_of_memory", "The job wrapper reports OUT_OF_MEMORY when the batch is too large.", True),
+    ("node_fail", "A NODE_FAIL means the scheduler lost the node.", True),
+    ("assertionerror", "An AssertionError here means counts are empty.", False),
+    ("keyboardinterrupt", "KeyboardInterrupt means someone stopped it.", False),
+    ("systemexit", "A SystemExit from the CLI wrapper.", False),
+    ("stopiteration", "StopIteration from an empty reader.", False),
+    ("userwarning", "UserWarning about dtypes.", False),
+])
+def test_only_a_message_less_exception_name_is_a_bare_exception(signature: str, lesson: str, blamed: bool) -> None:
+    assert ar._matched_error({"title": "x", "rule_summary": lesson}, signature) is blamed
+
+
 # --- A traceback ending in a bare exception ------------------------------------------------
 
 BARE = ("Traceback (most recent call last):\n"
