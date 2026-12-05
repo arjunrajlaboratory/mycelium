@@ -1129,12 +1129,22 @@ def _dispatch(event, payload, plugin_root, host):
                     print(f"Mycelium Antigravity: edit observation for step {step_index}: "
                           f"{one_line(exc, 300)}", file=sys.stderr)
 
+            def auto_lint_opted_in(ext=None):
+                """Whether this root opted in to auto-lint (for `ext`, or any type) in .living/linters.json."""
+                try:
+                    import auto_lint as _al
+                    return _al.linter_opted_in(root, ext)
+                except Exception:
+                    return False
+
             def lint_edit(step_index, path):
                 """Run diff-scoped scilintr best-effort on edited Python/R files; never blocks Stop."""
                 if Path(path).suffix not in {".py", ".R", ".r"}:
                     return
                 if os.environ.get("MYCELIUM_AUTO_LINT", "1").strip() != "1":
                     return
+                if not auto_lint_opted_in(Path(path).suffix):
+                    return  # no bash and Python start in a repository that has not opted in
                 action = f"{step_index}:auto-lint"
                 if action in turn["actions"]:
                     return
@@ -1492,7 +1502,8 @@ def _dispatch(event, payload, plugin_root, host):
                         except Exception:
                             pass
                         forward_recall_passes(boundary)
-                if app and boundary > user_step and os.environ.get("MYCELIUM_AUTO_LINT", "1").strip() == "1":
+                if (app and boundary > user_step and os.environ.get("MYCELIUM_AUTO_LINT", "1").strip() == "1"
+                        and auto_lint_opted_in()):  # the scan copies the whole store and WAL
                     try:
                         lint_scan = app_store.recover_edits(
                             cid, user_step, boundary, seconds=0.5, root=native_store
