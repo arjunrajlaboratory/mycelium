@@ -211,10 +211,12 @@ def _collect_auto_lint_metrics(
         sid_key = evf.parent.name
         file_buckets: dict[str, dict[str, int]] = {}
 
-        def _fbucket(rule: str) -> dict[str, int]:
+        def _fbucket(rule: str, *, outcome: bool = True) -> dict[str, int]:
+            # A session counts toward a rule's session total only when it holds an
+            # outcome for that rule; a session that only flagged it judged nothing.
             if rule not in file_buckets:
                 file_buckets[rule] = {k: 0 for k in _KEYS}
-            if not is_shared:
+            if outcome and not is_shared:
                 sessions_per_rule.setdefault(rule, set()).add(sid_key)
             return file_buckets[rule]
 
@@ -247,7 +249,7 @@ def _collect_auto_lint_metrics(
                     for r in rules:
                         rs = str(r).strip()
                         if rs:
-                            _fbucket(rs)["flagged"] += 1
+                            _fbucket(rs, outcome=False)["flagged"] += 1
                             if relpath:
                                 file_flag_counts[relpath] += 1
             elif etype == "resolved_fixed":

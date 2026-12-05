@@ -319,7 +319,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `n/a` rate, an old queue with no shipped count shows `shipped=unknown`,
   and flagged findings with no outcome yet and linter runs that could not
   measure are counted. The SessionStart alert no longer counts the pooled
-  log as a session, and findings that were all waived are not called noisy.
+  log as a session, a session that only flagged a rule (with no outcome for
+  it) no longer counts toward the alert's two-session minimum, and findings
+  that were all waived are not called noisy.
 
 - **`dvc repro` now counts as an analysis run**, as `snakemake` does: it
   opens the post-action reminder and is recorded as one event naming its

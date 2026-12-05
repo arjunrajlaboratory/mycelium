@@ -223,3 +223,15 @@ def test_withdrawn_reverted_does_not_make_a_rule_noisy(tmp_path: Path) -> None:
     for sid in ("s1", "s2"):
         _write_lint_events(_sess(repo, sid), [_flag("r1", 3), *_rows("r1", "withdrawn_reverted", 3)])
     assert ah.build_adaptive_health(repo)["auto_lint"]["noisy_rules"] == []
+
+
+def test_session_that_only_flagged_does_not_count_toward_the_session_gate(tmp_path: Path) -> None:
+    """All judged outcomes come from one session; a second session only flagged the rule."""
+    repo = _init_repo(tmp_path)
+    _write_lint_events(
+        _sess(repo, "s1"), [_flag("r1", 8), *_rows("r1", "unresolved_at_stop", 8)]
+    )
+    _write_lint_events(_sess(repo, "s2"), [_flag("r1", 1)])
+    data = ah.build_adaptive_health(repo)["auto_lint"]
+    assert data["per_rule"]["r1"]["sessions"] == 1
+    assert not any(r.get("rule") == "r1" for r in data.get("noisy_rules") or [])
