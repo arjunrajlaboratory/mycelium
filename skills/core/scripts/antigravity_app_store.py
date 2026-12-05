@@ -59,6 +59,13 @@ APPEND_ARGS = frozenset({"Path", "Content", "Append"})
 EDIT_TOOLS = {"write_file": (frozenset({"Path", "Content", "Overwrite", "Append"}),
                              frozenset({EDIT_CREATE, EDIT_OVERWRITE})),
               "edit_file": (frozenset({"Path", "Replacement", "Target"}), frozenset({EDIT_EDIT}))}
+# Step metadata (step_payload field 5) timestamps, each a protobuf Timestamp {1: seconds,
+# 2: nanos}. Field 8 is completed_at (present on every terminal row). Field 32 is when the
+# host started executing the call: on agy 1.5.22 and App rows, in a batch the host ran in
+# order, each call's field 32 is its predecessor's field 8 plus about 2 ms, and it is never
+# before the step's created_at (field 1). Only used to order an edit's completion before a
+# command's start; a missing or malformed time proves no order.
+STEP_STARTED_AT, STEP_COMPLETED_AT = 32, 8
 MAX_PAYLOAD = 1024 * 1024
 MAX_FIELDS = 4096
 MAX_TEXT = 65536
@@ -166,6 +173,21 @@ def _flag(message, number):
     if value not in (None, 0, 1):
         raise Unverified(f"invalid boolean field {number}")
     return value == 1
+
+
+def _step_time_ns(payload, number):
+    """One step-metadata Timestamp in nanoseconds since the epoch, or None if absent or malformed."""
+    try:
+        stamp = _message(_message(fields(payload), 5), number, required=False)
+        if stamp is None:
+            return None
+        seconds = _one(stamp, 1, 0, required=False) or 0
+        nanos = _one(stamp, 2, 0, required=False) or 0
+    except Unverified:
+        return None
+    if not 0 < seconds < 1 << 40 or not 0 <= nanos < 10**9:
+        return None
+    return seconds * 10**9 + nanos
 
 
 def _int32(value):
@@ -356,12 +378,6 @@ def command_args_supported(args):
             args.get("IsDaemon", False) is False)
 
 
-def _tool_step(cid, step, tool_name, expected_type, root=None):
-    """Read one exact row, then apply the shared identity checks."""
-    status, payload = read_row(cid, step, root)
-    return _decode_tool(cid, step, status, payload, {tool_name}, expected_type)[1:]
-
-
 def _decode_tool(cid, step, status, payload, tool_names, expected_type):
     """Shared identity checks: (name, call_id, args, typed fields, generic response, source step)."""
     root = fields(payload)
@@ -409,8 +425,11 @@ def _decode_tool(cid, step, status, payload, tool_names, expected_type):
 
 
 def command(cid, step, expected, *, root=None):
-    """Verified {call_id, cwd, exit_code, source_step} for one exact App or CLI run_command step."""
-    call_id, args, result, response, source_step = _tool_step(cid, step, "run_command", RUN_COMMAND_TYPE, root)
+    """Verified {call_id, cwd, exit_code, source_step, started_ns} for one exact App or CLI run_command
+    step (``started_ns``: when the host started it, or None)."""
+    status, payload = read_row(cid, step, root)
+    call_id, args, result, response, source_step = _decode_tool(
+        cid, step, status, payload, {"run_command"}, RUN_COMMAND_TYPE)[1:]
     if not command_args_supported(args) or args.get("CommandLine") != expected:
         raise Unverified("native command arguments differ from the hook call")
     exit_code = _int32(_one(result, 1, 0, required=False) or 0)
@@ -430,7 +449,8 @@ def command(cid, step, expected, *, root=None):
         raise Unverified("typed command result and terminal block disagree")
     if not cwd or not os.path.isabs(cwd) or os.path.normpath(cwd) != cwd:
         raise Unverified("native working directory is not canonical")
-    return {"call_id": call_id, "cwd": cwd, "exit_code": exit_code, "source_step": source_step}
+    return {"call_id": call_id, "cwd": cwd, "exit_code": exit_code, "source_step": source_step,
+            "started_ns": _step_time_ns(payload, STEP_STARTED_AT)}
 
 
 def _edit_from(cid, step, status, payload, tool_names, expected_path=None):
@@ -472,7 +492,7 @@ def _edit_from(cid, step, status, payload, tool_names, expected_path=None):
     except UnicodeEncodeError:
         digest = None
     return {"call_id": call_id, "path": path, "kind": kind, "tool": name, "source_step": source_step,
-            "content_sha256": digest}
+            "content_sha256": digest, "completed_ns": _step_time_ns(payload, STEP_COMPLETED_AT)}
 
 
 def edit(cid, step, tool_name, expected_path, *, root=None):

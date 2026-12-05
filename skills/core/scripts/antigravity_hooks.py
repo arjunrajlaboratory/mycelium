@@ -416,14 +416,23 @@ def recall_commands(state):
     return table
 
 
-def note_recall_command(state, step, command, cwd):
-    """Remember one command step's exact command and cwd for active recall. True if changed."""
+def _native_ns(value):
+    """A native store time in nanoseconds, or None."""
+    return value if type(value) is int and value > 0 else None
+
+
+def note_recall_command(state, step, command, cwd, started_ns=None):
+    """Remember one command step's exact command and cwd for active recall. True if changed.
+
+    ``started_ns`` is when the native host started it (App and agy step store), so an edit
+    can be shown to have finished before it began."""
     if (os.environ.get("MYCELIUM_ACTIVE_RECALL", "1").strip() != "1" or not isinstance(command, str) or
             not 0 < len(command) <= RECALL_COMMAND_MAX_CHARS or not isinstance(cwd, str) or
             not os.path.isabs(cwd)):
         return False
     table = recall_commands(state)
-    entry = {"command": command, "cwd": os.path.normpath(cwd)}
+    entry = dict({"command": command, "cwd": os.path.normpath(cwd)}, **(
+        {"started_ns": started_ns} if _native_ns(started_ns) else {}))
     if table.get(str(step)) == entry:
         return False
     table[str(step)] = entry
@@ -443,7 +452,7 @@ def recall_edits(state):
     return table
 
 
-def note_recall_edit(state, step, path):
+def note_recall_edit(state, step, path, completed_ns=None):
     """Remember one verified, successful native edit step for active recall. True if changed.
 
     Only edits the adapter verified (native step store or the IDE's DONE edit call) are
@@ -454,7 +463,8 @@ def note_recall_edit(state, step, path):
             any(c in path for c in "\0\r\n")):
         return False
     table = recall_edits(state)
-    entry = {"path": os.path.normpath(path)}
+    entry = dict({"path": os.path.normpath(path)}, **(
+        {"completed_ns": completed_ns} if _native_ns(completed_ns) else {}))
     if table.get(str(step)) == entry:
         return False
     table[str(step)] = entry
@@ -1214,7 +1224,7 @@ def _dispatch(event, payload, plugin_root, host):
                     # is journaled, so an interruption here is retried, never dropped.
                     bindings[step_key] = call
                     if value["root"] == root and recall_active():
-                        note_recall_command(state, step_key, command, value["cwd"])
+                        note_recall_command(state, step_key, command, value["cwd"], value.get("started_ns"))
                     save()
                     hooks = ["mycelium-data-tracker.sh", "mycelium-post-action.sh"]
                     if value["root"] == root:
@@ -1242,11 +1252,12 @@ def _dispatch(event, payload, plugin_root, host):
                     evidence[("recall-active", str(root))] = on
                 return evidence[("recall-active", str(root))]
 
-            def remember_edit(step_index, path):
-                """Note one verified, successful edit of this root for active recall."""
+            def remember_edit(step_index, path, completed_ns=None):
+                """Note one verified, successful edit of this root for active recall (with its native
+                completion time, where the host's step store gives one)."""
                 try:
                     if recall_active() and contained_root(path, roots) == root and \
-                            note_recall_edit(state, step_index, path):
+                            note_recall_edit(state, step_index, path, completed_ns):
                         save()
                 except Exception:
                     pass  # recall bookkeeping never breaks the lifecycle
@@ -1362,7 +1373,7 @@ def _dispatch(event, payload, plugin_root, host):
                 relative = edit_relative(found, step_index)
                 if relative is None:
                     return
-                remember_edit(step_index, found["path"])
+                remember_edit(step_index, found["path"], found.get("completed_ns"))
                 if not protected_part(root, relative):
                     apply_hooks([ACTIVITY_HOOK],
                                 dict(data, tool_name="Write", tool_input={"file_path": found["path"]},
@@ -1550,6 +1561,21 @@ def _dispatch(event, payload, plugin_root, host):
                     "active_recall_edit_step", "active_recall_pass_step", "active_recall_err_step")
                     if turn.get(key) is not None])
 
+            def finished_before(edit_entry, rec):
+                """Whether a verified edit is shown to have finished before a re-run started.
+
+                On the App and agy a higher step number proves no order: the host can start a
+                later-numbered command while an edit still runs. The edit's native completion
+                time must precede the re-run's native start; if either is unknown, it is not
+                shown. The IDE reports an edit only once its call has finished, before the
+                calls after it, so step order stands there.
+                """
+                if not app:
+                    return True
+                done = _native_ns(edit_entry.get("completed_ns"))
+                started = _native_ns(recall_entry(rec).get("started_ns"))
+                return bool(done and started and done < started)
+
             def recover_recall_edits(after, through):
                 """Note this root's committed, verified native edits with ``after < step <= through``.
 
@@ -1573,7 +1599,7 @@ def _dispatch(event, payload, plugin_root, host):
                         evidence[key] = {"edits": []}
                 for found in evidence[key].get("edits") or ():
                     if edit_relative(found, found["step"]) is not None:
-                        remember_edit(found["step"], found["path"])
+                        remember_edit(found["step"], found["path"], found.get("completed_ns"))
 
             def forward_recall_steps(upper):
                 """Offer this work cycle's verified edits, failures and exit-0 re-runs to recall, in step order.
@@ -1612,8 +1638,20 @@ def _dispatch(event, payload, plugin_root, host):
                             steps.append((step, "fail", rec))
                         elif rec.get("command_pass") and rec_command(rec) and failed_before(rec):
                             steps.append((step, "pass", rec))
+                    # An edit reaches recall before a re-run only if it finished before the
+                    # re-run started; otherwise right after it, so it still counts for later
+                    # re-runs. Before a failure, every edit held so far goes first.
+                    ordered, held = [], []
+                    for entry in sorted(steps, key=lambda x: (x[0], x[1])):
+                        if entry[1] == "edit":
+                            held.append(entry)
+                            continue
+                        ready = [h for h in held if entry[1] == "fail" or finished_before(h[2], entry[2])]
+                        held = [h for h in held if not any(h is r for r in ready)]
+                        ordered += ready + [entry]
+                    ordered += held
                     import active_recall as _ar
-                    for step, kind, item in sorted(steps, key=lambda x: (x[0], x[1])):
+                    for step, kind, item in ordered:
                         try:
                             if kind == "edit" and contained_root(item["path"], roots) == root:
                                 _ar.run_active_recall({
@@ -1875,7 +1913,7 @@ def _dispatch(event, payload, plugin_root, host):
                     scan = app_recovery(user_step, boundary)
                     for found in scan["edits"]:
                         if edit_relative(found, found["step"]) is not None:
-                            remember_edit(found["step"], found["path"])
+                            remember_edit(found["step"], found["path"], found.get("completed_ns"))
                     status, reason, credited, extra = recover_app_edits(scan)
                     observe_recovered_edits(scan)
                     rejected = dict(list({**scan["rejected"], **extra}.items())[:64])

@@ -50,17 +50,32 @@ def ld(field, payload):
     return varint(field << 3 | 2) + varint(len(payload)) + payload
 
 
+def timestamp(ns):
+    """A protobuf Timestamp {1: seconds, 2: nanos}."""
+    return vi(1, ns // 10**9) + (vi(2, ns % 10**9) if ns % 10**9 else b"")
+
+
+def step_times(times):
+    """Step-metadata timestamps: `times` = (started_ns, completed_ns) gives fields 32 and 8 (as
+    real agy and App rows carry them); None keeps the fixed completed_at alone."""
+    if times is None:
+        return ld(8, vi(1, 1700000000))
+    started, completed = times
+    return (ld(32, timestamp(started)) if started is not None else b"") + \
+        (ld(8, timestamp(completed)) if completed is not None else ld(8, vi(1, 1700000000)))
+
+
 def command_payload(cwd, *, step=5, exit_code=0, status=3, call_id="call-synthetic-1", name="run_command",
                     command=COMMAND, args=None, cascade=CID, source=None, builtin=1, sandboxed=True,
                     trusted=False, timed_out=False, unknown=False, type_url=store.RUN_COMMAND_TYPE,
                     typed=True, block=True, block_exit="same", block_cwd=None, block_command=None,
                     stdout="Command exited with code 0.\nNo output from the command.", completed=True,
-                    header=132, header_status=None, typed_command=None):
+                    header=132, header_status=None, typed_command=None, times=None):
     args = {"CommandLine": command, "WaitMsBeforeAsync": 5000, "toolSummary": "synthetic"} if args is None else args
     source = step if source is None else source
     origin = (vi(2, source) if source else b"") + ld(4, cascade)
     metadata = ld(4, ld(1, call_id) + ld(2, name) + ld(3, json.dumps(args))) + ld(20, origin) + \
-        (ld(8, vi(1, 1700000000)) if completed else b"") + (vi(38, builtin) if builtin else b"")
+        (step_times(times) if completed else b"") + (vi(38, builtin) if builtin else b"")
     result = (vi(1, exit_code) if exit_code else b"") + (vi(2, 1) if timed_out else b"") + \
         ld(3, vi(1, 1) if sandboxed else b"") + (vi(4, 1) if trusted else b"") + \
         ld(6, command if typed_command is None else typed_command) + ld(7, cwd) + (vi(8, 1) if unknown else b"")
@@ -77,9 +92,10 @@ def edit_args(path):
 
 
 def edit_payload(path, *, step=7, status=3, call_id="call-synthetic-edit", name="write_file",
-                 type_url=store.FILE_EDIT_TYPE, result=True, kind=store.EDIT_CREATE, args=None, typed_path=None):
+                 type_url=store.FILE_EDIT_TYPE, result=True, kind=store.EDIT_CREATE, args=None, typed_path=None,
+                 times=None):
     metadata = ld(4, ld(1, call_id) + ld(2, name) + ld(3, json.dumps(args or edit_args(path)))) + \
-        ld(20, vi(2, step) + ld(4, CID)) + ld(8, vi(1, 1700000000)) + vi(38, 1)
+        ld(20, vi(2, step) + ld(4, CID)) + step_times(times) + vi(38, 1)
     # typed_path=False omits the path field; bytes replace it with a non-text wire type.
     typed = (vi(1, kind) if kind else b"") + (
         b"" if typed_path is False else vi(2, 1) if typed_path == b"varint" else ld(2, typed_path or path))

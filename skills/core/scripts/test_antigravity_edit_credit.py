@@ -75,15 +75,25 @@ def agy(home, doubles, monkeypatch):  # noqa: F811
     db.close()
 
 
-def run(repo, payload, db, step, code, output="", *, command=CMD):
+SECOND = 10**9
+T = 1_800_000_000 * SECOND  # synthetic native clock
+
+
+def clock(step):
+    """(started_ns, completed_ns) of a step that ran alone: steps run in order, 1 s each."""
+    return T + step * 10 * SECOND, T + (step * 10 + 1) * SECOND
+
+
+def run(repo, payload, db, step, code, output="", *, command=CMD, times=None):
     db.put(step, command_payload(str(repo / "sub"), step=step, exit_code=code, call_id=f"call-{step}",
+                                 times=times or clock(step),
                                  command=command))
     append(Path(payload["transcriptPath"]),
            **generic(step, f"Command exited with code {code}.\n\nCommand output:\n{output}"))
     cli_host("PostToolUse", cmd(payload, step=step, command=command))
 
 
-def edit(repo, payload, db, step, rel="sub/weights.py", *, ok=True):
+def edit(repo, payload, db, step, rel="sub/weights.py", *, ok=True, times=None):
     """An edit_file step: its native row (a typed FileEdit when it succeeded) and its record."""
     target = repo / rel
     args = {"Path": str(target), "Replacement": "w = load().dropna()", "Target": "w = load()"}
@@ -91,7 +101,7 @@ def edit(repo, payload, db, step, rel="sub/weights.py", *, ok=True):
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text("w = load().dropna()\n", encoding="utf-8")
         db.put(step, edit_payload(str(target), step=step, name="edit_file", kind=store.EDIT_EDIT, args=args,
-                                  call_id=f"call-{step}"))
+                                  call_id=f"call-{step}", times=times or clock(step)))
         append(Path(payload["transcriptPath"]),
                **generic(step, f"Made 1 replacement in {target} starting at line 1 (+1/-1 lines)."))
         cli_host("PostToolUse", post(payload, step, "edit_file", args))
@@ -103,7 +113,7 @@ def edit(repo, payload, db, step, rel="sub/weights.py", *, ok=True):
         cli_host("PostToolUse", post(payload, step, "edit_file", args, error="target content not found"))
 
 
-def running_edit(repo, payload, db, step, rel="sub/weights.py"):
+def running_edit(repo, payload, db, step, rel="sub/weights.py", *, times=None):
     """An edit_file whose PostToolUse arrives while its native row is still RUNNING (as on agy
     1.5.22 and App 2.36.0): the callback can verify nothing. Returns `commit()`, which later
     commits the row (DONE, a typed FileEdit) with no further callback."""
@@ -112,11 +122,12 @@ def running_edit(repo, payload, db, step, rel="sub/weights.py"):
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("w = load().dropna()\n", encoding="utf-8")
     row = dict(step=step, name="edit_file", kind=store.EDIT_EDIT, args=args, call_id=f"call-{step}")
-    db.put(step, edit_payload(str(target), status=store.STATUS_RUNNING, **row))
+    started, completed = times or clock(step)
+    db.put(step, edit_payload(str(target), status=store.STATUS_RUNNING, times=(started, None), **row))
     cli_host("PostToolUse", post(payload, step, "edit_file", args))
 
     def commit():
-        db.put(step, edit_payload(str(target), **row))
+        db.put(step, edit_payload(str(target), times=(started, completed), **row))
         append(Path(payload["transcriptPath"]),
                **generic(step, f"Made 1 replacement in {target} starting at line 1 (+1/-1 lines)."))
     return commit
@@ -126,7 +137,8 @@ def write(repo, payload, db, step, rel):
     target = repo / rel
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("synthetic,1\n", encoding="utf-8")
-    db.put(step, edit_payload(str(target), step=step, name="write_file", call_id=f"call-{step}"))
+    db.put(step, edit_payload(str(target), step=step, name="write_file", call_id=f"call-{step}",
+                              times=clock(step)))
     append(Path(payload["transcriptPath"]), **generic(step, "Created file."))
     cli_host("PostToolUse", post(payload, step, "write_file",
                                  {"Path": str(target), "Content": "synthetic content", "Overwrite": False}))
@@ -305,6 +317,70 @@ def test_recovery_before_a_pass_never_forwards_an_edit_before_the_failure(agy):
     cli_host("Stop", stop(payload, initialNumSteps=4))
     assert not [s for s in seen if s[1] == "Edit"], seen
     assert outcomes(repo) == ["recovered_without_change"], events(repo)
+
+
+def test_edit_finishing_after_the_rerun_started_earns_no_credit(agy):
+    """A higher step number is no proof: the App can start a later-numbered command while an
+    edit still runs. The edit's completed_at must precede the re-run's start, by the store."""
+    repo, payload, db, seen = agy
+    pre(payload, 1)
+    run(repo, payload, db, 1, 1, f"{NAN}\n")
+    pre(payload, 2)
+    commit = running_edit(repo, payload, db, 2, times=(clock(2)[0], clock(3)[0] + 5 * SECOND))
+    run(repo, payload, db, 3, 0, "ok\n")  # started at clock(3), before the edit finished
+    commit()
+    pre(payload, 4)
+    cli_host("Stop", stop(payload, initialNumSteps=4))
+    assert outcomes(repo) == ["recovered_without_change"], events(repo)
+
+
+@pytest.mark.parametrize(("edit_times", "rerun_times", "expected"), [
+    (None, None, "verified_crash_resolved"),  # finished 9 s before the re-run started
+    (None, (None, clock(3)[1]), "recovered_without_change"),  # the re-run's start is unknown
+    ((clock(2)[0], clock(3)[0]), None, "recovered_without_change"),  # same instant: not before
+])
+def test_one_invocation_needs_native_times_to_order_an_edit(agy, edit_times, rerun_times, expected):
+    """Edit and re-run in one invocation: only the native times can show the order. (Across
+    invocations the order is shown already: an edit forwarded at a PreInvocation was verified
+    done before any later step existed.)"""
+    repo, payload, db, seen = agy
+    pre(payload, 1)
+    run(repo, payload, db, 1, 1, f"{NAN}\n")
+    pre(payload, 2)
+    edit(repo, payload, db, 2, times=edit_times)
+    run(repo, payload, db, 3, 0, "ok\n", times=rerun_times)
+    pre(payload, 4)
+    cli_host("Stop", stop(payload, initialNumSteps=4))
+    assert outcomes(repo) == [expected], events(repo)
+
+
+def test_an_edit_too_late_for_one_rerun_still_counts_for_a_later_one(agy):
+    """A and B pending; the edit finishes after A's re-run started but before B's: A gets no
+    credit, B does (the edit reaches recall after A's pass, before B's)."""
+    repo, payload, db, seen = agy
+    pre(payload, 1)
+    run(repo, payload, db, 1, 1, f"{NAN}\n")
+    pre(payload, 2)
+    run(repo, payload, db, 2, 1, f"{NAN}\n", command=OTHER)
+    pre(payload, 3)
+    commit = running_edit(repo, payload, db, 3, times=(clock(3)[0], clock(4)[0] + 5 * SECOND))
+    run(repo, payload, db, 4, 0, "ok\n")
+    commit()
+    run(repo, payload, db, 5, 0, "ok\n", command=OTHER)
+    pre(payload, 6)
+    cli_host("Stop", stop(payload, initialNumSteps=6))
+    assert outcomes(repo) == ["recovered_without_change", "verified_crash_resolved"], events(repo)
+    order = [s[2] for s in seen if s[0] == "PostToolUse"]
+    assert order == [CMD, str(repo / "sub" / "weights.py"), OTHER], seen
+
+
+def test_store_reads_a_steps_start_and_completion_times():
+    started, completed = T + 1_500_000_000, T + 2 * SECOND + 7
+    row = command_payload("/synthetic", step=3, times=(started, completed))
+    assert store._step_time_ns(row, store.STEP_STARTED_AT) == started
+    assert store._step_time_ns(row, store.STEP_COMPLETED_AT) == completed
+    assert store._step_time_ns(command_payload("/synthetic", step=3), store.STEP_STARTED_AT) is None
+    assert store._step_time_ns(b"\xff", store.STEP_STARTED_AT) is None  # malformed: no time, no error
 
 
 OTHER = "python3 other_check.py"
