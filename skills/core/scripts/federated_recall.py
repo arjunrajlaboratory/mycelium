@@ -59,7 +59,8 @@ from mycelium_locks import LockError, durable_path_lock, preflight_target  # noq
 # so an index built by an older parser is rebuilt even when no source changed.
 # Schema "g4": owner terminal statuses (rejected, contradicted, invalidated, held) get their own labels.
 # Schema "g5": rebuild indexes made before the round-6 parser fixes (a leading BOM, status rules).
-GLOBAL_SCHEMA_VERSION = "g5"
+# Schema "g6": an error anchor taken from prose ends with the exception message (memory_index m7).
+GLOBAL_SCHEMA_VERSION = "g6"
 GLOBAL_TIER_DISCOUNT = 0.6
 PARENT_TIER_DISCOUNT = 0.4
 STALE_PENALTY = 0.35

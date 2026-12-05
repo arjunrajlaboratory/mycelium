@@ -40,7 +40,8 @@ import markdown_fences as fences  # noqa: E402
 # m5: Supersedes picks the best title match; findings keep their authored F-NNN.
 # m6: conventions are `##` entries, HTML comments and a leading BOM are dropped,
 #     status comes only from Status or a heading marker.
-SCHEMA_VERSION = "m6"
+# m7: an error anchor taken from prose ends with the exception message, not the line.
+SCHEMA_VERSION = "m7"
 
 
 def _norm_title_id(title: str) -> str:
@@ -265,6 +266,36 @@ _ERROR_LINE_RE = re.compile(
     r"AttributeError|IndexError|ZeroDivisionError|AssertionError|"
     r"CalledProcessError|JSONDecodeError)\b:\s*(?=[^\n]{0,80}[A-Za-z]{4})[^\n`]{6,90})"
 )
+# Where an error quoted in lesson prose ends and the sentence goes on.
+_ERROR_PROSE_BOUNDARY_RE = re.compile(
+    r"\s+(?:from|in|when|because|while)\s|[.;](?:\s|$)|\s[\u2013\u2014]\s"
+)
+
+
+def _error_anchor(text: str) -> str:
+    """An error quoted in lesson prose, cut to the error itself, or "" if nothing specific is left.
+
+    The anchor must be a substring of the real error to match it, so it ends with the
+    exception message: at the closing quote of a quoted message (``KeyError: 'umi_count'``),
+    otherwise at the first prose boundary (" from ", " in ", " when ", ". ", ...). A bare
+    exception name with no message left would match every error of that type, so it is dropped.
+    """
+    err = re.sub(r"\s+", " ", text).strip(" `")
+    head, sep, message = err.partition(":")
+    if not sep:
+        return ""
+    message = message.strip()
+    if message[:1] in ("'", '"'):
+        close = message.find(message[0], 1)
+        message = message[: close + 1] if close > 1 else ""
+    else:
+        cut = _ERROR_PROSE_BOUNDARY_RE.search(message)
+        message = (message[: cut.start()] if cut else message).rstrip(" .,;:'\"")
+    if len(message) < 3 or not re.search(r"[A-Za-z0-9]", message):
+        return ""
+    return f"{head.strip()}: {message}"
+
+
 _CAMEL_ERROR_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]{2,60}(?:Error|Exception))\b")
 _DOTTED_API_RE = re.compile(r"\b([a-z][a-z0-9_]{1,23}\.[a-z_][a-z0-9_]{1,35})\b")
 _NON_API_DOT_SUFFIXES = frozenset(
@@ -713,7 +744,7 @@ def extract_anchors(
                 add("symbol", tok, tok.lower())
 
     for m in _ERROR_LINE_RE.finditer(no_urls):
-        err = re.sub(r"\s+", " ", m.group(0)).strip(" `'\"")
+        err = _error_anchor(m.group(0))
         if len(err) >= 8:
             add("error", err, err.lower())
 

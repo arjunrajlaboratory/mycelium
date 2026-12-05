@@ -69,6 +69,22 @@ _ERROR_SIGNAL_RE = re.compile(
 _CUSTOM_EXCEPTION_RE = re.compile(
     r"\b[A-Z][A-Za-z0-9_]{2,60}(?:Error|Exception)\b(?:\s*:|\()"
 )
+_TRACEBACK_HEADER_RE = re.compile(r"Traceback \(most recent call last\):")
+# A traceback's exception line: an unindented (optionally module-qualified) exception name,
+# then ": message" or nothing. The last one after the header is the exception raised.
+_TRACEBACK_FINAL_RE = re.compile(
+    r"^(?:[A-Za-z_][A-Za-z0-9_]*\.)*"
+    r"(?P<name>[A-Za-z_][A-Za-z0-9_]*(?:Error|Exception|Exit|Interrupt|Warning|Iteration))"
+    r"(?P<rest>:[^\n]*)?[ \t\r]*$",
+    re.MULTILINE,
+)
+# A host's own status lines around a command's output (Claude "Exit code 1", Codex "Exit code: 1",
+# "Wall time: ...", "Output:", Antigravity "Command exited with code 1.", "Command output:").
+# Every failure of that host shares them, so they are never an error signature.
+_HOST_STATUS_LINE_RE = re.compile(
+    r"(?:exit code:? -?\d+|command exited with code -?\d+\.?|wall time: [^\n]*|(?:command )?output:)$",
+    re.IGNORECASE,
+)
 _COMPOUND_EXIT_RE = re.compile(
     r"\b(?:exit|exit_code|returncode)\s*=\s*[1-9]\d*\b",
     re.IGNORECASE,
@@ -1296,9 +1312,22 @@ def _file_digest(path: Path) -> str:
 
 
 def extract_error_signature(error_text: str) -> str:
-    """Extract normalized exception/error signature for exact-command re-run checks."""
+    """Extract normalized exception/error signature for exact-command re-run checks.
+
+    For a Python traceback it is the final exception line, without the module path
+    ("keyerror: 'umi_count'"), never the "Traceback (most recent call last):" header,
+    which every Python failure shares and no lesson names.
+    """
     if not error_text:
         return ""
+    header = _TRACEBACK_HEADER_RE.search(error_text)
+    if header:
+        final = None
+        for final in _TRACEBACK_FINAL_RE.finditer(error_text, header.end()):
+            pass
+        if final:
+            line = f"{final.group('name')}{final.group('rest')}"
+            return re.sub(r"\s+", " ", line).strip().lower()[:100]
     m = _ERROR_SIGNAL_RE.search(error_text)
     if m:
         line_start = error_text.rfind("\n", 0, m.start()) + 1
@@ -1313,7 +1342,7 @@ def extract_error_signature(error_text: str) -> str:
         return re.sub(r"\s+", " ", line).strip().lower()[:100]
     for ln in error_text.splitlines():
         s = re.sub(r"\s+", " ", ln).strip()
-        if len(s) >= 8:
+        if len(s) >= 8 and not _HOST_STATUS_LINE_RE.match(s):
             return s.lower()[:100]
     return ""
 
