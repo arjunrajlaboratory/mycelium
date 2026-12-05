@@ -213,6 +213,8 @@ def test_unrecorded_work_is_never_waived(tmp_path, host):
         res = _out(_stop(host, repo, sid, retry=retry))
         assert res.get("decision") == "block", res
         assert "end your turn again" not in res["reason"]
+        # Every retry says why, not just "0 files changed".
+        assert "UNRECORDED WORK" in res["reason"], res["reason"]
 
     learnings = repo / ".living" / "learnings.md"
     learnings.write_text(learnings.read_text() + "\n- triaged the unrecorded edit\n")
@@ -281,3 +283,100 @@ def test_collect_reports_a_failed_git_status_instead_of_no_changes(tmp_path):
                          "--repo-root", str(repo), "--baseline", str(baseline)],
                         capture_output=True, text=True, check=True)
     assert "analysis/qc/new.csv" in ok.stdout.split()
+
+
+def _git_commit(repo: Path, rel: str, text: str) -> None:
+    (repo / rel).write_text(text)
+    git = ["git", "-C", str(repo), "-c", "user.email=t@e.invalid", "-c", "user.name=t"]
+    subprocess.run([*git, "add", rel], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", f"update {rel}"], check=True)
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+def test_failed_status_never_turns_a_shell_only_turn_into_an_idle_one(tmp_path, host):
+    """A turn whose only work was a shell commit has no reminder and no editor
+    activity: the change comparison is its only evidence. A failed `git
+    status` must neither hide the commit nor let Stop discard the transaction
+    as idle."""
+    repo = _repo(tmp_path)
+    sid = "shell-only"
+    _start(host, repo, sid)
+    _git_commit(repo, "analysis/qc/mito_qc.py", "print('committed from a shell')\n")
+    run_dir = repo / ".mycelium" / "run" / host / sid
+    assert (run_dir / "active-session-log.tmp").is_file()
+
+    res = _out(_hook(host, "mycelium-stop-check.sh", repo,
+                     {"session_id": sid, "hook_event_name": "Stop", "stop_hook_active": False},
+                     _failing_git_status(tmp_path)))
+    assert res.get("decision") == "block", res
+    assert "mito_qc.py" in res["reason"]
+    assert "end your turn again" not in res["reason"]
+    assert (run_dir / "active-session-log.tmp").is_file()
+
+
+def test_collect_reports_a_failed_reflog_replay(tmp_path):
+    """A commit replay diff that fails (a missing object, say) is unknown,
+    not an empty session delta."""
+    repo = _repo(tmp_path)
+    baseline = tmp_path / "baseline.json"
+    subprocess.run([sys.executable, str(HERE / "session_file_changes.py"), "snapshot",
+                    "--repo-root", str(repo), "--output", str(baseline)], check=True)
+    _git_commit(repo, "analysis/qc/mito_qc.py", "print('v2')\n")
+    # Back to the baseline HEAD with a clean worktree: only the reflog replay
+    # (a diff per commit) can see the session's commit now.
+    subprocess.run(["git", "reset", "-q", "--hard", "HEAD~1"], cwd=repo, check=True)
+    clean = subprocess.run([sys.executable, str(HERE / "session_file_changes.py"), "collect",
+                            "--repo-root", str(repo), "--baseline", str(baseline)],
+                           capture_output=True, text=True, check=True)
+    assert clean.stdout.split() == ["analysis/qc/mito_qc.py"]
+    fake = tmp_path / "diff-bin"
+    fake.mkdir()
+    real = subprocess.run(["/usr/bin/env", "which", "git"], capture_output=True, text=True,
+                          check=True).stdout.strip()
+    (fake / "git").write_text(
+        "#!/bin/sh\n"
+        "for a in \"$@\"; do [ \"$a\" = diff ] && { echo 'fatal: bad object' >&2; exit 128; }; done\n"
+        f"exec {real} \"$@\"\n")
+    (fake / "git").chmod(0o755)
+    env = dict(os.environ, PATH=f"{fake}{os.pathsep}{os.environ['PATH']}")
+    res = subprocess.run([sys.executable, str(HERE / "session_file_changes.py"), "collect",
+                          "--repo-root", str(repo), "--baseline", str(baseline)],
+                         capture_output=True, text=True, env=env)
+    assert res.returncode != 0, res.stdout
+
+
+def test_state_marker_slot_refuses_links_and_non_files(tmp_path):
+    """Stop's markers (unrecorded work pending, zero-change asked) are written
+    by moving a temp file onto their name. `mv -f` onto a link to a directory
+    moves the file into the linked directory, so only a regular file or
+    nothing may sit there, inside a real state directory. (A link already in
+    the state tree when Stop starts is refused earlier, by its prepare step;
+    this guards the write itself.)"""
+    state = tmp_path / "state"
+    state.mkdir()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (state / "regular.tmp").write_text("1\n")
+    (state / "dir.tmp").mkdir()
+    (state / "dir-link.tmp").symlink_to(elsewhere, target_is_directory=True)
+    (state / "file-link.tmp").symlink_to(state / "regular.tmp")
+    (state / "dangling-link.tmp").symlink_to(tmp_path / "missing")
+    linked_state = tmp_path / "linked-state"
+    linked_state.symlink_to(state, target_is_directory=True)
+
+    def slot(directory: Path, name: str) -> bool:
+        res = subprocess.run(
+            ["bash", "-c",
+             f'source "{HOOKS_DIR / "mycelium-hook-lib.sh"}"\n'
+             'mycelium_is_plain_state_file_slot "$1" "$2"',
+             "slot", str(directory), str(directory / name)],
+            capture_output=True, text=True)
+        return res.returncode == 0
+
+    assert slot(state, "absent.tmp")
+    assert slot(state, "regular.tmp")
+    for name in ("dir.tmp", "dir-link.tmp", "file-link.tmp", "dangling-link.tmp"):
+        assert not slot(state, name), name
+    assert not slot(linked_state, "absent.tmp")
+    assert not slot(tmp_path / "missing-state", "absent.tmp")
+    assert list(elsewhere.iterdir()) == []

@@ -507,6 +507,16 @@ finally:
     os.close(fd)
 '
 
+# mycelium_is_plain_state_file_slot DIR PATH: DIR is a real (unlinked)
+# directory, PATH is directly inside it, and PATH is a regular, unlinked file
+# or does not exist. Only then can a temp file be moved onto PATH with
+# `mv -f` without following a link into, or replacing, something else.
+mycelium_is_plain_state_file_slot() {
+  [[ -d "$1" && ! -L "$1" ]] || return 1
+  [[ "$(dirname "$2")" == "$1" ]] || return 1
+  [[ ! -L "$2" ]] || return 1
+  [[ ! -e "$2" || -f "$2" ]]
+}
 mycelium_unrecorded_events() {
   python3 -c "$MYCELIUM__PY_UNRECORDED_EVENTS" "$@"
 }

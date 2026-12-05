@@ -686,6 +686,7 @@ mycelium_release_note_cache_lock() {
 # stays in the file until an accepting Stop has reported it. Anything a hook
 # appends while this Stop runs is caught by the acceptance checks below.
 SESSION_CHANGES_KNOWN=0
+COLLECT_FAILED=0
 # Work a post-tool hook could not record (it timed out on the session lock)
 # is of unknown extent. Stop takes that evidence once; this marker keeps the
 # requirement with the transaction until an accepted Stop (a .living/ update)
@@ -725,8 +726,10 @@ if [[ -e "$UNRECORDED_FILE" || -L "$UNRECORDED_FILE" ]]; then
       exit 0
     fi
     # Remember it with the transaction before the evidence is consumed.
+    # Only a real state directory and a regular file (or nothing) at the
+    # marker: mv into a linked directory would write the marker elsewhere.
     _UNRECORDED_MARK_TMP=""
-    if [[ -d "$MYCELIUM_UNRECORDED_WORK_MARKER" && ! -L "$MYCELIUM_UNRECORDED_WORK_MARKER" ]] \
+    if ! mycelium_is_plain_state_file_slot "$STATE_DIR" "$MYCELIUM_UNRECORDED_WORK_MARKER" \
       || ! _UNRECORDED_MARK_TMP=$(mktemp "$STATE_DIR/.unrecorded-work-pending.XXXXXX" 2>/dev/null) \
       || ! printf '%s\n' "$_UNRECORDED_WORK" > "$_UNRECORDED_MARK_TMP" \
       || ! mv -f "$_UNRECORDED_MARK_TMP" "$MYCELIUM_UNRECORDED_WORK_MARKER" 2>/dev/null; then
@@ -760,6 +763,11 @@ if [[ -e "$UNRECORDED_FILE" || -L "$UNRECORDED_FILE" ]]; then
       "STOP BLOCKED — ${UNRECORDED_FILE} is not a regular file Mycelium can read or remove. Remove it, then retry Stop." || true
     exit 0
   fi
+fi
+# The evidence was consumed by an earlier Stop, but its requirement still
+# stands: say why on every retry instead of a bare "0 files changed".
+if [[ -z "$UNRECORDED_MSG" ]] && [[ -e "$MYCELIUM_UNRECORDED_WORK_MARKER" || -L "$MYCELIUM_UNRECORDED_WORK_MARKER" ]]; then
+  UNRECORDED_MSG="UNRECORDED WORK: an edit or analysis hook run earlier in this session could not record its event because the session lock was unavailable. That work is not in the counts above, and .living/ has not been updated since; triage this turn's work as if it ran."
 fi
 # Project files that changed in the checkout this session moved from, before
 # its reservation moved here (mycelium_take_moved_transaction). That checkout's
@@ -1030,7 +1038,7 @@ mycelium_zero_change_already_asked() {
 mycelium_mark_zero_change_asked() {
   local marker temp=""
   marker=$(mycelium_zero_change_marker)
-  [[ ! -L "$marker" && ! -d "$marker" ]] || return 1
+  mycelium_is_plain_state_file_slot "$STATE_DIR" "$marker" || return 1
   temp=$(mktemp "$STATE_DIR/.zero-change-asked.XXXXXX" 2>/dev/null) || return 1
   if printf '%s\n' "$1 ${LOG_PATH:-}" > "$temp" && mv -f "$temp" "$marker" 2>/dev/null; then
     return 0
@@ -1196,19 +1204,21 @@ if [[ "$ACTIVE_MARKER_VALID" == true ]]; then
       # startup must not make an otherwise idle transaction look like user work.
       _CHANGE_ARGS+=(--exclude ".living/INDEX.md")
       # Only a comparison that ran to completion against a readable baseline
-      # can prove "nothing changed" (SESSION_CHANGES_KNOWN); a git failure or
-      # a missing baseline is unknown. Without a baseline the mtime guess
-      # still names files for the message.
+      # can prove "nothing changed" (SESSION_CHANGES_KNOWN); a missing
+      # baseline is unknown, and the mtime guess then still names files for
+      # the message. A failed comparison (COLLECT_FAILED) keeps the paths it
+      # could still see, such as commits, but is never read as an idle turn:
+      # Stop then blocks strictly and keeps the transaction.
       _COLLECT_STATUS=0
       SESSION_CHANGED_FILES=$(python3 "$SESSION_CHANGES_SCRIPT" "${_CHANGE_ARGS[@]}" \
         --require-baseline 2>/dev/null) || _COLLECT_STATUS=$?
       if [ "$_COLLECT_STATUS" -eq 0 ]; then
         SESSION_CHANGES_KNOWN=1
+      elif [ "$_COLLECT_STATUS" -eq 3 ]; then
+        SESSION_CHANGED_FILES=$(python3 "$SESSION_CHANGES_SCRIPT" "${_CHANGE_ARGS[@]}" 2>/dev/null) \
+          || COLLECT_FAILED=1
       else
-        SESSION_CHANGED_FILES=""
-        if [ "$_COLLECT_STATUS" -eq 3 ]; then
-          SESSION_CHANGED_FILES=$(python3 "$SESSION_CHANGES_SCRIPT" "${_CHANGE_ARGS[@]}" 2>/dev/null || true)
-        fi
+        COLLECT_FAILED=1
       fi
     else
       # Compatibility fallback for an incomplete/older installation.
@@ -1254,7 +1264,8 @@ if [[ "$ACTIVE_MARKER_VALID" == true ]]; then
     ENFORCEMENT_REQUIRED=0
     if [ "$ACTIVITY_COUNT" -gt 0 ] \
       || [ "$REMINDER_COUNT" -gt 0 ] \
-      || [ "$FILES_CHANGED" -gt 0 ]; then
+      || [ "$FILES_CHANGED" -gt 0 ] \
+      || [ "$COLLECT_FAILED" -eq 1 ]; then
       ENFORCEMENT_REQUIRED=1
     fi
     TURN_HAD_WORK=$ENFORCEMENT_REQUIRED
@@ -1276,7 +1287,17 @@ if [[ "$ACTIVE_MARKER_VALID" == true ]]; then
         FILE_NAMES=$(printf '%s\n' "$SESSION_CHANGED_FILES" | mycelium_first_names 15 \
           | LC_ALL=C tr '\n' ',' | LC_ALL=C sed 's/,$//; s/,/, /g')
         REASON="STOP BLOCKED — ${FILES_CHANGED} files changed (${FILE_NAMES}) but .living/ not updated. Run mycelium session-end protocol: triage to learnings/decisions/conventions/findings, then update ${HANDOFF_PATH}."
-        REASON=$(mycelium_with_unrecorded "$REASON" "$FILES_CHANGED")
+        if [ "$COLLECT_FAILED" -eq 1 ]; then
+          if [ "$FILES_CHANGED" -eq 0 ]; then
+            REASON="STOP BLOCKED — Mycelium could not compare the repository with its state at session start (a git command failed), so this turn's changes are unknown, and .living/ was not updated. Run mycelium session-end protocol: triage to learnings/decisions/conventions/findings, then update ${HANDOFF_PATH}."
+          else
+            REASON="${REASON} The comparison with the session-start state failed part-way (a git command failed), so other files may have changed too."
+          fi
+        fi
+        # A failed comparison's reason already explains its zero; keep it.
+        _REASON_FILE_COUNT=$FILES_CHANGED
+        [ "$COLLECT_FAILED" -eq 0 ] || _REASON_FILE_COUNT=unknown
+        REASON=$(mycelium_with_unrecorded "$REASON" "$_REASON_FILE_COUNT")
         REASON=$(mycelium_with_lineage_gap "$REASON")
         ESCAPED_REASON=$(mycelium_json_dumps_stdin "$REASON" 2>/dev/null)
         mycelium__fast_write "{\"decision\": \"block\", \"reason\": $ESCAPED_REASON}"$'\n' || true
@@ -1290,9 +1311,11 @@ if [[ "$ACTIVE_MARKER_VALID" == true ]]; then
     fi
     # Skip finalization only if NO evidence of work exists in any signal.
     # Lineage-only inline analyses still reserve their session ID and manifest.
+    # A failed comparison is never evidence of an idle turn.
     if [ "$ACTIVITY_COUNT" -eq 0 ] \
       && [ "$REMINDER_COUNT" -eq 0 ] \
       && [ "$FILES_CHANGED" -eq 0 ] \
+      && [ "$COLLECT_FAILED" -eq 0 ] \
       && [ "$LINEAGE_EVENT_COUNT" -eq 0 ]; then
       rm -f "$LOG_PATH"
       rm -f "$ACTIVE_LOG_FILE"

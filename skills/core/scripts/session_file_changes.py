@@ -284,6 +284,7 @@ def _session_reflog_change_paths(
                         "-z",
                         previous_head,
                         current_head,
+                        strict=True,
                     )
                 )
             )
@@ -1574,11 +1575,55 @@ def collect_changes(
     excludes: set[str] | None = None,
     exclude_prefixes: tuple[str, ...] = (".mycelium/",),
     legacy_reference_ns: int | None = None,
+    failures: list[str] | None = None,
 ) -> list[str]:
-    """Return a sorted, de-duplicated list of session-local paths."""
+    """Return a sorted, de-duplicated list of session-local paths.
+
+    Under ``collect`` a failed git read raises GitFailed. With ``failures``
+    given, each failed part (the worktree comparison, the commit history) is
+    recorded there and the other parts still run, so a caller keeps the
+    paths it could see while knowing the result is incomplete.
+    """
     excludes = excludes or set()
     changed: set[str] = _activity_paths(repo_root, activity_file)
+    try:
+        _collect_worktree_changes(
+            repo_root, baseline, start_ts, legacy_reference_ns, changed
+        )
+    except GitFailed as exc:
+        if failures is None:
+            raise
+        failures.append(str(exc))
+    try:
+        changed.update(
+            _committed_paths(
+                repo_root,
+                baseline.get("head") if baseline else None,
+                baseline.get("head_reflog_entries") if baseline else None,
+                start_ts,
+            )
+        )
+    except GitFailed as exc:
+        if failures is None:
+            raise
+        failures.append(str(exc))
+    return sorted(
+        path
+        for path in changed
+        if path
+        and path not in excludes
+        and not any(path.startswith(prefix) for prefix in exclude_prefixes)
+    )
 
+
+def _collect_worktree_changes(
+    repo_root: Path,
+    baseline: dict[str, Any] | None,
+    start_ts: int | None,
+    legacy_reference_ns: int | None,
+    changed: set[str],
+) -> None:
+    """Add the worktree's session-local changes (against the baseline) to ``changed``."""
     if baseline is not None:
         baseline_files = baseline.get("files", {})
         raw_overflow = baseline.get("overflow_dirs")
@@ -1647,22 +1692,6 @@ def collect_changes(
             stat = entry.get("stat")
             if isinstance(stat, dict) and int(stat.get("mtime_ns", 0)) > threshold_ns:
                 changed.add(path)
-
-    changed.update(
-        _committed_paths(
-            repo_root,
-            baseline.get("head") if baseline else None,
-            baseline.get("head_reflog_entries") if baseline else None,
-            start_ts,
-        )
-    )
-    return sorted(
-        path
-        for path in changed
-        if path
-        and path not in excludes
-        and not any(path.startswith(prefix) for prefix in exclude_prefixes)
-    )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -1746,6 +1775,7 @@ def main() -> int:
             legacy_reference_ns = None
     global _STRICT_GIT
     _STRICT_GIT = True
+    failures: list[str] = []
     try:
         changes = collect_changes(
             repo_root,
@@ -1755,15 +1785,18 @@ def main() -> int:
             excludes=set(args.exclude),
             exclude_prefixes=(".mycelium/", *args.exclude_prefix),
             legacy_reference_ns=legacy_reference_ns,
+            failures=failures,
         )
-    except GitFailed as exc:
-        # Unknown, not "no changes": callers must not read silence as zero.
-        print(f"session_file_changes: {exc}", file=sys.stderr)
-        return 4
     finally:
         _STRICT_GIT = False
     for path in changes:
         print(path)
+    if failures:
+        # Incomplete, not "no changes": the paths above are what could be
+        # seen; exit 4 says the rest is unknown.
+        for failure in failures:
+            print(f"session_file_changes: {failure}", file=sys.stderr)
+        return 4
     return 0
 
 
