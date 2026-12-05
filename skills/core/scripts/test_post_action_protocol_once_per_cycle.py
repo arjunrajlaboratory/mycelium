@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -76,7 +77,7 @@ def _edit(host: str, repo: Path, sid: str, text: str) -> None:
 
 def _run(host: str, repo: Path, sid: str, step: int, command: str | None = None) -> str:
     """An analysis command the host ran; returns its post-action hook's output."""
-    command = command or f"{sys.executable} analysis/qc/mito_qc.py"
+    command = command or f"{shlex.quote(sys.executable)} analysis/qc/mito_qc.py"
     ran = subprocess.run(command, shell=True, cwd=repo, capture_output=True, text=True)
     assert ran.returncode == 0, ran.stderr
     return _hook(host, "mycelium-post-action.sh", repo,
@@ -145,7 +146,7 @@ def test_showing_the_protocol_adds_no_stop_block(tmp_path, host):
     _edit(host, repo, sid, "print('mito ok v2')\n")
     assert PROTOCOL in _run(host, repo, sid, 1)
     _run(host, repo, sid, 2,
-         f"{sys.executable} {RECORD} learning --living-dir .living --help >/dev/null")
+         f"{shlex.quote(sys.executable)} {shlex.quote(str(RECORD))} learning --living-dir .living --help >/dev/null")
     learnings = repo / ".living" / "learnings.md"
     learnings.write_text(learnings.read_text() + "\n- the QC script prints its status\n")
     assert _stop(host, repo, sid).get("decision") is None
@@ -163,6 +164,30 @@ def test_zero_change_waiver_is_unchanged(tmp_path, host):
     assert first.get("decision") == "block"
     assert "end your turn again" in first["reason"]
     assert _stop(host, repo, sid, retry=True).get("decision") is None
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+def test_a_lost_emission_does_not_use_up_the_protocol(tmp_path, host):
+    """The shown mark is written only after the protocol was emitted: a first
+    emission that fails (here, a reader that went away) leaves the next run to show it."""
+    repo = _repo(tmp_path)
+    sid = _sid(host, "lost-emission")
+    _start(host, repo, sid)
+    _edit(host, repo, sid, "print('mito ok v2')\n")
+    command = f"{shlex.quote(sys.executable)} analysis/qc/mito_qc.py"
+    env = dict(os.environ, MYCELIUM_HOOK_HOST=host)
+    lost = subprocess.run(
+        ["bash", "-c", 'set -o pipefail; "$0" | true', str(HOOKS_DIR / "mycelium-post-action.sh")],
+        cwd=repo, env=env, text=True, capture_output=True,
+        input=json.dumps({"cwd": str(repo), "session_id": sid, "hook_event_name": "PostToolUse",
+                          "tool_name": "Bash", "tool_use_id": "call-lost",
+                          "tool_input": {"command": command},
+                          "tool_response": {"exit_code": 0}}),
+        check=False, timeout=120)
+    assert lost.returncode != 0
+    assert not (repo / ".mycelium" / "run" / host / sid / "post-action-protocol-shown.tmp").exists()
+    assert PROTOCOL in _run(host, repo, sid, 2)
+    assert PROTOCOL not in _run(host, repo, sid, 3)
 
 
 def _session_start(host: str, repo: Path, sid: str, source: str | None) -> None:

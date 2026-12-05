@@ -124,10 +124,11 @@ SESSION_CHANGES_HELPER="${MYCELIUM_SESSION_CHANGES_HELPER:-$HERE/../scripts/sess
 # opened the cycle before it (the usual edit-then-run flow). Later runs in
 # the same cycle do not; a new cycle (after a .living/ update) clears the mark.
 mycelium_refresh_work_cycle "$REPO_ROOT" "$SESSION_CHANGES_HELPER" "$SESSION_CWD" || true
+# The mark is written only after the protocol was emitted (below), still
+# under the session lock, so a lost first emission is retried next run.
 SHOULD_REMIND=false
 if ! mycelium_protocol_shown; then
   SHOULD_REMIND=true
-  mycelium_mark_protocol_shown || true
 fi
 
 if [[ "$SHOULD_REMIND" == true ]]; then
@@ -218,4 +219,9 @@ if [[ -z "$COMBINED" ]]; then
   exit 0
 fi
 
-mycelium_emit_context "PostToolUse" "$COMBINED"
+_EMIT_STATUS=0
+mycelium_emit_context "PostToolUse" "$COMBINED" || _EMIT_STATUS=$?
+if (( _EMIT_STATUS == 0 )) && [[ -n "$LIVING_DIRECTIVE" && "$SHOULD_REMIND" == true ]]; then
+  mycelium_mark_protocol_shown || true
+fi
+exit "$_EMIT_STATUS"
