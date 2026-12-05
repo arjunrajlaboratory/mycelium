@@ -471,6 +471,100 @@ def test_ide_command_outside_the_project_writes_are_not_credited_to_the_next_cal
     assert_not_sole(repo)
 
 
+# ---- Protected agent folders: no activity credit, but still observed ---------------------------
+#
+# The adapter gives no activity credit for edits under PROTECTED, but the command observer walks
+# `.agents`, `_agents` and `.agent`. An edit there with no observer interval let a command running
+# beside it claim the edit's bytes as its own, sole and current-in-record.
+
+AGENT_FILE = ".agents/scripts/config.py"
+
+
+def test_only_protected_folders_the_observer_never_walks_go_unobserved():
+    assert ag.UNOBSERVED_EDIT_DIRS == ag.PROTECTED & io.EXCLUDED_DIR_NAMES
+    for name in ag.PROTECTED - ag.UNOBSERVED_EDIT_DIRS:
+        assert io.watch_status(f"{name}/x.py", frozenset()) == "watched"
+
+
+def command_writes(repo, path, call):
+    """The index's writes of ``path`` made by one observed call."""
+    writes = li.query_path(li.load(repo, write=False), path)["writes"]
+    found = [w for w in writes if w.get("observation_id", "").endswith(":" + ag.observer_call_id(call))]
+    assert found, writes
+    return found
+
+
+def assert_command_shared(repo, call):
+    """The command ran beside the protected edit: never the sole writer of the edit's file."""
+    (write,) = command_writes(repo, AGENT_FILE, call)
+    assert write["attribution"] == "shared", write
+    assert write["record"]["status"] != "current-in-record", write
+
+
+def turn_actions(repo, host):
+    return json.loads(next((repo / ".mycelium" / host).glob("*/native-state.json")).read_text())[
+        "turns"]["0"]["actions"]
+
+
+def test_ide_protected_edit_beside_a_command_leaves_the_command_shared(project):
+    home, repo = project
+    transcript, payload = native(home, repo)
+    ag.dispatch("PreInvocation", payload)
+    run_wrapper(json.dumps(dict(payload, **command_call(repo, 1))), env={"HOME": str(home)})
+    append(transcript, step_index=1, source="MODEL", type="RUN_COMMAND", status="RUNNING")
+    ag.dispatch("PostToolUse", dict(payload, error="", **command_call(repo, 1)))
+    # While the async command runs, the agent edits a file in a protected folder.
+    target = repo / AGENT_FILE
+    edit = {"stepIdx": 2, "toolCall": {"name": "write_to_file", "args": {"TargetFile": str(target)}}}
+    run_wrapper(json.dumps(dict(payload, **edit)), env={"HOME": str(home)})
+    target.parent.mkdir(parents=True)
+    target.write_text("x = 1\n")
+    append(transcript, step_index=2, source="MODEL", type="CODE_ACTION", status="DONE")
+    ag.dispatch("PostToolUse", dict(payload, error="", **edit))
+    run_analysis(repo)
+    transcript.write_text("\n".join(json.dumps(r) for r in (
+        USER, {"step_index": 1, "source": "MODEL", "type": "RUN_COMMAND", "status": "DONE", "exit_code": 0},
+        {"step_index": 2, "source": "MODEL", "type": "CODE_ACTION", "status": "DONE"})) + "\n")
+    ag.dispatch("PreInvocation", dict(payload, initialNumSteps=3))
+    assert_command_shared(repo, 1)
+    (write,) = command_writes(repo, "out.csv", 1)
+    assert write["attribution"] == "shared", write  # the overlap is in time, not per path
+    assert f"2:{ag.ACTIVITY_HOOK}" not in turn_actions(repo, ag.HOST)  # still no activity credit
+
+
+@pytest.mark.parametrize("recovered", [False, True], ids=["callback", "stop-recovery"])
+def test_app_protected_edit_beside_a_command_leaves_the_command_shared(app_project, recovered):
+    from test_antigravity_app_native import command_payload, edit_args, edit_payload
+    home, repo, payload, db, session = app_project
+    command = app_command_call(5)
+    run_wrapper(json.dumps(dict(payload, **command)), host=ag.APP_HOST, env={"HOME": str(home)})
+    (repo / AGENT_FILE).parent.mkdir(parents=True)
+    if recovered:  # the callback arrives while the step row is still running
+        _running_edit(app_project, path=AGENT_FILE)
+    else:
+        target = repo / AGENT_FILE
+        call = {"stepIdx": 7, "toolCall": {"name": "write_file", "args": edit_args(str(target))}}
+        run_wrapper(json.dumps(dict(payload, **call)), host=ag.APP_HOST, env={"HOME": str(home)})
+        target.write_text("synthetic content")
+        db.put(7, edit_payload(str(target), step=7))
+        ag.dispatch("PostToolUse", dict(payload, error="", **call), host=ag.APP_HOST)
+    run_analysis(repo)
+    db.put(5, command_payload(str(repo), step=5, command="python3 analysis.py"))
+    ag.dispatch("PostToolUse", dict(payload, error="", **command), host=ag.APP_HOST)
+    if recovered:
+        ag.dispatch("Stop", _stop(payload), host=ag.APP_HOST)
+    assert_command_shared(repo, 5)
+    edits = [o for o in io._read_lines(io.observations_path(repo / ".mycelium", ag.APP_HOST, session))
+             if o["observation_id"] == f"{ag.APP_HOST}:{ag.observer_call_id(7)}"]
+    assert [(o["status"], o["outcome"]) for o in edits] == [("edit", "success")], edits
+    # The overlap is in time, so the command's other write is shared too, but a verified
+    # single-path App edit still accounts for that path: it stays current-in-record.
+    (write,) = command_writes(repo, "out.csv", 5)
+    assert (write["attribution"], write["record"]["status"]) == ("shared", "current-in-record"), write
+    assert f"7:{ag.ACTIVITY_HOOK}" not in turn_actions(repo, ag.APP_HOST)
+    assert not [p for p in (repo / ".mycelium/io/open").rglob("*") if p.is_file()]
+
+
 def test_command_after_its_work_cycle_ended_is_journaled_unobserved(project):
     home, repo = project
     transcript, payload = native(home, repo)
@@ -1548,6 +1642,35 @@ def test_app_edit_in_a_directory_only_named_like_a_protected_one_is_closed_early
     home, repo, payload, db, session = app_project
     target = repo / ".Agents" / "tool.py"
     target.parent.mkdir()
+    args = {"Path": str(target), "Content": "x = 1\n", "Overwrite": True}
+    ag.pre_tool_use(dict(payload, stepIdx=7, toolCall={"name": "write_file", "args": args}), ag.APP_HOST)
+    target.write_text("x = 1\n")
+    db.put(7, edit_payload(str(target), step=7, args=args))
+    (root,) = ag.roots_for(payload)
+    assert ag.close_settled_app_edits(CID, root, [root], session, 0, 9, time.monotonic() + 1.5) == [7]
+
+
+def test_edit_unobserved_follows_the_directory_on_disk(tmp_path):
+    """Only the root itself and `.living`/`.mycelium` (or an on-disk alias of them) go
+    unobserved; the other protected folders are observed, though they earn no credit."""
+    root = tmp_path / "root"
+    (root / ".living").mkdir(parents=True)
+    for relative in ("", ".living/notes.md", ".mycelium/io/calls.ndjson"):
+        assert ag.edit_unobserved(root, Path(relative)), relative
+    for relative in (".agents/x.py", "_agents/x.py", ".agent/x.py", "analysis.py"):
+        assert not ag.edit_unobserved(root, Path(relative)), relative
+    if _case_insensitive(root):
+        assert ag.edit_unobserved(root, Path(".Living/notes.md"))
+
+
+def test_app_edit_in_a_protected_folder_the_observer_walks_is_closed_early(app_project):
+    """`.agents` earns no credit but is observed, so a settled edit there is closed at the next
+    call's PreToolUse like any other, not left open (and `shared`) until Stop."""
+    from test_antigravity_app import CID
+    from test_antigravity_app_native import edit_payload
+    home, repo, payload, db, session = app_project
+    target = repo / AGENT_FILE
+    target.parent.mkdir(parents=True)
     args = {"Path": str(target), "Content": "x = 1\n", "Overwrite": True}
     ag.pre_tool_use(dict(payload, stepIdx=7, toolCall={"name": "write_file", "args": args}), ag.APP_HOST)
     target.write_text("x = 1\n")

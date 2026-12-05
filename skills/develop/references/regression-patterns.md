@@ -1350,3 +1350,34 @@ finalize. Include a Git commit with invalid UTF-8 in a basename and in a
 parent directory under a UTF-8 locale. Check that Stop still blocks and
 shows the valid basename and the escaped invalid byte, then accepts after
 reflection and preserves the escaped full paths in the finalized log.
+
+## 55. A credit exclusion is reused as an observation exclusion
+
+**Failure:** The Antigravity adapter kept one set of protected folders
+(`.agents`, `_agents`, `.agent`, `.mycelium`, `.living`) to deny activity
+credit to agent-configuration edits, and used the same set to skip the
+edit's observer interval. The command observer walks every folder outside
+its own `EXCLUDED_DIR_NAMES`, which names only `.mycelium` and `.living` of
+the five. An App, `agy` or IDE edit to `.agents/scripts/config.py` therefore
+opened no interval, and a command running beside it recorded the edit's
+bytes as its own change with `no-known-overlap`: the index answered `sole`
+and `current-in-record` for bytes the command never wrote.
+
+**Invariant:** Activity credit and I/O observation are separate decisions
+with separate exclusion lists. Skip a call's observer interval only where
+the observer can never see what the call writes, and derive or test that
+list against the observer's own exclusions so the two cannot drift. A case
+variant counts as an excluded folder only when it is that folder on disk. A call
+that may write a path the observer watches always leaves an interval, even
+when it earns no credit.
+
+**Regression evidence:** For each adapter path that can skip an edit (the
+PreToolUse interval, the direct callback, the early close at a later
+PreToolUse, Stop recovery, and the IDE PostToolUse), run a command beside
+a protected-folder edit the observer watches. Assert that the command's
+write of that file is never `sole`, and that once the edit is settled and
+closed with its edit observation it is not `current-in-record`, while the
+edit still earns no activity credit. (While an App edit is still open, the
+index lists it as an open call and may keep the write `current-in-record`,
+as for any open edit.) Assert that the unobserved folders equal the
+protected folders the observer excludes.
