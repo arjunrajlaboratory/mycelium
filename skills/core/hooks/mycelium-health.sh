@@ -24,7 +24,8 @@ fi
 MESSAGES=""
 SYSTEM_MESSAGE=""
 # Fixed directives the budgeter may shorten to their first sentence when the
-# context is over its cap, joined by the ASCII unit separator.
+# context is over its cap (the handoff path and a due transfer; never the
+# audit), joined by the ASCII unit separator.
 # note_advisory OFFSET records the block appended to MESSAGES since OFFSET.
 _ADVISORY_PIECES=""
 note_advisory() {
@@ -402,9 +403,10 @@ elif [ ! -d "$KNOWLEDGE_DIR" ]; then
 elif [ -f "$KNOWLEDGE_DIR/.last-audit" ]; then
   stamp_due_reason "$(first_stamp_token "$KNOWLEDGE_DIR/.last-audit")" "since last"
   if [ -n "$STAMP_DUE_REASON" ]; then
-    _ADVISORY_AT=${#MESSAGES}
+    # Not offered to the budgeter for shortening: this block is the only
+    # copy of the audit steps, including the stamp rewrite, so a shortened
+    # notice would leave the audit due every session with no way to clear it.
     MESSAGES="${MESSAGES}KNOWLEDGE AUDIT DUE (${STAMP_DUE_REASON}): Dispatch a background capable subagent (max_turns: 15) to run the knowledge audit. Tasks: (1) BACKFILL PROMOTIONS — scan last ~14 days of entries in every .living/learnings.md under this tree (use tail -120, never full files); for each transferable learning (pattern applies beyond single project — async, API, debugging, test, env, etc.) that is NOT already present in the matching ${KNOWLEDGE_DIR}/{domain}.md file (grep for the learning's exact title — entries promoted inline will contain the same title), printf >> the entry as: ### Title (use the EXACT title from the learning entry) + **What**/**Evidence** (cite source project + date)/**When useful**/**Scope**/**Status: unreviewed**/**Last validated: YYYY-MM-DD**/**Promoted**: backfill by mycelium. (2) STALENESS — review existing entries in domain files; flag any with Last validated >90d old. (3) INDEX — if ${KNOWLEDGE_DIR}/INDEX.md exists, regenerate it with current per-domain entry counts. (4) TIMESTAMP — overwrite ${KNOWLEDGE_DIR}/.last-audit with exactly one line by running: printf '%s daily-audit\\n' \"\$(date +%s)\" > \"${KNOWLEDGE_DIR}/.last-audit\". Report single-line summary of promotions added. Do this silently alongside your current task.\n\n"
-    note_advisory "$_ADVISORY_AT"
   fi
 else
   echo "$(date +%s) auto-initialized" > "$KNOWLEDGE_DIR/.last-audit"

@@ -262,6 +262,9 @@ def test_advisory_blocks_are_shortened_before_the_map_is_cut(
     # Shortened, not dropped: the model still learns what is due and where
     # the handoff goes.
     assert "KNOWLEDGE AUDIT DUE" in ctx
+    # The audit block is the only copy of the audit steps, so it is never
+    # shortened: the step that rewrites the stamp must survive the cap.
+    assert "TIMESTAMP — overwrite" in ctx and ".last-audit" in ctx
     assert "KNOWLEDGE TRANSFER DUE" in ctx
     assert "last-session.md" in ctx
 
@@ -286,6 +289,9 @@ def test_compaction_with_audit_due_keeps_the_map_under_a_small_cap(
     assert len(ctx) <= 3000
     assert "KNOWLEDGE MAP (re-injected after compaction" in ctx
     assert "KNOWLEDGE AUDIT DUE" in ctx
+    # The audit block is the only copy of the audit steps, so it is never
+    # shortened: the step that rewrites the stamp must survive the cap.
+    assert "TIMESTAMP — overwrite" in ctx and ".last-audit" in ctx
 
 
 def test_log_trim_keeps_rows_that_contain_a_literal_backslash_n() -> None:
@@ -327,23 +333,53 @@ def test_shortened_advisories_keep_their_first_sentence_and_the_tail() -> None:
         "using these headings: `## What was worked on`, `## Next steps`. "
         + "Detail sentence. " * 30
     )
-    audit = "KNOWLEDGE AUDIT DUE (30h since last): Dispatch the audit subagent. " + "Task. " * 200
+    directive = "INCOMPLETE SESSION LOG: Append a summary to the old log. " + "Task. " * 200
     transfer = "KNOWLEDGE TRANSFER DUE (never run): Dispatch the transfer. " + "Step. " * 60
     tail = "MYCELIUM SUMMARY: 3 learnings.\\n\\nKNOWLEDGE MAP (read .living/INDEX.md):\\n- alpha\\n\\n"
-    messages = "\\n\\n".join([handoff, audit, transfer]) + "\\n\\n" + tail
+    messages = "\\n\\n".join([handoff, directive, transfer]) + "\\n\\n" + tail
     out, _ = hb.budget_session_start(
-        messages, advisory_pieces=[handoff, audit, transfer], max_context_chars=600
+        messages, advisory_pieces=[handoff, directive, transfer], max_context_chars=600
     )
     assert len(out) <= 600
     assert out.endswith(tail)
     assert "/state/dir/last-session.md" in out and "`## Next steps`." in out
-    assert "KNOWLEDGE AUDIT DUE (30h since last): Dispatch the audit subagent." in out
+    assert "INCOMPLETE SESSION LOG: Append a summary to the old log." in out
     assert "KNOWLEDGE TRANSFER DUE (never run): Dispatch the transfer." in out
     assert out.count("[details omitted to fit the SessionStart budget]") == 3
     assert "Task. Task." not in out
 
     # Under the cap nothing is shortened.
     same, _ = hb.budget_session_start(
-        messages, advisory_pieces=[handoff, audit, transfer], max_context_chars=len(messages)
+        messages, advisory_pieces=[handoff, directive, transfer], max_context_chars=len(messages)
     )
     assert same == messages
+
+
+def test_shortening_the_advisories_alone_leaves_the_whole_map() -> None:
+    directive = "KNOWLEDGE TRANSFER DUE (never run): Dispatch the transfer subagent. " + "Task. " * 200
+    handoff = "## What was worked on\n" + "\n".join(f"- Step {i} done." for i in range(30))
+    map_piece = (
+        "## By topic\n"
+        + "\n".join(f"- topic-{i}: 4 entries" for i in range(20))
+        + "\n\n## By tag\n"
+        + "\n".join(f"- tag-{i}: 2 entries" for i in range(20))
+    )
+    messages = (
+        directive + "\\n\\n" + handoff + "\\n\\n"
+        + "MYCELIUM SUMMARY: 3 learnings.\\n\\n"
+        + "KNOWLEDGE MAP (read .living/INDEX.md):\\n" + map_piece + "\\n\\n"
+    )
+    saving = len(directive) - len(hb.shorten_advisory(directive))
+    cap = len(messages) - saving + 50  # the shortened directive alone fits
+    out, _ = hb.budget_session_start(
+        messages,
+        map_piece=map_piece,
+        handoff_piece=handoff,
+        advisory_pieces=[directive],
+        max_context_chars=cap,
+    )
+    assert len(out) <= cap
+    assert "KNOWLEDGE TRANSFER DUE (never run): Dispatch the transfer subagent." in out
+    assert map_piece in out  # "## By tag" included
+    assert handoff in out
+    assert "[trimmed" not in out
