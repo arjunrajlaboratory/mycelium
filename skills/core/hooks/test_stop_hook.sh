@@ -383,7 +383,7 @@ echo "TEST 9: Block JSON contains correct routing rule text"
     ".living/learnings.md, decisions.md, conventions.md or findings/" \
     "record_living_entry.py learning --living-dir" \
     "the decision and finding subcommands work the same way" \
-    "never edit or extend an existing one in place" \
+    "Add a new entry for this work rather than rewriting an existing one" \
     "last-session.md"
   do
     if ! echo "$HOOK_OUTPUT" | grep -qF "$needle"; then

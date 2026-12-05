@@ -1006,6 +1006,48 @@ def _record_snapshot_content(
         stat["content"] = _content_fingerprint(repo_root / path, scanned=stat)
 
 
+def _keeps_baseline_bytes(repo_root: Path, path: str, before: Any) -> bool:
+    """True when ``path`` provably holds the bytes the baseline recorded.
+
+    For paths whose git status moved without their bytes moving: a dirty or
+    untracked file committed, staged or added between the snapshot and now
+    (by the user between turns, say) is not a change to the project. Only a
+    recorded content fingerprint can prove that; anything else (no
+    fingerprint, a size or type change, an unreadable file) is not proof.
+    A path recorded as deleted keeps its baseline state while it is absent.
+    Bounded by the snapshot: only paths it fingerprinted are read.
+    """
+    try:
+        if not isinstance(before, dict) or "stat" not in before:
+            return False
+        old = before["stat"]
+        new = _metadata(repo_root, path)
+        if old is None:
+            return new is None
+        if not isinstance(old, dict) or new is None:
+            return False
+        expected = old.get("content")
+        if not isinstance(expected, dict) or expected.get("kind") not in ("file", "symlink"):
+            return False
+        if expected.get("kind") == "file" and expected.get("size") != new["size"]:
+            return False
+        return _content_fingerprint(repo_root / path, scanned=new) == expected
+    except Exception:  # noqa: BLE001 - a decision must never abort Stop
+        return False
+
+
+def _status_moved(before: Any, after: dict[str, Any] | None) -> bool:
+    """The path's git status (or rename source) differs from the baseline's."""
+    if not isinstance(before, dict):
+        return False
+    if after is None:
+        return True
+    return (
+        before.get("status") != after["status"]
+        or before.get("previous_path") != after["previous_path"]
+    )
+
+
 _CHANGED = "changed"
 _UNCHANGED = "unchanged"
 _MUST_VERIFY = "must-verify"
@@ -1595,13 +1637,23 @@ def collect_changes(
             raise
         failures.append(str(exc))
     try:
+        committed = _committed_paths(
+            repo_root,
+            baseline.get("head") if baseline else None,
+            baseline.get("head_reflog_entries") if baseline else None,
+            start_ts,
+        )
+        # A file that was already dirty or untracked at the snapshot and was
+        # committed with exactly those bytes changed status, not content. A
+        # file clean at the snapshot has no recorded bytes and still counts.
+        baseline_files = baseline.get("files", {}) if baseline else {}
+        if not isinstance(baseline_files, dict):
+            baseline_files = {}
         changed.update(
-            _committed_paths(
-                repo_root,
-                baseline.get("head") if baseline else None,
-                baseline.get("head_reflog_entries") if baseline else None,
-                start_ts,
-            )
+            path
+            for path in committed
+            if path in changed
+            or not _keeps_baseline_bytes(repo_root, path, baseline_files.get(path))
         )
     except GitFailed as exc:
         if failures is None:
@@ -1669,6 +1721,13 @@ def _collect_worktree_changes(
             ):
                 continue
             decision = comparator.classify(before, after)
+            if (
+                decision == _CHANGED
+                and _status_moved(before, after)
+                and _keeps_baseline_bytes(repo_root, path, before)
+            ):
+                # Committed, staged or added with the same bytes: no change.
+                continue
             if decision == _CHANGED:
                 changed.add(path)
             elif decision == _MUST_VERIFY:

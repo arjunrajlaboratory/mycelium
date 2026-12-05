@@ -52,5 +52,9 @@ def test_block_names_what_satisfies_it(tmp_path):
         alt = subprocess.run([*words[:2], other, *words[3:]], cwd=repo, capture_output=True,
                              text=True, check=False, timeout=60)
         assert alt.returncode == 0, alt.stderr
-    assert "never edit or extend an existing one in place" in reason
+    assert "Add a new entry for this work rather than rewriting an existing one" in reason
+    # The post-action protocol (CRYSTALLIZE) and the harden skill update
+    # fields of existing entries; the block must not forbid that.
+    assert "never edit" not in reason
+    assert "Source: citations or mitigation_type" in reason
     assert "last-session.md" in reason

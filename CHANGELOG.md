@@ -348,7 +348,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reached the agent with literal `\n` sequences on every host.
 - **A `.living/ not updated` block says what satisfies it.** It names the
   files Stop checks, gives a `record_living_entry.py` command that runs as
-  printed, and asks for new entries rather than edits to existing ones.
+  printed, and asks for a new entry for the work rather than a rewrite of an
+  existing one. Updating an existing entry's `Source:` citations or
+  `mitigation_type`, as the post-action protocol asks, is still fine.
+- **Committing or staging between turns is not work.** A file that was
+  already modified or untracked when a turn began, then committed, staged or
+  added with the same bytes, no longer counts as changed, so a commit between
+  turns no longer blocks the next Stop. Notes in any `.living/` folder never
+  count as project changes: they neither require a reflection nor appear in
+  the files a block names.
 
 - **Review fixes for the SessionStart, memory, recall and auto-lint work.**
   - **Auto-lint never runs repository code.** R linting used to start
