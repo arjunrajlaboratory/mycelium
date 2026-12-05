@@ -298,3 +298,17 @@ its Snakefile or `dvc.yaml`, with the files it changed, and opens the
 post-action reminder. After a DVC run that did not export, the reminder
 also gives the export command. Running the exporter on its own opens
 nothing.
+
+When Stop accepts, it may add a `DECLARED STEPS NOTE` naming files this
+session's commands wrote that no declared step lists, with those bytes.
+Usually each is one of three things: the output of a declared run not yet
+exported (export it), a kept result made outside the workflow (produce it
+through a rule or stage, run it, and export), or scratch, including a
+rule's `log:` or `benchmark:` file, which the records do not list (add it
+to `.gitignore`). The note is advice and never blocks. It skips ignored
+files, the tools' own files (`dvc.yaml`, `dvc.lock`, `*.dvc`, Snakefiles,
+`*.smk`, `.snakemake/`, `.dvc/`), environment lockfiles such as `uv.lock`
+and `pixi.lock`, and Mycelium's, and anything it cannot
+judge: a write seen alongside another command, a moved file, a file changed
+since it was written, or a declared record it cannot read or that this
+checkout leaves out. A file is named once at the same content.
