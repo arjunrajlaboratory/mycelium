@@ -35,7 +35,10 @@ if str(_SCRIPT_DIR) not in sys.path:
 import generate_index as gi  # noqa: E402
 import markdown_fences as fences  # noqa: E402
 
-SCHEMA_VERSION = "m4"
+# Also the parser version: bump it whenever parsing changes what an index holds,
+# so an index built by an older parser is rebuilt even when no source changed.
+# m5: Supersedes picks the best title match; findings keep their authored F-NNN.
+SCHEMA_VERSION = "m5"
 
 
 def _norm_title_id(title: str) -> str:
@@ -1536,8 +1539,10 @@ def _parse_living_with_stats(
         parsed_findings.append((fidx, fp, ents))
     # An authored `## F-NNN` keeps its ID, so `--expand F-002` finds it. IDs are
     # project-wide; an authored number already taken by an earlier topic file
-    # (older projects numbered per file) is qualified by its topic stem.
+    # (older projects numbered per file) is qualified by its topic stem, and a
+    # qualified ID already taken gets `#2`, `#3`, ... in file order.
     used_f_nums: set[int] = set()
+    used_qualified: set[str] = set()
     for _fidx, fp, ents in parsed_findings:
         for fe in ents:
             fid = str(fe.pop("authored_fid", "") or "").upper()
@@ -1545,7 +1550,13 @@ def _parse_living_with_stats(
             if num is None:
                 continue
             if num in used_f_nums:
-                fe["entry_id"] = f"{fp.stem}:{fid}"
+                base = f"{fp.stem}:{fid}"
+                qualified, n = base, 1
+                while qualified.casefold() in used_qualified:
+                    n += 1
+                    qualified = f"{base}#{n}"
+                used_qualified.add(qualified.casefold())
+                fe["entry_id"] = qualified
             else:
                 used_f_nums.add(num)
                 fe["entry_id"] = fid

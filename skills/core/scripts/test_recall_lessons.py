@@ -548,3 +548,30 @@ def test_legacy_duplicate_finding_ids_across_topics_stay_indexable(findings_livi
     stats = mi.build_index(findings_living, tmp_path / "idx.sqlite", force=True)
     assert stats["total_entries"] == 3
     assert [r["title"] for r in rl.expand_entries(findings_living, ["beta:F-001"])] == ["Beta holds"]
+
+
+def test_repeated_qualified_finding_ids_get_a_file_order_suffix(findings_living: Path, tmp_path: Path) -> None:
+    """An earlier topic claims F-001 and a later one holds two F-001s: each still gets its own ID."""
+    import memory_index as mi
+
+    fdir = findings_living / "findings"
+    fdir.mkdir()
+    (fdir / "alpha.md").write_text("# alpha\n\n## F-001: Alpha holds\n**Status:** supported\n", encoding="utf-8")
+    (fdir / "beta.md").write_text(
+        "# beta\n\n## F-001: Beta first\n**Status:** supported\n\n"
+        "## F-001: Beta second\n**Status:** supported\n\n"
+        "## F-001: Beta third\n**Status:** supported\n",
+        encoding="utf-8",
+    )
+    ids = _finding_ids(findings_living)
+    assert ids == {
+        "Alpha holds": "F-001",
+        "Beta first": "beta:F-001",
+        "Beta second": "beta:F-001#2",
+        "Beta third": "beta:F-001#3",
+    }
+    stats = mi.build_index(findings_living, tmp_path / "idx.sqlite", force=True)
+    assert stats["total_entries"] == 4
+    assert [r["title"] for r in rl.expand_entries(findings_living, ["beta:F-001"])] == ["Beta first"]
+    assert [r["title"] for r in rl.expand_entries(findings_living, ["beta:F-001#2"])] == ["Beta second"]
+    assert [r["title"] for r in rl.expand_entries(findings_living, ["F-001"])] == ["Alpha holds"]

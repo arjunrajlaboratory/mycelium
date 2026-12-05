@@ -129,6 +129,30 @@ def test_append_keeps_bom_mode_and_missing_final_newline(tmp_path: Path) -> None
     assert target.read_text(encoding="utf-8").splitlines()[res["line_no"] - 1].endswith("After no newline")
 
 
+@pytest.mark.parametrize("kind", ["learning", "global"])
+def test_hard_linked_target_is_refused_and_both_copies_untouched(tmp_path: Path, kind: str) -> None:
+    """Appending in place to a hard-linked file would change the other copy too."""
+    if kind == "learning":
+        living = _living(tmp_path)
+        target = living / "learnings.md"
+    else:
+        gdir = tmp_path / "home" / ".mycelium" / "knowledge"
+        gdir.mkdir(parents=True)
+        target = gdir / "python-patterns.md"
+        target.write_text("# Python Patterns\n", encoding="utf-8")
+    backup = tmp_path / "backup.md"
+    os.link(target, backup)
+    before = target.read_bytes()
+    with pytest.raises(rle.LockError, match="hard-linked"):
+        if kind == "learning":
+            rle.record_learning(
+                living, title="Would leak", category="tip", rule="r.", what_happened="w.", why_it_matters="y."
+            )
+        else:
+            rle.record_global_learning(gdir, domain="python-patterns", title="Would leak", what="w.", evidence="e.", when_useful="u.")
+    assert target.read_bytes() == before and backup.read_bytes() == before
+
+
 def test_new_file_gets_header_and_default_mode(tmp_path: Path) -> None:
     living = tmp_path / "repo" / ".living"
     living.mkdir(parents=True)
