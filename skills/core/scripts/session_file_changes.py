@@ -20,6 +20,7 @@ import os
 import signal
 import stat as stat_module
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -99,13 +100,30 @@ def _git_env() -> dict[str, str]:
     return env
 
 
-def _run_git(repo_root: Path, *args: str) -> bytes:
-    result = subprocess.run(
-        ["git", "-C", str(repo_root), *args],
-        check=False,
-        capture_output=True,
-        env=_git_env(),
-    )
+class GitFailed(RuntimeError):
+    """A git read that ``collect`` depends on failed: the result is unknown."""
+
+
+# Set by ``collect``: a failed `git status` (or commit listing) raises
+# GitFailed instead of reading as an empty worktree, so a failure is never
+# reported as "no changes". Snapshots keep the lenient behaviour.
+_STRICT_GIT = False
+
+
+def _run_git(repo_root: Path, *args: str, strict: bool = False) -> bytes:
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(repo_root), *args],
+            check=False,
+            capture_output=True,
+            env=_git_env(),
+        )
+    except OSError as exc:
+        if strict and _STRICT_GIT:
+            raise GitFailed(f"git {args[0] if args else ''}: {exc}") from exc
+        raise
+    if result.returncode != 0 and strict and _STRICT_GIT:
+        raise GitFailed(f"git {args[0] if args else ''} exited {result.returncode}")
     return result.stdout if result.returncode == 0 else b""
 
 
@@ -420,6 +438,7 @@ def read_worktree_state_bounded(
         "--porcelain=v1",
         "-z",
         "--untracked-files=normal",
+        strict=True,
     )
     # The recount budget starts after git status, which can be slow in a
     # big repository; its spending is also never read as a change (below).
@@ -1494,7 +1513,7 @@ def _committed_paths(
             # destination branch's older history is not reported as new work.
             log_args.append(f"--since=@{start_ts}")
         log_args.extend(("--name-only", "-z", "--pretty=format:"))
-        committed = _decode_paths(_run_git(repo_root, *log_args))
+        committed = _decode_paths(_run_git(repo_root, *log_args, strict=True))
         if not is_descendant:
             # Amend/rebase/branch-switch transitions rewrite ancestry. Commit
             # path lists can then contain unchanged historical files, while a
@@ -1509,6 +1528,7 @@ def _committed_paths(
                     "-z",
                     baseline_head,
                     current_head,
+                    strict=True,
                 )
             )
             committed.intersection_update(tree_delta)
@@ -1671,6 +1691,11 @@ def _build_parser() -> argparse.ArgumentParser:
     collect_parser.add_argument("--start-ts", type=int)
     collect_parser.add_argument("--exclude", action="append", default=[])
     collect_parser.add_argument("--exclude-prefix", action="append", default=[])
+    collect_parser.add_argument(
+        "--require-baseline",
+        action="store_true",
+        help="exit 3 when the baseline cannot be read, instead of guessing from mtimes",
+    )
 
     living_parser = subparsers.add_parser("living-changed")
     living_parser.add_argument("--repo-root", type=Path, required=True)
@@ -1710,21 +1735,33 @@ def main() -> int:
         return 0 if changed else 1
 
     baseline = load_snapshot(args.baseline)
+    if args.require_baseline and baseline is None:
+        # Nothing to compare with: the result would be a guess.
+        return 3
     legacy_reference_ns = None
     if baseline is not None and args.baseline is not None:
         try:
             legacy_reference_ns = args.baseline.stat().st_mtime_ns
         except OSError:
             legacy_reference_ns = None
-    changes = collect_changes(
-        repo_root,
-        baseline,
-        activity_file=args.activity_file,
-        start_ts=args.start_ts,
-        excludes=set(args.exclude),
-        exclude_prefixes=(".mycelium/", *args.exclude_prefix),
-        legacy_reference_ns=legacy_reference_ns,
-    )
+    global _STRICT_GIT
+    _STRICT_GIT = True
+    try:
+        changes = collect_changes(
+            repo_root,
+            baseline,
+            activity_file=args.activity_file,
+            start_ts=args.start_ts,
+            excludes=set(args.exclude),
+            exclude_prefixes=(".mycelium/", *args.exclude_prefix),
+            legacy_reference_ns=legacy_reference_ns,
+        )
+    except GitFailed as exc:
+        # Unknown, not "no changes": callers must not read silence as zero.
+        print(f"session_file_changes: {exc}", file=sys.stderr)
+        return 4
+    finally:
+        _STRICT_GIT = False
     for path in changes:
         print(path)
     return 0

@@ -685,6 +685,12 @@ mycelium_release_note_cache_lock() {
 # lineage gaps so its provenance reads as unknown rather than absent, and it
 # stays in the file until an accepting Stop has reported it. Anything a hook
 # appends while this Stop runs is caught by the acceptance checks below.
+SESSION_CHANGES_KNOWN=0
+# Work a post-tool hook could not record (it timed out on the session lock)
+# is of unknown extent. Stop takes that evidence once; this marker keeps the
+# requirement with the transaction until an accepted Stop (a .living/ update)
+# removes it, so a later Stop never waives the cycle as zero-change.
+MYCELIUM_UNRECORDED_WORK_MARKER="$STATE_DIR/unrecorded-work-pending.tmp"
 UNRECORDED_FILE="$STATE_DIR/mycelium-unrecorded-events.tmp"
 UNRECORDED_MSG=""
 UNRECORDED_KEPT=0
@@ -716,6 +722,17 @@ if [[ -e "$UNRECORDED_FILE" || -L "$UNRECORDED_FILE" ]]; then
       # could satisfy this work. Keep the evidence and retry.
       mycelium_emit_stop_block \
         "STOP BLOCKED — work a post-tool hook could not record needs a fresh .living/ fingerprint and reminder, and writing them failed. The evidence was preserved; repair ${STATE_DIR} if needed, then retry Stop." || true
+      exit 0
+    fi
+    # Remember it with the transaction before the evidence is consumed.
+    _UNRECORDED_MARK_TMP=""
+    if [[ -d "$MYCELIUM_UNRECORDED_WORK_MARKER" && ! -L "$MYCELIUM_UNRECORDED_WORK_MARKER" ]] \
+      || ! _UNRECORDED_MARK_TMP=$(mktemp "$STATE_DIR/.unrecorded-work-pending.XXXXXX" 2>/dev/null) \
+      || ! printf '%s\n' "$_UNRECORDED_WORK" > "$_UNRECORDED_MARK_TMP" \
+      || ! mv -f "$_UNRECORDED_MARK_TMP" "$MYCELIUM_UNRECORDED_WORK_MARKER" 2>/dev/null; then
+      [[ -z "$_UNRECORDED_MARK_TMP" ]] || rm -f "$_UNRECORDED_MARK_TMP"
+      mycelium_emit_stop_block \
+        "STOP BLOCKED — work a post-tool hook could not record must be remembered until .living/ is updated, and writing that record failed. The evidence was preserved; repair ${STATE_DIR} if needed, then retry Stop." || true
       exit 0
     fi
     UNRECORDED_MSG="UNRECORDED WORK: ${_UNRECORDED_WORK} edit or analysis hook run(s) this session could not record their event because the session lock was unavailable. That work is not in the counts above; triage this turn's work as if it ran."
@@ -931,7 +948,8 @@ mycelium_cleanup_accepted_scoped_state() {
   # flat (legacy) state directory as much as a scoped one. Never fatal: a
   # directory at this path must not fail an accepted Stop.
   rm -f "$STATE_DIR/handoff-check-blocked.tmp" "$STATE_DIR/.last-session.snapshot" \
-    "$STATE_DIR/.last-session.fallback" "$STATE_DIR/zero-change-asked.tmp" 2>/dev/null || true
+    "$STATE_DIR/.last-session.fallback" "$STATE_DIR/zero-change-asked.tmp" \
+    "$STATE_DIR/unrecorded-work-pending.tmp" 2>/dev/null || true
   if [[ "${MYCELIUM_SESSION_SCOPED:-false}" != true \
     || "$STATE_DIR" == "$MYCELIUM_SHARED_STATE_DIR" ]]; then
     return 0
@@ -991,6 +1009,18 @@ _mycelium_refresh_hardening_queue() {
 # that changed project files is never softened. Marker problems fail closed:
 # the caller then blocks as before.
 mycelium_zero_change_marker() { printf '%s\n' "$STATE_DIR/zero-change-asked.tmp"; }
+# mycelium_zero_change_waivable: this Stop proved the round of work changed
+# nothing. Needs a completed change comparison against a readable baseline
+# that found no path, no edit activity, and no unrecorded work, now or
+# earlier in the transaction. Anything unknown keeps the strict block.
+mycelium_zero_change_waivable() {
+  [[ "${SESSION_CHANGES_KNOWN:-0}" == 1 ]] || return 1
+  [[ "${FILES_CHANGED:-}" =~ ^0+$ ]] || return 1
+  [[ "${ACTIVITY_COUNT:-0}" =~ ^0+$ ]] || return 1
+  [[ "${FILE_COUNT:-0}" =~ ^0+$ ]] || return 1
+  [[ -z "${UNRECORDED_MSG:-}" ]] || return 1
+  [[ ! -e "$MYCELIUM_UNRECORDED_WORK_MARKER" && ! -L "$MYCELIUM_UNRECORDED_WORK_MARKER" ]]
+}
 mycelium_zero_change_already_asked() {
   local marker
   marker=$(mycelium_zero_change_marker)
@@ -1165,7 +1195,21 @@ if [[ "$ACTIVE_MARKER_VALID" == true ]]; then
       # SessionStart regenerates this shared derived index. A second root's
       # startup must not make an otherwise idle transaction look like user work.
       _CHANGE_ARGS+=(--exclude ".living/INDEX.md")
-      SESSION_CHANGED_FILES=$(python3 "$SESSION_CHANGES_SCRIPT" "${_CHANGE_ARGS[@]}" 2>/dev/null || true)
+      # Only a comparison that ran to completion against a readable baseline
+      # can prove "nothing changed" (SESSION_CHANGES_KNOWN); a git failure or
+      # a missing baseline is unknown. Without a baseline the mtime guess
+      # still names files for the message.
+      _COLLECT_STATUS=0
+      SESSION_CHANGED_FILES=$(python3 "$SESSION_CHANGES_SCRIPT" "${_CHANGE_ARGS[@]}" \
+        --require-baseline 2>/dev/null) || _COLLECT_STATUS=$?
+      if [ "$_COLLECT_STATUS" -eq 0 ]; then
+        SESSION_CHANGES_KNOWN=1
+      else
+        SESSION_CHANGED_FILES=""
+        if [ "$_COLLECT_STATUS" -eq 3 ]; then
+          SESSION_CHANGED_FILES=$(python3 "$SESSION_CHANGES_SCRIPT" "${_CHANGE_ARGS[@]}" 2>/dev/null || true)
+        fi
+      fi
     else
       # Compatibility fallback for an incomplete/older installation.
       SESSION_CHANGED_FILES=$(
@@ -1223,11 +1267,9 @@ if [[ "$ACTIVE_MARKER_VALID" == true ]]; then
       fi
       if ! mycelium_living_changed \
         "$REPO_ROOT" "$LIVING_BASELINE_FILE" "$SESSION_CHANGES_SCRIPT" "$WORK_TS" \
-        && ! { [ "$FILES_CHANGED" -eq 0 ] && [ "$ACTIVITY_COUNT" -eq 0 ] \
-          && [ -z "$UNRECORDED_MSG" ] \
+        && ! { mycelium_zero_change_waivable \
           && mycelium_zero_change_already_asked "$WORK_TS"; }; then
-        if [ "$FILES_CHANGED" -eq 0 ] && [ "$ACTIVITY_COUNT" -eq 0 ] \
-          && [ -z "$UNRECORDED_MSG" ] && mycelium_mark_zero_change_asked "$WORK_TS"; then
+        if mycelium_zero_change_waivable && mycelium_mark_zero_change_asked "$WORK_TS"; then
           mycelium_block_for_zero_change
           exit 0
         fi
@@ -1668,8 +1710,7 @@ fi
 # (FILES_CHANGED, which includes Bash-written and untracked paths): without
 # that count, zero edits do not prove zero changes.
 ZERO_CHANGE_ACCEPTED=false
-if [ "$LIVING_UPDATED" != true ] && [ "${FILE_COUNT:-0}" -eq 0 ] \
-  && [ -n "${FILES_CHANGED:-}" ] && [ "$FILES_CHANGED" -eq 0 ] && [ -z "$UNRECORDED_MSG" ]; then
+if [ "$LIVING_UPDATED" != true ] && mycelium_zero_change_waivable; then
   if mycelium_zero_change_already_asked "$WORK_TS"; then
     ZERO_CHANGE_ACCEPTED=true
   elif mycelium_mark_zero_change_asked "$WORK_TS"; then

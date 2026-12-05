@@ -619,10 +619,10 @@ def test_slow_status_or_spent_recount_budget_never_invents_changes(
     # 1. The budget starts after git status, however long status takes.
     real_run_git = sfc._run_git
 
-    def slow_status(root: Path, *args: str) -> bytes:
+    def slow_status(root: Path, *args: str, **kwargs) -> bytes:
         if args and args[0] == "status":
             time.sleep(0.3)
-        return real_run_git(root, *args)
+        return real_run_git(root, *args, **kwargs)
 
     monkeypatch.setattr(sfc, "_run_git", slow_status)
     assert collect_changes(repo, baseline) == []

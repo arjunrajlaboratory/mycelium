@@ -185,3 +185,99 @@ def test_run_that_changed_project_files_is_still_blocked_on_every_retry(tmp_path
         res = _out(_stop(host, repo, sid, retry=retry))
         assert res.get("decision") == "block"
         assert "out.csv" in res["reason"]
+
+
+# The waiver above must not exceed its evidence: it needs a successful change
+# comparison that found nothing, and no work of unknown extent.
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+def test_unrecorded_work_is_never_waived(tmp_path, host):
+    """An edit hook that timed out on the session lock leaves work of unknown
+    extent. The first Stop takes that evidence; later Stops must still require
+    a .living/ update, however many times the turn is ended."""
+    from test_post_tool_lock_failure import FAST_TIMEOUT, _hold_session_lock, _payloads, _run_dir
+
+    repo = _repo(tmp_path)
+    sid = "unrecorded-zero"
+    _start(host, repo, sid)
+    run_dir = _run_dir(repo, host, sid)
+    lock = _hold_session_lock(run_dir)
+    edit = dict(_payloads(repo, sid)["mycelium-activity-tracker.sh"], cwd=str(repo))
+    _hook(host, "mycelium-activity-tracker.sh", repo, edit, FAST_TIMEOUT)
+    (lock / "owner").unlink()
+    lock.rmdir()
+    assert (run_dir / "mycelium-unrecorded-events.tmp").exists()
+
+    for retry in (False, True, True, True):
+        res = _out(_stop(host, repo, sid, retry=retry))
+        assert res.get("decision") == "block", res
+        assert "end your turn again" not in res["reason"]
+
+    learnings = repo / ".living" / "learnings.md"
+    learnings.write_text(learnings.read_text() + "\n- triaged the unrecorded edit\n")
+    assert _out(_stop(host, repo, sid, retry=True)).get("decision") is None
+
+
+FAILING_COLLECT = """import runpy, sys
+if len(sys.argv) > 1 and sys.argv[1] == "collect":
+    sys.exit(1)
+sys.argv[0] = {real!r}
+runpy.run_path({real!r}, run_name="__main__")
+"""
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+def test_failed_change_comparison_is_never_waived(tmp_path, host):
+    """A comparison that failed proves nothing: no zero-change waiver."""
+    repo = _repo(tmp_path)
+    helper = tmp_path / "failing_collect.py"
+    helper.write_text(FAILING_COLLECT.format(real=str(HERE / "session_file_changes.py")))
+    env = {"MYCELIUM_SESSION_CHANGES_HELPER": str(helper)}
+    sid = "collect-fails"
+    _hook(host, "mycelium-health.sh", repo,
+          {"source": "startup", "session_id": sid, "hook_event_name": "SessionStart"}, env)
+    command = f"{sys.executable} analysis/qc/mito_qc.py"
+    subprocess.run(command, shell=True, cwd=repo, check=True, capture_output=True)
+    _hook(host, "mycelium-post-action.sh", repo,
+          {"session_id": sid, "hook_event_name": "PostToolUse", "tool_name": "Bash",
+           "tool_use_id": "call-1", "tool_input": {"command": command},
+           "tool_response": {"exit_code": 0}}, env)
+    for retry in (False, True, True):
+        res = _out(_hook(host, "mycelium-stop-check.sh", repo,
+                         {"session_id": sid, "hook_event_name": "Stop", "stop_hook_active": retry},
+                         env))
+        assert res.get("decision") == "block", res
+        assert "end your turn again" not in res["reason"]
+
+
+def _failing_git_status(tmp_path: Path) -> dict:
+    fake = tmp_path / "git-bin"
+    fake.mkdir()
+    real = subprocess.run(["/usr/bin/env", "which", "git"], capture_output=True, text=True,
+                          check=True).stdout.strip()
+    git = fake / "git"
+    git.write_text("#!/bin/sh\n"
+                   "for a in \"$@\"; do [ \"$a\" = status ] && { echo 'fatal: index locked' >&2; exit 128; }; done\n"
+                   f"exec {real} \"$@\"\n")
+    git.chmod(0o755)
+    return {"PATH": f"{fake}{os.pathsep}{os.environ['PATH']}"}
+
+
+def test_collect_reports_a_failed_git_status_instead_of_no_changes(tmp_path):
+    repo = _repo(tmp_path)
+    baseline = tmp_path / "baseline.json"
+    subprocess.run([sys.executable, str(HERE / "session_file_changes.py"), "snapshot",
+                    "--repo-root", str(repo), "--output", str(baseline)], check=True)
+    (repo / "analysis" / "qc" / "new.csv").write_text("a\n")
+    env = dict(os.environ, **_failing_git_status(tmp_path))
+    res = subprocess.run([sys.executable, str(HERE / "session_file_changes.py"), "collect",
+                          "--repo-root", str(repo), "--baseline", str(baseline)],
+                         capture_output=True, text=True, env=env)
+    assert res.returncode != 0
+    assert res.stdout == ""
+    # Unaffected, it finds the new file.
+    ok = subprocess.run([sys.executable, str(HERE / "session_file_changes.py"), "collect",
+                         "--repo-root", str(repo), "--baseline", str(baseline)],
+                        capture_output=True, text=True, check=True)
+    assert "analysis/qc/new.csv" in ok.stdout.split()
