@@ -491,11 +491,11 @@ def test_local_promotion_omits_project_name_and_refuses_paths(tmp_path: Path, is
 def test_absolute_path_detector_pairs() -> None:
     for text in (
         "/mnt/a/b.csv", "~/x/y", "~bob/x", r"C:\x\y", "C:/x", r"\\host\share\x", "(/var/lib/x)",
-        "/Users/bob/x", "/home/bob/x", "/Volumes/lab/x", "/data/cohort/x.csv",
+        "/Users/bob/x", "/home/bob/x", "/Volumes/lab/x", "/data/cohort/x.csv", "/tmp",
     ):
         assert fr._has_absolute_path(text), text
     for text in (
-        "and/or", "src/model/fit.py", "https://example.org/a/b", "./rel/x", "s/a/b/", "/tmp", "TCP/IP",
+        "and/or", "src/model/fit.py", "https://example.org/a/b", "./rel/x", "s/a/b/", "TCP/IP",
         # the allowlist (device files, one executable under a bin dir) and a ratio
         "send stderr to /dev/null", "#!/usr/bin/env python3", "~5/10 runs flaked",
         "/usr/local/bin/python3", "/bin/sh -c", "pipe to /dev/stdout", "2>/dev/stderr",
@@ -527,6 +527,72 @@ def test_strict_allowlist_refuses_every_other_path(text: str) -> None:
     assert fr._has_absolute_path(text), text
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        # a whole http URL was blanked, so a path in its query reached the store
+        "http://localhost:8000/preview?path=/mnt/clinic/visits.csv",
+        "https://docs.example.org/view?file=/mnt/clinic/visits.csv",
+        "https://docs.example.org/view?file=%2Fmnt%2Fclinic%2Fvisits.csv",
+        "https://docs.example.org/view#/mnt/clinic/visits.csv",
+        # a single segment is a path (a dataset bind-mounted at a container's root)
+        "/cohort.csv",
+        "load `/cohort.csv` first",
+        "(/visits.db)",
+        "key=/cohort.csv",
+        "~",
+        "~bob",
+        "C:\\cohort.csv",
+        # every URL that is not a public-looking http(s) web address
+        "s3://bucket/key",
+        "gs://bucket/key",
+        "ftp://ftp.example.org/x",
+        "file:/tmp/x.csv",
+        "https://10.0.0.5/x",
+        "http://[::1]/x",
+        "http://localhost/x",
+        "http://intranet/x",
+        "http://lims.lab.local/x",
+        "https://wiki.corp/x",
+        "http://nas.home/x",
+        "http://db.internal/x",
+        "http://printer.lan/x",
+        "https://user:pw@example.org/x",
+    ],
+)
+def test_refuse_by_default_tokens(text: str) -> None:
+    assert fr._has_absolute_path(text), text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "https://docs.python.org/3/library/os.html",
+        "see https://docs.python.org/3/library/os.html.",
+        "[docs](https://docs.python.org/3/library/os.html)",
+        "https://example.org/search?q=pandas+merge#top",
+        "/dev/null",
+        "and/or", "dose in mg/kg", "5/10 runs", "~5 runs", "mean ± sd / n", "a/b testing",
+    ],
+)
+def test_refuse_by_default_keeps_web_links_devices_and_prose(text: str) -> None:
+    assert not fr._has_absolute_path(text), text
+
+
+def test_private_path_in_a_web_url_query_is_refused_and_reported(tmp_path: Path, isolated_home: Path) -> None:
+    gdir = tmp_path / "global"
+    gdir.mkdir()
+    repo = _credited_local_repo(
+        tmp_path,
+        "Always pass `timeout=15` to `requests.get` when previewing "
+        "http://localhost:8000/preview?path=/mnt/clinic/visits.csv in batch workers.",
+    )
+    res = fr.apply_promotions(repo, global_dir=gdir, confirm=True)
+    assert res["promoted"] == []
+    assert [r["reason"] for r in res["skipped_private"]] == ["absolute_path"]
+    assert "visits.csv" not in "".join(p.read_text(encoding="utf-8") for p in gdir.glob("*.md"))
+
+
 @pytest.mark.parametrize("path", ["file:///tmp/customer/cohort.csv", "/proc/self/root/tmp/customer/cohort.csv"])
 def test_url_and_proc_root_paths_are_refused_and_reported(tmp_path: Path, isolated_home: Path, path: str) -> None:
     gdir = tmp_path / "global"
@@ -541,8 +607,8 @@ def test_url_and_proc_root_paths_are_refused_and_reported(tmp_path: Path, isolat
 
 
 def test_user_writable_and_data_locations_are_not_exempt() -> None:
-    """Only device files, /proc/self, /sys and executables are exempt: /tmp, /var
-    and /etc can hold anyone's data."""
+    """Only device files and executables are exempt: /tmp, /var and /etc can hold
+    anyone's data."""
     for text in (
         "/tmp/customer/cohort.csv", "/tmp/x.lock", "/etc/hosts", "/var/lib/clinic/visits.db",
         "/dev/shm/cohort.csv", "/proc/1234/environ", "/usr/bin/data/cohort.csv", "/usr/share/lab/x.csv",

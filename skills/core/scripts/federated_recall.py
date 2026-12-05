@@ -45,6 +45,7 @@ import sys
 import tempfile
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
@@ -70,21 +71,25 @@ _HYPHEN_LIB_RE = re.compile(r"\b[a-z][a-z0-9]*(?:-[a-z0-9]+){1,4}\b", re.IGNOREC
 _PRIVATE_USER_PATH_RE = re.compile(
     r"(?:(?:/Users/|/home/)[A-Za-z0-9._-]+/|[A-Za-z]:\\+Users\\+[A-Za-z0-9._-]+\\+)"
 )
-# Path refusal is a strict allowlist: find every absolute-path-like token, and allow
-# one only when it is exactly a path in _ALLOWED_SYSTEM_PATH_RE. Tokens are: any URL
-# that is not an http(s) web address with a host (`file:///tmp/x`, `smb://host/x`);
-# a POSIX path of two or more segments not glued to a word or a relative `.`/`~`
-# (so `and/or`, `./x/y` and `s/a/b/` are not paths); `~/x` and `~user/x` (`~5/10`
-# is a ratio); `C:\x` and `C:/x`; and `\\host\share`.
-_PATH_STOP = r"""\s`'"()<>|,;"""
-_URL_RE = re.compile(rf"(?<![\w.+-])([A-Za-z][A-Za-z0-9+.-]*)://([^{_PATH_STOP}]*)")
-_WEB_URL_HOST_RE = re.compile(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*(?::\d+)?(?:[/?#]|$)")
-_ABSOLUTE_PATH_RE = re.compile(
-    rf"(?<![\w.~-])(?P<posix>/[^{_PATH_STOP}/]+/[^{_PATH_STOP}]*)"
-    rf"|(?<![\w/])~(?:[A-Za-z_][A-Za-z0-9._-]*)?/[^{_PATH_STOP}]"
-    rf"|(?<![A-Za-z0-9])[A-Za-z]:[\\/]+[^{_PATH_STOP}]"
-    rf"|(?<![\w\\])\\\\[^\s\\]+\\[^{_PATH_STOP}]"
+# Path refusal is refuse-by-default at the token level. Text is split into tokens at
+# whitespace, quotes, backticks, brackets and parentheses. A token, or the rest of a
+# token after a separator such as `=`, `:` or `#!`, is a path when it starts with
+# `/`, `~` (not `~5`, an approximation), `C:\` or `C:/`, or `\\`; one segment is
+# enough (`/cohort.csv`). A path is refused unless it is exactly in
+# _ALLOWED_SYSTEM_PATH_RE. A slash inside a word (`and/or`, `mg/kg`, `5/10`) or after
+# `.` (`./x`) does not start a path. A URL is refused unless _is_public_web_url
+# accepts it.
+_TOKEN_RE = re.compile(r"""[^\s`'"()\[\]{}<>,;|]+""")
+_URL_START_RE = re.compile(r"(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*://")
+_PATH_START_RE = re.compile(r"(?<![\w.~/\\-])(?:[A-Za-z]:[\\/]|\\\\|/|~(?!\d))")
+_TOKEN_TRAILING_PUNCT = ".:!?"
+_HOST_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_PUBLIC_TLD_RE = re.compile(r"[a-z]{2,63}|xn--[a-z0-9-]{1,59}")
+_PRIVATE_TLDS = frozenset(
+    {"localhost", "localdomain", "local", "internal", "lan", "corp", "home", "intranet", "test", "invalid",
+     "example", "arpa"}
 )
+_PATH_IN_QUERY_RE = re.compile(r"[/\\]|%2f|%5c", re.IGNORECASE)
 # The only paths that may reach the shared store: device files, and one executable
 # directly under a bin directory (`#!/usr/bin/env python3`). Nothing else, not
 # /proc/self or /sys (`/proc/self/root/...` reaches the whole filesystem).
@@ -264,29 +269,57 @@ def _has_private_user_path(text: str) -> bool:
     return bool(text and _PRIVATE_USER_PATH_RE.search(text))
 
 
+def _is_public_web_url(url: str) -> bool:
+    """True only for an http(s) URL to a public-looking dotted host, with no
+    userinfo and no path in its query or fragment. Everything else (file:, s3:,
+    localhost, an IP literal, a single-label or private-suffix host) is refused."""
+    try:
+        parts = urlsplit(url)
+        parts.port  # raises ValueError on a malformed port
+    except ValueError:
+        return False
+    if parts.scheme.lower() not in {"http", "https"} or "@" in parts.netloc:
+        return False
+    labels = (parts.hostname or "").rstrip(".").split(".")
+    if len(labels) < 2 or not all(_HOST_LABEL_RE.fullmatch(label) for label in labels):
+        return False
+    if not _PUBLIC_TLD_RE.fullmatch(labels[-1]) or labels[-1] in _PRIVATE_TLDS or "localhost" in labels:
+        return False
+    if url.count("://") > 1:
+        return False
+    return not _PATH_IN_QUERY_RE.search(f"{parts.query}#{parts.fragment}")
+
+
+def _names_a_path(piece: str) -> bool:
+    """True when a URL-free piece of a token holds a path that is not allowlisted."""
+    for m in _PATH_START_RE.finditer(piece):
+        candidate = piece[m.start():].rstrip(_TOKEN_TRAILING_PUNCT)
+        if not candidate.strip("/"):
+            continue  # a bare `/` (`sd / n`) names nothing
+        if _ALLOWED_SYSTEM_PATH_RE.fullmatch(candidate):
+            continue
+        return True
+    return False
+
+
 def _has_absolute_path(text: str) -> bool:
-    """True when text names any absolute or home-relative filesystem path.
+    """True when text names any filesystem path or any non-public URL.
 
     Checked before anything is written to the shared global store: a path
-    from one machine (`/mnt/clinic/cohort/visits.csv`) can name private data
-    and does not help another project, so a promotion carrying one is refused.
+    from one machine (`/mnt/clinic/cohort/visits.csv`, `/cohort.csv`) can name
+    private data and does not help another project, so a promotion carrying
+    one is refused. Refusal is the default; see _TOKEN_RE.
     """
     if not text:
         return False
     if _PRIVATE_USER_PATH_RE.search(text):
         return True
-    # URLs first: an http(s) address with a host is a web link; any other URL
-    # (file://, smb://, an empty host) names a location and is refused. Web links
-    # are then blanked so their paths are not read as filesystem paths.
-    for m in _URL_RE.finditer(text):
-        if m.group(1).lower() not in {"http", "https"} or not _WEB_URL_HOST_RE.match(m.group(2)):
+    for token in _TOKEN_RE.findall(text):
+        url = _URL_START_RE.search(token)
+        if _names_a_path(token[: url.start()] if url else token):
             return True
-    rest = _URL_RE.sub(lambda m: " " * len(m.group(0)), text)
-    for m in _ABSOLUTE_PATH_RE.finditer(rest):
-        posix = m.group("posix")
-        if posix and _ALLOWED_SYSTEM_PATH_RE.fullmatch(posix.rstrip(".:!?")):
-            continue
-        return True
+        if url and not _is_public_web_url(token[url.start():].rstrip(_TOKEN_TRAILING_PUNCT)):
+            return True
     return False
 
 
