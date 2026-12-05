@@ -329,7 +329,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Antigravity keeps the host's reason for an unfinished command.** When the
   App or agy reports a command as cancelled, failed, cleared or still in
   progress, the unverified provenance record and the session log say so,
-  instead of reporting missing evidence.
+  instead of reporting missing evidence. This includes a command that was
+  killed or interrupted before its post-tool hook ran.
+- **Antigravity sends each queued reminder once.** agy and the App record an
+  injected reminder as a system message, which Mycelium did not accept as
+  proof of delivery, so the full reminder was sent again before every model
+  call until Stop.
 - **Editing `.living/` and project files in one patch counts as the update.**
   A Codex `apply_patch` that changed a project file and `.living/` together
   restarted the work cycle after the patch, so Stop then said `.living/` was
