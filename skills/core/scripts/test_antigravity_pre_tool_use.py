@@ -528,6 +528,94 @@ def test_unposted_lookup_gives_up_at_its_deadline(app_project, monkeypatch):
     assert list(found) == [5] and len(snapshots) == 1
 
 
+def count_payload_bytes(monkeypatch):
+    """Payload bytes the store queries hand back to Python, however they are fetched."""
+    read = []
+    real = ag.app_store._session
+
+    def blob_bytes(row):
+        n = sum(len(v) for v in row if isinstance(v, (bytes, bytearray)))
+        read.append(n)
+        return row
+
+    class Cursor:
+        def __init__(self, cursor):
+            self.cursor = cursor
+
+        def __iter__(self):
+            return (blob_bytes(row) for row in self.cursor)
+
+        def fetchall(self):
+            return [blob_bytes(row) for row in self.cursor.fetchall()]
+
+        def fetchmany(self, *args):
+            return [blob_bytes(row) for row in self.cursor.fetchmany(*args)]
+
+        def fetchone(self):
+            row = self.cursor.fetchone()
+            return row if row is None else blob_bytes(row)
+
+    class Connection:
+        def __init__(self, connection):
+            self.connection = connection
+
+        def execute(self, *args):
+            return Cursor(self.connection.execute(*args))
+
+        def __getattr__(self, name):
+            return getattr(self.connection, name)
+
+    monkeypatch.setattr(ag.app_store, "_session", lambda cid, work, root=None, deadline=None: real(
+        cid, lambda connection: work(Connection(connection)), root, deadline))
+    return read
+
+
+def test_unposted_lookup_rejects_a_duplicated_step_without_reading_its_payloads(app_project, monkeypatch):
+    """The batch query fetched every row at each index: duplicates loaded all their payloads."""
+    from test_antigravity_app_native import command_payload
+    home, repo, payload, db, session = app_project
+    put_unposted_commands(payload, db, repo, [6])
+    copy = command_payload(str(repo), step=5, command="sleep 5", status=6, completed=False, typed=False,
+                           block=False)
+    for _ in range(20):
+        db.add(5, copy, status=6)
+    read = count_payload_bytes(monkeypatch)
+    found = ag.app_store.unposted_command_statuses(ag.identity(payload), [5, 6], root=ag.app_store.STORE_ROOT)
+    assert list(found) == [6]
+    assert sum(read) < 2 * len(copy)  # step 6's payload only, never step 5's copies
+
+
+def test_unposted_lookup_stops_at_its_byte_bound(app_project, monkeypatch):
+    from test_antigravity_app_native import command_payload
+    home, repo, payload, db, session = app_project
+    put_unposted_commands(payload, db, repo, range(5, 11))
+    size = len(command_payload(str(repo), step=5, command="sleep 5", status=6, completed=False, typed=False,
+                               block=False))
+    monkeypatch.setattr(ag.app_store, "MAX_UNPOSTED_BYTES", 2 * size + size // 2)
+    read = count_payload_bytes(monkeypatch)
+    found = ag.app_store.unposted_command_statuses(ag.identity(payload), range(5, 11), root=ag.app_store.STORE_ROOT)
+    assert sorted(found) == [5, 6]
+    assert sum(read) <= ag.app_store.MAX_UNPOSTED_BYTES
+
+
+def test_unposted_lookup_stops_decoding_at_its_deadline(app_project, monkeypatch):
+    home, repo, payload, db, session = app_project
+    put_unposted_commands(payload, db, repo, range(5, 9))
+    decoded = []
+    real = ag.app_store._decode_tool
+
+    def slow(*args, **kwargs):
+        decoded.append(args[1])
+        if len(decoded) == 1:
+            time.sleep(1.2)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(ag.app_store, "_decode_tool", slow)
+    found = ag.app_store.unposted_command_statuses(ag.identity(payload), range(5, 9), root=ag.app_store.STORE_ROOT,
+                                                   deadline=time.monotonic() + 1.0)
+    assert decoded == [5] and list(found) == [5]
+
+
 def test_a_cancelled_stop_records_the_hosts_reason_for_an_interrupted_command(app_project):
     """The App or agy interrupts a command before its Post and reports a fully idle CANCELLED
     Stop. The turn stays incomplete (not finalized), but the host's reason reaches unverified

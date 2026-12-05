@@ -484,6 +484,10 @@ def _decode_tool(cid, step, status, payload, tool_names, expected_type):
     return name, call_id, args, fields(_one(typed, 2, 2)), response, source_step
 
 
+# Payload bytes one unposted-command batch reads at most (the Stop-time edit scan's bound).
+MAX_UNPOSTED_BYTES = 4 * 1024 * 1024
+
+
 def unposted_command_statuses(cid, steps, *, root=None, deadline=None):
     """The host's own NotDone for each run_command step that got a PreToolUse and no PostToolUse.
 
@@ -494,9 +498,12 @@ def unposted_command_statuses(cid, steps, *, root=None, deadline=None):
     status is returned: a RUNNING row may still finish, and a DONE row, an unreadable row or
     another call says nothing about why no Post came.
 
-    At most MAX_EXACT_STEPS steps (the lowest) are read. ``deadline`` (a monotonic time) bounds
-    the snapshot copy and the query; a store that cannot be read by then, or at all, yields {},
-    and every step keeps the record it would have had without the host's reason.
+    At most MAX_EXACT_STEPS steps (the lowest) are read, and only while their payloads fit in
+    MAX_UNPOSTED_BYTES together; an index with more than one row is rejected without reading
+    any of its payloads. ``deadline`` (a monotonic time) bounds the snapshot copy, the queries
+    and the decoding: a store that cannot be read by then, or at all, yields {}, and a step not
+    decoded by then is left out. A step left out keeps the record it would have had without the
+    host's reason.
     """
     steps = sorted({s for s in steps if isinstance(s, int) and not isinstance(s, bool) and s >= 0})
     steps = steps[:MAX_EXACT_STEPS]
@@ -506,19 +513,42 @@ def unposted_command_statuses(cid, steps, *, root=None, deadline=None):
     def read(connection):
         if deadline is not None:
             connection.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, SCAN_CHECK_STEPS)
-        return connection.execute(
+        # Count and size each index first, reading no payload: a duplicated index is rejected
+        # unread, and the batch stops before its payloads pass the byte bound.
+        sizes = {}
+        for idx, copies, size in connection.execute(
+                "SELECT idx, count(*), max(length(step_payload)) FROM steps "
+                f"WHERE idx IN ({', '.join('?' * len(steps))}) GROUP BY idx", steps):
+            if copies == 1 and isinstance(size, int) and size <= MAX_PAYLOAD:
+                sizes[idx] = size
+        chosen, total = [], 0
+        for step in steps:
+            if step in sizes:
+                total += sizes[step]
+                if total > MAX_UNPOSTED_BYTES:
+                    break
+                chosen.append(step)
+        if not chosen:
+            return {}
+        rows = {}
+        cursor = connection.execute(
             "SELECT idx, step_type, status, step_format, length(step_payload), "
             "CASE WHEN length(step_payload) <= ? THEN step_payload END FROM steps "
-            f"WHERE idx IN ({', '.join('?' * len(steps))})", (MAX_PAYLOAD, *steps)).fetchall()
+            f"WHERE idx IN ({', '.join('?' * len(chosen))}) LIMIT ?", (MAX_PAYLOAD, *chosen, len(chosen)))
+        for row in cursor:  # one row per chosen index: a private snapshot cannot change between queries
+            rows.setdefault(row[0], []).append(row[1:])
+        return rows
 
     try:
         rows = _session(cid, read, root, deadline)
     except Unverified:
         return {}
     found = {}
-    for step in steps:
+    for step in sorted(rows):
+        if deadline is not None and time.monotonic() > deadline:
+            break
         try:
-            status, payload = _checked_row([row[1:] for row in rows if row[0] == step])
+            status, payload = _checked_row(rows[step])
             _decode_tool(cid, step, status, payload, {"run_command"}, RUN_COMMAND_TYPE)
         except NotDone as not_done:
             if command_args_supported(not_done.call_args):
