@@ -487,7 +487,7 @@ REGISTRY_EOF
     MAX_SESSION_NUM=0
     for _f in "$LOG_DIR"/${TODAY}-*.md; do
       [ -f "$_f" ] || continue
-      _SESSION_BASENAME=$(basename "$_f")
+      _SESSION_BASENAME="${_f##*/}"
       if [[ "$_SESSION_BASENAME" =~ ^${TODAY}-([0-9]+)-.*\.md$ ]]; then
         _SESSION_NUM_VALUE=$((10#${BASH_REMATCH[1]}))
         if (( _SESSION_NUM_VALUE > MAX_SESSION_NUM )); then
@@ -533,7 +533,7 @@ REGISTRY_EOF
       [ -f "$_pf" ] && PREV_LOG="$_pf"
     done
     if [ -n "$PREV_LOG" ]; then
-      PREV_LINK="$(basename "$PREV_LOG")"
+      PREV_LINK="${PREV_LOG##*/}"
     else
       PREV_LINK="(first session)"
     fi
@@ -609,9 +609,12 @@ LOG_EOF
     # --counts-only if the script is too old to know the new flag.
     GENERATE_INDEX_SCRIPT="$HERE/../scripts/generate_index.py"
     if [[ "$REOPEN" != true ]] && [ -f "$GENERATE_INDEX_SCRIPT" ]; then
-      python3 "$GENERATE_INDEX_SCRIPT" --living-dir "$LIVING_DIR" --summary-heuristic >/dev/null 2>&1 \
-        || python3 "$GENERATE_INDEX_SCRIPT" --living-dir "$LIVING_DIR" --counts-only >/dev/null 2>&1 \
-        || true
+      _INDEX_ERR=$(python3 "$GENERATE_INDEX_SCRIPT" --living-dir "$LIVING_DIR" --summary-heuristic 2>&1 >/dev/null) \
+        || {
+          _INDEX_REASON=$(printf '%s\n' "$_INDEX_ERR" | awk 'NF{l=$0} END{print l}' | tr -d '\r"\\' | cut -c1-120)
+          python3 "$GENERATE_INDEX_SCRIPT" --living-dir "$LIVING_DIR" --counts-only >/dev/null 2>&1 || true
+          MESSAGES="${MESSAGES}KNOWLEDGE MAP REFRESH FAILED: ${_INDEX_REASON:-unknown error}\n\n"
+        }
     fi
 
     # Snapshot the repository only after SessionStart's own log/INDEX writes.
@@ -650,20 +653,23 @@ elif [[ "$FRESH_PRIMARY_SESSION" == true ]]; then
   rm -f "$_CARRIED_TS_FILE"
 fi
 
+# Release lifecycle and session locks before read-only context/summary assembly
+# so concurrent starts or Stop hooks never wait behind summary formatting.
+mycelium_release_session_lock
+mycelium_release_stop_lock
+
 # A reopen is silent: the PostToolUse hook that asked for it reports to the
 # model itself, with this transaction's log path.
 if [[ "$REOPEN" == true ]]; then
   exit 0
 fi
 
-# Only run .living/ health checks on fresh session starts
-if [ "$SOURCE" != "startup" ]; then
-  # Emit any accumulated messages (e.g. knowledge audit) and exit
-  if [ -n "$MESSAGES" ]; then
-    mycelium_emit_context "SessionStart" "$MESSAGES"
-  fi
-  exit 0
-fi
+_HANDOFF_PIECE=""
+_LOG_PIECE=""
+_FINDINGS_INDEX_PIECE=""
+_MAP_PIECE=""
+
+if [ "$SOURCE" = "startup" ]; then
 
 # --- Session resume: load last-session.md if recent ---
 SESSION_FILE="$STATE_DIR/last-session.md"
@@ -683,6 +689,7 @@ if [ -f "$SESSION_FILE" ]; then
         || echo "recent")
       SYSTEM_MESSAGE="SESSION RESUME (${SESSION_DATE}):\n${SESSION_CONTENT}"
       # Add full content to agent context via MESSAGES accumulator
+      _HANDOFF_PIECE="$SESSION_CONTENT"
       MESSAGES="${MESSAGES}${SESSION_CONTENT}\n\nPresent the user with a 1-2 sentence reminder of the above before proceeding.\n\n"
     fi
   fi
@@ -697,6 +704,7 @@ if [ -d "$SESSION_LOG_DIR" ] && [ -f "$SESSION_LOG_DIR/LOG_REGISTRY.md" ]; then
     HEADER="| Date | Session ID | Project | Branch | Duration | Files Changed | Summary | Key Outputs | Status | Tags | Log |"
     SEPARATOR="|------|-----------|---------|--------|----------|---------------|---------|-------------|--------|------|-----|"
     LOG_CONTEXT="RECENT SESSION LOG (${PROJECT_SLUG}):\n${HEADER}\n${SEPARATOR}\n${RECENT_ROWS}\n\nFull logs: .living/log/"
+    _LOG_PIECE="$LOG_CONTEXT"
     MESSAGES="${MESSAGES}${LOG_CONTEXT}\n\n"
   fi
 fi
@@ -717,6 +725,7 @@ if [ -d "$LIVING_DIR/findings" ]; then
   # Load cross-project findings index if it exists
   if [ -n "$META_ROOT" ] && [ -f "$META_ROOT/.living/findings/INDEX.md" ]; then
     FINDINGS_INDEX=$(cat "$META_ROOT/.living/findings/INDEX.md")
+    _FINDINGS_INDEX_PIECE="$FINDINGS_INDEX"
     MESSAGES="${MESSAGES}${FINDINGS_INDEX}\n\n"
   fi
 
@@ -726,8 +735,9 @@ if [ -d "$LIVING_DIR/findings" ]; then
     # Count topic files (excluding INDEX.md and FINDINGS_REGISTRY.md)
     TOPIC_COUNT=0
     for _tf in "$LIVING_DIR/findings/"*.md; do
-      _bn=$(basename "$_tf")
-      if [ "$_bn" != "INDEX.md" ] && [ "$_bn" != "FINDINGS_REGISTRY.md" ] && [ -f "$_tf" ]; then
+      [ -f "$_tf" ] || continue
+      _bn="${_tf##*/}"
+      if [ "$_bn" != "INDEX.md" ] && [ "$_bn" != "FINDINGS_REGISTRY.md" ]; then
         TOPIC_COUNT=$((TOPIC_COUNT + 1))
       fi
     done
@@ -795,12 +805,17 @@ PY
   DECISIONS_COUNT=${DECISIONS_COUNT:-0}
   CONVENTIONS_COUNT=${CONVENTIONS_COUNT:-0}
 
-  # Count session logs (exclude registry files)
+  # Count session logs (exclude registry files) and locate the most recent log in one pass
   SESSION_LOG_COUNT=0
+  MOST_RECENT_LOG=""
   if [ -d "$LOG_DIR" ]; then
     for _lf in "$LOG_DIR"/*.md; do
-      _bn=$(basename "$_lf" 2>/dev/null || true)
-      [ -f "$_lf" ] && [ "$_bn" != "LOG_REGISTRY.md" ] && [ "$_bn" != "REGISTRY.md" ] && SESSION_LOG_COUNT=$((SESSION_LOG_COUNT + 1))
+      [ -f "$_lf" ] || continue
+      _bn="${_lf##*/}"
+      if [ "$_bn" != "LOG_REGISTRY.md" ] && [ "$_bn" != "REGISTRY.md" ]; then
+        SESSION_LOG_COUNT=$((SESSION_LOG_COUNT + 1))
+        MOST_RECENT_LOG="$_lf"
+      fi
     done
   fi
 
@@ -808,26 +823,19 @@ PY
   FINDINGS_COUNT=0
   if [ -d "$LIVING_DIR/findings" ]; then
     for _ff in "$LIVING_DIR/findings"/*.md; do
-      _ffbn=$(basename "$_ff")
-      [ -f "$_ff" ] && [ "$_ffbn" != "INDEX.md" ] && [ "$_ffbn" != "FINDINGS_REGISTRY.md" ] && FINDINGS_COUNT=$((FINDINGS_COUNT + 1))
+      [ -f "$_ff" ] || continue
+      _ffbn="${_ff##*/}"
+      [ "$_ffbn" != "INDEX.md" ] && [ "$_ffbn" != "FINDINGS_REGISTRY.md" ] && FINDINGS_COUNT=$((FINDINGS_COUNT + 1))
     done
   fi
 
   # Extract a brief highlight from the most recent session log
   LAST_SESSION_DATE=""
   LAST_SESSION_SNIPPET=""
-  if [ -d "$LOG_DIR" ] && [ "$SESSION_LOG_COUNT" -gt 0 ]; then
-    # Find the most recently modified session log
-    MOST_RECENT_LOG=""
-    for _lf in "$LOG_DIR"/*.md; do
-      _bn=$(basename "$_lf" 2>/dev/null || true)
-      [ -f "$_lf" ] && [ "$_bn" != "LOG_REGISTRY.md" ] && [ "$_bn" != "REGISTRY.md" ] && MOST_RECENT_LOG="$_lf"
-    done
-    if [ -n "$MOST_RECENT_LOG" ]; then
-      LAST_SESSION_DATE=$(basename "$MOST_RECENT_LOG" | cut -d'-' -f1-3)
-      # Extract first timestamped entry content (bullet lines after the first ### HH:MM header)
-      LAST_SESSION_SNIPPET=$(awk '/^### [0-9][0-9]:[0-9][0-9]/{found=1; next} found && /^-/{print; count++; if(count>=2) exit} found && /^###/{exit}' "$MOST_RECENT_LOG" 2>/dev/null | head -2 | sed 's/^- //' | tr '\n' ' ' | sed 's/  */ /g;s/ $//')
-    fi
+  if [ -n "$MOST_RECENT_LOG" ]; then
+    LAST_SESSION_DATE=$(printf '%s\n' "${MOST_RECENT_LOG##*/}" | cut -d'-' -f1-3)
+    # Extract first timestamped entry content (bullet lines after the first ### HH:MM header)
+    LAST_SESSION_SNIPPET=$(awk '/^### [0-9][0-9]:[0-9][0-9]/{found=1; next} found && /^-/{print; count++; if(count>=2) exit} found && /^###/{exit}' "$MOST_RECENT_LOG" 2>/dev/null | head -2 | sed 's/^- //' | tr '\n' ' ' | sed 's/  */ /g;s/ $//')
   fi
 
   # Build summary line
@@ -849,10 +857,131 @@ PY
     if grep -q "<!-- BEGIN KNOWLEDGE SUMMARY -->" "$INDEX_FILE" 2>/dev/null; then
       KNOWLEDGE_SUMMARY=$(awk '/<!-- BEGIN KNOWLEDGE SUMMARY -->/{found=1; next} /<!-- END KNOWLEDGE SUMMARY -->/{exit} found{print}' "$INDEX_FILE" 2>/dev/null)
       if [ -n "$KNOWLEDGE_SUMMARY" ]; then
+        _MAP_PIECE="$KNOWLEDGE_SUMMARY"
         MESSAGES="${MESSAGES}KNOWLEDGE MAP (read .living/INDEX.md for full details):\n${KNOWLEDGE_SUMMARY}\n\nReview relevant clusters before making decisions in those areas.\n\n"
       fi
     fi
     # If file exists but has no sentinels (legacy format), skip — don't load the whole file
+  fi
+  # --- Surface active-recall escalation alerts when recall-ledger.json exists ---
+  # Zero Python overhead on fresh repos without a recall-ledger.json file.
+  if [ -f "$REPO_ROOT/.mycelium/recall-ledger.json" ] && [ ! -L "$REPO_ROOT/.mycelium/recall-ledger.json" ] && [ -f "$HERE/../scripts/recall_attribution.py" ]; then
+    _ESC_LINE=$(python3 -I "$HERE/../scripts/recall_attribution.py" report --repo "$REPO_ROOT" --summary-line --local-only 2>/dev/null || true)
+    if [ -n "$_ESC_LINE" ]; then
+      MESSAGES="${MESSAGES}${_ESC_LINE}\n\n"
+    fi
+  fi
+  # --- Surface automated hardening queue when hardening-queue.json exists ---
+  # Zero Python overhead on fresh repos without a hardening-queue.json file.
+  if [ "${MYCELIUM_HARDENING_QUEUE:-1}" = "1" ] && [ ! -L "$REPO_ROOT/.mycelium" ] && [ -f "$REPO_ROOT/.mycelium/hardening-queue.json" ] && [ ! -L "$REPO_ROOT/.mycelium/hardening-queue.json" ] && [ -f "$HERE/../scripts/hardening_queue.py" ]; then
+    _HQ_LINE=$(python3 -I "$HERE/../scripts/hardening_queue.py" summary-line --repo "$REPO_ROOT" --max-chars 400 --refresh 2>/dev/null || true)
+    if [ -n "$_HQ_LINE" ]; then
+      MESSAGES="${MESSAGES}${_HQ_LINE}\n\n"
+    fi
+  fi
+  # --- Surface adaptive telemetry alert when low-yield scilintr rules recur ---
+  # Zero Python overhead unless scilintr is configured and >=2 per-session auto-lint
+  # logs exist. The pooled .mycelium/auto-lint-events.jsonl is not a session and
+  # does not count toward the gate.
+  if [ "${MYCELIUM_ADAPTIVE_HEALTH:-1}" = "1" ] \
+    && [ "${MYCELIUM_AUTO_LINT:-1}" = "1" ] \
+    && [ ! -L "$LIVING_DIR" ] \
+    && [ -f "$LIVING_DIR/linters.json" ] && [ ! -L "$LIVING_DIR/linters.json" ] \
+    && [ ! -L "$REPO_ROOT/.mycelium" ] \
+    && [ -f "$HERE/../scripts/adaptive_health.py" ]; then
+    _AL_LOG_COUNT=0
+    if [ "$_AL_LOG_COUNT" -lt 2 ] && [ -d "$REPO_ROOT/.mycelium/sessions" ] && [ ! -L "$REPO_ROOT/.mycelium/sessions" ]; then
+      for _al_ev in "$REPO_ROOT/.mycelium/sessions"/*/auto-lint-events.jsonl; do
+        [ -f "$_al_ev" ] && [ -s "$_al_ev" ] && [ ! -L "$_al_ev" ] && [ ! -L "${_al_ev%/*}" ] || continue
+        _AL_LOG_COUNT=$(( _AL_LOG_COUNT + 1 ))
+        if [ "$_AL_LOG_COUNT" -ge 2 ]; then
+          break
+        fi
+      done
+    fi
+    if [ "$_AL_LOG_COUNT" -ge 2 ]; then
+      _AH_LINE=$(python3 -I "$HERE/../scripts/adaptive_health.py" summary-line --repo "$REPO_ROOT" --max-chars 320 --only-if-linter-enabled 2>/dev/null || true)
+      if [ -n "$_AH_LINE" ]; then
+        MESSAGES="${MESSAGES}${_AH_LINE}\n\n"
+      fi
+    fi
+  fi
+fi
+elif [ "$SOURCE" = "compact" ]; then
+  # 1. Reset active-recall dedupe & char budget on compaction (zero Python overhead when absent)
+  if [ "${MYCELIUM_ACTIVE_RECALL:-1}" = "1" ] && [ -f "$HERE/../scripts/active_recall.py" ]; then
+    _RECALL_SID=""
+    if [ -n "${HOST_SESSION_ID:-}" ] && [ "${#HOST_SESSION_ID}" -le 128 ]; then
+      _RECALL_SID="$HOST_SESSION_ID"
+    fi
+    if [ -n "$_RECALL_SID" ]; then
+      _RECALL_STATE_PATH="$REPO_ROOT/.mycelium/sessions/${_RECALL_SID}/active-recall-state.json"
+    else
+      _RECALL_STATE_PATH="$REPO_ROOT/.mycelium/active-recall-state.json"
+    fi
+    if [ -f "$_RECALL_STATE_PATH" ] && [ ! -L "$_RECALL_STATE_PATH" ]; then
+      if [ -n "$_RECALL_SID" ]; then
+        python3 -I "$HERE/../scripts/active_recall.py" compact-reset --repo-root "$REPO_ROOT" --session-id "$_RECALL_SID" >/dev/null 2>&1 || true
+      else
+        python3 -I "$HERE/../scripts/active_recall.py" compact-reset --repo-root "$REPO_ROOT" >/dev/null 2>&1 || true
+      fi
+    fi
+  fi
+
+  # 2. Remind the compacted model of the append-only active session log path
+  if [ -f "$ACTIVE_LOG_FILE" ] && [ ! -L "$ACTIVE_LOG_FILE" ]; then
+    _COMPACT_LOG_PATH=$(head -n 1 "$ACTIVE_LOG_FILE" 2>/dev/null || true)
+    if [ -n "$_COMPACT_LOG_PATH" ]; then
+      case "$MESSAGES" in
+        *"$_COMPACT_LOG_PATH"*) ;;
+        *) MESSAGES="${MESSAGES}ACTIVE SESSION LOG (append-only; do not rewrite header): ${_COMPACT_LOG_PATH}\n\n" ;;
+      esac
+    fi
+  fi
+
+  # 3. Re-inject only the compact KNOWLEDGE MAP (skipping stale last-session.md, LOG_REGISTRY.md, and counts)
+  if [ -d "$LIVING_DIR" ] && [ ! -L "$LIVING_DIR" ]; then
+    INDEX_FILE="$LIVING_DIR/INDEX.md"
+    if [ -f "$INDEX_FILE" ] && [ ! -L "$INDEX_FILE" ] && grep -q "<!-- BEGIN KNOWLEDGE SUMMARY -->" "$INDEX_FILE" 2>/dev/null; then
+      KNOWLEDGE_SUMMARY=$(awk '/<!-- BEGIN KNOWLEDGE SUMMARY -->/{found=1; next} /<!-- END KNOWLEDGE SUMMARY -->/{exit} found{print}' "$INDEX_FILE" 2>/dev/null)
+      if [ -n "$KNOWLEDGE_SUMMARY" ]; then
+        _MAP_PIECE="$KNOWLEDGE_SUMMARY"
+        MESSAGES="${MESSAGES}KNOWLEDGE MAP (re-injected after compaction; read .living/INDEX.md for full details):\n${KNOWLEDGE_SUMMARY}\n\n"
+      fi
+    fi
+  fi
+fi
+
+# --- Cap SessionStart channels at conservative character limits ---
+# Route both additionalContext and systemMessage through the shared hook budgeter
+# so both channels stay bounded on mature repositories.
+_MAX_SESSION_CHARS="${MYCELIUM_SESSION_START_MAX_CHARS:-6000}"
+_MAX_SYSTEM_CHARS="${MYCELIUM_SYSTEM_MESSAGE_MAX_CHARS:-4000}"
+[[ "$_MAX_SESSION_CHARS" =~ ^[0-9]+$ ]] || _MAX_SESSION_CHARS=6000
+[[ "$_MAX_SYSTEM_CHARS" =~ ^[0-9]+$ ]] || _MAX_SYSTEM_CHARS=4000
+_HOOK_BUDGET_SCRIPT="$HERE/../scripts/hook_budget.py"
+if [ -f "$_HOOK_BUDGET_SCRIPT" ] && {
+  (( _MAX_SESSION_CHARS > 0 && ${#MESSAGES} > _MAX_SESSION_CHARS )) \
+  || (( _MAX_SYSTEM_CHARS > 0 && ${#SYSTEM_MESSAGE} > _MAX_SYSTEM_CHARS ));
+}; then
+  _NEW_MESSAGES=""
+  _NEW_SYSTEM=""
+  _BUDGET_OK=""
+  {
+    IFS= read -r -d '' _NEW_MESSAGES || true
+    IFS= read -r -d '' _NEW_SYSTEM || true
+    IFS= read -r -d '' _BUDGET_OK || true
+  } < <(
+    printf '%s\0%s\0%s\0%s\0%s\0%s' \
+      "$MESSAGES" "$SYSTEM_MESSAGE" "$_FINDINGS_INDEX_PIECE" "$_MAP_PIECE" "$_LOG_PIECE" "$_HANDOFF_PIECE" \
+      | python3 -I "$_HOOK_BUDGET_SCRIPT" \
+          --mode session-start \
+          --max-context "$_MAX_SESSION_CHARS" \
+          --max-system "$_MAX_SYSTEM_CHARS" 2>/dev/null || true
+  )
+  if [[ "$_BUDGET_OK" == "OK" ]]; then
+    MESSAGES="$_NEW_MESSAGES"
+    SYSTEM_MESSAGE="$_NEW_SYSTEM"
   fi
 fi
 

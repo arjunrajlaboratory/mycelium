@@ -5,6 +5,8 @@ Scans all .md files in the given .living/ directory and produces a summary
 table with entry counts, last-modified dates, and key topics.
 """
 
+from __future__ import annotations
+
 import argparse
 import os
 import re
@@ -485,10 +487,11 @@ def update_index_counts_only(living_dir: Path) -> None:
 # --summary-heuristic helpers (no LLM)
 # ---------------------------------------------------------------------------
 
-# Matches lines like "**Tags**: foo, bar", "Tags: [foo, bar]", "Tags: foo".
-# The [\s>]* prefix allows blockquoted entries.
+# Matches lines like "**Tags**: foo, bar", "- **Tags:** foo, bar", "Tags: [foo, bar]", "Tags: foo".
+# The [\s>]* prefix allows blockquoted entries and optional bullet markers.
 _TAG_LINE_RE = re.compile(
-    r"^[\s>]*\*?\*?Tags\*?\*?\s*:\s*(.+?)\s*$", re.IGNORECASE
+    r"^[\s>]*(?:[-*]\s+)?(?:\*\*Tags\s*:\*\*|\*Tags\s*:\*|\*{0,2}Tags\*{0,2}\s*:)\s*(.+?)\s*$",
+    re.IGNORECASE,
 )
 # An entry heading leads with its date, in either the documented
 # ``[YYYY-MM-DD]`` form or the bare form used by older initialized repositories.
@@ -509,6 +512,16 @@ _HEURISTIC_FOOTER = (
 )
 
 
+def parse_tag_values(raw_text: str) -> list[str]:
+    """Parse a raw tag field value (with optional comments, brackets, or markdown) into tags."""
+    raw = re.sub(r"<!--.*?-->", "", raw_text or "", flags=re.DOTALL).strip()
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1].strip()
+    if not raw:
+        return []
+    return [t.strip().strip("*`").strip() for t in raw.split(",") if t.strip().strip("*`").strip()]
+
+
 def parse_tag_line(text: str) -> list[str]:
     """Extract tag names from a 'Tags:' line.
 
@@ -524,13 +537,7 @@ def parse_tag_line(text: str) -> list[str]:
     m = _TAG_LINE_RE.match(text)
     if not m:
         return []
-    raw = m.group(1).strip()
-    # Strip surrounding brackets if present
-    if raw.startswith("[") and raw.endswith("]"):
-        raw = raw[1:-1].strip()
-    if not raw:
-        return []
-    return [t.strip() for t in raw.split(",") if t.strip()]
+    return parse_tag_values(m.group(1))
 
 
 def collect_entries(path: Path, file_type: str, prefix: str) -> list[dict]:

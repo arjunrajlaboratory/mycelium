@@ -1,0 +1,87 @@
+{
+ "_source": "Captured from codex-cli 0.171.0 (codex exec, unified exec) with a project PostToolUse hook, then sanitized: paths replaced by placeholders, ids kept in shape. Shows that Bash PostToolUse tool_response is the output text only (a silent exit 3 and a silent exit 0 are both \"\"), while the session transcript named by transcript_path already holds an item_completed CommandExecution with the same id and its exit_code when the hook runs (checked at hook time for exit 3, 0, 0 and 2). The last case prints error words but exits 0.",
+ "payload_keys": [
+  "cwd",
+  "hook_event_name",
+  "model",
+  "permission_mode",
+  "session_id",
+  "tool_input",
+  "tool_name",
+  "tool_response",
+  "tool_use_id",
+  "transcript_path",
+  "turn_id"
+ ],
+ "cases": [
+  {
+   "command": "python3 check.py",
+   "tool_response": "Traceback (most recent call last):\n  File \"<REPO>/check.py\", line 3, in <module>\n    raise ValueError(\"cfg MODE is broken; set MODE = 'ok' in cfg.py\")\nValueError: cfg MODE is broken; set MODE = 'ok' in cfg.py\n",
+   "tool_use_id": "exec-25b50173-4a5c-49ce-9c89-cad0f2b5b846",
+   "exit_code": 1,
+   "status": "failed"
+  },
+  {
+   "command": "python3 check.py",
+   "tool_response": "cfg ok\n",
+   "tool_use_id": "exec-e7a6de53-47a7-4ed1-82eb-6dc4eedfc427",
+   "exit_code": 0,
+   "status": "completed"
+  },
+  {
+   "command": "python3 -c 'import sys; sys.exit(3)'",
+   "tool_response": "",
+   "tool_use_id": "exec-94d71179-4592-4e8c-9d09-be593aedf3dd",
+   "exit_code": 3,
+   "status": "failed"
+  },
+  {
+   "command": "true",
+   "tool_response": "",
+   "tool_use_id": "exec-0ba39e81-4363-44d4-9462-42aed40e5b68",
+   "exit_code": 0,
+   "status": "completed"
+  },
+  {
+   "command": "python3 -c 'print(\"error: this text is printed by a passing command\")'",
+   "tool_response": "error: this text is printed by a passing command\n",
+   "tool_use_id": "exec-74aca519-9001-4a77-8cb7-7ad77b4fc767",
+   "exit_code": 0,
+   "status": "completed"
+  }
+ ],
+ "transcript_item_completed": {
+  "timestamp": "2026-12-01T21:41:47.835Z",
+  "ordinal": 17,
+  "type": "event_msg",
+  "payload": {
+   "type": "item_completed",
+   "thread_id": "01a2338e-511b-7b80-9649-ad5d21616861",
+   "turn_id": "01a2338e-562e-7bc2-b8d9-a46ac5ee5154",
+   "item": {
+    "type": "CommandExecution",
+    "id": "<TOOL_USE_ID>",
+    "process_id": "92181",
+    "command": [
+     "/bin/zsh",
+     "-lc",
+     "<COMMAND>"
+    ],
+    "cwd": "file://<REPO>",
+    "parsed_cmd": [
+     {
+      "type": "unknown",
+      "cmd": "<COMMAND>"
+     }
+    ],
+    "source": "unified_exec_startup",
+    "status": "<STATUS>",
+    "exit_code": "<EXIT_CODE>",
+    "duration": {
+     "secs": 0,
+     "nanos": 539551667
+    }
+   }
+  }
+ }
+}

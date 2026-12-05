@@ -4,8 +4,9 @@
 The model is deliberately not a routing input. Native USER_EXPLICIT transcript
 steps identify work cycles; invocationNum and fullyIdle do not identify turns.
 PreToolUse is observation only (``pre_tool_use``): it always answers
-``{"decision": "allow"}``, which defers to the host's own approval policy, and
-only opens the I/O observer's interval for the call. It never grants permissions.
+``{"decision": "allow"}``, which defers to the host's own approval policy,
+opens the I/O observer's interval for the call, and snapshots pre-edit/command
+digests when error recovery is pending. It never grants permissions.
 
 The host profile comes from the package's hook command (``--host``; the IDE is
 the default). A package label alone is not host proof: every event must also
@@ -20,6 +21,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from typing import Any
 import re
 import signal
 import stat
@@ -105,6 +107,11 @@ def unresolved_reason(turn):
             (" Unfinished hook actions: " + ", ".join(running) + "." if running else ""))
 
 
+def unrecoverable_startup(turn):
+    """Whether this work cycle is uncertain solely because startup never completed."""
+    return bool(turn.get("uncertain") and turn.get("actions", {}).get("startup") == "running")
+
+
 def save_then_raise(save, error):
     """Persist a recorded failure, then raise it; never let a failed save hide it."""
     try:
@@ -120,6 +127,12 @@ APP_STOP_BUDGET_SECONDS = 35
 # Time kept for shared finalization after a Stop-time native edit scan.
 APP_FINALIZE_RESERVE_SECONDS = 20
 APP_RECOVERY_ACTION_SECONDS = 12  # the shared per-hook default
+# Leave headroom inside the 45-second timeout Mycelium's installer sets for the
+# PreInvocation hook (tools/antigravity.py), for
+# large-repo startup snapshots (e.g., workspace repos with >100k untracked files),
+# active recall, and multi-root state writes.
+STARTUP_BUDGET_SECONDS = 35
+STARTUP_TIMEOUT_SECONDS = 30
 # A recovery batch starts only with at least this much real tracker allowance.
 APP_RECOVERY_BATCH_MIN_SECONDS = 5
 APP_RECOVERY_OBSERVE_MIN_SECONDS = 1  # one edit observation (a few hashes, no walk)
@@ -331,6 +344,81 @@ def roots_for(payload):
     return sorted(roots)
 
 
+_USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+_ADDITIONAL_METADATA_RE = re.compile(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", re.DOTALL)
+_CLI_CMD_EXIT_RE = re.compile(r"(?:^|\n)[ \t]*(?:The )?[Cc]ommand exited with code ([1-9][0-9]*)\.")
+_CLI_CMD_PASS_RE = re.compile(r"(?:^|\n)[ \t]*(?:The )?[Cc]ommand exited with code 0\.")
+_CLI_TIMESTAMP_RE = re.compile(r"^(?:Created At|Completed At): [^\n]*\n?", re.MULTILINE)
+_CMD_HEADER_SPLIT_RE = re.compile(r"(?:^|\n)[ \t]*(?:Command output|Output):")
+
+
+def _transcript_command_header(raw):
+    """Isolate wrapper header lines preceding command stdout to prevent output spoofing."""
+    if not isinstance(raw, str):
+        return ""
+    parts = _CMD_HEADER_SPLIT_RE.split(raw, maxsplit=1)
+    if len(parts) > 1:
+        return parts[0]
+    stripped = _CLI_TIMESTAMP_RE.sub("", raw)
+    return "\n".join([ln for ln in stripped.splitlines() if ln.strip()][:4])
+
+
+def _clean_user_prompt(raw):
+    """Extract clean user prompt text from Antigravity IDE/App/CLI wrappers."""
+    if not isinstance(raw, str):
+        return ""
+    match = _USER_REQUEST_RE.search(raw)
+    text = match.group(1) if match else _ADDITIONAL_METADATA_RE.sub("", raw)
+    return text.strip()[:4000]
+
+
+def _extract_transcript_tool_error(
+    record,
+    *,
+    has_cmd_meta: bool = True,
+    known_non_command: bool = False,
+):
+    """Extract compact command/tool failure text from a transcript record, if any."""
+    exit_code = record.get("exit_code")
+    if isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0:
+        detail = (
+            record.get("error")
+            or record.get("stderr")
+            or record.get("output")
+            or record.get("content")
+            or ""
+        )
+        text = f"Command exited with code {exit_code}."
+        if isinstance(detail, str) and detail.strip():
+            text += "\n" + detail.strip()
+        return text[:2000]
+    if (
+        record.get("type") == "RUN_COMMAND"
+        and isinstance(exit_code, int)
+        and not isinstance(exit_code, bool)
+        and exit_code == 0
+        and record.get("status") != "ERROR"
+    ):
+        return ""
+    if record.get("type") in ("GENERIC", "RUN_COMMAND"):
+        raw = record.get("content")
+        header = _transcript_command_header(raw)
+        has_cli_wrapper = (
+            isinstance(raw, str)
+            and bool(_CLI_TIMESTAMP_RE.match(raw))
+            and bool(_CMD_HEADER_SPLIT_RE.search(raw))
+        )
+        cmd_exit_matched = (
+            record.get("type") == "RUN_COMMAND"
+            or (not known_non_command and (has_cmd_meta or has_cli_wrapper))
+        ) and bool(_CLI_CMD_EXIT_RE.search(header))
+        if isinstance(raw, str) and (cmd_exit_matched or record.get("status") == "ERROR"):
+            cleaned = _CLI_TIMESTAMP_RE.sub("", raw).strip()
+            if cleaned:
+                return cleaned[:2000]
+    return ""
+
+
 def transcript_records(path):
     safe_path(path, regular=True)
     with path.open("rb") as stream:
@@ -341,6 +429,8 @@ def transcript_records(path):
             stream.readline()  # Discard an incomplete leading record.
         content = stream.read(MAX_TRANSCRIPT_BYTES)
     records = []
+    planned_commands: dict[int, dict[str, str]] = {}
+    planned_tool_names: dict[int, str] = {}
     for line in content.splitlines():
         try:
             record = json.loads(line)
@@ -348,14 +438,107 @@ def transcript_records(path):
             raise ValueError("Native transcript contains an incomplete record")
         if not isinstance(record, dict) or not integer(record.get("step_index")):
             raise ValueError("Invalid native transcript step")
+        if record.get("type") == "PLANNER_RESPONSE" and isinstance(record.get("tool_calls"), list):
+            for off, tc in enumerate(record["tool_calls"], 1):
+                if isinstance(tc, dict) and isinstance(tc.get("name"), str) and tc["name"].strip():
+                    planned_tool_names[int(record["step_index"]) + off] = tc["name"].strip()
+                if (
+                    isinstance(tc, dict)
+                    and tc.get("name") == "run_command"
+                    and isinstance(tc.get("args"), dict)
+                ):
+                    cmd = tc["args"].get("CommandLine")
+                    if isinstance(cmd, str) and cmd.strip() and len(cmd) <= 65536:
+                        meta = {"command": cmd.strip()[:65536]}
+                        cwd = tc["args"].get("Cwd")
+                        if isinstance(cwd, str) and cwd.strip() and len(cwd) <= 1000:
+                            meta["cwd"] = cwd.strip()[:1000]
+                        planned_commands[int(record["step_index"]) + off] = meta
         # Never retain or reinterpret model reasoning as execution evidence.
         retained = {key: record[key] for key in
                     ("step_index", "source", "type", "status", "exit_code") if key in record}
         if record.get("source") == "SYSTEM_SDK" and record.get("type") == "EPHEMERAL_MESSAGE":
             retained["delivered_reminders"] = re.findall(
                 r"\[Mycelium reminder ([A-Za-z0-9-]+)\]", str(record.get("content", "")))
+        if record.get("type") == "CHECKPOINT" and record.get("status") == "DONE":
+            if "compaction" in str(record.get("content", ""))[:300].lower():
+                retained["compaction"] = True
+        if record.get("source") == "USER_EXPLICIT":
+            raw_prompt = record.get("content") or record.get("text") or ""
+            cleaned = _clean_user_prompt(raw_prompt)
+            if cleaned:
+                retained["user_prompt"] = cleaned
+        planned = planned_commands.get(int(record["step_index"]))
+        planned_tool = planned_tool_names.get(int(record["step_index"]), "")
+        known_non_command = bool(planned_tool) and planned_tool != "run_command"
+        has_cmd_meta = (
+            isinstance(record.get("command"), str) and bool(record["command"].strip())
+        ) or bool(planned)
+        tool_error = _extract_transcript_tool_error(
+            record,
+            has_cmd_meta=has_cmd_meta,
+            known_non_command=known_non_command,
+        )
+        exit_code = record.get("exit_code")
+        raw_content = record.get("content") if isinstance(record.get("content"), str) else ""
+        header = _transcript_command_header(raw_content)
+        # A finished command step with an explicit exit 0 (typed RUN_COMMAND exit_code or
+        # structured CLI/App GENERIC step paired with Command exited with code 0.) is a pass
+        # by the transcript's own contract; keep its command so active recall can log it.
+        command_pass = False
+        if not tool_error and record.get("status") == "DONE":
+            if record.get("type") == "RUN_COMMAND" and type(exit_code) is int and exit_code == 0:
+                command_pass = True
+            elif record.get("type") == "GENERIC" and has_cmd_meta and _CLI_CMD_PASS_RE.search(header):
+                command_pass = True
+        if tool_error:
+            retained["tool_error"] = tool_error
+        if command_pass:
+            retained["command_pass"] = True
+            for out_k in ("stdout", "output", "content"):
+                out_v = record.get(out_k)
+                if isinstance(out_v, str) and out_v.strip():
+                    cleaned_out = _CLI_TIMESTAMP_RE.sub("", out_v) if out_k == "content" else out_v
+                    if cleaned_out.strip():
+                        retained["command_output"] = cleaned_out.strip()[-2000:]
+                        break
+        if tool_error or command_pass:
+            cmd_val = record.get("command")
+            if isinstance(cmd_val, str) and cmd_val.strip():
+                retained["command"] = cmd_val.strip()[:65536]
+            cwd_val = record.get("cwd")
+            if isinstance(cwd_val, str) and cwd_val.strip():
+                retained["cwd"] = cwd_val.strip()[:1000]
+            if planned and (
+                record.get("type") == "RUN_COMMAND"
+                or (
+                    record.get("type") == "GENERIC"
+                    and (
+                        bool(_CLI_CMD_EXIT_RE.search(header))
+                        or bool(_CLI_CMD_PASS_RE.search(header))
+                        or record.get("status") == "ERROR"
+                    )
+                )
+            ):
+                if "command" not in retained and "command" in planned:
+                    retained["command"] = planned["command"]
+                if "cwd" not in retained and "cwd" in planned:
+                    retained["cwd"] = planned["cwd"]
         records.append(retained)
     return records
+
+
+def same_recall_command(a, b, *, repo_root=None, cwd_a=None, cwd_b=None):
+    """True when two retained commands have the same active-recall command identity."""
+    if not isinstance(a, str) or not isinstance(b, str) or not a.strip() or not b.strip():
+        return False
+    try:
+        import active_recall as _ar
+        return _ar.command_identity(a, repo_root=repo_root, cwd=cwd_a) == _ar.command_identity(
+            b, repo_root=repo_root, cwd=cwd_b
+        )
+    except Exception:
+        return (a.strip(), cwd_a) == (b.strip(), cwd_b)
 
 
 def hook_environment(host, plugin, *, batch=False):
@@ -529,7 +712,8 @@ def read_state(path, cid):
     schemas = {1, STATE_SCHEMA} if profile(active_host())["legacy_state"] else {STATE_SCHEMA}
     if (not isinstance(state, dict) or state.get("schema") not in schemas or
             isinstance(state.get("schema"), bool) or
-            state.get("conversationId") != cid or not isinstance(state.get("turns"), dict)):
+            state.get("conversationId") != cid or not isinstance(state.get("turns"), dict) or
+            ("last_compaction_step" in state and state["last_compaction_step"] is not None and not integer(state["last_compaction_step"]))):
         raise ValueError("Invalid native state; refusing to replace it")
     for key, turn in state["turns"].items():
         if (not key.isdigit() or not isinstance(turn, dict) or
@@ -542,7 +726,10 @@ def read_state(path, cid):
                 not isinstance(turn.get("reminder_id", ""), str) or
                 not isinstance(turn.get("last_hook_error", ""), str) or
                 not isinstance(turn.get("uncertain_cause", ""), str) or
-                not isinstance(turn.get("uncertain"), bool)):
+                not isinstance(turn.get("uncertain"), bool) or
+                ("active_recall_step" in turn and turn["active_recall_step"] is not None and not integer(turn["active_recall_step"])) or
+                ("active_recall_err_step" in turn and turn["active_recall_err_step"] is not None and not integer(turn["active_recall_err_step"])) or
+                ("active_recall_pass_step" in turn and turn["active_recall_pass_step"] is not None and not integer(turn["active_recall_pass_step"]))):
             raise ValueError("Invalid native work-cycle state")
         pending = turn.get("pending_commands", {})
         reminders = turn.setdefault("reminders", {})
@@ -615,6 +802,35 @@ def read_state(path, cid):
         turn.setdefault("pending_commands", {})
     state["schema"] = STATE_SCHEMA
     return state
+
+
+def _extract_knowledge_map(root, max_chars=3000):
+    """Read the bounded KNOWLEDGE SUMMARY cluster block from `.living/INDEX.md`, failing safe on symlinks."""
+    living = Path(root) / ".living"
+    index_path = living / "INDEX.md"
+    try:
+        if living.is_symlink() or not living.is_dir():
+            return ""
+        if index_path.is_symlink() or not index_path.is_file():
+            return ""
+        text = index_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    begin_marker = "<!-- BEGIN KNOWLEDGE SUMMARY -->"
+    end_marker = "<!-- END KNOWLEDGE SUMMARY -->"
+    start = text.find(begin_marker)
+    if start < 0:
+        return ""
+    after = text[start + len(begin_marker):]
+    end = after.find(end_marker)
+    body = (after[:end] if end >= 0 else after).strip()
+    if not body:
+        return ""
+    if max_chars > 0 and len(body) > max_chars:
+        trim_note = "\n... [trimmed]"
+        keep = max(0, max_chars - len(trim_note))
+        body = body[:keep].rstrip() + trim_note
+    return f"KNOWLEDGE MAP (re-injected after compaction; read .living/INDEX.md for full details):\n{body}"
 
 
 def contained_root(raw, roots):
@@ -732,6 +948,8 @@ def _dispatch(event, payload, plugin_root, host):
     native_store = profile(host)["store_root"]
     app_stop_deadline = (time.monotonic() + APP_STOP_BUDGET_SECONDS
                          if native_store is not None and event == "Stop" else None)
+    startup_deadline = (time.monotonic() + STARTUP_BUDGET_SECONDS
+                        if event == "PreInvocation" else None)
     cid = identity(payload)
     # Host proof precedes every workspace probe, state read, lock, or write.
     transcript = native_transcript(payload, cid, host)
@@ -850,7 +1068,19 @@ def _dispatch(event, payload, plugin_root, host):
                 turn["actions"]["startup"] = "running"
                 save()
                 try:
-                    result = run_hook("mycelium-health.sh", data, root, plugin_root)
+                    startup_timeout = (
+                        min(STARTUP_TIMEOUT_SECONDS, max(1.0, startup_deadline - time.monotonic()))
+                        if startup_deadline is not None
+                        else STARTUP_TIMEOUT_SECONDS
+                    )
+                    result = run_hook(
+                        "mycelium-health.sh",
+                        data,
+                        root,
+                        plugin_root,
+                        timeout=startup_timeout,
+                        kill_group=True,
+                    )
                 except Exception as exc:
                     # As in apply_hooks: startup stays running and is never
                     # redispatched, but the retained state says why.
@@ -997,6 +1227,57 @@ def _dispatch(event, payload, plugin_root, host):
                     print(f"Mycelium Antigravity: edit observation for step {step_index}: "
                           f"{one_line(exc, 300)}", file=sys.stderr)
 
+            def lint_edit(step_index, path):
+                """Run diff-scoped scilintr best-effort on edited Python/R files; never blocks Stop."""
+                if Path(path).suffix not in {".py", ".R", ".r"}:
+                    return
+                if os.environ.get("MYCELIUM_AUTO_LINT", "1").strip() != "1":
+                    return
+                action = f"{step_index}:auto-lint"
+                if action in turn["actions"]:
+                    return
+                turn["actions"][action] = "done"
+                save()
+                try:
+                    rel_prefix = None
+                    try:
+                        rel_prefix = f"MYCELIUM AUTO-LINT (scilintr — {Path(path).relative_to(root).as_posix()}):"
+                    except ValueError:
+                        pass
+                    result = run_hook(
+                        "mycelium-auto-lint.sh",
+                        dict(
+                            data,
+                            session_id=cid,
+                            hook_event_name="PostToolUse",
+                            tool_name="Write",
+                            tool_input={"file_path": path},
+                            tool_response={"success": True},
+                        ),
+                        root,
+                        plugin_root,
+                        timeout=8,
+                        kill_group=True,
+                    )
+                    advisory = context(result)
+                    changed = False
+                    if rel_prefix:
+                        filtered = [c for c in turn["context"] if not c.startswith(rel_prefix)]
+                        if len(filtered) != len(turn["context"]):
+                            turn["context"] = filtered
+                            changed = True
+                    if advisory and advisory not in turn["context"]:
+                        turn["context"].append(advisory)
+                        changed = True
+                    if changed:
+                        save()
+                except Exception as exc:
+                    print(
+                        f"Mycelium Antigravity: auto-lint for step {step_index}: "
+                        f"{one_line(exc, 300)}",
+                        file=sys.stderr,
+                    )
+
             def edit_relative(found, step_index):
                 """One verified native edit's path relative to this root, or None if not this root's."""
                 if found["source_step"] != step_index or step_index <= user_step:
@@ -1021,6 +1302,7 @@ def _dispatch(event, payload, plugin_root, host):
                                      tool_response={"success": True}), step_index)
                 if not edit_unobserved(root, relative):
                     observe_edit(step_index, found["path"], single_path=True)
+                    lint_edit(step_index, found["path"])
 
             def recover_app_edits(scan):
                 """One shared-tracker batch for this root's verified, not yet recorded native edits.
@@ -1159,6 +1441,125 @@ def _dispatch(event, payload, plugin_root, host):
                         del turn["pending_commands"][step_key]
                         save()
 
+            def failed_before(rec):
+                """True when an earlier retained failure ran exactly this command."""
+                return any(
+                    int(r["step_index"]) < int(rec["step_index"])
+                    and r.get("tool_error")
+                    and same_recall_command(
+                        r.get("command"),
+                        rec.get("command"),
+                        repo_root=root,
+                        cwd_a=r.get("cwd") or str(root),
+                        cwd_b=rec.get("cwd") or str(root),
+                    )
+                    for r in records
+                )
+
+            def forward_recall_passes(upper):
+                """Offer each exit-0 re-run of a failed command in this work cycle to active recall once.
+
+                Antigravity forwards pre-edit/command digest snapshots from PreToolUse and
+                passes with command output here at PreInvocation/Stop so verified post-edit
+                re-runs earn crash-recovery credit at parity with Claude Code and Codex.
+                """
+                try:  # Fail open: recall bookkeeping never breaks the lifecycle.
+                    cursor = turn.get("active_recall_pass_step")
+                    lower = max(user_step, int(cursor) if cursor is not None else -1)
+                    for rec in sorted(records, key=lambda r: int(r["step_index"])):
+                        step = int(rec["step_index"])
+                        if (not lower < step <= upper or not rec.get("command_pass") or not rec.get("command")
+                                or not failed_before(rec)):
+                            continue
+                        if rec.get("cwd") and contained_root(rec["cwd"], roots) not in (None, root):
+                            continue
+                        try:
+                            import active_recall as _ar
+                            resp_payload: dict[str, Any] = {"exit_code": 0}
+                            if rec.get("command_output"):
+                                resp_payload["stdout"] = rec["command_output"]
+                            _ar.run_active_recall({
+                                "hook_event_name": "PostToolUse",
+                                "session_id": cid,
+                                "cwd": rec.get("cwd") or str(root),
+                                "tool_name": "Bash",
+                                "tool_input": {"command": rec["command"]},
+                                "tool_response": resp_payload,
+                            }, late_pass=True)
+                        except Exception:
+                            pass
+                        turn["active_recall_pass_step"] = step
+                except Exception:
+                    pass
+
+            def forward_recall_errors(upper, *, collect_context: bool = False):
+                """Forward any unforwarded command failure and surrounding exit-0 passes up to `upper`."""
+                last_err_step = turn.get("active_recall_err_step")
+                min_err_step = max(user_step, int(last_err_step) if last_err_step is not None else -1)
+                err_rec = next(
+                    (
+                        r
+                        for r in reversed(records)
+                        if min_err_step < int(r["step_index"]) <= upper
+                        and r.get("tool_error")
+                        and (
+                            not r.get("cwd")
+                            or contained_root(r["cwd"], roots) in (None, root)
+                        )
+                    ),
+                    None,
+                )
+                # Passes before the latest failure go first, so the order matches the transcript.
+                forward_recall_passes(int(err_rec["step_index"]) - 1 if err_rec is not None else upper)
+                if err_rec is not None:
+                    try:
+                        import active_recall as _ar
+                        _err_payload: dict[str, Any] = {
+                            "hook_event_name": "PostToolUseFailure",
+                            "session_id": cid,
+                            "cwd": err_rec.get("cwd") or str(root),
+                            "error": err_rec["tool_error"],
+                        }
+                        # A failure after an exit-0 re-run of the same command with no observed
+                        # edit/change in between is treated as neutral for repeat blame.
+                        err_step = int(err_rec["step_index"])
+                        err_cwd = err_rec.get("cwd") or str(root)
+                        try:
+                            prior_fail = max((int(r["step_index"]) for r in records
+                                              if int(r["step_index"]) < err_step and r.get("tool_error")
+                                              and same_recall_command(
+                                                  r.get("command"),
+                                                  err_rec.get("command"),
+                                                  repo_root=root,
+                                                  cwd_a=r.get("cwd") or str(root),
+                                                  cwd_b=err_cwd,
+                                              )),
+                                             default=None)
+                            passed_between = prior_fail is not None and any(
+                                prior_fail < int(r["step_index"]) < err_step and r.get("command_pass")
+                                and same_recall_command(
+                                    r.get("command"),
+                                    err_rec.get("command"),
+                                    repo_root=root,
+                                    cwd_a=r.get("cwd") or str(root),
+                                    cwd_b=err_cwd,
+                                )
+                                for r in records)
+                        except Exception:
+                            passed_between = False  # unknown: keep the failure as it was
+                        if err_rec.get("command") and not passed_between:
+                            _err_payload["tool_name"] = "Bash"
+                            _err_payload["tool_input"] = {"command": err_rec["command"]}
+                        _ar_err = _ar.run_active_recall(_err_payload)
+                        turn["active_recall_err_step"] = err_rec["step_index"]
+                        if collect_context:
+                            _ar_err_ctx = context(_ar_err.get("hook_output") or {})
+                            if _ar_err_ctx and _ar_err_ctx not in turn["context"]:
+                                turn["context"].append(_ar_err_ctx)
+                    except Exception:
+                        pass
+                    forward_recall_passes(upper)
+
             if app:
                 for step_key, binding in list(turn["app_pending"].items()):
                     settle_app_command(step_key, binding["command"], binding["call_id"])
@@ -1169,7 +1570,71 @@ def _dispatch(event, payload, plugin_root, host):
                 delivered = {token for record in records for token in record.get("delivered_reminders", [])}
                 for token in delivered:
                     turn["reminders"].pop(token, None)
-                save()  # Persist acknowledgement and any singleton migration.
+                recall_enabled = os.environ.get("MYCELIUM_ACTIVE_RECALL", "1").strip() == "1"
+                compaction_steps = [
+                    int(r["step_index"])
+                    for r in records
+                    if r.get("compaction") and int(r["step_index"]) <= boundary
+                ]
+                if compaction_steps:
+                    latest_compact = max(compaction_steps)
+                    prev_compact = state.get("last_compaction_step")
+                    if prev_compact is None or latest_compact > int(prev_compact):
+                        state["last_compaction_step"] = latest_compact
+                        if recall_enabled:
+                            try:
+                                import active_recall as _ar
+                                _ar.reset_session_for_compaction(root, cid)
+                            except Exception:
+                                pass
+                            if (
+                                turn.get("active_recall_step") is not None
+                                and latest_compact > int(turn["active_recall_step"])
+                            ):
+                                turn["active_recall_step"] = None
+                        km = _extract_knowledge_map(root)
+                        if km and not any("KNOWLEDGE MAP (" in c for c in turn["context"]):
+                            turn["context"].append(km)
+                        save()
+                if turn.get("active_recall_step") != user_step and recall_enabled:
+                    user_rec = next((r for r in records if r["step_index"] == user_step), {})
+                    user_prompt = str(
+                        user_rec.get("user_prompt")
+                        or _clean_user_prompt(payload.get("lastUserInput") or "")
+                    ).strip()
+                    if user_prompt:
+                        try:
+                            import active_recall as _ar
+                            _ar_res = _ar.run_active_recall({
+                                "hook_event_name": "UserPromptSubmit",
+                                "session_id": cid,
+                                "cwd": str(root),
+                                "prompt": user_prompt,
+                            })
+                            turn["active_recall_step"] = user_step
+                            _ar_ctx = context(_ar_res.get("hook_output") or {})
+                            if _ar_ctx and _ar_ctx not in turn["context"]:
+                                turn["context"].append(_ar_ctx)
+                        except Exception:
+                            pass
+                if recall_enabled:
+                    forward_recall_errors(boundary, collect_context=True)
+                if app and boundary > user_step and os.environ.get("MYCELIUM_AUTO_LINT", "1").strip() == "1":
+                    try:
+                        lint_scan = app_store.recover_edits(
+                            cid, user_step, boundary, seconds=0.5, root=native_store
+                        )
+                        for found in lint_scan.get("edits") or ():
+                            edit_step = found.get("step")
+                            if (
+                                edit_step is not None
+                                and f"{edit_step}:auto-lint" not in turn["actions"]
+                                and edit_target(found, edit_step)
+                            ):
+                                lint_edit(edit_step, found["path"])
+                    except Exception:
+                        pass
+                save()  # Persist acknowledgement, active recall, and any singleton migration.
                 label = profile(host)["label"]
                 guidance = (f"MYCELIUM — {label}. Project: {root}. Read {root}/MYCELIUM.md "
                             f"for this project's scientific conventions. Use the current {label} model and native "
@@ -1250,6 +1715,7 @@ def _dispatch(event, payload, plugin_root, host):
                             "file_path": args["TargetFile"]}, tool_response={"success": True}), boundary)
                     if not edit_unobserved(root, relative):
                         observe_edit(boundary, args["TargetFile"])
+                        lint_edit(boundary, args["TargetFile"])
                 elif name == "view_file" and not payload.get("error"):
                     data.update(tool_name="Read", tool_input={"file_path": args["AbsolutePath"]}, tool_response={})
                     hooks = ["mycelium-read-tracker.sh"]
@@ -1257,9 +1723,48 @@ def _dispatch(event, payload, plugin_root, host):
             elif event == "Stop":
                 if payload.get("fullyIdle") is not True:
                     continue
+
+                def _finalize_adaptive_telemetry():
+                    if os.environ.get("MYCELIUM_ACTIVE_RECALL", "1").strip() == "1":
+                        forward_recall_errors(boundary, collect_context=False)
+                    if ((turn.get("active_recall_step") is not None or turn.get("active_recall_err_step") is not None) and
+                            os.environ.get("MYCELIUM_ACTIVE_RECALL", "1").strip() == "1"):
+                        try:
+                            import active_recall as _ar
+                            _ar.run_active_recall({
+                                "hook_event_name": "Stop",
+                                "session_id": cid,
+                                "cwd": str(root),
+                            })
+                        except Exception:
+                            pass
+                    if os.environ.get("MYCELIUM_AUTO_LINT", "1").strip() == "1":
+                        try:
+                            _turn_sid = f"{cid}-turn-{user_step}"
+                            _has_al = any(
+                                (root / ".mycelium" / "sessions" / s / "auto-lint-state.json").is_file()
+                                for s in (cid, _turn_sid)
+                            )
+                            if _has_al:
+                                import auto_lint as _al
+                                seen_al: set[str] = set()
+                                for _s in (cid, _turn_sid):
+                                    if _s in seen_al:
+                                        continue
+                                    seen_al.add(_s)
+                                    _sp = root / ".mycelium" / "sessions" / _s / "auto-lint-state.json"
+                                    if _sp.is_file() and not _sp.is_symlink():
+                                        _al_res = _al.record_stop_summary(root, _s)
+                                        _summary = (_al_res or {}).get("summary_line") or ""
+                                        if _summary:
+                                            print(_summary, file=sys.stderr)
+                        except Exception:
+                            pass
+
                 if payload.get("terminationReason") not in {"NO_TOOL_CALL", "model_stop"} or payload.get("error"):
                     turn["status"] = "incomplete"
                     turn["reason"] = "Native cancellation, limit, or error; lifecycle evidence retained"
+                    _finalize_adaptive_telemetry()
                     save()
                     continue
                 if app:
@@ -1349,7 +1854,16 @@ def _dispatch(event, payload, plugin_root, host):
                     save()
                 if result.get("decision") == "block":
                     reason = str(result.get("reason", "Mycelium work remains incomplete"))
-                    if turn["retries"] < MAX_STOP_RETRIES:
+                    if unrecoverable_startup(turn):
+                        # Startup is never redispatched, so retrying Stop cannot settle it.
+                        turn["status"] = "incomplete"
+                        turn["reason"] = reason
+                        print(
+                            "Mycelium startup failed; marking work cycle incomplete without retrying Stop: "
+                            f"{one_line(reason, 500)}",
+                            file=sys.stderr,
+                        )
+                    elif turn["retries"] < MAX_STOP_RETRIES:
                         turn["retries"] += 1
                         reasons.append(reason)
                     else:
@@ -1359,6 +1873,9 @@ def _dispatch(event, payload, plugin_root, host):
                 else:
                     turn["status"] = "accepted"
                     turn["context"] = []
+
+                if turn["status"] in ("accepted", "incomplete"):
+                    _finalize_adaptive_telemetry()
                 save()
     if event == "PreInvocation" and injected:
         return {"injectSteps": [{"ephemeralMessage": "\n\n".join(injected)}]}
@@ -1371,9 +1888,10 @@ def _dispatch(event, payload, plugin_root, host):
 #
 # Antigravity requires a `decision` from every PreToolUse hook; `allow` delegates to the next
 # hook or the host's default policy. This handler prints exactly PRE_ALLOW on every path and
-# nothing else: it never grants, denies, asks, or rewrites a call. Its only effect is the I/O
-# observer's pre-snapshot (run_command) or journal interval (edit tools), keyed so the matching
-# PostToolUse closes the same call. The packaged wrapper (mycelium-antigravity-pre.sh) discards
+# nothing else: it never grants, denies, asks, or rewrites a call. Its side effects are limited
+# to the I/O observer's pre-snapshot (run_command) or journal interval (edit tools), plus
+# active-recall pending-recovery pre-edit/command digest snapshots when `.mycelium/.pending-recovery`
+# exists, keyed so PostToolUse/PreInvocation closes the same call. The packaged wrapper (mycelium-antigravity-pre.sh) discards
 # this process's output and prints the allow itself, so even a crash here cannot change it.
 
 PRE_ALLOW = '{"decision": "allow"}\n'
@@ -1660,6 +2178,23 @@ def _pre_tool_use(payload, host, deadline):
                                     background=detached, detached=detached, walk_seconds=seconds)
                 except io_observer.LockTimeout:
                     pass  # the snapshot (if any) is still taken and records the journal gap
+                try:
+                    sentinel = root / ".mycelium" / ".pending-recovery"
+                    if (
+                        os.environ.get("MYCELIUM_ACTIVE_RECALL", "1").strip() == "1"
+                        and sentinel.is_file()
+                        and not sentinel.is_symlink()
+                    ):
+                        import active_recall as _ar
+                        _ar.note_pre_tool_use_for_pending(
+                            root,
+                            session_id=cid,
+                            tool_name="Bash" if command is not None else "Write",
+                            tool_input={"command": command} if command is not None else {"file_path": raw},
+                            cwd=str(args.get("Cwd") or root) if command is not None else str(root),
+                        )
+                except Exception:
+                    pass
                 observed.append((root, session, call_id))
             except Exception as error:
                 print(f"Mycelium Antigravity PreToolUse ({root}): {one_line(error, 300)}", file=sys.stderr)
