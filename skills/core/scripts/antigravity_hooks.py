@@ -1557,6 +1557,11 @@ def _dispatch(event, payload, plugin_root, host):
                 return value if integer(value) else None
 
             def advance_cursor(key, step):
+                # The result floor is fixed from the state before any cursor moves: set from
+                # the moved cursor, the first offered result would close every earlier command
+                # still running (an async run whose failure comes later).
+                if not integer(turn.get("active_recall_result_floor")):
+                    turn["active_recall_result_floor"] = result_floor()
                 turn[key] = max(step, recall_cursor(key) if recall_cursor(key) is not None else step)
 
             def recall_mark():
@@ -1598,6 +1603,13 @@ def _dispatch(event, payload, plugin_root, host):
                     floor, steps = steps[-RECALL_COMMANDS_MAX - 1], steps[-RECALL_COMMANDS_MAX:]
                 turn["active_recall_result_floor"] = floor
                 turn["active_recall_result_steps"] = steps
+
+            def newer_failure_offered(rec):
+                """Whether a failure of this exact run (command and cwd) at a higher step already
+                reached recall: a pass resolves only a failure from before its own step."""
+                step = int(rec["step_index"])
+                return any(int(r["step_index"]) > step and result_offered(int(r["step_index"]))
+                           and recall_failure(r) and same_run(r, rec) for r in records)
 
             def recall_result(rec):
                 """'fail' or 'pass' for a command result recall still has to see, else None."""
@@ -1682,9 +1694,12 @@ def _dispatch(event, payload, plugin_root, host):
                     for rec in records:
                         step = int(rec["step_index"])
                         kind = recall_result(rec) if step <= upper else None
-                        if kind == "pass" and edited_through is not None and edited_through > step:
-                            # An async re-run that passed after a later edit already reached
-                            # recall: it started before that edit, so it is never its fix.
+                        if kind == "pass" and ((edited_through is not None and edited_through > step) or
+                                               newer_failure_offered(rec)):
+                            # An async re-run that passed after a later edit, or a later failure
+                            # of the same command, already reached recall: it started before
+                            # them, so it is neither that edit's proof nor that failure's re-run
+                            # (pending records are keyed by command and cwd, not by step).
                             # Closed here unoffered, as Claude leaves a background run.
                             offer_result(step)
                         elif kind:

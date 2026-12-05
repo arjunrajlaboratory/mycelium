@@ -290,7 +290,10 @@ These recipes are for development checks. The release lifecycle audit
   text proves nothing: recall gets an edit only when the adapter has
   verified it in the native step store (or the IDE's finished edit call).
   The adapter notes it in `recall_edits` in `native-state.json` and forwards
-  it in step order with the failures and passes. To check credit live, look
+  it in step order with the failures and passes. A pass resolves only a
+  failure from an earlier step. Recall keys its pending records by command and
+  cwd, not by step. So when a later failure of the same run has already
+  reached recall, an older async pass is closed without being offered. To check credit live, look
   for `verified_crash_resolved` in the session's
   `active-recall-events.jsonl`. A `recovered_without_change` after a
   fail, edit, pass sequence means the edit never reached recall, or reached
@@ -315,7 +318,10 @@ These recipes are for development checks. The release lifecycle audit
     `active_recall_result_floor` and `active_recall_result_steps`, not by the
     mark. So a command that fails after a later edit has reached recall still
     has its failure looked up. An async re-run that passes after a later edit
-    has reached recall is closed without being offered: no credit.
+    has reached recall is closed without being offered: no credit. The floor
+    is fixed from the state before the first result cursor moves. If it were
+    set from the moved cursor, the first offered failure would close every
+    earlier command still running.
 - **Probing a new `agy` version:** a throwaway workspace plugin at
   `<ws>/.agents/plugins/<name>/` (a `plugin.json` plus a `hooks.json` keyed by
   the plugin name, run with the plugin directory as cwd) that appends each

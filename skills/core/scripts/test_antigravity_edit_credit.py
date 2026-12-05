@@ -439,6 +439,44 @@ def test_async_pass_after_a_later_edit_earns_no_credit(agy):
     assert "verified_crash_resolved" not in outcomes(repo), events(repo)
 
 
+def test_the_first_offered_failure_does_not_close_an_earlier_running_command(agy):
+    """A (step 1) is still running when B (step 2) gives the work cycle's first failure; A's
+    later failure must still be looked up."""
+    repo, payload, db, seen = agy
+    pre(payload, 1)
+    finish = run_async(repo, payload, db, 1)
+    run(repo, payload, db, 2, 1, f"{NAN}\n", command=OTHER)
+    pre(payload, 3)
+    finish(1, f"{NAN}\n")
+    pre(payload, 4)
+    assert [s[2] for s in seen if s[0] == "PostToolUseFailure"] == [OTHER, CMD], seen
+
+
+@pytest.mark.parametrize("new_edit", [True, False])
+def test_an_older_async_pass_never_closes_a_newer_failure(agy, new_edit):
+    """A fails (1), starts an async retry (2), fails again (3) before the retry ends. The
+    retry's exit 0 ran before failure 3, so it never resolves 3's pending record."""
+    repo, payload, db, seen = agy
+    pre(payload, 1)
+    run(repo, payload, db, 1, 1, f"{NAN}\n")
+    pre(payload, 2)
+    finish = run_async(repo, payload, db, 2)
+    pre(payload, 3)
+    run(repo, payload, db, 3, 1, f"{NAN}\n")
+    pre(payload, 4)
+    finish(0, "ok\n")
+    pre(payload, 5)
+    assert outcomes(repo) == [], events(repo)  # A is still pending on failure 3
+    rerun = 5
+    if new_edit:
+        edit(repo, payload, db, 5)
+        pre(payload, 6)
+        rerun = 6
+    run(repo, payload, db, rerun, 0, "ok\n")
+    cli_host("Stop", stop(payload, initialNumSteps=rerun + 1))
+    assert outcomes(repo) == ["verified_crash_resolved" if new_edit else "recovered_without_change"], events(repo)
+
+
 OTHER = "python3 other_check.py"
 
 
