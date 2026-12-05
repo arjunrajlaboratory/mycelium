@@ -233,6 +233,25 @@ SESSION_CHANGES_HELPER="${MYCELIUM_SESSION_CHANGES_HELPER:-$HERE/../scripts/sess
 # snapshot when the cycle has none (or no cycle is open yet). Notes anywhere
 # else, such as another project's, are no reflection for this work.
 LIVING_REFLECTION_AT_ROOT_RE='^\.living/((learnings|decisions|conventions)\.md|findings/.+)$'
+# notes_folder_is_plain REL: REL/.living below the repository is a real
+# directory reached through no symlink, as Stop requires of a subproject's
+# notes (read_nested_living_state skips a linked folder or .living). Checked
+# before any identity comparison, since -ef follows links.
+notes_folder_is_plain() {
+  local rest="$1/.living" current="$REPO_ROOT" part=""
+  while [[ -n "$rest" ]]; do
+    part=${rest%%/*}
+    if [[ "$part" == "$rest" ]]; then
+      rest=""
+    else
+      rest=${rest#*/}
+    fi
+    [[ -n "$part" ]] || continue
+    current="$current/$part"
+    [[ ! -L "$current" ]] || return 1
+  done
+  [[ -d "$current" ]]
+}
 call_wrote_stop_notes() {
   (( ${#CALL_REFLECTION_PATHS[@]} > 0 )) || return 1
   local baseline="$STATE_DIR/living-reminder-baseline.json"
@@ -254,8 +273,12 @@ call_wrote_stop_notes() {
     folder=${path%%/.living/*}
     [[ "$folder" != "$path" && -n "$folder" ]] || continue
     [[ "${path#"$folder/"}" =~ $LIVING_REFLECTION_AT_ROOT_RE ]] || continue
+    # Neither side may be linked: Stop reads neither a linked notes folder
+    # nor through a linked notes file (it fingerprints the link itself).
+    notes_folder_is_plain "$folder" && [[ ! -L "$REPO_ROOT/$path" ]] || continue
     while IFS= read -r root; do
       [[ -n "$root" ]] || continue
+      notes_folder_is_plain "$root" || continue
       [[ "$REPO_ROOT/$folder/.living" -ef "$REPO_ROOT/$root/.living" ]] && return 0
     done <<<"$roots"
   done

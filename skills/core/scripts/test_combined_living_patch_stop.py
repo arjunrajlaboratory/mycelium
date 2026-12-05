@@ -325,3 +325,25 @@ def test_sibling_differing_only_in_case_does_not_count(tmp_path):
                        str(sibling / "learnings.md"): "- an unrelated project's note"}, sub)
     res = _stop(repo, sid, sub)
     assert res.get("decision") == "block", res
+
+
+def test_linked_subproject_notes_folder_does_not_count(tmp_path):
+    """The session's recorded ``sub/.living`` is replaced by a link to a
+    sibling's notes. Stop ignores a linked notes folder, so a patch that
+    writes through it is no reflection: identity must not follow the link and
+    keep the old cycle, which the earlier root update would then satisfy."""
+    repo = _repo(tmp_path)
+    sub, other = _projects(repo)
+    sid = "linked-notes"
+    _start(repo, sid, sub)
+    _patch(repo, sid, {"work.py": "x = 1"}, sub)
+    _patch(repo, sid, {str(repo / ".living" / "learnings.md"):
+                       "- 2026-12-05: x starts at 1."}, sub)
+    (sub / ".living").rename(sub / "living-moved")
+    (sub / ".living").symlink_to(Path("..") / "other" / ".living")
+    _patch(repo, sid, {"work.py": "x = 2",
+                       ".living/learnings.md": "- a note in the sibling's file"}, sub)
+    assert "a note in the sibling" in (other / ".living" / "learnings.md").read_text()
+    res = _stop(repo, sid, sub)
+    assert res.get("decision") == "block", res
+    assert "work.py" in res["reason"]
