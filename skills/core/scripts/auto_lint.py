@@ -819,6 +819,39 @@ def _match_findings_one_to_one(
     return matched, used_cur
 
 
+def _withdrawn_events(
+    active: list[dict[str, Any]],
+    raw_reported_keys: Any,
+    *,
+    relpath: str,
+    session_id: str,
+    now_iso: str,
+) -> list[dict[str, Any]]:
+    """`withdrawn_reverted` rows for findings whose file is back to its baseline content.
+
+    Neither fixed nor left behind: its own outcome. `supersedes_stop` marks a finding
+    an earlier Stop already reported as unresolved.
+    """
+    reported_pool = _parse_key_list(raw_reported_keys)
+    rows: list[dict[str, Any]] = []
+    for f in active:
+        ev: dict[str, Any] = {
+            "ts": now_iso,
+            "session_id": session_id or "shared",
+            "event": "withdrawn_reverted",
+            "relpath": relpath,
+            "rule": str(f["rule"]),
+            "line": int(f["line"]),
+            "msg": str(f.get("msg", "")),
+        }
+        if _consume_matching_key(
+            reported_pool, str(f["rule"]), int(f["line"]), str(f.get("line_hash", ""))
+        ) is not None:
+            ev["supersedes_stop"] = True
+        rows.append(ev)
+    return rows
+
+
 def _reconcile_prior_findings(
     prior: list[dict[str, Any]],
     current: list[dict[str, Any]],
@@ -1115,16 +1148,32 @@ def run_auto_lint(
             prev_emitted_set = set(_parse_key_list(prev_rec.get("emitted_keys")))
             current_all_keys = {_finding_key(f) for f in all_findings}
 
-            # Resolution tracking against session-scoped findings on relpath (1-to-1)
-            _, matched_cur_indices, retained_stop_reported, res_events = _reconcile_prior_findings(
-                prev_active,
-                all_findings,
-                prev_rec.get("stop_reported_keys"),
-                lines=lines,
-                relpath=relpath,
-                session_id=session_id,
-                now_iso=now_iso,
-            )
+            # An edit that puts the file back to the committed content its open findings
+            # were raised against is a revert, not a fix (as at Stop).
+            base_blob = str(prev_rec.get("base_blob") or "") if prev_active else ""
+            if base_blob and _git_blob_of_worktree(repo_root, relpath) == base_blob:
+                matched_cur_indices: set[int] = set()
+                retained_stop_reported: set[tuple[str, int, str]] = set()
+                res_events = _withdrawn_events(
+                    prev_active,
+                    prev_rec.get("stop_reported_keys"),
+                    relpath=relpath,
+                    session_id=session_id,
+                    now_iso=now_iso,
+                )
+            else:
+                # Resolution tracking against session-scoped findings on relpath (1-to-1)
+                _, matched_cur_indices, retained_stop_reported, res_events = (
+                    _reconcile_prior_findings(
+                        prev_active,
+                        all_findings,
+                        prev_rec.get("stop_reported_keys"),
+                        lines=lines,
+                        relpath=relpath,
+                        session_id=session_id,
+                        now_iso=now_iso,
+                    )
+                )
             run_events.extend(res_events)
 
             new_touched = [
@@ -1311,22 +1360,15 @@ def record_stop_summary(
                 if base_blob and _git_blob_of_worktree(resolved_root, relpath) == base_blob:
                     # Back to exactly the committed content the findings were raised
                     # against: the edit was reverted. Neither fixed nor left behind.
-                    reported_pool = _parse_key_list(rec.get("stop_reported_keys"))
-                    for f in active:
-                        ev: dict[str, Any] = {
-                            "ts": now_iso,
-                            "session_id": sid or "shared",
-                            "event": "withdrawn_reverted",
-                            "relpath": relpath,
-                            "rule": str(f["rule"]),
-                            "line": int(f["line"]),
-                            "msg": str(f.get("msg", "")),
-                        }
-                        if _consume_matching_key(
-                            reported_pool, str(f["rule"]), int(f["line"]), str(f.get("line_hash", ""))
-                        ) is not None:
-                            ev["supersedes_stop"] = True
-                        stop_events.append(ev)
+                    stop_events.extend(
+                        _withdrawn_events(
+                            active,
+                            rec.get("stop_reported_keys"),
+                            relpath=relpath,
+                            session_id=sid,
+                            now_iso=now_iso,
+                        )
+                    )
                     still_active: list[dict[str, Any]] = []
                     reported_set: set[tuple[str, int, str]] = set()
                 else:

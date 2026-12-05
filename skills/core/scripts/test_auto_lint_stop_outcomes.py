@@ -314,3 +314,36 @@ def test_unknown_worktree_content_relints_instead_of_guessing(
     res = al.record_stop_summary(repo, SID)
     assert res["unresolved_count"] == 1
     assert _stop_kinds(repo) == ["unresolved_at_stop"]
+
+
+def test_edit_that_restores_the_committed_content_is_a_revert_not_a_fix(
+    flagged: tuple[Path, Path],
+) -> None:
+    """The agent writes the file back (the hook fires on that edit): withdrawn, not fixed."""
+    repo, script = flagged
+    script.write_text(BASE_SRC, encoding="utf-8")
+    assert _lint_edit(repo, script)["hook_output"] is None
+    assert _stop_kinds(repo) == ["withdrawn_reverted"]
+    assert _active(repo) == []
+    al.record_stop_summary(repo, SID)
+    assert _stop_kinds(repo) == ["withdrawn_reverted"]
+
+
+def test_edit_revert_after_a_stop_replaces_the_unresolved_outcome(flagged: tuple[Path, Path]) -> None:
+    import adaptive_health as ah
+
+    repo, script = flagged
+    assert al.record_stop_summary(repo, SID)["unresolved_count"] == 1
+    script.write_text(BASE_SRC, encoding="utf-8")
+    _lint_edit(repo, script)
+    rows = [e for e in _events(repo) if e["event"] == "withdrawn_reverted"]
+    assert len(rows) == 1 and rows[0].get("supersedes_stop") is True
+    r = ah.build_adaptive_health(repo)["auto_lint"]["per_rule"]["unchecked-merge"]
+    assert (r["withdrawn_reverted"], r["unresolved_at_stop"], r["fixed"]) == (1, 0, 0)
+
+
+def test_edit_that_fixes_the_finding_is_still_a_fix(flagged: tuple[Path, Path]) -> None:
+    repo, script = flagged
+    script.write_text(FIXED_SRC, encoding="utf-8")
+    _lint_edit(repo, script)
+    assert _stop_kinds(repo) == ["resolved_fixed"]

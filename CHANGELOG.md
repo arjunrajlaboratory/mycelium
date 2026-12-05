@@ -306,7 +306,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   finding appears, auto-lint now records that file's committed content; Stop
   calls an edit reverted (`withdrawn_reverted`, its own outcome) only when the
   file is back to exactly that content, and otherwise lints the file again and
-  reconciles. When the linter is missing, crashes or times out at Stop, or the
+  reconciles. An edit that writes the file back to that content is likewise
+  recorded as a revert, not as a fix. When the linter is missing, crashes or times out at Stop, or the
   file was deleted or cannot be read, the findings stay active and one
   `lint_unmeasured` row (`phase: stop`) is written, instead of an
   `unresolved_at_stop` taken from the old result or nothing at all. A
