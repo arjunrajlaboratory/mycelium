@@ -2221,8 +2221,15 @@ def _resolve_pending_recovery_if_active(
     repo_root: Path,
     parsed: dict[str, Any],
     t0: float,
+    *,
+    late_pass: bool = False,
 ) -> dict[str, Any] | None:
-    """Credit recovery ONLY for an exact re-run that passes after an observed change."""
+    """Credit recovery ONLY for an exact re-run that passes after an observed change.
+
+    ``late_pass``: the pass is forwarded after it ran (Antigravity reads it from the
+    transcript at the next PreInvocation/Stop). Files may have changed since, so only the
+    change frozen at the re-run's own PreToolUse counts; without it there is no credit.
+    """
     state_dir, writable = _resolve_state_dir(repo_root, parsed["session_id"])
     if state_dir is None:
         return None
@@ -2271,6 +2278,7 @@ def _resolve_pending_recovery_if_active(
     )
 
     expired = _pending_expired(rec)
+    unfrozen_late = False
     if quiet_unknown or shape == "ineligible" or same_error_shown or expired:
         # A pass (logged, so it is not read as a repeat failure) that cannot earn credit:
         # its exit status is unreadable, its shape hides the status, it still prints the
@@ -2278,6 +2286,11 @@ def _resolve_pending_recovery_if_active(
         outcome = "recovered_unverifiable"
     elif not passing_output_ok(raw_cmd, shape, output_text):
         outcome = "recovered_unverifiable"
+    elif late_pass and "pre_run_change" not in rec:
+        # A late pass whose re-run was never frozen: today's file digests cannot show whether
+        # a change came before the run or after it (an edit later in the same response).
+        unfrozen_late = _observed_change(repo_root, rec)
+        outcome = "recovered_unverifiable" if unfrozen_late else "recovered_without_change"
     elif not (
         bool(rec["pre_run_change"]) if "pre_run_change" in rec else _observed_change(repo_root, rec)
     ):
@@ -2326,7 +2339,8 @@ def _resolve_pending_recovery_if_active(
                         "closed_keys": pending_keys,
                         "command_identity": ident,
                         "credit_shape": shape,
-                        **({"reason": "expired"} if expired else {}),
+                        **({"reason": "expired"} if expired else
+                           {"reason": "late_pass_unfrozen"} if unfrozen_late else {}),
                         "total_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                     },
                 )
@@ -2488,8 +2502,13 @@ def run_active_recall(
     *,
     event_override: str | None = None,
     cwd_fallback: Path | None = None,
+    late_pass: bool = False,
 ) -> dict[str, Any]:
-    """Execute one active-recall hook decision cleanly, returning structured result + hook JSON."""
+    """Execute one active-recall hook decision cleanly, returning structured result + hook JSON.
+
+    ``late_pass`` is set only by an adapter that forwards a command pass after it ran
+    (Antigravity); see ``_resolve_pending_recovery_if_active``.
+    """
     t0 = time.perf_counter()
 
     if os.environ.get("MYCELIUM_ACTIVE_RECALL", "1").strip() != "1":
@@ -2556,7 +2575,7 @@ def run_active_recall(
         # A known pass is always offered to the resolver, even when its text has error
         # words, so it is logged as a pass and never read as a repeat failure. So is a
         # quiet unknown status (logged without credit).
-        resolved = _resolve_pending_recovery_if_active(repo_root, parsed, t0)
+        resolved = _resolve_pending_recovery_if_active(repo_root, parsed, t0, late_pass=late_pass)
         if resolved is not None:
             return resolved
 

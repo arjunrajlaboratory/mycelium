@@ -323,6 +323,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it) no longer counts toward the alert's two-session minimum, and findings
   that were all waived are not called noisy.
 
+- **Antigravity no longer credits a lesson for an edit made after the
+  passing re-run.** Antigravity reports a command's pass only at the next
+  model call or at Stop. When the re-run itself was never observed beforehand
+  (an App or CLI command with extra arguments such as
+  `NotificationTimeoutSeconds`, `IsDaemon` or `BypassSandbox`, or a lost
+  hook), an edit made after the pass in the same response was counted as the
+  fix. Such a pass now closes without credit. Passes observed before they ran,
+  and Claude Code and Codex, are unchanged.
+
 - **`dvc repro` now counts as an analysis run**, as `snakemake` does: it
   opens the post-action reminder and is recorded as one event naming its
   `dvc.yaml`. `dvc exp run` (`experiments run`) and `dvc stage add --run`

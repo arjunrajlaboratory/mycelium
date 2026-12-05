@@ -1485,7 +1485,7 @@ def _dispatch(event, payload, plugin_root, host):
                                 "tool_name": "Bash",
                                 "tool_input": {"command": rec["command"]},
                                 "tool_response": resp_payload,
-                            })
+                            }, late_pass=True)
                         except Exception:
                             pass
                         turn["active_recall_pass_step"] = step
