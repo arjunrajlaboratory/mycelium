@@ -342,6 +342,8 @@ def _seed_lint_state(
 def test_auto_lint_stop_summary_logs_once_and_resets_on_reedit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Stop re-lints before ruling; without a linter it records lint_unmeasured instead.
+    _install_fake_scilintr(tmp_path, monkeypatch)
     repo = _init_repo(tmp_path)
     (repo / "analysis.py").write_text("try:\n    pass\nexcept Exception:\n    pass\n")
     findings = [
@@ -373,11 +375,19 @@ def test_auto_lint_stop_summary_logs_once_and_resets_on_reedit(
     assert res2["summary_line"] == ""
     assert len(events_path.read_text().splitlines()) == 1
 
-    # Deleted file is silently skipped.
+    # A deleted file is not reported unresolved; the gap is recorded instead.
     (repo / "analysis.py").unlink()
     _seed_lint_state(repo, "sess-deleted", "analysis.py", findings)
     res_del = al.record_stop_summary(repo, "sess-deleted")
     assert res_del["unresolved_count"] == 0
+    del_events = [
+        json.loads(ln)
+        for ln in (repo / ".mycelium" / "sessions" / "sess-deleted" / "auto-lint-events.jsonl")
+        .read_text()
+        .splitlines()
+        if ln.strip()
+    ]
+    assert [(e["event"], e["reason"]) for e in del_events] == [("lint_unmeasured", "file_missing")]
 
     # Stop hook script surfaces summary cleanly without blocking.
     sid2 = "sess-stop-hook"
