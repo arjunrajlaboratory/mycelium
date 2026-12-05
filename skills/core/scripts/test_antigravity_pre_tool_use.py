@@ -463,6 +463,91 @@ def test_app_command_settled_at_its_post_is_not_recorded_again_at_stop(app_proje
     assert app_turn(repo)["unresolved_commands"] == {"5": first}
 
 
+def cancelled_stop(payload):
+    return ag.dispatch("Stop", dict(payload, fullyIdle=True, terminationReason="CANCELLED", error=""),
+                       host=ag.APP_HOST)
+
+
+def count_snapshots(monkeypatch):
+    calls = []
+    real = ag.app_store._snapshot
+
+    def counted(*args, **kwargs):
+        calls.append(args)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(ag.app_store, "_snapshot", counted)
+    return calls
+
+
+def put_unposted_commands(payload, db, repo, steps):
+    from test_antigravity_app_native import command_payload
+    for step in steps:
+        command = f"sleep {step}"
+        ag.pre_tool_use(dict(payload, **app_command_call(step, command)), ag.APP_HOST)
+        db.put(step, command_payload(str(repo), step=step, command=command, status=6, completed=False,
+                                     typed=False, block=False))
+
+
+def test_many_commands_with_a_pre_and_no_post_are_read_from_one_store_snapshot(app_project, monkeypatch):
+    """Each lookup copied the whole native store and WAL again (up to 512 MiB a copy)."""
+    home, repo, payload, db, session = app_project
+    steps = range(5, 13)
+    put_unposted_commands(payload, db, repo, steps)
+    snapshots = count_snapshots(monkeypatch)
+    cancelled_stop(payload)  # no edit recovery follows a cancelled Stop: only the lookups snapshot
+    assert len(snapshots) == 1
+    unresolved = app_turn(repo)["unresolved_commands"]
+    assert sorted(unresolved, key=int) == [str(step) for step in steps]
+    assert all("native step was cancelled (status 6)" in reason for reason in unresolved.values())
+
+
+def test_commands_with_a_pre_and_no_post_are_not_read_without_time_for_finalization(app_project, monkeypatch):
+    """The lookups ran before edit recovery and ignored the shared Stop deadline. Without time for
+    the edit scan, a recovery batch and finalization after them, they are skipped and each step
+    keeps its generic record."""
+    home, repo, payload, db, session = app_project
+    put_unposted_commands(payload, db, repo, range(5, 9))
+    monkeypatch.setattr(ag, "APP_STOP_BUDGET_SECONDS", ag.APP_FINALIZE_RESERVE_SECONDS
+                        + ag.app_store.SCAN_SECONDS + ag.APP_RECOVERY_BATCH_MIN_SECONDS)
+    snapshots = count_snapshots(monkeypatch)
+    cancelled_stop(payload)
+    assert snapshots == []
+    assert app_turn(repo)["unresolved_commands"] == {}
+
+
+def test_unposted_lookup_gives_up_at_its_deadline(app_project, monkeypatch):
+    home, repo, payload, db, session = app_project
+    put_unposted_commands(payload, db, repo, [5])
+    snapshots = count_snapshots(monkeypatch)
+    assert ag.app_store.unposted_command_statuses(ag.identity(payload), [5], root=ag.app_store.STORE_ROOT,
+                                                  deadline=time.monotonic() - 1) == {}
+    assert snapshots == []
+    found = ag.app_store.unposted_command_statuses(ag.identity(payload), [5], root=ag.app_store.STORE_ROOT,
+                                                   deadline=time.monotonic() + 30)
+    assert list(found) == [5] and len(snapshots) == 1
+
+
+def test_a_cancelled_stop_records_the_hosts_reason_for_an_interrupted_command(app_project):
+    """The App or agy interrupts a command before its Post and reports a fully idle CANCELLED
+    Stop. The turn stays incomplete (not finalized), but the host's reason reaches unverified
+    provenance and the session log, as the CHANGELOG says."""
+    home, repo, payload, db, session = app_project
+    put_unposted_commands(payload, db, repo, [5])
+    result = cancelled_stop(payload)
+    assert "decision" not in result
+    turn = app_turn(repo)
+    assert turn["status"] == "incomplete"
+    reason = turn["unresolved_commands"]["5"]
+    assert "the host reported as not done" in reason
+    assert turn["unverified_provenance"] == {"5": reason}
+    marker = repo / ".mycelium/run" / ag.APP_HOST / session / "active-session-log.tmp"
+    log = Path(marker.read_text().splitlines()[0]).read_text()
+    assert log.count("Unverified command provenance") == 1 and f"- Step 5: {reason}\n" in log
+    cancelled_stop(payload)  # recorded once
+    assert Path(marker.read_text().splitlines()[0]).read_text().count("Unverified command provenance") == 1
+
+
 @pytest.mark.parametrize("profile", ["ide", "app"])
 def test_installed_package_doctors_and_its_pre_command_answers_allow(tmp_path, profile):
     sys.path.insert(0, str(ag.PLUGIN / "tools"))

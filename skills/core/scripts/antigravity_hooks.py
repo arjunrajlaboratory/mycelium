@@ -150,6 +150,10 @@ STARTUP_BUDGET_SECONDS = 35
 STARTUP_TIMEOUT_SECONDS = 30
 # A recovery batch starts only with at least this much real tracker allowance.
 APP_RECOVERY_BATCH_MIN_SECONDS = 5
+# The host's reasons for commands that got a Pre and no Post are read from one store snapshot,
+# for at most this long, and only while the Stop-time edit scan, a recovery batch and
+# finalization still fit after it; otherwise those steps keep their generic record.
+APP_UNPOSTED_LOOKUP_SECONDS = 2.0
 APP_RECOVERY_OBSERVE_MIN_SECONDS = 1  # one edit observation (a few hashes, no walk)
 ACTIVITY_HOOK = "mycelium-activity-tracker.sh"
 # Set only by this adapter, only for its Stop-recovery batch. The shared tracker
@@ -1289,16 +1293,37 @@ def _dispatch(event, payload, plugin_root, host):
                 Pending: a RUNNING row here may be a background job, and Stop does not wait on it."""
                 known = (set(turn["unresolved_commands"]) | set(turn["app_pending"]) | set(turn["app_bindings"])
                          | {a.split(":", 1)[0] for a in turn["actions"]})
+                steps = [step for step in unposted_command_steps(root, session_id)
+                         if str(step) not in known and step > user_step]
+                wanted = [step for step in steps if ("unposted", step) not in evidence]
+                if wanted:
+                    # One snapshot for every step (and every root) of this dispatch, inside the
+                    # shared Stop budget: each snapshot copies the whole store and its WAL.
+                    lookup_deadline = min(time.monotonic() + APP_UNPOSTED_LOOKUP_SECONDS,
+                                          app_stop_deadline - APP_FINALIZE_RESERVE_SECONDS
+                                          - app_store.SCAN_SECONDS - APP_RECOVERY_BATCH_MIN_SECONDS)
+                    found = app_store.unposted_command_statuses(cid, wanted, root=native_store,
+                                                                deadline=lookup_deadline)
+                    for step in wanted:
+                        evidence[("unposted", step)] = found.get(step)
                 changed = False
-                for step in unposted_command_steps(root, session_id):
-                    if str(step) in known or step <= user_step:
-                        continue
-                    not_done = app_store.unposted_command_status(cid, step, root=native_store)
+                for step in steps:
+                    not_done = evidence[("unposted", step)]
                     if not_done is not None:
                         turn["unresolved_commands"][str(step)] = HOST_NOT_DONE_TEMPLATE.format(
                             label=label, reason=str(not_done)[:300])
                         changed = True
                 if changed:
+                    save()
+
+            def record_unverified_provenance():
+                """Record, once, every unresolved command not yet in unverified provenance."""
+                record = turn.setdefault("unverified_provenance", {})
+                unverified = {k: v for k, v in turn.get("unresolved_commands", {}).items() if k not in record}
+                if unverified:
+                    # No agent action can settle these, so they never hold Stop: record them explicitly.
+                    append_unverified_provenance(root, session_id, profile(host)["label"], unverified)
+                    record.update(unverified)
                     save()
 
             def edit_observed(step_index):
@@ -2043,6 +2068,10 @@ def _dispatch(event, payload, plugin_root, host):
                     turn["status"] = "incomplete"
                     turn["reason"] = "Native cancellation, limit, or error; lifecycle evidence retained"
                     save()
+                    # A cancelled turn is not finalized, but a command the host already reported
+                    # as not done (one interrupted before its Post, say) is settled history:
+                    # record it now, as a completed Stop would.
+                    record_unverified_provenance()
                     continue
                 if app:
                     # Recover committed native edits whose callback was not delivered,
@@ -2074,13 +2103,7 @@ def _dispatch(event, payload, plugin_root, host):
                             unresolved.setdefault(step_key, FINAL_PENDING)
                             del turn[pending_key][step_key]
                     save()
-                record = turn.setdefault("unverified_provenance", {})
-                unverified = {k: v for k, v in turn.get("unresolved_commands", {}).items() if k not in record}
-                if unverified:
-                    # No agent action can settle these, so they never hold Stop: record them explicitly.
-                    append_unverified_provenance(root, session_id, profile(host)["label"], unverified)
-                    record.update(unverified)
-                    save()
+                record_unverified_provenance()
                 if turn["uncertain"]:
                     result = {"decision": "block", "reason": unresolved_reason(turn)}
                 elif capture_deferred:

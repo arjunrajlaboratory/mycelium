@@ -408,6 +408,11 @@ def read_row(cid, step, root=None):
         "SELECT step_type, status, step_format, length(step_payload), "
         "CASE WHEN length(step_payload) <= ? THEN step_payload END FROM steps WHERE idx = ? LIMIT 2",
         (MAX_PAYLOAD, step)).fetchall(), root)
+    return _checked_row(rows)
+
+
+def _checked_row(rows):
+    """(status, payload bytes) from the rows read for one native step, or Unverified."""
     if not rows:
         raise Unverified("native step row missing")
     if len(rows) != 1:
@@ -479,22 +484,48 @@ def _decode_tool(cid, step, status, payload, tool_names, expected_type):
     return name, call_id, args, fields(_one(typed, 2, 2)), response, source_step
 
 
-def unposted_command_status(cid, step, *, root=None):
-    """The host's own NotDone for a run_command step that got a PreToolUse and no PostToolUse, else None.
+def unposted_command_statuses(cid, steps, *, root=None, deadline=None):
+    """The host's own NotDone for each run_command step that got a PreToolUse and no PostToolUse.
 
-    With no Post there is no hook command line to compare, so the row must be this exact call by
-    every other check (conversation, step, built-in run_command) and carry a supported command of
-    its own. Only a definite not-done status is returned: a RUNNING row may still finish, and a
-    DONE row, an unreadable row or another call says nothing about why no Post came.
+    Returns {step: NotDone}, read from one snapshot of the store however many steps are asked
+    about (each snapshot copies the whole store and WAL). With no Post there is no hook command
+    line to compare, so a row must be this exact call by every other check (conversation, step,
+    built-in run_command) and carry a supported command of its own. Only a definite not-done
+    status is returned: a RUNNING row may still finish, and a DONE row, an unreadable row or
+    another call says nothing about why no Post came.
+
+    At most MAX_EXACT_STEPS steps (the lowest) are read. ``deadline`` (a monotonic time) bounds
+    the snapshot copy and the query; a store that cannot be read by then, or at all, yields {},
+    and every step keeps the record it would have had without the host's reason.
     """
+    steps = sorted({s for s in steps if isinstance(s, int) and not isinstance(s, bool) and s >= 0})
+    steps = steps[:MAX_EXACT_STEPS]
+    if not steps or (deadline is not None and time.monotonic() >= deadline):
+        return {}
+
+    def read(connection):
+        if deadline is not None:
+            connection.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, SCAN_CHECK_STEPS)
+        return connection.execute(
+            "SELECT idx, step_type, status, step_format, length(step_payload), "
+            "CASE WHEN length(step_payload) <= ? THEN step_payload END FROM steps "
+            f"WHERE idx IN ({', '.join('?' * len(steps))})", (MAX_PAYLOAD, *steps)).fetchall()
+
     try:
-        status, payload = read_row(cid, step, root)
-        _decode_tool(cid, step, status, payload, {"run_command"}, RUN_COMMAND_TYPE)
-    except NotDone as not_done:
-        return not_done if command_args_supported(not_done.call_args) else None
-    except (Pending, Unverified):
-        return None
-    return None
+        rows = _session(cid, read, root, deadline)
+    except Unverified:
+        return {}
+    found = {}
+    for step in steps:
+        try:
+            status, payload = _checked_row([row[1:] for row in rows if row[0] == step])
+            _decode_tool(cid, step, status, payload, {"run_command"}, RUN_COMMAND_TYPE)
+        except NotDone as not_done:
+            if command_args_supported(not_done.call_args):
+                found[step] = not_done
+        except (Pending, Unverified):
+            pass
+    return found
 
 
 def command(cid, step, expected, *, root=None):
