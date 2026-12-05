@@ -357,8 +357,55 @@ def roots_for(payload):
 
 _USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 _ADDITIONAL_METADATA_RE = re.compile(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", re.DOTALL)
-_CLI_CMD_EXIT_RE = re.compile(r"(?:^|\n)Command exited with code ([1-9][0-9]*)\.")
 _CLI_TIMESTAMP_RE = re.compile(r"^(?:Created At|Completed At): [^\n]*\n?", re.MULTILINE)
+# The host's own exit line heads a command record's content, after its timestamp lines
+# (agy 1.5.22: GENERIC records whose only exit evidence is this text). Anchored to the
+# start, so a line the program printed under "Command output:" is never read as status.
+_HOST_EXIT_HEADER_RE = re.compile(
+    r"\A\s*(?:(?:Created At|Completed At): [^\n]*\n)*Command exited with code (-?[0-9]{1,10})\.(?:\n|\Z)")
+# Active recall's own record of command steps: the exact command and working directory the
+# adapter verified (App/CLI native step store) or received (IDE run_command call) per step.
+RECALL_COMMANDS_MAX = 128
+RECALL_COMMAND_MAX_CHARS = 4096
+
+
+def _host_exit_code(record):
+    """The exit code in the host's own header line of a command record, else None."""
+    if record.get("type") not in ("GENERIC", "RUN_COMMAND"):
+        return None
+    raw = record.get("content")
+    if not isinstance(raw, str):
+        return None
+    match = _HOST_EXIT_HEADER_RE.match(raw)
+    return int(match.group(1)) if match else None
+
+
+def recall_commands(state):
+    """The state's per-step command table for active recall; a malformed table is reset."""
+    table = state.get("recall_commands")
+    if not isinstance(table, dict) or any(
+            not (isinstance(k, str) and k.isdigit() and isinstance(v, dict) and
+                 isinstance(v.get("command"), str) and isinstance(v.get("cwd"), str))
+            for k, v in table.items()):
+        table = {}
+        state["recall_commands"] = table
+    return table
+
+
+def note_recall_command(state, step, command, cwd):
+    """Remember one command step's exact command and cwd for active recall. True if changed."""
+    if (os.environ.get("MYCELIUM_ACTIVE_RECALL", "1").strip() != "1" or not isinstance(command, str) or
+            not 0 < len(command) <= RECALL_COMMAND_MAX_CHARS or not isinstance(cwd, str) or
+            not os.path.isabs(cwd)):
+        return False
+    table = recall_commands(state)
+    entry = {"command": command, "cwd": os.path.normpath(cwd)}
+    if table.get(str(step)) == entry:
+        return False
+    table[str(step)] = entry
+    for old in sorted(table, key=int)[:-RECALL_COMMANDS_MAX]:
+        del table[old]
+    return True
 
 
 def _clean_user_prompt(raw):
@@ -387,7 +434,9 @@ def _extract_transcript_tool_error(record):
         return text[:2000]
     if record.get("type") in ("GENERIC", "RUN_COMMAND"):
         raw = record.get("content")
-        if isinstance(raw, str) and (_CLI_CMD_EXIT_RE.search(raw) or record.get("status") == "ERROR"):
+        host_exit = _host_exit_code(record)
+        if isinstance(raw, str) and (host_exit not in (None, 0) or
+                                     (host_exit is None and record.get("status") == "ERROR")):
             cleaned = _CLI_TIMESTAMP_RE.sub("", raw).strip()
             if cleaned:
                 return cleaned[:2000]
@@ -427,14 +476,19 @@ def transcript_records(path):
                 retained["user_prompt"] = cleaned
         tool_error = _extract_transcript_tool_error(record)
         exit_code = record.get("exit_code")
-        # A finished command step with an explicit integer exit 0 is a pass by the
-        # transcript's own contract; keep its command so active recall can log it.
-        command_pass = (not tool_error and record.get("type") == "RUN_COMMAND" and
-                        record.get("status") == "DONE" and type(exit_code) is int and exit_code == 0)
+        host_exit = _host_exit_code(record)
+        # A finished command step with exit 0 is a pass by the transcript's own contract:
+        # an explicit integer exit_code (IDE RUN_COMMAND), or the host's own header line
+        # (agy GENERIC records). Keep it so active recall can log the re-run as a pass.
+        command_pass = (not tool_error and record.get("status") == "DONE" and (
+            (record.get("type") == "RUN_COMMAND" and type(exit_code) is int and exit_code == 0) or
+            host_exit == 0))
         if tool_error:
             retained["tool_error"] = tool_error
         if command_pass:
             retained["command_pass"] = True
+        if record.get("type") == "RUN_COMMAND" or host_exit is not None:
+            retained["command_step"] = True  # a command ran; other tool errors are not recall failures
         if tool_error or command_pass:
             for meta_k in ("command", "cwd"):
                 meta_v = record.get(meta_k)
@@ -444,9 +498,16 @@ def transcript_records(path):
     return records
 
 
-def same_recall_command(a, b):
-    """True when two retained commands have the same active-recall command identity."""
+def same_recall_command(a, b, cwd_a=None, cwd_b=None):
+    """True when two retained commands have the same active-recall command identity.
+
+    When both working directories are known they must match too: `pytest` in one
+    subproject is not a re-run of `pytest` in its sibling.
+    """
     if not isinstance(a, str) or not isinstance(b, str) or not a.strip() or not b.strip():
+        return False
+    if (isinstance(cwd_a, str) and cwd_a and isinstance(cwd_b, str) and cwd_b and
+            os.path.normpath(cwd_a) != os.path.normpath(cwd_b)):
         return False
     try:
         import active_recall as _ar
@@ -1094,6 +1155,8 @@ def _dispatch(event, payload, plugin_root, host):
                     # Bind first and keep the pending entry until every capture action
                     # is journaled, so an interruption here is retried, never dropped.
                     bindings[step_key] = call
+                    if value["root"] == root:
+                        note_recall_command(state, step_key, command, value["cwd"])
                     save()
                     hooks = ["mycelium-data-tracker.sh", "mycelium-post-action.sh"]
                     if value["root"] == root:
@@ -1364,10 +1427,32 @@ def _dispatch(event, payload, plugin_root, host):
                         del turn["pending_commands"][step_key]
                         save()
 
+            def recall_entry(rec):
+                return recall_commands(state).get(str(rec["step_index"])) or {}
+
+            def rec_command(rec):
+                """The step's command: the adapter's own record of it, else the transcript's field."""
+                return recall_entry(rec).get("command") or rec.get("command")
+
+            def rec_cwd(rec):
+                return recall_entry(rec).get("cwd") or rec.get("cwd")
+
+            def is_command(rec):
+                """A command ran at this step (a read or edit tool error is not a recall failure)."""
+                return bool(rec.get("command_step") or recall_entry(rec))
+
+            def recall_cwd(rec):
+                """The step's own directory when it is inside this root, else the root."""
+                cwd = rec_cwd(rec)
+                return cwd if cwd and contained_root(cwd, roots) == root else str(root)
+
+            def same_run(a, b):
+                return same_recall_command(rec_command(a), rec_command(b), rec_cwd(a), rec_cwd(b))
+
             def failed_before(rec):
-                """True when an earlier retained failure ran exactly this command."""
+                """True when an earlier retained failure ran exactly this command in the same directory."""
                 return any(int(r["step_index"]) < int(rec["step_index"]) and r.get("tool_error") and
-                           same_recall_command(r.get("command"), rec.get("command")) for r in records)
+                           is_command(r) and same_run(r, rec) for r in records)
 
             def forward_recall_passes(upper):
                 """Offer each exit-0 re-run of a failed command in this work cycle to active recall once.
@@ -1382,19 +1467,19 @@ def _dispatch(event, payload, plugin_root, host):
                     lower = max(user_step, int(cursor) if cursor is not None else -1)
                     for rec in sorted(records, key=lambda r: int(r["step_index"])):
                         step = int(rec["step_index"])
-                        if (not lower < step <= upper or not rec.get("command_pass") or not rec.get("command")
+                        if (not lower < step <= upper or not rec.get("command_pass") or not rec_command(rec)
                                 or not failed_before(rec)):
                             continue
-                        if rec.get("cwd") and contained_root(rec["cwd"], roots) not in (None, root):
+                        if rec_cwd(rec) and contained_root(rec_cwd(rec), roots) not in (None, root):
                             continue
                         try:
                             import active_recall as _ar
                             _ar.run_active_recall({
                                 "hook_event_name": "PostToolUse",
                                 "session_id": cid,
-                                "cwd": str(root),
+                                "cwd": recall_cwd(rec),
                                 "tool_name": "Bash",
-                                "tool_input": {"command": rec["command"]},
+                                "tool_input": {"command": rec_command(rec)},
                                 "tool_response": {"exit_code": 0},
                             })
                         except Exception:
@@ -1469,9 +1554,10 @@ def _dispatch(event, payload, plugin_root, host):
                             for r in reversed(records)
                             if min_err_step < int(r["step_index"]) <= boundary
                             and r.get("tool_error")
+                            and is_command(r)
                             and (
-                                not r.get("cwd")
-                                or contained_root(r["cwd"], roots) in (None, root)
+                                not rec_cwd(r)
+                                or contained_root(rec_cwd(r), roots) in (None, root)
                             )
                         ),
                         None,
@@ -1484,7 +1570,7 @@ def _dispatch(event, payload, plugin_root, host):
                             _err_payload: dict[str, Any] = {
                                 "hook_event_name": "PostToolUseFailure",
                                 "session_id": cid,
-                                "cwd": str(root),
+                                "cwd": recall_cwd(err_rec),
                                 "error": err_rec["tool_error"],
                             }
                             # A failure after an exit-0 run of the same command (since that
@@ -1495,17 +1581,17 @@ def _dispatch(event, payload, plugin_root, host):
                             try:
                                 prior_fail = max((int(r["step_index"]) for r in records
                                                   if int(r["step_index"]) < err_step and r.get("tool_error")
-                                                  and same_recall_command(r.get("command"), err_rec.get("command"))),
+                                                  and is_command(r) and same_run(r, err_rec)),
                                                  default=None)
                                 passed_between = prior_fail is not None and any(
                                     prior_fail < int(r["step_index"]) < err_step and r.get("command_pass")
-                                    and same_recall_command(r.get("command"), err_rec.get("command"))
+                                    and same_run(r, err_rec)
                                     for r in records)
                             except Exception:
                                 passed_between = False  # unknown: keep the failure as it was
-                            if err_rec.get("command") and not passed_between:
+                            if rec_command(err_rec) and not passed_between:
                                 _err_payload["tool_name"] = "Bash"
-                                _err_payload["tool_input"] = {"command": err_rec["command"]}
+                                _err_payload["tool_input"] = {"command": rec_command(err_rec)}
                             _ar_err = _ar.run_active_recall(_err_payload)
                             turn["active_recall_err_step"] = err_rec["step_index"]
                             _ar_err_ctx = context(_ar_err.get("hook_output") or {})
@@ -1589,6 +1675,8 @@ def _dispatch(event, payload, plugin_root, host):
                 step = next((r for r in records if r["step_index"] == boundary), {})
                 hooks = []
                 if name == "run_command":
+                    if note_recall_command(state, boundary, args.get("CommandLine"), args.get("Cwd")):
+                        save()
                     if step.get("type") != "RUN_COMMAND" or step.get("status") not in {"DONE", "RUNNING"}:
                         turn["last_native_error"] = str(payload.get("error") or "Execution evidence unavailable")
                         if step.get("status") != "ERROR" or not payload.get("error"):

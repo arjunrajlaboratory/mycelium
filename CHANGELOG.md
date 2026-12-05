@@ -108,11 +108,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     as a pass, no credit. In real transcripts many failing commands are
     heredocs, pipes or chains, so credit is deliberately rare. Antigravity never
     earns credit because its adapter does not forward edit events to recall, so
-    no change is observed; when its transcript carries
-    the command, an exit-0 re-run of a failed command is logged as a pass, and
-    a failure after that pass is neutral for blame.
+    no change is observed. Its adapter reads a command step's exit status from
+    the host's own `Command exited with code N.` line at the head of the
+    transcript record (never from the program's output), and the command and
+    working directory from its own record of that step (the native step store
+    on the App and agy, the `run_command` call on the IDE). An exit-0 re-run
+    of a failed command, in the same directory, is logged as a pass, and a
+    failure after that pass is neutral for blame. Errors from steps that ran
+    no command (a read of a missing file, say) are not sent to recall.
   - Quarantine counts only the same command failing again after the lesson was
-    shown (or right after a warning before exactly that command), uses net
+    shown (or right after a warning before exactly that command), and only
+    when the lesson matched that failure's error text or signature: a lesson
+    shown because it names the file or command is context, not blame. It uses net
     evidence (failures minus credits), pauses only unprompted pushes, and is
     released with `recall_attribution.py release` (the advisory's
     `tier:store/ID` form works). Only failures since that command's last

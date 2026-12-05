@@ -125,6 +125,15 @@ def test_auto_quarantine_and_hardening_escalation_on_post_injection_errors(
     repo = _make_repo(tmp_path)
     monkeypatch.setenv("MYCELIUM_ACTIVE_RECALL", "1")
     monkeypatch.setenv("MYCELIUM_FEDERATED_RECALL", "0")
+    # Blame needs the lesson to match the failure's error, not only its path.
+    lp = repo / ".living" / "learnings.md"
+    lp.write_text(
+        lp.read_text(encoding="utf-8").replace(
+            "inside `src/http_client.py`.\n",
+            "inside `src/http_client.py`; otherwise raises `TimeoutError: request timed out`.\n",
+        ),
+        encoding="utf-8",
+    )
 
     entries = {e["entry_id"]: e for e in mi.parse_living_entries(repo / ".living")}
     ckey_1 = entries["L-1"]["canonical_key"]
@@ -384,6 +393,7 @@ def test_attribution_ignores_compaction_reset_and_tracks_across_compaction(
             "status": "hit",
             "confirmed_failure": True,
             "command_identity": "cmd:aaaaaaaaaaaaaaaaaaaa",
+            "error_matched_keys": ["local:attr_repo:a1"],
             "injected_hits": [
                 {
                     "entry_id": "L-1",

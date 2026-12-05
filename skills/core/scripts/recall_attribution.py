@@ -125,18 +125,76 @@ def _read_json_safe(path: Path, repo_root: Path) -> Any | None:
         return None
 
 
-def load_ledger(repo_root: Path) -> dict[str, Any]:
-    """Load ``.mycelium/recall-ledger.json`` safely; return empty structure on error."""
-    path = _ledger_path(repo_root)
-    raw = _read_json_safe(path, repo_root)
-    if not isinstance(raw, dict):
-        return _empty_ledger()
-    if str(raw.get("schema_version") or "") not in COMPATIBLE_LEDGER_SCHEMAS:
-        # An older build relabelled the live ledger; its schema-3 mirror still holds
-        # this build's history (restored on the next write).
-        raw = _read_json_safe(_mirror_path(path), repo_root)
-        if not isinstance(raw, dict) or str(raw.get("schema_version") or "") not in COMPATIBLE_LEDGER_SCHEMAS:
-            return _empty_ledger()
+def _count(value: Any) -> int:
+    """A non-negative count; a malformed value (`"x"`, a list, a bool) reads as zero."""
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return max(0, value)
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return 0
+
+
+def _str_list(value: Any) -> list[str]:
+    return [x for x in value if isinstance(x, str) and x] if isinstance(value, list) else []
+
+
+_LEDGER_COUNT_FIELDS = (
+    "times_injected",
+    "post_injection_error",
+    "verified_crash_resolved",
+    "released_post_injection_error",
+)
+_LEDGER_TEXT_FIELDS = (
+    "canonical_key", "tier", "store", "stable_id", "entry_id", "source_file", "title",
+    "mitigation_type", "status", "escalation", "last_session_id", "last_outcome", "last_updated",
+)
+# Sessions whose failures a release already moved out of the pause; their later
+# re-evaluation withdraws from the released count, never from a live one.
+_RELEASED_SESSIONS_MAX = 1000
+
+
+def _normalize_ledger_entry(rec: dict[str, Any]) -> dict[str, Any]:
+    """One ledger record with every field this module reads type-checked.
+
+    A malformed value reads as zero or empty, so a hand-edited or damaged ledger never
+    raises; the next write stores the repaired record.
+    """
+    out = dict(rec)
+    raw_outcomes = rec.get("outcomes")
+    outcomes = {
+        str(k): _count(v) for k, v in raw_outcomes.items() if isinstance(k, str)
+    } if isinstance(raw_outcomes, dict) else {}
+    for k in OUTCOMES:
+        outcomes.setdefault(k, 0)
+    out["outcomes"] = outcomes
+    for field in _LEDGER_COUNT_FIELDS:
+        if field in rec:
+            out[field] = _count(rec.get(field))
+    for field in _LEDGER_TEXT_FIELDS:
+        if field in rec and not isinstance(rec.get(field), str):
+            out[field] = ""
+    out["quarantined"] = rec.get("quarantined") is True
+    for field in ("projects_helped", "projects_errored", "released_sessions"):
+        if field in rec:
+            out[field] = _str_list(rec.get(field))
+    if "project_outcomes" in rec:
+        po = rec.get("project_outcomes")
+        out["project_outcomes"] = {
+            str(t): {str(k): _count(v) for k, v in m.items() if isinstance(k, str)}
+            for t, m in po.items()
+            if isinstance(t, str) and isinstance(m, dict)
+        } if isinstance(po, dict) else {}
+    if "project_aliases" in rec:
+        pa = rec.get("project_aliases")
+        out["project_aliases"] = {
+            str(t): _str_list(v) for t, v in pa.items() if isinstance(t, str)
+        } if isinstance(pa, dict) else {}
+    return out
+
+
+def _normalize_ledger(raw: dict[str, Any]) -> dict[str, Any]:
     entries = raw.get("entries")
     if not isinstance(entries, dict):
         entries = {}
@@ -154,17 +212,32 @@ def load_ledger(repo_root: Path) -> dict[str, Any]:
         "updated_at": str(raw.get("updated_at") or ""),
         "sessions_seen": [str(s) for s in sessions_seen if isinstance(s, str)],
         "session_outcomes": {
-            str(sid): dict(m)
+            str(sid): {str(k): str(v) for k, v in m.items() if isinstance(k, str) and isinstance(v, str)}
             for sid, m in session_outcomes.items()
             if isinstance(sid, str) and isinstance(m, dict)
         },
         "folded_sessions": sorted({str(t) for t in folded if isinstance(t, str)}),
         "entries": {
-            str(ckey): dict(rec)
+            str(ckey): _normalize_ledger_entry(rec)
             for ckey, rec in entries.items()
             if isinstance(ckey, str) and isinstance(rec, dict)
         },
     }
+
+
+def load_ledger(repo_root: Path) -> dict[str, Any]:
+    """Load ``.mycelium/recall-ledger.json`` safely; return empty structure on error."""
+    path = _ledger_path(repo_root)
+    raw = _read_json_safe(path, repo_root)
+    if not isinstance(raw, dict):
+        return _empty_ledger()
+    if str(raw.get("schema_version") or "") not in COMPATIBLE_LEDGER_SCHEMAS:
+        # An older build relabelled the live ledger; its schema-3 mirror still holds
+        # this build's history (restored on the next write).
+        raw = _read_json_safe(_mirror_path(path), repo_root)
+        if not isinstance(raw, dict) or str(raw.get("schema_version") or "") not in COMPATIBLE_LEDGER_SCHEMAS:
+            return _empty_ledger()
+    return _normalize_ledger(raw)
 
 
 def get_quarantined_keys(repo_root: Path | None) -> set[str]:
@@ -220,6 +293,11 @@ def compute_escalation_and_quarantine(
 def _load_living_entry_maps(
     repo_root: Path,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Current learnings by canonical key and by stable id.
+
+    Never by ``L-N``: that is a position a branch switch or merge reassigns, so a
+    lookup by it would relabel one learning's record with another's fields.
+    """
     living_dir = repo_root / ".living"
     if not living_dir.is_dir() or _safe_is_symlink(living_dir):
         return {}, {}
@@ -228,13 +306,24 @@ def _load_living_entry_maps(
     except Exception:
         return {}, {}
     by_ckey: dict[str, dict[str, Any]] = {}
-    by_eid: dict[str, dict[str, Any]] = {}
+    by_sid: dict[str, dict[str, Any]] = {}
     for e in entries:
         if e.get("canonical_key"):
             by_ckey[str(e["canonical_key"])] = e
-        if e.get("entry_id"):
-            by_eid[str(e["entry_id"])] = e
-    return by_ckey, by_eid
+        if e.get("stable_id"):
+            by_sid[str(e["stable_id"])] = e
+    return by_ckey, by_sid
+
+
+def _live_entry(
+    ckey: str, by_ckey: dict[str, dict[str, Any]], by_sid: dict[str, dict[str, Any]]
+) -> dict[str, Any] | None:
+    """The current learning for a canonical key: by the key, then by the stable id inside it."""
+    live = by_ckey.get(ckey)
+    if live is None and ckey.count(":") >= 2:
+        sid = ckey.split(":", 2)[2]
+        live = by_sid.get(sid) if sid else None
+    return live
 
 
 def _load_session_events(session_dir: Path, repo_root: Path) -> list[dict[str, Any]]:
@@ -252,10 +341,29 @@ def _load_session_events(session_dir: Path, repo_root: Path) -> list[dict[str, A
             except json.JSONDecodeError:
                 continue
             if isinstance(obj, dict):
-                rows.append(obj)
+                rows.append(_normalize_event(obj))
     except OSError:
         return []
     return rows
+
+
+_EVENT_LIST_FIELDS = (
+    "injected_ids", "injected_keys", "deduped_keys", "deduped_ids", "canonical_keys",
+    "error_matched_keys", "resolved_keys",
+)
+
+
+def _normalize_event(row: dict[str, Any]) -> dict[str, Any]:
+    """A telemetry row with the fields Stop iterates type-checked (bad values read as empty)."""
+    out = dict(row)
+    for field in _EVENT_LIST_FIELDS:
+        if field in row:
+            out[field] = _str_list(row.get(field))
+    for field in ("injected_hits", "hits"):
+        if field in row:
+            v = row.get(field)
+            out[field] = [h for h in v if isinstance(h, dict)] if isinstance(v, list) else []
+    return out
 
 
 def _hit_canonical_key(hit: dict[str, Any], repo_root: Path) -> str:
@@ -352,17 +460,20 @@ def evaluate_session(
         and pending_data.get("schema") == 2
         and pending_data.get("status") == "verified_crash_resolved"
     ):
-        for k in pending_data.get("resolved_keys") or []:
-            if isinstance(k, str) and k:
-                verified_resolved_keys.add(k)
+        for k in _str_list(pending_data.get("resolved_keys")):
+            verified_resolved_keys.add(k)
 
     # Evidence is grouped by the exact command (hashed identity) so an unrelated
     # failure that merely shares an error class never counts against a lesson.
     #   proactive_cmd[ckey]  -> [(idx, identity)] PreToolUse injections on a Bash command
     #   error_cmd[ckey]      -> [(idx, identity)] confirmed failures where ckey was shown or re-matched
+    #   blame_cmd[ckey]      -> the subset where ckey matched the error text or signature itself;
+    #                           only these count as blame (a path or command match is context,
+    #                           and rows without a recorded reason never blame)
     #   pass_idx[identity]   -> [idx] passes of that exact command (credited or not)
     proactive_cmd: dict[str, list[tuple[int, str]]] = {}
     error_cmd: dict[str, list[tuple[int, str]]] = {}
+    blame_cmd: dict[str, list[tuple[int, str]]] = {}
     pass_idx: dict[str, list[int]] = {}
     verified_pass_idx: dict[str, list[int]] = {}
 
@@ -392,6 +503,13 @@ def evaluate_session(
         is_confirmed_error_ev = is_error_ev and has_confirmed_failure
         is_command_warning = hook_ev == "PreToolUse" and bool(ident)
 
+        raw_err_keys = ev.get("error_matched_keys")
+        error_matched = (
+            {k.strip().lower() for k in raw_err_keys if isinstance(k, str) and k.strip()}
+            if isinstance(raw_err_keys, list)
+            else set()
+        )
+
         raw_hits = ev.get("injected_hits") or ev.get("hits") or []
         if not raw_hits and ev.get("injected_ids"):
             raw_hits = [{"entry_id": str(eid)} for eid in ev.get("injected_ids") if isinstance(eid, str) and eid]
@@ -409,6 +527,8 @@ def evaluate_session(
                 proactive_cmd.setdefault(ckey, []).append((idx, ident))
             if is_confirmed_error_ev:
                 error_cmd.setdefault(ckey, []).append((idx, ident))
+                if ckey.lower() in error_matched:
+                    blame_cmd.setdefault(ckey, []).append((idx, ident))
 
         if is_command_warning:
             # Already shown earlier this session and re-matched right before this exact command.
@@ -435,11 +555,13 @@ def evaluate_session(
                         {"entry_id": dk, "canonical_key": dk, "_hook_event": hook_ev}
                     )
                 error_cmd.setdefault(dk, []).append((idx, ident))
+                if dk.lower() in error_matched:
+                    blame_cmd.setdefault(dk, []).append((idx, ident))
 
     def _passed_after(identity: str, after_idx: int) -> bool:
         return any(p > after_idx for p in pass_idx.get(identity, []))
 
-    for ckey, errs in error_cmd.items():
+    for ckey, errs in blame_cmd.items():
         by_ident: dict[str, list[int]] = {}
         for ei, ident in errs:
             if ident:
@@ -463,7 +585,7 @@ def evaluate_session(
                     warned_then_crashed.add(ckey)
                     break
 
-    by_ckey, by_eid = _load_living_entry_maps(repo_root)
+    by_ckey, by_sid = _load_living_entry_maps(repo_root)
 
     evaluated: list[dict[str, Any]] = []
     counts = {k: 0 for k in OUTCOMES}
@@ -481,7 +603,7 @@ def evaluate_session(
         status = "active"
 
         if tier == "local":
-            live = by_ckey.get(ckey) or by_eid.get(display_id)
+            live = _live_entry(ckey, by_ckey, by_sid)
             if live:
                 display_id = str(live.get("entry_id") or display_id)
                 stable_id = str(live.get("stable_id") or stable_id)
@@ -747,6 +869,31 @@ def compute_global_escalation(
     return "none", False
 
 
+def _withdraw_outcome(
+    rec: dict[str, Any], outcomes_dict: dict[str, int], prev_outcome: str, session_key: str
+) -> bool:
+    """Take back one session's earlier outcome when it is re-evaluated.
+
+    A failure that a release moved out of the pause is withdrawn from the released
+    count (and leaves the lifetime count), never from the live count, which by then
+    holds other sessions' failures. Returns True when a live count was decremented.
+    """
+    released = _str_list(rec.get("released_sessions"))
+    if prev_outcome == "post_injection_error" and session_key in released:
+        released.remove(session_key)
+        rec["released_sessions"] = released
+        if _count(rec.get("released_post_injection_error")) > 0:
+            rec["released_post_injection_error"] = _count(rec.get("released_post_injection_error")) - 1
+        return False
+    if prev_outcome in outcomes_dict and outcomes_dict[prev_outcome] > 0:
+        outcomes_dict[prev_outcome] -= 1
+        return True
+    if prev_outcome == "post_injection_error" and _count(rec.get("released_post_injection_error")) > 0:
+        # A released failure re-evaluated away leaves the lifetime count.
+        rec["released_post_injection_error"] = _count(rec.get("released_post_injection_error")) - 1
+    return False
+
+
 def _apply_to_ledger(
     repo_root: Path,
     session_id: str,
@@ -833,11 +980,8 @@ def _apply_to_ledger(
                     changed = True
                     if prev_outcome is None:
                         rec["times_injected"] = int(rec.get("times_injected", 0)) + 1
-                    elif prev_outcome in outcomes_dict and outcomes_dict[prev_outcome] > 0:
-                        outcomes_dict[prev_outcome] -= 1
-                    elif prev_outcome == "post_injection_error" and int(rec.get("released_post_injection_error", 0) or 0) > 0:
-                        # A released failure re-evaluated away leaves the lifetime count.
-                        rec["released_post_injection_error"] = int(rec["released_post_injection_error"]) - 1
+                    else:
+                        _withdraw_outcome(rec, outcomes_dict, prev_outcome, session_id)
                     outcomes_dict[outcome] = int(outcomes_dict.get(outcome, 0)) + 1
                     new_session_map[ckey] = outcome
 
@@ -892,7 +1036,7 @@ def _apply_to_ledger(
                 ledger["schema_version"] = LEDGER_SCHEMA_VERSION
                 _write_ledger_text(ledger_path, json.dumps(ledger, indent=2, sort_keys=True) + "\n", coord_root)
             return True, "", escalations_report
-    except (OSError, LockError, ValueError) as exc:
+    except (OSError, LockError, ValueError, TypeError) as exc:
         return False, f"ledger_write_failed:{exc}", []
 
 
@@ -933,8 +1077,13 @@ def _apply_to_global_ledger(
                     ledger = _empty_ledger()
             else:
                 ledger = _empty_ledger()
+            ledger = _normalize_ledger(ledger)
 
             sess_outcomes: dict[str, dict[str, str]] = ledger.setdefault("session_outcomes", {})
+            g_folded: set[str] = set(ledger.get("folded_sessions") or [])
+            if session_key not in sess_outcomes and _folded_token(session_key) in g_folded:
+                # Counted, then trimmed from the per-session map: never count it twice.
+                return True
             prev_map = dict(sess_outcomes.get(session_key) or {})
             entries: dict[str, dict[str, Any]] = ledger.setdefault("entries", {})
             sessions_seen: list[str] = ledger.setdefault("sessions_seen", [])
@@ -991,11 +1140,9 @@ def _apply_to_global_ledger(
                     if prev_outcome is None:
                         rec["times_injected"] = int(rec.get("times_injected", 0)) + 1
                     else:
-                        if prev_outcome in outcomes_dict and outcomes_dict[prev_outcome] > 0:
-                            outcomes_dict[prev_outcome] -= 1
-                        elif prev_outcome == "post_injection_error" and int(rec.get("released_post_injection_error", 0) or 0) > 0:
-                            rec["released_post_injection_error"] = int(rec["released_post_injection_error"]) - 1
-                        if int(mine.get(prev_outcome, 0) or 0) > 0:
+                        live = _withdraw_outcome(rec, outcomes_dict, prev_outcome, session_key)
+                        # A released failure was already zeroed in the per-project counts.
+                        if (live or prev_outcome != "post_injection_error") and int(mine.get(prev_outcome, 0) or 0) > 0:
                             mine[prev_outcome] = int(mine[prev_outcome]) - 1
                     outcomes_dict[outcome] = int(outcomes_dict.get(outcome, 0)) + 1
                     mine[outcome] = int(mine.get(outcome, 0) or 0) + 1
@@ -1028,12 +1175,22 @@ def _apply_to_global_ledger(
                 sessions_seen.append(session_key)
                 changed = True
             sess_outcomes[session_key] = new_map
+            # Bounded like the local ledger: the oldest sessions leave the per-session
+            # map, and a folded token keeps them from being counted again.
+            if len(sessions_seen) > 1000:
+                drop_ids = sessions_seen[:-1000]
+                ledger["sessions_seen"] = sessions_seen[-1000:]
+                for dsid in drop_ids:
+                    sess_outcomes.pop(dsid, None)
+                    g_folded.add(_folded_token(dsid))
+                ledger["folded_sessions"] = sorted(g_folded)
+                changed = True
             if changed or not g_ledger_path.exists():
                 ledger["schema_version"] = LEDGER_SCHEMA_VERSION
                 ledger["updated_at"] = now_iso
                 _write_ledger_text(g_ledger_path, json.dumps(ledger, indent=2, sort_keys=True) + "\n", coord_root)
             return True
-    except (OSError, LockError, ValueError):
+    except (OSError, LockError, ValueError, TypeError):
         return False
 
 
@@ -1095,9 +1252,9 @@ def build_report(
     ledger = load_ledger(repo_root)
     entries = list(ledger["entries"].values())
     if refresh_living and entries:
-        by_ckey, by_eid = _load_living_entry_maps(repo_root)
+        by_ckey, by_sid = _load_living_entry_maps(repo_root)
     else:
-        by_ckey, by_eid = {}, {}
+        by_ckey, by_sid = {}, {}
 
     by_escalation: dict[str, list[dict[str, Any]]] = {
         "needs_structural_hardening": [],
@@ -1111,9 +1268,13 @@ def build_report(
         ckey = str(rec.get("canonical_key") or "")
         eid = str(rec.get("entry_id") or "")
         tier = str(rec.get("tier") or "local")
-        live = (by_ckey.get(ckey) or by_eid.get(eid)) if tier == "local" else None
+        live = _live_entry(ckey, by_ckey, by_sid) if tier == "local" else None
+        if tier == "local" and refresh_living and live is None:
+            # Not in this checkout under that identity: keep the ledger's own title and
+            # mitigation, with no L-N, rather than borrow whatever holds that position now.
+            rec["entry_id"] = ""
         if live is not None:
-            rec["entry_id"] = str(live.get("entry_id") or eid)
+            rec["entry_id"] = str(live.get("entry_id") or "")
             rec["mitigation_type"] = str(live.get("mitigation_type") or rec.get("mitigation_type", "unknown"))
             rec["status"] = str(live.get("status") or rec.get("status", "active"))
             rec["source_file"] = str(live.get("source_file") or rec.get("source_file", "learnings"))
@@ -1223,7 +1384,11 @@ def format_escalation_summary_line(report: dict[str, Any]) -> str:
         rows = report.get(key) or []
         if not rows:
             continue
-        ids = ", ".join(str(r.get("entry_id") or "") for r in rows[:4] if r.get("entry_id"))
+        ids = ", ".join(
+            str(r.get("entry_id") or r.get("canonical_key") or "")
+            for r in rows[:4]
+            if r.get("entry_id") or r.get("canonical_key")
+        )
         more = ", ..." if len(rows) > 4 else ""
         parts.append(f"{len(rows)} {label} [{ids}{more}] ({action})")
     if not parts:
@@ -1288,11 +1453,21 @@ def release_entry(repo_root: Path, key: str, *, use_global: bool = False) -> dic
             if len(matches) > 1:
                 return {"ok": False, "reason": "ambiguous_display_id", "candidates": sorted(matches)}
             ck = matches[0]
-            rec = entries[ck]
-            outcomes = rec.setdefault("outcomes", {k: 0 for k in OUTCOMES})
+            rec = _normalize_ledger_entry(entries[ck])
+            entries[ck] = rec
+            outcomes = rec["outcomes"]
             released = int(outcomes.get("post_injection_error", 0) or 0)
             outcomes["post_injection_error"] = 0
             rec["released_post_injection_error"] = int(rec.get("released_post_injection_error", 0) or 0) + released
+            # The sessions whose failures this release moved out of the pause: when one
+            # is re-evaluated, its failure is withdrawn from the released count.
+            sess_map = raw.get("session_outcomes") if isinstance(raw.get("session_outcomes"), dict) else {}
+            released_sessions = _str_list(rec.get("released_sessions"))
+            for sid_k, m in sess_map.items():
+                if (isinstance(sid_k, str) and isinstance(m, dict) and m.get(ck) == "post_injection_error"
+                        and sid_k not in released_sessions):
+                    released_sessions.append(sid_k)
+            rec["released_sessions"] = released_sessions[-_RELEASED_SESSIONS_MAX:]
             lifetime = _lifetime_errors(rec, outcomes)
             rec["post_injection_error"] = lifetime
             if "projects_errored" in rec:
