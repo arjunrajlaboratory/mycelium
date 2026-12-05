@@ -376,15 +376,13 @@ def _promo_project(root: Path, name: str, title: str, rule: str) -> None:
     (living / "learnings.md").write_text("# Learnings\n\n" + _promo_learning(title, rule), encoding="utf-8")
 
 
-def _two_sibling_lab(tmp_path: Path, alpha_rule: str = _PROMO_RULE) -> Path:
+_BETA_RULE = "Set `timeout=15` on every `requests.get` call; a dead server otherwise blocks the scraper."
+
+
+def _two_sibling_lab(tmp_path: Path, alpha_rule: str = _PROMO_RULE, beta_rule: str = _BETA_RULE) -> Path:
     root = tmp_path / "lab"
     _promo_project(root, "alphaproj", _PROMO_TITLE, alpha_rule)
-    _promo_project(
-        root,
-        "betaproj",
-        "Pass timeout to requests get helpers in batch workers jobs",
-        "Set `timeout=15` on every `requests.get` call; a dead server otherwise blocks the scraper.",
-    )
+    _promo_project(root, "betaproj", "Pass timeout to requests get helpers in batch workers jobs", beta_rule)
     return root
 
 
@@ -410,7 +408,8 @@ def isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 )
 def test_cross_project_promotion_refuses_absolute_paths(tmp_path: Path, isolated_home: Path, path: str) -> None:
     rule = f"Always pass `timeout=15` to `requests.get` when reading {path} so stalled sockets cannot hang batch workers."
-    root = _two_sibling_lab(tmp_path, alpha_rule=rule)
+    beta = f"Set `timeout=15` on every `requests.get` call for {path}; a dead server otherwise blocks the scraper."
+    root = _two_sibling_lab(tmp_path, alpha_rule=rule, beta_rule=beta)
     gdir = tmp_path / "global"
     gdir.mkdir()
     res = fr.apply_promotions(
@@ -419,6 +418,7 @@ def test_cross_project_promotion_refuses_absolute_paths(tmp_path: Path, isolated
     written = "".join(p.read_text(encoding="utf-8") for p in gdir.glob("*.md"))
     assert "mrn_visits" not in written
     assert res["promoted"] == []
+    assert [r["reason"] for r in res["skipped_private"]] == ["absolute_path"]
 
 
 def test_cross_project_promotion_writes_counts_not_project_names(tmp_path: Path, isolated_home: Path) -> None:
@@ -436,14 +436,16 @@ def test_cross_project_promotion_writes_counts_not_project_names(tmp_path: Path,
 
 def test_cross_project_promotion_refuses_text_naming_a_sibling(tmp_path: Path, isolated_home: Path) -> None:
     rule = "Always pass `timeout=15` to `requests.get` in betaproj loaders so stalled sockets cannot hang batch workers."
-    root = _two_sibling_lab(tmp_path, alpha_rule=rule)
+    beta = "Set `timeout=15` on every `requests.get` call in alphaproj; a dead server otherwise blocks the scraper."
+    root = _two_sibling_lab(tmp_path, alpha_rule=rule, beta_rule=beta)
     gdir = tmp_path / "global"
     gdir.mkdir()
     res = fr.apply_promotions(
         root / "alphaproj", global_dir=gdir, siblings_root=root, include_cross_project=True, confirm=True
     )
     written = "".join(p.read_text(encoding="utf-8") for p in gdir.glob("*.md"))
-    assert "betaproj" not in written
+    assert "betaproj" not in written and "alphaproj" not in written
+    assert res["promoted"] == []
     assert [s["reason"] for s in res["skipped_private"]] == ["names_a_project"]
 
 
@@ -478,14 +480,52 @@ def test_local_promotion_omits_project_name_and_refuses_paths(tmp_path: Path, is
     )
     res = fr.apply_promotions(leaky, global_dir=gdir2, confirm=True)
     assert res["promoted"] == []
+    assert [r["reason"] for r in res["skipped_private"]] == ["absolute_path"]
     assert "visits.csv" not in "".join(p.read_text(encoding="utf-8") for p in gdir2.glob("*.md"))
 
 
 def test_absolute_path_detector_pairs() -> None:
-    for text in ("/mnt/a/b.csv", "~/x/y", "~bob/x", r"C:\x\y", "C:/x", r"\\host\share\x", "(/var/lib/x)"):
+    for text in (
+        "/mnt/a/b.csv", "~/x/y", "~bob/x", r"C:\x\y", "C:/x", r"\\host\share\x", "(/var/lib/x)",
+        "/Users/bob/x", "/home/bob/x", "/Volumes/lab/x", "/data/cohort/x.csv",
+    ):
         assert fr._has_absolute_path(text), text
-    for text in ("and/or", "src/model/fit.py", "https://example.org/a/b", "./rel/x", "s/a/b/", "/tmp", "TCP/IP"):
+    for text in (
+        "and/or", "src/model/fit.py", "https://example.org/a/b", "./rel/x", "s/a/b/", "/tmp", "TCP/IP",
+        # well-known system locations and a ratio are not private paths
+        "send stderr to /dev/null", "#!/usr/bin/env python3", "read (/proc/self/status)", "~5/10 runs flaked",
+        "/usr/local/bin/python3", "/bin/sh -c", "/etc/hosts", "/tmp/x.lock", "/sys/fs/cgroup",
+    ):
         assert not fr._has_absolute_path(text), text
+
+
+def test_generic_system_path_learning_is_still_promoted(tmp_path: Path, isolated_home: Path) -> None:
+    gdir = tmp_path / "global"
+    gdir.mkdir()
+    repo = _credited_local_repo(
+        tmp_path, "Always pass `timeout=15` to `requests.get` and send its stderr to /dev/null in batch workers."
+    )
+    res = fr.apply_promotions(repo, global_dir=gdir, confirm=True)
+    assert len(res["promoted"]) == 1 and res["skipped_private"] == []
+
+
+def test_cross_project_cluster_uses_a_clean_wording_when_one_has_a_path(tmp_path: Path, isolated_home: Path) -> None:
+    rule = "Always pass `timeout=15` to `requests.get` when reading /mnt/clinic/mrn_visits.csv so stalled sockets cannot hang batch workers."
+    root = _two_sibling_lab(tmp_path, alpha_rule=rule)
+    (root / "gammaproj" / ".living").mkdir(parents=True)
+    (root / "gammaproj" / ".living" / "learnings.md").write_text(
+        "# Learnings\n\n" + _promo_learning(
+            "Pass timeout to requests get helpers in batch workers scripts",
+            "Give `requests.get` a `timeout=15` so a hung server cannot stall the workers.",
+        ),
+        encoding="utf-8",
+    )
+    gdir = tmp_path / "global"
+    gdir.mkdir()
+    scan = fr.scan_promotion_candidates(root / "alphaproj", siblings_root=root, global_dir=gdir)
+    (cand,) = scan["cross_project_candidates"]
+    assert "mrn_visits" not in cand["rule_summary"]
+    assert cand["project_count"] == 3
 
 
 def _umbrella_lab(tmp_path: Path) -> Path:
@@ -541,6 +581,35 @@ def test_worktree_does_not_read_its_own_main_checkout_as_parent(tmp_path: Path, 
     assert fr.find_parent_living_dirs(wt) == []
 
 
+def test_worktree_in_an_umbrella_still_sees_the_umbrella(tmp_path: Path, isolated_home: Path) -> None:
+    """Skipping its own main checkout must not use up the walk: the worktree sees
+    the same parents as the main checkout."""
+    umbrella = tmp_path / "umbrella"
+    _living_at(umbrella)
+    proj = umbrella / "projA"
+    _living_at(proj)
+    wt = proj / ".claude" / "worktrees" / "feat"
+    _living_at(wt)
+    assert fr.find_parent_living_dirs(proj) == [umbrella / ".living"]
+    assert fr.find_parent_living_dirs(wt) == [umbrella / ".living"]
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+def test_git_worktree_in_an_umbrella_still_sees_the_umbrella(tmp_path: Path, isolated_home: Path) -> None:
+    umbrella = tmp_path / "umbrella"
+    _living_at(umbrella)
+    proj = umbrella / "projA"
+    proj.mkdir()
+    _git("init", "-q", "-b", "main", str(proj), home=isolated_home)
+    _living_at(proj)
+    (proj / ".gitignore").write_text("wt/\n", encoding="utf-8")
+    _git("add", "-A", cwd=proj, home=isolated_home)
+    _git("commit", "-q", "-m", "init", cwd=proj, home=isolated_home)
+    wt = proj / "wt" / "a" / "feat"
+    _git("worktree", "add", "-q", "-b", "feat", str(wt), cwd=proj, home=isolated_home)
+    assert fr.find_parent_living_dirs(wt) == [umbrella / ".living"]
+
+
 def test_claude_worktree_layout_without_git_metadata_is_not_a_parent(tmp_path: Path, isolated_home: Path) -> None:
     proj = tmp_path / "proj"
     _living_at(proj)
@@ -592,3 +661,59 @@ def test_global_writes_disabled_hint_says_to_ask_the_user(isolated_home: Path, t
     assert "ask the user" in res["hint"].lower() and "explicitly" in res["hint"]
     tri = fr.triage_global_knowledge(tmp_path, apply=True)
     assert tri["reason"] == "global_writes_disabled" and tri["hint"] == res["hint"]
+
+
+# --- The shell hooks name the same global store as the Python tools -------------------
+
+_HOOKS = Path(__file__).resolve().parent.parent / "hooks"
+
+
+def _shell_knowledge_dir(home: Path, env: dict[str, str]) -> str:
+    base = {k: v for k, v in os.environ.items() if not k.startswith("MYCELIUM_")}
+    base.update(HOME=str(home), **env)
+    out = subprocess.run(
+        ["bash", "-c", 'source "$1"; mycelium_knowledge_dir', "x", str(_HOOKS / "mycelium-hook-lib.sh")],
+        env=base, capture_output=True, text=True, check=True,
+    )
+    return out.stdout.strip()
+
+
+@pytest.mark.parametrize(
+    ("env", "expected"),
+    [
+        ({}, "{home}/.mycelium/knowledge"),
+        ({"MYCELIUM_KNOWLEDGE_DIR": "/k/plain"}, "/k/plain"),
+        ({"MYCELIUM_GLOBAL_KNOWLEDGE_DIR": "/k/global", "MYCELIUM_KNOWLEDGE_DIR": "/k/plain"}, "/k/global"),
+        ({"MYCELIUM_GLOBAL_KNOWLEDGE_DIR": "  ", "MYCELIUM_KNOWLEDGE_DIR": "/k/plain"}, "/k/plain"),
+    ],
+)
+def test_shell_knowledge_dir_follows_python_precedence(
+    tmp_path: Path, isolated_home: Path, monkeypatch: pytest.MonkeyPatch, env: dict, expected: str
+) -> None:
+    expected = expected.format(home=isolated_home)
+    assert _shell_knowledge_dir(isolated_home, env) == expected
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    assert str(fr.global_knowledge_dir_candidate()) == expected
+
+
+def test_post_action_directive_names_the_configured_store(tmp_path: Path, isolated_home: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git("init", "-q", str(repo), home=isolated_home)
+    for name in ("learnings.md", "decisions.md", "conventions.md"):
+        _living_at(repo)
+        (repo / ".living" / name).write_text(f"# {name}\n", encoding="utf-8")
+    kdir = tmp_path / "custom-knowledge"
+    env = {k: v for k, v in os.environ.items() if not k.startswith("MYCELIUM_")}
+    env.update(HOME=str(isolated_home), MYCELIUM_HOOK_HOST="codex", MYCELIUM_KNOWLEDGE_DIR=str(kdir))
+    payload = {"cwd": str(repo), "tool_name": "Bash", "tool_input": {"command": "python analysis.py"}, "turn_id": "t1"}
+    result = subprocess.run(
+        [str(_HOOKS / "mycelium-post-action.sh")], cwd=repo, input=json.dumps(payload),
+        text=True, capture_output=True, env=env, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    context = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
+    assert "KNOWLEDGE PROMOTION" in context
+    assert f"{kdir}/{{domain}}.md" in context
+    assert "~/.mycelium/knowledge" not in context
