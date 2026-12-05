@@ -355,9 +355,14 @@ These recipes are for development checks. The release lifecycle audit
   - Everything else is unverified, with the reason named.
 
   `doctor`'s `app_edit_records` reports `statuses` and `unknown_statuses`.
-  `statuses` counts, by value, only the tool step rows the reader decodes
-  (generic step type and format, non-NULL status). `doctor` warns on
-  `unknown_statuses`.
+  `statuses` counts, by value, only the edit and command calls the reader
+  verifies (`CENSUS_TOOLS`: `write_file`, `edit_file`, `run_command`; generic
+  step type and format, non-NULL status). A row's call name is matched as its
+  encoded field (tag `0x12`, the length, the name) in the first 512 bytes. In
+  App 2.36.0 and `agy` 1.5.25 rows it sits at bytes 48 to 56, and it always
+  agreed with the decoded name. So a new status on another tool, such as
+  `read_file`, raises no warning. `doctor` warns on `unknown_statuses`,
+  because such edits and commands would go untracked.
 
   After an App or `agy` update, re-check the enum:
   1. Run `doctor`.

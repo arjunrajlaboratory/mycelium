@@ -653,6 +653,14 @@ def recover_edits(cid, after, through, *, seconds=SCAN_SECONDS, root=None, steps
 # ---- Doctor: does the App's own edit record match the assumed shape? ------------------------------
 
 MAX_SHAPE_CONVERSATIONS = 20
+# The status census counts only the tool calls this reader verifies: the edit tools and
+# run_command. A row's call name is its call message's field 2 (tag 0x12, then the length), which
+# App 2.36.0 and agy 1.5.25 rows carry within their first ~60 bytes; the window leaves room for
+# longer call IDs. Matching the encoded field, not the bare word, keeps a read_file row whose
+# arguments mention a tool name out of the count.
+CENSUS_TOOLS = (*EDIT_TOOLS, "run_command")
+CENSUS_NAME_WINDOW = 512
+_CENSUS_NAME_TAGS = tuple(b"\x12" + bytes([len(name)]) + name.encode() for name in CENSUS_TOOLS)
 MAX_SHAPE_ROWS = 200
 
 
@@ -662,8 +670,8 @@ def edit_shape_report(*, max_conversations=MAX_SHAPE_CONVERSATIONS, max_rows=MAX
     status: "unavailable" (no readable store), "no-evidence" (no completed edit
     rows yet), "recognized" (every edit row has the assumed FileEdit shape), or
     "unrecognized" (at least one does not, so such edits go untracked). ``statuses`` counts
-    the tool step rows this reader decodes (generic step type and format, non-NULL status)
-    by status value; ``unknown_statuses`` lists those values outside the hosts' known enum
+    the edit and command tool steps this reader verifies (CENSUS_TOOLS: generic step type and
+    format, non-NULL status) by status value; ``unknown_statuses`` lists those values outside the hosts' known enum
     (KNOWN_STATUSES), which this reader would treat as not done.
     """
     import uuid
@@ -691,11 +699,16 @@ def edit_shape_report(*, max_conversations=MAX_SHAPE_CONVERSATIONS, max_rows=MAX
                 f"AND status IN ({_DONE_SQL}) AND length(step_payload) <= ? AND (instr(step_payload, ?) > 0 OR "
                 "instr(step_payload, ?) > 0) ORDER BY idx DESC LIMIT ?",
                 (STEP_GENERIC, STEP_FORMAT, *_DONE_ORDER, MAX_PAYLOAD, *names, max_rows)).fetchall(),
-                # The status of every tool step this reader decodes, so a value the host adds
-                # after an update is visible. Other step types and NULL statuses are not read.
+                # The status of every edit and command step this reader verifies, so a value
+                # the host adds after an update is visible. Other tools, other step types and
+                # NULL statuses are not read, so they are not counted.
                 connection.execute(
                     "SELECT status, count(*) FROM steps WHERE step_type = ? AND step_format = ? "
-                    "AND status IS NOT NULL GROUP BY status", (STEP_GENERIC, STEP_FORMAT)).fetchall()), root)
+                    "AND status IS NOT NULL AND ("
+                    + " OR ".join(["instr(substr(step_payload, 1, ?), ?) > 0"] * len(_CENSUS_NAME_TAGS))
+                    + ") GROUP BY status",
+                    (STEP_GENERIC, STEP_FORMAT,
+                     *(v for tag in _CENSUS_NAME_TAGS for v in (CENSUS_NAME_WINDOW, tag)))).fetchall()), root)
         except Unverified:
             continue
         report["conversations_scanned"] += 1

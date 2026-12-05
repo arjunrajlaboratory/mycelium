@@ -127,6 +127,10 @@ def test_app_doctor_warns_on_step_status_values_it_does_not_know(workspace, tmp_
         report = package.doctor(target, workspace=workspace, profile="app")
         assert report["app_edit_records"]["statuses"] == {"3": 1, "5": 1}
         assert "warnings" not in report
+        # A new status on a tool the reader never verifies loses no edit or command: no warning.
+        db.put(5, edit_payload(str(workspace / "a.md"), step=5, name="read_file", status=13))
+        report = package.doctor(target, workspace=workspace, profile="app")
+        assert report["app_edit_records"]["unknown_statuses"] == [] and "warnings" not in report
         db.put(4, edit_payload(str(workspace / "a.md"), step=4, status=13))
         report = package.doctor(target, workspace=workspace, profile="app")
     finally:

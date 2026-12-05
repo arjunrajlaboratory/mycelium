@@ -133,3 +133,20 @@ def test_doctor_census_counts_only_the_tool_steps_the_reader_decodes(db):
     db.db.execute("INSERT INTO steps VALUES (4, 132, NULL, x'', 0, x'', x'')")
     report = store.edit_shape_report()
     assert report["statuses"] == {"3": 1} and report["unknown_statuses"] == []
+
+
+def test_doctor_census_counts_only_edit_and_command_calls(db):
+    """A new status on a tool the reader never verifies (read_file) loses no edit or command,
+    so it is not counted and doctor does not warn; even if its arguments name a counted tool."""
+    repo, db = db
+    target = str(repo / "a.md")
+    db.put(1, edit_payload(target, step=1))
+    db.put(2, command_payload(str(repo), step=2))
+    db.put(3, edit_payload(target, step=3, name="edit_file", status=7))
+    db.put(4, edit_payload(target, step=4, name="read_file", status=13))
+    db.put(5, edit_payload(target, step=5, name="read_file", status=13,
+                           args={"Path": target, "Note": "run_command write_file edit_file"}))
+    report = store.edit_shape_report()
+    assert report["statuses"] == {"3": 2, "7": 1} and report["unknown_statuses"] == []
+    db.put(6, command_payload(str(repo), step=6, status=13, call_id="call-new-status"))
+    assert store.edit_shape_report()["unknown_statuses"] == [13]
