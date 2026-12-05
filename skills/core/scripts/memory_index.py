@@ -68,6 +68,10 @@ def make_canonical_key(tier: str, store_slug: str, stable_id: str) -> str:
     """Build a collision-free `(tier, store, stable_id)` key."""
     return f"{tier.strip().lower()}:{_sanitize_store_slug(store_slug)}:{stable_id}"
 
+# bm25() weights for entries_fts, one per column in schema order: entry_id
+# (UNINDEXED, so 0.0), title, rule_summary, body, tags_expanded, anchors_text.
+FTS_BM25_WEIGHTS = (0.0, 3.0, 2.0, 1.0, 2.0, 2.5)
+
 # Boilerplate ## headings that are document structure, not legacy entries.
 _BOILERPLATE_H2_RE = re.compile(
     r"^(?:"
@@ -285,11 +289,6 @@ _NON_REPLACING_PREFIX_RE = re.compile(
     r"adds?\s+to|refines?|clarifies?|builds?\s+on|related(?:\s+to)?|see\s+also)\b",
     re.IGNORECASE,
 )
-_STATUS_SUPERSEDED_RE = re.compile(
-    r"(?m)^(?:[\s>*-]*\*\*(?:Status(?::\*\*|\*\*\s*:)\s*|\s*Status\s*:\s*)(?:superseded|retracted|obsolete|deprecated|retired)\b|"
-    r".*\[(?:SUPERSEDED|RETRACTED|OBSOLETE)\])",
-    re.IGNORECASE,
-)
 _INACTIVE_STATUS_RE = re.compile(
     r"^(?:(superseded|retracted|obsolete|deprecated|retired)|(rejected|contradicted|invalidated))\b",
     re.IGNORECASE,
@@ -331,11 +330,8 @@ def _parse_authored_status(body_lines: list[str], raw_heading: str = "") -> str:
         return "superseded"
     if raw_heading and re.search(r"\[(?:REJECTED|CONTRADICTED)\]", raw_heading, re.IGNORECASE):
         return "rejected" if re.search(r"\[REJECTED\]", raw_heading, re.IGNORECASE) else "contradicted"
-    body_joined = "\n".join(body_lines)
-    if _STATUS_SUPERSEDED_RE.search(body_joined):
-        return "superseded"
-    if re.search(r"(?m)\[(?:REJECTED|CONTRADICTED)\]", body_joined, re.IGNORECASE):
-        return "rejected" if re.search(r"\[REJECTED\]", body_joined, re.IGNORECASE) else "contradicted"
+    # Body prose and code fences never decide status: a rule that mentions an
+    # "[obsolete]" tag, or shows `**Status**: superseded` in an example, is live.
     return "active"
 
 # Metadata keys skipped when collecting candidate bold fields for rule_summary
@@ -900,6 +896,48 @@ def _summarize_rule(title: str, body: str) -> str:
     return _clip_word(joined, 360)
 
 
+def _read_living_text(path: Path) -> str:
+    """Read a `.living/` source, dropping a leading UTF-8 byte-order mark.
+
+    Editors on Windows add one; left in place it glues to the first line, so a
+    first `### ` heading would not start with `#` and its entry would vanish.
+    """
+    text = path.read_text(encoding="utf-8", errors="replace")
+    return text[1:] if text.startswith("﻿") else text
+
+
+def _blank_html_comments(lines: list[str], fenced_flags: list[bool]) -> list[str]:
+    """Return `lines` with HTML comment text (`<!-- ... -->`) blanked out.
+
+    A comment may span several lines; a retired entry kept inside one for
+    history is not an entry. Line count and fenced lines are unchanged, so
+    `<!--` inside a code fence opens nothing.
+    """
+    out: list[str] = []
+    in_comment = False
+    for line, fenced in zip(lines, fenced_flags):
+        if fenced and not in_comment:
+            out.append(line)
+            continue
+        kept: list[str] = []
+        pos = 0
+        while pos <= len(line):
+            if in_comment:
+                end = line.find("-->", pos)
+                if end < 0:
+                    break
+                in_comment, pos = False, end + 3
+            else:
+                start = line.find("<!--", pos)
+                if start < 0:
+                    kept.append(line[pos:])
+                    break
+                kept.append(line[pos:start])
+                in_comment, pos = True, start + 4
+        out.append("".join(kept))
+    return out
+
+
 def _parse_single_file(
     path: Path | None,
     source_file: str,
@@ -921,8 +959,9 @@ def _parse_single_file(
     amb_suf2: frozenset[str] = tree.get("ambiguous_suffix2", frozenset())
     suf_map: dict[str, str] = tree.get("suffix_to_unique_path", {})
 
-    raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    raw_lines = _read_living_text(path).splitlines()
     fenced_flags = [fenced for _, fenced in fences.mark_fenced(raw_lines)]
+    raw_lines = _blank_html_comments(raw_lines, fenced_flags)
 
     # Pass 1: find all candidate entry header line indices (0-based)
     headers: list[tuple[int, int, str, str]] = []  # (idx, level, raw_heading, id_kind)
@@ -930,7 +969,12 @@ def _parse_single_file(
         if fenced_flags[idx]:
             continue
         s = line.rstrip()
-        if s.startswith("### "):
+        if source_file == "conventions":
+            # Conventions are `## Title` entries, as generate_index and the
+            # SessionStart count read them; a `###` is a subsection of one.
+            if s.startswith("## "):
+                headers.append((idx, 2, s[3:].strip(), "canonical"))
+        elif s.startswith("### "):
             headers.append((idx, 3, s[4:].strip(), "canonical"))
         elif s.startswith("## "):
             heading = s[3:].strip()
@@ -1168,9 +1212,6 @@ def resolve_supersessions(entries: list[dict[str, Any]]) -> None:
         by_source.setdefault(entry["source_file"], []).append(entry)
 
     for entry in entries:
-        if _STATUS_SUPERSEDED_RE.search(entry["body"]):
-            entry["status"] = "superseded"
-
         raw_targets: list[str] = []
         hm = _SUPERSEDES_HEADING_RE.search(entry["raw_heading"])
         if hm:
@@ -1190,7 +1231,18 @@ def resolve_supersessions(entries: list[dict[str, Any]]) -> None:
             if not raw_target or _NEGATION_PREFIX_RE.match(raw_target):
                 continue
 
-            for clause in raw_target.split(";"):
+            # `;` separates references, but a title may contain one (the writer
+            # accepts it): the whole value is one reference when it is exactly
+            # the title of an earlier entry in the same file.
+            clauses = raw_target.split(";")
+            if len(clauses) > 1:
+                whole = re.sub(r"^\[?\d{4}-\d{2}-\d{2}\]?\s*[-:—]*\s*", "", raw_target).strip().casefold()
+                if any(
+                    p["file_order"] < entry["file_order"] and p["title"].casefold() == whole
+                    for p in same_group
+                ):
+                    clauses = [raw_target]
+            for clause in clauses:
                 target = clause.strip().strip("\"'`")
                 if not target or _NON_REPLACING_PREFIX_RE.match(target):
                     continue
@@ -1308,7 +1360,7 @@ def _parse_finding_file(
     prefix = f"F{fidx}"
     relpath = f"findings/{path.name}"
 
-    raw_text = path.read_text(encoding="utf-8", errors="replace")
+    raw_text = _read_living_text(path)
     raw_lines = raw_text.splitlines()
     fenced_flags = [fenced for _, fenced in fences.mark_fenced(raw_lines)]
 
@@ -2533,7 +2585,7 @@ def query_index(
             fts_query = " OR ".join(f'"{t}"' for t in q_terms)
             fts_sql = """
                 SELECT e.*,
-                       -bm25(entries_fts, 3.0, 2.0, 1.0, 2.0, 2.5) AS raw_bm25,
+                       -bm25(entries_fts, {weights}) AS raw_bm25,
                        entries_fts.title AS f_title,
                        entries_fts.rule_summary AS f_rule,
                        entries_fts.body AS f_body,
@@ -2544,7 +2596,7 @@ def query_index(
                 WHERE entries_fts MATCH ?
                 ORDER BY raw_bm25 DESC
                 LIMIT 60
-            """
+            """.format(weights=", ".join(str(w) for w in FTS_BM25_WEIGHTS))
             try:
                 rows = conn.execute(fts_sql, (fts_query,)).fetchall()
             except sqlite3.OperationalError:

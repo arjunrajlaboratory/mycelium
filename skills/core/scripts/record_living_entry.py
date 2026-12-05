@@ -156,6 +156,27 @@ def _refresh_index_if_present(living_dir: Path) -> None:
         pass
 
 
+def _closing_fence(text: str) -> str:
+    """The line that closes a code fence left open at the end of ``text``, or ""."""
+    if text.startswith("﻿"):
+        text = text[1:]
+    fence: fences.Fence | None = None
+    for line in text.splitlines():
+        if fence is not None:
+            if fences.closes(line, fence):
+                fence = None
+            continue
+        fence = fences.opening_fence(line)
+    if fence is None:
+        return ""
+    prefix = "> " * fence.quote_depth
+    prefix += " " * max(0, fence.column - fences.visual_column(prefix))
+    closer = prefix + fence.marker
+    if not fences.closes(closer, fence):  # pragma: no cover - defensive
+        raise ValueError("The file ends inside a code fence that could not be closed; close it, then record again.")
+    return closer
+
+
 def append_in_place(
     target: Path,
     default_header: str,
@@ -205,11 +226,18 @@ def append_in_place(
         if head and not head.endswith("\n"):
             head += "\n"
         has_content = bool((prior + head).strip())
-        # Re-read the true last byte right before writing: something may have
-        # been appended since ``existing`` was read.
+        # Re-read the file right before writing: something may have been
+        # appended since ``existing`` was read.
         size_now = os.fstat(fd).st_size
-        last = os.pread(fd, 1, size_now - 1) if size_now else b""
+        current = os.pread(fd, size_now, 0) if size_now else b""
+        last = current[-1:]
         lead = "\n" if last and last != b"\n" else ""
+        # A code fence left open at the end would swallow the new entry, so it
+        # is closed first. An unclosed fence already runs to the end of the
+        # file, so closing it there changes nothing above it.
+        closer = _closing_fence(current.decode("utf-8", errors="replace"))
+        if closer:
+            lead += f"{closer}\n"
         separator = "\n" if has_content else ""
         data = f"{lead}{head}{separator}{block.rstrip()}\n".encode("utf-8")
         view = memoryview(data)
@@ -475,8 +503,12 @@ def record_finding(
     use_date = _validate_date(date or _today_utc())
 
     def _cell(val: str, fallback: str = "-") -> str:
-        s = re.sub(r"\s+", " ", val).strip().replace("|", "/")
-        return s or fallback
+        # The fallback is escaped too: a `|` in it would split the table row.
+        for raw in (val, fallback):
+            s = re.sub(r"\s+", " ", raw).strip().replace("|", "/")
+            if s:
+                return s
+        return "-"
 
     c_claim = _clean_line(claim, "--claim")
     c_imp = _clean_line(implications, "--implications")
@@ -538,6 +570,52 @@ def record_finding(
         "line_no": start_line,
         "status": status,
     }
+
+
+_PRIVATE_GLOBAL_REASONS = {
+    "absolute_path": "it names a filesystem path or a non-public URL",
+    "names_a_project": "it names this project",
+}
+
+
+def _current_project_names(start: Path) -> list[str]:
+    """Names of the projects around ``start``: every enclosing directory with a
+    `.living/`, and the main checkout of a worktree among them."""
+    import federated_recall as fr
+
+    names: list[str] = []
+    home = Path.home().resolve()
+    here = start.resolve()
+    for directory in (here, *here.parents):
+        if directory == home:
+            break
+        if not (directory / ".living").is_dir():
+            continue
+        names.append(directory.name)
+        main = fr._claude_worktree_main(directory)
+        if main is not None:
+            names.append(main.name)
+        common = fr._git_common_dir(directory)
+        if common is not None and common.name == ".git":
+            names.append(common.parent.name)
+    return list(dict.fromkeys(n for n in names if n))
+
+
+def refuse_private_global_text(fields: list[str], project_names: list[str]) -> None:
+    """Raise ValueError when text bound for the shared global store names a
+    filesystem path, a non-public URL or one of ``project_names``.
+
+    The same check promotion applies (federated_recall), so an entry an agent
+    writes directly cannot carry what a promoted one may not.
+    """
+    import federated_recall as fr
+
+    reason = fr._private_text_reason("\n".join(f for f in fields if f), project_names)
+    if reason:
+        raise ValueError(
+            f"refusing to write to the global store: {_PRIVATE_GLOBAL_REASONS.get(reason, reason)} "
+            f"({reason}). Describe the pattern and its evidence generically, then record again."
+        )
 
 
 def record_global_learning(
@@ -951,6 +1029,12 @@ def main() -> None:
             if not res["valid"] or (args.strict and res["warning_count"] > 0):
                 sys.exit(1)
         elif args.cmd == "global":
+            # Agents write the shared store through this command, so it refuses
+            # what promotion refuses before anything is written.
+            refuse_private_global_text(
+                [args.title, args.what, args.evidence, args.when_useful, args.scope, args.promoted_by, *args.tags],
+                _current_project_names(Path.cwd()),
+            )
             res = record_global_learning(
                 args.global_dir,
                 domain=args.domain,
