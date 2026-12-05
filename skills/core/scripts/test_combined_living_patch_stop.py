@@ -274,3 +274,54 @@ def test_run_after_a_subproject_combined_patch_needs_an_update(tmp_path):
     _run(repo, sid, 1, sub, script="work.py")
     res = _stop(repo, sid, sub)
     assert res.get("decision") == "block", res
+
+
+# --- Notes folders are matched by identity, not spelling -------------------
+
+
+def _case_insensitive(folder: Path) -> bool:
+    probe = folder / "case-probe"
+    probe.write_text("")
+    try:
+        return (folder / "CASE-PROBE").exists()
+    finally:
+        probe.unlink()
+
+
+def test_subproject_notes_spelled_in_another_case_count(tmp_path):
+    """On a case-insensitive volume, ``Sub/.living/`` is the session's own
+    ``sub/.living/``: the baseline records one spelling, the patch may use the
+    other, and realpath keeps whichever spelling it was given."""
+    if not _case_insensitive(tmp_path):
+        pytest.skip("the temporary filesystem is case-sensitive")
+    repo = _repo(tmp_path)
+    sub, _ = _projects(repo)
+    sid = "sub-other-case"
+    _start(repo, sid, sub)
+    _patch(repo, sid, {"work.py": "x = 1",
+                       str(repo / "Sub" / ".living" / "learnings.md"):
+                           "- 2026-12-05: x starts at 1."}, sub)
+    res = _stop(repo, sid, sub)
+    assert res.get("decision") is None, res
+
+
+def test_sibling_differing_only_in_case_does_not_count(tmp_path):
+    """On a case-sensitive volume, ``Sub`` beside ``sub`` is another project:
+    its notes are no reflection for the session's work."""
+    if _case_insensitive(tmp_path):
+        pytest.skip("the temporary filesystem is case-insensitive")
+    repo = _repo(tmp_path)
+    sub, _ = _projects(repo)
+    sibling = repo / "Sub" / ".living"
+    sibling.mkdir(parents=True)
+    (sibling / "learnings.md").write_text("# Learnings\n")
+    git = ["git", "-C", str(repo), "-c", "user.email=t@e.invalid", "-c", "user.name=t"]
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "case sibling"], check=True)
+    _backdate_notes(repo)
+    sid = "case-sibling"
+    _start(repo, sid, sub)
+    _patch(repo, sid, {"work.py": "x = 1",
+                       str(sibling / "learnings.md"): "- an unrelated project's note"}, sub)
+    res = _stop(repo, sid, sub)
+    assert res.get("decision") == "block", res

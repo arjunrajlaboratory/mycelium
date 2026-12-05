@@ -244,11 +244,19 @@ call_wrote_stop_notes() {
     roots=$(python3 "$SESSION_CHANGES_HELPER" nested-living-roots \
       --repo-root "$REPO_ROOT" --baseline "$baseline" 2>/dev/null) || roots=""
   fi
+  local folder=""
   for path in "${CALL_REFLECTION_PATHS[@]}"; do
     [[ "$path" =~ $LIVING_REFLECTION_AT_ROOT_RE ]] && return 0
+    # The folder holding this call's .living/, compared with each recorded
+    # folder by filesystem identity (-ef), not spelling: on a case-insensitive
+    # volume `Sub/.living` is `sub/.living`, and realpath keeps the spelling
+    # it was given. Distinct folders stay distinct whatever their names.
+    folder=${path%%/.living/*}
+    [[ "$folder" != "$path" && -n "$folder" ]] || continue
+    [[ "${path#"$folder/"}" =~ $LIVING_REFLECTION_AT_ROOT_RE ]] || continue
     while IFS= read -r root; do
-      [[ -n "$root" && "$path" == "$root/"* ]] || continue
-      [[ "${path#"$root/"}" =~ $LIVING_REFLECTION_AT_ROOT_RE ]] && return 0
+      [[ -n "$root" ]] || continue
+      [[ "$REPO_ROOT/$folder/.living" -ef "$REPO_ROOT/$root/.living" ]] && return 0
     done <<<"$roots"
   done
   return 1
