@@ -124,7 +124,7 @@ def test_hook_does_nothing_in_an_opted_out_repo(repo: Path) -> None:
     assert not (repo / ".mycelium" / "recall-ledger.json").exists()
 
 
-def test_router_honours_the_opt_out_and_drops_a_stale_sentinel(repo: Path) -> None:
+def test_router_honours_the_opt_out_and_writes_nothing(repo: Path) -> None:
     """The Python router checks too (the shell check only saves starting it)."""
     (repo / ".living" / "active-recall.json").write_text('{"active_recall": false}\n', encoding="utf-8")
     (repo / ".mycelium").mkdir(exist_ok=True)
@@ -133,7 +133,7 @@ def test_router_honours_the_opt_out_and_drops_a_stale_sentinel(repo: Path) -> No
     res = ar.run_active_recall({"hook_event_name": "UserPromptSubmit", "session_id": "s-r",
                                 "cwd": str(repo), "prompt": PROMPT})
     assert res["status"] == "disabled_by_repo" and res["hook_output"] is None
-    assert not sentinel.exists()
+    assert sentinel.read_text(encoding="utf-8") == "{}\n"  # left to uninstall-hooks
     assert not (repo / ".mycelium" / "sessions").exists()
 
 

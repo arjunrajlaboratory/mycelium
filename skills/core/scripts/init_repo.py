@@ -809,6 +809,7 @@ ACTIVE_RECALL_HOOK_TIMEOUT_SECONDS = 15
 # Written by `active_recall.py uninstall-hooks` (off) and `install-hooks` (on);
 # active_recall.repo_opted_out reads the same file with the same rule.
 ACTIVE_RECALL_SETTINGS = Path(".living") / "active-recall.json"
+ACTIVE_RECALL_SETTINGS_MAX_BYTES = 4096  # read no further; larger is malformed (off)
 
 
 def active_recall_opted_out(target_dir: Path) -> bool:
@@ -823,7 +824,11 @@ def active_recall_opted_out(target_dir: Path) -> bool:
             return False
         if path.is_symlink() or not path.is_file():
             return True
-        data = json.loads(path.read_text(encoding="utf-8"))
+        with path.open("rb") as fh:
+            raw = fh.read(ACTIVE_RECALL_SETTINGS_MAX_BYTES + 1)
+        if len(raw) > ACTIVE_RECALL_SETTINGS_MAX_BYTES:
+            return True  # far too large for the choice: malformed, so off
+        data = json.loads(raw.decode("utf-8"))
     except (OSError, ValueError):
         return True
     return not (isinstance(data, dict) and data.get("active_recall") is True)

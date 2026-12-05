@@ -78,16 +78,25 @@ if [[ "$INPUT" =~ \"(hook_event_name|event|hookEventName)\"[[:space:]]*:[[:space
   fi
 fi
 
-# A repository that recorded an opt-out (`.living/active-recall.json` without
-# `"active_recall": true`, written by `active_recall.py uninstall-hooks`) gets
-# nothing, without starting Python. Codex and Antigravity run this hook from
+# A repository that recorded an opt-out (`.living/active-recall.json` as
+# `active_recall.py uninstall-hooks` writes it) gets nothing, without starting
+# Python. Codex and Antigravity run this hook from
 # the plugin, so a repository cannot unregister it there. The walk mirrors the
 # Python router's (payload cwd, else $PWD; nearest real .living/, stopping at
 # .git), and the router checks the same file, so this only saves the start.
+#
+# Returns 0 (skip) only for a file whose text, whitespace removed, is exactly
+# `{"active_recall":false}`, read at most 4 KB. Anything else (true, other
+# keys, escapes, a link, a directory, a larger file) returns 1 and the router
+# decides. A relative start is taken against $PWD, as the router takes it, and
+# the walk stops when a parent no longer changes, so it always ends.
 _repo_opted_out() {
   local dir="$1"
   local parent=""
   local cfg=""
+  local text=""
+  [[ -n "$dir" ]] || return 1
+  [[ "$dir" == /* ]] || dir="$PWD/$dir"
   while [[ "$dir" == */ && "$dir" != "/" ]]; do
     dir="${dir%/}"
   done
@@ -97,12 +106,12 @@ _repo_opted_out() {
     fi
     if [[ -d "$dir/.living" ]]; then
       cfg="$dir/.living/active-recall.json"
-      [[ -e "$cfg" || -L "$cfg" ]] || return 1
-      if [[ -f "$cfg" && ! -L "$cfg" ]] \
-        && tr -d '[:space:]' < "$cfg" 2>/dev/null | grep -Fq '"active_recall":true'; then
-        return 1
-      fi
-      return 0
+      [[ -f "$cfg" && ! -L "$cfg" ]] || return 1
+      IFS= read -r -d '' -n 4097 text < "$cfg" 2>/dev/null || true
+      (( ${#text} <= 4096 )) || return 1
+      text="${text//[[:space:]]/}"
+      [[ "$text" == '{"active_recall":false}' ]] && return 0
+      return 1
     fi
     if [[ -e "$dir/.git" || -L "$dir/.git" ]]; then
       return 1
@@ -110,6 +119,7 @@ _repo_opted_out() {
     [[ "$dir" == "/" ]] && return 1
     parent="${dir%/*}"
     [[ -n "$parent" ]] || parent="/"
+    [[ "$parent" != "$dir" ]] || return 1
     dir="$parent"
   done
   return 1

@@ -181,14 +181,17 @@ ACTIVE_RECALL_SETTINGS_REL = Path(".living") / "active-recall.json"
 ACTIVE_RECALL_HOOK_TIMEOUT_SECONDS = 15
 # The hook's own lock waits: short, and a wait that runs out skips that work (fail open).
 HOOK_LOCK_TIMEOUT_SECONDS = 2.0
+# The choice file is a few bytes; a larger one is read no further and counts as malformed.
+ACTIVE_RECALL_SETTINGS_MAX_BYTES = 4096
 
 
 def repo_opted_out(repo_root: Path) -> bool:
     """True when the repository has opted out of active recall.
 
     Absent `.living/active-recall.json`: on (the default). `{"active_recall": true}`:
-    on. Anything else there (false, another value, malformed, unreadable, a link) is
-    off: a file in that place means someone chose.
+    on. Anything else there (false, another value, malformed, unreadable, a link,
+    larger than ACTIVE_RECALL_SETTINGS_MAX_BYTES) is off: a file in that place means
+    someone chose. At most that many bytes are read, since every hook reads it.
     """
     path = repo_root / ACTIVE_RECALL_SETTINGS_REL
     try:
@@ -196,20 +199,44 @@ def repo_opted_out(repo_root: Path) -> bool:
             return False
         if path.is_symlink() or not path.is_file():
             return True
-        data = json.loads(path.read_text(encoding="utf-8"))
+        with path.open("rb") as fh:
+            raw = fh.read(ACTIVE_RECALL_SETTINGS_MAX_BYTES + 1)
+        if len(raw) > ACTIVE_RECALL_SETTINGS_MAX_BYTES:
+            sys.stderr.write(
+                f"active_recall: {path} is larger than {ACTIVE_RECALL_SETTINGS_MAX_BYTES} bytes; "
+                "treating it as malformed (active recall off)\n"
+            )
+            return True
+        data = json.loads(raw.decode("utf-8"))
     except (OSError, ValueError):
         return True
     return not (isinstance(data, dict) and data.get("active_recall") is True)
 
 
+def _preflight_choice_target(repo_root: Path) -> bool:
+    """Check the choice file can be written before anything else is.
+
+    Returns False when there is no real `.living/` (nothing will be recorded); raises
+    LockError for a linked `.living/` or a choice path that is a link or not a file.
+    """
+    living = repo_root / ".living"
+    if living.is_symlink():
+        raise LockError(f"Refusing symlinked .living directory: {living}")
+    if not living.is_dir():
+        return False
+    path = repo_root / ACTIVE_RECALL_SETTINGS_REL
+    if path.is_symlink():
+        raise LockError(f"Refusing symlinked active-recall settings: {path}")
+    if path.exists() and not path.is_file():
+        raise LockError(f"Refusing non-file active-recall settings: {path}")
+    return True
+
+
 def record_repo_choice(repo_root: Path, *, enabled: bool) -> Path:
     """Record the repository's active-recall choice (atomic; refuses links)."""
     path = repo_root / ACTIVE_RECALL_SETTINGS_REL
-    living = repo_root / ".living"
-    if living.is_symlink() or not living.is_dir():
-        raise LockError(f"Refusing to record active-recall choice without a real .living/: {living}")
-    if path.is_symlink():
-        raise LockError(f"Refusing symlinked active-recall settings: {path}")
+    if not _preflight_choice_target(repo_root):
+        raise LockError(f"Refusing to record active-recall choice without a real .living/: {repo_root}")
     atomic_write_text(path, json.dumps({"active_recall": enabled}, indent=2) + "\n", root=repo_root)
     return path
 
@@ -918,6 +945,45 @@ _OUTPUT_PLACE_MAKERS = frozenset({"mkdir", "tee"})
 _OUT_REDIRECT_OPS = frozenset({">", ">>", ">|"})
 
 
+_OPERATOR_MASK = {c: chr(0xE000 + i) for i, c in enumerate(";&|<>\n")}
+_OPERATOR_UNMASK = {v: k for k, v in _OPERATOR_MASK.items()}
+
+
+def _mask_quoted_operators(text: str) -> str:
+    """Replace `; & | < >` and newlines inside quotes, or escaped by a backslash, with
+    private-use characters, so the lexer reads them as part of a word, never as operators.
+    """
+    out: list[str] = []
+    quote = ""
+    i = 0
+    while i < len(text):
+        c = text[i]
+        if quote == "'":
+            out.append(_OPERATOR_MASK.get(c, c))
+            if c == "'":
+                quote = ""
+        elif c == "\\" and i + 1 < len(text):
+            nxt = text[i + 1]
+            out.append(c)
+            out.append(_OPERATOR_MASK.get(nxt, nxt))
+            i += 2
+            continue
+        elif quote == '"':
+            out.append(_OPERATOR_MASK.get(c, c))
+            if c == '"':
+                quote = ""
+        else:
+            out.append(c)
+            if c in "'\"":
+                quote = c
+        i += 1
+    return "".join(out)
+
+
+def _unmask_operators(tok: str) -> str:
+    return "".join(_OPERATOR_UNMASK.get(c, c) for c in tok) if tok else tok
+
+
 def _redirect_segments(command: str) -> list[tuple[list[str], list[tuple[str, str]], bool]]:
     """Split a command into simple commands for redirect analysis.
 
@@ -928,12 +994,16 @@ def _redirect_segments(command: str) -> list[tuple[list[str], list[tuple[str, st
     """
     flat = _strip_heredoc_bodies(_join_line_continuations(command), keep_opener_tail=True)
     try:
-        lexer = shlex.shlex(flat, posix=True, punctuation_chars=";&|<>\n")
+        lexer = shlex.shlex(_mask_quoted_operators(flat), posix=True, punctuation_chars=";&|<>\n")
         lexer.whitespace = " \t\r"
         lexer.whitespace_split = True
         toks = list(lexer)
     except ValueError:
         return []
+    # Operators are classified on the masked tokens (a quoted or escaped `|` is a word);
+    # words and redirect targets then get their own text back.
+    is_op = [bool(tok) and all(c in ";&|<>\n" for c in tok) for tok in toks]
+    toks = [_unmask_operators(tok) for tok in toks]
     out: list[tuple[list[str], list[tuple[str, str]], bool]] = []
     words: list[str] = []
     redirs: list[tuple[str, str]] = []
@@ -952,11 +1022,11 @@ def _redirect_segments(command: str) -> list[tuple[list[str], list[tuple[str, st
     i = 0
     while i < len(toks):
         tok = toks[i]
-        if tok and all(c in ";&|\n" for c in tok):
+        if is_op[i] and all(c in ";&|\n" for c in tok):
             close(tok)
             i += 1
             continue
-        if tok and all(c in "<>&|" for c in tok):
+        if is_op[i] and all(c in "<>&|" for c in tok):
             target = toks[i + 1] if i + 1 < len(toks) else ""
             op = tok
             if tok in _OUT_REDIRECT_OPS and words and re.fullmatch(r"\d+", words[-1]):
@@ -2568,14 +2638,8 @@ def run_active_recall(
     if repo_root is None:
         return {"status": "not_mycelium_repo", "hook_output": None, "elapsed_ms": 0.0}
     if repo_opted_out(repo_root):
-        # Recorded opt-out: do nothing. Drop a recovery sentinel left from before it,
-        # so the shell fast path stops starting Python for it.
-        sentinel = repo_root / PENDING_SENTINEL_REL
-        try:
-            if sentinel.is_file() and not sentinel.is_symlink() and not (repo_root / ".mycelium").is_symlink():
-                sentinel.unlink()
-        except OSError:
-            pass
+        # Recorded opt-out: read-only, before any write on any hook path. A leftover
+        # recovery sentinel is cleared only by the explicit `uninstall-hooks`.
         return {"status": "disabled_by_repo", "hook_output": None, "elapsed_ms": 0.0}
 
     parsed = parse_hook_payload(payload, event_override=event_override, repo_root=repo_root)
@@ -2995,6 +3059,9 @@ def install_hooks(repo_root: Path, hooks_dir: Path | None = None) -> dict[str, A
     """Idempotently register `mycelium-active-recall.sh` in `.claude/settings.local.json`."""
     repo_root = repo_root.resolve()
     settings_path = _check_claude_settings_safety(repo_root)
+    choice_path = repo_root / ACTIVE_RECALL_SETTINGS_REL
+    if choice_path.exists() or choice_path.is_symlink():
+        _preflight_choice_target(repo_root)  # before the first write, so nothing is half done
     settings_path.parent.mkdir(parents=True, exist_ok=True)
     if settings_path.parent.is_symlink() or settings_path.is_symlink():
         raise LockError(f"Refusing symlinked Claude hook settings path: {settings_path}")
@@ -3091,6 +3158,9 @@ def uninstall_hooks(repo_root: Path) -> dict[str, Any]:
     """
     repo_root = repo_root.resolve()
     settings_path = _check_claude_settings_safety(repo_root)
+    # Check where the choice goes before the first write, so a bad target leaves
+    # the settings untouched instead of a half-done uninstall.
+    _preflight_choice_target(repo_root)
     if not settings_path.exists():
         return {"settings_path": str(settings_path), "removed": 0, "recorded_choice": _record_opt_out(repo_root)}
 
@@ -3156,6 +3226,15 @@ def reset_session_for_compaction(
                 "session_id": sid or "shared",
             }
         resolved_root = raw_root.resolve()
+        if repo_opted_out(resolved_root):
+            # Every compaction caller (Claude/Codex SessionStart, Antigravity) lands
+            # here: an opted-out repository's state is never rewritten.
+            return {
+                "status": "noop",
+                "reason": "opted_out",
+                "repo_root": str(resolved_root),
+                "session_id": sid or "shared",
+            }
         base = resolved_root / ".mycelium"
         if base.is_symlink() or not base.is_dir():
             return {
