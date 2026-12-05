@@ -2095,8 +2095,29 @@ def apply_promotions(
 _STATUS_PREFIX_RE = re.compile(r"^(\s*(?:[-*]\s*)?)(?=\*\*)")
 
 
-def _atomic_write_bytes(target: Path, content: bytes, *, root: Path) -> None:
-    """Replace one existing regular file atomically with exact bytes, keeping its mode."""
+class _ConcurrentChange(Exception):
+    """The file changed between our read and our replace; redo the edit."""
+
+
+def _file_state(path: Path) -> tuple[int, int, str]:
+    """(size, mtime_ns, sha256) of a file, for detecting a write we did not make."""
+    st = os.lstat(path)
+    return st.st_size, st.st_mtime_ns, hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _atomic_write_bytes(
+    target: Path,
+    content: bytes,
+    *,
+    root: Path,
+    expect: tuple[int, int, str] | None = None,
+) -> None:
+    """Replace one existing regular file atomically with exact bytes, keeping its mode.
+
+    With ``expect`` (the state read before the edit), the file is checked again
+    after the replacement is fully written and right before the rename; if it
+    changed, nothing is replaced and ``_ConcurrentChange`` is raised.
+    """
     target = Path(os.path.abspath(target))
     preflight_target(target, Path(os.path.abspath(root)))
     st = os.lstat(target)
@@ -2109,6 +2130,8 @@ def _atomic_write_bytes(target: Path, content: bytes, *, root: Path) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(temporary, stat.S_IMODE(st.st_mode))
+        if expect is not None and _file_state(target) != expect:
+            raise _ConcurrentChange(str(target))
         os.replace(temporary, target)
         directory_fd = os.open(target.parent, os.O_RDONLY)
         try:
@@ -2123,6 +2146,9 @@ def _atomic_write_bytes(target: Path, content: bytes, *, root: Path) -> None:
         raise
 
 
+_REWRITE_ATTEMPTS = 5
+
+
 def _rewrite_status_lines(fpath: Path, changes: list[tuple[dict[str, Any], str]], lock_root: Path) -> None:
     """Set the Status of exactly these entries (located by heading line), nothing else.
 
@@ -2133,12 +2159,30 @@ def _rewrite_status_lines(fpath: Path, changes: list[tuple[dict[str, Any], str]]
     any `#`/`##` section heading. Every other byte round-trips: line terminators
     (including U+2028 and form feed) and bytes that are not valid UTF-8.
     """
-    data = fpath.read_bytes()
+    # Agents append to these files outside the lock (``printf >>``). Redo the
+    # edit on fresh bytes when the file changed between our read and the rename.
+    for _attempt in range(_REWRITE_ATTEMPTS):
+        before = os.lstat(fpath)
+        data = fpath.read_bytes()
+        expect = (before.st_size, before.st_mtime_ns, hashlib.sha256(data).hexdigest())
+        out = _status_rewrite(data, changes)
+        if out is None or out == data:
+            return
+        try:
+            _atomic_write_bytes(fpath, out, root=lock_root, expect=expect)
+            return
+        except _ConcurrentChange:
+            continue
+    raise RuntimeError(f"{fpath} kept changing during triage; retry later")
+
+
+def _status_rewrite(data: bytes, changes: list[tuple[dict[str, Any], str]]) -> bytes | None:
+    """Return ``data`` with the requested Status lines set, or None if unmappable."""
     text = data.decode("utf-8", errors="surrogateescape")
     texts, ends = _split_keep_terminators(text)
     view = _global_reader_lines(data)
     if len(view) != len(texts):
-        return  # cannot map the parser's lines onto the file's bytes; refuse to write
+        return None  # cannot map the parser's lines onto the file's bytes; refuse to write
     dominant = "\r\n" if text.count("\r\n") * 2 > text.count("\n") else "\n"
     fenced = [f for _, f in fences.mark_fenced(view)]
     h3 = _global_h3_indices(view)
@@ -2178,9 +2222,7 @@ def _rewrite_status_lines(fpath: Path, changes: list[tuple[dict[str, Any], str]]
             new_end = ""
         texts.insert(ins, new_text)
         ends.insert(ins, new_end)
-    out = "".join(t + e for t, e in zip(texts, ends)).encode("utf-8", errors="surrogateescape")
-    if out != data:
-        _atomic_write_bytes(fpath, out, root=lock_root)
+    return "".join(t + e for t, e in zip(texts, ends)).encode("utf-8", errors="surrogateescape")
 
 
 def _entry_ref(e: dict[str, Any]) -> dict[str, Any]:
