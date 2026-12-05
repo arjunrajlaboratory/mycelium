@@ -683,10 +683,16 @@ def credit_shape(command: str) -> str:
 
 
 def _collapse_unquoted_ws(text: str) -> str:
-    """Collapse whitespace between shell words; quoted text is kept byte for byte."""
+    """Collapse whitespace between shell words; quoted text is kept byte for byte.
+
+    An unquoted newline ends a command like `;` does, so a whitespace run that holds
+    one collapses to a newline, never a space (`check.py\\ntrue` runs two commands,
+    `check.py true` one).
+    """
     out: list[str] = []
     quote = ""
     pending_space = False
+    pending_newline = False
     i = 0
     while i < len(text):
         c = text[i]
@@ -700,10 +706,13 @@ def _collapse_unquoted_ws(text: str) -> str:
                 quote = ""
         elif c.isspace():
             pending_space = True
+            if c in "\n\r":
+                pending_newline = True
         else:
             if pending_space and out:
-                out.append(" ")
+                out.append("\n" if pending_newline else " ")
             pending_space = False
+            pending_newline = False
             out.append(c)
             if c == "\\" and i + 1 < len(text):
                 out.append(text[i + 1])
@@ -730,7 +739,7 @@ def _identity_text(command: str) -> str:
         parts.append(_collapse_unquoted_ws(joined[pos:]))
         return "".join(p for p in parts).strip()
     except (ValueError, IndexError):
-        return " ".join(joined.split())
+        return _collapse_unquoted_ws(joined).strip()
 
 
 def command_identity(

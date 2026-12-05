@@ -187,3 +187,17 @@ def test_successful_write_still_counts_as_a_fix(repo: Path) -> None:
     _write_then(repo, sid, "printf 'a = 2\\n' > src/config.ini", ok=True)
     _pre(repo, sid, SCORE)
     assert _pass(repo, sid, SCORE)["status"] == "verified_crash_resolved"
+
+
+# --- D. An unquoted newline separates commands, so it is not a space --------------------
+
+
+def test_newline_and_space_give_different_identities(repo: Path) -> None:
+    ident = lambda c: ar.command_identity(c, repo, repo)  # noqa: E731
+    assert ident("python3 check.py\ntrue") != ident("python3 check.py true")
+    # Spacing around the newline is still normalized.
+    assert ident("python3  check.py \n\n  true") == ident("python3 check.py\ntrue")
+    # A quoted newline is kept verbatim, as before.
+    assert ident("echo 'a\nb'") != ident("echo 'a b'")
+    # A line continuation is still a space.
+    assert ident("python3 check.py \\\n  --fast") == ident("python3 check.py --fast")
