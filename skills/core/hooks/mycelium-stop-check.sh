@@ -176,8 +176,9 @@ mycelium_stop_reopen_for_unrecorded_work() {
 # status changes. On an accepted Stop the router's recall advisory (lessons
 # paused or due for structural hardening), which Claude shows from its own
 # Stop registration, is kept in _MYCELIUM_AR_ADVISORY as one line of at most
-# 600 characters for mycelium_emit_accepted_stop; other exits have already
-# written their output, so theirs is dropped.
+# 600 characters for mycelium_emit_accepted_stop, together with any advisory a
+# non-accepting Stop of the same session kept (other exits have already
+# written their output, so theirs waits for the next accepted Stop).
 _MYCELIUM_AR_STOP_DONE=""
 _MYCELIUM_AR_ADVISORY=""
 _mycelium_codex_active_recall_stop() {
@@ -196,30 +197,95 @@ _mycelium_codex_active_recall_stop() {
   fi
   [[ -n "$_target_root" && -d "$_target_root/.living" && ! -L "$_target_root/.living" ]] || return 0
   local _shared="${MYCELIUM_SHARED_STATE_DIR:-$_target_root/.mycelium}"
+  local _ar_out="" _ar_msg="" _pending="" _saved=""
   if [[ -f "$_shared/active-recall-state.json" ]] || compgen -G "$_shared/sessions/*/active-recall-state.json" >/dev/null 2>&1; then
-    if (( _accepted )); then
-      local _ar_out="" _ar_msg=""
-      _ar_out=$(
-        cd "$_target_root" 2>/dev/null || true
-        printf '%s' "${INPUT:-}" | MYCELIUM_STOP_ACCEPTED=1 "$_ar_hook" 2>/dev/null | head -c 8192
-      ) || true
-      if [[ -n "$_ar_out" ]]; then
-        _ar_msg=$(printf '%s' "$_ar_out" | mycelium_json_get_optional_string systemMessage 2>/dev/null) \
-          || _ar_msg=""
-        _ar_msg=${_ar_msg//$'\r'/ }
-        _ar_msg=${_ar_msg//$'\n'/ }
-        # The router budgets it to 600 characters; never cut one mid-character.
-        if (( ${#_ar_msg} <= 2400 )); then
-          _MYCELIUM_AR_ADVISORY="$_ar_msg"
-        fi
-      fi
-    else
-      (
-        cd "$_target_root" 2>/dev/null || true
-        printf '%s' "${INPUT:-}" | MYCELIUM_STOP_ACCEPTED="$_accepted" "$_ar_hook" >/dev/null 2>&1 || true
-      ) || true
+    _ar_out=$(
+      cd "$_target_root" 2>/dev/null || true
+      printf '%s' "${INPUT:-}" | MYCELIUM_STOP_ACCEPTED="$_accepted" "$_ar_hook" 2>/dev/null | head -c 8192
+    ) || true
+    if [[ -n "$_ar_out" ]]; then
+      _ar_msg=$(printf '%s' "$_ar_out" | mycelium_json_get_optional_string systemMessage 2>/dev/null) \
+        || _ar_msg=""
+      _ar_msg=${_ar_msg//$'\r'/ }
+      _ar_msg=${_ar_msg//$'\n'/ }
+      # The router budgets it to 600 characters; never cut one mid-character.
+      (( ${#_ar_msg} <= 2400 )) || _ar_msg=""
     fi
   fi
+  _pending=$(_mycelium_ar_pending_file "$_shared") || _pending=""
+  if (( _accepted )); then
+    if [[ -n "$_pending" ]]; then
+      _saved=$(_mycelium_ar_take_pending "$_pending") || _saved=""
+    fi
+    _MYCELIUM_AR_ADVISORY=$(_mycelium_ar_merge_lines "$_saved" "$_ar_msg") || _MYCELIUM_AR_ADVISORY=""
+  elif [[ -n "$_ar_msg" && -n "$_pending" ]]; then
+    _mycelium_ar_save_pending "$_pending" "$_ar_msg" || true
+  fi
+  return 0
+}
+
+# A recall advisory from a Stop that did not accept is kept for the same
+# session's next accepted Stop: the router speaks on a turn's first Stop, which
+# Codex often blocks, and the retry (stop_hook_active) gets none. One regular
+# file per session id under recall-advisory-pending/, at most two distinct
+# lines of 2400 characters, replaced through a temporary file and deleted when
+# an accepted Stop takes it. Files untouched for 7 days are pruned. Session
+# ids outside [A-Za-z0-9._-]{1,128} keep nothing. Each helper fails open.
+_mycelium_ar_pending_file() {
+  local shared="$1" sid="${HOST_SESSION_ID:-}"
+  [[ "$sid" =~ ^[A-Za-z0-9._-]{1,128}$ && "$sid" != "." && "$sid" != ".." ]] || return 1
+  [[ -d "$shared" && ! -L "$shared" ]] || return 1
+  printf '%s/recall-advisory-pending/%s.txt' "$shared" "$sid"
+}
+# _mycelium_ar_read_pending FILE: print a kept advisory (nothing if the file
+# is not a regular file or is over the bound).
+_mycelium_ar_read_pending() {
+  local file="$1" saved=""
+  [[ -f "$file" && ! -L "$file" && -d "${file%/*}" && ! -L "${file%/*}" ]] || return 0
+  saved=$(head -c 4803 -- "$file" 2>/dev/null) || saved=""
+  (( ${#saved} <= 4801 )) || saved=""
+  printf '%s' "$saved"
+}
+_mycelium_ar_take_pending() {
+  local file="$1"
+  _mycelium_ar_read_pending "$file"
+  [[ -L "$file" || -d "$file" ]] || rm -f -- "$file" 2>/dev/null || true
+  return 0
+}
+# _mycelium_ar_merge_lines TEXT...: the last two distinct non-empty lines of
+# TEXT..., in order, joined by newlines.
+_mycelium_ar_merge_lines() {
+  local text="" line="" seen="" out=() duplicate
+  for text in "$@"; do
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      [[ -n "$line" && ${#line} -le 2400 ]] || continue
+      duplicate=0
+      for seen in ${out[@]+"${out[@]}"}; do
+        if [[ "$seen" == "$line" ]]; then duplicate=1; fi
+      done
+      if (( ! duplicate )); then out+=("$line"); fi
+    done <<< "$text"
+  done
+  if (( ${#out[@]} > 2 )); then
+    out=("${out[@]:${#out[@]}-2}")
+  fi
+  local IFS=$'\n'
+  printf '%s' "${out[*]:-}"
+}
+_mycelium_ar_save_pending() {
+  local file="$1" message="$2" dir="" merged="" tmp=""
+  dir="${file%/*}"
+  [[ ! -L "$dir" ]] || return 0
+  mkdir -p -- "$dir" 2>/dev/null || return 0
+  [[ -d "$dir" && ! -L "$dir" && ! -d "$file" ]] || return 0
+  find "$dir" -maxdepth 1 -type f -name '*.txt' -mtime +7 -exec rm -f {} + 2>/dev/null || true
+  merged=$(_mycelium_ar_merge_lines "$(_mycelium_ar_read_pending "$file")" "$message") || return 0
+  [[ -n "$merged" ]] || return 0
+  tmp=$(mktemp "$dir/.pending.XXXXXX" 2>/dev/null) || return 0
+  if printf '%s\n' "$merged" > "$tmp" 2>/dev/null && mv -f -- "$tmp" "$file" 2>/dev/null; then
+    return 0
+  fi
+  rm -f -- "$tmp" 2>/dev/null || true
   return 0
 }
 
@@ -262,8 +328,9 @@ fi
 # Release whatever the state call takes even if this hook is killed while it
 # waits: the lifecycle lock is recorded before any wait for the session lock.
 # Both releases do nothing for a lock that was never taken. Recall attribution
-# runs after them, so it never holds up another lifecycle hook.
-trap 'mycelium_release_session_lock; mycelium_release_stop_lock; _mycelium_codex_active_recall_stop' EXIT
+# runs after them, so it never holds up another lifecycle hook. The note-cache
+# lock (mycelium_emit_accepted_stop) is released too if the hook dies holding it.
+trap '${_MYCELIUM_NOTE_CACHE_LOCK:+mycelium_release_note_cache_lock}; mycelium_release_session_lock; mycelium_release_stop_lock; _mycelium_codex_active_recall_stop' EXIT
 if ! mycelium__state "$REPO_ROOT" "$INPUT" "${_STOP_OPS[@]}"; then
   _STOP_FAILED="$MYCELIUM__STATE_FAILED"
   mycelium__state_release_held
@@ -534,6 +601,14 @@ mycelium_emit_accepted_stop() {
   else
     return 0
   fi
+  [[ -n "$ACCESS_NOTE$DECLARED_NOTE" && -n "${MYCELIUM_SHARED_STATE_DIR:-}" ]] || return 0
+  # Accepted Stops of different sessions run this after releasing their
+  # lifecycle locks, so two can read and replace the same note cache at once
+  # and one would drop the other's keys. One shared lock covers both caches;
+  # if it is not free within about two seconds, nothing is remembered and
+  # the note may be named once more.
+  mycelium_acquire_directory_lock "$MYCELIUM_SHARED_STATE_DIR" note-cache.lock \
+    _MYCELIUM_NOTE_CACHE_LOCK 40 2>/dev/null || return 0
   if [[ -n "$ACCESS_NOTE" ]]; then
     mycelium__remember_note_keys \
       "${MYCELIUM_ACCESS_NOTE_HELPER:-$HERE/../scripts/access_note.py}" \
@@ -544,6 +619,16 @@ mycelium_emit_accepted_stop() {
       "${MYCELIUM_DECLARED_NOTE_HELPER:-$HERE/../scripts/declared_note.py}" \
       declared-note-seen.tsv "$DECLARED_NOTE_KEYS"
   fi
+  mycelium_release_note_cache_lock
+  return 0
+}
+_MYCELIUM_NOTE_CACHE_LOCK=""
+# Idempotent: forget the lock before removing it, so the EXIT trap never
+# removes one this hook no longer holds.
+mycelium_release_note_cache_lock() {
+  local lock="$_MYCELIUM_NOTE_CACHE_LOCK"
+  _MYCELIUM_NOTE_CACHE_LOCK=""
+  [[ -z "$lock" ]] || mycelium_release_directory_lock "$lock" 2>/dev/null || true
   return 0
 }
 # Post-tool events of this transaction that a hook could not record (its

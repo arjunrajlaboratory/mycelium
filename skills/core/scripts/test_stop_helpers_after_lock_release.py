@@ -174,3 +174,70 @@ def test_codex_recall_advisory_reaches_accepted_stop_output_only(
         lines = output["systemMessage"].splitlines()
         assert lines[0].startswith(".living/ updated.")
         assert lines[-1] == ADVISORY
+
+
+BLOCKED_ONLY_ADVISORY_PROBE = """#!/bin/sh
+case "$*" in
+  *active_recall.py*)
+    if [ "${MYCELIUM_STOP_ACCEPTED:-}" = 0 ]; then
+      cat >/dev/null
+      printf '%s\\n' "$PROBE_ADVISORY"
+      exit 0
+    fi ;;
+esac
+exec "$REAL_PYTHON3" "$@"
+"""
+
+
+def _pending_advisories(repo: Path) -> list[Path]:
+    return [p for p in (repo / ".mycelium").rglob("*")
+            if "recall-advisory" in str(p) and p.is_file()]
+
+
+@pytest.mark.parametrize("oversized", [False, True])
+def test_codex_recall_advisory_from_a_blocked_stop_reaches_the_next_accepted_stop(
+    repo: Path, tmp_path: Path, oversized: bool
+) -> None:
+    """The router speaks on the first Stop of a turn; on Codex that Stop is often
+    blocked, and its retry (stop_hook_active) gets no advisory. The advisory is
+    kept for the session's next accepted Stop, shown once, then deleted. One
+    that is too long is never kept."""
+    env = _env(repo, tmp_path)
+    advisory = ADVISORY + (" x" * 3000 if oversized else "")
+    env["PROBE_ADVISORY"] = json.dumps({"systemMessage": advisory})
+    (tmp_path / "probe-bin" / "python3").write_text(BLOCKED_ONLY_ADVISORY_PROBE, encoding="utf-8")
+    sid = "codex-advisory-carried"
+    _hook(repo, env, "mycelium-health.sh", {"session_id": sid, "source": "startup"})
+    _hook(repo, env, "mycelium-active-recall.sh",
+          {"hook_event_name": "UserPromptSubmit", "session_id": sid,
+           "prompt": "Write codex_exec_batch wrapper using subprocess to run codex exec"})
+    (repo / "analysis.py").write_text("print(1)\n", encoding="utf-8")
+    _hook(repo, env, "mycelium-post-action.sh",
+          {"session_id": sid, "tool_name": "Bash",
+           "tool_input": {"command": "python analysis.py"}, "turn_id": "t1"})
+
+    blocked = _hook(repo, env, "mycelium-stop-check.sh", {"hook_event_name": "Stop", "session_id": sid})
+    assert json.loads(blocked.stdout)["decision"] == "block"
+    assert "recall advisory" not in blocked.stdout
+    assert bool(_pending_advisories(repo)) != oversized
+    for pending in _pending_advisories(repo):
+        assert len(pending.read_bytes()) <= 4800
+
+    learnings = repo / ".living" / "learnings.md"
+    learnings.write_text(learnings.read_text(encoding="utf-8") + "\nVerified.\n", encoding="utf-8")
+    accepted = _hook(repo, env, "mycelium-stop-check.sh",
+                     {"hook_event_name": "Stop", "session_id": sid, "stop_hook_active": True})
+    output = json.loads(accepted.stdout)
+    assert "decision" not in output
+    lines = output["systemMessage"].splitlines()
+    assert lines[0].startswith(".living/ updated.")
+    if oversized:
+        assert "recall advisory" not in accepted.stdout
+    else:
+        assert lines[-1] == ADVISORY
+        assert lines.count(ADVISORY) == 1
+    assert _pending_advisories(repo) == []
+
+    # A later accepted Stop of the same session does not repeat it.
+    later = _hook(repo, env, "mycelium-stop-check.sh", {"hook_event_name": "Stop", "session_id": sid})
+    assert "recall advisory" not in later.stdout

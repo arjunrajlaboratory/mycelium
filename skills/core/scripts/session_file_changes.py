@@ -324,6 +324,13 @@ def _bounded_paths_summary(
     }
 
 
+def _stale_listing_summary(summary: dict[str, Any]) -> bool:
+    if summary.get("unknown"):
+        return False
+    from_listing = "visited" in summary or "listed" in summary
+    return from_listing and summary.get("format") != _UNTRACKED_SUMMARY_FORMAT
+
+
 def _overflow_changed(before: Any, after: Any) -> bool:
     """Return True if a shared overflow_dirs entry changed between baseline and current."""
     if not isinstance(before, dict) or not isinstance(after, dict):
@@ -338,6 +345,11 @@ def _overflow_changed(before: Any, after: Any) -> bool:
         return True
     if b_sum.get("error") or a_sum.get("error"):
         return True
+    # A git-listing summary written by an older runtime (``visited``, or
+    # ``listed`` without the current format) cannot be compared with a new
+    # one: treat it like a listing that ran out of time, never as a change.
+    if _stale_listing_summary(b_sum) or _stale_listing_summary(a_sum):
+        b_sum = a_sum = {"unknown": True}
     # A summary covers only what git lists: additions, deletions and metadata
     # edits of untracked files. The directory's own mtime and size also move
     # for ignored files (a rotated log) and tracked-file operations (a
@@ -724,6 +736,10 @@ def _stream_untracked(
     return "ok" if returncode == 0 else "failed"
 
 
+_UNTRACKED_SUMMARY_FORMAT = 2
+_NAME_SUM_MODULUS = 1 << 128
+
+
 def _untracked_summaries(
     repo_root: Path, rel_dirs: list[str], limit: int, call_timeout: float
 ) -> dict[str, dict[str, Any]]:
@@ -731,8 +747,9 @@ def _untracked_summaries(
 
     git lists the untracked and index paths under each directory (index
     paths too, so staging a file inside does not change the fingerprint).
-    Each summary holds the number of listed paths and a digest of the path
-    and metadata of the first ``limit`` of them in git's order, so ignored
+    Each summary holds the number of listed paths, an order-independent hash
+    of every listed name (renames anywhere count), and a digest of the path
+    and metadata of the ``limit`` smallest of them, so ignored
     logs and caches changing inside never count, and no directory is read in
     this process. A listing that runs out of time gives ``{"unknown": True}``
     (compare the directory's own metadata instead); one git fails on, or a
@@ -746,11 +763,18 @@ def _untracked_summaries(
     # a file staged inside moves between runs without changing it. Only the
     # first ``limit`` of each run can be among them, which bounds memory.
     listed: dict[str, int] = {}
+    # Every listed name counts toward an order-independent sum of name
+    # hashes, so a rename anywhere in the directory changes the fingerprint,
+    # not only one inside the sampled paths. Only the sample is stat'ed.
+    names: dict[str, int] = {}
     picks: dict[str, list[bytes]] = {}
     run_state: dict[str, list[Any]] = {}  # owner -> [last path, paths kept in this run]
 
     def visit(owner: str, raw: bytes) -> None:
         listed[owner] = listed.get(owner, 0) + 1
+        names[owner] = (
+            names.get(owner, 0) + int.from_bytes(hashlib.sha256(raw).digest()[:16], "big")
+        ) % _NAME_SUM_MODULUS
         state = run_state.setdefault(owner, [b"", 0])
         if raw < state[0]:
             state[1] = 0  # the listing started its next sorted run
@@ -771,7 +795,13 @@ def _untracked_summaries(
                 + f"\0{st.st_mode}\0{st.st_size}\0{st.st_mtime_ns}\0{st.st_ctime_ns}\0{st.st_ino}\n".encode()
             )
         count = listed.get(rel_dir, 0)
-        return {"listed": count, "truncated": count > limit, "digest": digest.hexdigest()}
+        return {
+            "format": _UNTRACKED_SUMMARY_FORMAT,
+            "listed": count,
+            "truncated": count > limit,
+            "names": f"{names.get(rel_dir, 0):032x}",
+            "digest": digest.hexdigest(),
+        }
 
     summaries: dict[str, dict[str, Any]] = {}
     for start in range(0, len(ordered), _UNTRACKED_CHUNK):

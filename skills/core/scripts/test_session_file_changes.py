@@ -774,6 +774,48 @@ def test_capped_dir_summary_past_its_timeout_never_invents_a_change(
     assert collect_changes(repo, baseline) == ["big/"]
 
 
+def test_rename_past_the_capped_dir_sample_is_seen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Only the first dir_cap listed paths are stat'ed, but every listed name
+    # is in the fingerprint: a rename between two names past the sample is
+    # session work even though the count and the sample stay the same.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    repo = _repo(tmp_path)
+    big = repo / "big"
+    big.mkdir()
+    for idx in range(30):
+        (big / f"f_{idx:02d}.txt").write_text("x\n")
+    time.sleep(0.02)
+    baseline = build_snapshot(repo)
+    assert list(baseline["overflow_dirs"]) == ["big/"]
+    assert collect_changes(repo, baseline) == []
+    (big / "f_25.txt").rename(big / "f_27b.txt")
+    assert collect_changes(repo, baseline) == ["big/"]
+
+
+def test_capped_dir_summary_from_an_older_runtime_never_invents_a_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A session resumed after an upgrade holds the old walk-based summary.
+    # It cannot be compared with the new one, so Stop falls back to the
+    # directory's own metadata, as for a listing that ran out of time.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    repo = _repo(tmp_path)
+    big = repo / "big"
+    big.mkdir()
+    for idx in range(11):
+        (big / f"f_{idx:02d}.txt").write_text("x\n")
+    time.sleep(0.02)
+    baseline = build_snapshot(repo)
+    baseline["overflow_dirs"]["big/"]["summary"] = {
+        "visited": 10, "truncated": True, "digest": "0" * 64,
+    }
+    assert collect_changes(repo, baseline) == []
+    (big / "f_99.txt").write_text("new\n")
+    assert collect_changes(repo, baseline) == ["big/"]
+
+
 @pytest.mark.parametrize("vanishes", ["new", "kept"])
 def test_untracked_dir_vanishing_after_status_does_not_crash(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, vanishes: str
