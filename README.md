@@ -60,7 +60,7 @@ After approving the hooks (below), start a new task. Codex can invoke the
 bundled skills implicitly, through the plugin picker, or explicitly by skill
 name.
 
-Before the first Mycelium task, approve all eight Mycelium plugin hooks with
+Before the first Mycelium task, approve all thirteen Mycelium plugin hooks with
 the four steps under "Approve after the first start" below, so the approved
 `SessionStart` hook is present from process startup. The hooks are bundled
 with the plugin and resolve through Codex's dynamic `PLUGIN_ROOT`; they do not
@@ -99,12 +99,12 @@ That changed the installed contents and voided any approval given before it.
 So, after `codex plugin add`:
 
 1. Fully quit the desktop app if it is running, then open it.
-2. Trust the eight Mycelium hooks, and only those (see "Where to approve").
+2. Trust the thirteen Mycelium hooks, and only those (see "Where to approve").
 3. Fully quit and reopen the app, and restart any open Codex CLI sessions.
 4. Confirm that the Mycelium hooks are still trusted: in Settings → Hooks, the
    Mycelium hooks under From Plugins should need no review (other hooks you
    left pending don't matter), and `hooks/list` from `codex app-server` for
-   your project should list all eight `mycelium@mycelium` hooks, each with
+   your project should list all thirteen `mycelium@mycelium` hooks, each with
    `trustStatus` `trusted`.
 
 In that observation, the installed copy then stayed the same across restarts
@@ -220,7 +220,7 @@ unchanged and are prompted once when starting a multi-conclusion analysis,
 report, or findings crystallization.
 
 **Codex hook approval:** if you did not approve the plugin hooks during
-installation, trust all eight Mycelium command hooks now with the four steps
+installation, trust all thirteen Mycelium command hooks now with the four steps
 under "Approve after the first start" above, and confirm with `hooks/list`.
 You can open `/hooks` in a current CLI (run `codex update` if it is absent) to
 look at them, but on Codex 0.169.0 approving there saved incomplete approvals
@@ -363,19 +363,28 @@ Every directory has a descriptive manifest — a registry of its contents with s
 
 ## Hooks — Automated Enforcement
 
-Mycelium ships nine hook scripts and registers the supported subset for each host:
+Mycelium ships eleven hook scripts and registers the supported subset for each host:
 
 | Hook | Event | Purpose |
 |------|-------|---------|
-| `mycelium-health.sh` | SessionStart | Loads session resume context, refreshes INDEX.md counts, injects knowledge summaries, triggers daily knowledge audit, checks for pending cross-project transfers |
+| `mycelium-health.sh` | SessionStart | Loads session resume context, refreshes INDEX.md counts, injects knowledge summaries, triggers daily knowledge audit, checks for pending cross-project transfers; on `source="compact"`, resets active-recall dedupe/budget and re-injects the active session log pointer and compact knowledge map in place of the resume handoff, session-log rows, findings index, and counts (the per-start directives, such as the handoff path and any due audit or transfer, still appear) |
+| `mycelium-active-recall.sh` | UserPromptSubmit; PreToolUse; PostToolUse (errors & recovery); PostToolUseFailure; Stop | Retrieves relevant repo rules/lessons via FTS5/BM25 (off by default; on after `active_recall.py install-hooks --repo-root .`, see below, or with `MYCELIUM_ACTIVE_RECALL=1`), attributes outcomes into `.mycelium/recall-ledger.json`, and supports opt-in parent/global recall |
 | `mycelium-post-action.sh` | PostToolUse (shell) | Detects code execution (Python/R/Jupyter, plus shell-script, Snakemake, DVC, Slurm `sbatch`, and Nextflow runs) and injects the full 10-step post-action protocol. Debounced per work cycle. |
 | `mycelium-activity-tracker.sh` | PostToolUse (file edits) | Silently tracks file modifications so edit-only sessions are also enforced |
+| `mycelium-auto-lint.sh` | PostToolUse (file edits) | Runs diff-scoped `scilintr` on edited `.py`/`.R`/`.r` analysis files when opted in via `.living/linters.json` (`setup_linters.py enable`) and installed (`MYCELIUM_AUTO_LINT=0` or `setup_linters.py disable` to disable). Fails open |
 | `mycelium-read-tracker.sh` | PostToolUse (Read) | Logs `.living/` file access for consumption telemetry |
 | `mycelium-stop-check.sh` | Stop | Serializes data-lineage consolidation, auto-finalizes session logs, blocks session end if `.living/` wasn't updated after significant work, reminds about session summary |
 | `mycelium-io-observer.sh` | PreToolUse (shell, file edits); PostToolUse (file edits; Claude also PostToolUseFailure) | Before each shell call, takes a stat snapshot of the watched repository scope; the shell PostToolUse (and, on Claude, PostToolUseFailure) diffs it to record which files were created, modified, or deleted during the call, for data lineage. These are changes observed while the call ran, not proof that it caused them; overlapping hooked calls are flagged. File-edit calls are only journaled (start and end), so overlapping calls can be flagged; they get no snapshot. Silent; never blocks a tool call. |
 | `mycelium-data-tracker.sh` | PostToolUse (shell; Claude also PostToolUseFailure) | Captures analysis data-lineage events, joining each with the file observation for that call |
 | `mycelium-antigravity-pre.sh` | PreToolUse (Antigravity IDE, App and CLI: `run_command`, file edits) | Runs the I/O observer's pre-snapshot through the Antigravity adapter, then always prints `{"decision": "allow"}` (which defers to the host's own approval policy) and exits 0, even if the observer crashes or hangs (a watchdog ends it in about 2 s). Never approves, denies or rewrites a call. |
 | `mycelium-data-lineage-stop.sh` | Internal Stop phase | Consolidates session data-lineage events synchronously inside `mycelium-stop-check.sh`; it is not registered as a sibling command hook |
+
+The hardening queue (`hardening_queue.py`) has its own switch. When
+`.living/learnings.md` exists, each accepted Stop refreshes
+`.mycelium/hardening-queue.json`, and a `startup` SessionStart shows its top
+pending items in one line of at most 400 characters. `MYCELIUM_HARDENING_QUEUE=0`
+turns off both the refresh and that line; `MYCELIUM_ACTIVE_RECALL=0` and
+`MYCELIUM_AUTO_LINT=0` do not.
 
 Each identified Claude Code or Codex root receives a private runtime directory
 and an exact handoff path in lifecycle context. Concurrent roots share durable
@@ -386,12 +395,26 @@ Claude hooks are registered per repository by `init_repo.py`. Codex hooks are
 bundled once with the plugin in `hooks/hooks.json`; a small dispatcher no-ops
 outside Mycelium repositories, refreshes `.mycelium/plugin-root`, and invokes
 the shared scripts through Codex's dynamic `PLUGIN_ROOT`. Codex users must
-trust all eight Mycelium command hooks (from the desktop app on Codex 0.169.0,
+trust all thirteen Mycelium command hooks (from the desktop app on Codex 0.169.0,
 after its first start following the install; see "Approve after the first
 start"), and repeat this after every Mycelium upgrade or reinstall. Codex exposes shell and unified-exec work
 under the `Bash` matcher and file edits as `apply_patch`; read telemetry is
 Claude-only because Codex does not expose its internal file reads to
-`PostToolUse`.
+`PostToolUse`. Codex reports both failed and passing shell runs through
+`PostToolUse`. Its `tool_response` carries only the output text, so active
+recall reads a shell run's exit status from Codex's own session transcript
+(the record matching the hook's `tool_use_id`; only files under
+`$CODEX_HOME/sessions` are read). That read happens only when the hook starts
+Python: for a `PostToolUse` whose input shows no error text, with no recovery
+pending for the session, the dispatcher returns first, so a run that fails
+without printing error text (for example `test -f` or `grep -q`) is not seen.
+Claude reports failures separately through `PostToolUseFailure`. On
+Antigravity (`--profile ide`, `--profile app`, or `--profile cli`), local
+active recall (off by default; see below to opt in) runs once
+per turn at `PreInvocation` (prompt and prior transcript tool errors) and
+attributes outcomes at `Stop`; an exit-0 re-run of a failed command is logged
+as a pass, but Antigravity never earns credit because the adapter does not
+forward edit events to recall, so no change is observed.
 
 SessionStart snapshots any pre-existing dirty or untracked work. Stop therefore
 records only files changed during the current task, blocks immediately when
@@ -412,6 +435,9 @@ Mycelium includes a three-tier knowledge system that routes agents to the right 
 1. **Agent guidance routing** — `CLAUDE.md` and `AGENTS.md` point to the canonical protocol and project index.
 2. **INDEX.md summaries** (injected at session start) — knowledge clusters per project, refreshed automatically. The default is a fast heuristic regenerated at every SessionStart in <1s; an opt-in LLM mode produces richer cluster narratives when desired. That mode uses a local Claude or Codex CLI; set `MYCELIUM_AGENT_CLI` to choose one explicitly.
 3. **Global domain files** (`~/.mycelium/knowledge/`) — provider-neutral cross-project knowledge organized by domain. Legacy `~/.claude/knowledge/` files are migrated without overwriting newer files.
+4. **Active Recall & Opt-In Grounded Federation** (`active_recall.py`, `memory_index.py`, `federated_recall.py`, `recall_attribution.py`) — local SQLite FTS5/BM25 retrieval surfaces compact Stage-1 pills on user prompts, allowlisted commands/edits, and shell errors, with on-demand expansion via `recall_lessons.py --expand ID ...` (default `--living-dir .living`). Local repo active recall is **off by default** until a controlled trial shows it helps. Turn it on for a repository by running `python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/active_recall.py" install-hooks --repo-root .` from the project root (it records `{"active_recall": true}` in `.living/active-recall.json`, which is committed, so it applies to everyone working in the repository), or for one environment with `MYCELIUM_ACTIVE_RECALL=1`. `MYCELIUM_ACTIVE_RECALL=0` turns it off everywhere, and `uninstall-hooks` records the opt-out. Parent federation (`MYCELIUM_FEDERATED_RECALL=1` for ancestor `.living/` lookup) and global recall (`MYCELIUM_GLOBAL_RECALL=1` for `~/.mycelium/knowledge/` lookup) are **off by default**.
+
+**Privacy & Cross-Project Data Boundaries:** Local active recall (off by default; on after `install-hooks` or with `MYCELIUM_ACTIVE_RECALL=1`) uses the repository's own `.living/` files as its memory, reads project files to detect changes and, on Codex, the tail of Codex's own session transcript (under `$CODEX_HOME/sessions`) for exit statuses. It writes state only under `.mycelium/`, plus one short-lived temp file in `$TMPDIR` that the shell hook removes. Enabling `MYCELIUM_FEDERATED_RECALL=1` or `MYCELIUM_GLOBAL_RECALL=1` allows ancestor `.living/` directories or `~/.mycelium/knowledge/*.md` to inject matching rules into prompts and records anonymized per-key injection/recovery counts in `~/.mycelium/global-recall-ledger.json`. Proactive global injection is gated by `Status` (`owner-confirmed`, `active`, `auto-verified`) and `Scope`; unreviewed global entries and entries with a free-text `Scope` never fire proactively (only on matching confirmed failures, labelled), and entries containing project-restricted scopes or user home paths are excluded. A lesson earns crash-recovery credit only when the exact failing command passes again, by an explicit exit status, after an observed change (an in-repo file's content changed, or a package/git step reported a change in its output); a plain retry, a no-op git step or a response with no readable exit status earns nothing. Quarantine counts only failures of the same command, either a repeat failure after the lesson was shown or a failure right after a warning shown before exactly that command (a later verified pass cancels them), pauses only unprompted reminders, and can be lifted with `recall_attribution.py release <id>`; released failures still count against promotion.
 
 This replaces the naive approach of loading all `.living/` files at session start, which doesn't scale past the first few sessions.
 

@@ -6,7 +6,7 @@ context, fetch only the entries matching tag(s), text term(s), ID(s), or a
 date cutoff.
 
 Usage:
-    recall_lessons.py --living-dir <path> [--tag X]... [--term X]... [--id L-42]... [--since YYYY-MM-DD] [--follow] [--file learnings|decisions|all] [--max N]
+    recall_lessons.py [--living-dir <path>] [--tag X]... [--term X]... [--id L-42]... [--expand L-42 [G-...]] [--since YYYY-MM-DD] [--follow] [--file learnings|decisions|all] [--max N]
 
 ANY-match semantics: if --tag is given multiple times, an entry matches
 if it carries ANY of the requested tags; likewise for --term, which matches
@@ -25,7 +25,10 @@ Exit codes:
     2  bad arguments
 """
 
+from __future__ import annotations
+
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -167,15 +170,188 @@ def _format_match(record: dict) -> str:
     return record["text"]
 
 
+def _finding_id_aliases(entry_id: str) -> list[str]:
+    """Other spellings of a finding ID: `F-002` is also `F-2`, and the reverse."""
+    import memory_index as mi
+
+    num = mi.finding_number(entry_id)
+    if num is None:
+        return []
+    return [a for a in (f"F-{num}", f"F-{num:03d}") if a != entry_id.upper()]
+
+
+def _add_finding_aliases(id_map: dict, entries: list[dict]) -> None:
+    """Let `--expand F-2` and `--expand F-002` reach the same finding.
+
+    Real IDs win: an alias never replaces an entry already keyed by that ID.
+    """
+    for e in entries:
+        for alias in _finding_id_aliases(e["entry_id"]):
+            id_map.setdefault(alias, e)
+
+
+def expand_entries(
+    living_dir: Path,
+    entry_ids: list[str],
+    *,
+    global_dir: Path | None = None,
+    include_parent: bool | None = None,
+    include_global: bool | None = None,
+) -> list[dict]:
+    """Resolve Stage-1 pill IDs (`L-*`, `D-*`, `C-*`, `F-*`, `G-*`, or canonical keys) across tiers."""
+    import memory_index as mi
+
+    try:
+        import federated_recall as fr
+    except ImportError:
+        fr = None
+
+    wanted = [eid.strip() for eid in entry_ids if eid.strip()]
+    if not wanted:
+        return []
+
+    use_parent = (
+        (os.environ.get("MYCELIUM_FEDERATED_RECALL", "0").strip() == "1")
+        if include_parent is None
+        else bool(include_parent)
+    )
+    use_global = (
+        ((global_dir is not None) or (os.environ.get("MYCELIUM_GLOBAL_RECALL", "0").strip() == "1"))
+        if include_global is None
+        else bool(include_global)
+    )
+
+    resolved_local = mi._validate_living_dir(living_dir)
+    repo_root = resolved_local.parent
+    local_entries = mi.parse_living_entries(resolved_local)
+    local_map: dict[str, dict] = {}
+    for e in local_entries:
+        local_map[e["entry_id"].upper()] = e
+        if e.get("canonical_key"):
+            local_map[str(e["canonical_key"]).upper()] = e
+        if e.get("stable_id"):
+            local_map[str(e["stable_id"]).upper()] = e
+    _add_finding_aliases(local_map, local_entries)
+
+    parent_maps: list[tuple[str, Path, dict[str, tuple[dict, str]]]] = []
+    if use_parent and fr is not None:
+        for p_living in fr.find_parent_living_dirs(repo_root):
+            try:
+                p_name = p_living.parent.name
+                p_entries = mi.parse_living_entries(p_living)
+                pmap: dict[str, tuple[dict, str]] = {}
+                for e in p_entries:
+                    sid = str(e.get("stable_id") or e["entry_id"])
+                    p_ckey = mi.make_canonical_key("parent", p_name, sid)
+                    pair = (e, p_ckey)
+                    pmap[p_ckey.upper()] = pair
+                    pmap[f"PARENT:{e['entry_id']}".upper()] = pair
+                    pmap[f"PARENT:{p_name}:{e['entry_id']}".upper()] = pair
+                    pmap[e["entry_id"].upper()] = pair
+                for e in p_entries:
+                    for alias in _finding_id_aliases(e["entry_id"]):
+                        pmap.setdefault(alias, pmap[e["entry_id"].upper()])
+                parent_maps.append((f"parent:{p_name}", p_living, pmap))
+            except Exception:
+                continue
+
+    global_map: dict[str, dict] = {}
+    resolved_gdir = (
+        fr.resolve_global_knowledge_dir(global_dir)
+        if (use_global and fr is not None)
+        else None
+    )
+    if resolved_gdir is not None and fr is not None:
+        for ge in fr.parse_global_knowledge(resolved_gdir):
+            global_map[ge["entry_id"].upper()] = ge
+            if ge.get("canonical_key"):
+                global_map[str(ge["canonical_key"]).upper()] = ge
+
+    out: list[dict] = []
+    for raw_id in wanted:
+        key = raw_id.upper()
+        if not key.startswith(("PARENT:", "GLOBAL:")) and key in local_map:
+            e = local_map[key]
+            relpath = e.get("source_relpath") or f"{e['source_file']}.md"
+            out.append(
+                {
+                    "id": e["entry_id"],
+                    "canonical_key": e.get("canonical_key", ""),
+                    "tier": "local",
+                    "tier_label": "local",
+                    "source_path": str(resolved_local / relpath),
+                    "line_no": e["line_no"],
+                    "title": e["title"],
+                    "rule_summary": e["rule_summary"],
+                    "applies_when": e["applies_when"],
+                    "not_applies_when": e["not_applies_when"],
+                    "file": f"local:{e['source_file']}",
+                    "text": e["body"],
+                }
+            )
+            continue
+
+        if key.startswith("LOCAL:"):
+            continue
+
+        matched_parent = False
+        if use_parent and not key.startswith("GLOBAL:"):
+            for p_label, p_living, p_map in parent_maps:
+                if key in p_map:
+                    e, p_ckey = p_map[key]
+                    relpath = e.get("source_relpath") or f"{e['source_file']}.md"
+                    out.append(
+                        {
+                            "id": e["entry_id"],
+                            "canonical_key": p_ckey,
+                            "tier": "parent",
+                            "tier_label": p_label,
+                            "source_path": str(p_living / relpath),
+                            "line_no": e["line_no"],
+                            "title": e["title"],
+                            "rule_summary": e["rule_summary"],
+                            "applies_when": e["applies_when"],
+                            "not_applies_when": e["not_applies_when"],
+                            "file": f"{p_label}:{e['source_file']}",
+                            "text": e["body"],
+                        }
+                    )
+                    matched_parent = True
+                    break
+        if matched_parent:
+            continue
+
+        if use_global and not key.startswith("PARENT:") and key in global_map and resolved_gdir is not None:
+            ge = global_map[key]
+            g_text = f"### {ge['raw_heading']}\n{ge['body']}".strip()
+            out.append(
+                {
+                    "id": ge["entry_id"],
+                    "canonical_key": ge.get("canonical_key", ""),
+                    "tier": "global",
+                    "tier_label": f"global:{ge['domain']}",
+                    "source_path": str(resolved_gdir / f"{ge['domain']}.md"),
+                    "line_no": ge["line_no"],
+                    "title": ge["title"],
+                    "rule_summary": ge["rule_summary"],
+                    "applies_when": ge["applies_when"],
+                    "not_applies_when": ge["not_applies_when"],
+                    "file": f"global:{ge['domain']}",
+                    "text": g_text,
+                }
+            )
+    return out
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Query .living/ for entries matching tag/ID/date filters."
     )
     parser.add_argument(
         "--living-dir",
-        required=True,
         type=Path,
-        help="Path to the .living/ directory.",
+        default=Path(".living"),
+        help="Path to the .living/ directory (default: .living).",
     )
     parser.add_argument(
         "--tag",
@@ -232,14 +408,67 @@ def main() -> None:
         action="store_true",
         help="Print only the match count, no entry text.",
     )
+    parser.add_argument(
+        "--expand",
+        nargs="+",
+        action="extend",
+        default=[],
+        help="Expand Stage-1 pill ID(s) across Local, Parent, and Global tiers.",
+    )
+    parser.add_argument(
+        "--global-dir",
+        type=Path,
+        default=None,
+        help="Optional override for ~/.mycelium/knowledge when expanding G-* IDs.",
+    )
+    parser.add_argument(
+        "--include-parent",
+        action="store_true",
+        default=None,
+        help="Allow expanding parent meta-project entries (also controlled by MYCELIUM_FEDERATED_RECALL=1).",
+    )
+    parser.add_argument(
+        "--include-global",
+        action="store_true",
+        default=None,
+        help="Allow expanding ~/.mycelium/knowledge entries (also controlled by MYCELIUM_GLOBAL_RECALL=1).",
+    )
 
     args = parser.parse_args()
 
-    living_dir: Path = args.living_dir.resolve()
+    raw_living_dir: Path = args.living_dir
+    if raw_living_dir.is_symlink():
+        parser.error(f"--living-dir '{raw_living_dir}' is a symlink (refused).")
+    import memory_index as mi
+
+    try:
+        living_dir = mi._validate_living_dir(raw_living_dir)
+    except ValueError as exc:
+        parser.error(str(exc))
     if not living_dir.is_dir():
-        parser.error(f"--living-dir '{living_dir}' is not a directory.")
+        parser.error(f"--living-dir '{raw_living_dir}' is not a directory.")
     if args.max_results < 0:
         parser.error("--max must be 0 (no limit) or a positive integer.")
+
+    if args.expand:
+        expanded = expand_entries(
+            raw_living_dir,
+            args.expand,
+            global_dir=args.global_dir,
+            include_parent=True if args.include_parent else None,
+            include_global=True if args.include_global else None,
+        )
+        if not expanded:
+            print("No matches.", file=sys.stderr)
+            sys.exit(1)
+        for i, rec in enumerate(expanded):
+            if i > 0:
+                print()
+                print("---")
+                print()
+            print(f"[{rec['tier_label']} | {rec['source_path']}:{rec['line_no']}] {rec['id']}")
+            print(rec["text"])
+        sys.exit(0)
 
     all_matches = recall(
         living_dir=living_dir,

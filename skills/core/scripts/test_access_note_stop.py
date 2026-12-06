@@ -259,3 +259,53 @@ def test_fifo_at_the_seen_cache_cannot_stall_stop(tmp_path, host):
     assert time.monotonic() - started < 60
     assert _out(accepted).get("decision") is None
     assert "ACCESS NOTE" in _out(accepted).get("systemMessage", "")
+
+
+def _lock_probe_helper(tmp_path: Path) -> dict:
+    """The real access-note helper, recording whether the shared note-cache
+    lock is held whenever it remembers keys."""
+    helper = tmp_path / "lock_probe_note.py"
+    helper.write_text(
+        "import os, runpy, sys\n"
+        "if '--remember' in sys.argv:\n"
+        "    cache = sys.argv[sys.argv.index('--remember') + 1]\n"
+        "    lock = os.path.join(os.path.dirname(cache), 'note-cache.lock')\n"
+        f"    with open({str(tmp_path / 'remember.log')!r}, 'a') as log:\n"
+        "        log.write(f'{os.path.isdir(lock)}\\n')\n"
+        f"sys.argv[0] = {str(HERE / 'access_note.py')!r}\n"
+        f"sys.path.insert(0, {str(HERE)!r})\n"
+        "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+    )
+    return {"MYCELIUM_ACCESS_NOTE_HELPER": str(helper)}
+
+
+@pytest.mark.parametrize("host", HOSTS)
+def test_note_cache_is_remembered_under_the_shared_lock(tmp_path, host):
+    """Two accepted Stops can remember note keys at once; each read and
+    replace of a note cache runs under one shared lock, released after."""
+    repo = _repo(tmp_path, records=False)
+    env = _lock_probe_helper(tmp_path)
+    _turn(host, repo, "s1", env)
+    accepted = _accept(host, repo, "s1", env)
+    assert "ACCESS NOTE" in _out(accepted).get("systemMessage", "")
+    assert (tmp_path / "remember.log").read_text().split() == ["True"]
+    assert not (repo / ".mycelium" / "note-cache.lock").exists()
+    assert (repo / ".mycelium" / "access-note-seen.tsv").is_file()
+
+
+@pytest.mark.parametrize("host", HOSTS)
+def test_held_note_cache_lock_skips_remembering_within_its_bound(tmp_path, host):
+    repo = _repo(tmp_path, records=False)
+    _turn(host, repo, "s1")
+    lock = repo / ".mycelium" / "note-cache.lock"
+    lock.mkdir()
+    (lock / "owner").write_text(f"{os.getpid()} {int(time.time())}\n")
+    started = time.monotonic()
+    accepted = _accept(host, repo, "s1")
+    elapsed = time.monotonic() - started
+    assert _out(accepted).get("decision") is None
+    assert "ACCESS NOTE" in _out(accepted).get("systemMessage", "")
+    assert not (repo / ".mycelium" / "access-note-seen.tsv").exists()
+    # The holder's lock is left alone, and Stop waited only about two seconds.
+    assert (lock / "owner").read_text().split()[0] == str(os.getpid())
+    assert elapsed < 30

@@ -38,6 +38,8 @@ The linter is fast (sub-second on most files), so there is no reason to defer it
 
 Each repository records once whether it uses Mycelium's linters, in `.living/linters.json`. `python3 skills/core/scripts/setup_linters.py status` exits 2 while undecided: ask the user, recommending yes, and record the answer with `setup_linters.py enable` or `disable`. Once the user has opted in, install a missing linter without asking again. Upgrades still need their agreement (see below).
 
+Once a repository has opted in via `.living/linters.json` (`setup_linters.py enable`) and `scilintr` (Python) or the R `scilintr` package is installed, Mycelium's `mycelium-auto-lint.sh` `PostToolUse` hook runs diff-scoped `scilintr` automatically on edited `.py`, `.R`, and `.r` analysis files. Repositories that are still undecided or disabled do not run auto-lint; disable per linter via `setup_linters.py disable`, or disable the hook globally for a shell/process by setting `MYCELIUM_AUTO_LINT=0`.
+
 If `scilintr` is not already importable on the PATH, install it.
 
 **Python (Python analysis code)** — published on PyPI (no runtime dependencies):

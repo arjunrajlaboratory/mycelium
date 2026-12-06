@@ -221,3 +221,26 @@ echo "elapsed=$((SECONDS - start))"
         assert result.returncode == 0, result.stderr
         elapsed = int(result.stdout.strip().split("=")[1])
         assert elapsed <= 5, (bash, elapsed)
+
+
+@pytest.mark.parametrize("size", [10, 4000, 7528, 9000, 70000])
+@pytest.mark.parametrize("event", ["PostToolUse", "Stop"])
+def test_emit_context_fails_when_nobody_reads_it(size: int, event: str) -> None:
+    """A closed reader makes the emit fail, whatever the payload size.
+
+    The bash write fails first and the Python fallback runs; a bare print()
+    there left the write to interpreter shutdown, where Python 3.11 swallowed
+    the broken pipe for a payload of a few KiB and exited 0, so post-action
+    marked as shown a protocol the host never received."""
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    try:
+        proc = subprocess.run(
+            ["bash", "-c", 'source "$1"; mycelium_emit_context "$2" "$3"', "emit",
+             str(LIB), event, "x" * size],
+            stdout=write_end, stderr=subprocess.PIPE,
+            env=dict(os.environ, MYCELIUM_HOOK_HOST="claude"),
+            check=False, timeout=60)
+    finally:
+        os.close(write_end)
+    assert proc.returncode != 0, proc.stderr

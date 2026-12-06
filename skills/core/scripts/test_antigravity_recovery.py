@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
@@ -634,8 +635,11 @@ def test_startup_refused_by_a_state_symlink_records_why_and_stop_reports_it(cycl
     injected = ag.dispatch("PreInvocation", turn_payload)["injectSteps"][0]["ephemeralMessage"]
     assert "could not start lifecycle tracking" in injected and "capture failed" not in injected
     assert "scratch/node_modules" in injected
-    reason = ag.dispatch("Stop", stop(turn_payload))["reason"]
-    assert reason.startswith(ag.UNRESOLVED_HOOK) and "scratch/node_modules" in reason
+    # Unrecoverable startup failure must not force 3x Stop-retry loops.
+    assert ag.dispatch("Stop", stop(turn_payload)) == {}
+    turn = json.loads(state_path.read_text())["turns"]["10"]
+    assert turn["status"] == "incomplete" and turn["retries"] == 0
+    assert turn["reason"].startswith(ag.UNRESOLVED_HOOK) and "scratch/node_modules" in turn["reason"]
 
 
 def test_an_action_left_running_without_an_error_is_named(cycle):
@@ -772,7 +776,67 @@ def test_a_refused_startup_stays_reported_as_such_after_later_hook_failures(cycl
     assert "could not start lifecycle tracking for this work cycle: startup: refused" in injected
 
 
+def test_only_a_startup_cause_makes_a_running_startup_unrecoverable():
+    # Startup is never redispatched, so a startup failure ends the cycle at
+    # once. A later, unrelated cause (an interrupted Stop check) can still be
+    # settled by retrying Stop, even if startup is left marked running.
+    def turn(**fields):
+        return dict({"uncertain": True, "actions": {"startup": "running"}}, **fields)
+
+    assert ag.unrecoverable_startup(turn(uncertain_cause="startup: refused because of a symlink"))
+    assert not ag.unrecoverable_startup(turn(
+        uncertain_cause="Stop finalization: an earlier Stop check ended before recording "
+                        "whether it finalized this work cycle"))
+    assert not ag.unrecoverable_startup(turn(uncertain=False, uncertain_cause="startup: x"))
+    assert not ag.unrecoverable_startup(dict(turn(uncertain_cause="startup: x"), actions={"startup": "done"}))
+    # State written before uncertain_cause existed names the failure in last_hook_error.
+    assert ag.unrecoverable_startup(turn(last_hook_error="startup: timed out"))
+    assert not ag.unrecoverable_startup(turn())
+
+
 def test_a_long_cause_keeps_the_step_it_names():
     turn = {"uncertain": False}
     ag.mark_uncertain(turn, "command step 7: native execution evidence unavailable (" + "x" * 3000 + ")")
     assert turn["uncertain_cause"].startswith("command step 7:") and len(turn["uncertain_cause"]) <= 2000
+
+
+def test_startup_timeout_kills_process_group_and_does_not_loop_stop(cycle, monkeypatch, tmp_path):
+    repo, payload, records, write, run, state_path = cycle
+    pid_file = tmp_path / "child.pid"
+    fake_plugin = tmp_path / "fake-plugin"
+    hooks_dir = fake_plugin / "skills/core/hooks"
+    hooks_dir.mkdir(parents=True)
+    (hooks_dir / "mycelium-health.sh").write_text(
+        f"#!/usr/bin/env bash\n"
+        f"sleep 30 &\n"
+        f"echo $! > {json.dumps(str(pid_file))}\n"
+        f"wait\n"
+    )
+    monkeypatch.setattr(ag, "STARTUP_TIMEOUT_SECONDS", 1.5)
+    records.append(dict(step_index=10, source="USER_EXPLICIT", type="USER_INPUT", status="DONE"))
+    write()
+    turn_payload = dict(payload, initialNumSteps=11)
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        ag.dispatch("PreInvocation", turn_payload, plugin_root=fake_plugin)
+
+    # Child process inside the startup process group must have been terminated.
+    child_pid = int(pid_file.read_text().strip())
+    for _ in range(20):
+        try:
+            os.kill(child_pid, 0)
+            time.sleep(0.05)
+        except ProcessLookupError:
+            break
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
+
+    turn = json.loads(state_path.read_text())["turns"]["10"]
+    assert turn["actions"]["startup"] == "running" and turn["uncertain"] is True
+    assert "timed out" in turn["uncertain_cause"]
+
+    # Stop immediately marks the work cycle incomplete without forcing 3 retries.
+    assert ag.dispatch("Stop", stop(turn_payload)) == {}
+    turn = json.loads(state_path.read_text())["turns"]["10"]
+    assert turn["status"] == "incomplete" and turn["retries"] == 0
+    assert turn["reason"].startswith(ag.UNRESOLVED_HOOK) and "timed out" in turn["reason"]
