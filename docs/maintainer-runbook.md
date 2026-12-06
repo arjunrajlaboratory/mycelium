@@ -131,6 +131,10 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
   still match.
 - `codex exec -C <dir>` appends a `[projects."<dir>"] trust_level` block to
   `~/.codex/config.toml`. Back the file up first and remove the block afterwards.
+- When restoring the marketplace after a test install, re-add it with the same
+  ref it had (`codex plugin marketplace add arjunrajlaboratory/mycelium --ref
+  main`). Without `--ref`, the `ref = "main"` line is dropped from
+  `config.toml`, so the file no longer matches its backup.
 - Initialize the test project from the **installed** bundle's `init_repo.py`,
   so its hooks point at what you are testing.
 - Drive turns with `codex exec --json -s workspace-write '<prompt>'` and
