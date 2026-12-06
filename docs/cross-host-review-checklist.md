@@ -252,8 +252,9 @@ hook, filesystem, or lifecycle boundaries.
 - [ ] Stop continuation messages identify the unmet requirement precisely and
       do not enter an infinite retry loop. The plain ".living/ not updated"
       block is given at most three times per transaction, whatever changes
-      in between; the fourth Stop accepts with a user-visible
-      `systemMessage` (why, consequence, what to do), a `- Reflection
+      in between; the fourth Stop accepts with a `systemMessage` (why,
+      consequence, what to do; shown on Claude Code, not by `codex exec`
+      or Antigravity), a `- Reflection
       skipped:` log footer line and one pending note for the next
       SessionStart (removed only after it was delivered), and writes nothing
       into the knowledge files. A `.living/` update, an accepted Stop, a new

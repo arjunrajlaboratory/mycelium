@@ -311,7 +311,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   user is told why (the turn's changed files were not recorded after three
   reminders, and the usual causes), what it costs (later sessions will not
   know what the turn learned) and what to do (ask the agent to record it, or
-  nothing if it was intended), at once and again at the next session start
+  nothing if it was intended), at once where the host shows a Stop
+  `systemMessage` (Claude Code; not `codex exec`, which prints only
+  "hook: Stop Completed", nor Antigravity) and again at the next session start
   (one pending note: the latest skip and how many earlier ones it replaced,
   removed only after SessionStart delivered it). The session log footer
   marks the turn (`- Reflection skipped:`); nothing is written into the

@@ -546,7 +546,12 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
   SessionStarts can both read the note before either acknowledges it, so
   both show it; the digest check only keeps the second from removing a newer
   note. Antigravity shows the user nothing when a turn ends, so there the
-  next turn's PreInvocation carries it. To reproduce live, tell the agent
+  next turn's PreInvocation carries it. `codex exec` (0.172.0) does not show
+  a Stop `systemMessage` either, in `--json` or the terminal, so there the
+  user learns of a skip only from the next session's agent; the TUI and
+  app are unchecked (they need trusted hooks). Antigravity's adapter also
+  re-sends the SessionStart context at every PreInvocation of the turn, so
+  the notice repeats once per model call in that one turn. To reproduce live, tell the agent
   "edit X, do not touch `.living/`" and count the blocks.
 - **Worktree guards.** Some agent setups refuse shell commands that run `git`
   against another directory, or heredocs that mention git. Put the steps in a
