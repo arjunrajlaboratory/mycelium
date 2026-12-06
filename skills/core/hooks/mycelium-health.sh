@@ -23,6 +23,15 @@ fi
 # Initialize message accumulator
 MESSAGES=""
 SYSTEM_MESSAGE=""
+# Fixed directives the budgeter may shorten to their first sentence when the
+# context is over its cap (the handoff path and a due transfer; never the
+# audit), joined by the ASCII unit separator.
+# note_advisory OFFSET records the block appended to MESSAGES since OFFSET.
+_ADVISORY_PIECES=""
+note_advisory() {
+  local block="${MESSAGES:$1}"
+  _ADVISORY_PIECES="${_ADVISORY_PIECES}${block%"$MYCELIUM_NL$MYCELIUM_NL"}"$'\x1f'
+}
 NOW_TS=$(date +%s)
 
 # Extract cwd from input
@@ -108,7 +117,9 @@ if ! mycelium__state "$REPO_ROOT" "$INPUT" \
 fi
 
 if [[ "${MYCELIUM_SESSION_SCOPED:-false}" == true ]]; then
-  MESSAGES="${MESSAGES}SESSION HANDOFF PATH: Write the complete five-section handoff for this root task to ${STATE_DIR}/last-session.md, using exactly these headings in this order, each with content: \`## What was worked on\`, \`## Key decisions made\`, \`## Blockers & surprises\`, \`## Current state\`, \`## Next steps\`. Each section needs at least one line of prose or a bullet besides its subheadings; write \`- None.\` when there is nothing to report. \`## Current state\` describes the project, not Stop status. Use these headings; a handoff that does not match a supported heading schema is replaced by a generic fallback at Stop. Accepted Stop will publish it to the shared resume pointer.\n\n"
+  _ADVISORY_AT=${#MESSAGES}
+  MESSAGES="${MESSAGES}SESSION HANDOFF PATH: Write the complete five-section handoff for this root task to ${STATE_DIR}/last-session.md, using exactly these headings in this order, each with content: \`## What was worked on\`, \`## Key decisions made\`, \`## Blockers & surprises\`, \`## Current state\`, \`## Next steps\`. Each section needs at least one line of prose or a bullet besides its subheadings; write \`- None.\` when there is nothing to report. \`## Current state\` describes the project, not Stop status. Use these headings; a handoff that does not match a supported heading schema is replaced by a generic fallback at Stop. Accepted Stop will publish it to the shared resume pointer.${MYCELIUM_NL}${MYCELIUM_NL}"
+  note_advisory "$_ADVISORY_AT"
 fi
 
 # Clean up stale sentinels from a crashed previous session BEFORE the
@@ -186,7 +197,7 @@ if [ -f "$ACTIVE_LOG_FILE" ]; then
     _STALE_OWNER_FORMAT="$MYCELIUM_MARKER_FORMAT"
   else
     _SHOULD_CLEAN=true
-    MESSAGES="${MESSAGES}CORRUPT SESSION MARKER: Removed an invalid active-session marker without following its path. Session lifecycle state will be rebuilt safely.\n\n"
+    MESSAGES="${MESSAGES}CORRUPT SESSION MARKER: Removed an invalid active-session marker without following its path. Session lifecycle state will be rebuilt safely.${MYCELIUM_NL}${MYCELIUM_NL}"
   fi
   # SessionStart represents a root host task; current Claude and Codex
   # subagents use their dedicated lifecycle events and retain the parent's
@@ -252,9 +263,9 @@ if [ -f "$ACTIVE_LOG_FILE" ]; then
   if [[ "$_DIFFERENT_ROOT_OWNER" == true ]]; then
     if [[ "$_SHOULD_CLEAN" == true ]]; then
       _SUPERSEDED_OWNER=true
-      MESSAGES="${MESSAGES}ABANDONED PRIOR SESSION: A new root host task superseded the inactive transaction owned by ${_STALE_OWNER_ID}. Its log and archived raw lineage were preserved for audit; this task has a fresh lifecycle transaction.\n\n"
+      MESSAGES="${MESSAGES}ABANDONED PRIOR SESSION: A new root host task superseded the inactive transaction owned by ${_STALE_OWNER_ID}. Its log and archived raw lineage were preserved for audit; this task has a fresh lifecycle transaction.${MYCELIUM_NL}${MYCELIUM_NL}"
     else
-      MESSAGES="${MESSAGES}ACTIVE SESSION PRESERVED: Another root task (${_STALE_OWNER_ID}) still owns this repository's live Mycelium transaction. This task will not replace or mutate that lifecycle state.\n\n"
+      MESSAGES="${MESSAGES}ACTIVE SESSION PRESERVED: Another root task (${_STALE_OWNER_ID}) still owns this repository's live Mycelium transaction. This task will not replace or mutate that lifecycle state.${MYCELIUM_NL}${MYCELIUM_NL}"
     fi
   fi
   if [ "$_SHOULD_CLEAN" = true ]; then
@@ -263,7 +274,7 @@ if [ -f "$ACTIVE_LOG_FILE" ]; then
     # transaction-scoped sentinel so the fresh root cannot mix old evidence or
     # inherit a completed work cycle.
     if [ -n "$_STALE_LOG" ] && [ -f "$_STALE_LOG" ] && ! grep -q "## Session Summary" "$_STALE_LOG"; then
-      MESSAGES="${MESSAGES}INCOMPLETE SESSION LOG: Previous session log at ${_STALE_LOG} was never finalized (likely a crashed session). Append a '## Session Summary' section (never rewrite the log; its header is hook-owned) and append a row to the registry, or delete it.\n\n"
+      MESSAGES="${MESSAGES}INCOMPLETE SESSION LOG: Previous session log at ${_STALE_LOG} was never finalized (likely a crashed session). Append a '## Session Summary' section (never rewrite the log; its header is hook-owned) and append a row to the registry, or delete it.${MYCELIUM_NL}${MYCELIUM_NL}"
     fi
     _ARCHIVE_FALLBACK="abandoned-$(date +%s)"
     if [ "${_SUPERSEDED_OWNER:-false}" = true ]; then
@@ -321,7 +332,7 @@ if [ ! -f "$ACTIVE_LOG_FILE" ] && [[ "${MYCELIUM_SESSION_SCOPED:-false}" == true
   if [[ -n "$MYCELIUM_MOVED_START_TS" ]] && (( MYCELIUM_MOVED_START_TS <= NOW_TS )); then
     CARRIED_START_TS="$MYCELIUM_MOVED_START_TS"
   fi
-  MESSAGES="${MESSAGES}SESSION MOVED: This session's transaction moved here from ${MYCELIUM_MOVED_FROM}; its handoff path is now ${STATE_DIR}/last-session.md.\n\n"
+  MESSAGES="${MESSAGES}SESSION MOVED: This session's transaction moved here from ${MYCELIUM_MOVED_FROM}; its handoff path is now ${STATE_DIR}/last-session.md.${MYCELIUM_NL}${MYCELIUM_NL}"
 fi
 
 # Record session-start timestamp — only for primary sessions (not subagents).
@@ -347,6 +358,16 @@ if [ "$FRESH_PRIMARY_SESSION" = true ] \
   rm -f "$STATE_DIR/mycelium-reminded.tmp"
   rm -f "$STATE_DIR/mycelium-session-activity.tmp"
 fi
+
+# Compaction, resume and /clear drop the post-action protocol from the
+# agent's context while its work cycle stays open. Forget only that it was
+# shown, so the cycle's next analysis run shows it again; the cycle itself
+# (reminder, baseline, activity) is kept. Claude and Codex report these
+# sources; the Antigravity adapter always sends startup, and an unknown or
+# missing source changes nothing.
+case "$SOURCE" in
+  compact | resume | clear) mycelium_clear_protocol_shown ;;
+esac
 
 # --- Scheduled-job stamp parsing (knowledge audit and transfer) ---
 # A stamp file's first whitespace-delimited token on line 1 is the stamp; any
@@ -388,11 +409,18 @@ KNOWLEDGE_DIR=$(mycelium_knowledge_dir)
 if [[ "$REOPEN" == true ]]; then
   :
 elif [ ! -d "$KNOWLEDGE_DIR" ]; then
-  MESSAGES="${MESSAGES}KNOWLEDGE SYSTEM INIT: ~/.mycelium/knowledge/ does not exist. Create the directory and initialize domain files per the progressive disclosure spec. Run this silently as a background task.\n\n"
+  MESSAGES="${MESSAGES}KNOWLEDGE SYSTEM INIT: ~/.mycelium/knowledge/ does not exist. Create the directory and initialize domain files per the progressive disclosure spec. Run this silently as a background task.${MYCELIUM_NL}${MYCELIUM_NL}"
 elif [ -f "$KNOWLEDGE_DIR/.last-audit" ]; then
   stamp_due_reason "$(first_stamp_token "$KNOWLEDGE_DIR/.last-audit")" "since last"
   if [ -n "$STAMP_DUE_REASON" ]; then
-    MESSAGES="${MESSAGES}KNOWLEDGE AUDIT DUE (${STAMP_DUE_REASON}): Dispatch a background capable subagent (max_turns: 15) to run the knowledge audit. Tasks: (1) BACKFILL PROMOTIONS — scan last ~14 days of entries in every .living/learnings.md under this tree (use tail -120, never full files); for each transferable learning (pattern applies beyond single project — async, API, debugging, test, env, etc.) that is NOT already present in the matching ${KNOWLEDGE_DIR}/{domain}.md file (grep for the learning's exact title — entries promoted inline will contain the same title), printf >> the entry as: ### Title (use the EXACT title from the learning entry) + **What**/**Evidence** (cite source project + date)/**When useful**/**Scope**/**Status: unreviewed**/**Last validated: YYYY-MM-DD**/**Promoted**: backfill by mycelium. (2) STALENESS — review existing entries in domain files; flag any with Last validated >90d old. (3) INDEX — if ${KNOWLEDGE_DIR}/INDEX.md exists, regenerate it with current per-domain entry counts. (4) TIMESTAMP — overwrite ${KNOWLEDGE_DIR}/.last-audit with exactly one line by running: printf '%s daily-audit\\n' \"\$(date +%s)\" > \"${KNOWLEDGE_DIR}/.last-audit\". Report single-line summary of promotions added. Do this silently alongside your current task.\n\n"
+    # Backfilled entries go through the checked writer, which refuses paths,
+    # private URLs and project names before they reach the shared store. It
+    # resolves the store as mycelium_knowledge_dir does, so no --global-dir.
+    _RECORD_HELPER=$(printf '%q' "$HERE/../scripts/record_living_entry.py")
+    # Not offered to the budgeter for shortening: this block is the only
+    # copy of the audit steps, including the stamp rewrite, so a shortened
+    # notice would leave the audit due every session with no way to clear it.
+    MESSAGES="${MESSAGES}KNOWLEDGE AUDIT DUE (${STAMP_DUE_REASON}): Dispatch a background capable subagent (max_turns: 15) to run the knowledge audit. Tasks: (1) BACKFILL PROMOTIONS — scan last ~14 days of entries in every .living/learnings.md under this tree (use tail -120, never full files); for each transferable learning (applies beyond one project) NOT already in the matching ${KNOWLEDGE_DIR}/{domain}.md file (grep for its exact title), run python3 ${_RECORD_HELPER} global --source-root <the dir holding that .living/> --domain {domain} --title <its EXACT title> --what <the pattern> --evidence <what showed it, generically> --when-useful <trigger> --promoted-by 'backfill by mycelium' (if it refuses a path, URL or project name, generalize and rerun). (2) STALENESS — flag domain-file entries last validated >90d ago. (3) INDEX — if ${KNOWLEDGE_DIR}/INDEX.md exists, regenerate it with current per-domain entry counts. (4) TIMESTAMP — overwrite ${KNOWLEDGE_DIR}/.last-audit with exactly one line by running: printf '%s daily-audit\\n' \"\$(date +%s)\" > \"${KNOWLEDGE_DIR}/.last-audit\". Report a one-line summary of promotions. Do this silently alongside your current task.${MYCELIUM_NL}${MYCELIUM_NL}"
   fi
 else
   echo "$(date +%s) auto-initialized" > "$KNOWLEDGE_DIR/.last-audit"
@@ -454,7 +482,9 @@ if [ -n "$META_PROJECT" ]; then
   fi
 
   if [ "$TRANSFER_STALE" = true ]; then
-    MESSAGES="${MESSAGES}KNOWLEDGE TRANSFER DUE (${TRANSFER_AGE_MSG}): Dispatch a background capable subagent to run the mycelium transfer protocol. The subagent should: read recent learnings from all subprojects under ${META_PROJECT}, identify cross-project transfer opportunities, and write a report to ${META_PROJECT}/.living/outputs/knowledge-transfers/$(date +%Y-%m-%d).md. Do not block on results.\n\n"
+    _ADVISORY_AT=${#MESSAGES}
+    MESSAGES="${MESSAGES}KNOWLEDGE TRANSFER DUE (${TRANSFER_AGE_MSG}): Dispatch a background capable subagent to run the mycelium transfer protocol. The subagent should: read recent learnings from all subprojects under ${META_PROJECT}, identify cross-project transfer opportunities, and write a report to ${META_PROJECT}/.living/outputs/knowledge-transfers/$(date +%Y-%m-%d).md. Do not block on results.${MYCELIUM_NL}${MYCELIUM_NL}"
+    note_advisory "$_ADVISORY_AT"
   fi
 fi
 
@@ -487,7 +517,7 @@ REGISTRY_EOF
     MAX_SESSION_NUM=0
     for _f in "$LOG_DIR"/${TODAY}-*.md; do
       [ -f "$_f" ] || continue
-      _SESSION_BASENAME=$(basename "$_f")
+      _SESSION_BASENAME="${_f##*/}"
       if [[ "$_SESSION_BASENAME" =~ ^${TODAY}-([0-9]+)-.*\.md$ ]]; then
         _SESSION_NUM_VALUE=$((10#${BASH_REMATCH[1]}))
         if (( _SESSION_NUM_VALUE > MAX_SESSION_NUM )); then
@@ -533,7 +563,7 @@ REGISTRY_EOF
       [ -f "$_pf" ] && PREV_LOG="$_pf"
     done
     if [ -n "$PREV_LOG" ]; then
-      PREV_LINK="$(basename "$PREV_LOG")"
+      PREV_LINK="${PREV_LOG##*/}"
     else
       PREV_LINK="(first session)"
     fi
@@ -609,9 +639,12 @@ LOG_EOF
     # --counts-only if the script is too old to know the new flag.
     GENERATE_INDEX_SCRIPT="$HERE/../scripts/generate_index.py"
     if [[ "$REOPEN" != true ]] && [ -f "$GENERATE_INDEX_SCRIPT" ]; then
-      python3 "$GENERATE_INDEX_SCRIPT" --living-dir "$LIVING_DIR" --summary-heuristic >/dev/null 2>&1 \
-        || python3 "$GENERATE_INDEX_SCRIPT" --living-dir "$LIVING_DIR" --counts-only >/dev/null 2>&1 \
-        || true
+      _INDEX_ERR=$(python3 "$GENERATE_INDEX_SCRIPT" --living-dir "$LIVING_DIR" --summary-heuristic 2>&1 >/dev/null) \
+        || {
+          _INDEX_REASON=$(printf '%s\n' "$_INDEX_ERR" | awk 'NF{l=$0} END{print l}' | tr -d '\r"\\' | cut -c1-120)
+          python3 "$GENERATE_INDEX_SCRIPT" --living-dir "$LIVING_DIR" --counts-only >/dev/null 2>&1 || true
+          MESSAGES="${MESSAGES}KNOWLEDGE MAP REFRESH FAILED: ${_INDEX_REASON:-unknown error}${MYCELIUM_NL}${MYCELIUM_NL}"
+        }
     fi
 
     # Snapshot the repository only after SessionStart's own log/INDEX writes.
@@ -650,20 +683,23 @@ elif [[ "$FRESH_PRIMARY_SESSION" == true ]]; then
   rm -f "$_CARRIED_TS_FILE"
 fi
 
+# Release lifecycle and session locks before read-only context/summary assembly
+# so concurrent starts or Stop hooks never wait behind summary formatting.
+mycelium_release_session_lock
+mycelium_release_stop_lock
+
 # A reopen is silent: the PostToolUse hook that asked for it reports to the
 # model itself, with this transaction's log path.
 if [[ "$REOPEN" == true ]]; then
   exit 0
 fi
 
-# Only run .living/ health checks on fresh session starts
-if [ "$SOURCE" != "startup" ]; then
-  # Emit any accumulated messages (e.g. knowledge audit) and exit
-  if [ -n "$MESSAGES" ]; then
-    mycelium_emit_context "SessionStart" "$MESSAGES"
-  fi
-  exit 0
-fi
+_HANDOFF_PIECE=""
+_LOG_PIECE=""
+_FINDINGS_INDEX_PIECE=""
+_MAP_PIECE=""
+
+if [ "$SOURCE" = "startup" ]; then
 
 # --- Session resume: load last-session.md if recent ---
 SESSION_FILE="$STATE_DIR/last-session.md"
@@ -681,9 +717,10 @@ if [ -f "$SESSION_FILE" ]; then
       SESSION_DATE=$(stat -f '%Sm' -t '%Y-%m-%d %H:%M' "$SESSION_FILE" 2>/dev/null \
         || date -r "$SESSION_FILE" '+%Y-%m-%d %H:%M' 2>/dev/null \
         || echo "recent")
-      SYSTEM_MESSAGE="SESSION RESUME (${SESSION_DATE}):\n${SESSION_CONTENT}"
+      SYSTEM_MESSAGE="SESSION RESUME (${SESSION_DATE}):${MYCELIUM_NL}${SESSION_CONTENT}"
       # Add full content to agent context via MESSAGES accumulator
-      MESSAGES="${MESSAGES}${SESSION_CONTENT}\n\nPresent the user with a 1-2 sentence reminder of the above before proceeding.\n\n"
+      _HANDOFF_PIECE="$SESSION_CONTENT"
+      MESSAGES="${MESSAGES}${SESSION_CONTENT}${MYCELIUM_NL}${MYCELIUM_NL}Present the user with a 1-2 sentence reminder of the above before proceeding.${MYCELIUM_NL}${MYCELIUM_NL}"
     fi
   fi
 fi
@@ -696,8 +733,9 @@ if [ -d "$SESSION_LOG_DIR" ] && [ -f "$SESSION_LOG_DIR/LOG_REGISTRY.md" ]; then
   if [ -n "$RECENT_ROWS" ]; then
     HEADER="| Date | Session ID | Project | Branch | Duration | Files Changed | Summary | Key Outputs | Status | Tags | Log |"
     SEPARATOR="|------|-----------|---------|--------|----------|---------------|---------|-------------|--------|------|-----|"
-    LOG_CONTEXT="RECENT SESSION LOG (${PROJECT_SLUG}):\n${HEADER}\n${SEPARATOR}\n${RECENT_ROWS}\n\nFull logs: .living/log/"
-    MESSAGES="${MESSAGES}${LOG_CONTEXT}\n\n"
+    LOG_CONTEXT="RECENT SESSION LOG (${PROJECT_SLUG}):${MYCELIUM_NL}${HEADER}${MYCELIUM_NL}${SEPARATOR}${MYCELIUM_NL}${RECENT_ROWS}${MYCELIUM_NL}${MYCELIUM_NL}Full logs: .living/log/"
+    _LOG_PIECE="$LOG_CONTEXT"
+    MESSAGES="${MESSAGES}${LOG_CONTEXT}${MYCELIUM_NL}${MYCELIUM_NL}"
   fi
 fi
 
@@ -717,7 +755,8 @@ if [ -d "$LIVING_DIR/findings" ]; then
   # Load cross-project findings index if it exists
   if [ -n "$META_ROOT" ] && [ -f "$META_ROOT/.living/findings/INDEX.md" ]; then
     FINDINGS_INDEX=$(cat "$META_ROOT/.living/findings/INDEX.md")
-    MESSAGES="${MESSAGES}${FINDINGS_INDEX}\n\n"
+    _FINDINGS_INDEX_PIECE="$FINDINGS_INDEX"
+    MESSAGES="${MESSAGES}${FINDINGS_INDEX}${MYCELIUM_NL}${MYCELIUM_NL}"
   fi
 
   # Mention per-project FINDINGS_REGISTRY.md if it exists
@@ -726,20 +765,21 @@ if [ -d "$LIVING_DIR/findings" ]; then
     # Count topic files (excluding INDEX.md and FINDINGS_REGISTRY.md)
     TOPIC_COUNT=0
     for _tf in "$LIVING_DIR/findings/"*.md; do
-      _bn=$(basename "$_tf")
-      if [ "$_bn" != "INDEX.md" ] && [ "$_bn" != "FINDINGS_REGISTRY.md" ] && [ -f "$_tf" ]; then
+      [ -f "$_tf" ] || continue
+      _bn="${_tf##*/}"
+      if [ "$_bn" != "INDEX.md" ] && [ "$_bn" != "FINDINGS_REGISTRY.md" ]; then
         TOPIC_COUNT=$((TOPIC_COUNT + 1))
       fi
     done
     REGISTRY_ROWS=$(grep -c "^| F-" "$FINDINGS_REGISTRY" 2>/dev/null || true)
     REGISTRY_ROWS=${REGISTRY_ROWS:-0}
-    MESSAGES="${MESSAGES}FINDINGS REGISTRY: .living/findings/FINDINGS_REGISTRY.md exists (${REGISTRY_ROWS} findings across ${TOPIC_COUNT} topics). Read it for a quick scan of all findings in this project.\n\n"
+    MESSAGES="${MESSAGES}FINDINGS REGISTRY: .living/findings/FINDINGS_REGISTRY.md exists (${REGISTRY_ROWS} findings across ${TOPIC_COUNT} topics). Read it for a quick scan of all findings in this project.${MYCELIUM_NL}${MYCELIUM_NL}"
   fi
 fi
 
 # Check 1: .living/ directory exists
 if [ ! -d "$LIVING_DIR" ]; then
-  MESSAGES="${MESSAGES}MYCELIUM WARNING: This repository has no .living/ directory. The post-action hook protocol has nowhere to write learnings and decisions. Run mycelium init to scaffold the living layer, or create .living/ manually with decisions.md, learnings.md, and conventions.md.\n\n"
+  MESSAGES="${MESSAGES}MYCELIUM WARNING: This repository has no .living/ directory. The post-action hook protocol has nowhere to write learnings and decisions. Run mycelium init to scaffold the living layer, or create .living/ manually with decisions.md, learnings.md, and conventions.md.${MYCELIUM_NL}${MYCELIUM_NL}"
 else
   # Check 2: Required files exist
   MISSING_FILES=()
@@ -752,7 +792,7 @@ else
   if [ ${#MISSING_FILES[@]} -gt 0 ]; then
     MISSING_LIST=$(printf ", %s" "${MISSING_FILES[@]}")
     MISSING_LIST=${MISSING_LIST:2}  # Remove leading ", "
-    MESSAGES="${MESSAGES}MYCELIUM WARNING: .living/ is missing required files: ${MISSING_LIST}. Create them before starting work so the post-action protocol can log learnings and decisions.\n\n"
+    MESSAGES="${MESSAGES}MYCELIUM WARNING: .living/ is missing required files: ${MISSING_LIST}. Create them before starting work so the post-action protocol can log learnings and decisions.${MYCELIUM_NL}${MYCELIUM_NL}"
   fi
 fi
 
@@ -795,12 +835,17 @@ PY
   DECISIONS_COUNT=${DECISIONS_COUNT:-0}
   CONVENTIONS_COUNT=${CONVENTIONS_COUNT:-0}
 
-  # Count session logs (exclude registry files)
+  # Count session logs (exclude registry files) and locate the most recent log in one pass
   SESSION_LOG_COUNT=0
+  MOST_RECENT_LOG=""
   if [ -d "$LOG_DIR" ]; then
     for _lf in "$LOG_DIR"/*.md; do
-      _bn=$(basename "$_lf" 2>/dev/null || true)
-      [ -f "$_lf" ] && [ "$_bn" != "LOG_REGISTRY.md" ] && [ "$_bn" != "REGISTRY.md" ] && SESSION_LOG_COUNT=$((SESSION_LOG_COUNT + 1))
+      [ -f "$_lf" ] || continue
+      _bn="${_lf##*/}"
+      if [ "$_bn" != "LOG_REGISTRY.md" ] && [ "$_bn" != "REGISTRY.md" ]; then
+        SESSION_LOG_COUNT=$((SESSION_LOG_COUNT + 1))
+        MOST_RECENT_LOG="$_lf"
+      fi
     done
   fi
 
@@ -808,26 +853,19 @@ PY
   FINDINGS_COUNT=0
   if [ -d "$LIVING_DIR/findings" ]; then
     for _ff in "$LIVING_DIR/findings"/*.md; do
-      _ffbn=$(basename "$_ff")
-      [ -f "$_ff" ] && [ "$_ffbn" != "INDEX.md" ] && [ "$_ffbn" != "FINDINGS_REGISTRY.md" ] && FINDINGS_COUNT=$((FINDINGS_COUNT + 1))
+      [ -f "$_ff" ] || continue
+      _ffbn="${_ff##*/}"
+      [ "$_ffbn" != "INDEX.md" ] && [ "$_ffbn" != "FINDINGS_REGISTRY.md" ] && FINDINGS_COUNT=$((FINDINGS_COUNT + 1))
     done
   fi
 
   # Extract a brief highlight from the most recent session log
   LAST_SESSION_DATE=""
   LAST_SESSION_SNIPPET=""
-  if [ -d "$LOG_DIR" ] && [ "$SESSION_LOG_COUNT" -gt 0 ]; then
-    # Find the most recently modified session log
-    MOST_RECENT_LOG=""
-    for _lf in "$LOG_DIR"/*.md; do
-      _bn=$(basename "$_lf" 2>/dev/null || true)
-      [ -f "$_lf" ] && [ "$_bn" != "LOG_REGISTRY.md" ] && [ "$_bn" != "REGISTRY.md" ] && MOST_RECENT_LOG="$_lf"
-    done
-    if [ -n "$MOST_RECENT_LOG" ]; then
-      LAST_SESSION_DATE=$(basename "$MOST_RECENT_LOG" | cut -d'-' -f1-3)
-      # Extract first timestamped entry content (bullet lines after the first ### HH:MM header)
-      LAST_SESSION_SNIPPET=$(awk '/^### [0-9][0-9]:[0-9][0-9]/{found=1; next} found && /^-/{print; count++; if(count>=2) exit} found && /^###/{exit}' "$MOST_RECENT_LOG" 2>/dev/null | head -2 | sed 's/^- //' | tr '\n' ' ' | sed 's/  */ /g;s/ $//')
-    fi
+  if [ -n "$MOST_RECENT_LOG" ]; then
+    LAST_SESSION_DATE=$(printf '%s\n' "${MOST_RECENT_LOG##*/}" | cut -d'-' -f1-3)
+    # Extract first timestamped entry content (bullet lines after the first ### HH:MM header)
+    LAST_SESSION_SNIPPET=$(awk '/^### [0-9][0-9]:[0-9][0-9]/{found=1; next} found && /^-/{print; count++; if(count>=2) exit} found && /^###/{exit}' "$MOST_RECENT_LOG" 2>/dev/null | head -2 | sed 's/^- //' | tr '\n' ' ' | sed 's/  */ /g;s/ $//')
   fi
 
   # Build summary line
@@ -840,7 +878,7 @@ PY
     SUMMARY_LINE="${SUMMARY_LINE} Last session: ${LAST_SESSION_DATE}."
   fi
 
-  MESSAGES="${MESSAGES}${SUMMARY_LINE}\n\n"
+  MESSAGES="${MESSAGES}${SUMMARY_LINE}${MYCELIUM_NL}${MYCELIUM_NL}"
 
   # --- Inject INDEX.md knowledge cluster summaries ---
   INDEX_FILE="$LIVING_DIR/INDEX.md"
@@ -849,10 +887,105 @@ PY
     if grep -q "<!-- BEGIN KNOWLEDGE SUMMARY -->" "$INDEX_FILE" 2>/dev/null; then
       KNOWLEDGE_SUMMARY=$(awk '/<!-- BEGIN KNOWLEDGE SUMMARY -->/{found=1; next} /<!-- END KNOWLEDGE SUMMARY -->/{exit} found{print}' "$INDEX_FILE" 2>/dev/null)
       if [ -n "$KNOWLEDGE_SUMMARY" ]; then
-        MESSAGES="${MESSAGES}KNOWLEDGE MAP (read .living/INDEX.md for full details):\n${KNOWLEDGE_SUMMARY}\n\nReview relevant clusters before making decisions in those areas.\n\n"
+        _MAP_PIECE="$KNOWLEDGE_SUMMARY"
+        MESSAGES="${MESSAGES}KNOWLEDGE MAP (read .living/INDEX.md for full details):${MYCELIUM_NL}${KNOWLEDGE_SUMMARY}${MYCELIUM_NL}${MYCELIUM_NL}Review relevant clusters before making decisions in those areas.${MYCELIUM_NL}${MYCELIUM_NL}"
       fi
     fi
     # If file exists but has no sentinels (legacy format), skip — don't load the whole file
+  fi
+  # --- Surface active-recall escalation alerts when recall-ledger.json exists ---
+  # Zero Python overhead on fresh repos without a recall-ledger.json file.
+  if [ -f "$REPO_ROOT/.mycelium/recall-ledger.json" ] && [ ! -L "$REPO_ROOT/.mycelium/recall-ledger.json" ] && [ -f "$HERE/../scripts/recall_attribution.py" ]; then
+    _ESC_LINE=$(python3 -I "$HERE/../scripts/recall_attribution.py" report --repo "$REPO_ROOT" --summary-line --local-only 2>/dev/null || true)
+    if [ -n "$_ESC_LINE" ]; then
+      MESSAGES="${MESSAGES}${_ESC_LINE}${MYCELIUM_NL}${MYCELIUM_NL}"
+    fi
+  fi
+  # --- Surface automated hardening queue when hardening-queue.json exists ---
+  # Zero Python overhead on fresh repos without a hardening-queue.json file.
+  if [ "${MYCELIUM_HARDENING_QUEUE:-1}" = "1" ] && [ ! -L "$REPO_ROOT/.mycelium" ] && [ -f "$REPO_ROOT/.mycelium/hardening-queue.json" ] && [ ! -L "$REPO_ROOT/.mycelium/hardening-queue.json" ] && [ -f "$HERE/../scripts/hardening_queue.py" ]; then
+    _HQ_LINE=$(python3 -I "$HERE/../scripts/hardening_queue.py" summary-line --repo "$REPO_ROOT" --max-chars 400 --refresh 2>/dev/null || true)
+    if [ -n "$_HQ_LINE" ]; then
+      MESSAGES="${MESSAGES}${_HQ_LINE}${MYCELIUM_NL}${MYCELIUM_NL}"
+    fi
+  fi
+fi
+elif [ "$SOURCE" = "compact" ]; then
+  # 1. Reset active-recall dedupe & char budget on compaction (zero Python overhead when absent)
+  if [ "${MYCELIUM_ACTIVE_RECALL:-1}" = "1" ] && [ -f "$HERE/../scripts/active_recall.py" ]; then
+    _RECALL_SID=""
+    if [ -n "${HOST_SESSION_ID:-}" ] && [ "${#HOST_SESSION_ID}" -le 128 ]; then
+      _RECALL_SID="$HOST_SESSION_ID"
+    fi
+    if [ -n "$_RECALL_SID" ]; then
+      _RECALL_STATE_PATH="$REPO_ROOT/.mycelium/sessions/${_RECALL_SID}/active-recall-state.json"
+    else
+      _RECALL_STATE_PATH="$REPO_ROOT/.mycelium/active-recall-state.json"
+    fi
+    if [ -f "$_RECALL_STATE_PATH" ] && [ ! -L "$_RECALL_STATE_PATH" ]; then
+      if [ -n "$_RECALL_SID" ]; then
+        python3 -I "$HERE/../scripts/active_recall.py" compact-reset --repo-root "$REPO_ROOT" --session-id "$_RECALL_SID" >/dev/null 2>&1 || true
+      else
+        python3 -I "$HERE/../scripts/active_recall.py" compact-reset --repo-root "$REPO_ROOT" >/dev/null 2>&1 || true
+      fi
+    fi
+  fi
+
+  # 2. Remind the compacted model of the append-only active session log path
+  if [ -f "$ACTIVE_LOG_FILE" ] && [ ! -L "$ACTIVE_LOG_FILE" ]; then
+    _COMPACT_LOG_PATH=$(head -n 1 "$ACTIVE_LOG_FILE" 2>/dev/null || true)
+    if [ -n "$_COMPACT_LOG_PATH" ]; then
+      case "$MESSAGES" in
+        *"$_COMPACT_LOG_PATH"*) ;;
+        *) MESSAGES="${MESSAGES}ACTIVE SESSION LOG (append-only; do not rewrite header): ${_COMPACT_LOG_PATH}${MYCELIUM_NL}${MYCELIUM_NL}" ;;
+      esac
+    fi
+  fi
+
+  # 3. Re-inject only the compact KNOWLEDGE MAP (skipping stale last-session.md, LOG_REGISTRY.md, and counts)
+  if [ -d "$LIVING_DIR" ] && [ ! -L "$LIVING_DIR" ]; then
+    INDEX_FILE="$LIVING_DIR/INDEX.md"
+    if [ -f "$INDEX_FILE" ] && [ ! -L "$INDEX_FILE" ] && grep -q "<!-- BEGIN KNOWLEDGE SUMMARY -->" "$INDEX_FILE" 2>/dev/null; then
+      KNOWLEDGE_SUMMARY=$(awk '/<!-- BEGIN KNOWLEDGE SUMMARY -->/{found=1; next} /<!-- END KNOWLEDGE SUMMARY -->/{exit} found{print}' "$INDEX_FILE" 2>/dev/null)
+      if [ -n "$KNOWLEDGE_SUMMARY" ]; then
+        _MAP_PIECE="$KNOWLEDGE_SUMMARY"
+        MESSAGES="${MESSAGES}KNOWLEDGE MAP (re-injected after compaction; read .living/INDEX.md for full details):${MYCELIUM_NL}${KNOWLEDGE_SUMMARY}${MYCELIUM_NL}${MYCELIUM_NL}"
+      fi
+    fi
+  fi
+fi
+
+# --- Cap SessionStart channels at conservative character limits ---
+# Route both additionalContext and systemMessage through the shared hook budgeter
+# so both channels stay bounded on mature repositories.
+_MAX_SESSION_CHARS="${MYCELIUM_SESSION_START_MAX_CHARS:-6000}"
+_MAX_SYSTEM_CHARS="${MYCELIUM_SYSTEM_MESSAGE_MAX_CHARS:-4000}"
+[[ "$_MAX_SESSION_CHARS" =~ ^[0-9]+$ ]] || _MAX_SESSION_CHARS=6000
+[[ "$_MAX_SYSTEM_CHARS" =~ ^[0-9]+$ ]] || _MAX_SYSTEM_CHARS=4000
+_HOOK_BUDGET_SCRIPT="$HERE/../scripts/hook_budget.py"
+if [ -f "$_HOOK_BUDGET_SCRIPT" ] && {
+  (( _MAX_SESSION_CHARS > 0 && ${#MESSAGES} > _MAX_SESSION_CHARS )) \
+  || (( _MAX_SYSTEM_CHARS > 0 && ${#SYSTEM_MESSAGE} > _MAX_SYSTEM_CHARS ));
+}; then
+  _NEW_MESSAGES=""
+  _NEW_SYSTEM=""
+  _BUDGET_OK=""
+  {
+    IFS= read -r -d '' _NEW_MESSAGES || true
+    IFS= read -r -d '' _NEW_SYSTEM || true
+    IFS= read -r -d '' _BUDGET_OK || true
+  } < <(
+    printf '%s\0%s\0%s\0%s\0%s\0%s\0%s' \
+      "$MESSAGES" "$SYSTEM_MESSAGE" "$_FINDINGS_INDEX_PIECE" "$_MAP_PIECE" "$_LOG_PIECE" "$_HANDOFF_PIECE" \
+      "$_ADVISORY_PIECES" \
+      | python3 -I "$_HOOK_BUDGET_SCRIPT" \
+          --mode session-start \
+          --max-context "$_MAX_SESSION_CHARS" \
+          --max-system "$_MAX_SYSTEM_CHARS" 2>/dev/null || true
+  )
+  if [[ "$_BUDGET_OK" == "OK" ]]; then
+    MESSAGES="$_NEW_MESSAGES"
+    SYSTEM_MESSAGE="$_NEW_SYSTEM"
   fi
 fi
 

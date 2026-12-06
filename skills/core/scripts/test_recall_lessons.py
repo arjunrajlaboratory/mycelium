@@ -387,3 +387,191 @@ class TestFollow:
         assert result.returncode == 0
         assert "Revert to edgeR" in result.stdout
         assert "Switch differential-expression model" in result.stdout
+
+    def test_cli_expand_defaults_living_dir_and_accepts_multiple_ids(self, tmp_path: Path) -> None:
+        ld = tmp_path / ".living"
+        ld.mkdir()
+        _seed(ld)
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(_SCRIPT_DIR / "recall_lessons.py"),
+                "--expand",
+                "L-1",
+                "D-1",
+            ],
+            cwd=str(tmp_path),
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode == 0, res.stderr
+        assert "Body of L-1." in res.stdout
+        assert "Rationale of D-1." in res.stdout
+
+    def test_system_python39_import_and_expand_optin_boundaries(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        if Path("/usr/bin/python3").exists():
+            py_res = subprocess.run(
+                ["/usr/bin/python3", str(_SCRIPT_DIR / "recall_lessons.py"), "--help"],
+                capture_output=True,
+                text=True,
+            )
+            assert py_res.returncode == 0, py_res.stderr
+
+        parent = tmp_path / "ParentOrg"
+        p_living = parent / ".living"
+        p_living.mkdir(parents=True)
+        (p_living / "learnings.md").write_text(
+            "# Learnings\n\n### [2026-10-01] Parent-only rule\n**Rule**: Never leak parent.\n",
+            encoding="utf-8",
+        )
+        (p_living / "decisions.md").write_text("# Decisions\n", encoding="utf-8")
+
+        gdir = tmp_path / "global_k"
+        gdir.mkdir()
+        (gdir / "python.md").write_text(
+            "# Python\n\n### [2026-10-02] Global rule\n**What:** Global tip.\n**Scope:** general\n",
+            encoding="utf-8",
+        )
+
+        child = parent / "ChildRepo"
+        c_living = child / ".living"
+        (c_living / "findings").mkdir(parents=True)
+        (c_living / "learnings.md").write_text("# Learnings\n", encoding="utf-8")
+        (c_living / "decisions.md").write_text("# Decisions\n", encoding="utf-8")
+        (c_living / "findings" / "cohort_alpha.md").write_text(
+            "# Cohort Alpha\n\n## F-001: Alpha holds\n**Status:** active\n**Claim:** Holds.\n",
+            encoding="utf-8",
+        )
+
+        monkeypatch.setenv("MYCELIUM_FEDERATED_RECALL", "0")
+        monkeypatch.setenv("MYCELIUM_GLOBAL_RECALL", "0")
+        monkeypatch.setenv("MYCELIUM_GLOBAL_KNOWLEDGE_DIR", str(gdir))
+
+        # With opt-ins OFF, parent L-1 and global G-python-1 MUST NOT leak
+        assert rl.expand_entries(c_living, ["L-1", "G-python-1"]) == []
+
+        # Finding source_path uses exact topic filename, not findings.md
+        f_exp = rl.expand_entries(c_living, ["F-1"])
+        assert len(f_exp) == 1
+        assert f_exp[0]["source_path"].endswith(".living/findings/cohort_alpha.md")
+
+        # Parent expansion uses parent: canonical_key when opted in
+        p_exp = rl.expand_entries(c_living, ["L-1"], include_parent=True)
+        assert len(p_exp) == 1
+        assert p_exp[0]["canonical_key"].startswith("parent:")
+
+        # Symlinked --living-dir rejected before .resolve()
+        sym_living = tmp_path / "sym_living"
+        sym_living.symlink_to(c_living)
+        sym_cli = subprocess.run(
+            [sys.executable, str(_SCRIPT_DIR / "recall_lessons.py"), "--living-dir", str(sym_living), "--expand", "F-1"],
+            capture_output=True,
+            text=True,
+        )
+        assert sym_cli.returncode == 2
+
+
+# --- Finding IDs are project-wide, and the index keeps the authored F-NNN ---------------
+
+
+@pytest.fixture()
+def findings_living(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("MYCELIUM_KNOWLEDGE_DIR", str(tmp_path / "home" / ".mycelium" / "knowledge"))
+    monkeypatch.delenv("MYCELIUM_FEDERATED_RECALL", raising=False)
+    monkeypatch.delenv("MYCELIUM_GLOBAL_RECALL", raising=False)
+    living = tmp_path / "repo" / ".living"
+    living.mkdir(parents=True)
+    (living / "learnings.md").write_text("# Learnings\n", encoding="utf-8")
+    (living / "decisions.md").write_text("# Decisions\n", encoding="utf-8")
+    return living
+
+
+def _finding_ids(living: Path) -> dict:
+    import memory_index as mi
+
+    return {e["title"]: e["entry_id"] for e in mi.parse_living_entries(living) if e["source_file"] == "findings"}
+
+
+def test_second_topic_does_not_restart_at_f001(findings_living: Path) -> None:
+    import record_living_entry as rle
+
+    a = rle.record_finding(findings_living, topic="calibration", claim="Alpha holds.", implications="i.")
+    b = rle.record_finding(findings_living, topic="batch-effects", claim="Batch two drifts.", implications="i.")
+    c = rle.record_finding(findings_living, topic="calibration", claim="Beta holds.", implications="i.")
+    assert [a["finding_id"], b["finding_id"], c["finding_id"]] == ["F-001", "F-002", "F-003"]
+
+
+def test_finding_numbering_continues_after_the_highest_id_in_any_topic(findings_living: Path) -> None:
+    import record_living_entry as rle
+
+    fdir = findings_living / "findings"
+    fdir.mkdir()
+    (fdir / "old-topic.md").write_text(
+        "# old-topic\n\n## F-007: Earlier finding\n**Status:** supported\n"
+        "```markdown\n## F-099: example inside a fence\n```\n",
+        encoding="utf-8",
+    )
+    res = rle.record_finding(findings_living, topic="new-topic", claim="Fresh claim.", implications="i.")
+    assert res["finding_id"] == "F-008"
+
+
+def test_index_keeps_authored_finding_ids_and_expand_accepts_both_spellings(findings_living: Path) -> None:
+    import record_living_entry as rle
+
+    rle.record_finding(findings_living, topic="calibration", claim="Alpha calibration holds.", implications="i.")
+    rle.record_finding(findings_living, topic="batch-effects", claim="Batch two drifts upward.", implications="i.")
+    assert _finding_ids(findings_living) == {"Alpha calibration holds.": "F-001", "Batch two drifts upward.": "F-002"}
+
+    for spelling in ("F-002", "F-2", "f-002"):
+        out = rl.expand_entries(findings_living, [spelling])
+        assert [r["title"] for r in out] == ["Batch two drifts upward."], spelling
+    assert [r["title"] for r in rl.expand_entries(findings_living, ["F-1"])] == ["Alpha calibration holds."]
+
+
+def test_legacy_duplicate_finding_ids_across_topics_stay_indexable(findings_living: Path, tmp_path: Path) -> None:
+    """Older projects numbered per file; two F-001 must not collide in the index."""
+    import memory_index as mi
+
+    fdir = findings_living / "findings"
+    fdir.mkdir()
+    (fdir / "alpha.md").write_text("# alpha\n\n## F-001: Alpha holds\n**Status:** supported\n", encoding="utf-8")
+    (fdir / "beta.md").write_text("# beta\n\n## F-001: Beta holds\n**Status:** supported\n", encoding="utf-8")
+    (fdir / "notes.md").write_text("# Narrative notes\n\nSome prose.\n", encoding="utf-8")
+
+    ids = _finding_ids(findings_living)
+    assert ids["Alpha holds"] == "F-001"
+    assert ids["Beta holds"] == "beta:F-001"
+    assert ids["Narrative notes"] == "F-2"  # positional ids skip authored numbers
+    stats = mi.build_index(findings_living, tmp_path / "idx.sqlite", force=True)
+    assert stats["total_entries"] == 3
+    assert [r["title"] for r in rl.expand_entries(findings_living, ["beta:F-001"])] == ["Beta holds"]
+
+
+def test_repeated_qualified_finding_ids_get_a_file_order_suffix(findings_living: Path, tmp_path: Path) -> None:
+    """An earlier topic claims F-001 and a later one holds two F-001s: each still gets its own ID."""
+    import memory_index as mi
+
+    fdir = findings_living / "findings"
+    fdir.mkdir()
+    (fdir / "alpha.md").write_text("# alpha\n\n## F-001: Alpha holds\n**Status:** supported\n", encoding="utf-8")
+    (fdir / "beta.md").write_text(
+        "# beta\n\n## F-001: Beta first\n**Status:** supported\n\n"
+        "## F-001: Beta second\n**Status:** supported\n\n"
+        "## F-001: Beta third\n**Status:** supported\n",
+        encoding="utf-8",
+    )
+    ids = _finding_ids(findings_living)
+    assert ids == {
+        "Alpha holds": "F-001",
+        "Beta first": "beta:F-001",
+        "Beta second": "beta:F-001#2",
+        "Beta third": "beta:F-001#3",
+    }
+    stats = mi.build_index(findings_living, tmp_path / "idx.sqlite", force=True)
+    assert stats["total_entries"] == 4
+    assert [r["title"] for r in rl.expand_entries(findings_living, ["beta:F-001"])] == ["Beta first"]
+    assert [r["title"] for r in rl.expand_entries(findings_living, ["beta:F-001#2"])] == ["Beta second"]
+    assert [r["title"] for r in rl.expand_entries(findings_living, ["F-001"])] == ["Alpha holds"]

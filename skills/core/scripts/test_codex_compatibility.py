@@ -301,7 +301,7 @@ def test_codex_plugin_bundles_stable_dynamic_hooks():
         for group in groups
         for handler in group["hooks"]
     ]
-    assert len(commands) == 8
+    assert len(commands) == 13
     assert all("${PLUGIN_ROOT}" in command for command in commands)
     assert all("mycelium-codex-dispatch.sh" in command for command in commands)
     assert all('${PLUGIN_ROOT:-}' in command for command in commands)
@@ -328,7 +328,7 @@ def test_readme_documents_codex_install_update_and_migration():
     assert "Use `$mycelium:core` to migrate" in readme
     assert "Migration is idempotent" in readme
     assert "open `/hooks`" in readme
-    assert "trust all eight Mycelium command hooks" in normalized
+    assert "trust all thirteen Mycelium command hooks" in normalized
     assert "codex update" in readme
 
 
@@ -548,7 +548,7 @@ def test_init_uses_plugin_bundled_codex_hooks_and_agent_guidance(tmp_path, capsy
     assert not (repo / ".codex" / "hooks.json").exists()
     assert "bundled with the Mycelium plugin via PLUGIN_ROOT" in install_output
     assert "open /hooks" in install_output
-    assert "trust all eight Mycelium hooks" in install_output
+    assert "trust all thirteen Mycelium hooks" in install_output
     assert "every plugin upgrade or reinstall needs this review again" in (
         " ".join(install_output.split())
     )
@@ -1190,14 +1190,14 @@ def test_codex_post_tool_use_uses_nested_context(tmp_path):
     assert (repo / ".mycelium" / "mycelium-reminded.tmp").is_file()
 
 
-def _post_action_context(repo: Path) -> str:
+def _post_action_context(repo: Path, command: str = "python analysis.py") -> str:
     result = _run_hook(
         "mycelium-post-action.sh",
         repo,
         {
             "cwd": str(repo),
             "tool_name": "Bash",
-            "tool_input": {"command": "python analysis.py"},
+            "tool_input": {"command": command},
             "turn_id": "turn-wf",
         },
     )
@@ -5053,3 +5053,121 @@ def test_codex_session_in_a_subproject_records_its_own_living_folder(
 
     assert stop.returncode == 0, stop.stderr
     assert _stop_blocked(stop) is blocked, stop.stdout
+
+
+def test_post_action_asks_for_the_declared_step_export_after_dvc(tmp_path):
+    # Snakemake exports from its own onsuccess handler; a DVC run needs the
+    # exporter afterwards, and a session that skipped the guide must hear it.
+    repo = _repo(tmp_path)
+    (repo / ".living" / "workflow.json").write_text(
+        '{"workflow": {"tool": "dvc"}}\n', encoding="utf-8")
+    (repo / "analysis" / "ef").mkdir(parents=True)
+    (repo / "analysis" / "ef" / "dvc.yaml").write_text("stages: {}\n", encoding="utf-8")
+
+    def context_for(command: str) -> str:
+        # Once the bookkeeping reminder has fired, a call may add nothing.
+        result = _run_hook("mycelium-post-action.sh", repo, {
+            "cwd": str(repo), "tool_name": "Bash", "tool_input": {"command": command},
+            "turn_id": "turn-wf"})
+        assert result.returncode == 0, result.stderr
+        if not result.stdout.strip():
+            return ""
+        return json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
+
+    context = context_for("dvc repro analysis/ef/dvc.yaml")
+    assert "DECLARED STEPS" in context
+    assert "export_declared_steps.py" in context and " dvc" in context
+    # The line is not used up by the once-per-cycle reminder.
+    assert "DECLARED STEPS" in context_for("dvc repro analysis/ef/dvc.yaml")
+    assert "DECLARED STEPS" not in context_for(
+        'dvc repro analysis/ef/dvc.yaml && python3 '
+        '"$(cat .mycelium/plugin-root)/skills/core/scripts/export_declared_steps.py" dvc')
+    assert "DECLARED STEPS" not in context_for("python analysis.py")
+    assert "DECLARED STEPS" in context_for("dvc --cd analysis/ef repro")
+    # A venv's DVC called by path is still DVC (seen in a live session).
+    assert "DECLARED STEPS" in context_for("/opt/env/bin/dvc repro analysis/ef/dvc.yaml")
+    assert "DECLARED STEPS" in context_for("./venv/bin/dvc repro analysis/ef/dvc.yaml")
+    assert "DECLARED STEPS" in context_for(
+        '"/opt/Project Files/.venv/bin/dvc" repro analysis/ef/dvc.yaml')
+    assert "DECLARED STEPS" in context_for("'dvc' repro analysis/ef/dvc.yaml")
+    # Past the analysis gate, so the text match itself must refuse these.
+    assert "DECLARED STEPS" not in context_for(
+        'python analysis.py && echo "/opt/env/bin/notdvc repro analysis/ef/dvc.yaml"')
+    assert "DECLARED STEPS" not in context_for(
+        'python analysis.py && cat analysis/ef/dvc.yaml')
+    # Outside the workspace the lock is stale until an experiment is applied.
+    assert "DECLARED STEPS" not in context_for("dvc exp run --temp analysis/ef/dvc.yaml")
+
+
+def test_codex_plugin_dispatches_active_recall_and_stop_attribution(tmp_path):
+    repo = _repo(tmp_path)
+    (repo / ".living" / "learnings.md").write_text(
+        "# Learnings\n\n"
+        "### [2026-11-20] Guard codex_exec_batch against stdin hang\n"
+        "- **Rule:** Always pass `stdin=subprocess.DEVNULL` when calling `codex exec` in batch mode.\n"
+        "- **Tags:** codex, subprocess, stdin\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "-c", "user.email=t@e.invalid", "-c", "user.name=t", "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.email=t@e.invalid", "-c", "user.name=t", "commit", "-q", "-m", "baseline"], check=True)
+
+    host_id = "codex-ar-s1"
+    start_res = _run_plugin_hook("mycelium-health.sh", repo, {"cwd": str(repo), "session_id": host_id, "source": "startup"})
+    assert start_res.returncode == 0
+
+    prompt_payload = {
+        "hook_event_name": "UserPromptSubmit",
+        "session_id": host_id,
+        "cwd": str(repo),
+        "prompt": "Write codex_exec_batch wrapper using subprocess to run codex exec",
+    }
+    ups_disabled = _run_plugin_hook(
+        "mycelium-active-recall.sh",
+        repo,
+        prompt_payload,
+        extra_env={"MYCELIUM_ACTIVE_RECALL": "0"},
+    )
+    assert ups_disabled.returncode == 0
+    assert ups_disabled.stdout.strip() == ""
+
+    ups_res = _run_plugin_hook(
+        "mycelium-active-recall.sh",
+        repo,
+        prompt_payload,
+        extra_env={
+            "MYCELIUM_ACTIVE_RECALL": "1",  # off by default: opt in
+            "MYCELIUM_GLOBAL_RECALL": "0",
+            "MYCELIUM_FEDERATED_RECALL": "0",
+        },
+    )
+    assert ups_res.returncode == 0
+    ctx = json.loads(ups_res.stdout)["hookSpecificOutput"]["additionalContext"]
+    assert "L-1" in ctx
+    assert (repo / ".mycelium" / "sessions" / host_id / "active-recall-state.json").is_file()
+
+    (repo / "runner.py").write_text("import subprocess\nsubprocess.run(['codex', 'exec', 'hi'], stdin=subprocess.DEVNULL)\n")
+    learnings = repo / ".living" / "learnings.md"
+    learnings.write_text(learnings.read_text(encoding="utf-8") + "\nVerified codex stdin guard.\n", encoding="utf-8")
+    stop_res = _run_plugin_hook(
+        "mycelium-stop-check.sh",
+        repo,
+        {"hook_event_name": "Stop", "session_id": host_id, "cwd": str(repo)},
+        extra_env={
+            "MYCELIUM_ACTIVE_RECALL": "1",
+            "MYCELIUM_GLOBAL_RECALL": "0",
+            "MYCELIUM_FEDERATED_RECALL": "0",
+        },
+    )
+    assert stop_res.returncode == 0
+    assert "\"decision\": \"block\"" not in stop_res.stdout
+    ledger_p = repo / ".mycelium" / "recall-ledger.json"
+    assert ledger_p.is_file()
+    ledger = json.loads(ledger_p.read_text(encoding="utf-8"))
+    assert host_id in ledger.get("sessions_seen", [])
+    entries = ledger.get("entries", {})
+    assert len(entries) == 1
+    key, entry = next(iter(entries.items()))
+    assert key.startswith("local:")
+    assert entry["entry_id"] == "L-1"
+    assert entry["times_injected"] == 1
+    assert entry["post_injection_error"] == 0

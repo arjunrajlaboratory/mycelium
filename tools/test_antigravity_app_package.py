@@ -107,6 +107,38 @@ def test_app_doctor_reports_unrecognised_edit_records_read_only(workspace, tmp_p
     assert report["warnings"] and "not tracked" in report["warnings"][0]
 
 
+def test_app_doctor_warns_on_step_status_values_it_does_not_know(workspace, tmp_path, monkeypatch):
+    """A host update that adds a step status would make the reader treat those steps as not
+    done; doctor names the values. CLEARED (5) rows, the host's trimmed history, are known."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    target = app_target(workspace)
+    package.install(target, python=PYTHON, profile="app")
+    sys.path.insert(0, str(package.SOURCE / "skills/core/scripts"))
+    try:
+        from test_antigravity_app_native import Store, edit_payload
+    finally:
+        sys.path.pop(0)
+    db = Store(home, cid=CID)
+    try:
+        db.put(2, edit_payload(str(workspace / "a.md"), step=2, status=5))
+        db.put(3, edit_payload(str(workspace / "a.md"), step=3))
+        report = package.doctor(target, workspace=workspace, profile="app")
+        assert report["app_edit_records"]["statuses"] == {"3": 1, "5": 1}
+        assert "warnings" not in report
+        # A new status on a tool the reader never verifies loses no edit or command: no warning.
+        db.put(5, edit_payload(str(workspace / "a.md"), step=5, name="read_file", status=13))
+        report = package.doctor(target, workspace=workspace, profile="app")
+        assert report["app_edit_records"]["unknown_statuses"] == [] and "warnings" not in report
+        db.put(4, edit_payload(str(workspace / "a.md"), step=4, status=13))
+        report = package.doctor(target, workspace=workspace, profile="app")
+    finally:
+        db.close()
+    assert report["ok"] and report["app_edit_records"]["unknown_statuses"] == [13]
+    assert any("status values" in w and "13" in w for w in report["warnings"])
+
+
 @pytest.mark.parametrize("change", ["unowned-in-cache-dir", "unowned-file", "edited-owned-file", "mode-change"])
 def test_app_update_keeps_a_backup_holding_anything_but_its_own_package(workspace, tmp_path, change):
     """The displaced generation is deleted only if it holds exactly its manifest

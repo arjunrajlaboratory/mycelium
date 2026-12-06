@@ -324,7 +324,12 @@ class TestInstallClaudeHooksIdempotent:
             for group in repaired["hooks"]["Stop"]
             for handler in group.get("hooks", [])
         ]
-        assert stop_commands == [ir.find_mycelium_hooks_dir() / "mycelium-stop-check.sh"]
+        assert "mycelium-data-lineage-stop.sh" not in [p.name for p in stop_commands]
+        assert [p.name for p in stop_commands] == [
+            "mycelium-stop-check.sh",
+            "mycelium-active-recall.sh",
+        ]
+        assert stop_commands[0] == ir.find_mycelium_hooks_dir() / "mycelium-stop-check.sh"
 
     def test_basename_match_prevents_double_install(self, tmp_path: Path) -> None:
         """If a hook is already registered at any path, don't add another
@@ -381,11 +386,17 @@ class TestInstallClaudeHooksIdempotent:
         # observer, new since this install, is added from the hooks dir.
         assert len(cmds) == len(ir.CLAUDE_HOOK_SPECS)
         for cmd in cmds:
-            if Path(cmd).name not in ("mycelium-stop-check.sh", "mycelium-io-observer.sh"):
+            if Path(cmd).name not in (
+                "mycelium-stop-check.sh",
+                "mycelium-io-observer.sh",
+                "mycelium-active-recall.sh",
+                "mycelium-auto-lint.sh",
+            ):
                 assert "/marketplaces/" in cmd
         stop_handlers = result["hooks"]["Stop"][0]["hooks"]
         assert [Path(handler["command"]).name for handler in stop_handlers] == [
-            "mycelium-stop-check.sh"
+            "mycelium-stop-check.sh",
+            "mycelium-active-recall.sh",
         ]
         assert Path(stop_handlers[0]["command"]) == (
             ir.find_mycelium_hooks_dir() / "mycelium-stop-check.sh"

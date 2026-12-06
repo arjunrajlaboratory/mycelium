@@ -50,17 +50,32 @@ def ld(field, payload):
     return varint(field << 3 | 2) + varint(len(payload)) + payload
 
 
+def timestamp(ns):
+    """A protobuf Timestamp {1: seconds, 2: nanos}."""
+    return vi(1, ns // 10**9) + (vi(2, ns % 10**9) if ns % 10**9 else b"")
+
+
+def step_times(times):
+    """Step-metadata timestamps: `times` = (started_ns, completed_ns) gives fields 32 and 8 (as
+    real agy and App rows carry them); None keeps the fixed completed_at alone."""
+    if times is None:
+        return ld(8, vi(1, 1700000000))
+    started, completed = times
+    return (ld(32, timestamp(started)) if started is not None else b"") + \
+        (ld(8, timestamp(completed)) if completed is not None else ld(8, vi(1, 1700000000)))
+
+
 def command_payload(cwd, *, step=5, exit_code=0, status=3, call_id="call-synthetic-1", name="run_command",
                     command=COMMAND, args=None, cascade=CID, source=None, builtin=1, sandboxed=True,
                     trusted=False, timed_out=False, unknown=False, type_url=store.RUN_COMMAND_TYPE,
                     typed=True, block=True, block_exit="same", block_cwd=None, block_command=None,
                     stdout="Command exited with code 0.\nNo output from the command.", completed=True,
-                    header=132, header_status=None, typed_command=None):
+                    header=132, header_status=None, typed_command=None, times=None):
     args = {"CommandLine": command, "WaitMsBeforeAsync": 5000, "toolSummary": "synthetic"} if args is None else args
     source = step if source is None else source
     origin = (vi(2, source) if source else b"") + ld(4, cascade)
     metadata = ld(4, ld(1, call_id) + ld(2, name) + ld(3, json.dumps(args))) + ld(20, origin) + \
-        (ld(8, vi(1, 1700000000)) if completed else b"") + (vi(38, builtin) if builtin else b"")
+        (step_times(times) if completed else b"") + (vi(38, builtin) if builtin else b"")
     result = (vi(1, exit_code) if exit_code else b"") + (vi(2, 1) if timed_out else b"") + \
         ld(3, vi(1, 1) if sandboxed else b"") + (vi(4, 1) if trusted else b"") + \
         ld(6, command if typed_command is None else typed_command) + ld(7, cwd) + (vi(8, 1) if unknown else b"")
@@ -77,9 +92,10 @@ def edit_args(path):
 
 
 def edit_payload(path, *, step=7, status=3, call_id="call-synthetic-edit", name="write_file",
-                 type_url=store.FILE_EDIT_TYPE, result=True, kind=store.EDIT_CREATE, args=None, typed_path=None):
+                 type_url=store.FILE_EDIT_TYPE, result=True, kind=store.EDIT_CREATE, args=None, typed_path=None,
+                 times=None):
     metadata = ld(4, ld(1, call_id) + ld(2, name) + ld(3, json.dumps(args or edit_args(path)))) + \
-        ld(20, vi(2, step) + ld(4, CID)) + ld(8, vi(1, 1700000000)) + vi(38, 1)
+        ld(20, vi(2, step) + ld(4, CID)) + step_times(times) + vi(38, 1)
     # typed_path=False omits the path field; bytes replace it with a non-text wire type.
     typed = (vi(1, kind) if kind else b"") + (
         b"" if typed_path is False else vi(2, 1) if typed_path == b"varint" else ld(2, typed_path or path))
@@ -181,6 +197,85 @@ def test_red_async_command_is_pending_until_the_same_row_is_terminal(native):
     assert data_calls(calls) == [(h, str(repo), {"command": COMMAND}, {"exit_code": 7}) for h in DATA_HOOKS]
     turn = state_of(repo)
     assert turn["status"] == "accepted" and turn["app_pending"] == {}
+
+
+@pytest.mark.parametrize("status", [9, 11])  # WAITING, QUEUED
+def test_a_waiting_or_queued_command_never_holds_stop(native, status):
+    """Only RUNNING was ever seen on a command row at Stop. A row waiting for an approval that
+    never comes, or left queued, may never move: it is recorded unresolved, and Stop is not held
+    to its retry limit as if it were still running."""
+    home, repo, payload, calls, db = native
+    db.put(5, command_payload(str(repo), status=status, completed=False, typed=False, block=False))
+    app("PostToolUse", cmd(payload))
+    turn = state_of(repo)
+    assert turn["app_pending"] == {} and "5" in turn["unresolved_commands"]
+    result = app("Stop", stop(payload))
+    assert "still running" not in json.dumps(result)
+    assert result.get("decision") not in ("block", "continue"), result
+    assert data_calls(calls) == [] and state_of(repo)["status"] == "accepted"
+
+
+HOST_REPORTED = "the host reported as not done"
+
+
+@pytest.mark.parametrize("status,words", [(7, "native step failed (status 7)"),
+                                          (6, "native step was cancelled (status 6)"),
+                                          (5, "cleared by the host (status 5)"),
+                                          (9, "WAITING (in progress, not observed at Stop) (status 9)"),
+                                          (13, "did not complete (status 13)")])
+def test_a_command_the_host_reports_not_done_keeps_its_reason(native, status, words):
+    """The store holds this exact call and says what became of it: the unverified record says
+    so, instead of the missing-evidence message every other unresolved step gets."""
+    home, repo, payload, calls, db = native
+    db.put(5, command_payload(str(repo), status=status, completed=False, typed=False, block=False))
+    app("PostToolUse", cmd(payload))
+    reason = state_of(repo)["unresolved_commands"]["5"]
+    assert HOST_REPORTED in reason and words in reason and reason != ag.APP_UNRESOLVED
+    assert app("Stop", stop(payload)) == {}
+    assert state_of(repo)["unverified_provenance"] == {"5": reason} and data_calls(calls) == []
+
+
+def test_a_running_command_that_then_fails_keeps_the_hosts_reason(native):
+    home, repo, payload, calls, db = native
+    db.put(5, command_payload(str(repo), status=2, completed=False, typed=False, block=False))
+    app("PostToolUse", cmd(payload))
+    assert state_of(repo)["app_pending"] == {"5": {"command": COMMAND, "call_id": "call-synthetic-1"}}
+    db.put(5, command_payload(str(repo), status=7, typed=False, block=False))  # the same call failed
+    assert app("Stop", stop(payload)) == {}
+    turn = state_of(repo)
+    assert turn["app_pending"] == {} and "native step failed (status 7)" in turn["unverified_provenance"]["5"]
+
+
+@pytest.mark.parametrize("case", ["other-command", "other-call"])
+def test_a_not_done_row_that_is_not_this_call_is_missing_evidence(native, case):
+    """The host's status describes the hook's call only when the row is that exact call."""
+    home, repo, payload, calls, db = native
+    if case == "other-command":
+        db.put(5, command_payload(str(repo), command="python3 other.py", status=7, typed=False, block=False))
+        app("PostToolUse", cmd(payload))
+    else:  # bound to one call while running; the row now holds another call that failed
+        db.put(5, command_payload(str(repo), status=2, completed=False, typed=False, block=False))
+        app("PostToolUse", cmd(payload))
+        db.put(5, command_payload(str(repo), status=7, typed=False, block=False, call_id="call-other"))
+        app("Stop", stop(payload))
+    assert state_of(repo)["unresolved_commands"]["5"] == ag.APP_UNRESOLVED
+
+
+def test_the_session_log_names_the_hosts_reason(tmp_path):
+    log = tmp_path / "log.md"
+    captured = []
+    real = ag.append_session_log
+    try:
+        ag.append_session_log = lambda root, sid, text, host=None: captured.append(text) or True
+        ag.append_unverified_provenance(tmp_path, "s", "Antigravity App", {
+            "2": ag.APP_UNRESOLVED,
+            "5": ag.HOST_NOT_DONE_TEMPLATE.format(label="Antigravity App", reason="native step failed (status 7)")})
+    finally:
+        ag.append_session_log = real
+    text = captured[0]
+    assert "- Steps: 2, 5\n" in text and "- Step 5: " in text and "native step failed (status 7)" in text
+    assert "- Step 2: " not in text  # missing evidence keeps the shared explanation
+    assert not log.exists()
 
 
 def test_native_shaped_async_row_with_bypass_false_verifies_after_exit_7(native):
@@ -901,6 +996,44 @@ def test_reminder_already_injected_does_not_block_stop(native, monkeypatch):
     write_transcript(Path(payload["transcriptPath"]), records)
     assert app("Stop", stop(payload)) == {}
     assert state_of(repo)["status"] == "accepted"
+
+
+def injected(result):
+    return "\n".join(step.get("ephemeralMessage", "") for step in result.get("injectSteps", []))
+
+
+@pytest.mark.parametrize("record_type", ["SYSTEM_MESSAGE", "EPHEMERAL_MESSAGE"])
+def test_a_queued_reminder_is_injected_once(native, monkeypatch, record_type):
+    """Live App 2.36 and agy 1.5.25 record an injected message as SYSTEM_SDK SYSTEM_MESSAGE.
+    Only EPHEMERAL_MESSAGE acknowledged delivery, so the full post-action block (11-14 KB) was
+    injected again at every PreInvocation until Stop. Once the host shows it, it is not re-sent."""
+    home, repo, payload, calls, db = native
+    remind_and_block(monkeypatch, calls)
+    db.put(5, command_payload(str(repo)))
+    app("PostToolUse", cmd(payload))
+    (token,) = state_of(repo)["reminders"]
+    first = injected(app("PreInvocation", dict(payload, initialNumSteps=6)))
+    assert first.count(f"[Mycelium reminder {token}]") == 1 and "POST-ACTION: append to learnings" in first
+    write_transcript(Path(payload["transcriptPath"]), [USER, {
+        "step_index": 6, "source": "SYSTEM_SDK", "type": record_type, "status": "DONE", "content": first}])
+    second = injected(app("PreInvocation", dict(payload, initialNumSteps=7)))
+    assert "[Mycelium reminder" not in second and "POST-ACTION" not in second
+    assert state_of(repo)["reminders"] == {}
+
+
+@pytest.mark.parametrize("source,record_type", [("MODEL", "GENERIC"), ("MODEL", "PLANNER_RESPONSE"),
+                                                ("SYSTEM_SDK", "USER_INPUT")])
+def test_a_reminder_quoted_by_anything_but_the_host_is_not_delivered(native, monkeypatch, source, record_type):
+    home, repo, payload, calls, db = native
+    remind_and_block(monkeypatch, calls)
+    db.put(5, command_payload(str(repo)))
+    app("PostToolUse", cmd(payload))
+    (token,) = state_of(repo)["reminders"]
+    write_transcript(Path(payload["transcriptPath"]), [USER, {
+        "step_index": 6, "source": source, "type": record_type, "status": "DONE",
+        "content": f"[Mycelium reminder {token}] quoted"}])
+    again = injected(app("PreInvocation", dict(payload, initialNumSteps=7)))
+    assert again.count(f"[Mycelium reminder {token}]") == 1 and token in state_of(repo)["reminders"]
 
 
 def test_reminder_at_the_final_stop_allowance_is_logged_not_held(native, monkeypatch):

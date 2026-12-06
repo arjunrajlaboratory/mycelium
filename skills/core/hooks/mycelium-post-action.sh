@@ -120,20 +120,32 @@ REMINDER_FILE="$STATE_DIR/mycelium-reminded.tmp"
 mkdir -p "$STATE_DIR"
 
 SESSION_CHANGES_HELPER="${MYCELIUM_SESSION_CHANGES_HELPER:-$HERE/../scripts/session_file_changes.py}"
+# The cycle's first analysis run shows the protocol, also when an edit
+# opened the cycle before it (the usual edit-then-run flow). Later runs in
+# the same cycle do not; a new cycle (after a .living/ update) clears the mark.
+mycelium_refresh_work_cycle "$REPO_ROOT" "$SESSION_CHANGES_HELPER" "$SESSION_CWD" || true
+# The mark is written only after the protocol was emitted (below), still
+# under the session lock, so a lost first emission is retried next run.
 SHOULD_REMIND=false
-if mycelium_refresh_work_cycle "$REPO_ROOT" "$SESSION_CHANGES_HELPER" "$SESSION_CWD"; then
+if ! mycelium_protocol_shown; then
   SHOULD_REMIND=true
 fi
 
 if [[ "$SHOULD_REMIND" == true ]]; then
-  LIVING_DIRECTIVE="MYCELIUM POST-ACTION PROTOCOL — MANDATORY: You just executed analysis/data processing/algorithm code. Complete the following steps before continuing.\n\n--- TIER 1 (ALL contexts — main + subagents) ---\n\n4. LEARNINGS: Append to .living/learnings.md if anything unexpected was learned (gotcha, edge case, failure, insight). Use printf >> to append. Format: ### [YYYY-MM-DD] Title, then Category/What happened/Why it matters/Resolution/Tags/mitigation_type/structural_mitigation_candidate fields (as in skills/core/templates/learning-entry.md). Derive mitigation_type by the rule in skills/core/templates/learning-entry.md: structural if a shipped test, assertion, type constraint, frozenset, or schema validation enforces it; otherwise convention if a .living/conventions.md entry covers it; otherwise ambient-awareness. A candidate that has not shipped does not count; structural_mitigation_candidate names the concrete test or check that would catch it.\n   KNOWLEDGE PROMOTION: If the learning is transferable (a pattern that applies beyond this project — async patterns, API quirks, debugging insights, test patterns, env setup, etc. — NOT project-specific implementation), ALSO printf >> to the matching global domain file at ~/.mycelium/knowledge/{domain}.md. Format: ### Title, then **What**/**Evidence** (cite source project)/**When useful** (trigger condition)/**Scope**/**Status: unreviewed**/**Last validated: YYYY-MM-DD**/**Promoted**: inline by mycelium. IMPORTANT: Use the EXACT same title as the .living/learnings.md entry (copy the ### [date] Title line verbatim) so the daily backfill audit can detect it via grep and skip duplicates. Domains: python-patterns, debugging-patterns, external-apis, data-pipelines, testing-patterns, git-workflows, environment-setup, figure-standards, scientific-analysis, llm-patterns, writing-conventions, publishing-workflows, spatial-biology, data-formats. If no domain fits, skip promotion.\n5. DECISIONS: Append to .living/decisions.md if any non-obvious design choice was made, with the fields in skills/core/templates/decision-log-entry.md. If it replaces an earlier entry, name that entry in **Supersedes**: by date and exact heading title; never edit the earlier entry.\n6. FINDINGS: If this work produced a scientific finding (empirical observation, validated/invalidated hypothesis, quantitative result, or domain methodology discovery — NOT tooling), crystallize it to .living/findings/{topic}.md. Walk up from repo root to find meta-project .living/findings/INDEX.md for existing topics. Route to existing topic or create new. Use templates from skills/core/templates/findings-entry.md and findings-topic.md. Upsert row in .living/findings/FINDINGS_REGISTRY.md.\n\nRouting rule:\n- How the tool/pipeline/code works → .living/learnings.md\n- What the data/analysis revealed about the domain → .living/findings/{topic}.md\n- A design choice about implementation → .living/decisions.md\n\nDo Tier 1 NOW. If you are a subagent, stop here after Tier 1.\n\n--- TIER 2 (Main context only — skip if you are a subagent) ---\n\n1. OUTPUTS: Save outputs to the appropriate directory (analysis/[name]/outputs/, data/processed/, or algorithms/[name]/).\n2. MANIFESTS: Add or update the entry in the relevant manifest (ANALYSIS_MANIFEST.md, DATA_MANIFEST.md, or ALGORITHM_MANIFEST.md).\n3. DOCUMENTATION: Update the subfolder documentation file (UPPER_SNAKE_CASE.md in the affected directory).\n7. CRYSTALLIZE: Read .living/learnings.md (tail -50). If 3+ entries share tags or themes, check .living/conventions.md for an existing convention on that topic. If one exists, append new Source: citations. If none exists, add a new convention with Source: citations linking to the originating learnings. Then, for each newly cited learning: Derive mitigation_type by the rule in skills/core/templates/learning-entry.md: structural if a shipped test, assertion, type constraint, frozenset, or schema validation enforces it; otherwise convention if a .living/conventions.md entry covers it; otherwise ambient-awareness. Do not create near-duplicates.\n${REGISTRY_STEP}\n9. CONVENTION FEEDBACK: If any installed convention pack practices were relevant to this work, note in .living/conventions.md whether they were helpful or had gaps.\n10. SESSION SUMMARY: Update .mycelium/last-session.md with a cumulative five-section summary under exactly these headings, in this order, each with content: \`## What was worked on\`, \`## Key decisions made\` (ending with a ### Locked decisions subsection), \`## Blockers & surprises\` (ending with a ### Dead ends — do not redo subsection), \`## Current state\`, \`## Next steps\`. Each section needs at least one line of prose or a bullet besides its subheadings; write \`- None.\` when there is nothing to report. \`## Current state\` describes the project, not Stop status. Use these headings; a handoff that does not match a supported heading schema is replaced by a generic fallback at Stop. Run git log --since=<session-start> to ground in facts."
+  # The global store the Python tools write to (MYCELIUM_GLOBAL_KNOWLEDGE_DIR,
+  # MYCELIUM_KNOWLEDGE_DIR, or ~/.mycelium/knowledge), shell-quoted.
+  KNOWLEDGE_TARGET=$(mycelium_shell_word "$(mycelium_knowledge_dir)")
+  # The checked writer: it validates fields and refuses paths, private URLs and
+  # project names before anything reaches the shared global store.
+  RECORD_HELPER=$(mycelium_shell_word "${HERE}/../scripts/record_living_entry.py")
+  LIVING_DIRECTIVE="MYCELIUM POST-ACTION PROTOCOL — MANDATORY: You just executed analysis/data processing/algorithm code. Complete the following steps before continuing.${MYCELIUM_NL}${MYCELIUM_NL}--- TIER 1 (ALL contexts — main + subagents) ---${MYCELIUM_NL}${MYCELIUM_NL}4. LEARNINGS: Append to .living/learnings.md if anything unexpected was learned (gotcha, edge case, failure, insight). Prefer python3 ${RECORD_HELPER} learning (--help lists its fields). Format: ### [YYYY-MM-DD] Title, then Category/Rule/Applies when/Does NOT apply when/What happened/Why it matters/Resolution/Tags/mitigation_type/structural_mitigation_candidate fields (as in skills/core/templates/learning-entry.md). Derive mitigation_type by the rule in skills/core/templates/learning-entry.md: structural if a shipped test, assertion, type constraint, frozenset, or schema validation enforces it; otherwise convention if a .living/conventions.md entry covers it; otherwise ambient-awareness. A candidate that has not shipped does not count; structural_mitigation_candidate names the concrete test or check that would catch it.${MYCELIUM_NL}   KNOWLEDGE PROMOTION: If the learning is transferable (a pattern that applies beyond this project — async patterns, API quirks, debugging insights, test patterns, env setup, etc. — NOT project-specific implementation), ALSO record it with that script's global subcommand, never by appending to ${KNOWLEDGE_TARGET}/{domain}.md yourself: global --global-dir ${KNOWLEDGE_TARGET} --domain {domain} --title <the EXACT learnings.md title, so the daily audit skips it> --what <the pattern> --evidence <what showed it, generically> --when-useful <trigger condition> --promoted-by 'inline by mycelium'. If it refuses a path, URL or project name, generalize and rerun. Domains: python-patterns, debugging-patterns, external-apis, data-pipelines, testing-patterns, git-workflows, environment-setup, figure-standards, scientific-analysis, llm-patterns, writing-conventions, publishing-workflows, spatial-biology, data-formats. If no domain fits, skip promotion.${MYCELIUM_NL}5. DECISIONS: Append to .living/decisions.md if any non-obvious design choice was made, with the fields in skills/core/templates/decision-log-entry.md (or the same script's decision subcommand). If it replaces an earlier entry, name that entry in **Supersedes**: by date and exact heading title; never edit the earlier entry.${MYCELIUM_NL}6. FINDINGS: If this work produced a scientific finding (empirical observation, validated/invalidated hypothesis, quantitative result, or domain methodology discovery — NOT tooling), crystallize it to .living/findings/{topic}.md. Walk up from repo root to find meta-project .living/findings/INDEX.md for existing topics. Route to existing topic or create new. Use the same script's finding subcommand, or the templates in skills/core/templates/findings-entry.md and findings-topic.md. Upsert row in .living/findings/FINDINGS_REGISTRY.md.${MYCELIUM_NL}${MYCELIUM_NL}Routing rule:${MYCELIUM_NL}- How the tool/pipeline/code works → .living/learnings.md${MYCELIUM_NL}- What the data/analysis revealed about the domain → .living/findings/{topic}.md${MYCELIUM_NL}- A design choice about implementation → .living/decisions.md${MYCELIUM_NL}${MYCELIUM_NL}Do Tier 1 NOW. If you are a subagent, stop here after Tier 1.${MYCELIUM_NL}${MYCELIUM_NL}--- TIER 2 (Main context only — skip if you are a subagent) ---${MYCELIUM_NL}${MYCELIUM_NL}1. OUTPUTS: Save outputs to the appropriate directory (analysis/[name]/outputs/, data/processed/, or algorithms/[name]/).${MYCELIUM_NL}2. MANIFESTS: Add or update the entry in the relevant manifest (ANALYSIS_MANIFEST.md, DATA_MANIFEST.md, or ALGORITHM_MANIFEST.md).${MYCELIUM_NL}3. DOCUMENTATION: Update the subfolder documentation file (UPPER_SNAKE_CASE.md in the affected directory).${MYCELIUM_NL}7. CRYSTALLIZE: Read .living/learnings.md (tail -50). If 3+ entries share tags or themes, check .living/conventions.md for an existing convention on that topic. If one exists, append new Source: citations. If none exists, add a new convention with Source: citations linking to the originating learnings. Then, for each newly cited learning: Derive mitigation_type by the rule in skills/core/templates/learning-entry.md: structural if a shipped test, assertion, type constraint, frozenset, or schema validation enforces it; otherwise convention if a .living/conventions.md entry covers it; otherwise ambient-awareness. Do not create near-duplicates.${MYCELIUM_NL}${REGISTRY_STEP}${MYCELIUM_NL}9. CONVENTION FEEDBACK: If any installed convention pack practices were relevant to this work, note in .living/conventions.md whether they were helpful or had gaps.${MYCELIUM_NL}10. SESSION SUMMARY: Update .mycelium/last-session.md with a cumulative five-section summary under exactly these headings, in this order, each with content: \`## What was worked on\`, \`## Key decisions made\` (ending with a ### Locked decisions subsection), \`## Blockers & surprises\` (ending with a ### Dead ends — do not redo subsection), \`## Current state\`, \`## Next steps\`. Each section needs at least one line of prose or a bullet besides its subheadings; write \`- None.\` when there is nothing to report. \`## Current state\` describes the project, not Stop status. Use these headings; a handoff that does not match a supported heading schema is replaced by a generic fallback at Stop. Run git log --since=<session-start> to ground in facts."
 fi
 
 # Identified roots author their private handoff; accepted Stop publishes that
 # complete file to the shared resume pointer under the global lifecycle lock.
 LIVING_DIRECTIVE="${LIVING_DIRECTIVE//.mycelium\/last-session.md/${STATE_DIR}\/last-session.md}"
 if [[ -n "$LIVING_DIRECTIVE" ]]; then
-  LIVING_DIRECTIVE="${LIVING_DIRECTIVE}\n\nCONCURRENT WRITER SAFETY: Mutate LOG_REGISTRY.md only with python3 $(mycelium_shell_word "${HERE}/../scripts/upsert_registry_row.py"). Mutate FINDINGS_REGISTRY.md and TODO_REGISTRY.md only with python3 $(mycelium_shell_word "${HERE}/../scripts/upsert_table_row.py"). Do not use an unlocked read/edit/write sequence for a shared table."
+  LIVING_DIRECTIVE="${LIVING_DIRECTIVE}${MYCELIUM_NL}${MYCELIUM_NL}CONCURRENT WRITER SAFETY: Mutate LOG_REGISTRY.md only with python3 $(mycelium_shell_word "${HERE}/../scripts/upsert_registry_row.py"). Mutate FINDINGS_REGISTRY.md and TODO_REGISTRY.md only with python3 $(mycelium_shell_word "${HERE}/../scripts/upsert_table_row.py"). Do not use an unlocked read/edit/write sequence for a shared table."
 fi
 
 # Part 3: workflow-tool choice (no debounce). The choice otherwise lives only
@@ -172,13 +184,32 @@ if [[ -f "$WORKFLOW_HELPER" ]]; then
   fi
 fi
 
+# Part 4: a DVC run in a repository that chose a tool goes into the
+# declared-step record. Snakemake exports from its own onsuccess handler; DVC
+# has none, so a run whose command did not export is followed by this line.
+# DVC may be called by path (a venv's bin/dvc), quoted or not.
+# It is advice, matched on the command text: the detector above proved some
+# analysis ran, not which. Experiments run outside the workspace (`--temp`,
+# `--run-all`, `--queue`) get no export line: the workspace lock still
+# describes the previous run until one is applied.
+EXPORT_DIRECTIVE=""
+EXPORT_HELPER="$HERE/../scripts/export_declared_steps.py"
+DVC_Q="[\"']"
+DVC_WORD="(${DVC_Q}([^\"']*/)?dvc${DVC_Q}|([^[:space:];&|()<>\"']*/)?dvc)"
+DVC_RUN_RE='(^|[^[:alnum:]_./-])'"$DVC_WORD"'([[:space:]]+(--cd[[:space:]]+[^[:space:]]+|-[^[:space:]]+))*[[:space:]]+(repro|exp([[:space:]]+-[^[:space:]]+)*[[:space:]]+run|experiments([[:space:]]+-[^[:space:]]+)*[[:space:]]+run|stage([[:space:]]+-[^[:space:]]+)*[[:space:]]+add)([[:space:]]|$)'
+DVC_ELSEWHERE_RE='(^|[[:space:]])--(temp|run-all|queue)([[:space:]=]|$)'
+if [[ "$WORKFLOW_RC" == 0 && -f "$EXPORT_HELPER" && "$COMMAND" =~ $DVC_RUN_RE \
+  && ! "$COMMAND" =~ $DVC_ELSEWHERE_RE && "$COMMAND" != *export_declared_steps.py* ]]; then
+  EXPORT_DIRECTIVE="DECLARED STEPS: Export this DVC run to Mycelium's record before keeping its results: python3 $(mycelium_shell_word "$EXPORT_HELPER") --root $(mycelium_shell_word "$REPO_ROOT") dvc (with the Python DVC is installed in). Then commit .living/log/declared-steps/ with the results. Next time run the exporter in the same command as dvc repro, as the workflow guide shows."
+fi
+
 # Assemble and emit single JSON
 COMBINED=""
 # The session-log line stays first: hosts and tests read it as the opening line.
-for _part in "$LOG_DIRECTIVE" "$WORKFLOW_DIRECTIVE" "$LIVING_DIRECTIVE"; do
+for _part in "$LOG_DIRECTIVE" "$WORKFLOW_DIRECTIVE" "$EXPORT_DIRECTIVE" "$LIVING_DIRECTIVE"; do
   if [[ -n "$_part" ]]; then
     if [[ -n "$COMBINED" ]]; then
-      COMBINED="${COMBINED}\n\n---\n\n${_part}"
+      COMBINED="${COMBINED}${MYCELIUM_NL}${MYCELIUM_NL}---${MYCELIUM_NL}${MYCELIUM_NL}${_part}"
     else
       COMBINED="$_part"
     fi
@@ -188,4 +219,9 @@ if [[ -z "$COMBINED" ]]; then
   exit 0
 fi
 
-mycelium_emit_context "PostToolUse" "$COMBINED"
+_EMIT_STATUS=0
+mycelium_emit_context "PostToolUse" "$COMBINED" || _EMIT_STATUS=$?
+if (( _EMIT_STATUS == 0 )) && [[ -n "$LIVING_DIRECTIVE" && "$SHOULD_REMIND" == true ]]; then
+  mycelium_mark_protocol_shown || true
+fi
+exit "$_EMIT_STATUS"

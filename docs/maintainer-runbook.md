@@ -26,6 +26,13 @@ something new and durable, add it here in the same PR.
   directory containing `bash -> /bin/bash` first on `PATH`. Hook code must work
   on both 3.2 and current bash (regression pattern 43).
 - macOS has no `timeout` binary.
+- A symlink anywhere under `.living` turns every base hook off for the project,
+  the I/O observer's Post included. A test that needs one (an edit through a
+  `.living` link) must create it after the work cycle starts and remove it
+  before the call whose observation it checks. Tests of a case or Unicode
+  alias of a path need a volume that folds them (the macOS default does; CI's
+  Ubuntu job does not), so they skip elsewhere and run in the macOS
+  `-m platform` job.
 - To test Stop with Git path bytes that APFS cannot create, stage the raw
   path with `git update-index -z --index-info` and commit it after
   SessionStart. Run Stop in a UTF-8 locale. The commit supplies the path
@@ -42,6 +49,13 @@ probes.
 
 These recipes are for development checks. The release lifecycle audit
 (`$mycelium:lifecycle-audit`) is separate and runs against the installed artifact.
+
+Active recall is off by default. Any live check of recall (lessons shown,
+credit, blame, quarantine) must turn it on first, or it sees nothing: run
+`python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/active_recall.py" install-hooks --repo-root .` in the test repo (it records
+`{"active_recall": true}` in `.living/active-recall.json`), or export
+`MYCELIUM_ACTIVE_RECALL=1` for the host process. Also run one check with it
+off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
 
 ### Claude Code
 
@@ -65,6 +79,10 @@ These recipes are for development checks. The release lifecycle audit
   files from the plugin directory (the Read tool can). A failed
   `cp .../register_value.py analysis/_lib/` in such a run is the harness,
   not a Mycelium defect.
+- Agents often call a venv's tools by absolute path (`/…/venv/bin/dvc
+  repro`). A `Bash(dvc:*)` allow-list entry does not cover that, so add the
+  path forms too, or the refusal looks like an agent failure. Any hook that
+  matches a tool name in command text must accept a path before it.
 - Useful flags: `--output-format stream-json --verbose < /dev/null`.
   Allow-list Bash narrowly; `Bash(bash run.sh)` does not cover
   `bash analysis/x/run.sh`.
@@ -107,6 +125,8 @@ These recipes are for development checks. The release lifecycle audit
   **silently skipped**. Never run git inside an installed bundle, never edit
   trust records by hand, and never use `--dangerously-bypass-hook-trust` in an
   audit.
+- An upgrade that adds hooks leaves the new hooks untrusted, so they do not
+  run until the user approves them; release notes for such an upgrade must say so.
 - On Codex CLI 0.172.0 (one machine, 2026-11-28), launching the desktop app
   after a reinstall rewrote every `trusted_content_hash` for the already
   approved `mycelium@mycelium` hooks, with nobody approving: `hooks/list` went
@@ -118,6 +138,10 @@ These recipes are for development checks. The release lifecycle audit
   still match.
 - `codex exec -C <dir>` appends a `[projects."<dir>"] trust_level` block to
   `~/.codex/config.toml`. Back the file up first and remove the block afterwards.
+- When restoring the marketplace after a test install, re-add it with the same
+  ref it had (`codex plugin marketplace add arjunrajlaboratory/mycelium --ref
+  main`). Without `--ref`, the `ref = "main"` line is dropped from
+  `config.toml`, so the file no longer matches its backup.
 - Initialize the test project from the **installed** bundle's `init_repo.py`,
   so its hooks point at what you are testing.
 - Drive turns with `codex exec --json -s workspace-write '<prompt>'` and
@@ -125,6 +149,12 @@ These recipes are for development checks. The release lifecycle audit
   `codex app-server` (`thread/start`, then `turn/start` twice). Filter
   `turn/completed` by the main thread id, because a subagent's completion arrives
   first. Codex subagent hooks carry the parent `session_id`.
+- A natural "add an analysis" prompt often ends its first turn with a
+  question (the analyze skill asks before a repository's first pipeline or
+  offers a planning step). That is the skill working, not a stall: answer in
+  the same thread with `codex exec resume`, or on the Antigravity CLI with
+  `agy --sandbox --conversation <cid> -p '<reply>'` (the `init` event names
+  `<cid>`). A fresh task would skip what it was waiting on.
 - Under `-s workspace-write`, tools that write outside the project fail.
   DVC and Snakemake both do (their caches); see `workflow-guide.md` for
   the settings. `codex sandbox -c 'sandbox_mode="workspace-write"' --
@@ -193,6 +223,15 @@ These recipes are for development checks. The release lifecycle audit
   PreToolUse handler still needs the App approval check that the review
   checklist requires before it ships.
 
+- **Edits credited by Stop recovery arrive after every command of the turn.**
+  On `agy` an edit's activity often reaches Mycelium only at Stop, so lifecycle
+  code must not read arrival order as step order: a recovered edit once
+  started a fresh work cycle after a decision the agent had already recorded,
+  and Stop said ".living/ not updated" while listing `decisions.md`. The
+  activity tracker's batch mode now never restarts a cycle. To check a live
+  `state` poll, compare when an edit's step joins the `edits` list with its
+  step index.
+
 - **Agents can run it headless.** Install with `tools/antigravity.py install
   --profile cli --destination <ws>/.agents/plugins/mycelium` into a disposable
   workspace, run `doctor --profile cli --destination
@@ -253,11 +292,117 @@ These recipes are for development checks. The release lifecycle audit
   store (`edit_shape_report()` for the App, `root=` the CLI's for `agy`). A new host
   argument shows up first as `doctor`'s "unrecognised keys" census reason:
   capture the real row, then extend the reader for that exact shape.
+- **Transcript command records are `GENERIC`, not `RUN_COMMAND`.** On `agy`
+  1.5.22 and in recent App transcripts every command step is a `GENERIC`
+  record with only `content, created_at, source, status, step_index, type`;
+  its exit status is the host's `Command exited with code N.` line after the
+  timestamp lines, and the program's output follows `Command output:`. The
+  command and cwd are not in the record, so recall takes them from the
+  adapter's own per-step record (`recall_commands` in `native-state.json`),
+  filled from the verified native step. Unit fixtures with typed
+  `RUN_COMMAND` records and an integer `exit_code` (the IDE 2.5.5 capture)
+  do not exercise this shape; build fixtures that copy the real one.
+  Edit steps are `GENERIC` too, with only the host's summary after the
+  timestamps (`Made N replacement in <path> starting at line N (+N/-N
+  lines).` for `edit_file`, `Created file.` for a new `write_file`). That
+  text proves nothing: recall gets an edit only when the adapter has
+  verified it in the native step store (or the IDE's finished edit call).
+  The adapter notes it in `recall_edits` in `native-state.json` and forwards
+  it in step order with the failures and passes. A pass resolves only a
+  failure from an earlier step. Recall keys its pending records by command and
+  cwd, not by step. So when a later failure of the same run has already
+  reached recall, an older async pass is closed without being offered. To check credit live, look
+  for `verified_crash_resolved` in the session's
+  `active-recall-events.jsonl`. A `recovered_without_change` after a
+  fail, edit, pass sequence means the edit never reached recall, or reached
+  it too late. Two things to check:
+  - **When the edit entered `recall_edits`.** Poll `native-state.json` and
+    compare that moment with `active_recall_pass_step`. The edit's callback
+    usually finds its row RUNNING. The PreToolUse early close does not write
+    native state, so the adapter sweeps the store for committed edits before
+    a PreInvocation forwards a failure or a re-run. An edit noted only at
+    Stop means that sweep missed it.
+  - **The step times.** An edit counts for a re-run in the same invocation
+    only if its row's `completed_at` (step metadata field 8) is earlier than
+    the re-run row's field 32. Field 32 is the time the host started the
+    call: in a batch the host runs in order, it is the previous call's
+    `completed_at` plus about 2 ms. `recall_edits` and `recall_commands`
+    store these as `completed_ns` and `started_ns`. Known limit: the time
+    check runs only against the re-run that follows the edit. An edit always
+    reaches recall ahead of a failure that comes after it in step order. If an
+    unrelated command B fails between them, the edit can still count for A's
+    re-run even when that re-run started before the edit finished.
+  - **Async runs.** A command's own result is tracked by its step, in
+    `active_recall_result_floor` and `active_recall_result_steps`, not by the
+    mark. So a command that fails after a later edit has reached recall still
+    has its failure looked up. An async re-run that passes after a later edit
+    has reached recall is closed without being offered: no credit. The floor
+    is fixed from the state before the first result cursor moves. If it were
+    set from the moved cursor, the first offered failure would close every
+    earlier command still running.
 - **Probing a new `agy` version:** a throwaway workspace plugin at
   `<ws>/.agents/plugins/<name>/` (a `plugin.json` plus a `hooks.json` keyed by
   the plugin name, run with the plugin directory as cwd) that appends each
   payload to a file shows which events fire and their fields. Then decode the
   steps with the reader above.
+- **Injected reminders are acknowledged from the host's transcript.** The
+  adapter re-sends a queued post-action reminder at every PreInvocation
+  until the host's own transcript shows it delivered. The proof is a
+  `SYSTEM_SDK` record carrying its `[Mycelium reminder <token>]`. The IDE
+  and older Apps record the injected message as `EPHEMERAL_MESSAGE`. App
+  2.36 and `agy` 1.5.25 record it as `SYSTEM_MESSAGE`. Before both were
+  accepted (`INJECTED_RECORD_TYPES`), live runs got the whole 11–14 KB
+  block about seven times per turn. After a host update, count which
+  `(source, type)` records carry the token in a few recent transcripts. A
+  reminder injected more than once means the acknowledgement no longer
+  matches. Model records that quote a token never count.
+- **Step status values.** The `status` column of a step row uses the
+  hosts' `CortexStepStatus` enum. Both App 2.36.0 and `agy` 1.5.25 embed
+  the same one: UNSPECIFIED 0, PENDING 1, RUNNING 2, DONE 3, INVALID 4,
+  CLEARED 5, CANCELED 6, ERROR 7, GENERATING 8, WAITING 9, QUEUED 11 and
+  INTERRUPTED 12. Only DONE rows carry a readable typed result.
+  - **CLEARED** is the App trimming a long conversation's history. It is a
+    contiguous run of the oldest steps (idx 0 up to a boundary, DONE after
+    it), whose responses keep only a stub with no typed result. It looks
+    like "every step is status 5" if you print only the first rows of a big
+    store.
+  - **ERROR** rows carry an error message in step field 31.
+  - **CANCELED** rows (seen on `run_command`) have neither a typed result
+    nor field 31.
+
+  The reader handles them as follows (`DONE_STATUSES`, `PENDING_STATUSES`,
+  `IN_PROGRESS_STATUSES`, `KNOWN_STATUSES` in `antigravity_app_store.py`):
+  - DONE is read as finished.
+  - Only RUNNING is `Pending`, so Stop waits for it. It is the only
+    in-progress value ever seen on a tool row at Stop.
+  - PENDING, GENERATING, WAITING and QUEUED are unverified ("in progress,
+    not observed at Stop"), so the command is recorded as unresolved and
+    Stop is not held. A row waiting for an approval that never comes, or
+    left queued, may never move, and holding Stop for it would only burn
+    the retries. If a host update shows one of them routinely moving on to
+    DONE at Stop, add it to `PENDING_STATUSES`, with a test.
+  - Everything else is unverified, with the reason named.
+
+  `doctor`'s `app_edit_records` reports `statuses` and `unknown_statuses`.
+  `statuses` counts, by value, only the edit and command calls the reader
+  verifies (`CENSUS_TOOLS`: `write_file`, `edit_file`, `run_command`; generic
+  step type and format, non-NULL status). A row's call name is matched as its
+  encoded field (tag `0x12`, the length, the name) in the first 512 bytes. In
+  App 2.36.0 and `agy` 1.5.25 rows it sits at bytes 48 to 56, and it always
+  agreed with the decoded name. So a new status on another tool, such as
+  `read_file`, raises no warning. `doctor` warns on `unknown_statuses`,
+  because such edits and commands would go untracked.
+
+  After an App or `agy` update, re-check the enum:
+  1. Run `doctor`.
+  2. Extract the enum from the binary's embedded descriptor. Search the
+     `language_server` binary (App: inside the app bundle's
+     `Contents/Resources/bin`) for `CORTEX_STEP_STATUS_` and parse the
+     serialized `EnumDescriptorProto` around it. The names alone do not
+     give the numbers.
+  3. Do a structure-only census of a few stores. For each status, record
+     whether rows have field 140.2.6 (the typed result), field 31 and
+     metadata field 8 (`completed_at`). Never copy step content.
 - **Diagnostics run this checkout's code, never the inspected package's.**
   An App or CLI package and its ownership manifest both live in the user's
   repository, so a matching hash proves consistency, not trust. `doctor`
@@ -374,6 +519,29 @@ These recipes are for development checks. The release lifecycle audit
   `.claude/settings.local.json`. Pass `--permission-mode default` too: a
   session otherwise inherits the user's default mode, such as `auto`, and the
   call may simply run.
+- **Does this command open the post-action reminder?** Ask the detector
+  directly, as the hook does:
+  `python3 skills/core/scripts/extract_data_lineage_event.py --cwd <project> --ts 2026-01-01T00:00:00+0000 --bash-cmd '<command>' --check-post-action --bash-exit 0`.
+  Exit 0 opens the reminder, 1 does not; 2 is an argument error, not an
+  answer. `is_analysis()` alone is only a coarse pre-filter (it says yes to
+  `echo snakemake`), so never test it as the decision.
+- **The protocol is shown once per work cycle, not once per cycle start.**
+  An Edit/Write hook opens the work cycle too, so tying the protocol to
+  "this run opened the cycle" hid it in the usual edit-then-run flow (live
+  Claude Code runs never saw it). `post-action-protocol-shown.tmp` records
+  that this cycle's first analysis run showed it; every cycle start clears
+  it, and Stop never reads it. When checking a live run for the protocol,
+  edit a file before the first analysis command.
+  A SessionStart with source `compact`, `resume` or `clear` (Claude and
+  Codex; the Antigravity adapter always sends `startup`) clears only this
+  marker, so the next run shows the protocol again in the same cycle.
+- **A Mycelium helper copied into a project is analysis.** The detector
+  trusts only helpers inside a verified plugin tree, or reached through the
+  documented `"$(cat .mycelium/plugin-root)/…"` form. The same file copied
+  into `analysis/_lib/` and run as a script opens the reminder and is
+  recorded as an analysis event. Guidance that tells agents to run a helper
+  by hand must use the pointer form; vendoring suits only code that analysis
+  scripts import (`register_value.py`).
 - **Worktree guards.** Some agent setups refuse shell commands that run `git`
   against another directory, or heredocs that mention git. Put the steps in a
   scratch script and run that.

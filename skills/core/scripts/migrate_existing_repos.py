@@ -158,7 +158,9 @@ def topup_hooks(repo_path: Path, dry_run: bool = False) -> bool:
             return True
         existing = ir.load_hook_config(settings_path)
         hooks = existing.get("hooks", {})
-        for event, matcher, basename in ir.CLAUDE_HOOK_SPECS:
+        # A recorded active-recall opt-out removes those registrations.
+        expected_specs = ir.claude_hook_specs_for(repo_path)
+        for event, matcher, basename in expected_specs:
             matches = [
                 handler
                 for group in hooks.get(event, [])
@@ -178,8 +180,16 @@ def topup_hooks(repo_path: Path, dry_run: bool = False) -> bool:
             if ir._hook_basename(handler.get("command", ""))
             in ir.ALL_MYCELIUM_HOOK_BASENAMES
         ]
+        untimed_recall = any(
+            ir._hook_basename(handler.get("command", "")) == ir.ACTIVE_RECALL_HOOK
+            and "timeout" not in handler
+            for groups in hooks.values()
+            for group in groups
+            for handler in group.get("hooks", [])
+        )
         return (
-            len(all_mycelium_commands) != len(ir.CLAUDE_HOOK_SPECS)
+            len(all_mycelium_commands) != len(expected_specs)
+            or untimed_recall
             or any(
                 ir._hook_basename(command) in ir.LEGACY_MYCELIUM_HOOK_BASENAMES
                 for command in all_mycelium_commands

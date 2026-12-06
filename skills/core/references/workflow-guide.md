@@ -82,6 +82,16 @@ step, and the step is run through the tool.**
 - **`run.sh` calls the tool from the root.** Replace
   `cd "$(dirname "$0")"` with `cd "$(dirname "$0")/../.."`, then run the
   command given below for the chosen tool.
+- **Every run is exported to Mycelium's record.** `export_declared_steps.py`
+  translates the tool's own record into
+  `.living/log/declared-steps/` (one file per `dvc.yaml` or Snakemake
+  rule), which the lineage index
+  reads (see "What Mycelium records"). Run it from the plugin, through the
+  pointer file, as the sections below show:
+  `python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/export_declared_steps.py" snakemake` (or `dvc`). Do not copy it into the project: a
+  copy goes stale, and running a project copy counts as an analysis run.
+  Commit the record with the results it describes; never edit it by hand.
+  It holds paths, hashes and sizes, never command text.
 
 A declaration is a claim, not a check: neither tool notices a script that
 reads a file its step does not list. List what the script opens.
@@ -106,6 +116,11 @@ include: "analysis/expression-fit/workflow.smk"
 rule all:
     default_target: True
     input: "analysis/expression-fit/outputs/summary.json"
+
+onsuccess:
+    if not workflow.touch:
+        shell("python3 \"$(cat .mycelium/plugin-root)/skills/core/scripts/export_declared_steps.py\" snakemake"
+              " || echo 'Mycelium: declared steps were not exported'")
 ```
 
 ```python
@@ -125,6 +140,18 @@ rule expression_fit_fit:
     shell: "python3 {input.script} {input.data} {output}"
 ```
 
+- The `onsuccess:` handler exports the run after every successful
+  `snakemake`. Keep one handler, in the main Snakefile; if it already has
+  one, add the `shell(...)` line to it. From `workflow/Snakefile` the path
+  is the same, since Snakemake runs it from the root. The `|| echo` keeps a
+  clone without Mycelium from failing the run; if you see that message,
+  export by hand with the same command.
+- Never mark results current with `snakemake --touch` (or `dvc commit` for
+  DVC). Both rewrite the tool's record as if the steps ran on today's
+  inputs, and Mycelium's record would then credit them with runs that
+  never happened. The handler above skips the export during `--touch`, but
+  the next real run would export it. If it happened, rerun the affected
+  steps (`snakemake --cores 1 --forcerun <rules>`) before exporting.
 - Prefix rule names with the analysis name; rule names are global.
 - Add each analysis's final outputs to `rule all`. A second analysis whose
   rule file is included but whose outputs are not listed there is not run
@@ -137,6 +164,10 @@ rule expression_fit_fit:
   default), Snakemake fails at startup because it keeps a cache in the
   user's cache folder. Prefix its commands with
   `XDG_CACHE_HOME="$PWD/.snakemake/cache"`, from the repository root.
+- The exporter reads Snakemake's default record in `.snakemake/metadata/`.
+  With `--persistence-backend` set to anything else, or a run moved with
+  `--directory` or `workdir:`, it finds nothing and says so: tell the user
+  the run is not in Mycelium's record.
 - `snakemake --detailed-summary <target>` lists the outputs behind that
   target with their rule and inputs. It reads `.snakemake/`, which is not
   committed, so on a fresh clone it shows no inputs until the steps run.
@@ -182,8 +213,14 @@ stages:
 - DVC does not create output folders (Snakemake does). The script must
   create the folder it writes to, as the rule above says.
 - Run with `dvc repro analysis/expression-fit/dvc.yaml`, or `dvc repro -P`
-  for every pipeline. A bare `dvc repro` fails when there is no root
+  for every pipeline, and export in the same command:
+  `dvc repro analysis/expression-fit/dvc.yaml && python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/export_declared_steps.py" dvc`.
+  The same goes in `run.sh`. A bare `dvc repro` fails when there is no root
   `dvc.yaml`.
+- The exporter reads `dvc.yaml` and `dvc.lock` with the YAML parser DVC
+  installs, so run it with the Python DVC is installed in. If it stops with
+  "no YAML parser", DVC lives in another environment (pipx, Homebrew): use
+  that environment's Python, or tell the user.
 - `dvc status` lists what is out of date and why.
 - In a sandbox that only allows writes inside the repository (Codex's
   default), DVC fails because it keeps a cache outside it. Prefix
@@ -193,20 +230,85 @@ stages:
   committed `.dvc/config`. Where the sandbox also protects `.git`,
   `dvc init` still ends with a permission error after creating its files:
   it could not stage them. Stage them when you commit.
+- Experiments that run outside the workspace (`dvc exp run --temp`,
+  `--run-all`, `--queue` with `dvc queue start`) leave `dvc.lock` as it
+  was, and Mycelium does not see queued runs at all. Exporting then would
+  record the previous run: apply the experiment you keep (`dvc exp apply`)
+  and export after that.
+- After changing a stage's `wdir`, rerun it before exporting: `dvc.lock`
+  does not record `wdir`, so an old lock is read against the new folder.
+- Do not use `dvc commit` to accept changed files without a rerun: it
+  rewrites `dvc.lock` as if the stage had run on them, and the export
+  would credit the stage with that run.
+- A parameter file (`params.yaml`) gets no hash in the record, since one
+  file serves several stages: `params-match` says every value the stage
+  tracked is still in it, `params-changed` that one is not.
 - Do not edit `dvc.lock` by hand, including to tidy whitespace. DVC wraps
   long commands there and leaves trailing spaces; if a whitespace check
   rejects the file, exclude `dvc.lock` from the check.
 
 ## What Mycelium records
 
-Today Mycelium's lineage record does not read either tool's own record. A
-`snakemake` run is recorded as one event naming the Snakefile, and the files
-it changed are observed as for any command; a `dvc repro` run leaves only
-the observed changes. Say this if the user asks where a result came from,
-and answer from the tool: `snakemake --detailed-summary`, or `dvc.lock` and
-`dvc dag`.
+After each run, `.living/log/declared-steps/` holds one record per
+`dvc.yaml` (under `dvc/`) or Snakemake rule (under `snakemake/`). Each
+lists the steps the tool ran, the analysis each belongs to, and each input
+and output with its sha256 and a `hash_status`:
 
-Mycelium's automatic reminder to record an analysis fires for `snakemake`
-but not for `dvc repro`, which it does not yet recognise as an analysis
-run. After a `dvc repro` that produced or changed results, complete the
-post-action protocol yourself; do not wait to be prompted.
+- `matches-run`: the tool recorded this same content for the run (DVC's
+  md5 in `dvc.lock`, Snakemake's input checksum). It is as good as the
+  tool's own record: DVC hashes a stage's files after its command ends, so
+  an input edited while the stage ran would match too.
+- `at-export`: the tool kept no hash to compare (Snakemake outputs, large
+  Snakemake inputs, DVC parameter files), so the hash is the file when it
+  was exported. A Snakemake output must still have the mtime Snakemake
+  recorded for it, and an input must be older than its job.
+- `changed-since-run`: the file changed after the run (for Snakemake, it
+  is newer than its job); rerun the step.
+- `missing`, `directory`, `linked` (a symbolic link on the path, such as a
+  data folder linked to shared storage: never read), `external`,
+  `outside-repository`, `unresolved`: no hash.
+
+Records are never removed by an export. A step stays when its files are
+gone from this checkout, since it may be a collaborator's; its files are
+then `missing` (or `changed-since-run`), and it is vouched for again if
+they come back as they were. A `dvc.yaml` that is not in this checkout (a
+sparse checkout, a removed pipeline) keeps its record, and the export says
+so; so does a stage missing from `dvc.lock`. A record git tracks but this
+checkout left out is not recreated, so a commit cannot replace it. To
+retire a record for good (a stage renamed or moved, which the export warns
+about), delete its file and export again.
+
+If two clones change the same record, git reports a merge conflict in it,
+and exports refuse to run until it is settled. Settle it with
+`python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/export_declared_steps.py" resolve <record>...`,
+which keeps every step either side recorded, then `git add` the record and
+export again. Never delete a conflicted record, or keep only one side: the
+other clone's steps would be lost.
+
+The lineage index reads these records beside its other sources:
+`python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/lineage_index.py" query --path <file>`
+names the declared step that wrote a file (joined to the observed write of
+the same bytes, or a `declared` write when no observation saw it, such as
+a cluster job) and the steps that read it. Answer "where did this come
+from" from that, and from the tool itself (`snakemake --detailed-summary`,
+or `dvc.lock` and `dvc dag`).
+
+Each `snakemake` or `dvc repro` call is also recorded as one event naming
+its Snakefile or `dvc.yaml`, with the files it changed, and opens the
+post-action reminder. After a DVC run that did not export, the reminder
+also gives the export command. Running the exporter on its own opens
+nothing.
+
+When Stop accepts, it may add a `DECLARED STEPS NOTE` naming files this
+session's commands wrote that no declared step lists, with those bytes.
+Usually each is one of three things: the output of a declared run not yet
+exported (export it), a kept result made outside the workflow (produce it
+through a rule or stage, run it, and export), or scratch, including a
+rule's `log:` or `benchmark:` file, which the records do not list (add it
+to `.gitignore`). The note is advice and never blocks. It skips ignored
+files, the tools' own files (`dvc.yaml`, `dvc.lock`, `*.dvc`, Snakefiles,
+`*.smk`, `.snakemake/`, `.dvc/`), environment lockfiles such as `uv.lock`
+and `pixi.lock`, and Mycelium's, and anything it cannot
+judge: a write seen alongside another command, a moved file, a file changed
+since it was written, or a declared record it cannot read or that this
+checkout leaves out. A file is named once at the same content.
