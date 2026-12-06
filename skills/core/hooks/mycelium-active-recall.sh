@@ -94,8 +94,8 @@ fi
 # Returns 0 (skip) for a file whose text, whitespace removed, is exactly
 # `{"active_recall":false}`, read at most 4 KB, and, unless
 # MYCELIUM_ACTIVE_RECALL=1, when no settings file is found. Anything else
-# (true, other keys, escapes, a link, a directory, a larger file) returns 1
-# and the router decides. A relative start is taken against $PWD, as the router takes it, and
+# (true, other keys, escapes, a link, a directory, a larger file, a start
+# with a `.` or `..` component) returns 1 and the router decides. A relative start is taken against $PWD, as the router takes it, and
 # the walk stops when a parent no longer changes, so it always ends.
 _repo_opted_out() {
   local dir="$1"
@@ -106,6 +106,11 @@ _repo_opted_out() {
   [[ "${MYCELIUM_ACTIVE_RECALL:-}" == "1" ]] && absent=0
   [[ -n "$dir" ]] || return 1
   [[ "$dir" == /* ]] || dir="$PWD/$dir"
+  # A `.` or `..` component is left to the router, which normalizes it first;
+  # walking it literally could stop at a different .living/ than the router's.
+  case "/$dir/" in
+    */./*|*/../*) return 1 ;;
+  esac
   while [[ "$dir" == */ && "$dir" != "/" ]]; do
     dir="${dir%/}"
   done

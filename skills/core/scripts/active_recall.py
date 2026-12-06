@@ -3455,10 +3455,12 @@ def install_hooks(repo_root: Path, hooks_dir: Path | None = None) -> dict[str, A
             raise LockError(f"Refusing symlinked Claude hook settings path: {settings_path}")
         _register_in_settings(repo_root, settings_path, hook_cmd, registered)
 
+    # Turning recall on fails closed: the settings are validated and written
+    # first, and only then is the opt-in published, so a malformed settings file
+    # or an interruption never leaves a repository opted in by a failed command.
+    apply_settings()
     if opt_back_in:
-        _with_choice_first(repo_root, enabled=True, apply=apply_settings)
-    else:
-        apply_settings()
+        record_repo_choice(repo_root, enabled=True)
     return {
         "settings_path": str(settings_path),
         "hook_command": hook_cmd,

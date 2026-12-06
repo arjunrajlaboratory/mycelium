@@ -340,3 +340,57 @@ def test_install_hooks_from_a_subdirectory_refuses_instead_of_leaving_recall_off
     )
     assert proc.returncode == 1 and "No .living/ directory" in proc.stderr
     assert "Traceback" not in proc.stderr
+
+
+def test_install_hooks_publishes_the_opt_in_only_after_the_settings_are_written(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Turning recall on fails closed: while the settings are being validated and
+    # written, no opt-in is visible to a concurrent hook.
+    seen: list[bool] = []
+
+    def malformed(*_args, **_kwargs):
+        seen.append(_choice_path(repo).exists())
+        raise ValueError("Unexpected non-object JSON in settings.local.json")
+
+    monkeypatch.setattr(ar, "_register_in_settings", malformed)
+    with pytest.raises(ValueError, match="non-object JSON"):
+        ar.install_hooks(repo)
+    assert seen == [False]
+    assert not _choice_path(repo).exists()
+
+
+def test_install_hooks_with_malformed_settings_records_no_opt_in(repo: Path) -> None:
+    settings = repo / ".claude" / "settings.local.json"
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text("{not json", encoding="utf-8")
+    with pytest.raises(ValueError):
+        ar.install_hooks(repo)
+    assert not _choice_path(repo).exists()
+    assert settings.read_text(encoding="utf-8") == "{not json"
+
+
+def test_shell_fast_path_leaves_a_dot_dot_cwd_to_the_router(repo: Path) -> None:
+    # Walked literally, `analysis/sub/../work` reaches analysis/sub/.living (no
+    # choice) and would skip; the router normalizes to analysis/work and uses the
+    # project's recorded opt-in.
+    _set_choice(repo, True)
+    (repo / "analysis" / "sub" / ".living").mkdir(parents=True)
+    (repo / "analysis" / "work").mkdir(parents=True)
+    cwd = f"{repo}/analysis/sub/../work"
+    proc = _run_hook({**_prompt_payload(repo, "s-dotdot"), "cwd": cwd}, repo / "analysis" / "work", enable_recall=None)
+    assert "L-1" in proc.stdout
+
+
+@pytest.mark.parametrize("env,on", [(None, False), ("1", True)], ids=["env-unset", "env-1"])
+def test_codex_dispatch_of_recall_starts_no_python_when_off(repo: Path, tmp_path: Path, env, on) -> None:
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    shim_env, log = _python_shim(tmp_path)
+    extra = {**shim_env, **({} if env is None else {"MYCELIUM_ACTIVE_RECALL": env})}
+    payload = {"cwd": str(repo), "session_id": "codex-off-starts", "hook_event_name": "UserPromptSubmit", "prompt": PROMPT}
+    res = _run_plugin_hook("mycelium-active-recall.sh", repo, payload, extra_env=extra)
+    assert res.returncode == 0, res.stderr
+    if on:
+        assert "L-1" in res.stdout and _starts(log) >= 1
+    else:
+        assert res.stdout.strip() == "" and _starts(log) == 0
