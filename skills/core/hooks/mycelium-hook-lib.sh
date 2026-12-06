@@ -2539,6 +2539,7 @@ mycelium_emit_context() {
 
   python3 - "$host" "$event" "$context" "$system_message" <<'PY'
 import json
+import os
 import sys
 
 host, event, context, system_message = sys.argv[1:]
@@ -2553,7 +2554,15 @@ else:
     }
     if system_message:
         payload["systemMessage"] = system_message
-print(json.dumps(payload))
+# Write and flush here, and fail if either fails: a bare print() leaves the
+# write to interpreter shutdown, where some Python versions (3.11 with a
+# payload of a few KiB) swallow a broken pipe and exit 0, so the caller would
+# record as delivered a protocol the host never received.
+try:
+    sys.stdout.write(json.dumps(payload) + "\n")
+    sys.stdout.flush()
+except OSError:
+    os._exit(1)
 PY
 }
 
