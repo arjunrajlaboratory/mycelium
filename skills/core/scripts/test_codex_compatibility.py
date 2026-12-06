@@ -5135,6 +5135,7 @@ def test_codex_plugin_dispatches_active_recall_and_stop_attribution(tmp_path):
         repo,
         prompt_payload,
         extra_env={
+            "MYCELIUM_ACTIVE_RECALL": "1",  # off by default: opt in
             "MYCELIUM_GLOBAL_RECALL": "0",
             "MYCELIUM_FEDERATED_RECALL": "0",
         },
@@ -5152,6 +5153,7 @@ def test_codex_plugin_dispatches_active_recall_and_stop_attribution(tmp_path):
         repo,
         {"hook_event_name": "Stop", "session_id": host_id, "cwd": str(repo)},
         extra_env={
+            "MYCELIUM_ACTIVE_RECALL": "1",
             "MYCELIUM_GLOBAL_RECALL": "0",
             "MYCELIUM_FEDERATED_RECALL": "0",
         },

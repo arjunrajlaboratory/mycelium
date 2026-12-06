@@ -64,13 +64,16 @@ def _run_hook(
     *,
     env_extra: dict[str, str] | None = None,
     bash_path: str = "bash",
-    enable_recall: bool = True,
+    enable_recall: bool | None = True,
 ) -> subprocess.CompletedProcess[str]:
+    """Run the shell hook. Active recall is off by default, so ``enable_recall=True``
+    opts in for this environment (`MYCELIUM_ACTIVE_RECALL=1`), as a user would;
+    ``False`` turns it off (`=0`), and ``None`` leaves it unset (the default)."""
     env = os.environ.copy()
-    if enable_recall:
+    if enable_recall is None:
         env.pop("MYCELIUM_ACTIVE_RECALL", None)
     else:
-        env["MYCELIUM_ACTIVE_RECALL"] = "0"
+        env["MYCELIUM_ACTIVE_RECALL"] = "1" if enable_recall else "0"
     if env_extra:
         env.update(env_extra)
     stdin_text = payload if isinstance(payload, str) else json.dumps(payload)
@@ -85,8 +88,21 @@ def _run_hook(
     )
 
 
-def test_default_enabled_and_opt_out_disabled(tmp_path: Path) -> None:
+def test_default_off_env_opt_in_and_opt_out(tmp_path: Path) -> None:
+    """Active recall is off by default: with no `.living/active-recall.json` and
+    MYCELIUM_ACTIVE_RECALL unset the hook does nothing; `=0` is off; `=1` is on."""
     repo = _make_sample_repo(tmp_path)
+    prompt = "Fix quantile_norm_zero_safe bug in analysis/spatial/score_neighborhood.py"
+    out_unset = _run_hook(
+        {"hook_event_name": "UserPromptSubmit", "session_id": "s-default-off",
+         "cwd": str(repo), "prompt": prompt},
+        repo,
+        enable_recall=None,
+    )
+    assert out_unset.returncode == 0
+    assert out_unset.stdout == ""
+    assert not (repo / ".mycelium" / "sessions").exists()
+
     out_off = _run_hook(
         {
             "hook_event_name": "UserPromptSubmit",
@@ -101,19 +117,19 @@ def test_default_enabled_and_opt_out_disabled(tmp_path: Path) -> None:
     assert out_off.stdout == ""
     assert not (repo / ".mycelium" / "sessions").exists()
 
-    out_default = _run_hook(
+    out_on = _run_hook(
         {
             "hook_event_name": "UserPromptSubmit",
-            "session_id": "s-default-on",
+            "session_id": "s-env-on",
             "cwd": str(repo),
             "prompt": "Fix quantile_norm_zero_safe bug in analysis/spatial/score_neighborhood.py",
         },
         repo,
         enable_recall=True,
     )
-    assert out_default.returncode == 0
-    assert "L-1" in out_default.stdout
-    assert (repo / ".mycelium" / "sessions" / "s-default-on").is_dir()
+    assert out_on.returncode == 0
+    assert "L-1" in out_on.stdout
+    assert (repo / ".mycelium" / "sessions" / "s-env-on").is_dir()
 
 
 def test_user_prompt_submit_hit_and_silent_miss(tmp_path: Path) -> None:
@@ -372,10 +388,17 @@ def test_install_and_uninstall_hooks_idempotent_and_symlink_safe(tmp_path: Path)
     settings_path = repo / ".claude" / "settings.local.json"
     settings_path.write_text(json.dumps(existing_settings, indent=2), encoding="utf-8")
 
+    choice = repo / ".living" / "active-recall.json"
+    assert not choice.exists()
     res1 = ar.install_hooks(repo)
     res2 = ar.install_hooks(repo)
     assert len(res1["registered"]) == 5
-    assert res1 == res2
+    # Recall is off by default, so the first install records the opt-in; the
+    # second finds it already recorded and changes nothing else.
+    assert res1["recorded_choice"] == str(choice.resolve())
+    assert res2["recorded_choice"] == ""
+    assert json.loads(choice.read_text(encoding="utf-8")) == {"active_recall": True}
+    assert {**res1, "recorded_choice": ""} == res2
 
     loaded = json.loads(settings_path.read_text(encoding="utf-8"))
     assert len(loaded["hooks"]["SessionStart"]) == 1
@@ -754,7 +777,7 @@ def test_antigravity_preinvocation_active_recall_and_stop_attribution(
     t_dir_on.mkdir(parents=True)
     transcript_on = t_dir_on / "transcript.jsonl"
     transcript_on.write_text(transcript.read_text(encoding="utf-8"), encoding="utf-8")
-    monkeypatch.delenv("MYCELIUM_ACTIVE_RECALL", raising=False)
+    monkeypatch.setenv("MYCELIUM_ACTIVE_RECALL", "1")  # off by default: opt in
     payload_on = {
         "conversationId": cid_on,
         "initialNumSteps": 1,
@@ -851,7 +874,7 @@ def test_antigravity_cli_store_backed_active_recall_and_stop_attribution(
     assert "Antigravity CLI" in msg_off
     assert "MYCELIUM RECALL PILLS" not in msg_off
 
-    monkeypatch.delenv("MYCELIUM_ACTIVE_RECALL", raising=False)
+    monkeypatch.setenv("MYCELIUM_ACTIVE_RECALL", "1")  # off by default: opt in
     cid = str(uuid.uuid4())
     logs_dir = fake_home / ".gemini" / "antigravity-cli" / "brain" / cid / ".system_generated" / "logs"
     logs_dir.mkdir(parents=True)
@@ -1415,7 +1438,10 @@ def test_codex_dispatcher_optout_and_home_no_log_boundary(tmp_path: Path) -> Non
     assert not (fake_home / ".mycelium" / "last-recall-error.log").exists()
 
 
-def test_compaction_reset_clears_dedupe_and_budget_while_preserving_history(tmp_path: Path) -> None:
+def test_compaction_reset_clears_dedupe_and_budget_while_preserving_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MYCELIUM_ACTIVE_RECALL", "1")  # off by default: opt in
     repo = _make_sample_repo(tmp_path)
     sid = "sess-compact-unit"
 
@@ -1535,7 +1561,10 @@ def test_compaction_reset_clears_dedupe_and_budget_while_preserving_history(tmp_
     assert sym_res["reason"] == "refused_symlink"
 
 
-def test_session_start_compact_resets_recall_and_injects_knowledge_map(tmp_path: Path) -> None:
+def test_session_start_compact_resets_recall_and_injects_knowledge_map(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MYCELIUM_ACTIVE_RECALL", "1")  # off by default: opt in
     repo = _make_sample_repo(tmp_path)
     (repo / ".living" / "INDEX.md").write_text(
         "# Living Index\n\n"

@@ -81,8 +81,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Progressive-accession active recall & opt-in grounded federation**
   (`memory_index.py`, `active_recall.py`, `recall_lessons.py --expand`,
   `recall_attribution.py`, `federated_recall.py`). Repo-local Stage-1
-  FTS5/BM25 rule & crash-recovery recall is **on by default** across Claude
-  Code, Codex, and Antigravity (`MYCELIUM_ACTIVE_RECALL=0` to disable), while
+  FTS5/BM25 rule & crash-recovery recall runs on Claude Code, Codex, and
+  Antigravity. It is **off by default** until a controlled trial shows it
+  helps: `active_recall.py install-hooks` turns it on for a repository
+  (recorded in `.living/active-recall.json`), `MYCELIUM_ACTIVE_RECALL=1` for
+  one environment, and `MYCELIUM_ACTIVE_RECALL=0` turns it off everywhere,
+  while
   parent meta-project (`MYCELIUM_FEDERATED_RECALL=1`) and global knowledge
   (`MYCELIUM_GLOBAL_RECALL=1`) remain strict opt-in with anonymized global
   telemetry, exact-command crash recovery tracking, and automatic quarantine
@@ -297,6 +301,66 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   guessed column names.
 
 ### Fixed
+
+- **The post-action protocol now reaches the agent after an edit.** An edit
+  opened the work cycle, so when the agent then ran its analysis, the
+  post-action hook decided the cycle was already open and stayed silent. In
+  the most common flow (edit a script, then run it) the protocol never
+  appeared. It is now shown once per work cycle, on the first analysis run,
+  whether an edit or a run opened the cycle, on Claude Code, Codex and
+  Antigravity.
+- **Antigravity step status is read by the hosts' own names.** The App and
+  agy store a step status from the same list (pending, running, done,
+  cleared, cancelled, error, and others). Only done counts as finished, as
+  before. Steps the App cleared from old history, cancelled steps and
+  failed steps are now reported as unverified, with the reason. Only a
+  running step makes Stop wait. A step left pending, generating, waiting
+  (for an approval, say) or queued may never move on, so it is recorded
+  as unverified and does not hold Stop. `doctor` counts the status values
+  of the edit and command steps Mycelium reads, and warns about any it
+  does not know, so a host update that adds one is noticed.
+- **The post-action protocol is shown again after the agent loses context.**
+  After a compaction, resume or `/clear` inside an open work cycle, the next
+  analysis run shows the protocol again. A hook that fails to deliver the
+  protocol no longer uses it up for the cycle.
+- **Recall blames a lesson that names a Python error in plain prose.** A
+  traceback's error is now read from its last line (`KeyError: 'umi_count'`)
+  rather than its header, and an error quoted in a lesson's text ends at the
+  error message (an error the lesson writes in a code span is kept whole).
+  Before, a repeated failure that a lesson described in a
+  sentence was never matched to it, so the lesson never escalated. Host status
+  lines such as "exit code 1" no longer count as an error to match. Recall
+  indexes rebuild once.
+- **Antigravity keeps the host's reason for an unfinished command.** When the
+  App or agy reports a command as cancelled, failed, cleared or still in
+  progress, the unverified provenance record and the session log say so,
+  instead of reporting missing evidence. This includes a command that was
+  killed or interrupted before its post-tool hook ran, including when the
+  turn itself ends cancelled.
+- **Antigravity sends each queued reminder once.** agy and the App record an
+  injected reminder as a system message, which Mycelium did not accept as
+  proof of delivery, so the full reminder was sent again before every model
+  call until Stop.
+- **Editing `.living/` and project files in one patch counts as the update.**
+  A Codex `apply_patch` that changed a project file and `.living/` together
+  restarted the work cycle after the patch, so Stop then said `.living/` was
+  not updated. Only notes Stop reads count (the repository's `.living/`, or
+  the session's own subproject's), and they cover that patch alone: the next
+  edit or run without notes starts a new work cycle, also when the patch
+  opened the cycle and its notes were in a subproject.
+- **Hook context shows real line breaks.** SessionStart and post-action text
+  reached the agent with literal `\n` sequences on every host.
+- **A `.living/ not updated` block says what satisfies it.** It names the
+  files Stop checks, gives a `record_living_entry.py` command that runs as
+  printed, and asks for a new entry for the work rather than a rewrite of an
+  existing one. Updating an existing entry's `Source:` citations or
+  `mitigation_type`, as the post-action protocol asks, is still fine.
+- **Committing or staging between turns is not work.** A file that was
+  already modified or untracked when a turn began, then committed, staged or
+  added with the same bytes, no longer counts as changed, so a commit between
+  turns no longer blocks the next Stop. Notes in any `.living/` folder never
+  count as project changes: they neither require a reflection nor appear in
+  the files a block names.
 
 - **Review fixes for the SessionStart, memory, recall and auto-lint work.**
   - **Auto-lint never runs repository code.** R linting used to start

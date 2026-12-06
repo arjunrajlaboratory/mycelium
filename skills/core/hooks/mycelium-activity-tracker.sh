@@ -133,9 +133,17 @@ fi
 # Decided before the state gate: only an edit to an eligible project file may
 # reopen a live host session whose earlier turn's Stop closed its transaction.
 ELIGIBLE_PATHS=()
+# Reflection files this call itself wrote (a Codex apply_patch can change a
+# project file and .living/ together). Which of them Stop reads is decided
+# under the session lock; see the work-cycle step below.
+CALL_REFLECTION_PATHS=()
+LIVING_REFLECTION_RE='(^|/)\.living/((learnings|decisions|conventions)\.md|findings/.+)$'
 while IFS= read -r FILE_PATH; do
   [[ -z "$FILE_PATH" ]] && continue
 
+  if [[ "$FILE_PATH" =~ $LIVING_REFLECTION_RE ]]; then
+    CALL_REFLECTION_PATHS+=("$FILE_PATH")
+  fi
   # Avoid circular enforcement and ignore local agent/runtime configuration.
   if [[ "$FILE_PATH" == .living/* || "$FILE_PATH" == *"/.living/"* ||
         "$FILE_PATH" == .mycelium/* || "$FILE_PATH" == *"/.mycelium/"* ||
@@ -218,12 +226,81 @@ done
 # work. If the prior cycle was already documented, refresh it so subsequent
 # edits cannot be accepted using an older lifecycle update.
 SESSION_CHANGES_HELPER="${MYCELIUM_SESSION_CHANGES_HELPER:-$HERE/../scripts/session_file_changes.py}"
+
+# call_wrote_stop_notes: this call wrote a reflection file that Stop reads.
+# Stop reads the root's .living/ and the subproject notes folders recorded in
+# the baseline it compares against: the cycle's fingerprint, or the turn's
+# snapshot when the cycle has none (or no cycle is open yet). Notes anywhere
+# else, such as another project's, are no reflection for this work.
+LIVING_REFLECTION_AT_ROOT_RE='^\.living/((learnings|decisions|conventions)\.md|findings/.+)$'
+# notes_folder_is_plain REL: REL/.living below the repository is a real
+# directory reached through no symlink, as Stop requires of a subproject's
+# notes (read_nested_living_state skips a linked folder or .living). Checked
+# before any identity comparison, since -ef follows links.
+notes_folder_is_plain() {
+  local rest="$1/.living" current="$REPO_ROOT" part=""
+  while [[ -n "$rest" ]]; do
+    part=${rest%%/*}
+    if [[ "$part" == "$rest" ]]; then
+      rest=""
+    else
+      rest=${rest#*/}
+    fi
+    [[ -n "$part" ]] || continue
+    current="$current/$part"
+    [[ ! -L "$current" ]] || return 1
+  done
+  [[ -d "$current" ]]
+}
+call_wrote_stop_notes() {
+  (( ${#CALL_REFLECTION_PATHS[@]} > 0 )) || return 1
+  local baseline="$STATE_DIR/living-reminder-baseline.json"
+  local roots="" root="" path=""
+  if [[ ! -f "$STATE_DIR/mycelium-reminded.tmp" || ! -f "$baseline" ]]; then
+    baseline="$STATE_DIR/session-file-baseline.json"
+  fi
+  if [[ -f "$baseline" && -f "$SESSION_CHANGES_HELPER" ]]; then
+    roots=$(python3 "$SESSION_CHANGES_HELPER" nested-living-roots \
+      --repo-root "$REPO_ROOT" --baseline "$baseline" 2>/dev/null) || roots=""
+  fi
+  local folder=""
+  for path in "${CALL_REFLECTION_PATHS[@]}"; do
+    [[ "$path" =~ $LIVING_REFLECTION_AT_ROOT_RE ]] && return 0
+    # The folder holding this call's .living/, compared with each recorded
+    # folder by filesystem identity (-ef), not spelling: on a case-insensitive
+    # volume `Sub/.living` is `sub/.living`, and realpath keeps the spelling
+    # it was given. Distinct folders stay distinct whatever their names.
+    folder=${path%%/.living/*}
+    [[ "$folder" != "$path" && -n "$folder" ]] || continue
+    [[ "${path#"$folder/"}" =~ $LIVING_REFLECTION_AT_ROOT_RE ]] || continue
+    # Neither side may be linked: Stop reads neither a linked notes folder
+    # nor through a linked notes file (it fingerprints the link itself).
+    notes_folder_is_plain "$folder" && [[ ! -L "$REPO_ROOT/$path" ]] || continue
+    while IFS= read -r root; do
+      [[ -n "$root" ]] || continue
+      notes_folder_is_plain "$root" || continue
+      [[ "$REPO_ROOT/$folder/.living" -ef "$REPO_ROOT/$root/.living" ]] && return 0
+    done <<<"$roots"
+  done
+  return 1
+}
+
 if [[ "$BATCH" == 1 ]]; then
   # Antigravity's Stop recovery credits these edits after every command of the
   # turn, so they may have preceded a .living/ update the agent made later in
   # the turn (record_living_entry.py, say). Fingerprinting .living/ now would
   # discount that update. They never restart a cycle; see
   # mycelium_note_recovered_work.
+  mycelium_note_recovered_work || true
+elif call_wrote_stop_notes; then
+  # The same call changed project files and a reflection file Stop reads, so
+  # its edits come with their reflection. Fingerprinting .living/ now would
+  # take that update into the new cycle's baseline and Stop would report
+  # ".living/ not updated". Keep an open cycle as it is; with none, open one
+  # without a fingerprint, so Stop compares .living/ with the turn's start.
+  # The reflection covers this call's edits only: the next call without one
+  # sees .living/ changed since that baseline and starts a fresh cycle (see
+  # mycelium_refresh_work_cycle).
   mycelium_note_recovered_work || true
 else
   mycelium_refresh_work_cycle "$REPO_ROOT" "$SESSION_CHANGES_HELPER" "$SESSION_CWD" || true

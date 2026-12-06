@@ -198,6 +198,34 @@ def test_no_step_is_forwarded_twice(agy):
     assert len([s for s in seen if s[0] == "PostToolUse" and s[1] == "Bash"]) == 1
 
 
+@pytest.mark.parametrize("rel,credited", [
+    (".living/log/2026-01-01-session.md", False),
+    (f".mycelium/run/antigravity-cli/{CID}-turn-0/last-session.md", False),
+    (".living/learnings.md", False),
+    ("sub/weights.py", True),  # control: a project file is a fix
+])
+def test_a_mycelium_state_write_alone_earns_no_credit(agy, rel, credited):
+    """Live agy: recall_edits also lists Mycelium's own writes (the session log, the private
+    handoff). Recall may see them, but an edit of Mycelium state is never a fix: a failure,
+    such a write and an identical passing re-run is not verified_crash_resolved."""
+    repo, payload, db, seen = agy
+    pre(payload, 1)
+    run(repo, payload, db, 1, 1, f"Traceback (most recent call last):\n{NAN}\n")
+    pre(payload, 2)
+    edit(repo, payload, db, 2, rel)
+    pre(payload, 3)
+    run(repo, payload, db, 3, 0, "3 passed\n")
+    pre(payload, 4)
+    cli_host("Stop", stop(payload, initialNumSteps=4))
+    state = json.loads((repo / ".mycelium/antigravity-cli" / CID / "native-state.json").read_text())
+    noted = [e["path"] for e in state.get("recall_edits", {}).values()]
+    assert str(repo / rel) in noted  # as live: the write is noted for recall, and recall judges it
+    got = outcomes(repo)
+    assert ("verified_crash_resolved" in got) is credited, events(repo)
+    if not credited:
+        assert got == ["recovered_without_change"], events(repo)
+
+
 def test_fail_then_pass_without_an_edit_earns_no_credit(agy):
     repo, payload, db, seen = agy
     pre(payload, 1)

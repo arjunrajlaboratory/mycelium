@@ -106,9 +106,6 @@ mycelium_stop_reopen_for_shell_changes() {
   local changed=""
   local changed_path=""
   local project_changed=false
-  local nested_roots=""
-  local nested_root=""
-  local on_notes=false
   local collect_args=()
   [[ "${MYCELIUM_SESSION_SCOPED:-false}" == true && -n "$state_dir" \
     && "$state_dir" != "${MYCELIUM_SHARED_STATE_DIR:-}" ]] || return 1
@@ -121,22 +118,13 @@ mycelium_stop_reopen_for_shell_changes() {
   fi
   changed=$(python3 "$helper" "${collect_args[@]}" 2>/dev/null) || return 1
   [[ -n "$changed" ]] || return 1
-  # A subproject's own .living/ on the session's path (recorded in the
-  # carried baseline) holds notes too, not project work. Unreadable: none.
-  nested_roots=$(python3 "$helper" nested-living-roots --repo-root "$REPO_ROOT" \
-    --baseline "$carried" 2>/dev/null) || nested_roots=""
+  # Notes in any .living/ folder (the root's, a subproject's) are not
+  # project work, as in the transaction's own count of changed files.
   while IFS= read -r changed_path; do
     case "$changed_path" in
-      ""|.living/*) continue ;;
+      ""|.living/*|*/.living/*) continue ;;
     esac
-    on_notes=false
-    while IFS= read -r nested_root; do
-      if [[ -n "$nested_root" && "$changed_path" == "$nested_root/.living/"* ]]; then
-        on_notes=true
-        break
-      fi
-    done <<<"$nested_roots"
-    [[ "$on_notes" == true ]] || project_changed=true
+    project_changed=true
   done <<<"$changed"
   if [[ "$project_changed" == true ]]; then
     mycelium_reopen_post_tool_transaction "$REPO_ROOT" "$INPUT"
@@ -314,15 +302,18 @@ _mycelium_ar_save_pending() {
   rm -f -- "$tmp" 2>/dev/null || true
   return 0
 }
-# _mycelium_ar_recall_enabled ROOT: the repository has not opted out of
-# active recall, by the router's own rule (active_recall.repo_opted_out), not
-# a shell imitation of its JSON reading. No settings file is on without
-# starting Python. The check runs under a 2-second alarm and prints nothing;
+# _mycelium_ar_recall_enabled ROOT: active recall is on for the repository,
+# by the router's own rule (active_recall.repo_opted_out), not a shell
+# imitation of its JSON reading. With no settings file it is off by default
+# and on only under MYCELIUM_ACTIVE_RECALL=1, decided without starting Python. The check runs under a 2-second alarm and prints nothing;
 # a failure or timeout counts as opted out, so a kept advisory then stays
 # untouched for a later Stop.
 _mycelium_ar_recall_enabled() {
   local root="$1" cfg="$1/.living/active-recall.json"
-  [[ -e "$cfg" || -L "$cfg" ]] || return 0
+  if [[ ! -e "$cfg" && ! -L "$cfg" ]]; then
+    [[ "${MYCELIUM_ACTIVE_RECALL:-}" == "1" ]]
+    return
+  fi
   python3 -I -c '
 import signal, sys
 from pathlib import Path
@@ -823,6 +814,21 @@ mycelium_consume_reported_unrecorded() {
       "$UNRECORDED_KEPT_GEN" >/dev/null 2>&1 || true
   fi
 }
+# mycelium_living_howto [record]: what satisfies a ".living/ not updated"
+# block, with the exact recorder command, so an agent need not read this
+# hook to find out. Stop checks the content of .living/learnings.md,
+# decisions.md, conventions.md and findings/ against the cycle's start.
+# The command between backticks runs as printed (a `learning|decision|...`
+# alternative would run as a shell pipeline); the other subcommands are named
+# in prose.
+mycelium_living_howto() {
+  local helper living lead="Record what this work taught"
+  helper=$(cd "$HERE/../scripts" 2>/dev/null && pwd)/record_living_entry.py
+  living="${REPO_ROOT:-.}/.living"
+  [[ "${1:-}" != record ]] || lead="record it"
+  printf '%s as a new entry in .living/learnings.md, decisions.md, conventions.md or findings/ (that is what Stop checks). Run `python3 %q learning --living-dir %q --help` to see the fields of a learning, then run it again with those fields in place of --help; the decision and finding subcommands work the same way. Add a new entry for this work rather than rewriting an existing one; updating the Source: citations or mitigation_type of an existing entry, as the post-action protocol asks, is fine. Then update %s.' \
+    "$lead" "$helper" "$living" "$HANDOFF_PATH"
+}
 # mycelium_with_unrecorded REASON FILE_COUNT: append the unrecorded-work
 # sentence. When no file change was seen at all, the "0 files changed" lead
 # would contradict it, so the lead is replaced.
@@ -833,7 +839,7 @@ mycelium_with_unrecorded() {
     return 0
   fi
   if [[ "${2:-0}" == 0 ]]; then
-    reason="STOP BLOCKED — work this turn could not be fully recorded and .living/ was not updated. Run mycelium session-end protocol: triage to learnings/decisions/conventions/findings, then update ${HANDOFF_PATH}."
+    reason="STOP BLOCKED — work this turn could not be fully recorded and .living/ was not updated. $(mycelium_living_howto)"
   fi
   printf '%s\n\n%s' "$reason" "$UNRECORDED_MSG"
 }
@@ -957,7 +963,7 @@ mycelium_cleanup_accepted_scoped_state() {
   # directory at this path must not fail an accepted Stop.
   rm -f "$STATE_DIR/handoff-check-blocked.tmp" "$STATE_DIR/.last-session.snapshot" \
     "$STATE_DIR/.last-session.fallback" "$STATE_DIR/zero-change-asked.tmp" \
-    "$STATE_DIR/unrecorded-work-pending.tmp" 2>/dev/null || true
+    "$STATE_DIR/unrecorded-work-pending.tmp" "$STATE_DIR/$MYCELIUM_PROTOCOL_SHOWN_NAME" 2>/dev/null || true
   if [[ "${MYCELIUM_SESSION_SCOPED:-false}" != true \
     || "$STATE_DIR" == "$MYCELIUM_SHARED_STATE_DIR" ]]; then
     return 0
@@ -1023,7 +1029,7 @@ mycelium_zero_change_marker() { printf '%s\n' "$STATE_DIR/zero-change-asked.tmp"
 # earlier in the transaction. Anything unknown keeps the strict block.
 mycelium_zero_change_waivable() {
   [[ "${SESSION_CHANGES_KNOWN:-0}" == 1 ]] || return 1
-  [[ "${FILES_CHANGED:-}" =~ ^0+$ ]] || return 1
+  [[ "${PROJECT_FILES_CHANGED:-${FILES_CHANGED:-}}" =~ ^0+$ ]] || return 1
   [[ "${ACTIVITY_COUNT:-0}" =~ ^0+$ ]] || return 1
   [[ "${FILE_COUNT:-0}" =~ ^0+$ ]] || return 1
   [[ -z "${UNRECORDED_MSG:-}" ]] || return 1
@@ -1048,7 +1054,7 @@ mycelium_mark_zero_change_asked() {
 }
 mycelium_block_for_zero_change() {
   local reason
-  reason="STOP BLOCKED — this turn ran analysis but changed no project files, and .living/ was not updated. If the run taught something worth keeping (a result, a decision, a gotcha), record it in learnings/decisions/conventions/findings and update ${HANDOFF_PATH}. If there is nothing worth recording, do not invent an entry: end your turn again and Stop will accept it. This is asked once per round of work."
+  reason="STOP BLOCKED — this turn ran analysis but changed no project files, and .living/ was not updated. If the run taught something worth keeping (a result, a decision, a gotcha), $(mycelium_living_howto record) If there is nothing worth recording, do not invent an entry: end your turn again and Stop will accept it. This is asked once per round of work."
   reason=$(mycelium_with_lineage_gap "$reason")
   mycelium_emit_stop_block "$reason" || true
 }
@@ -1244,6 +1250,17 @@ if [[ "$ACTIVE_MARKER_VALID" == true ]]; then
       FILES_CHANGED=$(printf '%s\n' "$SESSION_CHANGED_FILES" | LC_ALL=C grep -c . || true)
       FILES_CHANGED=${FILES_CHANGED:-0}
     fi
+    # Notes (any .living/ folder, the root's or a subproject's) are the
+    # reflection, never the work that owes one: they neither require a
+    # reflection nor appear among the changed files a block names. The
+    # session's full file list still feeds the registry row and handoff.
+    PROJECT_CHANGED_FILES=$(printf '%s\n' "$SESSION_CHANGED_FILES" \
+      | LC_ALL=C grep -v -E '(^|/)\.living/' | LC_ALL=C sed '/^$/d' || true)
+    PROJECT_FILES_CHANGED=0
+    if [ -n "$PROJECT_CHANGED_FILES" ]; then
+      PROJECT_FILES_CHANGED=$(printf '%s\n' "$PROJECT_CHANGED_FILES" | LC_ALL=C grep -c . || true)
+      PROJECT_FILES_CHANGED=${PROJECT_FILES_CHANGED:-0}
+    fi
 
     # Explicit Edit/Write activity is an independent work signal. The helper's
     # file set already includes committed and Bash-mutated paths.
@@ -1264,7 +1281,7 @@ if [[ "$ACTIVE_MARKER_VALID" == true ]]; then
     ENFORCEMENT_REQUIRED=0
     if [ "$ACTIVITY_COUNT" -gt 0 ] \
       || [ "$REMINDER_COUNT" -gt 0 ] \
-      || [ "$FILES_CHANGED" -gt 0 ] \
+      || [ "$PROJECT_FILES_CHANGED" -gt 0 ] \
       || [ "$COLLECT_FAILED" -eq 1 ]; then
       ENFORCEMENT_REQUIRED=1
     fi
@@ -1284,18 +1301,21 @@ if [[ "$ACTIVE_MARKER_VALID" == true ]]; then
           mycelium_block_for_zero_change
           exit 0
         fi
-        FILE_NAMES=$(printf '%s\n' "$SESSION_CHANGED_FILES" | mycelium_first_names 15 \
+        FILE_NAMES=$(printf '%s\n' "$PROJECT_CHANGED_FILES" | mycelium_first_names 15 \
           | LC_ALL=C tr '\n' ',' | LC_ALL=C sed 's/,$//; s/,/, /g')
-        REASON="STOP BLOCKED — ${FILES_CHANGED} files changed (${FILE_NAMES}) but .living/ not updated. Run mycelium session-end protocol: triage to learnings/decisions/conventions/findings, then update ${HANDOFF_PATH}."
+        REASON="STOP BLOCKED — ${PROJECT_FILES_CHANGED} files changed (${FILE_NAMES}) but .living/ not updated. $(mycelium_living_howto)"
+        if [ "$PROJECT_FILES_CHANGED" -eq 0 ]; then
+          REASON="STOP BLOCKED — work ran this turn but .living/ not updated. $(mycelium_living_howto)"
+        fi
         if [ "$COLLECT_FAILED" -eq 1 ]; then
-          if [ "$FILES_CHANGED" -eq 0 ]; then
-            REASON="STOP BLOCKED — Mycelium could not compare the repository with its state at session start (a git command failed), so this turn's changes are unknown, and .living/ was not updated. Run mycelium session-end protocol: triage to learnings/decisions/conventions/findings, then update ${HANDOFF_PATH}."
+          if [ "$PROJECT_FILES_CHANGED" -eq 0 ]; then
+            REASON="STOP BLOCKED — Mycelium could not compare the repository with its state at session start (a git command failed), so this turn's changes are unknown, and .living/ was not updated. $(mycelium_living_howto)"
           else
             REASON="${REASON} The comparison with the session-start state failed part-way (a git command failed), so other files may have changed too."
           fi
         fi
         # A failed comparison's reason already explains its zero; keep it.
-        _REASON_FILE_COUNT=$FILES_CHANGED
+        _REASON_FILE_COUNT=$PROJECT_FILES_CHANGED
         [ "$COLLECT_FAILED" -eq 0 ] || _REASON_FILE_COUNT=unknown
         REASON=$(mycelium_with_unrecorded "$REASON" "$_REASON_FILE_COUNT")
         REASON=$(mycelium_with_lineage_gap "$REASON")
@@ -1776,7 +1796,7 @@ if [ "$LIVING_UPDATED" = true ] || [ "$ZERO_CHANGE_ACCEPTED" = true ]; then
 fi
 
 # Block: work happened but .living/ was never updated
-REASON="STOP BLOCKED — ${FILE_COUNT} files changed (${FILE_NAMES}) but .living/ not updated. Run mycelium session-end protocol: triage to learnings/decisions/conventions/findings, then update ${HANDOFF_PATH}."
+REASON="STOP BLOCKED — ${FILE_COUNT} files changed (${FILE_NAMES}) but .living/ not updated. $(mycelium_living_howto)"
 REASON=$(mycelium_with_unrecorded "$REASON" "$FILE_COUNT")
 REASON=$(mycelium_with_lineage_gap "$REASON")
 

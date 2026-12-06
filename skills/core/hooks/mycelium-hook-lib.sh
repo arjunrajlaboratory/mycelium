@@ -1307,6 +1307,11 @@ mycelium__plain_cell() {
   MYCELIUM__CELL="$trimmed"
 }
 
+# A line break for directive text. Hook context is JSON-encoded when it is
+# emitted, so a backslash-n written into the text reaches the agent as those
+# two characters, not a newline: join directive text with this instead.
+MYCELIUM_NL=$'\n'
+
 # mycelium_json_dumps_stdin VALUE: print json.dumps of VALUE as an
 # interpreter reading it from stdin would, failing as that would.
 mycelium_json_dumps_stdin() {
@@ -1372,6 +1377,32 @@ raise SystemExit(1)
 PY
 }
 
+# The post-action protocol is shown once per work cycle, on the cycle's first
+# analysis run, whatever opened the cycle (an edit usually does). This marker
+# says it was shown; every cycle start removes it. Only post-action reads it:
+# Stop never does, so it cannot change when Stop blocks or waives.
+MYCELIUM_PROTOCOL_SHOWN_NAME="post-action-protocol-shown.tmp"
+mycelium_clear_protocol_shown() {
+  rm -f "$STATE_DIR/$MYCELIUM_PROTOCOL_SHOWN_NAME" 2>/dev/null || true
+}
+# mycelium_protocol_shown: this cycle's first analysis run already showed it.
+mycelium_protocol_shown() {
+  local marker="$STATE_DIR/$MYCELIUM_PROTOCOL_SHOWN_NAME"
+  [[ -f "$marker" && ! -L "$marker" ]]
+}
+# mycelium_mark_protocol_shown: best effort. A marker that cannot be written
+# means the protocol is shown again on the next run, never that it is lost.
+mycelium_mark_protocol_shown() {
+  local marker="$STATE_DIR/$MYCELIUM_PROTOCOL_SHOWN_NAME" temp=""
+  mycelium_is_plain_state_file_slot "$STATE_DIR" "$marker" || return 1
+  temp=$(mktemp "$STATE_DIR/.post-action-protocol-shown.XXXXXX" 2>/dev/null) || return 1
+  if mv -f "$temp" "$marker" 2>/dev/null; then
+    return 0
+  fi
+  rm -f "$temp"
+  return 1
+}
+
 mycelium_refresh_work_cycle() {
   local repo_root="$1"
   local helper="$2"
@@ -1382,6 +1413,15 @@ mycelium_refresh_work_cycle() {
   local baseline_file="$STATE_DIR/living-reminder-baseline.json"
   local reminder_ts=0
   local should_refresh=false
+
+  # A cycle opened without a fingerprint (mycelium_note_recovered_work) is
+  # judged by Stop against the turn's snapshot, which also records the
+  # subproject notes folders on the session's path. Judge it the same way
+  # here: root-only mtimes would miss a subproject's update, and the cycle
+  # would never restart for later work.
+  if [[ ! -f "$baseline_file" ]]; then
+    baseline_file="$STATE_DIR/session-file-baseline.json"
+  fi
 
   if [[ ! -f "$reminder_file" ]]; then
     should_refresh=true
@@ -1415,6 +1455,7 @@ mycelium_note_recovered_work() {
   stamp=$(head -n 1 "$STATE_DIR/session-start-ts.tmp" 2>/dev/null || true)
   [[ "$stamp" =~ ^[0-9]{1,18}$ ]] || stamp=$(date +%s)
   rm -f "$STATE_DIR/living-reminder-baseline.json" 2>/dev/null || true
+  mycelium_clear_protocol_shown
   temp=$(mktemp "$STATE_DIR/.mycelium-reminded.XXXXXX" 2>/dev/null) || return 1
   if printf '%s\n' "$stamp" > "$temp" && mv -f "$temp" "$reminder" 2>/dev/null; then
     return 0
@@ -1433,6 +1474,7 @@ mycelium_start_work_cycle() {
   local session_dir="${3:-}"
   local baseline_file="$STATE_DIR/living-reminder-baseline.json"
   local status=0
+  mycelium_clear_protocol_shown
   if [[ -f "$helper" ]]; then
     python3 "$helper" living-snapshot \
       --repo-root "$repo_root" \
@@ -2497,6 +2539,7 @@ mycelium_emit_context() {
 
   python3 - "$host" "$event" "$context" "$system_message" <<'PY'
 import json
+import os
 import sys
 
 host, event, context, system_message = sys.argv[1:]
@@ -2511,7 +2554,15 @@ else:
     }
     if system_message:
         payload["systemMessage"] = system_message
-print(json.dumps(payload))
+# Write and flush here, and fail if either fails: a bare print() leaves the
+# write to interpreter shutdown, where some Python versions (3.11 with a
+# payload of a few KiB) swallow a broken pipe and exit 0, so the caller would
+# record as delivered a protocol the host never received.
+try:
+    sys.stdout.write(json.dumps(payload) + "\n")
+    sys.stdout.flush()
+except OSError:
+    os._exit(1)
 PY
 }
 

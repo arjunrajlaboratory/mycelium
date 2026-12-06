@@ -59,7 +59,13 @@ from mycelium_locks import LockError, durable_path_lock, preflight_target  # noq
 # so an index built by an older parser is rebuilt even when no source changed.
 # Schema "g4": owner terminal statuses (rejected, contradicted, invalidated, held) get their own labels.
 # Schema "g5": rebuild indexes made before the round-6 parser fixes (a leading BOM, status rules).
-GLOBAL_SCHEMA_VERSION = "g5"
+# Schema "g6": an error anchor taken from prose ends with the exception message (memory_index m7).
+# Schema "g7": error anchors keep the details that are part of the message (memory_index m8).
+# Schema "g8": a quoted value followed by prose ends the error anchor (memory_index m9).
+# Schema "g9": an error in a code span stays whole; prose is cut after a quoted value only
+# before clear explanation (memory_index m10).
+# Schema "g10": ", so" after a quoted value ends an anchor; "when 'mode'" does not (memory_index m11).
+GLOBAL_SCHEMA_VERSION = "g10"
 GLOBAL_TIER_DISCOUNT = 0.6
 PARENT_TIER_DISCOUNT = 0.4
 STALE_PENALTY = 0.35
@@ -1119,7 +1125,7 @@ def query_global_index(
                 """
             ):
                 a_norm = row["a_norm"]
-                if len(a_norm) >= 8 and a_norm in err_low:
+                if len(a_norm) >= 8 and mi.error_text_contains(err_low, a_norm):
                     cand = ensure_cand(row)
                     tag = f"error:{a_norm}"
                     if tag not in cand["matched_anchors"]:

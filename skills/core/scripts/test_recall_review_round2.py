@@ -58,8 +58,8 @@ def _tree(root: Path) -> dict[str, str]:
 @pytest.mark.parametrize("opted_out", [False, True])
 def test_relative_payload_cwd_never_hangs(repo: Path, opted_out: bool) -> None:
     (repo / "skills").mkdir()
-    if opted_out:
-        _choice(repo).write_text('{"active_recall": false}\n', encoding="utf-8")
+    # Recall is off by default; the repository opts in or out in its choice file.
+    _choice(repo).write_text(f'{{"active_recall": {str(not opted_out).lower()}}}\n', encoding="utf-8")
     payload = {"hook_event_name": "UserPromptSubmit", "session_id": "s-rel", "cwd": "skills", "prompt": PROMPT}
     proc = subprocess.run(["bash", str(RECALL_HOOK)], input=json.dumps(payload), text=True,
                           capture_output=True, cwd=repo, timeout=20, check=False)
@@ -166,6 +166,8 @@ def test_bad_choice_file_refuses_before_any_write(repo: Path, tmp_path: Path, ki
     if command == "install":
         settings.write_text('{"hooks": {}}\n', encoding="utf-8")  # install would add five
     before = settings.read_bytes()
+    # The first install recorded the opt-in (recall is off by default); replace it.
+    _choice(repo).unlink()
     if kind == "symlink":
         outside = tmp_path / "outside.json"
         outside.write_text('{"active_recall": false}\n', encoding="utf-8")
@@ -209,6 +211,8 @@ def test_choice_is_rolled_back_when_the_settings_write_fails(repo: Path, monkeyp
     ar.install_hooks(repo)
     settings = repo / ".claude" / "settings.local.json"
     before = settings.read_bytes()
+    choice_before = _choice(repo).read_bytes()  # install-hooks recorded the opt-in
+    assert json.loads(choice_before) == {"active_recall": True}
     real_write = ar.atomic_write_text
 
     def failing_write(path, *args, **kwargs):
@@ -219,7 +223,8 @@ def test_choice_is_rolled_back_when_the_settings_write_fails(repo: Path, monkeyp
     monkeypatch.setattr(ar, "atomic_write_text", failing_write)
     with pytest.raises(OSError):
         ar.uninstall_hooks(repo)
-    assert not _choice(repo).exists()  # no opt-out recorded for an uninstall that did not happen
+    # No opt-out recorded for an uninstall that did not happen: the opt-in stays.
+    assert _choice(repo).read_bytes() == choice_before
     assert settings.read_bytes() == before
 
 

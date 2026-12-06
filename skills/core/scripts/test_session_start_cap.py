@@ -295,14 +295,14 @@ def test_compaction_with_audit_due_keeps_the_map_under_a_small_cap(
 
 
 def test_log_trim_keeps_rows_that_contain_a_literal_backslash_n() -> None:
-    # The hook joins title, header and separator with literal backslash-n
-    # escapes; a row's own text (a Windows path) may contain one too.
+    # The hook joins its lines with real newlines; a row's own text (a
+    # Windows path) may contain a literal backslash-n, which never splits it.
     title = "RECENT SESSION LOG (proj):"
     header = "| Date | Summary |"
     sep = "|------|---------|"
     rows = [f"| 2026-11-0{i} | ROW-{i} saved C:\\new\\file-{i} |" for i in range(1, 6)]
-    log_piece = "\\n".join([title, header, sep, "\n".join(rows)]) + "\\n\\nFull logs: .living/log/"
-    messages = "MYCELIUM SUMMARY: x.\\n\\n" + log_piece + "\\n\\n"
+    log_piece = "\n".join([title, header, sep, *rows]) + "\n\nFull logs: .living/log/"
+    messages = "MYCELIUM SUMMARY: x.\n\n" + log_piece + "\n\n"
     out, _ = hb.budget_session_start(
         messages, log_piece=log_piece, max_context_chars=len(messages) - 10
     )
@@ -335,8 +335,8 @@ def test_shortened_advisories_keep_their_first_sentence_and_the_tail() -> None:
     )
     directive = "INCOMPLETE SESSION LOG: Append a summary to the old log. " + "Task. " * 200
     transfer = "KNOWLEDGE TRANSFER DUE (never run): Dispatch the transfer. " + "Step. " * 60
-    tail = "MYCELIUM SUMMARY: 3 learnings.\\n\\nKNOWLEDGE MAP (read .living/INDEX.md):\\n- alpha\\n\\n"
-    messages = "\\n\\n".join([handoff, directive, transfer]) + "\\n\\n" + tail
+    tail = "MYCELIUM SUMMARY: 3 learnings.\n\nKNOWLEDGE MAP (read .living/INDEX.md):\n- alpha\n\n"
+    messages = "\n\n".join([handoff, directive, transfer]) + "\n\n" + tail
     out, _ = hb.budget_session_start(
         messages, advisory_pieces=[handoff, directive, transfer], max_context_chars=600
     )
@@ -365,9 +365,9 @@ def test_shortening_the_advisories_alone_leaves_the_whole_map() -> None:
         + "\n".join(f"- tag-{i}: 2 entries" for i in range(20))
     )
     messages = (
-        directive + "\\n\\n" + handoff + "\\n\\n"
-        + "MYCELIUM SUMMARY: 3 learnings.\\n\\n"
-        + "KNOWLEDGE MAP (read .living/INDEX.md):\\n" + map_piece + "\\n\\n"
+        directive + "\n\n" + handoff + "\n\n"
+        + "MYCELIUM SUMMARY: 3 learnings.\n\n"
+        + "KNOWLEDGE MAP (read .living/INDEX.md):\n" + map_piece + "\n\n"
     )
     saving = len(directive) - len(hb.shorten_advisory(directive))
     cap = len(messages) - saving + 50  # the shortened directive alone fits

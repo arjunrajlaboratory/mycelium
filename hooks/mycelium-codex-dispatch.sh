@@ -92,6 +92,25 @@ if [[ "$HOOK_NAME" == "mycelium-active-recall.sh" ]]; then
     fi
   fi
 fi
+# The recall hook's own bash fast path decides an off repository without
+# Python, so a plain cwd (no escapes) is read here without starting it either,
+# but only when the payload's single "cwd" key sits directly in the top
+# object (one more `{` than `}` before it). Otherwise JSON decides, and a
+# payload with no top-level cwd falls back to the hook's directory.
+_cwd_is_top_level() {
+  local prefix opens closes
+  [[ "$INPUT" =~ \"cwd\".*\"cwd\" ]] && return 1
+  prefix="${INPUT%%\"cwd\"*}"
+  [[ "$prefix" != "$INPUT" ]] || return 1
+  opens="${prefix//[^\{]/}"
+  closes="${prefix//[^\}]/}"
+  (( ${#opens} - ${#closes} == 1 ))
+}
+SESSION_CWD=""
+if [[ "$HOOK_NAME" == "mycelium-active-recall.sh" ]] && _cwd_is_top_level \
+  && [[ "$INPUT" =~ \"cwd\"[[:space:]]*:[[:space:]]*\"([^\"\\]+)\" ]]; then
+  SESSION_CWD="${BASH_REMATCH[1]}"
+else
 SESSION_CWD=$(printf '%s' "$INPUT" | python3 -c '
 import json, sys
 try:
@@ -100,6 +119,7 @@ except Exception:
     value = {}
 print(value.get("cwd") or "")
 ' 2>/dev/null || true)
+fi
 if [[ -z "$SESSION_CWD" || ! -d "$SESSION_CWD" ]]; then
   SESSION_CWD=$(pwd)
 fi

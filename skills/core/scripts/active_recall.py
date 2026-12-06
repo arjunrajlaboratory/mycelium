@@ -69,6 +69,27 @@ _ERROR_SIGNAL_RE = re.compile(
 _CUSTOM_EXCEPTION_RE = re.compile(
     r"\b[A-Z][A-Za-z0-9_]{2,60}(?:Error|Exception)\b(?:\s*:|\()"
 )
+_SIGNATURE_MAX = 100
+# A message-less Python exception name (a traceback ending "AssertionError"); a diagnostic code
+# such as OUT_OF_MEMORY or NODE_FAIL is not one, and still names its failure.
+_BARE_EXCEPTION_RE = re.compile(
+    r"(?:[a-z_][a-z0-9_]*\.)*[a-z0-9_]*(?:error|exception|warning|exit|interrupt|iteration)")
+_TRACEBACK_HEADER_RE = re.compile(r"Traceback \(most recent call last\):")
+# A traceback's exception line: an unindented (optionally module-qualified) exception name,
+# then ": message" or nothing. The last one after the header is the exception raised.
+_TRACEBACK_FINAL_RE = re.compile(
+    r"^(?:[A-Za-z_][A-Za-z0-9_]*\.)*"
+    r"(?P<name>[A-Za-z_][A-Za-z0-9_]*(?:Error|Exception|Exit|Interrupt|Warning|Iteration))"
+    r"(?P<rest>:[^\n]*)?[ \t\r]*$",
+    re.MULTILINE,
+)
+# A host's own status lines around a command's output (Claude "Exit code 1", Codex "Exit code: 1",
+# "Wall time: ...", "Output:", Antigravity "Command exited with code 1.", "Command output:").
+# Every failure of that host shares them, so they are never an error signature.
+_HOST_STATUS_LINE_RE = re.compile(
+    r"(?:exit code:? -?\d+|command exited with code -?\d+\.?|wall time: [^\n]*|(?:command )?output:)$",
+    re.IGNORECASE,
+)
 _COMPOUND_EXIT_RE = re.compile(
     r"\b(?:exit|exit_code|returncode)\s*=\s*[1-9]\d*\b",
     re.IGNORECASE,
@@ -188,19 +209,24 @@ ACTIVE_RECALL_SETTINGS_MAX_BYTES = 4096
 
 
 def repo_opted_out(repo_root: Path, *, warn: bool = False) -> bool:
-    """True when the repository has opted out of active recall.
+    """True when active recall is off for the repository.
 
-    Absent `.living/active-recall.json`: on (the default). `{"active_recall": true}`:
-    on. Anything else there (false, another value, malformed, unreadable, a link,
-    larger than ACTIVE_RECALL_SETTINGS_MAX_BYTES) is off: a file in that place means
-    someone chose. At most that many bytes are read, since every hook reads it.
+    Active recall is off by default until a controlled trial shows it helps.
+    `{"active_recall": true}` in `.living/active-recall.json` (what `install-hooks`
+    records) turns it on for the repository. With no file there, it is on only when
+    the environment sets `MYCELIUM_ACTIVE_RECALL=1`. Anything else in that place
+    (false, another value, malformed, unreadable, a link, larger than
+    ACTIVE_RECALL_SETTINGS_MAX_BYTES) is off: a file there means someone chose.
+    `MYCELIUM_ACTIVE_RECALL` set to anything but `1` is checked by the callers and
+    turns recall off everywhere. At most that many bytes are read, since every
+    hook reads it.
     ``warn`` (the CLI) notes an oversized file on stderr; hook paths stay silent,
     since the shell hook reads any stderr as a crash and logs it on every event.
     """
     path = repo_root / ACTIVE_RECALL_SETTINGS_REL
     try:
         if not path.exists() and not path.is_symlink():
-            return False
+            return os.environ.get("MYCELIUM_ACTIVE_RECALL", "").strip() != "1"
         if path.is_symlink() or not path.is_file():
             return True
         with path.open("rb") as fh:
@@ -1296,25 +1322,38 @@ def _file_digest(path: Path) -> str:
 
 
 def extract_error_signature(error_text: str) -> str:
-    """Extract normalized exception/error signature for exact-command re-run checks."""
+    """Extract normalized exception/error signature for exact-command re-run checks.
+
+    For a Python traceback it is the final exception line, without the module path
+    ("keyerror: 'umi_count'"), never the "Traceback (most recent call last):" header,
+    which every Python failure shares and no lesson names.
+    """
     if not error_text:
         return ""
+    header = _TRACEBACK_HEADER_RE.search(error_text)
+    if header:
+        final = None
+        for final in _TRACEBACK_FINAL_RE.finditer(error_text, header.end()):
+            pass
+        if final:
+            line = f"{final.group('name')}{final.group('rest') or ''}"  # a bare exception has no message
+            return re.sub(r"\s+", " ", line).strip().lower()[:_SIGNATURE_MAX]
     m = _ERROR_SIGNAL_RE.search(error_text)
     if m:
         line_start = error_text.rfind("\n", 0, m.start()) + 1
         line_end = error_text.find("\n", m.start())
         line = error_text[line_start : (line_end if line_end != -1 else len(error_text))]
-        return re.sub(r"\s+", " ", line).strip().lower()[:100]
+        return re.sub(r"\s+", " ", line).strip().lower()[:_SIGNATURE_MAX]
     cm = _CUSTOM_EXCEPTION_RE.search(error_text)
     if cm:
         line_start = error_text.rfind("\n", 0, cm.start()) + 1
         line_end = error_text.find("\n", cm.start())
         line = error_text[line_start : (line_end if line_end != -1 else len(error_text))]
-        return re.sub(r"\s+", " ", line).strip().lower()[:100]
+        return re.sub(r"\s+", " ", line).strip().lower()[:_SIGNATURE_MAX]
     for ln in error_text.splitlines():
         s = re.sub(r"\s+", " ", ln).strip()
-        if len(s) >= 8:
-            return s.lower()[:100]
+        if len(s) >= 8 and not _HOST_STATUS_LINE_RE.match(s):
+            return s.lower()[:_SIGNATURE_MAX]
     return ""
 
 
@@ -2346,10 +2385,14 @@ def _matched_error(match: dict[str, Any], error_signature: str) -> bool:
     """Did this lesson match the failure's error itself (not only its path or command)?"""
     if any(str(r).startswith("error:") for r in (match.get("matched_by") or [])):
         return True
-    if len(error_signature) < 8:
+    if len(error_signature) < 8 or _BARE_EXCEPTION_RE.fullmatch(error_signature):
+        # A bare exception name (a traceback ending "AssertionError") names no particular
+        # failure: every lesson that mentions the type would be blamed for it.
         return False
-    core = f"{match.get('title') or ''} {match.get('rule_summary') or ''}".lower()
-    return error_signature in re.sub(r"\s+", " ", core)
+    core = re.sub(r"\s+", " ", f"{match.get('title') or ''} {match.get('rule_summary') or ''}".lower())
+    if len(error_signature) >= _SIGNATURE_MAX:  # cut mid-message, so the lesson's text runs on
+        return error_signature in core
+    return mi.error_text_contains(core, error_signature)
 
 
 def _record_pending_recovery(
@@ -3381,13 +3424,24 @@ def _check_claude_settings_safety(repo_root: Path) -> Path:
 def install_hooks(repo_root: Path, hooks_dir: Path | None = None) -> dict[str, Any]:
     """Idempotently register `mycelium-active-recall.sh` in `.claude/settings.local.json`."""
     repo_root = repo_root.resolve()
+    living = repo_root / ".living"
+    if living.is_symlink() or not living.is_dir():
+        # Recall is off by default and turned on by the choice recorded in this
+        # folder's .living/; without one, hooks would be registered but stay off.
+        raise ValueError(
+            f"No .living/ directory in {repo_root}: run install-hooks with --repo-root set to "
+            "the Mycelium project root (the folder that holds .living/). Nothing was changed."
+        )
     settings_path = _check_claude_settings_safety(repo_root)
     choice_path = repo_root / ACTIVE_RECALL_SETTINGS_REL
-    # Installing on purpose opts a repository back in after `uninstall-hooks`.
-    opt_back_in = False
+    # Installing on purpose opts a repository in: recall is off by default, so a
+    # repository with no recorded choice records `true`, and one that ran
+    # `uninstall-hooks` is opted back in.
     if choice_path.exists() or choice_path.is_symlink():
         _preflight_choice_target(repo_root)
         opt_back_in = repo_opted_out(repo_root, warn=True)
+    else:
+        opt_back_in = _preflight_choice_target(repo_root)
     if settings_path.parent.is_symlink() or settings_path.is_symlink():
         raise LockError(f"Refusing symlinked Claude hook settings path: {settings_path}")
 
@@ -3401,10 +3455,40 @@ def install_hooks(repo_root: Path, hooks_dir: Path | None = None) -> dict[str, A
             raise LockError(f"Refusing symlinked Claude hook settings path: {settings_path}")
         _register_in_settings(repo_root, settings_path, hook_cmd, registered)
 
+    # Turning recall on fails closed: the settings are validated and written
+    # first, and only then is the opt-in published, so a malformed settings file
+    # or an interruption never leaves a repository opted in by a failed command.
+    # If publishing the opt-in fails (a read-only .living/), the settings are put
+    # back, so a failed install changes nothing.
+    settings_before = (
+        settings_path.read_bytes() if settings_path.is_file() and not settings_path.is_symlink() else None
+    )
+    choice_before = choice_path.read_bytes() if choice_path.is_file() and not choice_path.is_symlink() else None
+    apply_settings()
     if opt_back_in:
-        _with_choice_first(repo_root, enabled=True, apply=apply_settings)
-    else:
-        apply_settings()
+        try:
+            record_repo_choice(repo_root, enabled=True)
+        except BaseException:
+            # The write can fail after the new choice is already visible (the
+            # directory sync), so the previous choice is put back as well.
+            try:
+                if choice_before is None:
+                    choice_path.unlink(missing_ok=True)
+                else:
+                    atomic_write_text(choice_path, choice_before.decode("utf-8", errors="replace"), root=repo_root)
+            except Exception:
+                pass
+            try:
+                with durable_path_lock(settings_path, root=repo_root):
+                    if settings_before is None:
+                        settings_path.unlink(missing_ok=True)
+                    else:
+                        atomic_write_text(
+                            settings_path, settings_before.decode("utf-8", errors="replace"), root=repo_root
+                        )
+            except Exception:
+                pass
+            raise
     return {
         "settings_path": str(settings_path),
         "hook_command": hook_cmd,
@@ -3820,7 +3904,11 @@ def main() -> None:
             else f"active_recall compact-reset ({res.get('status')}): {res.get('repo_root')}"
         )
     elif args.cmd == "install-hooks":
-        res = install_hooks(args.repo_root, hooks_dir=args.hooks_dir)
+        try:
+            res = install_hooks(args.repo_root, hooks_dir=args.hooks_dir)
+        except ValueError as exc:
+            sys.stderr.write(f"active_recall install-hooks: {exc}\n")
+            sys.exit(1)
         print(json.dumps(res, indent=2) if args.json else f"Installed {len(res['registered'])} hook specs -> {res['settings_path']}")
     elif args.cmd == "uninstall-hooks":
         res = uninstall_hooks(args.repo_root)
