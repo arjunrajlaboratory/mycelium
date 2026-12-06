@@ -437,13 +437,23 @@ def test_an_unverified_change_set_is_never_released(tmp_path, host):
 
 
 def _start_unread(host, repo, sid):
-    """SessionStart whose output nobody receives (stdout closed)."""
+    """SessionStart whose output nobody receives: stdout is a pipe whose read
+    end is already closed, as when a host gives up on the hook. (Closing fd 1
+    instead lets the next file the hook opens take fd 1, so on Linux the
+    "lost" output lands in that file and the write succeeds.)"""
     env = os.environ.copy()
     env["MYCELIUM_HOOK_HOST"] = host
-    subprocess.run(["bash", "-c", 'exec 1>&-; exec "$0"', str(HOOKS_DIR / "mycelium-health.sh")],
-                   cwd=repo, env=env, check=False, timeout=120, stderr=subprocess.DEVNULL,
-                   input=json.dumps({"cwd": str(repo), "source": "startup", "session_id": sid,
-                                     "hook_event_name": "SessionStart"}).encode())
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    try:
+        subprocess.run([str(HOOKS_DIR / "mycelium-health.sh")],
+                       cwd=repo, env=env, check=False, timeout=120, stdout=write_end,
+                       stderr=subprocess.DEVNULL,
+                       input=json.dumps({"cwd": str(repo), "source": "startup",
+                                         "session_id": sid,
+                                         "hook_event_name": "SessionStart"}).encode())
+    finally:
+        os.close(write_end)
 
 
 def test_an_undelivered_notice_is_kept_for_the_next_start(tmp_path):
@@ -454,8 +464,9 @@ def test_an_undelivered_notice_is_kept_for_the_next_start(tmp_path):
     _write(repo, 1, host, sid)
     _blocks_then_release(host, repo, sid)
     note = repo / ".mycelium" / SKIP_FILE
+    assert note.exists(), "the released Stop wrote no note"
     _start_unread(host, repo, "lost-output")
-    assert note.exists()
+    assert note.exists(), "a SessionStart nobody read removed the note"
     shown = _context(_start(host, repo, "delivered"))
     assert shown.startswith("LIVING UPDATE SKIPPED") and "analysis/out.csv" in shown
     assert not note.exists()
