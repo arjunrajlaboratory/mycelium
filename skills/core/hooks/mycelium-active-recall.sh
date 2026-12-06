@@ -142,7 +142,12 @@ _repo_opted_out() {
   done
   return 1
 }
-if [[ "$INPUT" =~ \"cwd\"[[:space:]]*:[[:space:]]*\"([^\"\\]+)\" ]]; then
+# A payload with more than one "cwd" key (one nested in tool_input or
+# tool_response may come first) is left to the router, which reads the
+# top-level field.
+if [[ "$INPUT" =~ \"cwd\".*\"cwd\" ]]; then
+  :
+elif [[ "$INPUT" =~ \"cwd\"[[:space:]]*:[[:space:]]*\"([^\"\\]+)\" ]]; then
   if [[ -d "${BASH_REMATCH[1]}" ]] && _repo_opted_out "${BASH_REMATCH[1]}"; then
     exit 0
   fi

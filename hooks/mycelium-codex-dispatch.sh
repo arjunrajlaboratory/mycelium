@@ -93,9 +93,12 @@ if [[ "$HOOK_NAME" == "mycelium-active-recall.sh" ]]; then
   fi
 fi
 # The recall hook's own bash fast path decides an off repository without
-# Python, so a plain cwd (no escapes) is read here without starting it either.
+# Python, so a plain cwd (no escapes) is read here without starting it either,
+# but only when the payload has a single "cwd" key: a nested one (inside
+# tool_input or tool_response) could come first, so then JSON decides.
 SESSION_CWD=""
 if [[ "$HOOK_NAME" == "mycelium-active-recall.sh" \
+  && ! "$INPUT" =~ \"cwd\".*\"cwd\" \
   && "$INPUT" =~ \"cwd\"[[:space:]]*:[[:space:]]*\"([^\"\\]+)\" ]]; then
   SESSION_CWD="${BASH_REMATCH[1]}"
 else

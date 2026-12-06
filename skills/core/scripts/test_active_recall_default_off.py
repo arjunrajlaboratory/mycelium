@@ -33,6 +33,7 @@ if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
 import active_recall as ar  # noqa: E402
+from mycelium_locks import LockError  # noqa: E402
 from test_active_recall import PLUGIN_ROOT, _make_sample_repo, _run_hook  # noqa: E402
 from test_codex_compatibility import _run_plugin_hook  # noqa: E402
 
@@ -394,3 +395,45 @@ def test_codex_dispatch_of_recall_starts_no_python_when_off(repo: Path, tmp_path
         assert "L-1" in res.stdout and _starts(log) >= 1
     else:
         assert res.stdout.strip() == "" and _starts(log) == 0
+
+
+def test_install_hooks_puts_the_settings_back_when_the_opt_in_cannot_be_written(repo: Path) -> None:
+    settings = repo / ".claude" / "settings.local.json"
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text('{"hooks": {}}\n', encoding="utf-8")
+    before = settings.read_bytes()
+    living = repo / ".living"
+    os.chmod(living, 0o555)
+    try:
+        if os.access(living, os.W_OK):
+            pytest.skip("running with privileges that ignore directory modes")
+        with pytest.raises((OSError, LockError)):
+            ar.install_hooks(repo)
+    finally:
+        os.chmod(living, 0o755)
+    assert settings.read_bytes() == before
+    assert not _choice_path(repo).exists()
+
+
+def _nested_cwd_payload(repo: Path, other: Path, sid: str) -> dict:
+    # A nested "cwd" (here in tool_input) comes before the top-level one.
+    return {"hook_event_name": "UserPromptSubmit", "session_id": sid,
+            "tool_input": {"cwd": str(other)}, "cwd": str(repo), "prompt": PROMPT}
+
+
+def test_nested_cwd_does_not_steer_the_shell_fast_path(repo: Path, tmp_path: Path) -> None:
+    _set_choice(repo, True)
+    other = tmp_path / "other-project"
+    (other / ".living").mkdir(parents=True)  # a Mycelium folder that has not opted in
+    proc = _run_hook(_nested_cwd_payload(repo, other, "s-nested"), repo, enable_recall=None)
+    assert "L-1" in proc.stdout
+
+
+def test_nested_cwd_does_not_steer_the_codex_dispatcher(repo: Path, tmp_path: Path) -> None:
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    _set_choice(repo, True)
+    other = tmp_path / "not-a-checkout"
+    other.mkdir()
+    res = _run_plugin_hook("mycelium-active-recall.sh", repo, _nested_cwd_payload(repo, other, "codex-nested"))
+    assert res.returncode == 0, res.stderr
+    assert "L-1" in res.stdout

@@ -3458,9 +3458,27 @@ def install_hooks(repo_root: Path, hooks_dir: Path | None = None) -> dict[str, A
     # Turning recall on fails closed: the settings are validated and written
     # first, and only then is the opt-in published, so a malformed settings file
     # or an interruption never leaves a repository opted in by a failed command.
+    # If publishing the opt-in fails (a read-only .living/), the settings are put
+    # back, so a failed install changes nothing.
+    settings_before = (
+        settings_path.read_bytes() if settings_path.is_file() and not settings_path.is_symlink() else None
+    )
     apply_settings()
     if opt_back_in:
-        record_repo_choice(repo_root, enabled=True)
+        try:
+            record_repo_choice(repo_root, enabled=True)
+        except BaseException:
+            try:
+                with durable_path_lock(settings_path, root=repo_root):
+                    if settings_before is None:
+                        settings_path.unlink(missing_ok=True)
+                    else:
+                        atomic_write_text(
+                            settings_path, settings_before.decode("utf-8", errors="replace"), root=repo_root
+                        )
+            except Exception:
+                pass
+            raise
     return {
         "settings_path": str(settings_path),
         "hook_command": hook_cmd,
