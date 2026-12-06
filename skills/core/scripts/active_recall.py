@@ -209,19 +209,24 @@ ACTIVE_RECALL_SETTINGS_MAX_BYTES = 4096
 
 
 def repo_opted_out(repo_root: Path, *, warn: bool = False) -> bool:
-    """True when the repository has opted out of active recall.
+    """True when active recall is off for the repository.
 
-    Absent `.living/active-recall.json`: on (the default). `{"active_recall": true}`:
-    on. Anything else there (false, another value, malformed, unreadable, a link,
-    larger than ACTIVE_RECALL_SETTINGS_MAX_BYTES) is off: a file in that place means
-    someone chose. At most that many bytes are read, since every hook reads it.
+    Active recall is off by default until a controlled trial shows it helps.
+    `{"active_recall": true}` in `.living/active-recall.json` (what `install-hooks`
+    records) turns it on for the repository. With no file there, it is on only when
+    the environment sets `MYCELIUM_ACTIVE_RECALL=1`. Anything else in that place
+    (false, another value, malformed, unreadable, a link, larger than
+    ACTIVE_RECALL_SETTINGS_MAX_BYTES) is off: a file there means someone chose.
+    `MYCELIUM_ACTIVE_RECALL` set to anything but `1` is checked by the callers and
+    turns recall off everywhere. At most that many bytes are read, since every
+    hook reads it.
     ``warn`` (the CLI) notes an oversized file on stderr; hook paths stay silent,
     since the shell hook reads any stderr as a crash and logs it on every event.
     """
     path = repo_root / ACTIVE_RECALL_SETTINGS_REL
     try:
         if not path.exists() and not path.is_symlink():
-            return False
+            return os.environ.get("MYCELIUM_ACTIVE_RECALL", "").strip() != "1"
         if path.is_symlink() or not path.is_file():
             return True
         with path.open("rb") as fh:
@@ -3419,13 +3424,24 @@ def _check_claude_settings_safety(repo_root: Path) -> Path:
 def install_hooks(repo_root: Path, hooks_dir: Path | None = None) -> dict[str, Any]:
     """Idempotently register `mycelium-active-recall.sh` in `.claude/settings.local.json`."""
     repo_root = repo_root.resolve()
+    living = repo_root / ".living"
+    if living.is_symlink() or not living.is_dir():
+        # Recall is off by default and turned on by the choice recorded in this
+        # folder's .living/; without one, hooks would be registered but stay off.
+        raise ValueError(
+            f"No .living/ directory in {repo_root}: run install-hooks with --repo-root set to "
+            "the Mycelium project root (the folder that holds .living/). Nothing was changed."
+        )
     settings_path = _check_claude_settings_safety(repo_root)
     choice_path = repo_root / ACTIVE_RECALL_SETTINGS_REL
-    # Installing on purpose opts a repository back in after `uninstall-hooks`.
-    opt_back_in = False
+    # Installing on purpose opts a repository in: recall is off by default, so a
+    # repository with no recorded choice records `true`, and one that ran
+    # `uninstall-hooks` is opted back in.
     if choice_path.exists() or choice_path.is_symlink():
         _preflight_choice_target(repo_root)
         opt_back_in = repo_opted_out(repo_root, warn=True)
+    else:
+        opt_back_in = _preflight_choice_target(repo_root)
     if settings_path.parent.is_symlink() or settings_path.is_symlink():
         raise LockError(f"Refusing symlinked Claude hook settings path: {settings_path}")
 
@@ -3858,7 +3874,11 @@ def main() -> None:
             else f"active_recall compact-reset ({res.get('status')}): {res.get('repo_root')}"
         )
     elif args.cmd == "install-hooks":
-        res = install_hooks(args.repo_root, hooks_dir=args.hooks_dir)
+        try:
+            res = install_hooks(args.repo_root, hooks_dir=args.hooks_dir)
+        except ValueError as exc:
+            sys.stderr.write(f"active_recall install-hooks: {exc}\n")
+            sys.exit(1)
         print(json.dumps(res, indent=2) if args.json else f"Installed {len(res['registered'])} hook specs -> {res['settings_path']}")
     elif args.cmd == "uninstall-hooks":
         res = uninstall_hooks(args.repo_root)

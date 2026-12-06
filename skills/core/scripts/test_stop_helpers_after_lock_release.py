@@ -53,7 +53,7 @@ exec "$REAL_PYTHON3" "$@"
 def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
-    monkeypatch.delenv("MYCELIUM_ACTIVE_RECALL", raising=False)
+    monkeypatch.setenv("MYCELIUM_ACTIVE_RECALL", "1")  # off by default: opt in for these runs
     monkeypatch.delenv("MYCELIUM_HARDENING_QUEUE", raising=False)
     r = _repo(tmp_path)
     (r / ".living" / "learnings.md").write_text(LEARNINGS, encoding="utf-8")

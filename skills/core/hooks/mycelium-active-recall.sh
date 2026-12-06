@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# mycelium-active-recall.sh — Live active-recall hook (on by default for repo memory)
+# mycelium-active-recall.sh — Live active-recall hook (off by default; opt in per repo)
 #
 # Handles UserPromptSubmit, PreToolUse, PostToolUse (errors & exact-command
 # crash recovery), PostToolUseFailure, and Stop. Always fails open (exit 0),
 # emits no permissionDecision or Stop block, exits in pure bash without
-# spawning Python when MYCELIUM_ACTIVE_RECALL=0, in a repository that recorded
-# an opt-out in .living/active-recall.json, or on clean passing PostToolUse
+# spawning Python when MYCELIUM_ACTIVE_RECALL=0, in a repository that has not
+# opted in (no .living/active-recall.json and MYCELIUM_ACTIVE_RECALL unset) or
+# recorded an opt-out there, or on clean passing PostToolUse
 # calls when no crash recovery is pending, and records a bounded error
 # breadcrumb to .mycelium/last-recall-error.log on unexpected crashes.
 
@@ -81,23 +82,28 @@ if [[ "$INPUT" =~ \"(hook_event_name|event|hookEventName)\"[[:space:]]*:[[:space
   fi
 fi
 
-# A repository that recorded an opt-out (`.living/active-recall.json` as
-# `active_recall.py uninstall-hooks` writes it) gets nothing, without starting
-# Python. Codex and Antigravity run this hook from
-# the plugin, so a repository cannot unregister it there. The walk mirrors the
-# Python router's (payload cwd, else $PWD; nearest real .living/, stopping at
-# .git), and the router checks the same file, so this only saves the start.
+# Active recall is off by default. A repository that has not opted in (no
+# `.living/active-recall.json`, which `active_recall.py install-hooks` writes,
+# and MYCELIUM_ACTIVE_RECALL unset) or that recorded an opt-out (as
+# `uninstall-hooks` writes it) gets nothing, without starting Python. Codex and
+# Antigravity run this hook from the plugin, so a repository cannot unregister
+# it there. The walk mirrors the Python router's (payload cwd, else $PWD;
+# nearest real .living/, stopping at .git), and the router checks the same
+# file, so this only saves the start.
 #
-# Returns 0 (skip) only for a file whose text, whitespace removed, is exactly
-# `{"active_recall":false}`, read at most 4 KB. Anything else (true, other
-# keys, escapes, a link, a directory, a larger file) returns 1 and the router
-# decides. A relative start is taken against $PWD, as the router takes it, and
+# Returns 0 (skip) for a file whose text, whitespace removed, is exactly
+# `{"active_recall":false}`, read at most 4 KB, and, unless
+# MYCELIUM_ACTIVE_RECALL=1, when no settings file is found. Anything else
+# (true, other keys, escapes, a link, a directory, a larger file) returns 1
+# and the router decides. A relative start is taken against $PWD, as the router takes it, and
 # the walk stops when a parent no longer changes, so it always ends.
 _repo_opted_out() {
   local dir="$1"
   local parent=""
   local cfg=""
   local text=""
+  local absent=1
+  [[ "${MYCELIUM_ACTIVE_RECALL:-}" == "1" ]] && absent=0
   [[ -n "$dir" ]] || return 1
   [[ "$dir" == /* ]] || dir="$PWD/$dir"
   while [[ "$dir" == */ && "$dir" != "/" ]]; do
@@ -109,6 +115,10 @@ _repo_opted_out() {
     fi
     if [[ -d "$dir/.living" ]]; then
       cfg="$dir/.living/active-recall.json"
+      if [[ ! -e "$cfg" && ! -L "$cfg" ]]; then
+        (( absent )) && return 0
+        return 1
+      fi
       [[ -f "$cfg" && ! -L "$cfg" ]] || return 1
       IFS= read -r -d '' -n 4097 text < "$cfg" 2>/dev/null || true
       (( ${#text} <= 4096 )) || return 1

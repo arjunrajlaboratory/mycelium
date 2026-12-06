@@ -81,8 +81,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Progressive-accession active recall & opt-in grounded federation**
   (`memory_index.py`, `active_recall.py`, `recall_lessons.py --expand`,
   `recall_attribution.py`, `federated_recall.py`). Repo-local Stage-1
-  FTS5/BM25 rule & crash-recovery recall is **on by default** across Claude
-  Code, Codex, and Antigravity (`MYCELIUM_ACTIVE_RECALL=0` to disable), while
+  FTS5/BM25 rule & crash-recovery recall runs on Claude Code, Codex, and
+  Antigravity. It is **off by default** until a controlled trial shows it
+  helps: `active_recall.py install-hooks` turns it on for a repository
+  (recorded in `.living/active-recall.json`), `MYCELIUM_ACTIVE_RECALL=1` for
+  one environment, and `MYCELIUM_ACTIVE_RECALL=0` turns it off everywhere,
+  while
   parent meta-project (`MYCELIUM_FEDERATED_RECALL=1`) and global knowledge
   (`MYCELIUM_GLOBAL_RECALL=1`) remain strict opt-in with anonymized global
   telemetry, exact-command crash recovery tracking, and automatic quarantine

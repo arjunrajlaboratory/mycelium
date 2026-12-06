@@ -806,8 +806,10 @@ ACTIVE_RECALL_HOOK = "mycelium-active-recall.sh"
 # own lock waits are about 2 s and fail open. active_recall.py uses the same value.
 ACTIVE_RECALL_HOOK_TIMEOUT_SECONDS = 15
 # A repository's recorded active-recall choice, beside .living/linters.json.
-# Written by `active_recall.py uninstall-hooks` (off) and `install-hooks` (on);
-# active_recall.repo_opted_out reads the same file with the same rule.
+# Written by `active_recall.py uninstall-hooks` (off) and `install-hooks` (on).
+# active_recall.repo_opted_out reads the same file with the same rule for a
+# file that exists; for an absent file it says off (recall is off by default)
+# unless MYCELIUM_ACTIVE_RECALL=1, while registration here keeps the hook.
 ACTIVE_RECALL_SETTINGS = Path(".living") / "active-recall.json"
 ACTIVE_RECALL_SETTINGS_MAX_BYTES = 4096  # read no further; larger is malformed (off)
 
@@ -815,7 +817,8 @@ ACTIVE_RECALL_SETTINGS_MAX_BYTES = 4096  # read no further; larger is malformed 
 def active_recall_opted_out(target_dir: Path) -> bool:
     """True when the repository recorded an active-recall opt-out.
 
-    Absent: on (the default). `{"active_recall": true}`: on. Anything else in
+    Absent: not opted out, so the hook stays registered (recall itself is off
+    by default and the hook decides at run time). `{"active_recall": true}`: on. Anything else in
     that place (false, malformed, unreadable, a link) is off.
     """
     path = target_dir / ACTIVE_RECALL_SETTINGS
@@ -1250,10 +1253,13 @@ def install_claude_hooks(target_dir: Path):
     # --- Active Recall: mycelium-active-recall.sh ---
     # Seeded on UserPromptSubmit; `_normalize_claude_hook_locations` distributes
     # all 5 canonical specs (UserPromptSubmit, PreToolUse, PostToolUse,
-    # PostToolUseFailure, Stop). Fails open; on by default for local repo
-    # memory. A repository that recorded an opt-out in .living/active-recall.json
-    # (`active_recall.py uninstall-hooks`) gets none, and any present are
-    # removed; MYCELIUM_ACTIVE_RECALL=0 turns it off for one environment.
+    # PostToolUseFailure, Stop). Fails open. The hook is registered so that
+    # MYCELIUM_ACTIVE_RECALL=1 or a later `active_recall.py install-hooks` can
+    # turn recall on, but recall itself is off by default: with neither, the
+    # hook exits in bash without starting Python. A repository that recorded
+    # an opt-out in .living/active-recall.json (`uninstall-hooks`) gets none,
+    # and any present are removed; MYCELIUM_ACTIVE_RECALL=0 turns it off for
+    # one environment.
     active_recall_hook = str(hooks_dir / ACTIVE_RECALL_HOOK)
     if active_recall_opted_out(target_dir):
         if _remove_claude_hook_basenames(hooks, {ACTIVE_RECALL_HOOK}):

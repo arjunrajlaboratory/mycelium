@@ -4,7 +4,8 @@
   `.living/active-recall.json`; the installer and migrate leave the hooks out
   while it is there, and the hook itself does nothing (Codex and Antigravity run
   plugin-bundled hooks that a repository cannot unregister).
-- `install-hooks` records the repository as opted back in.
+- Recall is off by default; `install-hooks` records the repository as opted
+  in (or back in after `uninstall-hooks`).
 - Every active-recall registration carries a `timeout`, and the hook's own lock
   waits are short and fail open.
 """
@@ -57,9 +58,11 @@ def _recall_handlers(repo: Path) -> list[tuple[str, dict]]:
     ]
 
 
-def _prompt(repo: Path, sid: str):
+def _prompt(repo: Path, sid: str, *, enable_recall: bool | None = True):
+    """``enable_recall=True`` sets MYCELIUM_ACTIVE_RECALL=1 for the hook; ``None``
+    leaves it unset, so only the repository's choice file decides."""
     proc = _run_hook({"hook_event_name": "UserPromptSubmit", "session_id": sid, "cwd": str(repo),
-                      "prompt": PROMPT}, repo)
+                      "prompt": PROMPT}, repo, enable_recall=enable_recall)
     assert proc.returncode == 0, proc.stderr
     return proc
 
@@ -67,11 +70,15 @@ def _prompt(repo: Path, sid: str):
 # --- the opt-out persists ------------------------------------------------------------
 
 
-def test_default_install_registers_active_recall(repo: Path) -> None:
+def test_default_install_registers_the_hook_but_recall_is_off(repo: Path) -> None:
+    """Init registers the hook (so turning recall on later needs no re-init) and
+    records no choice; recall is then off until the repository or environment opts in."""
     ir.install_claude_hooks(repo)
     assert len(_recall_handlers(repo)) == 5
     assert not (repo / ".living" / "active-recall.json").exists()
-    assert "L-1" in _prompt(repo, "s-default").stdout
+    assert _prompt(repo, "s-default", enable_recall=None).stdout == ""
+    assert not (repo / ".mycelium" / "sessions").exists()
+    assert "L-1" in _prompt(repo, "s-env-on").stdout
 
 
 def test_uninstall_records_an_opt_out_that_migrate_respects(repo: Path) -> None:
@@ -150,7 +157,7 @@ def test_opt_out_file_contents(repo: Path, content: str, on: bool) -> None:
     (repo / ".living" / "active-recall.json").write_text(content, encoding="utf-8")
     assert ar.repo_opted_out(repo) is (not on)
     assert ir.active_recall_opted_out(repo) is (not on)
-    assert ("L-1" in _prompt(repo, "s-c").stdout) is on
+    assert ("L-1" in _prompt(repo, "s-c", enable_recall=None).stdout) is on
 
 
 def test_install_hooks_opts_back_in(repo: Path) -> None:
@@ -160,7 +167,7 @@ def test_install_hooks_opts_back_in(repo: Path) -> None:
     res = ar.install_hooks(repo)
     assert len(res["registered"]) == 5
     assert json.loads((repo / ".living" / "active-recall.json").read_text())["active_recall"] is True
-    assert "L-1" in _prompt(repo, "s-b").stdout
+    assert "L-1" in _prompt(repo, "s-b", enable_recall=None).stdout
     ir.install_claude_hooks(repo)
     assert len(_recall_handlers(repo)) == 5
 

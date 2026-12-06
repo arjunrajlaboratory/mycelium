@@ -43,6 +43,13 @@ probes.
 These recipes are for development checks. The release lifecycle audit
 (`$mycelium:lifecycle-audit`) is separate and runs against the installed artifact.
 
+Active recall is off by default. Any live check of recall (lessons shown,
+credit, blame, quarantine) must turn it on first, or it sees nothing: run
+`active_recall.py install-hooks --repo-root .` in the test repo (it records
+`{"active_recall": true}` in `.living/active-recall.json`), or export
+`MYCELIUM_ACTIVE_RECALL=1` for the host process. Also run one check with it
+off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
+
 ### Claude Code
 
 - **Hooks without installing.** The plugin's `hooks/hooks.json` is Codex-only

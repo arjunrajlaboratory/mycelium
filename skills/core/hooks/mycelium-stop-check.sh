@@ -302,15 +302,18 @@ _mycelium_ar_save_pending() {
   rm -f -- "$tmp" 2>/dev/null || true
   return 0
 }
-# _mycelium_ar_recall_enabled ROOT: the repository has not opted out of
-# active recall, by the router's own rule (active_recall.repo_opted_out), not
-# a shell imitation of its JSON reading. No settings file is on without
-# starting Python. The check runs under a 2-second alarm and prints nothing;
+# _mycelium_ar_recall_enabled ROOT: active recall is on for the repository,
+# by the router's own rule (active_recall.repo_opted_out), not a shell
+# imitation of its JSON reading. With no settings file it is off by default
+# and on only under MYCELIUM_ACTIVE_RECALL=1, decided without starting Python. The check runs under a 2-second alarm and prints nothing;
 # a failure or timeout counts as opted out, so a kept advisory then stays
 # untouched for a later Stop.
 _mycelium_ar_recall_enabled() {
   local root="$1" cfg="$1/.living/active-recall.json"
-  [[ -e "$cfg" || -L "$cfg" ]] || return 0
+  if [[ ! -e "$cfg" && ! -L "$cfg" ]]; then
+    [[ "${MYCELIUM_ACTIVE_RECALL:-}" == "1" ]]
+    return
+  fi
   python3 -I -c '
 import signal, sys
 from pathlib import Path
