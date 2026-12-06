@@ -234,8 +234,8 @@ def _physical_place(raw, roots):
         identities.setdefault((info.st_dev, info.st_ino), root)
     try:
         real = os.path.realpath(raw)
-    except (OSError, ValueError):
-        return None
+    except (OSError, ValueError, RecursionError):
+        return None  # a link chain too long to resolve: placed by the hard-link rule instead
     ancestor = real
     while True:
         try:
@@ -248,6 +248,35 @@ def _physical_place(raw, roots):
         if parent == ancestor:
             return None
         ancestor = parent
+
+
+def _enclosing_walkers(inner, relative, roots):
+    """The other roots around ``inner`` whose `.mycelium/io/scope` `root` lines bring
+    ``inner/relative`` into their walk, which otherwise skips a nested checkout. Lines are
+    compared case- and normalization-folded, as the walk spells them on a folding volume, so a
+    root is never left out for a spelling: an extra root only makes a command `shared`."""
+    import unicodedata
+    import io_observer
+
+    def folded(path):
+        return [unicodedata.normalize("NFC", part).casefold() for part in Path(path).parts]
+
+    walkers = []
+    for other in roots:
+        try:
+            nested = inner.relative_to(other)
+        except ValueError:
+            continue
+        if other == inner:
+            continue
+        target = folded(nested / relative)
+        try:
+            _, extra = io_observer._scope_overrides(Path(other))
+        except (OSError, ValueError):
+            extra = []
+        if any(target[:len(line)] == line for line in map(folded, extra)):
+            walkers.append(other)
+    return walkers
 
 
 def observed_edit_roots(raw, roots):
@@ -263,7 +292,9 @@ def observed_edit_roots(raw, roots):
     lands in, named as the walk names it, with its bytes unknown; whether it lands in a
     directory the observer never walks follows that physical place, not the spelling. A
     hard-linked file may be any root's walked file under another name, so it is observed in
-    every root, never hashed. Activity credit is not decided here: it still follows the exact
+    every root, never hashed. An outer root whose `.mycelium/io/scope` `root` line walks into
+    the nested checkout the edit lands in observes it too, with its bytes unknown
+    (``_enclosing_walkers``). Activity credit is not decided here: it still follows the exact
     spelling (``contained_root``), so an indirect edit earns none.
     """
     if not isinstance(raw, str) or not os.path.isabs(raw) or "\0" in raw:
@@ -280,8 +311,12 @@ def observed_edit_roots(raw, roots):
         observed[place[0]] = (place[2], place[3])
     try:
         linked = _hard_linked(str(place[0] / place[1]) if place else os.path.realpath(raw))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         linked = True
+    if not linked and place is not None and place[0] in observed:
+        # Only what the nested root walks: the outer walk skips the same protected names.
+        for other in _enclosing_walkers(place[0], place[1], roots):
+            observed.setdefault(other, (str(place[0] / place[1]), False))
     if linked:
         # The root it lands in first: PreToolUse opens intervals in this order, within its bound.
         first = [place[0]] if place else []

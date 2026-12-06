@@ -212,9 +212,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an edit is observed in the root it lands in, under the name the observer
   walks, with its bytes unknown, so the command's write is `shared`. A
   hard-linked file may be any project's file under another name, so its edit
-  is observed in every opted-in root, never hashed. Activity credit still
-  follows the exact spelling, so an edit through an alias or a link earns
-  none. No migration is needed.
+  is observed in every opted-in root, never hashed. An edit in a nested
+  checkout is also observed in an outer root whose `.mycelium/io/scope`
+  `root` line walks it; before, only the nested root opened an interval.
+  Activity credit still follows the exact spelling, so an edit through an
+  alias or a link earns none. No migration is needed.
 
 ## [0.11.0] - 2026-11-29
 

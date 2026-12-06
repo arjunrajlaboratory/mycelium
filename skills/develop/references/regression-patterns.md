@@ -1392,7 +1392,9 @@ root matched by directory identity, the deepest root first), observe it there
 under the walked name with its bytes unknown and no `single_path`, and keep
 credit and hashing for the exact, link-free spelling. A hard-linked file may
 be any root's walked file under another name, so it is observed in every
-root.
+root. "The deepest root" is not "the only root": an outer root's scope `root`
+line can walk into a nested checkout, so that outer root observes the edit
+too.
 
 **Regression evidence:** For each adapter path that can skip an edit (the
 PreToolUse interval, the direct callback, the early close at a later

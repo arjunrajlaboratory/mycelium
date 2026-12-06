@@ -2268,3 +2268,47 @@ def test_edit_in_living_whose_links_cannot_be_counted_is_observed(tmp_path, monk
         return real_lstat(path, *args, **kwargs)
     monkeypatch.setattr(ag.os, "lstat", unreadable)
     assert ag.observed_edit_roots(str(target), [root]) == {root: (str(target), False)}
+
+
+def test_edit_in_a_nested_root_is_also_observed_by_an_outer_root_whose_scope_walks_it(tmp_path):
+    """An outer root's `.mycelium/io/scope` `root Model/data` line brings the nested checkout's
+    files into the outer walk, so an edit there opens an interval in both roots: its own root
+    first, and the outer one with its bytes unknown."""
+    outer = tmp_path / "outer"
+    inner = outer / "Model"
+    for name in ("data", "database", "other", ".git", ".living"):
+        (inner / name).mkdir(parents=True)
+    (outer / ".mycelium/io").mkdir(parents=True)
+    roots = [outer, inner]
+
+    def observed(raw):
+        return ag.observed_edit_roots(str(raw), roots)
+
+    target = str(inner / "data/x.csv")
+    # Without a scope line the outer walk skips the nested checkout.
+    assert observed(target) == {inner: (target, True)}
+    (outer / ".mycelium/io/scope").write_text("root Model/data\n")
+    assert observed(target) == {inner: (target, True), outer: (target, False)}
+    assert list(observed(target)) == [inner, outer]
+    for elsewhere in (inner / "other/x.csv", inner / "database/x.csv"):
+        assert outer not in observed(elsewhere), elsewhere
+    (outer / ".mycelium/io/scope").write_text("root Model\n")
+    assert observed(inner / "other/x.csv") == {
+        inner: (str(inner / "other/x.csv"), True), outer: (str(inner / "other/x.csv"), False)}
+    # Neither walk lists the nested root's own `.living`.
+    assert observed(inner / ".living/notes.md") == {}
+    if (outer / "model").exists():  # a case-insensitive volume
+        (outer / ".mycelium/io/scope").write_text("root model/DATA\n")
+        assert observed(outer / "model/data/x.csv") == {inner: (target, False), outer: (target, False)}
+
+
+def test_edit_placement_survives_a_symlink_chain_realpath_cannot_resolve(tmp_path, monkeypatch):
+    root = tmp_path / "root"
+    (root / "data").mkdir(parents=True)
+    (root / "link").symlink_to("data", target_is_directory=True)
+
+    def too_deep(path, *args, **kwargs):
+        raise RecursionError("maximum recursion depth exceeded")
+    monkeypatch.setattr(ag.os.path, "realpath", too_deep)
+    raw = str(root / "link/x.csv")
+    assert ag.observed_edit_roots(raw, [root]) == {root: (raw, False)}
