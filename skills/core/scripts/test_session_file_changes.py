@@ -5,6 +5,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).parent))
 from session_file_changes import SCHEMA_VERSION, build_snapshot, collect_changes
@@ -524,3 +525,388 @@ def test_loose_untracked_files_in_tracked_dir_are_capped(
     for idx in range(20):
         (outputs / f"row_{idx:02d}.csv").unlink()
     assert collect_changes(repo, baseline_with_root) == ["outputs/"]
+
+
+def test_gitignored_files_do_not_cap_an_untracked_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The per-directory cap counts what git would list as untracked. An
+    # ignored virtualenv inside an uncommitted project must not cap it, or a
+    # plain edit of the project's own code goes unreported.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    repo = _repo(tmp_path)
+    (repo / ".gitignore").write_text(".venv/\n*.pyc\n")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-q", "-m", "ignore venv")
+
+    proj = repo / "proj"
+    venv = proj / ".venv" / "lib"
+    venv.mkdir(parents=True)
+    for idx in range(30):
+        (venv / f"mod_{idx:02d}.py").write_text("x\n")
+    for idx in range(30):
+        (proj / f"cache_{idx:02d}.pyc").write_bytes(b"\0")
+    main = proj / "main.py"
+    main.write_text("print('v1')\n")
+    time.sleep(0.02)
+
+    baseline = build_snapshot(repo)
+    assert baseline["overflow_dirs"] == {}
+    assert "proj/main.py" in baseline["files"]
+
+    time.sleep(0.02)
+    main.write_text("print('v2, longer')\n")
+    assert collect_changes(repo, baseline) == ["proj/main.py"]
+
+    # A directory with more untracked (not ignored) files than the cap is
+    # still capped.
+    big = repo / "big"
+    big.mkdir()
+    for idx in range(11):
+        (big / f"f_{idx:02d}.txt").write_text("x\n")
+    assert "big/" in build_snapshot(repo)["overflow_dirs"]
+
+
+def test_git_recount_past_its_time_budget_caps_the_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A directory whose plain walk passes the cap is recounted with git, which
+    # walks all its unignored files first. That recount has a time budget; a
+    # directory still uncounted when it runs out is capped, not walked on.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    repo = _repo(tmp_path)
+    (repo / ".gitignore").write_text(".venv/\n")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-q", "-m", "ignore venv")
+    venv = repo / "proj" / ".venv"
+    venv.mkdir(parents=True)
+    for idx in range(30):
+        (venv / f"mod_{idx:02d}.py").write_text("x\n")
+    (repo / "proj" / "main.py").write_text("print(1)\n")
+
+    assert build_snapshot(repo)["overflow_dirs"] == {}
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_COUNT_BUDGET_MS", "0")
+    capped = build_snapshot(repo)["overflow_dirs"]
+    assert list(capped) == ["proj/"] and capped["proj/"]["reason"] == "count_budget"
+
+
+def _ignored_venv_project(repo: Path) -> None:
+    (repo / ".gitignore").write_text(".venv/\n")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-q", "-m", "ignore venv")
+    venv = repo / "proj" / ".venv"
+    venv.mkdir(parents=True)
+    for idx in range(30):
+        (venv / f"mod_{idx:02d}.py").write_text("x\n")
+    (repo / "proj" / "main.py").write_text("print(1)\n")
+    time.sleep(0.02)
+
+
+def test_slow_status_or_spent_recount_budget_never_invents_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Whether git's recount of a directory fits its time budget must not
+    # decide what Stop reports: an untouched directory keeps its snapshot form.
+    import session_file_changes as sfc
+
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_COUNT_BUDGET_MS", "200")
+    repo = _repo(tmp_path)
+    _ignored_venv_project(repo)
+    baseline = build_snapshot(repo)
+    assert baseline["overflow_dirs"] == {}
+
+    # 1. The budget starts after git status, however long status takes.
+    real_run_git = sfc._run_git
+
+    def slow_status(root: Path, *args: str, **kwargs) -> bytes:
+        if args and args[0] == "status":
+            time.sleep(0.3)
+        return real_run_git(root, *args, **kwargs)
+
+    monkeypatch.setattr(sfc, "_run_git", slow_status)
+    assert collect_changes(repo, baseline) == []
+    monkeypatch.setattr(sfc, "_run_git", real_run_git)
+
+    # 2. A directory the snapshot expanded stays expanded when the budget is spent.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_COUNT_BUDGET_MS", "0")
+    assert collect_changes(repo, baseline) == []
+    (repo / "proj" / "main.py").write_text("print('edited, longer')\n")
+    assert collect_changes(repo, baseline) == ["proj/main.py"]
+
+    # 3. A directory capped only because the budget was spent stays capped
+    #    at Stop, even when the recount then succeeds.
+    capped = build_snapshot(repo)
+    assert capped["overflow_dirs"]["proj/"]["reason"] == "count_budget"
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_COUNT_BUDGET_MS", "200")
+    assert collect_changes(repo, capped) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="uses sh and process groups")
+def test_stop_recount_of_an_expanded_dir_is_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A directory the snapshot expanded is recounted at Stop past the shared
+    # budget, but under its own timeout: a recount that stalls (a tree that
+    # grew huge) is killed with any children and the directory is reported.
+    import session_file_changes as sfc
+
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    repo = _repo(tmp_path)
+    _ignored_venv_project(repo)
+    baseline = build_snapshot(repo)
+    assert baseline["overflow_dirs"] == {}
+
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_COUNT_BUDGET_MS", "0")
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_EXPANDED_RECOUNT_TIMEOUT_MS", "300")
+    real_popen = subprocess.Popen
+
+    def stalling_popen(args, *rest, **kwargs):
+        if isinstance(args, list) and "ls-files" in args and args[-2:] == ["--", "proj"]:
+            # sh's child keeps git's output open: only a group kill ends it.
+            args = ["sh", "-c", 'sleep 10 & wait; exec "$@"', "sh", *args]
+        return real_popen(args, *rest, **kwargs)
+
+    monkeypatch.setattr(sfc.subprocess, "Popen", stalling_popen)
+    started = time.monotonic()
+    changes = collect_changes(repo, baseline)
+    elapsed = time.monotonic() - started
+    assert changes == ["proj/"]
+    assert elapsed < 5, elapsed
+
+
+def test_untracked_counting_never_enters_an_ignored_subdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An ignored directory can be a stalled network mount: git skips it, but
+    # any directory read inside the hook process could block for good, where
+    # no timer can interrupt it. Counting untracked files must leave it alone.
+    import session_file_changes as sfc
+
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    repo = _repo(tmp_path)
+    _ignored_venv_project(repo)
+    stalled = str(repo / "proj" / ".venv")
+    entered: list[str] = []
+    real_scandir = os.scandir
+
+    def stalling_scandir(path: Any = ".") -> Any:
+        if os.fspath(path).startswith(stalled):
+            entered.append(os.fspath(path))
+            time.sleep(5)
+        return real_scandir(path)
+
+    monkeypatch.setattr(sfc.os, "scandir", stalling_scandir)
+    started = time.monotonic()
+    baseline = build_snapshot(repo)
+    assert baseline["overflow_dirs"] == {}
+    (repo / "proj" / "main.py").write_text("print('edited, longer')\n")
+    assert collect_changes(repo, baseline) == ["proj/main.py"]
+    assert entered == []
+    assert time.monotonic() - started < 4
+
+
+def test_capped_dir_summary_covers_only_what_git_lists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A capped directory's fingerprint is built from git's untracked listing,
+    # so ignored logs and caches changing inside it are not session work, and
+    # the directory is never read in the hook process.
+    import session_file_changes as sfc
+
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    repo = _repo(tmp_path)
+    (repo / ".gitignore").write_text("*.log\ntmp/\n")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-q", "-m", "ignore logs")
+    big = repo / "big"
+    (big / "tmp").mkdir(parents=True)
+    for idx in range(11):
+        (big / f"f_{idx:02d}.txt").write_text("x\n")
+    (big / "cache.log").write_text("start\n")
+    (big / "tmp" / "scratch.bin").write_bytes(b"\0")
+    time.sleep(0.02)
+
+    entered: list[str] = []
+    real_scandir = os.scandir
+
+    def watching_scandir(path: Any = ".") -> Any:
+        if os.fspath(path).startswith(str(big)):
+            entered.append(os.fspath(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(sfc.os, "scandir", watching_scandir)
+    baseline = build_snapshot(repo)
+    assert list(baseline["overflow_dirs"]) == ["big/"]
+
+    time.sleep(0.02)
+    (big / "cache.log").write_text("start\nmore output, appended\n")
+    (big / "tmp" / "scratch.bin").write_bytes(b"\0\1")
+    (big / "tmp" / "new.bin").write_bytes(b"\0")
+    (big / "rotated.log").write_text("new log\n")
+    assert collect_changes(repo, baseline) == []
+
+    # Untracked files git does list are still covered.
+    (big / "f_00.txt").write_text("edited, longer\n")
+    assert collect_changes(repo, baseline) == ["big/"]
+    (big / "f_00.txt").unlink()
+    assert collect_changes(repo, baseline) == ["big/"]
+    assert entered == []
+
+
+def test_capped_dir_summary_past_its_timeout_never_invents_a_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A listing that runs out of time leaves the fingerprint unknown; Stop
+    # then compares the directory's own metadata instead of reporting it.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_EXPANDED_RECOUNT_TIMEOUT_MS", "0")
+    repo = _repo(tmp_path)
+    big = repo / "big"
+    big.mkdir()
+    for idx in range(11):
+        (big / f"f_{idx:02d}.txt").write_text("x\n")
+    time.sleep(0.02)
+    baseline = build_snapshot(repo)
+    assert baseline["overflow_dirs"]["big/"]["summary"] == {"unknown": True}
+    assert collect_changes(repo, baseline) == []
+    (big / "f_99.txt").write_text("new\n")
+    assert collect_changes(repo, baseline) == ["big/"]
+
+
+def test_rename_past_the_capped_dir_sample_is_seen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Only the first dir_cap listed paths are stat'ed, but every listed name
+    # is in the fingerprint: a rename between two names past the sample is
+    # session work even though the count and the sample stay the same.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    repo = _repo(tmp_path)
+    big = repo / "big"
+    big.mkdir()
+    for idx in range(30):
+        (big / f"f_{idx:02d}.txt").write_text("x\n")
+    time.sleep(0.02)
+    baseline = build_snapshot(repo)
+    assert list(baseline["overflow_dirs"]) == ["big/"]
+    assert collect_changes(repo, baseline) == []
+    (big / "f_25.txt").rename(big / "f_27b.txt")
+    assert collect_changes(repo, baseline) == ["big/"]
+
+
+def test_capped_dir_summary_from_an_older_runtime_never_invents_a_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A session resumed after an upgrade holds the old walk-based summary.
+    # It cannot be compared with the new one, so Stop falls back to the
+    # directory's own metadata, as for a listing that ran out of time.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    repo = _repo(tmp_path)
+    big = repo / "big"
+    big.mkdir()
+    for idx in range(11):
+        (big / f"f_{idx:02d}.txt").write_text("x\n")
+    time.sleep(0.02)
+    baseline = build_snapshot(repo)
+    baseline["overflow_dirs"]["big/"]["summary"] = {
+        "visited": 10, "truncated": True, "digest": "0" * 64,
+    }
+    assert collect_changes(repo, baseline) == []
+    (big / "f_99.txt").write_text("new\n")
+    assert collect_changes(repo, baseline) == ["big/"]
+
+
+@pytest.mark.parametrize("vanishes", ["new", "kept"])
+def test_untracked_dir_vanishing_after_status_does_not_crash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, vanishes: str
+) -> None:
+    import shutil
+
+    import session_file_changes as sfc
+
+    repo = _repo(tmp_path)
+    gone = repo / "gone"
+    gone.mkdir()
+    (gone / "f.txt").write_text("x\n")
+    (repo / "stays").mkdir()
+    (repo / "stays" / "s.txt").write_text("s\n")
+    baseline = build_snapshot(repo) if vanishes == "kept" else None
+
+    real_untracked_under = sfc._untracked_under
+
+    def vanish_first(root: Path, rel_dirs: list[str], **kwargs):
+        if gone.exists() and "gone" in rel_dirs:
+            shutil.rmtree(gone)
+        return real_untracked_under(root, rel_dirs, **kwargs)
+
+    monkeypatch.setattr(sfc, "_untracked_under", vanish_first)
+    if baseline is None:
+        files = build_snapshot(repo)["files"]
+        assert "stays/s.txt" in files and not any(p.startswith("gone") for p in files)
+    else:
+        assert collect_changes(repo, baseline) == ["gone/f.txt"]
+
+
+def test_total_cap_never_swallows_small_dirs_or_root_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Directories that sort first by name must not use up the total cap and
+    # leave later small directories and the root's loose files capped.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_TOTAL_FILE_CAP", "18")
+    repo = _repo(tmp_path)
+    for name in ("a", "b"):
+        d = repo / name
+        d.mkdir()
+        for idx in range(9):
+            (d / f"f_{idx}.txt").write_text("x\n")
+    (repo / "notes.py").write_text("notes = 1\n")
+    (repo / "zz").mkdir()
+    (repo / "zz" / "s.py").write_text("s = 1\n")
+    time.sleep(0.02)
+
+    baseline = build_snapshot(repo)
+    # The total cap still bounds the expansion: one of the two big dirs is capped.
+    assert list(baseline["overflow_dirs"]) == ["b/"]
+    assert baseline["overflow_dirs"]["b/"]["reason"] == "total_cap"
+    assert {"notes.py", "zz/s.py"} <= set(baseline["files"])
+    assert collect_changes(repo, baseline) == []
+
+    time.sleep(0.02)
+    (repo / "new_analysis.py").write_text("y = 2\n")
+    (repo / "notes.py").write_text("notes = 2, edited\n")
+    (repo / "zz" / "s.py").write_text("s = 2, edited\n")
+    assert collect_changes(repo, baseline) == ["new_analysis.py", "notes.py", "zz/s.py"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="names are not valid on Windows")
+def test_directory_names_are_never_read_as_pathspec_magic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Untracked directory names are passed to git as literal paths: pathspec
+    # magic must not hide their files or empty the rest of the batch, and a
+    # glob must not pull in a capped directory's files.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    repo = _repo(tmp_path)
+    names = (":(top)odd", ":(foo)x", "br[ack", "[ab]", "st*r", "sp ace", "plain")
+    for name in names:
+        d = repo / name
+        d.mkdir()
+        (d / "f.txt").write_text("x\n")
+    big = repo / "a"
+    big.mkdir()
+    for idx in range(11):
+        (big / f"f_{idx:02d}.txt").write_text("x\n")
+    time.sleep(0.02)
+
+    baseline = build_snapshot(repo)
+    assert list(baseline["overflow_dirs"]) == ["a/"]
+    for name in names:
+        assert f"{name}/f.txt" in baseline["files"], name
+    assert not any(p.startswith("a/") for p in baseline["files"])
+    assert collect_changes(repo, baseline) == []
+
+    time.sleep(0.02)
+    for name in names:
+        (repo / name / "f.txt").write_text("edited, longer\n")
+    assert collect_changes(repo, baseline) == sorted(f"{name}/f.txt" for name in names)

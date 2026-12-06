@@ -502,3 +502,45 @@ def test_class1_bare_exception_names_filtered_while_message_errors_match(tmp_pat
         db_path=repo / ".mycelium" / "idx.sqlite",
     )
     assert [m["entry_id"] for m in hit["matches"]] == ["L-2"]
+
+
+def test_concurrent_first_append_and_global_dedup_under_lock(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    living = tmp_path / "proj" / ".living"
+    living.mkdir(parents=True)
+
+    def _append_worker(idx: int) -> dict[str, object]:
+        return rle.record_learning(
+            living,
+            title=f"Concurrent learning {idx}",
+            category="gotcha",
+            rule=f"Rule {idx}",
+            what_happened="race",
+            why_it_matters="integrity",
+        )
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(_append_worker, range(4)))
+    learn_text = (living / "learnings.md").read_text(encoding="utf-8")
+    assert learn_text.count("# Learnings") == 1
+    for idx in range(4):
+        assert f"Concurrent learning {idx}" in learn_text
+
+    gdir = tmp_path / "global_k"
+    gdir.mkdir()
+
+    def _global_worker(_idx: int) -> dict[str, object]:
+        return rle.record_global_learning(
+            gdir,
+            domain="python",
+            title="Concurrent dedup rule",
+            what="Check utf-8 encoding cleanly",
+            evidence="unit test",
+            when_useful="reading csv files",
+        )
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        g_res = list(pool.map(_global_worker, range(4)))
+    recorded_cnt = sum(1 for r in g_res if r["status"] == "recorded")
+    assert recorded_cnt == 1

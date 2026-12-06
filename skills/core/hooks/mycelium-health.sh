@@ -23,6 +23,15 @@ fi
 # Initialize message accumulator
 MESSAGES=""
 SYSTEM_MESSAGE=""
+# Fixed directives the budgeter may shorten to their first sentence when the
+# context is over its cap (the handoff path and a due transfer; never the
+# audit), joined by the ASCII unit separator.
+# note_advisory OFFSET records the block appended to MESSAGES since OFFSET.
+_ADVISORY_PIECES=""
+note_advisory() {
+  local block="${MESSAGES:$1}"
+  _ADVISORY_PIECES="${_ADVISORY_PIECES}${block%\\n\\n}"$'\x1f'
+}
 NOW_TS=$(date +%s)
 
 # Extract cwd from input
@@ -108,7 +117,9 @@ if ! mycelium__state "$REPO_ROOT" "$INPUT" \
 fi
 
 if [[ "${MYCELIUM_SESSION_SCOPED:-false}" == true ]]; then
+  _ADVISORY_AT=${#MESSAGES}
   MESSAGES="${MESSAGES}SESSION HANDOFF PATH: Write the complete five-section handoff for this root task to ${STATE_DIR}/last-session.md, using exactly these headings in this order, each with content: \`## What was worked on\`, \`## Key decisions made\`, \`## Blockers & surprises\`, \`## Current state\`, \`## Next steps\`. Each section needs at least one line of prose or a bullet besides its subheadings; write \`- None.\` when there is nothing to report. \`## Current state\` describes the project, not Stop status. Use these headings; a handoff that does not match a supported heading schema is replaced by a generic fallback at Stop. Accepted Stop will publish it to the shared resume pointer.\n\n"
+  note_advisory "$_ADVISORY_AT"
 fi
 
 # Clean up stale sentinels from a crashed previous session BEFORE the
@@ -392,7 +403,14 @@ elif [ ! -d "$KNOWLEDGE_DIR" ]; then
 elif [ -f "$KNOWLEDGE_DIR/.last-audit" ]; then
   stamp_due_reason "$(first_stamp_token "$KNOWLEDGE_DIR/.last-audit")" "since last"
   if [ -n "$STAMP_DUE_REASON" ]; then
-    MESSAGES="${MESSAGES}KNOWLEDGE AUDIT DUE (${STAMP_DUE_REASON}): Dispatch a background capable subagent (max_turns: 15) to run the knowledge audit. Tasks: (1) BACKFILL PROMOTIONS — scan last ~14 days of entries in every .living/learnings.md under this tree (use tail -120, never full files); for each transferable learning (pattern applies beyond single project — async, API, debugging, test, env, etc.) that is NOT already present in the matching ${KNOWLEDGE_DIR}/{domain}.md file (grep for the learning's exact title — entries promoted inline will contain the same title), printf >> the entry as: ### Title (use the EXACT title from the learning entry) + **What**/**Evidence** (cite source project + date)/**When useful**/**Scope**/**Status: unreviewed**/**Last validated: YYYY-MM-DD**/**Promoted**: backfill by mycelium. (2) STALENESS — review existing entries in domain files; flag any with Last validated >90d old. (3) INDEX — if ${KNOWLEDGE_DIR}/INDEX.md exists, regenerate it with current per-domain entry counts. (4) TIMESTAMP — overwrite ${KNOWLEDGE_DIR}/.last-audit with exactly one line by running: printf '%s daily-audit\\n' \"\$(date +%s)\" > \"${KNOWLEDGE_DIR}/.last-audit\". Report single-line summary of promotions added. Do this silently alongside your current task.\n\n"
+    # Backfilled entries go through the checked writer, which refuses paths,
+    # private URLs and project names before they reach the shared store. It
+    # resolves the store as mycelium_knowledge_dir does, so no --global-dir.
+    _RECORD_HELPER=$(printf '%q' "$HERE/../scripts/record_living_entry.py")
+    # Not offered to the budgeter for shortening: this block is the only
+    # copy of the audit steps, including the stamp rewrite, so a shortened
+    # notice would leave the audit due every session with no way to clear it.
+    MESSAGES="${MESSAGES}KNOWLEDGE AUDIT DUE (${STAMP_DUE_REASON}): Dispatch a background capable subagent (max_turns: 15) to run the knowledge audit. Tasks: (1) BACKFILL PROMOTIONS — scan last ~14 days of entries in every .living/learnings.md under this tree (use tail -120, never full files); for each transferable learning (applies beyond one project) NOT already in the matching ${KNOWLEDGE_DIR}/{domain}.md file (grep for its exact title), run python3 ${_RECORD_HELPER} global --source-root <the dir holding that .living/> --domain {domain} --title <its EXACT title> --what <the pattern> --evidence <what showed it, generically> --when-useful <trigger> --promoted-by 'backfill by mycelium' (if it refuses a path, URL or project name, generalize and rerun). (2) STALENESS — flag domain-file entries last validated >90d ago. (3) INDEX — if ${KNOWLEDGE_DIR}/INDEX.md exists, regenerate it with current per-domain entry counts. (4) TIMESTAMP — overwrite ${KNOWLEDGE_DIR}/.last-audit with exactly one line by running: printf '%s daily-audit\\n' \"\$(date +%s)\" > \"${KNOWLEDGE_DIR}/.last-audit\". Report a one-line summary of promotions. Do this silently alongside your current task.\n\n"
   fi
 else
   echo "$(date +%s) auto-initialized" > "$KNOWLEDGE_DIR/.last-audit"
@@ -454,7 +472,9 @@ if [ -n "$META_PROJECT" ]; then
   fi
 
   if [ "$TRANSFER_STALE" = true ]; then
+    _ADVISORY_AT=${#MESSAGES}
     MESSAGES="${MESSAGES}KNOWLEDGE TRANSFER DUE (${TRANSFER_AGE_MSG}): Dispatch a background capable subagent to run the mycelium transfer protocol. The subagent should: read recent learnings from all subprojects under ${META_PROJECT}, identify cross-project transfer opportunities, and write a report to ${META_PROJECT}/.living/outputs/knowledge-transfers/$(date +%Y-%m-%d).md. Do not block on results.\n\n"
+    note_advisory "$_ADVISORY_AT"
   fi
 fi
 
@@ -664,19 +684,12 @@ if [[ "$REOPEN" == true ]]; then
   exit 0
 fi
 
-# Only run .living/ health checks on fresh session starts
-if [ "$SOURCE" != "startup" ]; then
-  # Emit any accumulated messages (e.g. knowledge audit) and exit
-  if [ -n "$MESSAGES" ]; then
-    mycelium_emit_context "SessionStart" "$MESSAGES"
-  fi
-  exit 0
-fi
-
 _HANDOFF_PIECE=""
 _LOG_PIECE=""
 _FINDINGS_INDEX_PIECE=""
 _MAP_PIECE=""
+
+if [ "$SOURCE" = "startup" ]; then
 
 # --- Session resume: load last-session.md if recent ---
 SESSION_FILE="$STATE_DIR/last-session.md"
@@ -870,6 +883,66 @@ PY
     fi
     # If file exists but has no sentinels (legacy format), skip — don't load the whole file
   fi
+  # --- Surface active-recall escalation alerts when recall-ledger.json exists ---
+  # Zero Python overhead on fresh repos without a recall-ledger.json file.
+  if [ -f "$REPO_ROOT/.mycelium/recall-ledger.json" ] && [ ! -L "$REPO_ROOT/.mycelium/recall-ledger.json" ] && [ -f "$HERE/../scripts/recall_attribution.py" ]; then
+    _ESC_LINE=$(python3 -I "$HERE/../scripts/recall_attribution.py" report --repo "$REPO_ROOT" --summary-line --local-only 2>/dev/null || true)
+    if [ -n "$_ESC_LINE" ]; then
+      MESSAGES="${MESSAGES}${_ESC_LINE}\n\n"
+    fi
+  fi
+  # --- Surface automated hardening queue when hardening-queue.json exists ---
+  # Zero Python overhead on fresh repos without a hardening-queue.json file.
+  if [ "${MYCELIUM_HARDENING_QUEUE:-1}" = "1" ] && [ ! -L "$REPO_ROOT/.mycelium" ] && [ -f "$REPO_ROOT/.mycelium/hardening-queue.json" ] && [ ! -L "$REPO_ROOT/.mycelium/hardening-queue.json" ] && [ -f "$HERE/../scripts/hardening_queue.py" ]; then
+    _HQ_LINE=$(python3 -I "$HERE/../scripts/hardening_queue.py" summary-line --repo "$REPO_ROOT" --max-chars 400 --refresh 2>/dev/null || true)
+    if [ -n "$_HQ_LINE" ]; then
+      MESSAGES="${MESSAGES}${_HQ_LINE}\n\n"
+    fi
+  fi
+fi
+elif [ "$SOURCE" = "compact" ]; then
+  # 1. Reset active-recall dedupe & char budget on compaction (zero Python overhead when absent)
+  if [ "${MYCELIUM_ACTIVE_RECALL:-1}" = "1" ] && [ -f "$HERE/../scripts/active_recall.py" ]; then
+    _RECALL_SID=""
+    if [ -n "${HOST_SESSION_ID:-}" ] && [ "${#HOST_SESSION_ID}" -le 128 ]; then
+      _RECALL_SID="$HOST_SESSION_ID"
+    fi
+    if [ -n "$_RECALL_SID" ]; then
+      _RECALL_STATE_PATH="$REPO_ROOT/.mycelium/sessions/${_RECALL_SID}/active-recall-state.json"
+    else
+      _RECALL_STATE_PATH="$REPO_ROOT/.mycelium/active-recall-state.json"
+    fi
+    if [ -f "$_RECALL_STATE_PATH" ] && [ ! -L "$_RECALL_STATE_PATH" ]; then
+      if [ -n "$_RECALL_SID" ]; then
+        python3 -I "$HERE/../scripts/active_recall.py" compact-reset --repo-root "$REPO_ROOT" --session-id "$_RECALL_SID" >/dev/null 2>&1 || true
+      else
+        python3 -I "$HERE/../scripts/active_recall.py" compact-reset --repo-root "$REPO_ROOT" >/dev/null 2>&1 || true
+      fi
+    fi
+  fi
+
+  # 2. Remind the compacted model of the append-only active session log path
+  if [ -f "$ACTIVE_LOG_FILE" ] && [ ! -L "$ACTIVE_LOG_FILE" ]; then
+    _COMPACT_LOG_PATH=$(head -n 1 "$ACTIVE_LOG_FILE" 2>/dev/null || true)
+    if [ -n "$_COMPACT_LOG_PATH" ]; then
+      case "$MESSAGES" in
+        *"$_COMPACT_LOG_PATH"*) ;;
+        *) MESSAGES="${MESSAGES}ACTIVE SESSION LOG (append-only; do not rewrite header): ${_COMPACT_LOG_PATH}\n\n" ;;
+      esac
+    fi
+  fi
+
+  # 3. Re-inject only the compact KNOWLEDGE MAP (skipping stale last-session.md, LOG_REGISTRY.md, and counts)
+  if [ -d "$LIVING_DIR" ] && [ ! -L "$LIVING_DIR" ]; then
+    INDEX_FILE="$LIVING_DIR/INDEX.md"
+    if [ -f "$INDEX_FILE" ] && [ ! -L "$INDEX_FILE" ] && grep -q "<!-- BEGIN KNOWLEDGE SUMMARY -->" "$INDEX_FILE" 2>/dev/null; then
+      KNOWLEDGE_SUMMARY=$(awk '/<!-- BEGIN KNOWLEDGE SUMMARY -->/{found=1; next} /<!-- END KNOWLEDGE SUMMARY -->/{exit} found{print}' "$INDEX_FILE" 2>/dev/null)
+      if [ -n "$KNOWLEDGE_SUMMARY" ]; then
+        _MAP_PIECE="$KNOWLEDGE_SUMMARY"
+        MESSAGES="${MESSAGES}KNOWLEDGE MAP (re-injected after compaction; read .living/INDEX.md for full details):\n${KNOWLEDGE_SUMMARY}\n\n"
+      fi
+    fi
+  fi
 fi
 
 # --- Cap SessionStart channels at conservative character limits ---
@@ -892,8 +965,9 @@ if [ -f "$_HOOK_BUDGET_SCRIPT" ] && {
     IFS= read -r -d '' _NEW_SYSTEM || true
     IFS= read -r -d '' _BUDGET_OK || true
   } < <(
-    printf '%s\0%s\0%s\0%s\0%s\0%s' \
+    printf '%s\0%s\0%s\0%s\0%s\0%s\0%s' \
       "$MESSAGES" "$SYSTEM_MESSAGE" "$_FINDINGS_INDEX_PIECE" "$_MAP_PIECE" "$_LOG_PIECE" "$_HANDOFF_PIECE" \
+      "$_ADVISORY_PIECES" \
       | python3 -I "$_HOOK_BUDGET_SCRIPT" \
           --mode session-start \
           --max-context "$_MAX_SESSION_CHARS" \

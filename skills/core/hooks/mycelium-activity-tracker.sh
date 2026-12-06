@@ -218,7 +218,16 @@ done
 # work. If the prior cycle was already documented, refresh it so subsequent
 # edits cannot be accepted using an older lifecycle update.
 SESSION_CHANGES_HELPER="${MYCELIUM_SESSION_CHANGES_HELPER:-$HERE/../scripts/session_file_changes.py}"
-mycelium_refresh_work_cycle "$REPO_ROOT" "$SESSION_CHANGES_HELPER" "$SESSION_CWD" || true
+if [[ "$BATCH" == 1 ]]; then
+  # Antigravity's Stop recovery credits these edits after every command of the
+  # turn, so they may have preceded a .living/ update the agent made later in
+  # the turn (record_living_entry.py, say). Fingerprinting .living/ now would
+  # discount that update. They never restart a cycle; see
+  # mycelium_note_recovered_work.
+  mycelium_note_recovered_work || true
+else
+  mycelium_refresh_work_cycle "$REPO_ROOT" "$SESSION_CHANGES_HELPER" "$SESSION_CWD" || true
+fi
 
 if [[ "$BATCH" == 1 ]]; then
   printf '%s\n' "$BATCH_ACK"

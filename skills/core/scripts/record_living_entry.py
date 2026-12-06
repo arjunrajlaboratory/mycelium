@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import re
 import stat
@@ -27,9 +28,9 @@ import markdown_fences as fences  # noqa: E402
 import memory_index as mi  # noqa: E402
 from mycelium_locks import (  # noqa: E402
     LockError,
-    atomic_write_text,
     coordination_root_for,
     durable_path_lock,
+    preflight_target,
 )
 
 VALID_CATEGORIES = ("gotcha", "edge-case", "insight", "failure", "tip")
@@ -155,27 +156,125 @@ def _refresh_index_if_present(living_dir: Path) -> None:
         pass
 
 
+def _closing_fence(text: str) -> str:
+    """The line that closes a code fence left open at the end of ``text``, or ""."""
+    if text.startswith("﻿"):
+        text = text[1:]
+    fence: fences.Fence | None = None
+    for line in text.splitlines():
+        if fence is not None:
+            if fences.closes(line, fence):
+                fence = None
+            continue
+        fence = fences.opening_fence(line)
+    if fence is None:
+        return ""
+    prefix = "> " * fence.quote_depth
+    prefix += " " * max(0, fence.column - fences.visual_column(prefix))
+    closer = prefix + fence.marker
+    if not fences.closes(closer, fence):  # pragma: no cover - defensive
+        raise ValueError("The file ends inside a code fence that could not be closed; close it, then record again.")
+    return closer
+
+
+def append_in_place(
+    target: Path,
+    default_header: str,
+    block: str,
+    *,
+    root: Path,
+    existing: str | None = None,
+    default_mode: int = 0o644,
+) -> int:
+    """Append ``block`` to ``target`` with one O_APPEND write, never rewriting it.
+
+    The caller holds ``durable_path_lock``, but that lock only orders our own
+    writers: agents also append to these files with ``printf >>``. Reading the
+    file and replacing it would drop any such append that lands in between, so
+    the existing bytes are never rewritten. A missing file is created with
+    ``default_header`` and ``default_mode``; an existing file keeps its mode and
+    any byte-order mark. ``existing`` is the caller's read of the file, used
+    only to decide the separator. Returns the 1-based line where ``block`` starts.
+    """
+    target = Path(os.path.abspath(target))
+    preflight_target(target, Path(os.path.abspath(root)))
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    created = False
+    try:
+        fd = os.open(target, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_EXCL | nofollow, default_mode)
+        created = True
+    except FileExistsError:
+        fd = os.open(target, os.O_RDWR | os.O_APPEND | nofollow)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise LockError(f"Unsafe non-regular target file: {target}")
+        if st.st_nlink != 1:
+            # An in-place append would also change every other name for these
+            # bytes (another checkout, a backup); the old replace detached it.
+            raise LockError(
+                f"Refusing hard-linked target file: {target} "
+                "(copy it to break the link, then record again)"
+            )
+        if created:
+            os.fchmod(fd, default_mode)
+            prior = ""
+            head = default_header
+        else:
+            prior = existing if existing is not None else os.pread(fd, st.st_size, 0).decode("utf-8", errors="replace")
+            head = ""
+        if head and not head.endswith("\n"):
+            head += "\n"
+        has_content = bool((prior + head).strip())
+        # Re-read the file right before writing: something may have been
+        # appended since ``existing`` was read.
+        size_now = os.fstat(fd).st_size
+        current = os.pread(fd, size_now, 0) if size_now else b""
+        last = current[-1:]
+        lead = "\n" if last and last != b"\n" else ""
+        # A code fence left open at the end would swallow the new entry, so it
+        # is closed first. An unclosed fence already runs to the end of the
+        # file, so closing it there changes nothing above it.
+        closer = _closing_fence(current.decode("utf-8", errors="replace"))
+        if closer:
+            lead += f"{closer}\n"
+        separator = "\n" if has_content else ""
+        data = f"{lead}{head}{separator}{block.rstrip()}\n".encode("utf-8")
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+        os.fsync(fd)
+        end = os.lseek(fd, 0, os.SEEK_CUR)
+        start_offset = end - len(data)
+        before = os.pread(fd, start_offset, 0) if start_offset > 0 else b""
+        prefix_len = len(f"{lead}{head}{separator}".encode("utf-8"))
+        start_line = before.count(b"\n") + data[:prefix_len].count(b"\n") + 1
+    finally:
+        os.close(fd)
+    if created:
+        directory_fd = os.open(target.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    return start_line
+
+
 def _append_markdown_entry(target: Path, default_header: str, block: str) -> int:
-    """Append a normalized markdown entry atomically under durable_path_lock."""
+    """Append a normalized markdown entry in place under durable_path_lock."""
     _ensure_regular_living_file(target, default_header)
     root = coordination_root_for(target)
     with durable_path_lock(target, root=root):
         if target.is_symlink():
             raise LockError(f"Refusing symlinked target file: {target}")
+        existing: str | None = None
         if target.exists():
             st = target.lstat()
             if not stat.S_ISREG(st.st_mode):
                 raise LockError(f"Unsafe non-regular target file: {target}")
             existing = target.read_text(encoding="utf-8")
-        else:
-            existing = default_header
-        if existing and not existing.endswith("\n"):
-            existing += "\n"
-        separator = "\n" if existing.strip() else ""
-        start_line = existing.count("\n") + (1 if separator else 0) + 1
-        updated = f"{existing}{separator}{block.rstrip()}\n"
-        atomic_write_text(target, updated, root=root)
-    return start_line
+        return append_in_place(target, default_header, block, root=root, existing=existing)
 
 
 def record_learning(
@@ -357,6 +456,21 @@ def record_decision(
     }
 
 
+_F_HEADING_RE = re.compile(r"^##\s+F-(\d+)\b")
+
+
+def _max_finding_number(living_dir: Path) -> int:
+    """Highest F-NNN authored in any topic file of this project's findings/."""
+    best = 0
+    for path in mi._iter_finding_files(living_dir):
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        for line, fenced in fences.mark_fenced(lines):
+            m = None if fenced else _F_HEADING_RE.match(line)
+            if m:
+                best = max(best, int(m.group(1)))
+    return best
+
+
 def record_finding(
     living_dir: Path,
     *,
@@ -389,8 +503,12 @@ def record_finding(
     use_date = _validate_date(date or _today_utc())
 
     def _cell(val: str, fallback: str = "-") -> str:
-        s = re.sub(r"\s+", " ", val).strip().replace("|", "/")
-        return s or fallback
+        # The fallback is escaped too: a `|` in it would split the table row.
+        for raw in (val, fallback):
+            s = re.sub(r"\s+", " ", raw).strip().replace("|", "/")
+            if s:
+                return s
+        return "-"
 
     c_claim = _clean_line(claim, "--claim")
     c_imp = _clean_line(implications, "--implications")
@@ -415,22 +533,17 @@ def record_finding(
         f"# {slug}\n"
     )
     root = coordination_root_for(target)
-    with durable_path_lock(target, root=root):
+    # Finding IDs are project-wide (FINDINGS_REGISTRY.md is keyed by F-NNN), so
+    # every finding writer takes one lock for the findings directory first.
+    with durable_path_lock(findings_dir / ".finding-ids", root=root), durable_path_lock(target, root=root):
+        existing_text: str | None = None
         if target.exists():
             st = target.lstat()
             if not stat.S_ISREG(st.st_mode):
                 raise LockError(f"Unsafe non-regular findings file: {target}")
-            existing = target.read_text(encoding="utf-8")
-        else:
-            existing = header
+            existing_text = target.read_text(encoding="utf-8")
 
-        existing_nums = [
-            int(m.group(1))
-            for line in existing.splitlines()
-            for m in [re.match(r"^##\s+F-(\d+)\b", line)]
-            if m
-        ]
-        next_num = (max(existing_nums) + 1) if existing_nums else 1
+        next_num = _max_finding_number(living_dir) + 1
         fid = f"F-{next_num:03d}"
 
         block_lines = [
@@ -445,12 +558,9 @@ def record_finding(
             "|------|-------------|---------|---------|--------|-----------|",
             f"| {use_date} | {_cell(session)} | {_cell(dataset)} | {_cell(proj_name)} | {_cell(result, c_claim)} | {direction} |",
         ]
-        if existing and not existing.endswith("\n"):
-            existing += "\n"
-        separator = "\n" if existing.strip() else ""
-        start_line = existing.count("\n") + (1 if separator else 0) + 1
-        updated = f"{existing}{separator}" + "\n".join(block_lines) + "\n"
-        atomic_write_text(target, updated, root=root)
+        start_line = append_in_place(
+            target, header, "\n".join(block_lines), root=root, existing=existing_text
+        )
 
     _refresh_index_if_present(living_dir)
     return {
@@ -460,6 +570,52 @@ def record_finding(
         "line_no": start_line,
         "status": status,
     }
+
+
+_PRIVATE_GLOBAL_REASONS = {
+    "absolute_path": "it names a filesystem path or a non-public URL",
+    "names_a_project": "it names this project",
+}
+
+
+def _current_project_names(start: Path) -> list[str]:
+    """Names of the projects around ``start``: every enclosing directory with a
+    `.living/`, and the main checkout of a worktree among them."""
+    import federated_recall as fr
+
+    names: list[str] = []
+    home = Path.home().resolve()
+    here = start.resolve()
+    for directory in (here, *here.parents):
+        if directory == home:
+            break
+        if not (directory / ".living").is_dir():
+            continue
+        names.append(directory.name)
+        main = fr._claude_worktree_main(directory)
+        if main is not None:
+            names.append(main.name)
+        common = fr._git_common_dir(directory)
+        if common is not None and common.name == ".git":
+            names.append(common.parent.name)
+    return list(dict.fromkeys(n for n in names if n))
+
+
+def refuse_private_global_text(fields: list[str], project_names: list[str]) -> None:
+    """Raise ValueError when text bound for the shared global store names a
+    filesystem path, a non-public URL or one of ``project_names``.
+
+    The same check promotion applies (federated_recall), so an entry an agent
+    writes directly cannot carry what a promoted one may not.
+    """
+    import federated_recall as fr
+
+    reason = fr.private_text_reason("\n".join(f for f in fields if f), project_names)
+    if reason:
+        raise ValueError(
+            f"refusing to write to the global store: {_PRIVATE_GLOBAL_REASONS.get(reason, reason)} "
+            f"({reason}). Describe the pattern and its evidence generically, then record again."
+        )
 
 
 def record_global_learning(
@@ -491,7 +647,9 @@ def record_global_learning(
     if raw_dom not in VALID_GLOBAL_DOMAINS and not _GLOBAL_DOMAIN_RE.match(raw_dom):
         raise ValueError(f"Invalid global --domain {domain!r}")
 
-    target_dir = global_dir if global_dir is not None else (Path.home() / ".mycelium" / "knowledge")
+    # Same resolution as promotion: --global-dir, then MYCELIUM_GLOBAL_KNOWLEDGE_DIR /
+    # MYCELIUM_KNOWLEDGE_DIR, then ~/.mycelium/knowledge.
+    target_dir = fr.global_knowledge_dir_candidate(global_dir)
     if target_dir.is_symlink():
         raise LockError(f"Refusing symlinked global knowledge directory: {target_dir}")
     if target_dir.parent.is_symlink():
@@ -547,19 +705,13 @@ def record_global_learning(
                     "path": str(resolved_gdir / f"{ex['domain']}.md"),
                 }
 
+        existing: str | None = None
         if target.exists():
             st = target.lstat()
             if not stat.S_ISREG(st.st_mode):
                 raise LockError(f"Unsafe non-regular global file: {target}")
             existing = target.read_text(encoding="utf-8")
-        else:
-            existing = default_hdr
-        if existing and not existing.endswith("\n"):
-            existing += "\n"
-        separator = "\n" if existing.strip() else ""
-        line_no = existing.count("\n") + (1 if separator else 0) + 1
-        updated = f"{existing}{separator}{block}\n"
-        atomic_write_text(target, updated, root=lock_root)
+        line_no = append_in_place(target, default_hdr, block, root=lock_root, existing=existing)
 
     try:
         gdb = fr.default_global_db_path(resolved_gdir)
@@ -802,6 +954,13 @@ def main() -> None:
     p_g.add_argument("--tag", dest="tags", action="append", default=[])
     p_g.add_argument("--promoted-by", default="mycelium")
     p_g.add_argument("--date", default=None)
+    p_g.add_argument(
+        "--source-root",
+        type=Path,
+        default=None,
+        help="Root of the project the learning came from, when it is not the working directory; "
+        "its project names are refused too.",
+    )
     p_g.add_argument("--json", action="store_true")
 
     args = parser.parse_args()
@@ -877,6 +1036,20 @@ def main() -> None:
             if not res["valid"] or (args.strict and res["warning_count"] > 0):
                 sys.exit(1)
         elif args.cmd == "global":
+            # Agents write the shared store through this command, so it refuses
+            # what promotion refuses before anything is written. A learning
+            # copied from another project (the audit backfill runs from a parent
+            # checkout) names that project with --source-root; its names are
+            # checked as well as the ones around the working directory.
+            project_names = _current_project_names(Path.cwd())
+            if args.source_root is not None:
+                if not args.source_root.is_dir():
+                    raise ValueError(f"--source-root must be an existing directory: {args.source_root}")
+                project_names += [args.source_root.resolve().name, *_current_project_names(args.source_root)]
+            refuse_private_global_text(
+                [args.title, args.what, args.evidence, args.when_useful, args.scope, args.promoted_by, *args.tags],
+                list(dict.fromkeys(project_names)),
+            )
             res = record_global_learning(
                 args.global_dir,
                 domain=args.domain,

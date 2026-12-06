@@ -111,6 +111,8 @@ These recipes are for development checks. The release lifecycle audit
   **silently skipped**. Never run git inside an installed bundle, never edit
   trust records by hand, and never use `--dangerously-bypass-hook-trust` in an
   audit.
+- An upgrade that adds hooks leaves the new hooks untrusted, so they do not
+  run until the user approves them; release notes for such an upgrade must say so.
 - On Codex CLI 0.172.0 (one machine, 2026-11-28), launching the desktop app
   after a reinstall rewrote every `trusted_content_hash` for the already
   approved `mycelium@mycelium` hooks, with nobody approving: `hooks/list` went
@@ -203,6 +205,15 @@ These recipes are for development checks. The release lifecycle audit
   PreToolUse handler still needs the App approval check that the review
   checklist requires before it ships.
 
+- **Edits credited by Stop recovery arrive after every command of the turn.**
+  On `agy` an edit's activity often reaches Mycelium only at Stop, so lifecycle
+  code must not read arrival order as step order: a recovered edit once
+  started a fresh work cycle after a decision the agent had already recorded,
+  and Stop said ".living/ not updated" while listing `decisions.md`. The
+  activity tracker's batch mode now never restarts a cycle. To check a live
+  `state` poll, compare when an edit's step joins the `edits` list with its
+  step index.
+
 - **Agents can run it headless.** Install with `tools/antigravity.py install
   --profile cli --destination <ws>/.agents/plugins/mycelium` into a disposable
   workspace, run `doctor --profile cli --destination
@@ -263,6 +274,54 @@ These recipes are for development checks. The release lifecycle audit
   store (`edit_shape_report()` for the App, `root=` the CLI's for `agy`). A new host
   argument shows up first as `doctor`'s "unrecognised keys" census reason:
   capture the real row, then extend the reader for that exact shape.
+- **Transcript command records are `GENERIC`, not `RUN_COMMAND`.** On `agy`
+  1.5.22 and in recent App transcripts every command step is a `GENERIC`
+  record with only `content, created_at, source, status, step_index, type`;
+  its exit status is the host's `Command exited with code N.` line after the
+  timestamp lines, and the program's output follows `Command output:`. The
+  command and cwd are not in the record, so recall takes them from the
+  adapter's own per-step record (`recall_commands` in `native-state.json`),
+  filled from the verified native step. Unit fixtures with typed
+  `RUN_COMMAND` records and an integer `exit_code` (the IDE 2.5.5 capture)
+  do not exercise this shape; build fixtures that copy the real one.
+  Edit steps are `GENERIC` too, with only the host's summary after the
+  timestamps (`Made N replacement in <path> starting at line N (+N/-N
+  lines).` for `edit_file`, `Created file.` for a new `write_file`). That
+  text proves nothing: recall gets an edit only when the adapter has
+  verified it in the native step store (or the IDE's finished edit call).
+  The adapter notes it in `recall_edits` in `native-state.json` and forwards
+  it in step order with the failures and passes. A pass resolves only a
+  failure from an earlier step. Recall keys its pending records by command and
+  cwd, not by step. So when a later failure of the same run has already
+  reached recall, an older async pass is closed without being offered. To check credit live, look
+  for `verified_crash_resolved` in the session's
+  `active-recall-events.jsonl`. A `recovered_without_change` after a
+  fail, edit, pass sequence means the edit never reached recall, or reached
+  it too late. Two things to check:
+  - **When the edit entered `recall_edits`.** Poll `native-state.json` and
+    compare that moment with `active_recall_pass_step`. The edit's callback
+    usually finds its row RUNNING. The PreToolUse early close does not write
+    native state, so the adapter sweeps the store for committed edits before
+    a PreInvocation forwards a failure or a re-run. An edit noted only at
+    Stop means that sweep missed it.
+  - **The step times.** An edit counts for a re-run in the same invocation
+    only if its row's `completed_at` (step metadata field 8) is earlier than
+    the re-run row's field 32. Field 32 is the time the host started the
+    call: in a batch the host runs in order, it is the previous call's
+    `completed_at` plus about 2 ms. `recall_edits` and `recall_commands`
+    store these as `completed_ns` and `started_ns`. Known limit: the time
+    check runs only against the re-run that follows the edit. An edit always
+    reaches recall ahead of a failure that comes after it in step order. If an
+    unrelated command B fails between them, the edit can still count for A's
+    re-run even when that re-run started before the edit finished.
+  - **Async runs.** A command's own result is tracked by its step, in
+    `active_recall_result_floor` and `active_recall_result_steps`, not by the
+    mark. So a command that fails after a later edit has reached recall still
+    has its failure looked up. An async re-run that passes after a later edit
+    has reached recall is closed without being offered: no credit. The floor
+    is fixed from the state before the first result cursor moves. If it were
+    set from the moved cursor, the first offered failure would close every
+    earlier command still running.
 - **Probing a new `agy` version:** a throwaway workspace plugin at
   `<ws>/.agents/plugins/<name>/` (a `plugin.json` plus a `hooks.json` keyed by
   the plugin name, run with the plugin directory as cwd) that appends each

@@ -70,11 +70,11 @@ knowledge and optional domain steps below after the base scaffold succeeds.
 11. **Bootstrap knowledge system**: If `~/.mycelium/knowledge/` does not exist, run `skills/core/scripts/init_knowledge.py` to set up the global progressive disclosure knowledge system. The script also appends the Global Knowledge Domains routing table to every `~/.claude/projects/*/memory/MEMORY.md` (idempotent — skips files where the header is already present). Generate `.living/INDEX.md` for the newly scaffolded project using `skills/core/scripts/generate_index.py --summary-heuristic`.
 12. Create `todo/` directory with `TODO_REGISTRY.md` (registry table) and `TODO_ITEM_TEMPLATE.md` (template for individual items). Copy these from the mycelium `todo/` directory.
 13. After completion: run `skills/core/scripts/validate_structure.py` to confirm everything is correct.
-14. **Codex only**: Mycelium's eight command hooks are bundled with the plugin and use
+14. **Codex only**: Mycelium's thirteen command hooks are bundled with the plugin and use
     Codex's dynamic `PLUGIN_ROOT`; initialization must not write versioned
     plugin-cache paths into `.codex/hooks.json`. Codex binds hook approval to
     the installed plugin's contents, so after every plugin install, upgrade, or
-    reinstall tell the user to review and trust the eight plugin hooks, fully
+    reinstall tell the user to review and trust the thirteen plugin hooks, fully
     exit Codex, and restart it so the approved hook set is loaded at
     SessionStart. On Codex 0.169.0, terminal `/hooks` was observed to save an
     incomplete approval (the hooks show as trusted but are still skipped);
@@ -140,7 +140,7 @@ knowledge and optional domain steps below after the base scaffold succeeds.
 2. Consult `skills/core/templates/learning-entry.md` for the entry format used in learnings.md (entries start with `### [YYYY-MM-DD]` and have **Category**, **Tags**, **mitigation_type**, and **structural_mitigation_candidate** fields — use Tags for pattern clustering, and `mitigation_type` for recurrence-risk assessment).
 3. Read `.living/learnings.md` and `.living/decisions.md`.
 4. Identify recurring patterns using the thresholds defined in `skill-generation-guide.md` — minimum 3 related entries sharing tags or themes. See the worked example in that guide for the complete input→output transformation. To surface near-duplicate entries automatically, run `python3 skills/core/scripts/detect_recurrence.py --living-dir <path>` — it flags clusters of `ambient-awareness` learnings that are strong candidates for convention promotion or structural mitigation.
-5. **Promote transferable knowledge**: For patterns that apply beyond the current project, write entries to the matching global domain file in `~/.mycelium/knowledge/{domain}.md` using the structured entry template (What/Evidence/When useful/Scope/Status/Last validated). Set `status: unreviewed` — the weekly audit will confirm.
+5. **Promote transferable knowledge**: For patterns that apply beyond the current project, record each with `python3 skills/core/scripts/record_living_entry.py global --domain {domain} --title ... --what ... --evidence ... --when-useful ...` (it writes the What/Evidence/When useful/Scope/Status/Last validated entry to `~/.mycelium/knowledge/{domain}.md` with `status: unreviewed`; the audit confirms it). Describe the evidence generically: the shared store refuses text that names a filesystem path, a non-public URL or a project, so generalize and rerun when it does. Never append to the global files directly.
 6. Propose new convention documents or checklists for project-specific patterns.
 7. Draft them in `.living/generated-conventions/[name]/` using the template at `skills/core/templates/generated-convention.md`.
 8. Include `ORIGIN.md` linking back to the learnings that spawned it.
@@ -297,7 +297,7 @@ knowledge and optional domain steps below after the base scaffold succeeds.
 2. Each action is idempotent — re-running on an already-migrated repo is a no-op.
 3. Use `--dry-run` first to preview changes.
 4. **Codex only**: after a real migration following plugin install or upgrade,
-   tell the user to review and trust all eight Mycelium plugin hooks (from the
+   tell the user to review and trust all thirteen Mycelium plugin hooks (from the
    Codex desktop app, after its first start following the install; see step
    14 of init), fully exit Codex, and restart it.
 
@@ -358,10 +358,12 @@ knowledge and optional domain steps below after the base scaffold succeeds.
 
 The session log the post-action hook names (`.living/log/<date>-<nnn>-<project>.md`) is hook-owned and append-only: append to it; never rewrite it (Stop needs its header). Rewriting it with a whole-file write drops the YAML frontmatter Stop finalizes, and Stop then blocks until the header is restored.
 
+Write `.living/` entries with `python3 skills/core/scripts/record_living_entry.py learning|decision|finding` (`--help` on each lists its fields): it validates the fields, takes the file lock, and appends without rewriting the file. The templates in `skills/core/templates/` remain the format reference for anything written by hand.
+
 1. **Update manifests**: Update the relevant manifest (`ANALYSIS_MANIFEST.md`, `DATA_MANIFEST.md`, etc.) with new/changed entries.
 2. **Update documentation**: Update or create the UPPER_SNAKE_CASE.md file in the affected subfolder with current status, key findings, open questions.
 3. **Log decisions**: If a non-obvious choice was made, append to `.living/decisions.md` using the decision log template. Set `**Status**:`. If the choice replaces an earlier entry, name that entry in `**Supersedes**:` by date and exact heading title, never by a positional `D-N` ID; never edit the earlier entry. If entries on the choice disagree, settle them with the `decision-status` mode first.
-4. **Log learnings**: If something unexpected was learned (gotcha, edge case, failure), append to `.living/learnings.md` using the learning entry template. **Required field**: set `mitigation_type` to one of `structural | convention | ambient-awareness` (see template comments for definitions). Also fill `structural_mitigation_candidate` with the concrete test or invariant that would catch it. Derive `mitigation_type` by the rule in `skills/core/templates/learning-entry.md`: `structural` if a shipped test, assertion, type constraint, frozenset, or schema validation enforces it; otherwise `convention` if a `.living/conventions.md` entry covers it; otherwise `ambient-awareness`. A candidate that has not shipped does not count; `$mycelium:harden` ships the test and then marks the entry `structural`. **Knowledge promotion**: If the learning is transferable (would help in any project), also append to the matching global domain file in `~/.mycelium/knowledge/{domain}.md` with `status: unreviewed`. Use the structured entry template with a `when_useful` trigger condition.
+4. **Log learnings**: If something unexpected was learned (gotcha, edge case, failure), append to `.living/learnings.md` using the learning entry template. **Required field**: set `mitigation_type` to one of `structural | convention | ambient-awareness` (see template comments for definitions). Also fill `structural_mitigation_candidate` with the concrete test or invariant that would catch it. Derive `mitigation_type` by the rule in `skills/core/templates/learning-entry.md`: `structural` if a shipped test, assertion, type constraint, frozenset, or schema validation enforces it; otherwise `convention` if a `.living/conventions.md` entry covers it; otherwise `ambient-awareness`. A candidate that has not shipped does not count; `$mycelium:harden` ships the test and then marks the entry `structural`. **Knowledge promotion**: If the learning is transferable (would help in any project), also record it with `python3 skills/core/scripts/record_living_entry.py global` (same title, a generic `--evidence` and a `--when-useful` trigger condition); it refuses paths, non-public URLs and project names. Never append to `~/.mycelium/knowledge/` directly.
 5. **Log todos**: If future work is identified during the action, create detailed `todo/[item].md` files as needed and mutate `todo/TODO_REGISTRY.md` only through `skills/core/scripts/upsert_table_row.py` so concurrent rows are preserved.
 6. **Validate**: Run `skills/core/scripts/validate_structure.py` to confirm repo still conforms.
 7. **Crystallize conventions**: Review `.living/learnings.md` for recurring patterns (3+ related entries on the same topic). If found, check whether an equivalent convention already exists in `.living/conventions.md` — if so, append new `Source:` citations and refine the text only if materially improved. If no equivalent exists, add a new convention with `Source:` citations linking to the originating learnings. Then, for each newly cited learning: Derive `mitigation_type` by the rule in `skills/core/templates/learning-entry.md`: `structural` if a shipped test, assertion, type constraint, frozenset, or schema validation enforces it; otherwise `convention` if a `.living/conventions.md` entry covers it; otherwise `ambient-awareness`. Do not create near-duplicate conventions.
@@ -402,7 +404,7 @@ The session log the post-action hook names (`.living/log/<date>-<nnn>-<project>.
 ### Automated Enforcement (Claude Code and Codex Hooks)
 
 Mycelium ships shared hook scripts in `skills/core/hooks/`. `init_repo.py`
-registers Claude hooks in `.claude/settings.local.json`. Codex discovers eight
+registers Claude hooks in `.claude/settings.local.json`. Codex discovers thirteen
 plugin-bundled command hooks from `hooks/hooks.json`; their dispatcher uses
 Codex's dynamic `PLUGIN_ROOT` and no-ops outside repositories with `.living/`.
 
@@ -418,7 +420,7 @@ Codex's dynamic `PLUGIN_ROOT` and no-ops outside repositories with `.living/`.
 
 Codex requires each exact plugin command hook to be reviewed and trusted, and
 it binds each approval to the installed plugin's contents, so after first
-install and after every plugin upgrade or reinstall, approve all eight Mycelium
+install and after every plugin upgrade or reinstall, approve all thirteen Mycelium
 hooks in order: fully quit the desktop app if it is running and start it again,
 trust only the `mycelium@mycelium`
 hooks, then fully exit and restart it (on 0.169.0 the first start after a
@@ -460,7 +462,7 @@ Quick checks an agent or human can run to confirm mycelium is wired correctly:
 | Check | Command / location | Expected |
 |-------|--------------------|----------|
 | Claude hooks installed | `cat .claude/settings.local.json` | SessionStart, PreToolUse, PostToolUse, PostToolUseFailure, and Stop registrations present |
-| Codex hooks bundled | Inspect the installed plugin's `hooks/hooks.json` | Eight `PLUGIN_ROOT`-based SessionStart, PreToolUse, PostToolUse, and Stop command hooks present |
+| Codex hooks bundled | Inspect the installed plugin's `hooks/hooks.json` | Thirteen `PLUGIN_ROOT`-based SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, and Stop command hooks present (active recall runs on UserPromptSubmit, PreToolUse Bash/apply_patch, and PostToolUse Bash; auto-lint runs on PostToolUse apply_patch) |
 | Codex hooks trusted | Send `hooks/list` to `codex app-server` (terminal `/hooks` can show hooks as active while they are skipped) | Every `mycelium@mycelium` hook reports `trustStatus` `trusted`; recheck after every plugin upgrade or reinstall |
 | Hooks dispatching | Start a fresh root task in the project | Its context contains a `SESSION HANDOFF PATH:` line from SessionStart |
 | INDEX.md has knowledge summary | `grep "BEGIN KNOWLEDGE SUMMARY" .living/INDEX.md` | Match present |

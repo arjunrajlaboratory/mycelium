@@ -35,7 +35,12 @@ if str(_SCRIPT_DIR) not in sys.path:
 import generate_index as gi  # noqa: E402
 import markdown_fences as fences  # noqa: E402
 
-SCHEMA_VERSION = "m4"
+# Also the parser version: bump it whenever parsing changes what an index holds,
+# so an index built by an older parser is rebuilt even when no source changed.
+# m5: Supersedes picks the best title match; findings keep their authored F-NNN.
+# m6: conventions are `##` entries, HTML comments and a leading BOM are dropped,
+#     status comes only from Status or a heading marker.
+SCHEMA_VERSION = "m6"
 
 
 def _norm_title_id(title: str) -> str:
@@ -64,6 +69,10 @@ def compute_stable_id(
 def make_canonical_key(tier: str, store_slug: str, stable_id: str) -> str:
     """Build a collision-free `(tier, store, stable_id)` key."""
     return f"{tier.strip().lower()}:{_sanitize_store_slug(store_slug)}:{stable_id}"
+
+# bm25() weights for entries_fts, one per column in schema order: entry_id
+# (UNINDEXED, so 0.0), title, rule_summary, body, tags_expanded, anchors_text.
+FTS_BM25_WEIGHTS = (0.0, 3.0, 2.0, 1.0, 2.0, 2.5)
 
 # Boilerplate ## headings that are document structure, not legacy entries.
 _BOILERPLATE_H2_RE = re.compile(
@@ -282,11 +291,6 @@ _NON_REPLACING_PREFIX_RE = re.compile(
     r"adds?\s+to|refines?|clarifies?|builds?\s+on|related(?:\s+to)?|see\s+also)\b",
     re.IGNORECASE,
 )
-_STATUS_SUPERSEDED_RE = re.compile(
-    r"(?m)^(?:[\s>*-]*\*\*(?:Status(?::\*\*|\*\*\s*:)\s*|\s*Status\s*:\s*)(?:superseded|retracted|obsolete|deprecated|retired)\b|"
-    r".*\[(?:SUPERSEDED|RETRACTED|OBSOLETE)\])",
-    re.IGNORECASE,
-)
 _INACTIVE_STATUS_RE = re.compile(
     r"^(?:(superseded|retracted|obsolete|deprecated|retired)|(rejected|contradicted|invalidated))\b",
     re.IGNORECASE,
@@ -328,11 +332,8 @@ def _parse_authored_status(body_lines: list[str], raw_heading: str = "") -> str:
         return "superseded"
     if raw_heading and re.search(r"\[(?:REJECTED|CONTRADICTED)\]", raw_heading, re.IGNORECASE):
         return "rejected" if re.search(r"\[REJECTED\]", raw_heading, re.IGNORECASE) else "contradicted"
-    body_joined = "\n".join(body_lines)
-    if _STATUS_SUPERSEDED_RE.search(body_joined):
-        return "superseded"
-    if re.search(r"(?m)\[(?:REJECTED|CONTRADICTED)\]", body_joined, re.IGNORECASE):
-        return "rejected" if re.search(r"\[REJECTED\]", body_joined, re.IGNORECASE) else "contradicted"
+    # Body prose and code fences never decide status: a rule that mentions an
+    # "[obsolete]" tag, or shows `**Status**: superseded` in an example, is live.
     return "active"
 
 # Metadata keys skipped when collecting candidate bold fields for rule_summary
@@ -897,6 +898,48 @@ def _summarize_rule(title: str, body: str) -> str:
     return _clip_word(joined, 360)
 
 
+def _read_living_text(path: Path) -> str:
+    """Read a `.living/` source, dropping a leading UTF-8 byte-order mark.
+
+    Editors on Windows add one; left in place it glues to the first line, so a
+    first `### ` heading would not start with `#` and its entry would vanish.
+    """
+    text = path.read_text(encoding="utf-8", errors="replace")
+    return text[1:] if text.startswith("﻿") else text
+
+
+def _blank_html_comments(lines: list[str], fenced_flags: list[bool]) -> list[str]:
+    """Return `lines` with HTML comment text (`<!-- ... -->`) blanked out.
+
+    A comment may span several lines; a retired entry kept inside one for
+    history is not an entry. Line count and fenced lines are unchanged, so
+    `<!--` inside a code fence opens nothing.
+    """
+    out: list[str] = []
+    in_comment = False
+    for line, fenced in zip(lines, fenced_flags):
+        if fenced and not in_comment:
+            out.append(line)
+            continue
+        kept: list[str] = []
+        pos = 0
+        while pos <= len(line):
+            if in_comment:
+                end = line.find("-->", pos)
+                if end < 0:
+                    break
+                in_comment, pos = False, end + 3
+            else:
+                start = line.find("<!--", pos)
+                if start < 0:
+                    kept.append(line[pos:])
+                    break
+                kept.append(line[pos:start])
+                in_comment, pos = True, start + 4
+        out.append("".join(kept))
+    return out
+
+
 def _parse_single_file(
     path: Path | None,
     source_file: str,
@@ -918,8 +961,9 @@ def _parse_single_file(
     amb_suf2: frozenset[str] = tree.get("ambiguous_suffix2", frozenset())
     suf_map: dict[str, str] = tree.get("suffix_to_unique_path", {})
 
-    raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    raw_lines = _read_living_text(path).splitlines()
     fenced_flags = [fenced for _, fenced in fences.mark_fenced(raw_lines)]
+    raw_lines = _blank_html_comments(raw_lines, fenced_flags)
 
     # Pass 1: find all candidate entry header line indices (0-based)
     headers: list[tuple[int, int, str, str]] = []  # (idx, level, raw_heading, id_kind)
@@ -927,7 +971,12 @@ def _parse_single_file(
         if fenced_flags[idx]:
             continue
         s = line.rstrip()
-        if s.startswith("### "):
+        if source_file == "conventions":
+            # Conventions are `## Title` entries, as generate_index and the
+            # SessionStart count read them; a `###` is a subsection of one.
+            if s.startswith("## "):
+                headers.append((idx, 2, s[3:].strip(), "canonical"))
+        elif s.startswith("### "):
             headers.append((idx, 3, s[4:].strip(), "canonical"))
         elif s.startswith("## "):
             heading = s[3:].strip()
@@ -1165,9 +1214,6 @@ def resolve_supersessions(entries: list[dict[str, Any]]) -> None:
         by_source.setdefault(entry["source_file"], []).append(entry)
 
     for entry in entries:
-        if _STATUS_SUPERSEDED_RE.search(entry["body"]):
-            entry["status"] = "superseded"
-
         raw_targets: list[str] = []
         hm = _SUPERSEDES_HEADING_RE.search(entry["raw_heading"])
         if hm:
@@ -1187,7 +1233,18 @@ def resolve_supersessions(entries: list[dict[str, Any]]) -> None:
             if not raw_target or _NEGATION_PREFIX_RE.match(raw_target):
                 continue
 
-            for clause in raw_target.split(";"):
+            # `;` separates references, but a title may contain one (the writer
+            # accepts it): the whole value is one reference when it is exactly
+            # the title of an earlier entry in the same file.
+            clauses = raw_target.split(";")
+            if len(clauses) > 1:
+                whole = re.sub(r"^\[?\d{4}-\d{2}-\d{2}\]?\s*[-:—]*\s*", "", raw_target).strip().casefold()
+                if any(
+                    p["file_order"] < entry["file_order"] and p["title"].casefold() == whole
+                    for p in same_group
+                ):
+                    clauses = [raw_target]
+            for clause in clauses:
                 target = clause.strip().strip("\"'`")
                 if not target or _NON_REPLACING_PREFIX_RE.match(target):
                     continue
@@ -1209,7 +1266,13 @@ def resolve_supersessions(entries: list[dict[str, Any]]) -> None:
                         prior["status"] = "superseded"
                         prior["superseded_by"] = entry["entry_id"]
 
-                # 2. Title match against earlier entries in the same source file
+                # 2. Title match against earlier entries in the same source file.
+                # Rank every qualifying earlier entry rather than taking the
+                # first hit: a cited date that agrees beats one that does not,
+                # an exact title beats a substring beats word overlap, a closer
+                # length beats a looser one, and a later entry breaks ties.
+                date_m = re.match(r"^\[?(\d{4}-\d{2}-\d{2})\]?", target)
+                cited_date = date_m.group(1) if date_m else ""
                 clean_target = re.sub(r"^\[?\d{4}-\d{2}-\d{2}\]?\s*[-:—]*\s*", "", target).strip()
                 t_cf = clean_target.casefold()
                 t_words = _norm_title_words(clean_target)
@@ -1217,28 +1280,42 @@ def resolve_supersessions(entries: list[dict[str, Any]]) -> None:
                     continue
 
                 best_prior: dict[str, Any] | None = None
-                best_overlap = 0.0
+                best_rank: tuple[Any, ...] | None = None
                 for prior in same_group:
                     if prior["file_order"] >= entry["file_order"]:
                         continue
                     p_cf = prior["title"].casefold()
-                    if p_cf == t_cf or (len(t_cf) >= 14 and (t_cf in p_cf or p_cf in t_cf)):
-                        best_prior = prior
-                        best_overlap = 1.0
-                        break
-                    p_words = _norm_title_words(prior["title"])
-                    if len(t_words) >= 3 and len(p_words) >= 3:
+                    if p_cf == t_cf:
+                        kind, closeness = 3, 1.0
+                    elif len(t_cf) >= 14 and (t_cf in p_cf or p_cf in t_cf):
+                        shorter, longer = sorted((len(t_cf), len(p_cf)))
+                        kind, closeness = 2, shorter / longer if longer else 0.0
+                    else:
+                        p_words = _norm_title_words(prior["title"])
+                        if not (len(t_words) >= 3 and len(p_words) >= 3):
+                            continue
                         inter = len(t_words & p_words)
                         union = len(t_words | p_words)
                         jaccard = inter / union if union else 0.0
                         recall = inter / min(len(t_words), len(p_words))
-                        if jaccard >= 0.55 and recall >= 0.70 and jaccard > best_overlap:
-                            best_overlap = jaccard
-                            best_prior = prior
+                        if not (jaccard >= 0.55 and recall >= 0.70):
+                            continue
+                        kind, closeness = 1, jaccard
+                    date_agrees = 1 if cited_date and prior.get("date") == cited_date else 0
+                    rank = (date_agrees, kind, closeness, prior["file_order"])
+                    if best_rank is None or rank > best_rank:
+                        best_rank = rank
+                        best_prior = prior
 
                 if best_prior is not None:
                     best_prior["status"] = "superseded"
                     best_prior["superseded_by"] = entry["entry_id"]
+
+
+def finding_number(fid: str) -> int | None:
+    """The number in a finding ID (`F-002` and `F-2` are both 2), else None."""
+    m = re.fullmatch(r"F-0*(\d+)", fid.strip(), re.IGNORECASE)
+    return int(m.group(1)) if m else None
 
 
 def _iter_finding_files(living_dir: Path) -> list[Path]:
@@ -1285,7 +1362,7 @@ def _parse_finding_file(
     prefix = f"F{fidx}"
     relpath = f"findings/{path.name}"
 
-    raw_text = path.read_text(encoding="utf-8", errors="replace")
+    raw_text = _read_living_text(path)
     raw_lines = raw_text.splitlines()
     fenced_flags = [fenced for _, fenced in fences.mark_fenced(raw_lines)]
 
@@ -1424,6 +1501,7 @@ def _parse_finding_file(
                     fallback_explicit_id=f"{path.stem}:{fid_tok}",
                 )
             )
+            out[-1]["authored_fid"] = fid_tok
         return out, stats
 
     if dated_h3:
@@ -1507,15 +1585,43 @@ def _parse_living_with_stats(
 
     f_entries: list[dict[str, Any]] = []
     f_stats = {"canonical_entries": 0, "legacy_entries": 0, "bullet_entries": 0, "skipped_sections": 0}
-    f_canon_seq = 0
+    parsed_findings: list[tuple[int, Path, list[dict[str, Any]]]] = []
     for fidx, fp in enumerate(f_paths, start=1):
         ents, st = _parse_finding_file(fp, fidx, repo_tree=tree)
         for k in f_stats:
             f_stats[k] += st.get(k, 0)
+        parsed_findings.append((fidx, fp, ents))
+    # An authored `## F-NNN` keeps its ID, so `--expand F-002` finds it. IDs are
+    # project-wide; an authored number already taken by an earlier topic file
+    # (older projects numbered per file) is qualified by its topic stem, and a
+    # qualified ID already taken gets `#2`, `#3`, ... in file order.
+    used_f_nums: set[int] = set()
+    used_qualified: set[str] = set()
+    for _fidx, fp, ents in parsed_findings:
+        for fe in ents:
+            fid = str(fe.pop("authored_fid", "") or "").upper()
+            num = finding_number(fid)
+            if num is None:
+                continue
+            if num in used_f_nums:
+                base = f"{fp.stem}:{fid}"
+                qualified, n = base, 1
+                while qualified.casefold() in used_qualified:
+                    n += 1
+                    qualified = f"{base}#{n}"
+                used_qualified.add(qualified.casefold())
+                fe["entry_id"] = qualified
+            else:
+                used_f_nums.add(num)
+                fe["entry_id"] = fid
+    f_canon_seq = 0
+    for fidx, _fp, ents in parsed_findings:
         for fe in ents:
             eid = str(fe["entry_id"])
             if re.fullmatch(rf"F{fidx}-\d+", eid):
                 f_canon_seq += 1
+                while f_canon_seq in used_f_nums:
+                    f_canon_seq += 1
                 fe["entry_id"] = f"F-{f_canon_seq}"
             fe["file_order"] = len(f_entries) + 1
             f_entries.append(fe)
@@ -1567,6 +1673,40 @@ def _parse_living_with_stats(
 def parse_living_entries(living_dir: Path) -> list[dict[str, Any]]:
     """Parse learnings.md, decisions.md, conventions.md, and findings/*.md safely."""
     entries, _, _ = _parse_living_with_stats(living_dir)
+    return entries
+
+
+sanitize_store_slug = _sanitize_store_slug
+parse_authored_status = _parse_authored_status
+extract_field_value = _extract_field_value
+
+
+def parse_learnings_entries(
+    learnings_path: Path, repo_root: Path | None = None
+) -> list[dict[str, Any]]:
+    """Parse ``.living/learnings.md`` with canonical keys and supersession resolution."""
+    if not learnings_path.is_file() or learnings_path.is_symlink():
+        return []
+    entries, _ = _parse_single_file(learnings_path, "learnings", "L", repo_tree=None)
+    if not entries:
+        return []
+    resolve_supersessions(entries)
+
+    resolved_root = (
+        repo_root if repo_root is not None else learnings_path.resolve().parents[1]
+    )
+    store_slug = _sanitize_store_slug(resolved_root.name)
+    seen_stable: dict[str, int] = {}
+    for entry in entries:
+        base_sid = str(
+            entry.get("stable_id")
+            or compute_stable_id("learnings", entry["title"], entry["date"])
+        )
+        cnt = seen_stable.get(base_sid, 0) + 1
+        seen_stable[base_sid] = cnt
+        sid = base_sid if cnt == 1 else f"{base_sid}-{cnt}"
+        entry["stable_id"] = sid
+        entry["canonical_key"] = make_canonical_key("local", store_slug, sid)
     return entries
 
 
@@ -1811,8 +1951,10 @@ def build_index(
             "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
         }
 
-    entries, repo_tree, parse_stats = _parse_living_with_stats(living_dir)
+    # Fingerprint before parsing: an edit that lands mid-build then leaves the
+    # stored fingerprint behind the file, so the next query rebuilds.
     fp = _source_fingerprints(living_dir)
+    entries, repo_tree, parse_stats = _parse_living_with_stats(living_dir)
 
     target_db.parent.mkdir(parents=True, exist_ok=True)
     _validate_db_path(target_db, repo_root=resolved_living.parent)
@@ -2040,12 +2182,33 @@ def _anchor_weight(kind: str, mode: str) -> float:
     )
 
 
+# With ``exact`` set, a clipped lesson keeps at least this much of its title text.
+_EXACT_MIN_TITLE_CHARS = 12
+
+
+def _exact_clip(heading: str, block: str, title: str, avail: int) -> str | None:
+    """``block`` cut to ``avail``, or None when that loses the heading or all title text."""
+    need = len(heading) + max(1, min(len(title.strip()), _EXACT_MIN_TITLE_CHARS))
+    if avail < need:
+        return None
+    return block[:avail].rstrip()
+
+
 def _format_context_with_items(
     matches: list[dict[str, Any]],
     max_chars: int,
     *,
     detail_level: str = "full",
+    exact: bool = False,
 ) -> tuple[str, list[dict[str, Any]]]:
+    """Recall text and the lessons it carries.
+
+    By default the first lesson is always kept, clipped to a minimum block (72 or 80
+    characters) even past ``max_chars``. With ``exact`` the text never exceeds
+    ``max_chars``: a lesson is clipped only to the room left, and is left out (and not
+    returned) unless its whole heading, id and tag included, and some title text fit.
+    The returned lessons are then exactly the ones whose text was emitted.
+    """
     if not matches or max_chars <= 0:
         return "", []
     if detail_level == "pill":
@@ -2084,18 +2247,27 @@ def _format_context_with_items(
                     pill_body = t_part
             else:
                 pill_body = _clip_word(summary or title, 180)
-            pill_line = f"- [{m['entry_id']} | {tier_tag}] {pill_body}"
+            pill_heading = f"- [{m['entry_id']} | {tier_tag}] "
+            pill_line = f"{pill_heading}{pill_body}"
             if reasons:
                 pill_line = f"{pill_line} ({reasons})"
             add_len = 1 + len(pill_line)
             if len(blocks) > 1 and used + add_len > max_chars:
                 break
             if len(blocks) == 1 and used + add_len > max_chars:
-                avail = max(72, max_chars - used - 1)
-                pill_line = pill_line[:avail].rstrip()
+                if exact:
+                    clipped = _exact_clip(pill_heading, pill_line, pill_body, max_chars - used - 1)
+                    if clipped is None:
+                        break
+                    pill_line = clipped
+                else:
+                    avail = max(72, max_chars - used - 1)
+                    pill_line = pill_line[:avail].rstrip()
             blocks.append(pill_line)
             delivered.append(m)
             used += 1 + len(pill_line)
+        if exact and not delivered:
+            return "", []
         return "\n".join(blocks), delivered
 
     header = "MYCELIUM ACTIVE RECALL — Verify scope before applying (ignore if out of scope):"
@@ -2108,7 +2280,8 @@ def _format_context_with_items(
         reasons = ", ".join(m["matched_by"][:3])
         tier_label = str(m.get("tier_label") or "")
         tier_part = f"{tier_label} | " if (tier_label and tier_label != "local") else ""
-        lines = [f"- [{m['entry_id']} | {tier_part}{date_str} | {reasons}] {m['title']}"]
+        heading = f"- [{m['entry_id']} | {tier_part}{date_str} | {reasons}] "
+        lines = [f"{heading}{m['title']}"]
         lines.append(f"  Rule: {m['rule_summary']}")
         res_text = str(m.get("resolution") or "").strip()
         if res_text and res_text != str(m.get("rule_summary") or "").strip():
@@ -2122,12 +2295,20 @@ def _format_context_with_items(
         if len(blocks) > 1 and used + add_len > max_chars:
             break
         if len(blocks) == 1 and used + add_len > max_chars:
-            avail = max(80, max_chars - used - 1)
-            entry_block = entry_block[:avail].rstrip()
+            if exact:
+                clipped = _exact_clip(heading, entry_block, str(m["title"] or ""), max_chars - used - 1)
+                if clipped is None:
+                    break
+                entry_block = clipped
+            else:
+                avail = max(80, max_chars - used - 1)
+                entry_block = entry_block[:avail].rstrip()
         blocks.append(entry_block)
         delivered.append(m)
         used += 1 + len(entry_block)
 
+    if exact and not delivered:
+        return "", []
     return "\n".join(blocks), delivered
 
 
@@ -2152,8 +2333,8 @@ def _open_query_connection(
         return conn, build_info
     except (PermissionError, OSError, sqlite3.OperationalError):
         t0 = time.perf_counter()
-        entries, repo_tree, parse_stats = _parse_living_with_stats(living_dir)
         fp = _source_fingerprints(living_dir)
+        entries, repo_tree, parse_stats = _parse_living_with_stats(living_dir)
         conn = sqlite3.connect(":memory:")
         conn.row_factory = sqlite3.Row
         counts = _populate_connection(conn, entries, fp, repo_tree, parse_stats)
@@ -2209,6 +2390,29 @@ def _load_quarantined_keys(repo_root: Path) -> set[str]:
             if isinstance(ckey, str) and ckey:
                 out.add(ckey.lower())
     return out
+
+
+def excluded_match(
+    eid: str, sid: str, ckey: str, row: Any, cand: dict[str, Any], **extra: Any
+) -> dict[str, Any]:
+    """An already-shown lesson that matched this query, with its reasons.
+
+    Kept apart from the display results and never cut by ``max_results``, so a caller
+    can still tell which already-shown lessons matched (and why) however many new
+    lessons outrank them.
+    """
+    matched_by = list(cand["matched_anchors"])
+    if cand.get("matched_terms", 0) > 0:
+        matched_by.append(f"terms:{cand['matched_terms']}")
+    return {
+        "entry_id": eid,
+        "stable_id": sid,
+        "canonical_key": ckey,
+        "title": row["title"],
+        "rule_summary": row["rule_summary"],
+        "matched_by": matched_by,
+        **extra,
+    }
 
 
 def query_index(
@@ -2445,7 +2649,7 @@ def query_index(
             fts_query = " OR ".join(f'"{t}"' for t in q_terms)
             fts_sql = """
                 SELECT e.*,
-                       -bm25(entries_fts, 3.0, 2.0, 1.0, 2.0, 2.5) AS raw_bm25,
+                       -bm25(entries_fts, {weights}) AS raw_bm25,
                        entries_fts.title AS f_title,
                        entries_fts.rule_summary AS f_rule,
                        entries_fts.body AS f_body,
@@ -2456,7 +2660,7 @@ def query_index(
                 WHERE entries_fts MATCH ?
                 ORDER BY raw_bm25 DESC
                 LIMIT 60
-            """
+            """.format(weights=", ".join(str(w) for w in FTS_BM25_WEIGHTS))
             try:
                 rows = conn.execute(fts_sql, (fts_query,)).fetchall()
             except sqlite3.OperationalError:
@@ -2500,6 +2704,7 @@ def query_index(
         suppressed_excluded = 0
         excluded_matched_ids: list[str] = []
         excluded_matched_keys: list[str] = []
+        excluded_matches: list[dict[str, Any]] = []
         scored: list[dict[str, Any]] = []
         for eid, cand in candidates.items():
             row = cand["row"]
@@ -2537,61 +2742,6 @@ def query_index(
                 or (ckey and ckey.lower() in excluded_lower)
                 or (sid and sid.lower() in excluded_lower)
             )
-            if is_excluded:
-                # Only count entries that would otherwise pass relevance filters as deduped.
-                anchor_score = cand["anchor_score"]
-                bm25_norm = (cand["bm25_score"] / idf_denom) * small_corpus_boost
-                matched_core = cand["matched_core_terms"]
-                if total_entries <= 5 and matched_core >= 2:
-                    bm25_norm = max(bm25_norm, min(2.6, 1.1 * matched_core))
-                matched_title = cand["matched_title_terms"]
-                has_strong = bool(cand["has_core_strong_anchor"])
-                title_bonus = (
-                    0.85 * min(3, matched_title)
-                    if (matched_core >= 2 or matched_title >= 2)
-                    else 0.0
-                )
-                if mode == "anchor":
-                    src_b = (
-                        0.35 if row["source_file"] == "conventions"
-                        else (0.3 if row["source_file"] == "decisions" else 0.0)
-                    )
-                    if cand["matched_anchors"] and (has_strong or (anchor_score + src_b) >= anchor_min_score):
-                        if not (liveness == "missing_target" and not has_strong):
-                            suppressed_excluded += 1
-                            excluded_matched_ids.append(eid)
-                            if ckey:
-                                excluded_matched_keys.append(ckey)
-                else:
-                    qualifies = has_strong or (
-                        (cand["matched_anchors"] and (len(cand["matched_anchors"]) >= 2 or matched_core >= 1))
-                        or matched_core >= 2
-                    )
-                    eff_min = (
-                        max(min_score, 6.8)
-                        if (anchor_score == 0.0 and matched_core == 2 and matched_title <= 1)
-                        else min_score
-                    )
-                    live_pen = 1.5 if liveness == "missing_target" else 0.0
-                    turn_total = (
-                        anchor_score
-                        + bm25_norm * 1.4
-                        + 0.35 * max(0, matched_core - 1)
-                        + (0.7 * max(0, matched_core - 2) if q_terms and matched_core >= len(q_terms) * 0.5 else 0.0)
-                        + title_bonus
-                        + (0.25 if row["source_file"] == "decisions" else 0.0)
-                        - live_pen
-                    )
-                    if qualifies and (
-                        (has_strong and liveness != "missing_target")
-                        or turn_total >= eff_min
-                    ):
-                        suppressed_excluded += 1
-                        excluded_matched_ids.append(eid)
-                        if ckey:
-                            excluded_matched_keys.append(ckey)
-                continue
-
             anchor_score = cand["anchor_score"]
             bm25_score = cand["bm25_score"]
             bm25_norm = (bm25_score / idf_denom) * small_corpus_boost
@@ -2655,6 +2805,16 @@ def query_index(
                 if (not has_strong_anchor or liveness == "missing_target") and total_score < eff_min:
                     continue
 
+            if is_excluded:
+                # Already shown: counted and reported apart, but only past the same
+                # relevance gate a fresh lesson must pass.
+                suppressed_excluded += 1
+                excluded_matched_ids.append(eid)
+                excluded_matches.append(excluded_match(eid, sid, ckey, row, cand))
+                if ckey:
+                    excluded_matched_keys.append(ckey)
+                continue
+
             matched_by = list(cand["matched_anchors"])
             if matched_terms > 0:
                 matched_by.append(f"terms:{matched_terms}")
@@ -2716,6 +2876,7 @@ def query_index(
             "suppressed_excluded": suppressed_excluded,
             "excluded_matched_ids": excluded_matched_ids,
             "excluded_matched_keys": excluded_matched_keys,
+            "excluded_matches": excluded_matches,
             "matches": delivered_top,
             "formatted_context": formatted,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2),
