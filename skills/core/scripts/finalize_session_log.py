@@ -41,6 +41,12 @@ _END_FOOTER_HEADING_RE = re.compile(
 # directly under the end-footer heading: the next session reads the log, and
 # an accepted Stop must not continue the conversation to say it (pattern 53).
 LINEAGE_GAP_PREFIX = "- Lineage gaps: "
+# A turn Stop let end without the .living/ update it asked for (its
+# reflection block released at the repeat cap), recorded the same way. The line
+# ends with a machine marker, so a retry removes only the line Stop wrote and
+# never an agent's own bullet that starts the same way.
+REFLECTION_SKIPPED_PREFIX = "- Reflection skipped: "
+REFLECTION_SKIPPED_MARKER = " <!-- mycelium:stop -->"
 
 
 def _one_line(text: str) -> str:
@@ -79,6 +85,12 @@ def _strip_machine_footers(body: str) -> str:
         generated_files = int(heading.group("files"))
         index += 1
         if index < len(lines) and lines[index].startswith(LINEAGE_GAP_PREFIX):
+            index += 1
+        if (
+            index < len(lines)
+            and lines[index].startswith(REFLECTION_SKIPPED_PREFIX)
+            and lines[index].endswith(REFLECTION_SKIPPED_MARKER)
+        ):
             index += 1
         if generated_files > 0:
             if index < len(lines) and lines[index].startswith("- Modified:"):
@@ -120,6 +132,7 @@ def _completed_log(
     end_time: str,
     changed_paths: list[str],
     lineage_gap: str = "",
+    reflection_skipped: str = "",
 ) -> str:
     if not original.startswith("---\n"):
         raise FrontmatterError("session log is missing opening YAML frontmatter")
@@ -154,6 +167,11 @@ def _completed_log(
     )
     if _one_line(lineage_gap):
         footer += f"{LINEAGE_GAP_PREFIX}{_one_line(lineage_gap)}\n"
+    if _one_line(reflection_skipped):
+        footer += (
+            f"{REFLECTION_SKIPPED_PREFIX}{_one_line(reflection_skipped)}"
+            f"{REFLECTION_SKIPPED_MARKER}\n"
+        )
     if changed_paths:
         names = [Path(path).name for path in changed_paths[:3]]
         summary = ", ".join(names)
@@ -174,6 +192,7 @@ def finalize_session_log(
     end_time: str,
     changed_paths: list[str],
     lineage_gap: str = "",
+    reflection_skipped: str = "",
 ) -> None:
     metadata = log_path.lstat()
     if not stat.S_ISREG(metadata.st_mode):
@@ -197,6 +216,7 @@ def finalize_session_log(
         end_time=end_time,
         changed_paths=changed_paths,
         lineage_gap=lineage_gap,
+        reflection_skipped=reflection_skipped,
     )
 
     temporary_fd, temporary_name = tempfile.mkstemp(
@@ -225,6 +245,8 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--end-time", required=True)
     parser.add_argument("--lineage-gap", default="",
                         help="provenance gap Stop found, recorded in the footer")
+    parser.add_argument("--reflection-skipped", default="",
+                        help="files whose .living/ reflection Stop let the turn skip")
     return parser.parse_args(argv)
 
 
@@ -245,6 +267,7 @@ def main(argv: list[str] | None = None) -> int:
             end_time=args.end_time,
             changed_paths=changed_paths,
             lineage_gap=args.lineage_gap,
+            reflection_skipped=args.reflection_skipped,
         )
     except FrontmatterError as error:
         # One line, no traceback: Stop quotes it verbatim in its block reason.

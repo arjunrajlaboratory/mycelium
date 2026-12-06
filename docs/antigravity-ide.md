@@ -376,6 +376,28 @@ path preflight, durable action records, and late-event rejection protect those
 boundaries. A helper with an uncertain outcome is retained and never silently
 dispatched again. Cancellation, native errors, and exhausted Stop retries leave
 the cycle incomplete. There are at most three requested Stop continuations.
+One exception: when the only thing left is the plain ".living/ not updated"
+block (for example, the user told the agent not to update `.living/`), the
+last allowed Stop accepts, finalizes the session log with a
+`- Reflection skipped:` line, and keeps a note for the next session start
+(removed only once a start has delivered it).
+
+Known limit: Antigravity's Stop has no channel to the user that does not ask
+for another continuation. The adapter answers an accepted Stop with `{}`, and
+its only other answer, `{"decision": "continue", ...}`, requests another
+model turn, so the shared hook's `systemMessage` ("LIVING UPDATE SKIPPED ...")
+is not shown when the turn ends. The note instead reaches the agent at the
+next user turn's `PreInvocation` (the SessionStart context, which asks the
+agent to tell the user), and stays in the finalized session log.
+
+Known limit: the pending note is acknowledged too early on Antigravity. The
+shared SessionStart hook removes it once its output is written, and here that
+output goes to the adapter's `run_hook()` pipe, not to the host. If the
+adapter then fails or times out before it records the context in its native
+state, or the host never delivers the `injectSteps`, the notice is lost (the
+`- Reflection skipped:` line in the session log remains). Deferring the
+acknowledgement to the adapter would mean carrying the note's digest through
+the native state to a point after delivery, which the adapter cannot observe.
 
 Each Stop attempt is journaled before dispatch. The base finalizer writes an
 identity-bound `accepted-stop.json` in that turn's runtime directory only after

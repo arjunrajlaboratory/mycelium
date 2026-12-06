@@ -523,6 +523,41 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
   recorded as an analysis event. Guidance that tells agents to run a helper
   by hand must use the pointer form; vendoring suits only code that analysis
   scripts import (`register_value.py`).
+- **Stop loops.** A Stop block that only the agent can clear by writing
+  something loops forever when the user has told the agent not to write it,
+  and the hosts do not stop it: `stop_hook_active` is set on every retry, and
+  one Codex run took 28 ".living/ not updated" blocks in two minutes. Any
+  such block needs a bound. For `.living/` it is a plain count, kept in
+  `living-block-repeat.tmp` in the session's run directory: the fourth
+  Stop of a transaction accepts whatever changed in between (judging
+  progress by file content took three review rounds and still had holes).
+  A `.living/` update, an accepted Stop, a new work cycle or an abandoned
+  transaction resets it (every removal nonfatal: a directory there must not
+  stop a recovery half-way under `set -e`); a counter whose bytes are not
+  exactly a digit 0..3 and a newline is reset (check the size is 2 bytes
+  and read with a trailing sentinel: command substitution drops NULs and
+  strips extra newlines); a counter that cannot be kept fails closed except
+  on a `stop_hook_active` retry. Only the plain reflection block counts, and
+  only when Stop verified the change set against the session baseline.
+  `living_skip_notice.py` words the warning (why,
+  consequence, what to do) in Python so names are cut by characters: never
+  cut text by bytes in the shell under `LC_ALL=C`. The skip lands in the log
+  footer and in one pending note, `.mycelium/living-update-skipped.json`
+  (the latest skip and a count of earlier ones). SessionStart shows it first,
+  shortened to its budget (a one-line compact notice when the full one does
+  not fit), and removes it only after the context was written, and only if
+  no newer skip replaced it meanwhile: a note dequeued before the emit is
+  lost when the host does not read the output. Known limits: two concurrent
+  SessionStarts can both read the note before either acknowledges it, so
+  both show it (the digest check only keeps the second from removing a newer
+  note); and after a session moves from a checkout whose changes could not be compared, the cap can still release, and the warning then lists only the changes this checkout saw. Antigravity shows the user nothing when a turn ends, so there the
+  next turn's PreInvocation carries it. `codex exec` (0.172.0) does not show
+  a Stop `systemMessage` either, in `--json` or the terminal, so there the
+  user learns of a skip only from the next session's agent; the TUI and
+  app are unchecked (they need trusted hooks). Antigravity's adapter also
+  re-sends the SessionStart context at every PreInvocation of the turn, so
+  the notice repeats once per model call in that one turn. To reproduce live, tell the agent
+  "edit X, do not touch `.living/`" and count the blocks.
 - **Worktree guards.** Some agent setups refuse shell commands that run `git`
   against another directory, or heredocs that mention git. Put the steps in a
   scratch script and run that.

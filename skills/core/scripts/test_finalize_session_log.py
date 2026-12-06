@@ -473,3 +473,51 @@ def test_a_lineage_gap_is_one_footer_line_and_a_retry_replaces_it(tmp_path, file
     assert "- Lineage gaps:" not in path.read_text()
     if files:
         assert path.read_text().count("### Files Modified") == 1
+
+
+@pytest.mark.parametrize("gap", ["", "LINEAGE GAP: 1 data command(s)"])
+@pytest.mark.parametrize("files", [[], ["src/a.py"]])
+def test_a_skipped_reflection_is_one_footer_line_and_a_retry_replaces_it(tmp_path, files, gap):
+    path = tmp_path / "session.md"
+    _log(path)
+
+    def finalize(skipped):
+        MODULE.finalize_session_log(
+            path, ended="2026-08-01T18:42:00-0400", duration_minutes=7,
+            files_changed=len(files), end_time="18:42", changed_paths=files,
+            lineage_gap=gap, reflection_skipped=skipped)
+
+    finalize("Stop asked 3 times\nfor a.py")
+    first = path.read_text()
+    assert "- Reflection skipped: Stop asked 3 times for a.py <!-- mycelium:stop -->\n" in first
+    finalize("Stop asked 3 times for b.py")
+    again = path.read_text()
+    assert again.count("- Reflection skipped:") == 1 and "b.py" in again
+    assert again.count("Session ended") == 1
+    finalize("")
+    assert "- Reflection skipped:" not in path.read_text()
+    if files:
+        assert path.read_text().count("### Files Modified") == 1
+
+
+def test_an_authored_reflection_bullet_after_a_zero_file_footer_survives(tmp_path):
+    path = tmp_path / "session.md"
+    _log(path)
+
+    def finalize(skipped):
+        MODULE.finalize_session_log(
+            path, ended="2026-08-01T18:42:00-0400", duration_minutes=7,
+            files_changed=0, end_time="18:42", changed_paths=[], reflection_skipped=skipped)
+
+    finalize("")
+    path.write_text(path.read_text() + "- Reflection skipped: my own note on why\n")
+    finalize("Stop asked 3 times")
+    finalize("")
+    text = path.read_text()
+    assert "- Reflection skipped: my own note on why\n" in text
+    assert "Stop asked 3 times" not in text
+    finalize("Stop asked 3 times")
+    finalize("Stop asked 3 times again")
+    text = path.read_text()
+    assert "my own note on why" in text
+    assert text.count("Stop asked 3 times") == 1 and "again" in text

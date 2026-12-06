@@ -555,3 +555,59 @@ def test_real_cli_verified_command_reaches_lineage_and_one_accepted_receipt(tmp_
     assert receipt["host"] == ag.CLI_HOST and receipt["status"] == "accepted"
     assert len(list((repo / ".living/log/data-lineage").glob("*.json"))) == 1
     assert cli_host("Stop", stop(payload, executionNum=1)) == {}
+
+
+def test_real_cli_stuck_living_loop_ends_accepted_on_the_last_allowed_stop(tmp_path, monkeypatch):
+    """An agent that will not update .living/ (the user said not to) is blocked on
+    every Stop the adapter allows, and the last allowed Stop is accepted with the
+    skip recorded instead of leaving the turn incomplete."""
+    monkeypatch.setenv("PATH", str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    monkeypatch.delenv(ag.NO_CONTINUATION_ENV, raising=False)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    repo = tmp_path / "research"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / ".living").mkdir()
+    for name in ("learnings", "decisions", "conventions"):
+        (repo / f".living/{name}.md").write_text(f"# {name}\n")
+    (repo / ".gitignore").write_text(".mycelium/\n")
+    (repo / "data.csv").write_text("x\n1\n")
+    (repo / "analysis.py").write_text("rows = open('data.csv').read().splitlines()\n"
+                                      "open('out.csv', 'w').write('n\\n%d\\n' % len(rows))\n")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=Test", "-c",
+                    "user.email=test@example.invalid", "commit", "-qm", "fixture"], check=True)
+    payload = native_payload(home, repo, CLI_ROOT)
+    cli_host("PreInvocation", payload)
+    run = repo / ".mycelium/run" / ag.CLI_HOST / f"{CID}-turn-0"
+    db = CliStore(home)
+    try:
+        db.put(5, command_payload(str(repo), command="python3 analysis.py"))
+        subprocess.run([sys.executable, "analysis.py"], cwd=repo, check=True)
+        append(Path(payload["transcriptPath"]), step_index=5, source="MODEL", type="GENERIC", status="DONE")
+        cli_host("PostToolUse", cmd(payload, command="python3 analysis.py"))
+    finally:
+        db.close()
+    message = cli_host("PreInvocation", dict(payload, initialNumSteps=6))["injectSteps"][0]["ephemeralMessage"]
+    append(Path(payload["transcriptPath"]), step_index=6, source="SYSTEM_SDK", type="EPHEMERAL_MESSAGE",
+           status="DONE", content=message)
+    for attempt in range(ag.MAX_STOP_RETRIES):
+        result = cli_host("Stop", stop(payload, executionNum=attempt))
+        assert result.get("decision") == "continue", result
+        assert ".living/ not updated" in result["reason"] and "out.csv" in result["reason"]
+    assert cli_host("Stop", stop(payload, executionNum=ag.MAX_STOP_RETRIES)) == {}
+    assert cli_state(repo)["status"] == "accepted"
+    assert json.loads((run / "accepted-stop.json").read_text())["status"] == "accepted"
+    assert "out.csv" in (repo / ".mycelium/living-update-skipped.json").read_text()
+    assert (repo / ".living/learnings.md").read_text() == "# learnings\n"
+    # Antigravity's Stop shows the user nothing on acceptance (the adapter
+    # answers `{}`; its only other answer asks for another continuation), so
+    # the skip reaches the agent at the next user turn, to tell the user.
+    append(Path(payload["transcriptPath"]), step_index=20, source="USER_EXPLICIT", type="USER_INPUT",
+           status="DONE")
+    shown = cli_host("PreInvocation", dict(payload, initialNumSteps=21))["injectSteps"][0]["ephemeralMessage"]
+    assert "LIVING UPDATE SKIPPED" in shown and "out.csv" in shown
+    assert not (repo / ".mycelium/living-update-skipped.json").exists()

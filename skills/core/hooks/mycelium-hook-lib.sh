@@ -1454,7 +1454,8 @@ mycelium_note_recovered_work() {
   [[ ! -d "$reminder" || -L "$reminder" ]] || return 1
   stamp=$(head -n 1 "$STATE_DIR/session-start-ts.tmp" 2>/dev/null || true)
   [[ "$stamp" =~ ^[0-9]{1,18}$ ]] || stamp=$(date +%s)
-  rm -f "$STATE_DIR/living-reminder-baseline.json" 2>/dev/null || true
+  rm -f "$STATE_DIR/living-reminder-baseline.json" "$STATE_DIR/living-block-repeat.tmp" \
+    2>/dev/null || true
   mycelium_clear_protocol_shown
   temp=$(mktemp "$STATE_DIR/.mycelium-reminded.XXXXXX" 2>/dev/null) || return 1
   if printf '%s\n' "$stamp" > "$temp" && mv -f "$temp" "$reminder" 2>/dev/null; then
@@ -1475,6 +1476,9 @@ mycelium_start_work_cycle() {
   local baseline_file="$STATE_DIR/living-reminder-baseline.json"
   local status=0
   mycelium_clear_protocol_shown
+  # A new cycle owes its own reflection: Stop's count of ".living/ not
+  # updated" blocks (mycelium-stop-check.sh) starts again.
+  rm -f "$STATE_DIR/living-block-repeat.tmp" 2>/dev/null || true
   if [[ -f "$helper" ]]; then
     python3 "$helper" living-snapshot \
       --repo-root "$repo_root" \

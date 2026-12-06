@@ -302,6 +302,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Stop no longer blocks forever when `.living/` is not updated.** Only a
+  `.living/` update lifted the ".living/ not updated" block, so an agent the
+  user had told not to write `.living/` (or whose write a permission prompt
+  or sandbox refused) was blocked on every Stop (28 times in two minutes in
+  one Codex run). Now Stop gives that block at most three times per turn's
+  transaction, whatever changes in between; the fourth Stop accepts. The
+  user is told why (the turn's changed files were not recorded after three
+  reminders, and the usual causes), what it costs (later sessions will not
+  know what the turn learned) and what to do (ask the agent to record it, or
+  nothing if it was intended), at once where the host shows a Stop
+  `systemMessage` (Claude Code; not `codex exec`, which prints only
+  "hook: Stop Completed", nor Antigravity) and again at the next session start
+  (one pending note: the latest skip and how many earlier ones it replaced,
+  removed only after SessionStart delivered it). The session log footer
+  marks the turn (`- Reflection skipped:`); nothing is written into the
+  knowledge files. A `.living/` update, an accepted Stop, a new work cycle
+  or an abandoned transaction resets the count, `stop_hook_active` alone
+  still never lets a Stop through, and only a change set Stop verified
+  against the session baseline is released: every other block (no baseline,
+  a failed change comparison, work a hook could not record, a busy lock)
+  never is. Known limit: after a session moves from a checkout whose changes could not be compared, the cap can still release, and the warning then lists only the changes this checkout saw. The block now
+  says that an agent asked not to update `.living/` should say so and end
+  its turn. On Antigravity the last Stop the adapter allows is accepted the
+  same way, instead of leaving the turn incomplete; Antigravity shows nothing
+  to the user when a turn ends, so the agent is told at the next user turn.
 - **The post-action protocol now reaches the agent after an edit.** An edit
   opened the work cycle, so when the agent then ran its analysis, the
   post-action hook decided the cycle was already open and stayed silent. In
