@@ -263,9 +263,9 @@ hook, filesystem, or lifecycle boundaries.
       exactly a digit 0..3 and a newline is reset, one that cannot be kept
       keeps blocking except on a `stop_hook_active` retry, and only a change
       set verified against the session baseline is released (never a missing
-      baseline, failed comparison, moved-from checkout that could not be
-      compared, unrecorded work or busy lock). A tight SessionStart budget
-      shows a compact notice rather than none.
+      baseline, failed comparison, unrecorded work or busy lock). A tight
+      SessionStart budget shows a compact notice rather than none. Known
+      limit: after a session moves from a checkout whose changes could not be compared, the cap can still release, and the warning then lists only the changes this checkout saw.
 - [ ] An accepted Stop emits only `systemMessage`, on every host, and never
       `additionalContext`. On Claude, `hookSpecificOutput.additionalContext`
       on a Stop continues the conversation like a block. A provenance gap

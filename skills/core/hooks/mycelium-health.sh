@@ -292,8 +292,7 @@ if [ -f "$ACTIVE_LOG_FILE" ]; then
     rm -f "$STATE_DIR/mycelium-reminded.tmp"
     # Never fatal, as at an accepted Stop: a directory here must not stop
     # the recovery half-way.
-    rm -f "$STATE_DIR/living-block-repeat.tmp" "$STATE_DIR/living-repeat-held.tmp" \
-      2>/dev/null || true
+    rm -f "$STATE_DIR/living-block-repeat.tmp" 2>/dev/null || true
     rm -f "$STATE_DIR/mycelium-session-activity.tmp"
     # mycelium-unrecorded-events.tmp is kept: it is the only record of work
     # a hook could not record, and the replacement transaction's Stop takes

@@ -786,16 +786,7 @@ if [[ -f "$MOVED_CHANGES_FILE" && ! -L "$MOVED_CHANGES_FILE" ]]; then
   fi
   _MOVED_MSG="MOVED SESSION: this session moved here from another checkout of this repository. ${_MOVED_COUNT:-0} project file(s) changed there after it started, or still owed reflection, and are not in the counts above: ${_MOVED_NAMES}${_MOVED_MORE}. Triage them if they are this session's work."
   UNRECORDED_MSG="${UNRECORDED_MSG:+$UNRECORDED_MSG }$_MOVED_MSG"
-  # Changes that checkout could not compare stay unknown after this Stop
-  # consumes the record: hold the repeat cap off (living-repeat-held.tmp)
-  # until .living/ is updated or the transaction ends. Keep the record if
-  # the hold cannot be written as a plain file.
-  _MOVED_HELD="$STATE_DIR/living-repeat-held.tmp"
-  if ! LC_ALL=C grep -q ' (could not compare with ' "$MOVED_CHANGES_FILE" 2>/dev/null \
-    || { [[ ! -L "$_MOVED_HELD" ]] && { [[ ! -e "$_MOVED_HELD" ]] || [[ -f "$_MOVED_HELD" ]]; } \
-         && : > "$_MOVED_HELD" 2>/dev/null; }; then
-    rm -f "$MOVED_CHANGES_FILE"
-  fi
+  rm -f "$MOVED_CHANGES_FILE"
 fi
 # The file now holds only the UNRECORDED_KEPT bytes (generation
 # UNRECORDED_KEPT_GEN) of the lineage and read records this Stop reports.
@@ -973,7 +964,7 @@ mycelium_cleanup_accepted_scoped_state() {
   rm -f "$STATE_DIR/handoff-check-blocked.tmp" "$STATE_DIR/.last-session.snapshot" \
     "$STATE_DIR/.last-session.fallback" "$STATE_DIR/zero-change-asked.tmp" \
     "$STATE_DIR/unrecorded-work-pending.tmp" "$STATE_DIR/$MYCELIUM_PROTOCOL_SHOWN_NAME" \
-    "$STATE_DIR/living-block-repeat.tmp" "$STATE_DIR/living-repeat-held.tmp" 2>/dev/null || true
+    "$STATE_DIR/living-block-repeat.tmp" 2>/dev/null || true
   if [[ "${MYCELIUM_SESSION_SCOPED:-false}" != true \
     || "$STATE_DIR" == "$MYCELIUM_SHARED_STATE_DIR" ]]; then
     return 0
@@ -1082,8 +1073,11 @@ mycelium_block_for_zero_change() {
 # by a turn interrupted between blocks can release a later turn of the same
 # transaction early; that is accepted, since the release is always reported.
 # Only the plain block of a verified change set counts: a failed comparison,
-# unrecorded-work evidence, a moved-from checkout that could not be compared
-# and every other STOP BLOCKED reason are never released. A counter that
+# unrecorded-work evidence and every other STOP BLOCKED reason are never
+# released. A moved-from checkout's record blocks only the Stop that consumes
+# it (UNRECORDED_MSG, not counted); later plain blocks count, so the cap can
+# release a turn whose source checkout could not be compared, and the
+# warning then names only what this checkout saw. A counter that
 # cannot be read or written keeps blocking, except that the host's own retry
 # (stop_hook_active) then releases, so it cannot loop forever. On the
 # Antigravity adapter's last allowed Stop (MYCELIUM_STOP_NO_CONTINUATION) a
@@ -1093,21 +1087,16 @@ REPEAT_RELEASED=false
 REPEAT_SUMMARY=""
 REPEAT_MESSAGE=""
 mycelium_living_repeat_marker() { printf '%s\n' "$STATE_DIR/living-block-repeat.tmp"; }
-# Called on a .living/ update: also lifts the hold a moved-from checkout's
-# failed comparison put on the cap (living-repeat-held.tmp).
 mycelium_clear_living_repeat() {
-  rm -f "$(mycelium_living_repeat_marker)" "$STATE_DIR/living-repeat-held.tmp" \
-    2>/dev/null || true
+  rm -f "$(mycelium_living_repeat_marker)" 2>/dev/null || true
 }
 # mycelium_living_repeat_eligible: this is the plain reflection block, with
 # the change set compared against the session baseline (not an mtime guess,
 # so never on the activity-only path of a Stop with no transaction) and no
-# evidence of work a hook could not record or a checkout it could not compare.
+# evidence of work a hook could not record.
 mycelium_living_repeat_eligible() {
   [[ "${SESSION_CHANGES_KNOWN:-0}" == 1 ]] || return 1
   [[ "${COLLECT_FAILED:-0}" == 0 && -z "${UNRECORDED_MSG:-}" ]] || return 1
-  [[ ! -e "$STATE_DIR/living-repeat-held.tmp" && ! -L "$STATE_DIR/living-repeat-held.tmp" ]] \
-    || return 1
   [[ ! -e "$MYCELIUM_UNRECORDED_WORK_MARKER" && ! -L "$MYCELIUM_UNRECORDED_WORK_MARKER" ]]
 }
 # mycelium_living_repeat_hint: the block's way out for an agent told not to
@@ -1138,18 +1127,21 @@ mycelium_living_repeat_release() {
 # updated" Stop. Returns 0 (setting REPEAT_RELEASED) when this Stop is let
 # through; otherwise counts this block and returns 1.
 mycelium_living_repeat_released() {
-  local paths="$1" marker="" line="" count=0 usable=false temp=""
+  local paths="$1" marker="" line="" size="" count=0 usable=false temp=""
   mycelium_living_repeat_eligible || return 1
   marker=$(mycelium_living_repeat_marker)
   if mycelium_is_plain_state_file_slot "$STATE_DIR" "$marker"; then
     if [[ ! -e "$marker" ]]; then
       usable=true
-    elif [[ -f "$marker" ]] && line=$(head -c 64 "$marker" 2>/dev/null && printf x); then
+    elif [[ -f "$marker" ]] && size=$(wc -c < "$marker" 2>/dev/null); then
       usable=true
       # Only the bytes the writer emits, one digit 0..CAP and a newline, are
-      # trusted (the trailing x keeps command substitution from stripping
-      # extra newlines); anything else resets the count.
-      if [[ "$line" == [0-9]$'\n'x ]] && (( ${line:0:1} <= MYCELIUM_LIVING_REPEAT_CAP )); then
+      # trusted; anything else resets the count. Command substitution drops
+      # NULs and strips trailing newlines, so the size must be exactly 2 and
+      # the read carries a trailing x.
+      size=${size//[!0-9]/}
+      if [[ "$size" == 2 ]] && line=$(head -c 2 "$marker" 2>/dev/null && printf x) \
+        && [[ "$line" == [0-9]$'\n'x ]] && (( ${line:0:1} <= MYCELIUM_LIVING_REPEAT_CAP )); then
         count=${line:0:1}
       fi
     fi

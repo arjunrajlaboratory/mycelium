@@ -321,8 +321,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or an abandoned transaction resets the count, `stop_hook_active` alone
   still never lets a Stop through, and only a change set Stop verified
   against the session baseline is released: every other block (no baseline,
-  a failed change comparison, a moved-from checkout that could not be
-  compared, work a hook could not record, a busy lock) never is. The block now
+  a failed change comparison, work a hook could not record, a busy lock)
+  never is. Known limit: after a session moves from a checkout whose changes could not be compared, the cap can still release, and the warning then lists only the changes this checkout saw. The block now
   says that an agent asked not to update `.living/` should say so and end
   its turn. On Antigravity the last Stop the adapter allows is accepted the
   same way, instead of leaving the turn incomplete; Antigravity shows nothing

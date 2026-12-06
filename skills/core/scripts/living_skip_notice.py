@@ -169,8 +169,9 @@ def session_start(path: Path, max_chars: int) -> tuple[str, str]:
             files = (f" ({'the latest: ' if earlier else ''}{count} "
                      f"file{'' if count == '1' else 's'})" if count else "")
             turns = f"{earlier + 1} earlier turns'" if earlier else "an earlier turn's"
-            text = (f"{HEADING}: {turns} changes were not recorded in .living/{files}; "
-                    "ask the agent to record them if that was not intended.")
+            text = (f"{HEADING} (tell the user): {turns} changes were not recorded in "
+                    f".living/{files}. If that was not intended, they can ask you to record "
+                    "them.")
             if len(text) > max_chars - 100:
                 return "", ""
         elif len(latest) > room:

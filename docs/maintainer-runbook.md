@@ -527,14 +527,12 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
   A `.living/` update, an accepted Stop, a new work cycle or an abandoned
   transaction resets it (every removal nonfatal: a directory there must not
   stop a recovery half-way under `set -e`); a counter whose bytes are not
-  exactly a digit 0..3 and a newline is reset (read it with a trailing
-  sentinel, since command substitution strips extra newlines); a counter
-  that cannot be kept fails closed except on a `stop_hook_active` retry.
-  Only the plain reflection block counts, and only when Stop verified the
-  change set against the session baseline; a moved-from checkout that could
-  not be compared holds the cap off (`living-repeat-held.tmp`) until
-  `.living/` is updated or the transaction ends, since the first Stop
-  consumes its record. `living_skip_notice.py` words the warning (why,
+  exactly a digit 0..3 and a newline is reset (check the size is 2 bytes
+  and read with a trailing sentinel: command substitution drops NULs and
+  strips extra newlines); a counter that cannot be kept fails closed except
+  on a `stop_hook_active` retry. Only the plain reflection block counts, and
+  only when Stop verified the change set against the session baseline.
+  `living_skip_notice.py` words the warning (why,
   consequence, what to do) in Python so names are cut by characters: never
   cut text by bytes in the shell under `LC_ALL=C`. The skip lands in the log
   footer and in one pending note, `.mycelium/living-update-skipped.json`
@@ -542,10 +540,10 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
   shortened to its budget (a one-line compact notice when the full one does
   not fit), and removes it only after the context was written, and only if
   no newer skip replaced it meanwhile: a note dequeued before the emit is
-  lost when the host does not read the output. Known limit: two concurrent
+  lost when the host does not read the output. Known limits: two concurrent
   SessionStarts can both read the note before either acknowledges it, so
-  both show it; the digest check only keeps the second from removing a newer
-  note. Antigravity shows the user nothing when a turn ends, so there the
+  both show it (the digest check only keeps the second from removing a newer
+  note); and after a session moves from a checkout whose changes could not be compared, the cap can still release, and the warning then lists only the changes this checkout saw. Antigravity shows the user nothing when a turn ends, so there the
   next turn's PreInvocation carries it. `codex exec` (0.172.0) does not show
   a Stop `systemMessage` either, in `--json` or the terminal, so there the
   user learns of a skip only from the next session's agent; the TUI and
