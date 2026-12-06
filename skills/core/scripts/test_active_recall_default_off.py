@@ -437,3 +437,36 @@ def test_nested_cwd_does_not_steer_the_codex_dispatcher(repo: Path, tmp_path: Pa
     res = _run_plugin_hook("mycelium-active-recall.sh", repo, _nested_cwd_payload(repo, other, "codex-nested"))
     assert res.returncode == 0, res.stderr
     assert "L-1" in res.stdout
+
+
+def test_install_hooks_puts_the_choice_back_when_the_write_fails_after_replacing_it(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The opt-in can be visible before the write reports a failure (the
+    # directory sync); a failed install must not leave it behind.
+    real_record = ar.record_repo_choice
+
+    def replaced_then_failed(repo_root, *, enabled):
+        real_record(repo_root, enabled=enabled)
+        raise OSError("directory sync failed")
+
+    monkeypatch.setattr(ar, "record_repo_choice", replaced_then_failed)
+    with pytest.raises(OSError, match="directory sync"):
+        ar.install_hooks(repo)
+    assert not _choice_path(repo).exists()
+    assert not (repo / ".claude" / "settings.local.json").exists()
+
+
+def test_a_nested_cwd_alone_is_not_taken_as_the_session_folder(repo: Path, tmp_path: Path) -> None:
+    # No top-level cwd: the router falls back to the hook's own directory (the
+    # opted-in project), so a lone nested cwd must not steer either fast path.
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    _set_choice(repo, True)
+    other = tmp_path / "other-project"
+    (other / ".living").mkdir(parents=True)
+    payload = {"hook_event_name": "UserPromptSubmit", "session_id": "s-nested-only",
+               "tool_input": {"cwd": str(other)}, "prompt": PROMPT}
+    assert "L-1" in _run_hook(payload, repo, enable_recall=None).stdout
+    res = _run_plugin_hook("mycelium-active-recall.sh", repo, {**payload, "session_id": "codex-nested-only"})
+    assert res.returncode == 0, res.stderr
+    assert "L-1" in res.stdout

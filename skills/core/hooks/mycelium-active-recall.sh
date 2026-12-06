@@ -142,10 +142,20 @@ _repo_opted_out() {
   done
   return 1
 }
-# A payload with more than one "cwd" key (one nested in tool_input or
-# tool_response may come first) is left to the router, which reads the
-# top-level field.
-if [[ "$INPUT" =~ \"cwd\".*\"cwd\" ]]; then
+# _cwd_is_top_level: the payload's only "cwd" key sits directly in the top
+# object (one more `{` than `}` before it). A nested one, alone or beside a
+# top-level one, is left to the router, which reads the top-level field or
+# falls back to the hook's directory.
+_cwd_is_top_level() {
+  local prefix opens closes
+  [[ "$INPUT" =~ \"cwd\".*\"cwd\" ]] && return 1
+  prefix="${INPUT%%\"cwd\"*}"
+  [[ "$prefix" != "$INPUT" ]] || return 1
+  opens="${prefix//[^\{]/}"
+  closes="${prefix//[^\}]/}"
+  (( ${#opens} - ${#closes} == 1 ))
+}
+if [[ "$INPUT" =~ \"cwd\" ]] && ! _cwd_is_top_level; then
   :
 elif [[ "$INPUT" =~ \"cwd\"[[:space:]]*:[[:space:]]*\"([^\"\\]+)\" ]]; then
   if [[ -d "${BASH_REMATCH[1]}" ]] && _repo_opted_out "${BASH_REMATCH[1]}"; then

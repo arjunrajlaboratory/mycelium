@@ -3463,11 +3463,21 @@ def install_hooks(repo_root: Path, hooks_dir: Path | None = None) -> dict[str, A
     settings_before = (
         settings_path.read_bytes() if settings_path.is_file() and not settings_path.is_symlink() else None
     )
+    choice_before = choice_path.read_bytes() if choice_path.is_file() and not choice_path.is_symlink() else None
     apply_settings()
     if opt_back_in:
         try:
             record_repo_choice(repo_root, enabled=True)
         except BaseException:
+            # The write can fail after the new choice is already visible (the
+            # directory sync), so the previous choice is put back as well.
+            try:
+                if choice_before is None:
+                    choice_path.unlink(missing_ok=True)
+                else:
+                    atomic_write_text(choice_path, choice_before.decode("utf-8", errors="replace"), root=repo_root)
+            except Exception:
+                pass
             try:
                 with durable_path_lock(settings_path, root=repo_root):
                     if settings_before is None:
