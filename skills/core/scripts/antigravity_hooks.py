@@ -282,11 +282,16 @@ def _physical_place(raw, roots):
         ancestor = parent
 
 
-def _enclosing_walkers(inner, relative, roots):
+def _enclosing_walkers(inner, relative, roots, inner_walks):
     """The other roots around ``inner`` whose `.mycelium/io/scope` `root` lines bring
     ``inner/relative`` into their walk, which otherwise skips a nested checkout. Lines are
     compared case- and normalization-folded, as the walk spells them on a folding volume, so a
-    root is never left out for a spelling: an extra root only makes a command `shared`."""
+    root is never left out for a spelling: an extra root only makes a command `shared`.
+
+    A line at the nested root walks what the nested root walks (``inner_walks``): the walk
+    skips the same protected folders below it. A line that starts inside the nested root
+    starts the walk there, so `root Model/.living` walks that folder's files although the
+    nested root never does."""
     import unicodedata
     import io_observer
 
@@ -301,12 +306,13 @@ def _enclosing_walkers(inner, relative, roots):
             continue
         if other == inner:
             continue
-        target = folded(nested / relative)
+        target, depth = folded(nested / relative), len(nested.parts)
         try:
             _, extra = io_observer._scope_overrides(Path(other))
         except (OSError, ValueError):
             extra = []
-        if any(target[:len(line)] == line for line in map(folded, extra)):
+        if any(target[:len(line)] == line and (inner_walks or len(line) > depth)
+               for line in map(folded, extra)):
             walkers.append(other)
     return walkers
 
@@ -345,9 +351,8 @@ def observed_edit_roots(raw, roots):
         linked = _hard_linked(str(place[0] / place[1]) if place else os.path.realpath(raw))
     except (OSError, ValueError, RecursionError):
         linked = True
-    if not linked and place is not None and place[0] in observed:
-        # Only what the nested root walks: the outer walk skips the same protected names.
-        for other in _enclosing_walkers(place[0], place[1], roots):
+    if not linked and place is not None:
+        for other in _enclosing_walkers(place[0], place[1], roots, place[0] in observed):
             observed.setdefault(other, (str(place[0] / place[1]), False))
     if linked:
         # The root it lands in first: PreToolUse opens intervals in this order, within its bound.
@@ -1613,10 +1618,10 @@ def _dispatch(event, payload, plugin_root, host):
                                          tool_response={"success": True}), step_index)
                 target = observed_target(found, step_index)
                 if target is not None:
-                    # Only a direct path may vouch for other paths, be hashed or be linted.
+                    # Only a direct path may vouch for other paths or be hashed.
                     observe_edit(step_index, target[0], single_path=target[1], bytes_unknown=not target[1])
-                    if target[1]:
-                        lint_edit(step_index, target[0])
+                if relative is not None and not edit_unobserved(root, relative):
+                    lint_edit(step_index, found["path"])  # as `edit_target` lints it: exact spelling
 
             def recover_app_edits(scan):
                 """One shared-tracker batch for this root's verified, not yet recorded native edits.
@@ -2196,7 +2201,7 @@ def _dispatch(event, payload, plugin_root, host):
                         save()
                         complete_commands()
                 elif name in EDITS and not payload.get("error") and step.get("status") == "DONE":
-                    raw = args["TargetFile"]
+                    raw, relative = args["TargetFile"], None
                     if contained_root(raw, roots) == root:  # credit follows the exact spelling
                         relative = Path(raw).relative_to(root)
                         remember_edit(boundary, raw)
@@ -2206,8 +2211,8 @@ def _dispatch(event, payload, plugin_root, host):
                     target = observed_edit_roots(raw, roots).get(root)
                     if target is not None:
                         observe_edit(boundary, target[0], bytes_unknown=not target[1])
-                        if target[1]:  # only a direct path is linted
-                            lint_edit(boundary, target[0])
+                    if relative is not None and not edit_unobserved(root, relative):
+                        lint_edit(boundary, raw)  # the exact spelling only, never through a link
                 elif name == "view_file" and not payload.get("error"):
                     data.update(tool_name="Read", tool_input={"file_path": args["AbsolutePath"]}, tool_response={})
                     hooks = ["mycelium-read-tracker.sh"]

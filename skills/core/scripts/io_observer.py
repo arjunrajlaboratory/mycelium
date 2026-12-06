@@ -3157,7 +3157,7 @@ def _edit_referent(raw: str, root_real: str) -> dict[str, Any]:
     outside` when it resolved outside, `edit-target-unknown` otherwise."""
     try:
         real = os.path.realpath(raw)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {"path": None, "reason": "edit-target-unknown"}
     prefix = root_real.rstrip(os.sep) + os.sep
     if real.startswith(prefix):

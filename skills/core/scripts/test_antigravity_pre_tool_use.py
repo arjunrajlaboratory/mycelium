@@ -2537,8 +2537,11 @@ def test_edit_in_a_nested_root_is_also_observed_by_an_outer_root_whose_scope_wal
     (outer / ".mycelium/io/scope").write_text("root Model\n")
     assert observed(inner / "other/x.csv") == {
         inner: (str(inner / "other/x.csv"), True), outer: (str(inner / "other/x.csv"), False)}
-    # Neither walk lists the nested root's own `.living`.
+    # Neither walk lists the nested root's own `.living`...
     assert observed(inner / ".living/notes.md") == {}
+    # ...unless the outer line starts inside it: the walk starts there.
+    (outer / ".mycelium/io/scope").write_text("root Model/.living\n")
+    assert observed(inner / ".living/notes.md") == {outer: (str(inner / ".living/notes.md"), False)}
     if (outer / "model").exists():  # a case-insensitive volume
         (outer / ".mycelium/io/scope").write_text("root model/DATA\n")
         assert observed(outer / "model/data/x.csv") == {inner: (target, False), outer: (target, False)}
@@ -2554,3 +2557,56 @@ def test_edit_placement_survives_a_symlink_chain_realpath_cannot_resolve(tmp_pat
     monkeypatch.setattr(ag.os.path, "realpath", too_deep)
     raw = str(root / "link/x.csv")
     assert ag.observed_edit_roots(raw, [root]) == {root: (raw, False)}
+
+
+@pytest.mark.parametrize("app", [False, True], ids=["ide", "app-callback"])
+def test_edit_lint_follows_the_exact_spelling_as_before(project, monkeypatch, app):
+    """Auto-lint keeps main's eligibility: an exact, link-free spelling under the root is linted
+    even when the file has other names (`edit_target` lints it so at the next PreInvocation
+    too); a path through a link is never linted."""
+    import auto_lint
+    home, repo = project
+    monkeypatch.setattr(auto_lint, "linter_opted_in", lambda *args, **kwargs: True)
+    linted = []
+    real_run_hook = ag.run_hook
+
+    def recording(name, data, *args, **kwargs):
+        if name == "mycelium-auto-lint.sh":
+            linted.append(data["tool_input"]["file_path"])
+            return {}
+        return real_run_hook(name, data, *args, **kwargs)
+    monkeypatch.setattr(ag, "run_hook", recording)
+    (repo / "code").mkdir()
+    (repo / "code/fit.py").write_text("x = 1\n")
+    os.link(repo / "code/fit.py", home / "fit-elsewhere.py")
+    (repo / "link").symlink_to("code", target_is_directory=True)
+    edits = {2: repo / "code/fit.py", 3: repo / "link/fit.py"}
+    if app:
+        from test_antigravity_app import CID as APP_CID
+        from test_antigravity_app_native import Store, edit_args, edit_payload
+        _, payload = native(home, repo, parts=APP_ROOT, cid=APP_CID)
+        ag.dispatch("PreInvocation", payload, host=ag.APP_HOST)
+        db = Store(home)
+        try:
+            for step, path in edits.items():
+                call = {"stepIdx": step, "toolCall": {"name": "write_file", "args": edit_args(str(path))}}
+                db.put(step, edit_payload(str(path), step=step))
+                ag.dispatch("PostToolUse", dict(payload, error="", **call), host=ag.APP_HOST)
+        finally:
+            db.close()
+    else:
+        transcript, payload = native(home, repo)
+        ag.dispatch("PreInvocation", payload)
+        for step, path in edits.items():
+            append(transcript, step_index=step, source="MODEL", type="CODE_ACTION", status="DONE")
+            edit = {"stepIdx": step, "toolCall": {"name": "write_to_file", "args": {"TargetFile": str(path)}}}
+            ag.dispatch("PostToolUse", dict(payload, error="", **edit))
+    assert linted == [str(repo / "code/fit.py")]
+
+
+def test_edit_referent_survives_a_symlink_chain_realpath_cannot_resolve(monkeypatch, tmp_path):
+    def too_deep(path, *args, **kwargs):
+        raise RecursionError("maximum recursion depth exceeded")
+    monkeypatch.setattr(io.os.path, "realpath", too_deep)
+    assert io._edit_referent(str(tmp_path / "link/x.csv"), str(tmp_path)) == {
+        "path": None, "reason": "edit-target-unknown"}
