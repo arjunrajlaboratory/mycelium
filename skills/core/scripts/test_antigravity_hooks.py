@@ -288,3 +288,21 @@ def test_post_action_context_is_acknowledged_before_the_negative_neighbor(native
     post["toolCall"]["args"]["CommandLine"] = 'env -S "echo prefix" python3 analysis.py'
     ag.dispatch("PostToolUse", post)
     assert "POST-ACTION-MARKER" not in json.dumps(ag.dispatch("PreInvocation", dict(p, initialNumSteps=7)))
+
+
+def test_startup_hook_uses_bounded_startup_timeout_and_kill_group(native, monkeypatch):
+    repo, _transcript, payload, _calls = native
+    recorded: list[dict] = []
+
+    def spy_run_hook(name, data, root, plugin, **kwargs):
+        recorded.append({"name": name, **kwargs})
+        if name == "mycelium-health.sh":
+            return {"hookSpecificOutput": {"additionalContext": "NATIVE-START"}}
+        return {}
+
+    monkeypatch.setattr(ag, "run_hook", spy_run_hook)
+    ag.dispatch("PreInvocation", payload)
+    health_calls = [c for c in recorded if c["name"] == "mycelium-health.sh"]
+    assert len(health_calls) == 1
+    assert 12 < health_calls[0]["timeout"] <= ag.STARTUP_TIMEOUT_SECONDS
+    assert health_calls[0]["kill_group"] is True
