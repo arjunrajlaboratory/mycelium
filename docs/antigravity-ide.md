@@ -390,6 +390,15 @@ is not shown when the turn ends. The note instead reaches the agent at the
 next user turn's `PreInvocation` (the SessionStart context, which asks the
 agent to tell the user), and stays in the finalized session log.
 
+Known limit: the pending note is acknowledged too early on Antigravity. The
+shared SessionStart hook removes it once its output is written, and here that
+output goes to the adapter's `run_hook()` pipe, not to the host. If the
+adapter then fails or times out before it records the context in its native
+state, or the host never delivers the `injectSteps`, the notice is lost (the
+`- Reflection skipped:` line in the session log remains). Deferring the
+acknowledgement to the adapter would mean carrying the note's digest through
+the native state to a point after delivery, which the adapter cannot observe.
+
 Each Stop attempt is journaled before dispatch. The base finalizer writes an
 identity-bound `accepted-stop.json` in that turn's runtime directory only after
 acceptance effects complete. If the response is lost, the adapter reconciles

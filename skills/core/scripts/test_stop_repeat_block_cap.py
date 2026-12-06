@@ -285,7 +285,8 @@ def test_a_busy_session_lock_is_never_released(tmp_path):
 
 
 @pytest.mark.parametrize("host", ["claude", "codex"])
-@pytest.mark.parametrize("contents", ["99 or so\n", "99\n", "3\njunk\n", "2\n3\n", "-1\n", " 3\n", "03\n"])
+@pytest.mark.parametrize("contents", ["99 or so\n", "99\n", "3\njunk\n", "2\n3\n", "-1\n", " 3\n", "03\n",
+                                      "3\n\n", "3"])
 def test_a_malformed_counter_is_reset_not_trusted(tmp_path, host, contents):
     """Only one line holding 0..3 is a count; anything else starts again."""
     repo = _repo(tmp_path)
@@ -523,3 +524,64 @@ def test_an_abandoned_transaction_drops_its_count_and_a_resume_keeps_it(tmp_path
         log.unlink()
     _start(host, repo, sid)
     assert not counter.exists()
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+def test_an_unremovable_counter_does_not_stop_recovery(tmp_path, host):
+    """Recovering an abandoned transaction removes the counter, never
+    fatally: a directory there must not leave the recovery half-done."""
+    repo = _repo(tmp_path)
+    sid = "counter-dir-recovery"
+    _start(host, repo, sid)
+    run_dir = _run_dir(repo, host, sid)
+    (run_dir / COUNTER).mkdir()
+    (run_dir / COUNTER / "keep").write_text("x")
+    for log in _logs(repo):
+        log.unlink()
+    _start(host, repo, sid)
+    assert (run_dir / "active-session-log.tmp").is_file()
+    assert (run_dir / "session-file-baseline.json").is_file()
+    assert len(_logs(repo)) == 1
+
+
+def test_a_tight_budget_still_shows_a_compact_notice(tmp_path):
+    host = "codex"
+    repo = _repo(tmp_path)
+    _start(host, repo, "first")
+    note = repo / ".mycelium" / SKIP_FILE
+    notice.note(note, notice.summary(["a.csv", "b.csv"], 3), "s1")
+    env = {"MYCELIUM_SESSION_START_MAX_CHARS": "700"}
+    shown = _context(_start(host, repo, "next", env))
+    assert len(shown) <= 700
+    assert shown.startswith(
+        "LIVING UPDATE SKIPPED: an earlier turn's changes were not recorded in .living/ (2 files);"
+    ), shown
+    assert not note.exists()
+    notice.note(note, notice.summary(["a.csv"], 3), "s2")
+    notice.note(note, notice.summary(["c.csv"], 3), "s3")
+    _, compact = notice.session_start(note, 700)
+    assert compact.startswith("LIVING UPDATE SKIPPED: 2 earlier turns' changes were not "
+                              "recorded in .living/ (the latest: 1 file);"), compact
+    assert notice.session_start(note, 150) == ("", "")
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+def test_a_moved_checkout_that_could_not_be_compared_holds_the_cap_off(tmp_path, host):
+    """Its changes stay unknown after the first Stop consumes the record, so
+    the cap never releases the turn until .living/ is updated."""
+    repo = _repo(tmp_path)
+    sid = "moved-unknown"
+    _start(host, repo, sid)
+    _edit(repo, host, sid, "here.csv")
+    run_dir = _run_dir(repo, host, sid)
+    (run_dir / "moved-checkout-changes.tmp").write_text(
+        f"{tmp_path}/other (could not compare with this session's baseline)\n")
+    for attempt in range(2 * CAP + 2):
+        res = _stop(host, repo, sid, retry=attempt > 0)
+        assert res.get("decision") == "block", (attempt, res)
+        assert HINT not in res["reason"], attempt
+    assert not (repo / ".mycelium" / SKIP_FILE).exists()
+    learnings = repo / ".living" / "learnings.md"
+    learnings.write_text(learnings.read_text() + "\n- recorded\n")
+    assert _stop(host, repo, sid).get("decision") is None
+    assert not (run_dir / "living-repeat-held.tmp").exists()

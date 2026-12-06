@@ -24,6 +24,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import stat
 import sys
 import tempfile
@@ -157,13 +158,24 @@ def session_start(path: Path, max_chars: int) -> tuple[str, str]:
             "without a .living/ update." if earlier else "")
     tail = f"{WHY} {CONSEQUENCE} {ACTION}"
     latest = _clean(data["latest"])
+    text = ""
     if max_chars > 0:
         room = max_chars - len(head) - len(more) - len(tail) - 100
         if room < 40:
-            return "", ""
-        if len(latest) > room:
+            # Too tight for the full notice: a compact one, so the note is
+            # still delivered rather than left pending at every start.
+            found = re.search(r"changed (\d+) project files?", latest)
+            count = found.group(1) if found else ""
+            files = (f" ({'the latest: ' if earlier else ''}{count} "
+                     f"file{'' if count == '1' else 's'})" if count else "")
+            turns = f"{earlier + 1} earlier turns'" if earlier else "an earlier turn's"
+            text = (f"{HEADING}: {turns} changes were not recorded in .living/{files}; "
+                    "ask the agent to record them if that was not intended.")
+            if len(text) > max_chars - 100:
+                return "", ""
+        elif len(latest) > room:
             latest = latest[: room - 3].rstrip() + "..."
-    text = "\n".join(part for part in (head, latest, more, tail) if part)
+    text = text or "\n".join(part for part in (head, latest, more, tail) if part)
     return hashlib.sha256(raw).hexdigest(), text
 
 

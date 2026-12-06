@@ -258,11 +258,13 @@ hook, filesystem, or lifecycle boundaries.
       SessionStart (removed only after it was delivered), and writes nothing
       into the knowledge files. A `.living/` update, an accepted Stop, a new
       work cycle or an abandoned transaction resets the count,
-      `stop_hook_active` alone never releases, a counter that is not exactly
-      one line holding 0..3 is reset, one that cannot be kept keeps blocking
-      except on a `stop_hook_active` retry, and only a change set verified
-      against the session baseline is released (never a missing baseline,
-      failed comparison, unrecorded work or busy lock).
+      `stop_hook_active` alone never releases, a counter whose bytes are not
+      exactly a digit 0..3 and a newline is reset, one that cannot be kept
+      keeps blocking except on a `stop_hook_active` retry, and only a change
+      set verified against the session baseline is released (never a missing
+      baseline, failed comparison, moved-from checkout that could not be
+      compared, unrecorded work or busy lock). A tight SessionStart budget
+      shows a compact notice rather than none.
 - [ ] An accepted Stop emits only `systemMessage`, on every host, and never
       `additionalContext`. On Claude, `hookSpecificOutput.additionalContext`
       on a Stop continues the conversation like a block. A provenance gap
