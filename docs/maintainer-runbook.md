@@ -26,6 +26,13 @@ something new and durable, add it here in the same PR.
   directory containing `bash -> /bin/bash` first on `PATH`. Hook code must work
   on both 3.2 and current bash (regression pattern 43).
 - macOS has no `timeout` binary.
+- A symlink anywhere under `.living` turns every base hook off for the project,
+  the I/O observer's Post included. A test that needs one (an edit through a
+  `.living` link) must create it after the work cycle starts and remove it
+  before the call whose observation it checks. Tests of a case or Unicode
+  alias of a path need a volume that folds them (the macOS default does; CI's
+  Ubuntu job does not), so they skip elsewhere and run in the macOS
+  `-m platform` job.
 - To test Stop with Git path bytes that APFS cannot create, stage the raw
   path with `git update-index -z --index-info` and commit it after
   SessionStart. Run Stop in a UTF-8 locale. The commit supplies the path

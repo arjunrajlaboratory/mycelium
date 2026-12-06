@@ -595,6 +595,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   root-level file or link named `.living` or `.mycelium` is observed too.
   Activity credit is unchanged and still follows the path's spelling, as the
   shared activity tracker does. No migration is needed.
+- **An Antigravity edit that reaches a watched file by another path is now
+  observed.** The adapter placed an edit by its exact spelling under a
+  project root. An edit spelled through a case or Unicode alias of the root
+  (`/…/Proj/data/x.csv` for `/…/proj`), through a symbolic link inside or
+  outside the checkout, or through a hard link from `.living` or from outside
+  the project, opened no observer interval, though the command observer
+  walks the file it writes. A command running beside it then recorded the
+  edit's bytes as its own sole, current write. The adapter now judges each
+  edit by the file it reaches on disk (links followed, the root matched by
+  directory identity) in every path: the PreToolUse interval, the App and
+  `agy` callback, the early close at a later PreToolUse, Stop recovery and
+  the IDE PostToolUse, which no longer fails on an edit through a link. Such
+  an edit is observed in the root it lands in, under the name the observer
+  walks, with its bytes unknown, so the command's write is `shared`. A
+  hard-linked file may be any project's file under another name, so its edit
+  is observed in every opted-in root, never hashed. An edit in a nested
+  checkout is also observed in an outer root whose `.mycelium/io/scope`
+  `root` line walks it; before, only the nested root opened an interval.
+  Activity credit still follows the exact spelling, so an edit through an
+  alias or a link earns none. No migration is needed.
 
 ## [0.11.0] - 2026-11-29
 

@@ -1388,6 +1388,23 @@ credit may keep following the spelling, as the shared activity tracker does:
 it decides no lineage.) A call that may write a path the observer watches always leaves an interval, even
 when it earns no credit.
 
+The same holds for where an edit lands. The adapter placed an edit by its
+exact spelling under a root (`contained_root`), and an edit whose path it
+could not trust (a link refused by `safe_path`, an alias of the root's
+spelling) or that named `.living` opened no interval at all. But an edit
+through `link/x.csv -> data/`, through `/…/Proj/...` for a root stored as
+`/…/proj` on a case-insensitive volume, or through a hard link from `.living`
+writes `data/x.csv`, which the observer walks under its own name. A refusal
+to trust a path for credit or hashing is not a reason to leave it out of the
+overlap. Place an edit by the file it reaches on disk (links followed, the
+root matched by directory identity, the deepest root first), observe it there
+under the walked name with its bytes unknown and no `single_path`, and keep
+credit and hashing for the exact, link-free spelling. A hard-linked file may
+be any root's walked file under another name, so it is observed in every
+root. "The deepest root" is not "the only root": an outer root's scope `root`
+line can walk into a nested checkout, so that outer root observes the edit
+too.
+
 **Regression evidence:** For each adapter path that can skip an edit (the
 PreToolUse interval, the direct callback, the early close at a later
 PreToolUse, Stop recovery, and the IDE PostToolUse), run a command beside
@@ -1401,7 +1418,12 @@ protected folders the observer excludes. On a case-insensitive volume, store
 the folder as `.Living`, spell the edit `.living/...`, and assert the same
 for every path; on a case-sensitive volume, assert that `.Living/...` beside
 a separate `.living` folder stays observed. Assert that a root-level file or
-link named `.living` or `.mycelium` stays observed.
+link named `.living` or `.mycelium` stays observed. For each indirect path (a case
+and a Unicode alias of the root, a directory link in the checkout, a file
+link from `.living`, a link from outside, a hard link from `.living` and from
+outside), assert the same through the IDE, the App callback, Stop recovery
+and the early close. Also assert that the edit observation claims no bytes
+and no `single_path`, and that the edit earns no activity credit.
 
 ## 56. A hook runs a tool in a way that loads the repository's own code
 
