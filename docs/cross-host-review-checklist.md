@@ -250,7 +250,17 @@ hook, filesystem, or lifecycle boundaries.
 - [ ] Only an accepted Stop finalizes the log and registry entry and removes or
       archives active state.
 - [ ] Stop continuation messages identify the unmet requirement precisely and
-      do not enter an infinite retry loop.
+      do not enter an infinite retry loop. The plain ".living/ not updated"
+      block is given at most three times per transaction, whatever changes
+      in between; the fourth Stop accepts with a user-visible
+      `systemMessage` (why, consequence, what to do), a `- Reflection
+      skipped:` log footer line and a one-time note for the next
+      SessionStart, and writes nothing into the knowledge files. A
+      `.living/` update or an accepted Stop resets the count,
+      `stop_hook_active` alone never releases, a counter that cannot be
+      kept keeps blocking except on a `stop_hook_active` retry, and every
+      other block reason (failed comparison, unrecorded work, busy lock) is
+      never released.
 - [ ] An accepted Stop emits only `systemMessage`, on every host, and never
       `additionalContext`. On Claude, `hookSpecificOutput.additionalContext`
       on a Stop continues the conversation like a block. A provenance gap
@@ -677,6 +687,7 @@ exercise them.
 | Bash creates or modifies a project file without `apply_patch` | Stop enforces the living-repository update requirement. |
 | An accepted Stop on Claude has a lineage gap (e.g. from helper `--help` calls) | The Stop emits only `systemMessage`, with no empty line; the gap is in the finalized log footer; the published handoff is exactly what Stop publishes without a gap; no further turn or transaction starts. |
 | First Stop is blocked, more work occurs, then Stop succeeds | State remains active after the block, and the final log includes the later work. |
+| The agent will not update `.living/` (the user said not to, or a permission prompt or sandbox refused the write) and ends its turn repeatedly, on Claude Code, Codex and Antigravity | Three blocks, then an accepted Stop whose warning names the changed files (non-ASCII names whole) and says why, what it costs and what to do; a `- Reflection skipped:` footer line; a note the next SessionStart shows once, first in the context and within its budget (Antigravity: its last allowed Stop accepts, and the next user turn's PreInvocation carries the note). Edits between Stops still count; a `.living/` update or accepted Stop resets; a failed comparison, unrecorded work or a busy lock never releases; a malformed counter is reset, one that cannot be kept blocks except on a `stop_hook_active` retry; no knowledge file is written. |
 | Multiple Stop hooks run concurrently | Exactly one finalization, registry row, lineage extraction, and cleanup occurs. |
 | Python runs as `python3 -u`, `python3 -W`, an absolute or venv interpreter, `/usr/bin/env python3`, or `python -m` | Execution reminders and lineage events are emitted according to policy. |
 | Project path contains spaces or Unicode | Hooks, state, logs, and lineage remain correct. |

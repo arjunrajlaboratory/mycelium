@@ -376,6 +376,18 @@ path preflight, durable action records, and late-event rejection protect those
 boundaries. A helper with an uncertain outcome is retained and never silently
 dispatched again. Cancellation, native errors, and exhausted Stop retries leave
 the cycle incomplete. There are at most three requested Stop continuations.
+One exception: when the only thing left is the plain ".living/ not updated"
+block (for example, the user told the agent not to update `.living/`), the
+last allowed Stop accepts, finalizes the session log with a
+`- Reflection skipped:` line, and keeps a note for the next session start.
+
+Known limit: Antigravity's Stop has no channel to the user that does not ask
+for another continuation. The adapter answers an accepted Stop with `{}`, and
+its only other answer, `{"decision": "continue", ...}`, requests another
+model turn, so the shared hook's `systemMessage` ("LIVING UPDATE SKIPPED ...")
+is not shown when the turn ends. The note instead reaches the agent at the
+next user turn's `PreInvocation` (the SessionStart context, which asks the
+agent to tell the user), and stays in the finalized session log.
 
 Each Stop attempt is journaled before dispatch. The base finalizer writes an
 identity-bound `accepted-stop.json` in that turn's runtime directory only after

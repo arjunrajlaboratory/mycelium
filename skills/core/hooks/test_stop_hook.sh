@@ -1022,6 +1022,77 @@ echo "TEST 24: Session in a subfolder updates a notes folder off its path → sh
 }
 
 # ─────────────────────────────────────────────────────────────────
+# TEST 25: a stuck .living/ block loop ends at the cap, on the record
+# ─────────────────────────────────────────────────────────────────
+echo ""
+echo "TEST 25: Three .living/ blocks, then Stop accepts and records the skip"
+{
+  REPO=$(make_repo)
+  mkdir -p "$REPO/.living" "$REPO/src"
+  touch_old "$REPO/.living/learnings.md"
+  python3 "$HERE/../scripts/session_file_changes.py" snapshot \
+    --repo-root "$REPO" \
+    --output "$REPO/.mycelium/living-reminder-baseline.json"
+  echo "print(1)" > "$REPO/src/model.py"
+  echo "src/model.py" > "$REPO/.mycelium/mycelium-session-activity.tmp"
+  ts_old > "$REPO/.mycelium/mycelium-reminded.tmp"
+
+  BLOCKS=0
+  for _ in 1 2 3; do
+    run_hook_with_input "$REPO" '{"stop_hook_active": true}'
+    if echo "$HOOK_OUTPUT" | grep -q '"decision": "block"' \
+      && echo "$HOOK_OUTPUT" | grep -q 'asked you not to update .living/'; then
+      BLOCKS=$((BLOCKS + 1))
+    fi
+  done
+  run_hook_with_input "$REPO" '{"stop_hook_active": true}'
+  if [ "$BLOCKS" -eq 3 ] && accepted_message "$HOOK_OUTPUT" \
+    && echo "$HOOK_OUTPUT" | grep -q 'LIVING UPDATE SKIPPED' \
+    && echo "$HOOK_OUTPUT" | grep -q 'model.py' \
+    && grep -q 'model.py' "$REPO/.mycelium/living-update-skipped.txt" 2>/dev/null \
+    && [ ! -e "$REPO/.mycelium/living-block-repeat.tmp" ]; then
+    pass "Stuck loop blocked three times, then accepted with the skip recorded"
+  else
+    fail "Stuck loop was not released at the cap with a record" \
+      "blocks=$BLOCKS exit=$HOOK_EXIT output='$(echo "$HOOK_OUTPUT" | head -c 300)'"
+  fi
+  rm -rf "$REPO"
+}
+
+# ─────────────────────────────────────────────────────────────────
+# TEST 26: the count does not judge progress: edits between Stops still count
+# ─────────────────────────────────────────────────────────────────
+echo ""
+echo "TEST 26: Edits between Stops still count toward the .living/ block cap"
+{
+  REPO=$(make_repo)
+  mkdir -p "$REPO/.living" "$REPO/src"
+  touch_old "$REPO/.living/learnings.md"
+  python3 "$HERE/../scripts/session_file_changes.py" snapshot \
+    --repo-root "$REPO" \
+    --output "$REPO/.mycelium/living-reminder-baseline.json"
+  echo "src/model.py" > "$REPO/.mycelium/mycelium-session-activity.tmp"
+  ts_old > "$REPO/.mycelium/mycelium-reminded.tmp"
+
+  BLOCKS=0
+  for i in 1 2 3 4; do
+    echo "print($i)" > "$REPO/src/model.py"
+    run_hook_with_input "$REPO" '{"stop_hook_active": true}'
+    if echo "$HOOK_OUTPUT" | grep -q '"decision": "block"'; then
+      BLOCKS=$((BLOCKS + 1))
+    fi
+  done
+  if [ "$BLOCKS" -eq 3 ] && accepted_message "$HOOK_OUTPUT" \
+    && echo "$HOOK_OUTPUT" | grep -q 'LIVING UPDATE SKIPPED'; then
+    pass "Three blocks, then the fourth Stop accepts despite new edits"
+  else
+    fail "Edits between Stops changed the count" \
+      "blocks=$BLOCKS output='$(echo "$HOOK_OUTPUT" | head -c 300)'"
+  fi
+  rm -rf "$REPO"
+}
+
+# ─────────────────────────────────────────────────────────────────
 # Summary
 # ─────────────────────────────────────────────────────────────────
 echo ""

@@ -516,6 +516,24 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
   recorded as an analysis event. Guidance that tells agents to run a helper
   by hand must use the pointer form; vendoring suits only code that analysis
   scripts import (`register_value.py`).
+- **Stop loops.** A Stop block that only the agent can clear by writing
+  something loops forever when the user has told the agent not to write it,
+  and the hosts do not stop it: `stop_hook_active` is set on every retry, and
+  one Codex run took 28 ".living/ not updated" blocks in two minutes. Any
+  such block needs a bound. For `.living/` it is a plain count, kept in
+  `living-block-repeat.tmp` in the session's run directory: the fourth
+  Stop of a transaction accepts whatever changed in between (judging
+  progress by file content took three review rounds and still had holes).
+  A `.living/` update or an accepted Stop resets it; a counter that cannot
+  be kept fails closed except on a `stop_hook_active` retry; only the plain
+  reflection block counts. `living_skip_notice.py` words the warning (why,
+  consequence, what to do) in Python so names are cut by characters: never
+  cut text by bytes in the shell under `LC_ALL=C`. The skip lands in the log
+  footer and in `.mycelium/living-update-skipped.txt`, which SessionStart
+  shows first and within its budget, keeping what does not fit queued.
+  Antigravity shows the user nothing when a turn ends, so there the next
+  turn's PreInvocation carries it. To reproduce live, tell the agent "edit
+  X, do not touch `.living/`" and count the blocks.
 - **Worktree guards.** Some agent setups refuse shell commands that run `git`
   against another directory, or heredocs that mention git. Put the steps in a
   scratch script and run that.

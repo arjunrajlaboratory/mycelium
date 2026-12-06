@@ -683,6 +683,26 @@ elif [[ "$FRESH_PRIMARY_SESSION" == true ]]; then
   rm -f "$_CARRIED_TS_FILE"
 fi
 
+# Turns Stop let end without the .living/ update it asked for (see the
+# repeat cap in mycelium-stop-check.sh) are shown to the next real start
+# once. Taken under the lifecycle lock that Stop writes them under. Only a
+# real, unlinked shared directory this user owns and a regular file in it.
+# living_skip_notice.py words the notice and sizes it to the SessionStart
+# budget; it goes first in the context, so the budgeter's head-keeping cut
+# never reaches it, and lines that do not fit stay queued for the next start.
+LIVING_SKIP_NOTE=""
+_SKIP_SHARED="${MYCELIUM_SHARED_STATE_DIR:-}"
+_SKIP_SHARED="${_SKIP_SHARED%/}"
+_SKIP_FILE="$_SKIP_SHARED/living-update-skipped.txt"
+if [[ "$REOPEN" != true && -n "$_SKIP_SHARED" && -d "$_SKIP_SHARED" && ! -L "$_SKIP_SHARED" \
+  && -O "$_SKIP_SHARED" && -f "$_SKIP_FILE" && ! -L "$_SKIP_FILE" && -O "$_SKIP_FILE" ]]; then
+  _SKIP_MAX="${MYCELIUM_SESSION_START_MAX_CHARS:-6000}"
+  [[ "$_SKIP_MAX" =~ ^[0-9]+$ ]] || _SKIP_MAX=6000
+  LIVING_SKIP_NOTE=$(python3 -I "$HERE/../scripts/living_skip_notice.py" session-start \
+    --note-file "$_SKIP_FILE" --max-chars "$_SKIP_MAX" 2>/dev/null) || LIVING_SKIP_NOTE=""
+  [[ -z "$LIVING_SKIP_NOTE" ]] || LIVING_SKIP_NOTE="${LIVING_SKIP_NOTE}${MYCELIUM_NL}${MYCELIUM_NL}"
+fi
+
 # Release lifecycle and session locks before read-only context/summary assembly
 # so concurrent starts or Stop hooks never wait behind summary formatting.
 mycelium_release_session_lock
@@ -693,6 +713,8 @@ mycelium_release_stop_lock
 if [[ "$REOPEN" == true ]]; then
   exit 0
 fi
+# First, so the budgeter's head-keeping cut cannot reach it (see above).
+MESSAGES="${LIVING_SKIP_NOTE}${MESSAGES}"
 
 _HANDOFF_PIECE=""
 _LOG_PIECE=""
