@@ -290,6 +290,7 @@ if [ -f "$ACTIVE_LOG_FILE" ]; then
     rm -f "$STATE_DIR/handoff-check-blocked.tmp" 2>/dev/null || true
     rm -f "$STATE_DIR/data-lineage-session-id.tmp"
     rm -f "$STATE_DIR/mycelium-reminded.tmp"
+    rm -f "$STATE_DIR/living-block-repeat.tmp"
     rm -f "$STATE_DIR/mycelium-session-activity.tmp"
     # mycelium-unrecorded-events.tmp is kept: it is the only record of work
     # a hook could not record, and the replacement transaction's Stop takes
@@ -683,24 +684,30 @@ elif [[ "$FRESH_PRIMARY_SESSION" == true ]]; then
   rm -f "$_CARRIED_TS_FILE"
 fi
 
-# Turns Stop let end without the .living/ update it asked for (see the
-# repeat cap in mycelium-stop-check.sh) are shown to the next real start
-# once. Taken under the lifecycle lock that Stop writes them under. Only a
-# real, unlinked shared directory this user owns and a regular file in it.
-# living_skip_notice.py words the notice and sizes it to the SessionStart
-# budget; it goes first in the context, so the budgeter's head-keeping cut
-# never reaches it, and lines that do not fit stay queued for the next start.
+# A turn Stop let end without the .living/ update it asked for (see the
+# repeat cap in mycelium-stop-check.sh) left one pending note. It is shown at
+# each real start until the context carrying it is emitted, then acknowledged
+# (below). Only a real, unlinked shared directory this user owns and a
+# regular file in it. living_skip_notice.py words the notice and sizes it to
+# the SessionStart budget; it goes first in the context, so the budgeter's
+# head-keeping cut never reaches it.
 LIVING_SKIP_NOTE=""
+_SKIP_DIGEST=""
 _SKIP_SHARED="${MYCELIUM_SHARED_STATE_DIR:-}"
 _SKIP_SHARED="${_SKIP_SHARED%/}"
-_SKIP_FILE="$_SKIP_SHARED/living-update-skipped.txt"
+_SKIP_FILE="$_SKIP_SHARED/living-update-skipped.json"
 if [[ "$REOPEN" != true && -n "$_SKIP_SHARED" && -d "$_SKIP_SHARED" && ! -L "$_SKIP_SHARED" \
   && -O "$_SKIP_SHARED" && -f "$_SKIP_FILE" && ! -L "$_SKIP_FILE" && -O "$_SKIP_FILE" ]]; then
   _SKIP_MAX="${MYCELIUM_SESSION_START_MAX_CHARS:-6000}"
   [[ "$_SKIP_MAX" =~ ^[0-9]+$ ]] || _SKIP_MAX=6000
-  LIVING_SKIP_NOTE=$(python3 -I "$HERE/../scripts/living_skip_notice.py" session-start \
-    --note-file "$_SKIP_FILE" --max-chars "$_SKIP_MAX" 2>/dev/null) || LIVING_SKIP_NOTE=""
-  [[ -z "$LIVING_SKIP_NOTE" ]] || LIVING_SKIP_NOTE="${LIVING_SKIP_NOTE}${MYCELIUM_NL}${MYCELIUM_NL}"
+  _SKIP_OUT=$(python3 -I "$HERE/../scripts/living_skip_notice.py" session-start \
+    --note-file "$_SKIP_FILE" --max-chars "$_SKIP_MAX" 2>/dev/null) || _SKIP_OUT=""
+  _SKIP_DIGEST="${_SKIP_OUT%%$'\n'*}"
+  if [[ "$_SKIP_DIGEST" =~ ^[0-9a-f]{64}$ && "$_SKIP_OUT" == *$'\n'* ]]; then
+    LIVING_SKIP_NOTE="${_SKIP_OUT#*$'\n'}${MYCELIUM_NL}${MYCELIUM_NL}"
+  else
+    _SKIP_DIGEST=""
+  fi
 fi
 
 # Release lifecycle and session locks before read-only context/summary assembly
@@ -1013,6 +1020,14 @@ fi
 
 # --- Emit combined JSON ---
 if [ -n "$MESSAGES" ] || [ -n "$SYSTEM_MESSAGE" ]; then
-  mycelium_emit_context "SessionStart" "$MESSAGES" "$SYSTEM_MESSAGE"
+  if mycelium_emit_context "SessionStart" "$MESSAGES" "$SYSTEM_MESSAGE" \
+    && [[ -n "$_SKIP_DIGEST" && "$MESSAGES" == *"$LIVING_SKIP_NOTE"* ]] \
+    && MYCELIUM_STOP_LOCK_MAX_ATTEMPTS=20 mycelium_acquire_stop_lock "$_SKIP_SHARED"; then
+    # Delivered: acknowledge the note under the lock Stop writes it under,
+    # removing it only if no newer skip replaced it meanwhile.
+    python3 -I "$HERE/../scripts/living_skip_notice.py" ack --note-file "$_SKIP_FILE" \
+      --digest "$_SKIP_DIGEST" >/dev/null 2>&1 || true
+    mycelium_release_stop_lock
+  fi
 fi
 exit 0

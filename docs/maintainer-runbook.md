@@ -524,13 +524,17 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
   `living-block-repeat.tmp` in the session's run directory: the fourth
   Stop of a transaction accepts whatever changed in between (judging
   progress by file content took three review rounds and still had holes).
-  A `.living/` update or an accepted Stop resets it; a counter that cannot
-  be kept fails closed except on a `stop_hook_active` retry; only the plain
-  reflection block counts. `living_skip_notice.py` words the warning (why,
+  A `.living/` update, an accepted Stop, a new work cycle or an abandoned
+  transaction resets it; a counter that cannot be kept fails closed except
+  on a `stop_hook_active` retry; only the plain reflection block counts,
+  and only when Stop verified the change set against the session baseline. `living_skip_notice.py` words the warning (why,
   consequence, what to do) in Python so names are cut by characters: never
   cut text by bytes in the shell under `LC_ALL=C`. The skip lands in the log
-  footer and in `.mycelium/living-update-skipped.txt`, which SessionStart
-  shows first and within its budget, keeping what does not fit queued.
+  footer and in one pending note, `.mycelium/living-update-skipped.json`
+  (the latest skip and a count of earlier ones). SessionStart shows it first,
+  shortened to its budget, and removes it only after the context was written,
+  and only if no newer skip replaced it meanwhile: a note dequeued before
+  the emit is lost when the host does not read the output.
   Antigravity shows the user nothing when a turn ends, so there the next
   turn's PreInvocation carries it. To reproduce live, tell the agent "edit
   X, do not touch `.living/`" and count the blocks.

@@ -311,12 +311,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   user is told why (the turn's changed files were not recorded after three
   reminders, and the usual causes), what it costs (later sessions will not
   know what the turn learned) and what to do (ask the agent to record it, or
-  nothing if it was intended), at once and again at the next session start.
-  The session log footer marks the turn (`- Reflection skipped:`); nothing is
-  written into the knowledge files. A `.living/` update or an accepted Stop
-  resets the count, `stop_hook_active` alone still never lets a Stop
-  through, and every other block (a failed change comparison, work a hook
-  could not record, a busy lock) is never released this way. The block now
+  nothing if it was intended), at once and again at the next session start
+  (one pending note: the latest skip and how many earlier ones it replaced,
+  removed only after SessionStart delivered it). The session log footer
+  marks the turn (`- Reflection skipped:`); nothing is written into the
+  knowledge files. A `.living/` update, an accepted Stop, a new work cycle
+  or an abandoned transaction resets the count, `stop_hook_active` alone
+  still never lets a Stop through, and only a change set Stop verified
+  against the session baseline is released: every other block (no baseline,
+  a failed change comparison, work a hook could not record, a busy lock)
+  never is. The block now
   says that an agent asked not to update `.living/` should say so and end
   its turn. On Antigravity the last Stop the adapter allows is accepted the
   same way, instead of leaving the turn incomplete; Antigravity shows nothing

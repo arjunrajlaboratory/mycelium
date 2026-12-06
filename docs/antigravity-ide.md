@@ -379,7 +379,8 @@ the cycle incomplete. There are at most three requested Stop continuations.
 One exception: when the only thing left is the plain ".living/ not updated"
 block (for example, the user told the agent not to update `.living/`), the
 last allowed Stop accepts, finalizes the session log with a
-`- Reflection skipped:` line, and keeps a note for the next session start.
+`- Reflection skipped:` line, and keeps a note for the next session start
+(removed only once a start has delivered it).
 
 Known limit: Antigravity's Stop has no channel to the user that does not ask
 for another continuation. The adapter answers an accepted Stop with `{}`, and

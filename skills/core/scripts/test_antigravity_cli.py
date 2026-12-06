@@ -601,7 +601,7 @@ def test_real_cli_stuck_living_loop_ends_accepted_on_the_last_allowed_stop(tmp_p
     assert cli_host("Stop", stop(payload, executionNum=ag.MAX_STOP_RETRIES)) == {}
     assert cli_state(repo)["status"] == "accepted"
     assert json.loads((run / "accepted-stop.json").read_text())["status"] == "accepted"
-    assert "out.csv" in (repo / ".mycelium/living-update-skipped.txt").read_text()
+    assert "out.csv" in (repo / ".mycelium/living-update-skipped.json").read_text()
     assert (repo / ".living/learnings.md").read_text() == "# learnings\n"
     # Antigravity's Stop shows the user nothing on acceptance (the adapter
     # answers `{}`; its only other answer asks for another continuation), so
@@ -610,4 +610,4 @@ def test_real_cli_stuck_living_loop_ends_accepted_on_the_last_allowed_stop(tmp_p
            status="DONE")
     shown = cli_host("PreInvocation", dict(payload, initialNumSteps=21))["injectSteps"][0]["ephemeralMessage"]
     assert "LIVING UPDATE SKIPPED" in shown and "out.csv" in shown
-    assert not (repo / ".mycelium/living-update-skipped.txt").exists()
+    assert not (repo / ".mycelium/living-update-skipped.json").exists()

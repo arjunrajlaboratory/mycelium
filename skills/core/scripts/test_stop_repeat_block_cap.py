@@ -6,10 +6,12 @@ write .living/ (or a permission prompt or sandbox refused the write), Stop
 blocked forever (a live Codex run: 28 blocks in two minutes). Now the plain
 reflection block is counted per transaction: after three, the fourth Stop
 accepts whatever changed in between. It warns the user (why, what it costs,
-what to do), marks the session log footer, and queues a note the next
-SessionStart shows once. A .living/ update or an accepted Stop resets the
-count; other block reasons are never released; a counter that cannot be kept
-keeps blocking except on the host's own retry.
+what to do), marks the session log footer, and keeps one note (the latest
+skip and a count of earlier ones) that the next SessionStart shows until it
+is delivered. A .living/ update, an accepted Stop, a new work cycle or an
+abandoned transaction resets the count; only a verified change set is ever
+released; a counter that cannot be kept keeps blocking except on the host's
+own retry.
 """
 
 from __future__ import annotations
@@ -29,7 +31,7 @@ HERE = Path(__file__).resolve().parent
 HOOKS_DIR = HERE.parent / "hooks"
 PY = shlex.quote(sys.executable)
 CAP = 3
-SKIP_FILE = "living-update-skipped.txt"
+SKIP_FILE = "living-update-skipped.json"
 COUNTER = "living-block-repeat.tmp"
 HINT = "asked you not to update .living/"
 HOSTS = ["claude", "codex", "antigravity-cli"]
@@ -78,9 +80,9 @@ def _out(res) -> dict:
     return json.loads(res.stdout) if res.stdout.strip() else {}
 
 
-def _start(host, repo, sid, env_extra=None):
+def _start(host, repo, sid, env_extra=None, source="startup"):
     return _out(_hook(host, "mycelium-health.sh", repo,
-                      {"source": "startup", "session_id": sid, "hook_event_name": "SessionStart"},
+                      {"source": source, "session_id": sid, "hook_event_name": "SessionStart"},
                       env_extra))
 
 
@@ -283,12 +285,14 @@ def test_a_busy_session_lock_is_never_released(tmp_path):
 
 
 @pytest.mark.parametrize("host", ["claude", "codex"])
-def test_a_malformed_counter_is_reset_not_trusted(tmp_path, host):
+@pytest.mark.parametrize("contents", ["99 or so\n", "99\n", "3\njunk\n", "2\n3\n", "-1\n", " 3\n", "03\n"])
+def test_a_malformed_counter_is_reset_not_trusted(tmp_path, host, contents):
+    """Only one line holding 0..3 is a count; anything else starts again."""
     repo = _repo(tmp_path)
     sid = "garbage-counter"
     _start(host, repo, sid)
     _write(repo, 1, host, sid)
-    (_run_dir(repo, host, sid) / COUNTER).write_text("99 or so\n")
+    (_run_dir(repo, host, sid) / COUNTER).write_text(contents)
     _blocks_then_release(host, repo, sid)
 
 
@@ -387,22 +391,135 @@ def test_the_summary_cuts_names_by_characters_and_counts_the_rest():
         "This turn changed 2 project files (a.py, b .py)")
 
 
-def test_a_tight_start_budget_keeps_the_notice_and_queues_the_rest(tmp_path):
+def _edit(repo: Path, host: str, sid: str, name: str):
+    """An editor write of a project file, and its post-action hook."""
+    path = repo / "analysis" / name
+    path.write_text(f"{name}\n")
+    _hook(host, "mycelium-activity-tracker.sh", repo,
+          {"session_id": sid, "hook_event_name": "PostToolUse", "tool_name": "Write",
+           "tool_input": {"file_path": str(path)}, "tool_response": {"exit_code": 0}})
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+def test_a_new_work_cycle_starts_the_count_again(tmp_path, host):
+    """A .living/ update mid-turn closes the cycle; later work owes its own
+    reflection, so the count of the old cycle's blocks does not carry over."""
+    repo = _repo(tmp_path)
+    sid = "new-cycle"
+    _start(host, repo, sid)
+    _edit(repo, host, sid, "first.csv")
+    for attempt in range(CAP - 1):
+        assert _stop(host, repo, sid, retry=attempt > 0).get("decision") == "block"
+    counter = _run_dir(repo, host, sid) / COUNTER
+    assert counter.read_text() == f"{CAP - 1}\n"
+    learnings = repo / ".living" / "learnings.md"
+    learnings.write_text(learnings.read_text() + "\n- recorded mid-turn\n")
+    _edit(repo, host, sid, "second.csv")
+    assert not counter.exists()
+    _blocks_then_release(host, repo, sid, name="second.csv")
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+def test_an_unverified_change_set_is_never_released(tmp_path, host):
+    """Without the transaction's baseline Stop only guesses what changed;
+    a guess is never let through."""
+    repo = _repo(tmp_path)
+    sid = "no-baseline"
+    _start(host, repo, sid)
+    _edit(repo, host, sid, "edited.csv")
+    (_run_dir(repo, host, sid) / "session-file-baseline.json").unlink()
+    for attempt in range(2 * CAP + 2):
+        res = _stop(host, repo, sid, retry=attempt > 0)
+        assert res.get("decision") == "block", (attempt, res)
+        assert HINT not in res["reason"]
+    assert not (repo / ".mycelium" / SKIP_FILE).exists()
+
+
+def _start_unread(host, repo, sid):
+    """SessionStart whose output nobody receives (stdout closed)."""
+    env = os.environ.copy()
+    env["MYCELIUM_HOOK_HOST"] = host
+    subprocess.run(["bash", "-c", 'exec 1>&-; exec "$0"', str(HOOKS_DIR / "mycelium-health.sh")],
+                   cwd=repo, env=env, check=False, timeout=120, stderr=subprocess.DEVNULL,
+                   input=json.dumps({"cwd": str(repo), "source": "startup", "session_id": sid,
+                                     "hook_event_name": "SessionStart"}).encode())
+
+
+def test_an_undelivered_notice_is_kept_for_the_next_start(tmp_path):
     host = "codex"
     repo = _repo(tmp_path)
+    sid = "skipped"
+    _start(host, repo, sid)
+    _write(repo, 1, host, sid)
+    _blocks_then_release(host, repo, sid)
     note = repo / ".mycelium" / SKIP_FILE
-    _start(host, repo, "first")
-    lines = [notice.summary([f"held-{i}-" + "x" * 40 + ".csv"], 3) for i in range(3)]
-    note.write_text("".join(f"2026-01-0{i} 10:00 session s{i}: {line}\n"
-                            for i, line in enumerate(lines)))
-    env = {"MYCELIUM_SESSION_START_MAX_CHARS": "950"}
-    seen = []
-    for turn in range(4):
-        shown = _context(_start(host, repo, f"next-{turn}", env))
-        assert len(shown) <= 950
-        if not any(f"held-{i}-" in shown for i in range(3)):
-            break
-        assert shown.startswith("LIVING UPDATE SKIPPED"), shown
-        seen.extend(i for i in range(3) if f"held-{i}-" in shown)
-    assert sorted(seen) == [0, 1, 2] and turn >= 2
+    _start_unread(host, repo, "lost-output")
+    assert note.exists()
+    shown = _context(_start(host, repo, "delivered"))
+    assert shown.startswith("LIVING UPDATE SKIPPED") and "analysis/out.csv" in shown
     assert not note.exists()
+
+
+def test_one_note_keeps_the_latest_skip_and_counts_the_earlier_ones(tmp_path):
+    note = tmp_path / SKIP_FILE
+    for i in range(3):
+        notice.note(note, notice.summary([f"turn-{i}.csv"], 3), f"s{i}")
+    digest, text = notice.session_start(note, 6000)
+    assert "turn-2.csv" in text and "turn-0.csv" not in text
+    assert "2 earlier turns also ended without a .living/ update." in text
+    # A newer skip written after the notice was read is not acknowledged away.
+    notice.note(note, notice.summary(["turn-3.csv"], 3), "s3")
+    notice.ack(note, digest)
+    assert note.exists()
+    digest, text = notice.session_start(note, 6000)
+    assert "turn-3.csv" in text and "3 earlier turns" in text
+    notice.ack(note, digest)
+    assert not note.exists()
+
+
+def test_an_oversized_note_is_shortened_to_the_budget(tmp_path):
+    host = "codex"
+    repo = _repo(tmp_path)
+    _start(host, repo, "first")
+    note = repo / ".mycelium" / SKIP_FILE
+    notice.note(note, "x" * 8000 + " END", "s1")
+    notice.note(note, "y" * 8000 + " END", "s2")
+    unit_digest, unit = notice.session_start(note, 1500)
+    assert unit_digest and len(unit) < 1500 and "END" not in unit and "..." in unit
+    env = {"MYCELIUM_SESSION_START_MAX_CHARS": "1500"}
+    shown = _context(_start(host, repo, "next", env))
+    assert len(shown) <= 1500
+    assert shown.startswith("LIVING UPDATE SKIPPED"), shown
+    assert "yyy..." in shown and "1 earlier turn also ended" in shown
+    for part in (WHY, CONSEQUENCE, ACTION):
+        assert part in shown
+    assert not note.exists()
+
+
+def test_a_huge_change_set_is_summarised_quickly():
+    import time
+
+    paths = [f"data/part-{i:06d}.csv" for i in range(100_000)] * 2
+    began = time.monotonic()
+    line = notice.summary(paths, 3)
+    assert time.monotonic() - began < 2.0
+    assert line.startswith("This turn changed 100000 project files (data/part-000000.csv, ")
+    assert "data/part-000004.csv, +99995 more)" in line
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+def test_an_abandoned_transaction_drops_its_count_and_a_resume_keeps_it(tmp_path, host):
+    repo = _repo(tmp_path)
+    sid = "abandoned"
+    _start(host, repo, sid)
+    _write(repo, 1, host, sid)
+    for attempt in range(CAP - 1):
+        assert _stop(host, repo, sid, retry=attempt > 0).get("decision") == "block"
+    counter = _run_dir(repo, host, sid) / COUNTER
+    assert counter.read_text() == f"{CAP - 1}\n"
+    _start(host, repo, sid, source="resume")
+    assert counter.read_text() == f"{CAP - 1}\n"
+    for log in _logs(repo):
+        log.unlink()
+    _start(host, repo, sid)
+    assert not counter.exists()

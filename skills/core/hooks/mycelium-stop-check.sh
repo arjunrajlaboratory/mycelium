@@ -1086,8 +1086,11 @@ mycelium_clear_living_repeat() {
   rm -f "$(mycelium_living_repeat_marker)" 2>/dev/null || true
 }
 # mycelium_living_repeat_eligible: this is the plain reflection block, with
-# the change set known and no evidence of work a hook could not record.
+# the change set compared against the session baseline (not an mtime guess,
+# so never on the activity-only path of a Stop with no transaction) and no
+# evidence of work a hook could not record.
 mycelium_living_repeat_eligible() {
+  [[ "${SESSION_CHANGES_KNOWN:-0}" == 1 ]] || return 1
   [[ "${COLLECT_FAILED:-0}" == 0 && -z "${UNRECORDED_MSG:-}" ]] || return 1
   [[ ! -e "$MYCELIUM_UNRECORDED_WORK_MARKER" && ! -L "$MYCELIUM_UNRECORDED_WORK_MARKER" ]]
 }
@@ -1125,11 +1128,12 @@ mycelium_living_repeat_released() {
   if mycelium_is_plain_state_file_slot "$STATE_DIR" "$marker"; then
     if [[ ! -e "$marker" ]]; then
       usable=true
-    elif [[ -f "$marker" ]] && line=$(head -c 64 "$marker" 2>/dev/null | head -n 1); then
+    elif [[ -f "$marker" ]] && line=$(head -c 64 "$marker" 2>/dev/null); then
       usable=true
-      # Anything but a small count is reset, never trusted.
-      if [[ "$line" =~ ^([0-9]{1,3})$ ]]; then
-        count=$((10#${BASH_REMATCH[1]}))
+      # Only what the writer emits, one line holding 0..CAP, is trusted;
+      # anything else resets the count.
+      if [[ "$line" =~ ^[0-9]$ ]] && (( line <= MYCELIUM_LIVING_REPEAT_CAP )); then
+        count=$line
       fi
     fi
   fi
@@ -1157,40 +1161,26 @@ mycelium_living_repeat_released() {
   fi
   return 1
 }
-# mycelium_note_living_skip: queue the skip for the next SessionStart, which
-# shows it once (mycelium-health.sh). One line per release in the shared
-# state directory's living-update-skipped.txt, the last five kept, replaced
-# through a temporary file. Only a real, unlinked shared directory this user
-# owns and a regular file (or none) there. Session ids outside
-# [A-Za-z0-9._-]{1,128} are left out of the line. Never fails.
+# mycelium_note_living_skip: keep the skip for the next SessionStart, which
+# shows it until delivered (mycelium-health.sh). One pending note in the
+# shared state directory's living-update-skipped.json: this skip, and how
+# many earlier undelivered ones it replaced (living_skip_notice.py note).
+# Written under the lifecycle lock. Only a real, unlinked shared directory
+# this user owns and a regular file (or none) there. Session ids outside
+# [A-Za-z0-9._-]{1,128} are left out. Never fails.
 mycelium_note_living_skip() {
-  local shared="${MYCELIUM_SHARED_STATE_DIR:-}" file="" old="" temp="" sid="${HOST_SESSION_ID:-}"
-  local size=0
+  local shared="${MYCELIUM_SHARED_STATE_DIR:-}" file="" sid="${HOST_SESSION_ID:-}"
   shared="${shared%/}"
   [[ -n "$shared" && -d "$shared" && ! -L "$shared" && -O "$shared" ]] || return 0
-  file="$shared/living-update-skipped.txt"
+  file="$shared/living-update-skipped.json"
   if [[ -e "$file" || -L "$file" ]]; then
     [[ -f "$file" && ! -L "$file" && -O "$file" ]] || return 0
-    size=$(wc -c < "$file" 2>/dev/null) || size=0
-    size=${size//[!0-9]/}
-    # Lines are short (living_skip_notice.py bounds them); a larger file is
-    # not one Stop wrote, so it is replaced rather than read.
-    if (( ${size:-0} <= 8192 )); then
-      old=$(tail -n 4 "$file" 2>/dev/null) || old=""
-    fi
   fi
   if [[ ! "$sid" =~ ^[A-Za-z0-9._-]{1,128}$ || "$sid" == "." || "$sid" == ".." ]]; then
     sid=""
   fi
-  temp=$(mktemp "$shared/.living-update-skipped.XXXXXX" 2>/dev/null) || return 0
-  if { [[ -z "$old" ]] || printf '%s\n' "$old"
-       printf '%s%s: %s\n' "$(date '+%Y-%m-%d %H:%M')" "${sid:+ session $sid}" \
-         "$REPEAT_SUMMARY"; } > "$temp" 2>/dev/null \
-    && mv -f "$temp" "$file" 2>/dev/null; then
-    return 0
-  fi
-  rm -f "$temp" 2>/dev/null || true
-  return 0
+  python3 -I "$HERE/../scripts/living_skip_notice.py" note --note-file "$file" \
+    --line "$REPEAT_SUMMARY" --session "$sid" >/dev/null 2>&1 || true
 }
 
 # Explain a handoff the agent wrote this transaction but that the finalizer
