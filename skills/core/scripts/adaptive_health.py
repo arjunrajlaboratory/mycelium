@@ -7,6 +7,14 @@ Aggregates read-only telemetry across three Mycelium sources inside a repo:
      ``.mycelium/auto-lint-events.jsonl`` (per-rule fix/waive/ignore rates & hotspots)
   3. ``.mycelium/hardening-queue.json`` (pending backlog, dismissed, shipped counts)
 
+Auto-lint telemetry is judged over a recent window and read under a byte cap, so
+an old noisy stretch stops alerting and the SessionStart cost does not grow with
+history: only the newest ``DEFAULT_WINDOW_SESSIONS`` session logs modified within
+``DEFAULT_WINDOW_DAYS`` days, newest first, until ``DEFAULT_MAX_BYTES`` have been
+read. ``MYCELIUM_TELEMETRY_WINDOW_SESSIONS``, ``MYCELIUM_TELEMETRY_WINDOW_DAYS``
+(``0`` means no limit for either) and ``MYCELIUM_TELEMETRY_MAX_BYTES`` override them.
+Logs left out are reported as such (``window``, status ``stale``), never as zero.
+
 Pure Python 3.9+ stdlib only. Strictly read-only and fail-open on missing files,
 corrupt JSON/JSONL lines, or symlink violations.
 """
@@ -16,8 +24,10 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 import json
+import os
 from pathlib import Path
 import sys
+import time
 from typing import Any
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
@@ -31,6 +41,64 @@ from mycelium_locks import (  # noqa: E402
     path_has_symlink_component as _path_has_symlink_component,
     safe_is_symlink as _safe_is_symlink,
 )
+
+
+DEFAULT_WINDOW_SESSIONS = 20
+DEFAULT_WINDOW_DAYS = 30
+DEFAULT_MAX_BYTES = 2 * 1024 * 1024
+
+
+def _env_limit(name: str, default: int, *, zero_ok: bool) -> int:
+    """A non-negative integer from the environment, or ``default`` when unset or malformed."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+    except ValueError:
+        return default
+    if val < 0 or (val == 0 and not zero_ok):
+        return default
+    return val
+
+
+def _resolve_window(
+    window_sessions: int | None, window_days: float | None, max_bytes: int | None
+) -> tuple[int, float, int]:
+    sessions = (
+        _env_limit("MYCELIUM_TELEMETRY_WINDOW_SESSIONS", DEFAULT_WINDOW_SESSIONS, zero_ok=True)
+        if window_sessions is None
+        else max(0, int(window_sessions))
+    )
+    days = (
+        float(_env_limit("MYCELIUM_TELEMETRY_WINDOW_DAYS", DEFAULT_WINDOW_DAYS, zero_ok=True))
+        if window_days is None
+        else max(0.0, float(window_days))
+    )
+    cap = (
+        _env_limit("MYCELIUM_TELEMETRY_MAX_BYTES", DEFAULT_MAX_BYTES, zero_ok=False)
+        if max_bytes is None or int(max_bytes) <= 0
+        else int(max_bytes)
+    )
+    return sessions, days, cap
+
+
+def _read_tail_lines(path: Path, budget: int) -> tuple[list[str], int, bool]:
+    """Read at most ``budget`` bytes from the end of ``path``, whole lines only.
+
+    Returns ``(lines, bytes_read, truncated)``. Event logs are append-only, so the tail
+    holds the newest rows; a row cut by the start of the read is dropped, not parsed.
+    """
+    with path.open("rb") as fh:
+        size = os.fstat(fh.fileno()).st_size
+        start = max(0, size - budget)
+        fh.seek(start)
+        data = fh.read(budget)
+    truncated = start > 0
+    if truncated:
+        nl = data.find(b"\n")
+        data = data[nl + 1:] if nl >= 0 else b""
+    return data.decode("utf-8", errors="replace").splitlines(), len(data), truncated
 
 
 def _read_json_safe(path: Path, repo_root: Path) -> Any:
@@ -63,6 +131,12 @@ def _read_json_status(path: Path, repo_root: Path) -> tuple[str, Any]:
 def _rate(num: int, denom: int) -> float | None:
     """A rate, or None when the denominator is empty (never a confident 0.0)."""
     return round(num / denom, 4) if denom > 0 else None
+
+
+def _fmt_days(days: Any) -> str:
+    if not days:
+        return "any age"
+    return f"{float(days):g} day(s)"
 
 
 def _pct(value: Any, fmt: str = ".1%") -> str:
@@ -157,29 +231,58 @@ def _collect_auto_lint_metrics(
     min_rule_samples: int,
     min_rule_sessions: int = 2,
     noisy_fix_rate_max: float,
+    window_sessions: int | None = None,
+    window_days: float | None = None,
+    max_bytes: int | None = None,
 ) -> dict[str, Any]:
-    event_files: list[Path] = []
-    shared_events = mycelium_dir / "auto-lint-events.jsonl"
-    if (
-        not _path_has_symlink_component(shared_events, stop_at=repo_root)
-        and shared_events.is_file()
-    ):
-        event_files.append(shared_events)
+    win_sessions, win_days, byte_cap = _resolve_window(window_sessions, window_days, max_bytes)
+    cutoff = time.time() - win_days * 86400 if win_days > 0 else None
 
+    def _mtime(path: Path) -> float | None:
+        try:
+            return path.stat().st_mtime
+        except OSError:
+            return None
+
+    session_files: list[tuple[float, str, Path]] = []
     sessions_dir = mycelium_dir / "sessions"
     if (
         not _path_has_symlink_component(sessions_dir, stop_at=repo_root)
         and sessions_dir.is_dir()
     ):
         try:
-            for sdir in sorted(sessions_dir.iterdir()):
+            for sdir in sessions_dir.iterdir():
                 if _safe_is_symlink(sdir) or not sdir.is_dir():
                     continue
                 evf = sdir / "auto-lint-events.jsonl"
                 if not _safe_is_symlink(evf) and evf.is_file():
-                    event_files.append(evf)
+                    mt = _mtime(evf)
+                    if mt is not None:
+                        session_files.append((mt, sdir.name, evf))
         except OSError:
             pass
+    shared_events = mycelium_dir / "auto-lint-events.jsonl"
+    shared_mtime = None
+    if (
+        not _path_has_symlink_component(shared_events, stop_at=repo_root)
+        and shared_events.is_file()
+    ):
+        shared_mtime = _mtime(shared_events)
+
+    # Newest first: the window keeps recent sessions, and the byte cap spends its
+    # budget on them before older ones. The pooled log is not a session, so it takes
+    # no session slot and is read last, from its newest rows.
+    session_files.sort(key=lambda t: (-t[0], t[1]))
+    in_window = [
+        evf for mt, _, evf in session_files if cutoff is None or mt >= cutoff
+    ]
+    if win_sessions > 0:
+        in_window = in_window[:win_sessions]
+    files_considered = len(session_files) + (1 if shared_mtime is not None else 0)
+    event_files: list[Path] = list(in_window)
+    if shared_mtime is not None and (cutoff is None or shared_mtime >= cutoff):
+        event_files.append(shared_events)
+    files_outside_window = files_considered - len(event_files)
 
     total_events = 0
     clean_edits = 0
@@ -193,6 +296,11 @@ def _collect_auto_lint_metrics(
     sessions_per_rule: dict[str, set[str]] = {}
     real_sessions_with_rows: set[str] = set()
     _KEYS = ("flagged", "fixed", "waived", "unresolved_at_stop", "withdrawn_reverted")
+    bytes_left = byte_cap
+    bytes_read = 0
+    files_read = 0
+    truncated_files = 0
+    files_skipped_for_bytes = 0
 
     def _bucket(rule: str) -> dict[str, int]:
         if rule not in rule_buckets:
@@ -200,24 +308,29 @@ def _collect_auto_lint_metrics(
         return rule_buckets[rule]
 
     for evf in event_files:
+        if bytes_left <= 0:
+            files_skipped_for_bytes += 1
+            continue
         try:
-            lines = evf.read_text(encoding="utf-8", errors="replace").splitlines()
+            lines, nbytes, truncated = _read_tail_lines(evf, bytes_left)
         except OSError:
             unreadable_files += 1
             continue
+        files_read += 1
+        bytes_read += nbytes
+        bytes_left -= nbytes
+        if truncated:
+            truncated_files += 1
+            bytes_left = 0  # the budget ran out inside this file
         # The pooled file at .mycelium/ is not a session; only per-session
         # directories count toward min_rule_sessions.
         is_shared = evf.parent == mycelium_dir
         sid_key = evf.parent.name
         file_buckets: dict[str, dict[str, int]] = {}
 
-        def _fbucket(rule: str, *, outcome: bool = True) -> dict[str, int]:
-            # A session counts toward a rule's session total only when it holds an
-            # outcome for that rule; a session that only flagged it judged nothing.
+        def _fbucket(rule: str) -> dict[str, int]:
             if rule not in file_buckets:
                 file_buckets[rule] = {k: 0 for k in _KEYS}
-            if outcome and not is_shared:
-                sessions_per_rule.setdefault(rule, set()).add(sid_key)
             return file_buckets[rule]
 
         for raw_line in lines:
@@ -249,7 +362,7 @@ def _collect_auto_lint_metrics(
                     for r in rules:
                         rs = str(r).strip()
                         if rs:
-                            _fbucket(rs, outcome=False)["flagged"] += 1
+                            _fbucket(rs)["flagged"] += 1
                             if relpath:
                                 file_flag_counts[relpath] += 1
             elif etype == "resolved_fixed":
@@ -282,6 +395,13 @@ def _collect_auto_lint_metrics(
             dst = _bucket(rule)
             for k in _KEYS:
                 dst[k] += fcounts[k]
+            # A session counts toward a rule's session total only when it holds an
+            # outcome the alert judges (fixed, waived, or left at Stop), counted after
+            # reverts have superseded Stop rows. A session that only flagged the rule,
+            # or only reverted the edit, judged nothing.
+            judged_here = fcounts["fixed"] + fcounts["waived"] + fcounts["unresolved_at_stop"]
+            if judged_here > 0 and not is_shared:
+                sessions_per_rule.setdefault(rule, set()).add(sid_key)
 
     min_samples = max(1, int(min_rule_samples))
     min_sessions = max(1, int(min_rule_sessions))
@@ -334,8 +454,11 @@ def _collect_auto_lint_metrics(
         for rel, cnt in file_flag_counts.most_common(10)
     ]
 
-    if not event_files:
+    if files_considered == 0:
         status = "absent"
+    elif not event_files:
+        # Logs exist but all are older than the window: unknown, not a clean zero.
+        status = "stale"
     elif unreadable_files == len(event_files) or (total_events == 0 and corrupt_lines > 0):
         status = "unreadable"
     else:
@@ -344,6 +467,17 @@ def _collect_auto_lint_metrics(
     return {
         "status": status,
         "sessions_with_lint": len(event_files),
+        "window": {
+            "sessions": win_sessions,
+            "days": win_days,
+            "max_bytes": byte_cap,
+            "files_considered": files_considered,
+            "files_outside_window": files_outside_window,
+            "files_read": files_read,
+            "files_skipped_for_bytes": files_skipped_for_bytes,
+            "truncated_files": truncated_files,
+            "bytes_read": bytes_read,
+        },
         "distinct_sessions": len(real_sessions_with_rows),
         "unreadable_files": unreadable_files,
         "corrupt_lines": corrupt_lines,
@@ -399,7 +533,17 @@ def _collect_hardening_metrics(mycelium_dir: Path, repo_root: Path) -> dict[str,
 
     items = raw.get("items") or []
     dismissed = raw.get("dismissed")
-    dismissed_count = len(dismissed) if isinstance(dismissed, dict) else 0
+    raw_dismissed_count = raw.get("dismissed_count")
+    if (
+        isinstance(raw_dismissed_count, int)
+        and not isinstance(raw_dismissed_count, bool)
+        and raw_dismissed_count >= 0
+    ):
+        # The queue keeps dismissals of items absent from this checkout; this
+        # count covers only the items that exist now.
+        dismissed_count = raw_dismissed_count
+    else:
+        dismissed_count = len(dismissed) if isinstance(dismissed, dict) else 0
     total_pending = _safe_int(raw.get("total_pending"), len(items))
     raw_shipped = raw.get("shipped_count")
     # A queue written before shipped_count existed (or with a malformed value)
@@ -488,6 +632,9 @@ def build_adaptive_health(
     min_rule_samples: int = 5,
     min_rule_sessions: int = 2,
     noisy_fix_rate_max: float = 0.20,
+    window_sessions: int | None = None,
+    window_days: float | None = None,
+    max_bytes: int | None = None,
 ) -> dict[str, Any]:
     """Compute cross-session adaptive telemetry health metrics for ``repo_root``."""
     try:
@@ -513,6 +660,9 @@ def build_adaptive_health(
                 min_rule_samples=eff_min_samples,
                 min_rule_sessions=eff_min_sessions,
                 noisy_fix_rate_max=float(noisy_fix_rate_max),
+                window_sessions=window_sessions,
+                window_days=window_days,
+                max_bytes=max_bytes,
             ),
             "hardening_queue": _collect_hardening_metrics(Path("/nonexistent"), resolved),
         }
@@ -530,6 +680,9 @@ def build_adaptive_health(
             min_rule_samples=eff_min_samples,
             min_rule_sessions=eff_min_sessions,
             noisy_fix_rate_max=float(noisy_fix_rate_max),
+            window_sessions=window_sessions,
+            window_days=window_days,
+            max_bytes=max_bytes,
         ),
         "hardening_queue": _collect_hardening_metrics(mycelium_dir, resolved),
     }
@@ -561,6 +714,16 @@ def format_report(data: dict[str, Any]) -> str:
         f"flagged_without_outcome={al.get('flagged_without_outcome', 0)} | "
         f"lint_unmeasured={al.get('lint_unmeasured_count', 0)}"
     )
+    win = al.get("window") or {}
+    if win:
+        lines.append(
+            f"  - Window: newest {win.get('sessions') or 'all'} session log(s) within "
+            f"{_fmt_days(win.get('days'))}, {win.get('max_bytes', 0)} bytes max | "
+            f"read={win.get('files_read', 0)} of {win.get('files_considered', 0)} | "
+            f"outside_window={win.get('files_outside_window', 0)} | "
+            f"truncated={win.get('truncated_files', 0)} | "
+            f"skipped_for_bytes={win.get('files_skipped_for_bytes', 0)}"
+        )
     per_rule = al.get("per_rule") or {}
     if per_rule:
         for rule, st in sorted(
@@ -638,6 +801,9 @@ def build_summary_line(
     min_rule_sessions: int = 2,
     noisy_fix_rate_max: float = 0.20,
     only_if_linter_enabled: bool = False,
+    window_sessions: int | None = None,
+    window_days: float | None = None,
+    max_bytes: int | None = None,
 ) -> str:
     """Build concise noisy-rule anomaly alert without reading recall or hardening ledgers."""
     try:
@@ -657,6 +823,9 @@ def build_summary_line(
         min_rule_samples=max(1, int(min_rule_samples)),
         min_rule_sessions=max(1, int(min_rule_sessions)),
         noisy_fix_rate_max=float(noisy_fix_rate_max),
+        window_sessions=window_sessions,
+        window_days=window_days,
+        max_bytes=max_bytes,
     )
     return format_summary_line({"auto_lint": al}, max_chars=max_chars)
 
@@ -673,6 +842,18 @@ def main(argv: list[str] | None = None) -> int:
     p_rep.add_argument("--min-rule-samples", type=int, default=5)
     p_rep.add_argument("--min-rule-sessions", type=int, default=2)
     p_rep.add_argument("--noisy-fix-rate-max", type=float, default=0.20)
+    p_rep.add_argument(
+        "--window-sessions", type=int, default=None,
+        help=f"Newest session logs judged (0: all; default {DEFAULT_WINDOW_SESSIONS}).",
+    )
+    p_rep.add_argument(
+        "--window-days", type=float, default=None,
+        help=f"Only logs modified within this many days (0: any age; default {DEFAULT_WINDOW_DAYS}).",
+    )
+    p_rep.add_argument(
+        "--max-bytes", type=int, default=None,
+        help=f"Most event-log bytes read (default {DEFAULT_MAX_BYTES}).",
+    )
 
     p_sum = sub.add_parser(
         "summary-line", help="Emit concise noisy-rule anomaly alert if applicable."
@@ -682,6 +863,18 @@ def main(argv: list[str] | None = None) -> int:
     p_sum.add_argument("--min-rule-samples", type=int, default=5)
     p_sum.add_argument("--min-rule-sessions", type=int, default=2)
     p_sum.add_argument("--noisy-fix-rate-max", type=float, default=0.20)
+    p_sum.add_argument(
+        "--window-sessions", type=int, default=None,
+        help=f"Newest session logs judged (0: all; default {DEFAULT_WINDOW_SESSIONS}).",
+    )
+    p_sum.add_argument(
+        "--window-days", type=float, default=None,
+        help=f"Only logs modified within this many days (0: any age; default {DEFAULT_WINDOW_DAYS}).",
+    )
+    p_sum.add_argument(
+        "--max-bytes", type=int, default=None,
+        help=f"Most event-log bytes read (default {DEFAULT_MAX_BYTES}).",
+    )
     p_sum.add_argument(
         "--only-if-linter-enabled",
         action="store_true",
@@ -697,6 +890,9 @@ def main(argv: list[str] | None = None) -> int:
             min_rule_samples=args.min_rule_samples,
             min_rule_sessions=args.min_rule_sessions,
             noisy_fix_rate_max=args.noisy_fix_rate_max,
+            window_sessions=args.window_sessions,
+            window_days=args.window_days,
+            max_bytes=args.max_bytes,
         )
         if args.json:
             sys.stdout.write(json.dumps(data, indent=2) + "\n")
@@ -710,6 +906,9 @@ def main(argv: list[str] | None = None) -> int:
             min_rule_sessions=args.min_rule_sessions,
             noisy_fix_rate_max=args.noisy_fix_rate_max,
             only_if_linter_enabled=args.only_if_linter_enabled,
+            window_sessions=args.window_sessions,
+            window_days=args.window_days,
+            max_bytes=args.max_bytes,
         )
         if line:
             sys.stdout.write(line + "\n")

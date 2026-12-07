@@ -699,10 +699,14 @@ def test_antigravity_ide_subdir_cwd_without_top_level_cmd_earns_credit(
     assert sum(e.get("verified_crash_resolved", 0) for e in ledger.values()) == 1
 
 
-def test_antigravity_stop_logs_lint_on_terminal_incomplete_but_not_retrying_block(
+def test_antigravity_stop_logs_no_lint_outcome_on_retrying_block_or_terminal_incomplete(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Intermediate retrying Stop block skips unresolved_at_stop; terminal incomplete Stop logs it."""
+    """Neither a retrying Stop block nor a terminal incomplete Stop logs unresolved_at_stop.
+
+    An exhausted cycle was cut off, not accepted (Claude writes the lint summary only on
+    an accepted Stop), so its open findings are not "ignored"; they stay active.
+    """
     ag, cid, repo, transcript, p, script = _setup_antigravity_env(tmp_path, monkeypatch)
     _install_fake_scilintr(tmp_path, monkeypatch)
     (repo / ".living" / "linters.json").write_text('{"linters": {"scilintr": true}}\n', encoding="utf-8")
@@ -737,14 +741,21 @@ def test_antigravity_stop_logs_lint_on_terminal_incomplete_but_not_retrying_bloc
     events_mid = [json.loads(ln)["event"] for ln in events_path.read_text().splitlines() if ln.strip()]
     assert "unresolved_at_stop" not in events_mid
 
-    # Exhaust Stop retries -> terminal incomplete Stop MUST finalize unresolved_at_stop.
+    # Exhaust Stop retries -> the terminal incomplete Stop records no lint outcome either.
     for _ in range(ag.MAX_STOP_RETRIES):
         ag.dispatch(
             "Stop",
             dict(p, initialNumSteps=1, fullyIdle=True, terminationReason="NO_TOOL_CALL"),
         )
+    native = json.loads(next((repo / ".mycelium").rglob("native-state.json")).read_text())
+    assert native["turns"]["0"]["status"] == "incomplete"
     events_end = [json.loads(ln)["event"] for ln in events_path.read_text().splitlines() if ln.strip()]
-    assert events_end.count("unresolved_at_stop") >= 1
+    assert "unresolved_at_stop" not in events_end
+    # The findings are kept for a later accepted Stop to rule on, not dropped.
+    lint_state = json.loads(
+        (repo / ".mycelium" / "sessions" / turn_sid / "auto-lint-state.json").read_text()
+    )
+    assert any(rec.get("active_findings") for rec in lint_state["files"].values())
 
 
 def test_auto_lint_legacy_isolation_checkout_reverify_and_turn2_dedup(
@@ -1556,6 +1567,9 @@ def _run_health_hook(
         "MYCELIUM_SHARED_STATE_DIR",
         "STATE_DIR",
         "MYCELIUM_HOOK_HOST",
+        "MYCELIUM_TELEMETRY_WINDOW_SESSIONS",
+        "MYCELIUM_TELEMETRY_WINDOW_DAYS",
+        "MYCELIUM_TELEMETRY_MAX_BYTES",
     ):
         env.pop(inherited_var, None)
     env["HOME"] = str(repo.parent / "_home")

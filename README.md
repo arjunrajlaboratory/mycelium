@@ -386,7 +386,12 @@ pending items in one line of at most 400 characters. `MYCELIUM_HARDENING_QUEUE=0
 turns off both the refresh and that line; `MYCELIUM_ACTIVE_RECALL=0` and
 `MYCELIUM_AUTO_LINT=0` do not. The SessionStart telemetry alert about
 low-yield `scilintr` rules (`adaptive_health.py`) is off when either
-`MYCELIUM_ADAPTIVE_HEALTH=0` or `MYCELIUM_AUTO_LINT=0` is set.
+`MYCELIUM_ADAPTIVE_HEALTH=0` or `MYCELIUM_AUTO_LINT=0` is set. It judges only
+recent history: the newest 20 session lint logs changed in the last 30 days,
+and it reads at most 2 MiB of them, newest first, so an old noisy stretch stops
+alerting. `MYCELIUM_TELEMETRY_WINDOW_SESSIONS` and
+`MYCELIUM_TELEMETRY_WINDOW_DAYS` change the window (`0` removes that limit), and
+`MYCELIUM_TELEMETRY_MAX_BYTES` changes the read cap.
 
 Each identified Claude Code or Codex root receives a private runtime directory
 and an exact handoff path in lifecycle context. Concurrent roots share durable

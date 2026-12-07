@@ -235,3 +235,137 @@ def test_session_that_only_flagged_does_not_count_toward_the_session_gate(tmp_pa
     data = ah.build_adaptive_health(repo)["auto_lint"]
     assert data["per_rule"]["r1"]["sessions"] == 1
     assert not any(r.get("rule") == "r1" for r in data.get("noisy_rules") or [])
+
+
+def test_session_with_only_a_revert_does_not_count_toward_the_session_gate(tmp_path: Path) -> None:
+    """A revert is not judged, so a revert-only session is not evidence of noise."""
+    repo = _init_repo(tmp_path)
+    _write_lint_events(
+        _sess(repo, "s1"), [_flag("r1", 5), *_rows("r1", "unresolved_at_stop", 5)]
+    )
+    _write_lint_events(
+        _sess(repo, "s2"), [_flag("r1", 1), *_rows("r1", "withdrawn_reverted", 1)]
+    )
+    data = ah.build_adaptive_health(repo)["auto_lint"]
+    assert data["per_rule"]["r1"]["sessions"] == 1
+    assert data["per_rule"]["r1"]["withdrawn_reverted"] == 1
+    assert data["noisy_rules"] == []
+    assert ah.build_summary_line(repo) == ""
+
+
+def test_session_whose_ignored_finding_was_later_reverted_is_not_judged(tmp_path: Path) -> None:
+    """A Stop row superseded by a revert leaves the session with no judged outcome."""
+    repo = _init_repo(tmp_path)
+    _write_lint_events(
+        _sess(repo, "s1"), [_flag("r1", 5), *_rows("r1", "unresolved_at_stop", 5)]
+    )
+    _write_lint_events(
+        _sess(repo, "s2"),
+        [
+            _flag("r1", 1),
+            *_rows("r1", "unresolved_at_stop", 1),
+            {"event": "withdrawn_reverted", "relpath": "a.py", "rule": "r1", "supersedes_stop": True},
+        ],
+    )
+    data = ah.build_adaptive_health(repo)["auto_lint"]
+    assert data["per_rule"]["r1"]["sessions"] == 1
+    assert data["noisy_rules"] == []
+
+
+# --- The alert judges a recent window, and its read is bounded ---
+
+
+def _age(path: Path, days: float) -> None:
+    import os
+    import time
+
+    ts = time.time() - days * 86400
+    os.utime(path, (ts, ts))
+
+
+def _noisy_session(repo: Path, sid: str, *, days_old: float = 0.0, n: int = 3) -> Path:
+    path = _sess(repo, sid)
+    _write_lint_events(path, [_flag("r1", n), *_rows("r1", "unresolved_at_stop", n)])
+    _age(path, days_old)
+    return path
+
+
+def test_alert_clears_once_noisy_sessions_age_out_of_the_day_window(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    _noisy_session(repo, "s1", days_old=60)
+    _noisy_session(repo, "s2", days_old=45)
+    data = ah.build_adaptive_health(repo)["auto_lint"]
+    assert data["noisy_rules"] == []
+    assert ah.build_summary_line(repo) == ""
+    # Old logs are left out, not read as zero: the window says what it skipped.
+    assert data["status"] == "stale"
+    assert data["per_rule"] == {}
+    assert data["window"]["files_outside_window"] == 2
+    assert data["window"]["days"] == ah.DEFAULT_WINDOW_DAYS
+    assert "[stale]" in ah.format_report({"auto_lint": data})
+
+    # The same history inside the window still alerts.
+    assert "MYCELIUM TELEMETRY ALERT" in ah.build_summary_line(repo, window_days=90)
+
+
+def test_alert_judges_only_the_most_recent_sessions(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    _noisy_session(repo, "old1", days_old=3)
+    _noisy_session(repo, "old2", days_old=2)
+    for i in range(ah.DEFAULT_WINDOW_SESSIONS):
+        path = _sess(repo, f"new{i:02d}")
+        _write_lint_events(path, [_flag("r1", 1), *_rows("r1", "resolved_fixed", 1)])
+        _age(path, 1 - i / 100)
+    data = ah.build_adaptive_health(repo)["auto_lint"]
+    assert data["noisy_rules"] == []
+    assert data["per_rule"]["r1"]["unresolved_at_stop"] == 0
+    assert data["window"]["files_read"] == ah.DEFAULT_WINDOW_SESSIONS
+    assert data["window"]["files_outside_window"] == 2
+
+    # Widening the window brings the old noisy sessions back into view.
+    wide = ah.build_adaptive_health(repo, window_sessions=0)["auto_lint"]
+    assert wide["per_rule"]["r1"]["unresolved_at_stop"] == 6
+
+
+def test_window_defaults_are_overridable_from_the_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_repo(tmp_path)
+    _noisy_session(repo, "s1", days_old=60)
+    _noisy_session(repo, "s2", days_old=45)
+    _noisy_session(repo, "s3", days_old=40)
+    monkeypatch.setenv("MYCELIUM_TELEMETRY_WINDOW_DAYS", "90")
+    assert "MYCELIUM TELEMETRY ALERT" in ah.build_summary_line(repo)
+    monkeypatch.setenv("MYCELIUM_TELEMETRY_WINDOW_SESSIONS", "1")
+    assert ah.build_summary_line(repo) == ""
+    # A malformed value falls back to the default instead of failing or reading everything.
+    monkeypatch.setenv("MYCELIUM_TELEMETRY_WINDOW_DAYS", "lots")
+    monkeypatch.delenv("MYCELIUM_TELEMETRY_WINDOW_SESSIONS")
+    assert ah.build_summary_line(repo) == ""
+
+
+def test_read_is_bounded_in_bytes_newest_first(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    big = _sess(repo, "big")
+    _write_lint_events(big, [_flag("r1", 1), *_rows("r1", "resolved_fixed", 1)] * 400)
+    _age(big, 2)
+    _noisy_session(repo, "s1", days_old=1)
+    _noisy_session(repo, "s2", days_old=0.5)
+    cap = big.stat().st_size // 4
+    data = ah.build_adaptive_health(repo, max_bytes=cap)["auto_lint"]
+    w = data["window"]
+    assert w["bytes_read"] <= cap
+    # The newest sessions are read in full; the oldest is cut, and the cut is reported.
+    assert data["per_rule"]["r1"]["unresolved_at_stop"] == 6
+    assert w["truncated_files"] == 1
+    assert data["per_rule"]["r1"]["fixed"] < 400
+    # A truncated read never starts mid-row.
+    assert data["corrupt_lines"] == 0
+
+
+def test_hook_alert_clears_when_noisy_history_is_old(tmp_path: Path) -> None:
+    repo = _write_health_repo_scaffold(tmp_path, "aged_out")
+    _noisy_session(repo, "s1", days_old=60)
+    _noisy_session(repo, "s2", days_old=45)
+    ctx = _run_health_hook(repo)["hookSpecificOutput"]["additionalContext"]
+    assert "MYCELIUM TELEMETRY ALERT" not in ctx

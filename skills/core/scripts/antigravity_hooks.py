@@ -2222,10 +2222,15 @@ def _dispatch(event, payload, plugin_root, host):
                 if payload.get("fullyIdle") is not True:
                     continue
 
-                def finalize_stop_telemetry():
+                def finalize_stop_telemetry(accepted):
                     """Recall's Stop attribution and the auto-lint Stop summary, for a work cycle
                     that ends here (accepted, or incomplete with no Stop retry left). Best effort:
-                    telemetry never changes the Stop outcome."""
+                    telemetry never changes the Stop outcome.
+
+                    The lint summary runs only for an accepted cycle, as Claude's Stop hook does
+                    (and Claude fires no Stop on a user interrupt). A cancelled, errored or
+                    exhausted cycle was cut off, so its open findings are not "ignored"; they
+                    stay active for a later accepted Stop to rule on."""
                     forward_recall_steps(boundary)  # fail open; a no-op unless recall is active
                     if ((turn.get("active_recall_step") is not None or turn.get("active_recall_err_step") is not None) and
                             recall_active()):
@@ -2238,7 +2243,7 @@ def _dispatch(event, payload, plugin_root, host):
                             })
                         except Exception:
                             pass
-                    if os.environ.get("MYCELIUM_AUTO_LINT", "1").strip() != "1":
+                    if not accepted or os.environ.get("MYCELIUM_AUTO_LINT", "1").strip() != "1":
                         return
                     try:
                         # Auto-lint state is conversation-scoped (``session_id=cid`` in lint_edit);
@@ -2266,8 +2271,8 @@ def _dispatch(event, payload, plugin_root, host):
                     # as not done (one interrupted before its Post, say) is settled history:
                     # record it now, as a completed Stop would.
                     record_unverified_provenance()
-                    # Its recall and auto-lint telemetry still end here.
-                    finalize_stop_telemetry()
+                    # Its recall telemetry still ends here; its lint findings stay open.
+                    finalize_stop_telemetry(accepted=False)
                     save()
                     continue
                 if app:
@@ -2375,7 +2380,7 @@ def _dispatch(event, payload, plugin_root, host):
                     turn["context"] = []
                 if turn["status"] in ("accepted", "incomplete"):
                     # The work cycle ends here (a retried block does not end it).
-                    finalize_stop_telemetry()
+                    finalize_stop_telemetry(accepted=turn["status"] == "accepted")
                 save()
     if event == "PreInvocation" and injected:
         return {"injectSteps": [{"ephemeralMessage": "\n\n".join(injected)}]}

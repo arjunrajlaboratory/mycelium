@@ -846,3 +846,125 @@ def test_legacy_positional_dismissal_is_honoured_only_while_its_canonical_key_ma
     assert [(it["entry_id"], it["title"]) for it in rv] == [("L-1", now["beta"]["title"])]
     assert f"rv:{alpha_key}" in res["dismissed"]
     assert "rv:L-1" not in res["dismissed"]
+
+
+# --- A dismissal outlives a refresh in which its item does not qualify ---
+
+_DISMISS_A = (
+    "### [2026-11-01] Dropna drops patient rows silently\n"
+    "**Tags**: [pandas, cohort]\n"
+    "**mitigation_type**: ambient-awareness\n"
+    "**structural_mitigation_candidate**: In `tests/test_cohort.py`, assert row count is logged after dropna.\n"
+    "Using pandas dropna removed cohort rows without logging attrition.\n\n"
+)
+# A near-duplicate of A: together they form a recurring cluster that covers A's candidate.
+_DISMISS_A_TWIN = (
+    "### [2026-11-02] Dropna removes control patient rows silently\n"
+    "**Tags**: [pandas, cohort]\n"
+    "**mitigation_type**: ambient-awareness\n"
+    "Using pandas dropna removed control cohort rows without logging attrition.\n\n"
+)
+_DISMISS_B = (
+    "### [2026-11-03] Repeated crash in http timeout\n"
+    "**Tags**: [http]\n"
+    "**mitigation_type**: ambient-awareness\n"
+    "**structural_mitigation_candidate**: In `tests/test_http.py`, assert timeout=15 is passed.\n"
+    "Requests hung without a timeout.\n\n"
+)
+
+
+def _dismiss_repo(tmp_path: Path, body: str) -> Path:
+    repo = tmp_path / "dismiss_absent"
+    _init_git_repo(repo)
+    (repo / ".living" / "learnings.md").write_text("# Learnings\n\n" + body, encoding="utf-8")
+    return repo
+
+
+def _queue_file(repo: Path) -> dict:
+    return json.loads((repo / ".mycelium" / "hardening-queue.json").read_text(encoding="utf-8"))
+
+
+def test_dismissal_survives_a_refresh_while_its_learning_is_absent(tmp_path: Path) -> None:
+    """A branch without the learning must not erase the user's dismissal of it."""
+    import adaptive_health as ah
+
+    learnings_path = tmp_path / "dismiss_absent" / ".living" / "learnings.md"
+    repo = _dismiss_repo(tmp_path, _DISMISS_A + _DISMISS_B)
+    res = hq.refresh_queue(repo, force=True)
+    a_id = next(it["id"] for it in res["items"] if it["title"].startswith("Dropna"))
+    assert hq.dismiss_item(repo, a_id, reason="not worth it")["ok"] is True
+
+    # Another branch, or an edit in progress, lacks learning A.
+    learnings_path.write_text("# Learnings\n\n" + _DISMISS_B, encoding="utf-8")
+    absent = hq.refresh_queue(repo)
+    assert a_id in absent["dismissed"]
+    # Counts and telemetry describe only the items that exist now.
+    assert absent["dismissed_entry_count"] == 0
+    assert absent["dismissed_count"] == 0
+    assert absent["total_pending"] == 1
+    assert ah.build_adaptive_health(repo)["hardening_queue"]["dismissed_count"] == 0
+
+    # Back on the original branch, A is still dismissed, with no undismiss needed.
+    learnings_path.write_text("# Learnings\n\n" + _DISMISS_A + _DISMISS_B, encoding="utf-8")
+    back = hq.refresh_queue(repo)
+    assert a_id in back["dismissed"]
+    assert a_id not in {it["id"] for it in back["items"]}
+    assert back["total_pending"] == 1
+    assert back["dismissed_count"] == 1 and back["dismissed_entry_count"] == 1
+    assert _queue_file(repo)["dismissed"][a_id]["reason"] == "not worth it"
+    # And it can still be restored by hand.
+    assert hq.undismiss_item(repo, a_id)["total_pending"] == 2
+
+
+def test_dismissal_survives_while_a_cluster_covers_its_item(tmp_path: Path) -> None:
+    """A candidate hidden by a higher-priority recurrence cluster keeps its dismissal."""
+    learnings_path = tmp_path / "dismiss_absent" / ".living" / "learnings.md"
+    repo = _dismiss_repo(tmp_path, _DISMISS_A)
+    res = hq.refresh_queue(repo, force=True)
+    a_id = res["items"][0]["id"]
+    assert a_id.startswith("uc:")
+    assert hq.dismiss_item(repo, a_id)["ok"] is True
+
+    learnings_path.write_text("# Learnings\n\n" + _DISMISS_A + _DISMISS_A_TWIN, encoding="utf-8")
+    covered = hq.refresh_queue(repo)
+    assert [it["source"] for it in covered["items"]] == ["recurring_cluster"]
+    assert a_id in covered["dismissed"]
+
+    learnings_path.write_text("# Learnings\n\n" + _DISMISS_A, encoding="utf-8")
+    back = hq.refresh_queue(repo)
+    assert back["items"] == []
+    assert back["total_pending"] == 0
+    assert a_id in back["dismissed"]
+
+
+def test_dismissing_counts_only_current_items(tmp_path: Path) -> None:
+    """A kept dismissal of an absent item does not inflate a later dismiss's counts."""
+    learnings_path = tmp_path / "dismiss_absent" / ".living" / "learnings.md"
+    repo = _dismiss_repo(tmp_path, _DISMISS_A + _DISMISS_B)
+    res = hq.refresh_queue(repo, force=True)
+    a_id = next(it["id"] for it in res["items"] if it["title"].startswith("Dropna"))
+    b_id = next(it["id"] for it in res["items"] if it["id"] != a_id)
+    assert hq.dismiss_item(repo, a_id)["ok"] is True
+    learnings_path.write_text("# Learnings\n\n" + _DISMISS_B, encoding="utf-8")
+    hq.refresh_queue(repo)
+
+    assert hq.dismiss_item(repo, b_id)["ok"] is True
+    q = _queue_file(repo)
+    assert set(q["dismissed"]) == {a_id, b_id}
+    assert q["dismissed_count"] == 1
+    assert q["dismissed_entry_count"] == 1
+    assert q["total_pending"] == 0
+
+
+def test_dismissal_is_pruned_once_its_learning_ships(tmp_path: Path) -> None:
+    """Shipping is a positive signal: the dismissal has nothing left to hide."""
+    learnings_path = tmp_path / "dismiss_absent" / ".living" / "learnings.md"
+    repo = _dismiss_repo(tmp_path, _DISMISS_A + _DISMISS_B)
+    res = hq.refresh_queue(repo, force=True)
+    a_id = next(it["id"] for it in res["items"] if it["title"].startswith("Dropna"))
+    assert hq.dismiss_item(repo, a_id)["ok"] is True
+    shipped = _DISMISS_A.replace(
+        "**mitigation_type**: ambient-awareness", "**mitigation_type**: structural"
+    ).replace("after dropna.", "after dropna. Shipped: tests/test_cohort.py")
+    learnings_path.write_text("# Learnings\n\n" + shipped + _DISMISS_B, encoding="utf-8")
+    assert a_id not in hq.refresh_queue(repo)["dismissed"]
