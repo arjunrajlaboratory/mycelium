@@ -776,6 +776,24 @@ def test_a_refused_startup_stays_reported_as_such_after_later_hook_failures(cycl
     assert "could not start lifecycle tracking for this work cycle: startup: refused" in injected
 
 
+def test_only_a_startup_cause_makes_a_running_startup_unrecoverable():
+    # Startup is never redispatched, so a startup failure ends the cycle at
+    # once. A later, unrelated cause (an interrupted Stop check) can still be
+    # settled by retrying Stop, even if startup is left marked running.
+    def turn(**fields):
+        return dict({"uncertain": True, "actions": {"startup": "running"}}, **fields)
+
+    assert ag.unrecoverable_startup(turn(uncertain_cause="startup: refused because of a symlink"))
+    assert not ag.unrecoverable_startup(turn(
+        uncertain_cause="Stop finalization: an earlier Stop check ended before recording "
+                        "whether it finalized this work cycle"))
+    assert not ag.unrecoverable_startup(turn(uncertain=False, uncertain_cause="startup: x"))
+    assert not ag.unrecoverable_startup(dict(turn(uncertain_cause="startup: x"), actions={"startup": "done"}))
+    # State written before uncertain_cause existed names the failure in last_hook_error.
+    assert ag.unrecoverable_startup(turn(last_hook_error="startup: timed out"))
+    assert not ag.unrecoverable_startup(turn())
+
+
 def test_a_long_cause_keeps_the_step_it_names():
     turn = {"uncertain": False}
     ag.mark_uncertain(turn, "command step 7: native execution evidence unavailable (" + "x" * 3000 + ")")

@@ -4,7 +4,8 @@
 # Runs scilintr on PostToolUse file edits for .py / .R / .r analysis files.
 # Always fails open (exit 0), exits in pure bash without spawning Python when
 # MYCELIUM_AUTO_LINT != 1, when stdin is empty or mentions no .py/.R/.r file,
-# or on obvious non-analysis single-file Edit/Write/NotebookEdit targets.
+# on obvious non-analysis single-file Edit/Write/NotebookEdit targets, or when
+# the repository has certainly not opted in via .living/linters.json.
 # Logs unexpected crashes to .mycelium/last-lint-error.log (symlink-safe).
 
 set -uo pipefail
@@ -60,6 +61,71 @@ if [[ "$INPUT" =~ \"(tool_name|toolName)\"[[:space:]]*:[[:space:]]*\"(Edit|Write
         exit 0
         ;;
     esac
+  fi
+fi
+
+# Zero-Python opt-in pre-check. On Codex and Antigravity this hook runs in every
+# repository the user opens; one that has not opted in via .living/linters.json
+# must not pay for a Python start per edit. Find the repository root as
+# auto_lint.py does (payload cwd when it is a directory, else the process
+# directory; physical path; nearest non-symlink .living/, stopping at .git) and
+# exit only when the answer is certainly "not opted in". Anything this cannot
+# read exactly (escaped JSON, an ambiguous cwd) goes to Python, which decides.
+_optin_root() {
+  local dir="$PWD" cand
+  if [[ "$INPUT" =~ \"cwd\"[[:space:]]*: ]]; then
+    if [[ "$INPUT" =~ \"cwd\"[[:space:]]*:.*\"cwd\"[[:space:]]*: ]]; then
+      return 2
+    fi
+    if ! [[ "$INPUT" =~ \"cwd\"[[:space:]]*:[[:space:]]*\"([^\"\\]*)\" ]]; then
+      return 2
+    fi
+    cand="${BASH_REMATCH[1]}"
+    if [[ -n "$cand" ]] && [[ -e "$cand" || -L "$cand" ]]; then
+      [[ -d "$cand" ]] || return 2
+      dir="$cand"
+    fi
+  fi
+  dir=$(CDPATH='' cd -- "$dir" 2>/dev/null && pwd -P) || return 2
+  while :; do
+    if [[ -L "$dir/.living" ]]; then
+      return 1
+    fi
+    if [[ -d "$dir/.living" ]]; then
+      printf '%s' "$dir"
+      return 0
+    fi
+    if [[ -e "$dir/.git" || -L "$dir/.git" ]]; then
+      return 1
+    fi
+    if [[ -z "$dir" || "$dir" == "/" ]]; then
+      return 1
+    fi
+    dir="${dir%/*}"
+    [[ -n "$dir" ]] || dir="/"
+  done
+}
+# 0: certainly no linter enabled; 1: defer to Python. Bytes, not characters.
+_optin_disabled() {
+  local LC_ALL=C text
+  { text=$(<"$1"); } 2>/dev/null || return 1
+  [[ "$text" == *\\* ]] && return 1
+  [[ "$text" =~ \"scilintr(-r)?\"[[:space:]]*:[[:space:]]*true ]] && return 1
+  return 0
+}
+_OPTIN_RC=0
+_OPTIN_ROOT=$(_optin_root) || _OPTIN_RC=$?
+if [[ "$_OPTIN_RC" -eq 1 ]]; then
+  exit 0  # not in a Mycelium repository
+fi
+if [[ "$_OPTIN_RC" -eq 0 ]]; then
+  [[ "$_OPTIN_ROOT" == "/" ]] && _OPTIN_ROOT=""
+  _LINTERS_JSON="$_OPTIN_ROOT/.living/linters.json"
+  if [[ ! -e "$_LINTERS_JSON" && ! -L "$_LINTERS_JSON" ]]; then
+    exit 0  # undecided: auto-lint stays off
+  fi
+  if [[ -f "$_LINTERS_JSON" && ! -L "$_LINTERS_JSON" ]] && _optin_disabled "$_LINTERS_JSON"; then
+    exit 0  # no linter enabled
   fi
 fi
 

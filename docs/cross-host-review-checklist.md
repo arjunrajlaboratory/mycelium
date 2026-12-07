@@ -55,7 +55,7 @@ hook, filesystem, or lifecycle boundaries.
       `mycelium-data-tracker.sh`, `mycelium-active-recall.sh`); the activity
       tracker, auto-linter (`mycelium-auto-lint.sh`), and the I/O observer on
       `apply_patch` PostToolUse; and Stop.
-- [ ] Every PreToolUse handler is observation only: it exits 0 on every
+- [ ] The I/O observer's PreToolUse handler is observation only: it exits 0 on every
       path and writes only under `.mycelium/io/` after the shared-state
       containment check. The one exception is Antigravity's private
       snapshot of the host's own conversation store, in a temporary
@@ -69,6 +69,17 @@ hook, filesystem, or lifecycle boundaries.
       `permissionOverrides`; the wrapper, not the Python helper, prints it.
       A change to this handler needs a live App check that prompts, "Always
       Allow" grants and denials are unchanged.
+- [ ] The active-recall PreToolUse handler (`mycelium-active-recall.sh`, on
+      Claude and Codex) is not observation only, and the observer's rules above
+      do not cover it. It exits 0 on every path and never emits a permission
+      decision, but it writes outside `.mycelium/io/`: per-session state, events
+      and pending-recovery records under `.mycelium/sessions/<id>/`, the
+      repository's `.mycelium/.pending-recovery` sentinel, lock files under
+      `.mycelium/locks/`, and the memory index `.mycelium/memory-index.sqlite`.
+      It may print `hookSpecificOutput.additionalContext` with matching lessons.
+      Its lock waits are short and fail open, its Claude registrations carry a
+      `timeout`, and a repository opted out in `.living/active-recall.json`
+      gets no output and no writes.
 - [ ] A Bash call's observation runs before session gating, so a lock
       timeout, a missing transaction, or a foreign owner never costs it; an
       observation that cannot be made says `unavailable` with a reason and
@@ -239,7 +250,22 @@ hook, filesystem, or lifecycle boundaries.
 - [ ] Only an accepted Stop finalizes the log and registry entry and removes or
       archives active state.
 - [ ] Stop continuation messages identify the unmet requirement precisely and
-      do not enter an infinite retry loop.
+      do not enter an infinite retry loop. The plain ".living/ not updated"
+      block is given at most three times per transaction, whatever changes
+      in between; the fourth Stop accepts with a `systemMessage` (why,
+      consequence, what to do; shown on Claude Code, not by `codex exec`
+      or Antigravity), a `- Reflection
+      skipped:` log footer line and one pending note for the next
+      SessionStart (removed only after it was delivered), and writes nothing
+      into the knowledge files. A `.living/` update, an accepted Stop, a new
+      work cycle or an abandoned transaction resets the count,
+      `stop_hook_active` alone never releases, a counter whose bytes are not
+      exactly a digit 0..3 and a newline is reset, one that cannot be kept
+      keeps blocking except on a `stop_hook_active` retry, and only a change
+      set verified against the session baseline is released (never a missing
+      baseline, failed comparison, unrecorded work or busy lock). A tight
+      SessionStart budget shows a compact notice rather than none. Known
+      limit: after a session moves from a checkout whose changes could not be compared, the cap can still release, and the warning then lists only the changes this checkout saw.
 - [ ] An accepted Stop emits only `systemMessage`, on every host, and never
       `additionalContext`. On Claude, `hookSpecificOutput.additionalContext`
       on a Stop continues the conversation like a block. A provenance gap
@@ -648,8 +674,9 @@ exercise them.
 | An async native command overwrites an existing output after its first hook | No output snapshot is finalized while RUNNING; matching terminal evidence produces one action with the final observed hash, while unavailable completion remains unresolved. |
 | The Antigravity PreToolUse helper crashes, prints another decision, exits silently, cannot start, or hangs with SIGALRM blocked | The packaged wrapper still prints exactly `{"decision": "allow"}` and exits 0 within about 2 s; a live App run shows prompts, "Always Allow" grants and denials unchanged. |
 | An App edit's callback found its row RUNNING, and a later command runs the edited script | At the command's PreToolUse the edit is closed only if the App store's row for that exact step is a DONE, verified FileEdit in this root. The command's output is then `sole`. A row that is still running, failed, of another shape or step, outside the root, or with no time left keeps the edit open, and the output stays `shared`. The late callback, Stop recovery and a parallel PreToolUse add no second observation: the journal accepts only the first close (`once`). The store copy and the close's lock waits stay inside the PreToolUse budget, and an edit is looked up at only a few later calls. A closer that cannot reach the journal publishes nothing. A case variant of a protected folder is skipped only when it is that folder on disk: Pre, callback, Stop recovery and the IDE's Post agree. |
-| An Antigravity PreToolUse arrives for a foreign native root, an unsupported tool or an edit under a root-level folder stored on disk as `.living` or `.mycelium` (protected folders the observer never walks), or not yet existing and spelled so | Nothing under `.mycelium/io` is written; the answer is still `allow`. |
+| An Antigravity PreToolUse arrives for a foreign native root, an unsupported tool or an edit of a file with no other name under a root-level folder stored on disk as `.living` or `.mycelium` (protected folders the observer never walks), or not yet existing and spelled so | Nothing under `.mycelium/io` is written; the answer is still `allow`. |
 | On a case-insensitive volume the project's folder is stored on disk as `.Living`, and an Antigravity App, `agy` or IDE edit spelled `.living/...` runs beside a command, settled by its callback, an early close at a later PreToolUse, Stop recovery or the IDE PostToolUse | The adapter and the observer judge the folder by its name on disk: the edit opens an observer interval (the observer walks `.Living`), and the command's write of that file is never `sole`. An edit spelled `.Living/...` into a folder stored as `.living` still opens none. An edit of a root-level file or link named `.living` or `.mycelium` opens one too: the observer excludes only folders of those names. Activity credit is unchanged: it still follows the spelling, as the shared activity tracker does. |
+| An Antigravity App, `agy` or IDE edit names a watched file by another path while a command runs beside it: the project root spelled through a case or Unicode alias, a symbolic link inside or outside the checkout (including one from `.living`), a `..`, or a hard link from `.living` or from outside every root; settled by its callback, an early close at a later PreToolUse, Stop recovery or the IDE PostToolUse | Every path places the edit by the file it reaches on disk (`observed_edit_roots`): links followed, the root matched by directory identity, the deepest root first (a path spelled under an outer root that lands in a nested root through an alias is the nested root's, never direct). It opens an observer interval in that root and is closed there with an edit observation that names the walked file, with its bytes unknown and no `single_path`; a hard-linked file is observed so in every opted-in root, and an edit in a nested checkout also in an outer root whose `.mycelium/io/scope` `root` line walks it (lines compared case-folded; a line that starts inside the nested root walks even its `.living`). Auto-lint and recall keep their exact-spelling rule: never through a link. (As for any edit, Stop recovery observes only in the last root; an interval it leaves in another root ends at turn end.) The command's write of that file is never `sole`. No such edit is hashed or earns activity credit, which still follows the exact spelling, and the IDE PostToolUse no longer fails on a linked edit path. A path that reaches only `.living` or `.mycelium` (an alias or a link into them, with one name) still opens none. |
 | An Antigravity App, `agy` or IDE edit writes under `.agents`, `_agents` or `.agent` (protected, but walked by the command observer) while a command runs beside it, whether the edit is settled by its callback, an early close at a later PreToolUse, Stop recovery or the IDE PostToolUse | The edit opens an observer interval and earns no activity credit. The command's write of that file is never `sole`. While the edit is still open (an App or `agy` callback saw its row RUNNING and nothing has closed it yet), the write may read `shared` and `current-in-record`, with the edit reported as an open call, as for any open App edit. Once the edit is settled and closed with its edit observation, the write is not `current-in-record`. |
 | An Antigravity command the Pre cannot observe still runs (App `IsDaemon`/`BypassSandbox`/unknown argument, IDE `Cwd` outside the project, or an inactive work cycle) and writes while a later foreground call runs | It is journaled without a snapshot as a background call, which turn end leaves open; the later call is marked overlapping, and the index never gives its write `current-in-record` with sole attribution. |
 | A new Antigravity host profile is added (as the CLI joined the App), or a conversation, transcript or step store belongs to another Antigravity host | Every literal host list in the shell hooks, `mycelium_hook_state.py`, `io_observer.py` and the agent-CLI guards names the new host, each guarded by a test that fails when its entry is removed. Each store-backed profile reads only its own native store, and another host's conversation root is refused before any write. |
@@ -666,6 +693,7 @@ exercise them.
 | Bash creates or modifies a project file without `apply_patch` | Stop enforces the living-repository update requirement. |
 | An accepted Stop on Claude has a lineage gap (e.g. from helper `--help` calls) | The Stop emits only `systemMessage`, with no empty line; the gap is in the finalized log footer; the published handoff is exactly what Stop publishes without a gap; no further turn or transaction starts. |
 | First Stop is blocked, more work occurs, then Stop succeeds | State remains active after the block, and the final log includes the later work. |
+| The agent will not update `.living/` (the user said not to, or a permission prompt or sandbox refused the write) and ends its turn repeatedly, on Claude Code, Codex and Antigravity | Three blocks, then an accepted Stop whose warning names the changed files (non-ASCII names whole) and says why, what it costs and what to do; a `- Reflection skipped:` footer line; one note (latest skip, count of earlier ones) that SessionStart shows first and within its budget until a start delivers it (Antigravity: its last allowed Stop accepts, and the next user turn's PreInvocation carries the note). Edits between Stops still count; a `.living/` update, accepted Stop, new work cycle or abandoned transaction resets; a missing baseline, failed comparison, unrecorded work or a busy lock never releases; a malformed counter is reset, one that cannot be kept blocks except on a `stop_hook_active` retry; no knowledge file is written. |
 | Multiple Stop hooks run concurrently | Exactly one finalization, registry row, lineage extraction, and cleanup occurs. |
 | Python runs as `python3 -u`, `python3 -W`, an absolute or venv interpreter, `/usr/bin/env python3`, or `python -m` | Execution reminders and lineage events are emitted according to policy. |
 | Project path contains spaces or Unicode | Hooks, state, logs, and lineage remain correct. |

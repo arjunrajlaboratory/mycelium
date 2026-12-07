@@ -194,6 +194,11 @@ def test_antigravity_real_edit_then_passing_rerun_earns_credit(
     assert observed, "PreToolUse must observe edit step on active turn"
     script.write_text("weights = [1.0, 2.0]\n", encoding="utf-8")
     _append_step(transcript, step_index=2, source="MODEL", type="CODE_ACTION", status="DONE")
+    # The IDE reports the finished edit call; only such a verified edit reaches recall.
+    ag.dispatch(
+        "PostToolUse",
+        dict(p, stepIdx=2, error="", toolCall={"name": "replace_file_content", "args": {"TargetFile": str(script)}}),
+    )
 
     # Model re-runs the exact failed command -> PreToolUse freezes pre_run_change=True.
     ag._pre_tool_use(
@@ -317,6 +322,10 @@ def _seed_lint_state(
 ) -> Path:
     sdir = repo / ".mycelium" / "sessions" / session_id
     sdir.mkdir(parents=True, exist_ok=True)
+    linters = repo / ".living" / "linters.json"
+    if not linters.exists():
+        # Lint state exists only in a repository that opted in; Stop re-lints only there.
+        linters.write_text('{"linters": {"scilintr": true}}\n', encoding="utf-8")
     sp = sdir / "auto-lint-state.json"
     sp.write_text(
         json.dumps(
@@ -604,133 +613,13 @@ def test_bold_colon_tags_and_hardening_queue_shipped_count(tmp_path: Path) -> No
 # ---------------------------------------------------------------------------
 
 
-def test_antigravity_cli_generic_transcript_shape_earns_credit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Real App/CLI GENERIC transcript (no top-level command/exit_code) earns credit via PLANNER_RESPONSE."""
-    ag, cid, repo, _ide_tx, p, script = _setup_antigravity_env(tmp_path, monkeypatch)
-    brain = tmp_path / "home/.gemini/antigravity-cli/brain" / cid
-    logs = brain / ".system_generated/logs"
-    logs.mkdir(parents=True)
-    transcript = logs / "transcript_full.jsonl"
-    transcript.write_text(
-        json.dumps(
-            {
-                "step_index": 0,
-                "source": "USER_EXPLICIT",
-                "type": "USER_INPUT",
-                "status": "DONE",
-            }
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    cli_p = {
-        **p,
-        "artifactDirectoryPath": str(brain),
-        "transcriptPath": str(transcript),
-    }
-    cmd = "pytest tests/test_nan_weights.py"
-
-    ag.dispatch("PreInvocation", dict(cli_p, lastUserInput="fix nan weights"), host="antigravity-cli")
-    _append_step(
-        transcript,
-        step_index=1,
-        source="MODEL",
-        type="PLANNER_RESPONSE",
-        status="DONE",
-        tool_calls=[{"name": "run_command", "args": {"CommandLine": cmd}}],
-    )
-    _append_step(
-        transcript,
-        step_index=2,
-        source="MODEL",
-        type="GENERIC",
-        status="DONE",
-        content="Created At: 2026-12-03\nCommand exited with code 1.\n\nCommand output:\nValueError: Input contains NaN weights\n",
-    )
-    ag.dispatch(
-        "PreInvocation",
-        dict(cli_p, initialNumSteps=3, lastUserInput="fix nan weights"),
-        host="antigravity-cli",
-    )
-    assert (repo / ".mycelium" / ".pending-recovery").is_file()
-
-    observed = ag.pre_tool_use(
-        {
-            **cli_p,
-            "stepIdx": 3,
-            "toolCall": {"name": "edit_file", "args": {"Path": str(script)}},
-        },
-        "antigravity-cli",
-        deadline=time.monotonic() + 2.0,
-    )
-    assert observed
-    script.write_text("weights = [1.0, 2.0]\n", encoding="utf-8")
-
-    ag.pre_tool_use(
-        {
-            **cli_p,
-            "stepIdx": 4,
-            "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
-        },
-        "antigravity-cli",
-        deadline=time.monotonic() + 2.0,
-    )
-    _append_step(
-        transcript,
-        step_index=4,
-        source="MODEL",
-        type="PLANNER_RESPONSE",
-        status="DONE",
-        tool_calls=[
-            {"name": "read_file", "args": {"Path": str(repo / "README.md")}},
-            {"name": "run_command", "args": {"CommandLine": cmd}},
-        ],
-    )
-    # Guard: read_file containing "Command exited with code 0." is NOT a command_pass.
-    _append_step(
-        transcript,
-        step_index=5,
-        source="MODEL",
-        type="GENERIC",
-        status="DONE",
-        content="Command exited with code 0.\n1 passed\n",
-    )
-    _append_step(
-        transcript,
-        step_index=6,
-        source="MODEL",
-        type="GENERIC",
-        status="DONE",
-        content="Created At: 2026-12-03\nCommand exited with code 0.\n\nCommand output:\n1 passed in 0.14s\n",
-    )
-    recs = ag.transcript_records(transcript)
-    by_idx = {r["step_index"]: r for r in recs}
-    assert by_idx[2].get("command") == cmd
-    assert not by_idx[5].get("command_pass")
-    assert by_idx[6].get("command_pass") is True
-    assert by_idx[6].get("command") == cmd
-
-    ag.dispatch(
-        "Stop",
-        dict(
-            cli_p,
-            initialNumSteps=7,
-            fullyIdle=True,
-            terminationReason="NO_TOOL_CALL",
-            executionNum=0,
-        ),
-        host="antigravity-cli",
-    )
-    ledger = ra.load_ledger(repo)["entries"]
-    assert sum(e.get("verified_crash_resolved", 0) for e in ledger.values()) == 1
-
-
 def test_antigravity_ide_subdir_cwd_without_top_level_cmd_earns_credit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Real IDE RUN_COMMAND (no top-level command/cwd) + subdir Cwd earns credit consistently."""
+    """Real IDE RUN_COMMAND (no top-level command/cwd) + subdir Cwd earns credit consistently.
+
+    The command and its Cwd come from the IDE's own run_command call (PostToolUse), the
+    edit from its finished edit call."""
     ag, cid, repo, transcript, p, script = _setup_antigravity_env(tmp_path, monkeypatch)
     sub = repo / "sub"
     sub.mkdir()
@@ -754,6 +643,8 @@ def test_antigravity_ide_subdir_cwd_without_top_level_cmd_earns_credit(
         exit_code=1,
         output="ValueError: Input contains NaN weights",
     )
+    run_cmd = {"name": "run_command", "args": {"CommandLine": cmd, "Cwd": str(sub)}}
+    ag.dispatch("PostToolUse", dict(p, stepIdx=2, error="exit status 1", toolCall=run_cmd))
     ag.dispatch("PreInvocation", dict(p, initialNumSteps=3, lastUserInput="fix subdir test"))
     assert (repo / ".mycelium" / ".pending-recovery").is_file()
 
@@ -767,6 +658,11 @@ def test_antigravity_ide_subdir_cwd_without_top_level_cmd_earns_credit(
         time.monotonic() + 2.0,
     )
     script.write_text("weights = [1.0]\n", encoding="utf-8")
+    _append_step(transcript, step_index=3, source="MODEL", type="CODE_ACTION", status="DONE")
+    ag.dispatch(
+        "PostToolUse",
+        dict(p, stepIdx=3, error="", toolCall={"name": "replace_file_content", "args": {"TargetFile": str(script)}}),
+    )
 
     ag._pre_tool_use(
         {
@@ -794,6 +690,7 @@ def test_antigravity_ide_subdir_cwd_without_top_level_cmd_earns_credit(
         exit_code=0,
         output="1 passed in 0.08s\n",
     )
+    ag.dispatch("PostToolUse", dict(p, stepIdx=5, error="", toolCall=run_cmd))
     ag.dispatch(
         "Stop",
         dict(p, initialNumSteps=6, fullyIdle=True, terminationReason="NO_TOOL_CALL", executionNum=0),
@@ -1199,6 +1096,12 @@ def test_antigravity_cross_turn_lint_cancelled_stop_header_spoof_and_long_cmd(
         exit_code=1,
         output="ValueError: Input contains NaN weights",
     )
+    # The IDE's own run_command call names the command (no top-level command in the record).
+    ag.dispatch(
+        "PostToolUse",
+        dict(p, stepIdx=2, error="exit status 1",
+             toolCall={"name": "run_command", "args": {"CommandLine": long_cmd, "Cwd": str(repo)}}),
+    )
     ag.dispatch("PreInvocation", dict(p, initialNumSteps=3, lastUserInput="fix nan"))
 
     ag.pre_tool_use(
@@ -1250,6 +1153,11 @@ def test_antigravity_cross_turn_lint_cancelled_stop_header_spoof_and_long_cmd(
         status="DONE",
         exit_code=0,
         content="Command exited with code 0.\n\nCommand output:\nCommand exited with code 1.\n1 passed in 0.1s\n",
+    )
+    ag.dispatch(
+        "PostToolUse",
+        dict(p, stepIdx=8, error="",
+             toolCall={"name": "run_command", "args": {"CommandLine": long_cmd, "Cwd": str(repo)}}),
     )
     # F5: Cancelled Stop still finalizes adaptive telemetry
     ag.dispatch(
@@ -1561,8 +1469,8 @@ def test_round2_health_fail_open_v3_deletion_and_antigravity_cancelled_err(
     assert h_corrupt["hardening_queue"]["shipped_count"] is None  # malformed: unknown, not 0
     assert h_corrupt["hardening_queue"]["total_pending"] == 0
 
-    # F9: read_file without command metadata containing "Command exited with code 1." is NOT tool_error,
-    # and line-1 "Output:\nCommand exited with code 1." does not trigger false tool_error.
+    # F9: a record whose content only quotes the host's exit line below another label is
+    # not a command failure: the exit header must lead the record.
     ag, cid, ag_repo, transcript, p, script = _setup_antigravity_env(tmp_path, monkeypatch)
 
     ag.dispatch("PreInvocation", dict(p, lastUserInput="fix nan weights"))
@@ -1570,68 +1478,38 @@ def test_round2_health_fail_open_v3_deletion_and_antigravity_cancelled_err(
         transcript,
         step_index=1,
         source="MODEL",
-        type="PLANNER_RESPONSE",
-        status="DONE",
-        tool_calls=[
-            {"name": "read_file", "args": {"Path": str(ag_repo / "README.md")}},
-            {"name": "run_command", "args": {"CommandLine": "python3 run_job.py"}},
-        ],
-    )
-    _append_step(
-        transcript,
-        step_index=2,
-        source="MODEL",
-        type="GENERIC",
-        status="DONE",
-        content=(
-            "Created At: 2026-12-04T00:00:00Z\n"
-            "Command exited with code 1.\n\n"
-            "Command output:\n"
-            "some doc note quoting wrapper output\n"
-        ),
-    )
-    _append_step(
-        transcript,
-        step_index=3,
-        source="MODEL",
         type="GENERIC",
         status="DONE",
         content="Output:\nCommand exited with code 1.\n",
     )
     recs = ag.transcript_records(transcript)
     by_idx = {r["step_index"]: r for r in recs}
-    assert not by_idx[2].get("tool_error")
-    assert not by_idx[3].get("tool_error")
+    assert not by_idx[1].get("tool_error")
 
-    # F5: Cancelled Stop immediately after a failing RUN_COMMAND (no intermediate PreInvocation)
-    # still forwards PostToolUseFailure before Stop ledger attribution.
+    # F5: a cancelled Stop right after a failing RUN_COMMAND (no intermediate PreInvocation)
+    # still finalizes recall without error. The failure reaches recall's bookkeeping only:
+    # no lesson is counted as shown for it, since none reached the agent.
+    run_cmd = {"name": "run_command", "args": {"CommandLine": "python3 run_job.py", "Cwd": str(ag_repo)}}
     _append_step(
         transcript,
-        step_index=4,
-        source="MODEL",
-        type="PLANNER_RESPONSE",
-        status="DONE",
-        tool_calls=[{"name": "run_command", "args": {"CommandLine": "python3 run_job.py"}}],
-    )
-    _append_step(
-        transcript,
-        step_index=5,
+        step_index=2,
         source="MODEL",
         type="RUN_COMMAND",
         status="ERROR",
         exit_code=1,
         output="ValueError: Input contains NaN weights",
     )
+    ag.dispatch("PostToolUse", dict(p, stepIdx=2, error="exit status 1", toolCall=run_cmd))
     ag.dispatch(
         "Stop",
-        dict(p, initialNumSteps=6, fullyIdle=True, terminationReason="USER_CANCELLED", error="cancelled"),
+        dict(p, initialNumSteps=3, fullyIdle=True, terminationReason="USER_CANCELLED", error="cancelled"),
     )
     ledger = ra.load_ledger(ag_repo)["entries"]
     assert sum(
         (e.get("outcomes") or {}).get("injected_reactive_unresolved", 0)
         + e.get("post_injection_error", 0)
         for e in ledger.values()
-    ) >= 1
+    ) == 0
 
 
 def _write_health_repo_scaffold(

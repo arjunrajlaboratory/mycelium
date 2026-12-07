@@ -170,6 +170,26 @@ def _format_match(record: dict) -> str:
     return record["text"]
 
 
+def _finding_id_aliases(entry_id: str) -> list[str]:
+    """Other spellings of a finding ID: `F-002` is also `F-2`, and the reverse."""
+    import memory_index as mi
+
+    num = mi.finding_number(entry_id)
+    if num is None:
+        return []
+    return [a for a in (f"F-{num}", f"F-{num:03d}") if a != entry_id.upper()]
+
+
+def _add_finding_aliases(id_map: dict, entries: list[dict]) -> None:
+    """Let `--expand F-2` and `--expand F-002` reach the same finding.
+
+    Real IDs win: an alias never replaces an entry already keyed by that ID.
+    """
+    for e in entries:
+        for alias in _finding_id_aliases(e["entry_id"]):
+            id_map.setdefault(alias, e)
+
+
 def expand_entries(
     living_dir: Path,
     entry_ids: list[str],
@@ -211,6 +231,7 @@ def expand_entries(
             local_map[str(e["canonical_key"]).upper()] = e
         if e.get("stable_id"):
             local_map[str(e["stable_id"]).upper()] = e
+    _add_finding_aliases(local_map, local_entries)
 
     parent_maps: list[tuple[str, Path, dict[str, tuple[dict, str]]]] = []
     if use_parent and fr is not None:
@@ -227,6 +248,9 @@ def expand_entries(
                     pmap[f"PARENT:{e['entry_id']}".upper()] = pair
                     pmap[f"PARENT:{p_name}:{e['entry_id']}".upper()] = pair
                     pmap[e["entry_id"].upper()] = pair
+                for e in p_entries:
+                    for alias in _finding_id_aliases(e["entry_id"]):
+                        pmap.setdefault(alias, pmap[e["entry_id"].upper()])
                 parent_maps.append((f"parent:{p_name}", p_living, pmap))
             except Exception:
                 continue

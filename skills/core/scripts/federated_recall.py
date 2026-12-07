@@ -45,6 +45,7 @@ import sys
 import tempfile
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
@@ -52,10 +53,19 @@ if str(_SCRIPT_DIR) not in sys.path:
 
 import markdown_fences as fences  # noqa: E402
 import memory_index as mi  # noqa: E402
-from mycelium_locks import durable_path_lock, preflight_target  # noqa: E402
+from mycelium_locks import LockError, durable_path_lock, preflight_target  # noqa: E402
 
+# Also the parser version: bump it whenever parsing changes what an index holds,
+# so an index built by an older parser is rebuilt even when no source changed.
 # Schema "g4": owner terminal statuses (rejected, contradicted, invalidated, held) get their own labels.
-GLOBAL_SCHEMA_VERSION = "g4"
+# Schema "g5": rebuild indexes made before the round-6 parser fixes (a leading BOM, status rules).
+# Schema "g6": an error anchor taken from prose ends with the exception message (memory_index m7).
+# Schema "g7": error anchors keep the details that are part of the message (memory_index m8).
+# Schema "g8": a quoted value followed by prose ends the error anchor (memory_index m9).
+# Schema "g9": an error in a code span stays whole; prose is cut after a quoted value only
+# before clear explanation (memory_index m10).
+# Schema "g10": ", so" after a quoted value ends an anchor; "when 'mode'" does not (memory_index m11).
+GLOBAL_SCHEMA_VERSION = "g10"
 GLOBAL_TIER_DISCOUNT = 0.6
 PARENT_TIER_DISCOUNT = 0.4
 STALE_PENALTY = 0.35
@@ -69,6 +79,32 @@ _LAST_VALIDATED_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
 _HYPHEN_LIB_RE = re.compile(r"\b[a-z][a-z0-9]*(?:-[a-z0-9]+){1,4}\b", re.IGNORECASE)
 _PRIVATE_USER_PATH_RE = re.compile(
     r"(?:(?:/Users/|/home/)[A-Za-z0-9._-]+/|[A-Za-z]:\\+Users\\+[A-Za-z0-9._-]+\\+)"
+)
+# Path refusal is refuse-by-default at the token level. Text is split into tokens at
+# whitespace, quotes, backticks, brackets and parentheses. A token, or the rest of a
+# token after a separator such as `=`, `:` or `#!`, is a path when it starts with
+# `/`, `~` (not `~5`, an approximation), `C:\` or `C:/`, or `\\`; one segment is
+# enough (`/cohort.csv`). A path is refused unless it is exactly in
+# _ALLOWED_SYSTEM_PATH_RE. A slash inside a word (`and/or`, `mg/kg`, `5/10`) or after
+# `.` (`./x`) does not start a path. A URL is refused unless _is_public_web_url
+# accepts it.
+_TOKEN_RE = re.compile(r"""[^\s`'"()\[\]{}<>,;|]+""")
+_URL_START_RE = re.compile(r"(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*://")
+_PATH_START_RE = re.compile(r"(?<![\w.~/\\-])(?:[A-Za-z]:[\\/]|\\\\|/|~(?!\d))")
+_TOKEN_TRAILING_PUNCT = ".:!?"
+_HOST_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_PUBLIC_TLD_RE = re.compile(r"[a-z]{2,63}|xn--[a-z0-9-]{1,59}")
+_PRIVATE_TLDS = frozenset(
+    {"localhost", "localdomain", "local", "internal", "lan", "corp", "home", "intranet", "test", "invalid",
+     "example", "arpa"}
+)
+_PATH_IN_QUERY_RE = re.compile(r"[/\\]|%2f|%5c", re.IGNORECASE)
+# The only paths that may reach the shared store: device files, and one executable
+# directly under a bin directory (`#!/usr/bin/env python3`). Nothing else, not
+# /proc/self or /sys (`/proc/self/root/...` reaches the whole filesystem).
+_ALLOWED_SYSTEM_PATH_RE = re.compile(
+    r"/dev/(?:null|stdout|stderr|stdin|tty|zero|random|urandom)"
+    r"|(?:/usr/local/bin|/usr/bin|/bin)/[A-Za-z0-9._+-]+"
 )
 _GENERIC_PROJECT_ONLY_RE = re.compile(
     r"(?:\b(?:only\s+(?:for|in|applies\s+to)\s+(?:this|the\s+current|our)\s+(?:project|repo|repository|codebase)|"
@@ -242,6 +278,60 @@ def _has_private_user_path(text: str) -> bool:
     return bool(text and _PRIVATE_USER_PATH_RE.search(text))
 
 
+def _is_public_web_url(url: str) -> bool:
+    """True only for an http(s) URL to a public-looking dotted host, with no
+    userinfo and no path in its query or fragment. Everything else (file:, s3:,
+    localhost, an IP literal, a single-label or private-suffix host) is refused."""
+    try:
+        parts = urlsplit(url)
+        parts.port  # raises ValueError on a malformed port
+    except ValueError:
+        return False
+    if parts.scheme.lower() not in {"http", "https"} or "@" in parts.netloc:
+        return False
+    labels = (parts.hostname or "").rstrip(".").split(".")
+    if len(labels) < 2 or not all(_HOST_LABEL_RE.fullmatch(label) for label in labels):
+        return False
+    if not _PUBLIC_TLD_RE.fullmatch(labels[-1]) or labels[-1] in _PRIVATE_TLDS or "localhost" in labels:
+        return False
+    if url.count("://") > 1:
+        return False
+    return not _PATH_IN_QUERY_RE.search(f"{parts.query}#{parts.fragment}")
+
+
+def _names_a_path(piece: str) -> bool:
+    """True when a URL-free piece of a token holds a path that is not allowlisted."""
+    for m in _PATH_START_RE.finditer(piece):
+        candidate = piece[m.start():].rstrip(_TOKEN_TRAILING_PUNCT)
+        if not candidate.strip("/"):
+            continue  # a bare `/` (`sd / n`) names nothing
+        if _ALLOWED_SYSTEM_PATH_RE.fullmatch(candidate):
+            continue
+        return True
+    return False
+
+
+def _has_absolute_path(text: str) -> bool:
+    """True when text names any filesystem path or any non-public URL.
+
+    Checked before anything is written to the shared global store: a path
+    from one machine (`/mnt/clinic/cohort/visits.csv`, `/cohort.csv`) can name
+    private data and does not help another project, so a promotion carrying
+    one is refused. Refusal is the default; see _TOKEN_RE.
+    """
+    if not text:
+        return False
+    if _PRIVATE_USER_PATH_RE.search(text):
+        return True
+    for token in _TOKEN_RE.findall(text):
+        url = _URL_START_RE.search(token)
+        if _names_a_path(token[: url.start()] if url else token):
+            return True
+        if url and not _is_public_web_url(token[url.start():].rstrip(_TOKEN_TRAILING_PUNCT)):
+            return True
+    return False
+
+
 def assess_global_portability(entry: dict[str, Any]) -> tuple[bool, list[str]]:
     """Deterministic portability & safety audit for a global entry."""
     reasons: list[str] = []
@@ -273,18 +363,20 @@ def assess_global_portability(entry: dict[str, Any]) -> tuple[bool, list[str]]:
     return len(reasons) == 0, reasons
 
 
+def global_knowledge_dir_candidate(override: Path | None = None) -> Path:
+    """The global store path named by the caller, the environment, or the default."""
+    if override is not None:
+        return override
+    env_dir = (
+        os.environ.get("MYCELIUM_GLOBAL_KNOWLEDGE_DIR", "").strip()
+        or os.environ.get("MYCELIUM_KNOWLEDGE_DIR", "").strip()
+    )
+    return Path(env_dir) if env_dir else Path.home() / ".mycelium" / "knowledge"
+
+
 def resolve_global_knowledge_dir(override: Path | None = None) -> Path | None:
     """Resolve `~/.mycelium/knowledge` (or `MYCELIUM_GLOBAL_KNOWLEDGE_DIR` / `MYCELIUM_KNOWLEDGE_DIR`)."""
-    cand = override
-    if cand is None:
-        env_dir = (
-            os.environ.get("MYCELIUM_GLOBAL_KNOWLEDGE_DIR", "").strip()
-            or os.environ.get("MYCELIUM_KNOWLEDGE_DIR", "").strip()
-        )
-        if env_dir:
-            cand = Path(env_dir)
-        else:
-            cand = Path.home() / ".mycelium" / "knowledge"
+    cand = global_knowledge_dir_candidate(override)
     try:
         stop = cand.parent.parent if cand.parent.parent != cand.parent else None
         if _has_symlink_ancestor(cand, stop_at=stop):
@@ -372,8 +464,35 @@ def _split_keep_terminators(text: str) -> tuple[list[str], list[str]]:
 
 
 def _global_reader_lines(data: bytes) -> list[str]:
-    """The lines the global parser reads: UTF-8 with replacement, split by str.splitlines()."""
-    return data.decode("utf-8", errors="replace").splitlines()
+    """The lines the global parser reads: UTF-8 with replacement, split by str.splitlines().
+
+    A leading UTF-8 byte-order mark is dropped, so it cannot hide the first heading.
+    Line count and indices are unchanged, so the writer's byte view stays aligned.
+    """
+    text = data.decode("utf-8", errors="replace")
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    return text.splitlines()
+
+
+def _global_id_slug(stem: str, domain_slug: str, claimed: set[str]) -> str:
+    """The domain part of ``G-<domain>-<n>`` for one file, unique across the store.
+
+    The first file whose name reduces to a slug keeps it, so the hyphenated files
+    the writer creates keep their usual IDs. A later file with the same slug (a
+    legacy ``data_formats.md`` next to ``data-formats.md``) uses its own stem; if
+    that is taken too, a dotted suffix no ordinary slug or stem can produce.
+    """
+    stem_slug = re.sub(r"[^a-z0-9_-]+", "-", stem.lower()).strip("-")
+    for cand in (domain_slug, stem_slug):
+        if cand and cand not in claimed:
+            claimed.add(cand)
+            return cand
+    n = 2
+    while f"{domain_slug}.{n}" in claimed:
+        n += 1
+    claimed.add(f"{domain_slug}.{n}")
+    return f"{domain_slug}.{n}"
 
 
 def _global_h3_indices(lines: list[str]) -> list[tuple[int, str]]:
@@ -388,6 +507,14 @@ def _global_h3_indices(lines: list[str]) -> list[tuple[int, str]]:
     return out
 
 
+def _global_block_lines(lines: list[str], start: int, end: int) -> list[str]:
+    """One entry's lines (heading first) without trailing blank lines, as the parser reads it."""
+    block = lines[start:end]
+    while block and not block[-1].strip():
+        block.pop()
+    return block
+
+
 def parse_global_knowledge(global_dir: Path) -> list[dict[str, Any]]:
     """Parse all domain `.md` files inside `~/.mycelium/knowledge/` safely."""
     resolved = resolve_global_knowledge_dir(global_dir)
@@ -398,6 +525,7 @@ def parse_global_knowledge(global_dir: Path) -> list[dict[str, Any]]:
     entries: list[dict[str, Any]] = []
     file_order = 0
     seen_stable_per_domain: dict[str, int] = {}
+    claimed_id_slugs: set[str] = set()
 
     for path in _iter_global_domain_files(resolved):
         domain = path.stem
@@ -406,14 +534,13 @@ def parse_global_knowledge(global_dir: Path) -> list[dict[str, Any]]:
             raw_lines = _global_reader_lines(path.read_bytes())
         except OSError:
             continue
+        id_slug = _global_id_slug(domain, domain_slug, claimed_id_slugs)
 
         h3_indices = _global_h3_indices(raw_lines)
 
         for ordinal, (idx, heading) in enumerate(h3_indices, start=1):
             end_idx = h3_indices[ordinal][0] if ordinal < len(h3_indices) else len(raw_lines)
-            block_lines = raw_lines[idx:end_idx]
-            while block_lines and not block_lines[-1].strip():
-                block_lines.pop()
+            block_lines = _global_block_lines(raw_lines, idx, end_idx)
             body_lines = block_lines[1:]
             body_only = "\n".join(body_lines)
 
@@ -459,7 +586,7 @@ def parse_global_knowledge(global_dir: Path) -> list[dict[str, Any]]:
             anchor_src = "\n".join([clean_title, rule_summary, when_useful, tags_raw])
             anchors = _extract_global_anchors(anchor_src)
             file_order += 1
-            entry_id = f"G-{domain_slug}-{ordinal}"
+            entry_id = f"G-{id_slug}-{ordinal}"
 
             base_sid = mi.compute_stable_id(
                 f"global:{domain_slug}", clean_title, date_str, explicit_id
@@ -683,13 +810,43 @@ def _populate_global_connection(
     return {"total_entries": len(entries), "anchors_count": len(anchor_rows)}
 
 
+# A hook-path query waits this long for another builder, then answers from memory.
+GLOBAL_INDEX_HOOK_LOCK_WAIT = 2.0
+_GLOBAL_BUILD_ATTEMPTS = 3
+
+
+def _fresh_global_index_info(target_db: Path, t0: float) -> dict[str, Any]:
+    conn = sqlite3.connect(f"{Path(target_db).resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        total = conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0]
+    finally:
+        conn.close()
+    return {
+        "ok": True,
+        "rebuilt": False,
+        "db_path": str(target_db),
+        "db_mode": "disk",
+        "total_entries": total,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
+
+
 def build_global_index(
     global_dir: Path | None = None,
     db_path: Path | None = None,
     *,
     force: bool = False,
+    lock_timeout: float | None = None,
 ) -> dict[str, Any]:
-    """Compile `~/.mycelium/knowledge/*.md` into SQLite FTS5 + anchor sidecar index."""
+    """Compile `~/.mycelium/knowledge/*.md` into SQLite FTS5 + anchor sidecar index.
+
+    Builders of one index file hold one durable lock across fingerprint, parse and
+    publish. The source fingerprint is taken before parsing and checked again just
+    before the rename: if a domain file changed in between, the build starts over
+    (and gives up after a few tries), so an index never pairs old rules with a new
+    fingerprint. ``lock_timeout`` bounds the wait for another builder (hook paths
+    pass a short one); on timeout nothing is published and ``reason`` says so.
+    """
     resolved = resolve_global_knowledge_dir(global_dir)
     if resolved is None:
         return {"ok": False, "reason": "global_dir_unavailable", "total_entries": 0}
@@ -699,63 +856,64 @@ def build_global_index(
 
     t0 = time.perf_counter()
     if not force and _is_global_index_fresh(resolved, target_db):
-        conn = sqlite3.connect(f"{Path(target_db).resolve().as_uri()}?mode=ro", uri=True)
-        try:
-            total = conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0]
-        finally:
-            conn.close()
-        return {
-            "ok": True,
-            "rebuilt": False,
-            "db_path": str(target_db),
-            "db_mode": "disk",
-            "total_entries": total,
-            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-        }
+        return _fresh_global_index_info(target_db, t0)
 
-    entries = parse_global_knowledge(resolved)
-    sources_fp = _global_fingerprints(resolved)
     target_db.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=".global-memory-index-", suffix=".sqlite.tmp", dir=str(target_db.parent)
-    )
-    os.close(fd)
-    tmp_path = Path(tmp_name)
     try:
-        conn = sqlite3.connect(str(tmp_path))
-        try:
-            counts = _populate_global_connection(conn, entries, sources_fp)
-        finally:
-            conn.close()
-        os.replace(str(tmp_path), str(target_db))
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
-
-    return {
-        "ok": True,
-        "rebuilt": True,
-        "db_path": str(target_db),
-        "db_mode": "disk",
-        "total_entries": counts["total_entries"],
-        "anchors_count": counts["anchors_count"],
-        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-    }
+        with durable_path_lock(target_db, root=target_db.parent, timeout=lock_timeout):
+            # Another builder may have published while this one waited.
+            if not force and _is_global_index_fresh(resolved, target_db):
+                return _fresh_global_index_info(target_db, t0)
+            for _attempt in range(_GLOBAL_BUILD_ATTEMPTS):
+                sources_fp = _global_fingerprints(resolved)
+                entries = parse_global_knowledge(resolved)
+                fd, tmp_name = tempfile.mkstemp(
+                    prefix=".global-memory-index-", suffix=".sqlite.tmp", dir=str(target_db.parent)
+                )
+                os.close(fd)
+                tmp_path = Path(tmp_name)
+                try:
+                    conn = sqlite3.connect(str(tmp_path))
+                    try:
+                        counts = _populate_global_connection(conn, entries, sources_fp)
+                    finally:
+                        conn.close()
+                    if _global_fingerprints(resolved) != sources_fp:
+                        tmp_path.unlink(missing_ok=True)
+                        continue  # a domain file changed mid-build: rebuild from the new bytes
+                    os.replace(str(tmp_path), str(target_db))
+                except Exception:
+                    tmp_path.unlink(missing_ok=True)
+                    raise
+                return {
+                    "ok": True,
+                    "rebuilt": True,
+                    "db_path": str(target_db),
+                    "db_mode": "disk",
+                    "total_entries": counts["total_entries"],
+                    "anchors_count": counts["anchors_count"],
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                }
+            return {"ok": False, "reason": "sources_kept_changing", "total_entries": 0}
+    except LockError as exc:
+        return {"ok": False, "reason": "index_lock_unavailable", "error": str(exc), "total_entries": 0}
 
 
 def _open_global_connection(
-    global_dir: Path, target_db: Path
+    global_dir: Path, target_db: Path, *, lock_timeout: float | None = GLOBAL_INDEX_HOOK_LOCK_WAIT
 ) -> tuple[sqlite3.Connection, dict[str, Any]]:
     try:
-        build_info = build_global_index(global_dir, db_path=target_db, force=False)
+        build_info = build_global_index(global_dir, db_path=target_db, force=False, lock_timeout=lock_timeout)
         if not build_info.get("ok"):
             raise OSError(build_info.get("reason", "build_failed"))
         conn = sqlite3.connect(f"{Path(target_db).resolve().as_uri()}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
         return conn, build_info
     except (PermissionError, OSError, sqlite3.OperationalError):
-        entries = parse_global_knowledge(global_dir)
+        # Unwritable, busy or unstable disk index: answer from an in-memory copy
+        # of the current files and publish nothing.
         sources_fp = _global_fingerprints(global_dir)
+        entries = parse_global_knowledge(global_dir)
         conn = sqlite3.connect(":memory:")
         conn.row_factory = sqlite3.Row
         counts = _populate_global_connection(conn, entries, sources_fp)
@@ -967,7 +1125,7 @@ def query_global_index(
                 """
             ):
                 a_norm = row["a_norm"]
-                if len(a_norm) >= 8 and a_norm in err_low:
+                if len(a_norm) >= 8 and mi.error_text_contains(err_low, a_norm):
                     cand = ensure_cand(row)
                     tag = f"error:{a_norm}"
                     if tag not in cand["matched_anchors"]:
@@ -1018,6 +1176,7 @@ def query_global_index(
         suppressed_scope = 0
         excluded_matched_ids: list[str] = []
         excluded_matched_keys: list[str] = []
+        excluded_matches: list[dict[str, Any]] = []
         scored: list[dict[str, Any]] = []
 
         for eid, cand in candidates.items():
@@ -1084,13 +1243,6 @@ def query_global_index(
                 or (ckey and ckey.lower() in excluded_lower)
                 or (sid and sid.lower() in excluded_lower)
             )
-            if is_excluded:
-                if has_any_anchor or (mode == "turn" and matched_core >= 2):
-                    suppressed_excluded += 1
-                    excluded_matched_ids.append(eid)
-                    if ckey:
-                        excluded_matched_keys.append(ckey)
-                continue
 
             if mode == "anchor":
                 if not has_any_anchor:
@@ -1131,6 +1283,18 @@ def query_global_index(
                 )
                 if not has_error and base_score < eff_min:
                     continue
+
+            if is_excluded:
+                # Already shown: reported apart, but only past the same relevance gate a
+                # fresh lesson must pass, so an unrelated failure never reaches it.
+                suppressed_excluded += 1
+                excluded_matched_ids.append(eid)
+                excluded_matches.append(
+                    mi.excluded_match(eid, sid, ckey, row, cand, tier="global", domain=row["domain"])
+                )
+                if ckey:
+                    excluded_matched_keys.append(ckey)
+                continue
 
             stale_pen = STALE_PENALTY if bool(row["is_stale"]) else 0.0
             total_score = base_score - stale_pen + score_offset
@@ -1188,6 +1352,7 @@ def query_global_index(
             "matches": top,
             "excluded_matched_ids": excluded_matched_ids,
             "excluded_matched_keys": excluded_matched_keys,
+            "excluded_matches": excluded_matches,
             "suppressed_excluded": suppressed_excluded,
             "suppressed_superseded": suppressed_superseded,
             "suppressed_unreviewed": suppressed_unreviewed,
@@ -1206,22 +1371,90 @@ def scope_raw_val(row: sqlite3.Row) -> str:
         return ""
 
 
+def federation_enabled() -> bool:
+    """The parent/sibling tier opt-in: MYCELIUM_FEDERATED_RECALL=1."""
+    return os.environ.get("MYCELIUM_FEDERATED_RECALL", "0").strip() == "1"
+
+
+def _git_common_dir(root: Path) -> Path | None:
+    """The shared git directory of the checkout at *root*, without running git.
+
+    A main checkout's `.git` is that directory. A linked worktree's `.git` is a
+    file (`gitdir: <main>/.git/worktrees/<name>`) whose admin directory holds a
+    `commondir` file pointing back at the shared one.
+    """
+    dotgit = root / ".git"
+    try:
+        if _safe_is_symlink(dotgit):
+            return None
+        if dotgit.is_dir():
+            return dotgit.resolve()
+        if not dotgit.is_file():
+            return None
+        m = re.match(r"gitdir:\s*(.+)", dotgit.read_text(encoding="utf-8", errors="replace")[:4096].strip())
+        if not m:
+            return None
+        gitdir = Path(m.group(1).strip())
+        if not gitdir.is_absolute():
+            gitdir = root / gitdir
+        commondir = gitdir / "commondir"
+        if commondir.is_file():
+            common = Path(commondir.read_text(encoding="utf-8", errors="replace").strip())
+            return (common if common.is_absolute() else gitdir / common).resolve()
+        return gitdir.resolve()
+    except OSError:
+        return None
+
+
+def _claude_worktree_main(repo_root: Path) -> Path | None:
+    """The main checkout for a `<main>/.claude/worktrees/<name>` layout, else None."""
+    wt_dir = repo_root.parent
+    if wt_dir.name == "worktrees" and wt_dir.parent.name == ".claude":
+        return wt_dir.parent.parent
+    return None
+
+
 def find_parent_living_dirs(repo_root: Path, max_depth: int = 3) -> list[Path]:
-    """Walk up from *repo_root* collecting parent meta-project `.living/` dirs."""
+    """Walk up from *repo_root* collecting parent meta-project `.living/` dirs.
+
+    An ancestor that is the same repository is not a parent project: a git
+    worktree at `proj/.claude/worktrees/feat` would otherwise read its own main
+    checkout `proj/.living` as a parent tier. Same repository means the same
+    shared git directory, or (without git metadata) the `.claude/worktrees`
+    layout. A different repository nested inside a meta-project directory is
+    still a child of that meta-project: the umbrella layout has no other marker.
+    """
     parents: list[Path] = []
     home_res = Path.home().resolve()
-    cur = repo_root.resolve().parent
-    for _ in range(max_depth):
+    root_res = repo_root.resolve()
+    own_git = _git_common_dir(root_res)
+    layout_main = _claude_worktree_main(root_res)
+    cur = root_res.parent
+    budget = max_depth
+    restarted = False
+    while budget > 0:
+        budget -= 1
         if cur == cur.parent or cur == home_res:
             break
         if _safe_is_symlink(cur):
             break
         cand = cur / ".living"
         try:
-            if not _safe_is_symlink(cand) and cand.is_dir():
-                parents.append(cand)
+            same_repo = cur == layout_main or (own_git is not None and _git_common_dir(cur) == own_git)
         except OSError:
-            pass
+            same_repo = False
+        if same_repo:
+            # The session's own main checkout: not a parent, but its parents
+            # are this worktree's parents too. Walk on from it with a full budget.
+            if not restarted:
+                restarted = True
+                budget = max_depth
+        else:
+            try:
+                if not _safe_is_symlink(cand) and cand.is_dir():
+                    parents.append(cand)
+            except OSError:
+                pass
         cur = cur.parent
     return parents
 
@@ -1261,6 +1494,29 @@ def _split_exclusions_by_tier(
     return local_excl, parent_excl, global_excl
 
 
+def _parent_exclusions_for_store(parent_excl: list[str], parent_name: str) -> list[str]:
+    """Translate ``parent:<store>:<stable-id>`` exclusions into that parent's own ``local:`` keys.
+
+    The parent's index keys its entries ``local:<store>:<stable-id>``, so the
+    child's ``parent:`` keys must be rewritten before the parent query, or
+    already-shown lessons keep filling the parent's result slots. Keys for
+    another store are dropped.
+    """
+    prefix = f"parent:{mi.sanitize_store_slug(parent_name)}:"
+    out: list[str] = []
+    for tok in parent_excl:
+        if tok.lower().startswith(prefix):
+            sid = tok[len(prefix):]
+            if sid:
+                out.append(mi.make_canonical_key("local", parent_name, sid))
+    return out
+
+
+def _tier_error(exc: BaseException) -> str:
+    """A one-line reason for a tier that failed, kept short for the result payload."""
+    return f"{type(exc).__name__}: {exc}"[:200]
+
+
 def query_federated(
     living_dir: Path,
     *,
@@ -1295,10 +1551,14 @@ def query_federated(
     resolved_local = mi._validate_living_dir(living_dir)
     repo_root = resolved_local.parent
     local_excl, parent_excl, global_excl = _split_exclusions_by_tier(exclude_ids)
+    # Each tier returns a wider pool than the display limit: the title dedupe and the
+    # pause filter below can drop several of a tier's top lessons, and the limit applies
+    # to what is left after them.
+    tier_pool = max(max_results * 3, 10) if max_results > 0 else 0
     fed_cache_dir = cache_dir if cache_dir is not None else (repo_root / ".mycelium" / "federated-cache")
 
     if include_parent is None:
-        include_parent = os.environ.get("MYCELIUM_FEDERATED_RECALL", "0").strip() == "1"
+        include_parent = federation_enabled()
     if include_global is None:
         include_global = os.environ.get("MYCELIUM_GLOBAL_RECALL", "0").strip() == "1"
 
@@ -1314,7 +1574,7 @@ def query_federated(
         error=error,
         db_path=local_db_path,
         exclude_ids=local_excl,
-        max_results=max_results,
+        max_results=tier_pool,
         max_chars=max_chars,
         min_score=min_score,
         include_superseded=include_superseded,
@@ -1332,6 +1592,12 @@ def query_federated(
     excluded_matched: list[str] = list(res_local.get("excluded_matched_ids") or [])
     excluded_keys: list[str] = list(res_local.get("excluded_matched_keys") or [])
     suppressed_excl = int(res_local.get("suppressed_excluded", 0))
+    # Already-shown lessons that matched, with their reasons, from every tier. Exclusions
+    # apply inside each tier, before the cross-tier title dedupe below, so an unseen
+    # parent or global twin of a shown local lesson still comes through.
+    excluded_matches: list[dict[str, Any]] = [
+        {**m, "tier": "local"} for m in (res_local.get("excluded_matches") or []) if isinstance(m, dict)
+    ]
     suppressed_sup = int(res_local.get("suppressed_superseded", 0))
 
     has_portable_signal = bool((prompt or "").strip() or (command or "").strip() or (error or "").strip())
@@ -1339,6 +1605,9 @@ def query_federated(
     # A pause the child recorded for a parent or global lesson (keys parent:/global:
     # in the child's own ledger) holds wherever the child queries that lesson.
     child_paused = set() if include_quarantined else mi._load_quarantined_keys(repo_root)
+
+    # A tier that fails is left out of the answer; the reason is kept here, not printed.
+    tier_errors: dict[str, str] = {}
 
     # Tier 2: Parent meta-project(s)
     parent_matches: list[dict[str, Any]] = []
@@ -1349,6 +1618,7 @@ def query_federated(
                 p_db: Path | None = existing_p_db
             else:
                 p_db = _resolve_read_db_path(p_living, cache_dir=fed_cache_dir, prefix="parent")
+            parent_name = p_living.parent.name
             try:
                 p_res = mi.query_index(
                     p_living,
@@ -1358,17 +1628,17 @@ def query_federated(
                     command=command,
                     error=error,
                     db_path=p_db,
-                    exclude_ids=parent_excl,
-                    max_results=max_results,
+                    exclude_ids=_parent_exclusions_for_store(parent_excl, parent_name),
+                    max_results=tier_pool,
                     max_chars=max_chars,
                     min_score=min_score,
                     include_superseded=include_superseded,
                     include_quarantined=include_quarantined,
                     detail_level=detail_level,
                 )
-            except Exception:
+            except Exception as exc:
+                tier_errors[f"parent:{parent_name}"] = _tier_error(exc)
                 continue
-            parent_name = p_living.parent.name
             for m in p_res.get("matches", []):
                 item = dict(m)
                 sid = str(item.get("stable_id") or item.get("entry_id") or "")
@@ -1389,6 +1659,16 @@ def query_federated(
                 pck = mi.make_canonical_key("parent", parent_name, psid)
                 if pck not in excluded_keys:
                     excluded_keys.append(pck)
+            for em in p_res.get("excluded_matches") or []:
+                if not isinstance(em, dict):
+                    continue
+                psid = str(em.get("stable_id") or em.get("entry_id") or "")
+                excluded_matches.append({
+                    **em,
+                    "tier": "parent",
+                    "domain": parent_name,
+                    "canonical_key": mi.make_canonical_key("parent", parent_name, psid),
+                })
             suppressed_excl += int(p_res.get("suppressed_excluded", 0))
             suppressed_sup += int(p_res.get("suppressed_superseded", 0))
 
@@ -1412,7 +1692,7 @@ def query_federated(
                     command=command,
                     error=error,
                     exclude_ids=global_excl,
-                    max_results=max_results,
+                    max_results=tier_pool,
                     max_chars=max_chars,
                     db_path=g_db,
                     detail_level=detail_level,
@@ -1434,10 +1714,11 @@ def query_federated(
                 for dk in g_res.get("excluded_matched_keys") or []:
                     if dk not in excluded_keys:
                         excluded_keys.append(dk)
+                excluded_matches += [m for m in (g_res.get("excluded_matches") or []) if isinstance(m, dict)]
                 suppressed_excl += int(g_res.get("suppressed_excluded", 0))
                 suppressed_sup += int(g_res.get("suppressed_superseded", 0))
-            except Exception:
-                pass
+            except Exception as exc:
+                tier_errors["global"] = _tier_error(exc)
 
     # Merge with tier-priority and canonical_key + normalized-title dedup (`local > parent > global`)
     all_raw = local_matches + parent_matches + global_matches
@@ -1487,9 +1768,11 @@ def query_federated(
         "matches": delivered_top,
         "excluded_matched_ids": excluded_matched,
         "excluded_matched_keys": excluded_keys,
+        "excluded_matches": excluded_matches,
         "suppressed_excluded": suppressed_excl,
         "suppressed_superseded": suppressed_sup,
         "formatted_context": formatted,
+        "tier_errors": tier_errors,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }
 
@@ -1520,8 +1803,6 @@ def _passes_local_portability_gate(live: dict[str, Any]) -> bool:
     title = str(live.get("title") or "")
     rule_sum = str(live.get("rule_summary") or "").strip()
     if len(rule_sum) < 12:
-        return False
-    if _has_private_user_path(f"{title}\n{rule_sum}\n{live.get('applies_when', '')}"):
         return False
     scope_kind, _ = _classify_scope(str(live.get("applies_when") or ""))
     if scope_kind == "project_restricted":
@@ -1601,6 +1882,15 @@ def _norm_rule_text(entry: dict[str, Any], strip_names: set[str] | None = None) 
     toks = re.findall(r"[a-z0-9_]+(?:\.[a-z0-9_]+)*", str(entry.get("rule_summary") or "").lower())
     names = {n.lower() for n in (strip_names or set())}
     return " ".join(t for t in toks if t not in names)
+
+
+# `--confirm` is the user's consent to write to a store every project reads; an
+# agent must not supply it on its own.
+GLOBAL_WRITES_DISABLED_HINT = (
+    "global writes are off. Ask the user whether to write to the shared global store "
+    "(~/.mycelium/knowledge) and pass --confirm only after they explicitly agree; "
+    "or the user can set MYCELIUM_GLOBAL_RECALL=1"
+)
 
 
 def global_writes_allowed(confirm: bool = False) -> bool:
@@ -1767,6 +2057,9 @@ def scan_promotion_candidates(
     # and point at a different learning once an earlier one is removed.
     by_ckey: dict[str, dict[str, Any]] = {}
     skipped_missing: list[dict[str, Any]] = []
+    # Candidates refused because their text names a path or a project: reported,
+    # never dropped silently.
+    skipped_private: list[dict[str, Any]] = []
     if living_dir.is_dir() and not _safe_is_symlink(living_dir):
         try:
             for e in mi.parse_living_entries(living_dir):
@@ -1818,6 +2111,13 @@ def scan_promotion_candidates(
                 if tkey in global_titles:
                     continue
                 if _passes_local_portability_gate(live):
+                    reason = private_text_reason(_promotable_text(live), [])
+                    if reason:
+                        skipped_private.append(
+                            {"canonical_key": str(live.get("canonical_key") or key),
+                             "entry_id": str(live.get("entry_id") or eid), "title": title, "reason": reason}
+                        )
+                        continue
                     local_candidates.append(
                         {
                             "canonical_key": str(live.get("canonical_key") or key),
@@ -1833,9 +2133,14 @@ def scan_promotion_candidates(
 
     # 2. Independent cross-subproject recurrence across sibling .living/learnings.md
     cross_candidates: list[dict[str, Any]] = []
-    search_root = siblings_root.resolve() if siblings_root is not None else (
-        find_parent_living_dirs(repo_root)[0].parent if find_parent_living_dirs(repo_root) else None
-    )
+    # Reading sibling projects needs the same opt-in as reading the parent tier
+    # (MYCELIUM_FEDERATED_RECALL=1), or an explicit --siblings-root.
+    search_root: Path | None = None
+    if siblings_root is not None:
+        search_root = siblings_root.resolve()
+    elif federation_enabled():
+        parent_livings = find_parent_living_dirs(repo_root)
+        search_root = parent_livings[0].parent if parent_livings else None
     if search_root is not None and search_root.is_dir() and not _safe_is_symlink(search_root):
         skip_names = {".git", "node_modules", "__pycache__", ".venv", "venv", "data", "outputs"}
         # The umbrella's own `.living` aggregates its children, so it is not an
@@ -1887,6 +2192,7 @@ def scan_promotion_candidates(
             cluster_refs = [
                 {"project": proj_i, "entry_id": ent_i["entry_id"], "title": ent_i["title"], "date": ent_i.get("date", "")}
             ]
+            cluster_ents = [ent_i]
             for jdx in range(idx + 1, len(proj_entries)):
                 if jdx in visited:
                     continue
@@ -1910,12 +2216,27 @@ def scan_promotion_candidates(
                     cluster_refs.append(
                         {"project": proj_j, "entry_id": ent_j["entry_id"], "title": ent_j["title"], "date": ent_j.get("date", "")}
                     )
+                    cluster_ents.append(ent_j)
             if len(cluster_projects) >= 2:
                 visited.add(idx)
+                # The wording written to the global store is the first one that
+                # names no path and no project; a cluster without one is refused.
+                names = sorted(cluster_projects)
+                reasons = [
+                    private_text_reason(f"{e.get('title') or ''}\n{e.get('rule_summary') or ''}", names)
+                    for e in cluster_ents
+                ]
+                clean = [e for e, r in zip(cluster_ents, reasons) if not r]
+                if not clean:
+                    skipped_private.append(
+                        {"title": ent_i["title"], "project_count": len(cluster_projects), "reason": reasons[0]}
+                    )
+                    continue
+                rep_ent = clean[0]
                 cross_candidates.append(
                     {
-                        "title": ent_i["title"],
-                        "rule_summary": ent_i.get("rule_summary") or ent_i["title"],
+                        "title": rep_ent["title"],
+                        "rule_summary": rep_ent.get("rule_summary") or rep_ent["title"],
                         "distinct_projects": sorted(cluster_projects),
                         "project_count": len(cluster_projects),
                         "occurrences": cluster_refs[:8],
@@ -1931,8 +2252,35 @@ def scan_promotion_candidates(
         "global_knowledge_entries": len(global_entries),
         "candidate_global_promotion": local_candidates,
         "skipped_missing_entries": skipped_missing,
+        "skipped_private": skipped_private,
         "cross_project_candidates": cross_candidates,
     }
+
+
+def _promotable_text(entry: dict[str, Any]) -> str:
+    """The fields of a learning that promotion copies into the global store."""
+    return "\n".join(str(entry.get(k) or "") for k in ("title", "rule_summary", "applies_when", "tags_raw"))
+
+
+def private_text_reason(text: str, project_names: list[str]) -> str:
+    """Why text may not go to the shared store ("absolute_path", "names_a_project"), or "".
+
+    Public: promotion and `record_living_entry.py global` share this one check.
+    """
+    if _has_absolute_path(text):
+        return "absolute_path"
+    if _names_a_project(text, project_names):
+        return "names_a_project"
+    return ""
+
+
+def _names_a_project(text: str, project_names: list[str]) -> bool:
+    """True when text names one of these projects as a whole word (names under 4 chars ignored)."""
+    for name in project_names:
+        name = str(name or "").strip()
+        if len(name) >= 4 and re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", text, re.IGNORECASE):
+            return True
+    return False
 
 
 def _infer_global_domain(entry_text: str) -> str:
@@ -1974,7 +2322,7 @@ def apply_promotions(
         return {
             "ok": False,
             "reason": "global_writes_disabled",
-            "hint": "set MYCELIUM_GLOBAL_RECALL=1 or pass --confirm",
+            "hint": GLOBAL_WRITES_DISABLED_HINT,
             "promoted": [],
             "skipped_duplicates": [],
             "skipped_missing_entries": [],
@@ -1983,7 +2331,23 @@ def apply_promotions(
     repo_root = repo_root.resolve()
     resolved_gdir = resolve_global_knowledge_dir(global_dir)
     if resolved_gdir is None:
-        resolved_gdir = global_dir if global_dir is not None else (Path.home() / ".mycelium" / "knowledge")
+        # Not there yet: create the directory the caller or the environment named
+        # (MYCELIUM_GLOBAL_KNOWLEDGE_DIR / MYCELIUM_KNOWLEDGE_DIR), never silently
+        # fall back to ~/.mycelium/knowledge. Refuse a path that exists but is not
+        # a usable directory, or that sits under a symlink.
+        cand = global_knowledge_dir_candidate(global_dir)
+        stop = cand.parent.parent if cand.parent.parent != cand.parent else None
+        if cand.exists() or _safe_is_symlink(cand) or _has_symlink_ancestor(cand, stop_at=stop):
+            return {
+                "ok": False,
+                "reason": "global_dir_unavailable",
+                "global_dir": str(cand),
+                "promoted": [],
+                "skipped_duplicates": [],
+                "skipped_missing_entries": [],
+                "errors": [],
+            }
+        resolved_gdir = cand
     scan = scan_promotion_candidates(
         repo_root,
         siblings_root=siblings_root,
@@ -1999,6 +2363,7 @@ def apply_promotions(
     promoted: list[dict[str, Any]] = []
     skipped_duplicates: list[dict[str, Any]] = []
     skipped_missing: list[dict[str, Any]] = list(scan.get("skipped_missing_entries") or [])
+    skipped_private: list[dict[str, Any]] = list(scan.get("skipped_private") or [])
     errors: list[str] = []
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
@@ -2017,11 +2382,15 @@ def apply_promotions(
             continue
         title = str(live.get("title") or cand.get("title") or "").strip()
         what = str(live.get("rule_summary") or title).strip()
-        when_useful = str(live.get("applies_when") or f"Generalizable pattern from {repo_root.name} ({eid})").strip()
+        when_useful = str(live.get("applies_when") or "Generalizable pattern from one project's learnings.").strip()
         tags = [t.strip() for t in str(live.get("tags_raw") or "").split(",") if t.strip()]
+        if _has_absolute_path("\n".join([title, what, when_useful, *tags])):
+            skipped_private.append({"entry_id": eid, "title": title, "reason": "absolute_path"})
+            continue
         domain = domain_override or _infer_global_domain(f"{title}\n{what}\n{' '.join(tags)}")
+        # No project names in the shared store; the scan result keeps the source.
         evidence = (
-            f"Promoted from {repo_root.name} {eid}: the exact failing command passed again "
+            "Promoted from one project's learning: the exact failing command passed again "
             f"after a change {cand.get('verified_crash_resolved', 0)} time(s), with "
             f"{cand.get('post_injection_error', 0)} repeat failure(s). One project only; "
             "unreviewed until credited in a second project."
@@ -2052,7 +2421,13 @@ def apply_promotions(
         for cc in scan.get("cross_project_candidates") or []:
             title = str(cc.get("title") or "").strip()
             what = str(cc.get("rule_summary") or title).strip()
-            projs = ", ".join(cc.get("distinct_projects") or [])
+            n_projects = int(cc.get("project_count", 0) or 0)
+            if _has_absolute_path(f"{title}\n{what}"):
+                skipped_private.append({"title": title, "reason": "absolute_path"})
+                continue
+            if _names_a_project(f"{title}\n{what}", cc.get("distinct_projects") or []):
+                skipped_private.append({"title": title, "reason": "names_a_project"})
+                continue
             domain = domain_override or _infer_global_domain(f"{title}\n{what}")
             try:
                 res = rle.record_global_learning(
@@ -2060,11 +2435,12 @@ def apply_promotions(
                     domain=domain,
                     title=title,
                     what=what,
+                    # Counts only: sibling project names stay out of the shared store.
                     evidence=(
-                        f"Similar learnings recorded in {cc.get('project_count', 0)} projects: {projs}. "
+                        f"Similar learnings recorded independently in {n_projects} projects. "
                         "Text similarity only; unreviewed until credited by exact re-runs."
                     ),
-                    when_useful=f"Recurring pattern across {projs}.",
+                    when_useful=f"Recurring pattern seen in {n_projects} projects.",
                     scope="transferable",
                     status="unreviewed",
                     tags=[domain, "cross-project"],
@@ -2086,6 +2462,7 @@ def apply_promotions(
         "promoted": promoted,
         "skipped_duplicates": skipped_duplicates,
         "skipped_missing_entries": skipped_missing,
+        "skipped_private": skipped_private,
         "errors": errors,
     }
 
@@ -2095,8 +2472,29 @@ def apply_promotions(
 _STATUS_PREFIX_RE = re.compile(r"^(\s*(?:[-*]\s*)?)(?=\*\*)")
 
 
-def _atomic_write_bytes(target: Path, content: bytes, *, root: Path) -> None:
-    """Replace one existing regular file atomically with exact bytes, keeping its mode."""
+class _ConcurrentChange(Exception):
+    """The file changed between our read and our replace; redo the edit."""
+
+
+def _file_state(path: Path) -> tuple[int, int, str]:
+    """(size, mtime_ns, sha256) of a file, for detecting a write we did not make."""
+    st = os.lstat(path)
+    return st.st_size, st.st_mtime_ns, hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _atomic_write_bytes(
+    target: Path,
+    content: bytes,
+    *,
+    root: Path,
+    expect: tuple[int, int, str] | None = None,
+) -> None:
+    """Replace one existing regular file atomically with exact bytes, keeping its mode.
+
+    With ``expect`` (the state read before the edit), the file is checked again
+    after the replacement is fully written and right before the rename; if it
+    changed, nothing is replaced and ``_ConcurrentChange`` is raised.
+    """
     target = Path(os.path.abspath(target))
     preflight_target(target, Path(os.path.abspath(root)))
     st = os.lstat(target)
@@ -2109,6 +2507,8 @@ def _atomic_write_bytes(target: Path, content: bytes, *, root: Path) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(temporary, stat.S_IMODE(st.st_mode))
+        if expect is not None and _file_state(target) != expect:
+            raise _ConcurrentChange(str(target))
         os.replace(temporary, target)
         directory_fd = os.open(target.parent, os.O_RDONLY)
         try:
@@ -2123,8 +2523,11 @@ def _atomic_write_bytes(target: Path, content: bytes, *, root: Path) -> None:
         raise
 
 
+_REWRITE_ATTEMPTS = 5
+
+
 def _rewrite_status_lines(fpath: Path, changes: list[tuple[dict[str, Any], str]], lock_root: Path) -> None:
-    """Set the Status of exactly these entries (located by heading line), nothing else.
+    """Set the Status of exactly these entries (located by heading and body), nothing else.
 
     Each entry's Status line is found with the parser's own locator
     (memory_index._locate_field_line over the parser's block), so exactly the line the
@@ -2133,26 +2536,61 @@ def _rewrite_status_lines(fpath: Path, changes: list[tuple[dict[str, Any], str]]
     any `#`/`##` section heading. Every other byte round-trips: line terminators
     (including U+2028 and form feed) and bytes that are not valid UTF-8.
     """
-    data = fpath.read_bytes()
+    # Agents append to these files outside the lock (``printf >>``). Redo the
+    # edit on fresh bytes when the file changed between our read and the rename.
+    for _attempt in range(_REWRITE_ATTEMPTS):
+        before = os.lstat(fpath)
+        data = fpath.read_bytes()
+        expect = (before.st_size, before.st_mtime_ns, hashlib.sha256(data).hexdigest())
+        out = _status_rewrite(data, changes)
+        if out is None or out == data:
+            return
+        try:
+            _atomic_write_bytes(fpath, out, root=lock_root, expect=expect)
+            return
+        except _ConcurrentChange:
+            continue
+    raise RuntimeError(f"{fpath} kept changing during triage; retry later")
+
+
+def _status_rewrite(data: bytes, changes: list[tuple[dict[str, Any], str]]) -> bytes | None:
+    """Return ``data`` with the requested Status lines set, or None if unmappable."""
     text = data.decode("utf-8", errors="surrogateescape")
     texts, ends = _split_keep_terminators(text)
     view = _global_reader_lines(data)
     if len(view) != len(texts):
-        return  # cannot map the parser's lines onto the file's bytes; refuse to write
+        return None  # cannot map the parser's lines onto the file's bytes; refuse to write
     dominant = "\r\n" if text.count("\r\n") * 2 > text.count("\n") else "\n"
     fenced = [f for _, f in fences.mark_fenced(view)]
     h3 = _global_h3_indices(view)
     h3_idx = [i for i, _ in h3]
     heading_at = dict(h3)
 
+    end_of = {i: (h3_idx[k + 1] if k + 1 < len(h3_idx) else len(view)) for k, i in enumerate(h3_idx)}
+
     replace: dict[int, str] = {}
     inserts: list[tuple[int, str]] = []
+    claimed: set[int] = set()
     for item, new_status in changes:
-        start = int(item.get("line_no", 0) or 0) - 1
-        if start not in heading_at or heading_at[start] != str(item.get("raw_heading") or "").strip():
+        # Locate the entry by heading plus body on these bytes, never by the line it
+        # was parsed at: a same-titled entry inserted above must not be relabelled.
+        heading = str(item.get("raw_heading") or "").strip()
+        recorded = int(item.get("line_no", 0) or 0) - 1
+        if "body" in item:
+            body = str(item.get("body") or "")
+            hits = [
+                i for i in h3_idx
+                if i not in claimed
+                and heading_at[i] == heading
+                and "\n".join(_global_block_lines(view, i, end_of[i])[1:]) == body
+            ]
+        else:
+            hits = [recorded] if recorded in heading_at and heading_at[recorded] == heading else []
+        if not hits:
             continue
-        pos = h3_idx.index(start)
-        end = h3_idx[pos + 1] if pos + 1 < len(h3_idx) else len(view)
+        start = min(hits, key=lambda i: (abs(i - recorded), i))
+        claimed.add(start)
+        end = end_of[start]
         hit = mi._locate_field_line(view[start + 1 : end], ("Status",))
         if hit is not None:
             j = start + 1 + hit[0]
@@ -2178,9 +2616,7 @@ def _rewrite_status_lines(fpath: Path, changes: list[tuple[dict[str, Any], str]]
             new_end = ""
         texts.insert(ins, new_text)
         ends.insert(ins, new_end)
-    out = "".join(t + e for t, e in zip(texts, ends)).encode("utf-8", errors="surrogateescape")
-    if out != data:
-        _atomic_write_bytes(fpath, out, root=lock_root)
+    return "".join(t + e for t, e in zip(texts, ends)).encode("utf-8", errors="surrogateescape")
 
 
 def _entry_ref(e: dict[str, Any]) -> dict[str, Any]:
@@ -2212,7 +2648,7 @@ def triage_global_knowledge(
         return {
             "ok": False,
             "reason": "global_writes_disabled",
-            "hint": "set MYCELIUM_GLOBAL_RECALL=1 or pass --confirm",
+            "hint": GLOBAL_WRITES_DISABLED_HINT,
             "total_entries": 0,
         }
     if not apply:
@@ -2294,6 +2730,7 @@ def _triage_pass(resolved: Path, *, apply: bool) -> dict[str, Any]:
 
     upgraded_count = 0
     relabelled: list[dict[str, Any]] = []
+    failure: dict[str, str] = {}
     if apply and (eligible_entries or unbacked_entries):
         by_path: dict[Path, list[tuple[dict[str, Any], str]]] = {}
         for e in eligible_entries:
@@ -2301,11 +2738,22 @@ def _triage_pass(resolved: Path, *, apply: bool) -> dict[str, Any]:
         for e in unbacked_entries:
             by_path.setdefault(Path(e["path"]), []).append((e, "unreviewed"))
         lock_root = resolved.parent
-        for fpath, changes in by_path.items():
-            if _safe_is_symlink(fpath) or not fpath.is_file():
-                continue
-            _rewrite_status_lines(fpath, changes, lock_root)
-        build_global_index(resolved, force=True)
+        # Files may already be rewritten when a later step fails, so every failure
+        # below is reported together with what the files now say, never raised past it.
+        try:
+            for fpath, changes in by_path.items():
+                if _safe_is_symlink(fpath) or not fpath.is_file():
+                    continue
+                _rewrite_status_lines(fpath, changes, lock_root)
+        except (OSError, RuntimeError) as exc:
+            failure = {"reason": "global_write_failed", "error": _tier_error(exc)}
+        if not failure:
+            try:
+                built = build_global_index(resolved, force=True)
+                if not built.get("ok"):
+                    failure = {"reason": "index_rebuild_failed", "error": str(built.get("reason") or "build_failed")}
+            except Exception as exc:
+                failure = {"reason": "index_rebuild_failed", "error": _tier_error(exc)}
         # Count what the parser now reads, so the report can never overstate changes.
         after = {e["canonical_key"]: e for e in parse_global_knowledge(resolved)}
         upgraded_count = sum(
@@ -2316,7 +2764,8 @@ def _triage_pass(resolved: Path, *, apply: bool) -> dict[str, Any]:
         ]
 
     return {
-        "ok": True,
+        "ok": not failure,
+        **failure,
         "global_dir": str(resolved),
         "applied": bool(apply),
         "upgraded_to_auto_verified": upgraded_count,
@@ -2438,7 +2887,7 @@ def main(argv: list[str] | None = None) -> int:
     p_pr.add_argument("--apply", action="store_true")
     p_pr.add_argument("--domain", default=None)
     p_pr.add_argument("--include-cross-project", action="store_true")
-    p_pr.add_argument("--confirm", action="store_true", help="Allow writing to the global store without MYCELIUM_GLOBAL_RECALL=1.")
+    p_pr.add_argument("--confirm", action="store_true", help="Allow writing to the global store without MYCELIUM_GLOBAL_RECALL=1. Pass only after the user explicitly agrees.")
     p_pr.add_argument("--json", action="store_true")
 
     p_tr = sub.add_parser("triage-global", help="Classify global knowledge by status, scope, and portability.")
@@ -2448,7 +2897,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Upgrade well-formed entries with exact re-run credits from 2+ projects to Status: auto-verified.",
     )
-    p_tr.add_argument("--confirm", action="store_true", help="Allow writing to the global store without MYCELIUM_GLOBAL_RECALL=1.")
+    p_tr.add_argument("--confirm", action="store_true", help="Allow writing to the global store without MYCELIUM_GLOBAL_RECALL=1. Pass only after the user explicitly agrees.")
     p_tr.add_argument("--json", action="store_true")
 
     p_au = sub.add_parser("audit-global", help="Audit global entries against recall ledger.")
@@ -2500,6 +2949,12 @@ def main(argv: list[str] | None = None) -> int:
                     if res.get("reason")
                     else f"Promoted {len(res['promoted'])} entry(s) as unreviewed"
                     + _skipped_missing_text(res.get("skipped_missing_entries") or [])
+                    + (
+                        f"\nRefused {len(res['skipped_private'])} entry(s) that name a filesystem path "
+                        "or a project; edit the learning to remove it before promoting."
+                        if res.get("skipped_private")
+                        else ""
+                    )
                 )
             )
             return 0 if res.get("ok") else 1
@@ -2527,6 +2982,14 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(res, indent=2))
         else:
             msg = f"Global triage: {res.get('counts') or res.get('reason')}"
+            if res.get("counts") and res.get("reason"):
+                msg += (
+                    f"\nNot finished ({res['reason']}: {res.get('error', '')}). The changes listed "
+                    "below are already in the files; the index rebuilds on the next query."
+                    if res["reason"] == "index_rebuild_failed"
+                    else f"\nNot finished ({res['reason']}: {res.get('error', '')}). Only the changes "
+                    "listed below were written; run triage again to finish."
+                )
             if res.get("applied"):
                 msg += f"\nUpgraded to auto-verified: {res.get('upgraded_to_auto_verified', 0)}"
             relabelled = res.get("relabelled_to_unreviewed") or []

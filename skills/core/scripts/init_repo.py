@@ -800,6 +800,49 @@ CLAUDE_HOOK_SPECS = (
     ("Stop", "", "mycelium-active-recall.sh"),
 )
 
+ACTIVE_RECALL_HOOK = "mycelium-active-recall.sh"
+# Claude Code `timeout` (seconds) on every active-recall registration, so a stuck
+# hook cannot hold a prompt or tool call for the host's long default. The hook's
+# own lock waits are about 2 s and fail open. active_recall.py uses the same value.
+ACTIVE_RECALL_HOOK_TIMEOUT_SECONDS = 15
+# A repository's recorded active-recall choice, beside .living/linters.json.
+# Written by `active_recall.py uninstall-hooks` (off) and `install-hooks` (on).
+# active_recall.repo_opted_out reads the same file with the same rule for a
+# file that exists; for an absent file it says off (recall is off by default)
+# unless MYCELIUM_ACTIVE_RECALL=1, while registration here keeps the hook.
+ACTIVE_RECALL_SETTINGS = Path(".living") / "active-recall.json"
+ACTIVE_RECALL_SETTINGS_MAX_BYTES = 4096  # read no further; larger is malformed (off)
+
+
+def active_recall_opted_out(target_dir: Path) -> bool:
+    """True when the repository recorded an active-recall opt-out.
+
+    Absent: not opted out, so the hook stays registered (recall itself is off
+    by default and the hook decides at run time). `{"active_recall": true}`: on. Anything else in
+    that place (false, malformed, unreadable, a link) is off.
+    """
+    path = target_dir / ACTIVE_RECALL_SETTINGS
+    try:
+        if not path.exists() and not path.is_symlink():
+            return False
+        if path.is_symlink() or not path.is_file():
+            return True
+        with path.open("rb") as fh:
+            raw = fh.read(ACTIVE_RECALL_SETTINGS_MAX_BYTES + 1)
+        if len(raw) > ACTIVE_RECALL_SETTINGS_MAX_BYTES:
+            return True  # far too large for the choice: malformed, so off
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError):
+        return True
+    return not (isinstance(data, dict) and data.get("active_recall") is True)
+
+
+def claude_hook_specs_for(target_dir: Path) -> tuple[tuple[str, str, str], ...]:
+    """The Claude registrations this repository should have (its opt-outs applied)."""
+    if active_recall_opted_out(target_dir):
+        return tuple(spec for spec in CLAUDE_HOOK_SPECS if spec[2] != ACTIVE_RECALL_HOOK)
+    return CLAUDE_HOOK_SPECS
+
 
 def _hook_basename(command: str) -> str:
     """Return the script basename from a plain or env-prefixed command."""
@@ -1210,11 +1253,22 @@ def install_claude_hooks(target_dir: Path):
     # --- Active Recall: mycelium-active-recall.sh ---
     # Seeded on UserPromptSubmit; `_normalize_claude_hook_locations` distributes
     # all 5 canonical specs (UserPromptSubmit, PreToolUse, PostToolUse,
-    # PostToolUseFailure, Stop). Fails open; on by default for local repo
-    # memory (set MYCELIUM_ACTIVE_RECALL=0 to disable).
-    active_recall_hook = str(hooks_dir / "mycelium-active-recall.sh")
-    if (hooks_dir / "mycelium-active-recall.sh").exists() and not any(
-        _has_hook(groups, "mycelium-active-recall.sh") for groups in hooks.values()
+    # PostToolUseFailure, Stop). Fails open. The hook is registered so that
+    # MYCELIUM_ACTIVE_RECALL=1 or a later `active_recall.py install-hooks` can
+    # turn recall on, but recall itself is off by default: with neither, the
+    # hook exits in bash without starting Python. A repository that recorded
+    # an opt-out in .living/active-recall.json (`uninstall-hooks`) gets none,
+    # and any present are removed; MYCELIUM_ACTIVE_RECALL=0 turns it off for
+    # one environment.
+    active_recall_hook = str(hooks_dir / ACTIVE_RECALL_HOOK)
+    if active_recall_opted_out(target_dir):
+        if _remove_claude_hook_basenames(hooks, {ACTIVE_RECALL_HOOK}):
+            print(
+                "  Removed: Active Recall (opted out in .living/active-recall.json; "
+                "`active_recall.py install-hooks` opts back in)"
+            )
+    elif (hooks_dir / ACTIVE_RECALL_HOOK).exists() and not any(
+        _has_hook(groups, ACTIVE_RECALL_HOOK) for groups in hooks.values()
     ):
         ups = hooks.setdefault("UserPromptSubmit", [])
         catch_all = next((e for e in ups if e.get("matcher", "") == ""), None)
@@ -1245,6 +1299,13 @@ def install_claude_hooks(target_dir: Path):
     for group in hooks.get("Stop", []):
         if isinstance(group, dict) and isinstance(group.get("hooks"), list):
             _put_hook_first(group["hooks"], "mycelium-stop-check.sh")
+    # Bound every active-recall registration (older installs wrote none); a
+    # timeout the user set is kept.
+    for groups in hooks.values():
+        for group in groups:
+            for handler in group.get("hooks", []):
+                if _hook_basename(handler.get("command", "")) == ACTIVE_RECALL_HOOK:
+                    handler.setdefault("timeout", ACTIVE_RECALL_HOOK_TIMEOUT_SECONDS)
 
     rendered = json.dumps(settings, indent=2) + "\n"
     if rendered != original_content:

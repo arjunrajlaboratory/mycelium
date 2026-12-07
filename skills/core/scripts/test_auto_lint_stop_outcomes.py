@@ -347,3 +347,22 @@ def test_edit_that_fixes_the_finding_is_still_a_fix(flagged: tuple[Path, Path]) 
     script.write_text(FIXED_SRC, encoding="utf-8")
     _lint_edit(repo, script)
     assert _stop_kinds(repo) == ["resolved_fixed"]
+
+
+def test_stop_never_runs_the_linter_in_a_repository_that_opted_out(
+    flagged: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As at edit time, Stop lints only file types `.living/linters.json` still opts in to."""
+    repo, script = flagged
+    (repo / ".living" / "linters.json").write_text(
+        json.dumps({"linters": {"scilintr": False}}) + "\n", encoding="utf-8"
+    )
+    ran = tmp_path / "linter-ran"
+    monkeypatch.setenv(
+        "MYCELIUM_SCILINTR_BIN", str(_bin(tmp_path, "spy", f"#!/bin/sh\ntouch '{ran}'\nexit 0\n"))
+    )
+    res = al.record_stop_summary(repo, SID)
+    assert not ran.exists()
+    assert res["unresolved_count"] == 0 and res["summary_line"] == ""
+    assert _stop_kinds(repo) == []
+    assert len(_active(repo)) == 1  # kept, never ruled on without a measurement

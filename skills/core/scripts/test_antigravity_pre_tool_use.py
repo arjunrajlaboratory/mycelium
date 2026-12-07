@@ -394,6 +394,248 @@ def test_app_edit_pre_and_post_record_a_successful_edit(app_project):
     assert not [p for p in (repo / ".mycelium/io/open").rglob("*") if p.is_file()]
 
 
+# ---- A command that got its PreToolUse and never a PostToolUse -------------------------------------
+
+def app_turn(repo):
+    from test_antigravity_app import CID as APP_CID
+    state = repo / ".mycelium/antigravity-app" / APP_CID / "native-state.json"
+    return json.loads(state.read_text())["turns"]["0"]
+
+
+def app_stop(payload):
+    return ag.dispatch("Stop", dict(payload, fullyIdle=True, terminationReason="NO_TOOL_CALL", error=""),
+                       host=ag.APP_HOST)
+
+
+@pytest.mark.parametrize("status,words", [(6, "native step was cancelled (status 6)"),
+                                          (7, "native step failed (status 7)"),
+                                          (9, "WAITING (in progress, not observed at Stop) (status 9)")])
+def test_app_command_with_a_pre_and_no_post_keeps_the_hosts_reason(app_project, status, words):
+    """Live agy: a command sent to the background and killed got a Pre and no Post. Its own
+    native row said CANCELED, yet nothing recorded why; Stop now records the host's reason."""
+    from test_antigravity_app_native import command_payload
+    home, repo, payload, db, session = app_project
+    command = "sleep 120"
+    ag.pre_tool_use(dict(payload, **app_command_call(5, command)), ag.APP_HOST)
+    db.put(5, command_payload(str(repo), step=5, command=command, status=status, completed=False,
+                              typed=False, block=False))
+    result = app_stop(payload)
+    assert "still running" not in json.dumps(result)  # never held as if it might finish
+    turn = app_turn(repo)
+    reason = turn["unresolved_commands"]["5"]
+    assert "the host reported as not done" in reason and words in reason
+    assert turn["app_pending"] == {}
+    if turn["status"] == "accepted":
+        assert turn["unverified_provenance"]["5"] == reason
+
+
+@pytest.mark.parametrize("case", ["running", "done", "another-tool", "bypass", "no-row"])
+def test_app_command_with_a_pre_and_no_post_records_nothing_without_a_definite_host_status(app_project, case):
+    """RUNNING may be a background job (Stop never waits on it); DONE, another tool's row, a row
+    whose own command is unsupported, or no row at all say nothing about why no Post came."""
+    from test_antigravity_app_native import command_payload, edit_payload
+    home, repo, payload, db, session = app_project
+    ag.pre_tool_use(dict(payload, **app_command_call(5)), ag.APP_HOST)
+    row = {"running": lambda: command_payload(str(repo), step=5, status=2, completed=False, typed=False,
+                                              block=False),
+           "done": lambda: command_payload(str(repo), step=5),
+           "another-tool": lambda: edit_payload(str(repo / "a.md"), step=5, name="read_file", status=6),
+           "bypass": lambda: command_payload(str(repo), step=5, status=6, typed=False, block=False, args={
+               "CommandLine": "python3 analysis.py", "BypassSandbox": True}),
+           "no-row": None}[case]
+    if row:
+        db.put(5, row())
+    result = app_stop(payload)
+    assert "still running" not in json.dumps(result)
+    turn = app_turn(repo)
+    assert "5" not in turn["unresolved_commands"] and turn["app_pending"] == {}
+
+
+def test_app_command_settled_at_its_post_is_not_recorded_again_at_stop(app_project):
+    from test_antigravity_app_native import command_payload
+    home, repo, payload, db, session = app_project
+    call = app_command_call(5)
+    ag.pre_tool_use(dict(payload, **call), ag.APP_HOST)
+    db.put(5, command_payload(str(repo), step=5, status=7, typed=False, block=False))
+    ag.dispatch("PostToolUse", dict(payload, error="", **call), host=ag.APP_HOST)
+    first = app_turn(repo)["unresolved_commands"]["5"]
+    app_stop(payload)
+    assert app_turn(repo)["unresolved_commands"] == {"5": first}
+
+
+def cancelled_stop(payload):
+    return ag.dispatch("Stop", dict(payload, fullyIdle=True, terminationReason="CANCELLED", error=""),
+                       host=ag.APP_HOST)
+
+
+def count_snapshots(monkeypatch):
+    calls = []
+    real = ag.app_store._snapshot
+
+    def counted(*args, **kwargs):
+        calls.append(args)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(ag.app_store, "_snapshot", counted)
+    return calls
+
+
+def put_unposted_commands(payload, db, repo, steps):
+    from test_antigravity_app_native import command_payload
+    for step in steps:
+        command = f"sleep {step}"
+        ag.pre_tool_use(dict(payload, **app_command_call(step, command)), ag.APP_HOST)
+        db.put(step, command_payload(str(repo), step=step, command=command, status=6, completed=False,
+                                     typed=False, block=False))
+
+
+def test_many_commands_with_a_pre_and_no_post_are_read_from_one_store_snapshot(app_project, monkeypatch):
+    """Each lookup copied the whole native store and WAL again (up to 512 MiB a copy)."""
+    home, repo, payload, db, session = app_project
+    steps = range(5, 13)
+    put_unposted_commands(payload, db, repo, steps)
+    snapshots = count_snapshots(monkeypatch)
+    cancelled_stop(payload)  # no edit recovery follows a cancelled Stop: only the lookups snapshot
+    assert len(snapshots) == 1
+    unresolved = app_turn(repo)["unresolved_commands"]
+    assert sorted(unresolved, key=int) == [str(step) for step in steps]
+    assert all("native step was cancelled (status 6)" in reason for reason in unresolved.values())
+
+
+def test_commands_with_a_pre_and_no_post_are_not_read_without_time_for_finalization(app_project, monkeypatch):
+    """The lookups ran before edit recovery and ignored the shared Stop deadline. Without time for
+    the edit scan, a recovery batch and finalization after them, they are skipped and each step
+    keeps its generic record."""
+    home, repo, payload, db, session = app_project
+    put_unposted_commands(payload, db, repo, range(5, 9))
+    monkeypatch.setattr(ag, "APP_STOP_BUDGET_SECONDS", ag.APP_FINALIZE_RESERVE_SECONDS
+                        + ag.app_store.SCAN_SECONDS + ag.APP_RECOVERY_BATCH_MIN_SECONDS)
+    snapshots = count_snapshots(monkeypatch)
+    cancelled_stop(payload)
+    assert snapshots == []
+    assert app_turn(repo)["unresolved_commands"] == {}
+
+
+def test_unposted_lookup_gives_up_at_its_deadline(app_project, monkeypatch):
+    home, repo, payload, db, session = app_project
+    put_unposted_commands(payload, db, repo, [5])
+    snapshots = count_snapshots(monkeypatch)
+    assert ag.app_store.unposted_command_statuses(ag.identity(payload), [5], root=ag.app_store.STORE_ROOT,
+                                                  deadline=time.monotonic() - 1) == {}
+    assert snapshots == []
+    found = ag.app_store.unposted_command_statuses(ag.identity(payload), [5], root=ag.app_store.STORE_ROOT,
+                                                   deadline=time.monotonic() + 30)
+    assert list(found) == [5] and len(snapshots) == 1
+
+
+def count_payload_bytes(monkeypatch):
+    """Payload bytes the store queries hand back to Python, however they are fetched."""
+    read = []
+    real = ag.app_store._session
+
+    def blob_bytes(row):
+        n = sum(len(v) for v in row if isinstance(v, (bytes, bytearray)))
+        read.append(n)
+        return row
+
+    class Cursor:
+        def __init__(self, cursor):
+            self.cursor = cursor
+
+        def __iter__(self):
+            return (blob_bytes(row) for row in self.cursor)
+
+        def fetchall(self):
+            return [blob_bytes(row) for row in self.cursor.fetchall()]
+
+        def fetchmany(self, *args):
+            return [blob_bytes(row) for row in self.cursor.fetchmany(*args)]
+
+        def fetchone(self):
+            row = self.cursor.fetchone()
+            return row if row is None else blob_bytes(row)
+
+    class Connection:
+        def __init__(self, connection):
+            self.connection = connection
+
+        def execute(self, *args):
+            return Cursor(self.connection.execute(*args))
+
+        def __getattr__(self, name):
+            return getattr(self.connection, name)
+
+    monkeypatch.setattr(ag.app_store, "_session", lambda cid, work, root=None, deadline=None: real(
+        cid, lambda connection: work(Connection(connection)), root, deadline))
+    return read
+
+
+def test_unposted_lookup_rejects_a_duplicated_step_without_reading_its_payloads(app_project, monkeypatch):
+    """The batch query fetched every row at each index: duplicates loaded all their payloads."""
+    from test_antigravity_app_native import command_payload
+    home, repo, payload, db, session = app_project
+    put_unposted_commands(payload, db, repo, [6])
+    copy = command_payload(str(repo), step=5, command="sleep 5", status=6, completed=False, typed=False,
+                           block=False)
+    for _ in range(20):
+        db.add(5, copy, status=6)
+    read = count_payload_bytes(monkeypatch)
+    found = ag.app_store.unposted_command_statuses(ag.identity(payload), [5, 6], root=ag.app_store.STORE_ROOT)
+    assert list(found) == [6]
+    assert sum(read) < 2 * len(copy)  # step 6's payload only, never step 5's copies
+
+
+def test_unposted_lookup_stops_at_its_byte_bound(app_project, monkeypatch):
+    from test_antigravity_app_native import command_payload
+    home, repo, payload, db, session = app_project
+    put_unposted_commands(payload, db, repo, range(5, 11))
+    size = len(command_payload(str(repo), step=5, command="sleep 5", status=6, completed=False, typed=False,
+                               block=False))
+    monkeypatch.setattr(ag.app_store, "MAX_UNPOSTED_BYTES", 2 * size + size // 2)
+    read = count_payload_bytes(monkeypatch)
+    found = ag.app_store.unposted_command_statuses(ag.identity(payload), range(5, 11), root=ag.app_store.STORE_ROOT)
+    assert sorted(found) == [5, 6]
+    assert sum(read) <= ag.app_store.MAX_UNPOSTED_BYTES
+
+
+def test_unposted_lookup_stops_decoding_at_its_deadline(app_project, monkeypatch):
+    home, repo, payload, db, session = app_project
+    put_unposted_commands(payload, db, repo, range(5, 9))
+    decoded = []
+    real = ag.app_store._decode_tool
+
+    def slow(*args, **kwargs):
+        decoded.append(args[1])
+        if len(decoded) == 1:
+            time.sleep(1.2)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(ag.app_store, "_decode_tool", slow)
+    found = ag.app_store.unposted_command_statuses(ag.identity(payload), range(5, 9), root=ag.app_store.STORE_ROOT,
+                                                   deadline=time.monotonic() + 1.0)
+    assert decoded == [5] and list(found) == [5]
+
+
+def test_a_cancelled_stop_records_the_hosts_reason_for_an_interrupted_command(app_project):
+    """The App or agy interrupts a command before its Post and reports a fully idle CANCELLED
+    Stop. The turn stays incomplete (not finalized), but the host's reason reaches unverified
+    provenance and the session log, as the CHANGELOG says."""
+    home, repo, payload, db, session = app_project
+    put_unposted_commands(payload, db, repo, [5])
+    result = cancelled_stop(payload)
+    assert "decision" not in result
+    turn = app_turn(repo)
+    assert turn["status"] == "incomplete"
+    reason = turn["unresolved_commands"]["5"]
+    assert "the host reported as not done" in reason
+    assert turn["unverified_provenance"] == {"5": reason}
+    marker = repo / ".mycelium/run" / ag.APP_HOST / session / "active-session-log.tmp"
+    log = Path(marker.read_text().splitlines()[0]).read_text()
+    assert log.count("Unverified command provenance") == 1 and f"- Step 5: {reason}\n" in log
+    cancelled_stop(payload)  # recorded once
+    assert Path(marker.read_text().splitlines()[0]).read_text().count("Unverified command provenance") == 1
+
+
 @pytest.mark.parametrize("profile", ["ide", "app"])
 def test_installed_package_doctors_and_its_pre_command_answers_allow(tmp_path, profile):
     sys.path.insert(0, str(ag.PLUGIN / "tools"))
@@ -2017,3 +2259,354 @@ def test_ide_edit_pre_and_post_agree_on_a_case_variant_of_a_protected_folder(pro
         assert (observations, events) == ([], [])
     else:
         assert [o["status"] for o in observations] == ["edit"] and events == ["pre", "post"], events
+
+
+# ---- Edits whose path reaches a watched file indirectly ----------------------------------------
+#
+# The command observer walks `data/x.csv` under its own name. An edit that reaches that file by
+# another path (the root spelled through a case alias, a symbolic link inside or outside the
+# checkout, or a hard link from `.living` or from outside) opened no observer interval: exact
+# containment failed, or the path named `.living`, which the walk skips. A command running beside
+# the edit then recorded the edit's bytes as its own sole, current-in-record write.
+
+WATCHED = "data/x.csv"
+INDIRECT_SHAPES = ["root-alias", "dir-link", "living-link", "living-hard-link", "outside-link",
+                   "outside-hard-link"]
+
+
+def indirect_edit_path(repo, shape):
+    """The path an edit names for ``shape``: each one writes `data/x.csv`'s bytes."""
+    watched = repo / WATCHED
+    outside = repo.parent / "elsewhere"
+    outside.mkdir(exist_ok=True)
+    if shape == "root-alias":
+        alias = repo.parent / (repo.name[0].swapcase() + repo.name[1:])
+        if not (alias / WATCHED).exists():
+            pytest.skip("the root's case alias reaches it only on a case-insensitive volume")
+        return alias / WATCHED
+    if shape == "dir-link":
+        (repo / "link").symlink_to("data", target_is_directory=True)
+        return repo / "link" / "x.csv"
+    if shape == "living-link":
+        (repo / ".living" / "x.csv").symlink_to(os.path.join("..", WATCHED))
+        return repo / ".living" / "x.csv"
+    if shape == "living-hard-link":
+        os.link(watched, repo / ".living" / "x.csv")
+        return repo / ".living" / "x.csv"
+    if shape == "outside-link":
+        (outside / "x.csv").symlink_to(watched)
+        return outside / "x.csv"
+    if shape == "outside-hard-link":
+        os.link(watched, outside / "x.csv")
+        return outside / "x.csv"
+    raise AssertionError(shape)
+
+
+def write_in_place(path, text):
+    """Rewrite a file's bytes through ``path`` without replacing its inode (or link)."""
+    with open(path, "r+") as stream:
+        stream.truncate(0)
+        stream.write(text)
+
+
+def assert_command_shared_with_indirect_edit(repo, call, shape):
+    """The command ran beside the edit: never the sole writer of the bytes the edit wrote."""
+    (write,) = command_writes(repo, WATCHED, call)
+    assert write["attribution"] == "shared", write
+    if "hard-link" not in shape and shape != "living-link":
+        # The edit observation names the watched file, so the command's write of it is not
+        # proven current either. A hard-linked edit names its own link, so the index cannot see
+        # the watched name change under it, and a `.living` link's edit is still open (its Post
+        # was refused): only the overlap marks the command's write.
+        assert write["record"]["status"] != "current-in-record", write
+
+
+def unlink_living_link(target, shape):
+    """Any link in `.living` turns every base hook off, the command observer's Post included, so
+    a link there can let a command claim the edit's bytes only once it is gone again."""
+    if shape == "living-link":
+        target.unlink()
+
+
+def assert_edit_observed_without_bytes(repo, host, session, step):
+    """The edit's interval closed with an edit observation that claims no bytes and vouches for no
+    other path, and no open marker is left behind."""
+    edits = [o for o in io._read_lines(io.observations_path(repo / ".mycelium", host, session))
+             if o["observation_id"] == f"{host}:{ag.observer_call_id(step)}"]
+    assert [(o["status"], o["outcome"]) for o in edits] == [("edit", "success")], edits
+    assert not edits[0].get("single_path"), edits
+    assert all(w["after"]["sha256"] is None for w in edits[0]["changes"]["edited"]), edits
+    assert not [p for p in (repo / ".mycelium/io/open").rglob("*") if p.is_file()]
+    return edits[0]
+
+
+@pytest.mark.parametrize("shape", INDIRECT_SHAPES)
+def test_ide_edit_reaching_a_watched_file_indirectly_leaves_the_command_shared(project, shape):
+    home, repo = project
+    transcript, payload = native(home, repo)
+    ag.dispatch("PreInvocation", payload)
+    # Made during the work cycle: a link in `.living` turns lifecycle tracking off at startup.
+    target = indirect_edit_path(repo, shape)
+    run_wrapper(json.dumps(dict(payload, **command_call(repo, 1))), env={"HOME": str(home)})
+    append(transcript, step_index=1, source="MODEL", type="RUN_COMMAND", status="RUNNING")
+    ag.dispatch("PostToolUse", dict(payload, error="", **command_call(repo, 1)))
+    edit = {"stepIdx": 2, "toolCall": {"name": "write_to_file", "args": {"TargetFile": str(target)}}}
+    run_wrapper(json.dumps(dict(payload, **edit)), env={"HOME": str(home)})
+    write_in_place(target, "a\n2\n3\n")
+    append(transcript, step_index=2, source="MODEL", type="CODE_ACTION", status="DONE")
+    ag.dispatch("PostToolUse", dict(payload, error="", **edit))
+    unlink_living_link(target, shape)
+    run_analysis(repo)
+    transcript.write_text("\n".join(json.dumps(r) for r in (
+        USER, {"step_index": 1, "source": "MODEL", "type": "RUN_COMMAND", "status": "DONE", "exit_code": 0},
+        {"step_index": 2, "source": "MODEL", "type": "CODE_ACTION", "status": "DONE"})) + "\n")
+    ag.dispatch("PreInvocation", dict(payload, initialNumSteps=3))
+    assert_command_shared_with_indirect_edit(repo, 1, shape)
+    if shape != "living-link":  # its Post was refused with every base hook: still open, shared
+        assert_edit_observed_without_bytes(repo, ag.HOST, f"{CID}-turn-0", 2)
+    assert f"2:{ag.ACTIVITY_HOOK}" not in turn_actions(repo, ag.HOST)  # never credited through it
+
+
+@pytest.mark.parametrize("recovered", [False, True], ids=["callback", "stop-recovery"])
+@pytest.mark.parametrize("shape", INDIRECT_SHAPES)
+def test_app_edit_reaching_a_watched_file_indirectly_leaves_the_command_shared(app_project, shape, recovered):
+    from test_antigravity_app_native import command_payload, edit_args, edit_payload
+    home, repo, payload, db, session = app_project
+    target = indirect_edit_path(repo, shape)
+    command = app_command_call(5)
+    run_wrapper(json.dumps(dict(payload, **command)), host=ag.APP_HOST, env={"HOME": str(home)})
+    call = {"stepIdx": 7, "toolCall": {"name": "write_file", "args": edit_args(str(target))}}
+    run_wrapper(json.dumps(dict(payload, **call)), host=ag.APP_HOST, env={"HOME": str(home)})
+    if recovered:  # the callback arrives while the step row is still running
+        db.put(7, edit_payload(str(target), step=7), status=2)
+        ag.dispatch("PostToolUse", dict(payload, error="", **call), host=ag.APP_HOST)
+    write_in_place(target, "synthetic content")
+    db.put(7, edit_payload(str(target), step=7))
+    if not recovered:
+        ag.dispatch("PostToolUse", dict(payload, error="", **call), host=ag.APP_HOST)
+    else:
+        append(Path(payload["transcriptPath"]), step_index=7, source="MODEL", type="GENERIC", status="DONE")
+    unlink_living_link(target, shape)
+    run_analysis(repo)
+    db.put(5, command_payload(str(repo), step=5, command="python3 analysis.py"))
+    ag.dispatch("PostToolUse", dict(payload, error="", **command), host=ag.APP_HOST)
+    if recovered:
+        ag.dispatch("Stop", _stop(payload), host=ag.APP_HOST)
+    assert_command_shared_with_indirect_edit(repo, 5, shape)
+    if shape != "living-link":  # its callback was refused with every base hook: closed at Stop
+        assert_edit_observed_without_bytes(repo, ag.APP_HOST, session, 7)
+    assert f"7:{ag.ACTIVITY_HOOK}" not in turn_actions(repo, ag.APP_HOST)
+
+
+@pytest.mark.parametrize("shape", INDIRECT_SHAPES)
+def test_app_edit_reaching_a_watched_file_indirectly_is_closed_early(app_project, shape):
+    """The early close at the next call's PreToolUse places the edit as its PreToolUse did, so the
+    interval it opened is closed then (bytes unknown), not left open until Stop."""
+    from test_antigravity_app import CID as APP_CID
+    from test_antigravity_app_native import edit_payload
+    home, repo, payload, db, session = app_project
+    target = indirect_edit_path(repo, shape)
+    args = {"Path": str(target), "Content": "x = 1\n", "Overwrite": True}
+    assert ag.pre_tool_use(dict(payload, stepIdx=7, toolCall={"name": "write_file", "args": args}),
+                           ag.APP_HOST)
+    write_in_place(target, "x = 1\n")
+    db.put(7, edit_payload(str(target), step=7, args=args))
+    (root,) = ag.roots_for(payload)
+    assert ag.close_settled_app_edits(APP_CID, root, [root], session, 0, 9, time.monotonic() + 1.5) == [7]
+    assert_edit_observed_without_bytes(repo, ag.APP_HOST, session, 7)
+
+
+def test_edit_placement_follows_the_file_the_path_reaches(tmp_path):
+    """Which opted-in roots observe an edit, and whether it is named as spelled: only an exact,
+    link-free path is (it alone may be credited or hashed); any other path that reaches a root's
+    walked files is observed there under the walk's name, and one that may reach any root's
+    walked files (a hard-linked file outside every root) is observed in every root."""
+    root, other = tmp_path / "proj", tmp_path / "other"
+    for directory in (root / "data", root / ".living", other / ".living"):
+        directory.mkdir(parents=True)
+    for name in ("x.csv", "h.csv", "o.csv"):
+        (root / "data" / name).write_text(name)
+    (root / ".living/notes.md").write_text("n")
+    (tmp_path / "plain.txt").write_text("p")
+    (root / "link").symlink_to("data", target_is_directory=True)
+    (root / "to-living").symlink_to(".living", target_is_directory=True)
+    (root / ".living/x.csv").symlink_to("../data/x.csv")
+    os.link(root / "data/h.csv", root / ".living/h.csv")
+    os.link(root / "data/o.csv", tmp_path / "outside-h.csv")
+    roots = [root, other]
+
+    def observed(raw):
+        return {r: (path, direct) for r, (path, direct) in ag.observed_edit_roots(str(raw), roots).items()}
+
+    assert observed(root / "data/x.csv") == {root: (str(root / "data/x.csv"), True)}
+    assert observed(root / "data/new.csv") == {root: (str(root / "data/new.csv"), True)}
+    assert observed(root / "link/x.csv") == {root: (str(root / "data/x.csv"), False)}
+    assert observed(root / "link/new.csv") == {root: (str(root / "data/new.csv"), False)}
+    assert observed(root / ".living/x.csv") == {root: (str(root / "data/x.csv"), False)}
+    assert observed(root / "data/../data/x.csv") == {root: (str(root / "data/x.csv"), False)}
+    # A hard-linked file may be any root's walked file under another name: never hashed.
+    assert observed(root / ".living/h.csv") == {r: (str(root / ".living/h.csv"), False) for r in roots}
+    assert observed(root / "data/h.csv") == {r: (str(root / "data/h.csv"), False) for r in roots}
+    assert observed(tmp_path / "outside-h.csv") == {r: (str(tmp_path / "outside-h.csv"), False) for r in roots}
+    (root / "data/y.csv").write_text("y")
+    os.link(root / "data/y.csv", other / ".living/x-link.csv")
+    # PreToolUse opens intervals in this order: the root the edit lands in first.
+    assert list(ag.observed_edit_roots(str(other / ".living/x-link.csv"), roots)) == [other, root]
+    # Nothing the walk lists: no interval.
+    for raw in (root / ".living/notes.md", root / ".living/new.md", root / "to-living/notes.md",
+                tmp_path / "plain.txt", tmp_path / "new.txt", root, "relative/x.csv", 7, None):
+        assert observed(raw) == {}, raw
+    if (tmp_path / "PROJ").exists():  # a case-insensitive volume
+        assert observed(tmp_path / "PROJ/data/x.csv") == {root: (str(root / "data/x.csv"), False)}
+        assert observed(tmp_path / "PROJ/.living/notes.md") == {}
+
+
+def test_edit_placement_follows_a_unicode_normalization_alias_of_the_root(tmp_path):
+    import unicodedata
+    composed = unicodedata.normalize("NFC", "café")
+    root = tmp_path / composed
+    (root / "data").mkdir(parents=True)
+    decomposed = tmp_path / unicodedata.normalize("NFD", composed)
+    if not (decomposed / "data").exists():
+        pytest.skip("the decomposed spelling reaches the root only on a normalization-insensitive volume")
+    assert ag.observed_edit_roots(str(decomposed / "data/x.csv"), [root]) == {
+        root: (str(root / "data/x.csv"), False)}
+
+
+def test_edit_placement_through_a_link_prefers_the_nested_root(tmp_path):
+    outer = tmp_path / "outer"
+    inner = outer / "inner"
+    (inner / "data").mkdir(parents=True)
+    (outer / "to-inner").symlink_to("inner/data", target_is_directory=True)
+    assert ag.observed_edit_roots(str(outer / "to-inner/x.csv"), [outer, inner]) == {
+        inner: (str(inner / "data/x.csv"), False)}
+
+
+def test_edit_spelled_under_an_outer_root_through_an_alias_of_a_nested_root_lands_in_it(tmp_path):
+    """`/outer/model/x.csv` is spelled exactly under `/outer`, but on a case-insensitive volume it
+    is the nested root `/outer/Model`'s file, which only that root's observer walks."""
+    outer = tmp_path / "outer"
+    inner = outer / "Model"
+    (inner / "data").mkdir(parents=True)
+    if not (outer / "model").exists():
+        pytest.skip("`model` reaches `Model` only on a case-insensitive volume")
+    assert ag.observed_edit_roots(str(outer / "model/data/x.csv"), [outer, inner]) == {
+        inner: (str(inner / "data/x.csv"), False)}
+    assert ag.observed_edit_roots(str(inner / "data/x.csv"), [outer, inner]) == {
+        inner: (str(inner / "data/x.csv"), True)}
+
+
+def test_edit_in_living_whose_links_cannot_be_counted_is_observed(tmp_path, monkeypatch):
+    root = tmp_path / "root"
+    (root / ".living").mkdir(parents=True)
+    (root / ".living/notes.md").write_text("n")
+    target = root / ".living/notes.md"
+    assert ag.observed_edit_roots(str(target), [root]) == {}
+    real_lstat = os.lstat
+
+    def unreadable(path, *args, **kwargs):
+        if Path(path) == target:
+            raise PermissionError(path)
+        return real_lstat(path, *args, **kwargs)
+    monkeypatch.setattr(ag.os, "lstat", unreadable)
+    assert ag.observed_edit_roots(str(target), [root]) == {root: (str(target), False)}
+
+
+def test_edit_in_a_nested_root_is_also_observed_by_an_outer_root_whose_scope_walks_it(tmp_path):
+    """An outer root's `.mycelium/io/scope` `root Model/data` line brings the nested checkout's
+    files into the outer walk, so an edit there opens an interval in both roots: its own root
+    first, and the outer one with its bytes unknown."""
+    outer = tmp_path / "outer"
+    inner = outer / "Model"
+    for name in ("data", "database", "other", ".git", ".living"):
+        (inner / name).mkdir(parents=True)
+    (outer / ".mycelium/io").mkdir(parents=True)
+    roots = [outer, inner]
+
+    def observed(raw):
+        return ag.observed_edit_roots(str(raw), roots)
+
+    target = str(inner / "data/x.csv")
+    # Without a scope line the outer walk skips the nested checkout.
+    assert observed(target) == {inner: (target, True)}
+    (outer / ".mycelium/io/scope").write_text("root Model/data\n")
+    assert observed(target) == {inner: (target, True), outer: (target, False)}
+    assert list(observed(target)) == [inner, outer]
+    for elsewhere in (inner / "other/x.csv", inner / "database/x.csv"):
+        assert outer not in observed(elsewhere), elsewhere
+    (outer / ".mycelium/io/scope").write_text("root Model\n")
+    assert observed(inner / "other/x.csv") == {
+        inner: (str(inner / "other/x.csv"), True), outer: (str(inner / "other/x.csv"), False)}
+    # Neither walk lists the nested root's own `.living`...
+    assert observed(inner / ".living/notes.md") == {}
+    # ...unless the outer line starts inside it: the walk starts there.
+    (outer / ".mycelium/io/scope").write_text("root Model/.living\n")
+    assert observed(inner / ".living/notes.md") == {outer: (str(inner / ".living/notes.md"), False)}
+    if (outer / "model").exists():  # a case-insensitive volume
+        (outer / ".mycelium/io/scope").write_text("root model/DATA\n")
+        assert observed(outer / "model/data/x.csv") == {inner: (target, False), outer: (target, False)}
+
+
+def test_edit_placement_survives_a_symlink_chain_realpath_cannot_resolve(tmp_path, monkeypatch):
+    root = tmp_path / "root"
+    (root / "data").mkdir(parents=True)
+    (root / "link").symlink_to("data", target_is_directory=True)
+
+    def too_deep(path, *args, **kwargs):
+        raise RecursionError("maximum recursion depth exceeded")
+    monkeypatch.setattr(ag.os.path, "realpath", too_deep)
+    raw = str(root / "link/x.csv")
+    assert ag.observed_edit_roots(raw, [root]) == {root: (raw, False)}
+
+
+@pytest.mark.parametrize("app", [False, True], ids=["ide", "app-callback"])
+def test_edit_lint_follows_the_exact_spelling_as_before(project, monkeypatch, app):
+    """Auto-lint keeps main's eligibility: an exact, link-free spelling under the root is linted
+    even when the file has other names (`edit_target` lints it so at the next PreInvocation
+    too); a path through a link is never linted."""
+    import auto_lint
+    home, repo = project
+    monkeypatch.setattr(auto_lint, "linter_opted_in", lambda *args, **kwargs: True)
+    linted = []
+    real_run_hook = ag.run_hook
+
+    def recording(name, data, *args, **kwargs):
+        if name == "mycelium-auto-lint.sh":
+            linted.append(data["tool_input"]["file_path"])
+            return {}
+        return real_run_hook(name, data, *args, **kwargs)
+    monkeypatch.setattr(ag, "run_hook", recording)
+    (repo / "code").mkdir()
+    (repo / "code/fit.py").write_text("x = 1\n")
+    os.link(repo / "code/fit.py", home / "fit-elsewhere.py")
+    (repo / "link").symlink_to("code", target_is_directory=True)
+    edits = {2: repo / "code/fit.py", 3: repo / "link/fit.py"}
+    if app:
+        from test_antigravity_app import CID as APP_CID
+        from test_antigravity_app_native import Store, edit_args, edit_payload
+        _, payload = native(home, repo, parts=APP_ROOT, cid=APP_CID)
+        ag.dispatch("PreInvocation", payload, host=ag.APP_HOST)
+        db = Store(home)
+        try:
+            for step, path in edits.items():
+                call = {"stepIdx": step, "toolCall": {"name": "write_file", "args": edit_args(str(path))}}
+                db.put(step, edit_payload(str(path), step=step))
+                ag.dispatch("PostToolUse", dict(payload, error="", **call), host=ag.APP_HOST)
+        finally:
+            db.close()
+    else:
+        transcript, payload = native(home, repo)
+        ag.dispatch("PreInvocation", payload)
+        for step, path in edits.items():
+            append(transcript, step_index=step, source="MODEL", type="CODE_ACTION", status="DONE")
+            edit = {"stepIdx": step, "toolCall": {"name": "write_to_file", "args": {"TargetFile": str(path)}}}
+            ag.dispatch("PostToolUse", dict(payload, error="", **edit))
+    assert linted == [str(repo / "code/fit.py")]
+
+
+def test_edit_referent_survives_a_symlink_chain_realpath_cannot_resolve(monkeypatch, tmp_path):
+    def too_deep(path, *args, **kwargs):
+        raise RecursionError("maximum recursion depth exceeded")
+    monkeypatch.setattr(io.os.path, "realpath", too_deep)
+    assert io._edit_referent(str(tmp_path / "link/x.csv"), str(tmp_path)) == {
+        "path": None, "reason": "edit-target-unknown"}

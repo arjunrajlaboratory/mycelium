@@ -106,9 +106,6 @@ mycelium_stop_reopen_for_shell_changes() {
   local changed=""
   local changed_path=""
   local project_changed=false
-  local nested_roots=""
-  local nested_root=""
-  local on_notes=false
   local collect_args=()
   [[ "${MYCELIUM_SESSION_SCOPED:-false}" == true && -n "$state_dir" \
     && "$state_dir" != "${MYCELIUM_SHARED_STATE_DIR:-}" ]] || return 1
@@ -121,22 +118,13 @@ mycelium_stop_reopen_for_shell_changes() {
   fi
   changed=$(python3 "$helper" "${collect_args[@]}" 2>/dev/null) || return 1
   [[ -n "$changed" ]] || return 1
-  # A subproject's own .living/ on the session's path (recorded in the
-  # carried baseline) holds notes too, not project work. Unreadable: none.
-  nested_roots=$(python3 "$helper" nested-living-roots --repo-root "$REPO_ROOT" \
-    --baseline "$carried" 2>/dev/null) || nested_roots=""
+  # Notes in any .living/ folder (the root's, a subproject's) are not
+  # project work, as in the transaction's own count of changed files.
   while IFS= read -r changed_path; do
     case "$changed_path" in
-      ""|.living/*) continue ;;
+      ""|.living/*|*/.living/*) continue ;;
     esac
-    on_notes=false
-    while IFS= read -r nested_root; do
-      if [[ -n "$nested_root" && "$changed_path" == "$nested_root/.living/"* ]]; then
-        on_notes=true
-        break
-      fi
-    done <<<"$nested_roots"
-    [[ "$on_notes" == true ]] || project_changed=true
+    project_changed=true
   done <<<"$changed"
   if [[ "$project_changed" == true ]]; then
     mycelium_reopen_post_tool_transaction "$REPO_ROOT" "$INPUT"
@@ -164,6 +152,176 @@ mycelium_stop_reopen_for_unrecorded_work() {
   taken=$(mycelium_unrecorded_events take "$file" 2>/dev/null) || return 1
   [[ "$taken" =~ ^[1-9][0-9]*\  ]] || return 1
   mycelium_reopen_post_tool_transaction "$REPO_ROOT" "$INPUT"
+}
+
+# Codex has no separate active-recall Stop registration, so this hook runs the
+# recall Stop attribution (ledger update, recovery-sentinel cleanup) once per
+# Stop on every exit after the state call: accepted, blocked, a child session,
+# no transaction for this session (a read-only turn), or a state failure. The
+# accepted paths call it before their own follow-up work, with `accepted`; the
+# EXIT trap covers the rest. Claude registers active recall on Stop itself, so
+# this does nothing there. Fails open and prints nothing, so no exit's output or
+# status changes. On an accepted Stop the router's recall advisory (lessons
+# paused or due for structural hardening), which Claude shows from its own
+# Stop registration, is kept in _MYCELIUM_AR_ADVISORY as one line of at most
+# 600 characters for mycelium_emit_accepted_stop, together with any advisory a
+# non-accepting Stop of the same session kept (other exits have already
+# written their output, so theirs waits for the next accepted Stop).
+_MYCELIUM_AR_STOP_DONE=""
+_MYCELIUM_AR_ADVISORY=""
+_mycelium_codex_active_recall_stop() {
+  [[ -z "$_MYCELIUM_AR_STOP_DONE" ]] || return 0
+  _MYCELIUM_AR_STOP_DONE=1
+  [[ "$(mycelium_hook_host)" == "codex" && "${MYCELIUM_ACTIVE_RECALL:-1}" == "1" ]] || return 0
+  local _ar_hook="$HERE/mycelium-active-recall.sh"
+  local _accepted=0
+  [[ "${1:-}" == accepted ]] && _accepted=1
+  [[ -x "$_ar_hook" ]] || return 0
+  local _target_root=""
+  if [[ -n "${REPO_ROOT:-}" && -d "$REPO_ROOT/.living" && ! -L "$REPO_ROOT/.living" ]]; then
+    _target_root="$REPO_ROOT"
+  elif [[ -n "${LIVING_DIR:-}" && -d "$LIVING_DIR" && ! -L "$LIVING_DIR" ]]; then
+    _target_root="$(cd "$(dirname "$LIVING_DIR")" 2>/dev/null && pwd || true)"
+  fi
+  [[ -n "$_target_root" && -d "$_target_root/.living" && ! -L "$_target_root/.living" ]] || return 0
+  local _shared="${MYCELIUM_SHARED_STATE_DIR:-$_target_root/.mycelium}"
+  local _ar_out="" _ar_msg="" _pending="" _saved=""
+  if [[ -f "$_shared/active-recall-state.json" ]] || compgen -G "$_shared/sessions/*/active-recall-state.json" >/dev/null 2>&1; then
+    _ar_out=$(
+      cd "$_target_root" 2>/dev/null || true
+      printf '%s' "${INPUT:-}" | MYCELIUM_STOP_ACCEPTED="$_accepted" "$_ar_hook" 2>/dev/null | head -c 8192
+    ) || true
+    if [[ -n "$_ar_out" ]]; then
+      _ar_msg=$(printf '%s' "$_ar_out" | mycelium_json_get_optional_string systemMessage 2>/dev/null) \
+        || _ar_msg=""
+      _ar_msg=${_ar_msg//$'\r'/ }
+      _ar_msg=${_ar_msg//$'\n'/ }
+      # The router budgets it to 600 characters; never cut one mid-character.
+      (( ${#_ar_msg} <= 2400 )) || _ar_msg=""
+    fi
+  fi
+  # A fresh advisory follows the router, which produced it only where recall
+  # is on. A kept one is shown and deleted only if this repository has not
+  # opted out since; otherwise it stays untouched. The router's rule is asked
+  # only when such a file is there, so most Stops start no Python for it.
+  _pending=$(_mycelium_ar_pending_file "$_shared") || _pending=""
+  if (( _accepted )); then
+    if [[ -n "$_pending" && -f "$_pending" && ! -L "$_pending" ]] \
+      && _mycelium_ar_recall_enabled "$_target_root"; then
+      _saved=$(_mycelium_ar_take_pending "$_pending") || _saved=""
+    fi
+    _MYCELIUM_AR_ADVISORY=$(_mycelium_ar_merge_lines "$_saved" "$_ar_msg") || _MYCELIUM_AR_ADVISORY=""
+  elif [[ -n "$_ar_msg" && -n "$_pending" ]]; then
+    _mycelium_ar_save_pending "$_pending" "$_ar_msg" || true
+  fi
+  return 0
+}
+
+# A recall advisory from a Stop that did not accept is kept for the same
+# session's next accepted Stop: the router speaks on a turn's first Stop, which
+# Codex often blocks, and the retry (stop_hook_active) gets none. One regular
+# file per session id under .mycelium/recall-advisory-pending/, at most two
+# distinct lines of 2400 characters, replaced through a temporary file and
+# deleted when an accepted Stop takes it. Files untouched for 7 days are
+# pruned. Session ids outside [A-Za-z0-9._-]{1,128} keep nothing. Nothing is
+# read, written, pruned or deleted unless `.mycelium/` and the pending
+# directory are real directories this user owns (no links) and the file is a
+# regular file, so no cleanup can reach outside the project. Each helper
+# fails open.
+_mycelium_ar_pending_file() {
+  local shared="$1" sid="${HOST_SESSION_ID:-}"
+  [[ "$sid" =~ ^[A-Za-z0-9._-]{1,128}$ && "$sid" != "." && "$sid" != ".." ]] || return 1
+  shared="${shared%/}"
+  [[ "${shared##*/}" == ".mycelium" && -d "$shared" && ! -L "$shared" && -O "$shared" ]] || return 1
+  printf '%s/recall-advisory-pending/%s.txt' "$shared" "$sid"
+}
+# _mycelium_ar_pending_dir_safe FILE: the pending directory holding FILE and
+# its parent `.mycelium/` are real directories owned by this user.
+_mycelium_ar_pending_dir_safe() {
+  local dir="${1%/*}"
+  local shared="${dir%/*}"
+  [[ "${dir##*/}" == "recall-advisory-pending" && "${shared##*/}" == ".mycelium" ]] || return 1
+  [[ -d "$shared" && ! -L "$shared" && -O "$shared" ]] || return 1
+  [[ -d "$dir" && ! -L "$dir" && -O "$dir" ]] || return 1
+}
+# _mycelium_ar_read_pending FILE: print a kept advisory (nothing if the file
+# or its directory is unsafe, or the file is over the bound).
+_mycelium_ar_read_pending() {
+  local file="$1" saved=""
+  _mycelium_ar_pending_dir_safe "$file" || return 0
+  [[ -f "$file" && ! -L "$file" && -O "$file" ]] || return 0
+  saved=$(head -c 4803 -- "$file" 2>/dev/null) || saved=""
+  (( ${#saved} <= 4801 )) || saved=""
+  printf '%s' "$saved"
+}
+_mycelium_ar_take_pending() {
+  local file="$1"
+  _mycelium_ar_pending_dir_safe "$file" || return 0
+  [[ -f "$file" && ! -L "$file" && -O "$file" ]] || return 0
+  _mycelium_ar_read_pending "$file"
+  rm -f -- "$file" 2>/dev/null || true
+  return 0
+}
+# _mycelium_ar_merge_lines TEXT...: the last two distinct non-empty lines of
+# TEXT..., in order, joined by newlines.
+_mycelium_ar_merge_lines() {
+  local text="" line="" seen="" out=() duplicate
+  for text in "$@"; do
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      [[ -n "$line" && ${#line} -le 2400 ]] || continue
+      duplicate=0
+      for seen in ${out[@]+"${out[@]}"}; do
+        if [[ "$seen" == "$line" ]]; then duplicate=1; fi
+      done
+      if (( ! duplicate )); then out+=("$line"); fi
+    done <<< "$text"
+  done
+  if (( ${#out[@]} > 2 )); then
+    out=("${out[@]:${#out[@]}-2}")
+  fi
+  local IFS=$'\n'
+  printf '%s' "${out[*]:-}"
+}
+_mycelium_ar_save_pending() {
+  local file="$1" message="$2" dir="" merged="" tmp=""
+  dir="${file%/*}"
+  [[ ! -L "$dir" ]] || return 0
+  [[ -e "$dir" ]] || mkdir -- "$dir" 2>/dev/null || return 0
+  _mycelium_ar_pending_dir_safe "$file" || return 0
+  if [[ -e "$file" || -L "$file" ]]; then
+    [[ -f "$file" && ! -L "$file" && -O "$file" ]] || return 0
+  fi
+  find "$dir" -maxdepth 1 -type f -name '*.txt' -mtime +7 -exec rm -f {} + 2>/dev/null || true
+  merged=$(_mycelium_ar_merge_lines "$(_mycelium_ar_read_pending "$file")" "$message") || return 0
+  [[ -n "$merged" ]] || return 0
+  tmp=$(mktemp "$dir/.pending.XXXXXX" 2>/dev/null) || return 0
+  if printf '%s\n' "$merged" > "$tmp" 2>/dev/null \
+    && _mycelium_ar_pending_dir_safe "$file" && mv -f -- "$tmp" "$file" 2>/dev/null; then
+    return 0
+  fi
+  rm -f -- "$tmp" 2>/dev/null || true
+  return 0
+}
+# _mycelium_ar_recall_enabled ROOT: active recall is on for the repository,
+# by the router's own rule (active_recall.repo_opted_out), not a shell
+# imitation of its JSON reading. With no settings file it is off by default
+# and on only under MYCELIUM_ACTIVE_RECALL=1, decided without starting Python. The check runs under a 2-second alarm and prints nothing;
+# a failure or timeout counts as opted out, so a kept advisory then stays
+# untouched for a later Stop.
+_mycelium_ar_recall_enabled() {
+  local root="$1" cfg="$1/.living/active-recall.json"
+  if [[ ! -e "$cfg" && ! -L "$cfg" ]]; then
+    [[ "${MYCELIUM_ACTIVE_RECALL:-}" == "1" ]]
+    return
+  fi
+  python3 -I -c '
+import signal, sys
+from pathlib import Path
+signal.alarm(2)
+sys.path.insert(0, sys.argv[1])
+from active_recall import repo_opted_out
+sys.exit(1 if repo_opted_out(Path(sys.argv[2])) else 0)
+' "$HERE/../scripts" "$root" >/dev/null 2>&1 </dev/null
 }
 
 # One state call runs the whole entry sequence below; a lock that is already
@@ -204,8 +362,10 @@ else
 fi
 # Release whatever the state call takes even if this hook is killed while it
 # waits: the lifecycle lock is recorded before any wait for the session lock.
-# Both releases do nothing for a lock that was never taken.
-trap 'mycelium_release_session_lock; mycelium_release_stop_lock' EXIT
+# Both releases do nothing for a lock that was never taken. Recall attribution
+# runs after them, so it never holds up another lifecycle hook. The note-cache
+# lock (mycelium_emit_accepted_stop) is released too if the hook dies holding it.
+trap '${_MYCELIUM_NOTE_CACHE_LOCK:+mycelium_release_note_cache_lock}; mycelium_release_session_lock; mycelium_release_stop_lock; _mycelium_codex_active_recall_stop' EXIT
 if ! mycelium__state "$REPO_ROOT" "$INPUT" "${_STOP_OPS[@]}"; then
   _STOP_FAILED="$MYCELIUM__STATE_FAILED"
   mycelium__state_release_held
@@ -331,7 +491,8 @@ LINEAGE_HOOK="$HERE/mycelium-data-lineage-stop.sh"
 # The lineage phase may leave an advisory access note (access_note.py); only
 # the one it writes during this Stop is read.
 ACCESS_NOTE_FILE="$STATE_DIR/access-note.tmp"
-rm -f "$ACCESS_NOTE_FILE" 2>/dev/null || true
+DECLARED_NOTE_FILE="$STATE_DIR/declared-note.tmp"
+rm -f "$ACCESS_NOTE_FILE" "$DECLARED_NOTE_FILE" 2>/dev/null || true
 if [[ -s "$STATE_DIR/mycelium-data-events.tmp" ]]; then
   if [[ ! -x "$LINEAGE_HOOK" ]] \
     || ! printf '%s' "$INPUT" | "$LINEAGE_HOOK"; then
@@ -405,19 +566,49 @@ if [[ -f "$ACCESS_NOTE_FILE" && ! -L "$ACCESS_NOTE_FILE" ]] \
   fi
 fi
 rm -f "$ACCESS_NOTE_FILE" 2>/dev/null || true
+# The advisory declared-steps note (declared_note.py), read the same way: its
+# first line is the note, the rest `key<TAB>path<TAB>sha` lines.
+DECLARED_NOTE=""
+DECLARED_NOTE_KEYS=""
+if [[ -f "$DECLARED_NOTE_FILE" && ! -L "$DECLARED_NOTE_FILE" ]] \
+  && (( $(mycelium_file_size "$DECLARED_NOTE_FILE" 2>/dev/null || echo 99999) < 65536 )); then
+  { IFS= read -r DECLARED_NOTE || true; } < "$DECLARED_NOTE_FILE" 2>/dev/null || DECLARED_NOTE=""
+  if [[ "$DECLARED_NOTE" == "DECLARED STEPS NOTE: "* ]] && (( ${#DECLARED_NOTE} <= 2000 )); then
+    DECLARED_NOTE_KEYS=$(grep $'^key\t' "$DECLARED_NOTE_FILE" 2>/dev/null | cut -f2-) || DECLARED_NOTE_KEYS=""
+  else
+    DECLARED_NOTE=""
+  fi
+fi
+rm -f "$DECLARED_NOTE_FILE" 2>/dev/null || true
+# mycelium__remember_note_keys HELPER CACHE KEYS: record the named keys so the
+# same file at the same content is not named again. The helper writes the
+# cache: a regular file only, through an exclusively created temporary file,
+# under its own deadline. Never fails.
+mycelium__remember_note_keys() {
+  local helper="$1" cache="$2" lines="$3" key="" keys=()
+  [[ -n "$lines" && -n "${MYCELIUM_SHARED_STATE_DIR:-}" \
+    && -d "$MYCELIUM_SHARED_STATE_DIR" ]] || return 0
+  while IFS= read -r key; do
+    [[ -z "$key" ]] || keys+=("$key")
+  done <<< "$lines"
+  python3 "$helper" --remember "$MYCELIUM_SHARED_STATE_DIR/$cache" \
+    ${keys[@]+"${keys[@]}"} >/dev/null 2>&1 || true
+  return 0
+}
 # mycelium_emit_accepted_stop MESSAGE [GAP]: the accepting Stop's output.
 # Everything an accepted Stop says goes to `systemMessage`, on every host:
 # MESSAGE (the routine ".living/ updated" confirmation), GAP (a lineage gap
-# or unrecorded-events warning) and the access note. On Claude,
+# or unrecorded-events warning), the access and declared-steps notes and, on
+# Codex, the recall advisory. On Claude,
 # `additionalContext` on a Stop makes the model take another turn; a live run
 # showed that turn opening a new transaction whose fallback handoff replaced
 # the one just accepted. A Stop that finalized a transaction has already
 # written GAP into its session log and published handoff, which the next
-# session reads. A Stop with none of these stays silent. The note's keys are
-# then remembered so the same script at the same content is not named again.
+# session reads. A Stop with none of these stays silent. The notes' keys are
+# then remembered so the same file at the same content is not named again.
 # Never fails.
 mycelium_emit_accepted_stop() {
-  local message="$1" gap="${2:-}" seen="" escaped="" user=""
+  local message="$1" gap="${2:-}" escaped="" user=""
   # One line per part: Claude Code shows each line of a Stop's
   # `systemMessage` as its own "Stop says:" line, so a blank separator line
   # would show as an empty one.
@@ -428,26 +619,51 @@ mycelium_emit_accepted_stop() {
   if [[ -n "$ACCESS_NOTE" ]]; then
     user="${user:+$user$'\n'}$ACCESS_NOTE"
   fi
-  if [[ -n "$user" ]]; then
+  if [[ -n "$DECLARED_NOTE" ]]; then
+    user="${user:+$user$'\n'}$DECLARED_NOTE"
+  fi
+  # Codex's recall advisory (see _mycelium_codex_active_recall_stop) comes
+  # last, and is dropped rather than lose the rest if it cannot be encoded.
+  if [[ -n "${_MYCELIUM_AR_ADVISORY:-}" ]]; then
+    escaped=$(mycelium_json_dumps_stdin "${user:+$user$'\n'}$_MYCELIUM_AR_ADVISORY" 2>/dev/null) \
+      || escaped=""
+  fi
+  if [[ -z "$escaped" && -n "$user" ]]; then
     escaped=$(mycelium_json_dumps_stdin "$user" 2>/dev/null) || return 0
-    [[ -n "$escaped" ]] || return 0
+  fi
+  if [[ -n "$escaped" ]]; then
     mycelium__fast_write "{\"systemMessage\": $escaped}"$'\n' || return 0
   else
     return 0
   fi
-  [[ -n "$ACCESS_NOTE" ]] || return 0
-  # The helper writes the cache: a regular file only, through an exclusively
-  # created temporary file, under its own deadline.
-  if [[ -n "$ACCESS_NOTE_KEYS" && -n "${MYCELIUM_SHARED_STATE_DIR:-}" \
-    && -d "$MYCELIUM_SHARED_STATE_DIR" ]]; then
-    local keys=()
-    while IFS= read -r seen; do
-      [[ -z "$seen" ]] || keys+=("$seen")
-    done <<< "$ACCESS_NOTE_KEYS"
-    python3 "${MYCELIUM_ACCESS_NOTE_HELPER:-$HERE/../scripts/access_note.py}" \
-      --remember "$MYCELIUM_SHARED_STATE_DIR/access-note-seen.tsv" \
-      ${keys[@]+"${keys[@]}"} >/dev/null 2>&1 || true
+  [[ -n "$ACCESS_NOTE$DECLARED_NOTE" && -n "${MYCELIUM_SHARED_STATE_DIR:-}" ]] || return 0
+  # Accepted Stops of different sessions run this after releasing their
+  # lifecycle locks, so two can read and replace the same note cache at once
+  # and one would drop the other's keys. One shared lock covers both caches;
+  # if it is not free within about two seconds, nothing is remembered and
+  # the note may be named once more.
+  mycelium_acquire_directory_lock "$MYCELIUM_SHARED_STATE_DIR" note-cache.lock \
+    _MYCELIUM_NOTE_CACHE_LOCK 40 2>/dev/null || return 0
+  if [[ -n "$ACCESS_NOTE" ]]; then
+    mycelium__remember_note_keys \
+      "${MYCELIUM_ACCESS_NOTE_HELPER:-$HERE/../scripts/access_note.py}" \
+      access-note-seen.tsv "$ACCESS_NOTE_KEYS"
   fi
+  if [[ -n "$DECLARED_NOTE" ]]; then
+    mycelium__remember_note_keys \
+      "${MYCELIUM_DECLARED_NOTE_HELPER:-$HERE/../scripts/declared_note.py}" \
+      declared-note-seen.tsv "$DECLARED_NOTE_KEYS"
+  fi
+  mycelium_release_note_cache_lock
+  return 0
+}
+_MYCELIUM_NOTE_CACHE_LOCK=""
+# Idempotent: forget the lock before removing it, so the EXIT trap never
+# removes one this hook no longer holds.
+mycelium_release_note_cache_lock() {
+  local lock="$_MYCELIUM_NOTE_CACHE_LOCK"
+  _MYCELIUM_NOTE_CACHE_LOCK=""
+  [[ -z "$lock" ]] || mycelium_release_directory_lock "$lock" 2>/dev/null || true
   return 0
 }
 # Post-tool events of this transaction that a hook could not record (its
@@ -460,6 +676,13 @@ mycelium_emit_accepted_stop() {
 # lineage gaps so its provenance reads as unknown rather than absent, and it
 # stays in the file until an accepting Stop has reported it. Anything a hook
 # appends while this Stop runs is caught by the acceptance checks below.
+SESSION_CHANGES_KNOWN=0
+COLLECT_FAILED=0
+# Work a post-tool hook could not record (it timed out on the session lock)
+# is of unknown extent. Stop takes that evidence once; this marker keeps the
+# requirement with the transaction until an accepted Stop (a .living/ update)
+# removes it, so a later Stop never waives the cycle as zero-change.
+MYCELIUM_UNRECORDED_WORK_MARKER="$STATE_DIR/unrecorded-work-pending.tmp"
 UNRECORDED_FILE="$STATE_DIR/mycelium-unrecorded-events.tmp"
 UNRECORDED_MSG=""
 UNRECORDED_KEPT=0
@@ -493,6 +716,19 @@ if [[ -e "$UNRECORDED_FILE" || -L "$UNRECORDED_FILE" ]]; then
         "STOP BLOCKED — work a post-tool hook could not record needs a fresh .living/ fingerprint and reminder, and writing them failed. The evidence was preserved; repair ${STATE_DIR} if needed, then retry Stop." || true
       exit 0
     fi
+    # Remember it with the transaction before the evidence is consumed.
+    # Only a real state directory and a regular file (or nothing) at the
+    # marker: mv into a linked directory would write the marker elsewhere.
+    _UNRECORDED_MARK_TMP=""
+    if ! mycelium_is_plain_state_file_slot "$STATE_DIR" "$MYCELIUM_UNRECORDED_WORK_MARKER" \
+      || ! _UNRECORDED_MARK_TMP=$(mktemp "$STATE_DIR/.unrecorded-work-pending.XXXXXX" 2>/dev/null) \
+      || ! printf '%s\n' "$_UNRECORDED_WORK" > "$_UNRECORDED_MARK_TMP" \
+      || ! mv -f "$_UNRECORDED_MARK_TMP" "$MYCELIUM_UNRECORDED_WORK_MARKER" 2>/dev/null; then
+      [[ -z "$_UNRECORDED_MARK_TMP" ]] || rm -f "$_UNRECORDED_MARK_TMP"
+      mycelium_emit_stop_block \
+        "STOP BLOCKED — work a post-tool hook could not record must be remembered until .living/ is updated, and writing that record failed. The evidence was preserved; repair ${STATE_DIR} if needed, then retry Stop." || true
+      exit 0
+    fi
     UNRECORDED_MSG="UNRECORDED WORK: ${_UNRECORDED_WORK} edit or analysis hook run(s) this session could not record their event because the session lock was unavailable. That work is not in the counts above; triage this turn's work as if it ran."
   fi
   if (( _UNRECORDED_OTHER > 0 )); then
@@ -518,6 +754,11 @@ if [[ -e "$UNRECORDED_FILE" || -L "$UNRECORDED_FILE" ]]; then
       "STOP BLOCKED — ${UNRECORDED_FILE} is not a regular file Mycelium can read or remove. Remove it, then retry Stop." || true
     exit 0
   fi
+fi
+# The evidence was consumed by an earlier Stop, but its requirement still
+# stands: say why on every retry instead of a bare "0 files changed".
+if [[ -z "$UNRECORDED_MSG" ]] && [[ -e "$MYCELIUM_UNRECORDED_WORK_MARKER" || -L "$MYCELIUM_UNRECORDED_WORK_MARKER" ]]; then
+  UNRECORDED_MSG="UNRECORDED WORK: an edit or analysis hook run earlier in this session could not record its event because the session lock was unavailable. That work is not in the counts above, and .living/ has not been updated since; triage this turn's work as if it ran."
 fi
 # Project files that changed in the checkout this session moved from, before
 # its reservation moved here (mycelium_take_moved_transaction). That checkout's
@@ -573,6 +814,21 @@ mycelium_consume_reported_unrecorded() {
       "$UNRECORDED_KEPT_GEN" >/dev/null 2>&1 || true
   fi
 }
+# mycelium_living_howto [record]: what satisfies a ".living/ not updated"
+# block, with the exact recorder command, so an agent need not read this
+# hook to find out. Stop checks the content of .living/learnings.md,
+# decisions.md, conventions.md and findings/ against the cycle's start.
+# The command between backticks runs as printed (a `learning|decision|...`
+# alternative would run as a shell pipeline); the other subcommands are named
+# in prose.
+mycelium_living_howto() {
+  local helper living lead="Record what this work taught"
+  helper=$(cd "$HERE/../scripts" 2>/dev/null && pwd)/record_living_entry.py
+  living="${REPO_ROOT:-.}/.living"
+  [[ "${1:-}" != record ]] || lead="record it"
+  printf '%s as a new entry in .living/learnings.md, decisions.md, conventions.md or findings/ (that is what Stop checks). Run `python3 %q learning --living-dir %q --help` to see the fields of a learning, then run it again with those fields in place of --help; the decision and finding subcommands work the same way. Add a new entry for this work rather than rewriting an existing one; updating the Source: citations or mitigation_type of an existing entry, as the post-action protocol asks, is fine. Then update %s.' \
+    "$lead" "$helper" "$living" "$HANDOFF_PATH"
+}
 # mycelium_with_unrecorded REASON FILE_COUNT: append the unrecorded-work
 # sentence. When no file change was seen at all, the "0 files changed" lead
 # would contradict it, so the lead is replaced.
@@ -583,7 +839,7 @@ mycelium_with_unrecorded() {
     return 0
   fi
   if [[ "${2:-0}" == 0 ]]; then
-    reason="STOP BLOCKED — work this turn could not be fully recorded and .living/ was not updated. Run mycelium session-end protocol: triage to learnings/decisions/conventions/findings, then update ${HANDOFF_PATH}."
+    reason="STOP BLOCKED — work this turn could not be fully recorded and .living/ was not updated. $(mycelium_living_howto)"
   fi
   printf '%s\n\n%s' "$reason" "$UNRECORDED_MSG"
 }
@@ -706,7 +962,9 @@ mycelium_cleanup_accepted_scoped_state() {
   # flat (legacy) state directory as much as a scoped one. Never fatal: a
   # directory at this path must not fail an accepted Stop.
   rm -f "$STATE_DIR/handoff-check-blocked.tmp" "$STATE_DIR/.last-session.snapshot" \
-    "$STATE_DIR/.last-session.fallback" 2>/dev/null || true
+    "$STATE_DIR/.last-session.fallback" "$STATE_DIR/zero-change-asked.tmp" \
+    "$STATE_DIR/unrecorded-work-pending.tmp" "$STATE_DIR/$MYCELIUM_PROTOCOL_SHOWN_NAME" \
+    "$STATE_DIR/living-block-repeat.tmp" 2>/dev/null || true
   if [[ "${MYCELIUM_SESSION_SCOPED:-false}" != true \
     || "$STATE_DIR" == "$MYCELIUM_SHARED_STATE_DIR" ]]; then
     return 0
@@ -730,24 +988,16 @@ mycelium_cleanup_accepted_scoped_state() {
   rmdir "$STATE_DIR" 2>/dev/null || true
 }
 
-_mycelium_codex_active_recall_stop() {
-  [[ "$(mycelium_hook_host)" == "codex" && "${MYCELIUM_ACTIVE_RECALL:-1}" == "1" ]] || return 0
-  local _ar_hook="$HERE/mycelium-active-recall.sh"
-  [[ -x "$_ar_hook" ]] || return 0
-  local _target_root=""
-  if [[ -d "$REPO_ROOT/.living" && ! -L "$REPO_ROOT/.living" ]]; then
-    _target_root="$REPO_ROOT"
-  elif [[ -n "${LIVING_DIR:-}" && -d "$LIVING_DIR" && ! -L "$LIVING_DIR" ]]; then
-    _target_root="$(cd "$(dirname "$LIVING_DIR")" 2>/dev/null && pwd || true)"
-  fi
-  [[ -n "$_target_root" && -d "$_target_root/.living" && ! -L "$_target_root/.living" ]] || return 0
-  local _shared="${MYCELIUM_SHARED_STATE_DIR:-$_target_root/.mycelium}"
-  if [[ -f "$_shared/active-recall-state.json" ]] || compgen -G "$_shared/sessions/*/active-recall-state.json" >/dev/null 2>&1; then
-    (
-      cd "$_target_root" 2>/dev/null || true
-      MYCELIUM_STOP_ACCEPTED=1 printf '%s' "$INPUT" | MYCELIUM_STOP_ACCEPTED=1 "$_ar_hook" >/dev/null 2>&1 || true
-    )
-  fi
+# The accepted transaction is complete: release the lifecycle and session
+# locks before the best-effort follow-up (recall attribution, the hardening
+# queue), which keeps its own file locks. Held through that work, they made
+# another root's SessionStart or Stop time out after this transaction had
+# already finished. Each release forgets its lock before removing it, so the
+# EXIT trap's later release does nothing and never removes a lock a successor
+# has taken since. The EXIT trap itself releases both before recall runs.
+mycelium_release_lifecycle_locks() {
+  mycelium_release_session_lock
+  mycelium_release_stop_lock
 }
 
 _mycelium_refresh_hardening_queue() {
@@ -787,6 +1037,183 @@ _mycelium_auto_lint_stop_summary() {
     python3 -I "$_al_script" stop-summary --repo "$_target_root" --max-chars 350 2>/dev/null || true
   fi
   return 0
+}
+
+# A work cycle whose only work was an analysis run that changed no project
+# file (no edit, no changed, untracked or capped path, no unrecorded work) is
+# asked for a reflection once. Blocking it on every retry left an agent with
+# nothing worth recording only two ways out: filler in .living/, or the host
+# overriding the hook. The marker holds the cycle's reminder stamp and the
+# transaction's log, so the next cycle or transaction is asked again. A cycle
+# that changed project files is never softened. Marker problems fail closed:
+# the caller then blocks as before.
+mycelium_zero_change_marker() { printf '%s\n' "$STATE_DIR/zero-change-asked.tmp"; }
+# mycelium_zero_change_waivable: this Stop proved the round of work changed
+# nothing. Needs a completed change comparison against a readable baseline
+# that found no path, no edit activity, and no unrecorded work, now or
+# earlier in the transaction. Anything unknown keeps the strict block.
+mycelium_zero_change_waivable() {
+  [[ "${SESSION_CHANGES_KNOWN:-0}" == 1 ]] || return 1
+  [[ "${PROJECT_FILES_CHANGED:-${FILES_CHANGED:-}}" =~ ^0+$ ]] || return 1
+  [[ "${ACTIVITY_COUNT:-0}" =~ ^0+$ ]] || return 1
+  [[ "${FILE_COUNT:-0}" =~ ^0+$ ]] || return 1
+  [[ -z "${UNRECORDED_MSG:-}" ]] || return 1
+  [[ ! -e "$MYCELIUM_UNRECORDED_WORK_MARKER" && ! -L "$MYCELIUM_UNRECORDED_WORK_MARKER" ]]
+}
+mycelium_zero_change_already_asked() {
+  local marker
+  marker=$(mycelium_zero_change_marker)
+  [[ -f "$marker" && ! -L "$marker" ]] || return 1
+  [[ "$(head -n 1 "$marker" 2>/dev/null || true)" == "$1 ${LOG_PATH:-}" ]]
+}
+mycelium_mark_zero_change_asked() {
+  local marker temp=""
+  marker=$(mycelium_zero_change_marker)
+  mycelium_is_plain_state_file_slot "$STATE_DIR" "$marker" || return 1
+  temp=$(mktemp "$STATE_DIR/.zero-change-asked.XXXXXX" 2>/dev/null) || return 1
+  if printf '%s\n' "$1 ${LOG_PATH:-}" > "$temp" && mv -f "$temp" "$marker" 2>/dev/null; then
+    return 0
+  fi
+  rm -f "$temp"
+  return 1
+}
+mycelium_block_for_zero_change() {
+  local reason
+  reason="STOP BLOCKED — this turn ran analysis but changed no project files, and .living/ was not updated. If the run taught something worth keeping (a result, a decision, a gotcha), $(mycelium_living_howto record) If there is nothing worth recording, do not invent an entry: end your turn again and Stop will accept it. This is asked once per round of work."
+  reason=$(mycelium_with_lineage_gap "$reason")
+  mycelium_emit_stop_block "$reason" || true
+}
+
+# A ".living/ not updated" block is lifted only by a .living/ update, and
+# stop_hook_active never bypasses it. When the user has told the agent not to
+# write .living/ (or a permission prompt or sandbox refused the write), that
+# blocked every Stop forever (a live Codex run: 28 blocks in two minutes). So
+# the plain reflection block is given at most MYCELIUM_LIVING_REPEAT_CAP times
+# per transaction; the next Stop accepts, whatever changed in between, warns
+# the user (systemMessage), marks the session log footer, and keeps a note the
+# next SessionStart shows until delivered. Nothing is written into the
+# knowledge files. A .living/ update, an accepted Stop, a new work cycle or an
+# abandoned transaction resets the count. A count left behind
+# by a turn interrupted between blocks can release a later turn of the same
+# transaction early; that is accepted, since the release is always reported.
+# Only the plain block of a verified change set counts: a failed comparison,
+# unrecorded-work evidence and every other STOP BLOCKED reason are never
+# released. A moved-from checkout's record blocks only the Stop that consumes
+# it (UNRECORDED_MSG, not counted); later plain blocks count, so the cap can
+# release a turn whose source checkout could not be compared, and the
+# warning then names only what this checkout saw. A counter that
+# cannot be read or written keeps blocking, except that the host's own retry
+# (stop_hook_active) then releases, so it cannot loop forever. On the
+# Antigravity adapter's last allowed Stop (MYCELIUM_STOP_NO_CONTINUATION) a
+# block cannot reach the agent, so the skip is reported there at once.
+MYCELIUM_LIVING_REPEAT_CAP=3
+REPEAT_RELEASED=false
+REPEAT_SUMMARY=""
+REPEAT_MESSAGE=""
+mycelium_living_repeat_marker() { printf '%s\n' "$STATE_DIR/living-block-repeat.tmp"; }
+mycelium_clear_living_repeat() {
+  rm -f "$(mycelium_living_repeat_marker)" 2>/dev/null || true
+}
+# mycelium_living_repeat_eligible: this is the plain reflection block, with
+# the change set compared against the session baseline (not an mtime guess,
+# so never on the activity-only path of a Stop with no transaction) and no
+# evidence of work a hook could not record.
+mycelium_living_repeat_eligible() {
+  [[ "${SESSION_CHANGES_KNOWN:-0}" == 1 ]] || return 1
+  [[ "${COLLECT_FAILED:-0}" == 0 && -z "${UNRECORDED_MSG:-}" ]] || return 1
+  [[ ! -e "$MYCELIUM_UNRECORDED_WORK_MARKER" && ! -L "$MYCELIUM_UNRECORDED_WORK_MARKER" ]]
+}
+# mycelium_living_repeat_hint: the block's way out for an agent told not to
+# record, so a loop ends at the cap quickly and on the record.
+mycelium_living_repeat_hint() {
+  mycelium_living_repeat_eligible || return 0
+  printf ' If the user asked you not to update .living/, say so and end your turn; after %s such blocks, the next Stop lets the turn end and tells the user the update was skipped.' \
+    "$MYCELIUM_LIVING_REPEAT_CAP"
+}
+# mycelium_living_repeat_release REMINDERS PATHS: let this Stop through and
+# word the warning (living_skip_notice.py builds it, so names are cut by
+# characters, never by bytes). A failed helper still releases, with a plain
+# warning.
+mycelium_living_repeat_release() {
+  local texts=""
+  REPEAT_RELEASED=true
+  texts=$(printf '%s\n' "$2" | python3 -I "$HERE/../scripts/living_skip_notice.py" stop \
+    --reminders "$1" --repo-root "$REPO_ROOT" 2>/dev/null) || texts=""
+  REPEAT_SUMMARY="${texts%%$'\n'*}"
+  REPEAT_MESSAGE="${texts#*$'\n'}"
+  REPEAT_MESSAGE="${REPEAT_MESSAGE%%$'\n'*}"
+  if [[ -z "$texts" || "$texts" != *$'\n'* || -z "$REPEAT_SUMMARY" || -z "$REPEAT_MESSAGE" ]]; then
+    REPEAT_SUMMARY="This turn's changes were not recorded in .living/ after $1 reminders."
+    REPEAT_MESSAGE="LIVING UPDATE SKIPPED: ${REPEAT_SUMMARY} What it learned is not in the project's memory; ask the agent to record it in .living/ if that was not intended."
+  fi
+}
+# mycelium_living_repeat_released PATHS: decide one plain ".living/ not
+# updated" Stop. Returns 0 (setting REPEAT_RELEASED) when this Stop is let
+# through; otherwise counts this block and returns 1.
+mycelium_living_repeat_released() {
+  local paths="$1" marker="" line="" size="" count=0 usable=false temp=""
+  mycelium_living_repeat_eligible || return 1
+  marker=$(mycelium_living_repeat_marker)
+  if mycelium_is_plain_state_file_slot "$STATE_DIR" "$marker"; then
+    if [[ ! -e "$marker" ]]; then
+      usable=true
+    elif [[ -f "$marker" ]] && size=$(wc -c < "$marker" 2>/dev/null); then
+      usable=true
+      # Only the bytes the writer emits, one digit 0..CAP and a newline, are
+      # trusted; anything else resets the count. Command substitution drops
+      # NULs and strips trailing newlines, so the size must be exactly 2 and
+      # the read carries a trailing x.
+      size=${size//[!0-9]/}
+      if [[ "$size" == 2 ]] && line=$(head -c 2 "$marker" 2>/dev/null && printf x) \
+        && [[ "$line" == [0-9]$'\n'x ]] && (( ${line:0:1} <= MYCELIUM_LIVING_REPEAT_CAP )); then
+        count=${line:0:1}
+      fi
+    fi
+  fi
+  if [[ "${MYCELIUM_STOP_NO_CONTINUATION:-}" == 1 ]]; then
+    mycelium_living_repeat_release "$(( count > 0 ? count : 1 ))" "$paths"
+    return 0
+  fi
+  if [[ "$usable" == true ]]; then
+    if (( count >= MYCELIUM_LIVING_REPEAT_CAP )); then
+      mycelium_living_repeat_release "$count" "$paths"
+      return 0
+    fi
+    if temp=$(mktemp "$STATE_DIR/.living-block-repeat.XXXXXX" 2>/dev/null) \
+      && printf '%s\n' "$((count + 1))" > "$temp" 2>/dev/null \
+      && mv -f "$temp" "$marker" 2>/dev/null; then
+      return 1
+    fi
+    [[ -z "$temp" ]] || rm -f "$temp" 2>/dev/null || true
+  fi
+  # The count cannot be kept: keep blocking, but let the host's own retry
+  # through, so this can never loop forever.
+  if [[ "$(mycelium_json_get 'stop_hook_active' INPUT 2>/dev/null || true)" == True ]]; then
+    mycelium_living_repeat_release "$(( count > 0 ? count : 1 ))" "$paths"
+    return 0
+  fi
+  return 1
+}
+# mycelium_note_living_skip: keep the skip for the next SessionStart, which
+# shows it until delivered (mycelium-health.sh). One pending note in the
+# shared state directory's living-update-skipped.json: this skip, and how
+# many earlier undelivered ones it replaced (living_skip_notice.py note).
+# Written under the lifecycle lock. Only a real, unlinked shared directory
+# this user owns and a regular file (or none) there. Session ids outside
+# [A-Za-z0-9._-]{1,128} are left out. Never fails.
+mycelium_note_living_skip() {
+  local shared="${MYCELIUM_SHARED_STATE_DIR:-}" file="" sid="${HOST_SESSION_ID:-}"
+  shared="${shared%/}"
+  [[ -n "$shared" && -d "$shared" && ! -L "$shared" && -O "$shared" ]] || return 0
+  file="$shared/living-update-skipped.json"
+  if [[ -e "$file" || -L "$file" ]]; then
+    [[ -f "$file" && ! -L "$file" && -O "$file" ]] || return 0
+  fi
+  if [[ ! "$sid" =~ ^[A-Za-z0-9._-]{1,128}$ || "$sid" == "." || "$sid" == ".." ]]; then
+    sid=""
+  fi
+  python3 -I "$HERE/../scripts/living_skip_notice.py" note --note-file "$file" \
+    --line "$REPEAT_SUMMARY" --session "$sid" >/dev/null 2>&1 || true
 }
 
 # Explain a handoff the agent wrote this transaction but that the finalizer
@@ -939,7 +1366,23 @@ if [[ "$ACTIVE_MARKER_VALID" == true ]]; then
       # SessionStart regenerates this shared derived index. A second root's
       # startup must not make an otherwise idle transaction look like user work.
       _CHANGE_ARGS+=(--exclude ".living/INDEX.md")
-      SESSION_CHANGED_FILES=$(python3 "$SESSION_CHANGES_SCRIPT" "${_CHANGE_ARGS[@]}" 2>/dev/null || true)
+      # Only a comparison that ran to completion against a readable baseline
+      # can prove "nothing changed" (SESSION_CHANGES_KNOWN); a missing
+      # baseline is unknown, and the mtime guess then still names files for
+      # the message. A failed comparison (COLLECT_FAILED) keeps the paths it
+      # could still see, such as commits, but is never read as an idle turn:
+      # Stop then blocks strictly and keeps the transaction.
+      _COLLECT_STATUS=0
+      SESSION_CHANGED_FILES=$(python3 "$SESSION_CHANGES_SCRIPT" "${_CHANGE_ARGS[@]}" \
+        --require-baseline 2>/dev/null) || _COLLECT_STATUS=$?
+      if [ "$_COLLECT_STATUS" -eq 0 ]; then
+        SESSION_CHANGES_KNOWN=1
+      elif [ "$_COLLECT_STATUS" -eq 3 ]; then
+        SESSION_CHANGED_FILES=$(python3 "$SESSION_CHANGES_SCRIPT" "${_CHANGE_ARGS[@]}" 2>/dev/null) \
+          || COLLECT_FAILED=1
+      else
+        COLLECT_FAILED=1
+      fi
     else
       # Compatibility fallback for an incomplete/older installation.
       SESSION_CHANGED_FILES=$(
@@ -964,6 +1407,17 @@ if [[ "$ACTIVE_MARKER_VALID" == true ]]; then
       FILES_CHANGED=$(printf '%s\n' "$SESSION_CHANGED_FILES" | LC_ALL=C grep -c . || true)
       FILES_CHANGED=${FILES_CHANGED:-0}
     fi
+    # Notes (any .living/ folder, the root's or a subproject's) are the
+    # reflection, never the work that owes one: they neither require a
+    # reflection nor appear among the changed files a block names. The
+    # session's full file list still feeds the registry row and handoff.
+    PROJECT_CHANGED_FILES=$(printf '%s\n' "$SESSION_CHANGED_FILES" \
+      | LC_ALL=C grep -v -E '(^|/)\.living/' | LC_ALL=C sed '/^$/d' || true)
+    PROJECT_FILES_CHANGED=0
+    if [ -n "$PROJECT_CHANGED_FILES" ]; then
+      PROJECT_FILES_CHANGED=$(printf '%s\n' "$PROJECT_CHANGED_FILES" | LC_ALL=C grep -c . || true)
+      PROJECT_FILES_CHANGED=${PROJECT_FILES_CHANGED:-0}
+    fi
 
     # Explicit Edit/Write activity is an independent work signal. The helper's
     # file set already includes committed and Bash-mutated paths.
@@ -984,7 +1438,8 @@ if [[ "$ACTIVE_MARKER_VALID" == true ]]; then
     ENFORCEMENT_REQUIRED=0
     if [ "$ACTIVITY_COUNT" -gt 0 ] \
       || [ "$REMINDER_COUNT" -gt 0 ] \
-      || [ "$FILES_CHANGED" -gt 0 ]; then
+      || [ "$PROJECT_FILES_CHANGED" -gt 0 ] \
+      || [ "$COLLECT_FAILED" -eq 1 ]; then
       ENFORCEMENT_REQUIRED=1
     fi
     TURN_HAD_WORK=$ENFORCEMENT_REQUIRED
@@ -995,16 +1450,41 @@ if [[ "$ACTIVE_MARKER_VALID" == true ]]; then
       if [[ ! -f "$LIVING_BASELINE_FILE" ]]; then
         LIVING_BASELINE_FILE="$SESSION_BASELINE_FILE"
       fi
-      if ! mycelium_living_changed \
+      if mycelium_living_changed \
         "$REPO_ROOT" "$LIVING_BASELINE_FILE" "$SESSION_CHANGES_SCRIPT" "$WORK_TS"; then
-        FILE_NAMES=$(printf '%s\n' "$SESSION_CHANGED_FILES" | mycelium_first_names 15 \
+        mycelium_clear_living_repeat
+      elif ! { mycelium_zero_change_waivable \
+          && mycelium_zero_change_already_asked "$WORK_TS"; }; then
+        if mycelium_zero_change_waivable && mycelium_mark_zero_change_asked "$WORK_TS"; then
+          mycelium_block_for_zero_change
+          exit 0
+        fi
+        FILE_NAMES=$(printf '%s\n' "$PROJECT_CHANGED_FILES" | mycelium_first_names 15 \
           | LC_ALL=C tr '\n' ',' | LC_ALL=C sed 's/,$//; s/,/, /g')
-        REASON="STOP BLOCKED — ${FILES_CHANGED} files changed (${FILE_NAMES}) but .living/ not updated. Run mycelium session-end protocol: triage to learnings/decisions/conventions/findings, then update ${HANDOFF_PATH}."
-        REASON=$(mycelium_with_unrecorded "$REASON" "$FILES_CHANGED")
-        REASON=$(mycelium_with_lineage_gap "$REASON")
-        ESCAPED_REASON=$(mycelium_json_dumps_stdin "$REASON" 2>/dev/null)
-        mycelium__fast_write "{\"decision\": \"block\", \"reason\": $ESCAPED_REASON}"$'\n' || true
-        exit 0
+        # A stuck loop is released at its cap: this Stop then finalizes and
+        # accepts below, recording the skip.
+        if ! mycelium_living_repeat_released "$PROJECT_CHANGED_FILES"; then
+          REASON="STOP BLOCKED — ${PROJECT_FILES_CHANGED} files changed (${FILE_NAMES}) but .living/ not updated. $(mycelium_living_howto)"
+          if [ "$PROJECT_FILES_CHANGED" -eq 0 ]; then
+            REASON="STOP BLOCKED — work ran this turn but .living/ not updated. $(mycelium_living_howto)"
+          fi
+          if [ "$COLLECT_FAILED" -eq 1 ]; then
+            if [ "$PROJECT_FILES_CHANGED" -eq 0 ]; then
+              REASON="STOP BLOCKED — Mycelium could not compare the repository with its state at session start (a git command failed), so this turn's changes are unknown, and .living/ was not updated. $(mycelium_living_howto)"
+            else
+              REASON="${REASON} The comparison with the session-start state failed part-way (a git command failed), so other files may have changed too."
+            fi
+          fi
+          # A failed comparison's reason already explains its zero; keep it.
+          _REASON_FILE_COUNT=$PROJECT_FILES_CHANGED
+          [ "$COLLECT_FAILED" -eq 0 ] || _REASON_FILE_COUNT=unknown
+          REASON="${REASON}$(mycelium_living_repeat_hint)"
+          REASON=$(mycelium_with_unrecorded "$REASON" "$_REASON_FILE_COUNT")
+          REASON=$(mycelium_with_lineage_gap "$REASON")
+          ESCAPED_REASON=$(mycelium_json_dumps_stdin "$REASON" 2>/dev/null)
+          mycelium__fast_write "{\"decision\": \"block\", \"reason\": $ESCAPED_REASON}"$'\n' || true
+          exit 0
+        fi
       fi
     fi
 
@@ -1014,9 +1494,11 @@ if [[ "$ACTIVE_MARKER_VALID" == true ]]; then
     fi
     # Skip finalization only if NO evidence of work exists in any signal.
     # Lineage-only inline analyses still reserve their session ID and manifest.
+    # A failed comparison is never evidence of an idle turn.
     if [ "$ACTIVITY_COUNT" -eq 0 ] \
       && [ "$REMINDER_COUNT" -eq 0 ] \
       && [ "$FILES_CHANGED" -eq 0 ] \
+      && [ "$COLLECT_FAILED" -eq 0 ] \
       && [ "$LINEAGE_EVENT_COUNT" -eq 0 ]; then
       rm -f "$LOG_PATH"
       rm -f "$ACTIVE_LOG_FILE"
@@ -1295,6 +1777,7 @@ LAST_SESSION_EOF
             --files-changed "$FILES_CHANGED" \
             --end-time "$END_TIME_SHORT" \
             --lineage-gap "$LINEAGE_GAP_MSG" \
+            --reflection-skipped "$([[ "$REPEAT_RELEASED" != true ]] || printf '%s' "$REPEAT_SUMMARY")" \
             >/dev/null 2>"$LOG_DIR/.finalize_session_log.err" \
           || _FINALIZE_LOG_STATUS=$?
       fi
@@ -1384,12 +1867,27 @@ if [ ! -f "$REMINDER_FILE" ] && [ ! -f "$ACTIVITY_FILE" ]; then
   rm -f "$STATE_DIR/session-start-ts.tmp"
   mycelium_carry_baseline_forward
   rm -f "$STATE_DIR/living-reminder-baseline.json"
+  # The transaction pass released a stuck loop whose work left no reminder
+  # or activity record (shell-only edits): say so and keep the note.
+  _ACCEPT_MSG=""
+  if [[ "$REPEAT_RELEASED" == true ]]; then
+    _ACCEPT_MSG="$REPEAT_MESSAGE"
+    mycelium_note_living_skip
+  fi
   mycelium_accept_lineage_session
   mycelium_cleanup_accepted_scoped_state
-  _mycelium_codex_active_recall_stop
+  mycelium_release_lifecycle_locks
+  _mycelium_codex_active_recall_stop accepted
   _mycelium_refresh_hardening_queue
   _AUTO_LINT_SUMMARY=$(_mycelium_auto_lint_stop_summary || true)
-  mycelium_emit_accepted_stop "$_AUTO_LINT_SUMMARY" "$LINEAGE_GAP_MSG" || true
+  if [ -n "$_AUTO_LINT_SUMMARY" ]; then
+    if [ -n "$_ACCEPT_MSG" ]; then
+      _ACCEPT_MSG="${_ACCEPT_MSG}"$'\n'"${_AUTO_LINT_SUMMARY}"
+    else
+      _ACCEPT_MSG="$_AUTO_LINT_SUMMARY"
+    fi
+  fi
+  mycelium_emit_accepted_stop "$_ACCEPT_MSG" "$LINEAGE_GAP_MSG" || true
   exit 0
 fi
 
@@ -1428,8 +1926,38 @@ fi
 
 # --- Session-end triage (short signals — full protocol is in the mycelium skill) ---
 
-# If any was updated after the post-action hook fired, protocol was followed
+# A cycle with no changed project file is asked once (see
+# mycelium_zero_change_already_asked); ending the turn again accepts it. Only
+# when this Stop's transaction pass counted the session's changed files
+# (FILES_CHANGED, which includes Bash-written and untracked paths): without
+# that count, zero edits do not prove zero changes.
+ZERO_CHANGE_ACCEPTED=false
+if [ "$LIVING_UPDATED" != true ] && [ "$REPEAT_RELEASED" != true ] \
+  && mycelium_zero_change_waivable; then
+  if mycelium_zero_change_already_asked "$WORK_TS"; then
+    ZERO_CHANGE_ACCEPTED=true
+  elif mycelium_mark_zero_change_asked "$WORK_TS"; then
+    mycelium_block_for_zero_change
+    exit 0
+  fi
+fi
+
+# A stuck ".living/ not updated" loop ends at its cap (see
+# mycelium_living_repeat_released). The transaction pass above may already
+# have released this Stop; otherwise count it here.
 if [ "$LIVING_UPDATED" = true ]; then
+  mycelium_clear_living_repeat
+elif [ "$ZERO_CHANGE_ACCEPTED" != true ] && [ "$REPEAT_RELEASED" != true ]; then
+  _ACTIVITY_PATHS=""
+  if [[ -f "$ACTIVITY_FILE" && ! -L "$ACTIVITY_FILE" ]]; then
+    _ACTIVITY_PATHS=$(LC_ALL=C sort -u "$ACTIVITY_FILE" 2>/dev/null || true)
+  fi
+  mycelium_living_repeat_released "$_ACTIVITY_PATHS" || true
+fi
+
+# If any was updated after the post-action hook fired, protocol was followed
+if [ "$LIVING_UPDATED" = true ] || [ "$ZERO_CHANGE_ACCEPTED" = true ] \
+  || [ "$REPEAT_RELEASED" = true ]; then
   if mycelium_block_for_late_unrecorded; then
     exit 0
   fi
@@ -1449,9 +1977,16 @@ if [ "$LIVING_UPDATED" = true ]; then
   rm -f "$STATE_DIR/living-reminder-baseline.json"
 
   ENHANCE_MSG=".living/ updated. The accepted handoff was published to ${MYCELIUM_SHARED_STATE_DIR}/last-session.md, and the deterministic LOG_REGISTRY summary is in place."
+  if [ "$LIVING_UPDATED" != true ] && [ "$REPEAT_RELEASED" = true ]; then
+    ENHANCE_MSG="$REPEAT_MESSAGE"
+    mycelium_note_living_skip
+  elif [ "$LIVING_UPDATED" != true ]; then
+    ENHANCE_MSG="Nothing recorded in .living/: this round of work changed no project files. The accepted handoff was published to ${MYCELIUM_SHARED_STATE_DIR}/last-session.md, and the deterministic LOG_REGISTRY summary is in place."
+  fi
   mycelium_accept_lineage_session
   mycelium_cleanup_accepted_scoped_state
-  _mycelium_codex_active_recall_stop
+  mycelium_release_lifecycle_locks
+  _mycelium_codex_active_recall_stop accepted
   _mycelium_refresh_hardening_queue
   _AUTO_LINT_SUMMARY=$(_mycelium_auto_lint_stop_summary || true)
   if [ -n "$_AUTO_LINT_SUMMARY" ]; then
@@ -1462,7 +1997,7 @@ if [ "$LIVING_UPDATED" = true ]; then
 fi
 
 # Block: work happened but .living/ was never updated
-REASON="STOP BLOCKED — ${FILE_COUNT} files changed (${FILE_NAMES}) but .living/ not updated. Run mycelium session-end protocol: triage to learnings/decisions/conventions/findings, then update ${HANDOFF_PATH}."
+REASON="STOP BLOCKED — ${FILE_COUNT} files changed (${FILE_NAMES}) but .living/ not updated. $(mycelium_living_howto)$(mycelium_living_repeat_hint)"
 REASON=$(mycelium_with_unrecorded "$REASON" "$FILE_COUNT")
 REASON=$(mycelium_with_lineage_gap "$REASON")
 

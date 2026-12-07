@@ -13,14 +13,19 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import heapq
 import json
+import math
 import os
+import signal
 import stat as stat_module
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 SCHEMA_VERSION = 3
 # Schema 2 baselines (a content hash for every dirty and untracked file) are
@@ -52,24 +57,73 @@ COLLECT_CONTENT_BUDGET_FILES = 20_000
 COLLECT_CONTENT_BUDGET_BYTES = 256 * 1024 * 1024
 # Listing every untracked file (``--untracked-files=all``) made SessionStart
 # and Stop walk whole generated trees. Untracked directories are expanded only
-# while they hold at most UNTRACKED_DIR_FILE_CAP files and the expanded total
-# stays within UNTRACKED_TOTAL_FILE_CAP; loose untracked files in one tracked
-# directory obey the same caps. A capped directory is recorded once in the
-# snapshot's ``overflow_dirs`` and reported as that directory when it appears,
-# disappears or (for a per-directory cap) shrinks back under the cap. Changes
-# inside it are still seen through activity records, tracked paths and staging.
+# while they hold at most UNTRACKED_DIR_FILE_CAP files that git lists (ignored
+# files do not count) and the expanded total stays within
+# UNTRACKED_TOTAL_FILE_CAP; loose untracked files in one tracked directory obey
+# the same caps. The total cap collapses the largest new groups first, so small
+# directories and root files stay listed one by one. A capped directory is
+# recorded once in the snapshot's ``overflow_dirs`` and reported as that
+# directory when it appears, disappears or (for a per-directory cap) shrinks
+# back under the cap. Changes inside it are still seen through activity
+# records, tracked paths and staging.
 # Both caps take a MYCELIUM_-prefixed environment override like the budgets.
 UNTRACKED_DIR_FILE_CAP = 500
 UNTRACKED_TOTAL_FILE_CAP = 2_000
+# Untracked directories are counted by git alone (it skips ignored paths, and
+# nothing is read in the hook process). Counting directories new since the
+# snapshot shares this many milliseconds per read; one still uncounted then is
+# capped with reason "count_budget". Override with
+# MYCELIUM_UNTRACKED_COUNT_BUDGET_MS.
+UNTRACKED_COUNT_BUDGET_MS = 2_000
+# At Stop the directories the snapshot already sized are counted under this
+# timeout per git call instead, so the budget running out never reads as a
+# change: a count slower than this means a directory grew a large tree, and it
+# is treated as over the cap. Override with
+# MYCELIUM_UNTRACKED_EXPANDED_RECOUNT_TIMEOUT_MS.
+UNTRACKED_EXPANDED_RECOUNT_TIMEOUT_MS = 2_000
 LIVING_FILES = ("learnings.md", "decisions.md", "conventions.md")
 
 
-def _run_git(repo_root: Path, *args: str) -> bytes:
-    result = subprocess.run(
-        ["git", "-C", str(repo_root), *args],
-        check=False,
-        capture_output=True,
-    )
+def _git_env() -> dict[str, str]:
+    """Return the environment for git calls: every pathspec is a literal path.
+
+    Untracked directory names reach git as pathspecs. Read as magic, a name
+    such as ``:(top)odd`` names a different path and ``:(foo)x`` makes git exit
+    128, which empties a whole batch; read as a glob, ``[ab]`` lists a capped
+    ``a/``. The other global pathspec modes cannot be combined with the literal
+    one, so they are dropped.
+    """
+    env = dict(os.environ)
+    for name in ("GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"):
+        env.pop(name, None)
+    env["GIT_LITERAL_PATHSPECS"] = "1"
+    return env
+
+
+class GitFailed(RuntimeError):
+    """A git read that ``collect`` depends on failed: the result is unknown."""
+
+
+# Set by ``collect``: a failed `git status` (or commit listing) raises
+# GitFailed instead of reading as an empty worktree, so a failure is never
+# reported as "no changes". Snapshots keep the lenient behaviour.
+_STRICT_GIT = False
+
+
+def _run_git(repo_root: Path, *args: str, strict: bool = False) -> bytes:
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(repo_root), *args],
+            check=False,
+            capture_output=True,
+            env=_git_env(),
+        )
+    except OSError as exc:
+        if strict and _STRICT_GIT:
+            raise GitFailed(f"git {args[0] if args else ''}: {exc}") from exc
+        raise
+    if result.returncode != 0 and strict and _STRICT_GIT:
+        raise GitFailed(f"git {args[0] if args else ''} exited {result.returncode}")
     return result.stdout if result.returncode == 0 else b""
 
 
@@ -230,6 +284,7 @@ def _session_reflog_change_paths(
                         "-z",
                         previous_head,
                         current_head,
+                        strict=True,
                     )
                 )
             )
@@ -258,93 +313,10 @@ def _parse_porcelain_records(payload: bytes) -> list[tuple[str, str, str | None]
     return records
 
 
-def _count_untracked_dir(full_dir: Path, limit: int) -> int | None:
-    """Return the number of non-directory entries if it is at most ``limit``, else None."""
-    count = 0
-    stack = [str(full_dir)]
-    while stack:
-        current = stack.pop()
-        try:
-            with os.scandir(current) as listing:
-                for entry in listing:
-                    if entry.is_dir(follow_symlinks=False):
-                        if entry.name == ".git" or os.path.lexists(os.path.join(entry.path, ".git")):
-                            continue
-                        stack.append(entry.path)
-                    else:
-                        count += 1
-                        if count > limit:
-                            return None
-        except OSError:
-            return None
-    return count
-
-
-def _bounded_dir_summary(full_dir: Path, limit: int) -> dict[str, Any]:
-    """Return a deterministic, O(limit) metadata-only digest for an overflow directory."""
-    cap = max(0, int(limit))
-    op_cap = max(cap * 4, 2000)
-    visited = 0
-    ops = 0
-    truncated = False
-    digest = hashlib.sha256()
-    root_str = str(full_dir)
-    root_prefix = root_str if root_str.endswith(os.sep) else root_str + os.sep
-    stack = [root_str]
-
-    while stack and not truncated:
-        current = stack.pop()
-        try:
-            with os.scandir(current) as listing:
-                children = sorted(listing, key=lambda e: e.name)
-        except OSError:
-            return {"error": True}
-
-        subdirs: list[str] = []
-        for entry in children:
-            rel = (
-                entry.path[len(root_prefix):]
-                if entry.path.startswith(root_prefix)
-                else entry.name
-            )
-            try:
-                is_dir = entry.is_dir(follow_symlinks=False)
-                st = entry.stat(follow_symlinks=False)
-            except OSError:
-                return {"error": True}
-
-            if is_dir:
-                if entry.name == ".git" or os.path.lexists(os.path.join(entry.path, ".git")):
-                    continue
-                ops += 1
-                if ops > op_cap:
-                    truncated = True
-                    break
-                digest.update(
-                    f"d\0{rel}\0{st.st_mode}\0{st.st_mtime_ns}\0{st.st_ctime_ns}\0{st.st_ino}\n".encode(
-                        "utf-8", errors="surrogateescape"
-                    )
-                )
-                subdirs.append(entry.path)
-            else:
-                if visited >= cap:
-                    truncated = True
-                    break
-                visited += 1
-                ops += 1
-                digest.update(
-                    f"f\0{rel}\0{st.st_mode}\0{st.st_size}\0{st.st_mtime_ns}\0{st.st_ctime_ns}\0{st.st_ino}\n".encode(
-                        "utf-8", errors="surrogateescape"
-                    )
-                )
-        for sd in reversed(subdirs):
-            stack.append(sd)
-
-    return {
-        "visited": visited,
-        "truncated": truncated,
-        "digest": digest.hexdigest(),
-    }
+# A count from _untracked_under whose git listing ran out of time.
+_OUT_OF_TIME = object()
+# Caps that say nothing about a directory's own size; they hold while it exists.
+_STICKY_CAP_REASONS = ("total_cap", "count_budget")
 
 
 def _bounded_paths_summary(
@@ -371,6 +343,13 @@ def _bounded_paths_summary(
     }
 
 
+def _stale_listing_summary(summary: dict[str, Any]) -> bool:
+    if summary.get("unknown"):
+        return False
+    from_listing = "visited" in summary or "listed" in summary
+    return from_listing and summary.get("format") != _UNTRACKED_SUMMARY_FORMAT
+
+
 def _overflow_changed(before: Any, after: Any) -> bool:
     """Return True if a shared overflow_dirs entry changed between baseline and current."""
     if not isinstance(before, dict) or not isinstance(after, dict):
@@ -379,24 +358,31 @@ def _overflow_changed(before: Any, after: Any) -> bool:
     a_stat = after.get("stat")
     if not isinstance(b_stat, dict) or not isinstance(a_stat, dict):
         return True
-    # Tracked-file operations (e.g., `git checkout` or atomic writes) touch a
-    # loose_dir parent's mtime/size without altering its untracked files; its
-    # loose-file summary captures additions, deletions, and metadata edits.
-    is_loose = before.get("kind") == "loose_dir" and after.get("kind") == "loose_dir"
-    stat_fields = (
-        ("mode", "ino")
-        if is_loose
-        else ("mode", "size", "mtime_ns", "ctime_ns", "ino")
-    )
-    for field in stat_fields:
-        if b_stat.get(field) != a_stat.get(field):
-            return True
     b_sum = before.get("summary")
     a_sum = after.get("summary")
     if not isinstance(b_sum, dict) or not isinstance(a_sum, dict):
         return True
     if b_sum.get("error") or a_sum.get("error"):
         return True
+    # A git-listing summary written by an older runtime (``visited``, or
+    # ``listed`` without the current format) cannot be compared with a new
+    # one: treat it like a listing that ran out of time, never as a change.
+    if _stale_listing_summary(b_sum) or _stale_listing_summary(a_sum):
+        b_sum = a_sum = {"unknown": True}
+    # A summary covers only what git lists: additions, deletions and metadata
+    # edits of untracked files. The directory's own mtime and size also move
+    # for ignored files (a rotated log) and tracked-file operations (a
+    # checkout, an atomic write), so they are compared only when a listing ran
+    # out of time and left no summary to compare.
+    if b_sum.get("unknown") or a_sum.get("unknown"):
+        stat_fields: tuple[str, ...] = ("mode", "size", "mtime_ns", "ctime_ns", "ino")
+    else:
+        stat_fields = ("mode", "ino")
+    for field in stat_fields:
+        if b_stat.get(field) != a_stat.get(field):
+            return True
+    if b_sum.get("unknown") or a_sum.get("unknown"):
+        return False
     return b_sum != a_sum
 
 
@@ -430,6 +416,12 @@ def read_worktree_state_bounded(
     """
     dir_cap = _env_int("MYCELIUM_UNTRACKED_DIR_FILE_CAP", UNTRACKED_DIR_FILE_CAP)
     total_cap = _env_int("MYCELIUM_UNTRACKED_TOTAL_FILE_CAP", UNTRACKED_TOTAL_FILE_CAP)
+    count_budget_s = _env_int(
+        "MYCELIUM_UNTRACKED_COUNT_BUDGET_MS", UNTRACKED_COUNT_BUDGET_MS
+    ) / 1000
+    recount_timeout_s = _env_int(
+        "MYCELIUM_UNTRACKED_EXPANDED_RECOUNT_TIMEOUT_MS", UNTRACKED_EXPANDED_RECOUNT_TIMEOUT_MS
+    ) / 1000
 
     baseline_overflow = baseline_overflow or {}
     known_untracked_overflow = {
@@ -447,7 +439,11 @@ def read_worktree_state_bounded(
         "--porcelain=v1",
         "-z",
         "--untracked-files=normal",
+        strict=True,
     )
+    # The recount budget starts after git status, which can be slow in a
+    # big repository; its spending is also never read as a change (below).
+    count_deadline = time.monotonic() + count_budget_s
     entries: dict[str, dict[str, Any]] = {}
     overflow_dirs: dict[str, dict[str, Any]] = {}
     prior_overflow_dirs: list[tuple[str, str]] = []
@@ -495,8 +491,7 @@ def read_worktree_state_bounded(
         else:
             candidate_dirs.append((path, rel_dir))
 
-    small_dirs: list[str] = []
-    total_expanded = 0
+    summarize: list[str] = []  # capped directories, fingerprinted at the end
 
     def _overflow_entry(
         rel_dir: str,
@@ -505,77 +500,99 @@ def read_worktree_state_bounded(
         *,
         paths: list[str] | None = None,
     ) -> dict[str, Any]:
-        summary = (
-            _bounded_paths_summary(repo_root, paths, dir_cap)
-            if kind == "loose_dir" and paths is not None
-            else _bounded_dir_summary(repo_root / rel_dir, dir_cap)
-        )
-        return {
+        entry: dict[str, Any] = {
             "status": "??",
             "capped": True,
             "reason": reason,
             "kind": kind,
             "stat": _metadata(repo_root, rel_dir),
-            "summary": summary,
+            "summary": None,
         }
+        if kind == "loose_dir" and paths is not None:
+            entry["summary"] = _bounded_paths_summary(repo_root, paths, dir_cap)
+        else:
+            # Fingerprinted from git's listing in one batch at the end.
+            summarize.append(rel_dir)
+            entry["_summarize"] = rel_dir
+        return entry
 
-    # 1. Directories expanded at the snapshot stay expanded unless they exceed dir_cap.
+    def _expand(paths: list[str]) -> None:
+        for p in paths:
+            entries[p] = {
+                "status": "??",
+                "previous_path": None,
+                "stat": _metadata(repo_root, p.rstrip("/") if p.endswith("/") else p),
+            }
+
+    # Untracked directories are counted only by git, which skips ignored
+    # paths, in a subprocess killed with its process group at a timeout. No
+    # directory is read in this process: an ignored network mount that stalls
+    # would block it where no timer can interrupt the call.
+    #
+    # Whether a count finishes in time must not change what Stop reports: a
+    # directory keeps its snapshot form unless a count proves it crossed
+    # dir_cap. Directories the snapshot already sized are counted under a
+    # timeout of their own (a directory that grew enough to make git take
+    # that long did change), and one capped for the budget stays capped.
     prior_expanded = sorted((p, r) for p, r in candidate_dirs if p in expanded_prefixes)
     new_candidates = sorted((p, r) for p, r in candidate_dirs if p not in expanded_prefixes)
-    for path, rel_dir in prior_expanded:
-        count = _count_untracked_dir(repo_root / rel_dir, dir_cap)
-        if count is None:
-            overflow_dirs[path] = _overflow_entry(rel_dir, "dir_cap", "untracked_dir")
-        else:
-            small_dirs.append(rel_dir)
-            total_expanded += count
-
-    # 2. Directories capped at the snapshot: total_cap ones stay capped while
-    #    present; dir_cap ones re-check dir_cap so shrinking below it is seen.
+    recounted: list[tuple[str, str]] = list(prior_expanded)
     for path, rel_dir in sorted(prior_overflow_dirs):
         prior_meta = known_untracked_overflow[path]
         prior_reason = prior_meta.get("reason", "dir_cap") if isinstance(prior_meta, dict) else "dir_cap"
-        if prior_reason == "total_cap":
-            overflow_dirs[path] = _overflow_entry(rel_dir, "total_cap", "untracked_dir")
+        if prior_reason in _STICKY_CAP_REASONS:
+            overflow_dirs[path] = _overflow_entry(rel_dir, prior_reason, "untracked_dir")
         else:
-            count = _count_untracked_dir(repo_root / rel_dir, dir_cap)
-            if count is None:
-                overflow_dirs[path] = _overflow_entry(rel_dir, "dir_cap", "untracked_dir")
-            else:
-                small_dirs.append(rel_dir)
-                total_expanded += count
-
-    # 3. A capped directory that git now lists piecemeal (a file inside it was staged).
+            recounted.append((path, rel_dir))
+    # A capped directory that git now lists piecemeal (a file inside it was
+    # staged) is recounted as a whole.
     for d in sorted(set(split_overflow_files) | set(split_overflow_dirs)):
-        rel_dir = d.rstrip("/")
         prior_meta = known_untracked_overflow[d]
         prior_reason = prior_meta.get("reason", "dir_cap") if isinstance(prior_meta, dict) else "dir_cap"
-        if prior_reason == "total_cap" or _count_untracked_dir(repo_root / rel_dir, dir_cap) is None:
-            overflow_dirs[d] = _overflow_entry(
-                rel_dir, "total_cap" if prior_reason == "total_cap" else "dir_cap", "untracked_dir"
-            )
+        if prior_reason in _STICKY_CAP_REASONS:
+            overflow_dirs[d] = _overflow_entry(d.rstrip("/"), prior_reason, "untracked_dir")
         else:
-            for p in split_overflow_files.get(d, []):
-                entries[p] = {
-                    "status": "??",
-                    "previous_path": None,
-                    "stat": _metadata(repo_root, p),
-                }
-            small_dirs.extend(split_overflow_dirs.get(d, []))
+            recounted.append((d, d.rstrip("/")))
 
-    # 4. New untracked directories are bounded by dir_cap and the remaining total_cap.
+    # 1. Directories expanded or dir_cap-capped at the snapshot are expanded
+    #    while within dir_cap (so shrinking below it is seen), else capped.
+    total_expanded = 0
+    recounts, recount_listed = _untracked_under(
+        repo_root,
+        [rel_dir for _, rel_dir in recounted],
+        keep_budget=None,
+        limit=dir_cap,
+        call_timeout=recount_timeout_s,
+    )
+    for path, rel_dir in recounted:
+        if _is_int(recounts[rel_dir]):
+            _expand(recount_listed[rel_dir])
+            total_expanded += len(recount_listed[rel_dir])
+        else:
+            overflow_dirs[path] = _overflow_entry(rel_dir, "dir_cap", "untracked_dir")
+
+    # 2. New directories over dir_cap are capped. The rest compete by exact
+    #    count; the listing keeps paths only for the smallest ones that fit in
+    #    what is left of the total, so memory stays bounded by the total cap.
+    new_counts, new_listed = _untracked_under(
+        repo_root,
+        [rel_dir for _, rel_dir in new_candidates],
+        keep_budget=max(0, total_cap - total_expanded),
+        limit=dir_cap,
+        deadline=count_deadline,
+    )
+    # (count, overflow key, kind, path for the overflow stat, loose paths or None)
+    competing: list[tuple[int, str, str, str, list[str] | None]] = []
     for path, rel_dir in new_candidates:
-        remaining = max(0, total_cap - total_expanded)
-        limit = min(dir_cap, remaining)
-        count = _count_untracked_dir(repo_root / rel_dir, limit)
-        if count is None:
-            reason = "dir_cap" if remaining >= dir_cap else "total_cap"
-            overflow_dirs[path] = _overflow_entry(rel_dir, reason, "untracked_dir")
+        count = new_counts[rel_dir]
+        if count is _OUT_OF_TIME:
+            overflow_dirs[path] = _overflow_entry(rel_dir, "count_budget", "untracked_dir")
+        elif count is None:
+            overflow_dirs[path] = _overflow_entry(rel_dir, "dir_cap", "untracked_dir")
         else:
-            small_dirs.append(rel_dir)
-            total_expanded += count
+            competing.append((count, path, "untracked_dir", rel_dir, None))
 
-    # 5. Loose untracked files in tracked directories, grouped by parent directory.
+    # 3. Loose untracked files in tracked directories, grouped by parent directory.
     staged_loose_by_parent: dict[str, list[str]] = {}
     if baseline_files is not None:
         for p, entry in entries.items():
@@ -585,14 +602,7 @@ def read_worktree_state_bounded(
                 and str(entry.get("status", ""))[:1] == "A"
             ):
                 staged_loose_by_parent.setdefault(_loose_parent(p), []).append(p)
-    ordered_loose = sorted(
-        loose_by_parent,
-        key=lambda p: (
-            0 if p in known_loose_overflow else (1 if p in expanded_loose_parents else 2),
-            p,
-        ),
-    )
-    for parent in ordered_loose:
+    for parent in sorted(loose_by_parent):
         paths = loose_by_parent[parent]
         summary_paths = paths + staged_loose_by_parent.get(parent, [])
         stat_rel = "." if parent == "./" else parent.rstrip("/")
@@ -607,52 +617,323 @@ def read_worktree_state_bounded(
                     paths=summary_paths,
                 )
                 continue
-        elif parent in expanded_loose_parents:
-            if len(paths) > dir_cap:
-                overflow_dirs[parent] = _overflow_entry(
-                    stat_rel, "dir_cap", "loose_dir", paths=paths
-                )
-                continue
-        else:
-            if len(paths) > dir_cap:
-                overflow_dirs[parent] = _overflow_entry(
-                    stat_rel, "dir_cap", "loose_dir", paths=paths
-                )
-                continue
-            if total_expanded + len(paths) > total_cap:
-                overflow_dirs[parent] = _overflow_entry(
-                    stat_rel, "total_cap", "loose_dir", paths=paths
-                )
-                continue
-
-        for p in paths:
-            entries[p] = {
-                "status": "??",
-                "previous_path": None,
-                "stat": _metadata(repo_root, p),
-            }
+        elif len(paths) > dir_cap:
+            overflow_dirs[parent] = _overflow_entry(
+                stat_rel, "dir_cap", "loose_dir", paths=paths
+            )
+            continue
+        elif parent not in expanded_loose_parents:
+            competing.append((len(paths), parent, "loose_dir", stat_rel, paths))
+            continue
+        _expand(paths)
         total_expanded += len(paths)
 
-    chunk_size = 200
-    for start in range(0, len(small_dirs), chunk_size):
-        chunk = small_dirs[start : start + chunk_size]
-        listed = _run_git(
-            repo_root,
-            "ls-files",
-            "--others",
-            "--exclude-standard",
-            "-z",
-            "--",
-            *chunk,
-        )
-        for rel_path in _decode_paths(listed):
-            stat_path = rel_path.rstrip("/") if rel_path.endswith("/") else rel_path
-            entries[rel_path] = {
-                "status": "??",
-                "previous_path": None,
-                "stat": _metadata(repo_root, stat_path),
-            }
+    # 4. The total cap. New groups (untracked directories and loose files of
+    #    one directory) are expanded smallest first, so the total collapses
+    #    the largest new groups and never a small directory or a few root
+    #    files that merely sort after big directories by name. Groups kept
+    #    from the snapshot were counted first and are never collapsed here.
+    chosen: list[tuple[str, str]] = []
+    for count, key, kind, stat_rel, paths in sorted(competing, key=lambda item: item[:2]):
+        if total_expanded + count > total_cap:
+            overflow_dirs[key] = _overflow_entry(stat_rel, "total_cap", kind, paths=paths)
+            continue
+        total_expanded += count
+        if paths is None:
+            chosen.append((key, stat_rel))
+        else:
+            _expand(paths)
+    # The chosen directories are a smallest-first run within the budget, so
+    # the listing above kept them; relist any it could not (a failed batch or
+    # an unexpected listing order).
+    missing = [rel_dir for _, rel_dir in chosen if rel_dir not in new_listed]
+    relisted, relisted_paths = _untracked_under(
+        repo_root, missing, keep_budget=None, limit=dir_cap, call_timeout=recount_timeout_s
+    )
+    for path, rel_dir in chosen:
+        if rel_dir in new_listed:
+            _expand(new_listed[rel_dir])
+        elif _is_int(relisted[rel_dir]):
+            _expand(relisted_paths[rel_dir])
+        else:
+            overflow_dirs[path] = _overflow_entry(rel_dir, "count_budget", "untracked_dir")
+    summaries = _untracked_summaries(repo_root, summarize, dir_cap, recount_timeout_s)
+    for meta in overflow_dirs.values():
+        pending_dir = meta.pop("_summarize", None)
+        if pending_dir is not None:
+            meta["summary"] = summaries.get(pending_dir, {"error": True})
     return entries, overflow_dirs
+
+
+_UNTRACKED_CHUNK = 200
+
+
+def _stream_untracked(
+    repo_root: Path,
+    chunk: list[str],
+    timeout: float,
+    owners: dict[bytes, str],
+    visit: Callable[[str, bytes], None],
+    *,
+    cached: bool = False,
+) -> str:
+    """Stream git's untracked listing under ``chunk``, calling ``visit(dir, raw path)``.
+
+    With ``cached`` the index entries under ``chunk`` are listed too: every
+    path git does not ignore. ``owners`` maps each directory's encoded name
+    plus "/" to the directory. Returns "ok", "failed" (git could not run or
+    exited nonzero) or "timeout". git runs in its own process group, killed
+    as a whole after ``timeout`` seconds, so neither git nor a child holding
+    its output can stall the read. Nothing here reads a directory in this
+    process.
+    """
+    if timeout <= 0:
+        return "timeout"
+    try:
+        process = subprocess.Popen(
+            [
+                "git",
+                "-C",
+                str(repo_root),
+                "ls-files",
+                "--others",
+                *(("--cached",) if cached else ()),
+                "--exclude-standard",
+                "-z",
+                "--",
+                *chunk,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=_git_env(),
+            start_new_session=hasattr(os, "killpg"),
+        )
+    except OSError:
+        return "failed"
+    assert process.stdout is not None
+    timed_out: list[bool] = []
+
+    def expire() -> None:
+        timed_out.append(True)
+        try:
+            if hasattr(os, "killpg"):
+                os.killpg(process.pid, signal.SIGKILL)
+            else:
+                process.kill()
+        except OSError:
+            pass
+
+    timer = threading.Timer(timeout, expire) if timeout != math.inf else None
+    if timer is not None:
+        timer.start()
+    pending = b""
+    prefix = b""
+    owner: str | None = None
+    try:
+        with process.stdout:
+            while True:
+                block = process.stdout.read(65536)
+                if not block:
+                    break
+                records = (pending + block).split(b"\0")
+                pending = records.pop()
+                for raw in records:
+                    if owner is None or not raw.startswith(prefix):
+                        index = raw.find(b"/")
+                        while index != -1 and raw[: index + 1] not in owners:
+                            index = raw.find(b"/", index + 1)
+                        if index == -1:
+                            continue
+                        prefix = raw[: index + 1]
+                        owner = owners[prefix]
+                    visit(owner, raw)
+    finally:
+        if timer is not None:
+            timer.cancel()
+        returncode = process.wait()
+    if timed_out:
+        return "timeout"
+    return "ok" if returncode == 0 else "failed"
+
+
+_UNTRACKED_SUMMARY_FORMAT = 2
+_NAME_SUM_MODULUS = 1 << 128
+
+
+def _untracked_summaries(
+    repo_root: Path, rel_dirs: list[str], limit: int, call_timeout: float
+) -> dict[str, dict[str, Any]]:
+    """Fingerprint capped directories from the paths git does not ignore in them.
+
+    git lists the untracked and index paths under each directory (index
+    paths too, so staging a file inside does not change the fingerprint).
+    Each summary holds the number of listed paths, an order-independent hash
+    of every listed name (renames anywhere count), and a digest of the path
+    and metadata of the ``limit`` smallest of them, so ignored
+    logs and caches changing inside never count, and no directory is read in
+    this process. A listing that runs out of time gives ``{"unknown": True}``
+    (compare the directory's own metadata instead); one git fails on, or a
+    listed path that cannot be read, gives ``{"error": True}`` (changed).
+    """
+    root = os.fsencode(repo_root)
+    ordered = sorted(set(rel_dirs))
+    owners = {os.fsencode(rel_dir) + b"/": rel_dir for rel_dir in ordered}
+    # git prints the index paths, then the untracked ones, each run sorted. The
+    # fingerprint covers the ``limit`` smallest paths of both runs together, so
+    # a file staged inside moves between runs without changing it. Only the
+    # first ``limit`` of each run can be among them, which bounds memory.
+    listed: dict[str, int] = {}
+    # Every listed name counts toward an order-independent sum of name
+    # hashes, so a rename anywhere in the directory changes the fingerprint,
+    # not only one inside the sampled paths. Only the sample is stat'ed.
+    names: dict[str, int] = {}
+    picks: dict[str, list[bytes]] = {}
+    run_state: dict[str, list[Any]] = {}  # owner -> [last path, paths kept in this run]
+
+    def visit(owner: str, raw: bytes) -> None:
+        listed[owner] = listed.get(owner, 0) + 1
+        names[owner] = (
+            names.get(owner, 0) + int.from_bytes(hashlib.sha256(raw).digest()[:16], "big")
+        ) % _NAME_SUM_MODULUS
+        state = run_state.setdefault(owner, [b"", 0])
+        if raw < state[0]:
+            state[1] = 0  # the listing started its next sorted run
+        state[0] = raw
+        if state[1] < limit:
+            state[1] += 1
+            picks.setdefault(owner, []).append(raw)
+
+    def summarize(rel_dir: str) -> dict[str, Any]:
+        digest = hashlib.sha256()
+        for raw in sorted(picks.pop(rel_dir, []))[:limit]:
+            try:
+                st = os.lstat(os.path.join(root, raw.rstrip(b"/")))
+            except OSError:
+                return {"error": True}
+            digest.update(
+                raw
+                + f"\0{st.st_mode}\0{st.st_size}\0{st.st_mtime_ns}\0{st.st_ctime_ns}\0{st.st_ino}\n".encode()
+            )
+        count = listed.get(rel_dir, 0)
+        return {
+            "format": _UNTRACKED_SUMMARY_FORMAT,
+            "listed": count,
+            "truncated": count > limit,
+            "names": f"{names.get(rel_dir, 0):032x}",
+            "digest": digest.hexdigest(),
+        }
+
+    summaries: dict[str, dict[str, Any]] = {}
+    for start in range(0, len(ordered), _UNTRACKED_CHUNK):
+        chunk = ordered[start : start + _UNTRACKED_CHUNK]
+        outcome = _stream_untracked(repo_root, chunk, call_timeout, owners, visit, cached=True)
+        for rel_dir in chunk:
+            if outcome == "timeout":
+                summaries[rel_dir] = {"unknown": True}
+            elif outcome == "failed":
+                summaries[rel_dir] = {"error": True}
+            else:
+                summaries[rel_dir] = summarize(rel_dir)
+            picks.pop(rel_dir, None)
+    return summaries
+
+
+def _untracked_under(
+    repo_root: Path,
+    rel_dirs: list[str],
+    *,
+    keep_budget: int | None,
+    limit: int,
+    deadline: float | None = None,
+    call_timeout: float | None = None,
+) -> tuple[dict[str, Any], dict[str, list[str]]]:
+    """Count the paths git lists as untracked under each directory, keeping some.
+
+    Returns (counts, kept). A count is the number of paths when it is at most
+    ``limit``, None past ``limit`` or when git failed, and ``_OUT_OF_TIME``
+    when git had not finished by ``deadline`` (a ``time.monotonic()`` value
+    shared by all batches) or within ``call_timeout`` seconds of a batch's
+    start. git runs in its own process group, killed as a whole at the time
+    limit, so neither git nor a child holding its output can stall the read.
+
+    git's listing is read as it streams; no directory holds more than
+    ``limit`` + 1 paths in memory. With ``keep_budget`` None the paths of
+    every directory within ``limit`` are kept (an empty list for one that
+    vanished after git status). Otherwise paths are kept only for the
+    smallest directories (by count, then name) whose counts sum to at most
+    ``keep_budget``: whenever the kept paths exceed it, the largest kept
+    directory is dropped. git lists each directory's paths together, so a
+    directory is weighed once complete, and memory stays within
+    ``keep_budget`` plus one directory.
+    """
+    counts: dict[str, Any] = {rel_dir: 0 for rel_dir in rel_dirs}
+    kept_raw: dict[str, list[bytes]] = {}
+    kept_total = 0
+    finished: set[str] = set()
+    ordered = sorted(counts)
+    rank = {rel_dir: index for index, rel_dir in enumerate(ordered)}
+    owners = {os.fsencode(rel_dir) + b"/": rel_dir for rel_dir in ordered}
+    largest: list[tuple[int, int, str]] = []  # heap of (-count, -rank, dir)
+
+    def finish(owner: str, raws: list[bytes]) -> None:
+        nonlocal kept_total
+        if counts[owner] > limit:
+            kept_total -= len(kept_raw.pop(owner, []))
+            return
+        if keep_budget is None:
+            kept_raw.setdefault(owner, []).extend(raws)
+            return
+        if owner in finished:
+            # Listed in two runs: its count is right, its paths incomplete.
+            kept_total -= len(kept_raw.pop(owner, []))
+            return
+        finished.add(owner)
+        kept_raw[owner] = raws
+        kept_total += len(raws)
+        heapq.heappush(largest, (-len(raws), -rank[owner], owner))
+        while kept_total > keep_budget and largest:
+            _, _, dropped = heapq.heappop(largest)
+            if dropped in kept_raw:
+                kept_total -= len(kept_raw.pop(dropped))
+
+    def fail(chunk: list[str], outcome: Any) -> None:
+        nonlocal kept_total
+        for rel_dir in chunk:
+            counts[rel_dir] = outcome
+            kept_total -= len(kept_raw.pop(rel_dir, []))
+
+    for start in range(0, len(ordered), _UNTRACKED_CHUNK):
+        chunk = ordered[start : start + _UNTRACKED_CHUNK]
+        timeout = call_timeout if call_timeout is not None else math.inf
+        if deadline is not None:
+            timeout = min(timeout, deadline - time.monotonic())
+        run: list[Any] = [None, []]  # owner of the current run, its kept paths
+
+        def visit(owner: str, raw: bytes, run: list[Any] = run) -> None:
+            if owner != run[0]:
+                if run[0] is not None:
+                    finish(run[0], run[1])
+                run[0], run[1] = owner, []
+            counts[owner] += 1
+            if counts[owner] <= limit:
+                run[1].append(raw)
+
+        outcome = _stream_untracked(repo_root, chunk, timeout, owners, visit)
+        if outcome == "ok" and run[0] is not None:
+            finish(run[0], run[1])
+        if outcome == "timeout":
+            fail(chunk, _OUT_OF_TIME)
+        elif outcome == "failed":
+            fail(chunk, None)
+    for rel_dir, count in counts.items():
+        if _is_int(count) and count > limit:
+            counts[rel_dir] = None
+    kept = {rel_dir: [_decode_path(raw) for raw in raws] for rel_dir, raws in kept_raw.items()}
+    if keep_budget is None:
+        for rel_dir in rel_dirs:
+            if _is_int(counts[rel_dir]):
+                kept.setdefault(rel_dir, [])
+    return counts, kept
 
 
 def read_worktree_state(repo_root: Path) -> dict[str, dict[str, Any]]:
@@ -725,6 +1006,18 @@ def _record_snapshot_content(
         stat["content"] = _content_fingerprint(repo_root / path, scanned=stat)
 
 
+def _status_moved(before: Any, after: dict[str, Any] | None) -> bool:
+    """The path's git status (or rename source) differs from the baseline's."""
+    if not isinstance(before, dict):
+        return False
+    if after is None:
+        return True
+    return (
+        before.get("status") != after["status"]
+        or before.get("previous_path") != after["previous_path"]
+    )
+
+
 _CHANGED = "changed"
 _UNCHANGED = "unchanged"
 _MUST_VERIFY = "must-verify"
@@ -763,6 +1056,7 @@ class _ContentComparator:
             "MYCELIUM_COLLECT_CONTENT_BUDGET_FILES", COLLECT_CONTENT_BUDGET_FILES
         )
         self.snapshot_ns = baseline.get("snapshot_started_ns")
+        self._kept: dict[str, bool] = {}
         # Schema 2 records no snapshot time. The session start (written before
         # SessionStart took the snapshot) bounds it from below; the baseline
         # file's own write time is the fallback when no start is known.
@@ -815,6 +1109,56 @@ class _ContentComparator:
         if isinstance(content, dict) and content.get("kind") == "file":
             return _MAY_VERIFY
         return _UNCHANGED
+
+    def keeps_baseline_bytes(self, path: str, before: Any) -> bool:
+        """True when ``path`` provably holds the file the baseline recorded.
+
+        For paths whose git status moved without the file changing: a dirty
+        or untracked file committed, staged or added since the snapshot (by
+        the user between turns, say) is not a change to the project. Proof
+        needs the recorded mode (an executable bit is a change even with the
+        same bytes) and a recorded content fingerprint; anything else (no
+        fingerprint, a size, mode or type change, an unreadable file) is not
+        proof. A path recorded as deleted keeps its state while it is absent.
+        Reads are charged to this comparator's budget, and a path past it is
+        not proven, so it counts as changed: never hide work to save a read.
+        Each path is decided once per collect (the worktree comparison and
+        the commit history both ask).
+        """
+        if path in self._kept:
+            return self._kept[path]
+        try:
+            kept = self._keeps_baseline_bytes(path, before)
+        except Exception:  # noqa: BLE001 - a decision must never abort Stop
+            kept = False
+        self._kept[path] = kept
+        return kept
+
+    def _keeps_baseline_bytes(self, path: str, before: Any) -> bool:
+        if not isinstance(before, dict) or "stat" not in before:
+            return False
+        old = before["stat"]
+        new = _metadata(self.repo_root, path)
+        if old is None:
+            return new is None
+        if not isinstance(old, dict) or new is None:
+            return False
+        if not _is_int(old.get("mode")) or old["mode"] != new["mode"]:
+            return False
+        expected = old.get("content")
+        if not isinstance(expected, dict):
+            return False
+        kind = expected.get("kind")
+        if kind == "file":
+            if expected.get("size") != new["size"]:
+                return False
+            if self.files_left <= 0 or new["size"] > self.bytes_left:
+                return False
+            self.files_left -= 1
+            self.bytes_left -= new["size"]
+        elif kind != "symlink":
+            return False
+        return _content_fingerprint(self.repo_root / path, scanned=new) == expected
 
     def content_differs(
         self, path: str, before: dict[str, Any], after: dict[str, Any], required: bool
@@ -1233,7 +1577,7 @@ def _committed_paths(
             # destination branch's older history is not reported as new work.
             log_args.append(f"--since=@{start_ts}")
         log_args.extend(("--name-only", "-z", "--pretty=format:"))
-        committed = _decode_paths(_run_git(repo_root, *log_args))
+        committed = _decode_paths(_run_git(repo_root, *log_args, strict=True))
         if not is_descendant:
             # Amend/rebase/branch-switch transitions rewrite ancestry. Commit
             # path lists can then contain unchanged historical files, while a
@@ -1248,6 +1592,7 @@ def _committed_paths(
                     "-z",
                     baseline_head,
                     current_head,
+                    strict=True,
                 )
             )
             committed.intersection_update(tree_delta)
@@ -1293,11 +1638,71 @@ def collect_changes(
     excludes: set[str] | None = None,
     exclude_prefixes: tuple[str, ...] = (".mycelium/",),
     legacy_reference_ns: int | None = None,
+    failures: list[str] | None = None,
 ) -> list[str]:
-    """Return a sorted, de-duplicated list of session-local paths."""
+    """Return a sorted, de-duplicated list of session-local paths.
+
+    Under ``collect`` a failed git read raises GitFailed. With ``failures``
+    given, each failed part (the worktree comparison, the commit history) is
+    recorded there and the other parts still run, so a caller keeps the
+    paths it could see while knowing the result is incomplete.
+    """
     excludes = excludes or set()
     changed: set[str] = _activity_paths(repo_root, activity_file)
+    # One comparator, so one content budget and one decision per path, for
+    # both the worktree comparison and the commit history below.
+    comparator = (
+        _ContentComparator(repo_root, baseline, start_ts, legacy_reference_ns)
+        if baseline is not None
+        else None
+    )
+    try:
+        _collect_worktree_changes(repo_root, baseline, comparator, changed, start_ts)
+    except GitFailed as exc:
+        if failures is None:
+            raise
+        failures.append(str(exc))
+    try:
+        committed = _committed_paths(
+            repo_root,
+            baseline.get("head") if baseline else None,
+            baseline.get("head_reflog_entries") if baseline else None,
+            start_ts,
+        )
+        # A file that was already dirty or untracked at the snapshot and was
+        # committed with exactly those bytes changed status, not content. A
+        # file clean at the snapshot has no recorded bytes and still counts.
+        baseline_files = baseline.get("files", {}) if baseline else {}
+        if not isinstance(baseline_files, dict):
+            baseline_files = {}
+        changed.update(
+            path
+            for path in committed
+            if path in changed
+            or comparator is None
+            or not comparator.keeps_baseline_bytes(path, baseline_files.get(path))
+        )
+    except GitFailed as exc:
+        if failures is None:
+            raise
+        failures.append(str(exc))
+    return sorted(
+        path
+        for path in changed
+        if path
+        and path not in excludes
+        and not any(path.startswith(prefix) for prefix in exclude_prefixes)
+    )
 
+
+def _collect_worktree_changes(
+    repo_root: Path,
+    baseline: dict[str, Any] | None,
+    comparator: _ContentComparator | None,
+    changed: set[str],
+    start_ts: int | None = None,
+) -> None:
+    """Add the worktree's session-local changes (against the baseline) to ``changed``."""
     if baseline is not None:
         baseline_files = baseline.get("files", {})
         raw_overflow = baseline.get("overflow_dirs")
@@ -1320,9 +1725,8 @@ def collect_changes(
                 baseline_overflow[shared_overflow], current_overflow[shared_overflow]
             ):
                 changed.add(shared_overflow)
-        comparator = _ContentComparator(
-            repo_root, baseline, start_ts, legacy_reference_ns
-        )
+        if comparator is None:
+            comparator = _ContentComparator(repo_root, baseline, start_ts, None)
         must_verify: list[str] = []
         may_verify: list[tuple[tuple[int, int], str]] = []
         for path in sorted(set(current) | set(baseline_files)):
@@ -1343,6 +1747,13 @@ def collect_changes(
             ):
                 continue
             decision = comparator.classify(before, after)
+            if (
+                decision == _CHANGED
+                and _status_moved(before, after)
+                and comparator.keeps_baseline_bytes(path, before)
+            ):
+                # Committed, staged or added with the same bytes: no change.
+                continue
             if decision == _CHANGED:
                 changed.add(path)
             elif decision == _MUST_VERIFY:
@@ -1366,22 +1777,6 @@ def collect_changes(
             stat = entry.get("stat")
             if isinstance(stat, dict) and int(stat.get("mtime_ns", 0)) > threshold_ns:
                 changed.add(path)
-
-    changed.update(
-        _committed_paths(
-            repo_root,
-            baseline.get("head") if baseline else None,
-            baseline.get("head_reflog_entries") if baseline else None,
-            start_ts,
-        )
-    )
-    return sorted(
-        path
-        for path in changed
-        if path
-        and path not in excludes
-        and not any(path.startswith(prefix) for prefix in exclude_prefixes)
-    )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -1410,6 +1805,11 @@ def _build_parser() -> argparse.ArgumentParser:
     collect_parser.add_argument("--start-ts", type=int)
     collect_parser.add_argument("--exclude", action="append", default=[])
     collect_parser.add_argument("--exclude-prefix", action="append", default=[])
+    collect_parser.add_argument(
+        "--require-baseline",
+        action="store_true",
+        help="exit 3 when the baseline cannot be read, instead of guessing from mtimes",
+    )
 
     living_parser = subparsers.add_parser("living-changed")
     living_parser.add_argument("--repo-root", type=Path, required=True)
@@ -1449,23 +1849,39 @@ def main() -> int:
         return 0 if changed else 1
 
     baseline = load_snapshot(args.baseline)
+    if args.require_baseline and baseline is None:
+        # Nothing to compare with: the result would be a guess.
+        return 3
     legacy_reference_ns = None
     if baseline is not None and args.baseline is not None:
         try:
             legacy_reference_ns = args.baseline.stat().st_mtime_ns
         except OSError:
             legacy_reference_ns = None
-    changes = collect_changes(
-        repo_root,
-        baseline,
-        activity_file=args.activity_file,
-        start_ts=args.start_ts,
-        excludes=set(args.exclude),
-        exclude_prefixes=(".mycelium/", *args.exclude_prefix),
-        legacy_reference_ns=legacy_reference_ns,
-    )
+    global _STRICT_GIT
+    _STRICT_GIT = True
+    failures: list[str] = []
+    try:
+        changes = collect_changes(
+            repo_root,
+            baseline,
+            activity_file=args.activity_file,
+            start_ts=args.start_ts,
+            excludes=set(args.exclude),
+            exclude_prefixes=(".mycelium/", *args.exclude_prefix),
+            legacy_reference_ns=legacy_reference_ns,
+            failures=failures,
+        )
+    finally:
+        _STRICT_GIT = False
     for path in changes:
         print(path)
+    if failures:
+        # Incomplete, not "no changes": the paths above are what could be
+        # seen; exit 4 says the rest is unknown.
+        for failure in failures:
+            print(f"session_file_changes: {failure}", file=sys.stderr)
+        return 4
     return 0
 
 

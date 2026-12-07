@@ -30,6 +30,8 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
 from typing import Any
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
@@ -52,6 +54,9 @@ MAX_CONTEXT_CHARS = 1200
 MAX_UNTRACKED_FINDINGS = 5
 SCILINTR_TIMEOUT_SECONDS = 3.0
 GIT_TIMEOUT_SECONDS = 2.0
+# Overall budget for one hook call: files not reached in time are recorded as
+# `lint_unmeasured` with reason `timeout` instead of linted one after another.
+LINT_BUDGET_SECONDS = 10.0
 
 _PATCH_FILE_RE = re.compile(
     r"^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+?)\s*$", re.MULTILINE
@@ -96,9 +101,45 @@ EXCLUDED_FILENAME_GLOBS = (
     "test_*.r",
 )
 
+# lintr finds `.lintr` (or `.lintr.R`, also under `.github/linters/`) from the
+# linted file's own directory upward, whatever the working directory, and
+# evaluates its fields as R code: an untrusted repository could run code. Point
+# it at a config name that can never exist (one path component longer than any
+# filesystem allows), before scilintr loads lintr; the env var is lintr's
+# default for that option. This also skips the user's own `~/.lintr`, and
+# `parse_settings = FALSE` keeps lintr from reading any config at all.
+#
+# The edited file is linted on its own. scilintr's R `main(file)` calls
+# `lint_project(file)`, which lists no files for a file path, so it reports
+# nothing (an upstream bug); and the exported `lint_file()` turns any lintr
+# error into an empty result. Both would read as "measured clean" and close
+# earlier findings. So this runs lintr with scilintr's own per-file linters and
+# waivers, and exits with a status that cannot mean "clean" whenever it could
+# not measure: 2 package missing, 3 driver error (including scilintr internals
+# this expects being absent), 4 the file does not parse. Exit 0 is clean and 1
+# means findings, printed as `file:line:col: [rule] message`.
 _R_SCILINTR_EXPR = (
+    'local({ nf <- strrep("x", 300); Sys.setenv(R_LINTR_LINTER_FILE = nf); '
+    "options(lintr.linter_file = nf) }); "
     'if (!requireNamespace("scilintr", quietly = TRUE)) quit(status = 2); '
-    "scilintr::main()"
+    "local({ "
+    "p <- commandArgs(trailingOnly = TRUE)[1]; "
+    'ns <- asNamespace("scilintr"); '
+    'need <- c("per_file_linters", "lint_to_finding", "apply_waivers"); '
+    "if (is.na(p) || !file.exists(p) || "
+    "!all(vapply(need, exists, logical(1), envir = ns, inherits = FALSE))) quit(status = 3); "
+    "lints <- tryCatch(lintr::lint(p, linters = ns$per_file_linters(), cache = FALSE, "
+    "parse_settings = FALSE), error = function(e) NULL); "
+    "if (is.null(lints)) quit(status = 3); "
+    'if (any(vapply(lints, function(l) identical(as.character(l$linter), "error"), '
+    "logical(1)))) quit(status = 4); "
+    "fs <- tryCatch(ns$apply_waivers(lapply(lints, ns$lint_to_finding), "
+    'paste(readLines(p, warn = FALSE), collapse = "\\n")), error = function(e) NULL); '
+    "if (is.null(fs)) quit(status = 3); "
+    'for (f in fs) cat(sprintf("%s:%d:1: [%s] %s\\n", f$file, as.integer(f$line), '
+    'f$rule, gsub("[\\r\\n]+", " ", f$message))); '
+    "quit(status = if (length(fs)) 1L else 0L) "
+    "})"
 )
 
 
@@ -150,14 +191,48 @@ def _is_linter_enabled_for_ext(ext: str, policy: dict[str, bool]) -> bool:
     return False
 
 
+def linter_opted_in(repo_root: Path, ext: str | None = None) -> bool:
+    """Whether `repo_root` opted in to auto-lint for `ext`, or for any file type when None.
+
+    A cheap gate for callers (the Antigravity adapter) that would otherwise do
+    expensive work before `run_auto_lint` reaches the same policy check.
+    """
+    policy = _read_linters_policy(Path(repo_root))
+    exts = (ext,) if ext is not None else (".py", ".R")
+    return any(_is_linter_enabled_for_ext(e, policy) for e in exts)
+
+
 def is_any_linter_enabled(repo_root: Path) -> bool:
     """Return True when at least one scilintr linter is enabled in `.living/linters.json`."""
-    policy = _read_linters_policy(repo_root)
-    return policy.get("scilintr") is True or policy.get("scilintr-r") is True
+    return linter_opted_in(repo_root)
+
+
+def _anchored(launcher: str | None) -> str | None:
+    """`launcher` made absolute against this process's directory, symlinks kept.
+
+    The linter runs from an empty temporary directory, so a launcher named
+    relative to the hook's directory (`./.venv/bin/scilintr`, or one found
+    through a relative PATH entry) must be anchored first. It is not resolved:
+    a venv's `bin/python` is a symlink whose name selects the venv.
+    """
+    if not launcher:
+        return None
+    return os.path.abspath(launcher)
 
 
 def _resolve_linter_cmd(ext: str) -> list[str] | None:
-    """Return command prefix for linting `ext`, or None if linter is unavailable."""
+    """Return command prefix for linting `ext`, or None if linter is unavailable.
+
+    The launcher (first element) is always an absolute path.
+    """
+    cmd = _resolve_linter_cmd_unanchored(ext)
+    if not cmd:
+        return None
+    first = _anchored(cmd[0])
+    return [first, *cmd[1:]] if first else None
+
+
+def _resolve_linter_cmd_unanchored(ext: str) -> list[str] | None:
     if ext == ".py":
         if "MYCELIUM_SCILINTR_BIN" in os.environ:
             env_bin = os.environ["MYCELIUM_SCILINTR_BIN"].strip()
@@ -173,7 +248,9 @@ def _resolve_linter_cmd(ext: str) -> list[str] | None:
             return [which]
         try:
             if importlib.util.find_spec("scilintr") is not None:
-                return [sys.executable, "-m", "scilintr"]
+                # Isolated (-I): never import a `scilintr/` from the working
+                # directory or PYTHONPATH in place of the installed package.
+                return [sys.executable, "-I", "-m", "scilintr"]
         except (ImportError, ValueError, OSError):
             pass
         return None
@@ -192,6 +269,10 @@ def _resolve_linter_cmd(ext: str) -> list[str] | None:
             rscript = shutil.which("Rscript")
         if not rscript:
             return None
+        # The linter runs from a fresh empty directory (see _lint_file), so R never
+        # finds the edited repository's ./.Rprofile, ./.Renviron or ./.RData. The
+        # user's own ~/.Rprofile and ~/.Renviron still load: they often set the
+        # library that holds scilintr. --vanilla would skip those too.
         return [rscript, "-e", _R_SCILINTR_EXPR]
 
     return None
@@ -397,54 +478,105 @@ def _parse_diff_intervals(diff_text: str) -> list[tuple[int, int]]:
     return intervals
 
 
+class _GitTimeout(Exception):
+    """A git call hit its timeout or the hook's overall deadline."""
+
+
+def _git(repo_root: Path, args: list[str], deadline: float | None) -> subprocess.CompletedProcess[str]:
+    """Run one git command, bounded by GIT_TIMEOUT_SECONDS and the remaining budget."""
+    timeout = GIT_TIMEOUT_SECONDS
+    if deadline is not None:
+        timeout = min(timeout, deadline - time.monotonic())
+        if timeout <= 0:
+            raise _GitTimeout()
+    try:
+        return subprocess.run(
+            ["git", "-C", str(repo_root), *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise _GitTimeout() from exc
+
+
 def _get_diff_intervals(
-    repo_root: Path, relpath: str
-) -> tuple[bool, list[tuple[int, int]]]:
-    """Return `(is_tracked, touched_line_intervals)` for `relpath`."""
-    try:
-        ls_res = subprocess.run(
-            ["git", "-C", str(repo_root), "ls-files", "--error-unmatch", "--", relpath],
-            capture_output=True,
-            text=True,
-            timeout=GIT_TIMEOUT_SECONDS,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False, []
+    repo_root: Path, relpath: str, *, deadline: float | None = None
+) -> tuple[bool, list[tuple[int, int]], str]:
+    """Return `(is_tracked, touched_line_intervals, failure)` for `relpath`.
 
+    `failure` is "" when the diff was read, so empty intervals really mean "no
+    changes". Otherwise it names why the diff is unknown ("timeout" for a git
+    timeout or the hook's deadline, "git_error" when git failed), and the
+    caller must record the file as unmeasured rather than unchanged.
+
+    Only two git outcomes are scope rather than failure: a path git does not
+    track (linted whole, as untracked) and an unborn HEAD (the unstaged and
+    staged diffs stand in for `diff HEAD`). A repository with no `.git`
+    anywhere is untracked too. Any other nonzero exit (an unreadable index, a
+    failing diff) or a git that cannot start is a failure, never "untracked"
+    and never "no changes".
+    """
+    try:
+        ls_res = _git(repo_root, ["ls-files", "--error-unmatch", "--", relpath], deadline)
+    except _GitTimeout:
+        return False, [], "timeout"
+    except (OSError, subprocess.SubprocessError):
+        return (False, [], "") if not _has_git_dir(repo_root) else (False, [], "git_error")
+
+    # Exit statuses, not messages (git localizes them): `--error-unmatch` exits 1
+    # for a path it does not track; a fatal error (unreadable index, not a
+    # repository) exits 128.
+    if ls_res.returncode == 1:
+        return False, [], ""  # not tracked: scope, not failure
     if ls_res.returncode != 0:
-        return False, []
+        return (False, [], "") if not _has_git_dir(repo_root) else (False, [], "git_error")
 
     try:
-        diff_res = subprocess.run(
-            ["git", "-C", str(repo_root), "diff", "-U0", "HEAD", "--", relpath],
-            capture_output=True,
-            text=True,
-            timeout=GIT_TIMEOUT_SECONDS,
-            check=False,
-        )
+        diff_res = _git(repo_root, ["diff", "-U0", "HEAD", "--", relpath], deadline)
+    except _GitTimeout:
+        return True, [], "timeout"
     except (OSError, subprocess.SubprocessError):
-        return True, []
+        return True, [], "git_error"
 
     if diff_res.returncode == 0:
-        return True, _parse_diff_intervals(diff_res.stdout)
+        return True, _parse_diff_intervals(diff_res.stdout), ""
 
-    # Unborn HEAD fallback: combine unstaged and staged diffs.
+    # `diff HEAD` failed: only an unborn HEAD (which resolves to nothing, quietly)
+    # falls back to the unstaged and staged diffs.
+    try:
+        head_res = _git(repo_root, ["rev-parse", "--verify", "--quiet", "HEAD"], deadline)
+    except _GitTimeout:
+        return True, [], "timeout"
+    except (OSError, subprocess.SubprocessError):
+        return True, [], "git_error"
+    if head_res.returncode != 1 or head_res.stdout.strip() or head_res.stderr.strip():
+        return True, [], "git_error"
+
     intervals: list[tuple[int, int]] = []
     for extra in ((), ("--cached",)):
         try:
-            res = subprocess.run(
-                ["git", "-C", str(repo_root), "diff", *extra, "-U0", "--", relpath],
-                capture_output=True,
-                text=True,
-                timeout=GIT_TIMEOUT_SECONDS,
-                check=False,
-            )
-            if res.returncode == 0:
-                intervals.extend(_parse_diff_intervals(res.stdout))
+            res = _git(repo_root, ["diff", *extra, "-U0", "--", relpath], deadline)
+        except _GitTimeout:
+            return True, [], "timeout"
         except (OSError, subprocess.SubprocessError):
-            continue
-    return True, intervals
+            return True, [], "git_error"
+        if res.returncode != 0:
+            return True, [], "git_error"
+        intervals.extend(_parse_diff_intervals(res.stdout))
+    return True, intervals, ""
+
+
+def _has_git_dir(repo_root: Path) -> bool:
+    """Whether `repo_root` or an ancestor holds `.git` (a git repository is expected)."""
+    for candidate in (repo_root, *repo_root.parents):
+        try:
+            if os.path.lexists(candidate / ".git"):
+                return True
+        except OSError:
+            return True
+    return False
 
 
 def _git_object(repo_root: Path, args: list[str]) -> str | None:
@@ -499,8 +631,19 @@ def _run_scilintr(
     return _lint_file(cmd_prefix, abs_path, lines)[0]
 
 
+def _timeout_until(deadline: float | None) -> float:
+    """One linter call's timeout: the per-call limit, cut short by the hook's overall deadline."""
+    if deadline is None:
+        return SCILINTR_TIMEOUT_SECONDS
+    return min(SCILINTR_TIMEOUT_SECONDS, deadline - time.monotonic())
+
+
 def _lint_file(
-    cmd_prefix: list[str], abs_path: Path, lines: list[str]
+    cmd_prefix: list[str],
+    abs_path: Path,
+    lines: list[str],
+    *,
+    deadline: float | None = None,
 ) -> tuple[list[dict[str, Any]] | None, str]:
     """Return `(findings, "")`, or `(None, reason)` when the linter could not measure the file.
 
@@ -510,20 +653,32 @@ def _lint_file(
     and close every earlier finding as fixed. Exit 1 means "findings reported";
     exit 1 with nothing parseable is a crash (an R error exits 1) or an output
     format this parser does not understand.
+
+    The linter runs from an empty temporary directory, never the edited
+    repository: R reads `.Rprofile`, `.Renviron` and `.RData` from its working
+    directory, and Python puts it on `sys.path`. `abs_path` is absolute, so the
+    working directory does not change what is linted.
     """
+    timeout = _timeout_until(deadline)
+    if timeout <= 0:
+        return None, "timeout"
     try:
-        proc = subprocess.run(
-            [*cmd_prefix, str(abs_path)],
-            capture_output=True,
-            text=True,
-            timeout=SCILINTR_TIMEOUT_SECONDS,
-            check=False,
-        )
+        with tempfile.TemporaryDirectory(prefix="mycelium-lint-") as neutral_cwd:
+            proc = subprocess.run(
+                [*cmd_prefix, str(abs_path)],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+                cwd=neutral_cwd,
+            )
     except subprocess.TimeoutExpired:
         return None, "timeout"
     except (OSError, subprocess.SubprocessError):
         return None, "linter_error"
 
+    if proc.returncode == 4 and abs_path.suffix in (".R", ".r"):
+        return None, "parse_error"  # the R driver's "does not parse" (see _R_SCILINTR_EXPR)
     if proc.returncode not in (0, 1):
         return None, "linter_error"
 
@@ -546,7 +701,7 @@ def _lint_file(
     if proc.returncode == 1 and not findings:
         return None, "linter_error"
     if not findings and abs_path.suffix == ".py":
-        reason = _python_parse_status(cmd_prefix, abs_path)
+        reason = _python_parse_status(cmd_prefix, abs_path, deadline=deadline)
         if reason:
             return None, reason
     return findings, ""
@@ -572,10 +727,14 @@ _PARSE_CHECK_SRC = (
 def _linter_python(cmd_prefix: list[str]) -> list[str] | None:
     """The Python interpreter scilintr runs under, or None when it cannot be told.
 
-    Read from `python -m scilintr`, or from the `#!` line of the `scilintr` script
-    (also `#!/usr/bin/env python3`). Any other launcher returns None.
+    Read from `python [-I] -m scilintr`, or from the `#!` line of the `scilintr`
+    script (also `#!/usr/bin/env python3`). Any other launcher returns None.
     """
-    if len(cmd_prefix) >= 3 and cmd_prefix[1:3] == ["-m", "scilintr"]:
+    if (
+        len(cmd_prefix) >= 3
+        and cmd_prefix[-2:] == ["-m", "scilintr"]
+        and all(opt.startswith("-") and opt != "-m" for opt in cmd_prefix[1:-2])
+    ):
         return [cmd_prefix[0]]
     if not cmd_prefix:
         return None
@@ -589,13 +748,15 @@ def _linter_python(cmd_prefix: list[str]) -> list[str] | None:
     parts = first[2:].decode("utf-8", "replace").split()
     if parts and os.path.basename(parts[0]) == "env" and len(parts) == 2:
         found = shutil.which(parts[1])
-        parts = [found] if found else []
+        parts = [os.path.abspath(found)] if found else []
     if len(parts) != 1 or not os.path.basename(parts[0]).startswith("python"):
         return None
     return [parts[0]]
 
 
-def _python_parse_status(cmd_prefix: list[str], abs_path: Path) -> str:
+def _python_parse_status(
+    cmd_prefix: list[str], abs_path: Path, *, deadline: float | None = None
+) -> str:
     """"" when scilintr could have read and parsed `abs_path`; otherwise the reason it could not.
 
     scilintr exits 0 with no output on a file it cannot decode or parse, so an
@@ -605,14 +766,19 @@ def _python_parse_status(cmd_prefix: list[str], abs_path: Path) -> str:
     """
     interp = _linter_python(cmd_prefix)
     if interp:
+        timeout = _timeout_until(deadline)
+        if timeout <= 0:
+            return "timeout"
         try:
-            res = subprocess.run(
-                [*interp, "-I", "-c", _PARSE_CHECK_SRC, str(abs_path)],
-                capture_output=True,
-                text=True,
-                timeout=SCILINTR_TIMEOUT_SECONDS,
-                check=False,
-            )
+            with tempfile.TemporaryDirectory(prefix="mycelium-lint-") as neutral_cwd:
+                res = subprocess.run(
+                    [*interp, "-I", "-c", _PARSE_CHECK_SRC, str(abs_path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    check=False,
+                    cwd=neutral_cwd,
+                )
         except subprocess.TimeoutExpired:
             return "timeout"
         except (OSError, subprocess.SubprocessError):
@@ -955,6 +1121,7 @@ def run_auto_lint(
     cwd_fallback: Path | None = None,
 ) -> dict[str, Any]:
     """Run diff-scoped auto-scilintr for one PostToolUse payload."""
+    deadline = time.monotonic() + LINT_BUDGET_SECONDS
     if os.environ.get("MYCELIUM_AUTO_LINT", "1").strip() != "1":
         return {"status": "disabled", "hook_output": None}
     if not isinstance(payload, dict):
@@ -1061,9 +1228,28 @@ def run_auto_lint(
 
     analyzed: list[dict[str, Any]] = []
     for cand, relpath, cmd_prefix in candidates:
-        tracked, intervals = _get_diff_intervals(repo_root, relpath)
+        if time.monotonic() >= deadline:
+            # Over the hook's overall budget: record the rest instead of linting
+            # files one after another (a multi-file apply_patch).
+            unmeasured.append(
+                _unmeasured_event(
+                    unmeasured_ts, session_id, relpath, "edit", "timeout", _pending(relpath)
+                )
+            )
+            continue
+        tracked, intervals, diff_failure = _get_diff_intervals(
+            repo_root, relpath, deadline=deadline
+        )
         prev_rec = existing_state["files"].get(relpath) or {}
         prev_active = prev_rec.get("active_findings") or []
+        if diff_failure:
+            # The diff is unknown, not empty: never read it as "no changes".
+            unmeasured.append(
+                _unmeasured_event(
+                    unmeasured_ts, session_id, relpath, "edit", diff_failure, len(prev_active)
+                )
+            )
+            continue
 
         if tracked and not intervals and not prev_active:
             # No changes relative to HEAD and no prior active findings to check resolution.
@@ -1079,7 +1265,9 @@ def run_auto_lint(
             )
             continue
 
-        all_findings, unmeasured_reason = _lint_file(cmd_prefix, cand, lines)
+        all_findings, unmeasured_reason = _lint_file(
+            cmd_prefix, cand, lines, deadline=deadline
+        )
         if all_findings is None:
             # Not measured: keep earlier findings active instead of closing them as fixed.
             unmeasured.append(
@@ -1317,6 +1505,10 @@ def record_stop_summary(
     stop_events: list[dict[str, Any]] = []
     cmd_cache: dict[str, list[str] | None] = {}
     state_dirty = False
+    # As at edit time: lint only file types the repository still opts in to, and bound
+    # the whole Stop pass by one overall budget, not one linter timeout per file.
+    policy = _read_linters_policy(resolved_root)
+    deadline = time.monotonic() + LINT_BUDGET_SECONDS
 
     def _note_stop_unmeasured(rec: dict[str, Any], relpath: str, reason: str, pending: int) -> None:
         # One row per file and reason until the file is measured again, so repeated
@@ -1375,13 +1567,19 @@ def record_stop_summary(
                     # Anything else (changed, committed, untracked, no baseline): lint the
                     # file again before ruling on any finding.
                     ext = target_file.suffix
+                    if not _is_linter_enabled_for_ext(ext, policy):
+                        continue  # opted out since: never run the linter here
                     if ext not in cmd_cache:
                         cmd_cache[ext] = _resolve_linter_cmd(ext)
                     cmd_prefix = cmd_cache[ext]
                     if cmd_prefix is None:
                         live_findings, unmeasured_reason = None, "linter_missing"
+                    elif time.monotonic() >= deadline:
+                        live_findings, unmeasured_reason = None, "timeout"
                     else:
-                        live_findings, unmeasured_reason = _lint_file(cmd_prefix, target_file, lines)
+                        live_findings, unmeasured_reason = _lint_file(
+                            cmd_prefix, target_file, lines, deadline=deadline
+                        )
                     if live_findings is None:
                         # Not measured: keep the findings active, and do not call them
                         # unresolved on the strength of an old result.

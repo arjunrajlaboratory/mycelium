@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Stop names files no declared step lists.** In a repository that chose
+  Snakemake or DVC, an accepting Stop adds an advisory `DECLARED STEPS
+  NOTE` naming files this session's commands wrote that git does not
+  ignore and no declared step's record lists with those bytes: export a
+  declared run not yet exported, produce a kept result through a rule or
+  stage, or ignore scratch such as logs and benchmarks. It never blocks,
+  skips the workflow files, environment lockfiles and Mycelium's own, says
+  nothing when it cannot judge (a write seen alongside another command, a
+  moved file, a file changed since it was written, an unreadable record, or
+  a record git tracks that this checkout lacks), and names
+  each file once at the same content.
 - **Declared workflow steps reach Mycelium's lineage record.** In a
   repository that runs its analysis through Snakemake or DVC,
   `export_declared_steps.py` translates the tool's own record (Snakemake's
@@ -41,7 +52,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   writes, and the `declared-write` reason. No existing field changes
   meaning, and a repository with no workflow tool is unchanged.
 
-- **Tier 3 Adaptive Telemetry, Antigravity Edit-Attribution Parity, and Queue Hygiene
+- **Tier 3 Adaptive Telemetry, Auto-Lint Stop Summary, and Queue Hygiene
   (`adaptive_health.py`, `auto_lint.py`, `antigravity_hooks.py`, `generate_index.py`,
   `hardening_queue.py`).** Added `adaptive_health.py` (`report [--json]`, `summary-line`)
   computing cross-session recall resolution rates (including unresolved reactive
@@ -55,11 +66,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `auto_lint.py stop-summary` reporting (scoped to session-touched findings, deduplicated
   across multi-turn Stops, and re-verified against `git checkout` / live lint state before
   recording `unresolved_at_stop`), plus `MYCELIUM_AUTO_LINT` Stop summaries in
-  `mycelium-stop-check.sh` and `antigravity_hooks.py`. Enabled Antigravity edit-snapshot
-  crash-recovery credit (`verified_crash_resolved`) across IDE, App, and CLI via
-  `PreToolUse` snapshots and `PLANNER_RESPONSE.tool_calls` command matching, fixed
-  bold-colon / inline-comment tag parsing in `generate_index.py` and `hardening_queue.py`,
-  and included active `mitigation_type: structural` entries in `shipped_count`.
+  `mycelium-stop-check.sh` and `antigravity_hooks.py` (an Antigravity Stop that
+  ends the work cycle as incomplete also reports it, and runs recall's Stop
+  attribution), fixed bold-colon / inline-comment tag parsing in `generate_index.py`
+  and `hardening_queue.py`, and included active `mitigation_type: structural` entries
+  in `shipped_count`.
 
 - **Tier 2 Automated Hardening Queue (`hardening_queue.py`, `detect_recurrence.py`
   speedup, Stop/Start integration, `/mycelium:harden`).** Replaced repeated
@@ -90,8 +101,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Progressive-accession active recall & opt-in grounded federation**
   (`memory_index.py`, `active_recall.py`, `recall_lessons.py --expand`,
   `recall_attribution.py`, `federated_recall.py`). Repo-local Stage-1
-  FTS5/BM25 rule & crash-recovery recall is **on by default** across Claude
-  Code, Codex, and Antigravity (`MYCELIUM_ACTIVE_RECALL=0` to disable), while
+  FTS5/BM25 rule & crash-recovery recall runs on Claude Code, Codex, and
+  Antigravity. It is **off by default** until a controlled trial shows it
+  helps: `active_recall.py install-hooks` turns it on for a repository
+  (recorded in `.living/active-recall.json`), `MYCELIUM_ACTIVE_RECALL=1` for
+  one environment, and `MYCELIUM_ACTIVE_RECALL=0` turns it off everywhere,
+  while
   parent meta-project (`MYCELIUM_FEDERATED_RECALL=1`) and global knowledge
   (`MYCELIUM_GLOBAL_RECALL=1`) remain strict opt-in with anonymized global
   telemetry, exact-command crash recovery tracking, and automatic quarantine
@@ -126,15 +141,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     A plain retry closes as `recovered_without_change`; other passing shapes
     (a pure `&&` chain, for example) close as `recovered_unverifiable`: logged
     as a pass, no credit. In real transcripts many failing commands are
-    in the same directory or inside a heredoc, pipe, or chain, so credit is
-    deliberately rare. On Antigravity (IDE, App, and CLI), `PreToolUse`
-    snapshots pre-edit and command digests while `transcript_records` pairs
-    structured `PLANNER_RESPONSE.tool_calls` command metadata with explicit
-    exit-0 / `"Command exited with code 0."` results, so verified post-edit
-    re-runs earn `verified_crash_resolved` credit at parity with Claude Code
-    and Codex, and a failure after a plain retry remains neutral for blame.
+    heredocs, pipes or chains, so credit is deliberately rare. On Antigravity,
+    where edits are reported only after they finish, the adapter forwards each
+    edit it has verified succeeded (the native step store on the App and agy, a
+    finished edit call on the IDE) as a change, in step order with the failures
+    and re-runs: a failure, then an edit, then the identical command passing
+    earns credit; an edit before the failure, a failed edit, or an edit that
+    the native step store does not show finished before the re-run started
+    (its `completed_at` before the re-run's start time) does not. An edit whose
+    callback arrived while its step was still running (usual on the App and
+    agy) is recovered from the store before a re-run is forwarded. Every
+    failure reaches recall in step order, so a command that fails again
+    forgets the edits before it; only the latest failure of an invocation is
+    shown to the agent. Nothing is ever forwarded behind a step recall has
+    already seen. As on
+    Claude and Codex, any project file the agent edits counts as a change, a
+    results file included; only output a program writes through a shell
+    redirect or pipe is excluded. A passing re-run's own output (its last
+    6000 characters) goes with it, so a test runner's passing summary can earn
+    credit. Its adapter reads a command step's exit status from
+    the host's own `Command exited with code N.` line at the head of the
+    transcript record (never from the program's output), and the command and
+    working directory from its own record of that step (the native step store
+    on the App and agy, the `run_command` call on the IDE), kept only while
+    recall is on for the repository. An exit-0 re-run
+    of a failed command, in the same directory, is logged as a pass, and a
+    failure after that pass is neutral for blame. Errors from steps that ran
+    no command (a read of a missing file, say) are not sent to recall.
   - Quarantine counts only the same command failing again after the lesson was
-    shown (or right after a warning before exactly that command), uses net
+    shown (or right after a warning before exactly that command), and only
+    when the lesson matched that failure's error text or signature: a lesson
+    shown because it names the file or command is context, not blame. It uses net
     evidence (failures minus credits), pauses only unprompted pushes, and is
     released with `recall_attribution.py release` (the advisory's
     `tier:store/ID` form works). Only failures since that command's last
@@ -285,6 +322,207 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Stop no longer blocks forever when `.living/` is not updated.** Only a
+  `.living/` update lifted the ".living/ not updated" block, so an agent the
+  user had told not to write `.living/` (or whose write a permission prompt
+  or sandbox refused) was blocked on every Stop (28 times in two minutes in
+  one Codex run). Now Stop gives that block at most three times per turn's
+  transaction, whatever changes in between; the fourth Stop accepts. The
+  user is told why (the turn's changed files were not recorded after three
+  reminders, and the usual causes), what it costs (later sessions will not
+  know what the turn learned) and what to do (ask the agent to record it, or
+  nothing if it was intended), at once where the host shows a Stop
+  `systemMessage` (Claude Code; not `codex exec`, which prints only
+  "hook: Stop Completed", nor Antigravity) and again at the next session start
+  (one pending note: the latest skip and how many earlier ones it replaced,
+  removed only after SessionStart delivered it). The session log footer
+  marks the turn (`- Reflection skipped:`); nothing is written into the
+  knowledge files. A `.living/` update, an accepted Stop, a new work cycle
+  or an abandoned transaction resets the count, `stop_hook_active` alone
+  still never lets a Stop through, and only a change set Stop verified
+  against the session baseline is released: every other block (no baseline,
+  a failed change comparison, work a hook could not record, a busy lock)
+  never is. Known limit: after a session moves from a checkout whose changes could not be compared, the cap can still release, and the warning then lists only the changes this checkout saw. The block now
+  says that an agent asked not to update `.living/` should say so and end
+  its turn. On Antigravity the last Stop the adapter allows is accepted the
+  same way, instead of leaving the turn incomplete; Antigravity shows nothing
+  to the user when a turn ends, so the agent is told at the next user turn.
+- **The post-action protocol now reaches the agent after an edit.** An edit
+  opened the work cycle, so when the agent then ran its analysis, the
+  post-action hook decided the cycle was already open and stayed silent. In
+  the most common flow (edit a script, then run it) the protocol never
+  appeared. It is now shown once per work cycle, on the first analysis run,
+  whether an edit or a run opened the cycle, on Claude Code, Codex and
+  Antigravity.
+- **Antigravity step status is read by the hosts' own names.** The App and
+  agy store a step status from the same list (pending, running, done,
+  cleared, cancelled, error, and others). Only done counts as finished, as
+  before. Steps the App cleared from old history, cancelled steps and
+  failed steps are now reported as unverified, with the reason. Only a
+  running step makes Stop wait. A step left pending, generating, waiting
+  (for an approval, say) or queued may never move on, so it is recorded
+  as unverified and does not hold Stop. `doctor` counts the status values
+  of the edit and command steps Mycelium reads, and warns about any it
+  does not know, so a host update that adds one is noticed.
+- **The post-action protocol is shown again after the agent loses context.**
+  After a compaction, resume or `/clear` inside an open work cycle, the next
+  analysis run shows the protocol again. A hook that fails to deliver the
+  protocol no longer uses it up for the cycle.
+- **Recall blames a lesson that names a Python error in plain prose.** A
+  traceback's error is now read from its last line (`KeyError: 'umi_count'`)
+  rather than its header, and an error quoted in a lesson's text ends at the
+  error message (an error the lesson writes in a code span is kept whole).
+  Before, a repeated failure that a lesson described in a
+  sentence was never matched to it, so the lesson never escalated. Host status
+  lines such as "exit code 1" no longer count as an error to match. Recall
+  indexes rebuild once.
+- **Antigravity keeps the host's reason for an unfinished command.** When the
+  App or agy reports a command as cancelled, failed, cleared or still in
+  progress, the unverified provenance record and the session log say so,
+  instead of reporting missing evidence. This includes a command that was
+  killed or interrupted before its post-tool hook ran, including when the
+  turn itself ends cancelled.
+- **Antigravity sends each queued reminder once.** agy and the App record an
+  injected reminder as a system message, which Mycelium did not accept as
+  proof of delivery, so the full reminder was sent again before every model
+  call until Stop.
+- **Editing `.living/` and project files in one patch counts as the update.**
+  A Codex `apply_patch` that changed a project file and `.living/` together
+  restarted the work cycle after the patch, so Stop then said `.living/` was
+  not updated. Only notes Stop reads count (the repository's `.living/`, or
+  the session's own subproject's), and they cover that patch alone: the next
+  edit or run without notes starts a new work cycle, also when the patch
+  opened the cycle and its notes were in a subproject.
+- **Hook context shows real line breaks.** SessionStart and post-action text
+  reached the agent with literal `\n` sequences on every host.
+- **A `.living/ not updated` block says what satisfies it.** It names the
+  files Stop checks, gives a `record_living_entry.py` command that runs as
+  printed, and asks for a new entry for the work rather than a rewrite of an
+  existing one. Updating an existing entry's `Source:` citations or
+  `mitigation_type`, as the post-action protocol asks, is still fine.
+- **Committing or staging between turns is not work.** A file that was
+  already modified or untracked when a turn began, then committed, staged or
+  added with the same bytes, no longer counts as changed, so a commit between
+  turns no longer blocks the next Stop. Notes in any `.living/` folder never
+  count as project changes: they neither require a reflection nor appear in
+  the files a block names.
+
+- **Review fixes for the SessionStart, memory, recall and auto-lint work.**
+  - **Auto-lint never runs repository code.** R linting used to start
+    `Rscript` in the edited repository, so a cloned repository that
+    enabled `scilintr-r` in `.living/linters.json` had its own `.Rprofile`
+    run on the first `.R` edit. Every linter now runs from a fresh empty
+    directory, and the `python -m scilintr` fallback runs isolated (`-I`),
+    so a `scilintr/` folder in the repository cannot stand in for the
+    installed one. R linting also ignores `.lintr` files, which `lintr`
+    evaluates as R code. The user's own `~/.Rprofile` and `~/.Renviron`
+    still load.
+  - **Repositories that have not opted in pay nothing for auto-lint.** The
+    hook reads `.living/linters.json` before starting Python, and the
+    Antigravity adapter no longer copies the App store or lints for a
+    repository that has not opted in. A hook call lints for at most 10 s;
+    files left over are recorded as unmeasured.
+  - **The Stop check no longer misses edits under the untracked-file caps.**
+    A new folder that holds a large ignored tree (`.venv`, `node_modules`) is
+    counted by what git lists, not by every file on disk. The total cap
+    collapses the largest new folders first, never a small one or the
+    files at the root. Folder names are passed to git literally, so a name
+    such as `:(top)x` no longer hides its files. Counting goes through git
+    under a time limit, never an in-process walk that a stalled mount could
+    hang.
+  - **SessionStart keeps the summary and the knowledge map under its cap.**
+    The long one-off notices (handoff path, audit due, transfer due) are
+    shortened to their first sentence before the summary or the map is cut.
+    A start-up file with an invalid byte no longer turns the cap off.
+  - **A Supersedes line retires the decision it names.** A short earlier
+    title that happened to be part of the cited one used to be retired
+    instead, hiding a live decision from recall. The cited date and exact
+    titles now decide.
+  - **Writes to `.living` no longer drop concurrent appends.** Recording a
+    learning, decision or finding now appends to the file instead of
+    rewriting it, and the rewrites that remain (global triage) start over
+    if the file changed underneath them. The memory index records a file's
+    fingerprint before parsing it, so an edit during a build is picked up
+    next time, and indexes built before this release rebuild once. Finding
+    IDs are unique across topic files.
+  - **The global knowledge store keeps projects private.** Promotion refuses
+    an entry that names any path (other than a device file such as
+    `/dev/null` or a program in `/usr/bin`) or any URL other than a public
+    web link, and no longer writes project names into global entries. Scanning sibling projects needs the
+    federation opt-in. A git worktree no longer treats its own main checkout
+    as a parent project. The agent asks the user before passing `--confirm`.
+  - **Active recall credits and blames correctly.** A command longer than
+    1500 characters used to leave its failure open, so a lesson that helped
+    was blamed and could be quarantined. Writing a program's output to a log
+    or results file no longer counts as the fix that made a rerun pass. On
+    Codex, every Stop now settles recall, not only accepted ones.
+  - **Active recall can be turned off for good, and is time-bounded.**
+    `active_recall.py uninstall-hooks` records the choice in
+    `.living/active-recall.json`, and init, migrate and every hook path
+    respect it without writing anything. The hook registrations carry a
+    15 s timeout, and lock waits inside the hook are 2 s, after which the
+    work is skipped.
+  - **R auto-lint measures the edited file.** `scilintr`'s R `main(file)`
+    lists no files for a file path, so every `.R` edit used to be recorded
+    as clean. The hook now lints the one file with scilintr's own per-file
+    rules and waivers, and a lintr error or an unparseable file is recorded
+    as unmeasured, never clean. A git error while working out the changed
+    lines is also recorded as unmeasured, instead of linting the whole file
+    or reading an empty diff.
+  - **Conventions are all indexed, and an entry's status comes only from its
+    Status field.** Every `## ` heading in `conventions.md` is an entry, as
+    the start-up count already assumed; short one-line conventions and ones
+    titled "Testing" or "Notes" used to be dropped. A word such as
+    `[obsolete]` in an entry's text or code no longer retires it, entries
+    inside HTML comments are not indexed, a leading byte-order mark no
+    longer hides the first entry, and recall's column weights apply to the
+    intended columns. The writer closes an unclosed code fence before
+    appending, so its new entry can be read back.
+  - **Agent-written global entries go through the privacy check.** The
+    post-action and audit directives and the core skill now tell the agent
+    to use `record_living_entry.py global`, which refuses the same paths,
+    private links and project names that promotion refuses. They no longer
+    ask the agent to cite the source project.
+  - **The global store is sturdier.** Two domain files with the same slug
+    (`data_formats.md` beside `data-formats.md`) no longer silently turn off
+    the global tier, an index build checks its sources again before
+    publishing and is serialized by a lock, and lessons already shown from a
+    parent project no longer take its result slots. Federated recall applies
+    its result limit after merging the tiers, so lessons dropped as
+    same-titled duplicates or paused no longer leave the result short. The hardening queue and
+    the recall report match learnings by their stable key, so reordering
+    `learnings.md` no longer attaches one learning's evidence or dismissal
+    to another.
+  - **Recall blames a lesson only for failures it matched.** A lesson shown
+    because it names the file being run is not blamed when that run fails
+    for another reason. On Codex the transcript's exit status beats text in
+    the command's output, a failed write no longer earns recovery credit, and
+    a subagent's recall dedupe and budget no longer suppress the main
+    agent's. After `cd` into a nested git checkout, Stop still settles the
+    session in the enclosing project. Recalled text is introduced as project
+    notes to treat as data, and tag-like markup in it is neutralized. That
+    introduction counts toward the character budget, and a lesson is
+    recorded as shown only when its heading and some of its title fit. A
+    lesson that matched a failure's error still counts as matching it on
+    later repeats, however many other lessons outrank it or crowd the
+    display.
+  - **The Stop check releases its locks before recall and queue upkeep**, so
+    a slow index rebuild cannot make another project's start-up or Stop wait.
+    A capped untracked folder is fingerprinted from git's own listing, so an
+    ignored log or cache file changing inside it no longer reopens Stop.
+  - **Stop no longer loops on a round of work that changed nothing.** An
+    analysis run that changed no project files used to block every Stop
+    until the host gave up (Claude Code overrode it after nine blocks) or
+    the agent wrote a filler entry. Stop now asks once, says that ending the
+    turn again is fine when there is nothing worth recording, and accepts
+    the retry. The waiver needs proof: a successful comparison against a
+    readable baseline, no edits, and no work that a hook failed to record.
+    A round that changed files is blocked as before.
+  - **On Antigravity, an edit credited late no longer hides a `.living`
+    update.** When Stop recovers an edit after the agent had already
+    recorded a decision, Stop used to report ".living/ not updated" while
+    naming `decisions.md` among the changed files.
+
 - **Auto-lint no longer counts a file it could not lint as fixed.** `scilintr`
   exits 0 with no output on a Python file it cannot parse, so a syntax error
   used to close every earlier finding in that file as `resolved_fixed` and log
@@ -323,15 +561,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   log as a session, a session that only flagged a rule (with no outcome for
   it) no longer counts toward the alert's two-session minimum, and findings
   that were all waived are not called noisy.
-
-- **Antigravity no longer credits a lesson for an edit made after the
-  passing re-run.** Antigravity reports a command's pass only at the next
-  model call or at Stop. When the re-run itself was never observed beforehand
-  (an App or CLI command with extra arguments such as
-  `NotificationTimeoutSeconds`, `IsDaemon` or `BypassSandbox`, or a lost
-  hook), an edit made after the pass in the same response was counted as the
-  fix. Such a pass now closes without credit. Passes observed before they ran,
-  and Claude Code and Codex, are unchanged.
 
 - **`dvc repro` now counts as an analysis run**, as `snakemake` does: it
   opens the post-action reminder and is recorded as one event naming its
@@ -437,6 +666,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   root-level file or link named `.living` or `.mycelium` is observed too.
   Activity credit is unchanged and still follows the path's spelling, as the
   shared activity tracker does. No migration is needed.
+- **An Antigravity edit that reaches a watched file by another path is now
+  observed.** The adapter placed an edit by its exact spelling under a
+  project root. An edit spelled through a case or Unicode alias of the root
+  (`/…/Proj/data/x.csv` for `/…/proj`), through a symbolic link inside or
+  outside the checkout, or through a hard link from `.living` or from outside
+  the project, opened no observer interval, though the command observer
+  walks the file it writes. A command running beside it then recorded the
+  edit's bytes as its own sole, current write. The adapter now judges each
+  edit by the file it reaches on disk (links followed, the root matched by
+  directory identity) in every path: the PreToolUse interval, the App and
+  `agy` callback, the early close at a later PreToolUse, Stop recovery and
+  the IDE PostToolUse, which no longer fails on an edit through a link. Such
+  an edit is observed in the root it lands in, under the name the observer
+  walks, with its bytes unknown, so the command's write is `shared`. A
+  hard-linked file may be any project's file under another name, so its edit
+  is observed in every opted-in root, never hashed. An edit in a nested
+  checkout is also observed in an outer root whose `.mycelium/io/scope`
+  `root` line walks it; before, only the nested root opened an interval.
+  Activity credit still follows the exact spelling, so an edit through an
+  alias or a link earns none. No migration is needed.
 
 ## [0.11.0] - 2026-11-29
 

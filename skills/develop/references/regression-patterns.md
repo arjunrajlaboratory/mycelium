@@ -791,7 +791,13 @@ or image beside the media shipped unchecked. The slide gate accepted any
 `data-fig-ref` while the runtime fills only `.slide-figure[data-fig-ref]`,
 and the data gate accepted any `<script data-sci-data>` while the runtime
 reads only `type="application/json"` — both passed while the page rendered
-blank figures.
+blank figures. The activity tracker kept an already documented work cycle
+open for any Codex patch that also wrote a file under some `.living/`,
+including another subproject's notes that Stop never reads, so Stop accepted
+the patch's code on the strength of the earlier reflection. A cycle that
+patch opened without a fingerprint was then judged by root-only mtimes while
+Stop judged it by the turn's snapshot, which also covers the session's
+subproject notes, so later unreflected edits never started a new cycle.
 
 **Invariant:** An exemption's scope is exactly the scope of its evidence
 (the hashed span, the signed file, the tested path) — never the enclosing
@@ -803,7 +809,10 @@ spellings a finding rather than silently accepted.
 outside the vouched span but inside the exempt container, and require a
 finding. For each consumer selector, feed the gate a near-miss (missing
 class, missing type) and require a finding, plus a test that asserts the
-consumer's selector strings still match what the gate enforces.
+consumer's selector strings still match what the gate enforces. For a hook
+that decides ahead of Stop whether work was reflected on, use the baseline
+and notes folders Stop will compare against, and test the folder Stop does
+not read (a sibling project's `.living/`) beside the one it does.
 
 ## 38. A directive delegates a keyed write without supplying the key
 
@@ -1379,6 +1388,23 @@ credit may keep following the spelling, as the shared activity tracker does:
 it decides no lineage.) A call that may write a path the observer watches always leaves an interval, even
 when it earns no credit.
 
+The same holds for where an edit lands. The adapter placed an edit by its
+exact spelling under a root (`contained_root`), and an edit whose path it
+could not trust (a link refused by `safe_path`, an alias of the root's
+spelling) or that named `.living` opened no interval at all. But an edit
+through `link/x.csv -> data/`, through `/…/Proj/...` for a root stored as
+`/…/proj` on a case-insensitive volume, or through a hard link from `.living`
+writes `data/x.csv`, which the observer walks under its own name. A refusal
+to trust a path for credit or hashing is not a reason to leave it out of the
+overlap. Place an edit by the file it reaches on disk (links followed, the
+root matched by directory identity, the deepest root first), observe it there
+under the walked name with its bytes unknown and no `single_path`, and keep
+credit and hashing for the exact, link-free spelling. A hard-linked file may
+be any root's walked file under another name, so it is observed in every
+root. "The deepest root" is not "the only root": an outer root's scope `root`
+line can walk into a nested checkout, so that outer root observes the edit
+too.
+
 **Regression evidence:** For each adapter path that can skip an edit (the
 PreToolUse interval, the direct callback, the early close at a later
 PreToolUse, Stop recovery, and the IDE PostToolUse), run a command beside
@@ -1392,4 +1418,38 @@ protected folders the observer excludes. On a case-insensitive volume, store
 the folder as `.Living`, spell the edit `.living/...`, and assert the same
 for every path; on a case-sensitive volume, assert that `.Living/...` beside
 a separate `.living` folder stays observed. Assert that a root-level file or
-link named `.living` or `.mycelium` stays observed.
+link named `.living` or `.mycelium` stays observed. For each indirect path (a case
+and a Unicode alias of the root, a directory link in the checkout, a file
+link from `.living`, a link from outside, a hard link from `.living` and from
+outside), assert the same through the IDE, the App callback, Stop recovery
+and the early close. Also assert that the edit observation claims no bytes
+and no `single_path`, and that the edit earns no activity credit.
+
+## 56. A hook runs a tool in a way that loads the repository's own code
+
+**Failure:** Auto-lint ran the R linter as `Rscript -e ...` from the edited
+repository, so R sourced the repository's `.Rprofile` and `.Renviron`.
+`lintr` also evaluates every field of a `.lintr` file found beside the
+linted file or above it. The Python fallback ran `python -m scilintr` from
+the repository without `-I`, so a `scilintr/` folder there was imported in
+place of the installed package. On Codex and Antigravity the hook is
+registered for the whole plugin, so any cloned repository that committed
+`.living/linters.json` with the linter enabled had its code run on the
+first edit, with no command for the user to approve.
+
+**Invariant:** A hook that starts a third-party tool on a user's file must
+not let the repository choose code that tool runs. Start it from a fresh
+empty directory, with an absolute launcher path chosen before changing
+directory, never resolving a virtual environment's symlinks. Start Python
+tools with `-I`. Turn off every configuration file the tool evaluates as
+code; for `lintr`, point `lintr.linter_file` and `R_LINTR_LINTER_FILE` at a
+name that cannot exist. Keep the user's own startup files (`~/.Rprofile`,
+`~/.Renviron`), which often set the library the tool lives in. An opt-in
+read from the repository decides only whether to lint, never what runs.
+
+**Regression evidence:** With a stand-in launcher that records its argv and
+working directory, assert the working directory is outside the repository.
+Put an `.Rprofile`, an `.Renviron`, a `.lintr` with an R expression, and a
+`scilintr/__main__.py` in the repository, each writing a marker, and assert
+that no marker is written. Assert that a relative launcher override still
+runs.

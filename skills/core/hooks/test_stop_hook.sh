@@ -380,7 +380,10 @@ echo "TEST 9: Block JSON contains correct routing rule text"
 
   for needle in \
     ".living/ not updated" \
-    "learnings/decisions/conventions/findings" \
+    ".living/learnings.md, decisions.md, conventions.md or findings/" \
+    "record_living_entry.py learning --living-dir" \
+    "the decision and finding subcommands work the same way" \
+    "Add a new entry for this work rather than rewriting an existing one" \
     "last-session.md"
   do
     if ! echo "$HOOK_OUTPUT" | grep -qF "$needle"; then
@@ -1014,6 +1017,129 @@ echo "TEST 24: Session in a subfolder updates a notes folder off its path → sh
   else
     fail "A notes folder outside the session's path satisfied Stop" \
       "exit=$HOOK_EXIT output='$(echo "$HOOK_OUTPUT" | head -c 300)'"
+  fi
+  rm -rf "$REPO"
+}
+
+# A repository with a legacy (identity-free) transaction and a SessionStart
+# baseline, in which src/model.py changed and .living/ did not. Stop then
+# verifies the change set: only then may a repeated .living/ block be
+# released. Sets REPO.
+make_stuck_transaction() {
+  REPO=$(make_repo)
+  mkdir -p "$REPO/.living" "$REPO/src"
+  init_log_registry "$REPO"
+  touch_old "$REPO/.living/learnings.md"
+  LOG_PATH="$REPO/.living/log/2026-01-01-001-test.md"
+  cat > "$LOG_PATH" <<LOG_EOF
+---
+session_id: 2026-01-01-001
+project: test
+branch: main
+started: $(date '+%Y-%m-%dT%H:%M:%S%z')
+ended:
+duration_minutes:
+files_changed:
+---
+LOG_EOF
+  START_TS=$(date +%s)
+  echo "$START_TS" > "$REPO/.mycelium/session-start-ts.tmp"
+  printf '%s\n%s\n' "$LOG_PATH" "$START_TS" > "$REPO/.mycelium/active-session-log.tmp"
+  python3 "$HERE/../scripts/session_file_changes.py" snapshot \
+    --repo-root "$REPO" \
+    --output "$REPO/.mycelium/session-file-baseline.json"
+  cp "$REPO/.mycelium/session-file-baseline.json" "$REPO/.mycelium/living-reminder-baseline.json"
+  echo "print(1)" > "$REPO/src/model.py"
+  echo "src/model.py" > "$REPO/.mycelium/mycelium-session-activity.tmp"
+  echo "$START_TS" > "$REPO/.mycelium/mycelium-reminded.tmp"
+}
+
+# ─────────────────────────────────────────────────────────────────
+# TEST 25: a stuck, no-progress loop ends at the cap, on the record
+# ─────────────────────────────────────────────────────────────────
+echo ""
+echo "TEST 25: Three unchanged .living/ blocks, then Stop accepts and records the skip"
+{
+  make_stuck_transaction
+
+  BLOCKS=0
+  for _ in 1 2 3; do
+    run_hook_with_input "$REPO" '{"stop_hook_active": true}'
+    if echo "$HOOK_OUTPUT" | grep -q '"decision": "block"' \
+      && echo "$HOOK_OUTPUT" | grep -q 'asked you not to update .living/'; then
+      BLOCKS=$((BLOCKS + 1))
+    fi
+  done
+  run_hook_with_input "$REPO" '{"stop_hook_active": true}'
+  if [ "$BLOCKS" -eq 3 ] && accepted_message "$HOOK_OUTPUT" \
+    && echo "$HOOK_OUTPUT" | grep -q 'LIVING UPDATE SKIPPED' \
+    && echo "$HOOK_OUTPUT" | grep -q 'model.py' \
+    && grep -q 'model.py' "$REPO/.mycelium/living-update-skipped.json" 2>/dev/null \
+    && [ ! -e "$REPO/.mycelium/living-block-repeat.tmp" ]; then
+    pass "Stuck loop blocked three times, then accepted with the skip recorded"
+  else
+    fail "Stuck loop was not released at the cap with a record" \
+      "blocks=$BLOCKS exit=$HOOK_EXIT output='$(echo "$HOOK_OUTPUT" | head -c 300)'"
+  fi
+  rm -rf "$REPO"
+}
+
+# ─────────────────────────────────────────────────────────────────
+# TEST 25b: an unverified change set (no transaction, no baseline) is
+# never released, however often the turn is ended
+# ─────────────────────────────────────────────────────────────────
+echo ""
+echo "TEST 25b: Without a verified change set the .living/ block never lifts"
+{
+  REPO=$(make_repo)
+  mkdir -p "$REPO/.living" "$REPO/src"
+  touch_old "$REPO/.living/learnings.md"
+  python3 "$HERE/../scripts/session_file_changes.py" snapshot \
+    --repo-root "$REPO" \
+    --output "$REPO/.mycelium/living-reminder-baseline.json"
+  echo "print(1)" > "$REPO/src/model.py"
+  echo "src/model.py" > "$REPO/.mycelium/mycelium-session-activity.tmp"
+  ts_old > "$REPO/.mycelium/mycelium-reminded.tmp"
+
+  BLOCKS=0
+  for _ in 1 2 3 4 5 6; do
+    run_hook_with_input "$REPO" '{"stop_hook_active": true}'
+    if echo "$HOOK_OUTPUT" | grep -q '"decision": "block"' \
+      && ! echo "$HOOK_OUTPUT" | grep -q 'asked you not to update .living/'; then
+      BLOCKS=$((BLOCKS + 1))
+    fi
+  done
+  if [ "$BLOCKS" -eq 6 ] && [ ! -e "$REPO/.mycelium/living-update-skipped.json" ]; then
+    pass "Unverified change set stays blocked with no release hint"
+  else
+    fail "An unverified change set was released or offered release" \
+      "blocks=$BLOCKS output='$(echo "$HOOK_OUTPUT" | head -c 300)'"
+  fi
+  rm -rf "$REPO"
+}
+
+# ─────────────────────────────────────────────────────────────────
+# TEST 26: the count does not judge progress: edits between Stops still count
+# ─────────────────────────────────────────────────────────────────
+echo ""
+echo "TEST 26: Edits between Stops still count toward the .living/ block cap"
+{
+  make_stuck_transaction
+
+  BLOCKS=0
+  for i in 1 2 3 4; do
+    echo "print($i)" > "$REPO/src/model.py"
+    run_hook_with_input "$REPO" '{"stop_hook_active": true}'
+    if echo "$HOOK_OUTPUT" | grep -q '"decision": "block"'; then
+      BLOCKS=$((BLOCKS + 1))
+    fi
+  done
+  if [ "$BLOCKS" -eq 3 ] && accepted_message "$HOOK_OUTPUT" \
+    && echo "$HOOK_OUTPUT" | grep -q 'LIVING UPDATE SKIPPED'; then
+    pass "Three blocks, then the fourth Stop accepts despite new edits"
+  else
+    fail "Edits between Stops changed the count" \
+      "blocks=$BLOCKS output='$(echo "$HOOK_OUTPUT" | head -c 300)'"
   fi
   rm -rf "$REPO"
 }

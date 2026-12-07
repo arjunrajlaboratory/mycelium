@@ -51,7 +51,9 @@ from mycelium_locks import (  # noqa: E402
 )
 import recall_attribution as ra  # noqa: E402
 
-SCHEMA_VERSION = "1"
+# 2: recall_violated item IDs are ``rv:<canonical key>`` (were ``rv:L-N``); a
+# version-1 queue is rebuilt once, carrying its dismissals over.
+SCHEMA_VERSION = "2"
 QUEUE_RELPATH = Path(".mycelium") / "hardening-queue.json"
 LEDGER_RELPATH = Path(".mycelium") / "recall-ledger.json"
 MAX_STORED_ITEMS = 50
@@ -268,13 +270,18 @@ def _sort_key(item: dict[str, Any]) -> tuple[int, float, int, str]:
 
 
 def _item_entry_keys(item: dict[str, Any]) -> set[str]:
-    """Return unique entry identifiers represented by one queue/dismissed record."""
-    member_ids = item.get("member_ids")
-    if isinstance(member_ids, list) and member_ids:
-        keys = {str(m).strip() for m in member_ids if str(m).strip()}
-        if keys:
-            return keys
-    for field in ("entry_id", "stable_id", "canonical_key", "id"):
+    """Return unique entry identifiers represented by one queue/dismissed record.
+
+    Stable identities first: ``L-N`` is a position that a branch switch or merge
+    reassigns, so it is only a fallback for records that carry nothing else.
+    """
+    for list_field in ("member_stable_ids", "member_ids"):
+        members = item.get(list_field)
+        if isinstance(members, list) and members:
+            keys = {str(m).strip() for m in members if str(m).strip()}
+            if keys:
+                return keys
+    for field in ("stable_id", "canonical_key", "entry_id", "id"):
         val = str(item.get(field) or "").strip()
         if val:
             return {val}
@@ -283,6 +290,36 @@ def _item_entry_keys(item: dict[str, Any]) -> set[str]:
 
 def _strict_nonneg_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+
+_POSITIONAL_RV_ID_RE = re.compile(r"^rv:L-\d+$")
+
+
+def _migrate_positional_dismissals(
+    dismissed: dict[str, Any], items: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Re-key dismissals stored as ``rv:L-N`` by older queues onto ``rv:<canonical key>``.
+
+    A positional dismissal is honoured only for the item whose canonical key it
+    recorded, wherever that learning sits now; it never hides whichever learning
+    holds that position today. One that matches no current item is kept as is:
+    item IDs are canonical now, so it cannot hide anything.
+    """
+    by_ckey = {
+        str(it.get("canonical_key") or ""): it
+        for it in items
+        if it.get("source") == "recall_violated" and it.get("canonical_key")
+    }
+    out = dict(dismissed)
+    for key, meta in dismissed.items():
+        if not _POSITIONAL_RV_ID_RE.match(str(key)) or not isinstance(meta, dict):
+            continue
+        item = by_ckey.get(str(meta.get("canonical_key") or ""))
+        if item is None or item["id"] in out:
+            continue
+        out.pop(key, None)
+        out[item["id"]] = {**meta, "id": item["id"], "entry_id": item.get("entry_id", "")}
+    return out
 
 
 def _build_queue_data(
@@ -294,11 +331,11 @@ def _build_queue_data(
     learnings_path = repo_root / ".living" / "learnings.md"
     records = _extract_learnings_metadata(learnings_path, repo_root)
 
-    by_eid: dict[str, dict[str, Any]] = {}
+    # Learnings are matched by identity only. ``L-N`` is a position that a branch
+    # switch or merge reassigns, so it is kept for display and never used to match.
     by_sid: dict[str, dict[str, Any]] = {}
     by_ckey: dict[str, dict[str, Any]] = {}
     for rec in records:
-        by_eid[str(rec["id"])] = rec
         by_sid[str(rec["stable_id"])] = rec
         by_ckey[str(rec["canonical_key"])] = rec
 
@@ -318,11 +355,18 @@ def _build_queue_data(
     else:
         rv_rows = []
 
+    raw_ledger_entries = ledger.get("entries") if isinstance(ledger.get("entries"), dict) else {}
     for row in rv_rows:
         ckey = str(row.get("canonical_key") or "").strip()
-        eid = str(row.get("entry_id") or "").strip()
+        if not ckey:
+            continue  # no identity to attach failure evidence to
         sid_from_ckey = ckey.split(":", 2)[2] if ckey.count(":") >= 2 else ""
-        live = by_ckey.get(ckey) or by_eid.get(eid) or by_sid.get(sid_from_ckey)
+        live = by_ckey.get(ckey) or (by_sid.get(sid_from_ckey) if sid_from_ckey else None)
+        # The report may have re-labelled this row from whatever learning now holds
+        # its old L-N; the ledger's own record keeps the title it was credited under.
+        raw_rec = raw_ledger_entries.get(ckey)
+        ledger_title = str(raw_rec.get("title") or "") if isinstance(raw_rec, dict) else ""
+        eid = ""
         if live is not None:
             status = str(live.get("status") or "active").lower()
             mit = str(live.get("mitigation_type") or "unknown").lower()
@@ -330,20 +374,26 @@ def _build_queue_data(
                 continue
             if mit == "structural" or live.get("has_shipped"):
                 continue
-            eid = str(live.get("id") or eid)
+            eid = str(live.get("id") or "")
             sid = str(live.get("stable_id") or sid_from_ckey)
             cand = str(live.get("structural_mitigation_candidate") or "")
             date_val = str(live.get("date") or "")
-            title_val = str(live.get("title") or row.get("title") or "")
+            title_val = str(live.get("title") or ledger_title or row.get("title") or "")
             mit_val = mit
         else:
+            # Not in this checkout under that identity: show the ledger's own record,
+            # with no L-N, rather than borrow another learning's position.
             sid = sid_from_ckey
             cand = ""
             date_val = ""
-            title_val = str(row.get("title") or "")
-            mit_val = str(row.get("mitigation_type") or "unknown")
+            title_val = ledger_title or str(row.get("title") or "")
+            mit_val = (
+                str(raw_rec.get("mitigation_type") or "unknown")
+                if isinstance(raw_rec, dict)
+                else str(row.get("mitigation_type") or "unknown")
+            )
 
-        item_id = f"rv:{eid or ckey}"
+        item_id = f"rv:{ckey}"
         post_err = int(row.get("post_injection_error", 0) or 0)
         all_items.append(
             {
@@ -474,9 +524,13 @@ def _build_queue_data(
 
     all_items.sort(key=_sort_key)
 
+    # Older positional dismissals follow their learning first; then a dismissal whose
+    # item is gone (retired, or shipped as structural) is pruned.
     all_item_ids = {str(it["id"]) for it in all_items}
     dismissed_clean = {
-        k: v for k, v in existing_dismissed.items() if k in all_item_ids
+        k: v
+        for k, v in _migrate_positional_dismissals(dict(existing_dismissed), all_items).items()
+        if k in all_item_ids
     }
     active_items = [it for it in all_items if it["id"] not in dismissed_clean]
     total_pending = len(active_items)
@@ -686,6 +740,7 @@ def dismiss_item(repo_root: Path, item_id: str, reason: str = "") -> dict[str, A
                 "stable_id": match.get("stable_id", ""),
                 "canonical_key": match.get("canonical_key", ""),
                 "member_ids": match.get("member_ids", []),
+                "member_stable_ids": match.get("member_stable_ids", []),
                 "title": match.get("title", ""),
                 "reason": reason.strip(),
                 "dismissed_at": _utc_now_iso(),

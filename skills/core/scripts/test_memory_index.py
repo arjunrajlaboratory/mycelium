@@ -705,3 +705,111 @@ def test_bold_colon_status_canonical_findings_hash_path_and_liveness(tmp_path: P
     assert len(delivered) == 1
     assert delivered[0]["entry_id"] == "L-1"
     assert "L-2" not in ctx
+
+
+def test_edit_during_build_leaves_index_stale(tmp_path: Path, monkeypatch) -> None:
+    """Fingerprints are taken before parsing, so an edit made mid-build is not
+    recorded as already indexed."""
+    living = _make_living(
+        tmp_path,
+        learnings="# Learnings\n\n### [2026-01-01] First rule\n- **Rule:** one.\n",
+        decisions="# Decisions\n",
+    )
+    real_parse = mi._parse_living_with_stats
+
+    def parse_then_edit(living_dir):
+        result = real_parse(living_dir)
+        with (living_dir / "learnings.md").open("a", encoding="utf-8") as fh:
+            fh.write("\n### [2026-01-02] Second rule\n- **Rule:** two.\n")
+        return result
+
+    monkeypatch.setattr(mi, "_parse_living_with_stats", parse_then_edit)
+    db = tmp_path / "idx.sqlite"
+    mi.build_index(living, db, force=True)
+    monkeypatch.setattr(mi, "_parse_living_with_stats", real_parse)
+
+    assert mi._is_index_fresh(living, db) is False
+    stats = mi.build_index(living, db)
+    assert stats["rebuilt"] is True
+    assert stats["total_entries"] == 2
+
+
+def test_index_built_by_the_previous_parser_is_rebuilt(tmp_path: Path) -> None:
+    """The parser's supersession and finding-ID rules changed; an index stamped
+    with the previous version must not pass as fresh when no file changed."""
+    import sqlite3
+
+    living = _make_living(
+        tmp_path,
+        learnings="# Learnings\n\n### [2026-01-01] First rule\n- **Rule:** one.\n",
+        decisions="# Decisions\n",
+    )
+    db = tmp_path / "idx.sqlite"
+    mi.build_index(living, db, force=True)
+    assert mi._is_index_fresh(living, db) is True
+    conn = sqlite3.connect(str(db))
+    conn.execute("UPDATE meta SET value = 'm4' WHERE key = 'schema_version'")
+    conn.commit()
+    conn.close()
+    assert mi._is_index_fresh(living, db) is False
+    assert mi.build_index(living, db)["rebuilt"] is True
+    assert mi._is_index_fresh(living, db) is True
+
+
+def test_supersedes_title_prefers_exact_match_over_earlier_prefix(tmp_path: Path) -> None:
+    """A short earlier title that is a substring of the cited one must not win."""
+    living = _make_living(
+        tmp_path,
+        decisions=(
+            "# Decisions\n\n"
+            "### [2025-01-01] Normalization\n"
+            "- **Decision:** Normalize by library size.\n\n"
+            "### [2025-02-01] Normalization for batch 2\n"
+            "- **Decision:** Use spike-ins for batch 2.\n\n"
+            "### [2025-03-01] Batch 2 uses library size after all\n"
+            "- **Supersedes**: [2025-02-01] Normalization for batch 2\n"
+            "- **Decision:** Spike-ins were degraded; revert.\n"
+        ),
+    )
+    by_title = {e["title"]: e for e in mi.parse_living_entries(living)}
+    assert by_title["Normalization"]["status"] == "active"
+    assert by_title["Normalization for batch 2"]["status"] == "superseded"
+    assert by_title["Normalization for batch 2"]["superseded_by"] == "D-3"
+
+
+def test_supersedes_title_uses_cited_date_between_equal_titles(tmp_path: Path) -> None:
+    living = _make_living(
+        tmp_path,
+        decisions=(
+            "# Decisions\n\n"
+            "### [2025-01-01] Reference genome choice\n"
+            "- **Decision:** GRCh37.\n\n"
+            "### [2025-02-01] Reference genome choice\n"
+            "- **Decision:** GRCh38.\n\n"
+            "### [2025-03-01] Switch to T2T\n"
+            "- **Supersedes**: [2025-02-01] Reference genome choice\n"
+            "- **Decision:** T2T-CHM13.\n"
+        ),
+    )
+    by_date = {e["date"]: e for e in mi.parse_living_entries(living)}
+    assert by_date["2025-01-01"]["status"] == "active"
+    assert by_date["2025-02-01"]["status"] == "superseded"
+
+
+def test_supersedes_fuzzy_title_picks_closest_not_first(tmp_path: Path) -> None:
+    living = _make_living(
+        tmp_path,
+        decisions=(
+            "# Decisions\n\n"
+            "### [2025-01-01] Filter low-quality cells\n"
+            "- **Decision:** 200 genes.\n\n"
+            "### [2025-02-01] Filter low-quality cells by mitochondrial fraction\n"
+            "- **Decision:** mito < 20%.\n\n"
+            "### [2025-03-01] Relax mito threshold\n"
+            "- **Supersedes**: Filter low-quality cells by mitochondrial fraction (v1)\n"
+            "- **Decision:** mito < 25%.\n"
+        ),
+    )
+    by_title = {e["title"]: e for e in mi.parse_living_entries(living)}
+    assert by_title["Filter low-quality cells"]["status"] == "active"
+    assert by_title["Filter low-quality cells by mitochondrial fraction"]["status"] == "superseded"
