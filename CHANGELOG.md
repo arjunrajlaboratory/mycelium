@@ -322,6 +322,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Auto-lint follows each finding by its content, and never loses an
+  outcome.** A finding is tracked through edits by its line together with
+  the lines either side, so an identical line elsewhere in the file can no
+  longer take over the agent's finding, and removing one of two findings no
+  longer records the other as fixed. A finding that only moved is not
+  flagged again, and whether it was shown or reported at a Stop moves with
+  it. Outcome rows are saved with the state before they are appended, so a
+  failed write is retried by the next edit or Stop and never written twice.
+  Auto-lint state is versioned: state written before outcome tracking keeps
+  only the findings the agent was shown, so an upgrade mid-session no longer
+  reports untouched violations as ignored.
+- **Hardening-queue dismissals survive a refresh that cannot see their item,
+  and a stale noisy-rule alert clears.** A dismissal is no longer dropped
+  when its learning is missing on another branch, mid-edit, or covered by a
+  recurrence cluster; only a learning that is present and shipped or retired
+  drops one, and queue counts (including a new `dismissed_count`) cover only
+  items that exist now. The SessionStart noisy-rule alert judges only the
+  newest 20 session lint logs changed in the last 30 days, reading at most 2
+  MiB newest first, so an old noisy stretch stops repeating and start-up
+  cost no longer grows with history (`MYCELIUM_TELEMETRY_WINDOW_SESSIONS`,
+  `MYCELIUM_TELEMETRY_WINDOW_DAYS`, `MYCELIUM_TELEMETRY_MAX_BYTES`); logs
+  outside the window are reported as such, never as zero. A session that
+  only reverted an edit no longer counts toward the alert's two-session
+  minimum. On Antigravity, a cancelled, errored or Stop-exhausted turn no
+  longer logs its open lint findings as ignored; they stay open for the next
+  accepted Stop, as on Claude Code.
 - **Stop no longer blocks forever when `.living/` is not updated.** Only a
   `.living/` update lifted the ".living/ not updated" block, so an agent the
   user had told not to write `.living/` (or whose write a permission prompt
