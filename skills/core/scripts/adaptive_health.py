@@ -354,11 +354,14 @@ def _collect_auto_lint_metrics(
             line = _row_line(ev)
             if lines_open[line] > 0:
                 lines_open[line] -= 1
-            elif not truncated:
-                taken = next(ln for ln, n in lines_open.items() if n > 0)
-                lines_open[taken] -= 1
             else:
-                return
+                # A cut log may have lost the predecessor; a whole one may have skipped a
+                # torn row. Either way an exhausted counter leaves nothing to cancel.
+                taken = None if truncated else next(
+                    (ln for ln, n in lines_open.items() if n > 0), None)
+                if taken is None:
+                    return
+                lines_open[taken] -= 1
             fb["unresolved_at_stop"] -= 1
 
         for raw_line in lines:

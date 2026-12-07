@@ -220,3 +220,24 @@ def test_stop_probes_are_bounded_by_its_callers_deadline(
     elapsed = time.monotonic() - started
     assert elapsed < 1.5, elapsed
     assert _timeouts(repo, "stop") == NAMES
+
+
+def test_stop_summaries_share_one_deadline_across_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A session with open findings in the Git root and a nested `.living` project gets one
+    Stop budget, not a fresh one per root."""
+    repo = tmp_path / "repo"
+    (repo / ".living").mkdir(parents=True)
+    (repo / "sub" / ".living").mkdir(parents=True)
+    seen: list[tuple[Path, float | None]] = []
+
+    def fake(root, session_id="", *, max_chars=350, deadline=None):
+        seen.append((Path(root).resolve(), deadline))
+        return {"status": "clean", "unresolved_count": 0, "summary_line": ""}
+
+    monkeypatch.setattr(al, "record_stop_summary", fake)
+    al.record_stop_summaries(repo, "s1", cwd=repo / "sub")
+    assert [r for r, _ in seen] == [(repo / "sub").resolve(), repo.resolve()]
+    deadlines = {d for _, d in seen}
+    assert len(deadlines) == 1 and None not in deadlines

@@ -199,6 +199,9 @@ def test_preinvocation_lint_of_missed_edits_stays_inside_the_startup_budget(home
     app("PreInvocation", dict(payload, initialNumSteps=10))
     assert clock[0] - 1000.0 <= app_ag.STARTUP_BUDGET_SECONDS
     assert 0 < len(timeouts) < len(steps)
+    # A run is started only with its full allowance: one cut short is marked done and
+    # would never be retried.
+    assert set(timeouts) == {app_ag.LINT_EDIT_TIMEOUT_SECONDS}
     linted = {k for k in _turn(repo)["actions"] if k.endswith(":auto-lint")}
     assert len(linted) == len(timeouts)
     # The next PreInvocation has a fresh budget and lints the rest, each once.

@@ -425,3 +425,17 @@ def test_superseding_row_follows_its_finding_after_the_finding_moved(tmp_path: P
     data = ah.build_adaptive_health(repo)["auto_lint"]
     assert data["per_rule"]["r1"]["unresolved_at_stop"] == 0
     assert data["per_rule"]["r1"]["fixed"] == 1
+
+
+def test_superseding_row_with_no_stop_row_left_never_aborts_the_report(tmp_path: Path) -> None:
+    """Regression: a whole log whose finding's Stop row was already cancelled (or skipped as
+    a torn row) left an exhausted counter; the next superseding row raised StopIteration and
+    aborted the whole adaptive-health report."""
+    repo = _init_repo(tmp_path)
+    _write_lint_events(
+        _sess(repo, "s1"),
+        [_flag("r1", 1), _stop_row("a.py", 3), _fixed_later("a.py", 3), _fixed_later("a.py", 5)],
+    )
+    data = ah.build_adaptive_health(repo)["auto_lint"]
+    assert data["per_rule"]["r1"]["unresolved_at_stop"] == 0
+    assert data["per_rule"]["r1"]["fixed"] == 2

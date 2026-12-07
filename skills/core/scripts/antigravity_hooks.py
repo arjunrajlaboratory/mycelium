@@ -151,7 +151,6 @@ STARTUP_TIMEOUT_SECONDS = 30
 # One edit-time lint run. At PreInvocation it is also cut to what is left of the startup budget,
 # and not started with less than the minimum: the edit stays unlinted for a later PreInvocation.
 LINT_EDIT_TIMEOUT_SECONDS = 8
-LINT_EDIT_MIN_SECONDS = 1.0
 # A recovery batch starts only with at least this much real tracker allowance.
 APP_RECOVERY_BATCH_MIN_SECONDS = 5
 # The host's reasons for commands that got a Pre and no Post are read from one store snapshot,
@@ -1583,11 +1582,13 @@ def _dispatch(event, payload, plugin_root, host):
                 if action in turn["actions"]:
                     return
                 lint_timeout = LINT_EDIT_TIMEOUT_SECONDS
-                if startup_deadline is not None:
-                    # Advisory work inside the shared PreInvocation budget: never past it.
-                    lint_timeout = min(lint_timeout, startup_deadline - time.monotonic())
-                    if lint_timeout < LINT_EDIT_MIN_SECONDS:
-                        return  # not marked: a later PreInvocation lints this edit
+                if (startup_deadline is not None
+                        and startup_deadline - time.monotonic() < lint_timeout):
+                    # Advisory work inside the shared PreInvocation budget: start a run only
+                    # with its full allowance, since the action is marked done before it
+                    # runs and a run cut short would never be retried. Not marked: a later
+                    # PreInvocation lints this edit.
+                    return
                 turn["actions"][action] = "done"
                 save()
                 try:

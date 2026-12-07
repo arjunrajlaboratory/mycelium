@@ -2016,6 +2016,9 @@ def record_stop_summaries(
             roots.append(found)
     if repo_root is not None:
         roots.append(repo_root)
+    if deadline is None:
+        # One budget for the whole Stop, not one per root.
+        deadline = time.monotonic() + LINT_BUDGET_SECONDS
     results: list[dict[str, Any]] = []
     seen: set[Path] = set()
     for root in roots:
