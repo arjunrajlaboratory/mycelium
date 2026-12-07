@@ -18,10 +18,12 @@ from __future__ import annotations
 
 import argparse
 import ast
-from collections import Counter
+from collections import Counter, deque
 from datetime import datetime, timezone
+import errno
 import fnmatch
 import hashlib
+import heapq
 import importlib.util
 import json
 import os
@@ -32,7 +34,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any
+from typing import Any, NamedTuple
 import uuid
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
@@ -580,29 +582,32 @@ def _has_git_dir(repo_root: Path) -> bool:
     return False
 
 
-def _git_object(repo_root: Path, args: list[str]) -> str | None:
+def _git_object(repo_root: Path, args: list[str], deadline: float | None) -> str | None:
+    """One object id from git, or None when git failed.
+
+    Raises `_GitTimeout` at the per-call timeout or the hook's overall deadline: an
+    unknown answer, which the caller records as unmeasured, never as "no such object".
+    """
     try:
-        res = subprocess.run(
-            ["git", "-C", str(repo_root), *args],
-            capture_output=True,
-            text=True,
-            timeout=GIT_TIMEOUT_SECONDS,
-            check=False,
-        )
+        res = _git(repo_root, args, deadline)
     except (OSError, subprocess.SubprocessError):
         return None
     out = res.stdout.strip()
     return out if res.returncode == 0 and out else None
 
 
-def _git_blob_at_head(repo_root: Path, relpath: str) -> str | None:
+def _git_blob_at_head(
+    repo_root: Path, relpath: str, *, deadline: float | None = None
+) -> str | None:
     """Blob id of `relpath` in HEAD, or None (untracked, unborn HEAD, or git failed)."""
-    return _git_object(repo_root, ["rev-parse", "--verify", "-q", f"HEAD:./{relpath}"])
+    return _git_object(repo_root, ["rev-parse", "--verify", "-q", f"HEAD:./{relpath}"], deadline)
 
 
-def _git_blob_of_worktree(repo_root: Path, relpath: str) -> str | None:
+def _git_blob_of_worktree(
+    repo_root: Path, relpath: str, *, deadline: float | None = None
+) -> str | None:
     """Blob id the working-tree `relpath` would have if added, or None if git failed."""
-    return _git_object(repo_root, ["hash-object", "--", relpath])
+    return _git_object(repo_root, ["hash-object", "--", relpath], deadline)
 
 
 def _line_in_intervals(line: int, intervals: list[tuple[int, int]]) -> bool:
@@ -844,8 +849,33 @@ def _unmeasured_event(
     }
 
 
+def lint_root_for(cwd: Path) -> Path | None:
+    """The repository whose auto-lint state a hook in `cwd` uses, or None.
+
+    The nearest non-symlink `.living/` at or above `cwd`, not past a `.git`: a
+    subproject with its own `.living/` inside a larger repository is its own root.
+    The edit hook and Stop both resolve through this, so Stop reads the records the
+    edit hook wrote for the same directory.
+    """
+    return _find_living_repo_root(cwd)
+
+
+def lint_state_dir(root: Path, session_id: str) -> Path:
+    """Where auto-lint keeps `session_id`'s state under `root`: `<root>/.mycelium/sessions/<id>`.
+
+    Always the root's own `.mycelium/`, never the lifecycle's `MYCELIUM_STATE_DIR`
+    override: every reader (Stop, SessionStart's adaptive health, the Antigravity
+    adapter) looks here. Without a session id, `<root>/.mycelium` itself.
+    """
+    base = root / ".mycelium"
+    return base / "sessions" / session_id if session_id else base
+
+
 def _resolve_state_dir(repo_root: Path, session_id: str) -> tuple[Path | None, bool]:
-    """Return `(state_dir, writable)` refusing any symlinked `.mycelium` trees."""
+    """Return `(lint_state_dir(repo_root, session_id), writable)`, creating it.
+
+    Refuses any symlinked `.mycelium` tree.
+    """
     base = repo_root / ".mycelium"
     try:
         if _safe_is_symlink(base):
@@ -949,14 +979,31 @@ def _load_state(state_path: Path) -> dict[str, Any]:
 
 
 def _append_events(events_path: Path, rows: list[dict[str, Any]]) -> None:
+    """Append `rows` as JSON lines, all of them or raise OSError.
+
+    `os.write` may write less than it was given; the rest is written until done, and a
+    write that makes no progress raises, so the caller keeps the rows queued. A failed
+    earlier append can leave a torn last line with no newline: this append then starts
+    on a fresh line, so the fragment stays alone on its line, where readers skip it.
+    """
     if not rows or _safe_is_symlink(events_path):
         return
-    text = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_CLOEXEC", 0)
+    data = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows).encode("utf-8")
+    flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, "O_CLOEXEC", 0)
     flags |= getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(events_path, flags, 0o644)
     try:
-        os.write(fd, text.encode("utf-8"))
+        size = os.fstat(fd).st_size
+        if size > 0:
+            os.lseek(fd, size - 1, os.SEEK_SET)
+            if os.read(fd, 1) != b"\n":
+                data = b"\n" + data
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError(errno.EIO, "events append made no progress")
+            view = view[written:]
     finally:
         os.close(fd)
 
@@ -1051,6 +1098,87 @@ def _take_key(pool: Counter, key: tuple[str, int, str]) -> bool:
     return False
 
 
+def _greedy_nearest_pairs(
+    priors: list[tuple[int, int]], currents: list[tuple[int, int]]
+) -> list[tuple[int, int]]:
+    """Pair `(line, index)` priors with currents nearest first, without listing every pair.
+
+    The result is exactly that of taking, again and again, the remaining pair with the
+    smallest `(|line difference|, prior index, current index)`. Findings on one line form a
+    bucket; same-line pairs (distance 0) are taken first, in index order. Every bucket
+    left holds only priors or only currents, and the smallest remaining distance is always
+    between two neighbouring buckets of opposite kinds (a bucket between them would be
+    nearer to one of the two), so only neighbouring buckets are kept in a heap, keyed by
+    the distance and the lowest index on each side. O(n log n) for n findings.
+    """
+    if not priors or not currents:
+        return []
+    buckets: dict[int, tuple[deque[int], deque[int]]] = {}
+    for line, pi in sorted(priors, key=lambda t: t[1]):
+        buckets.setdefault(line, (deque(), deque()))[0].append(pi)
+    for line, ci in sorted(currents, key=lambda t: t[1]):
+        buckets.setdefault(line, (deque(), deque()))[1].append(ci)
+
+    pairs: list[tuple[int, int]] = []
+    order = sorted(buckets)
+    for line in order:
+        ps, cs = buckets[line]
+        while ps and cs:
+            pairs.append((ps.popleft(), cs.popleft()))
+    order = [line for line in order if buckets[line][0] or buckets[line][1]]
+    count = len(order)
+    prev = [i - 1 for i in range(count)]
+    nxt = [i + 1 if i + 1 < count else -1 for i in range(count)]
+    alive = [True] * count
+
+    def key(a: int, b: int) -> tuple[int, int, int, int, int] | None:
+        if a < 0 or b < 0:
+            return None
+        pa, ca = buckets[order[a]]
+        pb, cb = buckets[order[b]]
+        if pa and cb:
+            return (order[b] - order[a], pa[0], cb[0], a, b)
+        if ca and pb:
+            return (order[b] - order[a], pb[0], ca[0], a, b)
+        return None
+
+    heap = [k for k in (key(i, i + 1) for i in range(count - 1)) if k is not None]
+    heapq.heapify(heap)
+    while heap:
+        entry = heapq.heappop(heap)
+        a, b = entry[3], entry[4]
+        if not (alive[a] and alive[b] and nxt[a] == b) or key(a, b) != entry:
+            continue  # stale: the buckets changed after this entry was pushed
+        pi, ci = entry[1], entry[2]
+        pairs.append((pi, ci))
+        for i in (a, b):
+            ps, cs = buckets[order[i]]
+            if ps and ps[0] == pi:
+                ps.popleft()
+            elif cs and cs[0] == ci:
+                cs.popleft()
+        touched: list[int] = []
+        for i in (a, b):
+            ps, cs = buckets[order[i]]
+            if ps or cs:
+                touched.append(i)
+                continue
+            alive[i] = False
+            p, n = prev[i], nxt[i]
+            if p >= 0:
+                nxt[p] = n
+            if n >= 0:
+                prev[n] = p
+            touched.extend(j for j in (p, n) if j >= 0)
+        for i in touched:
+            if not alive[i]:
+                continue
+            for k in (key(prev[i], i), key(i, nxt[i])):
+                if k is not None:
+                    heapq.heappush(heap, k)
+    return pairs
+
+
 def _match_findings_one_to_one(
     prior: list[dict[str, Any]],
     current: list[dict[str, Any]],
@@ -1073,38 +1201,57 @@ def _match_findings_one_to_one(
     identical committed line elsewhere in the file cannot take over the agent's
     finding, and a finding that moved onto a removed finding's line is matched by
     its own content before position is tried.
+
+    Within a pass, candidates are grouped by what must be equal, and each group is
+    paired by `_greedy_nearest_pairs`: as if every pair were listed and sorted by
+    distance, then prior index, then current index, but without listing them, so a
+    file with thousands of identical flagged lines stays cheap.
     """
     matched: dict[int, int] = {}
     used_cur: set[int] = set()
 
-    def ctx_same(pf: dict[str, Any], cf: dict[str, Any], ci: int) -> bool:
-        return bool(pf.get("ctx_hash")) and pf.get("ctx_hash") == cf.get("ctx_hash")
+    def ctx_key(f: dict[str, Any]) -> tuple[Any, ...] | None:
+        h = str(f.get("ctx_hash") or "")
+        return (str(f["rule"]), h) if h else None
 
-    def text_same(pf: dict[str, Any], cf: dict[str, Any]) -> bool:
-        return bool(pf.get("line_hash")) and pf.get("line_hash") == cf.get("line_hash")
+    def text_key(f: dict[str, Any]) -> tuple[Any, ...] | None:
+        h = str(f.get("line_hash") or "")
+        return (str(f["rule"]), h) if h else None
 
-    def line_same_in_place(pf: dict[str, Any], cf: dict[str, Any], ci: int) -> bool:
-        return text_same(pf, cf) and int(pf["line"]) == int(cf["line"])
+    def text_line_key(f: dict[str, Any]) -> tuple[Any, ...] | None:
+        h = str(f.get("line_hash") or "")
+        return (str(f["rule"]), h, int(f["line"])) if h else None
 
-    def line_same_moved(pf: dict[str, Any], cf: dict[str, Any], ci: int) -> bool:
-        return ci in movable and text_same(pf, cf)
+    def line_key(f: dict[str, Any]) -> tuple[Any, ...] | None:
+        return (str(f["rule"]), int(f["line"]))
 
-    def edited_in_place(pf: dict[str, Any], cf: dict[str, Any], ci: int) -> bool:
-        return ci in movable and int(pf["line"]) == int(cf["line"])
-
-    for same in (ctx_same, line_same_in_place, line_same_moved, edited_in_place):
-        pairs = sorted(
-            (abs(int(pf["line"]) - int(cf["line"])), pi, ci)
-            for pi, pf in enumerate(prior)
-            if pi not in matched
-            for ci, cf in enumerate(current)
-            if ci not in used_cur and str(cf["rule"]) == str(pf["rule"]) and same(pf, cf, ci)
-        )
-        for _, pi, ci in pairs:
-            if pi in matched or ci in used_cur:
+    # (what must be equal, whether the current finding must be on a changed line)
+    passes = (
+        (ctx_key, False),
+        (text_line_key, False),
+        (text_key, True),
+        (line_key, True),
+    )
+    for key_of, movable_only in passes:
+        groups: dict[tuple[Any, ...], tuple[list[tuple[int, int]], list[tuple[int, int]]]] = {}
+        for pi, pf in enumerate(prior):
+            if pi in matched:
                 continue
-            matched[pi] = ci
-            used_cur.add(ci)
+            k = key_of(pf)
+            if k is not None:
+                groups.setdefault(k, ([], []))[0].append((int(pf["line"]), pi))
+        if not groups:
+            continue
+        for ci, cf in enumerate(current):
+            if ci in used_cur or (movable_only and ci not in movable):
+                continue
+            k = key_of(cf)  # None for an empty hash, which never matches
+            if k is not None and k in groups:
+                groups[k][1].append((int(cf["line"]), ci))
+        for ps, cs in groups.values():
+            for pi, ci in _greedy_nearest_pairs(ps, cs):
+                matched[pi] = ci
+                used_cur.add(ci)
 
     return matched, used_cur
 
@@ -1140,6 +1287,21 @@ def _withdrawn_events(
     return rows
 
 
+class _Reconciled(NamedTuple):
+    """What became of the prior findings, by index into the current findings.
+
+    `surviving` lists, in prior order, the current finding each matched prior became;
+    `reported` and `shown` are the current findings whose prior was already reported at
+    a Stop or shown to the agent. Indices, not keys: two findings with one key (the same
+    rule twice on one line) are two findings, each with its own history.
+    """
+
+    surviving: list[int]
+    events: list[dict[str, Any]]
+    reported: set[int]
+    shown: set[int]
+
+
 def _reconcile_prior_findings(
     prior: list[dict[str, Any]],
     current: list[dict[str, Any]],
@@ -1151,26 +1313,20 @@ def _reconcile_prior_findings(
     relpath: str,
     session_id: str,
     now_iso: str,
-) -> tuple[
-    list[dict[str, Any]],
-    set[int],
-    set[tuple[str, int, str]],
-    list[dict[str, Any]],
-    set[tuple[str, int, str]],
-]:
+) -> _Reconciled:
     """Reconcile prior findings against `current` 1-to-1.
 
-    Returns `(surviving, matched_current_indices, reported_keys, events, emitted_keys)`.
     A prior finding's keys are the ones it was stored under, so whether it was shown
     to the agent (`emitted_keys`) or reported at a Stop (`stop_reported_keys`) moves
-    through the match to the current finding it became, under that finding's key.
+    through the match to the current finding it became. The stored key lists are
+    multisets: each occurrence of a key stands for one finding.
     """
-    matched, used_cur = _match_findings_one_to_one(prior, current, movable=movable)
+    matched, _ = _match_findings_one_to_one(prior, current, movable=movable)
     reported_pool = Counter(_parse_key_list(raw_reported_keys))
     emitted_pool = Counter(_parse_key_list(raw_emitted_keys))
-    retained_reported: set[tuple[str, int, str]] = set()
-    retained_emitted: set[tuple[str, int, str]] = set()
-    surviving: list[dict[str, Any]] = []
+    surviving: list[int] = []
+    reported: set[int] = set()
+    shown: set[int] = set()
     events: list[dict[str, Any]] = []
 
     for pi, pf in enumerate(prior):
@@ -1179,12 +1335,11 @@ def _reconcile_prior_findings(
         was_emitted = _take_key(emitted_pool, key)
         ci = matched.get(pi)
         if ci is not None:
-            cf = current[ci]
-            surviving.append(cf)
+            surviving.append(ci)
             if was_reported:
-                retained_reported.add(_finding_key(cf))
+                reported.add(ci)
             if was_emitted:
-                retained_emitted.add(_finding_key(cf))
+                shown.add(ci)
             continue
         p_line = int(pf["line"])
         ev: dict[str, Any] = {
@@ -1200,7 +1355,12 @@ def _reconcile_prior_findings(
             ev["supersedes_stop"] = True
         events.append(ev)
 
-    return surviving, used_cur, retained_reported, events, retained_emitted
+    return _Reconciled(surviving, events, reported, shown)
+
+
+def _key_list(findings: list[dict[str, Any]], indices: Any) -> list[list[Any]]:
+    """Stored keys of `findings[i]` for each index, one entry per finding (a multiset)."""
+    return [[r, ln, h] for r, ln, h in sorted(_finding_key(findings[i]) for i in indices)]
 
 
 def _format_file_block(
@@ -1262,7 +1422,7 @@ def run_auto_lint(
     if not cwd_path.exists():
         cwd_path = cwd_fallback or Path.cwd()
 
-    repo_root = _find_living_repo_root(cwd_path)
+    repo_root = lint_root_for(cwd_path)
     if repo_root is None:
         return {"status": "not_mycelium_repo", "hook_output": None}
     unresolved_root = _find_unresolved_repo_root(cwd_path)
@@ -1359,6 +1519,25 @@ def run_auto_lint(
             # No changes relative to HEAD and no prior active findings to check resolution.
             continue
 
+        # The git probes revert detection needs, taken now, before the linter, under the
+        # same deadline: never one file's probe after the budget is spent. A file with
+        # open findings and a baseline needs its working-tree blob (is it back to the
+        # baseline?); a file without open findings needs HEAD's blob, the baseline of
+        # any finding it raises now.
+        blobs: dict[str, str | None] = {} if tracked else {"head": None}
+        try:
+            if prev_active and prev_rec.get("base_blob"):
+                blobs["worktree"] = _git_blob_of_worktree(repo_root, relpath, deadline=deadline)
+            elif not prev_active and tracked:
+                blobs["head"] = _git_blob_at_head(repo_root, relpath, deadline=deadline)
+        except _GitTimeout:
+            unmeasured.append(
+                _unmeasured_event(
+                    unmeasured_ts, session_id, relpath, "edit", "timeout", len(prev_active)
+                )
+            )
+            continue
+
         try:
             lines = cand.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
@@ -1399,6 +1578,7 @@ def run_auto_lint(
                 "touched_idx": touched_idx,
                 "scoped_mode": scoped_mode,
                 "had_changes": (not tracked) or bool(intervals),
+                "blobs": blobs,
             }
         )
 
@@ -1434,12 +1614,28 @@ def run_auto_lint(
             prev_active: list[dict[str, Any]] = prev_rec.get("active_findings") or []
 
             # An edit that puts the file back to the committed content its open findings
-            # were raised against is a revert, not a fix (as at Stop).
+            # were raised against is a revert, not a fix (as at Stop). The probes were
+            # taken before linting; one this state needs but that was not taken (another
+            # hook changed the state meanwhile) is taken now, still under the deadline.
             base_blob = str(prev_rec.get("base_blob") or "") if prev_active else ""
-            if base_blob and _git_blob_of_worktree(repo_root, relpath) == base_blob:
-                matched_cur_indices: set[int] = set()
-                retained_stop_reported: set[tuple[str, int, str]] = set()
-                retained_emitted: set[tuple[str, int, str]] = set()
+            blobs = item["blobs"]
+            try:
+                if base_blob and "worktree" not in blobs:
+                    blobs["worktree"] = _git_blob_of_worktree(
+                        repo_root, relpath, deadline=deadline
+                    )
+                if not prev_active and "head" not in blobs:
+                    blobs["head"] = _git_blob_at_head(repo_root, relpath, deadline=deadline)
+            except _GitTimeout:
+                run_events.append(
+                    _unmeasured_event(
+                        now_iso, session_id, relpath, "edit", "timeout", len(prev_active)
+                    )
+                )
+                continue  # state for this file unchanged: measured again next time
+
+            if base_blob and blobs.get("worktree") == base_blob:
+                rec = _Reconciled([], [], set(), set())
                 res_events = _withdrawn_events(
                     prev_active,
                     prev_rec.get("stop_reported_keys"),
@@ -1451,26 +1647,22 @@ def run_auto_lint(
                 # Resolution tracking against session-scoped findings on relpath (1-to-1).
                 # A finding already shown keeps that through the match, so one that
                 # only moved is not flagged again.
-                (
-                    _,
-                    matched_cur_indices,
-                    retained_stop_reported,
-                    res_events,
-                    retained_emitted,
-                ) = _reconcile_prior_findings(
-                        prev_active,
-                        all_findings,
-                        prev_rec.get("stop_reported_keys"),
-                        raw_emitted_keys=prev_rec.get("emitted_keys"),
-                        movable=touched_idx,
-                        lines=lines,
-                        relpath=relpath,
-                        session_id=session_id,
-                        now_iso=now_iso,
+                rec = _reconcile_prior_findings(
+                    prev_active,
+                    all_findings,
+                    prev_rec.get("stop_reported_keys"),
+                    raw_emitted_keys=prev_rec.get("emitted_keys"),
+                    movable=touched_idx,
+                    lines=lines,
+                    relpath=relpath,
+                    session_id=session_id,
+                    now_iso=now_iso,
                 )
+                res_events = rec.events
             run_events.extend(res_events)
 
-            new_touched = [f for f in touched if _finding_key(f) not in retained_emitted]
+            new_idx = [ci for ci in sorted(touched_idx) if ci not in rec.shown]
+            new_touched = [all_findings[ci] for ci in new_idx]
 
             if new_touched:
                 if scoped_mode == "untracked" and len(new_touched) > MAX_UNTRACKED_FINDINGS:
@@ -1504,19 +1696,12 @@ def run_auto_lint(
                 )
 
             scoped_active = [
-                f
-                for ci, f in enumerate(all_findings)
-                if ci in touched_idx or ci in matched_cur_indices
+                all_findings[ci] for ci in sorted(touched_idx | set(rec.surviving))
             ]
-
-            newly_emitted = {_finding_key(f) for f in new_touched}
-            updated_emitted = sorted(retained_emitted | newly_emitted)
             new_rec: dict[str, Any] = {
                 "active_findings": scoped_active,
-                "emitted_keys": [[r, ln, h] for r, ln, h in updated_emitted],
-                "stop_reported_keys": [
-                    [r, ln, h] for r, ln, h in sorted(retained_stop_reported)
-                ],
+                "emitted_keys": _key_list(all_findings, rec.shown | set(new_idx)),
+                "stop_reported_keys": _key_list(all_findings, rec.reported),
             }
             if scoped_active:
                 # The file's committed content when its first open finding appeared. Stop
@@ -1525,7 +1710,7 @@ def run_auto_lint(
                 if prev_active:
                     new_rec["base_blob"] = str(prev_rec.get("base_blob") or "")
                 else:
-                    new_rec["base_blob"] = _git_blob_at_head(repo_root, relpath) or ""
+                    new_rec["base_blob"] = blobs.get("head") or ""
             state["files"][relpath] = new_rec
         state["updated_at"] = now_iso
         return run_blocks, run_events, run_flagged
@@ -1577,10 +1762,23 @@ def record_stop_summary(
     session_id: str = "",
     *,
     max_chars: int = 350,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
-    """Log unaddressed active findings at Stop (deduplicated) and return 1-line summary."""
+    """Log unaddressed active findings at Stop (deduplicated) and return 1-line summary.
+
+    The whole pass (lock wait, git probes, linting) is bounded by LINT_BUDGET_SECONDS,
+    and by `deadline` (a `time.monotonic()` value) when the caller has a budget of its
+    own. With no time left it returns `out_of_time` without measuring or writing
+    anything: the findings stay open, and no `lint_unmeasured` row is written for a
+    summary that never started.
+    """
     if os.environ.get("MYCELIUM_AUTO_LINT", "1").strip() != "1":
         return {"status": "disabled", "unresolved_count": 0, "summary_line": ""}
+    own_deadline = time.monotonic() + LINT_BUDGET_SECONDS
+    deadline = own_deadline if deadline is None else min(own_deadline, float(deadline))
+    out_of_time = {"status": "out_of_time", "unresolved_count": 0, "summary_line": ""}
+    if deadline - time.monotonic() <= 0:
+        return dict(out_of_time)
     try:
         resolved_root = repo_root.resolve()
     except OSError:
@@ -1591,7 +1789,7 @@ def record_stop_summary(
         return {"status": "no_state", "unresolved_count": 0, "summary_line": ""}
 
     sid = _sanitize_session_id(session_id)
-    state_dir = (mycelium_dir / "sessions" / sid) if sid else mycelium_dir
+    state_dir = lint_state_dir(resolved_root, sid)
     if _path_has_symlink_component(state_dir, stop_at=resolved_root):
         return {"status": "symlink_refused", "unresolved_count": 0, "summary_line": ""}
     state_path = state_dir / "auto-lint-state.json"
@@ -1607,7 +1805,6 @@ def record_stop_summary(
     # As at edit time: lint only file types the repository still opts in to, and bound
     # the whole Stop pass by one overall budget, not one linter timeout per file.
     policy = _read_linters_policy(resolved_root)
-    deadline = time.monotonic() + LINT_BUDGET_SECONDS
 
     def _note_stop_unmeasured(rec: dict[str, Any], relpath: str, reason: str, pending: int) -> None:
         # One row per file and reason until the file is measured again, so repeated
@@ -1619,8 +1816,11 @@ def record_stop_summary(
         state_dirty = True
         stop_events.append(_unmeasured_event(now_iso, sid, relpath, "stop", reason, pending))
 
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return dict(out_of_time)
     try:
-        with durable_path_lock(state_path, root=resolved_root, timeout=3.0):
+        with durable_path_lock(state_path, root=resolved_root, timeout=min(3.0, remaining)):
             fresh_state = _load_state(state_path)
             files = fresh_state.get("files") or {}
             for relpath in sorted(files):
@@ -1635,6 +1835,11 @@ def record_stop_summary(
                     target_file.relative_to(resolved_root)
                 except (ValueError, OSError):
                     continue
+                if time.monotonic() >= deadline:
+                    # Past the overall budget: no more per-file work (reads, git probes,
+                    # linting). The findings stay open, recorded as not measured.
+                    _note_stop_unmeasured(rec, relpath, "timeout", len(active))
+                    continue
                 if _path_has_symlink_component(target_file, stop_at=resolved_root):
                     _note_stop_unmeasured(rec, relpath, "unsafe_path", len(active))
                     continue
@@ -1648,7 +1853,15 @@ def record_stop_summary(
                     _note_stop_unmeasured(rec, relpath, "unreadable", len(active))
                     continue
                 base_blob = str(rec.get("base_blob") or "")
-                if base_blob and _git_blob_of_worktree(resolved_root, relpath) == base_blob:
+                try:
+                    reverted = bool(base_blob) and (
+                        _git_blob_of_worktree(resolved_root, relpath, deadline=deadline)
+                        == base_blob
+                    )
+                except _GitTimeout:
+                    _note_stop_unmeasured(rec, relpath, "timeout", len(active))
+                    continue
+                if reverted:
                     # Back to exactly the committed content the findings were raised
                     # against: the edit was reverted. Neither fixed nor left behind.
                     stop_events.extend(
@@ -1660,9 +1873,8 @@ def record_stop_summary(
                             now_iso=now_iso,
                         )
                     )
-                    still_active: list[dict[str, Any]] = []
-                    reported_set: set[tuple[str, int, str]] = set()
-                    emitted_set: set[tuple[str, int, str]] = set()
+                    live_findings = []
+                    outcome = _Reconciled([], [], set(), set())
                 else:
                     # Anything else (changed, committed, untracked, no baseline): lint the
                     # file again before ruling on any finding.
@@ -1679,37 +1891,38 @@ def record_stop_summary(
                         if cmd_prefix is not None
                         else (False, [], "")
                     )
+                    measured: list[dict[str, Any]] | None
                     if cmd_prefix is None:
-                        live_findings, unmeasured_reason = None, "linter_missing"
+                        measured, unmeasured_reason = None, "linter_missing"
                     elif diff_failure:
-                        live_findings, unmeasured_reason = None, diff_failure
+                        measured, unmeasured_reason = None, diff_failure
                     elif time.monotonic() >= deadline:
-                        live_findings, unmeasured_reason = None, "timeout"
+                        measured, unmeasured_reason = None, "timeout"
                     else:
-                        live_findings, unmeasured_reason = _lint_file(
+                        measured, unmeasured_reason = _lint_file(
                             cmd_prefix, target_file, lines, deadline=deadline
                         )
-                    if live_findings is None:
+                    if measured is None:
                         # Not measured: keep the findings active, and do not call them
                         # unresolved on the strength of an old result.
                         _note_stop_unmeasured(
                             rec, relpath, unmeasured_reason or "linter_error", len(active)
                         )
                         continue
-                    still_active, _, reported_set, res_events, emitted_set = (
-                        _reconcile_prior_findings(
-                            active,
-                            live_findings,
-                            rec.get("stop_reported_keys"),
-                            raw_emitted_keys=rec.get("emitted_keys"),
-                            movable=_touched_indices(live_findings, tracked, intervals),
-                            lines=lines,
-                            relpath=relpath,
-                            session_id=sid,
-                            now_iso=now_iso,
-                        )
+                    live_findings = measured
+                    outcome = _reconcile_prior_findings(
+                        active,
+                        live_findings,
+                        rec.get("stop_reported_keys"),
+                        raw_emitted_keys=rec.get("emitted_keys"),
+                        movable=_touched_indices(live_findings, tracked, intervals),
+                        lines=lines,
+                        relpath=relpath,
+                        session_id=sid,
+                        now_iso=now_iso,
                     )
-                    stop_events.extend(res_events)
+                    stop_events.extend(outcome.events)
+                still_active = [live_findings[ci] for ci in outcome.surviving]
                 if rec.pop("stop_unmeasured", None) is not None:
                     state_dirty = True
                 if not still_active and rec.pop("base_blob", None) is not None:
@@ -1717,28 +1930,30 @@ def record_stop_summary(
                 if still_active != active:
                     rec["active_findings"] = still_active
                     state_dirty = True
-                for f in still_active:
-                    key = _finding_key(f)
-                    if key not in reported_set:
-                        reported_set.add(key)
-                        rule = str(f["rule"])
-                        line_no = int(f["line"])
-                        newly_unaddressed.append((relpath, rule, line_no))
-                        stop_events.append(
-                            {
-                                "ts": now_iso,
-                                "session_id": sid or "shared",
-                                "event": "unresolved_at_stop",
-                                "relpath": relpath,
-                                "rule": rule,
-                                "line": line_no,
-                            }
-                        )
-                next_reported = [[r, ln, h] for r, ln, h in sorted(reported_set)]
+                # Each open finding is reported once, by its own history: two findings
+                # with one key (the same rule twice on a line) are reported twice.
+                for ci in outcome.surviving:
+                    if ci in outcome.reported:
+                        continue
+                    f = live_findings[ci]
+                    rule = str(f["rule"])
+                    line_no = int(f["line"])
+                    newly_unaddressed.append((relpath, rule, line_no))
+                    stop_events.append(
+                        {
+                            "ts": now_iso,
+                            "session_id": sid or "shared",
+                            "event": "unresolved_at_stop",
+                            "relpath": relpath,
+                            "rule": rule,
+                            "line": line_no,
+                        }
+                    )
+                next_reported = _key_list(live_findings, outcome.surviving)
                 if next_reported != (rec.get("stop_reported_keys") or []):
                     rec["stop_reported_keys"] = next_reported
                     state_dirty = True
-                next_emitted = [[r, ln, h] for r, ln, h in sorted(emitted_set)]
+                next_emitted = _key_list(live_findings, outcome.shown)
                 if next_emitted != (rec.get("emitted_keys") or []):
                     rec["emitted_keys"] = next_emitted
                     state_dirty = True
@@ -1776,6 +1991,57 @@ def record_stop_summary(
     }
 
 
+def record_stop_summaries(
+    repo_root: Path | None,
+    session_id: str = "",
+    *,
+    cwd: Path | None = None,
+    max_chars: int = 350,
+    deadline: float | None = None,
+) -> dict[str, Any]:
+    """Stop's entry point: `record_stop_summary` for each root this session's edits used.
+
+    First the root the edit hook resolves for the Stop's `cwd` (`lint_root_for`), then
+    `repo_root`, the repository Stop itself acts on, when that is another one (the
+    session may have edited there before moving into a subproject). One result is
+    returned as is; several are combined, one summary line per root.
+    """
+    roots: list[Path] = []
+    if cwd is not None:
+        try:
+            found = lint_root_for(cwd) if cwd.is_dir() else None
+        except OSError:
+            found = None
+        if found is not None:
+            roots.append(found)
+    if repo_root is not None:
+        roots.append(repo_root)
+    results: list[dict[str, Any]] = []
+    seen: set[Path] = set()
+    for root in roots:
+        try:
+            ident = root.resolve()
+        except OSError:
+            continue
+        if ident in seen:
+            continue
+        seen.add(ident)
+        results.append(
+            record_stop_summary(root, session_id, max_chars=max_chars, deadline=deadline)
+        )
+    if not results:
+        return {"status": "no_state", "unresolved_count": 0, "summary_line": ""}
+    if len(results) == 1:
+        return results[0]
+    unresolved = [r for r in results if r.get("status") == "unresolved"]
+    return {
+        "status": "unresolved" if unresolved else str(results[0].get("status", "")),
+        "unresolved_count": sum(int(r.get("unresolved_count") or 0) for r in results),
+        "summary_line": "\n".join(r["summary_line"] for r in results if r.get("summary_line")),
+        "roots": results,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Diff-scoped auto-scilintr PostToolUse hook."
@@ -1788,7 +2054,13 @@ def main() -> None:
         "stop-summary",
         help="Record unresolved active findings at Stop and emit a 1-line summary.",
     )
-    p_stop.add_argument("--repo", type=Path, default=Path.cwd())
+    p_stop.add_argument("--repo", type=Path, default=None)
+    p_stop.add_argument(
+        "--cwd",
+        type=Path,
+        default=None,
+        help="The session's directory: its auto-lint root is resolved as the edit hook does.",
+    )
     p_stop.add_argument("--session-id", default="")
     p_stop.add_argument("--max-chars", type=int, default=350)
     p_stop.add_argument("--json", action="store_true")
@@ -1807,9 +2079,11 @@ def main() -> None:
             sys.stderr.write(f"auto_lint hook error: {exc}\n")
             sys.exit(1)
     elif args.cmd == "stop-summary":
-        res = record_stop_summary(
-            args.repo,
+        repo = args.repo if (args.repo is not None or args.cwd is not None) else Path.cwd()
+        res = record_stop_summaries(
+            repo,
             args.session_id,
+            cwd=args.cwd,
             max_chars=args.max_chars,
         )
         if args.json:

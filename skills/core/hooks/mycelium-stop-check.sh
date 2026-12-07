@@ -1015,6 +1015,21 @@ _mycelium_refresh_hardening_queue() {
   python3 -I "$_hq_script" refresh --repo "$_target_root" >/dev/null 2>&1 || true
 }
 
+# _mycelium_auto_lint_has_state DIR SID: DIR holds auto-lint state for SID (or
+# the session-less state when SID is empty), where auto_lint.lint_state_dir
+# puts it: DIR's own .mycelium/, whatever MYCELIUM_STATE_DIR says.
+_mycelium_auto_lint_has_state() {
+  local _f="$1/.mycelium/auto-lint-state.json"
+  [ -z "$2" ] || _f="$1/.mycelium/sessions/$2/auto-lint-state.json"
+  [ -f "$_f" ] && [ ! -L "$_f" ]
+}
+
+# The edit hook keeps its records under the nearest .living/ above its payload
+# cwd (auto_lint.lint_root_for), which is a subproject's own root when the
+# session works in one. auto_lint.py resolves the roots the same way from
+# SESSION_CWD, and also reads the repository Stop acts on. This shell check
+# only spares a Python start when no state file exists in that repository or
+# in the session's directory or any directory above it, up to its repository.
 _mycelium_auto_lint_stop_summary() {
   [ "${MYCELIUM_AUTO_LINT:-1}" = "1" ] || return 0
   local _al_script="${SCRIPT_DIR:-$HERE/..}/scripts/auto_lint.py"
@@ -1025,16 +1040,34 @@ _mycelium_auto_lint_stop_summary() {
   elif [ -n "${LIVING_DIR:-}" ] && [ -d "$LIVING_DIR" ] && [ ! -L "$LIVING_DIR" ]; then
     _target_root="$(cd "$(dirname "$LIVING_DIR")" 2>/dev/null && pwd || true)"
   fi
-  [ -n "$_target_root" ] && [ -d "$_target_root/.living" ] && [ ! -L "$_target_root/.living" ] || return 0
-  local _shared="${MYCELIUM_SHARED_STATE_DIR:-$_target_root/.mycelium}"
   local _sid=""
   if [ -n "${HOST_SESSION_ID:-}" ] && mycelium_valid_session_id "$HOST_SESSION_ID" 2>/dev/null; then
     _sid="$HOST_SESSION_ID"
   fi
-  if [ -n "$_sid" ] && [ -f "$_shared/sessions/${_sid}/auto-lint-state.json" ] && [ ! -L "$_shared/sessions/${_sid}/auto-lint-state.json" ]; then
-    python3 -I "$_al_script" stop-summary --repo "$_target_root" --session-id "$_sid" --max-chars 350 2>/dev/null || true
-  elif [ -z "$_sid" ] && [ -f "$_shared/auto-lint-state.json" ] && [ ! -L "$_shared/auto-lint-state.json" ]; then
-    python3 -I "$_al_script" stop-summary --repo "$_target_root" --max-chars 350 2>/dev/null || true
+  local _found="" _dir=""
+  if [ -n "$_target_root" ] && _mycelium_auto_lint_has_state "$_target_root" "$_sid"; then
+    _found=1
+  elif [ -n "${SESSION_CWD:-}" ]; then
+    _dir=$(cd "$SESSION_CWD" 2>/dev/null && pwd -P) || _dir=""
+    while [ -n "$_dir" ]; do
+      if _mycelium_auto_lint_has_state "$_dir" "$_sid"; then
+        _found=1
+        break
+      fi
+      if [ -e "$_dir/.git" ] || [ -L "$_dir/.git" ] || [ "$_dir" = "/" ]; then
+        break
+      fi
+      _dir="${_dir%/*}"
+      [ -n "$_dir" ] || _dir="/"
+    done
+  fi
+  [ -n "$_found" ] || return 0
+  if [ -n "$_target_root" ]; then
+    python3 -I "$_al_script" stop-summary --repo "$_target_root" --cwd "${SESSION_CWD:-$_target_root}" \
+      --session-id "$_sid" --max-chars 350 2>/dev/null || true
+  else
+    python3 -I "$_al_script" stop-summary --cwd "$SESSION_CWD" \
+      --session-id "$_sid" --max-chars 350 2>/dev/null || true
   fi
   return 0
 }

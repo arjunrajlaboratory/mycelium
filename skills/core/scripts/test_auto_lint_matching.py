@@ -16,10 +16,14 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
+import os
+import random
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -323,3 +327,225 @@ def test_legacy_state_keeps_only_the_findings_the_agent_was_shown(repo: Path) ->
     _write(script, lines)
     assert _edit(repo, script)["hook_output"] is None
     assert _active_lines(repo) == [3]
+
+
+# ---- A short or failed append never loses a row, and a torn line never spoils the log -----------
+
+
+class _ShortWriteOs:
+    """`os` for auto_lint, whose `write` takes at most `chunk` bytes, then fails after `fail_after` calls."""
+
+    def __init__(self, chunk: int, fail_after: int | None = None) -> None:
+        self.chunk = chunk
+        self.fail_after = fail_after
+        self.calls = 0
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(os, name)
+
+    def write(self, fd: int, data: bytes) -> int:
+        self.calls += 1
+        if self.fail_after is not None and self.calls > self.fail_after:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return os.write(fd, bytes(data)[: self.chunk])
+
+
+def _tolerant_rows(repo: Path) -> tuple[list[dict], list[str]]:
+    """The log's rows, and the lines that do not parse (as readers skip them)."""
+    rows: list[dict] = []
+    bad: list[str] = []
+    p = _sdir(repo) / "auto-lint-events.jsonl"
+    for raw in p.read_text(encoding="utf-8").splitlines():
+        if not raw.strip():
+            continue
+        try:
+            rows.append(json.loads(raw))
+        except ValueError:
+            bad.append(raw)
+    return rows, bad
+
+
+def test_short_writes_are_continued_until_every_row_is_appended(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script = _commit(repo, ["import pandas as pd", "x = 1"])
+    _write(script, ["import pandas as pd", FLAGGED, "x = 1"])
+    with monkeypatch.context() as m:
+        m.setattr(al, "os", _ShortWriteOs(chunk=7))
+        _edit(repo, script)
+        al.record_stop_summary(repo, SID)
+    rows, bad = _tolerant_rows(repo)
+    assert bad == []
+    assert [r["event"] for r in rows] == ["flagged", "unresolved_at_stop"]
+    state = json.loads((_sdir(repo) / "auto-lint-state.json").read_text(encoding="utf-8"))
+    assert al._OUTBOX not in state
+
+
+def test_a_partial_append_keeps_the_outbox_and_the_retry_starts_a_fresh_line(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import adaptive_health as ah
+
+    script = _commit(repo, ["import pandas as pd", "x = 1"])
+    _write(script, ["import pandas as pd", FLAGGED, "x = 1"])
+    _edit(repo, script)
+    with monkeypatch.context() as m:
+        # Half of the Stop row reaches the log, then the disk is full.
+        m.setattr(al, "os", _ShortWriteOs(chunk=40, fail_after=1))
+        al.record_stop_summary(repo, SID)
+    state = json.loads((_sdir(repo) / "auto-lint-state.json").read_text(encoding="utf-8"))
+    assert [r["event"] for r in state[al._OUTBOX]] == ["unresolved_at_stop"]
+
+    al.record_stop_summary(repo, SID)  # the retry
+    rows, bad = _tolerant_rows(repo)
+    assert len(bad) == 1  # the torn fragment, alone on its line
+    assert [(r["event"], r.get("line")) for r in rows] == [
+        ("flagged", None),
+        ("unresolved_at_stop", 2),
+    ]
+    state = json.loads((_sdir(repo) / "auto-lint-state.json").read_text(encoding="utf-8"))
+    assert al._OUTBOX not in state
+    r = ah.build_adaptive_health(repo)["auto_lint"]["per_rule"][RULE]
+    assert r["unresolved_at_stop"] == 1
+
+
+# ---- Matching never builds every pair of repeated findings ---------------------------------------
+
+
+def _reference_match(
+    prior: list[dict], current: list[dict], *, movable: set[int]
+) -> dict[int, int]:
+    """The matcher before indexing: every eligible pair, sorted, taken greedily."""
+    matched: dict[int, int] = {}
+    used: set[int] = set()
+
+    def ctx_same(pf: dict, cf: dict, ci: int) -> bool:
+        return bool(pf.get("ctx_hash")) and pf.get("ctx_hash") == cf.get("ctx_hash")
+
+    def text_same(pf: dict, cf: dict) -> bool:
+        return bool(pf.get("line_hash")) and pf.get("line_hash") == cf.get("line_hash")
+
+    def in_place(pf: dict, cf: dict, ci: int) -> bool:
+        return text_same(pf, cf) and pf["line"] == cf["line"]
+
+    def moved(pf: dict, cf: dict, ci: int) -> bool:
+        return ci in movable and text_same(pf, cf)
+
+    def edited(pf: dict, cf: dict, ci: int) -> bool:
+        return ci in movable and pf["line"] == cf["line"]
+
+    for same in (ctx_same, in_place, moved, edited):
+        pairs = sorted(
+            (abs(pf["line"] - cf["line"]), pi, ci)
+            for pi, pf in enumerate(prior)
+            if pi not in matched
+            for ci, cf in enumerate(current)
+            if ci not in used and cf["rule"] == pf["rule"] and same(pf, cf, ci)
+        )
+        for _, pi, ci in pairs:
+            if pi in matched or ci in used:
+                continue
+            matched[pi] = ci
+            used.add(ci)
+    return matched
+
+
+def _random_findings(rng: random.Random, n: int) -> list[dict]:
+    return [
+        {
+            "line": rng.randint(1, 12),
+            "rule": rng.choice("ab"),
+            "msg": "m",
+            "line_hash": rng.choice(["", "h1", "h2"]),
+            "ctx_hash": rng.choice(["", "c1", "c2", "c3"]),
+        }
+        for _ in range(n)
+    ]
+
+
+def test_indexed_matching_takes_the_same_pairs_as_the_exhaustive_one() -> None:
+    rng = random.Random(20261207)
+    for _ in range(3000):
+        prior = _random_findings(rng, rng.randint(0, 9))
+        current = _random_findings(rng, rng.randint(0, 9))
+        movable = {ci for ci in range(len(current)) if rng.random() < 0.5}
+        got, used = al._match_findings_one_to_one(prior, current, movable=movable)
+        want = _reference_match(prior, current, movable=movable)
+        assert got == want, (prior, current, movable)
+        assert used == set(want.values())
+
+
+def test_thousands_of_repeated_findings_reconcile_quickly() -> None:
+    """5,000 identical flagged statements, all moved: no pair list of 25 million entries."""
+    n = 5000
+
+    def finding(line: int) -> dict:
+        return {"line": line, "rule": RULE, "msg": "m", "line_hash": "same", "ctx_hash": "same"}
+
+    prior = [finding(i) for i in range(1, n + 1)]
+    current = [finding(i) for i in range(n // 2 + 1, n // 2 + n + 1)]
+    started = time.monotonic()
+    outcome = al._reconcile_prior_findings(
+        prior,
+        current,
+        [],
+        movable=set(range(n)),
+        lines=["df = pd.merge(a, b)"] * (n + n // 2),
+        relpath="analysis.py",
+        session_id=SID,
+        now_iso="t",
+    )
+    elapsed = time.monotonic() - started
+    assert elapsed < 5.0, elapsed
+    assert len(outcome.surviving) == n and outcome.events == []
+
+
+# ---- Two findings on one line are two findings ---------------------------------------------------
+
+CHAINED = "df = pd.merge(a, b).merge(c)"
+CHAINED_FIXED = "df = pd.merge(a, b, validate='1:1').merge(c, validate='1:1')"
+
+# Like scilintr on a chained merge: one finding per unvalidated merge call, same line.
+_TWO_PER_LINE = """#!/bin/sh
+grep -n 'pd.merge(a, b).merge(c)$' "$1" | while IFS=: read n rest; do
+  echo "$1:$n:6: [unchecked-merge] merge without validate"
+  echo "$1:$n:20: [unchecked-merge] merge without validate"
+done
+grep -q 'pd.merge(a, b).merge(c)$' "$1" && exit 1
+exit 0
+"""
+
+
+def test_two_findings_on_one_line_each_get_an_outcome(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import adaptive_health as ah
+
+    linter = tmp_path / "two_per_line"
+    linter.write_text(_TWO_PER_LINE, encoding="utf-8")
+    linter.chmod(0o755)
+    monkeypatch.setenv("MYCELIUM_SCILINTR_BIN", str(linter))
+
+    script = _commit(repo, ["import pandas as pd", "x = 1"])
+    _write(script, ["import pandas as pd", CHAINED, "x = 1"])
+    assert _edit(repo, script)["flagged_count"] == 2
+    assert _active_lines(repo) == [2, 2]
+
+    assert al.record_stop_summary(repo, SID)["unresolved_count"] == 2
+    assert _outcomes(repo) == [("unresolved_at_stop", 2), ("unresolved_at_stop", 2)]
+    assert al.record_stop_summary(repo, SID)["unresolved_count"] == 0
+
+    # Both move down a line: neither is shown again nor reported again.
+    _write(script, ["# header", "import pandas as pd", CHAINED, "x = 1"])
+    assert _edit(repo, script)["hook_output"] is None
+    assert _flag_count(repo) == 2
+    assert al.record_stop_summary(repo, SID)["unresolved_count"] == 0
+    assert len(_outcomes(repo)) == 2
+
+    _write(script, ["# header", "import pandas as pd", CHAINED_FIXED, "x = 1"])
+    _edit(repo, script)
+    fixed = [e for e in _events(repo) if e["event"] == "resolved_fixed"]
+    assert [(e["line"], e.get("supersedes_stop")) for e in fixed] == [(3, True), (3, True)]
+    # Both fixes supersede their Stop reports, so neither counts as left unresolved.
+    r = ah.build_adaptive_health(repo)["auto_lint"]["per_rule"][RULE]
+    assert (r["fixed"], r["unresolved_at_stop"]) == (2, 0)

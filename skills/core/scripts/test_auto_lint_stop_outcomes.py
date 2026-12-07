@@ -310,7 +310,7 @@ def test_unknown_worktree_content_relints_instead_of_guessing(
     flagged: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo, _ = flagged
-    monkeypatch.setattr(al, "_git_blob_of_worktree", lambda root, rel: None)
+    monkeypatch.setattr(al, "_git_blob_of_worktree", lambda root, rel, **_k: None)
     res = al.record_stop_summary(repo, SID)
     assert res["unresolved_count"] == 1
     assert _stop_kinds(repo) == ["unresolved_at_stop"]
