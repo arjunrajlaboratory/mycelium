@@ -142,8 +142,7 @@ def test_slow_lint_summary_in_one_root_never_defers_another_roots_stop(two_roots
     assert stop_checks == [str(r) for r in roots]
     assert [(r, s, st) for r, s, st, _ in summaries] == [(roots[0], APP_CID, ["accepted", "accepted"])]
     deadline = summaries[0][3]
-    if deadline is not None:  # passed down only where auto_lint accepts one
-        assert deadline <= 1000.0 + app_ag.APP_STOP_BUDGET_SECONDS
+    assert deadline is not None and deadline <= 1000.0 + app_ag.APP_STOP_BUDGET_SECONDS
 
 
 def test_lint_summary_is_skipped_when_no_stop_budget_remains(two_roots, monkeypatch):
@@ -159,7 +158,8 @@ def test_lint_summary_is_skipped_when_no_stop_budget_remains(two_roots, monkeypa
 
     def slow_stop_check(name, data, root, plugin, **kw):
         if name == "mycelium-stop-check.sh" and Path(root) == roots[-1]:
-            clock[0] += app_ag.APP_STOP_BUDGET_SECONDS - 1  # finalization used nearly all of it
+            # finalization leaves less than the minimum a summary needs
+            clock[0] += app_ag.APP_STOP_BUDGET_SECONDS - app_ag.STOP_LINT_MIN_SECONDS / 2
         return original(name, data, root, plugin, **kw)
 
     monkeypatch.setattr(app_ag, "run_hook", slow_stop_check)

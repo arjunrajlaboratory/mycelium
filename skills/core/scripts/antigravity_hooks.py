@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import contextvars
 import hashlib
-import inspect
 import json
 import os
 from pathlib import Path
@@ -165,7 +164,6 @@ APP_RECOVERY_OBSERVE_MIN_SECONDS = 1  # one edit observation (a few hashes, no w
 # the summary takes that deadline, or else its whole own bound (its lint budget plus this
 # state-lock wait). Otherwise it is skipped and the findings stay open for a later Stop.
 STOP_LINT_MIN_SECONDS = 1.0
-STOP_LINT_LOCK_SECONDS = 3.0
 ACTIVITY_HOOK = "mycelium-activity-tracker.sh"
 # Set only by this adapter, only for its Stop-recovery batch. The shared tracker
 # chooses batch mode from this flag plus the App host, never from payload text.
@@ -1192,22 +1190,16 @@ def run_stop_lint_summaries(jobs, deadline):
         return
     try:
         import auto_lint as _al
-        try:
-            takes_deadline = "deadline" in inspect.signature(_al.record_stop_summary).parameters
-        except (TypeError, ValueError):
-            takes_deadline = False
-        need = STOP_LINT_MIN_SECONDS if takes_deadline else (
-            float(getattr(_al, "LINT_BUDGET_SECONDS", 10.0)) + STOP_LINT_LOCK_SECONDS)
     except Exception:
         return
     for root, sid in jobs:
-        if deadline is not None and deadline - time.monotonic() < need:
+        if deadline is not None and deadline - time.monotonic() < STOP_LINT_MIN_SECONDS:
             print("Mycelium auto-lint Stop summary skipped: no Stop time left; "
                   "its findings stay open for the next Stop", file=sys.stderr)
             return
         try:
-            kw = {"deadline": deadline} if takes_deadline and deadline is not None else {}
-            summary = (_al.record_stop_summary(root, sid, **kw) or {}).get("summary_line") or ""
+            summary = (_al.record_stop_summary(root, sid, deadline=deadline) or {}).get(
+                "summary_line") or ""
             if summary:
                 print(summary, file=sys.stderr)
         except Exception:

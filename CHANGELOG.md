@@ -322,6 +322,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Auto-lint stays inside its time budget and keeps every finding apart.**
+  Git work for revert detection no longer runs after the hook's budget is
+  spent: files not reached are recorded as unmeasured (`timeout`) and their
+  findings stay open, and `record_stop_summary` takes a caller deadline and
+  does nothing when none is left. Outcome rows are written in full or kept
+  queued, and a torn line from a failed write no longer corrupts the next
+  row. Matching thousands of identical flagged statements is O(n log n)
+  instead of quadratic. Two findings of one rule on one line, such as a
+  chained `merge`, are tracked and reported separately. Stop finds the
+  records the edit hook wrote when `MYCELIUM_STATE_DIR` is set or the
+  session works in a subproject with its own `.living/` (`stop-summary`
+  takes `--cwd`).
+- **Antigravity runs telemetry only after required work, inside the shared
+  budget.** The auto-lint Stop summary runs once every workspace root's Stop
+  work is saved, with what is left of the shared Stop budget, so a slow
+  linter in one root can no longer defer another root's finalization; a
+  summary that does not fit is skipped and its findings stay open.
+  PreInvocation lint of edits whose callback was missed also stays inside
+  the startup budget. The noisy-rule alert cancels a Stop's "ignored" row
+  only with a later outcome for the same file and rule, never when the byte
+  cap dropped the original row. Tag parsing ignores `Tags:` lines in
+  indented code and HTML comments, so a documented example no longer
+  replaces an entry's tags. Malformed hardening-queue records are ignored
+  instead of failing the refresh or matching the wrong item.
 - **Auto-lint follows each finding by its content, and never loses an
   outcome.** A finding is tracked through edits by its line together with
   the lines either side, so an identical line elsewhere in the file can no
