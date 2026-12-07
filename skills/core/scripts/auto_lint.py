@@ -33,6 +33,7 @@ import sys
 import tempfile
 import time
 from typing import Any
+import uuid
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
@@ -608,10 +609,33 @@ def _line_in_intervals(line: int, intervals: list[tuple[int, int]]) -> bool:
     return any(lo <= line <= hi for lo, hi in intervals)
 
 
-def _line_context_hash(lines: list[str], line_no: int) -> str:
-    """Sha256 (16 hex chars) of the stripped flagged line for shift-resilient dedupe."""
-    snippet = lines[line_no - 1].strip() if 1 <= line_no <= len(lines) else ""
+def _touched_indices(
+    findings: list[dict[str, Any]], tracked: bool, intervals: list[tuple[int, int]]
+) -> set[int]:
+    """Indices of findings on lines the session changed (all of an untracked file)."""
+    if not tracked:
+        return set(range(len(findings)))
+    return {ci for ci, f in enumerate(findings) if _line_in_intervals(int(f["line"]), intervals)}
+
+
+def _short_hash(snippet: str) -> str:
     return hashlib.sha256(snippet.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
+def _line_hash(lines: list[str], line_no: int) -> str:
+    """Hash of the stripped flagged line alone: its text, wherever it is."""
+    return _short_hash(lines[line_no - 1].strip() if 1 <= line_no <= len(lines) else "")
+
+
+def _context_hash(lines: list[str], line_no: int) -> str:
+    """Hash of the stripped flagged line and one line either side.
+
+    The same formula keyed findings before outcome tracking (state without a
+    `version`), so a migrated finding's old `line_hash` is its `ctx_hash`.
+    """
+    lo = max(0, line_no - 2)
+    hi = min(len(lines), line_no + 1)
+    return _short_hash("\n".join(ln.strip() for ln in lines[lo:hi]))
 
 
 def _has_waiver_near(lines: list[str], prev_line: int) -> bool:
@@ -695,7 +719,8 @@ def _lint_file(
                 "line": line_no,
                 "rule": rule,
                 "msg": msg,
-                "line_hash": _line_context_hash(lines, line_no),
+                "line_hash": _line_hash(lines, line_no),
+                "ctx_hash": _context_hash(lines, line_no),
             }
         )
     if proc.returncode == 1 and not findings:
@@ -848,15 +873,26 @@ def _resolve_state_dir(repo_root: Path, session_id: str) -> tuple[Path | None, b
         return None, False
 
 
+# 2: `active_findings` holds only the session's findings (flagged on changed lines, and
+# what they became), each with a `ctx_hash`; rows not yet appended wait in the outbox.
+STATE_VERSION = 2
+_OUTBOX = "event_outbox"
+
+
+def _empty_state() -> dict[str, Any]:
+    return {"version": STATE_VERSION, "files": {}, "updated_at": ""}
+
+
 def _load_state(state_path: Path) -> dict[str, Any]:
     if not state_path.exists() or _safe_is_symlink(state_path):
-        return {"files": {}, "updated_at": ""}
+        return _empty_state()
     try:
         raw = json.loads(state_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {"files": {}, "updated_at": ""}
+        return _empty_state()
     if not isinstance(raw, dict):
-        return {"files": {}, "updated_at": ""}
+        return _empty_state()
+    versioned = isinstance(raw.get("version"), int) and not isinstance(raw.get("version"), bool)
     files_raw = raw.get("files")
     files: dict[str, dict[str, Any]] = {}
     if isinstance(files_raw, dict):
@@ -869,24 +905,27 @@ def _load_state(state_path: Path) -> dict[str, Any]:
                     "rule": str(f["rule"]),
                     "msg": str(f.get("msg", "")),
                     "line_hash": str(f.get("line_hash", "")),
+                    "ctx_hash": str(f.get("ctx_hash", "")),
                 }
                 for f in (rec.get("active_findings") or [])
                 if isinstance(f, dict) and isinstance(f.get("line"), int) and f.get("rule")
             ]
-            emitted = [
-                [str(k[0]), int(k[1]), str(k[2])]
-                for k in (rec.get("emitted_keys") or [])
-                if isinstance(k, list)
-                and len(k) == 3
-                and isinstance(k[1], int)
-            ]
-            stop_reported = [
-                [str(k[0]), int(k[1]), str(k[2])]
-                for k in (rec.get("stop_reported_keys") or [])
-                if isinstance(k, list)
-                and len(k) == 3
-                and isinstance(k[1], int)
-            ]
+            emitted = [list(k) for k in _parse_key_list(rec.get("emitted_keys"))]
+            stop_reported = [list(k) for k in _parse_key_list(rec.get("stop_reported_keys"))]
+            if not versioned and "stop_reported_keys" not in rec:
+                # Written before outcome tracking: `active_findings` held every unwaived
+                # finding of an edited file, and `line_hash` hashed the line with one
+                # line either side. Only the findings the agent was shown are the
+                # session's; their old hash is the context hash, their line hash unknown.
+                shown = Counter(_parse_key_list(emitted))
+                kept = []
+                for f in active:
+                    key = (f["rule"], f["line"], f["line_hash"])
+                    if shown[key] > 0:
+                        shown[key] -= 1
+                        kept.append(dict(f, ctx_hash=f["line_hash"], line_hash=""))
+                active = kept
+                emitted = [[f["rule"], f["line"], ""] for f in active]
             files[rel] = {
                 "active_findings": active,
                 "emitted_keys": emitted,
@@ -895,7 +934,18 @@ def _load_state(state_path: Path) -> dict[str, Any]:
             for opt in ("stop_unmeasured", "base_blob"):
                 if isinstance(rec.get(opt), str):
                     files[rel][opt] = rec[opt]
-    return {"files": files, "updated_at": str(raw.get("updated_at", ""))}
+    state = _empty_state()
+    state["files"] = files
+    state["updated_at"] = str(raw.get("updated_at", ""))
+    outbox_raw = raw.get(_OUTBOX)
+    outbox = [
+        r
+        for r in (outbox_raw if isinstance(outbox_raw, list) else [])
+        if isinstance(r, dict) and isinstance(r.get("event_id"), str)
+    ]
+    if outbox:
+        state[_OUTBOX] = outbox
+    return state
 
 
 def _append_events(events_path: Path, rows: list[dict[str, Any]]) -> None:
@@ -909,6 +959,71 @@ def _append_events(events_path: Path, rows: list[dict[str, Any]]) -> None:
         os.write(fd, text.encode("utf-8"))
     finally:
         os.close(fd)
+
+
+def _delivered_event_ids(events_path: Path, wanted: set[str]) -> set[str]:
+    """Which of `wanted` the events log already holds (raises OSError if it cannot be read)."""
+    found: set[str] = set()
+    try:
+        text = events_path.read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return found
+    for raw in text.splitlines():
+        if '"event_id"' not in raw:
+            continue
+        try:
+            row = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and row.get("event_id") in wanted:
+            found.add(row["event_id"])
+    return found
+
+
+def _save_state_and_events(
+    state_path: Path,
+    events_path: Path,
+    state: dict[str, Any],
+    rows: list[dict[str, Any]],
+    *,
+    root: Path,
+) -> None:
+    """Replace the state and append `rows`, so that no outcome row is lost or doubled.
+
+    The rows are saved in the state's outbox in the same replacement that records
+    their outcomes, then appended, then cleared from the outbox. A failed append
+    leaves them in the outbox for the next run (edit or Stop) to append; a failed
+    clear leaves rows that are already in the log, which the next run finds by
+    `event_id` and drops. Raises OSError only when the state itself was not replaced.
+    Caller holds the state lock.
+    """
+    pending: list[dict[str, Any]] = list(state.get(_OUTBOX) or [])
+    deliverable = True
+    if pending:
+        try:
+            done = _delivered_event_ids(events_path, {r["event_id"] for r in pending})
+            pending = [r for r in pending if r["event_id"] not in done]
+        except OSError:
+            deliverable = False  # cannot tell what was appended: keep everything queued
+    batch = uuid.uuid4().hex[:12]
+    pending.extend(dict(r, event_id=f"{batch}-{i}") for i, r in enumerate(rows))
+    state["version"] = STATE_VERSION
+    if pending:
+        state[_OUTBOX] = pending
+    else:
+        state.pop(_OUTBOX, None)
+    atomic_write_text(state_path, json.dumps(state, indent=2) + "\n", root=root)
+    if not pending or not deliverable:
+        return
+    try:
+        _append_events(events_path, pending)
+    except OSError:
+        return  # still in the saved outbox: the next run appends them
+    state.pop(_OUTBOX, None)
+    try:
+        atomic_write_text(state_path, json.dumps(state, indent=2) + "\n", root=root)
+    except OSError:
+        pass  # appended and carrying ids: the next run sees them in the log and drops them
 
 
 def _finding_key(f: dict[str, Any]) -> tuple[str, int, str]:
@@ -928,59 +1043,68 @@ def _parse_key_list(raw_keys: Any) -> list[tuple[str, int, str]]:
     return parsed
 
 
-def _consume_matching_key(
-    pool: list[tuple[str, int, str]],
-    rule: str,
-    line_no: int,
-    line_hash: str,
-) -> tuple[str, int, str] | None:
-    """Pop one matching `(rule, line, line_hash)` token from `pool` (exact, line, then hash)."""
-    for idx, tok in enumerate(pool):
-        if tok == (rule, line_no, line_hash):
-            return pool.pop(idx)
-    for idx, tok in enumerate(pool):
-        if tok[0] == rule and tok[1] == line_no:
-            return pool.pop(idx)
-    if line_hash:
-        for idx, tok in enumerate(pool):
-            if tok[0] == rule and tok[2] == line_hash:
-                return pool.pop(idx)
-    return None
+def _take_key(pool: Counter, key: tuple[str, int, str]) -> bool:
+    """Remove one `key` from `pool`; whether there was one."""
+    if pool[key] > 0:
+        pool[key] -= 1
+        return True
+    return False
 
 
 def _match_findings_one_to_one(
     prior: list[dict[str, Any]],
     current: list[dict[str, Any]],
+    *,
+    movable: set[int],
 ) -> tuple[dict[int, int], set[int]]:
-    """Match prior findings to current findings 1-to-1 by `(rule, line)` then `(rule, line_hash)`."""
+    """Match prior findings to current ones 1-to-1, content first, position last.
+
+    Each pass pairs only findings of the same rule, nearest line first:
+
+    1. the flagged line and the lines either side are unchanged (`ctx_hash`), wherever
+       the finding moved;
+    2. the flagged line is unchanged and still on the same line number;
+    3. the flagged line is unchanged, on a line the session changed (`movable`
+       indices of `current`): the agent edited beside it and it moved;
+    4. the same line number, on a line the session changed: its text was edited in
+       place without fixing it.
+
+    Passes 3 and 4 never pair a prior finding with an untouched current one, so an
+    identical committed line elsewhere in the file cannot take over the agent's
+    finding, and a finding that moved onto a removed finding's line is matched by
+    its own content before position is tried.
+    """
     matched: dict[int, int] = {}
     used_cur: set[int] = set()
 
-    for pi, pf in enumerate(prior):
-        p_rule = str(pf["rule"])
-        p_line = int(pf["line"])
-        for ci, cf in enumerate(current):
-            if ci in used_cur:
-                continue
-            if str(cf["rule"]) == p_rule and int(cf["line"]) == p_line:
-                matched[pi] = ci
-                used_cur.add(ci)
-                break
+    def ctx_same(pf: dict[str, Any], cf: dict[str, Any], ci: int) -> bool:
+        return bool(pf.get("ctx_hash")) and pf.get("ctx_hash") == cf.get("ctx_hash")
 
-    for pi, pf in enumerate(prior):
-        if pi in matched:
-            continue
-        p_rule = str(pf["rule"])
-        p_hash = str(pf.get("line_hash", ""))
-        if not p_hash:
-            continue
-        for ci, cf in enumerate(current):
-            if ci in used_cur:
+    def text_same(pf: dict[str, Any], cf: dict[str, Any]) -> bool:
+        return bool(pf.get("line_hash")) and pf.get("line_hash") == cf.get("line_hash")
+
+    def line_same_in_place(pf: dict[str, Any], cf: dict[str, Any], ci: int) -> bool:
+        return text_same(pf, cf) and int(pf["line"]) == int(cf["line"])
+
+    def line_same_moved(pf: dict[str, Any], cf: dict[str, Any], ci: int) -> bool:
+        return ci in movable and text_same(pf, cf)
+
+    def edited_in_place(pf: dict[str, Any], cf: dict[str, Any], ci: int) -> bool:
+        return ci in movable and int(pf["line"]) == int(cf["line"])
+
+    for same in (ctx_same, line_same_in_place, line_same_moved, edited_in_place):
+        pairs = sorted(
+            (abs(int(pf["line"]) - int(cf["line"])), pi, ci)
+            for pi, pf in enumerate(prior)
+            if pi not in matched
+            for ci, cf in enumerate(current)
+            if ci not in used_cur and str(cf["rule"]) == str(pf["rule"]) and same(pf, cf, ci)
+        )
+        for _, pi, ci in pairs:
+            if pi in matched or ci in used_cur:
                 continue
-            if str(cf["rule"]) == p_rule and str(cf.get("line_hash", "")) == p_hash:
-                matched[pi] = ci
-                used_cur.add(ci)
-                break
+            matched[pi] = ci
+            used_cur.add(ci)
 
     return matched, used_cur
 
@@ -998,7 +1122,7 @@ def _withdrawn_events(
     Neither fixed nor left behind: its own outcome. `supersedes_stop` marks a finding
     an earlier Stop already reported as unresolved.
     """
-    reported_pool = _parse_key_list(raw_reported_keys)
+    reported_pool = Counter(_parse_key_list(raw_reported_keys))
     rows: list[dict[str, Any]] = []
     for f in active:
         ev: dict[str, Any] = {
@@ -1010,9 +1134,7 @@ def _withdrawn_events(
             "line": int(f["line"]),
             "msg": str(f.get("msg", "")),
         }
-        if _consume_matching_key(
-            reported_pool, str(f["rule"]), int(f["line"]), str(f.get("line_hash", ""))
-        ) is not None:
+        if _take_key(reported_pool, _finding_key(f)):
             ev["supersedes_stop"] = True
         rows.append(ev)
     return rows
@@ -1023,80 +1145,62 @@ def _reconcile_prior_findings(
     current: list[dict[str, Any]],
     raw_reported_keys: Any,
     *,
+    raw_emitted_keys: Any = (),
+    movable: set[int],
     lines: list[str],
     relpath: str,
     session_id: str,
     now_iso: str,
-) -> tuple[list[dict[str, Any]], set[int], set[tuple[str, int, str]], list[dict[str, Any]]]:
-    """Reconcile prior findings and `stop_reported_keys` against `current` 1-to-1."""
-    matched, used_cur = _match_findings_one_to_one(prior, current)
-    reported_pool = _parse_key_list(raw_reported_keys)
+) -> tuple[
+    list[dict[str, Any]],
+    set[int],
+    set[tuple[str, int, str]],
+    list[dict[str, Any]],
+    set[tuple[str, int, str]],
+]:
+    """Reconcile prior findings against `current` 1-to-1.
+
+    Returns `(surviving, matched_current_indices, reported_keys, events, emitted_keys)`.
+    A prior finding's keys are the ones it was stored under, so whether it was shown
+    to the agent (`emitted_keys`) or reported at a Stop (`stop_reported_keys`) moves
+    through the match to the current finding it became, under that finding's key.
+    """
+    matched, used_cur = _match_findings_one_to_one(prior, current, movable=movable)
+    reported_pool = Counter(_parse_key_list(raw_reported_keys))
+    emitted_pool = Counter(_parse_key_list(raw_emitted_keys))
     retained_reported: set[tuple[str, int, str]] = set()
+    retained_emitted: set[tuple[str, int, str]] = set()
     surviving: list[dict[str, Any]] = []
-    unresolved_prior: list[dict[str, Any]] = []
+    events: list[dict[str, Any]] = []
 
     for pi, pf in enumerate(prior):
+        key = _finding_key(pf)
+        was_reported = _take_key(reported_pool, key)
+        was_emitted = _take_key(emitted_pool, key)
         ci = matched.get(pi)
         if ci is not None:
             cf = current[ci]
             surviving.append(cf)
-            tok = _consume_matching_key(
-                reported_pool,
-                str(pf["rule"]),
-                int(pf["line"]),
-                str(pf.get("line_hash", "")),
-            )
-            if tok is None:
-                tok = _consume_matching_key(
-                    reported_pool,
-                    str(cf["rule"]),
-                    int(cf["line"]),
-                    str(cf.get("line_hash", "")),
-                )
-            if tok is not None:
+            if was_reported:
                 retained_reported.add(_finding_key(cf))
-        else:
-            unresolved_prior.append(pf)
-
-    events: list[dict[str, Any]] = []
-    for pf in unresolved_prior:
-        p_rule = str(pf["rule"])
+            if was_emitted:
+                retained_emitted.add(_finding_key(cf))
+            continue
         p_line = int(pf["line"])
-        p_hash = str(pf.get("line_hash", ""))
-        waived = _has_waiver_near(lines, p_line)
-        was_stop_reported = (
-            _consume_matching_key(reported_pool, p_rule, p_line, p_hash) is not None
-        )
         ev: dict[str, Any] = {
             "ts": now_iso,
             "session_id": session_id or "shared",
-            "event": "resolved_waived" if waived else "resolved_fixed",
+            "event": "resolved_waived" if _has_waiver_near(lines, p_line) else "resolved_fixed",
             "relpath": relpath,
-            "rule": p_rule,
+            "rule": str(pf["rule"]),
             "line": p_line,
             "msg": str(pf.get("msg", "")),
         }
-        if was_stop_reported:
+        if was_reported:
             ev["supersedes_stop"] = True
         events.append(ev)
 
-    return surviving, used_cur, retained_reported, events
-
-
-def _prune_keys_against_findings(
-    raw_keys: Any,
-    findings: list[dict[str, Any]],
-) -> set[tuple[str, int, str]]:
-    """Retain keys 1-to-1 corresponding to `findings`, normalized to current keys."""
-    pool = _parse_key_list(raw_keys)
-    kept: set[tuple[str, int, str]] = set()
-    for f in findings:
-        tok = _consume_matching_key(
-            pool, str(f["rule"]), int(f["line"]), str(f.get("line_hash", ""))
-        )
-        if tok is not None:
-            kept.add(_finding_key(f))
-    return kept
+    return surviving, used_cur, retained_reported, events, retained_emitted
 
 
 def _format_file_block(
@@ -1282,16 +1386,9 @@ def run_auto_lint(
             )
             continue
 
-        if tracked:
-            touched = (
-                [f for f in all_findings if _line_in_intervals(f["line"], intervals)]
-                if intervals
-                else []
-            )
-            scoped_mode = "diff"
-        else:
-            touched = list(all_findings)
-            scoped_mode = "untracked"
+        touched_idx = _touched_indices(all_findings, tracked, intervals)
+        touched = [all_findings[ci] for ci in sorted(touched_idx)]
+        scoped_mode = "diff" if tracked else "untracked"
 
         analyzed.append(
             {
@@ -1299,6 +1396,7 @@ def run_auto_lint(
                 "lines": lines,
                 "all_findings": all_findings,
                 "touched": touched,
+                "touched_idx": touched_idx,
                 "scoped_mode": scoped_mode,
                 "had_changes": (not tracked) or bool(intervals),
             }
@@ -1328,13 +1426,12 @@ def run_auto_lint(
             lines = item["lines"]
             all_findings = item["all_findings"]
             touched = item["touched"]
+            touched_idx = item["touched_idx"]
             scoped_mode = item["scoped_mode"]
             had_changes = item["had_changes"]
 
             prev_rec = state["files"].get(relpath) or {}
             prev_active: list[dict[str, Any]] = prev_rec.get("active_findings") or []
-            prev_emitted_set = set(_parse_key_list(prev_rec.get("emitted_keys")))
-            current_all_keys = {_finding_key(f) for f in all_findings}
 
             # An edit that puts the file back to the committed content its open findings
             # were raised against is a revert, not a fix (as at Stop).
@@ -1342,6 +1439,7 @@ def run_auto_lint(
             if base_blob and _git_blob_of_worktree(repo_root, relpath) == base_blob:
                 matched_cur_indices: set[int] = set()
                 retained_stop_reported: set[tuple[str, int, str]] = set()
+                retained_emitted: set[tuple[str, int, str]] = set()
                 res_events = _withdrawn_events(
                     prev_active,
                     prev_rec.get("stop_reported_keys"),
@@ -1350,23 +1448,29 @@ def run_auto_lint(
                     now_iso=now_iso,
                 )
             else:
-                # Resolution tracking against session-scoped findings on relpath (1-to-1)
-                _, matched_cur_indices, retained_stop_reported, res_events = (
-                    _reconcile_prior_findings(
+                # Resolution tracking against session-scoped findings on relpath (1-to-1).
+                # A finding already shown keeps that through the match, so one that
+                # only moved is not flagged again.
+                (
+                    _,
+                    matched_cur_indices,
+                    retained_stop_reported,
+                    res_events,
+                    retained_emitted,
+                ) = _reconcile_prior_findings(
                         prev_active,
                         all_findings,
                         prev_rec.get("stop_reported_keys"),
+                        raw_emitted_keys=prev_rec.get("emitted_keys"),
+                        movable=touched_idx,
                         lines=lines,
                         relpath=relpath,
                         session_id=session_id,
                         now_iso=now_iso,
-                    )
                 )
             run_events.extend(res_events)
 
-            new_touched = [
-                f for f in touched if _finding_key(f) not in prev_emitted_set
-            ]
+            new_touched = [f for f in touched if _finding_key(f) not in retained_emitted]
 
             if new_touched:
                 if scoped_mode == "untracked" and len(new_touched) > MAX_UNTRACKED_FINDINGS:
@@ -1399,14 +1503,12 @@ def run_auto_lint(
                     }
                 )
 
-            touched_keys = {_finding_key(f) for f in touched}
             scoped_active = [
                 f
                 for ci, f in enumerate(all_findings)
-                if _finding_key(f) in touched_keys or ci in matched_cur_indices
+                if ci in touched_idx or ci in matched_cur_indices
             ]
 
-            retained_emitted = prev_emitted_set & current_all_keys
             newly_emitted = {_finding_key(f) for f in new_touched}
             updated_emitted = sorted(retained_emitted | newly_emitted)
             new_rec: dict[str, Any] = {
@@ -1436,12 +1538,9 @@ def run_auto_lint(
             with durable_path_lock(state_path, root=repo_root, timeout=3.0):
                 fresh_state = _load_state(state_path)
                 blocks, all_events, total_flagged = _process_with_state(fresh_state)
-                atomic_write_text(
-                    state_path,
-                    json.dumps(fresh_state, indent=2) + "\n",
-                    root=repo_root,
+                _save_state_and_events(
+                    state_path, events_path, fresh_state, unmeasured + all_events, root=repo_root
                 )
-                _append_events(events_path, unmeasured + all_events)
         except (OSError, LockError):
             blocks, all_events, total_flagged = _process_with_state(existing_state)
     else:
@@ -1563,6 +1662,7 @@ def record_stop_summary(
                     )
                     still_active: list[dict[str, Any]] = []
                     reported_set: set[tuple[str, int, str]] = set()
+                    emitted_set: set[tuple[str, int, str]] = set()
                 else:
                     # Anything else (changed, committed, untracked, no baseline): lint the
                     # file again before ruling on any finding.
@@ -1572,8 +1672,17 @@ def record_stop_summary(
                     if ext not in cmd_cache:
                         cmd_cache[ext] = _resolve_linter_cmd(ext)
                     cmd_prefix = cmd_cache[ext]
+                    # Which lines the session changed, so that a finding is matched by its
+                    # text alone only on one of them (as at edit time).
+                    tracked, intervals, diff_failure = (
+                        _get_diff_intervals(resolved_root, relpath, deadline=deadline)
+                        if cmd_prefix is not None
+                        else (False, [], "")
+                    )
                     if cmd_prefix is None:
                         live_findings, unmeasured_reason = None, "linter_missing"
+                    elif diff_failure:
+                        live_findings, unmeasured_reason = None, diff_failure
                     elif time.monotonic() >= deadline:
                         live_findings, unmeasured_reason = None, "timeout"
                     else:
@@ -1587,14 +1696,18 @@ def record_stop_summary(
                             rec, relpath, unmeasured_reason or "linter_error", len(active)
                         )
                         continue
-                    still_active, _, reported_set, res_events = _reconcile_prior_findings(
-                        active,
-                        live_findings,
-                        rec.get("stop_reported_keys"),
-                        lines=lines,
-                        relpath=relpath,
-                        session_id=sid,
-                        now_iso=now_iso,
+                    still_active, _, reported_set, res_events, emitted_set = (
+                        _reconcile_prior_findings(
+                            active,
+                            live_findings,
+                            rec.get("stop_reported_keys"),
+                            raw_emitted_keys=rec.get("emitted_keys"),
+                            movable=_touched_indices(live_findings, tracked, intervals),
+                            lines=lines,
+                            relpath=relpath,
+                            session_id=sid,
+                            now_iso=now_iso,
+                        )
                     )
                     stop_events.extend(res_events)
                 if rec.pop("stop_unmeasured", None) is not None:
@@ -1625,22 +1738,15 @@ def record_stop_summary(
                 if next_reported != (rec.get("stop_reported_keys") or []):
                     rec["stop_reported_keys"] = next_reported
                     state_dirty = True
-                pruned_emitted = _prune_keys_against_findings(
-                    rec.get("emitted_keys"), still_active
-                )
-                next_emitted = [[r, ln, h] for r, ln, h in sorted(pruned_emitted)]
+                next_emitted = [[r, ln, h] for r, ln, h in sorted(emitted_set)]
                 if next_emitted != (rec.get("emitted_keys") or []):
                     rec["emitted_keys"] = next_emitted
                     state_dirty = True
-            if stop_events or state_dirty:
+            if stop_events or state_dirty or fresh_state.get(_OUTBOX):
                 fresh_state["updated_at"] = now_iso
-                atomic_write_text(
-                    state_path,
-                    json.dumps(fresh_state, indent=2) + "\n",
-                    root=resolved_root,
+                _save_state_and_events(
+                    state_path, events_path, fresh_state, stop_events, root=resolved_root
                 )
-                if stop_events:
-                    _append_events(events_path, stop_events)
     except (OSError, LockError, ValueError):
         return {"status": "lock_error", "unresolved_count": 0, "summary_line": ""}
 
