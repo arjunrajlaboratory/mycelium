@@ -968,3 +968,64 @@ def test_dismissal_is_pruned_once_its_learning_ships(tmp_path: Path) -> None:
     ).replace("after dropna.", "after dropna. Shipped: tests/test_cohort.py")
     learnings_path.write_text("# Learnings\n\n" + shipped + _DISMISS_B, encoding="utf-8")
     assert a_id not in hq.refresh_queue(repo)["dismissed"]
+
+
+# --- A malformed record in the queue file is ignored, never a crash ---
+
+
+@pytest.mark.parametrize("members", [7, "uc-abc", {"sid": "x"}, [3, None, ["nested"]]],
+                         ids=["number", "string", "object", "non-strings"])
+def test_malformed_member_stable_ids_in_a_dismissal_never_break_refresh(
+    tmp_path: Path, members: object
+) -> None:
+    """Regression: a dismissal whose member_stable_ids was not a list (a number, say) raised
+    TypeError out of refresh_queue; a string named one stable id per character."""
+    repo = _dismiss_repo(tmp_path, _DISMISS_A + _DISMISS_B)
+    res = hq.refresh_queue(repo, force=True)
+    a_id = next(it["id"] for it in res["items"] if it["title"].startswith("Dropna"))
+    assert hq.dismiss_item(repo, a_id)["ok"] is True
+    q = _queue_file(repo)
+    q["dismissed"][a_id]["member_stable_ids"] = members
+    q["dismissed"]["rc:hand-edited"] = {"member_stable_ids": members}
+    (repo / ".mycelium" / "hardening-queue.json").write_text(json.dumps(q), encoding="utf-8")
+
+    again = hq.refresh_queue(repo, force=True)
+    assert again["ok"] is True
+    # The field is ignored, not the dismissal: both are kept, and A stays dismissed.
+    assert {a_id, "rc:hand-edited"} <= set(again["dismissed"])
+    assert a_id not in {it["id"] for it in again["items"]}
+    assert again["total_pending"] == 1
+
+
+@pytest.mark.parametrize("members", [7, "uc-abc"], ids=["number", "string"])
+def test_malformed_member_lists_in_queue_items_never_break_lookup_or_summary(
+    tmp_path: Path, members: object
+) -> None:
+    repo = _dismiss_repo(tmp_path, _DISMISS_A + _DISMISS_B)
+    hq.refresh_queue(repo, force=True)
+    q = _queue_file(repo)
+    for it in q["items"]:
+        it["member_ids"] = members
+        it["member_stable_ids"] = members
+        it["source"] = "recurring_cluster"
+    (repo / ".mycelium" / "hardening-queue.json").write_text(json.dumps(q), encoding="utf-8")
+    # A substring of a malformed string member list matches no item.
+    assert hq.dismiss_item(repo, "abc")["ok"] is False
+    assert "MYCELIUM HARDENING QUEUE" in hq.format_summary_line(repo)
+
+
+def test_malformed_queue_records_never_break_undismiss_or_list(tmp_path: Path) -> None:
+    repo = _dismiss_repo(tmp_path, _DISMISS_A + _DISMISS_B)
+    res = hq.refresh_queue(repo, force=True)
+    a_id = next(it["id"] for it in res["items"] if it["title"].startswith("Dropna"))
+    assert hq.dismiss_item(repo, a_id)["ok"] is True
+    q = _queue_file(repo)
+    q["dismissed"][a_id]["member_ids"] = 7
+    q["dismissed"]["rc:other"] = {"member_ids": "L-77 L-78"}
+    q["items"].append("not a record")
+    (repo / ".mycelium" / "hardening-queue.json").write_text(json.dumps(q), encoding="utf-8")
+    listed = hq.list_items(repo, include_dismissed=True)
+    assert all(isinstance(it, dict) for it in listed["items"])
+    # A substring of a malformed member list names no dismissal.
+    assert hq.undismiss_item(repo, "L-77")["ok"] is False
+    assert hq.undismiss_item(repo, a_id)["ok"] is True

@@ -608,6 +608,36 @@ def test_bold_colon_tags_and_hardening_queue_shipped_count(tmp_path: Path) -> No
     assert uc_dates == ["2026-12-02", "2026-10-15"]
 
 
+def test_example_tag_bullets_in_code_or_comments_never_win_over_the_entry_tags(tmp_path: Path) -> None:
+    """Regression: the bullet form ``- **Tags:** x`` also matched inside a four-space-indented
+    code block, so a documented example won over the entry's real tag line below it."""
+    # The bullet forms the broadened matcher was for still parse, top level or nested.
+    assert gi.parse_tag_line("- **Tags:** foo, bar") == ["foo", "bar"]
+    assert gi.parse_tag_line("  - **Tags:** foo") == ["foo"]
+    assert gi.parse_tag_line("> **Tags**: foo") == ["foo"]
+    # An indented code block is an example, by spaces or by tab.
+    assert gi.parse_tag_line("    - **Tags:** example") == []
+    assert gi.parse_tag_line("\t**Tags**: example") == []
+
+    living = tmp_path / ".living"
+    living.mkdir()
+    learnings = living / "learnings.md"
+    learnings.write_text(
+        "# Learnings\n\n"
+        "### [2026-11-01] Tag entries like this\n"
+        "Write the field as:\n\n"
+        "    - **Tags:** example, placeholder\n\n"
+        "<!--\n"
+        "- **Tags:** commented, out\n"
+        "-->\n"
+        "- **Tags:** openalex, query-design\n"
+        "- **mitigation_type:** ambient-awareness\n",
+        encoding="utf-8",
+    )
+    assert gi.collect_entries(learnings, "learnings", "L")[0]["tags"] == ["openalex", "query-design"]
+    assert dr.collect_learning_records(learnings)[0]["tags"] == ["openalex", "query-design"]
+
+
 # ---------------------------------------------------------------------------
 # Phase 3 Fixes: Real App/CLI/IDE transcripts, auto_lint Stop accuracy, queue
 # ---------------------------------------------------------------------------

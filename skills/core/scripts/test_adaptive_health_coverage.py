@@ -369,3 +369,59 @@ def test_hook_alert_clears_when_noisy_history_is_old(tmp_path: Path) -> None:
     _noisy_session(repo, "s2", days_old=45)
     ctx = _run_health_hook(repo)["hookSpecificOutput"]["additionalContext"]
     assert "MYCELIUM TELEMETRY ALERT" not in ctx
+
+
+# --- A superseding row cancels only its own finding's Stop row ---
+
+
+def _stop_row(relpath: str, line: int, rule: str = "r1") -> dict:
+    return {"event": "unresolved_at_stop", "relpath": relpath, "rule": rule, "line": line}
+
+
+def _fixed_later(relpath: str, line: int, rule: str = "r1") -> dict:
+    return {"event": "resolved_fixed", "relpath": relpath, "rule": rule, "line": line,
+            "supersedes_stop": True}
+
+
+def test_superseding_row_whose_stop_row_was_cut_off_cancels_no_other_finding(tmp_path: Path) -> None:
+    """Regression: with the byte cap cutting off a.py's Stop row, its later superseding fix
+    subtracted b.py's still-unresolved finding of the same rule, hiding an ignored finding."""
+    repo = _init_repo(tmp_path)
+    path = _sess(repo, "s1")
+    padding = [{"event": "clean_edit", "relpath": "c.py"}] * 200
+    _write_lint_events(
+        path, [_flag("r1", 1, "a.py"), _stop_row("a.py", 3), *padding,
+               _flag("r1", 1, "b.py"), _stop_row("b.py", 7), _fixed_later("a.py", 3)]
+    )
+    rows = path.read_text(encoding="utf-8").splitlines()
+    tail = "\n".join(rows[-(len(padding) // 2):]) + "\n"
+    data = ah.build_adaptive_health(repo, max_bytes=len(tail.encode()))["auto_lint"]
+    assert data["window"]["truncated_files"] == 1
+    assert data["per_rule"]["r1"]["fixed"] == 1
+    assert data["per_rule"]["r1"]["unresolved_at_stop"] == 1  # b.py's finding is still ignored
+    # Read whole, the same log pairs the fix with a.py's own Stop row.
+    whole = ah.build_adaptive_health(repo)["auto_lint"]
+    assert whole["per_rule"]["r1"]["unresolved_at_stop"] == 1
+
+
+def test_superseding_row_never_cancels_another_files_stop_row(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    _write_lint_events(
+        _sess(repo, "s1"),
+        [_flag("r1", 1, "b.py"), _stop_row("b.py", 7), _fixed_later("a.py", 7),
+         {"event": "withdrawn_reverted", "relpath": "a.py", "rule": "r1", "line": 7,
+          "supersedes_stop": True}],
+    )
+    data = ah.build_adaptive_health(repo)["auto_lint"]
+    assert data["per_rule"]["r1"]["unresolved_at_stop"] == 1
+
+
+def test_superseding_row_follows_its_finding_after_the_finding_moved(tmp_path: Path) -> None:
+    """A finding reported at line 10 and fixed after it moved to line 12 is the same finding."""
+    repo = _init_repo(tmp_path)
+    _write_lint_events(
+        _sess(repo, "s1"), [_flag("r1", 1), _stop_row("a.py", 10), _fixed_later("a.py", 12)]
+    )
+    data = ah.build_adaptive_health(repo)["auto_lint"]
+    assert data["per_rule"]["r1"]["unresolved_at_stop"] == 0
+    assert data["per_rule"]["r1"]["fixed"] == 1

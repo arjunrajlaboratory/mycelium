@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import contextvars
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -148,6 +149,10 @@ APP_RECOVERY_ACTION_SECONDS = 12  # the shared per-hook default
 # active recall, and multi-root state writes.
 STARTUP_BUDGET_SECONDS = 35
 STARTUP_TIMEOUT_SECONDS = 30
+# One edit-time lint run. At PreInvocation it is also cut to what is left of the startup budget,
+# and not started with less than the minimum: the edit stays unlinted for a later PreInvocation.
+LINT_EDIT_TIMEOUT_SECONDS = 8
+LINT_EDIT_MIN_SECONDS = 1.0
 # A recovery batch starts only with at least this much real tracker allowance.
 APP_RECOVERY_BATCH_MIN_SECONDS = 5
 # The host's reasons for commands that got a Pre and no Post are read from one store snapshot,
@@ -155,6 +160,12 @@ APP_RECOVERY_BATCH_MIN_SECONDS = 5
 # finalization still fit after it; otherwise those steps keep their generic record.
 APP_UNPOSTED_LOOKUP_SECONDS = 2.0
 APP_RECOVERY_OBSERVE_MIN_SECONDS = 1  # one edit observation (a few hashes, no walk)
+# The auto-lint Stop summary is telemetry. It runs after every root's required Stop work is
+# saved, and only in what is left of the shared Stop budget: with at least this long left when
+# the summary takes that deadline, or else its whole own bound (its lint budget plus this
+# state-lock wait). Otherwise it is skipped and the findings stay open for a later Stop.
+STOP_LINT_MIN_SECONDS = 1.0
+STOP_LINT_LOCK_SECONDS = 3.0
 ACTIVITY_HOOK = "mycelium-activity-tracker.sh"
 # Set only by this adapter, only for its Stop-recovery batch. The shared tracker
 # chooses batch mode from this flag plus the App host, never from payload text.
@@ -1171,6 +1182,38 @@ def dispatch(event, payload, plugin_root=PLUGIN, host=HOST):
         _ACTIVE_HOST.reset(token)
 
 
+def run_stop_lint_summaries(jobs, deadline):
+    """Run the deferred auto-lint Stop summaries ``(root, session_id)`` inside ``deadline``.
+
+    Called once every root's required Stop work is saved. Best effort: a summary that does
+    not fit is skipped, never started, so the host's Stop timeout cannot cut a later write.
+    """
+    if not jobs:
+        return
+    try:
+        import auto_lint as _al
+        try:
+            takes_deadline = "deadline" in inspect.signature(_al.record_stop_summary).parameters
+        except (TypeError, ValueError):
+            takes_deadline = False
+        need = STOP_LINT_MIN_SECONDS if takes_deadline else (
+            float(getattr(_al, "LINT_BUDGET_SECONDS", 10.0)) + STOP_LINT_LOCK_SECONDS)
+    except Exception:
+        return
+    for root, sid in jobs:
+        if deadline is not None and deadline - time.monotonic() < need:
+            print("Mycelium auto-lint Stop summary skipped: no Stop time left; "
+                  "its findings stay open for the next Stop", file=sys.stderr)
+            return
+        try:
+            kw = {"deadline": deadline} if takes_deadline and deadline is not None else {}
+            summary = (_al.record_stop_summary(root, sid, **kw) or {}).get("summary_line") or ""
+            if summary:
+                print(summary, file=sys.stderr)
+        except Exception:
+            pass
+
+
 def _dispatch(event, payload, plugin_root, host):
     if event not in EVENTS or not isinstance(payload, dict):
         raise ValueError("Unknown Antigravity event or malformed payload")
@@ -1259,6 +1302,7 @@ def _dispatch(event, payload, plugin_root, host):
         if candidates:
             stop_receipt_path(root, f"{cid}-turn-{max(candidates)}")
     injected, reasons = [], []
+    stop_lint = []  # (root, session id): lint Stop summaries, run after every root is saved
     for root in roots:
         if event == "PostToolUse" and root not in targets:
             continue
@@ -1546,6 +1590,12 @@ def _dispatch(event, payload, plugin_root, host):
                 action = f"{step_index}:auto-lint"
                 if action in turn["actions"]:
                     return
+                lint_timeout = LINT_EDIT_TIMEOUT_SECONDS
+                if startup_deadline is not None:
+                    # Advisory work inside the shared PreInvocation budget: never past it.
+                    lint_timeout = min(lint_timeout, startup_deadline - time.monotonic())
+                    if lint_timeout < LINT_EDIT_MIN_SECONDS:
+                        return  # not marked: a later PreInvocation lints this edit
                 turn["actions"][action] = "done"
                 save()
                 try:
@@ -1566,7 +1616,7 @@ def _dispatch(event, payload, plugin_root, host):
                         ),
                         root,
                         plugin_root,
-                        timeout=8,
+                        timeout=lint_timeout,
                         kill_group=True,
                     )
                     advisory = context(result)
@@ -2230,7 +2280,9 @@ def _dispatch(event, payload, plugin_root, host):
                     The lint summary runs only for an accepted cycle, as Claude's Stop hook does
                     (and Claude fires no Stop on a user interrupt). A cancelled, errored or
                     exhausted cycle was cut off, so its open findings are not "ignored"; they
-                    stay active for a later accepted Stop to rule on."""
+                    stay active for a later accepted Stop to rule on. It is only queued here:
+                    it runs once every root's required Stop work is saved, in what is left of
+                    the shared Stop budget, so a slow linter never defers another root."""
                     forward_recall_steps(boundary)  # fail open; a no-op unless recall is active
                     if ((turn.get("active_recall_step") is not None or turn.get("active_recall_err_step") is not None) and
                             recall_active()):
@@ -2249,15 +2301,10 @@ def _dispatch(event, payload, plugin_root, host):
                         # Auto-lint state is conversation-scoped (``session_id=cid`` in lint_edit);
                         # a work cycle's own id is read too, for state written before that.
                         sessions = list(dict.fromkeys((cid, session_id)))
-                        states = [root / ".mycelium" / "sessions" / s / "auto-lint-state.json" for s in sessions]
-                        if not any(p.is_file() and not p.is_symlink() for p in states):
-                            return  # no Python import unless this conversation was linted
-                        import auto_lint as _al
-                        for sid, state_path in zip(sessions, states):
+                        for sid in sessions:
+                            state_path = root / ".mycelium" / "sessions" / sid / "auto-lint-state.json"
                             if state_path.is_file() and not state_path.is_symlink():
-                                summary = (_al.record_stop_summary(root, sid) or {}).get("summary_line") or ""
-                                if summary:
-                                    print(summary, file=sys.stderr)
+                                stop_lint.append((root, sid))
                     except Exception:
                         pass
 
@@ -2379,9 +2426,12 @@ def _dispatch(event, payload, plugin_root, host):
                     turn["status"] = "accepted"
                     turn["context"] = []
                 if turn["status"] in ("accepted", "incomplete"):
-                    # The work cycle ends here (a retried block does not end it).
+                    # The work cycle ends here (a retried block does not end it). Its outcome
+                    # is saved before any telemetry runs.
+                    save()
                     finalize_stop_telemetry(accepted=turn["status"] == "accepted")
                 save()
+    run_stop_lint_summaries(stop_lint, app_stop_deadline)
     if event == "PreInvocation" and injected:
         return {"injectSteps": [{"ephemeralMessage": "\n\n".join(injected)}]}
     if event == "Stop" and reasons:

@@ -488,7 +488,9 @@ def update_index_counts_only(living_dir: Path) -> None:
 # ---------------------------------------------------------------------------
 
 # Matches lines like "**Tags**: foo, bar", "- **Tags:** foo, bar", "Tags: [foo, bar]", "Tags: foo".
-# The [\s>]* prefix allows blockquoted entries and optional bullet markers.
+# The [\s>]* prefix allows blockquoted entries and optional bullet markers. A line indented
+# four columns or more is an indented code block (a documented example), never a field:
+# ``parse_tag_line`` refuses it, as every other field reader does via ``visible_lines``.
 _TAG_LINE_RE = re.compile(
     r"^[\s>]*(?:[-*]\s+)?(?:\*\*Tags\s*:\*\*|\*Tags\s*:\*|\*{0,2}Tags\*{0,2}\s*:)\s*(.+?)\s*$",
     re.IGNORECASE,
@@ -532,8 +534,12 @@ def parse_tag_line(text: str) -> list[str]:
     - **Tags**:  (empty — returns [])
 
     Returns a list of stripped tag strings; empty list if the line is not a
-    Tags line or contains no tags.
+    Tags line or contains no tags, or sits in an indented code block (four or
+    more columns in, tabs expanded).
     """
+    indent = text[: len(text) - len(text.lstrip(" \t"))]
+    if fences.visual_column(indent) >= 4:
+        return []
     m = _TAG_LINE_RE.match(text)
     if not m:
         return []
@@ -564,27 +570,31 @@ def collect_entries(path: Path, file_type: str, prefix: str) -> list[dict]:
     current: dict | None = None
 
     with path.open(encoding="utf-8", errors="replace") as fh:
-        for line_no, (raw, fenced) in enumerate(fences.mark_fenced(fh), start=1):
-            # Headings and Tags lines inside a code fence are examples.
-            if fenced:
-                continue
-            line = raw.rstrip()
-            if line.startswith(header_prefix):
-                if current is not None:
-                    entries.append(current)
-                title = line[len(header_prefix) :].strip()
-                date, clean_title = split_entry_date_and_title(title)
-                current = {
-                    "id": f"{prefix}-{len(entries) + 1}",
-                    "title": clean_title or title,
-                    "date": date,
-                    "tags": [],
-                    "line_no": line_no,
-                }
-            elif current is not None and not current["tags"]:
-                tags = parse_tag_line(line)
-                if tags:
-                    current["tags"] = tags
+        raw_lines = fh.readlines()
+    # A Tags line counts only where a reader sees it: not in a fence, an HTML comment or an
+    # indented code block (the shared field rule), so a documented example never wins.
+    visible = {n: text for n, text, indent in fences.visible_lines(raw_lines) if indent < 4}
+    for line_no, (raw, fenced) in enumerate(fences.mark_fenced(raw_lines), start=1):
+        # Headings and Tags lines inside a code fence are examples.
+        if fenced:
+            continue
+        line = raw.rstrip()
+        if line.startswith(header_prefix):
+            if current is not None:
+                entries.append(current)
+            title = line[len(header_prefix) :].strip()
+            date, clean_title = split_entry_date_and_title(title)
+            current = {
+                "id": f"{prefix}-{len(entries) + 1}",
+                "title": clean_title or title,
+                "date": date,
+                "tags": [],
+                "line_no": line_no,
+            }
+        elif current is not None and not current["tags"] and line_no in visible:
+            tags = parse_tag_line(visible[line_no].rstrip())
+            if tags:
+                current["tags"] = tags
 
     if current is not None:
         entries.append(current)

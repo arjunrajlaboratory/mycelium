@@ -333,6 +333,34 @@ def _collect_auto_lint_metrics(
                 file_buckets[rule] = {k: 0 for k in _KEYS}
             return file_buckets[rule]
 
+        # Stop rows not yet superseded, by finding: (relpath, rule) -> line -> count. A
+        # superseding row (a later fix, waiver or revert of a finding an earlier Stop
+        # reported) cancels only its own finding's Stop row: same file and rule, the same
+        # line first. A finding can move after its Stop, so a whole log may pair it on
+        # file and rule alone; a log cut by the byte cap may have lost the predecessor,
+        # and then another finding of the same file and rule is not taken in its place.
+        open_stops: dict[tuple[str, str], Counter] = {}
+
+        def _row_line(ev: dict[str, Any]) -> int | None:
+            line = ev.get("line")
+            return line if isinstance(line, int) and not isinstance(line, bool) else None
+
+        def _supersede(fb: dict[str, int], rule: str, ev: dict[str, Any]) -> None:
+            if not ev.get("supersedes_stop"):
+                return
+            lines_open = open_stops.get((relpath, rule))
+            if not lines_open:
+                return  # its Stop row is not in what was read: nothing to cancel
+            line = _row_line(ev)
+            if lines_open[line] > 0:
+                lines_open[line] -= 1
+            elif not truncated:
+                taken = next(ln for ln, n in lines_open.items() if n > 0)
+                lines_open[taken] -= 1
+            else:
+                return
+            fb["unresolved_at_stop"] -= 1
+
         for raw_line in lines:
             if not raw_line.strip():
                 continue
@@ -370,26 +398,24 @@ def _collect_auto_lint_metrics(
                 if rs:
                     fb = _fbucket(rs)
                     fb["fixed"] += 1
-                    if ev.get("supersedes_stop") and fb["unresolved_at_stop"] > 0:
-                        fb["unresolved_at_stop"] -= 1
+                    _supersede(fb, rs, ev)
             elif etype == "resolved_waived":
                 rs = str(ev.get("rule") or "").strip()
                 if rs:
                     fb = _fbucket(rs)
                     fb["waived"] += 1
-                    if ev.get("supersedes_stop") and fb["unresolved_at_stop"] > 0:
-                        fb["unresolved_at_stop"] -= 1
+                    _supersede(fb, rs, ev)
             elif etype == "unresolved_at_stop":
                 rs = str(ev.get("rule") or "").strip()
                 if rs:
                     _fbucket(rs)["unresolved_at_stop"] += 1
+                    open_stops.setdefault((relpath, rs), Counter())[_row_line(ev)] += 1
             elif etype == "withdrawn_reverted":
                 rs = str(ev.get("rule") or "").strip()
                 if rs:
                     fb = _fbucket(rs)
                     fb["withdrawn_reverted"] += 1
-                    if ev.get("supersedes_stop") and fb["unresolved_at_stop"] > 0:
-                        fb["unresolved_at_stop"] -= 1
+                    _supersede(fb, rs, ev)
 
         for rule, fcounts in file_buckets.items():
             dst = _bucket(rule)

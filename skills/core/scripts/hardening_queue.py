@@ -271,6 +271,13 @@ def _sort_key(item: dict[str, Any]) -> tuple[int, float, int, str]:
     )
 
 
+def _str_list(value: Any) -> list[str]:
+    """The non-empty strings of a JSON list field; anything else in the queue file is ignored."""
+    if not isinstance(value, list):
+        return []
+    return [v.strip() for v in value if isinstance(v, str) and v.strip()]
+
+
 def _item_entry_keys(item: dict[str, Any]) -> set[str]:
     """Return unique entry identifiers represented by one queue/dismissed record.
 
@@ -278,11 +285,9 @@ def _item_entry_keys(item: dict[str, Any]) -> set[str]:
     reassigns, so it is only a fallback for records that carry nothing else.
     """
     for list_field in ("member_stable_ids", "member_ids"):
-        members = item.get(list_field)
-        if isinstance(members, list) and members:
-            keys = {str(m).strip() for m in members if str(m).strip()}
-            if keys:
-                return keys
+        keys = set(_str_list(item.get(list_field)))
+        if keys:
+            return keys
     for field in ("stable_id", "canonical_key", "entry_id", "id"):
         val = str(item.get(field) or "").strip()
         if val:
@@ -329,9 +334,7 @@ def _dismissal_identities(key: str, meta: Any) -> tuple[set[str], set[str]]:
     sids: set[str] = set()
     ckeys: set[str] = set()
     if isinstance(meta, dict):
-        for sid in [meta.get("stable_id"), *(meta.get("member_stable_ids") or [])]:
-            if str(sid or "").strip():
-                sids.add(str(sid).strip())
+        sids.update(_str_list([meta.get("stable_id"), *_str_list(meta.get("member_stable_ids"))]))
         if str(meta.get("canonical_key") or "").strip():
             ckeys.add(str(meta["canonical_key"]).strip())
     prefix, _, rest = str(key).partition(":")
@@ -735,6 +738,7 @@ def _find_matching_item(items: list[dict[str, Any]], target_id: str) -> dict[str
     tid = (target_id or "").strip()
     if not tid:
         return None
+    items = [it for it in items if isinstance(it, dict)]
     for it in items:
         if it.get("id") == tid:
             return it
@@ -746,7 +750,7 @@ def _find_matching_item(items: list[dict[str, Any]], target_id: str) -> dict[str
         ):
             return it
     for it in items:
-        if tid in (it.get("member_ids") or []) or tid in (it.get("member_stable_ids") or []):
+        if tid in _str_list(it.get("member_ids")) or tid in _str_list(it.get("member_stable_ids")):
             return it
     return None
 
@@ -774,7 +778,8 @@ def dismiss_item(repo_root: Path, item_id: str, reason: str = "") -> dict[str, A
             if not isinstance(data, dict) or not isinstance(data.get("items"), list):
                 return {"ok": False, "error": "queue_unavailable"}
             items: list[dict[str, Any]] = list(data["items"])
-            dismissed: dict[str, Any] = dict(data.get("dismissed") or {})
+            raw_dismissed = data.get("dismissed")
+            dismissed: dict[str, Any] = dict(raw_dismissed) if isinstance(raw_dismissed, dict) else {}
             match = _find_matching_item(items, item_id)
             if match is None:
                 return {"ok": False, "error": f"item_not_found:{item_id}"}
@@ -846,7 +851,7 @@ def undismiss_item(repo_root: Path, item_id: str) -> dict[str, Any]:
                         meta.get("entry_id"),
                         meta.get("stable_id"),
                         meta.get("canonical_key"),
-                    ) or tid in (meta.get("member_ids") or []):
+                    ) or tid in _str_list(meta.get("member_ids")):
                         removed_key = key
                         break
             if not removed_key:
@@ -881,8 +886,9 @@ def list_items(
     data = load_queue(repo_root)
     if data is None:
         data = refresh_queue(repo_root)
-    items = list(data.get("items") or [])
-    dismissed = dict(data.get("dismissed") or {})
+    raw_items, raw_dismissed = data.get("items"), data.get("dismissed")
+    items = [it for it in raw_items if isinstance(it, dict)] if isinstance(raw_items, list) else []
+    dismissed = dict(raw_dismissed) if isinstance(raw_dismissed, dict) else {}
     active = [it for it in items if it.get("id") not in dismissed]
     total_pending = int(data.get("total_pending", len(active)) or len(active))
     if limit > 0:
@@ -929,7 +935,7 @@ def format_summary_line(
     for it in active[: max(1, limit)]:
         src_label = tag_map.get(str(it.get("source") or ""), str(it.get("source") or ""))
         if it.get("source") == "recurring_cluster":
-            m_ids = it.get("member_ids") or []
+            m_ids = _str_list(it.get("member_ids"))
             id_part = "+".join(str(x) for x in m_ids[:3]) or str(it.get("id") or "")
             label_title = str(it.get("theme") or it.get("title") or "")
         else:
@@ -1016,6 +1022,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.include_dismissed and res.get("dismissed"):
                 print(f"Dismissed items: {len(res['dismissed'])}")
                 for did, meta in sorted(res["dismissed"].items()):
+                    meta = meta if isinstance(meta, dict) else {}
                     print(
                         f"- [dismissed] {did}: {meta.get('title', '')} "
                         f"({meta.get('reason') or 'no reason'})"
