@@ -67,9 +67,38 @@ and evaluates deterministically to one of five effective states:
   `--bind F<n>=<claim>:epistemic`, or `--bind F<n>=:hygiene` when it affects no
   conclusion. Until then the finding is stored in `unmapped_findings`, `check`
   exits non-zero, and no claim can be cleared or crystallized.
-- **Epistemic blockers vs. hygiene TODOs:** Only `epistemic` findings block a
-  claim or crystallization. Hygiene items (missing manifests, path polish) route
-  to `hygiene_todos` without stalling scientific clearance.
+- **Epistemic blockers vs. hygiene TODOs (human waiver required for epistemic Majors):**
+  Only `epistemic` findings block a claim or crystallization. Mechanical-category
+  items (`Documentation & schema fidelity`, `Code quality`) and `Minor` findings
+  may route to `hygiene_todos` or carry `**Blocking:** no` without human sign-off.
+  `Major` findings in the five epistemic categories (`Empirical claims & results`,
+  `Statistics & causal inference`, `Data pipeline & leakage`, `Bioinformatics`,
+  `LLM coding antipatterns`) **cannot** be routed to `:hygiene` or downgraded via
+  inline `**Blocking:** no` unless the user explicitly waives them with
+  `--waive-hygiene-by "<Human Name>"` (same human-signer check and wording-hash
+  binding as `accept-assumption --by`; revising the finding invalidates the waiver).
+- **Verified `--full` passes:** `ingest-review --full` resets `last_full_review_hash`
+  only when the report header's `**Scope**:` is unscoped (no `focus:` / `cleared:` /
+  scoped-review marker) and `**Sub-agents run**:` documents all 7 specialists (or 6
+  for a 6-category pure-software report) with no non-zero skipped count. Targeted
+  re-reviews (e.g., 2-agent verification passes) should run `ingest-review --clear`
+  **without `--full`** so dirty claims still clear cleanly while `full_pass_due`
+  stays honest until a full specialist pass runs.
+- **Executable proof obligations (`depends_on.checks`):** Claims may optionally
+  list executable falsifier, known-answer, or tripwire files under
+  `depends_on.checks` (e.g., `tests/test_invariant.py`, `scripts/08_tripwires.py`).
+  Check files are hashed into `evidence_hash` alongside `scripts` and `tables`
+  (omitted when empty so existing ledgers keep byte-identical hashes) and checked
+  for containment, symlink safety, and post-review mtime freshness.
+- **Non-blocking missing-edge & lineage warning floor:** `check`, `plan-review`,
+  and `gate-crystallize` scan declared Python `scripts`/`checks` via `ast` for
+  undeclared in-repo local `.py` imports (including `importlib.import_module`
+  literals, skipping stdlib/third-party, `if TYPE_CHECKING:`, and paths already
+  covered by transitive upstream claims) and cross-check `.living/log/data-lineage/*.json`
+  for undeclared table producers, undeclared in-repo inputs, and provenance gaps
+  (`skipped`, unavailable/missing observations, unresolved calls, or unreadable/symlinked
+  manifests). These surface as advisory `dependency_warnings` and `lineage_warnings`
+  without blocking `standing` claims.
 - **Stable prose anchors & full-report passes:** Link claims via invisible HTML
   comments (`<!-- claim:C4 -->`) or conclusion-scoped numbered prefixes (`### 4.`,
   `4. **...**`), never exact heading prose. Reportless claims hash their `title`.
@@ -100,7 +129,8 @@ and evaluates deterministically to one of five effective states:
       "declared_state": "asserted",
       "depends_on": {
         "scripts": ["analysis/replication-and-robustness/scripts/01_msk_panel_coverage.py"],
-        "tables": ["analysis/replication-and-robustness/outputs/tables/msk_panel_coverage.csv"]
+        "tables": ["analysis/replication-and-robustness/outputs/tables/msk_panel_coverage.csv"],
+        "checks": ["tests/test_panel_coverage_invariants.py"]
       }
     },
     {
@@ -135,6 +165,9 @@ python3 "$CLAIM_LEDGER" plan-review --analysis-dir analysis/my-analysis --write
 # run the review; its report header carries **Claim ledger snapshot:** sha256:...
 python3 "$CLAIM_LEDGER" ingest-review .living/outputs/reviews/YYYY-MM-DD-review.md \
   --bind F1=C8:epistemic --bind F15=:hygiene --clear C1 --write
+# Waiving a Major epistemic-category finding as :hygiene requires explicit human sign-off:
+python3 "$CLAIM_LEDGER" ingest-review .living/outputs/reviews/YYYY-MM-DD-review.md \
+  --bind F7=:hygiene --waive-hygiene-by "PI Name" --write
 python3 "$CLAIM_LEDGER" accept-assumption C8 a1 --by "PI Name" --write
 python3 "$CLAIM_LEDGER" resolve C8 F1 --status accepted_contingent --assumption a1 \
   --review .living/outputs/reviews/YYYY-MM-DD-review.md --write

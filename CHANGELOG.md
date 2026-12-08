@@ -9,6 +9,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Claim-ledger kernel hardening (`claim_ledger.py`, `validate_structure.py`,
+  `claim-ledger.md`).** Tightens three enforcement and dependency-coverage
+  boundaries while preserving 100% hash backwards compatibility with existing
+  `mycelium-claims/0.1` ledgers:
+  - **Human waiver required for epistemic Major `:hygiene` triage:** `Major`
+    findings in epistemic categories (`Empirical claims & results`,
+    `Statistics & causal inference`, `Data pipeline & leakage`,
+    `Bioinformatics`, `LLM coding antipatterns`) can no longer route to
+    `:hygiene` or downgrade via inline `**Blocking:** no` without explicit
+    human sign-off (`--waive-hygiene-by "<Human Name>"`), bound to the finding's
+    content hash and validated on both ingestion and evaluation (mechanical
+    categories `Documentation & schema fidelity`, `Code quality`, Minor
+    findings, and already-resolved historical hygiene entries remain unaffected).
+  - **Header-verified `--full` passes:** `ingest-review --full` now checks
+    unfenced report header `**Scope**:` and `**Sub-agents run**:` fields before
+    updating `last_full_review_hash`, refusing scoped passes or partial
+    re-reviews (e.g., 2-agent verification audits) while still clearing their
+    dirty claims cleanly.
+  - **Executable proof obligations (`depends_on.checks`):** Claims can declare
+    test/tripwire files under `depends_on.checks`, hashed into `evidence_hash`
+    when non-empty (omitted when empty so existing ledgers keep identical
+    hashes) and covered by containment, symlink, and mtime-freshness checks.
+  - **Non-blocking AST & observed-lineage missing-edge warning floor:** `check`,
+    `plan-review`, and `gate-crystallize` scan declared Python `scripts`/`checks`
+    for undeclared in-repo local `.py` imports (including `importlib.import_module`
+    literals, respecting transitive upstream claim coverage, stdlib/`TYPE_CHECKING`
+    exclusions, and symlink safety) and cross-check `.living/log/data-lineage/*.json`
+    for undeclared table producers, undeclared in-repo inputs, and lineage gaps
+    (`skipped`, unavailable/missing observations, unresolved calls, or unsafe/corrupt
+    manifests) as advisory `dependency_warnings` and `lineage_warnings`.
+
 - **Stop names files no declared step lists.** In a repository that chose
   Snakemake or DVC, an accepting Stop adds an advisory `DECLARED STEPS
   NOTE` naming files this session's commands wrote that git does not
