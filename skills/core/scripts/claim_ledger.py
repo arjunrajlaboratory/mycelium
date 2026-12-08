@@ -121,6 +121,19 @@ _SCOPED_SCOPE_RE = re.compile(
     r"\b(?:scoped|focused|targeted|partial)\s+(?:review|re-?review|verification|audit|pass)\b",
     re.IGNORECASE,
 )
+_DIFF_SCOPE_RE = re.compile(
+    r"\b(?:pr\s*#?\d+|pull\s+request|commit\s+range|commit\s+[`'\"]?[0-9a-f]{6,}|"
+    r"working\s+tree|branch\s+vs|pasted\s+diff|git\s+diff)\b",
+    re.IGNORECASE,
+)
+_WHOLE_REPO_SCOPE_RE = re.compile(
+    r"\b(?:whole|full|complete|entire)\s+(?:repository|repo|project|codebase)\b",
+    re.IGNORECASE,
+)
+_WHOLE_ANALYSIS_SCOPE_RE = re.compile(
+    r"\b(?:whole|full|complete|entire)\s+(?:analysis(?:\s+directory)?|directory|report)\b",
+    re.IGNORECASE,
+)
 _SCOPED_SUBAGENTS_RE = re.compile(
     r"\bscoped\b|\b--focus\b|\btargeted\s+(?:re-?review|verification|audit|pass)\b",
     re.IGNORECASE,
@@ -129,6 +142,14 @@ _SPECIALIST_COUNT_RE = re.compile(r"^\s*(?:all\s+)?(\d+)\s+specialists?\b", re.I
 _ZERO_SKIP_PHRASE_RE = re.compile(
     r"\b(?:0|zero|no|none)\s+(?:specialists?\s+|sub-?agents?\s+)?(?:self-)?skipped\b"
     r"|\b(?:self-)?skipped\s*:\s*(?:0|none)\b",
+    re.IGNORECASE,
+)
+_DOC_BIO_NA_SKIP_RE = re.compile(
+    r"\bbioinformatics\s+(?:self-)?skipped\s*:\s*no\s+biology(?:\s+here)?\b",
+    re.IGNORECASE,
+)
+_DOC_EMP_NA_SKIP_RE = re.compile(
+    r"\bresults-and-claims\s+(?:self-)?skipped\s*:\s*no\s+empirical\b[^);]*",
     re.IGNORECASE,
 )
 _ANY_SKIP_RE = re.compile(r"\b(?:self-)?skipped\b", re.IGNORECASE)
@@ -583,6 +604,14 @@ class FindingLink:
         status = str(d.get("status", "open")).strip().lower()
         if status not in FINDING_STATUSES:
             raise ClaimLedgerError(f"claim {claim_id} finding {fid}: invalid status {status!r}")
+        def _opt_waiver_str(key: str) -> str | None:
+            val = d.get(key)
+            if val is None or val == "":
+                return None
+            if not isinstance(val, str):
+                raise ClaimLedgerError(f"claim {claim_id} finding {fid}: {key} must be a string")
+            return val
+
         extras = {k: v for k, v in d.items() if k not in cls._KNOWN_KEYS}
         return cls(
             id=fid,
@@ -597,9 +626,9 @@ class FindingLink:
             finding_hash=str(d["finding_hash"]) if d.get("finding_hash") else None,
             accepted_assumption=str(d["accepted_assumption"]) if d.get("accepted_assumption") else None,
             explicit_bind=bool(d.get("explicit_bind", False)),
-            waived_by=str(d["waived_by"]) if d.get("waived_by") else None,
-            waived_at=str(d["waived_at"]) if d.get("waived_at") else None,
-            waived_finding_hash=str(d["waived_finding_hash"]) if d.get("waived_finding_hash") else None,
+            waived_by=_opt_waiver_str("waived_by"),
+            waived_at=_opt_waiver_str("waived_at"),
+            waived_finding_hash=_opt_waiver_str("waived_finding_hash"),
             extras=extras,
         )
 
@@ -2095,6 +2124,33 @@ def _scan_python_local_imports(
                         base.relative_to(repo_root)
                     except ValueError:
                         continue
+                    # Relative imports execute enclosing package `__init__.py` initializers
+                    # from the script's package up through its enclosing package chain.
+                    pkg_cur = script_abs.parent
+                    while pkg_cur != repo_root:
+                        try:
+                            pkg_rel = (pkg_cur.relative_to(repo_root) / "__init__.py").as_posix()
+                        except ValueError:
+                            break
+                        pkg_norm = _normalize_repo_rel_posix(pkg_rel)
+                        pkg_init = (
+                            _is_existing_contained_regular_file(pkg_norm, repo_root)
+                            if pkg_norm
+                            else None
+                        )
+                        if pkg_init is None:
+                            break
+                        if (
+                            pkg_norm
+                            and pkg_norm != norm_rel
+                            and pkg_norm not in covered_code
+                            and not _is_ignored_lineage_path(pkg_norm)
+                            and _is_nonempty_init_file(pkg_init, init_cache)
+                        ):
+                            _record_import_warning(
+                                cid, norm_rel, pkg_norm, f"{'.' * level}{module or ''}"
+                            )
+                        pkg_cur = pkg_cur.parent
                     if module:
                         for name in names:
                             candidates.append((f"{module}.{name}", [base]))
@@ -2166,12 +2222,12 @@ def _frame_lineage_path(
     lexical = os.path.normpath(raw)
     bases: list[str] = []
     for candidate in (manifest_root, str(repo_root)):
-        if not isinstance(candidate, str) or not candidate:
+        if not isinstance(candidate, str) or not candidate or "\x00" in candidate:
             continue
         bases.append(os.path.normpath(candidate))
         try:
             bases.append(os.path.realpath(candidate))
-        except OSError:
+        except (OSError, ValueError):
             pass
     for base in bases:
         prefix = base.rstrip(os.sep) + os.sep
@@ -2275,9 +2331,16 @@ def _scan_observed_lineage(
             })
             continue
 
-        manifest_root = doc.get("repo_root") if isinstance(doc.get("repo_root"), str) else None
-        session_id = doc.get("session_id") if isinstance(doc.get("session_id"), str) else entry.stem
         malformed_fields: list[str] = []
+        raw_root = doc.get("repo_root")
+        if raw_root is None:
+            manifest_root: str | None = None
+        elif isinstance(raw_root, str) and "\x00" not in raw_root:
+            manifest_root = raw_root
+        else:
+            manifest_root = None
+            malformed_fields.append("repo_root")
+        session_id = doc.get("session_id") if isinstance(doc.get("session_id"), str) else entry.stem
 
         raw_obs = doc.get("observations")
         obs_by_key: dict[tuple[str, str], dict[str, Any]] = {}
@@ -2377,9 +2440,12 @@ def _scan_observed_lineage(
                 if okey is not None:
                     obs_obj = obs_by_key.get(okey) or obs_by_id.get(okey[1])
                 single_action_obs = okey is not None and actions_per_obs[okey] == 1
-                obs_overlap = (
-                    isinstance(obs_obj, dict) and obs_obj.get("status") == "overlap"
-                ) or action.get("observation_status") == "overlap"
+                obs_status = obs_obj.get("status") if isinstance(obs_obj, dict) else None
+                act_obs_status = action.get("observation_status")
+                isolated_obs = (
+                    obs_status not in ("overlap", "background", "unavailable")
+                    and act_obs_status not in ("overlap", "background", "unavailable")
+                )
 
                 observed_outputs: set[str] = set()
                 inferred_outputs: set[str] = set()
@@ -2398,31 +2464,14 @@ def _scan_observed_lineage(
                             or single_action_obs
                             or observed_output_claimants[okey].get(out_rel) == {script_rel}
                         )
-                        if sole_claimant:
+                        if isolated_obs and sole_claimant:
                             observed_outputs.add(out_rel)
                         else:
                             inferred_outputs.add(out_rel)
                     elif obs_ch is None:
                         # Unobserved v1/fallback output: report honestly as inferred, not observed.
-                        if action.get("observation_id") is None and action.get("observation_status") is None:
+                        if action.get("observation_id") is None and act_obs_status is None:
                             inferred_outputs.add(out_rel)
-
-                # Call-wide filesystem changes apply only when a single non-overlapping action
-                # ran in that observation call.
-                if single_action_obs and not obs_overlap and isinstance(obs_obj, dict):
-                    changes = obs_obj.get("changes")
-                    if isinstance(changes, dict):
-                        for ch_kind in ("created", "modified"):
-                            ch_list = changes.get(ch_kind)
-                            if not isinstance(ch_list, list):
-                                continue
-                            for ch in ch_list:
-                                if isinstance(ch, dict):
-                                    out_rel = _frame_lineage_path(
-                                        ch.get("path"), ch.get("path"), manifest_root, repo_root
-                                    )
-                                    if out_rel and not _is_ignored_lineage_path(out_rel):
-                                        observed_outputs.add(out_rel)
 
                 inferred_outputs -= observed_outputs
                 for out_rel in sorted(observed_outputs):
@@ -2489,14 +2538,27 @@ def _scan_observed_lineage(
                                 dep_warnings.append({
                                     "claim_id": cid,
                                     "kind": "lineage_undeclared_input",
+                                    "evidence": "inferred",
                                     "source": script_rel,
                                     "target": in_rel,
                                     "manifest": manifest_rel,
                                     "message": (
-                                        f"observed lineage ({manifest_rel}) shows {script_rel} read "
-                                        f"{in_rel}, which is not declared in {cid} depends_on"
+                                        f"inferred lineage ({manifest_rel}) lists {in_rel} as a possible "
+                                        f"input to {script_rel}, which is not declared in {cid} depends_on"
                                     ),
                                 })
+
+        raw_data_cmds = doc.get("data_commands")
+        if raw_data_cmds is not None:
+            if isinstance(raw_data_cmds, list):
+                for idx, dcmd in enumerate(raw_data_cmds):
+                    if not isinstance(dcmd, dict):
+                        malformed_fields.append(f"data_commands[{idx}]")
+                        continue
+                    if dcmd.get("observation_status") == "unavailable":
+                        unavailable_obs += 1
+            else:
+                malformed_fields.append("data_commands")
 
         raw_skipped = doc.get("skipped")
         if raw_skipped is not None and not isinstance(raw_skipped, list):
@@ -3016,8 +3078,12 @@ class _ReviewReportMeta:
     has_empirical_category: bool = False
 
 
-def _check_full_review_eligibility(meta: _ReviewReportMeta) -> str | None:
-    """Return None when `meta` documents an unscoped full specialist review, else skip reason."""
+def _check_full_review_eligibility(
+    meta: _ReviewReportMeta,
+    *,
+    ledger_analysis: str = "",
+) -> str | None:
+    """Return None when `meta` documents an unscoped full specialist review covering this ledger."""
     if not meta.scope:
         return (
             "incomplete_full_review:missing_scope_header "
@@ -3028,6 +3094,32 @@ def _check_full_review_eligibility(meta: _ReviewReportMeta) -> str | None:
             "incomplete_full_review:report_scope_is_scoped "
             "(rerun ingest-review without --full for scoped/focused passes)"
         )
+    if _DIFF_SCOPE_RE.search(meta.scope):
+        return (
+            "incomplete_full_review:incremental_diff_scope "
+            "(diff/commit/PR/working-tree reviews do not certify a full whole-analysis pass; "
+            "rerun ingest-review without --full)"
+        )
+    covers_whole_repo = bool(_WHOLE_REPO_SCOPE_RE.search(meta.scope))
+    covers_whole_analysis = bool(_WHOLE_ANALYSIS_SCOPE_RE.search(meta.scope))
+    target = ledger_analysis.strip()
+    if target:
+        target_rx = re.sub(r"[-_]+", "[-_]", re.escape(target))
+        names_target = bool(re.search(rf"(?<![A-Za-z0-9]){target_rx}(?![A-Za-z0-9])", meta.scope, re.IGNORECASE))
+        explicit_analysis_path = bool(
+            re.search(rf"\banalysis/{target_rx}(?![A-Za-z0-9_-])", meta.scope, re.IGNORECASE)
+        )
+        if not covers_whole_repo and not (covers_whole_analysis and names_target) and not explicit_analysis_path:
+            return (
+                f"incomplete_full_review:scope_analysis_mismatch "
+                f"('**Scope**:' does not document a whole-analysis or whole-repository pass covering {target!r})"
+            )
+    elif not covers_whole_repo and not covers_whole_analysis:
+        return (
+            "incomplete_full_review:scope_not_whole_analysis "
+            "('**Scope**:' must document a whole-analysis or whole-repository pass to record --full)"
+        )
+
     if not meta.subagents_run:
         return (
             "incomplete_full_review:missing_subagents_header "
@@ -3038,25 +3130,29 @@ def _check_full_review_eligibility(meta: _ReviewReportMeta) -> str | None:
             "incomplete_full_review:subagents_header_marks_scoped_review "
             "(rerun ingest-review without --full for scoped/targeted passes)"
         )
+    bio_na = bool(_DOC_BIO_NA_SKIP_RE.search(meta.subagents_run))
     stripped_skips = _ZERO_SKIP_PHRASE_RE.sub("", meta.subagents_run)
+    stripped_skips = _DOC_BIO_NA_SKIP_RE.sub("", stripped_skips)
+    if not meta.has_empirical_category:
+        stripped_skips = _DOC_EMP_NA_SKIP_RE.sub("", stripped_skips)
     if _ANY_SKIP_RE.search(stripped_skips):
         return (
             "incomplete_full_review:specialists_skipped "
-            "(report header records skipped specialist(s); rerun without --full)"
+            "(report header records skipped applicable specialist(s); rerun without --full)"
         )
-    required = 7 if meta.has_empirical_category else 6
+    required = (7 if meta.has_empirical_category else 6) - (1 if bio_na else 0)
     m_cnt = _SPECIALIST_COUNT_RE.search(meta.subagents_run)
     if not m_cnt:
         return (
             f"incomplete_full_review:unverified_specialist_coverage "
-            f"(header does not start with '<N> specialists' covering all {required} specialists; "
+            f"(header does not start with '<N> specialists' covering all {required} applicable specialists; "
             "rerun without --full for targeted re-reviews)"
         )
     ran = int(m_cnt.group(1))
     if ran < required:
         return (
             f"incomplete_full_review:insufficient_specialists "
-            f"({ran} < {required}; full pass requires all {required} specialists)"
+            f"({ran} < {required}; full pass requires all {required} applicable specialists)"
         )
     return None
 
@@ -3105,21 +3201,44 @@ def _parse_review_report_with_meta(
     header_snapshot: str | None = None
     header_scope: str | None = None
     header_subagents: str | None = None
+    active_header: str | None = None
     for line, is_fenced in tagged[:header_end]:
         if is_fenced:
+            active_header = None
             continue
         if header_snapshot is None:
             ms = _SNAPSHOT_TAG_RE.search(line)
             if ms:
                 header_snapshot = ms.group(1)
-        if header_scope is None:
-            msc = _SCOPE_HEADER_RE.match(line)
-            if msc:
+        msc = _SCOPE_HEADER_RE.match(line)
+        if msc:
+            if header_scope is None:
                 header_scope = msc.group(1).strip()
-        if header_subagents is None:
-            msa = _SUBAGENTS_HEADER_RE.match(line)
-            if msa:
+                active_header = "scope"
+            else:
+                active_header = None
+            continue
+        msa = _SUBAGENTS_HEADER_RE.match(line)
+        if msa:
+            if header_subagents is None:
                 header_subagents = msa.group(1).strip()
+                active_header = "subagents"
+            else:
+                active_header = None
+            continue
+        # Fold indented continuation lines belonging to multi-line Scope / Sub-agents headers.
+        if (
+            active_header is not None
+            and line.startswith((" ", "\t"))
+            and line.strip()
+            and not line.lstrip().startswith(("**", "#"))
+        ):
+            if active_header == "scope" and header_scope is not None:
+                header_scope = f"{header_scope} {line.strip()}"
+            elif active_header == "subagents" and header_subagents is not None:
+                header_subagents = f"{header_subagents} {line.strip()}"
+        else:
+            active_header = None
     extra_findings_after_tally = any(
         not is_fenced and line == "## Findings"
         for line, is_fenced in tagged[tally_index + 1:]
@@ -3670,9 +3789,9 @@ def ingest_review(
                 )
             else:
                 triaged_as_hygiene = same_hash
+            if prev_h is not None and not same_hash:
+                _drop_hygiene_todo(pf.id)
             if pf.severity == "major" and not triaged_as_hygiene:
-                if prev_h is not None and not same_hash:
-                    _drop_hygiene_todo(pf.id)
                 _record_unmapped(pf)
             continue
 
@@ -3795,6 +3914,12 @@ def ingest_review(
                     existing.accepted_assumption = None
             attached.append({"finding_id": pf.id, "claim_id": cid, "kind": link_kind, "severity": pf.severity})
 
+    # Retire any targetless hygiene TODOs from this review whose ID disappeared from the report.
+    ledger.hygiene_todos = [
+        h for h in ledger.hygiene_todos
+        if not (h.get("review_report") == rev_rel and h.get("id") not in parsed_by_id)
+    ]
+
     # Replace this review's unmapped entries: triaged or deleted findings drop out.
     ledger.unmapped_findings = [
         u for u in ledger.unmapped_findings if u["review_report"] != rev_rel
@@ -3916,7 +4041,7 @@ def ingest_review(
             if not present:
                 missing_artifacts.append(rel)
         newer_artifacts = _artifacts_newer_than(all_artifacts, root_abs, rev_mtime_ns)
-        full_hdr_err = _check_full_review_eligibility(report_meta)
+        full_hdr_err = _check_full_review_eligibility(report_meta, ledger_analysis=ledger.analysis)
         if missing_artifacts:
             full_skipped_reason = f"missing_artifacts:{','.join(missing_artifacts)}"
         elif newer_artifacts:

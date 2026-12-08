@@ -80,14 +80,18 @@ and evaluates deterministically to one of five effective states:
   explicitly bound findings, survive unchanged re-ingestion even over inline
   `**Claims:**` tags, and expire automatically if the finding wording changes).
 - **Verified `--full` passes:** `ingest-review --full` resets `last_full_review_hash`
-  only when the unfenced report header includes both an unscoped `**Scope**:` line
-  (no `focus:` / `cleared:` / scoped-review marker) and a `**Sub-agents run**:`
-  line documenting all 7 specialists (or 6 for a 6-category pure-software report)
-  with no skipped specialists (rejecting both numeric and named skips while
-  allowing explicit `0 skipped` / `skipped: none`). Targeted re-reviews (e.g.,
-  2-agent verification passes) should run `ingest-review --clear` **without
-  `--full`** so dirty claims still clear cleanly while `full_pass_due` stays
-  honest until a full specialist pass runs.
+  only when the unfenced report header (including indented continuation lines)
+  includes both a whole-analysis / whole-repository `**Scope**:` line covering
+  this ledger's analysis (rejecting incremental diff/PR/commit/working-tree
+  reviews, wrong-analysis scopes, and `focus:` / `cleared:` markers) and a
+  `**Sub-agents run**:` line documenting all applicable specialists with no
+  skipped applicable specialists (allowing explicit `0 skipped` / `skipped: none`,
+  the documented `bioinformatics self-skipped: no biology here` N/A self-skip on
+  non-biology analyses, and `results-and-claims self-skipped: no empirical ...` on
+  6-category pure-software reports). Targeted re-reviews (e.g., 2-agent
+  verification passes) should run `ingest-review --clear` **without `--full`** so
+  dirty claims still clear cleanly while `full_pass_due` stays honest until a full
+  specialist pass runs.
 - **Executable proof obligations (`depends_on.checks`):** Claims may optionally
   list executable falsifier, known-answer, or tripwire files under
   `depends_on.checks` (e.g., `tests/test_invariant.py`, `scripts/08_tripwires.py`).
@@ -97,16 +101,18 @@ and evaluates deterministically to one of five effective states:
 - **Non-blocking missing-edge & lineage warning floor:** `check`, `plan-review`,
   and `gate-crystallize` scan declared Python `scripts`/`checks` via `ast` for
   undeclared in-repo local `.py` imports (including `importlib.import_module`
-  literals and nonempty ancestor package `__init__.py` initializers, skipping
-  stdlib/third-party, `if TYPE_CHECKING:`, empty `__init__.py` markers, and paths
-  already covered by transitive upstream claims) and cross-check
-  `.living/log/data-lineage/*.json` for undeclared table producers (requiring
-  positive `created`/`modified` evidence for observed producer warnings, labeling
-  unobserved/ambiguous outputs as inferred, and keeping multi-script call changes
-  scoped), undeclared in-repo inputs of declared `scripts`/`checks`, and
-  provenance gaps (`skipped`, unavailable/missing observations, unresolved calls,
-  or malformed/unreadable/symlinked manifests). These surface as advisory
-  `dependency_warnings` and `lineage_warnings` without blocking `standing` claims.
+  literals and nonempty ancestor/enclosing package `__init__.py` initializers for
+  dotted and relative imports, skipping stdlib/third-party, `if TYPE_CHECKING:`,
+  empty `__init__.py` markers, and paths already covered by transitive upstream
+  claims) and cross-check `.living/log/data-lineage/*.json` for undeclared table
+  producers (requiring isolated `created`/`modified` script-output evidence for
+  observed producer warnings and labeling unobserved, overlapping, background, or
+  multi-script-ambiguous outputs as inferred), possible undeclared in-repo inputs
+  of declared `scripts`/`checks` (labeled inferred), and provenance gaps
+  (`skipped`, unavailable/missing observations across both `actions` and
+  `data_commands`, unresolved calls, or malformed/unreadable/symlinked
+  manifests). These surface as advisory `dependency_warnings` and
+  `lineage_warnings` without blocking `standing` claims.
 - **Stable prose anchors & full-report passes:** Link claims via invisible HTML
   comments (`<!-- claim:C4 -->`) or conclusion-scoped numbered prefixes (`### 4.`,
   `4. **...**`), never exact heading prose. Reportless claims hash their `title`.

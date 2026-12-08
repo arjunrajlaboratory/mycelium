@@ -448,11 +448,13 @@ def check_claim_ledger(target_dir: Path, result: ValidationResult):
                     "with claim_ledger.py ingest-review --waive-hygiene-by"
                 )
     for item in ledger.hygiene_todos:
-        waived_by = item.get("waived_by") if isinstance(item, dict) else None
-        if isinstance(waived_by, str) and waived_by and not claim_ledger.is_human_signer(waived_by):
+        if not isinstance(item, dict) or "waived_by" not in item or item.get("waived_by") in (None, ""):
+            continue
+        waived_by = item.get("waived_by")
+        if not isinstance(waived_by, str) or not claim_ledger.is_human_signer(waived_by):
             result.error(
                 f".living/claims.json: hygiene_todos finding {item.get('id', '?')} waiver is signed by "
-                f"automated/agent identity {waived_by!r}; a human must re-sign it "
+                f"invalid or automated/agent identity {waived_by!r}; a human must re-sign it "
                 "with claim_ledger.py ingest-review --waive-hygiene-by"
             )
 

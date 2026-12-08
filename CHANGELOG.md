@@ -25,11 +25,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `Documentation & schema fidelity`, `Code quality`, Minor findings, and
     already-resolved historical hygiene entries remain unaffected).
   - **Header-verified `--full` passes:** `ingest-review --full` now requires
-    unfenced report header `**Scope**:` (unscoped) and `**Sub-agents run**:`
-    (full specialist coverage with no numeric or named skips) before updating
-    `last_full_review_hash`, refusing scoped passes or partial re-reviews
-    (e.g., 2-agent verification audits) while still clearing their dirty claims
-    cleanly.
+    unfenced report header `**Scope**:` (including continuation lines, proving
+    whole-analysis or whole-repository coverage of the ledger's analysis and
+    rejecting incremental diff/PR/commit/working-tree or scoped passes) and
+    `**Sub-agents run**:` (full applicable specialist coverage, allowing
+    documented N/A `bioinformatics` / pure-software `results-and-claims`
+    self-skips while rejecting other numeric or named skips) before updating
+    `last_full_review_hash`, while still clearing dirty claims cleanly on
+    targeted re-reviews.
   - **Executable proof obligations (`depends_on.checks`):** Claims can declare
     test/tripwire files under `depends_on.checks`, hashed into `evidence_hash`
     when non-empty (omitted when empty so existing ledgers keep identical
@@ -38,14 +41,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Non-blocking AST & observed-lineage missing-edge warning floor:** `check`,
     `plan-review`, and `gate-crystallize` scan declared Python `scripts`/`checks`
     for undeclared in-repo local `.py` imports (including `importlib.import_module`
-    literals and nonempty ancestor package `__init__.py` initializers, respecting
-    transitive upstream claim coverage, stdlib/`TYPE_CHECKING` exclusions, and
-    symlink safety) and cross-check `.living/log/data-lineage/*.json` for
-    undeclared table producers (requiring positive `created`/`modified` evidence
-    for observed warnings, labeling unobserved/ambiguous outputs as inferred, and
-    scoping multi-script call changes), undeclared in-repo inputs of declared
-    `scripts`/`checks`, and lineage gaps (`skipped`, unavailable/missing
-    observations, unresolved calls, or unsafe/malformed manifests) as advisory
+    literals and nonempty ancestor/enclosing package `__init__.py` initializers,
+    respecting transitive upstream claim coverage, stdlib/`TYPE_CHECKING`
+    exclusions, and symlink safety) and cross-check `.living/log/data-lineage/*.json`
+    for undeclared table producers (requiring isolated `created`/`modified`
+    script-output evidence for observed warnings and labeling unobserved,
+    overlapping, background, or multi-script-ambiguous outputs as inferred),
+    inferred possible inputs of declared `scripts`/`checks`, and lineage gaps
+    (`skipped`, unavailable/missing observations across both `actions` and
+    `data_commands`, unresolved calls, or unsafe/malformed manifests) as advisory
     `dependency_warnings` and `lineage_warnings`.
 
 - **Stop names files no declared step lists.** In a repository that chose
