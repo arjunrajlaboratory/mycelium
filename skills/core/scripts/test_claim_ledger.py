@@ -2305,3 +2305,289 @@ def test_observed_lineage_missing_edges_and_gap_warnings(tmp_path: Path) -> None
     (repo2 / ".living" / "log").symlink_to(ext_log, target_is_directory=True)
     ev_symlog = cl.evaluate_ledger(cl.ClaimLedger(claims=[cl.Claim(id="C1", title="T")]), repo2)
     assert any(w.get("kind") == "unsafe_lineage_dir" for w in ev_symlog.lineage_warnings)
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for PR #217 Codex CLI review (1 P1 + 9 P2)
+# ---------------------------------------------------------------------------
+
+
+def test_codex_waiver_scoping_digest_binding_and_targetless_reingest_preservation(
+    tmp_path: Path,
+) -> None:
+    repo = _one_claim_repo(tmp_path, scripts=["s.py"])
+    ledger = cl.load_ledger(repo / ".living" / "claims.json", repo)
+    snap = cl.evaluate_ledger(ledger, repo).full_snapshot_hash
+
+    # [P1] --waive-hygiene-by must apply ONLY to explicitly --bind-selected findings,
+    # never implicitly to another Major finding carrying inline **Blocking:** no!
+    rev = _write(
+        repo / ".living" / "outputs" / "reviews" / "r_scope.md",
+        _valid_review(
+            snapshot=snap,
+            findings_body=(
+                "### Statistics & causal inference\n#### Major\n"
+                "##### F1. Explicitly waived major\nDetails.\n\n"
+                "##### F2. Unselected inline major trying Blocking: no\n"
+                "**Claims:** C1\n"
+                "**Blocking:** no\nDetails.\n"
+            ),
+            tally_overrides={"Statistics & causal inference": (2, 0)},
+        ),
+    )
+    res = cl.ingest_review(
+        ledger,
+        rev,
+        repo,
+        bindings=cl.parse_bind_specs(["F1=:hygiene"]),
+        clear_claims=["C1"],
+        hygiene_waived_by="Dr. Rivera",
+    )
+    assert [h["id"] for h in ledger.hygiene_todos] == ["F1"]
+    assert ledger.hygiene_todos[0]["waived_by"] == "Dr. Rivera"
+    # F2 must NOT receive Dr. Rivera's waiver; it stays epistemic and blocks C1!
+    assert len(ledger.get_claim("C1").findings) == 1
+    assert ledger.get_claim("C1").findings[0].id == "F2"
+    assert ledger.get_claim("C1").findings[0].kind == "epistemic"
+    assert ledger.get_claim("C1").findings[0].waived_by is None
+    assert res["cleared_claims"] == []
+
+    # [P2] Explicitly binding F2 (which has inline **Claims:** C1 and **Blocking:** no)
+    # to targetless :hygiene with a human waiver must SURVIVE unchanged re-ingestion
+    # without repeating --bind or --waive-hygiene-by!
+    res2 = cl.ingest_review(
+        ledger,
+        rev,
+        repo,
+        bindings=cl.parse_bind_specs(["F2=:hygiene"]),
+        clear_claims=["C1"],
+        hygiene_waived_by="Dr. Rivera",
+    )
+    assert res2["cleared_claims"] == ["C1"]
+    assert ledger.get_claim("C1").findings == []
+    assert {h["id"] for h in ledger.hygiene_todos} == {"F1", "F2"}
+
+    res_reingest = cl.ingest_review(ledger, rev, repo)
+    assert ledger.get_claim("C1").findings == []
+    assert cl.evaluate_ledger(ledger, repo).claims["C1"].effective_state == "standing"
+    assert res_reingest["unmapped_majors"] == []
+
+    # Revising F2's wording expires the targetless explicit override and blocks C1 again!
+    rev.write_text(
+        rev.read_text(encoding="utf-8").replace(
+            "Unselected inline major trying Blocking: no", "Changed defect wording"
+        ),
+        encoding="utf-8",
+    )
+    cl.ingest_review(ledger, rev, repo)
+    assert len(ledger.get_claim("C1").findings) == 1
+    assert ledger.get_claim("C1").findings[0].kind == "epistemic"
+    assert cl.evaluate_ledger(ledger, repo).claims["C1"].effective_state == "open"
+
+    # [P2] Empty/missing finding_hash or waived_finding_hash must NEVER pass waiver validation.
+    assert cl.has_valid_hygiene_waiver("Dr. Rivera", None, None) is False
+    assert cl.has_valid_hygiene_waiver("Dr. Rivera", "", "") is False
+    assert cl.has_valid_hygiene_waiver("Dr. Rivera", "sha256:abc", None) is False
+    l_nodigest = cl.ClaimLedger(
+        claims=[
+            cl.Claim(
+                id="C1",
+                title="T",
+                findings=[
+                    cl.FindingLink(
+                        id="F9",
+                        summary="Digestless waiver",
+                        severity="major",
+                        kind="hygiene",
+                        status="open",
+                        category="Bioinformatics",
+                        waived_by="Dr. Rivera",
+                    )
+                ],
+            )
+        ],
+        hygiene_todos=[{
+            "id": "F10",
+            "severity": "major",
+            "category": "Bioinformatics",
+            "summary": "Digestless todo waiver",
+            "review_report": ".living/outputs/reviews/r.md",
+            "status": "open",
+            "waived_by": "Dr. Rivera",
+        }],
+    )
+    ev_nd = cl.evaluate_ledger(l_nodigest, repo)
+    assert any("unwaived_epistemic_hygiene:F9" in r for r in ev_nd.claims["C1"].reasons)
+    assert [u["id"] for u in ev_nd.unwaived_hygiene_majors] == ["F10"]
+
+
+def test_codex_full_review_requires_scope_header_and_rejects_named_skips(tmp_path: Path) -> None:
+    repo = _one_claim_repo(tmp_path, scripts=["s.py"])
+    ledger = cl.load_ledger(repo / ".living" / "claims.json", repo)
+    snap = cl.evaluate_ledger(ledger, repo).full_snapshot_hash
+
+    # [P2] Missing **Scope**: header (even with valid specialist count) refuses --full, while still clearing C1.
+    rev_noscope = _write(
+        repo / ".living" / "outputs" / "reviews" / "r_noscope.md",
+        _valid_review(
+            title="# No Scope",
+            snapshot=snap,
+            scope="",
+            subagents_run="7 specialists in 5 sub-agents",
+        ),
+    )
+    res_ns = cl.ingest_review(ledger, rev_noscope, repo, clear_claims=["C1"], is_full_review=True)
+    assert res_ns["cleared_claims"] == ["C1"]
+    assert res_ns["full_review_recorded"] is False
+    assert res_ns["full_review_skipped"] and "missing_scope_header" in res_ns["full_review_skipped"]
+
+    # [P2] Named specialist skip refuses --full; explicit "0 skipped" or "skipped: none" still passes.
+    rev_named_skip = _write(
+        repo / ".living" / "outputs" / "reviews" / "r_named_skip.md",
+        _valid_review(
+            title="# Named Skip",
+            snapshot=snap,
+            scope="Whole analysis directory",
+            subagents_run="7 specialists in 5 sub-agents (bioinformatics skipped: no biology here)",
+        ),
+    )
+    res_skip = cl.ingest_review(ledger, rev_named_skip, repo, clear_claims=["C1"], is_full_review=True)
+    assert res_skip["full_review_recorded"] is False
+    assert res_skip["full_review_skipped"] and "specialists_skipped" in res_skip["full_review_skipped"]
+
+    rev_zero_skip = _write(
+        repo / ".living" / "outputs" / "reviews" / "r_zero_skip.md",
+        _valid_review(
+            title="# Zero Skip",
+            snapshot=snap,
+            scope="Whole analysis directory",
+            subagents_run="7 specialists in 5 sub-agents (skipped: none)",
+        ),
+    )
+    res_ok = cl.ingest_review(ledger, rev_zero_skip, repo, clear_claims=["C1"], is_full_review=True)
+    assert res_ok["full_review_recorded"] is True
+
+
+def test_codex_ast_ancestor_init_and_lineage_hardening(tmp_path: Path) -> None:
+    repo, ledger = _basic_repo(tmp_path)
+
+    # [P2] Non-empty ancestor package __init__.py must be flagged when child is imported & declared.
+    _write(repo / "pkg_active" / "__init__.py", "CALIBRATION = 42\n")
+    _write(repo / "pkg_active" / "child.py", "def run(): return 1\n")
+    _write(repo / "pkg_empty" / "__init__.py", '"""Empty marker."""\n')
+    _write(repo / "pkg_empty" / "child.py", "def noop(): return 0\n")
+    _write(
+        repo / "analysis" / "demo" / "01_cov.py",
+        "import pkg_active.child\nimport pkg_empty.child\n",
+    )
+    _write(repo / "tests" / "test_cov_check.py", "def test_ok(): assert True\n")
+    _write(repo / "data" / "processed" / "golden.csv", "k,v\n1,2\n")
+    _write(repo / "analysis" / "demo" / "make_table.py", "print('make')\n")
+    _write(repo / "analysis" / "demo" / "summarize.py", "print('sum')\n")
+    _write(repo / "analysis" / "demo" / "inferred_writer.py", "print('inf')\n")
+    _write(repo / "analysis" / "demo" / "uncertain_writer.py", "print('unc')\n")
+
+    ledger.get_claim("C1").scripts.extend(["pkg_active/child.py", "pkg_empty/child.py"])
+    ledger.get_claim("C1").checks = ["tests/test_cov_check.py"]
+
+    lineage_dir = repo / ".living" / "log" / "data-lineage"
+    # [P2] Malformed collection shapes must NEVER crash with TypeError.
+    _write(
+        lineage_dir / "2026-12-08-bad1.json",
+        json.dumps({"schema": "v2", "observations": 1, "actions": "not-a-list", "skipped": 7}),
+    )
+    _write(
+        lineage_dir / "2026-12-08-bad2.json",
+        json.dumps({
+            "schema": "v2",
+            "actions": [{"script": "analysis/demo/01_cov.py", "inputs": 123, "outputs": "bad"}],
+            "observations": [{"observation_id": "c:1", "changes": {"created": 99}}],
+        }),
+    )
+    # [P2] Positive write evidence, call-scoped multi-action observation, and checks inputs.
+    _write(
+        lineage_dir / "2026-12-08-good.json",
+        json.dumps({
+            "schema": "mycelium.data_lineage.manifest.v2",
+            "session_id": "2026-12-08-good",
+            "repo_root": str(repo),
+            "actions": [
+                # Shared multi-script call: make_table.py && summarize.py.
+                # Only make_table.py lists out_cov.csv; summarize.py must NOT be blamed!
+                {
+                    "script": "analysis/demo/make_table.py",
+                    "bash_exit": 0,
+                    "tool_outcome": "success",
+                    "observation_id": "claude:shared-1",
+                    "observation_session": "s1",
+                    "inputs": [],
+                    "outputs": [{"rel_path": "analysis/demo/out_cov.csv", "observed_change": "modified"}],
+                },
+                {
+                    "script": "analysis/demo/summarize.py",
+                    "bash_exit": 0,
+                    "tool_outcome": "success",
+                    "observation_id": "claude:shared-1",
+                    "observation_session": "s1",
+                    "inputs": [],
+                    "outputs": [],
+                },
+                # Ambiguous unknown-coverage observation must NOT be reported as observed write.
+                {
+                    "script": "analysis/demo/uncertain_writer.py",
+                    "bash_exit": 0,
+                    "tool_outcome": "success",
+                    "inputs": [],
+                    "outputs": [{"rel_path": "analysis/demo/out_cov.csv", "observed_change": "unknown-coverage"}],
+                },
+                # Unobserved v1-style inferred output must be labeled inferred, NOT observed!
+                {
+                    "script": "analysis/demo/inferred_writer.py",
+                    "bash_exit": 0,
+                    "inputs": [],
+                    "outputs": [{"rel_path": "analysis/demo/out_cov.csv"}],
+                },
+                # Proof check reading undeclared golden fixture must warn on C1!
+                {
+                    "script": "tests/test_cov_check.py",
+                    "bash_exit": 0,
+                    "inputs": [{"rel_path": "data/processed/golden.csv"}],
+                    "outputs": [],
+                },
+            ],
+            "observations": [
+                {
+                    "observation_id": "claude:shared-1",
+                    "host_session_id": "s1",
+                    "status": "no-known-overlap",
+                    "changes": {
+                        "created": [],
+                        "modified": [{"path": "analysis/demo/out_cov.csv"}],
+                    },
+                }
+            ],
+        }),
+    )
+
+    ev = cl.evaluate_ledger(ledger, repo)
+    # 1. Non-empty pkg_active/__init__.py flagged; docstring-only pkg_empty/__init__.py not flagged.
+    c1_imports = {w["target"] for w in ev.dependency_warnings if w["claim_id"] == "C1" and w["kind"] == "undeclared_local_import"}
+    assert "pkg_active/__init__.py" in c1_imports
+    assert "pkg_empty/__init__.py" not in c1_imports
+
+    # 2. Malformed manifests reported in lineage_warnings without crashing.
+    bad_manifests = {w["manifest"] for w in ev.lineage_warnings if w.get("kind") == "invalid_manifest"}
+    assert ".living/log/data-lineage/2026-12-08-bad1.json" in bad_manifests
+    assert ".living/log/data-lineage/2026-12-08-bad2.json" in bad_manifests
+
+    # 3. Call-wide write attributed ONLY to make_table.py, never summarize.py; uncertain_writer ignored;
+    #    inferred_writer labeled lineage_inferred_producer (not observed).
+    c1_deps = {(w["kind"], w["target"]) for w in ev.dependency_warnings if w["claim_id"] == "C1"}
+    assert ("lineage_undeclared_producer", "analysis/demo/make_table.py") in c1_deps
+    assert ("lineage_undeclared_producer", "analysis/demo/summarize.py") not in c1_deps
+    assert ("lineage_undeclared_producer", "analysis/demo/uncertain_writer.py") not in c1_deps
+    assert ("lineage_undeclared_producer", "analysis/demo/inferred_writer.py") not in c1_deps
+    assert ("lineage_inferred_producer", "analysis/demo/inferred_writer.py") in c1_deps
+
+    # 4. Undeclared golden fixture read by depends_on.checks file is caught!
+    assert ("lineage_undeclared_input", "data/processed/golden.csv") in c1_deps

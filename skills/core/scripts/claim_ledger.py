@@ -126,7 +126,12 @@ _SCOPED_SUBAGENTS_RE = re.compile(
     re.IGNORECASE,
 )
 _SPECIALIST_COUNT_RE = re.compile(r"^\s*(?:all\s+)?(\d+)\s+specialists?\b", re.IGNORECASE)
-_NONZERO_SKIPPED_RE = re.compile(r"\b[1-9]\d*\s+skipped\b", re.IGNORECASE)
+_ZERO_SKIP_PHRASE_RE = re.compile(
+    r"\b(?:0|zero|no|none)\s+(?:specialists?\s+|sub-?agents?\s+)?(?:self-)?skipped\b"
+    r"|\b(?:self-)?skipped\s*:\s*(?:0|none)\b",
+    re.IGNORECASE,
+)
+_ANY_SKIP_RE = re.compile(r"\b(?:self-)?skipped\b", re.IGNORECASE)
 _LINEAGE_IGNORED_PREFIXES = (
     ".living/",
     ".mycelium/",
@@ -496,10 +501,12 @@ def has_valid_hygiene_waiver(
     waived_finding_hash: Any,
     finding_hash: Any,
 ) -> bool:
-    """Return True iff `waived_by` is a human signer bound to the current finding hash."""
+    """Return True iff `waived_by` is a human signer bound to a nonempty matching finding hash."""
     if not isinstance(waived_by, str) or not is_human_signer(waived_by):
         return False
-    if finding_hash and waived_finding_hash != finding_hash:
+    if not isinstance(finding_hash, str) or not finding_hash.strip():
+        return False
+    if not isinstance(waived_finding_hash, str) or waived_finding_hash != finding_hash:
         return False
     return True
 
@@ -1917,31 +1924,49 @@ def _is_nonempty_init_file(init_abs: Path, init_cache: dict[Path, bool]) -> bool
     return res
 
 
-def _resolve_module_under_root(
+def _resolve_module_files_under_root(
     search_root: Path,
     mod_name: str,
     repo_root: Path,
     init_cache: dict[Path, bool],
-) -> str | None:
-    """Resolve dotted `mod_name` under `search_root` to a contained repo-relative `.py` path."""
+) -> list[str]:
+    """Resolve dotted `mod_name` under `search_root` to contained repo-relative `.py` paths.
+
+    Returns the resolved module file (or nonempty `__init__.py`) plus any nonempty
+    ancestor package `__init__.py` initializers that Python executes when loading it.
+    """
     parts = mod_name.split(".")
     if not parts or any(not p or p in (".", "..") or "/" in p or "\\" in p for p in parts):
-        return None
+        return []
     try:
         base_rel = search_root.relative_to(repo_root)
     except ValueError:
-        return None
+        return []
+
+    target_norm: str | None = None
     py_rel = (base_rel / Path(*parts[:-1]) / f"{parts[-1]}.py").as_posix()
     py_norm = _normalize_repo_rel_posix(py_rel)
     if py_norm and _is_existing_contained_regular_file(py_norm, repo_root) is not None:
-        return py_norm
-    init_rel = (base_rel / Path(*parts) / "__init__.py").as_posix()
-    init_norm = _normalize_repo_rel_posix(init_rel)
-    if init_norm:
-        init_abs = _is_existing_contained_regular_file(init_norm, repo_root)
-        if init_abs is not None and _is_nonempty_init_file(init_abs, init_cache):
-            return init_norm
-    return None
+        target_norm = py_norm
+    else:
+        init_rel = (base_rel / Path(*parts) / "__init__.py").as_posix()
+        init_norm = _normalize_repo_rel_posix(init_rel)
+        if init_norm:
+            init_abs = _is_existing_contained_regular_file(init_norm, repo_root)
+            if init_abs is not None and _is_nonempty_init_file(init_abs, init_cache):
+                target_norm = init_norm
+    if target_norm is None:
+        return []
+
+    resolved_files: list[str] = [target_norm]
+    for depth in range(1, len(parts)):
+        anc_rel = (base_rel / Path(*parts[:depth]) / "__init__.py").as_posix()
+        anc_norm = _normalize_repo_rel_posix(anc_rel)
+        if anc_norm and anc_norm not in resolved_files:
+            anc_abs = _is_existing_contained_regular_file(anc_norm, repo_root)
+            if anc_abs is not None and _is_nonempty_init_file(anc_abs, init_cache):
+                resolved_files.append(anc_norm)
+    return resolved_files
 
 
 def _python_search_roots(
@@ -2092,11 +2117,14 @@ def _scan_python_local_imports(
                             sub_mod = f"{module}.{name}"
                             matched_sub = False
                             for sroot in search_roots:
-                                found = _resolve_module_under_root(sroot, sub_mod, repo_root, init_cache)
-                                if found is not None:
+                                found_list = _resolve_module_files_under_root(
+                                    sroot, sub_mod, repo_root, init_cache
+                                )
+                                if found_list:
                                     matched_sub = True
-                                    if found != norm_rel and found not in covered_code and not _is_ignored_lineage_path(found):
-                                        _record_import_warning(cid, norm_rel, found, sub_mod)
+                                    for found in found_list:
+                                        if found != norm_rel and found not in covered_code and not _is_ignored_lineage_path(found):
+                                            _record_import_warning(cid, norm_rel, found, sub_mod)
                                     break
                             if not matched_sub:
                                 has_unresolved_name = True
@@ -2104,16 +2132,19 @@ def _scan_python_local_imports(
                         candidates.append((module, search_roots))
 
                 for mod_name, sroots in candidates:
-                    resolved: str | None = None
+                    resolved_list: list[str] = []
                     for sroot in sroots:
-                        resolved = _resolve_module_under_root(sroot, mod_name, repo_root, init_cache)
-                        if resolved is not None:
+                        resolved_list = _resolve_module_files_under_root(
+                            sroot, mod_name, repo_root, init_cache
+                        )
+                        if resolved_list:
                             break
-                    if resolved is None or resolved == norm_rel or resolved in covered_code:
-                        continue
-                    if _is_ignored_lineage_path(resolved):
-                        continue
-                    _record_import_warning(cid, norm_rel, resolved, mod_name)
+                    for resolved in resolved_list:
+                        if resolved == norm_rel or resolved in covered_code:
+                            continue
+                        if _is_ignored_lineage_path(resolved):
+                            continue
+                        _record_import_warning(cid, norm_rel, resolved, mod_name)
     return warnings
 
 
@@ -2183,17 +2214,17 @@ def _scan_observed_lineage(
         cid: _transitive_claim_coverage(cmap[cid], ledger) for cid in order
     }
     claims_by_table: dict[str, list[str]] = defaultdict(list)
-    claims_by_script: dict[str, list[str]] = defaultdict(list)
+    claims_by_code: dict[str, list[str]] = defaultdict(list)
     for cid in order:
         c = cmap[cid]
         for t in c.tables:
             tn = _normalize_repo_rel_posix(t)
-            if tn:
+            if tn and cid not in claims_by_table[tn]:
                 claims_by_table[tn].append(cid)
-        for s in c.scripts:
+        for s in (*c.scripts, *c.checks):
             sn = _normalize_repo_rel_posix(s)
-            if sn:
-                claims_by_script[sn].append(cid)
+            if sn and cid not in claims_by_code[sn]:
+                claims_by_code[sn].append(cid)
 
     dep_warnings: list[dict[str, Any]] = []
     lineage_warnings: list[dict[str, Any]] = []
@@ -2207,6 +2238,13 @@ def _scan_observed_lineage(
             "kind": "unreadable_lineage_dir",
             "message": f"could not list .living/log/data-lineage: {exc}",
         }]
+
+    def _obs_call_key(rec: dict[str, Any]) -> tuple[str, str] | None:
+        oid = rec.get("observation_id")
+        if not isinstance(oid, str) or not oid:
+            return None
+        sess = rec.get("observation_session") or rec.get("host_session_id")
+        return (sess if isinstance(sess, str) else "", oid)
 
     for entry in entries:
         if entry.name.startswith(".") or not entry.name.endswith(".json"):
@@ -2239,116 +2277,268 @@ def _scan_observed_lineage(
 
         manifest_root = doc.get("repo_root") if isinstance(doc.get("repo_root"), str) else None
         session_id = doc.get("session_id") if isinstance(doc.get("session_id"), str) else entry.stem
+        malformed_fields: list[str] = []
+
+        raw_obs = doc.get("observations")
+        obs_by_key: dict[tuple[str, str], dict[str, Any]] = {}
         obs_by_id: dict[str, dict[str, Any]] = {}
-        for obs in doc.get("observations") or []:
-            if isinstance(obs, dict) and isinstance(obs.get("observation_id"), str):
-                obs_by_id[obs["observation_id"]] = obs
+        if raw_obs is None:
+            pass
+        elif isinstance(raw_obs, list):
+            for idx, obs in enumerate(raw_obs):
+                if not isinstance(obs, dict):
+                    malformed_fields.append(f"observations[{idx}]")
+                    continue
+                oid = obs.get("observation_id")
+                if isinstance(oid, str) and oid:
+                    ok = _obs_call_key(obs)
+                    if ok is not None:
+                        obs_by_key[ok] = obs
+                    obs_by_id[oid] = obs
+                changes = obs.get("changes")
+                if changes is not None and not isinstance(changes, dict):
+                    malformed_fields.append(f"observations[{idx}].changes")
+                elif isinstance(changes, dict):
+                    for ch_kind in ("created", "modified"):
+                        ch_val = changes.get(ch_kind)
+                        if ch_val is not None and not isinstance(ch_val, list):
+                            malformed_fields.append(f"observations[{idx}].changes.{ch_kind}")
+        else:
+            malformed_fields.append("observations")
+
+        raw_actions = doc.get("actions")
+        actions_list: list[dict[str, Any]] = []
+        if raw_actions is None:
+            pass
+        elif isinstance(raw_actions, list):
+            for idx, act in enumerate(raw_actions):
+                if isinstance(act, dict):
+                    actions_list.append(act)
+                else:
+                    malformed_fields.append(f"actions[{idx}]")
+        else:
+            malformed_fields.append("actions")
+
+        # Count how many actions share each observation call so call-wide filesystem
+        # changes are never misattributed across every script in a multi-script shell call.
+        actions_per_obs: Counter[tuple[str, str]] = Counter()
+        observed_output_claimants: dict[tuple[str, str], dict[str, set[str]]] = defaultdict(
+            lambda: defaultdict(set)
+        )
+        for act in actions_list:
+            okey = _obs_call_key(act)
+            if okey is not None:
+                actions_per_obs[okey] += 1
+            s_rel = _frame_lineage_path(act.get("script"), None, manifest_root, repo_root)
+            raw_outs = act.get("outputs")
+            if okey is not None and s_rel and isinstance(raw_outs, list):
+                for rec in raw_outs:
+                    if not isinstance(rec, dict):
+                        continue
+                    if rec.get("observed_change") in ("created", "modified"):
+                        o_rel = _frame_lineage_path(
+                            rec.get("path"), rec.get("rel_path"), manifest_root, repo_root
+                        )
+                        if o_rel:
+                            observed_output_claimants[okey][o_rel].add(s_rel)
 
         unavailable_obs = 0
-        actions = doc.get("actions")
-        if isinstance(actions, list):
-            for action in actions:
-                if not isinstance(action, dict):
-                    continue
-                if action.get("observation_status") == "unavailable":
-                    unavailable_obs += 1
-                script_rel = _frame_lineage_path(
-                    action.get("script"), None, manifest_root, repo_root
-                )
-                if (
-                    not script_rel
-                    or _is_ignored_lineage_path(script_rel)
-                    or _is_existing_contained_regular_file(script_rel, repo_root) is None
-                ):
-                    continue
+        for idx, action in enumerate(actions_list):
+            if action.get("observation_status") == "unavailable":
+                unavailable_obs += 1
+            raw_inputs = action.get("inputs")
+            if raw_inputs is not None and not isinstance(raw_inputs, list):
+                malformed_fields.append(f"actions[{idx}].inputs")
+                raw_inputs = []
+            raw_outputs = action.get("outputs")
+            if raw_outputs is not None and not isinstance(raw_outputs, list):
+                malformed_fields.append(f"actions[{idx}].outputs")
+                raw_outputs = []
 
-                exit_code = action.get("bash_exit")
-                failed = (
-                    action.get("tool_outcome") == "failure"
-                    or (isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0)
-                )
+            script_rel = _frame_lineage_path(
+                action.get("script"), None, manifest_root, repo_root
+            )
+            if (
+                not script_rel
+                or _is_ignored_lineage_path(script_rel)
+                or _is_existing_contained_regular_file(script_rel, repo_root) is None
+            ):
+                continue
 
-                if not failed:
-                    output_paths: set[str] = set()
-                    for rec in action.get("outputs") or []:
-                        if not isinstance(rec, dict):
-                            continue
-                        if rec.get("observed_change") in ("unchanged", "deleted"):
-                            continue
-                        out_rel = _frame_lineage_path(
-                            rec.get("path"), rec.get("rel_path"), manifest_root, repo_root
+            exit_code = action.get("bash_exit")
+            failed = (
+                action.get("tool_outcome") == "failure"
+                or (isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0)
+            )
+
+            if not failed:
+                okey = _obs_call_key(action)
+                obs_obj = None
+                if okey is not None:
+                    obs_obj = obs_by_key.get(okey) or obs_by_id.get(okey[1])
+                single_action_obs = okey is not None and actions_per_obs[okey] == 1
+                obs_overlap = (
+                    isinstance(obs_obj, dict) and obs_obj.get("status") == "overlap"
+                ) or action.get("observation_status") == "overlap"
+
+                observed_outputs: set[str] = set()
+                inferred_outputs: set[str] = set()
+                for rec in raw_outputs or []:
+                    if not isinstance(rec, dict):
+                        continue
+                    out_rel = _frame_lineage_path(
+                        rec.get("path"), rec.get("rel_path"), manifest_root, repo_root
+                    )
+                    if not out_rel or _is_ignored_lineage_path(out_rel):
+                        continue
+                    obs_ch = rec.get("observed_change")
+                    if obs_ch in ("created", "modified"):
+                        sole_claimant = (
+                            okey is None
+                            or single_action_obs
+                            or observed_output_claimants[okey].get(out_rel) == {script_rel}
                         )
-                        if out_rel and not _is_ignored_lineage_path(out_rel):
-                            output_paths.add(out_rel)
-                    obs_id = action.get("observation_id")
-                    if isinstance(obs_id, str) and obs_id in obs_by_id:
-                        changes = obs_by_id[obs_id].get("changes")
-                        if isinstance(changes, dict):
-                            for ch_kind in ("created", "modified"):
-                                for ch in changes.get(ch_kind) or []:
-                                    if isinstance(ch, dict):
-                                        out_rel = _frame_lineage_path(
-                                            ch.get("path"), ch.get("path"), manifest_root, repo_root
-                                        )
-                                        if out_rel and not _is_ignored_lineage_path(out_rel):
-                                            output_paths.add(out_rel)
+                        if sole_claimant:
+                            observed_outputs.add(out_rel)
+                        else:
+                            inferred_outputs.add(out_rel)
+                    elif obs_ch is None:
+                        # Unobserved v1/fallback output: report honestly as inferred, not observed.
+                        if action.get("observation_id") is None and action.get("observation_status") is None:
+                            inferred_outputs.add(out_rel)
 
-                    for out_rel in sorted(output_paths):
-                        for cid in claims_by_table.get(out_rel, ()):
-                            covered_code, _ = coverage_by_claim[cid]
-                            if script_rel not in covered_code:
-                                key = (cid, "lineage_undeclared_producer", out_rel, script_rel)
-                                if key not in seen_dep:
-                                    seen_dep.add(key)
-                                    dep_warnings.append({
-                                        "claim_id": cid,
-                                        "kind": "lineage_undeclared_producer",
-                                        "source": out_rel,
-                                        "target": script_rel,
-                                        "manifest": manifest_rel,
-                                        "message": (
-                                            f"observed lineage ({manifest_rel}) shows {script_rel} wrote "
-                                            f"{out_rel}, but {script_rel} is not in {cid} depends_on.scripts"
-                                        ),
-                                    })
+                # Call-wide filesystem changes apply only when a single non-overlapping action
+                # ran in that observation call.
+                if single_action_obs and not obs_overlap and isinstance(obs_obj, dict):
+                    changes = obs_obj.get("changes")
+                    if isinstance(changes, dict):
+                        for ch_kind in ("created", "modified"):
+                            ch_list = changes.get(ch_kind)
+                            if not isinstance(ch_list, list):
+                                continue
+                            for ch in ch_list:
+                                if isinstance(ch, dict):
+                                    out_rel = _frame_lineage_path(
+                                        ch.get("path"), ch.get("path"), manifest_root, repo_root
+                                    )
+                                    if out_rel and not _is_ignored_lineage_path(out_rel):
+                                        observed_outputs.add(out_rel)
 
-                target_claims = claims_by_script.get(script_rel, ())
-                if target_claims:
-                    for rec in action.get("inputs") or []:
-                        if not isinstance(rec, dict):
-                            continue
-                        in_rel = _frame_lineage_path(
-                            rec.get("path"), rec.get("rel_path"), manifest_root, repo_root
-                        )
-                        if (
-                            not in_rel
-                            or in_rel == script_rel
-                            or _is_ignored_lineage_path(in_rel)
-                            or _is_existing_contained_regular_file(in_rel, repo_root) is None
-                        ):
-                            continue
-                        for cid in target_claims:
-                            _, covered_all = coverage_by_claim[cid]
-                            if in_rel not in covered_all:
-                                key = (cid, "lineage_undeclared_input", script_rel, in_rel)
-                                if key not in seen_dep:
-                                    seen_dep.add(key)
-                                    dep_warnings.append({
-                                        "claim_id": cid,
-                                        "kind": "lineage_undeclared_input",
-                                        "source": script_rel,
-                                        "target": in_rel,
-                                        "manifest": manifest_rel,
-                                        "message": (
-                                            f"observed lineage ({manifest_rel}) shows {script_rel} read "
-                                            f"{in_rel}, which is not declared in {cid} depends_on"
-                                        ),
-                                    })
+                inferred_outputs -= observed_outputs
+                for out_rel in sorted(observed_outputs):
+                    for cid in claims_by_table.get(out_rel, ()):
+                        covered_code, _ = coverage_by_claim[cid]
+                        if script_rel not in covered_code:
+                            key = (cid, "lineage_undeclared_producer", out_rel, script_rel)
+                            if key not in seen_dep:
+                                seen_dep.add(key)
+                                dep_warnings.append({
+                                    "claim_id": cid,
+                                    "kind": "lineage_undeclared_producer",
+                                    "evidence": "observed",
+                                    "source": out_rel,
+                                    "target": script_rel,
+                                    "manifest": manifest_rel,
+                                    "message": (
+                                        f"observed lineage ({manifest_rel}) shows {script_rel} wrote "
+                                        f"{out_rel}, but {script_rel} is not in {cid} depends_on.scripts"
+                                    ),
+                                })
+                for out_rel in sorted(inferred_outputs):
+                    for cid in claims_by_table.get(out_rel, ()):
+                        covered_code, _ = coverage_by_claim[cid]
+                        if script_rel not in covered_code:
+                            key = (cid, "lineage_inferred_producer", out_rel, script_rel)
+                            if key not in seen_dep:
+                                seen_dep.add(key)
+                                dep_warnings.append({
+                                    "claim_id": cid,
+                                    "kind": "lineage_inferred_producer",
+                                    "evidence": "inferred",
+                                    "source": out_rel,
+                                    "target": script_rel,
+                                    "manifest": manifest_rel,
+                                    "message": (
+                                        f"inferred lineage ({manifest_rel}) links {script_rel} to "
+                                        f"output {out_rel} (unverified by filesystem observation), "
+                                        f"and {script_rel} is not in {cid} depends_on.scripts"
+                                    ),
+                                })
 
-        skipped_list = doc.get("skipped") if isinstance(doc.get("skipped"), list) else []
-        summary = doc.get("summary") if isinstance(doc.get("summary"), dict) else {}
+            target_claims = claims_by_code.get(script_rel, ())
+            if target_claims:
+                for rec in raw_inputs or []:
+                    if not isinstance(rec, dict):
+                        continue
+                    in_rel = _frame_lineage_path(
+                        rec.get("path"), rec.get("rel_path"), manifest_root, repo_root
+                    )
+                    if (
+                        not in_rel
+                        or in_rel == script_rel
+                        or _is_ignored_lineage_path(in_rel)
+                        or _is_existing_contained_regular_file(in_rel, repo_root) is None
+                    ):
+                        continue
+                    for cid in target_claims:
+                        _, covered_all = coverage_by_claim[cid]
+                        if in_rel not in covered_all:
+                            key = (cid, "lineage_undeclared_input", script_rel, in_rel)
+                            if key not in seen_dep:
+                                seen_dep.add(key)
+                                dep_warnings.append({
+                                    "claim_id": cid,
+                                    "kind": "lineage_undeclared_input",
+                                    "source": script_rel,
+                                    "target": in_rel,
+                                    "manifest": manifest_rel,
+                                    "message": (
+                                        f"observed lineage ({manifest_rel}) shows {script_rel} read "
+                                        f"{in_rel}, which is not declared in {cid} depends_on"
+                                    ),
+                                })
+
+        raw_skipped = doc.get("skipped")
+        if raw_skipped is not None and not isinstance(raw_skipped, list):
+            malformed_fields.append("skipped")
+            skipped_list: list[Any] = []
+        else:
+            skipped_list = raw_skipped or []
+
+        raw_summary = doc.get("summary")
+        if raw_summary is not None and not isinstance(raw_summary, dict):
+            malformed_fields.append("summary")
+            summary: dict[str, Any] = {}
+        else:
+            summary = raw_summary or {}
+            if summary.get("observations_missing") is not None and not isinstance(
+                summary.get("observations_missing"), list
+            ):
+                malformed_fields.append("summary.observations_missing")
+            if summary.get("unresolved_calls") is not None and not isinstance(
+                summary.get("unresolved_calls"), list
+            ):
+                malformed_fields.append("summary.unresolved_calls")
+            if summary.get("skipped_count") is not None and (
+                not isinstance(summary.get("skipped_count"), int)
+                or isinstance(summary.get("skipped_count"), bool)
+            ):
+                malformed_fields.append("summary.skipped_count")
+
+        if malformed_fields:
+            lineage_warnings.append({
+                "manifest": manifest_rel,
+                "session_id": session_id,
+                "kind": "invalid_manifest",
+                "malformed_fields": sorted(set(malformed_fields)),
+                "message": (
+                    f"{manifest_rel} has malformed field(s): "
+                    + ", ".join(sorted(set(malformed_fields)))
+                ),
+            })
+
         skipped_count = len(skipped_list)
-        if not skipped_count and isinstance(summary.get("skipped_count"), int):
+        if not skipped_count and isinstance(summary.get("skipped_count"), int) and not isinstance(summary.get("skipped_count"), bool):
             skipped_count = summary["skipped_count"]
         skip_reasons = sorted({
             str(s.get("skip_reason") or "unknown")
@@ -2828,7 +3018,12 @@ class _ReviewReportMeta:
 
 def _check_full_review_eligibility(meta: _ReviewReportMeta) -> str | None:
     """Return None when `meta` documents an unscoped full specialist review, else skip reason."""
-    if meta.scope and _SCOPED_SCOPE_RE.search(meta.scope):
+    if not meta.scope:
+        return (
+            "incomplete_full_review:missing_scope_header "
+            "(report header must declare an unscoped '**Scope**: ...' line to record --full)"
+        )
+    if _SCOPED_SCOPE_RE.search(meta.scope):
         return (
             "incomplete_full_review:report_scope_is_scoped "
             "(rerun ingest-review without --full for scoped/focused passes)"
@@ -2843,7 +3038,8 @@ def _check_full_review_eligibility(meta: _ReviewReportMeta) -> str | None:
             "incomplete_full_review:subagents_header_marks_scoped_review "
             "(rerun ingest-review without --full for scoped/targeted passes)"
         )
-    if _NONZERO_SKIPPED_RE.search(meta.subagents_run):
+    stripped_skips = _ZERO_SKIP_PHRASE_RE.sub("", meta.subagents_run)
+    if _ANY_SKIP_RE.search(stripped_skips):
         return (
             "incomplete_full_review:specialists_skipped "
             "(report header records skipped specialist(s); rerun without --full)"
@@ -3355,19 +3551,32 @@ def ingest_review(
                     return True
         return False
 
+    def _has_explicit_stored_hygiene(pf: ParsedFinding) -> bool:
+        prev_h = existing_hygiene_by_key.get((rev_rel, pf.id))
+        if prev_h is None or not bool(prev_h.get("explicit_bind")):
+            return False
+        if prev_h.get("finding_hash") != pf.finding_hash:
+            return False
+        if not requires_epistemic_hygiene_waiver(pf.severity, pf.category):
+            return True
+        if str(prev_h.get("status") or "open").strip().lower() == "resolved":
+            return True
+        return has_valid_hygiene_waiver(
+            prev_h.get("waived_by"), prev_h.get("waived_finding_hash"), pf.finding_hash
+        )
+
     # Preflight inline claim IDs before mutating the ledger.
     for pf in parsed:
         if pf.id in bind_map:
             continue
         stored_links = stored_by_fid.get(pf.id, [])
-        if any(f.explicit_bind for _, f in stored_links):
+        if any(f.explicit_bind for _, f in stored_links) or _has_explicit_stored_hygiene(pf):
             continue
         if pf.declared_claims or pf.declared_kind:
             eff_kind = pf.declared_kind or ("epistemic" if pf.severity == "major" else "hygiene")
             if (
                 eff_kind == "hygiene"
                 and requires_epistemic_hygiene_waiver(pf.severity, pf.category)
-                and waiver_signer is None
                 and not _has_existing_epistemic_hygiene_clearance(pf)
             ):
                 eff_kind = "epistemic"
@@ -3408,27 +3617,33 @@ def ingest_review(
         stored_links = stored_by_fid.get(pf.id, [])
         has_explicit_stored = any(f.explicit_bind for _, f in stored_links)
         is_explicit_now = False
+        explicit_waiver_now = False
         reconcile_superseded = False
 
         if pf.id in bind_map:
             target_claims, kind, refutes = bind_map[pf.id]
             target_specs = [(cid, kind, refutes) for cid in target_claims]
             is_explicit_now = True
+            explicit_waiver_now = waiver_signer is not None
             reconcile_superseded = True
         elif has_explicit_stored:
             # Preserve explicit --bind overrides across re-ingestion until explicitly rebound.
             target_specs = [(cid, f.kind, f.refutes_assumption) for cid, f in stored_links if f.explicit_bind]
             kind = target_specs[0][1]
             is_explicit_now = True
+        elif _has_explicit_stored_hygiene(pf):
+            # Preserve explicit targetless --bind F<n>=:hygiene (and its human waiver)
+            # across unchanged re-ingestion even if the report carries inline **Claims:**.
+            continue
         elif pf.declared_claims or pf.declared_kind:
             kind = pf.declared_kind or ("epistemic" if pf.severity == "major" else "hygiene")
             if (
                 kind == "hygiene"
                 and requires_epistemic_hygiene_waiver(pf.severity, pf.category)
-                and waiver_signer is None
                 and not _has_existing_epistemic_hygiene_clearance(pf)
             ):
-                # Inline **Blocking:** no cannot silently downgrade a Major epistemic finding.
+                # Inline **Blocking:** no cannot silently downgrade a Major epistemic finding;
+                # waivers apply only when explicitly selected via --bind ...:hygiene.
                 kind = "epistemic"
             target_claims = [c for c in pf.declared_claims if c in cmap]
             if kind == "epistemic" and not target_claims:
@@ -3485,7 +3700,9 @@ def ingest_review(
                     "status": "open",
                     "finding_hash": pf.finding_hash,
                 }
-                if needs_waiver and waiver_signer is not None:
+                if is_explicit_now:
+                    item["explicit_bind"] = True
+                if needs_waiver and explicit_waiver_now and waiver_signer is not None:
                     item["waived_by"] = waiver_signer
                     item["waived_at"] = ts
                     item["waived_finding_hash"] = pf.finding_hash
@@ -3498,7 +3715,11 @@ def ingest_review(
                 prev_h["summary"] = pf.title
                 prev_h["finding_hash"] = pf.finding_hash
                 prev_h["status"] = "open"
-                if needs_waiver and waiver_signer is not None:
+                if is_explicit_now:
+                    prev_h["explicit_bind"] = True
+                else:
+                    prev_h.pop("explicit_bind", None)
+                if needs_waiver and explicit_waiver_now and waiver_signer is not None:
                     prev_h["waived_by"] = waiver_signer
                     prev_h["waived_at"] = ts
                     prev_h["waived_finding_hash"] = pf.finding_hash
@@ -3507,10 +3728,13 @@ def ingest_review(
                     prev_h.pop("waived_at", None)
                     prev_h.pop("waived_finding_hash", None)
                 hygiene_added.append(prev_h)
-            elif needs_waiver and waiver_signer is not None:
-                prev_h["waived_by"] = waiver_signer
-                prev_h["waived_at"] = ts
-                prev_h["waived_finding_hash"] = pf.finding_hash
+            else:
+                if is_explicit_now:
+                    prev_h["explicit_bind"] = True
+                if needs_waiver and explicit_waiver_now and waiver_signer is not None:
+                    prev_h["waived_by"] = waiver_signer
+                    prev_h["waived_at"] = ts
+                    prev_h["waived_finding_hash"] = pf.finding_hash
             continue
 
         _drop_hygiene_todo(pf.id)
@@ -3520,6 +3744,7 @@ def ingest_review(
                 link_kind == "hygiene"
                 and requires_epistemic_hygiene_waiver(pf.severity, pf.category)
             )
+            apply_waiver_here = needs_waiver and explicit_waiver_now and waiver_signer is not None
             existing = next(
                 (f for f in claim.findings if f.id == pf.id and f.review_report == rev_rel),
                 None,
@@ -3537,9 +3762,9 @@ def ingest_review(
                         refutes_assumption=link_refutes,
                         finding_hash=pf.finding_hash,
                         explicit_bind=is_explicit_now,
-                        waived_by=waiver_signer if needs_waiver else None,
-                        waived_at=ts if (needs_waiver and waiver_signer) else None,
-                        waived_finding_hash=pf.finding_hash if (needs_waiver and waiver_signer) else None,
+                        waived_by=waiver_signer if apply_waiver_here else None,
+                        waived_at=ts if apply_waiver_here else None,
+                        waived_finding_hash=pf.finding_hash if apply_waiver_here else None,
                     )
                 )
             else:
@@ -3555,7 +3780,7 @@ def ingest_review(
                 existing.refutes_assumption = link_refutes
                 existing.finding_hash = pf.finding_hash
                 existing.explicit_bind = is_explicit_now
-                if needs_waiver and waiver_signer is not None:
+                if apply_waiver_here:
                     existing.waived_by = waiver_signer
                     existing.waived_at = ts
                     existing.waived_finding_hash = pf.finding_hash

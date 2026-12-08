@@ -17,28 +17,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     findings in epistemic categories (`Empirical claims & results`,
     `Statistics & causal inference`, `Data pipeline & leakage`,
     `Bioinformatics`, `LLM coding antipatterns`) can no longer route to
-    `:hygiene` or downgrade via inline `**Blocking:** no` without explicit
-    human sign-off (`--waive-hygiene-by "<Human Name>"`), bound to the finding's
-    content hash and validated on both ingestion and evaluation (mechanical
-    categories `Documentation & schema fidelity`, `Code quality`, Minor
-    findings, and already-resolved historical hygiene entries remain unaffected).
-  - **Header-verified `--full` passes:** `ingest-review --full` now checks
-    unfenced report header `**Scope**:` and `**Sub-agents run**:` fields before
-    updating `last_full_review_hash`, refusing scoped passes or partial
-    re-reviews (e.g., 2-agent verification audits) while still clearing their
-    dirty claims cleanly.
+    `:hygiene` or downgrade via inline `**Blocking:** no` unless explicitly
+    selected with `--bind F<n>=...:hygiene` and signed off via
+    `--waive-hygiene-by "<Human Name>"`, bound to a nonempty `finding_hash`
+    (preserved across unchanged re-ingestion, invalidated on revision, and
+    validated on both ingestion and evaluation; mechanical categories
+    `Documentation & schema fidelity`, `Code quality`, Minor findings, and
+    already-resolved historical hygiene entries remain unaffected).
+  - **Header-verified `--full` passes:** `ingest-review --full` now requires
+    unfenced report header `**Scope**:` (unscoped) and `**Sub-agents run**:`
+    (full specialist coverage with no numeric or named skips) before updating
+    `last_full_review_hash`, refusing scoped passes or partial re-reviews
+    (e.g., 2-agent verification audits) while still clearing their dirty claims
+    cleanly.
   - **Executable proof obligations (`depends_on.checks`):** Claims can declare
     test/tripwire files under `depends_on.checks`, hashed into `evidence_hash`
     when non-empty (omitted when empty so existing ledgers keep identical
-    hashes) and covered by containment, symlink, and mtime-freshness checks.
+    hashes) and covered by containment, symlink, mtime-freshness, AST-import,
+    and lineage-input checks.
   - **Non-blocking AST & observed-lineage missing-edge warning floor:** `check`,
     `plan-review`, and `gate-crystallize` scan declared Python `scripts`/`checks`
     for undeclared in-repo local `.py` imports (including `importlib.import_module`
-    literals, respecting transitive upstream claim coverage, stdlib/`TYPE_CHECKING`
-    exclusions, and symlink safety) and cross-check `.living/log/data-lineage/*.json`
-    for undeclared table producers, undeclared in-repo inputs, and lineage gaps
-    (`skipped`, unavailable/missing observations, unresolved calls, or unsafe/corrupt
-    manifests) as advisory `dependency_warnings` and `lineage_warnings`.
+    literals and nonempty ancestor package `__init__.py` initializers, respecting
+    transitive upstream claim coverage, stdlib/`TYPE_CHECKING` exclusions, and
+    symlink safety) and cross-check `.living/log/data-lineage/*.json` for
+    undeclared table producers (requiring positive `created`/`modified` evidence
+    for observed warnings, labeling unobserved/ambiguous outputs as inferred, and
+    scoping multi-script call changes), undeclared in-repo inputs of declared
+    `scripts`/`checks`, and lineage gaps (`skipped`, unavailable/missing
+    observations, unresolved calls, or unsafe/malformed manifests) as advisory
+    `dependency_warnings` and `lineage_warnings`.
 
 - **Stop names files no declared step lists.** In a repository that chose
   Snakemake or DVC, an accepting Stop adds an advisory `DECLARED STEPS
