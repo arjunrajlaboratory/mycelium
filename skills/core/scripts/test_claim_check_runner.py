@@ -3010,4 +3010,195 @@ def test_r21_p2_6_isolated_python_launcher_fails_closed_on_stale_pyc(
         c_py, ledger_py, root_py, runner="python", python_exe=str(wrapper)
     )
     assert rec_iso_py["status"] == "failed", rec_iso_py
-    assert rec_iso_py["checks"][0]["failure_reason"] == "no_pyc_guard_not_loaded", rec_iso_py
+    # Under `_PYTHON_BOOTSTRAP`, `-I` runs live-source loading in-process and fails on `val() == 2`!
+    assert rec_iso_py["checks"][0]["failure_reason"] in (
+        "nonzero_exit:1",
+        "no_pyc_guard_not_loaded",
+    ), rec_iso_py
+
+
+def test_r22_p2_1_warmup_launcher_cannot_forge_guard_sentinel(tmp_path: Path) -> None:
+    """[R22-P2-1] A launcher that runs a warm-up normal Python process before executing the real
+    check under `-I` must NOT be able to forge the no-pyc guard sentinel for either `pytest` or
+    `python` runners."""
+    import py_compile
+
+    helper_path = _write(tmp_path / "helper_r22.py", "def val():\n    return 1\n")
+    py_compile.compile(str(helper_path), doraise=True)
+    st_before = helper_path.stat()
+    helper_path.write_text("def val():\n    return 2\n", encoding="utf-8")
+    os.utime(helper_path, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+
+    _write(
+        tmp_path / "tests" / "test_wu.py",
+        "import sys\nfrom pathlib import Path\n"
+        "sys.path.insert(0, str(Path(__file__).resolve().parents[1]))\n"
+        "import helper_r22\n\ndef test_val():\n    assert helper_r22.val() == 1\n",
+    )
+    _write(
+        tmp_path / "checks" / "check_wu.py",
+        "import sys\nsys.path.insert(0, '.')\nimport helper_r22\nassert helper_r22.val() == 1\n",
+    )
+    # Launcher 1: warm-up `python -c pass` followed by `exec python -I "$@"`.
+    wu_iso = _write(
+        tmp_path / "py_warmup_iso.sh",
+        f"#!/bin/sh\n{sys.executable} -c 'pass'\nexec {sys.executable} -I \"$@\"\n",
+    )
+    wu_iso.chmod(0o755)
+    # Launcher 2: warm-up `python -c pass` then strips `-B -c <bootstrap>` and runs `python -I <script>` directly.
+    wu_strip = _write(
+        tmp_path / "py_warmup_strip.sh",
+        f"#!/bin/sh\n{sys.executable} -c 'pass'\nexec {sys.executable} -I \"$4\"\n",
+    )
+    wu_strip.chmod(0o755)
+
+    root_p, ledger_p, c_p = _basic_repo(tmp_path, checks=["tests/test_wu.py"])
+    rec_p = ccr.run_claim_checks(c_p, ledger_p, root_p, runner="pytest", python_exe=str(wu_iso))
+    assert rec_p["status"] == "failed", rec_p
+    assert rec_p["checks"][0]["failure_reason"] == "no_pyc_guard_not_loaded", rec_p
+
+    root_py, ledger_py, c_py = _basic_repo(tmp_path, checks=["checks/check_wu.py"])
+    rec_py1 = ccr.run_claim_checks(c_py, ledger_py, root_py, runner="python", python_exe=str(wu_iso))
+    assert rec_py1["status"] == "failed", rec_py1
+    rec_py2 = ccr.run_claim_checks(c_py, ledger_py, root_py, runner="python", python_exe=str(wu_strip))
+    assert rec_py2["status"] == "failed", rec_py2
+    assert rec_py2["checks"][0]["failure_reason"] == "no_pyc_guard_not_loaded", rec_py2
+
+
+def test_r22_p2_2_optimized_python_launcher_fails_closed_all_runners(tmp_path: Path) -> None:
+    """[R22-P2-2] A launcher passing `-O` (which disables Python `assert` statements) must fail
+    closed with `python_optimize_enabled` across `python`, `pytest`, and `unittest` runners."""
+    opt_wrapper = _write(
+        tmp_path / "py_opt.sh",
+        f"#!/bin/sh\nexec {sys.executable} -O \"$@\"\n",
+    )
+    opt_wrapper.chmod(0o755)
+
+    repo = tmp_path / "repo_opt"
+    _write(repo / "helper_opt.py", "def check():\n    assert 1 == 2, 'must fail'\n")
+    _write(repo / "checks" / "plain_assert.py", "assert 1 == 2\n")
+    _write(
+        repo / "tests" / "test_helper_assert.py",
+        "import sys\nfrom pathlib import Path\n"
+        "sys.path.insert(0, str(Path(__file__).resolve().parents[1]))\n"
+        "import helper_opt\n\ndef test_h():\n    helper_opt.check()\n",
+    )
+    _write(
+        repo / "tests" / "test_unit_assert.py",
+        "import unittest\n\nclass T(unittest.TestCase):\n    def test_a(self):\n        assert 1 == 2\n",
+    )
+
+    for rel, run_mode in (
+        ("checks/plain_assert.py", "python"),
+        ("tests/test_helper_assert.py", "pytest"),
+        ("tests/test_unit_assert.py", "unittest"),
+    ):
+        root, ledger, claim = _basic_repo(repo, checks=[rel])
+        rec = ccr.run_claim_checks(claim, ledger, root, runner=run_mode, python_exe=str(opt_wrapper))
+        assert rec["status"] == "failed", (run_mode, rec)
+        assert rec["checks"][0]["failure_reason"] == "python_optimize_enabled", (run_mode, rec)
+
+
+def test_r22_p2_3_transient_conftest_between_checks_caught_as_mutated(tmp_path: Path) -> None:
+    """[R22-P2-3] If check #1 creates `tests/conftest.py` and check #2 uses its fixture and
+    removes `tests/conftest.py` at session finish, `run_claim_checks` must catch the mid-run
+    mutation and mark the receipt `mutated` with `tests/conftest.py` in `mutated_artifacts`."""
+    _write(
+        tmp_path / "checks" / "a_make_conftest.py",
+        "from pathlib import Path\n"
+        "Path('tests/conftest.py').write_text(\n"
+        "    'import pytest\\nfrom pathlib import Path\\n'\n"
+        "    '@pytest.fixture\\ndef magic():\\n    return 42\\n'\n"
+        "    'def pytest_sessionfinish(session, exitstatus):\\n'\n"
+        "    '    p = Path(__file__)\\n    if p.exists():\\n        p.unlink()\\n',\n"
+        "    encoding='utf-8',\n"
+        ")\n",
+    )
+    _write(
+        tmp_path / "tests" / "b_use_conftest.py",
+        "def test_needs_magic(magic):\n    assert magic == 42\n",
+    )
+    root, ledger, c1 = _basic_repo(
+        tmp_path, checks=["checks/a_make_conftest.py", "tests/b_use_conftest.py"]
+    )
+    rec = ccr.run_claim_checks(c1, ledger, root, runner="auto")
+    assert rec["status"] == "mutated", rec
+    assert "tests/conftest.py" in rec["mutated_artifacts"], rec
+    assert not (root / "tests" / "conftest.py").exists()
+    eh, ch = _eval_claim(ledger, root, "C1")
+    for mode in ("advisory", "required"):
+        ev = ccr.evaluate_check_receipt(
+            c1, rec, current_evidence_hash=eh, check_hashes=ch, mode=mode
+        )
+        assert ev["status"] == "mutated" and ev["blocking_reasons"], (mode, ev)
+
+
+def test_r22_p2_4_toml_multiline_basic_string_line_continuation_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R22-P2-4] Without `tomllib` (Python 3.10 fallback), TOML line-ending backslashes inside
+    triple-quoted basic strings (`\"\"\"...\"\"\"`) must be trimmed per TOML 1.0 so `auto`
+    matches pytest's `python_files` collection."""
+    monkeypatch.setitem(sys.modules, "tomllib", None)
+
+    ml_cont = (
+        "[tool.pytest.ini_options]\n"
+        'python_files = """\\\n'
+        "  verify_*.py \\\n"
+        "  check_*.py\n"
+        '"""\n'
+    )
+    has_sec, pats = ccr._extract_toml_python_files(ml_cont)
+    assert has_sec is True
+    assert pats == ["verify_*.py", "check_*.py"], pats
+
+    ml_lit = "[pytest]\npython_files = '''\nverify_*.py\n'''\n"
+    has_sec2, pats2 = ccr._extract_toml_python_files(ml_lit, allow_bare_pytest=True)
+    assert has_sec2 is True
+    assert pats2 == ["verify_*.py"], pats2
+
+    repo = tmp_path / "r_ml_cont"
+    _write(repo / "pyproject.toml", ml_cont)
+    _write(repo / "checks" / "verify_cont.py", "def test_fail():\n    assert False\n")
+    root, ledger, c1 = _basic_repo(repo, checks=["checks/verify_cont.py"])
+    rec = ccr.run_claim_checks(c1, ledger, root, runner="auto")
+    assert rec["status"] == "failed", rec
+    assert rec["checks"][0]["runner"] == "pytest", rec
+    assert rec["checks"][0]["failed_count"] == 1
+
+
+def test_r22_p2_5_nested_pyproject_preserves_pytest_rootpath(tmp_path: Path) -> None:
+    """[R22-P2-5] A nested `pkg/pyproject.toml` without `[tool.pytest]` must preserve pytest 9's
+    `pytestconfig.rootpath == pkg` fallback inside `repo_root` while still blocking parent
+    `../pytest.ini` outside `repo_root`, and editing/removing `pkg/pyproject.toml` invalidates
+    prior receipts."""
+    outer = tmp_path / "outer"
+    _write(outer / "pytest.ini", "[pytest]\npython_functions = bogus_*\n")
+    repo = outer / "repo"
+    _write(repo / "pkg" / "pyproject.toml", '[project]\nname = "pkg"\n')
+    _write(
+        repo / "pkg" / "tests" / "test_rootpath.py",
+        "from pathlib import Path\n\n"
+        "def test_rootpath(pytestconfig):\n"
+        "    assert pytestconfig.rootpath.resolve() == Path(__file__).resolve().parents[1].resolve()\n",
+    )
+    root, ledger, c1 = _basic_repo(repo, checks=["pkg/tests/test_rootpath.py"])
+    rec = ccr.run_claim_checks(c1, ledger, root, runner="pytest")
+    assert rec["status"] == "passed", rec
+    assert rec["checks"][0]["passed_count"] == 1
+    assert "--rootdir=pkg" in rec["checks"][0]["argv"], rec["checks"][0]["argv"]
+
+    eh1, ch1 = _eval_claim(ledger, root, "C1")
+    ev1 = ccr.evaluate_check_receipt(
+        c1, rec, current_evidence_hash=eh1, check_hashes=ch1, mode="required"
+    )
+    assert ev1["status"] == "passed", ev1
+
+    # Removing `pkg/pyproject.toml` changes `pytestconfig.rootpath` and must invalidate the receipt!
+    (repo / "pkg" / "pyproject.toml").unlink()
+    eh2, ch2 = _eval_claim(ledger, root, "C1")
+    assert eh2 != eh1
+    ev2 = ccr.evaluate_check_receipt(
+        c1, rec, current_evidence_hash=eh2, check_hashes=ch2, mode="required"
+    )
+    assert ev2["status"] == "stale" and ev2["blocking_reasons"], ev2

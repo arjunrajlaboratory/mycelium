@@ -2636,6 +2636,13 @@ def _split_shell_stages_quote_aware(cmd: str) -> list[str]:
             i += 1
         else:  # double quote
             if c == "\\" and i + 1 < n:
+                # [R22-P3-1] POSIX/Bash also deletes `\<newline>` continuations inside double quotes.
+                if cmd[i + 1] == "\n":
+                    i += 2
+                    continue
+                if cmd[i + 1] == "\r" and i + 2 < n and cmd[i + 2] == "\n":
+                    i += 3
+                    continue
                 buf.append(c)
                 buf.append(cmd[i + 1])
                 i += 2

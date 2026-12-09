@@ -728,7 +728,13 @@ def _b64_tree(folder: Path, warnings: list[str]) -> Iterator[tuple[str, Path]]:
             yield name, Path(dirpath) / filename
 
 
-def _snakemake_steps(root: Path, hasher: Hasher, warnings: list[str]) -> list[dict]:
+def _snakemake_steps(
+    root: Path,
+    hasher: Hasher,
+    warnings: list[str],
+    *,
+    incomplete_meta: set[str] | None = None,
+) -> list[dict]:
     meta = _real_dir(root, ".snakemake/metadata")
     if meta is None:
         warnings.append("no .snakemake/metadata: nothing has run in this checkout, or "
@@ -801,6 +807,17 @@ def _snakemake_steps(root: Path, hasher: Hasher, warnings: list[str]) -> list[di
         step = {"step_id": f"snakemake:{rule}:{ident}", "tool": "snakemake", "step": rule,
                 "workflow_file": wf_file, "inputs": inputs, "outputs": outputs}
         step["analysis"] = _group_of(step)
+        # [R22-P2-6] Track jobs whose Snakemake metadata omitted `starttime`, `input` (as a list),
+        # or `endtime` on any output so partial metadata can NEVER overwrite a previously recorded
+        # step (which may carry input/output drift).
+        if incomplete_meta is not None:
+            has_valid_start = start is not None
+            has_input_list = isinstance(body.get("input"), list)
+            all_ends_valid = all(
+                _finite_float(own.get("endtime")) is not None for _, own in job["outputs"]
+            )
+            if not (has_valid_start and has_input_list and all_ends_valid):
+                incomplete_meta.add(step["step_id"])
         steps.append(step)
     return steps
 
@@ -902,8 +919,13 @@ def _export_lock(root: Path) -> Iterator[None]:
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
-def _snakemake_rule_steps(old: list[dict[str, Any]], new: list[dict[str, Any]],
-                          hasher: Hasher) -> list[dict[str, Any]]:
+def _snakemake_rule_steps(
+    old: list[dict[str, Any]],
+    new: list[dict[str, Any]],
+    hasher: Hasher,
+    *,
+    incomplete_meta: set[str] | None = None,
+) -> list[dict[str, Any]]:
     """One rule's jobs: a job is known by its set of outputs. A job this
     checkout ran replaces the recorded job with the same outputs only when
     it wrote every one of them as the files now are; otherwise the recorded
@@ -914,11 +936,14 @@ def _snakemake_rule_steps(old: list[dict[str, Any]], new: list[dict[str, Any]],
 
     def fresh_job(step: dict[str, Any]) -> bool:
         # Every output still as the job left it; one that is simply gone (a
-        # deleted `temp()` output) does not count against it. Also require a
-        # finite `expected_mtime` on every non-missing output AND a finite
+        # deleted `temp()` output) does not count against it. Also require
+        # complete metadata (`starttime`, list `input`, `endtime`), a finite
+        # `expected_mtime` on every non-missing output, AND a finite
         # `not_after_mtime` on every non-missing input (with no drifted inputs)
-        # so un-timed metadata (omitted `starttime` or `endtime`) never
-        # overwrites a previously recorded drifted step [R20-P2-1, R21-P2-1].
+        # so partial/un-timed metadata never overwrites a previously recorded
+        # drifted step [R20-P2-1, R21-P2-1, R22-P2-6].
+        if incomplete_meta and step.get("step_id") in incomplete_meta:
+            return False
         outs = [o for o in (step.get("outputs") or []) if isinstance(o, dict)]
         statuses = {o.get("hash_status") for o in outs}
         if not (bool(statuses & CURRENT) and statuses <= CURRENT | {"missing"}):
@@ -980,13 +1005,16 @@ def export(root: Path, tool: str) -> list[str]:
                                 "in this checkout; it is kept (delete it if the pipeline was "
                                 "removed)")
         else:
-            new_steps = _snakemake_steps(root, hasher, warnings)
+            incomplete_meta: set[str] = set()
+            new_steps = _snakemake_steps(root, hasher, warnings, incomplete_meta=incomplete_meta)
             by_rule: dict[str, list[dict[str, Any]]] = {}
             for step in new_steps:
                 by_rule.setdefault(step["step"], []).append(step)
             for rule in sorted(set(by_rule) | set(previous)):
                 old = previous.get(rule, {}).get("steps", [])
-                records[rule] = _snakemake_rule_steps(old, by_rule.get(rule, []), hasher)
+                records[rule] = _snakemake_rule_steps(
+                    old, by_rule.get(rule, []), hasher, incomplete_meta=incomplete_meta
+                )
         report = []
         for source, steps in sorted(records.items()):
             path = root / record_path(tool, source)
