@@ -8374,7 +8374,7 @@ def test_r24_p1_1_debian_dist_packages_and_freethreaded_site_packages_withhold_p
         lambda: write_file(repo, "outputs/r24_deb.csv", "1\n"),
     )
     _run_real_observed_call(
-        repo, "c_ft_I", "./ft_py/bin/python3.14 -I ./noop.py",
+        repo, "c_ft_I", "./ft_py/bin/python3.14t -I ./noop.py",
         lambda: write_file(repo, "outputs/r24_ft.csv", "2\n"),
     )
     _run_real_observed_call(
@@ -8385,6 +8385,10 @@ def test_r24_p1_1_debian_dist_packages_and_freethreaded_site_packages_withhold_p
         repo, "c_deb_S", "./deb_py/bin/python3.14 -S ./noop.py",
         lambda: write_file(repo, "outputs/r24_deb_ok.csv", "4\n"),
     )
+    _run_real_observed_call(
+        repo, "c_ft_S", "./ft_py/bin/python3.14t -S ./noop.py",
+        lambda: write_file(repo, "outputs/r24_ft_ok.csv", "5\n"),
+    )
 
     manifest = stop.extract(
         repo / "events.tmp", "sess_r24_p1_1", str(repo), repo / ".mycelium" / "io" / "obs"
@@ -8394,9 +8398,10 @@ def test_r24_p1_1_debian_dist_packages_and_freethreaded_site_packages_withhold_p
         act = by_obs[f"claude:{cid}"]
         assert act.get("script_sha256_origin") != "pre-run-proven", (cid, act)
         assert act.get("call_isolation") == "unisolated", (cid, act)
-    ok_act = by_obs["claude:c_deb_S"]
-    assert ok_act.get("script_sha256_origin") == "pre-run-proven", ok_act
-    assert ok_act.get("call_isolation") == "single-stage", ok_act
+    for cid in ("c_deb_S", "c_ft_S"):
+        ok_act = by_obs[f"claude:{cid}"]
+        assert ok_act.get("script_sha256_origin") == "pre-run-proven", (cid, ok_act)
+        assert ok_act.get("call_isolation") == "single-stage", (cid, ok_act)
 
     (repo / ".living" / "log" / "data-lineage").mkdir(parents=True, exist_ok=True)
     stop.write_manifest_atomic(
@@ -8408,12 +8413,14 @@ def test_r24_p1_1_debian_dist_packages_and_freethreaded_site_packages_withhold_p
             cl.Claim(id="C_FT", title="free-threaded", scripts=["noop.py"], tables=["outputs/r24_ft.csv"]),
             cl.Claim(id="C_USR", title="local dist-packages", scripts=["noop.py"], tables=["outputs/r24_usr.csv"]),
             cl.Claim(id="C_OK", title="deb -S", scripts=["noop.py"], tables=["outputs/r24_deb_ok.csv"]),
+            cl.Claim(id="C_FT_OK", title="ft -S", scripts=["noop.py"], tables=["outputs/r24_ft_ok.csv"]),
         ]
     )
     for cid in ("C_DEB", "C_FT", "C_USR"):
         _assert_unverified_three_modes(ledger, repo, cid, "compound_or_unisolated_shell_call")
     res_ok = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
     assert res_ok["claims"]["C_OK"]["status"] == "verified", res_ok["claims"]["C_OK"]
+    assert res_ok["claims"]["C_FT_OK"]["status"] == "verified", res_ok["claims"]["C_FT_OK"]
 
 
 def test_r24_p2_1_p2_2_and_p3_1_snakemake_sibling_metadata_and_bare_cr(repo: Path) -> None:
@@ -8500,5 +8507,109 @@ def test_r24_p2_1_p2_2_and_p3_1_snakemake_sibling_metadata_and_bare_cr(repo: Pat
     m2_conflict = dict(rerun_meta, starttime=t_start2 + 50.0, input_checksums={"analysis/ef/data/r24_in.csv": f"sha256:{in_sha}"})
     (meta_dir / enc1).write_text(json.dumps(m1_late), encoding="utf-8")
     (meta_dir / enc2).write_text(json.dumps(m2_conflict), encoding="utf-8")
+    eds.export(repo, "snakemake")
+    _assert_contradiction_three_modes(ledger, repo, "C1", "declared_input_drifted")
+
+
+def test_r25_p2_2_p2_3_and_p3_1_snakemake_truncated_sibling_unprefixed_sha_and_python_cr(
+    repo: Path,
+) -> None:
+    """[R25-P2-2, R25-P2-3, R25-P3-1, R25-P3-2]
+    1. Truncated JSON on one sibling of a two-output Snakemake job must NOT emit a split
+       1-output record beside the kept 2-output record; a list-valued `job_hash` must NOT raise
+       `TypeError`.
+    2. Fresh two-output exports (with NO prior drift) must detect BOTH legacy unprefixed 64-hex
+       `input_checksums` mismatches AND valid sibling mismatches even when the first sibling has
+       a malformed `sha256:` entry or matching digest.
+    3. `python3\\r -m snakemake` is rejected while `python3.14t -m snakemake` is detected."""
+    import base64
+
+    # [R25-P3-1] Exact Python executable match rejects trailing CR.
+    assert cpv._bash_cmd_invokes_snakemake("python3\r -m snakemake") is False
+    assert cpv._bash_cmd_invokes_snakemake("python3.14t -m snakemake") is True
+
+    in_path, in_sha = write_file(repo, "analysis/ef/data/r25_in.csv", "a\n1\n")
+    out1_path, _ = write_file(repo, "analysis/ef/outputs/r25_out1.csv", "y\n1\n")
+    out2_path, _ = write_file(repo, "analysis/ef/outputs/r25_out2.csv", "y\n2\n")
+    t_start = 1796428805.0
+    t_end = 1796428810.0
+    os.utime(in_path, (t_start - 5.0, t_start - 5.0))
+    os.utime(out1_path, (t_end, t_end))
+    os.utime(out2_path, (t_end, t_end))
+
+    meta_dir = repo / ".snakemake" / "metadata"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    enc1 = base64.urlsafe_b64encode(b"analysis/ef/outputs/r25_out1.csv").decode().rstrip("=")
+    enc2 = base64.urlsafe_b64encode(b"analysis/ef/outputs/r25_out2.csv").decode().rstrip("=")
+    base_meta = {
+        "rule": "fit25",
+        "job_hash": 77,
+        "shellcmd": "python run25.py",
+        "snakefile": "Snakefile",
+        "starttime": t_start,
+        "endtime": t_end,
+        "input": ["analysis/ef/data/r25_in.csv"],
+        "input_checksums": {"analysis/ef/data/r25_in.csv": f"sha256:{in_sha}"},
+    }
+    (meta_dir / enc1).write_text(json.dumps(base_meta), encoding="utf-8")
+    (meta_dir / enc2).write_text(json.dumps(base_meta), encoding="utf-8")
+    eds.export(repo, "snakemake")
+
+    # [R25-P2-2a] Truncate sibling `out2` JSON -> must NOT add a split 1-output record!
+    (meta_dir / enc2).write_text("{truncated", encoding="utf-8")
+    eds.export(repo, "snakemake")
+    rec_doc = json.loads((repo / eds.record_path("snakemake", "fit25")).read_text(encoding="utf-8"))
+    assert len(rec_doc["steps"]) == 1, rec_doc["steps"]
+    assert len(rec_doc["steps"][0]["outputs"]) == 2, rec_doc["steps"][0]["outputs"]
+
+    # Clean rerun replaces cleanly with ZERO ghost-record false contradictions!
+    t_start2 = t_start + 100.0
+    t_end2 = t_end + 100.0
+    write_file(repo, "analysis/ef/outputs/r25_out1.csv", "y\n10\n")
+    write_file(repo, "analysis/ef/outputs/r25_out2.csv", "y\n20\n")
+    os.utime(out1_path, (t_end2, t_end2))
+    os.utime(out2_path, (t_end2, t_end2))
+    rerun_meta = dict(base_meta, starttime=t_start2, endtime=t_end2)
+    (meta_dir / enc1).write_text(json.dumps(rerun_meta), encoding="utf-8")
+    (meta_dir / enc2).write_text(json.dumps(rerun_meta), encoding="utf-8")
+    eds.export(repo, "snakemake")
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="R25 smk", tables=["analysis/ef/outputs/r25_out1.csv"])]
+    )
+    res_clean = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    assert res_clean["claims"]["C1"]["contradictions"] == [], res_clean["claims"]["C1"]
+
+    # [R25-P2-2b] List-valued `job_hash` must NOT raise TypeError!
+    bad_jh = dict(rerun_meta, job_hash=[1, 2])
+    (meta_dir / enc1).write_text(json.dumps(bad_jh), encoding="utf-8")
+    eds.export(repo, "snakemake")
+
+    # [R25-P2-3 + R25-P3-2] Fresh exports (remove prior record first so NO prior drift exists!)
+    wrong_hex = "0" * 64 if in_sha != "0" * 64 else "1" * 64
+    rec_file = repo / eds.record_path("snakemake", "fit25")
+
+    # Case 1: Legacy unprefixed 64-hex mismatch on sibling `out2`.
+    rec_file.unlink()
+    m1_empty = dict(rerun_meta, input_checksums={})
+    m2_legacy = dict(rerun_meta, input_checksums={"analysis/ef/data/r25_in.csv": wrong_hex})
+    (meta_dir / enc1).write_text(json.dumps(m1_empty), encoding="utf-8")
+    (meta_dir / enc2).write_text(json.dumps(m2_legacy), encoding="utf-8")
+    eds.export(repo, "snakemake")
+    _assert_contradiction_three_modes(ledger, repo, "C1", "declared_input_drifted")
+
+    # Case 2: First sibling has malformed `sha256:not-hex`, second sibling has valid mismatching digest!
+    rec_file.unlink()
+    m1_bad_cs = dict(rerun_meta, input_checksums={"analysis/ef/data/r25_in.csv": "sha256:not-a-hex"})
+    m2_valid_bad = dict(rerun_meta, input_checksums={"analysis/ef/data/r25_in.csv": f"sha256:{wrong_hex}"})
+    (meta_dir / enc1).write_text(json.dumps(m1_bad_cs), encoding="utf-8")
+    (meta_dir / enc2).write_text(json.dumps(m2_valid_bad), encoding="utf-8")
+    eds.export(repo, "snakemake")
+    _assert_contradiction_three_modes(ledger, repo, "C1", "declared_input_drifted")
+
+    # Case 3: First sibling matches disk digest, second sibling has valid mismatching digest (fresh export!).
+    rec_file.unlink()
+    m1_match = dict(rerun_meta, input_checksums={"analysis/ef/data/r25_in.csv": f"sha256:{in_sha}"})
+    (meta_dir / enc1).write_text(json.dumps(m1_match), encoding="utf-8")
+    (meta_dir / enc2).write_text(json.dumps(m2_valid_bad), encoding="utf-8")
     eds.export(repo, "snakemake")
     _assert_contradiction_three_modes(ledger, repo, "C1", "declared_input_drifted")

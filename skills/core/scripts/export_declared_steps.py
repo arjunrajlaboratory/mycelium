@@ -728,12 +728,33 @@ def _b64_tree(folder: Path, warnings: list[str]) -> Iterator[tuple[str, Path]]:
             yield name, Path(dirpath) / filename
 
 
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+
+
+def _parse_snakemake_sha256(val: Any) -> tuple[str | None, bool]:
+    """Return ``(normalized_lower_hex64_or_None, is_malformed)`` for a Snakemake
+    `input_checksums` value.
+
+    Accepts Snakemake's `sha256:<64-hex>` format AND legacy unprefixed `<64-hex>` format;
+    marks non-strings or invalid digests as malformed so they never shadow a sibling's
+    valid mismatching digest [R25-P2-3].
+    """
+    if not isinstance(val, str):
+        return None, True
+    s = val.strip()
+    dig = s[len("sha256:"):] if s.startswith("sha256:") else s
+    if len(dig) == 64 and all(c in _HEX_CHARS for c in dig):
+        return dig.lower(), False
+    return None, True
+
+
 def _snakemake_steps(
     root: Path,
     hasher: Hasher,
     warnings: list[str],
     *,
     incomplete_meta: set[str] | None = None,
+    corrupted_outputs: set[str] | None = None,
 ) -> list[dict]:
     meta = _real_dir(root, ".snakemake/metadata")
     if meta is None:
@@ -746,38 +767,65 @@ def _snakemake_steps(
         if incomplete_dir else set()
     jobs: dict[tuple, dict[str, Any]] = {}
     for output, path in _b64_tree(meta, warnings):
+        rel, _ = _repo_path(root, "", output)
         try:
             body = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError, RecursionError):
             warnings.append(f"unreadable Snakemake record for {output}; skipped")
+            if corrupted_outputs is not None and rel is not None:
+                corrupted_outputs.add(rel)
             continue
         if not isinstance(body, dict) or not isinstance(body.get("rule"), str):
+            if corrupted_outputs is not None and rel is not None:
+                corrupted_outputs.add(rel)
             continue
-        rel, _ = _repo_path(root, "", output)
         if rel is None:
             continue  # not a repository file
-        # [R24-P2-1] Group EVERY output of a job BEFORE checking `incomplete` or malformed
-        # timestamps so a bad timestamp on one sibling skips the ENTIRE job instead of
-        # splitting a multi-output job into a partial single-output ghost record!
-        key = (body["rule"], body.get("job_hash"), body.get("shellcmd"))
+        # [R24-P2-1 + R25-P2-2] Group EVERY output of a job BEFORE checking `incomplete` or
+        # malformed fields, and normalize non-scalar `job_hash`/`shellcmd` so list/dict values
+        # never abort export with `TypeError`.
+        raw_jh = body.get("job_hash")
+        raw_sc = body.get("shellcmd")
+        jh_scalar = isinstance(raw_jh, (type(None), bool, int, float, str))
+        sc_scalar = isinstance(raw_sc, (type(None), str))
+        jh_key = raw_jh if jh_scalar else json.dumps(raw_jh, sort_keys=True)
+        sc_key = raw_sc if sc_scalar else json.dumps(raw_sc, sort_keys=True)
+        key = (body["rule"], jh_key, sc_key)
         job = jobs.setdefault(key, {"body": body, "outputs": [], "skip": False})
         job["outputs"].append((output, body))
+        if not jh_scalar or not sc_scalar:
+            warnings.append(f"malformed Snakemake job_hash/shellcmd for {output}; skipped")
+            job["skip"] = True
+            if corrupted_outputs is not None:
+                corrupted_outputs.add(rel)
+            continue
         if body.get("incomplete") or output in incomplete:
             job["skip"] = True
+            if corrupted_outputs is not None:
+                corrupted_outputs.add(rel)
             continue
         # [R19-P2-2 + R20-P2-1] Reject present-but-null/malformed/non-finite timing fields instead
         # of coercing them to None (which would bypass mtime checks and erase recorded drift).
         if "starttime" in body and _finite_float(body.get("starttime")) is None:
             warnings.append(f"malformed Snakemake starttime for {output}; skipped")
             job["skip"] = True
+            if corrupted_outputs is not None:
+                corrupted_outputs.add(rel)
             continue
         if "endtime" in body and _finite_float(body.get("endtime")) is None:
             warnings.append(f"malformed Snakemake endtime for {output}; skipped")
             job["skip"] = True
+            if corrupted_outputs is not None:
+                corrupted_outputs.add(rel)
             continue
     steps = []
     for (rule, _, _), job in jobs.items():
         if job.get("skip"):
+            if corrupted_outputs is not None:
+                for raw_o, _ in job["outputs"]:
+                    rel_o, _ = _repo_path(root, "", raw_o)
+                    if rel_o is not None:
+                        corrupted_outputs.add(rel_o)
             continue
         if not any((root / rel).exists() for raw, _ in job["outputs"]
                    for rel in [_repo_path(root, "", raw)[0]] if rel):
@@ -821,11 +869,16 @@ def _snakemake_steps(
                 checksums_consistent = False
             elif isinstance(raw_cs, dict):
                 for inp_k, rec_v in raw_cs.items():
-                    if isinstance(inp_k, str) and isinstance(rec_v, str) and rec_v.startswith("sha256:"):
-                        dig = rec_v.split(":", 1)[1]
-                        bucket = checksums_by_input.setdefault(inp_k, [])
-                        if dig not in bucket:
-                            bucket.append(dig)
+                    if not isinstance(inp_k, str):
+                        checksums_consistent = False
+                        continue
+                    dig, is_bad = _parse_snakemake_sha256(rec_v)
+                    if is_bad or dig is None:
+                        checksums_consistent = False
+                        continue
+                    bucket = checksums_by_input.setdefault(inp_k, [])
+                    if dig not in bucket:
+                        bucket.append(dig)
 
         for dig_list in checksums_by_input.values():
             if len(dig_list) > 1:
@@ -984,6 +1037,7 @@ def _snakemake_rule_steps(
     hasher: Hasher,
     *,
     incomplete_meta: set[str] | None = None,
+    corrupted_outputs: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """One rule's jobs: a job is known by its set of outputs. A job this
     checkout ran replaces the recorded job with the same outputs only when
@@ -1021,7 +1075,24 @@ def _snakemake_rule_steps(
     fresh = {key(s): s for s in new if fresh_job(s)}
     kept = [_reverify(hasher, s) for s in old if isinstance(s, dict) and key(s) not in fresh]
     kept_keys = {key(s) for s in kept}
-    return kept + [s for s in new if key(s) in fresh or key(s) not in kept_keys]
+
+    def is_corrupted_split(step: dict[str, Any]) -> bool:
+        # [R25-P2-2] If a sibling output's metadata file was truncated/unreadable/malformed,
+        # do NOT add a strict-subset split fragment beside the kept full multi-output record.
+        if not corrupted_outputs:
+            return False
+        s_outs = key(step)
+        if not s_outs:
+            return False
+        for o_outs in kept_keys:
+            if s_outs < o_outs and bool((o_outs - s_outs) & corrupted_outputs):
+                return True
+        return False
+
+    return kept + [
+        s for s in new
+        if not is_corrupted_split(s) and (key(s) in fresh or key(s) not in kept_keys)
+    ]
 
 
 def _tracked(root: Path, rel: Path) -> bool:
@@ -1065,14 +1136,25 @@ def export(root: Path, tool: str) -> list[str]:
                                 "removed)")
         else:
             incomplete_meta: set[str] = set()
-            new_steps = _snakemake_steps(root, hasher, warnings, incomplete_meta=incomplete_meta)
+            corrupted_outputs: set[str] = set()
+            new_steps = _snakemake_steps(
+                root,
+                hasher,
+                warnings,
+                incomplete_meta=incomplete_meta,
+                corrupted_outputs=corrupted_outputs,
+            )
             by_rule: dict[str, list[dict[str, Any]]] = {}
             for step in new_steps:
                 by_rule.setdefault(step["step"], []).append(step)
             for rule in sorted(set(by_rule) | set(previous)):
                 old = previous.get(rule, {}).get("steps", [])
                 records[rule] = _snakemake_rule_steps(
-                    old, by_rule.get(rule, []), hasher, incomplete_meta=incomplete_meta
+                    old,
+                    by_rule.get(rule, []),
+                    hasher,
+                    incomplete_meta=incomplete_meta,
+                    corrupted_outputs=corrupted_outputs,
                 )
         report = []
         for source, steps in sorted(records.items()):

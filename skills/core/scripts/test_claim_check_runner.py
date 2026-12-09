@@ -3326,3 +3326,51 @@ def test_r24_p1_2_toml_inline_tables_fallback_without_tomllib(
     assert rec["status"] == "failed", rec
     assert rec["checks"][0]["runner"] == "pytest", rec
     assert rec["checks"][0]["failed_count"] == 1
+
+
+def test_r25_p1_1_toml_unicode_escapes_fallback_without_tomllib(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R25-P1-1] Without `tomllib` (Python 3.10 fallback), TOML `\\uXXXX` and `\\UXXXXXXXX`
+    Unicode scalar escapes in keys and `python_files` patterns must decode identically to `tomllib`."""
+    monkeypatch.setitem(sys.modules, "tomllib", None)
+
+    u_toml = '[tool."\\u0070ytest".ini_options]\n"\\u0070ython_files" = ["\\u0076erify_*.py", "\\U00000063heck_*.py"]\n'
+    has_sec, pats = ccr._extract_toml_python_files(u_toml)
+    assert has_sec is True and pats == ["verify_*.py", "check_*.py"], (has_sec, pats)
+
+    repo = tmp_path / "r_uni"
+    _write(repo / "pyproject.toml", '[tool.pytest.ini_options]\npython_files = ["\\u0076erify_*.py"]\n')
+    _write(repo / "checks" / "verify_uni.py", "def test_fail():\n    assert False\n")
+    root, ledger, c1 = _basic_repo(repo, checks=["checks/verify_uni.py"])
+    rec = ccr.run_claim_checks(c1, ledger, root, runner="auto")
+    assert rec["status"] == "failed", rec
+    assert rec["checks"][0]["runner"] == "pytest", rec
+    assert rec["checks"][0]["failed_count"] == 1
+
+
+def test_r25_p2_4_invalid_nested_pyproject_toml_not_bypassed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R25-P2-4] A syntactically invalid nested `pkg/pyproject.toml` must stop config discovery
+    and be passed to pytest (exiting 4 like native pytest) rather than falling through to a valid
+    parent `pytest.ini`."""
+    _write(tmp_path / "pytest.ini", "[pytest]\n")
+    _write(tmp_path / "pkg" / "pyproject.toml", "[tool.pytest\nbroken = [1, 2\n")
+    _write(tmp_path / "pkg" / "tests" / "test_ok.py", "def test_ok():\n    assert True\n")
+    root, ledger, c1 = _basic_repo(tmp_path, checks=["pkg/tests/test_ok.py"])
+
+    # Both with tomllib enabled AND with the Python 3.10 fallback, malformed child TOML is pinned!
+    cfg1, _ = ccr._find_pytest_config_for_check(root / "pkg" / "tests" / "test_ok.py", root)
+    assert cfg1 == root / "pkg" / "pyproject.toml", cfg1
+
+    rec1 = ccr.run_claim_checks(c1, ledger, root, runner="pytest")
+    assert rec1["status"] == "failed", rec1
+    assert rec1["checks"][0]["exit_code"] == 4, rec1
+
+    monkeypatch.setitem(sys.modules, "tomllib", None)
+    cfg2, _ = ccr._find_pytest_config_for_check(root / "pkg" / "tests" / "test_ok.py", root)
+    assert cfg2 == root / "pkg" / "pyproject.toml", cfg2
+    rec2 = ccr.run_claim_checks(c1, ledger, root, runner="pytest")
+    assert rec2["status"] == "failed", rec2
+    assert rec2["checks"][0]["exit_code"] == 4, rec2

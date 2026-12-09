@@ -643,8 +643,8 @@ def _toml_bracket_balance(text: str) -> int:
 
 
 def _unescape_toml_basic_string(raw: str, *, multiline: bool = False) -> str:
-    """Decode a TOML basic string (single-line or `\"\"\"...\"\"\"`), honoring line-ending
-    backslash trimming per TOML 1.0 [R22-P2-4]."""
+    """Decode a TOML 1.0 basic string (single-line or `\"\"\"...\"\"\"`), honoring line-ending
+    backslash trimming and `\\uXXXX` / `\\UXXXXXXXX` Unicode scalar escapes [R22-P2-4, R25-P1-1]."""
     if multiline:
         if raw.startswith("\r\n"):
             raw = raw[2:]
@@ -656,7 +656,9 @@ def _unescape_toml_basic_string(raw: str, *, multiline: bool = False) -> str:
     esc_map = {'"': '"', "\\": "\\", "n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f"}
     while i < n:
         ch = raw[i]
-        if ch == "\\" and i + 1 < n:
+        if ch == "\\":
+            if i + 1 >= n:
+                raise ValueError("unterminated TOML escape sequence")
             if multiline:
                 # Line-ending backslash: `\` followed by optional horizontal whitespace and
                 # a newline trims the backslash and ALL following whitespace/newlines.
@@ -669,9 +671,22 @@ def _unescape_toml_basic_string(raw: str, *, multiline: bool = False) -> str:
                     i = j
                     continue
             nxt = raw[i + 1]
-            out.append(esc_map.get(nxt, nxt))
-            i += 2
-            continue
+            if nxt in esc_map:
+                out.append(esc_map[nxt])
+                i += 2
+                continue
+            if nxt in ("u", "U"):
+                width = 4 if nxt == "u" else 8
+                hex_part = raw[i + 2 : i + 2 + width]
+                if len(hex_part) != width or not all(c in "0123456789abcdefABCDEF" for c in hex_part):
+                    raise ValueError(f"invalid TOML Unicode escape: \\{nxt}{hex_part}")
+                cp = int(hex_part, 16)
+                if cp > 0x10FFFF or (0xD800 <= cp <= 0xDFFF):
+                    raise ValueError(f"invalid TOML Unicode scalar value: U+{cp:04X}")
+                out.append(chr(cp))
+                i += 2 + width
+                continue
+            raise ValueError(f"invalid TOML escape: \\{nxt}")
         out.append(ch)
         i += 1
     return "".join(out)
@@ -829,12 +844,13 @@ def _set_toml_dotted(target: dict[str, Any], key_parts: tuple[str, ...], val: An
 
 def _parse_toml_value_at(s: str, pos: int, depth: int = 0) -> tuple[Any, int]:
     """Recursive-descent TOML value parser (Python 3.10 fallback without `tomllib`)
-    supporting strings (single/multiline basic & literal), arrays, and nested inline tables
-    [R21-P2-3, R22-P2-4, R23-P2-1, R24-P1-2]."""
+    supporting strings (single/multiline basic & literal with `\\u`/`\\U` escapes), arrays,
+    and nested inline tables; raises `ValueError` on malformed TOML [R21-P2-3, R22-P2-4,
+    R23-P2-1, R24-P1-2, R25-P1-1, R25-P2-4]."""
     n = len(s)
     pos = _skip_toml_ws_and_comments(s, pos)
     if pos >= n or depth > 32:
-        return None, pos
+        raise ValueError("unexpected end of TOML value")
     if s.startswith('"""', pos):
         pos += 3
         start = pos
@@ -843,105 +859,115 @@ def _parse_toml_value_at(s: str, pos: int, depth: int = 0) -> tuple[Any, int]:
                 pos += 2
                 continue
             pos += 1
+        if not s.startswith('"""', pos):
+            raise ValueError("unterminated TOML multiline basic string")
         val = _unescape_toml_basic_string(s[start:pos], multiline=True)
-        if s.startswith('"""', pos):
-            pos += 3
-            # Handle up to 2 extra quotes immediately before closing `"""` per TOML 1.0.
-            while pos < n and s[pos] == '"':
-                val += '"'
-                pos += 1
+        pos += 3
+        # Handle up to 2 extra quotes immediately before closing `"""` per TOML 1.0.
+        extra_q = 0
+        while pos < n and s[pos] == '"' and extra_q < 2:
+            val += '"'
+            pos += 1
+            extra_q += 1
         return val, pos
     if s.startswith("'''", pos):
         pos += 3
         start = pos
         end = s.find("'''", start)
         if end == -1:
-            return _trim_toml_multiline_literal(s[start:]), n
+            raise ValueError("unterminated TOML multiline literal string")
         val = _trim_toml_multiline_literal(s[start:end])
         pos = end + 3
-        while pos < n and s[pos] == "'":
+        extra_q = 0
+        while pos < n and s[pos] == "'" and extra_q < 2:
             val += "'"
             pos += 1
+            extra_q += 1
         return val, pos
     ch = s[pos]
     if ch == '"':
         pos += 1
         start = pos
         while pos < n:
+            if s[pos] in ("\n", "\r"):
+                raise ValueError("unterminated TOML basic string")
             if s[pos] == "\\" and pos + 1 < n:
                 pos += 2
                 continue
             if s[pos] == '"':
                 break
             pos += 1
+        if pos >= n or s[pos] != '"':
+            raise ValueError("unterminated TOML basic string")
         val = _unescape_toml_basic_string(s[start:pos], multiline=False)
-        if pos < n and s[pos] == '"':
-            pos += 1
-        return val, pos
+        return val, pos + 1
     if ch == "'":
         pos += 1
         start = pos
-        while pos < n and s[pos] != "'":
+        while pos < n and s[pos] not in ("'", "\n", "\r"):
             pos += 1
-        val = s[start:pos]
-        if pos < n and s[pos] == "'":
-            pos += 1
-        return val, pos
+        if pos >= n or s[pos] != "'":
+            raise ValueError("unterminated TOML literal string")
+        return s[start:pos], pos + 1
     if ch == "[":
         pos += 1
         items: list[Any] = []
         while pos < n:
             pos = _skip_toml_ws_and_comments(s, pos)
             if pos >= n:
-                break
+                raise ValueError("unterminated TOML array")
             if s[pos] == "]":
-                pos += 1
-                break
+                return items, pos + 1
             item, new_pos = _parse_toml_value_at(s, pos, depth + 1)
-            if new_pos == pos:
-                pos += 1
-                continue
             items.append(item)
             pos = _skip_toml_ws_and_comments(s, new_pos)
             if pos < n and s[pos] == ",":
                 pos += 1
-        return items, pos
+            elif pos < n and s[pos] == "]":
+                return items, pos + 1
+            else:
+                raise ValueError("expected ',' or ']' in TOML array")
+        raise ValueError("unterminated TOML array")
     if ch == "{":
         pos += 1
         tbl: dict[str, Any] = {}
         while pos < n:
             pos = _skip_toml_ws_and_comments(s, pos)
             if pos >= n:
-                break
+                raise ValueError("unterminated TOML inline table")
             if s[pos] == "}":
-                pos += 1
-                break
+                return tbl, pos + 1
             kp, new_pos = _parse_toml_key_at(s, pos)
             if not kp:
-                # Skip malformed token inside inline table safely.
-                pos += 1
-                continue
+                raise ValueError("invalid key in TOML inline table")
             pos = _skip_toml_ws_and_comments(s, new_pos)
             if pos >= n or s[pos] != "=":
-                continue
+                raise ValueError("expected '=' in TOML inline table")
             pos += 1
             val, pos = _parse_toml_value_at(s, pos, depth + 1)
             _set_toml_dotted(tbl, kp, val)
             pos = _skip_toml_ws_and_comments(s, pos)
             if pos < n and s[pos] == ",":
                 pos += 1
-        return tbl, pos
+            elif pos < n and s[pos] == "}":
+                return tbl, pos + 1
+            else:
+                raise ValueError("expected ',' or '}' in TOML inline table")
+        raise ValueError("unterminated TOML inline table")
     # Bare scalar (int, float, bool, datetime): scan until delimiter.
     start = pos
     while pos < n and s[pos] not in ",]}#\r\n":
         pos += 1
-    return s[start:pos].strip(), pos
+    raw_scalar = s[start:pos].strip()
+    if not raw_scalar:
+        raise ValueError("missing TOML value")
+    return raw_scalar, pos
 
 
 def _parse_toml_fallback_doc(text: str) -> dict[str, Any]:
     """Pure-stdlib Python 3.10 fallback TOML parser producing a nested dict compatible with
-    `tomllib.loads` for pytest config discovery (supporting table headers, quoted/dotted keys,
-    inline tables, multiline arrays, and multiline basic/literal strings) [R24-P1-2]."""
+    `tomllib.loads` for pytest config discovery; raises `ValueError` on malformed TOML
+    [R24-P1-2, R25-P2-4]."""
     doc: dict[str, Any] = {}
     cur_table: dict[str, Any] = doc
     n = len(text)
@@ -954,89 +980,99 @@ def _parse_toml_fallback_doc(text: str) -> dict[str, Any]:
             is_aot = text.startswith("[[", pos)
             pos += 2 if is_aot else 1
             kp, pos = _parse_toml_key_at(text, pos)
+            if not kp:
+                raise ValueError("invalid TOML table header")
             while pos < n and text[pos] in " \t":
                 pos += 1
-            if is_aot and text.startswith("]]", pos):
+            if is_aot:
+                if not text.startswith("]]", pos):
+                    raise ValueError("unterminated TOML array-of-tables header")
                 pos += 2
-            elif not is_aot and pos < n and text[pos] == "]":
-                pos += 1
-            if kp:
-                if is_aot:
-                    parent = doc
-                    for seg in kp[:-1]:
-                        nxt = parent.get(seg)
-                        if isinstance(nxt, list) and nxt and isinstance(nxt[-1], dict):
-                            parent = nxt[-1]
-                        elif isinstance(nxt, dict):
-                            parent = nxt
-                        else:
-                            nxt = {}
-                            parent[seg] = nxt
-                            parent = nxt
-                    arr = parent.get(kp[-1])
-                    if not isinstance(arr, list):
-                        arr = []
-                        parent[kp[-1]] = arr
-                    new_item: dict[str, Any] = {}
-                    arr.append(new_item)
-                    cur_table = new_item
-                else:
-                    parent = doc
-                    for seg in kp:
-                        nxt = parent.get(seg)
-                        if isinstance(nxt, list) and nxt and isinstance(nxt[-1], dict):
-                            parent = nxt[-1]
-                        elif isinstance(nxt, dict):
-                            parent = nxt
-                        else:
-                            nxt = {}
-                            parent[seg] = nxt
-                            parent = nxt
-                    cur_table = parent
             else:
-                cur_table = {}
+                if pos >= n or text[pos] != "]":
+                    raise ValueError("unterminated TOML table header")
+                pos += 1
+            while pos < n and text[pos] in " \t":
+                pos += 1
+            if pos < n and text[pos] not in ("\n", "\r", "#"):
+                raise ValueError("unexpected trailing content after TOML table header")
+            if is_aot:
+                parent = doc
+                for seg in kp[:-1]:
+                    nxt = parent.get(seg)
+                    if isinstance(nxt, list) and nxt and isinstance(nxt[-1], dict):
+                        parent = nxt[-1]
+                    elif isinstance(nxt, dict):
+                        parent = nxt
+                    else:
+                        nxt = {}
+                        parent[seg] = nxt
+                        parent = nxt
+                arr = parent.get(kp[-1])
+                if not isinstance(arr, list):
+                    arr = []
+                    parent[kp[-1]] = arr
+                new_item: dict[str, Any] = {}
+                arr.append(new_item)
+                cur_table = new_item
+            else:
+                parent = doc
+                for seg in kp:
+                    nxt = parent.get(seg)
+                    if isinstance(nxt, list) and nxt and isinstance(nxt[-1], dict):
+                        parent = nxt[-1]
+                    elif isinstance(nxt, dict):
+                        parent = nxt
+                    else:
+                        nxt = {}
+                        parent[seg] = nxt
+                        parent = nxt
+                cur_table = parent
             while pos < n and text[pos] != "\n":
                 pos += 1
             continue
         kp, new_pos = _parse_toml_key_at(text, pos)
         if not kp:
-            while pos < n and text[pos] != "\n":
-                pos += 1
-            continue
+            raise ValueError("invalid TOML key")
         pos = new_pos
         while pos < n and text[pos] in " \t":
             pos += 1
         if pos >= n or text[pos] != "=":
-            while pos < n and text[pos] != "\n":
-                pos += 1
-            continue
+            raise ValueError("expected '=' in TOML key-value assignment")
         pos += 1
         val, pos = _parse_toml_value_at(text, pos, 0)
         _set_toml_dotted(cur_table, kp, val)
+        while pos < n and text[pos] in " \t":
+            pos += 1
+        if pos < n and text[pos] not in ("\n", "\r", "#"):
+            raise ValueError("unexpected trailing content after TOML value")
     return doc
 
 
-def _extract_toml_python_files(text: str, *, allow_bare_pytest: bool = False) -> tuple[bool, list[str]]:
-    """Return ``(has_pytest_section, python_files_patterns)`` from TOML config (Python 3.10+).
+def _parse_toml_pytest_config(
+    text: str, *, allow_bare_pytest: bool = False
+) -> tuple[bool, list[str], bool]:
+    """Return ``(has_pytest_section, python_files_patterns, parse_error)`` from TOML config.
 
     Mirrors pytest 9's `_config_from_tool_pytest`: in `pyproject.toml`, an empty `[tool.pytest]`
-    table with no keys and no `[tool.pytest.ini_options]` does NOT count as a pytest config
-    (so discovery continues to parent configs), whereas `[tool.pytest.ini_options]` or any non-empty
-    `[tool.pytest]` table does [R23-P2-1, R23-P2-4, R24-P1-2].
+    table with no keys and no `[tool.pytest.ini_options]` does NOT count as a pytest config,
+    whereas `[tool.pytest.ini_options]`, any non-empty `[tool.pytest]`, or a TOML syntax error
+    stops discovery so pytest fails on the invalid nested file instead of falling back to a parent
+    config [R23-P2-1, R23-P2-4, R24-P1-2, R25-P2-4].
     """
     try:
         import tomllib as _tomllib  # type: ignore[import-not-found]
     except ModuleNotFoundError:
         _tomllib = None
-    if _tomllib is not None:
-        try:
+    try:
+        if _tomllib is not None:
             doc = _tomllib.loads(text)
-        except ValueError:
-            return False, []
-    else:
-        doc = _parse_toml_fallback_doc(text)
+        else:
+            doc = _parse_toml_fallback_doc(text)
+    except ValueError:
+        return False, [], True
     if not isinstance(doc, dict):
-        return False, []
+        return False, [], False
     section: dict[str, Any] | None = None
     if allow_bare_pytest:
         if isinstance(doc.get("pytest"), dict):
@@ -1052,13 +1088,19 @@ def _extract_toml_python_files(text: str, *, allow_bare_pytest: bool = False) ->
             elif isinstance(ini_opts, dict):
                 section = ini_opts
     if section is None:
-        return False, []
+        return False, [], False
     raw = section.get("python_files")
     if isinstance(raw, str):
-        return True, _split_ini_patterns(raw)
+        return True, _split_ini_patterns(raw), False
     if isinstance(raw, list):
-        return True, [str(x).strip() for x in raw if isinstance(x, str) and str(x).strip()]
-    return True, []
+        return True, [str(x).strip() for x in raw if isinstance(x, str) and str(x).strip()], False
+    return True, [], False
+
+
+def _extract_toml_python_files(text: str, *, allow_bare_pytest: bool = False) -> tuple[bool, list[str]]:
+    """Return ``(has_pytest_section, python_files_patterns)`` from TOML config (Python 3.10+)."""
+    has_sec, pats, _parse_err = _parse_toml_pytest_config(text, allow_bare_pytest=allow_bare_pytest)
+    return has_sec, pats
 
 
 def _inspect_pytest_config_for_check(
@@ -1122,11 +1164,13 @@ def _inspect_pytest_config_for_check(
             if fname == "pyproject.toml" and fallback_pyproject is None:
                 fallback_pyproject = cfg_path
             if kind == "toml":
-                has_sec, pats = _extract_toml_python_files(text)
-                if has_sec:
+                has_sec, pats, parse_err = _parse_toml_pytest_config(text)
+                if has_sec or parse_err:
+                    # Malformed `pyproject.toml` stops discovery (matching pytest 9 exit 4)
+                    # rather than falling through to a parent `pytest.ini` [R25-P2-4].
                     return cfg_path, pats, [], fallback_pyproject
             elif kind == "toml_always":
-                _has_sec, pats = _extract_toml_python_files(text, allow_bare_pytest=True)
+                _has_sec, pats, _parse_err = _parse_toml_pytest_config(text, allow_bare_pytest=True)
                 return cfg_path, pats, [], fallback_pyproject
             else:
                 cp = configparser.ConfigParser(interpolation=None)

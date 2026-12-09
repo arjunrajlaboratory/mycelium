@@ -39,6 +39,7 @@ import json
 import math
 import os
 import posixpath
+import re
 import shlex
 import stat
 import sys
@@ -2536,7 +2537,7 @@ def _stage_tokens_invoke_snakemake(stage_tokens: list[str]) -> bool:
     cmd_base = posixpath.basename(stage_tokens[idx].replace("\\", "/")).lower()
     if cmd_base in ("snakemake", "snakemake.exe"):
         return True
-    if cmd_base.startswith(("python", "pypy")):
+    if re.fullmatch(r"(?:python|pypy)(?:\d+(?:\.\d+)*(?:[td]{1,2})?)?(?:\.exe)?", cmd_base):
         pos = idx + 1
         while pos < n:
             tok = stage_tokens[pos]

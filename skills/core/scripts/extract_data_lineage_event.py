@@ -106,7 +106,7 @@ def _shell_path_pattern(extension: str) -> str:
     return _shell_word_ending_pattern(extension)
 
 
-_PYTHON_EXE_NAME = r"python(?:\d+(?:\.\d+)*)?"
+_PYTHON_EXE_NAME = r"python(?:\d+(?:\.\d+)*(?:[td]{1,2})?)?"
 _PYTHON_EXE = _shell_executable_pattern(_PYTHON_EXE_NAME)
 _PYTHON_COMMAND = rf"(?<![A-Za-z0-9_.-])(?P<python_exe>{_PYTHON_EXE})"
 _PYTHON_FLAG = (
@@ -538,7 +538,7 @@ _ROOT_ASSIGNMENT_RX = re.compile(
 
 
 # An interpreter held in a variable: `PY=/x/venv/bin/python; $PY run.py`.
-_INTERPRETER_BASENAME_RX = re.compile(r"python(?:\d+(?:\.\d+)*)?|Rscript|R")
+_INTERPRETER_BASENAME_RX = re.compile(r"python(?:\d+(?:\.\d+)*(?:[td]{1,2})?)?|Rscript|R")
 _LITERAL_VALUE_RX = re.compile(r"'([^']*)'|\"([^\"$`\\]*)\"|([^\s;&|<>()'\"$`\\*?\[\]{}~]+)")
 
 
@@ -9489,7 +9489,7 @@ _PYTHON_STARTUP_ENV_VARS = (
     "PYTHONINSPECT",
 )
 _PYTHON_INTERP_RE = re.compile(
-    r"^(?:python|pypy)(?:\d+(?:\.\d+)*)?(?:[td]{1,2})?(?:\.exe)?$",
+    r"^(?:python|pypy)(?:\d+(?:\.\d+)*(?:[td]{1,2})?)?(?:\.exe)?$",
     re.IGNORECASE,
 )
 _SHELL_STARTUP_ENV_BY_CMD: dict[str, tuple[str, ...]] = {
