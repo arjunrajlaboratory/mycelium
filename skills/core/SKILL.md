@@ -76,16 +76,9 @@ knowledge and optional domain steps below after the base scaffold succeeds.
     the installed plugin's contents, so after every plugin install, upgrade, or
     reinstall tell the user to review and trust the thirteen plugin hooks, fully
     exit Codex, and restart it so the approved hook set is loaded at
-    SessionStart. On Codex 0.169.0, terminal `/hooks` was observed to save an
-    incomplete approval (the hooks show as trusted but are still skipped);
-    only approvals made while the Codex desktop app was running were complete,
-    so point the user to the desktop app for now (Settings → Hooks, Mycelium
-    under From Plugins; approve only the `mycelium@mycelium` hooks, not other
-    pending ones). Also on 0.169.0, the first desktop-app start after a GitHub-marketplace
-    install or upgrade changed the installed plugin and voided earlier
-    approval, so the user should fully quit the app if it is running and open
-    it again, then trust, then quit and reopen it (the README's "Approve after
-    the first start" steps).
+    SessionStart. Point the user to the README's approval steps, which say
+    where to approve (the Codex desktop app; terminal `/hooks` approvals have
+    been incomplete) and in what order.
 
 **References to consult**:
 - `skills/core/references/folder-structure.md` — canonical target structure
@@ -342,7 +335,7 @@ knowledge and optional domain steps below after the base scaffold succeeds.
 **Notes**:
 - This mode is **global** — it sets up `~/.mycelium/knowledge/` which is shared across all projects.
 - Safe to run multiple times. Existing domain files and their entries are never overwritten.
-- The weekly audit (triggered by `mycelium-health.sh`) handles ongoing maintenance: staleness checks, INDEX.md regeneration, skills sync, dedup.
+- The daily audit (triggered by `mycelium-health.sh`) handles ongoing maintenance: staleness checks, INDEX.md regeneration, skills sync, dedup.
 - Domain files start empty (header + trigger only). Entries accumulate through the post-action protocol's knowledge promotion step and the crystallize mode.
 
 **References to consult**:
@@ -420,15 +413,10 @@ Codex's dynamic `PLUGIN_ROOT` and no-ops outside repositories with `.living/`.
 
 Codex requires each exact plugin command hook to be reviewed and trusted, and
 it binds each approval to the installed plugin's contents, so after first
-install and after every plugin upgrade or reinstall, approve all thirteen Mycelium
-hooks in order: fully quit the desktop app if it is running and start it again,
-trust only the `mycelium@mycelium`
-hooks, then fully exit and restart it (on 0.169.0 the first start after a
-GitHub-marketplace install changed the plugin and voided earlier approval). Until then Codex skips the hooks
-without any warning inside the task. On Codex 0.169.0 (observed on one machine),
-trusting in the terminal CLI's `/hooks` saved an incomplete approval: `/hooks`
-showed every hook as active while Codex still skipped them. Approvals saved
-while the Codex desktop app was running were complete. The generated
+install and after every plugin upgrade or reinstall, the user approves all
+thirteen Mycelium hooks and restarts Codex, following the README's approval
+steps. Until then Codex skips the hooks without any warning inside the task,
+and an incomplete approval can look complete in `/hooks`. The generated
 `MYCELIUM.md` therefore tells the root agent to check once, at the start of the
 task, for the `SESSION HANDOFF PATH:` line that SessionStart injects and to
 warn the user when it is missing.
