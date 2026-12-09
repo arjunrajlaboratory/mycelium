@@ -20,6 +20,7 @@ import hashlib
 import math
 import os
 import re
+import secrets
 import select
 import shlex
 import shutil
@@ -191,6 +192,14 @@ _NO_PYC_SITECUSTOMIZE = "\n".join(
         "                    return spec",
         "            return None",
         "    _sys.meta_path.insert(0, _PytestNoPycFinder())",
+        "    _active_path = _os.environ.pop('MYCELIUM_NO_PYC_ACTIVE', None)",
+        "    _active_tok = _os.environ.pop('MYCELIUM_NO_PYC_TOKEN', None)",
+        "    if _active_path and _active_tok:",
+        "        try:",
+        "            with open(_active_path, 'w', encoding='utf-8') as _af:",
+        "                _af.write(_active_tok)",
+        "        except OSError:",
+        "            pass",
         "_here = _os.path.realpath(_os.path.dirname(__file__))",
         "for _entry in list(_sys.path):",
         "    if not isinstance(_entry, str) or not _entry:",
@@ -476,6 +485,106 @@ def _split_ini_patterns(raw: str) -> list[str]:
         return [tok.strip('"').strip("'") for tok in raw.split() if tok.strip('"').strip("'")]
 
 
+def _strip_toml_comment(line: str) -> str:
+    """Strip a TOML `#` comment outside single- or double-quoted strings."""
+    in_dq = False
+    in_sq = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if in_dq:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_dq = False
+        elif in_sq:
+            if ch == "'":
+                in_sq = False
+        else:
+            if ch == '"':
+                in_dq = True
+            elif ch == "'":
+                in_sq = True
+            elif ch == "#":
+                return line[:idx]
+    return line
+
+
+def _toml_bracket_balance(text: str) -> int:
+    """Return unquoted `[` minus `]` nesting depth for TOML array continuation [R21-P2-3]."""
+    depth = 0
+    in_dq = False
+    in_sq = False
+    escaped = False
+    for ch in text:
+        if in_dq:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_dq = False
+        elif in_sq:
+            if ch == "'":
+                in_sq = False
+        else:
+            if ch == '"':
+                in_dq = True
+            elif ch == "'":
+                in_sq = True
+            elif ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+    return depth
+
+
+def _parse_toml_string_array(arr_text: str) -> list[str]:
+    """Parse quoted string items from a TOML `[...]` array literal (Python 3.10 fallback)."""
+    inner = arr_text[1:-1]
+    out: list[str] = []
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if ch in " \t\r\n,":
+            i += 1
+            continue
+        if ch == '"':
+            buf: list[str] = []
+            i += 1
+            while i < n:
+                c = inner[i]
+                if c == "\\" and i + 1 < n:
+                    nxt = inner[i + 1]
+                    esc_map = {'"': '"', "\\": "\\", "n": "\n", "t": "\t", "r": "\r"}
+                    buf.append(esc_map.get(nxt, nxt))
+                    i += 2
+                    continue
+                if c == '"':
+                    i += 1
+                    break
+                buf.append(c)
+                i += 1
+            val = "".join(buf).strip()
+            if val:
+                out.append(val)
+        elif ch == "'":
+            i += 1
+            start = i
+            while i < n and inner[i] != "'":
+                i += 1
+            val = inner[start:i].strip()
+            if i < n and inner[i] == "'":
+                i += 1
+            if val:
+                out.append(val)
+        else:
+            i += 1
+    return out
+
+
 def _extract_toml_python_files(text: str, *, allow_bare_pytest: bool = False) -> tuple[bool, list[str]]:
     """Return ``(has_pytest_section, python_files_patterns)`` from TOML config (Python 3.10+)."""
     try:
@@ -490,14 +599,20 @@ def _extract_toml_python_files(text: str, *, allow_bare_pytest: bool = False) ->
         if not isinstance(doc, dict):
             return False, []
         section: dict[str, Any] | None = None
-        if allow_bare_pytest and isinstance(doc.get("pytest"), dict):
-            section = doc["pytest"]
+        if allow_bare_pytest:
+            if isinstance(doc.get("pytest"), dict):
+                section = doc["pytest"]
         else:
             tool = doc.get("tool")
             pytest_tbl = tool.get("pytest") if isinstance(tool, dict) else None
             if isinstance(pytest_tbl, dict):
                 ini_opts = pytest_tbl.get("ini_options")
-                section = ini_opts if isinstance(ini_opts, dict) else pytest_tbl
+                if isinstance(ini_opts, dict) and (
+                    "python_files" in ini_opts or "python_files" not in pytest_tbl
+                ):
+                    section = ini_opts
+                else:
+                    section = pytest_tbl
         if section is None:
             return False, []
         raw = section.get("python_files")
@@ -506,14 +621,19 @@ def _extract_toml_python_files(text: str, *, allow_bare_pytest: bool = False) ->
         if isinstance(raw, list):
             return True, [str(x).strip() for x in raw if isinstance(x, str) and str(x).strip()]
         return True, []
-    # Python 3.10 fallback without tomllib: scan pytest TOML table header.
-    valid_hdrs = ("pytest", "tool.pytest.ini_options", "tool.pytest") if allow_bare_pytest else (
+    # Python 3.10 fallback without tomllib: scan pytest TOML table header with
+    # multiline array and multiline string support [R21-P2-3].
+    valid_hdrs = ("pytest",) if allow_bare_pytest else (
         "tool.pytest.ini_options", "tool.pytest"
     )
     in_section = False
     found_section = False
-    for raw_line in text.splitlines():
-        line = raw_line.split("#", 1)[0].strip()
+    lines = text.splitlines()
+    idx = 0
+    while idx < len(lines):
+        raw_line = lines[idx]
+        idx += 1
+        line = _strip_toml_comment(raw_line).strip()
         if not line:
             continue
         if line.startswith("[") and line.endswith("]"):
@@ -526,27 +646,64 @@ def _extract_toml_python_files(text: str, *, allow_bare_pytest: bool = False) ->
             k, _, v = line.partition("=")
             if k.strip() == "python_files":
                 v = v.strip()
-                if v.startswith("[") and v.endswith("]"):
-                    items = [
-                        tok.strip().strip('"').strip("'")
-                        for tok in v[1:-1].split(",")
-                    ]
-                    return True, [it for it in items if it]
+                if v.startswith("["):
+                    chunks = [v]
+                    while _toml_bracket_balance("\n".join(chunks)) > 0 and idx < len(lines):
+                        chunks.append(_strip_toml_comment(lines[idx]).strip())
+                        idx += 1
+                    arr_text = "\n".join(chunks).strip()
+                    if arr_text.endswith("]"):
+                        return True, _parse_toml_string_array(arr_text)
+                    return True, []
+                raw_rhs = raw_line.partition("=")[2].lstrip()
+                if raw_rhs.startswith('"""') or raw_rhs.startswith("'''"):
+                    delim = raw_rhs[:3]
+                    rest = raw_rhs[3:]
+                    end_pos = rest.find(delim)
+                    if end_pos != -1:
+                        return True, _split_ini_patterns(rest[:end_pos])
+                    buf_lines = [rest]
+                    while idx < len(lines):
+                        nxt = lines[idx]
+                        idx += 1
+                        ep = nxt.find(delim)
+                        if ep != -1:
+                            buf_lines.append(nxt[:ep])
+                            break
+                        buf_lines.append(nxt)
+                    return True, _split_ini_patterns("\n".join(buf_lines))
                 return True, _split_ini_patterns(v)
     return found_section, []
 
 
-def _find_pytest_config_for_check(abs_check: Path, repo_root: Path) -> tuple[Path | None, list[str]]:
-    """Return ``(active_config_path, python_files_patterns)`` matching pytest's discovery rules [R19-P2-3, R20-P2-2].
+def _inspect_pytest_config_for_check(
+    abs_check: Path, repo_root: Path
+) -> tuple[Path | None, list[str], list[Path]]:
+    """Return ``(active_config_path, python_files_patterns, unsafe_config_paths)`` matching
+    pytest 9's exact discovery precedence [R19-P2-3, R20-P2-2, R21-P2-2, R21-P2-4].
 
-    Mirrors pytest: `pytest.ini` / `.pytest.ini` ALWAYS match as soon as present (even when empty),
-    stopping fallback to `tox.ini`, `setup.cfg`, or parent directories; `pyproject.toml`, `tox.ini`,
-    and `setup.cfg` match only when they carry their pytest section.
+    Order per directory (pytest 9 `CONFIG_LOADERS_BY_NAME`):
+    `pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`,
+    `pyproject.toml`, `tox.ini`, `setup.cfg`.
+
+    The first four ALWAYS match as soon as present (even when empty). Any symlinked,
+    non-regular, or unreadable config encountered before an active regular config is
+    reported in `unsafe_config_paths` so callers fail closed instead of skipping it.
     """
     cl = _cl()
     root_real = os.path.realpath(repo_root)
     cur = abs_check.parent
     visited: set[str] = set()
+    unsafe_paths: list[Path] = []
+    candidates = (
+        ("pytest.toml", "toml_always", ""),
+        (".pytest.toml", "toml_always", ""),
+        ("pytest.ini", "ini_always", "pytest"),
+        (".pytest.ini", "ini_always", "pytest"),
+        ("pyproject.toml", "toml", "tool.pytest"),
+        ("tox.ini", "ini", "pytest"),
+        ("setup.cfg", "ini", "tool:pytest"),
+    )
     while True:
         cur_real = os.path.realpath(cur)
         if cur_real in visited:
@@ -554,51 +711,97 @@ def _find_pytest_config_for_check(abs_check: Path, repo_root: Path) -> tuple[Pat
         visited.add(cur_real)
         if cur_real != root_real and not cur_real.startswith(root_real + os.sep):
             break
-        candidates = (
-            ("pytest.ini", "ini_always", "pytest"),
-            (".pytest.ini", "ini_always", "pytest"),
-            ("pytest.toml", "toml_always", ""),
-            (".pytest.toml", "toml_always", ""),
-            ("pyproject.toml", "toml", "tool.pytest"),
-            ("tox.ini", "ini", "pytest"),
-            ("setup.cfg", "ini", "tool:pytest"),
-        )
         for fname, kind, sec in candidates:
             cfg_path = cur / fname
-            if not cfg_path.exists():
+            try:
+                st = cfg_path.lstat()
+            except FileNotFoundError:
                 continue
+            except OSError:
+                unsafe_paths.append(cfg_path)
+                return None, [], unsafe_paths
+            if stat.S_ISDIR(st.st_mode):
+                continue
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                unsafe_paths.append(cfg_path)
+                return None, [], unsafe_paths
             try:
                 text = cl._read_regular_utf8(cfg_path, "pytest_config", errors="replace")
             except cl.ClaimLedgerError:
-                continue
+                unsafe_paths.append(cfg_path)
+                return None, [], unsafe_paths
             if kind == "toml":
                 has_sec, pats = _extract_toml_python_files(text)
                 if has_sec:
-                    return cfg_path, pats
+                    return cfg_path, pats, []
             elif kind == "toml_always":
                 _has_sec, pats = _extract_toml_python_files(text, allow_bare_pytest=True)
-                return cfg_path, pats
+                return cfg_path, pats, []
             else:
                 cp = configparser.ConfigParser(interpolation=None)
                 try:
                     cp.read_string(text)
                 except configparser.Error:
                     if kind == "ini_always":
-                        return cfg_path, []
+                        return cfg_path, [], []
                     continue
                 if cp.has_section(sec):
                     raw = cp.get(sec, "python_files", fallback="")
-                    return cfg_path, _split_ini_patterns(raw)
+                    return cfg_path, _split_ini_patterns(raw), []
                 if kind == "ini_always":
                     # Empty or headerless `pytest.ini` / `.pytest.ini` still stops pytest config search!
-                    return cfg_path, []
+                    return cfg_path, [], []
         if cur_real == root_real:
             break
         parent = cur.parent
         if parent == cur:
             break
         cur = parent
-    return None, []
+    return None, [], unsafe_paths
+
+
+def _inspect_conftest_files_for_check(
+    abs_check: Path, repo_root: Path
+) -> tuple[list[Path], list[Path]]:
+    """Return ``(regular_conftests, unsafe_conftests)`` along `abs_check.parent..repo_root`."""
+    root_real = os.path.realpath(repo_root)
+    cur = abs_check.parent
+    seen_dirs: set[str] = set()
+    regular: list[Path] = []
+    unsafe: list[Path] = []
+    while True:
+        cur_real = os.path.realpath(cur)
+        if cur_real in seen_dirs:
+            break
+        seen_dirs.add(cur_real)
+        if cur_real != root_real and not cur_real.startswith(root_real + os.sep):
+            break
+        conftest = cur / "conftest.py"
+        try:
+            st = conftest.lstat()
+        except FileNotFoundError:
+            st = None
+        except OSError:
+            unsafe.append(conftest)
+            st = None
+        if st is not None and not stat.S_ISDIR(st.st_mode):
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                unsafe.append(conftest)
+            else:
+                regular.append(conftest)
+        if cur_real == root_real:
+            break
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return regular, unsafe
+
+
+def _find_pytest_config_for_check(abs_check: Path, repo_root: Path) -> tuple[Path | None, list[str]]:
+    """Return ``(active_config_path, python_files_patterns)`` matching pytest 9's discovery rules."""
+    cfg_path, pats, _unsafe = _inspect_pytest_config_for_check(abs_check, repo_root)
+    return cfg_path, pats
 
 
 def _configured_pytest_python_files(abs_check: Path, repo_root: Path) -> list[str]:
@@ -607,21 +810,33 @@ def _configured_pytest_python_files(abs_check: Path, repo_root: Path) -> list[st
     return pats
 
 
+def _unsafe_config_marker(path: Path) -> str:
+    try:
+        st = path.lstat()
+    except OSError:
+        return "unsafe:unreadable"
+    if stat.S_ISLNK(st.st_mode):
+        return "unsafe:symlink"
+    if not stat.S_ISREG(st.st_mode):
+        return "unsafe:non_regular"
+    return "unsafe:unreadable"
+
+
 def collect_pytest_config_hashes(
     claim: Claim,
     repo_root: Path,
     *,
     file_cache: dict[Path, str] | None = None,
 ) -> dict[str, str]:
-    """Return ``{repo_rel_posix: sha256}`` for active pytest configs and `conftest.py` files
-    affecting any `.py` check in ``claim.checks`` [R20-P2-4].
+    """Return ``{repo_rel_posix: sha256_or_unsafe_marker}`` for active pytest configs and
+    `conftest.py` files affecting any `.py` check in ``claim.checks`` [R20-P2-4, R21-P2-4].
 
     Returns ``{}`` when no `.py` check is affected by any pytest config or `conftest.py` so
     existing ledgers without pytest configs keep byte-identical evidence hashes.
     """
     cl = _cl()
-    root_real = os.path.realpath(repo_root)
-    paths: set[Path] = set()
+    regular_paths: set[Path] = set()
+    unsafe_paths: set[Path] = set()
     for chk in claim.checks:
         if not isinstance(chk, str) or not chk.endswith(".py"):
             continue
@@ -629,32 +844,21 @@ def collect_pytest_config_hashes(
             abs_chk = cl._resolve_contained_path(chk, repo_root)
         except cl.ClaimLedgerError:
             continue
-        cfg_path, _pats = _find_pytest_config_for_check(abs_chk, repo_root)
+        cfg_path, _pats, unsafe_cfgs = _inspect_pytest_config_for_check(abs_chk, repo_root)
         if cfg_path is not None:
-            paths.add(cfg_path)
-        cur = abs_chk.parent
-        seen_dirs: set[str] = set()
-        while True:
-            cur_real = os.path.realpath(cur)
-            if cur_real in seen_dirs:
-                break
-            seen_dirs.add(cur_real)
-            if cur_real != root_real and not cur_real.startswith(root_real + os.sep):
-                break
-            conftest = cur / "conftest.py"
-            if conftest.exists():
-                paths.add(conftest)
-            if cur_real == root_real:
-                break
-            parent = cur.parent
-            if parent == cur:
-                break
-            cur = parent
+            regular_paths.add(cfg_path)
+        unsafe_paths.update(unsafe_cfgs)
+        reg_conftests, unsafe_conftests = _inspect_conftest_files_for_check(abs_chk, repo_root)
+        regular_paths.update(reg_conftests)
+        unsafe_paths.update(unsafe_conftests)
     out: dict[str, str] = {}
-    for p in sorted(paths, key=lambda x: x.as_posix()):
+    for p in sorted(regular_paths, key=lambda x: x.as_posix()):
+        try:
+            rel = p.relative_to(repo_root).as_posix()
+        except ValueError:
+            continue
         try:
             cl._check_regular_file(p, "pytest_config")
-            rel = p.relative_to(repo_root).as_posix()
             if file_cache is not None and p in file_cache:
                 digest = file_cache[p]
             else:
@@ -662,21 +866,37 @@ def collect_pytest_config_hashes(
                 if file_cache is not None:
                     file_cache[p] = digest
             out[rel] = digest
-        except (cl.ClaimLedgerError, ValueError, OSError):
+        except (cl.ClaimLedgerError, OSError):
+            out[rel] = _unsafe_config_marker(p)
+    for p in sorted(unsafe_paths, key=lambda x: x.as_posix()):
+        try:
+            rel = p.relative_to(repo_root).as_posix()
+        except ValueError:
             continue
+        out[rel] = _unsafe_config_marker(p)
     return out
 
 
-def _is_test_like_py(check_rel: str, *, repo_root: Path | None = None, abs_check: Path | None = None) -> bool:
+def _is_test_like_py(
+    check_rel: str,
+    *,
+    repo_root: Path | None = None,
+    abs_check: Path | None = None,
+    configured_patterns: list[str] | None = None,
+) -> bool:
     p = Path(check_rel)
     name = p.name
     if fnmatch.fnmatch(name, "test_*.py") or fnmatch.fnmatch(name, "*_test.py"):
         return True
     if "tests" in p.parts:
         return True
-    if repo_root is not None and abs_check is not None:
-        patterns = _configured_pytest_python_files(abs_check, repo_root)
-        if any(fnmatch.fnmatch(name, pat) or fnmatch.fnmatch(check_rel, pat) for pat in patterns):
+    if configured_patterns is None and repo_root is not None and abs_check is not None:
+        configured_patterns = _configured_pytest_python_files(abs_check, repo_root)
+    if configured_patterns:
+        if any(
+            fnmatch.fnmatch(name, pat) or fnmatch.fnmatch(check_rel, pat)
+            for pat in configured_patterns
+        ):
             return True
     return False
 
@@ -905,6 +1125,22 @@ def _collect_tracked_artifact_paths(
         if asset is not None and asset.path:
             paths.add(asset.path)
     if repo_root is not None:
+        # Include active pytest config and conftest.py files for this claim and its
+        # transitive upstream claims so temporary rewrite-and-restore edits are caught
+        # by the file-identity snapshot [R21-P2-5].
+        cmap = ledger.claim_map()
+        seen_claims: set[str] = set()
+        stack: list[Claim] = [claim]
+        while stack:
+            cur_claim = stack.pop()
+            if cur_claim.id in seen_claims:
+                continue
+            seen_claims.add(cur_claim.id)
+            paths.update(collect_pytest_config_hashes(cur_claim, repo_root).keys())
+            for up_id in cur_claim.depends_on_claims:
+                up_claim = cmap.get(up_id)
+                if up_claim is not None and up_id not in seen_claims:
+                    stack.append(up_claim)
         ledger_rel = _resolve_repo_relative_ledger_path(repo_root, ledger_path)
         if ledger_rel is not None:
             paths.add(ledger_rel)
@@ -1223,6 +1459,7 @@ def _execute_single_check(
 
     used_runner: str | None = None
     exec_exe: str | None = None
+    active_pytest_cfg: Path | None = None
 
     if is_py:
         if runner == "rscript":
@@ -1233,8 +1470,31 @@ def _execute_single_check(
                 failure_reason=f"incompatible_runner:rscript_for_{suffix}",
                 duration_ms=int(round((time.monotonic() - t0) * 1000)),
             )
+        configured_patterns: list[str] = []
+        if runner in ("auto", "pytest"):
+            active_pytest_cfg, configured_patterns, unsafe_pytest_cfgs = (
+                _inspect_pytest_config_for_check(abs_check, repo_root)
+            )
+            if unsafe_pytest_cfgs:
+                bad_cfg = unsafe_pytest_cfgs[0]
+                try:
+                    bad_rel = bad_cfg.relative_to(repo_root).as_posix()
+                except ValueError:
+                    bad_rel = bad_cfg.name
+                return _error_check_entry(
+                    check_rel,
+                    sha256=check_sha256,
+                    used_runner="pytest" if runner == "pytest" else None,
+                    failure_reason=f"unsafe_pytest_config:{bad_rel}",
+                    duration_ms=int(round((time.monotonic() - t0) * 1000)),
+                )
         if runner == "auto":
-            if _is_test_like_py(rel_target, repo_root=repo_root, abs_check=abs_check):
+            if _is_test_like_py(
+                rel_target,
+                repo_root=repo_root,
+                abs_check=abs_check,
+                configured_patterns=configured_patterns,
+            ):
                 if _probe_pytest_available(python_exe, env):
                     used_runner = "pytest"
                 else:
@@ -1272,6 +1532,23 @@ def _execute_single_check(
             used_runner = "pytest"
         elif runner in ("unittest", "python"):
             used_runner = runner
+        if used_runner == "pytest":
+            _reg_conftests, unsafe_conftests = _inspect_conftest_files_for_check(
+                abs_check, repo_root
+            )
+            if unsafe_conftests:
+                bad_ct = unsafe_conftests[0]
+                try:
+                    bad_rel = bad_ct.relative_to(repo_root).as_posix()
+                except ValueError:
+                    bad_rel = bad_ct.name
+                return _error_check_entry(
+                    check_rel,
+                    sha256=check_sha256,
+                    used_runner="pytest",
+                    failure_reason=f"unsafe_pytest_config:{bad_rel}",
+                    duration_ms=int(round((time.monotonic() - t0) * 1000)),
+                )
         exec_exe = python_exe
     elif is_r:
         if runner not in ("auto", "rscript"):
@@ -1325,6 +1602,8 @@ def _execute_single_check(
         check_env["TEMP"] = str(scratch_tmp)
         check_env["TMP"] = str(scratch_tmp)
 
+        tmp_no_pyc_sentinel = tmp_root / "no_pyc_active.txt"
+        no_pyc_token = ""
         if used_runner in ("pytest", "unittest", "python"):
             # Strip PYTHONOPTIMIZE (e.g. PYTHONOPTIMIZE=1/2) so inherited optimization flags
             # cannot turn `assert` statements in Python tripwires into no-ops, plus interactive hooks.
@@ -1338,6 +1617,10 @@ def _execute_single_check(
             sc_dir.mkdir(parents=True, exist_ok=True)
             (sc_dir / "sitecustomize.py").write_text(_NO_PYC_SITECUSTOMIZE + "\n", encoding="utf-8")
             check_env["MYCELIUM_NO_PYC_ROOT"] = str(repo_root)
+            if used_runner in ("pytest", "python"):
+                no_pyc_token = secrets.token_hex(16)
+                check_env["MYCELIUM_NO_PYC_ACTIVE"] = str(tmp_no_pyc_sentinel)
+                check_env["MYCELIUM_NO_PYC_TOKEN"] = no_pyc_token
             existing_pp = check_env.get("PYTHONPATH")
             check_env["PYTHONPATH"] = (
                 f"{sc_dir}{os.pathsep}{existing_pp}" if existing_pp else str(sc_dir)
@@ -1347,6 +1630,21 @@ def _execute_single_check(
         tmp_xpass_log = tmp_root / "pytest_xpassed.txt"
         if used_runner == "pytest":
             check_env["MYCELIUM_PYTEST_XPASS_LOG"] = str(tmp_xpass_log)
+            # Pin pytest rootdir, conftest cut-off, and config file to `repo_root` so neither
+            # parent-directory `../pytest.ini`/`../conftest.py` nor unhashed external configs
+            # can affect collection or execution [R21-P2-4].
+            if active_pytest_cfg is not None:
+                cfg_arg = str(active_pytest_cfg)
+                cfg_stored = active_pytest_cfg.relative_to(repo_root).as_posix()
+                rootdir_path = active_pytest_cfg.parent
+                rootdir_rel = rootdir_path.relative_to(repo_root).as_posix() or "."
+            else:
+                empty_cfg = tmp_root / "empty_pytest.ini"
+                empty_cfg.write_text("[pytest]\n", encoding="utf-8")
+                cfg_arg = str(empty_cfg)
+                cfg_stored = "<tmp>/empty_pytest.ini"
+                rootdir_path = repo_root
+                rootdir_rel = "."
             # Override repo addopts (PYTEST_ADDOPTS already stripped above) so neither the
             # environment nor pyproject.toml/pytest.ini can inject extra test targets or `-k` filters.
             tmp_cache_dir = str(tmp_root / "pytest_cache")
@@ -1360,6 +1658,10 @@ def _execute_single_check(
                 "addopts=",
                 "-o",
                 f"cache_dir={tmp_cache_dir}",
+                f"--rootdir={rootdir_path}",
+                f"--confcutdir={repo_root}",
+                "-c",
+                cfg_arg,
                 f"--junitxml={tmp_junit_xml}",
                 str(abs_check),
             ]
@@ -1373,6 +1675,10 @@ def _execute_single_check(
                 "addopts=",
                 "-o",
                 "cache_dir=<tmp>",
+                f"--rootdir={rootdir_rel}",
+                "--confcutdir=.",
+                "-c",
+                cfg_stored,
                 "--junitxml=<tmp>/junit.xml",
                 check_rel,
             ]
@@ -1499,6 +1805,18 @@ def _execute_single_check(
             }
 
         exit_code = int(proc.returncode)
+        # Verify our no-pyc sitecustomize guard actually loaded (blocks `-I`/`-E`/`-S`
+        # launchers that skip `PYTHONPATH`/`sitecustomize.py` and could execute stale `.pyc`
+        # bytecode or bypass pytest XPASS hooks) [R21-P2-6].
+        no_pyc_guard_ok = True
+        if used_runner in ("pytest", "python"):
+            no_pyc_guard_ok = False
+            try:
+                if tmp_no_pyc_sentinel.is_file() and not tmp_no_pyc_sentinel.is_symlink():
+                    if tmp_no_pyc_sentinel.read_text(encoding="utf-8").strip() == no_pyc_token:
+                        no_pyc_guard_ok = True
+            except OSError:
+                no_pyc_guard_ok = False
         if used_runner == "pytest":
             passed_count, failed_count, skipped_count = _parse_pytest_junit_xml(tmp_junit_xml)
             out_passed, out_failed, _out_skipped = _parse_pytest_counts(out_txt, err_txt)
@@ -1506,8 +1824,7 @@ def _execute_single_check(
                 # [R19-P2-4 + R20-P2-3] JUnit XML counts non-strict XPASS alongside passes:
                 # 1. Subtract every call-phase XPASS recorded by the LogXML hook (not deduplicated
                 #    by nodeid so duplicate-nodeid XPASS reports are all subtracted), AND
-                # 2. Cross-check pytest's summary counts so launchers using `-I` (which skip
-                #    `sitecustomize.py`) still cap `passed_count` at real passes (0 on XPASS-only).
+                # 2. Cross-check pytest's summary counts so real passes cap JUnit XML counts.
                 hook_seen = False
                 try:
                     if tmp_xpass_log.is_file() and not tmp_xpass_log.is_symlink():
@@ -1520,8 +1837,8 @@ def _execute_single_check(
                 if out_passed is not None:
                     passed_count = min(passed_count, out_passed)
                 elif not hook_seen:
-                    # Neither hook nor stdout summary confirmed true passes vs XPASS (e.g. `-I`
-                    # with suppressed summary): fail closed rather than trusting JUnit XML alone.
+                    # Neither hook nor stdout summary confirmed true passes vs XPASS:
+                    # fail closed rather than trusting JUnit XML alone.
                     passed_count, failed_count, skipped_count = None, None, None
                 if failed_count is not None and out_failed is not None:
                     failed_count = max(failed_count, out_failed)
@@ -1542,6 +1859,9 @@ def _execute_single_check(
             failure_reason = "no_tests_collected"
         else:
             failure_reason = f"nonzero_exit:{exit_code}"
+    elif used_runner in ("pytest", "python") and not no_pyc_guard_ok:
+        entry_status = "failed"
+        failure_reason = "no_pyc_guard_not_loaded"
     elif used_runner in ("pytest", "unittest"):
         # Fail-closed soundness guards: unparsed counts, zero passing tests, or nonzero
         # failures can NEVER produce a passing receipt.
@@ -1719,7 +2039,7 @@ def _argv_targets_path(runner: str, argv: list[str], path: str) -> bool:
         i = 0
         while i < len(opt_args):
             tok = opt_args[i]
-            if tok in ("-o", "--override-ini", "--rootdir"):
+            if tok in ("-o", "--override-ini", "--rootdir", "--confcutdir", "-c"):
                 i += 2
                 continue
             if tok.startswith("-"):

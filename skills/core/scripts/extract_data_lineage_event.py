@@ -9668,29 +9668,204 @@ def _read_shebang_interpreter(
     return interp, rest, {}, False
 
 
+def _scan_python_short_flags(args: list[str]) -> set[str]:
+    """Return single-letter Python CLI option flags appearing before `-c`/`-m`/`--`/`-`/script."""
+    seen: set[str] = set()
+    idx = 0
+    while idx < len(args):
+        arg = args[idx]
+        if arg in ("--", "-"):
+            break
+        if arg in ("-W", "-X", "-Q", "--check-hash-based-pycs") and idx + 1 < len(args):
+            idx += 2
+            continue
+        if arg.startswith("-") and not arg.startswith("--"):
+            for ch in arg[1:]:
+                seen.add(ch)
+                if ch in ("c", "m"):
+                    return seen
+            idx += 1
+            continue
+        if arg.startswith("-"):
+            idx += 1
+            continue
+        break
+    return seen
+
+
+def _python_args_disable_user_site(args: list[str]) -> bool:
+    """Return True if Python CLI options before the script operand pass `-I`, `-s`, or `-S`."""
+    flags = _scan_python_short_flags(args)
+    return bool(flags & {"I", "s", "S"})
+
+
+def _python_args_ignore_env(args: list[str]) -> bool:
+    """Return True if Python CLI options pass `-E` (ignoring `PYTHON*` env vars)."""
+    flags = _scan_python_short_flags(args)
+    return "E" in flags
+
+
+def _dir_has_python_customize_module(dir_path: str) -> bool:
+    """Return True if `dir_path` contains a `usercustomize*` or `sitecustomize*` entry."""
+    try:
+        with os.scandir(dir_path) as it:
+            for entry in it:
+                name = entry.name
+                if name in ("usercustomize", "sitecustomize") or name.startswith(
+                    ("usercustomize.", "sitecustomize.")
+                ):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def _pth_file_has_exec_code(path: Path) -> bool:
+    """Return True if a `.pth` file executes `import`, redirects to a dir with `usercustomize*`/
+    `sitecustomize*`, or is unsafe/unreadable/oversized."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return True
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return True
+        if st.st_size > 1_048_576:
+            return True
+        data = os.read(fd, 1_048_576)
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+    text = data.decode("utf-8", errors="replace")
+    base_dir = path.parent
+    for line in text.splitlines():
+        s = line.lstrip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith(("import ", "import\t")):
+            return True
+        # `.pth` directory entries extend `sys.path` BEFORE `site.execusercustomize()` runs!
+        target_str = line.rstrip()
+        if target_str:
+            target_dir = (
+                target_str if os.path.isabs(target_str) else os.path.join(str(base_dir), target_str)
+            )
+            if os.path.isdir(target_dir) and _dir_has_python_customize_module(target_dir):
+                return True
+    return False
+
+
+def _python_user_site_has_startup_code(
+    homes: list[str],
+    args: list[str],
+    *,
+    no_user_site_env: bool = False,
+    check_default_home: bool = False,
+) -> bool:
+    """Return True if Python user site-packages contains `usercustomize`/`sitecustomize` or an
+    executable/redirecting `.pth` file and user site-packages is not disabled (`-I`/`-s`/`-S`,
+    or `PYTHONNOUSERSITE` without `-E`) [R21-P1-2]."""
+    if _python_args_disable_user_site(args):
+        return False
+    if no_user_site_env and not _python_args_ignore_env(args):
+        return False
+    import glob as _glob
+    import site as _site
+
+    cand_dirs: list[str] = []
+    seen_dirs: set[str] = set()
+
+    def _add_dir(d: str) -> None:
+        if d and d not in seen_dirs and os.path.isdir(d):
+            seen_dirs.add(d)
+            cand_dirs.append(d)
+
+    effective_homes = list(homes)
+    try:
+        real_default_home = os.path.realpath(os.path.expanduser("~"))
+    except Exception:
+        real_default_home = ""
+    if check_default_home and real_default_home and real_default_home not in effective_homes:
+        effective_homes.append(real_default_home)
+
+    for home in effective_homes:
+        if not home:
+            continue
+        esc_home = _glob.escape(home)
+        for pat in (
+            os.path.join(esc_home, ".local", "lib", "python*", "site-packages"),
+            os.path.join(esc_home, "Library", "Python", "*", "lib", "python", "site-packages"),
+        ):
+            for match in _glob.glob(pat):
+                _add_dir(match)
+    try:
+        if (
+            check_default_home
+            or not effective_homes
+            or (
+                real_default_home
+                and any(os.path.realpath(h) == real_default_home for h in effective_homes if h)
+            )
+        ):
+            usp = _site.getusersitepackages()
+            if isinstance(usp, str):
+                _add_dir(usp)
+            elif isinstance(usp, (list, tuple)):
+                for u in usp:
+                    if isinstance(u, str):
+                        _add_dir(u)
+    except Exception:
+        pass
+
+    for d in cand_dirs:
+        if _dir_has_python_customize_module(d):
+            return True
+        try:
+            with os.scandir(d) as it:
+                for entry in it:
+                    if entry.name.endswith(".pth"):
+                        if entry.is_symlink() or _pth_file_has_exec_code(Path(entry.path)):
+                            return True
+        except OSError:
+            continue
+    return False
+
+
 def _shell_args_enable_startup_files(interp: str, args: list[str]) -> bool:
-    """Return True if interpreter options before the script operand allow startup files to run.
+    """Return True if interpreter options allow startup files or workspace `.RData` to run.
 
     Covers POSIX/bash/zsh shells (interactive/login/rcfile flags, and `zsh` without `-f`),
-    `R`/`Rscript` (which automatically source `.Rprofile`/`.Renviron` unless `--vanilla` or
-    all of `--no-init-file`, `--no-environ`, `--no-site-file` are passed), and Python `-i`
-    [R15-P1-1, R20-P1-1].
+    `R`/`Rscript` (which source `.Rprofile`/`.Renviron` and restore `.RData` unless `--vanilla`
+    or all of `--no-init-file`, `--no-environ`, `--no-site-file`, `--no-restore`/`--no-restore-data`
+    are passed, with no overriding `--restore`/`--restore-data`/`--init-file` before `--args`),
+    and Python `-i` [R15-P1-1, R20-P1-1, R21-P1-1].
     """
     if interp in ("R", "Rscript"):
         has_vanilla = False
         has_no_init = False
         has_no_environ = False
         has_no_site = False
+        has_no_restore = False
         idx = 0
         while idx < len(args):
             arg = args[idx]
-            if arg == "--":
+            # Neither `R` nor `Rscript` stops option parsing at `--` (both still honor
+            # `--restore` after `--`!); only `--args` terminates R option parsing.
+            if arg == "--args":
                 break
+            if interp == "R" and arg == "CMD":
+                return True
             if arg in ("-f", "-e", "--file") and idx + 1 < len(args):
-                # `-f <script>` or `-e <expr>`: stop collecting startup options at the script/expr.
-                break
+                # In `R`, `-f <file>` / `-e <expr>` is an option and R KEEPS parsing trailing
+                # options like `--restore` until `--args`! In `Rscript`, `-e` can repeat.
+                idx += 2
+                continue
             if arg.startswith("--file="):
-                break
+                idx += 1
+                continue
             if arg == "--vanilla":
                 has_vanilla = True
                 idx += 1
@@ -9707,30 +9882,26 @@ def _shell_args_enable_startup_files(interp: str, args: list[str]) -> bool:
                 has_no_site = True
                 idx += 1
                 continue
+            if arg in ("--no-restore", "--no-restore-data"):
+                has_no_restore = True
+                idx += 1
+                continue
             if arg in ("--restore", "--restore-data", "--init-file") or arg.startswith("--init-file="):
                 return True
             if arg.startswith("-"):
                 idx += 1
                 continue
-            break
-        return not (has_vanilla or (has_no_init and has_no_environ and has_no_site))
+            # First positional argument: for `Rscript`, stops R option parsing; for `R`, continue
+            # scanning until `--args` in case a trailing `--restore` appears.
+            if interp == "Rscript":
+                break
+            idx += 1
+        return not (
+            has_vanilla or (has_no_init and has_no_environ and has_no_site and has_no_restore)
+        )
 
     if _PYTHON_INTERP_RE.match(interp):
-        idx = 0
-        while idx < len(args):
-            arg = args[idx]
-            if arg in ("--", "-"):
-                break
-            if arg in ("-W", "-X", "-Q", "--check-hash-based-pycs") and idx + 1 < len(args):
-                idx += 2
-                continue
-            if arg.startswith("-") and not arg.startswith("--") and "i" in arg[1:]:
-                return True
-            if arg.startswith("-"):
-                idx += 1
-                continue
-            break
-        return False
+        return "i" in _scan_python_short_flags(args)
 
     if interp not in ("bash", "sh", "dash", "ksh", "zsh"):
         return False
@@ -10091,6 +10262,33 @@ def _stage_has_unsafe_startup_env(
         return True
     if shebang_interp and _shell_args_enable_startup_files(shebang_interp, shebang_args):
         return True
+
+    # [R21-P1-2] Check Python user site-packages (`usercustomize*`/`sitecustomize*`/`.pth`)
+    # unless `-I`/`-s`/`-S` or `PYTHONNOUSERSITE` (without `-E`) disables user site-packages.
+    homes_to_check: list[str] = []
+    if env_map.get("HOME"):
+        homes_to_check.append(env_map["HOME"])
+    for k, v in seen_explicit_vars:
+        if k == "HOME" and v and v not in homes_to_check:
+            homes_to_check.append(v)
+    check_default_home = ("HOME" in unset_vars) or (not homes_to_check)
+    no_user_site = _active("PYTHONNOUSERSITE")
+    if _PYTHON_INTERP_RE.match(cmd_word):
+        if _python_user_site_has_startup_code(
+            homes_to_check,
+            cmd_args,
+            no_user_site_env=no_user_site,
+            check_default_home=check_default_home,
+        ):
+            return True
+    if shebang_interp and _PYTHON_INTERP_RE.match(shebang_interp):
+        if _python_user_site_has_startup_code(
+            homes_to_check,
+            shebang_args,
+            no_user_site_env=no_user_site,
+            check_default_home=check_default_home,
+        ):
+            return True
 
     for interp in effective_interps:
         for var in _SHELL_STARTUP_ENV_BY_CMD.get(interp, ()):

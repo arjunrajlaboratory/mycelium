@@ -2718,7 +2718,7 @@ def test_r20_p2_3_duplicate_nodeid_xpass_and_isolated_python_launcher_fail_close
     rec1 = ccr.run_claim_checks(c1, ledger1, root1, runner="pytest", python_exe=str(wrapper))
     assert rec1["status"] == "failed", rec1
     assert rec1["checks"][0]["passed_count"] == 0, rec1
-    assert rec1["checks"][0]["failure_reason"] == "zero_tests_passed", rec1
+    assert rec1["checks"][0]["failure_reason"] == "no_pyc_guard_not_loaded", rec1
 
     # Two XPASS reports with the same nodeid (via custom collector hook in conftest.py).
     repo2 = tmp_path / "r_dup_xp"
@@ -2774,3 +2774,240 @@ def test_r20_p2_4_pytest_config_and_conftest_edits_invalidate_prior_receipts(
     eh3, ch3 = _eval_claim(ledger, root, "C1")
     ev3 = ccr.evaluate_check_receipt(c1, rec_ok2, current_evidence_hash=eh3, check_hashes=ch3, mode="required")
     assert ev3["status"] == "stale" and ev3["blocking_reasons"], ev3
+
+
+def test_r21_p2_2_pytest_toml_precedence_over_pytest_ini(tmp_path: Path) -> None:
+    """[R21-P2-2] Pytest 9 selects `pytest.toml` ahead of `pytest.ini`:
+    1. When both `pytest.toml` (`python_files = ["verify_*.py"]`) and empty `pytest.ini` exist,
+       `auto` runs `verify_*.py` under pytest and editing `pytest.toml` invalidates prior receipts.
+    2. An empty `pytest.toml` stops discovery ahead of `pytest.ini`."""
+    repo1 = tmp_path / "r_toml_wins"
+    _write(repo1 / "pytest.toml", '[pytest]\npython_files = ["verify_*.py"]\n')
+    _write(repo1 / "pytest.ini", "")
+    _write(repo1 / "checks" / "verify_fail.py", "def test_bad():\n    assert False\n")
+    root1, ledger1, c1 = _basic_repo(repo1, checks=["checks/verify_fail.py"])
+    rec1 = ccr.run_claim_checks(c1, ledger1, root1, runner="auto")
+    assert rec1["status"] == "failed", rec1
+    assert rec1["checks"][0]["runner"] == "pytest", rec1
+    assert rec1["checks"][0]["failed_count"] == 1
+
+    # Passing receipt bound to `pytest.toml` becomes stale when `pytest.toml` is edited.
+    repo2 = tmp_path / "r_toml_hash"
+    _write(repo2 / "pytest.toml", '[pytest]\npython_files = ["verify_*.py"]\npython_functions = ["check_*"]\n')
+    _write(repo2 / "pytest.ini", "[pytest]\npython_functions = ignored_*\n")
+    _write(
+        repo2 / "checks" / "verify_cfg.py",
+        "def check_ok():\n    assert True\n\ndef extra_bad():\n    assert False\n",
+    )
+    root2, ledger2, c2 = _basic_repo(repo2, checks=["checks/verify_cfg.py"])
+    rec2 = ccr.run_claim_checks(c2, ledger2, root2, runner="auto")
+    assert rec2["status"] == "passed", rec2
+    assert rec2["checks"][0]["runner"] == "pytest", rec2
+    eh_before, ch_before = _eval_claim(ledger2, root2, "C1")
+    ev_before = ccr.evaluate_check_receipt(
+        c2, rec2, current_evidence_hash=eh_before, check_hashes=ch_before, mode="required"
+    )
+    assert ev_before["status"] == "passed", ev_before
+
+    _write(
+        repo2 / "pytest.toml",
+        '[pytest]\npython_files = ["verify_*.py"]\npython_functions = ["check_*", "extra_*"]\n',
+    )
+    eh_after, ch_after = _eval_claim(ledger2, root2, "C1")
+    assert eh_after != eh_before
+    ev_after = ccr.evaluate_check_receipt(
+        c2, rec2, current_evidence_hash=eh_after, check_hashes=ch_after, mode="required"
+    )
+    assert ev_after["status"] == "stale" and ev_after["blocking_reasons"], ev_after
+    rec2_fresh = ccr.run_claim_checks(c2, ledger2, root2, runner="auto")
+    assert rec2_fresh["status"] == "failed", rec2_fresh
+
+    # Empty `pytest.toml` stops discovery ahead of `pytest.ini`.
+    repo3 = tmp_path / "r_empty_toml"
+    _write(repo3 / "pytest.toml", "")
+    _write(repo3 / "pytest.ini", "[pytest]\npython_files = verify_*.py\n")
+    _write(repo3 / "checks" / "verify_plain.py", "assert 1 + 1 == 2\n")
+    root3, ledger3, c3 = _basic_repo(repo3, checks=["checks/verify_plain.py"])
+    rec3 = ccr.run_claim_checks(c3, ledger3, root3, runner="auto")
+    assert rec3["status"] == "passed", rec3
+    assert rec3["checks"][0]["runner"] == "python", rec3
+
+
+def test_r21_p2_3_toml_python_files_multiline_array_fallback_without_tomllib(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R21-P2-3] Without `tomllib` (Python 3.10 fallback), multiline TOML arrays and
+    triple-quoted strings for `python_files` must parse cleanly so `auto` selects pytest."""
+    monkeypatch.setitem(sys.modules, "tomllib", None)
+
+    ml_toml = (
+        "[tool.pytest.ini_options]\n"
+        "python_files = [\n"
+        '  "verify_*.py", # primary pattern\n'
+        "  'check_*.py',\n"
+        "]\n"
+    )
+    has_sec, pats = ccr._extract_toml_python_files(ml_toml)
+    assert has_sec is True
+    assert pats == ["verify_*.py", "check_*.py"], pats
+
+    ml_str_toml = '[pytest]\npython_files = """\nverify_*.py\ncheck_*.py\n"""\n'
+    has_sec2, pats2 = ccr._extract_toml_python_files(ml_str_toml, allow_bare_pytest=True)
+    assert has_sec2 is True
+    assert pats2 == ["verify_*.py", "check_*.py"], pats2
+
+    repo = tmp_path / "r_ml_fallback"
+    _write(repo / "pyproject.toml", ml_toml)
+    _write(repo / "checks" / "verify_ml.py", "def test_fail():\n    assert False\n")
+    root, ledger, c1 = _basic_repo(repo, checks=["checks/verify_ml.py"])
+    rec = ccr.run_claim_checks(c1, ledger, root, runner="auto")
+    assert rec["status"] == "failed", rec
+    assert rec["checks"][0]["runner"] == "pytest", rec
+    assert rec["checks"][0]["failed_count"] == 1
+
+
+def test_r21_p2_4_parent_pytest_config_ignored_and_symlink_config_fails_closed(
+    tmp_path: Path,
+) -> None:
+    """[R21-P2-4]
+    1. Parent-directory `../pytest.ini` and `../conftest.py` outside `repo_root` must NOT affect
+       pytest execution, while in-repo `conftest.py` continues to load normally.
+    2. In-repo symlinked `pytest.ini` or `conftest.py` must invalidate prior receipts and fail
+       closed with `unsafe_pytest_config:*`."""
+    # 1. Parent-directory config/conftest isolation.
+    outer = tmp_path / "outer"
+    _write(outer / "pytest.ini", "[pytest]\npython_files = bogus_*.py\npython_functions = bogus_*\n")
+    _write(outer / "conftest.py", "raise RuntimeError('parent conftest must not load')\n")
+    repo1 = outer / "repo"
+    _write(
+        repo1 / "conftest.py",
+        "import pytest\n@pytest.fixture\ndef in_repo_val():\n    return 7\n",
+    )
+    _write(
+        repo1 / "tests" / "test_isolated.py",
+        "def test_ok(in_repo_val):\n    assert in_repo_val == 7\n",
+    )
+    root1, ledger1, c1 = _basic_repo(repo1, checks=["tests/test_isolated.py"])
+    rec1 = ccr.run_claim_checks(c1, ledger1, root1, runner="pytest")
+    assert rec1["status"] == "passed", rec1
+    assert rec1["checks"][0]["passed_count"] == 1
+
+    if not hasattr(os, "symlink"):
+        pytest.skip("symlinks unavailable")
+
+    # 2a. In-repo symlinked `pytest.ini` invalidates prior receipt and fails closed.
+    ext_ini = _write(tmp_path / "ext_pytest.ini", "[pytest]\npython_functions = check_*\n")
+    repo2 = tmp_path / "r_sym_ini"
+    _write(repo2 / "tests" / "test_sym.py", "def test_ok():\n    assert True\n")
+    root2, ledger2, c2 = _basic_repo(repo2, checks=["tests/test_sym.py"])
+    rec2_ok = ccr.run_claim_checks(c2, ledger2, root2, runner="pytest")
+    assert rec2_ok["status"] == "passed", rec2_ok
+    eh_before, _ = _eval_claim(ledger2, root2, "C1")
+
+    (repo2 / "pytest.ini").symlink_to(ext_ini)
+    eh_after, ch_after = _eval_claim(ledger2, root2, "C1")
+    assert eh_after != eh_before
+    ev_stale = ccr.evaluate_check_receipt(
+        c2, rec2_ok, current_evidence_hash=eh_after, check_hashes=ch_after, mode="required"
+    )
+    assert ev_stale["status"] == "stale" and ev_stale["blocking_reasons"], ev_stale
+
+    for mode_runner in ("auto", "pytest"):
+        rec_err = ccr.run_claim_checks(c2, ledger2, root2, runner=mode_runner)
+        assert rec_err["status"] == "error", rec_err
+        assert rec_err["checks"][0]["failure_reason"] == "unsafe_pytest_config:pytest.ini", rec_err
+
+    # 2b. In-repo symlinked `conftest.py` also invalidates prior receipt and fails closed.
+    (repo2 / "pytest.ini").unlink()
+    ext_ct = _write(tmp_path / "ext_conftest.py", "# external conftest\n")
+    (repo2 / "tests" / "conftest.py").symlink_to(ext_ct)
+    eh_ct, ch_ct = _eval_claim(ledger2, root2, "C1")
+    assert eh_ct != eh_before
+    ev_ct_stale = ccr.evaluate_check_receipt(
+        c2, rec2_ok, current_evidence_hash=eh_ct, check_hashes=ch_ct, mode="required"
+    )
+    assert ev_ct_stale["status"] == "stale" and ev_ct_stale["blocking_reasons"], ev_ct_stale
+    rec_ct_err = ccr.run_claim_checks(c2, ledger2, root2, runner="pytest")
+    assert rec_ct_err["status"] == "error", rec_ct_err
+    assert rec_ct_err["checks"][0]["failure_reason"] == "unsafe_pytest_config:tests/conftest.py", rec_ct_err
+
+
+def test_r21_p2_5_temporary_pytest_config_rewrite_and_restore_caught_as_mutated(
+    tmp_path: Path,
+) -> None:
+    """[R21-P2-5] A check that rewrites `pytest.ini` and restores its exact original bytes and
+    mtime before exiting must still be caught as `mutated` via file-identity snapshotting."""
+    _write(tmp_path / "pytest.ini", "[pytest]\npython_files = test_*.py\n")
+    _write(
+        tmp_path / "tests" / "test_rewrite_cfg.py",
+        "import os\nfrom pathlib import Path\n\n"
+        "def test_rewrite_and_restore():\n"
+        "    p = Path('pytest.ini')\n"
+        "    st = p.stat()\n"
+        "    orig = p.read_bytes()\n"
+        "    p.write_bytes(b'[pytest]\\npython_files = other_*.py\\n')\n"
+        "    p.write_bytes(orig)\n"
+        "    os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))\n"
+        "    assert True\n",
+    )
+    root, ledger, c1 = _basic_repo(tmp_path, checks=["tests/test_rewrite_cfg.py"])
+    rec = ccr.run_claim_checks(c1, ledger, root, runner="pytest")
+    assert rec["status"] == "mutated", rec
+    assert "pytest.ini" in rec["mutated_artifacts"], rec
+    eh, ch = _eval_claim(ledger, root, "C1")
+    for mode in ("advisory", "required"):
+        ev = ccr.evaluate_check_receipt(
+            c1, rec, current_evidence_hash=eh, check_hashes=ch, mode=mode
+        )
+        assert ev["status"] == "mutated" and ev["blocking_reasons"], (mode, ev)
+
+
+def test_r21_p2_6_isolated_python_launcher_fails_closed_on_stale_pyc(
+    tmp_path: Path,
+) -> None:
+    """[R21-P2-6] A `-I` Python launcher that skips `PYTHONPATH`/`sitecustomize.py` must fail
+    closed with `no_pyc_guard_not_loaded` for both `pytest` and `python` runners so stale `.pyc`
+    bytecode for a same-size, same-mtime edited helper can never earn a passing receipt."""
+    import py_compile
+
+    helper_path = _write(tmp_path / "helper_r21.py", "def val():\n    return 1\n")
+    py_compile.compile(str(helper_path), doraise=True)
+    st_before = helper_path.stat()
+    # Same-size, same-mtime edit so stale `.pyc` appears up-to-date to default Python import!
+    helper_path.write_text("def val():\n    return 2\n", encoding="utf-8")
+    os.utime(helper_path, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+
+    _write(
+        tmp_path / "tests" / "test_dep.py",
+        "import sys\nfrom pathlib import Path\n"
+        "sys.path.insert(0, str(Path(__file__).resolve().parents[1]))\n"
+        "import helper_r21\n\ndef test_val():\n    assert helper_r21.val() == 1\n",
+    )
+    _write(
+        tmp_path / "checks" / "check_dep.py",
+        "import sys\nsys.path.insert(0, '.')\nimport helper_r21\nassert helper_r21.val() == 1\n",
+    )
+    wrapper = _write(
+        tmp_path / "py_isolated_r21.sh",
+        f"#!/bin/sh\nexec {sys.executable} -I \"$@\"\n",
+    )
+    wrapper.chmod(0o755)
+
+    # Normal launcher ignores stale `.pyc` and sees `val() == 2` -> fails.
+    root_p, ledger_p, c_p = _basic_repo(tmp_path, checks=["tests/test_dep.py"])
+    rec_norm = ccr.run_claim_checks(c_p, ledger_p, root_p, runner="pytest")
+    assert rec_norm["status"] == "failed", rec_norm
+
+    # `-I` launcher cannot bypass the no-pyc guard on either `pytest` or `python` runners!
+    rec_iso_pytest = ccr.run_claim_checks(
+        c_p, ledger_p, root_p, runner="pytest", python_exe=str(wrapper)
+    )
+    assert rec_iso_pytest["status"] == "failed", rec_iso_pytest
+    assert rec_iso_pytest["checks"][0]["failure_reason"] == "no_pyc_guard_not_loaded", rec_iso_pytest
+
+    root_py, ledger_py, c_py = _basic_repo(tmp_path, checks=["checks/check_dep.py"])
+    rec_iso_py = ccr.run_claim_checks(
+        c_py, ledger_py, root_py, runner="python", python_exe=str(wrapper)
+    )
+    assert rec_iso_py["status"] == "failed", rec_iso_py
+    assert rec_iso_py["checks"][0]["failure_reason"] == "no_pyc_guard_not_loaded", rec_iso_py

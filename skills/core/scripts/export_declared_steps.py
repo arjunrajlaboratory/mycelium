@@ -915,15 +915,22 @@ def _snakemake_rule_steps(old: list[dict[str, Any]], new: list[dict[str, Any]],
     def fresh_job(step: dict[str, Any]) -> bool:
         # Every output still as the job left it; one that is simply gone (a
         # deleted `temp()` output) does not count against it. Also require a
-        # finite `expected_mtime` on every non-missing output (and reject jobs
-        # lacking `not_after_mtime` when inputs exist) so un-timed metadata
-        # never overwrites a previously recorded drifted step [R20-P2-1].
+        # finite `expected_mtime` on every non-missing output AND a finite
+        # `not_after_mtime` on every non-missing input (with no drifted inputs)
+        # so un-timed metadata (omitted `starttime` or `endtime`) never
+        # overwrites a previously recorded drifted step [R20-P2-1, R21-P2-1].
         outs = [o for o in (step.get("outputs") or []) if isinstance(o, dict)]
         statuses = {o.get("hash_status") for o in outs}
         if not (bool(statuses & CURRENT) and statuses <= CURRENT | {"missing"}):
             return False
         for o in outs:
             if o.get("hash_status") in CURRENT and _finite_float(o.get("expected_mtime")) is None:
+                return False
+        for inp in [i for i in (step.get("inputs") or []) if isinstance(i, dict)]:
+            ist = inp.get("hash_status")
+            if ist == "changed-since-run":
+                return False
+            if ist in CURRENT and _finite_float(inp.get("not_after_mtime")) is None:
                 return False
         return True
 

@@ -7418,3 +7418,263 @@ def test_r20_p2_1_p3_1_and_p3_2_null_timestamps_line_continuation_and_ns_window(
     )
     eds.export(repo, "snakemake")
     _assert_contradiction_three_modes(ledger, repo, "C1", "declared_output_drifted")
+
+
+def test_r21_p1_1_r_workspace_restore_and_trailing_restore_withhold_proof(repo: Path) -> None:
+    """[R21-P1-1]
+    1. `R --no-init-file --no-environ --no-site-file -f noop.R` leaves `.RData` restore enabled
+       and must withhold `pre-run-proven` and `single-stage`.
+    2. Trailing `--restore` after `-f noop.R` or after `--` (for both `R` and `Rscript`) must
+       override `--vanilla` and withhold `pre-run-proven` and `single-stage`.
+    3. `R --vanilla -f noop.R`, `R --no-init-file --no-environ --no-site-file --no-restore -f noop.R`,
+       and `R --vanilla -f noop.R --args --restore` pass `strict`."""
+    import time
+
+    write_file(repo, "noop.R", "cat('ok\\n')\n")
+    (repo / "outputs").mkdir(parents=True, exist_ok=True)
+    time.sleep(0.05)
+
+    unsafe_cases = [
+        ("c_r_no_restore_missing", "R --no-init-file --no-environ --no-site-file -f noop.R", "outputs/r21_r1.csv"),
+        ("c_r_trailing_restore", "R --vanilla -f noop.R --restore", "outputs/r21_r2.csv"),
+        ("c_r_dashdash_restore", "R --vanilla -f noop.R -- --restore", "outputs/r21_r3.csv"),
+        ("c_rscript_restore", "Rscript --vanilla --restore noop.R", "outputs/r21_r4.csv"),
+    ]
+    safe_cases = [
+        ("c_r_vanilla", "R --vanilla -f noop.R", "outputs/r21_r_ok1.csv"),
+        ("c_r_all_four", "R --no-init-file --no-environ --no-site-file --no-restore -f noop.R", "outputs/r21_r_ok2.csv"),
+        ("c_r_after_args", "R --vanilla -f noop.R --args --restore", "outputs/r21_r_ok3.csv"),
+    ]
+    # Also verify `Rscript --vanilla -- --restore noop.R` cannot earn `pre-run-proven` or pass `strict`.
+    _run_real_observed_call(
+        repo,
+        "c_rscript_dashdash_restore",
+        "Rscript --vanilla -- --restore noop.R",
+        lambda: write_file(repo, "outputs/r21_r5.csv", "99\n"),
+    )
+    for idx, (cid, cmd, out_rel) in enumerate(unsafe_cases + safe_cases):
+        _run_real_observed_call(
+            repo, cid, cmd, lambda p=out_rel, i=idx: write_file(repo, p, f"{i}\n")
+        )
+
+    manifest = stop.extract(
+        repo / "events.tmp", "sess_r21_r", str(repo), repo / ".mycelium" / "io" / "obs"
+    )
+    by_obs = {act.get("observation_id"): act for act in manifest["actions"]}
+    dd_act = by_obs.get("claude:c_rscript_dashdash_restore")
+    if dd_act is not None:
+        assert dd_act.get("script_sha256_origin") != "pre-run-proven", dd_act
+        assert dd_act.get("call_isolation") == "unisolated", dd_act
+    for cid, _, _ in unsafe_cases:
+        act = by_obs[f"claude:{cid}"]
+        assert act.get("script_sha256_origin") != "pre-run-proven", (cid, act)
+        assert act.get("call_isolation") == "unisolated", (cid, act)
+    for cid, _, _ in safe_cases:
+        act = by_obs[f"claude:{cid}"]
+        assert act.get("script_sha256_origin") == "pre-run-proven", (cid, act)
+        assert act.get("call_isolation") == "single-stage", (cid, act)
+
+    (repo / ".living" / "log" / "data-lineage").mkdir(parents=True, exist_ok=True)
+    stop.write_manifest_atomic(
+        repo / ".living" / "log" / "data-lineage" / "sess_r21_r.json", manifest
+    )
+    claims = [
+        cl.Claim(id=f"C_{cid}", title=cid, scripts=["noop.R"], tables=[out_rel])
+        for cid, _, out_rel in unsafe_cases + safe_cases
+    ] + [
+        cl.Claim(
+            id="C_c_rscript_dashdash_restore",
+            title="rscript -- --restore",
+            scripts=["noop.R"],
+            tables=["outputs/r21_r5.csv"],
+        )
+    ]
+    ledger = cl.ClaimLedger(claims=claims)
+    for cid, _, _ in unsafe_cases:
+        _assert_unverified_three_modes(ledger, repo, f"C_{cid}", "compound_or_unisolated_shell_call")
+    res_dd = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_dd["claims"]["C_c_rscript_dashdash_restore"]["status"] == "unverified", res_dd["claims"]["C_c_rscript_dashdash_restore"]
+    res_ok = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    for cid, _, _ in safe_cases:
+        assert res_ok["claims"][f"C_{cid}"]["status"] == "verified", (cid, res_ok["claims"][f"C_{cid}"])
+
+
+def test_r21_p1_2_python_user_site_customize_and_pth_withhold_proof(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R21-P1-2] When user site-packages contains `usercustomize.py`, an executable `.pth`, or
+    a redirecting `.pth`, default `python3 ./noop.py` (and `PYTHONNOUSERSITE=1 python3 -E`) must
+    withhold `pre-run-proven` and `single-stage`, while `python3 -s` and `PYTHONNOUSERSITE=1`
+    (without `-E`) still pass `strict`."""
+    import time
+
+    write_file(repo, "noop.py", "print('ok')\n")
+    (repo / "outputs").mkdir(parents=True, exist_ok=True)
+    time.sleep(0.05)
+
+    # Case A: `usercustomize.py` in user site-packages.
+    fake_home_a = tmp_path / "home_uc"
+    sp_a = fake_home_a / ".local" / "lib" / "python3.11" / "site-packages"
+    sp_a.mkdir(parents=True)
+    (sp_a / "usercustomize.py").write_text("# startup hook\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(fake_home_a))
+    monkeypatch.delenv("PYTHONNOUSERSITE", raising=False)
+
+    _run_real_observed_call(
+        repo, "c_uc_default", "python3 ./noop.py",
+        lambda: write_file(repo, "outputs/r21_uc_def.csv", "1\n"),
+    )
+    _run_real_observed_call(
+        repo, "c_uc_minus_E", "PYTHONNOUSERSITE=1 python3 -E ./noop.py",
+        lambda: write_file(repo, "outputs/r21_uc_E.csv", "2\n"),
+    )
+    _run_real_observed_call(
+        repo, "c_uc_minus_s", "python3 -s ./noop.py",
+        lambda: write_file(repo, "outputs/r21_uc_s.csv", "3\n"),
+    )
+    _run_real_observed_call(
+        repo, "c_uc_nousersite", "PYTHONNOUSERSITE=1 python3 ./noop.py",
+        lambda: write_file(repo, "outputs/r21_uc_env.csv", "4\n"),
+    )
+
+    # Case B: executable `.pth` in macOS-layout user site-packages.
+    fake_home_b = tmp_path / "home_pth"
+    sp_b = fake_home_b / "Library" / "Python" / "3.14" / "lib" / "python" / "site-packages"
+    sp_b.mkdir(parents=True)
+    (sp_b / "hook.pth").write_text("import os; os.getcwd()\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(fake_home_b))
+    _run_real_observed_call(
+        repo, "c_pth_exec", "python3 ./noop.py",
+        lambda: write_file(repo, "outputs/r21_pth_exec.csv", "5\n"),
+    )
+
+    # Case C: redirecting `.pth` pointing to a directory containing `usercustomize.py`.
+    fake_home_c = tmp_path / "home_redir"
+    sp_c = fake_home_c / ".local" / "lib" / "python3.14" / "site-packages"
+    sp_c.mkdir(parents=True)
+    ext_dir = tmp_path / "ext_uc_dir"
+    ext_dir.mkdir(parents=True)
+    (ext_dir / "usercustomize.py").write_text("# redirected hook\n", encoding="utf-8")
+    (sp_c / "redir.pth").write_text(str(ext_dir) + "\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(fake_home_c))
+    _run_real_observed_call(
+        repo, "c_pth_redir", "python3 ./noop.py",
+        lambda: write_file(repo, "outputs/r21_pth_redir.csv", "6\n"),
+    )
+
+    # Extract under each HOME configuration so user site-packages detection is verified per case.
+    manifest_c = stop.extract(
+        repo / "events.tmp", "sess_r21_py_c", str(repo), repo / ".mycelium" / "io" / "obs"
+    )
+    by_obs_c = {act.get("observation_id"): act for act in manifest_c["actions"]}
+    assert by_obs_c["claude:c_pth_redir"].get("script_sha256_origin") != "pre-run-proven"
+    assert by_obs_c["claude:c_pth_redir"].get("call_isolation") == "unisolated"
+
+    # Now verify Case A and Case B directly under their respective HOME values.
+    monkeypatch.setenv("HOME", str(fake_home_a))
+    manifest_a = stop.extract(
+        repo / "events.tmp", "sess_r21_py_a", str(repo), repo / ".mycelium" / "io" / "obs"
+    )
+    by_obs_a = {act.get("observation_id"): act for act in manifest_a["actions"]}
+    for cid in ("c_uc_default", "c_uc_minus_E"):
+        act = by_obs_a[f"claude:{cid}"]
+        assert act.get("script_sha256_origin") != "pre-run-proven", (cid, act)
+        assert act.get("call_isolation") == "unisolated", (cid, act)
+    for cid in ("c_uc_minus_s", "c_uc_nousersite"):
+        act = by_obs_a[f"claude:{cid}"]
+        assert act.get("script_sha256_origin") == "pre-run-proven", (cid, act)
+        assert act.get("call_isolation") == "single-stage", (cid, act)
+
+    monkeypatch.setenv("HOME", str(fake_home_b))
+    manifest_b = stop.extract(
+        repo / "events.tmp", "sess_r21_py_b", str(repo), repo / ".mycelium" / "io" / "obs"
+    )
+    by_obs_b = {act.get("observation_id"): act for act in manifest_b["actions"]}
+    assert by_obs_b["claude:c_pth_exec"].get("script_sha256_origin") != "pre-run-proven"
+    assert by_obs_b["claude:c_pth_exec"].get("call_isolation") == "unisolated"
+
+    # Persist Case A manifest and verify end-to-end strict provenance ledger behavior.
+    (repo / ".living" / "log" / "data-lineage").mkdir(parents=True, exist_ok=True)
+    stop.write_manifest_atomic(
+        repo / ".living" / "log" / "data-lineage" / "sess_r21_py_a.json", manifest_a
+    )
+    ledger = cl.ClaimLedger(
+        claims=[
+            cl.Claim(id="C_DEF", title="uc default", scripts=["noop.py"], tables=["outputs/r21_uc_def.csv"]),
+            cl.Claim(id="C_E", title="uc -E", scripts=["noop.py"], tables=["outputs/r21_uc_E.csv"]),
+            cl.Claim(id="C_S", title="uc -s", scripts=["noop.py"], tables=["outputs/r21_uc_s.csv"]),
+            cl.Claim(id="C_ENV", title="uc env", scripts=["noop.py"], tables=["outputs/r21_uc_env.csv"]),
+        ]
+    )
+    for cid in ("C_DEF", "C_E"):
+        _assert_unverified_three_modes(ledger, repo, cid, "compound_or_unisolated_shell_call")
+    res_ok = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    for cid in ("C_S", "C_ENV"):
+        assert res_ok["claims"][cid]["status"] == "verified", (cid, res_ok["claims"][cid])
+
+
+def test_r21_p2_1_and_p3_1_omitted_snakemake_starttime_and_continued_snakemake_name(
+    repo: Path,
+) -> None:
+    """[R21-P2-1, R21-P3-1]
+    1. Re-exporting Snakemake metadata with a valid `endtime` and an omitted `starttime` key
+       must preserve previously recorded input drift (`declared_input_drifted`) instead of
+       downgrading it to `unverified`.
+    2. `_bash_cmd_invokes_snakemake` must detect line-continued executable names like
+       `sna\\<newline>kemake`."""
+    import base64
+
+    # [R21-P3-1] Continued executable name.
+    assert cpv._bash_cmd_invokes_snakemake("sna\\\nkemake -s pipeline.workflow --cores 1") is True
+    assert cpv._bash_cmd_invokes_snakemake("sna\\\r\nkemake --cores 1") is True
+
+    # [R21-P2-1] Omitted `starttime` must NOT erase recorded input drift!
+    in_path, in_sha = write_file(repo, "analysis/ef/data/r21_in.csv", "a\n1\n")
+    out_path, _ = write_file(repo, "analysis/ef/outputs/r21_out.csv", "y\n2\n")
+    t_start = 1796428805.0
+    t_end = 1796428810.0
+    os.utime(in_path, (t_start - 5.0, t_start - 5.0))
+    os.utime(out_path, (t_end, t_end))
+
+    meta_dir = repo / ".snakemake" / "metadata"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    enc = base64.urlsafe_b64encode(b"analysis/ef/outputs/r21_out.csv").decode().rstrip("=")
+    (meta_dir / enc).write_text(
+        json.dumps(
+            {
+                "rule": "fit",
+                "snakefile": "Snakefile",
+                "starttime": t_start,
+                "endtime": t_end,
+                "input": ["analysis/ef/data/r21_in.csv"],
+                "input_checksums": {"analysis/ef/data/r21_in.csv": f"sha256:{in_sha}"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    eds.export(repo, "snakemake")
+
+    # Drift the input (`mtime > starttime`, changed bytes) and export -> `declared_input_drifted`.
+    write_file(repo, "analysis/ef/data/r21_in.csv", "a\nDRIFTED\n")
+    os.utime(in_path, (t_start + 50.0, t_start + 50.0))
+    eds.export(repo, "snakemake")
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="R21 omitted starttime", tables=["analysis/ef/outputs/r21_out.csv"])]
+    )
+    _assert_contradiction_three_modes(ledger, repo, "C1", "declared_input_drifted")
+
+    # Re-export with valid `endtime` and OMITTED `starttime` key -> MUST preserve contradiction!
+    (meta_dir / enc).write_text(
+        json.dumps(
+            {
+                "rule": "fit",
+                "snakefile": "Snakefile",
+                "endtime": t_end,
+                "input": ["analysis/ef/data/r21_in.csv"],
+                "input_checksums": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    eds.export(repo, "snakemake")
+    _assert_contradiction_three_modes(ledger, repo, "C1", "declared_input_drifted")

@@ -2652,8 +2652,12 @@ def _split_shell_stages_quote_aware(cmd: str) -> list[str]:
 
 def _bash_cmd_invokes_snakemake(bash_cmd: str | None) -> bool:
     """Return True if a recorded ``bash_cmd`` invokes ``snakemake`` in command position
-    (even with a custom `-s` file, while ignoring script arguments like `--label ';'` / `snakemake`)."""
-    if not isinstance(bash_cmd, str) or "snakemake" not in bash_cmd.lower():
+    (even with a custom `-s` file or `\\<newline>` line continuation, while ignoring script
+    arguments and comments like `--label ';'` / `# old; snakemake`) [R21-P3-1]."""
+    if not isinstance(bash_cmd, str):
+        return False
+    collapsed_for_prefilter = bash_cmd.replace("\\\r\n", "").replace("\\\n", "")
+    if "snakemake" not in collapsed_for_prefilter.lower():
         return False
     for stage_str in _split_shell_stages_quote_aware(bash_cmd):
         try:
