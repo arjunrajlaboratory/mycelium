@@ -7,25 +7,28 @@ Mycelium's existing ``lineage_index.py``, ``.living/log/data-lineage/*.json``,
 
 Design invariant (three strictly separated verdicts):
   - ``verified``: positive mechanical proof exists (sole isolated observed write
-    by a declared transitive script whose recorded ``script_sha256`` matches
-    disk, OR a Snakemake/DVC ``declared-tool-verified`` output matching disk
-    with clean inputs/params and not superseded; AND all linked report values
-    pass ``check_report_values``).
+    by a single declared transitive script whose execution-bound ``script_sha256``
+    matches disk, OR a Snakemake/DVC ``declared-tool-verified`` output matching
+    disk with live-verified inputs/params and not superseded; AND all linked
+    report values pass ``check_report_values``).
   - ``unverified``: record is incomplete or lossy (no observation store,
     no recorded write, coverage gaps, overlapping/background calls,
-    inferred-only write, unattributed Bash write such as an inline shell
-    variable, legacy/sanitized ``script_sha256``, ``declared-at-export`` not
-    tool-verified, or ``unchecked-value`` warning). Incomplete evidence is
-    NEVER classified as a ``contradiction``.
+    compound/unisolated shell calls, inferred-only write, unattributed Bash write
+    such as an inline shell variable, legacy/stop-backfilled/sanitized
+    ``script_sha256``, ``declared-at-export`` not tool-verified, unverifiable
+    declared inputs/params, or ``unchecked-value`` warning). Incomplete evidence
+    is NEVER classified as a ``contradiction``.
   - ``contradiction``: positive mechanical proof of staleness, tampering, or
     mismatch (missing/unsafe/unreadable table, ``changed-outside-record`` under
     a complete record, sole isolated write from an undeclared script or a
     drifted ``script_sha256`` or a direct file-edit tool, drifted declared
-    workflow output/input, ``check_report_values`` error finding, or
+    workflow output/input/parameter, ``check_report_values`` error finding, or
     missing/unsafe/invalid explicit ``value_file``).
 
-Pure Python 3.10+ stdlib only; 100% read-only (never creates or updates
-``.mycelium/`` cache files).
+Pure Python 3.10+ stdlib only (with optional YAML parser delegated to
+``export_declared_steps._yaml_loader`` for live DVC parameter checks);
+100% read-only (never creates, reads, or updates ``.mycelium/lineage/`` cache
+files or ``.mycelium/io/hash-cache.marshal``).
 """
 
 from __future__ import annotations
@@ -37,6 +40,7 @@ import posixpath
 import stat
 import sys
 from collections import defaultdict, deque
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -45,12 +49,18 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import check_report_values as crv  # noqa: E402
+import export_declared_steps as eds  # noqa: E402
 import io_observer  # noqa: E402
 import lineage_index as li  # noqa: E402
 
 PROVENANCE_MODES = ("advisory", "no-contradictions", "strict")
 
 _SHA256_CHARS = frozenset("0123456789abcdef")
+
+_EXECUTION_BOUND_SCRIPT_ORIGINS = frozenset({
+    "pre-run-proven",
+    "hook-post",
+})
 
 # Direct file-edit tools across Claude Code, Codex, Antigravity IDE, and Antigravity App.
 _DIRECT_EDIT_TOOLS = frozenset({
@@ -78,11 +88,22 @@ _DECLARED_INPUT_DRIFT_STATUSES = frozenset({
     "params-changed",
 })
 
-_DECLARED_INPUT_UNVERIFIED_STATUSES = frozenset({
+_DECLARED_INPUT_NON_HASH_STATUSES = frozenset({
+    "directory",
     "missing",
     "unreadable",
     "linked",
+    "unresolved",
+    "external",
+    "outside-repository",
 })
+
+_DECLARED_STEP_BLOCKING_WARNINGS = frozenset({
+    "wdir-unresolved",
+    "wdir-outside-repository",
+})
+
+_REDACT_PLACEHOLDERS = ("<v>", "<redacted>", "<comment>")
 
 _STATUS_DISPLAY_ORDER = {
     "contradiction": 0,
@@ -100,7 +121,7 @@ _STATUS_TAG = {
 
 
 # ---------------------------------------------------------------------------
-# Path normalization, containment, and safe read-only file hashing
+# Path normalization, containment, and safe read-only file/dir I/O
 # ---------------------------------------------------------------------------
 
 
@@ -196,6 +217,57 @@ def _frame_lineage_path(
     return None
 
 
+def _path_has_symlink_component(root: Path, rel: str) -> bool:
+    """Return True if any component of ``rel`` under ``root`` is a symlink."""
+    cur = Path(os.path.abspath(root))
+    for part in rel.split("/"):
+        if not part:
+            continue
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            return False
+        if stat.S_ISLNK(st.st_mode):
+            return True
+    return False
+
+
+def _safe_repo_path(root: Path, base: str, raw: str) -> tuple[str | None, str | None]:
+    """Resolve ``raw`` relative to ``base`` inside ``root`` without traversing symlinks."""
+    if not isinstance(raw, str) or not raw or "\x00" in raw or "://" in raw:
+        return None, "external"
+    joined = posixpath.join(base.replace(os.sep, "/"), raw.replace(os.sep, "/"))
+    if posixpath.isabs(joined):
+        root_abs = Path(os.path.abspath(root)).as_posix()
+        root_real = Path(os.path.realpath(root)).as_posix()
+        for prefix in dict.fromkeys((root_abs, root_real)):
+            p_norm = prefix.rstrip("/") + "/"
+            if joined.startswith(p_norm):
+                joined = joined[len(p_norm):]
+                break
+        else:
+            return None, "outside-repository"
+    parts: list[str] = []
+    for segment in joined.split("/"):
+        if segment in ("", "."):
+            continue
+        if segment == "..":
+            if not parts:
+                return None, "outside-repository"
+            if _path_has_symlink_component(root, "/".join(parts)):
+                return None, "linked"
+            parts.pop()
+        else:
+            parts.append(segment)
+    if not parts:
+        return None, "outside-repository"
+    rel = "/".join(parts)
+    if _path_has_symlink_component(root, rel):
+        return None, "linked"
+    return rel, None
+
+
 def _inspect_contained_regular_file(
     raw_path: Any,
     repo_root: Path,
@@ -259,22 +331,79 @@ def _identity_tuple(st: os.stat_result) -> tuple[int, int, int, int, int]:
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
+def _identity_dict(st: os.stat_result) -> dict[str, int]:
+    return {
+        "dev": st.st_dev,
+        "ino": st.st_ino,
+        "size": st.st_size,
+        "mtime_ns": st.st_mtime_ns,
+        "ctime_ns": st.st_ctime_ns,
+    }
+
+
+def _stable_sha256_regular(path: Path) -> tuple[str | None, dict[str, int] | None, str | None]:
+    """Perform one safe, no-follow, nonblocking, identity-stable SHA-256 read."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None, None, "missing"
+    except OSError as exc:
+        return None, None, f"cannot stat: {exc.strerror or exc}"
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None, None, "not a regular file"
+
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None, None, "missing"
+    except OSError as exc:
+        return None, None, f"cannot open: {exc.strerror or exc}"
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            return None, None, "not a regular file"
+        h = hashlib.sha256()
+        while True:
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+        after = os.fstat(fd)
+        try:
+            on_path = os.lstat(path)
+        except OSError:
+            return None, None, "changed while read"
+        if (
+            _identity_tuple(before) != _identity_tuple(after)
+            or _identity_tuple(before) != _identity_tuple(on_path)
+        ):
+            return None, None, "changed while read"
+        return h.hexdigest(), _identity_dict(before), None
+    except OSError as exc:
+        return None, None, f"cannot read: {exc.strerror or exc}"
+    finally:
+        os.close(fd)
+
+
 class _FileHashCache:
     """Stable read-only SHA-256 cache for regular files (``O_NOFOLLOW`` + identity check)."""
 
     def __init__(self) -> None:
-        self._digests: dict[tuple[str, tuple[int, int, int, int, int]], str] = {}
+        self._digests: dict[tuple[str, tuple[int, int, int, int, int]], tuple[str, dict[str, int]]] = {}
 
-    def sha256(self, path: Path) -> tuple[str | None, str | None]:
+    def sha256_with_identity(
+        self, path: Path
+    ) -> tuple[str | None, dict[str, int] | None, str | None]:
         real = os.path.realpath(path)
         try:
             st = os.lstat(path)
         except FileNotFoundError:
-            return None, "missing"
+            return None, None, "missing"
         except OSError as exc:
-            return None, f"cannot stat: {exc.strerror or exc}"
+            return None, None, f"cannot stat: {exc.strerror or exc}"
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            return None, "not a regular file"
+            return None, None, "not a regular file"
         ident = _identity_tuple(st)
         cached = self._digests.get((real, ident))
         if cached is not None:
@@ -283,49 +412,57 @@ class _FileHashCache:
             except OSError:
                 again = None
             if again is not None and _identity_tuple(again) == ident:
-                return cached, None
+                return cached[0], cached[1], None
 
-        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
-        try:
-            fd = os.open(path, flags)
-        except FileNotFoundError:
-            return None, "missing"
-        except OSError as exc:
-            return None, f"cannot open: {exc.strerror or exc}"
-        try:
-            before = os.fstat(fd)
-            if not stat.S_ISREG(before.st_mode):
-                return None, "not a regular file"
-            h = hashlib.sha256()
-            while True:
-                chunk = os.read(fd, 1 << 20)
-                if not chunk:
-                    break
-                h.update(chunk)
-            after = os.fstat(fd)
-            try:
-                on_path = os.lstat(path)
-            except OSError:
-                return None, "changed while read"
-            if (
-                _identity_tuple(before) != _identity_tuple(after)
-                or _identity_tuple(before) != _identity_tuple(on_path)
-            ):
-                return None, "changed while read"
-            digest = h.hexdigest()
-            self._digests[(real, _identity_tuple(before))] = digest
-            return digest, None
-        except OSError as exc:
-            return None, f"cannot read: {exc.strerror or exc}"
-        finally:
-            os.close(fd)
+        digest, ident_dict, err = _stable_sha256_regular(path)
+        if digest is not None and ident_dict is not None:
+            key_ident = (
+                ident_dict["dev"],
+                ident_dict["ino"],
+                ident_dict["size"],
+                ident_dict["mtime_ns"],
+                ident_dict["ctime_ns"],
+            )
+            self._digests[(real, key_ident)] = (digest, ident_dict)
+        return digest, ident_dict, err
+
+    def sha256(self, path: Path) -> tuple[str | None, str | None]:
+        digest, _ident, err = self.sha256_with_identity(path)
+        return digest, err
 
 
-def _read_regular_utf8_safe(path: Path) -> tuple[str | None, str | None]:
-    """Read UTF-8 text from an open regular file descriptor (``O_NOFOLLOW | O_NONBLOCK``)."""
+def _read_regular_bytes_safe(
+    path: Path,
+    *,
+    dir_fd: int | None = None,
+    entry_name: str | None = None,
+) -> tuple[bytes | None, str | None]:
+    """Read bytes from an open regular file descriptor (``O_NOFOLLOW | O_NONBLOCK``).
+
+    Checks ``lstat`` before opening so FIFOs/devices are never even opened, then
+    re-verifies ``S_ISREG`` on the opened descriptor via ``fstat``.
+    """
+    target: str | Path = entry_name if (dir_fd is not None and entry_name is not None) else path
+    try:
+        st_pre = (
+            os.stat(target, dir_fd=dir_fd, follow_symlinks=False)
+            if dir_fd is not None and entry_name is not None
+            else os.lstat(path)
+        )
+    except FileNotFoundError:
+        return None, "missing"
+    except OSError as exc:
+        return None, f"cannot stat: {exc.strerror or exc}"
+    if stat.S_ISLNK(st_pre.st_mode) or not stat.S_ISREG(st_pre.st_mode):
+        return None, "not a regular file"
+
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(path, flags)
+        fd = (
+            os.open(target, flags, dir_fd=dir_fd)
+            if dir_fd is not None and entry_name is not None
+            else os.open(path, flags)
+        )
     except FileNotFoundError:
         return None, "missing"
     except OSError as exc:
@@ -340,11 +477,413 @@ def _read_regular_utf8_safe(path: Path) -> tuple[str | None, str | None]:
             if not chunk:
                 break
             chunks.append(chunk)
-        return b"".join(chunks).decode("utf-8"), None
-    except (OSError, UnicodeDecodeError) as exc:
+        return b"".join(chunks), None
+    except OSError as exc:
         return None, str(exc)
     finally:
         os.close(fd)
+
+
+def _read_regular_utf8_safe(
+    path: Path,
+    *,
+    dir_fd: int | None = None,
+    entry_name: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Read UTF-8 text from an open regular file descriptor (``O_NOFOLLOW | O_NONBLOCK``)."""
+    raw, err = _read_regular_bytes_safe(path, dir_fd=dir_fd, entry_name=entry_name)
+    if err is not None or raw is None:
+        return None, err
+    try:
+        return raw.decode("utf-8"), None
+    except UnicodeDecodeError as exc:
+        return None, str(exc)
+
+
+def _open_dir_chain_nofollow(
+    base: Path,
+    rel_parts: tuple[str, ...],
+    *,
+    check_base_nofollow: bool = False,
+) -> tuple[int | None, Path | None, str | None]:
+    """Open ``base / rel_parts`` strictly without following symlinks in ``rel_parts``.
+
+    Returns ``(dir_fd, full_path, error_kind)`` where ``error_kind`` is:
+      - ``None`` on success (caller owns ``dir_fd`` and must close it),
+      - ``"missing"`` if any component does not exist,
+      - ``"linked"`` if any checked component is a symlink,
+      - ``"irregular"`` if any component is not a directory,
+      - ``"unreadable:<Exc>"`` on other ``OSError``.
+    """
+    base_abs = Path(os.path.abspath(base))
+    dir_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    use_dir_fd = os.open in os.supports_dir_fd and os.stat in os.supports_dir_fd
+
+    if check_base_nofollow:
+        try:
+            st0 = os.lstat(base_abs)
+        except FileNotFoundError:
+            return None, None, "missing"
+        except OSError as exc:
+            return None, None, f"unreadable:{type(exc).__name__}"
+        if stat.S_ISLNK(st0.st_mode):
+            return None, None, "linked"
+        if not stat.S_ISDIR(st0.st_mode):
+            return None, None, "irregular"
+        base_flags = dir_flags
+    else:
+        try:
+            st0 = os.stat(base_abs)
+        except FileNotFoundError:
+            return None, None, "missing"
+        except OSError as exc:
+            return None, None, f"unreadable:{type(exc).__name__}"
+        if not stat.S_ISDIR(st0.st_mode):
+            return None, None, "irregular"
+        base_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NONBLOCK", 0)
+
+    try:
+        cur_fd = os.open(base_abs, base_flags)
+    except FileNotFoundError:
+        return None, None, "missing"
+    except NotADirectoryError:
+        return None, None, "irregular"
+    except OSError as exc:
+        return None, None, f"unreadable:{type(exc).__name__}"
+
+    cur_path = base_abs
+    try:
+        if not stat.S_ISDIR(os.fstat(cur_fd).st_mode):
+            os.close(cur_fd)
+            return None, None, "irregular"
+
+        for part in rel_parts:
+            next_path = cur_path / part
+            try:
+                st = (
+                    os.stat(part, dir_fd=cur_fd, follow_symlinks=False)
+                    if use_dir_fd
+                    else os.lstat(next_path)
+                )
+            except FileNotFoundError:
+                os.close(cur_fd)
+                return None, None, "missing"
+            except OSError as exc:
+                os.close(cur_fd)
+                return None, None, f"unreadable:{type(exc).__name__}"
+            if stat.S_ISLNK(st.st_mode):
+                os.close(cur_fd)
+                return None, None, "linked"
+            if not stat.S_ISDIR(st.st_mode):
+                os.close(cur_fd)
+                return None, None, "irregular"
+            try:
+                next_fd = (
+                    os.open(part, dir_flags, dir_fd=cur_fd)
+                    if use_dir_fd
+                    else os.open(next_path, dir_flags)
+                )
+            except FileNotFoundError:
+                os.close(cur_fd)
+                return None, None, "missing"
+            except NotADirectoryError:
+                os.close(cur_fd)
+                return None, None, "irregular"
+            except OSError as exc:
+                os.close(cur_fd)
+                return None, None, f"unreadable:{type(exc).__name__}"
+            os.close(cur_fd)
+            cur_fd = next_fd
+            cur_path = next_path
+            if not stat.S_ISDIR(os.fstat(cur_fd).st_mode):
+                os.close(cur_fd)
+                return None, None, "irregular"
+
+        return cur_fd, cur_path, None
+    except BaseException:
+        try:
+            os.close(cur_fd)
+        except OSError:
+            pass
+        raise
+
+
+# ---------------------------------------------------------------------------
+# Shell-quote-aware single-script isolation checker (P1-4)
+# ---------------------------------------------------------------------------
+
+
+def _match_redact_placeholder(cmd: str, pos: int) -> str | None:
+    """If ``cmd[pos:]`` starts with a bounded Mycelium redaction placeholder, return it."""
+    for ph in _REDACT_PLACEHOLDERS:
+        if not cmd.startswith(ph, pos):
+            continue
+        if pos > 0:
+            prev = cmd[pos - 1]
+            if ph == "<comment>":
+                if prev not in " \t":
+                    continue
+            elif prev not in " \t=":
+                continue
+        end = pos + len(ph)
+        if end < len(cmd) and cmd[end] not in " \t" and not cmd.startswith("&&", end):
+            continue
+        return ph
+    return None
+
+
+def _split_isolated_stages(bash_cmd: Any) -> list[str] | None:
+    """Scan ``bash_cmd`` outside quotes, rejecting compound/redirection/substitution syntax.
+
+    Returns the list of stages split strictly on ``&&``, or ``None`` if any
+    disallowed shell construct is present.
+    """
+    if not isinstance(bash_cmd, str) or not bash_cmd.strip() or "\x00" in bash_cmd:
+        return None
+
+    n = len(bash_cmd)
+    i = 0
+    quote: str | None = None
+    stage_start = 0
+    stages: list[str] = []
+    ended_by_comment = False
+
+    while i < n:
+        c = bash_cmd[i]
+        if quote is None:
+            if c in ("\n", "\r"):
+                return None
+            if c == "\\":
+                if i + 1 >= n or bash_cmd[i + 1] in ("\n", "\r"):
+                    return None
+                i += 2
+                continue
+            if c in ("'", '"'):
+                quote = c
+                i += 1
+                continue
+            if c == "#" and (i == 0 or bash_cmd[i - 1] in " \t"):
+                # Comment runs to end of line; reject if a newline follows.
+                if "\n" in bash_cmd[i:] or "\r" in bash_cmd[i:]:
+                    return None
+                stages.append(bash_cmd[stage_start:i])
+                ended_by_comment = True
+                break
+            if c == "<":
+                ph = _match_redact_placeholder(bash_cmd, i)
+                if ph is not None:
+                    i += len(ph)
+                    continue
+                if i + 1 < n and bash_cmd[i + 1] in ("(", "<"):
+                    return None
+                i += 1
+                continue
+            if c == ">":
+                return None
+            if c == "$":
+                if i + 1 < n and bash_cmd[i + 1] == "(":
+                    return None
+                if i + 1 < n and bash_cmd[i + 1] == "'":
+                    quote = "$'"
+                    i += 2
+                    continue
+                i += 1
+                continue
+            if c in ("`", "(", ")", "{", "}", "|", ";"):
+                return None
+            if c == "&":
+                if i + 1 < n and bash_cmd[i + 1] == "&":
+                    if i + 2 < n and bash_cmd[i + 2] == "&":
+                        return None
+                    stages.append(bash_cmd[stage_start:i])
+                    i += 2
+                    stage_start = i
+                    continue
+                return None
+            i += 1
+        elif quote == "'":
+            if c == "'":
+                quote = None
+            i += 1
+        elif quote == "$'":
+            if c == "\\":
+                if i + 1 >= n:
+                    return None
+                i += 2
+                continue
+            if c == "'":
+                quote = None
+            i += 1
+        else:  # double quotes
+            if c == "\\":
+                if i + 1 >= n:
+                    return None
+                i += 2
+                continue
+            if c == '"':
+                quote = None
+                i += 1
+                continue
+            if c == "`" or (c == "$" and i + 1 < n and bash_cmd[i + 1] == "("):
+                return None
+            i += 1
+
+    if quote is not None:
+        return None
+    if not ended_by_comment:
+        stages.append(bash_cmd[stage_start:])
+    return stages
+
+
+def _tokenize_simple_stage(stage: str) -> tuple[list[tuple[str, bool]], bool] | None:
+    """Tokenize one simple shell stage into ``[(word, quoted_or_placeholder), ...]`` and ``has_lt``.
+
+    Returns ``None`` on malformed quotes/escapes. Drops ``<comment>`` placeholders.
+    """
+    tokens: list[tuple[str, bool]] = []
+    buf: list[str] = []
+    in_word = False
+    word_special = False
+    has_lt = False
+    quote: str | None = None
+    n = len(stage)
+    i = 0
+
+    while i < n:
+        c = stage[i]
+        if quote is None:
+            if c in " \t":
+                if in_word:
+                    tok = "".join(buf)
+                    if tok != "<comment>" or not word_special:
+                        tokens.append((tok, word_special))
+                    buf.clear()
+                    in_word = False
+                    word_special = False
+                i += 1
+                continue
+            if c == "\\":
+                if i + 1 >= n:
+                    return None
+                in_word = True
+                word_special = True
+                buf.append(stage[i + 1])
+                i += 2
+                continue
+            if c == "$" and i + 1 < n and stage[i + 1] == "'":
+                quote = "$'"
+                in_word = True
+                word_special = True
+                i += 2
+                continue
+            if c in ("'", '"'):
+                quote = c
+                in_word = True
+                word_special = True
+                i += 1
+                continue
+            if c == "<":
+                ph = _match_redact_placeholder(stage, i)
+                if ph is not None:
+                    in_word = True
+                    word_special = True
+                    buf.append(ph)
+                    i += len(ph)
+                    continue
+                has_lt = True
+                i += 1
+                continue
+            in_word = True
+            buf.append(c)
+            i += 1
+        elif quote == "'":
+            if c == "'":
+                quote = None
+            else:
+                buf.append(c)
+            i += 1
+        elif quote == "$'":
+            if c == "\\":
+                if i + 1 >= n:
+                    return None
+                buf.append(stage[i + 1])
+                i += 2
+                continue
+            if c == "'":
+                quote = None
+            else:
+                buf.append(c)
+            i += 1
+        else:  # double quotes
+            if c == "\\":
+                if i + 1 >= n:
+                    return None
+                buf.append(stage[i + 1])
+                i += 2
+                continue
+            if c == '"':
+                quote = None
+                i += 1
+                continue
+            buf.append(c)
+            i += 1
+
+    if quote is not None:
+        return None
+    if in_word:
+        tok = "".join(buf)
+        if tok != "<comment>" or not word_special:
+            tokens.append((tok, word_special))
+    return tokens, has_lt
+
+
+def _is_plain_cd_stage(stage: str) -> bool:
+    """Return True iff ``stage`` is a plain ``cd [-P|-L] [--] <single_target>`` with no redirects."""
+    parsed = _tokenize_simple_stage(stage)
+    if parsed is None:
+        return False
+    tokens, has_lt = parsed
+    if has_lt or not tokens:
+        return False
+    first_word, first_special = tokens[0]
+    if first_word != "cd" or first_special:
+        return False
+    seen_ddash = False
+    targets: list[str] = []
+    for tok, special in tokens[1:]:
+        if not seen_ddash and not special:
+            if tok == "--":
+                seen_ddash = True
+                continue
+            if tok in ("-P", "-L"):
+                continue
+            if tok.startswith("-"):
+                return False
+        if not tok:
+            return False
+        targets.append(tok)
+    return len(targets) == 1
+
+
+def _is_isolated_single_script_cmd(bash_cmd: Any) -> bool:
+    """Return True iff ``bash_cmd`` is one isolated simple command (optionally prefixed by ``cd <dir> &&``)."""
+    stages = _split_isolated_stages(bash_cmd)
+    if stages is None:
+        return False
+    if len(stages) == 1:
+        parsed = _tokenize_simple_stage(stages[0])
+        return parsed is not None and len(parsed[0]) >= 1
+    if len(stages) == 2:
+        if not _is_plain_cd_stage(stages[0]):
+            return False
+        parsed1 = _tokenize_simple_stage(stages[1])
+        return parsed1 is not None and len(parsed1[0]) >= 1
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -406,112 +945,913 @@ def _transitive_allowed_scripts(claim: Any, cmap: dict[str, Any]) -> set[str]:
 
 
 # ---------------------------------------------------------------------------
-# Fail-closed manifest metadata loader (script_sha256 + framed script)
+# Fail-closed safe read-only lineage index & metadata snapshot (P1-4/P1-5/P1-6/P2-1)
 # ---------------------------------------------------------------------------
 
 
-def _load_manifest_action_metadata(repo_root: Path) -> dict[str, dict[str, Any]]:
-    """Scan ``.living/log/data-lineage/*.json`` safely and index action metadata by ``event_id``.
+@dataclass
+class _CallBucket:
+    action_ids: set[str] = field(default_factory=set)
+    data_command_ids: set[str] = field(default_factory=set)
+    skip_ids: set[str] = field(default_factory=set)
+    has_stages_not_recorded: bool = False
 
-    Returns ``event_id -> {script_rel, script_sha256, script_sha256_sanitized, manifest, conflict}``.
-    Symlinks, non-regular files, NUL bytes, and unreadable/malformed manifests are skipped safely.
-    Duplicate event IDs with disagreeing metadata are marked ``conflict=True`` and cleared so
-    they degrade safely to ``unverified`` rather than falsely verifying or accusing.
-    """
-    lineage_dir = Path(os.path.abspath(repo_root))
-    for part in (".living", "log", "data-lineage"):
-        lineage_dir = lineage_dir / part
-        try:
-            st = os.lstat(lineage_dir)
-        except OSError:
-            return {}
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-            return {}
 
-    try:
-        entries = sorted(os.scandir(lineage_dir), key=lambda e: e.name)
-    except OSError:
-        return {}
+class _CallMetadataIndex:
+    """Per-call manifest accounting keyed by ``(host_session, observation_id)`` + ``observation_id``."""
 
-    meta_by_event: dict[str, dict[str, Any]] = {}
-    for entry in entries:
-        if entry.name.startswith(".") or not entry.name.endswith(".json"):
-            continue
-        if "\x00" in entry.name:
-            continue
-        entry_path = Path(entry.path)
-        try:
-            st = os.lstat(entry_path)
-        except OSError:
-            continue
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            continue
-        raw_text, err = _read_regular_utf8_safe(entry_path)
-        if err is not None or raw_text is None:
-            continue
-        try:
-            doc = json.loads(raw_text)
-        except ValueError:
-            continue
-        if not isinstance(doc, dict):
-            continue
+    def __init__(self) -> None:
+        self._by_pair: dict[tuple[str, str], _CallBucket] = {}
+        self._by_obs: dict[str, _CallBucket] = {}
 
-        raw_mroot = doc.get("repo_root")
-        manifest_root = (
-            raw_mroot if isinstance(raw_mroot, str) and "\x00" not in raw_mroot else None
-        )
+    def _bucket(self, host_session: str, obs_id: str) -> tuple[_CallBucket, _CallBucket]:
+        pair_b = self._by_pair.setdefault((host_session, obs_id), _CallBucket())
+        obs_b = self._by_obs.setdefault(obs_id, _CallBucket())
+        return pair_b, obs_b
 
-        for kind, records in (
-            ("analysis", doc.get("actions")),
-            ("data_command", doc.get("data_commands")),
-        ):
-            if not isinstance(records, list):
-                continue
-            for idx, record in enumerate(records):
-                if not isinstance(record, dict):
-                    continue
-                raw_id = record.get("event_id")
-                if isinstance(raw_id, str) and raw_id and "\x00" not in raw_id:
-                    ident = raw_id
-                else:
-                    ident = f"v1:{entry.name}#{kind}:{idx}"
+    def add_action(
+        self,
+        host_session: str,
+        obs_id: str,
+        event_id: str,
+        *,
+        has_stages_not_recorded: bool,
+    ) -> None:
+        pair_b, obs_b = self._bucket(host_session, obs_id)
+        for b in (pair_b, obs_b):
+            b.action_ids.add(event_id)
+            if has_stages_not_recorded:
+                b.has_stages_not_recorded = True
 
-                raw_rroot = record.get("repo_root")
-                own_root = (
-                    raw_rroot
-                    if isinstance(raw_rroot, str) and "\x00" not in raw_rroot
-                    else manifest_root
-                )
-                raw_script = record.get("script")
-                script_rel = _frame_lineage_path(raw_script, None, own_root, repo_root)
-                sanitized = record.get("script_sha256_of") == "sanitized"
-                script_sha = None if sanitized else _normalize_sha256(record.get("script_sha256"))
+    def add_data_command(self, host_session: str, obs_id: str, event_id: str) -> None:
+        pair_b, obs_b = self._bucket(host_session, obs_id)
+        for b in (pair_b, obs_b):
+            b.data_command_ids.add(event_id)
 
-                item = {
-                    "script_rel": script_rel,
-                    "raw_script": raw_script if isinstance(raw_script, str) else None,
-                    "script_sha256": script_sha,
-                    "script_sha256_sanitized": sanitized,
-                    "manifest": entry.name,
-                    "conflict": False,
+    def add_skip(self, host_session: str, obs_id: str, skip_key: str) -> None:
+        pair_b, obs_b = self._bucket(host_session, obs_id)
+        for b in (pair_b, obs_b):
+            b.skip_ids.add(skip_key)
+
+    def lookup(self, call_key: str | None, obs_id: str | None) -> dict[str, Any]:
+        """Return merged counts for a write's ``(host_session, observation_id)``."""
+        sess = ""
+        oid = obs_id if isinstance(obs_id, str) and obs_id else None
+        if isinstance(call_key, str) and "|" in call_key:
+            sess, _, parsed_oid = call_key.partition("|")
+            if parsed_oid:
+                oid = parsed_oid
+        if not oid:
+            return {
+                "action_count": 0,
+                "data_command_count": 0,
+                "skip_count": 0,
+                "has_stages_not_recorded": False,
+            }
+
+        if not sess:
+            b = self._by_obs.get(oid)
+            if b is None:
+                return {
+                    "action_count": 0,
+                    "data_command_count": 0,
+                    "skip_count": 0,
+                    "has_stages_not_recorded": False,
                 }
-                existing = meta_by_event.get(ident)
-                if existing is None:
-                    meta_by_event[ident] = item
+            return {
+                "action_count": len(b.action_ids),
+                "data_command_count": len(b.data_command_ids),
+                "skip_count": len(b.skip_ids),
+                "has_stages_not_recorded": b.has_stages_not_recorded,
+            }
+
+        action_ids: set[str] = set()
+        dc_ids: set[str] = set()
+        skip_ids: set[str] = set()
+        has_snr = False
+        # Include exact session match plus any legacy sessionless records for the same obs_id.
+        for key in ((sess, oid), ("", oid)):
+            b = self._by_pair.get(key)
+            if b is None:
+                continue
+            action_ids.update(b.action_ids)
+            dc_ids.update(b.data_command_ids)
+            skip_ids.update(b.skip_ids)
+            has_snr = has_snr or b.has_stages_not_recorded
+        return {
+            "action_count": len(action_ids),
+            "data_command_count": len(dc_ids),
+            "skip_count": len(skip_ids),
+            "has_stages_not_recorded": has_snr,
+        }
+
+
+@dataclass
+class _SafeLineageSnapshot:
+    index: Any
+    manifest_meta: dict[str, dict[str, Any]]
+    call_meta: _CallMetadataIndex
+    declared_steps_meta: dict[str, dict[str, Any]]
+    has_manifest_gap: bool = False
+
+
+def _has_unrecorded_stages(raw: Any) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, int):
+        return raw > 0
+    return bool(raw)
+
+
+def _collect_manifest_metadata(
+    doc: dict[str, Any],
+    manifest_name: str,
+    repo_root: Path,
+    root_real: str,
+    meta_by_event: dict[str, dict[str, Any]],
+    call_meta: _CallMetadataIndex,
+) -> None:
+    """Extract per-event and per-call metadata from one parsed manifest JSON dict."""
+    raw_mroot = doc.get("repo_root")
+    manifest_root = (
+        raw_mroot if isinstance(raw_mroot, str) and "\x00" not in raw_mroot else None
+    )
+    local_manifest = manifest_root is None or os.path.realpath(manifest_root) == root_real
+
+    for kind, records in (
+        ("analysis", doc.get("actions")),
+        ("data_command", doc.get("data_commands")),
+    ):
+        if not isinstance(records, list):
+            continue
+        for idx, record in enumerate(records):
+            if not isinstance(record, dict):
+                continue
+            raw_id = record.get("event_id")
+            if isinstance(raw_id, str) and raw_id and "\x00" not in raw_id:
+                ident = raw_id
+            else:
+                ident = f"v1:{manifest_name}#{kind}:{idx}"
+
+            raw_rroot = record.get("repo_root")
+            own_root = (
+                raw_rroot
+                if isinstance(raw_rroot, str) and "\x00" not in raw_rroot
+                else manifest_root
+            )
+            foreign = isinstance(own_root, str) and os.path.realpath(own_root) != root_real
+
+            obs_id = record.get("observation_id")
+            raw_hs = record.get("host_session_id") or record.get("observation_session")
+            host_session = raw_hs if isinstance(raw_hs, str) else ""
+            snr = _has_unrecorded_stages(record.get("stages_not_recorded"))
+            if not foreign and isinstance(obs_id, str) and obs_id and "\x00" not in obs_id:
+                if kind == "analysis":
+                    call_meta.add_action(
+                        host_session,
+                        obs_id,
+                        ident,
+                        has_stages_not_recorded=snr,
+                    )
                 else:
-                    if (
-                        existing["script_rel"] != item["script_rel"]
-                        or existing["script_sha256"] != item["script_sha256"]
-                        or existing["script_sha256_sanitized"] != item["script_sha256_sanitized"]
-                    ):
-                        existing["conflict"] = True
-                        existing["script_sha256"] = None
-                        existing["script_rel"] = None
-    return meta_by_event
+                    call_meta.add_data_command(host_session, obs_id, ident)
+
+            raw_script = record.get("script")
+            script_rel = _frame_lineage_path(raw_script, None, own_root, repo_root)
+            sanitized = record.get("script_sha256_of") == "sanitized"
+            script_sha = None if sanitized else _normalize_sha256(record.get("script_sha256"))
+            raw_origin = record.get("script_sha256_origin")
+            script_sha_origin = (
+                raw_origin if isinstance(raw_origin, str) and raw_origin else None
+            )
+            raw_bash = record.get("bash_cmd")
+            bash_cmd = raw_bash if isinstance(raw_bash, str) else None
+            raw_outputs = record.get("outputs")
+            outputs = list(raw_outputs) if isinstance(raw_outputs, list) else []
+
+            item = {
+                "kind": kind,
+                "script_rel": script_rel,
+                "raw_script": raw_script if isinstance(raw_script, str) else None,
+                "script_sha256": script_sha,
+                "script_sha256_sanitized": sanitized,
+                "script_sha256_origin": script_sha_origin,
+                "bash_cmd": bash_cmd,
+                "outputs": outputs,
+                "stages_not_recorded": snr,
+                "manifest": manifest_name,
+                "conflict": False,
+            }
+            existing = meta_by_event.get(ident)
+            if existing is None:
+                meta_by_event[ident] = item
+            else:
+                if (
+                    existing["script_rel"] != item["script_rel"]
+                    or existing["script_sha256"] != item["script_sha256"]
+                    or existing["script_sha256_sanitized"] != item["script_sha256_sanitized"]
+                    or existing["script_sha256_origin"] != item["script_sha256_origin"]
+                    or existing["bash_cmd"] != item["bash_cmd"]
+                ):
+                    existing["conflict"] = True
+                    existing["script_sha256"] = None
+                    existing["script_sha256_origin"] = None
+                    existing["script_rel"] = None
+
+    skipped = doc.get("skipped")
+    if local_manifest and isinstance(skipped, list):
+        for idx, skip in enumerate(skipped):
+            if not isinstance(skip, dict):
+                continue
+            obs_id = skip.get("observation_id")
+            if not isinstance(obs_id, str) or not obs_id or "\x00" in obs_id:
+                continue
+            raw_hs = skip.get("host_session_id")
+            host_session = raw_hs if isinstance(raw_hs, str) else ""
+            raw_skip_id = skip.get("skip_id")
+            skip_key = (
+                raw_skip_id
+                if isinstance(raw_skip_id, str) and raw_skip_id
+                else f"skip:{manifest_name}#{idx}"
+            )
+            call_meta.add_skip(host_session, obs_id, skip_key)
+
+
+def _manifest_contribution_from_doc(
+    manifest: Any,
+    name: str,
+    root_real: str,
+) -> dict[str, Any]:
+    """Pure in-memory equivalent of ``lineage_index._manifest_contribution``."""
+    out = li._empty()
+    if not isinstance(manifest, dict):
+        out["gaps"].append({
+            "kind": "manifest-invalid",
+            "scope": "repo",
+            "source": name,
+            "detail": "not an object",
+        })
+        return out
+    manifest_root = (
+        manifest.get("repo_root") if isinstance(manifest.get("repo_root"), str) else None
+    )
+    session_id = manifest.get("session_id")
+    for kind, records in (
+        ("analysis", manifest.get("actions")),
+        ("data_command", manifest.get("data_commands")),
+    ):
+        if records is None:
+            continue
+        if not isinstance(records, list):
+            out["gaps"].append({
+                "kind": "manifest-invalid",
+                "scope": "repo",
+                "source": name,
+                "detail": f"{kind} records are not a list",
+            })
+            continue
+        for index, record in enumerate(records):
+            if not isinstance(record, dict):
+                out["gaps"].append({
+                    "kind": "manifest-invalid",
+                    "scope": "repo",
+                    "source": name,
+                    "detail": f"{kind}[{index}]",
+                })
+                continue
+            ident = record.get("event_id")
+            synthetic = not isinstance(ident, str) or not ident
+            if synthetic:
+                ident = f"v1:{name}#{kind}:{index}"
+            ref = li._event_ref(
+                record,
+                kind=kind,
+                manifest=name,
+                session_id=session_id,
+                ident=ident,
+                synthetic=synthetic,
+            )
+            out["events"].append(ref)
+            own_root = (
+                record.get("repo_root")
+                if isinstance(record.get("repo_root"), str)
+                else manifest_root
+            )
+            foreign = isinstance(own_root, str) and os.path.realpath(own_root) != root_real
+            if foreign:
+                ref["checkout"] = "foreign"
+            if (
+                not foreign
+                and ref["call"] is None
+                and record.get("observation_status") == "unavailable"
+            ):
+                out["gaps"].append({
+                    "kind": "observation-unavailable",
+                    "scope": "repo",
+                    "source": name,
+                    "event_id": ident,
+                    "reason": record.get("observation_reason"),
+                    "ts": record.get("ts"),
+                    "ts_ns": record.get("ts_ns"),
+                })
+            for direction in ("inputs", "outputs"):
+                files = record.get(direction)
+                if not isinstance(files, list):
+                    continue
+                for file_rec in files:
+                    if not isinstance(file_rec, dict):
+                        continue
+                    key, frame = li._frame(
+                        file_rec.get("path"),
+                        file_rec.get("rel_path"),
+                        own_root,
+                        root_real,
+                        framed_at_hook="rel_path" in file_rec,
+                    )
+                    if key is None:
+                        continue
+                    sha = (
+                        file_rec.get("sha256")
+                        if isinstance(file_rec.get("sha256"), str)
+                        else None
+                    )
+                    if direction == "inputs":
+                        read: dict[str, Any] = {
+                            "event_id": ident,
+                            "path": key,
+                            "frame": frame,
+                            "sha256": sha,
+                            "hash_origin": li._read_origin(file_rec),
+                            "hash_status": file_rec.get("hash_status"),
+                            "pre_run_proven": file_rec.get("pre_run_proven"),
+                            "source": file_rec.get("source"),
+                        }
+                        if foreign:
+                            read["checkout"] = "foreign"
+                        out["reads"].append(read)
+                    elif not foreign:
+                        out["candidates"].append({
+                            "event_id": ident,
+                            "path": key,
+                            "frame": frame,
+                            "sha256": sha,
+                            "hash_origin": file_rec.get("hash_origin") or "unknown",
+                            "call": ref["call"],
+                            "observed_change": file_rec.get("observed_change"),
+                            "ts": record.get("ts"),
+                            "ts_ns": record.get("ts_ns"),
+                        })
+    observations = manifest.get("observations")
+    for observation in observations if isinstance(observations, list) else []:
+        if isinstance(observation, dict):
+            out["observations"].append({
+                "record": li._slim_observation(observation),
+                "source": name,
+                "manifest_root": manifest_root,
+            })
+    skipped = manifest.get("skipped")
+    local_manifest = (
+        not isinstance(manifest_root, str) or os.path.realpath(manifest_root) == root_real
+    )
+    for skip in skipped if isinstance(skipped, list) else []:
+        if isinstance(skip, dict) and local_manifest:
+            out["pending_gaps"].append({
+                "kind": "skip-unreconciled",
+                "scope": "repo",
+                "source": name,
+                "reason": skip.get("skip_reason"),
+                "ts": skip.get("ts"),
+                "ts_ns": skip.get("ts_ns"),
+                "observation_id": skip.get("observation_id"),
+                "host_session_id": skip.get("host_session_id"),
+            })
+    summary = manifest.get("summary") if isinstance(manifest.get("summary"), dict) else {}
+    for kind, field_name in (
+        ("observation-missing", "observations_missing"),
+        ("call-unresolved", "unresolved_calls"),
+    ):
+        items = summary.get(field_name) if local_manifest else None
+        for item in items if isinstance(items, list) else []:
+            if isinstance(item, str):
+                out["pending_gaps"].append({
+                    "kind": kind,
+                    "scope": "repo",
+                    "source": name,
+                    "observation_id": item,
+                })
+    return out
+
+
+def _declared_contribution_from_doc(
+    doc: Any,
+    name: str,
+    raw_steps_out: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Pure in-memory equivalent of ``lineage_index._declared_contribution``, also retaining raw steps."""
+    out = li._empty()
+    if (
+        not isinstance(doc, dict)
+        or doc.get("schema") != li.DECLARED_SCHEMA
+        or doc.get("tool") not in ("dvc", "snakemake")
+        or not isinstance(doc.get("steps"), list)
+    ):
+        out["gaps"].append({"kind": "declared-record-invalid", "scope": "info", "source": name})
+        return out
+
+    def text(value: Any) -> str | None:
+        return value if isinstance(value, str) else None
+
+    for step in doc["steps"]:
+        if not isinstance(step, dict) or not isinstance(step.get("step_id"), str):
+            continue
+        ident = f"declared:{step['step_id']}"
+        raw_step_copy = {
+            "event_id": ident,
+            "step_id": step["step_id"],
+            "tool": text(step.get("tool")),
+            "step": text(step.get("step")),
+            "workflow_file": text(step.get("workflow_file")),
+            "warnings": list(step.get("warnings") or [])
+            if isinstance(step.get("warnings"), list)
+            else [],
+            "inputs": [
+                dict(rec) for rec in (step.get("inputs") or []) if isinstance(rec, dict)
+            ]
+            if isinstance(step.get("inputs"), list)
+            else None,
+            "outputs": [
+                dict(rec) for rec in (step.get("outputs") or []) if isinstance(rec, dict)
+            ]
+            if isinstance(step.get("outputs"), list)
+            else None,
+            "conflict": False,
+        }
+        prior = raw_steps_out.get(ident)
+        if prior is None:
+            raw_steps_out[ident] = raw_step_copy
+        elif prior != raw_step_copy:
+            prior["conflict"] = True
+
+        ref = {
+            "event_id": ident,
+            "kind": "declared_step",
+            "manifest": None,
+            "source": name,
+            "session_id": None,
+            "host": None,
+            "host_session_id": None,
+            "agent_id": None,
+            "ts": None,
+            "ts_ns": None,
+            "script": None,
+            "bash_exit": None,
+            "tool_outcome": None,
+            "observation_id": None,
+            "observation_status": None,
+            "call": None,
+            "workflow": {
+                "tool": text(step.get("tool")),
+                "step": text(step.get("step")),
+                "file": text(step.get("workflow_file")),
+            },
+            "declared_outputs": [],
+        }
+        out["events"].append(ref)
+        for direction in ("inputs", "outputs"):
+            files = step.get(direction)
+            for file_rec in files if isinstance(files, list) else []:
+                if not isinstance(file_rec, dict):
+                    continue
+                status = text(file_rec.get("hash_status"))
+                rel = li._declared_path(file_rec.get("path"))
+                if rel is None or status is None or status in li._DECLARED_NO_PATH:
+                    continue
+                if direction == "outputs":
+                    ref["declared_outputs"].append({"path": rel, "hash_status": status})
+                origin = li._DECLARED_ORIGIN.get(status)
+                digest = file_rec.get("sha256")
+                digest = (
+                    digest
+                    if origin
+                    and isinstance(digest, str)
+                    and len(digest) == 64
+                    and set(digest) <= _SHA256_CHARS
+                    else None
+                )
+                if direction == "inputs":
+                    out["reads"].append({
+                        "event_id": ident,
+                        "path": rel,
+                        "frame": "repo",
+                        "sha256": digest,
+                        "hash_origin": origin if digest else "unknown",
+                        "hash_status": status,
+                        "pre_run_proven": None,
+                        "source": "declared",
+                    })
+                elif digest:
+                    out["declared_outputs"].append({
+                        "event_id": ident,
+                        "path": rel,
+                        "sha256": digest,
+                        "hash_origin": origin,
+                        "tool": text(step.get("tool")),
+                    })
+    return out
+
+
+def _store_contribution_from_bytes(raw_bytes: bytes, name: str) -> dict[str, Any]:
+    """Pure in-memory equivalent of ``lineage_index._store_contribution``."""
+    out = li._empty()
+    for number, line in enumerate(raw_bytes.split(b"\n"), start=1):
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            out["gaps"].append({
+                "kind": "store-record-unreadable",
+                "scope": "repo",
+                "source": name,
+                "detail": f"line {number}",
+            })
+            continue
+        if isinstance(record, dict) and record.get("kind") == "background-end":
+            key = li._obs_key(record.get("host_session_id"), record.get("observation_id"))
+            bound = record.get("journal")
+            if key and isinstance(bound, dict) and isinstance(bound.get("post_seq"), int):
+                out["ends"].append({"call": key, "journal": bound})
+            continue
+        if isinstance(record, dict) and record.get("kind") == "observation":
+            out["observations"].append({"record": li._slim_observation(record), "source": name})
+    return out
+
+
+def _gap_source(
+    kind: str,
+    scope: str,
+    source_name: str,
+    detail: str | None = None,
+) -> dict[str, Any]:
+    out = li._empty()
+    gap: dict[str, Any] = {"kind": kind, "scope": scope, "source": source_name}
+    if detail is not None:
+        gap["detail"] = detail
+    out["gaps"].append(gap)
+    return {"key": None, "contribution": out}
+
+
+def _resolve_state_dir_safe(
+    root: Path,
+    explicit: Path | None,
+) -> tuple[Path, tuple[str, ...], bool]:
+    """Return ``(base, rel_parts, check_base_nofollow)`` for the checkout's state dir.
+
+    When the state dir lies inside ``root``, ``base == root`` and ``rel_parts`` are the
+    components below ``root`` so every ancestor inside the repo is checked for symlinks.
+    When an explicit external ``state_dir`` is supplied, ``base == explicit`` and
+    ``check_base_nofollow == True`` so ``explicit`` itself (and everything under it) is
+    checked for symlinks without flagging OS-level aliases above ``tmp_path``.
+    """
+    if explicit is not None:
+        return Path(os.path.abspath(explicit)), (), True
+
+    root_abs = Path(os.path.abspath(root))
+    requested = os.environ.get("MYCELIUM_STATE_DIR")
+    if requested and "\x00" not in requested:
+        candidate = Path(requested)
+        if not candidate.is_absolute():
+            candidate = root_abs / candidate
+        cand_abs = Path(os.path.abspath(candidate))
+        try:
+            rel = cand_abs.relative_to(root_abs)
+        except ValueError:
+            rel = None
+        if rel is not None and rel.parts:
+            return root_abs, rel.parts, False
+        real = os.path.realpath(cand_abs)
+        root_real = os.path.realpath(root_abs)
+        if real.startswith(root_real + os.sep):
+            rel_real = Path(os.path.relpath(real, root_real))
+            return root_abs, rel_real.parts, False
+    return root_abs, (".mycelium",), False
+
+
+def _build_safe_index_readonly(
+    repo_root: Path,
+    *,
+    state_dir: Path | None = None,
+) -> _SafeLineageSnapshot:
+    """Build a fresh in-memory ``lineage_index.Index`` + raw metadata strictly read-only.
+
+    - NEVER reads or writes ``.mycelium/lineage/index-*.json``.
+    - Validates every ancestor directory component for symlinks (``lstat`` +
+      ``O_DIRECTORY | O_NOFOLLOW``) and turns symlinked/irregular dirs into explicit
+      coverage gaps instead of traversing them.
+    - Opens every regular source file with ``O_RDONLY | O_NONBLOCK | O_NOFOLLOW`` and
+      checks ``S_ISREG`` on the descriptor so FIFOs/special files never block.
+    """
+    root = Path(os.path.abspath(repo_root))
+    root_real = os.path.realpath(root)
+    sources: dict[str, Any] = {}
+    manifest_meta: dict[str, dict[str, Any]] = {}
+    call_meta = _CallMetadataIndex()
+    declared_steps_meta: dict[str, dict[str, Any]] = {}
+    has_manifest_gap = False
+
+    # 1. Manifests: .living/log/data-lineage/*.json
+    m_fd, m_dir, m_err = _open_dir_chain_nofollow(root, (".living", "log", "data-lineage"))
+    if m_err is not None:
+        if m_err != "missing":
+            sources["unreadable:manifests"] = _gap_source(
+                "source-unreadable", "repo", "unreadable:manifests", m_err
+            )
+            has_manifest_gap = True
+    elif m_fd is not None and m_dir is not None:
+        try:
+            try:
+                names = sorted(os.listdir(m_fd))
+            except OSError as exc:
+                sources["unreadable:manifests"] = _gap_source(
+                    "source-unreadable", "repo", "unreadable:manifests", type(exc).__name__
+                )
+                has_manifest_gap = True
+                names = []
+            for name in names:
+                if name.startswith(".") or not name.endswith(".json") or "\x00" in name:
+                    continue
+                entry_path = m_dir / name
+                raw_text, r_err = _read_regular_utf8_safe(
+                    entry_path, dir_fd=m_fd, entry_name=name
+                )
+                if r_err is not None or raw_text is None:
+                    sources[f"unreadable:manifest/{name}"] = _gap_source(
+                        "source-unreadable",
+                        "repo",
+                        f"unreadable:manifest/{name}",
+                        r_err,
+                    )
+                    has_manifest_gap = True
+                    continue
+                try:
+                    doc = json.loads(raw_text)
+                except ValueError as exc:
+                    sources[f"manifest:{name}"] = _gap_source(
+                        "manifest-unreadable", "repo", name, type(exc).__name__
+                    )
+                    has_manifest_gap = True
+                    continue
+                part = _manifest_contribution_from_doc(doc, name, root_real)
+                if any(
+                    g.get("kind") in ("manifest-invalid", "manifest-unreadable")
+                    for g in part.get("gaps", ())
+                ):
+                    has_manifest_gap = True
+                if isinstance(doc, dict):
+                    _collect_manifest_metadata(
+                        doc, name, root, root_real, manifest_meta, call_meta
+                    )
+                sources[f"manifest:{name}"] = {"key": None, "contribution": part}
+        finally:
+            os.close(m_fd)
+
+    # 2. Declared steps: .living/log/declared-steps/<tool>/*.json
+    d_fd, d_dir, d_err = _open_dir_chain_nofollow(root, (".living", "log", "declared-steps"))
+    if d_err is not None:
+        if d_err == "linked":
+            sources["unreadable:declared-linked"] = _gap_source(
+                "declared-records-linked", "info", "unreadable:declared-linked", "linked"
+            )
+        elif d_err != "missing":
+            sources["unreadable:declared"] = _gap_source(
+                "source-unreadable", "repo", "unreadable:declared", d_err
+            )
+    elif d_fd is not None and d_dir is not None:
+        try:
+            try:
+                tool_names = sorted(os.listdir(d_fd))
+            except OSError as exc:
+                sources["unreadable:declared"] = _gap_source(
+                    "source-unreadable", "repo", "unreadable:declared", type(exc).__name__
+                )
+                tool_names = []
+            for tool_name in tool_names:
+                if tool_name.startswith(".") or "\x00" in tool_name:
+                    continue
+                t_fd, t_dir, t_err = _open_dir_chain_nofollow(
+                    root, (".living", "log", "declared-steps", tool_name)
+                )
+                if t_err == "linked":
+                    sources["unreadable:declared-linked"] = _gap_source(
+                        "declared-records-linked", "info", "unreadable:declared-linked", "linked"
+                    )
+                    continue
+                if t_err is not None or t_fd is None or t_dir is None:
+                    if t_err not in ("missing", "irregular"):
+                        sources[f"unreadable:declared/{tool_name}"] = _gap_source(
+                            "source-unreadable",
+                            "repo",
+                            f"unreadable:declared/{tool_name}",
+                            t_err,
+                        )
+                    continue
+                try:
+                    try:
+                        step_files = sorted(os.listdir(t_fd))
+                    except OSError as exc:
+                        sources[f"unreadable:declared/{tool_name}"] = _gap_source(
+                            "source-unreadable",
+                            "repo",
+                            f"unreadable:declared/{tool_name}",
+                            type(exc).__name__,
+                        )
+                        step_files = []
+                    for fname in step_files:
+                        if fname.startswith(".") or not fname.endswith(".json") or "\x00" in fname:
+                            continue
+                        src_name = f"declared:{tool_name}/{fname}"
+                        raw_text, r_err = _read_regular_utf8_safe(
+                            t_dir / fname, dir_fd=t_fd, entry_name=fname
+                        )
+                        if r_err is not None or raw_text is None:
+                            sources[f"unreadable:declared/{tool_name}/{fname}"] = _gap_source(
+                                "source-unreadable",
+                                "repo",
+                                f"unreadable:declared/{tool_name}/{fname}",
+                                r_err,
+                            )
+                            continue
+                        try:
+                            doc = json.loads(raw_text)
+                        except ValueError as exc:
+                            sources[src_name] = _gap_source(
+                                "declared-record-unreadable",
+                                "info",
+                                src_name,
+                                type(exc).__name__,
+                            )
+                            continue
+                        part = _declared_contribution_from_doc(doc, src_name, declared_steps_meta)
+                        sources[src_name] = {"key": None, "contribution": part}
+                finally:
+                    os.close(t_fd)
+        finally:
+            os.close(d_fd)
+
+    # 3. Observation stores (<state_dir>/io/obs/<host>/*.ndjson) and journal safety check
+    sd_base, sd_parts, sd_check_base = _resolve_state_dir_safe(root, state_dir)
+    resolved_state_dir = sd_base.joinpath(*sd_parts) if sd_parts else sd_base
+    journal_safe = False
+
+    io_fd, io_dir, io_err = _open_dir_chain_nofollow(
+        sd_base, (*sd_parts, "io"), check_base_nofollow=sd_check_base
+    )
+    if io_err is not None:
+        if io_err != "missing":
+            sources["unreadable:stores"] = _gap_source(
+                "source-unreadable", "repo", "unreadable:stores", io_err
+            )
+    elif io_fd is not None and io_dir is not None:
+        try:
+            # Verify calls.ndjson (if present) is not a symlink/FIFO before Index reads it.
+            use_dir_fd = os.stat in os.supports_dir_fd
+            try:
+                j_st = (
+                    os.stat("calls.ndjson", dir_fd=io_fd, follow_symlinks=False)
+                    if use_dir_fd
+                    else os.lstat(io_dir / "calls.ndjson")
+                )
+            except FileNotFoundError:
+                journal_safe = True
+            except OSError as exc:
+                sources["unreadable:journal"] = _gap_source(
+                    "source-unreadable", "repo", "unreadable:journal", type(exc).__name__
+                )
+                journal_safe = False
+            else:
+                if stat.S_ISLNK(j_st.st_mode) or not stat.S_ISREG(j_st.st_mode):
+                    sources["unreadable:journal"] = _gap_source(
+                        "source-unreadable", "repo", "unreadable:journal", "irregular"
+                    )
+                    journal_safe = False
+                else:
+                    journal_safe = True
+        finally:
+            os.close(io_fd)
+
+        obs_fd, obs_dir, obs_err = _open_dir_chain_nofollow(
+            sd_base, (*sd_parts, "io", "obs"), check_base_nofollow=sd_check_base
+        )
+        if obs_err is not None:
+            if obs_err != "missing":
+                sources["unreadable:stores"] = _gap_source(
+                    "source-unreadable", "repo", "unreadable:stores", obs_err
+                )
+        elif obs_fd is not None and obs_dir is not None:
+            try:
+                try:
+                    host_names = sorted(os.listdir(obs_fd))
+                except OSError as exc:
+                    sources["unreadable:stores"] = _gap_source(
+                        "source-unreadable", "repo", "unreadable:stores", type(exc).__name__
+                    )
+                    host_names = []
+                for host_name in host_names:
+                    if "\x00" in host_name:
+                        continue
+                    h_fd, h_dir, h_err = _open_dir_chain_nofollow(
+                        sd_base,
+                        (*sd_parts, "io", "obs", host_name),
+                        check_base_nofollow=sd_check_base,
+                    )
+                    if h_err is not None or h_fd is None or h_dir is None:
+                        sources[f"unreadable:store/{host_name}"] = _gap_source(
+                            "source-unreadable",
+                            "repo",
+                            f"unreadable:store/{host_name}",
+                            h_err or "irregular",
+                        )
+                        continue
+                    try:
+                        try:
+                            store_files = sorted(os.listdir(h_fd))
+                        except OSError as exc:
+                            sources[f"unreadable:store/{host_name}"] = _gap_source(
+                                "source-unreadable",
+                                "repo",
+                                f"unreadable:store/{host_name}",
+                                type(exc).__name__,
+                            )
+                            store_files = []
+                        for sname in store_files:
+                            if not sname.endswith(".ndjson") or "\x00" in sname:
+                                continue
+                            src_name = f"store:{host_name}/{sname}"
+                            raw_bytes, b_err = _read_regular_bytes_safe(
+                                h_dir / sname, dir_fd=h_fd, entry_name=sname
+                            )
+                            if b_err is not None or raw_bytes is None:
+                                sources[f"unreadable:store/{host_name}/{sname}"] = _gap_source(
+                                    "source-unreadable",
+                                    "repo",
+                                    f"unreadable:store/{host_name}/{sname}",
+                                    b_err,
+                                )
+                                continue
+                            part = _store_contribution_from_bytes(raw_bytes, src_name)
+                            sources[src_name] = {"key": None, "contribution": part}
+                    finally:
+                        os.close(h_fd)
+            finally:
+                os.close(obs_fd)
+
+    # When journal_safe is False, pass /dev/null so li.Index never traverses a symlinked state dir.
+    index_state_dir = resolved_state_dir if journal_safe else Path("/dev/null")
+    index = li.Index(root, index_state_dir, sources)
+    return _SafeLineageSnapshot(
+        index=index,
+        manifest_meta=manifest_meta,
+        call_meta=call_meta,
+        declared_steps_meta=declared_steps_meta,
+        has_manifest_gap=has_manifest_gap,
+    )
+
+
+def _load_manifest_action_metadata(
+    repo_root: Path,
+) -> tuple[dict[str, dict[str, Any]], _CallMetadataIndex]:
+    """Scan ``.living/log/data-lineage/*.json`` safely and return ``(event_meta, call_meta)``."""
+    root = Path(os.path.abspath(repo_root))
+    root_real = os.path.realpath(root)
+    meta_by_event: dict[str, dict[str, Any]] = {}
+    call_meta = _CallMetadataIndex()
+    m_fd, m_dir, m_err = _open_dir_chain_nofollow(root, (".living", "log", "data-lineage"))
+    if m_err is not None or m_fd is None or m_dir is None:
+        return meta_by_event, call_meta
+    try:
+        try:
+            names = sorted(os.listdir(m_fd))
+        except OSError:
+            return meta_by_event, call_meta
+        for name in names:
+            if name.startswith(".") or not name.endswith(".json") or "\x00" in name:
+                continue
+            raw_text, r_err = _read_regular_utf8_safe(m_dir / name, dir_fd=m_fd, entry_name=name)
+            if r_err is not None or raw_text is None:
+                continue
+            try:
+                doc = json.loads(raw_text)
+            except ValueError:
+                continue
+            if isinstance(doc, dict):
+                _collect_manifest_metadata(doc, name, root, root_real, meta_by_event, call_meta)
+    finally:
+        os.close(m_fd)
+    return meta_by_event, call_meta
 
 
 # ---------------------------------------------------------------------------
-# Lineage index analysis helpers
+# Lineage index analysis helpers (disk-cache-free, P1-7)
 # ---------------------------------------------------------------------------
 
 
@@ -536,47 +1876,110 @@ def _is_direct_edit_write(write: dict[str, Any], index: Any) -> bool:
     return False
 
 
-def _resolve_pending_writes(
+def _identity_matches(recorded: Any, disk_identity: dict[str, int]) -> bool:
+    if not isinstance(recorded, dict):
+        return False
+    for key in ("dev", "ino", "size", "mtime_ns", "ctime_ns"):
+        val = recorded.get(key)
+        if not isinstance(val, int) or isinstance(val, bool) or val != disk_identity[key]:
+            return False
+    return True
+
+
+def _apply_fresh_disk_status(
     index: Any,
     canonical_path: str,
     writes: list[dict[str, Any]],
     disk_sha256: str,
+    disk_identity: dict[str, int],
 ) -> list[dict[str, Any]]:
-    """Resolve pending observed writes whose file identity matches disk and re-derive status."""
+    """Combine record-only ``writes`` with OUR fresh ``(disk_sha256, disk_identity)``.
+
+    Completely bypasses ``lineage_index.disk_status`` and ``io_observer``'s hash cache.
+    """
     try:
         raw_writes = index.writes_at(canonical_path)
     except Exception:  # noqa: BLE001
-        return writes
-    if len(raw_writes) != len(writes):
-        return writes
+        raw_writes = []
+    paired = (
+        list(zip(writes, raw_writes))
+        if len(raw_writes) == len(writes)
+        else [(w, None) for w in writes]
+    )
 
     out: list[dict[str, Any]] = []
-    for summary, raw in zip(writes, raw_writes):
+    for summary, raw in paired:
+        cur = dict(summary)
+        # 1. Pending observed write resolution strictly by fresh disk_identity + disk_sha256.
         if (
-            summary.get("sha256") is None
-            and summary.get("action") != "deleted"
-            and summary.get("evidence") == "observed"
-            and raw.get("identity")
+            raw is not None
+            and cur.get("sha256") is None
+            and cur.get("action") != "deleted"
+            and cur.get("evidence") == "observed"
             and raw.get("frame") == "repo"
             and raw.get("path") == canonical_path
+            and _identity_matches(raw.get("identity"), disk_identity)
         ):
+            resolved_raw = {**raw, "sha256": disk_sha256}
             try:
-                resolved = summary.get("resolved_sha256")
-                if resolved is None:
-                    d = index.disk_status(canonical_path, None, identity=raw["identity"])
-                    resolved = d.get("resolved_sha256")
-                if resolved == disk_sha256:
-                    resolved_raw = {**raw, "sha256": disk_sha256}
-                    ws = index.write_status(resolved_raw, disk=True)
-                    summary = {
-                        **summary,
-                        "sha256": disk_sha256,
-                        "hash_origin": "query-identity-match",
-                        **ws,
-                    }
+                rec = index.record_status(resolved_raw)
             except Exception:  # noqa: BLE001
-                pass
-        out.append(summary)
+                rec = cur.get("record") or {"status": "unknown", "reasons": ["record-error"]}
+            cur["sha256"] = disk_sha256
+            cur["hash_origin"] = "query-identity-match"
+            cur["record"] = rec
+
+        # 2. Fresh disk comparison (we already proved the regular file exists with disk_sha256).
+        action = cur.get("action")
+        w_sha = cur.get("sha256")
+        rec_dict = cur.get("record") if isinstance(cur.get("record"), dict) else {}
+        rec_status = rec_dict.get("status")
+
+        if action == "deleted":
+            disk_cmp = "differs"
+        elif isinstance(w_sha, str):
+            disk_cmp = "match" if w_sha == disk_sha256 else "differs"
+        else:
+            disk_cmp = "unverified"
+
+        # 3. Headline status combining record_status + our fresh disk comparison.
+        if rec_status in ("superseded", "superseded-unverified"):
+            status = rec_status
+        elif rec_status == "current-in-record":
+            if action == "deleted":
+                status = "changed-outside-record"
+            elif disk_cmp == "match":
+                status = "current"
+            elif disk_cmp == "differs":
+                status = "changed-outside-record"
+            else:
+                status = "unverified"
+        else:
+            status = "unknown"
+            # Identity-unchanged continuity (matching lineage_index.write_status), using
+            # ONLY our freshly verified disk_identity + disk_sha256.
+            if (
+                raw is not None
+                and disk_cmp == "match"
+                and cur.get("evidence") == "observed"
+                and action != "deleted"
+                and isinstance(w_sha, str)
+                and not index._background_open()
+                and _identity_matches(raw.get("identity"), disk_identity)
+            ):
+                ident = raw["identity"]
+                whole_second = (
+                    ident["ctime_ns"] % 1_000_000_000 == 0
+                    and ident["mtime_ns"] % 1_000_000_000 == 0
+                )
+                if not whole_second:
+                    status = "current"
+                    cur["basis"] = "identity-unchanged-since-write"
+
+        cur["disk"] = disk_cmp
+        cur["disk_sha256"] = disk_sha256
+        cur["status"] = status
+        out.append(cur)
     return out
 
 
@@ -603,58 +2006,286 @@ def _maximal_current_writes(writes: list[dict[str, Any]]) -> list[dict[str, Any]
     return maximal or list(writes)
 
 
-def _check_declared_step_inputs(
-    index: Any,
-    step_event_id: str,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Inspect declared inputs/params of ``step_event_id`` for drift or unverified status.
+# ---------------------------------------------------------------------------
+# Live declared-step input & DVC parameter verification (P1-6)
+# ---------------------------------------------------------------------------
 
-    Returns ``(drifted_inputs, unverified_inputs)``.
+
+def _param_values_equal(a: Any, b: Any) -> bool:
+    """Compare parameter values while keeping ``bool`` distinct from ``int`` (``True != 1``)."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return isinstance(a, bool) and isinstance(b, bool) and a is b
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_param_values_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_param_values_equal(x, y) for x, y in zip(a, b))
+    return bool(a == b)
+
+
+def _load_yaml_safe_cached(
+    rel_path: str,
+    repo_root: Path,
+    loader: Any,
+    yaml_cache: dict[str, tuple[Any, str | None]],
+) -> tuple[Any, str | None]:
+    """Read and parse a contained regular YAML file safely (no-follow, nonblocking)."""
+    if rel_path in yaml_cache:
+        return yaml_cache[rel_path]
+    full, err_kind, _err_detail = _inspect_contained_regular_file(rel_path, repo_root)
+    if err_kind is not None or full is None:
+        res: tuple[Any, str | None] = (None, err_kind or "unreadable")
+        yaml_cache[rel_path] = res
+        return res
+    text, read_err = _read_regular_utf8_safe(full)
+    if read_err is not None or text is None:
+        res = (None, "missing" if read_err == "missing" else "unreadable")
+        yaml_cache[rel_path] = res
+        return res
+    try:
+        parsed = loader(text)
+    except Exception:  # noqa: BLE001
+        res = (None, "parse-error")
+        yaml_cache[rel_path] = res
+        return res
+    res = (parsed, None)
+    yaml_cache[rel_path] = res
+    return res
+
+
+def _verify_dvc_params_live(
+    raw_step: dict[str, Any],
+    param_path_raw: str,
+    repo_root: Path,
+    yaml_cache: dict[str, tuple[Any, str | None]],
+) -> tuple[str, str | None]:
+    """Live read-only verification of a DVC ``params-match`` input against ``dvc.lock`` + param file.
+
+    Returns ``("verified", None)``, ``("drifted", reason)``, or ``("unverifiable", reason)``.
+    """
+    if raw_step.get("tool") != "dvc":
+        return "unverifiable", "non-dvc-params-match"
+    norm_wf = _normalize_repo_rel_posix(raw_step.get("workflow_file"))
+    step_name = raw_step.get("step")
+    norm_param = _normalize_repo_rel_posix(param_path_raw)
+    if not norm_wf or not isinstance(step_name, str) or not step_name or not norm_param:
+        return "unverifiable", "missing-workflow-metadata"
+
+    loader = eds._yaml_loader()
+    if loader is None:
+        return "unverifiable", "no-yaml-loader"
+
+    folder = posixpath.dirname(norm_wf)
+    lock_rel = posixpath.join(folder, "dvc.lock") if folder else "dvc.lock"
+    lock_doc, lock_err = _load_yaml_safe_cached(lock_rel, repo_root, loader, yaml_cache)
+    if lock_err is not None or not isinstance(lock_doc, dict):
+        return "unverifiable", f"dvc-lock-{lock_err or 'invalid'}"
+
+    locked_stages = lock_doc.get("stages")
+    if not isinstance(locked_stages, dict):
+        return "unverifiable", "dvc-lock-no-stages"
+    lock_stage = locked_stages.get(step_name)
+    if not isinstance(lock_stage, dict):
+        return "unverifiable", "dvc-lock-stage-missing"
+    lock_params = lock_stage.get("params")
+    if not isinstance(lock_params, dict) or not lock_params:
+        return "unverifiable", "dvc-lock-params-missing"
+
+    # Determine stage wdir safely from companion dvc.yaml when present.
+    wf_doc, wf_err = _load_yaml_safe_cached(norm_wf, repo_root, loader, yaml_cache)
+    if wf_err == "missing":
+        base = folder
+    elif wf_err is not None or not isinstance(wf_doc, dict):
+        return "unverifiable", f"dvc-yaml-{wf_err or 'invalid'}"
+    else:
+        wf_stages = wf_doc.get("stages")
+        base_name = step_name.split("@", 1)[0]
+        stage_def = wf_stages.get(base_name) if isinstance(wf_stages, dict) else None
+        if not isinstance(stage_def, dict):
+            return "unverifiable", "dvc-yaml-stage-missing"
+        body = stage_def.get("do") if isinstance(stage_def.get("do"), dict) else stage_def
+        wdir = body.get("wdir", ".")
+        if not isinstance(wdir, str) or "${" in wdir or "\x00" in wdir:
+            return "unverifiable", "wdir-unresolved"
+        base = posixpath.normpath(posixpath.join(folder, wdir))
+        base = "" if base == "." else base
+        if posixpath.isabs(base) or base == ".." or base.startswith("../"):
+            return "unverifiable", "wdir-outside-repository"
+
+    # Match the parameter file entry in dvc.lock via symlink-safe wdir framing.
+    tracked: Any = None
+    found_key = False
+    for params_key, tracked_val in lock_params.items():
+        if not isinstance(params_key, str):
+            continue
+        resolved_rel, res_err = _safe_repo_path(repo_root, base, params_key)
+        if res_err is None and resolved_rel == norm_param:
+            tracked = tracked_val
+            found_key = True
+            break
+    if not found_key or not isinstance(tracked, dict):
+        return "unverifiable", "dvc-lock-param-file-missing"
+
+    # Check parameter file on disk right now.
+    param_doc, param_err = _load_yaml_safe_cached(norm_param, repo_root, loader, yaml_cache)
+    if param_err == "missing":
+        return "drifted", "params-file-missing"
+    if param_err is not None:
+        return "unverifiable", f"params-file-{param_err}"
+
+    for key, expected in tracked.items():
+        if not isinstance(key, str):
+            return "unverifiable", "invalid-param-key"
+        actual = eds._lookup(param_doc, key)
+        if actual is eds._MISSING or not _param_values_equal(actual, expected):
+            return "drifted", f"param-changed:{key}"
+    return "verified", None
+
+
+def _check_declared_step_inputs(
+    step_event_id: str,
+    *,
+    declared_steps_meta: dict[str, dict[str, Any]],
+    repo_root: Path,
+    hash_cache: _FileHashCache,
+    yaml_cache: dict[str, tuple[Any, str | None]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Live-verify EVERY declared input/param of ``step_event_id``.
+
+    Returns ``(drifted_inputs, unverified_inputs)``, where each item carries
+    ``path``, ``hash_status``, and ``code``.
     """
     drifted: list[dict[str, Any]] = []
     unverified: list[dict[str, Any]] = []
-    seen: set[tuple[str, str]] = set()
 
-    for read in getattr(index, "reads", ()) or ():
-        if read.get("event_id") != step_event_id:
-            continue
-        if read.get("source") != "declared":
-            continue
-        status = read.get("hash_status")
-        rpath = str(read.get("path") or "")
-        if not isinstance(status, str):
-            continue
-        key = (rpath, status)
-        if key in seen:
-            continue
-        seen.add(key)
-        if status in _DECLARED_INPUT_DRIFT_STATUSES:
-            drifted.append({"path": rpath, "hash_status": status})
-        elif status in _DECLARED_INPUT_UNVERIFIED_STATUSES:
-            unverified.append({"path": rpath, "hash_status": status})
+    raw_step = declared_steps_meta.get(step_event_id)
+    if raw_step is None:
+        unverified.append({
+            "path": step_event_id,
+            "hash_status": "step-metadata-unavailable",
+            "code": "declared_input_unverified",
+        })
+        return drifted, unverified
 
-    # Also inspect any inputs/params attached directly to index.events[step_event_id] if present.
-    ref = (getattr(index, "events", None) or {}).get(step_event_id)
-    if isinstance(ref, dict):
-        for field in ("inputs", "declared_inputs", "params"):
-            items = ref.get(field)
-            if not isinstance(items, list):
+    if raw_step.get("conflict"):
+        unverified.append({
+            "path": step_event_id,
+            "hash_status": "conflicting-step-metadata",
+            "code": "declared_input_unverified",
+        })
+        return drifted, unverified
+
+    for warning in raw_step.get("warnings") or []:
+        if warning in _DECLARED_STEP_BLOCKING_WARNINGS:
+            unverified.append({
+                "path": str(raw_step.get("workflow_file") or step_event_id),
+                "hash_status": str(warning),
+                "code": "declared_input_unverified",
+            })
+
+    raw_inputs = raw_step.get("inputs")
+    if raw_inputs is None:
+        unverified.append({
+            "path": step_event_id,
+            "hash_status": "invalid-inputs-list",
+            "code": "declared_input_unverified",
+        })
+        return drifted, unverified
+
+    for inp in raw_inputs:
+        if not isinstance(inp, dict):
+            unverified.append({
+                "path": step_event_id,
+                "hash_status": "invalid-input-record",
+                "code": "declared_input_unverified",
+            })
+            continue
+
+        status = inp.get("hash_status")
+        raw_path = inp.get("path")
+        rpath = str(raw_path or "")
+
+        if isinstance(status, str) and status in _DECLARED_INPUT_DRIFT_STATUSES:
+            drifted.append({
+                "path": rpath,
+                "hash_status": status,
+                "code": "declared_input_drifted",
+            })
+            continue
+
+        if status == "params-match":
+            p_verdict, p_reason = _verify_dvc_params_live(raw_step, rpath, repo_root, yaml_cache)
+            if p_verdict == "drifted":
+                drifted.append({
+                    "path": rpath,
+                    "hash_status": p_reason or "params-changed",
+                    "code": "declared_param_drifted",
+                })
+            elif p_verdict != "verified":
+                unverified.append({
+                    "path": rpath,
+                    "hash_status": p_reason or "params-unverifiable",
+                    "code": "declared_param_unverifiable",
+                })
+            continue
+
+        recorded_sha = _normalize_sha256(inp.get("sha256"))
+        norm_path = _normalize_repo_rel_posix(raw_path)
+        if (
+            recorded_sha is not None
+            and norm_path is not None
+            and status not in _DECLARED_INPUT_NON_HASH_STATUSES
+        ):
+            inp_path, err_kind, _err_detail = _inspect_contained_regular_file(norm_path, repo_root)
+            if err_kind == "missing":
+                drifted.append({
+                    "path": norm_path,
+                    "hash_status": "missing-on-disk",
+                    "code": "declared_input_drifted",
+                    "recorded_sha256": recorded_sha,
+                })
                 continue
-            for rec in items:
-                if not isinstance(rec, dict):
-                    continue
-                status = rec.get("hash_status")
-                rpath = str(rec.get("path") or "")
-                if not isinstance(status, str):
-                    continue
-                key = (rpath, status)
-                if key in seen:
-                    continue
-                seen.add(key)
-                if status in _DECLARED_INPUT_DRIFT_STATUSES:
-                    drifted.append({"path": rpath, "hash_status": status})
-                elif status in _DECLARED_INPUT_UNVERIFIED_STATUSES:
-                    unverified.append({"path": rpath, "hash_status": status})
+            if err_kind is not None or inp_path is None:
+                unverified.append({
+                    "path": norm_path,
+                    "hash_status": err_kind or "unreadable",
+                    "code": "declared_input_unverified",
+                })
+                continue
+            cur_sha, hash_err = hash_cache.sha256(inp_path)
+            if cur_sha is None:
+                if hash_err == "missing":
+                    drifted.append({
+                        "path": norm_path,
+                        "hash_status": "missing-on-disk",
+                        "code": "declared_input_drifted",
+                        "recorded_sha256": recorded_sha,
+                    })
+                else:
+                    unverified.append({
+                        "path": norm_path,
+                        "hash_status": hash_err or "unreadable",
+                        "code": "declared_input_unverified",
+                    })
+                continue
+            if cur_sha != recorded_sha:
+                drifted.append({
+                    "path": norm_path,
+                    "hash_status": "changed-on-disk",
+                    "code": "declared_input_drifted",
+                    "recorded_sha256": recorded_sha,
+                    "disk_sha256": cur_sha,
+                })
+                continue
+            # Live disk sha256 matches recorded_sha!
+            continue
+
+        # Any other input without a live-verified sha256 or live-verified params-match.
+        unverified.append({
+            "path": rpath,
+            "hash_status": str(status or "unknown"),
+            "code": "declared_input_unverified",
+        })
+
     return drifted, unverified
 
 
@@ -665,6 +2296,58 @@ def _event_failed(ev: dict[str, Any], write: dict[str, Any]) -> bool:
     return isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0
 
 
+def _check_shell_call_isolation(
+    write: dict[str, Any],
+    ev: dict[str, Any],
+    meta: dict[str, Any] | None,
+    *,
+    call_meta: _CallMetadataIndex,
+    has_manifest_gap: bool,
+    table_rel: str,
+) -> dict[str, Any] | None:
+    """Return an ``unverified`` verdict dict if the Bash call is compound/unisolated, else ``None``."""
+    call_key = write.get("call")
+    obs_id = write.get("observation_id") or ev.get("observation_id")
+    if has_manifest_gap:
+        return {
+            "verdict": "unverified",
+            "code": "compound_or_unisolated_shell_call",
+            "message": (
+                f"unreadable/irregular manifest coverage gap prevents proving that call "
+                f"{call_key or '?'} writing {table_rel} was an isolated single-script run"
+            ),
+            "event_id": ev.get("event_id"),
+        }
+
+    counts = call_meta.lookup(call_key, obs_id)
+    reasons: list[str] = []
+    if counts["action_count"] != 1:
+        reasons.append(f"action_count={counts['action_count']}")
+    if counts["data_command_count"] > 0:
+        reasons.append(f"data_command_count={counts['data_command_count']}")
+    if counts["skip_count"] > 0:
+        reasons.append(f"skip_count={counts['skip_count']}")
+    if counts["has_stages_not_recorded"] or (meta and meta.get("stages_not_recorded")):
+        reasons.append("stages_not_recorded>0")
+
+    bash_cmd = meta.get("bash_cmd") if meta else None
+    if not _is_isolated_single_script_cmd(bash_cmd):
+        reasons.append("bash_cmd_not_isolated_single_script")
+
+    if not reasons:
+        return None
+    return {
+        "verdict": "unverified",
+        "code": "compound_or_unisolated_shell_call",
+        "message": (
+            f"observed Bash call {call_key or '?'} writing {table_rel} is not provably "
+            f"an isolated single-script command ({', '.join(reasons)})"
+        ),
+        "event_id": ev.get("event_id"),
+        "reasons": reasons,
+    }
+
+
 def _evaluate_script_event(
     ev: dict[str, Any],
     *,
@@ -673,6 +2356,8 @@ def _evaluate_script_event(
     allowed_scripts: set[str],
     repo_root: Path,
     manifest_meta: dict[str, dict[str, Any]],
+    call_meta: _CallMetadataIndex,
+    has_manifest_gap: bool,
     hash_cache: _FileHashCache,
 ) -> dict[str, Any]:
     """Evaluate a single manifest event attached to a sole current observed write.
@@ -692,6 +2377,19 @@ def _evaluate_script_event(
             ),
             "event_id": event_id,
         }
+
+    # Enforce strict shell-call isolation BEFORE both positive verified AND negative
+    # undeclared_observed_producer contradiction.
+    iso_fail = _check_shell_call_isolation(
+        write,
+        ev,
+        meta,
+        call_meta=call_meta,
+        has_manifest_gap=has_manifest_gap,
+        table_rel=table_rel,
+    )
+    if iso_fail is not None:
+        return iso_fail
 
     raw_script = ev.get("script")
     if raw_script is None and meta:
@@ -810,6 +2508,21 @@ def _evaluate_script_event(
             "disk_sha256": current_sha,
         }
 
+    sha_origin = meta.get("script_sha256_origin") if meta else None
+    if sha_origin not in _EXECUTION_BOUND_SCRIPT_ORIGINS:
+        origin_label = sha_origin or "unknown/legacy"
+        return {
+            "verdict": "unverified",
+            "code": "producer_script_hash_origin_unproven",
+            "message": (
+                f"recorded script_sha256 for {script_rel} has non-execution-bound origin "
+                f"({origin_label!r}); cannot prove script was unchanged since execution"
+            ),
+            "event_id": event_id,
+            "script": script_rel,
+            "script_sha256_origin": sha_origin,
+        }
+
     if _event_failed(ev, write):
         return {
             "verdict": "unverified",
@@ -826,7 +2539,7 @@ def _evaluate_script_event(
         "code": "observed_sole_script_verified",
         "message": (
             f"sole observed current write to {table_rel} by declared script {script_rel} "
-            f"(script_sha256 {current_sha[:12]}... matches disk)"
+            f"(script_sha256 {current_sha[:12]}... [{sha_origin}] matches disk)"
         ),
         "event_id": event_id,
         "script": script_rel,
@@ -840,9 +2553,12 @@ def _evaluate_joined_declared_steps(
     table_rel: str,
     allowed_scripts: set[str],
     repo_root: Path,
-    index: Any,
     manifest_meta: dict[str, dict[str, Any]],
+    call_meta: _CallMetadataIndex,
+    has_manifest_gap: bool,
+    declared_steps_meta: dict[str, dict[str, Any]],
     hash_cache: _FileHashCache,
+    yaml_cache: dict[str, tuple[Any, str | None]],
 ) -> dict[str, Any]:
     """Evaluate a sole current observed write that also matched ``declared_steps`` (DVC/Snakemake)."""
     events = write.get("events") or []
@@ -863,7 +2579,12 @@ def _evaluate_joined_declared_steps(
             if isinstance(raw_script, str)
             else None
         )
-        recorded_sha = meta.get("script_sha256") if meta and not meta.get("script_sha256_sanitized") else None
+        recorded_sha = (
+            meta.get("script_sha256")
+            if meta and not meta.get("script_sha256_sanitized")
+            else None
+        )
+        sha_origin = meta.get("script_sha256_origin") if meta else None
         if script_rel and recorded_sha:
             sp, err_kind, err_detail = _inspect_contained_regular_file(script_rel, repo_root)
             if err_kind is not None or sp is None:
@@ -893,7 +2614,20 @@ def _evaluate_joined_declared_steps(
                     "recorded_sha256": recorded_sha,
                     "disk_sha256": cur_sha,
                 }
-            if script_rel in allowed_scripts and not _event_failed(ev, write):
+            iso_fail = _check_shell_call_isolation(
+                write,
+                ev,
+                meta,
+                call_meta=call_meta,
+                has_manifest_gap=has_manifest_gap,
+                table_rel=table_rel,
+            )
+            if (
+                iso_fail is None
+                and sha_origin in _EXECUTION_BOUND_SCRIPT_ORIGINS
+                and script_rel in allowed_scripts
+                and not _event_failed(ev, write)
+            ):
                 wf_script_verified = {
                     "verdict": "verified",
                     "code": "observed_sole_script_verified",
@@ -905,7 +2639,7 @@ def _evaluate_joined_declared_steps(
                     "script_sha256": cur_sha,
                 }
 
-    # Check declared step input/param drift across joined steps.
+    # Live-check declared step inputs/params across joined steps.
     tool_verified_clean: list[dict[str, Any]] = []
     tool_verified_unv: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
     at_export_steps: list[dict[str, Any]] = []
@@ -916,12 +2650,19 @@ def _evaluate_joined_declared_steps(
         origin = ds.get("declared_hash_origin")
         unv_for_step: list[dict[str, Any]] = []
         if isinstance(step_id, str):
-            drifted, unv_for_step = _check_declared_step_inputs(index, step_id)
+            drifted, unv_for_step = _check_declared_step_inputs(
+                step_id,
+                declared_steps_meta=declared_steps_meta,
+                repo_root=repo_root,
+                hash_cache=hash_cache,
+                yaml_cache=yaml_cache,
+            )
             if drifted:
+                primary_code = drifted[0].get("code") or "declared_input_drifted"
                 parts = ", ".join(f"{d['path']} ({d['hash_status']})" for d in drifted)
                 return {
                     "verdict": "contradiction",
-                    "code": "declared_input_drifted",
+                    "code": primary_code,
                     "message": (
                         f"declared step {step_id} producing {table_rel} has drifted "
                         f"inputs/params: {parts}"
@@ -959,10 +2700,11 @@ def _evaluate_joined_declared_steps(
     if tool_verified_unv:
         ds, unv_items = tool_verified_unv[0]
         step_id = ds.get("event_id")
+        primary_code = unv_items[0].get("code") or "declared_input_unverified"
         parts = ", ".join(f"{d['path']} ({d['hash_status']})" for d in unv_items)
         return {
             "verdict": "unverified",
-            "code": "declared_input_unverified",
+            "code": primary_code,
             "message": (
                 f"declared step {step_id} has unverified inputs ({parts}); "
                 "cannot certify output as verified"
@@ -1011,7 +2753,11 @@ def _verify_table(
     repo_root: Path,
     index: Any,
     manifest_meta: dict[str, dict[str, Any]],
+    call_meta: _CallMetadataIndex,
+    has_manifest_gap: bool,
+    declared_steps_meta: dict[str, dict[str, Any]],
     hash_cache: _FileHashCache,
+    yaml_cache: dict[str, tuple[Any, str | None]],
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
     """Verify one declared table and return ``(table_record, contradictions, unverified)``."""
     table_path, err_kind, err_detail = _inspect_contained_regular_file(raw_table, repo_root)
@@ -1059,8 +2805,9 @@ def _verify_table(
             [],
         )
 
-    disk_sha256, hash_err = hash_cache.sha256(table_path)
-    if disk_sha256 is None:
+    # Single safe, no-follow, nonblocking, identity-stable read of table bytes (P1-7).
+    disk_sha256, disk_identity, hash_err = hash_cache.sha256_with_identity(table_path)
+    if disk_sha256 is None or disk_identity is None:
         code = "table_missing" if hash_err == "missing" else "table_unreadable"
         msg = f"table {norm_table} could not be hashed ({hash_err})"
         iss = _issue("contradiction", code, norm_table, msg)
@@ -1092,37 +2839,17 @@ def _verify_table(
         )
 
     canonical_path = io_observer.canonical_spelling(index.root_real, norm_table) or norm_table
-    q = li.query_path(index, norm_table, disk=True)
-    writes = _resolve_pending_writes(index, canonical_path, list(q.get("writes") or []), disk_sha256)
+    # Record-only query: NEVER let lineage_index's disk/hash cache overrule our fresh read.
+    q = li.query_path(index, norm_table, disk=False)
+    writes = _apply_fresh_disk_status(
+        index, canonical_path, list(q.get("writes") or []), disk_sha256, disk_identity
+    )
 
     contradictions: list[dict[str, Any]] = []
     unverified: list[dict[str, Any]] = []
     verified_info: dict[str, Any] | None = None
 
-    # 1. Declared Snakemake/DVC outputs with explicit drift/failure hash_status.
-    for decl_out in q.get("declared_outputs") or []:
-        if not isinstance(decl_out, dict):
-            continue
-        hstatus = decl_out.get("hash_status")
-        if hstatus in _DECLARED_OUTPUT_DRIFT_STATUSES:
-            ev_info = decl_out.get("event") if isinstance(decl_out.get("event"), dict) else {}
-            step_id = ev_info.get("event_id")
-            msg = (
-                f"declared workflow output {norm_table} ({step_id or 'declared step'}) "
-                f"has hash_status={hstatus!r}"
-            )
-            contradictions.append(
-                _issue(
-                    "contradiction",
-                    "declared_output_drifted",
-                    norm_table,
-                    msg,
-                    hash_status=hstatus,
-                    declared_step=step_id,
-                )
-            )
-
-    # 2. Positive proof from complete observation record that bytes changed outside the record.
+    # 1. Positive proof from complete observation record that bytes changed outside the record.
     for w in writes:
         if w.get("status") == "changed-outside-record":
             msg = (
@@ -1142,7 +2869,8 @@ def _verify_table(
                 )
             )
 
-    # 3. Current observed writes (taking journal-maximal writes when identical bytes were re-run).
+    # 2. Resolve current observed writes FIRST (P2-2): a clean current observed write
+    #    matching disk_sha256 supersedes older exported `changed-since-run` declared outputs.
     current_observed = _maximal_current_writes([
         w
         for w in writes
@@ -1204,9 +2932,12 @@ def _verify_table(
                 table_rel=norm_table,
                 allowed_scripts=allowed_scripts,
                 repo_root=repo_root,
-                index=index,
                 manifest_meta=manifest_meta,
+                call_meta=call_meta,
+                has_manifest_gap=has_manifest_gap,
+                declared_steps_meta=declared_steps_meta,
                 hash_cache=hash_cache,
+                yaml_cache=yaml_cache,
             )
             if outcome["verdict"] == "verified":
                 verified_info = {**outcome, "call": w.get("call")}
@@ -1238,19 +2969,39 @@ def _verify_table(
         else:
             events = [ev for ev in (w.get("events") or []) if isinstance(ev, dict)]
             if not events:
-                msg = (
-                    f"sole observed Bash write to {norm_table} (call {w.get('call') or '?'}) "
-                    "has no linked manifest script event (e.g. inline variable or unconsolidated session)"
-                )
-                unverified.append(
-                    _issue(
-                        "unverified",
-                        "unattributed_bash_write",
-                        norm_table,
-                        msg,
-                        call=w.get("call"),
+                counts = call_meta.lookup(w.get("call"), w.get("observation_id"))
+                if (
+                    counts["data_command_count"] > 0
+                    or counts["skip_count"] > 0
+                    or counts["has_stages_not_recorded"]
+                ):
+                    msg = (
+                        f"observed Bash call {w.get('call') or '?'} writing {norm_table} "
+                        "has non-isolated data commands/skips/unrecorded stages"
                     )
-                )
+                    unverified.append(
+                        _issue(
+                            "unverified",
+                            "compound_or_unisolated_shell_call",
+                            norm_table,
+                            msg,
+                            call=w.get("call"),
+                        )
+                    )
+                else:
+                    msg = (
+                        f"sole observed Bash write to {norm_table} (call {w.get('call') or '?'}) "
+                        "has no linked manifest script event (e.g. inline variable or unconsolidated session)"
+                    )
+                    unverified.append(
+                        _issue(
+                            "unverified",
+                            "unattributed_bash_write",
+                            norm_table,
+                            msg,
+                            call=w.get("call"),
+                        )
+                    )
             elif len(events) == 1:
                 ev_res = _evaluate_script_event(
                     events[0],
@@ -1259,6 +3010,8 @@ def _verify_table(
                     allowed_scripts=allowed_scripts,
                     repo_root=repo_root,
                     manifest_meta=manifest_meta,
+                    call_meta=call_meta,
+                    has_manifest_gap=has_manifest_gap,
                     hash_cache=hash_cache,
                 )
                 if ev_res["verdict"] == "verified":
@@ -1287,68 +3040,70 @@ def _verify_table(
                             call=w.get("call"),
                             event_id=ev_res.get("event_id"),
                             script=ev_res.get("script"),
+                            reasons=ev_res.get("reasons"),
                         )
                     )
             else:
-                # Multiple manifest events share one Bash call (e.g. `python a.py && python b.py`).
-                per_ev = [
-                    _evaluate_script_event(
-                        ev,
-                        write=w,
-                        table_rel=norm_table,
-                        allowed_scripts=allowed_scripts,
-                        repo_root=repo_root,
-                        manifest_meta=manifest_meta,
-                        hash_cache=hash_cache,
+                # Multiple manifest events share one Bash call (action_count > 1 / compound call):
+                # cannot attribute the write to a sole isolated script (P1-4).
+                msg = (
+                    f"observed Bash call {w.get('call') or '?'} writing {norm_table} "
+                    f"contains {len(events)} manifest events; cannot isolate sole producing script"
+                )
+                unverified.append(
+                    _issue(
+                        "unverified",
+                        "compound_or_unisolated_shell_call",
+                        norm_table,
+                        msg,
+                        call=w.get("call"),
                     )
-                    for ev in events
-                ]
-                if all(r["verdict"] == "verified" for r in per_ev):
-                    scripts = [r["script"] for r in per_ev if r.get("script")]
-                    verified_info = {
-                        "verdict": "verified",
-                        "code": "observed_sole_multi_script_verified",
-                        "message": (
-                            f"sole observed current write to {norm_table} by declared scripts "
-                            f"{', '.join(scripts)} (all script_sha256 values match disk)"
-                        ),
-                        "script": scripts[0] if len(scripts) == 1 else None,
-                        "scripts": scripts,
-                        "call": w.get("call"),
-                    }
-                elif all(r["verdict"] == "contradiction" for r in per_ev):
-                    all_undeclared = all(r["code"] == "undeclared_observed_producer" for r in per_ev)
-                    code = "undeclared_observed_producer" if all_undeclared else "producer_script_drifted"
-                    scripts = [r["script"] for r in per_ev if r.get("script")]
-                    msg = (
-                        f"all {len(per_ev)} script events in sole observed call "
-                        f"{w.get('call') or '?'} writing {norm_table} failed verification "
-                        f"({', '.join(scripts)})"
-                    )
-                    contradictions.append(
-                        _issue("contradiction", code, norm_table, msg, call=w.get("call"), scripts=scripts)
-                    )
-                else:
-                    msg = (
-                        f"sole observed Bash call {w.get('call') or '?'} writing {norm_table} "
-                        f"ran {len(per_ev)} events with mixed provenance; cannot isolate producer"
-                    )
-                    unverified.append(
-                        _issue(
-                            "unverified",
-                            "multi_event_bash_write",
-                            norm_table,
-                            msg,
-                            call=w.get("call"),
-                        )
-                    )
+                )
     else:
-        # No current observed write. Evaluate standalone declared workflow writes if present.
+        # 3. No current observed write accounts for the fresh disk bytes.
+        #    Evaluate declared workflow outputs/writes carefully.
         declared_writes = [
             w for w in writes if w.get("evidence") == "declared" and w.get("action") == "written"
         ]
         observed_writes = [w for w in writes if w.get("evidence") == "observed"]
         inferred_writes = [w for w in writes if w.get("evidence") == "inferred"]
+
+        # Any non-superseded observed write matching disk_sha256 (or with unknown hash)
+        # prevents an older exported `changed-since-run` declared output from asserting
+        # a false contradiction when ordering is unproven (P2-2).
+        ambiguous_matching_observed = [
+            ow
+            for ow in observed_writes
+            if (ow.get("record") or {}).get("status") not in ("superseded", "superseded-unverified")
+            and ow.get("action") == "written"
+            and (ow.get("sha256") == disk_sha256 or ow.get("sha256") is None)
+        ]
+
+        # Declared Snakemake/DVC outputs with explicit drift/failure hash_status.
+        if not ambiguous_matching_observed:
+            for decl_out in q.get("declared_outputs") or []:
+                if not isinstance(decl_out, dict):
+                    continue
+                hstatus = decl_out.get("hash_status")
+                if hstatus in _DECLARED_OUTPUT_DRIFT_STATUSES:
+                    ev_info = (
+                        decl_out.get("event") if isinstance(decl_out.get("event"), dict) else {}
+                    )
+                    step_id = ev_info.get("event_id")
+                    msg = (
+                        f"declared workflow output {norm_table} ({step_id or 'declared step'}) "
+                        f"has hash_status={hstatus!r}"
+                    )
+                    contradictions.append(
+                        _issue(
+                            "contradiction",
+                            "declared_output_drifted",
+                            norm_table,
+                            msg,
+                            hash_status=hstatus,
+                            declared_step=step_id,
+                        )
+                    )
 
         # Any non-superseded observed write with different bytes (or a deletion, or a direct edit)
         # prevents a standalone declared write from proving it wasn't superseded or manually edited.
@@ -1372,7 +3127,7 @@ def _verify_table(
             and dw.get("status") not in ("superseded", "superseded-unverified")
         ]
 
-        if matching_tool_verified:
+        if matching_tool_verified and not contradictions:
             if conflicting_observed:
                 msg = (
                     f"declared-tool-verified output {norm_table} matches disk, but an unordered "
@@ -1398,11 +3153,18 @@ def _verify_table(
                     drifted_all: list[dict[str, Any]] = []
                     unv_all: list[dict[str, Any]] = []
                     for sid in step_ids:
-                        dr, uv = _check_declared_step_inputs(index, sid)
+                        dr, uv = _check_declared_step_inputs(
+                            sid,
+                            declared_steps_meta=declared_steps_meta,
+                            repo_root=repo_root,
+                            hash_cache=hash_cache,
+                            yaml_cache=yaml_cache,
+                        )
                         drifted_all.extend(dr)
                         unv_all.extend(uv)
                     step_label = step_ids[0] if step_ids else "declared step"
                     if drifted_all:
+                        primary_code = drifted_all[0].get("code") or "declared_input_drifted"
                         parts = ", ".join(
                             f"{d['path']} ({d['hash_status']})" for d in drifted_all
                         )
@@ -1413,7 +3175,7 @@ def _verify_table(
                         contradictions.append(
                             _issue(
                                 "contradiction",
-                                "declared_input_drifted",
+                                primary_code,
                                 norm_table,
                                 msg,
                                 declared_step=step_label,
@@ -1421,10 +3183,11 @@ def _verify_table(
                             )
                         )
                     elif unv_all:
+                        primary_code = unv_all[0].get("code") or "declared_input_unverified"
                         parts = ", ".join(f"{d['path']} ({d['hash_status']})" for d in unv_all)
                         step_unverified = _issue(
                             "unverified",
-                            "declared_input_unverified",
+                            primary_code,
                             norm_table,
                             f"declared step {step_label} has unverified inputs ({parts})",
                             declared_step=step_label,
@@ -1560,7 +3323,7 @@ def _verify_table(
 
 
 # ---------------------------------------------------------------------------
-# Report-value binding verification (check_report_values integration)
+# Report-value binding verification (check_report_values integration, P2-3)
 # ---------------------------------------------------------------------------
 
 
@@ -1637,22 +3400,93 @@ def _discover_value_file_candidates(
     return candidates
 
 
-def _entry_matches_tables(entry: Any, tables_norm: set[str]) -> bool:
-    """Return True if a registered value entry references any path in ``tables_norm``."""
-    if not isinstance(entry, dict) or not tables_norm:
+def _build_table_match_keys(
+    tables_norm: set[str],
+    repo_root: Path,
+    root_real: str,
+) -> tuple[set[str], set[tuple[int, int]]]:
+    """Build ``(path_keys, dev_ino_keys)`` for alias-safe matching against ``tables_norm``."""
+    path_keys: set[str] = set()
+    dev_ino_keys: set[tuple[int, int]] = set()
+    for rel in tables_norm:
+        path_keys.add(rel)
+        full, err_kind, _ = _inspect_contained_regular_file(rel, repo_root)
+        if err_kind is not None or full is None:
+            continue
+        spelled = io_observer.canonical_spelling(root_real, rel)
+        if spelled:
+            spelled_norm = _normalize_repo_rel_posix(spelled)
+            if spelled_norm:
+                path_keys.add(spelled_norm)
+        try:
+            st = os.lstat(full)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+            dev_ino_keys.add((st.st_dev, st.st_ino))
+    return path_keys, dev_ino_keys
+
+
+def _source_path_matches_tables(
+    raw_src_path: Any,
+    path_keys: set[str],
+    dev_ino_keys: set[tuple[int, int]],
+    repo_root: Path,
+    root_real: str,
+    probe_cache: dict[str, tuple[str | None, tuple[int, int] | None]],
+) -> bool:
+    sp = _normalize_repo_rel_posix(raw_src_path)
+    if not sp:
+        return False
+    if sp in path_keys:
+        return True
+    if sp not in probe_cache:
+        full, err_kind, _ = _inspect_contained_regular_file(sp, repo_root)
+        if err_kind is None and full is not None:
+            spelled = io_observer.canonical_spelling(root_real, sp)
+            spelled_norm = _normalize_repo_rel_posix(spelled) if spelled else None
+            dev_ino: tuple[int, int] | None = None
+            try:
+                st = os.lstat(full)
+                if stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+                    dev_ino = (st.st_dev, st.st_ino)
+            except OSError:
+                dev_ino = None
+            probe_cache[sp] = (spelled_norm, dev_ino)
+        else:
+            probe_cache[sp] = (None, None)
+    spelled_norm, dev_ino = probe_cache[sp]
+    if spelled_norm is not None and spelled_norm in path_keys:
+        return True
+    if dev_ino is not None and dev_ino in dev_ino_keys:
+        return True
+    return False
+
+
+def _entry_matches_tables(
+    entry: Any,
+    path_keys: set[str],
+    dev_ino_keys: set[tuple[int, int]],
+    repo_root: Path,
+    root_real: str,
+    probe_cache: dict[str, tuple[str | None, tuple[int, int] | None]],
+) -> bool:
+    """Return True if a registered value entry references any table in ``path_keys``/``dev_ino_keys``."""
+    if not isinstance(entry, dict) or (not path_keys and not dev_ino_keys):
         return False
     source = entry.get("source")
     if isinstance(source, dict):
-        sp = _normalize_repo_rel_posix(source.get("path"))
-        if sp and sp in tables_norm:
+        if _source_path_matches_tables(
+            source.get("path"), path_keys, dev_ino_keys, repo_root, root_real, probe_cache
+        ):
             return True
     sources = entry.get("sources")
     if isinstance(sources, list):
         for item in sources:
-            if isinstance(item, dict):
-                sp = _normalize_repo_rel_posix(item.get("path"))
-                if sp and sp in tables_norm:
-                    return True
+            if isinstance(item, dict) and _source_path_matches_tables(
+                item.get("path"), path_keys, dev_ino_keys, repo_root, root_real, probe_cache
+            ):
+                return True
     return False
 
 
@@ -1678,6 +3512,58 @@ def _load_value_file_cached(
     res = (entries, None)
     cache[path] = res
     return res
+
+
+def discover_claim_value_files(
+    claim: Any,
+    ledger: Any,
+    repo_root: Path,
+) -> list[str]:
+    """Return sorted unique repo-relative paths of existing contained regular value files for ``claim``.
+
+    Includes explicit ``claim.value_files`` (when existing contained regular files) plus
+    auto-discovered standard Mycelium value files containing at least one entry matching
+    ``claim.tables`` via normalized path, canonical spelling, or contained ``(st_dev, st_ino)``.
+    """
+    root = Path(os.path.abspath(repo_root))
+    root_real = os.path.realpath(root)
+    discovered: set[str] = set()
+
+    raw_vfs = getattr(claim, "value_files", None)
+    if isinstance(raw_vfs, (list, tuple)):
+        for raw_vf in raw_vfs:
+            norm_vf = _normalize_repo_rel_posix(raw_vf)
+            if not norm_vf:
+                continue
+            vf_path, err_kind, _ = _inspect_contained_regular_file(norm_vf, root)
+            if err_kind is None and vf_path is not None:
+                discovered.add(norm_vf)
+
+    claim_tables_norm = {
+        norm
+        for raw_t in (getattr(claim, "tables", ()) or ())
+        if (norm := _normalize_repo_rel_posix(raw_t))
+    }
+    if claim_tables_norm:
+        path_keys, dev_ino_keys = _build_table_match_keys(claim_tables_norm, root, root_real)
+        probe_cache: dict[str, tuple[str | None, tuple[int, int] | None]] = {}
+        value_file_cache: dict[Path, tuple[list[Any] | None, str | None]] = {}
+        for cand in _discover_value_file_candidates(claim, ledger, path_keys):
+            if cand in discovered:
+                continue
+            vf_path, err_kind, _ = _inspect_contained_regular_file(cand, root)
+            if err_kind is not None or vf_path is None:
+                continue
+            entries, parse_err = _load_value_file_cached(vf_path, value_file_cache)
+            if parse_err is not None or entries is None:
+                continue
+            if any(
+                _entry_matches_tables(e, path_keys, dev_ino_keys, root, root_real, probe_cache)
+                for e in entries
+            ):
+                discovered.add(cand)
+
+    return sorted(discovered)
 
 
 def _map_crv_findings(
@@ -1720,7 +3606,9 @@ def _verify_value_bindings(
     claim_tables_norm: set[str],
     explicit_value_files: list[str],
     repo_root: Path,
+    root_real: str,
     value_file_cache: dict[Path, tuple[list[Any] | None, str | None]],
+    source_probe_cache: dict[str, tuple[str | None, tuple[int, int] | None]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Verify explicit and auto-discovered report-value files for ``claim``."""
     bindings: list[dict[str, Any]] = []
@@ -1754,7 +3642,11 @@ def _verify_value_bindings(
 
         entries, parse_err = _load_value_file_cached(vf_path, value_file_cache)
         if parse_err is not None or entries is None:
-            code = "value_file_unreadable" if (parse_err or "").startswith("unreadable:") else "value_file_invalid"
+            code = (
+                "value_file_unreadable"
+                if (parse_err or "").startswith("unreadable:")
+                else "value_file_invalid"
+            )
             msg = f"explicit value_file {label} could not be loaded ({parse_err})"
             contradictions.append(_issue("contradiction", code, label, msg, value_file=label))
             bindings.append({
@@ -1781,7 +3673,8 @@ def _verify_value_bindings(
 
     # Auto-discover standard value files only when the claim has tables to match against.
     if claim_tables_norm:
-        for cand in _discover_value_file_candidates(claim, ledger, claim_tables_norm):
+        path_keys, dev_ino_keys = _build_table_match_keys(claim_tables_norm, repo_root, root_real)
+        for cand in _discover_value_file_candidates(claim, ledger, path_keys):
             if cand in seen_explicit:
                 continue
             vf_path, err_kind, _err_detail = _inspect_contained_regular_file(cand, repo_root)
@@ -1798,11 +3691,19 @@ def _verify_value_bindings(
                     "discovery": "auto",
                     "status": "unverified",
                     "checked_entries": 0,
-                    "findings": [{"code": "value_file_malformed", "severity": "warning", "message": msg}],
+                    "findings": [
+                        {"code": "value_file_malformed", "severity": "warning", "message": msg}
+                    ],
                 })
                 continue
 
-            matched = [e for e in entries if _entry_matches_tables(e, claim_tables_norm)]
+            matched = [
+                e
+                for e in entries
+                if _entry_matches_tables(
+                    e, path_keys, dev_ino_keys, repo_root, root_real, source_probe_cache
+                )
+            ]
             if not matched:
                 continue
             findings = crv.check_numbers(matched, repo_root, explain=False)
@@ -1841,18 +3742,23 @@ def verify_ledger_provenance(
     *,
     order: list[str] | None = None,
     default_mode: str = "advisory",
+    override_mode: str | None = None,
     claim_modes: dict[str, str] | None = None,
     value_files_by_claim: dict[str, list[str]] | None = None,
     state_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Mechanically verify table provenance and report-value bindings for ``ledger``.
 
-    100% read-only: loads ``lineage_index`` with ``write=False`` and never creates
-    or modifies ``.mycelium/`` cache files.
+    100% read-only: builds an in-memory lineage index safely without reading or writing
+    ``.mycelium/lineage/`` cache files or ``.mycelium/io/hash-cache.marshal``.
     """
     if default_mode not in PROVENANCE_MODES:
         raise ValueError(
             f"Invalid default_mode {default_mode!r}; expected one of {PROVENANCE_MODES}"
+        )
+    if override_mode is not None and override_mode not in PROVENANCE_MODES:
+        raise ValueError(
+            f"Invalid override_mode {override_mode!r}; expected one of {PROVENANCE_MODES}"
         )
     if claim_modes:
         for cid, mode in claim_modes.items():
@@ -1863,6 +3769,7 @@ def verify_ledger_provenance(
                 )
 
     root = Path(os.path.abspath(repo_root))
+    root_real = os.path.realpath(root)
     cmap = _claim_map(ledger)
     if order is None:
         eval_order = _topological_order(ledger)
@@ -1873,16 +3780,26 @@ def verify_ledger_provenance(
                 raise ValueError(f"Unknown claim id in order: {cid!r}")
 
     index: Any = None
+    manifest_meta: dict[str, dict[str, Any]] = {}
+    call_meta = _CallMetadataIndex()
+    declared_steps_meta: dict[str, dict[str, Any]] = {}
+    has_manifest_gap = False
     try:
-        index = li.load(root, state_dir=state_dir, write=False)
+        snapshot = _build_safe_index_readonly(root, state_dir=state_dir)
+        index = snapshot.index
+        manifest_meta = snapshot.manifest_meta
+        call_meta = snapshot.call_meta
+        declared_steps_meta = snapshot.declared_steps_meta
+        has_manifest_gap = snapshot.has_manifest_gap
         coverage: dict[str, Any] = li._coverage(index)
     except Exception as exc:  # noqa: BLE001
         index = None
         coverage = {"error": f"{type(exc).__name__}: {exc}"}
 
-    manifest_meta = _load_manifest_action_metadata(root)
     hash_cache = _FileHashCache()
+    yaml_cache: dict[str, tuple[Any, str | None]] = {}
     value_file_cache: dict[Path, tuple[list[Any] | None, str | None]] = {}
+    source_probe_cache: dict[str, tuple[str | None, tuple[int, int] | None]] = {}
 
     claims_out: dict[str, dict[str, Any]] = {}
     status_counts = {
@@ -1896,7 +3813,9 @@ def verify_ledger_provenance(
 
     for cid in eval_order:
         claim = cmap[cid]
-        if claim_modes is not None and cid in claim_modes:
+        if override_mode is not None:
+            eff_mode = override_mode
+        elif claim_modes is not None and cid in claim_modes:
             eff_mode = claim_modes[cid]
         else:
             raw_claim_mode = getattr(claim, "provenance_mode", None)
@@ -1952,7 +3871,11 @@ def verify_ledger_provenance(
                 repo_root=root,
                 index=index,
                 manifest_meta=manifest_meta,
+                call_meta=call_meta,
+                has_manifest_gap=has_manifest_gap,
+                declared_steps_meta=declared_steps_meta,
                 hash_cache=hash_cache,
+                yaml_cache=yaml_cache,
             )
             table_records.append(t_rec)
             contradictions.extend(t_contra)
@@ -1964,7 +3887,9 @@ def verify_ledger_provenance(
             claim_tables_norm=claim_tables_norm,
             explicit_value_files=explicit_vfs,
             repo_root=root,
+            root_real=root_real,
             value_file_cache=value_file_cache,
+            source_probe_cache=source_probe_cache,
         )
         contradictions.extend(v_contra)
         unverified.extend(v_unv)
@@ -2004,8 +3929,9 @@ def verify_ledger_provenance(
         total_contradictions += len(contradictions)
         total_unverified += len(unverified)
 
+    effective_default_mode = override_mode if override_mode is not None else default_mode
     return {
-        "default_mode": default_mode,
+        "default_mode": effective_default_mode,
         "coverage": coverage,
         "claims": claims_out,
         "summary": {

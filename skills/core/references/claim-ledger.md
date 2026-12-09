@@ -100,34 +100,44 @@ and evaluates deterministically to one of five effective states:
   existing ledgers keep byte-identical hashes) and checked for containment,
   symlink safety, and post-review mtime freshness. Run
   `claim_ledger.py run-checks --write` to execute declared checks (without
-  `shell=True`, isolated temp pytest cache, `PYTHONDONTWRITEBYTECODE=1`) and
-  persist snapshot-bound receipts under `check_receipts` recording exit codes,
-  counts, output hashes, and pre/post artifact stability (a check that mutates a
-  tracked artifact or runs 0 passing tests fails closed as `mutated`/`failed`).
-  Opt-in enforcement via `verification.check_receipts` (`"advisory"` default vs
-  `"required"`, at ledger or claim level): in `"advisory"` mode missing/stale
-  receipts warn while an actively failing or mutating receipt on the current
-  `evidence_hash` blocks clearance and crystallization; in `"required"` mode a
-  fresh passing receipt matching `evidence_hash` is mandatory.
+  `shell=True`, isolated temp pytest cache & JUnit XML result capture,
+  `PYTHONDONTWRITEBYTECODE=1`, isolated process-group teardown, and full
+  transitive artifact + ledger SHA-256/`lstat` identity snapshotting so checks
+  that temporarily modify and restore evidence or run zero passing tests fail
+  closed as `mutated`/`failed`). Receipts stored under `check_receipts` require
+  the full runner-specific schema and positive pass counts for pytest/unittest;
+  because `.living/claims.json` is an editable project file, receipts are
+  snapshot-bound execution records (like `cleared_hash`), not cryptographic
+  anti-forgery attestations — re-run `claim_ledger.py run-checks` directly when
+  independent re-execution is needed. Opt-in enforcement via
+  `verification.check_receipts` (`"advisory"` default vs `"required"`, at ledger
+  or claim level): in `"advisory"` mode missing/stale receipts warn while an
+  actively failing or mutating receipt on the current `evidence_hash` blocks
+  clearance and crystallization; in `"required"` mode a fresh passing receipt
+  matching `evidence_hash` is mandatory.
 - **Read-only mechanical provenance & report-value verification (`verify`):**
   `claim_ledger.py verify` (and opt-in `verification.provenance`, at ledger or
-  claim level) cross-checks each claim's `tables` against Mycelium's read-only
-  `lineage_index.py` (`.living/log/data-lineage/*.json`, `.mycelium/io/obs/`,
-  and Snakemake/DVC `.living/log/declared-steps/`) and its linked `numbers.json`
-  / `.manifest.json` values (`depends_on.value_files` or auto-discovered value
-  files) via `check_report_values.py`, strictly separating three verdicts:
-  `verified` (sole isolated observed write by a declared transitive script whose
-  `script_sha256` matches disk, or tool-verified Snakemake/DVC `matches-run`
-  output, plus fresh linked report values), `unverified` (incomplete/lossy
-  records such as missing observation stores, unattributed inline-variable shell
-  commands, overlapping/background runs, legacy manifests without
-  `script_sha256`, or `declared-at-export` — never misclassified as a
-  contradiction), and `contradiction` (positive proof of drift or mismatch:
-  `stale-value`, `changed-outside-record`, undeclared sole observed producer,
+  claim level) cross-checks each claim's `tables` against freshly read,
+  symlink-safe, non-blocking lineage sources (`.living/log/data-lineage/*.json`,
+  `.mycelium/io/obs/`, and Snakemake/DVC `.living/log/declared-steps/`, bypassing
+  any cached index) and its linked `numbers.json` / `.manifest.json` values
+  (`depends_on.value_files` or auto-discovered value files, matched across
+  filesystem case aliases and pinned into review snapshots under opt-in
+  enforcement) via `check_report_values.py`, strictly separating three verdicts:
+  `verified` (sole isolated single-stage observed write by a declared transitive
+  script whose execution-bound `script_sha256` matches disk, or tool-verified
+  Snakemake/DVC `matches-run` output whose inputs and parameters still match on
+  disk, plus fresh linked report values), `unverified` (incomplete/lossy records
+  such as missing observation stores, compound/truncated shell calls, Stop-backfilled
+  or legacy script digests of unknown origin, overlapping/background runs, or
+  `declared-at-export` — never misclassified as a contradiction), and
+  `contradiction` (positive proof of drift or mismatch: `stale-value`,
+  `changed-outside-record`, undeclared isolated observed producer,
   `producer_script_drifted`, direct file-edit overwrite of a table, or drifted
-  declared workflow output/input). Modes: `"advisory"` (default, surfaces
-  contradictions without blocking), `"no-contradictions"` (blocks positive
-  contradictions while keeping `unverified` visible as flags), and `"strict"`
+  declared workflow output/input/parameter). Modes: `"advisory"` (default,
+  surfaces contradictions without blocking), `"no-contradictions"` (blocks
+  positive contradictions while keeping `unverified` visible as flags in
+  `check`, `plan-review`, `gate-crystallize`, and `verify`), and `"strict"`
   (requires full mechanical `verified` proof).
 - **Non-blocking missing-edge & lineage warning floor:** `check`, `plan-review`,
   and `gate-crystallize` scan declared Python `scripts`/`checks` via `ast` for

@@ -21,10 +21,12 @@ import claim_ledger as cl  # noqa: E402
 import claim_provenance_verifier as cpv  # noqa: E402
 import export_declared_steps as eds  # noqa: E402
 import extract_data_lineage as stop  # noqa: E402
+import extract_data_lineage_event as hook_ev  # noqa: E402
 import io_observer as io  # noqa: E402
 import lineage_index as li  # noqa: E402
 
 JID = "j" * 32
+_UNSET = object()
 
 
 def sha_bytes(data: bytes) -> str:
@@ -188,6 +190,7 @@ def make_action(
     *,
     script: str | None,
     script_sha256: str | None = None,
+    script_sha256_origin: Any = _UNSET,
     outputs: list[tuple[str, str]] = (),
     inputs: list[tuple[str, str]] = (),
     **extra: Any,
@@ -211,6 +214,11 @@ def make_action(
             for p, h in outputs
         ],
     }
+    if script_sha256_origin is _UNSET:
+        if script_sha256 is not None:
+            rec["script_sha256_origin"] = "hook-post"
+    elif script_sha256_origin is not None:
+        rec["script_sha256_origin"] = script_sha256_origin
     rec.update(extra)
     return rec
 
@@ -903,12 +911,11 @@ def test_multi_event_bash_call_all_verified_all_bad_or_mixed(repo: Path) -> None
         ]
     )
     res = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
-    assert res["claims"]["C_OK"]["status"] == "verified"
-    assert res["claims"]["C_BAD"]["status"] == "contradiction"
-    assert res["claims"]["C_BAD"]["contradictions"][0]["code"] == "undeclared_observed_producer"
-    assert res["claims"]["C_MIX"]["status"] == "unverified"
-    assert res["claims"]["C_MIX"]["unverified"][0]["code"] == "multi_event_bash_write"
-    assert res["claims"]["C_MIX"]["blocking_reasons"] == []
+    for cid in ("C_OK", "C_BAD", "C_MIX"):
+        assert res["claims"][cid]["status"] == "unverified", cid
+        assert res["claims"][cid]["contradictions"] == [], cid
+        assert res["claims"][cid]["unverified"][0]["code"] == "compound_or_unisolated_shell_call", cid
+        assert res["claims"][cid]["blocking_reasons"] == [], cid
 
 
 # ---------------------------------------------------------------------------
@@ -1345,7 +1352,7 @@ def test_graceful_degradation_when_lineage_index_load_raises(
     def _boom(*args: Any, **kwargs: Any) -> Any:
         raise RuntimeError("corrupt index")
 
-    monkeypatch.setattr(li, "load", _boom)
+    monkeypatch.setattr(cpv, "_build_safe_index_readonly", _boom)
     ledger = cl.ClaimLedger(
         claims=[
             cl.Claim(id="C_PRESENT", title="Present with stale number", tables=["outputs/present.csv"]),
@@ -1622,3 +1629,733 @@ def test_duck_typed_claim_attributes_and_explicit_override_precedence(repo: Path
     assert res_override["claims"]["C1"]["mode"] == "advisory"
     assert res_override["claims"]["C1"]["status"] == "not_applicable"
 
+
+
+# ---------------------------------------------------------------------------
+# 10. Adversarial hardening tests (Codex review P1-4, P1-5, P1-6, P1-7, P2-1..5a)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("bash_cmd", "expected"),
+    [
+        ("python3 scripts/run.py", True),
+        ("OMP_NUM_THREADS=2 python3 scripts/run.py --seed 3", True),
+        ("cd analysis/demo && python3 scripts/run.py", True),
+        ("cd -P -- analysis/demo && python3 scripts/run.py --label <v>", True),
+        ("cd -L 'analysis/my demo' && python3 scripts/run.py", True),
+        ("cd <v> && python3 scripts/run.py --token <redacted> <comment>", True),
+        ("python3 scripts/run.py --msg 'a > b && c; d | e'", True),
+        ('python3 scripts/run.py --msg "a > b && c; d | e"', True),
+        ('python3 scripts/run.py "\\$(literal)" "\\`literal\\`"', True),
+        ("python3 scripts/run.py $'hello'", True),
+        ("python3 declared.py $'\\'' && echo hack > table.csv #'", False),
+        (None, False),
+        ("", False),
+        ("   ", False),
+        (123, False),
+        ("python3 declared.py && echo hack > table.csv", False),
+        ("python3 declared.py && python3 other.py", False),
+        ("cd a && cd b && python3 run.py", False),
+        ("python3 declared.py > table.csv", False),
+        ("python3 declared.py >> table.csv", False),
+        ("python3 declared.py >| table.csv", False),
+        ("python3 declared.py 1> table.csv", False),
+        ("python3 declared.py 2> err.log", False),
+        ("python3 declared.py &> out.log", False),
+        ("python3 declared.py > <v>", False),
+        ("python3 declared.py ><v>", False),
+        ("python3 declared.py <v>table.csv", False),
+        ("python3 declared.py | tee table.csv", False),
+        ("python3 declared.py || echo hack", False),
+        ("python3 declared.py ; echo hack", False),
+        ("python3 declared.py &", False),
+        ("python3 declared.py\necho hack", False),
+        ("python3 declared.py $(echo hack)", False),
+        ('python3 declared.py "$(echo hack > table.csv)"', False),
+        ("python3 declared.py `echo hack`", False),
+        ('python3 declared.py "`echo hack`"', False),
+        ("python3 declared.py <(cat x)", False),
+        ("python3 declared.py >(cat > table.csv)", False),
+        ("(python3 declared.py)", False),
+        ("{ python3 declared.py; }", False),
+        ("cd && python3 scripts/run.py", False),
+        ("cd a b && python3 scripts/run.py", False),
+        ("VAR=1 cd analysis/demo && python3 scripts/run.py", False),
+        ("cd analysis/demo < /dev/null && python3 scripts/run.py", False),
+        ("cd -x analysis/demo && python3 scripts/run.py", False),
+        ("python3 scripts/run.py 'unclosed", False),
+    ],
+)
+def test_p1_4_is_isolated_single_script_cmd_matrix(bash_cmd: Any, expected: bool) -> None:
+    assert cpv._is_isolated_single_script_cmd(bash_cmd) is expected
+
+
+def test_p1_4_compound_or_unisolated_shell_calls_never_verify_or_false_contradict(repo: Path) -> None:
+    _, decl_sha = write_file(repo, "analysis/demo/scripts/declared.py", "x = 1\n")
+    _, rogue_sha = write_file(repo, "analysis/demo/scripts/rogue.py", "x = 2\n")
+    _, t_compound_sha = write_file(repo, "analysis/demo/outputs/compound.csv", "hack\n")
+    _, t_rogue_comp_sha = write_file(repo, "analysis/demo/outputs/rogue_compound.csv", "hack\n")
+    _, t_snr_sha = write_file(repo, "analysis/demo/outputs/snr.csv", "snr\n")
+    _, t_dc_sha = write_file(repo, "analysis/demo/outputs/dc.csv", "dc\n")
+    _, t_skip_sha = write_file(repo, "analysis/demo/outputs/skip.csv", "skip\n")
+    _, t_null_sha = write_file(repo, "analysis/demo/outputs/null_cmd.csv", "null\n")
+    _, t_cd_sha = write_file(repo, "analysis/demo/outputs/cd_clean.csv", "clean\n")
+
+    write_store(
+        repo,
+        [
+            make_obs(repo, "c1", created=[("analysis/demo/outputs/compound.csv", t_compound_sha)], pre=1, post=2),
+            make_obs(repo, "c2", created=[("analysis/demo/outputs/rogue_compound.csv", t_rogue_comp_sha)], pre=3, post=4),
+            make_obs(repo, "c3", created=[("analysis/demo/outputs/snr.csv", t_snr_sha)], pre=5, post=6),
+            make_obs(repo, "c4", created=[("analysis/demo/outputs/dc.csv", t_dc_sha)], pre=7, post=8),
+            make_obs(repo, "c5", created=[("analysis/demo/outputs/skip.csv", t_skip_sha)], pre=9, post=10),
+            make_obs(repo, "c6", created=[("analysis/demo/outputs/null_cmd.csv", t_null_sha)], pre=11, post=12),
+            make_obs(repo, "c7", created=[("analysis/demo/outputs/cd_clean.csv", t_cd_sha)], pre=13, post=14),
+        ],
+    )
+    write_manifest(
+        repo,
+        "m1",
+        actions=[
+            # (a) Compound command with unrecorded echo redirection (declared script -> must NOT verify).
+            make_action(
+                repo,
+                "e1",
+                "c1",
+                script="analysis/demo/scripts/declared.py",
+                script_sha256=decl_sha,
+                bash_cmd="python3 analysis/demo/scripts/declared.py && echo hack > analysis/demo/outputs/compound.csv",
+            ),
+            # (a2) Compound command with undeclared script -> must NOT false-contradict either!
+            make_action(
+                repo,
+                "e2",
+                "c2",
+                script="analysis/demo/scripts/rogue.py",
+                script_sha256=rogue_sha,
+                bash_cmd="python3 analysis/demo/scripts/rogue.py && echo hack > analysis/demo/outputs/rogue_compound.csv",
+            ),
+            # (b) stages_not_recorded > 0 on a single-looking action.
+            make_action(
+                repo,
+                "e3",
+                "c3",
+                script="analysis/demo/scripts/declared.py",
+                script_sha256=decl_sha,
+                stages_not_recorded=2,
+            ),
+            # (c1) Action sharing observation_id with a data_command.
+            make_action(
+                repo,
+                "e4",
+                "c4",
+                script="analysis/demo/scripts/declared.py",
+                script_sha256=decl_sha,
+            ),
+            # (c2) Action sharing observation_id with a skipped entry (legacy sessionless skip).
+            make_action(
+                repo,
+                "e5",
+                "c5",
+                script="analysis/demo/scripts/declared.py",
+                script_sha256=decl_sha,
+            ),
+            # (d) Missing/null bash_cmd.
+            make_action(
+                repo,
+                "e6",
+                "c6",
+                script="analysis/demo/scripts/declared.py",
+                script_sha256=decl_sha,
+                bash_cmd=None,
+            ),
+            # (e) Clean `cd analysis/demo && python3 scripts/run.py` MUST still verify!
+            make_action(
+                repo,
+                "e7",
+                "c7",
+                script="analysis/demo/scripts/declared.py",
+                script_sha256=decl_sha,
+                bash_cmd="cd analysis/demo && python3 scripts/declared.py",
+            ),
+        ],
+        data_commands=[
+            {
+                "ts": "2026-12-01T10:00:07Z",
+                "event_id": "dc4",
+                "host": "claude",
+                "host_session_id": "s1",
+                "repo_root": str(repo),
+                "observation_id": "claude:c4",
+                "signals": ["shell-io"],
+                "bash_cmd": "cp x analysis/demo/outputs/dc.csv",
+            }
+        ],
+        skipped=[
+            {
+                "ts": "2026-12-01T10:00:09Z",
+                "skip_reason": "unreadable_script",
+                "observation_id": "claude:c5",
+            }
+        ],
+    )
+
+    ledger = cl.ClaimLedger(
+        claims=[
+            cl.Claim(id="C_COMP", title="Compound declared", scripts=["analysis/demo/scripts/declared.py"], tables=["analysis/demo/outputs/compound.csv"]),
+            cl.Claim(id="C_ROGUE_COMP", title="Compound rogue", scripts=["analysis/demo/scripts/declared.py"], tables=["analysis/demo/outputs/rogue_compound.csv"]),
+            cl.Claim(id="C_SNR", title="Stages not recorded", scripts=["analysis/demo/scripts/declared.py"], tables=["analysis/demo/outputs/snr.csv"]),
+            cl.Claim(id="C_DC", title="Shared data command", scripts=["analysis/demo/scripts/declared.py"], tables=["analysis/demo/outputs/dc.csv"]),
+            cl.Claim(id="C_SKIP", title="Shared skip", scripts=["analysis/demo/scripts/declared.py"], tables=["analysis/demo/outputs/skip.csv"]),
+            cl.Claim(id="C_NULL", title="Null bash_cmd", scripts=["analysis/demo/scripts/declared.py"], tables=["analysis/demo/outputs/null_cmd.csv"]),
+            cl.Claim(id="C_CD_OK", title="Clean cd && python3", scripts=["analysis/demo/scripts/declared.py"], tables=["analysis/demo/outputs/cd_clean.csv"]),
+        ]
+    )
+
+    for cid in ("C_COMP", "C_ROGUE_COMP", "C_SNR", "C_DC", "C_SKIP", "C_NULL"):
+        _assert_unverified_three_modes(ledger, repo, cid, "compound_or_unisolated_shell_call")
+
+    res_strict = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_strict["claims"]["C_CD_OK"]["status"] == "verified"
+    assert res_strict["claims"]["C_CD_OK"]["blocking_reasons"] == []
+
+
+def test_p1_5_stop_backfilled_and_legacy_script_sha_degrade_to_unverified_and_drift_still_contradicts(
+    repo: Path,
+) -> None:
+    script_path, cur_sha = write_file(repo, "scripts/model.py", "beta = 2.0\n")
+    _, t_stop_sha = write_file(repo, "outputs/stop.csv", "b\n1\n")
+    _, t_legacy_sha = write_file(repo, "outputs/legacy.csv", "b\n1\n")
+    _, t_drift_sha = write_file(repo, "outputs/drift.csv", "b\n1\n")
+    _, t_prerun_sha = write_file(repo, "outputs/prerun.csv", "b\n2\n")
+
+    # Exercise real stop.normalize_event backfilling missing script_sha256 from current disk!
+    raw_missing_sha = make_action(
+        repo,
+        "e_stop",
+        "c1",
+        script="scripts/model.py",
+        script_sha256=None,
+    )
+    normalized = stop.normalize_event(raw_missing_sha, [], 0)
+    assert normalized is not None
+    assert normalized["script_sha256"] == cur_sha
+    assert normalized["script_sha256_origin"] == "stop-backfill"
+
+    # Also verify hook_ev._stamp_v2 stamps "hook-post" only when script_sha256 is set.
+    import argparse
+
+    dummy_args = argparse.Namespace(host="claude", host_session_id="s1", repo_root=str(repo), observation={})
+    stamped_with_sha = hook_ev._stamp_v2(
+        {"script_sha256": cur_sha, "inputs": [], "outputs": []}, dummy_args, repo
+    )
+    assert stamped_with_sha["script_sha256_origin"] == "hook-post"
+    stamped_without_sha = hook_ev._stamp_v2({"script_sha256": None, "inputs": [], "outputs": []}, dummy_args, repo)
+    assert "script_sha256_origin" not in stamped_without_sha
+    stamped_data_cmd = hook_ev._stamp_v2({"signals": ["shell-io"], "inputs": [], "outputs": []}, dummy_args, repo)
+    assert "script_sha256_origin" not in stamped_data_cmd
+
+    write_store(
+        repo,
+        [
+            make_obs(repo, "c1", created=[("outputs/stop.csv", t_stop_sha)], pre=1, post=2),
+            make_obs(repo, "c2", created=[("outputs/legacy.csv", t_legacy_sha)], pre=3, post=4),
+            make_obs(repo, "c3", created=[("outputs/drift.csv", t_drift_sha)], pre=5, post=6),
+            make_obs(repo, "c4", created=[("outputs/prerun.csv", t_prerun_sha)], pre=7, post=8),
+        ],
+    )
+    write_manifest(
+        repo,
+        "m1",
+        actions=[
+            normalized,
+            make_action(repo, "e_legacy", "c2", script="scripts/model.py", script_sha256=cur_sha, script_sha256_origin=None),
+            make_action(
+                repo,
+                "e_drift",
+                "c3",
+                script="scripts/model.py",
+                script_sha256=sha_text("beta = 1.0\n"),
+                script_sha256_origin="stop-backfill",
+            ),
+            make_action(
+                repo,
+                "e_prerun",
+                "c4",
+                script="scripts/model.py",
+                script_sha256=cur_sha,
+                script_sha256_origin="pre-run-proven",
+            ),
+        ],
+    )
+    assert script_path.exists()
+    ledger = cl.ClaimLedger(
+        claims=[
+            cl.Claim(id="C_STOP", title="Stop backfilled", scripts=["scripts/model.py"], tables=["outputs/stop.csv"]),
+            cl.Claim(id="C_LEGACY", title="Legacy origin", scripts=["scripts/model.py"], tables=["outputs/legacy.csv"]),
+            cl.Claim(id="C_DRIFT", title="Backfilled drifted", scripts=["scripts/model.py"], tables=["outputs/drift.csv"]),
+            cl.Claim(id="C_PRERUN", title="Pre-run proven", scripts=["scripts/model.py"], tables=["outputs/prerun.csv"]),
+        ]
+    )
+
+    _assert_unverified_three_modes(ledger, repo, "C_STOP", "producer_script_hash_origin_unproven")
+    _assert_unverified_three_modes(ledger, repo, "C_LEGACY", "producer_script_hash_origin_unproven")
+
+    res_strict = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_strict["claims"]["C_DRIFT"]["status"] == "contradiction"
+    assert res_strict["claims"]["C_DRIFT"]["contradictions"][0]["code"] == "producer_script_drifted"
+    assert res_strict["claims"]["C_PRERUN"]["status"] == "verified"
+
+
+def test_p1_6_declared_input_edited_after_export_flips_verified_to_contradiction(repo: Path) -> None:
+    write_file(repo, "data/in.csv", "x\n1\n")
+    write_file(repo, "analysis/ef/outputs/out.csv", "y\n2\n")
+    write_declared_record(
+        repo,
+        [
+            make_declared_step(
+                step_id="dvc:analysis/ef/dvc.yaml:fit",
+                inputs=[make_declared_file("data/in.csv", "x\n1\n", "matches-run")],
+                outputs=[make_declared_file("analysis/ef/outputs/out.csv", "y\n2\n", "matches-run")],
+            )
+        ],
+    )
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="DVC input drift", tables=["analysis/ef/outputs/out.csv"])]
+    )
+
+    # Before editing input: verified!
+    res_ok = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_ok["claims"]["C1"]["status"] == "verified"
+
+    # Edit the `matches-run` input file AFTER export without re-running or re-exporting!
+    write_file(repo, "data/in.csv", "x\n999\n")
+    res_drift = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    assert res_drift["claims"]["C1"]["status"] == "contradiction"
+    assert res_drift["claims"]["C1"]["contradictions"][0]["code"] == "declared_input_drifted"
+    assert len(res_drift["claims"]["C1"]["blocking_reasons"]) == 1
+
+    # Deleting the `matches-run` input file after export also contradicts!
+    (repo / "data" / "in.csv").unlink()
+    res_del = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    assert res_del["claims"]["C1"]["status"] == "contradiction"
+    assert res_del["claims"]["C1"]["contradictions"][0]["code"] == "declared_input_drifted"
+
+
+def test_p1_6_dvc_params_match_live_verification_drift_and_unverifiable(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_file(repo, "analysis/ef/dvc.yaml", "stages:\n  fit:\n    wdir: sub\n    cmd: python fit.py\n")
+    write_file(
+        repo,
+        "analysis/ef/dvc.lock",
+        (
+            "schema: '2.0'\n"
+            "stages:\n"
+            "  fit:\n"
+            "    cmd: python fit.py\n"
+            "    params:\n"
+            "      ../params.yaml:\n"
+            "        model.alpha: 0.05\n"
+            "        model.seed: 42\n"
+        ),
+    )
+    write_file(repo, "analysis/ef/params.yaml", "model:\n  alpha: 0.05\n  seed: 42\n  unrelated: 1\n")
+    write_file(repo, "analysis/ef/outputs/out.csv", "y\n2\n")
+    write_declared_record(
+        repo,
+        [
+            make_declared_step(
+                step_id="dvc:analysis/ef/dvc.yaml:fit",
+                inputs=[make_declared_file("analysis/ef/params.yaml", None, "params-match")],
+                outputs=[make_declared_file("analysis/ef/outputs/out.csv", "y\n2\n", "matches-run")],
+            )
+        ],
+    )
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="DVC params live", tables=["analysis/ef/outputs/out.csv"])]
+    )
+
+    # 1. Matching tracked params (even with custom wdir + unrelated extra key) -> verified!
+    res_ok = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_ok["claims"]["C1"]["status"] == "verified"
+
+    # 2. Editing an UNTRACKED key keeps verified!
+    write_file(repo, "analysis/ef/params.yaml", "model:\n  alpha: 0.05\n  seed: 42\n  unrelated: 999\n")
+    assert cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")["claims"]["C1"]["status"] == "verified"
+
+    # 3. Editing a TRACKED parameter after export flips verified -> contradiction (declared_param_drifted)!
+    write_file(repo, "analysis/ef/params.yaml", "model:\n  alpha: 0.25\n  seed: 42\n")
+    res_drift = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    assert res_drift["claims"]["C1"]["status"] == "contradiction"
+    assert res_drift["claims"]["C1"]["contradictions"][0]["code"] == "declared_param_drifted"
+    assert len(res_drift["claims"]["C1"]["blocking_reasons"]) == 1
+
+    # 4. Missing parameter file -> contradiction (declared_param_drifted)!
+    (repo / "analysis" / "ef" / "params.yaml").unlink()
+    res_missing = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    assert res_missing["claims"]["C1"]["status"] == "contradiction"
+    assert res_missing["claims"]["C1"]["contradictions"][0]["code"] == "declared_param_drifted"
+
+    # 5. Unreadable/malformed parameter file -> unverified (declared_param_unverifiable)!
+    write_file(repo, "analysis/ef/params.yaml", "model: [unterminated\n")
+    _assert_unverified_three_modes(ledger, repo, "C1", "declared_param_unverifiable")
+
+    # 6. Restore valid params, remove dvc.lock -> unverified (declared_param_unverifiable)!
+    write_file(repo, "analysis/ef/params.yaml", "model:\n  alpha: 0.05\n  seed: 42\n")
+    (repo / "analysis" / "ef" / "dvc.lock").unlink()
+    _assert_unverified_three_modes(ledger, repo, "C1", "declared_param_unverifiable")
+
+    # 7. Restore dvc.lock, simulate missing YAML loader -> unverified (declared_param_unverifiable)!
+    write_file(
+        repo,
+        "analysis/ef/dvc.lock",
+        "schema: '2.0'\nstages:\n  fit:\n    params:\n      ../params.yaml:\n        model.alpha: 0.05\n",
+    )
+    monkeypatch.setattr(eds, "_yaml_loader", lambda: None)
+    _assert_unverified_three_modes(ledger, repo, "C1", "declared_param_unverifiable")
+
+
+def test_p1_6_declared_directory_input_and_wdir_warning_degrade_to_unverified(repo: Path) -> None:
+    write_file(repo, "analysis/ef/outputs/dir_in.csv", "a\n1\n")
+    write_file(repo, "analysis/ef/outputs/wdir_warn.csv", "b\n2\n")
+    step_warn = make_declared_step(
+        step_id="dvc:analysis/ef/dvc.yaml:wdir_stage",
+        inputs=[],
+        outputs=[make_declared_file("analysis/ef/outputs/wdir_warn.csv", "b\n2\n", "matches-run")],
+    )
+    step_warn["warnings"] = ["wdir-unresolved"]
+    write_declared_record(
+        repo,
+        [
+            make_declared_step(
+                step_id="dvc:analysis/ef/dvc.yaml:dir_stage",
+                inputs=[make_declared_file("data/folder", None, "directory")],
+                outputs=[make_declared_file("analysis/ef/outputs/dir_in.csv", "a\n1\n", "matches-run")],
+            ),
+            step_warn,
+        ],
+    )
+    ledger = cl.ClaimLedger(
+        claims=[
+            cl.Claim(id="C_DIR", title="Directory input", tables=["analysis/ef/outputs/dir_in.csv"]),
+            cl.Claim(id="C_WARN", title="Unresolved wdir", tables=["analysis/ef/outputs/wdir_warn.csv"]),
+        ]
+    )
+    _assert_unverified_three_modes(ledger, repo, "C_DIR", "declared_input_unverified")
+    _assert_unverified_three_modes(ledger, repo, "C_WARN", "declared_input_unverified")
+
+
+def test_p1_7_tampered_lineage_and_hash_caches_are_ignored(repo: Path) -> None:
+    import marshal
+
+    _, script_sha = write_file(repo, "scripts/run.py", "x = 1\n")
+    t_path, old_table_sha = write_file(repo, "outputs/table.csv", "x\n1\n")
+    write_store(repo, [make_obs(repo, "c1", created=[("outputs/table.csv", old_table_sha)], pre=1, post=2)])
+    write_manifest(
+        repo,
+        "m1",
+        actions=[make_action(repo, "e1", "c1", script="scripts/run.py", script_sha256=script_sha)],
+    )
+
+    # Tamper with table bytes on disk outside hooks!
+    _, new_table_sha = write_file(repo, "outputs/table.csv", "x\n9999\n")
+    assert new_table_sha != old_table_sha
+
+    # Poison BOTH `.mycelium/io/hash-cache.marshal` (claiming new file's stat hashes to old_table_sha)
+    # AND `.mycelium/lineage/index-*.json` (claiming store wrote new_table_sha)!
+    ident = io.identity_of(os.lstat(t_path))
+    cache_p = io.cache_path(repo / ".mycelium")
+    cache_p.parent.mkdir(parents=True, exist_ok=True)
+    cache_p.write_bytes(marshal.dumps({io._cache_key(ident): old_table_sha}))
+
+    idx_cache = li.cache_file(repo, repo / ".mycelium")
+    idx_cache.parent.mkdir(parents=True, exist_ok=True)
+    store_p = io.observations_path(repo / ".mycelium", "claude", "s1")
+    store_key = li._identity_key(store_p)
+    poisoned_obs = make_obs(repo, "c1", created=[("outputs/table.csv", new_table_sha)], pre=1, post=2)
+    idx_cache.write_text(
+        json.dumps({
+            "builder_version": li.BUILDER_VERSION,
+            "root": os.path.realpath(repo),
+            "sources": {
+                "store:claude/s1.ndjson": {
+                    "key": store_key,
+                    "contribution": {
+                        **li._empty(),
+                        "observations": [{"record": li._slim_observation(poisoned_obs), "source": "store:claude/s1.ndjson"}],
+                    },
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Tampered caches", scripts=["scripts/run.py"], tables=["outputs/table.csv"])]
+    )
+    res = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    c1 = res["claims"]["C1"]
+    assert c1["status"] == "contradiction"
+    assert c1["contradictions"][0]["code"] == "table_changed_outside_record"
+    assert c1["contradictions"][0]["disk_sha256"] == new_table_sha
+
+
+def test_p2_1_fifos_and_symlinked_lineage_or_obs_dirs_never_hang_or_follow(
+    repo: Path, tmp_path: Path
+) -> None:
+    _, s_sha = write_file(repo, "scripts/run.py", "x = 1\n")
+    _, t_sha = write_file(repo, "outputs/t.csv", "a,1\n")
+    write_store(repo, [make_obs(repo, "c1", created=[("outputs/t.csv", t_sha)], pre=1, post=2)])
+    write_manifest(
+        repo,
+        "m1",
+        actions=[make_action(repo, "e1", "c1", script="scripts/run.py", script_sha256=s_sha)],
+    )
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="FIFO & symlink hardening", scripts=["scripts/run.py"], tables=["outputs/t.csv"])]
+    )
+
+    # 1. Real FIFO at `.mycelium/lineage/index-*.json`: must NOT hang AND repo still verifies!
+    idx_cache = li.cache_file(repo, repo / ".mycelium")
+    idx_cache.parent.mkdir(parents=True, exist_ok=True)
+    os.mkfifo(idx_cache)
+    res_cache_fifo = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_cache_fifo["claims"]["C1"]["status"] == "verified"
+
+    # 2. Real FIFO at a manifest path & a store path: must NOT hang, records gap, degrades to unverified!
+    fifo_manifest = repo / ".living" / "log" / "data-lineage" / "trap.json"
+    os.mkfifo(fifo_manifest)
+    fifo_store = repo / ".mycelium" / "io" / "obs" / "claude" / "trap.ndjson"
+    os.mkfifo(fifo_store)
+    res_src_fifo = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_src_fifo["claims"]["C1"]["status"] == "unverified"
+    assert len(res_src_fifo["claims"]["C1"]["blocking_reasons"]) >= 1
+    assert res_src_fifo["coverage"]["gaps"].get("source-unreadable", 0) >= 2
+
+    # 3. Symlinked `.living/log/data-lineage` directory: never followed, records gap -> unverified!
+    repo2 = tmp_path / "repo_sym_lineage"
+    (repo2 / ".living" / "log").mkdir(parents=True)
+    _, s2_sha = write_file(repo2, "scripts/run.py", "x = 1\n")
+    _, t2_sha = write_file(repo2, "outputs/t.csv", "a,1\n")
+    write_store(repo2, [make_obs(repo2, "c1", created=[("outputs/t.csv", t2_sha)], pre=1, post=2)])
+    ext_lin = tmp_path / "ext_lineage"
+    ext_lin.mkdir()
+    (ext_lin / "m1.json").write_text(
+        json.dumps({
+            "schema": stop.MANIFEST_SCHEMA,
+            "session_id": "m1",
+            "repo_root": str(repo2),
+            "actions": [make_action(repo2, "e1", "c1", script="scripts/run.py", script_sha256=s2_sha)],
+        }),
+        encoding="utf-8",
+    )
+    (repo2 / ".living" / "log" / "data-lineage").symlink_to(ext_lin, target_is_directory=True)
+    res_sym_lin = cpv.verify_ledger_provenance(ledger, repo2, default_mode="strict")
+    assert res_sym_lin["claims"]["C1"]["status"] == "unverified"
+    assert len(res_sym_lin["claims"]["C1"]["blocking_reasons"]) >= 1
+    assert res_sym_lin["coverage"]["gaps"].get("source-unreadable", 0) >= 1
+
+    # 4. Symlinked `.mycelium/io/obs` directory: never followed, records gap -> unverified!
+    repo3 = tmp_path / "repo_sym_obs"
+    (repo3 / ".living").mkdir(parents=True)
+    _, s3_sha = write_file(repo3, "scripts/run.py", "x = 1\n")
+    _, t3_sha = write_file(repo3, "outputs/t.csv", "a,1\n")
+    write_manifest(
+        repo3,
+        "m1",
+        actions=[make_action(repo3, "e1", "c1", script="scripts/run.py", script_sha256=s3_sha)],
+    )
+    ext_obs = tmp_path / "ext_obs"
+    (ext_obs / "claude").mkdir(parents=True)
+    (ext_obs / "claude" / "s1.ndjson").write_text(
+        json.dumps(make_obs(repo3, "c1", created=[("outputs/t.csv", t3_sha)], pre=1, post=2)) + "\n",
+        encoding="utf-8",
+    )
+    (repo3 / ".mycelium" / "io").mkdir(parents=True)
+    (repo3 / ".mycelium" / "io" / "obs").symlink_to(ext_obs, target_is_directory=True)
+    res_sym_obs = cpv.verify_ledger_provenance(ledger, repo3, default_mode="strict")
+    assert res_sym_obs["claims"]["C1"]["status"] == "unverified"
+    assert len(res_sym_obs["claims"]["C1"]["blocking_reasons"]) >= 1
+    assert res_sym_obs["coverage"]["gaps"].get("source-unreadable", 0) >= 1
+
+
+def test_p2_2_fresh_observed_run_supersedes_older_changed_since_run_workflow_export(repo: Path) -> None:
+    _, s_sha = write_file(repo, "analysis/ef/scripts/run.py", "print('fresh')\n")
+    _, fresh_sha = write_file(repo, "analysis/ef/outputs/res.csv", "fresh\n2\n")
+    # Older exported declared step says `changed-since-run`.
+    write_declared_record(
+        repo,
+        [
+            make_declared_step(
+                step_id="dvc:analysis/ef/dvc.yaml:old_stage",
+                outputs=[make_declared_file("analysis/ef/outputs/res.csv", None, "changed-since-run")],
+            )
+        ],
+    )
+    # Fresh clean observed run wrote the current disk bytes!
+    write_store(repo, [make_obs(repo, "c1", created=[("analysis/ef/outputs/res.csv", fresh_sha)], pre=1, post=2)])
+    write_manifest(
+        repo,
+        "m1",
+        actions=[make_action(repo, "e1", "c1", script="analysis/ef/scripts/run.py", script_sha256=s_sha)],
+    )
+    ledger = cl.ClaimLedger(
+        claims=[
+            cl.Claim(
+                id="C1",
+                title="Fresh run beats old workflow export",
+                scripts=["analysis/ef/scripts/run.py"],
+                tables=["analysis/ef/outputs/res.csv"],
+            )
+        ]
+    )
+    res = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res["claims"]["C1"]["status"] == "verified"
+    assert res["claims"]["C1"]["contradictions"] == []
+
+    # If the observed run matches disk but has a coverage gap (ambiguous order vs old export),
+    # it must degrade to `unverified` rather than false `declared_output_drifted` contradiction!
+    write_manifest(
+        repo,
+        "m2",
+        actions=[make_action(repo, "e_gap", None, script="analysis/ef/scripts/run.py", observation_status="unavailable")],
+    )
+    res_gap = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    assert res_gap["claims"]["C1"]["status"] == "unverified"
+    assert res_gap["claims"]["C1"]["contradictions"] == []
+    assert res_gap["claims"]["C1"]["blocking_reasons"] == []
+
+
+def test_p2_3_alias_safe_auto_discovery_and_discover_claim_value_files(repo: Path) -> None:
+    _, s_sha = write_file(repo, "scripts/run.py", "x = 1\n")
+    t_path, t_sha = write_file(repo, "outputs/Result.csv", "a,999\n")
+    # Create a POSIX hardlink alias (same dev/ino on every POSIX filesystem, Linux and macOS!).
+    alias_path = repo / "outputs" / "result_alias.csv"
+    os.link(t_path, alias_path)
+
+    write_store(repo, [make_obs(repo, "c1", created=[("outputs/Result.csv", t_sha)], pre=1, post=2)])
+    write_manifest(
+        repo,
+        "m1",
+        actions=[make_action(repo, "e1", "c1", script="scripts/run.py", script_sha256=s_sha)],
+    )
+
+    # Test hardlink alias in outputs/numbers.json (stale hash!).
+    write_file(
+        repo,
+        "outputs/numbers.json",
+        json.dumps({
+            "values": [
+                make_number_entry(
+                    "n_hardlink",
+                    1,
+                    source_path="outputs/result_alias.csv",
+                    source_sha256=sha_text("a,OLD\n"),
+                )
+            ]
+        }),
+    )
+    # Unrelated value file should NOT be returned by discover_claim_value_files.
+    write_file(
+        repo,
+        "analysis/other/outputs/numbers.json",
+        json.dumps({
+            "values": [make_number_entry("other", 2, source_path="outputs/unrelated.csv", source_sha256="b" * 64)]
+        }),
+    )
+    write_file(
+        repo,
+        "outputs/explicit.json",
+        json.dumps({"values": [make_number_entry("exp", 3, source_path="outputs/Result.csv", source_sha256=t_sha)]}),
+    )
+
+    claim = cl.Claim(
+        id="C1",
+        title="Alias matched value",
+        scripts=["scripts/run.py"],
+        tables=["outputs/Result.csv"],
+        value_files=["outputs/explicit.json", "outputs/missing_explicit.json"],
+    )
+    ledger = cl.ClaimLedger(claims=[claim])
+
+    # Public helper returns existing contained explicit + alias-matched auto-discovered value files.
+    discovered = cpv.discover_claim_value_files(claim, ledger, repo)
+    assert discovered == ["outputs/explicit.json", "outputs/numbers.json"]
+
+    # Auto-discovery detects stale number via hardlink alias AND preserves original spelling!
+    claim_auto = cl.Claim(
+        id="C1",
+        title="Alias auto only",
+        scripts=["scripts/run.py"],
+        tables=["outputs/Result.csv"],
+    )
+    res_hl = cpv.verify_ledger_provenance(cl.ClaimLedger(claims=[claim_auto]), repo, default_mode="no-contradictions")
+    c1 = res_hl["claims"]["C1"]
+    assert c1["status"] == "contradiction"
+    assert c1["contradictions"][0]["code"] == "report_value_stale_value"
+    assert c1["contradictions"][0]["source_path"] == "outputs/result_alias.csv"
+
+    # On case-insensitive volumes (macOS APFS), also verify case-alias `outputs/result.csv` vs `outputs/Result.csv`!
+    lower_path = repo / "outputs" / "result.csv"
+    if lower_path.exists() and os.lstat(lower_path).st_ino == os.lstat(t_path).st_ino:
+        write_file(
+            repo,
+            "outputs/numbers.json",
+            json.dumps({
+                "values": [
+                    make_number_entry(
+                        "n_case",
+                        1,
+                        source_path="outputs/result.csv",
+                        source_sha256=sha_text("a,OLD\n"),
+                    )
+                ]
+            }),
+        )
+        assert cpv.discover_claim_value_files(claim_auto, cl.ClaimLedger(claims=[claim_auto]), repo) == [
+            "outputs/numbers.json"
+        ]
+        res_case = cpv.verify_ledger_provenance(
+            cl.ClaimLedger(claims=[claim_auto]), repo, default_mode="no-contradictions"
+        )
+        assert res_case["claims"]["C1"]["status"] == "contradiction"
+        assert res_case["claims"]["C1"]["contradictions"][0]["code"] == "report_value_stale_value"
+        assert res_case["claims"]["C1"]["contradictions"][0]["source_path"] == "outputs/result.csv"
+
+
+def test_p2_5a_override_mode_takes_precedence_over_claim_and_claim_modes(repo: Path) -> None:
+    write_file(repo, "outputs/unv.csv", "a,1\n")
+    ledger = cl.ClaimLedger(
+        claims=[
+            cl.Claim(
+                id="C1",
+                title="Advisory claim overridden by strict",
+                tables=["outputs/unv.csv"],
+                provenance_mode="advisory",
+            )
+        ]
+    )
+
+    # Without override_mode: claim's provenance_mode="advisory" wins over default_mode="strict".
+    res_no_override = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_no_override["claims"]["C1"]["mode"] == "advisory"
+    assert res_no_override["claims"]["C1"]["blocking_reasons"] == []
+
+    # With override_mode="strict": overrides BOTH claim.provenance_mode="advisory" AND claim_modes!
+    res_override = cpv.verify_ledger_provenance(
+        ledger,
+        repo,
+        default_mode="advisory",
+        override_mode="strict",
+        claim_modes={"C1": "advisory"},
+    )
+    assert res_override["default_mode"] == "strict"
+    assert res_override["claims"]["C1"]["mode"] == "strict"
+    assert res_override["claims"]["C1"]["status"] == "unverified"
+    assert len(res_override["claims"]["C1"]["blocking_reasons"]) == 1
+
+    # Invalid override_mode raises ValueError.
+    with pytest.raises(ValueError, match="override_mode"):
+        cpv.verify_ledger_provenance(ledger, repo, override_mode="bogus")

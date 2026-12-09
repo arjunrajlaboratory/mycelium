@@ -293,6 +293,7 @@ def test_auto_dispatches_pytest_and_does_not_pollute_repo(tmp_path: Path) -> Non
     assert entry["stderr_sha256"].startswith("sha256:")
     # Stored argv must stay repo-relative and not leak temp paths or repo root
     assert "cache_dir=<tmp>" in entry["argv"]
+    assert "--junitxml=<tmp>/junit.xml" in entry["argv"]
     assert entry["argv"][-1] == "analysis/demo/tests/test_c1.py"
     assert str(root) not in " ".join(entry["argv"])
 
@@ -716,6 +717,7 @@ def test_mutating_report_outside_section_script_check_asset_or_upstream(tmp_path
     assert rec6["mutated_artifacts"] == ["analysis/demo/late_table.csv"]
 
     # 7. Mutating an UPSTREAM claim's artifact changes downstream evidence_hash_after
+    #    AND is tracked directly in mutated_artifacts via transitive artifact tracking.
     r7 = tmp_path / "r7"
     root7, ledger7, _ = _basic_repo(r7, checks=[])
     c2_down = ledger7.get_claim("C2")
@@ -726,6 +728,7 @@ def test_mutating_report_outside_section_script_check_asset_or_upstream(tmp_path
     )
     rec7 = ccr.run_claim_checks(c2_down, ledger7, root7)
     assert rec7["status"] == "mutated"
+    assert "analysis/demo/01_cov.py" in rec7["mutated_artifacts"]
     assert rec7["evidence_hash"] != rec7["evidence_hash_after"]
 
 
@@ -1039,6 +1042,12 @@ def test_evaluate_check_receipt_rejects_adversarial_forgeries() -> None:
     bad_cnt["checks"][0]["passed_count"] = True  # type: ignore[index]
     invalid_cases.append(("bool_passed_count", bad_cnt))
 
+    # Forged passed receipt with pytest passed_count=0 violates passing counts invariant -> invalid!
+    forged_zero = copy.deepcopy(base)
+    forged_zero["checks"][0]["passed_count"] = 0  # type: ignore[index]
+    forged_zero["checks"][0]["skipped_count"] = 3  # type: ignore[index]
+    invalid_cases.append(("passed_pytest_zero_passed_count", forged_zero))
+
     for label, forged in invalid_cases:
         res_req = ccr.evaluate_check_receipt(claim, forged, current_evidence_hash=eh, check_hashes=ch, mode="required")
         assert res_req["status"] == "invalid", f"{label}: {res_req}"
@@ -1064,12 +1073,14 @@ def test_evaluate_check_receipt_rejects_adversarial_forgeries() -> None:
         assert res["status"] == "failed"
         assert res["blocking_reasons"][0].startswith("check_failed:C1")
 
-    # Forged passed receipt with pytest passed_count=0 -> failed (BLOCKS BOTH modes!)
-    forged_zero = copy.deepcopy(base)
-    forged_zero["checks"][0]["passed_count"] = 0  # type: ignore[index]
-    forged_zero["checks"][0]["skipped_count"] = 3  # type: ignore[index]
+    # Failed zero-test receipt (even if top-level status was forged to "passed") -> failed (BLOCKS BOTH modes!)
+    failed_zero = copy.deepcopy(base)
+    failed_zero["checks"][0]["status"] = "failed"  # type: ignore[index]
+    failed_zero["checks"][0]["passed_count"] = 0  # type: ignore[index]
+    failed_zero["checks"][0]["skipped_count"] = 3  # type: ignore[index]
+    failed_zero["checks"][0]["failure_reason"] = "zero_tests_passed"  # type: ignore[index]
     for mode in ccr.CHECK_RECEIPT_MODES:
-        res = ccr.evaluate_check_receipt(claim, forged_zero, current_evidence_hash=eh, check_hashes=ch, mode=mode)
+        res = ccr.evaluate_check_receipt(claim, failed_zero, current_evidence_hash=eh, check_hashes=ch, mode=mode)
         assert res["status"] == "failed"
         assert "zero_tests_passed" in res["blocking_reasons"][0]
 
@@ -1188,4 +1199,478 @@ def test_minimal_claim_with_only_checks_and_missing_check_lifecycle(tmp_path: Pa
     res_pass = ccr.evaluate_check_receipt(c, rec_pass, current_evidence_hash=eh2, check_hashes=ch2, mode="required")
     assert res_pass["status"] == "passed"
     assert res_pass["blocking_reasons"] == []
+
+
+# ---------------------------------------------------------------------------
+# 9. Hardening regression tests (P1-1, P1-2, P1-3, P2-7)
+# ---------------------------------------------------------------------------
+
+
+def test_p1_1_partial_receipts_and_missing_required_fields_are_invalid() -> None:
+    claim = cl.Claim(id="C1", title="Claim", checks=["tests/test_a.py"])
+    eh = "sha256:" + "a" * 64
+    ch = {"tests/test_a.py": "sha256:" + "1" * 64}
+    base = _valid_passing_receipt("C1", eh, ch)
+
+    # Exact minimal partial receipt (missing runner, argv, ran_at, duration_ms,
+    # runner_requested, stdout/stderr hashes & tails, and counts) MUST be rejected!
+    minimal_forged = {
+        "schema_version": ccr.CHECK_RECEIPT_SCHEMA,
+        "claim_id": "C1",
+        "evidence_hash": eh,
+        "evidence_hash_after": eh,
+        "status": "passed",
+        "mutated_artifacts": [],
+        "checks": [
+            {
+                "path": "tests/test_a.py",
+                "sha256": ch["tests/test_a.py"],
+                "status": "passed",
+                "exit_code": 0,
+            }
+        ],
+    }
+    for mode in ccr.CHECK_RECEIPT_MODES:
+        res = ccr.evaluate_check_receipt(claim, minimal_forged, current_evidence_hash=eh, check_hashes=ch, mode=mode)
+        assert res["status"] == "invalid", f"mode={mode}: {res}"
+
+    # Dropping ANY required top-level field -> invalid
+    for top_key in (
+        "schema_version",
+        "claim_id",
+        "evidence_hash",
+        "evidence_hash_after",
+        "status",
+        "ran_at",
+        "duration_ms",
+        "runner_requested",
+        "mutated_artifacts",
+        "checks",
+    ):
+        rec = copy.deepcopy(base)
+        del rec[top_key]
+        res = ccr.evaluate_check_receipt(claim, rec, current_evidence_hash=eh, check_hashes=ch, mode="required")
+        assert res["status"] == "invalid", f"missing top-level {top_key}: {res}"
+
+    # Dropping ANY required per-entry field -> invalid
+    for entry_key in (
+        "path",
+        "sha256",
+        "runner",
+        "argv",
+        "status",
+        "exit_code",
+        "duration_ms",
+        "stdout_sha256",
+        "stderr_sha256",
+        "stdout_tail",
+        "stderr_tail",
+        "passed_count",
+        "failed_count",
+        "skipped_count",
+    ):
+        rec = copy.deepcopy(base)
+        del rec["checks"][0][entry_key]  # type: ignore[index]
+        res = ccr.evaluate_check_receipt(claim, rec, current_evidence_hash=eh, check_hashes=ch, mode="required")
+        assert res["status"] == "invalid", f"missing entry.{entry_key}: {res}"
+
+    # Invalid ran_at timestamps -> invalid
+    for bad_ts in (
+        "",
+        "   ",
+        "not-a-timestamp",
+        "2026-02-30T00:00:00Z",
+        "2026-01-01T25:00:00Z",
+        "2026-01-01T00:00:00",
+        "2026-01-01T00:00:00-05:00",
+        "2026-01-01T00:00:00Z\n",
+    ):
+        rec = copy.deepcopy(base)
+        rec["ran_at"] = bad_ts
+        res = ccr.evaluate_check_receipt(claim, rec, current_evidence_hash=eh, check_hashes=ch, mode="required")
+        assert res["status"] == "invalid", f"bad ran_at={bad_ts!r}: {res}"
+
+    # Valid fractional-second and +00:00 UTC timestamps -> passed
+    for good_ts in ("2026-01-01T00:00:00.123456Z", "2026-01-01T00:00:00+00:00"):
+        rec = copy.deepcopy(base)
+        rec["ran_at"] = good_ts
+        res = ccr.evaluate_check_receipt(claim, rec, current_evidence_hash=eh, check_hashes=ch, mode="required")
+        assert res["status"] == "passed", f"good ran_at={good_ts!r}: {res}"
+
+    # Runner-specific passing counts invariant for BOTH pytest and unittest
+    for test_runner in ("pytest", "unittest"):
+        for field, bad_val in (
+            ("passed_count", None),
+            ("passed_count", 0),
+            ("failed_count", None),
+            ("failed_count", 1),
+            ("skipped_count", None),
+            ("skipped_count", -1),
+        ):
+            rec = copy.deepcopy(base)
+            rec["checks"][0]["runner"] = test_runner  # type: ignore[index]
+            rec["checks"][0][field] = bad_val  # type: ignore[index]
+            res = ccr.evaluate_check_receipt(claim, rec, current_evidence_hash=eh, check_hashes=ch, mode="required")
+            assert res["status"] == "invalid", f"{test_runner} {field}={bad_val!r}: {res}"
+
+    # Plain python & rscript runners pass cleanly with null test counts
+    for script_runner in ("python", "rscript"):
+        rec = copy.deepcopy(base)
+        rec["checks"][0]["runner"] = script_runner  # type: ignore[index]
+        rec["checks"][0]["passed_count"] = None  # type: ignore[index]
+        rec["checks"][0]["failed_count"] = None  # type: ignore[index]
+        rec["checks"][0]["skipped_count"] = None  # type: ignore[index]
+        res = ccr.evaluate_check_receipt(claim, rec, current_evidence_hash=eh, check_hashes=ch, mode="required")
+        assert res["status"] == "passed", f"{script_runner}: {res}"
+
+    # Contradictory runner_requested vs entry.runner -> invalid
+    rec_conflict = copy.deepcopy(base)
+    rec_conflict["runner_requested"] = "pytest"
+    rec_conflict["checks"][0]["runner"] = "python"  # type: ignore[index]
+    res_conflict = ccr.evaluate_check_receipt(claim, rec_conflict, current_evidence_hash=eh, check_hashes=ch, mode="required")
+    assert res_conflict["status"] == "invalid"
+
+    # Empty argv or runner=None on non-error entry -> invalid
+    for bad_patch in ({"argv": []}, {"argv": [""]}, {"runner": None}):
+        rec = copy.deepcopy(base)
+        rec["checks"][0].update(bad_patch)  # type: ignore[index]
+        res = ccr.evaluate_check_receipt(claim, rec, current_evidence_hash=eh, check_hashes=ch, mode="required")
+        assert res["status"] == "invalid", f"{bad_patch}: {res}"
+
+
+def test_p1_2_pytest_quiet_classic_console_style_catches_all_skipped_and_passes_real(
+    tmp_path: Path,
+) -> None:
+    # Exact Codex regression: addopts = "-q" + console_output_style = "classic"
+    # emits bare "s\n" with exit code 0 for an all-skipped test file.
+    _write(
+        tmp_path / "pyproject.toml",
+        '[tool.pytest.ini_options]\naddopts = "-q"\nconsole_output_style = "classic"\n',
+    )
+    _write(
+        tmp_path / "tests" / "test_classic_skip.py",
+        "import pytest\n\n@pytest.mark.skip(reason='deferred')\ndef test_s():\n    assert True\n",
+    )
+    _write(
+        tmp_path / "tests" / "test_classic_pass.py",
+        "def test_ok():\n    assert 2 + 2 == 4\n",
+    )
+
+    root, ledger, c_skip = _basic_repo(tmp_path, checks=["tests/test_classic_skip.py"])
+    rec_skip = ccr.run_claim_checks(c_skip, ledger, root)
+    assert rec_skip["status"] == "failed"
+    e_skip = rec_skip["checks"][0]
+    assert e_skip["stdout_tail"].strip() == "s"
+    assert e_skip["exit_code"] == 0
+    assert e_skip["status"] == "failed"
+    assert e_skip["passed_count"] == 0
+    assert e_skip["failed_count"] == 0
+    assert e_skip["skipped_count"] == 1
+    assert e_skip["failure_reason"] == "zero_tests_passed"
+    eh_s, ch_s = _eval_claim(ledger, root, "C1")
+    for mode in ccr.CHECK_RECEIPT_MODES:
+        ev = ccr.evaluate_check_receipt(c_skip, rec_skip, current_evidence_hash=eh_s, check_hashes=ch_s, mode=mode)
+        assert ev["status"] == "failed"
+        assert ev["blocking_reasons"]
+
+    root2, ledger2, c_pass = _basic_repo(tmp_path, checks=["tests/test_classic_pass.py"])
+    rec_pass = ccr.run_claim_checks(c_pass, ledger2, root2)
+    assert rec_pass["status"] == "passed"
+    e_pass = rec_pass["checks"][0]
+    assert e_pass["stdout_tail"].strip() == "."
+    assert e_pass["exit_code"] == 0
+    assert e_pass["status"] == "passed"
+    assert e_pass["passed_count"] == 1
+    assert e_pass["failed_count"] == 0
+    assert e_pass["skipped_count"] == 0
+    assert e_pass["failure_reason"] is None
+    eh_p, ch_p = _eval_claim(ledger2, root2, "C1")
+    ev_p = ccr.evaluate_check_receipt(c_pass, rec_pass, current_evidence_hash=eh_p, check_hashes=ch_p, mode="required")
+    assert ev_p["status"] == "passed"
+
+
+def test_p1_2_fail_closed_on_unparsed_counts_and_nonzero_failures(tmp_path: Path) -> None:
+    # 1. Pytest with unparseable JUnit XML and unparseable stdout fails closed
+    _write(
+        tmp_path / "pyproject.toml",
+        '[tool.pytest.ini_options]\naddopts = "-q"\nconsole_output_style = "classic"\n',
+    )
+    _write(tmp_path / "tests" / "test_ok.py", "def test_a(): assert True\n")
+    root, ledger, c1 = _basic_repo(tmp_path, checks=["tests/test_ok.py"])
+
+    with patch.object(ccr, "_parse_pytest_junit_xml", return_value=(None, None, None)):
+        rec_unparsed_py = ccr.run_claim_checks(c1, ledger, root)
+    assert rec_unparsed_py["status"] == "failed"
+    assert rec_unparsed_py["checks"][0]["status"] == "failed"
+    assert rec_unparsed_py["checks"][0]["exit_code"] == 0
+    assert rec_unparsed_py["checks"][0]["passed_count"] is None
+    assert rec_unparsed_py["checks"][0]["failure_reason"] == "unparsed_test_counts"
+
+    # 2. Unittest with unparseable output fails closed
+    _write(
+        tmp_path / "tests" / "test_u.py",
+        "import unittest\nclass T(unittest.TestCase):\n    def test_a(self): self.assertTrue(True)\n",
+    )
+    root2, ledger2, c2 = _basic_repo(tmp_path, checks=["tests/test_u.py"])
+    with patch.object(ccr, "_parse_unittest_counts", return_value=(None, None, None)):
+        rec_unparsed_u = ccr.run_claim_checks(c2, ledger2, root2, runner="unittest")
+    assert rec_unparsed_u["status"] == "failed"
+    assert rec_unparsed_u["checks"][0]["status"] == "failed"
+    assert rec_unparsed_u["checks"][0]["failure_reason"] == "unparsed_test_counts"
+
+    # 3. Exit code 0 with failed_count > 0 fails closed with nonzero_failures
+    with patch.object(ccr, "_parse_pytest_junit_xml", return_value=(1, 1, 0)):
+        rec_nz = ccr.run_claim_checks(c1, ledger, root)
+    assert rec_nz["status"] == "failed"
+    assert rec_nz["checks"][0]["status"] == "failed"
+    assert rec_nz["checks"][0]["failure_reason"] == "nonzero_failures"
+
+
+def test_p1_3_modify_and_restore_with_utime_forgery_caught_as_mutated(tmp_path: Path) -> None:
+    root, ledger, c1 = _basic_repo(tmp_path, checks=["checks/tamper_restore.py"])
+    _write(
+        root / "checks" / "tamper_restore.py",
+        "import os\n"
+        "from pathlib import Path\n"
+        "p = Path('analysis/demo/out_cov.csv')\n"
+        "st = p.stat()\n"
+        "orig = p.read_bytes()\n"
+        "p.write_bytes(orig + b'BRCA1,1\\n')\n"
+        "p.write_bytes(orig)\n"
+        "os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))\n",
+    )
+
+    rec = ccr.run_claim_checks(c1, ledger, root)
+    assert rec["status"] == "mutated"
+    assert rec["mutated_artifacts"] == ["analysis/demo/out_cov.csv"]
+    # Even though bytes (and evidence_hash) were restored, st_ctime_ns catches the tamper!
+    assert rec["evidence_hash"] == rec["evidence_hash_after"]
+
+    eh, ch = _eval_claim(ledger, root, "C1")
+    for mode in ccr.CHECK_RECEIPT_MODES:
+        ev = ccr.evaluate_check_receipt(c1, rec, current_evidence_hash=eh, check_hashes=ch, mode=mode)
+        assert ev["status"] == "mutated"
+        assert any(r.startswith("check_mutated_artifacts:C1") for r in ev["blocking_reasons"])
+
+
+def test_p1_3_upstream_table_and_ledger_mutations_caught(tmp_path: Path) -> None:
+    # 1. Upstream table modify-and-restore on downstream claim C2 (depends_on C1)
+    r1 = tmp_path / "r1"
+    root1, ledger1, _ = _basic_repo(r1, checks=[])
+    c2 = ledger1.get_claim("C2")
+    c2.checks = ["checks/touch_upstream_table.py"]
+    _write(
+        root1 / "checks" / "touch_upstream_table.py",
+        "import os\n"
+        "from pathlib import Path\n"
+        "p = Path('analysis/demo/out_cov.csv')\n"
+        "st = p.stat()\n"
+        "orig = p.read_bytes()\n"
+        "p.write_bytes(b'gene,covered\\nFAKE,0\\n')\n"
+        "p.write_bytes(orig)\n"
+        "os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))\n",
+    )
+    rec1 = ccr.run_claim_checks(c2, ledger1, root1)
+    assert rec1["status"] == "mutated"
+    assert "analysis/demo/out_cov.csv" in rec1["mutated_artifacts"]
+
+    # 2. Mutating default .living/claims.json itself
+    r2 = tmp_path / "r2"
+    root2, ledger2, c1_2 = _basic_repo(r2, checks=["checks/mut_ledger.py"])
+    default_lp = root2 / ".living" / "claims.json"
+    default_lp.parent.mkdir(parents=True, exist_ok=True)
+    cl.save_ledger(ledger2, default_lp, root2)
+    _write(
+        root2 / "checks" / "mut_ledger.py",
+        "from pathlib import Path\n"
+        "p = Path('.living/claims.json')\n"
+        "p.write_text(p.read_text(encoding='utf-8') + ' ', encoding='utf-8')\n",
+    )
+    rec2 = ccr.run_claim_checks(c1_2, ledger2, root2)
+    assert rec2["status"] == "mutated"
+    assert ".living/claims.json" in rec2["mutated_artifacts"]
+
+    # 3. Mutating an explicit custom in-repo ledger_path
+    r3 = tmp_path / "r3"
+    root3, ledger3, c1_3 = _basic_repo(r3, checks=["checks/mut_custom_ledger.py"])
+    custom_lp = root3 / "meta" / "custom_claims.json"
+    custom_lp.parent.mkdir(parents=True, exist_ok=True)
+    cl.save_ledger(ledger3, custom_lp, root3)
+    _write(
+        root3 / "checks" / "mut_custom_ledger.py",
+        "from pathlib import Path\n"
+        "p = Path('meta/custom_claims.json')\n"
+        "p.write_text(p.read_text(encoding='utf-8') + ' ', encoding='utf-8')\n",
+    )
+    rec3 = ccr.run_claim_checks(c1_3, ledger3, root3, ledger_path=custom_lp)
+    assert rec3["status"] == "mutated"
+    assert "meta/custom_claims.json" in rec3["mutated_artifacts"]
+
+    # 4. External ledger_path outside repo_root is ignored cleanly (not an error)
+    r4 = tmp_path / "r4"
+    root4, ledger4, c1_4 = _basic_repo(r4, checks=["checks/ok.py"])
+    _write(root4 / "checks" / "ok.py", "assert True\n")
+    ext_lp = tmp_path / "external_claims.json"
+    ext_lp.write_text("{}", encoding="utf-8")
+    rec4 = ccr.run_claim_checks(c1_4, ledger4, root4, ledger_path=ext_lp)
+    assert rec4["status"] == "passed"
+    assert rec4["mutated_artifacts"] == []
+
+
+def test_p1_3_detached_background_child_killed_by_process_group_teardown(tmp_path: Path) -> None:
+    import time
+
+    root, ledger, c1 = _basic_repo(tmp_path, checks=["checks/spawn_bg.py"])
+    started = root / "bg_child_started.txt"
+    sentinel = root / "bg_child_survived.txt"
+    table_path = root / "analysis" / "demo" / "out_cov.csv"
+    orig_table = table_path.read_text(encoding="utf-8")
+
+    _write(
+        root / "checks" / "spawn_bg.py",
+        "import subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        f"STARTED = {json.dumps(str(started))}\n"
+        f"SENTINEL = {json.dumps(str(sentinel))}\n"
+        "child_code = (\n"
+        "    'import time; from pathlib import Path; '\n"
+        "    f'Path({STARTED!r}).write_text(\"started\", encoding=\"utf-8\"); '\n"
+        "    'time.sleep(0.2); '\n"
+        "    'Path(\"analysis/demo/out_cov.csv\").write_text(\"PWNED\\\\n\", encoding=\"utf-8\"); '\n"
+        "    f'Path({SENTINEL!r}).write_text(\"survived\", encoding=\"utf-8\")'\n"
+        ")\n"
+        "subprocess.Popen(\n"
+        "    [sys.executable, '-c', child_code],\n"
+        "    stdin=subprocess.DEVNULL,\n"
+        "    stdout=subprocess.DEVNULL,\n"
+        "    stderr=subprocess.DEVNULL,\n"
+        ")\n"
+        "deadline = time.monotonic() + 2.0\n"
+        "while not Path(STARTED).exists() and time.monotonic() < deadline:\n"
+        "    time.sleep(0.005)\n"
+        "assert Path(STARTED).exists(), 'background child never started'\n"
+        "print('parent exited cleanly')\n",
+    )
+
+    rec = ccr.run_claim_checks(c1, ledger, root)
+    assert rec["status"] == "passed"
+    assert rec["mutated_artifacts"] == []
+    # Prove the detached child actually started executing Python code (non-vacuous test)
+    assert started.exists()
+
+    # Wait longer than the child's sleep window to prove SIGKILL killed the whole process group!
+    time.sleep(0.4)
+    assert not sentinel.exists()
+    assert table_path.read_text(encoding="utf-8") == orig_table
+
+
+def test_p1_3_check_receives_isolated_scratch_tmpdir(tmp_path: Path) -> None:
+    root, ledger, c1 = _basic_repo(tmp_path, checks=["checks/check_tmp.py"])
+    _write(
+        root / "checks" / "check_tmp.py",
+        "import os\n"
+        "from pathlib import Path\n"
+        "td = Path(os.environ['TMPDIR'])\n"
+        "assert td.is_dir()\n"
+        "(td / 'probe.txt').write_text('ok', encoding='utf-8')\n"
+        "print(str(td))\n",
+    )
+    rec = ccr.run_claim_checks(c1, ledger, root)
+    assert rec["status"] == "passed"
+    reported_tmp = Path(rec["checks"][0]["stdout_tail"].strip())
+    # Must be outside repo_root and cleaned up after check finishes
+    assert not str(reported_tmp).startswith(str(root))
+    assert not reported_tmp.exists()
+
+
+@pytest.mark.parametrize(
+    ("field", "bad_val"),
+    [
+        (field, val)
+        for field in (
+            "schema_version",
+            "claim_id",
+            "evidence_hash",
+            "evidence_hash_after",
+            "status",
+            "ran_at",
+            "duration_ms",
+            "runner_requested",
+            "mutated_artifacts",
+            "checks",
+        )
+        for val in ([], {}, True, 123, None)
+        if not ((field == "duration_ms" and val == 123 and not isinstance(val, bool)) or (field == "mutated_artifacts" and val == []))
+    ]
+    + [
+        ("duration_ms", -1),
+        ("duration_ms", 1.5),
+        ("mutated_artifacts", [{}]),
+        ("mutated_artifacts", [[]]),
+    ],
+)
+def test_p2_7_unhashable_and_malformed_top_level_fields_never_crash(
+    field: str, bad_val: object
+) -> None:
+    claim = cl.Claim(id="C1", title="Claim", checks=["tests/test_a.py"])
+    eh = "sha256:" + "a" * 64
+    ch = {"tests/test_a.py": "sha256:" + "1" * 64}
+    rec = _valid_passing_receipt("C1", eh, ch)
+    rec[field] = bad_val
+
+    # Must survive validate_receipt_map + evaluate_check_receipt with zero TypeErrors
+    copied = ccr.validate_receipt_map({"C1": rec})["C1"]
+    for mode in ccr.CHECK_RECEIPT_MODES:
+        res = ccr.evaluate_check_receipt(claim, copied, current_evidence_hash=eh, check_hashes=ch, mode=mode)
+        assert res["status"] == "invalid", f"field={field} val={bad_val!r} mode={mode}: {res}"
+
+
+@pytest.mark.parametrize(
+    ("field", "bad_val"),
+    [
+        (field, val)
+        for field in (
+            "path",
+            "sha256",
+            "runner",
+            "argv",
+            "status",
+            "exit_code",
+            "duration_ms",
+            "stdout_sha256",
+            "stderr_sha256",
+            "stdout_tail",
+            "stderr_tail",
+            "passed_count",
+            "failed_count",
+            "skipped_count",
+            "failure_reason",
+        )
+        for val in ([], {}, True, 123, None)
+        if not (
+            (field in ("exit_code", "duration_ms", "passed_count", "skipped_count") and val == 123 and not isinstance(val, bool))
+            or (field == "failure_reason" and val is None)
+        )
+    ]
+    + [
+        ("duration_ms", -1),
+        ("passed_count", 0),
+        ("skipped_count", -1),
+        ("argv", [{}]),
+        ("argv", [[]]),
+    ],
+)
+def test_p2_7_unhashable_and_malformed_entry_fields_never_crash(
+    field: str, bad_val: object
+) -> None:
+    claim = cl.Claim(id="C1", title="Claim", checks=["tests/test_a.py"])
+    eh = "sha256:" + "a" * 64
+    ch = {"tests/test_a.py": "sha256:" + "1" * 64}
+    rec = _valid_passing_receipt("C1", eh, ch)
+    rec["checks"][0][field] = bad_val  # type: ignore[index]
+
+    copied = ccr.validate_receipt_map({"C1": rec})["C1"]
+    for mode in ccr.CHECK_RECEIPT_MODES:
+        res = ccr.evaluate_check_receipt(claim, copied, current_evidence_hash=eh, check_hashes=ch, mode=mode)
+        assert res["status"] == "invalid", f"entry.{field}={bad_val!r} mode={mode}: {res}"
 

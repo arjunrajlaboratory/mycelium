@@ -9372,6 +9372,12 @@ def _stamp_v2(record: dict, args: argparse.Namespace, cwd: Path) -> dict:
                     # Changed (or unprovable) across the call: the digest is
                     # of the file afterwards, not what the step read.
                     config["effective"] = "unknown"
+    if (
+        isinstance(record.get("script_sha256"), str)
+        and record["script_sha256"]
+        and "script_sha256_origin" not in record
+    ):
+        record["script_sha256_origin"] = "hook-post"
     return record
 
 

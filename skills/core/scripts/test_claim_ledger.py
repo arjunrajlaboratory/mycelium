@@ -3123,3 +3123,133 @@ def test_provenance_modes_verify_cli_and_fable_c2_non_blocking(
     # Confirm read-only: verify never creates a lineage index cache under .mycelium/!
     assert not (repo / ".mycelium" / "lineage").exists()
     assert not list((repo / ".mycelium").rglob("*index*"))
+
+
+def test_codex_verification_round1_overrides_conjectures_stale_publish_auto_values_and_positional_compat(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Codex P2/P3 regressions: CLI overrides, conjecture parity, stale receipt publish,
+    auto-discovered value pinning, provenance_warnings surfacing, and positional constructors."""
+    import hashlib
+
+    # [P3-2] Positional Claim and ClaimLedger constructors remain backwards compatible with 0469d62.
+    pos_claim = cl.Claim(
+        "C1", "Title", "demo", "rep.md", "1", "asserted",
+        [], ["s.py"], ["t.csv"], ["chk.py"], ["asset1"],
+    )
+    assert pos_claim.data_assets == ["asset1"]
+    assert pos_claim.value_files == []
+    assert pos_claim.check_receipt_mode is None
+    assert pos_claim.provenance_mode is None
+
+    pos_ledger = cl.ClaimLedger(
+        cl.SCHEMA_VERSION, "demo", [pos_claim], {"asset1": cl.DataAsset(id="asset1")},
+        [{"id": "F1", "summary": "todo"}],
+    )
+    assert pos_ledger.hygiene_todos == [{"id": "F1", "summary": "todo"}]
+    assert pos_ledger.verification == {}
+    assert pos_ledger.check_receipts == {}
+
+    # [P2-4] Under opt-in provenance enforcement, editing an auto-discovered numbers.json AFTER review
+    # changes full_snapshot_hash / evidence_hash and blocks ingest-review --clear!
+    repo, ledger = _basic_repo(tmp_path / "auto_val")
+    ledger.verification = {"provenance": "no-contradictions"}
+    table_rel = "analysis/demo/out_cov.csv"
+    table_sha = hashlib.sha256((repo / table_rel).read_bytes()).hexdigest()
+    num_path = _write(
+        repo / "analysis" / "demo" / "outputs" / "numbers.json",
+        json.dumps({
+            "values": [{
+                "key": "n_val",
+                "value": 1,
+                "source": {"path": table_rel, "sha256": table_sha, "locator": {"row": 1}},
+            }]
+        }),
+    )
+    ev0 = cl.evaluate_ledger(ledger, repo)
+    rev = _write(
+        repo / ".living" / "outputs" / "reviews" / "r_auto.md",
+        _valid_review(title="# Clean", snapshot=ev0.full_snapshot_hash, findings_body="No findings.\n"),
+    )
+    # Edit value in auto-discovered numbers.json while keeping table SHA unchanged!
+    _write(
+        num_path,
+        json.dumps({
+            "values": [{
+                "key": "n_val",
+                "value": 999,
+                "source": {"path": table_rel, "sha256": table_sha, "locator": {"row": 1}},
+            }]
+        }),
+    )
+    ev1 = cl.evaluate_ledger(ledger, repo)
+    assert ev1.full_snapshot_hash != ev0.full_snapshot_hash
+    res_auto = cl.ingest_review(ledger, rev, repo, clear_claims=["C1"])
+    assert res_auto["cleared_claims"] == []
+    assert any(s["claim_id"] == "C1" and "stale_review:" in s["reason"] for s in res_auto["clear_skipped"])
+
+    # [P3-1] no-contradictions mode surfaces provenance_warnings in plan_review, gate_crystallize, and text check!
+    plan = cl.plan_review(ledger, repo)
+    assert any(w.get("claim_id") == "C1" for w in plan["provenance_warnings"])
+    gate = cl.gate_crystallize(ledger, repo, ["C1"])
+    assert any(w.get("claim_id") == "C1" for w in gate["provenance_warnings"])
+    cl.save_ledger(ledger, repo / ".living" / "claims.json", repo)
+    cl.main(["check", "--repo", str(repo)])
+    check_txt = capsys.readouterr().out
+    assert "[provenance-unverified]" in check_txt
+
+    # [P2-5] CLI --provenance-mode strict overrides per-claim provenance_mode="advisory",
+    # and gate_crystallize enforces required checks & strict provenance on conjectures consistently!
+    ledger.get_claim("C1").provenance_mode = "advisory"
+    cl.save_ledger(ledger, repo / ".living" / "claims.json", repo)
+    rc_ov = cl.main(["verify", "--repo", str(repo), "--claim", "C1", "--provenance-mode", "strict", "--json"])
+    ov_data = json.loads(capsys.readouterr().out)
+    assert rc_ov == 1
+    assert ov_data["passed"] is False
+    assert ov_data["provenance"]["claims"]["C1"]["mode"] == "strict"
+
+    conj_repo, conj_ledger = _basic_repo(tmp_path / "conj")
+    _write(conj_repo / "tests" / "test_conj.py", "def test_ok():\n    assert True\n")
+    c1 = conj_ledger.get_claim("C1")
+    c1.declared_state = "conjecture"
+    c1.checks.append("tests/test_conj.py")
+    conj_ledger.verification = {"check_receipts": "required", "provenance": "strict"}
+    gate_conj = cl.gate_crystallize(conj_ledger, conj_repo, ["C1"])
+    assert gate_conj["eligible"] is False
+    conj_reasons = gate_conj["blocked"][0]["reasons"]
+    assert any(r.startswith("check_receipt_missing:C1") for r in conj_reasons)
+    assert any(r.startswith("provenance_unverified:") for r in conj_reasons)
+
+    # [P2-6] Late stale check receipt publication is rejected and preserves newer failure evidence!
+    pub_repo, pub_ledger = _basic_repo(tmp_path / "pub")
+    chk_f = _write(pub_repo / "tests" / "test_pub.py", "def test_ok():\n    assert True\n")
+    pub_ledger.get_claim("C1").checks.append("tests/test_pub.py")
+    pub_path = pub_repo / ".living" / "claims.json"
+    cl.save_ledger(pub_ledger, pub_path, pub_repo)
+
+    # First run succeeds on E1 (not persisted yet — simulates slow late worker).
+    slow_res = cl.run_ledger_checks(pub_ledger, pub_repo, claim_ids=["C1"], ledger_path=pub_path)
+    assert slow_res["all_passed"] is True
+    # Meanwhile, script changes -> E2, and a newer failing check runs & persists!
+    _write(chk_f, "def test_fail():\n    assert False\n")
+    fast_res = cl.run_ledger_checks(pub_ledger, pub_repo, claim_ids=["C1"], ledger_path=pub_path)
+    assert fast_res["all_passed"] is False
+    cl.persist_check_receipts(
+        pub_path,
+        pub_repo,
+        fast_res["receipts"],
+        expected_checks_by_claim={"C1": {"tests/test_pub.py"}},
+        pre_receipts_by_claim={"C1": None},
+    )
+    # Slow worker now tries to publish its older E1 receipt -> MUST fail and preserve E2 failure!
+    with pytest.raises(cl.ClaimLedgerError, match="evidence changed concurrently"):
+        cl.persist_check_receipts(
+            pub_path,
+            pub_repo,
+            slow_res["receipts"],
+            expected_checks_by_claim={"C1": {"tests/test_pub.py"}},
+            pre_receipts_by_claim={"C1": None},
+        )
+    preserved = cl.load_ledger(pub_path, pub_repo)
+    assert preserved.check_receipts["C1"]["status"] == "failed"
+    assert preserved.check_receipts["C1"]["evidence_hash"] == fast_res["receipts"]["C1"]["evidence_hash"]

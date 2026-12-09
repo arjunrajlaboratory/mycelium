@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import copy
 import datetime as dt
 import hashlib
 import json
@@ -727,10 +728,7 @@ class Claim:
     scripts: list[str] = field(default_factory=list)
     tables: list[str] = field(default_factory=list)
     checks: list[str] = field(default_factory=list)
-    value_files: list[str] = field(default_factory=list)
     data_assets: list[str] = field(default_factory=list)
-    check_receipt_mode: str | None = None
-    provenance_mode: str | None = None
     assumptions: list[Assumption] = field(default_factory=list)
     findings: list[FindingLink] = field(default_factory=list)
     cleared_hash: str | None = None
@@ -738,6 +736,10 @@ class Claim:
     cleared_by_review: str | None = None
     cleared_by_review_hash: str | None = None
     extras: dict[str, Any] = field(default_factory=dict)
+    # New verification fields are keyword-only so older positional Claim(...) calls never shift.
+    value_files: list[str] = field(default_factory=list, kw_only=True)
+    check_receipt_mode: str | None = field(default=None, kw_only=True)
+    provenance_mode: str | None = field(default=None, kw_only=True)
 
     _KNOWN_KEYS = frozenset({
         "id", "title", "analysis", "report", "section", "declared_state", "depends_on",
@@ -856,8 +858,6 @@ class ClaimLedger:
     analysis: str = ""
     claims: list[Claim] = field(default_factory=list)
     data_assets: dict[str, DataAsset] = field(default_factory=dict)
-    verification: dict[str, str] = field(default_factory=dict)
-    check_receipts: dict[str, dict[str, Any]] = field(default_factory=dict)
     hygiene_todos: list[dict[str, Any]] = field(default_factory=list)
     ingested_reviews: dict[str, dict[str, Any]] = field(default_factory=dict)
     review_snapshots: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -868,6 +868,9 @@ class ClaimLedger:
     last_full_review_report: str | None = None
     last_full_review_hash: str | None = None
     extras: dict[str, Any] = field(default_factory=dict)
+    # New verification fields are keyword-only so older positional ClaimLedger(...) calls never shift.
+    verification: dict[str, str] = field(default_factory=dict, kw_only=True)
+    check_receipts: dict[str, dict[str, Any]] = field(default_factory=dict, kw_only=True)
 
     _KNOWN_KEYS = frozenset({
         "schema_version", "analysis", "claims", "data_assets", "verification",
@@ -1679,8 +1682,15 @@ def compute_claim_hash(
     if check_hashes_out is not None:
         check_hashes_out[claim.id] = dict(check_hashes)
 
+    effective_value_files: list[str] = list(claim.value_files)
+    if ledger.provenance_mode(claim) != "advisory" and hasattr(
+        claim_provenance_verifier, "discover_claim_value_files"
+    ):
+        for vf in claim_provenance_verifier.discover_claim_value_files(claim, ledger, repo_root):
+            if vf not in effective_value_files:
+                effective_value_files.append(vf)
     value_file_hashes: dict[str, str | None] = {}
-    for vf in sorted(set(claim.value_files)):
+    for vf in sorted(set(effective_value_files)):
         vp = _resolve_or_unsafe(vf, repo_root, missing)
         if vp is None:
             value_file_hashes[vf] = None
@@ -2809,20 +2819,21 @@ def _run_provenance_verification(
     """Run read-only mechanical provenance verification once across `order`."""
     if provenance_mode_override is not None:
         default_mode = provenance_mode_override
-        claim_modes: dict[str, str] = {}
+        claim_modes: dict[str, str] = {cid: provenance_mode_override for cid in order}
     else:
         default_mode = ledger.provenance_mode()
         claim_modes = {c.id: c.provenance_mode for c in ledger.claims if c.provenance_mode}
     value_files_by_claim = {c.id: list(c.value_files) for c in ledger.claims if c.value_files}
-    return claim_provenance_verifier.verify_ledger_provenance(
-        ledger,
-        repo_root,
-        order=order,
-        default_mode=default_mode,
-        claim_modes=claim_modes,
-        value_files_by_claim=value_files_by_claim,
-        state_dir=state_dir,
-    )
+    kwargs: dict[str, Any] = {
+        "order": order,
+        "default_mode": default_mode,
+        "claim_modes": claim_modes,
+        "value_files_by_claim": value_files_by_claim,
+        "state_dir": state_dir,
+    }
+    if provenance_mode_override is not None:
+        kwargs["override_mode"] = provenance_mode_override
+    return claim_provenance_verifier.verify_ledger_provenance(ledger, repo_root, **kwargs)
 
 
 def evaluate_ledger(
@@ -3133,11 +3144,14 @@ def evaluate_ledger(
     )
 
 
-# A conjecture is crystallizable as exploratory, but not when its data or premises are
-# known to be bad: missing, unsafe or unreadable evidence, a flagged data asset, an open
-# epistemic finding, or a retracted or compromised claim anywhere upstream.
+# A conjecture is crystallizable as exploratory, but not when its data, premises,
+# or opted-in verification policies are failing or unmet: missing/unsafe/unreadable
+# evidence, flagged data asset, open epistemic finding, check/provenance policy blockers,
+# or a retracted/compromised claim anywhere upstream.
 _CONJECTURE_BLOCKING_PREFIXES = (
     *_OWN_BAD_PREMISE_PREFIXES,
+    *_CHECK_BLOCKING_PREFIXES,
+    *_PROVENANCE_BLOCKING_PREFIXES,
     "upstream_retracted:",
     "upstream_compromised:",
 )
@@ -3220,6 +3234,9 @@ def gate_crystallize(
     relevant_prov_contradictions = [
         w for w in ev.provenance_contradictions if w.get("claim_id") in relevant_claims
     ]
+    relevant_prov_warnings = [
+        w for w in ev.provenance_warnings if w.get("claim_id") in relevant_claims
+    ]
     return {
         "eligible": len(blocked) == 0,
         "allowed": allowed,
@@ -3228,6 +3245,7 @@ def gate_crystallize(
         "lineage_warnings": ev.lineage_warnings,
         "check_warnings": relevant_check_warnings,
         "provenance_contradictions": relevant_prov_contradictions,
+        "provenance_warnings": relevant_prov_warnings,
         "graph_hash": ev.graph_hash,
     }
 
@@ -3312,6 +3330,7 @@ def plan_review(
         "lineage_warnings": ev.lineage_warnings,
         "check_warnings": ev.check_warnings,
         "provenance_contradictions": ev.provenance_contradictions,
+        "provenance_warnings": ev.provenance_warnings,
         "graph_hash": ev.graph_hash,
         "full_snapshot_hash": ev.full_snapshot_hash,
     }
@@ -3326,6 +3345,7 @@ def run_ledger_checks(
     python_exe: str | None = None,
     rscript_exe: str | None = None,
     timeout_s: float = claim_check_runner.DEFAULT_CHECK_TIMEOUT_S,
+    ledger_path: Path | None = None,
 ) -> dict[str, Any]:
     """Execute declared `depends_on.checks` and build snapshot-bound receipts without locking."""
     root = Path(os.path.abspath(repo_root))
@@ -3363,6 +3383,7 @@ def run_ledger_checks(
             python_exe=python_exe,
             rscript_exe=rscript_exe,
             timeout_s=timeout_s,
+            ledger_path=ledger_path,
         )
     all_passed = all(r.get("status") == "passed" for r in receipts.values())
     return {
@@ -3944,7 +3965,9 @@ def parse_bind_specs(bind_args: list[str]) -> dict[str, tuple[list[str], str, st
     return out
 
 
-def _transitive_claim_artifacts(claim: Claim, ledger: ClaimLedger) -> list[str]:
+def _transitive_claim_artifacts(
+    claim: Claim, ledger: ClaimLedger, repo_root: Path | None = None
+) -> list[str]:
     """Collect all repo-relative artifact paths owned by `claim` and its transitive upstream claims."""
     cmap = ledger.claim_map()
     visited: set[str] = set()
@@ -3962,6 +3985,12 @@ def _transitive_claim_artifacts(claim: Claim, ledger: ClaimLedger) -> list[str]:
         paths.update(cur.tables)
         paths.update(cur.checks)
         paths.update(cur.value_files)
+        if (
+            repo_root is not None
+            and ledger.provenance_mode(cur) != "advisory"
+            and hasattr(claim_provenance_verifier, "discover_claim_value_files")
+        ):
+            paths.update(claim_provenance_verifier.discover_claim_value_files(cur, ledger, repo_root))
         for aid in cur.data_assets:
             a = ledger.data_assets.get(aid)
             if a and a.path:
@@ -3988,7 +4017,7 @@ def _artifacts_newer_than(paths: list[str], repo_root: Path, review_mtime_ns: in
     return newer
 
 
-def _all_ledger_artifacts(ledger: ClaimLedger) -> list[str]:
+def _all_ledger_artifacts(ledger: ClaimLedger, repo_root: Path | None = None) -> list[str]:
     paths: set[str] = set()
     for c in ledger.claims:
         if c.report:
@@ -3997,6 +4026,12 @@ def _all_ledger_artifacts(ledger: ClaimLedger) -> list[str]:
         paths.update(c.tables)
         paths.update(c.checks)
         paths.update(c.value_files)
+        if (
+            repo_root is not None
+            and ledger.provenance_mode(c) != "advisory"
+            and hasattr(claim_provenance_verifier, "discover_claim_value_files")
+        ):
+            paths.update(claim_provenance_verifier.discover_claim_value_files(c, ledger, repo_root))
     for a in ledger.data_assets.values():
         if a.path:
             paths.add(a.path)
@@ -4460,7 +4495,7 @@ def ingest_review(
         else:
             return missing_snapshot_reason
         newer_artifacts = _artifacts_newer_than(
-            _transitive_claim_artifacts(claim, ledger), root_abs, rev_mtime_ns
+            _transitive_claim_artifacts(claim, ledger, root_abs), root_abs, rev_mtime_ns
         )
         if newer_artifacts:
             return f"stale_review:artifact_modified_after_review:{','.join(newer_artifacts)}"
@@ -4545,7 +4580,7 @@ def ingest_review(
     full_recorded = False
     full_skipped_reason: str | None = None
     if is_full_review:
-        all_artifacts = _all_ledger_artifacts(ledger)
+        all_artifacts = _all_ledger_artifacts(ledger, root_abs)
         missing_artifacts = []
         for rel in all_artifacts:
             try:
@@ -4707,6 +4742,14 @@ def _cmd_check(args: argparse.Namespace) -> int:
                 f"  [provenance] ... and {len(ev.provenance_contradictions) - 5} more "
                 "(use --json or `verify` for full list)"
             )
+        nc_prov_warns = [w for w in ev.provenance_warnings if w.get("mode") == "no-contradictions"]
+        for pw in nc_prov_warns[:5]:
+            print(f"  [provenance-unverified] {pw['claim_id']}: {pw['message']}")
+        if len(nc_prov_warns) > 5:
+            print(
+                f"  [provenance-unverified] ... and {len(nc_prov_warns) - 5} more "
+                "(use --json or `verify` for full list)"
+            )
         if ev.hygiene_todos:
             print(f"  [hygiene] {len(ev.hygiene_todos)} non-blocking todo item(s)")
         for u in ev.unmapped_findings:
@@ -4756,6 +4799,13 @@ def _cmd_gate_crystallize(args: argparse.Namespace) -> int:
             print(f"  [provenance] {pc['claim_id']}: {pc.get('message', pc.get('code', 'contradiction'))}")
         if len(res.get("provenance_contradictions", [])) > 5:
             print(f"  [provenance] ... and {len(res['provenance_contradictions']) - 5} more")
+        nc_prov_warns = [
+            w for w in res.get("provenance_warnings", []) if w.get("mode") == "no-contradictions"
+        ]
+        for pw in nc_prov_warns[:5]:
+            print(f"  [provenance-unverified] {pw['claim_id']}: {pw['message']}")
+        if len(nc_prov_warns) > 5:
+            print(f"  [provenance-unverified] ... and {len(nc_prov_warns) - 5} more")
     return 0 if res["eligible"] else 1
 
 
@@ -4809,6 +4859,16 @@ def _cmd_plan_review(args: argparse.Namespace) -> int:
         if len(plan.get("provenance_contradictions", [])) > 5:
             print(
                 f"  [provenance] ... and {len(plan['provenance_contradictions']) - 5} more "
+                "(use --json or `verify` for full list)"
+            )
+        nc_prov_warns = [
+            w for w in plan.get("provenance_warnings", []) if w.get("mode") == "no-contradictions"
+        ]
+        for pw in nc_prov_warns[:5]:
+            print(f"  [provenance-unverified] {pw['claim_id']}: {pw['message']}")
+        if len(nc_prov_warns) > 5:
+            print(
+                f"  [provenance-unverified] ... and {len(nc_prov_warns) - 5} more "
                 "(use --json or `verify` for full list)"
             )
     _print_dry_run_note(args)
@@ -4928,10 +4988,74 @@ def _parse_claim_id_args(raw_list: list[str]) -> list[str] | None:
     return out
 
 
+def persist_check_receipts(
+    ledger_path: Path,
+    repo_root: Path,
+    receipts: dict[str, dict[str, Any]],
+    *,
+    expected_checks_by_claim: dict[str, set[str]],
+    pre_receipts_by_claim: dict[str, dict[str, Any] | None],
+) -> ClaimLedger:
+    """Atomically publish check receipts under lock, rejecting stale/overtaking writes."""
+    root = Path(os.path.abspath(repo_root))
+
+    def _persist(fresh: ClaimLedger) -> None:
+        fresh_ev = evaluate_ledger(
+            fresh, root, _include_advisories=False, _include_provenance=False
+        )
+        # Validate every target claim BEFORE mutating so publication is all-or-nothing.
+        for cid, receipt in receipts.items():
+            fresh_claim = fresh.get_claim(cid)
+            if set(fresh_claim.checks) != expected_checks_by_claim.get(cid, set()):
+                raise ClaimLedgerError(
+                    f"claim {cid}: depends_on.checks changed concurrently while checks ran; "
+                    "refusing to publish stale receipt"
+                )
+            expected_ev = (
+                receipt.get("evidence_hash_after")
+                if receipt.get("status") == "mutated"
+                else receipt.get("evidence_hash")
+            )
+            current_ev = fresh_ev.claims[cid].evidence_hash
+            if current_ev != expected_ev:
+                raise ClaimLedgerError(
+                    f"claim {cid}: evidence changed concurrently while checks ran "
+                    f"(receipt={expected_ev}, current={current_ev}); refusing to publish stale receipt"
+                )
+            existing = fresh.check_receipts.get(cid)
+            prior = pre_receipts_by_claim.get(cid)
+            if existing is not None and existing != prior:
+                ex_ran = existing.get("ran_at")
+                new_ran = receipt.get("ran_at")
+                if not (
+                    isinstance(ex_ran, str)
+                    and isinstance(new_ran, str)
+                    and new_ran > ex_ran
+                ):
+                    raise ClaimLedgerError(
+                        f"claim {cid}: a newer or concurrent check receipt was published while "
+                        "checks ran; refusing to overwrite newer evidence"
+                    )
+        for cid, receipt in receipts.items():
+            fresh.check_receipts[cid] = copy.deepcopy(receipt)
+
+    updated, _ = mutate_ledger(ledger_path, root, _persist, write=True)
+    return updated
+
+
 def _cmd_run_checks(args: argparse.Namespace) -> int:
     root, path = _resolve_root_and_path(args)
     ledger = load_ledger(path, root)
     claim_ids = _parse_claim_id_args(args.claim)
+    order = topological_order(ledger)
+    cmap = ledger.claim_map()
+    if claim_ids is not None:
+        preview_targets = [cid for cid in claim_ids if cid in cmap]
+    else:
+        preview_targets = [cid for cid in order if cmap[cid].checks]
+    pre_checks = {cid: set(cmap[cid].checks) for cid in preview_targets}
+    pre_receipts = {cid: copy.deepcopy(ledger.check_receipts.get(cid)) for cid in preview_targets}
+
     res = run_ledger_checks(
         ledger,
         root,
@@ -4940,14 +5064,16 @@ def _cmd_run_checks(args: argparse.Namespace) -> int:
         python_exe=args.python,
         rscript_exe=args.rscript,
         timeout_s=args.timeout,
+        ledger_path=path,
     )
     if args.write and res["receipts"]:
-        def _persist(fresh: ClaimLedger) -> None:
-            for cid, receipt in res["receipts"].items():
-                fresh.get_claim(cid)
-                fresh.check_receipts[cid] = receipt
-
-        mutate_ledger(path, root, _persist, write=True)
+        persist_check_receipts(
+            path,
+            root,
+            res["receipts"],
+            expected_checks_by_claim=pre_checks,
+            pre_receipts_by_claim=pre_receipts,
+        )
 
     if args.json:
         print(json.dumps(res, indent=2))

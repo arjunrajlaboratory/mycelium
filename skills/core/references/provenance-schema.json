@@ -403,6 +403,13 @@
         "script_sha256_of": {
           "const": "sanitized"
         },
+        "script_sha256_origin": {
+          "enum": [
+            "pre-run-proven",
+            "hook-post",
+            "stop-backfill"
+          ]
+        },
         "script_source": {
           "type": [
             "string",
