@@ -5075,16 +5075,16 @@ def _detect_scripts_with_cwd(
                 continue
             stage_key = (path, _stage_key(bash_cmd, m.start()))
             if stage_key not in seen_paths:
-                has_unquoted_glob = (
+                has_shell_exp = (
                     _has_unquoted_glob_or_tilde(m.group("path"))
                     if r_script is None
-                    else _has_unquoted_glob_or_tilde(bash_cmd[m.start():], stop_at_stage_end=True)
-                )
+                    else False
+                ) or _stage_has_live_expansion(bash_cmd, m.start())
                 out.append((path, None, None if cwd_unknown else effective_cwd))
                 record(m.start(), "script", raw_path,
                        "r-file" if pattern is RX_R_FILE_PATH else None,
                        operand=path_operand,
-                       unquoted_glob=has_unquoted_glob)
+                       unquoted_glob=has_shell_exp)
                 seen_paths.add(stage_key)
     runner_offsets: list[int] = []
     runner_launch_cwds: list[Path | None] = []
@@ -9488,7 +9488,8 @@ def _is_simple_non_eval_stage(stage: str) -> bool:
 
 
 def _has_unquoted_glob_or_tilde(text: str, *, stop_at_stage_end: bool = False) -> bool:
-    """Return True if ``text`` contains an unquoted shell glob (``*``, ``?``, ``[``) or tilde expansion."""
+    """Return True if ``text`` contains an unquoted shell glob (``*``, ``?``, ``[``),
+    tilde expansion, or live ``$`` shell parameter/command expansion."""
     n = len(text)
     i = 0
     quote: str | None = None
@@ -9519,13 +9520,15 @@ def _has_unquoted_glob_or_tilde(text: str, *, stop_at_stage_end: bool = False) -
                 continue
             if c == "#" and at_word_start:
                 return False
-            if c == "$" and i + 1 < n and text[i + 1] == "'":
-                quote = "$'"
-                at_word_start = False
-                after_tilde_delim = False
-                i += 2
-                continue
-            if c in ("*", "?", "["):
+            if c == "$":
+                if i + 1 < n and text[i + 1] == "'":
+                    quote = "$'"
+                    at_word_start = False
+                    after_tilde_delim = False
+                    i += 2
+                    continue
+                return True
+            if c in ("*", "?", "[", "`"):
                 return True
             if c == "~" and after_tilde_delim:
                 return True
@@ -9549,8 +9552,84 @@ def _has_unquoted_glob_or_tilde(text: str, *, stop_at_stage_end: bool = False) -
                 continue
             if c == '"':
                 quote = None
+                i += 1
+                continue
+            if c == "`":
+                return True
+            if c == "$" and i + 1 < n and (
+                text[i + 1].isalnum() or text[i + 1] in "_({[@*#?-$!"
+            ):
+                return True
             i += 1
     return False
+
+
+def _stage_has_live_expansion(bash_cmd: str, match_offset: int) -> bool:
+    """Return True if the shell stage containing ``match_offset`` has unquoted glob/tilde or ``$`` expansion."""
+    n = len(bash_cmd)
+    i = 0
+    quote: str | None = None
+    at_word_start = True
+    stage_start = 0
+    stage_end = n
+    while i < n:
+        c = bash_cmd[i]
+        if quote is None:
+            if c in (" ", "\t"):
+                at_word_start = True
+                i += 1
+                continue
+            if c == "\\":
+                at_word_start = False
+                i += 2
+                continue
+            if c in ("'", '"'):
+                quote = c
+                at_word_start = False
+                i += 1
+                continue
+            if c == "$" and i + 1 < n and bash_cmd[i + 1] == "'":
+                quote = "$'"
+                at_word_start = False
+                i += 2
+                continue
+            if c == "#" and at_word_start:
+                if i >= match_offset:
+                    stage_end = i
+                    break
+                while i < n and bash_cmd[i] not in ("\n", "\r"):
+                    i += 1
+                continue
+            if c in ("\n", "\r", ";", "|", "&"):
+                sep_end = i + 2 if (c in ("|", "&") and i + 1 < n and bash_cmd[i + 1] == c) else i + 1
+                if i < match_offset:
+                    stage_start = sep_end
+                    at_word_start = True
+                    i = sep_end
+                    continue
+                stage_end = i
+                break
+            at_word_start = False
+            i += 1
+        elif quote == "'":
+            if c == "'":
+                quote = None
+            i += 1
+        elif quote == "$'":
+            if c == "\\":
+                i += 2
+                continue
+            if c == "'":
+                quote = None
+            i += 1
+        else:
+            if c == "\\":
+                i += 2
+                continue
+            if c == '"':
+                quote = None
+            i += 1
+    return _has_unquoted_glob_or_tilde(bash_cmd[stage_start:stage_end])
 
 
 def _classify_call_isolation(
@@ -9617,18 +9696,13 @@ def _classify_call_isolation(
             if c == "~" and after_tilde_delim:
                 return "unisolated"
             if c == "$":
-                if i + 1 < n and raw_cmd[i + 1] in ("(", "[", "{"):
-                    return "unisolated"
                 if i + 1 < n and raw_cmd[i + 1] == "'":
                     quote = "$'"
                     at_word_start = False
                     after_tilde_delim = False
                     i += 2
                     continue
-                at_word_start = False
-                after_tilde_delim = False
-                i += 1
-                continue
+                return "unisolated"
             if c == "&":
                 if i + 1 < n and raw_cmd[i + 1] == "&":
                     if i + 2 < n and raw_cmd[i + 2] == "&":
@@ -9672,9 +9746,7 @@ def _classify_call_isolation(
                 return "unisolated"
             if c == "$" and i + 1 < n:
                 nxt = raw_cmd[i + 1]
-                if nxt == "(":
-                    return "unisolated"
-                if nxt == "{" and i + 2 < n and raw_cmd[i + 2] in " \t|\n\r":
+                if nxt.isalnum() or nxt in "_({[@*#?-$!":
                     return "unisolated"
             i += 1
 

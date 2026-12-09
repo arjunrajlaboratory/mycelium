@@ -1712,24 +1712,41 @@ def compute_claim_hash(
         check_hashes_out[claim.id] = dict(check_hashes)
 
     effective_value_files: list[str] = list(claim.value_files)
+    _norm_vf = (
+        claim_provenance_verifier._normalize_repo_rel_posix
+        if hasattr(claim_provenance_verifier, "_normalize_repo_rel_posix")
+        else None
+    )
+    seen_vf_norm: set[str] = set()
+    for vf in effective_value_files:
+        norm = _norm_vf(vf) if _norm_vf is not None else vf
+        if norm:
+            seen_vf_norm.add(norm)
     if ledger.provenance_mode(claim) != "advisory" and hasattr(
         claim_provenance_verifier, "discover_claim_value_files"
     ):
         for vf in claim_provenance_verifier.discover_claim_value_files(claim, ledger, repo_root):
-            if vf not in effective_value_files:
+            norm = _norm_vf(vf) if _norm_vf is not None else vf
+            if vf not in effective_value_files and (norm is None or norm not in seen_vf_norm):
                 effective_value_files.append(vf)
+                if norm:
+                    seen_vf_norm.add(norm)
     value_file_hashes: dict[str, str | None] = {}
+    value_file_hashes_norm: dict[str, str | None] = {}
     for vf in sorted(set(effective_value_files)):
         vp = _resolve_or_unsafe(vf, repo_root, missing)
         if vp is None:
-            value_file_hashes[vf] = None
+            vf_digest: str | None = None
         elif vp.is_file():
-            value_file_hashes[vf] = _hash_or_unreadable(vp, vf, file_cache, missing)
+            vf_digest = _hash_or_unreadable(vp, vf, file_cache, missing)
         else:
-            value_file_hashes[vf] = None
+            vf_digest = None
             missing.append(f"value_file:{vf}")
+        value_file_hashes[vf] = vf_digest
+        norm_key = (_norm_vf(vf) if _norm_vf is not None else vf) or vf
+        value_file_hashes_norm[norm_key] = vf_digest
     if value_file_hashes_out is not None:
-        value_file_hashes_out[claim.id] = dict(value_file_hashes)
+        value_file_hashes_out[claim.id] = value_file_hashes_norm
 
     asset_snapshot: dict[str, dict[str, Any]] = {}
     for aid in sorted(set(claim.data_assets)):
@@ -4520,6 +4537,7 @@ def ingest_review(
     def _evict_vf_cache() -> None:
         for vf_rel in tracked_vf_rels:
             file_cache.pop(root_abs / vf_rel, None)
+            file_cache.pop(Path(os.path.abspath(root_abs / vf_rel)), None)
 
     if ledger.has_enforcing_provenance():
         prov_cache = _run_provenance_verification(ledger, root_abs, ev_pre.topo_order)
@@ -4587,6 +4605,7 @@ def ingest_review(
             return f"stale_review:artifact_modified_after_review:{','.join(newer_artifacts)}"
         return None
 
+    prior_clear_state: dict[str, tuple[str | None, str | None, str | None, str | None]] = {}
     for cid in ev_cur.topo_order:
         if cid not in clear_set:
             continue
@@ -4648,6 +4667,12 @@ def ingest_review(
             clear_skipped.append({"claim_id": cid, "reason": ";".join(prov_bad)})
             continue
 
+        prior_clear_state[cid] = (
+            claim.cleared_hash,
+            claim.cleared_at,
+            claim.cleared_by_review,
+            claim.cleared_by_review_hash,
+        )
         claim.cleared_hash = cev.current_hash
         claim.cleared_at = ts
         claim.cleared_by_review = rev_rel
@@ -4676,6 +4701,42 @@ def ingest_review(
             cur_vf = {k: v for k, v in (final_vf.get(cid) or {}).items() if v is not None}
             if cur_vf != prov_vf:
                 value_file_race[cid] = "stale_review:value_file_changed_during_verification"
+
+    # [R5-P2-1] Roll back any claim cleared earlier in this ingest if a post-loop value-file race
+    # hit that claim (or any ancestor it depends on), and drop its review pin before returning.
+    if value_file_race:
+        rolled_back: set[str] = set()
+        for cid in ev_final.topo_order:
+            if cid not in prior_clear_state:
+                continue
+            raced_ancestor = next((up for up in cmap[cid].depends_on_claims if up in rolled_back), None)
+            if cid in value_file_race or raced_ancestor is not None:
+                prev_hash, prev_at, prev_rev, prev_rev_hash = prior_clear_state[cid]
+                c_obj = cmap[cid]
+                c_obj.cleared_hash = prev_hash
+                c_obj.cleared_at = prev_at
+                c_obj.cleared_by_review = prev_rev
+                c_obj.cleared_by_review_hash = prev_rev_hash
+                rolled_back.add(cid)
+                verified_evidence.pop(cid, None)
+                reason = (
+                    value_file_race[cid]
+                    if cid in value_file_race
+                    else f"upstream_open:{raced_ancestor}"
+                )
+                clear_skipped.append({"claim_id": cid, "reason": reason})
+        for cid in value_file_race:
+            verified_evidence.pop(cid, None)
+        if rolled_back:
+            cleared_now = [cid for cid in cleared_now if cid not in rolled_back]
+            ev_final = evaluate_ledger(
+                ledger,
+                root_abs,
+                _file_cache=file_cache,
+                _report_cache=report_cache,
+                _include_advisories=False,
+                _provenance_result=prov_cache,
+            )
 
     if prior_review is None:
         # Pin every claim whose evidence this review verifiably saw, not only the --clear

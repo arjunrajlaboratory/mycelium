@@ -2370,3 +2370,76 @@ def test_r4_p2_5_unittest_bootstrap_sets_package_spec_for_importlib_resources(tm
     rec = ccr.run_claim_checks(c1, ledger, root, runner="unittest")
     assert rec["status"] == "passed", rec
     assert rec["checks"][0]["passed_count"] == 1
+
+
+def test_r5_p1_2_pytest_ignores_stale_assertion_rewrite_pyc(tmp_path: Path) -> None:
+    """[R5-P1-2] `_NO_PYC_SITECUSTOMIZE` intercepts `_pytest.assertion.rewrite._read_pyc` so a
+    stale pytest rewrite `.pyc` with matching size & integer mtime cannot pass a modified test."""
+    chk = _write(
+        tmp_path / "tests" / "test_rw_stale.py",
+        "def test_live():\n    assert 1 == 1\n",
+    )
+    # Run ordinary pytest once to create `__pycache__/test_rw_stale.*pytest*.pyc`.
+    r_seed = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", str(chk)],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+    )
+    assert r_seed.returncode == 0, r_seed.stdout + r_seed.stderr
+    pycs = list((tmp_path / "tests" / "__pycache__").glob("*pytest*.pyc"))
+    assert pycs, "expected pytest assertion-rewrite .pyc to be created"
+
+    # Overwrite with a FAILING assertion keeping exact byte length and mtime!
+    orig_st = chk.stat()
+    failing_src = "def test_live():\n    assert 1 == 2\n"
+    assert len(failing_src.encode("utf-8")) == orig_st.st_size
+    chk.write_text(failing_src, encoding="utf-8")
+    os.utime(chk, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+
+    # 1. Directly verify `_NO_PYC_SITECUSTOMIZE` forces `_pytest.assertion.rewrite._read_pyc` -> None!
+    sc_dir = tmp_path / "_sc_probe"
+    sc_dir.mkdir()
+    (sc_dir / "sitecustomize.py").write_text(ccr._NO_PYC_SITECUSTOMIZE + "\n", encoding="utf-8")
+    probe_env = dict(os.environ)
+    probe_env["PYTHONPATH"] = str(sc_dir)
+    probe_env["MYCELIUM_NO_PYC_ROOT"] = str(tmp_path)
+    out = subprocess.check_output(
+        [
+            sys.executable,
+            "-c",
+            "import pathlib, _pytest.assertion.rewrite as rw; "
+            f"print(rw._read_pyc(pathlib.Path({str(chk)!r}), pathlib.Path({str(pycs[0])!r})))",
+        ],
+        env=probe_env,
+        text=True,
+    )
+    assert out.strip() == "None"
+
+    # 2. End-to-end `run_claim_checks(..., runner='pytest')` MUST FAIL against the modified source!
+    root, ledger, c1 = _basic_repo(tmp_path, checks=["tests/test_rw_stale.py"])
+    rec = ccr.run_claim_checks(c1, ledger, root, runner="pytest")
+    assert rec["status"] == "failed", rec
+    assert rec["checks"][0]["failed_count"] == 1
+    assert rec["checks"][0]["passed_count"] == 0
+
+
+def test_r5_p2_4_unittest_bootstrap_attaches_nested_child_packages(tmp_path: Path) -> None:
+    """[R5-P2-4] Synthetic nested packages are attached as attributes on parent packages so
+    `import pkg.sub; pkg.sub.FLAG` works cleanly under `--runner unittest`."""
+    _write(tmp_path / "pkg" / "__init__.py", "TOP = 'ok'\n")
+    _write(tmp_path / "pkg" / "sub" / "__init__.py", "FLAG = True\n")
+    _write(
+        tmp_path / "pkg" / "sub" / "test_nested_attr.py",
+        "import unittest\n"
+        "import pkg\n"
+        "import pkg.sub\n\n"
+        "class NestedPkgTest(unittest.TestCase):\n"
+        "    def test_attr_access(self):\n"
+        "        self.assertEqual(pkg.TOP, 'ok')\n"
+        "        self.assertTrue(pkg.sub.FLAG)\n",
+    )
+    root, ledger, c1 = _basic_repo(tmp_path, checks=["pkg/sub/test_nested_attr.py"])
+    rec = ccr.run_claim_checks(c1, ledger, root, runner="unittest")
+    assert rec["status"] == "passed", rec
+    assert rec["checks"][0]["passed_count"] == 1

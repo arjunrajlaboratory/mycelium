@@ -840,18 +840,13 @@ def _split_isolated_stages(
             if c == ">":
                 return None
             if c == "$":
-                if i + 1 < n and bash_cmd[i + 1] in ("(", "[", "{"):
-                    return None
                 if i + 1 < n and bash_cmd[i + 1] == "'":
                     quote = "$'"
                     at_word_start = False
                     after_tilde_delim = False
                     i += 2
                     continue
-                at_word_start = False
-                after_tilde_delim = False
-                i += 1
-                continue
+                return None
             if c in ("`", "(", ")", "{", "}", "|", ";", "*", "?", "["):
                 return None
             if c == "~" and after_tilde_delim:
@@ -899,9 +894,7 @@ def _split_isolated_stages(
                 return None
             if c == "$" and i + 1 < n:
                 nxt = bash_cmd[i + 1]
-                if nxt == "(":
-                    return None
-                if nxt == "{" and i + 2 < n and bash_cmd[i + 2] in " \t|\n\r":
+                if nxt.isalnum() or nxt in "_({[@*#?-$!":
                     return None
             i += 1
 
@@ -2612,21 +2605,29 @@ def _dvc_lock_has_unexpected_params(
     repo_root: Path,
     yaml_cache: dict[str, tuple[Any, str | None]],
 ) -> str | None:
-    """For a DVC step whose export listed ZERO param inputs, detect if live ``dvc.lock`` adds params."""
+    """For a DVC step whose export listed ZERO param inputs, detect if live ``dvc.lock`` adds params.
+
+    Fails closed when ``dvc.lock`` exists on disk but no YAML parser is installed (cannot prove
+    the lock adds no parameters). Returns ``None`` only when no ``dvc.lock`` exists or the parsed
+    lock confirms no tracked ``params`` on ``step_name``.
+    """
     if raw_step.get("tool") != "dvc":
         return None
     norm_wf = _normalize_repo_rel_posix(raw_step.get("workflow_file"))
     step_name = raw_step.get("step")
     if not norm_wf or not isinstance(step_name, str) or not step_name:
         return None
-    loader = eds._yaml_loader()
-    if loader is None:
-        return None
     folder = posixpath.dirname(norm_wf)
     lock_rel = posixpath.join(folder, "dvc.lock") if folder else "dvc.lock"
-    lock_doc, lock_err = _load_yaml_safe_cached(lock_rel, repo_root, loader, yaml_cache)
-    if lock_err == "missing":
+    _raw_bytes, _ident, raw_err, _detail = _read_contained_regular_bytes(lock_rel, repo_root)
+    if raw_err == "missing":
         return None
+    if raw_err is not None:
+        return f"dvc-lock-{raw_err}"
+    loader = eds._yaml_loader()
+    if loader is None:
+        return "no-yaml-loader"
+    lock_doc, lock_err = _load_yaml_safe_cached(lock_rel, repo_root, loader, yaml_cache)
     if lock_err is not None or not isinstance(lock_doc, dict):
         return f"dvc-lock-{lock_err or 'invalid'}"
     locked_stages = lock_doc.get("stages")

@@ -3577,3 +3577,95 @@ def test_r4_p2_3_and_p2_4_clear_loop_cache_eviction_and_full_review_race_blockin
     pinned = ledger_f.ingested_reviews.get(res_f["review_hash"])
     assert pinned is None or "C1" not in (pinned.get("evidence_hashes") or {})
     assert pinned is None or "full_snapshot_hash" not in pinned
+
+
+def test_r5_p2_1_and_p2_2_ev_final_rollback_and_dot_slash_value_file_normalization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R5-P2-1 & R5-P2-2]
+    1. A value-file race first detected in `ev_final` rolls back clearance metadata and drops
+       the claim from `cleared_claims` and `ingested_reviews`.
+    2. An unchanged `./numbers.json` declared in `depends_on.value_files` does NOT trigger a
+       false `value_file_changed_during_verification` race."""
+    import hashlib
+    import os
+
+    # [R5-P2-1] Post-loop race detected in ev_final rolls back C1 clearance + review pin!
+    repo_r, ledger_r = _basic_repo(tmp_path / "ev_final_race")
+    ledger_r.verification = {"provenance": "no-contradictions"}
+    rel_t1 = "analysis/demo/out_cov.csv"
+    t1_sha = hashlib.sha256((repo_r / rel_t1).read_bytes()).hexdigest()
+    good_payload = json.dumps(
+        {"values": [{"key": "k", "value": 1, "source": {"path": rel_t1, "sha256": t1_sha, "locator": {"row": 1}}}]}
+    )
+    stale_payload = json.dumps(
+        {"values": [{"key": "k", "value": 1, "source": {"path": rel_t1, "sha256": "0" * 64, "locator": {"row": 1}}}]}
+    )
+    num_r = _write(repo_r / "analysis" / "demo" / "outputs" / "numbers.json", good_payload)
+    orig_st_r = num_r.stat()
+    ev0_r = cl.evaluate_ledger(ledger_r, repo_r)
+    rev_r = _write(
+        repo_r / ".living" / "outputs" / "reviews" / "r_evfinal.md",
+        _valid_review(
+            title="# Full Review",
+            scope="Full repo review (analysis/demo)",
+            snapshot=ev0_r.full_snapshot_hash,
+            findings_body="No findings.\n",
+        ),
+    )
+
+    orig_eval = cl.evaluate_ledger
+    eval_calls = 0
+
+    def _swap_before_ev_final(*args, **kwargs):
+        nonlocal eval_calls
+        eval_calls += 1
+        # Call 1: ev_pre; Call 2: ev_cur (post-prov); Call 3: ev_final (after C1 cleared in loop!)
+        if eval_calls == 3:
+            _write(num_r, stale_payload)
+            os.utime(num_r, ns=(orig_st_r.st_atime_ns, orig_st_r.st_mtime_ns))
+        return orig_eval(*args, **kwargs)
+
+    monkeypatch.setattr(cl, "evaluate_ledger", _swap_before_ev_final)
+    res_r = cl.ingest_review(ledger_r, rev_r, repo_r, clear_claims=["C1"], is_full_review=True)
+    assert res_r["cleared_claims"] == []
+    assert any(
+        s["claim_id"] == "C1" and "value_file_changed_during_verification" in s["reason"]
+        for s in res_r["clear_skipped"]
+    )
+    c1 = ledger_r.get_claim("C1")
+    assert c1.cleared_hash is None
+    assert c1.cleared_at is None
+    assert c1.cleared_by_review is None
+    assert c1.cleared_by_review_hash is None
+    assert res_r["full_review_recorded"] is False
+    assert res_r["full_review_skipped"] == "stale_review:value_file_changed_during_verification"
+    pinned_r = ledger_r.ingested_reviews.get(res_r["review_hash"])
+    assert pinned_r is None or "C1" not in (pinned_r.get("evidence_hashes") or {})
+    monkeypatch.undo()
+
+    # [R5-P2-2] Unchanged `./numbers.json` declared explicitly must NOT cause a false race!
+    repo_d, ledger_d = _basic_repo(tmp_path / "dot_slash_vf")
+    ledger_d.verification = {"provenance": "no-contradictions"}
+    t1_d_sha = hashlib.sha256((repo_d / rel_t1).read_bytes()).hexdigest()
+    _write(
+        repo_d / "numbers.json",
+        json.dumps(
+            {"values": [{"key": "k", "value": 1, "source": {"path": rel_t1, "sha256": t1_d_sha, "locator": {"row": 1}}}]}
+        ),
+    )
+    ledger_d.get_claim("C1").value_files.append("./numbers.json")
+    ev0_d = cl.evaluate_ledger(ledger_d, repo_d)
+    rev_d = _write(
+        repo_d / ".living" / "outputs" / "reviews" / "r_dotslash.md",
+        _valid_review(
+            title="# Full Review",
+            scope="Full repo review (analysis/demo)",
+            snapshot=ev0_d.full_snapshot_hash,
+            findings_body="No findings.\n",
+        ),
+    )
+    res_d = cl.ingest_review(ledger_d, rev_d, repo_d, clear_claims=["C1"], is_full_review=True)
+    assert res_d["cleared_claims"] == ["C1"], res_d
+    assert res_d["clear_skipped"] == []
+    assert res_d["full_review_recorded"] is True, res_d

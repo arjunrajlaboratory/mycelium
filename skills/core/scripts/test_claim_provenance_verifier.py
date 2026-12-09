@@ -3631,3 +3631,156 @@ def test_r4_p2_6_explicit_null_warnings_treated_as_malformed(repo: Path) -> None
         claims=[cl.Claim(id="C_NULL", title="Null warning", tables=["analysis/ef/outputs/warn_null.csv"])]
     )
     _assert_unverified_three_modes(ledger, repo, "C_NULL", "declared_step_malformed_warnings")
+
+
+def test_r5_p1_1_shell_variable_expansion_cannot_certify_producer(repo: Path) -> None:
+    """[R5-P1-1] Live `$VAR` expansion (`python3 -W$FILTER intended.py` or `"$VAR"`) can shift argv
+    to another script; must fail both isolation classification and pre-run-proven script proof."""
+    import time
+    import extract_data_lineage_event as edle
+
+    for attack in (
+        "python3 -W$FILTER intended.py",
+        'python3 "-W$FILTER" intended.py',
+        "python3 $SCRIPT",
+        'python3 "$1" intended.py',
+    ):
+        assert edle._classify_call_isolation(attack, stage_count=1, dropped=0) == "unisolated", attack
+        assert not cpv._is_isolated_single_script_cmd(attack, allow_placeholders=False), attack
+        assert not cpv._is_isolated_single_script_cmd(attack, allow_placeholders=True), attack
+
+    # Single-quoted `$FILTER` and escaped `\$5` inside double quotes remain isolated.
+    for safe in (
+        "python3 intended.py --tag '$FILTER'",
+        'python3 intended.py --price "\\$5"',
+        "python3 intended.py --sep $'\\t'",
+    ):
+        assert edle._classify_call_isolation(safe, stage_count=1, dropped=0) == "single-stage", safe
+        assert cpv._is_isolated_single_script_cmd(safe, allow_placeholders=False), safe
+
+    # End-to-end: `python3 -W$FILTER intended.py` where `other.py` actually writes the table.
+    write_file(repo, "intended.py", "open('outputs/v.csv', 'w').write('intended\\n')\n")
+    write_file(repo, "other.py", "open('outputs/v.csv', 'w').write('other\\n')\n")
+    (repo / "outputs").mkdir(parents=True, exist_ok=True)
+    time.sleep(0.05)
+
+    _run_real_observed_call(
+        repo,
+        "c_var_exp",
+        "python3 -W$FILTER intended.py",
+        lambda: write_file(repo, "outputs/v.csv", "other\n"),
+    )
+    manifest = stop.extract(
+        repo / "events.tmp",
+        "sess_r5_p1_1",
+        str(repo),
+        repo / ".mycelium" / "io" / "obs",
+    )
+    by_obs = {a.get("observation_id"): a for a in manifest["actions"]}
+    assert by_obs["claude:c_var_exp"]["call_isolation"] == "unisolated"
+    assert by_obs["claude:c_var_exp"].get("script_sha256_origin") != "pre-run-proven"
+
+    (repo / ".living" / "log" / "data-lineage").mkdir(parents=True, exist_ok=True)
+    stop.write_manifest_atomic(
+        repo / ".living" / "log" / "data-lineage" / "sess_r5_p1_1.json", manifest
+    )
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Var exp", scripts=["intended.py"], tables=["outputs/v.csv"])]
+    )
+    _assert_unverified_three_modes(ledger, repo, "C1", "compound_or_unisolated_shell_call")
+
+
+def test_r5_p2_3_zero_param_dvc_check_fails_closed_without_yaml_loader(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R5-P2-3] Zero-param DVC export with a live dvc.lock on disk must fail closed
+    when no YAML loader is available instead of silently returning verified."""
+    out_text = "y\n2\n"
+    out_md5 = hashlib.md5(out_text.encode("utf-8")).hexdigest()
+    write_file(repo, "analysis/ef/outputs/out.csv", out_text)
+    write_file(repo, "analysis/ef/dvc.yaml", "stages:\n  fit:\n    cmd: python fit.py\n")
+    write_file(
+        repo,
+        "analysis/ef/dvc.lock",
+        "schema: '2.0'\nstages:\n  fit:\n    cmd: python fit.py\n    params:\n      extra.yaml:\n        beta: 1\n"
+        f"    outs:\n    - path: outputs/out.csv\n      hash: md5\n      md5: {out_md5}\n      size: {len(out_text.encode('utf-8'))}\n",
+    )
+    write_declared_record(
+        repo,
+        [
+            make_declared_step(
+                step_id="dvc:analysis/ef/dvc.yaml:fit",
+                inputs=[],
+                outputs=[
+                    make_declared_file(
+                        "analysis/ef/outputs/out.csv",
+                        out_text,
+                        "matches-run",
+                        tool_hash={"md5": out_md5},
+                    )
+                ],
+            )
+        ],
+    )
+    ledger = cl.ClaimLedger(claims=[cl.Claim(id="C1", title="No YAML", tables=["analysis/ef/outputs/out.csv"])])
+    monkeypatch.setattr(eds, "_yaml_loader", lambda: None)
+    _assert_unverified_three_modes(ledger, repo, "C1", "declared_param_lock_mismatch")
+
+
+def test_r5_p3_1_and_p3_2_alias_bomb_budget_and_numeric_param_key(repo: Path) -> None:
+    """[R5-P3-1 & R5-P3-2] Exponential acyclic YAML alias bombs hit the node budget cleanly,
+    and numeric tracked parameter keys degrade to `unreadable` instead of raising AttributeError."""
+    # [R5-P3-1] 15-level doubling alias DAG -> 2^15 > _MAX_PARAM_NODES (10_000)
+    lines = ["schema: '2.0'", "stages:", "  fit:", "    cmd: python fit.py", "    params:", "      params.yaml:"]
+    lines.append("        a0: &a0 [1]")
+    for k in range(1, 16):
+        lines.append(f"        a{k}: &a{k} [*a{k - 1}, *a{k - 1}]")
+    out_text = "y\n2\n"
+    out_md5 = hashlib.md5(out_text.encode("utf-8")).hexdigest()
+    lines.extend([
+        "    outs:",
+        "    - path: outputs/out.csv",
+        "      hash: md5",
+        f"      md5: {out_md5}",
+        f"      size: {len(out_text.encode('utf-8'))}",
+    ])
+    write_file(repo, "analysis/ef/outputs/out.csv", out_text)
+    write_file(repo, "analysis/ef/params.yaml", "a0: [1]\n")
+    write_file(repo, "analysis/ef/dvc.yaml", "stages:\n  fit:\n    cmd: python fit.py\n")
+    write_file(repo, "analysis/ef/dvc.lock", "\n".join(lines) + "\n")
+
+    assert eds.main(["--root", str(repo), "dvc"]) == 0
+    decl_doc = json.loads(next((repo / ".living" / "log" / "declared-steps" / "dvc").glob("*.json")).read_text("utf-8"))
+    assert decl_doc["steps"][0]["inputs"][0]["hash_status"] == "unreadable"
+
+    write_declared_record(
+        repo,
+        [
+            make_declared_step(
+                step_id="dvc:analysis/ef/dvc.yaml:fit",
+                inputs=[
+                    make_declared_file(
+                        "analysis/ef/params.yaml", None, "params-match", params_sha256="a" * 64
+                    )
+                ],
+                outputs=[
+                    make_declared_file(
+                        "analysis/ef/outputs/out.csv", out_text, "matches-run", tool_hash={"md5": out_md5}
+                    )
+                ],
+            )
+        ],
+    )
+    ledger = cl.ClaimLedger(claims=[cl.Claim(id="C1", title="Bomb", tables=["analysis/ef/outputs/out.csv"])])
+    _assert_unverified_three_modes(ledger, repo, "C1", "declared_param_unverifiable")
+
+    # [R5-P3-2] Numeric parameter key `1: 100` in dvc.lock degrades cleanly to `unreadable`!
+    write_file(
+        repo,
+        "analysis/ef/dvc.lock",
+        "schema: '2.0'\nstages:\n  fit:\n    cmd: python fit.py\n    params:\n      params.yaml:\n        1: 100\n"
+        f"    outs:\n    - path: outputs/out.csv\n      hash: md5\n      md5: {out_md5}\n      size: {len(out_text.encode('utf-8'))}\n",
+    )
+    assert eds.main(["--root", str(repo), "dvc"]) == 0
+    decl_doc2 = json.loads(next((repo / ".living" / "log" / "declared-steps" / "dvc").glob("*.json")).read_text("utf-8"))
+    assert decl_doc2["steps"][0]["inputs"][0]["hash_status"] == "unreadable"

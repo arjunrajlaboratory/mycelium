@@ -407,6 +407,8 @@ _MISSING = object()
 
 def _lookup(tree: Any, dotted: str) -> Any:
     """``a.b.c`` in nested mappings, as DVC names a parameter."""
+    if not isinstance(dotted, str):
+        return _MISSING
     node = tree
     for part in dotted.split("."):
         if not isinstance(node, dict) or part not in node:
@@ -416,6 +418,7 @@ def _lookup(tree: Any, dotted: str) -> Any:
 
 
 _MAX_PARAM_DEPTH = 64
+_MAX_PARAM_NODES = 10_000
 
 
 def _canonical_param_value(
@@ -423,13 +426,19 @@ def _canonical_param_value(
     *,
     _seen: set[int] | None = None,
     _depth: int = 0,
+    _budget: list[int] | None = None,
 ) -> Any:
     """Type-tagged deterministic representation of a YAML parameter value.
 
-    Raises ``ValueError`` on cyclic (YAML anchor/alias) or overly deep structures.
+    Raises ``ValueError`` on cyclic (YAML anchor/alias), overly deep, or
+    exponentially expanding alias-DAG structures.
     """
     if _depth > _MAX_PARAM_DEPTH:
         raise ValueError("parameter nesting depth exceeded")
+    budget = _budget if _budget is not None else [_MAX_PARAM_NODES]
+    budget[0] -= 1
+    if budget[0] < 0:
+        raise ValueError("parameter node budget exceeded")
     if val is None:
         return ["null"]
     if isinstance(val, bool):
@@ -447,7 +456,10 @@ def _canonical_param_value(
             raise ValueError("cyclic parameter list")
         seen.add(oid)
         try:
-            return ["list", [_canonical_param_value(v, _seen=seen, _depth=_depth + 1) for v in val]]
+            return [
+                "list",
+                [_canonical_param_value(v, _seen=seen, _depth=_depth + 1, _budget=budget) for v in val],
+            ]
         finally:
             seen.discard(oid)
     if isinstance(val, dict):
@@ -459,8 +471,8 @@ def _canonical_param_value(
         try:
             items = [
                 (
-                    _canonical_param_value(k, _seen=seen, _depth=_depth + 1),
-                    _canonical_param_value(v, _seen=seen, _depth=_depth + 1),
+                    _canonical_param_value(k, _seen=seen, _depth=_depth + 1, _budget=budget),
+                    _canonical_param_value(v, _seen=seen, _depth=_depth + 1, _budget=budget),
                 )
                 for k, v in val.items()
             ]
@@ -511,7 +523,7 @@ def _params_entry(root: Path, base: str, raw: str, tracked: Any,
     except Exception:  # noqa: BLE001 - not YAML or JSON (a .py or .toml file)
         entry["hash_status"] = "unreadable"
         return entry
-    if not isinstance(tracked, dict):
+    if not isinstance(tracked, dict) or not all(isinstance(k, str) for k in tracked):
         entry["hash_status"] = "unreadable"
         return entry
     try:
