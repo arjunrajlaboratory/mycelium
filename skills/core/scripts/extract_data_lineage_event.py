@@ -106,7 +106,7 @@ def _shell_path_pattern(extension: str) -> str:
     return _shell_word_ending_pattern(extension)
 
 
-_PYTHON_EXE_NAME = r"python(?:\d+(?:\.\d+)*)?"
+_PYTHON_EXE_NAME = r"python(?:\d+(?:\.\d+)*(?:[td]{1,2})?)?"
 _PYTHON_EXE = _shell_executable_pattern(_PYTHON_EXE_NAME)
 _PYTHON_COMMAND = rf"(?<![A-Za-z0-9_.-])(?P<python_exe>{_PYTHON_EXE})"
 _PYTHON_FLAG = (
@@ -538,7 +538,7 @@ _ROOT_ASSIGNMENT_RX = re.compile(
 
 
 # An interpreter held in a variable: `PY=/x/venv/bin/python; $PY run.py`.
-_INTERPRETER_BASENAME_RX = re.compile(r"python(?:\d+(?:\.\d+)*)?|Rscript|R")
+_INTERPRETER_BASENAME_RX = re.compile(r"python(?:\d+(?:\.\d+)*(?:[td]{1,2})?)?|Rscript|R")
 _LITERAL_VALUE_RX = re.compile(r"'([^']*)'|\"([^\"$`\\]*)\"|([^\s;&|<>()'\"$`\\*?\[\]{}~]+)")
 
 
@@ -4671,7 +4671,12 @@ def _sbatch_detection(args: list[str], cwd: Path) -> _RunnerRun | None:
         return None
     if chdir is None and header.chdir is not None:
         chdir = header.chdir
-    return _RunnerRun(str(script), None, chdir)
+    raw_script_entry = (
+        str(Path(options.chdir) / options.script)
+        if options.chdir is not None and not Path(options.script).is_absolute()
+        else options.script
+    )
+    return _RunnerRun(raw_script_entry, None, chdir)
 
 
 def _bash_script_path(script: str, cwd: Path, env: dict[str, str | None]) -> str:
@@ -4779,6 +4784,7 @@ def _detect_runners(
     require_execution_evidence: bool,
     offsets: list[int] | None = None,
     launch_cwds: list[Path | None] | None = None,
+    raw_entries: list[str | None] | None = None,
 ) -> list[tuple[Path | None, str | None, Path | None]]:
     """Detect proven pipeline-runner and shell-script executions.
 
@@ -4830,6 +4836,8 @@ def _detect_runners(
                     offsets.append(m.start())
                 if launch_cwds is not None:
                     launch_cwds.append(None if cwd_unknown else effective_cwd)
+                if raw_entries is not None:
+                    raw_entries.append(None)
                 continue
             unresolved = Path(run.entry)
             if not unresolved.is_absolute():
@@ -4850,6 +4858,8 @@ def _detect_runners(
                 offsets.append(m.start())
             if launch_cwds is not None:
                 launch_cwds.append(None if cwd_unknown else effective_cwd)
+            if raw_entries is not None:
+                raw_entries.append(run.entry)
     return out
 
 
@@ -4882,9 +4892,13 @@ def _detect_scripts_with_cwd(
 
     def record(offset: int | None, kind: str, word: str | None = None,
                form: str | None = None, *, operand: int | None = None,
-               launch_cwd: Path | None = None) -> None:
+               launch_cwd: Path | None = None,
+               runner_entry: str | None = None,
+               unquoted_glob: bool = False) -> None:
         if invocations is not None:
             entry: dict[str, Any] = {"offset": offset, "kind": kind, "script_word": word}
+            if unquoted_glob:
+                entry["script_has_unquoted_glob"] = True
             if form is not None:
                 # `r-file`: an `R -f`/`R --file=` run, whose script arguments
                 # follow `--args` rather than the script word.
@@ -4900,6 +4914,10 @@ def _detect_scripts_with_cwd(
                 # `--directory` change (Snakemake reads its profile and
                 # config files there).
                 entry["launch_cwd"] = launch_cwd
+            if runner_entry is not None:
+                # Uncollapsed runner script/workflow operand before `abspath`,
+                # so pre-run proof can reject `..` / symlink traversal.
+                entry["runner_entry"] = runner_entry
             invocations.append(entry)
     inline_patterns = (RX_PYTHON_C, RX_R_E, RX_RSCRIPT_E) if include_inline else ()
     for pattern in inline_patterns:
@@ -5072,13 +5090,20 @@ def _detect_scripts_with_cwd(
                 continue
             stage_key = (path, _stage_key(bash_cmd, m.start()))
             if stage_key not in seen_paths:
+                has_unquoted_glob = (
+                    _has_unquoted_glob_or_tilde(m.group("path"))
+                    if r_script is None
+                    else False
+                )
                 out.append((path, None, None if cwd_unknown else effective_cwd))
                 record(m.start(), "script", raw_path,
                        "r-file" if pattern is RX_R_FILE_PATH else None,
-                       operand=path_operand)
+                       operand=path_operand,
+                       unquoted_glob=has_unquoted_glob)
                 seen_paths.add(stage_key)
     runner_offsets: list[int] = []
     runner_launch_cwds: list[Path | None] = []
+    runner_raw_entries: list[str | None] = []
     runners = _detect_runners(
         bash_cmd,
         cwd,
@@ -5086,16 +5111,17 @@ def _detect_scripts_with_cwd(
         require_execution_evidence=require_execution_evidence,
         offsets=runner_offsets,
         launch_cwds=runner_launch_cwds,
+        raw_entries=runner_raw_entries,
     )
-    for (path, source, io_cwd), offset, launch_cwd in zip(
-            runners, runner_offsets, runner_launch_cwds):
+    for (path, source, io_cwd), offset, launch_cwd, raw_entry in zip(
+            runners, runner_offsets, runner_launch_cwds, runner_raw_entries):
         # Each runner stage is its own run: the same Snakefile with two
         # different config files is two events, each with its own settings.
         stage = _stage_key(bash_cmd, offset)
         if path is not None:
             if (path, stage) not in seen_paths:
                 out.append((path, None, io_cwd))
-                record(offset, "runner", None, launch_cwd=launch_cwd)
+                record(offset, "runner", None, launch_cwd=launch_cwd, runner_entry=raw_entry)
                 seen_paths.add((path, stage))
         elif (source, io_cwd, stage) not in seen_inline:
             out.append((None, source, io_cwd))
@@ -8547,7 +8573,10 @@ def _interpreter_name(token: str) -> str:
     name = os.path.basename(token)
     for prefix in ("python", "Rscript", "R", "jupyter", "snakemake", "nextflow", "sbatch",
                    "dvc"):
-        if name == prefix or (prefix == "python" and re.fullmatch(r"python[0-9.]*", name)):
+        if name == prefix or (
+            prefix == "python"
+            and re.fullmatch(r"(?:python|pypy)(?:\d+(?:\.\d+)*(?:[td]{1,2})?)?(?:\.exe)?", name)
+        ):
             return "python" if prefix == "python" else prefix
     return name
 
@@ -9337,7 +9366,1752 @@ def _stamp_file_frame(record: dict, root: str | None) -> None:
         record["rel_path_reason"] = reason
 
 
-def _stamp_v2(record: dict, args: argparse.Namespace, cwd: Path) -> dict:
+_ISOLATION_SHELL_BINARIES = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish"})
+
+
+def _tokenize_isolation_stage(stage: str) -> list[tuple[str, bool]] | None:
+    """Tokenize one simple raw shell stage into ``[(word, quoted_or_escaped), ...]``."""
+    tokens: list[tuple[str, bool]] = []
+    buf: list[str] = []
+    in_word = False
+    word_special = False
+    quote: str | None = None
+    n = len(stage)
+    i = 0
+
+    while i < n:
+        c = stage[i]
+        if quote is None:
+            if c in " \t":
+                if in_word:
+                    tokens.append(("".join(buf), word_special))
+                    buf.clear()
+                    in_word = False
+                    word_special = False
+                i += 1
+                continue
+            if c == "\\":
+                if i + 1 >= n:
+                    return None
+                in_word = True
+                word_special = True
+                buf.append(stage[i + 1])
+                i += 2
+                continue
+            if c == "$" and i + 1 < n and stage[i + 1] == "'":
+                quote = "$'"
+                in_word = True
+                word_special = True
+                i += 2
+                continue
+            if c in ("'", '"'):
+                quote = c
+                in_word = True
+                word_special = True
+                i += 1
+                continue
+            in_word = True
+            buf.append(c)
+            i += 1
+        elif quote == "'":
+            if c == "'":
+                quote = None
+            else:
+                buf.append(c)
+            i += 1
+        elif quote == "$'":
+            if c == "\\":
+                if i + 1 >= n:
+                    return None
+                buf.append(stage[i + 1])
+                i += 2
+                continue
+            if c == "'":
+                quote = None
+            else:
+                buf.append(c)
+            i += 1
+        else:  # double quotes
+            if c == "\\":
+                if i + 1 >= n:
+                    return None
+                buf.append(stage[i + 1])
+                i += 2
+                continue
+            if c == '"':
+                quote = None
+                i += 1
+                continue
+            buf.append(c)
+            i += 1
+
+    if quote is not None:
+        return None
+    if in_word:
+        tokens.append(("".join(buf), word_special))
+    return tokens
+
+
+_EXPLICIT_UNSAFE_STARTUP_ENV_VARS = frozenset({
+    "PATH",
+    "BASH_ENV",
+    "ENV",
+    "ZDOTDIR",
+    "CDPATH",
+    "BASHOPTS",
+    "SHELLOPTS",
+    "IFS",
+    "FPATH",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONUSERBASE",
+    "PYTHONEXECUTABLE",
+    "PYTHONSTARTUP",
+    "PYTHONINSPECT",
+    "R_PROFILE",
+    "R_PROFILE_USER",
+    "R_ENVIRON",
+    "R_ENVIRON_USER",
+    "R_DEFAULT_PACKAGES",
+    "R_SCRIPT_DEFAULT_PACKAGES",
+    "R_TESTS",
+    "R_LIBS",
+    "R_LIBS_USER",
+    "R_LIBS_SITE",
+    "R_HOME",
+    "LD_PRELOAD",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+})
+_PYTHON_STARTUP_ENV_VARS = (
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONUSERBASE",
+    "PYTHONEXECUTABLE",
+    "PYTHONSTARTUP",
+    "PYTHONINSPECT",
+)
+_PYTHON_INTERP_RE = re.compile(
+    r"^(?:python|pypy)(?:\d+(?:\.\d+)*(?:[td]{1,2})?)?(?:\.exe)?$",
+    re.IGNORECASE,
+)
+_SHELL_STARTUP_ENV_BY_CMD: dict[str, tuple[str, ...]] = {
+    "bash": ("BASH_ENV", "ENV", "BASHOPTS", "SHELLOPTS", "CDPATH"),
+    "sh": ("ENV", "BASH_ENV", "SHELLOPTS", "CDPATH"),
+    "dash": ("ENV", "CDPATH"),
+    "ksh": ("ENV", "FPATH", "CDPATH"),
+    "zsh": ("ZDOTDIR", "FPATH", "CDPATH"),
+    "R": (
+        "R_PROFILE",
+        "R_PROFILE_USER",
+        "R_ENVIRON",
+        "R_ENVIRON_USER",
+        "R_DEFAULT_PACKAGES",
+        "R_SCRIPT_DEFAULT_PACKAGES",
+        "R_TESTS",
+        "R_LIBS",
+        "R_LIBS_USER",
+        "R_LIBS_SITE",
+        "R_HOME",
+    ),
+    "Rscript": (
+        "R_PROFILE",
+        "R_PROFILE_USER",
+        "R_ENVIRON",
+        "R_ENVIRON_USER",
+        "R_DEFAULT_PACKAGES",
+        "R_SCRIPT_DEFAULT_PACKAGES",
+        "R_TESTS",
+        "R_LIBS",
+        "R_LIBS_USER",
+        "R_LIBS_SITE",
+        "R_HOME",
+    ),
+}
+
+
+def _parse_cd_isolation_stage(stage: str) -> tuple[bool, bool, str | None]:
+    """Return ``(is_plain_cd, is_physical, target_token)`` for a ``cd`` stage."""
+    tokens = _tokenize_isolation_stage(stage)
+    if not tokens:
+        return False, False, None
+    first_word, first_special = tokens[0]
+    if first_word != "cd" or first_special:
+        return False, False, None
+    seen_ddash = False
+    is_physical = False
+    targets: list[str] = []
+    for tok, special in tokens[1:]:
+        if not seen_ddash and not special:
+            if tok == "--":
+                seen_ddash = True
+                continue
+            if tok == "-P":
+                is_physical = True
+                continue
+            if tok == "-L":
+                is_physical = False
+                continue
+            if tok.startswith("-"):
+                return False, False, None
+        if not tok:
+            return False, False, None
+        targets.append(tok)
+    if len(targets) != 1:
+        return False, False, None
+    return True, is_physical, targets[0]
+
+
+def _is_plain_cd_isolation_stage(stage: str) -> bool:
+    """Return True iff ``stage`` is a plain ``cd [-P|-L] [--] <single_target>``."""
+    is_plain, _is_phys, _target = _parse_cd_isolation_stage(stage)
+    return is_plain
+
+
+_UNCONDITIONAL_STARTUP_ENV_VARS = frozenset({
+    "BASH_ENV",
+    "ENV",
+    "BASHOPTS",
+    "SHELLOPTS",
+    "LD_PRELOAD",
+    "DYLD_INSERT_LIBRARIES",
+})
+
+
+def _cd_target_is_proof_safe(
+    is_physical: bool,
+    target_tok: str,
+    base_cwd: Path,
+    root_real: str | None,
+) -> bool:
+    """Return True iff a ``cd`` target is non-physical, free of ``..``, and symlink-free inside repo."""
+    if is_physical or not target_tok or ".." in Path(target_tok).parts:
+        return False
+    if root_real is None:
+        return False
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import io_observer
+
+    uncollapsed = target_tok if os.path.isabs(target_tok) else str(base_cwd / target_tok)
+    rel, _reason = io_observer.repo_relative_unfollowed(uncollapsed, root_real)
+    if rel is not None:
+        return True
+    # [R14-P3-1 + R15-P2-4] Accept the physical repository root itself (e.g. `cd .` or `cd /repo`)
+    # ONLY if walking EVERY path component below the outermost ancestor resolving to `root_real`
+    # finds zero symlinks (rejecting `/repo/again/.` where `again -> .`).
+    parts = (
+        list(Path(target_tok).parts)
+        if os.path.isabs(target_tok)
+        else list(Path(os.path.abspath(base_cwd)).parts) + list(Path(target_tok).parts)
+    )
+    if not parts:
+        return False
+    root_prefix_idx: int | None = None
+    cur = Path(parts[0])
+    if os.path.realpath(cur) == root_real:
+        if cur.is_symlink():
+            return False
+        root_prefix_idx = 0
+    for idx in range(1, len(parts)):
+        part = parts[idx]
+        if part in ("", "."):
+            continue
+        cur = cur / part
+        if root_prefix_idx is None:
+            if os.path.realpath(cur) == root_real:
+                if cur.is_symlink():
+                    return False
+                root_prefix_idx = idx
+        elif cur.is_symlink():
+            return False
+    if root_prefix_idx is None:
+        return False
+    return os.path.realpath(cur) == root_real
+
+
+def _read_shebang_interpreter_full(
+    cmd_tok: str, cwd: Path | None
+) -> tuple[str | None, list[str], dict[str, str], bool, str | None]:
+    """Return ``(interpreter_basename, shebang_args, env_assignments, shebang_unsafe, raw_interp_tok)``.
+
+    Uses non-blocking `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` + descriptor `fstat` `S_ISREG` check
+    so a FIFO or non-regular file cannot block and a symlink at the final path component is not
+    followed (parent directory components are not re-checked here) [R15-P2-5, R17-P3-1].
+    Marks ``shebang_unsafe=True`` on truncated >1024-byte shebangs or dynamic/chdir `env` flags
+    such as `-S`/`--split-string`, `-C`/`--chdir`, or `-P` [R16-P1-1].
+    """
+    if not cmd_tok or ("/" not in cmd_tok and not cmd_tok.startswith(".")):
+        return None, [], {}, False, None
+    cand = Path(cmd_tok)
+    if not cand.is_absolute():
+        if cwd is None:
+            return None, [], {}, False, None
+        cand = cwd / cand
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(cand), flags)
+    except OSError:
+        return None, [], {}, False, None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, [], {}, False, None
+        head = os.read(fd, 1024)
+    except OSError:
+        return None, [], {}, False, None
+    finally:
+        os.close(fd)
+    if not head.startswith(b"#!"):
+        return None, [], {}, False, None
+    if len(head) == 1024 and b"\n" not in head:
+        return None, [], {}, True, None
+    first = head.splitlines()[0][2:].decode("utf-8", errors="replace").strip()
+    parts = first.split()
+    if not parts:
+        return None, [], {}, False, None
+    interp = os.path.basename(parts[0])
+    rest = parts[1:]
+    if interp == "env":
+        idx = 0
+        env_vars: dict[str, str] = {}
+        while idx < len(rest):
+            tok = rest[idx]
+            if tok == "--":
+                idx += 1
+                break
+            if tok in ("-i", "-"):
+                idx += 1
+                continue
+            if tok in ("-u", "--unset") and idx + 1 < len(rest):
+                idx += 2
+                continue
+            if tok.startswith("--unset="):
+                idx += 1
+                continue
+            if tok.startswith("-") and len(tok) > 1:
+                # Reject `-C`/`--chdir`, `-S`/`--split-string`, `-P`, and unknown `env` flags:
+                # they can shift cwd, alter PATH, or split/interpolate arguments dynamically.
+                return None, [], env_vars, True, None
+            if "=" in tok:
+                k, _, v = tok.partition("=")
+                if k:
+                    env_vars[k] = v
+                idx += 1
+                continue
+            break
+        if idx >= len(rest):
+            return None, [], env_vars, False, None
+        return os.path.basename(rest[idx]), rest[idx + 1:], env_vars, False, rest[idx]
+    return interp, rest, {}, False, parts[0]
+
+
+def _read_shebang_interpreter(
+    cmd_tok: str, cwd: Path | None
+) -> tuple[str | None, list[str], dict[str, str], bool]:
+    """Backwards-compatible 4-tuple wrapper around `_read_shebang_interpreter_full`."""
+    interp, args, env_vars, unsafe, _raw = _read_shebang_interpreter_full(cmd_tok, cwd)
+    return interp, args, env_vars, unsafe
+
+
+def _scan_python_short_flags(args: list[str]) -> set[str]:
+    """Return single-letter Python CLI option flags appearing before `-c`/`-m`/`--`/`-`/script.
+
+    Mirrors CPython's option parser: stops scanning a short-option token at `W`/`X`/`Q` (since
+    any trailing chars in that token are the option's argument, and if `W`/`X`/`Q` is the last
+    char of the token—e.g. `-BX`—CPython consumes the NEXT argv token as its value) [R22-P1-1, R23-P1-1].
+    """
+    seen: set[str] = set()
+    idx = 0
+    while idx < len(args):
+        arg = args[idx]
+        if arg in ("--", "-"):
+            break
+        if arg == "--check-hash-based-pycs" and idx + 1 < len(args):
+            idx += 2
+            continue
+        if arg.startswith("-") and not arg.startswith("--") and len(arg) > 1:
+            tail = arg[1:]
+            consumed_next = False
+            for pos, ch in enumerate(tail):
+                if ch in ("W", "X", "Q"):
+                    if pos == len(tail) - 1:
+                        consumed_next = True
+                    break
+                seen.add(ch)
+                if ch in ("c", "m"):
+                    return seen
+            idx += 2 if consumed_next else 1
+            continue
+        if arg.startswith("-"):
+            idx += 1
+            continue
+        break
+    return seen
+
+
+def _python_args_disable_user_site(args: list[str]) -> bool:
+    """Return True if Python CLI options before the script operand pass `-I`, `-s`, or `-S`."""
+    flags = _scan_python_short_flags(args)
+    return bool(flags & {"I", "s", "S"})
+
+
+def _python_args_ignore_env(args: list[str]) -> bool:
+    """Return True if Python CLI options pass `-E` (ignoring `PYTHON*` env vars)."""
+    flags = _scan_python_short_flags(args)
+    return "E" in flags
+
+
+def _env_disables_python_user_site(val: str | None) -> bool:
+    """Return True iff `PYTHONNOUSERSITE` disables CPython user site-packages.
+
+    CPython leaves user site enabled for empty string and `"0"` (integer zero) [R22-P1-1].
+    """
+    if not val:
+        return False
+    s = val.strip()
+    if not s:
+        return False
+    try:
+        return int(s) != 0
+    except ValueError:
+        return True
+
+
+def _dir_has_python_customize_module(dir_path: str) -> bool:
+    """Return True if `dir_path` contains a `usercustomize*` or `sitecustomize*` entry."""
+    try:
+        with os.scandir(dir_path) as it:
+            for entry in it:
+                name = entry.name
+                if name in ("usercustomize", "sitecustomize") or name.startswith(
+                    ("usercustomize.", "sitecustomize.")
+                ):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def _zip_has_python_customize_module(file_path: str) -> bool:
+    """Return True if `file_path` is a ZIP archive containing top-level `usercustomize*` or
+    `sitecustomize*` (or is an unreadable/non-regular file) [R22-P1-2]."""
+    import zipfile as _zipfile
+
+    try:
+        st = os.stat(file_path)
+        if not stat.S_ISREG(st.st_mode):
+            return True
+        if not _zipfile.is_zipfile(file_path):
+            return False
+        with _zipfile.ZipFile(file_path, "r") as zf:
+            for member in zf.namelist():
+                top = member.lstrip("/").split("/", 1)[0]
+                if top in ("usercustomize", "sitecustomize") or top.startswith(
+                    ("usercustomize.", "sitecustomize.")
+                ):
+                    return True
+    except Exception:
+        return True
+    return False
+
+
+def _pth_file_has_exec_code(path: Path) -> bool:
+    """Return True if a `.pth` file executes `import`, redirects `sys.path` to a dir or ZIP with
+    `usercustomize*`/`sitecustomize*`, or is unsafe/unreadable/oversized [R21-P1-2, R22-P1-2]."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return True
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return True
+        if st.st_size > 1_048_576:
+            return True
+        data = os.read(fd, 1_048_576)
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+    text = data.decode("utf-8-sig", errors="replace")
+    base_dir = path.parent
+    for line in text.splitlines():
+        s = line.lstrip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith(("import ", "import\t")):
+            return True
+        # `.pth` entries extend `sys.path` (directories OR ZIP archives via `zipimporter`)
+        # BEFORE `site.execsitecustomize()` / `site.execusercustomize()` runs!
+        target_str = line.rstrip()
+        if target_str:
+            target_path = (
+                target_str if os.path.isabs(target_str) else os.path.join(str(base_dir), target_str)
+            )
+            if os.path.isdir(target_path):
+                if _dir_has_python_customize_module(target_path):
+                    return True
+            elif os.path.exists(target_path):
+                if _zip_has_python_customize_module(target_path):
+                    return True
+    return False
+
+
+def _resolve_python_interp_path(
+    raw_cmd: str | None, cwd: Path | None, path_env: str | None
+) -> str | None:
+    """Locate the invoked Python executable without collapsing a virtualenv symlink."""
+    if not raw_cmd:
+        return None
+    if "/" in raw_cmd or (os.sep in raw_cmd) or raw_cmd.startswith("."):
+        if os.path.isabs(raw_cmd):
+            cand = os.path.normpath(raw_cmd)
+        elif cwd is not None:
+            cand = os.path.normpath(os.path.join(str(cwd), raw_cmd))
+        else:
+            return None
+        return cand if os.path.lexists(cand) else None
+    import shutil as _shutil
+
+    return _shutil.which(raw_cmd, path=path_env)
+
+
+_PY_VER_RE = re.compile(r"(?:python@?|Versions/)(\d+\.\d+)(?:[^\d]|$)", re.IGNORECASE)
+
+
+def _extract_py_xy_version(text: str) -> str | None:
+    m = _PY_VER_RE.search(text)
+    return m.group(1) if m else None
+
+
+def _scan_site_packages_dir(d: str) -> bool:
+    """Return True if a `site-packages` directory has `usercustomize*`/`sitecustomize*` or an
+    executable/redirecting/symlinked `.pth` file (or is unreadable)."""
+    if not os.path.isdir(d):
+        return False
+    if _dir_has_python_customize_module(d):
+        return True
+    try:
+        with os.scandir(d) as it:
+            for entry in it:
+                if entry.name.endswith(".pth"):
+                    if entry.is_symlink() or _pth_file_has_exec_code(Path(entry.path)):
+                        return True
+    except OSError:
+        return True
+    return False
+
+
+def _py_dir_matches_version(dir_name: str, py_ver: str | None) -> bool:
+    """Return True if a `lib/` subdirectory name matches Python version `py_ver` (or any Python 3).
+
+    Covers standard `pythonX.Y`, free-threaded `pythonX.Yt`, debug `pythonX.Yd`/`pythonX.Ytd`,
+    and Debian's unversioned `python3` (`lib/python3/dist-packages`), while NOT matching an
+    unrelated version like `python3.11` when `py_ver == "3.14"` [R23-P1-2, R24-P1-1].
+    """
+    low = dir_name.lower()
+    if low == "python3":
+        return True
+    if not low.startswith("python"):
+        return False
+    if py_ver is None:
+        return True
+    target = "python" + py_ver.lower()
+    if low == target:
+        return True
+    if low.startswith(target):
+        # Accept ABI suffixes like `t` (free-threaded) or `d` (debug), NOT another digit (`3.1` vs `3.14`).
+        nxt = low[len(target)]
+        return not nxt.isdigit()
+    return False
+
+
+def _prefix_site_packages_dirs(prefix: str, py_ver: str | None) -> list[str]:
+    """Return existing `site-packages`/`dist-packages` dirs under `prefix`, covering Debian
+    `python3/dist-packages`, `/usr/local/lib/...`, and free-threaded `pythonX.Yt/site-packages`,
+    scoped to `py_ver` when known [R23-P1-2, R24-P1-1]."""
+    if not prefix:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(p: str) -> None:
+        if os.path.isdir(p) and p not in seen:
+            seen.add(p)
+            out.append(p)
+
+    for lib_rel in ("lib", "lib64", os.path.join("local", "lib")):
+        lib_dir = os.path.join(prefix, lib_rel)
+        if not os.path.isdir(lib_dir):
+            continue
+        try:
+            with os.scandir(lib_dir) as it:
+                for entry in it:
+                    if not _py_dir_matches_version(entry.name, py_ver):
+                        continue
+                    if not entry.is_dir():
+                        continue
+                    for pkg_sub in ("site-packages", "dist-packages"):
+                        _add(os.path.join(entry.path, pkg_sub))
+        except OSError:
+            continue
+    _add(os.path.join(prefix, "Lib", "site-packages"))
+    return out
+
+
+def _parse_pyvenv_cfg(cfg_path: str) -> tuple[bool, bool, str | None, str | None]:
+    """Return ``(ok, include_system_site_packages, base_home_dir, py_xy_version)``."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(cfg_path, flags)
+    except OSError:
+        return False, False, None, None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return False, False, None, None
+        data = os.read(fd, 65536)
+    except OSError:
+        return False, False, None, None
+    finally:
+        os.close(fd)
+    include_sys = False
+    base_home: str | None = None
+    py_ver: str | None = None
+    for line in data.decode("utf-8-sig", errors="replace").splitlines():
+        if "=" not in line:
+            continue
+        k, _, v = line.partition("=")
+        k_norm = k.strip().lower()
+        v_norm = v.strip()
+        if k_norm == "include-system-site-packages":
+            include_sys = v_norm.lower() == "true"
+        elif k_norm == "home" and v_norm:
+            base_home = v_norm
+        elif k_norm in ("version", "version_info") and py_ver is None:
+            m = re.match(r"(\d+\.\d+)", v_norm)
+            if m:
+                py_ver = m.group(1)
+    return True, include_sys, base_home, py_ver
+
+
+def _python_interp_site_has_startup_code(
+    raw_cmd: str | None,
+    args: list[str],
+    *,
+    cwd: Path | None = None,
+    path_env: str | None = None,
+) -> bool:
+    """Return True if an invoked Python interpreter's active `site-packages` (virtualenv, global/
+    system site-packages, or system site-packages inherited via `include-system-site-packages = true`)
+    contains startup code (`sitecustomize*`/`usercustomize*` or executable/redirecting `.pth`) and
+    `-S` is not passed [R22-P1-2, R23-P1-2].
+
+    Global and virtualenv `site-packages` run even under `-s`, `-I`, and `PYTHONNOUSERSITE=1`
+    (only `-S` disables `site.main()`).
+    """
+    if "S" in _scan_python_short_flags(args):
+        return False
+    interp_path = _resolve_python_interp_path(raw_cmd, cwd, path_env)
+    if not interp_path:
+        return False
+
+    # Walk symlinks step-by-step (without jumping straight past a venv's `bin/python` symlink)
+    # to collect venv roots, base prefixes, and the target Python X.Y version.
+    venv_roots: list[str] = []
+    seen_venv_roots: set[str] = set()
+    hops: list[str] = []
+    py_ver: str | None = None
+    cur = interp_path
+    seen_hops: set[str] = set()
+    for _ in range(16):
+        if cur in seen_hops:
+            break
+        seen_hops.add(cur)
+        hops.append(cur)
+        if py_ver is None:
+            py_ver = _extract_py_xy_version(cur)
+        parent = os.path.dirname(cur)
+        grand = os.path.dirname(parent)
+        for cand_root in (grand, parent):
+            if cand_root and cand_root not in seen_venv_roots and os.path.lexists(
+                os.path.join(cand_root, "pyvenv.cfg")
+            ):
+                seen_venv_roots.add(cand_root)
+                venv_roots.append(cand_root)
+        if not os.path.islink(cur):
+            break
+        try:
+            link_target = os.readlink(cur)
+        except OSError:
+            break
+        cur = (
+            os.path.normpath(link_target)
+            if os.path.isabs(link_target)
+            else os.path.normpath(os.path.join(parent, link_target))
+        )
+
+    base_prefixes_to_scan: list[str] = []
+    seen_prefixes: set[str] = set()
+
+    def _add_prefix(p: str | None) -> None:
+        if p and p not in seen_prefixes and os.path.isdir(p):
+            seen_prefixes.add(p)
+            base_prefixes_to_scan.append(p)
+            # Homebrew Cellar/opt formulas (e.g. `/opt/homebrew/Cellar/python@3.14/...` or
+            # `/opt/homebrew/opt/python@3.14/...`) also load `<brew_root>/lib/pythonX.Y/site-packages`.
+            parts = Path(p).parts
+            for marker in ("Cellar", "opt"):
+                if marker in parts:
+                    idx_m = parts.index(marker)
+                    if idx_m > 0:
+                        brew_root = str(Path(*parts[:idx_m]))
+                        if brew_root not in seen_prefixes and os.path.isdir(brew_root):
+                            seen_prefixes.add(brew_root)
+                            base_prefixes_to_scan.append(brew_root)
+
+    scan_global = not venv_roots
+    if venv_roots:
+        for vroot in venv_roots:
+            cfg_ok, include_sys, base_home, cfg_ver = _parse_pyvenv_cfg(
+                os.path.join(vroot, "pyvenv.cfg")
+            )
+            if not cfg_ok:
+                return True  # fail closed on symlinked or unreadable pyvenv.cfg
+            eff_ver = cfg_ver or py_ver
+            if py_ver is None and cfg_ver is not None:
+                py_ver = cfg_ver
+            for sp_dir in _prefix_site_packages_dirs(vroot, eff_ver):
+                if _scan_site_packages_dir(sp_dir):
+                    return True
+            if include_sys:
+                scan_global = True
+                if base_home:
+                    _add_prefix(os.path.dirname(base_home.rstrip(os.sep)))
+                    _add_prefix(base_home)
+
+    if scan_global:
+        for hop in hops:
+            pref = os.path.dirname(os.path.dirname(hop))
+            if pref not in seen_venv_roots:
+                _add_prefix(pref)
+        # Inspect site-packages dirs under every resolved base prefix (scoped to `py_ver` when known).
+        global_sp_dirs: list[str] = []
+        seen_sp: set[str] = set()
+        for pref in base_prefixes_to_scan:
+            for sp_dir in _prefix_site_packages_dirs(pref, py_ver):
+                if sp_dir not in seen_sp:
+                    seen_sp.add(sp_dir)
+                    global_sp_dirs.append(sp_dir)
+        # If the resolved base executable matches the current Python runtime (e.g. Homebrew where
+        # `/opt/homebrew/lib/pythonX.Y/site-packages` is added via site.getsitepackages()), also
+        # check `site.getsitepackages()` for this exact runtime version.
+        try:
+            import site as _site
+
+            cur_real = os.path.realpath(sys.executable)
+            interp_real = os.path.realpath(interp_path)
+            cur_xy = f"{sys.version_info.major}.{sys.version_info.minor}"
+            if interp_real == cur_real or (
+                py_ver == cur_xy
+                and any(
+                    os.path.realpath(p) == os.path.realpath(sys.base_prefix)
+                    for p in base_prefixes_to_scan
+                )
+            ):
+                sp_candidates = list(_site.getsitepackages([sys.base_prefix]))
+                if sys.prefix == sys.base_prefix:
+                    sp_candidates.extend(_site.getsitepackages())
+                for sp_dir in sp_candidates:
+                    if isinstance(sp_dir, str) and sp_dir not in seen_sp and os.path.isdir(sp_dir):
+                        seen_sp.add(sp_dir)
+                        global_sp_dirs.append(sp_dir)
+        except Exception:
+            pass
+        for sp_dir in global_sp_dirs:
+            if _scan_site_packages_dir(sp_dir):
+                return True
+    return False
+
+
+def _python_user_site_has_startup_code(
+    homes: list[str],
+    args: list[str],
+    *,
+    no_user_site_env: bool = False,
+    check_default_home: bool = False,
+    cwd: Path | None = None,
+) -> bool:
+    """Return True if Python user site-packages contains `usercustomize`/`sitecustomize` or an
+    executable/redirecting `.pth` file and user site-packages is not disabled (`-I`/`-s`/`-S`,
+    or non-zero `PYTHONNOUSERSITE` without `-E`) [R21-P1-2, R22-P1-1, R22-P1-2]."""
+    if _python_args_disable_user_site(args):
+        return False
+    if no_user_site_env and not _python_args_ignore_env(args):
+        return False
+    import glob as _glob
+    import site as _site
+
+    cand_dirs: list[str] = []
+    seen_dirs: set[str] = set()
+
+    def _add_dir(d: str) -> None:
+        if d and d not in seen_dirs and os.path.isdir(d):
+            seen_dirs.add(d)
+            cand_dirs.append(d)
+
+    effective_homes: list[str] = []
+    for home in homes:
+        if not home:
+            continue
+        if not os.path.isabs(home):
+            if cwd is None:
+                return True  # fail closed: cannot resolve relative HOME without stage cwd
+            resolved_h = os.path.normpath(os.path.join(str(cwd), home))
+        else:
+            resolved_h = home
+        if resolved_h not in effective_homes:
+            effective_homes.append(resolved_h)
+
+    try:
+        real_default_home = os.path.realpath(os.path.expanduser("~"))
+    except Exception:
+        real_default_home = ""
+    if check_default_home and real_default_home and real_default_home not in effective_homes:
+        effective_homes.append(real_default_home)
+
+    for home in effective_homes:
+        esc_home = _glob.escape(home)
+        for pat in (
+            os.path.join(esc_home, ".local", "lib", "python*", "site-packages"),
+            os.path.join(esc_home, ".local", "lib", "python*", "dist-packages"),
+            os.path.join(esc_home, "Library", "Python", "*", "lib", "python", "site-packages"),
+        ):
+            for match in _glob.glob(pat):
+                _add_dir(match)
+    try:
+        if (
+            check_default_home
+            or not effective_homes
+            or (
+                real_default_home
+                and any(os.path.realpath(h) == real_default_home for h in effective_homes if h)
+            )
+        ):
+            usp = _site.getusersitepackages()
+            if isinstance(usp, str):
+                _add_dir(usp)
+            elif isinstance(usp, (list, tuple)):
+                for u in usp:
+                    if isinstance(u, str):
+                        _add_dir(u)
+    except Exception:
+        pass
+
+    for d in cand_dirs:
+        if _dir_has_python_customize_module(d):
+            return True
+        try:
+            with os.scandir(d) as it:
+                for entry in it:
+                    if entry.name.endswith(".pth"):
+                        if entry.is_symlink() or _pth_file_has_exec_code(Path(entry.path)):
+                            return True
+        except OSError:
+            continue
+    return False
+
+
+def _shell_args_enable_startup_files(interp: str, args: list[str]) -> bool:
+    """Return True if interpreter options allow startup files, `.RData` restore, or custom
+    default packages to run.
+
+    Covers POSIX/bash/zsh shells (interactive/login/rcfile flags, and `zsh` without `-f`),
+    `R`/`Rscript` (requiring `--vanilla` or all four of `--no-init-file`, `--no-environ`,
+    `--no-site-file`, `--no-restore`/`--no-restore-data`, rejecting `--restore`/`--restore-data`/
+    `--init-file`/`--default-packages` and `R CMD`, and stopping `Rscript` option parsing at `-e`
+    or first script arg while scanning `R` options up to `--args`), and Python `-i`
+    [R15-P1-1, R20-P1-1, R21-P1-1, R22-P1-3, R22-P3-2].
+    """
+    if interp in ("R", "Rscript"):
+        has_vanilla = False
+        has_no_init = False
+        has_no_environ = False
+        has_no_site = False
+        has_no_restore = False
+        idx = 0
+        while idx < len(args):
+            arg = args[idx]
+            # Neither `R` nor `Rscript` stops option parsing at `--` (both still honor
+            # `--restore` after `--`!); only `--args` terminates R option parsing.
+            if arg == "--args":
+                break
+            if interp == "R" and arg == "CMD":
+                return True
+            if interp == "Rscript" and arg == "-e":
+                # `Rscript` appends `--args` immediately after its `-e` expression block, so any
+                # tokens following `-e` (`--vanilla`, `--restore`, etc.) are script args, not R
+                # options [R22-P3-2].
+                break
+            if arg in ("-f", "-e", "--file") and idx + 1 < len(args):
+                # In `R`, `-f <file>` / `-e <expr>` is an option and R KEEPS parsing trailing
+                # options like `--restore` until `--args`.
+                idx += 2
+                continue
+            if arg.startswith("--file="):
+                idx += 1
+                continue
+            if arg == "--vanilla":
+                has_vanilla = True
+                idx += 1
+                continue
+            if arg == "--no-init-file":
+                has_no_init = True
+                idx += 1
+                continue
+            if arg == "--no-environ":
+                has_no_environ = True
+                idx += 1
+                continue
+            if arg == "--no-site-file":
+                has_no_site = True
+                idx += 1
+                continue
+            if arg in ("--no-restore", "--no-restore-data"):
+                has_no_restore = True
+                idx += 1
+                continue
+            if (
+                arg in ("--restore", "--restore-data", "--init-file", "--default-packages")
+                or arg.startswith("--init-file=")
+                or arg.startswith("--default-packages=")
+            ):
+                return True
+            if arg.startswith("-"):
+                idx += 1
+                continue
+            # First positional argument: for `Rscript`, stops R option parsing; for `R`, continue
+            # scanning until `--args` in case a trailing `--restore` appears.
+            if interp == "Rscript":
+                break
+            idx += 1
+        return not (
+            has_vanilla or (has_no_init and has_no_environ and has_no_site and has_no_restore)
+        )
+
+    if _PYTHON_INTERP_RE.match(interp):
+        return "i" in _scan_python_short_flags(args)
+
+    if interp not in ("bash", "sh", "dash", "ksh", "zsh"):
+        return False
+    zsh_no_rcs = False
+    idx = 0
+    while idx < len(args):
+        arg = args[idx]
+        if arg in ("--", "-"):
+            break
+        if arg.startswith("--"):
+            low = arg.lower()
+            if low in (
+                "--login",
+                "--interactive",
+                "--rcfile",
+                "--init-file",
+                "--posix",
+                "--rcs",
+                "--global-rcs",
+                "--globalrcs",
+                "--debug",
+                "--debugger",
+            ):
+                return True
+            if low.startswith(("--rcfile=", "--init-file=")):
+                return True
+            if interp == "zsh" and low in ("--no-rcs", "--norcs"):
+                zsh_no_rcs = True
+            idx += 1
+            continue
+        if arg.startswith(("-", "+")) and len(arg) > 1:
+            sign = arg[0]
+            flags = arg[1:]
+            if sign == "-" and ("i" in flags or "l" in flags):
+                return True
+            if interp == "zsh":
+                if sign == "-" and "f" in flags:
+                    zsh_no_rcs = True
+                if sign == "+" and "f" in flags:
+                    return True
+            if flags.endswith(("o", "O")):
+                if idx + 1 < len(args):
+                    opt_norm = args[idx + 1].lower().replace("_", "").replace("-", "")
+                    if sign == "-" and opt_norm in (
+                        "login",
+                        "interactive",
+                        "posix",
+                        "privileged",
+                        "rcs",
+                        "globalrcs",
+                    ):
+                        return True
+                    if interp == "zsh" and (
+                        (sign == "-" and opt_norm == "norcs")
+                        or (sign == "+" and opt_norm == "rcs")
+                    ):
+                        zsh_no_rcs = True
+                    if interp == "zsh" and sign == "+" and opt_norm == "norcs":
+                        return True
+                    idx += 2
+                    continue
+            idx += 1
+            continue
+        # First non-option token is the script operand; subsequent words are script arguments.
+        break
+    # Plain `zsh ./script.sh` (without `-f` / `--no-rcs`) always sources `~/.zshenv`.
+    if interp == "zsh" and not zsh_no_rcs:
+        return True
+    return False
+
+
+def _path_has_cwd_or_relative_entry(path_val: str) -> bool:
+    """Return True if a PATH string contains an empty or relative entry (which searches cwd) [R18-P1-1]."""
+    return any(seg == "" or not os.path.isabs(seg) for seg in path_val.split(os.pathsep))
+
+
+def _unwrap_stage_command(
+    tokens: list[tuple[str, bool]],
+    *,
+    inherited_env: dict[str, str],
+) -> tuple[int, dict[str, str], set[str], bool, list[tuple[str, str]]]:
+    """Unwrap leading assignments and execution wrappers (`env`, `nice`, `exec`, `timeout`, `uv`, `conda`, `poetry`, ...).
+
+    Returns ``(cmd_idx, explicit_vars, unset_vars, wrapper_unsafe, seen_explicit_vars)``.
+    ``seen_explicit_vars`` records every explicit assignment across ALL wrapper layers and is
+    NEVER cleared by inner ``env -i``/``env -u``/``exec -c`` because earlier-layer settings
+    (e.g. ``LD_PRELOAD=... env -i ...`` or ``PATH= env -u PATH ...``) already took effect when
+    the outer wrapper started [R17-P2-1].
+    """
+    idx = 0
+    unset_vars: set[str] = set()
+    explicit_vars: dict[str, str] = {}
+    seen_explicit_vars: list[tuple[str, str]] = []
+
+    def _consume_assignments(start: int) -> int:
+        pos = start
+        while pos < len(tokens):
+            word, _special = tokens[pos]
+            if "=" in word:
+                name, _, val = word.partition("=")
+                if name and (name[0].isalpha() or name[0] == "_") and all(
+                    ch.isalnum() or ch == "_" for ch in name
+                ):
+                    explicit_vars[name] = val
+                    seen_explicit_vars.append((name, val))
+                    unset_vars.discard(name)
+                    pos += 1
+                    continue
+            break
+        return pos
+
+    idx = _consume_assignments(idx)
+    while idx < len(tokens):
+        cmd_base = os.path.basename(tokens[idx][0])
+        if cmd_base == "env":
+            idx += 1
+            while idx < len(tokens):
+                tok = tokens[idx][0]
+                if tok == "--":
+                    idx += 1
+                    break
+                if tok == "-u" and idx + 1 < len(tokens):
+                    unset_vars.add(tokens[idx + 1][0])
+                    explicit_vars.pop(tokens[idx + 1][0], None)
+                    idx += 2
+                    continue
+                if tok.startswith("--unset="):
+                    uvar = tok.split("=", 1)[1]
+                    unset_vars.add(uvar)
+                    explicit_vars.pop(uvar, None)
+                    idx += 1
+                    continue
+                if tok in ("-i", "-"):
+                    unset_vars.update(inherited_env.keys())
+                    explicit_vars.clear()
+                    idx += 1
+                    continue
+                if tok.startswith("-") and len(tok) > 1:
+                    # `env -C` / `--chdir` / `-S` can shift cwd or split arguments dynamically.
+                    return idx, explicit_vars, unset_vars, True, seen_explicit_vars
+                break
+            idx = _consume_assignments(idx)
+            continue
+        if cmd_base == "command":
+            idx += 1
+            while idx < len(tokens) and tokens[idx][0] in ("-p", "--"):
+                is_end = tokens[idx][0] == "--"
+                idx += 1
+                if is_end:
+                    break
+            continue
+        if cmd_base in ("builtin", "nohup", "setsid"):
+            idx += 1
+            if idx < len(tokens) and tokens[idx][0] == "--":
+                idx += 1
+            continue
+        if cmd_base == "exec":
+            idx += 1
+            while idx < len(tokens):
+                tok = tokens[idx][0]
+                if tok == "--":
+                    idx += 1
+                    break
+                if tok == "-c":
+                    unset_vars.update(inherited_env.keys())
+                    explicit_vars.clear()
+                    idx += 1
+                    continue
+                if tok == "-a" and idx + 1 < len(tokens):
+                    # `exec -a -bash bash ...` sets argv[0] starting with `-`, starting a login shell.
+                    if tokens[idx + 1][0].startswith("-"):
+                        return idx, explicit_vars, unset_vars, True, seen_explicit_vars
+                    idx += 2
+                    continue
+                if tok.startswith("-"):
+                    # Includes `exec -l` (login shell), which sources profile startup files!
+                    return idx, explicit_vars, unset_vars, True, seen_explicit_vars
+                break
+            continue
+        if cmd_base == "nice":
+            idx += 1
+            while idx < len(tokens):
+                tok = tokens[idx][0]
+                if tok == "--":
+                    idx += 1
+                    break
+                if tok == "-n" and idx + 1 < len(tokens):
+                    idx += 2
+                    continue
+                if tok.startswith("--adjustment=") or (tok.startswith("-n") and len(tok) > 2):
+                    idx += 1
+                    continue
+                if tok.startswith("-") and len(tok) > 1 and tok[1:].lstrip("+-").isdigit():
+                    idx += 1
+                    continue
+                if tok.startswith("-"):
+                    return idx, explicit_vars, unset_vars, True, seen_explicit_vars
+                break
+            continue
+        if cmd_base == "time":
+            idx += 1
+            while idx < len(tokens) and tokens[idx][0] in ("-p", "--"):
+                is_end = tokens[idx][0] == "--"
+                idx += 1
+                if is_end:
+                    break
+            continue
+        if cmd_base == "timeout":
+            idx += 1
+            while idx < len(tokens):
+                tok = tokens[idx][0]
+                if tok == "--":
+                    idx += 1
+                    break
+                if tok in ("-s", "--signal", "-k", "--kill-after") and idx + 1 < len(tokens):
+                    idx += 2
+                    continue
+                if tok.startswith(("--signal=", "--kill-after=")) or tok in (
+                    "--preserve-status",
+                    "--foreground",
+                    "-v",
+                    "--verbose",
+                ):
+                    idx += 1
+                    continue
+                if tok.startswith("-"):
+                    return idx, explicit_vars, unset_vars, True, seen_explicit_vars
+                break
+            if idx < len(tokens):
+                idx += 1  # consume duration argument
+            continue
+        if cmd_base == "stdbuf":
+            idx += 1
+            while idx < len(tokens):
+                tok = tokens[idx][0]
+                if tok == "--":
+                    idx += 1
+                    break
+                if tok in ("-i", "-o", "-e", "--input", "--output", "--error") and idx + 1 < len(tokens):
+                    idx += 2
+                    continue
+                if tok.startswith(("-i", "-o", "-e", "--input=", "--output=", "--error=")):
+                    idx += 1
+                    continue
+                if tok.startswith("-"):
+                    return idx, explicit_vars, unset_vars, True, seen_explicit_vars
+                break
+            continue
+        if cmd_base == "caffeinate":
+            idx += 1
+            while idx < len(tokens):
+                tok = tokens[idx][0]
+                if tok == "--":
+                    idx += 1
+                    break
+                if tok in ("-t", "-w") and idx + 1 < len(tokens):
+                    idx += 2
+                    continue
+                if tok.startswith("-") and len(tok) > 1 and set(tok[1:]) <= set("dimsu"):
+                    idx += 1
+                    continue
+                if tok.startswith("-"):
+                    return idx, explicit_vars, unset_vars, True, seen_explicit_vars
+                break
+            continue
+        # [R18-P1-2 + R19-P1-1] Package/environment launchers (`uv`, `conda`, `mamba`, `micromamba`,
+        # `poetry`, `pixi`, `pipenv`, `hatch`, `pdm`, `rye`, `srun`, `sudo`, `taskset`) honor external
+        # launcher env vars (`UV_WORKING_DIR`, `UV_ENV_FILE`, `UV_CONFIG_FILE`, `CONDA_*`, `POETRY_*`),
+        # project configs, and activation hooks that can redirect or run unmodeled code. Fail closed
+        # (`wrapper_unsafe=True`) so they never receive `pre-run-proven` / `single-stage`.
+        if cmd_base in (
+            "uv",
+            "conda",
+            "mamba",
+            "micromamba",
+            "poetry",
+            "pixi",
+            "pipenv",
+            "hatch",
+            "pdm",
+            "rye",
+            "srun",
+            "sudo",
+            "taskset",
+        ):
+            return idx, explicit_vars, unset_vars, True, seen_explicit_vars
+        break
+    return idx, explicit_vars, unset_vars, False, seen_explicit_vars
+
+
+def _stage_has_unsafe_startup_env(
+    tokens: list[tuple[str, bool]],
+    *,
+    has_cd: bool = False,
+    inherited_env: dict[str, str] | None = None,
+    cwd: Path | None = None,
+) -> bool:
+    """Return True if explicit or inherited startup settings can execute unmodeled code."""
+    env_map = dict(os.environ) if inherited_env is None else inherited_env
+    idx, explicit_vars, unset_vars, wrapper_unsafe, seen_explicit_vars = _unwrap_stage_command(
+        tokens, inherited_env=env_map
+    )
+    if wrapper_unsafe:
+        return True
+
+    # [R17-P1-1 + R17-P2-1] Check ALL explicit assignments across every wrapper layer (including
+    # empty `PATH=`, which resolves executables from cwd, and settings preceding `env -i`/`exec -c`).
+    for name, val in seen_explicit_vars:
+        if name == "PATH" or (
+            val and (name in _EXPLICIT_UNSAFE_STARTUP_ENV_VARS or name.startswith("BASH_FUNC_"))
+        ):
+            return True
+
+    # [R17-P1-1 + R18-P1-1] An inherited PATH containing an empty component (e.g. `""`, `":/usr/bin"`,
+    # `"/usr/bin:"`, `"/usr/bin::/bin"`) or any relative entry (e.g. `.`, `./bin`) searches cwd!
+    if "PATH" in env_map and _path_has_cwd_or_relative_entry(env_map["PATH"]):
+        return True
+
+    def _active_val(var: str) -> str | None:
+        if var in explicit_vars:
+            return explicit_vars[var]
+        if var in unset_vars:
+            return None
+        return env_map.get(var)
+
+    def _active(var: str) -> bool:
+        return bool(_active_val(var))
+
+    # [R14-P1-1 + R15-P1-1] Evaluate unconditional startup-code / shell-injection env vars
+    # directly at the outer launch layer (BEFORE any inner `env -u`/`env -i`/`exec -c`), because
+    # the outer shell executing `bash_cmd` already sourced them before inner commands ran!
+    for var in _UNCONDITIONAL_STARTUP_ENV_VARS:
+        if env_map.get(var) or _active(var):
+            return True
+    for k in env_map:
+        if k.startswith("BASH_FUNC_") and env_map.get(k):
+            return True
+
+    if idx >= len(tokens):
+        return False
+    raw_cmd_tok = tokens[idx][0]
+    cmd_word = os.path.basename(raw_cmd_tok)
+    shebang_interp, shebang_args, shebang_env, shebang_unsafe, shebang_raw_tok = _read_shebang_interpreter_full(
+        raw_cmd_tok, cwd
+    )
+    if shebang_unsafe:
+        return True
+    for k, v in shebang_env.items():
+        if k == "PATH" or (
+            v and (k in _EXPLICIT_UNSAFE_STARTUP_ENV_VARS or k.startswith("BASH_FUNC_"))
+        ):
+            return True
+    effective_interps = {cmd_word}
+    if shebang_interp:
+        effective_interps.add(shebang_interp)
+    cmd_args = [tok for tok, _ in tokens[idx + 1:]]
+
+    # [R15-P1-1] Reject interactive / login / rcfile shell flags (e.g. `bash -i`, `bash -l`,
+    # `bash --login`, `bash --rcfile`, `zsh` without `-f`, `sh -l`) on both invocations & shebangs.
+    if _shell_args_enable_startup_files(cmd_word, cmd_args):
+        return True
+    if shebang_interp and _shell_args_enable_startup_files(shebang_interp, shebang_args):
+        return True
+
+    # [R21-P1-2 + R22-P1-1 + R22-P1-2] Check Python user site-packages (`usercustomize*`/
+    # `sitecustomize*`/`.pth`, resolving relative `HOME` against stage `cwd` and treating
+    # `PYTHONNOUSERSITE=0` as enabled) AND invoked virtualenv / prefix `site-packages` (active
+    # even under `-s` and `-I`; only disabled by `-S`).
+    homes_to_check: list[str] = []
+    if env_map.get("HOME"):
+        homes_to_check.append(env_map["HOME"])
+    for k, v in seen_explicit_vars:
+        if k == "HOME" and v and v not in homes_to_check:
+            homes_to_check.append(v)
+    if shebang_env.get("HOME") and shebang_env["HOME"] not in homes_to_check:
+        homes_to_check.append(shebang_env["HOME"])
+    check_default_home = (
+        ("HOME" in unset_vars)
+        or (not homes_to_check)
+        or (explicit_vars.get("HOME") == "")
+        or (shebang_env.get("HOME") == "")
+    )
+    no_user_site = _env_disables_python_user_site(_active_val("PYTHONNOUSERSITE"))
+    shebang_no_user_site = (
+        _env_disables_python_user_site(shebang_env["PYTHONNOUSERSITE"])
+        if "PYTHONNOUSERSITE" in shebang_env
+        else no_user_site
+    )
+    active_path_env = _active_val("PATH")
+    if _PYTHON_INTERP_RE.match(cmd_word):
+        if _python_user_site_has_startup_code(
+            homes_to_check,
+            cmd_args,
+            no_user_site_env=no_user_site,
+            check_default_home=check_default_home,
+            cwd=cwd,
+        ):
+            return True
+        if _python_interp_site_has_startup_code(
+            raw_cmd_tok, cmd_args, cwd=cwd, path_env=active_path_env
+        ):
+            return True
+    if shebang_interp and _PYTHON_INTERP_RE.match(shebang_interp):
+        if _python_user_site_has_startup_code(
+            homes_to_check,
+            shebang_args,
+            no_user_site_env=shebang_no_user_site,
+            check_default_home=check_default_home,
+            cwd=cwd,
+        ):
+            return True
+        if _python_interp_site_has_startup_code(
+            shebang_raw_tok, shebang_args, cwd=cwd, path_env=active_path_env
+        ):
+            return True
+
+    for interp in effective_interps:
+        for var in _SHELL_STARTUP_ENV_BY_CMD.get(interp, ()):
+            if _active(var):
+                return True
+        if _PYTHON_INTERP_RE.match(interp):
+            for var in _PYTHON_STARTUP_ENV_VARS:
+                if _active(var):
+                    return True
+    # Direct executable scripts whose shebang could not be read: check R/Python/CDPATH/ZDOTDIR
+    # conservatively when filename suggests those interpreters.
+    low_cmd = cmd_word.lower()
+    if low_cmd.endswith(".zsh") and _active("ZDOTDIR"):
+        return True
+    if low_cmd.endswith(".py"):
+        for var in _PYTHON_STARTUP_ENV_VARS:
+            if _active(var):
+                return True
+    if low_cmd.endswith(".r"):
+        for var in (
+            "R_PROFILE",
+            "R_PROFILE_USER",
+            "R_ENVIRON",
+            "R_ENVIRON_USER",
+            "R_DEFAULT_PACKAGES",
+            "R_SCRIPT_DEFAULT_PACKAGES",
+            "R_TESTS",
+            "R_LIBS",
+            "R_LIBS_USER",
+            "R_LIBS_SITE",
+            "R_HOME",
+        ):
+            if _active(var):
+                return True
+    if has_cd and (env_map.get("CDPATH") or _active("CDPATH")):
+        return True
+    return False
+
+
+def _is_simple_non_eval_stage(
+    stage: str, *, has_cd: bool = False, cwd: Path | None = None
+) -> bool:
+    """Return True iff ``stage`` tokenizes to a non-empty simple command (not eval / shell -c / startup injection)."""
+    tokens = _tokenize_isolation_stage(stage)
+    if not tokens:
+        return False
+    if _stage_has_unsafe_startup_env(tokens, has_cd=has_cd, cwd=cwd):
+        return False
+    idx, _exp, _unset, wrapper_unsafe, _seen = _unwrap_stage_command(
+        tokens, inherited_env=dict(os.environ)
+    )
+    if wrapper_unsafe or idx >= len(tokens):
+        return False
+    cmd_word = os.path.basename(tokens[idx][0])
+    if cmd_word == "eval":
+        return False
+    if cmd_word in _ISOLATION_SHELL_BINARIES:
+        for arg, _ in tokens[idx + 1:]:
+            if arg == "--":
+                break
+            if arg.startswith("-") and not arg.startswith("--") and "c" in arg[1:]:
+                return False
+    return True
+
+
+def _has_unquoted_glob_or_tilde(text: str, *, stop_at_stage_end: bool = False) -> bool:
+    """Return True if ``text`` contains an unquoted shell glob (``*``, ``?``, ``[``),
+    tilde/zsh-equals expansion, or live ``$`` shell parameter/command expansion."""
+    n = len(text)
+    i = 0
+    quote: str | None = None
+    at_word_start = True
+    word_has_content = False
+    after_tilde_delim = True
+    while i < n:
+        c = text[i]
+        if quote is None:
+            if stop_at_stage_end and c in ("\n", "\r", ";", "|", "&"):
+                return False
+            if c in (" ", "\t"):
+                at_word_start = True
+                word_has_content = False
+                after_tilde_delim = True
+                i += 1
+                continue
+            if c == "\\":
+                if i + 1 >= n:
+                    return True
+                at_word_start = False
+                word_has_content = True
+                after_tilde_delim = False
+                i += 2
+                continue
+            if c in ("'", '"'):
+                quote = c
+                at_word_start = False
+                i += 1
+                continue
+            if c == "#" and at_word_start:
+                return False
+            if c == "$":
+                if i + 1 < n and text[i + 1] == "'":
+                    quote = "$'"
+                    at_word_start = False
+                    i += 2
+                    continue
+                return True
+            if c in ("*", "?", "[", "]", "`", "^", "!"):
+                return True
+            if c == "=" and not word_has_content:
+                return True
+            if c == "~" and (after_tilde_delim or not word_has_content):
+                return True
+            at_word_start = False
+            word_has_content = True
+            after_tilde_delim = c in ("=", ":")
+            i += 1
+        elif quote == "'":
+            if c == "'":
+                quote = None
+            else:
+                word_has_content = True
+                after_tilde_delim = False
+            i += 1
+        elif quote == "$'":
+            if c == "\\":
+                word_has_content = True
+                after_tilde_delim = False
+                i += 2
+                continue
+            if c == "'":
+                quote = None
+            else:
+                word_has_content = True
+                after_tilde_delim = False
+            i += 1
+        else:  # double quotes
+            if c == "\\":
+                word_has_content = True
+                after_tilde_delim = False
+                i += 2
+                continue
+            if c == '"':
+                quote = None
+                i += 1
+                continue
+            if c == "`" or c == "$":
+                return True
+            word_has_content = True
+            after_tilde_delim = False
+            i += 1
+    return False
+
+
+def _split_stage_spans(bash_cmd: str) -> list[tuple[int, int]]:
+    """Single-pass O(N) scan returning sorted non-overlapping ``(start, end)`` spans per shell stage."""
+    spans: list[tuple[int, int]] = []
+    n = len(bash_cmd)
+    i = 0
+    quote: str | None = None
+    at_word_start = True
+    stage_start = 0
+    while i < n:
+        c = bash_cmd[i]
+        if quote is None:
+            if c in (" ", "\t"):
+                at_word_start = True
+                i += 1
+                continue
+            if c == "\\":
+                at_word_start = False
+                i += 2
+                continue
+            if c in ("'", '"'):
+                quote = c
+                at_word_start = False
+                i += 1
+                continue
+            if c == "$" and i + 1 < n and bash_cmd[i + 1] == "'":
+                quote = "$'"
+                at_word_start = False
+                i += 2
+                continue
+            if c == "#" and at_word_start:
+                spans.append((stage_start, i))
+                while i < n and bash_cmd[i] not in ("\n", "\r"):
+                    i += 1
+                if i < n:
+                    i += 1
+                stage_start = i
+                at_word_start = True
+                continue
+            if c in ("\n", "\r", ";", "|", "&"):
+                spans.append((stage_start, i))
+                sep_end = i + 2 if (c in ("|", "&") and i + 1 < n and bash_cmd[i + 1] == c) else i + 1
+                stage_start = sep_end
+                at_word_start = True
+                i = sep_end
+                continue
+            at_word_start = False
+            i += 1
+        elif quote == "'":
+            if c == "'":
+                quote = None
+            i += 1
+        elif quote == "$'":
+            if c == "\\":
+                i += 2
+                continue
+            if c == "'":
+                quote = None
+            i += 1
+        else:
+            if c == "\\":
+                i += 2
+                continue
+            if c == '"':
+                quote = None
+            i += 1
+    if stage_start <= n:
+        spans.append((stage_start, n))
+    return spans
+
+
+def _classify_call_isolation(
+    raw_cmd: str | None,
+    *,
+    stage_count: int,
+    dropped: int,
+    cwd: Path | None = None,
+    root: str | None = None,
+) -> str:
+    """Classify whether raw unredacted ``raw_cmd`` is a single isolated script call.
+
+    Returns ``"single-stage"`` ONLY when ``stage_count == 1``, ``dropped == 0``,
+    and ``raw_cmd`` contains zero shell control operators, redirections,
+    command/process substitutions, subshells, unquoted pathname/tilde expansions,
+    or newlines outside single quotes (also rejecting ``$(``, backticks, and
+    bash-5.3 ``${ `` inside double quotes), allowing at most a plain
+    ``cd [-P|-L] [--] <target> && <simple command>``.
+    Otherwise returns ``"unisolated"``.
+    """
+    if stage_count != 1 or dropped != 0:
+        return "unisolated"
+    if not isinstance(raw_cmd, str) or not raw_cmd.strip() or "\x00" in raw_cmd:
+        return "unisolated"
+
+    n = len(raw_cmd)
+    i = 0
+    quote: str | None = None
+    at_word_start = True
+    word_has_content = False
+    after_tilde_delim = True
+    stage_start = 0
+    stages: list[str] = []
+    ended_by_comment = False
+
+    while i < n:
+        c = raw_cmd[i]
+        if quote is None:
+            if c in ("\n", "\r"):
+                return "unisolated"
+            if c in (" ", "\t"):
+                at_word_start = True
+                word_has_content = False
+                after_tilde_delim = True
+                i += 1
+                continue
+            if c == "\\":
+                if i + 1 >= n or raw_cmd[i + 1] in ("\n", "\r"):
+                    return "unisolated"
+                at_word_start = False
+                word_has_content = True
+                after_tilde_delim = False
+                i += 2
+                continue
+            if c in ("'", '"'):
+                quote = c
+                at_word_start = False
+                i += 1
+                continue
+            if c == "#" and at_word_start:
+                if "\n" in raw_cmd[i:] or "\r" in raw_cmd[i:]:
+                    return "unisolated"
+                stages.append(raw_cmd[stage_start:i])
+                ended_by_comment = True
+                break
+            if c in ("<", ">", "`", "(", ")", "{", "}", "|", ";", "*", "?", "[", "]", "^", "!"):
+                return "unisolated"
+            if c == "=" and not word_has_content:
+                return "unisolated"
+            if c == "~" and (after_tilde_delim or not word_has_content):
+                return "unisolated"
+            if c == "$":
+                if i + 1 < n and raw_cmd[i + 1] == "'":
+                    quote = "$'"
+                    at_word_start = False
+                    i += 2
+                    continue
+                return "unisolated"
+            if c == "&":
+                if i + 1 < n and raw_cmd[i + 1] == "&":
+                    if i + 2 < n and raw_cmd[i + 2] == "&":
+                        return "unisolated"
+                    stages.append(raw_cmd[stage_start:i])
+                    i += 2
+                    stage_start = i
+                    at_word_start = True
+                    word_has_content = False
+                    after_tilde_delim = True
+                    continue
+                return "unisolated"
+            at_word_start = False
+            word_has_content = True
+            after_tilde_delim = c in ("=", ":")
+            i += 1
+        elif quote == "'":
+            if c == "'":
+                quote = None
+            else:
+                word_has_content = True
+                after_tilde_delim = False
+            i += 1
+        elif quote == "$'":
+            if c == "\\":
+                if i + 1 >= n:
+                    return "unisolated"
+                word_has_content = True
+                after_tilde_delim = False
+                i += 2
+                continue
+            if c == "'":
+                quote = None
+            else:
+                word_has_content = True
+                after_tilde_delim = False
+            i += 1
+        else:  # double quotes
+            if c in ("\n", "\r"):
+                return "unisolated"
+            if c == "\\":
+                if i + 1 >= n or raw_cmd[i + 1] in ("\n", "\r"):
+                    return "unisolated"
+                word_has_content = True
+                after_tilde_delim = False
+                i += 2
+                continue
+            if c == '"':
+                quote = None
+                i += 1
+                continue
+            if c == "`" or c == "$":
+                return "unisolated"
+            word_has_content = True
+            after_tilde_delim = False
+            i += 1
+
+    if quote is not None:
+        return "unisolated"
+    if not ended_by_comment:
+        stages.append(raw_cmd[stage_start:])
+
+    if len(stages) == 1:
+        return (
+            "single-stage"
+            if _is_simple_non_eval_stage(stages[0], has_cd=False, cwd=cwd)
+            else "unisolated"
+        )
+    if len(stages) == 2:
+        is_cd, is_phys, cd_target = _parse_cd_isolation_stage(stages[0])
+        if is_cd and cd_target is not None:
+            if is_phys or ".." in Path(cd_target).parts:
+                return "unisolated"
+            cd_cwd = cwd
+            if cwd is not None and root is not None:
+                if not _cd_target_is_proof_safe(is_phys, cd_target, cwd, os.path.realpath(root)):
+                    return "unisolated"
+                cd_cwd = (
+                    Path(cd_target)
+                    if os.path.isabs(cd_target)
+                    else Path(os.path.abspath(cwd / cd_target))
+                )
+            if _is_simple_non_eval_stage(stages[1], has_cd=True, cwd=cd_cwd):
+                return "single-stage"
+    return "unisolated"
+
+
+def _stamp_v2(
+    record: dict,
+    args: argparse.Namespace,
+    cwd: Path,
+    *,
+    stage_count: int | None = None,
+    dropped: int = 0,
+) -> dict:
     """Identity and frame every v2 lineage record carries.
 
     `event_id` is minted here unless the builder already set one (data
@@ -9372,6 +11146,42 @@ def _stamp_v2(record: dict, args: argparse.Namespace, cwd: Path) -> dict:
                     # Changed (or unprovable) across the call: the digest is
                     # of the file afterwards, not what the step read.
                     config["effective"] = "unknown"
+    if (
+        isinstance(record.get("script_sha256"), str)
+        and record["script_sha256"]
+        and "script_sha256_origin" not in record
+    ):
+        record["script_sha256_origin"] = "hook-post"
+    is_analysis_event = (
+        record.get("kind") not in ("data_command", "skip")
+        and (
+            (isinstance(record.get("script"), str) and bool(record["script"]))
+            or (isinstance(record.get("script_sha256"), str) and bool(record["script_sha256"]))
+        )
+    )
+    unresolved_script_id = bool(record.pop("_script_identity_unresolved", False))
+    if is_analysis_event and "call_isolation" not in record:
+        if unresolved_script_id:
+            record["call_isolation"] = "unisolated"
+        else:
+            raw_cmd = getattr(args, "recorded_bash_cmd", None)
+            if raw_cmd is None:
+                raw_cmd = getattr(args, "bash_cmd", None)
+            if raw_cmd is None:
+                raw_cmd = record.get("bash_cmd")
+            eff_stage_count = 1 if stage_count is None else stage_count
+            eff_dropped = dropped or (
+                record.get("stages_not_recorded")
+                if isinstance(record.get("stages_not_recorded"), int)
+                else 0
+            )
+            record["call_isolation"] = _classify_call_isolation(
+                raw_cmd,
+                stage_count=eff_stage_count,
+                dropped=eff_dropped,
+                cwd=cwd,
+                root=root,
+            )
     return record
 
 
@@ -9623,15 +11433,66 @@ def _apply_input_proofs(events: list[dict], args: argparse.Namespace, cwd: Path)
                 continue
             reused[ident] = known[1]
 
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import io_observer
+
+    root_real = os.path.realpath(root)
+
+    def script_proof_path(event: dict) -> str | None:
+        raw_word = event.get("_raw_script_word")
+        raw_uncollapsed = event.get("_raw_script_uncollapsed")
+        has_unquoted_glob = bool(event.get("_script_has_unquoted_glob"))
+        if event.get("_script_identity_unresolved"):
+            return None
+        raw = event.get("script")
+        sha = event.get("script_sha256")
+        if (
+            not isinstance(raw, str)
+            or not raw
+            or not isinstance(sha, str)
+            or not sha
+            or event.get("script_sha256_of") == "sanitized"
+        ):
+            return None
+        if has_unquoted_glob:
+            event["_script_identity_unresolved"] = True
+            return None
+        # Reject lexically-collapsed `..` or symlink-traversing raw script operands:
+        # `symlink_dir/../other.py` collapses differently in abspath vs OS resolution.
+        if isinstance(raw_word, str) and ".." in Path(raw_word).parts:
+            event["_script_identity_unresolved"] = True
+            return None
+        if isinstance(raw_uncollapsed, str):
+            uncol_rel, uncol_reason = io_observer.repo_relative_unfollowed(raw_uncollapsed, root_real)
+            if uncol_rel is None:
+                if uncol_reason in ("parent-traversal", "symlinked-path"):
+                    event["_script_identity_unresolved"] = True
+                return None
+        sp = raw if os.path.isabs(raw) else str(cwd / raw)
+        sp_rel, sp_reason = io_observer.repo_relative_unfollowed(sp, root_real)
+        if sp_rel is None:
+            if sp_reason in ("parent-traversal", "symlinked-path"):
+                event["_script_identity_unresolved"] = True
+            return None
+        return sp
+
     paths = [r["path"] for e in events for r in proved_records(e) if r.get("path")]
+    script_paths_by_idx: dict[int, str] = {}
+    for idx, e in enumerate(events):
+        sp = script_proof_path(e)
+        e.pop("_raw_script_word", None)
+        e.pop("_raw_script_uncollapsed", None)
+        e.pop("_script_has_unquoted_glob", None)
+        if sp:
+            script_paths_by_idx[idx] = sp
+            paths.append(sp)
+    paths = list(dict.fromkeys(paths))
     if not paths:
         try:
             os.unlink(snapshot)
         except OSError:
             pass
         return
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import io_observer
 
     # Configs hashed this call are offered by identity, so the proof pass
     # reads none of them again (one config budget, not two).
@@ -9639,7 +11500,7 @@ def _apply_input_proofs(events: list[dict], args: argparse.Namespace, cwd: Path)
               for ident, digest in (reused or {}).items()}
     proofs = io_observer.prove_inputs(Path(state_dir), Path(snapshot), root, paths,
                                       known_digests=seeded)
-    for event in events:
+    for idx, event in enumerate(events):
         for record in proved_records(event):
             proof = proofs.get(record.get("path"))
             if not proof:
@@ -9659,6 +11520,16 @@ def _apply_input_proofs(events: list[dict], args: argparse.Namespace, cwd: Path)
                 # No protocol hash was attempted (outside the watched scope,
                 # a symlinked path): the digest is of the content at Post.
                 record["hash_status"] = "hashed-at-post"
+        sp = script_paths_by_idx.get(idx)
+        if sp:
+            sproof = proofs.get(sp)
+            if (
+                sproof
+                and sproof.get("pre_run_proven") is True
+                and isinstance(sproof.get("sha256"), str)
+                and sproof["sha256"] == event.get("script_sha256")
+            ):
+                event["script_sha256_origin"] = "pre-run-proven"
 
 
 def _in_command_order(
@@ -9820,8 +11691,30 @@ def main() -> int:
     # Detection groups runs by interpreter and form; the cap and the shared
     # config budget go to the stages that ran first, so order by position.
     detections, invocations = _in_command_order(detections, invocations)
-    dropped = max(0, len(detections) - MAX_EVENTS_PER_CALL)
+    total_stages = len(detections)
+    dropped = max(0, total_stages - MAX_EVENTS_PER_CALL)
     detections = detections[:MAX_EVENTS_PER_CALL]
+    # Single O(N) stage-span index computed once for the capped (<=64) emitted events,
+    # avoiding quadratic rescans in `_detect_scripts_with_cwd`.
+    stage_spans = _split_stage_spans(args.bash_cmd)
+    stage_starts = [s for s, _ in stage_spans]
+    stage_exp_cache: dict[tuple[int, int], bool] = {}
+
+    def _offset_has_stage_expansion(offset: Any) -> bool:
+        if not isinstance(offset, int) or not stage_spans:
+            return False
+        import bisect as _bisect
+
+        idx = _bisect.bisect_right(stage_starts, offset) - 1
+        if idx < 0:
+            idx = 0
+        span = stage_spans[idx]
+        cached = stage_exp_cache.get(span)
+        if cached is None:
+            cached = _has_unquoted_glob_or_tilde(args.bash_cmd[span[0]:span[1]])
+            stage_exp_cache[span] = cached
+        return cached
+
     for index, (script_path, inline_source, effective_cwd) in enumerate(detections):
         invocation = invocations[index] if index < len(invocations) else None
         # The script's literal arguments resolve its argparse paths. This
@@ -9838,6 +11731,73 @@ def main() -> int:
             if invocation and invocation.get("kind") == "script" else None,
         )
         if event is not None:
+            if invocation and invocation.get("kind") == "script":
+                raw_sw = invocation.get("script_word")
+                raw_base: Path | None = effective_cwd or cwd
+            elif invocation and invocation.get("kind") == "runner":
+                raw_sw = invocation.get("runner_entry")
+                raw_base = invocation.get("launch_cwd")
+            else:
+                raw_sw = None
+                raw_base = None
+            if isinstance(raw_sw, str) and raw_sw:
+                event["_raw_script_word"] = raw_sw
+                if os.path.isabs(raw_sw):
+                    event["_raw_script_uncollapsed"] = raw_sw
+                elif raw_base is not None:
+                    event["_raw_script_uncollapsed"] = str(raw_base / raw_sw)
+                else:
+                    # Relative runner operand with unknown launch_cwd cannot be proven safely.
+                    event["_script_has_unquoted_glob"] = True
+            if invocation and (
+                invocation.get("script_has_unquoted_glob")
+                or _offset_has_stage_expansion(invocation.get("offset"))
+            ):
+                event["_script_has_unquoted_glob"] = True
+            # [R13-P1-1 & R13-P1-2] Withhold execution-bound proof (and mark unresolved) when
+            # any preceding `cd` uses `-P` / `..` / a symlink, or when explicit/inherited startup
+            # settings (e.g. `BASH_ENV`, `ENV`, `ZDOTDIR`, `R_PROFILE`, `env -C`) can run code.
+            inv_off = invocation.get("offset") if invocation else None
+            if isinstance(inv_off, int) and args.bash_cmd:
+                raw_root_main = _record_root(args, cwd)
+                root_real_main = (
+                    os.path.realpath(raw_root_main) if raw_root_main is not None else None
+                )
+                cur_cd_base = cwd
+                saw_cd_before = False
+                for st_start, st_end in stage_spans:
+                    st_text = args.bash_cmd[st_start:st_end]
+                    if st_end <= inv_off:
+                        st_toks = _tokenize_isolation_stage(st_text)
+                        if st_toks and st_toks[0][0] == "cd":
+                            saw_cd_before = True
+                            is_plain, is_phys, cd_tok = _parse_cd_isolation_stage(st_text)
+                            if (
+                                not is_plain
+                                or cd_tok is None
+                                or is_phys
+                                or ".." in Path(cd_tok).parts
+                                or (
+                                    root_real_main is not None
+                                    and not _cd_target_is_proof_safe(
+                                        is_phys, cd_tok, cur_cd_base, root_real_main
+                                    )
+                                )
+                            ):
+                                event["_script_identity_unresolved"] = True
+                                break
+                            cur_cd_base = (
+                                Path(cd_tok)
+                                if os.path.isabs(cd_tok)
+                                else Path(os.path.abspath(cur_cd_base / cd_tok))
+                            )
+                    elif st_start <= inv_off < st_end:
+                        st_toks = _tokenize_isolation_stage(st_text)
+                        if st_toks is None or _stage_has_unsafe_startup_env(
+                            st_toks, has_cd=saw_cd_before, cwd=cur_cd_base
+                        ):
+                            event["_script_identity_unresolved"] = True
+                        break
             step = build_step(args.bash_cmd, invocation, inline_source,
                               effective_cwd, budget)
             source_seeds = [{"value": v, "origin": "source"}
@@ -9860,7 +11820,11 @@ def main() -> int:
         _withhold_launch_outputs(event, args)
     _apply_input_proofs(events, args, cwd)
     for event in events:
-        _stamp_v2(event, args, cwd)
+        event.pop("_raw_script_word", None)
+        event.pop("_raw_script_uncollapsed", None)
+        event.pop("_script_has_unquoted_glob", None)
+        _stamp_v2(event, args, cwd, stage_count=total_stages, dropped=dropped)
+        event.pop("_script_identity_unresolved", None)
     write_events([json.dumps(event) + "\n" for event in events], args.append_to)
     if args.append_to is not None:
         # A detected script that is gone or unreadable at hook time (often a

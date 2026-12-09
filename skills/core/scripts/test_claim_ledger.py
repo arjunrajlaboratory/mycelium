@@ -2903,3 +2903,868 @@ def test_codex_round3_exact_scope_empirical_skip_deep_ast_legacy_hygiene_and_imp
     assert ("undeclared_local_import", "analysis/demo/kw_helper.py") in c1_deps
     assert ("undeclared_local_import", "analysis/demo/rel_helper.py") in c1_deps
     assert ("lineage_inferred_producer", "analysis/demo/unavail_w.py") in c1_deps
+
+
+def test_verification_policy_and_check_receipts_end_to_end_cli_and_clearance(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Piece #1 integration: run-checks, advisory vs required modes, mutation, and clearance gating."""
+    repo, ledger = _basic_repo(tmp_path)
+    # Attach a real pytest check to C1 and verify toggling verification leaves hashes byte-identical.
+    ev_before_policy = cl.evaluate_ledger(ledger, repo)
+    c1_ev_before = ev_before_policy.claims["C1"].evidence_hash
+    c2_ev_before = ev_before_policy.claims["C2"].evidence_hash
+    ledger.verification = {"check_receipts": "required"}
+    assert cl.evaluate_ledger(ledger, repo).claims["C1"].evidence_hash == c1_ev_before
+    assert cl.evaluate_ledger(ledger, repo).claims["C2"].evidence_hash == c2_ev_before
+
+    chk_path = _write(
+        repo / "tests" / "test_c1_invariant.py",
+        "def test_positive():\n    assert 1 + 1 == 2\n",
+    )
+    ledger.get_claim("C1").checks.append("tests/test_c1_invariant.py")
+    ledger_path = repo / ".living" / "claims.json"
+    cl.save_ledger(ledger, ledger_path, repo)
+
+    # Round-trip preserves verification policy and rejects unknown/invalid keys.
+    reloaded = cl.load_ledger(ledger_path, repo)
+    assert reloaded.verification == {"check_receipts": "required"}
+    # Adding a check to C1 updates C1's evidence_hash and propagates into C2's upstream_evidence.
+    assert cl.evaluate_ledger(reloaded, repo).claims["C1"].evidence_hash != c1_ev_before
+    assert cl.evaluate_ledger(reloaded, repo).claims["C2"].evidence_hash != c2_ev_before
+    with pytest.raises(cl.ClaimLedgerError, match="unsupported verification key"):
+        cl.ClaimLedger.from_dict({
+            "schema_version": cl.SCHEMA_VERSION,
+            "verification": {"unknown_knob": "strict"},
+            "claims": [],
+        })
+    with pytest.raises(cl.ClaimLedgerError, match="invalid mode"):
+        cl.ClaimLedger.from_dict({
+            "schema_version": cl.SCHEMA_VERSION,
+            "verification": {"provenance": "always"},
+            "claims": [],
+        })
+
+    # Under check_receipts="required", missing receipt blocks ingest-review --clear AND gate-crystallize.
+    snap = cl.evaluate_ledger(reloaded, repo).full_snapshot_hash
+    rev = _write(
+        repo / ".living" / "outputs" / "reviews" / "r_chk.md",
+        _valid_review(title="# Clean", snapshot=snap, findings_body="No findings.\n"),
+    )
+    res_block = cl.ingest_review(reloaded, rev, repo, clear_claims=["C1"])
+    assert res_block["cleared_claims"] == []
+    assert any(
+        s["claim_id"] == "C1" and "check_receipt_missing:" in s["reason"]
+        for s in res_block["clear_skipped"]
+    )
+    # Notice review pinned C1's evidence even though clearing was skipped on missing receipt!
+    cl.save_ledger(reloaded, ledger_path, repo)
+
+    # Dry-run run-checks does NOT persist receipt and prints dry-run note on stderr under --json.
+    rc_dry = cl.main(["run-checks", "--repo", str(repo), "--json"])
+    out_dry = capsys.readouterr()
+    assert rc_dry == 0
+    assert json.loads(out_dry.out)["all_passed"] is True
+    assert "dry-run" in out_dry.err
+    assert cl.load_ledger(ledger_path, repo).check_receipts == {}
+
+    # Persist receipt with --write, then re-ingest the SAME review to clear C1 cleanly!
+    rc_write = cl.main(["run-checks", "--repo", str(repo), "--claim", "C1", "--write", "--json"])
+    out_write = capsys.readouterr()
+    assert rc_write == 0
+    assert json.loads(out_write.out)["receipts"]["C1"]["status"] == "passed"
+    assert out_write.err == ""
+
+    loaded_after_chk = cl.load_ledger(ledger_path, repo)
+    res_clear = cl.ingest_review(loaded_after_chk, rev, repo, clear_claims=["C1"])
+    assert res_clear["cleared_claims"] == ["C1"]
+    ev_stand = cl.evaluate_ledger(loaded_after_chk, repo)
+    assert ev_stand.claims["C1"].effective_state == "standing"
+    assert ev_stand.claims["C1"].check_status == "passed"
+    assert cl.gate_crystallize(loaded_after_chk, repo, ["C1"])["eligible"] is True
+    cl.save_ledger(loaded_after_chk, ledger_path, repo)
+
+    # Editing the check script invalidates both evidence_hash and receipt -> stale blocks in required mode.
+    _write(chk_path, "def test_positive():\n    assert 2 + 2 == 4\n")
+    ev_stale = cl.evaluate_ledger(loaded_after_chk, repo)
+    assert ev_stale.claims["C1"].check_status == "stale"
+    assert ev_stale.claims["C1"].effective_state == "open"
+    assert any(r.startswith("check_receipt_stale:C1") for r in ev_stale.claims["C1"].reasons)
+
+    # Even in advisory mode, an actively FAILING receipt on current evidence_hash blocks C1
+    # AND propagates upstream_compromised into C2!
+    loaded_after_chk.verification = {"check_receipts": "advisory"}
+    _write(chk_path, "def test_fail():\n    assert False\n")
+    cl.save_ledger(loaded_after_chk, ledger_path, repo)
+    rc_fail = cl.main(["run-checks", "--repo", str(repo), "--claim", "C1", "--write"])
+    capsys.readouterr()
+    assert rc_fail == 1
+    loaded_fail = cl.load_ledger(ledger_path, repo)
+    ev_fail = cl.evaluate_ledger(loaded_fail, repo)
+    assert ev_fail.claims["C1"].check_status == "failed"
+    assert ev_fail.claims["C1"].effective_state == "open"
+    assert any(r.startswith("check_failed:C1") for r in ev_fail.claims["C1"].reasons)
+    assert any(r.startswith("upstream_compromised:C1") for r in ev_fail.claims["C2"].reasons)
+
+    # A check that mutates a tracked table produces status='mutated' and blocks even in advisory mode!
+    _write(
+        chk_path,
+        "from pathlib import Path\n"
+        "def test_mutates():\n"
+        "    Path('analysis/demo/out_cov.csv').write_text('x,y\\n9,9\\n')\n"
+        "    assert True\n",
+    )
+    cl.save_ledger(loaded_fail, ledger_path, repo)
+    rc_mut = cl.main(["run-checks", "--repo", str(repo), "--claim", "C1", "--write"])
+    capsys.readouterr()
+    assert rc_mut == 1
+    loaded_mut = cl.load_ledger(ledger_path, repo)
+    ev_mut = cl.evaluate_ledger(loaded_mut, repo)
+    assert ev_mut.claims["C1"].check_status == "mutated"
+    assert any(r.startswith("check_mutated_artifacts:C1") for r in ev_mut.claims["C1"].reasons)
+    assert cl.gate_crystallize(loaded_mut, repo, ["C1"])["eligible"] is False
+
+
+def test_provenance_modes_verify_cli_and_fable_c2_non_blocking(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Piece #2 integration: advisory vs no-contradictions vs strict, numbers.json, and verify CLI."""
+    import hashlib
+
+    repo, ledger = _basic_repo(tmp_path)
+    # Add an explicit value file and test hash tracking + stale-value contradiction.
+    table_path = repo / "analysis" / "demo" / "out_cov.csv"
+    table_sha = hashlib.sha256(table_path.read_bytes()).hexdigest()
+    num_path = _write(
+        repo / "analysis" / "demo" / "outputs" / "numbers.json",
+        json.dumps({
+            "schema": "mycelium.numbers.v1",
+            "values": [{
+                "key": "cov_n",
+                "value": 2,
+                "source": {
+                    "path": "analysis/demo/out_cov.csv",
+                    "sha256": table_sha,
+                    "locator": {"row": 1, "column": "y"},
+                },
+            }],
+        }),
+    )
+    ledger.get_claim("C1").value_files.append("analysis/demo/outputs/numbers.json")
+    ledger_path = repo / ".living" / "claims.json"
+    cl.save_ledger(ledger, ledger_path, repo)
+
+    # Clear C1 in default advisory mode (no observation store -> table is unverified, NOT contradiction).
+    snap = cl.evaluate_ledger(ledger, repo).full_snapshot_hash
+    rev = _write(
+        repo / ".living" / "outputs" / "reviews" / "r_prov.md",
+        _valid_review(title="# Clean", snapshot=snap, findings_body="No findings.\n"),
+    )
+    res_adv = cl.ingest_review(ledger, rev, repo, clear_claims=["C1"])
+    assert res_adv["cleared_claims"] == ["C1"]
+    assert cl.evaluate_ledger(ledger, repo).claims["C1"].effective_state == "standing"
+
+    # Under no-contradictions mode (Fable's C2 rule!), incomplete provenance (no-observations)
+    # stays unverified and does NOT block C1 from remaining standing!
+    ledger.verification = {"provenance": "no-contradictions"}
+    ev_nc = cl.evaluate_ledger(ledger, repo)
+    assert ev_nc.claims["C1"].provenance_status == "unverified"
+    assert ev_nc.claims["C1"].effective_state == "standing"
+    cl.save_ledger(ledger, ledger_path, repo)
+
+    # CLI `verify` with --provenance-mode no-contradictions passes (0), while --provenance-mode strict fails (1).
+    rc_nc = cl.main(["verify", "--repo", str(repo), "--claim", "C1", "--provenance-mode", "no-contradictions", "--json"])
+    out_nc = json.loads(capsys.readouterr().out)
+    assert rc_nc == 0
+    assert out_nc["passed"] is True
+    assert out_nc["provenance"]["claims"]["C1"]["status"] == "unverified"
+
+    rc_strict = cl.main(["verify", "--repo", str(repo), "--claim", "C1", "--provenance-mode", "strict", "--json"])
+    out_strict = json.loads(capsys.readouterr().out)
+    assert rc_strict == 1
+    assert out_strict["passed"] is False
+    assert any(r.startswith("provenance_unverified:") for r in out_strict["blocking_reasons"]["C1"])
+
+    # Now introduce a POSITIVE contradiction: mutate numbers.json recorded sha256 -> stale-value!
+    _write(
+        num_path,
+        json.dumps({
+            "schema": "mycelium.numbers.v1",
+            "values": [{
+                "key": "cov_n",
+                "value": 2,
+                "source": {
+                    "path": "analysis/demo/out_cov.csv",
+                    "sha256": "0" * 64,
+                    "locator": {"row": 1, "column": "y"},
+                },
+            }],
+        }),
+    )
+    ev_contra = cl.evaluate_ledger(ledger, repo)
+    assert ev_contra.claims["C1"].provenance_status == "contradiction"
+    assert ev_contra.claims["C1"].effective_state == "open"
+    assert any(r.startswith("provenance_contradiction:") for r in ev_contra.claims["C1"].reasons)
+    assert any(r.startswith("upstream_compromised:C1") for r in ev_contra.claims["C2"].reasons)
+    assert cl.gate_crystallize(ledger, repo, ["C1"])["eligible"] is False
+
+    # And ingest-review --clear refuses to clear a claim with an active provenance contradiction!
+    snap2 = ev_contra.full_snapshot_hash
+    rev2 = _write(
+        repo / ".living" / "outputs" / "reviews" / "r_prov2.md",
+        _valid_review(title="# Clean 2", snapshot=snap2, findings_body="No findings.\n"),
+    )
+    res_contra = cl.ingest_review(ledger, rev2, repo, clear_claims=["C1"])
+    assert res_contra["cleared_claims"] == []
+    assert any(
+        s["claim_id"] == "C1" and "provenance_contradiction:" in s["reason"]
+        for s in res_contra["clear_skipped"]
+    )
+    # Confirm read-only: verify never creates a lineage index cache under .mycelium/!
+    assert not (repo / ".mycelium" / "lineage").exists()
+    assert not list((repo / ".mycelium").rglob("*index*"))
+
+
+def test_codex_verification_round1_overrides_conjectures_stale_publish_auto_values_and_positional_compat(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Codex P2/P3 regressions: CLI overrides, conjecture parity, stale receipt publish,
+    auto-discovered value pinning, provenance_warnings surfacing, and positional constructors."""
+    import hashlib
+
+    # [P3-2] Positional Claim and ClaimLedger constructors remain backwards compatible with 0469d62.
+    pos_claim = cl.Claim(
+        "C1", "Title", "demo", "rep.md", "1", "asserted",
+        [], ["s.py"], ["t.csv"], ["chk.py"], ["asset1"],
+    )
+    assert pos_claim.data_assets == ["asset1"]
+    assert pos_claim.value_files == []
+    assert pos_claim.check_receipt_mode is None
+    assert pos_claim.provenance_mode is None
+
+    pos_ledger = cl.ClaimLedger(
+        cl.SCHEMA_VERSION, "demo", [pos_claim], {"asset1": cl.DataAsset(id="asset1")},
+        [{"id": "F1", "summary": "todo"}],
+    )
+    assert pos_ledger.hygiene_todos == [{"id": "F1", "summary": "todo"}]
+    assert pos_ledger.verification == {}
+    assert pos_ledger.check_receipts == {}
+
+    # [P2-4] Under opt-in provenance enforcement, editing an auto-discovered numbers.json AFTER review
+    # changes full_snapshot_hash / evidence_hash and blocks ingest-review --clear!
+    repo, ledger = _basic_repo(tmp_path / "auto_val")
+    ledger.verification = {"provenance": "no-contradictions"}
+    table_rel = "analysis/demo/out_cov.csv"
+    table_sha = hashlib.sha256((repo / table_rel).read_bytes()).hexdigest()
+    num_path = _write(
+        repo / "analysis" / "demo" / "outputs" / "numbers.json",
+        json.dumps({
+            "values": [{
+                "key": "n_val",
+                "value": 1,
+                "source": {"path": table_rel, "sha256": table_sha, "locator": {"row": 1}},
+            }]
+        }),
+    )
+    ev0 = cl.evaluate_ledger(ledger, repo)
+    rev = _write(
+        repo / ".living" / "outputs" / "reviews" / "r_auto.md",
+        _valid_review(title="# Clean", snapshot=ev0.full_snapshot_hash, findings_body="No findings.\n"),
+    )
+    # Edit value in auto-discovered numbers.json while keeping table SHA unchanged!
+    _write(
+        num_path,
+        json.dumps({
+            "values": [{
+                "key": "n_val",
+                "value": 999,
+                "source": {"path": table_rel, "sha256": table_sha, "locator": {"row": 1}},
+            }]
+        }),
+    )
+    ev1 = cl.evaluate_ledger(ledger, repo)
+    assert ev1.full_snapshot_hash != ev0.full_snapshot_hash
+    res_auto = cl.ingest_review(ledger, rev, repo, clear_claims=["C1"])
+    assert res_auto["cleared_claims"] == []
+    assert any(s["claim_id"] == "C1" and "stale_review:" in s["reason"] for s in res_auto["clear_skipped"])
+
+    # [P3-1] no-contradictions mode surfaces provenance_warnings in plan_review, gate_crystallize, and text check!
+    plan = cl.plan_review(ledger, repo)
+    assert any(w.get("claim_id") == "C1" for w in plan["provenance_warnings"])
+    gate = cl.gate_crystallize(ledger, repo, ["C1"])
+    assert any(w.get("claim_id") == "C1" for w in gate["provenance_warnings"])
+    cl.save_ledger(ledger, repo / ".living" / "claims.json", repo)
+    cl.main(["check", "--repo", str(repo)])
+    check_txt = capsys.readouterr().out
+    assert "[provenance-unverified]" in check_txt
+
+    # [P2-5] CLI --provenance-mode strict overrides per-claim provenance_mode="advisory",
+    # and gate_crystallize enforces required checks & strict provenance on conjectures consistently!
+    ledger.get_claim("C1").provenance_mode = "advisory"
+    cl.save_ledger(ledger, repo / ".living" / "claims.json", repo)
+    rc_ov = cl.main(["verify", "--repo", str(repo), "--claim", "C1", "--provenance-mode", "strict", "--json"])
+    ov_data = json.loads(capsys.readouterr().out)
+    assert rc_ov == 1
+    assert ov_data["passed"] is False
+    assert ov_data["provenance"]["claims"]["C1"]["mode"] == "strict"
+
+    conj_repo, conj_ledger = _basic_repo(tmp_path / "conj")
+    _write(conj_repo / "tests" / "test_conj.py", "def test_ok():\n    assert True\n")
+    c1 = conj_ledger.get_claim("C1")
+    c1.declared_state = "conjecture"
+    c1.checks.append("tests/test_conj.py")
+    conj_ledger.verification = {"check_receipts": "required", "provenance": "strict"}
+    gate_conj = cl.gate_crystallize(conj_ledger, conj_repo, ["C1"])
+    assert gate_conj["eligible"] is False
+    conj_reasons = gate_conj["blocked"][0]["reasons"]
+    assert any(r.startswith("check_receipt_missing:C1") for r in conj_reasons)
+    assert any(r.startswith("provenance_unverified:") for r in conj_reasons)
+
+    # [P2-6] Late stale check receipt publication is rejected and preserves newer failure evidence!
+    pub_repo, pub_ledger = _basic_repo(tmp_path / "pub")
+    chk_f = _write(pub_repo / "tests" / "test_pub.py", "def test_ok():\n    assert True\n")
+    pub_ledger.get_claim("C1").checks.append("tests/test_pub.py")
+    pub_path = pub_repo / ".living" / "claims.json"
+    cl.save_ledger(pub_ledger, pub_path, pub_repo)
+
+    # First run succeeds on E1 (not persisted yet — simulates slow late worker).
+    slow_res = cl.run_ledger_checks(pub_ledger, pub_repo, claim_ids=["C1"], ledger_path=pub_path)
+    assert slow_res["all_passed"] is True
+    # Meanwhile, script changes -> E2, and a newer failing check runs & persists!
+    _write(chk_f, "def test_fail():\n    assert False\n")
+    fast_res = cl.run_ledger_checks(pub_ledger, pub_repo, claim_ids=["C1"], ledger_path=pub_path)
+    assert fast_res["all_passed"] is False
+    cl.persist_check_receipts(
+        pub_path,
+        pub_repo,
+        fast_res["receipts"],
+        expected_checks_by_claim={"C1": {"tests/test_pub.py"}},
+        pre_receipts_by_claim={"C1": None},
+    )
+    # Slow worker now tries to publish its older E1 receipt -> MUST fail and preserve E2 failure!
+    with pytest.raises(cl.ClaimLedgerError, match="evidence changed concurrently"):
+        cl.persist_check_receipts(
+            pub_path,
+            pub_repo,
+            slow_res["receipts"],
+            expected_checks_by_claim={"C1": {"tests/test_pub.py"}},
+            pre_receipts_by_claim={"C1": None},
+        )
+    preserved = cl.load_ledger(pub_path, pub_repo)
+    assert preserved.check_receipts["C1"]["status"] == "failed"
+    assert preserved.check_receipts["C1"]["evidence_hash"] == fast_res["receipts"]["C1"]["evidence_hash"]
+
+
+def test_codex_verification_round2_same_second_failure_value_race_and_nonblocking_fifo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round-2 Codex P2 regressions: same-second failure tiebreaker, auto-value race detection,
+    and O_NONBLOCK/O_NOFOLLOW FIFO safety on ledger and artifact reads."""
+    import hashlib
+    import os
+
+    # [R2-P2-3] Same-second (even identical-timestamp) failure beats an earlier pass,
+    # whereas an equal-timestamp pass NEVER overwrites an existing failure!
+    repo, ledger = _basic_repo(tmp_path / "tie")
+    chk_f = _write(repo / "tests" / "test_tie.py", "def test_ok():\n    assert True\n")
+    ledger.get_claim("C1").checks.append("tests/test_tie.py")
+    lpath = repo / ".living" / "claims.json"
+    cl.save_ledger(ledger, lpath, repo)
+
+    res1 = cl.run_ledger_checks(ledger, repo, claim_ids=["C1"], ledger_path=lpath)
+    pass_rec = dict(res1["receipts"]["C1"])
+    pass_rec["ran_at"] = "2026-12-08T20:00:00Z"
+    pass_rec["ran_at_ns"] = 1_765_224_000_000_000_000
+    cl.persist_check_receipts(
+        lpath,
+        repo,
+        {"C1": pass_rec},
+        expected_checks_by_claim={"C1": {"tests/test_tie.py"}},
+        pre_receipts_by_claim={"C1": None},
+    )
+    # A concurrent failure with the EXACT same ran_at AND ran_at_ns overwrites the pass!
+    fail_rec = dict(pass_rec)
+    fail_rec["status"] = "failed"
+    cl.persist_check_receipts(
+        lpath,
+        repo,
+        {"C1": fail_rec},
+        expected_checks_by_claim={"C1": {"tests/test_tie.py"}},
+        pre_receipts_by_claim={"C1": None},
+    )
+    assert cl.load_ledger(lpath, repo).check_receipts["C1"]["status"] == "failed"
+    # Conversely, a concurrent pass with the SAME timestamp cannot overwrite the failure!
+    with pytest.raises(cl.ClaimLedgerError, match="refusing to overwrite newer evidence"):
+        cl.persist_check_receipts(
+            lpath,
+            repo,
+            {"C1": pass_rec},
+            expected_checks_by_claim={"C1": {"tests/test_tie.py"}},
+            pre_receipts_by_claim={"C1": None},
+        )
+    assert cl.load_ledger(lpath, repo).check_receipts["C1"]["status"] == "failed"
+
+    # [R2-P2-4] Concurrent replacement of auto-discovered numbers.json between hashing and
+    # provenance verification blocks ingest_review --clear!
+    r2, l2 = _basic_repo(tmp_path / "race")
+    l2.verification = {"provenance": "no-contradictions"}
+    rel_t = "analysis/demo/out_cov.csv"
+    t_sha = hashlib.sha256((r2 / rel_t).read_bytes()).hexdigest()
+    num_p = _write(
+        r2 / "analysis" / "demo" / "outputs" / "numbers.json",
+        json.dumps({"values": [{"key": "k", "value": 1, "source": {"path": rel_t, "sha256": t_sha, "locator": {"row": 1}}}]}),
+    )
+    ev0 = cl.evaluate_ledger(l2, r2)
+    rev = _write(
+        r2 / ".living" / "outputs" / "reviews" / "r_race.md",
+        _valid_review(title="# Clean", snapshot=ev0.full_snapshot_hash, findings_body="No findings.\n"),
+    )
+    orig_verify = cl._run_provenance_verification
+
+    def _racy_verify(*args, **kwargs):
+        # Mutate numbers.json RIGHT AFTER ev_pre hashed V1, before provenance runs!
+        _write(
+            num_p,
+            json.dumps({"values": [{"key": "k", "value": 2, "source": {"path": rel_t, "sha256": t_sha, "locator": {"row": 1}}}]}),
+        )
+        return orig_verify(*args, **kwargs)
+
+    monkeypatch.setattr(cl, "_run_provenance_verification", _racy_verify)
+    res_race = cl.ingest_review(l2, rev, r2, clear_claims=["C1"])
+    assert res_race["cleared_claims"] == []
+    assert any(
+        s["claim_id"] == "C1" and "value_file_changed_during_verification" in s["reason"]
+        for s in res_race["clear_skipped"]
+    )
+
+    # [R2-P2-5] Non-blocking O_NOFOLLOW/O_NONBLOCK open rejects a FIFO immediately without hanging!
+    if hasattr(os, "mkfifo"):
+        fifo_dir = tmp_path / "fifo_repo"
+        (fifo_dir / ".living").mkdir(parents=True)
+        fifo_path = fifo_dir / ".living" / "claims.json"
+        os.mkfifo(fifo_path)
+        with pytest.raises(cl.ClaimLedgerError, match="non-regular"):
+            cl._read_regular_utf8(fifo_path, "ledger")
+        with pytest.raises(cl.ClaimLedgerError, match="non-regular"):
+            cl._sha256_file(fifo_path)
+
+
+def test_r3_p2_1_ingest_review_catches_value_file_restored_after_provenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R3-P2-1] A stale numbers.json deleted before `ingest_review` and restored either
+    (a) between `_run_provenance_verification` and `ev_cur`, or (b) mid `--clear` loop
+    after an upstream claim clears, MUST be caught by `value_file_changed_during_verification`."""
+    import os
+
+    # Case A: Delete-then-restore race on C1 between prov_cache and ev_cur (even with original mtime!)
+    repo_a, ledger_a = _basic_repo(tmp_path / "postprov")
+    ledger_a.verification = {"provenance": "no-contradictions"}
+    rel_t1 = "analysis/demo/out_cov.csv"
+    bad_sha = "0" * 64
+    stale_payload = json.dumps(
+        {
+            "values": [
+                {
+                    "key": "k_stale",
+                    "value": 999,
+                    "source": {"path": rel_t1, "sha256": bad_sha, "locator": {"row": 1}},
+                }
+            ]
+        }
+    )
+    num_a = _write(repo_a / "analysis" / "demo" / "outputs" / "numbers.json", stale_payload)
+    orig_st = num_a.stat()
+    ev0_a = cl.evaluate_ledger(ledger_a, repo_a)
+    rev_a = _write(
+        repo_a / ".living" / "outputs" / "reviews" / "r_postprov.md",
+        _valid_review(title="# Clean", snapshot=ev0_a.full_snapshot_hash, findings_body="No findings.\n"),
+    )
+    # Delete numbers.json before ingest_review so ev_pre and prov_cache both see `{}`.
+    num_a.unlink()
+
+    orig_prov = cl._run_provenance_verification
+
+    def _restore_after_prov(*args, **kwargs):
+        res_p = orig_prov(*args, **kwargs)
+        # Restore stale numbers.json with original pre-review mtime right after prov_cache finishes!
+        _write(num_a, stale_payload)
+        os.utime(num_a, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+        return res_p
+
+    monkeypatch.setattr(cl, "_run_provenance_verification", _restore_after_prov)
+    res_a = cl.ingest_review(ledger_a, rev_a, repo_a, clear_claims=["C1"])
+    assert res_a["cleared_claims"] == []
+    assert any(
+        s["claim_id"] == "C1" and "value_file_changed_during_verification" in s["reason"]
+        for s in res_a["clear_skipped"]
+    )
+    assert ledger_a.get_claim("C1").declared_state != "standing"
+    monkeypatch.undo()
+
+    # Case B: Restore mid `--clear` loop after C1 clears, before C2 clears!
+    repo_b, ledger_b = _basic_repo(tmp_path / "midloop")
+    ledger_b.accept_assumption("C2", "a1", accepted_by="Dr. Rivera")
+    ledger_b.verification = {"provenance": "no-contradictions"}
+    rel_t2 = "analysis/demo2/out_reg.csv"
+    _write(repo_b / rel_t2, "a,b\n1,2\n")
+    ledger_b.get_claim("C2").tables.append(rel_t2)
+    stale_payload_b = json.dumps(
+        {
+            "values": [
+                {
+                    "key": "k_stale",
+                    "value": 999,
+                    "source": {"path": rel_t2, "sha256": bad_sha, "locator": {"row": 1}},
+                }
+            ]
+        }
+    )
+    num_b = _write(repo_b / "analysis" / "demo2" / "outputs" / "numbers.json", stale_payload_b)
+    orig_st_b = num_b.stat()
+    ev0_b = cl.evaluate_ledger(ledger_b, repo_b)
+    ledger_b.review_snapshots[ev0_b.full_snapshot_hash] = {
+        "evidence_hashes": {cid: ev0_b.claims[cid].evidence_hash for cid in ev0_b.topo_order}
+    }
+    rev_b = _write(
+        repo_b / ".living" / "outputs" / "reviews" / "r_midloop.md",
+        _valid_review(title="# Clean", snapshot=ev0_b.full_snapshot_hash, findings_body="No findings.\n"),
+    )
+    # Delete C2's numbers.json so ev_pre, prov_cache, and initial ev_cur see `{}` for C2.
+    num_b.unlink()
+
+    orig_eval = cl.evaluate_ledger
+    eval_calls = 0
+
+    def _inject_numbers_on_loop_re_eval(*args, **kwargs):
+        nonlocal eval_calls
+        eval_calls += 1
+        # Call 1: ev_pre; Call 2: ev_cur (post-prov); Call 3: re-evaluation inside --clear loop after C1 clears!
+        if eval_calls == 3:
+            _write(num_b, stale_payload_b)
+            os.utime(num_b, ns=(orig_st_b.st_atime_ns, orig_st_b.st_mtime_ns))
+        return orig_eval(*args, **kwargs)
+
+    monkeypatch.setattr(cl, "evaluate_ledger", _inject_numbers_on_loop_re_eval)
+    res_b = cl.ingest_review(ledger_b, rev_b, repo_b, clear_claims=["C1", "C2"])
+    # C1 had no value file change and cleared; C2 MUST be blocked by value_file_changed_during_verification!
+    assert res_b["cleared_claims"] == ["C1"]
+    assert any(
+        s["claim_id"] == "C2" and "value_file_changed_during_verification" in s["reason"]
+        for s in res_b["clear_skipped"]
+    )
+    assert ledger_b.get_claim("C2").declared_state != "standing"
+
+
+def test_r4_p2_3_and_p2_4_clear_loop_cache_eviction_and_full_review_race_blocking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R4-P2-3 & R4-P2-4]
+    1. Replacing C2's present numbers.json mid `--clear` loop (preserving pre-review mtime)
+       must NOT reuse a stale digest from `file_cache` — C2 must be blocked.
+    2. `--full` must refuse to record `full_review_recorded` or pin raced claims in
+       `ingested_reviews` when a value-file race occurred during verification."""
+    import hashlib
+    import os
+
+    # [R4-P2-3] Present numbers.json swapped with same pre-review mtime after C1 clears!
+    repo_c, ledger_c = _basic_repo(tmp_path / "swap_present")
+    ledger_c.accept_assumption("C2", "a1", accepted_by="Dr. Rivera")
+    ledger_c.verification = {"provenance": "no-contradictions"}
+    rel_t2 = "analysis/demo2/out_reg.csv"
+    t2_path = _write(repo_c / rel_t2, "a,b\n1,2\n")
+    t2_sha = hashlib.sha256(t2_path.read_bytes()).hexdigest()
+    ledger_c.get_claim("C2").tables.append(rel_t2)
+
+    valid_payload = json.dumps(
+        {
+            "values": [
+                {
+                    "key": "k_ok",
+                    "value": 1,
+                    "source": {"path": rel_t2, "sha256": t2_sha, "locator": {"row": 1}},
+                }
+            ]
+        }
+    )
+    stale_payload = json.dumps(
+        {
+            "values": [
+                {
+                    "key": "k_ok",
+                    "value": 1,
+                    "source": {"path": rel_t2, "sha256": "0" * 64, "locator": {"row": 1}},
+                }
+            ]
+        }
+    )
+    num_c = _write(repo_c / "analysis" / "demo2" / "outputs" / "numbers.json", valid_payload)
+    orig_st_c = num_c.stat()
+    ev0_c = cl.evaluate_ledger(ledger_c, repo_c)
+    ledger_c.review_snapshots[ev0_c.full_snapshot_hash] = {
+        "evidence_hashes": {cid: ev0_c.claims[cid].evidence_hash for cid in ev0_c.topo_order}
+    }
+    rev_c = _write(
+        repo_c / ".living" / "outputs" / "reviews" / "r_swap_present.md",
+        _valid_review(title="# Clean", snapshot=ev0_c.full_snapshot_hash, findings_body="No findings.\n"),
+    )
+
+    orig_eval = cl.evaluate_ledger
+    eval_calls = 0
+
+    def _swap_c2_mid_loop(*args, **kwargs):
+        nonlocal eval_calls
+        eval_calls += 1
+        # Call 1: ev_pre; Call 2: ev_cur (post-prov); Call 3: re-eval inside --clear loop after C1 clears!
+        if eval_calls == 3:
+            _write(num_c, stale_payload)
+            os.utime(num_c, ns=(orig_st_c.st_atime_ns, orig_st_c.st_mtime_ns))
+        return orig_eval(*args, **kwargs)
+
+    monkeypatch.setattr(cl, "evaluate_ledger", _swap_c2_mid_loop)
+    res_c = cl.ingest_review(ledger_c, rev_c, repo_c, clear_claims=["C1", "C2"])
+    assert res_c["cleared_claims"] == ["C1"]
+    assert any(
+        s["claim_id"] == "C2" and "value_file_changed_during_verification" in s["reason"]
+        for s in res_c["clear_skipped"]
+    )
+    assert ledger_c.get_claim("C2").declared_state != "standing"
+    monkeypatch.undo()
+
+    # [R4-P2-4] `--full` MUST refuse recording & pinning when value-file race occurred!
+    repo_f, ledger_f = _basic_repo(tmp_path / "full_race")
+    ledger_f.verification = {"provenance": "no-contradictions"}
+    rel_t1 = "analysis/demo/out_cov.csv"
+    bad_payload = json.dumps(
+        {
+            "values": [
+                {
+                    "key": "k_bad",
+                    "value": 999,
+                    "source": {"path": rel_t1, "sha256": "0" * 64, "locator": {"row": 1}},
+                }
+            ]
+        }
+    )
+    num_f = _write(repo_f / "analysis" / "demo" / "outputs" / "numbers.json", bad_payload)
+    orig_st_f = num_f.stat()
+    ev0_f = cl.evaluate_ledger(ledger_f, repo_f)
+    rev_f = _write(
+        repo_f / ".living" / "outputs" / "reviews" / "r_full_race.md",
+        _valid_review(
+            title="# Full Review",
+            scope="Full repo review (analysis/demo)",
+            snapshot=ev0_f.full_snapshot_hash,
+            findings_body="No findings.\n",
+        ),
+    )
+    num_f.unlink()
+
+    orig_prov = cl._run_provenance_verification
+
+    def _restore_f_after_prov(*args, **kwargs):
+        res_p = orig_prov(*args, **kwargs)
+        _write(num_f, bad_payload)
+        os.utime(num_f, ns=(orig_st_f.st_atime_ns, orig_st_f.st_mtime_ns))
+        return res_p
+
+    monkeypatch.setattr(cl, "_run_provenance_verification", _restore_f_after_prov)
+    res_f = cl.ingest_review(ledger_f, rev_f, repo_f, clear_claims=["C1"], is_full_review=True)
+    assert res_f["cleared_claims"] == []
+    assert res_f["full_review_recorded"] is False
+    assert res_f["full_review_skipped"] == "stale_review:value_file_changed_during_verification"
+    assert ledger_f.last_full_review_hash is None
+    pinned = ledger_f.ingested_reviews.get(res_f["review_hash"])
+    assert pinned is None or "C1" not in (pinned.get("evidence_hashes") or {})
+    assert pinned is None or "full_snapshot_hash" not in pinned
+
+
+def test_r5_p2_1_and_p2_2_ev_final_rollback_and_dot_slash_value_file_normalization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R5-P2-1 & R5-P2-2]
+    1. A value-file race first detected in `ev_final` rolls back clearance metadata and drops
+       the claim from `cleared_claims` and `ingested_reviews`.
+    2. An unchanged `./numbers.json` declared in `depends_on.value_files` does NOT trigger a
+       false `value_file_changed_during_verification` race."""
+    import hashlib
+    import os
+
+    # [R5-P2-1] Post-loop race detected in ev_final rolls back C1 clearance + review pin!
+    repo_r, ledger_r = _basic_repo(tmp_path / "ev_final_race")
+    ledger_r.verification = {"provenance": "no-contradictions"}
+    rel_t1 = "analysis/demo/out_cov.csv"
+    t1_sha = hashlib.sha256((repo_r / rel_t1).read_bytes()).hexdigest()
+    good_payload = json.dumps(
+        {"values": [{"key": "k", "value": 1, "source": {"path": rel_t1, "sha256": t1_sha, "locator": {"row": 1}}}]}
+    )
+    stale_payload = json.dumps(
+        {"values": [{"key": "k", "value": 1, "source": {"path": rel_t1, "sha256": "0" * 64, "locator": {"row": 1}}}]}
+    )
+    num_r = _write(repo_r / "analysis" / "demo" / "outputs" / "numbers.json", good_payload)
+    orig_st_r = num_r.stat()
+    ev0_r = cl.evaluate_ledger(ledger_r, repo_r)
+    rev_r = _write(
+        repo_r / ".living" / "outputs" / "reviews" / "r_evfinal.md",
+        _valid_review(
+            title="# Full Review",
+            scope="Full repo review (analysis/demo)",
+            snapshot=ev0_r.full_snapshot_hash,
+            findings_body="No findings.\n",
+        ),
+    )
+
+    orig_eval = cl.evaluate_ledger
+    eval_calls = 0
+
+    def _swap_before_ev_final(*args, **kwargs):
+        nonlocal eval_calls
+        eval_calls += 1
+        # Call 1: ev_pre; Call 2: ev_cur (post-prov); Call 3: ev_final (after C1 cleared in loop!)
+        if eval_calls == 3:
+            _write(num_r, stale_payload)
+            os.utime(num_r, ns=(orig_st_r.st_atime_ns, orig_st_r.st_mtime_ns))
+        return orig_eval(*args, **kwargs)
+
+    monkeypatch.setattr(cl, "evaluate_ledger", _swap_before_ev_final)
+    res_r = cl.ingest_review(ledger_r, rev_r, repo_r, clear_claims=["C1"], is_full_review=True)
+    assert res_r["cleared_claims"] == []
+    assert any(
+        s["claim_id"] == "C1" and "value_file_changed_during_verification" in s["reason"]
+        for s in res_r["clear_skipped"]
+    )
+    c1 = ledger_r.get_claim("C1")
+    assert c1.cleared_hash is None
+    assert c1.cleared_at is None
+    assert c1.cleared_by_review is None
+    assert c1.cleared_by_review_hash is None
+    assert res_r["full_review_recorded"] is False
+    assert res_r["full_review_skipped"] == "stale_review:value_file_changed_during_verification"
+    pinned_r = ledger_r.ingested_reviews.get(res_r["review_hash"])
+    assert pinned_r is None or "C1" not in (pinned_r.get("evidence_hashes") or {})
+    monkeypatch.undo()
+
+    # [R5-P2-2] Unchanged `./numbers.json` declared explicitly must NOT cause a false race!
+    repo_d, ledger_d = _basic_repo(tmp_path / "dot_slash_vf")
+    ledger_d.verification = {"provenance": "no-contradictions"}
+    t1_d_sha = hashlib.sha256((repo_d / rel_t1).read_bytes()).hexdigest()
+    _write(
+        repo_d / "numbers.json",
+        json.dumps(
+            {"values": [{"key": "k", "value": 1, "source": {"path": rel_t1, "sha256": t1_d_sha, "locator": {"row": 1}}}]}
+        ),
+    )
+    ledger_d.get_claim("C1").value_files.append("./numbers.json")
+    ev0_d = cl.evaluate_ledger(ledger_d, repo_d)
+    rev_d = _write(
+        repo_d / ".living" / "outputs" / "reviews" / "r_dotslash.md",
+        _valid_review(
+            title="# Full Review",
+            scope="Full repo review (analysis/demo)",
+            snapshot=ev0_d.full_snapshot_hash,
+            findings_body="No findings.\n",
+        ),
+    )
+    res_d = cl.ingest_review(ledger_d, rev_d, repo_d, clear_claims=["C1"], is_full_review=True)
+    assert res_d["cleared_claims"] == ["C1"], res_d
+    assert res_d["clear_skipped"] == []
+    assert res_d["full_review_recorded"] is True, res_d
+
+
+def test_r6_p2_1_late_upstream_race_on_standing_claim_rolls_back_downstream_clear(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R6-P2-1] When already-standing claim C1 experiences a late value-file race detected in
+    `ev_final` during `--clear C2`, rollback MUST propagate from C1 to downstream C2 and drop C2's pin."""
+    import hashlib
+    import os
+
+    repo, ledger = _basic_repo(tmp_path / "upstream_late_race")
+    ledger.accept_assumption("C2", "a1", accepted_by="Dr. Rivera")
+    ledger.verification = {"provenance": "no-contradictions"}
+    rel_t1 = "analysis/demo/out_cov.csv"
+    t1_sha = hashlib.sha256((repo / rel_t1).read_bytes()).hexdigest()
+    good_payload = json.dumps(
+        {"values": [{"key": "k", "value": 1, "source": {"path": rel_t1, "sha256": t1_sha, "locator": {"row": 1}}}]}
+    )
+    stale_payload = json.dumps(
+        {"values": [{"key": "k", "value": 1, "source": {"path": rel_t1, "sha256": "0" * 64, "locator": {"row": 1}}}]}
+    )
+    num_p = _write(repo / "analysis" / "demo" / "outputs" / "numbers.json", good_payload)
+    orig_st = num_p.stat()
+
+    # First, cleanly clear C1 so C1 is ALREADY standing!
+    ev1 = cl.evaluate_ledger(ledger, repo)
+    rev1 = _write(
+        repo / ".living" / "outputs" / "reviews" / "r1_clear_c1.md",
+        _valid_review(title="# Review 1", snapshot=ev1.full_snapshot_hash, findings_body="No findings.\n"),
+    )
+    res1 = cl.ingest_review(ledger, rev1, repo, clear_claims=["C1"])
+    assert res1["cleared_claims"] == ["C1"]
+
+    # Now prepare a fresh review to clear downstream C2 (`C2` depends on standing `C1`).
+    ev2 = cl.evaluate_ledger(ledger, repo)
+    rev2 = _write(
+        repo / ".living" / "outputs" / "reviews" / "r2_clear_c2.md",
+        _valid_review(title="# Review 2", snapshot=ev2.full_snapshot_hash, findings_body="No findings.\n"),
+    )
+
+    orig_eval = cl.evaluate_ledger
+    eval_calls = 0
+
+    def _mutate_c1_before_ev_final(*args, **kwargs):
+        nonlocal eval_calls
+        eval_calls += 1
+        # Call 1: ev_pre; Call 2: ev_cur (post-prov); Call 3: ev_final (after C2 cleared in loop!)
+        if eval_calls == 3:
+            _write(num_p, stale_payload)
+            os.utime(num_p, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+        return orig_eval(*args, **kwargs)
+
+    monkeypatch.setattr(cl, "evaluate_ledger", _mutate_c1_before_ev_final)
+    res2 = cl.ingest_review(ledger, rev2, repo, clear_claims=["C2"])
+    assert res2["cleared_claims"] == []
+    assert any(
+        s["claim_id"] == "C2" and "upstream_value_file_race:C1" in s["reason"]
+        for s in res2["clear_skipped"]
+    )
+    assert ledger.get_claim("C2").cleared_hash is None
+    pinned2 = ledger.ingested_reviews.get(res2["review_hash"])
+    assert pinned2 is None or "C2" not in (pinned2.get("evidence_hashes") or {})
+
+    # Restoring C1's original value file MUST NOT make C2 standing!
+    monkeypatch.undo()
+    _write(num_p, good_payload)
+    os.utime(num_p, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+    ev_after = cl.evaluate_ledger(ledger, repo)
+    assert ev_after.claims["C1"].effective_state == "standing"
+    assert ev_after.claims["C2"].effective_state != "standing"
+
+
+def test_r10_p3_1_huge_integer_json_handled_cleanly(tmp_path: Path) -> None:
+    """[R10-P3-1 + R11-P3-1] A 5,000-digit integer in a claim ledger or lineage manifest (Python
+    3.11+ `ValueError` on int_max_str_digits) must raise `ClaimLedgerError` / warn cleanly,
+    independent of inherited `PYTHONINTMAXSTRDIGITS`."""
+    import sys
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    huge_json = '{"x": ' + ("9" * 5000) + "}"
+
+    prev_limit = sys.get_int_max_str_digits() if hasattr(sys, "get_int_max_str_digits") else None
+    if prev_limit is not None:
+        sys.set_int_max_str_digits(4300)
+    try:
+        # 1. Ledger loader raises ClaimLedgerError instead of bare ValueError
+        bad_ledger = repo / ".living" / "claims.json"
+        _write(bad_ledger, huge_json)
+        with pytest.raises(cl.ClaimLedgerError, match="Invalid JSON"):
+            cl.load_ledger(bad_ledger, repo)
+
+        # 2. Lineage manifest scanner records `unreadable_manifest` warning instead of crashing
+        _write(repo / ".living" / "log" / "data-lineage" / "huge.json", huge_json)
+        _, warnings = cl._scan_observed_lineage(cl.ClaimLedger(), repo, [])
+        assert any(w.get("kind") == "unreadable_manifest" for w in warnings), warnings
+    finally:
+        if prev_limit is not None:
+            sys.set_int_max_str_digits(prev_limit)

@@ -83,6 +83,7 @@ import binascii
 import contextlib
 import hashlib
 import json
+import math
 import os
 import posixpath
 import stat
@@ -157,7 +158,7 @@ class Hasher:
                 loaded = json.loads(self.cache_path.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict):
                     self.cache = loaded
-            except (OSError, ValueError):
+            except (OSError, ValueError, RecursionError):
                 self.cache = {}
 
     def file(self, rel: str) -> dict[str, Any]:
@@ -253,6 +254,17 @@ def _repo_path(root: Path, base: str, raw: str) -> tuple[str | None, str | None]
     return "/".join(parts), None
 
 
+def _finite_float(value: Any) -> float | None:
+    """Convert a JSON int/float (excluding bool) to a finite float, or None on overflow/NaN/Inf."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    try:
+        out = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
 def _file_entry(hasher: Hasher, base: str, raw: str, tool_hash: dict[str, str] | None,
                 *, comparable: bool = True, unresolved: bool = False,
                 not_after: float | None = None,
@@ -265,6 +277,8 @@ def _file_entry(hasher: Hasher, base: str, raw: str, tool_hash: dict[str, str] |
     file); ``exact_mtime`` is the mtime the tool recorded for a file it
     wrote, which the file must still have."""
     entry: dict[str, Any] = {"path": raw, "sha256": None, "size_bytes": None}
+    drift_reason: str | None = None
+    timing_bound: tuple[str, float] | None = None
     if unresolved:
         entry["hash_status"] = "unresolved"
     else:
@@ -277,22 +291,35 @@ def _file_entry(hasher: Hasher, base: str, raw: str, tool_hash: dict[str, str] |
                 entry["sha256"], entry["size_bytes"] = seen["sha256"], seen["size"]
                 if not_after is not None and seen["mtime"] > not_after + _MTIME_SLACK:
                     status = "changed-since-run"  # replaced after the job started
+                    drift_reason = "mtime-changed"
                 elif exact_mtime is not None and \
                         abs(seen["mtime"] - exact_mtime) > _MTIME_SLACK:
                     status = "changed-since-run"  # not the file the job left
+                    drift_reason = "mtime-changed"
                 elif tool_hash:
                     algo, value = next(iter(tool_hash.items()))
-                    if not comparable:
-                        status = "at-export"  # a normalised hash proves no bytes
-                    elif seen.get(algo) == value:
+                    if not comparable or not _valid_tool_digest(algo, value, allow_dir=False):
+                        status = "at-export"  # a normalised or malformed flat-file hash proves no bytes
+                    elif isinstance(seen.get(algo), str) and seen[algo].lower() == value.lower():
                         status = "matches-run"
                     else:
                         status = "changed-since-run"
+                        drift_reason = "hash-mismatch"
                 else:
                     status = "at-export"
+                if not_after is not None and status in ("matches-run", "at-export", "changed-since-run"):
+                    timing_bound = ("not_after_mtime", float(not_after))
+                elif exact_mtime is not None and status in ("at-export", "changed-since-run"):
+                    timing_bound = ("expected_mtime", float(exact_mtime))
         entry["hash_status"] = status
+    if drift_reason is not None:
+        entry["drift_reason"] = drift_reason
+    if timing_bound is not None:
+        entry[timing_bound[0]] = timing_bound[1]
     if tool_hash:
         entry["tool_hash"] = dict(tool_hash)
+        if entry["hash_status"] != "matches-run" and not_after is None and exact_mtime is None:
+            entry["tool_hash_comparable"] = bool(comparable)
     return entry
 
 
@@ -319,12 +346,15 @@ def _reverify(hasher: Hasher, step: dict[str, Any]) -> dict[str, Any]:
             rel, status = _repo_path(hasher.root, "", entry["path"])
             seen = hasher.file(rel) if rel is not None else {"status": status}
             entry.pop("recorded", None)
+            entry.pop("drift_reason", None)
             if seen["status"] == "hashed" and seen["sha256"] == recorded["sha256"]:
                 entry.update(sha256=recorded["sha256"], size_bytes=seen["size"],
                              hash_status=recorded["hash_status"])
             elif seen["status"] == "hashed":
                 entry.update(sha256=seen["sha256"], size_bytes=seen["size"],
-                             hash_status="changed-since-run", recorded=recorded)
+                             hash_status="changed-since-run",
+                             drift_reason="hash-mismatch",
+                             recorded=recorded)
             else:
                 entry.update(sha256=None, size_bytes=None, hash_status=seen["status"],
                              recorded=recorded)
@@ -390,16 +420,33 @@ def _dvc_workflow_files(root: Path) -> list[str]:
     return found
 
 
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+
+
+def _valid_tool_digest(algo: str, value: str, *, allow_dir: bool = False) -> bool:
+    """Validate hexadecimal syntax and algorithm-specific length (`.dir` only when ``allow_dir=True``)."""
+    if algo == "md5":
+        body = value[:-4] if (allow_dir and value.endswith(".dir")) else value
+        return len(body) == 32 and all(ch in _HEX_CHARS for ch in body)
+    if algo == "sha256":
+        body = value[:-4] if (allow_dir and value.endswith(".dir")) else value
+        return len(body) == 64 and all(ch in _HEX_CHARS for ch in body)
+    return False
+
+
 def _lock_hash(entry: dict[str, Any]) -> tuple[dict[str, str] | None, bool, bool]:
     """(tool hash, comparable, is a directory) for one lock entry."""
     md5 = entry.get("md5")
     if not isinstance(md5, str):
         return None, True, False
     if md5.endswith(".dir"):
-        return {"md5": md5}, True, True
+        if _valid_tool_digest("md5", md5, allow_dir=True):
+            return {"md5": md5}, True, True
+        return {"md5": md5}, False, False
     # DVC 3 writes `hash: md5` for plain-bytes md5; DVC 2 wrote none and
-    # hashed text files with line endings normalised.
-    return {"md5": md5}, entry.get("hash") == "md5", False
+    # hashed text files with line endings normalised. Malformed non-hex md5 is never comparable.
+    comparable = entry.get("hash") == "md5" and _valid_tool_digest("md5", md5, allow_dir=False)
+    return {"md5": md5}, comparable, False
 
 
 _MISSING = object()
@@ -407,12 +454,124 @@ _MISSING = object()
 
 def _lookup(tree: Any, dotted: str) -> Any:
     """``a.b.c`` in nested mappings, as DVC names a parameter."""
+    if not isinstance(dotted, str):
+        return _MISSING
     node = tree
     for part in dotted.split("."):
         if not isinstance(node, dict) or part not in node:
             return _MISSING
         node = node[part]
     return node
+
+
+_MAX_PARAM_DEPTH = 64
+_MAX_PARAM_NODES = 10_000
+_MAX_PARAM_BYTES = 256 * 1024
+
+
+def _canonical_param_value(
+    val: Any,
+    *,
+    _seen: set[int] | None = None,
+    _depth: int = 0,
+    _budget: list[int] | None = None,
+    _byte_budget: list[int] | None = None,
+) -> Any:
+    """Type-tagged deterministic representation of a YAML parameter value.
+
+    Raises ``ValueError`` on cyclic (YAML anchor/alias), overly deep, or
+    exponentially/memory-amplifying alias-DAG structures.
+    """
+    if _depth > _MAX_PARAM_DEPTH:
+        raise ValueError("parameter nesting depth exceeded")
+    budget = _budget if _budget is not None else [_MAX_PARAM_NODES]
+    byte_budget = _byte_budget if _byte_budget is not None else [_MAX_PARAM_BYTES]
+    budget[0] -= 1
+    if budget[0] < 0:
+        raise ValueError("parameter node budget exceeded")
+
+    def _charge(n_bytes: int) -> None:
+        byte_budget[0] -= n_bytes
+        if byte_budget[0] < 0:
+            raise ValueError("parameter serialized size budget exceeded")
+
+    if val is None:
+        _charge(8)
+        return ["null"]
+    if isinstance(val, bool):
+        _charge(16)
+        return ["bool", val]
+    if isinstance(val, int):
+        _charge(16 + len(str(val)))
+        return ["int", val]
+    if isinstance(val, float):
+        rep = repr(val)
+        _charge(16 + len(rep))
+        return ["float", rep]
+    if isinstance(val, str):
+        _charge(16 + len(json.dumps(val)))
+        return ["str", val]
+    if isinstance(val, list):
+        seen = _seen if _seen is not None else set()
+        oid = id(val)
+        if oid in seen:
+            raise ValueError("cyclic parameter list")
+        seen.add(oid)
+        _charge(16)
+        try:
+            return [
+                "list",
+                [
+                    _canonical_param_value(
+                        v, _seen=seen, _depth=_depth + 1, _budget=budget, _byte_budget=byte_budget
+                    )
+                    for v in val
+                ],
+            ]
+        finally:
+            seen.discard(oid)
+    if isinstance(val, dict):
+        seen = _seen if _seen is not None else set()
+        oid = id(val)
+        if oid in seen:
+            raise ValueError("cyclic parameter mapping")
+        seen.add(oid)
+        _charge(16)
+        try:
+            items = [
+                (
+                    _canonical_param_value(
+                        k, _seen=seen, _depth=_depth + 1, _budget=budget, _byte_budget=byte_budget
+                    ),
+                    _canonical_param_value(
+                        v, _seen=seen, _depth=_depth + 1, _budget=budget, _byte_budget=byte_budget
+                    ),
+                )
+                for k, v in val.items()
+            ]
+            items.sort(key=lambda kv: json.dumps(kv[0], separators=(",", ":")))
+            return ["dict", items]
+        finally:
+            seen.discard(oid)
+    other_s = str(val)
+    _charge(24 + len(type(val).__name__) + len(other_s.encode("utf-8", errors="replace")))
+    return ["other", type(val).__name__, other_s]
+
+
+def params_equal(a: Any, b: Any) -> bool:
+    """Strict type-preserving parameter equality (``1 != 1.0``, ``True != 1``).
+
+    Raises ``ValueError`` on cyclic or overly deep YAML structures.
+    """
+    return _canonical_param_value(a) == _canonical_param_value(b)
+
+
+def params_fingerprint(tracked: dict[str, Any]) -> str:
+    """Privacy-preserving canonical SHA-256 of DVC-tracked parameter key/value pairs."""
+    payload = json.dumps(_canonical_param_value(tracked), separators=(",", ":")).encode("utf-8")
+    if len(payload) > _MAX_PARAM_BYTES:
+        raise ValueError("parameter serialized size budget exceeded")
+    return hashlib.sha256(payload).hexdigest()
 
 
 def _params_entry(root: Path, base: str, raw: str, tracked: Any,
@@ -441,11 +600,22 @@ def _params_entry(root: Path, base: str, raw: str, tracked: Any,
     except Exception:  # noqa: BLE001 - not YAML or JSON (a .py or .toml file)
         entry["hash_status"] = "unreadable"
         return entry
-    if not isinstance(tracked, dict):
+    if not isinstance(tracked, dict) or not all(isinstance(k, str) for k in tracked):
         entry["hash_status"] = "unreadable"
         return entry
-    same = all(_lookup(current, key) == value for key, value in tracked.items())
+    try:
+        fp = params_fingerprint(tracked)
+        same = all(
+            (cur_val := _lookup(current, key)) is not _MISSING and params_equal(cur_val, value)
+            for key, value in tracked.items()
+        )
+    except (ValueError, RecursionError):
+        entry["hash_status"] = "unreadable"
+        return entry
     entry["hash_status"] = "params-match" if same else "params-changed"
+    # Privacy-preserving canonical fingerprint of the tracked key/value pairs (no values copied)
+    # so downstream verifiers can bind live dvc.lock params to this exact export.
+    entry["params_sha256"] = fp
     return entry
 
 
@@ -520,11 +690,12 @@ def _dvc_steps(root: Path, hasher: Hasher,
             # gets no hash, only whether the tracked values still match.
             # Values are not copied.
             params = entry.get("params")
-            for params_file in sorted(params) if isinstance(params, dict) else []:
-                if isinstance(params_file, str):
-                    step["inputs"].append(_params_entry(root, base, params_file,
-                                                        params[params_file], load,
-                                                        unresolved=unresolved))
+            if isinstance(params, dict):
+                for params_file, tracked_val in sorted(params.items(), key=lambda kv: str(kv[0])):
+                    if isinstance(params_file, str):
+                        step["inputs"].append(_params_entry(root, base, params_file,
+                                                            tracked_val, load,
+                                                            unresolved=unresolved))
             if step_warnings:
                 step["warnings"] = step_warnings
             step["analysis"] = _group_of(step)
@@ -536,7 +707,12 @@ def _dvc_steps(root: Path, hasher: Hasher,
 # Snakemake
 
 
-def _b64_tree(folder: Path, warnings: list[str]) -> Iterator[tuple[str, Path]]:
+def _b64_tree(
+    folder: Path,
+    warnings: list[str],
+    *,
+    skipped_names: set[str] | None = None,
+) -> Iterator[tuple[str, Path]]:
     """(decoded name, file) for every record Snakemake keeps in ``folder``.
     Snakemake names a record by the urlsafe base64 of its output path, split
     into ``@``-prefixed folders when longer than a file name may be."""
@@ -545,19 +721,52 @@ def _b64_tree(folder: Path, warnings: list[str]) -> Iterator[tuple[str, Path]]:
         parts = Path(dirpath).relative_to(folder).parts
         prefix = "".join(part[1:] for part in parts if part.startswith("@"))
         for filename in sorted(filenames):
-            if (Path(dirpath) / filename).is_symlink():
-                warnings.append(f"linked Snakemake record {filename}; skipped")
-                continue
             encoded = prefix + filename
+            decoded_name: str | None = None
             try:
-                name = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode()
+                decoded_name = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode()
             except (binascii.Error, UnicodeDecodeError, ValueError):
+                decoded_name = None
+            full = Path(dirpath) / filename
+            if full.is_symlink():
+                warnings.append(f"linked Snakemake record {filename}; skipped")
+                if skipped_names is not None and decoded_name is not None:
+                    skipped_names.add(decoded_name)
+                continue
+            if decoded_name is None:
                 warnings.append(f"unreadable Snakemake record {filename}; skipped")
                 continue
-            yield name, Path(dirpath) / filename
+            yield decoded_name, full
 
 
-def _snakemake_steps(root: Path, hasher: Hasher, warnings: list[str]) -> list[dict]:
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+
+
+def _parse_snakemake_sha256(val: Any) -> tuple[str | None, bool]:
+    """Return ``(normalized_lower_hex64_or_None, is_malformed)`` for a Snakemake
+    `input_checksums` value.
+
+    Accepts Snakemake's `sha256:<64-hex>` format AND legacy unprefixed `<64-hex>` format;
+    marks non-strings or invalid digests as malformed so they never shadow a sibling's
+    valid mismatching digest [R25-P2-3].
+    """
+    if not isinstance(val, str):
+        return None, True
+    s = val.strip()
+    dig = s[len("sha256:"):] if s.startswith("sha256:") else s
+    if len(dig) == 64 and all(c in _HEX_CHARS for c in dig):
+        return dig.lower(), False
+    return None, True
+
+
+def _snakemake_steps(
+    root: Path,
+    hasher: Hasher,
+    warnings: list[str],
+    *,
+    incomplete_meta: set[str] | None = None,
+    corrupted_outputs: set[str] | None = None,
+) -> list[dict]:
     meta = _real_dir(root, ".snakemake/metadata")
     if meta is None:
         warnings.append("no .snakemake/metadata: nothing has run in this checkout, or "
@@ -565,58 +774,210 @@ def _snakemake_steps(root: Path, hasher: Hasher, warnings: list[str]) -> list[di
                         "--directory); nothing exported")
         return []
     incomplete_dir = _real_dir(root, ".snakemake/incomplete")
-    incomplete = {name for name, _ in _b64_tree(incomplete_dir, warnings)} \
-        if incomplete_dir else set()
+    incomplete_skipped: set[str] = set()
+    incomplete = (
+        {name for name, _ in _b64_tree(incomplete_dir, warnings, skipped_names=incomplete_skipped)}
+        | incomplete_skipped
+    ) if incomplete_dir else set()
     jobs: dict[tuple, dict[str, Any]] = {}
-    for output, path in _b64_tree(meta, warnings):
+    skipped_meta_names: set[str] = set()
+    for output, path in _b64_tree(meta, warnings, skipped_names=skipped_meta_names):
+        rel, _ = _repo_path(root, "", output)
         try:
             body = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             warnings.append(f"unreadable Snakemake record for {output}; skipped")
+            if corrupted_outputs is not None and rel is not None:
+                corrupted_outputs.add(rel)
             continue
-        if not isinstance(body, dict) or body.get("incomplete") or output in incomplete \
-                or not isinstance(body.get("rule"), str):
+        if not isinstance(body, dict) or not isinstance(body.get("rule"), str):
+            if corrupted_outputs is not None and rel is not None:
+                corrupted_outputs.add(rel)
             continue
-        rel, _ = _repo_path(root, "", output)
         if rel is None:
             continue  # not a repository file
-        # A missing output stays in its job (a `temp()` output Snakemake has
-        # deleted keeps its metadata): the job is known by all its outputs.
-        key = (body["rule"], body.get("job_hash"), body.get("shellcmd"))
-        job = jobs.setdefault(key, {"body": body, "outputs": []})
+        # [R24-P2-1 + R25-P2-2 + R26-P2-3] Group EVERY output of a job BEFORE checking `incomplete`
+        # or malformed fields. Normalize non-scalar `job_hash`/`shellcmd`, track missing/null
+        # `job_hash` in `corrupted_outputs` so a damaged sibling cannot split a recorded
+        # multi-output job, and group valid-`job_hash` siblings by `(rule, job_hash)` so a mutated
+        # `shellcmd` on one sibling skips the whole job rather than splitting it.
+        raw_jh = body.get("job_hash")
+        raw_sc = body.get("shellcmd")
+        jh_valid = (isinstance(raw_jh, int) and not isinstance(raw_jh, bool)) or (
+            isinstance(raw_jh, str) and bool(raw_jh.strip())
+        )
+        jh_missing = raw_jh is None
+        sc_scalar = isinstance(raw_sc, (type(None), str))
+        sc_key = raw_sc if sc_scalar else json.dumps(raw_sc, sort_keys=True)
+        if jh_valid:
+            key = (body["rule"], "jh", raw_jh)
+        elif jh_missing:
+            key = (body["rule"], "no_jh", sc_key)
+        else:
+            key = (body["rule"], "bad_jh", json.dumps(raw_jh, sort_keys=True), sc_key)
+        job = jobs.setdefault(
+            key, {"body": body, "outputs": [], "skip": False, "shellcmds": set(), "missing_jh": False}
+        )
         job["outputs"].append((output, body))
+        if sc_scalar:
+            job["shellcmds"].add(raw_sc)
+        if not sc_scalar or (not jh_valid and not jh_missing):
+            warnings.append(f"malformed Snakemake job_hash/shellcmd for {output}; skipped")
+            job["skip"] = True
+            if corrupted_outputs is not None:
+                corrupted_outputs.add(rel)
+            continue
+        if jh_missing:
+            job["missing_jh"] = True
+            if corrupted_outputs is not None:
+                corrupted_outputs.add(rel)
+            if "job_hash" in body:
+                warnings.append(f"null Snakemake job_hash for {output}; skipped")
+                job["skip"] = True
+                continue
+        if len(job["shellcmds"]) > 1:
+            warnings.append(f"conflicting Snakemake shellcmd across siblings for {output}; skipped")
+            job["skip"] = True
+            if corrupted_outputs is not None:
+                corrupted_outputs.add(rel)
+            continue
+        if body.get("incomplete") or output in incomplete:
+            job["skip"] = True
+            if corrupted_outputs is not None:
+                corrupted_outputs.add(rel)
+            continue
+        # [R19-P2-2 + R20-P2-1] Reject present-but-null/malformed/non-finite timing fields instead
+        # of coercing them to None (which would bypass mtime checks and erase recorded drift).
+        if "starttime" in body and _finite_float(body.get("starttime")) is None:
+            warnings.append(f"malformed Snakemake starttime for {output}; skipped")
+            job["skip"] = True
+            if corrupted_outputs is not None:
+                corrupted_outputs.add(rel)
+            continue
+        if "endtime" in body and _finite_float(body.get("endtime")) is None:
+            warnings.append(f"malformed Snakemake endtime for {output}; skipped")
+            job["skip"] = True
+            if corrupted_outputs is not None:
+                corrupted_outputs.add(rel)
+            continue
+    if corrupted_outputs is not None:
+        for raw_skip in skipped_meta_names:
+            rel_skip, _ = _repo_path(root, "", raw_skip)
+            if rel_skip is not None:
+                corrupted_outputs.add(rel_skip)
     steps = []
-    for (rule, _, _), job in jobs.items():
+    for key_tuple, job in jobs.items():
+        rule = key_tuple[0]
+        if job.get("skip"):
+            if corrupted_outputs is not None:
+                for raw_o, _ in job["outputs"]:
+                    rel_o, _ = _repo_path(root, "", raw_o)
+                    if rel_o is not None:
+                        corrupted_outputs.add(rel_o)
+            continue
         if not any((root / rel).exists() for raw, _ in job["outputs"]
                    for rel in [_repo_path(root, "", raw)[0]] if rel):
             continue  # every output is gone: a record of nothing here
         body = job["body"]
-        start = body.get("starttime") if isinstance(body.get("starttime"), (int, float)) \
-            else None
-        checksums = body.get("input_checksums") if isinstance(body.get("input_checksums"),
-                                                                dict) else {}
+        # [R24-P2-2] Aggregate `starttime`, `input`, and `input_checksums` across ALL sibling
+        # outputs of a multi-output job so a sibling's earlier `starttime` or conflicting
+        # `input_checksums` can NEVER be masked by the first output's metadata!
+        own_starts = [_finite_float(own.get("starttime")) for _, own in job["outputs"]]
+        valid_starts = [s for s in own_starts if s is not None]
+        start = min(valid_starts) if valid_starts else None
+        starts_consistent = all(s is not None for s in own_starts)
+
+        all_raw_inputs: list[str] = []
+        seen_raw_inputs: set[str] = set()
+        inputs_consistent = True
+        canonical_inputs: list[str] | None = None
+        checksums_by_input: dict[str, list[str]] = {}
+        checksums_consistent = True
+        for _, own in job["outputs"]:
+            own_in = own.get("input")
+            if own_in is not None and not isinstance(own_in, list):
+                warnings.append(f"malformed Snakemake input for rule {rule}; treated as incomplete")
+                inputs_consistent = False
+            elif not isinstance(own_in, list) or not all(
+                isinstance(x, str) and bool(x.strip()) for x in own_in
+            ):
+                inputs_consistent = False
+            else:
+                if canonical_inputs is None:
+                    canonical_inputs = sorted(own_in)
+                elif sorted(own_in) != canonical_inputs:
+                    inputs_consistent = False
+            if isinstance(own_in, list):
+                for item in own_in:
+                    if isinstance(item, str) and item.strip() and item not in seen_raw_inputs:
+                        seen_raw_inputs.add(item)
+                        all_raw_inputs.append(item)
+            raw_cs = own.get("input_checksums")
+            if raw_cs is not None and not isinstance(raw_cs, dict):
+                checksums_consistent = False
+            elif isinstance(raw_cs, dict):
+                for inp_k, rec_v in raw_cs.items():
+                    if not isinstance(inp_k, str):
+                        checksums_consistent = False
+                        continue
+                    dig, is_bad = _parse_snakemake_sha256(rec_v)
+                    if is_bad or dig is None:
+                        checksums_consistent = False
+                        continue
+                    bucket = checksums_by_input.setdefault(inp_k, [])
+                    if dig not in bucket:
+                        bucket.append(dig)
+
+        for dig_list in checksums_by_input.values():
+            if len(dig_list) > 1:
+                checksums_consistent = False
+
         inputs = []
-        for raw in body.get("input") or []:
-            if not isinstance(raw, str):
-                continue
-            recorded = checksums.get(raw)
+        for raw in all_raw_inputs:
+            dig_list = checksums_by_input.get(raw) or []
             tool_hash = None
-            if isinstance(recorded, str) and recorded.startswith("sha256:"):
-                tool_hash = {"sha256": recorded.split(":", 1)[1]}
-            # An input newer than the job's start is not the one it read.
+            if len(dig_list) == 1:
+                tool_hash = {"sha256": dig_list[0]}
+            elif len(dig_list) > 1:
+                # Sibling records disagree on this input's digest: prefer a digest that mismatches
+                # disk (if any) so confirmed drift is surfaced rather than hidden!
+                disk_rel, _ = _repo_path(root, "", raw)
+                disk_info = hasher.file(disk_rel) if disk_rel is not None else {}
+                disk_sha = disk_info.get("sha256") if isinstance(disk_info, dict) else None
+                picked = next(
+                    (d for d in dig_list if isinstance(disk_sha, str) and d.lower() != disk_sha.lower()),
+                    dig_list[0],
+                )
+                tool_hash = {"sha256": picked}
+            # An input newer than the job's earliest start is not the one it read.
             inputs.append(_file_entry(hasher, "", raw, tool_hash, not_after=start))
         # Snakemake hashes no output; it records each one's own mtime as its
         # end time, so a file newer than that was rewritten after the job.
         outputs = []
+        all_ends_valid = True
         for raw, own in job["outputs"]:
-            end = own.get("endtime") if isinstance(own.get("endtime"), (int, float)) else None
+            end = _finite_float(own.get("endtime"))
+            if end is None:
+                all_ends_valid = False
             outputs.append(_file_entry(hasher, "", raw, None, exact_mtime=end))
         paths = sorted(o["path"] for o in outputs)
         ident = paths[0] if len(paths) == 1 else \
             f"{paths[0]}#{hashlib.sha256(chr(0).join(paths).encode()).hexdigest()[:8]}"
+        wf_file: str | None = None
+        raw_sf = body.get("snakefile")
+        if isinstance(raw_sf, str) and raw_sf:
+            sf_rel, _ = _repo_path(root, "", raw_sf)
+            if sf_rel is not None:
+                wf_file = sf_rel
         step = {"step_id": f"snakemake:{rule}:{ident}", "tool": "snakemake", "step": rule,
-                "workflow_file": None, "inputs": inputs, "outputs": outputs}
+                "workflow_file": wf_file, "inputs": inputs, "outputs": outputs}
         step["analysis"] = _group_of(step)
+        # [R22-P2-6 + R23-P2-3 + R24-P2-2] Require complete, mutually consistent `starttime`,
+        # `endtime`, `input`, and `input_checksums` across every output of the job before
+        # allowing it to replace a previously recorded step.
+        if incomplete_meta is not None:
+            if not (starts_consistent and all_ends_valid and inputs_consistent and checksums_consistent):
+                incomplete_meta.add(step["step_id"])
         steps.append(step)
     return steps
 
@@ -671,7 +1032,7 @@ def _load_records(root: Path, tool: str) -> dict[str, dict[str, Any]]:
             raise ExportError(f"{path} is not a regular file; replace or remove it")
         try:
             doc = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
             raise ExportError(f"cannot read {path} ({type(exc).__name__}); fix or delete it, "
                               "then export again")
         if not isinstance(doc, dict) or doc.get("schema") != SCHEMA or \
@@ -718,8 +1079,14 @@ def _export_lock(root: Path) -> Iterator[None]:
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
-def _snakemake_rule_steps(old: list[dict[str, Any]], new: list[dict[str, Any]],
-                          hasher: Hasher) -> list[dict[str, Any]]:
+def _snakemake_rule_steps(
+    old: list[dict[str, Any]],
+    new: list[dict[str, Any]],
+    hasher: Hasher,
+    *,
+    incomplete_meta: set[str] | None = None,
+    corrupted_outputs: set[str] | None = None,
+) -> list[dict[str, Any]]:
     """One rule's jobs: a job is known by its set of outputs. A job this
     checkout ran replaces the recorded job with the same outputs only when
     it wrote every one of them as the files now are; otherwise the recorded
@@ -730,14 +1097,52 @@ def _snakemake_rule_steps(old: list[dict[str, Any]], new: list[dict[str, Any]],
 
     def fresh_job(step: dict[str, Any]) -> bool:
         # Every output still as the job left it; one that is simply gone (a
-        # deleted `temp()` output) does not count against it.
-        statuses = {o.get("hash_status") for o in step.get("outputs") or []}
-        return bool(statuses & CURRENT) and statuses <= CURRENT | {"missing"}
+        # deleted `temp()` output) does not count against it. Also require
+        # complete metadata (`starttime`, list `input`, `endtime`), a finite
+        # `expected_mtime` on every non-missing output, AND a finite
+        # `not_after_mtime` on every non-missing input (with no drifted inputs)
+        # so partial/un-timed metadata never overwrites a previously recorded
+        # drifted step [R20-P2-1, R21-P2-1, R22-P2-6].
+        if incomplete_meta and step.get("step_id") in incomplete_meta:
+            return False
+        outs = [o for o in (step.get("outputs") or []) if isinstance(o, dict)]
+        statuses = {o.get("hash_status") for o in outs}
+        if not (bool(statuses & CURRENT) and statuses <= CURRENT | {"missing"}):
+            return False
+        for o in outs:
+            if o.get("hash_status") in CURRENT and _finite_float(o.get("expected_mtime")) is None:
+                return False
+        for inp in [i for i in (step.get("inputs") or []) if isinstance(i, dict)]:
+            ist = inp.get("hash_status")
+            if ist == "changed-since-run":
+                return False
+            if ist in CURRENT and _finite_float(inp.get("not_after_mtime")) is None:
+                return False
+        return True
 
-    fresh = {key(s): s for s in new if fresh_job(s)}
-    kept = [_reverify(hasher, s) for s in old if isinstance(s, dict) and key(s) not in fresh]
+    old_steps = [s for s in old if isinstance(s, dict)]
+    old_keys = {key(s) for s in old_steps}
+
+    def is_corrupted_split(step: dict[str, Any]) -> bool:
+        # [R25-P2-2 + R26-P2-3 + R26-P2-4] If ANY member of a recorded multi-output job had
+        # truncated/symlinked/malformed/missing-job_hash metadata, reject strict-subset split
+        # fragments BEFORE building `fresh` and `kept` so neither a phantom fragment is added
+        # nor a legitimate historical single-output job is deleted!
+        if not corrupted_outputs:
+            return False
+        s_outs = key(step)
+        if not s_outs:
+            return False
+        for o_outs in old_keys:
+            if s_outs < o_outs and bool(o_outs & corrupted_outputs):
+                return True
+        return False
+
+    valid_new = [s for s in new if not is_corrupted_split(s)]
+    fresh = {key(s): s for s in valid_new if fresh_job(s)}
+    kept = [_reverify(hasher, s) for s in old_steps if key(s) not in fresh]
     kept_keys = {key(s) for s in kept}
-    return kept + [s for s in new if key(s) in fresh or key(s) not in kept_keys]
+    return kept + [s for s in valid_new if key(s) in fresh or key(s) not in kept_keys]
 
 
 def _tracked(root: Path, rel: Path) -> bool:
@@ -780,13 +1185,27 @@ def export(root: Path, tool: str) -> list[str]:
                                 "in this checkout; it is kept (delete it if the pipeline was "
                                 "removed)")
         else:
-            new_steps = _snakemake_steps(root, hasher, warnings)
+            incomplete_meta: set[str] = set()
+            corrupted_outputs: set[str] = set()
+            new_steps = _snakemake_steps(
+                root,
+                hasher,
+                warnings,
+                incomplete_meta=incomplete_meta,
+                corrupted_outputs=corrupted_outputs,
+            )
             by_rule: dict[str, list[dict[str, Any]]] = {}
             for step in new_steps:
                 by_rule.setdefault(step["step"], []).append(step)
             for rule in sorted(set(by_rule) | set(previous)):
                 old = previous.get(rule, {}).get("steps", [])
-                records[rule] = _snakemake_rule_steps(old, by_rule.get(rule, []), hasher)
+                records[rule] = _snakemake_rule_steps(
+                    old,
+                    by_rule.get(rule, []),
+                    hasher,
+                    incomplete_meta=incomplete_meta,
+                    corrupted_outputs=corrupted_outputs,
+                )
         report = []
         for source, steps in sorted(records.items()):
             path = root / record_path(tool, source)
@@ -815,7 +1234,7 @@ def _git_stage(root: Path, stage: int, rel: str) -> dict[str, Any]:
                           "index: resolve only a record git reports as conflicted")
     try:
         doc = json.loads(result.stdout)
-    except ValueError:
+    except (ValueError, RecursionError):
         raise ExportError(f"{'our' if stage == 2 else 'their'} side of {rel} is not JSON")
     if not isinstance(doc, dict) or doc.get("schema") != SCHEMA or \
             not isinstance(doc.get("steps"), list):

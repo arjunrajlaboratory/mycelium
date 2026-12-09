@@ -488,6 +488,16 @@ def check_claim_ledger(target_dir: Path, result: ValidationResult):
             f".living/claims.json noted {len(ev.lineage_warnings)} data-lineage gap warning(s); "
             "run claim_ledger.py check to inspect."
         )
+    if ev.check_warnings:
+        result.warning(
+            f".living/claims.json has {len(ev.check_warnings)} check-receipt warning(s); "
+            "run claim_ledger.py run-checks --write to record fresh check receipts."
+        )
+    if ev.provenance_contradictions:
+        result.warning(
+            f".living/claims.json detected {len(ev.provenance_contradictions)} provenance contradiction(s); "
+            "run claim_ledger.py verify to inspect."
+        )
 
 
 def check_data_structure(target_dir: Path, result: ValidationResult):

@@ -607,6 +607,10 @@ def normalize_event(
         # An older recorder hashed a redacted source: the label travels
         # with that digest.
         event["script_sha256_of"] = "sanitized"
+    if isinstance(raw.get("script_sha256_origin"), str) and raw.get("script_sha256") is not None:
+        event["script_sha256_origin"] = raw["script_sha256_origin"]
+    if raw.get("call_isolation") in ("single-stage", "unisolated"):
+        event["call_isolation"] = raw["call_isolation"]
     if isinstance(raw.get("stages_not_recorded"), int):
         event["stages_not_recorded"] = raw["stages_not_recorded"]
 
@@ -632,6 +636,7 @@ def _digest_script_file(event: dict, script_path: Path) -> None:
         return
     if len(data) <= SIZE_LIMIT_BYTES:
         event["script_sha256"] = hashlib.sha256(data).hexdigest()
+        event["script_sha256_origin"] = "stop-backfill"
 
 
 def normalize_skip(raw: dict[str, Any]) -> dict[str, Any]:
