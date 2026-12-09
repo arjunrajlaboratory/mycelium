@@ -370,7 +370,10 @@ def render_summary(report: GateReport) -> str:
         f"git push origin {report.tag}`.",
         f"3. Publish the GitHub release: `gh release create {report.tag} "
         f"--verify-tag --latest --title \"mycelium {report.version}\" "
-        f"--notes-file <notes>`.",
+        f"--notes-file <notes>` (publishing the release triggers "
+        f"`.github/workflows/release-antigravity.yml` to attach "
+        f"`mycelium-{report.version}.zip`, `.sha256`, and "
+        f"`antigravity-marketplace.json`).",
     ]
     return "\n".join(lines) + "\n"
 
