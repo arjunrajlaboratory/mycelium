@@ -27,7 +27,7 @@ Glob for all `.living/learnings.md` files under the meta-project root:
 find {meta-project-root} -path "*/.living/learnings.md" -not -path "*/node_modules/*"
 ```
 
-The meta-project is found by walking up from the current repo to find the nearest parent directory that contains a `.living/` folder. If the current directory IS the meta-project (a parent folder holding several projects), use it directly.
+The meta-project is found by walking up from the current repo to find the nearest parent directory that contains a `.living/` folder. If the current directory IS the meta-project (it has its own `.living/` and at least two subprojects that each have one), use it directly. A plain folder of repositories without its own `.living/` is not a meta-project: stop and say so.
 
 List all subproject learnings files found. The meta-project's own `.living/learnings.md` is the baseline of already-transferred knowledge — treat it separately.
 
