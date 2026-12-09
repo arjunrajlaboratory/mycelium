@@ -843,6 +843,6 @@ def test_post_action_directive_names_the_configured_store(tmp_path: Path, isolat
     )
     assert result.returncode == 0, result.stderr
     context = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
-    assert "KNOWLEDGE PROMOTION" in context
+    assert "Knowledge promotion:" in context
     assert f"{kdir}/{{domain}}.md" in context
     assert "~/.mycelium/knowledge" not in context

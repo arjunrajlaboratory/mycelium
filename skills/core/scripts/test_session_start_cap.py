@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import time
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
@@ -177,18 +178,21 @@ def test_over_cap_session_log_keeps_only_the_newest_two_rows(tmp_path: Path) -> 
 def test_hook_reads_the_knowledge_stamp_from_the_fake_home(tmp_path: Path, fake_home: Path) -> None:
     repo = tmp_path / "stamp-repo"
     _init_git_repo(repo)
+    _write_tagged_learnings(repo, 3)
     ctx = _run_health(repo)["hookSpecificOutput"]["additionalContext"]
-    assert "KNOWLEDGE AUDIT DUE" not in ctx
+    assert "KNOWLEDGE AUDIT" not in ctx
     _make_audit_due(fake_home)
     ctx = _run_health(repo)["hookSpecificOutput"]["additionalContext"]
-    assert "KNOWLEDGE AUDIT DUE" in ctx
+    assert "KNOWLEDGE AUDIT:" in ctx
+    stamp = (fake_home / ".mycelium" / "knowledge" / ".last-audit").read_text().split()
+    assert stamp[1] == "daily-audit" and abs(int(stamp[0]) - time.time()) < 120
 
 
 def _write_tagged_learnings(repo: Path, count: int) -> None:
     entries = ["# Learnings\n"]
     for i in range(count):
         entries.append(
-            f"### [2026-11-{(i % 28) + 1:02d}] Learning number {i} about stage {i}\n"
+            f"### [{(date.today() - timedelta(days=i % 10)).isoformat()}] Learning number {i} about stage {i}\n"
             f"- **Tags:** topic-{i % 12}, stage-{i % 7}\n"
             f"Details for entry {i}.\n"
         )
@@ -250,21 +254,20 @@ def test_advisory_blocks_are_shortened_before_the_map_is_cut(
     full = _run_health(repo, {"MYCELIUM_SESSION_START_MAX_CHARS": "0"})
     full_ctx = full["hookSpecificOutput"]["additionalContext"]
     assert "SESSION HANDOFF PATH" in full_ctx
-    assert "KNOWLEDGE AUDIT DUE" in full_ctx
+    assert "KNOWLEDGE AUDIT:" in full_ctx
     assert "KNOWLEDGE TRANSFER DUE" in full_ctx
     assert "KNOWLEDGE MAP" in full_ctx
     assert len(full_ctx) > 6000
 
+    _make_audit_due(fake_home)  # the audit above rewrote the stamp
     ctx = _run_health(repo)["hookSpecificOutput"]["additionalContext"]
     assert len(ctx) <= 6000
     assert "MYCELIUM SUMMARY" in ctx
     assert "KNOWLEDGE MAP" in ctx
     # Shortened, not dropped: the model still learns what is due and where
-    # the handoff goes.
-    assert "KNOWLEDGE AUDIT DUE" in ctx
-    # The audit block is the only copy of the audit steps, so it is never
-    # shortened: the step that rewrites the stamp must survive the cap.
-    assert "TIMESTAMP — overwrite" in ctx and ".last-audit" in ctx
+    # the handoff goes. The audit's notice can be shortened too: the hook
+    # already rewrote the stamp, so no step of the audit lives in the text.
+    assert "KNOWLEDGE AUDIT:" in ctx
     assert "KNOWLEDGE TRANSFER DUE" in ctx
     assert "last-session.md" in ctx
 
@@ -280,7 +283,8 @@ def test_compaction_with_audit_due_keeps_the_map_under_a_small_cap(
 
     full = _run_health(repo, {"MYCELIUM_SESSION_START_MAX_CHARS": "0"}, source="compact")
     full_ctx = full["hookSpecificOutput"]["additionalContext"]
-    assert "KNOWLEDGE AUDIT DUE" in full_ctx
+    assert "KNOWLEDGE AUDIT:" in full_ctx
+    _make_audit_due(fake_home)  # the audit above rewrote the stamp
     assert "KNOWLEDGE MAP (re-injected after compaction" in full_ctx
     assert len(full_ctx) > 3000
 
@@ -288,10 +292,7 @@ def test_compaction_with_audit_due_keeps_the_map_under_a_small_cap(
     ctx = out["hookSpecificOutput"]["additionalContext"]
     assert len(ctx) <= 3000
     assert "KNOWLEDGE MAP (re-injected after compaction" in ctx
-    assert "KNOWLEDGE AUDIT DUE" in ctx
-    # The audit block is the only copy of the audit steps, so it is never
-    # shortened: the step that rewrites the stamp must survive the cap.
-    assert "TIMESTAMP — overwrite" in ctx and ".last-audit" in ctx
+    assert "KNOWLEDGE AUDIT:" in ctx
 
 
 def test_log_trim_keeps_rows_that_contain_a_literal_backslash_n() -> None:

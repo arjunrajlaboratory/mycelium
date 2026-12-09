@@ -24,8 +24,8 @@ fi
 MESSAGES=""
 SYSTEM_MESSAGE=""
 # Fixed directives the budgeter may shorten to their first sentence when the
-# context is over its cap (the handoff path and a due transfer; never the
-# audit), joined by the ASCII unit separator.
+# context is over its cap (the handoff path, a due transfer, the audit's
+# notice), joined by the ASCII unit separator.
 # note_advisory OFFSET records the block appended to MESSAGES since OFFSET.
 _ADVISORY_PIECES=""
 note_advisory() {
@@ -407,26 +407,47 @@ stamp_due_reason() {
   fi
 }
 
-# --- Knowledge audit check (every host SessionStart, never a reopen) ---
+# --- Knowledge store maintenance (every host SessionStart, never a reopen) ---
+# The deterministic work runs here, in code: creating a missing store and the
+# daily audit (promotion candidates by exact title, staleness, INDEX counts,
+# the stamp). The agent gets a notice only when something needs its judgment
+# (which candidates apply beyond their project). It is never asked to
+# dispatch a subagent or to work silently alongside the user's task.
 KNOWLEDGE_DIR=$(mycelium_knowledge_dir)
-if [[ "$REOPEN" == true ]]; then
+knowledge_reason() { printf '%s\n' "$1" | awk 'NF{l=$0} END{print l}' | tr -d '\r"\\' | cut -c1-160; }
+if [[ "$REOPEN" == true || -L "$KNOWLEDGE_DIR" ]]; then
+  # A linked store is refused by the global writer too; nothing to maintain.
   :
-elif [ ! -d "$KNOWLEDGE_DIR" ]; then
-  MESSAGES="${MESSAGES}KNOWLEDGE SYSTEM INIT: ~/.mycelium/knowledge/ does not exist. Create the directory and initialize domain files per the progressive disclosure spec. Run this silently as a background task.${MYCELIUM_NL}${MYCELIUM_NL}"
+elif [[ ! -e "$KNOWLEDGE_DIR" ]]; then
+  # The domain files only: the knowledge-init mode also adds a routing table
+  # to other projects' memory files, which a session start leaves alone.
+  _INIT_KNOWLEDGE="$HERE/../scripts/init_knowledge.py"
+  if _INIT_ERR=$(python3 "$_INIT_KNOWLEDGE" --knowledge-dir "$KNOWLEDGE_DIR" --skip-memory 2>&1 >/dev/null); then
+    MESSAGES="${MESSAGES}KNOWLEDGE STORE CREATED: Mycelium created the global knowledge store at ${KNOWLEDGE_DIR} (one empty file per domain); promoted learnings collect there.${MYCELIUM_NL}${MYCELIUM_NL}"
+  else
+    MESSAGES="${MESSAGES}KNOWLEDGE STORE MISSING: Mycelium could not create ${KNOWLEDGE_DIR} ($(knowledge_reason "$_INIT_ERR")); python3 $(printf '%q' "$_INIT_KNOWLEDGE") creates it.${MYCELIUM_NL}${MYCELIUM_NL}"
+  fi
+elif [[ ! -d "$KNOWLEDGE_DIR" ]]; then
+  MESSAGES="${MESSAGES}KNOWLEDGE STORE MISSING: ${KNOWLEDGE_DIR} exists but is not a directory, so promoted learnings have nowhere to go.${MYCELIUM_NL}${MYCELIUM_NL}"
 elif [ -f "$KNOWLEDGE_DIR/.last-audit" ]; then
   stamp_due_reason "$(first_stamp_token "$KNOWLEDGE_DIR/.last-audit")" "since last"
   if [ -n "$STAMP_DUE_REASON" ]; then
-    # Backfilled entries go through the checked writer, which refuses paths,
-    # private URLs and project names before they reach the shared store. It
-    # resolves the store as mycelium_knowledge_dir does, so no --global-dir.
-    _RECORD_HELPER=$(printf '%q' "$HERE/../scripts/record_living_entry.py")
-    # Not offered to the budgeter for shortening: this block is the only
-    # copy of the audit steps, including the stamp rewrite, so a shortened
-    # notice would leave the audit due every session with no way to clear it.
-    MESSAGES="${MESSAGES}KNOWLEDGE AUDIT DUE (${STAMP_DUE_REASON}): Dispatch a background capable subagent (max_turns: 15) to run the knowledge audit. Tasks: (1) BACKFILL PROMOTIONS — scan last ~14 days of entries in every .living/learnings.md under this tree (use tail -120, never full files); for each transferable learning (applies beyond one project) NOT already in the matching ${KNOWLEDGE_DIR}/{domain}.md file (grep for its exact title), run python3 ${_RECORD_HELPER} global --source-root <the dir holding that .living/> --domain {domain} --title <its EXACT title> --what <the pattern> --evidence <what showed it, generically> --when-useful <trigger> --promoted-by 'backfill by mycelium' (if it refuses a path, URL or project name, generalize and rerun). (2) STALENESS — flag domain-file entries last validated >90d ago. (3) INDEX — if ${KNOWLEDGE_DIR}/INDEX.md exists, regenerate it with current per-domain entry counts. (4) TIMESTAMP — overwrite ${KNOWLEDGE_DIR}/.last-audit with exactly one line by running: printf '%s daily-audit\\n' \"\$(date +%s)\" > \"${KNOWLEDGE_DIR}/.last-audit\". Report a one-line summary of promotions. Do this silently alongside your current task.${MYCELIUM_NL}${MYCELIUM_NL}"
+    # The audit writes the stamp itself, last, so a failed run stays due. It
+    # prints its notice, or on failure its reason, on stdout.
+    _AUDIT_OUT=""
+    if _AUDIT_OUT=$(python3 "$HERE/../scripts/knowledge_audit.py" \
+        --knowledge-dir "$KNOWLEDGE_DIR" --scan-root "$REPO_ROOT" 2>/dev/null); then
+      if [[ -n "$_AUDIT_OUT" ]]; then
+        _ADVISORY_AT=${#MESSAGES}
+        MESSAGES="${MESSAGES}${_AUDIT_OUT}${MYCELIUM_NL}${MYCELIUM_NL}"
+        note_advisory "$_ADVISORY_AT"
+      fi
+    else
+      MESSAGES="${MESSAGES}KNOWLEDGE AUDIT FAILED (${STAMP_DUE_REASON}): $(knowledge_reason "${_AUDIT_OUT:-unknown error}"). It stays due and runs again at the next session start.${MYCELIUM_NL}${MYCELIUM_NL}"
+    fi
   fi
 else
-  echo "$(date +%s) auto-initialized" > "$KNOWLEDGE_DIR/.last-audit"
+  echo "$(date +%s) auto-initialized" > "$KNOWLEDGE_DIR/.last-audit" 2>/dev/null || true
 fi
 
 # --- Knowledge transfer staleness check ---
@@ -486,7 +507,7 @@ if [ -n "$META_PROJECT" ]; then
 
   if [ "$TRANSFER_STALE" = true ]; then
     _ADVISORY_AT=${#MESSAGES}
-    MESSAGES="${MESSAGES}KNOWLEDGE TRANSFER DUE (${TRANSFER_AGE_MSG}): Dispatch a background capable subagent to run the mycelium transfer protocol. The subagent should: read recent learnings from all subprojects under ${META_PROJECT}, identify cross-project transfer opportunities, and write a report to ${META_PROJECT}/.living/outputs/knowledge-transfers/$(date +%Y-%m-%d).md. Do not block on results.${MYCELIUM_NL}${MYCELIUM_NL}"
+    MESSAGES="${MESSAGES}KNOWLEDGE TRANSFER DUE (${TRANSFER_AGE_MSG}): the cross-project transfer for the subprojects under ${META_PROJECT} is due; the transfer skill (/mycelium:transfer or \$mycelium:transfer) reviews their recent learnings and writes its report to ${META_PROJECT}/.living/outputs/knowledge-transfers/. It is optional and not part of the current task: mention it to the user or run it when it fits.${MYCELIUM_NL}${MYCELIUM_NL}"
     note_advisory "$_ADVISORY_AT"
   fi
 fi

@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The post-action directive states facts and a completion criterion
+  instead of a ten-step procedure.** After the first analysis run of a work
+  cycle, the agent used to get "MYCELIUM POST-ACTION PROTOCOL — MANDATORY
+  … Do Tier 1 NOW" and ten numbered steps. It now gets where each kind of
+  entry goes, the writer and registry commands, the handoff path and
+  headings, the session's real start time (`git log --since=@<epoch>`,
+  read from `session-start-ts.tmp`, instead of a `<session-start>`
+  placeholder), the subagent rule, and one criterion: before the turn ends,
+  `.living/` reflects what the work taught and the handoff covers the
+  session, because the next session starts from them and Stop checks them.
+  When to write is left to the agent. The core skill's "Post-Action Hook
+  Protocol" section is now the one full description; it gained the findings
+  step, and the project template no longer describes Tier 1 and Tier 2.
+- **The post-action hook writes the session log line itself.** Each proven
+  analysis run appends a `### HH:MM — ran <command>` heading and an
+  `- Exit: N` line to the session log; the command is redacted with the data-lineage commit
+  allowlist, since the log is committed. The per-command "SESSION LOG
+  UPDATE" request is gone; the agent is asked once per cycle for a
+  one-line note of what the runs showed. These lines sit under
+  `.living/log/`, which Stop's `.living/` check excludes, so they never
+  satisfy Stop on the agent's behalf.
+- **SessionStart does the knowledge store's deterministic maintenance
+  itself.** It no longer tells the agent to "dispatch a background capable
+  subagent (max_turns: 15)" for the daily audit or the cross-project
+  transfer, or to do either "silently". A missing store is created
+  (domain files only; other projects' `MEMORY.md` files are left to the
+  `knowledge-init` mode). A due audit runs `knowledge_audit.py`: learnings
+  from the last 14 days whose title is not in the store, global entries
+  last validated over 90 days ago, the store's `INDEX.md` domain counts
+  (only when that file exists), then the stamp, written last so a failed
+  audit stays due. The agent gets a one-line notice only when there is
+  something to review, naming the crystallize mode; a due transfer is a
+  notice naming `/mycelium:transfer` or `$mycelium:transfer`. Both say the
+  work is optional and not part of the current task.
+
 ### Added
 
 - **Stop names files no declared step lists.** In a repository that chose

@@ -919,19 +919,29 @@ cleanup_fake_home() {
   unset FAKE_HOME LAST_AUDIT
 }
 
-# assert_audit <expect: due|not-due> <label> [required substring]
+# A due audit runs in the hook (knowledge_audit.py), which rewrites the stamp
+# as `<now> daily-audit`; one that is not due leaves the stamp's bytes alone.
+# Call snapshot_audit before the hook run.
+snapshot_audit() { AUDIT_BEFORE=$(cat "$LAST_AUDIT" 2>/dev/null || true); }
+audit_stamp_fresh() {
+  local first now
+  first=$(head -n 1 "$LAST_AUDIT" 2>/dev/null) || return 1
+  now=$(date +%s)
+  [[ "$first" =~ ^([0-9]+)\ daily-audit$ ]] || return 1
+  (( now - BASH_REMATCH[1] < 120 && BASH_REMATCH[1] - now < 120 ))
+}
+
+# assert_audit <expect: due|not-due> <label>
 assert_audit() {
-  local expect="$1" label="$2" needle="${3:-}"
-  local due=no
-  echo "$HH_OUTPUT" | grep -q "KNOWLEDGE AUDIT DUE" && due=yes
-  if [ "$expect" = not-due ] && [ "$due" = no ] && [ "$HH_EXIT" -eq 0 ]; then
+  local expect="$1" label="$2"
+  if [ "$expect" = not-due ] && [ "$HH_EXIT" -eq 0 ] \
+    && [ "$(cat "$LAST_AUDIT" 2>/dev/null || true)" = "$AUDIT_BEFORE" ]; then
     pass "$label"
-  elif [ "$expect" = due ] && [ "$due" = yes ] && [ "$HH_EXIT" -eq 0 ] \
-    && ! echo "$HH_OUTPUT" | grep -qE "AUDIT DUE \([0-9]{5,}h" \
-    && { [ -z "$needle" ] || echo "$HH_OUTPUT" | grep -qF "$needle"; }; then
+  elif [ "$expect" = due ] && [ "$HH_EXIT" -eq 0 ] && audit_stamp_fresh \
+    && ! echo "$HH_OUTPUT" | grep -q "KNOWLEDGE AUDIT FAILED"; then
     pass "$label"
   else
-    fail "$label" "exit=$HH_EXIT output=$(echo "$HH_OUTPUT" | grep -o 'KNOWLEDGE AUDIT DUE[^:]*' || true)"
+    fail "$label" "exit=$HH_EXIT stamp=$(head -c 80 "$LAST_AUDIT" 2>/dev/null || true)"
   fi
 }
 
@@ -940,7 +950,7 @@ echo "TEST 29: Recent two-line .last-audit (timestamp, then label) → audit not
 {
   setup_test_env; setup_fake_home
   printf '%s\ndaily-audit\n' "$(( $(date +%s) - 3600 ))" > "$LAST_AUDIT"
-  run_health_hook_fake_home
+  snapshot_audit; run_health_hook_fake_home
   assert_audit not-due "Two-line recent .last-audit is parsed from line 1 only"
   cleanup_fake_home; cleanup_test_env
 }
@@ -950,54 +960,57 @@ echo "TEST 30: Recent one-line .last-audit → audit not due"
 {
   setup_test_env; setup_fake_home
   printf '%s daily-audit\n' "$(( $(date +%s) - 3600 ))" > "$LAST_AUDIT"
-  run_health_hook_fake_home
+  snapshot_audit; run_health_hook_fake_home
   assert_audit not-due "Canonical one-line .last-audit is recent"
   printf '%s\r\n' "$(( $(date +%s) - 3600 ))" > "$LAST_AUDIT"
-  run_health_hook_fake_home
+  snapshot_audit; run_health_hook_fake_home
   assert_audit not-due "CRLF one-line .last-audit is recent"
   cleanup_fake_home; cleanup_test_env
 }
 
 echo ""
-echo "TEST 31: Old one-line .last-audit → audit due with a real age"
+echo "TEST 31: Old one-line .last-audit → the hook runs the audit and restamps"
 {
   setup_test_env; setup_fake_home
   printf '%s daily-audit\n' "$(( $(date +%s) - 48 * 3600 ))" > "$LAST_AUDIT"
-  run_health_hook_fake_home
-  assert_audit due "48h-old .last-audit reports a 48h age" "AUDIT DUE (48h since last)"
-  # The directive must rewrite the stamp the hook actually reads.
-  assert_audit due "Audit directive rewrites the stamp in the resolved knowledge dir" \
-    "> \\\"$FAKE_HOME/.mycelium/knowledge/.last-audit\\\""
+  snapshot_audit; run_health_hook_fake_home
+  # The audit rewrites the stamp the hook actually reads.
+  assert_audit due "48h-old .last-audit is audited and restamped in the resolved knowledge dir"
+  if echo "$HH_OUTPUT" | grep -qE "Dispatch|max_turns|silently"; then
+    fail "Audit asks the agent for delegated or silent work" "$(echo "$HH_OUTPUT" | head -c 200)"
+  else
+    pass "Audit asks the agent for no delegated or silent work"
+  fi
   cleanup_fake_home; cleanup_test_env
 }
 
 echo ""
-echo "TEST 32: Non-numeric .last-audit → audit due, reported as unreadable"
+echo "TEST 32: Non-numeric .last-audit → audit due, restamped"
 {
   setup_test_env; setup_fake_home
   printf 'daily-audit 1791826296\n' > "$LAST_AUDIT"
-  run_health_hook_fake_home
-  assert_audit due "Non-numeric first token is unreadable, not epoch 0" "unreadable"
+  snapshot_audit; run_health_hook_fake_home
+  assert_audit due "Non-numeric first token is unreadable, not epoch 0"
   cleanup_fake_home; cleanup_test_env
 }
 
 echo ""
-echo "TEST 33: Future .last-audit timestamp → audit due, reported as in the future"
+echo "TEST 33: Future .last-audit timestamp → audit due, restamped"
 {
   setup_test_env; setup_fake_home
   printf '%s daily-audit\n' "$(( $(date +%s) + 30 * 86400 ))" > "$LAST_AUDIT"
-  run_health_hook_fake_home
-  assert_audit due "Future timestamp cannot suppress audits indefinitely" "in the future"
+  snapshot_audit; run_health_hook_fake_home
+  assert_audit due "Future timestamp cannot suppress audits indefinitely"
   cleanup_fake_home; cleanup_test_env
 }
 
 echo ""
-echo "TEST 34: Empty .last-audit → audit due, reported as unreadable"
+echo "TEST 34: Empty .last-audit → audit due, restamped"
 {
   setup_test_env; setup_fake_home
   : > "$LAST_AUDIT"
-  run_health_hook_fake_home
-  assert_audit due "Empty .last-audit is unreadable, not epoch 0" "unreadable"
+  snapshot_audit; run_health_hook_fake_home
+  assert_audit due "Empty .last-audit is unreadable, not epoch 0"
   cleanup_fake_home; cleanup_test_env
 }
 
@@ -1074,7 +1087,7 @@ echo "TEST 37: 26h-old UTC .last-run → transfer due regardless of local timezo
 }
 
 echo ""
-echo "TEST 38: Unreadable stamp files → hook still succeeds and reports them as due"
+echo "TEST 38: Unreadable stamp files → hook still succeeds; audit restamps, transfer is due"
 {
   setup_test_env; setup_fake_home; make_meta_project
   printf '%s\n' "$(( $(date +%s) - 3600 ))" > "$LAST_AUDIT"
@@ -1085,10 +1098,9 @@ echo "TEST 38: Unreadable stamp files → hook still succeeds and reports them a
     pass "Unreadable stamp case skipped (files remain readable as this user)"
   else
     run_health_hook_fake_home
-    if [ "$HH_EXIT" -eq 0 ] \
-      && echo "$HH_OUTPUT" | grep -qF "KNOWLEDGE AUDIT DUE (timestamp unreadable)" \
+    if [ "$HH_EXIT" -eq 0 ] && audit_stamp_fresh \
       && echo "$HH_OUTPUT" | grep -qF "KNOWLEDGE TRANSFER DUE (timestamp unreadable)"; then
-      pass "Unreadable .last-audit and .last-run are due, and SessionStart still emits"
+      pass "Unreadable .last-audit is audited and restamped, .last-run is due, and SessionStart still emits"
     else
       fail "Unreadable stamp files broke SessionStart" \
         "exit=$HH_EXIT output=$(echo "$HH_OUTPUT" | head -c 200)"

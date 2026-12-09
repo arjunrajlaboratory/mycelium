@@ -1239,7 +1239,7 @@ def test_post_action_asks_to_repair_an_unreadable_workflow_choice(tmp_path):
     assert "provisional" in context and "rerun" in context
 
 
-def test_post_action_keeps_session_log_line_first_with_workflow_line(tmp_path):
+def test_post_action_puts_the_workflow_line_first_with_an_active_log(tmp_path):
     repo = _repo(tmp_path)
     start = _run_hook(
         "mycelium-health.sh",
@@ -1248,7 +1248,7 @@ def test_post_action_keeps_session_log_line_first_with_workflow_line(tmp_path):
     )
     assert start.returncode == 0, start.stderr
     context = _post_action_context(repo)
-    assert context.startswith("SESSION LOG UPDATE:")
+    assert context.startswith("WORKFLOW TOOL")
     assert context.index("WORKFLOW TOOL") < context.index("MYCELIUM POST-ACTION PROTOCOL")
 
 
@@ -1288,7 +1288,7 @@ def test_post_action_session_log_directive_is_append_only(tmp_path):
     assert result.returncode == 0, result.stderr
     context = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
     directive = next(
-        line for line in context.splitlines() if line.startswith("SESSION LOG UPDATE:")
+        line for line in context.splitlines() if line.startswith("Session log:")
     )
     assert str(log_path) in directive
     assert "append to it; never rewrite it (Stop needs its header)" in directive
@@ -1421,7 +1421,9 @@ def test_session_start_recovers_malformed_runtime_timestamps(tmp_path):
     assert result.returncode == 0, result.stderr
     assert (state / "active-session-log.tmp").is_file()
     assert not (state / "mycelium-reminded.tmp").exists()
-    assert "KNOWLEDGE AUDIT DUE" in result.stdout
+    # The unreadable stamp made the audit due; the hook ran it and repaired it.
+    stamp = (knowledge / ".last-audit").read_text().split()
+    assert stamp[0].isdigit() and stamp[1] == "daily-audit"
 
 
 def test_concurrent_session_start_creates_one_primary_log_and_marker(tmp_path):

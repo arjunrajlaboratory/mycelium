@@ -26,6 +26,10 @@ something new and durable, add it here in the same PR.
   directory containing `bash -> /bin/bash` first on `PATH`. Hook code must work
   on both 3.2 and current bash (regression pattern 43).
 - macOS has no `timeout` binary.
+- Bash 3.2 and 5 disagree on an escaped quote in a double-quoted pattern
+  replacement: `"${v//x/\'}"` gives `\'` on 3.2 and `'` on 5. Put the
+  replacement in a variable (`q="'"; "${v//x/$q}"`), and run any new
+  string-munging line under both shells (regression pattern 43).
 - A symlink anywhere under `.living` turns every base hook off for the project,
   the I/O observer's Post included. A test that needs one (an edit through a
   `.living` link) must create it after the work cycle starts and remove it
@@ -107,8 +111,21 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
   the main checkout while the session works in a worktree" case cannot be
   reproduced from the CLI; only unit tests cover it.
 - Isolate the knowledge layer: launch with `MYCELIUM_KNOWLEDGE_DIR=<scratch>/knowledge`
-  (containing a fresh `.last-audit`), or SessionStart may direct the agent to
-  audit the real `~/.mycelium/knowledge`.
+  (containing a fresh `.last-audit`), or SessionStart audits the real
+  `~/.mycelium/knowledge` (it rewrites that store's stamp and `INDEX.md`
+  counts) and lists its promotion candidates. A missing directory is created.
+  Tests that pin hook interpreter counts need an existing store with a fresh
+  stamp too: creating the store or running a due audit is one more launch.
+- **Changing agent-facing hook text.** The canonical lifecycle-audit prompt
+  tells the child exactly what to write to `.living/`, so it proves dispatch
+  and Stop, not whether the text still produces useful entries. For that, also
+  run a natural before/after task: one disposable repository per arm,
+  initialized by that arm's own `init_repo.py` (a `git worktree add --detach`
+  of `origin/main`, and the frozen candidate), a seeded analysis with a real
+  gotcha (a sentinel missing value, a label with trailing whitespace), a
+  natural prompt that does not mention `.living/`, and
+  `--permission-mode auto`. Compare the injected text, the entries written,
+  Stop blocks, turns and cost from the stream's `result` event.
 
 ### Codex
 

@@ -160,11 +160,12 @@ def test_analysis_after_an_idle_turn_reopens_the_session(tmp_path, host):
     events = _events(repo, host, "live-session")
     assert len(events) == 1
     assert events[0]["script"].endswith("analysis.py")
-    assert "SESSION LOG UPDATE" in action.stdout
     marker = _run_dir(repo, host, "live-session") / "active-session-log.tmp"
     log_path = Path(marker.read_text().splitlines()[0])
     assert log_path.is_file()
     assert log_path.parent == repo / ".living" / "log"
+    # The post-action hook recorded the run in the reopened transaction's log.
+    assert "— ran `" in log_path.read_text()
     # Enforcement is back: the turn's Stop asks for bookkeeping again.
     assert _blocked(_stop(host, repo, "live-session"))
 

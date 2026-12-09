@@ -9676,6 +9676,38 @@ def _in_command_order(
     return [paired[i][0] for i in order], [paired[i][1] for i in order]
 
 
+SESSION_LOG_COMMAND_CHARS = 120
+
+
+def session_log_command(
+    command: str,
+    detections: list[tuple[Path | UnresolvedScript | None, str | None, Path | None]],
+    invocations: list[dict[str, Any]],
+) -> str:
+    """The analysis command as one line for the committed session log.
+
+    The log is committed, so the command goes through lineage's commit
+    allowlist: only words known to be safe survive, plus the script words of
+    this run's resolved scripts (a file the detector found). Layout collapses
+    to single spaces and backticks become quotes, so the line cannot break
+    the Markdown heading it sits in.
+    """
+    import lineage_redact
+
+    words = [
+        inv.get("script_word")
+        for (path, _inline, _cwd), inv in zip(detections, invocations)
+        if isinstance(path, Path) and isinstance(inv.get("script_word"), str)
+    ]
+    text = lineage_redact.commit_safe_command(
+        command, lineage_redact.commit_keep_paths(words)
+    )
+    line = " ".join(str(text or "").split()).replace("`", "'")
+    if len(line) > SESSION_LOG_COMMAND_CHARS:
+        line = line[: SESSION_LOG_COMMAND_CHARS - 1].rstrip() + "…"
+    return line or "analysis command"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--cwd", required=True)
@@ -9698,6 +9730,15 @@ def main() -> int:
             "bookkeeping cycle; excludes inline one-liners (python -c, R/Rscript "
             "-e), tooling modules, and "
             "managed utility scripts."
+        ),
+    )
+    ap.add_argument(
+        "--log-command",
+        action="store_true",
+        help=(
+            "With --check-post-action: when the check passes, print the command "
+            "as one redacted line (lineage's commit allowlist, the run's own "
+            "script words kept) for the session log the hook appends to."
         ),
     )
     ap.add_argument(
@@ -9774,6 +9815,8 @@ def main() -> int:
         )
     if args.check_execution or args.check_post_action:
         if detections:
+            if args.check_post_action and args.log_command:
+                print(session_log_command(args.recorded_bash_cmd, detections, invocations))
             # The tracker reopens and runs the owned extraction next; it
             # proves inputs against the retired snapshot and deletes it.
             return 0
