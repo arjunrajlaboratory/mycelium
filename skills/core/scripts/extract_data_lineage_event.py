@@ -9528,7 +9528,9 @@ def _has_unquoted_glob_or_tilde(text: str, *, stop_at_stage_end: bool = False) -
                     i += 2
                     continue
                 return True
-            if c in ("*", "?", "[", "`"):
+            if c in ("*", "?", "[", "]", "`", "^", "!"):
+                return True
+            if c == "=" and at_word_start:
                 return True
             if c == "~" and after_tilde_delim:
                 return True
@@ -9689,7 +9691,9 @@ def _classify_call_isolation(
                 stages.append(raw_cmd[stage_start:i])
                 ended_by_comment = True
                 break
-            if c in ("<", ">", "`", "(", ")", "{", "}", "|", ";", "*", "?", "["):
+            if c in ("<", ">", "`", "(", ")", "{", "}", "|", ";", "*", "?", "[", "]", "^", "!"):
+                return "unisolated"
+            if c == "=" and at_word_start:
                 return "unisolated"
             if c == "~" and after_tilde_delim:
                 return "unisolated"

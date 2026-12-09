@@ -3867,12 +3867,14 @@ def test_r6_p2_2_and_p3_3_malformed_zero_param_dvc_lock_fails_closed_and_caches_
         _assert_unverified_three_modes(ledger, repo, "C1", "declared_param_lock_mismatch")
 
     # [R6-P3-3] 20 zero-param stages sharing one dvc.lock read `dvc.lock` at most ONCE!
+    wf_yaml = ["stages:"]
     stages_yaml = ["schema: '2.0'", "stages:"]
     steps = []
     claims = []
     for idx in range(20):
         rel = f"analysis/ef/outputs/t{idx}.csv"
         write_file(repo, rel, out_text)
+        wf_yaml.extend([f"  s{idx}:", "    cmd: python fit.py"])
         stages_yaml.extend([
             f"  s{idx}:",
             "    cmd: python fit.py",
@@ -3890,6 +3892,7 @@ def test_r6_p2_2_and_p3_3_malformed_zero_param_dvc_lock_fails_closed_and_caches_
             )
         )
         claims.append(cl.Claim(id=f"C{idx}", title=f"Stage {idx}", tables=[rel]))
+    write_file(repo, "analysis/ef/dvc.yaml", "\n".join(wf_yaml) + "\n")
     write_file(repo, "analysis/ef/dvc.lock", "\n".join(stages_yaml) + "\n")
     write_declared_record(repo, steps)
     big_ledger = cl.ClaimLedger(claims=claims)
@@ -3992,3 +3995,170 @@ def test_r6_p3_1_and_p3_2_scalar_byte_budget_and_mixed_param_file_keys(repo: Pat
     assert eds.main(["--root", str(repo), "dvc"]) == 0
     decl_doc2 = json.loads(next((repo / ".living" / "log" / "declared-steps" / "dvc").glob("*.json")).read_text("utf-8"))
     assert decl_doc2["steps"][0]["inputs"][0]["hash_status"] == "params-match"
+
+
+def test_r7_p1_1_zsh_equals_and_extended_glob_expansion_rejected(repo: Path) -> None:
+    """[R7-P1-1] Leading unquoted `=` (zsh `=cmd` PATH expansion) and unquoted `^`/`]`/`!`
+    must be rejected by all three scanners, while `VAR=1` and `--out=x.csv` stay allowed."""
+    import time
+    import extract_data_lineage_event as edle
+
+    for attack in (
+        "python3 =fit.py",
+        "python3 ^fit.py",
+        "! python3 fit.py",
+        "python3 fit].py",
+    ):
+        assert edle._classify_call_isolation(attack, stage_count=1, dropped=0) == "unisolated", attack
+        assert not cpv._is_isolated_single_script_cmd(attack, allow_placeholders=False), attack
+        assert not cpv._is_isolated_single_script_cmd(attack, allow_placeholders=True), attack
+
+    # Mid-word `=` (assignments / options) and quoted `'=fit.py'` stay isolated!
+    for safe in (
+        "SEED=1 python3 fit.py --out=outputs/a.csv",
+        "python3 '=fit.py'",
+    ):
+        assert edle._classify_call_isolation(safe, stage_count=1, dropped=0) == "single-stage", safe
+        assert cpv._is_isolated_single_script_cmd(safe, allow_placeholders=False), safe
+
+    write_file(repo, "=fit.py", "open('outputs/eq.csv', 'w').write('local\\n')\n")
+    (repo / "outputs").mkdir(parents=True, exist_ok=True)
+    time.sleep(0.05)
+
+    _run_real_observed_call(
+        repo,
+        "c_zsh_eq",
+        "python3 =fit.py",
+        lambda: write_file(repo, "outputs/eq.csv", "from_path\n"),
+    )
+    manifest = stop.extract(
+        repo / "events.tmp",
+        "sess_r7_p1_1",
+        str(repo),
+        repo / ".mycelium" / "io" / "obs",
+    )
+    by_obs = {a.get("observation_id"): a for a in manifest["actions"]}
+    assert by_obs["claude:c_zsh_eq"]["call_isolation"] == "unisolated"
+    assert by_obs["claude:c_zsh_eq"].get("script_sha256_origin") != "pre-run-proven"
+
+    (repo / ".living" / "log" / "data-lineage").mkdir(parents=True, exist_ok=True)
+    stop.write_manifest_atomic(
+        repo / ".living" / "log" / "data-lineage" / "sess_r7_p1_1.json", manifest
+    )
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Zsh equals", scripts=["=fit.py"], tables=["outputs/eq.csv"])]
+    )
+    _assert_unverified_three_modes(ledger, repo, "C1", "compound_or_unisolated_shell_call")
+
+
+def test_r7_p2_1_joined_workflow_stop_backfill_does_not_false_contradict(repo: Path) -> None:
+    """[R7-P2-1] Joined observed+declared workflow with a stop-backfilled workflow digest
+    disagreeing with disk must NOT emit a false `producer_script_drifted` contradiction."""
+    out_text = "y\n2\n"
+    out_md5 = hashlib.md5(out_text.encode("utf-8")).hexdigest()
+    _, t_sha = write_file(repo, "analysis/ef/outputs/out.csv", out_text)
+    write_file(repo, "analysis/ef/dvc.yaml", "stages:\n  fit:\n    cmd: python fit.py\n")
+    write_file(
+        repo,
+        "analysis/ef/dvc.lock",
+        "schema: '2.0'\nstages:\n  fit:\n    cmd: python fit.py\n"
+        f"    outs:\n    - path: outputs/out.csv\n      hash: md5\n      md5: {out_md5}\n      size: {len(out_text.encode('utf-8'))}\n",
+    )
+    write_declared_record(
+        repo,
+        [
+            make_declared_step(
+                step_id="dvc:analysis/ef/dvc.yaml:fit",
+                inputs=[],
+                outputs=[
+                    make_declared_file(
+                        "analysis/ef/outputs/out.csv", out_text, "matches-run", tool_hash={"md5": out_md5}
+                    )
+                ],
+            )
+        ],
+    )
+    write_store(
+        repo,
+        [make_obs(repo, "c_join_sb", created=[("analysis/ef/outputs/out.csv", t_sha)], pre=1, post=2)],
+    )
+    write_manifest(
+        repo,
+        "sess_join_sb",
+        actions=[
+            make_action(
+                repo,
+                "e_join_sb",
+                "c_join_sb",
+                script="analysis/ef/dvc.yaml",
+                script_sha256=sha_text("version B at stop\n"),
+                script_sha256_origin="stop-backfill",
+                bash_cmd="dvc repro analysis/ef/dvc.yaml",
+            )
+        ],
+    )
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Joined stop-backfill", tables=["analysis/ef/outputs/out.csv"])]
+    )
+    res_nc = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    assert res_nc["claims"]["C1"]["status"] != "contradiction", res_nc
+    assert res_nc["claims"]["C1"]["contradictions"] == []
+    assert res_nc["claims"]["C1"]["blocking_reasons"] == []
+
+
+def test_r7_p2_2_and_p2_3_malformed_zero_param_stage_and_restored_params_changed(repo: Path) -> None:
+    """[R7-P2-2 & R7-P2-3]
+    1. Malformed zero-param DVC lock stage (`fit: {deps: true, outs: true}`) fails closed.
+    2. Restoring a DVC parameter after an earlier `params-changed` export clears the stale contradiction."""
+    out_text = "y\n2\n"
+    out_md5 = hashlib.md5(out_text.encode("utf-8")).hexdigest()
+    write_file(repo, "analysis/ef/outputs/out.csv", out_text)
+    write_file(repo, "analysis/ef/dvc.yaml", "stages:\n  fit:\n    cmd: python fit.py\n")
+
+    # [R7-P2-2] Malformed `fit: {deps: true, outs: true}` fails closed!
+    write_file(repo, "analysis/ef/dvc.lock", "schema: '2.0'\nstages:\n  fit:\n    deps: true\n    outs: true\n")
+    write_declared_record(
+        repo,
+        [
+            make_declared_step(
+                step_id="dvc:analysis/ef/dvc.yaml:fit",
+                inputs=[],
+                outputs=[
+                    make_declared_file(
+                        "analysis/ef/outputs/out.csv", out_text, "matches-run", tool_hash={"md5": out_md5}
+                    )
+                ],
+            )
+        ],
+    )
+    ledger = cl.ClaimLedger(claims=[cl.Claim(id="C1", title="DVC", tables=["analysis/ef/outputs/out.csv"])])
+    _assert_unverified_three_modes(ledger, repo, "C1", "declared_param_lock_mismatch")
+
+    # [R7-P2-3] Export `params-changed` while alpha=2, then restore live alpha=1 -> clears contradiction!
+    write_file(
+        repo,
+        "analysis/ef/dvc.yaml",
+        "stages:\n  fit:\n    cmd: python fit.py\n    params:\n      - params.yaml:\n          - alpha\n    outs: [outputs/out.csv]\n",
+    )
+    write_file(
+        repo,
+        "analysis/ef/dvc.lock",
+        "schema: '2.0'\nstages:\n  fit:\n    cmd: python fit.py\n    params:\n      params.yaml:\n        alpha: 1\n"
+        f"    outs:\n    - path: outputs/out.csv\n      hash: md5\n      md5: {out_md5}\n      size: {len(out_text.encode('utf-8'))}\n",
+    )
+    write_file(repo, "analysis/ef/params.yaml", "alpha: 2\n")
+    assert eds.main(["--root", str(repo), "dvc"]) == 0
+    # While drifted (alpha: 2), still a contradiction!
+    res_drifted = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    assert res_drifted["claims"]["C1"]["status"] == "contradiction"
+    # Restore alpha: 1 on disk without re-exporting -> live verification proves match and verifies!
+    write_file(repo, "analysis/ef/params.yaml", "alpha: 1\n")
+    res_restored = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_restored["claims"]["C1"]["status"] == "verified", res_restored
+
+
+def test_r7_p3_1_json_escaped_string_respects_256k_byte_budget() -> None:
+    """[R7-P3-1] JSON-escaped control characters (`\\x01` -> 6 bytes each) are charged at serialized
+    JSON length so 5 * 50,000 control chars (~1.5 MB serialized) cannot exceed the 256 KiB budget."""
+    with pytest.raises(ValueError, match="serialized size budget"):
+        eds.params_fingerprint({"copies": ["\x01" * 50_000] * 5})

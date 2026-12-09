@@ -2462,3 +2462,23 @@ def test_r6_p2_3_unittest_bootstrap_preserves_intentional_package_reexport(tmp_p
     rec = ccr.run_claim_checks(c1, ledger, root, runner="unittest")
     assert rec["status"] == "passed", rec
     assert rec["checks"][0]["passed_count"] == 1
+
+
+def test_r7_p2_4_unittest_bootstrap_updates_parent_ref_when_init_imports_test_module(
+    tmp_path: Path,
+) -> None:
+    """[R7-P2-4] When `pkg/__init__.py` does `from . import test_model`, the unittest bootstrap
+    must update `pkg.test_model` to the active `sys.modules[__name__]` module object."""
+    _write(tmp_path / "pkg" / "__init__.py", "from . import test_model\n")
+    _write(
+        tmp_path / "pkg" / "test_model.py",
+        "import sys, unittest\n"
+        "import pkg\n\n"
+        "class ParentRefTest(unittest.TestCase):\n"
+        "    def test_same_module_identity(self):\n"
+        "        self.assertIs(pkg.test_model, sys.modules[__name__])\n",
+    )
+    root, ledger, c1 = _basic_repo(tmp_path, checks=["pkg/test_model.py"])
+    rec = ccr.run_claim_checks(c1, ledger, root, runner="unittest")
+    assert rec["status"] == "passed", rec
+    assert rec["checks"][0]["passed_count"] == 1

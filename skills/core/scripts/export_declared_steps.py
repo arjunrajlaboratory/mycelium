@@ -462,7 +462,7 @@ def _canonical_param_value(
         _charge(16 + len(rep))
         return ["float", rep]
     if isinstance(val, str):
-        _charge(16 + len(val.encode("utf-8", errors="replace")))
+        _charge(16 + len(json.dumps(val)))
         return ["str", val]
     if isinstance(val, list):
         seen = _seen if _seen is not None else set()
@@ -522,6 +522,8 @@ def params_equal(a: Any, b: Any) -> bool:
 def params_fingerprint(tracked: dict[str, Any]) -> str:
     """Privacy-preserving canonical SHA-256 of DVC-tracked parameter key/value pairs."""
     payload = json.dumps(_canonical_param_value(tracked), separators=(",", ":")).encode("utf-8")
+    if len(payload) > _MAX_PARAM_BYTES:
+        raise ValueError("parameter serialized size budget exceeded")
     return hashlib.sha256(payload).hexdigest()
 
 
