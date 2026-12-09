@@ -17,9 +17,13 @@ Use the native workspace path and the installed core skill's location:
 - `MYCELIUM_PLUGIN_ROOT`: the installed package root, three parent directories
   above `skills/core/SKILL.md`. Use the package that supplied this skill; it may
   be workspace-local or global. Do not search another checkout for scripts.
-- `MYCELIUM_PYTHON`: the `python` value in that package's
-  `.mycelium-install.json`. Keep the selected launcher's spelling, including a
-  virtual environment. A different shell `python3` may load different packages.
+- `MYCELIUM_PYTHON`: for a local `tools/antigravity.py` install, the `python`
+  value in that package's `.mycelium-install.json` (keeping the selected
+  launcher's spelling, including a virtual environment). For a Marketplace or
+  portable bundle install (which has no `.mycelium-install.json`), resolve it
+  with `/bin/bash "$MYCELIUM_PLUGIN_ROOT/scripts/mycelium-python.sh"` (or honor
+  an explicit `MYCELIUM_PYTHON` environment variable). A different shell
+  `python3` may load different packages.
 
 Read the project's relevant existing guidance. Set these three shell variables
 to the resolved absolute paths in a native `run_command` call, then run the
