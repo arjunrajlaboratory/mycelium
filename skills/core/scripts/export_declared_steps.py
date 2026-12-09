@@ -288,7 +288,7 @@ def _file_entry(hasher: Hasher, base: str, raw: str, tool_hash: dict[str, str] |
                     algo, value = next(iter(tool_hash.items()))
                     if not comparable or not _valid_tool_digest(algo, value, allow_dir=False):
                         status = "at-export"  # a normalised or malformed flat-file hash proves no bytes
-                    elif seen.get(algo) == value:
+                    elif isinstance(seen.get(algo), str) and seen[algo].lower() == value.lower():
                         status = "matches-run"
                     else:
                         status = "changed-since-run"

@@ -9585,7 +9585,8 @@ def _read_shebang_interpreter(
     """Return ``(interpreter_basename, shebang_args, env_assignments, shebang_unsafe)``.
 
     Uses non-blocking `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` + descriptor `fstat` `S_ISREG` check
-    so a path swapped for a FIFO or symlink can never block or escape [R15-P2-5].
+    so a FIFO or non-regular file cannot block and a symlink at the final path component is not
+    followed (parent directory components are not re-checked here) [R15-P2-5, R17-P3-1].
     Marks ``shebang_unsafe=True`` on truncated >1024-byte shebangs or dynamic/chdir `env` flags
     such as `-S`/`--split-string`, `-C`/`--chdir`, or `-P` [R16-P1-1].
     """
@@ -9730,14 +9731,19 @@ def _unwrap_stage_command(
     tokens: list[tuple[str, bool]],
     *,
     inherited_env: dict[str, str],
-) -> tuple[int, dict[str, str], set[str], bool]:
+) -> tuple[int, dict[str, str], set[str], bool, list[tuple[str, str]]]:
     """Unwrap leading assignments and execution wrappers (`env`, `nice`, `exec`, `timeout`, ...).
 
-    Returns ``(cmd_idx, explicit_vars, unset_vars, wrapper_unsafe)``.
+    Returns ``(cmd_idx, explicit_vars, unset_vars, wrapper_unsafe, seen_explicit_vars)``.
+    ``seen_explicit_vars`` records every explicit assignment across ALL wrapper layers and is
+    NEVER cleared by inner ``env -i``/``env -u``/``exec -c`` because earlier-layer settings
+    (e.g. ``LD_PRELOAD=... env -i ...`` or ``PATH= env -u PATH ...``) already took effect when
+    the outer wrapper started [R17-P2-1].
     """
     idx = 0
     unset_vars: set[str] = set()
     explicit_vars: dict[str, str] = {}
+    seen_explicit_vars: list[tuple[str, str]] = []
 
     def _consume_assignments(start: int) -> int:
         pos = start
@@ -9749,6 +9755,7 @@ def _unwrap_stage_command(
                     ch.isalnum() or ch == "_" for ch in name
                 ):
                     explicit_vars[name] = val
+                    seen_explicit_vars.append((name, val))
                     unset_vars.discard(name)
                     pos += 1
                     continue
@@ -9783,7 +9790,7 @@ def _unwrap_stage_command(
                     continue
                 if tok.startswith("-") and len(tok) > 1:
                     # `env -C` / `--chdir` / `-S` can shift cwd or split arguments dynamically.
-                    return idx, explicit_vars, unset_vars, True
+                    return idx, explicit_vars, unset_vars, True, seen_explicit_vars
                 break
             idx = _consume_assignments(idx)
             continue
@@ -9815,12 +9822,12 @@ def _unwrap_stage_command(
                 if tok == "-a" and idx + 1 < len(tokens):
                     # `exec -a -bash bash ...` sets argv[0] starting with `-`, starting a login shell.
                     if tokens[idx + 1][0].startswith("-"):
-                        return idx, explicit_vars, unset_vars, True
+                        return idx, explicit_vars, unset_vars, True, seen_explicit_vars
                     idx += 2
                     continue
                 if tok.startswith("-"):
                     # Includes `exec -l` (login shell), which sources profile startup files!
-                    return idx, explicit_vars, unset_vars, True
+                    return idx, explicit_vars, unset_vars, True, seen_explicit_vars
                 break
             continue
         if cmd_base == "nice":
@@ -9840,7 +9847,7 @@ def _unwrap_stage_command(
                     idx += 1
                     continue
                 if tok.startswith("-"):
-                    return idx, explicit_vars, unset_vars, True
+                    return idx, explicit_vars, unset_vars, True, seen_explicit_vars
                 break
             continue
         if cmd_base == "time":
@@ -9870,7 +9877,7 @@ def _unwrap_stage_command(
                     idx += 1
                     continue
                 if tok.startswith("-"):
-                    return idx, explicit_vars, unset_vars, True
+                    return idx, explicit_vars, unset_vars, True, seen_explicit_vars
                 break
             if idx < len(tokens):
                 idx += 1  # consume duration argument
@@ -9889,7 +9896,7 @@ def _unwrap_stage_command(
                     idx += 1
                     continue
                 if tok.startswith("-"):
-                    return idx, explicit_vars, unset_vars, True
+                    return idx, explicit_vars, unset_vars, True, seen_explicit_vars
                 break
             continue
         if cmd_base == "caffeinate":
@@ -9906,11 +9913,11 @@ def _unwrap_stage_command(
                     idx += 1
                     continue
                 if tok.startswith("-"):
-                    return idx, explicit_vars, unset_vars, True
+                    return idx, explicit_vars, unset_vars, True, seen_explicit_vars
                 break
             continue
         break
-    return idx, explicit_vars, unset_vars, False
+    return idx, explicit_vars, unset_vars, False, seen_explicit_vars
 
 
 def _stage_has_unsafe_startup_env(
@@ -9922,15 +9929,23 @@ def _stage_has_unsafe_startup_env(
 ) -> bool:
     """Return True if explicit or inherited startup settings can execute unmodeled code."""
     env_map = dict(os.environ) if inherited_env is None else inherited_env
-    idx, explicit_vars, unset_vars, wrapper_unsafe = _unwrap_stage_command(
+    idx, explicit_vars, unset_vars, wrapper_unsafe, seen_explicit_vars = _unwrap_stage_command(
         tokens, inherited_env=env_map
     )
     if wrapper_unsafe:
         return True
 
-    for name, val in explicit_vars.items():
-        if val and (name in _EXPLICIT_UNSAFE_STARTUP_ENV_VARS or name.startswith("BASH_FUNC_")):
+    # [R17-P1-1 + R17-P2-1] Check ALL explicit assignments across every wrapper layer (including
+    # empty `PATH=`, which resolves executables from cwd, and settings preceding `env -i`/`exec -c`).
+    for name, val in seen_explicit_vars:
+        if name == "PATH" or (
+            val and (name in _EXPLICIT_UNSAFE_STARTUP_ENV_VARS or name.startswith("BASH_FUNC_"))
+        ):
             return True
+
+    # [R17-P1-1] An inherited empty `PATH=""` also resolves commands from the working directory.
+    if "PATH" in env_map and env_map["PATH"] == "":
+        return True
 
     def _active(var: str) -> bool:
         if var in explicit_vars:
@@ -9959,7 +9974,9 @@ def _stage_has_unsafe_startup_env(
     if shebang_unsafe:
         return True
     for k, v in shebang_env.items():
-        if v and (k in _EXPLICIT_UNSAFE_STARTUP_ENV_VARS or k.startswith("BASH_FUNC_")):
+        if k == "PATH" or (
+            v and (k in _EXPLICIT_UNSAFE_STARTUP_ENV_VARS or k.startswith("BASH_FUNC_"))
+        ):
             return True
     effective_interps = {cmd_word}
     if shebang_interp:
@@ -10000,7 +10017,9 @@ def _is_simple_non_eval_stage(
         return False
     if _stage_has_unsafe_startup_env(tokens, has_cd=has_cd, cwd=cwd):
         return False
-    idx, _exp, _unset, wrapper_unsafe = _unwrap_stage_command(tokens, inherited_env=dict(os.environ))
+    idx, _exp, _unset, wrapper_unsafe, _seen = _unwrap_stage_command(
+        tokens, inherited_env=dict(os.environ)
+    )
     if wrapper_unsafe or idx >= len(tokens):
         return False
     cmd_word = os.path.basename(tokens[idx][0])

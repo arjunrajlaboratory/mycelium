@@ -43,6 +43,7 @@ import stat
 import sys
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -2400,23 +2401,181 @@ def _is_snakemake_workflow_script(path: str | None) -> bool:
     return base.lower() == "snakefile" or base.lower().endswith(".smk")
 
 
+def _stage_tokens_invoke_snakemake(stage_tokens: list[str]) -> bool:
+    """Return True iff a single shell stage's command position invokes ``snakemake`` [R17-P2-4]."""
+    idx = 0
+    n = len(stage_tokens)
+
+    def _skip_assignments(pos: int) -> int:
+        while pos < n:
+            tok = stage_tokens[pos]
+            if "=" in tok:
+                name, _, _val = tok.partition("=")
+                if name and (name[0].isalpha() or name[0] == "_") and all(
+                    ch.isalnum() or ch == "_" for ch in name
+                ):
+                    pos += 1
+                    continue
+            break
+        return pos
+
+    idx = _skip_assignments(idx)
+    while idx < n:
+        cmd_base = posixpath.basename(stage_tokens[idx].replace("\\", "/")).lower()
+        if cmd_base == "env":
+            idx += 1
+            while idx < n:
+                tok = stage_tokens[idx]
+                if tok == "--":
+                    idx += 1
+                    break
+                if tok in ("-u", "-C", "--unset", "--chdir") and idx + 1 < n:
+                    idx += 2
+                    continue
+                if tok.startswith("-"):
+                    idx += 1
+                    continue
+                break
+            idx = _skip_assignments(idx)
+            continue
+        if cmd_base in ("command", "builtin", "nohup", "setsid", "time"):
+            idx += 1
+            while idx < n and stage_tokens[idx] in ("-p", "--"):
+                end = stage_tokens[idx] == "--"
+                idx += 1
+                if end:
+                    break
+            continue
+        if cmd_base == "exec":
+            idx += 1
+            while idx < n:
+                tok = stage_tokens[idx]
+                if tok == "--":
+                    idx += 1
+                    break
+                if tok == "-a" and idx + 1 < n:
+                    idx += 2
+                    continue
+                if tok.startswith("-"):
+                    idx += 1
+                    continue
+                break
+            continue
+        if cmd_base == "nice":
+            idx += 1
+            while idx < n:
+                tok = stage_tokens[idx]
+                if tok == "--":
+                    idx += 1
+                    break
+                if tok == "-n" and idx + 1 < n:
+                    idx += 2
+                    continue
+                if tok.startswith("-"):
+                    idx += 1
+                    continue
+                break
+            continue
+        if cmd_base == "timeout":
+            idx += 1
+            while idx < n:
+                tok = stage_tokens[idx]
+                if tok == "--":
+                    idx += 1
+                    break
+                if tok in ("-s", "--signal", "-k", "--kill-after") and idx + 1 < n:
+                    idx += 2
+                    continue
+                if tok.startswith("-"):
+                    idx += 1
+                    continue
+                break
+            if idx < n:
+                idx += 1  # duration
+            continue
+        if cmd_base in ("stdbuf", "caffeinate"):
+            idx += 1
+            while idx < n:
+                tok = stage_tokens[idx]
+                if tok == "--":
+                    idx += 1
+                    break
+                if tok in ("-i", "-o", "-e", "-t", "-w", "--input", "--output", "--error") and idx + 1 < n:
+                    idx += 2
+                    continue
+                if tok.startswith("-"):
+                    idx += 1
+                    continue
+                break
+            continue
+        if cmd_base in ("uv", "poetry", "conda", "mamba", "micromamba", "pixi", "pipenv", "pdm", "hatch"):
+            # Unwrap `<runner> [opts] run [opts] <cmd>` only when `"run"` is the subcommand.
+            sub = idx + 1
+            while sub < n and stage_tokens[sub].startswith("-"):
+                sub += 1
+            if sub < n and stage_tokens[sub] == "run":
+                idx = sub + 1
+                while idx < n:
+                    tok = stage_tokens[idx]
+                    if tok == "--":
+                        idx += 1
+                        break
+                    if tok in ("-n", "-p", "--name", "--prefix", "--with", "--python", "-e", "--env") and idx + 1 < n:
+                        idx += 2
+                        continue
+                    if tok.startswith("-"):
+                        idx += 1
+                        continue
+                    break
+                continue
+        break
+
+    if idx >= n:
+        return False
+    cmd_base = posixpath.basename(stage_tokens[idx].replace("\\", "/")).lower()
+    if cmd_base in ("snakemake", "snakemake.exe"):
+        return True
+    if cmd_base.startswith(("python", "pypy")):
+        pos = idx + 1
+        while pos < n:
+            tok = stage_tokens[pos]
+            if tok in ("--", "-") or tok == "-c" or tok.startswith("-c"):
+                break
+            if tok == "-msnakemake":
+                return True
+            if tok == "-m":
+                return pos + 1 < n and stage_tokens[pos + 1] == "snakemake"
+            if tok in ("-W", "-X", "-Q", "--check-hash-based-pycs") and pos + 1 < n:
+                pos += 2
+                continue
+            if tok.startswith("-"):
+                pos += 1
+                continue
+            # First non-option token is the Python script path; do NOT inspect script arguments!
+            break
+    return False
+
+
 def _bash_cmd_invokes_snakemake(bash_cmd: str | None) -> bool:
-    """Return True if a recorded ``bash_cmd`` invokes ``snakemake`` (even with a custom `-s` file)."""
+    """Return True if a recorded ``bash_cmd`` invokes ``snakemake`` in command position
+    (even with a custom `-s` file, while ignoring script arguments like `--label snakemake`)."""
     if not isinstance(bash_cmd, str) or "snakemake" not in bash_cmd.lower():
         return False
     try:
-        tokens = shlex.split(bash_cmd)
+        lex = shlex.shlex(bash_cmd, posix=True, punctuation_chars=";&|\n")
+        lex.whitespace_split = True
+        tokens = list(lex)
     except ValueError:
         tokens = bash_cmd.split()
-    for idx, tok in enumerate(tokens):
-        base = posixpath.basename(tok.replace("\\", "/")).lower()
-        if base in ("snakemake", "snakemake.exe"):
-            return True
-        if tok == "-msnakemake" or (
-            tok == "-m" and idx + 1 < len(tokens) and tokens[idx + 1] == "snakemake"
-        ):
-            return True
-    return False
+    stage: list[str] = []
+    for tok in tokens:
+        if tok in ("&&", "||", ";", "|", "&", "\n"):
+            if stage and _stage_tokens_invoke_snakemake(stage):
+                return True
+            stage = []
+        else:
+            stage.append(tok)
+    return bool(stage) and _stage_tokens_invoke_snakemake(stage)
 
 
 def _is_snakemake_event(
@@ -2445,13 +2604,14 @@ def _dvc_lock_item_hash(item: dict[str, Any]) -> tuple[dict[str, str] | None, bo
     tool_hash, comparable, is_dir = eds._lock_hash(item)
     if tool_hash is not None:
         if all(_is_valid_tool_digest(k, v, allow_dir=is_dir) for k, v in tool_hash.items()):
-            return tool_hash, comparable, is_dir
+            norm = {k: v.lower() if k in ("md5", "sha256") else v for k, v in tool_hash.items()}
+            return norm, comparable, is_dir
         return None, True, False
     sha = item.get("sha256")
     if isinstance(sha, str) and _is_valid_tool_digest("sha256", sha, allow_dir=sha.endswith(".dir")):
         if sha.endswith(".dir"):
-            return {"sha256": sha}, True, True
-        return {"sha256": sha}, item.get("hash") in (None, "sha256"), False
+            return {"sha256": sha.lower()}, True, True
+        return {"sha256": sha.lower()}, item.get("hash") in (None, "sha256"), False
     return None, True, False
 
 
@@ -2465,7 +2625,7 @@ def _normalize_tool_hash(raw: Any, *, allow_dir: bool = True) -> dict[str, str] 
             return None
         if k in ("md5", "sha256") and not _is_valid_tool_digest(k, v, allow_dir=allow_dir):
             return None
-        out[k] = v
+        out[k] = v.lower() if k in ("md5", "sha256") else v
     return out
 
 
@@ -3000,6 +3160,22 @@ def _rec_has_timing_bound(rec: dict[str, Any]) -> bool:
     return False
 
 
+def _parse_iso_epoch(raw: Any) -> float | None:
+    """Parse a timezone-aware ISO-8601 timestamp string into UTC epoch seconds (Python 3.10+)."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return None
+    return dt.timestamp()
+
+
 def _snakemake_export_superseded_by_observed(
     raw_step: dict[str, Any],
     table_rel: str,
@@ -3010,10 +3186,12 @@ def _snakemake_export_superseded_by_observed(
 ) -> bool:
     """Return True iff ``write`` proves a strictly newer Snakemake rerun superseded ``raw_step``.
 
-    [R15-P2-2] Requires BOTH:
+    [R15-P2-2 + R17-P2-2] Requires ALL THREE:
       1. ``write._observed_mtime_ns`` matches the live disk mtime (not a later `touch`), AND
-      2. ``obs_mtime > expected_mtime + _MTIME_SLACK`` (observed write is strictly newer than the
-         exported run's `endtime`, rejecting backdated earlier observations).
+      2. ``obs_mtime > expected_mtime + _MTIME_SLACK`` (output mtime is strictly newer than the
+         exported run's `endtime`, rejecting backdated earlier observations), AND
+      3. ``write.observed_at`` parses to a timestamp strictly newer than ``expected_mtime``
+         (rejecting earlier observations whose file mtime was artificially set into the future).
     """
     if write is None or not isinstance(raw_step, dict) or raw_step.get("tool") != "snakemake":
         return False
@@ -3030,6 +3208,9 @@ def _snakemake_export_superseded_by_observed(
         return False
     exp_m = matching[0].get("expected_mtime")
     if not isinstance(exp_m, (int, float)) or isinstance(exp_m, bool):
+        return False
+    obs_ts = _parse_iso_epoch(write.get("observed_at"))
+    if obs_ts is None or obs_ts <= float(exp_m) + eds._MTIME_SLACK:
         return False
     obs_mtime_ns = write.get("_observed_mtime_ns")
     if not isinstance(obs_mtime_ns, int) or isinstance(obs_mtime_ns, bool):
@@ -4338,10 +4519,31 @@ def _collect_restored_declared_steps_for_observed(
                 # carry into join so exact binding reports `declared_output_drifted` and null
                 # binding reports `ambiguous_workflow_step_drifted` instead of `observed_sole_script_verified`.
                 origin = "declared-drifted"
-        elif hstatus == "matches-run" and _normalize_sha256(ro.get("sha256")) == disk_sha256:
-            origin = "declared-tool-verified"
-        elif hstatus == "at-export" and _normalize_sha256(ro.get("sha256")) == disk_sha256:
-            origin = "declared-at-export"
+        elif hstatus == "matches-run":
+            if _normalize_sha256(ro.get("sha256")) == disk_sha256:
+                origin = "declared-tool-verified"
+            elif (
+                raw_step.get("tool") == "snakemake"
+                and _check_declared_step_output_mtime(
+                    raw_step, canonical_path, repo_root, root_real, hash_cache, write
+                )
+                == "drifted"
+            ):
+                origin = "declared-drifted"
+        elif hstatus == "at-export":
+            if _normalize_sha256(ro.get("sha256")) == disk_sha256:
+                origin = "declared-at-export"
+            elif (
+                raw_step.get("tool") == "snakemake"
+                and _check_declared_step_output_mtime(
+                    raw_step, canonical_path, repo_root, root_real, hash_cache, write
+                )
+                == "drifted"
+            ):
+                # [R17-P2-3] Clean `at-export` record whose export digest differs from disk still
+                # carries a persisted `expected_mtime`; when live disk mtime disagrees (and `write`
+                # did not prove a strictly newer rerun), carry into join as `declared-drifted`.
+                origin = "declared-drifted"
         if origin is None:
             continue
         existing_ids.add(sid)
@@ -5039,6 +5241,58 @@ def _verify_table(
                             break
                     if contradictions:
                         break
+                # [R17-P2-3] Standalone clean `declared-at-export` outputs (e.g. Snakemake) whose
+                # live bytes changed on disk ALSO carry persisted `expected_mtime`; verify it even
+                # when `dw.sha256 != disk_sha256` so replacing the file surfaces `declared_output_drifted`.
+                if not contradictions:
+                    for dw in declared_writes:
+                        if (
+                            dw.get("hash_origin") != "declared-at-export"
+                            or dw.get("sha256") == disk_sha256
+                            or dw.get("status") in ("superseded", "superseded-unverified")
+                        ):
+                            continue
+                        step_ids = [
+                            e.get("event_id")
+                            for e in (dw.get("events") or [])
+                            if isinstance(e, dict) and isinstance(e.get("event_id"), str)
+                        ]
+                        for sid in step_ids:
+                            raw_step_ae = declared_steps_meta.get(sid)
+                            if (
+                                isinstance(raw_step_ae, dict)
+                                and not raw_step_ae.get("conflict")
+                                and isinstance(raw_step_ae.get("outputs"), list)
+                            ):
+                                for ro in raw_step_ae["outputs"]:
+                                    if (
+                                        isinstance(ro, dict)
+                                        and _canonical_repo_rel(ro.get("path"), root_real) == canonical_path
+                                    ):
+                                        exp_m = ro.get("expected_mtime")
+                                        if isinstance(exp_m, (int, float)) and not isinstance(exp_m, bool):
+                                            live_out_mtime = disk_identity["mtime_ns"] / 1_000_000_000.0
+                                            if abs(live_out_mtime - float(exp_m)) > eds._MTIME_SLACK:
+                                                contradictions.append(
+                                                    _issue(
+                                                        "contradiction",
+                                                        "declared_output_drifted",
+                                                        norm_table,
+                                                        (
+                                                            f"declared workflow output {norm_table} ({sid}) "
+                                                            "mtime changed on disk relative to expected_mtime"
+                                                        ),
+                                                        declared_step=sid,
+                                                        hash_status="mtime-changed-on-disk",
+                                                        recorded_sha256=dw.get("sha256"),
+                                                        disk_sha256=disk_sha256,
+                                                    )
+                                                )
+                                        break
+                            if contradictions:
+                                break
+                        if contradictions:
+                            break
             if contradictions:
                 pass
             elif has_matching_at_export:
