@@ -226,7 +226,7 @@ def test_directive_names_the_private_handoff_under_bash_32(tmp_path):
 
 def test_skill_section_is_the_single_full_description():
     skill = SKILL.read_text(encoding="utf-8")
-    section = skill[skill.index("## Post-Action Hook Protocol"):skill.index("### Automated Enforcement")]
+    section = skill[skill.index("## Post-Action Hook Protocol"):skill.index("## Automated Enforcement")]
     # The items the two copies used to disagree on are all in the skill.
     for item in ("validate_structure.py", "todo/", ".living/findings/", "FINDINGS_REGISTRY.md",
                  "LOG_REGISTRY", "record_living_entry.py"):

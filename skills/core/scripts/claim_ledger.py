@@ -14,6 +14,7 @@ locking + atomic replacement and `markdown_fences.py` for CommonMark fence scann
 from __future__ import annotations
 
 import argparse
+import ast
 import datetime as dt
 import hashlib
 import json
@@ -58,6 +59,20 @@ OPTIONAL_REVIEW_CATEGORIES = frozenset({
     "Empirical claims & results",
 })
 EXPECTED_REVIEW_CATEGORIES = CORE_REVIEW_CATEGORIES | OPTIONAL_REVIEW_CATEGORIES
+# Categories where Major findings represent scientific, statistical, data-integrity,
+# biological, or silent-failure defects and cannot route to non-blocking :hygiene
+# without an explicit human waiver (`--waive-hygiene-by "<Human Name>"`).
+EPISTEMIC_REVIEW_CATEGORIES = frozenset({
+    "Empirical claims & results",
+    "Statistics & causal inference",
+    "Data pipeline & leakage",
+    "Bioinformatics",
+    "LLM coding antipatterns",
+})
+MECHANICAL_REVIEW_CATEGORIES = frozenset({
+    "Documentation & schema fidelity",
+    "Code quality",
+})
 
 # Automated/agent identifiers refused for human-only `contingent` sign-off.
 # Unambiguous non-human tool/bot tokens reject even inside multi-word strings.
@@ -95,7 +110,57 @@ _FINDING_RE = re.compile(r"^##### F(\d+)\.\s+(.+?)\s*$")
 _TABLE_ROW_RE = re.compile(r"^\|(.+)\|\s*$")
 _CLAIMS_TAG_RE = re.compile(r"\*\*Claims?\s*:\*\*\s*([^\n|*]+)", re.IGNORECASE)
 _BLOCKING_TAG_RE = re.compile(r"\*\*(?:Blocking|Type)\s*:\*\*\s*([A-Za-z]+)", re.IGNORECASE)
-_SNAPSHOT_TAG_RE = re.compile(r"\*\*Claim ledger snapshot\s*:\*\*\s*(sha256:[0-9a-f]{64})", re.IGNORECASE)
+_SNAPSHOT_TAG_RE = re.compile(
+    r"\*\*Claim ledger snapshot(?:\s*:\*\*|\*\*\s*:)\s*(sha256:[0-9a-f]{64})",
+    re.IGNORECASE,
+)
+_SCOPE_HEADER_RE = re.compile(r"^\*\*Scope(?:\s*:\*\*|\*\*\s*:)\s*(.+?)\s*$", re.IGNORECASE)
+_SUBAGENTS_HEADER_RE = re.compile(r"^\*\*Sub-agents run(?:\s*:\*\*|\*\*\s*:)\s*(.+?)\s*$", re.IGNORECASE)
+_SCOPED_SCOPE_RE = re.compile(
+    r"(?:^|[;.,(\s])(?:focus|cleared)\s*:|\b--focus\b|"
+    r"\b(?:scoped|focused|targeted|partial)\s+(?:review|re-?review|verification|audit|pass)\b",
+    re.IGNORECASE,
+)
+_DIFF_SCOPE_RE = re.compile(
+    r"\b(?:pr\s*#?\d+|pull\s+request|commit\s+range|commit\s+[`'\"]?[0-9a-f]{6,}|"
+    r"working\s+tree|branch\s+vs|pasted\s+diff|git\s+diff)\b",
+    re.IGNORECASE,
+)
+_WHOLE_REPO_SCOPE_RE = re.compile(
+    r"\b(?:whole|full|complete|entire)\s+(?:repository|repo|project|codebase)\b",
+    re.IGNORECASE,
+)
+_WHOLE_ANALYSIS_SCOPE_RE = re.compile(
+    r"\b(?:whole|full|complete|entire)\s+(?:analysis(?:\s+directory)?|directory|report)\b",
+    re.IGNORECASE,
+)
+_SCOPED_SUBAGENTS_RE = re.compile(
+    r"\bscoped\b|\b--focus\b|\btargeted\s+(?:re-?review|verification|audit|pass)\b",
+    re.IGNORECASE,
+)
+_SPECIALIST_COUNT_RE = re.compile(r"^\s*(?:all\s+)?(\d+)\s+specialists?\b", re.IGNORECASE)
+_ZERO_SKIP_PHRASE_RE = re.compile(
+    r"\b(?:0|zero|no|none)\s+(?:specialists?\s+|sub-?agents?\s+)?(?:self-)?skipped\b"
+    r"|\b(?:self-)?skipped\s*:\s*(?:0|none)\b",
+    re.IGNORECASE,
+)
+_DOC_BIO_NA_SKIP_RE = re.compile(
+    r"\bbioinformatics\s+(?:self-)?skipped\s*:\s*no\s+biology(?:\s+here)?\b",
+    re.IGNORECASE,
+)
+_DOC_EMP_NA_SKIP_RE = re.compile(
+    r"\bresults-and-claims\s+(?:self-)?skipped\s*:\s*no\s+empirical\b[^);]*",
+    re.IGNORECASE,
+)
+_ANY_SKIP_RE = re.compile(r"\b(?:self-)?skipped\b", re.IGNORECASE)
+_LINEAGE_IGNORED_PREFIXES = (
+    ".living/",
+    ".mycelium/",
+    ".agents/",
+    ".claude/",
+    ".codex/",
+    ".git/",
+)
 
 
 class ClaimLedgerError(ValueError):
@@ -182,11 +247,11 @@ def _require_str_list(val: Any, context: str, *, dedupe: bool = True) -> list[st
     return items
 
 
-def validate_human_signer(signer: str) -> str:
+def validate_human_signer(signer: str, *, action: str = "contingent sign-off") -> str:
     """Reject empty or automated/agent identifiers while allowing ordinary human names."""
     clean = (signer or "").strip()
     if not clean:
-        raise ClaimLedgerError("Human sign-off requires a non-empty --by signer name")
+        raise ClaimLedgerError(f"Human {action} requires a non-empty signer name")
     lower = clean.lower()
     tokens = [t for t in _SIGNER_SPLIT_RE.split(lower) if t]
     head_tokens = [t for t in _SIGNER_SPLIT_RE.split(_SIGNER_HEAD_RE.split(lower, maxsplit=1)[0]) if t]
@@ -205,8 +270,8 @@ def validate_human_signer(signer: str) -> str:
     automated_head = bool(head_tokens) and all(_automated(t) for t in head_tokens)
     if is_strict_agent or all_automated_tokens or automated_head:
         raise ClaimLedgerError(
-            f"Refusing contingent sign-off by automated/agent identity {signer!r}; "
-            "a human reviewer must explicitly accept contingent assumptions."
+            f"Refusing {action} by automated/agent identity {signer!r}; "
+            "a human reviewer must explicitly sign off."
         )
     return clean
 
@@ -444,6 +509,58 @@ class Assumption:
         return out
 
 
+def requires_epistemic_hygiene_waiver(severity: str | None, category: str | None) -> bool:
+    """Return True when a finding is a Major in an epistemic review category."""
+    return (
+        str(severity or "").strip().lower() == "major"
+        and str(category or "").strip() in EPISTEMIC_REVIEW_CATEGORIES
+    )
+
+
+def has_valid_hygiene_waiver(
+    waived_by: Any,
+    waived_finding_hash: Any,
+    finding_hash: Any,
+) -> bool:
+    """Return True iff `waived_by` is a human signer bound to a nonempty matching finding hash."""
+    if not isinstance(waived_by, str) or not is_human_signer(waived_by):
+        return False
+    if not isinstance(finding_hash, str) or not finding_hash.strip():
+        return False
+    if not isinstance(waived_finding_hash, str) or waived_finding_hash != finding_hash:
+        return False
+    return True
+
+
+def _unwaived_hygiene_majors(hygiene_todos: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return open Major epistemic-category items in `hygiene_todos` lacking valid human waiver."""
+    out: list[dict[str, Any]] = []
+    for item in hygiene_todos:
+        if not isinstance(item, dict):
+            continue
+        status = str(item.get("status") or "open").strip().lower()
+        if status != "open":
+            continue
+        if not requires_epistemic_hygiene_waiver(item.get("severity"), item.get("category")):
+            continue
+        if not has_valid_hygiene_waiver(
+            item.get("waived_by"),
+            item.get("waived_finding_hash"),
+            item.get("finding_hash"),
+        ):
+            out.append(item)
+    return out
+
+
+def _unwaived_hygiene_reasons(items: list[dict[str, Any]]) -> list[str]:
+    return [
+        f"unwaived_epistemic_hygiene:{u.get('review_report', '?')}#{u.get('id', '?')} "
+        f"(Major {u.get('category', '')} finding requires epistemic resolution or human "
+        "--waive-hygiene-by sign-off)"
+        for u in items
+    ]
+
+
 @dataclass
 class FindingLink:
     """Explicitly bound `/mycelium:review` finding attached to a claim."""
@@ -460,12 +577,15 @@ class FindingLink:
     finding_hash: str | None = None
     accepted_assumption: str | None = None
     explicit_bind: bool = False
+    waived_by: str | None = None
+    waived_at: str | None = None
+    waived_finding_hash: str | None = None
     extras: dict[str, Any] = field(default_factory=dict)
 
     _KNOWN_KEYS = frozenset({
         "id", "summary", "severity", "kind", "status", "review_report", "category",
         "refutes_assumption", "resolved_note", "finding_hash", "accepted_assumption",
-        "explicit_bind",
+        "explicit_bind", "waived_by", "waived_at", "waived_finding_hash",
     })
 
     @classmethod
@@ -484,6 +604,14 @@ class FindingLink:
         status = str(d.get("status", "open")).strip().lower()
         if status not in FINDING_STATUSES:
             raise ClaimLedgerError(f"claim {claim_id} finding {fid}: invalid status {status!r}")
+        def _opt_waiver_str(key: str) -> str | None:
+            val = d.get(key)
+            if val is None or val == "":
+                return None
+            if not isinstance(val, str):
+                raise ClaimLedgerError(f"claim {claim_id} finding {fid}: {key} must be a string")
+            return val
+
         extras = {k: v for k, v in d.items() if k not in cls._KNOWN_KEYS}
         return cls(
             id=fid,
@@ -498,6 +626,9 @@ class FindingLink:
             finding_hash=str(d["finding_hash"]) if d.get("finding_hash") else None,
             accepted_assumption=str(d["accepted_assumption"]) if d.get("accepted_assumption") else None,
             explicit_bind=bool(d.get("explicit_bind", False)),
+            waived_by=_opt_waiver_str("waived_by"),
+            waived_at=_opt_waiver_str("waived_at"),
+            waived_finding_hash=_opt_waiver_str("waived_finding_hash"),
             extras=extras,
         )
 
@@ -524,11 +655,28 @@ class FindingLink:
             out["accepted_assumption"] = self.accepted_assumption
         if self.explicit_bind:
             out["explicit_bind"] = True
+        if self.waived_by:
+            out["waived_by"] = self.waived_by
+        if self.waived_at:
+            out["waived_at"] = self.waived_at
+        if self.waived_finding_hash:
+            out["waived_finding_hash"] = self.waived_finding_hash
         return out
 
     @property
     def is_blocking(self) -> bool:
         return self.kind == "epistemic" and self.status == "open"
+
+    @property
+    def is_unwaived_epistemic_hygiene(self) -> bool:
+        return (
+            self.kind == "hygiene"
+            and self.status == "open"
+            and requires_epistemic_hygiene_waiver(self.severity, self.category)
+            and not has_valid_hygiene_waiver(
+                self.waived_by, self.waived_finding_hash, self.finding_hash
+            )
+        )
 
 
 @dataclass
@@ -544,6 +692,7 @@ class Claim:
     depends_on_claims: list[str] = field(default_factory=list)
     scripts: list[str] = field(default_factory=list)
     tables: list[str] = field(default_factory=list)
+    checks: list[str] = field(default_factory=list)
     data_assets: list[str] = field(default_factory=list)
     assumptions: list[Assumption] = field(default_factory=list)
     findings: list[FindingLink] = field(default_factory=list)
@@ -597,6 +746,7 @@ class Claim:
             depends_on_claims=_require_str_list(dep.get("claims"), f"claim {cid}: depends_on.claims"),
             scripts=_require_str_list(dep.get("scripts"), f"claim {cid}: depends_on.scripts"),
             tables=_require_str_list(dep.get("tables"), f"claim {cid}: depends_on.tables"),
+            checks=_require_str_list(dep.get("checks"), f"claim {cid}: depends_on.checks"),
             data_assets=_require_str_list(dep.get("data_assets"), f"claim {cid}: depends_on.data_assets"),
             assumptions=assumptions,
             findings=findings,
@@ -627,6 +777,8 @@ class Claim:
             dep["scripts"] = list(self.scripts)
         if self.tables:
             dep["tables"] = list(self.tables)
+        if self.checks:
+            dep["checks"] = list(self.checks)
         if self.data_assets:
             dep["data_assets"] = list(self.data_assets)
         if dep:
@@ -1433,6 +1585,17 @@ def compute_claim_hash(
             table_hashes[t] = None
             missing.append(f"table:{t}")
 
+    check_hashes: dict[str, str | None] = {}
+    for chk in sorted(set(claim.checks)):
+        cp = _resolve_or_unsafe(chk, repo_root, missing)
+        if cp is None:
+            check_hashes[chk] = None
+        elif cp.is_file():
+            check_hashes[chk] = _hash_or_unreadable(cp, chk, file_cache, missing)
+        else:
+            check_hashes[chk] = None
+            missing.append(f"check:{chk}")
+
     asset_snapshot: dict[str, dict[str, Any]] = {}
     for aid in sorted(set(claim.data_assets)):
         a = ledger.data_assets[aid]
@@ -1455,7 +1618,7 @@ def compute_claim_hash(
         }
 
     up_ev = upstream_evidence_hashes if upstream_evidence_hashes is not None else upstream_hashes
-    evidence_payload = {
+    evidence_payload: dict[str, Any] = {
         "id": claim.id,
         "declared_state": claim.declared_state,
         "prose_hash": prose_hash,
@@ -1470,6 +1633,10 @@ def compute_claim_hash(
             up: up_ev.get(up) for up in sorted(set(claim.depends_on_claims))
         },
     }
+    # Omit `"checks"` when empty so existing ledgers without depends_on.checks keep
+    # byte-identical evidence_hash and cleared_hash values.
+    if check_hashes:
+        evidence_payload["checks"] = check_hashes
     evidence_hash = _sha256_text(_canonical_json(evidence_payload))
     full_payload = {
         "evidence_hash": evidence_hash,
@@ -1531,6 +1698,9 @@ class EvaluationResult:
     coverage_warnings: list[dict[str, Any]] = field(default_factory=list)
     hygiene_todos: list[dict[str, Any]] = field(default_factory=list)
     unmapped_findings: list[dict[str, Any]] = field(default_factory=list)
+    unwaived_hygiene_majors: list[dict[str, Any]] = field(default_factory=list)
+    dependency_warnings: list[dict[str, Any]] = field(default_factory=list)
+    lineage_warnings: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         counts: dict[str, int] = defaultdict(int)
@@ -1546,6 +1716,9 @@ class EvaluationResult:
             "coverage_warnings": self.coverage_warnings,
             "hygiene_todos": self.hygiene_todos,
             "unmapped_findings": self.unmapped_findings,
+            "unwaived_hygiene_majors": self.unwaived_hygiene_majors,
+            "dependency_warnings": self.dependency_warnings,
+            "lineage_warnings": self.lineage_warnings,
         }
 
 
@@ -1555,7 +1728,953 @@ _OWN_BAD_PREMISE_PREFIXES = (
     "flagged_data_asset:",
     "open_blocker:",
     "stale_contingent_finding:",
+    "unwaived_epistemic_hygiene:",
 )
+
+
+# ---------------------------------------------------------------------------
+# Non-blocking missing-edge floor: Python AST local imports + observed lineage
+# ---------------------------------------------------------------------------
+
+
+def _normalize_repo_rel_posix(raw: str) -> str | None:
+    """Normalize a repo-relative POSIX path, returning None if absolute, empty, or escaping."""
+    if not raw or "\x00" in raw or "<v>" in raw or "://" in raw:
+        return None
+    norm = raw.replace("\\", "/")
+    if norm.startswith("/"):
+        return None
+    parts = [p for p in norm.split("/") if p and p != "."]
+    if not parts or any(p == ".." for p in parts):
+        return None
+    return "/".join(parts)
+
+
+def _is_ignored_lineage_path(rel_posix: str) -> bool:
+    return any(rel_posix.startswith(prefix) for prefix in _LINEAGE_IGNORED_PREFIXES)
+
+
+def _is_existing_contained_regular_file(rel_posix: str, repo_root: Path) -> Path | None:
+    """Return resolved Path iff `rel_posix` is a contained non-symlink regular file."""
+    try:
+        target = _resolve_contained_path(rel_posix, repo_root)
+    except (UnsafePathError, ClaimLedgerError):
+        return None
+    try:
+        st = os.stat(target, follow_symlinks=False)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return target
+
+
+def _transitive_claim_coverage(
+    claim: Claim, ledger: ClaimLedger
+) -> tuple[set[str], set[str]]:
+    """Return `(covered_code, covered_all)` repo-relative POSIX paths across `claim` and ancestors."""
+    cmap = ledger.claim_map()
+    visited: set[str] = set()
+    stack = [claim.id]
+    code_paths: set[str] = set()
+    all_paths: set[str] = set()
+    while stack:
+        cid = stack.pop()
+        if cid in visited or cid not in cmap:
+            continue
+        visited.add(cid)
+        cur = cmap[cid]
+        for raw in (*cur.scripts, *cur.checks):
+            norm = _normalize_repo_rel_posix(raw)
+            if norm:
+                code_paths.add(norm)
+                all_paths.add(norm)
+        for raw in cur.tables:
+            norm = _normalize_repo_rel_posix(raw)
+            if norm:
+                all_paths.add(norm)
+        if cur.report:
+            norm = _normalize_repo_rel_posix(cur.report)
+            if norm:
+                all_paths.add(norm)
+        for aid in cur.data_assets:
+            asset = ledger.data_assets.get(aid)
+            if asset and asset.path:
+                norm = _normalize_repo_rel_posix(asset.path)
+                if norm:
+                    all_paths.add(norm)
+        stack.extend(cur.depends_on_claims)
+    return code_paths, all_paths
+
+
+def _is_type_checking_guard(test: ast.expr) -> bool:
+    if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
+        return True
+    if (
+        isinstance(test, ast.Attribute)
+        and test.attr == "TYPE_CHECKING"
+        and isinstance(test.value, ast.Name)
+        and test.value.id == "typing"
+    ):
+        return True
+    return False
+
+
+def _collect_binding_names(target: ast.AST, out: set[str]) -> None:
+    if isinstance(target, ast.Name):
+        out.add(target.id)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            _collect_binding_names(elt, out)
+    elif isinstance(target, ast.Starred):
+        _collect_binding_names(target.value, out)
+
+
+def _extract_python_imports(
+    script_abs: Path,
+    *,
+    ast_cache: dict[Path, list[tuple[int, str | None, list[str], bool]]],
+) -> list[tuple[int, str | None, list[str], bool]]:
+    """Parse `script_abs` with `ast` (iteratively) and return `(level, module, names, is_dynamic)` tuples."""
+    if script_abs in ast_cache:
+        return ast_cache[script_abs]
+    try:
+        source = _read_regular_utf8(script_abs, "python script")
+        tree = ast.parse(source, filename=str(script_abs))
+    except (ClaimLedgerError, SyntaxError, ValueError, OSError, RecursionError):
+        ast_cache[script_abs] = []
+        return []
+
+    imports: list[tuple[int, str | None, list[str], bool]] = []
+    importlib_aliases: set[str] = set()
+    import_module_aliases: set[str] = set()
+    rebound_names: set[str] = set()
+    dynamic_calls: list[ast.Call] = []
+
+    stack: list[ast.AST] = [tree]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.If) and _is_type_checking_guard(node.test):
+            for stmt in reversed(node.orelse):
+                stack.append(stmt)
+            continue
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imports.append((0, alias.name, [], False))
+                if alias.name == "importlib":
+                    importlib_aliases.add(alias.asname or "importlib")
+            continue
+        if isinstance(node, ast.ImportFrom):
+            names = [a.name for a in node.names if a.name != "*"]
+            imports.append((node.level, node.module, names, False))
+            if node.level == 0 and node.module == "importlib":
+                for alias in node.names:
+                    if alias.name == "import_module":
+                        import_module_aliases.add(alias.asname or "import_module")
+            continue
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            rebound_names.add(node.name)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for arg in (
+                    *node.args.posonlyargs,
+                    *node.args.args,
+                    *node.args.kwonlyargs,
+                    *([node.args.vararg] if node.args.vararg else []),
+                    *([node.args.kwarg] if node.args.kwarg else []),
+                ):
+                    rebound_names.add(arg.arg)
+        elif isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                _collect_binding_names(tgt, rebound_names)
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+            _collect_binding_names(node.target, rebound_names)
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            _collect_binding_names(node.target, rebound_names)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    _collect_binding_names(item.optional_vars, rebound_names)
+        elif isinstance(node, ast.ExceptHandler):
+            if node.name:
+                rebound_names.add(node.name)
+        elif isinstance(node, ast.NamedExpr):
+            _collect_binding_names(node.target, rebound_names)
+        elif isinstance(node, ast.Call):
+            dynamic_calls.append(node)
+        children = list(ast.iter_child_nodes(node))
+        for child in reversed(children):
+            stack.append(child)
+
+    valid_importlib = importlib_aliases - rebound_names
+    valid_import_module = import_module_aliases - rebound_names
+    for call in dynamic_calls:
+        is_target = False
+        if (
+            isinstance(call.func, ast.Attribute)
+            and call.func.attr == "import_module"
+            and isinstance(call.func.value, ast.Name)
+            and call.func.value.id in valid_importlib
+        ):
+            is_target = True
+        elif isinstance(call.func, ast.Name) and call.func.id in valid_import_module:
+            is_target = True
+        if not is_target:
+            continue
+        if len(call.args) > 2:
+            continue
+        kw_map: dict[str, ast.expr] = {}
+        bad_kw = False
+        for kw in call.keywords:
+            if kw.arg not in ("name", "package") or kw.arg in kw_map:
+                bad_kw = True
+                break
+            kw_map[kw.arg] = kw.value
+        if bad_kw:
+            continue
+        name_node = call.args[0] if len(call.args) >= 1 else kw_map.get("name")
+        pkg_node = call.args[1] if len(call.args) >= 2 else kw_map.get("package")
+        if name_node is None or not (
+            isinstance(name_node, ast.Constant) and isinstance(name_node.value, str)
+        ):
+            continue
+        raw_mod = name_node.value.strip()
+        if not raw_mod:
+            continue
+        if not raw_mod.startswith("."):
+            imports.append((0, raw_mod, [], True))
+            continue
+        dots = len(raw_mod) - len(raw_mod.lstrip("."))
+        rem = raw_mod[dots:]
+        if isinstance(pkg_node, ast.Name) and pkg_node.id == "__package__":
+            imports.append((dots, rem or None, [], True))
+        elif isinstance(pkg_node, ast.Constant) and isinstance(pkg_node.value, str) and pkg_node.value.strip():
+            pkg_parts = pkg_node.value.strip().split(".")
+            climb = dots - 1
+            if climb < len(pkg_parts):
+                base_parts = pkg_parts[: len(pkg_parts) - climb] if climb > 0 else pkg_parts
+                full_mod = ".".join((*base_parts, *(rem.split(".") if rem else ())))
+                if full_mod:
+                    imports.append((0, full_mod, [], True))
+
+    ast_cache[script_abs] = imports
+    return imports
+
+
+def _is_nonempty_init_file(init_abs: Path, init_cache: dict[Path, bool]) -> bool:
+    """Return True if `__init__.py` contains statements beyond an optional module docstring."""
+    if init_abs in init_cache:
+        return init_cache[init_abs]
+    try:
+        source = _read_regular_utf8(init_abs, "package init")
+        if not source.strip():
+            init_cache[init_abs] = False
+            return False
+        tree = ast.parse(source, filename=str(init_abs))
+    except (ClaimLedgerError, SyntaxError, ValueError, OSError, RecursionError):
+        init_cache[init_abs] = False
+        return False
+    body = list(tree.body)
+    if (
+        body
+        and isinstance(body[0], ast.Expr)
+        and isinstance(body[0].value, ast.Constant)
+        and isinstance(body[0].value.value, str)
+    ):
+        body = body[1:]
+    res = len(body) > 0
+    init_cache[init_abs] = res
+    return res
+
+
+def _resolve_module_files_under_root(
+    search_root: Path,
+    mod_name: str,
+    repo_root: Path,
+    init_cache: dict[Path, bool],
+) -> list[str]:
+    """Resolve dotted `mod_name` under `search_root` to contained repo-relative `.py` paths.
+
+    Returns the resolved module file (or nonempty `__init__.py`) plus any nonempty
+    ancestor package `__init__.py` initializers that Python executes when loading it.
+    """
+    parts = mod_name.split(".")
+    if not parts or any(not p or p in (".", "..") or "/" in p or "\\" in p for p in parts):
+        return []
+    try:
+        base_rel = search_root.relative_to(repo_root)
+    except ValueError:
+        return []
+
+    target_norm: str | None = None
+    py_rel = (base_rel / Path(*parts[:-1]) / f"{parts[-1]}.py").as_posix()
+    py_norm = _normalize_repo_rel_posix(py_rel)
+    if py_norm and _is_existing_contained_regular_file(py_norm, repo_root) is not None:
+        target_norm = py_norm
+    else:
+        init_rel = (base_rel / Path(*parts) / "__init__.py").as_posix()
+        init_norm = _normalize_repo_rel_posix(init_rel)
+        if init_norm:
+            init_abs = _is_existing_contained_regular_file(init_norm, repo_root)
+            if init_abs is not None and _is_nonempty_init_file(init_abs, init_cache):
+                target_norm = init_norm
+    if target_norm is None:
+        return []
+
+    resolved_files: list[str] = [target_norm]
+    for depth in range(1, len(parts)):
+        anc_rel = (base_rel / Path(*parts[:depth]) / "__init__.py").as_posix()
+        anc_norm = _normalize_repo_rel_posix(anc_rel)
+        if anc_norm and anc_norm not in resolved_files:
+            anc_abs = _is_existing_contained_regular_file(anc_norm, repo_root)
+            if anc_abs is not None and _is_nonempty_init_file(anc_abs, init_cache):
+                resolved_files.append(anc_norm)
+    return resolved_files
+
+
+def _python_search_roots(
+    script_abs: Path,
+    repo_root: Path,
+    extra_dirs: list[Path],
+) -> list[Path]:
+    """Build deterministic, contained search roots for local Python module lookup."""
+    roots: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(d: Path) -> None:
+        if d in seen:
+            return
+        try:
+            d.relative_to(repo_root)
+        except ValueError:
+            return
+        if d.is_symlink() or not d.is_dir():
+            return
+        seen.add(d)
+        roots.append(d)
+
+    cur = script_abs.parent
+    _add(cur)
+    # Climb package directories while `__init__.py` exists, adding the enclosing parent.
+    while cur != repo_root:
+        init_file = cur / "__init__.py"
+        if init_file.is_symlink() or not init_file.is_file():
+            break
+        parent = cur.parent
+        _add(parent)
+        cur = parent
+    for d in extra_dirs:
+        _add(d)
+    _add(repo_root)
+    src_dir = repo_root / "src"
+    if not src_dir.is_symlink() and src_dir.is_dir():
+        _add(src_dir)
+    return roots
+
+
+def _scan_python_local_imports(
+    ledger: ClaimLedger,
+    repo_root: Path,
+    order: list[str],
+) -> list[dict[str, Any]]:
+    """Warn when a claim's declared `.py` scripts/checks import undeclared in-repo `.py` modules."""
+    cmap = ledger.claim_map()
+    ast_cache: dict[Path, list[tuple[int, str | None, list[str], bool]]] = {}
+    init_cache: dict[Path, bool] = {}
+    stdlib_names: frozenset[str] = frozenset(getattr(sys, "stdlib_module_names", frozenset()))
+    warnings: list[dict[str, Any]] = []
+    warnings_by_edge: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def _record_import_warning(cid: str, source_rel: str, target_rel: str, mod_name: str) -> None:
+        key = (cid, target_rel)
+        existing = warnings_by_edge.get(key)
+        if existing is not None:
+            if source_rel not in existing["sources"]:
+                existing["sources"].append(source_rel)
+                existing["message"] = (
+                    f"{', '.join(existing['sources'])} import local module {target_rel} ({existing['module']}), "
+                    f"which is not in {cid} depends_on.scripts"
+                )
+            return
+        entry = {
+            "claim_id": cid,
+            "kind": "undeclared_local_import",
+            "source": source_rel,
+            "sources": [source_rel],
+            "target": target_rel,
+            "module": mod_name,
+            "message": (
+                f"{source_rel} imports local module {target_rel} ({mod_name}), "
+                f"which is not in {cid} depends_on.scripts"
+            ),
+        }
+        warnings_by_edge[key] = entry
+        warnings.append(entry)
+
+    for cid in order:
+        claim = cmap[cid]
+        covered_code, _ = _transitive_claim_coverage(claim, ledger)
+        script_parent_dirs: list[Path] = []
+        for s in claim.scripts:
+            sn = _normalize_repo_rel_posix(s)
+            if sn:
+                sp = _is_existing_contained_regular_file(sn, repo_root)
+                if sp is not None and sp.parent not in script_parent_dirs:
+                    script_parent_dirs.append(sp.parent)
+
+        code_entries: list[tuple[str, bool]] = [
+            *((s, False) for s in sorted(set(claim.scripts))),
+            *((chk, True) for chk in sorted(set(claim.checks))),
+        ]
+        for raw_rel, is_check in code_entries:
+            norm_rel = _normalize_repo_rel_posix(raw_rel)
+            if not norm_rel or not norm_rel.endswith(".py"):
+                continue
+            script_abs = _is_existing_contained_regular_file(norm_rel, repo_root)
+            if script_abs is None:
+                continue
+            imports = _extract_python_imports(script_abs, ast_cache=ast_cache)
+            if not imports:
+                continue
+            search_roots = _python_search_roots(
+                script_abs,
+                repo_root,
+                script_parent_dirs if is_check else [],
+            )
+
+            for level, module, names, _is_dyn in imports:
+                candidates: list[tuple[str, list[Path]]] = []
+                if level > 0:
+                    base = script_abs.parent
+                    ok = True
+                    for _ in range(level - 1):
+                        if base == repo_root or base.parent == base:
+                            ok = False
+                            break
+                        base = base.parent
+                    if not ok:
+                        continue
+                    try:
+                        base.relative_to(repo_root)
+                    except ValueError:
+                        continue
+                    # Relative imports execute enclosing package `__init__.py` initializers
+                    # from the script's package up through its enclosing package chain.
+                    pkg_cur = script_abs.parent
+                    while pkg_cur != repo_root:
+                        try:
+                            pkg_rel = (pkg_cur.relative_to(repo_root) / "__init__.py").as_posix()
+                        except ValueError:
+                            break
+                        pkg_norm = _normalize_repo_rel_posix(pkg_rel)
+                        pkg_init = (
+                            _is_existing_contained_regular_file(pkg_norm, repo_root)
+                            if pkg_norm
+                            else None
+                        )
+                        if pkg_init is None:
+                            break
+                        if (
+                            pkg_norm
+                            and pkg_norm != norm_rel
+                            and pkg_norm not in covered_code
+                            and not _is_ignored_lineage_path(pkg_norm)
+                            and _is_nonempty_init_file(pkg_init, init_cache)
+                        ):
+                            _record_import_warning(
+                                cid, norm_rel, pkg_norm, f"{'.' * level}{module or ''}"
+                            )
+                        pkg_cur = pkg_cur.parent
+                    if module:
+                        for name in names:
+                            candidates.append((f"{module}.{name}", [base]))
+                        candidates.append((module, [base]))
+                    else:
+                        for name in names:
+                            candidates.append((name, [base]))
+                else:
+                    if not module:
+                        continue
+                    top = module.split(".", 1)[0]
+                    if top in stdlib_names:
+                        continue
+                    # For `from pkg import a, b`, resolve submodules `pkg.a`, `pkg.b` first;
+                    # only also check `pkg` (`pkg/__init__.py`) if at least one name did not
+                    # resolve as a submodule (or for bare `import pkg` / `from pkg import *`).
+                    has_unresolved_name = not names
+                    if names:
+                        for name in names:
+                            sub_mod = f"{module}.{name}"
+                            matched_sub = False
+                            for sroot in search_roots:
+                                found_list = _resolve_module_files_under_root(
+                                    sroot, sub_mod, repo_root, init_cache
+                                )
+                                if found_list:
+                                    matched_sub = True
+                                    for found in found_list:
+                                        if found != norm_rel and found not in covered_code and not _is_ignored_lineage_path(found):
+                                            _record_import_warning(cid, norm_rel, found, sub_mod)
+                                    break
+                            if not matched_sub:
+                                has_unresolved_name = True
+                    if has_unresolved_name:
+                        candidates.append((module, search_roots))
+
+                for mod_name, sroots in candidates:
+                    resolved_list: list[str] = []
+                    for sroot in sroots:
+                        resolved_list = _resolve_module_files_under_root(
+                            sroot, mod_name, repo_root, init_cache
+                        )
+                        if resolved_list:
+                            break
+                    for resolved in resolved_list:
+                        if resolved == norm_rel or resolved in covered_code:
+                            continue
+                        if _is_ignored_lineage_path(resolved):
+                            continue
+                        _record_import_warning(cid, norm_rel, resolved, mod_name)
+    return warnings
+
+
+def _frame_lineage_path(
+    raw: Any,
+    rel: Any,
+    manifest_root: str | None,
+    repo_root: Path,
+) -> str | None:
+    """Convert a lineage manifest path into a normalized repo-relative POSIX path, or None."""
+    if isinstance(rel, str) and rel:
+        norm = _normalize_repo_rel_posix(rel)
+        if norm:
+            return norm
+    if not isinstance(raw, str) or not raw or "<v>" in raw or "://" in raw or "\x00" in raw:
+        return None
+    if not os.path.isabs(raw):
+        return _normalize_repo_rel_posix(raw)
+    lexical = os.path.normpath(raw)
+    bases: list[str] = []
+    for candidate in (manifest_root, str(repo_root)):
+        if not isinstance(candidate, str) or not candidate or "\x00" in candidate:
+            continue
+        bases.append(os.path.normpath(candidate))
+        try:
+            bases.append(os.path.realpath(candidate))
+        except (OSError, ValueError):
+            pass
+    for base in bases:
+        prefix = base.rstrip(os.sep) + os.sep
+        if lexical.startswith(prefix):
+            rel_str = lexical[len(prefix):]
+            norm = _normalize_repo_rel_posix(rel_str)
+            if norm:
+                return norm
+    return None
+
+
+def _scan_observed_lineage(
+    ledger: ClaimLedger,
+    repo_root: Path,
+    order: list[str],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Cross-check `.living/log/data-lineage/*.json` against `depends_on` and surface provenance gaps."""
+    lineage_parts = (".living", "log", "data-lineage")
+    cur_dir = repo_root
+    for part in lineage_parts:
+        cur_dir = cur_dir / part
+        if cur_dir.is_symlink():
+            return [], [{
+                "manifest": ".living/log/data-lineage",
+                "kind": "unsafe_lineage_dir",
+                "message": f"{cur_dir.relative_to(repo_root).as_posix()} is a symlink; observed lineage could not be verified",
+            }]
+        if not cur_dir.exists():
+            return [], []
+        if not cur_dir.is_dir():
+            return [], [{
+                "manifest": ".living/log/data-lineage",
+                "kind": "unsafe_lineage_dir",
+                "message": f"{cur_dir.relative_to(repo_root).as_posix()} is not a directory; observed lineage could not be verified",
+            }]
+    lineage_dir = cur_dir
+
+    cmap = ledger.claim_map()
+    coverage_by_claim: dict[str, tuple[set[str], set[str]]] = {
+        cid: _transitive_claim_coverage(cmap[cid], ledger) for cid in order
+    }
+    claims_by_table: dict[str, list[str]] = defaultdict(list)
+    claims_by_code: dict[str, list[str]] = defaultdict(list)
+    for cid in order:
+        c = cmap[cid]
+        for t in c.tables:
+            tn = _normalize_repo_rel_posix(t)
+            if tn and cid not in claims_by_table[tn]:
+                claims_by_table[tn].append(cid)
+        for s in (*c.scripts, *c.checks):
+            sn = _normalize_repo_rel_posix(s)
+            if sn and cid not in claims_by_code[sn]:
+                claims_by_code[sn].append(cid)
+
+    dep_warnings: list[dict[str, Any]] = []
+    lineage_warnings: list[dict[str, Any]] = []
+    seen_dep: set[tuple[str, str, str, str]] = set()
+
+    try:
+        entries = sorted(lineage_dir.iterdir(), key=lambda p: p.name)
+    except OSError as exc:
+        return [], [{
+            "manifest": ".living/log/data-lineage",
+            "kind": "unreadable_lineage_dir",
+            "message": f"could not list .living/log/data-lineage: {exc}",
+        }]
+
+    def _obs_call_key(rec: dict[str, Any]) -> tuple[str, str] | None:
+        oid = rec.get("observation_id")
+        if not isinstance(oid, str) or not oid:
+            return None
+        sess = rec.get("observation_session") or rec.get("host_session_id")
+        return (sess if isinstance(sess, str) else "", oid)
+
+    for entry in entries:
+        if entry.name.startswith(".") or not entry.name.endswith(".json"):
+            continue
+        manifest_rel = f".living/log/data-lineage/{entry.name}"
+        if entry.is_symlink():
+            lineage_warnings.append({
+                "manifest": manifest_rel,
+                "kind": "unsafe_manifest",
+                "message": f"{manifest_rel} is a symlink and was skipped",
+            })
+            continue
+        try:
+            raw_text = _read_regular_utf8(entry, "lineage manifest")
+            doc = json.loads(raw_text)
+        except (ClaimLedgerError, json.JSONDecodeError, OSError) as exc:
+            lineage_warnings.append({
+                "manifest": manifest_rel,
+                "kind": "unreadable_manifest",
+                "message": f"{manifest_rel} could not be parsed: {exc}",
+            })
+            continue
+        if not isinstance(doc, dict):
+            lineage_warnings.append({
+                "manifest": manifest_rel,
+                "kind": "invalid_manifest",
+                "message": f"{manifest_rel} root is not a JSON object",
+            })
+            continue
+
+        malformed_fields: list[str] = []
+        raw_root = doc.get("repo_root")
+        if raw_root is None:
+            manifest_root: str | None = None
+        elif isinstance(raw_root, str) and "\x00" not in raw_root:
+            manifest_root = raw_root
+        else:
+            manifest_root = None
+            malformed_fields.append("repo_root")
+        session_id = doc.get("session_id") if isinstance(doc.get("session_id"), str) else entry.stem
+
+        raw_obs = doc.get("observations")
+        obs_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+        obs_by_id: dict[str, dict[str, Any]] = {}
+        if raw_obs is None:
+            pass
+        elif isinstance(raw_obs, list):
+            for idx, obs in enumerate(raw_obs):
+                if not isinstance(obs, dict):
+                    malformed_fields.append(f"observations[{idx}]")
+                    continue
+                oid = obs.get("observation_id")
+                if isinstance(oid, str) and oid:
+                    ok = _obs_call_key(obs)
+                    if ok is not None:
+                        obs_by_key[ok] = obs
+                    obs_by_id[oid] = obs
+                changes = obs.get("changes")
+                if changes is not None and not isinstance(changes, dict):
+                    malformed_fields.append(f"observations[{idx}].changes")
+                elif isinstance(changes, dict):
+                    for ch_kind in ("created", "modified"):
+                        ch_val = changes.get(ch_kind)
+                        if ch_val is not None and not isinstance(ch_val, list):
+                            malformed_fields.append(f"observations[{idx}].changes.{ch_kind}")
+        else:
+            malformed_fields.append("observations")
+
+        raw_actions = doc.get("actions")
+        actions_list: list[dict[str, Any]] = []
+        if raw_actions is None:
+            pass
+        elif isinstance(raw_actions, list):
+            for idx, act in enumerate(raw_actions):
+                if isinstance(act, dict):
+                    actions_list.append(act)
+                else:
+                    malformed_fields.append(f"actions[{idx}]")
+        else:
+            malformed_fields.append("actions")
+
+        # Count how many actions share each observation call so call-wide filesystem
+        # changes are never misattributed across every script in a multi-script shell call.
+        actions_per_obs: Counter[tuple[str, str]] = Counter()
+        observed_output_claimants: dict[tuple[str, str], dict[str, set[str]]] = defaultdict(
+            lambda: defaultdict(set)
+        )
+        for act in actions_list:
+            okey = _obs_call_key(act)
+            if okey is not None:
+                actions_per_obs[okey] += 1
+            s_rel = _frame_lineage_path(act.get("script"), None, manifest_root, repo_root)
+            raw_outs = act.get("outputs")
+            if okey is not None and s_rel and isinstance(raw_outs, list):
+                for rec in raw_outs:
+                    if not isinstance(rec, dict):
+                        continue
+                    if rec.get("observed_change") in ("created", "modified"):
+                        o_rel = _frame_lineage_path(
+                            rec.get("path"), rec.get("rel_path"), manifest_root, repo_root
+                        )
+                        if o_rel:
+                            observed_output_claimants[okey][o_rel].add(s_rel)
+
+        unavailable_obs = 0
+        for idx, action in enumerate(actions_list):
+            if action.get("observation_status") == "unavailable":
+                unavailable_obs += 1
+            raw_inputs = action.get("inputs")
+            if raw_inputs is not None and not isinstance(raw_inputs, list):
+                malformed_fields.append(f"actions[{idx}].inputs")
+                raw_inputs = []
+            raw_outputs = action.get("outputs")
+            if raw_outputs is not None and not isinstance(raw_outputs, list):
+                malformed_fields.append(f"actions[{idx}].outputs")
+                raw_outputs = []
+
+            script_rel = _frame_lineage_path(
+                action.get("script"), None, manifest_root, repo_root
+            )
+            if (
+                not script_rel
+                or _is_ignored_lineage_path(script_rel)
+                or _is_existing_contained_regular_file(script_rel, repo_root) is None
+            ):
+                continue
+
+            exit_code = action.get("bash_exit")
+            failed = (
+                action.get("tool_outcome") == "failure"
+                or (isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0)
+            )
+
+            if not failed:
+                okey = _obs_call_key(action)
+                obs_obj = None
+                if okey is not None:
+                    obs_obj = obs_by_key.get(okey) or obs_by_id.get(okey[1])
+                single_action_obs = okey is not None and actions_per_obs[okey] == 1
+                obs_status = obs_obj.get("status") if isinstance(obs_obj, dict) else None
+                act_obs_status = action.get("observation_status")
+                isolated_obs = (
+                    obs_status not in ("overlap", "background", "unavailable")
+                    and act_obs_status not in ("overlap", "background", "unavailable")
+                )
+
+                observed_outputs: set[str] = set()
+                inferred_outputs: set[str] = set()
+                for rec in raw_outputs or []:
+                    if not isinstance(rec, dict):
+                        continue
+                    out_rel = _frame_lineage_path(
+                        rec.get("path"), rec.get("rel_path"), manifest_root, repo_root
+                    )
+                    if not out_rel or _is_ignored_lineage_path(out_rel):
+                        continue
+                    obs_ch = rec.get("observed_change")
+                    if obs_ch in ("created", "modified"):
+                        # Only an isolated single-script call proves this script wrote the file;
+                        # multi-script calls, overlaps, and background runs stay inferred.
+                        if isolated_obs and (okey is None or single_action_obs):
+                            observed_outputs.add(out_rel)
+                        else:
+                            inferred_outputs.add(out_rel)
+                    elif obs_ch is None:
+                        # Unobserved v1/fallback or unavailable observation: report honestly as inferred.
+                        if (
+                            action.get("observation_id") is None
+                            or act_obs_status == "unavailable"
+                            or obs_status == "unavailable"
+                        ):
+                            inferred_outputs.add(out_rel)
+
+                inferred_outputs -= observed_outputs
+                for out_rel in sorted(observed_outputs):
+                    for cid in claims_by_table.get(out_rel, ()):
+                        covered_code, _ = coverage_by_claim[cid]
+                        if script_rel not in covered_code:
+                            key = (cid, "lineage_undeclared_producer", out_rel, script_rel)
+                            if key not in seen_dep:
+                                seen_dep.add(key)
+                                dep_warnings.append({
+                                    "claim_id": cid,
+                                    "kind": "lineage_undeclared_producer",
+                                    "evidence": "observed",
+                                    "source": out_rel,
+                                    "target": script_rel,
+                                    "manifest": manifest_rel,
+                                    "message": (
+                                        f"observed lineage ({manifest_rel}) shows {script_rel} wrote "
+                                        f"{out_rel}, but {script_rel} is not in {cid} depends_on.scripts"
+                                    ),
+                                })
+                for out_rel in sorted(inferred_outputs):
+                    for cid in claims_by_table.get(out_rel, ()):
+                        covered_code, _ = coverage_by_claim[cid]
+                        if script_rel not in covered_code:
+                            key = (cid, "lineage_inferred_producer", out_rel, script_rel)
+                            if key not in seen_dep:
+                                seen_dep.add(key)
+                                dep_warnings.append({
+                                    "claim_id": cid,
+                                    "kind": "lineage_inferred_producer",
+                                    "evidence": "inferred",
+                                    "source": out_rel,
+                                    "target": script_rel,
+                                    "manifest": manifest_rel,
+                                    "message": (
+                                        f"inferred lineage ({manifest_rel}) links {script_rel} to "
+                                        f"output {out_rel} (unverified by filesystem observation), "
+                                        f"and {script_rel} is not in {cid} depends_on.scripts"
+                                    ),
+                                })
+
+            target_claims = claims_by_code.get(script_rel, ())
+            if target_claims:
+                for rec in raw_inputs or []:
+                    if not isinstance(rec, dict):
+                        continue
+                    in_rel = _frame_lineage_path(
+                        rec.get("path"), rec.get("rel_path"), manifest_root, repo_root
+                    )
+                    if (
+                        not in_rel
+                        or in_rel == script_rel
+                        or _is_ignored_lineage_path(in_rel)
+                        or _is_existing_contained_regular_file(in_rel, repo_root) is None
+                    ):
+                        continue
+                    for cid in target_claims:
+                        _, covered_all = coverage_by_claim[cid]
+                        if in_rel not in covered_all:
+                            key = (cid, "lineage_undeclared_input", script_rel, in_rel)
+                            if key not in seen_dep:
+                                seen_dep.add(key)
+                                dep_warnings.append({
+                                    "claim_id": cid,
+                                    "kind": "lineage_undeclared_input",
+                                    "evidence": "inferred",
+                                    "source": script_rel,
+                                    "target": in_rel,
+                                    "manifest": manifest_rel,
+                                    "message": (
+                                        f"inferred lineage ({manifest_rel}) lists {in_rel} as a possible "
+                                        f"input to {script_rel}, which is not declared in {cid} depends_on"
+                                    ),
+                                })
+
+        raw_data_cmds = doc.get("data_commands")
+        if raw_data_cmds is not None:
+            if isinstance(raw_data_cmds, list):
+                for idx, dcmd in enumerate(raw_data_cmds):
+                    if not isinstance(dcmd, dict):
+                        malformed_fields.append(f"data_commands[{idx}]")
+                        continue
+                    if dcmd.get("observation_status") == "unavailable":
+                        unavailable_obs += 1
+            else:
+                malformed_fields.append("data_commands")
+
+        raw_skipped = doc.get("skipped")
+        if raw_skipped is not None and not isinstance(raw_skipped, list):
+            malformed_fields.append("skipped")
+            skipped_list: list[Any] = []
+        else:
+            skipped_list = raw_skipped or []
+
+        raw_summary = doc.get("summary")
+        if raw_summary is not None and not isinstance(raw_summary, dict):
+            malformed_fields.append("summary")
+            summary: dict[str, Any] = {}
+        else:
+            summary = raw_summary or {}
+            if summary.get("observations_missing") is not None and not isinstance(
+                summary.get("observations_missing"), list
+            ):
+                malformed_fields.append("summary.observations_missing")
+            if summary.get("unresolved_calls") is not None and not isinstance(
+                summary.get("unresolved_calls"), list
+            ):
+                malformed_fields.append("summary.unresolved_calls")
+            if summary.get("skipped_count") is not None and (
+                not isinstance(summary.get("skipped_count"), int)
+                or isinstance(summary.get("skipped_count"), bool)
+            ):
+                malformed_fields.append("summary.skipped_count")
+
+        if malformed_fields:
+            lineage_warnings.append({
+                "manifest": manifest_rel,
+                "session_id": session_id,
+                "kind": "invalid_manifest",
+                "malformed_fields": sorted(set(malformed_fields)),
+                "message": (
+                    f"{manifest_rel} has malformed field(s): "
+                    + ", ".join(sorted(set(malformed_fields)))
+                ),
+            })
+
+        skipped_count = len(skipped_list)
+        if not skipped_count and isinstance(summary.get("skipped_count"), int) and not isinstance(summary.get("skipped_count"), bool):
+            skipped_count = summary["skipped_count"]
+        skip_reasons = sorted({
+            str(s.get("skip_reason") or "unknown")
+            for s in skipped_list
+            if isinstance(s, dict)
+        })
+        obs_missing = (
+            len(summary["observations_missing"])
+            if isinstance(summary.get("observations_missing"), list)
+            else 0
+        )
+        unresolved_calls = (
+            len(summary["unresolved_calls"])
+            if isinstance(summary.get("unresolved_calls"), list)
+            else 0
+        )
+        if skipped_count or unavailable_obs or obs_missing or unresolved_calls:
+            parts: list[str] = []
+            if skipped_count:
+                reason_tag = f" ({', '.join(skip_reasons)})" if skip_reasons else ""
+                parts.append(f"{skipped_count} skipped command(s){reason_tag}")
+            if unavailable_obs:
+                parts.append(f"{unavailable_obs} unavailable observation(s)")
+            if obs_missing:
+                parts.append(f"{obs_missing} missing observation(s)")
+            if unresolved_calls:
+                parts.append(f"{unresolved_calls} unresolved call(s)")
+            lineage_warnings.append({
+                "manifest": manifest_rel,
+                "session_id": session_id,
+                "kind": "lineage_gap",
+                "skipped_count": skipped_count,
+                "skip_reasons": skip_reasons,
+                "unavailable_observations": unavailable_obs,
+                "observations_missing": obs_missing,
+                "unresolved_calls": unresolved_calls,
+                "message": f"{manifest_rel}: " + "; ".join(parts),
+            })
+
+    return dep_warnings, lineage_warnings
 
 
 def evaluate_ledger(
@@ -1564,6 +2683,7 @@ def evaluate_ledger(
     *,
     _file_cache: dict[Path, str] | None = None,
     _report_cache: dict[Path, list[tuple[str, bool]]] | None = None,
+    _include_advisories: bool = True,
 ) -> EvaluationResult:
     """Deterministically evaluate claim states, hashes, DAG propagation, and report coverage."""
     root = Path(os.path.abspath(repo_root))
@@ -1613,16 +2733,23 @@ def evaluate_ledger(
         amap = {a.id: a for a in c.assumptions}
         open_blockers: list[str] = []
         stale_contingent_findings: list[str] = []
+        unwaived_hygiene_findings: dict[str, str] = {}
         for f in c.findings:
             if f.is_blocking:
                 open_blockers.append(f.id)
+            elif f.is_unwaived_epistemic_hygiene:
+                open_blockers.append(f.id)
+                unwaived_hygiene_findings[f.id] = f.category or "epistemic"
             elif f.kind == "epistemic" and f.status == "accepted_contingent":
                 linked = amap.get(f.accepted_assumption or "")
                 if linked is None or not linked.is_accepted or f.refutes_assumption == linked.id:
                     open_blockers.append(f.id)
                     stale_contingent_findings.append(f.id)
 
-        hygiene_items = [f.id for f in c.findings if f.kind == "hygiene" and f.status == "open"]
+        hygiene_items = [
+            f.id for f in c.findings
+            if f.kind == "hygiene" and f.status == "open" and f.id not in unwaived_hygiene_findings
+        ]
         flagged_assets = [aid for aid in c.data_assets if ledger.data_assets[aid].status == "flagged"]
         unaccepted = [a for a in c.assumptions if not a.is_accepted]
         accepted = [a for a in c.assumptions if a.is_accepted]
@@ -1647,6 +2774,12 @@ def evaluate_ledger(
         for fid in open_blockers:
             if fid in stale_contingent_findings:
                 reasons.append(f"stale_contingent_finding:{fid} (requires valid human-accepted assumption)")
+            elif fid in unwaived_hygiene_findings:
+                reasons.append(
+                    f"unwaived_epistemic_hygiene:{fid} "
+                    f"(Major {unwaived_hygiene_findings[fid]} finding requires epistemic resolution "
+                    "or human --waive-hygiene-by sign-off)"
+                )
             else:
                 reasons.append(f"open_blocker:{fid}")
         for a in unaccepted:
@@ -1761,6 +2894,13 @@ def evaluate_ledger(
             "report_hashes": report_hashes,
         })
     )
+    dep_warnings: list[dict[str, Any]] = []
+    lineage_warnings: list[dict[str, Any]] = []
+    if _include_advisories:
+        dep_warnings.extend(_scan_python_local_imports(ledger, root, order))
+        lin_dep, lin_gaps = _scan_observed_lineage(ledger, root, order)
+        dep_warnings.extend(lin_dep)
+        lineage_warnings.extend(lin_gaps)
     return EvaluationResult(
         analysis=ledger.analysis,
         graph_hash=graph_hash,
@@ -1770,6 +2910,9 @@ def evaluate_ledger(
         coverage_warnings=coverage_warnings,
         hygiene_todos=list(ledger.hygiene_todos),
         unmapped_findings=[dict(u) for u in ledger.unmapped_findings],
+        unwaived_hygiene_majors=[dict(u) for u in _unwaived_hygiene_majors(ledger.hygiene_todos)],
+        dependency_warnings=dep_warnings,
+        lineage_warnings=lineage_warnings,
     )
 
 
@@ -1800,7 +2943,21 @@ def gate_crystallize(
     ev = evaluate_ledger(ledger, repo_root)
     allowed: list[dict[str, Any]] = []
     blocked: list[dict[str, Any]] = []
-    unmapped_reasons = _unmapped_reasons(ev.unmapped_findings)
+    global_blockers = (
+        _unmapped_reasons(ev.unmapped_findings)
+        + _unwaived_hygiene_reasons(ev.unwaived_hygiene_majors)
+    )
+    cmap = ledger.claim_map()
+    relevant_claims: set[str] = set()
+    stack = list(claim_ids)
+    while stack:
+        cur_id = stack.pop()
+        if cur_id in relevant_claims:
+            continue
+        relevant_claims.add(cur_id)
+        cobj = cmap.get(cur_id)
+        if cobj is not None:
+            stack.extend(cobj.depends_on_claims)
 
     for cid in claim_ids:
         if cid not in ev.claims:
@@ -1812,12 +2969,12 @@ def gate_crystallize(
             else []
         )
         bad_state = cev.effective_state in ("open", "retracted") or bool(conjecture_blockers)
-        if bad_state or unmapped_reasons:
+        if bad_state or global_blockers:
             base = (conjecture_blockers or cev.reasons or [cev.effective_state]) if bad_state else []
             blocked.append({
                 "claim_id": cid,
                 "effective_state": cev.effective_state,
-                "reasons": unmapped_reasons + base,
+                "reasons": global_blockers + base,
             })
         else:
             caveats = cev.own_assumptions + cev.inherited_assumptions
@@ -1837,10 +2994,15 @@ def gate_crystallize(
                 "exploratory": cev.effective_state == "conjecture",
                 "notes": list(cev.reasons),
             })
+    relevant_dep_warnings = [
+        w for w in ev.dependency_warnings if w.get("claim_id") in relevant_claims
+    ]
     return {
         "eligible": len(blocked) == 0,
         "allowed": allowed,
         "blocked": blocked,
+        "dependency_warnings": relevant_dep_warnings,
+        "lineage_warnings": ev.lineage_warnings,
         "graph_hash": ev.graph_hash,
     }
 
@@ -1913,6 +3075,9 @@ def plan_review(
         "recommended_command": cmd,
         "priority_reasons": reasons,
         "unmapped_findings": ev.unmapped_findings,
+        "unwaived_hygiene_majors": ev.unwaived_hygiene_majors,
+        "dependency_warnings": ev.dependency_warnings,
+        "lineage_warnings": ev.lineage_warnings,
         "graph_hash": ev.graph_hash,
         "full_snapshot_hash": ev.full_snapshot_hash,
     }
@@ -1939,6 +3104,107 @@ def _clean_tally_cell(value: str) -> str:
     return value.strip().replace("**", "")
 
 
+@dataclass
+class _ReviewReportMeta:
+    snapshot: str | None = None
+    scope: str | None = None
+    subagents_run: str | None = None
+    has_empirical_category: bool = False
+    empirical_finding_count: int = 0
+
+
+def _check_full_review_eligibility(
+    meta: _ReviewReportMeta,
+    *,
+    ledger_analysis: str = "",
+) -> str | None:
+    """Return None when `meta` documents an unscoped full specialist review covering this ledger."""
+    if not meta.scope:
+        return (
+            "incomplete_full_review:missing_scope_header "
+            "(report header must declare an unscoped '**Scope**: ...' line to record --full)"
+        )
+    if _SCOPED_SCOPE_RE.search(meta.scope):
+        return (
+            "incomplete_full_review:report_scope_is_scoped "
+            "(rerun ingest-review without --full for scoped/focused passes)"
+        )
+    if _DIFF_SCOPE_RE.search(meta.scope):
+        return (
+            "incomplete_full_review:incremental_diff_scope "
+            "(diff/commit/PR/working-tree reviews do not certify a full whole-analysis pass; "
+            "rerun ingest-review without --full)"
+        )
+    covers_whole_repo = bool(_WHOLE_REPO_SCOPE_RE.search(meta.scope))
+    covers_whole_analysis = bool(_WHOLE_ANALYSIS_SCOPE_RE.search(meta.scope))
+    target = ledger_analysis.strip()
+    if target:
+        target_rx = re.sub(r"[-_]+", "[-_]", re.escape(target))
+        names_target = bool(
+            re.search(
+                rf"(?:(?<![A-Za-z0-9_/-])|\banalysis/){target_rx}(?:/(?![A-Za-z0-9_.-]))?(?![A-Za-z0-9_/-])",
+                meta.scope,
+                re.IGNORECASE,
+            )
+        )
+        explicit_analysis_path = bool(
+            re.search(
+                rf"(?<![A-Za-z0-9_/-])analysis/{target_rx}(?:/(?![A-Za-z0-9_.-]))?(?![A-Za-z0-9_/-])",
+                meta.scope,
+                re.IGNORECASE,
+            )
+        )
+        if not covers_whole_repo and not (covers_whole_analysis and names_target) and not explicit_analysis_path:
+            return (
+                f"incomplete_full_review:scope_analysis_mismatch "
+                f"('**Scope**:' does not document a whole-analysis or whole-repository pass covering {target!r})"
+            )
+    elif not covers_whole_repo and not covers_whole_analysis:
+        return (
+            "incomplete_full_review:scope_not_whole_analysis "
+            "('**Scope**:' must document a whole-analysis or whole-repository pass to record --full)"
+        )
+
+    if not meta.subagents_run:
+        return (
+            "incomplete_full_review:missing_subagents_header "
+            "(report header must declare '**Sub-agents run**: <N> specialists ...' to record --full)"
+        )
+    if _SCOPED_SUBAGENTS_RE.search(meta.subagents_run):
+        return (
+            "incomplete_full_review:subagents_header_marks_scoped_review "
+            "(rerun ingest-review without --full for scoped/targeted passes)"
+        )
+    bio_na = bool(_DOC_BIO_NA_SKIP_RE.search(meta.subagents_run))
+    emp_na = meta.empirical_finding_count == 0 and bool(_DOC_EMP_NA_SKIP_RE.search(meta.subagents_run))
+    stripped_skips = _ZERO_SKIP_PHRASE_RE.sub("", meta.subagents_run)
+    stripped_skips = _DOC_BIO_NA_SKIP_RE.sub("", stripped_skips)
+    if emp_na:
+        stripped_skips = _DOC_EMP_NA_SKIP_RE.sub("", stripped_skips)
+    if _ANY_SKIP_RE.search(stripped_skips):
+        return (
+            "incomplete_full_review:specialists_skipped "
+            "(report header records skipped applicable specialist(s); rerun without --full)"
+        )
+    required = 7 if (meta.has_empirical_category and not emp_na) else 6
+    if bio_na:
+        required -= 1
+    m_cnt = _SPECIALIST_COUNT_RE.search(meta.subagents_run)
+    if not m_cnt:
+        return (
+            f"incomplete_full_review:unverified_specialist_coverage "
+            f"(header does not start with '<N> specialists' covering all {required} applicable specialists; "
+            "rerun without --full for targeted re-reviews)"
+        )
+    ran = int(m_cnt.group(1))
+    if ran < required:
+        return (
+            f"incomplete_full_review:insufficient_specialists "
+            f"({ran} < {required}; full pass requires all {required} applicable specialists)"
+        )
+    return None
+
+
 def parse_review_report(path: Path, repo_root: Path | None = None) -> list[ParsedFinding]:
     """Validate structure and parse findings from a 6- or 7-category Mycelium `/review` report."""
     findings, _ = _parse_review_report_with_meta(path, repo_root)
@@ -1947,8 +3213,8 @@ def parse_review_report(path: Path, repo_root: Path | None = None) -> list[Parse
 
 def _parse_review_report_with_meta(
     path: Path, repo_root: Path | None = None
-) -> tuple[list[ParsedFinding], str | None]:
-    """Validate structure, parse findings, and extract optional `**Claim ledger snapshot:**` header."""
+) -> tuple[list[ParsedFinding], _ReviewReportMeta]:
+    """Validate structure, parse findings, and extract header metadata outside code fences."""
     if repo_root is not None:
         target, _ = _require_contained_regular_file(path, repo_root, "review report")
     else:
@@ -1958,15 +3224,6 @@ def _parse_review_report_with_meta(
     if unclosed is not None:
         raise ClaimLedgerError(f"Invalid review report {path}: unclosed code fence at line {unclosed}")
     tagged = list(fences.mark_fenced(raw_lines))
-
-    header_snapshot: str | None = None
-    for line, is_fenced in tagged:
-        if is_fenced:
-            continue
-        ms = _SNAPSHOT_TAG_RE.search(line)
-        if ms:
-            header_snapshot = ms.group(1)
-            break
 
     tally_index = next(
         (idx for idx, (line, is_fenced) in enumerate(tagged) if not is_fenced and line == "## Finding tally"),
@@ -1984,6 +3241,52 @@ def _parse_review_report_with_meta(
         raise ClaimLedgerError(
             f"Invalid review report {path}: '## Findings' must precede '## Finding tally'"
         )
+
+    header_end = next(
+        (idx for idx, (line, is_fenced) in enumerate(tagged[:findings_index]) if not is_fenced and line.startswith("## ")),
+        findings_index,
+    )
+    header_snapshot: str | None = None
+    header_scope: str | None = None
+    header_subagents: str | None = None
+    active_header: str | None = None
+    for line, is_fenced in tagged[:header_end]:
+        if is_fenced:
+            active_header = None
+            continue
+        if header_snapshot is None:
+            ms = _SNAPSHOT_TAG_RE.search(line)
+            if ms:
+                header_snapshot = ms.group(1)
+        msc = _SCOPE_HEADER_RE.match(line)
+        if msc:
+            if header_scope is None:
+                header_scope = msc.group(1).strip()
+                active_header = "scope"
+            else:
+                active_header = None
+            continue
+        msa = _SUBAGENTS_HEADER_RE.match(line)
+        if msa:
+            if header_subagents is None:
+                header_subagents = msa.group(1).strip()
+                active_header = "subagents"
+            else:
+                active_header = None
+            continue
+        # Fold indented continuation lines belonging to multi-line Scope / Sub-agents headers.
+        if (
+            active_header is not None
+            and line.startswith((" ", "\t"))
+            and line.strip()
+            and not line.lstrip().startswith(("**", "#"))
+        ):
+            if active_header == "scope" and header_scope is not None:
+                header_scope = f"{header_scope} {line.strip()}"
+            elif active_header == "subagents" and header_subagents is not None:
+                header_subagents = f"{header_subagents} {line.strip()}"
+        else:
+            active_header = None
     extra_findings_after_tally = any(
         not is_fenced and line == "## Findings"
         for line, is_fenced in tagged[tally_index + 1:]
@@ -2187,7 +3490,17 @@ def _parse_review_report_with_meta(
                 f"Invalid review report {path}: category tally for {cat!r} {tally.get(cat)} does not match {expected}"
             )
 
-    return findings, header_snapshot
+    report_meta = _ReviewReportMeta(
+        snapshot=header_snapshot,
+        scope=header_scope,
+        subagents_run=header_subagents,
+        has_empirical_category="Empirical claims & results" in required_categories,
+        empirical_finding_count=(
+            counts[("Empirical claims & results", "Major")]
+            + counts[("Empirical claims & results", "Minor")]
+        ),
+    )
+    return findings, report_meta
 
 
 def parse_bind_specs(bind_args: list[str]) -> dict[str, tuple[list[str], str, str | None]]:
@@ -2233,6 +3546,7 @@ def _transitive_claim_artifacts(claim: Claim, ledger: ClaimLedger) -> list[str]:
             paths.add(cur.report)
         paths.update(cur.scripts)
         paths.update(cur.tables)
+        paths.update(cur.checks)
         for aid in cur.data_assets:
             a = ledger.data_assets.get(aid)
             if a and a.path:
@@ -2266,6 +3580,7 @@ def _all_ledger_artifacts(ledger: ClaimLedger) -> list[str]:
             paths.add(c.report)
         paths.update(c.scripts)
         paths.update(c.tables)
+        paths.update(c.checks)
     for a in ledger.data_assets.values():
         if a.path:
             paths.add(a.path)
@@ -2305,9 +3620,15 @@ def ingest_review(
     is_full_review: bool = False,
     reviewed_at: str | None = None,
     expected_snapshot: str | None = None,
+    hygiene_waived_by: str | None = None,
 ) -> dict[str, Any]:
     """Validate and bind findings from a Mycelium `/review` report and stamp cleared hashes."""
     root_abs = Path(os.path.abspath(repo_root))
+    waiver_signer = (
+        validate_human_signer(hygiene_waived_by, action="epistemic-hygiene waiver")
+        if hygiene_waived_by is not None
+        else None
+    )
     target_rev, rev_rel = _require_contained_regular_file(review_path, root_abs, "review report")
     rev_meta = _check_regular_file(target_rev, "review report")
     rev_mtime_ns = rev_meta.st_mtime_ns
@@ -2315,7 +3636,8 @@ def ingest_review(
     report_cache: dict[Path, list[tuple[str, bool]]] = {}
     rev_hash = _sha256_file(target_rev, file_cache)
 
-    parsed, header_snapshot = _parse_review_report_with_meta(target_rev, root_abs)
+    parsed, report_meta = _parse_review_report_with_meta(target_rev, root_abs)
+    header_snapshot = report_meta.snapshot
     if expected_snapshot and header_snapshot and expected_snapshot != header_snapshot:
         raise ClaimLedgerError(
             f"--snapshot {expected_snapshot} conflicts with review report header snapshot {header_snapshot}"
@@ -2341,26 +3663,121 @@ def ingest_review(
     mismatch_hint = " (evidence changed after the review; re-run the review, do not take a new snapshot)"
 
     bind_map = bindings or {}
-    parsed_ids = {pf.id for pf in parsed}
-    unknown_binds = sorted(set(bind_map) - parsed_ids)
+    parsed_by_id = {pf.id: pf for pf in parsed}
+    unknown_binds = sorted(set(bind_map) - set(parsed_by_id))
     if unknown_binds:
         raise ClaimLedgerError(
             f"--bind references finding(s) not present in {rev_rel}: {', '.join(unknown_binds)}"
         )
 
     cmap = ledger.claim_map()
+    clear_set = set(clear_claims or [])
+    for cid in clear_set:
+        if cid not in cmap:
+            raise ClaimLedgerError(f"--clear references unknown claim {cid!r}")
+
+    # Preflight all --bind specs before mutating the ledger.
+    for fid, (target_claims, kind, refutes) in bind_map.items():
+        pf = parsed_by_id[fid]
+        if kind == "hygiene" and requires_epistemic_hygiene_waiver(pf.severity, pf.category):
+            if waiver_signer is None:
+                raise ClaimLedgerError(
+                    f"Cannot triage Major {pf.category!r} finding {pf.id} as hygiene without "
+                    "explicit human waiver (--waive-hygiene-by \"<Human Name>\"); bind it as "
+                    f"epistemic (--bind {pf.id}=<claim>:epistemic) or obtain human sign-off"
+                )
+        for cid in target_claims:
+            if cid not in cmap:
+                raise ClaimLedgerError(f"Binding for {fid} references unknown claim {cid!r}")
+            if refutes and not any(a.id == refutes for a in cmap[cid].assumptions):
+                raise ClaimLedgerError(
+                    f"Binding for {fid} on {cid}: refutes unknown assumption {refutes!r}"
+                )
+
+    ts = reviewed_at or utc_now_iso()
     stored_by_fid: dict[str, list[tuple[str, FindingLink]]] = defaultdict(list)
     for c in ledger.claims:
         for f in c.findings:
             if f.review_report == rev_rel:
                 stored_by_fid[f.id].append((c.id, f))
 
-    attached: list[dict[str, Any]] = []
-    hygiene_added: list[dict[str, Any]] = []
-    unmapped_majors: list[dict[str, Any]] = []
     existing_hygiene_by_key = {
         (h.get("review_report"), h.get("id")): h for h in ledger.hygiene_todos
     }
+
+    def _has_existing_epistemic_hygiene_clearance(pf: ParsedFinding) -> bool:
+        prev_h = existing_hygiene_by_key.get((rev_rel, pf.id))
+        if prev_h is not None and prev_h.get("finding_hash") == pf.finding_hash:
+            if str(prev_h.get("status") or "open").strip().lower() == "resolved":
+                return True
+            if has_valid_hygiene_waiver(
+                prev_h.get("waived_by"), prev_h.get("waived_finding_hash"), pf.finding_hash
+            ):
+                return True
+        for _, f in stored_by_fid.get(pf.id, []):
+            if f.kind == "hygiene" and f.finding_hash == pf.finding_hash:
+                if f.status == "resolved" or has_valid_hygiene_waiver(
+                    f.waived_by, f.waived_finding_hash, pf.finding_hash
+                ):
+                    return True
+        return False
+
+    def _should_preserve_stored_hygiene(pf: ParsedFinding) -> bool:
+        prev_h = existing_hygiene_by_key.get((rev_rel, pf.id))
+        if prev_h is None or prev_h.get("finding_hash") != pf.finding_hash:
+            return False
+        if str(prev_h.get("status") or "open").strip().lower() == "resolved":
+            return True
+        if not bool(prev_h.get("explicit_bind")):
+            return False
+        if not requires_epistemic_hygiene_waiver(pf.severity, pf.category):
+            return True
+        return has_valid_hygiene_waiver(
+            prev_h.get("waived_by"), prev_h.get("waived_finding_hash"), pf.finding_hash
+        )
+
+    # Preflight retained bindings and inline claim IDs before mutating the ledger.
+    for pf in parsed:
+        if pf.id in bind_map:
+            continue
+        stored_links = stored_by_fid.get(pf.id, [])
+        if any(f.explicit_bind for _, f in stored_links):
+            for cid, f in stored_links:
+                if f.explicit_bind and f.refutes_assumption:
+                    if not any(a.id == f.refutes_assumption for a in cmap[cid].assumptions):
+                        raise ClaimLedgerError(
+                            f"Retained binding for {pf.id} on {cid}: refutes unknown assumption "
+                            f"{f.refutes_assumption!r} (rebind with --bind)"
+                        )
+            continue
+        if _should_preserve_stored_hygiene(pf):
+            continue
+        if pf.declared_claims or pf.declared_kind:
+            eff_kind = pf.declared_kind or ("epistemic" if pf.severity == "major" else "hygiene")
+            if (
+                eff_kind == "hygiene"
+                and requires_epistemic_hygiene_waiver(pf.severity, pf.category)
+                and not _has_existing_epistemic_hygiene_clearance(pf)
+            ):
+                eff_kind = "epistemic"
+            unknown_inline = [c for c in pf.declared_claims if c not in cmap]
+            if eff_kind == "epistemic" and unknown_inline:
+                raise ClaimLedgerError(
+                    f"Finding {pf.id} in {rev_rel} references unknown claim ID(s): {', '.join(unknown_inline)}"
+                )
+        elif stored_links:
+            for cid, f in stored_links:
+                if f.refutes_assumption and not any(
+                    a.id == f.refutes_assumption for a in cmap[cid].assumptions
+                ):
+                    raise ClaimLedgerError(
+                        f"Retained binding for {pf.id} on {cid}: refutes unknown assumption "
+                        f"{f.refutes_assumption!r} (rebind with --bind)"
+                    )
+
+    attached: list[dict[str, Any]] = []
+    hygiene_added: list[dict[str, Any]] = []
+    unmapped_majors: list[dict[str, Any]] = []
     existing_unmapped = {u["id"]: u for u in ledger.unmapped_findings if u["review_report"] == rev_rel}
     still_unmapped: list[dict[str, Any]] = []
 
@@ -2376,31 +3793,50 @@ def ingest_review(
         })
         still_unmapped.append(item)
 
+    def _drop_hygiene_todo(fid: str) -> None:
+        key = (rev_rel, fid)
+        if key in existing_hygiene_by_key:
+            ledger.hygiene_todos = [
+                h for h in ledger.hygiene_todos
+                if not (h.get("review_report") == rev_rel and h.get("id") == fid)
+            ]
+            existing_hygiene_by_key.pop(key, None)
+
     for pf in parsed:
         stored_links = stored_by_fid.get(pf.id, [])
         has_explicit_stored = any(f.explicit_bind for _, f in stored_links)
         is_explicit_now = False
+        explicit_waiver_now = False
         reconcile_superseded = False
 
         if pf.id in bind_map:
             target_claims, kind, refutes = bind_map[pf.id]
             target_specs = [(cid, kind, refutes) for cid in target_claims]
             is_explicit_now = True
+            explicit_waiver_now = waiver_signer is not None
             reconcile_superseded = True
         elif has_explicit_stored:
             # Preserve explicit --bind overrides across re-ingestion until explicitly rebound.
             target_specs = [(cid, f.kind, f.refutes_assumption) for cid, f in stored_links if f.explicit_bind]
             kind = target_specs[0][1]
             is_explicit_now = True
+        elif _should_preserve_stored_hygiene(pf):
+            # Preserve explicit targetless --bind F<n>=:hygiene (and resolved legacy targetless
+            # hygiene entries) across unchanged re-ingestion even if the report has inline tags.
+            continue
         elif pf.declared_claims or pf.declared_kind:
             kind = pf.declared_kind or ("epistemic" if pf.severity == "major" else "hygiene")
-            unknown_inline = [c for c in pf.declared_claims if c not in cmap]
-            if kind == "epistemic" and unknown_inline:
-                raise ClaimLedgerError(
-                    f"Finding {pf.id} in {rev_rel} references unknown claim ID(s): {', '.join(unknown_inline)}"
-                )
+            if (
+                kind == "hygiene"
+                and requires_epistemic_hygiene_waiver(pf.severity, pf.category)
+                and not _has_existing_epistemic_hygiene_clearance(pf)
+            ):
+                # Inline **Blocking:** no cannot silently downgrade a Major epistemic finding;
+                # waivers apply only when explicitly selected via --bind ...:hygiene.
+                kind = "epistemic"
             target_claims = [c for c in pf.declared_claims if c in cmap]
             if kind == "epistemic" and not target_claims:
+                _drop_hygiene_todo(pf.id)
                 _record_unmapped(pf)
                 continue
             target_specs = [(cid, kind, None) for cid in target_claims]
@@ -2410,7 +3846,21 @@ def ingest_review(
             kind = stored_links[0][1].kind
         else:
             prev_h = existing_hygiene_by_key.get((rev_rel, pf.id))
-            triaged_as_hygiene = prev_h is not None and prev_h.get("finding_hash") == pf.finding_hash
+            same_hash = prev_h is not None and prev_h.get("finding_hash") == pf.finding_hash
+            if same_hash and requires_epistemic_hygiene_waiver(pf.severity, pf.category):
+                prev_status = str(prev_h.get("status") or "open").strip().lower()
+                triaged_as_hygiene = (
+                    prev_status == "resolved"
+                    or has_valid_hygiene_waiver(
+                        prev_h.get("waived_by"),
+                        prev_h.get("waived_finding_hash"),
+                        pf.finding_hash,
+                    )
+                )
+            else:
+                triaged_as_hygiene = same_hash
+            if prev_h is not None and not same_hash:
+                _drop_hygiene_todo(pf.id)
             if pf.severity == "major" and not triaged_as_hygiene:
                 _record_unmapped(pf)
             continue
@@ -2428,8 +3878,9 @@ def ingest_review(
         if kind == "hygiene" and not target_specs:
             key = (rev_rel, pf.id)
             prev_h = existing_hygiene_by_key.get(key)
+            needs_waiver = requires_epistemic_hygiene_waiver(pf.severity, pf.category)
             if prev_h is None:
-                item = {
+                item: dict[str, Any] = {
                     "id": pf.id,
                     "severity": pf.severity,
                     "category": pf.category,
@@ -2438,6 +3889,12 @@ def ingest_review(
                     "status": "open",
                     "finding_hash": pf.finding_hash,
                 }
+                if is_explicit_now:
+                    item["explicit_bind"] = True
+                if needs_waiver and explicit_waiver_now and waiver_signer is not None:
+                    item["waived_by"] = waiver_signer
+                    item["waived_at"] = ts
+                    item["waived_finding_hash"] = pf.finding_hash
                 ledger.hygiene_todos.append(item)
                 existing_hygiene_by_key[key] = item
                 hygiene_added.append(item)
@@ -2447,17 +3904,36 @@ def ingest_review(
                 prev_h["summary"] = pf.title
                 prev_h["finding_hash"] = pf.finding_hash
                 prev_h["status"] = "open"
+                if is_explicit_now:
+                    prev_h["explicit_bind"] = True
+                else:
+                    prev_h.pop("explicit_bind", None)
+                if needs_waiver and explicit_waiver_now and waiver_signer is not None:
+                    prev_h["waived_by"] = waiver_signer
+                    prev_h["waived_at"] = ts
+                    prev_h["waived_finding_hash"] = pf.finding_hash
+                else:
+                    prev_h.pop("waived_by", None)
+                    prev_h.pop("waived_at", None)
+                    prev_h.pop("waived_finding_hash", None)
                 hygiene_added.append(prev_h)
+            else:
+                if is_explicit_now:
+                    prev_h["explicit_bind"] = True
+                if needs_waiver and explicit_waiver_now and waiver_signer is not None:
+                    prev_h["waived_by"] = waiver_signer
+                    prev_h["waived_at"] = ts
+                    prev_h["waived_finding_hash"] = pf.finding_hash
             continue
 
+        _drop_hygiene_todo(pf.id)
         for cid, link_kind, link_refutes in target_specs:
-            if cid not in cmap:
-                raise ClaimLedgerError(f"Binding for {pf.id} references unknown claim {cid!r}")
             claim = cmap[cid]
-            if link_refutes and not any(a.id == link_refutes for a in claim.assumptions):
-                raise ClaimLedgerError(
-                    f"Binding for {pf.id} on {cid}: refutes unknown assumption {link_refutes!r}"
-                )
+            needs_waiver = (
+                link_kind == "hygiene"
+                and requires_epistemic_hygiene_waiver(pf.severity, pf.category)
+            )
+            apply_waiver_here = needs_waiver and explicit_waiver_now and waiver_signer is not None
             existing = next(
                 (f for f in claim.findings if f.id == pf.id and f.review_report == rev_rel),
                 None,
@@ -2475,6 +3951,9 @@ def ingest_review(
                         refutes_assumption=link_refutes,
                         finding_hash=pf.finding_hash,
                         explicit_bind=is_explicit_now,
+                        waived_by=waiver_signer if apply_waiver_here else None,
+                        waived_at=ts if apply_waiver_here else None,
+                        waived_finding_hash=pf.finding_hash if apply_waiver_here else None,
                     )
                 )
             else:
@@ -2490,6 +3969,14 @@ def ingest_review(
                 existing.refutes_assumption = link_refutes
                 existing.finding_hash = pf.finding_hash
                 existing.explicit_bind = is_explicit_now
+                if apply_waiver_here:
+                    existing.waived_by = waiver_signer
+                    existing.waived_at = ts
+                    existing.waived_finding_hash = pf.finding_hash
+                elif changed or not needs_waiver:
+                    existing.waived_by = None
+                    existing.waived_at = None
+                    existing.waived_finding_hash = None
                 if changed:
                     # Reopen revised/reused finding IDs rather than inheriting old resolutions.
                     existing.status = "open"
@@ -2497,17 +3984,20 @@ def ingest_review(
                     existing.accepted_assumption = None
             attached.append({"finding_id": pf.id, "claim_id": cid, "kind": link_kind, "severity": pf.severity})
 
+    # Retire any targetless hygiene TODOs from this review whose ID disappeared from the report.
+    ledger.hygiene_todos = [
+        h for h in ledger.hygiene_todos
+        if not (h.get("review_report") == rev_rel and h.get("id") not in parsed_by_id)
+    ]
+
     # Replace this review's unmapped entries: triaged or deleted findings drop out.
     ledger.unmapped_findings = [
         u for u in ledger.unmapped_findings if u["review_report"] != rev_rel
     ] + still_unmapped
-    unmapped_block = _unmapped_reasons(ledger.unmapped_findings)
-
-    ts = reviewed_at or utc_now_iso()
-    clear_set = set(clear_claims or [])
-    for cid in clear_set:
-        if cid not in cmap:
-            raise ClaimLedgerError(f"--clear references unknown claim {cid!r}")
+    unmapped_block = (
+        _unmapped_reasons(ledger.unmapped_findings)
+        + _unwaived_hygiene_reasons(_unwaived_hygiene_majors(ledger.hygiene_todos))
+    )
 
     prior_review = ledger.ingested_reviews.get(rev_hash)
     pinned_evidence: dict[str, str] = (
@@ -2523,7 +4013,9 @@ def ingest_review(
     cleared_now: list[str] = []
     clear_skipped: list[dict[str, Any]] = []
     verified_evidence: dict[str, str] = {}
-    ev_cur = evaluate_ledger(ledger, root_abs, _file_cache=file_cache, _report_cache=report_cache)
+    ev_cur = evaluate_ledger(
+        ledger, root_abs, _file_cache=file_cache, _report_cache=report_cache, _include_advisories=False
+    )
 
     def _evidence_passes_snapshot_and_mtime(cid: str, cev: ClaimEvaluation, claim: Claim) -> str | None:
         """Return None if `cid` passes review-time snapshot + transitive mtime checks, else skip reason."""
@@ -2553,7 +4045,9 @@ def ingest_review(
             continue
         if cleared_now:
             # Reuses cached file/report digests (zero extra disk reads).
-            ev_cur = evaluate_ledger(ledger, root_abs, _file_cache=file_cache, _report_cache=report_cache)
+            ev_cur = evaluate_ledger(
+                ledger, root_abs, _file_cache=file_cache, _report_cache=report_cache, _include_advisories=False
+            )
         cev = ev_cur.claims[cid]
         claim = cmap[cid]
         freshness_err = _evidence_passes_snapshot_and_mtime(cid, cev, claim)
@@ -2589,7 +4083,9 @@ def ingest_review(
         claim.cleared_by_review_hash = rev_hash
         cleared_now.append(cid)
 
-    ev_final = evaluate_ledger(ledger, root_abs, _file_cache=file_cache, _report_cache=report_cache)
+    ev_final = evaluate_ledger(
+        ledger, root_abs, _file_cache=file_cache, _report_cache=report_cache, _include_advisories=False
+    )
 
     if prior_review is None:
         # Pin every claim whose evidence this review verifiably saw, not only the --clear
@@ -2615,10 +4111,13 @@ def ingest_review(
             if not present:
                 missing_artifacts.append(rel)
         newer_artifacts = _artifacts_newer_than(all_artifacts, root_abs, rev_mtime_ns)
+        full_hdr_err = _check_full_review_eligibility(report_meta, ledger_analysis=ledger.analysis)
         if missing_artifacts:
             full_skipped_reason = f"missing_artifacts:{','.join(missing_artifacts)}"
         elif newer_artifacts:
             full_skipped_reason = f"stale_review:artifact_modified_after_review:{','.join(newer_artifacts)}"
+        elif full_hdr_err is not None:
+            full_skipped_reason = full_hdr_err
         elif prior_review is not None:
             if pinned_full_hash is None:
                 full_skipped_reason = "missing_review_snapshot:prior_review_not_verified_for_full_pass"
@@ -2745,6 +4244,14 @@ def _cmd_check(args: argparse.Namespace) -> int:
                 print(f"             ! {r}")
         for cw in ev.coverage_warnings:
             print(f"  [coverage] {cw['report']}: untracked conclusion(s) {cw['untracked_conclusions']}")
+        for dw in ev.dependency_warnings[:10]:
+            print(f"  [dep-warning] {dw['claim_id']}: {dw['message']}")
+        if len(ev.dependency_warnings) > 10:
+            print(f"  [dep-warning] ... and {len(ev.dependency_warnings) - 10} more (use --json for full list)")
+        for lw in ev.lineage_warnings[:5]:
+            print(f"  [lineage] {lw['message']}")
+        if len(ev.lineage_warnings) > 5:
+            print(f"  [lineage] ... and {len(ev.lineage_warnings) - 5} more (use --json for full list)")
         if ev.hygiene_todos:
             print(f"  [hygiene] {len(ev.hygiene_todos)} non-blocking todo item(s)")
         for u in ev.unmapped_findings:
@@ -2752,8 +4259,14 @@ def _cmd_check(args: argparse.Namespace) -> int:
                 f"  [unmapped Major] {u['review_report']}#{u['id']}: {u.get('summary', '')} "
                 "(blocks clearing and crystallization until bound or triaged as hygiene)"
             )
+        for u in ev.unwaived_hygiene_majors:
+            print(
+                f"  [unwaived Major] {u.get('review_report', '?')}#{u.get('id', '?')}: "
+                f"{u.get('summary', '')} (Major {u.get('category', '')} requires epistemic resolution "
+                "or human --waive-hygiene-by sign-off)"
+            )
     has_open = any(c.effective_state == "open" for c in ev.claims.values())
-    return 1 if has_open or ev.unmapped_findings else 0
+    return 1 if has_open or ev.unmapped_findings or ev.unwaived_hygiene_majors else 0
 
 
 def _cmd_gate_crystallize(args: argparse.Namespace) -> int:
@@ -2772,6 +4285,14 @@ def _cmd_gate_crystallize(args: argparse.Namespace) -> int:
                 )
         for item in res["blocked"]:
             print(f"  BLOCK  {item['claim_id']} ({item['effective_state']}): {'; '.join(item['reasons'])}")
+        for dw in res.get("dependency_warnings", [])[:5]:
+            print(f"  [dep-warning] {dw['claim_id']}: {dw['message']}")
+        if len(res.get("dependency_warnings", [])) > 5:
+            print(f"  [dep-warning] ... and {len(res['dependency_warnings']) - 5} more")
+        for lw in res.get("lineage_warnings", [])[:5]:
+            print(f"  [lineage] {lw['message']}")
+        if len(res.get("lineage_warnings", [])) > 5:
+            print(f"  [lineage] ... and {len(res['lineage_warnings']) - 5} more")
     return 0 if res["eligible"] else 1
 
 
@@ -2786,7 +4307,7 @@ def _cmd_plan_review(args: argparse.Namespace) -> int:
             full_pass_threshold=args.full_threshold,
         )
         if args.write:
-            ev = evaluate_ledger(ledger, root)
+            ev = evaluate_ledger(ledger, root, _include_advisories=False)
             ledger.review_snapshots[ev.full_snapshot_hash] = {
                 "created_at": utc_now_iso(),
                 "evidence_hashes": {cid: ev.claims[cid].evidence_hash for cid in ev.topo_order},
@@ -2806,6 +4327,16 @@ def _cmd_plan_review(args: argparse.Namespace) -> int:
             print(f"  command: {plan['recommended_command']}")
         for u in plan["unmapped_findings"]:
             print(f"  [unmapped Major] {u['review_report']}#{u['id']}: {u.get('summary', '')}")
+        for u in plan.get("unwaived_hygiene_majors", []):
+            print(f"  [unwaived Major] {u.get('review_report', '?')}#{u.get('id', '?')}: {u.get('summary', '')}")
+        for dw in plan.get("dependency_warnings", [])[:5]:
+            print(f"  [dep-warning] {dw['claim_id']}: {dw['message']}")
+        if len(plan.get("dependency_warnings", [])) > 5:
+            print(f"  [dep-warning] ... and {len(plan['dependency_warnings']) - 5} more (use --json for full list)")
+        for lw in plan.get("lineage_warnings", [])[:5]:
+            print(f"  [lineage] {lw['message']}")
+        if len(plan.get("lineage_warnings", [])) > 5:
+            print(f"  [lineage] ... and {len(plan['lineage_warnings']) - 5} more (use --json for full list)")
     _print_dry_run_note(args)
     return 0
 
@@ -2827,6 +4358,7 @@ def _cmd_ingest_review(args: argparse.Namespace) -> int:
             clear_claims=clear_list,
             is_full_review=args.full,
             expected_snapshot=args.snapshot,
+            hygiene_waived_by=args.waive_hygiene_by,
         )
 
     _, summary = mutate_ledger(path, root, _op, write=args.write)
@@ -2948,6 +4480,10 @@ def main(argv: list[str] | None = None) -> int:
     p_ing.add_argument("--bind", action="append", default=[], help="F_ID=C1,C2:epistemic|hygiene[:refutes=ASSUMP_ID]")
     p_ing.add_argument("--clear", action="append", default=[], help="comma-separated claim ID(s) to clear if unblocked")
     p_ing.add_argument("--snapshot", help="review-time evidence snapshot sha256 from plan-review")
+    p_ing.add_argument(
+        "--waive-hygiene-by",
+        help="human reviewer name required to triage a Major epistemic-category finding as :hygiene",
+    )
     p_ing.add_argument("--full", action="store_true", help="record as a full top-down report-time review pass")
     p_ing.add_argument("--write", action="store_true", help="persist updated ledger atomically")
     p_ing.add_argument("--json", action="store_true")

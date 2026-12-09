@@ -15,12 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   … Do Tier 1 NOW" and ten numbered steps. It now gets where each kind of
   entry goes, the writer and registry commands, the handoff path and
   headings, the session's real start time (`git log --since=@<epoch>`,
-  read from `session-start-ts.tmp`, instead of a `<session-start>`
-  placeholder), the subagent rule, and one criterion: before the turn ends,
+  read from the session log's `started:` field, instead of a
+  `<session-start>` placeholder), the subagent rule, and one criterion: before the turn ends,
   `.living/` reflects what the work taught and the handoff covers the
   session, because the next session starts from them and Stop checks them.
   When to write is left to the agent. The core skill's "Post-Action Hook
-  Protocol" section is now the one full description; it gained the findings
+  Protocol" section (in `SKILL.md`) is now the one full description; it gained the findings
   step, and the project template no longer describes Tier 1 and Tier 2.
 - **The post-action hook writes the session log line itself.** Each proven
   analysis run appends a `### HH:MM — ran <script>` heading and an
@@ -64,6 +64,75 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   say the work is optional and not part of the current task.
 
 ### Added
+
+- **Portable Antigravity Marketplace plugin packaging and release workflow
+  (`tools/antigravity.py`, `antigravity_hooks.py`, `release-antigravity.yml`).**
+  - Added `tools/antigravity.py bundle` to build a deterministic, machine-independent
+    unified Antigravity plugin `.zip` (supporting Antigravity App, CLI `agy`, and
+    IDE in one bundle) plus an Antigravity-formatted `antigravity-marketplace.json`
+    (`source: {url, sha256}`) without modifying `.claude-plugin/marketplace.json`
+    or `.codex-plugin/plugin.json`.
+  - Added strict runtime host resolution (`--host auto` in `antigravity_hooks.py`)
+    keyed on exact, non-symlinked native brain directories, preserving per-host
+    state/lock/tool isolation and explicit-host strictness.
+  - Added portable Python 3.11+ runtime discovery (`mycelium-python.sh`),
+    `scripts/shim/python3`, and process-group-watched `PreToolUse` wrapper
+    (`mycelium-antigravity-pre-portable.sh`) with zero baked developer paths.
+  - Added a 512×512 square emblem (`assets/mycelium-logo.png`), complete
+    Antigravity `plugin.json` metadata, and omitted Codex `hooks/hooks.json`
+    from the Marketplace bundle so `agy plugin validate --strict` passes with
+    0 errors and 0 warnings.
+  - Refactored `skills/core/SKILL.md` and `skills/review/SKILL.md` to extract
+    verbose mode runbooks and report templates into `skills/core/references/`,
+    keeping every skill body well below Antigravity's 24,000-byte load limit
+    while preserving full behavior across Claude Code, Codex, and Antigravity
+    (guarded by `test_all_skills_fit_under_antigravity_body_limit`).
+  - Added `.github/workflows/release-antigravity.yml` to build, verify, and
+    attach `mycelium-<version>.zip`, `.sha256`, and `antigravity-marketplace.json`
+    when a `mycelium--v*` GitHub Release is published.
+
+- **Claim-ledger kernel hardening (`claim_ledger.py`, `validate_structure.py`,
+  `claim-ledger.md`).** Tightens three enforcement and dependency-coverage
+  boundaries while preserving 100% hash backwards compatibility with existing
+  `mycelium-claims/0.1` ledgers:
+  - **Human waiver required for epistemic Major `:hygiene` triage:** `Major`
+    findings in epistemic categories (`Empirical claims & results`,
+    `Statistics & causal inference`, `Data pipeline & leakage`,
+    `Bioinformatics`, `LLM coding antipatterns`) can no longer route to
+    `:hygiene` or downgrade via inline `**Blocking:** no` unless explicitly
+    selected with `--bind F<n>=...:hygiene` and signed off via
+    `--waive-hygiene-by "<Human Name>"`, bound to a nonempty `finding_hash`
+    (preserved across unchanged re-ingestion, invalidated on revision, and
+    validated on both ingestion and evaluation; mechanical categories
+    `Documentation & schema fidelity`, `Code quality`, Minor findings, and
+    already-resolved historical hygiene entries remain unaffected).
+  - **Header-verified `--full` passes:** `ingest-review --full` now requires
+    unfenced report header `**Scope**:` (including continuation lines, proving
+    whole-analysis or whole-repository coverage of the ledger's analysis and
+    rejecting incremental diff/PR/commit/working-tree or scoped passes) and
+    `**Sub-agents run**:` (full applicable specialist coverage, allowing
+    documented N/A `bioinformatics` / pure-software `results-and-claims`
+    self-skips while rejecting other numeric or named skips) before updating
+    `last_full_review_hash`, while still clearing dirty claims cleanly on
+    targeted re-reviews.
+  - **Executable proof obligations (`depends_on.checks`):** Claims can declare
+    test/tripwire files under `depends_on.checks`, hashed into `evidence_hash`
+    when non-empty (omitted when empty so existing ledgers keep identical
+    hashes) and covered by containment, symlink, mtime-freshness, AST-import,
+    and lineage-input checks.
+  - **Non-blocking AST & observed-lineage missing-edge warning floor:** `check`,
+    `plan-review`, and `gate-crystallize` scan declared Python `scripts`/`checks`
+    for undeclared in-repo local `.py` imports (including `importlib.import_module`
+    literals and nonempty ancestor/enclosing package `__init__.py` initializers,
+    respecting transitive upstream claim coverage, stdlib/`TYPE_CHECKING`
+    exclusions, and symlink safety) and cross-check `.living/log/data-lineage/*.json`
+    for undeclared table producers (requiring isolated `created`/`modified`
+    script-output evidence for observed warnings and labeling unobserved,
+    overlapping, background, or multi-script-ambiguous outputs as inferred),
+    inferred possible inputs of declared `scripts`/`checks`, and lineage gaps
+    (`skipped`, unavailable/missing observations across both `actions` and
+    `data_commands`, unresolved calls, or unsafe/malformed manifests) as advisory
+    `dependency_warnings` and `lineage_warnings`.
 
 - **Stop names files no declared step lists.** In a repository that chose
   Snakemake or DVC, an accepting Stop adds an advisory `DECLARED STEPS

@@ -136,6 +136,19 @@ def test_all_skills_have_codex_metadata():
         assert f"$mycelium:{skill_dir.name}" in default_prompt
 
 
+def test_all_skills_fit_under_antigravity_body_limit():
+    # Antigravity silently truncates SKILL.md bodies past 24,000 bytes. Keep
+    # raw bodies <= 21,500 bytes so host-adapter headers (~1.4 KB) never push a
+    # packaged skill over the 24,000-byte ceiling.
+    oversized = []
+    for skill_md in sorted((PLUGIN_ROOT / "skills").glob("*/SKILL.md")):
+        _, _, body = skill_md.read_text(encoding="utf-8").split("---", 2)
+        size = len(body.encode("utf-8"))
+        if size > 21_500:
+            oversized.append((skill_md.parent.name, size))
+    assert oversized == [], f"SKILL.md bodies exceed 21,500-byte budget: {oversized}"
+
+
 def test_development_skills_encode_cross_host_regression_workflow():
     develop = " ".join(
         (PLUGIN_ROOT / "skills" / "develop" / "SKILL.md").read_text().split()

@@ -871,3 +871,24 @@ def test_cyclic_symlinked_and_agent_signed_claim_ledgers_are_errors(tmp_path: Pa
     res_utf8 = _claim_ledger_result(t_utf8)
     assert len(res_utf8.errors) == 1
     assert "utf-8" in res_utf8.errors[0].lower()
+
+    # Agent-waived epistemic hygiene Major -> error
+    t_waive = _living(
+        tmp_path / "waive",
+        claims_json=json.dumps({
+            "schema_version": "mycelium-claims/0.1",
+            "claims": [],
+            "hygiene_todos": [{
+                "id": "F1",
+                "severity": "major",
+                "category": "Statistics & causal inference",
+                "summary": "Smuggled major",
+                "review_report": ".living/outputs/reviews/r1.md",
+                "status": "open",
+                "waived_by": "claude-opus",
+            }],
+        }),
+    )
+    res_waive = _claim_ledger_result(t_waive)
+    assert len(res_waive.errors) == 1
+    assert "automated/agent" in res_waive.errors[0].lower()
