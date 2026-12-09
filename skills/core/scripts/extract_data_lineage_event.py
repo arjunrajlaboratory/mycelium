@@ -4671,7 +4671,12 @@ def _sbatch_detection(args: list[str], cwd: Path) -> _RunnerRun | None:
         return None
     if chdir is None and header.chdir is not None:
         chdir = header.chdir
-    return _RunnerRun(str(script), None, chdir)
+    raw_script_entry = (
+        str(Path(options.chdir) / options.script)
+        if options.chdir is not None and not Path(options.script).is_absolute()
+        else options.script
+    )
+    return _RunnerRun(raw_script_entry, None, chdir)
 
 
 def _bash_script_path(script: str, cwd: Path, env: dict[str, str | None]) -> str:
@@ -4779,6 +4784,7 @@ def _detect_runners(
     require_execution_evidence: bool,
     offsets: list[int] | None = None,
     launch_cwds: list[Path | None] | None = None,
+    raw_entries: list[str | None] | None = None,
 ) -> list[tuple[Path | None, str | None, Path | None]]:
     """Detect proven pipeline-runner and shell-script executions.
 
@@ -4830,6 +4836,8 @@ def _detect_runners(
                     offsets.append(m.start())
                 if launch_cwds is not None:
                     launch_cwds.append(None if cwd_unknown else effective_cwd)
+                if raw_entries is not None:
+                    raw_entries.append(None)
                 continue
             unresolved = Path(run.entry)
             if not unresolved.is_absolute():
@@ -4850,6 +4858,8 @@ def _detect_runners(
                 offsets.append(m.start())
             if launch_cwds is not None:
                 launch_cwds.append(None if cwd_unknown else effective_cwd)
+            if raw_entries is not None:
+                raw_entries.append(run.entry)
     return out
 
 
@@ -4883,6 +4893,7 @@ def _detect_scripts_with_cwd(
     def record(offset: int | None, kind: str, word: str | None = None,
                form: str | None = None, *, operand: int | None = None,
                launch_cwd: Path | None = None,
+               runner_entry: str | None = None,
                unquoted_glob: bool = False) -> None:
         if invocations is not None:
             entry: dict[str, Any] = {"offset": offset, "kind": kind, "script_word": word}
@@ -4903,6 +4914,10 @@ def _detect_scripts_with_cwd(
                 # `--directory` change (Snakemake reads its profile and
                 # config files there).
                 entry["launch_cwd"] = launch_cwd
+            if runner_entry is not None:
+                # Uncollapsed runner script/workflow operand before `abspath`,
+                # so pre-run proof can reject `..` / symlink traversal.
+                entry["runner_entry"] = runner_entry
             invocations.append(entry)
     inline_patterns = (RX_PYTHON_C, RX_R_E, RX_RSCRIPT_E) if include_inline else ()
     for pattern in inline_patterns:
@@ -5088,6 +5103,7 @@ def _detect_scripts_with_cwd(
                 seen_paths.add(stage_key)
     runner_offsets: list[int] = []
     runner_launch_cwds: list[Path | None] = []
+    runner_raw_entries: list[str | None] = []
     runners = _detect_runners(
         bash_cmd,
         cwd,
@@ -5095,16 +5111,17 @@ def _detect_scripts_with_cwd(
         require_execution_evidence=require_execution_evidence,
         offsets=runner_offsets,
         launch_cwds=runner_launch_cwds,
+        raw_entries=runner_raw_entries,
     )
-    for (path, source, io_cwd), offset, launch_cwd in zip(
-            runners, runner_offsets, runner_launch_cwds):
+    for (path, source, io_cwd), offset, launch_cwd, raw_entry in zip(
+            runners, runner_offsets, runner_launch_cwds, runner_raw_entries):
         # Each runner stage is its own run: the same Snakefile with two
         # different config files is two events, each with its own settings.
         stage = _stage_key(bash_cmd, offset)
         if path is not None:
             if (path, stage) not in seen_paths:
                 out.append((path, None, io_cwd))
-                record(offset, "runner", None, launch_cwd=launch_cwd)
+                record(offset, "runner", None, launch_cwd=launch_cwd, runner_entry=raw_entry)
                 seen_paths.add((path, stage))
         elif (source, io_cwd, stage) not in seen_inline:
             out.append((None, source, io_cwd))
@@ -10400,17 +10417,24 @@ def main() -> int:
             if invocation and invocation.get("kind") == "script" else None,
         )
         if event is not None:
-            raw_sw = (
-                invocation.get("script_word")
-                if invocation and invocation.get("kind") == "script"
-                else None
-            )
+            if invocation and invocation.get("kind") == "script":
+                raw_sw = invocation.get("script_word")
+                raw_base: Path | None = effective_cwd or cwd
+            elif invocation and invocation.get("kind") == "runner":
+                raw_sw = invocation.get("runner_entry")
+                raw_base = invocation.get("launch_cwd")
+            else:
+                raw_sw = None
+                raw_base = None
             if isinstance(raw_sw, str) and raw_sw:
                 event["_raw_script_word"] = raw_sw
-                event["_raw_script_uncollapsed"] = (
-                    raw_sw if os.path.isabs(raw_sw)
-                    else str((effective_cwd or cwd) / raw_sw)
-                )
+                if os.path.isabs(raw_sw):
+                    event["_raw_script_uncollapsed"] = raw_sw
+                elif raw_base is not None:
+                    event["_raw_script_uncollapsed"] = str(raw_base / raw_sw)
+                else:
+                    # Relative runner operand with unknown launch_cwd cannot be proven safely.
+                    event["_script_has_unquoted_glob"] = True
             if invocation and (
                 invocation.get("script_has_unquoted_glob")
                 or _offset_has_stage_expansion(invocation.get("offset"))

@@ -2930,8 +2930,10 @@ def _live_file_matches_declared_record(
         rec_status = recorded.get("hash_status")
         if rec_sha is not None and rec_status in ("matches-run", "at-export"):
             cur_sha, err_kind, _detail = hash_cache.sha256_contained(norm_path, repo_root)
-            if err_kind is None and cur_sha == rec_sha:
-                return "tool-verified" if rec_status == "matches-run" else "at-export"
+            if err_kind is None and cur_sha is not None:
+                if cur_sha == rec_sha:
+                    return "tool-verified" if rec_status == "matches-run" else "at-export"
+                return "drifted"
             return None
 
     # [R10-P2-2 + R11-P2-6] Snakemake records without a previously proven `recorded` digest:
@@ -2974,20 +2976,29 @@ def _live_file_matches_declared_record(
     live_digest, _ident, err_kind, _detail = hash_cache.digest_with_identity_contained(
         norm_path, repo_root, algo=algo
     )
-    if err_kind is not None or live_digest is None or live_digest.lower() != expected_digest.lower():
+    if err_kind is not None or live_digest is None:
         return None
 
-    # [R10-P1-3] Prove raw-byte comparability before promoting to `"tool-verified"`.
+    # [R10-P1-3 + R12-P2-2] Determine raw-byte comparability before deciding between
+    # `"tool-verified"` / `"drifted"` (proven comparable) vs `"at-export"` / `None` (incomparable).
     explicit_comp = rec.get("tool_hash_comparable")
-    if explicit_comp is True:
-        return "tool-verified"
-    if explicit_comp is False:
-        return "at-export"
-    if rec.get("hash_status") == "changed-since-run" and rec.get("drift_reason") != "mtime-changed":
-        return "tool-verified"
-    if _dvc_lock_proves_comparable_hash(raw_step, table_rel, repo_root, hash_cache, yaml_cache):
-        return "tool-verified"
-    return "at-export"
+    is_comparable = (
+        explicit_comp is True
+        or (
+            explicit_comp is None
+            and rec.get("hash_status") == "changed-since-run"
+            and rec.get("drift_reason") != "mtime-changed"
+        )
+        or (
+            explicit_comp is None
+            and _dvc_lock_proves_comparable_hash(
+                raw_step, table_rel, repo_root, hash_cache, yaml_cache
+            )
+        )
+    )
+    if live_digest.lower() != expected_digest.lower():
+        return "drifted" if is_comparable else None
+    return "tool-verified" if is_comparable else "at-export"
 
 
 def _dvc_lock_check_zero_params(
@@ -3257,6 +3268,13 @@ def _check_declared_step_inputs(
                     yaml_cache=yaml_cache,
                 )
                 if restored_miss == "tool-verified":
+                    continue
+                if restored_miss == "drifted":
+                    drifted.append({
+                        "path": norm_miss_path,
+                        "hash_status": "changed-on-disk",
+                        "code": "declared_input_drifted",
+                    })
                     continue
                 if restored_miss == "at-export":
                     unverified.append({
@@ -4618,11 +4636,55 @@ def _verify_table(
             if contradictions:
                 pass
             elif has_matching_at_export:
-                msg = (
-                    f"table {norm_table} is recorded only as declared-at-export "
-                    "(workflow tool kept no content hash to verify against the run)"
-                )
-                unverified.append(_issue("unverified", "declared_at_export", norm_table, msg))
+                # [R12-P2-1] Even when the workflow output is only `declared-at-export` (e.g., normal
+                # Snakemake output), still verify the step's declared inputs so confirmed input
+                # drift (content or `not_after_mtime`) surfaces as a contradiction!
+                matching_at_export = [
+                    dw
+                    for dw in declared_writes
+                    if dw.get("hash_origin") == "declared-at-export"
+                    and dw.get("sha256") == disk_sha256
+                    and dw.get("status") not in ("superseded", "superseded-unverified")
+                ]
+                for dw in matching_at_export:
+                    step_ids = [
+                        e.get("event_id")
+                        for e in (dw.get("events") or [])
+                        if isinstance(e, dict) and isinstance(e.get("event_id"), str)
+                    ]
+                    for sid in step_ids:
+                        dr_ae, _uv_ae = _check_declared_step_inputs(
+                            sid,
+                            table_rel=canonical_path,
+                            declared_steps_meta=declared_steps_meta,
+                            repo_root=repo_root,
+                            hash_cache=hash_cache,
+                            yaml_cache=yaml_cache,
+                        )
+                        if dr_ae:
+                            primary_code = dr_ae[0].get("code") or "declared_input_drifted"
+                            parts = ", ".join(
+                                f"{d['path']} ({d['hash_status']})" for d in dr_ae
+                            )
+                            contradictions.append(
+                                _issue(
+                                    "contradiction",
+                                    primary_code,
+                                    norm_table,
+                                    (
+                                        f"declared step {sid} producing {norm_table} has drifted "
+                                        f"inputs/params: {parts}"
+                                    ),
+                                    declared_step=sid,
+                                    drifted_inputs=dr_ae,
+                                )
+                            )
+                if not contradictions:
+                    msg = (
+                        f"table {norm_table} is recorded only as declared-at-export "
+                        "(workflow tool kept no content hash to verify against the run)"
+                    )
+                    unverified.append(_issue("unverified", "declared_at_export", norm_table, msg))
             elif declared_writes and not observed_writes:
                 msg = (
                     f"declared workflow record for {norm_table} does not match current disk "
@@ -4669,14 +4731,43 @@ def _verify_table(
                 )
                 unverified.append(_issue("unverified", "inferred_write_only", norm_table, msg))
             else:
-                rec = q.get("record") or {}
-                rec_reasons = rec.get("reasons") or []
-                if "no-observations" in rec_reasons:
-                    msg = f"no observation store exists; cannot verify provenance of {norm_table}"
-                    unverified.append(_issue("unverified", "no_observations", norm_table, msg))
+                # [R12-P3-1] Preserve `declared_output_malformed` diagnostic on standalone tables
+                # when a declared step references this canonical path with a non-string `hash_status`.
+                malformed_standalone_steps = [
+                    sid
+                    for sid, raw_s in declared_steps_meta.items()
+                    if isinstance(raw_s, dict)
+                    and isinstance(raw_s.get("outputs"), list)
+                    and any(
+                        isinstance(ro, dict)
+                        and _canonical_repo_rel(ro.get("path"), root_real) == canonical_path
+                        and not isinstance(ro.get("hash_status"), str)
+                        for ro in raw_s["outputs"]
+                    )
+                ]
+                if malformed_standalone_steps:
+                    sid0 = malformed_standalone_steps[0]
+                    unverified.append(
+                        _issue(
+                            "unverified",
+                            "declared_output_malformed",
+                            norm_table,
+                            (
+                                f"declared workflow step {sid0} for {norm_table} has a malformed output "
+                                "record; cannot verify producer"
+                            ),
+                            declared_step=sid0,
+                        )
+                    )
                 else:
-                    msg = f"no recorded write exists for {norm_table}"
-                    unverified.append(_issue("unverified", "no_recorded_write", norm_table, msg))
+                    rec = q.get("record") or {}
+                    rec_reasons = rec.get("reasons") or []
+                    if "no-observations" in rec_reasons:
+                        msg = f"no observation store exists; cannot verify provenance of {norm_table}"
+                        unverified.append(_issue("unverified", "no_observations", norm_table, msg))
+                    else:
+                        msg = f"no recorded write exists for {norm_table}"
+                        unverified.append(_issue("unverified", "no_recorded_write", norm_table, msg))
 
     if contradictions:
         primary = contradictions[0]

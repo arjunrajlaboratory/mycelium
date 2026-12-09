@@ -5113,3 +5113,196 @@ def test_r11_p2_7_malformed_list_hash_status_never_crashes_observed_write(repo: 
         ]
     )
     _assert_unverified_three_modes(ledger, repo, "C1", "declared_output_malformed")
+
+
+def test_r12_p1_1_bash_runner_symlink_dotdot_never_gets_pre_run_proven(repo: Path) -> None:
+    """[R12-P1-1] A shell runner operand crossing a symlink + `..` (e.g. `bash sub/link/../declared.sh`)
+    must carry its uncollapsed operand and launch_cwd through detection so `pre-run-proven` is
+    refused, while a clean `bash scripts/clean.sh` still earns `pre-run-proven` and verifies."""
+    import time
+
+    if not hasattr(os, "symlink"):
+        pytest.skip("symlinks unavailable")
+
+    write_file(repo, "sub/declared.sh", "echo declared\n")
+    write_file(repo, "alt/target/dummy.txt", "x\n")
+    write_file(repo, "alt/declared.sh", "echo real_executed\n")
+    write_file(repo, "scripts/clean.sh", "echo clean\n")
+    (repo / "outputs").mkdir(parents=True, exist_ok=True)
+    (repo / "sub" / "link").symlink_to(repo / "alt" / "target")
+    time.sleep(0.05)
+
+    # 1. Symlink + `..` Bash runner invocation: MUST NOT earn `pre-run-proven` or certify strict!
+    _run_real_observed_call(
+        repo,
+        "c_bash_sym",
+        "bash sub/link/../declared.sh",
+        lambda: write_file(repo, "outputs/sym_out.csv", "v\n1\n"),
+    )
+    # 2. Clean Bash runner invocation: MUST earn `pre-run-proven` and verify in strict!
+    _run_real_observed_call(
+        repo,
+        "c_bash_clean",
+        "bash scripts/clean.sh",
+        lambda: write_file(repo, "outputs/clean_out.csv", "v\n2\n"),
+    )
+    manifest = stop.extract(
+        repo / "events.tmp",
+        "sess_r12_p1_1",
+        str(repo),
+        repo / ".mycelium" / "io" / "obs",
+    )
+    assert len(manifest["actions"]) == 2
+    ev_sym, ev_clean = manifest["actions"][0], manifest["actions"][1]
+    assert ev_sym.get("script_sha256_origin") != "pre-run-proven", ev_sym
+    assert ev_clean.get("script_sha256_origin") == "pre-run-proven", ev_clean
+
+    (repo / ".living" / "log" / "data-lineage").mkdir(parents=True, exist_ok=True)
+    stop.write_manifest_atomic(
+        repo / ".living" / "log" / "data-lineage" / "sess_r12_p1_1.json", manifest
+    )
+    ledger = cl.ClaimLedger(
+        claims=[
+            cl.Claim(id="C_SYM", title="Symlink bash", scripts=["sub/declared.sh"], tables=["outputs/sym_out.csv"]),
+            cl.Claim(id="C_CLEAN", title="Clean bash", scripts=["scripts/clean.sh"], tables=["outputs/clean_out.csv"]),
+        ]
+    )
+    _assert_unverified_three_modes(ledger, repo, "C_SYM", "producer_script_not_pre_run_proven")
+    res_clean = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_clean["claims"]["C_CLEAN"]["status"] == "verified", res_clean
+
+
+def test_r12_p2_1_normal_snakemake_export_surfaces_confirmed_input_timing_drift(repo: Path) -> None:
+    """[R12-P2-1] Normal Snakemake export (`at-export` output matching disk, input with
+    `not_after_mtime` timing drift) must surface confirmed input drift as a contradiction, and
+    degrade cleanly to `declared_at_export` (`unverified`) once input mtime is restored."""
+    import base64
+
+    in_path, in_sha = write_file(repo, "analysis/ef/data/in.csv", "x\n1\n")
+    out_path, _ = write_file(repo, "analysis/ef/outputs/smk_norm.csv", "y\n2\n")
+    starttime = 1700000000.0
+    endtime = 1700000010.0
+    # Keep output at recorded endtime (`at-export`), set input mtime AFTER starttime (`not_after_mtime`).
+    os.utime(out_path, (endtime, endtime))
+    os.utime(in_path, (starttime + 50.0, starttime + 50.0))
+
+    meta_dir = repo / ".snakemake" / "metadata"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    enc = base64.urlsafe_b64encode(b"analysis/ef/outputs/smk_norm.csv").decode().rstrip("=")
+    (meta_dir / enc).write_text(
+        json.dumps(
+            {
+                "rule": "fit",
+                "starttime": starttime,
+                "endtime": endtime,
+                "input": ["analysis/ef/data/in.csv"],
+                "input_checksums": {"analysis/ef/data/in.csv": f"sha256:{in_sha}"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    eds.export(repo, "snakemake")
+
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Snakemake input timing", tables=["analysis/ef/outputs/smk_norm.csv"])]
+    )
+    # While input mtime > starttime: MUST block as contradiction (`declared_input_drifted`)!
+    _assert_contradiction_three_modes(ledger, repo, "C1", "declared_input_drifted")
+
+    # Once input mtime is restored <= starttime: clears contradiction, stays unverified (`declared_at_export`)!
+    os.utime(in_path, (starttime - 5.0, starttime - 5.0))
+    _assert_unverified_three_modes(ledger, repo, "C1", "declared_at_export")
+
+
+def test_r12_p2_2_missing_dvc3_input_restored_with_different_bytes_contradicts(repo: Path) -> None:
+    """[R12-P2-2] Exporting a DVC 3 stage with a clean output and a missing input, then writing
+    DIFFERENT bytes to that input path, must block `no-contradictions` with `declared_input_drifted`."""
+    in_orig = "x\n1\n"
+    in_wrong = "x\n999\n"
+    out_orig = "y\n2\n"
+    in_md5 = hashlib.md5(in_orig.encode("utf-8")).hexdigest()
+    out_md5 = hashlib.md5(out_orig.encode("utf-8")).hexdigest()
+
+    write_file(repo, "analysis/ef/outputs/out.csv", out_orig)
+    write_file(repo, "analysis/ef/dvc.yaml", "stages:\n  fit:\n    cmd: python fit.py\n")
+    write_file(
+        repo,
+        "analysis/ef/dvc.lock",
+        "schema: '2.0'\nstages:\n  fit:\n    cmd: python fit.py\n"
+        f"    deps:\n    - path: data/in.csv\n      hash: md5\n      md5: {in_md5}\n      size: {len(in_orig.encode('utf-8'))}\n"
+        f"    outs:\n    - path: outputs/out.csv\n      hash: md5\n      md5: {out_md5}\n      size: {len(out_orig.encode('utf-8'))}\n",
+    )
+    if eds._yaml_loader() is not None:
+        eds.export(repo, "dvc")
+    else:
+        in_rec = make_declared_file("analysis/ef/data/in.csv", None, "missing", tool_hash={"md5": in_md5})
+        in_rec["tool_hash_comparable"] = True
+        write_declared_record(
+            repo,
+            [
+                make_declared_step(
+                    step_id="dvc:analysis/ef/dvc.yaml:fit",
+                    inputs=[in_rec],
+                    outputs=[
+                        make_declared_file(
+                            "analysis/ef/outputs/out.csv",
+                            out_orig,
+                            "matches-run",
+                            tool_hash={"md5": out_md5},
+                        )
+                    ],
+                )
+            ],
+        )
+
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Missing DVC3 wrong bytes", tables=["analysis/ef/outputs/out.csv"])]
+    )
+    # Put WRONG bytes at `data/in.csv` -> MUST contradict (`declared_input_drifted`)!
+    write_file(repo, "analysis/ef/data/in.csv", in_wrong)
+    _assert_contradiction_three_modes(ledger, repo, "C1", "declared_input_drifted")
+
+    # Restore exact run bytes -> verifies cleanly in `strict`!
+    write_file(repo, "analysis/ef/data/in.csv", in_orig)
+    res_ok = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_ok["claims"]["C1"]["status"] == "verified", res_ok
+
+    # Contrast: DVC 2 (`tool_hash_comparable: False`) missing input with different bytes does NOT
+    # falsely contradict (line-ending normalization makes raw MD5 incomparable).
+    in_dvc2 = make_declared_file("analysis/ef/data/in.csv", None, "missing", tool_hash={"md5": in_md5})
+    in_dvc2["tool_hash_comparable"] = False
+    write_declared_record(
+        repo,
+        [
+            make_declared_step(
+                step_id="dvc:analysis/ef/dvc.yaml:fit",
+                inputs=[in_dvc2],
+                outputs=[
+                    make_declared_file(
+                        "analysis/ef/outputs/out.csv",
+                        out_orig,
+                        "matches-run",
+                        tool_hash={"md5": out_md5},
+                    )
+                ],
+            )
+        ],
+    )
+    write_file(repo, "analysis/ef/data/in.csv", "x\r\n1\r\n")
+    _assert_unverified_three_modes(ledger, repo, "C1", "declared_input_unverified")
+
+
+def test_r12_p3_1_standalone_malformed_output_preserves_diagnostic(repo: Path) -> None:
+    """[R12-P3-1] A standalone declared output with `hash_status: []` in a checkout without an
+    observation store must report `declared_output_malformed` instead of `no_observations`."""
+    write_file(repo, "analysis/ef/outputs/out.csv", "y\n2\n")
+    bad_out = make_declared_file("analysis/ef/outputs/out.csv", "y\n2\n", "matches-run")
+    bad_out["hash_status"] = []
+    write_declared_record(
+        repo,
+        [make_declared_step(step_id="dvc:analysis/ef/dvc.yaml:fit", inputs=[], outputs=[bad_out])],
+    )
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Standalone malformed", tables=["analysis/ef/outputs/out.csv"])]
+    )
+    _assert_unverified_three_modes(ledger, repo, "C1", "declared_output_malformed")
