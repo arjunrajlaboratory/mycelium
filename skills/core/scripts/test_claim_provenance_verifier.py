@@ -5455,8 +5455,12 @@ def test_r13_p2_2_and_p2_3_snakemake_post_export_mtime_and_observed_snakefile_in
     os.utime(in_path, (starttime + 50.0, starttime + 50.0))
     _assert_contradiction_three_modes(ledger, repo, "C1", "declared_input_drifted")
 
-    # [R13-P2-3] Add a current observation of declared `Snakefile` writing the table AND change
-    # input bytes -> MUST STILL catch `declared_input_drifted`, NEVER `observed_sole_script_verified`!
+    # [R13-P2-3 + R14-P2-4] With an observed `Snakefile` write and drifted input:
+    # - When Snakemake metadata omitted `snakefile` (`workflow_file: null`), relationship is
+    #   ambiguous -> NEVER certifies `observed_sole_script_verified` (`unverified`:
+    #   `ambiguous_workflow_step_drifted`).
+    # - When Snakemake metadata supplies `"snakefile": "Snakefile"`, workflow binding is exact ->
+    #   contradicts cleanly (`declared_input_drifted`)!
     write_file(repo, "analysis/ef/data/in.csv", "x\n999\n")
     write_store(
         repo,
@@ -5477,6 +5481,27 @@ def test_r13_p2_2_and_p2_3_snakemake_post_export_mtime_and_observed_snakefile_in
             )
         ],
     )
+    _assert_unverified_three_modes(ledger, repo, "C1", "ambiguous_workflow_step_drifted")
+
+    # Re-export with explicit `"snakefile": "Snakefile"` in metadata (clean bytes first, then drift).
+    write_file(repo, "analysis/ef/data/in.csv", "x\n1\n")
+    os.utime(in_path, (starttime - 5.0, starttime - 5.0))
+    os.utime(out_path, (endtime, endtime))
+    (meta_dir / enc).write_text(
+        json.dumps(
+            {
+                "rule": "fit",
+                "snakefile": "Snakefile",
+                "starttime": starttime,
+                "endtime": endtime,
+                "input": ["analysis/ef/data/in.csv"],
+                "input_checksums": {"analysis/ef/data/in.csv": f"sha256:{in_sha}"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    eds.export(repo, "snakemake")
+    write_file(repo, "analysis/ef/data/in.csv", "x\n999\n")
     _assert_contradiction_three_modes(ledger, repo, "C1", "declared_input_drifted")
 
 
@@ -5511,3 +5536,304 @@ def test_r13_p2_4_malformed_dvc_tool_hash_stays_unverified_not_contradiction(rep
         claims=[cl.Claim(id="C1", title="Malformed md5", tables=["analysis/ef/outputs/out.csv"])]
     )
     _assert_unverified_three_modes(ledger, repo, "C1", "declared_input_unverified")
+
+
+def test_r14_p1_1_and_p3_1_wrappers_shebang_quoted_bashenv_and_cd_dot(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R14-P1-1 & R14-P3-1]
+    1. Inherited `BASH_ENV` under `nice bash`, `exec bash`, or a direct `./produce.sh` with Bash
+       shebang — as well as quoted `BASH_ENV="setup.sh"` — must withhold BOTH `pre-run-proven`
+       and `single-stage` isolation.
+    2. Harmless `cd . && bash ./produce.sh` from repo root without `BASH_ENV` keeps both."""
+    import time
+
+    prod = repo / "produce.sh"
+    write_file(repo, "produce.sh", "#!/usr/bin/env bash\necho root\n")
+    prod.chmod(0o755)
+    write_file(repo, "alternate/produce.sh", "#!/usr/bin/env bash\necho alt\n")
+    write_file(repo, "setup.sh", "cd alternate\n")
+    (repo / "outputs").mkdir(parents=True, exist_ok=True)
+    time.sleep(0.05)
+
+    monkeypatch.setenv("BASH_ENV", str(repo / "setup.sh"))
+    _run_real_observed_call(
+        repo, "c_nice", "nice bash ./produce.sh", lambda: write_file(repo, "outputs/o_nice.csv", "1\n")
+    )
+    _run_real_observed_call(
+        repo, "c_exec", "exec bash ./produce.sh", lambda: write_file(repo, "outputs/o_exec.csv", "2\n")
+    )
+    _run_real_observed_call(
+        repo, "c_direct", "./produce.sh", lambda: write_file(repo, "outputs/o_dir.csv", "3\n")
+    )
+    monkeypatch.delenv("BASH_ENV", raising=False)
+    _run_real_observed_call(
+        repo,
+        "c_quoted",
+        'BASH_ENV="setup.sh" bash ./produce.sh',
+        lambda: write_file(repo, "outputs/o_q.csv", "4\n"),
+    )
+    # [R14-P3-1] Harmless `cd . && bash ./produce.sh` from repo root without BASH_ENV!
+    _run_real_observed_call(
+        repo,
+        "c_cddot",
+        "cd . && bash ./produce.sh",
+        lambda: write_file(repo, "outputs/o_cddot.csv", "5\n"),
+    )
+
+    manifest = stop.extract(
+        repo / "events.tmp", "sess_r14_p1", str(repo), repo / ".mycelium" / "io" / "obs"
+    )
+    assert len(manifest["actions"]) == 5
+    for idx in range(4):
+        act = manifest["actions"][idx]
+        assert act.get("script_sha256_origin") != "pre-run-proven", act
+        assert act.get("call_isolation") == "unisolated", act
+    act_cddot = manifest["actions"][4]
+    assert act_cddot.get("script_sha256_origin") == "pre-run-proven", act_cddot
+    assert act_cddot.get("call_isolation") == "single-stage", act_cddot
+
+    (repo / ".living" / "log" / "data-lineage").mkdir(parents=True, exist_ok=True)
+    stop.write_manifest_atomic(
+        repo / ".living" / "log" / "data-lineage" / "sess_r14_p1.json", manifest
+    )
+    ledger = cl.ClaimLedger(
+        claims=[
+            cl.Claim(id="C_NICE", title="nice", scripts=["produce.sh"], tables=["outputs/o_nice.csv"]),
+            cl.Claim(id="C_EXEC", title="exec", scripts=["produce.sh"], tables=["outputs/o_exec.csv"]),
+            cl.Claim(id="C_DIR", title="direct", scripts=["produce.sh"], tables=["outputs/o_dir.csv"]),
+            cl.Claim(id="C_QUOTED", title="quoted", scripts=["produce.sh"], tables=["outputs/o_q.csv"]),
+            cl.Claim(id="C_CDDOT", title="cd dot", scripts=["produce.sh"], tables=["outputs/o_cddot.csv"]),
+        ]
+    )
+    for cid in ("C_NICE", "C_EXEC", "C_DIR", "C_QUOTED"):
+        _assert_unverified_three_modes(ledger, repo, cid, "compound_or_unisolated_shell_call")
+    res_cddot = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_cddot["claims"]["C_CDDOT"]["status"] == "verified", res_cddot
+
+
+def test_r14_p2_1_extractor_runs_cleanly_without_git_root(tmp_path: Path) -> None:
+    """[R14-P2-1] Running `extract_data_lineage_event.py` in a plain non-git directory without
+    `--repo-root` must succeed and emit the event rather than crashing on `realpath(None)`."""
+    import subprocess
+
+    plain = tmp_path / "plain_dir"
+    plain.mkdir()
+    (plain / "run.py").write_text("print('hi')\n", encoding="utf-8")
+    target = plain / "events.tmp"
+    extractor = Path(__file__).resolve().parent / "extract_data_lineage_event.py"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(extractor),
+            "--cwd",
+            str(plain),
+            "--ts",
+            "2026-12-08T00:00:00Z",
+            "--bash-cmd",
+            "python3 run.py",
+            "--bash-exit",
+            "0",
+            "--append-to",
+            str(target),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert target.exists() and target.read_text(encoding="utf-8").strip()
+
+
+def test_r14_p2_2_malformed_dvc_digest_exporter_and_legacy_records_stay_unverified(
+    repo: Path,
+) -> None:
+    """[R14-P2-2] A malformed DVC digest (`hash: md5`, `md5: invalid`) must NOT become a drift
+    contradiction either through the normal exporter or in previously exported `changed-since-run` records."""
+    write_file(repo, "analysis/ef/data/in.csv", "x\n1\n")
+    write_file(repo, "analysis/ef/outputs/out.csv", "y\n2\n")
+    write_file(repo, "analysis/ef/dvc.yaml", "stages:\n  fit:\n    cmd: python fit.py\n")
+
+    if eds._yaml_loader() is not None:
+        # 1. Malformed dependency digest through normal exporter -> `at-export` / `unverified`!
+        out_md5 = hashlib.md5(b"y\n2\n").hexdigest()
+        write_file(
+            repo,
+            "analysis/ef/dvc.lock",
+            "schema: '2.0'\nstages:\n  fit:\n    cmd: python fit.py\n"
+            "    deps:\n    - path: data/in.csv\n      hash: md5\n      md5: invalid\n      size: 4\n"
+            f"    outs:\n    - path: outputs/out.csv\n      hash: md5\n      md5: {out_md5}\n      size: 4\n",
+        )
+        eds.export(repo, "dvc")
+        ledger = cl.ClaimLedger(
+            claims=[cl.Claim(id="C1", title="Bad dep md5", tables=["analysis/ef/outputs/out.csv"])]
+        )
+        res = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+        assert res["claims"]["C1"]["status"] == "unverified", res
+        assert res["claims"]["C1"]["contradictions"] == []
+
+        # 2. Malformed output digest through normal exporter -> `at-export` / `unverified`!
+        write_file(
+            repo,
+            "analysis/ef/dvc.lock",
+            "schema: '2.0'\nstages:\n  fit:\n    cmd: python fit.py\n"
+            "    outs:\n    - path: outputs/out.csv\n      hash: md5\n      md5: invalid\n      size: 4\n",
+        )
+        eds.export(repo, "dvc")
+        res_out = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+        assert res_out["claims"]["C1"]["status"] == "unverified", res_out
+        assert res_out["claims"]["C1"]["contradictions"] == []
+
+    # 3. Previously exported `changed-since-run` records whose sole basis is malformed `tool_hash`
+    out_md5 = hashlib.md5(b"y\n2\n").hexdigest()
+    write_declared_record(
+        repo,
+        [
+            make_declared_step(
+                step_id="dvc:analysis/ef/dvc.yaml:fit",
+                inputs=[make_declared_file("analysis/ef/data/in.csv", "x\n1\n", "changed-since-run", tool_hash={"md5": "invalid"})],
+                outputs=[make_declared_file("analysis/ef/outputs/out.csv", "y\n2\n", "matches-run", tool_hash={"md5": out_md5})],
+            )
+        ],
+    )
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Legacy bad dep", tables=["analysis/ef/outputs/out.csv"])]
+    )
+    _assert_unverified_three_modes(ledger, repo, "C1", "declared_input_unverified")
+
+    write_declared_record(
+        repo,
+        [
+            make_declared_step(
+                step_id="dvc:analysis/ef/dvc.yaml:fit",
+                inputs=[],
+                outputs=[make_declared_file("analysis/ef/outputs/out.csv", "y\n2\n", "changed-since-run", tool_hash={"md5": "invalid"})],
+            )
+        ],
+    )
+    _assert_unverified_three_modes(ledger, repo, "C1", "declared_output_unverified")
+
+
+def test_r14_p2_3_and_p2_4_snakemake_timing_bounds_and_ambiguous_null_workflow_file(
+    repo: Path,
+) -> None:
+    """[R14-P2-3 & R14-P2-4]
+    1. Touching a clean Snakemake output without changing bytes catches `declared_output_drifted`
+       even with a matching observed `Snakefile` write.
+    2. Restoring a `_reverify`-retained Snakemake output's bytes with a LATER mtime still catches
+       `declared_output_drifted` (does not accept `recorded` while `expected_mtime` disagrees).
+    3. A `workflow_file: null` Snakemake export from `a/Snakefile` never falsely contradicts an
+       independent observed `b/Snakefile` writer (degrades to `ambiguous_workflow_step_drifted`)."""
+    import base64
+
+    out_path, out_sha = write_file(repo, "analysis/ef/outputs/smk_t.csv", "y\n2\n")
+    _, sf_sha = write_file(repo, "Snakefile", "rule fit:\n  output: 'analysis/ef/outputs/smk_t.csv'\n")
+    starttime = 1700000000.0
+    endtime = 1700000010.0
+    os.utime(out_path, (endtime, endtime))
+
+    meta_dir = repo / ".snakemake" / "metadata"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    enc = base64.urlsafe_b64encode(b"analysis/ef/outputs/smk_t.csv").decode().rstrip("=")
+    (meta_dir / enc).write_text(
+        json.dumps(
+            {
+                "rule": "fit",
+                "snakefile": "Snakefile",
+                "starttime": starttime,
+                "endtime": endtime,
+                "input": [],
+                "input_checksums": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    eds.export(repo, "snakemake")
+    # Observed `Snakefile` write taken while output was at `endtime`.
+    write_store(
+        repo,
+        [make_obs(repo, "c_smk_t", created=[("analysis/ef/outputs/smk_t.csv", out_sha)], pre=1, post=2)],
+    )
+    write_manifest(
+        repo,
+        "sess_r14_smk",
+        actions=[
+            make_action(
+                repo,
+                "e_smk_t",
+                "c_smk_t",
+                script="Snakefile",
+                script_sha256=sf_sha,
+                script_sha256_origin="pre-run-proven",
+                bash_cmd="snakemake -s Snakefile --cores 1",
+            )
+        ],
+    )
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Touched output", scripts=["Snakefile"], tables=["analysis/ef/outputs/smk_t.csv"])]
+    )
+    # Touch output to later mtime (same bytes!) -> MUST catch `declared_output_drifted`!
+    os.utime(out_path, (endtime + 50.0, endtime + 50.0))
+    _assert_contradiction_three_modes(ledger, repo, "C1", "declared_output_drifted")
+
+    # 2. `_reverify` retained `recorded` + `expected_mtime`: restoring bytes with LATER mtime contradicts!
+    (meta_dir / enc).unlink()
+    write_file(repo, "analysis/ef/outputs/smk_t.csv", "y\nCHANGED\n")
+    eds.export(repo, "snakemake")
+    # Restore original bytes, but with later mtime (NOT `endtime`)!
+    write_file(repo, "analysis/ef/outputs/smk_t.csv", "y\n2\n")
+    os.utime(out_path, (endtime + 99.0, endtime + 99.0))
+    # Clear store/manifest to test standalone `_reverify` restoration path directly.
+    for p in (repo / ".mycelium" / "io" / "obs").rglob("*.ndjson"):
+        p.unlink()
+    for p in (repo / ".living" / "log" / "data-lineage").glob("*.json"):
+        p.unlink()
+    _assert_contradiction_three_modes(ledger, repo, "C1", "declared_output_drifted")
+    # Restoring BOTH original bytes AND `endtime` clears contradiction cleanly to `unverified`!
+    os.utime(out_path, (endtime, endtime))
+    _assert_unverified_three_modes(ledger, repo, "C1", "declared_output_not_tool_verified")
+
+    # 3. [R14-P2-4] `a/Snakefile` exported with `workflow_file: null`; `b/Snakefile` independently
+    # writes same output; modifying `a/Snakefile`'s input must NOT falsely contradict `b/Snakefile`!
+    in_a, in_a_sha = write_file(repo, "analysis/ef/data/only_a.csv", "a\n1\n")
+    os.utime(in_a, (starttime - 5.0, starttime - 5.0))
+    os.utime(out_path, (endtime, endtime))
+    (meta_dir / enc).write_text(
+        json.dumps(
+            {
+                "rule": "fit",
+                "starttime": starttime,
+                "endtime": endtime,
+                "input": ["analysis/ef/data/only_a.csv"],
+                "input_checksums": {"analysis/ef/data/only_a.csv": f"sha256:{in_a_sha}"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    eds.export(repo, "snakemake")
+    _, sfb_sha = write_file(repo, "b/Snakefile", "rule fit:\n  output: 'analysis/ef/outputs/smk_t.csv'\n")
+    write_store(
+        repo,
+        [make_obs(repo, "c_sfb", created=[("analysis/ef/outputs/smk_t.csv", out_sha)], pre=3, post=4)],
+    )
+    write_manifest(
+        repo,
+        "sess_r14_sfb",
+        actions=[
+            make_action(
+                repo,
+                "e_sfb",
+                "c_sfb",
+                script="b/Snakefile",
+                script_sha256=sfb_sha,
+                script_sha256_origin="pre-run-proven",
+                bash_cmd="snakemake -s b/Snakefile --cores 1",
+            )
+        ],
+    )
+    write_file(repo, "analysis/ef/data/only_a.csv", "a\nCHANGED\n")
+    ledger_b = cl.ClaimLedger(
+        claims=[cl.Claim(id="C_B", title="b/Snakefile", scripts=["b/Snakefile"], tables=["analysis/ef/outputs/smk_t.csv"])]
+    )
+    _assert_unverified_three_modes(ledger_b, repo, "C_B", "ambiguous_workflow_step_drifted")

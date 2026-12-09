@@ -9517,31 +9517,91 @@ def _is_plain_cd_isolation_stage(stage: str) -> bool:
     return is_plain
 
 
+_UNCONDITIONAL_STARTUP_ENV_VARS = frozenset({
+    "BASH_ENV",
+    "ENV",
+    "BASHOPTS",
+    "SHELLOPTS",
+    "LD_PRELOAD",
+    "DYLD_INSERT_LIBRARIES",
+})
+
+
 def _cd_target_is_proof_safe(
     is_physical: bool,
     target_tok: str,
     base_cwd: Path,
-    root_real: str,
+    root_real: str | None,
 ) -> bool:
     """Return True iff a ``cd`` target is non-physical, free of ``..``, and symlink-free inside repo."""
     if is_physical or not target_tok or ".." in Path(target_tok).parts:
+        return False
+    if root_real is None:
         return False
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import io_observer
 
     uncollapsed = target_tok if os.path.isabs(target_tok) else str(base_cwd / target_tok)
     rel, _reason = io_observer.repo_relative_unfollowed(uncollapsed, root_real)
-    return rel is not None
+    if rel is not None:
+        return True
+    # [R14-P3-1] Accept the physical repository root itself (e.g. `cd .` from root) as a directory
+    # target after confirming zero `..` traversal and zero symlink components below the root.
+    if os.path.isabs(target_tok):
+        trimmed = target_tok.rstrip(os.sep) or os.sep
+        return os.path.realpath(trimmed) == root_real and not os.path.islink(trimmed)
+    cur = Path(os.path.abspath(base_cwd))
+    if os.path.realpath(cur) != root_real:
+        return False
+    for part in Path(target_tok).parts:
+        if part in ("", "."):
+            continue
+        cur = cur / part
+        if cur.is_symlink():
+            return False
+    return os.path.realpath(cur) == root_real
 
 
-def _stage_has_unsafe_startup_env(
+def _read_shebang_interpreter(cmd_tok: str, cwd: Path | None) -> str | None:
+    """Return the interpreter basename from a direct script's `#!` line, if readable."""
+    if not cmd_tok or ("/" not in cmd_tok and not cmd_tok.startswith(".")):
+        return None
+    cand = Path(cmd_tok)
+    if not cand.is_absolute():
+        if cwd is None:
+            return None
+        cand = cwd / cand
+    try:
+        if cand.is_symlink() or not cand.is_file():
+            return None
+        with cand.open("rb") as fh:
+            head = fh.read(256)
+    except OSError:
+        return None
+    if not head.startswith(b"#!"):
+        return None
+    first = head.splitlines()[0][2:].decode("utf-8", errors="replace").strip()
+    parts = first.split()
+    if not parts:
+        return None
+    interp = os.path.basename(parts[0])
+    if interp == "env":
+        for p in parts[1:]:
+            if not p.startswith("-") and "=" not in p:
+                return os.path.basename(p)
+        return None
+    return interp
+
+
+def _unwrap_stage_command(
     tokens: list[tuple[str, bool]],
     *,
-    has_cd: bool = False,
-    inherited_env: dict[str, str] | None = None,
-) -> bool:
-    """Return True if explicit or inherited startup settings can execute unmodeled code."""
-    env_map = os.environ if inherited_env is None else inherited_env
+    inherited_env: dict[str, str],
+) -> tuple[int, dict[str, str], set[str], bool]:
+    """Unwrap leading assignments and execution wrappers (`env`, `nice`, `exec`, `timeout`, ...).
+
+    Returns ``(cmd_idx, explicit_vars, unset_vars, wrapper_unsafe)``.
+    """
     idx = 0
     unset_vars: set[str] = set()
     explicit_vars: dict[str, str] = {}
@@ -9549,8 +9609,8 @@ def _stage_has_unsafe_startup_env(
     def _consume_assignments(start: int) -> int:
         pos = start
         while pos < len(tokens):
-            word, special = tokens[pos]
-            if not special and "=" in word:
+            word, _special = tokens[pos]
+            if "=" in word:
                 name, _, val = word.partition("=")
                 if name and (name[0].isalpha() or name[0] == "_") and all(
                     ch.isalnum() or ch == "_" for ch in name
@@ -9568,7 +9628,7 @@ def _stage_has_unsafe_startup_env(
         if cmd_base == "env":
             idx += 1
             while idx < len(tokens):
-                tok, special = tokens[idx]
+                tok = tokens[idx][0]
                 if tok == "--":
                     idx += 1
                     break
@@ -9584,13 +9644,13 @@ def _stage_has_unsafe_startup_env(
                     idx += 1
                     continue
                 if tok in ("-i", "-"):
-                    unset_vars.update(env_map.keys())
+                    unset_vars.update(inherited_env.keys())
                     explicit_vars.clear()
                     idx += 1
                     continue
                 if tok.startswith("-") and len(tok) > 1:
                     # `env -C` / `--chdir` / `-S` can shift cwd or split arguments dynamically.
-                    return True
+                    return idx, explicit_vars, unset_vars, True
                 break
             idx = _consume_assignments(idx)
             continue
@@ -9602,23 +9662,141 @@ def _stage_has_unsafe_startup_env(
                 if is_end:
                     break
             continue
+        if cmd_base in ("builtin", "nohup", "setsid"):
+            idx += 1
+            if idx < len(tokens) and tokens[idx][0] == "--":
+                idx += 1
+            continue
+        if cmd_base == "exec":
+            idx += 1
+            while idx < len(tokens):
+                tok = tokens[idx][0]
+                if tok == "--":
+                    idx += 1
+                    break
+                if tok == "-c":
+                    unset_vars.update(inherited_env.keys())
+                    explicit_vars.clear()
+                    idx += 1
+                    continue
+                if tok == "-l":
+                    idx += 1
+                    continue
+                if tok == "-a" and idx + 1 < len(tokens):
+                    idx += 2
+                    continue
+                if tok.startswith("-"):
+                    return idx, explicit_vars, unset_vars, True
+                break
+            continue
+        if cmd_base == "nice":
+            idx += 1
+            while idx < len(tokens):
+                tok = tokens[idx][0]
+                if tok == "--":
+                    idx += 1
+                    break
+                if tok == "-n" and idx + 1 < len(tokens):
+                    idx += 2
+                    continue
+                if tok.startswith("--adjustment=") or (tok.startswith("-n") and len(tok) > 2):
+                    idx += 1
+                    continue
+                if tok.startswith("-") and len(tok) > 1 and tok[1:].lstrip("+-").isdigit():
+                    idx += 1
+                    continue
+                if tok.startswith("-"):
+                    return idx, explicit_vars, unset_vars, True
+                break
+            continue
+        if cmd_base == "time":
+            idx += 1
+            while idx < len(tokens) and tokens[idx][0] in ("-p", "--"):
+                is_end = tokens[idx][0] == "--"
+                idx += 1
+                if is_end:
+                    break
+            continue
+        if cmd_base == "timeout":
+            idx += 1
+            while idx < len(tokens):
+                tok = tokens[idx][0]
+                if tok == "--":
+                    idx += 1
+                    break
+                if tok in ("-s", "--signal", "-k", "--kill-after") and idx + 1 < len(tokens):
+                    idx += 2
+                    continue
+                if tok.startswith(("--signal=", "--kill-after=")) or tok in (
+                    "--preserve-status",
+                    "--foreground",
+                    "-v",
+                    "--verbose",
+                ):
+                    idx += 1
+                    continue
+                if tok.startswith("-"):
+                    return idx, explicit_vars, unset_vars, True
+                break
+            if idx < len(tokens):
+                idx += 1  # consume duration argument
+            continue
+        if cmd_base == "stdbuf":
+            idx += 1
+            while idx < len(tokens):
+                tok = tokens[idx][0]
+                if tok == "--":
+                    idx += 1
+                    break
+                if tok in ("-i", "-o", "-e", "--input", "--output", "--error") and idx + 1 < len(tokens):
+                    idx += 2
+                    continue
+                if tok.startswith(("-i", "-o", "-e", "--input=", "--output=", "--error=")):
+                    idx += 1
+                    continue
+                if tok.startswith("-"):
+                    return idx, explicit_vars, unset_vars, True
+                break
+            continue
+        if cmd_base == "caffeinate":
+            idx += 1
+            while idx < len(tokens):
+                tok = tokens[idx][0]
+                if tok == "--":
+                    idx += 1
+                    break
+                if tok in ("-t", "-w") and idx + 1 < len(tokens):
+                    idx += 2
+                    continue
+                if tok.startswith("-") and len(tok) > 1 and set(tok[1:]) <= set("dimsu"):
+                    idx += 1
+                    continue
+                if tok.startswith("-"):
+                    return idx, explicit_vars, unset_vars, True
+                break
+            continue
         break
+    return idx, explicit_vars, unset_vars, False
+
+
+def _stage_has_unsafe_startup_env(
+    tokens: list[tuple[str, bool]],
+    *,
+    has_cd: bool = False,
+    inherited_env: dict[str, str] | None = None,
+    cwd: Path | None = None,
+) -> bool:
+    """Return True if explicit or inherited startup settings can execute unmodeled code."""
+    env_map = dict(os.environ) if inherited_env is None else inherited_env
+    idx, explicit_vars, unset_vars, wrapper_unsafe = _unwrap_stage_command(
+        tokens, inherited_env=env_map
+    )
+    if wrapper_unsafe:
+        return True
 
     for name, val in explicit_vars.items():
         if val and (name in _EXPLICIT_UNSAFE_STARTUP_ENV_VARS or name.startswith("BASH_FUNC_")):
             return True
-
-    if idx >= len(tokens):
-        return False
-    cmd_word = os.path.basename(tokens[idx][0])
-    cmd_args = [tok for tok, _ in tokens[idx + 1:]]
-
-    if cmd_word == "bash":
-        for arg in cmd_args:
-            if arg == "--":
-                break
-            if arg in ("--rcfile", "--init-file") or arg.startswith(("--rcfile=", "--init-file=")):
-                return True
 
     def _active(var: str) -> bool:
         if var in explicit_vars:
@@ -9627,40 +9805,62 @@ def _stage_has_unsafe_startup_env(
             return False
         return bool(env_map.get(var))
 
-    for var in _SHELL_STARTUP_ENV_BY_CMD.get(cmd_word, ()):
+    # [R14-P1-1] Unconditional startup-code / shell-injection env vars (active unless explicitly
+    # cleared by `env -u`/`env -i`/`exec -c`): covers wrappers (`nice`, `exec`, `timeout`),
+    # direct executable scripts with shell shebangs, and subshells.
+    for var in _UNCONDITIONAL_STARTUP_ENV_VARS:
         if _active(var):
             return True
-    if cmd_word in ("bash", "sh"):
-        for k in env_map:
-            if k.startswith("BASH_FUNC_") and k not in unset_vars and env_map.get(k):
+    for k in env_map:
+        if k.startswith("BASH_FUNC_") and k not in unset_vars and env_map.get(k):
+            return True
+
+    if idx >= len(tokens):
+        return False
+    raw_cmd_tok = tokens[idx][0]
+    cmd_word = os.path.basename(raw_cmd_tok)
+    shebang_interp = _read_shebang_interpreter(raw_cmd_tok, cwd)
+    effective_interps = {cmd_word}
+    if shebang_interp:
+        effective_interps.add(shebang_interp)
+    cmd_args = [tok for tok, _ in tokens[idx + 1:]]
+
+    if "bash" in effective_interps:
+        for arg in cmd_args:
+            if arg == "--":
+                break
+            if arg in ("--rcfile", "--init-file") or arg.startswith(("--rcfile=", "--init-file=")):
+                return True
+
+    for interp in effective_interps:
+        for var in _SHELL_STARTUP_ENV_BY_CMD.get(interp, ()):
+            if _active(var):
+                return True
+    # Direct executable scripts whose shebang could not be read: check R/CDPATH/ZDOTDIR conservatively
+    # when filename suggests those interpreters.
+    low_cmd = cmd_word.lower()
+    if low_cmd.endswith(".zsh") and _active("ZDOTDIR"):
+        return True
+    if low_cmd.endswith(".r"):
+        for var in ("R_PROFILE", "R_PROFILE_USER", "R_ENVIRON", "R_ENVIRON_USER"):
+            if _active(var):
                 return True
     if has_cd and _active("CDPATH"):
         return True
-    for var in ("LD_PRELOAD", "DYLD_INSERT_LIBRARIES"):
-        if _active(var):
-            return True
     return False
 
 
-def _is_simple_non_eval_stage(stage: str, *, has_cd: bool = False) -> bool:
+def _is_simple_non_eval_stage(
+    stage: str, *, has_cd: bool = False, cwd: Path | None = None
+) -> bool:
     """Return True iff ``stage`` tokenizes to a non-empty simple command (not eval / shell -c / startup injection)."""
     tokens = _tokenize_isolation_stage(stage)
     if not tokens:
         return False
-    if _stage_has_unsafe_startup_env(tokens, has_cd=has_cd):
+    if _stage_has_unsafe_startup_env(tokens, has_cd=has_cd, cwd=cwd):
         return False
-    idx = 0
-    while idx < len(tokens):
-        word, special = tokens[idx]
-        if not special and "=" in word:
-            name, _, _ = word.partition("=")
-            if name and (name[0].isalpha() or name[0] == "_") and all(
-                ch.isalnum() or ch == "_" for ch in name
-            ):
-                idx += 1
-                continue
-        break
-    if idx >= len(tokens):
+    idx, _exp, _unset, wrapper_unsafe = _unwrap_stage_command(tokens, inherited_env=dict(os.environ))
+    if wrapper_unsafe or idx >= len(tokens):
         return False
     cmd_word = os.path.basename(tokens[idx][0])
     if cmd_word == "eval":
@@ -9972,16 +10172,27 @@ def _classify_call_isolation(
         stages.append(raw_cmd[stage_start:])
 
     if len(stages) == 1:
-        return "single-stage" if _is_simple_non_eval_stage(stages[0], has_cd=False) else "unisolated"
+        return (
+            "single-stage"
+            if _is_simple_non_eval_stage(stages[0], has_cd=False, cwd=cwd)
+            else "unisolated"
+        )
     if len(stages) == 2:
         is_cd, is_phys, cd_target = _parse_cd_isolation_stage(stages[0])
-        if is_cd and cd_target is not None and _is_simple_non_eval_stage(stages[1], has_cd=True):
+        if is_cd and cd_target is not None:
             if is_phys or ".." in Path(cd_target).parts:
                 return "unisolated"
+            cd_cwd = cwd
             if cwd is not None and root is not None:
                 if not _cd_target_is_proof_safe(is_phys, cd_target, cwd, os.path.realpath(root)):
                     return "unisolated"
-            return "single-stage"
+                cd_cwd = (
+                    Path(cd_target)
+                    if os.path.isabs(cd_target)
+                    else Path(os.path.abspath(cwd / cd_target))
+                )
+            if _is_simple_non_eval_stage(stages[1], has_cd=True, cwd=cd_cwd):
+                return "single-stage"
     return "unisolated"
 
 
@@ -10640,7 +10851,10 @@ def main() -> int:
             # settings (e.g. `BASH_ENV`, `ENV`, `ZDOTDIR`, `R_PROFILE`, `env -C`) can run code.
             inv_off = invocation.get("offset") if invocation else None
             if isinstance(inv_off, int) and args.bash_cmd:
-                root_real_main = os.path.realpath(_record_root(args, cwd))
+                raw_root_main = _record_root(args, cwd)
+                root_real_main = (
+                    os.path.realpath(raw_root_main) if raw_root_main is not None else None
+                )
                 cur_cd_base = cwd
                 saw_cd_before = False
                 for st_start, st_end in stage_spans:
@@ -10653,8 +10867,13 @@ def main() -> int:
                             if (
                                 not is_plain
                                 or cd_tok is None
-                                or not _cd_target_is_proof_safe(
-                                    is_phys, cd_tok, cur_cd_base, root_real_main
+                                or is_phys
+                                or ".." in Path(cd_tok).parts
+                                or (
+                                    root_real_main is not None
+                                    and not _cd_target_is_proof_safe(
+                                        is_phys, cd_tok, cur_cd_base, root_real_main
+                                    )
                                 )
                             ):
                                 event["_script_identity_unresolved"] = True
@@ -10667,7 +10886,7 @@ def main() -> int:
                     elif st_start <= inv_off < st_end:
                         st_toks = _tokenize_isolation_stage(st_text)
                         if st_toks is None or _stage_has_unsafe_startup_env(
-                            st_toks, has_cd=saw_cd_before
+                            st_toks, has_cd=saw_cd_before, cwd=cur_cd_base
                         ):
                             event["_script_identity_unresolved"] = True
                         break

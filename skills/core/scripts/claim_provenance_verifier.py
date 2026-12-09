@@ -2288,6 +2288,13 @@ def _apply_fresh_disk_status(
         cur["disk"] = disk_cmp
         cur["disk_sha256"] = disk_sha256
         cur["status"] = status
+        if (
+            raw is not None
+            and isinstance(raw.get("identity"), dict)
+            and isinstance(raw["identity"].get("mtime_ns"), int)
+            and not isinstance(raw["identity"].get("mtime_ns"), bool)
+        ):
+            cur["_observed_mtime_ns"] = raw["identity"]["mtime_ns"]
         out.append(cur)
     return out
 
@@ -2923,6 +2930,69 @@ def _verify_dvc_params_live(
     return "verified", None, None
 
 
+def _has_malformed_tool_hash(rec: dict[str, Any]) -> bool:
+    """Return True when ``rec`` carries a non-null ``tool_hash`` that fails digest validation."""
+    raw_th = rec.get("tool_hash")
+    return raw_th is not None and _normalize_tool_hash(raw_th) is None
+
+
+def _rec_has_timing_bound(rec: dict[str, Any]) -> bool:
+    """Return True when ``rec`` carries a numeric ``expected_mtime`` or ``not_after_mtime``."""
+    for key in ("expected_mtime", "not_after_mtime"):
+        val = rec.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return True
+    return False
+
+
+def _check_declared_step_output_mtime(
+    raw_step: dict[str, Any],
+    table_rel: str,
+    repo_root: Path,
+    root_real: str,
+    hash_cache: _FileHashCache,
+    write: dict[str, Any] | None = None,
+) -> str | None:
+    """Check persisted ``expected_mtime`` for ``table_rel`` on ``raw_step``.
+
+    Returns ``"drifted"`` if live mtime disagrees with ``expected_mtime`` and ``write`` did not
+    record a newer observed write at that exact live mtime, else ``None``.
+    """
+    outs = raw_step.get("outputs")
+    if not isinstance(outs, list):
+        return None
+    canon_table = _canonical_repo_rel(table_rel, root_real) or table_rel
+    matching = [
+        ro
+        for ro in outs
+        if isinstance(ro, dict) and _canonical_repo_rel(ro.get("path"), root_real) == canon_table
+    ]
+    if len(matching) != 1:
+        return None
+    exp_m = matching[0].get("expected_mtime")
+    if not isinstance(exp_m, (int, float)) or isinstance(exp_m, bool):
+        return None
+    _sha, live_ident, err_kind, _detail = hash_cache.digest_with_identity_contained(
+        canon_table, repo_root, algo="sha256"
+    )
+    if err_kind is not None or live_ident is None:
+        return None
+    live_mtime = live_ident["mtime_ns"] / 1_000_000_000.0
+    if abs(live_mtime - float(exp_m)) <= eds._MTIME_SLACK:
+        return None
+    # If an observed write itself recorded this exact newer live mtime, the observed run is
+    # newer than the stale export (not a post-run `touch`), so do not treat it as output drift.
+    if write is not None:
+        obs_mtime_ns = write.get("_observed_mtime_ns")
+        if (
+            isinstance(obs_mtime_ns, int)
+            and not isinstance(obs_mtime_ns, bool)
+            and obs_mtime_ns == live_ident["mtime_ns"]
+        ):
+            return None
+    return "drifted"
+
+
 def _live_file_matches_declared_record(
     rec: dict[str, Any],
     norm_path: str,
@@ -2955,11 +3025,25 @@ def _live_file_matches_declared_record(
         rec_sha = _normalize_sha256(recorded.get("sha256"))
         rec_status = recorded.get("hash_status")
         if rec_sha is not None and rec_status in ("matches-run", "at-export"):
-            cur_sha, err_kind, _detail = hash_cache.sha256_contained(norm_path, repo_root)
+            cur_sha, cur_ident, err_kind, _detail = hash_cache.digest_with_identity_contained(
+                norm_path, repo_root, algo="sha256"
+            )
             if err_kind is None and cur_sha is not None:
-                if cur_sha == rec_sha:
-                    return "tool-verified" if rec_status == "matches-run" else "at-export"
-                return "drifted"
+                if cur_sha != rec_sha:
+                    return "drifted"
+                # [R14-P2-3] Also enforce persisted Snakemake timing bounds before accepting a
+                # restored `recorded` digest (bytes restored with a later mtime still drifted!).
+                if cur_ident is not None:
+                    live_mtime = cur_ident["mtime_ns"] / 1_000_000_000.0
+                    exp_m = rec.get("expected_mtime")
+                    if isinstance(exp_m, (int, float)) and not isinstance(exp_m, bool):
+                        if abs(live_mtime - float(exp_m)) > eds._MTIME_SLACK:
+                            return "drifted"
+                    not_after_m = rec.get("not_after_mtime")
+                    if isinstance(not_after_m, (int, float)) and not isinstance(not_after_m, bool):
+                        if live_mtime > float(not_after_m) + eds._MTIME_SLACK:
+                            return "drifted"
+                return "tool-verified" if rec_status == "matches-run" else "at-export"
             return None
 
     # [R10-P2-2 + R11-P2-6] Snakemake records without a previously proven `recorded` digest:
@@ -3218,6 +3302,20 @@ def _check_declared_step_inputs(
                         "code": "declared_input_not_tool_verified",
                     })
                     continue
+            # [R14-P2-2] A previously exported `changed-since-run` whose sole basis was a malformed
+            # `tool_hash` (e.g. `{"md5": "invalid"}`) degrades to `unverified`, not contradiction.
+            if (
+                status == "changed-since-run"
+                and not isinstance(inp.get("recorded"), dict)
+                and not _rec_has_timing_bound(inp)
+                and _has_malformed_tool_hash(inp)
+            ):
+                unverified.append({
+                    "path": rpath,
+                    "hash_status": "malformed-tool-hash",
+                    "code": "declared_input_unverified",
+                })
+                continue
             drifted.append({
                 "path": rpath,
                 "hash_status": status,
@@ -3771,6 +3869,7 @@ def _evaluate_joined_declared_steps(
     tool_verified_clean: list[dict[str, Any]] = []
     tool_verified_unv: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
     malformed_steps: list[dict[str, Any]] = []
+    ambiguous_drifted_steps: list[tuple[str, str]] = []
     at_export_steps: list[dict[str, Any]] = []
     workflow_mismatches: list[str] = []
 
@@ -3789,9 +3888,10 @@ def _evaluate_joined_declared_steps(
         )
         step_wf = _canonical_repo_rel(raw_wf, root_real)
         if canon_script_rel is None or step_wf is None or canon_script_rel != step_wf:
-            # [R13-P2-3] Snakemake metadata often leaves `workflow_file: null`; when an observed
-            # Snakemake workflow script matches a Snakemake declared step on output bytes, still
-            # check its declared inputs for confirmed drift before granting script-only verification.
+            # [R13-P2-3 + R14-P2-4] When a Snakemake declared step has `workflow_file: null`, we
+            # cannot prove whether it came from `canon_script_rel` or another Snakefile: check its
+            # inputs and output mtime so drift blocks `strict` (`unverified`) without falsely
+            # attaching another workflow's input drift as a contradiction.
             if (
                 step_wf is None
                 and isinstance(raw_step, dict)
@@ -3807,21 +3907,32 @@ def _evaluate_joined_declared_steps(
                     hash_cache=hash_cache,
                     yaml_cache=yaml_cache,
                 )
+                out_mtime_drift = _check_declared_step_output_mtime(
+                    raw_step, table_rel, repo_root, root_real, hash_cache, write
+                )
                 if dr_smk:
-                    primary_code = dr_smk[0].get("code") or "declared_input_drifted"
                     parts = ", ".join(f"{d['path']} ({d['hash_status']})" for d in dr_smk)
-                    return {
-                        "verdict": "contradiction",
-                        "code": primary_code,
-                        "message": (
-                            f"declared step {step_id} producing {table_rel} has drifted "
-                            f"inputs/params: {parts}"
-                        ),
-                        "declared_step": step_id,
-                        "drifted_inputs": dr_smk,
-                    }
+                    ambiguous_drifted_steps.append((step_id, f"drifted inputs/params: {parts}"))
+                elif out_mtime_drift == "drifted":
+                    ambiguous_drifted_steps.append((step_id, "output mtime drifted vs expected_mtime"))
             workflow_mismatches.append(f"{step_id or '?'} ({step_wf or '?'})")
             continue
+
+        # [R14-P2-3] Exact workflow match: also verify persisted output `expected_mtime`!
+        if isinstance(raw_step, dict) and isinstance(step_id, str):
+            out_mtime_drift = _check_declared_step_output_mtime(
+                raw_step, table_rel, repo_root, root_real, hash_cache, write
+            )
+            if out_mtime_drift == "drifted":
+                return {
+                    "verdict": "contradiction",
+                    "code": "declared_output_drifted",
+                    "message": (
+                        f"declared workflow output {table_rel} ({step_id}) mtime changed on disk "
+                        "relative to expected_mtime"
+                    ),
+                    "declared_step": step_id,
+                }
 
         unv_for_step: list[dict[str, Any]] = []
         if isinstance(step_id, str):
@@ -3898,6 +4009,19 @@ def _evaluate_joined_declared_steps(
             "message": (
                 f"declared workflow step {step_id or '?'} for {table_rel} has a malformed output "
                 "record; cannot certify output as verified"
+            ),
+            "declared_step": step_id,
+        }
+
+    if ambiguous_drifted_steps:
+        step_id, detail = ambiguous_drifted_steps[0]
+        return {
+            "verdict": "unverified",
+            "code": "ambiguous_workflow_step_drifted",
+            "message": (
+                f"matching workflow step {step_id} for {table_rel} has no workflow_file binding "
+                f"and shows drift ({detail}); cannot certify observed script {script_rel or '?'} "
+                "without disambiguating workflow provenance"
             ),
             "declared_step": step_id,
         }
@@ -4534,6 +4658,40 @@ def _verify_table(
                             )
                         )
                         continue
+                    # [R14-P2-2] A previously exported `changed-since-run` output whose sole basis
+                    # was a malformed `tool_hash` degrades to `unverified`, not contradiction.
+                    if (
+                        hstatus == "changed-since-run"
+                        and isinstance(raw_step_out, dict)
+                        and not raw_step_out.get("conflict")
+                        and isinstance(raw_step_out.get("outputs"), list)
+                    ):
+                        m_outs_chk = [
+                            ro
+                            for ro in raw_step_out["outputs"]
+                            if isinstance(ro, dict)
+                            and _canonical_repo_rel(ro.get("path"), root_real) == canonical_path
+                        ]
+                        if (
+                            len(m_outs_chk) == 1
+                            and not isinstance(m_outs_chk[0].get("recorded"), dict)
+                            and not _rec_has_timing_bound(m_outs_chk[0])
+                            and _has_malformed_tool_hash(m_outs_chk[0])
+                        ):
+                            unverified.append(
+                                _issue(
+                                    "unverified",
+                                    "declared_output_unverified",
+                                    norm_table,
+                                    (
+                                        f"declared workflow output {norm_table} ({step_id or 'declared step'}) "
+                                        "has a malformed tool_hash; cannot treat export drift as proven"
+                                    ),
+                                    declared_step=step_id,
+                                    hash_status="malformed-tool-hash",
+                                )
+                            )
+                            continue
                     msg = (
                         f"declared workflow output {norm_table} ({step_id or 'declared step'}) "
                         f"has hash_status={hstatus!r}"
