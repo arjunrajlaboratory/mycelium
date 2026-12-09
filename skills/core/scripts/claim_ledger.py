@@ -17,6 +17,7 @@ import argparse
 import ast
 import copy
 import datetime as dt
+import errno
 import hashlib
 import json
 import os
@@ -193,6 +194,28 @@ def _sha256_text(text: str) -> str:
     return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _open_regular_fd_readonly(path: Path, label: str) -> int:
+    """Open `path` without following symlinks or blocking on FIFOs, verifying S_ISREG via fstat."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ClaimLedgerError(f"Unsafe non-regular symlink {label}: {path}") from exc
+        if exc.errno == errno.ENXIO:
+            raise ClaimLedgerError(f"Unsafe non-regular FIFO/special {label}: {path}") from exc
+        raise ClaimLedgerError(f"Cannot open {label} {path}: {exc}") from exc
+    try:
+        meta = os.fstat(fd)
+    except OSError as exc:
+        os.close(fd)
+        raise ClaimLedgerError(f"Cannot fstat {label} {path}: {exc}") from exc
+    if not stat.S_ISREG(meta.st_mode):
+        os.close(fd)
+        raise ClaimLedgerError(f"Unsafe non-regular {label}: {path}")
+    return fd
+
+
 def _check_regular_file(path: Path, label: str) -> os.stat_result:
     try:
         meta = path.lstat()
@@ -204,20 +227,25 @@ def _check_regular_file(path: Path, label: str) -> os.stat_result:
 
 
 def _read_regular_utf8(path: Path, label: str) -> str:
-    _check_regular_file(path, label)
+    fd = _open_regular_fd_readonly(path, label)
     try:
-        return path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
+        with os.fdopen(fd, "rb") as fh:
+            raw = fh.read()
+    except OSError as exc:
+        raise ClaimLedgerError(f"Cannot read UTF-8 {label} {path}: {exc}") from exc
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
         raise ClaimLedgerError(f"Cannot read UTF-8 {label} {path}: {exc}") from exc
 
 
 def _sha256_file(path: Path, digest_cache: dict[Path, str] | None = None) -> str:
     if digest_cache is not None and path in digest_cache:
         return digest_cache[path]
-    _check_regular_file(path, "file")
+    fd = _open_regular_fd_readonly(path, "file")
     h = hashlib.sha256()
     try:
-        with open(path, "rb") as fh:
+        with os.fdopen(fd, "rb") as fh:
             for chunk in iter(lambda: fh.read(65536), b""):
                 h.update(chunk)
     except OSError as exc:
@@ -1612,6 +1640,7 @@ def compute_claim_hash(
     report_cache: dict[Path, list[tuple[str, bool]]] | None = None,
     resolved_line_out: dict[str, int] | None = None,
     check_hashes_out: dict[str, dict[str, str | None]] | None = None,
+    value_file_hashes_out: dict[str, dict[str, str | None]] | None = None,
 ) -> tuple[str, str, list[str], str | None]:
     """Compute `(current_hash, evidence_hash, missing, anchor_method)` for `claim`."""
     missing: list[str] = []
@@ -1699,6 +1728,8 @@ def compute_claim_hash(
         else:
             value_file_hashes[vf] = None
             missing.append(f"value_file:{vf}")
+    if value_file_hashes_out is not None:
+        value_file_hashes_out[claim.id] = dict(value_file_hashes)
 
     asset_snapshot: dict[str, dict[str, Any]] = {}
     for aid in sorted(set(claim.data_assets)):
@@ -2845,6 +2876,7 @@ def evaluate_ledger(
     _include_advisories: bool = True,
     _include_provenance: bool = True,
     _provenance_result: dict[str, Any] | None = None,
+    _value_file_hashes_out: dict[str, dict[str, str | None]] | None = None,
 ) -> EvaluationResult:
     """Deterministically evaluate claim states, hashes, DAG propagation, and report coverage."""
     root = Path(os.path.abspath(repo_root))
@@ -2901,6 +2933,7 @@ def evaluate_ledger(
             report_cache=report_cache,
             resolved_line_out=resolved_lines,
             check_hashes_out=check_hashes_by_claim,
+            value_file_hashes_out=_value_file_hashes_out,
         )
         cur_hashes[cid] = chash
         ev_hashes[cid] = ehash
@@ -4464,22 +4497,47 @@ def ingest_review(
     cleared_now: list[str] = []
     clear_skipped: list[dict[str, Any]] = []
     verified_evidence: dict[str, str] = {}
-    prov_cache: dict[str, Any] | None = (
-        _run_provenance_verification(ledger, root_abs, topological_order(ledger))
-        if ledger.has_enforcing_provenance()
-        else None
-    )
-    ev_cur = evaluate_ledger(
+    hashed_vf_by_claim: dict[str, dict[str, str | None]] = {}
+    value_file_race: dict[str, str] = {}
+    ev_pre = evaluate_ledger(
         ledger,
         root_abs,
         _file_cache=file_cache,
         _report_cache=report_cache,
         _include_advisories=False,
-        _provenance_result=prov_cache,
+        _include_provenance=False,
+        _value_file_hashes_out=hashed_vf_by_claim,
     )
+    prov_cache: dict[str, Any] | None = None
+    if ledger.has_enforcing_provenance():
+        prov_cache = _run_provenance_verification(ledger, root_abs, ev_pre.topo_order)
+        prov_claims_map = prov_cache.get("claims") or {}
+        for cid in ev_pre.topo_order:
+            if ledger.provenance_mode(cmap[cid]) == "advisory":
+                continue
+            prov_vf = (prov_claims_map.get(cid) or {}).get("value_file_hashes")
+            if not isinstance(prov_vf, dict):
+                continue
+            eval_vf = {
+                k: v for k, v in (hashed_vf_by_claim.get(cid) or {}).items() if v is not None
+            }
+            if eval_vf != prov_vf:
+                value_file_race[cid] = "stale_review:value_file_changed_during_verification"
+        ev_cur = evaluate_ledger(
+            ledger,
+            root_abs,
+            _file_cache=file_cache,
+            _report_cache=report_cache,
+            _include_advisories=False,
+            _provenance_result=prov_cache,
+        )
+    else:
+        ev_cur = ev_pre
 
     def _evidence_passes_snapshot_and_mtime(cid: str, cev: ClaimEvaluation, claim: Claim) -> str | None:
         """Return None if `cid` passes review-time snapshot + transitive mtime checks, else skip reason."""
+        if cid in value_file_race:
+            return value_file_race[cid]
         if prior_review is not None:
             if cid not in pinned_evidence:
                 return "stale_review:claim_missing_from_pinned_review"
@@ -5025,13 +5083,24 @@ def persist_check_receipts(
             existing = fresh.check_receipts.get(cid)
             prior = pre_receipts_by_claim.get(cid)
             if existing is not None and existing != prior:
+                ex_ns = existing.get("ran_at_ns")
+                new_ns = receipt.get("ran_at_ns")
                 ex_ran = existing.get("ran_at")
                 new_ran = receipt.get("ran_at")
-                if not (
-                    isinstance(ex_ran, str)
-                    and isinstance(new_ran, str)
-                    and new_ran > ex_ran
+                ex_passed = existing.get("status") == "passed"
+                new_passed = receipt.get("status") == "passed"
+                if (
+                    isinstance(ex_ns, int)
+                    and not isinstance(ex_ns, bool)
+                    and isinstance(new_ns, int)
+                    and not isinstance(new_ns, bool)
                 ):
+                    newer = new_ns > ex_ns or (new_ns == ex_ns and ex_passed and not new_passed)
+                elif isinstance(ex_ran, str) and isinstance(new_ran, str):
+                    newer = new_ran > ex_ran or (new_ran == ex_ran and ex_passed and not new_passed)
+                else:
+                    newer = False
+                if not newer:
                     raise ClaimLedgerError(
                         f"claim {cid}: a newer or concurrent check receipt was published while "
                         "checks ran; refusing to overwrite newer evidence"

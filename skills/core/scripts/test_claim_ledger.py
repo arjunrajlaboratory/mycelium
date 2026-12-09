@@ -3253,3 +3253,97 @@ def test_codex_verification_round1_overrides_conjectures_stale_publish_auto_valu
     preserved = cl.load_ledger(pub_path, pub_repo)
     assert preserved.check_receipts["C1"]["status"] == "failed"
     assert preserved.check_receipts["C1"]["evidence_hash"] == fast_res["receipts"]["C1"]["evidence_hash"]
+
+
+def test_codex_verification_round2_same_second_failure_value_race_and_nonblocking_fifo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round-2 Codex P2 regressions: same-second failure tiebreaker, auto-value race detection,
+    and O_NONBLOCK/O_NOFOLLOW FIFO safety on ledger and artifact reads."""
+    import hashlib
+    import os
+
+    # [R2-P2-3] Same-second (even identical-timestamp) failure beats an earlier pass,
+    # whereas an equal-timestamp pass NEVER overwrites an existing failure!
+    repo, ledger = _basic_repo(tmp_path / "tie")
+    chk_f = _write(repo / "tests" / "test_tie.py", "def test_ok():\n    assert True\n")
+    ledger.get_claim("C1").checks.append("tests/test_tie.py")
+    lpath = repo / ".living" / "claims.json"
+    cl.save_ledger(ledger, lpath, repo)
+
+    res1 = cl.run_ledger_checks(ledger, repo, claim_ids=["C1"], ledger_path=lpath)
+    pass_rec = dict(res1["receipts"]["C1"])
+    pass_rec["ran_at"] = "2026-12-08T20:00:00Z"
+    pass_rec["ran_at_ns"] = 1_765_224_000_000_000_000
+    cl.persist_check_receipts(
+        lpath,
+        repo,
+        {"C1": pass_rec},
+        expected_checks_by_claim={"C1": {"tests/test_tie.py"}},
+        pre_receipts_by_claim={"C1": None},
+    )
+    # A concurrent failure with the EXACT same ran_at AND ran_at_ns overwrites the pass!
+    fail_rec = dict(pass_rec)
+    fail_rec["status"] = "failed"
+    cl.persist_check_receipts(
+        lpath,
+        repo,
+        {"C1": fail_rec},
+        expected_checks_by_claim={"C1": {"tests/test_tie.py"}},
+        pre_receipts_by_claim={"C1": None},
+    )
+    assert cl.load_ledger(lpath, repo).check_receipts["C1"]["status"] == "failed"
+    # Conversely, a concurrent pass with the SAME timestamp cannot overwrite the failure!
+    with pytest.raises(cl.ClaimLedgerError, match="refusing to overwrite newer evidence"):
+        cl.persist_check_receipts(
+            lpath,
+            repo,
+            {"C1": pass_rec},
+            expected_checks_by_claim={"C1": {"tests/test_tie.py"}},
+            pre_receipts_by_claim={"C1": None},
+        )
+    assert cl.load_ledger(lpath, repo).check_receipts["C1"]["status"] == "failed"
+
+    # [R2-P2-4] Concurrent replacement of auto-discovered numbers.json between hashing and
+    # provenance verification blocks ingest_review --clear!
+    r2, l2 = _basic_repo(tmp_path / "race")
+    l2.verification = {"provenance": "no-contradictions"}
+    rel_t = "analysis/demo/out_cov.csv"
+    t_sha = hashlib.sha256((r2 / rel_t).read_bytes()).hexdigest()
+    num_p = _write(
+        r2 / "analysis" / "demo" / "outputs" / "numbers.json",
+        json.dumps({"values": [{"key": "k", "value": 1, "source": {"path": rel_t, "sha256": t_sha, "locator": {"row": 1}}}]}),
+    )
+    ev0 = cl.evaluate_ledger(l2, r2)
+    rev = _write(
+        r2 / ".living" / "outputs" / "reviews" / "r_race.md",
+        _valid_review(title="# Clean", snapshot=ev0.full_snapshot_hash, findings_body="No findings.\n"),
+    )
+    orig_verify = cl._run_provenance_verification
+
+    def _racy_verify(*args, **kwargs):
+        # Mutate numbers.json RIGHT AFTER ev_pre hashed V1, before provenance runs!
+        _write(
+            num_p,
+            json.dumps({"values": [{"key": "k", "value": 2, "source": {"path": rel_t, "sha256": t_sha, "locator": {"row": 1}}}]}),
+        )
+        return orig_verify(*args, **kwargs)
+
+    monkeypatch.setattr(cl, "_run_provenance_verification", _racy_verify)
+    res_race = cl.ingest_review(l2, rev, r2, clear_claims=["C1"])
+    assert res_race["cleared_claims"] == []
+    assert any(
+        s["claim_id"] == "C1" and "value_file_changed_during_verification" in s["reason"]
+        for s in res_race["clear_skipped"]
+    )
+
+    # [R2-P2-5] Non-blocking O_NOFOLLOW/O_NONBLOCK open rejects a FIFO immediately without hanging!
+    if hasattr(os, "mkfifo"):
+        fifo_dir = tmp_path / "fifo_repo"
+        (fifo_dir / ".living").mkdir(parents=True)
+        fifo_path = fifo_dir / ".living" / "claims.json"
+        os.mkfifo(fifo_path)
+        with pytest.raises(cl.ClaimLedgerError, match="non-regular"):
+            cl._read_regular_utf8(fifo_path, "ledger")
+        with pytest.raises(cl.ClaimLedgerError, match="non-regular"):
+            cl._sha256_file(fifo_path)

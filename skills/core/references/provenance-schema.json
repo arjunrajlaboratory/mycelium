@@ -410,6 +410,12 @@
             "stop-backfill"
           ]
         },
+        "call_isolation": {
+          "enum": [
+            "single-stage",
+            "unisolated"
+          ]
+        },
         "script_source": {
           "type": [
             "string",

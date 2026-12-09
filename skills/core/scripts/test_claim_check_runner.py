@@ -346,12 +346,12 @@ def test_auto_falls_back_to_unittest_or_python_when_pytest_unavailable(tmp_path:
         "        self.assertTrue(True)\n",
     )
     _write(
-        tmp_path / "tests" / "test_plain.py",
+        tmp_path / "checks" / "verify_plain.py",
         "assert 3 * 3 == 9\nprint('plain ok')\n",
     )
     root, ledger, c1 = _basic_repo(
         tmp_path,
-        checks=["tests/test_unit.py", "tests/test_plain.py"],
+        checks=["tests/test_unit.py", "checks/verify_plain.py"],
     )
     with patch.object(ccr, "_probe_pytest_available", return_value=False):
         receipt = ccr.run_claim_checks(c1, ledger, root, runner="auto")
@@ -360,8 +360,13 @@ def test_auto_falls_back_to_unittest_or_python_when_pytest_unavailable(tmp_path:
     assert by_path["tests/test_unit.py"]["runner"] == "unittest"
     assert by_path["tests/test_unit.py"]["passed_count"] == 2
     assert by_path["tests/test_unit.py"]["failed_count"] == 0
-    assert by_path["tests/test_plain.py"]["runner"] == "python"
-    assert by_path["tests/test_plain.py"]["passed_count"] is None
+    assert by_path["tests/test_unit.py"]["argv"][-1] == "tests/test_unit.py"
+    assert by_path["checks/verify_plain.py"]["runner"] == "python"
+    assert by_path["checks/verify_plain.py"]["passed_count"] is None
+    assert by_path["checks/verify_plain.py"]["argv"] == [
+        by_path["checks/verify_plain.py"]["argv"][0],
+        "checks/verify_plain.py",
+    ]
 
 
 def test_explicit_runners_and_unavailable_pytest(tmp_path: Path) -> None:
@@ -1298,7 +1303,10 @@ def test_p1_1_partial_receipts_and_missing_required_fields_are_invalid() -> None
         assert res["status"] == "passed", f"good ran_at={good_ts!r}: {res}"
 
     # Runner-specific passing counts invariant for BOTH pytest and unittest
-    for test_runner in ("pytest", "unittest"):
+    for test_runner, test_argv in (
+        ("pytest", ["python3", "-m", "pytest", "tests/test_a.py"]),
+        ("unittest", ["python3", "-c", ccr._UNITTEST_BOOTSTRAP, "tests/test_a.py"]),
+    ):
         for field, bad_val in (
             ("passed_count", None),
             ("passed_count", 0),
@@ -1309,14 +1317,19 @@ def test_p1_1_partial_receipts_and_missing_required_fields_are_invalid() -> None
         ):
             rec = copy.deepcopy(base)
             rec["checks"][0]["runner"] = test_runner  # type: ignore[index]
+            rec["checks"][0]["argv"] = list(test_argv)  # type: ignore[index]
             rec["checks"][0][field] = bad_val  # type: ignore[index]
             res = ccr.evaluate_check_receipt(claim, rec, current_evidence_hash=eh, check_hashes=ch, mode="required")
             assert res["status"] == "invalid", f"{test_runner} {field}={bad_val!r}: {res}"
 
     # Plain python & rscript runners pass cleanly with null test counts
-    for script_runner in ("python", "rscript"):
+    for script_runner, script_argv in (
+        ("python", ["python3", "tests/test_a.py"]),
+        ("rscript", ["Rscript", "--vanilla", "tests/test_a.py"]),
+    ):
         rec = copy.deepcopy(base)
         rec["checks"][0]["runner"] = script_runner  # type: ignore[index]
+        rec["checks"][0]["argv"] = list(script_argv)  # type: ignore[index]
         rec["checks"][0]["passed_count"] = None  # type: ignore[index]
         rec["checks"][0]["failed_count"] = None  # type: ignore[index]
         rec["checks"][0]["skipped_count"] = None  # type: ignore[index]
@@ -1674,3 +1687,475 @@ def test_p2_7_unhashable_and_malformed_entry_fields_never_crash(
         res = ccr.evaluate_check_receipt(claim, copied, current_evidence_hash=eh, check_hashes=ch, mode=mode)
         assert res["status"] == "invalid", f"entry.{field}={bad_val!r} mode={mode}: {res}"
 
+
+# ---------------------------------------------------------------------------
+# 10. Round-2 hardening regression tests (R2-P1-5, R2-P1-6, R2-P2-1, R2-P2-3, R2-P2-6)
+# ---------------------------------------------------------------------------
+
+
+def test_r2_p1_5_auto_fails_closed_for_test_like_py_without_unittest_when_pytest_unavailable(
+    tmp_path: Path,
+) -> None:
+    # All three _is_test_like_py shapes with failing pytest-style test functions
+    # (which would exit 0 without running any assertions if invoked as plain `python`).
+    test_paths = [
+        "tests/test_failing_fn.py",
+        "checks/c1_test.py",
+        "tests/verify_in_tests_dir.py",
+    ]
+    for rel in test_paths:
+        _write(tmp_path / rel, "def test_must_fail():\n    assert False, 'never ran'\n")
+
+    # Non-test plain script must STILL execute under plain `python` when pytest is unavailable.
+    _write(tmp_path / "scripts" / "08_tripwire.py", "assert 2 + 2 == 4\nprint('tripwire ok')\n")
+
+    root, ledger, c1 = _basic_repo(tmp_path, checks=test_paths)
+    with patch.object(ccr, "_probe_pytest_available", return_value=False):
+        rec = ccr.run_claim_checks(c1, ledger, root, runner="auto")
+    assert rec["status"] == "error"
+    assert len(rec["checks"]) == len(test_paths)
+    for entry in rec["checks"]:
+        assert entry["status"] == "error"
+        assert entry["failure_reason"] == "pytest_unavailable_for_test_file"
+        assert entry["exit_code"] is None
+        assert entry["passed_count"] is None
+        assert entry["failed_count"] is None
+        assert entry["skipped_count"] is None
+        assert entry["sha256"].startswith("sha256:")
+
+    # Evaluating the error receipt on the current snapshot blocks BOTH advisory and required modes.
+    eh, ch = _eval_claim(ledger, root, "C1")
+    for mode in ccr.CHECK_RECEIPT_MODES:
+        ev = ccr.evaluate_check_receipt(c1, rec, current_evidence_hash=eh, check_hashes=ch, mode=mode)
+        assert ev["status"] == "failed", f"mode={mode}: {ev}"
+        assert any("pytest_unavailable_for_test_file" in r for r in ev["blocking_reasons"])
+
+    # Non-test plain script still passes cleanly under auto when pytest is unavailable.
+    root_s, ledger_s, c_s = _basic_repo(tmp_path, checks=["scripts/08_tripwire.py"])
+    with patch.object(ccr, "_probe_pytest_available", return_value=False):
+        rec_s = ccr.run_claim_checks(c_s, ledger_s, root_s, runner="auto")
+    assert rec_s["status"] == "passed"
+    assert rec_s["checks"][0]["runner"] == "python"
+    assert rec_s["checks"][0]["argv"][-1] == "scripts/08_tripwire.py"
+
+    # A test file merely mentioning "unittest" in a comment without TestCases still fails closed.
+    _write(
+        tmp_path / "tests" / "test_fake_unittest_comment.py",
+        "# unittest\ndef test_never_called():\n    assert False\n",
+    )
+    root_f, ledger_f, c_f = _basic_repo(tmp_path, checks=["tests/test_fake_unittest_comment.py"])
+    with patch.object(ccr, "_probe_pytest_available", return_value=False):
+        rec_f = ccr.run_claim_checks(c_f, ledger_f, root_f, runner="auto")
+    assert rec_f["status"] == "failed"
+    assert rec_f["checks"][0]["runner"] == "unittest"
+    assert rec_f["checks"][0]["status"] == "failed"
+    assert rec_f["checks"][0]["passed_count"] == 0
+
+
+def test_r2_p1_5_unittest_executes_exact_hashed_file_despite_sys_path_collision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Case 1: Stdlib-colliding filename (`math.py` at repo root AND `tests/math.py`).
+    # `python -m unittest math.py` resolves module name `math` -> builtin `math`, skipping the file!
+    r1 = tmp_path / "r1"
+    marker1 = r1 / "math_ran_marker.txt"
+    _write(
+        r1 / "math.py",
+        "import unittest\n"
+        "from pathlib import Path\n\n"
+        "class ShadowMathCheck(unittest.TestCase):\n"
+        "    def test_hashed_math_ran(self):\n"
+        f"        Path({str(marker1)!r}).write_text('root_math', encoding='utf-8')\n"
+        "        self.assertEqual(2 + 2, 4)\n",
+    )
+    root1, ledger1, c1 = _basic_repo(r1, checks=["math.py"])
+    rec1 = ccr.run_claim_checks(c1, ledger1, root1, runner="unittest")
+    assert rec1["status"] == "passed", rec1
+    assert marker1.read_text(encoding="utf-8") == "root_math"
+    assert rec1["checks"][0]["runner"] == "unittest"
+    assert rec1["checks"][0]["passed_count"] == 1
+    assert rec1["checks"][0]["argv"][-1] == "math.py"
+    eh1, ch1 = _eval_claim(ledger1, root1, "C1")
+    assert ccr.evaluate_check_receipt(
+        c1, rec1, current_evidence_hash=eh1, check_hashes=ch1, mode="required"
+    )["status"] == "passed"
+
+    # Case 2: Colliding `tests/test_dup.py` vs top-level `test_dup.py` AND earlier `PYTHONPATH/tests/test_dup.py`.
+    # The shadowed copies PASS, while the actual hashed `tests/test_dup.py` FAILS.
+    # Runner MUST execute the exact hashed `tests/test_dup.py` and fail!
+    r2 = tmp_path / "r2"
+    shadow_dir = tmp_path / "shadow_on_pythonpath"
+    _write(
+        shadow_dir / "tests" / "test_dup.py",
+        "import unittest\n"
+        "class FakeShadow(unittest.TestCase):\n"
+        "    def test_fake_pass(self):\n"
+        "        self.assertTrue(True)\n",
+    )
+    _write(
+        r2 / "test_dup.py",
+        "import unittest\n"
+        "class TopLevelDup(unittest.TestCase):\n"
+        "    def test_top_pass(self):\n"
+        "        self.assertTrue(True)\n",
+    )
+    _write(
+        r2 / "tests" / "test_dup.py",
+        "import unittest\n"
+        "class RealHashedTest(unittest.TestCase):\n"
+        "    def test_real_hashed_fails(self):\n"
+        "        self.fail('REAL_HASHED_FILE_EXECUTED')\n",
+    )
+    monkeypatch.setenv("PYTHONPATH", str(shadow_dir))
+    root2, ledger2, c2 = _basic_repo(r2, checks=["tests/test_dup.py"])
+    with patch.object(ccr, "_probe_pytest_available", return_value=False):
+        rec2 = ccr.run_claim_checks(c2, ledger2, root2, runner="auto")
+    assert rec2["status"] == "failed", rec2
+    e2 = rec2["checks"][0]
+    assert e2["runner"] == "unittest"
+    assert e2["status"] == "failed"
+    assert e2["failed_count"] == 1
+    assert e2["passed_count"] == 0
+    assert e2["argv"][-1] == "tests/test_dup.py"
+    assert "REAL_HASHED_FILE_EXECUTED" in e2["stderr_tail"]
+
+
+def test_r2_p1_6_inconsistent_passing_receipts_rejected_as_invalid(tmp_path: Path) -> None:
+    claim = cl.Claim(id="C1", title="Claim", checks=["checks/verify.py"])
+    eh = "sha256:" + "a" * 64
+    ch = {"checks/verify.py": "sha256:" + "1" * 64}
+
+    def _valid_python_receipt() -> dict[str, object]:
+        rec = _valid_passing_receipt("C1", eh, ch)
+        entry = rec["checks"][0]  # type: ignore[index]
+        entry["runner"] = "python"
+        entry["argv"] = ["python3", "checks/verify.py"]
+        entry["passed_count"] = None
+        entry["failed_count"] = None
+        entry["skipped_count"] = None
+        return rec
+
+    # Baseline valid python receipt passes required mode
+    valid_py = _valid_python_receipt()
+    assert ccr.evaluate_check_receipt(
+        claim, valid_py, current_evidence_hash=eh, check_hashes=ch, mode="required"
+    )["status"] == "passed"
+
+    # Absent failure_reason key on a clean passing receipt is also accepted
+    no_fr = _valid_python_receipt()
+    del no_fr["checks"][0]["failure_reason"]  # type: ignore[index]
+    assert ccr.evaluate_check_receipt(
+        claim, no_fr, current_evidence_hash=eh, check_hashes=ch, mode="required"
+    )["status"] == "passed"
+
+    inconsistent_cases: list[tuple[str, dict[str, object]]] = []
+
+    # 1. Wrong / spoofed argv targets on python runner
+    for label, bad_argv in (
+        ("python_wrong_file", ["python3", "checks/other.py"]),
+        ("python_inline_code", ["python3", "-c", "pass"]),
+        ("python_inline_code_with_trailing_path", ["python3", "-c", "pass", "checks/verify.py"]),
+        ("python_extra_script", ["python3", "checks/other.py", "checks/verify.py"]),
+        ("python_missing_exe", ["checks/verify.py"]),
+        ("python_pytest_argv_mismatch", ["python3", "-m", "pytest", "checks/verify.py"]),
+    ):
+        r = _valid_python_receipt()
+        r["checks"][0]["argv"] = bad_argv  # type: ignore[index]
+        inconsistent_cases.append((label, r))
+
+    # 2. Non-null counts on python runner (including failed_count=3!)
+    for label, field, val in (
+        ("python_failed_count_3", "failed_count", 3),
+        ("python_passed_count_1", "passed_count", 1),
+        ("python_skipped_count_0", "skipped_count", 0),
+    ):
+        r = _valid_python_receipt()
+        r["checks"][0][field] = val  # type: ignore[index]
+        inconsistent_cases.append((label, r))
+
+    # 3. Omitted count keys on python runner
+    for missing_key in ("passed_count", "failed_count", "skipped_count"):
+        r = _valid_python_receipt()
+        del r["checks"][0][missing_key]  # type: ignore[index]
+        inconsistent_cases.append((f"python_missing_{missing_key}", r))
+
+    # 4. Non-null failure_reason on passed python receipt (non-empty AND empty string!)
+    for label, bad_fr in (
+        ("python_failure_reason_str", "unexpected_failure"),
+        ("python_failure_reason_empty_str", ""),
+    ):
+        r = _valid_python_receipt()
+        r["checks"][0]["failure_reason"] = bad_fr  # type: ignore[index]
+        inconsistent_cases.append((label, r))
+
+    # 5. Wrong argv & non-null counts on rscript runner
+    for label, patch_d in (
+        ("rscript_wrong_file", {"runner": "rscript", "argv": ["Rscript", "--vanilla", "checks/other.R"]}),
+        ("rscript_expr_flag", {"runner": "rscript", "argv": ["Rscript", "-e", "TRUE", "checks/verify.py"]}),
+        ("rscript_failed_count_2", {"runner": "rscript", "argv": ["Rscript", "--vanilla", "checks/verify.py"], "failed_count": 2}),
+    ):
+        r = _valid_python_receipt()
+        r["checks"][0].update(patch_d)  # type: ignore[index]
+        inconsistent_cases.append((label, r))
+
+    # 6. Wrong argv / extra target / non-null failure_reason on pytest & unittest runners
+    for label, patch_d in (
+        ("pytest_wrong_file", {"argv": ["python3", "-m", "pytest", "checks/other.py"]}),
+        ("pytest_extra_target", {"argv": ["python3", "-m", "pytest", "checks/other.py", "checks/verify.py"]}),
+        ("pytest_dangling_opt", {"argv": ["python3", "-m", "pytest", "-o", "checks/verify.py"]}),
+        ("pytest_filter_k", {"argv": ["python3", "-m", "pytest", "-k", "ok", "checks/verify.py"]}),
+        ("pytest_failure_reason", {"failure_reason": "partial_failure"}),
+        ("unittest_wrong_file", {"runner": "unittest", "argv": ["python3", "-c", ccr._UNITTEST_BOOTSTRAP, "checks/other.py"]}),
+        ("unittest_spoofed_c", {"runner": "unittest", "argv": ["python3", "-c", "pass", "checks/verify.py"]}),
+    ):
+        r = _valid_passing_receipt("C1", eh, ch)
+        r["checks"][0].update(patch_d)  # type: ignore[index]
+        inconsistent_cases.append((label, r))
+
+    for label, forged in inconsistent_cases:
+        for mode in ccr.CHECK_RECEIPT_MODES:
+            res = ccr.evaluate_check_receipt(
+                claim, forged, current_evidence_hash=eh, check_hashes=ch, mode=mode
+            )
+            assert res["status"] == "invalid", f"{label} mode={mode}: {res}"
+            if mode == "required":
+                assert res["blocking_reasons"][0].startswith("check_receipt_invalid:C1")
+            else:
+                assert res["advisory_warnings"][0]["kind"] == "check_receipt_invalid"
+        assert not ccr._entry_is_valid_pass(forged["checks"][0]), label  # type: ignore[index]
+
+    # Verify run_claim_checks emits consistent argv[-1] == path, null counts for python/rscript,
+    # and failure_reason=None across all 4 runners.
+    _write(tmp_path / "tests" / "test_p.py", "def test_ok(): assert True\n")
+    _write(
+        tmp_path / "tests" / "test_u.py",
+        "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
+    )
+    _write(tmp_path / "checks" / "p.py", "assert True\n")
+    _write(tmp_path / "checks" / "r.R", "# ok\n")
+    fake_r = _make_executable_shim(tmp_path / "bin" / "fake_r", "print('ok')\n")
+    for rel, req_runner in (
+        ("tests/test_p.py", "pytest"),
+        ("tests/test_u.py", "unittest"),
+        ("checks/p.py", "python"),
+        ("checks/r.R", "rscript"),
+    ):
+        root_r, ledger_r, c_r = _basic_repo(tmp_path, checks=[rel])
+        rec = ccr.run_claim_checks(
+            c_r, ledger_r, root_r, runner=req_runner, rscript_exe=str(fake_r)
+        )
+        assert rec["status"] == "passed", f"{req_runner}: {rec}"
+        e = rec["checks"][0]
+        assert e["argv"][-1] == rel
+        assert e["failure_reason"] is None
+        if req_runner in ("python", "rscript"):
+            assert e["passed_count"] is None
+            assert e["failed_count"] is None
+            assert e["skipped_count"] is None
+        eh_r, ch_r = _eval_claim(ledger_r, root_r, "C1")
+        assert ccr.evaluate_check_receipt(
+            c_r, rec, current_evidence_hash=eh_r, check_hashes=ch_r, mode="required"
+        )["status"] == "passed"
+
+
+def test_r2_p2_1_malformed_error_and_timeout_receipts_never_raise_keyerror() -> None:
+    claim = cl.Claim(id="C1", title="Claim", checks=["tests/test_a.py"])
+    eh = "sha256:" + "a" * 64
+    ch = {"tests/test_a.py": "sha256:" + "1" * 64}
+
+    def _error_receipt() -> dict[str, object]:
+        rec = _valid_passing_receipt("C1", eh, ch)
+        rec["status"] = "error"
+        e = rec["checks"][0]  # type: ignore[index]
+        e["status"] = "error"
+        e["sha256"] = None
+        e["runner"] = None
+        e["argv"] = []
+        e["exit_code"] = None
+        e["passed_count"] = None
+        e["failed_count"] = None
+        e["skipped_count"] = None
+        e["failure_reason"] = "missing_check_file"
+        return rec
+
+    def _timeout_receipt() -> dict[str, object]:
+        rec = _valid_passing_receipt("C1", eh, ch)
+        rec["status"] = "failed"
+        e = rec["checks"][0]  # type: ignore[index]
+        e["status"] = "timeout"
+        e["exit_code"] = None
+        e["passed_count"] = None
+        e["failed_count"] = None
+        e["skipped_count"] = None
+        e["failure_reason"] = "timeout_after_1s"
+        return rec
+
+    # Complete error/timeout receipts evaluate cleanly without KeyError
+    for rec in (_error_receipt(), _timeout_receipt()):
+        res = ccr.evaluate_check_receipt(claim, rec, current_evidence_hash=eh, check_hashes=ch, mode="required")
+        assert res["status"] in ("stale", "failed")
+
+    # Dropping ANY mandatory key on error or timeout entries returns "invalid" with ZERO KeyError!
+    for kind, builder in (("error", _error_receipt), ("timeout", _timeout_receipt)):
+        for missing_key in (
+            "path",
+            "sha256",
+            "runner",
+            "argv",
+            "status",
+            "exit_code",
+            "duration_ms",
+            "stdout_sha256",
+            "stderr_sha256",
+            "stdout_tail",
+            "stderr_tail",
+            "passed_count",
+            "failed_count",
+            "skipped_count",
+        ):
+            rec = builder()
+            del rec["checks"][0][missing_key]  # type: ignore[index]
+            for mode in ccr.CHECK_RECEIPT_MODES:
+                res = ccr.evaluate_check_receipt(
+                    claim, rec, current_evidence_hash=eh, check_hashes=ch, mode=mode
+                )
+                assert res["status"] == "invalid", f"{kind} missing {missing_key} mode={mode}: {res}"
+
+    # Direct defensive check on _entry_is_valid_pass with empty/partial dicts
+    assert not ccr._entry_is_valid_pass({})
+    assert not ccr._entry_is_valid_pass({"status": "passed"})
+    assert not ccr._entry_is_valid_pass({"status": "passed", "exit_code": 0})
+
+
+def test_r2_p2_3_ran_at_ns_emitted_and_strictly_validated(tmp_path: Path) -> None:
+    root, ledger, c1 = _basic_repo(tmp_path, checks=["checks/fast.py"])
+    _write(root / "checks" / "fast.py", "assert True\n")
+
+    rec1 = ccr.run_claim_checks(c1, ledger, root)
+    rec2 = ccr.run_claim_checks(c1, ledger, root)
+
+    for rec in (rec1, rec2):
+        assert "ran_at_ns" in rec
+        assert isinstance(rec["ran_at_ns"], int) and not isinstance(rec["ran_at_ns"], bool)
+        assert rec["ran_at_ns"] > 0
+    assert rec2["ran_at_ns"] >= rec1["ran_at_ns"]
+
+    eh, ch = _eval_claim(ledger, root, "C1")
+    ev = ccr.evaluate_check_receipt(c1, rec1, current_evidence_hash=eh, check_hashes=ch, mode="required")
+    assert ev["status"] == "passed"
+    assert ev["receipt_summary"]["ran_at_ns"] == rec1["ran_at_ns"]
+
+    # Legacy receipt omitting ran_at_ns remains valid
+    legacy = copy.deepcopy(rec1)
+    del legacy["ran_at_ns"]
+    ev_legacy = ccr.evaluate_check_receipt(
+        c1, legacy, current_evidence_hash=eh, check_hashes=ch, mode="required"
+    )
+    assert ev_legacy["status"] == "passed"
+    assert "ran_at_ns" not in ev_legacy["receipt_summary"]
+
+    # Invalid ran_at_ns values are rejected as "invalid"
+    for bad_ns in (None, 0, -1, True, False, 1.5, "1700000000000000000", [], {}):
+        bad_rec = copy.deepcopy(rec1)
+        bad_rec["ran_at_ns"] = bad_ns
+        for mode in ccr.CHECK_RECEIPT_MODES:
+            ev_bad = ccr.evaluate_check_receipt(
+                c1, bad_rec, current_evidence_hash=eh, check_hashes=ch, mode=mode
+            )
+            assert ev_bad["status"] == "invalid", f"ran_at_ns={bad_ns!r} mode={mode}: {ev_bad}"
+
+
+def test_p2_6_setsid_escaped_descendant_blocks_passing_receipt(tmp_path: Path) -> None:
+    import signal as _signal
+
+    def _cleanup_pid(pid_file: Path) -> None:
+        if not pid_file.exists():
+            return
+        try:
+            pid = int(pid_file.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            return
+        try:
+            os.kill(pid, _signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
+    # Subcase 1: Genuine `start_new_session=True` child that escapes single-PGID teardown
+    # (sleeps ~1.5s then exits cleanly so no process is leaked even without cleanup).
+    r1 = tmp_path / "r1"
+    root1, ledger1, c1 = _basic_repo(r1, checks=["checks/setsid_popen.py"])
+    pid_file1 = r1 / "escaped_popen.pid"
+    _write(
+        root1 / "checks" / "setsid_popen.py",
+        "import os, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        f"PID_FILE = {json.dumps(str(pid_file1))}\n"
+        "child_code = (\n"
+        "    'import os, time; from pathlib import Path; '\n"
+        "    f'Path({PID_FILE!r}).write_text(str(os.getpid()), encoding=\"utf-8\"); '\n"
+        "    'time.sleep(1.5)'\n"
+        ")\n"
+        "subprocess.Popen(\n"
+        "    [sys.executable, '-c', child_code],\n"
+        "    start_new_session=True,\n"
+        "    close_fds=False,\n"
+        "    stdin=subprocess.DEVNULL,\n"
+        "    stdout=subprocess.DEVNULL,\n"
+        "    stderr=subprocess.DEVNULL,\n"
+        ")\n"
+        "deadline = time.monotonic() + 2.0\n"
+        "while not Path(PID_FILE).exists() and time.monotonic() < deadline:\n"
+        "    time.sleep(0.005)\n"
+        "assert Path(PID_FILE).exists(), 'escaped child never started'\n"
+        "print('parent exited 0')\n",
+    )
+    try:
+        rec1 = ccr.run_claim_checks(c1, ledger1, root1)
+        assert rec1["status"] == "failed", rec1
+        e1 = rec1["checks"][0]
+        assert e1["status"] == "failed"
+        assert e1["exit_code"] == 0
+        assert e1["failure_reason"] == "surviving_descendant_process"
+        eh1, ch1 = _eval_claim(ledger1, root1, "C1")
+        for mode in ccr.CHECK_RECEIPT_MODES:
+            ev1 = ccr.evaluate_check_receipt(
+                c1, rec1, current_evidence_hash=eh1, check_hashes=ch1, mode=mode
+            )
+            assert ev1["status"] == "failed", f"mode={mode}: {ev1}"
+            assert "surviving_descendant_process" in ev1["blocking_reasons"][0]
+    finally:
+        _cleanup_pid(pid_file1)
+
+    # Subcase 2: Raw `os.fork()` + `os.setsid()` daemon closing stdio (fds 0, 1, 2).
+    r2 = tmp_path / "r2"
+    root2, ledger2, c2 = _basic_repo(r2, checks=["checks/setsid_fork.py"])
+    pid_file2 = r2 / "escaped_fork.pid"
+    _write(
+        root2 / "checks" / "setsid_fork.py",
+        "import os, time\n"
+        "from pathlib import Path\n"
+        f"PID_FILE = {json.dumps(str(pid_file2))}\n"
+        "pid = os.fork()\n"
+        "if pid == 0:\n"
+        "    os.setsid()\n"
+        "    devnull = os.open(os.devnull, os.O_RDWR)\n"
+        "    for fd in (0, 1, 2):\n"
+        "        os.dup2(devnull, fd)\n"
+        "    os.close(devnull)\n"
+        "    Path(PID_FILE).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "    time.sleep(1.5)\n"
+        "    os._exit(0)\n"
+        "deadline = time.monotonic() + 2.0\n"
+        "while not Path(PID_FILE).exists() and time.monotonic() < deadline:\n"
+        "    time.sleep(0.005)\n"
+        "assert Path(PID_FILE).exists(), 'forked setsid child never started'\n",
+    )
+    try:
+        rec2 = ccr.run_claim_checks(c2, ledger2, root2)
+        assert rec2["status"] == "failed", rec2
+        e2 = rec2["checks"][0]
+        assert e2["status"] == "failed"
+        assert e2["exit_code"] == 0
+        assert e2["failure_reason"] == "surviving_descendant_process"
+    finally:
+        _cleanup_pid(pid_file2)

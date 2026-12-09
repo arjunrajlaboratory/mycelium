@@ -124,13 +124,17 @@ and evaluates deterministically to one of five effective states:
   (`depends_on.value_files` or auto-discovered value files, matched across
   filesystem case aliases and pinned into review snapshots under opt-in
   enforcement) via `check_report_values.py`, strictly separating three verdicts:
-  `verified` (sole isolated single-stage observed write by a declared transitive
-  script whose execution-bound `script_sha256` matches disk, or tool-verified
-  Snakemake/DVC `matches-run` output whose inputs and parameters still match on
-  disk, plus fresh linked report values), `unverified` (incomplete/lossy records
-  such as missing observation stores, compound/truncated shell calls, Stop-backfilled
-  or legacy script digests of unknown origin, overlapping/background runs, or
-  `declared-at-export` — never misclassified as a contradiction), and
+  `verified` (sole isolated single-stage observed write — verified pre-redaction
+  via `call_isolation: "single-stage"` when command arguments are redacted — by
+  a declared transitive script whose pre-run-proven `script_sha256`
+  (`script_sha256_origin: "pre-run-proven"`) matches disk, or tool-verified
+  Snakemake/DVC `matches-run` output whose `matches-run` inputs and lock-bound
+  `params-match` parameters still match live on disk, plus fresh linked report
+  values), `unverified` (incomplete/lossy records such as missing observation
+  stores, compound/truncated/redacted-unproven shell calls, `hook-post` or
+  `stop-backfill` or legacy script digests not proven pre-run,
+  overlapping/background runs, or `at-export`/`declared-at-export` — never
+  misclassified as a contradiction), and
   `contradiction` (positive proof of drift or mismatch: `stale-value`,
   `changed-outside-record`, undeclared isolated observed producer,
   `producer_script_drifted`, direct file-edit overwrite of a table, or drifted

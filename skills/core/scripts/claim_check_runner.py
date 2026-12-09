@@ -19,6 +19,7 @@ import hashlib
 import math
 import os
 import re
+import select
 import shutil
 import signal
 import stat
@@ -80,6 +81,39 @@ _UNITTEST_STATUS_RE = re.compile(
 _PYTEST_AVAILABLE_CACHE: dict[str, bool] = {}
 
 _PYTEST_PROBE_TIMEOUT_S = 15.0
+_DESCENDANT_SENTINEL_GRACE_S = 0.5
+
+_REQUIRED_CHECK_ENTRY_KEYS = (
+    "path",
+    "sha256",
+    "runner",
+    "argv",
+    "status",
+    "exit_code",
+    "duration_ms",
+    "stdout_sha256",
+    "stderr_sha256",
+    "stdout_tail",
+    "stderr_tail",
+    "passed_count",
+    "failed_count",
+    "skipped_count",
+)
+
+# Pure-stdlib unittest bootstrap that loads ONLY the exact target file path
+# (preventing sys.path/module-name import collisions) and requires testsRun > 0.
+_UNITTEST_BOOTSTRAP = (
+    "import importlib.util, os, sys, unittest; "
+    "p = os.path.abspath(sys.argv[1]); "
+    "spec = importlib.util.spec_from_file_location('_mycelium_check_target', p); "
+    "assert spec is not None and spec.loader is not None, f'cannot load {p}'; "
+    "mod = importlib.util.module_from_spec(spec); "
+    "sys.modules['_mycelium_check_target'] = mod; "
+    "spec.loader.exec_module(mod); "
+    "suite = unittest.defaultTestLoader.loadTestsFromModule(mod); "
+    "res = unittest.TextTestRunner(verbosity=2).run(suite); "
+    "sys.exit(0 if (res.wasSuccessful() and res.testsRun > 0) else 1)"
+)
 
 
 def _cl() -> Any:
@@ -586,6 +620,100 @@ def _teardown_process_group(proc: subprocess.Popen[bytes], use_pg: bool) -> None
                 pass
 
 
+def _wait_for_sentinel_eof(sentinel_r: int, grace_s: float = _DESCENDANT_SENTINEL_GRACE_S) -> bool:
+    """Return True iff every descendant holding the inherited sentinel write end exited."""
+    deadline = time.monotonic() + max(0.0, grace_s)
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        try:
+            ready_list, _, _ = select.select([sentinel_r], [], [], remaining)
+            is_ready = bool(ready_list)
+        except ValueError:
+            if hasattr(select, "poll"):
+                try:
+                    poller = select.poll()
+                    poller.register(sentinel_r, select.POLLIN | select.POLLHUP)
+                    is_ready = bool(poller.poll(int(math.ceil(remaining * 1000))))
+                except OSError:
+                    return False
+            else:
+                return False
+        except OSError:
+            return False
+        if not is_ready:
+            return False
+        try:
+            chunk = os.read(sentinel_r, 4096)
+        except OSError:
+            return False
+        if chunk == b"":
+            return True
+        # A surviving descendant wrote to the sentinel fd; keep draining until EOF or deadline.
+
+
+def _sweep_escaped_descendants_by_marker(marker: str, *, exclude_pid: int) -> bool:
+    """Best-effort detection and SIGKILL of surviving same-UID descendants carrying `marker`
+    in their environment (e.g. Python `Popen(..., start_new_session=True)` with `close_fds=True`)."""
+    if os.name != "posix" or not marker:
+        return False
+    my_pid = os.getpid()
+    my_uid = os.getuid() if hasattr(os, "getuid") else None
+    found_pids: set[int] = set()
+    marker_bytes = marker.encode("utf-8")
+
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        try:
+            entries = list(os.scandir(proc_root))
+        except OSError:
+            entries = []
+        for entry in entries:
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid in (my_pid, exclude_pid):
+                continue
+            try:
+                if my_uid is not None and entry.stat(follow_symlinks=False).st_uid != my_uid:
+                    continue
+                env_bytes = (proc_root / entry.name / "environ").read_bytes()
+            except OSError:
+                continue
+            if marker_bytes in env_bytes:
+                found_pids.add(pid)
+    elif sys.platform == "darwin" and my_uid is not None:
+        try:
+            ps_proc = subprocess.run(
+                ["ps", "-E", "-ww", "-U", str(my_uid), "-o", "pid=,command="],
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=2.0,
+                check=False,
+            )
+            if ps_proc.returncode == 0:
+                for line in ps_proc.stdout.splitlines():
+                    if marker not in line:
+                        continue
+                    parts = line.strip().split(None, 1)
+                    if not parts or not parts[0].isdigit():
+                        continue
+                    pid = int(parts[0])
+                    if pid not in (my_pid, exclude_pid):
+                        found_pids.add(pid)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    for pid in found_pids:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    return bool(found_pids)
+
+
 def _execute_single_check(
     check_rel: str,
     repo_root: Path,
@@ -677,7 +805,7 @@ def _execute_single_check(
                 duration_ms=int(round((time.monotonic() - t0) * 1000)),
             )
         if runner == "auto":
-            if _is_test_like_py(check_rel):
+            if _is_test_like_py(rel_target):
                 if _probe_pytest_available(python_exe, env):
                     used_runner = "pytest"
                 else:
@@ -685,7 +813,16 @@ def _execute_single_check(
                         text = abs_check.read_text(encoding="utf-8", errors="replace")
                     except OSError:
                         text = ""
-                    used_runner = "unittest" if _UNITTEST_MENTION_RE.search(text) else "python"
+                    if _UNITTEST_MENTION_RE.search(text):
+                        used_runner = "unittest"
+                    else:
+                        return _error_check_entry(
+                            check_rel,
+                            sha256=check_sha256,
+                            used_runner="pytest",
+                            failure_reason="pytest_unavailable_for_test_file",
+                            duration_ms=int(round((time.monotonic() - t0) * 1000)),
+                        )
             else:
                 used_runner = "python"
         elif runner == "pytest":
@@ -779,12 +916,8 @@ def _execute_single_check(
                 check_rel,
             ]
         elif used_runner == "unittest":
-            if rel_target.startswith("-"):
-                real_argv = [exec_exe, "-m", "unittest", "--", rel_target]
-                stored_argv = [exe_label, "-m", "unittest", "--", check_rel]
-            else:
-                real_argv = [exec_exe, "-m", "unittest", rel_target]
-                stored_argv = [exe_label, "-m", "unittest", check_rel]
+            real_argv = [exec_exe, "-c", _UNITTEST_BOOTSTRAP, rel_target]
+            stored_argv = [exe_label, "-c", _UNITTEST_BOOTSTRAP, check_rel]
         elif used_runner == "python":
             real_argv = [exec_exe, str(abs_check)]
             stored_argv = [exe_label, check_rel]
@@ -799,45 +932,86 @@ def _execute_single_check(
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
         }
+        sentinel_r: int | None = None
+        sentinel_w: int | None = None
+        surviving_descendant = False
         if use_pg:
             popen_kwargs["start_new_session"] = True
-
-        try:
-            proc = subprocess.Popen(real_argv, **popen_kwargs)
-        except OSError as exc:
-            dur_ms = max(0, int(round((time.monotonic() - t0) * 1000)))
-            return _error_check_entry(
-                check_rel,
-                sha256=check_sha256,
-                used_runner=used_runner,
-                failure_reason=f"exec_error:{exc}",
-                duration_ms=dur_ms,
-                argv=stored_argv,
-            )
-
-        timed_out = False
-        out_b = b""
-        err_b = b""
-        try:
-            out_raw, err_raw = proc.communicate(timeout=timeout_s)
-            out_b = _to_bytes(out_raw)
-            err_b = _to_bytes(err_raw)
-        except subprocess.TimeoutExpired as exc:
-            timed_out = True
-            _kill_process_group(proc, use_pg)
+            sentinel_r, sentinel_w = os.pipe()
             try:
-                rem_out, rem_err = proc.communicate(timeout=2.0)
-                out_b = _to_bytes(rem_out)
-                err_b = _to_bytes(rem_err)
-                if not out_b and exc.stdout:
+                os.set_inheritable(sentinel_w, True)
+            except OSError:
+                os.close(sentinel_r)
+                os.close(sentinel_w)
+                sentinel_r = None
+                sentinel_w = None
+            else:
+                popen_kwargs["pass_fds"] = (sentinel_w,)
+
+        try:
+            try:
+                proc = subprocess.Popen(real_argv, **popen_kwargs)
+            except OSError as exc:
+                dur_ms = max(0, int(round((time.monotonic() - t0) * 1000)))
+                return _error_check_entry(
+                    check_rel,
+                    sha256=check_sha256,
+                    used_runner=used_runner,
+                    failure_reason=f"exec_error:{exc}",
+                    duration_ms=dur_ms,
+                    argv=stored_argv,
+                )
+            finally:
+                if sentinel_w is not None:
+                    try:
+                        os.close(sentinel_w)
+                    except OSError:
+                        pass
+                    sentinel_w = None
+
+            timed_out = False
+            out_b = b""
+            err_b = b""
+            try:
+                out_raw, err_raw = proc.communicate(timeout=timeout_s)
+                out_b = _to_bytes(out_raw)
+                err_b = _to_bytes(err_raw)
+            except subprocess.TimeoutExpired as exc:
+                timed_out = True
+                _kill_process_group(proc, use_pg)
+                try:
+                    rem_out, rem_err = proc.communicate(timeout=2.0)
+                    out_b = _to_bytes(rem_out)
+                    err_b = _to_bytes(rem_err)
+                    if not out_b and exc.stdout:
+                        out_b = _to_bytes(exc.stdout)
+                    if not err_b and exc.stderr:
+                        err_b = _to_bytes(exc.stderr)
+                except subprocess.TimeoutExpired:
                     out_b = _to_bytes(exc.stdout)
-                if not err_b and exc.stderr:
                     err_b = _to_bytes(exc.stderr)
-            except subprocess.TimeoutExpired:
-                out_b = _to_bytes(exc.stdout)
-                err_b = _to_bytes(exc.stderr)
+            finally:
+                _teardown_process_group(proc, use_pg)
+
+            if sentinel_r is not None and not timed_out:
+                if not _wait_for_sentinel_eof(sentinel_r, _DESCENDANT_SENTINEL_GRACE_S):
+                    surviving_descendant = True
+            if use_pg:
+                if _sweep_escaped_descendants_by_marker(
+                    str(scratch_tmp), exclude_pid=proc.pid
+                ) and not timed_out:
+                    surviving_descendant = True
         finally:
-            _teardown_process_group(proc, use_pg)
+            if sentinel_w is not None:
+                try:
+                    os.close(sentinel_w)
+                except OSError:
+                    pass
+            if sentinel_r is not None:
+                try:
+                    os.close(sentinel_r)
+                except OSError:
+                    pass
 
         dur_ms = max(0, int(round((time.monotonic() - t0) * 1000)))
         out_txt = out_b.decode("utf-8", errors="replace")
@@ -871,7 +1045,10 @@ def _execute_single_check(
             passed_count, failed_count, skipped_count = _parse_unittest_counts(out_txt, err_txt)
 
     failure_reason: str | None = None
-    if exit_code != 0:
+    if surviving_descendant:
+        entry_status = "failed"
+        failure_reason = "surviving_descendant_process"
+    elif exit_code != 0:
         entry_status = "failed"
         if used_runner == "pytest" and exit_code == 5:
             failure_reason = "no_tests_collected"
@@ -985,6 +1162,7 @@ def run_claim_checks(
     env["PYTHONDONTWRITEBYTECODE"] = "1"
 
     t_start = time.monotonic()
+    ran_at_ns = time.time_ns()
     ran_at = cl.utc_now_iso()
     check_entries: list[dict[str, Any]] = []
     for check_rel in sorted(set(claim.checks)):
@@ -1026,11 +1204,57 @@ def run_claim_checks(
         "evidence_hash_after": evidence_hash_after,
         "status": receipt_status,
         "ran_at": ran_at,
+        "ran_at_ns": ran_at_ns,
         "duration_ms": total_duration_ms,
         "runner_requested": runner,
         "checks": check_entries,
         "mutated_artifacts": mutated_artifacts,
     }
+
+
+def _argv_targets_path(runner: str, argv: list[str], path: str) -> bool:
+    """Return True iff `argv` explicitly targets `path` for `runner` with no conflicting target."""
+    if len(argv) < 2 or argv[-1] != path:
+        return False
+    if runner == "python":
+        return len(argv) == 2 and argv[1] == path
+    if runner == "rscript":
+        for arg in argv[1:-1]:
+            if not arg.startswith("-") or arg.startswith("-e") or arg.startswith("--expr"):
+                return False
+        return True
+    if runner == "pytest":
+        if argv[1:3] == ["-m", "pytest"]:
+            opt_args = argv[3:-1]
+        elif "pytest" in Path(argv[0]).name.lower():
+            opt_args = argv[1:-1]
+        else:
+            return False
+        i = 0
+        while i < len(opt_args):
+            tok = opt_args[i]
+            if tok in ("-o", "--override-ini", "--rootdir"):
+                i += 2
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            return False
+        return i == len(opt_args)
+    if runner == "unittest":
+        if (
+            len(argv) == 4
+            and argv[1] == "-c"
+            and "unittest" in argv[2]
+            and "spec_from_file_location" in argv[2]
+        ):
+            return True
+        if argv[1:3] == ["-m", "unittest"] and (
+            len(argv) == 4 or (len(argv) == 5 and argv[3] == "--")
+        ):
+            return True
+        return False
+    return False
 
 
 def _validate_receipt_structure(
@@ -1062,6 +1286,10 @@ def _validate_receipt_structure(
         return False, f"invalid status {status!r}", {}
     if not _is_valid_iso8601_utc(receipt.get("ran_at")):
         return False, f"invalid ran_at timestamp {receipt.get('ran_at')!r}", {}
+    if "ran_at_ns" in receipt:
+        ran_at_ns = receipt.get("ran_at_ns")
+        if not _is_strict_int(ran_at_ns) or ran_at_ns <= 0:
+            return False, "ran_at_ns must be a positive integer", {}
     dur = receipt.get("duration_ms")
     if not _is_strict_int(dur) or dur < 0:
         return False, "duration_ms must be a non-negative integer", {}
@@ -1083,6 +1311,9 @@ def _validate_receipt_structure(
     for idx, entry in enumerate(checks):
         if not isinstance(entry, dict):
             return False, f"checks[{idx}] is not an object", {}
+        for req_key in _REQUIRED_CHECK_ENTRY_KEYS:
+            if req_key not in entry:
+                return False, f"checks[{idx}] missing required field {req_key!r}", {}
         path = entry.get("path")
         if not isinstance(path, str) or not path.strip() or "\x00" in path:
             return False, f"checks[{idx}].path must be a non-empty string", {}
@@ -1123,6 +1354,10 @@ def _validate_receipt_structure(
             return False, f"checks[{idx}].argv must be a list of non-empty strings", {}
         if est != "error" and not argv:
             return False, f"checks[{idx}].argv must be a non-empty list of strings", {}
+        if est == "passed" and (
+            not isinstance(entry_runner, str) or not _argv_targets_path(entry_runner, argv, path)
+        ):
+            return False, f"checks[{idx}].argv must explicitly target {path!r}", {}
 
         ec = entry.get("exit_code")
         if est in ("timeout", "error"):
@@ -1148,13 +1383,26 @@ def _validate_receipt_structure(
         fr = entry.get("failure_reason")
         if fr is not None and not isinstance(fr, str):
             return False, f"checks[{idx}].failure_reason must be a string or null", {}
+        if est == "passed" and fr is not None:
+            return False, f"checks[{idx}].failure_reason must be null for passed check", {}
 
         for count_key in ("passed_count", "failed_count", "skipped_count"):
             cval = entry.get(count_key)
             if cval is not None and (not _is_strict_int(cval) or cval < 0):
                 return False, f"checks[{idx}].{count_key} must be a non-negative integer or null", {}
 
-        if est == "passed" and isinstance(entry_runner, str) and entry_runner in ("pytest", "unittest"):
+        if isinstance(entry_runner, str) and entry_runner in ("python", "rscript"):
+            if (
+                entry.get("passed_count") is not None
+                or entry.get("failed_count") is not None
+                or entry.get("skipped_count") is not None
+            ):
+                return (
+                    False,
+                    f"checks[{idx}] test counts must be null for {entry_runner} runner",
+                    {},
+                )
+        elif est == "passed" and isinstance(entry_runner, str) and entry_runner in ("pytest", "unittest"):
             pc = entry.get("passed_count")
             fc = entry.get("failed_count")
             sc = entry.get("skipped_count")
@@ -1183,23 +1431,44 @@ def _validate_receipt_structure(
 
 
 def _entry_is_valid_pass(entry: dict[str, Any]) -> bool:
-    if entry["status"] != "passed":
+    if entry.get("status") != "passed":
         return False
-    ec = entry["exit_code"]
+    ec = entry.get("exit_code")
     if not _is_strict_int(ec) or ec != 0:
         return False
-    if not _is_valid_sha256(entry["sha256"]):
+    if not _is_valid_sha256(entry.get("sha256")):
+        return False
+    if entry.get("failure_reason") is not None:
         return False
     runner = entry.get("runner")
-    if isinstance(runner, str) and runner in ("pytest", "unittest"):
-        pc = entry.get("passed_count")
-        fc = entry.get("failed_count")
-        sc = entry.get("skipped_count")
+    if not isinstance(runner, str) or runner not in _VALID_ENTRY_RUNNERS:
+        return False
+    path = entry.get("path")
+    argv = entry.get("argv")
+    if (
+        not isinstance(path, str)
+        or not path.strip()
+        or "\x00" in path
+        or not isinstance(argv, list)
+        or not all(isinstance(arg, str) and bool(arg) and "\x00" not in arg for arg in argv)
+        or not _argv_targets_path(runner, argv, path)
+    ):
+        return False
+    for count_key in ("passed_count", "failed_count", "skipped_count"):
+        if count_key not in entry:
+            return False
+    pc = entry.get("passed_count")
+    fc = entry.get("failed_count")
+    sc = entry.get("skipped_count")
+    if runner in ("pytest", "unittest"):
         if not _is_strict_int(pc) or pc < 1:
             return False
         if not _is_strict_int(fc) or fc != 0:
             return False
         if not _is_strict_int(sc) or sc < 0:
+            return False
+    else:
+        if pc is not None or fc is not None or sc is not None:
             return False
     return True
 
@@ -1207,7 +1476,7 @@ def _entry_is_valid_pass(entry: dict[str, Any]) -> bool:
 def _summarize_valid_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
     checks = receipt["checks"]
     passed_checks = sum(1 for e in checks if _entry_is_valid_pass(e))
-    return {
+    summary: dict[str, Any] = {
         "schema_version": receipt["schema_version"],
         "status": receipt["status"],
         "evidence_hash": receipt["evidence_hash"],
@@ -1220,6 +1489,9 @@ def _summarize_valid_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
         "failed_checks": len(checks) - passed_checks,
         "mutated_artifacts": list(receipt["mutated_artifacts"]),
     }
+    if "ran_at_ns" in receipt:
+        summary["ran_at_ns"] = receipt["ran_at_ns"]
+    return summary
 
 
 def evaluate_check_receipt(
@@ -1358,7 +1630,7 @@ def evaluate_check_receipt(
             stale_details.append("removed check(s): " + ", ".join(extra_in_receipt))
     else:
         changed_checks = [
-            p for p in sorted(expected_checks) if entries_by_path[p]["sha256"] != check_hashes.get(p)
+            p for p in sorted(expected_checks) if entries_by_path[p].get("sha256") != check_hashes.get(p)
         ]
         if changed_checks:
             stale_details.append("check file hash changed: " + ", ".join(changed_checks))
@@ -1414,11 +1686,11 @@ def evaluate_check_receipt(
 
     # Failure check (on current_evidence_hash): ALWAYS blocks in both advisory and required modes.
     failed_details: list[str] = []
-    if receipt["status"] != "passed":
-        failed_details.append(f"receipt status={receipt['status']}")
+    if receipt.get("status") != "passed":
+        failed_details.append(f"receipt status={receipt.get('status')}")
     for p in sorted(expected_checks):
         entry = entries_by_path[p]
-        ec = entry["exit_code"]
+        ec = entry.get("exit_code")
         runner_val = entry.get("runner")
         zero_tests = (
             isinstance(runner_val, str)
@@ -1429,7 +1701,7 @@ def evaluate_check_receipt(
             reason = entry.get("failure_reason")
             if zero_tests and not reason:
                 reason = "zero_tests_passed"
-            tag = f"{p}:{entry['status']}"
+            tag = f"{p}:{entry.get('status')}"
             if _is_strict_int(ec) and ec != 0:
                 tag += f"(exit={ec})"
             if isinstance(reason, str) and reason:

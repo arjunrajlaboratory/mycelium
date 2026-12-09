@@ -609,6 +609,8 @@ def normalize_event(
         event["script_sha256_of"] = "sanitized"
     if isinstance(raw.get("script_sha256_origin"), str) and raw.get("script_sha256") is not None:
         event["script_sha256_origin"] = raw["script_sha256_origin"]
+    if raw.get("call_isolation") in ("single-stage", "unisolated"):
+        event["call_isolation"] = raw["call_isolation"]
     if isinstance(raw.get("stages_not_recorded"), int):
         event["stages_not_recorded"] = raw["stages_not_recorded"]
 

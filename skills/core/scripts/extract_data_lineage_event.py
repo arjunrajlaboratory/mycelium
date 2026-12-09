@@ -9337,7 +9337,271 @@ def _stamp_file_frame(record: dict, root: str | None) -> None:
         record["rel_path_reason"] = reason
 
 
-def _stamp_v2(record: dict, args: argparse.Namespace, cwd: Path) -> dict:
+_ISOLATION_SHELL_BINARIES = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish"})
+
+
+def _tokenize_isolation_stage(stage: str) -> list[tuple[str, bool]] | None:
+    """Tokenize one simple raw shell stage into ``[(word, quoted_or_escaped), ...]``."""
+    tokens: list[tuple[str, bool]] = []
+    buf: list[str] = []
+    in_word = False
+    word_special = False
+    quote: str | None = None
+    n = len(stage)
+    i = 0
+
+    while i < n:
+        c = stage[i]
+        if quote is None:
+            if c in " \t":
+                if in_word:
+                    tokens.append(("".join(buf), word_special))
+                    buf.clear()
+                    in_word = False
+                    word_special = False
+                i += 1
+                continue
+            if c == "\\":
+                if i + 1 >= n:
+                    return None
+                in_word = True
+                word_special = True
+                buf.append(stage[i + 1])
+                i += 2
+                continue
+            if c == "$" and i + 1 < n and stage[i + 1] == "'":
+                quote = "$'"
+                in_word = True
+                word_special = True
+                i += 2
+                continue
+            if c in ("'", '"'):
+                quote = c
+                in_word = True
+                word_special = True
+                i += 1
+                continue
+            in_word = True
+            buf.append(c)
+            i += 1
+        elif quote == "'":
+            if c == "'":
+                quote = None
+            else:
+                buf.append(c)
+            i += 1
+        elif quote == "$'":
+            if c == "\\":
+                if i + 1 >= n:
+                    return None
+                buf.append(stage[i + 1])
+                i += 2
+                continue
+            if c == "'":
+                quote = None
+            else:
+                buf.append(c)
+            i += 1
+        else:  # double quotes
+            if c == "\\":
+                if i + 1 >= n:
+                    return None
+                buf.append(stage[i + 1])
+                i += 2
+                continue
+            if c == '"':
+                quote = None
+                i += 1
+                continue
+            buf.append(c)
+            i += 1
+
+    if quote is not None:
+        return None
+    if in_word:
+        tokens.append(("".join(buf), word_special))
+    return tokens
+
+
+def _is_plain_cd_isolation_stage(stage: str) -> bool:
+    """Return True iff ``stage`` is a plain ``cd [-P|-L] [--] <single_target>``."""
+    tokens = _tokenize_isolation_stage(stage)
+    if not tokens:
+        return False
+    first_word, first_special = tokens[0]
+    if first_word != "cd" or first_special:
+        return False
+    seen_ddash = False
+    targets: list[str] = []
+    for tok, special in tokens[1:]:
+        if not seen_ddash and not special:
+            if tok == "--":
+                seen_ddash = True
+                continue
+            if tok in ("-P", "-L"):
+                continue
+            if tok.startswith("-"):
+                return False
+        if not tok:
+            return False
+        targets.append(tok)
+    return len(targets) == 1
+
+
+def _is_simple_non_eval_stage(stage: str) -> bool:
+    """Return True iff ``stage`` tokenizes to a non-empty simple command (not eval / shell -c)."""
+    tokens = _tokenize_isolation_stage(stage)
+    if not tokens:
+        return False
+    idx = 0
+    while idx < len(tokens):
+        word, special = tokens[idx]
+        if not special and "=" in word:
+            name, _, _ = word.partition("=")
+            if name and (name[0].isalpha() or name[0] == "_") and all(
+                ch.isalnum() or ch == "_" for ch in name
+            ):
+                idx += 1
+                continue
+        break
+    if idx >= len(tokens):
+        return False
+    cmd_word = os.path.basename(tokens[idx][0])
+    if cmd_word == "eval":
+        return False
+    if cmd_word in _ISOLATION_SHELL_BINARIES:
+        for arg, _ in tokens[idx + 1:]:
+            if arg == "--":
+                break
+            if arg.startswith("-") and not arg.startswith("--") and "c" in arg[1:]:
+                return False
+    return True
+
+
+def _classify_call_isolation(
+    raw_cmd: str | None,
+    *,
+    stage_count: int,
+    dropped: int,
+) -> str:
+    """Classify whether raw unredacted ``raw_cmd`` is a single isolated script call.
+
+    Returns ``"single-stage"`` ONLY when ``stage_count == 1``, ``dropped == 0``,
+    and ``raw_cmd`` contains zero shell control operators, redirections,
+    command/process substitutions, subshells, or newlines outside single quotes
+    (also rejecting ``$(``, backticks, and bash-5.3 ``${ `` inside double quotes),
+    allowing at most a plain ``cd [-P|-L] [--] <target> && <simple command>``.
+    Otherwise returns ``"unisolated"``.
+    """
+    if stage_count != 1 or dropped != 0:
+        return "unisolated"
+    if not isinstance(raw_cmd, str) or not raw_cmd.strip() or "\x00" in raw_cmd:
+        return "unisolated"
+
+    n = len(raw_cmd)
+    i = 0
+    quote: str | None = None
+    stage_start = 0
+    stages: list[str] = []
+    ended_by_comment = False
+
+    while i < n:
+        c = raw_cmd[i]
+        if quote is None:
+            if c in ("\n", "\r"):
+                return "unisolated"
+            if c == "\\":
+                if i + 1 >= n or raw_cmd[i + 1] in ("\n", "\r"):
+                    return "unisolated"
+                i += 2
+                continue
+            if c in ("'", '"'):
+                quote = c
+                i += 1
+                continue
+            if c == "#" and (i == 0 or raw_cmd[i - 1] in " \t"):
+                if "\n" in raw_cmd[i:] or "\r" in raw_cmd[i:]:
+                    return "unisolated"
+                stages.append(raw_cmd[stage_start:i])
+                ended_by_comment = True
+                break
+            if c in ("<", ">", "`", "(", ")", "{", "}", "|", ";"):
+                return "unisolated"
+            if c == "$":
+                if i + 1 < n and raw_cmd[i + 1] in ("(", "[", "{"):
+                    return "unisolated"
+                if i + 1 < n and raw_cmd[i + 1] == "'":
+                    quote = "$'"
+                    i += 2
+                    continue
+                i += 1
+                continue
+            if c == "&":
+                if i + 1 < n and raw_cmd[i + 1] == "&":
+                    if i + 2 < n and raw_cmd[i + 2] == "&":
+                        return "unisolated"
+                    stages.append(raw_cmd[stage_start:i])
+                    i += 2
+                    stage_start = i
+                    continue
+                return "unisolated"
+            i += 1
+        elif quote == "'":
+            if c == "'":
+                quote = None
+            i += 1
+        elif quote == "$'":
+            if c == "\\":
+                if i + 1 >= n:
+                    return "unisolated"
+                i += 2
+                continue
+            if c == "'":
+                quote = None
+            i += 1
+        else:  # double quotes
+            if c in ("\n", "\r"):
+                return "unisolated"
+            if c == "\\":
+                if i + 1 >= n or raw_cmd[i + 1] in ("\n", "\r"):
+                    return "unisolated"
+                i += 2
+                continue
+            if c == '"':
+                quote = None
+                i += 1
+                continue
+            if c == "`":
+                return "unisolated"
+            if c == "$" and i + 1 < n:
+                nxt = raw_cmd[i + 1]
+                if nxt == "(":
+                    return "unisolated"
+                if nxt == "{" and i + 2 < n and raw_cmd[i + 2] in " \t|\n\r":
+                    return "unisolated"
+            i += 1
+
+    if quote is not None:
+        return "unisolated"
+    if not ended_by_comment:
+        stages.append(raw_cmd[stage_start:])
+
+    if len(stages) == 1:
+        return "single-stage" if _is_simple_non_eval_stage(stages[0]) else "unisolated"
+    if len(stages) == 2:
+        if _is_plain_cd_isolation_stage(stages[0]) and _is_simple_non_eval_stage(stages[1]):
+            return "single-stage"
+    return "unisolated"
+
+
+def _stamp_v2(
+    record: dict,
+    args: argparse.Namespace,
+    cwd: Path,
+    *,
+    stage_count: int | None = None,
+    dropped: int = 0,
+) -> dict:
     """Identity and frame every v2 lineage record carries.
 
     `event_id` is minted here unless the builder already set one (data
@@ -9378,6 +9642,28 @@ def _stamp_v2(record: dict, args: argparse.Namespace, cwd: Path) -> dict:
         and "script_sha256_origin" not in record
     ):
         record["script_sha256_origin"] = "hook-post"
+    is_analysis_event = (
+        record.get("kind") not in ("data_command", "skip")
+        and (
+            (isinstance(record.get("script"), str) and bool(record["script"]))
+            or (isinstance(record.get("script_sha256"), str) and bool(record["script_sha256"]))
+        )
+    )
+    if is_analysis_event and "call_isolation" not in record:
+        raw_cmd = getattr(args, "recorded_bash_cmd", None)
+        if raw_cmd is None:
+            raw_cmd = getattr(args, "bash_cmd", None)
+        if raw_cmd is None:
+            raw_cmd = record.get("bash_cmd")
+        eff_stage_count = 1 if stage_count is None else stage_count
+        eff_dropped = dropped or (
+            record.get("stages_not_recorded")
+            if isinstance(record.get("stages_not_recorded"), int)
+            else 0
+        )
+        record["call_isolation"] = _classify_call_isolation(
+            raw_cmd, stage_count=eff_stage_count, dropped=eff_dropped
+        )
     return record
 
 
@@ -9629,7 +9915,25 @@ def _apply_input_proofs(events: list[dict], args: argparse.Namespace, cwd: Path)
                 continue
             reused[ident] = known[1]
 
+    def script_proof_path(event: dict) -> str | None:
+        raw = event.get("script")
+        sha = event.get("script_sha256")
+        if (
+            not isinstance(raw, str)
+            or not raw
+            or not isinstance(sha, str)
+            or not sha
+            or event.get("script_sha256_of") == "sanitized"
+        ):
+            return None
+        return raw if os.path.isabs(raw) else str(cwd / raw)
+
     paths = [r["path"] for e in events for r in proved_records(e) if r.get("path")]
+    for e in events:
+        sp = script_proof_path(e)
+        if sp:
+            paths.append(sp)
+    paths = list(dict.fromkeys(paths))
     if not paths:
         try:
             os.unlink(snapshot)
@@ -9665,6 +9969,16 @@ def _apply_input_proofs(events: list[dict], args: argparse.Namespace, cwd: Path)
                 # No protocol hash was attempted (outside the watched scope,
                 # a symlinked path): the digest is of the content at Post.
                 record["hash_status"] = "hashed-at-post"
+        sp = script_proof_path(event)
+        if sp:
+            sproof = proofs.get(sp)
+            if (
+                sproof
+                and sproof.get("pre_run_proven") is True
+                and isinstance(sproof.get("sha256"), str)
+                and sproof["sha256"] == event.get("script_sha256")
+            ):
+                event["script_sha256_origin"] = "pre-run-proven"
 
 
 def _in_command_order(
@@ -9826,7 +10140,8 @@ def main() -> int:
     # Detection groups runs by interpreter and form; the cap and the shared
     # config budget go to the stages that ran first, so order by position.
     detections, invocations = _in_command_order(detections, invocations)
-    dropped = max(0, len(detections) - MAX_EVENTS_PER_CALL)
+    total_stages = len(detections)
+    dropped = max(0, total_stages - MAX_EVENTS_PER_CALL)
     detections = detections[:MAX_EVENTS_PER_CALL]
     for index, (script_path, inline_source, effective_cwd) in enumerate(detections):
         invocation = invocations[index] if index < len(invocations) else None
@@ -9866,7 +10181,7 @@ def main() -> int:
         _withhold_launch_outputs(event, args)
     _apply_input_proofs(events, args, cwd)
     for event in events:
-        _stamp_v2(event, args, cwd)
+        _stamp_v2(event, args, cwd, stage_count=total_stages, dropped=dropped)
     write_events([json.dumps(event) + "\n" for event in events], args.append_to)
     if args.append_to is not None:
         # A detected script that is gone or unreadable at hook time (often a

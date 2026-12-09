@@ -34,18 +34,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Read-only mechanical table provenance & report-value binding
     (`claim_ledger.py verify`):** Evaluates every claim's `tables` and linked
     `numbers.json`/`.manifest.json` values (`depends_on.value_files` or
-    alias-aware auto-discovered value files, pinned under opt-in enforcement)
-    directly from freshly read, symlink-safe, non-blocking lineage sources
-    (bypassing cached index files and recording execution-time vs Stop-backfill
-    `script_sha256_origin`), strictly separating `verified` (sole isolated
-    single-stage observed write with execution-bound matching `script_sha256` or
-    tool-verified Snakemake/DVC `matches-run` whose inputs and parameters still
-    match on disk, plus fresh linked values), `unverified` (incomplete/lossy
-    observations, compound/truncated shell calls, Stop-backfilled/legacy script
-    digests, overlaps, `declared-at-export`), and `contradiction` (proven drift:
-    `stale-value`, `changed-outside-record`, undeclared isolated observed
-    producer, `producer_script_drifted`, direct file-edit overwrite, drifted
-    declared workflow output/input/parameter). Opt-in `verification.provenance`
+    alias-aware auto-discovered value files, pinned and version-matched during
+    `ingest-review` under opt-in enforcement) directly from freshly read,
+    symlink-safe, non-blocking lineage sources (bypassing cached index files and
+    stamping pre-redaction `call_isolation` plus `pre-run-proven` / `hook-post` /
+    `stop-backfill` `script_sha256_origin`), strictly separating `verified`
+    (sole isolated single-stage observed write with pre-run-proven matching
+    `script_sha256` or tool-verified Snakemake/DVC `matches-run` whose
+    `matches-run` inputs and lock-bound `params-match` parameters still match
+    live on disk, plus fresh linked values), `unverified` (incomplete/lossy
+    observations, compound/truncated/unproven-redacted shell calls, `hook-post`
+    or `stop-backfill` or legacy script digests, overlaps, `at-export` /
+    `declared-at-export`), and `contradiction` (proven drift: `stale-value`,
+    `changed-outside-record`, undeclared isolated observed producer,
+    `producer_script_drifted`, direct file-edit overwrite, drifted declared
+    workflow output/input/parameter). Opt-in `verification.provenance`
     (`advisory` default, `no-contradictions` blocking only proven contradictions
     while keeping `unverified` visible across `check`, `plan-review`,
     `gate-crystallize`, and `verify`, or `strict` requiring full mechanical
