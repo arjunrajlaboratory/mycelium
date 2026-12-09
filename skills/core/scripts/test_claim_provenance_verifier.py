@@ -8892,5 +8892,45 @@ def test_benign_setuptools_distutils_precedence_pth_allowed_and_tampered_rejecte
             is True
         )
         stdlib_shadow.unlink()
+
+        # Every built-in setuptools SHA-256 digest must be a valid 64-char lowercase hex digest.
+        assert len(orig_trusted) >= 60
+        assert all(
+            len(d) == 64 and all(ch in "0123456789abcdef" for ch in d)
+            for d in orig_trusted
+        )
+
+        # Unrelated Python version user-site (3.12) does not falsely shadow Python 3.11,
+        # and a non-Homebrew `/opt/...` prefix never adds `/` as a Homebrew root.
+        other_ver_usp = tmp_path / ".local" / "lib" / "python3.12" / "site-packages"
+        other_ver_usp.mkdir(parents=True)
+        (other_ver_usp / "_distutils_hack.py").write_text("def add_shim(): pass\n", encoding="utf-8")
+        assert (
+            hook_ev._python_interp_site_has_startup_code(
+                str(py_bin), ["run.py"], cwd=work, user_site_dirs=[str(other_ver_usp)]
+            )
+            is False
+        )
+        opt_tool = tmp_path / "opt" / "hostedtoolcache" / "Python" / "3.11.18" / "x64"
+        (opt_tool / "bin").mkdir(parents=True)
+        opt_sp = opt_tool / "lib" / "python3.11" / "site-packages"
+        opt_sp.mkdir(parents=True)
+        opt_py = opt_tool / "bin" / "python3"
+        opt_py.write_text("#!/bin/sh\n", encoding="utf-8")
+        opt_py.chmod(0o755)
+        (opt_sp / "distutils-precedence.pth").write_text(pth_text, encoding="utf-8")
+        (opt_sp / "_distutils_hack").mkdir()
+        (opt_sp / "_distutils_hack" / "__init__.py").write_text(stub_src, encoding="utf-8")
+        # Plant a decoy `/lib/python3/dist-packages/_distutils_hack.py` under `tmp_path`
+        # (which would have been scanned if `opt` matched as a Homebrew prefix!).
+        decoy_sys = tmp_path / "lib" / "python3" / "dist-packages"
+        decoy_sys.mkdir(parents=True)
+        (decoy_sys / "_distutils_hack.py").write_text("def add_shim(): pass\n", encoding="utf-8")
+        assert (
+            hook_ev._python_interp_site_has_startup_code(
+                str(opt_py), ["run.py"], cwd=work, user_site_dirs=[]
+            )
+            is False
+        )
     finally:
         hook_ev._TRUSTED_SETUPTOOLS_DISTUTILS_HACK_SHA256 = orig_trusted

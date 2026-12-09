@@ -9822,8 +9822,9 @@ _TRUSTED_DISTUTILS_PTH_LINES = frozenset({
     "import os; var = 'SETUPTOOLS_USE_DISTUTILS'; enabled = os.environ.get(var, 'stdlib') == 'local'; enabled and __import__('_distutils_hack').add_shim()",
 })
 
-# Exact SHA-256 digests of official unmodified `pypa/setuptools` `_distutils_hack/__init__.py`
-# releases (2022-2026, covering setuptools 58-82+ across CPython 3.10-3.14 / Homebrew / CI).
+# Exact SHA-256 digests of all 62 official unmodified `pypa/setuptools`
+# `_distutils_hack/__init__.py` commits (2020-2026, covering setuptools 49-82+ across
+# CPython 3.10-3.14, ensurepip, Homebrew, and GitHub Actions hostedtoolcache).
 # Unknown or modified variants fail closed (`unisolated`).
 _TRUSTED_SETUPTOOLS_DISTUTILS_HACK_SHA256 = frozenset({
     "ced72e54431ecf2d8d7dbd8a1e27724f1b171af3ca1503c304bf11c59a7fe861",
@@ -9837,7 +9838,7 @@ _TRUSTED_SETUPTOOLS_DISTUTILS_HACK_SHA256 = frozenset({
     "4bf5b0bc8f8af7ce7096e96f7167cf4f776f2cc0983f5c8f876ca780b3a67781",
     "2e20882c4d752cad28bb07388401660aab0dbe4900f3454e98d27a3a90871e95",
     "f6187b6a3e8fd36f849e400fceb37edea0076fc8941f64fe10f1a76d8e56eafb",
-    "718e46da3736a54b7ba3754e7c298388fad4f78e739c4ee1ffdf84c966d6a21d8",
+    "718e46da736a54b7ba3754e7c298388fad4f78e739c4ee1ffdf84c966d6a21d8",
     "46849a60a7cc85189cf6b5ac62b3f135004862ce6a96540a81c95ef6fbc4dc3e",
     "b621045abf0e42e36d41611e313432ecd6b551361b1e4bc1977a1d476c3a4f48",
     "8750f64139e01a00aac1b72f934ee065fcc1544d17c11631e42b3d0fccd63f7c",
@@ -9846,16 +9847,48 @@ _TRUSTED_SETUPTOOLS_DISTUTILS_HACK_SHA256 = frozenset({
     "026d425507ed93f30700abdf25056940cc15c7796b01b2863e1288520c1ac036",
     "228181f268b46192561e7b9a3c57ff31483e10b2584f6494e5256feb86d5e674",
     "415924e2bb0b04fe3470ee707348af0a9f2f689c65c53b707b1febbc7dbb46fc",
-    "5266d599562975671fa62a438171ca28f15a941147a01b1f30e0beeb8acddd6",
+    "5266d599562975671fa62a438171ca28f215a941147a01b1f30e0beeb8acddd6",
     "06c27ded9e7642a2d5d5ea432989050e91987b2d00cfdc5c0477f23cffda06b4",
     "c45c67c9dbcc6ce0432d98491eaca039563d9df5fb9d8a68608de3b9e41d80a4",
     "1d627634ab67c2f3f3a3069b122ec34f7ed700a089483ca442b00cd374223669",
     "4513b154dbf2fa7776a1d0812e6d4396770a8e6f286000d30bf6694ff3294dd5",
     "d8bcb89859ea9906e24ce72b64e135451923103b4bb58ba93fbcb97c40d45fb5",
-    "a5eeb58d4feb9b9256cc56a13595a0bf124cfbdd03f9ed1",
+    "a5eeb58d4feb9b9256cc56a13595a0d776f76141832e950bf124cfbdd03f9ed1",
     "ff5211e88547f78633feafd0c5631efbbad68461ee0bc0dc199bee1e7678378b",
     "e4a51d09fa11eb20b12a2861f82c5c5587ae4d3d096cf2d3246109b60991818d",
     "52c30c27c38334fa426ba8d8784f7bb5e15df8511387ec0d0fbca8772fa224c1",
+    "1476fb218abe6877c54af4804ee9c98413c655c807d8a203fc2e111e41ae9bb8",
+    "600ff3472bad5c46ee6438a9516e844282c2e8fb946ef62c1b2060f9a2fe3c2b",
+    "be21549775ea54ef451b295caf37b32c13de9c2ce73eefedc6fd109fa6614465",
+    "062515fab4063eac84c0d8507f891a60b01ce27f17fec4cdb3ee316e7d25259c",
+    "3bd7a14ce4b730a5d37e4df12a7240488a16a5c220851ad40c27b6ade4d36e30",
+    "1076c492462fbf62495c3e8dc557fdfa24e22bc086d5b61ad2f1e96ab5ac8f53",
+    "fcc99a0fb405120ec879fd8f8d35f974134d4c88e5ec814d42cbb06442b22f17",
+    "fbf8a2533f23eb2e380417a47641e686bb316cbe45870a7d697eed82c567afac",
+    "a390f4d5ada584de84c5fed69fffd50fe43393401438d1615cdb9fd07e03c34a",
+    "f0016db17603c3430ca7a444e28b1577445d9da7f7f32f746ed6820c3442a07d",
+    "f9686e3a0036ebd09444983544196d6ea0a8bc74584da3335ff692a6a1b8547e",
+    "7688a23bb369b867ca503635e94c625981671c1e01adf621da6c59d2d07d5114",
+    "4c2531daa12158dcabb8bce3e03386640407dfd866d9f27fc0377dd2894d3a6a",
+    "0e22c45dde94534fc2374bed7ac7431e9f9429c7dba6963eac628354c0d8033b",
+    "5889874e4365a22c9fce03b98618eadbefb624551b8fb70a33c63ff6a056c540",
+    "5f7454880e8a04fa0499ca3f0a3002ca5b7241b15119552965101b4a43c6c0cb",
+    "322f93bf23a7b8ccd421cfeeb68129e66dccfc363a40b2d2917aa0e9ef30848f",
+    "c05b8045c9a51ed915db41df44195068c3d8ee1431f93104b670695decac8b02",
+    "0b8b78956969f0e76fa545f6e338d34be91369e410b70daabc4c2aba21e8fe04",
+    "ccb3a83ef896531388f58fec08c15ee7998fa0a36b83196c374b74a7ca93022f",
+    "9bc5b111a0a9cfbe403c5ca562f18a715571dfc12f7577a5123a4a32427112dc",
+    "e1d21987df00de20d4729c8afacee31bec8bcd6d799092908249a6e3d6a5e3b2",
+    "870913c1cb82e84d190b5b700c4cc71af16ace684b88e19b5f6149af7b833435",
+    "c5addfaf07dc70e7ab31193384606aa722c0d44ec4845637821c032af636e5af",
+    "09a2271cc6b1e1d0d28ba76b2222e8232d330906819c19e4ce6387f52867fa5b",
+    "738b8e55d354dce69e785f18ff53cf880fabe8d48588b06bdbe2327b51ea70ca",
+    "870c6f4869d409d7434c7ef7b99175568095b5541ac621538e5d8145fd01194f",
+    "f35937bc16593f4f750db784672318f6b06e5d997c472521a80a5868f3df1277",
+    "03b38d1d8d6e9e14d4f12116683368d472a943c75ffe99986304b7b8bba0189c",
+    "e1312fc2b262cffe4f4f71a5d0c96124b1985a94d91041cfbfc1bf88dbf7b493",
+    "a48e73a816a42c0704b8fe46732df33d2a6aafc4566974f54eb15436e75545e1",
+    "63b330b10404b9cc9020164dd58e4783e9a1a403436b58a7f19fb3617bcb2211",
 })
 
 
@@ -10404,17 +10437,21 @@ def _python_interp_site_has_startup_code(
         if p and p not in seen_prefixes and os.path.isdir(p):
             seen_prefixes.add(p)
             base_prefixes_to_scan.append(p)
-            # Homebrew Cellar/opt formulas (e.g. `/opt/homebrew/Cellar/python@3.14/...` or
-            # `/opt/homebrew/opt/python@3.14/...`) also load `<brew_root>/lib/pythonX.Y/site-packages`.
+            # Homebrew Cellar/opt formulas (e.g. `/opt/homebrew/Cellar/python@3.14/...`,
+            # `/opt/homebrew/opt/python@3.14/...`, `/usr/local/opt/python@3.11/...`) also load
+            # `<brew_root>/lib/pythonX.Y/site-packages`. Require `idx_m > 1` and an actual
+            # `<brew_root>/Cellar` directory so Linux `/opt/hostedtoolcache/...` never treats `/`
+            # as a Homebrew prefix (which on UsrMerge Ubuntu would scan `/lib/python3/dist-packages`).
             parts = Path(p).parts
-            for marker in ("Cellar", "opt"):
-                if marker in parts:
-                    idx_m = parts.index(marker)
-                    if idx_m > 0:
-                        brew_root = str(Path(*parts[:idx_m]))
-                        if brew_root not in seen_prefixes and os.path.isdir(brew_root):
-                            seen_prefixes.add(brew_root)
-                            base_prefixes_to_scan.append(brew_root)
+            for idx_m, part in enumerate(parts):
+                if part in ("Cellar", "opt") and idx_m > 1:
+                    brew_root = str(Path(*parts[:idx_m]))
+                    if (
+                        brew_root not in seen_prefixes
+                        and os.path.isdir(os.path.join(brew_root, "Cellar"))
+                    ):
+                        seen_prefixes.add(brew_root)
+                        base_prefixes_to_scan.append(brew_root)
 
     venv_sp_dirs: list[str] = []
     seen_venv_sp: set[str] = set()
@@ -10518,6 +10555,17 @@ def _python_interp_site_has_startup_code(
 
         if shadow_paths is not None:
             for u_dir in eff_user_site_dirs or ():
+                # When `py_ver` is known, only user-site dirs matching `py_ver` (or unversioned
+                # `python3`) are on `sys.path` for this interpreter; unrelated versions (e.g.
+                # `~/.local/lib/python3.12/site-packages` when running Python 3.11) cannot shadow it.
+                if py_ver is not None:
+                    u_ver = _extract_py_xy_version(u_dir)
+                    if u_ver is None:
+                        m_mac = re.search(r"[/\\]Python[/\\](\d+\.\d+)(?:[/\\]|$)", u_dir)
+                        if m_mac:
+                            u_ver = m_mac.group(1)
+                    if u_ver is not None and u_ver != py_ver:
+                        continue
                 _add_shadow(u_dir)
                 pth_targets = _collect_pth_added_paths(u_dir)
                 if pth_targets is None:
