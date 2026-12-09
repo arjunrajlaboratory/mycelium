@@ -4198,6 +4198,48 @@ def _inspect_live_dvc_lock_stage(
     return "unverifiable", [], live_input_recs
 
 
+def _dvc_lock_stage_lists_output(
+    raw_step: dict[str, Any],
+    canon_out: str,
+    repo_root: Path,
+    yaml_cache: dict[str, tuple[Any, str | None]],
+) -> bool:
+    """Return True iff live ``dvc.lock`` still lists ``raw_step`` producing ``canon_out`` (file or dir)."""
+    if raw_step.get("tool") != "dvc":
+        return False
+    norm_wf = _normalize_repo_rel_posix(raw_step.get("workflow_file"))
+    step_name = raw_step.get("step")
+    if not norm_wf or not isinstance(step_name, str) or not step_name:
+        return False
+    loader = eds._yaml_loader()
+    if loader is None:
+        return False
+    folder = posixpath.dirname(norm_wf)
+    lock_rel = posixpath.join(folder, "dvc.lock") if folder else "dvc.lock"
+    lock_doc, lock_err = _load_yaml_safe_cached(lock_rel, repo_root, loader, yaml_cache)
+    if lock_err is not None or not isinstance(lock_doc, dict):
+        return False
+    locked_stages = lock_doc.get("stages")
+    if not isinstance(locked_stages, dict):
+        return False
+    lock_stage = locked_stages.get(step_name)
+    if not isinstance(lock_stage, dict):
+        return False
+    base, base_err = _resolve_dvc_stage_base(norm_wf, step_name, folder, repo_root, loader, yaml_cache)
+    if base_err is not None or base is None:
+        return False
+    root_real = os.path.realpath(repo_root)
+    for item in lock_stage.get("outs") or []:
+        if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+            continue
+        rel_p, st = _safe_repo_path(repo_root, base, item["path"])
+        if rel_p is None or st is not None:
+            continue
+        if (_canonical_repo_rel(rel_p, root_real) or rel_p) == canon_out:
+            return True
+    return False
+
+
 def _dvc_lock_binds_output_record(
     raw_step: dict[str, Any],
     out_rec: dict[str, Any],
@@ -4495,6 +4537,36 @@ def _check_declared_step_chain(
                     "via": next_via,
                 })
                 continue
+
+            # When traversing from a superseded DVC stage's live lock dependencies
+            # (`override_inputs is not None`), confirm `chosen_up` is still attributable to this
+            # live input before propagating any contradictions (prevents retired producers whose
+            # old export still shares `canon_in` from emitting false handoff/input contradictions).
+            if override_inputs is not None:
+                if up_step.get("tool") == "dvc":
+                    if not _dvc_lock_stage_lists_output(up_step, canon_in, repo_root, yaml_cache):
+                        up_unverified.append({
+                            "path": canon_in,
+                            "hash_status": "retired-or-unconfirmed-upstream-producer",
+                            "code": "declared_upstream_export_stale",
+                            "upstream_step": chosen_up,
+                            "hop": hop,
+                            "via": next_via,
+                        })
+                        continue
+                else:
+                    in_sha_live = _effective_declared_record_sha256(inp)
+                    out_sha_up = _effective_declared_record_sha256(out_rec)
+                    if is_dir_match or in_sha_live is None or out_sha_up != in_sha_live:
+                        up_unverified.append({
+                            "path": canon_in,
+                            "hash_status": "unconfirmed-upstream-producer",
+                            "code": "declared_upstream_export_stale",
+                            "upstream_step": chosen_up,
+                            "hop": hop,
+                            "via": next_via,
+                        })
+                        continue
 
             # For DVC upstream steps, inspect live `dvc.lock` outs, deps, AND params against disk
             # BEFORE treating a superseded export as a clean rerun (`declared_upstream_export_stale`).

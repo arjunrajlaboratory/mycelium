@@ -2736,3 +2736,76 @@ def test_r3_p2_2_and_p2_3_linked_case_alias_and_linked_claim_artifacts_in_blast_
     assert "raw_counts" in ev.claims["C2"].flagged_assets
     assert ev.claims["C2"].effective_state == "open"
     assert listed_outside == []
+
+
+def test_r4_p1_1_retired_producer_during_dvc_rerun_does_not_emit_false_contradiction(
+    repo: Path,
+) -> None:
+    """[R4-P1-1] If an upstream DVC producer is retired from `dvc.lock` and its former output
+    is now supplied externally for a rerun downstream stage, the retired export must NOT emit
+    a blocking `declared_chain_handoff_mismatch` or retired-input contradiction."""
+    raw_old = "r\n1\n"
+    mid_v1 = "m\n1\n"
+    mid_ext = "m\nexternal_v2\n"
+    model_v1 = "mod\n1\n"
+    model_v2 = "mod\n2\n"
+    fin_v2 = "f\n2\n"
+    _write(repo, "data/raw_old.csv", "r\nDRIFTED_OLD\n")
+    _write(repo, "data/mid.csv", mid_ext)
+    _write(repo, "data/aux_dir/x.txt", "aux\n")
+    _write(repo, "outputs/model.csv", model_v2)
+    _write(repo, "outputs/fin.csv", fin_v2)
+
+    _write_json_yaml(repo, "dvc.yaml", {"stages": {"model": {"cmd": "2"}, "fin": {"cmd": "3"}}})
+    # `prep` was RETIRED (no longer in `dvc.lock`); `model` reran cleanly reading external `data/mid.csv`
+    # plus a `.dir` dep (making `model` `unverifiable`), while old `prep` export still lingers.
+    model_lock = _make_dvc_lock_stage(
+        deps=[("data/mid.csv", mid_ext)],
+        outs=[("outputs/model.csv", model_v2)],
+    )
+    model_lock["deps"].append({"path": "data/aux_dir", "md5": "deadbeef.dir"})
+    _write_json_yaml(
+        repo,
+        "dvc.lock",
+        {
+            "schema": "2.0",
+            "stages": {
+                "model": model_lock,
+                "fin": _make_dvc_lock_stage(
+                    deps=[("outputs/model.csv", model_v2)],
+                    outs=[("outputs/fin.csv", fin_v2)],
+                ),
+            },
+        },
+    )
+    _write_declared_record(
+        repo,
+        [
+            _declared_step(
+                step_id="dvc:dvc.yaml:prep",
+                step="prep",
+                inputs=[_declared_file("data/raw_old.csv", raw_old, "matches-run")],
+                outputs=[_declared_file("data/mid.csv", mid_v1, "matches-run")],
+            ),
+            _declared_step(
+                step_id="dvc:dvc.yaml:model",
+                step="model",
+                inputs=[
+                    _declared_file("data/mid.csv", mid_v1, "matches-run"),
+                    {"path": "data/aux_dir", "hash_status": "directory", "sha256": None},
+                ],
+                outputs=[_declared_file("outputs/model.csv", model_v1, "matches-run")],
+            ),
+            _declared_step(
+                step_id="dvc:dvc.yaml:fin",
+                step="fin",
+                inputs=[_declared_file("outputs/model.csv", model_v2, "matches-run")],
+                outputs=[_declared_file("outputs/fin.csv", fin_v2, "matches-run")],
+            ),
+        ],
+    )
+    ledger = cl.ClaimLedger(claims=[cl.Claim(id="C1", title="Retired producer", tables=["outputs/fin.csv"])])
+    res = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    assert res["claims"]["C1"]["status"] == "unverified"
+    assert res["claims"]["C1"]["contradictions"] == []
+    assert res["claims"]["C1"]["blocking_reasons"] == []

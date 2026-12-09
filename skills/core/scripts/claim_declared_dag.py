@@ -136,43 +136,71 @@ def _path_has_symlink_component(root: str | Path, rel_posix: str) -> bool:
 
 
 def _canonical_spelling_through_symlink(root_real: str, rel_posix: str) -> str:
-    """Canonicalize component spelling up to and including the first symlink entry without
-    ever descending into or listing a symlink target directory."""
+    """Canonicalize component spelling up to and including the first symlink entry using
+    pinned directory file descriptors (``O_NOFOLLOW | O_DIRECTORY``), never descending into
+    or listing a symlink target directory even under concurrent replacement."""
     import unicodedata
 
     def _fold(name: str) -> str:
         return unicodedata.normalize("NFC", name).casefold()
 
     parts = [p for p in rel_posix.split("/") if p]
-    cur = os.path.abspath(root_real)
+    if not parts:
+        return rel_posix
+    dir_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    base_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NONBLOCK", 0)
+    use_dir_fd = os.open in os.supports_dir_fd and os.listdir in os.supports_fd
+    root_abs = os.path.abspath(root_real)
+    try:
+        cur_fd = os.open(root_abs, base_flags)
+    except OSError:
+        return rel_posix
     out: list[str] = []
-    for idx, part in enumerate(parts):
-        cand = os.path.join(cur, part)
-        if not os.path.lexists(cand):
-            out.extend(parts[idx:])
-            break
-        try:
-            names = os.listdir(cur)
-        except OSError:
-            out.extend(parts[idx:])
-            break
-        if part in names:
-            chosen = part
-        else:
-            folded = _fold(part)
-            matches = [n for n in names if _fold(n) == folded]
-            chosen = matches[0] if len(matches) == 1 else part
-        out.append(chosen)
-        next_path = os.path.join(cur, chosen)
-        try:
-            st = os.lstat(next_path)
-        except OSError:
-            out.extend(parts[idx + 1 :])
-            break
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-            out.extend(parts[idx + 1 :])
-            break
-        cur = next_path
+    try:
+        for idx, part in enumerate(parts):
+            try:
+                names = os.listdir(cur_fd) if use_dir_fd else os.listdir(os.path.join(root_abs, *out))
+            except OSError:
+                out.extend(parts[idx:])
+                break
+            if part in names:
+                chosen = part
+            else:
+                folded = _fold(part)
+                matches = [n for n in names if _fold(n) == folded]
+                if len(matches) == 1:
+                    chosen = matches[0]
+                else:
+                    out.extend(parts[idx:])
+                    break
+            out.append(chosen)
+            if idx == len(parts) - 1:
+                break
+            try:
+                next_fd = (
+                    os.open(chosen, dir_flags, dir_fd=cur_fd)
+                    if use_dir_fd
+                    else os.open(os.path.join(root_abs, *out), dir_flags)
+                )
+            except OSError:
+                out.extend(parts[idx + 1 :])
+                break
+            os.close(cur_fd)
+            cur_fd = next_fd
+            try:
+                if not stat.S_ISDIR(os.fstat(cur_fd).st_mode):
+                    out.extend(parts[idx + 1 :])
+                    break
+            except OSError:
+                out.extend(parts[idx + 1 :])
+                break
+    finally:
+        os.close(cur_fd)
     return "/".join(out) if out else rel_posix
 
 
