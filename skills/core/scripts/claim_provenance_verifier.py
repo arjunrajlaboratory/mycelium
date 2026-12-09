@@ -54,6 +54,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import check_report_values as crv  # noqa: E402
+import claim_declared_dag  # noqa: E402
 import export_declared_steps as eds  # noqa: E402
 import io_observer  # noqa: E402
 import lineage_index as li  # noqa: E402
@@ -1283,6 +1284,7 @@ class _SafeLineageSnapshot:
     call_meta: _CallMetadataIndex
     declared_steps_meta: dict[str, dict[str, Any]]
     has_manifest_gap: bool = False
+    has_declared_gap: bool = False
 
 
 def _has_unrecorded_stages(raw: Any) -> bool:
@@ -1871,6 +1873,7 @@ def _build_safe_index_readonly(
     call_meta = _CallMetadataIndex()
     declared_steps_meta: dict[str, dict[str, Any]] = {}
     has_manifest_gap = False
+    has_declared_gap = False
 
     # 1. Manifests: .living/log/data-lineage/*.json
     m_fd, m_dir, m_err = _open_dir_chain_nofollow(root, (".living", "log", "data-lineage"))
@@ -1935,10 +1938,12 @@ def _build_safe_index_readonly(
             sources["unreadable:declared-linked"] = _gap_source(
                 "declared-records-linked", "info", "unreadable:declared-linked", "linked"
             )
+            has_declared_gap = True
         elif d_err != "missing":
             sources["unreadable:declared"] = _gap_source(
                 "source-unreadable", "repo", "unreadable:declared", d_err
             )
+            has_declared_gap = True
     elif d_fd is not None and d_dir is not None:
         try:
             try:
@@ -1947,6 +1952,7 @@ def _build_safe_index_readonly(
                 sources["unreadable:declared"] = _gap_source(
                     "source-unreadable", "repo", "unreadable:declared", type(exc).__name__
                 )
+                has_declared_gap = True
                 tool_names = []
             for tool_name in tool_names:
                 if tool_name.startswith(".") or "\x00" in tool_name:
@@ -1958,6 +1964,7 @@ def _build_safe_index_readonly(
                     sources["unreadable:declared-linked"] = _gap_source(
                         "declared-records-linked", "info", "unreadable:declared-linked", "linked"
                     )
+                    has_declared_gap = True
                     continue
                 if t_err is not None or t_fd is None or t_dir is None:
                     if t_err not in ("missing", "irregular"):
@@ -1967,6 +1974,7 @@ def _build_safe_index_readonly(
                             f"unreadable:declared/{tool_name}",
                             t_err,
                         )
+                        has_declared_gap = True
                     continue
                 try:
                     try:
@@ -1978,6 +1986,7 @@ def _build_safe_index_readonly(
                             f"unreadable:declared/{tool_name}",
                             type(exc).__name__,
                         )
+                        has_declared_gap = True
                         step_files = []
                     for fname in step_files:
                         if fname.startswith(".") or not fname.endswith(".json") or "\x00" in fname:
@@ -1993,6 +2002,7 @@ def _build_safe_index_readonly(
                                 f"unreadable:declared/{tool_name}/{fname}",
                                 r_err,
                             )
+                            has_declared_gap = True
                             continue
                         try:
                             doc = json.loads(raw_text)
@@ -2003,10 +2013,16 @@ def _build_safe_index_readonly(
                                 src_name,
                                 type(exc).__name__,
                             )
+                            has_declared_gap = True
                             continue
                         part = _declared_contribution_from_doc(
                             doc, src_name, declared_steps_meta, root_real
                         )
+                        if any(
+                            g.get("kind") in ("declared-record-invalid", "declared-record-unreadable")
+                            for g in part.get("gaps", ())
+                        ):
+                            has_declared_gap = True
                         sources[src_name] = {"key": None, "contribution": part}
                 finally:
                     os.close(t_fd)
@@ -2141,6 +2157,7 @@ def _build_safe_index_readonly(
         call_meta=call_meta,
         declared_steps_meta=declared_steps_meta,
         has_manifest_gap=has_manifest_gap,
+        has_declared_gap=has_declared_gap,
     )
 
 
@@ -3878,6 +3895,664 @@ def _check_declared_step_inputs(
     return drifted, unverified
 
 
+def _effective_declared_record_sha256(rec: dict[str, Any]) -> str | None:
+    """Return the digest the declared step originally recorded for ``rec``."""
+    recorded = rec.get("recorded")
+    if isinstance(recorded, dict):
+        rsha = _normalize_sha256(recorded.get("sha256"))
+        if rsha is not None:
+            return rsha
+    return _normalize_sha256(rec.get("sha256"))
+
+
+def _dvc_lock_stage_fully_matches_live_disk(
+    raw_step: dict[str, Any],
+    canon_out: str,
+    repo_root: Path,
+    hash_cache: _FileHashCache,
+    yaml_cache: dict[str, tuple[Any, str | None]],
+) -> bool:
+    """Return True iff live ``dvc.lock`` for ``raw_step`` matches current disk for all outs/deps/params
+    AND differs from the exported step (proving a clean unexported rerun rather than un-rerun drift).
+    """
+    if raw_step.get("tool") != "dvc":
+        return False
+    norm_wf = _normalize_repo_rel_posix(raw_step.get("workflow_file"))
+    step_name = raw_step.get("step")
+    if not norm_wf or not isinstance(step_name, str) or not step_name:
+        return False
+    loader = eds._yaml_loader()
+    if loader is None:
+        return False
+    folder = posixpath.dirname(norm_wf)
+    lock_rel = posixpath.join(folder, "dvc.lock") if folder else "dvc.lock"
+    lock_doc, lock_err = _load_yaml_safe_cached(lock_rel, repo_root, loader, yaml_cache)
+    if lock_err is not None or not isinstance(lock_doc, dict):
+        return False
+    locked_stages = lock_doc.get("stages")
+    if not isinstance(locked_stages, dict):
+        return False
+    lock_stage = locked_stages.get(step_name)
+    if not isinstance(lock_stage, dict):
+        return False
+    base, base_err = _resolve_dvc_stage_base(norm_wf, step_name, folder, repo_root, loader, yaml_cache)
+    if base_err is not None or base is None:
+        return False
+
+    root_real = os.path.realpath(repo_root)
+
+    # Check that live `dvc.lock` differs from the exported step in at least one dep/out/param
+    # (otherwise the export is NOT stale — the live lock still reflects the exact exported state).
+    od_verdict, _od_reason, _od_code = _verify_dvc_lock_outs_and_deps(
+        raw_step, lock_stage, base, canon_out, repo_root, hash_cache
+    )
+    lock_params = lock_stage.get("params")
+    params_differ = False
+    if isinstance(lock_params, dict):
+        exp_params_by_file: dict[str, str | None] = {}
+        for rec in raw_step.get("inputs") or []:
+            if (
+                isinstance(rec, dict)
+                and isinstance(rec.get("hash_status"), str)
+                and rec["hash_status"] in ("params-match", "params-changed")
+            ):
+                cp = _canonical_repo_rel(rec.get("path"), root_real)
+                if cp:
+                    exp_params_by_file[cp] = (
+                        rec.get("params_sha256")
+                        if isinstance(rec.get("params_sha256"), str)
+                        else None
+                    )
+        seen_lock_pfiles: set[str] = set()
+        for raw_pf, tracked in lock_params.items():
+            if not isinstance(raw_pf, str) or not isinstance(tracked, dict):
+                return False
+            rel_pf, _st = eds._repo_path(repo_root, base, raw_pf)
+            cp = _canonical_repo_rel(rel_pf, root_real) if rel_pf is not None else None
+            if cp is None:
+                return False
+            seen_lock_pfiles.add(cp)
+            try:
+                fp = eds.params_fingerprint(tracked)
+            except (ValueError, RecursionError):
+                return False
+            if cp not in exp_params_by_file or exp_params_by_file[cp] != fp:
+                params_differ = True
+        if seen_lock_pfiles != set(exp_params_by_file):
+            params_differ = True
+    elif lock_params is not None:
+        return False
+
+    if od_verdict == "ok" and not params_differ:
+        return False
+
+    # Now require EVERY out, dep, and param in live `dvc.lock` to match current disk!
+    found_target_out = False
+    for section_key in ("outs", "deps"):
+        entries = lock_stage.get(section_key)
+        if entries is None:
+            continue
+        if not isinstance(entries, list):
+            return False
+        for item in entries:
+            if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+                return False
+            rel_p, st = eds._repo_path(repo_root, base, item["path"])
+            if rel_p is None or st is not None:
+                return False
+            canon_p = _canonical_repo_rel(rel_p, root_real) or rel_p
+            if section_key == "outs" and canon_p == canon_out:
+                found_target_out = True
+            tool_hash, comparable, is_dir = eds._lock_hash(item)
+            if is_dir or not comparable or not tool_hash or len(tool_hash) != 1:
+                return False
+            algo, expected = next(iter(tool_hash.items()))
+            live_dig, _ident, d_err, _det = hash_cache.digest_with_identity_contained(
+                canon_p, repo_root, algo=algo
+            )
+            if d_err is not None or live_dig is None or live_dig.lower() != expected.lower():
+                return False
+
+    if not found_target_out:
+        return False
+
+    if isinstance(lock_params, dict):
+        for raw_pf, tracked in lock_params.items():
+            if not isinstance(raw_pf, str) or not isinstance(tracked, dict):
+                return False
+            rel_pf, st = eds._repo_path(repo_root, base, raw_pf)
+            if rel_pf is None or st is not None:
+                return False
+            canon_pf = _canonical_repo_rel(rel_pf, root_real) or rel_pf
+            pdoc, perr = _load_yaml_safe_cached(canon_pf, repo_root, loader, yaml_cache)
+            if perr is not None:
+                return False
+            for key, expected in tracked.items():
+                if not isinstance(key, str):
+                    return False
+                actual = eds._lookup(pdoc, key)
+                if actual is eds._MISSING:
+                    return False
+                try:
+                    if not _param_values_equal(actual, expected):
+                        return False
+                except (ValueError, RecursionError):
+                    return False
+
+    return True
+
+
+def _dvc_lock_binds_output_record(
+    raw_step: dict[str, Any],
+    out_rec: dict[str, Any],
+    canon_out: str,
+    repo_root: Path,
+    yaml_cache: dict[str, tuple[Any, str | None]],
+) -> bool:
+    """Return True iff live ``dvc.lock`` still binds ``raw_step``'s ``canon_out`` to ``out_rec``'s tool_hash."""
+    if raw_step.get("tool") != "dvc":
+        return False
+    exp_th = _normalize_tool_hash(out_rec.get("tool_hash"), allow_dir=False)
+    if exp_th is None or len(exp_th) != 1:
+        return False
+    norm_wf = _normalize_repo_rel_posix(raw_step.get("workflow_file"))
+    step_name = raw_step.get("step")
+    if not norm_wf or not isinstance(step_name, str) or not step_name:
+        return False
+    loader = eds._yaml_loader()
+    if loader is None:
+        return False
+    folder = posixpath.dirname(norm_wf)
+    lock_rel = posixpath.join(folder, "dvc.lock") if folder else "dvc.lock"
+    lock_doc, lock_err = _load_yaml_safe_cached(lock_rel, repo_root, loader, yaml_cache)
+    if lock_err is not None or not isinstance(lock_doc, dict):
+        return False
+    locked_stages = lock_doc.get("stages")
+    if not isinstance(locked_stages, dict):
+        return False
+    lock_stage = locked_stages.get(step_name)
+    if not isinstance(lock_stage, dict):
+        return False
+    base, base_err = _resolve_dvc_stage_base(norm_wf, step_name, folder, repo_root, loader, yaml_cache)
+    if base_err is not None or base is None:
+        return False
+    root_real = os.path.realpath(repo_root)
+    for item in lock_stage.get("outs") or []:
+        if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+            continue
+        rel_p, st = eds._repo_path(repo_root, base, item["path"])
+        if rel_p is None or st is not None:
+            continue
+        if (_canonical_repo_rel(rel_p, root_real) or rel_p) != canon_out:
+            continue
+        th, comparable, is_dir = eds._lock_hash(item)
+        return (
+            not is_dir
+            and comparable
+            and th is not None
+            and _normalize_tool_hash(th, allow_dir=False) == exp_th
+        )
+    return False
+
+
+def _check_declared_step_chain(
+    step_event_id: str,
+    *,
+    table_rel: str,
+    declared_steps_meta: dict[str, dict[str, Any]],
+    declared_graph: claim_declared_dag.DeclaredStepGraph | None,
+    repo_root: Path,
+    hash_cache: _FileHashCache,
+    yaml_cache: dict[str, tuple[Any, str | None]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Verify direct inputs/params of ``step_event_id`` AND walk chained upstream declared steps.
+
+    Hop-1 direct checks preserve exact single-hop verdict codes. For every input of a step
+    produced by an upstream declared step (hop >= 2), recursively checks:
+      - upstream step integrity, output drift/mtime, and live DVC lock supersession,
+      - inter-step handoff consistency (recorded digest & Snakemake mtime ordering),
+      - upstream inputs & DVC parameters (propagating drift as ``declared_upstream_input_drifted``
+        or ``declared_upstream_param_drifted``),
+      - cycles (``declared_chain_cycle``), ambiguous multi-producers (``declared_upstream_ambiguous``),
+        and ``at-export`` / unverified upstream steps (``declared_upstream_*`` -> ``unverified``).
+    Diamond DAGs are evaluated cleanly without false cycle errors.
+    """
+    drifted, unverified = _check_declared_step_inputs(
+        step_event_id,
+        table_rel=table_rel,
+        declared_steps_meta=declared_steps_meta,
+        repo_root=repo_root,
+        hash_cache=hash_cache,
+        yaml_cache=yaml_cache,
+    )
+    if declared_graph is None or not declared_graph.has_steps:
+        return drifted, unverified
+
+    root_real = declared_graph.root_real
+    # Memoize clean (cycle-free) evaluations of `(upstream_step_id, canon_out)` for diamond DAGs.
+    step_memo: dict[tuple[str, str], tuple[list[dict[str, Any]], list[dict[str, Any]]]] = {}
+
+    def _annotate(
+        item: dict[str, Any],
+        *,
+        upstream_step: str,
+        hop: int,
+        via: list[str],
+        is_drifted: bool,
+    ) -> dict[str, Any]:
+        orig_code = str(item.get("code") or "")
+        if orig_code.startswith("declared_upstream_") or orig_code.startswith("declared_chain_"):
+            out = dict(item)
+            out.setdefault("upstream_step", upstream_step)
+            out.setdefault("hop", hop)
+            out.setdefault("via", list(via))
+            return out
+        if is_drifted:
+            new_code = (
+                "declared_upstream_param_drifted"
+                if "param" in orig_code
+                else "declared_upstream_input_drifted"
+            )
+        else:
+            new_code = (
+                "declared_upstream_param_unverifiable"
+                if "param" in orig_code
+                else "declared_upstream_input_unverified"
+            )
+        out = dict(item)
+        out["code"] = new_code
+        out["upstream_step"] = upstream_step
+        out["hop"] = hop
+        out["via"] = list(via)
+        return out
+
+    def _walk_upstream(
+        cur_step_id: str,
+        active_stack: frozenset[str],
+        hop: int,
+        via_chain: list[str],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+        """Return ``(up_drifted, up_unverified, hit_cycle)`` for upstream producers of ``cur_step_id``."""
+        cur_step = declared_steps_meta.get(cur_step_id)
+        if not isinstance(cur_step, dict) or cur_step.get("conflict"):
+            return [], [], False
+        raw_inputs = cur_step.get("inputs")
+        if not isinstance(raw_inputs, list):
+            return [], [], False
+
+        up_drifted: list[dict[str, Any]] = []
+        up_unverified: list[dict[str, Any]] = []
+        hit_cycle = False
+
+        for inp in raw_inputs:
+            if not isinstance(inp, dict):
+                continue
+            status = inp.get("hash_status")
+            if isinstance(status, str) and (
+                status in ("params-match", "params-changed")
+                or status in claim_declared_dag._DECLARED_NO_PATH
+            ):
+                continue
+            canon_in = declared_graph.canonical(inp.get("path"))
+            if canon_in is None:
+                continue
+
+            candidates = declared_graph.producers_for_output(canon_in)
+            if not candidates:
+                continue
+
+            # Disambiguate when multiple steps list `canon_in` as an output.
+            chosen_up: str | None = None
+            if len(candidates) == 1:
+                chosen_up = candidates[0]
+            else:
+                cur_tool = cur_step.get("tool")
+                narrowed = [
+                    sid
+                    for sid in candidates
+                    if isinstance(declared_steps_meta.get(sid), dict)
+                    and (not cur_tool or declared_steps_meta[sid].get("tool") == cur_tool)
+                ]
+                if len(narrowed) == 1:
+                    chosen_up = narrowed[0]
+                else:
+                    in_sha = _effective_declared_record_sha256(inp)
+                    pool = narrowed if narrowed else candidates
+                    if in_sha is not None:
+                        sha_matched: list[str] = []
+                        for sid in pool:
+                            s_obj = declared_steps_meta.get(sid)
+                            if not isinstance(s_obj, dict) or not isinstance(s_obj.get("outputs"), list):
+                                continue
+                            for ro in s_obj["outputs"]:
+                                if (
+                                    isinstance(ro, dict)
+                                    and declared_graph.canonical(ro.get("path")) == canon_in
+                                    and _effective_declared_record_sha256(ro) == in_sha
+                                ):
+                                    sha_matched.append(sid)
+                                    break
+                        if len(sha_matched) == 1:
+                            chosen_up = sha_matched[0]
+
+            next_via = via_chain + [canon_in]
+            if chosen_up is None:
+                up_unverified.append({
+                    "path": canon_in,
+                    "hash_status": "ambiguous-upstream-producers",
+                    "code": "declared_upstream_ambiguous",
+                    "upstream_steps": list(candidates),
+                    "hop": hop,
+                    "via": next_via,
+                })
+                continue
+
+            if chosen_up in active_stack:
+                hit_cycle = True
+                up_unverified.append({
+                    "path": canon_in,
+                    "hash_status": "cycle",
+                    "code": "declared_chain_cycle",
+                    "upstream_step": chosen_up,
+                    "hop": hop,
+                    "via": next_via,
+                })
+                continue
+
+            if hop > claim_declared_dag.MAX_WALK_DEPTH:
+                up_unverified.append({
+                    "path": canon_in,
+                    "hash_status": "max-depth-exceeded",
+                    "code": "declared_chain_depth_exceeded",
+                    "upstream_step": chosen_up,
+                    "hop": hop,
+                    "via": next_via,
+                })
+                continue
+
+            up_step = declared_steps_meta.get(chosen_up)
+            if not isinstance(up_step, dict) or up_step.get("conflict"):
+                up_unverified.append({
+                    "path": canon_in,
+                    "hash_status": "conflicting-step-metadata" if up_step else "step-metadata-unavailable",
+                    "code": "declared_upstream_unverified",
+                    "upstream_step": chosen_up,
+                    "hop": hop,
+                    "via": next_via,
+                })
+                continue
+
+            # Locate the upstream output record matching `canon_in` (direct or containing dir).
+            up_outputs = up_step.get("outputs") if isinstance(up_step.get("outputs"), list) else []
+            direct_outs = [
+                ro
+                for ro in up_outputs
+                if isinstance(ro, dict) and declared_graph.canonical(ro.get("path")) == canon_in
+            ]
+            out_rec: dict[str, Any] | None = direct_outs[0] if len(direct_outs) == 1 else None
+            is_dir_match = False
+            if out_rec is None and not direct_outs:
+                # Matched via a declared directory output ancestor.
+                parts = canon_in.split("/")
+                for depth in range(len(parts) - 1, 0, -1):
+                    prefix = "/".join(parts[:depth])
+                    dir_matches = [
+                        ro
+                        for ro in up_outputs
+                        if isinstance(ro, dict)
+                        and declared_graph.canonical(ro.get("path")) == prefix
+                        and claim_declared_dag._is_dir_record(ro)
+                    ]
+                    if dir_matches:
+                        out_rec = dir_matches[0]
+                        is_dir_match = True
+                        break
+
+            # Evaluate upstream step output + handoff against `inp`.
+            if out_rec is None:
+                up_unverified.append({
+                    "path": canon_in,
+                    "hash_status": "upstream-output-ambiguous",
+                    "code": "declared_upstream_unverified",
+                    "upstream_step": chosen_up,
+                    "hop": hop,
+                    "via": next_via,
+                })
+                continue
+
+            # If live DVC lock moved cleanly to a newer run matching disk, treat the stale export
+            # as `unverified` (`declared_upstream_export_stale`) instead of emitting false drift.
+            if not is_dir_match and up_step.get("tool") == "dvc":
+                if _dvc_lock_superseded_and_matches_disk(
+                    up_step, canon_in, repo_root, hash_cache, yaml_cache
+                ) or _dvc_lock_stage_fully_matches_live_disk(
+                    up_step, canon_in, repo_root, hash_cache, yaml_cache
+                ):
+                    up_unverified.append({
+                        "path": canon_in,
+                        "hash_status": "export-stale-vs-live-lock",
+                        "code": "declared_upstream_export_stale",
+                        "upstream_step": chosen_up,
+                        "hop": hop,
+                        "via": next_via,
+                    })
+                    continue
+
+            if is_dir_match:
+                up_unverified.append({
+                    "path": canon_in,
+                    "hash_status": "upstream-directory-output",
+                    "code": "declared_upstream_unverified",
+                    "upstream_step": chosen_up,
+                    "hop": hop,
+                    "via": next_via,
+                })
+            else:
+                out_status = out_rec.get("hash_status")
+                if isinstance(out_status, str) and out_status in _DECLARED_OUTPUT_DRIFT_STATUSES:
+                    restored = _live_file_matches_declared_record(
+                        out_rec,
+                        canon_in,
+                        repo_root,
+                        hash_cache,
+                        step_tool=up_step.get("tool"),
+                        raw_step=up_step,
+                        table_rel=canon_in,
+                        yaml_cache=yaml_cache,
+                    )
+                    if restored == "tool-verified":
+                        pass
+                    elif restored == "at-export":
+                        up_unverified.append({
+                            "path": canon_in,
+                            "hash_status": "at-export",
+                            "code": "declared_upstream_not_tool_verified",
+                            "upstream_step": chosen_up,
+                            "hop": hop,
+                            "via": next_via,
+                        })
+                    elif (
+                        out_status == "changed-since-run"
+                        and not isinstance(out_rec.get("recorded"), dict)
+                        and not _rec_has_timing_bound(out_rec)
+                        and _has_malformed_tool_hash(out_rec)
+                    ):
+                        up_unverified.append({
+                            "path": canon_in,
+                            "hash_status": "malformed-tool-hash",
+                            "code": "declared_upstream_unverified",
+                            "upstream_step": chosen_up,
+                            "hop": hop,
+                            "via": next_via,
+                        })
+                    else:
+                        up_drifted.append({
+                            "path": canon_in,
+                            "hash_status": out_status,
+                            "code": "declared_upstream_output_drifted",
+                            "upstream_step": chosen_up,
+                            "hop": hop,
+                            "via": next_via,
+                        })
+                elif out_status == "at-export":
+                    out_mtime_res = _check_declared_step_output_mtime(
+                        up_step, canon_in, repo_root, root_real, hash_cache, None
+                    )
+                    if out_mtime_res == "drifted":
+                        up_drifted.append({
+                            "path": canon_in,
+                            "hash_status": "mtime-changed-on-disk",
+                            "code": "declared_upstream_output_drifted",
+                            "upstream_step": chosen_up,
+                            "hop": hop,
+                            "via": next_via,
+                        })
+                    else:
+                        up_unverified.append({
+                            "path": canon_in,
+                            "hash_status": "at-export",
+                            "code": "declared_upstream_not_tool_verified",
+                            "upstream_step": chosen_up,
+                            "hop": hop,
+                            "via": next_via,
+                        })
+                elif out_status != "matches-run":
+                    up_unverified.append({
+                        "path": canon_in,
+                        "hash_status": str(out_status or "unknown"),
+                        "code": "declared_upstream_unverified",
+                        "upstream_step": chosen_up,
+                        "hop": hop,
+                        "via": next_via,
+                    })
+
+                # Inter-step handoff check: timing & recorded digest agreement.
+                exp_f = _finite_float(out_rec.get("expected_mtime"))
+                not_after_f = _finite_float(inp.get("not_after_mtime"))
+                if (
+                    exp_f is not None
+                    and not_after_f is not None
+                    and exp_f > not_after_f + eds._MTIME_SLACK
+                ):
+                    up_drifted.append({
+                        "path": canon_in,
+                        "hash_status": "upstream-output-newer-than-consumer",
+                        "code": "declared_chain_handoff_mismatch",
+                        "upstream_step": chosen_up,
+                        "hop": hop,
+                        "via": next_via,
+                    })
+                else:
+                    out_sha = _effective_declared_record_sha256(out_rec)
+                    in_sha = _effective_declared_record_sha256(inp)
+                    if out_sha is not None and in_sha is not None and out_sha != in_sha:
+                        proven_handoff_mismatch = (
+                            (out_status == "matches-run" and status == "matches-run")
+                            or _dvc_lock_binds_output_record(
+                                up_step, out_rec, canon_in, repo_root, yaml_cache
+                            )
+                        )
+                        if proven_handoff_mismatch:
+                            up_drifted.append({
+                                "path": canon_in,
+                                "hash_status": "handoff-digest-mismatch",
+                                "code": "declared_chain_handoff_mismatch",
+                                "upstream_step": chosen_up,
+                                "upstream_sha256": out_sha,
+                                "consumer_sha256": in_sha,
+                                "hop": hop,
+                                "via": next_via,
+                            })
+                        else:
+                            up_unverified.append({
+                                "path": canon_in,
+                                "hash_status": "handoff-digest-mismatch-unproven",
+                                "code": "declared_chain_handoff_unverified",
+                                "upstream_step": chosen_up,
+                                "hop": hop,
+                                "via": next_via,
+                            })
+
+            # Check `chosen_up`'s own inputs/params + recurse further upstream (memoized for diamonds).
+            memo_key = (chosen_up, canon_in)
+            cached = step_memo.get(memo_key)
+            if cached is not None:
+                sub_dr, sub_uv = cached
+                for item in sub_dr:
+                    up_drifted.append(
+                        _annotate(item, upstream_step=chosen_up, hop=hop, via=next_via, is_drifted=True)
+                    )
+                for item in sub_uv:
+                    up_unverified.append(
+                        _annotate(item, upstream_step=chosen_up, hop=hop, via=next_via, is_drifted=False)
+                    )
+                continue
+
+            s_dr, s_uv = _check_declared_step_inputs(
+                chosen_up,
+                table_rel=canon_in,
+                declared_steps_meta=declared_steps_meta,
+                repo_root=repo_root,
+                hash_cache=hash_cache,
+                yaml_cache=yaml_cache,
+            )
+            rec_dr, rec_uv, rec_cycle = _walk_upstream(
+                chosen_up,
+                active_stack | {chosen_up},
+                hop + 1,
+                next_via,
+            )
+            if rec_cycle:
+                hit_cycle = True
+
+            ann_dr = [
+                _annotate(item, upstream_step=chosen_up, hop=hop, via=next_via, is_drifted=True)
+                for item in s_dr
+            ] + rec_dr
+            ann_uv = [
+                _annotate(item, upstream_step=chosen_up, hop=hop, via=next_via, is_drifted=False)
+                for item in s_uv
+            ] + rec_uv
+            if not rec_cycle:
+                step_memo[memo_key] = (ann_dr, ann_uv)
+            up_drifted.extend(ann_dr)
+            up_unverified.extend(ann_uv)
+
+        return up_drifted, up_unverified, hit_cycle
+
+    chain_dr, chain_uv, _cy = _walk_upstream(
+        step_event_id,
+        frozenset({step_event_id}),
+        2,
+        [],
+    )
+    drifted.extend(chain_dr)
+    unverified.extend(chain_uv)
+
+    def _dedupe(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        seen: set[tuple[Any, ...]] = set()
+        out: list[dict[str, Any]] = []
+        for it in items:
+            key = (it.get("code"), it.get("path"), it.get("upstream_step"), it.get("hash_status"))
+            if key not in seen:
+                seen.add(key)
+                out.append(it)
+        return out
+
+    return _dedupe(drifted), _dedupe(unverified)
+
+
+def _format_declared_issue_part(item: dict[str, Any]) -> str:
+    base = f"{item['path']} ({item['hash_status']})"
+    hop = item.get("hop")
+    up = item.get("upstream_step")
+    if isinstance(hop, int) and up:
+        return f"{base} [hop {hop} via {up}]"
+    if isinstance(hop, int):
+        return f"{base} [hop {hop}]"
+    return base
+
+
 def _event_failed(ev: dict[str, Any], write: dict[str, Any]) -> bool:
     if write.get("tool_outcome") == "failure" or ev.get("tool_outcome") == "failure":
         return True
@@ -4170,6 +4845,7 @@ def _evaluate_joined_declared_steps(
     declared_steps_meta: dict[str, dict[str, Any]],
     hash_cache: _FileHashCache,
     yaml_cache: dict[str, tuple[Any, str | None]],
+    declared_graph: claim_declared_dag.DeclaredStepGraph | None = None,
 ) -> dict[str, Any]:
     """Evaluate a sole current observed write that also matched ``declared_steps`` (DVC/Snakemake).
 
@@ -4336,10 +5012,11 @@ def _evaluate_joined_declared_steps(
                         (step_id, "exported output drifted vs live disk/mtime")
                     )
                 else:
-                    dr_smk, _uv_smk = _check_declared_step_inputs(
+                    dr_smk, _uv_smk = _check_declared_step_chain(
                         step_id,
                         table_rel=table_rel,
                         declared_steps_meta=declared_steps_meta,
+                        declared_graph=declared_graph,
                         repo_root=repo_root,
                         hash_cache=hash_cache,
                         yaml_cache=yaml_cache,
@@ -4348,7 +5025,7 @@ def _evaluate_joined_declared_steps(
                         raw_step, table_rel, repo_root, root_real, hash_cache, write
                     )
                     if dr_smk:
-                        parts = ", ".join(f"{d['path']} ({d['hash_status']})" for d in dr_smk)
+                        parts = ", ".join(_format_declared_issue_part(d) for d in dr_smk)
                         ambiguous_drifted_steps.append((step_id, f"drifted inputs/params: {parts}"))
                     elif out_mtime_drift == "drifted":
                         ambiguous_drifted_steps.append(
@@ -4387,17 +5064,18 @@ def _evaluate_joined_declared_steps(
 
         unv_for_step: list[dict[str, Any]] = []
         if isinstance(step_id, str):
-            drifted, unv_for_step = _check_declared_step_inputs(
+            drifted, unv_for_step = _check_declared_step_chain(
                 step_id,
                 table_rel=table_rel,
                 declared_steps_meta=declared_steps_meta,
+                declared_graph=declared_graph,
                 repo_root=repo_root,
                 hash_cache=hash_cache,
                 yaml_cache=yaml_cache,
             )
             if drifted:
                 primary_code = drifted[0].get("code") or "declared_input_drifted"
-                parts = ", ".join(f"{d['path']} ({d['hash_status']})" for d in drifted)
+                parts = ", ".join(_format_declared_issue_part(d) for d in drifted)
                 return {
                     "verdict": "contradiction",
                     "code": primary_code,
@@ -4441,7 +5119,7 @@ def _evaluate_joined_declared_steps(
         ds, unv_items = tool_verified_unv[0]
         step_id = ds.get("event_id")
         primary_code = unv_items[0].get("code") or "declared_input_unverified"
-        parts = ", ".join(f"{d['path']} ({d['hash_status']})" for d in unv_items)
+        parts = ", ".join(_format_declared_issue_part(d) for d in unv_items)
         return {
             "verdict": "unverified",
             "code": primary_code,
@@ -4712,6 +5390,9 @@ def _verify_table(
     declared_steps_meta: dict[str, dict[str, Any]],
     hash_cache: _FileHashCache,
     yaml_cache: dict[str, tuple[Any, str | None]],
+    declared_graph: claim_declared_dag.DeclaredStepGraph | None = None,
+    workflow_cfg: claim_declared_dag.WorkflowConfig | None = None,
+    has_declared_gap: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
     """Verify one declared table and return ``(table_record, contradictions, unverified)``."""
     norm_table = _normalize_repo_rel_posix(raw_table) or raw_table
@@ -4913,6 +5594,7 @@ def _verify_table(
                     declared_steps_meta=declared_steps_meta,
                     hash_cache=hash_cache,
                     yaml_cache=yaml_cache,
+                    declared_graph=declared_graph,
                 )
                 if outcome["verdict"] == "verified":
                     verified_info = {**outcome, "call": w.get("call")}
@@ -5099,10 +5781,11 @@ def _verify_table(
                         continue
                     if restored_out == "at-export":
                         if isinstance(step_id, str):
-                            dr_at_exp, _uv_at_exp = _check_declared_step_inputs(
+                            dr_at_exp, _uv_at_exp = _check_declared_step_chain(
                                 step_id,
                                 table_rel=canonical_path,
                                 declared_steps_meta=declared_steps_meta,
+                                declared_graph=declared_graph,
                                 repo_root=repo_root,
                                 hash_cache=hash_cache,
                                 yaml_cache=yaml_cache,
@@ -5110,7 +5793,7 @@ def _verify_table(
                             if dr_at_exp:
                                 primary_code = dr_at_exp[0].get("code") or "declared_input_drifted"
                                 parts = ", ".join(
-                                    f"{d['path']} ({d['hash_status']})" for d in dr_at_exp
+                                    _format_declared_issue_part(d) for d in dr_at_exp
                                 )
                                 contradictions.append(
                                     _issue(
@@ -5263,10 +5946,11 @@ def _verify_table(
                     drifted_all: list[dict[str, Any]] = []
                     unv_all: list[dict[str, Any]] = []
                     for sid in step_ids:
-                        dr, uv = _check_declared_step_inputs(
+                        dr, uv = _check_declared_step_chain(
                             sid,
                             table_rel=canonical_path,
                             declared_steps_meta=declared_steps_meta,
+                            declared_graph=declared_graph,
                             repo_root=repo_root,
                             hash_cache=hash_cache,
                             yaml_cache=yaml_cache,
@@ -5277,7 +5961,7 @@ def _verify_table(
                     if drifted_all:
                         primary_code = drifted_all[0].get("code") or "declared_input_drifted"
                         parts = ", ".join(
-                            f"{d['path']} ({d['hash_status']})" for d in drifted_all
+                            _format_declared_issue_part(d) for d in drifted_all
                         )
                         msg = (
                             f"declared step {step_label} producing {norm_table} has drifted "
@@ -5295,7 +5979,7 @@ def _verify_table(
                         )
                     elif unv_all:
                         primary_code = unv_all[0].get("code") or "declared_input_unverified"
-                        parts = ", ".join(f"{d['path']} ({d['hash_status']})" for d in unv_all)
+                        parts = ", ".join(_format_declared_issue_part(d) for d in unv_all)
                         step_unverified = _issue(
                             "unverified",
                             primary_code,
@@ -5492,10 +6176,11 @@ def _verify_table(
                                                 )
                                             )
                                     break
-                        dr_ae, _uv_ae = _check_declared_step_inputs(
+                        dr_ae, _uv_ae = _check_declared_step_chain(
                             sid,
                             table_rel=canonical_path,
                             declared_steps_meta=declared_steps_meta,
+                            declared_graph=declared_graph,
                             repo_root=repo_root,
                             hash_cache=hash_cache,
                             yaml_cache=yaml_cache,
@@ -5503,7 +6188,7 @@ def _verify_table(
                         if dr_ae:
                             primary_code = dr_ae[0].get("code") or "declared_input_drifted"
                             parts = ", ".join(
-                                f"{d['path']} ({d['hash_status']})" for d in dr_ae
+                                _format_declared_issue_part(d) for d in dr_ae
                             )
                             contradictions.append(
                                 _issue(
@@ -5607,6 +6292,58 @@ def _verify_table(
                     else:
                         msg = f"no recorded write exists for {norm_table}"
                         unverified.append(_issue("unverified", "no_recorded_write", norm_table, msg))
+
+    # Feature #4: Enforce declared-workflow coverage when `.living/workflow.json` declares
+    # `snakemake` or `dvc` (or surface invalid/unsafe `.living/workflow.json`).
+    if not contradictions and workflow_cfg is not None:
+        if workflow_cfg.error is not None:
+            wf_iss = _issue(
+                "unverified",
+                "workflow_config_invalid",
+                norm_table,
+                (
+                    f".living/workflow.json is invalid or unsafe ({workflow_cfg.error}); "
+                    f"cannot verify declared-workflow coverage for {norm_table}"
+                ),
+            )
+            verified_info = None
+            unverified.insert(0, wf_iss)
+        elif workflow_cfg.expects_declared_steps:
+            covered_by_declared = (
+                declared_graph is not None and declared_graph.covers_output(canonical_path)
+            )
+            if not covered_by_declared:
+                if has_declared_gap or (declared_graph is not None and declared_graph.has_gaps):
+                    wf_iss = _issue(
+                        "unverified",
+                        "declared_workflow_records_incomplete",
+                        norm_table,
+                        (
+                            f"cannot confirm declared {workflow_cfg.tool} coverage for {norm_table} "
+                            "because .living/log/declared-steps/ has unreadable, invalid, or symlinked records"
+                        ),
+                        workflow_tool=workflow_cfg.tool,
+                    )
+                else:
+                    wf_iss = _issue(
+                        "unverified",
+                        "table_not_in_declared_workflow",
+                        norm_table,
+                        (
+                            f"table {norm_table} is not produced by any declared {workflow_cfg.tool} "
+                            f"step (.living/workflow.json declares workflow tool {workflow_cfg.tool!r})"
+                        ),
+                        workflow_tool=workflow_cfg.tool,
+                    )
+                if verified_info is not None:
+                    verified_info = None
+                    unverified.insert(0, wf_iss)
+                else:
+                    generic_codes = {"no_recorded_write", "no_observations", "inferred_write_only"}
+                    if unverified and all(u.get("code") in generic_codes for u in unverified):
+                        unverified.insert(0, wf_iss)
+                    else:
+                        unverified.append(wf_iss)
 
     if contradictions:
         primary = contradictions[0]
@@ -6134,6 +6871,7 @@ def verify_ledger_provenance(
     call_meta = _CallMetadataIndex()
     declared_steps_meta: dict[str, dict[str, Any]] = {}
     has_manifest_gap = False
+    has_declared_gap = False
     try:
         snapshot = _build_safe_index_readonly(root, state_dir=state_dir)
         index = snapshot.index
@@ -6141,10 +6879,16 @@ def verify_ledger_provenance(
         call_meta = snapshot.call_meta
         declared_steps_meta = snapshot.declared_steps_meta
         has_manifest_gap = snapshot.has_manifest_gap
+        has_declared_gap = snapshot.has_declared_gap
         coverage: dict[str, Any] = li._coverage(index)
     except Exception as exc:  # noqa: BLE001
         index = None
         coverage = {"error": f"{type(exc).__name__}: {exc}"}
+
+    workflow_cfg = claim_declared_dag.load_workflow_config(root)
+    declared_graph = claim_declared_dag.build_declared_step_graph(
+        declared_steps_meta, root
+    )
 
     hash_cache = _FileHashCache()
     yaml_cache: dict[str, tuple[Any, str | None]] = {}
@@ -6238,6 +6982,9 @@ def verify_ledger_provenance(
                 declared_steps_meta=declared_steps_meta,
                 hash_cache=hash_cache,
                 yaml_cache=yaml_cache,
+                declared_graph=declared_graph,
+                workflow_cfg=workflow_cfg,
+                has_declared_gap=has_declared_gap,
             )
             table_records.append(t_rec)
             contradictions.extend(t_contra)
@@ -6295,6 +7042,7 @@ def verify_ledger_provenance(
     effective_default_mode = override_mode if override_mode is not None else default_mode
     return {
         "default_mode": effective_default_mode,
+        "workflow": workflow_cfg.to_dict(),
         "coverage": coverage,
         "claims": claims_out,
         "summary": {
@@ -6363,6 +7111,17 @@ def format_provenance_report(result: dict[str, Any]) -> str:
             lines.append(
                 f"    UNVERIFIED [{item.get('code', '?')}] {item.get('target', '?')}: "
                 f"{item.get('message', '')}"
+            )
+
+    workflow = result.get("workflow")
+    if isinstance(workflow, dict):
+        if workflow.get("error"):
+            lines.append(
+                f"Workflow: INVALID ({workflow.get('path', '.living/workflow.json')}: {workflow['error']})"
+            )
+        elif workflow.get("expects_declared_steps"):
+            lines.append(
+                f"Workflow: {workflow.get('tool')} ({workflow.get('path', '.living/workflow.json')})"
             )
 
     if "error" in coverage:
