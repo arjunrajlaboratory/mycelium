@@ -92,12 +92,60 @@ and evaluates deterministically to one of five effective states:
   verification passes) should run `ingest-review --clear` **without `--full`** so
   dirty claims still clear cleanly while `full_pass_due` stays honest until a full
   specialist pass runs.
-- **Executable proof obligations (`depends_on.checks`):** Claims may optionally
-  list executable falsifier, known-answer, or tripwire files under
-  `depends_on.checks` (e.g., `tests/test_invariant.py`, `scripts/08_tripwires.py`).
-  Check files are hashed into `evidence_hash` alongside `scripts` and `tables`
-  (omitted when empty so existing ledgers keep byte-identical hashes) and checked
-  for containment, symlink safety, and post-review mtime freshness.
+- **Executable proof obligations (`depends_on.checks`) & snapshot-bound receipts (`run-checks`):**
+  Claims may optionally list ordinary project-native falsifier, known-answer, or
+  tripwire files under `depends_on.checks` (e.g., `tests/test_invariant.py`,
+  `scripts/08_tripwires.py`, `.R` checks). Check files are hashed into
+  `evidence_hash` alongside `scripts` and `tables` (omitted when empty so
+  existing ledgers keep byte-identical hashes) and checked for containment,
+  symlink safety, and post-review mtime freshness. Run
+  `claim_ledger.py run-checks --write` to execute declared checks (without
+  `shell=True`, isolated temp pytest cache & JUnit XML result capture,
+  `PYTHONDONTWRITEBYTECODE=1`, isolated process-group teardown, and full
+  transitive artifact + ledger SHA-256/`lstat` identity snapshotting so checks
+  that temporarily modify and restore evidence or run zero passing tests fail
+  closed as `mutated`/`failed`). Receipts stored under `check_receipts` require
+  the full runner-specific schema and positive pass counts for pytest/unittest;
+  because `.living/claims.json` is an editable project file, receipts are
+  snapshot-bound execution records (like `cleared_hash`), not cryptographic
+  anti-forgery attestations — re-run `claim_ledger.py run-checks` directly when
+  independent re-execution is needed. User-space check execution provides
+  best-effort process-group, sentinel-pipe, and environment-marker descendant
+  cleanup for project-owned tests; it is not an OS container/cgroup sandbox
+  against intentionally adversarial checks. Opt-in enforcement via
+  `verification.check_receipts` (`"advisory"` default vs `"required"`, at ledger
+  or claim level): in `"advisory"` mode missing/stale receipts warn while an
+  actively failing or mutating receipt on the current `evidence_hash` blocks
+  clearance and crystallization; in `"required"` mode a fresh passing receipt
+  matching `evidence_hash` is mandatory.
+- **Read-only mechanical provenance & report-value verification (`verify`):**
+  `claim_ledger.py verify` (and opt-in `verification.provenance`, at ledger or
+  claim level) cross-checks each claim's `tables` against freshly read,
+  symlink-safe, non-blocking lineage sources (`.living/log/data-lineage/*.json`,
+  `.mycelium/io/obs/`, and Snakemake/DVC `.living/log/declared-steps/`, bypassing
+  any cached index) and its linked `numbers.json` / `.manifest.json` values
+  (`depends_on.value_files` or auto-discovered value files, matched across
+  filesystem case aliases and pinned into review snapshots under opt-in
+  enforcement) via `check_report_values.py`, strictly separating three verdicts:
+  `verified` (sole isolated single-stage observed write — verified pre-redaction
+  via `call_isolation: "single-stage"` when command arguments are redacted — by
+  a declared transitive script whose pre-run-proven `script_sha256`
+  (`script_sha256_origin: "pre-run-proven"`) matches disk, or tool-verified
+  Snakemake/DVC `matches-run` output whose `matches-run` inputs and lock-bound
+  `params-match` parameters still match live on disk, plus fresh linked report
+  values), `unverified` (incomplete/lossy records such as missing observation
+  stores, compound/truncated/redacted-unproven shell calls, `hook-post` or
+  `stop-backfill` or legacy script digests not proven pre-run,
+  overlapping/background runs, or `at-export`/`declared-at-export` — never
+  misclassified as a contradiction), and
+  `contradiction` (positive proof of drift or mismatch: `stale-value`,
+  `changed-outside-record`, undeclared isolated observed producer,
+  `producer_script_drifted`, direct file-edit overwrite of a table, or drifted
+  declared workflow output/input/parameter). Modes: `"advisory"` (default,
+  surfaces contradictions without blocking), `"no-contradictions"` (blocks
+  positive contradictions while keeping `unverified` visible as flags in
+  `check`, `plan-review`, `gate-crystallize`, and `verify`), and `"strict"`
+  (requires full mechanical `verified` proof).
 - **Non-blocking missing-edge & lineage warning floor:** `check`, `plan-review`,
   and `gate-crystallize` scan declared Python `scripts`/`checks` via `ast` for
   undeclared in-repo local `.py` imports (including `importlib.import_module`
@@ -175,6 +223,8 @@ CLAIM_LEDGER="$MYCELIUM_PLUGIN_ROOT/skills/core/scripts/claim_ledger.py"
 
 python3 "$CLAIM_LEDGER" init --analysis my-analysis
 python3 "$CLAIM_LEDGER" check
+python3 "$CLAIM_LEDGER" run-checks --write
+python3 "$CLAIM_LEDGER" verify --provenance-mode no-contradictions
 python3 "$CLAIM_LEDGER" plan-review --analysis-dir analysis/my-analysis --write
 # run the review; its report header carries **Claim ledger snapshot:** sha256:...
 python3 "$CLAIM_LEDGER" ingest-review .living/outputs/reviews/YYYY-MM-DD-review.md \
