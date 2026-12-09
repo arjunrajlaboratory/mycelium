@@ -2570,13 +2570,10 @@ def _split_shell_stages_quote_aware(cmd: str) -> list[str]:
         c = cmd[i]
         if quote is None:
             if c == "\\" and i + 1 < n:
-                # [R20-P3-1] POSIX line continuation `\<newline>` is deleted before tokenization,
-                # preserving `at_word_start` so `cmd \\\n# comment` keeps `#` at word start.
+                # [R20-P3-1 + R23-P3-1] POSIX/Bash deletes `\<LF>` continuations before tokenization
+                # (preserving `\<CR><LF>` as literal `\r`), keeping `#` at word start after `\\\n`.
                 if cmd[i + 1] == "\n":
                     i += 2
-                    continue
-                if cmd[i + 1] == "\r" and i + 2 < n and cmd[i + 2] == "\n":
-                    i += 3
                     continue
                 buf.append(c)
                 buf.append(cmd[i + 1])
@@ -2636,12 +2633,10 @@ def _split_shell_stages_quote_aware(cmd: str) -> list[str]:
             i += 1
         else:  # double quote
             if c == "\\" and i + 1 < n:
-                # [R22-P3-1] POSIX/Bash also deletes `\<newline>` continuations inside double quotes.
+                # [R22-P3-1 + R23-P3-1] POSIX/Bash deletes `\<LF>` continuations inside double
+                # quotes (while preserving `\<CR><LF>`).
                 if cmd[i + 1] == "\n":
                     i += 2
-                    continue
-                if cmd[i + 1] == "\r" and i + 2 < n and cmd[i + 2] == "\n":
-                    i += 3
                     continue
                 buf.append(c)
                 buf.append(cmd[i + 1])
@@ -2663,7 +2658,7 @@ def _bash_cmd_invokes_snakemake(bash_cmd: str | None) -> bool:
     arguments and comments like `--label ';'` / `# old; snakemake`) [R21-P3-1]."""
     if not isinstance(bash_cmd, str):
         return False
-    collapsed_for_prefilter = bash_cmd.replace("\\\r\n", "").replace("\\\n", "")
+    collapsed_for_prefilter = bash_cmd.replace("\\\n", "")
     if "snakemake" not in collapsed_for_prefilter.lower():
         return False
     for stage_str in _split_shell_stages_quote_aware(bash_cmd):

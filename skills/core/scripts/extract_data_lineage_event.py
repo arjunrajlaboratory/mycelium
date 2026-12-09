@@ -9470,6 +9470,12 @@ _EXPLICIT_UNSAFE_STARTUP_ENV_VARS = frozenset({
     "R_ENVIRON",
     "R_ENVIRON_USER",
     "R_DEFAULT_PACKAGES",
+    "R_SCRIPT_DEFAULT_PACKAGES",
+    "R_TESTS",
+    "R_LIBS",
+    "R_LIBS_USER",
+    "R_LIBS_SITE",
+    "R_HOME",
     "LD_PRELOAD",
     "DYLD_INSERT_LIBRARIES",
     "DYLD_LIBRARY_PATH",
@@ -9489,8 +9495,32 @@ _SHELL_STARTUP_ENV_BY_CMD: dict[str, tuple[str, ...]] = {
     "dash": ("ENV", "CDPATH"),
     "ksh": ("ENV", "FPATH", "CDPATH"),
     "zsh": ("ZDOTDIR", "FPATH", "CDPATH"),
-    "R": ("R_PROFILE", "R_PROFILE_USER", "R_ENVIRON", "R_ENVIRON_USER", "R_DEFAULT_PACKAGES"),
-    "Rscript": ("R_PROFILE", "R_PROFILE_USER", "R_ENVIRON", "R_ENVIRON_USER", "R_DEFAULT_PACKAGES"),
+    "R": (
+        "R_PROFILE",
+        "R_PROFILE_USER",
+        "R_ENVIRON",
+        "R_ENVIRON_USER",
+        "R_DEFAULT_PACKAGES",
+        "R_SCRIPT_DEFAULT_PACKAGES",
+        "R_TESTS",
+        "R_LIBS",
+        "R_LIBS_USER",
+        "R_LIBS_SITE",
+        "R_HOME",
+    ),
+    "Rscript": (
+        "R_PROFILE",
+        "R_PROFILE_USER",
+        "R_ENVIRON",
+        "R_ENVIRON_USER",
+        "R_DEFAULT_PACKAGES",
+        "R_SCRIPT_DEFAULT_PACKAGES",
+        "R_TESTS",
+        "R_LIBS",
+        "R_LIBS_USER",
+        "R_LIBS_SITE",
+        "R_HOME",
+    ),
 }
 
 
@@ -9680,8 +9710,9 @@ def _read_shebang_interpreter(
 def _scan_python_short_flags(args: list[str]) -> set[str]:
     """Return single-letter Python CLI option flags appearing before `-c`/`-m`/`--`/`-`/script.
 
-    Stops scanning a short-option token at `W`/`X`/`Q` because CPython treats the remainder of
-    that token as the option's argument (e.g. `-Wdefault::ResourceWarning` is NOT `-s`) [R22-P1-1].
+    Mirrors CPython's option parser: stops scanning a short-option token at `W`/`X`/`Q` (since
+    any trailing chars in that token are the option's argument, and if `W`/`X`/`Q` is the last
+    char of the token—e.g. `-BX`—CPython consumes the NEXT argv token as its value) [R22-P1-1, R23-P1-1].
     """
     seen: set[str] = set()
     idx = 0
@@ -9689,17 +9720,21 @@ def _scan_python_short_flags(args: list[str]) -> set[str]:
         arg = args[idx]
         if arg in ("--", "-"):
             break
-        if arg in ("-W", "-X", "-Q", "--check-hash-based-pycs") and idx + 1 < len(args):
+        if arg == "--check-hash-based-pycs" and idx + 1 < len(args):
             idx += 2
             continue
-        if arg.startswith("-") and not arg.startswith("--"):
-            for ch in arg[1:]:
+        if arg.startswith("-") and not arg.startswith("--") and len(arg) > 1:
+            tail = arg[1:]
+            consumed_next = False
+            for pos, ch in enumerate(tail):
                 if ch in ("W", "X", "Q"):
+                    if pos == len(tail) - 1:
+                        consumed_next = True
                     break
                 seen.add(ch)
                 if ch in ("c", "m"):
                     return seen
-            idx += 1
+            idx += 2 if consumed_next else 1
             continue
         if arg.startswith("-"):
             idx += 1
@@ -9836,6 +9871,93 @@ def _resolve_python_interp_path(
     return _shutil.which(raw_cmd, path=path_env)
 
 
+_PY_VER_RE = re.compile(r"(?:python@?|Versions/)(\d+\.\d+)(?:[^\d]|$)", re.IGNORECASE)
+
+
+def _extract_py_xy_version(text: str) -> str | None:
+    m = _PY_VER_RE.search(text)
+    return m.group(1) if m else None
+
+
+def _scan_site_packages_dir(d: str) -> bool:
+    """Return True if a `site-packages` directory has `usercustomize*`/`sitecustomize*` or an
+    executable/redirecting/symlinked `.pth` file (or is unreadable)."""
+    if not os.path.isdir(d):
+        return False
+    if _dir_has_python_customize_module(d):
+        return True
+    try:
+        with os.scandir(d) as it:
+            for entry in it:
+                if entry.name.endswith(".pth"):
+                    if entry.is_symlink() or _pth_file_has_exec_code(Path(entry.path)):
+                        return True
+    except OSError:
+        return True
+    return False
+
+
+def _prefix_site_packages_dirs(prefix: str, py_ver: str | None) -> list[str]:
+    """Return existing `site-packages`/`dist-packages` dirs under `prefix`, scoped to `py_ver`
+    (e.g. `3.14`) when known so unrelated Python versions installed side-by-side are not scanned."""
+    import glob as _glob
+
+    if not prefix:
+        return []
+    esc = _glob.escape(prefix)
+    py_seg = f"python{py_ver}" if py_ver else "python*"
+    pats = (
+        os.path.join(esc, "lib", py_seg, "site-packages"),
+        os.path.join(esc, "lib64", py_seg, "site-packages"),
+        os.path.join(esc, "lib", py_seg, "dist-packages"),
+        os.path.join(esc, "Lib", "site-packages"),
+    )
+    out: list[str] = []
+    seen: set[str] = set()
+    for pat in pats:
+        for match in _glob.glob(pat):
+            if os.path.isdir(match) and match not in seen:
+                seen.add(match)
+                out.append(match)
+    return out
+
+
+def _parse_pyvenv_cfg(cfg_path: str) -> tuple[bool, bool, str | None, str | None]:
+    """Return ``(ok, include_system_site_packages, base_home_dir, py_xy_version)``."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(cfg_path, flags)
+    except OSError:
+        return False, False, None, None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return False, False, None, None
+        data = os.read(fd, 65536)
+    except OSError:
+        return False, False, None, None
+    finally:
+        os.close(fd)
+    include_sys = False
+    base_home: str | None = None
+    py_ver: str | None = None
+    for line in data.decode("utf-8-sig", errors="replace").splitlines():
+        if "=" not in line:
+            continue
+        k, _, v = line.partition("=")
+        k_norm = k.strip().lower()
+        v_norm = v.strip()
+        if k_norm == "include-system-site-packages":
+            include_sys = v_norm.lower() == "true"
+        elif k_norm == "home" and v_norm:
+            base_home = v_norm
+        elif k_norm in ("version", "version_info") and py_ver is None:
+            m = re.match(r"(\d+\.\d+)", v_norm)
+            if m:
+                py_ver = m.group(1)
+    return True, include_sys, base_home, py_ver
+
+
 def _python_interp_site_has_startup_code(
     raw_cmd: str | None,
     args: list[str],
@@ -9843,37 +9965,42 @@ def _python_interp_site_has_startup_code(
     cwd: Path | None = None,
     path_env: str | None = None,
 ) -> bool:
-    """Return True if an invoked virtualenv (or custom Python prefix) `site-packages` contains
-    startup code (`sitecustomize*`/`usercustomize*`, or executable/redirecting `.pth` in a venv)
-    and `-S` is not passed [R22-P1-2].
+    """Return True if an invoked Python interpreter's active `site-packages` (virtualenv, global/
+    system site-packages, or system site-packages inherited via `include-system-site-packages = true`)
+    contains startup code (`sitecustomize*`/`usercustomize*` or executable/redirecting `.pth`) and
+    `-S` is not passed [R22-P1-2, R23-P1-2].
 
-    Virtualenv `site-packages` runs even under `-s`, `-I`, and `PYTHONNOUSERSITE=1` (only `-S`
-    disables `site.main()`).
+    Global and virtualenv `site-packages` run even under `-s`, `-I`, and `PYTHONNOUSERSITE=1`
+    (only `-S` disables `site.main()`).
     """
     if "S" in _scan_python_short_flags(args):
         return False
     interp_path = _resolve_python_interp_path(raw_cmd, cwd, path_env)
     if not interp_path:
         return False
-    import glob as _glob
 
     # Walk symlinks step-by-step (without jumping straight past a venv's `bin/python` symlink)
-    # to find any `pyvenv.cfg` along the chain.
+    # to collect venv roots, base prefixes, and the target Python X.Y version.
     venv_roots: list[str] = []
-    seen_roots: set[str] = set()
+    seen_venv_roots: set[str] = set()
+    hops: list[str] = []
+    py_ver: str | None = None
     cur = interp_path
     seen_hops: set[str] = set()
     for _ in range(16):
         if cur in seen_hops:
             break
         seen_hops.add(cur)
+        hops.append(cur)
+        if py_ver is None:
+            py_ver = _extract_py_xy_version(cur)
         parent = os.path.dirname(cur)
         grand = os.path.dirname(parent)
         for cand_root in (grand, parent):
-            if cand_root and cand_root not in seen_roots and os.path.isfile(
+            if cand_root and cand_root not in seen_venv_roots and os.path.lexists(
                 os.path.join(cand_root, "pyvenv.cfg")
             ):
-                seen_roots.add(cand_root)
+                seen_venv_roots.add(cand_root)
                 venv_roots.append(cand_root)
         if not os.path.islink(cur):
             break
@@ -9887,41 +10014,86 @@ def _python_interp_site_has_startup_code(
             else os.path.normpath(os.path.join(parent, link_target))
         )
 
-    for vroot in venv_roots:
-        esc = _glob.escape(vroot)
-        sp_dirs: list[str] = []
-        for pat in (
-            os.path.join(esc, "lib", "python*", "site-packages"),
-            os.path.join(esc, "lib64", "python*", "site-packages"),
-            os.path.join(esc, "Lib", "site-packages"),
-        ):
-            sp_dirs.extend(_glob.glob(pat))
-        for d in sp_dirs:
-            if not os.path.isdir(d):
-                continue
-            if _dir_has_python_customize_module(d):
-                return True
-            try:
-                with os.scandir(d) as it:
-                    for entry in it:
-                        if entry.name.endswith(".pth"):
-                            if entry.is_symlink() or _pth_file_has_exec_code(Path(entry.path)):
-                                return True
-            except OSError:
-                return True
+    base_prefixes_to_scan: list[str] = []
+    seen_prefixes: set[str] = set()
 
-    # Non-venv prefix `site-packages`: check for `usercustomize*` / `sitecustomize*` (never stdlib).
-    if not venv_roots:
-        prefix_cand = os.path.dirname(os.path.dirname(interp_path))
-        if prefix_cand:
-            esc_p = _glob.escape(prefix_cand)
-            for pat in (
-                os.path.join(esc_p, "lib", "python*", "site-packages"),
-                os.path.join(esc_p, "lib64", "python*", "site-packages"),
+    def _add_prefix(p: str | None) -> None:
+        if p and p not in seen_prefixes and os.path.isdir(p):
+            seen_prefixes.add(p)
+            base_prefixes_to_scan.append(p)
+            # Homebrew Cellar/opt formulas (e.g. `/opt/homebrew/Cellar/python@3.14/...` or
+            # `/opt/homebrew/opt/python@3.14/...`) also load `<brew_root>/lib/pythonX.Y/site-packages`.
+            parts = Path(p).parts
+            for marker in ("Cellar", "opt"):
+                if marker in parts:
+                    idx_m = parts.index(marker)
+                    if idx_m > 0:
+                        brew_root = str(Path(*parts[:idx_m]))
+                        if brew_root not in seen_prefixes and os.path.isdir(brew_root):
+                            seen_prefixes.add(brew_root)
+                            base_prefixes_to_scan.append(brew_root)
+
+    scan_global = not venv_roots
+    if venv_roots:
+        for vroot in venv_roots:
+            cfg_ok, include_sys, base_home, cfg_ver = _parse_pyvenv_cfg(
+                os.path.join(vroot, "pyvenv.cfg")
+            )
+            if not cfg_ok:
+                return True  # fail closed on symlinked or unreadable pyvenv.cfg
+            eff_ver = cfg_ver or py_ver
+            if py_ver is None and cfg_ver is not None:
+                py_ver = cfg_ver
+            for sp_dir in _prefix_site_packages_dirs(vroot, eff_ver):
+                if _scan_site_packages_dir(sp_dir):
+                    return True
+            if include_sys:
+                scan_global = True
+                if base_home:
+                    _add_prefix(os.path.dirname(base_home.rstrip(os.sep)))
+                    _add_prefix(base_home)
+
+    if scan_global:
+        for hop in hops:
+            pref = os.path.dirname(os.path.dirname(hop))
+            if pref not in seen_venv_roots:
+                _add_prefix(pref)
+        # Inspect site-packages dirs under every resolved base prefix (scoped to `py_ver` when known).
+        global_sp_dirs: list[str] = []
+        seen_sp: set[str] = set()
+        for pref in base_prefixes_to_scan:
+            for sp_dir in _prefix_site_packages_dirs(pref, py_ver):
+                if sp_dir not in seen_sp:
+                    seen_sp.add(sp_dir)
+                    global_sp_dirs.append(sp_dir)
+        # If the resolved base executable matches the current Python runtime (e.g. Homebrew where
+        # `/opt/homebrew/lib/pythonX.Y/site-packages` is added via site.getsitepackages()), also
+        # check `site.getsitepackages()` for this exact runtime version.
+        try:
+            import site as _site
+
+            cur_real = os.path.realpath(sys.executable)
+            interp_real = os.path.realpath(interp_path)
+            cur_xy = f"{sys.version_info.major}.{sys.version_info.minor}"
+            if interp_real == cur_real or (
+                py_ver == cur_xy
+                and any(
+                    os.path.realpath(p) == os.path.realpath(sys.base_prefix)
+                    for p in base_prefixes_to_scan
+                )
             ):
-                for d in _glob.glob(pat):
-                    if os.path.isdir(d) and _dir_has_python_customize_module(d):
-                        return True
+                sp_candidates = list(_site.getsitepackages([sys.base_prefix]))
+                if sys.prefix == sys.base_prefix:
+                    sp_candidates.extend(_site.getsitepackages())
+                for sp_dir in sp_candidates:
+                    if isinstance(sp_dir, str) and sp_dir not in seen_sp and os.path.isdir(sp_dir):
+                        seen_sp.add(sp_dir)
+                        global_sp_dirs.append(sp_dir)
+        except Exception:
+            pass
+        for sp_dir in global_sp_dirs:
+            if _scan_site_packages_dir(sp_dir):
+                return True
     return False
 
 
@@ -10525,7 +10697,19 @@ def _stage_has_unsafe_startup_env(
             if _active(var):
                 return True
     if low_cmd.endswith(".r"):
-        for var in ("R_PROFILE", "R_PROFILE_USER", "R_ENVIRON", "R_ENVIRON_USER", "R_DEFAULT_PACKAGES"):
+        for var in (
+            "R_PROFILE",
+            "R_PROFILE_USER",
+            "R_ENVIRON",
+            "R_ENVIRON_USER",
+            "R_DEFAULT_PACKAGES",
+            "R_SCRIPT_DEFAULT_PACKAGES",
+            "R_TESTS",
+            "R_LIBS",
+            "R_LIBS_USER",
+            "R_LIBS_SITE",
+            "R_HOME",
+        ):
             if _active(var):
                 return True
     if has_cd and (env_map.get("CDPATH") or _active("CDPATH")):

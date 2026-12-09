@@ -779,9 +779,13 @@ def _snakemake_steps(
         start = _finite_float(body.get("starttime"))
         checksums = body.get("input_checksums") if isinstance(body.get("input_checksums"),
                                                                 dict) else {}
+        raw_input_field = body.get("input")
+        raw_inputs = raw_input_field if isinstance(raw_input_field, list) else []
+        if raw_input_field is not None and not isinstance(raw_input_field, list):
+            warnings.append(f"malformed Snakemake input for rule {rule}; treated as incomplete")
         inputs = []
-        for raw in body.get("input") or []:
-            if not isinstance(raw, str):
+        for raw in raw_inputs:
+            if not isinstance(raw, str) or not raw.strip():
                 continue
             recorded = checksums.get(raw)
             tool_hash = None
@@ -807,16 +811,31 @@ def _snakemake_steps(
         step = {"step_id": f"snakemake:{rule}:{ident}", "tool": "snakemake", "step": rule,
                 "workflow_file": wf_file, "inputs": inputs, "outputs": outputs}
         step["analysis"] = _group_of(step)
-        # [R22-P2-6] Track jobs whose Snakemake metadata omitted `starttime`, `input` (as a list),
-        # or `endtime` on any output so partial metadata can NEVER overwrite a previously recorded
-        # step (which may carry input/output drift).
+        # [R22-P2-6 + R23-P2-3] Validate EVERY output's metadata record in a multi-output job:
+        # require finite `starttime`, finite `endtime`, and a list-valued `input` containing only
+        # non-empty strings (consistent across outputs) so partial/malformed metadata can NEVER
+        # overwrite a previously recorded drifted step.
         if incomplete_meta is not None:
-            has_valid_start = start is not None
-            has_input_list = isinstance(body.get("input"), list)
-            all_ends_valid = all(
-                _finite_float(own.get("endtime")) is not None for _, own in job["outputs"]
-            )
-            if not (has_valid_start and has_input_list and all_ends_valid):
+            meta_complete = True
+            canonical_inputs: list[str] | None = None
+            for _, own in job["outputs"]:
+                own_start = _finite_float(own.get("starttime"))
+                own_end = _finite_float(own.get("endtime"))
+                own_in = own.get("input")
+                if (
+                    own_start is None
+                    or own_end is None
+                    or not isinstance(own_in, list)
+                    or not all(isinstance(x, str) and bool(x.strip()) for x in own_in)
+                ):
+                    meta_complete = False
+                    break
+                if canonical_inputs is None:
+                    canonical_inputs = sorted(own_in)
+                elif sorted(own_in) != canonical_inputs:
+                    meta_complete = False
+                    break
+            if not meta_complete:
                 incomplete_meta.add(step["step_id"])
         steps.append(step)
     return steps

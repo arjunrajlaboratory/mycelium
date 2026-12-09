@@ -3202,3 +3202,85 @@ def test_r22_p2_5_nested_pyproject_preserves_pytest_rootpath(tmp_path: Path) -> 
         c1, rec, current_evidence_hash=eh2, check_hashes=ch2, mode="required"
     )
     assert ev2["status"] == "stale" and ev2["blocking_reasons"], ev2
+
+
+def test_r23_p2_1_toml_quoted_table_header_fallback_without_tomllib(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R23-P2-1] Without `tomllib` (Python 3.10 fallback), quoted TOML table headers like
+    `[tool."pytest".ini_options]` and quoted/dotted keys must parse `python_files` so `auto`
+    executes failing tests under pytest."""
+    monkeypatch.setitem(sys.modules, "tomllib", None)
+
+    q_toml = '[tool."pytest".ini_options]\n"python_files" = ["verify_*.py"]\n'
+    has_sec, pats = ccr._extract_toml_python_files(q_toml)
+    assert has_sec is True and pats == ["verify_*.py"], (has_sec, pats)
+
+    sq_toml = "['tool'.'pytest'.'ini_options']\n'python_files' = ['check_*.py']\n"
+    has_sec2, pats2 = ccr._extract_toml_python_files(sq_toml)
+    assert has_sec2 is True and pats2 == ["check_*.py"], (has_sec2, pats2)
+
+    dot_toml = '[tool.pytest]\nini_options.python_files = ["verify_*.py"]\n'
+    has_sec3, pats3 = ccr._extract_toml_python_files(dot_toml)
+    assert has_sec3 is True and pats3 == ["verify_*.py"], (has_sec3, pats3)
+
+    repo = tmp_path / "r_qhdr"
+    _write(repo / "pyproject.toml", q_toml)
+    _write(repo / "checks" / "verify_qhdr.py", "def test_fail():\n    assert False\n")
+    root, ledger, c1 = _basic_repo(repo, checks=["checks/verify_qhdr.py"])
+    rec = ccr.run_claim_checks(c1, ledger, root, runner="auto")
+    assert rec["status"] == "failed", rec
+    assert rec["checks"][0]["runner"] == "pytest", rec
+    assert rec["checks"][0]["failed_count"] == 1
+
+
+def test_r23_p2_2_python_bootstrap_preserves_isolated_sys_path(tmp_path: Path) -> None:
+    """[R23-P2-2] `_PYTHON_BOOTSTRAP` must NOT inject the script directory into `sys.path` when
+    the launcher passes `-I` (isolated mode), matching native `python -I` import semantics."""
+    _write(tmp_path / "checks" / "sibling_r23.py", "VAL = 1\n")
+    _write(tmp_path / "checks" / "check_sib.py", "import sibling_r23\nassert sibling_r23.VAL == 1\n")
+    iso_wrapper = _write(
+        tmp_path / "py_iso_r23.sh",
+        f"#!/bin/sh\nexec {sys.executable} -I \"$@\"\n",
+    )
+    iso_wrapper.chmod(0o755)
+
+    root, ledger, c1 = _basic_repo(tmp_path, checks=["checks/check_sib.py"])
+    # Normal python adds script directory to sys.path[0] -> sibling import succeeds.
+    rec_norm = ccr.run_claim_checks(c1, ledger, root, runner="python")
+    assert rec_norm["status"] == "passed", rec_norm
+
+    # Isolated `-I` launcher omits script directory from sys.path -> sibling import fails!
+    rec_iso = ccr.run_claim_checks(c1, ledger, root, runner="python", python_exe=str(iso_wrapper))
+    assert rec_iso["status"] == "failed", rec_iso
+    assert "ModuleNotFoundError" in rec_iso["checks"][0]["stderr_tail"], rec_iso
+
+
+def test_r23_p2_4_empty_nested_tool_pytest_does_not_mask_parent_pytest_ini(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R23-P2-4] An empty `[tool.pytest]` table in a nested `pkg/pyproject.toml` (with no keys
+    and no `[tool.pytest.ini_options]`) must NOT count as an active pytest config (matching pytest 9),
+    so discovery continues up to `repo_root/pytest.ini`."""
+    _write(tmp_path / "pytest.ini", "[pytest]\npython_functions = check_*\n")
+    _write(tmp_path / "pkg" / "pyproject.toml", "[tool.pytest]\n")
+    _write(
+        tmp_path / "pkg" / "tests" / "test_nest.py",
+        "from pathlib import Path\n\n"
+        "def check_root(pytestconfig):\n"
+        "    assert pytestconfig.rootpath.resolve() == Path(__file__).resolve().parents[2].resolve()\n",
+    )
+    root, ledger, c1 = _basic_repo(tmp_path, checks=["pkg/tests/test_nest.py"])
+
+    # Verify with tomllib enabled AND with Python 3.10 fallback.
+    cfg_t, _ = ccr._find_pytest_config_for_check(root / "pkg" / "tests" / "test_nest.py", root)
+    assert cfg_t == root / "pytest.ini", cfg_t
+
+    rec = ccr.run_claim_checks(c1, ledger, root, runner="pytest")
+    assert rec["status"] == "passed", rec
+    assert rec["checks"][0]["passed_count"] == 1
+    assert "--rootdir=." in rec["checks"][0]["argv"], rec["checks"][0]["argv"]
+
+    monkeypatch.setitem(sys.modules, "tomllib", None)
+    cfg_fb, _ = ccr._find_pytest_config_for_check(root / "pkg" / "tests" / "test_nest.py", root)
+    assert cfg_fb == root / "pytest.ini", cfg_fb

@@ -7624,9 +7624,9 @@ def test_r21_p2_1_and_p3_1_omitted_snakemake_starttime_and_continued_snakemake_n
        `sna\\<newline>kemake`."""
     import base64
 
-    # [R21-P3-1] Continued executable name.
+    # [R21-P3-1 + R23-P3-1] Continued executable name: Bash strips `\<LF>` and preserves `\<CR><LF>`.
     assert cpv._bash_cmd_invokes_snakemake("sna\\\nkemake -s pipeline.workflow --cores 1") is True
-    assert cpv._bash_cmd_invokes_snakemake("sna\\\r\nkemake --cores 1") is True
+    assert cpv._bash_cmd_invokes_snakemake("sna\\\r\nkemake --cores 1") is False
 
     # [R21-P2-1] Omitted `starttime` must NOT erase recorded input drift!
     in_path, in_sha = write_file(repo, "analysis/ef/data/r21_in.csv", "a\n1\n")
@@ -7925,9 +7925,9 @@ def test_r22_p2_6_and_p3_1_omitted_snakemake_starttime_and_input_and_quoted_cont
        `\"sna\\<newline>kemake\"`."""
     import base64
 
-    # [R22-P3-1] Double-quoted backslash-newline continuation inside executable name.
+    # [R22-P3-1 + R23-P3-1] Double-quoted `\<LF>` continuation is stripped by Bash; `\<CR><LF>` is not.
     assert cpv._bash_cmd_invokes_snakemake('"sna\\\nkemake" -s pipeline.workflow --cores 1') is True
-    assert cpv._bash_cmd_invokes_snakemake('"sna\\\r\nkemake" --cores 1') is True
+    assert cpv._bash_cmd_invokes_snakemake('"sna\\\r\nkemake" --cores 1') is False
 
     # [R22-P2-6] Omitting BOTH `starttime` AND `input` must NOT erase recorded input drift!
     in_path, in_sha = write_file(repo, "analysis/ef/data/r22_in.csv", "a\n1\n")
@@ -7974,5 +7974,334 @@ def test_r22_p2_6_and_p3_1_omitted_snakemake_starttime_and_input_and_quoted_cont
         ),
         encoding="utf-8",
     )
+    eds.export(repo, "snakemake")
+    _assert_contradiction_three_modes(ledger, repo, "C1", "declared_input_drifted")
+
+
+def test_r23_p1_1_clustered_python_flag_consuming_next_token(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R23-P1-1] In CPython, `-BX -S` consumes `-S` as the argument to `-X` and leaves `site`
+    enabled, whereas `-BXfoo -S` parses `-S` as a real flag."""
+    import time
+
+    assert hook_ev._scan_python_short_flags(["-BX", "-S", "./noop.py"]) == {"B"}
+    assert hook_ev._scan_python_short_flags(["-BXfoo", "-S", "./noop.py"]) == {"B", "S"}
+
+    write_file(repo, "noop.py", "print('ok')\n")
+    (repo / "outputs").mkdir(parents=True, exist_ok=True)
+    time.sleep(0.05)
+
+    fake_home = tmp_path / "home_r23_p1_1"
+    sp = fake_home / ".local" / "lib" / "python3.14" / "site-packages"
+    sp.mkdir(parents=True)
+    (sp / "usercustomize.py").write_text("# startup hook\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.delenv("PYTHONNOUSERSITE", raising=False)
+
+    _run_real_observed_call(
+        repo, "c_bx_s", "python3 -BX -S ./noop.py",
+        lambda: write_file(repo, "outputs/r23_bxs.csv", "1\n"),
+    )
+    _run_real_observed_call(
+        repo, "c_bxfoo_s", "python3 -BXfoo -S ./noop.py",
+        lambda: write_file(repo, "outputs/r23_bxfoos.csv", "2\n"),
+    )
+    manifest = stop.extract(
+        repo / "events.tmp", "sess_r23_p1_1", str(repo), repo / ".mycelium" / "io" / "obs"
+    )
+    by_obs = {act.get("observation_id"): act for act in manifest["actions"]}
+    bad_act = by_obs.get("claude:c_bx_s")
+    if bad_act is not None:
+        assert bad_act.get("script_sha256_origin") != "pre-run-proven", bad_act
+        assert bad_act.get("call_isolation") == "unisolated", bad_act
+
+    (repo / ".living" / "log" / "data-lineage").mkdir(parents=True, exist_ok=True)
+    stop.write_manifest_atomic(
+        repo / ".living" / "log" / "data-lineage" / "sess_r23_p1_1.json", manifest
+    )
+    ledger = cl.ClaimLedger(
+        claims=[
+            cl.Claim(id="C_BXS", title="-BX -S", scripts=["noop.py"], tables=["outputs/r23_bxs.csv"]),
+            cl.Claim(id="C_OK", title="-BXfoo -S", scripts=["noop.py"], tables=["outputs/r23_bxfoos.csv"]),
+        ]
+    )
+    res_bad = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_bad["claims"]["C_BXS"]["status"] == "unverified", res_bad["claims"]["C_BXS"]
+
+
+def test_r23_p1_2_global_pth_and_system_site_packages_venv_withhold_proof(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R23-P1-2] Executable `.pth` in global/system `site-packages` must withhold `pre-run-proven`
+    and `single-stage` for both system Python under `-I` and a virtualenv with
+    `include-system-site-packages = true` under `-I`, while `-S` and an isolated venv
+    (`include-system-site-packages = false`) pass `strict`."""
+    import time
+
+    write_file(repo, "noop.py", "print('ok')\n")
+    (repo / "outputs").mkdir(parents=True, exist_ok=True)
+
+    # Synthetic global Python prefix with an executable `.pth`.
+    sys_pref = repo / "sys_py"
+    (sys_pref / "bin").mkdir(parents=True)
+    sys_sp = sys_pref / "lib" / "python3.14" / "site-packages"
+    sys_sp.mkdir(parents=True)
+    sys_py = sys_pref / "bin" / "python3.14"
+    sys_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    sys_py.chmod(0o755)
+    (sys_sp / "global_hook.pth").write_text("import os; os.getcwd()\n", encoding="utf-8")
+
+    # Virtualenv WITH `include-system-site-packages = true`.
+    sys_venv = repo / "sys_venv"
+    (sys_venv / "bin").mkdir(parents=True)
+    (sys_venv / "lib" / "python3.14" / "site-packages").mkdir(parents=True)
+    (sys_venv / "pyvenv.cfg").write_text(
+        f"home = {sys_pref / 'bin'}\ninclude-system-site-packages = true\nversion = 3.14.0\n",
+        encoding="utf-8",
+    )
+    sv_py = sys_venv / "bin" / "python3"
+    sv_py.symlink_to(sys_py)
+
+    # Isolated virtualenv WITH `include-system-site-packages = false`.
+    iso_venv = repo / "iso_venv"
+    (iso_venv / "bin").mkdir(parents=True)
+    (iso_venv / "lib" / "python3.14" / "site-packages").mkdir(parents=True)
+    (iso_venv / "pyvenv.cfg").write_text(
+        f"home = {sys_pref / 'bin'}\ninclude-system-site-packages = false\nversion = 3.14.0\n",
+        encoding="utf-8",
+    )
+    iv_py = iso_venv / "bin" / "python3"
+    iv_py.symlink_to(sys_py)
+
+    time.sleep(0.05)
+
+    clean_home = tmp_path / "home_r23_clean"
+    clean_home.mkdir()
+    monkeypatch.setenv("HOME", str(clean_home))
+    monkeypatch.delenv("PYTHONNOUSERSITE", raising=False)
+
+    _run_real_observed_call(
+        repo, "c_sys_I", "./sys_py/bin/python3.14 -I ./noop.py",
+        lambda: write_file(repo, "outputs/r23_sys_i.csv", "1\n"),
+    )
+    _run_real_observed_call(
+        repo, "c_svenv_I", "./sys_venv/bin/python3 -I ./noop.py",
+        lambda: write_file(repo, "outputs/r23_sv_i.csv", "2\n"),
+    )
+    _run_real_observed_call(
+        repo, "c_sys_S", "./sys_py/bin/python3.14 -S ./noop.py",
+        lambda: write_file(repo, "outputs/r23_sys_nosite.csv", "3\n"),
+    )
+    _run_real_observed_call(
+        repo, "c_ivenv_I", "./iso_venv/bin/python3 -I ./noop.py",
+        lambda: write_file(repo, "outputs/r23_iv_i.csv", "4\n"),
+    )
+
+    manifest = stop.extract(
+        repo / "events.tmp", "sess_r23_p1_2", str(repo), repo / ".mycelium" / "io" / "obs"
+    )
+    by_obs = {act.get("observation_id"): act for act in manifest["actions"]}
+    for cid in ("c_sys_I", "c_svenv_I"):
+        act = by_obs[f"claude:{cid}"]
+        assert act.get("script_sha256_origin") != "pre-run-proven", (cid, act)
+        assert act.get("call_isolation") == "unisolated", (cid, act)
+    for cid in ("c_sys_S", "c_ivenv_I"):
+        act = by_obs[f"claude:{cid}"]
+        assert act.get("script_sha256_origin") == "pre-run-proven", (cid, act)
+        assert act.get("call_isolation") == "single-stage", (cid, act)
+
+    (repo / ".living" / "log" / "data-lineage").mkdir(parents=True, exist_ok=True)
+    stop.write_manifest_atomic(
+        repo / ".living" / "log" / "data-lineage" / "sess_r23_p1_2.json", manifest
+    )
+    ledger = cl.ClaimLedger(
+        claims=[
+            cl.Claim(id="C_SYS_I", title="sys -I", scripts=["noop.py"], tables=["outputs/r23_sys_i.csv"]),
+            cl.Claim(id="C_SV_I", title="sys venv -I", scripts=["noop.py"], tables=["outputs/r23_sv_i.csv"]),
+            cl.Claim(id="C_SYS_S", title="sys -S", scripts=["noop.py"], tables=["outputs/r23_sys_nosite.csv"]),
+            cl.Claim(id="C_IV_I", title="iso venv -I", scripts=["noop.py"], tables=["outputs/r23_iv_i.csv"]),
+        ]
+    )
+    for cid in ("C_SYS_I", "C_SV_I"):
+        _assert_unverified_three_modes(ledger, repo, cid, "compound_or_unisolated_shell_call")
+    res_ok = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    for cid in ("C_SYS_S", "C_IV_I"):
+        assert res_ok["claims"][cid]["status"] == "verified", (cid, res_ok["claims"][cid])
+
+
+def test_r23_p1_3_r_script_default_packages_and_r_tests_withhold_proof(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R23-P1-3] `R_SCRIPT_DEFAULT_PACKAGES`, `R_TESTS`, and `R_LIBS` execute code or alter
+    attached startup packages even under `Rscript --vanilla` and must withhold proof."""
+    import time
+
+    write_file(repo, "noop.R", "cat('ok\\n')\n")
+    (repo / "outputs").mkdir(parents=True, exist_ok=True)
+    time.sleep(0.05)
+
+    for var in ("R_SCRIPT_DEFAULT_PACKAGES", "R_TESTS", "R_LIBS", "R_LIBS_USER", "R_LIBS_SITE", "R_HOME"):
+        monkeypatch.delenv(var, raising=False)
+
+    _run_real_observed_call(
+        repo, "c_rsdp", "R_SCRIPT_DEFAULT_PACKAGES=evilpkg Rscript --vanilla noop.R",
+        lambda: write_file(repo, "outputs/r23_rsdp.csv", "1\n"),
+    )
+    _run_real_observed_call(
+        repo, "c_rtests", "R_TESTS=/tmp/startup.R Rscript --vanilla noop.R",
+        lambda: write_file(repo, "outputs/r23_rtests.csv", "2\n"),
+    )
+    _run_real_observed_call(
+        repo, "c_rlibs", "R_LIBS=/tmp/evil_lib Rscript --vanilla noop.R",
+        lambda: write_file(repo, "outputs/r23_rlibs.csv", "3\n"),
+    )
+    _run_real_observed_call(
+        repo, "c_rclean", "Rscript --vanilla noop.R",
+        lambda: write_file(repo, "outputs/r23_rclean.csv", "4\n"),
+    )
+
+    manifest = stop.extract(
+        repo / "events.tmp", "sess_r23_r", str(repo), repo / ".mycelium" / "io" / "obs"
+    )
+    by_obs = {act.get("observation_id"): act for act in manifest["actions"]}
+    for cid in ("c_rsdp", "c_rtests", "c_rlibs"):
+        act = by_obs[f"claude:{cid}"]
+        assert act.get("script_sha256_origin") != "pre-run-proven", (cid, act)
+        assert act.get("call_isolation") == "unisolated", (cid, act)
+    ok_act = by_obs["claude:c_rclean"]
+    assert ok_act.get("script_sha256_origin") == "pre-run-proven", ok_act
+    assert ok_act.get("call_isolation") == "single-stage", ok_act
+
+    (repo / ".living" / "log" / "data-lineage").mkdir(parents=True, exist_ok=True)
+    stop.write_manifest_atomic(
+        repo / ".living" / "log" / "data-lineage" / "sess_r23_r.json", manifest
+    )
+    ledger = cl.ClaimLedger(
+        claims=[
+            cl.Claim(id="C_RSDP", title="R_SCRIPT_DEFAULT_PACKAGES", scripts=["noop.R"], tables=["outputs/r23_rsdp.csv"]),
+            cl.Claim(id="C_RT", title="R_TESTS", scripts=["noop.R"], tables=["outputs/r23_rtests.csv"]),
+            cl.Claim(id="C_RL", title="R_LIBS", scripts=["noop.R"], tables=["outputs/r23_rlibs.csv"]),
+            cl.Claim(id="C_OK", title="R clean", scripts=["noop.R"], tables=["outputs/r23_rclean.csv"]),
+        ]
+    )
+    for cid in ("C_RSDP", "C_RT", "C_RL"):
+        _assert_unverified_three_modes(ledger, repo, cid, "compound_or_unisolated_shell_call")
+    res_ok = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_ok["claims"]["C_OK"]["status"] == "verified", res_ok["claims"]["C_OK"]
+
+
+def test_r23_p2_3_snakemake_multi_output_scalar_and_null_input_preserve_drift(
+    repo: Path,
+) -> None:
+    """[R23-P2-3] Multi-output Snakemake jobs must validate EVERY output's metadata record,
+    handle scalar `input` without raising `TypeError`, and treat `[null]` inputs as incomplete
+    so recorded input drift is never erased."""
+    import base64
+
+    in_path, in_sha = write_file(repo, "analysis/ef/data/r23_in.csv", "a\n1\n")
+    out1_path, _ = write_file(repo, "analysis/ef/outputs/r23_out1.csv", "y\n1\n")
+    out2_path, _ = write_file(repo, "analysis/ef/outputs/r23_out2.csv", "y\n2\n")
+    t_start = 1796428805.0
+    t_end = 1796428810.0
+    os.utime(in_path, (t_start - 5.0, t_start - 5.0))
+    os.utime(out1_path, (t_end, t_end))
+    os.utime(out2_path, (t_end, t_end))
+
+    meta_dir = repo / ".snakemake" / "metadata"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    enc1 = base64.urlsafe_b64encode(b"analysis/ef/outputs/r23_out1.csv").decode().rstrip("=")
+    enc2 = base64.urlsafe_b64encode(b"analysis/ef/outputs/r23_out2.csv").decode().rstrip("=")
+    full_meta = {
+        "rule": "fit2",
+        "job_hash": 42,
+        "shellcmd": "python run.py",
+        "snakefile": "Snakefile",
+        "starttime": t_start,
+        "endtime": t_end,
+        "input": ["analysis/ef/data/r23_in.csv"],
+        "input_checksums": {"analysis/ef/data/r23_in.csv": f"sha256:{in_sha}"},
+    }
+    (meta_dir / enc1).write_text(json.dumps(full_meta), encoding="utf-8")
+    (meta_dir / enc2).write_text(json.dumps(full_meta), encoding="utf-8")
+    eds.export(repo, "snakemake")
+
+    # Drift input and export -> `declared_input_drifted` recorded!
+    write_file(repo, "analysis/ef/data/r23_in.csv", "a\nDRIFTED\n")
+    os.utime(in_path, (t_start + 50.0, t_start + 50.0))
+    eds.export(repo, "snakemake")
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="R23 multi smk", tables=["analysis/ef/outputs/r23_out1.csv"])]
+    )
+    _assert_contradiction_three_modes(ledger, repo, "C1", "declared_input_drifted")
+
+    # Case A: Second output omits `starttime` & `input`, while first stays valid -> MUST preserve drift!
+    (meta_dir / enc1).write_text(
+        json.dumps(
+            {
+                "rule": "fit2",
+                "job_hash": 42,
+                "shellcmd": "python run.py",
+                "snakefile": "Snakefile",
+                "starttime": t_start + 100.0,
+                "endtime": t_end,
+                "input": [],
+                "input_checksums": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (meta_dir / enc2).write_text(
+        json.dumps(
+            {
+                "rule": "fit2",
+                "job_hash": 42,
+                "shellcmd": "python run.py",
+                "snakefile": "Snakefile",
+                "endtime": t_end,
+            }
+        ),
+        encoding="utf-8",
+    )
+    eds.export(repo, "snakemake")
+    _assert_contradiction_three_modes(ledger, repo, "C1", "declared_input_drifted")
+
+    # Case B: Scalar `input: 123` must NOT raise TypeError and must preserve drift!
+    for enc in (enc1, enc2):
+        (meta_dir / enc).write_text(
+            json.dumps(
+                {
+                    "rule": "fit2",
+                    "job_hash": 42,
+                    "shellcmd": "python run.py",
+                    "snakefile": "Snakefile",
+                    "starttime": t_start + 100.0,
+                    "endtime": t_end,
+                    "input": 123,
+                    "input_checksums": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+    eds.export(repo, "snakemake")
+    _assert_contradiction_three_modes(ledger, repo, "C1", "declared_input_drifted")
+
+    # Case C: `[null]` input must be treated as incomplete and preserve drift!
+    for enc in (enc1, enc2):
+        (meta_dir / enc).write_text(
+            json.dumps(
+                {
+                    "rule": "fit2",
+                    "job_hash": 42,
+                    "shellcmd": "python run.py",
+                    "snakefile": "Snakefile",
+                    "starttime": t_start + 100.0,
+                    "endtime": t_end,
+                    "input": [None],
+                    "input_checksums": {},
+                }
+            ),
+            encoding="utf-8",
+        )
     eds.export(repo, "snakemake")
     _assert_contradiction_three_modes(ledger, repo, "C1", "declared_input_drifted")

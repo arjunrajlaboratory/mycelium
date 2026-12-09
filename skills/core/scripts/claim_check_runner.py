@@ -301,11 +301,12 @@ _PYTHON_BOOTSTRAP = "\n".join(
         "            _gf.write(_guard_tok)",
         "    except OSError:",
         "        pass",
-        "_script_dir = os.path.dirname(p)",
-        "if sys.path and sys.path[0] == '':",
-        "    sys.path[0] = _script_dir",
-        "elif _script_dir not in sys.path:",
-        "    sys.path.insert(0, _script_dir)",
+        "if not sys.flags.isolated and not getattr(sys.flags, 'safe_path', 0):",
+        "    _script_dir = os.path.dirname(p)",
+        "    if sys.path and sys.path[0] == '':",
+        "        sys.path[0] = _script_dir",
+        "    elif _script_dir not in sys.path:",
+        "        sys.path.insert(0, _script_dir)",
         "sys.argv = [p]",
         "_main = types.ModuleType('__main__')",
         "_main.__file__ = p",
@@ -751,8 +752,97 @@ def _parse_toml_string_array(arr_text: str) -> list[str]:
     return out
 
 
+def _parse_toml_dotted_key(raw: str) -> tuple[str, ...] | None:
+    """Parse a TOML dotted key or table header (supporting bare, `\"...\"`, and `'...'` segments)
+    into a tuple of segment names [R23-P2-1]."""
+    s = raw.strip()
+    if not s:
+        return None
+    parts: list[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        while i < n and s[i] in " \t":
+            i += 1
+        if i >= n:
+            return None
+        ch = s[i]
+        if ch == '"':
+            i += 1
+            start = i
+            while i < n:
+                if s[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if s[i] == '"':
+                    break
+                i += 1
+            if i >= n or s[i] != '"':
+                return None
+            parts.append(_unescape_toml_basic_string(s[start:i], multiline=False))
+            i += 1
+        elif ch == "'":
+            i += 1
+            start = i
+            while i < n and s[i] != "'":
+                i += 1
+            if i >= n or s[i] != "'":
+                return None
+            parts.append(s[start:i])
+            i += 1
+        else:
+            start = i
+            while i < n and s[i] not in ". \t\"'[]":
+                i += 1
+            seg = s[start:i]
+            if not seg:
+                return None
+            parts.append(seg)
+        while i < n and s[i] in " \t":
+            i += 1
+        if i < n:
+            if s[i] != ".":
+                return None
+            i += 1
+            if i >= n:
+                return None
+    return tuple(parts) if parts else None
+
+
+def _split_toml_key_value(line: str) -> tuple[str, str] | None:
+    """Split a TOML `key = value` line at the first unquoted `=`."""
+    in_dq = False
+    in_sq = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if in_dq:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_dq = False
+        elif in_sq:
+            if ch == "'":
+                in_sq = False
+        else:
+            if ch == '"':
+                in_dq = True
+            elif ch == "'":
+                in_sq = True
+            elif ch == "=":
+                return line[:idx], line[idx + 1:]
+    return None
+
+
 def _extract_toml_python_files(text: str, *, allow_bare_pytest: bool = False) -> tuple[bool, list[str]]:
-    """Return ``(has_pytest_section, python_files_patterns)`` from TOML config (Python 3.10+)."""
+    """Return ``(has_pytest_section, python_files_patterns)`` from TOML config (Python 3.10+).
+
+    Mirrors pytest 9's `_config_from_tool_pytest`: in `pyproject.toml`, an empty `[tool.pytest]`
+    table with no keys and no `[tool.pytest.ini_options]` does NOT count as a pytest config
+    (so discovery continues to parent configs), whereas `[tool.pytest.ini_options]` or any non-empty
+    `[tool.pytest]` table does [R23-P2-1, R23-P2-4].
+    """
     try:
         import tomllib as _tomllib  # type: ignore[import-not-found]
     except ModuleNotFoundError:
@@ -772,13 +862,12 @@ def _extract_toml_python_files(text: str, *, allow_bare_pytest: bool = False) ->
             tool = doc.get("tool")
             pytest_tbl = tool.get("pytest") if isinstance(tool, dict) else None
             if isinstance(pytest_tbl, dict):
+                toml_cfg = {k: v for k, v in pytest_tbl.items() if k != "ini_options"}
                 ini_opts = pytest_tbl.get("ini_options")
-                if isinstance(ini_opts, dict) and (
-                    "python_files" in ini_opts or "python_files" not in pytest_tbl
-                ):
+                if toml_cfg:
+                    section = toml_cfg
+                elif isinstance(ini_opts, dict):
                     section = ini_opts
-                else:
-                    section = pytest_tbl
         if section is None:
             return False, []
         raw = section.get("python_files")
@@ -787,13 +876,11 @@ def _extract_toml_python_files(text: str, *, allow_bare_pytest: bool = False) ->
         if isinstance(raw, list):
             return True, [str(x).strip() for x in raw if isinstance(x, str) and str(x).strip()]
         return True, []
-    # Python 3.10 fallback without tomllib: scan pytest TOML table header with
-    # multiline array and multiline string support [R21-P2-3].
-    valid_hdrs = ("pytest",) if allow_bare_pytest else (
-        "tool.pytest.ini_options", "tool.pytest"
-    )
-    in_section = False
-    found_section = False
+    # Python 3.10 fallback without tomllib: parse dotted/quoted table headers and keys,
+    # multiline arrays, and multiline basic/literal strings [R21-P2-3, R22-P2-4, R23-P2-1, R23-P2-4].
+    current_table: tuple[str, ...] = ()
+    found_pytest_section = False
+    found_patterns: list[str] | None = None
     lines = text.splitlines()
     idx = 0
     while idx < len(lines):
@@ -803,57 +890,82 @@ def _extract_toml_python_files(text: str, *, allow_bare_pytest: bool = False) ->
         if not line:
             continue
         if line.startswith("[") and line.endswith("]"):
-            hdr = line[1:-1].strip()
-            in_section = hdr in valid_hdrs
-            if in_section:
-                found_section = True
+            inner_hdr = line[2:-2].strip() if (line.startswith("[[") and line.endswith("]]")) else line[1:-1].strip()
+            parsed_hdr = _parse_toml_dotted_key(inner_hdr)
+            current_table = parsed_hdr if parsed_hdr is not None else ()
+            if allow_bare_pytest:
+                if current_table == ("pytest",):
+                    found_pytest_section = True
+            else:
+                if current_table == ("tool", "pytest", "ini_options"):
+                    found_pytest_section = True
             continue
-        if in_section and "=" in line:
-            k, _, v = line.partition("=")
-            if k.strip() == "python_files":
-                v = v.strip()
-                if v.startswith("["):
-                    chunks = [v]
-                    while _toml_bracket_balance("\n".join(chunks)) > 0 and idx < len(lines):
-                        chunks.append(_strip_toml_comment(lines[idx]).strip())
-                        idx += 1
-                    arr_text = "\n".join(chunks).strip()
-                    if arr_text.endswith("]"):
-                        return True, _parse_toml_string_array(arr_text)
-                    return True, []
-                raw_rhs = raw_line.partition("=")[2].lstrip()
-                if raw_rhs.startswith('"""') or raw_rhs.startswith("'''"):
-                    delim = raw_rhs[:3]
-                    is_basic = delim == '"""'
-                    rest = raw_rhs[3:]
-                    end_pos = rest.find(delim)
-                    if end_pos != -1:
-                        body = rest[:end_pos]
-                    else:
-                        buf_lines = [rest]
-                        while idx < len(lines):
-                            nxt = lines[idx]
-                            idx += 1
-                            ep = nxt.find(delim)
-                            if ep != -1:
-                                buf_lines.append(nxt[:ep])
-                                break
-                            buf_lines.append(nxt)
-                        body = "\n".join(buf_lines)
-                    decoded = (
-                        _unescape_toml_basic_string(body, multiline=True)
-                        if is_basic
-                        else _trim_toml_multiline_literal(body)
-                    )
-                    return True, _split_ini_patterns(decoded)
-                if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
-                    return True, _split_ini_patterns(
-                        _unescape_toml_basic_string(v[1:-1], multiline=False)
-                    )
-                if len(v) >= 2 and v[0] == "'" and v[-1] == "'":
-                    return True, _split_ini_patterns(v[1:-1])
-                return True, _split_ini_patterns(v)
-    return found_section, []
+        kv = _split_toml_key_value(line)
+        if kv is None:
+            continue
+        raw_k, raw_v_stripped_comment = kv
+        key_parts = _parse_toml_dotted_key(raw_k)
+        if key_parts is None:
+            continue
+        full_key = current_table + key_parts
+        is_target_key = False
+        if allow_bare_pytest:
+            if len(full_key) >= 2 and full_key[0] == "pytest":
+                found_pytest_section = True
+                is_target_key = full_key == ("pytest", "python_files")
+        else:
+            if len(full_key) >= 3 and full_key[:2] == ("tool", "pytest"):
+                # Non-empty `[tool.pytest]` key OR `[tool.pytest.ini_options]` entry counts as config.
+                found_pytest_section = True
+                is_target_key = full_key in (
+                    ("tool", "pytest", "ini_options", "python_files"),
+                    ("tool", "pytest", "python_files"),
+                )
+        if not is_target_key:
+            continue
+        v = raw_v_stripped_comment.strip()
+        if v.startswith("["):
+            chunks = [v]
+            while _toml_bracket_balance("\n".join(chunks)) > 0 and idx < len(lines):
+                chunks.append(_strip_toml_comment(lines[idx]).strip())
+                idx += 1
+            arr_text = "\n".join(chunks).strip()
+            found_patterns = _parse_toml_string_array(arr_text) if arr_text.endswith("]") else []
+            return True, found_patterns
+        raw_kv = _split_toml_key_value(raw_line)
+        raw_rhs = raw_kv[1].lstrip() if raw_kv is not None else v
+        if raw_rhs.startswith('"""') or raw_rhs.startswith("'''"):
+            delim = raw_rhs[:3]
+            is_basic = delim == '"""'
+            rest = raw_rhs[3:]
+            end_pos = rest.find(delim)
+            if end_pos != -1:
+                body = rest[:end_pos]
+            else:
+                buf_lines = [rest]
+                while idx < len(lines):
+                    nxt = lines[idx]
+                    idx += 1
+                    ep = nxt.find(delim)
+                    if ep != -1:
+                        buf_lines.append(nxt[:ep])
+                        break
+                    buf_lines.append(nxt)
+                body = "\n".join(buf_lines)
+            decoded = (
+                _unescape_toml_basic_string(body, multiline=True)
+                if is_basic
+                else _trim_toml_multiline_literal(body)
+            )
+            return True, _split_ini_patterns(decoded)
+        if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+            return True, _split_ini_patterns(
+                _unescape_toml_basic_string(v[1:-1], multiline=False)
+            )
+        if len(v) >= 2 and v[0] == "'" and v[-1] == "'":
+            return True, _split_ini_patterns(v[1:-1])
+        return True, _split_ini_patterns(v)
+    return found_pytest_section, found_patterns or []
 
 
 def _inspect_pytest_config_for_check(
