@@ -135,14 +135,25 @@ def _path_has_symlink_component(root: str | Path, rel_posix: str) -> bool:
     return False
 
 
-def _canonical_repo_rel(raw: Any, repo_root_real: str | None) -> str | None:
-    """Normalize ``raw`` using the filesystem's canonical spelling when contained & non-linked."""
+def _canonical_repo_rel(
+    raw: Any,
+    repo_root_real: str | None,
+    *,
+    allow_linked_lexical: bool = False,
+) -> str | None:
+    """Normalize ``raw`` using the filesystem's canonical spelling when contained & non-linked.
+
+    Never calls ``io_observer.canonical_spelling`` (never lists directories) when any prefix
+    component is a symlink. When ``allow_linked_lexical=True``, returns the lexical normalized
+    POSIX path instead of ``None`` so recorded inputs and flagged-asset walks retain possible
+    downstream impact without following the symlink.
+    """
     norm = _normalize_repo_rel_posix(raw)
     if norm is None:
         return None
     if repo_root_real:
         if _path_has_symlink_component(repo_root_real, norm):
-            return None
+            return norm if allow_linked_lexical else None
         spelled = io_observer.canonical_spelling(repo_root_real, norm)
         if isinstance(spelled, str) and spelled:
             norm_spelled = _normalize_repo_rel_posix(spelled)
@@ -468,7 +479,9 @@ class DeclaredStepGraph:
                 out.append((canon, rec))
         return out
 
-    def step_output_paths(self, event_id: str) -> list[tuple[str, dict[str, Any]]]:
+    def step_output_paths(
+        self, event_id: str, *, allow_linked_lexical: bool = False
+    ) -> list[tuple[str, dict[str, Any]]]:
         """Return ``[(canon_path, raw_output_rec), ...]`` for valid repo-relative outputs."""
         step = self.steps.get(event_id)
         if not isinstance(step, dict):
@@ -483,7 +496,9 @@ class DeclaredStepGraph:
             status = rec.get("hash_status")
             if not isinstance(status, str) or status in _DECLARED_NO_PATH:
                 continue
-            canon = self.canonical(rec.get("path"))
+            canon = _canonical_repo_rel(
+                rec.get("path"), self.root_real, allow_linked_lexical=allow_linked_lexical
+            )
             if canon is not None:
                 out.append((canon, rec))
         return out
@@ -540,11 +555,18 @@ def build_declared_step_graph(
                 if not isinstance(rec, dict):
                     continue
                 status = rec.get("hash_status")
-                if not isinstance(status, str) or status in _DECLARED_NO_PATH:
+                if not isinstance(status, str) or status in (
+                    "external",
+                    "outside-repository",
+                    "unresolved",
+                ):
                     continue
                 raw_p = rec.get("path")
                 norm_p = _normalize_repo_rel_posix(raw_p)
-                canon_p = _canonical_repo_rel(raw_p, root_real)
+                # Retain lexical input path even if it later became a symlink on disk (never
+                # calling canonical_spelling or listing outside repo) so forward blast-radius and
+                # flagged-asset propagation never silently drop downstream claims.
+                canon_p = _canonical_repo_rel(raw_p, root_real, allow_linked_lexical=True)
                 if canon_p is None:
                     continue
                 canonical_to_display.setdefault(canon_p, norm_p or canon_p)
@@ -1654,7 +1676,7 @@ def _walk_forward_from_paths(
         sid, hop, _trig, step_chain = queue.popleft()
         nodes_visited += 1
         art_chain = visited_steps[sid]["artifact_chain"]
-        for canon_out, out_rec in graph.step_output_paths(sid):
+        for canon_out, out_rec in graph.step_output_paths(sid, allow_linked_lexical=True):
             is_dir = _is_dir_record(out_rec)
             out_info = visited_outputs.get(canon_out)
             if out_info is None:
@@ -1756,6 +1778,8 @@ def compute_blast_radius(
     unrestricted_files: set[str] = set()
     global_param_keys = [k.strip() for k in (param_keys or ()) if isinstance(k, str) and k.strip()]
 
+    linked_target_notes: list[dict[str, Any]] = []
+
     for raw_target in targets:
         t = (raw_target or "").strip()
         if not t or "\x00" in t:
@@ -1766,9 +1790,19 @@ def compute_blast_radius(
             canon_p: str | None = None
             target_keys: list[str] = []
             if asset.path:
-                canon_p = _canonical_repo_rel(asset.path, root_real)
+                canon_p = _canonical_repo_rel(asset.path, root_real, allow_linked_lexical=True)
                 if canon_p is None:
                     raise ValueError(f"data_asset {t!r} has unsafe/non-relative path {asset.path!r}")
+                if _path_has_symlink_component(root_real, canon_p):
+                    linked_target_notes.append({
+                        "kind": "linked_target_path",
+                        "source": canon_p,
+                        "asset_id": t,
+                        "message": (
+                            f"target data_asset {t!r} ({canon_p}) traverses a symlink on disk; "
+                            "computed lexical blast radius without following the link"
+                        ),
+                    })
                 seed_paths.add(canon_p)
                 if global_param_keys:
                     target_keys = list(global_param_keys)
@@ -1796,16 +1830,25 @@ def compute_blast_radius(
                 raw_path_part = left.strip()
                 inline_param = right.strip()
 
-        canon_p = _canonical_repo_rel(raw_path_part, root_real)
+        canon_p = _canonical_repo_rel(raw_path_part, root_real, allow_linked_lexical=True)
         if canon_p is None:
             raise ValueError(
                 f"Target {raw_target!r} is neither a registered data_asset ID nor a valid repo-relative path"
             )
+        if _path_has_symlink_component(root_real, canon_p):
+            linked_target_notes.append({
+                "kind": "linked_target_path",
+                "source": canon_p,
+                "message": (
+                    f"target path {canon_p} traverses a symlink on disk; "
+                    "computed lexical blast radius without following the link"
+                ),
+            })
         seed_paths.add(canon_p)
         # Also match any registered data_asset whose path equals `canon_p`.
         matched_aids: list[str] = []
         for aid, asset in sorted(ledger.data_assets.items()):
-            if asset.path and _canonical_repo_rel(asset.path, root_real) == canon_p:
+            if asset.path and _canonical_repo_rel(asset.path, root_real, allow_linked_lexical=True) == canon_p:
                 seed_asset_ids.add(aid)
                 matched_aids.append(aid)
 
@@ -1906,7 +1949,7 @@ def compute_blast_radius(
             asset = ledger.data_assets.get(aid)
             if not asset or not asset.path:
                 continue
-            cp = _canonical_repo_rel(asset.path, root_real)
+            cp = _canonical_repo_rel(asset.path, root_real, allow_linked_lexical=True)
             if not cp:
                 continue
             hit = _output_matches_reached(cp, reached_outputs)
@@ -1984,7 +2027,7 @@ def compute_blast_radius(
         )
     ]
 
-    br_gaps = list(g.gaps)
+    br_gaps = list(g.gaps) + linked_target_notes
     if fwd["truncated"]:
         br_gaps.append({
             "kind": "blast_radius_truncated",
@@ -2045,9 +2088,21 @@ def flagged_asset_declared_impacts(
     impacts: dict[str, list[dict[str, Any]]] = defaultdict(list)
 
     for aid, asset in flagged_with_path:
-        canon_p = _canonical_repo_rel(asset.path, root_real)
+        canon_p = _canonical_repo_rel(asset.path, root_real, allow_linked_lexical=True)
         if canon_p is None:
             continue
+        asset_is_linked = _path_has_symlink_component(root_real, canon_p)
+        if asset_is_linked and warnings_out is not None:
+            warnings_out.append({
+                "manifest": ".living/log/declared-steps",
+                "kind": "flagged_asset_linked_path",
+                "asset_id": aid,
+                "path": canon_p,
+                "message": (
+                    f"flagged data_asset {aid!r} ({canon_p}) traverses a symlink on disk; "
+                    "propagating impact via lexical declared-workflow path without following link"
+                ),
+            })
         fwd = _walk_forward_from_paths(g, {canon_p})
         reached_outputs = fwd["outputs"]
         was_truncated = bool(fwd["truncated"])
@@ -2072,7 +2127,7 @@ def flagged_asset_declared_impacts(
             matched_direct = False
             # 1. Tables
             for raw_t in claim.tables:
-                canon_t = _canonical_repo_rel(raw_t, root_real)
+                canon_t = _canonical_repo_rel(raw_t, root_real, allow_linked_lexical=True)
                 if not canon_t:
                     continue
                 hit = _output_matches_reached(canon_t, reached_outputs)
@@ -2087,6 +2142,7 @@ def flagged_asset_declared_impacts(
                         "hop": hit["hop"],
                         "step_chain": list(hit["step_chain"]),
                         "truncated": False,
+                        "linked_path": asset_is_linked,
                     })
                     matched_direct = True
                     break
@@ -2094,7 +2150,7 @@ def flagged_asset_declared_impacts(
                 continue
             # 2. Value files
             for raw_vf in getattr(claim, "value_files", ()) or ():
-                canon_vf = _canonical_repo_rel(raw_vf, root_real)
+                canon_vf = _canonical_repo_rel(raw_vf, root_real, allow_linked_lexical=True)
                 if not canon_vf:
                     continue
                 hit = _output_matches_reached(canon_vf, reached_outputs)
@@ -2109,6 +2165,7 @@ def flagged_asset_declared_impacts(
                         "hop": hit["hop"],
                         "step_chain": list(hit["step_chain"]),
                         "truncated": False,
+                        "linked_path": asset_is_linked,
                     })
                     matched_direct = True
                     break
@@ -2119,7 +2176,7 @@ def flagged_asset_declared_impacts(
                 other_asset = ledger.data_assets.get(other_aid)
                 if not other_asset or not other_asset.path:
                     continue
-                canon_ap = _canonical_repo_rel(other_asset.path, root_real)
+                canon_ap = _canonical_repo_rel(other_asset.path, root_real, allow_linked_lexical=True)
                 if not canon_ap:
                     continue
                 hit = _output_matches_reached(canon_ap, reached_outputs)
@@ -2135,6 +2192,7 @@ def flagged_asset_declared_impacts(
                         "hop": hit["hop"],
                         "step_chain": list(hit["step_chain"]),
                         "truncated": False,
+                        "linked_path": asset_is_linked,
                     })
                     matched_direct = True
                     break
