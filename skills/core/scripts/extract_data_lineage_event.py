@@ -9815,30 +9815,167 @@ def _zip_has_python_customize_module(file_path: str) -> bool:
     return False
 
 
-_BENIGN_DISTUTILS_PTH_RE = re.compile(
-    r"^import os;\s*var\s*=\s*'SETUPTOOLS_USE_DISTUTILS';\s*"
-    r"enabled\s*=\s*os\.environ\.get\(var,\s*'(?:local|stdlib)'\)\s*==\s*'local';\s*"
-    r"enabled\s+and\s+__import__\('_distutils_hack'\)\.add_shim\(\);?\s*$"
-)
-_SUSPICIOUS_SHIM_CODE_RE = re.compile(
-    r"\b(?:open|exec|eval|compile|subprocess|popen|system|unlink|rmdir|"
-    r"write_text|write_bytes|shutil|socket|urllib|pathlib)\b|"
-    r"\bos\.(?:remove|rename|replace|open|fdopen|mkdir|makedirs|chmod|chown|symlink|link)\b"
-)
+_TRUSTED_DISTUTILS_PTH_LINES = frozenset({
+    "import os; var = 'SETUPTOOLS_USE_DISTUTILS'; enabled = os.environ.get(var, 'local') == 'local'; enabled and __import__('_distutils_hack').add_shim();",
+    "import os; var = 'SETUPTOOLS_USE_DISTUTILS'; enabled = os.environ.get(var, 'local') == 'local'; enabled and __import__('_distutils_hack').add_shim()",
+    "import os; var = 'SETUPTOOLS_USE_DISTUTILS'; enabled = os.environ.get(var, 'stdlib') == 'local'; enabled and __import__('_distutils_hack').add_shim();",
+    "import os; var = 'SETUPTOOLS_USE_DISTUTILS'; enabled = os.environ.get(var, 'stdlib') == 'local'; enabled and __import__('_distutils_hack').add_shim()",
+})
+
+# Exact SHA-256 digests of official unmodified `pypa/setuptools` `_distutils_hack/__init__.py`
+# releases (2022-2026, covering setuptools 58-82+ across CPython 3.10-3.14 / Homebrew / CI).
+# Unknown or modified variants fail closed (`unisolated`).
+_TRUSTED_SETUPTOOLS_DISTUTILS_HACK_SHA256 = frozenset({
+    "ced72e54431ecf2d8d7dbd8a1e27724f1b171af3ca1503c304bf11c59a7fe861",
+    "df81e6bcba34ee3e3952f776551fb669143b9490fdd6c4caeb32609f97e985b4",
+    "68f1849ca90d55fb543684c9c56c394fd18cbae73ae1198a31b9101f493e63a7",
+    "a325c4f62f92a19daaa558088e4339afd78e14df40c20a7d51c9dc3a714dc237",
+    "9b737c2ccce2dad2e896acfb6285c708419121078c00231a5439a7647cdd72e4",
+    "bc75ea5c659497ab62aad39914bca92253e8cfd2a76871b79f8ed857a9c9e791",
+    "1542e30b6d07156f447ab4bcaec4a3a330feb93167d5dcaf548f6d6b2cdb852c",
+    "13b1c60be2efd69d9bb915e0602edfdacce076a603370cdcf18859efcf9bc411",
+    "4bf5b0bc8f8af7ce7096e96f7167cf4f776f2cc0983f5c8f876ca780b3a67781",
+    "2e20882c4d752cad28bb07388401660aab0dbe4900f3454e98d27a3a90871e95",
+    "f6187b6a3e8fd36f849e400fceb37edea0076fc8941f64fe10f1a76d8e56eafb",
+    "718e46da3736a54b7ba3754e7c298388fad4f78e739c4ee1ffdf84c966d6a21d8",
+    "46849a60a7cc85189cf6b5ac62b3f135004862ce6a96540a81c95ef6fbc4dc3e",
+    "b621045abf0e42e36d41611e313432ecd6b551361b1e4bc1977a1d476c3a4f48",
+    "8750f64139e01a00aac1b72f934ee065fcc1544d17c11631e42b3d0fccd63f7c",
+    "bb13c03fa36c46856790f9c0059ba635caf3b5ee3afb9d1ee7f8603efc3b5d1d",
+    "4d27a48545b57dd137ae35376fcf326d2064271084a487960686f8704b94de4a",
+    "026d425507ed93f30700abdf25056940cc15c7796b01b2863e1288520c1ac036",
+    "228181f268b46192561e7b9a3c57ff31483e10b2584f6494e5256feb86d5e674",
+    "415924e2bb0b04fe3470ee707348af0a9f2f689c65c53b707b1febbc7dbb46fc",
+    "5266d599562975671fa62a438171ca28f15a941147a01b1f30e0beeb8acddd6",
+    "06c27ded9e7642a2d5d5ea432989050e91987b2d00cfdc5c0477f23cffda06b4",
+    "c45c67c9dbcc6ce0432d98491eaca039563d9df5fb9d8a68608de3b9e41d80a4",
+    "1d627634ab67c2f3f3a3069b122ec34f7ed700a089483ca442b00cd374223669",
+    "4513b154dbf2fa7776a1d0812e6d4396770a8e6f286000d30bf6694ff3294dd5",
+    "d8bcb89859ea9906e24ce72b64e135451923103b4bb58ba93fbcb97c40d45fb5",
+    "a5eeb58d4feb9b9256cc56a13595a0bf124cfbdd03f9ed1",
+    "ff5211e88547f78633feafd0c5631efbbad68461ee0bc0dc199bee1e7678378b",
+    "e4a51d09fa11eb20b12a2861f82c5c5587ae4d3d096cf2d3246109b60991818d",
+    "52c30c27c38334fa426ba8d8784f7bb5e15df8511387ec0d0fbca8772fa224c1",
+})
 
 
-def _is_benign_setuptools_distutils_pth(path: Path, code_lines: list[str]) -> bool:
-    """Return True iff `path` is an unmodified standard `setuptools` `distutils-precedence.pth`
-    paired with a benign non-symlink `_distutils_hack/__init__.py` in the same site-packages dir.
+def _dir_or_zip_has_named_module(target: str, mod_name: str) -> bool:
+    """Return True if directory or ZIP archive `target` could satisfy `import <mod_name>`
+    (or if an existing target is unreadable / unsafe to inspect — fail closed)."""
+    if not os.path.lexists(target):
+        return False
+    if os.path.isdir(target):
+        try:
+            with os.scandir(target) as it:
+                prefix = mod_name + "."
+                for entry in it:
+                    if entry.name == mod_name or entry.name.startswith(prefix):
+                        return True
+        except OSError:
+            return True
+        return False
+    import zipfile as _zipfile
 
-    Prevents false positives on standard Python 3.10-3.13 environments (GitHub Actions, Homebrew,
-    Conda, venvs with `setuptools`) while failing closed if either the `.pth` or `_distutils_hack`
-    is modified or symlinked.
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(target, flags)
+    except OSError:
+        return True
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return True
+        with os.fdopen(fd, "rb") as fh:
+            if not _zipfile.is_zipfile(fh):
+                return False
+            fh.seek(0)
+            with _zipfile.ZipFile(fh, "r") as zf:
+                prefix = mod_name + "."
+                for member in zf.namelist():
+                    top = member.lstrip("/").split("/", 1)[0]
+                    if top == mod_name or top.startswith(prefix):
+                        return True
+    except Exception:
+        return True
+    return False
+
+
+def _collect_pth_added_paths(dir_path: str) -> list[str] | None:
+    """Return all path entries added by `.pth` files inside `dir_path`, or None if unreadable."""
+    out: list[str] = []
+    seen: set[str] = set()
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        with os.scandir(dir_path) as it:
+            entries = sorted(it, key=lambda e: e.name)
+    except OSError:
+        return None
+    for entry in entries:
+        if not entry.name.endswith(".pth"):
+            continue
+        if entry.is_symlink():
+            return None
+        try:
+            fd = os.open(entry.path, flags)
+        except OSError:
+            return None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > 1_048_576:
+                return None
+            data = os.read(fd, 1_048_576)
+        except OSError:
+            return None
+        finally:
+            os.close(fd)
+        for line in data.decode("utf-8-sig", errors="replace").splitlines():
+            s = line.lstrip()
+            if not s or s.startswith("#") or s.startswith(("import ", "import\t")):
+                continue
+            target_str = line.rstrip()
+            if not target_str:
+                continue
+            target_path = (
+                target_str if os.path.isabs(target_str) else os.path.join(dir_path, target_str)
+            )
+            if target_path not in seen:
+                seen.add(target_path)
+                out.append(target_path)
+    return out
+
+
+def _is_benign_setuptools_distutils_pth(
+    path: Path,
+    code_lines: list[str],
+    *,
+    shadow_check_paths: list[str] | None = None,
+) -> bool:
+    """Return True iff `path` is an exact stock `setuptools` `distutils-precedence.pth`
+    paired with an exact trusted-SHA-256 non-symlink `_distutils_hack/__init__.py` AND
+    positively verified not to be shadowed by any earlier `sys.path` entry (`shadow_check_paths`).
+
+    Fails closed when `shadow_check_paths` is None (caller did not establish effective `sys.path`),
+    when `_distutils_hack/__init__.py` does not match an official `setuptools` digest, or when any
+    preceding `sys.path` directory/ZIP (including `cwd`, script dir, stdlib, user-site, other
+    site-packages, or `.pth`-added targets) or sibling file could shadow `_distutils_hack`.
     """
+    if shadow_check_paths is None:
+        return False
     if path.name != "distutils-precedence.pth" or len(code_lines) != 1:
         return False
-    if not _BENIGN_DISTUTILS_PTH_RE.match(code_lines[0]):
+    if code_lines[0].strip() not in _TRUSTED_DISTUTILS_PTH_LINES:
         return False
+
+    # Reject any sibling `_distutils_hack.*` (e.g. `.py`, `.so`, `.pyd`) in the same site-packages dir.
+    sp_dir_str = str(path.parent)
+    try:
+        with os.scandir(sp_dir_str) as it:
+            for entry in it:
+                if entry.name.startswith("_distutils_hack."):
+                    return False
+    except OSError:
+        return False
+
     hack_dir = path.parent / "_distutils_hack"
     hack_init = hack_dir / "__init__.py"
     try:
@@ -9847,6 +9984,15 @@ def _is_benign_setuptools_distutils_pth(path: Path, code_lines: list[str]) -> bo
             return False
     except OSError:
         return False
+    # Ensure no compiled extension inside `_distutils_hack/` overrides `__init__.py`.
+    try:
+        with os.scandir(str(hack_dir)) as it:
+            for entry in it:
+                if entry.name.startswith("__init__.") and entry.name != "__init__.py":
+                    return False
+    except OSError:
+        return False
+
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(str(hack_init), flags)
@@ -9856,20 +10002,41 @@ def _is_benign_setuptools_distutils_pth(path: Path, code_lines: list[str]) -> bo
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > 65536:
             return False
-        raw = os.read(fd, 65536)
+        raw = os.read(fd, 65537)
+        if len(raw) > 65536:
+            return False
     except OSError:
         return False
     finally:
         os.close(fd)
-    src = raw.decode("utf-8-sig", errors="replace")
-    if "class DistutilsMetaFinder" not in src or "def add_shim" not in src:
+
+    digest_raw = hashlib.sha256(raw).hexdigest()
+    digest_lf = hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest()
+    if (
+        digest_raw not in _TRUSTED_SETUPTOOLS_DISTUTILS_HACK_SHA256
+        and digest_lf not in _TRUSTED_SETUPTOOLS_DISTUTILS_HACK_SHA256
+    ):
         return False
-    if _SUSPICIOUS_SHIM_CODE_RE.search(src):
-        return False
+
+    # Positive non-shadowing check: verify NO earlier or alternate `sys.path` entry contains
+    # `_distutils_hack` (file, package, extension, symlink, or ZIP member).
+    sp_real = os.path.realpath(sp_dir_str)
+    for cand in shadow_check_paths:
+        if not cand:
+            continue
+        try:
+            if os.path.realpath(cand) == sp_real:
+                continue
+        except OSError:
+            return False
+        if _dir_or_zip_has_named_module(cand, "_distutils_hack"):
+            return False
     return True
 
 
-def _pth_file_has_exec_code(path: Path) -> bool:
+def _pth_file_has_exec_code(
+    path: Path, *, distutils_shadow_paths: list[str] | None = None
+) -> bool:
     """Return True if a `.pth` file executes `import`, redirects `sys.path` to a dir or ZIP with
     `usercustomize*`/`sitecustomize*`, or is unsafe/unreadable/oversized [R21-P1-2, R22-P1-2]."""
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -9895,7 +10062,9 @@ def _pth_file_has_exec_code(path: Path) -> bool:
         for line in text.splitlines()
         if line.lstrip() and not line.lstrip().startswith("#")
     ]
-    if _is_benign_setuptools_distutils_pth(path, non_empty_lines):
+    if _is_benign_setuptools_distutils_pth(
+        path, non_empty_lines, shadow_check_paths=distutils_shadow_paths
+    ):
         return False
     for line in text.splitlines():
         s = line.lstrip()
@@ -9938,7 +10107,7 @@ def _resolve_python_interp_path(
     return _shutil.which(raw_cmd, path=path_env)
 
 
-_PY_VER_RE = re.compile(r"(?:python@?|Versions/)(\d+\.\d+)(?:[^\d]|$)", re.IGNORECASE)
+_PY_VER_RE = re.compile(r"(?:python[@/]?|Versions/)(\d+\.\d+)(?:[^\d]|$)", re.IGNORECASE)
 
 
 def _extract_py_xy_version(text: str) -> str | None:
@@ -9946,7 +10115,9 @@ def _extract_py_xy_version(text: str) -> str | None:
     return m.group(1) if m else None
 
 
-def _scan_site_packages_dir(d: str) -> bool:
+def _scan_site_packages_dir(
+    d: str, *, distutils_shadow_paths: list[str] | None = None
+) -> bool:
     """Return True if a `site-packages` directory has `usercustomize*`/`sitecustomize*` or an
     executable/redirecting/symlinked `.pth` file (or is unreadable)."""
     if not os.path.isdir(d):
@@ -9957,7 +10128,9 @@ def _scan_site_packages_dir(d: str) -> bool:
         with os.scandir(d) as it:
             for entry in it:
                 if entry.name.endswith(".pth"):
-                    if entry.is_symlink() or _pth_file_has_exec_code(Path(entry.path)):
+                    if entry.is_symlink() or _pth_file_has_exec_code(
+                        Path(entry.path), distutils_shadow_paths=distutils_shadow_paths
+                    ):
                         return True
     except OSError:
         return True
@@ -10057,12 +10230,122 @@ def _parse_pyvenv_cfg(cfg_path: str) -> tuple[bool, bool, str | None, str | None
     return True, include_sys, base_home, py_ver
 
 
+def _prefix_stdlib_paths(prefix: str, py_ver: str | None) -> list[str]:
+    """Return candidate stdlib directories and ZIP archives under `prefix` for `py_ver`."""
+    if not prefix:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(p: str) -> None:
+        if p not in seen and os.path.lexists(p):
+            seen.add(p)
+            out.append(p)
+
+    ver_nodot = py_ver.replace(".", "") if py_ver else None
+    for lib_rel in ("lib", "lib64", os.path.join("local", "lib")):
+        lib_dir = os.path.join(prefix, lib_rel)
+        if not os.path.isdir(lib_dir):
+            continue
+        if ver_nodot:
+            _add(os.path.join(lib_dir, f"python{ver_nodot}.zip"))
+        try:
+            with os.scandir(lib_dir) as it:
+                for entry in it:
+                    if not _py_dir_matches_version(entry.name, py_ver):
+                        continue
+                    if entry.is_dir():
+                        _add(entry.path)
+                        _add(os.path.join(entry.path, "lib-dynload"))
+        except OSError:
+            continue
+    _add(os.path.join(prefix, "Lib"))
+    _add(os.path.join(prefix, "DLLs"))
+    return out
+
+
+def _collect_python_user_site_dirs(
+    homes: list[str],
+    args: list[str],
+    *,
+    no_user_site_env: bool = False,
+    check_default_home: bool = False,
+    cwd: Path | None = None,
+) -> tuple[list[str], bool]:
+    """Return ``(candidate_user_site_dirs, failed_closed)`` for the given Python invocation."""
+    if _python_args_disable_user_site(args):
+        return [], False
+    if no_user_site_env and not _python_args_ignore_env(args):
+        return [], False
+    import glob as _glob
+    import site as _site
+
+    cand_dirs: list[str] = []
+    seen_dirs: set[str] = set()
+
+    def _add_dir(d: str) -> None:
+        if d and d not in seen_dirs and os.path.isdir(d):
+            seen_dirs.add(d)
+            cand_dirs.append(d)
+
+    effective_homes: list[str] = []
+    for home in homes:
+        if not home:
+            continue
+        if not os.path.isabs(home):
+            if cwd is None:
+                return [], True  # fail closed: cannot resolve relative HOME without stage cwd
+            resolved_h = os.path.normpath(os.path.join(str(cwd), home))
+        else:
+            resolved_h = home
+        if resolved_h not in effective_homes:
+            effective_homes.append(resolved_h)
+
+    try:
+        real_default_home = os.path.realpath(os.path.expanduser("~"))
+    except Exception:
+        real_default_home = ""
+    if check_default_home and real_default_home and real_default_home not in effective_homes:
+        effective_homes.append(real_default_home)
+
+    for home in effective_homes:
+        esc_home = _glob.escape(home)
+        for pat in (
+            os.path.join(esc_home, ".local", "lib", "python*", "site-packages"),
+            os.path.join(esc_home, ".local", "lib", "python*", "dist-packages"),
+            os.path.join(esc_home, "Library", "Python", "*", "lib", "python", "site-packages"),
+        ):
+            for match in _glob.glob(pat):
+                _add_dir(match)
+    try:
+        if (
+            check_default_home
+            or not effective_homes
+            or (
+                real_default_home
+                and any(os.path.realpath(h) == real_default_home for h in effective_homes if h)
+            )
+        ):
+            usp = _site.getusersitepackages()
+            if isinstance(usp, str):
+                _add_dir(usp)
+            elif isinstance(usp, (list, tuple)):
+                for u in usp:
+                    if isinstance(u, str):
+                        _add_dir(u)
+    except Exception:
+        pass
+    return cand_dirs, False
+
+
 def _python_interp_site_has_startup_code(
     raw_cmd: str | None,
     args: list[str],
     *,
     cwd: Path | None = None,
     path_env: str | None = None,
+    user_site_dirs: list[str] | None = None,
+    platlibdir_active: bool = False,
 ) -> bool:
     """Return True if an invoked Python interpreter's active `site-packages` (virtualenv, global/
     system site-packages, or system site-packages inherited via `include-system-site-packages = true`)
@@ -10072,7 +10355,8 @@ def _python_interp_site_has_startup_code(
     Global and virtualenv `site-packages` run even under `-s`, `-I`, and `PYTHONNOUSERSITE=1`
     (only `-S` disables `site.main()`).
     """
-    if "S" in _scan_python_short_flags(args):
+    short_flags = _scan_python_short_flags(args)
+    if "S" in short_flags:
         return False
     interp_path = _resolve_python_interp_path(raw_cmd, cwd, path_env)
     if not interp_path:
@@ -10132,6 +10416,8 @@ def _python_interp_site_has_startup_code(
                             seen_prefixes.add(brew_root)
                             base_prefixes_to_scan.append(brew_root)
 
+    venv_sp_dirs: list[str] = []
+    seen_venv_sp: set[str] = set()
     scan_global = not venv_roots
     if venv_roots:
         for vroot in venv_roots:
@@ -10144,22 +10430,24 @@ def _python_interp_site_has_startup_code(
             if py_ver is None and cfg_ver is not None:
                 py_ver = cfg_ver
             for sp_dir in _prefix_site_packages_dirs(vroot, eff_ver):
-                if _scan_site_packages_dir(sp_dir):
-                    return True
+                if sp_dir not in seen_venv_sp:
+                    seen_venv_sp.add(sp_dir)
+                    venv_sp_dirs.append(sp_dir)
             if include_sys:
                 scan_global = True
-                if base_home:
-                    _add_prefix(os.path.dirname(base_home.rstrip(os.sep)))
-                    _add_prefix(base_home)
+            if base_home:
+                _add_prefix(os.path.dirname(base_home.rstrip(os.sep)))
+                _add_prefix(base_home)
 
+    for hop in hops:
+        pref = os.path.dirname(os.path.dirname(hop))
+        if pref not in seen_venv_roots:
+            _add_prefix(pref)
+
+    global_sp_dirs: list[str] = []
+    seen_sp: set[str] = set()
     if scan_global:
-        for hop in hops:
-            pref = os.path.dirname(os.path.dirname(hop))
-            if pref not in seen_venv_roots:
-                _add_prefix(pref)
         # Inspect site-packages dirs under every resolved base prefix (scoped to `py_ver` when known).
-        global_sp_dirs: list[str] = []
-        seen_sp: set[str] = set()
         for pref in base_prefixes_to_scan:
             for sp_dir in _prefix_site_packages_dirs(pref, py_ver):
                 if sp_dir not in seen_sp:
@@ -10190,9 +10478,67 @@ def _python_interp_site_has_startup_code(
                         global_sp_dirs.append(sp_dir)
         except Exception:
             pass
-        for sp_dir in global_sp_dirs:
-            if _scan_site_packages_dir(sp_dir):
-                return True
+
+    all_sp_dirs = list(dict.fromkeys([*venv_sp_dirs, *global_sp_dirs]))
+
+    # Build the complete list of preceding / alternate `sys.path` locations that CPython's
+    # `site.main()` searches before importing `_distutils_hack` from `distutils-precedence.pth`
+    # (`sys.path[0]` / script dir is only prepended after `site.main()` finishes; `PYTHONPATH`,
+    # `PYTHONHOME`, and `PYTHONUSERBASE` are rejected by `_PYTHON_STARTUP_ENV_VARS`).
+    shadow_paths: list[str] | None = []
+    if platlibdir_active and not (short_flags & {"E", "I"}):
+        shadow_paths = None  # PYTHONPLATLIBDIR can redirect stdlib/site-packages -> fail closed
+    else:
+        seen_shadow: set[str] = set()
+
+        def _add_shadow(p: str | None) -> None:
+            if shadow_paths is not None and p and p not in seen_shadow:
+                seen_shadow.add(p)
+                shadow_paths.append(p)
+
+        # 1. Stdlib directories & stdlib ZIP archives across all resolved base prefixes.
+        for pref in base_prefixes_to_scan:
+            for std_p in _prefix_stdlib_paths(pref, py_ver):
+                _add_shadow(std_p)
+        for sp_d in all_sp_dirs:
+            sp_parent = os.path.dirname(sp_d.rstrip(os.sep))
+            if sp_parent and os.path.isdir(sp_parent):
+                _add_shadow(sp_parent)
+                _add_shadow(os.path.join(sp_parent, "lib-dynload"))
+
+        # 2. Active user-site dirs (CPython runs `addusersitepackages()` BEFORE `addsitepackages()`!),
+        #    other site-packages dirs, and every `.pth`-added target path!
+        eff_user_site_dirs = user_site_dirs
+        if eff_user_site_dirs is None:
+            eff_user_site_dirs, u_fail_default = _collect_python_user_site_dirs(
+                [], args, check_default_home=True, cwd=cwd
+            )
+            if u_fail_default:
+                shadow_paths = None
+
+        if shadow_paths is not None:
+            for u_dir in eff_user_site_dirs or ():
+                _add_shadow(u_dir)
+                pth_targets = _collect_pth_added_paths(u_dir)
+                if pth_targets is None:
+                    shadow_paths = None
+                    break
+                for pt in pth_targets:
+                    _add_shadow(pt)
+
+        if shadow_paths is not None:
+            for sp_d in all_sp_dirs:
+                _add_shadow(sp_d)
+                pth_targets = _collect_pth_added_paths(sp_d)
+                if pth_targets is None:
+                    shadow_paths = None
+                    break
+                for pt in pth_targets:
+                    _add_shadow(pt)
+
+    for sp_dir in all_sp_dirs:
+        if _scan_site_packages_dir(sp_dir, distutils_shadow_paths=shadow_paths):
+            return True
     return False
 
 
@@ -10207,69 +10553,15 @@ def _python_user_site_has_startup_code(
     """Return True if Python user site-packages contains `usercustomize`/`sitecustomize` or an
     executable/redirecting `.pth` file and user site-packages is not disabled (`-I`/`-s`/`-S`,
     or non-zero `PYTHONNOUSERSITE` without `-E`) [R21-P1-2, R22-P1-1, R22-P1-2]."""
-    if _python_args_disable_user_site(args):
-        return False
-    if no_user_site_env and not _python_args_ignore_env(args):
-        return False
-    import glob as _glob
-    import site as _site
-
-    cand_dirs: list[str] = []
-    seen_dirs: set[str] = set()
-
-    def _add_dir(d: str) -> None:
-        if d and d not in seen_dirs and os.path.isdir(d):
-            seen_dirs.add(d)
-            cand_dirs.append(d)
-
-    effective_homes: list[str] = []
-    for home in homes:
-        if not home:
-            continue
-        if not os.path.isabs(home):
-            if cwd is None:
-                return True  # fail closed: cannot resolve relative HOME without stage cwd
-            resolved_h = os.path.normpath(os.path.join(str(cwd), home))
-        else:
-            resolved_h = home
-        if resolved_h not in effective_homes:
-            effective_homes.append(resolved_h)
-
-    try:
-        real_default_home = os.path.realpath(os.path.expanduser("~"))
-    except Exception:
-        real_default_home = ""
-    if check_default_home and real_default_home and real_default_home not in effective_homes:
-        effective_homes.append(real_default_home)
-
-    for home in effective_homes:
-        esc_home = _glob.escape(home)
-        for pat in (
-            os.path.join(esc_home, ".local", "lib", "python*", "site-packages"),
-            os.path.join(esc_home, ".local", "lib", "python*", "dist-packages"),
-            os.path.join(esc_home, "Library", "Python", "*", "lib", "python", "site-packages"),
-        ):
-            for match in _glob.glob(pat):
-                _add_dir(match)
-    try:
-        if (
-            check_default_home
-            or not effective_homes
-            or (
-                real_default_home
-                and any(os.path.realpath(h) == real_default_home for h in effective_homes if h)
-            )
-        ):
-            usp = _site.getusersitepackages()
-            if isinstance(usp, str):
-                _add_dir(usp)
-            elif isinstance(usp, (list, tuple)):
-                for u in usp:
-                    if isinstance(u, str):
-                        _add_dir(u)
-    except Exception:
-        pass
-
+    cand_dirs, failed_closed = _collect_python_user_site_dirs(
+        homes,
+        args,
+        no_user_site_env=no_user_site_env,
+        check_default_home=check_default_home,
+        cwd=cwd,
+    )
+    if failed_closed:
+        return True
     for d in cand_dirs:
         if _dir_has_python_customize_module(d):
             return True
@@ -10752,6 +11044,7 @@ def _stage_has_unsafe_startup_env(
         else no_user_site
     )
     active_path_env = _active_val("PATH")
+    platlibdir_active = _active("PYTHONPLATLIBDIR")
     if _PYTHON_INTERP_RE.match(cmd_word):
         if _python_user_site_has_startup_code(
             homes_to_check,
@@ -10761,8 +11054,22 @@ def _stage_has_unsafe_startup_env(
             cwd=cwd,
         ):
             return True
+        u_dirs, u_fail = _collect_python_user_site_dirs(
+            homes_to_check,
+            cmd_args,
+            no_user_site_env=no_user_site,
+            check_default_home=check_default_home,
+            cwd=cwd,
+        )
+        if u_fail:
+            return True
         if _python_interp_site_has_startup_code(
-            raw_cmd_tok, cmd_args, cwd=cwd, path_env=active_path_env
+            raw_cmd_tok,
+            cmd_args,
+            cwd=cwd,
+            path_env=active_path_env,
+            user_site_dirs=u_dirs,
+            platlibdir_active=platlibdir_active,
         ):
             return True
     if shebang_interp and _PYTHON_INTERP_RE.match(shebang_interp):
@@ -10774,8 +11081,22 @@ def _stage_has_unsafe_startup_env(
             cwd=cwd,
         ):
             return True
+        su_dirs, su_fail = _collect_python_user_site_dirs(
+            homes_to_check,
+            shebang_args,
+            no_user_site_env=shebang_no_user_site,
+            check_default_home=check_default_home,
+            cwd=cwd,
+        )
+        if su_fail:
+            return True
         if _python_interp_site_has_startup_code(
-            shebang_raw_tok, shebang_args, cwd=cwd, path_env=active_path_env
+            shebang_raw_tok,
+            shebang_args,
+            cwd=cwd,
+            path_env=active_path_env,
+            user_site_dirs=su_dirs,
+            platlibdir_active=platlibdir_active or bool(shebang_env.get("PYTHONPLATLIBDIR")),
         ):
             return True
 

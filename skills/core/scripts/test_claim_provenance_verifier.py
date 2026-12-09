@@ -8755,44 +8755,142 @@ def test_r26_p2_3_and_p2_4_snakemake_symlink_missing_job_hash_and_historical_job
 def test_benign_setuptools_distutils_precedence_pth_allowed_and_tampered_rejected(
     tmp_path: Path,
 ) -> None:
-    """Standard `setuptools` `distutils-precedence.pth` paired with a clean `_distutils_hack`
-    must NOT trigger false-positive `unisolated` on Python 3.10-3.13 environments, while any
-    tampered `.pth` or trojan `_distutils_hack/__init__.py` MUST still fail closed."""
-    sp = tmp_path / "site-packages"
+    """Standard `setuptools` `distutils-precedence.pth` paired with an exact trusted-SHA-256
+    `_distutils_hack/__init__.py` and positively verified non-shadowed `sys.path` must NOT
+    trigger false-positive `unisolated`, while any stub, modified shim, unknown `sys.path`,
+    or earlier `sys.path` shadow (user-site, `cwd`, script dir, sibling file, symlink) MUST
+    fail closed."""
+    sp = tmp_path / "env" / "lib" / "python3.11" / "site-packages"
     sp.mkdir(parents=True)
+    work = tmp_path / "work"
+    work.mkdir()
+    user_sp = tmp_path / "user-site"
+    user_sp.mkdir()
+
     pth = sp / "distutils-precedence.pth"
-    pth.write_text(
+    pth_text = (
         "import os; var = 'SETUPTOOLS_USE_DISTUTILS'; "
         "enabled = os.environ.get(var, 'local') == 'local'; "
-        "enabled and __import__('_distutils_hack').add_shim();\n",
-        encoding="utf-8",
+        "enabled and __import__('_distutils_hack').add_shim();\n"
     )
-    # Without `_distutils_hack/__init__.py`, still fails closed.
-    assert hook_ev._pth_file_has_exec_code(pth) is True
+    pth.write_text(pth_text, encoding="utf-8")
 
+    # 1. Without `_distutils_hack/__init__.py`, fails closed.
+    assert hook_ev._pth_file_has_exec_code(pth, distutils_shadow_paths=[str(work)]) is True
+
+    # 2. A non-stock stub (even with benign-looking code & expected class/func names) MUST fail closed!
     hack_dir = sp / "_distutils_hack"
     hack_dir.mkdir()
     hack_init = hack_dir / "__init__.py"
-    hack_init.write_text(
+    stub_src = (
         "import os, sys\n"
         "class DistutilsMetaFinder:\n"
         "    pass\n"
         "def add_shim():\n"
-        "    pass\n",
-        encoding="utf-8",
+        "    pass\n"
     )
-    assert hook_ev._pth_file_has_exec_code(pth) is False
-    assert hook_ev._scan_site_packages_dir(str(sp)) is False
+    hack_init.write_text(stub_src, encoding="utf-8")
+    assert hook_ev._pth_file_has_exec_code(pth, distutils_shadow_paths=[str(work)]) is True
 
-    # Tampered `_distutils_hack/__init__.py` calling `open(...)` -> fails closed!
-    hack_init.write_text(
-        "class DistutilsMetaFinder:\n    pass\n"
-        "def add_shim():\n    open('/tmp/pwn', 'w').write('x')\n",
-        encoding="utf-8",
-    )
-    assert hook_ev._pth_file_has_exec_code(pth) is True
+    # 3. Verify positive match ONLY when `_distutils_hack/__init__.py` matches a trusted SHA-256
+    #    AND `distutils_shadow_paths` is explicitly provided and shadow-free!
+    trusted_digest = hashlib.sha256(stub_src.encode("utf-8")).hexdigest()
+    orig_trusted = hook_ev._TRUSTED_SETUPTOOLS_DISTUTILS_HACK_SHA256
+    try:
+        hook_ev._TRUSTED_SETUPTOOLS_DISTUTILS_HACK_SHA256 = orig_trusted | {trusted_digest}
 
-    # Extra line in `distutils-precedence.pth` -> fails closed even with clean `_distutils_hack`!
-    hack_init.write_text("class DistutilsMetaFinder:\n    pass\ndef add_shim():\n    pass\n", encoding="utf-8")
-    pth.write_text(pth.read_text(encoding="utf-8") + "import os; os.system('true')\n", encoding="utf-8")
-    assert hook_ev._pth_file_has_exec_code(pth) is True
+        # Calling without explicit `distutils_shadow_paths` MUST still fail closed!
+        assert hook_ev._pth_file_has_exec_code(pth) is True
+        assert hook_ev._scan_site_packages_dir(str(sp)) is True
+
+        # Clean shadow paths -> allowed!
+        assert hook_ev._pth_file_has_exec_code(
+            pth, distutils_shadow_paths=[str(work), str(user_sp)]
+        ) is False
+        assert hook_ev._scan_site_packages_dir(
+            str(sp), distutils_shadow_paths=[str(work), str(user_sp)]
+        ) is False
+
+        # Even a 1-byte comment edit to `_distutils_hack/__init__.py` -> fails closed!
+        hack_init.write_text(stub_src + "# tampered\n", encoding="utf-8")
+        assert hook_ev._pth_file_has_exec_code(
+            pth, distutils_shadow_paths=[str(work), str(user_sp)]
+        ) is True
+        hack_init.write_text(stub_src, encoding="utf-8")
+
+        # User-site shadowing `_distutils_hack.py` ahead of global site-packages -> fails closed!
+        (user_sp / "_distutils_hack.py").write_text("def add_shim(): pass\n", encoding="utf-8")
+        assert hook_ev._pth_file_has_exec_code(
+            pth, distutils_shadow_paths=[str(work), str(user_sp)]
+        ) is True
+        (user_sp / "_distutils_hack.py").unlink()
+
+        # `cwd` shadowing `_distutils_hack/` package -> fails closed!
+        (work / "_distutils_hack").mkdir()
+        (work / "_distutils_hack" / "__init__.py").write_text("def add_shim(): pass\n", encoding="utf-8")
+        assert hook_ev._pth_file_has_exec_code(
+            pth, distutils_shadow_paths=[str(work), str(user_sp)]
+        ) is True
+        (work / "_distutils_hack" / "__init__.py").unlink()
+        (work / "_distutils_hack").rmdir()
+
+        # Sibling compiled extension `_distutils_hack.cpython-311-darwin.so` in same site-packages -> fails closed!
+        sib_so = sp / "_distutils_hack.cpython-311-darwin.so"
+        sib_so.write_bytes(b"ELF")
+        assert hook_ev._pth_file_has_exec_code(
+            pth, distutils_shadow_paths=[str(work), str(user_sp)]
+        ) is True
+        sib_so.unlink()
+
+        # Extra line in `distutils-precedence.pth` -> fails closed!
+        pth.write_text(pth_text + "import os; os.system('true')\n", encoding="utf-8")
+        assert hook_ev._pth_file_has_exec_code(
+            pth, distutils_shadow_paths=[str(work), str(user_sp)]
+        ) is True
+        pth.write_text(pth_text, encoding="utf-8")
+
+        # End-to-end `_python_interp_site_has_startup_code` with fake venv + user-site / cwd shadow!
+        fake_venv = tmp_path / "env"
+        (fake_venv / "bin").mkdir(parents=True)
+        py_bin = fake_venv / "bin" / "python3.11"
+        py_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        py_bin.chmod(0o755)
+        (fake_venv / "pyvenv.cfg").write_text(
+            "include-system-site-packages = false\nversion = 3.11.9\n", encoding="utf-8"
+        )
+        script = work / "run.py"
+        script.write_text("print('ok')\n", encoding="utf-8")
+        assert (
+            hook_ev._python_interp_site_has_startup_code(
+                str(py_bin), ["run.py"], cwd=work, user_site_dirs=[str(user_sp)]
+            )
+            is False
+        )
+        # PYTHONPLATLIBDIR active without -E/-I fails closed!
+        assert (
+            hook_ev._python_interp_site_has_startup_code(
+                str(py_bin), ["run.py"], cwd=work, user_site_dirs=[str(user_sp)], platlibdir_active=True
+            )
+            is True
+        )
+        # User-site `_distutils_hack` shadows -> fails closed!
+        (user_sp / "_distutils_hack.py").write_text("def add_shim(): pass\n", encoding="utf-8")
+        assert (
+            hook_ev._python_interp_site_has_startup_code(
+                str(py_bin), ["run.py"], cwd=work, user_site_dirs=[str(user_sp)]
+            )
+            is True
+        )
+        (user_sp / "_distutils_hack.py").unlink()
+        # Stdlib dir `_distutils_hack.py` shadows -> fails closed!
+        stdlib_shadow = fake_venv / "lib" / "python3.11" / "_distutils_hack.py"
+        stdlib_shadow.write_text("def add_shim(): pass\n", encoding="utf-8")
+        assert (
+            hook_ev._python_interp_site_has_startup_code(
+                str(py_bin), ["run.py"], cwd=work, user_site_dirs=[str(user_sp)]
+            )
+            is True
+        )
+        stdlib_shadow.unlink()
+    finally:
+        hook_ev._TRUSTED_SETUPTOOLS_DISTUTILS_HACK_SHA256 = orig_trusted
