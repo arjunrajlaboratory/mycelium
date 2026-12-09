@@ -1069,6 +1069,11 @@ def _execute_single_check(
         check_env["TMP"] = str(scratch_tmp)
 
         if used_runner in ("pytest", "unittest", "python"):
+            # Strip PYTHONOPTIMIZE (e.g. PYTHONOPTIMIZE=1/2) so inherited optimization flags
+            # cannot turn `assert` statements in Python tripwires into no-ops, plus interactive hooks.
+            check_env.pop("PYTHONOPTIMIZE", None)
+            check_env.pop("PYTHONINSPECT", None)
+            check_env.pop("PYTHONSTARTUP", None)
             # Prepend a temporary sitecustomize.py that forces SourceFileLoader to compile
             # live `.py` bytes for every module inside `repo_root` (preventing stale `.pyc`
             # execution when a tracked dependency is modified within the same mtime second).

@@ -1763,6 +1763,17 @@
           },
           "additionalProperties": false
         },
+        "tool_hash_comparable": {
+          "type": "boolean",
+          "description": "Optional raw-byte comparability flag emitted for non-matches-run DVC entries when tool_hash is present: true for DVC 3 plain-byte md5 (`hash: md5`), false for DVC 2 normalized text md5."
+        },
+        "drift_reason": {
+          "enum": [
+            "hash-mismatch",
+            "mtime-changed"
+          ],
+          "description": "Optional reason why hash_status was set to changed-since-run at export time (content digest mismatch vs Snakemake mtime/not_after timing check)."
+        },
         "recorded": {
           "description": "Set when a recorded step's file no longer matches what the record vouched for (hash_status changed-since-run or missing): the hash and status it vouched for, restored if the file is put back as it was.",
           "type": "object",

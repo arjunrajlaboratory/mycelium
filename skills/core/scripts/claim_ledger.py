@@ -1182,7 +1182,7 @@ def load_ledger(path: Path, repo_root: Path) -> ClaimLedger:
     raw_text = _read_regular_utf8(target, "claim ledger")
     try:
         data = json.loads(raw_text)
-    except (json.JSONDecodeError, RecursionError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise ClaimLedgerError(f"Invalid JSON in {target}: {exc}") from exc
     return ClaimLedger.from_dict(data)
 
@@ -2528,7 +2528,7 @@ def _scan_observed_lineage(
         try:
             raw_text = _read_regular_utf8(entry, "lineage manifest")
             doc = json.loads(raw_text)
-        except (ClaimLedgerError, json.JSONDecodeError, OSError, RecursionError) as exc:
+        except (ClaimLedgerError, ValueError, OSError, RecursionError) as exc:
             lineage_warnings.append({
                 "manifest": manifest_rel,
                 "kind": "unreadable_manifest",

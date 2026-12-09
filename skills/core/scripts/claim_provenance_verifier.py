@@ -2401,6 +2401,20 @@ def _resolve_dvc_stage_base(
     return base, None
 
 
+def _canonical_repo_rel(raw: Any, repo_root_real: str | None) -> str | None:
+    """Normalize ``raw`` to a repo-relative POSIX path using the filesystem's canonical case when present."""
+    norm = _normalize_repo_rel_posix(raw)
+    if norm is None:
+        return None
+    if repo_root_real:
+        spelled = io_observer.canonical_spelling(repo_root_real, norm)
+        if isinstance(spelled, str) and spelled:
+            norm_spelled = _normalize_repo_rel_posix(spelled)
+            if norm_spelled is not None:
+                return norm_spelled
+    return norm
+
+
 def _verify_dvc_lock_outs_and_deps(
     raw_step: dict[str, Any],
     lock_stage: dict[str, Any],
@@ -2411,8 +2425,13 @@ def _verify_dvc_lock_outs_and_deps(
 ) -> tuple[str, str | None, str | None]:
     """Verify ALL ``dvc.lock`` ``outs`` and ``deps`` match ``raw_step`` and live ``norm_table``.
 
+    Checks BOTH ``outs`` AND ``deps`` binding (and raw-byte ``comparable=True`` on every entry)
+    before comparing live disk bytes of ``norm_table`` against ``dvc.lock``.
     Returns ``("ok", None, None)``, ``("drifted", reason, code)``, or ``("unverifiable", reason, code)``.
     """
+    root_real = os.path.realpath(repo_root)
+    canon_table = _canonical_repo_rel(norm_table, root_real) or norm_table
+
     raw_outputs = raw_step.get("outputs")
     if not isinstance(raw_outputs, list) or not raw_outputs:
         return "unverifiable", "exported-outputs-invalid", "declared_param_lock_mismatch"
@@ -2420,14 +2439,14 @@ def _verify_dvc_lock_outs_and_deps(
     for o in raw_outputs:
         if not isinstance(o, dict):
             return "unverifiable", "exported-output-malformed", "declared_param_lock_mismatch"
-        out_rel = _normalize_repo_rel_posix(o.get("path"))
+        out_rel = _canonical_repo_rel(o.get("path"), root_real)
         out_hash = _normalize_tool_hash(o.get("tool_hash"))
         if out_rel is None or out_hash is None:
             return "unverifiable", "exported-output-missing-tool-hash", "declared_param_lock_mismatch"
         if out_rel in exp_outs and exp_outs[out_rel] != out_hash:
             return "unverifiable", "exported-output-duplicate", "declared_param_lock_mismatch"
         exp_outs[out_rel] = out_hash
-    if norm_table not in exp_outs:
+    if canon_table not in exp_outs:
         return "unverifiable", "exported-output-missing", "declared_param_lock_mismatch"
 
     lock_outs_raw = lock_stage.get("outs")
@@ -2438,40 +2457,23 @@ def _verify_dvc_lock_outs_and_deps(
     for item in lock_outs_raw:
         if not isinstance(item, dict) or not isinstance(item.get("path"), str):
             return "unverifiable", "dvc-lock-out-invalid", "declared_param_lock_mismatch"
-        out_rel, out_err = _safe_repo_path(repo_root, base, item["path"])
-        if out_err is not None or out_rel is None:
+        out_rel_raw, out_err = _safe_repo_path(repo_root, base, item["path"])
+        if out_err is not None or out_rel_raw is None:
             return "unverifiable", f"dvc-lock-out-{out_err or 'invalid'}", "declared_param_lock_mismatch"
+        out_rel = _canonical_repo_rel(out_rel_raw, root_real) or out_rel_raw
         out_hash, out_comparable, out_is_dir = _dvc_lock_item_hash(item)
         if out_hash is None or not out_comparable:
             return "unverifiable", "dvc-lock-output-hash-uncomparable", "declared_param_lock_mismatch"
-        if out_rel == norm_table and out_is_dir:
+        if out_rel == canon_table and out_is_dir:
             table_is_dir = True
         if out_rel in lock_outs and lock_outs[out_rel] != out_hash:
             return "unverifiable", "dvc-lock-output-duplicate", "declared_param_lock_mismatch"
         lock_outs[out_rel] = out_hash
 
-    if table_is_dir or norm_table not in lock_outs:
+    if table_is_dir or canon_table not in lock_outs:
         return "unverifiable", "dvc-lock-output-missing", "declared_param_lock_mismatch"
     if lock_outs != exp_outs:
         return "unverifiable", "dvc-lock-outputs-mismatch", "declared_param_lock_mismatch"
-
-    lock_out_hash = lock_outs[norm_table]
-    algo, expected_lock_digest = next(iter(lock_out_hash.items()))
-    if algo not in ("md5", "sha256"):
-        return "unverifiable", f"dvc-lock-unsupported-algo:{algo}", "declared_param_lock_mismatch"
-    live_digest, _live_ident, live_err_kind, _live_err_detail = (
-        hash_cache.digest_with_identity_contained(norm_table, repo_root, algo=algo)
-    )
-    if live_err_kind == "missing":
-        return "drifted", "dvc-lock-output-missing-on-disk", "declared_output_drifted"
-    if live_err_kind is not None or live_digest is None:
-        return (
-            "unverifiable",
-            f"dvc-lock-output-{live_err_kind or 'unreadable'}",
-            "declared_param_lock_mismatch",
-        )
-    if live_digest.lower() != expected_lock_digest.lower():
-        return "drifted", "dvc-lock-output-drifted", "declared_output_drifted"
 
     raw_lock_deps = lock_stage.get("deps")
     if raw_lock_deps is not None and not isinstance(raw_lock_deps, list):
@@ -2480,9 +2482,10 @@ def _verify_dvc_lock_outs_and_deps(
     for item in raw_lock_deps or []:
         if not isinstance(item, dict) or not isinstance(item.get("path"), str):
             return "unverifiable", "dvc-lock-dep-invalid", "declared_param_lock_mismatch"
-        dep_rel, dep_err = _safe_repo_path(repo_root, base, item["path"])
-        if dep_err is not None or dep_rel is None:
+        dep_rel_raw, dep_err = _safe_repo_path(repo_root, base, item["path"])
+        if dep_err is not None or dep_rel_raw is None:
             return "unverifiable", f"dvc-lock-dep-{dep_err or 'invalid'}", "declared_param_lock_mismatch"
+        dep_rel = _canonical_repo_rel(dep_rel_raw, root_real) or dep_rel_raw
         dep_hash, dep_comparable, _dep_is_dir = _dvc_lock_item_hash(item)
         if dep_hash is None or not dep_comparable:
             return "unverifiable", "dvc-lock-dep-hash-uncomparable", "declared_param_lock_mismatch"
@@ -2499,7 +2502,7 @@ def _verify_dvc_lock_outs_and_deps(
             return "unverifiable", "exported-input-malformed", "declared_param_lock_mismatch"
         if inp.get("hash_status") in ("params-match", "params-changed"):
             continue
-        inp_rel = _normalize_repo_rel_posix(inp.get("path"))
+        inp_rel = _canonical_repo_rel(inp.get("path"), root_real)
         inp_hash = _normalize_tool_hash(inp.get("tool_hash"))
         if inp_rel is None or inp_hash is None:
             return "unverifiable", "exported-dep-missing-tool-hash", "declared_param_lock_mismatch"
@@ -2509,7 +2512,159 @@ def _verify_dvc_lock_outs_and_deps(
 
     if lock_deps != exp_deps:
         return "unverifiable", "dvc-lock-deps-mismatch", "declared_param_lock_mismatch"
+
+    lock_out_hash = lock_outs[canon_table]
+    algo, expected_lock_digest = next(iter(lock_out_hash.items()))
+    if algo not in ("md5", "sha256"):
+        return "unverifiable", f"dvc-lock-unsupported-algo:{algo}", "declared_param_lock_mismatch"
+    live_digest, _live_ident, live_err_kind, _live_err_detail = (
+        hash_cache.digest_with_identity_contained(canon_table, repo_root, algo=algo)
+    )
+    if live_err_kind == "missing":
+        return "drifted", "dvc-lock-output-missing-on-disk", "declared_output_drifted"
+    if live_err_kind is not None or live_digest is None:
+        return (
+            "unverifiable",
+            f"dvc-lock-output-{live_err_kind or 'unreadable'}",
+            "declared_param_lock_mismatch",
+        )
+    if live_digest.lower() != expected_lock_digest.lower():
+        return "drifted", "dvc-lock-output-drifted", "declared_output_drifted"
     return "ok", None, None
+
+
+def _verify_dvc_lock_params_match(
+    raw_step: dict[str, Any],
+    lock_stage: dict[str, Any],
+    base: str,
+    repo_root: Path,
+    root_real: str,
+) -> bool:
+    """Return True iff live ``dvc.lock`` ``params`` match ``raw_step``'s exported param inputs + fingerprints."""
+    raw_inputs = raw_step.get("inputs")
+    if not isinstance(raw_inputs, list):
+        return False
+    exp_params: dict[str, str | None] = {}
+    for inp in raw_inputs:
+        if not isinstance(inp, dict):
+            return False
+        if inp.get("hash_status") in ("params-match", "params-changed"):
+            p_rel = _canonical_repo_rel(inp.get("path"), root_real)
+            if p_rel is None:
+                return False
+            fp = _normalize_sha256(inp.get("params_sha256"))
+            if fp is None:
+                return False
+            if p_rel in exp_params and exp_params[p_rel] != fp:
+                return False
+            exp_params[p_rel] = fp
+
+    lock_params = lock_stage.get("params")
+    if not exp_params:
+        return lock_params is None or lock_params == {}
+    if not isinstance(lock_params, dict):
+        return False
+    lock_map: dict[str, dict[str, Any]] = {}
+    for params_key, tracked_val in lock_params.items():
+        if not isinstance(params_key, str) or not isinstance(tracked_val, dict):
+            return False
+        resolved_raw, res_err = _safe_repo_path(repo_root, base, params_key)
+        if res_err is not None or resolved_raw is None:
+            return False
+        resolved_rel = _canonical_repo_rel(resolved_raw, root_real) or resolved_raw
+        if resolved_rel in lock_map:
+            return False
+        lock_map[resolved_rel] = tracked_val
+    if set(lock_map.keys()) != set(exp_params.keys()):
+        return False
+    for p_rel, exp_fp in exp_params.items():
+        try:
+            actual_fp = eds.params_fingerprint(lock_map[p_rel])
+        except (ValueError, RecursionError):
+            return False
+        if actual_fp != exp_fp:
+            return False
+    return True
+
+
+def _dvc_lock_proves_comparable_hash(
+    raw_step: dict[str, Any] | None,
+    table_rel: str | None,
+    repo_root: Path,
+    hash_cache: _FileHashCache,
+    yaml_cache: dict[str, tuple[Any, str | None]] | None,
+) -> bool:
+    """Return True iff live ``dvc.lock`` binds to ``raw_step`` and proves plain-byte ``hash: md5``."""
+    if not isinstance(raw_step, dict) or raw_step.get("tool") != "dvc" or not table_rel or yaml_cache is None:
+        return False
+    norm_wf = _normalize_repo_rel_posix(raw_step.get("workflow_file"))
+    step_name = raw_step.get("step")
+    if not norm_wf or not isinstance(step_name, str) or not step_name:
+        return False
+    loader = eds._yaml_loader()
+    if loader is None:
+        return False
+    folder = posixpath.dirname(norm_wf)
+    lock_rel = posixpath.join(folder, "dvc.lock") if folder else "dvc.lock"
+    lock_doc, lock_err = _load_yaml_safe_cached(lock_rel, repo_root, loader, yaml_cache)
+    if lock_err is not None or not isinstance(lock_doc, dict):
+        return False
+    locked_stages = lock_doc.get("stages")
+    lock_stage = locked_stages.get(step_name) if isinstance(locked_stages, dict) else None
+    if not isinstance(lock_stage, dict):
+        return False
+    base, base_err = _resolve_dvc_stage_base(norm_wf, step_name, folder, repo_root, loader, yaml_cache)
+    if base_err is not None or base is None:
+        return False
+    od_verdict, _od_reason, _od_code = _verify_dvc_lock_outs_and_deps(
+        raw_step, lock_stage, base, table_rel, repo_root, hash_cache
+    )
+    return od_verdict == "ok"
+
+
+def _check_live_dvc_output_drift(
+    raw_step: dict[str, Any],
+    table_rel: str,
+    repo_root: Path,
+    hash_cache: _FileHashCache,
+    yaml_cache: dict[str, tuple[Any, str | None]],
+) -> tuple[str, str | None, str | None]:
+    """Check whether live ``dvc.lock`` still binds to ``raw_step`` while ``table_rel`` drifted on disk.
+
+    Returns ``("drifted", reason, "declared_output_drifted")`` ONLY when live ``dvc.lock`` proves
+    ``outs``, ``deps``, AND ``params`` still belong to ``raw_step`` and ``table_rel``'s bytes on disk
+    disagree with ``dvc.lock``. Otherwise returns ``("unverifiable", reason, code)``.
+    """
+    if raw_step.get("tool") != "dvc":
+        return "unverifiable", "non-dvc-step", "declared_write_unverified"
+    norm_wf = _normalize_repo_rel_posix(raw_step.get("workflow_file"))
+    step_name = raw_step.get("step")
+    if not norm_wf or not isinstance(step_name, str) or not step_name or not table_rel:
+        return "unverifiable", "missing-workflow-metadata", "declared_write_unverified"
+    loader = eds._yaml_loader()
+    if loader is None:
+        return "unverifiable", "no-yaml-loader", "declared_write_unverified"
+    folder = posixpath.dirname(norm_wf)
+    lock_rel = posixpath.join(folder, "dvc.lock") if folder else "dvc.lock"
+    lock_doc, lock_err = _load_yaml_safe_cached(lock_rel, repo_root, loader, yaml_cache)
+    if lock_err is not None or not isinstance(lock_doc, dict):
+        return "unverifiable", f"dvc-lock-{lock_err or 'invalid'}", "declared_write_unverified"
+    locked_stages = lock_doc.get("stages")
+    lock_stage = locked_stages.get(step_name) if isinstance(locked_stages, dict) else None
+    if not isinstance(lock_stage, dict):
+        return "unverifiable", "dvc-lock-stage-missing", "declared_write_unverified"
+    base, base_err = _resolve_dvc_stage_base(norm_wf, step_name, folder, repo_root, loader, yaml_cache)
+    if base_err is not None or base is None:
+        return "unverifiable", base_err or "dvc-yaml-invalid", "declared_write_unverified"
+    od_verdict, od_reason, od_code = _verify_dvc_lock_outs_and_deps(
+        raw_step, lock_stage, base, table_rel, repo_root, hash_cache
+    )
+    if od_verdict != "drifted":
+        return "unverifiable", od_reason or "dvc-lock-not-drifted", "declared_write_unverified"
+    root_real = os.path.realpath(repo_root)
+    if not _verify_dvc_lock_params_match(raw_step, lock_stage, base, repo_root, root_real):
+        return "unverifiable", "dvc-lock-params-unmatched", "declared_write_unverified"
+    return "drifted", od_reason or "dvc-lock-output-drifted", od_code or "declared_output_drifted"
 
 
 def _verify_dvc_params_live(
@@ -2582,15 +2737,18 @@ def _verify_dvc_params_live(
 
     raw_inputs = raw_step.get("inputs") or []
 
-    # Check 3 (R4-P2-1): verify dvc.lock's ENTIRE tracked parameter file set matches the exported
-    # step's parameter inputs, preventing a newer dvc.lock from adding unchecked parameter files.
+    # Check 3 (R4-P2-1 + R10-P2-1): verify dvc.lock's ENTIRE tracked parameter file set matches
+    # the exported step's parameter inputs using filesystem-canonical paths on case-insensitive FS.
+    root_real = os.path.realpath(repo_root)
+    canon_param = _canonical_repo_rel(norm_param, root_real) or norm_param
     lock_param_map: dict[str, dict[str, Any]] = {}
     for params_key, tracked_val in lock_params.items():
         if not isinstance(params_key, str) or not isinstance(tracked_val, dict):
             return "unverifiable", "dvc-lock-param-key-invalid", "declared_param_unverifiable"
-        resolved_rel, res_err = _safe_repo_path(repo_root, base, params_key)
-        if res_err is not None or resolved_rel is None:
+        resolved_raw, res_err = _safe_repo_path(repo_root, base, params_key)
+        if res_err is not None or resolved_raw is None:
             return "unverifiable", f"dvc-lock-param-{res_err or 'invalid'}", "declared_param_lock_mismatch"
+        resolved_rel = _canonical_repo_rel(resolved_raw, root_real) or resolved_raw
         if resolved_rel in lock_param_map:
             return "unverifiable", "dvc-lock-param-duplicate", "declared_param_lock_mismatch"
         lock_param_map[resolved_rel] = tracked_val
@@ -2600,16 +2758,16 @@ def _verify_dvc_params_live(
         if not isinstance(inp, dict):
             return "unverifiable", "exported-input-malformed", "declared_param_lock_mismatch"
         if inp.get("hash_status") in ("params-match", "params-changed"):
-            p_rel = _normalize_repo_rel_posix(inp.get("path"))
+            p_rel = _canonical_repo_rel(inp.get("path"), root_real)
             if p_rel is None:
                 return "unverifiable", "exported-param-path-invalid", "declared_param_lock_mismatch"
             exp_param_paths.add(p_rel)
 
     if set(lock_param_map.keys()) != exp_param_paths:
         return "unverifiable", "dvc-lock-params-set-mismatch", "declared_param_lock_mismatch"
-    if norm_param not in lock_param_map:
+    if canon_param not in lock_param_map:
         return "unverifiable", "dvc-lock-param-file-missing", "declared_param_unverifiable"
-    tracked = lock_param_map[norm_param]
+    tracked = lock_param_map[canon_param]
 
     # Check 4 (R3-P1-3 + R4-P2-2 + R9-P2-3): bind dvc.lock's tracked params to the exported
     # params_sha256 fingerprint BEFORE using dvc.lock's tracked params to assert live drift
@@ -2653,12 +2811,25 @@ def _live_file_matches_declared_record(
     hash_cache: _FileHashCache,
     *,
     step_tool: str | None = None,
+    raw_step: dict[str, Any] | None = None,
+    table_rel: str | None = None,
+    yaml_cache: dict[str, tuple[Any, str | None]] | None = None,
 ) -> str | None:
-    """Check whether live bytes of ``norm_path`` match a declared file's ``recorded`` or ``tool_hash`` digest.
+    """Check whether live bytes of ``norm_path`` match a declared file's ``recorded`` or comparable ``tool_hash``.
 
-    Returns ``"tool-verified"`` when live bytes match a comparable ``tool_hash`` (or a
-    ``recorded`` entry with ``hash_status == "matches-run"``), ``"at-export"`` when live bytes
-    match an ``at-export`` ``recorded`` digest, or ``None`` otherwise.
+    Soundness guarantees (R10-P1-3 & R10-P2-2):
+      - A ``recorded`` entry created by ``export_declared_steps._reverify`` carries a previously
+        proven SHA-256 and ``hash_status`` (``"matches-run"`` -> ``"tool-verified"``,
+        ``"at-export"`` -> ``"at-export"``).
+      - Without ``recorded``, Snakemake timing failures (``not_after`` / ``exact_mtime``) cannot be
+        re-checked because ``declared_steps.json`` does not store job timestamps; never promote a
+        Snakemake record lacking ``recorded`` via ``tool_hash``.
+      - Without ``recorded``, DVC ``tool_hash`` promotes to ``"tool-verified"`` ONLY when raw-byte
+        comparability is proven: explicit ``tool_hash_comparable is True``, a non-mtime
+        ``changed-since-run`` DVC export (which ``export_declared_steps`` emits only when
+        ``comparable=True``), or a bound live ``dvc.lock`` carrying ``hash: md5``. DVC 2
+        normalized MD5s (``tool_hash_comparable is False``) and legacy ``missing`` exports with no
+        bound live lock degrade to ``"at-export"`` so ``strict`` never accepts unproven bytes.
     """
     recorded = rec.get("recorded")
     if isinstance(recorded, dict):
@@ -2669,31 +2840,36 @@ def _live_file_matches_declared_record(
             if err_kind is None and cur_sha == rec_sha:
                 return "tool-verified" if rec_status == "matches-run" else "at-export"
             return None
+
+    # [R10-P2-2] Snakemake records without a previously proven `recorded` digest cannot rule out
+    # a timing (`not_after` / `exact_mtime`) failure from `tool_hash` alone.
+    if step_tool != "dvc":
+        return None
+
     tool_hash = _normalize_tool_hash(rec.get("tool_hash"))
-    if tool_hash is not None and len(tool_hash) == 1:
-        algo, expected_digest = next(iter(tool_hash.items()))
-        if algo in ("md5", "sha256") and not expected_digest.endswith(".dir"):
-            # For Snakemake, `changed-since-run` can arise from a `not_after` mtime failure
-            # even when export-time sha256 already equaled `tool_hash["sha256"]`; only accept
-            # a Snakemake `tool_hash` restoration when export-time sha256 differed from `tool_hash`.
-            if step_tool == "snakemake":
-                if algo != "sha256":
-                    return None
-                export_sha = _normalize_sha256(rec.get("sha256"))
-                if export_sha == expected_digest.lower():
-                    return None
-            elif step_tool not in (None, "dvc"):
-                return None
-            live_digest, _ident, err_kind, _detail = hash_cache.digest_with_identity_contained(
-                norm_path, repo_root, algo=algo
-            )
-            if (
-                err_kind is None
-                and live_digest is not None
-                and live_digest.lower() == expected_digest.lower()
-            ):
-                return "tool-verified"
-    return None
+    if tool_hash is None or len(tool_hash) != 1:
+        return None
+    algo, expected_digest = next(iter(tool_hash.items()))
+    if algo not in ("md5", "sha256") or expected_digest.endswith(".dir"):
+        return None
+
+    live_digest, _ident, err_kind, _detail = hash_cache.digest_with_identity_contained(
+        norm_path, repo_root, algo=algo
+    )
+    if err_kind is not None or live_digest is None or live_digest.lower() != expected_digest.lower():
+        return None
+
+    # [R10-P1-3] Prove raw-byte comparability before promoting to `"tool-verified"`.
+    explicit_comp = rec.get("tool_hash_comparable")
+    if explicit_comp is True:
+        return "tool-verified"
+    if explicit_comp is False:
+        return "at-export"
+    if rec.get("hash_status") == "changed-since-run" and rec.get("drift_reason") != "mtime-changed":
+        return "tool-verified"
+    if _dvc_lock_proves_comparable_hash(raw_step, table_rel, repo_root, hash_cache, yaml_cache):
+        return "tool-verified"
+    return "at-export"
 
 
 def _dvc_lock_check_zero_params(
@@ -2874,6 +3050,9 @@ def _check_declared_step_inputs(
                     repo_root,
                     hash_cache,
                     step_tool=raw_step.get("tool"),
+                    raw_step=raw_step,
+                    table_rel=table_rel,
+                    yaml_cache=yaml_cache,
                 )
                 if restored == "tool-verified":
                     continue
@@ -3378,7 +3557,9 @@ def _evaluate_joined_declared_steps(
                 "script_sha256": cur_sha,
             }
 
-    # Live-check ONLY joined declared steps whose normalized `workflow_file` EXACTLY matches `script_rel`.
+    # Live-check ONLY joined declared steps whose canonicalized `workflow_file` EXACTLY matches `script_rel`.
+    root_real = os.path.realpath(repo_root)
+    canon_script_rel = _canonical_repo_rel(script_rel, root_real)
     tool_verified_clean: list[dict[str, Any]] = []
     tool_verified_unv: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
     at_export_steps: list[dict[str, Any]] = []
@@ -3397,8 +3578,8 @@ def _evaluate_joined_declared_steps(
                 else None
             )
         )
-        step_wf = _normalize_repo_rel_posix(raw_wf)
-        if script_rel is None or step_wf is None or script_rel != step_wf:
+        step_wf = _canonical_repo_rel(raw_wf, root_real)
+        if canon_script_rel is None or step_wf is None or canon_script_rel != step_wf:
             workflow_mismatches.append(f"{step_id or '?'} ({step_wf or '?'})")
             continue
 
@@ -3521,6 +3702,122 @@ def _issue(
     return out
 
 
+def _collect_restored_declared_steps_for_observed(
+    write: dict[str, Any],
+    *,
+    q_declared_outputs: list[Any],
+    canonical_path: str,
+    disk_sha256: str,
+    repo_root: Path,
+    root_real: str,
+    manifest_meta: dict[str, dict[str, Any]],
+    declared_steps_meta: dict[str, dict[str, Any]],
+    hash_cache: _FileHashCache,
+    yaml_cache: dict[str, tuple[Any, str | None]],
+) -> list[dict[str, Any]]:
+    """Resolve restored or case-aliased declared steps matching a sole observed workflow write.
+
+    [R10-P1-2 & R10-P2-1] When a workflow output was exported while drifted (`changed-since-run` /
+    `missing`) and later restored on disk, ``lineage_index`` does not join the declared step onto
+    the observed write because export-time output sha256 did not match disk. Resolving restored
+    declared outputs before selecting the observed-write branch ensures exact workflow-path joins
+    and live input checks still execute.
+    """
+    events = [ev for ev in (write.get("events") or []) if isinstance(ev, dict)]
+    if len(events) != 1:
+        return []
+    ev = events[0]
+    ev_id = ev.get("event_id")
+    meta = manifest_meta.get(ev_id) if isinstance(ev_id, str) else None
+    raw_script = ev.get("script") or (meta.get("raw_script") if meta else None)
+    ev_script_rel = (meta.get("script_rel") if meta else None) or (
+        _frame_lineage_path(raw_script, None, None, repo_root)
+        if isinstance(raw_script, str)
+        else None
+    )
+    canon_ev_script = _canonical_repo_rel(ev_script_rel, root_real)
+    if canon_ev_script is None:
+        return []
+
+    existing_ids = {
+        ds.get("event_id")
+        for ds in (write.get("declared_steps") or [])
+        if isinstance(ds, dict) and isinstance(ds.get("event_id"), str)
+    }
+
+    candidate_step_ids: list[str] = []
+    seen_candidates: set[str] = set()
+    for decl_out in q_declared_outputs:
+        if not isinstance(decl_out, dict):
+            continue
+        ev_info = decl_out.get("event") if isinstance(decl_out.get("event"), dict) else {}
+        sid = ev_info.get("event_id")
+        if isinstance(sid, str) and sid not in existing_ids and sid not in seen_candidates:
+            seen_candidates.add(sid)
+            candidate_step_ids.append(sid)
+    for sid, raw_step in declared_steps_meta.items():
+        if sid in existing_ids or sid in seen_candidates or not isinstance(raw_step, dict):
+            continue
+        if _canonical_repo_rel(raw_step.get("workflow_file"), root_real) == canon_ev_script:
+            seen_candidates.add(sid)
+            candidate_step_ids.append(sid)
+
+    restored_joined: list[dict[str, Any]] = []
+    for sid in candidate_step_ids:
+        raw_step = declared_steps_meta.get(sid)
+        if (
+            not isinstance(raw_step, dict)
+            or raw_step.get("conflict")
+            or not isinstance(raw_step.get("outputs"), list)
+        ):
+            continue
+        step_wf = _canonical_repo_rel(raw_step.get("workflow_file"), root_real)
+        if step_wf != canon_ev_script:
+            continue
+        matching_outs = [
+            ro
+            for ro in raw_step["outputs"]
+            if isinstance(ro, dict) and _canonical_repo_rel(ro.get("path"), root_real) == canonical_path
+        ]
+        if len(matching_outs) != 1:
+            continue
+        ro = matching_outs[0]
+        hstatus = ro.get("hash_status")
+        origin: str | None = None
+        if hstatus in _DECLARED_OUTPUT_DRIFT_STATUSES:
+            restored = _live_file_matches_declared_record(
+                ro,
+                canonical_path,
+                repo_root,
+                hash_cache,
+                step_tool=raw_step.get("tool"),
+                raw_step=raw_step,
+                table_rel=canonical_path,
+                yaml_cache=yaml_cache,
+            )
+            if restored == "tool-verified":
+                origin = "declared-tool-verified"
+            elif restored == "at-export":
+                origin = "declared-at-export"
+        elif hstatus == "matches-run" and _normalize_sha256(ro.get("sha256")) == disk_sha256:
+            origin = "declared-tool-verified"
+        elif hstatus == "at-export" and _normalize_sha256(ro.get("sha256")) == disk_sha256:
+            origin = "declared-at-export"
+        if origin is None:
+            continue
+        existing_ids.add(sid)
+        restored_joined.append({
+            "event_id": sid,
+            "declared_hash_origin": origin,
+            "workflow": {
+                "tool": raw_step.get("tool"),
+                "step": raw_step.get("step"),
+                "file": raw_step.get("workflow_file"),
+            },
+        })
+    return restored_joined
+
+
 def _verify_table(
     raw_table: str,
     *,
@@ -3598,7 +3895,8 @@ def _verify_table(
             [iss],
         )
 
-    canonical_path = io_observer.canonical_spelling(index.root_real, norm_table) or norm_table
+    root_real = index.root_real
+    canonical_path = _canonical_repo_rel(norm_table, root_real) or norm_table
     # Record-only query: NEVER let lineage_index's disk/hash cache overrule our fresh read.
     q = li.query_path(index, norm_table, disk=False)
     writes = _apply_fresh_disk_status(
@@ -3686,58 +3984,146 @@ def _verify_table(
                     tool=tool_name,
                 )
             )
-        elif w.get("declared_steps"):
-            outcome = _evaluate_joined_declared_steps(
+        else:
+            restored_joined = _collect_restored_declared_steps_for_observed(
                 w,
-                table_rel=norm_table,
-                allowed_scripts=allowed_scripts,
+                q_declared_outputs=list(q.get("declared_outputs") or []),
+                canonical_path=canonical_path,
+                disk_sha256=disk_sha256,
                 repo_root=repo_root,
+                root_real=root_real,
                 manifest_meta=manifest_meta,
-                call_meta=call_meta,
-                has_manifest_gap=has_manifest_gap,
                 declared_steps_meta=declared_steps_meta,
                 hash_cache=hash_cache,
                 yaml_cache=yaml_cache,
             )
-            if outcome["verdict"] == "verified":
-                verified_info = {**outcome, "call": w.get("call")}
-            elif outcome["verdict"] == "contradiction":
-                contradictions.append(
-                    _issue(
-                        "contradiction",
-                        outcome["code"],
-                        norm_table,
-                        outcome["message"],
-                        call=w.get("call"),
-                        script=outcome.get("script"),
-                        declared_step=outcome.get("declared_step"),
-                        recorded_sha256=outcome.get("recorded_sha256"),
-                        disk_sha256=outcome.get("disk_sha256"),
-                    )
+            effective_declared_steps = list(w.get("declared_steps") or []) + restored_joined
+            if effective_declared_steps:
+                w_effective = (
+                    {**w, "declared_steps": effective_declared_steps} if restored_joined else w
                 )
+                outcome = _evaluate_joined_declared_steps(
+                    w_effective,
+                    table_rel=canonical_path,
+                    allowed_scripts=allowed_scripts,
+                    repo_root=repo_root,
+                    manifest_meta=manifest_meta,
+                    call_meta=call_meta,
+                    has_manifest_gap=has_manifest_gap,
+                    declared_steps_meta=declared_steps_meta,
+                    hash_cache=hash_cache,
+                    yaml_cache=yaml_cache,
+                )
+                if outcome["verdict"] == "verified":
+                    verified_info = {**outcome, "call": w.get("call")}
+                elif outcome["verdict"] == "contradiction":
+                    contradictions.append(
+                        _issue(
+                            "contradiction",
+                            outcome["code"],
+                            norm_table,
+                            outcome["message"],
+                            call=w.get("call"),
+                            script=outcome.get("script"),
+                            declared_step=outcome.get("declared_step"),
+                            recorded_sha256=outcome.get("recorded_sha256"),
+                            disk_sha256=outcome.get("disk_sha256"),
+                        )
+                    )
+                else:
+                    unverified.append(
+                        _issue(
+                            "unverified",
+                            outcome["code"],
+                            norm_table,
+                            outcome["message"],
+                            call=w.get("call"),
+                            declared_step=outcome.get("declared_step"),
+                        )
+                    )
             else:
-                unverified.append(
-                    _issue(
-                        "unverified",
-                        outcome["code"],
-                        norm_table,
-                        outcome["message"],
-                        call=w.get("call"),
-                        declared_step=outcome.get("declared_step"),
+                events = [ev for ev in (w.get("events") or []) if isinstance(ev, dict)]
+                if not events:
+                    counts = call_meta.lookup(w.get("call"), w.get("observation_id"))
+                    if (
+                        counts["data_command_count"] > 0
+                        or counts["skip_count"] > 0
+                        or counts["has_stages_not_recorded"]
+                    ):
+                        msg = (
+                            f"observed Bash call {w.get('call') or '?'} writing {norm_table} "
+                            "has non-isolated data commands/skips/unrecorded stages"
+                        )
+                        unverified.append(
+                            _issue(
+                                "unverified",
+                                "compound_or_unisolated_shell_call",
+                                norm_table,
+                                msg,
+                                call=w.get("call"),
+                            )
+                        )
+                    else:
+                        msg = (
+                            f"sole observed Bash write to {norm_table} (call {w.get('call') or '?'}) "
+                            "has no linked manifest script event (e.g. inline variable or unconsolidated session)"
+                        )
+                        unverified.append(
+                            _issue(
+                                "unverified",
+                                "unattributed_bash_write",
+                                norm_table,
+                                msg,
+                                call=w.get("call"),
+                            )
+                        )
+                elif len(events) == 1:
+                    ev_res = _evaluate_script_event(
+                        events[0],
+                        write=w,
+                        table_rel=norm_table,
+                        allowed_scripts=allowed_scripts,
+                        repo_root=repo_root,
+                        manifest_meta=manifest_meta,
+                        call_meta=call_meta,
+                        has_manifest_gap=has_manifest_gap,
+                        hash_cache=hash_cache,
                     )
-                )
-        else:
-            events = [ev for ev in (w.get("events") or []) if isinstance(ev, dict)]
-            if not events:
-                counts = call_meta.lookup(w.get("call"), w.get("observation_id"))
-                if (
-                    counts["data_command_count"] > 0
-                    or counts["skip_count"] > 0
-                    or counts["has_stages_not_recorded"]
-                ):
+                    if ev_res["verdict"] == "verified":
+                        verified_info = {**ev_res, "call": w.get("call")}
+                    elif ev_res["verdict"] == "contradiction":
+                        contradictions.append(
+                            _issue(
+                                "contradiction",
+                                ev_res["code"],
+                                norm_table,
+                                ev_res["message"],
+                                call=w.get("call"),
+                                event_id=ev_res.get("event_id"),
+                                script=ev_res.get("script"),
+                                recorded_sha256=ev_res.get("recorded_sha256"),
+                                disk_sha256=ev_res.get("disk_sha256"),
+                            )
+                        )
+                    else:
+                        unverified.append(
+                            _issue(
+                                "unverified",
+                                ev_res["code"],
+                                norm_table,
+                                ev_res["message"],
+                                call=w.get("call"),
+                                event_id=ev_res.get("event_id"),
+                                script=ev_res.get("script"),
+                                reasons=ev_res.get("reasons"),
+                            )
+                        )
+                else:
+                    # Multiple manifest events share one Bash call (action_count > 1 / compound call):
+                    # cannot attribute the write to a sole isolated script (P1-4).
                     msg = (
                         f"observed Bash call {w.get('call') or '?'} writing {norm_table} "
-                        "has non-isolated data commands/skips/unrecorded stages"
+                        f"contains {len(events)} manifest events; cannot isolate sole producing script"
                     )
                     unverified.append(
                         _issue(
@@ -3748,77 +4134,6 @@ def _verify_table(
                             call=w.get("call"),
                         )
                     )
-                else:
-                    msg = (
-                        f"sole observed Bash write to {norm_table} (call {w.get('call') or '?'}) "
-                        "has no linked manifest script event (e.g. inline variable or unconsolidated session)"
-                    )
-                    unverified.append(
-                        _issue(
-                            "unverified",
-                            "unattributed_bash_write",
-                            norm_table,
-                            msg,
-                            call=w.get("call"),
-                        )
-                    )
-            elif len(events) == 1:
-                ev_res = _evaluate_script_event(
-                    events[0],
-                    write=w,
-                    table_rel=norm_table,
-                    allowed_scripts=allowed_scripts,
-                    repo_root=repo_root,
-                    manifest_meta=manifest_meta,
-                    call_meta=call_meta,
-                    has_manifest_gap=has_manifest_gap,
-                    hash_cache=hash_cache,
-                )
-                if ev_res["verdict"] == "verified":
-                    verified_info = {**ev_res, "call": w.get("call")}
-                elif ev_res["verdict"] == "contradiction":
-                    contradictions.append(
-                        _issue(
-                            "contradiction",
-                            ev_res["code"],
-                            norm_table,
-                            ev_res["message"],
-                            call=w.get("call"),
-                            event_id=ev_res.get("event_id"),
-                            script=ev_res.get("script"),
-                            recorded_sha256=ev_res.get("recorded_sha256"),
-                            disk_sha256=ev_res.get("disk_sha256"),
-                        )
-                    )
-                else:
-                    unverified.append(
-                        _issue(
-                            "unverified",
-                            ev_res["code"],
-                            norm_table,
-                            ev_res["message"],
-                            call=w.get("call"),
-                            event_id=ev_res.get("event_id"),
-                            script=ev_res.get("script"),
-                            reasons=ev_res.get("reasons"),
-                        )
-                    )
-            else:
-                # Multiple manifest events share one Bash call (action_count > 1 / compound call):
-                # cannot attribute the write to a sole isolated script (P1-4).
-                msg = (
-                    f"observed Bash call {w.get('call') or '?'} writing {norm_table} "
-                    f"contains {len(events)} manifest events; cannot isolate sole producing script"
-                )
-                unverified.append(
-                    _issue(
-                        "unverified",
-                        "compound_or_unisolated_shell_call",
-                        norm_table,
-                        msg,
-                        call=w.get("call"),
-                    )
-                )
     else:
         # 3. No current observed write accounts for the fresh disk bytes.
         #    Evaluate declared workflow outputs/writes carefully.
@@ -3865,20 +4180,51 @@ def _verify_table(
                                 ro
                                 for ro in raw_step_out["outputs"]
                                 if isinstance(ro, dict)
-                                and _normalize_repo_rel_posix(ro.get("path")) == norm_table
+                                and _canonical_repo_rel(ro.get("path"), root_real) == canonical_path
                             ]
                             if len(matching_outs) == 1:
                                 restored_out = _live_file_matches_declared_record(
                                     matching_outs[0],
-                                    norm_table,
+                                    canonical_path,
                                     repo_root,
                                     hash_cache,
                                     step_tool=raw_step_out.get("tool"),
+                                    raw_step=raw_step_out,
+                                    table_rel=canonical_path,
+                                    yaml_cache=yaml_cache,
                                 )
                     if restored_out == "tool-verified" and isinstance(step_id, str):
                         restored_tool_verified.append({"events": [{"event_id": step_id}]})
                         continue
                     if restored_out == "at-export":
+                        if isinstance(step_id, str):
+                            dr_at_exp, _uv_at_exp = _check_declared_step_inputs(
+                                step_id,
+                                table_rel=canonical_path,
+                                declared_steps_meta=declared_steps_meta,
+                                repo_root=repo_root,
+                                hash_cache=hash_cache,
+                                yaml_cache=yaml_cache,
+                            )
+                            if dr_at_exp:
+                                primary_code = dr_at_exp[0].get("code") or "declared_input_drifted"
+                                parts = ", ".join(
+                                    f"{d['path']} ({d['hash_status']})" for d in dr_at_exp
+                                )
+                                contradictions.append(
+                                    _issue(
+                                        "contradiction",
+                                        primary_code,
+                                        norm_table,
+                                        (
+                                            f"declared step {step_id} producing {norm_table} has drifted "
+                                            f"inputs/params: {parts}"
+                                        ),
+                                        declared_step=step_id,
+                                        drifted_inputs=dr_at_exp,
+                                    )
+                                )
+                                continue
                         unverified.append(
                             _issue(
                                 "unverified",
@@ -3957,7 +4303,7 @@ def _verify_table(
                     for sid in step_ids:
                         dr, uv = _check_declared_step_inputs(
                             sid,
-                            table_rel=norm_table,
+                            table_rel=canonical_path,
                             declared_steps_meta=declared_steps_meta,
                             repo_root=repo_root,
                             hash_cache=hash_cache,
@@ -4011,10 +4357,60 @@ def _verify_table(
                 elif not contradictions and step_unverified is not None:
                     unverified.append(step_unverified)
         elif not contradictions:
-            if any(
+            # [R10-P2-3] When a DVC `matches-run` output disagrees with current disk bytes and
+            # no observed/inferred or newer declared write accounts for disk, check live `dvc.lock`:
+            # if `dvc.lock` still binds `outs`, `deps`, and `params` to the exported step, live disk
+            # mismatch is positive proof of `declared_output_drifted` even before re-export.
+            has_matching_at_export = any(
                 dw.get("hash_origin") == "declared-at-export" and dw.get("sha256") == disk_sha256
                 for dw in declared_writes
-            ):
+            )
+            if not has_matching_at_export and not ambiguous_matching_observed and not inferred_writes:
+                for dw in declared_writes:
+                    if (
+                        dw.get("hash_origin") != "declared-tool-verified"
+                        or dw.get("sha256") == disk_sha256
+                        or dw.get("status") in ("superseded", "superseded-unverified")
+                    ):
+                        continue
+                    step_ids = [
+                        e.get("event_id")
+                        for e in (dw.get("events") or [])
+                        if isinstance(e, dict) and isinstance(e.get("event_id"), str)
+                    ]
+                    for sid in step_ids:
+                        raw_step_chk = declared_steps_meta.get(sid)
+                        if not isinstance(raw_step_chk, dict) or raw_step_chk.get("conflict"):
+                            continue
+                        ld_verdict, ld_reason, ld_code = _check_live_dvc_output_drift(
+                            raw_step_chk,
+                            canonical_path,
+                            repo_root,
+                            hash_cache,
+                            yaml_cache,
+                        )
+                        if ld_verdict == "drifted":
+                            contradictions.append(
+                                _issue(
+                                    "contradiction",
+                                    ld_code or "declared_output_drifted",
+                                    norm_table,
+                                    (
+                                        f"declared workflow output {norm_table} ({sid}) drifted on disk "
+                                        f"relative to live bound dvc.lock ({ld_reason})"
+                                    ),
+                                    declared_step=sid,
+                                    hash_status=ld_reason,
+                                    recorded_sha256=dw.get("sha256"),
+                                    disk_sha256=disk_sha256,
+                                )
+                            )
+                            break
+                    if contradictions:
+                        break
+            if contradictions:
+                pass
+            elif has_matching_at_export:
                 msg = (
                     f"table {norm_table} is recorded only as declared-at-export "
                     "(workflow tool kept no content hash to verify against the run)"

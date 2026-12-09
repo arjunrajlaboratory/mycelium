@@ -157,7 +157,7 @@ class Hasher:
                 loaded = json.loads(self.cache_path.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict):
                     self.cache = loaded
-            except (OSError, ValueError):
+            except (OSError, ValueError, RecursionError):
                 self.cache = {}
 
     def file(self, rel: str) -> dict[str, Any]:
@@ -265,6 +265,7 @@ def _file_entry(hasher: Hasher, base: str, raw: str, tool_hash: dict[str, str] |
     file); ``exact_mtime`` is the mtime the tool recorded for a file it
     wrote, which the file must still have."""
     entry: dict[str, Any] = {"path": raw, "sha256": None, "size_bytes": None}
+    drift_reason: str | None = None
     if unresolved:
         entry["hash_status"] = "unresolved"
     else:
@@ -277,9 +278,11 @@ def _file_entry(hasher: Hasher, base: str, raw: str, tool_hash: dict[str, str] |
                 entry["sha256"], entry["size_bytes"] = seen["sha256"], seen["size"]
                 if not_after is not None and seen["mtime"] > not_after + _MTIME_SLACK:
                     status = "changed-since-run"  # replaced after the job started
+                    drift_reason = "mtime-changed"
                 elif exact_mtime is not None and \
                         abs(seen["mtime"] - exact_mtime) > _MTIME_SLACK:
                     status = "changed-since-run"  # not the file the job left
+                    drift_reason = "mtime-changed"
                 elif tool_hash:
                     algo, value = next(iter(tool_hash.items()))
                     if not comparable:
@@ -288,11 +291,16 @@ def _file_entry(hasher: Hasher, base: str, raw: str, tool_hash: dict[str, str] |
                         status = "matches-run"
                     else:
                         status = "changed-since-run"
+                        drift_reason = "hash-mismatch"
                 else:
                     status = "at-export"
         entry["hash_status"] = status
+    if drift_reason is not None:
+        entry["drift_reason"] = drift_reason
     if tool_hash:
         entry["tool_hash"] = dict(tool_hash)
+        if entry["hash_status"] != "matches-run" and not_after is None and exact_mtime is None:
+            entry["tool_hash_comparable"] = bool(comparable)
     return entry
 
 
@@ -319,6 +327,7 @@ def _reverify(hasher: Hasher, step: dict[str, Any]) -> dict[str, Any]:
             rel, status = _repo_path(hasher.root, "", entry["path"])
             seen = hasher.file(rel) if rel is not None else {"status": status}
             entry.pop("recorded", None)
+            entry.pop("drift_reason", None)
             if seen["status"] == "hashed" and seen["sha256"] == recorded["sha256"]:
                 entry.update(sha256=recorded["sha256"], size_bytes=seen["size"],
                              hash_status=recorded["hash_status"])
@@ -695,7 +704,7 @@ def _snakemake_steps(root: Path, hasher: Hasher, warnings: list[str]) -> list[di
     for output, path in _b64_tree(meta, warnings):
         try:
             body = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             warnings.append(f"unreadable Snakemake record for {output}; skipped")
             continue
         if not isinstance(body, dict) or body.get("incomplete") or output in incomplete \
@@ -795,7 +804,7 @@ def _load_records(root: Path, tool: str) -> dict[str, dict[str, Any]]:
             raise ExportError(f"{path} is not a regular file; replace or remove it")
         try:
             doc = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
             raise ExportError(f"cannot read {path} ({type(exc).__name__}); fix or delete it, "
                               "then export again")
         if not isinstance(doc, dict) or doc.get("schema") != SCHEMA or \
@@ -939,7 +948,7 @@ def _git_stage(root: Path, stage: int, rel: str) -> dict[str, Any]:
                           "index: resolve only a record git reports as conflicted")
     try:
         doc = json.loads(result.stdout)
-    except ValueError:
+    except (ValueError, RecursionError):
         raise ExportError(f"{'our' if stage == 2 else 'their'} side of {rel} is not JSON")
     if not isinstance(doc, dict) or doc.get("schema") != SCHEMA or \
             not isinstance(doc.get("steps"), list):

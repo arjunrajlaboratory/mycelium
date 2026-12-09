@@ -2537,3 +2537,33 @@ def test_r9_p2_1_pytest_ignores_pytest_addopts_and_pyproject_addopts(
     assert entry["passed_count"] == 0
     assert entry["skipped_count"] == 1
     assert entry["failure_reason"] == "zero_tests_passed"
+
+
+def test_r10_p1_1_pythonoptimize_does_not_disable_assert_tripwires(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R10-P1-1] Inherited `PYTHONOPTIMIZE=1` or `2` must NOT strip `assert` statements
+    and turn failing Python tripwires into passing `required` receipts."""
+    _write(tmp_path / "checks" / "tripwire.py", "assert 1 == 2, 'must fail'\n")
+    _write(
+        tmp_path / "tests" / "test_assert.py",
+        "import unittest\nclass T(unittest.TestCase):\n    def test_a(self):\n        assert 1 == 2\n",
+    )
+    root, ledger, c_py = _basic_repo(tmp_path, checks=["checks/tripwire.py"])
+    for opt in ("1", "2"):
+        monkeypatch.setenv("PYTHONOPTIMIZE", opt)
+        rec = ccr.run_claim_checks(c_py, ledger, root, runner="python")
+        assert rec["status"] == "failed", f"PYTHONOPTIMIZE={opt}: {rec}"
+        assert rec["checks"][0]["exit_code"] != 0
+        eh, ch = _eval_claim(ledger, root, "C1")
+        ev = ccr.evaluate_check_receipt(
+            c_py, rec, current_evidence_hash=eh, check_hashes=ch, mode="required"
+        )
+        assert ev["status"] == "failed" and ev["blocking_reasons"]
+
+    # Also verify unittest runner strips PYTHONOPTIMIZE so plain `assert` inside tests runs.
+    monkeypatch.setenv("PYTHONOPTIMIZE", "1")
+    root_u, ledger_u, c_u = _basic_repo(tmp_path, checks=["tests/test_assert.py"])
+    rec_u = ccr.run_claim_checks(c_u, ledger_u, root_u, runner="unittest")
+    assert rec_u["status"] == "failed", rec_u
+    assert rec_u["checks"][0]["failed_count"] == 1

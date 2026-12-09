@@ -1026,3 +1026,27 @@ def test_a_conflicted_record_resolves_to_both_sides_steps(repo, capsys):
     ids = {s["step_id"].rsplit("/", 1)[1] for s in record(repo, "snakemake", "fit")["steps"]}
     assert ids == {"a.csv", "b.csv", "d.csv"}
     assert "git add" in capsys.readouterr().out
+
+
+def test_r10_p3_1_deeply_nested_snakemake_metadata_skips_with_warning(repo, monkeypatch):
+    """[R10-P3-1] Deeply nested (RecursionError) or huge-int (ValueError) Snakemake metadata JSON
+    must produce the existing skip warning instead of aborting."""
+    import base64
+    meta = repo / ".snakemake" / "metadata"
+    meta.mkdir(parents=True)
+    name_rec = base64.urlsafe_b64encode(b"analysis/ef/outputs/bad_rec.csv").decode().rstrip("=")
+    (meta / name_rec).write_text("[" * 2500 + "]" * 2500, encoding="utf-8")
+    name_int = base64.urlsafe_b64encode(b"analysis/ef/outputs/bad_int.csv").decode().rstrip("=")
+    (meta / name_int).write_text('{"x": ' + ("9" * 5000) + "}", encoding="utf-8")
+
+    orig_loads = eds.json.loads
+
+    def _raising_loads(text, *args, **kwargs):
+        if text.startswith("[[[["):
+            raise RecursionError("maximum recursion depth exceeded")
+        return orig_loads(text, *args, **kwargs)
+
+    monkeypatch.setattr(eds.json, "loads", _raising_loads)
+    out = eds.export(repo, "snakemake")
+    assert any("bad_rec.csv" in line and "unreadable Snakemake record" in line for line in out), out
+    assert any("bad_int.csv" in line and "unreadable Snakemake record" in line for line in out), out

@@ -4446,3 +4446,328 @@ def test_r9_p3_1_deeply_nested_value_json_degrades_without_recursion_error(
     res = cpv.verify_ledger_provenance(ledger, repo, default_mode="advisory")
     assert res["claims"]["C1"]["status"] == "unverified"
     assert any(u["code"] == "value_file_malformed" for u in res["claims"]["C1"]["unverified"])
+
+
+def _assert_contradiction_three_modes(
+    ledger: cl.ClaimLedger,
+    repo: Path,
+    claim_id: str,
+    expected_code: str,
+) -> None:
+    for mode in cpv.PROVENANCE_MODES:
+        res = cpv.verify_ledger_provenance(ledger, repo, default_mode=mode)
+        c = res["claims"][claim_id]
+        assert c["status"] == "contradiction", (mode, c)
+        codes = [x["code"] for x in c["contradictions"]]
+        assert expected_code in codes, (mode, expected_code, codes, c)
+        if mode == "advisory":
+            assert c["blocking_reasons"] == [], (mode, c)
+            assert c["advisory_warnings"], (mode, c)
+        else:
+            assert c["blocking_reasons"], (mode, c)
+
+
+def test_r10_p1_2_restored_observed_dvc_output_runs_live_input_checks(repo: Path) -> None:
+    """[R10-P1-2] Restoring only a DVC output after an observed `dvc repro` + drifted export
+    must NOT bypass live input checks (or falsely emit `undeclared_observed_producer`)."""
+    in_orig = "x\n1\n"
+    in_changed = "x\n999\n"
+    out_orig = "y\n2\n"
+    out_changed = "y\n999\n"
+    in_md5 = hashlib.md5(in_orig.encode("utf-8")).hexdigest()
+    out_md5 = hashlib.md5(out_orig.encode("utf-8")).hexdigest()
+
+    _, out_sha = write_file(repo, "analysis/ef/outputs/out.csv", out_orig)
+    write_file(repo, "analysis/ef/data/in.csv", in_changed)
+    _, dvc_sha = write_file(repo, "analysis/ef/dvc.yaml", "stages:\n  fit:\n    cmd: python fit.py\n")
+    write_file(
+        repo,
+        "analysis/ef/dvc.lock",
+        "schema: '2.0'\nstages:\n  fit:\n    cmd: python fit.py\n"
+        f"    deps:\n    - path: data/in.csv\n      hash: md5\n      md5: {in_md5}\n      size: {len(in_orig.encode('utf-8'))}\n"
+        f"    outs:\n    - path: outputs/out.csv\n      hash: md5\n      md5: {out_md5}\n      size: {len(out_orig.encode('utf-8'))}\n",
+    )
+    # Observed isolated pre-run-proven `dvc repro` wrote `out_orig`.
+    write_store(
+        repo,
+        [make_obs(repo, "c_dvc", created=[("analysis/ef/outputs/out.csv", out_sha)], pre=1, post=2)],
+    )
+    write_manifest(
+        repo,
+        "sess_r10_p1_2",
+        actions=[
+            make_action(
+                repo,
+                "e_dvc",
+                "c_dvc",
+                script="analysis/ef/dvc.yaml",
+                script_sha256=dvc_sha,
+                script_sha256_origin="pre-run-proven",
+                bash_cmd="dvc repro analysis/ef/dvc.yaml",
+            )
+        ],
+    )
+    # Exported while BOTH input and output were changed, then ONLY output was restored!
+    write_declared_record(
+        repo,
+        [
+            make_declared_step(
+                step_id="dvc:analysis/ef/dvc.yaml:fit",
+                inputs=[
+                    make_declared_file(
+                        "analysis/ef/data/in.csv",
+                        in_changed,
+                        "changed-since-run",
+                        tool_hash={"md5": in_md5},
+                    )
+                ],
+                outputs=[
+                    make_declared_file(
+                        "analysis/ef/outputs/out.csv",
+                        out_changed,
+                        "changed-since-run",
+                        tool_hash={"md5": out_md5},
+                    )
+                ],
+            )
+        ],
+    )
+
+    # 1. With dvc.yaml declared as a script: MUST catch drifted input, NOT pass strict!
+    ledger_with_script = cl.ClaimLedger(
+        claims=[
+            cl.Claim(
+                id="C1",
+                title="With dvc script",
+                scripts=["analysis/ef/dvc.yaml"],
+                tables=["analysis/ef/outputs/out.csv"],
+            )
+        ]
+    )
+    _assert_contradiction_three_modes(ledger_with_script, repo, "C1", "declared_input_drifted")
+
+    # 2. Without dvc.yaml in scripts: still catches drifted input; once input is ALSO restored, verifies!
+    ledger_no_script = cl.ClaimLedger(
+        claims=[cl.Claim(id="C2", title="No dvc script", tables=["analysis/ef/outputs/out.csv"])]
+    )
+    _assert_contradiction_three_modes(ledger_no_script, repo, "C2", "declared_input_drifted")
+
+    write_file(repo, "analysis/ef/data/in.csv", in_orig)
+    res_ok = cpv.verify_ledger_provenance(ledger_no_script, repo, default_mode="strict")
+    assert res_ok["claims"]["C2"]["status"] == "verified", res_ok
+    assert res_ok["claims"]["C2"]["contradictions"] == []
+
+
+def test_r10_p1_3_dvc2_normalized_md5_missing_export_never_verifies_strict(repo: Path) -> None:
+    """[R10-P1-3] A DVC 2 normalized MD5 (no `hash: md5`) exported while output is missing
+    must NEVER promote to `verified` in `strict` mode after lock removal and LF placement."""
+    lf_bytes = b"a\n"
+    norm_md5 = hashlib.md5(lf_bytes).hexdigest()
+    write_file(repo, "analysis/ef/dvc.yaml", "stages:\n  fit:\n    cmd: python fit.py\n")
+    # DVC 2 lock: NO `hash: md5` line!
+    write_file(
+        repo,
+        "analysis/ef/dvc.lock",
+        "schema: '2.0'\nstages:\n  fit:\n    cmd: python fit.py\n"
+        f"    outs:\n    - path: outputs/out.csv\n      md5: {norm_md5}\n      size: 3\n",
+    )
+    # Real export (if YAML loader available) or explicit DVC 2 missing export.
+    if eds._yaml_loader() is not None:
+        eds.export(repo, "dvc")
+    else:
+        out_rec = make_declared_file("analysis/ef/outputs/out.csv", None, "missing", tool_hash={"md5": norm_md5})
+        out_rec["tool_hash_comparable"] = False
+        write_declared_record(repo, [make_declared_step(step_id="dvc:analysis/ef/dvc.yaml:fit", inputs=[], outputs=[out_rec])])
+
+    (repo / "analysis/ef/dvc.lock").unlink()
+    write_file(repo, "analysis/ef/outputs/out.csv", "a\n")
+
+    ledger = cl.ClaimLedger(claims=[cl.Claim(id="C1", title="DVC2 missing", tables=["analysis/ef/outputs/out.csv"])])
+    _assert_unverified_three_modes(ledger, repo, "C1", "declared_output_not_tool_verified")
+
+    # Legacy missing export (lacking `tool_hash_comparable`) with lock removed ALSO fails closed in strict.
+    legacy_out = make_declared_file("analysis/ef/outputs/out.csv", None, "missing", tool_hash={"md5": norm_md5})
+    write_declared_record(repo, [make_declared_step(step_id="dvc:analysis/ef/dvc.yaml:fit", inputs=[], outputs=[legacy_out])])
+    _assert_unverified_three_modes(ledger, repo, "C1", "declared_output_not_tool_verified")
+
+    # Contrast: DVC 3 (`hash: md5` -> `tool_hash_comparable: True`) missing export restored -> verified!
+    dvc3_out = make_declared_file("analysis/ef/outputs/out.csv", None, "missing", tool_hash={"md5": norm_md5})
+    dvc3_out["tool_hash_comparable"] = True
+    write_declared_record(repo, [make_declared_step(step_id="dvc:analysis/ef/dvc.yaml:fit", inputs=[], outputs=[dvc3_out])])
+    res_dvc3 = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_dvc3["claims"]["C1"]["status"] == "verified", res_dvc3
+
+
+def test_r10_p2_1_case_alias_restored_dvc_output_clears_drift(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R10-P2-1] On case-insensitive filesystems (e.g. APFS), declaring `out.csv` when the
+    exported DVC output is `Out.csv` (restored after `changed-since-run`) must verify cleanly."""
+    out_orig = "y\n2\n"
+    out_md5 = hashlib.md5(out_orig.encode("utf-8")).hexdigest()
+    write_file(repo, "analysis/ef/outputs/Out.csv", out_orig)
+    write_file(repo, "analysis/ef/dvc.yaml", "stages:\n  fit:\n    cmd: python fit.py\n")
+    write_file(
+        repo,
+        "analysis/ef/dvc.lock",
+        "schema: '2.0'\nstages:\n  fit:\n    cmd: python fit.py\n"
+        f"    outs:\n    - path: outputs/Out.csv\n      hash: md5\n      md5: {out_md5}\n      size: {len(out_orig.encode('utf-8'))}\n",
+    )
+    write_declared_record(
+        repo,
+        [
+            make_declared_step(
+                step_id="dvc:analysis/ef/dvc.yaml:fit",
+                inputs=[],
+                outputs=[
+                    make_declared_file(
+                        "analysis/ef/outputs/Out.csv",
+                        "y\n999\n",
+                        "changed-since-run",
+                        tool_hash={"md5": out_md5},
+                    )
+                ],
+            )
+        ],
+    )
+    # Ensure test works on BOTH case-insensitive (macOS APFS) and case-sensitive (Linux) filesystems.
+    alias_path = repo / "analysis/ef/outputs/out.csv"
+    if not alias_path.exists():
+        # Case-sensitive FS: verify canonical helper path resolution directly via mock.
+        write_file(repo, "analysis/ef/outputs/out.csv", out_orig)
+        orig_canon = cpv.io_observer.canonical_spelling
+
+        def _fake_canon(root_real: str, rel: str) -> str | None:
+            if rel.lower() == "analysis/ef/outputs/out.csv":
+                return "analysis/ef/outputs/Out.csv"
+            return orig_canon(root_real, rel)
+
+        monkeypatch.setattr(cpv.io_observer, "canonical_spelling", _fake_canon)
+
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Case alias", tables=["analysis/ef/outputs/out.csv"])]
+    )
+    res = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res["claims"]["C1"]["status"] == "verified", res
+    assert res["claims"]["C1"]["contradictions"] == []
+
+
+def test_r10_p2_2_snakemake_timing_failure_never_promotes_tool_hash_without_recorded(
+    repo: Path,
+) -> None:
+    """[R10-P2-2] A Snakemake `changed-since-run` input (timing failure or legacy record without
+    `recorded`) must NOT be promoted to `tool-verified` via `tool_hash` alone."""
+    b_text = "x\nB\n"
+    c_text = "x\nC\n"
+    b_sha = sha_text(b_text)
+    out_text = "y\n2\n"
+    out_md5 = hashlib.md5(out_text.encode("utf-8")).hexdigest()
+    write_file(repo, "analysis/ef/data/in.csv", b_text)
+    write_file(repo, "analysis/ef/outputs/out.csv", out_text)
+
+    # Case 1: Export recorded C's sha256 (different from B's tool_hash) after `not_after` timing failure.
+    sm_in = make_declared_file("analysis/ef/data/in.csv", c_text, "changed-since-run", tool_hash={"sha256": b_sha})
+    sm_in["drift_reason"] = "mtime-changed"
+    write_declared_record(
+        repo,
+        [
+            make_declared_step(
+                step_id="snakemake:fit:analysis/ef/outputs/out.csv",
+                inputs=[sm_in],
+                outputs=[make_declared_file("analysis/ef/outputs/out.csv", out_text, "matches-run")],
+            )
+        ],
+        tool="snakemake",
+        source="fit",
+    )
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Snakemake timing", tables=["analysis/ef/outputs/out.csv"])]
+    )
+    _assert_contradiction_three_modes(ledger, repo, "C1", "declared_input_drifted")
+
+    # Case 2: Ambiguous legacy Snakemake record (no `drift_reason`, no `recorded`) ALSO never promotes!
+    sm_legacy = make_declared_file("analysis/ef/data/in.csv", c_text, "changed-since-run", tool_hash={"sha256": b_sha})
+    write_declared_record(
+        repo,
+        [
+            make_declared_step(
+                step_id="snakemake:fit:analysis/ef/outputs/out.csv",
+                inputs=[sm_legacy],
+                outputs=[make_declared_file("analysis/ef/outputs/out.csv", out_text, "matches-run")],
+            )
+        ],
+        tool="snakemake",
+        source="fit",
+    )
+    _assert_contradiction_three_modes(ledger, repo, "C1", "declared_input_drifted")
+
+    # Case 3: Previously proven `recorded` (`matches-run`) from `_reverify` DOES restore cleanly!
+    sm_rec = make_declared_file("analysis/ef/data/in.csv", c_text, "changed-since-run", tool_hash={"sha256": b_sha})
+    sm_rec["recorded"] = {"sha256": b_sha, "size_bytes": len(b_text.encode("utf-8")), "hash_status": "matches-run"}
+    write_declared_record(
+        repo,
+        [
+            make_declared_step(
+                step_id="snakemake:fit:analysis/ef/outputs/out.csv",
+                inputs=[sm_rec],
+                outputs=[make_declared_file("analysis/ef/outputs/out.csv", out_text, "matches-run")],
+            )
+        ],
+        tool="snakemake",
+        source="fit",
+    )
+    res_rec = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_rec["claims"]["C1"]["status"] == "verified", res_rec
+
+
+def test_r10_p2_3_live_dvc_output_drift_blocks_no_contradictions_before_reexport(
+    repo: Path,
+) -> None:
+    """[R10-P2-3] Editing a `matches-run` DVC 3 output while its matching `dvc.lock` stays in
+    place must trigger `declared_output_drifted` in `no-contradictions` even before re-export,
+    while a newer `dvc.lock` falls back to `declared_write_unverified`."""
+    out_orig = "y\n2\n"
+    out_edited = "y\n999\n"
+    out_md5 = hashlib.md5(out_orig.encode("utf-8")).hexdigest()
+    edited_md5 = hashlib.md5(out_edited.encode("utf-8")).hexdigest()
+
+    write_file(repo, "analysis/ef/outputs/out.csv", out_edited)
+    write_file(repo, "analysis/ef/dvc.yaml", "stages:\n  fit:\n    cmd: python fit.py\n")
+    write_file(
+        repo,
+        "analysis/ef/dvc.lock",
+        "schema: '2.0'\nstages:\n  fit:\n    cmd: python fit.py\n"
+        f"    outs:\n    - path: outputs/out.csv\n      hash: md5\n      md5: {out_md5}\n      size: {len(out_orig.encode('utf-8'))}\n",
+    )
+    write_declared_record(
+        repo,
+        [
+            make_declared_step(
+                step_id="dvc:analysis/ef/dvc.yaml:fit",
+                inputs=[],
+                outputs=[
+                    make_declared_file(
+                        "analysis/ef/outputs/out.csv",
+                        out_orig,
+                        "matches-run",
+                        tool_hash={"md5": out_md5},
+                    )
+                ],
+            )
+        ],
+    )
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Live DVC output drift", tables=["analysis/ef/outputs/out.csv"])]
+    )
+    if eds._yaml_loader() is not None:
+        _assert_contradiction_three_modes(ledger, repo, "C1", "declared_output_drifted")
+
+        # If a newer `dvc repro` updated `dvc.lock` to `edited_md5` (not yet re-exported),
+        # live lock no longer binds to the stale export -> falls back cleanly to `declared_write_unverified`.
+        write_file(
+            repo,
+            "analysis/ef/dvc.lock",
+            "schema: '2.0'\nstages:\n  fit:\n    cmd: python fit.py\n"
+            f"    outs:\n    - path: outputs/out.csv\n      hash: md5\n      md5: {edited_md5}\n      size: {len(out_edited.encode('utf-8'))}\n",
+        )
+        _assert_unverified_three_modes(ledger, repo, "C1", "declared_write_unverified")
