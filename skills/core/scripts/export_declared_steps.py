@@ -266,6 +266,7 @@ def _file_entry(hasher: Hasher, base: str, raw: str, tool_hash: dict[str, str] |
     wrote, which the file must still have."""
     entry: dict[str, Any] = {"path": raw, "sha256": None, "size_bytes": None}
     drift_reason: str | None = None
+    timing_bound: tuple[str, float] | None = None
     if unresolved:
         entry["hash_status"] = "unresolved"
     else:
@@ -279,10 +280,12 @@ def _file_entry(hasher: Hasher, base: str, raw: str, tool_hash: dict[str, str] |
                 if not_after is not None and seen["mtime"] > not_after + _MTIME_SLACK:
                     status = "changed-since-run"  # replaced after the job started
                     drift_reason = "mtime-changed"
+                    timing_bound = ("not_after_mtime", float(not_after))
                 elif exact_mtime is not None and \
                         abs(seen["mtime"] - exact_mtime) > _MTIME_SLACK:
                     status = "changed-since-run"  # not the file the job left
                     drift_reason = "mtime-changed"
+                    timing_bound = ("expected_mtime", float(exact_mtime))
                 elif tool_hash:
                     algo, value = next(iter(tool_hash.items()))
                     if not comparable:
@@ -297,6 +300,8 @@ def _file_entry(hasher: Hasher, base: str, raw: str, tool_hash: dict[str, str] |
         entry["hash_status"] = status
     if drift_reason is not None:
         entry["drift_reason"] = drift_reason
+    if timing_bound is not None:
+        entry[timing_bound[0]] = timing_bound[1]
     if tool_hash:
         entry["tool_hash"] = dict(tool_hash)
         if entry["hash_status"] != "matches-run" and not_after is None and exact_mtime is None:
@@ -328,12 +333,16 @@ def _reverify(hasher: Hasher, step: dict[str, Any]) -> dict[str, Any]:
             seen = hasher.file(rel) if rel is not None else {"status": status}
             entry.pop("recorded", None)
             entry.pop("drift_reason", None)
+            entry.pop("expected_mtime", None)
+            entry.pop("not_after_mtime", None)
             if seen["status"] == "hashed" and seen["sha256"] == recorded["sha256"]:
                 entry.update(sha256=recorded["sha256"], size_bytes=seen["size"],
                              hash_status=recorded["hash_status"])
             elif seen["status"] == "hashed":
                 entry.update(sha256=seen["sha256"], size_bytes=seen["size"],
-                             hash_status="changed-since-run", recorded=recorded)
+                             hash_status="changed-since-run",
+                             drift_reason="hash-mismatch",
+                             recorded=recorded)
             else:
                 entry.update(sha256=None, size_bytes=None, hash_status=seen["status"],
                              recorded=recorded)

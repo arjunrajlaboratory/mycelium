@@ -3742,19 +3742,29 @@ def test_r6_p2_1_late_upstream_race_on_standing_claim_rolls_back_downstream_clea
 
 
 def test_r10_p3_1_huge_integer_json_handled_cleanly(tmp_path: Path) -> None:
-    """[R10-P3-1] A 5,000-digit integer in a claim ledger or lineage manifest (Python 3.11+
-    `ValueError` on int_max_str_digits) must raise `ClaimLedgerError` / warn cleanly."""
+    """[R10-P3-1 + R11-P3-1] A 5,000-digit integer in a claim ledger or lineage manifest (Python
+    3.11+ `ValueError` on int_max_str_digits) must raise `ClaimLedgerError` / warn cleanly,
+    independent of inherited `PYTHONINTMAXSTRDIGITS`."""
+    import sys
+
     repo = tmp_path / "repo"
     repo.mkdir()
     huge_json = '{"x": ' + ("9" * 5000) + "}"
 
-    # 1. Ledger loader raises ClaimLedgerError instead of bare ValueError
-    bad_ledger = repo / ".living" / "claims.json"
-    _write(bad_ledger, huge_json)
-    with pytest.raises(cl.ClaimLedgerError, match="Invalid JSON"):
-        cl.load_ledger(bad_ledger, repo)
+    prev_limit = sys.get_int_max_str_digits() if hasattr(sys, "get_int_max_str_digits") else None
+    if prev_limit is not None:
+        sys.set_int_max_str_digits(4300)
+    try:
+        # 1. Ledger loader raises ClaimLedgerError instead of bare ValueError
+        bad_ledger = repo / ".living" / "claims.json"
+        _write(bad_ledger, huge_json)
+        with pytest.raises(cl.ClaimLedgerError, match="Invalid JSON"):
+            cl.load_ledger(bad_ledger, repo)
 
-    # 2. Lineage manifest scanner records `unreadable_manifest` warning instead of crashing
-    _write(repo / ".living" / "log" / "data-lineage" / "huge.json", huge_json)
-    _, warnings = cl._scan_observed_lineage(cl.ClaimLedger(), repo, [])
-    assert any(w.get("kind") == "unreadable_manifest" for w in warnings), warnings
+        # 2. Lineage manifest scanner records `unreadable_manifest` warning instead of crashing
+        _write(repo / ".living" / "log" / "data-lineage" / "huge.json", huge_json)
+        _, warnings = cl._scan_observed_lineage(cl.ClaimLedger(), repo, [])
+        assert any(w.get("kind") == "unreadable_manifest" for w in warnings), warnings
+    finally:
+        if prev_limit is not None:
+            sys.set_int_max_str_digits(prev_limit)

@@ -394,18 +394,33 @@ def _validate_executable(raw_exe: Any, label: str) -> str:
     return candidate
 
 
+def _sanitize_python_env(
+    env: dict[str, str], *, strip_pytest_addopts: bool = False
+) -> dict[str, str]:
+    """Return a copy of ``env`` with Python/pytest option-injection variables removed."""
+    cleaned = dict(env)
+    cleaned.pop("PYTHONOPTIMIZE", None)
+    cleaned.pop("PYTHONINSPECT", None)
+    cleaned.pop("PYTHONSTARTUP", None)
+    if strip_pytest_addopts:
+        cleaned.pop("PYTEST_ADDOPTS", None)
+    return cleaned
+
+
 def _probe_pytest_available(python_exe: str, env: dict[str, str]) -> bool:
     """Return True if `[python_exe, '-m', 'pytest', '--version']` exits 0 (cached per exe)."""
     cached = _PYTEST_AVAILABLE_CACHE.get(python_exe)
     if cached is not None:
         return cached
     available = False
+    probe_env = _sanitize_python_env(env, strip_pytest_addopts=True)
     try:
         with tempfile.TemporaryDirectory(prefix="mycelium-pytest-probe-") as tmp_dir:
             proc = subprocess.run(
                 [python_exe, "-m", "pytest", "--version"],
                 cwd=tmp_dir,
-                env=env,
+                env=probe_env,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 timeout=_PYTEST_PROBE_TIMEOUT_S,
                 check=False,
@@ -859,6 +874,7 @@ def _sweep_escaped_descendants_by_marker(marker: str, *, exclude_pid: int) -> bo
         try:
             ps_proc = subprocess.run(
                 ["ps", "-E", "-ww", "-U", str(my_uid), "-o", "pid=,command="],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 encoding="utf-8",
                 errors="replace",
@@ -1071,9 +1087,9 @@ def _execute_single_check(
         if used_runner in ("pytest", "unittest", "python"):
             # Strip PYTHONOPTIMIZE (e.g. PYTHONOPTIMIZE=1/2) so inherited optimization flags
             # cannot turn `assert` statements in Python tripwires into no-ops, plus interactive hooks.
-            check_env.pop("PYTHONOPTIMIZE", None)
-            check_env.pop("PYTHONINSPECT", None)
-            check_env.pop("PYTHONSTARTUP", None)
+            check_env = _sanitize_python_env(
+                check_env, strip_pytest_addopts=(used_runner == "pytest")
+            )
             # Prepend a temporary sitecustomize.py that forces SourceFileLoader to compile
             # live `.py` bytes for every module inside `repo_root` (preventing stale `.pyc`
             # execution when a tracked dependency is modified within the same mtime second).
@@ -1088,9 +1104,8 @@ def _execute_single_check(
 
         tmp_junit_xml = tmp_root / "junit.xml"
         if used_runner == "pytest":
-            # Strip inherited PYTEST_ADDOPTS and override repo addopts so neither the
+            # Override repo addopts (PYTEST_ADDOPTS already stripped above) so neither the
             # environment nor pyproject.toml/pytest.ini can inject extra test targets or `-k` filters.
-            check_env.pop("PYTEST_ADDOPTS", None)
             tmp_cache_dir = str(tmp_root / "pytest_cache")
             real_argv = [
                 exec_exe,

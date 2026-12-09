@@ -1774,6 +1774,14 @@
           ],
           "description": "Optional reason why hash_status was set to changed-since-run at export time (content digest mismatch vs Snakemake mtime/not_after timing check)."
         },
+        "expected_mtime": {
+          "type": "number",
+          "description": "Optional recorded job output endtime (seconds since epoch) emitted when a Snakemake output failed the exact_mtime check so verifiers can re-check live mtime restoration."
+        },
+        "not_after_mtime": {
+          "type": "number",
+          "description": "Optional recorded job starttime (seconds since epoch) emitted when a Snakemake input failed the not_after mtime check so verifiers can re-check live timing bounds."
+        },
         "recorded": {
           "description": "Set when a recorded step's file no longer matches what the record vouched for (hash_status changed-since-run or missing): the hash and status it vouched for, restored if the file is put back as it was.",
           "type": "object",

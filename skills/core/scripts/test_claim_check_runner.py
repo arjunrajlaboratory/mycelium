@@ -2567,3 +2567,35 @@ def test_r10_p1_1_pythonoptimize_does_not_disable_assert_tripwires(
     rec_u = ccr.run_claim_checks(c_u, ledger_u, root_u, runner="unittest")
     assert rec_u["status"] == "failed", rec_u
     assert rec_u["checks"][0]["failed_count"] == 1
+
+
+def test_r11_p2_1_pytest_probe_sanitizes_pythoninspect_and_closes_stdin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R11-P2-1] `_probe_pytest_available` must strip `PYTHONINSPECT`/`PYTHONSTARTUP`/`PYTHONOPTIMIZE`
+    and pass `stdin=subprocess.DEVNULL` so an attached terminal with `PYTHONINSPECT=1` never hangs."""
+    seen_calls: list[dict[str, Any]] = []
+    real_run = ccr.subprocess.run
+
+    def _spy_run(*args: Any, **kwargs: Any) -> Any:
+        seen_calls.append({"args": args, "kwargs": dict(kwargs)})
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(ccr.subprocess, "run", _spy_run)
+    monkeypatch.setenv("PYTHONINSPECT", "1")
+    monkeypatch.setenv("PYTHONSTARTUP", "/nonexistent/startup.py")
+    monkeypatch.setenv("PYTHONOPTIMIZE", "2")
+    ccr._PYTEST_AVAILABLE_CACHE.pop(sys.executable, None)
+    try:
+        ok = ccr._probe_pytest_available(sys.executable, dict(os.environ))
+        assert ok is True
+        assert seen_calls
+        kw = seen_calls[-1]["kwargs"]
+        assert kw.get("stdin") is ccr.subprocess.DEVNULL
+        probe_env = kw.get("env") or {}
+        assert "PYTHONINSPECT" not in probe_env
+        assert "PYTHONSTARTUP" not in probe_env
+        assert "PYTHONOPTIMIZE" not in probe_env
+        assert "PYTEST_ADDOPTS" not in probe_env
+    finally:
+        ccr._PYTEST_AVAILABLE_CACHE.pop(sys.executable, None)

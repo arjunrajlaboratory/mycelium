@@ -1582,6 +1582,7 @@ def _declared_contribution_from_doc(
     doc: Any,
     name: str,
     raw_steps_out: dict[str, dict[str, Any]],
+    root_real: str | None = None,
 ) -> dict[str, Any]:
     """Pure in-memory equivalent of ``lineage_index._declared_contribution``, also retaining raw steps."""
     out = li._empty()
@@ -1604,10 +1605,12 @@ def _declared_contribution_from_doc(
         raw_in_list = step.get("inputs")
         raw_out_list = step.get("outputs")
         malformed_inputs = not isinstance(raw_in_list, list) or any(
-            not isinstance(rec, dict) for rec in raw_in_list
+            not isinstance(rec, dict) or not isinstance(rec.get("hash_status"), str)
+            for rec in raw_in_list
         )
         malformed_outputs = not isinstance(raw_out_list, list) or any(
-            not isinstance(rec, dict) for rec in raw_out_list
+            not isinstance(rec, dict) or not isinstance(rec.get("hash_status"), str)
+            for rec in raw_out_list
         )
         raw_warnings = step.get("warnings")
         malformed_warnings = ("warnings" in step) and (
@@ -1671,7 +1674,12 @@ def _declared_contribution_from_doc(
                 if not isinstance(file_rec, dict):
                     continue
                 status = text(file_rec.get("hash_status"))
-                rel = li._declared_path(file_rec.get("path"))
+                raw_rel = li._declared_path(file_rec.get("path"))
+                rel = (
+                    (_canonical_repo_rel(raw_rel, root_real) or raw_rel)
+                    if raw_rel is not None
+                    else None
+                )
                 if rel is None or status is None or status in li._DECLARED_NO_PATH:
                     continue
                 if direction == "outputs":
@@ -1978,7 +1986,9 @@ def _build_safe_index_readonly(
                                 type(exc).__name__,
                             )
                             continue
-                        part = _declared_contribution_from_doc(doc, src_name, declared_steps_meta)
+                        part = _declared_contribution_from_doc(
+                            doc, src_name, declared_steps_meta, root_real
+                        )
                         sources[src_name] = {"key": None, "contribution": part}
                 finally:
                     os.close(t_fd)
@@ -2500,7 +2510,8 @@ def _verify_dvc_lock_outs_and_deps(
     for inp in raw_inputs:
         if not isinstance(inp, dict):
             return "unverifiable", "exported-input-malformed", "declared_param_lock_mismatch"
-        if inp.get("hash_status") in ("params-match", "params-changed"):
+        hstatus_inp = inp.get("hash_status")
+        if isinstance(hstatus_inp, str) and hstatus_inp in ("params-match", "params-changed"):
             continue
         inp_rel = _canonical_repo_rel(inp.get("path"), root_real)
         inp_hash = _normalize_tool_hash(inp.get("tool_hash"))
@@ -2548,7 +2559,8 @@ def _verify_dvc_lock_params_match(
     for inp in raw_inputs:
         if not isinstance(inp, dict):
             return False
-        if inp.get("hash_status") in ("params-match", "params-changed"):
+        hstatus_inp = inp.get("hash_status")
+        if isinstance(hstatus_inp, str) and hstatus_inp in ("params-match", "params-changed"):
             p_rel = _canonical_repo_rel(inp.get("path"), root_real)
             if p_rel is None:
                 return False
@@ -2667,6 +2679,86 @@ def _check_live_dvc_output_drift(
     return "drifted", od_reason or "dvc-lock-output-drifted", od_code or "declared_output_drifted"
 
 
+def _dvc_lock_superseded_and_matches_disk(
+    raw_step: dict[str, Any],
+    table_rel: str,
+    repo_root: Path,
+    hash_cache: _FileHashCache,
+    yaml_cache: dict[str, tuple[Any, str | None]],
+) -> bool:
+    """Return True iff live ``dvc.lock`` updated ``table_rel`` to a newer comparable hash matching disk.
+
+    [R11-P2-3] When a stale export recorded `changed-since-run` against an older lock hash A, and
+    the user subsequently ran DVC so live `dvc.lock` now records B matching disk bytes, return True
+    so the stale export degrades to `unverified` instead of emitting a false contradiction.
+    """
+    if raw_step.get("tool") != "dvc":
+        return False
+    norm_wf = _normalize_repo_rel_posix(raw_step.get("workflow_file"))
+    step_name = raw_step.get("step")
+    if not norm_wf or not isinstance(step_name, str) or not step_name or not table_rel:
+        return False
+    loader = eds._yaml_loader()
+    if loader is None:
+        return False
+    folder = posixpath.dirname(norm_wf)
+    lock_rel = posixpath.join(folder, "dvc.lock") if folder else "dvc.lock"
+    lock_doc, lock_err = _load_yaml_safe_cached(lock_rel, repo_root, loader, yaml_cache)
+    if lock_err is not None or not isinstance(lock_doc, dict):
+        return False
+    locked_stages = lock_doc.get("stages")
+    lock_stage = locked_stages.get(step_name) if isinstance(locked_stages, dict) else None
+    if not isinstance(lock_stage, dict):
+        return False
+    base, base_err = _resolve_dvc_stage_base(norm_wf, step_name, folder, repo_root, loader, yaml_cache)
+    if base_err is not None or base is None:
+        return False
+
+    root_real = os.path.realpath(repo_root)
+    canon_table = _canonical_repo_rel(table_rel, root_real) or table_rel
+    raw_outputs = raw_step.get("outputs")
+    if not isinstance(raw_outputs, list):
+        return False
+    exp_matches = [
+        o
+        for o in raw_outputs
+        if isinstance(o, dict) and _canonical_repo_rel(o.get("path"), root_real) == canon_table
+    ]
+    if len(exp_matches) != 1:
+        return False
+    exp_out_hash = _normalize_tool_hash(exp_matches[0].get("tool_hash"))
+
+    lock_outs_raw = lock_stage.get("outs")
+    if not isinstance(lock_outs_raw, list):
+        return False
+    lock_matches: list[tuple[dict[str, str], bool]] = []
+    for item in lock_outs_raw:
+        if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+            continue
+        out_rel_raw, out_err = _safe_repo_path(repo_root, base, item["path"])
+        if out_err is not None or out_rel_raw is None:
+            continue
+        out_rel = _canonical_repo_rel(out_rel_raw, root_real) or out_rel_raw
+        if out_rel != canon_table:
+            continue
+        out_hash, out_comparable, out_is_dir = _dvc_lock_item_hash(item)
+        if out_hash is None or not out_comparable or out_is_dir:
+            return False
+        lock_matches.append((out_hash, out_comparable))
+    if len(lock_matches) != 1:
+        return False
+    lock_hash = lock_matches[0][0]
+    if exp_out_hash is not None and lock_hash == exp_out_hash:
+        return False
+    algo, expected_digest = next(iter(lock_hash.items()))
+    if algo not in ("md5", "sha256"):
+        return False
+    live_digest, _ident, err_kind, _detail = hash_cache.digest_with_identity_contained(
+        canon_table, repo_root, algo=algo
+    )
+    return err_kind is None and live_digest is not None and live_digest.lower() == expected_digest.lower()
+
+
 def _verify_dvc_params_live(
     raw_step: dict[str, Any],
     param_input: dict[str, Any],
@@ -2757,7 +2849,8 @@ def _verify_dvc_params_live(
     for inp in raw_inputs:
         if not isinstance(inp, dict):
             return "unverifiable", "exported-input-malformed", "declared_param_lock_mismatch"
-        if inp.get("hash_status") in ("params-match", "params-changed"):
+        hstatus_inp = inp.get("hash_status")
+        if isinstance(hstatus_inp, str) and hstatus_inp in ("params-match", "params-changed"):
             p_rel = _canonical_repo_rel(inp.get("path"), root_real)
             if p_rel is None:
                 return "unverifiable", "exported-param-path-invalid", "declared_param_lock_mismatch"
@@ -2841,8 +2934,33 @@ def _live_file_matches_declared_record(
                 return "tool-verified" if rec_status == "matches-run" else "at-export"
             return None
 
-    # [R10-P2-2] Snakemake records without a previously proven `recorded` digest cannot rule out
-    # a timing (`not_after` / `exact_mtime`) failure from `tool_hash` alone.
+    # [R10-P2-2 + R11-P2-6] Snakemake records without a previously proven `recorded` digest:
+    # NEVER promote to `"tool-verified"`; re-check persisted timing bounds (`expected_mtime` /
+    # `not_after_mtime`) and any `tool_hash` sha256 so restored mtime clears false contradictions
+    # (`"at-export"` -> `unverified`), while live byte/mtime violations stay contradictions.
+    if step_tool == "snakemake":
+        if rec.get("hash_status") != "changed-since-run":
+            return None
+        live_sha, live_ident, err_kind, _detail = hash_cache.digest_with_identity_contained(
+            norm_path, repo_root, algo="sha256"
+        )
+        if err_kind is not None or live_sha is None or live_ident is None:
+            return None
+        sm_tool_hash = _normalize_tool_hash(rec.get("tool_hash"))
+        if sm_tool_hash is not None and "sha256" in sm_tool_hash:
+            if live_sha.lower() != sm_tool_hash["sha256"].lower():
+                return None
+        live_mtime = live_ident["mtime_ns"] / 1_000_000_000.0
+        exp_mtime = rec.get("expected_mtime")
+        if isinstance(exp_mtime, (int, float)) and not isinstance(exp_mtime, bool):
+            return "at-export" if abs(live_mtime - float(exp_mtime)) <= eds._MTIME_SLACK else None
+        not_after_mtime = rec.get("not_after_mtime")
+        if isinstance(not_after_mtime, (int, float)) and not isinstance(not_after_mtime, bool):
+            return "at-export" if live_mtime <= float(not_after_mtime) + eds._MTIME_SLACK else None
+        # Timing bound unavailable and no independent byte mismatch vs tool_hash -> degrade to
+        # `unverified` (`at-export`), never certifying `strict` and never falsely contradicting.
+        return "at-export"
+
     if step_tool != "dvc":
         return None
 
@@ -3018,7 +3136,7 @@ def _check_declared_step_inputs(
         raw_path = inp.get("path")
         rpath = str(raw_path or "")
 
-        if status in ("params-match", "params-changed"):
+        if isinstance(status, str) and status in ("params-match", "params-changed"):
             # [R7-P2-3 + R8-P2-1] Always judge DVC parameter inputs against live disk + dvc.lock:
             # confirmed live mismatch -> `contradiction`, live match -> `verified`, unavailable/unverifiable
             # lock -> `unverified` (never blocking `no-contradictions` on an unverifiable stale export).
@@ -3073,7 +3191,7 @@ def _check_declared_step_inputs(
         recorded_sha = _normalize_sha256(inp.get("sha256"))
         norm_path = _normalize_repo_rel_posix(raw_path)
 
-        if status in ("matches-run", "at-export"):
+        if isinstance(status, str) and status in ("matches-run", "at-export"):
             if recorded_sha is not None and norm_path is not None:
                 cur_sha, err_kind, _err_detail = hash_cache.sha256_contained(norm_path, repo_root)
                 if err_kind == "missing":
@@ -3122,6 +3240,32 @@ def _check_declared_step_inputs(
             })
             continue
 
+        if status == "missing":
+            # [R11-P2-5] If an input was `missing` at export time (e.g. DVC 3 with
+            # `tool_hash_comparable: true` or previously proven `recorded` sha256) and has since
+            # been restored on disk with the exact run bytes, allow live restoration.
+            norm_miss_path = _normalize_repo_rel_posix(raw_path)
+            if norm_miss_path is not None:
+                restored_miss = _live_file_matches_declared_record(
+                    inp,
+                    norm_miss_path,
+                    repo_root,
+                    hash_cache,
+                    step_tool=raw_step.get("tool"),
+                    raw_step=raw_step,
+                    table_rel=table_rel,
+                    yaml_cache=yaml_cache,
+                )
+                if restored_miss == "tool-verified":
+                    continue
+                if restored_miss == "at-export":
+                    unverified.append({
+                        "path": norm_miss_path,
+                        "hash_status": "at-export",
+                        "code": "declared_input_not_tool_verified",
+                    })
+                    continue
+
         # Any other status (`directory`, `missing`, `unreadable`, `linked`, `unresolved`,
         # `external`, `outside-repository`, unknown/missing) cannot verify the input.
         unverified.append({
@@ -3131,7 +3275,9 @@ def _check_declared_step_inputs(
         })
 
     if raw_step.get("tool") == "dvc" and not any(
-        isinstance(i, dict) and i.get("hash_status") in ("params-match", "params-changed")
+        isinstance(i, dict)
+        and isinstance(i.get("hash_status"), str)
+        and i.get("hash_status") in ("params-match", "params-changed")
         for i in raw_inputs
     ):
         zp_verdict, zp_reason, zp_code = _dvc_lock_check_zero_params(
@@ -3311,7 +3457,9 @@ def _evaluate_script_event(
             "raw_script": raw_script,
         }
 
-    if script_rel not in allowed_scripts:
+    root_real = os.path.realpath(repo_root)
+    canon_script_rel = _canonical_repo_rel(script_rel, root_real) or script_rel
+    if script_rel not in allowed_scripts and canon_script_rel not in allowed_scripts:
         return {
             "verdict": "contradiction",
             "code": "undeclared_observed_producer",
@@ -3515,6 +3663,8 @@ def _evaluate_joined_declared_steps(
     )
     sha_origin = meta.get("script_sha256_origin") if meta else None
 
+    root_real = os.path.realpath(repo_root)
+    canon_script_rel = _canonical_repo_rel(script_rel, root_real)
     wf_script_verified: dict[str, Any] | None = None
     if script_rel and recorded_sha:
         cur_sha, err_kind, err_detail = hash_cache.sha256_contained(script_rel, repo_root)
@@ -3543,7 +3693,7 @@ def _evaluate_joined_declared_steps(
         if (
             cur_sha == recorded_sha
             and sha_origin in _EXECUTION_BOUND_SCRIPT_ORIGINS
-            and script_rel in allowed_scripts
+            and (script_rel in allowed_scripts or (canon_script_rel is not None and canon_script_rel in allowed_scripts))
             and not _event_failed(ev, write)
         ):
             wf_script_verified = {
@@ -3558,10 +3708,9 @@ def _evaluate_joined_declared_steps(
             }
 
     # Live-check ONLY joined declared steps whose canonicalized `workflow_file` EXACTLY matches `script_rel`.
-    root_real = os.path.realpath(repo_root)
-    canon_script_rel = _canonical_repo_rel(script_rel, root_real)
     tool_verified_clean: list[dict[str, Any]] = []
     tool_verified_unv: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+    malformed_steps: list[dict[str, Any]] = []
     at_export_steps: list[dict[str, Any]] = []
     workflow_mismatches: list[str] = []
 
@@ -3611,6 +3760,8 @@ def _evaluate_joined_declared_steps(
                 tool_verified_unv.append((ds, unv_for_step))
             else:
                 tool_verified_clean.append(ds)
+        elif origin == "declared-malformed":
+            malformed_steps.append(ds)
         elif origin == "declared-at-export":
             at_export_steps.append(ds)
 
@@ -3644,6 +3795,18 @@ def _evaluate_joined_declared_steps(
             "message": (
                 f"declared step {step_id} has unverified inputs ({parts}); "
                 "cannot certify output as verified"
+            ),
+            "declared_step": step_id,
+        }
+
+    if malformed_steps:
+        step_id = malformed_steps[0].get("event_id")
+        return {
+            "verdict": "unverified",
+            "code": "declared_output_malformed",
+            "message": (
+                f"declared workflow step {step_id or '?'} for {table_rel} has a malformed output "
+                "record; cannot certify output as verified"
             ),
             "declared_step": step_id,
         }
@@ -3784,7 +3947,11 @@ def _collect_restored_declared_steps_for_observed(
         ro = matching_outs[0]
         hstatus = ro.get("hash_status")
         origin: str | None = None
-        if hstatus in _DECLARED_OUTPUT_DRIFT_STATUSES:
+        if not isinstance(hstatus, str):
+            # [R11-P2-7] Non-string / malformed `hash_status` (e.g. `[]`) must not raise TypeError
+            # on set membership or be silently skipped; report malformed declared evidence as unverified.
+            origin = "declared-malformed"
+        elif hstatus in _DECLARED_OUTPUT_DRIFT_STATUSES:
             restored = _live_file_matches_declared_record(
                 ro,
                 canonical_path,
@@ -4161,7 +4328,7 @@ def _verify_table(
                 if not isinstance(decl_out, dict):
                     continue
                 hstatus = decl_out.get("hash_status")
-                if hstatus in _DECLARED_OUTPUT_DRIFT_STATUSES:
+                if isinstance(hstatus, str) and hstatus in _DECLARED_OUTPUT_DRIFT_STATUSES:
                     ev_info = (
                         decl_out.get("event") if isinstance(decl_out.get("event"), dict) else {}
                     )
@@ -4169,6 +4336,7 @@ def _verify_table(
                     # [R9-P2-2] Check whether the user restored the original output bytes on disk
                     # matching the step's `tool_hash` or `recorded` digest before flagging drift.
                     restored_out: str | None = None
+                    raw_step_out: dict[str, Any] | None = None
                     if isinstance(step_id, str):
                         raw_step_out = declared_steps_meta.get(step_id)
                         if (
@@ -4233,6 +4401,33 @@ def _verify_table(
                                 (
                                     f"declared workflow output {norm_table} ({step_id or 'declared step'}) "
                                     "matches restored export-time bytes, but was not tool-verified"
+                                ),
+                                declared_step=step_id,
+                            )
+                        )
+                        continue
+                    # [R11-P2-3] If live `dvc.lock` moved on to a newer run whose output hash matches
+                    # current disk bytes, degrade the stale export to `unverified` until re-exported.
+                    if (
+                        isinstance(raw_step_out, dict)
+                        and not raw_step_out.get("conflict")
+                        and _dvc_lock_superseded_and_matches_disk(
+                            raw_step_out,
+                            canonical_path,
+                            repo_root,
+                            hash_cache,
+                            yaml_cache,
+                        )
+                    ):
+                        unverified.append(
+                            _issue(
+                                "unverified",
+                                "declared_export_stale_vs_live_lock",
+                                norm_table,
+                                (
+                                    f"declared workflow export for {norm_table} ({step_id or 'declared step'}) "
+                                    "is stale relative to live dvc.lock, which matches current disk bytes; "
+                                    "re-export declared steps to verify"
                                 ),
                                 declared_step=step_id,
                             )
@@ -4365,7 +4560,19 @@ def _verify_table(
                 dw.get("hash_origin") == "declared-at-export" and dw.get("sha256") == disk_sha256
                 for dw in declared_writes
             )
-            if not has_matching_at_export and not ambiguous_matching_observed and not inferred_writes:
+            # [R11-P2-4] Only inferred writes with matching or unknown bytes conservatively suppress
+            # live-lock drift; an inferred write with a known different digest cannot explain disk.
+            ambiguous_matching_inferred = [
+                iw
+                for iw in inferred_writes
+                if iw.get("action") == "written"
+                and (iw.get("sha256") == disk_sha256 or iw.get("sha256") is None)
+            ]
+            if (
+                not has_matching_at_export
+                and not ambiguous_matching_observed
+                and not ambiguous_matching_inferred
+            ):
                 for dw in declared_writes:
                     if (
                         dw.get("hash_origin") != "declared-tool-verified"
@@ -5066,6 +5273,13 @@ def verify_ledger_provenance(
             continue
 
         allowed_scripts = _transitive_allowed_scripts(claim, cmap)
+        if root_real:
+            allowed_scripts = {
+                p
+                for s in allowed_scripts
+                for p in (s, _canonical_repo_rel(s, root_real))
+                if p
+            }
         table_records: list[dict[str, Any]] = []
         contradictions: list[dict[str, Any]] = []
         unverified: list[dict[str, Any]] = []
@@ -5079,6 +5293,10 @@ def verify_ledger_provenance(
                     continue
                 seen_tables.add(norm_t)
                 claim_tables_norm.add(norm_t)
+                if root_real:
+                    canon_t = _canonical_repo_rel(norm_t, root_real)
+                    if canon_t:
+                        claim_tables_norm.add(canon_t)
             t_rec, t_contra, t_unv = _verify_table(
                 raw_t,
                 allowed_scripts=allowed_scripts,
