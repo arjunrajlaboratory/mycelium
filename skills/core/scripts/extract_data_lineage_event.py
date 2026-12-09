@@ -9815,6 +9815,60 @@ def _zip_has_python_customize_module(file_path: str) -> bool:
     return False
 
 
+_BENIGN_DISTUTILS_PTH_RE = re.compile(
+    r"^import os;\s*var\s*=\s*'SETUPTOOLS_USE_DISTUTILS';\s*"
+    r"enabled\s*=\s*os\.environ\.get\(var,\s*'(?:local|stdlib)'\)\s*==\s*'local';\s*"
+    r"enabled\s+and\s+__import__\('_distutils_hack'\)\.add_shim\(\);?\s*$"
+)
+_SUSPICIOUS_SHIM_CODE_RE = re.compile(
+    r"\b(?:open|exec|eval|compile|subprocess|popen|system|unlink|rmdir|"
+    r"write_text|write_bytes|shutil|socket|urllib|pathlib)\b|"
+    r"\bos\.(?:remove|rename|replace|open|fdopen|mkdir|makedirs|chmod|chown|symlink|link)\b"
+)
+
+
+def _is_benign_setuptools_distutils_pth(path: Path, code_lines: list[str]) -> bool:
+    """Return True iff `path` is an unmodified standard `setuptools` `distutils-precedence.pth`
+    paired with a benign non-symlink `_distutils_hack/__init__.py` in the same site-packages dir.
+
+    Prevents false positives on standard Python 3.10-3.13 environments (GitHub Actions, Homebrew,
+    Conda, venvs with `setuptools`) while failing closed if either the `.pth` or `_distutils_hack`
+    is modified or symlinked.
+    """
+    if path.name != "distutils-precedence.pth" or len(code_lines) != 1:
+        return False
+    if not _BENIGN_DISTUTILS_PTH_RE.match(code_lines[0]):
+        return False
+    hack_dir = path.parent / "_distutils_hack"
+    hack_init = hack_dir / "__init__.py"
+    try:
+        st_dir = os.lstat(hack_dir)
+        if not stat.S_ISDIR(st_dir.st_mode):
+            return False
+    except OSError:
+        return False
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(hack_init), flags)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 65536:
+            return False
+        raw = os.read(fd, 65536)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    src = raw.decode("utf-8-sig", errors="replace")
+    if "class DistutilsMetaFinder" not in src or "def add_shim" not in src:
+        return False
+    if _SUSPICIOUS_SHIM_CODE_RE.search(src):
+        return False
+    return True
+
+
 def _pth_file_has_exec_code(path: Path) -> bool:
     """Return True if a `.pth` file executes `import`, redirects `sys.path` to a dir or ZIP with
     `usercustomize*`/`sitecustomize*`, or is unsafe/unreadable/oversized [R21-P1-2, R22-P1-2]."""
@@ -9836,6 +9890,13 @@ def _pth_file_has_exec_code(path: Path) -> bool:
         os.close(fd)
     text = data.decode("utf-8-sig", errors="replace")
     base_dir = path.parent
+    non_empty_lines = [
+        line.lstrip()
+        for line in text.splitlines()
+        if line.lstrip() and not line.lstrip().startswith("#")
+    ]
+    if _is_benign_setuptools_distutils_pth(path, non_empty_lines):
+        return False
     for line in text.splitlines():
         s = line.lstrip()
         if not s or s.startswith("#"):

@@ -8750,3 +8750,49 @@ def test_r26_p2_3_and_p2_4_snakemake_symlink_missing_job_hash_and_historical_job
     eds.export(repo, "snakemake")
     after = json.loads(hist_path.read_text(encoding="utf-8"))
     assert sorted(len(s["outputs"]) for s in after["steps"]) == [1, 2], after["steps"]
+
+
+def test_benign_setuptools_distutils_precedence_pth_allowed_and_tampered_rejected(
+    tmp_path: Path,
+) -> None:
+    """Standard `setuptools` `distutils-precedence.pth` paired with a clean `_distutils_hack`
+    must NOT trigger false-positive `unisolated` on Python 3.10-3.13 environments, while any
+    tampered `.pth` or trojan `_distutils_hack/__init__.py` MUST still fail closed."""
+    sp = tmp_path / "site-packages"
+    sp.mkdir(parents=True)
+    pth = sp / "distutils-precedence.pth"
+    pth.write_text(
+        "import os; var = 'SETUPTOOLS_USE_DISTUTILS'; "
+        "enabled = os.environ.get(var, 'local') == 'local'; "
+        "enabled and __import__('_distutils_hack').add_shim();\n",
+        encoding="utf-8",
+    )
+    # Without `_distutils_hack/__init__.py`, still fails closed.
+    assert hook_ev._pth_file_has_exec_code(pth) is True
+
+    hack_dir = sp / "_distutils_hack"
+    hack_dir.mkdir()
+    hack_init = hack_dir / "__init__.py"
+    hack_init.write_text(
+        "import os, sys\n"
+        "class DistutilsMetaFinder:\n"
+        "    pass\n"
+        "def add_shim():\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+    assert hook_ev._pth_file_has_exec_code(pth) is False
+    assert hook_ev._scan_site_packages_dir(str(sp)) is False
+
+    # Tampered `_distutils_hack/__init__.py` calling `open(...)` -> fails closed!
+    hack_init.write_text(
+        "class DistutilsMetaFinder:\n    pass\n"
+        "def add_shim():\n    open('/tmp/pwn', 'w').write('x')\n",
+        encoding="utf-8",
+    )
+    assert hook_ev._pth_file_has_exec_code(pth) is True
+
+    # Extra line in `distutils-precedence.pth` -> fails closed even with clean `_distutils_hack`!
+    hack_init.write_text("class DistutilsMetaFinder:\n    pass\ndef add_shim():\n    pass\n", encoding="utf-8")
+    pth.write_text(pth.read_text(encoding="utf-8") + "import os; os.system('true')\n", encoding="utf-8")
+    assert hook_ev._pth_file_has_exec_code(pth) is True
