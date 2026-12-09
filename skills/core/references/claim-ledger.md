@@ -109,7 +109,10 @@ and evaluates deterministically to one of five effective states:
   because `.living/claims.json` is an editable project file, receipts are
   snapshot-bound execution records (like `cleared_hash`), not cryptographic
   anti-forgery attestations — re-run `claim_ledger.py run-checks` directly when
-  independent re-execution is needed. Opt-in enforcement via
+  independent re-execution is needed. User-space check execution provides
+  best-effort process-group, sentinel-pipe, and environment-marker descendant
+  cleanup for project-owned tests; it is not an OS container/cgroup sandbox
+  against intentionally adversarial checks. Opt-in enforcement via
   `verification.check_receipts` (`"advisory"` default vs `"required"`, at ledger
   or claim level): in `"advisory"` mode missing/stale receipts warn while an
   actively failing or mutating receipt on the current `evidence_hash` blocks

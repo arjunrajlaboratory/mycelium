@@ -9501,6 +9501,7 @@ def _classify_call_isolation(
     n = len(raw_cmd)
     i = 0
     quote: str | None = None
+    at_word_start = True
     stage_start = 0
     stages: list[str] = []
     ended_by_comment = False
@@ -9510,16 +9511,22 @@ def _classify_call_isolation(
         if quote is None:
             if c in ("\n", "\r"):
                 return "unisolated"
+            if c in (" ", "\t"):
+                at_word_start = True
+                i += 1
+                continue
             if c == "\\":
                 if i + 1 >= n or raw_cmd[i + 1] in ("\n", "\r"):
                     return "unisolated"
+                at_word_start = False
                 i += 2
                 continue
             if c in ("'", '"'):
                 quote = c
+                at_word_start = False
                 i += 1
                 continue
-            if c == "#" and (i == 0 or raw_cmd[i - 1] in " \t"):
+            if c == "#" and at_word_start:
                 if "\n" in raw_cmd[i:] or "\r" in raw_cmd[i:]:
                     return "unisolated"
                 stages.append(raw_cmd[stage_start:i])
@@ -9532,8 +9539,10 @@ def _classify_call_isolation(
                     return "unisolated"
                 if i + 1 < n and raw_cmd[i + 1] == "'":
                     quote = "$'"
+                    at_word_start = False
                     i += 2
                     continue
+                at_word_start = False
                 i += 1
                 continue
             if c == "&":
@@ -9543,8 +9552,10 @@ def _classify_call_isolation(
                     stages.append(raw_cmd[stage_start:i])
                     i += 2
                     stage_start = i
+                    at_word_start = True
                     continue
                 return "unisolated"
+            at_word_start = False
             i += 1
         elif quote == "'":
             if c == "'":
@@ -9915,7 +9926,14 @@ def _apply_input_proofs(events: list[dict], args: argparse.Namespace, cwd: Path)
                 continue
             reused[ident] = known[1]
 
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import io_observer
+
+    root_real = os.path.realpath(root)
+
     def script_proof_path(event: dict) -> str | None:
+        raw_word = event.get("_raw_script_word")
+        raw_uncollapsed = event.get("_raw_script_uncollapsed")
         raw = event.get("script")
         sha = event.get("script_sha256")
         if (
@@ -9926,12 +9944,28 @@ def _apply_input_proofs(events: list[dict], args: argparse.Namespace, cwd: Path)
             or event.get("script_sha256_of") == "sanitized"
         ):
             return None
-        return raw if os.path.isabs(raw) else str(cwd / raw)
+        # Reject lexically-collapsed `..` or symlink-traversing raw script operands:
+        # `symlink_dir/../other.py` collapses differently in abspath vs OS resolution.
+        if isinstance(raw_word, str) and ".." in Path(raw_word).parts:
+            return None
+        if isinstance(raw_uncollapsed, str):
+            uncol_rel, _ = io_observer.repo_relative_unfollowed(raw_uncollapsed, root_real)
+            if uncol_rel is None:
+                return None
+        sp = raw if os.path.isabs(raw) else str(cwd / raw)
+        sp_rel, _ = io_observer.repo_relative_unfollowed(sp, root_real)
+        if sp_rel is None:
+            return None
+        return sp
 
     paths = [r["path"] for e in events for r in proved_records(e) if r.get("path")]
-    for e in events:
+    script_paths_by_idx: dict[int, str] = {}
+    for idx, e in enumerate(events):
         sp = script_proof_path(e)
+        e.pop("_raw_script_word", None)
+        e.pop("_raw_script_uncollapsed", None)
         if sp:
+            script_paths_by_idx[idx] = sp
             paths.append(sp)
     paths = list(dict.fromkeys(paths))
     if not paths:
@@ -9940,8 +9974,6 @@ def _apply_input_proofs(events: list[dict], args: argparse.Namespace, cwd: Path)
         except OSError:
             pass
         return
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import io_observer
 
     # Configs hashed this call are offered by identity, so the proof pass
     # reads none of them again (one config budget, not two).
@@ -9949,7 +9981,7 @@ def _apply_input_proofs(events: list[dict], args: argparse.Namespace, cwd: Path)
               for ident, digest in (reused or {}).items()}
     proofs = io_observer.prove_inputs(Path(state_dir), Path(snapshot), root, paths,
                                       known_digests=seeded)
-    for event in events:
+    for idx, event in enumerate(events):
         for record in proved_records(event):
             proof = proofs.get(record.get("path"))
             if not proof:
@@ -9969,7 +10001,7 @@ def _apply_input_proofs(events: list[dict], args: argparse.Namespace, cwd: Path)
                 # No protocol hash was attempted (outside the watched scope,
                 # a symlinked path): the digest is of the content at Post.
                 record["hash_status"] = "hashed-at-post"
-        sp = script_proof_path(event)
+        sp = script_paths_by_idx.get(idx)
         if sp:
             sproof = proofs.get(sp)
             if (
@@ -10159,6 +10191,17 @@ def main() -> int:
             if invocation and invocation.get("kind") == "script" else None,
         )
         if event is not None:
+            raw_sw = (
+                invocation.get("script_word")
+                if invocation and invocation.get("kind") == "script"
+                else None
+            )
+            if isinstance(raw_sw, str) and raw_sw:
+                event["_raw_script_word"] = raw_sw
+                event["_raw_script_uncollapsed"] = (
+                    raw_sw if os.path.isabs(raw_sw)
+                    else str((effective_cwd or cwd) / raw_sw)
+                )
             step = build_step(args.bash_cmd, invocation, inline_source,
                               effective_cwd, budget)
             source_seeds = [{"value": v, "origin": "source"}
@@ -10181,6 +10224,8 @@ def main() -> int:
         _withhold_launch_outputs(event, args)
     _apply_input_proofs(events, args, cwd)
     for event in events:
+        event.pop("_raw_script_word", None)
+        event.pop("_raw_script_uncollapsed", None)
         _stamp_v2(event, args, cwd, stage_count=total_stages, dropped=dropped)
     write_events([json.dumps(event) + "\n" for event in events], args.append_to)
     if args.append_to is not None:

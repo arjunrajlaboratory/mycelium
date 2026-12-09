@@ -415,6 +415,36 @@ def _lookup(tree: Any, dotted: str) -> Any:
     return node
 
 
+def _canonical_param_value(val: Any) -> Any:
+    """Type-tagged deterministic representation of a YAML parameter value."""
+    if val is None:
+        return ["null"]
+    if isinstance(val, bool):
+        return ["bool", val]
+    if isinstance(val, int):
+        return ["int", val]
+    if isinstance(val, float):
+        return ["float", repr(val)]
+    if isinstance(val, str):
+        return ["str", val]
+    if isinstance(val, list):
+        return ["list", [_canonical_param_value(v) for v in val]]
+    if isinstance(val, dict):
+        items = [
+            (_canonical_param_value(k), _canonical_param_value(v))
+            for k, v in val.items()
+        ]
+        items.sort(key=lambda kv: json.dumps(kv[0], separators=(",", ":")))
+        return ["dict", items]
+    return ["other", type(val).__name__, str(val)]
+
+
+def params_fingerprint(tracked: dict[str, Any]) -> str:
+    """Privacy-preserving canonical SHA-256 of DVC-tracked parameter key/value pairs."""
+    payload = json.dumps(_canonical_param_value(tracked), separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
 def _params_entry(root: Path, base: str, raw: str, tracked: Any,
                   load: Callable[[str], Any], *, unresolved: bool) -> dict[str, Any]:
     """A parameter file as an input: no hash, and ``params-match`` when every
@@ -446,6 +476,9 @@ def _params_entry(root: Path, base: str, raw: str, tracked: Any,
         return entry
     same = all(_lookup(current, key) == value for key, value in tracked.items())
     entry["hash_status"] = "params-match" if same else "params-changed"
+    # Privacy-preserving canonical fingerprint of the tracked key/value pairs (no values copied)
+    # so downstream verifiers can bind live dvc.lock params to this exact export.
+    entry["params_sha256"] = params_fingerprint(tracked)
     return entry
 
 

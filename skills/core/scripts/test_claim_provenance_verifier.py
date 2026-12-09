@@ -259,6 +259,7 @@ def make_declared_file(
     status: str = "matches-run",
     *,
     tool_hash: dict[str, str] | None = None,
+    params_sha256: str | None = None,
 ) -> dict[str, Any]:
     rec: dict[str, Any] = {
         "path": path,
@@ -268,6 +269,8 @@ def make_declared_file(
     }
     if tool_hash is not None:
         rec["tool_hash"] = dict(tool_hash)
+    if params_sha256 is not None:
+        rec["params_sha256"] = params_sha256
     return rec
 
 
@@ -1984,7 +1987,14 @@ def test_p1_6_dvc_params_match_live_verification_drift_and_unverifiable(
         [
             make_declared_step(
                 step_id="dvc:analysis/ef/dvc.yaml:fit",
-                inputs=[make_declared_file("analysis/ef/params.yaml", None, "params-match")],
+                inputs=[
+                    make_declared_file(
+                        "analysis/ef/params.yaml",
+                        None,
+                        "params-match",
+                        params_sha256=eds.params_fingerprint({"model.alpha": 0.05, "model.seed": 42}),
+                    )
+                ],
                 outputs=[
                     make_declared_file(
                         "analysis/ef/outputs/out.csv",
@@ -3129,7 +3139,14 @@ def test_r2_p2_5a_symlinked_ancestor_state_dir_and_fifos_at_numbers_json_and_dvc
         [
             make_declared_step(
                 step_id="dvc:analysis/ef/dvc.yaml:fit",
-                inputs=[make_declared_file("analysis/ef/params.yaml", None, "params-match")],
+                inputs=[
+                    make_declared_file(
+                        "analysis/ef/params.yaml",
+                        None,
+                        "params-match",
+                        params_sha256=eds.params_fingerprint({"model.alpha": 0.05, "model.seed": 42}),
+                    )
+                ],
                 outputs=[
                     make_declared_file(
                         "analysis/ef/outputs/dvc_out.csv",
@@ -3154,3 +3171,216 @@ def test_r2_p2_5a_symlinked_ancestor_state_dir_and_fifos_at_numbers_json_and_dvc
     res_tbl_fifo = cpv.verify_ledger_provenance(fifo_tbl_ledger, repo, default_mode="no-contradictions")
     assert res_tbl_fifo["claims"]["C_TBL_FIFO"]["status"] == "contradiction"
     assert res_tbl_fifo["claims"]["C_TBL_FIFO"]["contradictions"][0]["code"] == "table_unsafe_path"
+
+
+def test_r3_p1_1_escaped_space_before_hash_rejected_as_unisolated(repo: Path) -> None:
+    """[R3-P1-1] `\\ #` is NOT a shell comment: `#` after escaped whitespace must not hide `; ...`."""
+    import extract_data_lineage_event as edle
+
+    for attack in (
+        "python3 scripts/run.py\\ #; echo hack",
+        "python3 scripts/run.py\\ # && python3 scripts/other.py",
+        "python3 scripts/run.py\\ # | cat",
+        "python3 scripts/run.py <v>#; echo hack",
+    ):
+        assert edle._classify_call_isolation(attack, stage_count=1, dropped=0) == "unisolated", attack
+        assert not cpv._is_isolated_single_script_cmd(attack, allow_placeholders=False), attack
+        assert not cpv._is_isolated_single_script_cmd(attack, allow_placeholders=True), attack
+
+    # Legitimate unescaped whitespace before `# comment` stays isolated.
+    legit = "python3 scripts/run.py # trailing comment"
+    assert edle._classify_call_isolation(legit, stage_count=1, dropped=0) == "single-stage"
+    assert cpv._is_isolated_single_script_cmd(legit, allow_placeholders=False)
+
+    # End-to-end provenance verification refuses to certify an event whose bash_cmd uses `\ #; ...`.
+    _, s_sha = write_file(repo, "scripts/run.py", "print('ok')\n")
+    _, t_sha = write_file(repo, "outputs/tbl.csv", "a\n1\n")
+    write_manifest(
+        repo,
+        "m_r3_p1_1.json",
+        actions=[
+            make_action(
+                repo,
+                "ev-escaped-hash",
+                "c_escaped_hash",
+                script="scripts/run.py",
+                script_sha256=s_sha,
+                script_sha256_origin="pre-run-proven",
+                bash_cmd="python3 scripts/run.py\\ #; echo hack",
+                outputs=[("outputs/tbl.csv", t_sha)],
+            )
+        ],
+    )
+    write_store(
+        repo,
+        [make_obs(repo, "c_escaped_hash", created=[("outputs/tbl.csv", t_sha)], pre=1, post=2)],
+    )
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Escaped hash", scripts=["scripts/run.py"], tables=["outputs/tbl.csv"])]
+    )
+    _assert_unverified_three_modes(ledger, repo, "C1", "compound_or_unisolated_shell_call")
+
+
+def test_r3_p1_2_symlink_dotdot_script_never_gets_pre_run_proven(repo: Path) -> None:
+    """[R3-P1-2] `symlink_dir/../other.py` collapses differently in abspath vs OS resolution;
+    extractor must NOT stamp `script_sha256_origin == 'pre-run-proven'`."""
+    import time
+
+    if not hasattr(os, "symlink"):
+        pytest.skip("symlinks unavailable")
+
+    write_file(repo, "scripts/real.py", "open('outputs/out.csv', 'w').write('v\\n1\\n')\n")
+    write_file(repo, "other.py", "open('outputs/out.csv', 'w').write('v\\n2\\n')\n")
+    (repo / "outputs").mkdir(parents=True, exist_ok=True)
+    (repo / "symlink_dir").symlink_to(repo / "scripts")
+    time.sleep(0.05)
+
+    _run_real_observed_call(
+        repo,
+        "c_sym_dotdot",
+        "python3 symlink_dir/../other.py",
+        lambda: write_file(repo, "outputs/out.csv", "v\n2\n"),
+    )
+    manifest = stop.extract(
+        repo / "events.tmp",
+        "sess_r3_p1_2",
+        str(repo),
+        repo / ".mycelium" / "io" / "obs",
+    )
+    assert len(manifest["actions"]) == 1
+    ev = manifest["actions"][0]
+    assert ev.get("script_sha256_origin") != "pre-run-proven", ev
+    assert "_raw_script_word" not in ev
+    assert "_raw_script_uncollapsed" not in ev
+
+    (repo / ".living" / "log" / "data-lineage").mkdir(parents=True, exist_ok=True)
+    stop.write_manifest_atomic(
+        repo / ".living" / "log" / "data-lineage" / "sess_r3_p1_2.json", manifest
+    )
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Symlink dotdot", scripts=["other.py"], tables=["outputs/out.csv"])]
+    )
+    _assert_unverified_three_modes(ledger, repo, "C1", "producer_script_not_pre_run_proven")
+
+
+def test_r3_p1_3_dvc_params_binds_all_outputs_and_params_fingerprint(repo: Path) -> None:
+    """[R3-P1-3] DVC params-match requires ALL stage outs + deps + exported params_sha256 to match."""
+    in_text = "x\n1\n"
+    out_text = "y\n2\n"
+    aux_text = "z\n3\n"
+    in_md5 = hashlib.md5(in_text.encode("utf-8")).hexdigest()
+    out_md5 = hashlib.md5(out_text.encode("utf-8")).hexdigest()
+    aux_md5 = hashlib.md5(aux_text.encode("utf-8")).hexdigest()
+    write_file(repo, "data/in.csv", in_text)
+    write_file(repo, "analysis/ef/outputs/out.csv", out_text)
+    write_file(repo, "analysis/ef/outputs/aux.csv", aux_text)
+    write_file(repo, "analysis/ef/params.yaml", "model:\n  alpha: 0.05\n")
+    write_file(
+        repo,
+        "analysis/ef/dvc.yaml",
+        "stages:\n"
+        "  fit:\n"
+        "    cmd: python fit.py\n"
+        "    deps: [../../data/in.csv]\n"
+        "    params:\n"
+        "      - params.yaml:\n"
+        "          - model.alpha\n"
+        "    outs: [outputs/out.csv, outputs/aux.csv]\n",
+    )
+
+    def _write_lock(*, aux_md5_val: str, alpha: float) -> None:
+        write_file(
+            repo,
+            "analysis/ef/dvc.lock",
+            "schema: '2.0'\n"
+            "stages:\n"
+            "  fit:\n"
+            "    cmd: python fit.py\n"
+            "    deps:\n"
+            "    - path: ../../data/in.csv\n"
+            "      hash: md5\n"
+            f"      md5: {in_md5}\n"
+            f"      size: {len(in_text.encode('utf-8'))}\n"
+            "    params:\n"
+            "      params.yaml:\n"
+            f"        model.alpha: {alpha}\n"
+            "    outs:\n"
+            "    - path: outputs/out.csv\n"
+            "      hash: md5\n"
+            f"      md5: {out_md5}\n"
+            f"      size: {len(out_text.encode('utf-8'))}\n"
+            "    - path: outputs/aux.csv\n"
+            "      hash: md5\n"
+            f"      md5: {aux_md5_val}\n"
+            f"      size: {len(aux_text.encode('utf-8'))}\n",
+        )
+
+    _write_lock(aux_md5_val=aux_md5, alpha=0.05)
+    assert eds.main(["--root", str(repo), "dvc"]) == 0
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Multi-out DVC", tables=["analysis/ef/outputs/out.csv"])]
+    )
+    assert cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")["claims"]["C1"]["status"] == "verified"
+
+    # Case 1: Swapping secondary output (`aux.csv`) in dvc.lock breaks lock binding!
+    _write_lock(aux_md5_val="f" * 32, alpha=0.05)
+    _assert_unverified_three_modes(ledger, repo, "C1", "declared_param_lock_mismatch")
+
+    # Case 2: Swapping BOTH dvc.lock params AND params.yaml without re-exporting fails params_sha256!
+    _write_lock(aux_md5_val=aux_md5, alpha=0.99)
+    write_file(repo, "analysis/ef/params.yaml", "model:\n  alpha: 0.99\n")
+    _assert_unverified_three_modes(ledger, repo, "C1", "declared_param_lock_mismatch")
+
+    # Case 3: Legacy export omitting `params_sha256`:
+    # - When params.yaml matches dvc.lock -> fails closed to `unverified` (`declared_param_unverifiable`).
+    # - When params.yaml drifts relative to dvc.lock -> still surfaces `contradiction` (`declared_param_drifted`).
+    _write_lock(aux_md5_val=aux_md5, alpha=0.05)
+    write_file(repo, "analysis/ef/params.yaml", "model:\n  alpha: 0.05\n")
+    decl_files = list((repo / ".living" / "log" / "declared-steps" / "dvc").glob("*.json"))
+    assert len(decl_files) == 1
+    doc = json.loads(decl_files[0].read_text(encoding="utf-8"))
+    for inp in doc["steps"][0]["inputs"]:
+        inp.pop("params_sha256", None)
+    decl_files[0].write_text(json.dumps(doc), encoding="utf-8")
+    _assert_unverified_three_modes(ledger, repo, "C1", "declared_param_unverifiable")
+
+    write_file(repo, "analysis/ef/params.yaml", "model:\n  alpha: 0.77\n")
+    res_legacy_drift = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    assert res_legacy_drift["claims"]["C1"]["status"] == "contradiction"
+    assert res_legacy_drift["claims"]["C1"]["contradictions"][0]["code"] == "declared_param_drifted"
+
+    # Case 4: Malformed `params_sha256` -> fails closed to `unverified` (`declared_param_unverifiable`).
+    write_file(repo, "analysis/ef/params.yaml", "model:\n  alpha: 0.05\n")
+    for inp in doc["steps"][0]["inputs"]:
+        if inp.get("hash_status") == "params-match":
+            inp["params_sha256"] = "not-a-valid-sha256"
+    decl_files[0].write_text(json.dumps(doc), encoding="utf-8")
+    _assert_unverified_three_modes(ledger, repo, "C1", "declared_param_unverifiable")
+
+
+def test_r3_p2_4_malformed_declared_warnings_degrade_without_typeerror(repo: Path) -> None:
+    """[R3-P2-4] Non-string / unhashable items in declared-step `warnings` degrade cleanly without TypeError."""
+    write_file(repo, "analysis/ef/outputs/warn_obj.csv", "a\n1\n")
+    write_file(repo, "analysis/ef/outputs/warn_str.csv", "b\n2\n")
+    step_obj = make_declared_step(
+        step_id="dvc:analysis/ef/dvc.yaml:s_obj",
+        inputs=[],
+        outputs=[make_declared_file("analysis/ef/outputs/warn_obj.csv", "a\n1\n", "matches-run")],
+    )
+    step_obj["warnings"] = [{"unhashable": 1}]
+    step_str = make_declared_step(
+        step_id="dvc:analysis/ef/dvc.yaml:s_str",
+        inputs=[],
+        outputs=[make_declared_file("analysis/ef/outputs/warn_str.csv", "b\n2\n", "matches-run")],
+    )
+    step_str["warnings"] = "not-a-list"
+    write_declared_record(repo, [step_obj, step_str])
+
+    ledger = cl.ClaimLedger(
+        claims=[
+            cl.Claim(id="C_OBJ", title="Obj warning", tables=["analysis/ef/outputs/warn_obj.csv"]),
+            cl.Claim(id="C_STR", title="Str warning", tables=["analysis/ef/outputs/warn_str.csv"]),
+        ]
+    )
+    _assert_unverified_three_modes(ledger, repo, "C_OBJ", "declared_step_malformed_warnings")
+    _assert_unverified_three_modes(ledger, repo, "C_STR", "declared_step_malformed_warnings")

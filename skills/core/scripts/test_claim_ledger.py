@@ -3347,3 +3347,110 @@ def test_codex_verification_round2_same_second_failure_value_race_and_nonblockin
             cl._read_regular_utf8(fifo_path, "ledger")
         with pytest.raises(cl.ClaimLedgerError, match="non-regular"):
             cl._sha256_file(fifo_path)
+
+
+def test_r3_p2_1_ingest_review_catches_value_file_restored_after_provenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R3-P2-1] A stale numbers.json deleted before `ingest_review` and restored either
+    (a) between `_run_provenance_verification` and `ev_cur`, or (b) mid `--clear` loop
+    after an upstream claim clears, MUST be caught by `value_file_changed_during_verification`."""
+    import os
+
+    # Case A: Delete-then-restore race on C1 between prov_cache and ev_cur (even with original mtime!)
+    repo_a, ledger_a = _basic_repo(tmp_path / "postprov")
+    ledger_a.verification = {"provenance": "no-contradictions"}
+    rel_t1 = "analysis/demo/out_cov.csv"
+    bad_sha = "0" * 64
+    stale_payload = json.dumps(
+        {
+            "values": [
+                {
+                    "key": "k_stale",
+                    "value": 999,
+                    "source": {"path": rel_t1, "sha256": bad_sha, "locator": {"row": 1}},
+                }
+            ]
+        }
+    )
+    num_a = _write(repo_a / "analysis" / "demo" / "outputs" / "numbers.json", stale_payload)
+    orig_st = num_a.stat()
+    ev0_a = cl.evaluate_ledger(ledger_a, repo_a)
+    rev_a = _write(
+        repo_a / ".living" / "outputs" / "reviews" / "r_postprov.md",
+        _valid_review(title="# Clean", snapshot=ev0_a.full_snapshot_hash, findings_body="No findings.\n"),
+    )
+    # Delete numbers.json before ingest_review so ev_pre and prov_cache both see `{}`.
+    num_a.unlink()
+
+    orig_prov = cl._run_provenance_verification
+
+    def _restore_after_prov(*args, **kwargs):
+        res_p = orig_prov(*args, **kwargs)
+        # Restore stale numbers.json with original pre-review mtime right after prov_cache finishes!
+        _write(num_a, stale_payload)
+        os.utime(num_a, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+        return res_p
+
+    monkeypatch.setattr(cl, "_run_provenance_verification", _restore_after_prov)
+    res_a = cl.ingest_review(ledger_a, rev_a, repo_a, clear_claims=["C1"])
+    assert res_a["cleared_claims"] == []
+    assert any(
+        s["claim_id"] == "C1" and "value_file_changed_during_verification" in s["reason"]
+        for s in res_a["clear_skipped"]
+    )
+    assert ledger_a.get_claim("C1").declared_state != "standing"
+    monkeypatch.undo()
+
+    # Case B: Restore mid `--clear` loop after C1 clears, before C2 clears!
+    repo_b, ledger_b = _basic_repo(tmp_path / "midloop")
+    ledger_b.accept_assumption("C2", "a1", accepted_by="Dr. Rivera")
+    ledger_b.verification = {"provenance": "no-contradictions"}
+    rel_t2 = "analysis/demo2/out_reg.csv"
+    _write(repo_b / rel_t2, "a,b\n1,2\n")
+    ledger_b.get_claim("C2").tables.append(rel_t2)
+    stale_payload_b = json.dumps(
+        {
+            "values": [
+                {
+                    "key": "k_stale",
+                    "value": 999,
+                    "source": {"path": rel_t2, "sha256": bad_sha, "locator": {"row": 1}},
+                }
+            ]
+        }
+    )
+    num_b = _write(repo_b / "analysis" / "demo2" / "outputs" / "numbers.json", stale_payload_b)
+    orig_st_b = num_b.stat()
+    ev0_b = cl.evaluate_ledger(ledger_b, repo_b)
+    ledger_b.review_snapshots[ev0_b.full_snapshot_hash] = {
+        "evidence_hashes": {cid: ev0_b.claims[cid].evidence_hash for cid in ev0_b.topo_order}
+    }
+    rev_b = _write(
+        repo_b / ".living" / "outputs" / "reviews" / "r_midloop.md",
+        _valid_review(title="# Clean", snapshot=ev0_b.full_snapshot_hash, findings_body="No findings.\n"),
+    )
+    # Delete C2's numbers.json so ev_pre, prov_cache, and initial ev_cur see `{}` for C2.
+    num_b.unlink()
+
+    orig_eval = cl.evaluate_ledger
+    eval_calls = 0
+
+    def _inject_numbers_on_loop_re_eval(*args, **kwargs):
+        nonlocal eval_calls
+        eval_calls += 1
+        # Call 1: ev_pre; Call 2: ev_cur (post-prov); Call 3: re-evaluation inside --clear loop after C1 clears!
+        if eval_calls == 3:
+            _write(num_b, stale_payload_b)
+            os.utime(num_b, ns=(orig_st_b.st_atime_ns, orig_st_b.st_mtime_ns))
+        return orig_eval(*args, **kwargs)
+
+    monkeypatch.setattr(cl, "evaluate_ledger", _inject_numbers_on_loop_re_eval)
+    res_b = cl.ingest_review(ledger_b, rev_b, repo_b, clear_claims=["C1", "C2"])
+    # C1 had no value file change and cleared; C2 MUST be blocked by value_file_changed_during_verification!
+    assert res_b["cleared_claims"] == ["C1"]
+    assert any(
+        s["claim_id"] == "C2" and "value_file_changed_during_verification" in s["reason"]
+        for s in res_b["clear_skipped"]
+    )
+    assert ledger_b.get_claim("C2").declared_state != "standing"

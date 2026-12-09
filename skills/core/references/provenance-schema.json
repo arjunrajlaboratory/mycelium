@@ -1744,6 +1744,10 @@
             "params-changed"
           ]
         },
+        "params_sha256": {
+          "$ref": "#/$defs/sha256",
+          "description": "Privacy-preserving canonical SHA-256 fingerprint of the DVC-tracked parameter key/value pairs recorded in dvc.lock for this file (never raw parameter values), binding live dvc.lock verification to the exported step."
+        },
         "tool_hash": {
           "description": "The hash the workflow tool recorded for the run: DVC's md5 (a folder's ends in .dir), or Snakemake's input sha256.",
           "type": "object",

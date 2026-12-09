@@ -2159,3 +2159,151 @@ def test_p2_6_setsid_escaped_descendant_blocks_passing_receipt(tmp_path: Path) -
         assert e2["failure_reason"] == "surviving_descendant_process"
     finally:
         _cleanup_pid(pid_file2)
+
+
+def test_r3_p1_4_unittest_ignores_stale_pyc_cache_and_runs_raw_source(tmp_path: Path) -> None:
+    """[R3-P1-4] Unittest runner compiles raw disk bytes directly (-B + dont_write_bytecode),
+    ignoring a poisoned __pycache__ .pyc whose mtime/size matches the .py file."""
+    import importlib.util
+    import py_compile
+
+    chk = _write(
+        tmp_path / "tests" / "test_pyc_poison.py",
+        "import unittest\n\n"
+        "class T(unittest.TestCase):\n"
+        "    def test_val(self):\n"
+        "        self.assertEqual(1, 1)\n",
+    )
+    # Compile the passing version into __pycache__/*.pyc
+    pyc_path = Path(importlib.util.cache_from_source(str(chk)))
+    py_compile.compile(str(chk), cfile=str(pyc_path), doraise=True)
+    assert pyc_path.is_file()
+    orig_st = chk.stat()
+
+    # Overwrite the .py file with a FAILING test of the EXACT same byte length and mtime!
+    failing_src = (
+        "import unittest\n\n"
+        "class T(unittest.TestCase):\n"
+        "    def test_val(self):\n"
+        "        self.assertEqual(1, 2)\n"
+    )
+    assert len(failing_src.encode("utf-8")) == orig_st.st_size
+    chk.write_text(failing_src, encoding="utf-8")
+    os.utime(chk, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+
+    root, ledger, c1 = _basic_repo(tmp_path, checks=["tests/test_pyc_poison.py"])
+    rec = ccr.run_claim_checks(c1, ledger, root, runner="unittest")
+    # Must execute the failing source on disk, NOT the stale passing .pyc!
+    assert rec["status"] == "failed", rec
+    e = rec["checks"][0]
+    assert e["runner"] == "unittest"
+    assert e["status"] == "failed"
+    assert e["failed_count"] == 1
+    assert e["passed_count"] == 0
+
+    # And running a clean passing unittest check creates NO __pycache__ directory at all (-B).
+    clean_root = tmp_path / "no_pyc_repo"
+    _write(
+        clean_root / "tests" / "test_clean.py",
+        "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
+    )
+    r_c, l_c, c_c = _basic_repo(clean_root, checks=["tests/test_clean.py"])
+    rec_c = ccr.run_claim_checks(c_c, l_c, r_c, runner="unittest")
+    assert rec_c["status"] == "passed", rec_c
+    assert not (clean_root / "tests" / "__pycache__").exists()
+
+
+def test_r3_p1_5_unittest_rejects_legacy_m_and_forged_substring_argv() -> None:
+    """[R3-P1-5] Unittest receipt validation requires exact ['-B', '-c', _UNITTEST_BOOTSTRAP, path]."""
+    claim = cl.Claim(id="C1", title="Claim", checks=["tests/test_u.py"])
+    eh = "sha256:" + "a" * 64
+    ch = {"tests/test_u.py": "sha256:" + "1" * 64}
+
+    valid = _valid_passing_receipt("C1", eh, ch)
+    valid["checks"][0]["runner"] = "unittest"  # type: ignore[index]
+    valid["checks"][0]["argv"] = ["python3", "-B", "-c", ccr._UNITTEST_BOOTSTRAP, "tests/test_u.py"]  # type: ignore[index]
+    assert ccr.evaluate_check_receipt(
+        claim, valid, current_evidence_hash=eh, check_hashes=ch, mode="required"
+    )["status"] == "passed"
+
+    for label, bad_argv in (
+        ("legacy_minus_m", ["python3", "-m", "unittest", "tests/test_u.py"]),
+        ("missing_minus_B", ["python3", "-c", ccr._UNITTEST_BOOTSTRAP, "tests/test_u.py"]),
+        (
+            "forged_substring_comment",
+            ["python3", "-B", "-c", "print('OK'); # " + ccr._UNITTEST_BOOTSTRAP, "tests/test_u.py"],
+        ),
+        (
+            "extra_arg",
+            ["python3", "-B", "-c", ccr._UNITTEST_BOOTSTRAP, "tests/test_u.py", "--extra"],
+        ),
+    ):
+        forged = copy.deepcopy(valid)
+        forged["checks"][0]["argv"] = bad_argv  # type: ignore[index]
+        for mode in ccr.CHECK_RECEIPT_MODES:
+            res = ccr.evaluate_check_receipt(
+                claim, forged, current_evidence_hash=eh, check_hashes=ch, mode=mode
+            )
+            assert res["status"] == "invalid", f"{label} mode={mode}: {res}"
+
+
+def test_r3_p2_2_auto_runner_probe_does_not_block_on_fifo(tmp_path: Path) -> None:
+    """[R3-P2-2] Auto-runner unittest content probe uses O_NOFOLLOW|O_NONBLOCK and never hangs on a FIFO."""
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("mkfifo not available")
+    chk = _write(
+        tmp_path / "tests" / "test_swap.py",
+        "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertTrue(True)\n",
+    )
+    root, ledger, c1 = _basic_repo(tmp_path, checks=["tests/test_swap.py"])
+
+    # Simulate a TOCTOU swap to a FIFO right before the auto unittest content probe
+    # (inside `_probe_pytest_available`, immediately preceding `cl._read_regular_utf8`)!
+    swapped = False
+
+    def _probe_false_and_swap(*args, **kwargs):
+        nonlocal swapped
+        if not swapped:
+            swapped = True
+            chk.unlink()
+            os.mkfifo(chk)
+        return False
+
+    with patch.object(ccr, "_probe_pytest_available", side_effect=_probe_false_and_swap):
+        rec = ccr.run_claim_checks(c1, ledger, root, runner="auto", timeout_s=5.0)
+    # Swapping the check file to a FIFO right before `cl._read_regular_utf8` must return promptly
+    # without blocking, fail the entry with `unreadable_check_file`, AND flag mutation.
+    assert swapped
+    assert rec["status"] in ("error", "mutated"), rec
+    assert rec["checks"][0]["status"] == "error"
+    assert "unreadable_check_file" in (rec["checks"][0]["failure_reason"] or "")
+
+
+def test_r3_p2_5_unittest_supports_package_relative_imports(tmp_path: Path) -> None:
+    """[R3-P2-5] Unittest bootstrap populates __package__ and parent packages for relative imports."""
+    _write(tmp_path / "tests" / "__init__.py", "PKG_TAG = 'root_tests'\n")
+    _write(tmp_path / "tests" / "helpers.py", "MAGIC = 42\n")
+    _write(tmp_path / "tests" / "sub" / "__init__.py", "SUB_TAG = 'sub_pkg'\n")
+    _write(
+        tmp_path / "tests" / "sub" / "test_relative.py",
+        "import unittest\n"
+        "from ..helpers import MAGIC\n"
+        "from .. import PKG_TAG\n"
+        "from . import SUB_TAG\n\n"
+        "class RelTest(unittest.TestCase):\n"
+        "    def test_imports(self):\n"
+        "        self.assertEqual(MAGIC, 42)\n"
+        "        self.assertEqual(PKG_TAG, 'root_tests')\n"
+        "        self.assertEqual(SUB_TAG, 'sub_pkg')\n",
+    )
+    root, ledger, c1 = _basic_repo(tmp_path, checks=["tests/sub/test_relative.py"])
+    rec = ccr.run_claim_checks(c1, ledger, root, runner="unittest")
+    assert rec["status"] == "passed", rec
+    e = rec["checks"][0]
+    assert e["runner"] == "unittest"
+    assert e["passed_count"] == 1
+    assert e["failed_count"] == 0
+    eh, ch = _eval_claim(ledger, root, "C1")
+    assert ccr.evaluate_check_receipt(
+        c1, rec, current_evidence_hash=eh, check_hashes=ch, mode="required"
+    )["status"] == "passed"

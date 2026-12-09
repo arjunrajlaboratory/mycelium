@@ -519,8 +519,10 @@ def test_dvc_params_files_are_inputs(repo):
     step = steps_by_name(repo, "_repository")["s"]
     entry = files(step, "inputs")["params.yaml"]
     # DVC tracks chosen keys, not the bytes: the file gets no hash, only
-    # whether the tracked values still match.
+    # whether the tracked values still match (plus a privacy-preserving
+    # canonical fingerprint of the tracked keys/values).
     assert entry["hash_status"] == "params-match" and entry["sha256"] is None
+    assert entry["params_sha256"] == eds.params_fingerprint({"lr": 0.1})
     assert "params" not in step  # values are not copied
 
 

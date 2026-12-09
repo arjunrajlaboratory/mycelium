@@ -100,19 +100,81 @@ _REQUIRED_CHECK_ENTRY_KEYS = (
     "skipped_count",
 )
 
-# Pure-stdlib unittest bootstrap that loads ONLY the exact target file path
-# (preventing sys.path/module-name import collisions) and requires testsRun > 0.
-_UNITTEST_BOOTSTRAP = (
-    "import importlib.util, os, sys, unittest; "
-    "p = os.path.abspath(sys.argv[1]); "
-    "spec = importlib.util.spec_from_file_location('_mycelium_check_target', p); "
-    "assert spec is not None and spec.loader is not None, f'cannot load {p}'; "
-    "mod = importlib.util.module_from_spec(spec); "
-    "sys.modules['_mycelium_check_target'] = mod; "
-    "spec.loader.exec_module(mod); "
-    "suite = unittest.defaultTestLoader.loadTestsFromModule(mod); "
-    "res = unittest.TextTestRunner(verbosity=2).run(suite); "
-    "sys.exit(0 if (res.wasSuccessful() and res.testsRun > 0) else 1)"
+# Pure-stdlib unittest bootstrap that compiles ONLY the exact raw source bytes
+# from disk (bypassing .pyc bytecode caches and sys.path/module-name collisions),
+# verifies the SHA-256 against MYCELIUM_EXPECTED_CHECK_SHA256 when set, supports
+# package-relative imports when nested under repo __init__.py packages, and
+# requires testsRun > 0.
+_UNITTEST_BOOTSTRAP = "\n".join(
+    [
+        "import hashlib, os, stat, sys, types, unittest",
+        "sys.dont_write_bytecode = True",
+        "def _read_reg(path):",
+        "    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)",
+        "    fd = os.open(path, flags)",
+        "    try:",
+        "        if not stat.S_ISREG(os.fstat(fd).st_mode):",
+        "            raise RuntimeError('non-regular check source: ' + path)",
+        "        with os.fdopen(fd, 'rb') as fh:",
+        "            fd = -1",
+        "            return fh.read()",
+        "    finally:",
+        "        if fd >= 0:",
+        "            os.close(fd)",
+        "p = os.path.abspath(sys.argv[1])",
+        "src = _read_reg(p)",
+        "exp = os.environ.get('MYCELIUM_EXPECTED_CHECK_SHA256')",
+        "if exp and hashlib.sha256(src).hexdigest() != exp:",
+        "    raise RuntimeError('check source changed before exec')",
+        "root = os.path.abspath(os.getcwd())",
+        "is_init = os.path.basename(p) == '__init__.py'",
+        "pkg_dirs = []",
+        "cur = os.path.dirname(os.path.dirname(p)) if is_init else os.path.dirname(p)",
+        "while cur != root and cur.startswith(root + os.sep) and os.path.isfile(os.path.join(cur, '__init__.py')):",
+        "    pkg_dirs.append(cur)",
+        "    parent = os.path.dirname(cur)",
+        "    if parent == cur:",
+        "        break",
+        "    cur = parent",
+        "pkg_dirs.reverse()",
+        "if pkg_dirs:",
+        "    if cur not in sys.path:",
+        "        sys.path.insert(0, cur)",
+        "    parts = []",
+        "    for d in pkg_dirs:",
+        "        parts.append(os.path.basename(d))",
+        "        qname = '.'.join(parts)",
+        "        init_p = os.path.join(d, '__init__.py')",
+        "        if qname not in sys.modules or getattr(sys.modules[qname], '__file__', None) != init_p:",
+        "            pkg = types.ModuleType(qname)",
+        "            pkg.__file__ = init_p",
+        "            pkg.__path__ = [d]",
+        "            pkg.__package__ = qname",
+        "            sys.modules[qname] = pkg",
+        "            exec(compile(_read_reg(init_p), init_p, 'exec'), pkg.__dict__)",
+        "    pkg_name = '.'.join(parts)",
+        "    stem = os.path.splitext(os.path.basename(p))[0]",
+        "    mod_name = pkg_name + '.' + os.path.basename(os.path.dirname(p)) if is_init else pkg_name + '.' + stem",
+        "    if is_init:",
+        "        pkg_name = mod_name",
+        "else:",
+        "    if is_init and os.path.dirname(p) != root:",
+        "        pkg_name = os.path.basename(os.path.dirname(p))",
+        "        mod_name = pkg_name",
+        "    else:",
+        "        pkg_name = ''",
+        "        mod_name = '_mycelium_check_target'",
+        "mod = types.ModuleType(mod_name)",
+        "mod.__file__ = p",
+        "mod.__package__ = pkg_name",
+        "if is_init:",
+        "    mod.__path__ = [os.path.dirname(p)]",
+        "sys.modules[mod_name] = mod",
+        "exec(compile(src, p, 'exec'), mod.__dict__)",
+        "suite = unittest.defaultTestLoader.loadTestsFromModule(mod)",
+        "res = unittest.TextTestRunner(verbosity=2).run(suite)",
+        "sys.exit(0 if (res.wasSuccessful() and res.testsRun > 0) else 1)",
+    ]
 )
 
 
@@ -810,9 +872,15 @@ def _execute_single_check(
                     used_runner = "pytest"
                 else:
                     try:
-                        text = abs_check.read_text(encoding="utf-8", errors="replace")
-                    except OSError:
-                        text = ""
+                        text = cl._read_regular_utf8(abs_check, "check", errors="replace")
+                    except cl.ClaimLedgerError as exc:
+                        return _error_check_entry(
+                            check_rel,
+                            sha256=None,
+                            used_runner=None,
+                            failure_reason=f"unreadable_check_file:{exc}",
+                            duration_ms=int(round((time.monotonic() - t0) * 1000)),
+                        )
                     if _UNITTEST_MENTION_RE.search(text):
                         used_runner = "unittest"
                     else:
@@ -916,8 +984,9 @@ def _execute_single_check(
                 check_rel,
             ]
         elif used_runner == "unittest":
-            real_argv = [exec_exe, "-c", _UNITTEST_BOOTSTRAP, rel_target]
-            stored_argv = [exe_label, "-c", _UNITTEST_BOOTSTRAP, check_rel]
+            check_env["MYCELIUM_EXPECTED_CHECK_SHA256"] = check_sha256.removeprefix("sha256:")
+            real_argv = [exec_exe, "-B", "-c", _UNITTEST_BOOTSTRAP, rel_target]
+            stored_argv = [exe_label, "-B", "-c", _UNITTEST_BOOTSTRAP, check_rel]
         elif used_runner == "python":
             real_argv = [exec_exe, str(abs_check)]
             stored_argv = [exe_label, check_rel]
@@ -1242,18 +1311,12 @@ def _argv_targets_path(runner: str, argv: list[str], path: str) -> bool:
             return False
         return i == len(opt_args)
     if runner == "unittest":
-        if (
-            len(argv) == 4
-            and argv[1] == "-c"
-            and "unittest" in argv[2]
-            and "spec_from_file_location" in argv[2]
-        ):
-            return True
-        if argv[1:3] == ["-m", "unittest"] and (
-            len(argv) == 4 or (len(argv) == 5 and argv[3] == "--")
-        ):
-            return True
-        return False
+        return (
+            len(argv) == 5
+            and argv[1:3] == ["-B", "-c"]
+            and argv[3] == _UNITTEST_BOOTSTRAP
+            and argv[4] == path
+        )
     return False
 
 

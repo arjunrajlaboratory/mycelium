@@ -41,8 +41,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `stop-backfill` `script_sha256_origin`), strictly separating `verified`
     (sole isolated single-stage observed write with pre-run-proven matching
     `script_sha256` or tool-verified Snakemake/DVC `matches-run` whose
-    `matches-run` inputs and lock-bound `params-match` parameters still match
-    live on disk, plus fresh linked values), `unverified` (incomplete/lossy
+    `matches-run` inputs and lock-bound `params-match` parameters (verified via
+    canonical `params_sha256` fingerprints plus full `dvc.lock` out/dep matching)
+    still match live on disk, plus fresh linked values), `unverified` (incomplete/lossy
     observations, compound/truncated/unproven-redacted shell calls, `hook-post`
     or `stop-backfill` or legacy script digests, overlaps, `at-export` /
     `declared-at-export`), and `contradiction` (proven drift: `stale-value`,

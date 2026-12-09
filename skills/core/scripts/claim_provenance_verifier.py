@@ -792,6 +792,7 @@ def _split_isolated_stages(
     n = len(bash_cmd)
     i = 0
     quote: str | None = None
+    at_word_start = True
     stage_start = 0
     stages: list[str] = []
     ended_by_comment = False
@@ -801,16 +802,22 @@ def _split_isolated_stages(
         if quote is None:
             if c in ("\n", "\r"):
                 return None
+            if c in (" ", "\t"):
+                at_word_start = True
+                i += 1
+                continue
             if c == "\\":
                 if i + 1 >= n or bash_cmd[i + 1] in ("\n", "\r"):
                     return None
+                at_word_start = False
                 i += 2
                 continue
             if c in ("'", '"'):
                 quote = c
+                at_word_start = False
                 i += 1
                 continue
-            if c == "#" and (i == 0 or bash_cmd[i - 1] in " \t"):
+            if c == "#" and at_word_start:
                 # Comment runs to end of line; reject if a newline follows.
                 if "\n" in bash_cmd[i:] or "\r" in bash_cmd[i:]:
                     return None
@@ -821,6 +828,7 @@ def _split_isolated_stages(
                 if allow_placeholders:
                     ph = _match_redact_placeholder(bash_cmd, i)
                     if ph is not None:
+                        at_word_start = False
                         i += len(ph)
                         continue
                 return None
@@ -831,8 +839,10 @@ def _split_isolated_stages(
                     return None
                 if i + 1 < n and bash_cmd[i + 1] == "'":
                     quote = "$'"
+                    at_word_start = False
                     i += 2
                     continue
+                at_word_start = False
                 i += 1
                 continue
             if c in ("`", "(", ")", "{", "}", "|", ";"):
@@ -844,8 +854,10 @@ def _split_isolated_stages(
                     stages.append(bash_cmd[stage_start:i])
                     i += 2
                     stage_start = i
+                    at_word_start = True
                     continue
                 return None
+            at_word_start = False
             i += 1
         elif quote == "'":
             if c == "'":
@@ -1579,14 +1591,19 @@ def _declared_contribution_from_doc(
         malformed_outputs = not isinstance(raw_out_list, list) or any(
             not isinstance(rec, dict) for rec in raw_out_list
         )
+        raw_warnings = step.get("warnings")
+        malformed_warnings = raw_warnings is not None and (
+            not isinstance(raw_warnings, list)
+            or any(not isinstance(w, str) for w in raw_warnings)
+        )
         raw_step_copy = {
             "event_id": ident,
             "step_id": step["step_id"],
             "tool": text(step.get("tool")),
             "step": text(step.get("step")),
             "workflow_file": text(step.get("workflow_file")),
-            "warnings": list(step.get("warnings") or [])
-            if isinstance(step.get("warnings"), list)
+            "warnings": [w for w in raw_warnings if isinstance(w, str)]
+            if isinstance(raw_warnings, list)
             else [],
             "inputs": [dict(rec) if isinstance(rec, dict) else rec for rec in raw_in_list]
             if isinstance(raw_in_list, list)
@@ -1596,6 +1613,7 @@ def _declared_contribution_from_doc(
             else None,
             "malformed_inputs": malformed_inputs,
             "malformed_outputs": malformed_outputs,
+            "malformed_warnings": malformed_warnings,
             "conflict": False,
         }
         prior = raw_steps_out.get(ident)
@@ -2343,7 +2361,7 @@ def _normalize_tool_hash(raw: Any) -> dict[str, str] | None:
 
 def _verify_dvc_params_live(
     raw_step: dict[str, Any],
-    param_path_raw: str,
+    param_input: dict[str, Any],
     table_rel: str,
     repo_root: Path,
     hash_cache: _FileHashCache,
@@ -2353,11 +2371,12 @@ def _verify_dvc_params_live(
 
     Before trusting ``dvc.lock``'s ``stages[step_name]["params"]``, proves that ``dvc.lock``
     belongs to the EXACT same run as ``raw_step`` and the live bytes of ``table_rel`` on disk:
-      1. ``dvc.lock``'s ``outs`` entry framing to ``table_rel`` has a comparable lock hash
-         EXACTLY matching ``raw_step["outputs"]``'s ``tool_hash`` for ``table_rel`` AND
-         matching ``table_rel``'s live computed hash on disk.
-      2. ``dvc.lock``'s ``deps`` hash entries EXACTLY match ``raw_step["inputs"]``'s non-param
+      1. ALL ``dvc.lock`` ``outs`` entries EXACTLY match ALL ``raw_step["outputs"]`` ``tool_hash``
+         entries, AND ``norm_table``'s live computed hash on disk matches ``dvc.lock``.
+      2. ALL ``dvc.lock`` ``deps`` hash entries EXACTLY match ``raw_step["inputs"]``'s non-param
          ``tool_hash`` entries.
+      3. ``dvc.lock``'s tracked parameter dict for ``param_input["path"]`` matches the exported
+         ``params_sha256`` canonical fingerprint (binding the lock's parameter values to the export).
 
     Returns ``(verdict, reason, code)`` where ``verdict`` is ``"verified"``, ``"drifted"``,
     or ``"unverifiable"``.
@@ -2366,10 +2385,16 @@ def _verify_dvc_params_live(
         return "unverifiable", "non-dvc-params-match", "declared_param_unverifiable"
     norm_wf = _normalize_repo_rel_posix(raw_step.get("workflow_file"))
     step_name = raw_step.get("step")
+    param_path_raw = str(param_input.get("path") or "")
     norm_param = _normalize_repo_rel_posix(param_path_raw)
     norm_table = _normalize_repo_rel_posix(table_rel)
     if not norm_wf or not isinstance(step_name, str) or not step_name or not norm_param or not norm_table:
         return "unverifiable", "missing-workflow-metadata", "declared_param_unverifiable"
+
+    has_params_fp = "params_sha256" in param_input and param_input.get("params_sha256") is not None
+    exp_params_sha256 = _normalize_sha256(param_input.get("params_sha256"))
+    if has_params_fp and exp_params_sha256 is None:
+        return "unverifiable", "declared-param-fingerprint-invalid", "declared_param_unverifiable"
 
     loader = eds._yaml_loader()
     if loader is None:
@@ -2412,40 +2437,51 @@ def _verify_dvc_params_live(
         if posixpath.isabs(base) or base == ".." or base.startswith("../"):
             return "unverifiable", "wdir-outside-repository", "declared_param_unverifiable"
 
-    # R2-P1-3 Check 1: bind dvc.lock's output entry for `norm_table` to BOTH the exported step's
-    # `outputs` `tool_hash` AND `norm_table`'s live computed hash on disk.
+    # Check 1 (R3-P1-3): bind ALL dvc.lock `outs` to ALL exported `outputs` `tool_hash` entries,
+    # AND bind `norm_table` to its live computed hash on disk.
     raw_outputs = raw_step.get("outputs")
-    if not isinstance(raw_outputs, list):
+    if not isinstance(raw_outputs, list) or not raw_outputs:
         return "unverifiable", "exported-outputs-invalid", "declared_param_lock_mismatch"
-    exp_out_matches = [
-        o
-        for o in raw_outputs
-        if isinstance(o, dict) and _normalize_repo_rel_posix(o.get("path")) == norm_table
-    ]
-    if len(exp_out_matches) != 1:
+    exp_outs: dict[str, dict[str, str]] = {}
+    for o in raw_outputs:
+        if not isinstance(o, dict):
+            return "unverifiable", "exported-output-malformed", "declared_param_lock_mismatch"
+        out_rel = _normalize_repo_rel_posix(o.get("path"))
+        out_hash = _normalize_tool_hash(o.get("tool_hash"))
+        if out_rel is None or out_hash is None:
+            return "unverifiable", "exported-output-missing-tool-hash", "declared_param_lock_mismatch"
+        if out_rel in exp_outs and exp_outs[out_rel] != out_hash:
+            return "unverifiable", "exported-output-duplicate", "declared_param_lock_mismatch"
+        exp_outs[out_rel] = out_hash
+    if norm_table not in exp_outs:
         return "unverifiable", "exported-output-missing", "declared_param_lock_mismatch"
-    exp_out_hash = _normalize_tool_hash(exp_out_matches[0].get("tool_hash"))
-    if exp_out_hash is None:
-        return "unverifiable", "exported-output-missing-tool-hash", "declared_param_lock_mismatch"
 
-    lock_outs = lock_stage.get("outs")
-    if not isinstance(lock_outs, list) or not lock_outs:
+    lock_outs_raw = lock_stage.get("outs")
+    if not isinstance(lock_outs_raw, list) or not lock_outs_raw:
         return "unverifiable", "dvc-lock-outs-missing", "declared_param_lock_mismatch"
-    lock_out_matches: list[dict[str, Any]] = []
-    for item in lock_outs:
+    lock_outs: dict[str, dict[str, str]] = {}
+    table_is_dir = False
+    for item in lock_outs_raw:
         if not isinstance(item, dict) or not isinstance(item.get("path"), str):
-            continue
+            return "unverifiable", "dvc-lock-out-invalid", "declared_param_lock_mismatch"
         out_rel, out_err = _safe_repo_path(repo_root, base, item["path"])
-        if out_err is None and out_rel == norm_table:
-            lock_out_matches.append(item)
-    if len(lock_out_matches) != 1:
-        return "unverifiable", "dvc-lock-output-missing", "declared_param_lock_mismatch"
-    lock_out_hash, lock_out_comparable, lock_out_is_dir = _dvc_lock_item_hash(lock_out_matches[0])
-    if lock_out_is_dir or not lock_out_comparable or lock_out_hash is None:
-        return "unverifiable", "dvc-lock-output-hash-uncomparable", "declared_param_lock_mismatch"
-    if lock_out_hash != exp_out_hash:
-        return "unverifiable", "dvc-lock-output-mismatch", "declared_param_lock_mismatch"
+        if out_err is not None or out_rel is None:
+            return "unverifiable", f"dvc-lock-out-{out_err or 'invalid'}", "declared_param_lock_mismatch"
+        out_hash, out_comparable, out_is_dir = _dvc_lock_item_hash(item)
+        if out_hash is None or not out_comparable:
+            return "unverifiable", "dvc-lock-output-hash-uncomparable", "declared_param_lock_mismatch"
+        if out_rel == norm_table and out_is_dir:
+            table_is_dir = True
+        if out_rel in lock_outs and lock_outs[out_rel] != out_hash:
+            return "unverifiable", "dvc-lock-output-duplicate", "declared_param_lock_mismatch"
+        lock_outs[out_rel] = out_hash
 
+    if table_is_dir or norm_table not in lock_outs:
+        return "unverifiable", "dvc-lock-output-missing", "declared_param_lock_mismatch"
+    if lock_outs != exp_outs:
+        return "unverifiable", "dvc-lock-outputs-mismatch", "declared_param_lock_mismatch"
+
+    lock_out_hash = lock_outs[norm_table]
     algo, expected_lock_digest = next(iter(lock_out_hash.items()))
     if algo not in ("md5", "sha256"):
         return "unverifiable", f"dvc-lock-unsupported-algo:{algo}", "declared_param_lock_mismatch"
@@ -2463,7 +2499,7 @@ def _verify_dvc_params_live(
     if live_digest.lower() != expected_lock_digest.lower():
         return "drifted", "dvc-lock-output-drifted", "declared_output_drifted"
 
-    # R2-P1-3 Check 2: verify dvc.lock's `deps` hashes match the exported step's non-param `inputs`.
+    # Check 2: verify dvc.lock's `deps` hashes match the exported step's non-param `inputs`.
     raw_lock_deps = lock_stage.get("deps")
     if raw_lock_deps is not None and not isinstance(raw_lock_deps, list):
         return "unverifiable", "dvc-lock-deps-invalid", "declared_param_lock_mismatch"
@@ -2502,20 +2538,24 @@ def _verify_dvc_params_live(
         return "unverifiable", "dvc-lock-deps-mismatch", "declared_param_lock_mismatch"
 
     # Match the parameter file entry in dvc.lock via symlink-safe wdir framing.
-    tracked: Any = None
-    found_key = False
+    tracked_matches: list[Any] = []
     for params_key, tracked_val in lock_params.items():
         if not isinstance(params_key, str):
-            continue
+            return "unverifiable", "dvc-lock-param-key-invalid", "declared_param_unverifiable"
         resolved_rel, res_err = _safe_repo_path(repo_root, base, params_key)
         if res_err is None and resolved_rel == norm_param:
-            tracked = tracked_val
-            found_key = True
-            break
-    if not found_key or not isinstance(tracked, dict):
+            tracked_matches.append(tracked_val)
+    if len(tracked_matches) != 1 or not isinstance(tracked_matches[0], dict):
         return "unverifiable", "dvc-lock-param-file-missing", "declared_param_unverifiable"
+    tracked = tracked_matches[0]
 
-    # Check parameter file on disk right now.
+    # Check 3 (R3-P1-3): bind dvc.lock's tracked params to the exported params_sha256 fingerprint.
+    actual_params_sha256 = eds.params_fingerprint(tracked)
+    if exp_params_sha256 is not None and actual_params_sha256 != exp_params_sha256:
+        return "unverifiable", "dvc-lock-params-fingerprint-mismatch", "declared_param_lock_mismatch"
+
+    # Check parameter file on disk right now (even for legacy exports without params_sha256,
+    # so genuine parameter drift still surfaces as a contradiction).
     param_doc, param_err = _load_yaml_safe_cached(norm_param, repo_root, loader, yaml_cache)
     if param_err == "missing":
         return "drifted", "params-file-missing", "declared_param_drifted"
@@ -2528,6 +2568,9 @@ def _verify_dvc_params_live(
         actual = eds._lookup(param_doc, key)
         if actual is eds._MISSING or not _param_values_equal(actual, expected):
             return "drifted", f"param-changed:{key}", "declared_param_drifted"
+
+    if exp_params_sha256 is None:
+        return "unverifiable", "declared-param-fingerprint-absent", "declared_param_unverifiable"
     return "verified", None, None
 
 
@@ -2570,11 +2613,18 @@ def _check_declared_step_inputs(
         })
         return drifted, unverified
 
+    if raw_step.get("malformed_warnings"):
+        unverified.append({
+            "path": str(raw_step.get("workflow_file") or step_event_id),
+            "hash_status": "malformed-warnings",
+            "code": "declared_step_malformed_warnings",
+        })
+
     for warning in raw_step.get("warnings") or []:
-        if warning in _DECLARED_STEP_BLOCKING_WARNINGS:
+        if isinstance(warning, str) and warning in _DECLARED_STEP_BLOCKING_WARNINGS:
             unverified.append({
                 "path": str(raw_step.get("workflow_file") or step_event_id),
-                "hash_status": str(warning),
+                "hash_status": warning,
                 "code": "declared_input_unverified",
             })
 
@@ -2617,7 +2667,7 @@ def _check_declared_step_inputs(
 
         if status == "params-match":
             p_verdict, p_reason, p_code = _verify_dvc_params_live(
-                raw_step, rpath, table_rel, repo_root, hash_cache, yaml_cache
+                raw_step, inp, table_rel, repo_root, hash_cache, yaml_cache
             )
             if p_verdict == "drifted":
                 drifted.append({
