@@ -2356,13 +2356,37 @@ def _load_yaml_safe_cached(
     return res
 
 
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+
+
+def _is_valid_tool_digest(algo: str, digest: str) -> bool:
+    """Validate hexadecimal syntax and algorithm-specific length (plus `.dir` for DVC dirs)."""
+    if algo == "md5":
+        body = digest[:-4] if digest.endswith(".dir") else digest
+        return len(body) == 32 and all(ch in _HEX_CHARS for ch in body)
+    if algo == "sha256":
+        body = digest[:-4] if digest.endswith(".dir") else digest
+        return len(body) == 64 and all(ch in _HEX_CHARS for ch in body)
+    return False
+
+
+def _is_snakemake_workflow_script(path: str | None) -> bool:
+    """Return True if ``path`` names a Snakefile or `.smk` workflow script."""
+    if not isinstance(path, str) or not path:
+        return False
+    base = posixpath.basename(path)
+    return base.lower() == "snakefile" or base.lower().endswith(".smk")
+
+
 def _dvc_lock_item_hash(item: dict[str, Any]) -> tuple[dict[str, str] | None, bool, bool]:
     """Extract ``(tool_hash, comparable, is_dir)`` from a ``dvc.lock`` dep/out entry."""
     tool_hash, comparable, is_dir = eds._lock_hash(item)
     if tool_hash is not None:
-        return tool_hash, comparable, is_dir
+        if all(_is_valid_tool_digest(k, v) for k, v in tool_hash.items()):
+            return tool_hash, comparable, is_dir
+        return None, True, False
     sha = item.get("sha256")
-    if isinstance(sha, str) and sha:
+    if isinstance(sha, str) and _is_valid_tool_digest("sha256", sha):
         if sha.endswith(".dir"):
             return {"sha256": sha}, True, True
         return {"sha256": sha}, item.get("hash") in (None, "sha256"), False
@@ -2376,6 +2400,8 @@ def _normalize_tool_hash(raw: Any) -> dict[str, str] | None:
     out: dict[str, str] = {}
     for k, v in raw.items():
         if not isinstance(k, str) or not k or not isinstance(v, str) or not v:
+            return None
+        if k in ("md5", "sha256") and not _is_valid_tool_digest(k, v):
             return None
         out[k] = v
     return out
@@ -3229,6 +3255,22 @@ def _check_declared_step_inputs(
                         "disk_sha256": cur_sha,
                     })
                     continue
+                # [R13-P2-2] For Snakemake inputs with a persisted `not_after_mtime`, re-check
+                # live mtime alongside content digest so post-export mtime drift is caught live.
+                not_after_mtime = inp.get("not_after_mtime")
+                if isinstance(not_after_mtime, (int, float)) and not isinstance(not_after_mtime, bool):
+                    _msha, live_ident, m_err, _ = hash_cache.digest_with_identity_contained(
+                        norm_path, repo_root, algo="sha256"
+                    )
+                    if m_err is None and live_ident is not None:
+                        live_mtime = live_ident["mtime_ns"] / 1_000_000_000.0
+                        if live_mtime > float(not_after_mtime) + eds._MTIME_SLACK:
+                            drifted.append({
+                                "path": norm_path,
+                                "hash_status": "mtime-changed-on-disk",
+                                "code": "declared_input_drifted",
+                            })
+                            continue
                 if status == "matches-run":
                     # Live disk sha256 matches tool-verified matches-run digest!
                     continue
@@ -3747,6 +3789,37 @@ def _evaluate_joined_declared_steps(
         )
         step_wf = _canonical_repo_rel(raw_wf, root_real)
         if canon_script_rel is None or step_wf is None or canon_script_rel != step_wf:
+            # [R13-P2-3] Snakemake metadata often leaves `workflow_file: null`; when an observed
+            # Snakemake workflow script matches a Snakemake declared step on output bytes, still
+            # check its declared inputs for confirmed drift before granting script-only verification.
+            if (
+                step_wf is None
+                and isinstance(raw_step, dict)
+                and raw_step.get("tool") == "snakemake"
+                and _is_snakemake_workflow_script(canon_script_rel)
+                and isinstance(step_id, str)
+            ):
+                dr_smk, _uv_smk = _check_declared_step_inputs(
+                    step_id,
+                    table_rel=table_rel,
+                    declared_steps_meta=declared_steps_meta,
+                    repo_root=repo_root,
+                    hash_cache=hash_cache,
+                    yaml_cache=yaml_cache,
+                )
+                if dr_smk:
+                    primary_code = dr_smk[0].get("code") or "declared_input_drifted"
+                    parts = ", ".join(f"{d['path']} ({d['hash_status']})" for d in dr_smk)
+                    return {
+                        "verdict": "contradiction",
+                        "code": primary_code,
+                        "message": (
+                            f"declared step {step_id} producing {table_rel} has drifted "
+                            f"inputs/params: {parts}"
+                        ),
+                        "declared_step": step_id,
+                        "drifted_inputs": dr_smk,
+                    }
             workflow_mismatches.append(f"{step_id or '?'} ({step_wf or '?'})")
             continue
 
@@ -3939,7 +4012,12 @@ def _collect_restored_declared_steps_for_observed(
     for sid, raw_step in declared_steps_meta.items():
         if sid in existing_ids or sid in seen_candidates or not isinstance(raw_step, dict):
             continue
-        if _canonical_repo_rel(raw_step.get("workflow_file"), root_real) == canon_ev_script:
+        raw_step_wf = _canonical_repo_rel(raw_step.get("workflow_file"), root_real)
+        if raw_step_wf == canon_ev_script or (
+            raw_step_wf is None
+            and raw_step.get("tool") == "snakemake"
+            and _is_snakemake_workflow_script(canon_ev_script)
+        ):
             seen_candidates.add(sid)
             candidate_step_ids.append(sid)
 
@@ -3953,7 +4031,12 @@ def _collect_restored_declared_steps_for_observed(
         ):
             continue
         step_wf = _canonical_repo_rel(raw_step.get("workflow_file"), root_real)
-        if step_wf != canon_ev_script:
+        is_snakemake_null_wf = (
+            step_wf is None
+            and raw_step.get("tool") == "snakemake"
+            and _is_snakemake_workflow_script(canon_ev_script)
+        )
+        if step_wf != canon_ev_script and not is_snakemake_null_wf:
             continue
         matching_outs = [
             ro
@@ -4636,9 +4719,9 @@ def _verify_table(
             if contradictions:
                 pass
             elif has_matching_at_export:
-                # [R12-P2-1] Even when the workflow output is only `declared-at-export` (e.g., normal
-                # Snakemake output), still verify the step's declared inputs so confirmed input
-                # drift (content or `not_after_mtime`) surfaces as a contradiction!
+                # [R12-P2-1 + R13-P2-2] Even when the workflow output is only `declared-at-export`
+                # (e.g., normal Snakemake output), verify the step's declared inputs AND any
+                # persisted `expected_mtime` on the output so confirmed drift surfaces live!
                 matching_at_export = [
                     dw
                     for dw in declared_writes
@@ -4653,6 +4736,35 @@ def _verify_table(
                         if isinstance(e, dict) and isinstance(e.get("event_id"), str)
                     ]
                     for sid in step_ids:
+                        raw_step_ae = declared_steps_meta.get(sid)
+                        if (
+                            isinstance(raw_step_ae, dict)
+                            and not raw_step_ae.get("conflict")
+                            and isinstance(raw_step_ae.get("outputs"), list)
+                        ):
+                            for ro in raw_step_ae["outputs"]:
+                                if (
+                                    isinstance(ro, dict)
+                                    and _canonical_repo_rel(ro.get("path"), root_real) == canonical_path
+                                ):
+                                    exp_m = ro.get("expected_mtime")
+                                    if isinstance(exp_m, (int, float)) and not isinstance(exp_m, bool):
+                                        live_out_mtime = disk_identity["mtime_ns"] / 1_000_000_000.0
+                                        if abs(live_out_mtime - float(exp_m)) > eds._MTIME_SLACK:
+                                            contradictions.append(
+                                                _issue(
+                                                    "contradiction",
+                                                    "declared_output_drifted",
+                                                    norm_table,
+                                                    (
+                                                        f"declared workflow output {norm_table} ({sid}) "
+                                                        "mtime changed on disk relative to expected_mtime"
+                                                    ),
+                                                    declared_step=sid,
+                                                    hash_status="mtime-changed-on-disk",
+                                                )
+                                            )
+                                    break
                         dr_ae, _uv_ae = _check_declared_step_inputs(
                             sid,
                             table_rel=canonical_path,
@@ -4724,15 +4836,9 @@ def _verify_table(
                 unverified.append(
                     _issue("unverified", code, norm_table, msg, reasons=reasons or None)
                 )
-            elif inferred_writes:
-                msg = (
-                    f"table {norm_table} has only inferred (unobserved) manifest writes; "
-                    "filesystem observation is absent"
-                )
-                unverified.append(_issue("unverified", "inferred_write_only", norm_table, msg))
             else:
-                # [R12-P3-1] Preserve `declared_output_malformed` diagnostic on standalone tables
-                # when a declared step references this canonical path with a non-string `hash_status`.
+                # [R12-P3-1 + R13-P3-1] Preserve `declared_output_malformed` diagnostic before
+                # falling back to `inferred_write_only` / `no_observations` / `no_recorded_write`.
                 malformed_standalone_steps = [
                     sid
                     for sid, raw_s in declared_steps_meta.items()
@@ -4759,6 +4865,12 @@ def _verify_table(
                             declared_step=sid0,
                         )
                     )
+                elif inferred_writes:
+                    msg = (
+                        f"table {norm_table} has only inferred (unobserved) manifest writes; "
+                        "filesystem observation is absent"
+                    )
+                    unverified.append(_issue("unverified", "inferred_write_only", norm_table, msg))
                 else:
                     rec = q.get("record") or {}
                     rec_reasons = rec.get("reasons") or []

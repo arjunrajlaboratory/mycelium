@@ -9449,35 +9449,205 @@ def _tokenize_isolation_stage(stage: str) -> list[tuple[str, bool]] | None:
     return tokens
 
 
-def _is_plain_cd_isolation_stage(stage: str) -> bool:
-    """Return True iff ``stage`` is a plain ``cd [-P|-L] [--] <single_target>``."""
+_EXPLICIT_UNSAFE_STARTUP_ENV_VARS = frozenset({
+    "BASH_ENV",
+    "ENV",
+    "ZDOTDIR",
+    "CDPATH",
+    "BASHOPTS",
+    "SHELLOPTS",
+    "IFS",
+    "FPATH",
+    "PYTHONSTARTUP",
+    "PYTHONINSPECT",
+    "R_PROFILE",
+    "R_PROFILE_USER",
+    "R_ENVIRON",
+    "R_ENVIRON_USER",
+    "LD_PRELOAD",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+})
+_SHELL_STARTUP_ENV_BY_CMD: dict[str, tuple[str, ...]] = {
+    "bash": ("BASH_ENV", "ENV", "BASHOPTS", "SHELLOPTS", "CDPATH"),
+    "sh": ("ENV", "BASH_ENV", "SHELLOPTS", "CDPATH"),
+    "dash": ("ENV", "CDPATH"),
+    "ksh": ("ENV", "FPATH", "CDPATH"),
+    "zsh": ("ZDOTDIR", "FPATH", "CDPATH"),
+    "R": ("R_PROFILE", "R_PROFILE_USER", "R_ENVIRON", "R_ENVIRON_USER"),
+    "Rscript": ("R_PROFILE", "R_PROFILE_USER", "R_ENVIRON", "R_ENVIRON_USER"),
+}
+
+
+def _parse_cd_isolation_stage(stage: str) -> tuple[bool, bool, str | None]:
+    """Return ``(is_plain_cd, is_physical, target_token)`` for a ``cd`` stage."""
     tokens = _tokenize_isolation_stage(stage)
     if not tokens:
-        return False
+        return False, False, None
     first_word, first_special = tokens[0]
     if first_word != "cd" or first_special:
-        return False
+        return False, False, None
     seen_ddash = False
+    is_physical = False
     targets: list[str] = []
     for tok, special in tokens[1:]:
         if not seen_ddash and not special:
             if tok == "--":
                 seen_ddash = True
                 continue
-            if tok in ("-P", "-L"):
+            if tok == "-P":
+                is_physical = True
+                continue
+            if tok == "-L":
+                is_physical = False
                 continue
             if tok.startswith("-"):
-                return False
+                return False, False, None
         if not tok:
-            return False
+            return False, False, None
         targets.append(tok)
-    return len(targets) == 1
+    if len(targets) != 1:
+        return False, False, None
+    return True, is_physical, targets[0]
 
 
-def _is_simple_non_eval_stage(stage: str) -> bool:
-    """Return True iff ``stage`` tokenizes to a non-empty simple command (not eval / shell -c)."""
+def _is_plain_cd_isolation_stage(stage: str) -> bool:
+    """Return True iff ``stage`` is a plain ``cd [-P|-L] [--] <single_target>``."""
+    is_plain, _is_phys, _target = _parse_cd_isolation_stage(stage)
+    return is_plain
+
+
+def _cd_target_is_proof_safe(
+    is_physical: bool,
+    target_tok: str,
+    base_cwd: Path,
+    root_real: str,
+) -> bool:
+    """Return True iff a ``cd`` target is non-physical, free of ``..``, and symlink-free inside repo."""
+    if is_physical or not target_tok or ".." in Path(target_tok).parts:
+        return False
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import io_observer
+
+    uncollapsed = target_tok if os.path.isabs(target_tok) else str(base_cwd / target_tok)
+    rel, _reason = io_observer.repo_relative_unfollowed(uncollapsed, root_real)
+    return rel is not None
+
+
+def _stage_has_unsafe_startup_env(
+    tokens: list[tuple[str, bool]],
+    *,
+    has_cd: bool = False,
+    inherited_env: dict[str, str] | None = None,
+) -> bool:
+    """Return True if explicit or inherited startup settings can execute unmodeled code."""
+    env_map = os.environ if inherited_env is None else inherited_env
+    idx = 0
+    unset_vars: set[str] = set()
+    explicit_vars: dict[str, str] = {}
+
+    def _consume_assignments(start: int) -> int:
+        pos = start
+        while pos < len(tokens):
+            word, special = tokens[pos]
+            if not special and "=" in word:
+                name, _, val = word.partition("=")
+                if name and (name[0].isalpha() or name[0] == "_") and all(
+                    ch.isalnum() or ch == "_" for ch in name
+                ):
+                    explicit_vars[name] = val
+                    unset_vars.discard(name)
+                    pos += 1
+                    continue
+            break
+        return pos
+
+    idx = _consume_assignments(idx)
+    while idx < len(tokens):
+        cmd_base = os.path.basename(tokens[idx][0])
+        if cmd_base == "env":
+            idx += 1
+            while idx < len(tokens):
+                tok, special = tokens[idx]
+                if tok == "--":
+                    idx += 1
+                    break
+                if tok == "-u" and idx + 1 < len(tokens):
+                    unset_vars.add(tokens[idx + 1][0])
+                    explicit_vars.pop(tokens[idx + 1][0], None)
+                    idx += 2
+                    continue
+                if tok.startswith("--unset="):
+                    uvar = tok.split("=", 1)[1]
+                    unset_vars.add(uvar)
+                    explicit_vars.pop(uvar, None)
+                    idx += 1
+                    continue
+                if tok in ("-i", "-"):
+                    unset_vars.update(env_map.keys())
+                    explicit_vars.clear()
+                    idx += 1
+                    continue
+                if tok.startswith("-") and len(tok) > 1:
+                    # `env -C` / `--chdir` / `-S` can shift cwd or split arguments dynamically.
+                    return True
+                break
+            idx = _consume_assignments(idx)
+            continue
+        if cmd_base == "command":
+            idx += 1
+            while idx < len(tokens) and tokens[idx][0] in ("-p", "--"):
+                is_end = tokens[idx][0] == "--"
+                idx += 1
+                if is_end:
+                    break
+            continue
+        break
+
+    for name, val in explicit_vars.items():
+        if val and (name in _EXPLICIT_UNSAFE_STARTUP_ENV_VARS or name.startswith("BASH_FUNC_")):
+            return True
+
+    if idx >= len(tokens):
+        return False
+    cmd_word = os.path.basename(tokens[idx][0])
+    cmd_args = [tok for tok, _ in tokens[idx + 1:]]
+
+    if cmd_word == "bash":
+        for arg in cmd_args:
+            if arg == "--":
+                break
+            if arg in ("--rcfile", "--init-file") or arg.startswith(("--rcfile=", "--init-file=")):
+                return True
+
+    def _active(var: str) -> bool:
+        if var in explicit_vars:
+            return bool(explicit_vars[var])
+        if var in unset_vars:
+            return False
+        return bool(env_map.get(var))
+
+    for var in _SHELL_STARTUP_ENV_BY_CMD.get(cmd_word, ()):
+        if _active(var):
+            return True
+    if cmd_word in ("bash", "sh"):
+        for k in env_map:
+            if k.startswith("BASH_FUNC_") and k not in unset_vars and env_map.get(k):
+                return True
+    if has_cd and _active("CDPATH"):
+        return True
+    for var in ("LD_PRELOAD", "DYLD_INSERT_LIBRARIES"):
+        if _active(var):
+            return True
+    return False
+
+
+def _is_simple_non_eval_stage(stage: str, *, has_cd: bool = False) -> bool:
+    """Return True iff ``stage`` tokenizes to a non-empty simple command (not eval / shell -c / startup injection)."""
     tokens = _tokenize_isolation_stage(stage)
     if not tokens:
+        return False
+    if _stage_has_unsafe_startup_env(tokens, has_cd=has_cd):
         return False
     idx = 0
     while idx < len(tokens):
@@ -9668,6 +9838,8 @@ def _classify_call_isolation(
     *,
     stage_count: int,
     dropped: int,
+    cwd: Path | None = None,
+    root: str | None = None,
 ) -> str:
     """Classify whether raw unredacted ``raw_cmd`` is a single isolated script call.
 
@@ -9800,9 +9972,15 @@ def _classify_call_isolation(
         stages.append(raw_cmd[stage_start:])
 
     if len(stages) == 1:
-        return "single-stage" if _is_simple_non_eval_stage(stages[0]) else "unisolated"
+        return "single-stage" if _is_simple_non_eval_stage(stages[0], has_cd=False) else "unisolated"
     if len(stages) == 2:
-        if _is_plain_cd_isolation_stage(stages[0]) and _is_simple_non_eval_stage(stages[1]):
+        is_cd, is_phys, cd_target = _parse_cd_isolation_stage(stages[0])
+        if is_cd and cd_target is not None and _is_simple_non_eval_stage(stages[1], has_cd=True):
+            if is_phys or ".." in Path(cd_target).parts:
+                return "unisolated"
+            if cwd is not None and root is not None:
+                if not _cd_target_is_proof_safe(is_phys, cd_target, cwd, os.path.realpath(root)):
+                    return "unisolated"
             return "single-stage"
     return "unisolated"
 
@@ -9862,21 +10040,29 @@ def _stamp_v2(
             or (isinstance(record.get("script_sha256"), str) and bool(record["script_sha256"]))
         )
     )
+    unresolved_script_id = bool(record.pop("_script_identity_unresolved", False))
     if is_analysis_event and "call_isolation" not in record:
-        raw_cmd = getattr(args, "recorded_bash_cmd", None)
-        if raw_cmd is None:
-            raw_cmd = getattr(args, "bash_cmd", None)
-        if raw_cmd is None:
-            raw_cmd = record.get("bash_cmd")
-        eff_stage_count = 1 if stage_count is None else stage_count
-        eff_dropped = dropped or (
-            record.get("stages_not_recorded")
-            if isinstance(record.get("stages_not_recorded"), int)
-            else 0
-        )
-        record["call_isolation"] = _classify_call_isolation(
-            raw_cmd, stage_count=eff_stage_count, dropped=eff_dropped
-        )
+        if unresolved_script_id:
+            record["call_isolation"] = "unisolated"
+        else:
+            raw_cmd = getattr(args, "recorded_bash_cmd", None)
+            if raw_cmd is None:
+                raw_cmd = getattr(args, "bash_cmd", None)
+            if raw_cmd is None:
+                raw_cmd = record.get("bash_cmd")
+            eff_stage_count = 1 if stage_count is None else stage_count
+            eff_dropped = dropped or (
+                record.get("stages_not_recorded")
+                if isinstance(record.get("stages_not_recorded"), int)
+                else 0
+            )
+            record["call_isolation"] = _classify_call_isolation(
+                raw_cmd,
+                stage_count=eff_stage_count,
+                dropped=eff_dropped,
+                cwd=cwd,
+                root=root,
+            )
     return record
 
 
@@ -10137,6 +10323,8 @@ def _apply_input_proofs(events: list[dict], args: argparse.Namespace, cwd: Path)
         raw_word = event.get("_raw_script_word")
         raw_uncollapsed = event.get("_raw_script_uncollapsed")
         has_unquoted_glob = bool(event.get("_script_has_unquoted_glob"))
+        if event.get("_script_identity_unresolved"):
+            return None
         raw = event.get("script")
         sha = event.get("script_sha256")
         if (
@@ -10145,20 +10333,27 @@ def _apply_input_proofs(events: list[dict], args: argparse.Namespace, cwd: Path)
             or not isinstance(sha, str)
             or not sha
             or event.get("script_sha256_of") == "sanitized"
-            or has_unquoted_glob
         ):
+            return None
+        if has_unquoted_glob:
+            event["_script_identity_unresolved"] = True
             return None
         # Reject lexically-collapsed `..` or symlink-traversing raw script operands:
         # `symlink_dir/../other.py` collapses differently in abspath vs OS resolution.
         if isinstance(raw_word, str) and ".." in Path(raw_word).parts:
+            event["_script_identity_unresolved"] = True
             return None
         if isinstance(raw_uncollapsed, str):
-            uncol_rel, _ = io_observer.repo_relative_unfollowed(raw_uncollapsed, root_real)
+            uncol_rel, uncol_reason = io_observer.repo_relative_unfollowed(raw_uncollapsed, root_real)
             if uncol_rel is None:
+                if uncol_reason in ("parent-traversal", "symlinked-path"):
+                    event["_script_identity_unresolved"] = True
                 return None
         sp = raw if os.path.isabs(raw) else str(cwd / raw)
-        sp_rel, _ = io_observer.repo_relative_unfollowed(sp, root_real)
+        sp_rel, sp_reason = io_observer.repo_relative_unfollowed(sp, root_real)
         if sp_rel is None:
+            if sp_reason in ("parent-traversal", "symlinked-path"):
+                event["_script_identity_unresolved"] = True
             return None
         return sp
 
@@ -10440,6 +10635,42 @@ def main() -> int:
                 or _offset_has_stage_expansion(invocation.get("offset"))
             ):
                 event["_script_has_unquoted_glob"] = True
+            # [R13-P1-1 & R13-P1-2] Withhold execution-bound proof (and mark unresolved) when
+            # any preceding `cd` uses `-P` / `..` / a symlink, or when explicit/inherited startup
+            # settings (e.g. `BASH_ENV`, `ENV`, `ZDOTDIR`, `R_PROFILE`, `env -C`) can run code.
+            inv_off = invocation.get("offset") if invocation else None
+            if isinstance(inv_off, int) and args.bash_cmd:
+                root_real_main = os.path.realpath(_record_root(args, cwd))
+                cur_cd_base = cwd
+                saw_cd_before = False
+                for st_start, st_end in stage_spans:
+                    st_text = args.bash_cmd[st_start:st_end]
+                    if st_end <= inv_off:
+                        st_toks = _tokenize_isolation_stage(st_text)
+                        if st_toks and st_toks[0][0] == "cd":
+                            saw_cd_before = True
+                            is_plain, is_phys, cd_tok = _parse_cd_isolation_stage(st_text)
+                            if (
+                                not is_plain
+                                or cd_tok is None
+                                or not _cd_target_is_proof_safe(
+                                    is_phys, cd_tok, cur_cd_base, root_real_main
+                                )
+                            ):
+                                event["_script_identity_unresolved"] = True
+                                break
+                            cur_cd_base = (
+                                Path(cd_tok)
+                                if os.path.isabs(cd_tok)
+                                else Path(os.path.abspath(cur_cd_base / cd_tok))
+                            )
+                    elif st_start <= inv_off < st_end:
+                        st_toks = _tokenize_isolation_stage(st_text)
+                        if st_toks is None or _stage_has_unsafe_startup_env(
+                            st_toks, has_cd=saw_cd_before
+                        ):
+                            event["_script_identity_unresolved"] = True
+                        break
             step = build_step(args.bash_cmd, invocation, inline_source,
                               effective_cwd, budget)
             source_seeds = [{"value": v, "origin": "source"}
@@ -10466,6 +10697,7 @@ def main() -> int:
         event.pop("_raw_script_uncollapsed", None)
         event.pop("_script_has_unquoted_glob", None)
         _stamp_v2(event, args, cwd, stage_count=total_stages, dropped=dropped)
+        event.pop("_script_identity_unresolved", None)
     write_events([json.dumps(event) + "\n" for event in events], args.append_to)
     if args.append_to is not None:
         # A detected script that is gone or unreadable at hook time (often a

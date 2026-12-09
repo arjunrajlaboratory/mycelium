@@ -3284,7 +3284,7 @@ def test_r3_p1_2_symlink_dotdot_script_never_gets_pre_run_proven(repo: Path) -> 
     ledger = cl.ClaimLedger(
         claims=[cl.Claim(id="C1", title="Symlink dotdot", scripts=["other.py"], tables=["outputs/out.csv"])]
     )
-    _assert_unverified_three_modes(ledger, repo, "C1", "producer_script_not_pre_run_proven")
+    _assert_unverified_three_modes(ledger, repo, "C1", "compound_or_unisolated_shell_call")
 
 
 def test_r3_p1_3_dvc_params_binds_all_outputs_and_params_fingerprint(repo: Path) -> None:
@@ -5164,10 +5164,14 @@ def test_r12_p1_1_bash_runner_symlink_dotdot_never_gets_pre_run_proven(repo: Pat
     ledger = cl.ClaimLedger(
         claims=[
             cl.Claim(id="C_SYM", title="Symlink bash", scripts=["sub/declared.sh"], tables=["outputs/sym_out.csv"]),
+            # [R13-P2-1] Declaring the ACTUAL executed producer (`alt/declared.sh`) must NOT emit
+            # a false `undeclared_observed_producer` contradiction against the collapsed path!
+            cl.Claim(id="C_ALT", title="Actual bash producer", scripts=["alt/declared.sh"], tables=["outputs/sym_out.csv"]),
             cl.Claim(id="C_CLEAN", title="Clean bash", scripts=["scripts/clean.sh"], tables=["outputs/clean_out.csv"]),
         ]
     )
-    _assert_unverified_three_modes(ledger, repo, "C_SYM", "producer_script_not_pre_run_proven")
+    _assert_unverified_three_modes(ledger, repo, "C_SYM", "compound_or_unisolated_shell_call")
+    _assert_unverified_three_modes(ledger, repo, "C_ALT", "compound_or_unisolated_shell_call")
     res_clean = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
     assert res_clean["claims"]["C_CLEAN"]["status"] == "verified", res_clean
 
@@ -5306,3 +5310,204 @@ def test_r12_p3_1_standalone_malformed_output_preserves_diagnostic(repo: Path) -
         claims=[cl.Claim(id="C1", title="Standalone malformed", tables=["analysis/ef/outputs/out.csv"])]
     )
     _assert_unverified_three_modes(ledger, repo, "C1", "declared_output_malformed")
+
+    # [R13-P3-1] An inferred manifest write must NOT hide `declared_output_malformed`!
+    write_manifest(
+        repo,
+        "sess_inf_mal",
+        actions=[
+            {
+                "event_id": "e_inf_mal",
+                "script": "scripts/gen.py",
+                "outputs": [{"path": "analysis/ef/outputs/out.csv", "sha256": sha_text("y\n2\n")}],
+            }
+        ],
+    )
+    _assert_unverified_three_modes(ledger, repo, "C1", "declared_output_malformed")
+
+
+def test_r13_p1_1_and_p1_2_cd_physical_symlink_and_bash_env_withhold_strict_proof(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R13-P1-1 & R13-P1-2]
+    1. `cd -P current && bash produce.sh` where `current` is repointed mid-run from `runA` to
+       `runB` must NOT stamp `pre-run-proven` or certify `runB/produce.sh` in `strict`.
+    2. Explicit or inherited `BASH_ENV=setup.sh bash ./produce.sh` must NOT certify `produce.sh`."""
+    import time
+
+    if not hasattr(os, "symlink"):
+        pytest.skip("symlinks unavailable")
+
+    write_file(repo, "runA/produce.sh", "echo runA\n")
+    write_file(repo, "runB/produce.sh", "echo runB\n")
+    write_file(repo, "produce.sh", "echo root\n")
+    write_file(repo, "alternate/produce.sh", "echo alt\n")
+    write_file(repo, "setup.sh", "cd alternate\n")
+    (repo / "outputs").mkdir(parents=True, exist_ok=True)
+    cur_link = repo / "current"
+    cur_link.symlink_to(repo / "runA")
+    time.sleep(0.05)
+
+    def _repoint_and_write() -> None:
+        write_file(repo, "outputs/cd_p_out.csv", "v\n1\n")
+        cur_link.unlink()
+        cur_link.symlink_to(repo / "runB")
+
+    # 1. `cd -P current && bash produce.sh` with symlink repointed mid-run
+    _run_real_observed_call(
+        repo,
+        "c_cdp",
+        "cd -P current && bash produce.sh",
+        _repoint_and_write,
+    )
+    # 2. Explicit `BASH_ENV=setup.sh bash ./produce.sh`
+    _run_real_observed_call(
+        repo,
+        "c_bashenv_exp",
+        "BASH_ENV=setup.sh bash ./produce.sh",
+        lambda: write_file(repo, "outputs/be_exp.csv", "v\n2\n"),
+    )
+    # 3. Inherited `BASH_ENV` in environment during `bash ./produce.sh`
+    monkeypatch.setenv("BASH_ENV", str(repo / "setup.sh"))
+    _run_real_observed_call(
+        repo,
+        "c_bashenv_inh",
+        "bash ./produce.sh",
+        lambda: write_file(repo, "outputs/be_inh.csv", "v\n3\n"),
+    )
+    monkeypatch.delenv("BASH_ENV", raising=False)
+
+    manifest = stop.extract(
+        repo / "events.tmp",
+        "sess_r13_p1",
+        str(repo),
+        repo / ".mycelium" / "io" / "obs",
+    )
+    assert len(manifest["actions"]) == 3
+    for act in manifest["actions"]:
+        assert act.get("script_sha256_origin") != "pre-run-proven", act
+        assert act.get("call_isolation") == "unisolated", act
+
+    (repo / ".living" / "log" / "data-lineage").mkdir(parents=True, exist_ok=True)
+    stop.write_manifest_atomic(
+        repo / ".living" / "log" / "data-lineage" / "sess_r13_p1.json", manifest
+    )
+    ledger = cl.ClaimLedger(
+        claims=[
+            cl.Claim(id="C_CDP", title="cd -P", scripts=["runB/produce.sh"], tables=["outputs/cd_p_out.csv"]),
+            cl.Claim(id="C_BE1", title="BASH_ENV exp", scripts=["produce.sh"], tables=["outputs/be_exp.csv"]),
+            cl.Claim(id="C_BE2", title="BASH_ENV inh", scripts=["produce.sh"], tables=["outputs/be_inh.csv"]),
+        ]
+    )
+    for cid in ("C_CDP", "C_BE1", "C_BE2"):
+        _assert_unverified_three_modes(ledger, repo, cid, "compound_or_unisolated_shell_call")
+
+
+def test_r13_p2_2_and_p2_3_snakemake_post_export_mtime_and_observed_snakefile_input_drift(
+    repo: Path,
+) -> None:
+    """[R13-P2-2 & R13-P2-3]
+    1. Advancing a Snakemake input's mtime past `starttime` AFTER a clean export must trigger
+       `declared_input_drifted` live without waiting for re-export.
+    2. A current observation of declared `Snakefile` writing a table must NOT bypass Snakemake
+       input drift checks when the exported Snakemake step has `workflow_file: null`."""
+    import base64
+
+    in_path, in_sha = write_file(repo, "analysis/ef/data/in.csv", "x\n1\n")
+    out_path, out_sha = write_file(repo, "analysis/ef/outputs/smk_clean.csv", "y\n2\n")
+    _, sf_sha = write_file(repo, "Snakefile", "rule fit:\n  output: 'analysis/ef/outputs/smk_clean.csv'\n")
+    starttime = 1700000000.0
+    endtime = 1700000010.0
+    os.utime(in_path, (starttime - 5.0, starttime - 5.0))
+    os.utime(out_path, (endtime, endtime))
+
+    meta_dir = repo / ".snakemake" / "metadata"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    enc = base64.urlsafe_b64encode(b"analysis/ef/outputs/smk_clean.csv").decode().rstrip("=")
+    (meta_dir / enc).write_text(
+        json.dumps(
+            {
+                "rule": "fit",
+                "starttime": starttime,
+                "endtime": endtime,
+                "input": ["analysis/ef/data/in.csv"],
+                "input_checksums": {"analysis/ef/data/in.csv": f"sha256:{in_sha}"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    eds.export(repo, "snakemake")
+
+    ledger = cl.ClaimLedger(
+        claims=[
+            cl.Claim(
+                id="C1",
+                title="Snakemake clean->mtime drift",
+                scripts=["Snakefile"],
+                tables=["analysis/ef/outputs/smk_clean.csv"],
+            )
+        ]
+    )
+    # Clean export: unverified (`declared_at_export`, no contradiction).
+    _assert_unverified_three_modes(ledger, repo, "C1", "declared_at_export")
+
+    # [R13-P2-2] Advance ONLY input mtime past `starttime` (same bytes!) -> live contradiction!
+    os.utime(in_path, (starttime + 50.0, starttime + 50.0))
+    _assert_contradiction_three_modes(ledger, repo, "C1", "declared_input_drifted")
+
+    # [R13-P2-3] Add a current observation of declared `Snakefile` writing the table AND change
+    # input bytes -> MUST STILL catch `declared_input_drifted`, NEVER `observed_sole_script_verified`!
+    write_file(repo, "analysis/ef/data/in.csv", "x\n999\n")
+    write_store(
+        repo,
+        [make_obs(repo, "c_smk_obs", created=[("analysis/ef/outputs/smk_clean.csv", out_sha)], pre=1, post=2)],
+    )
+    write_manifest(
+        repo,
+        "sess_r13_smk",
+        actions=[
+            make_action(
+                repo,
+                "e_smk_obs",
+                "c_smk_obs",
+                script="Snakefile",
+                script_sha256=sf_sha,
+                script_sha256_origin="pre-run-proven",
+                bash_cmd="snakemake -s Snakefile --cores 1",
+            )
+        ],
+    )
+    _assert_contradiction_three_modes(ledger, repo, "C1", "declared_input_drifted")
+
+
+def test_r13_p2_4_malformed_dvc_tool_hash_stays_unverified_not_contradiction(repo: Path) -> None:
+    """[R13-P2-4] A malformed `tool_hash` like `{'md5': 'invalid'}` with `tool_hash_comparable: true`
+    on a `missing` input must remain `unverified`, never emitting a false `declared_input_drifted`."""
+    out_orig = "y\n2\n"
+    out_md5 = hashlib.md5(out_orig.encode("utf-8")).hexdigest()
+    write_file(repo, "analysis/ef/outputs/out.csv", out_orig)
+    write_file(repo, "analysis/ef/data/in.csv", "x\n1\n")
+
+    bad_in = make_declared_file("analysis/ef/data/in.csv", None, "missing", tool_hash={"md5": "invalid"})
+    bad_in["tool_hash_comparable"] = True
+    write_declared_record(
+        repo,
+        [
+            make_declared_step(
+                step_id="dvc:analysis/ef/dvc.yaml:fit",
+                inputs=[bad_in],
+                outputs=[
+                    make_declared_file(
+                        "analysis/ef/outputs/out.csv",
+                        out_orig,
+                        "matches-run",
+                        tool_hash={"md5": out_md5},
+                    )
+                ],
+            )
+        ],
+    )
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Malformed md5", tables=["analysis/ef/outputs/out.csv"])]
+    )
+    _assert_unverified_three_modes(ledger, repo, "C1", "declared_input_unverified")

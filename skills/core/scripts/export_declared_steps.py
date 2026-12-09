@@ -280,12 +280,10 @@ def _file_entry(hasher: Hasher, base: str, raw: str, tool_hash: dict[str, str] |
                 if not_after is not None and seen["mtime"] > not_after + _MTIME_SLACK:
                     status = "changed-since-run"  # replaced after the job started
                     drift_reason = "mtime-changed"
-                    timing_bound = ("not_after_mtime", float(not_after))
                 elif exact_mtime is not None and \
                         abs(seen["mtime"] - exact_mtime) > _MTIME_SLACK:
                     status = "changed-since-run"  # not the file the job left
                     drift_reason = "mtime-changed"
-                    timing_bound = ("expected_mtime", float(exact_mtime))
                 elif tool_hash:
                     algo, value = next(iter(tool_hash.items()))
                     if not comparable:
@@ -297,6 +295,10 @@ def _file_entry(hasher: Hasher, base: str, raw: str, tool_hash: dict[str, str] |
                         drift_reason = "hash-mismatch"
                 else:
                     status = "at-export"
+                if not_after is not None and status in ("matches-run", "at-export", "changed-since-run"):
+                    timing_bound = ("not_after_mtime", float(not_after))
+                elif exact_mtime is not None and status in ("at-export", "changed-since-run"):
+                    timing_bound = ("expected_mtime", float(exact_mtime))
         entry["hash_status"] = status
     if drift_reason is not None:
         entry["drift_reason"] = drift_reason
@@ -333,8 +335,6 @@ def _reverify(hasher: Hasher, step: dict[str, Any]) -> dict[str, Any]:
             seen = hasher.file(rel) if rel is not None else {"status": status}
             entry.pop("recorded", None)
             entry.pop("drift_reason", None)
-            entry.pop("expected_mtime", None)
-            entry.pop("not_after_mtime", None)
             if seen["status"] == "hashed" and seen["sha256"] == recorded["sha256"]:
                 entry.update(sha256=recorded["sha256"], size_bytes=seen["size"],
                              hash_status=recorded["hash_status"])
@@ -756,8 +756,14 @@ def _snakemake_steps(root: Path, hasher: Hasher, warnings: list[str]) -> list[di
         paths = sorted(o["path"] for o in outputs)
         ident = paths[0] if len(paths) == 1 else \
             f"{paths[0]}#{hashlib.sha256(chr(0).join(paths).encode()).hexdigest()[:8]}"
+        wf_file: str | None = None
+        raw_sf = body.get("snakefile")
+        if isinstance(raw_sf, str) and raw_sf:
+            sf_rel, _ = _repo_path(root, "", raw_sf)
+            if sf_rel is not None:
+                wf_file = sf_rel
         step = {"step_id": f"snakemake:{rule}:{ident}", "tool": "snakemake", "step": rule,
-                "workflow_file": None, "inputs": inputs, "outputs": outputs}
+                "workflow_file": wf_file, "inputs": inputs, "outputs": outputs}
         step["analysis"] = _group_of(step)
         steps.append(step)
     return steps
