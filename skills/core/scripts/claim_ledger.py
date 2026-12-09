@@ -4702,31 +4702,33 @@ def ingest_review(
             if cur_vf != prov_vf:
                 value_file_race[cid] = "stale_review:value_file_changed_during_verification"
 
-    # [R5-P2-1] Roll back any claim cleared earlier in this ingest if a post-loop value-file race
-    # hit that claim (or any ancestor it depends on), and drop its review pin before returning.
-    if value_file_race:
+    # [R5-P2-1 + R6-P2-1] Propagate any value-file race (including on already-standing upstream
+    # claims not cleared in this ingest) across the DAG: roll back cleared descendants and drop
+    # all tainted claims from `verified_evidence` before pinning or returning.
+    raced_or_tainted: set[str] = set(value_file_race.keys())
+    if raced_or_tainted:
         rolled_back: set[str] = set()
         for cid in ev_final.topo_order:
-            if cid not in prior_clear_state:
-                continue
-            raced_ancestor = next((up for up in cmap[cid].depends_on_claims if up in rolled_back), None)
-            if cid in value_file_race or raced_ancestor is not None:
-                prev_hash, prev_at, prev_rev, prev_rev_hash = prior_clear_state[cid]
-                c_obj = cmap[cid]
-                c_obj.cleared_hash = prev_hash
-                c_obj.cleared_at = prev_at
-                c_obj.cleared_by_review = prev_rev
-                c_obj.cleared_by_review_hash = prev_rev_hash
-                rolled_back.add(cid)
+            raced_ancestor = next(
+                (up for up in cmap[cid].depends_on_claims if up in raced_or_tainted), None
+            )
+            if cid in raced_or_tainted or raced_ancestor is not None:
+                raced_or_tainted.add(cid)
                 verified_evidence.pop(cid, None)
-                reason = (
-                    value_file_race[cid]
-                    if cid in value_file_race
-                    else f"upstream_open:{raced_ancestor}"
-                )
-                clear_skipped.append({"claim_id": cid, "reason": reason})
-        for cid in value_file_race:
-            verified_evidence.pop(cid, None)
+                if cid in prior_clear_state:
+                    prev_hash, prev_at, prev_rev, prev_rev_hash = prior_clear_state[cid]
+                    c_obj = cmap[cid]
+                    c_obj.cleared_hash = prev_hash
+                    c_obj.cleared_at = prev_at
+                    c_obj.cleared_by_review = prev_rev
+                    c_obj.cleared_by_review_hash = prev_rev_hash
+                    rolled_back.add(cid)
+                    reason = (
+                        value_file_race[cid]
+                        if cid in value_file_race
+                        else f"upstream_value_file_race:{raced_ancestor}"
+                    )
+                    clear_skipped.append({"claim_id": cid, "reason": reason})
         if rolled_back:
             cleared_now = [cid for cid in cleared_now if cid not in rolled_back]
             ev_final = evaluate_ledger(
@@ -4743,7 +4745,7 @@ def ingest_review(
         # list, so a later re-ingest of the same review can clear a claim once its
         # blockers are resolved (e.g. accept-assumption + resolve --status accepted_contingent).
         for cid in ev_final.topo_order:
-            if cid in verified_evidence:
+            if cid in verified_evidence or cid in raced_or_tainted:
                 continue
             cev_pin = ev_final.claims[cid]
             if _evidence_passes_snapshot_and_mtime(cid, cev_pin, cmap[cid]) is None:

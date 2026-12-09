@@ -419,6 +419,7 @@ def _lookup(tree: Any, dotted: str) -> Any:
 
 _MAX_PARAM_DEPTH = 64
 _MAX_PARAM_NODES = 10_000
+_MAX_PARAM_BYTES = 256 * 1024
 
 
 def _canonical_param_value(
@@ -427,27 +428,41 @@ def _canonical_param_value(
     _seen: set[int] | None = None,
     _depth: int = 0,
     _budget: list[int] | None = None,
+    _byte_budget: list[int] | None = None,
 ) -> Any:
     """Type-tagged deterministic representation of a YAML parameter value.
 
     Raises ``ValueError`` on cyclic (YAML anchor/alias), overly deep, or
-    exponentially expanding alias-DAG structures.
+    exponentially/memory-amplifying alias-DAG structures.
     """
     if _depth > _MAX_PARAM_DEPTH:
         raise ValueError("parameter nesting depth exceeded")
     budget = _budget if _budget is not None else [_MAX_PARAM_NODES]
+    byte_budget = _byte_budget if _byte_budget is not None else [_MAX_PARAM_BYTES]
     budget[0] -= 1
     if budget[0] < 0:
         raise ValueError("parameter node budget exceeded")
+
+    def _charge(n_bytes: int) -> None:
+        byte_budget[0] -= n_bytes
+        if byte_budget[0] < 0:
+            raise ValueError("parameter serialized size budget exceeded")
+
     if val is None:
+        _charge(8)
         return ["null"]
     if isinstance(val, bool):
+        _charge(16)
         return ["bool", val]
     if isinstance(val, int):
+        _charge(16 + len(str(val)))
         return ["int", val]
     if isinstance(val, float):
-        return ["float", repr(val)]
+        rep = repr(val)
+        _charge(16 + len(rep))
+        return ["float", rep]
     if isinstance(val, str):
+        _charge(16 + len(val.encode("utf-8", errors="replace")))
         return ["str", val]
     if isinstance(val, list):
         seen = _seen if _seen is not None else set()
@@ -455,10 +470,16 @@ def _canonical_param_value(
         if oid in seen:
             raise ValueError("cyclic parameter list")
         seen.add(oid)
+        _charge(16)
         try:
             return [
                 "list",
-                [_canonical_param_value(v, _seen=seen, _depth=_depth + 1, _budget=budget) for v in val],
+                [
+                    _canonical_param_value(
+                        v, _seen=seen, _depth=_depth + 1, _budget=budget, _byte_budget=byte_budget
+                    )
+                    for v in val
+                ],
             ]
         finally:
             seen.discard(oid)
@@ -468,11 +489,16 @@ def _canonical_param_value(
         if oid in seen:
             raise ValueError("cyclic parameter mapping")
         seen.add(oid)
+        _charge(16)
         try:
             items = [
                 (
-                    _canonical_param_value(k, _seen=seen, _depth=_depth + 1, _budget=budget),
-                    _canonical_param_value(v, _seen=seen, _depth=_depth + 1, _budget=budget),
+                    _canonical_param_value(
+                        k, _seen=seen, _depth=_depth + 1, _budget=budget, _byte_budget=byte_budget
+                    ),
+                    _canonical_param_value(
+                        v, _seen=seen, _depth=_depth + 1, _budget=budget, _byte_budget=byte_budget
+                    ),
                 )
                 for k, v in val.items()
             ]
@@ -480,7 +506,9 @@ def _canonical_param_value(
             return ["dict", items]
         finally:
             seen.discard(oid)
-    return ["other", type(val).__name__, str(val)]
+    other_s = str(val)
+    _charge(24 + len(type(val).__name__) + len(other_s.encode("utf-8", errors="replace")))
+    return ["other", type(val).__name__, other_s]
 
 
 def params_equal(a: Any, b: Any) -> bool:
@@ -613,11 +641,12 @@ def _dvc_steps(root: Path, hasher: Hasher,
             # gets no hash, only whether the tracked values still match.
             # Values are not copied.
             params = entry.get("params")
-            for params_file in sorted(params) if isinstance(params, dict) else []:
-                if isinstance(params_file, str):
-                    step["inputs"].append(_params_entry(root, base, params_file,
-                                                        params[params_file], load,
-                                                        unresolved=unresolved))
+            if isinstance(params, dict):
+                for params_file, tracked_val in sorted(params.items(), key=lambda kv: str(kv[0])):
+                    if isinstance(params_file, str):
+                        step["inputs"].append(_params_entry(root, base, params_file,
+                                                            tracked_val, load,
+                                                            unresolved=unresolved))
             if step_warnings:
                 step["warnings"] = step_warnings
             step["analysis"] = _group_of(step)

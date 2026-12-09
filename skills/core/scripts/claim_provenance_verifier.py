@@ -890,12 +890,8 @@ def _split_isolated_stages(
                 quote = None
                 i += 1
                 continue
-            if c == "`":
+            if c == "`" or c == "$":
                 return None
-            if c == "$" and i + 1 < n:
-                nxt = bash_cmd[i + 1]
-                if nxt.isalnum() or nxt in "_({[@*#?-$!":
-                    return None
             i += 1
 
     if quote is not None:
@@ -2607,9 +2603,10 @@ def _dvc_lock_has_unexpected_params(
 ) -> str | None:
     """For a DVC step whose export listed ZERO param inputs, detect if live ``dvc.lock`` adds params.
 
-    Fails closed when ``dvc.lock`` exists on disk but no YAML parser is installed (cannot prove
-    the lock adds no parameters). Returns ``None`` only when no ``dvc.lock`` exists or the parsed
-    lock confirms no tracked ``params`` on ``step_name``.
+    Uses ``yaml_cache`` so multiple stages sharing one ``dvc.lock`` read the file at most once.
+    Fails closed when ``dvc.lock`` exists on disk and either no YAML parser is installed,
+    ``dvc.lock`` is malformed, ``step_name`` is missing/malformed, or ``params`` is non-empty.
+    Returns ``None`` only when ``dvc.lock`` is missing or the parsed stage confirms no tracked ``params``.
     """
     if raw_step.get("tool") != "dvc":
         return None
@@ -2619,25 +2616,33 @@ def _dvc_lock_has_unexpected_params(
         return None
     folder = posixpath.dirname(norm_wf)
     lock_rel = posixpath.join(folder, "dvc.lock") if folder else "dvc.lock"
-    _raw_bytes, _ident, raw_err, _detail = _read_contained_regular_bytes(lock_rel, repo_root)
-    if raw_err == "missing":
-        return None
-    if raw_err is not None:
-        return f"dvc-lock-{raw_err}"
     loader = eds._yaml_loader()
     if loader is None:
+        raw_key = f"__raw_lock__:{lock_rel}"
+        cached_raw = yaml_cache.get(raw_key)
+        if cached_raw is None:
+            _raw_bytes, _ident, raw_err, _detail = _read_contained_regular_bytes(lock_rel, repo_root)
+            cached_raw = (None, raw_err)
+            yaml_cache[raw_key] = cached_raw
+        raw_err = cached_raw[1]
+        if raw_err == "missing":
+            return None
+        if raw_err is not None:
+            return f"dvc-lock-{raw_err}"
         return "no-yaml-loader"
     lock_doc, lock_err = _load_yaml_safe_cached(lock_rel, repo_root, loader, yaml_cache)
+    if lock_err == "missing":
+        return None
     if lock_err is not None or not isinstance(lock_doc, dict):
         return f"dvc-lock-{lock_err or 'invalid'}"
     locked_stages = lock_doc.get("stages")
     if not isinstance(locked_stages, dict):
-        return None
+        return "dvc-lock-no-stages"
     lock_stage = locked_stages.get(step_name)
     if not isinstance(lock_stage, dict):
-        return None
+        return "dvc-lock-stage-missing"
     lock_params = lock_stage.get("params")
-    if lock_params:
+    if lock_params is not None and lock_params != {}:
         return "dvc-lock-unexpected-params"
     return None
 
@@ -3047,6 +3052,23 @@ def _evaluate_script_event(
             "script": script_rel,
         }
 
+    sha_origin = meta.get("script_sha256_origin") if meta else None
+    if sha_origin == "stop-backfill":
+        # A stop-backfilled digest was read at session Stop, not when the producer ran:
+        # even if it disagrees with disk (e.g. A -> B at Stop -> restored A), it cannot
+        # positively prove script drift and must degrade to `unverified`.
+        return {
+            "verdict": "unverified",
+            "code": "producer_script_not_pre_run_proven",
+            "message": (
+                f"recorded script_sha256 for {script_rel} was backfilled at session Stop "
+                "(origin='stop-backfill') and cannot prove pre-run script identity or drift"
+            ),
+            "event_id": event_id,
+            "script": script_rel,
+            "script_sha256_origin": sha_origin,
+        }
+
     if recorded_sha != current_sha:
         return {
             "verdict": "contradiction",
@@ -3061,7 +3083,6 @@ def _evaluate_script_event(
             "disk_sha256": current_sha,
         }
 
-    sha_origin = meta.get("script_sha256_origin") if meta else None
     if sha_origin not in _EXECUTION_BOUND_SCRIPT_ORIGINS:
         origin_label = sha_origin or "unknown/legacy"
         return {

@@ -2443,3 +2443,22 @@ def test_r5_p2_4_unittest_bootstrap_attaches_nested_child_packages(tmp_path: Pat
     rec = ccr.run_claim_checks(c1, ledger, root, runner="unittest")
     assert rec["status"] == "passed", rec
     assert rec["checks"][0]["passed_count"] == 1
+
+
+def test_r6_p2_3_unittest_bootstrap_preserves_intentional_package_reexport(tmp_path: Path) -> None:
+    """[R6-P2-3] `pkg/__init__.py` re-exporting `from .sub import FLAG as sub` must NOT be
+    clobbered by the unittest bootstrap's child-package attachment."""
+    _write(tmp_path / "pkg" / "__init__.py", "from .sub import FLAG as sub\n")
+    _write(tmp_path / "pkg" / "sub" / "__init__.py", "FLAG = True\n")
+    _write(
+        tmp_path / "pkg" / "sub" / "test_reexport.py",
+        "import unittest\n"
+        "import pkg\n\n"
+        "class ReexportTest(unittest.TestCase):\n"
+        "    def test_reexport_preserved(self):\n"
+        "        self.assertIs(pkg.sub, True)\n",
+    )
+    root, ledger, c1 = _basic_repo(tmp_path, checks=["pkg/sub/test_reexport.py"])
+    rec = ccr.run_claim_checks(c1, ledger, root, runner="unittest")
+    assert rec["status"] == "passed", rec
+    assert rec["checks"][0]["passed_count"] == 1

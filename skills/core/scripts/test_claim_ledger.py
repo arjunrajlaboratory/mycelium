@@ -3669,3 +3669,73 @@ def test_r5_p2_1_and_p2_2_ev_final_rollback_and_dot_slash_value_file_normalizati
     assert res_d["cleared_claims"] == ["C1"], res_d
     assert res_d["clear_skipped"] == []
     assert res_d["full_review_recorded"] is True, res_d
+
+
+def test_r6_p2_1_late_upstream_race_on_standing_claim_rolls_back_downstream_clear(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R6-P2-1] When already-standing claim C1 experiences a late value-file race detected in
+    `ev_final` during `--clear C2`, rollback MUST propagate from C1 to downstream C2 and drop C2's pin."""
+    import hashlib
+    import os
+
+    repo, ledger = _basic_repo(tmp_path / "upstream_late_race")
+    ledger.accept_assumption("C2", "a1", accepted_by="Dr. Rivera")
+    ledger.verification = {"provenance": "no-contradictions"}
+    rel_t1 = "analysis/demo/out_cov.csv"
+    t1_sha = hashlib.sha256((repo / rel_t1).read_bytes()).hexdigest()
+    good_payload = json.dumps(
+        {"values": [{"key": "k", "value": 1, "source": {"path": rel_t1, "sha256": t1_sha, "locator": {"row": 1}}}]}
+    )
+    stale_payload = json.dumps(
+        {"values": [{"key": "k", "value": 1, "source": {"path": rel_t1, "sha256": "0" * 64, "locator": {"row": 1}}}]}
+    )
+    num_p = _write(repo / "analysis" / "demo" / "outputs" / "numbers.json", good_payload)
+    orig_st = num_p.stat()
+
+    # First, cleanly clear C1 so C1 is ALREADY standing!
+    ev1 = cl.evaluate_ledger(ledger, repo)
+    rev1 = _write(
+        repo / ".living" / "outputs" / "reviews" / "r1_clear_c1.md",
+        _valid_review(title="# Review 1", snapshot=ev1.full_snapshot_hash, findings_body="No findings.\n"),
+    )
+    res1 = cl.ingest_review(ledger, rev1, repo, clear_claims=["C1"])
+    assert res1["cleared_claims"] == ["C1"]
+
+    # Now prepare a fresh review to clear downstream C2 (`C2` depends on standing `C1`).
+    ev2 = cl.evaluate_ledger(ledger, repo)
+    rev2 = _write(
+        repo / ".living" / "outputs" / "reviews" / "r2_clear_c2.md",
+        _valid_review(title="# Review 2", snapshot=ev2.full_snapshot_hash, findings_body="No findings.\n"),
+    )
+
+    orig_eval = cl.evaluate_ledger
+    eval_calls = 0
+
+    def _mutate_c1_before_ev_final(*args, **kwargs):
+        nonlocal eval_calls
+        eval_calls += 1
+        # Call 1: ev_pre; Call 2: ev_cur (post-prov); Call 3: ev_final (after C2 cleared in loop!)
+        if eval_calls == 3:
+            _write(num_p, stale_payload)
+            os.utime(num_p, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+        return orig_eval(*args, **kwargs)
+
+    monkeypatch.setattr(cl, "evaluate_ledger", _mutate_c1_before_ev_final)
+    res2 = cl.ingest_review(ledger, rev2, repo, clear_claims=["C2"])
+    assert res2["cleared_claims"] == []
+    assert any(
+        s["claim_id"] == "C2" and "upstream_value_file_race:C1" in s["reason"]
+        for s in res2["clear_skipped"]
+    )
+    assert ledger.get_claim("C2").cleared_hash is None
+    pinned2 = ledger.ingested_reviews.get(res2["review_hash"])
+    assert pinned2 is None or "C2" not in (pinned2.get("evidence_hashes") or {})
+
+    # Restoring C1's original value file MUST NOT make C2 standing!
+    monkeypatch.undo()
+    _write(num_p, good_payload)
+    os.utime(num_p, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+    ev_after = cl.evaluate_ledger(ledger, repo)
+    assert ev_after.claims["C1"].effective_state == "standing"
+    assert ev_after.claims["C2"].effective_state != "standing"

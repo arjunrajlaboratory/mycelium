@@ -5075,16 +5075,16 @@ def _detect_scripts_with_cwd(
                 continue
             stage_key = (path, _stage_key(bash_cmd, m.start()))
             if stage_key not in seen_paths:
-                has_shell_exp = (
+                has_unquoted_glob = (
                     _has_unquoted_glob_or_tilde(m.group("path"))
                     if r_script is None
                     else False
-                ) or _stage_has_live_expansion(bash_cmd, m.start())
+                )
                 out.append((path, None, None if cwd_unknown else effective_cwd))
                 record(m.start(), "script", raw_path,
                        "r-file" if pattern is RX_R_FILE_PATH else None,
                        operand=path_operand,
-                       unquoted_glob=has_shell_exp)
+                       unquoted_glob=has_unquoted_glob)
                 seen_paths.add(stage_key)
     runner_offsets: list[int] = []
     runner_launch_cwds: list[Path | None] = []
@@ -9554,24 +9554,20 @@ def _has_unquoted_glob_or_tilde(text: str, *, stop_at_stage_end: bool = False) -
                 quote = None
                 i += 1
                 continue
-            if c == "`":
-                return True
-            if c == "$" and i + 1 < n and (
-                text[i + 1].isalnum() or text[i + 1] in "_({[@*#?-$!"
-            ):
+            if c == "`" or c == "$":
                 return True
             i += 1
     return False
 
 
-def _stage_has_live_expansion(bash_cmd: str, match_offset: int) -> bool:
-    """Return True if the shell stage containing ``match_offset`` has unquoted glob/tilde or ``$`` expansion."""
+def _split_stage_spans(bash_cmd: str) -> list[tuple[int, int]]:
+    """Single-pass O(N) scan returning sorted non-overlapping ``(start, end)`` spans per shell stage."""
+    spans: list[tuple[int, int]] = []
     n = len(bash_cmd)
     i = 0
     quote: str | None = None
     at_word_start = True
     stage_start = 0
-    stage_end = n
     while i < n:
         c = bash_cmd[i]
         if quote is None:
@@ -9594,21 +9590,21 @@ def _stage_has_live_expansion(bash_cmd: str, match_offset: int) -> bool:
                 i += 2
                 continue
             if c == "#" and at_word_start:
-                if i >= match_offset:
-                    stage_end = i
-                    break
+                spans.append((stage_start, i))
                 while i < n and bash_cmd[i] not in ("\n", "\r"):
                     i += 1
+                if i < n:
+                    i += 1
+                stage_start = i
+                at_word_start = True
                 continue
             if c in ("\n", "\r", ";", "|", "&"):
+                spans.append((stage_start, i))
                 sep_end = i + 2 if (c in ("|", "&") and i + 1 < n and bash_cmd[i + 1] == c) else i + 1
-                if i < match_offset:
-                    stage_start = sep_end
-                    at_word_start = True
-                    i = sep_end
-                    continue
-                stage_end = i
-                break
+                stage_start = sep_end
+                at_word_start = True
+                i = sep_end
+                continue
             at_word_start = False
             i += 1
         elif quote == "'":
@@ -9629,7 +9625,9 @@ def _stage_has_live_expansion(bash_cmd: str, match_offset: int) -> bool:
             if c == '"':
                 quote = None
             i += 1
-    return _has_unquoted_glob_or_tilde(bash_cmd[stage_start:stage_end])
+    if stage_start <= n:
+        spans.append((stage_start, n))
+    return spans
 
 
 def _classify_call_isolation(
@@ -9742,12 +9740,8 @@ def _classify_call_isolation(
                 quote = None
                 i += 1
                 continue
-            if c == "`":
+            if c == "`" or c == "$":
                 return "unisolated"
-            if c == "$" and i + 1 < n:
-                nxt = raw_cmd[i + 1]
-                if nxt.isalnum() or nxt in "_({[@*#?-$!":
-                    return "unisolated"
             i += 1
 
     if quote is not None:
@@ -10336,6 +10330,27 @@ def main() -> int:
     total_stages = len(detections)
     dropped = max(0, total_stages - MAX_EVENTS_PER_CALL)
     detections = detections[:MAX_EVENTS_PER_CALL]
+    # Single O(N) stage-span index computed once for the capped (<=64) emitted events,
+    # avoiding quadratic rescans in `_detect_scripts_with_cwd`.
+    stage_spans = _split_stage_spans(args.bash_cmd)
+    stage_starts = [s for s, _ in stage_spans]
+    stage_exp_cache: dict[tuple[int, int], bool] = {}
+
+    def _offset_has_stage_expansion(offset: Any) -> bool:
+        if not isinstance(offset, int) or not stage_spans:
+            return False
+        import bisect as _bisect
+
+        idx = _bisect.bisect_right(stage_starts, offset) - 1
+        if idx < 0:
+            idx = 0
+        span = stage_spans[idx]
+        cached = stage_exp_cache.get(span)
+        if cached is None:
+            cached = _has_unquoted_glob_or_tilde(args.bash_cmd[span[0]:span[1]])
+            stage_exp_cache[span] = cached
+        return cached
+
     for index, (script_path, inline_source, effective_cwd) in enumerate(detections):
         invocation = invocations[index] if index < len(invocations) else None
         # The script's literal arguments resolve its argparse paths. This
@@ -10363,7 +10378,10 @@ def main() -> int:
                     raw_sw if os.path.isabs(raw_sw)
                     else str((effective_cwd or cwd) / raw_sw)
                 )
-            if invocation and invocation.get("script_has_unquoted_glob"):
+            if invocation and (
+                invocation.get("script_has_unquoted_glob")
+                or _offset_has_stage_expansion(invocation.get("offset"))
+            ):
                 event["_script_has_unquoted_glob"] = True
             step = build_step(args.bash_cmd, invocation, inline_source,
                               effective_cwd, budget)
