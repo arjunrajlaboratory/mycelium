@@ -9488,7 +9488,10 @@ _PYTHON_STARTUP_ENV_VARS = (
     "PYTHONSTARTUP",
     "PYTHONINSPECT",
 )
-_PYTHON_INTERP_RE = re.compile(r"^(?:python|pypy)(?:\d+(?:\.\d+)*)?(?:\.exe)?$", re.IGNORECASE)
+_PYTHON_INTERP_RE = re.compile(
+    r"^(?:python|pypy)(?:\d+(?:\.\d+)*)?(?:[td]{1,2})?(?:\.exe)?$",
+    re.IGNORECASE,
+)
 _SHELL_STARTUP_ENV_BY_CMD: dict[str, tuple[str, ...]] = {
     "bash": ("BASH_ENV", "ENV", "BASHOPTS", "SHELLOPTS", "CDPATH"),
     "sh": ("ENV", "BASH_ENV", "SHELLOPTS", "CDPATH"),
@@ -9897,28 +9900,60 @@ def _scan_site_packages_dir(d: str) -> bool:
     return False
 
 
-def _prefix_site_packages_dirs(prefix: str, py_ver: str | None) -> list[str]:
-    """Return existing `site-packages`/`dist-packages` dirs under `prefix`, scoped to `py_ver`
-    (e.g. `3.14`) when known so unrelated Python versions installed side-by-side are not scanned."""
-    import glob as _glob
+def _py_dir_matches_version(dir_name: str, py_ver: str | None) -> bool:
+    """Return True if a `lib/` subdirectory name matches Python version `py_ver` (or any Python 3).
 
+    Covers standard `pythonX.Y`, free-threaded `pythonX.Yt`, debug `pythonX.Yd`/`pythonX.Ytd`,
+    and Debian's unversioned `python3` (`lib/python3/dist-packages`), while NOT matching an
+    unrelated version like `python3.11` when `py_ver == "3.14"` [R23-P1-2, R24-P1-1].
+    """
+    low = dir_name.lower()
+    if low == "python3":
+        return True
+    if not low.startswith("python"):
+        return False
+    if py_ver is None:
+        return True
+    target = "python" + py_ver.lower()
+    if low == target:
+        return True
+    if low.startswith(target):
+        # Accept ABI suffixes like `t` (free-threaded) or `d` (debug), NOT another digit (`3.1` vs `3.14`).
+        nxt = low[len(target)]
+        return not nxt.isdigit()
+    return False
+
+
+def _prefix_site_packages_dirs(prefix: str, py_ver: str | None) -> list[str]:
+    """Return existing `site-packages`/`dist-packages` dirs under `prefix`, covering Debian
+    `python3/dist-packages`, `/usr/local/lib/...`, and free-threaded `pythonX.Yt/site-packages`,
+    scoped to `py_ver` when known [R23-P1-2, R24-P1-1]."""
     if not prefix:
         return []
-    esc = _glob.escape(prefix)
-    py_seg = f"python{py_ver}" if py_ver else "python*"
-    pats = (
-        os.path.join(esc, "lib", py_seg, "site-packages"),
-        os.path.join(esc, "lib64", py_seg, "site-packages"),
-        os.path.join(esc, "lib", py_seg, "dist-packages"),
-        os.path.join(esc, "Lib", "site-packages"),
-    )
     out: list[str] = []
     seen: set[str] = set()
-    for pat in pats:
-        for match in _glob.glob(pat):
-            if os.path.isdir(match) and match not in seen:
-                seen.add(match)
-                out.append(match)
+
+    def _add(p: str) -> None:
+        if os.path.isdir(p) and p not in seen:
+            seen.add(p)
+            out.append(p)
+
+    for lib_rel in ("lib", "lib64", os.path.join("local", "lib")):
+        lib_dir = os.path.join(prefix, lib_rel)
+        if not os.path.isdir(lib_dir):
+            continue
+        try:
+            with os.scandir(lib_dir) as it:
+                for entry in it:
+                    if not _py_dir_matches_version(entry.name, py_ver):
+                        continue
+                    if not entry.is_dir():
+                        continue
+                    for pkg_sub in ("site-packages", "dist-packages"):
+                        _add(os.path.join(entry.path, pkg_sub))
+        except OSError:
+            continue
+    _add(os.path.join(prefix, "Lib", "site-packages"))
     return out
 
 
@@ -10147,6 +10182,7 @@ def _python_user_site_has_startup_code(
         esc_home = _glob.escape(home)
         for pat in (
             os.path.join(esc_home, ".local", "lib", "python*", "site-packages"),
+            os.path.join(esc_home, ".local", "lib", "python*", "dist-packages"),
             os.path.join(esc_home, "Library", "Python", "*", "lib", "python", "site-packages"),
         ):
             for match in _glob.glob(pat):

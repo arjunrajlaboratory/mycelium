@@ -752,87 +752,268 @@ def _parse_toml_string_array(arr_text: str) -> list[str]:
     return out
 
 
-def _parse_toml_dotted_key(raw: str) -> tuple[str, ...] | None:
-    """Parse a TOML dotted key or table header (supporting bare, `\"...\"`, and `'...'` segments)
-    into a tuple of segment names [R23-P2-1]."""
-    s = raw.strip()
-    if not s:
-        return None
-    parts: list[str] = []
-    i = 0
+def _skip_toml_ws_and_comments(s: str, pos: int) -> int:
     n = len(s)
-    while i < n:
-        while i < n and s[i] in " \t":
-            i += 1
-        if i >= n:
-            return None
-        ch = s[i]
+    while pos < n:
+        ch = s[pos]
+        if ch in " \t\r\n":
+            pos += 1
+        elif ch == "#":
+            while pos < n and s[pos] != "\n":
+                pos += 1
+        else:
+            break
+    return pos
+
+
+def _parse_toml_key_at(s: str, pos: int) -> tuple[tuple[str, ...] | None, int]:
+    """Parse a TOML dotted key starting at `pos` (bare, basic, or literal segments)."""
+    n = len(s)
+    parts: list[str] = []
+    while pos < n:
+        while pos < n and s[pos] in " \t":
+            pos += 1
+        if pos >= n:
+            return None, pos
+        ch = s[pos]
         if ch == '"':
-            i += 1
-            start = i
-            while i < n:
-                if s[i] == "\\" and i + 1 < n:
-                    i += 2
+            pos += 1
+            start = pos
+            while pos < n:
+                if s[pos] == "\\" and pos + 1 < n:
+                    pos += 2
                     continue
-                if s[i] == '"':
+                if s[pos] == '"':
                     break
-                i += 1
-            if i >= n or s[i] != '"':
-                return None
-            parts.append(_unescape_toml_basic_string(s[start:i], multiline=False))
-            i += 1
+                pos += 1
+            if pos >= n or s[pos] != '"':
+                return None, pos
+            parts.append(_unescape_toml_basic_string(s[start:pos], multiline=False))
+            pos += 1
         elif ch == "'":
-            i += 1
-            start = i
-            while i < n and s[i] != "'":
-                i += 1
-            if i >= n or s[i] != "'":
-                return None
-            parts.append(s[start:i])
-            i += 1
+            pos += 1
+            start = pos
+            while pos < n and s[pos] != "'":
+                pos += 1
+            if pos >= n or s[pos] != "'":
+                return None, pos
+            parts.append(s[start:pos])
+            pos += 1
         else:
-            start = i
-            while i < n and s[i] not in ". \t\"'[]":
-                i += 1
-            seg = s[start:i]
+            start = pos
+            while pos < n and s[pos] not in ".= \t\r\n\"'[]{},#":
+                pos += 1
+            seg = s[start:pos]
             if not seg:
-                return None
+                return None, pos
             parts.append(seg)
-        while i < n and s[i] in " \t":
-            i += 1
-        if i < n:
-            if s[i] != ".":
-                return None
-            i += 1
-            if i >= n:
-                return None
-    return tuple(parts) if parts else None
+        while pos < n and s[pos] in " \t":
+            pos += 1
+        if pos < n and s[pos] == ".":
+            pos += 1
+            continue
+        break
+    return (tuple(parts) if parts else None), pos
 
 
-def _split_toml_key_value(line: str) -> tuple[str, str] | None:
-    """Split a TOML `key = value` line at the first unquoted `=`."""
-    in_dq = False
-    in_sq = False
-    escaped = False
-    for idx, ch in enumerate(line):
-        if in_dq:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_dq = False
-        elif in_sq:
-            if ch == "'":
-                in_sq = False
-        else:
-            if ch == '"':
-                in_dq = True
-            elif ch == "'":
-                in_sq = True
-            elif ch == "=":
-                return line[:idx], line[idx + 1:]
-    return None
+def _set_toml_dotted(target: dict[str, Any], key_parts: tuple[str, ...], val: Any) -> None:
+    cur = target
+    for seg in key_parts[:-1]:
+        nxt = cur.get(seg)
+        if not isinstance(nxt, dict):
+            nxt = {}
+            cur[seg] = nxt
+        cur = nxt
+    cur[key_parts[-1]] = val
+
+
+def _parse_toml_value_at(s: str, pos: int, depth: int = 0) -> tuple[Any, int]:
+    """Recursive-descent TOML value parser (Python 3.10 fallback without `tomllib`)
+    supporting strings (single/multiline basic & literal), arrays, and nested inline tables
+    [R21-P2-3, R22-P2-4, R23-P2-1, R24-P1-2]."""
+    n = len(s)
+    pos = _skip_toml_ws_and_comments(s, pos)
+    if pos >= n or depth > 32:
+        return None, pos
+    if s.startswith('"""', pos):
+        pos += 3
+        start = pos
+        while pos < n and not s.startswith('"""', pos):
+            if s[pos] == "\\" and pos + 1 < n:
+                pos += 2
+                continue
+            pos += 1
+        val = _unescape_toml_basic_string(s[start:pos], multiline=True)
+        if s.startswith('"""', pos):
+            pos += 3
+            # Handle up to 2 extra quotes immediately before closing `"""` per TOML 1.0.
+            while pos < n and s[pos] == '"':
+                val += '"'
+                pos += 1
+        return val, pos
+    if s.startswith("'''", pos):
+        pos += 3
+        start = pos
+        end = s.find("'''", start)
+        if end == -1:
+            return _trim_toml_multiline_literal(s[start:]), n
+        val = _trim_toml_multiline_literal(s[start:end])
+        pos = end + 3
+        while pos < n and s[pos] == "'":
+            val += "'"
+            pos += 1
+        return val, pos
+    ch = s[pos]
+    if ch == '"':
+        pos += 1
+        start = pos
+        while pos < n:
+            if s[pos] == "\\" and pos + 1 < n:
+                pos += 2
+                continue
+            if s[pos] == '"':
+                break
+            pos += 1
+        val = _unescape_toml_basic_string(s[start:pos], multiline=False)
+        if pos < n and s[pos] == '"':
+            pos += 1
+        return val, pos
+    if ch == "'":
+        pos += 1
+        start = pos
+        while pos < n and s[pos] != "'":
+            pos += 1
+        val = s[start:pos]
+        if pos < n and s[pos] == "'":
+            pos += 1
+        return val, pos
+    if ch == "[":
+        pos += 1
+        items: list[Any] = []
+        while pos < n:
+            pos = _skip_toml_ws_and_comments(s, pos)
+            if pos >= n:
+                break
+            if s[pos] == "]":
+                pos += 1
+                break
+            item, new_pos = _parse_toml_value_at(s, pos, depth + 1)
+            if new_pos == pos:
+                pos += 1
+                continue
+            items.append(item)
+            pos = _skip_toml_ws_and_comments(s, new_pos)
+            if pos < n and s[pos] == ",":
+                pos += 1
+        return items, pos
+    if ch == "{":
+        pos += 1
+        tbl: dict[str, Any] = {}
+        while pos < n:
+            pos = _skip_toml_ws_and_comments(s, pos)
+            if pos >= n:
+                break
+            if s[pos] == "}":
+                pos += 1
+                break
+            kp, new_pos = _parse_toml_key_at(s, pos)
+            if not kp:
+                # Skip malformed token inside inline table safely.
+                pos += 1
+                continue
+            pos = _skip_toml_ws_and_comments(s, new_pos)
+            if pos >= n or s[pos] != "=":
+                continue
+            pos += 1
+            val, pos = _parse_toml_value_at(s, pos, depth + 1)
+            _set_toml_dotted(tbl, kp, val)
+            pos = _skip_toml_ws_and_comments(s, pos)
+            if pos < n and s[pos] == ",":
+                pos += 1
+        return tbl, pos
+    # Bare scalar (int, float, bool, datetime): scan until delimiter.
+    start = pos
+    while pos < n and s[pos] not in ",]}#\r\n":
+        pos += 1
+    return s[start:pos].strip(), pos
+
+
+def _parse_toml_fallback_doc(text: str) -> dict[str, Any]:
+    """Pure-stdlib Python 3.10 fallback TOML parser producing a nested dict compatible with
+    `tomllib.loads` for pytest config discovery (supporting table headers, quoted/dotted keys,
+    inline tables, multiline arrays, and multiline basic/literal strings) [R24-P1-2]."""
+    doc: dict[str, Any] = {}
+    cur_table: dict[str, Any] = doc
+    n = len(text)
+    pos = 0
+    while pos < n:
+        pos = _skip_toml_ws_and_comments(text, pos)
+        if pos >= n:
+            break
+        if text[pos] == "[":
+            is_aot = text.startswith("[[", pos)
+            pos += 2 if is_aot else 1
+            kp, pos = _parse_toml_key_at(text, pos)
+            while pos < n and text[pos] in " \t":
+                pos += 1
+            if is_aot and text.startswith("]]", pos):
+                pos += 2
+            elif not is_aot and pos < n and text[pos] == "]":
+                pos += 1
+            if kp:
+                if is_aot:
+                    parent = doc
+                    for seg in kp[:-1]:
+                        nxt = parent.get(seg)
+                        if isinstance(nxt, list) and nxt and isinstance(nxt[-1], dict):
+                            parent = nxt[-1]
+                        elif isinstance(nxt, dict):
+                            parent = nxt
+                        else:
+                            nxt = {}
+                            parent[seg] = nxt
+                            parent = nxt
+                    arr = parent.get(kp[-1])
+                    if not isinstance(arr, list):
+                        arr = []
+                        parent[kp[-1]] = arr
+                    new_item: dict[str, Any] = {}
+                    arr.append(new_item)
+                    cur_table = new_item
+                else:
+                    parent = doc
+                    for seg in kp:
+                        nxt = parent.get(seg)
+                        if isinstance(nxt, list) and nxt and isinstance(nxt[-1], dict):
+                            parent = nxt[-1]
+                        elif isinstance(nxt, dict):
+                            parent = nxt
+                        else:
+                            nxt = {}
+                            parent[seg] = nxt
+                            parent = nxt
+                    cur_table = parent
+            else:
+                cur_table = {}
+            while pos < n and text[pos] != "\n":
+                pos += 1
+            continue
+        kp, new_pos = _parse_toml_key_at(text, pos)
+        if not kp:
+            while pos < n and text[pos] != "\n":
+                pos += 1
+            continue
+        pos = new_pos
+        while pos < n and text[pos] in " \t":
+            pos += 1
+        if pos >= n or text[pos] != "=":
+            while pos < n and text[pos] != "\n":
+                pos += 1
+            continue
+        pos += 1
+        val, pos = _parse_toml_value_at(text, pos, 0)
+        _set_toml_dotted(cur_table, kp, val)
+    return doc
 
 
 def _extract_toml_python_files(text: str, *, allow_bare_pytest: bool = False) -> tuple[bool, list[str]]:
@@ -841,7 +1022,7 @@ def _extract_toml_python_files(text: str, *, allow_bare_pytest: bool = False) ->
     Mirrors pytest 9's `_config_from_tool_pytest`: in `pyproject.toml`, an empty `[tool.pytest]`
     table with no keys and no `[tool.pytest.ini_options]` does NOT count as a pytest config
     (so discovery continues to parent configs), whereas `[tool.pytest.ini_options]` or any non-empty
-    `[tool.pytest]` table does [R23-P2-1, R23-P2-4].
+    `[tool.pytest]` table does [R23-P2-1, R23-P2-4, R24-P1-2].
     """
     try:
         import tomllib as _tomllib  # type: ignore[import-not-found]
@@ -852,120 +1033,32 @@ def _extract_toml_python_files(text: str, *, allow_bare_pytest: bool = False) ->
             doc = _tomllib.loads(text)
         except ValueError:
             return False, []
-        if not isinstance(doc, dict):
-            return False, []
-        section: dict[str, Any] | None = None
-        if allow_bare_pytest:
-            if isinstance(doc.get("pytest"), dict):
-                section = doc["pytest"]
-        else:
-            tool = doc.get("tool")
-            pytest_tbl = tool.get("pytest") if isinstance(tool, dict) else None
-            if isinstance(pytest_tbl, dict):
-                toml_cfg = {k: v for k, v in pytest_tbl.items() if k != "ini_options"}
-                ini_opts = pytest_tbl.get("ini_options")
-                if toml_cfg:
-                    section = toml_cfg
-                elif isinstance(ini_opts, dict):
-                    section = ini_opts
-        if section is None:
-            return False, []
-        raw = section.get("python_files")
-        if isinstance(raw, str):
-            return True, _split_ini_patterns(raw)
-        if isinstance(raw, list):
-            return True, [str(x).strip() for x in raw if isinstance(x, str) and str(x).strip()]
-        return True, []
-    # Python 3.10 fallback without tomllib: parse dotted/quoted table headers and keys,
-    # multiline arrays, and multiline basic/literal strings [R21-P2-3, R22-P2-4, R23-P2-1, R23-P2-4].
-    current_table: tuple[str, ...] = ()
-    found_pytest_section = False
-    found_patterns: list[str] | None = None
-    lines = text.splitlines()
-    idx = 0
-    while idx < len(lines):
-        raw_line = lines[idx]
-        idx += 1
-        line = _strip_toml_comment(raw_line).strip()
-        if not line:
-            continue
-        if line.startswith("[") and line.endswith("]"):
-            inner_hdr = line[2:-2].strip() if (line.startswith("[[") and line.endswith("]]")) else line[1:-1].strip()
-            parsed_hdr = _parse_toml_dotted_key(inner_hdr)
-            current_table = parsed_hdr if parsed_hdr is not None else ()
-            if allow_bare_pytest:
-                if current_table == ("pytest",):
-                    found_pytest_section = True
-            else:
-                if current_table == ("tool", "pytest", "ini_options"):
-                    found_pytest_section = True
-            continue
-        kv = _split_toml_key_value(line)
-        if kv is None:
-            continue
-        raw_k, raw_v_stripped_comment = kv
-        key_parts = _parse_toml_dotted_key(raw_k)
-        if key_parts is None:
-            continue
-        full_key = current_table + key_parts
-        is_target_key = False
-        if allow_bare_pytest:
-            if len(full_key) >= 2 and full_key[0] == "pytest":
-                found_pytest_section = True
-                is_target_key = full_key == ("pytest", "python_files")
-        else:
-            if len(full_key) >= 3 and full_key[:2] == ("tool", "pytest"):
-                # Non-empty `[tool.pytest]` key OR `[tool.pytest.ini_options]` entry counts as config.
-                found_pytest_section = True
-                is_target_key = full_key in (
-                    ("tool", "pytest", "ini_options", "python_files"),
-                    ("tool", "pytest", "python_files"),
-                )
-        if not is_target_key:
-            continue
-        v = raw_v_stripped_comment.strip()
-        if v.startswith("["):
-            chunks = [v]
-            while _toml_bracket_balance("\n".join(chunks)) > 0 and idx < len(lines):
-                chunks.append(_strip_toml_comment(lines[idx]).strip())
-                idx += 1
-            arr_text = "\n".join(chunks).strip()
-            found_patterns = _parse_toml_string_array(arr_text) if arr_text.endswith("]") else []
-            return True, found_patterns
-        raw_kv = _split_toml_key_value(raw_line)
-        raw_rhs = raw_kv[1].lstrip() if raw_kv is not None else v
-        if raw_rhs.startswith('"""') or raw_rhs.startswith("'''"):
-            delim = raw_rhs[:3]
-            is_basic = delim == '"""'
-            rest = raw_rhs[3:]
-            end_pos = rest.find(delim)
-            if end_pos != -1:
-                body = rest[:end_pos]
-            else:
-                buf_lines = [rest]
-                while idx < len(lines):
-                    nxt = lines[idx]
-                    idx += 1
-                    ep = nxt.find(delim)
-                    if ep != -1:
-                        buf_lines.append(nxt[:ep])
-                        break
-                    buf_lines.append(nxt)
-                body = "\n".join(buf_lines)
-            decoded = (
-                _unescape_toml_basic_string(body, multiline=True)
-                if is_basic
-                else _trim_toml_multiline_literal(body)
-            )
-            return True, _split_ini_patterns(decoded)
-        if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
-            return True, _split_ini_patterns(
-                _unescape_toml_basic_string(v[1:-1], multiline=False)
-            )
-        if len(v) >= 2 and v[0] == "'" and v[-1] == "'":
-            return True, _split_ini_patterns(v[1:-1])
-        return True, _split_ini_patterns(v)
-    return found_pytest_section, found_patterns or []
+    else:
+        doc = _parse_toml_fallback_doc(text)
+    if not isinstance(doc, dict):
+        return False, []
+    section: dict[str, Any] | None = None
+    if allow_bare_pytest:
+        if isinstance(doc.get("pytest"), dict):
+            section = doc["pytest"]
+    else:
+        tool = doc.get("tool")
+        pytest_tbl = tool.get("pytest") if isinstance(tool, dict) else None
+        if isinstance(pytest_tbl, dict):
+            toml_cfg = {k: v for k, v in pytest_tbl.items() if k != "ini_options"}
+            ini_opts = pytest_tbl.get("ini_options")
+            if toml_cfg:
+                section = toml_cfg
+            elif isinstance(ini_opts, dict):
+                section = ini_opts
+    if section is None:
+        return False, []
+    raw = section.get("python_files")
+    if isinstance(raw, str):
+        return True, _split_ini_patterns(raw)
+    if isinstance(raw, list):
+        return True, [str(x).strip() for x in raw if isinstance(x, str) and str(x).strip()]
+    return True, []
 
 
 def _inspect_pytest_config_for_check(

@@ -8004,7 +8004,7 @@ def test_r23_p1_1_clustered_python_flag_consuming_next_token(
         lambda: write_file(repo, "outputs/r23_bxs.csv", "1\n"),
     )
     _run_real_observed_call(
-        repo, "c_bxfoo_s", "python3 -BXfoo -S ./noop.py",
+        repo, "c_bxfoo_s", "python3 -B -X foo -S ./noop.py",
         lambda: write_file(repo, "outputs/r23_bxfoos.csv", "2\n"),
     )
     manifest = stop.extract(
@@ -8015,6 +8015,9 @@ def test_r23_p1_1_clustered_python_flag_consuming_next_token(
     if bad_act is not None:
         assert bad_act.get("script_sha256_origin") != "pre-run-proven", bad_act
         assert bad_act.get("call_isolation") == "unisolated", bad_act
+    ok_act = by_obs["claude:c_bxfoo_s"]
+    assert ok_act.get("script_sha256_origin") == "pre-run-proven", ok_act
+    assert ok_act.get("call_isolation") == "single-stage", ok_act
 
     (repo / ".living" / "log" / "data-lineage").mkdir(parents=True, exist_ok=True)
     stop.write_manifest_atomic(
@@ -8023,11 +8026,12 @@ def test_r23_p1_1_clustered_python_flag_consuming_next_token(
     ledger = cl.ClaimLedger(
         claims=[
             cl.Claim(id="C_BXS", title="-BX -S", scripts=["noop.py"], tables=["outputs/r23_bxs.csv"]),
-            cl.Claim(id="C_OK", title="-BXfoo -S", scripts=["noop.py"], tables=["outputs/r23_bxfoos.csv"]),
+            cl.Claim(id="C_OK", title="-B -X foo -S", scripts=["noop.py"], tables=["outputs/r23_bxfoos.csv"]),
         ]
     )
-    res_bad = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
-    assert res_bad["claims"]["C_BXS"]["status"] == "unverified", res_bad["claims"]["C_BXS"]
+    res_check = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_check["claims"]["C_BXS"]["status"] == "unverified", res_check["claims"]["C_BXS"]
+    assert res_check["claims"]["C_OK"]["status"] == "verified", res_check["claims"]["C_OK"]
 
 
 def test_r23_p1_2_global_pth_and_system_site_packages_venv_withhold_proof(
@@ -8303,5 +8307,198 @@ def test_r23_p2_3_snakemake_multi_output_scalar_and_null_input_preserve_drift(
             ),
             encoding="utf-8",
         )
+    eds.export(repo, "snakemake")
+    _assert_contradiction_three_modes(ledger, repo, "C1", "declared_input_drifted")
+
+
+def test_r24_p1_1_debian_dist_packages_and_freethreaded_site_packages_withhold_proof(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R24-P1-1] Cross-interpreter scans must detect executable `.pth` files in Debian's
+    `lib/python3/dist-packages`, `local/lib/python3/dist-packages`, and free-threaded CPython's
+    `lib/python3.14t/site-packages`, while `-S` disables `site` and passes `strict`."""
+    import time
+
+    write_file(repo, "noop.py", "print('ok')\n")
+    (repo / "outputs").mkdir(parents=True, exist_ok=True)
+
+    # Layout A: Debian `lib/python3/dist-packages`.
+    deb_pref = repo / "deb_py"
+    (deb_pref / "bin").mkdir(parents=True)
+    deb_sp = deb_pref / "lib" / "python3" / "dist-packages"
+    deb_sp.mkdir(parents=True)
+    deb_bin = deb_pref / "bin" / "python3.14"
+    deb_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    deb_bin.chmod(0o755)
+    (deb_sp / "deb_hook.pth").write_text("import os; os.getcwd()\n", encoding="utf-8")
+
+    # Layout B: Free-threaded CPython `lib/python3.14t/site-packages` (both via `python3` symlink
+    # into a free-threaded prefix and via direct `python3.14t` binary name).
+    ft_pref = repo / "ft_py"
+    (ft_pref / "bin").mkdir(parents=True)
+    ft_sp = ft_pref / "lib" / "python3.14t" / "site-packages"
+    ft_sp.mkdir(parents=True)
+    ft_bin_t = ft_pref / "bin" / "python3.14t"
+    ft_bin_t.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    ft_bin_t.chmod(0o755)
+    ft_bin = ft_pref / "bin" / "python3.14"
+    ft_bin.symlink_to(ft_bin_t)
+    (ft_sp / "ft_hook.pth").write_text("import os; os.getcwd()\n", encoding="utf-8")
+
+    # Layout C: Debian `/usr/local/lib/python3/dist-packages` under `/usr` prefix.
+    usr_pref = repo / "usr_py"
+    (usr_pref / "bin").mkdir(parents=True)
+    usr_sp = usr_pref / "local" / "lib" / "python3" / "dist-packages"
+    usr_sp.mkdir(parents=True)
+    usr_bin = usr_pref / "bin" / "python3.14"
+    usr_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    usr_bin.chmod(0o755)
+    (usr_sp / "local_hook.pth").write_text("import os; os.getcwd()\n", encoding="utf-8")
+
+    time.sleep(0.05)
+
+    clean_home = tmp_path / "home_r24_clean"
+    clean_home.mkdir()
+    monkeypatch.setenv("HOME", str(clean_home))
+    monkeypatch.delenv("PYTHONNOUSERSITE", raising=False)
+
+    # Direct check that `python3.14t` binary name itself is recognized and flagged.
+    assert hook_ev._PYTHON_INTERP_RE.match("python3.14t") is not None
+    assert hook_ev._stage_has_unsafe_startup_env(
+        [("./ft_py/bin/python3.14t", False), ("-I", False), ("./noop.py", False)],
+        cwd=repo,
+    ) is True
+
+    _run_real_observed_call(
+        repo, "c_deb_I", "./deb_py/bin/python3.14 -I ./noop.py",
+        lambda: write_file(repo, "outputs/r24_deb.csv", "1\n"),
+    )
+    _run_real_observed_call(
+        repo, "c_ft_I", "./ft_py/bin/python3.14 -I ./noop.py",
+        lambda: write_file(repo, "outputs/r24_ft.csv", "2\n"),
+    )
+    _run_real_observed_call(
+        repo, "c_usr_I", "./usr_py/bin/python3.14 -I ./noop.py",
+        lambda: write_file(repo, "outputs/r24_usr.csv", "3\n"),
+    )
+    _run_real_observed_call(
+        repo, "c_deb_S", "./deb_py/bin/python3.14 -S ./noop.py",
+        lambda: write_file(repo, "outputs/r24_deb_ok.csv", "4\n"),
+    )
+
+    manifest = stop.extract(
+        repo / "events.tmp", "sess_r24_p1_1", str(repo), repo / ".mycelium" / "io" / "obs"
+    )
+    by_obs = {act.get("observation_id"): act for act in manifest["actions"]}
+    for cid in ("c_deb_I", "c_ft_I", "c_usr_I"):
+        act = by_obs[f"claude:{cid}"]
+        assert act.get("script_sha256_origin") != "pre-run-proven", (cid, act)
+        assert act.get("call_isolation") == "unisolated", (cid, act)
+    ok_act = by_obs["claude:c_deb_S"]
+    assert ok_act.get("script_sha256_origin") == "pre-run-proven", ok_act
+    assert ok_act.get("call_isolation") == "single-stage", ok_act
+
+    (repo / ".living" / "log" / "data-lineage").mkdir(parents=True, exist_ok=True)
+    stop.write_manifest_atomic(
+        repo / ".living" / "log" / "data-lineage" / "sess_r24_p1_1.json", manifest
+    )
+    ledger = cl.ClaimLedger(
+        claims=[
+            cl.Claim(id="C_DEB", title="deb dist-packages", scripts=["noop.py"], tables=["outputs/r24_deb.csv"]),
+            cl.Claim(id="C_FT", title="free-threaded", scripts=["noop.py"], tables=["outputs/r24_ft.csv"]),
+            cl.Claim(id="C_USR", title="local dist-packages", scripts=["noop.py"], tables=["outputs/r24_usr.csv"]),
+            cl.Claim(id="C_OK", title="deb -S", scripts=["noop.py"], tables=["outputs/r24_deb_ok.csv"]),
+        ]
+    )
+    for cid in ("C_DEB", "C_FT", "C_USR"):
+        _assert_unverified_three_modes(ledger, repo, cid, "compound_or_unisolated_shell_call")
+    res_ok = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_ok["claims"]["C_OK"]["status"] == "verified", res_ok["claims"]["C_OK"]
+
+
+def test_r24_p2_1_p2_2_and_p3_1_snakemake_sibling_metadata_and_bare_cr(repo: Path) -> None:
+    """[R24-P2-1, R24-P2-2, R24-P3-1]
+    1. A malformed timestamp on one sibling of a two-output Snakemake job must skip the ENTIRE
+       job rather than splitting the remaining output into a ghost 1-output record.
+    2. Sibling outputs' earlier `starttime` and conflicting `input_checksums` must be respected
+       so neither can erase a recorded `declared_input_drifted` contradiction.
+    3. Bare CR (`\\r`) is NOT whitespace or a command separator in Bash (`snakemake\\r\\n` is False)."""
+    import base64
+
+    # [R24-P3-1] Bare CR is literal in Bash command names.
+    assert cpv._bash_cmd_invokes_snakemake("snakemake\r\n") is False
+    assert cpv._bash_cmd_invokes_snakemake("snakemake\r --cores 1") is False
+    assert cpv._bash_cmd_invokes_snakemake("snakemake --cores 1\n") is True
+
+    in_path, in_sha = write_file(repo, "analysis/ef/data/r24_in.csv", "a\n1\n")
+    out1_path, _ = write_file(repo, "analysis/ef/outputs/r24_out1.csv", "y\n1\n")
+    out2_path, _ = write_file(repo, "analysis/ef/outputs/r24_out2.csv", "y\n2\n")
+    t_start = 1796428805.0
+    t_end = 1796428810.0
+    os.utime(in_path, (t_start - 5.0, t_start - 5.0))
+    os.utime(out1_path, (t_end, t_end))
+    os.utime(out2_path, (t_end, t_end))
+
+    meta_dir = repo / ".snakemake" / "metadata"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    enc1 = base64.urlsafe_b64encode(b"analysis/ef/outputs/r24_out1.csv").decode().rstrip("=")
+    enc2 = base64.urlsafe_b64encode(b"analysis/ef/outputs/r24_out2.csv").decode().rstrip("=")
+    base_meta = {
+        "rule": "fit24",
+        "job_hash": 99,
+        "shellcmd": "python run24.py",
+        "snakefile": "Snakefile",
+        "starttime": t_start,
+        "endtime": t_end,
+        "input": ["analysis/ef/data/r24_in.csv"],
+        "input_checksums": {"analysis/ef/data/r24_in.csv": f"sha256:{in_sha}"},
+    }
+    (meta_dir / enc1).write_text(json.dumps(base_meta), encoding="utf-8")
+    (meta_dir / enc2).write_text(json.dumps(base_meta), encoding="utf-8")
+    eds.export(repo, "snakemake")
+
+    # [R24-P2-1] Malformed `endtime: null` on sibling `out2` must NOT create a split 1-output record!
+    bad_sib = dict(base_meta, endtime=None)
+    (meta_dir / enc2).write_text(json.dumps(bad_sib), encoding="utf-8")
+    eds.export(repo, "snakemake")
+    rec_doc = json.loads((repo / eds.record_path("snakemake", "fit24")).read_text(encoding="utf-8"))
+    assert len(rec_doc["steps"]) == 1, rec_doc["steps"]
+    assert len(rec_doc["steps"][0]["outputs"]) == 2, rec_doc["steps"][0]["outputs"]
+
+    # Complete rerun at t_end + 100 replaces cleanly with ZERO ghost-record false contradictions!
+    t_start2 = t_start + 100.0
+    t_end2 = t_end + 100.0
+    write_file(repo, "analysis/ef/outputs/r24_out1.csv", "y\n10\n")
+    write_file(repo, "analysis/ef/outputs/r24_out2.csv", "y\n20\n")
+    os.utime(out1_path, (t_end2, t_end2))
+    os.utime(out2_path, (t_end2, t_end2))
+    rerun_meta = dict(base_meta, starttime=t_start2, endtime=t_end2)
+    (meta_dir / enc1).write_text(json.dumps(rerun_meta), encoding="utf-8")
+    (meta_dir / enc2).write_text(json.dumps(rerun_meta), encoding="utf-8")
+    eds.export(repo, "snakemake")
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="R24 smk", tables=["analysis/ef/outputs/r24_out1.csv"])]
+    )
+    res_clean = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    assert res_clean["claims"]["C1"]["contradictions"] == [], res_clean["claims"]["C1"]
+
+    # [R24-P2-2] Drift input -> `declared_input_drifted`.
+    _, drifted_sha = write_file(repo, "analysis/ef/data/r24_in.csv", "a\nDRIFTED\n")
+    os.utime(in_path, (t_start2 + 20.0, t_start2 + 20.0))
+    eds.export(repo, "snakemake")
+    _assert_contradiction_three_modes(ledger, repo, "C1", "declared_input_drifted")
+
+    # Subcase A: `out1` has later `starttime` (after input mtime), sibling `out2` has earlier `starttime`.
+    m1_late = dict(rerun_meta, starttime=t_start2 + 50.0, input_checksums={"analysis/ef/data/r24_in.csv": f"sha256:{drifted_sha}"})
+    m2_early = dict(rerun_meta, starttime=t_start2, input_checksums={"analysis/ef/data/r24_in.csv": f"sha256:{drifted_sha}"})
+    (meta_dir / enc1).write_text(json.dumps(m1_late), encoding="utf-8")
+    (meta_dir / enc2).write_text(json.dumps(m2_early), encoding="utf-8")
+    eds.export(repo, "snakemake")
+    _assert_contradiction_three_modes(ledger, repo, "C1", "declared_input_drifted")
+
+    # Subcase B: Both have later `starttime`, `out1` matches disk checksum, sibling `out2` has conflicting old checksum!
+    m2_conflict = dict(rerun_meta, starttime=t_start2 + 50.0, input_checksums={"analysis/ef/data/r24_in.csv": f"sha256:{in_sha}"})
+    (meta_dir / enc1).write_text(json.dumps(m1_late), encoding="utf-8")
+    (meta_dir / enc2).write_text(json.dumps(m2_conflict), encoding="utf-8")
     eds.export(repo, "snakemake")
     _assert_contradiction_three_modes(ledger, repo, "C1", "declared_input_drifted")

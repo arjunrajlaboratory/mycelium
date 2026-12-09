@@ -3235,8 +3235,9 @@ def test_r23_p2_1_toml_quoted_table_header_fallback_without_tomllib(
 
 
 def test_r23_p2_2_python_bootstrap_preserves_isolated_sys_path(tmp_path: Path) -> None:
-    """[R23-P2-2] `_PYTHON_BOOTSTRAP` must NOT inject the script directory into `sys.path` when
-    the launcher passes `-I` (isolated mode), matching native `python -I` import semantics."""
+    """[R23-P2-2 + R24-P3-2] `_PYTHON_BOOTSTRAP` must NOT inject the script directory into
+    `sys.path` when the launcher passes `-I` (isolated mode) or `-P` (safe_path), matching
+    native `python -I` / `python -P` import semantics."""
     _write(tmp_path / "checks" / "sibling_r23.py", "VAL = 1\n")
     _write(tmp_path / "checks" / "check_sib.py", "import sibling_r23\nassert sibling_r23.VAL == 1\n")
     iso_wrapper = _write(
@@ -3244,6 +3245,11 @@ def test_r23_p2_2_python_bootstrap_preserves_isolated_sys_path(tmp_path: Path) -
         f"#!/bin/sh\nexec {sys.executable} -I \"$@\"\n",
     )
     iso_wrapper.chmod(0o755)
+    safe_wrapper = _write(
+        tmp_path / "py_safe_r23.sh",
+        f"#!/bin/sh\nexec {sys.executable} -P \"$@\"\n",
+    )
+    safe_wrapper.chmod(0o755)
 
     root, ledger, c1 = _basic_repo(tmp_path, checks=["checks/check_sib.py"])
     # Normal python adds script directory to sys.path[0] -> sibling import succeeds.
@@ -3254,6 +3260,12 @@ def test_r23_p2_2_python_bootstrap_preserves_isolated_sys_path(tmp_path: Path) -
     rec_iso = ccr.run_claim_checks(c1, ledger, root, runner="python", python_exe=str(iso_wrapper))
     assert rec_iso["status"] == "failed", rec_iso
     assert "ModuleNotFoundError" in rec_iso["checks"][0]["stderr_tail"], rec_iso
+
+    # `-P` (Python 3.11+ safe_path) also omits script directory from sys.path -> sibling import fails!
+    if sys.version_info >= (3, 11):
+        rec_safe = ccr.run_claim_checks(c1, ledger, root, runner="python", python_exe=str(safe_wrapper))
+        assert rec_safe["status"] == "failed", rec_safe
+        assert "ModuleNotFoundError" in rec_safe["checks"][0]["stderr_tail"], rec_safe
 
 
 def test_r23_p2_4_empty_nested_tool_pytest_does_not_mask_parent_pytest_ini(
@@ -3284,3 +3296,33 @@ def test_r23_p2_4_empty_nested_tool_pytest_does_not_mask_parent_pytest_ini(
     monkeypatch.setitem(sys.modules, "tomllib", None)
     cfg_fb, _ = ccr._find_pytest_config_for_check(root / "pkg" / "tests" / "test_nest.py", root)
     assert cfg_fb == root / "pytest.ini", cfg_fb
+
+
+def test_r24_p1_2_toml_inline_tables_fallback_without_tomllib(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R24-P1-2] Without `tomllib` (Python 3.10 fallback), inline TOML tables defining
+    `python_files` under `[tool.pytest]`, `[tool]`, top-level `tool = {...}`, or `pytest.toml`
+    must parse identically to `tomllib` so `auto` executes failing tests under pytest."""
+    monkeypatch.setitem(sys.modules, "tomllib", None)
+
+    cases = [
+        ('[tool.pytest]\nini_options = { python_files = ["verify_*.py"] }\n', False, True, ["verify_*.py"]),
+        ('[tool]\npytest = { python_files = ["verify_*.py"] }\n', False, True, ["verify_*.py"]),
+        ('tool = { pytest = { ini_options = { python_files = ["verify_*.py"] } } }\n', False, True, ["verify_*.py"]),
+        ('pytest = { python_files = ["verify_*.py"] }\n', True, True, ["verify_*.py"]),
+        ('[tool.pytest]\n', False, False, []),
+        ('[tool.pytest]\nini_options = {}\n', False, True, []),
+    ]
+    for raw_toml, bare, exp_sec, exp_pats in cases:
+        has_sec, pats = ccr._extract_toml_python_files(raw_toml, allow_bare_pytest=bare)
+        assert (has_sec, pats) == (exp_sec, exp_pats), (raw_toml, has_sec, pats)
+
+    repo = tmp_path / "r_inl"
+    _write(repo / "pyproject.toml", '[tool.pytest]\nini_options = { python_files = ["verify_*.py"] }\n')
+    _write(repo / "checks" / "verify_inl.py", "def test_fail():\n    assert False\n")
+    root, ledger, c1 = _basic_repo(repo, checks=["checks/verify_inl.py"])
+    rec = ccr.run_claim_checks(c1, ledger, root, runner="auto")
+    assert rec["status"] == "failed", rec
+    assert rec["checks"][0]["runner"] == "pytest", rec
+    assert rec["checks"][0]["failed_count"] == 1

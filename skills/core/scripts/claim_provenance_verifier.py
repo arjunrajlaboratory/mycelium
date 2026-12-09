@@ -2586,8 +2586,8 @@ def _split_shell_stages_quote_aware(cmd: str) -> list[str]:
                 i += 1
                 continue
             if c == "#" and at_word_start:
-                # Shell comment extends to end of line; do not treat `;`/`|` inside comments as stages.
-                while i < n and cmd[i] not in ("\n", "\r"):
+                # Shell comment extends to LF (not bare CR); do not treat `;`/`|` inside comments as stages.
+                while i < n and cmd[i] != "\n":
                     i += 1
                 continue
             if c in ("'", '"'):
@@ -2602,8 +2602,8 @@ def _split_shell_stages_quote_aware(cmd: str) -> list[str]:
                 at_word_start = False
                 i += 2
                 continue
-            if c in (";", "|", "&", "\n", "\r"):
-                stage = "".join(buf).strip()
+            if c in (";", "|", "&", "\n"):
+                stage = "".join(buf).strip(" \t\n")
                 if stage:
                     stages.append(stage)
                 buf = []
@@ -2646,7 +2646,7 @@ def _split_shell_stages_quote_aware(cmd: str) -> list[str]:
             if c == '"':
                 quote = None
             i += 1
-    tail = "".join(buf).strip()
+    tail = "".join(buf).strip(" \t\n")
     if tail:
         stages.append(tail)
     return stages
@@ -2654,8 +2654,8 @@ def _split_shell_stages_quote_aware(cmd: str) -> list[str]:
 
 def _bash_cmd_invokes_snakemake(bash_cmd: str | None) -> bool:
     """Return True if a recorded ``bash_cmd`` invokes ``snakemake`` in command position
-    (even with a custom `-s` file or `\\<newline>` line continuation, while ignoring script
-    arguments and comments like `--label ';'` / `# old; snakemake`) [R21-P3-1]."""
+    (even with a custom `-s` file or `\\<LF>` line continuation, while ignoring script
+    arguments, comments like `--label ';'` / `# old; snakemake`, and bare CR) [R21-P3-1, R24-P3-1]."""
     if not isinstance(bash_cmd, str):
         return False
     collapsed_for_prefilter = bash_cmd.replace("\\\n", "")
@@ -2663,9 +2663,13 @@ def _bash_cmd_invokes_snakemake(bash_cmd: str | None) -> bool:
         return False
     for stage_str in _split_shell_stages_quote_aware(bash_cmd):
         try:
-            tokens = shlex.split(stage_str)
+            lex = shlex.shlex(stage_str, posix=True)
+            lex.whitespace = " \t\n"
+            lex.whitespace_split = True
+            lex.commenters = ""
+            tokens = list(lex)
         except ValueError:
-            tokens = stage_str.split()
+            tokens = [t for t in re.split(r"[ \t\n]+", stage_str) if t]
         if tokens and _stage_tokens_invoke_snakemake(tokens):
             return True
     return False

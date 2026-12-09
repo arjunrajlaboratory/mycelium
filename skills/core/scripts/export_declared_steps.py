@@ -751,53 +751,113 @@ def _snakemake_steps(
         except (OSError, ValueError, RecursionError):
             warnings.append(f"unreadable Snakemake record for {output}; skipped")
             continue
-        if not isinstance(body, dict) or body.get("incomplete") or output in incomplete \
-                or not isinstance(body.get("rule"), str):
+        if not isinstance(body, dict) or not isinstance(body.get("rule"), str):
+            continue
+        rel, _ = _repo_path(root, "", output)
+        if rel is None:
+            continue  # not a repository file
+        # [R24-P2-1] Group EVERY output of a job BEFORE checking `incomplete` or malformed
+        # timestamps so a bad timestamp on one sibling skips the ENTIRE job instead of
+        # splitting a multi-output job into a partial single-output ghost record!
+        key = (body["rule"], body.get("job_hash"), body.get("shellcmd"))
+        job = jobs.setdefault(key, {"body": body, "outputs": [], "skip": False})
+        job["outputs"].append((output, body))
+        if body.get("incomplete") or output in incomplete:
+            job["skip"] = True
             continue
         # [R19-P2-2 + R20-P2-1] Reject present-but-null/malformed/non-finite timing fields instead
         # of coercing them to None (which would bypass mtime checks and erase recorded drift).
         if "starttime" in body and _finite_float(body.get("starttime")) is None:
             warnings.append(f"malformed Snakemake starttime for {output}; skipped")
+            job["skip"] = True
             continue
         if "endtime" in body and _finite_float(body.get("endtime")) is None:
             warnings.append(f"malformed Snakemake endtime for {output}; skipped")
+            job["skip"] = True
             continue
-        rel, _ = _repo_path(root, "", output)
-        if rel is None:
-            continue  # not a repository file
-        # A missing output stays in its job (a `temp()` output Snakemake has
-        # deleted keeps its metadata): the job is known by all its outputs.
-        key = (body["rule"], body.get("job_hash"), body.get("shellcmd"))
-        job = jobs.setdefault(key, {"body": body, "outputs": []})
-        job["outputs"].append((output, body))
     steps = []
     for (rule, _, _), job in jobs.items():
+        if job.get("skip"):
+            continue
         if not any((root / rel).exists() for raw, _ in job["outputs"]
                    for rel in [_repo_path(root, "", raw)[0]] if rel):
             continue  # every output is gone: a record of nothing here
         body = job["body"]
-        start = _finite_float(body.get("starttime"))
-        checksums = body.get("input_checksums") if isinstance(body.get("input_checksums"),
-                                                                dict) else {}
-        raw_input_field = body.get("input")
-        raw_inputs = raw_input_field if isinstance(raw_input_field, list) else []
-        if raw_input_field is not None and not isinstance(raw_input_field, list):
-            warnings.append(f"malformed Snakemake input for rule {rule}; treated as incomplete")
+        # [R24-P2-2] Aggregate `starttime`, `input`, and `input_checksums` across ALL sibling
+        # outputs of a multi-output job so a sibling's earlier `starttime` or conflicting
+        # `input_checksums` can NEVER be masked by the first output's metadata!
+        own_starts = [_finite_float(own.get("starttime")) for _, own in job["outputs"]]
+        valid_starts = [s for s in own_starts if s is not None]
+        start = min(valid_starts) if valid_starts else None
+        starts_consistent = all(s is not None for s in own_starts)
+
+        all_raw_inputs: list[str] = []
+        seen_raw_inputs: set[str] = set()
+        inputs_consistent = True
+        canonical_inputs: list[str] | None = None
+        checksums_by_input: dict[str, list[str]] = {}
+        checksums_consistent = True
+        for _, own in job["outputs"]:
+            own_in = own.get("input")
+            if own_in is not None and not isinstance(own_in, list):
+                warnings.append(f"malformed Snakemake input for rule {rule}; treated as incomplete")
+                inputs_consistent = False
+            elif not isinstance(own_in, list) or not all(
+                isinstance(x, str) and bool(x.strip()) for x in own_in
+            ):
+                inputs_consistent = False
+            else:
+                if canonical_inputs is None:
+                    canonical_inputs = sorted(own_in)
+                elif sorted(own_in) != canonical_inputs:
+                    inputs_consistent = False
+            if isinstance(own_in, list):
+                for item in own_in:
+                    if isinstance(item, str) and item.strip() and item not in seen_raw_inputs:
+                        seen_raw_inputs.add(item)
+                        all_raw_inputs.append(item)
+            raw_cs = own.get("input_checksums")
+            if raw_cs is not None and not isinstance(raw_cs, dict):
+                checksums_consistent = False
+            elif isinstance(raw_cs, dict):
+                for inp_k, rec_v in raw_cs.items():
+                    if isinstance(inp_k, str) and isinstance(rec_v, str) and rec_v.startswith("sha256:"):
+                        dig = rec_v.split(":", 1)[1]
+                        bucket = checksums_by_input.setdefault(inp_k, [])
+                        if dig not in bucket:
+                            bucket.append(dig)
+
+        for dig_list in checksums_by_input.values():
+            if len(dig_list) > 1:
+                checksums_consistent = False
+
         inputs = []
-        for raw in raw_inputs:
-            if not isinstance(raw, str) or not raw.strip():
-                continue
-            recorded = checksums.get(raw)
+        for raw in all_raw_inputs:
+            dig_list = checksums_by_input.get(raw) or []
             tool_hash = None
-            if isinstance(recorded, str) and recorded.startswith("sha256:"):
-                tool_hash = {"sha256": recorded.split(":", 1)[1]}
-            # An input newer than the job's start is not the one it read.
+            if len(dig_list) == 1:
+                tool_hash = {"sha256": dig_list[0]}
+            elif len(dig_list) > 1:
+                # Sibling records disagree on this input's digest: prefer a digest that mismatches
+                # disk (if any) so confirmed drift is surfaced rather than hidden!
+                disk_rel, _ = _repo_path(root, "", raw)
+                disk_info = hasher.file(disk_rel) if disk_rel is not None else {}
+                disk_sha = disk_info.get("sha256") if isinstance(disk_info, dict) else None
+                picked = next(
+                    (d for d in dig_list if isinstance(disk_sha, str) and d.lower() != disk_sha.lower()),
+                    dig_list[0],
+                )
+                tool_hash = {"sha256": picked}
+            # An input newer than the job's earliest start is not the one it read.
             inputs.append(_file_entry(hasher, "", raw, tool_hash, not_after=start))
         # Snakemake hashes no output; it records each one's own mtime as its
         # end time, so a file newer than that was rewritten after the job.
         outputs = []
+        all_ends_valid = True
         for raw, own in job["outputs"]:
             end = _finite_float(own.get("endtime"))
+            if end is None:
+                all_ends_valid = False
             outputs.append(_file_entry(hasher, "", raw, None, exact_mtime=end))
         paths = sorted(o["path"] for o in outputs)
         ident = paths[0] if len(paths) == 1 else \
@@ -811,31 +871,11 @@ def _snakemake_steps(
         step = {"step_id": f"snakemake:{rule}:{ident}", "tool": "snakemake", "step": rule,
                 "workflow_file": wf_file, "inputs": inputs, "outputs": outputs}
         step["analysis"] = _group_of(step)
-        # [R22-P2-6 + R23-P2-3] Validate EVERY output's metadata record in a multi-output job:
-        # require finite `starttime`, finite `endtime`, and a list-valued `input` containing only
-        # non-empty strings (consistent across outputs) so partial/malformed metadata can NEVER
-        # overwrite a previously recorded drifted step.
+        # [R22-P2-6 + R23-P2-3 + R24-P2-2] Require complete, mutually consistent `starttime`,
+        # `endtime`, `input`, and `input_checksums` across every output of the job before
+        # allowing it to replace a previously recorded step.
         if incomplete_meta is not None:
-            meta_complete = True
-            canonical_inputs: list[str] | None = None
-            for _, own in job["outputs"]:
-                own_start = _finite_float(own.get("starttime"))
-                own_end = _finite_float(own.get("endtime"))
-                own_in = own.get("input")
-                if (
-                    own_start is None
-                    or own_end is None
-                    or not isinstance(own_in, list)
-                    or not all(isinstance(x, str) and bool(x.strip()) for x in own_in)
-                ):
-                    meta_complete = False
-                    break
-                if canonical_inputs is None:
-                    canonical_inputs = sorted(own_in)
-                elif sorted(own_in) != canonical_inputs:
-                    meta_complete = False
-                    break
-            if not meta_complete:
+            if not (starts_consistent and all_ends_valid and inputs_consistent and checksums_consistent):
                 incomplete_meta.add(step["step_id"])
         steps.append(step)
     return steps
