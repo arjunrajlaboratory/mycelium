@@ -4509,6 +4509,18 @@ def ingest_review(
         _value_file_hashes_out=hashed_vf_by_claim,
     )
     prov_cache: dict[str, Any] | None = None
+    tracked_vf_rels: set[str] = {
+        vf_rel
+        for vf_map in hashed_vf_by_claim.values()
+        for vf_rel in vf_map
+    }
+    for c in ledger.claims:
+        tracked_vf_rels.update(c.value_files)
+
+    def _evict_vf_cache() -> None:
+        for vf_rel in tracked_vf_rels:
+            file_cache.pop(root_abs / vf_rel, None)
+
     if ledger.has_enforcing_provenance():
         prov_cache = _run_provenance_verification(ledger, root_abs, ev_pre.topo_order)
         prov_claims_map = prov_cache.get("claims") or {}
@@ -4518,16 +4530,15 @@ def ingest_review(
             prov_vf = (prov_claims_map.get(cid) or {}).get("value_file_hashes")
             if not isinstance(prov_vf, dict):
                 continue
+            tracked_vf_rels.update(prov_vf.keys())
             eval_vf = {
                 k: v for k, v in (hashed_vf_by_claim.get(cid) or {}).items() if v is not None
             }
             if eval_vf != prov_vf:
                 value_file_race[cid] = "stale_review:value_file_changed_during_verification"
         # Drop cached value-file digests so post-provenance evaluation re-reads live value files
-        # and catches a delete-then-restore race occurring between prov_cache and ev_cur.
-        for vf_map in hashed_vf_by_claim.values():
-            for vf_rel in vf_map:
-                file_cache.pop(root_abs / vf_rel, None)
+        # and catches a delete-then-restore or same-mtime swap race between prov_cache and ev_cur.
+        _evict_vf_cache()
         post_prov_vf: dict[str, dict[str, str | None]] = {}
         ev_cur = evaluate_ledger(
             ledger,
@@ -4539,6 +4550,7 @@ def ingest_review(
             _value_file_hashes_out=post_prov_vf,
         )
         for cid in ev_cur.topo_order:
+            tracked_vf_rels.update((post_prov_vf.get(cid) or {}).keys())
             if ledger.provenance_mode(cmap[cid]) == "advisory":
                 continue
             prov_vf = (prov_claims_map.get(cid) or {}).get("value_file_hashes")
@@ -4579,8 +4591,9 @@ def ingest_review(
         if cid not in clear_set:
             continue
         if cleared_now:
-            # Reuses cached file/report digests and provenance verification, while checking
-            # that no auto-discovered value file appeared/changed since prov_cache ran.
+            # Evict cached value-file digests so each clear-loop re-evaluation reads live
+            # value-file bytes from disk (catching same-mtime replacements mid-loop).
+            _evict_vf_cache()
             loop_vf: dict[str, dict[str, str | None]] = {}
             ev_cur = evaluate_ledger(
                 ledger,
@@ -4591,6 +4604,8 @@ def ingest_review(
                 _provenance_result=prov_cache,
                 _value_file_hashes_out=loop_vf,
             )
+            for _lcid, _lmap in loop_vf.items():
+                tracked_vf_rels.update(_lmap.keys())
             if prov_cache is not None and ledger.provenance_mode(cmap[cid]) != "advisory":
                 prov_vf = ((prov_cache.get("claims") or {}).get(cid) or {}).get("value_file_hashes")
                 cur_vf = {k: v for k, v in (loop_vf.get(cid) or {}).items() if v is not None}
@@ -4639,6 +4654,8 @@ def ingest_review(
         claim.cleared_by_review_hash = rev_hash
         cleared_now.append(cid)
 
+    _evict_vf_cache()
+    final_vf: dict[str, dict[str, str | None]] = {}
     ev_final = evaluate_ledger(
         ledger,
         root_abs,
@@ -4646,7 +4663,19 @@ def ingest_review(
         _report_cache=report_cache,
         _include_advisories=False,
         _provenance_result=prov_cache,
+        _value_file_hashes_out=final_vf,
     )
+    if prov_cache is not None:
+        prov_claims_map = prov_cache.get("claims") or {}
+        for cid in ev_final.topo_order:
+            if ledger.provenance_mode(cmap[cid]) == "advisory":
+                continue
+            prov_vf = (prov_claims_map.get(cid) or {}).get("value_file_hashes")
+            if not isinstance(prov_vf, dict):
+                continue
+            cur_vf = {k: v for k, v in (final_vf.get(cid) or {}).items() if v is not None}
+            if cur_vf != prov_vf:
+                value_file_race[cid] = "stale_review:value_file_changed_during_verification"
 
     if prior_review is None:
         # Pin every claim whose evidence this review verifiably saw, not only the --clear
@@ -4673,7 +4702,9 @@ def ingest_review(
                 missing_artifacts.append(rel)
         newer_artifacts = _artifacts_newer_than(all_artifacts, root_abs, rev_mtime_ns)
         full_hdr_err = _check_full_review_eligibility(report_meta, ledger_analysis=ledger.analysis)
-        if missing_artifacts:
+        if value_file_race:
+            full_skipped_reason = "stale_review:value_file_changed_during_verification"
+        elif missing_artifacts:
             full_skipped_reason = f"missing_artifacts:{','.join(missing_artifacts)}"
         elif newer_artifacts:
             full_skipped_reason = f"stale_review:artifact_modified_after_review:{','.join(newer_artifacts)}"

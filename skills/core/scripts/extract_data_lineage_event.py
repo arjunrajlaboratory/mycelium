@@ -4882,9 +4882,12 @@ def _detect_scripts_with_cwd(
 
     def record(offset: int | None, kind: str, word: str | None = None,
                form: str | None = None, *, operand: int | None = None,
-               launch_cwd: Path | None = None) -> None:
+               launch_cwd: Path | None = None,
+               unquoted_glob: bool = False) -> None:
         if invocations is not None:
             entry: dict[str, Any] = {"offset": offset, "kind": kind, "script_word": word}
+            if unquoted_glob:
+                entry["script_has_unquoted_glob"] = True
             if form is not None:
                 # `r-file`: an `R -f`/`R --file=` run, whose script arguments
                 # follow `--args` rather than the script word.
@@ -5072,10 +5075,16 @@ def _detect_scripts_with_cwd(
                 continue
             stage_key = (path, _stage_key(bash_cmd, m.start()))
             if stage_key not in seen_paths:
+                has_unquoted_glob = (
+                    _has_unquoted_glob_or_tilde(m.group("path"))
+                    if r_script is None
+                    else _has_unquoted_glob_or_tilde(bash_cmd[m.start():], stop_at_stage_end=True)
+                )
                 out.append((path, None, None if cwd_unknown else effective_cwd))
                 record(m.start(), "script", raw_path,
                        "r-file" if pattern is RX_R_FILE_PATH else None,
-                       operand=path_operand)
+                       operand=path_operand,
+                       unquoted_glob=has_unquoted_glob)
                 seen_paths.add(stage_key)
     runner_offsets: list[int] = []
     runner_launch_cwds: list[Path | None] = []
@@ -9478,6 +9487,72 @@ def _is_simple_non_eval_stage(stage: str) -> bool:
     return True
 
 
+def _has_unquoted_glob_or_tilde(text: str, *, stop_at_stage_end: bool = False) -> bool:
+    """Return True if ``text`` contains an unquoted shell glob (``*``, ``?``, ``[``) or tilde expansion."""
+    n = len(text)
+    i = 0
+    quote: str | None = None
+    at_word_start = True
+    after_tilde_delim = True
+    while i < n:
+        c = text[i]
+        if quote is None:
+            if stop_at_stage_end and c in ("\n", "\r", ";", "|", "&"):
+                return False
+            if c in (" ", "\t"):
+                at_word_start = True
+                after_tilde_delim = True
+                i += 1
+                continue
+            if c == "\\":
+                if i + 1 >= n:
+                    return True
+                at_word_start = False
+                after_tilde_delim = False
+                i += 2
+                continue
+            if c in ("'", '"'):
+                quote = c
+                at_word_start = False
+                after_tilde_delim = False
+                i += 1
+                continue
+            if c == "#" and at_word_start:
+                return False
+            if c == "$" and i + 1 < n and text[i + 1] == "'":
+                quote = "$'"
+                at_word_start = False
+                after_tilde_delim = False
+                i += 2
+                continue
+            if c in ("*", "?", "["):
+                return True
+            if c == "~" and after_tilde_delim:
+                return True
+            at_word_start = False
+            after_tilde_delim = c in ("=", ":")
+            i += 1
+        elif quote == "'":
+            if c == "'":
+                quote = None
+            i += 1
+        elif quote == "$'":
+            if c == "\\":
+                i += 2
+                continue
+            if c == "'":
+                quote = None
+            i += 1
+        else:  # double quotes
+            if c == "\\":
+                i += 2
+                continue
+            if c == '"':
+                quote = None
+            i += 1
+    return False
+
+
 def _classify_call_isolation(
     raw_cmd: str | None,
     *,
@@ -9488,9 +9563,10 @@ def _classify_call_isolation(
 
     Returns ``"single-stage"`` ONLY when ``stage_count == 1``, ``dropped == 0``,
     and ``raw_cmd`` contains zero shell control operators, redirections,
-    command/process substitutions, subshells, or newlines outside single quotes
-    (also rejecting ``$(``, backticks, and bash-5.3 ``${ `` inside double quotes),
-    allowing at most a plain ``cd [-P|-L] [--] <target> && <simple command>``.
+    command/process substitutions, subshells, unquoted pathname/tilde expansions,
+    or newlines outside single quotes (also rejecting ``$(``, backticks, and
+    bash-5.3 ``${ `` inside double quotes), allowing at most a plain
+    ``cd [-P|-L] [--] <target> && <simple command>``.
     Otherwise returns ``"unisolated"``.
     """
     if stage_count != 1 or dropped != 0:
@@ -9502,6 +9578,7 @@ def _classify_call_isolation(
     i = 0
     quote: str | None = None
     at_word_start = True
+    after_tilde_delim = True
     stage_start = 0
     stages: list[str] = []
     ended_by_comment = False
@@ -9513,17 +9590,20 @@ def _classify_call_isolation(
                 return "unisolated"
             if c in (" ", "\t"):
                 at_word_start = True
+                after_tilde_delim = True
                 i += 1
                 continue
             if c == "\\":
                 if i + 1 >= n or raw_cmd[i + 1] in ("\n", "\r"):
                     return "unisolated"
                 at_word_start = False
+                after_tilde_delim = False
                 i += 2
                 continue
             if c in ("'", '"'):
                 quote = c
                 at_word_start = False
+                after_tilde_delim = False
                 i += 1
                 continue
             if c == "#" and at_word_start:
@@ -9532,7 +9612,9 @@ def _classify_call_isolation(
                 stages.append(raw_cmd[stage_start:i])
                 ended_by_comment = True
                 break
-            if c in ("<", ">", "`", "(", ")", "{", "}", "|", ";"):
+            if c in ("<", ">", "`", "(", ")", "{", "}", "|", ";", "*", "?", "["):
+                return "unisolated"
+            if c == "~" and after_tilde_delim:
                 return "unisolated"
             if c == "$":
                 if i + 1 < n and raw_cmd[i + 1] in ("(", "[", "{"):
@@ -9540,9 +9622,11 @@ def _classify_call_isolation(
                 if i + 1 < n and raw_cmd[i + 1] == "'":
                     quote = "$'"
                     at_word_start = False
+                    after_tilde_delim = False
                     i += 2
                     continue
                 at_word_start = False
+                after_tilde_delim = False
                 i += 1
                 continue
             if c == "&":
@@ -9553,9 +9637,11 @@ def _classify_call_isolation(
                     i += 2
                     stage_start = i
                     at_word_start = True
+                    after_tilde_delim = True
                     continue
                 return "unisolated"
             at_word_start = False
+            after_tilde_delim = c in ("=", ":")
             i += 1
         elif quote == "'":
             if c == "'":
@@ -9934,6 +10020,7 @@ def _apply_input_proofs(events: list[dict], args: argparse.Namespace, cwd: Path)
     def script_proof_path(event: dict) -> str | None:
         raw_word = event.get("_raw_script_word")
         raw_uncollapsed = event.get("_raw_script_uncollapsed")
+        has_unquoted_glob = bool(event.get("_script_has_unquoted_glob"))
         raw = event.get("script")
         sha = event.get("script_sha256")
         if (
@@ -9942,6 +10029,7 @@ def _apply_input_proofs(events: list[dict], args: argparse.Namespace, cwd: Path)
             or not isinstance(sha, str)
             or not sha
             or event.get("script_sha256_of") == "sanitized"
+            or has_unquoted_glob
         ):
             return None
         # Reject lexically-collapsed `..` or symlink-traversing raw script operands:
@@ -9964,6 +10052,7 @@ def _apply_input_proofs(events: list[dict], args: argparse.Namespace, cwd: Path)
         sp = script_proof_path(e)
         e.pop("_raw_script_word", None)
         e.pop("_raw_script_uncollapsed", None)
+        e.pop("_script_has_unquoted_glob", None)
         if sp:
             script_paths_by_idx[idx] = sp
             paths.append(sp)
@@ -10202,6 +10291,8 @@ def main() -> int:
                     raw_sw if os.path.isabs(raw_sw)
                     else str((effective_cwd or cwd) / raw_sw)
                 )
+            if invocation and invocation.get("script_has_unquoted_glob"):
+                event["_script_has_unquoted_glob"] = True
             step = build_step(args.bash_cmd, invocation, inline_source,
                               effective_cwd, budget)
             source_seeds = [{"value": v, "origin": "source"}
@@ -10226,6 +10317,7 @@ def main() -> int:
     for event in events:
         event.pop("_raw_script_word", None)
         event.pop("_raw_script_uncollapsed", None)
+        event.pop("_script_has_unquoted_glob", None)
         _stamp_v2(event, args, cwd, stage_count=total_stages, dropped=dropped)
     write_events([json.dumps(event) + "\n" for event in events], args.append_to)
     if args.append_to is not None:

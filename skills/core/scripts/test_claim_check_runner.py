@@ -2307,3 +2307,66 @@ def test_r3_p2_5_unittest_supports_package_relative_imports(tmp_path: Path) -> N
     assert ccr.evaluate_check_receipt(
         c1, rec, current_evidence_hash=eh, check_hashes=ch, mode="required"
     )["status"] == "passed"
+
+
+def test_r4_p1_3_stale_helper_pyc_ignored_across_unittest_pytest_and_python(tmp_path: Path) -> None:
+    """[R4-P1-3] Editing a tracked dependency (`pkg/helper.py`) within the same mtime second
+    and byte length must NOT pass against a stale `.pyc` under unittest, pytest, or python."""
+    import importlib.util
+    import py_compile
+
+    _write(tmp_path / "pkg" / "__init__.py", "")
+    helper = _write(tmp_path / "pkg" / "helper.py", "VALUE = 1\n")
+    pyc = Path(importlib.util.cache_from_source(str(helper)))
+    py_compile.compile(str(helper), cfile=str(pyc), doraise=True)
+    assert pyc.is_file()
+    orig_st = helper.stat()
+
+    # Overwrite helper.py with VALUE = 2 preserving exact size and integer mtime!
+    new_src = "VALUE = 2\n"
+    assert len(new_src.encode("utf-8")) == orig_st.st_size
+    helper.write_text(new_src, encoding="utf-8")
+    os.utime(helper, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+
+    _write(
+        tmp_path / "tests" / "test_helper_u.py",
+        "import unittest\nfrom pkg.helper import VALUE\n"
+        "class T(unittest.TestCase):\n    def test_v(self): self.assertEqual(VALUE, 1)\n",
+    )
+    _write(
+        tmp_path / "tests" / "test_helper_p.py",
+        "from pkg.helper import VALUE\ndef test_v():\n    assert VALUE == 1\n",
+    )
+    _write(
+        tmp_path / "checks" / "check_helper.py",
+        "from pkg.helper import VALUE\nassert VALUE == 1\n",
+    )
+
+    for rel, req_runner in (
+        ("tests/test_helper_u.py", "unittest"),
+        ("tests/test_helper_p.py", "pytest"),
+        ("checks/check_helper.py", "python"),
+    ):
+        root, ledger, c1 = _basic_repo(tmp_path, checks=[rel])
+        c1.scripts.append("pkg/helper.py")
+        rec = ccr.run_claim_checks(c1, ledger, root, runner=req_runner)
+        assert rec["status"] == "failed", f"{req_runner} passed against stale helper .pyc! {rec}"
+
+
+def test_r4_p2_5_unittest_bootstrap_sets_package_spec_for_importlib_resources(tmp_path: Path) -> None:
+    """[R4-P2-5] Synthetic parent packages in `_UNITTEST_BOOTSTRAP` expose `__spec__`
+    so `importlib.resources.files(__package__)` works seamlessly."""
+    _write(tmp_path / "pkg" / "__init__.py", "")
+    _write(tmp_path / "pkg" / "fixture.txt", "expected_payload\n")
+    _write(
+        tmp_path / "pkg" / "test_resources.py",
+        "import importlib.resources, unittest\n\n"
+        "class ResTest(unittest.TestCase):\n"
+        "    def test_pkg_resource(self):\n"
+        "        text = importlib.resources.files(__package__).joinpath('fixture.txt').read_text(encoding='utf-8')\n"
+        "        self.assertEqual(text.strip(), 'expected_payload')\n",
+    )
+    root, ledger, c1 = _basic_repo(tmp_path, checks=["pkg/test_resources.py"])
+    rec = ccr.run_claim_checks(c1, ledger, root, runner="unittest")
+    assert rec["status"] == "passed", rec
+    assert rec["checks"][0]["passed_count"] == 1

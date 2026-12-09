@@ -105,10 +105,65 @@ _REQUIRED_CHECK_ENTRY_KEYS = (
 # verifies the SHA-256 against MYCELIUM_EXPECTED_CHECK_SHA256 when set, supports
 # package-relative imports when nested under repo __init__.py packages, and
 # requires testsRun > 0.
+_NO_PYC_SITECUSTOMIZE = "\n".join(
+    [
+        "import importlib.machinery as _im",
+        "import importlib.util as _iu",
+        "import os as _os",
+        "import sys as _sys",
+        "_sys.dont_write_bytecode = True",
+        "_root = _os.environ.get('MYCELIUM_NO_PYC_ROOT')",
+        "if _root:",
+        "    _root_real = _os.path.realpath(_root)",
+        "    _orig_get_code = _im.SourceFileLoader.get_code",
+        "    def _no_pyc_get_code(self, fullname):",
+        "        sp = getattr(self, 'path', None)",
+        "        if isinstance(sp, str):",
+        "            try:",
+        "                rp = _os.path.realpath(sp)",
+        "            except OSError:",
+        "                rp = None",
+        "            if rp and (rp == _root_real or rp.startswith(_root_real + _os.sep)):",
+        "                return self.source_to_code(self.get_data(sp), sp)",
+        "        return _orig_get_code(self, fullname)",
+        "    _im.SourceFileLoader.get_code = _no_pyc_get_code",
+        "_here = _os.path.realpath(_os.path.dirname(__file__))",
+        "for _entry in list(_sys.path):",
+        "    if not isinstance(_entry, str) or not _entry:",
+        "        continue",
+        "    try:",
+        "        if _os.path.realpath(_entry) == _here:",
+        "            continue",
+        "        _cand = _os.path.join(_entry, 'sitecustomize.py')",
+        "        if _os.path.isfile(_cand):",
+        "            _sp = _iu.spec_from_file_location('_mycelium_chained_sitecustomize', _cand)",
+        "            if _sp and _sp.loader:",
+        "                _m = _iu.module_from_spec(_sp)",
+        "                _sp.loader.exec_module(_m)",
+        "            break",
+        "    except Exception:",
+        "        break",
+    ]
+)
+
 _UNITTEST_BOOTSTRAP = "\n".join(
     [
-        "import hashlib, os, stat, sys, types, unittest",
+        "import hashlib, importlib.machinery, os, stat, sys, types, unittest",
         "sys.dont_write_bytecode = True",
+        "root = os.path.abspath(os.getcwd())",
+        "_root_real = os.path.realpath(root)",
+        "_orig_get_code = importlib.machinery.SourceFileLoader.get_code",
+        "def _no_pyc_get_code(self, fullname):",
+        "    sp = getattr(self, 'path', None)",
+        "    if isinstance(sp, str):",
+        "        try:",
+        "            rp = os.path.realpath(sp)",
+        "        except OSError:",
+        "            rp = None",
+        "        if rp and (rp == _root_real or rp.startswith(_root_real + os.sep)):",
+        "            return self.source_to_code(self.get_data(sp), sp)",
+        "    return _orig_get_code(self, fullname)",
+        "importlib.machinery.SourceFileLoader.get_code = _no_pyc_get_code",
         "def _read_reg(path):",
         "    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)",
         "    fd = os.open(path, flags)",
@@ -126,7 +181,6 @@ _UNITTEST_BOOTSTRAP = "\n".join(
         "exp = os.environ.get('MYCELIUM_EXPECTED_CHECK_SHA256')",
         "if exp and hashlib.sha256(src).hexdigest() != exp:",
         "    raise RuntimeError('check source changed before exec')",
-        "root = os.path.abspath(os.getcwd())",
         "is_init = os.path.basename(p) == '__init__.py'",
         "pkg_dirs = []",
         "cur = os.path.dirname(os.path.dirname(p)) if is_init else os.path.dirname(p)",
@@ -146,10 +200,14 @@ _UNITTEST_BOOTSTRAP = "\n".join(
         "        qname = '.'.join(parts)",
         "        init_p = os.path.join(d, '__init__.py')",
         "        if qname not in sys.modules or getattr(sys.modules[qname], '__file__', None) != init_p:",
+        "            spec = importlib.machinery.ModuleSpec(qname, importlib.machinery.SourceFileLoader(qname, init_p), origin=init_p, is_package=True)",
+        "            spec.submodule_search_locations = [d]",
         "            pkg = types.ModuleType(qname)",
         "            pkg.__file__ = init_p",
         "            pkg.__path__ = [d]",
         "            pkg.__package__ = qname",
+        "            pkg.__spec__ = spec",
+        "            pkg.__loader__ = spec.loader",
         "            sys.modules[qname] = pkg",
         "            exec(compile(_read_reg(init_p), init_p, 'exec'), pkg.__dict__)",
         "    pkg_name = '.'.join(parts)",
@@ -164,9 +222,14 @@ _UNITTEST_BOOTSTRAP = "\n".join(
         "    else:",
         "        pkg_name = ''",
         "        mod_name = '_mycelium_check_target'",
+        "mod_spec = importlib.machinery.ModuleSpec(mod_name, importlib.machinery.SourceFileLoader(mod_name, p), origin=p, is_package=is_init)",
+        "if is_init:",
+        "    mod_spec.submodule_search_locations = [os.path.dirname(p)]",
         "mod = types.ModuleType(mod_name)",
         "mod.__file__ = p",
         "mod.__package__ = pkg_name",
+        "mod.__spec__ = mod_spec",
+        "mod.__loader__ = mod_spec.loader",
         "if is_init:",
         "    mod.__path__ = [os.path.dirname(p)]",
         "sys.modules[mod_name] = mod",
@@ -957,6 +1020,19 @@ def _execute_single_check(
         check_env["TMPDIR"] = str(scratch_tmp)
         check_env["TEMP"] = str(scratch_tmp)
         check_env["TMP"] = str(scratch_tmp)
+
+        if used_runner in ("pytest", "unittest", "python"):
+            # Prepend a temporary sitecustomize.py that forces SourceFileLoader to compile
+            # live `.py` bytes for every module inside `repo_root` (preventing stale `.pyc`
+            # execution when a tracked dependency is modified within the same mtime second).
+            sc_dir = tmp_root / "py_site"
+            sc_dir.mkdir(parents=True, exist_ok=True)
+            (sc_dir / "sitecustomize.py").write_text(_NO_PYC_SITECUSTOMIZE + "\n", encoding="utf-8")
+            check_env["MYCELIUM_NO_PYC_ROOT"] = str(repo_root)
+            existing_pp = check_env.get("PYTHONPATH")
+            check_env["PYTHONPATH"] = (
+                f"{sc_dir}{os.pathsep}{existing_pp}" if existing_pp else str(sc_dir)
+            )
 
         tmp_junit_xml = tmp_root / "junit.xml"
         if used_runner == "pytest":

@@ -3384,3 +3384,250 @@ def test_r3_p2_4_malformed_declared_warnings_degrade_without_typeerror(repo: Pat
     )
     _assert_unverified_three_modes(ledger, repo, "C_OBJ", "declared_step_malformed_warnings")
     _assert_unverified_three_modes(ledger, repo, "C_STR", "declared_step_malformed_warnings")
+
+
+def test_r4_p1_1_unquoted_shell_glob_or_tilde_cannot_certify_producer(repo: Path) -> None:
+    """[R4-P1-1] Unquoted glob/tilde in bash_cmd (`run[1].py`, `run*.py`, `~/run.py`) must
+    neither receive `pre-run-proven` nor pass isolation checks; quoted `'run[1].py'` still works."""
+    import time
+    import extract_data_lineage_event as edle
+
+    for attack in (
+        "python3 analysis/demo/run[1].py",
+        "python3 analysis/demo/run*.py",
+        "python3 analysis/demo/run?.py",
+        "python3 ~/run.py",
+        "cd dir[1] && python3 run.py",
+        "python3 analysis/demo/run.py --out=~/out.csv",
+    ):
+        assert edle._classify_call_isolation(attack, stage_count=1, dropped=0) == "unisolated", attack
+        assert not cpv._is_isolated_single_script_cmd(attack, allow_placeholders=False), attack
+        assert not cpv._is_isolated_single_script_cmd(attack, allow_placeholders=True), attack
+
+    # Quoted glob literal and mid-word tilde stay isolated.
+    for safe in (
+        "python3 'analysis/demo/run[1].py'",
+        'python3 analysis/demo/run.py --pattern "*.csv"',
+        "python3 analysis/demo/run_backup~.py",
+    ):
+        assert edle._classify_call_isolation(safe, stage_count=1, dropped=0) == "single-stage", safe
+        assert cpv._is_isolated_single_script_cmd(safe, allow_placeholders=False), safe
+
+    # End-to-end: distinct `run[1].py` (declared) vs `run1.py` (what Bash actually expands to).
+    write_file(repo, "analysis/demo/run[1].py", "open('outputs/g.csv', 'w').write('declared\\n')\n")
+    write_file(repo, "analysis/demo/run1.py", "open('outputs/g.csv', 'w').write('other\\n')\n")
+    (repo / "outputs").mkdir(parents=True, exist_ok=True)
+    time.sleep(0.05)
+
+    _run_real_observed_call(
+        repo,
+        "c_unquoted_glob",
+        "python3 analysis/demo/run[1].py",
+        lambda: write_file(repo, "outputs/g.csv", "other\n"),
+    )
+    _run_real_observed_call(
+        repo,
+        "c_quoted_glob",
+        "python3 'analysis/demo/run[1].py'",
+        lambda: write_file(repo, "outputs/q.csv", "declared\n"),
+    )
+    manifest = stop.extract(
+        repo / "events.tmp",
+        "sess_r4_p1_1",
+        str(repo),
+        repo / ".mycelium" / "io" / "obs",
+    )
+    by_obs = {a.get("observation_id"): a for a in manifest["actions"]}
+    assert by_obs["claude:c_unquoted_glob"]["call_isolation"] == "unisolated"
+    assert by_obs["claude:c_unquoted_glob"].get("script_sha256_origin") != "pre-run-proven"
+    assert "_script_has_unquoted_glob" not in by_obs["claude:c_unquoted_glob"]
+
+    assert by_obs["claude:c_quoted_glob"]["call_isolation"] == "single-stage"
+    assert by_obs["claude:c_quoted_glob"].get("script_sha256_origin") == "pre-run-proven"
+
+    (repo / ".living" / "log" / "data-lineage").mkdir(parents=True, exist_ok=True)
+    stop.write_manifest_atomic(
+        repo / ".living" / "log" / "data-lineage" / "sess_r4_p1_1.json", manifest
+    )
+    ledger = cl.ClaimLedger(
+        claims=[
+            cl.Claim(id="C_UNQ", title="Unquoted glob", scripts=["analysis/demo/run[1].py"], tables=["outputs/g.csv"]),
+            cl.Claim(id="C_QUO", title="Quoted literal", scripts=["analysis/demo/run[1].py"], tables=["outputs/q.csv"]),
+        ]
+    )
+    res_strict = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_strict["claims"]["C_UNQ"]["status"] == "unverified"
+    assert res_strict["claims"]["C_QUO"]["status"] == "verified"
+
+
+def test_r4_p1_2_dvc_type_only_param_drift_int_vs_float_detected(repo: Path) -> None:
+    """[R4-P1-2] Changing DVC tracked param `alpha: 1` -> `alpha: 1.0` must trigger drift
+    in both export_declared_steps (`params-changed`) and live verification (`declared_param_drifted`)."""
+    out_text = "y\n2\n"
+    out_md5 = hashlib.md5(out_text.encode("utf-8")).hexdigest()
+    write_file(repo, "analysis/ef/outputs/out.csv", out_text)
+    write_file(repo, "analysis/ef/params.yaml", "model:\n  alpha: 1\n")
+    write_file(
+        repo,
+        "analysis/ef/dvc.yaml",
+        "stages:\n  fit:\n    cmd: python fit.py\n    params:\n      - params.yaml:\n          - model.alpha\n    outs: [outputs/out.csv]\n",
+    )
+    write_file(
+        repo,
+        "analysis/ef/dvc.lock",
+        "schema: '2.0'\nstages:\n  fit:\n    cmd: python fit.py\n    params:\n      params.yaml:\n        model.alpha: 1\n"
+        f"    outs:\n    - path: outputs/out.csv\n      hash: md5\n      md5: {out_md5}\n      size: {len(out_text.encode('utf-8'))}\n",
+    )
+    assert eds.main(["--root", str(repo), "dvc"]) == 0
+    ledger = cl.ClaimLedger(claims=[cl.Claim(id="C1", title="Typed param", tables=["analysis/ef/outputs/out.csv"])])
+    assert cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")["claims"]["C1"]["status"] == "verified"
+
+    # Change ONLY type (`1` -> `1.0`): live verification MUST emit contradiction `declared_param_drifted`!
+    write_file(repo, "analysis/ef/params.yaml", "model:\n  alpha: 1.0\n")
+    res_drift = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    assert res_drift["claims"]["C1"]["status"] == "contradiction"
+    assert res_drift["claims"]["C1"]["contradictions"][0]["code"] == "declared_param_drifted"
+
+    # Re-exporting under `1.0` also marks `params-changed` (consistent with canonical fingerprint).
+    assert eds.main(["--root", str(repo), "dvc"]) == 0
+    decl_doc = json.loads(next((repo / ".living" / "log" / "declared-steps" / "dvc").glob("*.json")).read_text("utf-8"))
+    assert decl_doc["steps"][0]["inputs"][0]["hash_status"] == "params-changed"
+
+
+def test_r4_p2_1_dvc_lock_added_extra_param_file_blocks_verification(repo: Path) -> None:
+    """[R4-P2-1] A newer dvc.lock adding an extra parameter file not present in the export
+    must degrade to `unverified` (`declared_param_lock_mismatch`), never `verified`."""
+    out_text = "y\n2\n"
+    out_md5 = hashlib.md5(out_text.encode("utf-8")).hexdigest()
+    write_file(repo, "analysis/ef/outputs/out.csv", out_text)
+    write_file(repo, "analysis/ef/params.yaml", "alpha: 1\n")
+    write_file(repo, "analysis/ef/extra.yaml", "beta: 2\n")
+    write_file(
+        repo,
+        "analysis/ef/dvc.yaml",
+        "stages:\n  fit:\n    cmd: python fit.py\n    params:\n      - params.yaml:\n          - alpha\n    outs: [outputs/out.csv]\n",
+    )
+    write_file(
+        repo,
+        "analysis/ef/dvc.lock",
+        "schema: '2.0'\nstages:\n  fit:\n    cmd: python fit.py\n    params:\n      params.yaml:\n        alpha: 1\n"
+        f"    outs:\n    - path: outputs/out.csv\n      hash: md5\n      md5: {out_md5}\n      size: {len(out_text.encode('utf-8'))}\n",
+    )
+    assert eds.main(["--root", str(repo), "dvc"]) == 0
+    ledger = cl.ClaimLedger(claims=[cl.Claim(id="C1", title="Extra param", tables=["analysis/ef/outputs/out.csv"])])
+    assert cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")["claims"]["C1"]["status"] == "verified"
+
+    # Case A: Newer dvc.lock adds `extra.yaml` (beta: 1, while live extra.yaml has beta: 2)
+    # without re-exporting -> MUST NOT return verified!
+    write_file(
+        repo,
+        "analysis/ef/dvc.lock",
+        "schema: '2.0'\nstages:\n  fit:\n    cmd: python fit.py\n    params:\n      params.yaml:\n        alpha: 1\n      extra.yaml:\n        beta: 1\n"
+        f"    outs:\n    - path: outputs/out.csv\n      hash: md5\n      md5: {out_md5}\n      size: {len(out_text.encode('utf-8'))}\n",
+    )
+    _assert_unverified_three_modes(ledger, repo, "C1", "declared_param_lock_mismatch")
+
+    # Case B: Export had ZERO param inputs, and live dvc.lock adds `extra.yaml`!
+    write_declared_record(
+        repo,
+        [
+            make_declared_step(
+                step_id="dvc:analysis/ef/dvc.yaml:fit",
+                inputs=[],
+                outputs=[
+                    make_declared_file(
+                        "analysis/ef/outputs/out.csv",
+                        out_text,
+                        "matches-run",
+                        tool_hash={"md5": out_md5},
+                    )
+                ],
+            )
+        ],
+    )
+    _assert_unverified_three_modes(ledger, repo, "C1", "declared_param_lock_mismatch")
+
+
+def test_r4_p2_2_recursive_yaml_anchor_degrades_without_recursion_error(repo: Path) -> None:
+    """[R4-P2-2] Self-referential YAML anchors (`&loop [*loop]`) in dvc.lock or params.yaml
+    must degrade cleanly without raising `RecursionError` (with or without `params_sha256`)."""
+    out_text = "y\n2\n"
+    out_md5 = hashlib.md5(out_text.encode("utf-8")).hexdigest()
+    write_file(repo, "analysis/ef/outputs/out.csv", out_text)
+    write_file(repo, "analysis/ef/params.yaml", "alpha: 1\n")
+    write_file(repo, "analysis/ef/dvc.yaml", "stages:\n  fit:\n    cmd: python fit.py\n")
+    write_file(
+        repo,
+        "analysis/ef/dvc.lock",
+        "schema: '2.0'\nstages:\n  fit:\n    cmd: python fit.py\n    params:\n      params.yaml:\n        alpha: &loop [*loop]\n"
+        f"    outs:\n    - path: outputs/out.csv\n      hash: md5\n      md5: {out_md5}\n      size: {len(out_text.encode('utf-8'))}\n",
+    )
+    # 1. Legacy export (no params_sha256)
+    write_declared_record(
+        repo,
+        [
+            make_declared_step(
+                step_id="dvc:analysis/ef/dvc.yaml:fit",
+                inputs=[make_declared_file("analysis/ef/params.yaml", None, "params-match")],
+                outputs=[
+                    make_declared_file(
+                        "analysis/ef/outputs/out.csv",
+                        out_text,
+                        "matches-run",
+                        tool_hash={"md5": out_md5},
+                    )
+                ],
+            )
+        ],
+    )
+    ledger = cl.ClaimLedger(claims=[cl.Claim(id="C1", title="Cyclic YAML", tables=["analysis/ef/outputs/out.csv"])])
+    _assert_unverified_three_modes(ledger, repo, "C1", "declared_param_unverifiable")
+
+    # 2. Modern export (with params_sha256)
+    write_declared_record(
+        repo,
+        [
+            make_declared_step(
+                step_id="dvc:analysis/ef/dvc.yaml:fit",
+                inputs=[
+                    make_declared_file(
+                        "analysis/ef/params.yaml",
+                        None,
+                        "params-match",
+                        params_sha256="a" * 64,
+                    )
+                ],
+                outputs=[
+                    make_declared_file(
+                        "analysis/ef/outputs/out.csv",
+                        out_text,
+                        "matches-run",
+                        tool_hash={"md5": out_md5},
+                    )
+                ],
+            )
+        ],
+    )
+    _assert_unverified_three_modes(ledger, repo, "C1", "declared_param_unverifiable")
+
+    # 3. export_declared_steps itself handles recursive YAML cleanly (`unreadable`, no RecursionError).
+    assert eds.main(["--root", str(repo), "dvc"]) == 0
+    decl_doc = json.loads(next((repo / ".living" / "log" / "declared-steps" / "dvc").glob("*.json")).read_text("utf-8"))
+    assert decl_doc["steps"][0]["inputs"][0]["hash_status"] == "unreadable"
+
+
+def test_r4_p2_6_explicit_null_warnings_treated_as_malformed(repo: Path) -> None:
+    """[R4-P2-6] Explicit `"warnings": null` on a declared step violates schema and degrades to unverified."""
+    write_file(repo, "analysis/ef/outputs/warn_null.csv", "a\n1\n")
+    step_null = make_declared_step(
+        step_id="dvc:analysis/ef/dvc.yaml:s_null",
+        inputs=[],
+        outputs=[make_declared_file("analysis/ef/outputs/warn_null.csv", "a\n1\n", "matches-run")],
+    )
+    step_null["warnings"] = None
+    write_declared_record(repo, [step_null])
+
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C_NULL", title="Null warning", tables=["analysis/ef/outputs/warn_null.csv"])]
+    )
+    _assert_unverified_three_modes(ledger, repo, "C_NULL", "declared_step_malformed_warnings")

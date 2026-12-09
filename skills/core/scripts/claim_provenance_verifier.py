@@ -793,6 +793,7 @@ def _split_isolated_stages(
     i = 0
     quote: str | None = None
     at_word_start = True
+    after_tilde_delim = True
     stage_start = 0
     stages: list[str] = []
     ended_by_comment = False
@@ -804,17 +805,20 @@ def _split_isolated_stages(
                 return None
             if c in (" ", "\t"):
                 at_word_start = True
+                after_tilde_delim = True
                 i += 1
                 continue
             if c == "\\":
                 if i + 1 >= n or bash_cmd[i + 1] in ("\n", "\r"):
                     return None
                 at_word_start = False
+                after_tilde_delim = False
                 i += 2
                 continue
             if c in ("'", '"'):
                 quote = c
                 at_word_start = False
+                after_tilde_delim = False
                 i += 1
                 continue
             if c == "#" and at_word_start:
@@ -829,6 +833,7 @@ def _split_isolated_stages(
                     ph = _match_redact_placeholder(bash_cmd, i)
                     if ph is not None:
                         at_word_start = False
+                        after_tilde_delim = False
                         i += len(ph)
                         continue
                 return None
@@ -840,12 +845,16 @@ def _split_isolated_stages(
                 if i + 1 < n and bash_cmd[i + 1] == "'":
                     quote = "$'"
                     at_word_start = False
+                    after_tilde_delim = False
                     i += 2
                     continue
                 at_word_start = False
+                after_tilde_delim = False
                 i += 1
                 continue
-            if c in ("`", "(", ")", "{", "}", "|", ";"):
+            if c in ("`", "(", ")", "{", "}", "|", ";", "*", "?", "["):
+                return None
+            if c == "~" and after_tilde_delim:
                 return None
             if c == "&":
                 if i + 1 < n and bash_cmd[i + 1] == "&":
@@ -855,9 +864,11 @@ def _split_isolated_stages(
                     i += 2
                     stage_start = i
                     at_word_start = True
+                    after_tilde_delim = True
                     continue
                 return None
             at_word_start = False
+            after_tilde_delim = c in ("=", ":")
             i += 1
         elif quote == "'":
             if c == "'":
@@ -1592,7 +1603,7 @@ def _declared_contribution_from_doc(
             not isinstance(rec, dict) for rec in raw_out_list
         )
         raw_warnings = step.get("warnings")
-        malformed_warnings = raw_warnings is not None and (
+        malformed_warnings = ("warnings" in step) and (
             not isinstance(raw_warnings, list)
             or any(not isinstance(w, str) for w in raw_warnings)
         )
@@ -2293,14 +2304,8 @@ def _maximal_current_writes(writes: list[dict[str, Any]]) -> list[dict[str, Any]
 
 
 def _param_values_equal(a: Any, b: Any) -> bool:
-    """Compare parameter values while keeping ``bool`` distinct from ``int`` (``True != 1``)."""
-    if isinstance(a, bool) or isinstance(b, bool):
-        return isinstance(a, bool) and isinstance(b, bool) and a is b
-    if isinstance(a, dict) and isinstance(b, dict):
-        return a.keys() == b.keys() and all(_param_values_equal(a[k], b[k]) for k in a)
-    if isinstance(a, list) and isinstance(b, list):
-        return len(a) == len(b) and all(_param_values_equal(x, y) for x, y in zip(a, b))
-    return bool(a == b)
+    """Strict type-preserving YAML parameter equality (``1 != 1.0``, ``True != 1``)."""
+    return eds.params_equal(a, b)
 
 
 def _load_yaml_safe_cached(
@@ -2537,22 +2542,44 @@ def _verify_dvc_params_live(
     if lock_deps != exp_deps:
         return "unverifiable", "dvc-lock-deps-mismatch", "declared_param_lock_mismatch"
 
-    # Match the parameter file entry in dvc.lock via symlink-safe wdir framing.
-    tracked_matches: list[Any] = []
+    # Check 3 (R4-P2-1): verify dvc.lock's ENTIRE tracked parameter file set matches the exported
+    # step's parameter inputs, preventing a newer dvc.lock from adding unchecked parameter files.
+    lock_param_map: dict[str, dict[str, Any]] = {}
     for params_key, tracked_val in lock_params.items():
-        if not isinstance(params_key, str):
+        if not isinstance(params_key, str) or not isinstance(tracked_val, dict):
             return "unverifiable", "dvc-lock-param-key-invalid", "declared_param_unverifiable"
         resolved_rel, res_err = _safe_repo_path(repo_root, base, params_key)
-        if res_err is None and resolved_rel == norm_param:
-            tracked_matches.append(tracked_val)
-    if len(tracked_matches) != 1 or not isinstance(tracked_matches[0], dict):
-        return "unverifiable", "dvc-lock-param-file-missing", "declared_param_unverifiable"
-    tracked = tracked_matches[0]
+        if res_err is not None or resolved_rel is None:
+            return "unverifiable", f"dvc-lock-param-{res_err or 'invalid'}", "declared_param_lock_mismatch"
+        if resolved_rel in lock_param_map:
+            return "unverifiable", "dvc-lock-param-duplicate", "declared_param_lock_mismatch"
+        lock_param_map[resolved_rel] = tracked_val
 
-    # Check 3 (R3-P1-3): bind dvc.lock's tracked params to the exported params_sha256 fingerprint.
-    actual_params_sha256 = eds.params_fingerprint(tracked)
-    if exp_params_sha256 is not None and actual_params_sha256 != exp_params_sha256:
-        return "unverifiable", "dvc-lock-params-fingerprint-mismatch", "declared_param_lock_mismatch"
+    exp_param_paths: set[str] = set()
+    for inp in raw_inputs:
+        if not isinstance(inp, dict):
+            return "unverifiable", "exported-input-malformed", "declared_param_lock_mismatch"
+        if inp.get("hash_status") in ("params-match", "params-changed"):
+            p_rel = _normalize_repo_rel_posix(inp.get("path"))
+            if p_rel is None:
+                return "unverifiable", "exported-param-path-invalid", "declared_param_lock_mismatch"
+            exp_param_paths.add(p_rel)
+
+    if set(lock_param_map.keys()) != exp_param_paths:
+        return "unverifiable", "dvc-lock-params-set-mismatch", "declared_param_lock_mismatch"
+    if norm_param not in lock_param_map:
+        return "unverifiable", "dvc-lock-param-file-missing", "declared_param_unverifiable"
+    tracked = lock_param_map[norm_param]
+
+    # Check 4 (R3-P1-3 + R4-P2-2): bind dvc.lock's tracked params to the exported params_sha256
+    # fingerprint (only computed when present, and guarded against cyclic YAML anchors).
+    if exp_params_sha256 is not None:
+        try:
+            actual_params_sha256 = eds.params_fingerprint(tracked)
+        except (ValueError, RecursionError):
+            return "unverifiable", "dvc-lock-param-cyclic", "declared_param_unverifiable"
+        if actual_params_sha256 != exp_params_sha256:
+            return "unverifiable", "dvc-lock-params-fingerprint-mismatch", "declared_param_lock_mismatch"
 
     # Check parameter file on disk right now (even for legacy exports without params_sha256,
     # so genuine parameter drift still surfaces as a contradiction).
@@ -2566,12 +2593,52 @@ def _verify_dvc_params_live(
         if not isinstance(key, str):
             return "unverifiable", "invalid-param-key", "declared_param_unverifiable"
         actual = eds._lookup(param_doc, key)
-        if actual is eds._MISSING or not _param_values_equal(actual, expected):
+        if actual is eds._MISSING:
+            return "drifted", f"param-changed:{key}", "declared_param_drifted"
+        try:
+            same = _param_values_equal(actual, expected)
+        except (ValueError, RecursionError):
+            return "unverifiable", "dvc-lock-param-cyclic", "declared_param_unverifiable"
+        if not same:
             return "drifted", f"param-changed:{key}", "declared_param_drifted"
 
     if exp_params_sha256 is None:
         return "unverifiable", "declared-param-fingerprint-absent", "declared_param_unverifiable"
     return "verified", None, None
+
+
+def _dvc_lock_has_unexpected_params(
+    raw_step: dict[str, Any],
+    repo_root: Path,
+    yaml_cache: dict[str, tuple[Any, str | None]],
+) -> str | None:
+    """For a DVC step whose export listed ZERO param inputs, detect if live ``dvc.lock`` adds params."""
+    if raw_step.get("tool") != "dvc":
+        return None
+    norm_wf = _normalize_repo_rel_posix(raw_step.get("workflow_file"))
+    step_name = raw_step.get("step")
+    if not norm_wf or not isinstance(step_name, str) or not step_name:
+        return None
+    loader = eds._yaml_loader()
+    if loader is None:
+        return None
+    folder = posixpath.dirname(norm_wf)
+    lock_rel = posixpath.join(folder, "dvc.lock") if folder else "dvc.lock"
+    lock_doc, lock_err = _load_yaml_safe_cached(lock_rel, repo_root, loader, yaml_cache)
+    if lock_err == "missing":
+        return None
+    if lock_err is not None or not isinstance(lock_doc, dict):
+        return f"dvc-lock-{lock_err or 'invalid'}"
+    locked_stages = lock_doc.get("stages")
+    if not isinstance(locked_stages, dict):
+        return None
+    lock_stage = locked_stages.get(step_name)
+    if not isinstance(lock_stage, dict):
+        return None
+    lock_params = lock_stage.get("params")
+    if lock_params:
+        return "dvc-lock-unexpected-params"
+    return None
 
 
 def _check_declared_step_inputs(
@@ -2742,6 +2809,18 @@ def _check_declared_step_inputs(
             "hash_status": str(status or "unknown"),
             "code": "declared_input_unverified",
         })
+
+    if raw_step.get("tool") == "dvc" and not any(
+        isinstance(i, dict) and i.get("hash_status") in ("params-match", "params-changed")
+        for i in raw_inputs
+    ):
+        unexpected_reason = _dvc_lock_has_unexpected_params(raw_step, repo_root, yaml_cache)
+        if unexpected_reason is not None:
+            unverified.append({
+                "path": str(raw_step.get("workflow_file") or step_event_id),
+                "hash_status": unexpected_reason,
+                "code": "declared_param_lock_mismatch",
+            })
 
     return drifted, unverified
 

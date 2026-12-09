@@ -415,8 +415,21 @@ def _lookup(tree: Any, dotted: str) -> Any:
     return node
 
 
-def _canonical_param_value(val: Any) -> Any:
-    """Type-tagged deterministic representation of a YAML parameter value."""
+_MAX_PARAM_DEPTH = 64
+
+
+def _canonical_param_value(
+    val: Any,
+    *,
+    _seen: set[int] | None = None,
+    _depth: int = 0,
+) -> Any:
+    """Type-tagged deterministic representation of a YAML parameter value.
+
+    Raises ``ValueError`` on cyclic (YAML anchor/alias) or overly deep structures.
+    """
+    if _depth > _MAX_PARAM_DEPTH:
+        raise ValueError("parameter nesting depth exceeded")
     if val is None:
         return ["null"]
     if isinstance(val, bool):
@@ -428,15 +441,42 @@ def _canonical_param_value(val: Any) -> Any:
     if isinstance(val, str):
         return ["str", val]
     if isinstance(val, list):
-        return ["list", [_canonical_param_value(v) for v in val]]
+        seen = _seen if _seen is not None else set()
+        oid = id(val)
+        if oid in seen:
+            raise ValueError("cyclic parameter list")
+        seen.add(oid)
+        try:
+            return ["list", [_canonical_param_value(v, _seen=seen, _depth=_depth + 1) for v in val]]
+        finally:
+            seen.discard(oid)
     if isinstance(val, dict):
-        items = [
-            (_canonical_param_value(k), _canonical_param_value(v))
-            for k, v in val.items()
-        ]
-        items.sort(key=lambda kv: json.dumps(kv[0], separators=(",", ":")))
-        return ["dict", items]
+        seen = _seen if _seen is not None else set()
+        oid = id(val)
+        if oid in seen:
+            raise ValueError("cyclic parameter mapping")
+        seen.add(oid)
+        try:
+            items = [
+                (
+                    _canonical_param_value(k, _seen=seen, _depth=_depth + 1),
+                    _canonical_param_value(v, _seen=seen, _depth=_depth + 1),
+                )
+                for k, v in val.items()
+            ]
+            items.sort(key=lambda kv: json.dumps(kv[0], separators=(",", ":")))
+            return ["dict", items]
+        finally:
+            seen.discard(oid)
     return ["other", type(val).__name__, str(val)]
+
+
+def params_equal(a: Any, b: Any) -> bool:
+    """Strict type-preserving parameter equality (``1 != 1.0``, ``True != 1``).
+
+    Raises ``ValueError`` on cyclic or overly deep YAML structures.
+    """
+    return _canonical_param_value(a) == _canonical_param_value(b)
 
 
 def params_fingerprint(tracked: dict[str, Any]) -> str:
@@ -474,11 +514,19 @@ def _params_entry(root: Path, base: str, raw: str, tracked: Any,
     if not isinstance(tracked, dict):
         entry["hash_status"] = "unreadable"
         return entry
-    same = all(_lookup(current, key) == value for key, value in tracked.items())
+    try:
+        fp = params_fingerprint(tracked)
+        same = all(
+            (cur_val := _lookup(current, key)) is not _MISSING and params_equal(cur_val, value)
+            for key, value in tracked.items()
+        )
+    except (ValueError, RecursionError):
+        entry["hash_status"] = "unreadable"
+        return entry
     entry["hash_status"] = "params-match" if same else "params-changed"
     # Privacy-preserving canonical fingerprint of the tracked key/value pairs (no values copied)
     # so downstream verifiers can bind live dvc.lock params to this exact export.
-    entry["params_sha256"] = params_fingerprint(tracked)
+    entry["params_sha256"] = fp
     return entry
 
 
