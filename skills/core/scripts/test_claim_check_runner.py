@@ -2482,3 +2482,26 @@ def test_r7_p2_4_unittest_bootstrap_updates_parent_ref_when_init_imports_test_mo
     rec = ccr.run_claim_checks(c1, ledger, root, runner="unittest")
     assert rec["status"] == "passed", rec
     assert rec["checks"][0]["passed_count"] == 1
+
+
+def test_r8_p2_2_unittest_bootstrap_does_not_double_execute_eagerly_reexported_test_module(
+    tmp_path: Path,
+) -> None:
+    """[R8-P2-2] When `pkg/__init__.py` executes `from .test_model import Token`, the unittest
+    bootstrap must reuse the already-imported live module rather than re-executing it into a
+    second class identity."""
+    _write(tmp_path / "pkg" / "__init__.py", "from .test_model import Token\n")
+    _write(
+        tmp_path / "pkg" / "test_model.py",
+        "import unittest\n"
+        "import pkg\n\n"
+        "class Token:\n"
+        "    pass\n\n"
+        "class TokenIdentityTest(unittest.TestCase):\n"
+        "    def test_same_token_class(self):\n"
+        "        self.assertIs(pkg.Token, Token)\n",
+    )
+    root, ledger, c1 = _basic_repo(tmp_path, checks=["pkg/test_model.py"])
+    rec = ccr.run_claim_checks(c1, ledger, root, runner="unittest")
+    assert rec["status"] == "passed", rec
+    assert rec["checks"][0]["passed_count"] == 1

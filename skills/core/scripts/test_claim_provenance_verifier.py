@@ -987,15 +987,39 @@ def test_dvc_matches_run_verified_vs_changed_since_run_contradiction_vs_at_expor
 
 
 def test_dvc_params_changed_input_is_contradiction_while_missing_input_is_unverified(repo: Path) -> None:
-    write_file(repo, "analysis/ef/outputs/pdrift.csv", "p\n")
+    p_text = "p\n"
+    p_md5 = hashlib.md5(p_text.encode("utf-8")).hexdigest()
+    write_file(repo, "analysis/ef/outputs/pdrift.csv", p_text)
     write_file(repo, "analysis/ef/outputs/sparse.csv", "s\n")
+    write_file(repo, "analysis/ef/dvc.yaml", "stages:\n  s_params:\n    cmd: python fit.py\n")
+    write_file(
+        repo,
+        "analysis/ef/dvc.lock",
+        "schema: '2.0'\nstages:\n  s_params:\n    cmd: python fit.py\n    params:\n      ../../params.yaml:\n        alpha: 1\n"
+        f"    outs:\n    - path: outputs/pdrift.csv\n      hash: md5\n      md5: {p_md5}\n      size: {len(p_text.encode('utf-8'))}\n",
+    )
+    write_file(repo, "params.yaml", "alpha: 2\n")
     write_declared_record(
         repo,
         [
             make_declared_step(
                 step_id="dvc:analysis/ef/dvc.yaml:s_params",
-                inputs=[make_declared_file("params.yaml", None, "params-changed")],
-                outputs=[make_declared_file("analysis/ef/outputs/pdrift.csv", "p\n", "matches-run")],
+                inputs=[
+                    make_declared_file(
+                        "params.yaml",
+                        None,
+                        "params-changed",
+                        params_sha256=eds.params_fingerprint({"alpha": 1}),
+                    )
+                ],
+                outputs=[
+                    make_declared_file(
+                        "analysis/ef/outputs/pdrift.csv",
+                        p_text,
+                        "matches-run",
+                        tool_hash={"md5": p_md5},
+                    )
+                ],
             ),
             make_declared_step(
                 step_id="dvc:analysis/ef/dvc.yaml:s_sparse",
@@ -1012,7 +1036,7 @@ def test_dvc_params_changed_input_is_contradiction_while_missing_input_is_unveri
     )
     res = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
     assert res["claims"]["C_PDRIFT"]["status"] == "contradiction"
-    assert res["claims"]["C_PDRIFT"]["contradictions"][0]["code"] == "declared_input_drifted"
+    assert res["claims"]["C_PDRIFT"]["contradictions"][0]["code"] == "declared_param_drifted"
     assert len(res["claims"]["C_PDRIFT"]["blocking_reasons"]) == 1
 
     assert res["claims"]["C_SPARSE"]["status"] == "unverified"
@@ -4162,3 +4186,86 @@ def test_r7_p3_1_json_escaped_string_respects_256k_byte_budget() -> None:
     JSON length so 5 * 50,000 control chars (~1.5 MB serialized) cannot exceed the 256 KiB budget."""
     with pytest.raises(ValueError, match="serialized size budget"):
         eds.params_fingerprint({"copies": ["\x01" * 50_000] * 5})
+
+
+def test_r8_p1_1_empty_quoted_prefix_before_zsh_equals_or_tilde_rejected(repo: Path) -> None:
+    """[R8-P1-1] Empty quoted prefixes (`''=fit.py`, `""=fit.py`, `$''=fit.py`, `""~/run.py`)
+    still trigger zsh `=cmd` / `~` expansion and must be rejected by all three scanners."""
+    import time
+    import extract_data_lineage_event as edle
+
+    for attack in (
+        "python3 ''=fit.py",
+        'python3 ""=fit.py',
+        "python3 $''=fit.py",
+        "python3 ''\"\"=fit.py",
+        'python3 ""~/run.py',
+        "python3 ''~/run.py",
+    ):
+        assert edle._classify_call_isolation(attack, stage_count=1, dropped=0) == "unisolated", attack
+        assert not cpv._is_isolated_single_script_cmd(attack, allow_placeholders=False), attack
+        assert not cpv._is_isolated_single_script_cmd(attack, allow_placeholders=True), attack
+
+    # Non-empty quoted prefix before `=` or `~` is NOT at char 0 of word -> stays allowed.
+    for safe in (
+        'python3 fit.py "--out"=outputs/a.csv',
+        "python3 fit.py 'a'=b",
+    ):
+        assert edle._classify_call_isolation(safe, stage_count=1, dropped=0) == "single-stage", safe
+        assert cpv._is_isolated_single_script_cmd(safe, allow_placeholders=False), safe
+
+    write_file(repo, "=fit.py", "open('outputs/eq2.csv', 'w').write('local\\n')\n")
+    (repo / "outputs").mkdir(parents=True, exist_ok=True)
+    time.sleep(0.05)
+
+    _run_real_observed_call(
+        repo,
+        "c_empty_q_eq",
+        "python3 ''=fit.py",
+        lambda: write_file(repo, "outputs/eq2.csv", "from_path\n"),
+    )
+    manifest = stop.extract(
+        repo / "events.tmp",
+        "sess_r8_p1_1",
+        str(repo),
+        repo / ".mycelium" / "io" / "obs",
+    )
+    by_obs = {a.get("observation_id"): a for a in manifest["actions"]}
+    assert by_obs["claude:c_empty_q_eq"]["call_isolation"] == "unisolated"
+    assert by_obs["claude:c_empty_q_eq"].get("script_sha256_origin") != "pre-run-proven"
+
+    (repo / ".living" / "log" / "data-lineage").mkdir(parents=True, exist_ok=True)
+    stop.write_manifest_atomic(
+        repo / ".living" / "log" / "data-lineage" / "sess_r8_p1_1.json", manifest
+    )
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Empty-quote zsh eq", scripts=["=fit.py"], tables=["outputs/eq2.csv"])]
+    )
+    _assert_unverified_three_modes(ledger, repo, "C1", "compound_or_unisolated_shell_call")
+
+
+def test_r8_p2_1_restored_params_changed_with_missing_lock_degrades_to_unverified(repo: Path) -> None:
+    """[R8-P2-1] When a DVC export recorded `params-changed` and the user restores params.yaml
+    then moves `dvc.lock` aside, live verification must degrade to `unverified` (not block
+    `no-contradictions` with a stale `declared_input_drifted` contradiction)."""
+    out_text = "y\n2\n"
+    out_md5 = hashlib.md5(out_text.encode("utf-8")).hexdigest()
+    write_file(repo, "analysis/ef/outputs/out.csv", out_text)
+    write_file(
+        repo,
+        "analysis/ef/dvc.yaml",
+        "stages:\n  fit:\n    cmd: python fit.py\n    params:\n      - params.yaml:\n          - alpha\n    outs: [outputs/out.csv]\n",
+    )
+    write_file(
+        repo,
+        "analysis/ef/dvc.lock",
+        "schema: '2.0'\nstages:\n  fit:\n    cmd: python fit.py\n    params:\n      params.yaml:\n        alpha: 1\n"
+        f"    outs:\n    - path: outputs/out.csv\n      hash: md5\n      md5: {out_md5}\n      size: {len(out_text.encode('utf-8'))}\n",
+    )
+    write_file(repo, "analysis/ef/params.yaml", "alpha: 2\n")
+    assert eds.main(["--root", str(repo), "dvc"]) == 0
+    # Restore alpha: 1 and remove dvc.lock
+    write_file(repo, "analysis/ef/params.yaml", "alpha: 1\n")
+    (repo / "analysis" / "ef" / "dvc.lock").unlink()
+    ledger = cl.ClaimLedger(claims=[cl.Claim(id="C1", title="Restored no-lock", tables=["analysis/ef/outputs/out.csv"])])
+    _assert_unverified_three_modes(ledger, repo, "C1", "declared_param_unverifiable")

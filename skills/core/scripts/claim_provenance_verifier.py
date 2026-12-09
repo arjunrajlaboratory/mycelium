@@ -793,6 +793,7 @@ def _split_isolated_stages(
     i = 0
     quote: str | None = None
     at_word_start = True
+    word_has_content = False
     after_tilde_delim = True
     stage_start = 0
     stages: list[str] = []
@@ -805,6 +806,7 @@ def _split_isolated_stages(
                 return None
             if c in (" ", "\t"):
                 at_word_start = True
+                word_has_content = False
                 after_tilde_delim = True
                 i += 1
                 continue
@@ -812,13 +814,13 @@ def _split_isolated_stages(
                 if i + 1 >= n or bash_cmd[i + 1] in ("\n", "\r"):
                     return None
                 at_word_start = False
+                word_has_content = True
                 after_tilde_delim = False
                 i += 2
                 continue
             if c in ("'", '"'):
                 quote = c
                 at_word_start = False
-                after_tilde_delim = False
                 i += 1
                 continue
             if c == "#" and at_word_start:
@@ -833,6 +835,7 @@ def _split_isolated_stages(
                     ph = _match_redact_placeholder(bash_cmd, i)
                     if ph is not None:
                         at_word_start = False
+                        word_has_content = True
                         after_tilde_delim = False
                         i += len(ph)
                         continue
@@ -843,15 +846,14 @@ def _split_isolated_stages(
                 if i + 1 < n and bash_cmd[i + 1] == "'":
                     quote = "$'"
                     at_word_start = False
-                    after_tilde_delim = False
                     i += 2
                     continue
                 return None
             if c in ("`", "(", ")", "{", "}", "|", ";", "*", "?", "[", "]", "^", "!"):
                 return None
-            if c == "=" and at_word_start:
+            if c == "=" and not word_has_content:
                 return None
-            if c == "~" and after_tilde_delim:
+            if c == "~" and (after_tilde_delim or not word_has_content):
                 return None
             if c == "&":
                 if i + 1 < n and bash_cmd[i + 1] == "&":
@@ -861,24 +863,34 @@ def _split_isolated_stages(
                     i += 2
                     stage_start = i
                     at_word_start = True
+                    word_has_content = False
                     after_tilde_delim = True
                     continue
                 return None
             at_word_start = False
+            word_has_content = True
             after_tilde_delim = c in ("=", ":")
             i += 1
         elif quote == "'":
             if c == "'":
                 quote = None
+            else:
+                word_has_content = True
+                after_tilde_delim = False
             i += 1
         elif quote == "$'":
             if c == "\\":
                 if i + 1 >= n:
                     return None
+                word_has_content = True
+                after_tilde_delim = False
                 i += 2
                 continue
             if c == "'":
                 quote = None
+            else:
+                word_has_content = True
+                after_tilde_delim = False
             i += 1
         else:  # double quotes
             if c in ("\n", "\r"):
@@ -886,6 +898,8 @@ def _split_isolated_stages(
             if c == "\\":
                 if i + 1 >= n or bash_cmd[i + 1] in ("\n", "\r"):
                     return None
+                word_has_content = True
+                after_tilde_delim = False
                 i += 2
                 continue
             if c == '"':
@@ -894,6 +908,8 @@ def _split_isolated_stages(
                 continue
             if c == "`" or c == "$":
                 return None
+            word_has_content = True
+            after_tilde_delim = False
             i += 1
 
     if quote is not None:
@@ -2777,45 +2793,10 @@ def _check_declared_step_inputs(
         raw_path = inp.get("path")
         rpath = str(raw_path or "")
 
-        if status == "params-changed":
-            # [R7-P2-3] Re-check live disk against dvc.lock: if the user restored the tracked
-            # parameter values after an earlier `params-changed` export, clear the stale drift!
-            p_verdict, p_reason, p_code = _verify_dvc_params_live(
-                raw_step, inp, table_rel, repo_root, hash_cache, yaml_cache
-            )
-            if p_verdict == "verified":
-                continue
-            if p_verdict == "drifted":
-                drifted.append({
-                    "path": rpath,
-                    "hash_status": p_reason or "params-changed",
-                    "code": p_code or "declared_param_drifted",
-                })
-                continue
-            if p_reason == "declared-param-fingerprint-absent":
-                # Live params match dvc.lock, but legacy export lacks params_sha256 -> unverified, not contradiction.
-                unverified.append({
-                    "path": rpath,
-                    "hash_status": p_reason,
-                    "code": p_code or "declared_param_unverifiable",
-                })
-                continue
-            drifted.append({
-                "path": rpath,
-                "hash_status": status,
-                "code": "declared_input_drifted",
-            })
-            continue
-
-        if isinstance(status, str) and status in _DECLARED_INPUT_DRIFT_STATUSES:
-            drifted.append({
-                "path": rpath,
-                "hash_status": status,
-                "code": "declared_input_drifted",
-            })
-            continue
-
-        if status == "params-match":
+        if status in ("params-match", "params-changed"):
+            # [R7-P2-3 + R8-P2-1] Always judge DVC parameter inputs against live disk + dvc.lock:
+            # confirmed live mismatch -> `contradiction`, live match -> `verified`, unavailable/unverifiable
+            # lock -> `unverified` (never blocking `no-contradictions` on an unverifiable stale export).
             p_verdict, p_reason, p_code = _verify_dvc_params_live(
                 raw_step, inp, table_rel, repo_root, hash_cache, yaml_cache
             )
@@ -2831,6 +2812,14 @@ def _check_declared_step_inputs(
                     "hash_status": p_reason or "params-unverifiable",
                     "code": p_code or "declared_param_unverifiable",
                 })
+            continue
+
+        if isinstance(status, str) and status in _DECLARED_INPUT_DRIFT_STATUSES:
+            drifted.append({
+                "path": rpath,
+                "hash_status": status,
+                "code": "declared_input_drifted",
+            })
             continue
 
         recorded_sha = _normalize_sha256(inp.get("sha256"))

@@ -9489,11 +9489,12 @@ def _is_simple_non_eval_stage(stage: str) -> bool:
 
 def _has_unquoted_glob_or_tilde(text: str, *, stop_at_stage_end: bool = False) -> bool:
     """Return True if ``text`` contains an unquoted shell glob (``*``, ``?``, ``[``),
-    tilde expansion, or live ``$`` shell parameter/command expansion."""
+    tilde/zsh-equals expansion, or live ``$`` shell parameter/command expansion."""
     n = len(text)
     i = 0
     quote: str | None = None
     at_word_start = True
+    word_has_content = False
     after_tilde_delim = True
     while i < n:
         c = text[i]
@@ -9502,6 +9503,7 @@ def _has_unquoted_glob_or_tilde(text: str, *, stop_at_stage_end: bool = False) -
                 return False
             if c in (" ", "\t"):
                 at_word_start = True
+                word_has_content = False
                 after_tilde_delim = True
                 i += 1
                 continue
@@ -9509,13 +9511,13 @@ def _has_unquoted_glob_or_tilde(text: str, *, stop_at_stage_end: bool = False) -
                 if i + 1 >= n:
                     return True
                 at_word_start = False
+                word_has_content = True
                 after_tilde_delim = False
                 i += 2
                 continue
             if c in ("'", '"'):
                 quote = c
                 at_word_start = False
-                after_tilde_delim = False
                 i += 1
                 continue
             if c == "#" and at_word_start:
@@ -9524,32 +9526,42 @@ def _has_unquoted_glob_or_tilde(text: str, *, stop_at_stage_end: bool = False) -
                 if i + 1 < n and text[i + 1] == "'":
                     quote = "$'"
                     at_word_start = False
-                    after_tilde_delim = False
                     i += 2
                     continue
                 return True
             if c in ("*", "?", "[", "]", "`", "^", "!"):
                 return True
-            if c == "=" and at_word_start:
+            if c == "=" and not word_has_content:
                 return True
-            if c == "~" and after_tilde_delim:
+            if c == "~" and (after_tilde_delim or not word_has_content):
                 return True
             at_word_start = False
+            word_has_content = True
             after_tilde_delim = c in ("=", ":")
             i += 1
         elif quote == "'":
             if c == "'":
                 quote = None
+            else:
+                word_has_content = True
+                after_tilde_delim = False
             i += 1
         elif quote == "$'":
             if c == "\\":
+                word_has_content = True
+                after_tilde_delim = False
                 i += 2
                 continue
             if c == "'":
                 quote = None
+            else:
+                word_has_content = True
+                after_tilde_delim = False
             i += 1
         else:  # double quotes
             if c == "\\":
+                word_has_content = True
+                after_tilde_delim = False
                 i += 2
                 continue
             if c == '"':
@@ -9558,6 +9570,8 @@ def _has_unquoted_glob_or_tilde(text: str, *, stop_at_stage_end: bool = False) -
                 continue
             if c == "`" or c == "$":
                 return True
+            word_has_content = True
+            after_tilde_delim = False
             i += 1
     return False
 
@@ -9657,6 +9671,7 @@ def _classify_call_isolation(
     i = 0
     quote: str | None = None
     at_word_start = True
+    word_has_content = False
     after_tilde_delim = True
     stage_start = 0
     stages: list[str] = []
@@ -9669,6 +9684,7 @@ def _classify_call_isolation(
                 return "unisolated"
             if c in (" ", "\t"):
                 at_word_start = True
+                word_has_content = False
                 after_tilde_delim = True
                 i += 1
                 continue
@@ -9676,13 +9692,13 @@ def _classify_call_isolation(
                 if i + 1 >= n or raw_cmd[i + 1] in ("\n", "\r"):
                     return "unisolated"
                 at_word_start = False
+                word_has_content = True
                 after_tilde_delim = False
                 i += 2
                 continue
             if c in ("'", '"'):
                 quote = c
                 at_word_start = False
-                after_tilde_delim = False
                 i += 1
                 continue
             if c == "#" and at_word_start:
@@ -9693,15 +9709,14 @@ def _classify_call_isolation(
                 break
             if c in ("<", ">", "`", "(", ")", "{", "}", "|", ";", "*", "?", "[", "]", "^", "!"):
                 return "unisolated"
-            if c == "=" and at_word_start:
+            if c == "=" and not word_has_content:
                 return "unisolated"
-            if c == "~" and after_tilde_delim:
+            if c == "~" and (after_tilde_delim or not word_has_content):
                 return "unisolated"
             if c == "$":
                 if i + 1 < n and raw_cmd[i + 1] == "'":
                     quote = "$'"
                     at_word_start = False
-                    after_tilde_delim = False
                     i += 2
                     continue
                 return "unisolated"
@@ -9713,24 +9728,34 @@ def _classify_call_isolation(
                     i += 2
                     stage_start = i
                     at_word_start = True
+                    word_has_content = False
                     after_tilde_delim = True
                     continue
                 return "unisolated"
             at_word_start = False
+            word_has_content = True
             after_tilde_delim = c in ("=", ":")
             i += 1
         elif quote == "'":
             if c == "'":
                 quote = None
+            else:
+                word_has_content = True
+                after_tilde_delim = False
             i += 1
         elif quote == "$'":
             if c == "\\":
                 if i + 1 >= n:
                     return "unisolated"
+                word_has_content = True
+                after_tilde_delim = False
                 i += 2
                 continue
             if c == "'":
                 quote = None
+            else:
+                word_has_content = True
+                after_tilde_delim = False
             i += 1
         else:  # double quotes
             if c in ("\n", "\r"):
@@ -9738,6 +9763,8 @@ def _classify_call_isolation(
             if c == "\\":
                 if i + 1 >= n or raw_cmd[i + 1] in ("\n", "\r"):
                     return "unisolated"
+                word_has_content = True
+                after_tilde_delim = False
                 i += 2
                 continue
             if c == '"':
@@ -9746,6 +9773,8 @@ def _classify_call_isolation(
                 continue
             if c == "`" or c == "$":
                 return "unisolated"
+            word_has_content = True
+            after_tilde_delim = False
             i += 1
 
     if quote is not None:
