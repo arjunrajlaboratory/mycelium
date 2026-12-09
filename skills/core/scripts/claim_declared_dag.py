@@ -46,7 +46,7 @@ DECLARED_SCHEMA = "mycelium.declared_steps.v1"
 WORKFLOW_TOOLS_DECLARED = frozenset({"snakemake", "dvc"})
 WORKFLOW_TOOLS_VALID = frozenset({"snakemake", "dvc", "none"})
 
-_DECLARED_NO_PATH = frozenset({"external", "outside-repository", "unresolved"})
+_DECLARED_NO_PATH = frozenset({"external", "outside-repository", "unresolved", "linked"})
 _DECLARED_DIR_STATUSES = frozenset({"directory"})
 _IGNORED_PREFIXES = (
     ".living/",
@@ -116,12 +116,33 @@ def _normalize_repo_rel_posix(raw: Any) -> str | None:
     return "/".join(parts)
 
 
+def _path_has_symlink_component(root: str | Path, rel_posix: str) -> bool:
+    """Return True if any existing component of ``rel_posix`` under ``root`` is a symlink."""
+    cur = Path(os.path.abspath(root))
+    parts = [p for p in rel_posix.split("/") if p]
+    for idx, part in enumerate(parts):
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError:
+            return True
+        if stat.S_ISLNK(st.st_mode):
+            return True
+        if idx < len(parts) - 1 and not stat.S_ISDIR(st.st_mode):
+            return False
+    return False
+
+
 def _canonical_repo_rel(raw: Any, repo_root_real: str | None) -> str | None:
-    """Normalize ``raw`` using the filesystem's canonical spelling when present."""
+    """Normalize ``raw`` using the filesystem's canonical spelling when contained & non-linked."""
     norm = _normalize_repo_rel_posix(raw)
     if norm is None:
         return None
     if repo_root_real:
+        if _path_has_symlink_component(repo_root_real, norm):
+            return None
         spelled = io_observer.canonical_spelling(repo_root_real, norm)
         if isinstance(spelled, str) and spelled:
             norm_spelled = _normalize_repo_rel_posix(spelled)
@@ -401,13 +422,19 @@ class DeclaredStepGraph:
         return _canonical_repo_rel(raw_path, self.root_real)
 
     def producers_for_output(self, raw_path: str) -> list[str]:
-        """Return declared step IDs producing ``raw_path`` directly or via a parent dir output."""
+        """Return declared step IDs producing ``raw_path`` directly (file or dir) or via a parent dir output."""
         canon = self.canonical(raw_path)
         if canon is None:
             return []
-        direct = list(self.producers_by_output.get(canon, ()))
+        direct: list[str] = []
+        for sid in self.producers_by_output.get(canon, ()):
+            if sid not in direct:
+                direct.append(sid)
+        for sid in self.dir_producers_by_prefix.get(canon, ()):
+            if sid not in direct:
+                direct.append(sid)
         if direct:
-            return direct
+            return sorted(direct)
         # Check whether any declared directory output is a strict ancestor directory of `canon`.
         matched_dirs: list[str] = []
         parts = canon.split("/")
@@ -416,7 +443,7 @@ class DeclaredStepGraph:
             for sid in self.dir_producers_by_prefix.get(prefix, ()):
                 if sid not in matched_dirs:
                     matched_dirs.append(sid)
-        return matched_dirs
+        return sorted(matched_dirs)
 
     def covers_output(self, raw_path: str) -> bool:
         return bool(self.producers_for_output(raw_path))
@@ -670,7 +697,9 @@ def load_declared_step_graph(repo_root: Path) -> DeclaredStepGraph:
 
                     if (
                         not isinstance(doc, dict)
+                        or not isinstance(doc.get("schema"), str)
                         or doc.get("schema") != DECLARED_SCHEMA
+                        or not isinstance(doc.get("tool"), str)
                         or doc.get("tool") not in WORKFLOW_TOOLS_DECLARED
                         or not isinstance(doc.get("steps"), list)
                     ):
@@ -682,7 +711,12 @@ def load_declared_step_graph(repo_root: Path) -> DeclaredStepGraph:
                         continue
 
                     for step in doc["steps"]:
-                        if not isinstance(step, dict) or not isinstance(step.get("step_id"), str):
+                        if not isinstance(step, dict) or not isinstance(step.get("step_id"), str) or not step["step_id"].strip():
+                            gaps.append({
+                                "kind": "invalid_declared_record",
+                                "source": rec_rel,
+                                "message": f"{rec_rel} contains a malformed step entry without a valid step_id",
+                            })
                             continue
                         ident = f"declared:{step['step_id']}"
                         raw_in = step.get("inputs")
@@ -739,6 +773,7 @@ def _walk_upstream_from_tables(
     """Cycle-safe multi-hop backward BFS from ``seed_tables`` across declared steps."""
     visited_steps: dict[str, dict[str, Any]] = {}
     discovered_scripts: dict[str, dict[str, Any]] = {}
+    discovered_unsafe_scripts: dict[str, dict[str, Any]] = {}
     discovered_inputs: dict[str, dict[str, Any]] = {}
     discovered_intermediates: dict[str, dict[str, Any]] = {}
     queue: deque[tuple[str, int, str, list[str]]] = deque()
@@ -761,6 +796,8 @@ def _walk_upstream_from_tables(
                 queue.append((sid, 1, canon_t, [canon_t]))
 
     nodes_visited = 0
+    truncated = False
+    truncation_reasons: list[str] = []
     while queue and nodes_visited < MAX_WALK_NODES:
         sid, hop, via_out, chain = queue.popleft()
         nodes_visited += 1
@@ -771,6 +808,7 @@ def _walk_upstream_from_tables(
         # 1. Record workflow_file as a script/workflow dependency candidate.
         wf = step.get("workflow_file")
         if isinstance(wf, str) and wf:
+            norm_wf = _normalize_repo_rel_posix(wf)
             canon_wf = graph.canonical(wf)
             if canon_wf and not _is_ignored_path(canon_wf):
                 discovered_scripts.setdefault(
@@ -783,8 +821,43 @@ def _walk_upstream_from_tables(
                         "chain": list(chain),
                     },
                 )
+            elif norm_wf and not _is_ignored_path(norm_wf) and _looks_like_script_or_workflow(norm_wf):
+                discovered_unsafe_scripts.setdefault(
+                    norm_wf,
+                    {
+                        "path": norm_wf,
+                        "hop": hop,
+                        "step_id": sid,
+                        "role": "workflow_file",
+                    },
+                )
 
-        # 2. Inspect every input of `sid`.
+        # 2. Record any symlinked/linked script inputs as skipped unsafe scripts without entering graph.
+        raw_inputs_all = step.get("inputs")
+        if isinstance(raw_inputs_all, list):
+            for rec in raw_inputs_all:
+                if not isinstance(rec, dict):
+                    continue
+                norm_raw = _normalize_repo_rel_posix(rec.get("path"))
+                if not norm_raw or _is_ignored_path(norm_raw):
+                    continue
+                status_raw = rec.get("hash_status")
+                is_linked_status = isinstance(status_raw, str) and status_raw == "linked"
+                if (
+                    (is_linked_status or graph.canonical(norm_raw) is None)
+                    and _looks_like_script_or_workflow(norm_raw)
+                ):
+                    discovered_unsafe_scripts.setdefault(
+                        norm_raw,
+                        {
+                            "path": norm_raw,
+                            "hop": hop,
+                            "step_id": sid,
+                            "role": "declared_script_input",
+                        },
+                    )
+
+        # 3. Inspect every contained input of `sid`.
         for canon_in, inp_rec in graph.step_input_paths(sid):
             if _is_ignored_path(canon_in):
                 continue
@@ -804,9 +877,10 @@ def _walk_upstream_from_tables(
                         "chain": list(chain) + [canon_in],
                     },
                 )
-                if hop < MAX_WALK_DEPTH:
-                    for up_sid in up_producers:
-                        if up_sid not in visited_steps:
+                unvisited_up = [up_sid for up_sid in up_producers if up_sid not in visited_steps]
+                if unvisited_up:
+                    if hop < MAX_WALK_DEPTH:
+                        for up_sid in unvisited_up:
                             new_chain = list(chain) + [canon_in]
                             visited_steps[up_sid] = {
                                 "event_id": up_sid,
@@ -815,6 +889,11 @@ def _walk_upstream_from_tables(
                                 "chain": new_chain,
                             }
                             queue.append((up_sid, hop + 1, canon_in, new_chain))
+                    else:
+                        truncated = True
+                        reason = f"max_walk_depth ({MAX_WALK_DEPTH}) reached at {canon_in}"
+                        if reason not in truncation_reasons:
+                            truncation_reasons.append(reason)
             else:
                 # Leaf input: classify script-like vs data/param input.
                 if not is_param and _looks_like_script_or_workflow(canon_in):
@@ -843,12 +922,21 @@ def _walk_upstream_from_tables(
             # Even if an intermediate artifact also looks like a script/input (e.g. generated script),
             # we still record it in intermediates and let upstream-claim / asset matching inspect both.
 
+    if queue:
+        truncated = True
+        truncation_reasons.append(
+            f"max_walk_nodes ({MAX_WALK_NODES}) reached with {len(queue)} unvisited upstream step(s)"
+        )
+
     return {
         "steps": visited_steps,
         "scripts": discovered_scripts,
+        "unsafe_scripts": discovered_unsafe_scripts,
         "inputs": discovered_inputs,
         "intermediates": discovered_intermediates,
         "seed_tables": seed_canon,
+        "truncated": truncated,
+        "truncation_reasons": truncation_reasons,
     }
 
 
@@ -1024,6 +1112,17 @@ def audit_declared_dependencies(
             cid, ledger, root_real
         )
         walk = _walk_upstream_from_tables(g, list(claim.tables))
+        if walk.get("truncated"):
+            lineage_warnings.append({
+                "manifest": ".living/log/declared-steps",
+                "kind": "declared_walk_truncated",
+                "claim_id": cid,
+                "reasons": list(walk.get("truncation_reasons") or ()),
+                "message": (
+                    f"backward declared-workflow audit for {cid} was truncated "
+                    f"({'; '.join(walk.get('truncation_reasons') or ())}); discovered upstream edges may be incomplete"
+                ),
+            })
 
         # 1a. Undeclared upstream scripts / workflow files.
         for script_path, info in sorted(walk["scripts"].items()):
@@ -1049,27 +1148,36 @@ def audit_declared_dependencies(
             )
 
         # 1b. Undeclared upstream claims (intermediate artifacts claimed by another claim).
+        # Prune any candidate already transitively covered by another candidate in `claims.json`.
+        audit_claim_cands: dict[str, tuple[str, dict[str, Any]]] = {}
         for inter_path, info in sorted(walk["intermediates"].items()):
             for up_cid in claims_by_table.get(inter_path, ()):
                 if up_cid == cid or up_cid in covered_claims:
                     continue
                 if _would_create_claim_cycle(cid, up_cid, cmap):
                     continue
-                _emit(
-                    cid,
-                    "declared_undeclared_upstream_claim",
-                    up_cid,
-                    {
-                        "evidence": "declared",
-                        "source": inter_path,
-                        "hop": info["hop"],
-                        "chain": info["chain"],
-                        "message": (
-                            f"declared workflow traces {cid} back through intermediate artifact "
-                            f"{inter_path} (table of claim {up_cid}), which is not in {cid} depends_on.claims"
-                        ),
-                    },
-                )
+                audit_claim_cands.setdefault(up_cid, (inter_path, info))
+        audit_cand_set = set(audit_claim_cands)
+        audit_redundant: set[str] = set()
+        for other_cid in audit_cand_set:
+            audit_redundant |= (_claim_ancestors(other_cid, cmap) & audit_cand_set)
+        for up_cid in sorted(audit_cand_set - audit_redundant):
+            inter_path, info = audit_claim_cands[up_cid]
+            _emit(
+                cid,
+                "declared_undeclared_upstream_claim",
+                up_cid,
+                {
+                    "evidence": "declared",
+                    "source": inter_path,
+                    "hop": info["hop"],
+                    "chain": info["chain"],
+                    "message": (
+                        f"declared workflow traces {cid} back through intermediate artifact "
+                        f"{inter_path} (table of claim {up_cid}), which is not in {cid} depends_on.claims"
+                    ),
+                },
+            )
 
         # 1c. Registered data_assets & other leaf inputs discovered upstream.
         all_upstream_paths = dict(walk["inputs"])
@@ -1194,6 +1302,7 @@ def sync_declared_dependencies(
             "changes": {},
             "skipped": skipped,
             "gaps": list(g.gaps),
+            "truncated": False,
             "total_edges_added": 0,
         }
 
@@ -1259,7 +1368,13 @@ def sync_declared_dependencies(
                         })
                         continue
                     cand_claims.append(up_cid)
-            for up_cid in sorted(cand_claims):
+            # Drop candidates already covered transitively by another selected candidate
+            # (preserves minimal no-redundant-edges contract when syncing linear chains).
+            cand_set = set(cand_claims)
+            redundant_cands: set[str] = set()
+            for other_cid in cand_set:
+                redundant_cands |= (_claim_ancestors(other_cid, cmap) & cand_set)
+            for up_cid in sorted(cand_set - redundant_cands):
                 if up_cid not in claim.depends_on_claims and not _would_create_claim_cycle(cid, up_cid, cmap):
                     claim.depends_on_claims.append(up_cid)
                     added_claims.append(up_cid)
@@ -1286,6 +1401,13 @@ def sync_declared_dependencies(
                 claim.scripts.append(script_path)
                 existing_scripts_canon.add(script_path)
                 added_scripts.append(script_path)
+            for unsafe_script in sorted(walk.get("unsafe_scripts") or ()):
+                skipped.append({
+                    "claim_id": cid,
+                    "kind": "missing_or_unsafe_script",
+                    "target": unsafe_script,
+                    "message": f"skipped {unsafe_script} on {cid} (symlinked or unsafe path)",
+                })
 
         # Step 3: Add registered data_assets whose paths appear upstream.
         if include_assets:
@@ -1307,13 +1429,31 @@ def sync_declared_dependencies(
             }
             total_added += len(added_claims) + len(added_scripts) + len(added_assets)
 
+    sync_gaps = list(g.gaps)
+    any_truncated = False
+    for cid in ordered_for_sync:
+        walk = walks_by_claim.get(cid)
+        if walk and walk.get("truncated"):
+            any_truncated = True
+            sync_gaps.append({
+                "kind": "declared_walk_truncated",
+                "claim_id": cid,
+                "source": ".living/log/declared-steps",
+                "reasons": list(walk.get("truncation_reasons") or ()),
+                "message": (
+                    f"backward declared-workflow walk for {cid} was truncated "
+                    f"({'; '.join(walk.get('truncation_reasons') or ())}); discovered edges may be incomplete"
+                ),
+            })
+
     return {
         "has_declared_steps": True,
         "selected_claims": selected_order,
         "updated_claims": [cid for cid in selected_order if cid in changes_by_claim],
         "changes": {cid: changes_by_claim[cid] for cid in selected_order if cid in changes_by_claim},
         "skipped": skipped,
-        "gaps": list(g.gaps),
+        "gaps": sync_gaps,
+        "truncated": any_truncated,
         "total_edges_added": total_added,
     }
 
@@ -1508,6 +1648,8 @@ def _walk_forward_from_paths(
                 queue.append((sid, 1, sp, [sid]))
 
     nodes_visited = 0
+    truncated = False
+    truncation_reasons: list[str] = []
     while queue and nodes_visited < MAX_WALK_NODES:
         sid, hop, _trig, step_chain = queue.popleft()
         nodes_visited += 1
@@ -1527,9 +1669,14 @@ def _walk_forward_from_paths(
             elif sid not in out_info["produced_by"]:
                 out_info["produced_by"].append(sid)
 
-            if hop < MAX_WALK_DEPTH:
-                for next_sid in _matching_consumers(canon_out, is_seed=False):
-                    if next_sid not in visited_steps:
+            unvisited_next = [
+                next_sid
+                for next_sid in _matching_consumers(canon_out, is_seed=False)
+                if next_sid not in visited_steps
+            ]
+            if unvisited_next:
+                if hop < MAX_WALK_DEPTH:
+                    for next_sid in unvisited_next:
                         next_step_chain = list(step_chain) + [next_sid]
                         next_art_chain = list(art_chain) + [canon_out]
                         visited_steps[next_sid] = {
@@ -1540,11 +1687,24 @@ def _walk_forward_from_paths(
                             "artifact_chain": next_art_chain,
                         }
                         queue.append((next_sid, hop + 1, canon_out, next_step_chain))
+                else:
+                    truncated = True
+                    reason = f"max_walk_depth ({MAX_WALK_DEPTH}) reached at {canon_out}"
+                    if reason not in truncation_reasons:
+                        truncation_reasons.append(reason)
+
+    if queue:
+        truncated = True
+        truncation_reasons.append(
+            f"max_walk_nodes ({MAX_WALK_NODES}) reached with {len(queue)} unvisited downstream step(s)"
+        )
 
     return {
         "steps": visited_steps,
         "outputs": visited_outputs,
         "param_filter_notes": param_filter_notes,
+        "truncated": truncated,
+        "truncation_reasons": truncation_reasons,
     }
 
 
@@ -1593,6 +1753,7 @@ def compute_blast_radius(
     seed_asset_ids: set[str] = set()
     seed_paths: set[str] = set()
     param_keys_by_file: dict[str, list[str]] = defaultdict(list)
+    unrestricted_files: set[str] = set()
     global_param_keys = [k.strip() for k in (param_keys or ()) if isinstance(k, str) and k.strip()]
 
     for raw_target in targets:
@@ -1603,21 +1764,25 @@ def compute_blast_radius(
             asset = ledger.data_assets[t]
             seed_asset_ids.add(t)
             canon_p: str | None = None
+            target_keys: list[str] = []
             if asset.path:
                 canon_p = _canonical_repo_rel(asset.path, root_real)
                 if canon_p is None:
                     raise ValueError(f"data_asset {t!r} has unsafe/non-relative path {asset.path!r}")
                 seed_paths.add(canon_p)
                 if global_param_keys:
+                    target_keys = list(global_param_keys)
                     for pk in global_param_keys:
                         if pk not in param_keys_by_file[canon_p]:
                             param_keys_by_file[canon_p].append(pk)
+                else:
+                    unrestricted_files.add(canon_p)
             resolved_targets.append({
                 "input": t,
                 "kind": "data_asset",
                 "asset_id": t,
                 "path": canon_p,
-                "param_keys": list(param_keys_by_file.get(canon_p or "", ())),
+                "param_keys": target_keys,
             })
             continue
 
@@ -1654,19 +1819,26 @@ def compute_blast_radius(
             for pk in keys_for_file:
                 if pk not in param_keys_by_file[canon_p]:
                     param_keys_by_file[canon_p].append(pk)
+        else:
+            unrestricted_files.add(canon_p)
 
         resolved_targets.append({
             "input": t,
             "kind": "path",
             "asset_ids": matched_aids,
             "path": canon_p,
-            "param_keys": list(param_keys_by_file.get(canon_p, ())),
+            "param_keys": list(keys_for_file),
         })
+
+    # Unrestricted whole-file targets take precedence over key-filtered selectors for the same file.
+    effective_param_keys = {
+        k: v for k, v in param_keys_by_file.items() if k not in unrestricted_files and v
+    }
 
     fwd = _walk_forward_from_paths(
         g,
         seed_paths,
-        param_keys_by_file=dict(param_keys_by_file) if param_keys_by_file else None,
+        param_keys_by_file=effective_param_keys or None,
     )
     reached_steps = fwd["steps"]
     reached_outputs = fwd["outputs"]
@@ -1705,7 +1877,7 @@ def compute_blast_radius(
         if is_direct:
             direct_claims.append(cid)
 
-        # Layer 2: declared-step forward DAG matches on claim tables / value_files / scripts.
+        # Layer 2: declared-step forward DAG matches on claim tables / value_files / scripts / derived data_assets.
         is_dag = False
         for field_name, items in (
             ("tables", c.tables),
@@ -1728,6 +1900,28 @@ def compute_blast_radius(
                         "step_chain": list(hit["step_chain"]),
                         "artifact_chain": list(hit["artifact_chain"]),
                     })
+        for aid in c.data_assets:
+            if aid in seed_asset_ids:
+                continue
+            asset = ledger.data_assets.get(aid)
+            if not asset or not asset.path:
+                continue
+            cp = _canonical_repo_rel(asset.path, root_real)
+            if not cp:
+                continue
+            hit = _output_matches_reached(cp, reached_outputs)
+            if hit is not None:
+                is_dag = True
+                claim_reasons[cid].append({
+                    "layer": "declared_dag",
+                    "via": "data_assets",
+                    "target": aid,
+                    "path": cp,
+                    "matched_output": hit["path"],
+                    "hop": hit["hop"],
+                    "step_chain": list(hit["step_chain"]),
+                    "artifact_chain": list(hit["artifact_chain"]),
+                })
         if is_dag:
             declared_dag_claims.append(cid)
 
@@ -1790,6 +1984,18 @@ def compute_blast_radius(
         )
     ]
 
+    br_gaps = list(g.gaps)
+    if fwd["truncated"]:
+        br_gaps.append({
+            "kind": "blast_radius_truncated",
+            "source": ".living/log/declared-steps",
+            "reasons": list(fwd["truncation_reasons"]),
+            "message": (
+                "forward declared-workflow walk was truncated "
+                f"({'; '.join(fwd['truncation_reasons'])}); downstream impact list is incomplete"
+            ),
+        })
+
     return {
         "targets": resolved_targets,
         "has_declared_steps": g.has_steps,
@@ -1801,7 +2007,8 @@ def compute_blast_radius(
         "affected_claims": affected_claims,
         "claim_impacts": {cid: claim_reasons[cid] for cid in affected_claims},
         "param_filter_notes": fwd["param_filter_notes"],
-        "gaps": list(g.gaps),
+        "truncated": bool(fwd["truncated"]),
+        "gaps": br_gaps,
     }
 
 
@@ -1810,10 +2017,14 @@ def flagged_asset_declared_impacts(
     repo_root: Path,
     *,
     graph: DeclaredStepGraph | None = None,
+    warnings_out: list[dict[str, Any]] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Map ``claim_id -> [{"asset_id", "path", "matched_table", "step_chain", "hop"}, ...]``
-    for flagged ``data_assets`` reaching a claim's tables through declared workflow steps.
+    """Map ``claim_id -> [{...}, ...]`` for flagged ``data_assets`` reaching a claim's
+    tables, value_files, or derived ``data_assets`` through declared workflow steps.
 
+    When a forward walk truncates (depth or node budget), fails closed on claims whose
+    artifacts are covered by the declared workflow (and records a lineage warning in
+    ``warnings_out`` if provided) so claims past the cutoff are never silently left standing.
     Returns ``{}`` immediately when no asset is flagged with a ``path`` or no declared
     steps exist (zero overhead on plain repos).
     """
@@ -1839,11 +2050,27 @@ def flagged_asset_declared_impacts(
             continue
         fwd = _walk_forward_from_paths(g, {canon_p})
         reached_outputs = fwd["outputs"]
-        if not reached_outputs:
+        was_truncated = bool(fwd["truncated"])
+        if was_truncated and warnings_out is not None:
+            warnings_out.append({
+                "manifest": ".living/log/declared-steps",
+                "kind": "flagged_asset_walk_truncated",
+                "asset_id": aid,
+                "path": canon_p,
+                "reasons": list(fwd["truncation_reasons"]),
+                "message": (
+                    f"forward declared-workflow walk for flagged data_asset {aid!r} ({canon_p}) "
+                    f"was truncated ({'; '.join(fwd['truncation_reasons'])}); "
+                    "claims with declared workflow outputs could not be ruled out"
+                ),
+            })
+        if not reached_outputs and not was_truncated:
             continue
         for claim in ledger.claims:
             if aid in claim.data_assets:
                 continue  # Already flagged directly via claim.data_assets.
+            matched_direct = False
+            # 1. Tables
             for raw_t in claim.tables:
                 canon_t = _canonical_repo_rel(raw_t, root_real)
                 if not canon_t:
@@ -1854,11 +2081,108 @@ def flagged_asset_declared_impacts(
                         "asset_id": aid,
                         "path": canon_p,
                         "matched_table": canon_t,
+                        "matched_target": canon_t,
+                        "matched_via": "tables",
                         "matched_output": hit["path"],
                         "hop": hit["hop"],
                         "step_chain": list(hit["step_chain"]),
+                        "truncated": False,
                     })
+                    matched_direct = True
                     break
+            if matched_direct:
+                continue
+            # 2. Value files
+            for raw_vf in getattr(claim, "value_files", ()) or ():
+                canon_vf = _canonical_repo_rel(raw_vf, root_real)
+                if not canon_vf:
+                    continue
+                hit = _output_matches_reached(canon_vf, reached_outputs)
+                if hit is not None:
+                    impacts[claim.id].append({
+                        "asset_id": aid,
+                        "path": canon_p,
+                        "matched_table": None,
+                        "matched_target": canon_vf,
+                        "matched_via": "value_files",
+                        "matched_output": hit["path"],
+                        "hop": hit["hop"],
+                        "step_chain": list(hit["step_chain"]),
+                        "truncated": False,
+                    })
+                    matched_direct = True
+                    break
+            if matched_direct:
+                continue
+            # 3. Derived data_assets referenced by the claim
+            for other_aid in claim.data_assets:
+                other_asset = ledger.data_assets.get(other_aid)
+                if not other_asset or not other_asset.path:
+                    continue
+                canon_ap = _canonical_repo_rel(other_asset.path, root_real)
+                if not canon_ap:
+                    continue
+                hit = _output_matches_reached(canon_ap, reached_outputs)
+                if hit is not None:
+                    impacts[claim.id].append({
+                        "asset_id": aid,
+                        "path": canon_p,
+                        "matched_table": None,
+                        "matched_target": f"data_asset:{other_aid} ({canon_ap})",
+                        "matched_asset": other_aid,
+                        "matched_via": "data_assets",
+                        "matched_output": hit["path"],
+                        "hop": hit["hop"],
+                        "step_chain": list(hit["step_chain"]),
+                        "truncated": False,
+                    })
+                    matched_direct = True
+                    break
+            if matched_direct or not was_truncated:
+                continue
+            # 4. Walk truncated: fail closed on any claim with an artifact produced by the
+            #    declared workflow (tables, value_files, or derived data_assets), because the
+            #    truncated frontier could reach it.
+            trunc_table: str | None = None
+            trunc_target: str | None = None
+            trunc_via: str | None = None
+            for raw_t in claim.tables:
+                canon_t = _canonical_repo_rel(raw_t, root_real)
+                if canon_t and g.covers_output(canon_t):
+                    trunc_table = canon_t
+                    trunc_target = canon_t
+                    trunc_via = "tables"
+                    break
+            if trunc_target is None:
+                for raw_vf in getattr(claim, "value_files", ()) or ():
+                    canon_vf = _canonical_repo_rel(raw_vf, root_real)
+                    if canon_vf and g.covers_output(canon_vf):
+                        trunc_target = canon_vf
+                        trunc_via = "value_files"
+                        break
+            if trunc_target is None:
+                for other_aid in claim.data_assets:
+                    other_asset = ledger.data_assets.get(other_aid)
+                    if not other_asset or not other_asset.path:
+                        continue
+                    canon_ap = _canonical_repo_rel(other_asset.path, root_real)
+                    if canon_ap and g.covers_output(canon_ap):
+                        trunc_target = f"data_asset:{other_aid} ({canon_ap})"
+                        trunc_via = "data_assets"
+                        break
+            if trunc_target is not None:
+                impacts[claim.id].append({
+                    "asset_id": aid,
+                    "path": canon_p,
+                    "matched_table": trunc_table,
+                    "matched_target": trunc_target,
+                    "matched_via": trunc_via,
+                    "matched_output": None,
+                    "hop": None,
+                    "step_chain": [],
+                    "truncated": True,
+                    "truncation_reasons": list(fwd["truncation_reasons"]),
+                })
     return dict(impacts)
 
 

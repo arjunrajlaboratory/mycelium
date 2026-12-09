@@ -1424,3 +1424,709 @@ def test_workflow_json_symlink_malformed_and_declared_record_gaps_fail_safely(re
     ev_gap = cl.evaluate_ledger(ledger, repo)
     assert any(w["kind"] == "invalid_declared_record" for w in ev_gap.lineage_warnings)
     assert not any(w["kind"] == "table_not_in_declared_workflow" for w in ev_gap.dependency_warnings)
+
+
+# ---------------------------------------------------------------------------
+# Codex review regression tests (P1-1..3, P2-1..8, P3-1..2)
+# ---------------------------------------------------------------------------
+
+
+def test_p1_1_multihop_traverses_producer_of_generated_dvc_params_yaml(repo: Path) -> None:
+    """[P1-1] Upstream DVC stage generates `params.yaml`; editing producer's raw input triggers drift."""
+    raw_txt = "k,v\nalpha,0.5\n"
+    params_txt = json.dumps({"model": {"alpha": 0.5}}) + "\n"
+    out_txt = "score\n0.5\n"
+    _write(repo, "data/raw_hyper.csv", raw_txt)
+    _write(repo, "params.yaml", params_txt)
+    _write(repo, "outputs/model.csv", out_txt)
+    _write_json_yaml(
+        repo,
+        "dvc.yaml",
+        {"stages": {"gen_params": {"cmd": "gen"}, "fit": {"cmd": "fit"}}},
+    )
+    _write_json_yaml(
+        repo,
+        "dvc.lock",
+        {
+            "schema": "2.0",
+            "stages": {
+                "gen_params": _make_dvc_lock_stage(
+                    deps=[("data/raw_hyper.csv", raw_txt)],
+                    outs=[("params.yaml", params_txt)],
+                ),
+                "fit": _make_dvc_lock_stage(
+                    params={"params.yaml": {"model.alpha": 0.5}},
+                    outs=[("outputs/model.csv", out_txt)],
+                ),
+            },
+        },
+    )
+    _write_declared_record(
+        repo,
+        [
+            _declared_step(
+                step_id="dvc:dvc.yaml:gen_params",
+                step="gen_params",
+                inputs=[_declared_file("data/raw_hyper.csv", raw_txt, "matches-run")],
+                outputs=[_declared_file("params.yaml", params_txt, "matches-run")],
+            ),
+            _declared_step(
+                step_id="dvc:dvc.yaml:fit",
+                step="fit",
+                inputs=[
+                    _declared_file(
+                        "params.yaml",
+                        None,
+                        "params-match",
+                        params_sha256=eds.params_fingerprint({"model.alpha": 0.5}),
+                    )
+                ],
+                outputs=[_declared_file("outputs/model.csv", out_txt, "matches-run")],
+            ),
+        ],
+    )
+    ledger = cl.ClaimLedger(claims=[cl.Claim(id="C1", title="Param producer", tables=["outputs/model.csv"])])
+
+    # Clean state verifies in strict mode.
+    res_clean = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_clean["claims"]["C1"]["status"] == "verified"
+
+    # Mutate `data/raw_hyper.csv` (upstream of generated `params.yaml`) while `params.yaml` stays unchanged!
+    _write(repo, "data/raw_hyper.csv", "k,v\nalpha,9.9\n")
+    res_drift = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_drift["claims"]["C1"]["status"] == "contradiction"
+    assert res_drift["claims"]["C1"]["contradictions"][0]["code"] == "declared_upstream_input_drifted"
+
+
+def test_p1_2_chained_diamonds_deduplicate_findings_without_exponential_blowup(repo: Path) -> None:
+    """[P1-2] A 55-step chain of 18 diamonds stays linear and deduplicated (never 2^18 copies)."""
+    raw_txt = "seed\n1\n"
+    _write(repo, "data/seed.csv", raw_txt)
+    steps: list[dict[str, object]] = []
+    # Root step J0: data/seed.csv -> data/j0.csv
+    j0_txt = "j0\n1\n"
+    _write(repo, "data/j0.csv", j0_txt)
+    steps.append(
+        _declared_step(
+            step_id="dvc:dvc.yaml:j0",
+            step="j0",
+            inputs=[_declared_file("data/seed.csv", raw_txt, "matches-run")],
+            outputs=[_declared_file("data/j0.csv", j0_txt, "matches-run")],
+        )
+    )
+    prev_path = "data/j0.csv"
+    prev_txt = j0_txt
+    # 18 chained diamonds: 1 + 18*3 = 55 steps total (hop depth = 37 <= 64).
+    for k in range(1, 19):
+        a_path, b_path, j_path = f"data/a{k}.csv", f"data/b{k}.csv", f"data/j{k}.csv"
+        a_txt, b_txt, j_txt = f"a{k}\n1\n", f"b{k}\n1\n", f"j{k}\n1\n"
+        _write(repo, a_path, a_txt)
+        _write(repo, b_path, b_txt)
+        _write(repo, j_path, j_txt)
+        steps.append(
+            _declared_step(
+                step_id=f"dvc:dvc.yaml:a{k}",
+                step=f"a{k}",
+                inputs=[_declared_file(prev_path, prev_txt, "matches-run")],
+                outputs=[_declared_file(a_path, a_txt, "matches-run")],
+            )
+        )
+        steps.append(
+            _declared_step(
+                step_id=f"dvc:dvc.yaml:b{k}",
+                step=f"b{k}",
+                inputs=[_declared_file(prev_path, prev_txt, "matches-run")],
+                outputs=[_declared_file(b_path, b_txt, "matches-run")],
+            )
+        )
+        steps.append(
+            _declared_step(
+                step_id=f"dvc:dvc.yaml:j{k}",
+                step=f"j{k}",
+                inputs=[
+                    _declared_file(a_path, a_txt, "matches-run"),
+                    _declared_file(b_path, b_txt, "matches-run"),
+                ],
+                outputs=[_declared_file(j_path, j_txt, "matches-run")],
+            )
+        )
+        prev_path, prev_txt = j_path, j_txt
+
+    _write_declared_record(repo, steps)
+    # Drift the single root input!
+    _write(repo, "data/seed.csv", "seed\n999\n")
+
+    ledger = cl.ClaimLedger(claims=[cl.Claim(id="C_END", title="Diamond chain", tables=[prev_path])])
+    res = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    assert res["claims"]["C_END"]["status"] == "contradiction"
+    drifted_inputs = res["claims"]["C_END"]["contradictions"][0]["drifted_inputs"]
+    assert len(drifted_inputs) == 1
+    assert drifted_inputs[0]["path"] == "data/seed.csv"
+
+
+def test_p1_3_corrupt_upstream_declared_record_blocks_strict_verification(repo: Path) -> None:
+    """[P1-3] Corrupting a separate upstream declared JSON file must NOT turn contradiction into verified."""
+    raw_txt = "x\n1\n"
+    mid_txt = "m\n1\n"
+    fin_txt = "f\n1\n"
+    _write(repo, "data/raw.csv", raw_txt)
+    _write(repo, "data/mid.csv", mid_txt)
+    _write(repo, "outputs/final.csv", fin_txt)
+    _write_declared_record(
+        repo,
+        [
+            _declared_step(
+                step_id="dvc:s1.yaml:s1",
+                step="s1",
+                workflow_file="s1.yaml",
+                inputs=[_declared_file("data/raw.csv", raw_txt, "matches-run")],
+                outputs=[_declared_file("data/mid.csv", mid_txt, "matches-run")],
+            )
+        ],
+        source="s1.yaml",
+    )
+    _write_declared_record(
+        repo,
+        [
+            _declared_step(
+                step_id="dvc:s2.yaml:s2",
+                step="s2",
+                workflow_file="s2.yaml",
+                inputs=[_declared_file("data/mid.csv", mid_txt, "matches-run")],
+                outputs=[_declared_file("outputs/final.csv", fin_txt, "matches-run")],
+            )
+        ],
+        source="s2.yaml",
+    )
+    ledger = cl.ClaimLedger(claims=[cl.Claim(id="C1", title="Two-file chain", tables=["outputs/final.csv"])])
+
+    # Mutate upstream input -> contradiction before corruption.
+    _write(repo, "data/raw.csv", "x\n999\n")
+    res_before = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_before["claims"]["C1"]["status"] == "contradiction"
+
+    # Now corrupt the separate upstream JSON record -> MUST degrade to `unverified` (blocks strict!),
+    # never falsely flip to `verified`!
+    s1_file = repo / ".living" / "log" / "declared-steps" / "dvc" / "s1.yaml.json"
+    s1_file.write_text("{corrupt-json", encoding="utf-8")
+    res_strict = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_strict["claims"]["C1"]["status"] == "unverified"
+    assert res_strict["claims"]["C1"]["blocking_reasons"]
+    assert any(
+        u["code"] == "declared_workflow_records_incomplete"
+        for u in res_strict["claims"]["C1"]["unverified"]
+    )
+    # In `no-contradictions` mode, incomplete records remain unverified (advisory, not false contradiction).
+    res_nc = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    assert res_nc["claims"]["C1"]["status"] == "unverified"
+    assert res_nc["claims"]["C1"]["blocking_reasons"] == []
+
+
+def test_p2_1_unexported_dvc_rerun_with_subsequent_input_edit_is_contradiction(repo: Path) -> None:
+    """[P2-1] Unexported DVC rerun followed by another input edit (or revert) must emit contradiction."""
+    texts = _build_three_stage_dvc_repo(repo)
+    raw_v2 = "gene,count\nA,200\n"
+    clean_v2 = "gene,norm\nA,20.0\n"
+    model_v2 = "gene,score\nA,2.0\n"
+    sum_v2 = "metric,value\nmean,2.0\n"
+    _write(repo, "data/raw/counts.csv", raw_v2)
+    _write(repo, "data/clean.csv", clean_v2)
+    _write(repo, "outputs/model.csv", model_v2)
+    _write(repo, "outputs/summary.csv", sum_v2)
+    _write_json_yaml(
+        repo,
+        "dvc.lock",
+        {
+            "schema": "2.0",
+            "stages": {
+                "prep": _make_dvc_lock_stage(
+                    deps=[("data/raw/counts.csv", raw_v2), ("scripts/01_prep.py", texts["s1_txt"])],
+                    params={"params.yaml": {"prep.min_count": 5}},
+                    outs=[("data/clean.csv", clean_v2)],
+                ),
+                "model": _make_dvc_lock_stage(
+                    deps=[("data/clean.csv", clean_v2), ("scripts/02_model.py", texts["s2_txt"])],
+                    outs=[("outputs/model.csv", model_v2)],
+                ),
+                "summarize": _make_dvc_lock_stage(
+                    deps=[("outputs/model.csv", model_v2), ("scripts/03_summarize.py", texts["s3_txt"])],
+                    outs=[("outputs/summary.csv", sum_v2)],
+                ),
+            },
+        },
+    )
+    # Re-export ONLY downstream `summarize` so upstream `prep` + `model` exports are stale vs live dvc.lock.
+    _write_declared_record(
+        repo,
+        [
+            _declared_step(
+                step_id="dvc:dvc.yaml:prep",
+                step="prep",
+                inputs=[
+                    _declared_file("data/raw/counts.csv", texts["raw_txt"], "matches-run"),
+                    _declared_file("scripts/01_prep.py", texts["s1_txt"], "matches-run"),
+                    _declared_file(
+                        "params.yaml",
+                        None,
+                        "params-match",
+                        params_sha256=eds.params_fingerprint({"prep.min_count": 5}),
+                    ),
+                ],
+                outputs=[_declared_file("data/clean.csv", texts["clean_txt"], "matches-run")],
+            ),
+            _declared_step(
+                step_id="dvc:dvc.yaml:model",
+                step="model",
+                inputs=[
+                    _declared_file("data/clean.csv", texts["clean_txt"], "matches-run"),
+                    _declared_file("scripts/02_model.py", texts["s2_txt"], "matches-run"),
+                ],
+                outputs=[_declared_file("outputs/model.csv", texts["model_txt"], "matches-run")],
+            ),
+            _declared_step(
+                step_id="dvc:dvc.yaml:summarize",
+                step="summarize",
+                inputs=[
+                    _declared_file("outputs/model.csv", model_v2, "matches-run"),
+                    _declared_file("scripts/03_summarize.py", texts["s3_txt"], "matches-run"),
+                ],
+                outputs=[_declared_file("outputs/summary.csv", sum_v2, "matches-run")],
+            ),
+        ],
+    )
+    ledger = cl.ClaimLedger(claims=[cl.Claim(id="C2", title="Rerun test", tables=["outputs/summary.csv"])])
+
+    # 1. Clean unexported rerun (all live outs/deps/params match dvc.lock) -> unverified, NOT contradiction.
+    res_clean_rerun = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    assert res_clean_rerun["claims"]["C2"]["status"] == "unverified"
+    assert res_clean_rerun["claims"]["C2"]["blocking_reasons"] == []
+    assert res_clean_rerun["claims"]["C2"]["unverified"][0]["code"] == "declared_upstream_export_stale"
+
+    # 2. Now mutate `data/raw/counts.csv` AGAIN to v3 without rerunning DVC -> MUST be contradiction!
+    _write(repo, "data/raw/counts.csv", "gene,count\nA,300\n")
+    res_drifted_v3 = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    assert res_drifted_v3["claims"]["C2"]["status"] == "contradiction"
+    assert res_drifted_v3["claims"]["C2"]["blocking_reasons"]
+    assert res_drifted_v3["claims"]["C2"]["contradictions"][0]["code"] == "declared_upstream_input_drifted"
+
+    # 3. Even reverting `data/raw/counts.csv` back to v1 (matching stale export, disagreeing with live lock)
+    #    MUST STILL be contradiction!
+    _write(repo, "data/raw/counts.csv", texts["raw_txt"])
+    res_reverted_v1 = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    assert res_reverted_v1["claims"]["C2"]["status"] == "contradiction"
+    assert res_reverted_v1["claims"]["C2"]["contradictions"][0]["code"] == "declared_upstream_input_drifted"
+
+    # 4. Restore `raw_v2` and mutate `params.yaml` (`prep.min_count: 5 -> 99`) -> param contradiction!
+    _write(repo, "data/raw/counts.csv", raw_v2)
+    _write_json_yaml(repo, "params.yaml", {"prep": {"min_count": 99}, "other": {"flag": True}})
+    res_param = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    assert res_param["claims"]["C2"]["status"] == "contradiction"
+    assert res_param["claims"]["C2"]["contradictions"][0]["code"] == "declared_upstream_param_drifted"
+
+
+def test_p2_2_cross_tool_competing_producers_disambiguated_by_digest_evidence(repo: Path) -> None:
+    """[P2-2] Older DVC export vs matching Snakemake export resolves by digest, not tool name alone."""
+    raw_txt = "r\n1\n"
+    mid_v1 = "m\nold\n"
+    mid_v2 = "m\nnew\n"
+    fin_txt = "f\n2\n"
+    _write(repo, "data/raw.csv", raw_txt)
+    _write(repo, "data/mid.csv", mid_v2)
+    _write(repo, "outputs/fin.csv", fin_txt)
+
+    # Older DVC step recorded mid_v1; Snakemake step recorded mid_v2 (matching DVC consumer's input!).
+    _write_declared_record(
+        repo,
+        [
+            _declared_step(
+                step_id="dvc:dvc.yaml:old_prep",
+                tool="dvc",
+                step="old_prep",
+                inputs=[_declared_file("data/raw.csv", raw_txt, "matches-run")],
+                outputs=[_declared_file("data/mid.csv", mid_v1, "matches-run")],
+            ),
+            _declared_step(
+                step_id="dvc:dvc.yaml:consume",
+                tool="dvc",
+                step="consume",
+                inputs=[_declared_file("data/mid.csv", mid_v2, "matches-run")],
+                outputs=[_declared_file("outputs/fin.csv", fin_txt, "matches-run")],
+            ),
+        ],
+        tool="dvc",
+        source="dvc.yaml",
+    )
+    _write_declared_record(
+        repo,
+        [
+            _declared_step(
+                step_id="snakemake:Snakefile:smk_prep",
+                tool="snakemake",
+                step="smk_prep",
+                workflow_file="Snakefile",
+                inputs=[_declared_file("data/raw.csv", raw_txt, "at-export")],
+                outputs=[_declared_file("data/mid.csv", mid_v2, "at-export")],
+            )
+        ],
+        tool="snakemake",
+        source="Snakefile",
+    )
+    ledger = cl.ClaimLedger(claims=[cl.Claim(id="C1", title="Hybrid", tables=["outputs/fin.csv"])])
+    # Must select Snakemake (digest matches mid_v2) -> unverified (`at-export`), NOT false handoff contradiction!
+    res = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    assert res["claims"]["C1"]["status"] == "unverified"
+    assert res["claims"]["C1"]["blocking_reasons"] == []
+    assert not any(
+        c["code"] == "declared_chain_handoff_mismatch"
+        for c in res["claims"]["C1"]["contradictions"]
+    )
+
+
+def test_p2_3_exact_path_directory_producer_links_sync_and_upstream_drift(repo: Path) -> None:
+    """[P2-3] Stage 1 outputs directory `data/clean` and Stage 2 depends on `data/clean` directly."""
+    raw_txt = "x\n1\n"
+    fin_txt = "y\n2\n"
+    _write(repo, "data/raw.csv", raw_txt)
+    _write(repo, "data/clean/part1.csv", "p\n1\n")
+    _write(repo, "outputs/final.csv", fin_txt)
+    _write(repo, "scripts/prep_dir.py", "print('prep')\n")
+    _write_json_yaml(repo, "dvc.yaml", {"stages": {"prep": {"cmd": "x"}, "agg": {"cmd": "y"}}})
+    _write_declared_record(
+        repo,
+        [
+            _declared_step(
+                step_id="dvc:dvc.yaml:prep",
+                step="prep",
+                inputs=[
+                    _declared_file("data/raw.csv", raw_txt, "matches-run"),
+                    _declared_file("scripts/prep_dir.py", "print('prep')\n", "matches-run"),
+                ],
+                outputs=[{"path": "data/clean", "hash_status": "directory", "sha256": None}],
+            ),
+            _declared_step(
+                step_id="dvc:dvc.yaml:agg",
+                step="agg",
+                inputs=[{"path": "data/clean", "hash_status": "directory", "sha256": None}],
+                outputs=[_declared_file("outputs/final.csv", fin_txt, "matches-run")],
+            ),
+        ],
+    )
+    graph = cdd.load_declared_step_graph(repo)
+    assert graph.producers_for_output("data/clean") == ["declared:dvc:dvc.yaml:prep"]
+
+    # Sync discovers scripts/prep_dir.py across the exact directory edge!
+    ledger = cl.ClaimLedger(claims=[cl.Claim(id="C1", title="Dir chain", tables=["outputs/final.csv"])])
+    sync_res = cl.sync_declared_deps(ledger, repo)
+    assert "scripts/prep_dir.py" in sync_res["changes"]["C1"]["scripts"]
+
+    # Mutating Stage 1's raw input propagates as `declared_upstream_input_drifted`!
+    _write(repo, "data/raw.csv", "x\n999\n")
+    prov = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    assert prov["claims"]["C1"]["status"] == "contradiction"
+    assert prov["claims"]["C1"]["contradictions"][0]["code"] == "declared_upstream_input_drifted"
+
+
+def test_p2_4_blast_radius_and_flag_asset_cover_derived_data_assets(repo: Path) -> None:
+    """[P2-4] Claim referencing derived `clean.csv` via `depends_on.data_assets` is in blast radius."""
+    _build_three_stage_dvc_repo(repo)
+    ledger = cl.ClaimLedger(
+        analysis="demo",
+        data_assets={
+            "raw_counts": cl.DataAsset(id="raw_counts", path="data/raw/counts.csv"),
+            "clean_counts": cl.DataAsset(id="clean_counts", path="data/clean.csv"),
+        },
+        claims=[
+            # References `clean_counts` only via `data_assets` (no workflow table listed!).
+            cl.Claim(id="C_DERIVED", title="Derived asset claim", data_assets=["clean_counts"]),
+            cl.Claim(id="C_CHILD", title="Child of derived", depends_on_claims=["C_DERIVED"]),
+        ],
+    )
+    br = cl.blast_radius(ledger, repo, ["data/raw/counts.csv"])
+    assert "C_DERIVED" in br["declared_dag_claims"]
+    assert "C_CHILD" in br["transitive_claims"]
+    assert br["affected_claims"] == ["C_DERIVED", "C_CHILD"]
+
+    # Flagging `raw_counts` automatically invalidates C_DERIVED and C_CHILD in evaluate_ledger!
+    ev0 = cl.evaluate_ledger(ledger, repo)
+    ledger.get_claim("C_DERIVED").cleared_hash = ev0.claims["C_DERIVED"].current_hash
+    ev1 = cl.evaluate_ledger(ledger, repo)
+    ledger.get_claim("C_CHILD").cleared_hash = ev1.claims["C_CHILD"].current_hash
+    assert cl.evaluate_ledger(ledger, repo).claims["C_DERIVED"].effective_state == "standing"
+
+    ledger.flag_data_asset("raw_counts", caveat="corrupted raw", flagged_by="Dr. Jane Doe")
+    ev_flag = cl.evaluate_ledger(ledger, repo)
+    assert ev_flag.claims["C_DERIVED"].effective_state == "open"
+    assert "raw_counts" in ev_flag.claims["C_DERIVED"].flagged_assets
+    assert ev_flag.claims["C_CHILD"].effective_state == "open"
+
+
+def test_p2_5_truncated_walk_surfaces_gap_and_fails_closed_for_flagged_assets(repo: Path) -> None:
+    """[P2-5] Chains exceeding MAX_WALK_DEPTH (>64) surface truncation and never leave deep claims standing."""
+    n_steps = cdd.MAX_WALK_DEPTH + 3
+    _write(repo, "data/s0.csv", "0\n")
+    steps: list[dict[str, object]] = []
+    for idx in range(1, n_steps + 1):
+        in_p = f"data/s{idx - 1}.csv"
+        out_p = f"data/s{idx}.csv"
+        _write(repo, out_p, f"{idx}\n")
+        steps.append(
+            _declared_step(
+                step_id=f"dvc:dvc.yaml:step_{idx}",
+                step=f"step_{idx}",
+                inputs=[_declared_file(in_p, f"{idx - 1}\n", "matches-run")],
+                outputs=[_declared_file(out_p, f"{idx}\n", "matches-run")],
+            )
+        )
+    _write(repo, "outputs/unrelated.csv", "u\n")
+    _write_declared_record(repo, steps)
+
+    final_table = f"data/s{n_steps}.csv"
+    ledger = cl.ClaimLedger(
+        analysis="deep",
+        data_assets={"seed": cl.DataAsset(id="seed", path="data/s0.csv")},
+        claims=[
+            cl.Claim(id="C_DEEP", title="Beyond depth cutoff", tables=[final_table]),
+            cl.Claim(id="C_UNREL", title="Manual table outside workflow", tables=["outputs/unrelated.csv"]),
+        ],
+    )
+    # 1. blast-radius reports `truncated: True` and `blast_radius_truncated` gap!
+    br = cl.blast_radius(ledger, repo, ["seed"])
+    assert br["truncated"] is True
+    assert any(g["kind"] == "blast_radius_truncated" for g in br["gaps"])
+
+    # 2. Backward audit & sync also report truncation warnings/gaps!
+    ev_clean = cl.evaluate_ledger(ledger, repo)
+    assert any(w["kind"] == "declared_walk_truncated" for w in ev_clean.lineage_warnings)
+    sync_res = cl.sync_declared_deps(ledger, repo)
+    assert sync_res["truncated"] is True
+    assert any(g["kind"] == "declared_walk_truncated" for g in sync_res["gaps"])
+
+    # 3. Flagging `seed` fails closed on C_DEEP (covered by declared workflow beyond cutoff)
+    #    while leaving C_UNREL (not in declared workflow) unaffected!
+    ledger.get_claim("C_DEEP").cleared_hash = ev_clean.claims["C_DEEP"].current_hash
+    ledger.get_claim("C_UNREL").cleared_hash = ev_clean.claims["C_UNREL"].current_hash
+    assert cl.evaluate_ledger(ledger, repo).claims["C_DEEP"].effective_state == "standing"
+
+    ledger.flag_data_asset("seed", caveat="bad seed", flagged_by="Dr. Jane Doe")
+    ev_flag = cl.evaluate_ledger(ledger, repo)
+    assert ev_flag.claims["C_DEEP"].effective_state == "open"
+    assert "seed" in ev_flag.claims["C_DEEP"].flagged_assets
+    assert any("truncated" in r for r in ev_flag.claims["C_DEEP"].reasons)
+    assert any(w["kind"] == "flagged_asset_walk_truncated" for w in ev_flag.lineage_warnings)
+    assert ev_flag.claims["C_UNREL"].effective_state == "standing"
+
+
+def test_p2_6_unhashable_tool_field_in_declared_record_does_not_crash(repo: Path) -> None:
+    """[P2-6] JSON list/dict in `tool` or `schema` must record a gap instead of raising TypeError."""
+    _write(repo, "outputs/t.csv", "x\n1\n")
+    bad_file = repo / ".living" / "log" / "declared-steps" / "dvc" / "bad_tool.json"
+    bad_file.parent.mkdir(parents=True, exist_ok=True)
+    bad_file.write_text(
+        json.dumps({"schema": cdd.DECLARED_SCHEMA, "tool": ["dvc"], "steps": []}),
+        encoding="utf-8",
+    )
+    graph = cdd.load_declared_step_graph(repo)
+    assert any(g["kind"] == "invalid_declared_record" for g in graph.gaps)
+
+    ledger = cl.ClaimLedger(claims=[cl.Claim(id="C1", title="T", tables=["outputs/t.csv"])])
+    ev = cl.evaluate_ledger(ledger, repo)
+    assert any(w["kind"] == "invalid_declared_record" for w in ev.lineage_warnings)
+    sync_res = cl.sync_declared_deps(ledger, repo)
+    assert any(g["kind"] == "invalid_declared_record" for g in sync_res["gaps"])
+    br = cl.blast_radius(ledger, repo, ["outputs/t.csv"])
+    assert any(g["kind"] == "invalid_declared_record" for g in br["gaps"])
+    prov = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert prov["claims"]["C1"]["status"] == "unverified"
+
+
+def test_p2_7_flag_asset_write_does_not_fail_when_asset_path_is_non_relative(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """[P2-7] `flag-asset --write` succeeds (exit 0) even if a legacy asset path fails blast-radius."""
+    ledger_path = repo / ".living" / "claims.json"
+    raw_ledger = {
+        "schema_version": cl.SCHEMA_VERSION,
+        "analysis": "legacy",
+        "data_assets": {
+            "external_ds": {
+                "id": "external_ds",
+                "path": "/abs/external/dataset.h5ad",
+                "status": "ok",
+            }
+        },
+        "claims": [],
+    }
+    ledger_path.write_text(json.dumps(raw_ledger, indent=2), encoding="utf-8")
+
+    rc = cl.main([
+        "flag-asset",
+        "external_ds",
+        "--caveat",
+        "batch effect",
+        "--by",
+        "Dr. Jane Doe",
+        "--repo",
+        str(repo),
+        "--write",
+        "--json",
+    ])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["asset"]["status"] == "flagged"
+    assert out["blast_radius"] is None
+    assert "blast_radius_error" in out
+    reloaded = cl.load_ledger(ledger_path, repo)
+    assert reloaded.data_assets["external_ds"].status == "flagged"
+
+
+def test_p2_8_linked_directories_never_listed_outside_repo_and_never_cover_outputs(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[P2-8] Symlinked directory paths are rejected before canonical_spelling & excluded from coverage."""
+    outside = repo.parent / "outside_dir"
+    outside.mkdir()
+    (outside / "sample.csv").write_text("x\n1\n", encoding="utf-8")
+    os.symlink(outside, repo / "alias", target_is_directory=True)
+
+    listed_outside: list[str] = []
+    real_listdir = os.listdir
+
+    def _spy_listdir(path: object = ".") -> list[str]:
+        if isinstance(path, (str, os.PathLike)):
+            try:
+                if Path(path).resolve() == outside.resolve():
+                    listed_outside.append(str(path))
+            except OSError:
+                pass
+        return real_listdir(path)
+
+    monkeypatch.setattr(os, "listdir", _spy_listdir)
+
+    graph = cdd.build_declared_step_graph(
+        {
+            "declared:A": {
+                "outputs": [
+                    {"path": "alias/sample.csv", "hash_status": "linked"},
+                    {"path": "alias/sample.csv", "hash_status": "matches-run"},
+                ]
+            }
+        },
+        repo,
+    )
+    assert graph.covers_output("alias/sample.csv") is False
+    assert graph.producers_for_output("alias/sample.csv") == []
+    assert cpv._canonical_repo_rel("alias/sample.csv", os.path.realpath(repo)) == "alias/sample.csv"
+    assert listed_outside == []
+
+
+def test_p3_1_sync_linear_three_claims_adds_only_minimal_non_redundant_edges(repo: Path) -> None:
+    """[P3-1] Syncing linear workflow C1 -> C2 -> C3 links C2->C1 and C3->C2 only (not redundant C3->C1)."""
+    _write(repo, "data/raw.csv", "r\n1\n")
+    _write(repo, "outputs/t1.csv", "a\n1\n")
+    _write(repo, "outputs/t2.csv", "b\n2\n")
+    _write(repo, "outputs/t3.csv", "c\n3\n")
+    _write_json_yaml(repo, "dvc.yaml", {"stages": {"s1": {"cmd": "1"}, "s2": {"cmd": "2"}, "s3": {"cmd": "3"}}})
+    _write_declared_record(
+        repo,
+        [
+            _declared_step(
+                step_id="dvc:dvc.yaml:s1",
+                step="s1",
+                inputs=[_declared_file("data/raw.csv", "r\n1\n", "matches-run")],
+                outputs=[_declared_file("outputs/t1.csv", "a\n1\n", "matches-run")],
+            ),
+            _declared_step(
+                step_id="dvc:dvc.yaml:s2",
+                step="s2",
+                inputs=[_declared_file("outputs/t1.csv", "a\n1\n", "matches-run")],
+                outputs=[_declared_file("outputs/t2.csv", "b\n2\n", "matches-run")],
+            ),
+            _declared_step(
+                step_id="dvc:dvc.yaml:s3",
+                step="s3",
+                inputs=[_declared_file("outputs/t2.csv", "b\n2\n", "matches-run")],
+                outputs=[_declared_file("outputs/t3.csv", "c\n3\n", "matches-run")],
+            ),
+        ],
+    )
+    ledger = cl.ClaimLedger(
+        claims=[
+            cl.Claim(id="C1", title="Stage 1", tables=["outputs/t1.csv"]),
+            cl.Claim(id="C2", title="Stage 2", tables=["outputs/t2.csv"]),
+            cl.Claim(id="C3", title="Stage 3", tables=["outputs/t3.csv"]),
+        ]
+    )
+    res = cl.sync_declared_deps(ledger, repo)
+    assert ledger.get_claim("C1").depends_on_claims == []
+    assert ledger.get_claim("C2").depends_on_claims == ["C1"]
+    assert ledger.get_claim("C3").depends_on_claims == ["C2"]
+    assert res["changes"]["C3"]["claims"] == ["C2"]
+
+
+def test_p3_2_blast_radius_whole_file_target_overrides_same_file_key_selector(repo: Path) -> None:
+    """[P3-2] Passing both `params.yaml` and `params.yaml:model.alpha` preserves whole-file impact."""
+    alpha_txt = "a\n1\n"
+    beta_txt = "b\n2\n"
+    _write(repo, "outputs/alpha.csv", alpha_txt)
+    _write(repo, "outputs/beta.csv", beta_txt)
+    _write_json_yaml(repo, "params.yaml", {"model": {"alpha": 0.1, "beta": 0.2}})
+    _write_json_yaml(repo, "dvc.yaml", {"stages": {"run_alpha": {"cmd": "a"}, "run_beta": {"cmd": "b"}}})
+    _write_json_yaml(
+        repo,
+        "dvc.lock",
+        {
+            "schema": "2.0",
+            "stages": {
+                "run_alpha": _make_dvc_lock_stage(
+                    params={"params.yaml": {"model.alpha": 0.1}},
+                    outs=[("outputs/alpha.csv", alpha_txt)],
+                ),
+                "run_beta": _make_dvc_lock_stage(
+                    params={"params.yaml": {"model.beta": 0.2}},
+                    outs=[("outputs/beta.csv", beta_txt)],
+                ),
+            },
+        },
+    )
+    _write_declared_record(
+        repo,
+        [
+            _declared_step(
+                step_id="dvc:dvc.yaml:run_alpha",
+                step="run_alpha",
+                inputs=[
+                    _declared_file(
+                        "params.yaml",
+                        None,
+                        "params-match",
+                        params_sha256=eds.params_fingerprint({"model.alpha": 0.1}),
+                    )
+                ],
+                outputs=[_declared_file("outputs/alpha.csv", alpha_txt, "matches-run")],
+            ),
+            _declared_step(
+                step_id="dvc:dvc.yaml:run_beta",
+                step="run_beta",
+                inputs=[
+                    _declared_file(
+                        "params.yaml",
+                        None,
+                        "params-match",
+                        params_sha256=eds.params_fingerprint({"model.beta": 0.2}),
+                    )
+                ],
+                outputs=[_declared_file("outputs/beta.csv", beta_txt, "matches-run")],
+            ),
+        ],
+    )
+    ledger = cl.ClaimLedger(
+        claims=[
+            cl.Claim(id="C_A", title="Alpha", tables=["outputs/alpha.csv"]),
+            cl.Claim(id="C_B", title="Beta", tables=["outputs/beta.csv"]),
+        ]
+    )
+    # Whole-file + key selector in either order must hit BOTH C_A and C_B!
+    br_fwd = cl.blast_radius(ledger, repo, ["params.yaml", "params.yaml:model.alpha"])
+    assert br_fwd["affected_claims"] == ["C_A", "C_B"]
+    br_rev = cl.blast_radius(ledger, repo, ["params.yaml:model.alpha", "params.yaml"])
+    assert br_rev["affected_claims"] == ["C_A", "C_B"]

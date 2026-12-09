@@ -2939,9 +2939,13 @@ def evaluate_ledger(
         declared_graph = claim_declared_dag.load_declared_step_graph(root)
     if _include_advisories:
         workflow_cfg = claim_declared_dag.load_workflow_config(root)
+    declared_flagged_warnings: list[dict[str, Any]] = []
     declared_flagged_impacts: dict[str, list[dict[str, Any]]] = (
         claim_declared_dag.flagged_asset_declared_impacts(
-            ledger, root, graph=declared_graph
+            ledger,
+            root,
+            graph=declared_graph,
+            warnings_out=declared_flagged_warnings,
         )
         if has_flagged_asset_with_path
         else {}
@@ -3030,11 +3034,21 @@ def evaluate_ledger(
                 reasons.append(f"flagged_data_asset:{aid} ({ledger.data_assets[aid].caveat})")
             else:
                 imp = declared_flagged_by_aid.get(aid)
-                via_note = (
-                    f" [via declared workflow -> {imp['matched_table']}]"
-                    if imp and imp.get("matched_table")
-                    else " [via declared workflow]"
+                target_label = (
+                    (imp.get("matched_table") or imp.get("matched_target"))
+                    if imp
+                    else None
                 )
+                if imp and imp.get("truncated"):
+                    via_note = (
+                        f" [declared workflow walk truncated; impact on {target_label} could not be bounded]"
+                        if target_label
+                        else " [declared workflow walk truncated; impact could not be bounded]"
+                    )
+                elif target_label:
+                    via_note = f" [via declared workflow -> {target_label}]"
+                else:
+                    via_note = " [via declared workflow]"
                 reasons.append(
                     f"flagged_data_asset:{aid} ({ledger.data_assets[aid].caveat}){via_note}"
                 )
@@ -3213,6 +3227,7 @@ def evaluate_ledger(
     dep_warnings: list[dict[str, Any]] = []
     lineage_warnings: list[dict[str, Any]] = []
     if _include_advisories:
+        lineage_warnings.extend(declared_flagged_warnings)
         dep_warnings.extend(_scan_python_local_imports(ledger, root, order))
         lin_dep, lin_gaps = _scan_observed_lineage(ledger, root, order)
         dep_warnings.extend(lin_dep)
@@ -5213,19 +5228,32 @@ def _cmd_flag_asset(args: argparse.Namespace) -> int:
         lambda ledger: ledger.flag_data_asset(args.asset, caveat=args.caveat, flagged_by=args.by),
         write=args.write,
     )
-    br = blast_radius(updated_ledger, root, [asset.id])
+    br: dict[str, Any] | None = None
+    br_error: str | None = None
+    try:
+        br = blast_radius(updated_ledger, root, [asset.id])
+    except ClaimLedgerError as exc:
+        br_error = str(exc)
     if getattr(args, "json", False):
-        print(json.dumps({"asset": asset.to_dict(), "blast_radius": br}, indent=2))
+        payload: dict[str, Any] = {"asset": asset.to_dict(), "blast_radius": br}
+        if br_error is not None:
+            payload["blast_radius_error"] = br_error
+        print(json.dumps(payload, indent=2))
         _print_dry_run_note(args)
         return 0
     print(f"flagged data_asset {asset.id}: {asset.caveat} (by {asset.flagged_by})")
-    if br["affected_claims"] or br["affected_steps"]:
-        claims_str = ", ".join(br["affected_claims"]) or "(none)"
-        print(
-            f"  blast radius: {len(br['affected_steps'])} declared step(s), "
-            f"{len(br['affected_outputs'])} output(s), "
-            f"{len(br['affected_claims'])} claim(s) [{claims_str}]"
-        )
+    if br_error is not None:
+        print(f"  [warning] blast radius unavailable: {br_error}")
+    elif br is not None:
+        if br["affected_claims"] or br["affected_steps"]:
+            claims_str = ", ".join(br["affected_claims"]) or "(none)"
+            print(
+                f"  blast radius: {len(br['affected_steps'])} declared step(s), "
+                f"{len(br['affected_outputs'])} output(s), "
+                f"{len(br['affected_claims'])} claim(s) [{claims_str}]"
+            )
+        if br.get("truncated"):
+            print("  [warning] declared-workflow blast radius was truncated; downstream impact list is incomplete")
     _print_dry_run_note(args)
     return 0
 
