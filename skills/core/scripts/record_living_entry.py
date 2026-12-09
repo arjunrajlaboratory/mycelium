@@ -650,10 +650,11 @@ def record_global_learning(
     # Same resolution as promotion: --global-dir, then MYCELIUM_GLOBAL_KNOWLEDGE_DIR /
     # MYCELIUM_KNOWLEDGE_DIR, then ~/.mycelium/knowledge.
     target_dir = fr.global_knowledge_dir_candidate(global_dir)
-    if target_dir.is_symlink():
-        raise LockError(f"Refusing symlinked global knowledge directory: {target_dir}")
-    if target_dir.parent.is_symlink():
-        raise LockError(f"Refusing symlinked global parent directory: {target_dir.parent}")
+    # The rule recall and the daily audit share: an entry written under a
+    # linked ancestor would be one they never read.
+    linked = fr.global_store_symlink(target_dir)
+    if linked is not None:
+        raise LockError(f"Refusing symlinked global knowledge path: {linked}")
     target_dir.mkdir(parents=True, exist_ok=True)
     resolved_gdir = target_dir.resolve()
     target = resolved_gdir / f"{raw_dom}.md"

@@ -1016,6 +1016,12 @@ echo "TEST 34: Empty .last-audit → audit due, restamped"
 
 # Turn TEST_DIR into a meta-project (>=2 subprojects with .living/) so the
 # knowledge-transfer staleness check runs against its .last-run file.
+# A transfer notice is offered once a week per repository; a test that runs
+# the hook several times forgets the offer between runs.
+forget_transfer_offer() {
+  find "$TEST_DIR" -name transfer-offered -type f -exec rm -f {} + 2>/dev/null || true
+}
+
 make_meta_project() {
   mkdir -p "$TEST_DIR/sub-a/.living" "$TEST_DIR/sub-b/.living" \
     "$TEST_DIR/.living/outputs/knowledge-transfers"
@@ -1047,6 +1053,7 @@ echo "TEST 36: Garbage and future .last-run → transfer due without an epoch-0 
   for case in "not-a-date" "2026-02-31T00:00:00Z" "2026-10-12T25:61:00Z" \
     "2099-01-01T00:00:00Z"; do
     printf '%s\n' "$case" > "$LAST_RUN"
+    forget_transfer_offer
     run_health_hook_fake_home
     msg=$(echo "$HH_OUTPUT" | grep -o 'KNOWLEDGE TRANSFER DUE[^:]*' || true)
     if [ "$HH_EXIT" -ne 0 ] || [ -z "$msg" ] \
@@ -1072,6 +1079,7 @@ echo "TEST 37: 26h-old UTC .last-run → transfer due regardless of local timezo
     || date -u -d "@$(( $(date +%s) - 26 * 3600 ))" +%Y-%m-%dT%H:%M:%SZ)" > "$LAST_RUN"
   ok=true; detail=""
   for tz in UTC America/Los_Angeles Asia/Tokyo; do
+    forget_transfer_offer
     run_health_hook_fake_home "$tz"
     msg=$(echo "$HH_OUTPUT" | grep -o 'KNOWLEDGE TRANSFER DUE[^:]*' || true)
     if [ "$HH_EXIT" -ne 0 ] || ! echo "$msg" | grep -qF "(26h since last run)"; then

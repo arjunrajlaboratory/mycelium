@@ -41,9 +41,16 @@ def fake_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return home
 
 
-def _make_audit_due(home: Path) -> None:
-    stamp = home / ".mycelium" / "knowledge" / ".last-audit"
-    stamp.write_text(f"{int(time.time()) - 3 * 86400} daily-audit\n", encoding="utf-8")
+def _make_audit_due(home: Path, repo: Path | None = None) -> None:
+    """Make the audit due as if nothing had been offered yet: the audit offers
+    a candidate once and a transfer once a week, so a test that runs it twice
+    forgets those offers too."""
+    store = home / ".mycelium" / "knowledge"
+    (store / ".last-audit").write_text(f"{int(time.time()) - 3 * 86400} daily-audit\n", encoding="utf-8")
+    (store / ".audit-offered.json").unlink(missing_ok=True)
+    if repo is not None:
+        for offered in repo.rglob("transfer-offered"):
+            offered.unlink()
 
 
 def _init_git_repo(repo: Path) -> None:
@@ -259,7 +266,7 @@ def test_advisory_blocks_are_shortened_before_the_map_is_cut(
     assert "KNOWLEDGE MAP" in full_ctx
     assert len(full_ctx) > 6000
 
-    _make_audit_due(fake_home)  # the audit above rewrote the stamp
+    _make_audit_due(fake_home, repo)  # the audit above rewrote the stamp
     ctx = _run_health(repo)["hookSpecificOutput"]["additionalContext"]
     assert len(ctx) <= 6000
     assert "MYCELIUM SUMMARY" in ctx

@@ -252,9 +252,7 @@ def migrate_legacy_knowledge(legacy_dir: Path, knowledge_dir: Path) -> int:
     return copied
 
 
-def init_knowledge(
-    knowledge_dir: Path, mycelium_root: Path, *, append_memory: bool = True
-) -> None:
+def init_knowledge(knowledge_dir: Path, mycelium_root: Path) -> None:
     templates_dir = mycelium_root / "skills" / "core" / "templates" / "knowledge"
     domains_yaml_path = templates_dir / "domains.yaml"
     header_template_path = templates_dir / "domain-header.md"
@@ -336,10 +334,6 @@ def init_knowledge(
     print(f"{created} created, {skipped} skipped (already exist), {total} total")
 
     # --- Append routing table to MEMORY.md files --------------------------
-    # SessionStart creates a missing store without touching other projects'
-    # memory files; the knowledge-init mode does both.
-    if not append_memory:
-        return
     try:
         appended, mem_skipped = append_routing_to_memory_files(mycelium_root)
         mem_total = appended + mem_skipped
@@ -389,14 +383,6 @@ def main() -> None:
         ),
     )
     parser.add_argument(
-        "--skip-memory",
-        action="store_true",
-        help=(
-            "Create the domain files only; leave MEMORY.md files alone. "
-            "Used by SessionStart when the store is missing."
-        ),
-    )
-    parser.add_argument(
         "--projects-dir",
         type=Path,
         default=None,
@@ -437,7 +423,7 @@ def main() -> None:
         )
         if migrated:
             print(f"Migrated {migrated} legacy knowledge files into {knowledge_dir}")
-        init_knowledge(knowledge_dir, mycelium_root, append_memory=not args.skip_memory)
+        init_knowledge(knowledge_dir, mycelium_root)
 
 
 if __name__ == "__main__":

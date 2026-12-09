@@ -23,9 +23,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Protocol" section is now the one full description; it gained the findings
   step, and the project template no longer describes Tier 1 and Tier 2.
 - **The post-action hook writes the session log line itself.** Each proven
-  analysis run appends a `### HH:MM — ran <command>` heading and an
-  `- Exit: N` line to the session log; the command is redacted with the data-lineage commit
-  allowlist, since the log is committed. The per-command "SESSION LOG
+  analysis run appends a `### HH:MM — ran <script>` heading and an
+  `- Exit: N` line to the session log. The log is committed, so the label
+  is only the repo-relative path of each script the detector verified,
+  never an argument, and ASCII (it can never change the detector's
+  verdict, whatever the locale). The status is read the way the data
+  tracker reads it: `pending (background job)` for a background launch,
+  `unknown` when the host reports none (Codex), never a number from the
+  command's own output; Claude's failed runs (`PostToolUseFailure` with an
+  exit code, now registered for post-action) are logged without the
+  protocol, and denied or interrupted calls are not. The per-command "SESSION LOG
   UPDATE" request is gone; the agent is asked once per cycle for a
   one-line note of what the runs showed. These lines sit under
   `.living/log/`, which Stop's `.living/` check excludes, so they never
@@ -33,16 +40,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **SessionStart does the knowledge store's deterministic maintenance
   itself.** It no longer tells the agent to "dispatch a background capable
   subagent (max_turns: 15)" for the daily audit or the cross-project
-  transfer, or to do either "silently". A missing store is created
-  (domain files only; other projects' `MEMORY.md` files are left to the
-  `knowledge-init` mode). A due audit runs `knowledge_audit.py`: learnings
-  from the last 14 days whose title is not in the store, global entries
-  last validated over 90 days ago, the store's `INDEX.md` domain counts
-  (only when that file exists), then the stamp, written last so a failed
-  audit stays due. The agent gets a one-line notice only when there is
-  something to review, naming the crystallize mode; a due transfer is a
-  notice naming `/mycelium:transfer` or `$mycelium:transfer`. Both say the
-  work is optional and not part of the current task.
+  transfer, or to do either "silently". It runs after the repository's
+  locks are released and the session's transaction is published, under a
+  four-second deadline. A missing store gets a one-line notice naming the
+  `knowledge-init` command; nothing is created. A store under a symlink,
+  which the global writer and recall refuse (one shared rule), is left
+  alone. A due audit runs `knowledge_audit.py` under the store's write
+  lock: learnings from the last 14 days whose title is not in the store
+  (matched as the writer de-duplicates titles), global entries last
+  validated over 90 days ago, the store's `INDEX.md` domain counts (only
+  when that file exists; an older hand-made counts table is replaced, not
+  duplicated), then the stamp, written after the notice is delivered. A
+  lock held elsewhere, the deadline, an unreadable domain file or any
+  other failure leaves the audit due. Candidates and stale entries are
+  offered once, and a due transfer once a week per repository. The agent
+  gets a notice only when there is something to review, naming the
+  crystallize mode or `/mycelium:transfer` (`$mycelium:transfer`); both
+  say the work is optional and not part of the current task.
 
 ### Added
 

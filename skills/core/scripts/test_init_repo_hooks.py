@@ -483,8 +483,9 @@ class TestInstallClaudeHooksIdempotent:
             "mycelium-stop-check.sh",
         ):
             matches = [c for c in cmds if Path(c).name == bn]
-            assert len(matches) == 1
-            assert "/marketplaces/" in matches[0]
+            # Once per registration (post-action also handles failures).
+            assert len(matches) == sum(1 for spec in ir.CLAUDE_HOOK_SPECS if spec[2] == bn)
+            assert all("/marketplaces/" in m for m in matches)
 
     def test_stale_existing_path_replaced_with_fresh_install(
         self, tmp_path: Path

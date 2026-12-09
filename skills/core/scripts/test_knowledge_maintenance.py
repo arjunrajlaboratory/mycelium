@@ -179,26 +179,32 @@ def test_store_without_index_gets_none(tmp_path, home):
     assert not (_store(home) / "INDEX.md").exists()
 
 
-def test_missing_store_is_created_without_touching_memory_files(tmp_path):
+def test_missing_store_gets_a_notice_and_nothing_is_created(tmp_path):
+    # SessionStart no longer bootstraps the store: creating it raced other
+    # starts, migrated a legacy store into an override, and failed on
+    # symlinked homes. The knowledge-init mode creates it when asked.
     home = tmp_path / "home"
     memory = home / ".claude" / "projects" / "p" / "memory" / "MEMORY.md"
     memory.parent.mkdir(parents=True)
     memory.write_text("# Memory\n")
+    legacy = home / ".claude" / "knowledge" / "python-patterns.md"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text("# legacy\n")
     context, _ = _health(_repo(tmp_path / "repo"), home)
     store = home / ".mycelium" / "knowledge"
-    assert (store / "python-patterns.md").is_file()
-    assert (store / ".last-audit").is_file()
+    assert not store.exists() and not store.parent.exists()
     assert memory.read_text() == "# Memory\n"
-    assert "KNOWLEDGE STORE CREATED" in context
+    line = context[context.index("KNOWLEDGE STORE MISSING"):].split("\n\n")[0]
+    assert "init_knowledge.py" in line and f"--knowledge-dir {store}" in line
     for word in DELEGATION:
-        assert word not in context.split("KNOWLEDGE STORE CREATED")[1].split("\n\n")[0], word
+        assert word not in line, word
 
 
-def test_store_override_is_respected(tmp_path, home):
+def test_store_override_is_named_in_the_missing_store_notice(tmp_path, home):
     custom = tmp_path / "custom-store"
     context, _ = _health(_repo(tmp_path / "repo"), home, MYCELIUM_KNOWLEDGE_DIR=str(custom))
-    assert (custom / "python-patterns.md").is_file()
-    assert str(custom) in context
+    assert not custom.exists()
+    assert f"--knowledge-dir {custom}" in context
 
 
 @pytest.mark.parametrize(("host", "command"), [("claude", "/mycelium:transfer"),
@@ -233,21 +239,213 @@ def test_audit_script_failure_keeps_the_audit_due(tmp_path, home):
     assert stamp.read_text() == before
 
 
-def test_audit_scan_stays_fast_on_a_large_tree(tmp_path, home):
-    _stamp(home, 48)
-    big = "# Learnings\n" + "".join(_learning(_days_ago(400), f"Old lesson {i}") for i in range(20000))
-    repo = _repo(tmp_path / "repo", big + _learning(_days_ago(0), "The newest lesson"))
-    for i in range(150):
-        _repo(repo / f"sub{i:03d}", "# Learnings\n" + _learning(_days_ago(400), f"Sub lesson {i}"))
-    data = repo / "data" / "raw"
-    data.mkdir(parents=True)
-    for i in range(3000):
-        (data / f"f{i:05d}.csv").write_text("x\n")
-    started = time.monotonic()
+def _ka():
+    sys.path.insert(0, str(HERE))
+    import knowledge_audit
+    return knowledge_audit
+
+
+def test_audit_scan_stops_the_whole_walk_at_its_bounds(tmp_path, monkeypatch):
+    # Clearing os.walk's dirs pruned only the current directory's children;
+    # siblings already queued were still visited, so a wide tree had no bound.
+    ka = _ka()
+    monkeypatch.setattr(ka, "MAX_DIRS", 40)
+    root = _repo(tmp_path / "wide")
+    for i in range(120):
+        _repo(root / f"p{i:03d}")
+    found = ka.find_learnings_files(root, deadline=time.monotonic() + 30)
+    assert 0 < len(found) <= 40
+    deep = root / "a" / "b" / "c" / "d" / "e"
+    _repo(deep)
+    monkeypatch.setattr(ka, "MAX_DIRS", 10_000)
+    found = ka.find_learnings_files(root, deadline=time.monotonic() + 30)
+    assert deep / ".living" / "learnings.md" not in found
+    assert root / ".living" / "learnings.md" in found
+
+
+def test_audit_scan_stops_at_its_deadline(tmp_path):
+    ka = _ka()
+    root = _repo(tmp_path / "repo")
+    with pytest.raises(ka.DeadlineExceeded):
+        ka.find_learnings_files(root, deadline=time.monotonic() - 1)
+
+
+def _cli(store: Path, repo: Path, *extra: str, **env: str) -> subprocess.CompletedProcess:
+    full = {k: v for k, v in os.environ.items() if not k.startswith("MYCELIUM_")}
+    full.update(env)
+    return subprocess.run([sys.executable, str(AUDIT), "--knowledge-dir", str(store),
+                           "--scan-root", str(repo), *extra],
+                          capture_output=True, text=True, env=full)
+
+
+def test_audit_past_its_deadline_stays_due_and_says_nothing(tmp_path):
+    store = tmp_path / "store"
+    store.mkdir()
+    repo = _repo(tmp_path / "repo", "# Learnings\n" + _learning(_days_ago(0), "A lesson"))
+    res = _cli(store, repo, "--deadline-seconds", "0")
+    assert res.returncode == 3, res.stdout + res.stderr
+    assert res.stdout == ""
+    assert not (store / ".last-audit").exists()
+
+
+def test_audit_rechecks_the_stamp_itself(tmp_path):
+    # Two starts can both see the audit due; the one that runs second finds
+    # the fresh stamp under the store lock and does nothing.
+    store = tmp_path / "store"
+    store.mkdir()
+    stamp = store / ".last-audit"
+    stamp.write_text(f"{int(time.time()) - 60} daily-audit\n")
+    before = stamp.read_text()
+    repo = _repo(tmp_path / "repo", "# Learnings\n" + _learning(_days_ago(0), "A lesson"))
+    res = _cli(store, repo)
+    assert res.returncode == 0 and res.stdout == ""
+    assert stamp.read_text() == before
+
+
+def test_audit_skips_while_another_writer_holds_the_store_lock(tmp_path):
+    sys.path.insert(0, str(HERE))
+    import federated_recall as fr
+    from mycelium_locks import durable_path_lock
+
+    store = tmp_path / "store"
+    store.mkdir()
+    repo = _repo(tmp_path / "repo", "# Learnings\n" + _learning(_days_ago(0), "A lesson"))
+    with durable_path_lock(fr.global_write_lock_path(store), root=store.resolve().parent):
+        res = _cli(store, repo)
+    assert res.returncode == 3 and res.stdout == "", res.stdout + res.stderr
+    assert not (store / ".last-audit").exists()
+    res = _cli(store, repo)
+    assert res.returncode == 0 and '"A lesson"' in res.stdout
+    assert _stamp_is_fresh(store / ".last-audit")
+
+
+def test_audit_notice_survives_an_ascii_stdout(tmp_path):
+    store = tmp_path / "store"
+    store.mkdir()
+    repo = _repo(tmp_path / "repo", "# Learnings\n" + _learning(_days_ago(0), "Caf\u00e9 encoding lesson"))
+    res = subprocess.run([sys.executable, str(AUDIT), "--knowledge-dir", str(store),
+                          "--scan-root", str(repo)], capture_output=True,
+                         env={**os.environ, "PYTHONIOENCODING": "ascii", "LC_ALL": "C"})
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "Caf\u00e9 encoding lesson".encode() in res.stdout
+    assert _stamp_is_fresh(store / ".last-audit")
+
+
+def test_unreadable_domain_file_fails_the_audit_instead_of_counting_it_empty(tmp_path, home):
+    stamp = _stamp(home, 48)
+    before = stamp.read_text()
+    domain = _store(home) / "python-patterns.md"
+    domain.write_text("# P\n\n### [2026-01-01] One\n\n**What:** a\n")
+    domain.chmod(0o000)
+    try:
+        if os.access(domain, os.R_OK):
+            pytest.skip("running as a user that can read a mode-000 file")
+        context, _ = _health(_repo(tmp_path / "repo"), home)
+    finally:
+        domain.chmod(0o644)
+    assert "KNOWLEDGE AUDIT FAILED" in context
+    assert stamp.read_text() == before
+
+
+@pytest.mark.parametrize("link", ["store", "parent", "home"])
+def test_symlinked_store_is_left_alone_without_a_nag(tmp_path, link):
+    # The global writer and recall refuse a store under a symlink (a dotfile
+    # manager's ~/.mycelium, a cloud-synced home), so the audit has nothing
+    # to maintain: no failure notice at every start, no stamp, no INDEX.
+    real_home = tmp_path / "real-home"
+    real_store = real_home / ".mycelium" / "knowledge"
+    real_store.mkdir(parents=True)
+    home = real_home
+    if link == "store":
+        target = tmp_path / "dotfiles-store"
+        target.mkdir()
+        real_store.rmdir()
+        real_store.symlink_to(target)
+    elif link == "parent":
+        target = tmp_path / "dotfiles" / "mycelium"
+        (target / "knowledge").mkdir(parents=True)
+        (real_home / ".mycelium" / "knowledge").rmdir()
+        (real_home / ".mycelium").rmdir()
+        (real_home / ".mycelium").symlink_to(target)
+    else:
+        home = tmp_path / "linked-home"
+        home.symlink_to(real_home)
+    store = home / ".mycelium" / "knowledge"
+    (store / "INDEX.md").write_text("# Index\n")
+    stamp = store / ".last-audit"
+    stamp.write_text(f"{int(time.time()) - 48 * 3600} daily-audit\n")
+    before = stamp.read_text()
+    repo = _repo(tmp_path / "repo", "# Learnings\n" + _learning(_days_ago(0), "A lesson"))
     context, _ = _health(repo, home)
-    elapsed = time.monotonic() - started
-    assert '"The newest lesson"' in context
-    assert elapsed < 10.0, elapsed
+    assert "KNOWLEDGE AUDIT" not in context
+    assert "KNOWLEDGE STORE" not in context
+    assert stamp.read_text() == before
+    assert (store / "INDEX.md").read_text() == "# Index\n"
+
+
+def test_audit_runs_after_the_locks_are_released_and_the_marker_published(tmp_path, home):
+    _stamp(home, 48)
+    evidence = tmp_path / "evidence.json"
+    fake = tmp_path / "fake_audit.py"
+    fake.write_text(
+        "import glob, json, sys\n"
+        "args = sys.argv[1:]\n"
+        "root = args[args.index('--scan-root') + 1]\n"
+        "state = root + '/.mycelium'\n"
+        "json.dump({'markers': glob.glob(state + '/**/active-session-log.tmp', recursive=True),\n"
+        "           'locks': glob.glob(state + '/**/mycelium-*.lock', recursive=True)},\n"
+        f"          open({str(evidence)!r}, 'w'))\n"
+    )
+    _health(_repo(tmp_path / "repo"), home, MYCELIUM_KNOWLEDGE_AUDIT_HELPER=str(fake))
+    seen = json.loads(evidence.read_text())
+    assert seen["markers"], seen
+    assert seen["locks"] == [], seen
+
+
+def test_offered_candidates_and_stale_entries_are_not_repeated(tmp_path, home):
+    _stamp(home, 48)
+    (_store(home) / "debugging-patterns.md").write_text(
+        f"# D\n\n### [2025-01-01] Old check\n\n**What:** x\n**Last validated:** {_days_ago(200)}\n")
+    repo = _repo(tmp_path / "repo", "# Learnings\n" + _learning(_days_ago(1), "First lesson"))
+    context, _ = _health(repo, home)
+    assert '"First lesson"' in context and "last validated over 90 days" in context
+    _stamp(home, 48)
+    context, _ = _health(repo, home)
+    assert "KNOWLEDGE AUDIT" not in context
+    (repo / ".living" / "learnings.md").write_text(
+        "# Learnings\n" + _learning(_days_ago(1), "First lesson") + _learning(_days_ago(0), "Second lesson"))
+    _stamp(home, 48)
+    context, _ = _health(repo, home)
+    audit = context[context.index("KNOWLEDGE AUDIT:"):].split("\n\n")[0]
+    assert '"Second lesson"' in audit and "First lesson" not in audit
+    assert "last validated" not in audit
+
+
+def test_transfer_notice_is_offered_once_a_week(tmp_path, home):
+    _stamp(home, 1)
+    meta = _repo(tmp_path / "meta")
+    _repo(meta / "a")
+    _repo(meta / "b")
+    context, _ = _health(meta, home)
+    assert "KNOWLEDGE TRANSFER DUE" in context
+    context, _ = _health(meta, home)
+    assert "KNOWLEDGE TRANSFER DUE" not in context
+
+
+def test_legacy_index_counts_table_is_replaced_not_duplicated(tmp_path, home):
+    _stamp(home, 48)
+    (_store(home) / "python-patterns.md").write_text(
+        "# P\n\n### [2026-01-01] One\n\n**What:** a\n")
+    index = _store(home) / "INDEX.md"
+    index.write_text(
+        "# Knowledge index\n\n| Domain | Summary | File |\n|---|---|---|\n| python-patterns | Py | python-patterns.md |\n\n"
+        "## Counts\n\n| Domain | Entries |\n|--------|---------|\n| python-patterns | 7 |\n| testing-patterns | 3 |\n\nnote\n")
+    _health(_repo(tmp_path / "repo"), home)
+    text = index.read_text()
+    assert "| python-patterns | 7 |" not in text and "| testing-patterns | 3 |" not in text
+    assert "| python-patterns | 1 |" in text
+    assert text.count("BEGIN DOMAIN COUNTS") == 1
+    assert "| python-patterns | Py | python-patterns.md |" in text and "note" in text
 
 
 def test_audit_script_cli_prints_nothing_when_store_has_every_title(tmp_path):

@@ -18,6 +18,7 @@ import re
 import shlex
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -56,34 +57,38 @@ def _repo(tmp_path: Path) -> Path:
     return repo.resolve()
 
 
-def _hook(host: str, name: str, repo: Path, payload: dict) -> subprocess.CompletedProcess:
+def _hook(host: str, name: str, repo: Path, payload: dict, bash: str | None = None,
+          **env_extra: str) -> subprocess.CompletedProcess:
     env = {k: v for k, v in os.environ.items() if not k.startswith("MYCELIUM_")}
     env["MYCELIUM_HOOK_HOST"] = host
     env["MYCELIUM_KNOWLEDGE_DIR"] = str(repo.parent / "knowledge")
-    res = subprocess.run([str(HOOKS_DIR / name)], cwd=repo,
+    env.update(env_extra)
+    argv = [bash, str(HOOKS_DIR / name)] if bash else [str(HOOKS_DIR / name)]
+    res = subprocess.run(argv, cwd=repo,
                          input=json.dumps({"cwd": str(repo), **payload}),
                          text=True, capture_output=True, env=env, check=False, timeout=120)
     assert res.returncode == 0, res.stderr
     return res
 
 
-def _start(host: str, repo: Path, sid: str) -> Path:
+def _start(host: str, repo: Path, sid: str, bash: str | None = None) -> Path:
     _hook(host, "mycelium-health.sh", repo,
-          {"source": "startup", "session_id": sid, "hook_event_name": "SessionStart"})
+          {"source": "startup", "session_id": sid, "hook_event_name": "SessionStart"}, bash)
     runs = list((repo / ".mycelium" / "run").glob(f"*/{sid}"))
     assert len(runs) == 1, runs
     return runs[0]
 
 
-def _edit(host: str, repo: Path, sid: str, text: str) -> None:
+def _edit(host: str, repo: Path, sid: str, text: str, bash: str | None = None) -> None:
     script = repo / "analysis" / "qc" / "mito_qc.py"
     script.write_text(text)
     _hook(host, "mycelium-activity-tracker.sh", repo,
           {"session_id": sid, "hook_event_name": "PostToolUse", "tool_name": "Edit",
-           "tool_input": {"file_path": str(script)}, "tool_response": {"success": True}})
+           "tool_input": {"file_path": str(script)}, "tool_response": {"success": True}}, bash)
 
 
-def _run(host: str, repo: Path, sid: str, step: int, command: str | None = None) -> str:
+def _run(host: str, repo: Path, sid: str, step: int, command: str | None = None,
+         bash: str | None = None, **env_extra: str) -> str:
     """An analysis command the host ran; returns its post-action context ("" if none)."""
     command = command or f"{shlex.quote(sys.executable)} analysis/qc/mito_qc.py"
     ran = subprocess.run(command, shell=True, cwd=repo, capture_output=True, text=True)
@@ -91,7 +96,8 @@ def _run(host: str, repo: Path, sid: str, step: int, command: str | None = None)
     out = _hook(host, "mycelium-post-action.sh", repo,
                 {"session_id": sid, "hook_event_name": "PostToolUse", "tool_name": "Bash",
                  "tool_use_id": f"call-{step}", "tool_input": {"command": command},
-                 "tool_response": {"exit_code": 0, "stdout": ran.stdout}}).stdout
+                 "tool_response": {"exit_code": 0, "stdout": ran.stdout}},
+                bash, **env_extra).stdout
     if not out.strip():
         return ""
     return _context(json.loads(out))
@@ -107,12 +113,12 @@ def _log_path(run: Path) -> Path:
     return Path((run / "active-session-log.tmp").read_text().splitlines()[0])
 
 
-def _first_directive(host: str, tmp_path: Path) -> tuple[str, Path, Path]:
+def _first_directive(host: str, tmp_path: Path, bash: str | None = None) -> tuple[str, Path, Path]:
     repo = _repo(tmp_path)
     sid = _sid(host, "directive")
-    run = _start(host, repo, sid)
-    _edit(host, repo, sid, "print('mito ok v2')\n")
-    context = _run(host, repo, sid, 1)
+    run = _start(host, repo, sid, bash)
+    _edit(host, repo, sid, "print('mito ok v2')\n", bash)
+    context = _run(host, repo, sid, 1, bash=bash)
     assert PROTOCOL in context, context
     return context, repo, run
 
@@ -150,7 +156,9 @@ def test_directive_keeps_the_facts_the_agent_cannot_get_elsewhere(tmp_path, host
     assert "todo/" in context
     # The checked writer and the exact-title rule, with its reason.
     assert "record_living_entry.py" in context and " global " in context
-    assert "verbatim" in context and "grep" in context
+    # The audit matches titles the way the writer de-duplicates them, not by grep.
+    assert "verbatim" in context and "case and punctuation" in context
+    assert "grep" not in context
     # The handoff path and headings.
     assert str(run / "last-session.md") in context
     for heading in ("## What was worked on", "## Key decisions made", "## Blockers & surprises",
@@ -158,17 +166,62 @@ def test_directive_keeps_the_facts_the_agent_cannot_get_elsewhere(tmp_path, host
         assert heading in context
     # The subagent rule and the single full description.
     assert "If you are a subagent" in context
-    assert "learnings and decisions only" in context
+    assert "learnings, decisions and findings only" in context
     assert "Post-Action Hook Protocol" in context
+
+
+def _log_started_epoch(log: Path) -> int:
+    started = next(line.split(":", 1)[1].strip() for line in log.read_text().splitlines()
+                   if line.startswith("started:"))
+    return int(datetime.strptime(started, "%Y-%m-%dT%H:%M:%S%z").timestamp())
 
 
 @pytest.mark.parametrize("host", HOSTS)
 def test_git_log_hint_carries_the_real_session_start(tmp_path, host):
     context, _, run = _first_directive(host, tmp_path)
-    start = (run / "session-start-ts.tmp").read_text().split()[0]
-    assert start.isdigit()
+    start = _log_started_epoch(_log_path(run))
     assert f"git log --since=@{start}" in context
     assert "<session-start>" not in context
+
+
+def test_git_log_hint_trusts_the_logs_start_not_the_start_file(tmp_path):
+    # session-start-ts.tmp can be stale or garbled; the owned log's validated
+    # started: field is what Stop trusts too.
+    repo = _repo(tmp_path)
+    run = _start("claude", repo, "since-junk")
+    (run / "session-start-ts.tmp").write_text("9999999999 junk\n")
+    _edit("claude", repo, "since-junk", "print('mito ok v2')\n")
+    context = _run("claude", repo, "since-junk", 1)
+    assert "9999999999" not in context
+    assert f"--since=@{_log_started_epoch(_log_path(run))}" in context
+
+
+def test_git_log_hint_is_omitted_without_a_trustworthy_start(tmp_path):
+    repo = _repo(tmp_path)
+    run = _start("claude", repo, "since-none")
+    log = _log_path(run)
+    log.write_text(re.sub(r"(?m)^started: .*$", "started: not-a-time", log.read_text()))
+    _edit("claude", repo, "since-none", "print('mito ok v2')\n")
+    context = _run("claude", repo, "since-none", 1)
+    assert PROTOCOL in context
+    assert "--since" not in context
+
+
+def _bash32() -> str | None:
+    try:
+        out = subprocess.run(["/bin/bash", "--version"], capture_output=True, text=True).stdout
+    except OSError:
+        return None
+    return "/bin/bash" if "version 3." in out else None
+
+
+@pytest.mark.skipif(_bash32() is None, reason="no bash 3.2 at /bin/bash")
+def test_directive_names_the_private_handoff_under_bash_32(tmp_path):
+    # Bash 3.2 keeps the backslash of an escaped slash in a replacement, so
+    # the handoff path came out as .mycelium\/run/...; a variable is portable.
+    context, _, run = _first_directive("claude", tmp_path, bash="/bin/bash")
+    assert str(run / "last-session.md") in context
+    assert "\\/" not in context
 
 
 def test_skill_section_is_the_single_full_description():
@@ -239,14 +292,153 @@ def test_hook_written_log_lines_do_not_satisfy_stop(tmp_path, host):
     assert json.loads(res.stdout).get("decision") == "block"
 
 
-def test_logged_command_is_capped_and_never_breaks_its_heading():
+def test_logged_label_is_capped_ascii_and_never_breaks_its_heading(tmp_path):
     sys.path.insert(0, str(HERE))
     import extract_data_lineage_event as ev
 
-    script = Path("analysis/qc/mito_qc.py")
-    long_cmd = "python3 analysis/qc/mito_qc.py " + " ".join(["--n 5"] * 60) + " `whoami`"
-    line = ev.session_log_command(long_cmd, [(script, None, None)],
-                                  [{"script_word": "analysis/qc/mito_qc.py"}])
+    repo = _repo(tmp_path)
+    scripts = []
+    for i in range(30):
+        path = repo / "analysis" / f"step_{i:02d}_with_a_long_name" / "caf\u00e9_run.py"
+        path.parent.mkdir(parents=True)
+        path.write_text("print(1)\n")
+        scripts.append((path, None, repo))
+    line = ev.session_log_label(scripts, repo)
     assert len(line) <= ev.SESSION_LOG_COMMAND_CHARS
-    assert line.endswith("…") and "`" not in line and "\n" not in line
-    assert line.startswith("python3 analysis/qc/mito_qc.py")
+    assert line.isascii() and line.endswith("...")
+    assert "`" not in line and "\n" not in line
+    assert line.startswith("analysis/step_00_with_a_long_name/caf")
+
+
+def _post(host: str, repo: Path, sid: str, payload: dict, **env_extra: str) -> str:
+    out = _hook(host, "mycelium-post-action.sh", repo,
+                {"session_id": sid, "tool_name": "Bash", "tool_use_id": "call-x", **payload},
+                **env_extra).stdout
+    return _context(json.loads(out)) if out.strip() else ""
+
+
+def _entries(run: Path) -> list[tuple[str, str]]:
+    text = _log_path(run).read_text()
+    return re.findall(r"^### \d\d:\d\d \u2014 ran `([^`\n]*)`\n- Exit: (.*)$", text, re.M)
+
+
+@pytest.mark.parametrize("encoding", ["ascii", "latin-1", "cp1252"])
+def test_log_line_never_depends_on_the_output_encoding(tmp_path, encoding):
+    # A non-UTF-8 stdout made the truncation mark raise (the detector exited
+    # 70 and the hook did nothing) or wrote a stray byte into the log.
+    repo = _repo(tmp_path)
+    run = _start("claude", repo, "enc")
+    _edit("claude", repo, "enc", "print('mito ok v2')\n")
+    py = shlex.quote(sys.executable)
+    # An ascii stdout cannot carry a non-ASCII command through the payload
+    # decoder at all (every hook drops it; a separate, older issue).
+    word = "cafe" if encoding == "ascii" else "caf\u00e9"
+    command = f"{py} analysis/qc/mito_qc.py " + " ".join([f"--label {word}"] * 40)
+    context = _run("claude", repo, "enc", 1, command,
+                   PYTHONIOENCODING=encoding, LC_ALL="C", LANG="C")
+    assert PROTOCOL in context
+    ((label, status),) = _entries(run)
+    assert label.isascii() and label == "analysis/qc/mito_qc.py", label
+    assert status == "0"
+    _log_path(run).read_bytes().decode("utf-8")
+
+
+def test_long_label_is_truncated_in_ascii_under_an_ascii_stdout(tmp_path):
+    repo = _repo(tmp_path)
+    deep = repo / "analysis" / ("a_very_long_directory_name_" * 6) / "qc"
+    deep.mkdir(parents=True)
+    (deep / "mito_qc.py").write_text("print('ok')\n")
+    run = _start("claude", repo, "enc-long")
+    rel = deep.relative_to(repo) / "mito_qc.py"
+    context = _run("claude", repo, "enc-long", 1, f"{shlex.quote(sys.executable)} {rel}",
+                   PYTHONIOENCODING="ascii", LC_ALL="C", LANG="C")
+    assert PROTOCOL in context
+    ((label, _status),) = _entries(run)
+    assert label.endswith("...") and label.isascii() and len(label) <= 120, label
+
+
+def test_background_launch_is_logged_as_pending(tmp_path):
+    repo = _repo(tmp_path)
+    run = _start("claude", repo, "bg")
+    _post("claude", repo, "bg", {
+        "hook_event_name": "PostToolUse",
+        "tool_input": {"command": "python3 analysis/qc/mito_qc.py", "run_in_background": True},
+        "tool_response": {"backgroundTaskId": "bash_1"}})
+    assert _entries(run) == [("analysis/qc/mito_qc.py", "pending (background job)")]
+
+
+def test_claude_exit_status_is_never_read_from_the_commands_output(tmp_path):
+    repo = _repo(tmp_path)
+    run = _start("claude", repo, "stdout-exit")
+    _post("claude", repo, "stdout-exit", {
+        "hook_event_name": "PostToolUse",
+        "tool_input": {"command": "python3 analysis/qc/mito_qc.py"},
+        "tool_response": {"stdout": '{"exit_code": 7}', "stderr": ""}})
+    assert _entries(run) == [("analysis/qc/mito_qc.py", "0")]
+
+
+def test_codex_without_a_reported_status_logs_unknown(tmp_path):
+    # Codex's Bash PostToolUse carries an empty tool_response.
+    repo = _repo(tmp_path)
+    run = _start("codex", repo, "codex-empty")
+    _post("codex", repo, "codex-empty", {
+        "hook_event_name": "PostToolUse",
+        "tool_input": {"command": "python3 analysis/qc/mito_qc.py"}, "tool_response": ""})
+    assert _entries(run) == [("analysis/qc/mito_qc.py", "unknown")]
+
+
+def test_claude_failed_run_is_logged_without_the_protocol(tmp_path):
+    repo = _repo(tmp_path)
+    run = _start("claude", repo, "failed")
+    context = _post("claude", repo, "failed", {
+        "hook_event_name": "PostToolUseFailure",
+        "tool_input": {"command": "python3 analysis/qc/mito_qc.py"},
+        "error": "Exit code 3\nTraceback (most recent call last): ..."})
+    assert _entries(run) == [("analysis/qc/mito_qc.py", "3")]
+    assert PROTOCOL not in context
+
+
+@pytest.mark.parametrize("error", [
+    "Permission to use Bash with command python3 analysis/qc/mito_qc.py has been denied.",
+    "The user doesn't want to proceed with this tool use. The tool use was rejected.",
+    "Command timed out",
+    "",
+])
+def test_claude_failure_without_an_exit_code_is_not_logged(tmp_path, error):
+    # A denied call never ran; an interruption has no status to report.
+    repo = _repo(tmp_path)
+    run = _start("claude", repo, "no-code")
+    _post("claude", repo, "no-code", {
+        "hook_event_name": "PostToolUseFailure",
+        "tool_input": {"command": "python3 analysis/qc/mito_qc.py"}, "error": error})
+    assert _entries(run) == []
+
+
+def test_init_repo_registers_post_action_for_failed_bash_calls(tmp_path):
+    target = tmp_path / "proj"
+    target.mkdir()
+    subprocess.run(["git", "init", "-q", str(target)], check=True)
+    subprocess.run([sys.executable, str(HERE / "init_repo.py"), "--target-dir", str(target)],
+                   check=True, capture_output=True)
+    hooks = json.loads((target / ".claude" / "settings.local.json").read_text())["hooks"]
+    commands = [h["command"] for entry in hooks.get("PostToolUseFailure", [])
+                if entry.get("matcher") == "Bash" for h in entry["hooks"]]
+    assert any(c.endswith("mycelium-post-action.sh") for c in commands), commands
+
+
+def test_log_keeps_only_a_verified_repo_relative_script_label(tmp_path):
+    repo = _repo(tmp_path)
+    (repo / "analysis" / "qc" / "fit.py").write_text("print('fit')\n")
+    run = _start("claude", repo, "privacy")
+    missing = tmp_path / "private-cohort-x" / "analysis" / "fit_model.py"
+    for command in (f"python3 analysis/qc/fit.py --subject 123456 --site 99173",
+                    f"python3 {missing} --subject 7"):
+        _post("claude", repo, "privacy", {
+            "hook_event_name": "PostToolUse", "tool_input": {"command": command},
+            "tool_response": {"stdout": ""}})
+    text = _log_path(run).read_text()
+    for secret in ("123456", "99173", "private-cohort-x", str(tmp_path), "--subject"):
+        assert secret not in text.split("## Session Log", 1)[-1], secret
+    labels = [label for label, _ in _entries(run)]
+    assert labels[0] == "analysis/qc/fit.py"
+    assert all(label in ("analysis/qc/fit.py", "analysis command") for label in labels), labels

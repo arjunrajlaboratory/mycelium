@@ -29,7 +29,13 @@ something new and durable, add it here in the same PR.
 - Bash 3.2 and 5 disagree on an escaped quote in a double-quoted pattern
   replacement: `"${v//x/\'}"` gives `\'` on 3.2 and `'` on 5. Put the
   replacement in a variable (`q="'"; "${v//x/$q}"`), and run any new
-  string-munging line under both shells (regression pattern 43).
+  string-munging line under both shells (regression pattern 43). The same
+  holds for an escaped slash: `${v//a\/b/c\/d}` leaves `c\/d` in the
+  result on 3.2. Put both the pattern and the replacement in variables.
+- A test that only checks a hook's text under the default `bash` never sees
+  a 3.2 bug. When a hook builds an agent-facing path or command with a
+  pattern replacement, add one test that runs it with `/bin/bash`
+  explicitly (see `test_directive_names_the_private_handoff_under_bash_32`).
 - A symlink anywhere under `.living` turns every base hook off for the project,
   the I/O observer's Post included. A test that needs one (an edit through a
   `.living` link) must create it after the work cycle starts and remove it
@@ -113,9 +119,10 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
 - Isolate the knowledge layer: launch with `MYCELIUM_KNOWLEDGE_DIR=<scratch>/knowledge`
   (containing a fresh `.last-audit`), or SessionStart audits the real
   `~/.mycelium/knowledge` (it rewrites that store's stamp and `INDEX.md`
-  counts) and lists its promotion candidates. A missing directory is created.
-  Tests that pin hook interpreter counts need an existing store with a fresh
-  stamp too: creating the store or running a due audit is one more launch.
+  counts) and lists its promotion candidates. A missing directory is not
+  created; SessionStart only names the `init_knowledge.py` command. Tests
+  that pin hook interpreter counts need an existing store with a fresh stamp
+  too: a due audit is one more launch.
 - **Changing agent-facing hook text.** The canonical lifecycle-audit prompt
   tells the child exactly what to write to `.living/`, so it proves dispatch
   and Stop, not whether the text still produces useful entries. For that, also
@@ -517,6 +524,20 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
   `.claude/settings.local.json`. Pass `--permission-mode default` too: a
   session otherwise inherits the user's default mode, such as `auto`, and the
   call may simply run.
+- **Slow work at SessionStart.** Anything that reads beyond the repository
+  (the global knowledge audit walks other projects and takes the store's
+  lock) runs after the health hook releases `mycelium-stop.lock` and
+  `mycelium-session.lock` and publishes the transaction, under its own
+  deadline, and leaves its stamp unwritten on timeout or failure. Run
+  inside the locks, it held up Stop and the tool hooks of a session that
+  had already started (the agy adapter kills the whole hook at 30 s).
+- **A log line is never a reason to drop an event.** The session log's
+  label is printed after the detector's verdict, as ASCII bytes, behind a
+  fallback: a `…` printed through a `C`-locale or `ascii` stdout made the
+  detector exit 70, and the hook then skipped the run altogether. Test any
+  agent- or log-facing text with `PYTHONIOENCODING=ascii LC_ALL=C`. (An
+  ascii stdout still loses a non-ASCII *command* in the payload decoder,
+  before any detector runs; that is older and separate.)
 - **Does this command open the post-action reminder?** Ask the detector
   directly, as the hook does:
   `python3 skills/core/scripts/extract_data_lineage_event.py --cwd <project> --ts 2026-01-01T00:00:00+0000 --bash-cmd '<command>' --check-post-action --bash-exit 0`.

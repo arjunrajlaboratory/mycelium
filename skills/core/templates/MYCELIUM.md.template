@@ -160,7 +160,7 @@ If this project is part of a multi-project portfolio (parent directory has `.liv
 ### Subagent-Driven Workflows
 
 When using subagent-driven development (main context coordinates, subagents implement):
-- A subagent that runs analysis gets the same post-action context; it records learnings and decisions only, and the agent that started it does the rest (manifests, documentation, conventions, the handoff).
+- A subagent that runs analysis gets the same post-action context; it records learnings, decisions and findings only, and the agent that started it does the rest (manifests, documentation, conventions, the handoff).
 - After all subagent batches complete, dispatch a **crystallization subagent** to do the rest and update `.living/`
 - The Stop hook catches sessions where this step is forgotten
 

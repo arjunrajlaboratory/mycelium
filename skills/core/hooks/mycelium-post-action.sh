@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# mycelium-post-action.sh — Claude Code PostToolUse hook (Bash matcher)
+# mycelium-post-action.sh — PostToolUse and PostToolUseFailure hook (Bash)
 # Detects analysis/data/algorithm work, appends the run to the session log,
 # and once per work cycle tells the agent what to record in .living/ before
 # the turn ends (facts and a completion criterion; the core skill's
-# "Post-Action Hook Protocol" section is the full description).
+# "Post-Action Hook Protocol" section is the full description). A failed run
+# (Claude's PostToolUseFailure with an exit code) is only logged.
 #
 # Debounced: fires once per work cycle. Resets when .living/ is updated.
 #
@@ -19,7 +20,9 @@ source "$HERE/mycelium-hook-lib.sh"
 
 INPUT=$(cat)
 
-mycelium_payload_preload INPUT 'get:tool_input.command' 'get:cwd' 'opt:session_id' 'exit:'
+mycelium_payload_preload INPUT 'get:tool_input.command' 'get:cwd' 'opt:session_id' 'exit:' \
+  'opt:hook_event_name' 'get:tool_input.run_in_background' 'opt:error' \
+  'get:tool_response.backgroundTaskId'
 
 # Extract the command that was run
 COMMAND=$(mycelium_json_get 'tool_input.command' INPUT)
@@ -36,9 +39,17 @@ SESSION_CWD=$(mycelium_json_get 'cwd' INPUT)
 if [[ -z "$SESSION_CWD" || ! -d "$SESSION_CWD" ]]; then
   SESSION_CWD=$(pwd)
 fi
-BASH_EXIT=$(mycelium_bash_exit INPUT)
-if [[ -z "$BASH_EXIT" && "$(mycelium_hook_host)" == "claude" ]]; then
-  BASH_EXIT=0
+# Each host's exit evidence, read as the data tracker reads it: a background
+# launch has no status yet, Claude's PostToolUse is itself the proof of exit
+# 0 (never a number from the command's output), and a failure event carries
+# "Exit code N" unless the call was denied or interrupted.
+mycelium_post_tool_bash_exit INPUT
+BASH_EXIT="$MYCELIUM_BASH_EXIT"
+FAILURE_EVENT=false
+if [[ "$MYCELIUM_HOOK_EVENT" == "PostToolUseFailure" ]]; then
+  # A denied call never ran, and an interruption has no status to report.
+  [[ "$BASH_EXIT" =~ ^-?[0-9]+$ ]] || exit 0
+  FAILURE_EVENT=true
 fi
 DETECTOR="${MYCELIUM_EXECUTION_HELPER:-$HERE/../scripts/extract_data_lineage_event.py}"
 if [[ ! -f "$DETECTOR" ]]; then
@@ -54,8 +65,9 @@ DETECT_ARGS=(
 if [[ "$BASH_EXIT" =~ ^-?[0-9]+$ ]]; then
   DETECT_ARGS+=(--bash-exit "$BASH_EXIT")
 fi
-# On a pass the detector prints the command as one redacted line for the
-# session log (the log is committed, so it keeps only allowlisted words).
+# On a pass the detector prints the run's label for the session log: the
+# repo-relative paths of the scripts it verified, never arguments (the log is
+# committed). The label is ASCII; its formatting never changes the verdict.
 if ! LOG_COMMAND=$(python3 "$DETECTOR" "${DETECT_ARGS[@]}" 2>/dev/null); then
   exit 0
 fi
@@ -75,8 +87,13 @@ if [[ -z "$REPO_ROOT" ]]; then
   exit 0
 fi
 # The detector above already proved this command is analysis, so a live host
-# session whose earlier turn's Stop closed its transaction reopens it.
-mycelium_prepare_locked_post_tool_state "$REPO_ROOT" "$INPUT" reopen || exit 0
+# session whose earlier turn's Stop closed its transaction reopens it. A
+# failed run is only logged, in a transaction that is already open.
+if [[ "$FAILURE_EVENT" == true ]]; then
+  mycelium_prepare_locked_post_tool_state "$REPO_ROOT" "$INPUT" || exit 0
+else
+  mycelium_prepare_locked_post_tool_state "$REPO_ROOT" "$INPUT" reopen || exit 0
+fi
 trap mycelium_release_session_lock EXIT
 
 LIVING_DIR="$REPO_ROOT/.living"
@@ -104,10 +121,19 @@ if [[ -f "$ACTIVE_LOG_FILE" && "$MYCELIUM_MARKER_STATE" == valid ]]; then
 fi
 if [[ -n "$LOG_PATH" && -f "$LOG_PATH" && ! -L "$LOG_PATH" ]]; then
   _LOG_EXIT="$BASH_EXIT"
-  [[ "$_LOG_EXIT" =~ ^-?[0-9]+$ ]] || _LOG_EXIT="unknown"
+  if [[ "$MYCELIUM_BACKGROUND_LAUNCH" == 1 && "$FAILURE_EVENT" != true ]]; then
+    _LOG_EXIT="pending (background job)"
+  elif [[ ! "$_LOG_EXIT" =~ ^-?[0-9]+$ ]]; then
+    _LOG_EXIT="unknown"
+  fi
   printf '\n### %s — ran `%s`\n- Exit: %s\n' \
     "$(date +%H:%M)" "${LOG_COMMAND:-analysis command}" "$_LOG_EXIT" \
     >> "$LOG_PATH" 2>/dev/null || true
+fi
+
+# A failed run is recorded; the protocol waits for a run that worked.
+if [[ "$FAILURE_EVENT" == true ]]; then
+  exit 0
 fi
 
 # Render a value as one shell word for a command the agent will run: paths and
@@ -156,12 +182,21 @@ if [[ "$SHOULD_REMIND" == true ]]; then
   # The checked writer: it validates fields and refuses paths, private URLs and
   # project names before anything reaches the shared global store.
   RECORD_HELPER=$(mycelium_shell_word "${HERE}/../scripts/record_living_entry.py")
-  # SessionStart recorded when this session began; the agent cannot know it.
-  _SESSION_START=$(awk 'NR == 1 { print $1; exit }' "$STATE_DIR/session-start-ts.tmp" 2>/dev/null || true)
-  if [[ "$_SESSION_START" =~ ^[0-9]{1,12}$ ]]; then
-    GIT_LOG_HINT="git log --since=@${_SESSION_START} lists this session's commits."
-  else
-    GIT_LOG_HINT="git log since the session began lists its commits."
+  # When this session began, which the agent cannot know: the owned log's
+  # started: field, as Stop reads it (session-start-ts.tmp can be stale or
+  # garbled). Without a valid, non-future start there is no cutoff to give.
+  GIT_LOG_HINT=""
+  if [[ -n "$LOG_PATH" && -f "$LOG_PATH" ]]; then
+    _FM_STARTED=$({ grep -m1 '^started:' "$LOG_PATH" 2>/dev/null || true; } \
+      | sed 's/^started:[[:space:]]*//; s/[[:space:]]*$//')
+    _SESSION_START=""
+    if [[ "$_FM_STARTED" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-][0-9]{4}$ ]]; then
+      _SESSION_START=$(date -j -f "%Y-%m-%dT%H:%M:%S%z" "$_FM_STARTED" +%s 2>/dev/null \
+        || date -d "$_FM_STARTED" +%s 2>/dev/null || true)
+    fi
+    if [[ "$_SESSION_START" =~ ^[0-9]{1,12}$ ]] && (( 10#$_SESSION_START <= $(date +%s) + 300 )); then
+      GIT_LOG_HINT=" git log --since=@${_SESSION_START} lists this session's commits."
+    fi
   fi
   if [[ -n "$LOG_PATH" ]]; then
     LOG_FACT="Session log: Mycelium appends each analysis run's time, command and exit status to ${LOG_PATH}. Add a one-line note of what the runs showed under the latest entries. The log is append-only: append to it; never rewrite it (Stop needs its header)."
@@ -171,12 +206,16 @@ if [[ "$SHOULD_REMIND" == true ]]; then
   # Facts and one completion criterion; the order and timing are the agent's.
   # The core skill's "Post-Action Hook Protocol" section is the one full
   # description; keep the two consistent.
-  LIVING_DIRECTIVE="MYCELIUM POST-ACTION PROTOCOL: the last command ran analysis, data-processing or algorithm code. Before this turn ends, .living/ should hold what this work taught (learnings, decisions, findings) and the handoff should cover the session: the next session starts from these files, and Stop checks that .living/ changed. When to write them is up to you; once the results are known is usually the right time. The core skill's \"Post-Action Hook Protocol\" section is the full description; below are the facts from this session.${MYCELIUM_NL}${MYCELIUM_NL}Where entries go:${MYCELIUM_NL}- How the tool, pipeline or code behaves (a gotcha, edge case, failure) → .living/learnings.md${MYCELIUM_NL}- What the data or analysis showed about the domain (a result, a confirmed or refuted hypothesis; not tooling) → .living/findings/{topic}.md, reusing a topic from the meta-project's .living/findings/INDEX.md when one fits, with a row in .living/findings/FINDINGS_REGISTRY.md${MYCELIUM_NL}- A non-obvious design choice → .living/decisions.md, with the fields in skills/core/templates/decision-log-entry.md; one that replaces an earlier entry names it in **Supersedes**: by date and exact heading title, and the earlier entry stays as it is${MYCELIUM_NL}- New or changed outputs → their manifest (ANALYSIS_MANIFEST.md, DATA_MANIFEST.md or ALGORITHM_MANIFEST.md) and the folder's UPPER_SNAKE_CASE.md${MYCELIUM_NL}- Future work → todo/, with its registry row through upsert_table_row.py${MYCELIUM_NL}Conventions and convention feedback can wait until three or more learnings share a theme; the skill section covers them.${MYCELIUM_NL}${MYCELIUM_NL}Writer: python3 ${RECORD_HELPER} learning, decision or finding (--help lists the fields) validates an entry and appends it under a lock. An entry written by hand follows its template. Format: ### [YYYY-MM-DD] Title, because the parser reads only that heading level. A learning then carries Category/Rule/Applies when/Does NOT apply when/What happened/Why it matters/Resolution/Tags/mitigation_type/structural_mitigation_candidate (skills/core/templates/learning-entry.md); harden skips a learning without its mitigation fields. A learning's mitigation_type follows the rule in skills/core/templates/learning-entry.md: structural only when a shipped test, assertion, type constraint, frozenset or schema validation enforces it; otherwise convention when a .living/conventions.md entry covers it; otherwise ambient-awareness. structural_mitigation_candidate names the test or check that would catch it.${MYCELIUM_NL}${MYCELIUM_NL}Knowledge promotion: a learning that applies beyond this project (an API quirk, a debugging or testing pattern, an environment gotcha; not this project's implementation) also goes to the global store through the same script's global subcommand, never by appending to ${KNOWLEDGE_TARGET}/{domain}.md yourself: global --global-dir ${KNOWLEDGE_TARGET} --domain {domain} --title <the learnings.md title, copied verbatim> --what <the pattern> --evidence <what showed it, generically> --when-useful <trigger condition> --promoted-by 'inline by mycelium'. Copy the title verbatim because the daily knowledge audit finds already-promoted learnings by grepping for the exact title. The script refuses a path, URL or project name; generalize and rerun. Domains: python-patterns, debugging-patterns, external-apis, data-pipelines, testing-patterns, git-workflows, environment-setup, figure-standards, scientific-analysis, llm-patterns, writing-conventions, publishing-workflows, spatial-biology, data-formats. If no domain fits, skip promotion.${MYCELIUM_NL}${MYCELIUM_NL}${LOG_FACT}${MYCELIUM_NL}${MYCELIUM_NL}${REGISTRY_FACT}${MYCELIUM_NL}${MYCELIUM_NL}Handoff: update .mycelium/last-session.md with a cumulative five-section summary of the whole session under exactly these headings, in this order, each with content: \`## What was worked on\`, \`## Key decisions made\` (ending with a ### Locked decisions subsection), \`## Blockers & surprises\` (ending with a ### Dead ends — do not redo subsection), \`## Current state\`, \`## Next steps\`. Each section needs at least one line of prose or a bullet besides its subheadings; write \`- None.\` when there is nothing to report. \`## Current state\` describes the project, not Stop status. Use these headings; a handoff that does not match a supported heading schema is replaced by a generic fallback at Stop. ${GIT_LOG_HINT}${MYCELIUM_NL}${MYCELIUM_NL}If you are a subagent: record learnings and decisions only; the agent that started you does the rest."
+  LIVING_DIRECTIVE="MYCELIUM POST-ACTION PROTOCOL: the last command ran analysis, data-processing or algorithm code. Before this turn ends, .living/ should hold what this work taught (learnings, decisions, findings) and the handoff should cover the session: the next session starts from these files, and Stop checks that .living/ changed. When to write them is up to you; once the results are known is usually the right time. The core skill's \"Post-Action Hook Protocol\" section is the full description; below are the facts from this session.${MYCELIUM_NL}${MYCELIUM_NL}Where entries go:${MYCELIUM_NL}- How the tool, pipeline or code behaves (a gotcha, edge case, failure) → .living/learnings.md${MYCELIUM_NL}- What the data or analysis showed about the domain (a result, a confirmed or refuted hypothesis; not tooling) → .living/findings/{topic}.md, reusing a topic from the meta-project's .living/findings/INDEX.md when one fits, with a row in .living/findings/FINDINGS_REGISTRY.md${MYCELIUM_NL}- A non-obvious design choice → .living/decisions.md, with the fields in skills/core/templates/decision-log-entry.md; one that replaces an earlier entry names it in **Supersedes**: by date and exact heading title, and the earlier entry stays as it is${MYCELIUM_NL}- New or changed outputs → their manifest (ANALYSIS_MANIFEST.md, DATA_MANIFEST.md or ALGORITHM_MANIFEST.md) and the folder's UPPER_SNAKE_CASE.md${MYCELIUM_NL}- Future work → todo/, with its registry row through upsert_table_row.py${MYCELIUM_NL}Conventions and convention feedback can wait until three or more learnings share a theme; the skill section covers them.${MYCELIUM_NL}${MYCELIUM_NL}Writer: python3 ${RECORD_HELPER} learning, decision or finding (--help lists the fields) validates an entry and appends it under a lock. An entry written by hand follows its template. Format: ### [YYYY-MM-DD] Title, because the parser reads only that heading level. A learning then carries Category/Rule/Applies when/Does NOT apply when/What happened/Why it matters/Resolution/Tags/mitigation_type/structural_mitigation_candidate (skills/core/templates/learning-entry.md); harden skips a learning without its mitigation fields. A learning's mitigation_type follows the rule in skills/core/templates/learning-entry.md: structural only when a shipped test, assertion, type constraint, frozenset or schema validation enforces it; otherwise convention when a .living/conventions.md entry covers it; otherwise ambient-awareness. structural_mitigation_candidate names the test or check that would catch it.${MYCELIUM_NL}${MYCELIUM_NL}Knowledge promotion: a learning that applies beyond this project (an API quirk, a debugging or testing pattern, an environment gotcha; not this project's implementation) also goes to the global store through the same script's global subcommand, never by appending to ${KNOWLEDGE_TARGET}/{domain}.md yourself: global --global-dir ${KNOWLEDGE_TARGET} --domain {domain} --title <the learnings.md title, copied verbatim> --what <the pattern> --evidence <what showed it, generically> --when-useful <trigger condition> --promoted-by 'inline by mycelium'. Copy the title verbatim: the daily knowledge audit matches promoted learnings to their source by title, ignoring only case and punctuation, so a reworded title is offered for promotion again. The script refuses a path, URL or project name; generalize and rerun. Domains: python-patterns, debugging-patterns, external-apis, data-pipelines, testing-patterns, git-workflows, environment-setup, figure-standards, scientific-analysis, llm-patterns, writing-conventions, publishing-workflows, spatial-biology, data-formats. If no domain fits, skip promotion.${MYCELIUM_NL}${MYCELIUM_NL}${LOG_FACT}${MYCELIUM_NL}${MYCELIUM_NL}${REGISTRY_FACT}${MYCELIUM_NL}${MYCELIUM_NL}Handoff: update .mycelium/last-session.md with a cumulative five-section summary of the whole session under exactly these headings, in this order, each with content: \`## What was worked on\`, \`## Key decisions made\` (ending with a ### Locked decisions subsection), \`## Blockers & surprises\` (ending with a ### Dead ends — do not redo subsection), \`## Current state\`, \`## Next steps\`. Each section needs at least one line of prose or a bullet besides its subheadings; write \`- None.\` when there is nothing to report. \`## Current state\` describes the project, not Stop status. Use these headings; a handoff that does not match a supported heading schema is replaced by a generic fallback at Stop.${GIT_LOG_HINT}${MYCELIUM_NL}${MYCELIUM_NL}If you are a subagent: record learnings, decisions and findings only; the agent that started you does the rest."
 fi
 
 # Identified roots author their private handoff; accepted Stop publishes that
 # complete file to the shared resume pointer under the global lifecycle lock.
-LIVING_DIRECTIVE="${LIVING_DIRECTIVE//.mycelium\/last-session.md/${STATE_DIR}\/last-session.md}"
+# Bash 3.2 keeps the backslash of an escaped slash in a replacement; plain
+# variables are portable.
+_SHARED_HANDOFF=".mycelium/last-session.md"
+_PRIVATE_HANDOFF="${STATE_DIR}/last-session.md"
+LIVING_DIRECTIVE="${LIVING_DIRECTIVE//$_SHARED_HANDOFF/$_PRIVATE_HANDOFF}"
 if [[ -n "$LIVING_DIRECTIVE" ]]; then
   LIVING_DIRECTIVE="${LIVING_DIRECTIVE}${MYCELIUM_NL}${MYCELIUM_NL}CONCURRENT WRITER SAFETY: Mutate LOG_REGISTRY.md only with python3 $(mycelium_shell_word "${HERE}/../scripts/upsert_registry_row.py"). Mutate FINDINGS_REGISTRY.md and TODO_REGISTRY.md only with python3 $(mycelium_shell_word "${HERE}/../scripts/upsert_table_row.py"). Do not use an unlocked read/edit/write sequence for a shared table."
 fi

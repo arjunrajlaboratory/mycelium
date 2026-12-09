@@ -9679,33 +9679,69 @@ def _in_command_order(
 SESSION_LOG_COMMAND_CHARS = 120
 
 
-def session_log_command(
-    command: str,
+def _label_repo_root(cwd: Path) -> Path | None:
+    """The repository the run happened in: the nearest ancestor of ``cwd``
+    holding `.git` (a directory, or a worktree's file)."""
+    try:
+        cur = Path(os.path.realpath(cwd))
+    except (OSError, ValueError):
+        return None
+    for candidate in (cur, *cur.parents):
+        if os.path.lexists(candidate / ".git"):
+            return candidate
+    return None
+
+
+def session_log_label(
     detections: list[tuple[Path | UnresolvedScript | None, str | None, Path | None]],
-    invocations: list[dict[str, Any]],
+    cwd: Path,
 ) -> str:
-    """The analysis command as one line for the committed session log.
+    """The run's label for the committed session log.
 
-    The log is committed, so the command goes through lineage's commit
-    allowlist: only words known to be safe survive, plus the script words of
-    this run's resolved scripts (a file the detector found). Layout collapses
-    to single spaces and backticks become quotes, so the line cannot break
-    the Markdown heading it sits in.
+    Only what is verified and safe to commit: the repo-relative path of each
+    detected script that exists as a regular file inside the repository the
+    run happened in. Arguments are never kept (a subject ID or a site number
+    is a value like any other), and neither is a script outside the
+    repository or one that does not exist (a mistyped absolute path names
+    the user's directories). The label is ASCII, one line, without backticks,
+    and at most SESSION_LOG_COMMAND_CHARS long, so it can neither break the
+    Markdown heading it sits in nor depend on the output encoding.
     """
-    import lineage_redact
-
-    words = [
-        inv.get("script_word")
-        for (path, _inline, _cwd), inv in zip(detections, invocations)
-        if isinstance(path, Path) and isinstance(inv.get("script_word"), str)
-    ]
-    text = lineage_redact.commit_safe_command(
-        command, lineage_redact.commit_keep_paths(words)
-    )
-    line = " ".join(str(text or "").split()).replace("`", "'")
+    root = _label_repo_root(cwd)
+    labels: list[str] = []
+    if root is not None:
+        for path, _inline, _cwd in detections:
+            if not isinstance(path, Path):
+                continue
+            try:
+                real = Path(os.path.realpath(path))
+                if not real.is_file():
+                    continue
+                rel = real.relative_to(root).as_posix()
+            except (OSError, ValueError):
+                continue
+            if rel and rel not in labels:
+                labels.append(rel)
+    line = ", ".join(labels)
+    line = "".join(ch if " " <= ch <= "~" and ch != "`" else "?" for ch in line)
     if len(line) > SESSION_LOG_COMMAND_CHARS:
-        line = line[: SESSION_LOG_COMMAND_CHARS - 1].rstrip() + "…"
+        line = line[: SESSION_LOG_COMMAND_CHARS - 3].rstrip() + "..."
     return line or "analysis command"
+
+
+def _print_session_log_label(detections, cwd: Path) -> None:
+    """Print the label for the hook. Formatting or printing it can never
+    change the detector's verdict: any failure falls back to a fixed label,
+    and output goes out as ASCII bytes whatever the locale."""
+    try:
+        label = session_log_label(detections, cwd)
+    except Exception:
+        label = "analysis command"
+    try:
+        sys.stdout.buffer.write((label + "\n").encode("ascii", "replace"))
+        sys.stdout.buffer.flush()
+    except Exception:
+        pass
 
 
 def main() -> int:
@@ -9736,9 +9772,9 @@ def main() -> int:
         "--log-command",
         action="store_true",
         help=(
-            "With --check-post-action: when the check passes, print the command "
-            "as one redacted line (lineage's commit allowlist, the run's own "
-            "script words kept) for the session log the hook appends to."
+            "With --check-post-action: when the check passes, print the run's "
+            "label for the session log the hook appends to: the repo-relative "
+            "paths of the verified scripts, never arguments, in ASCII."
         ),
     )
     ap.add_argument(
@@ -9816,7 +9852,7 @@ def main() -> int:
     if args.check_execution or args.check_post_action:
         if detections:
             if args.check_post_action and args.log_command:
-                print(session_log_command(args.recorded_bash_cmd, detections, invocations))
+                _print_session_log_label(detections, cwd)
             # The tracker reopens and runs the owned extraction next; it
             # proves inputs against the retired snapshot and deletes it.
             return 0
