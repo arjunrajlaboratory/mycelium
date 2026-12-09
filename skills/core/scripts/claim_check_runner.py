@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import copy
 import datetime as dt
+import configparser
 import fnmatch
 import hashlib
 import math
@@ -138,11 +139,36 @@ _NO_PYC_SITECUSTOMIZE = "\n".join(
         "                return orig(*args, **kwargs)",
         "            _wrapped_read_pyc._mycelium_patched = True",
         "            mod._read_pyc = _wrapped_read_pyc",
+        "    _xpass_log = _os.environ.pop('MYCELIUM_PYTEST_XPASS_LOG', None)",
+        "    _xpass_ids = set()",
+        "    def _patch_pytest_junit(mod):",
+        "        if not _xpass_log:",
+        "            return",
+        "        cls = getattr(mod, 'LogXML', None)",
+        "        orig = getattr(cls, 'pytest_runtest_logreport', None) if cls is not None else None",
+        "        if callable(orig) and not getattr(orig, '_mycelium_xpass_patched', False):",
+        "            def _wrapped_logreport(self, report):",
+        "                if (",
+        "                    getattr(report, 'when', None) == 'call'",
+        "                    and getattr(report, 'outcome', None) == 'passed'",
+        "                    and hasattr(report, 'wasxfail')",
+        "                ):",
+        "                    _xpass_ids.add(getattr(report, 'nodeid', id(report)))",
+        "                    try:",
+        "                        with open(_xpass_log, 'w', encoding='utf-8') as _xf:",
+        "                            _xf.write(str(len(_xpass_ids)))",
+        "                    except OSError:",
+        "                        pass",
+        "                return orig(self, report)",
+        "            _wrapped_logreport._mycelium_xpass_patched = True",
+        "            cls.pytest_runtest_logreport = _wrapped_logreport",
         "    if '_pytest.assertion.rewrite' in _sys.modules:",
         "        _patch_pytest_rw(_sys.modules['_pytest.assertion.rewrite'])",
+        "    if '_pytest.junitxml' in _sys.modules:",
+        "        _patch_pytest_junit(_sys.modules['_pytest.junitxml'])",
         "    class _PytestNoPycFinder:",
         "        def find_spec(self, fullname, path, target=None):",
-        "            if fullname != '_pytest.assertion.rewrite':",
+        "            if fullname not in ('_pytest.assertion.rewrite', '_pytest.junitxml'):",
         "                return None",
         "            for finder in list(_sys.meta_path):",
         "                if finder is self or not hasattr(finder, 'find_spec'):",
@@ -150,9 +176,12 @@ _NO_PYC_SITECUSTOMIZE = "\n".join(
         "                spec = finder.find_spec(fullname, path, target)",
         "                if spec is not None and spec.loader is not None and hasattr(spec.loader, 'exec_module'):",
         "                    orig_exec = spec.loader.exec_module",
-        "                    def _exec(module, _oe=orig_exec):",
+        "                    def _exec(module, _oe=orig_exec, _fn=fullname):",
         "                        _oe(module)",
-        "                        _patch_pytest_rw(module)",
+        "                        if _fn == '_pytest.assertion.rewrite':",
+        "                            _patch_pytest_rw(module)",
+        "                        elif _fn == '_pytest.junitxml':",
+        "                            _patch_pytest_junit(module)",
         "                    spec.loader.exec_module = _exec",
         "                    return spec",
         "            return None",
@@ -432,12 +461,119 @@ def _probe_pytest_available(python_exe: str, env: dict[str, str]) -> bool:
     return available
 
 
-def _is_test_like_py(check_rel: str) -> bool:
+def _extract_toml_python_files(text: str) -> tuple[bool, list[str]]:
+    """Return ``(has_pytest_section, python_files_patterns)`` from ``pyproject.toml`` (Python 3.10+)."""
+    try:
+        import tomllib as _tomllib  # type: ignore[import-not-found]
+    except ModuleNotFoundError:
+        _tomllib = None
+    if _tomllib is not None:
+        try:
+            doc = _tomllib.loads(text)
+        except ValueError:
+            return False, []
+        tool = doc.get("tool") if isinstance(doc, dict) else None
+        pytest_tbl = tool.get("pytest") if isinstance(tool, dict) else None
+        if not isinstance(pytest_tbl, dict):
+            return False, []
+        ini_opts = pytest_tbl.get("ini_options")
+        section = ini_opts if isinstance(ini_opts, dict) else pytest_tbl
+        raw = section.get("python_files")
+        if isinstance(raw, str):
+            return True, raw.split()
+        if isinstance(raw, list):
+            return True, [str(x).strip() for x in raw if isinstance(x, str) and str(x).strip()]
+        return True, []
+    # Python 3.10 fallback without tomllib: scan `[tool.pytest.ini_options]` / `[tool.pytest]`.
+    in_section = False
+    found_section = False
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            hdr = line[1:-1].strip()
+            in_section = hdr in ("tool.pytest.ini_options", "tool.pytest")
+            if in_section:
+                found_section = True
+            continue
+        if in_section and "=" in line:
+            k, _, v = line.partition("=")
+            if k.strip() == "python_files":
+                v = v.strip()
+                if v.startswith("[") and v.endswith("]"):
+                    items = [
+                        tok.strip().strip('"').strip("'")
+                        for tok in v[1:-1].split(",")
+                    ]
+                    return True, [it for it in items if it]
+                val = v.strip('"').strip("'")
+                return True, val.split()
+    return found_section, []
+
+
+def _configured_pytest_python_files(abs_check: Path, repo_root: Path) -> list[str]:
+    """Return configured pytest ``python_files`` patterns from the nearest pytest config in repo [R19-P2-3]."""
+    cl = _cl()
+    root_real = os.path.realpath(repo_root)
+    cur = abs_check.parent
+    visited: set[str] = set()
+    while True:
+        cur_real = os.path.realpath(cur)
+        if cur_real in visited:
+            break
+        visited.add(cur_real)
+        if cur_real != root_real and not cur_real.startswith(root_real + os.sep):
+            break
+        candidates = (
+            ("pytest.ini", "ini", "pytest"),
+            (".pytest.ini", "ini", "pytest"),
+            ("pyproject.toml", "toml", "tool.pytest"),
+            ("tox.ini", "ini", "pytest"),
+            ("setup.cfg", "ini", "tool:pytest"),
+        )
+        for fname, kind, sec in candidates:
+            cfg_path = cur / fname
+            if not cfg_path.exists():
+                continue
+            try:
+                text = cl._read_regular_utf8(cfg_path, "pytest_config", errors="replace")
+            except cl.ClaimLedgerError:
+                continue
+            if kind == "toml":
+                has_sec, pats = _extract_toml_python_files(text)
+                if has_sec:
+                    return pats
+            else:
+                cp = configparser.ConfigParser(interpolation=None)
+                try:
+                    cp.read_string(text)
+                except configparser.Error:
+                    continue
+                if cp.has_section(sec):
+                    raw = cp.get(sec, "python_files", fallback="")
+                    return raw.split()
+        if cur_real == root_real:
+            break
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return []
+
+
+def _is_test_like_py(check_rel: str, *, repo_root: Path | None = None, abs_check: Path | None = None) -> bool:
     p = Path(check_rel)
     name = p.name
     if fnmatch.fnmatch(name, "test_*.py") or fnmatch.fnmatch(name, "*_test.py"):
         return True
-    return "tests" in p.parts
+    if "tests" in p.parts:
+        return True
+    if repo_root is not None and abs_check is not None:
+        patterns = _configured_pytest_python_files(abs_check, repo_root)
+        if any(fnmatch.fnmatch(name, pat) or fnmatch.fnmatch(check_rel, pat) for pat in patterns):
+            return True
+    return False
 
 
 def _parse_nonneg_xml_int(raw: str | None, *, default: int | None = None) -> int | None:
@@ -993,7 +1129,7 @@ def _execute_single_check(
                 duration_ms=int(round((time.monotonic() - t0) * 1000)),
             )
         if runner == "auto":
-            if _is_test_like_py(rel_target):
+            if _is_test_like_py(rel_target, repo_root=repo_root, abs_check=abs_check):
                 if _probe_pytest_available(python_exe, env):
                     used_runner = "pytest"
                 else:
@@ -1103,7 +1239,9 @@ def _execute_single_check(
             )
 
         tmp_junit_xml = tmp_root / "junit.xml"
+        tmp_xpass_log = tmp_root / "pytest_xpassed.txt"
         if used_runner == "pytest":
+            check_env["MYCELIUM_PYTEST_XPASS_LOG"] = str(tmp_xpass_log)
             # Override repo addopts (PYTEST_ADDOPTS already stripped above) so neither the
             # environment nor pyproject.toml/pytest.ini can inject extra test targets or `-k` filters.
             tmp_cache_dir = str(tmp_root / "pytest_cache")
@@ -1258,7 +1396,17 @@ def _execute_single_check(
         exit_code = int(proc.returncode)
         if used_runner == "pytest":
             passed_count, failed_count, skipped_count = _parse_pytest_junit_xml(tmp_junit_xml)
-            if passed_count is None:
+            if passed_count is not None:
+                # [R19-P2-4] JUnit XML omits non-strict XPASS annotations and counts them alongside
+                # passes; subtract exact hook-recorded XPASSes so an XPASS-only run never passes.
+                try:
+                    if tmp_xpass_log.is_file() and not tmp_xpass_log.is_symlink():
+                        raw_xp = tmp_xpass_log.read_text(encoding="utf-8").strip()
+                        if raw_xp.isdigit():
+                            passed_count = max(0, passed_count - int(raw_xp))
+                except OSError:
+                    pass
+            else:
                 passed_count, failed_count, skipped_count = _parse_pytest_counts(out_txt, err_txt)
         elif used_runner == "unittest":
             passed_count, failed_count, skipped_count = _parse_unittest_counts(out_txt, err_txt)

@@ -748,6 +748,14 @@ def _snakemake_steps(root: Path, hasher: Hasher, warnings: list[str]) -> list[di
         if not isinstance(body, dict) or body.get("incomplete") or output in incomplete \
                 or not isinstance(body.get("rule"), str):
             continue
+        # [R19-P2-2] Reject present-but-malformed/non-finite timing fields instead of coercing
+        # them to None (which would bypass mtime checks and overwrite previously recorded drift).
+        if body.get("starttime") is not None and _finite_float(body.get("starttime")) is None:
+            warnings.append(f"malformed Snakemake starttime for {output}; skipped")
+            continue
+        if body.get("endtime") is not None and _finite_float(body.get("endtime")) is None:
+            warnings.append(f"malformed Snakemake endtime for {output}; skipped")
+            continue
         rel, _ = _repo_path(root, "", output)
         if rel is None:
             continue  # not a repository file

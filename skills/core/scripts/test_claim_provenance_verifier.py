@@ -6998,3 +6998,200 @@ def test_r18_p2_1_to_p2_4_quoted_semi_same_sec_rerun_same_mtime_bytes_and_overfl
     rec_path.write_text(json.dumps(rec_obj), encoding="utf-8")
     res_ovf = cpv.verify_ledger_provenance(ledger_sf, repo, default_mode="strict")
     assert res_ovf["claims"]["C_SF"]["status"] == "unverified", res_ovf
+
+
+def test_r19_p1_1_and_p3_2_launcher_wrappers_and_all_empty_path_positions(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R19-P1-1 & R19-P3-2]
+    1. Launcher wrappers (`uv run`, `conda run`, `poetry run`) fail closed regardless of env vars
+       (`UV_WORKING_DIR`, `UV_ENV_FILE`) or flags (`--directory`, `--env-file`).
+    2. Trailing (`/usr/bin:`) and interior (`/usr/bin::/bin`) empty PATH segments also withhold
+       BOTH `pre-run-proven` and `single-stage`."""
+    import time
+
+    alt = tmp_path / "alt_uv_dir"
+    alt.mkdir()
+    write_file(repo, "produce.sh", "#!/usr/bin/env bash\necho repo\n")
+    (repo / "produce.sh").chmod(0o755)
+    write_file(repo, "sub/produce.sh", "#!/usr/bin/env bash\necho sub\n")
+    (repo / "sub/produce.sh").chmod(0o755)
+    (repo / "outputs").mkdir(parents=True, exist_ok=True)
+    time.sleep(0.05)
+
+    # 1. `UV_WORKING_DIR` / `UV_ENV_FILE` with plain `uv run` + explicit `--directory`/`--env-file`.
+    monkeypatch.setenv("UV_WORKING_DIR", str(alt))
+    _run_real_observed_call(
+        repo, "c_uv_wd", "uv run --offline --no-project bash ./produce.sh",
+        lambda: write_file(repo, "outputs/r19_uvwd.csv", "1\n"),
+    )
+    monkeypatch.delenv("UV_WORKING_DIR", raising=False)
+    monkeypatch.setenv("UV_ENV_FILE", str(alt / "evil.env"))
+    _run_real_observed_call(
+        repo, "c_uv_ef", "uv run --offline --no-project bash ./produce.sh",
+        lambda: write_file(repo, "outputs/r19_uvef.csv", "2\n"),
+    )
+    monkeypatch.delenv("UV_ENV_FILE", raising=False)
+    _run_real_observed_call(
+        repo, "c_uv_dir", "uv run --directory sub bash ./produce.sh",
+        lambda: write_file(repo, "outputs/r19_uvdir.csv", "3\n"),
+    )
+    _run_real_observed_call(
+        repo, "c_uv_envf", f"uv run --env-file {alt}/e.env bash ./produce.sh",
+        lambda: write_file(repo, "outputs/r19_uvenvf.csv", "4\n"),
+    )
+
+    # 2. Trailing and interior empty `PATH` segments.
+    orig_path = os.environ.get("PATH", "/usr/bin:/bin")
+    monkeypatch.setenv("PATH", f"{orig_path}:")
+    _run_real_observed_call(
+        repo, "c_trail_colon", "bash ./produce.sh",
+        lambda: write_file(repo, "outputs/r19_tc.csv", "5\n"),
+    )
+    monkeypatch.setenv("PATH", f"/usr/bin::/bin")
+    _run_real_observed_call(
+        repo, "c_mid_colon", "bash ./produce.sh",
+        lambda: write_file(repo, "outputs/r19_mc.csv", "6\n"),
+    )
+    monkeypatch.setenv("PATH", orig_path)
+
+    manifest = stop.extract(
+        repo / "events.tmp", "sess_r19_env", str(repo), repo / ".mycelium" / "io" / "obs"
+    )
+    by_obs = {act.get("observation_id"): act for act in manifest["actions"]}
+    cids = ("c_uv_wd", "c_uv_ef", "c_uv_dir", "c_uv_envf", "c_trail_colon", "c_mid_colon")
+    for cid in cids:
+        act = by_obs[f"claude:{cid}"]
+        assert act.get("script_sha256_origin") != "pre-run-proven", act
+        assert act.get("call_isolation") == "unisolated", act
+
+    (repo / ".living" / "log" / "data-lineage").mkdir(parents=True, exist_ok=True)
+    stop.write_manifest_atomic(
+        repo / ".living" / "log" / "data-lineage" / "sess_r19_env.json", manifest
+    )
+    ledger = cl.ClaimLedger(
+        claims=[
+            cl.Claim(id="C_WD", title="uv wd", scripts=["produce.sh"], tables=["outputs/r19_uvwd.csv"]),
+            cl.Claim(id="C_EF", title="uv ef", scripts=["produce.sh"], tables=["outputs/r19_uvef.csv"]),
+            cl.Claim(id="C_DIR", title="uv dir", scripts=["produce.sh"], tables=["outputs/r19_uvdir.csv"]),
+            cl.Claim(id="C_ENVF", title="uv envf", scripts=["produce.sh"], tables=["outputs/r19_uvenvf.csv"]),
+            cl.Claim(id="C_TC", title="trail colon", scripts=["produce.sh"], tables=["outputs/r19_tc.csv"]),
+            cl.Claim(id="C_MC", title="mid colon", scripts=["produce.sh"], tables=["outputs/r19_mc.csv"]),
+        ]
+    )
+    for cid in ("C_WD", "C_EF", "C_DIR", "C_ENVF", "C_TC", "C_MC"):
+        _assert_unverified_three_modes(ledger, repo, cid, "compound_or_unisolated_shell_call")
+
+
+def test_r19_p2_1_p2_2_and_p3_1_window_endpoint_malformed_endtime_and_comments(
+    repo: Path,
+) -> None:
+    """[R19-P2-1, R19-P2-2, R19-P3-1]
+    1. Whole-second `observed_at` (`00:00:10Z`) excludes its upper endpoint `00:00:11.000Z` and
+       must NOT supersede a conflicting Snakemake export.
+    2. Overflowing `endtime` (`10**400`) in `.snakemake/metadata` must be skipped on re-export so
+       it cannot erase a previously recorded drifted step (`declared_output_drifted`).
+    3. Raw manifest comments (`python3 analyze.py # old backend; snakemake`) must NOT trigger
+       Snakemake invocation detection."""
+    import base64
+
+    # 3. [R19-P3-1] Comment containing `; snakemake` is ignored while `#` inside a word still splits.
+    assert cpv._bash_cmd_invokes_snakemake("python3 analyze.py # old backend; snakemake") is False
+    assert cpv._bash_cmd_invokes_snakemake("python3 analyze.py --tag a#b; snakemake -s wf") is True
+
+    in_path, in_sha = write_file(repo, "analysis/ef/data/r19_in.csv", "a\n1\n")
+    out_path, out_sha = write_file(repo, "analysis/ef/outputs/r19_out.csv", "y\n2\n")
+    _, sf_sha = write_file(repo, "Snakefile", "rule fit:\n  output: 'analysis/ef/outputs/r19_out.csv'\n")
+
+    t_start = 1796428805.0
+    t_end = 1796428810.20  # 2026-12-05T00:00:10.20Z
+    os.utime(in_path, (t_start - 5.0, t_start - 5.0))
+    os.utime(out_path, (t_end, t_end))
+
+    meta_dir = repo / ".snakemake" / "metadata"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    enc = base64.urlsafe_b64encode(b"analysis/ef/outputs/r19_out.csv").decode().rstrip("=")
+    (meta_dir / enc).write_text(
+        json.dumps(
+            {
+                "rule": "fit",
+                "snakefile": "Snakefile",
+                "starttime": t_start,
+                "endtime": t_end,
+                "input": ["analysis/ef/data/r19_in.csv"],
+                "input_checksums": {"analysis/ef/data/r19_in.csv": f"sha256:{in_sha}"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    eds.export(repo, "snakemake")
+
+    # 1. [R19-P2-1] Output mtime at exact excluded upper endpoint `00:00:11.000Z` with
+    #    `observed_at = "2026-12-05T00:00:10Z"` MUST NOT supersede the export!
+    write_file(repo, "analysis/ef/data/r19_in.csv", "a\nDRIFTED\n")
+    os.utime(out_path, (1796428811.0, 1796428811.0))
+    st_endp = out_path.stat()
+    write_store(
+        repo,
+        [
+            make_obs(
+                repo,
+                "c_endp",
+                created=[("analysis/ef/outputs/r19_out.csv", out_sha)],
+                pre=1,
+                post=2,
+                observed_at="2026-12-05T00:00:10Z",
+                identity_by_path={
+                    "analysis/ef/outputs/r19_out.csv": {
+                        "size": st_endp.st_size,
+                        "mtime_ns": st_endp.st_mtime_ns,
+                        "ctime_ns": st_endp.st_ctime_ns,
+                        "ino": st_endp.st_ino,
+                        "dev": st_endp.st_dev,
+                    }
+                },
+            )
+        ],
+    )
+    write_manifest(
+        repo,
+        "sess_r19_endp",
+        actions=[
+            make_action(
+                repo,
+                "e_endp",
+                "c_endp",
+                script="Snakefile",
+                script_sha256=sf_sha,
+                script_sha256_origin="pre-run-proven",
+                bash_cmd="snakemake -s Snakefile --cores 1",
+            )
+        ],
+    )
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="R19 endpoint", scripts=["Snakefile"], tables=["analysis/ef/outputs/r19_out.csv"])]
+    )
+    _assert_contradiction_three_modes(ledger, repo, "C1", "declared_output_drifted")
+
+    # 2. [R19-P2-2] Replace output bytes, then corrupt `.snakemake/metadata` with overflowing
+    #    `endtime: 10**400` and re-export -> MUST preserve `changed-since-run` / `declared_output_drifted`!
+    for p in (repo / ".mycelium" / "io" / "obs").rglob("*.ndjson"):
+        p.unlink()
+    for p in (repo / ".living" / "log" / "data-lineage").glob("*.json"):
+        p.unlink()
+    write_file(repo, "analysis/ef/outputs/r19_out.csv", "y\nTAMPERED\n")
+    (meta_dir / enc).write_text(
+        json.dumps(
+            {
+                "rule": "fit",
+                "snakefile": "Snakefile",
+                "starttime": t_start,
+                "endtime": 10**400,
+                "input": ["analysis/ef/data/r19_in.csv"],
+                "input_checksums": {"analysis/ef/data/r19_in.csv": f"sha256:{in_sha}"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    eds.export(repo, "snakemake")
+    _assert_contradiction_three_modes(ledger, repo, "C1", "declared_output_drifted")

@@ -9921,70 +9921,26 @@ def _unwrap_stage_command(
                     return idx, explicit_vars, unset_vars, True, seen_explicit_vars
                 break
             continue
-        # [R18-P1-2] Synchronize package-runner wrappers with `_EXECUTION_WRAPPERS` (`uv`, `conda`,
-        # `poetry`) so inner wrappers/env assignments (`uv run ... env PATH= ...`) are inspected and
-        # chdir/env-file/injection options fail closed.
-        if cmd_base == "uv":
-            idx += 1
-            if idx >= len(tokens) or tokens[idx][0] != "run":
-                return idx, explicit_vars, unset_vars, True, seen_explicit_vars
-            idx += 1
-            while idx < len(tokens):
-                tok = tokens[idx][0]
-                if tok == "--":
-                    idx += 1
-                    break
-                if tok in ("--offline", "--no-project", "--isolated", "--frozen", "--locked", "--no-sync", "--quiet", "-q"):
-                    idx += 1
-                    continue
-                if tok.startswith("-"):
-                    # Reject `--directory`, `--project`, `--python`, `--env-file`, `--with*`, and unknown `uv run` flags.
-                    return idx, explicit_vars, unset_vars, True, seen_explicit_vars
-                break
-            continue
-        if cmd_base in ("conda", "mamba", "micromamba"):
-            idx += 1
-            if idx >= len(tokens) or tokens[idx][0] != "run":
-                return idx, explicit_vars, unset_vars, True, seen_explicit_vars
-            idx += 1
-            while idx < len(tokens):
-                tok = tokens[idx][0]
-                if tok == "--":
-                    idx += 1
-                    break
-                if tok in ("-n", "--name", "-p", "--prefix") and idx + 1 < len(tokens):
-                    idx += 2
-                    continue
-                if tok.startswith(("--name=", "--prefix=")) or tok in (
-                    "--no-capture-output",
-                    "--live-stream",
-                ):
-                    idx += 1
-                    continue
-                if tok.startswith("-"):
-                    # Reject `--cwd` and unknown conda/mamba flags.
-                    return idx, explicit_vars, unset_vars, True, seen_explicit_vars
-                break
-            continue
-        if cmd_base == "poetry":
-            idx += 1
-            if idx >= len(tokens) or tokens[idx][0] != "run":
-                return idx, explicit_vars, unset_vars, True, seen_explicit_vars
-            idx += 1
-            while idx < len(tokens):
-                tok = tokens[idx][0]
-                if tok == "--":
-                    idx += 1
-                    break
-                if tok in ("-q", "--quiet", "-n", "--no-interaction"):
-                    idx += 1
-                    continue
-                if tok.startswith("-"):
-                    # Reject `-C`/`--directory`, `-P`/`--project`, and unknown poetry flags.
-                    return idx, explicit_vars, unset_vars, True, seen_explicit_vars
-                break
-            continue
-        if cmd_base in ("pixi", "pipenv", "hatch", "pdm", "srun", "sudo", "taskset"):
+        # [R18-P1-2 + R19-P1-1] Package/environment launchers (`uv`, `conda`, `mamba`, `micromamba`,
+        # `poetry`, `pixi`, `pipenv`, `hatch`, `pdm`, `rye`, `srun`, `sudo`, `taskset`) honor external
+        # launcher env vars (`UV_WORKING_DIR`, `UV_ENV_FILE`, `UV_CONFIG_FILE`, `CONDA_*`, `POETRY_*`),
+        # project configs, and activation hooks that can redirect or run unmodeled code. Fail closed
+        # (`wrapper_unsafe=True`) so they never receive `pre-run-proven` / `single-stage`.
+        if cmd_base in (
+            "uv",
+            "conda",
+            "mamba",
+            "micromamba",
+            "poetry",
+            "pixi",
+            "pipenv",
+            "hatch",
+            "pdm",
+            "rye",
+            "srun",
+            "sudo",
+            "taskset",
+        ):
             return idx, explicit_vars, unset_vars, True, seen_explicit_vars
         break
     return idx, explicit_vars, unset_vars, False, seen_explicit_vars

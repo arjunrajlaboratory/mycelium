@@ -2602,3 +2602,69 @@ def test_r11_p2_1_pytest_probe_sanitizes_pythoninspect_and_closes_stdin(
         assert "PYTEST_ADDOPTS" not in probe_env
     finally:
         ccr._PYTEST_AVAILABLE_CACHE.pop(sys.executable, None)
+
+
+def test_r19_p2_3_auto_runner_honors_pytest_python_files_config(tmp_path: Path) -> None:
+    """[R19-P2-3] `runner="auto"` must honor repo pytest `python_files` configuration
+    (`pytest.ini`, `pyproject.toml`, `tox.ini`, `setup.cfg`) so a failing configured test like
+    `checks/verify_accuracy.py` runs under pytest rather than passing silently as plain Python."""
+    # 1. `pytest.ini` configuring `python_files = verify_*.py`
+    repo1 = tmp_path / "r_ini"
+    _write(repo1 / "pytest.ini", "[pytest]\npython_files = verify_*.py\npython_functions = verify_*\n")
+    _write(
+        repo1 / "checks" / "verify_accuracy.py",
+        "def verify_bounds():\n    assert False, 'out of bounds'\n",
+    )
+    root1, ledger1, c1 = _basic_repo(repo1, checks=["checks/verify_accuracy.py"])
+    rec1 = ccr.run_claim_checks(c1, ledger1, root1, runner="auto")
+    assert rec1["status"] == "failed", rec1
+    assert rec1["checks"][0]["runner"] == "pytest", rec1
+    assert rec1["checks"][0]["failed_count"] == 1
+
+    # 2. `pyproject.toml` configuring `python_files = ["check_*.py"]`
+    repo2 = tmp_path / "r_toml"
+    _write(
+        repo2 / "pyproject.toml",
+        '[tool.pytest.ini_options]\npython_files = ["check_*.py"]\n',
+    )
+    _write(
+        repo2 / "checks" / "check_model.py",
+        "def test_ok():\n    assert 2 + 2 == 4\n",
+    )
+    root2, ledger2, c2 = _basic_repo(repo2, checks=["checks/check_model.py"])
+    rec2 = ccr.run_claim_checks(c2, ledger2, root2, runner="auto")
+    assert rec2["status"] == "passed", rec2
+    assert rec2["checks"][0]["runner"] == "pytest", rec2
+    assert rec2["checks"][0]["passed_count"] == 1
+
+
+def test_r19_p2_4_xpass_only_pytest_run_fails_closed(tmp_path: Path) -> None:
+    """[R19-P2-4] A non-strict XPASS-only pytest run must NOT count XPASS as a passing test and
+    must fail closed with `zero_tests_passed`, while a real pass alongside an XPASS counts only
+    the real pass."""
+    _write(
+        tmp_path / "tests" / "test_xpass_only.py",
+        "import pytest\n\n@pytest.mark.xfail\ndef test_unexpected():\n    assert True\n",
+    )
+    root, ledger, c1 = _basic_repo(tmp_path, checks=["tests/test_xpass_only.py"])
+    rec = ccr.run_claim_checks(c1, ledger, root, runner="pytest")
+    assert rec["status"] == "failed", rec
+    assert rec["checks"][0]["status"] == "failed", rec
+    assert rec["checks"][0]["passed_count"] == 0, rec
+    assert rec["checks"][0]["failure_reason"] == "zero_tests_passed", rec
+    eh, ch = _eval_claim(ledger, root, "C1")
+    ev = ccr.evaluate_check_receipt(
+        c1, rec, current_evidence_hash=eh, check_hashes=ch, mode="required"
+    )
+    assert ev["status"] == "failed" and ev["blocking_reasons"]
+
+    # Real pass + non-strict XPASS -> passes with passed_count == 1 (NOT 2).
+    _write(
+        tmp_path / "tests" / "test_pass_and_xpass.py",
+        "import pytest\n\ndef test_real():\n    assert True\n\n"
+        "@pytest.mark.xfail\ndef test_unexpected():\n    assert True\n",
+    )
+    root2, ledger2, c2 = _basic_repo(tmp_path, checks=["tests/test_pass_and_xpass.py"])
+    rec2 = ccr.run_claim_checks(c2, ledger2, root2, runner="pytest")
+    assert rec2["status"] == "passed", rec2
+    assert rec2["checks"][0]["passed_count"] == 1, rec2

@@ -2558,28 +2558,43 @@ def _stage_tokens_invoke_snakemake(stage_tokens: list[str]) -> bool:
 
 
 def _split_shell_stages_quote_aware(cmd: str) -> list[str]:
-    """Split ``cmd`` ONLY on unquoted shell operators (`&&`, `||`, `;`, `|`, `&`, `\\n`) [R18-P2-1]."""
+    """Split ``cmd`` ONLY on unquoted shell operators (`&&`, `||`, `;`, `|`, `&`, `\\n`),
+    ignoring unquoted `#...` shell comments at word start [R18-P2-1, R19-P3-1]."""
     stages: list[str] = []
     buf: list[str] = []
     n = len(cmd)
     i = 0
     quote: str | None = None
+    at_word_start = True
     while i < n:
         c = cmd[i]
         if quote is None:
             if c == "\\" and i + 1 < n:
                 buf.append(c)
                 buf.append(cmd[i + 1])
+                at_word_start = False
                 i += 2
+                continue
+            if c in (" ", "\t"):
+                buf.append(c)
+                at_word_start = True
+                i += 1
+                continue
+            if c == "#" and at_word_start:
+                # Shell comment extends to end of line; do not treat `;`/`|` inside comments as stages.
+                while i < n and cmd[i] not in ("\n", "\r"):
+                    i += 1
                 continue
             if c in ("'", '"'):
                 quote = c
                 buf.append(c)
+                at_word_start = False
                 i += 1
                 continue
             if c == "$" and i + 1 < n and cmd[i + 1] == "'":
                 quote = "$'"
                 buf.append("$'")
+                at_word_start = False
                 i += 2
                 continue
             if c in (";", "|", "&", "\n", "\r"):
@@ -2587,12 +2602,14 @@ def _split_shell_stages_quote_aware(cmd: str) -> list[str]:
                 if stage:
                     stages.append(stage)
                 buf = []
+                at_word_start = True
                 if c in ("&", "|") and i + 1 < n and cmd[i + 1] == c:
                     i += 2
                 else:
                     i += 1
                 continue
             buf.append(c)
+            at_word_start = False
             i += 1
         elif quote == "'":
             buf.append(c)
@@ -3232,12 +3249,12 @@ def _rec_has_timing_bound(rec: dict[str, Any]) -> bool:
     return False
 
 
-def _parse_iso_epoch_window(raw: Any) -> tuple[float, float] | None:
-    """Parse a timezone-aware ISO-8601 timestamp into ``(lo, hi)`` UTC epoch seconds.
+def _parse_iso_epoch_window(raw: Any) -> tuple[float, float, bool] | None:
+    """Parse a timezone-aware ISO-8601 timestamp into ``(lo, hi, is_whole_second)`` UTC epoch seconds.
 
     Whole-second timestamps (e.g. ``io_observer``'s ``%Y-%m-%dT%H:%M:%SZ``) are truncated to
-    integer seconds, so they represent the interval ``[ts, ts + 1.0)``; sub-second timestamps
-    represent the exact instant ``(ts, ts)`` [R18-P2-2].
+    integer seconds, so they represent the half-open interval ``[ts, ts + 1.0)``; sub-second
+    timestamps represent the exact instant ``(ts, ts, False)`` [R18-P2-2, R19-P2-1].
     """
     if not isinstance(raw, str) or not raw.strip():
         return None
@@ -3254,7 +3271,7 @@ def _parse_iso_epoch_window(raw: Any) -> tuple[float, float] | None:
     ts = dt.timestamp()
     if not math.isfinite(ts):
         return None
-    return (ts, ts) if has_fractional else (ts, ts + 1.0)
+    return (ts, ts, False) if has_fractional else (ts, ts + 1.0, True)
 
 
 def _snakemake_export_superseded_by_observed(
@@ -3267,14 +3284,14 @@ def _snakemake_export_superseded_by_observed(
 ) -> bool:
     """Return True iff ``write`` proves a strictly newer Snakemake rerun superseded ``raw_step``.
 
-    [R15-P2-2 + R17-P2-2 + R18-P2-2] Requires ALL THREE:
+    [R15-P2-2 + R17-P2-2 + R18-P2-2 + R19-P2-1] Requires ALL THREE:
       1. ``write._observed_mtime_ns`` matches the live disk mtime (not a later `touch`), AND
       2. ``obs_mtime > expected_mtime + _MTIME_SLACK`` (output mtime is strictly newer than the
          exported run's `endtime`, rejecting backdated earlier observations), AND
       3. ``write.observed_at`` does not precede ``expected_mtime``: for whole-second observer
-         timestamps ``[obs_lo, obs_lo + 1.0)``, rejects earlier seconds (``obs_hi <= expected_mtime``)
-         and, within the same second, requires ``obs_mtime <= obs_hi + _MTIME_SLACK`` so genuine
-         same-second reruns pass while future-dated mtimes on earlier observations are rejected.
+         timestamps representing the half-open interval ``[obs_lo, obs_lo + 1.0)``, rejects
+         earlier seconds (``obs_hi <= expected_mtime + _MTIME_SLACK``) AND rejects file mtimes at
+         or past the excluded upper endpoint (``obs_mtime >= obs_hi``).
     """
     if write is None or not isinstance(raw_step, dict) or raw_step.get("tool") != "snakemake":
         return False
@@ -3295,7 +3312,7 @@ def _snakemake_export_superseded_by_observed(
     obs_win = _parse_iso_epoch_window(write.get("observed_at"))
     if obs_win is None:
         return False
-    obs_lo, obs_hi = obs_win
+    obs_lo, obs_hi, is_whole_sec = obs_win
     if obs_hi <= exp_f + eds._MTIME_SLACK:
         return False
     obs_mtime_ns = write.get("_observed_mtime_ns")
@@ -3311,7 +3328,12 @@ def _snakemake_export_superseded_by_observed(
     obs_mtime = obs_mtime_ns / 1_000_000_000.0
     if obs_mtime <= exp_f + eds._MTIME_SLACK:
         return False
-    if obs_lo <= exp_f + eds._MTIME_SLACK and obs_mtime > obs_hi + eds._MTIME_SLACK:
+    # [R19-P2-1] Enforce strict half-open upper bound `< obs_hi` for whole-second observations
+    # (`00:00:10Z` excludes `00:00:11.000Z`) and `<= obs_hi + slack` for fractional observations.
+    if is_whole_sec:
+        if obs_mtime >= obs_hi:
+            return False
+    elif obs_mtime > obs_hi + eds._MTIME_SLACK:
         return False
     return True
 
