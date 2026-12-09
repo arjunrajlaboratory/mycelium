@@ -387,15 +387,43 @@ def test_codex_without_a_reported_status_logs_unknown(tmp_path):
     assert _entries(run) == [("analysis/qc/mito_qc.py", "unknown")]
 
 
-def test_claude_failed_run_is_logged_without_the_protocol(tmp_path):
+def _state_snapshot(repo: Path) -> dict[str, bytes]:
+    out = {}
+    for root in (repo / ".mycelium", repo / ".living"):
+        for path in sorted(root.rglob("*")):
+            if path.is_file() and not path.name.endswith(".lock"):
+                out[str(path.relative_to(repo))] = path.read_bytes()
+    return out
+
+
+@pytest.mark.parametrize("accepted_first", [False, True])
+def test_claude_failure_event_never_touches_session_state(tmp_path, accepted_first):
+    # Post-action is not registered for Claude's PostToolUseFailure (as on
+    # main): the data tracker owns failed runs. Should a stale or hand-made
+    # registration deliver one anyway, it must create no work, reopen no
+    # transaction and log nothing, so a failed run never leads Stop to ask
+    # for another .living/ update that main would not ask for.
     repo = _repo(tmp_path)
     run = _start("claude", repo, "failed")
+    stop = {"session_id": "failed", "hook_event_name": "Stop", "stop_hook_active": False}
+    if accepted_first:
+        _edit("claude", repo, "failed", "print('mito ok v2')\n")
+        with (repo / ".living" / "learnings.md").open("a") as handle:
+            handle.write("\n### [2026-12-09] A lesson\n\n**Category**: gotcha\n")
+        res = _hook("claude", "mycelium-stop-check.sh", repo, stop)
+        assert json.loads(res.stdout or "{}").get("decision") != "block", res.stdout
+    before = _state_snapshot(repo)
     context = _post("claude", repo, "failed", {
         "hook_event_name": "PostToolUseFailure",
         "tool_input": {"command": "python3 analysis/qc/mito_qc.py"},
         "error": "Exit code 3\nTraceback (most recent call last): ..."})
-    assert _entries(run) == [("analysis/qc/mito_qc.py", "3")]
-    assert PROTOCOL not in context
+    assert context == ""
+    assert _state_snapshot(repo) == before
+    if not accepted_first:
+        assert _entries(run) == []
+    else:
+        res = _hook("claude", "mycelium-stop-check.sh", repo, stop)
+        assert json.loads(res.stdout or "{}").get("decision") != "block", res.stdout
 
 
 @pytest.mark.parametrize("error", [
@@ -414,7 +442,10 @@ def test_claude_failure_without_an_exit_code_is_not_logged(tmp_path, error):
     assert _entries(run) == []
 
 
-def test_init_repo_registers_post_action_for_failed_bash_calls(tmp_path):
+def test_init_repo_keeps_post_action_off_the_failure_event(tmp_path):
+    # Registrations stay as on main: existing repositories never rewrite
+    # settings.local.json on a plugin update, and the data tracker already
+    # owns PostToolUseFailure (and the reopen it may need).
     target = tmp_path / "proj"
     target.mkdir()
     subprocess.run(["git", "init", "-q", str(target)], check=True)
@@ -423,7 +454,8 @@ def test_init_repo_registers_post_action_for_failed_bash_calls(tmp_path):
     hooks = json.loads((target / ".claude" / "settings.local.json").read_text())["hooks"]
     commands = [h["command"] for entry in hooks.get("PostToolUseFailure", [])
                 if entry.get("matcher") == "Bash" for h in entry["hooks"]]
-    assert any(c.endswith("mycelium-post-action.sh") for c in commands), commands
+    assert any(c.endswith("mycelium-data-tracker.sh") for c in commands), commands
+    assert not any(c.endswith("mycelium-post-action.sh") for c in commands), commands
 
 
 def test_log_keeps_only_a_verified_repo_relative_script_label(tmp_path):

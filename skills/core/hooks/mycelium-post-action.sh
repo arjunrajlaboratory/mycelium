@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# mycelium-post-action.sh — PostToolUse and PostToolUseFailure hook (Bash)
+# mycelium-post-action.sh — PostToolUse hook (Bash)
 # Detects analysis/data/algorithm work, appends the run to the session log,
 # and once per work cycle tells the agent what to record in .living/ before
 # the turn ends (facts and a completion criterion; the core skill's
-# "Post-Action Hook Protocol" section is the full description). A failed run
-# (Claude's PostToolUseFailure with an exit code) is only logged.
+# "Post-Action Hook Protocol" section is the full description). Claude's
+# failed runs (PostToolUseFailure) belong to the data tracker; this hook is
+# not registered for them and ignores one if it is delivered anyway.
 #
 # Debounced: fires once per work cycle. Resets when .living/ is updated.
 #
@@ -24,6 +25,15 @@ mycelium_payload_preload INPUT 'get:tool_input.command' 'get:cwd' 'opt:session_i
   'opt:hook_event_name' 'get:tool_input.run_in_background' 'opt:error' \
   'get:tool_response.backgroundTaskId'
 
+# A failed Claude call touches no session state here: no log line, no work,
+# no reopened transaction, so it can never make Stop ask for a .living/
+# update that a failed run did not ask for before (a stale or hand-made
+# registration could still deliver one).
+_EVENT=$(mycelium_json_get_optional_string 'hook_event_name' INPUT) || _EVENT=""
+if [[ "$_EVENT" == "PostToolUseFailure" ]]; then
+  exit 0
+fi
+
 # Extract the command that was run
 COMMAND=$(mycelium_json_get 'tool_input.command' INPUT)
 if [[ -z "$COMMAND" ]]; then
@@ -41,16 +51,10 @@ if [[ -z "$SESSION_CWD" || ! -d "$SESSION_CWD" ]]; then
 fi
 # Each host's exit evidence, read as the data tracker reads it: a background
 # launch has no status yet, Claude's PostToolUse is itself the proof of exit
-# 0 (never a number from the command's output), and a failure event carries
-# "Exit code N" unless the call was denied or interrupted.
+# 0 (never a number from the command's output), and a host without a
+# structured status (Codex) has none.
 mycelium_post_tool_bash_exit INPUT
 BASH_EXIT="$MYCELIUM_BASH_EXIT"
-FAILURE_EVENT=false
-if [[ "$MYCELIUM_HOOK_EVENT" == "PostToolUseFailure" ]]; then
-  # A denied call never ran, and an interruption has no status to report.
-  [[ "$BASH_EXIT" =~ ^-?[0-9]+$ ]] || exit 0
-  FAILURE_EVENT=true
-fi
 DETECTOR="${MYCELIUM_EXECUTION_HELPER:-$HERE/../scripts/extract_data_lineage_event.py}"
 if [[ ! -f "$DETECTOR" ]]; then
   exit 0
@@ -87,13 +91,8 @@ if [[ -z "$REPO_ROOT" ]]; then
   exit 0
 fi
 # The detector above already proved this command is analysis, so a live host
-# session whose earlier turn's Stop closed its transaction reopens it. A
-# failed run is only logged, in a transaction that is already open.
-if [[ "$FAILURE_EVENT" == true ]]; then
-  mycelium_prepare_locked_post_tool_state "$REPO_ROOT" "$INPUT" || exit 0
-else
-  mycelium_prepare_locked_post_tool_state "$REPO_ROOT" "$INPUT" reopen || exit 0
-fi
+# session whose earlier turn's Stop closed its transaction reopens it.
+mycelium_prepare_locked_post_tool_state "$REPO_ROOT" "$INPUT" reopen || exit 0
 trap mycelium_release_session_lock EXIT
 
 LIVING_DIR="$REPO_ROOT/.living"
@@ -121,7 +120,7 @@ if [[ -f "$ACTIVE_LOG_FILE" && "$MYCELIUM_MARKER_STATE" == valid ]]; then
 fi
 if [[ -n "$LOG_PATH" && -f "$LOG_PATH" && ! -L "$LOG_PATH" ]]; then
   _LOG_EXIT="$BASH_EXIT"
-  if [[ "$MYCELIUM_BACKGROUND_LAUNCH" == 1 && "$FAILURE_EVENT" != true ]]; then
+  if [[ "$MYCELIUM_BACKGROUND_LAUNCH" == 1 ]]; then
     _LOG_EXIT="pending (background job)"
   elif [[ ! "$_LOG_EXIT" =~ ^-?[0-9]+$ ]]; then
     _LOG_EXIT="unknown"
@@ -129,11 +128,6 @@ if [[ -n "$LOG_PATH" && -f "$LOG_PATH" && ! -L "$LOG_PATH" ]]; then
   printf '\n### %s — ran `%s`\n- Exit: %s\n' \
     "$(date +%H:%M)" "${LOG_COMMAND:-analysis command}" "$_LOG_EXIT" \
     >> "$LOG_PATH" 2>/dev/null || true
-fi
-
-# A failed run is recorded; the protocol waits for a run that worked.
-if [[ "$FAILURE_EVENT" == true ]]; then
-  exit 0
 fi
 
 # Render a value as one shell word for a command the agent will run: paths and

@@ -1415,7 +1415,8 @@ def test_session_start_recovers_malformed_runtime_timestamps(tmp_path):
         "mycelium-health.sh",
         repo,
         {"cwd": str(repo), "source": "startup", "turn_id": "bad-timestamps"},
-        {"MYCELIUM_KNOWLEDGE_DIR": str(knowledge)},
+        # The audit runs detached after the output; wait for it here.
+        {"MYCELIUM_KNOWLEDGE_DIR": str(knowledge), "MYCELIUM_KNOWLEDGE_AUDIT_WAIT": "1"},
     )
 
     assert result.returncode == 0, result.stderr

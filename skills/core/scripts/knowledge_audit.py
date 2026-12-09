@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Run the daily global-knowledge audit's deterministic part.
 
-SessionStart (`mycelium-health.sh`) runs this once the global store's
-`.last-audit` stamp is a day old, after it has released the repository's
-locks and published the session's transaction. It used to ask the agent to
+SessionStart (`mycelium-health.sh`) launches this once the global store's
+`.last-audit` stamp is a day old, in its own session, after it has emitted its
+context: no start waits on it. The notice goes to ``--notice-file``, which
+the repository's next start shows. It used to ask the agent to
 dispatch a background subagent for all of it; only "is this learning
 transferable?" needs judgment, so the rest happens here:
 
@@ -19,8 +20,8 @@ transferable?" needs judgment, so the rest happens here:
    the rest of the file is kept. A store without one gets none.
 4. The stamp: `<epoch> daily-audit`, written last and atomically.
 
-Candidates and stale entries already offered are recorded in
-`.audit-offered.json` and not offered again.
+Nothing is recorded as offered: a candidate the agent did not promote comes
+back with the next day's audit.
 
 Everything from the due check to the stamp runs under the store's global
 write lock, the one the checked writer and triage hold, so two sessions
@@ -29,18 +30,24 @@ the writer and recall would refuse (under a symlink) is left alone.
 
 Exit status and stdout, read by the hook:
 
-- 0: done, or not due. stdout is the notice for the agent, possibly empty.
+- 0: done, or not due. The notice for the agent, possibly empty, goes to
+  ``--notice-file`` (replacing an older one; removed when empty), or to
+  stdout without it.
 - 3: skipped and still due (store not eligible, lock busy, past the
-  deadline). stdout is empty.
-- anything else: failed and still due. stdout is the reason.
+  deadline). Nothing is written.
+- anything else: failed and still due. The notice is a one-line
+  "KNOWLEDGE AUDIT FAILED" reason.
+
+A hard alarm ends the process a few seconds after ``--deadline-seconds``,
+whatever call it is in (a stalled read on a network home), before the stamp.
 """
 
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import re
+import signal
 import stat
 import sys
 import time
@@ -63,7 +70,6 @@ INDEX_END = "<!-- END DOMAIN COUNTS -->"
 LEGACY_COUNT_HEADER_RE = re.compile(
     r"^(?=\|\s*domain\s*\|)(?=.*\|\s*(entries|entry count|count|counts|#|n)\s*\|)", re.I
 )
-OFFERED_FILE = ".audit-offered.json"
 # Directories a learnings scan never enters: VCS and tool state, dependency
 # trees, and caches. `.living` is the one hidden directory it needs.
 SKIP_DIRS = frozenset({
@@ -77,6 +83,7 @@ DUE_SECONDS = 24 * 3600
 FUTURE_SKEW_SECONDS = 300
 LOCK_WAIT_SECONDS = 1.0
 EXIT_SKIPPED = 3
+HARD_GRACE_SECONDS = 5
 
 
 class DeadlineExceeded(Exception):
@@ -249,32 +256,6 @@ def write_stamp(knowledge_dir: Path, now: int) -> None:
     atomic_write_text(stamp, f"{now} daily-audit\n", root=knowledge_dir.parent)
 
 
-def load_offered(knowledge_dir: Path) -> dict[str, dict[str, str]]:
-    """What earlier audits already offered: title keys and stale entry ids,
-    each with the date it was offered. A missing or unreadable record is an
-    empty one (the worst case is one repeated offer)."""
-    path = knowledge_dir / OFFERED_FILE
-    try:
-        if path.is_symlink():
-            return {"candidates": {}, "stale": {}}
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {"candidates": {}, "stale": {}}
-    out: dict[str, dict[str, str]] = {"candidates": {}, "stale": {}}
-    if isinstance(data, dict):
-        for kind in out:
-            value = data.get(kind)
-            if isinstance(value, dict):
-                out[kind] = {str(k): str(v) for k, v in value.items() if isinstance(k, str)}
-    return out
-
-
-def save_offered(knowledge_dir: Path, offered: dict[str, dict[str, str]]) -> None:
-    text = json.dumps({"version": 1, **offered}, sort_keys=True, indent=1) + "\n"
-    atomic_write_text(knowledge_dir / OFFERED_FILE, text, root=knowledge_dir.parent,
-                      default_mode=0o600)
-
-
 def _display(path: Path, scan_root: Path) -> str:
     try:
         return str(path.relative_to(scan_root))
@@ -300,7 +281,7 @@ def notice(candidates: list[tuple[str, str, Path, str]], stale: int, days: int,
             f"or $mycelium:core) promotes the ones that apply beyond their project. "
             f"Mycelium ran the rest of the daily audit itself. Candidates: {shown}{more}. "
             f"Promoting is optional: mention it to the user or do it when it fits; it is "
-            f"not part of the current task. These are not offered again."
+            f"not part of the current task."
         )
     if stale:
         lead = "" if parts else "KNOWLEDGE AUDIT: "
@@ -312,16 +293,27 @@ def notice(candidates: list[tuple[str, str, Path, str]], stale: int, days: int,
     return " ".join(parts)
 
 
-def emit(text: str) -> None:
-    """Write the notice as UTF-8 whatever the locale says, and flush it, so a
-    notice that cannot be delivered fails the audit before the stamp."""
+def emit(text: str, notice_file: Path | None) -> None:
+    """Deliver the notice as UTF-8 whatever the locale says: to the notice
+    file (atomically; an empty notice removes an older one), or to stdout.
+    Called before the stamp, so a notice that cannot be delivered leaves the
+    audit due."""
+    if notice_file is None:
+        if text:
+            sys.stdout.buffer.write((text + "\n").encode("utf-8", "replace"))
+        sys.stdout.buffer.flush()
+        return
     if text:
-        sys.stdout.buffer.write((text + "\n").encode("utf-8", "replace"))
-    sys.stdout.buffer.flush()
+        atomic_write_text(notice_file, text + "\n", root=notice_file.parent, default_mode=0o600)
+    else:
+        try:
+            notice_file.unlink()
+        except FileNotFoundError:
+            pass
 
 
 def audit(knowledge_dir: Path, scan_root: Path, days: int, stale_days: int,
-          deadline: float) -> int:
+          deadline: float, notice_file: Path | None = None) -> int:
     now = int(time.time())
     if not stamp_due(knowledge_dir, now):
         return 0
@@ -336,29 +328,17 @@ def audit(knowledge_dir: Path, scan_root: Path, days: int, stale_days: int,
     stale = stale_entries(entries, today - timedelta(days=stale_days))
     _check(deadline)
 
-    offered = load_offered(knowledge_dir)
-    candidates = [c for c in found if c[3] not in offered["candidates"]]
-    new_stale = [s for s in stale if s not in offered["stale"]]
-    stamp_day = today.isoformat()
-    keep_after = (today - timedelta(days=days + 2)).isoformat()
-    offered["candidates"] = {
-        key: day for key, day in offered["candidates"].items() if day >= keep_after
-    }
-    offered["candidates"].update({c[3]: stamp_day for c in candidates})
-    offered["stale"] = {s: offered["stale"].get(s, stamp_day) for s in stale}
-
     index = knowledge_dir / "INDEX.md"
     index_text = None
     if index.is_file() and not index.is_symlink():
         index_text = index.read_text(encoding="utf-8")
 
-    line = notice(candidates, len(new_stale), days, stale_days, scan_root)
-    emit(line)
+    line = notice(found, len(stale), days, stale_days, scan_root)
+    emit(line, notice_file)
     if index_text is not None:
         updated = render_index(index_text, entries)
         if updated != index_text:
             atomic_write_text(index, updated, root=knowledge_dir.parent)
-    save_offered(knowledge_dir, offered)
     write_stamp(knowledge_dir, now)
     return 0
 
@@ -369,9 +349,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--scan-root", type=Path, required=True)
     parser.add_argument("--days", type=int, default=14)
     parser.add_argument("--stale-days", type=int, default=90)
-    parser.add_argument("--deadline-seconds", type=float, default=4.0)
+    parser.add_argument("--deadline-seconds", type=float, default=30.0)
+    parser.add_argument("--notice-file", type=Path, default=None)
     args = parser.parse_args(argv)
     deadline = time.monotonic() + max(0.0, args.deadline_seconds)
+    # The deadline above is checked between operations; this one is not.
+    signal.signal(signal.SIGALRM, signal.SIG_DFL)
+    signal.alarm(max(1, int(args.deadline_seconds + 0.999)) + HARD_GRACE_SECONDS)
+    notice_file = Path(os.path.abspath(args.notice_file)) if args.notice_file else None
 
     knowledge_dir = Path(os.path.abspath(args.knowledge_dir))
     # Eligibility before the stamp is read or anything is written.
@@ -383,7 +368,8 @@ def main(argv: list[str] | None = None) -> int:
         _check(deadline)
         with durable_path_lock(lock_path, root=knowledge_dir.resolve().parent,
                                timeout=LOCK_WAIT_SECONDS):
-            return audit(knowledge_dir, scan_root, args.days, args.stale_days, deadline)
+            return audit(knowledge_dir, scan_root, args.days, args.stale_days, deadline,
+                         notice_file)
     except DeadlineExceeded:
         return EXIT_SKIPPED
     except LockError as exc:
@@ -392,12 +378,24 @@ def main(argv: list[str] | None = None) -> int:
         raise
 
 
+def _failure_notice_file(argv: list[str]) -> Path | None:
+    if "--notice-file" in argv[:-1]:
+        return Path(os.path.abspath(argv[argv.index("--notice-file") + 1]))
+    return None
+
+
+def failure_line(exc: BaseException) -> str:
+    reason = " ".join(f"{type(exc).__name__}: {exc}".split()).replace('"', "'")[:160]
+    return (f"KNOWLEDGE AUDIT FAILED: {reason}. It stays due and runs again at a "
+            f"later session start.")
+
+
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except Exception as exc:  # the hook reports the reason and keeps the audit due
+    except Exception as exc:  # reported at the next start; the audit stays due
         try:
-            emit(f"knowledge_audit: {type(exc).__name__}: {exc}")
+            emit(failure_line(exc), _failure_notice_file(sys.argv[1:]))
         except Exception:
             pass
         sys.exit(1)

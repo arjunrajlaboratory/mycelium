@@ -899,13 +899,15 @@ echo "TEST 28: Fresh SessionStart clears recent reminder/activity leftovers"
 # Run the health hook with HOME pointed at a temporary directory so the global
 # knowledge dir under test is $FAKE_HOME/.mycelium/knowledge, never the real one.
 # An optional TZ argument sets the hook's local timezone. The `|| HH_EXIT=$?`
-# keeps `set -e` from aborting the suite when the hook itself fails.
+# keeps `set -e` from aborting the suite when the hook itself fails. The hook
+# launches a due audit after its output, detached; WAIT=1 makes it wait so the
+# stamp can be checked right after.
 run_health_hook_fake_home() {
   local tz="${1:-${TZ:-}}"
   HH_EXIT=0
   HH_OUTPUT=$(cd "$TEST_DIR" && printf '%s' "$(health_json)" \
     | env -u MYCELIUM_KNOWLEDGE_DIR HOME="$FAKE_HOME" ${tz:+TZ="$tz"} \
-      bash "$HEALTH_HOOK" 2>/dev/null) || HH_EXIT=$?
+      MYCELIUM_KNOWLEDGE_AUDIT_WAIT=1 bash "$HEALTH_HOOK" 2>/dev/null) || HH_EXIT=$?
 }
 
 setup_fake_home() {

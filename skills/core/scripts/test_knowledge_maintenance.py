@@ -7,6 +7,12 @@ store "silently as a background task". The deterministic parts (creating the
 store, finding promotion candidates by exact title, staleness, INDEX counts,
 the stamp) now run in code; the agent gets a short notice of what is due and
 the command that does it, and decides whether and when it fits.
+
+SessionStart never waits on the audit: it emits its context, then launches
+the audit in its own session. The audit leaves its notice for the
+repository's next start, which shows it and removes it once the emitted
+context carries it whole. Tests set MYCELIUM_KNOWLEDGE_AUDIT_WAIT=1 so the
+launch waits for the audit (still after the context is emitted).
 """
 
 from __future__ import annotations
@@ -66,9 +72,12 @@ def _learning(day: str, title: str) -> str:
     return f"\n### [{day}] {title}\n\n**Category**: gotcha\n\n**Rule**: something\n"
 
 
-def _health(repo: Path, home: Path, host: str = "claude", **env_extra: str) -> tuple[str, dict]:
+def _health(repo: Path, home: Path, host: str = "claude", wait: bool = True,
+            **env_extra: str) -> tuple[str, dict]:
     env = {k: v for k, v in os.environ.items() if not k.startswith("MYCELIUM_")}
     env.update(HOME=str(home), MYCELIUM_HOOK_HOST=host, **env_extra)
+    if wait:
+        env.setdefault("MYCELIUM_KNOWLEDGE_AUDIT_WAIT", "1")
     res = subprocess.run(
         ["bash", str(HEALTH)], cwd=repo, env=env, text=True, capture_output=True, timeout=60,
         input=json.dumps({"cwd": str(repo), "source": "startup", "session_id": f"s-{time.time_ns()}",
@@ -78,6 +87,19 @@ def _health(repo: Path, home: Path, host: str = "claude", **env_extra: str) -> t
     emitted = json.loads(res.stdout) if res.stdout.strip() else {}
     out = emitted.get("hookSpecificOutput", emitted)
     return out.get("additionalContext", ""), emitted
+
+
+def _audited(repo: Path, home: Path, host: str = "claude", **env_extra: str) -> str:
+    """Two starts: the first runs the due audit after its context is out and
+    must not show its notice; the second shows what the audit found."""
+    first, _ = _health(repo, home, host, **env_extra)
+    assert "KNOWLEDGE AUDIT" not in first
+    context, _ = _health(repo, home, host, **env_extra)
+    return context
+
+
+def _notice_files(repo: Path) -> list[Path]:
+    return list((repo / ".mycelium").rglob("knowledge-audit-notice.txt"))
 
 
 def _stamp_is_fresh(stamp: Path) -> bool:
@@ -98,7 +120,7 @@ def test_due_audit_runs_in_code_and_lists_unpromoted_recent_titles(tmp_path, hom
                  + "\n```markdown\n### [" + _days_ago(1) + "] Fenced example heading\n```\n")
     _repo(repo / "sub", "# Learnings\n" + _learning(_days_ago(0), "Subproject lesson"))
 
-    context, _ = _health(repo, home)
+    context = _audited(repo, home)
 
     assert _stamp_is_fresh(stamp)
     audit = context[context.index("KNOWLEDGE AUDIT:"):].split("\n\n")[0]
@@ -112,7 +134,9 @@ def test_due_audit_runs_in_code_and_lists_unpromoted_recent_titles(tmp_path, hom
     for word in DELEGATION:
         assert word not in audit, word
 
-    # Not due again the same day.
+    # Shown once: the emitted context carried it, so it is gone; and the
+    # audit is not due again the same day.
+    assert _notice_files(repo) == []
     context, _ = _health(repo, home)
     assert "KNOWLEDGE AUDIT" not in context
 
@@ -120,9 +144,10 @@ def test_due_audit_runs_in_code_and_lists_unpromoted_recent_titles(tmp_path, hom
 def test_due_audit_with_nothing_to_review_says_nothing_but_stamps(tmp_path, home):
     stamp = _stamp(home, 30)
     repo = _repo(tmp_path / "repo")
-    context, _ = _health(repo, home)
+    context = _audited(repo, home)
     assert "KNOWLEDGE AUDIT" not in context
     assert _stamp_is_fresh(stamp)
+    assert _notice_files(repo) == []
 
 
 @pytest.mark.parametrize("content", ["garbage\n", "", None])
@@ -153,7 +178,7 @@ def test_stale_global_entries_are_counted(tmp_path, home):
         f"### [2025-01-02] Closed check\n\n**What:** y\n**Status:** rejected\n**Last validated:** {_days_ago(200)}\n\n"
         f"### [2025-01-03] Fresh check\n\n**What:** z\n**Last validated:** {_days_ago(5)}\n"
     )
-    context, _ = _health(_repo(tmp_path / "repo"), home)
+    context = _audited(_repo(tmp_path / "repo"), home)
     assert "KNOWLEDGE AUDIT: 1 global knowledge entry was last validated over 90 days ago" in context
 
 
@@ -232,11 +257,13 @@ def test_audit_script_failure_keeps_the_audit_due(tmp_path, home):
     try:
         if os.access(store, os.R_OK):
             pytest.skip("running as a user that can read a mode-300 directory")
-        context, _ = _health(_repo(tmp_path / "repo"), home)
+        repo = _repo(tmp_path / "repo")
+        _health(repo, home)
     finally:
         store.chmod(0o755)
-    assert "KNOWLEDGE AUDIT FAILED (48h since last)" in context
     assert stamp.read_text() == before
+    context, _ = _health(repo, home, MYCELIUM_KNOWLEDGE_AUDIT_WAIT="0")
+    assert "KNOWLEDGE AUDIT FAILED:" in context and "stays due" in context
 
 
 def _ka():
@@ -340,11 +367,13 @@ def test_unreadable_domain_file_fails_the_audit_instead_of_counting_it_empty(tmp
     try:
         if os.access(domain, os.R_OK):
             pytest.skip("running as a user that can read a mode-000 file")
-        context, _ = _health(_repo(tmp_path / "repo"), home)
+        repo = _repo(tmp_path / "repo")
+        _health(repo, home)
+        assert stamp.read_text() == before
+        context, _ = _health(repo, home, MYCELIUM_KNOWLEDGE_AUDIT_WAIT="0")
     finally:
         domain.chmod(0o644)
     assert "KNOWLEDGE AUDIT FAILED" in context
-    assert stamp.read_text() == before
 
 
 @pytest.mark.parametrize("link", ["store", "parent", "home"])
@@ -376,7 +405,7 @@ def test_symlinked_store_is_left_alone_without_a_nag(tmp_path, link):
     stamp.write_text(f"{int(time.time()) - 48 * 3600} daily-audit\n")
     before = stamp.read_text()
     repo = _repo(tmp_path / "repo", "# Learnings\n" + _learning(_days_ago(0), "A lesson"))
-    context, _ = _health(repo, home)
+    context = _audited(repo, home)
     assert "KNOWLEDGE AUDIT" not in context
     assert "KNOWLEDGE STORE" not in context
     assert stamp.read_text() == before
@@ -402,23 +431,78 @@ def test_audit_runs_after_the_locks_are_released_and_the_marker_published(tmp_pa
     assert seen["locks"] == [], seen
 
 
-def test_offered_candidates_and_stale_entries_are_not_repeated(tmp_path, home):
+def test_sessionstart_never_waits_on_the_audit(tmp_path, home):
+    # A stalled read or fsync on a network home must not hold up the start
+    # (Antigravity kills a slow startup hook and does not retry it): the
+    # audit runs in its own session after the context is out.
     _stamp(home, 48)
-    (_store(home) / "debugging-patterns.md").write_text(
-        f"# D\n\n### [2025-01-01] Old check\n\n**What:** x\n**Last validated:** {_days_ago(200)}\n")
+    release = tmp_path / "release"
+    done = tmp_path / "audit-finished"
+    fake = tmp_path / "blocked_audit.py"
+    # The fake audit blocks until the test releases it, so the hook can only
+    # return if it did not wait (however loaded the machine is).
+    fake.write_text(
+        "import os, time\n"
+        f"while not os.path.exists({str(release)!r}):\n"
+        "    time.sleep(0.05)\n"
+        f"open({str(done)!r}, 'w').write('ok')\n"
+    )
+    try:
+        context, emitted = _health(_repo(tmp_path / "repo"), home, wait=False,
+                                   MYCELIUM_KNOWLEDGE_AUDIT_HELPER=str(fake))
+        assert emitted and not done.exists()
+    finally:
+        release.write_text("go")
+    for _ in range(400):
+        if done.exists():
+            break
+        time.sleep(0.05)
+    assert done.exists()
+
+
+def test_audit_is_bounded_by_a_hard_deadline(tmp_path):
+    # The deadline used to be checked only between operations; a call that
+    # never returns is now cut off, and the audit stays due.
+    store = tmp_path / "store"
+    store.mkdir()
+    repo = _repo(tmp_path / "repo", "# Learnings\n" + _learning(_days_ago(0), "A lesson"))
+    code = (
+        "import sys, time\n"
+        f"sys.path.insert(0, {str(HERE)!r})\n"
+        "import knowledge_audit as ka\n"
+        "ka.promotion_candidates = lambda *a, **k: time.sleep(120)\n"
+        f"sys.exit(ka.main(['--knowledge-dir', {str(store)!r}, '--scan-root', {str(repo)!r},"
+        " '--deadline-seconds', '1']))\n"
+    )
+    began = time.monotonic()
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+    assert time.monotonic() - began < 20
+    assert res.returncode != 0
+    assert not (store / ".last-audit").exists()
+
+
+def test_notice_cut_by_the_budget_waits_for_a_start_that_shows_it(tmp_path, home):
+    # Nothing is marked as offered: the notice file stays until a start's
+    # emitted context carries it whole, and the next day's audit replaces it.
+    _stamp(home, 48)
     repo = _repo(tmp_path / "repo", "# Learnings\n" + _learning(_days_ago(1), "First lesson"))
+    _health(repo, home)
+    assert len(_notice_files(repo)) == 1
+    context, _ = _health(repo, home, MYCELIUM_SESSION_START_MAX_CHARS="300")
+    assert '"First lesson"' not in context
+    assert len(_notice_files(repo)) == 1
     context, _ = _health(repo, home)
-    assert '"First lesson"' in context and "last validated over 90 days" in context
+    assert '"First lesson"' in context
+    assert _notice_files(repo) == []
+
+
+def test_unpromoted_candidates_come_back_with_the_next_audit(tmp_path, home):
     _stamp(home, 48)
-    context, _ = _health(repo, home)
-    assert "KNOWLEDGE AUDIT" not in context
-    (repo / ".living" / "learnings.md").write_text(
-        "# Learnings\n" + _learning(_days_ago(1), "First lesson") + _learning(_days_ago(0), "Second lesson"))
+    repo = _repo(tmp_path / "repo", "# Learnings\n" + _learning(_days_ago(1), "First lesson"))
+    assert '"First lesson"' in _audited(repo, home)
+    assert not (_store(home) / ".audit-offered.json").exists()
     _stamp(home, 48)
-    context, _ = _health(repo, home)
-    audit = context[context.index("KNOWLEDGE AUDIT:"):].split("\n\n")[0]
-    assert '"Second lesson"' in audit and "First lesson" not in audit
-    assert "last validated" not in audit
+    assert '"First lesson"' in _audited(repo, home)
 
 
 def test_transfer_notice_is_offered_once_a_week(tmp_path, home):
@@ -426,6 +510,8 @@ def test_transfer_notice_is_offered_once_a_week(tmp_path, home):
     meta = _repo(tmp_path / "meta")
     _repo(meta / "a")
     _repo(meta / "b")
+    context, _ = _health(meta, home, MYCELIUM_SESSION_START_MAX_CHARS="200")
+    assert "KNOWLEDGE TRANSFER DUE" not in context  # cut: not recorded as offered
     context, _ = _health(meta, home)
     assert "KNOWLEDGE TRANSFER DUE" in context
     context, _ = _health(meta, home)

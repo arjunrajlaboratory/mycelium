@@ -122,7 +122,9 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
   counts) and lists its promotion candidates. A missing directory is not
   created; SessionStart only names the `init_knowledge.py` command. Tests
   that pin hook interpreter counts need an existing store with a fresh stamp
-  too: a due audit is one more launch.
+  too: a due audit adds a launcher and a detached audit after the output.
+  The audit's notice appears at the start after the one that ran it; tests
+  set `MYCELIUM_KNOWLEDGE_AUDIT_WAIT=1` to have the start wait for it.
 - **Changing agent-facing hook text.** The canonical lifecycle-audit prompt
   tells the child exactly what to write to `.living/`, so it proves dispatch
   and Stop, not whether the text still produces useful entries. For that, also
@@ -526,11 +528,25 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
   call may simply run.
 - **Slow work at SessionStart.** Anything that reads beyond the repository
   (the global knowledge audit walks other projects and takes the store's
-  lock) runs after the health hook releases `mycelium-stop.lock` and
-  `mycelium-session.lock` and publishes the transaction, under its own
-  deadline, and leaves its stamp unwritten on timeout or failure. Run
-  inside the locks, it held up Stop and the tool hooks of a session that
-  had already started (the agy adapter kills the whole hook at 30 s).
+  lock) must not run inside the health hook's locks (it held up Stop and the
+  tool hooks of a session that had started) and must not be waited on at
+  all: a deadline checked between operations does not bound a stalled read
+  or `fsync` on a network home, and the agy adapter kills a slow startup
+  hook's process group and never retries the startup. Launch it after the
+  context is emitted, with `start_new_session` and no descriptor shared
+  with the host, bound it with a hard alarm, leave its stamp unwritten on
+  timeout or failure, and show its result at the next start.
+- **An offer counts as made only once it was emitted.** The SessionStart
+  budgeter can shorten or drop an advisory after the notice was built, so
+  any "already offered" state is recorded after `mycelium_emit_context`,
+  and only when the final context carries the offer whole. Prefer no
+  offered-state at all (a daily repeat) when that is good enough.
+- **A new hook registration is not an upgrade.** A plugin update does not
+  rewrite an existing repository's `.claude/settings.local.json`, so a
+  behaviour that needs a new Claude registration never reaches existing
+  projects. Put it under a registration that already exists, and check
+  that the new path cannot create Stop work (`work` in the session state)
+  where `main` did not, including when the session lock is missed.
 - **A log line is never a reason to drop an event.** The session log's
   label is printed after the detector's verdict, as ASCII bytes, behind a
   fallback: a `…` printed through a `C`-locale or `ascii` stdout made the

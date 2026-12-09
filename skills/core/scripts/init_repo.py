@@ -789,9 +789,6 @@ CLAUDE_HOOK_SPECS = (
     # Claude delivers a failed Bash call only to PostToolUseFailure; the
     # tracker branches on the event name and never reads it as exit 0.
     ("PostToolUseFailure", "Bash", "mycelium-data-tracker.sh"),
-    # Post-action logs a failed analysis run (its exit code) in the session
-    # log; it shows the protocol only after runs that worked.
-    ("PostToolUseFailure", "Bash", "mycelium-post-action.sh"),
     ("PreToolUse", f"Bash|{CLAUDE_EDIT_TOOLS_MATCHER}", "mycelium-io-observer.sh"),
     ("PostToolUse", CLAUDE_EDIT_TOOLS_MATCHER, "mycelium-io-observer.sh"),
     ("PostToolUseFailure", CLAUDE_EDIT_TOOLS_MATCHER, "mycelium-io-observer.sh"),

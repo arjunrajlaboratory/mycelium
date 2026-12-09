@@ -30,9 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   verdict, whatever the locale). The status is read the way the data
   tracker reads it: `pending (background job)` for a background launch,
   `unknown` when the host reports none (Codex), never a number from the
-  command's own output; Claude's failed runs (`PostToolUseFailure` with an
-  exit code, now registered for post-action) are logged without the
-  protocol, and denied or interrupted calls are not. The per-command "SESSION LOG
+  command's own output. Hook registrations are unchanged: Claude's failed
+  runs stay with the data tracker's lineage record and are not in the
+  session log, so a failed run never creates work for Stop. The per-command "SESSION LOG
   UPDATE" request is gone; the agent is asked once per cycle for a
   one-line note of what the runs showed. These lines sit under
   `.living/log/`, which Stop's `.living/` check excludes, so they never
@@ -40,9 +40,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **SessionStart does the knowledge store's deterministic maintenance
   itself.** It no longer tells the agent to "dispatch a background capable
   subagent (max_turns: 15)" for the daily audit or the cross-project
-  transfer, or to do either "silently". It runs after the repository's
-  locks are released and the session's transaction is published, under a
-  four-second deadline. A missing store gets a one-line notice naming the
+  transfer, or to do either "silently". No start waits on it: once the
+  audit is due, SessionStart emits its context and then launches
+  `knowledge_audit.py` in its own session (out of reach of a host that
+  kills the hook's process group), bounded by a hard alarm. The audit
+  leaves its notice, or why it failed, in the repository's private state,
+  and the next start shows it. A missing store gets a one-line notice naming the
   `knowledge-init` command; nothing is created. A store under a symlink,
   which the global writer and recall refuse (one shared rule), is left
   alone. A due audit runs `knowledge_audit.py` under the store's write
@@ -50,10 +53,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (matched as the writer de-duplicates titles), global entries last
   validated over 90 days ago, the store's `INDEX.md` domain counts (only
   when that file exists; an older hand-made counts table is replaced, not
-  duplicated), then the stamp, written after the notice is delivered. A
-  lock held elsewhere, the deadline, an unreadable domain file or any
-  other failure leaves the audit due. Candidates and stale entries are
-  offered once, and a due transfer once a week per repository. The agent
+  duplicated), then the stamp, written after the notice is saved. A lock
+  held elsewhere, the deadline, an unreadable domain file or any other
+  failure leaves the audit due. Nothing is marked as offered: a notice is
+  removed, and a due transfer recorded as offered for a week, only once a
+  start's emitted context carried it whole, after the budgeter; a
+  candidate not promoted comes back with the next day's audit. The agent
   gets a notice only when there is something to review, naming the
   crystallize mode or `/mycelium:transfer` (`$mycelium:transfer`); both
   say the work is optional and not part of the current task.

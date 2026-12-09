@@ -41,16 +41,20 @@ def fake_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return home
 
 
-def _make_audit_due(home: Path, repo: Path | None = None) -> None:
-    """Make the audit due as if nothing had been offered yet: the audit offers
-    a candidate once and a transfer once a week, so a test that runs it twice
-    forgets those offers too."""
+def _make_audit_due(home: Path, repo: Path) -> None:
+    """Leave a knowledge-audit notice pending for the repository's next start.
+
+    A start launches a due audit after its context is out, and the audit's
+    notice is shown by the start after it. So: make the audit due, run one
+    start that waits for it (MYCELIUM_KNOWLEDGE_AUDIT_WAIT=1), and forget the
+    transfer offer that start may have recorded, so the next start shows both.
+    """
     store = home / ".mycelium" / "knowledge"
     (store / ".last-audit").write_text(f"{int(time.time()) - 3 * 86400} daily-audit\n", encoding="utf-8")
-    (store / ".audit-offered.json").unlink(missing_ok=True)
-    if repo is not None:
-        for offered in repo.rglob("transfer-offered"):
-            offered.unlink()
+    _run_health(repo, {"MYCELIUM_KNOWLEDGE_AUDIT_WAIT": "1", "MYCELIUM_SESSION_START_MAX_CHARS": "0"})
+    for offered in repo.rglob("transfer-offered"):
+        offered.unlink()
+    assert list(repo.rglob("knowledge-audit-notice.txt")), "the audit left no notice"
 
 
 def _init_git_repo(repo: Path) -> None:
@@ -188,7 +192,7 @@ def test_hook_reads_the_knowledge_stamp_from_the_fake_home(tmp_path: Path, fake_
     _write_tagged_learnings(repo, 3)
     ctx = _run_health(repo)["hookSpecificOutput"]["additionalContext"]
     assert "KNOWLEDGE AUDIT" not in ctx
-    _make_audit_due(fake_home)
+    _make_audit_due(fake_home, repo)
     ctx = _run_health(repo)["hookSpecificOutput"]["additionalContext"]
     assert "KNOWLEDGE AUDIT:" in ctx
     stamp = (fake_home / ".mycelium" / "knowledge" / ".last-audit").read_text().split()
@@ -256,7 +260,7 @@ def test_advisory_blocks_are_shortened_before_the_map_is_cut(
         + "\n".join(f"- Verified step {i} of the clustering pipeline." for i in range(40)),
         encoding="utf-8",
     )
-    _make_audit_due(fake_home)
+    _make_audit_due(fake_home, repo)
 
     full = _run_health(repo, {"MYCELIUM_SESSION_START_MAX_CHARS": "0"})
     full_ctx = full["hookSpecificOutput"]["additionalContext"]
@@ -266,14 +270,15 @@ def test_advisory_blocks_are_shortened_before_the_map_is_cut(
     assert "KNOWLEDGE MAP" in full_ctx
     assert len(full_ctx) > 6000
 
-    _make_audit_due(fake_home, repo)  # the audit above rewrote the stamp
+    _make_audit_due(fake_home, repo)  # the start above showed and removed the notice
     ctx = _run_health(repo)["hookSpecificOutput"]["additionalContext"]
     assert len(ctx) <= 6000
     assert "MYCELIUM SUMMARY" in ctx
     assert "KNOWLEDGE MAP" in ctx
     # Shortened, not dropped: the model still learns what is due and where
-    # the handoff goes. The audit's notice can be shortened too: the hook
-    # already rewrote the stamp, so no step of the audit lives in the text.
+    # the handoff goes. The audit's notice can be shortened too: the audit
+    # already ran, so no step of it lives in the text (and a notice that is
+    # not carried whole stays pending for the next start).
     assert "KNOWLEDGE AUDIT:" in ctx
     assert "KNOWLEDGE TRANSFER DUE" in ctx
     assert "last-session.md" in ctx
@@ -286,12 +291,12 @@ def test_compaction_with_audit_due_keeps_the_map_under_a_small_cap(
     _init_git_repo(repo)
     _write_tagged_learnings(repo, 60)
     _run_health(repo)  # starts the session and builds .living/INDEX.md
-    _make_audit_due(fake_home)
+    _make_audit_due(fake_home, repo)
 
     full = _run_health(repo, {"MYCELIUM_SESSION_START_MAX_CHARS": "0"}, source="compact")
     full_ctx = full["hookSpecificOutput"]["additionalContext"]
     assert "KNOWLEDGE AUDIT:" in full_ctx
-    _make_audit_due(fake_home)  # the audit above rewrote the stamp
+    _make_audit_due(fake_home, repo)  # the start above showed and removed the notice
     assert "KNOWLEDGE MAP (re-injected after compaction" in full_ctx
     assert len(full_ctx) > 3000
 
