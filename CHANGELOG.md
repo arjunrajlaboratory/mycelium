@@ -55,6 +55,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `gate-crystallize`, and `verify`, or `strict` requiring full mechanical
     proof) integrates across the claim ledger and `validate_structure.py`.
 
+- **Portable Antigravity Marketplace plugin packaging and release workflow
+  (`tools/antigravity.py`, `antigravity_hooks.py`, `release-antigravity.yml`).**
+  - Added `tools/antigravity.py bundle` to build a deterministic, machine-independent
+    unified Antigravity plugin `.zip` (supporting Antigravity App, CLI `agy`, and
+    IDE in one bundle) plus an Antigravity-formatted `antigravity-marketplace.json`
+    (`source: {url, sha256}`) without modifying `.claude-plugin/marketplace.json`
+    or `.codex-plugin/plugin.json`.
+  - Added strict runtime host resolution (`--host auto` in `antigravity_hooks.py`)
+    keyed on exact, non-symlinked native brain directories, preserving per-host
+    state/lock/tool isolation and explicit-host strictness.
+  - Added portable Python 3.11+ runtime discovery (`mycelium-python.sh`),
+    `scripts/shim/python3`, and process-group-watched `PreToolUse` wrapper
+    (`mycelium-antigravity-pre-portable.sh`) with zero baked developer paths.
+  - Added a 512×512 square emblem (`assets/mycelium-logo.png`), complete
+    Antigravity `plugin.json` metadata, and omitted Codex `hooks/hooks.json`
+    from the Marketplace bundle so `agy plugin validate --strict` passes with
+    0 errors and 0 warnings.
+  - Refactored `skills/core/SKILL.md` and `skills/review/SKILL.md` to extract
+    verbose mode runbooks and report templates into `skills/core/references/`,
+    keeping every skill body well below Antigravity's 24,000-byte load limit
+    while preserving full behavior across Claude Code, Codex, and Antigravity
+    (guarded by `test_all_skills_fit_under_antigravity_body_limit`).
+  - Added `.github/workflows/release-antigravity.yml` to build, verify, and
+    attach `mycelium-<version>.zip`, `.sha256`, and `antigravity-marketplace.json`
+    when a `mycelium--v*` GitHub Release is published.
+
 - **Claim-ledger kernel hardening (`claim_ledger.py`, `validate_structure.py`,
   `claim-ledger.md`).** Tightens three enforcement and dependency-coverage
   boundaries while preserving 100% hash backwards compatibility with existing

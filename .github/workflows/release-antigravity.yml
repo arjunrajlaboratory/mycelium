@@ -1,0 +1,170 @@
+name: Release Antigravity Plugin
+
+# Builds the portable, validated Antigravity Marketplace plugin archive
+# (`mycelium-<version>.zip`), its `.sha256` checksum, and a matching
+# `antigravity-marketplace.json` manifest when a maintainer publishes a GitHub
+# Release for a `mycelium--vX.Y.Z` tag (or on manual workflow_dispatch runs).
+#
+# Ownership boundary: the maintainer's `gh release create --notes-file` owns
+# creating the GitHub Release with changelog and verification notes. This
+# workflow never creates a competing release; it only attaches the built
+# Antigravity assets to the already-published release.
+# Claude Code's `.claude-plugin/marketplace.json` and Codex's
+# `.codex-plugin/plugin.json` are never modified.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build (e.g. mycelium--v0.11.0); defaults to .claude-plugin/plugin.json"
+        required: false
+        type: string
+      upload:
+        description: "Upload built assets to an existing GitHub Release for this tag"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-antigravity-release:
+    # Skip non-Mycelium releases if any other tag scheme is ever published.
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.release.tag_name, 'mycelium--v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install test dependencies
+        run: |
+          pip install pytest pyyaml
+
+      - name: Resolve and verify release version
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_UPLOAD: ${{ inputs.upload }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          manifest_version = json.loads(Path(".claude-plugin/plugin.json").read_text())["version"]
+          event_name = os.environ["EVENT_NAME"]
+
+          if event_name == "release":
+              tag = os.environ["RELEASE_TAG"]
+              upload = "true"
+          else:
+              raw_tag = os.environ.get("INPUT_TAG", "").strip()
+              upload = "true" if os.environ.get("INPUT_UPLOAD", "").lower() == "true" else "false"
+              if upload == "true" and not raw_tag:
+                  raise SystemExit("workflow_dispatch with upload=true requires an explicit release tag")
+              tag = raw_tag or f"mycelium--v{manifest_version}"
+
+          if not tag.startswith("mycelium--v"):
+              raise SystemExit(f"Expected tag starting with 'mycelium--v', got: {tag!r}")
+          version = tag.removeprefix("mycelium--v")
+          if version != manifest_version:
+              raise SystemExit(
+                  f"Tag {tag} version ({version}) does not match "
+                  f".claude-plugin/plugin.json ({manifest_version})"
+              )
+          if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+              raise SystemExit(f"Invalid semantic version: {version!r}")
+
+          if upload == "true":
+              head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+              tag_sha = subprocess.check_output(
+                  ["git", "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}"], text=True
+              ).strip()
+              if head_sha != tag_sha:
+                  raise SystemExit(
+                      f"Refusing to upload: checked-out commit {head_sha} != tag {tag} commit {tag_sha}"
+                  )
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"version={version}\n")
+              fh.write(f"tag={tag}\n")
+              fh.write(f"upload={upload}\n")
+          PY
+
+      - name: Build deterministic Antigravity Marketplace bundle and manifest
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          mkdir -p dist
+          ZIP_NAME="mycelium-${VERSION}.zip"
+          ZIP_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${ZIP_NAME}"
+          python3 tools/antigravity.py bundle \
+            --output "dist/${ZIP_NAME}" \
+            --url "${ZIP_URL}" \
+            --marketplace-out "dist/antigravity-marketplace.json"
+          (cd dist && sha256sum "${ZIP_NAME}" > "${ZIP_NAME}.sha256")
+          ls -lh dist/
+
+      - name: Verify Marketplace bundle tests and manifest integrity
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          pytest -q tools/test_antigravity_marketplace.py
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          zip_path = Path(f"dist/mycelium-{version}.zip")
+          mp_path = Path("dist/antigravity-marketplace.json")
+          mp = json.loads(mp_path.read_text(encoding="utf-8"))
+          actual_sha = hashlib.sha256(zip_path.read_bytes()).hexdigest()
+          entry = mp["plugins"][0]
+          assert entry["version"] == version, entry
+          assert entry["source"]["sha256"] == actual_sha, (entry["source"]["sha256"], actual_sha)
+          assert entry["source"]["url"].startswith("https://"), entry["source"]["url"]
+          print(f"Verified dist/{zip_path.name} ({zip_path.stat().st_size} bytes, sha256={actual_sha})")
+          PY
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mycelium-antigravity-${{ steps.meta.outputs.version }}
+          path: |
+            dist/mycelium-${{ steps.meta.outputs.version }}.zip
+            dist/mycelium-${{ steps.meta.outputs.version }}.zip.sha256
+            dist/antigravity-marketplace.json
+          if-no-files-found: error
+
+      - name: Attach Antigravity Marketplace assets to published GitHub Release
+        if: steps.meta.outputs.upload == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          gh release upload "${TAG}" \
+            "dist/mycelium-${VERSION}.zip" \
+            "dist/mycelium-${VERSION}.zip.sha256" \
+            "dist/antigravity-marketplace.json" \
+            --clobber

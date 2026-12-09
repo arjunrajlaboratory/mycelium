@@ -1,12 +1,99 @@
-# Mycelium in Antigravity IDE
+# Mycelium in Antigravity (App, CLI, and IDE)
 
-This development preview packages base Mycelium for Antigravity IDE. It includes
-all eleven upstream skills, their references and scripts, convention packs, and
-native lifecycle hooks. The adapter uses the current IDE model and tools.
-It has no provider SDK, API-key requirement, external coding-agent dependency,
-or personal coordination service.
+Mycelium packages all eleven upstream skills, their references and scripts,
+convention packs, and native lifecycle hooks for Google Antigravity. The adapter
+uses the model currently selected in Antigravity and has no provider SDK,
+API-key requirement, external coding-agent dependency, or external coordination
+service.
 
-## Install and initialize
+## Install from Antigravity Marketplace or Release Bundle (Recommended)
+
+A single unified portable plugin (`name: "mycelium"`) supports **Antigravity
+App**, **Antigravity CLI (`agy`)**, and **Antigravity IDE** from one global
+installation under `~/.gemini/config/plugins/mycelium`.
+
+- **Official Antigravity Partner Marketplace (once listed):**
+  - In the Antigravity App: open **Customizations → Marketplace**, search for
+    **Mycelium**, and click **Add**.
+  - From the Antigravity CLI:
+    ```bash
+    agy plugin install mycelium@antigravity-plugins-partners
+    ```
+- **From a versioned GitHub Release `.zip` (no git checkout or `tools/antigravity.py` required):**
+  Pick a GitHub Release that includes `mycelium-<version>.zip` and
+  `mycelium-<version>.zip.sha256` (published automatically starting with the
+  first release after Marketplace packaging lands), set `VERSION` to that
+  release version, and run:
+  ```bash
+  (
+    set -euo pipefail
+    VERSION=X.Y.Z
+    TMP="$(mktemp -d)"
+    trap 'rm -rf "$TMP"' EXIT
+    cd "$TMP"
+    curl -fsSLO "https://github.com/arjunrajlaboratory/mycelium/releases/download/mycelium--v${VERSION}/mycelium-${VERSION}.zip"
+    curl -fsSLO "https://github.com/arjunrajlaboratory/mycelium/releases/download/mycelium--v${VERSION}/mycelium-${VERSION}.zip.sha256"
+    if command -v shasum >/dev/null 2>&1; then
+      shasum -a 256 -c "mycelium-${VERSION}.zip.sha256"
+    else
+      sha256sum -c "mycelium-${VERSION}.zip.sha256"
+    fi
+    unzip -q "mycelium-${VERSION}.zip" -d mycelium
+    agy plugin install "$TMP/mycelium"
+  )
+  ```
+  To update later, repeat with the new version (or update via the Marketplace UI).
+- **Switching from an existing workspace-local install:** A workspace-local
+  `<workspace>/.agents/plugins/mycelium` takes precedence over the global
+  `~/.gemini/config/plugins/mycelium` install, and `agy plugin list` only shows
+  the global plugin. Before switching an existing App or `agy` workspace to the
+  global Marketplace plugin, retire the workspace-local copy (this preserves
+  `.living/` and all project files):
+  ```bash
+  python3 tools/antigravity.py uninstall --profile app \
+    --destination /absolute/project/.agents/plugins/mycelium
+  # Or --profile cli for an existing `agy` workspace-local install.
+  ```
+
+### How the portable Marketplace bundle works
+
+- **Strict runtime host detection (`--host auto`):** Root `hooks.json` runs
+  portable launchers under `scripts/` (`./scripts/mycelium-antigravity-hook.sh`
+  and `./scripts/mycelium-antigravity-pre.sh`) that pass `--host auto` to
+  `antigravity_hooks.py`. The adapter matches `artifactDirectoryPath` strictly
+  (no symlink resolution, no aliases) against each host's exact native brain
+  directory (`~/.gemini/antigravity-ide/brain/<cid>`,
+  `~/.gemini/antigravity/brain/<cid>`, or
+  `~/.gemini/antigravity-cli/brain/<cid>`). Unrecognized or linked roots fail
+  closed before any lock or state write. Once matched, each surface keeps its
+  own isolated `.mycelium/<host>/` and `.mycelium/run/<host>/` state, locks,
+  tool allowlists, and step-store readers.
+- **Portable Python 3.11+ discovery:** `scripts/mycelium-python.sh` discovers a
+  Python 3.11+ interpreter at runtime without baking developer-machine paths
+  into the bundle. Set `MYCELIUM_PYTHON=/absolute/path/to/python3` (including a
+  virtual-environment launcher) to pin a specific interpreter; if unset, the
+  resolver scans absolute `PATH` entries and standard macOS/Linux GUI fallback
+  locations (`/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`,
+  `~/.local/bin`, `~/.pyenv/shims`) using isolated `-I -S` probes from `/`.
+  Child base hooks inherit the resolved interpreter through `scripts/shim/python3`.
+- **Fail-safe `PreToolUse`:** Even if Python 3.11+ is absent or a Python shim
+  hangs, `./scripts/mycelium-antigravity-pre.sh` terminates the worker process
+  group at ~1.8 s and always prints `{"decision": "allow"}` with exit status 0.
+- **Building & validating locally:**
+  ```bash
+  python3 tools/antigravity.py bundle \
+    --output dist/mycelium-0.11.0.zip \
+    --url https://github.com/arjunrajlaboratory/mycelium/releases/download/mycelium--v0.11.0/mycelium-0.11.0.zip \
+    --marketplace-out dist/antigravity-marketplace.json
+  agy plugin validate --strict dist/mycelium-0.11.0.zip
+  ```
+
+---
+
+## Local Source-Checkout Install (`tools/antigravity.py`)
+
+For local development or workspace-pinned IDE / App / CLI profiles from a git
+checkout, `tools/antigravity.py` remains supported:
 
 Use Python 3.11 or newer from a source checkout containing `tools/antigravity.py`.
 The installer pins that interpreter's resolved path into the native hook
