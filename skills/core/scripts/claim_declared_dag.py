@@ -135,6 +135,47 @@ def _path_has_symlink_component(root: str | Path, rel_posix: str) -> bool:
     return False
 
 
+def _canonical_spelling_through_symlink(root_real: str, rel_posix: str) -> str:
+    """Canonicalize component spelling up to and including the first symlink entry without
+    ever descending into or listing a symlink target directory."""
+    import unicodedata
+
+    def _fold(name: str) -> str:
+        return unicodedata.normalize("NFC", name).casefold()
+
+    parts = [p for p in rel_posix.split("/") if p]
+    cur = os.path.abspath(root_real)
+    out: list[str] = []
+    for idx, part in enumerate(parts):
+        cand = os.path.join(cur, part)
+        if not os.path.lexists(cand):
+            out.extend(parts[idx:])
+            break
+        try:
+            names = os.listdir(cur)
+        except OSError:
+            out.extend(parts[idx:])
+            break
+        if part in names:
+            chosen = part
+        else:
+            folded = _fold(part)
+            matches = [n for n in names if _fold(n) == folded]
+            chosen = matches[0] if len(matches) == 1 else part
+        out.append(chosen)
+        next_path = os.path.join(cur, chosen)
+        try:
+            st = os.lstat(next_path)
+        except OSError:
+            out.extend(parts[idx + 1 :])
+            break
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            out.extend(parts[idx + 1 :])
+            break
+        cur = next_path
+    return "/".join(out) if out else rel_posix
+
+
 def _canonical_repo_rel(
     raw: Any,
     repo_root_real: str | None,
@@ -143,17 +184,20 @@ def _canonical_repo_rel(
 ) -> str | None:
     """Normalize ``raw`` using the filesystem's canonical spelling when contained & non-linked.
 
-    Never calls ``io_observer.canonical_spelling`` (never lists directories) when any prefix
-    component is a symlink. When ``allow_linked_lexical=True``, returns the lexical normalized
-    POSIX path instead of ``None`` so recorded inputs and flagged-asset walks retain possible
-    downstream impact without following the symlink.
+    Never calls ``io_observer.canonical_spelling`` (never lists symlink target directories) when
+    any prefix component is a symlink. When ``allow_linked_lexical=True``, canonicalizes spelling
+    strictly up to and including the symlink entry itself (without descending into its target) so
+    case aliases like ``DATA/RAW/counts.csv`` still match ``data/raw/counts.csv``.
     """
     norm = _normalize_repo_rel_posix(raw)
     if norm is None:
         return None
     if repo_root_real:
         if _path_has_symlink_component(repo_root_real, norm):
-            return norm if allow_linked_lexical else None
+            if not allow_linked_lexical:
+                return None
+            spelled_link = _canonical_spelling_through_symlink(repo_root_real, norm)
+            return _normalize_repo_rel_posix(spelled_link) or norm
         spelled = io_observer.canonical_spelling(repo_root_real, norm)
         if isinstance(spelled, str) and spelled:
             norm_spelled = _normalize_repo_rel_posix(spelled)
@@ -1909,7 +1953,7 @@ def compute_blast_radius(
             ("value_files", getattr(c, "value_files", ()) or ()),
         ):
             for raw_item in items:
-                cp = _canonical_repo_rel(raw_item, root_real)
+                cp = _canonical_repo_rel(raw_item, root_real, allow_linked_lexical=True)
                 if cp and cp in seed_paths:
                     is_direct = True
                     claim_reasons[cid].append({
@@ -1928,7 +1972,7 @@ def compute_blast_radius(
             ("scripts", c.scripts),
         ):
             for raw_item in items:
-                cp = _canonical_repo_rel(raw_item, root_real)
+                cp = _canonical_repo_rel(raw_item, root_real, allow_linked_lexical=True)
                 if not cp:
                     continue
                 hit = _output_matches_reached(cp, reached_outputs)

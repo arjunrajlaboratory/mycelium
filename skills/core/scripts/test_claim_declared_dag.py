@@ -2439,3 +2439,300 @@ def test_r2_p2_2_flagged_asset_becoming_symlink_preserves_downstream_propagation
     assert "C2" in br["affected_claims"]
     assert any(g["kind"] == "linked_target_path" for g in br["gaps"])
     assert listed_outside == []
+
+
+# ---------------------------------------------------------------------------
+# Codex round-3 regression tests (R3-P1-1, R3-P1-2, R3-P2-1, R3-P2-2, R3-P2-3)
+# ---------------------------------------------------------------------------
+
+
+def test_r3_p1_1_partly_unverifiable_dvc_rerun_with_dir_dep_still_catches_upstream_drift(
+    repo: Path,
+) -> None:
+    """[R3-P1-1] An unrelated `.dir` dep on a rerun stage makes it `unverifiable`, yet verified
+    file deps MUST still be traversed so upstream raw input drift triggers contradiction."""
+    raw_v1 = "r\n1\n"
+    clean_v1 = "c\n1\n"
+    model_v1 = "m\n1\n"
+    model_v2 = "m\n2\n"
+    fin_v2 = "f\n2\n"
+    _write(repo, "data/raw.csv", raw_v1)
+    _write(repo, "data/clean.csv", clean_v1)
+    _write(repo, "data/aux_dir/item.txt", "aux\n")
+    _write(repo, "outputs/model.csv", model_v2)
+    _write(repo, "outputs/fin.csv", fin_v2)
+    _write_json_yaml(
+        repo,
+        "dvc.yaml",
+        {"stages": {"prep": {"cmd": "1"}, "model": {"cmd": "2"}, "fin": {"cmd": "3"}}},
+    )
+    # `model` reran cleanly to `model_v2` and also has a `.dir` dependency (`data/aux_dir`).
+    model_lock = _make_dvc_lock_stage(
+        deps=[("data/clean.csv", clean_v1)],
+        outs=[("outputs/model.csv", model_v2)],
+    )
+    model_lock["deps"].append({"path": "data/aux_dir", "md5": "deadbeef.dir"})
+    _write_json_yaml(
+        repo,
+        "dvc.lock",
+        {
+            "schema": "2.0",
+            "stages": {
+                "prep": _make_dvc_lock_stage(
+                    deps=[("data/raw.csv", raw_v1)], outs=[("data/clean.csv", clean_v1)]
+                ),
+                "model": model_lock,
+                "fin": _make_dvc_lock_stage(
+                    deps=[("outputs/model.csv", model_v2)], outs=[("outputs/fin.csv", fin_v2)]
+                ),
+            },
+        },
+    )
+    _write_declared_record(
+        repo,
+        [
+            _declared_step(
+                step_id="dvc:dvc.yaml:prep",
+                step="prep",
+                inputs=[_declared_file("data/raw.csv", raw_v1, "matches-run")],
+                outputs=[_declared_file("data/clean.csv", clean_v1, "matches-run")],
+            ),
+            _declared_step(
+                step_id="dvc:dvc.yaml:model",
+                step="model",
+                inputs=[
+                    _declared_file("data/clean.csv", clean_v1, "matches-run"),
+                    {"path": "data/aux_dir", "hash_status": "directory", "sha256": None},
+                ],
+                outputs=[_declared_file("outputs/model.csv", model_v1, "matches-run")],
+            ),
+            _declared_step(
+                step_id="dvc:dvc.yaml:fin",
+                step="fin",
+                inputs=[_declared_file("outputs/model.csv", model_v2, "matches-run")],
+                outputs=[_declared_file("outputs/fin.csv", fin_v2, "matches-run")],
+            ),
+        ],
+    )
+    # Drift Stage 1's raw input!
+    _write(repo, "data/raw.csv", "r\nDRIFTED\n")
+    ledger = cl.ClaimLedger(claims=[cl.Claim(id="C1", title="Dir dep rerun", tables=["outputs/fin.csv"])])
+    res = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    assert res["claims"]["C1"]["status"] == "contradiction"
+    assert res["claims"]["C1"]["contradictions"][0]["code"] == "declared_upstream_input_drifted"
+
+
+def test_r3_p1_2_diamonds_feeding_depth_truncated_chain_stay_memoized_bounded(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R3-P1-2] Six diamonds feeding a shared chain exceeding MAX_WALK_DEPTH stays O(V) via rem_depth memo."""
+    # Build a shared 60-step linear tail s0 -> s1 -> ... -> s60, then 6 diamonds on top (total depth > 64).
+    steps: list[dict[str, object]] = []
+    _write(repo, "data/t0.csv", "0\n")
+    prev_p, prev_t = "data/t0.csv", "0\n"
+    for i in range(1, 61):
+        out_p, out_t = f"data/t{i}.csv", f"{i}\n"
+        _write(repo, out_p, out_t)
+        steps.append(
+            _declared_step(
+                step_id=f"dvc:dvc.yaml:t{i}",
+                step=f"t{i}",
+                inputs=[_declared_file(prev_p, prev_t, "matches-run")],
+                outputs=[_declared_file(out_p, out_t, "matches-run")],
+            )
+        )
+        prev_p, prev_t = out_p, out_t
+
+    for k in range(1, 7):  # 6 diamonds -> 64 paths if unmemoized!
+        ap, bp, jp = f"data/da{k}.csv", f"data/db{k}.csv", f"data/dj{k}.csv"
+        at, bt, jt = f"da{k}\n", f"db{k}\n", f"dj{k}\n"
+        _write(repo, ap, at)
+        _write(repo, bp, bt)
+        _write(repo, jp, jt)
+        steps.extend([
+            _declared_step(
+                step_id=f"dvc:dvc.yaml:da{k}",
+                step=f"da{k}",
+                inputs=[_declared_file(prev_p, prev_t, "matches-run")],
+                outputs=[_declared_file(ap, at, "matches-run")],
+            ),
+            _declared_step(
+                step_id=f"dvc:dvc.yaml:db{k}",
+                step=f"db{k}",
+                inputs=[_declared_file(prev_p, prev_t, "matches-run")],
+                outputs=[_declared_file(bp, bt, "matches-run")],
+            ),
+            _declared_step(
+                step_id=f"dvc:dvc.yaml:dj{k}",
+                step=f"dj{k}",
+                inputs=[
+                    _declared_file(ap, at, "matches-run"),
+                    _declared_file(bp, bt, "matches-run"),
+                ],
+                outputs=[_declared_file(jp, jt, "matches-run")],
+            ),
+        ])
+        prev_p, prev_t = jp, jt
+
+    _write_declared_record(repo, steps)
+    calls = 0
+    orig_check_inputs = cpv._check_declared_step_inputs
+
+    def _count_inputs(*args: object, **kwargs: object) -> object:
+        nonlocal calls
+        calls += 1
+        return orig_check_inputs(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cpv, "_check_declared_step_inputs", _count_inputs)
+
+    ledger = cl.ClaimLedger(claims=[cl.Claim(id="C_TRUNC", title="Deep diamonds", tables=[prev_p])])
+    res = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    assert res["claims"]["C_TRUNC"]["status"] == "unverified"
+    assert any(u["code"] == "declared_chain_depth_exceeded" for u in res["claims"]["C_TRUNC"]["unverified"])
+    assert calls <= 120, f"expected bounded O(V) calls, got {calls}"
+
+
+def test_r3_p2_1_concurrent_replacement_between_md5_and_sha256_does_not_forge_handoff_contradiction(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R3-P2-1] If a dep's file identity changes between MD5 lock check and SHA-256 read,
+    the verifier must NOT treat the replacement's SHA-256 as `matches-run` proof."""
+    raw_v1 = "r\n1\n"
+    mid_v1 = "m\n1\n"
+    mid_v2 = "m\n2\n"
+    fin_v2 = "f\n2\n"
+    _write(repo, "data/raw.csv", raw_v1)
+    _write(repo, "data/mid.csv", mid_v1)
+    _write(repo, "outputs/model.csv", "mod\n2\n")
+    _write(repo, "outputs/fin.csv", fin_v2)
+
+    _write_json_yaml(
+        repo,
+        "dvc.yaml",
+        {"stages": {"prep": {"cmd": "1"}, "model": {"cmd": "2"}, "fin": {"cmd": "3"}}},
+    )
+    _write_json_yaml(
+        repo,
+        "dvc.lock",
+        {
+            "schema": "2.0",
+            "stages": {
+                "prep": _make_dvc_lock_stage(
+                    deps=[("data/raw.csv", raw_v1)], outs=[("data/mid.csv", mid_v1)]
+                ),
+                "model": _make_dvc_lock_stage(
+                    deps=[("data/mid.csv", mid_v1)], outs=[("outputs/model.csv", "mod\n2\n")]
+                ),
+                "fin": _make_dvc_lock_stage(
+                    deps=[("outputs/model.csv", "mod\n2\n")], outs=[("outputs/fin.csv", fin_v2)]
+                ),
+            },
+        },
+    )
+    _write_declared_record(
+        repo,
+        [
+            _declared_step(
+                step_id="dvc:dvc.yaml:prep",
+                step="prep",
+                inputs=[_declared_file("data/raw.csv", raw_v1, "matches-run")],
+                outputs=[_declared_file("data/mid.csv", mid_v1, "matches-run")],
+            ),
+            _declared_step(
+                step_id="dvc:dvc.yaml:model",
+                step="model",
+                inputs=[_declared_file("data/mid.csv", mid_v1, "matches-run")],
+                outputs=[_declared_file("outputs/model.csv", "mod\n1\n", "matches-run")],
+            ),
+            _declared_step(
+                step_id="dvc:dvc.yaml:fin",
+                step="fin",
+                inputs=[_declared_file("outputs/model.csv", "mod\n2\n", "matches-run")],
+                outputs=[_declared_file("outputs/fin.csv", fin_v2, "matches-run")],
+            ),
+        ],
+    )
+    # Simulate a concurrent replacement of `data/mid.csv` right after MD5 matches lock!
+    orig_sha = cpv._FileHashCache.sha256_with_identity_contained
+
+    def _raced_sha(
+        self: cpv._FileHashCache, rel_path: str, root_path: Path
+    ) -> tuple[str | None, dict[str, int] | None, str | None, str | None]:
+        if rel_path == "data/mid.csv":
+            return _sha256(mid_v2), {"dev": 1, "ino": 999999, "size": len(mid_v2), "mtime_ns": 9, "ctime_ns": 9}, None, None
+        return orig_sha(self, rel_path, root_path)
+
+    monkeypatch.setattr(cpv._FileHashCache, "sha256_with_identity_contained", _raced_sha)
+
+    ledger = cl.ClaimLedger(claims=[cl.Claim(id="C1", title="Race test", tables=["outputs/fin.csv"])])
+    res = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    assert not any(
+        c["code"] == "declared_chain_handoff_mismatch"
+        for c in res["claims"]["C1"]["contradictions"]
+    )
+    assert res["claims"]["C1"]["status"] == "unverified"
+
+
+def test_r3_p2_2_and_p2_3_linked_case_alias_and_linked_claim_artifacts_in_blast_radius(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R3-P2-2, R3-P2-3]
+    1. Case-alias paths (e.g. `DATA/RAW/counts.csv` vs `data/raw/counts.csv`) still match when
+       `data/raw` becomes a symlink (canonicalizing up to the symlink entry without listing target).
+    2. Claims whose own tables are symlinks still appear in direct and declared-DAG blast-radius."""
+    _build_three_stage_dvc_repo(repo)
+    outside_raw = repo.parent / "outside_r3_raw"
+    outside_raw.mkdir()
+    (outside_raw / "counts.csv").write_text("gene,count\nA,1\n", encoding="utf-8")
+    (repo / "data" / "raw" / "counts.csv").unlink()
+    (repo / "data" / "raw").rmdir()
+    os.symlink(outside_raw, repo / "data" / "raw", target_is_directory=True)
+
+    # Also turn `outputs/summary.csv` into a symlink!
+    outside_out = repo.parent / "outside_r3_out.csv"
+    outside_out.write_text("metric,value\nbeta,1.5\n", encoding="utf-8")
+    (repo / "outputs" / "summary.csv").unlink()
+    os.symlink(outside_out, repo / "outputs" / "summary.csv")
+
+    listed_outside: list[str] = []
+    real_listdir = os.listdir
+
+    def _spy_listdir(path: object = ".") -> list[str]:
+        if isinstance(path, (str, os.PathLike)):
+            try:
+                if Path(path).resolve() == outside_raw.resolve():
+                    listed_outside.append(str(path))
+            except OSError:
+                pass
+        return real_listdir(path)
+
+    monkeypatch.setattr(os, "listdir", _spy_listdir)
+
+    # Check if filesystem is case-insensitive (`DATA/RAW` lexists alongside `data/raw`):
+    case_insensitive = os.path.lexists(str(repo / "DATA" / "RAW"))
+    asset_path = "DATA/RAW/counts.csv" if case_insensitive else "data/raw/counts.csv"
+
+    ledger = cl.ClaimLedger(
+        analysis="r3",
+        data_assets={"raw_counts": cl.DataAsset(id="raw_counts", path=asset_path)},
+        claims=[
+            cl.Claim(id="C2", title="Linked table", tables=["outputs/summary.csv"]),
+            cl.Claim(id="C3", title="Child of linked", depends_on_claims=["C2"]),
+        ],
+    )
+    # 1. Direct blast-radius query on linked table `outputs/summary.csv` includes C2 and C3!
+    br_direct = cl.blast_radius(ledger, repo, ["outputs/summary.csv"])
+    assert "C2" in br_direct["direct_claims"]
+    assert br_direct["affected_claims"] == ["C2", "C3"]
+
+    # 2. Upstream blast-radius from `raw_counts` (with case alias on case-insensitive FS) reaches C2 & C3!
+    br_up = cl.blast_radius(ledger, repo, ["raw_counts"])
+    assert "C2" in br_up["declared_dag_claims"]
+    assert br_up["affected_claims"] == ["C2", "C3"]
+
+    # 3. Flagging `raw_counts` propagates to C2 even with case alias + symlinked `data/raw`!
+    ledger.flag_data_asset("raw_counts", caveat="case-alias symlink", flagged_by="Dr. Jane Doe")
+    ev = cl.evaluate_ledger(ledger, repo)
+    assert "raw_counts" in ev.claims["C2"].flagged_assets
+    assert ev.claims["C2"].effective_state == "open"
+    assert listed_outside == []

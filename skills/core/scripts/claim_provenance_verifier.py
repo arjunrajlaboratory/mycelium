@@ -4090,7 +4090,7 @@ def _inspect_live_dvc_lock_stage(
                     })
                     continue
                 algo, expected = next(iter(tool_hash.items()))
-                live_dig, _ident, d_err, _det = hash_cache.digest_with_identity_contained(
+                live_dig, dep_ident, d_err, _det = hash_cache.digest_with_identity_contained(
                     canon_p, repo_root, algo=algo
                 )
                 if d_err == "missing":
@@ -4110,14 +4110,26 @@ def _inspect_live_dvc_lock_stage(
                         "code": "declared_upstream_input_drifted",
                     })
                 else:
-                    live_sha = (
-                        live_dig.lower()
-                        if algo == "sha256"
-                        else hash_cache.sha256_contained(canon_p, repo_root)[0]
-                    )
+                    if algo == "sha256":
+                        live_sha: str | None = live_dig.lower()
+                    else:
+                        sha_val, sha_ident, sha_err, _ = hash_cache.sha256_with_identity_contained(
+                            canon_p, repo_root
+                        )
+                        if (
+                            sha_err is None
+                            and sha_val is not None
+                            and dep_ident is not None
+                            and sha_ident is not None
+                            and sha_ident == dep_ident
+                        ):
+                            live_sha = sha_val
+                        else:
+                            live_sha = None
+                            all_live_verified = False
                     live_input_recs.append({
                         "path": canon_p,
-                        "hash_status": "matches-run",
+                        "hash_status": "matches-run" if live_sha is not None else "unverified",
                         "sha256": live_sha,
                     })
 
@@ -4183,7 +4195,7 @@ def _inspect_live_dvc_lock_stage(
         return "live_drifted", live_dep_or_param_drifted, []
     if all_live_verified:
         return "clean_rerun", [], live_input_recs
-    return "unverifiable", [], []
+    return "unverifiable", [], live_input_recs
 
 
 def _dvc_lock_binds_output_record(
@@ -4284,8 +4296,9 @@ def _check_declared_step_chain(
         return drifted, unverified
 
     root_real = declared_graph.root_real
-    # Memoize clean (cycle-free, depth-safe) evaluations for diamond DAGs, plus live-lock checks.
-    step_memo: dict[tuple[str, str], tuple[list[dict[str, Any]], list[dict[str, Any]]]] = {}
+    # Memoize cycle-free evaluations keyed by `(step_key, canon_out, remaining_depth)` so diamond
+    # DAGs stay bounded even when branches reach MAX_WALK_DEPTH, plus memoize live-lock checks.
+    step_memo: dict[tuple[str, str, int], tuple[list[dict[str, Any]], list[dict[str, Any]]]] = {}
     live_lock_memo: dict[tuple[str, str], tuple[str, list[dict[str, Any]], list[dict[str, Any]]]] = {}
 
     def _dedupe(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -4515,10 +4528,11 @@ def _check_declared_step_chain(
                         "hop": hop,
                         "via": next_via,
                     })
-                    # For a clean rerun, follow ONLY the live lock's actual bound deps/params
-                    # (never the stale export's dropped inputs) and memoize for diamond DAGs!
-                    if lock_state == "clean_rerun" and live_input_recs:
-                        live_memo_key = (f"live:{chosen_up}", canon_in)
+                    # Follow ONLY the live lock's actual bound deps/params (even when an unrelated
+                    # `.dir` dep made the stage `unverifiable`) and memoize by remaining depth!
+                    if live_input_recs:
+                        rem_depth = max(0, claim_declared_dag.MAX_WALK_DEPTH - hop)
+                        live_memo_key = (f"live:{chosen_up}", canon_in, rem_depth)
                         cached_live = step_memo.get(live_memo_key)
                         if cached_live is not None:
                             sub_dr, sub_uv = cached_live
@@ -4536,10 +4550,7 @@ def _check_declared_step_chain(
                                 hit_cycle = True
                             rec_dr_d = _dedupe(rec_dr)
                             rec_uv_d = _dedupe(rec_uv)
-                            if not rec_cycle and not any(
-                                it.get("code") == "declared_chain_depth_exceeded"
-                                for it in rec_uv_d
-                            ):
+                            if not rec_cycle:
                                 step_memo[live_memo_key] = (rec_dr_d, rec_uv_d)
                             up_drifted.extend(rec_dr_d)
                             up_unverified.extend(rec_uv_d)
@@ -4718,8 +4729,9 @@ def _check_declared_step_chain(
                                 "via": next_via,
                             })
 
-            # Check `chosen_up`'s own inputs/params + recurse further upstream (memoized & deduplicated).
-            memo_key = (chosen_up, canon_in)
+            # Check `chosen_up`'s own inputs/params + recurse further upstream (memoized by remaining depth).
+            rem_depth = max(0, claim_declared_dag.MAX_WALK_DEPTH - hop)
+            memo_key = (chosen_up, canon_in, rem_depth)
             cached = step_memo.get(memo_key)
             if cached is not None:
                 sub_dr, sub_uv = cached
@@ -4764,9 +4776,7 @@ def _check_declared_step_chain(
                 ]
                 + rec_uv
             )
-            if not rec_cycle and not any(
-                it.get("code") == "declared_chain_depth_exceeded" for it in ann_uv
-            ):
+            if not rec_cycle:
                 step_memo[memo_key] = (ann_dr, ann_uv)
             up_drifted.extend(ann_dr)
             up_unverified.extend(ann_uv)
