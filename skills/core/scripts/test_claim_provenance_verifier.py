@@ -6268,9 +6268,9 @@ def test_r15_p2_4_and_p2_5_root_cd_symlink_dot_and_fifo_shebang_nonblocking(repo
         fifo = repo / "fifo_script.sh"
         os.mkfifo(fifo)
         t_start = time.monotonic()
-        interp, args, env_vars = edle._read_shebang_interpreter("./fifo_script.sh", repo)
+        interp, args, env_vars, unsafe = edle._read_shebang_interpreter("./fifo_script.sh", repo)
         elapsed = time.monotonic() - t_start
-        assert (interp, args, env_vars) == (None, [], {})
+        assert (interp, args, env_vars, unsafe) == (None, [], {}, False)
         assert elapsed < 1.0, f"shebang reader blocked on FIFO ({elapsed:.2f}s)"
 
 
@@ -6344,3 +6344,71 @@ def test_r15_p2_6_snakemake_dir_suffix_rejected_for_flat_file_digests(repo: Path
     # Touch input AFTER not_after_mtime -> timing violation still caught as contradiction!
     os.utime(in_path, (starttime + 30.0, starttime + 30.0))
     _assert_contradiction_three_modes(ledger, repo, "C1", "declared_input_drifted")
+
+
+def test_r16_p1_1_shebang_env_chdir_split_string_and_explicit_path_rejected(
+    repo: Path, tmp_path: Path
+) -> None:
+    """[R16-P1-1] Direct executable scripts whose `#!` uses `env -S`, `env -C`/`--chdir`,
+    `env -P`, or explicit `PATH=...` must withhold BOTH `pre-run-proven` and `single-stage`,
+    while plain `#!/usr/bin/env bash` keeps both."""
+    import time
+
+    alt = tmp_path / "other_dir"
+    alt.mkdir()
+    write_file(repo, "s_chdir_s.sh", f"#!/usr/bin/env -S -C {alt} bash\necho repo\n")
+    (repo / "s_chdir_s.sh").chmod(0o755)
+    write_file(repo, "s_chdir.sh", f"#!/usr/bin/env -C {alt} bash\necho repo\n")
+    (repo / "s_chdir.sh").chmod(0o755)
+    write_file(repo, "s_split_i.sh", "#!/usr/bin/env -S 'bash \"-i\"'\necho repo\n")
+    (repo / "s_split_i.sh").chmod(0o755)
+    write_file(repo, "s_plain.sh", "#!/usr/bin/env bash\necho repo\n")
+    (repo / "s_plain.sh").chmod(0o755)
+    (repo / "outputs").mkdir(parents=True, exist_ok=True)
+    time.sleep(0.05)
+
+    unsafe_cases = [
+        ("c_sc", "C_SC", "./s_chdir_s.sh", "s_chdir_s.sh", "outputs/r16_sc.csv"),
+        ("c_ch", "C_CH", "./s_chdir.sh", "s_chdir.sh", "outputs/r16_ch.csv"),
+        ("c_si", "C_SI", "./s_split_i.sh", "s_split_i.sh", "outputs/r16_si.csv"),
+        ("c_path", "C_PATH", f"PATH={alt} bash ./s_plain.sh", "s_plain.sh", "outputs/r16_path.csv"),
+    ]
+    for idx, (cid, _claim_id, cmd, _script, out_rel) in enumerate(unsafe_cases):
+        _run_real_observed_call(
+            repo, cid, cmd, lambda p=out_rel, v=idx: write_file(repo, p, f"u,{v}\n")
+        )
+    _run_real_observed_call(
+        repo,
+        "c_plain",
+        "./s_plain.sh",
+        lambda: write_file(repo, "outputs/r16_plain.csv", "ok,1\n"),
+    )
+
+    manifest = stop.extract(
+        repo / "events.tmp", "sess_r16", str(repo), repo / ".mycelium" / "io" / "obs"
+    )
+    by_obs = {act.get("observation_id"): act for act in manifest["actions"]}
+    for cid, _claim_id, _cmd, _script, _out_rel in unsafe_cases:
+        act = by_obs[f"claude:{cid}"]
+        assert act.get("script_sha256_origin") != "pre-run-proven", act
+        assert act.get("call_isolation") == "unisolated", act
+
+    act_plain = by_obs["claude:c_plain"]
+    assert act_plain.get("script_sha256_origin") == "pre-run-proven", act_plain
+    assert act_plain.get("call_isolation") == "single-stage", act_plain
+
+    (repo / ".living" / "log" / "data-lineage").mkdir(parents=True, exist_ok=True)
+    stop.write_manifest_atomic(
+        repo / ".living" / "log" / "data-lineage" / "sess_r16.json", manifest
+    )
+    ledger = cl.ClaimLedger(
+        claims=[
+            cl.Claim(id=claim_id, title=claim_id, scripts=[script], tables=[out_rel])
+            for _cid, claim_id, _cmd, script, out_rel in unsafe_cases
+        ]
+        + [cl.Claim(id="C_PLAIN", title="plain", scripts=["s_plain.sh"], tables=["outputs/r16_plain.csv"])]
+    )
+    for _cid, claim_id, _cmd, _script, _out_rel in unsafe_cases:
+        _assert_unverified_three_modes(ledger, repo, claim_id, "compound_or_unisolated_shell_call")
+    res_plain = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_plain["claims"]["C_PLAIN"]["status"] == "verified", res_plain["claims"]["C_PLAIN"]

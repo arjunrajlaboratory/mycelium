@@ -9450,6 +9450,7 @@ def _tokenize_isolation_stage(stage: str) -> list[tuple[str, bool]] | None:
 
 
 _EXPLICIT_UNSAFE_STARTUP_ENV_VARS = frozenset({
+    "PATH",
     "BASH_ENV",
     "ENV",
     "ZDOTDIR",
@@ -9580,39 +9581,43 @@ def _cd_target_is_proof_safe(
 
 def _read_shebang_interpreter(
     cmd_tok: str, cwd: Path | None
-) -> tuple[str | None, list[str], dict[str, str]]:
-    """Return ``(interpreter_basename, shebang_args, env_assignments)`` from a direct script's `#!` line.
+) -> tuple[str | None, list[str], dict[str, str], bool]:
+    """Return ``(interpreter_basename, shebang_args, env_assignments, shebang_unsafe)``.
 
     Uses non-blocking `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` + descriptor `fstat` `S_ISREG` check
     so a path swapped for a FIFO or symlink can never block or escape [R15-P2-5].
+    Marks ``shebang_unsafe=True`` on truncated >1024-byte shebangs or dynamic/chdir `env` flags
+    such as `-S`/`--split-string`, `-C`/`--chdir`, or `-P` [R16-P1-1].
     """
     if not cmd_tok or ("/" not in cmd_tok and not cmd_tok.startswith(".")):
-        return None, [], {}
+        return None, [], {}, False
     cand = Path(cmd_tok)
     if not cand.is_absolute():
         if cwd is None:
-            return None, [], {}
+            return None, [], {}, False
         cand = cwd / cand
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(str(cand), flags)
     except OSError:
-        return None, [], {}
+        return None, [], {}, False
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            return None, [], {}
-        head = os.read(fd, 256)
+            return None, [], {}, False
+        head = os.read(fd, 1024)
     except OSError:
-        return None, [], {}
+        return None, [], {}, False
     finally:
         os.close(fd)
     if not head.startswith(b"#!"):
-        return None, [], {}
+        return None, [], {}, False
+    if len(head) == 1024 and b"\n" not in head:
+        return None, [], {}, True
     first = head.splitlines()[0][2:].decode("utf-8", errors="replace").strip()
     parts = first.split()
     if not parts:
-        return None, [], {}
+        return None, [], {}, False
     interp = os.path.basename(parts[0])
     rest = parts[1:]
     if interp == "env":
@@ -9623,12 +9628,19 @@ def _read_shebang_interpreter(
             if tok == "--":
                 idx += 1
                 break
-            if tok in ("-u", "-C", "--unset", "--chdir") and idx + 1 < len(rest):
-                idx += 2
-                continue
-            if tok.startswith("-"):
+            if tok in ("-i", "-"):
                 idx += 1
                 continue
+            if tok in ("-u", "--unset") and idx + 1 < len(rest):
+                idx += 2
+                continue
+            if tok.startswith("--unset="):
+                idx += 1
+                continue
+            if tok.startswith("-") and len(tok) > 1:
+                # Reject `-C`/`--chdir`, `-S`/`--split-string`, `-P`, and unknown `env` flags:
+                # they can shift cwd, alter PATH, or split/interpolate arguments dynamically.
+                return None, [], env_vars, True
             if "=" in tok:
                 k, _, v = tok.partition("=")
                 if k:
@@ -9637,9 +9649,9 @@ def _read_shebang_interpreter(
                 continue
             break
         if idx >= len(rest):
-            return None, [], env_vars
-        return os.path.basename(rest[idx]), rest[idx + 1:], env_vars
-    return interp, rest, {}
+            return None, [], env_vars, False
+        return os.path.basename(rest[idx]), rest[idx + 1:], env_vars, False
+    return interp, rest, {}, False
 
 
 def _shell_args_enable_startup_files(interp: str, args: list[str]) -> bool:
@@ -9663,6 +9675,7 @@ def _shell_args_enable_startup_files(interp: str, args: list[str]) -> bool:
                 "--rcs",
                 "--global-rcs",
                 "--globalrcs",
+                "--debug",
                 "--debugger",
             ):
                 return True
@@ -9940,7 +9953,11 @@ def _stage_has_unsafe_startup_env(
         return False
     raw_cmd_tok = tokens[idx][0]
     cmd_word = os.path.basename(raw_cmd_tok)
-    shebang_interp, shebang_args, shebang_env = _read_shebang_interpreter(raw_cmd_tok, cwd)
+    shebang_interp, shebang_args, shebang_env, shebang_unsafe = _read_shebang_interpreter(
+        raw_cmd_tok, cwd
+    )
+    if shebang_unsafe:
+        return True
     for k, v in shebang_env.items():
         if v and (k in _EXPLICIT_UNSAFE_STARTUP_ENV_VARS or k.startswith("BASH_FUNC_")):
             return True

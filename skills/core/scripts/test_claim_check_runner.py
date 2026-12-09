@@ -2382,10 +2382,13 @@ def test_r5_p1_2_pytest_ignores_stale_assertion_rewrite_pyc(tmp_path: Path) -> N
         tmp_path / "tests" / "test_rw_stale.py",
         "def test_live():\n    assert 1 == 1\n",
     )
-    # Run ordinary pytest once to create `__pycache__/test_rw_stale.*pytest*.pyc`.
+    # Run ordinary pytest once to create `__pycache__/test_rw_stale.*pytest*.pyc`
+    # (clear PYTHONDONTWRITEBYTECODE so seeding is deterministic under `-B`/no-pyc runners).
+    seed_env = {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"}
     r_seed = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", str(chk)],
         cwd=str(tmp_path),
+        env=seed_env,
         capture_output=True,
         text=True,
     )
