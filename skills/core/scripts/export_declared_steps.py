@@ -748,12 +748,12 @@ def _snakemake_steps(root: Path, hasher: Hasher, warnings: list[str]) -> list[di
         if not isinstance(body, dict) or body.get("incomplete") or output in incomplete \
                 or not isinstance(body.get("rule"), str):
             continue
-        # [R19-P2-2] Reject present-but-malformed/non-finite timing fields instead of coercing
-        # them to None (which would bypass mtime checks and overwrite previously recorded drift).
-        if body.get("starttime") is not None and _finite_float(body.get("starttime")) is None:
+        # [R19-P2-2 + R20-P2-1] Reject present-but-null/malformed/non-finite timing fields instead
+        # of coercing them to None (which would bypass mtime checks and erase recorded drift).
+        if "starttime" in body and _finite_float(body.get("starttime")) is None:
             warnings.append(f"malformed Snakemake starttime for {output}; skipped")
             continue
-        if body.get("endtime") is not None and _finite_float(body.get("endtime")) is None:
+        if "endtime" in body and _finite_float(body.get("endtime")) is None:
             warnings.append(f"malformed Snakemake endtime for {output}; skipped")
             continue
         rel, _ = _repo_path(root, "", output)
@@ -914,9 +914,18 @@ def _snakemake_rule_steps(old: list[dict[str, Any]], new: list[dict[str, Any]],
 
     def fresh_job(step: dict[str, Any]) -> bool:
         # Every output still as the job left it; one that is simply gone (a
-        # deleted `temp()` output) does not count against it.
-        statuses = {o.get("hash_status") for o in step.get("outputs") or []}
-        return bool(statuses & CURRENT) and statuses <= CURRENT | {"missing"}
+        # deleted `temp()` output) does not count against it. Also require a
+        # finite `expected_mtime` on every non-missing output (and reject jobs
+        # lacking `not_after_mtime` when inputs exist) so un-timed metadata
+        # never overwrites a previously recorded drifted step [R20-P2-1].
+        outs = [o for o in (step.get("outputs") or []) if isinstance(o, dict)]
+        statuses = {o.get("hash_status") for o in outs}
+        if not (bool(statuses & CURRENT) and statuses <= CURRENT | {"missing"}):
+            return False
+        for o in outs:
+            if o.get("hash_status") in CURRENT and _finite_float(o.get("expected_mtime")) is None:
+                return False
+        return True
 
     fresh = {key(s): s for s in new if fresh_job(s)}
     kept = [_reverify(hasher, s) for s in old if isinstance(s, dict) and key(s) not in fresh]

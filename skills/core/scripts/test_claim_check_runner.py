@@ -2668,3 +2668,109 @@ def test_r19_p2_4_xpass_only_pytest_run_fails_closed(tmp_path: Path) -> None:
     rec2 = ccr.run_claim_checks(c2, ledger2, root2, runner="pytest")
     assert rec2["status"] == "passed", rec2
     assert rec2["checks"][0]["passed_count"] == 1, rec2
+
+
+def test_r20_p2_2_pytest_ini_quoted_python_files_and_empty_pytest_ini_stops_fallback(
+    tmp_path: Path,
+) -> None:
+    """[R20-P2-2]
+    1. Quoted `python_files = "verify_*.py"` in `pytest.ini` strips quotes (like pytest) so
+       `runner="auto"` runs the configured failing test under pytest.
+    2. An empty `pytest.ini` stops pytest config discovery immediately instead of falling through
+       to `tox.ini`."""
+    repo1 = tmp_path / "r_quoted"
+    _write(repo1 / "pytest.ini", '[pytest]\npython_files = "verify_*.py"\n')
+    _write(repo1 / "checks" / "verify_quoted.py", "def test_bad():\n    assert False\n")
+    root1, ledger1, c1 = _basic_repo(repo1, checks=["checks/verify_quoted.py"])
+    rec1 = ccr.run_claim_checks(c1, ledger1, root1, runner="auto")
+    assert rec1["status"] == "failed", rec1
+    assert rec1["checks"][0]["runner"] == "pytest", rec1
+
+    repo2 = tmp_path / "r_empty_ini"
+    _write(repo2 / "pytest.ini", "")
+    _write(repo2 / "tox.ini", "[pytest]\npython_files = verify_*.py\n")
+    _write(repo2 / "checks" / "verify_plain.py", "assert 1 + 1 == 2\n")
+    root2, ledger2, c2 = _basic_repo(repo2, checks=["checks/verify_plain.py"])
+    rec2 = ccr.run_claim_checks(c2, ledger2, root2, runner="auto")
+    assert rec2["status"] == "passed", rec2
+    assert rec2["checks"][0]["runner"] == "python", rec2
+
+
+def test_r20_p2_3_duplicate_nodeid_xpass_and_isolated_python_launcher_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """[R20-P2-3]
+    1. A Python launcher using `-I` (which ignores `PYTHONPATH` / `sitecustomize.py`) running an
+       XPASS-only pytest file must still fail closed (`zero_tests_passed`).
+    2. Duplicate-nodeid XPASS reports must each be subtracted so two XPASS reports with the same
+       nodeid never leave a residual pass."""
+    repo1 = tmp_path / "r_iso"
+    _write(
+        repo1 / "tests" / "test_xp.py",
+        "import pytest\n\n@pytest.mark.xfail\ndef test_x():\n    assert True\n",
+    )
+    wrapper = _write(
+        tmp_path / "py_isolated.sh",
+        f"#!/bin/sh\nexec {sys.executable} -I \"$@\"\n",
+    )
+    wrapper.chmod(0o755)
+    root1, ledger1, c1 = _basic_repo(repo1, checks=["tests/test_xp.py"])
+    rec1 = ccr.run_claim_checks(c1, ledger1, root1, runner="pytest", python_exe=str(wrapper))
+    assert rec1["status"] == "failed", rec1
+    assert rec1["checks"][0]["passed_count"] == 0, rec1
+    assert rec1["checks"][0]["failure_reason"] == "zero_tests_passed", rec1
+
+    # Two XPASS reports with the same nodeid (via custom collector hook in conftest.py).
+    repo2 = tmp_path / "r_dup_xp"
+    _write(
+        repo2 / "tests" / "conftest.py",
+        "import pytest\n\n"
+        "def pytest_collection_modifyitems(items):\n"
+        "    if len(items) == 1:\n"
+        "        items.append(items[0])\n",
+    )
+    _write(
+        repo2 / "tests" / "test_dup_xp.py",
+        "import pytest\n\n@pytest.mark.xfail\ndef test_dup():\n    assert True\n",
+    )
+    root2, ledger2, c2 = _basic_repo(repo2, checks=["tests/test_dup_xp.py"])
+    rec2 = ccr.run_claim_checks(c2, ledger2, root2, runner="pytest")
+    assert rec2["status"] == "failed", rec2
+    assert rec2["checks"][0]["passed_count"] == 0, rec2
+    assert rec2["checks"][0]["failure_reason"] == "zero_tests_passed", rec2
+
+
+def test_r20_p2_4_pytest_config_and_conftest_edits_invalidate_prior_receipts(
+    tmp_path: Path,
+) -> None:
+    """[R20-P2-4] Changing `pytest.ini` (e.g. `python_functions` to collect a failing test) or
+    editing `conftest.py` must invalidate prior passing receipts in `required` mode."""
+    _write(tmp_path / "pytest.ini", "[pytest]\npython_functions = check_*\n")
+    _write(
+        tmp_path / "tests" / "test_cfg.py",
+        "def check_ok():\n    assert True\n\ndef verify_bad():\n    assert False\n",
+    )
+    root, ledger, c1 = _basic_repo(tmp_path, checks=["tests/test_cfg.py"])
+    rec = ccr.run_claim_checks(c1, ledger, root, runner="pytest")
+    assert rec["status"] == "passed", rec
+    eh1, ch1 = _eval_claim(ledger, root, "C1")
+    ev1 = ccr.evaluate_check_receipt(c1, rec, current_evidence_hash=eh1, check_hashes=ch1, mode="required")
+    assert ev1["status"] == "passed", ev1
+
+    # Edit `pytest.ini` to collect `verify_bad` -> prior receipt MUST become stale!
+    _write(tmp_path / "pytest.ini", "[pytest]\npython_functions = check_* verify_*\n")
+    eh2, ch2 = _eval_claim(ledger, root, "C1")
+    assert eh2 != eh1
+    ev2 = ccr.evaluate_check_receipt(c1, rec, current_evidence_hash=eh2, check_hashes=ch2, mode="required")
+    assert ev2["status"] == "stale" and ev2["blocking_reasons"], ev2
+    rec_fresh = ccr.run_claim_checks(c1, ledger, root, runner="pytest")
+    assert rec_fresh["status"] == "failed", rec_fresh
+
+    # Adding/editing `tests/conftest.py` also invalidates prior receipts!
+    _write(tmp_path / "pytest.ini", "[pytest]\npython_functions = check_*\n")
+    rec_ok2 = ccr.run_claim_checks(c1, ledger, root, runner="pytest")
+    assert rec_ok2["status"] == "passed", rec_ok2
+    _write(tmp_path / "tests" / "conftest.py", "# fixture change\n")
+    eh3, ch3 = _eval_claim(ledger, root, "C1")
+    ev3 = ccr.evaluate_check_receipt(c1, rec_ok2, current_evidence_hash=eh3, check_hashes=ch3, mode="required")
+    assert ev3["status"] == "stale" and ev3["blocking_reasons"], ev3

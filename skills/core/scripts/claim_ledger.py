@@ -1785,10 +1785,17 @@ def compute_claim_hash(
             up: up_ev.get(up) for up in sorted(set(claim.depends_on_claims))
         },
     }
-    # Omit `"checks"` and `"value_files"` when empty so existing ledgers without
-    # them keep byte-identical evidence_hash and cleared_hash values.
+    # Omit `"checks"`, `"check_configs"`, and `"value_files"` when empty so existing
+    # ledgers without them keep byte-identical evidence_hash and cleared_hash values.
     if check_hashes:
         evidence_payload["checks"] = check_hashes
+        check_cfg_hashes = (
+            claim_check_runner.collect_pytest_config_hashes(claim, repo_root, file_cache=file_cache)
+            if hasattr(claim_check_runner, "collect_pytest_config_hashes")
+            else {}
+        )
+        if check_cfg_hashes:
+            evidence_payload["check_configs"] = check_cfg_hashes
     if value_file_hashes:
         evidence_payload["value_files"] = value_file_hashes
     evidence_hash = _sha256_text(_canonical_json(evidence_payload))

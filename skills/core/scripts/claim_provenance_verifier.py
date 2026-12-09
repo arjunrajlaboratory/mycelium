@@ -2570,6 +2570,14 @@ def _split_shell_stages_quote_aware(cmd: str) -> list[str]:
         c = cmd[i]
         if quote is None:
             if c == "\\" and i + 1 < n:
+                # [R20-P3-1] POSIX line continuation `\<newline>` is deleted before tokenization,
+                # preserving `at_word_start` so `cmd \\\n# comment` keeps `#` at word start.
+                if cmd[i + 1] == "\n":
+                    i += 2
+                    continue
+                if cmd[i + 1] == "\r" and i + 2 < n and cmd[i + 2] == "\n":
+                    i += 3
+                    continue
                 buf.append(c)
                 buf.append(cmd[i + 1])
                 at_word_start = False
@@ -3328,10 +3336,12 @@ def _snakemake_export_superseded_by_observed(
     obs_mtime = obs_mtime_ns / 1_000_000_000.0
     if obs_mtime <= exp_f + eds._MTIME_SLACK:
         return False
-    # [R19-P2-1] Enforce strict half-open upper bound `< obs_hi` for whole-second observations
-    # (`00:00:10Z` excludes `00:00:11.000Z`) and `<= obs_hi + slack` for fractional observations.
+    # [R19-P2-1 + R20-P3-2] Enforce strict half-open upper bound `< obs_hi` in exact integer
+    # nanoseconds for whole-second observations (`00:00:10Z` accepts `10.999999999Z` without float
+    # rounding and excludes `11.000000000Z`), and `<= obs_hi + slack` for fractional observations.
     if is_whole_sec:
-        if obs_mtime >= obs_hi:
+        obs_hi_ns = int(round(obs_hi)) * 1_000_000_000
+        if obs_mtime_ns >= obs_hi_ns:
             return False
     elif obs_mtime > obs_hi + eds._MTIME_SLACK:
         return False

@@ -9459,6 +9459,10 @@ _EXPLICIT_UNSAFE_STARTUP_ENV_VARS = frozenset({
     "SHELLOPTS",
     "IFS",
     "FPATH",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONUSERBASE",
+    "PYTHONEXECUTABLE",
     "PYTHONSTARTUP",
     "PYTHONINSPECT",
     "R_PROFILE",
@@ -9469,6 +9473,15 @@ _EXPLICIT_UNSAFE_STARTUP_ENV_VARS = frozenset({
     "DYLD_INSERT_LIBRARIES",
     "DYLD_LIBRARY_PATH",
 })
+_PYTHON_STARTUP_ENV_VARS = (
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONUSERBASE",
+    "PYTHONEXECUTABLE",
+    "PYTHONSTARTUP",
+    "PYTHONINSPECT",
+)
+_PYTHON_INTERP_RE = re.compile(r"^(?:python|pypy)(?:\d+(?:\.\d+)*)?(?:\.exe)?$", re.IGNORECASE)
 _SHELL_STARTUP_ENV_BY_CMD: dict[str, tuple[str, ...]] = {
     "bash": ("BASH_ENV", "ENV", "BASHOPTS", "SHELLOPTS", "CDPATH"),
     "sh": ("ENV", "BASH_ENV", "SHELLOPTS", "CDPATH"),
@@ -9656,7 +9669,69 @@ def _read_shebang_interpreter(
 
 
 def _shell_args_enable_startup_files(interp: str, args: list[str]) -> bool:
-    """Return True if shell options before the script operand enable interactive/login/rc startup."""
+    """Return True if interpreter options before the script operand allow startup files to run.
+
+    Covers POSIX/bash/zsh shells (interactive/login/rcfile flags, and `zsh` without `-f`),
+    `R`/`Rscript` (which automatically source `.Rprofile`/`.Renviron` unless `--vanilla` or
+    all of `--no-init-file`, `--no-environ`, `--no-site-file` are passed), and Python `-i`
+    [R15-P1-1, R20-P1-1].
+    """
+    if interp in ("R", "Rscript"):
+        has_vanilla = False
+        has_no_init = False
+        has_no_environ = False
+        has_no_site = False
+        idx = 0
+        while idx < len(args):
+            arg = args[idx]
+            if arg == "--":
+                break
+            if arg in ("-f", "-e", "--file") and idx + 1 < len(args):
+                # `-f <script>` or `-e <expr>`: stop collecting startup options at the script/expr.
+                break
+            if arg.startswith("--file="):
+                break
+            if arg == "--vanilla":
+                has_vanilla = True
+                idx += 1
+                continue
+            if arg == "--no-init-file":
+                has_no_init = True
+                idx += 1
+                continue
+            if arg == "--no-environ":
+                has_no_environ = True
+                idx += 1
+                continue
+            if arg == "--no-site-file":
+                has_no_site = True
+                idx += 1
+                continue
+            if arg in ("--restore", "--restore-data", "--init-file") or arg.startswith("--init-file="):
+                return True
+            if arg.startswith("-"):
+                idx += 1
+                continue
+            break
+        return not (has_vanilla or (has_no_init and has_no_environ and has_no_site))
+
+    if _PYTHON_INTERP_RE.match(interp):
+        idx = 0
+        while idx < len(args):
+            arg = args[idx]
+            if arg in ("--", "-"):
+                break
+            if arg in ("-W", "-X", "-Q", "--check-hash-based-pycs") and idx + 1 < len(args):
+                idx += 2
+                continue
+            if arg.startswith("-") and not arg.startswith("--") and "i" in arg[1:]:
+                return True
+            if arg.startswith("-"):
+                idx += 1
+                continue
+            break
+        return False
+
     if interp not in ("bash", "sh", "dash", "ksh", "zsh"):
         return False
     zsh_no_rcs = False
@@ -10021,11 +10096,19 @@ def _stage_has_unsafe_startup_env(
         for var in _SHELL_STARTUP_ENV_BY_CMD.get(interp, ()):
             if _active(var):
                 return True
-    # Direct executable scripts whose shebang could not be read: check R/CDPATH/ZDOTDIR conservatively
-    # when filename suggests those interpreters.
+        if _PYTHON_INTERP_RE.match(interp):
+            for var in _PYTHON_STARTUP_ENV_VARS:
+                if _active(var):
+                    return True
+    # Direct executable scripts whose shebang could not be read: check R/Python/CDPATH/ZDOTDIR
+    # conservatively when filename suggests those interpreters.
     low_cmd = cmd_word.lower()
     if low_cmd.endswith(".zsh") and _active("ZDOTDIR"):
         return True
+    if low_cmd.endswith(".py"):
+        for var in _PYTHON_STARTUP_ENV_VARS:
+            if _active(var):
+                return True
     if low_cmd.endswith(".r"):
         for var in ("R_PROFILE", "R_PROFILE_USER", "R_ENVIRON", "R_ENVIRON_USER"):
             if _active(var):

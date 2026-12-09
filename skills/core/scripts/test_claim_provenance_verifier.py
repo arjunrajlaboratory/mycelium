@@ -7040,6 +7040,14 @@ def test_r19_p1_1_and_p3_2_launcher_wrappers_and_all_empty_path_positions(
         repo, "c_uv_envf", f"uv run --env-file {alt}/e.env bash ./produce.sh",
         lambda: write_file(repo, "outputs/r19_uvenvf.csv", "4\n"),
     )
+    _run_real_observed_call(
+        repo, "c_conda_run", "conda run -n bio bash ./produce.sh",
+        lambda: write_file(repo, "outputs/r19_conda.csv", "4b\n"),
+    )
+    _run_real_observed_call(
+        repo, "c_poetry_run", "poetry run bash ./produce.sh",
+        lambda: write_file(repo, "outputs/r19_poetry.csv", "4c\n"),
+    )
 
     # 2. Trailing and interior empty `PATH` segments.
     orig_path = os.environ.get("PATH", "/usr/bin:/bin")
@@ -7059,7 +7067,10 @@ def test_r19_p1_1_and_p3_2_launcher_wrappers_and_all_empty_path_positions(
         repo / "events.tmp", "sess_r19_env", str(repo), repo / ".mycelium" / "io" / "obs"
     )
     by_obs = {act.get("observation_id"): act for act in manifest["actions"]}
-    cids = ("c_uv_wd", "c_uv_ef", "c_uv_dir", "c_uv_envf", "c_trail_colon", "c_mid_colon")
+    cids = (
+        "c_uv_wd", "c_uv_ef", "c_uv_dir", "c_uv_envf",
+        "c_conda_run", "c_poetry_run", "c_trail_colon", "c_mid_colon",
+    )
     for cid in cids:
         act = by_obs[f"claude:{cid}"]
         assert act.get("script_sha256_origin") != "pre-run-proven", act
@@ -7073,13 +7084,15 @@ def test_r19_p1_1_and_p3_2_launcher_wrappers_and_all_empty_path_positions(
         claims=[
             cl.Claim(id="C_WD", title="uv wd", scripts=["produce.sh"], tables=["outputs/r19_uvwd.csv"]),
             cl.Claim(id="C_EF", title="uv ef", scripts=["produce.sh"], tables=["outputs/r19_uvef.csv"]),
-            cl.Claim(id="C_DIR", title="uv dir", scripts=["produce.sh"], tables=["outputs/r19_uvdir.csv"]),
+            cl.Claim(id="C_DIR", title="uv dir", scripts=["sub/produce.sh"], tables=["outputs/r19_uvdir.csv"]),
             cl.Claim(id="C_ENVF", title="uv envf", scripts=["produce.sh"], tables=["outputs/r19_uvenvf.csv"]),
+            cl.Claim(id="C_CONDA", title="conda run", scripts=["produce.sh"], tables=["outputs/r19_conda.csv"]),
+            cl.Claim(id="C_POETRY", title="poetry run", scripts=["produce.sh"], tables=["outputs/r19_poetry.csv"]),
             cl.Claim(id="C_TC", title="trail colon", scripts=["produce.sh"], tables=["outputs/r19_tc.csv"]),
             cl.Claim(id="C_MC", title="mid colon", scripts=["produce.sh"], tables=["outputs/r19_mc.csv"]),
         ]
     )
-    for cid in ("C_WD", "C_EF", "C_DIR", "C_ENVF", "C_TC", "C_MC"):
+    for cid in ("C_WD", "C_EF", "C_DIR", "C_ENVF", "C_CONDA", "C_POETRY", "C_TC", "C_MC"):
         _assert_unverified_three_modes(ledger, repo, cid, "compound_or_unisolated_shell_call")
 
 
@@ -7189,6 +7202,216 @@ def test_r19_p2_1_p2_2_and_p3_1_window_endpoint_malformed_endtime_and_comments(
                 "endtime": 10**400,
                 "input": ["analysis/ef/data/r19_in.csv"],
                 "input_checksums": {"analysis/ef/data/r19_in.csv": f"sha256:{in_sha}"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    eds.export(repo, "snakemake")
+    _assert_contradiction_three_modes(ledger, repo, "C1", "declared_output_drifted")
+
+
+def test_r20_p1_1_r_without_vanilla_and_python_startup_env_withhold_proof(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R20-P1-1]
+    1. `Rscript ./noop.R` without `--vanilla` (which sources `.Rprofile`/`.Renviron`) must withhold
+       `pre-run-proven` and `single-stage`, while `Rscript --vanilla ./noop.R` passes `strict`.
+    2. `PYTHONPATH` (explicit or inherited) and `PYTHONUSERBASE` (inherited) on Python runs can
+       load `sitecustomize.py`/`usercustomize.py` and must withhold `pre-run-proven` and
+       `single-stage`, while clean `python3 ./noop.py` passes `strict`."""
+    import time
+
+    write_file(repo, "noop.R", "cat('ok\\n')\n")
+    write_file(repo, "noop.py", "print('ok')\n")
+    (repo / "outputs").mkdir(parents=True, exist_ok=True)
+    time.sleep(0.05)
+
+    _run_real_observed_call(
+        repo, "c_r_plain", "Rscript ./noop.R",
+        lambda: write_file(repo, "outputs/r20_r_plain.csv", "1\n"),
+    )
+    _run_real_observed_call(
+        repo, "c_r_vanilla", "Rscript --vanilla ./noop.R",
+        lambda: write_file(repo, "outputs/r20_r_van.csv", "2\n"),
+    )
+    _run_real_observed_call(
+        repo, "c_py_exp_pp", "PYTHONPATH=. python3 ./noop.py",
+        lambda: write_file(repo, "outputs/r20_py_exp.csv", "3\n"),
+    )
+    monkeypatch.setenv("PYTHONPATH", str(repo))
+    _run_real_observed_call(
+        repo, "c_py_inh_pp", "python3 ./noop.py",
+        lambda: write_file(repo, "outputs/r20_py_inh.csv", "4\n"),
+    )
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    monkeypatch.setenv("PYTHONUSERBASE", str(repo))
+    _run_real_observed_call(
+        repo, "c_py_ub", "python3 ./noop.py",
+        lambda: write_file(repo, "outputs/r20_py_ub.csv", "5\n"),
+    )
+    monkeypatch.delenv("PYTHONUSERBASE", raising=False)
+    _run_real_observed_call(
+        repo, "c_py_clean", "python3 ./noop.py",
+        lambda: write_file(repo, "outputs/r20_py_ok.csv", "6\n"),
+    )
+
+    manifest = stop.extract(
+        repo / "events.tmp", "sess_r20_interp", str(repo), repo / ".mycelium" / "io" / "obs"
+    )
+    by_obs = {act.get("observation_id"): act for act in manifest["actions"]}
+    for cid in ("c_r_plain", "c_py_exp_pp", "c_py_inh_pp", "c_py_ub"):
+        act = by_obs[f"claude:{cid}"]
+        assert act.get("script_sha256_origin") != "pre-run-proven", act
+        assert act.get("call_isolation") == "unisolated", act
+    for cid in ("c_r_vanilla", "c_py_clean"):
+        act = by_obs[f"claude:{cid}"]
+        assert act.get("script_sha256_origin") == "pre-run-proven", act
+        assert act.get("call_isolation") == "single-stage", act
+
+    (repo / ".living" / "log" / "data-lineage").mkdir(parents=True, exist_ok=True)
+    stop.write_manifest_atomic(
+        repo / ".living" / "log" / "data-lineage" / "sess_r20_interp.json", manifest
+    )
+    ledger = cl.ClaimLedger(
+        claims=[
+            cl.Claim(id="C_RP", title="R plain", scripts=["noop.R"], tables=["outputs/r20_r_plain.csv"]),
+            cl.Claim(id="C_RV", title="R vanilla", scripts=["noop.R"], tables=["outputs/r20_r_van.csv"]),
+            cl.Claim(id="C_PE", title="py exp pp", scripts=["noop.py"], tables=["outputs/r20_py_exp.csv"]),
+            cl.Claim(id="C_PI", title="py inh pp", scripts=["noop.py"], tables=["outputs/r20_py_inh.csv"]),
+            cl.Claim(id="C_PU", title="py ub", scripts=["noop.py"], tables=["outputs/r20_py_ub.csv"]),
+            cl.Claim(id="C_PO", title="py ok", scripts=["noop.py"], tables=["outputs/r20_py_ok.csv"]),
+        ]
+    )
+    for cid in ("C_RP", "C_PE", "C_PI", "C_PU"):
+        _assert_unverified_three_modes(ledger, repo, cid, "compound_or_unisolated_shell_call")
+    res_ok = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    for cid in ("C_RV", "C_PO"):
+        assert res_ok["claims"][cid]["status"] == "verified", res_ok["claims"][cid]
+
+
+def test_r20_p2_1_p3_1_and_p3_2_null_timestamps_line_continuation_and_ns_window(
+    repo: Path,
+) -> None:
+    """[R20-P2-1, R20-P3-1, R20-P3-2]
+    1. Explicit `starttime: null` and `endtime: null` in `.snakemake/metadata` must be skipped on
+       re-export so they never erase previously recorded input or output drift.
+    2. Line continuation `\\<newline>` before `# old backend; snakemake` keeps `#` at word start.
+    3. Whole-second `observed_at` (`00:00:10Z`) uses exact integer nanoseconds so `10.999999999Z`
+       (1 ns inside the window) is accepted while `11.000000000Z` is excluded."""
+    import base64
+
+    # 2. [R20-P3-1] Backslash-newline line continuation before comment.
+    assert cpv._bash_cmd_invokes_snakemake("python3 analyze.py \\\n# old backend; snakemake") is False
+
+    in_path, in_sha = write_file(repo, "analysis/ef/data/r20_in.csv", "a\n1\n")
+    out_path, out_sha = write_file(repo, "analysis/ef/outputs/r20_out.csv", "y\n2\n")
+    _, sf_sha = write_file(repo, "Snakefile", "rule fit:\n  output: 'analysis/ef/outputs/r20_out.csv'\n")
+    t_start = 1796428805.0
+    t_end = 1796428810.20
+    os.utime(in_path, (t_start - 5.0, t_start - 5.0))
+    os.utime(out_path, (t_end, t_end))
+
+    meta_dir = repo / ".snakemake" / "metadata"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    enc = base64.urlsafe_b64encode(b"analysis/ef/outputs/r20_out.csv").decode().rstrip("=")
+    (meta_dir / enc).write_text(
+        json.dumps(
+            {
+                "rule": "fit",
+                "snakefile": "Snakefile",
+                "starttime": t_start,
+                "endtime": t_end,
+                "input": ["analysis/ef/data/r20_in.csv"],
+                "input_checksums": {"analysis/ef/data/r20_in.csv": f"sha256:{in_sha}"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    eds.export(repo, "snakemake")
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="R20 smk", scripts=["Snakefile"], tables=["analysis/ef/outputs/r20_out.csv"])]
+    )
+
+    # 3. [R20-P3-2] 1 ns inside `[10.0, 11.0)` (`1796428810_999_999_999` ns) MUST supersede!
+    write_file(repo, "analysis/ef/data/r20_in.csv", "a\nNEW\n")
+    ns_inside = 1796428810_999_999_999
+    os.utime(out_path, ns=(ns_inside, ns_inside))
+    st_in = out_path.stat()
+    if st_in.st_mtime_ns == ns_inside:
+        write_store(
+            repo,
+            [
+                make_obs(
+                    repo,
+                    "c_ns_in",
+                    created=[("analysis/ef/outputs/r20_out.csv", out_sha)],
+                    pre=1,
+                    post=2,
+                    observed_at="2026-12-05T00:00:10Z",
+                    identity_by_path={
+                        "analysis/ef/outputs/r20_out.csv": {
+                            "size": st_in.st_size,
+                            "mtime_ns": st_in.st_mtime_ns,
+                            "ctime_ns": st_in.st_ctime_ns,
+                            "ino": st_in.st_ino,
+                            "dev": st_in.st_dev,
+                        }
+                    },
+                )
+            ],
+        )
+        write_manifest(
+            repo,
+            "sess_r20_ns",
+            actions=[
+                make_action(
+                    repo,
+                    "e_ns_in",
+                    "c_ns_in",
+                    script="Snakefile",
+                    script_sha256=sf_sha,
+                    script_sha256_origin="pre-run-proven",
+                    bash_cmd="snakemake -s Snakefile --cores 1",
+                )
+            ],
+        )
+        res_ns = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+        assert res_ns["claims"]["C1"]["status"] == "verified", res_ns
+
+    # 1. [R20-P2-1] Explicit `starttime: null` and `endtime: null` must NOT erase recorded drift!
+    for p in (repo / ".mycelium" / "io" / "obs").rglob("*.ndjson"):
+        p.unlink()
+    for p in (repo / ".living" / "log" / "data-lineage").glob("*.json"):
+        p.unlink()
+    # (a) Input drifted -> re-export with `starttime: null` preserves `declared_input_drifted`!
+    os.utime(out_path, (t_end, t_end))
+    (meta_dir / enc).write_text(
+        json.dumps(
+            {
+                "rule": "fit",
+                "snakefile": "Snakefile",
+                "starttime": None,
+                "endtime": t_end,
+                "input": ["analysis/ef/data/r20_in.csv"],
+                "input_checksums": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    eds.export(repo, "snakemake")
+    _assert_contradiction_three_modes(ledger, repo, "C1", "declared_input_drifted")
+
+    # (b) Output drifted -> re-export with `endtime: null` preserves `declared_output_drifted`!
+    write_file(repo, "analysis/ef/outputs/r20_out.csv", "y\nREPLACED\n")
+    (meta_dir / enc).write_text(
+        json.dumps(
+            {
+                "rule": "fit",
+                "snakefile": "Snakefile",
+                "starttime": t_start,
+                "endtime": None,
+                "input": ["analysis/ef/data/r20_in.csv"],
+                "input_checksums": {},
             }
         ),
         encoding="utf-8",
