@@ -9,6 +9,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Claim-ledger executable check receipts & mechanical provenance verification
+  (`claim_check_runner.py`, `claim_provenance_verifier.py`, `claim_ledger.py`,
+  `validate_structure.py`, `claim-ledger.md`).** Adds opt-in, zero-DSL
+  snapshot-bound verification on top of Mycelium's existing `depends_on.checks`,
+  `lineage_index.py`, `.living/log/declared-steps/`, and `check_report_values.py`
+  while keeping existing `mycelium-claims/0.1` ledgers 100% backwards compatible:
+  - **Snapshot-bound execution receipts (`claim_ledger.py run-checks`):** Runs
+    ordinary project-native `depends_on.checks` (`pytest`, `unittest`, `.py`,
+    `.R`) without `shell=True`, isolated temp pytest cache, and
+    `PYTHONDONTWRITEBYTECODE=1`, writing `mycelium-check-receipt/0.1` receipts
+    under `check_receipts` bound to `evidence_hash` and `evidence_hash_after`.
+    Fails closed on artifact mutation during check execution (`mutated`),
+    zero-collected/all-skipped tests, timeouts, and forged/partial receipts.
+    Opt-in `verification.check_receipts` (`advisory` default vs `required`,
+    ledger or per-claim) blocks clearance and crystallization immediately on any
+    current-snapshot failure or artifact mutation, and requires fresh passing
+    receipts under `required`.
+  - **Read-only mechanical table provenance & report-value binding
+    (`claim_ledger.py verify`):** Evaluates every claim's `tables` and linked
+    `numbers.json`/`.manifest.json` values (`depends_on.value_files` or
+    auto-discovered value files) without writing `.mycelium/` cache files,
+    strictly separating `verified` (sole isolated observed write with matching
+    `script_sha256` or tool-verified Snakemake/DVC `matches-run`, plus fresh
+    linked values), `unverified` (incomplete/lossy observations, unattributed
+    shell calls, overlaps, missing `script_sha256`, `declared-at-export`), and
+    `contradiction` (proven drift: `stale-value`, `changed-outside-record`,
+    undeclared sole observed producer, `producer_script_drifted`, direct
+    file-edit overwrite, drifted declared workflow output/input). Opt-in
+    `verification.provenance` (`advisory` default, `no-contradictions` blocking
+    only proven contradictions while flagging `unverified`, or `strict` requiring
+    full mechanical proof) integrates into `check`, `ingest-review --clear`,
+    `gate-crystallize`, `plan-review`, `verify`, and `validate_structure.py`.
+
 - **Claim-ledger kernel hardening (`claim_ledger.py`, `validate_structure.py`,
   `claim-ledger.md`).** Tightens three enforcement and dependency-coverage
   boundaries while preserving 100% hash backwards compatibility with existing
