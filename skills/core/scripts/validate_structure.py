@@ -440,6 +440,23 @@ def check_claim_ledger(target_dir: Path, result: ValidationResult):
                     f"automated/agent identity {a.accepted_by!r}; a human must re-sign it "
                     "with claim_ledger.py accept-assumption --by"
                 )
+        for f in claim.findings:
+            if f.waived_by and not claim_ledger.is_human_signer(f.waived_by):
+                result.error(
+                    f".living/claims.json: claim {claim.id} finding {f.id} hygiene waiver is signed by "
+                    f"automated/agent identity {f.waived_by!r}; a human must re-sign it "
+                    "with claim_ledger.py ingest-review --waive-hygiene-by"
+                )
+    for item in ledger.hygiene_todos:
+        if not isinstance(item, dict) or "waived_by" not in item or item.get("waived_by") in (None, ""):
+            continue
+        waived_by = item.get("waived_by")
+        if not isinstance(waived_by, str) or not claim_ledger.is_human_signer(waived_by):
+            result.error(
+                f".living/claims.json: hygiene_todos finding {item.get('id', '?')} waiver is signed by "
+                f"invalid or automated/agent identity {waived_by!r}; a human must re-sign it "
+                "with claim_ledger.py ingest-review --waive-hygiene-by"
+            )
 
     open_asserted = [
         cid for cid in ev.topo_order
@@ -460,6 +477,16 @@ def check_claim_ledger(target_dir: Path, result: ValidationResult):
         untracked = ", ".join(cw["untracked_conclusions"])
         result.warning(
             f".living/claims.json does not cover conclusion(s) [{untracked}] in {cw['report']}"
+        )
+    if ev.dependency_warnings:
+        result.warning(
+            f".living/claims.json has {len(ev.dependency_warnings)} undeclared local dependency warning(s); "
+            "run claim_ledger.py check to review missing edges."
+        )
+    if ev.lineage_warnings:
+        result.warning(
+            f".living/claims.json noted {len(ev.lineage_warnings)} data-lineage gap warning(s); "
+            "run claim_ledger.py check to inspect."
         )
 
 
