@@ -5837,3 +5837,510 @@ def test_r14_p2_3_and_p2_4_snakemake_timing_bounds_and_ambiguous_null_workflow_f
         claims=[cl.Claim(id="C_B", title="b/Snakefile", scripts=["b/Snakefile"], tables=["analysis/ef/outputs/smk_t.csv"])]
     )
     _assert_unverified_three_modes(ledger_b, repo, "C_B", "ambiguous_workflow_step_drifted")
+
+
+def test_r15_p1_1_interactive_login_shell_flags_and_outer_bashenv_launch_layer(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R15-P1-1] Interactive/login/rcfile shell flags (`bash -i`, `bash -l`, `bash -euo posix`,
+    `exec -l`, `exec -a -bash`, `zsh` without `-f`) and outer-shell `BASH_ENV` (even with inner
+    `env -u BASH_ENV`) must withhold BOTH `pre-run-proven` and `single-stage`, while options AFTER
+    the script operand (`bash ./produce.sh -i data.csv`), `bash -eo pipefail`, and `zsh -f` stay clean."""
+    import time
+
+    # Ensure ambient macOS `FPATH`/`ZDOTDIR` doesn't mask testing `-f` vs plain `zsh`.
+    monkeypatch.delenv("FPATH", raising=False)
+    monkeypatch.delenv("ZDOTDIR", raising=False)
+    prod = repo / "produce.sh"
+    write_file(repo, "produce.sh", "#!/usr/bin/env bash\necho ok\n")
+    prod.chmod(0o755)
+    write_file(repo, "setup.sh", "echo startup\n")
+    (repo / "outputs").mkdir(parents=True, exist_ok=True)
+    time.sleep(0.05)
+
+    unsafe_cases = [
+        ("c_bash_i", "C_BI", "bash -i ./produce.sh", "outputs/r15_bi.csv"),
+        ("c_bash_l", "C_BL", "bash -l ./produce.sh", "outputs/r15_bl.csv"),
+        ("c_bash_posix", "C_BP", "bash -euo posix ./produce.sh", "outputs/r15_bp.csv"),
+        ("c_exec_l", "C_EL", "exec -l bash ./produce.sh", "outputs/r15_el.csv"),
+        ("c_exec_adash", "C_EA", "exec -a -bash bash ./produce.sh", "outputs/r15_ea.csv"),
+        ("c_zsh_plain", "C_ZP", "zsh ./produce.sh", "outputs/r15_zp.csv"),
+    ]
+    for idx, (cid, _claim_id, cmd, out_rel) in enumerate(unsafe_cases):
+        _run_real_observed_call(
+            repo, cid, cmd, lambda p=out_rel, v=idx: write_file(repo, p, f"u,{v}\n")
+        )
+
+    # Inherited outer `BASH_ENV` + inner `env -u BASH_ENV`: outer shell already sourced `BASH_ENV`!
+    monkeypatch.setenv("BASH_ENV", str(repo / "setup.sh"))
+    _run_real_observed_call(
+        repo,
+        "c_outer_bashenv",
+        "env -u BASH_ENV bash ./produce.sh",
+        lambda: write_file(repo, "outputs/r15_outer.csv", "outer,1\n"),
+    )
+    monkeypatch.delenv("BASH_ENV", raising=False)
+
+    # Safe controls: `-i` AFTER script operand, `-eo pipefail`, and `zsh -f`.
+    safe_cases = [
+        ("c_post_arg_i", "C_POST", "bash ./produce.sh -i data.csv", "outputs/r15_post.csv"),
+        ("c_pipefail", "C_PF", "bash -eo pipefail ./produce.sh", "outputs/r15_pf.csv"),
+        ("c_zsh_f", "C_ZF", "zsh -f ./produce.sh", "outputs/r15_zf.csv"),
+    ]
+    for idx, (cid, _claim_id, cmd, out_rel) in enumerate(safe_cases):
+        _run_real_observed_call(
+            repo, cid, cmd, lambda p=out_rel, v=idx: write_file(repo, p, f"s,{v}\n")
+        )
+
+    manifest = stop.extract(
+        repo / "events.tmp", "sess_r15_p1", str(repo), repo / ".mycelium" / "io" / "obs"
+    )
+    by_obs = {act.get("observation_id"): act for act in manifest["actions"]}
+    for cid, _claim_id, _cmd, _out_rel in unsafe_cases + [
+        ("c_outer_bashenv", "C_OUTER", "", "outputs/r15_outer.csv")
+    ]:
+        act = by_obs[f"claude:{cid}"]
+        assert act.get("script_sha256_origin") != "pre-run-proven", act
+        assert act.get("call_isolation") == "unisolated", act
+
+    for cid, _claim_id, _cmd, _out_rel in safe_cases:
+        act = by_obs[f"claude:{cid}"]
+        assert act.get("script_sha256_origin") == "pre-run-proven", act
+        assert act.get("call_isolation") == "single-stage", act
+
+    (repo / ".living" / "log" / "data-lineage").mkdir(parents=True, exist_ok=True)
+    stop.write_manifest_atomic(
+        repo / ".living" / "log" / "data-lineage" / "sess_r15_p1.json", manifest
+    )
+    claims = [
+        cl.Claim(id=claim_id, title=claim_id, scripts=["produce.sh"], tables=[out_rel])
+        for _cid, claim_id, _cmd, out_rel in unsafe_cases
+    ] + [
+        cl.Claim(id="C_OUTER", title="outer bashenv", scripts=["produce.sh"], tables=["outputs/r15_outer.csv"])
+    ] + [
+        cl.Claim(id=claim_id, title=claim_id, scripts=["produce.sh"], tables=[out_rel])
+        for _cid, claim_id, _cmd, out_rel in safe_cases
+    ]
+    ledger = cl.ClaimLedger(claims=claims)
+    for _cid, claim_id, _cmd, _out_rel in unsafe_cases:
+        _assert_unverified_three_modes(ledger, repo, claim_id, "compound_or_unisolated_shell_call")
+    _assert_unverified_three_modes(ledger, repo, "C_OUTER", "compound_or_unisolated_shell_call")
+    res_strict = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    for _cid, claim_id, _cmd, _out_rel in safe_cases:
+        assert res_strict["claims"][claim_id]["status"] == "verified", res_strict["claims"][claim_id]
+
+
+def test_r15_p2_1_snakemake_output_touched_before_export_caught(repo: Path) -> None:
+    """[R15-P2-1] Running an observed `Snakefile`, touching its output without changing bytes,
+    and THEN exporting (`changed-since-run`) must report `declared_output_drifted` for an exact
+    workflow binding and `ambiguous_workflow_step_drifted` for `workflow_file: null`."""
+    import base64
+
+    out_path, out_sha = write_file(repo, "analysis/ef/outputs/smk_pre.csv", "y\n2\n")
+    _, sf_sha = write_file(repo, "Snakefile", "rule fit:\n  output: 'analysis/ef/outputs/smk_pre.csv'\n")
+    starttime = 1700000000.0
+    endtime = 1700000010.0
+    os.utime(out_path, (endtime, endtime))
+
+    # Observed Snakefile write captured at `endtime`.
+    write_store(
+        repo,
+        [make_obs(repo, "c_smk_pre", created=[("analysis/ef/outputs/smk_pre.csv", out_sha)], pre=1, post=2)],
+    )
+    write_manifest(
+        repo,
+        "sess_r15_p2_1",
+        actions=[
+            make_action(
+                repo,
+                "e_smk_pre",
+                "c_smk_pre",
+                script="Snakefile",
+                script_sha256=sf_sha,
+                script_sha256_origin="pre-run-proven",
+                bash_cmd="snakemake -s Snakefile --cores 1",
+            )
+        ],
+    )
+    # Touch output BEFORE exporting Snakemake metadata -> exporter emits `changed-since-run`!
+    os.utime(out_path, (endtime + 45.0, endtime + 45.0))
+    meta_dir = repo / ".snakemake" / "metadata"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    enc = base64.urlsafe_b64encode(b"analysis/ef/outputs/smk_pre.csv").decode().rstrip("=")
+
+    # 1. Exact workflow binding (`"snakefile": "Snakefile"`).
+    (meta_dir / enc).write_text(
+        json.dumps(
+            {
+                "rule": "fit",
+                "snakefile": "Snakefile",
+                "starttime": starttime,
+                "endtime": endtime,
+                "input": [],
+                "input_checksums": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    eds.export(repo, "snakemake")
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Touched before export", scripts=["Snakefile"], tables=["analysis/ef/outputs/smk_pre.csv"])]
+    )
+    _assert_contradiction_three_modes(ledger, repo, "C1", "declared_output_drifted")
+
+    # 2. Null workflow binding (`workflow_file: null`) — fresh export without prior bound record.
+    (repo / ".living" / "log" / "declared-steps" / "snakemake" / "fit.json").unlink()
+    (meta_dir / enc).write_text(
+        json.dumps(
+            {
+                "rule": "fit",
+                "starttime": starttime,
+                "endtime": endtime,
+                "input": [],
+                "input_checksums": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    eds.export(repo, "snakemake")
+    _assert_unverified_three_modes(ledger, repo, "C1", "ambiguous_workflow_step_drifted")
+
+
+def test_r15_p2_2_snakemake_newer_rerun_supersedes_export_while_backdated_does_not(
+    repo: Path,
+) -> None:
+    """[R15-P2-2]
+    1. Export a Snakemake run at T1, change an input, then observe a strictly newer declared rerun
+       at T2 > T1 writing the same output bytes -> NOT falsely contradicted by T1's inputs.
+    2. If an UNDECLARED script performs that strictly newer rerun at T2 > T1, still reports
+       `producer_script_undeclared` (contradiction).
+    3. An earlier observed write at T0 < T1 with disk mtime backdated to T0 is NOT exempted."""
+    import base64
+
+    in_path, in_sha = write_file(repo, "analysis/ef/data/in.csv", "x\n1\n")
+    out_path, out_sha = write_file(repo, "analysis/ef/outputs/smk_ord.csv", "y\n2\n")
+    _, sf_sha = write_file(repo, "Snakefile", "rule fit:\n  output: 'analysis/ef/outputs/smk_ord.csv'\n")
+    _, rogue_sha = write_file(repo, "rogue.py", "print('rogue')\n")
+
+    t0 = 1700000000.0
+    t1_start = 1700000100.0
+    t1_end = 1700000110.0
+    t2 = 1700000200.0
+    os.utime(in_path, (t1_start - 5.0, t1_start - 5.0))
+    os.utime(out_path, (t1_end, t1_end))
+
+    meta_dir = repo / ".snakemake" / "metadata"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    enc = base64.urlsafe_b64encode(b"analysis/ef/outputs/smk_ord.csv").decode().rstrip("=")
+    (meta_dir / enc).write_text(
+        json.dumps(
+            {
+                "rule": "fit",
+                "snakefile": "Snakefile",
+                "starttime": t1_start,
+                "endtime": t1_end,
+                "input": ["analysis/ef/data/in.csv"],
+                "input_checksums": {"analysis/ef/data/in.csv": f"sha256:{in_sha}"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    eds.export(repo, "snakemake")
+
+    # 1. Change input, then observe a strictly newer declared Snakefile rerun at T2 > T1_end.
+    write_file(repo, "analysis/ef/data/in.csv", "x\nNEW\n")
+    os.utime(out_path, (t2, t2))
+    st_t2 = out_path.stat()
+    write_store(
+        repo,
+        [
+            make_obs(
+                repo,
+                "c_t2",
+                created=[("analysis/ef/outputs/smk_ord.csv", out_sha)],
+                pre=1,
+                post=2,
+                identity_by_path={
+                    "analysis/ef/outputs/smk_ord.csv": {
+                        "size": st_t2.st_size,
+                        "mtime_ns": st_t2.st_mtime_ns,
+                        "ctime_ns": st_t2.st_ctime_ns,
+                        "ino": st_t2.st_ino,
+                        "dev": st_t2.st_dev,
+                    }
+                },
+            )
+        ],
+    )
+    write_manifest(
+        repo,
+        "sess_r15_ord",
+        actions=[
+            make_action(
+                repo,
+                "e_t2",
+                "c_t2",
+                script="Snakefile",
+                script_sha256=sf_sha,
+                script_sha256_origin="pre-run-proven",
+                bash_cmd="snakemake -s Snakefile --cores 1",
+            )
+        ],
+    )
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Newer rerun", scripts=["Snakefile"], tables=["analysis/ef/outputs/smk_ord.csv"])]
+    )
+    res_new = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_new["claims"]["C1"]["status"] == "verified", res_new
+    assert res_new["claims"]["C1"]["tables"][0]["code"] == "observed_sole_script_verified"
+
+    # 2. Strictly newer rerun by an UNDECLARED script must still contradict (`producer_script_undeclared`).
+    write_manifest(
+        repo,
+        "sess_r15_ord",
+        actions=[
+            make_action(
+                repo,
+                "e_t2_rogue",
+                "c_t2",
+                script="rogue.py",
+                script_sha256=rogue_sha,
+                script_sha256_origin="pre-run-proven",
+                bash_cmd="python3 rogue.py",
+            )
+        ],
+    )
+    _assert_contradiction_three_modes(ledger, repo, "C1", "undeclared_observed_producer")
+
+    # 3. Earlier observed write at T0 < T1_end with disk mtime backdated to T0 must NOT be exempted!
+    os.utime(out_path, (t0, t0))
+    st_t0 = out_path.stat()
+    write_store(
+        repo,
+        [
+            make_obs(
+                repo,
+                "c_t0",
+                created=[("analysis/ef/outputs/smk_ord.csv", out_sha)],
+                pre=1,
+                post=2,
+                identity_by_path={
+                    "analysis/ef/outputs/smk_ord.csv": {
+                        "size": st_t0.st_size,
+                        "mtime_ns": st_t0.st_mtime_ns,
+                        "ctime_ns": st_t0.st_ctime_ns,
+                        "ino": st_t0.st_ino,
+                        "dev": st_t0.st_dev,
+                    }
+                },
+            )
+        ],
+    )
+    write_manifest(
+        repo,
+        "sess_r15_ord",
+        actions=[
+            make_action(
+                repo,
+                "e_t0",
+                "c_t0",
+                script="Snakefile",
+                script_sha256=sf_sha,
+                script_sha256_origin="pre-run-proven",
+                bash_cmd="snakemake -s Snakefile --cores 1",
+            )
+        ],
+    )
+    _assert_contradiction_three_modes(ledger, repo, "C1", "declared_output_drifted")
+
+
+def test_r15_p2_3_custom_snakefile_name_triggers_null_workflow_drift_check(repo: Path) -> None:
+    """[R15-P2-3] An observed `snakemake -s pipeline.workflow --cores 1` run (custom non-`.smk`
+    filename) paired with a matching `workflow_file: null` export whose input drifted must report
+    `ambiguous_workflow_step_drifted`, never `observed_sole_script_verified`."""
+    import base64
+
+    in_path, in_sha = write_file(repo, "analysis/ef/data/wf_in.csv", "a\n1\n")
+    out_path, out_sha = write_file(repo, "analysis/ef/outputs/wf_out.csv", "y\n2\n")
+    _, wf_sha = write_file(repo, "pipeline.workflow", "rule fit:\n  output: 'analysis/ef/outputs/wf_out.csv'\n")
+    starttime = 1700000000.0
+    endtime = 1700000010.0
+    os.utime(in_path, (starttime - 5.0, starttime - 5.0))
+    os.utime(out_path, (endtime, endtime))
+
+    meta_dir = repo / ".snakemake" / "metadata"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    enc = base64.urlsafe_b64encode(b"analysis/ef/outputs/wf_out.csv").decode().rstrip("=")
+    (meta_dir / enc).write_text(
+        json.dumps(
+            {
+                "rule": "fit",
+                "starttime": starttime,
+                "endtime": endtime,
+                "input": ["analysis/ef/data/wf_in.csv"],
+                "input_checksums": {"analysis/ef/data/wf_in.csv": f"sha256:{in_sha}"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    eds.export(repo, "snakemake")
+    write_store(
+        repo,
+        [make_obs(repo, "c_wf_custom", created=[("analysis/ef/outputs/wf_out.csv", out_sha)], pre=1, post=2)],
+    )
+    write_manifest(
+        repo,
+        "sess_r15_wf",
+        actions=[
+            make_action(
+                repo,
+                "e_wf_custom",
+                "c_wf_custom",
+                script="pipeline.workflow",
+                script_sha256=wf_sha,
+                script_sha256_origin="pre-run-proven",
+                bash_cmd="snakemake -s pipeline.workflow --cores 1",
+            )
+        ],
+    )
+    # Drift the declared input -> custom-named Snakefile must be recognized as Snakemake!
+    write_file(repo, "analysis/ef/data/wf_in.csv", "a\nDRIFTED\n")
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Custom Snakefile", scripts=["pipeline.workflow"], tables=["analysis/ef/outputs/wf_out.csv"])]
+    )
+    _assert_unverified_three_modes(ledger, repo, "C1", "ambiguous_workflow_step_drifted")
+
+
+def test_r15_p2_4_and_p2_5_root_cd_symlink_dot_and_fifo_shebang_nonblocking(repo: Path) -> None:
+    """[R15-P2-4 & R15-P2-5]
+    1. With symlink `again -> .`, `cd /repo/again/. && bash /repo/produce.sh` must withhold
+       `pre-run-proven` and `single-stage`, while `cd . && bash ./produce.sh` still verifies.
+    2. `_read_shebang_interpreter` on a FIFO returns `(None, [], {})` immediately without blocking."""
+    import time
+
+    prod = repo / "produce.sh"
+    write_file(repo, "produce.sh", "#!/usr/bin/env bash\necho ok\n")
+    prod.chmod(0o755)
+    (repo / "again").symlink_to(".")
+    (repo / "outputs").mkdir(parents=True, exist_ok=True)
+    time.sleep(0.05)
+
+    _run_real_observed_call(
+        repo,
+        "c_again_dot",
+        f"cd {repo}/again/. && bash {repo}/produce.sh",
+        lambda: write_file(repo, "outputs/r15_again.csv", "1\n"),
+    )
+    _run_real_observed_call(
+        repo,
+        "c_dot_ok",
+        "cd . && bash ./produce.sh",
+        lambda: write_file(repo, "outputs/r15_dot.csv", "2\n"),
+    )
+
+    manifest = stop.extract(
+        repo / "events.tmp", "sess_r15_cd", str(repo), repo / ".mycelium" / "io" / "obs"
+    )
+    by_obs = {act.get("observation_id"): act for act in manifest["actions"]}
+    assert by_obs["claude:c_again_dot"].get("script_sha256_origin") != "pre-run-proven", by_obs["claude:c_again_dot"]
+    assert by_obs["claude:c_again_dot"].get("call_isolation") == "unisolated", by_obs["claude:c_again_dot"]
+    assert by_obs["claude:c_dot_ok"].get("script_sha256_origin") == "pre-run-proven", by_obs["claude:c_dot_ok"]
+    assert by_obs["claude:c_dot_ok"].get("call_isolation") == "single-stage", by_obs["claude:c_dot_ok"]
+
+    (repo / ".living" / "log" / "data-lineage").mkdir(parents=True, exist_ok=True)
+    stop.write_manifest_atomic(
+        repo / ".living" / "log" / "data-lineage" / "sess_r15_cd.json", manifest
+    )
+    ledger = cl.ClaimLedger(
+        claims=[
+            cl.Claim(id="C_AGAIN", title="again dot", scripts=["produce.sh"], tables=["outputs/r15_again.csv"]),
+            cl.Claim(id="C_DOT", title="dot ok", scripts=["produce.sh"], tables=["outputs/r15_dot.csv"]),
+        ]
+    )
+    _assert_unverified_three_modes(ledger, repo, "C_AGAIN", "compound_or_unisolated_shell_call")
+    res_dot = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_dot["claims"]["C_DOT"]["status"] == "verified", res_dot["claims"]["C_DOT"]
+
+    # [R15-P2-5] Non-blocking descriptor fstat check on a FIFO must never hang!
+    if hasattr(os, "mkfifo"):
+        import extract_data_lineage_event as edle
+
+        fifo = repo / "fifo_script.sh"
+        os.mkfifo(fifo)
+        t_start = time.monotonic()
+        interp, args, env_vars = edle._read_shebang_interpreter("./fifo_script.sh", repo)
+        elapsed = time.monotonic() - t_start
+        assert (interp, args, env_vars) == (None, [], {})
+        assert elapsed < 1.0, f"shebang reader blocked on FIFO ({elapsed:.2f}s)"
+
+
+def test_r15_p2_6_snakemake_dir_suffix_rejected_for_flat_file_digests(repo: Path) -> None:
+    """[R15-P2-6] A `.dir` suffix on a Snakemake flat-file checksum must be treated as malformed
+    (`at-export`, NOT `changed-since-run`) during export, and legacy `changed-since-run` records
+    carrying `.dir` must evaluate persisted timing independently rather than falsely contradicting."""
+    import base64
+
+    in_path, in_sha = write_file(repo, "analysis/ef/data/smk_in.csv", "x\n1\n")
+    out_path, _out_sha = write_file(repo, "analysis/ef/outputs/smk_out.csv", "y\n2\n")
+    starttime = 1700000000.0
+    endtime = 1700000010.0
+    os.utime(in_path, (starttime - 5.0, starttime - 5.0))
+    os.utime(out_path, (endtime, endtime))
+
+    # 1. Fresh export with `<64hex>.dir` checksum on unchanged Snakemake input -> `at-export`!
+    meta_dir = repo / ".snakemake" / "metadata"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    enc = base64.urlsafe_b64encode(b"analysis/ef/outputs/smk_out.csv").decode().rstrip("=")
+    (meta_dir / enc).write_text(
+        json.dumps(
+            {
+                "rule": "fit",
+                "snakefile": "Snakefile",
+                "starttime": starttime,
+                "endtime": endtime,
+                "input": ["analysis/ef/data/smk_in.csv"],
+                "input_checksums": {"analysis/ef/data/smk_in.csv": f"sha256:{in_sha}.dir"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    eds.export(repo, "snakemake")
+    rec_file = repo / ".living" / "log" / "declared-steps" / "snakemake" / "fit.json"
+    exported = json.loads(rec_file.read_text(encoding="utf-8"))
+    in_rec = exported["steps"][0]["inputs"][0]
+    assert in_rec["hash_status"] == "at-export", in_rec
+
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Snakemake .dir input", tables=["analysis/ef/outputs/smk_out.csv"])]
+    )
+    res_fresh = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    assert res_fresh["claims"]["C1"]["status"] == "unverified", res_fresh
+    assert res_fresh["claims"]["C1"]["contradictions"] == []
+
+    # 2. Legacy `changed-since-run` record carrying `<64hex>.dir` evaluates timing independently!
+    legacy_in = make_declared_file(
+        "analysis/ef/data/smk_in.csv",
+        "x\n1\n",
+        "changed-since-run",
+        tool_hash={"sha256": f"{in_sha}.dir"},
+    )
+    legacy_in["not_after_mtime"] = starttime
+    legacy_out = make_declared_file("analysis/ef/outputs/smk_out.csv", "y\n2\n", "matches-run")
+    legacy_out["expected_mtime"] = endtime
+    write_declared_record(
+        repo,
+        [
+            make_declared_step(
+                step_id="snakemake:Snakefile:fit",
+                inputs=[legacy_in],
+                outputs=[legacy_out],
+            )
+        ],
+        tool="snakemake",
+        source="fit",
+    )
+    # mtime <= not_after_mtime -> degrades to unverified (no false contradiction!)
+    _assert_unverified_three_modes(ledger, repo, "C1", "declared_input_not_tool_verified")
+    # Touch input AFTER not_after_mtime -> timing violation still caught as contradiction!
+    os.utime(in_path, (starttime + 30.0, starttime + 30.0))
+    _assert_contradiction_three_modes(ledger, repo, "C1", "declared_input_drifted")

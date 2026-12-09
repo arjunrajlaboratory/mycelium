@@ -9545,52 +9545,172 @@ def _cd_target_is_proof_safe(
     rel, _reason = io_observer.repo_relative_unfollowed(uncollapsed, root_real)
     if rel is not None:
         return True
-    # [R14-P3-1] Accept the physical repository root itself (e.g. `cd .` from root) as a directory
-    # target after confirming zero `..` traversal and zero symlink components below the root.
-    if os.path.isabs(target_tok):
-        trimmed = target_tok.rstrip(os.sep) or os.sep
-        return os.path.realpath(trimmed) == root_real and not os.path.islink(trimmed)
-    cur = Path(os.path.abspath(base_cwd))
-    if os.path.realpath(cur) != root_real:
+    # [R14-P3-1 + R15-P2-4] Accept the physical repository root itself (e.g. `cd .` or `cd /repo`)
+    # ONLY if walking EVERY path component below the outermost ancestor resolving to `root_real`
+    # finds zero symlinks (rejecting `/repo/again/.` where `again -> .`).
+    parts = (
+        list(Path(target_tok).parts)
+        if os.path.isabs(target_tok)
+        else list(Path(os.path.abspath(base_cwd)).parts) + list(Path(target_tok).parts)
+    )
+    if not parts:
         return False
-    for part in Path(target_tok).parts:
+    root_prefix_idx: int | None = None
+    cur = Path(parts[0])
+    if os.path.realpath(cur) == root_real:
+        if cur.is_symlink():
+            return False
+        root_prefix_idx = 0
+    for idx in range(1, len(parts)):
+        part = parts[idx]
         if part in ("", "."):
             continue
         cur = cur / part
-        if cur.is_symlink():
+        if root_prefix_idx is None:
+            if os.path.realpath(cur) == root_real:
+                if cur.is_symlink():
+                    return False
+                root_prefix_idx = idx
+        elif cur.is_symlink():
             return False
+    if root_prefix_idx is None:
+        return False
     return os.path.realpath(cur) == root_real
 
 
-def _read_shebang_interpreter(cmd_tok: str, cwd: Path | None) -> str | None:
-    """Return the interpreter basename from a direct script's `#!` line, if readable."""
+def _read_shebang_interpreter(
+    cmd_tok: str, cwd: Path | None
+) -> tuple[str | None, list[str], dict[str, str]]:
+    """Return ``(interpreter_basename, shebang_args, env_assignments)`` from a direct script's `#!` line.
+
+    Uses non-blocking `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` + descriptor `fstat` `S_ISREG` check
+    so a path swapped for a FIFO or symlink can never block or escape [R15-P2-5].
+    """
     if not cmd_tok or ("/" not in cmd_tok and not cmd_tok.startswith(".")):
-        return None
+        return None, [], {}
     cand = Path(cmd_tok)
     if not cand.is_absolute():
         if cwd is None:
-            return None
+            return None, [], {}
         cand = cwd / cand
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        if cand.is_symlink() or not cand.is_file():
-            return None
-        with cand.open("rb") as fh:
-            head = fh.read(256)
+        fd = os.open(str(cand), flags)
     except OSError:
-        return None
+        return None, [], {}
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, [], {}
+        head = os.read(fd, 256)
+    except OSError:
+        return None, [], {}
+    finally:
+        os.close(fd)
     if not head.startswith(b"#!"):
-        return None
+        return None, [], {}
     first = head.splitlines()[0][2:].decode("utf-8", errors="replace").strip()
     parts = first.split()
     if not parts:
-        return None
+        return None, [], {}
     interp = os.path.basename(parts[0])
+    rest = parts[1:]
     if interp == "env":
-        for p in parts[1:]:
-            if not p.startswith("-") and "=" not in p:
-                return os.path.basename(p)
-        return None
-    return interp
+        idx = 0
+        env_vars: dict[str, str] = {}
+        while idx < len(rest):
+            tok = rest[idx]
+            if tok == "--":
+                idx += 1
+                break
+            if tok in ("-u", "-C", "--unset", "--chdir") and idx + 1 < len(rest):
+                idx += 2
+                continue
+            if tok.startswith("-"):
+                idx += 1
+                continue
+            if "=" in tok:
+                k, _, v = tok.partition("=")
+                if k:
+                    env_vars[k] = v
+                idx += 1
+                continue
+            break
+        if idx >= len(rest):
+            return None, [], env_vars
+        return os.path.basename(rest[idx]), rest[idx + 1:], env_vars
+    return interp, rest, {}
+
+
+def _shell_args_enable_startup_files(interp: str, args: list[str]) -> bool:
+    """Return True if shell options before the script operand enable interactive/login/rc startup."""
+    if interp not in ("bash", "sh", "dash", "ksh", "zsh"):
+        return False
+    zsh_no_rcs = False
+    idx = 0
+    while idx < len(args):
+        arg = args[idx]
+        if arg in ("--", "-"):
+            break
+        if arg.startswith("--"):
+            low = arg.lower()
+            if low in (
+                "--login",
+                "--interactive",
+                "--rcfile",
+                "--init-file",
+                "--posix",
+                "--rcs",
+                "--global-rcs",
+                "--globalrcs",
+                "--debugger",
+            ):
+                return True
+            if low.startswith(("--rcfile=", "--init-file=")):
+                return True
+            if interp == "zsh" and low in ("--no-rcs", "--norcs"):
+                zsh_no_rcs = True
+            idx += 1
+            continue
+        if arg.startswith(("-", "+")) and len(arg) > 1:
+            sign = arg[0]
+            flags = arg[1:]
+            if sign == "-" and ("i" in flags or "l" in flags):
+                return True
+            if interp == "zsh":
+                if sign == "-" and "f" in flags:
+                    zsh_no_rcs = True
+                if sign == "+" and "f" in flags:
+                    return True
+            if flags.endswith(("o", "O")):
+                if idx + 1 < len(args):
+                    opt_norm = args[idx + 1].lower().replace("_", "").replace("-", "")
+                    if sign == "-" and opt_norm in (
+                        "login",
+                        "interactive",
+                        "posix",
+                        "privileged",
+                        "rcs",
+                        "globalrcs",
+                    ):
+                        return True
+                    if interp == "zsh" and (
+                        (sign == "-" and opt_norm == "norcs")
+                        or (sign == "+" and opt_norm == "rcs")
+                    ):
+                        zsh_no_rcs = True
+                    if interp == "zsh" and sign == "+" and opt_norm == "norcs":
+                        return True
+                    idx += 2
+                    continue
+            idx += 1
+            continue
+        # First non-option token is the script operand; subsequent words are script arguments.
+        break
+    # Plain `zsh ./script.sh` (without `-f` / `--no-rcs`) always sources `~/.zshenv`.
+    if interp == "zsh" and not zsh_no_rcs:
+        return True
+    return False
 
 
 def _unwrap_stage_command(
@@ -9679,13 +9799,14 @@ def _unwrap_stage_command(
                     explicit_vars.clear()
                     idx += 1
                     continue
-                if tok == "-l":
-                    idx += 1
-                    continue
                 if tok == "-a" and idx + 1 < len(tokens):
+                    # `exec -a -bash bash ...` sets argv[0] starting with `-`, starting a login shell.
+                    if tokens[idx + 1][0].startswith("-"):
+                        return idx, explicit_vars, unset_vars, True
                     idx += 2
                     continue
                 if tok.startswith("-"):
+                    # Includes `exec -l` (login shell), which sources profile startup files!
                     return idx, explicit_vars, unset_vars, True
                 break
             continue
@@ -9805,32 +9926,35 @@ def _stage_has_unsafe_startup_env(
             return False
         return bool(env_map.get(var))
 
-    # [R14-P1-1] Unconditional startup-code / shell-injection env vars (active unless explicitly
-    # cleared by `env -u`/`env -i`/`exec -c`): covers wrappers (`nice`, `exec`, `timeout`),
-    # direct executable scripts with shell shebangs, and subshells.
+    # [R14-P1-1 + R15-P1-1] Evaluate unconditional startup-code / shell-injection env vars
+    # directly at the outer launch layer (BEFORE any inner `env -u`/`env -i`/`exec -c`), because
+    # the outer shell executing `bash_cmd` already sourced them before inner commands ran!
     for var in _UNCONDITIONAL_STARTUP_ENV_VARS:
-        if _active(var):
+        if env_map.get(var) or _active(var):
             return True
     for k in env_map:
-        if k.startswith("BASH_FUNC_") and k not in unset_vars and env_map.get(k):
+        if k.startswith("BASH_FUNC_") and env_map.get(k):
             return True
 
     if idx >= len(tokens):
         return False
     raw_cmd_tok = tokens[idx][0]
     cmd_word = os.path.basename(raw_cmd_tok)
-    shebang_interp = _read_shebang_interpreter(raw_cmd_tok, cwd)
+    shebang_interp, shebang_args, shebang_env = _read_shebang_interpreter(raw_cmd_tok, cwd)
+    for k, v in shebang_env.items():
+        if v and (k in _EXPLICIT_UNSAFE_STARTUP_ENV_VARS or k.startswith("BASH_FUNC_")):
+            return True
     effective_interps = {cmd_word}
     if shebang_interp:
         effective_interps.add(shebang_interp)
     cmd_args = [tok for tok, _ in tokens[idx + 1:]]
 
-    if "bash" in effective_interps:
-        for arg in cmd_args:
-            if arg == "--":
-                break
-            if arg in ("--rcfile", "--init-file") or arg.startswith(("--rcfile=", "--init-file=")):
-                return True
+    # [R15-P1-1] Reject interactive / login / rcfile shell flags (e.g. `bash -i`, `bash -l`,
+    # `bash --login`, `bash --rcfile`, `zsh` without `-f`, `sh -l`) on both invocations & shebangs.
+    if _shell_args_enable_startup_files(cmd_word, cmd_args):
+        return True
+    if shebang_interp and _shell_args_enable_startup_files(shebang_interp, shebang_args):
+        return True
 
     for interp in effective_interps:
         for var in _SHELL_STARTUP_ENV_BY_CMD.get(interp, ()):
@@ -9845,7 +9969,7 @@ def _stage_has_unsafe_startup_env(
         for var in ("R_PROFILE", "R_PROFILE_USER", "R_ENVIRON", "R_ENVIRON_USER"):
             if _active(var):
                 return True
-    if has_cd and _active("CDPATH"):
+    if has_cd and (env_map.get("CDPATH") or _active("CDPATH")):
         return True
     return False
 

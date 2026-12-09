@@ -286,8 +286,8 @@ def _file_entry(hasher: Hasher, base: str, raw: str, tool_hash: dict[str, str] |
                     drift_reason = "mtime-changed"
                 elif tool_hash:
                     algo, value = next(iter(tool_hash.items()))
-                    if not comparable or not _valid_tool_digest(algo, value):
-                        status = "at-export"  # a normalised or malformed hash proves no bytes
+                    if not comparable or not _valid_tool_digest(algo, value, allow_dir=False):
+                        status = "at-export"  # a normalised or malformed flat-file hash proves no bytes
                     elif seen.get(algo) == value:
                         status = "matches-run"
                     else:
@@ -411,13 +411,13 @@ def _dvc_workflow_files(root: Path) -> list[str]:
 _HEX_CHARS = frozenset("0123456789abcdefABCDEF")
 
 
-def _valid_tool_digest(algo: str, value: str) -> bool:
-    """Validate hexadecimal syntax and algorithm-specific length (plus `.dir` for DVC dirs)."""
+def _valid_tool_digest(algo: str, value: str, *, allow_dir: bool = False) -> bool:
+    """Validate hexadecimal syntax and algorithm-specific length (`.dir` only when ``allow_dir=True``)."""
     if algo == "md5":
-        body = value[:-4] if value.endswith(".dir") else value
+        body = value[:-4] if (allow_dir and value.endswith(".dir")) else value
         return len(body) == 32 and all(ch in _HEX_CHARS for ch in body)
     if algo == "sha256":
-        body = value[:-4] if value.endswith(".dir") else value
+        body = value[:-4] if (allow_dir and value.endswith(".dir")) else value
         return len(body) == 64 and all(ch in _HEX_CHARS for ch in body)
     return False
 
@@ -428,12 +428,12 @@ def _lock_hash(entry: dict[str, Any]) -> tuple[dict[str, str] | None, bool, bool
     if not isinstance(md5, str):
         return None, True, False
     if md5.endswith(".dir"):
-        if _valid_tool_digest("md5", md5):
+        if _valid_tool_digest("md5", md5, allow_dir=True):
             return {"md5": md5}, True, True
         return {"md5": md5}, False, False
     # DVC 3 writes `hash: md5` for plain-bytes md5; DVC 2 wrote none and
     # hashed text files with line endings normalised. Malformed non-hex md5 is never comparable.
-    comparable = entry.get("hash") == "md5" and _valid_tool_digest("md5", md5)
+    comparable = entry.get("hash") == "md5" and _valid_tool_digest("md5", md5, allow_dir=False)
     return {"md5": md5}, comparable, False
 
 
