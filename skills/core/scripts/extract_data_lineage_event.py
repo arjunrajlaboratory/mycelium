@@ -9727,12 +9727,17 @@ def _shell_args_enable_startup_files(interp: str, args: list[str]) -> bool:
     return False
 
 
+def _path_has_cwd_or_relative_entry(path_val: str) -> bool:
+    """Return True if a PATH string contains an empty or relative entry (which searches cwd) [R18-P1-1]."""
+    return any(seg == "" or not os.path.isabs(seg) for seg in path_val.split(os.pathsep))
+
+
 def _unwrap_stage_command(
     tokens: list[tuple[str, bool]],
     *,
     inherited_env: dict[str, str],
 ) -> tuple[int, dict[str, str], set[str], bool, list[tuple[str, str]]]:
-    """Unwrap leading assignments and execution wrappers (`env`, `nice`, `exec`, `timeout`, ...).
+    """Unwrap leading assignments and execution wrappers (`env`, `nice`, `exec`, `timeout`, `uv`, `conda`, `poetry`, ...).
 
     Returns ``(cmd_idx, explicit_vars, unset_vars, wrapper_unsafe, seen_explicit_vars)``.
     ``seen_explicit_vars`` records every explicit assignment across ALL wrapper layers and is
@@ -9916,6 +9921,71 @@ def _unwrap_stage_command(
                     return idx, explicit_vars, unset_vars, True, seen_explicit_vars
                 break
             continue
+        # [R18-P1-2] Synchronize package-runner wrappers with `_EXECUTION_WRAPPERS` (`uv`, `conda`,
+        # `poetry`) so inner wrappers/env assignments (`uv run ... env PATH= ...`) are inspected and
+        # chdir/env-file/injection options fail closed.
+        if cmd_base == "uv":
+            idx += 1
+            if idx >= len(tokens) or tokens[idx][0] != "run":
+                return idx, explicit_vars, unset_vars, True, seen_explicit_vars
+            idx += 1
+            while idx < len(tokens):
+                tok = tokens[idx][0]
+                if tok == "--":
+                    idx += 1
+                    break
+                if tok in ("--offline", "--no-project", "--isolated", "--frozen", "--locked", "--no-sync", "--quiet", "-q"):
+                    idx += 1
+                    continue
+                if tok.startswith("-"):
+                    # Reject `--directory`, `--project`, `--python`, `--env-file`, `--with*`, and unknown `uv run` flags.
+                    return idx, explicit_vars, unset_vars, True, seen_explicit_vars
+                break
+            continue
+        if cmd_base in ("conda", "mamba", "micromamba"):
+            idx += 1
+            if idx >= len(tokens) or tokens[idx][0] != "run":
+                return idx, explicit_vars, unset_vars, True, seen_explicit_vars
+            idx += 1
+            while idx < len(tokens):
+                tok = tokens[idx][0]
+                if tok == "--":
+                    idx += 1
+                    break
+                if tok in ("-n", "--name", "-p", "--prefix") and idx + 1 < len(tokens):
+                    idx += 2
+                    continue
+                if tok.startswith(("--name=", "--prefix=")) or tok in (
+                    "--no-capture-output",
+                    "--live-stream",
+                ):
+                    idx += 1
+                    continue
+                if tok.startswith("-"):
+                    # Reject `--cwd` and unknown conda/mamba flags.
+                    return idx, explicit_vars, unset_vars, True, seen_explicit_vars
+                break
+            continue
+        if cmd_base == "poetry":
+            idx += 1
+            if idx >= len(tokens) or tokens[idx][0] != "run":
+                return idx, explicit_vars, unset_vars, True, seen_explicit_vars
+            idx += 1
+            while idx < len(tokens):
+                tok = tokens[idx][0]
+                if tok == "--":
+                    idx += 1
+                    break
+                if tok in ("-q", "--quiet", "-n", "--no-interaction"):
+                    idx += 1
+                    continue
+                if tok.startswith("-"):
+                    # Reject `-C`/`--directory`, `-P`/`--project`, and unknown poetry flags.
+                    return idx, explicit_vars, unset_vars, True, seen_explicit_vars
+                break
+            continue
+        if cmd_base in ("pixi", "pipenv", "hatch", "pdm", "srun", "sudo", "taskset"):
+            return idx, explicit_vars, unset_vars, True, seen_explicit_vars
         break
     return idx, explicit_vars, unset_vars, False, seen_explicit_vars
 
@@ -9943,8 +10013,9 @@ def _stage_has_unsafe_startup_env(
         ):
             return True
 
-    # [R17-P1-1] An inherited empty `PATH=""` also resolves commands from the working directory.
-    if "PATH" in env_map and env_map["PATH"] == "":
+    # [R17-P1-1 + R18-P1-1] An inherited PATH containing an empty component (e.g. `""`, `":/usr/bin"`,
+    # `"/usr/bin:"`, `"/usr/bin::/bin"`) or any relative entry (e.g. `.`, `./bin`) searches cwd!
+    if "PATH" in env_map and _path_has_cwd_or_relative_entry(env_map["PATH"]):
         return True
 
     def _active(var: str) -> bool:

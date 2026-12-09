@@ -36,6 +36,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import math
 import os
 import posixpath
 import shlex
@@ -2556,26 +2557,87 @@ def _stage_tokens_invoke_snakemake(stage_tokens: list[str]) -> bool:
     return False
 
 
+def _split_shell_stages_quote_aware(cmd: str) -> list[str]:
+    """Split ``cmd`` ONLY on unquoted shell operators (`&&`, `||`, `;`, `|`, `&`, `\\n`) [R18-P2-1]."""
+    stages: list[str] = []
+    buf: list[str] = []
+    n = len(cmd)
+    i = 0
+    quote: str | None = None
+    while i < n:
+        c = cmd[i]
+        if quote is None:
+            if c == "\\" and i + 1 < n:
+                buf.append(c)
+                buf.append(cmd[i + 1])
+                i += 2
+                continue
+            if c in ("'", '"'):
+                quote = c
+                buf.append(c)
+                i += 1
+                continue
+            if c == "$" and i + 1 < n and cmd[i + 1] == "'":
+                quote = "$'"
+                buf.append("$'")
+                i += 2
+                continue
+            if c in (";", "|", "&", "\n", "\r"):
+                stage = "".join(buf).strip()
+                if stage:
+                    stages.append(stage)
+                buf = []
+                if c in ("&", "|") and i + 1 < n and cmd[i + 1] == c:
+                    i += 2
+                else:
+                    i += 1
+                continue
+            buf.append(c)
+            i += 1
+        elif quote == "'":
+            buf.append(c)
+            if c == "'":
+                quote = None
+            i += 1
+        elif quote == "$'":
+            if c == "\\" and i + 1 < n:
+                buf.append(c)
+                buf.append(cmd[i + 1])
+                i += 2
+                continue
+            buf.append(c)
+            if c == "'":
+                quote = None
+            i += 1
+        else:  # double quote
+            if c == "\\" and i + 1 < n:
+                buf.append(c)
+                buf.append(cmd[i + 1])
+                i += 2
+                continue
+            buf.append(c)
+            if c == '"':
+                quote = None
+            i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        stages.append(tail)
+    return stages
+
+
 def _bash_cmd_invokes_snakemake(bash_cmd: str | None) -> bool:
     """Return True if a recorded ``bash_cmd`` invokes ``snakemake`` in command position
-    (even with a custom `-s` file, while ignoring script arguments like `--label snakemake`)."""
+    (even with a custom `-s` file, while ignoring script arguments like `--label ';'` / `snakemake`)."""
     if not isinstance(bash_cmd, str) or "snakemake" not in bash_cmd.lower():
         return False
-    try:
-        lex = shlex.shlex(bash_cmd, posix=True, punctuation_chars=";&|\n")
-        lex.whitespace_split = True
-        tokens = list(lex)
-    except ValueError:
-        tokens = bash_cmd.split()
-    stage: list[str] = []
-    for tok in tokens:
-        if tok in ("&&", "||", ";", "|", "&", "\n"):
-            if stage and _stage_tokens_invoke_snakemake(stage):
-                return True
-            stage = []
-        else:
-            stage.append(tok)
-    return bool(stage) and _stage_tokens_invoke_snakemake(stage)
+    for stage_str in _split_shell_stages_quote_aware(bash_cmd):
+        try:
+            tokens = shlex.split(stage_str)
+        except ValueError:
+            tokens = stage_str.split()
+        if tokens and _stage_tokens_invoke_snakemake(tokens):
+            return True
+    return False
 
 
 def _is_snakemake_event(
@@ -3151,29 +3213,48 @@ def _has_malformed_tool_hash(rec: dict[str, Any], *, allow_dir: bool = False) ->
     return raw_th is not None and _normalize_tool_hash(raw_th, allow_dir=allow_dir) is None
 
 
+def _finite_float(val: Any) -> float | None:
+    """Convert JSON int/float (excluding bool) to a finite float, or None on overflow/NaN/Inf [R18-P2-4]."""
+    if not isinstance(val, (int, float)) or isinstance(val, bool):
+        return None
+    try:
+        out = float(val)
+    except (OverflowError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
 def _rec_has_timing_bound(rec: dict[str, Any]) -> bool:
-    """Return True when ``rec`` carries a numeric ``expected_mtime`` or ``not_after_mtime``."""
+    """Return True when ``rec`` carries a finite numeric ``expected_mtime`` or ``not_after_mtime``."""
     for key in ("expected_mtime", "not_after_mtime"):
-        val = rec.get(key)
-        if isinstance(val, (int, float)) and not isinstance(val, bool):
+        if _finite_float(rec.get(key)) is not None:
             return True
     return False
 
 
-def _parse_iso_epoch(raw: Any) -> float | None:
-    """Parse a timezone-aware ISO-8601 timestamp string into UTC epoch seconds (Python 3.10+)."""
+def _parse_iso_epoch_window(raw: Any) -> tuple[float, float] | None:
+    """Parse a timezone-aware ISO-8601 timestamp into ``(lo, hi)`` UTC epoch seconds.
+
+    Whole-second timestamps (e.g. ``io_observer``'s ``%Y-%m-%dT%H:%M:%SZ``) are truncated to
+    integer seconds, so they represent the interval ``[ts, ts + 1.0)``; sub-second timestamps
+    represent the exact instant ``(ts, ts)`` [R18-P2-2].
+    """
     if not isinstance(raw, str) or not raw.strip():
         return None
     text = raw.strip()
+    has_fractional = "." in text
     if text.endswith("Z"):
         text = text[:-1] + "+00:00"
     try:
         dt = datetime.fromisoformat(text)
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
     if dt.tzinfo is None:
         return None
-    return dt.timestamp()
+    ts = dt.timestamp()
+    if not math.isfinite(ts):
+        return None
+    return (ts, ts) if has_fractional else (ts, ts + 1.0)
 
 
 def _snakemake_export_superseded_by_observed(
@@ -3186,12 +3267,14 @@ def _snakemake_export_superseded_by_observed(
 ) -> bool:
     """Return True iff ``write`` proves a strictly newer Snakemake rerun superseded ``raw_step``.
 
-    [R15-P2-2 + R17-P2-2] Requires ALL THREE:
+    [R15-P2-2 + R17-P2-2 + R18-P2-2] Requires ALL THREE:
       1. ``write._observed_mtime_ns`` matches the live disk mtime (not a later `touch`), AND
       2. ``obs_mtime > expected_mtime + _MTIME_SLACK`` (output mtime is strictly newer than the
          exported run's `endtime`, rejecting backdated earlier observations), AND
-      3. ``write.observed_at`` parses to a timestamp strictly newer than ``expected_mtime``
-         (rejecting earlier observations whose file mtime was artificially set into the future).
+      3. ``write.observed_at`` does not precede ``expected_mtime``: for whole-second observer
+         timestamps ``[obs_lo, obs_lo + 1.0)``, rejects earlier seconds (``obs_hi <= expected_mtime``)
+         and, within the same second, requires ``obs_mtime <= obs_hi + _MTIME_SLACK`` so genuine
+         same-second reruns pass while future-dated mtimes on earlier observations are rejected.
     """
     if write is None or not isinstance(raw_step, dict) or raw_step.get("tool") != "snakemake":
         return False
@@ -3206,11 +3289,14 @@ def _snakemake_export_superseded_by_observed(
     ]
     if len(matching) != 1:
         return False
-    exp_m = matching[0].get("expected_mtime")
-    if not isinstance(exp_m, (int, float)) or isinstance(exp_m, bool):
+    exp_f = _finite_float(matching[0].get("expected_mtime"))
+    if exp_f is None:
         return False
-    obs_ts = _parse_iso_epoch(write.get("observed_at"))
-    if obs_ts is None or obs_ts <= float(exp_m) + eds._MTIME_SLACK:
+    obs_win = _parse_iso_epoch_window(write.get("observed_at"))
+    if obs_win is None:
+        return False
+    obs_lo, obs_hi = obs_win
+    if obs_hi <= exp_f + eds._MTIME_SLACK:
         return False
     obs_mtime_ns = write.get("_observed_mtime_ns")
     if not isinstance(obs_mtime_ns, int) or isinstance(obs_mtime_ns, bool):
@@ -3223,7 +3309,11 @@ def _snakemake_export_superseded_by_observed(
     if obs_mtime_ns != live_ident["mtime_ns"]:
         return False
     obs_mtime = obs_mtime_ns / 1_000_000_000.0
-    return obs_mtime > float(exp_m) + eds._MTIME_SLACK
+    if obs_mtime <= exp_f + eds._MTIME_SLACK:
+        return False
+    if obs_lo <= exp_f + eds._MTIME_SLACK and obs_mtime > obs_hi + eds._MTIME_SLACK:
+        return False
+    return True
 
 
 def _check_declared_step_output_mtime(
@@ -3254,8 +3344,8 @@ def _check_declared_step_output_mtime(
     ]
     if len(matching) != 1:
         return None
-    exp_m = matching[0].get("expected_mtime")
-    if not isinstance(exp_m, (int, float)) or isinstance(exp_m, bool):
+    exp_f = _finite_float(matching[0].get("expected_mtime"))
+    if exp_f is None:
         return None
     _sha, live_ident, err_kind, _detail = hash_cache.digest_with_identity_contained(
         canon_table, repo_root, algo="sha256"
@@ -3263,7 +3353,7 @@ def _check_declared_step_output_mtime(
     if err_kind is not None or live_ident is None:
         return None
     live_mtime = live_ident["mtime_ns"] / 1_000_000_000.0
-    if abs(live_mtime - float(exp_m)) <= eds._MTIME_SLACK:
+    if abs(live_mtime - exp_f) <= eds._MTIME_SLACK:
         return None
     return "drifted"
 
@@ -3315,13 +3405,13 @@ def _live_file_matches_declared_record(
                 # restored `recorded` digest (bytes restored with a later mtime still drifted!).
                 if cur_ident is not None:
                     live_mtime = cur_ident["mtime_ns"] / 1_000_000_000.0
-                    exp_m = rec.get("expected_mtime")
-                    if isinstance(exp_m, (int, float)) and not isinstance(exp_m, bool):
-                        if abs(live_mtime - float(exp_m)) > eds._MTIME_SLACK:
+                    exp_f = _finite_float(rec.get("expected_mtime"))
+                    if exp_f is not None:
+                        if abs(live_mtime - exp_f) > eds._MTIME_SLACK:
                             return "drifted"
-                    not_after_m = rec.get("not_after_mtime")
-                    if isinstance(not_after_m, (int, float)) and not isinstance(not_after_m, bool):
-                        if live_mtime > float(not_after_m) + eds._MTIME_SLACK:
+                    not_after_f = _finite_float(rec.get("not_after_mtime"))
+                    if not_after_f is not None:
+                        if live_mtime > not_after_f + eds._MTIME_SLACK:
                             return "drifted"
                 return "tool-verified" if rec_status == "matches-run" else "at-export"
             return None
@@ -3343,12 +3433,12 @@ def _live_file_matches_declared_record(
             if live_sha.lower() != sm_tool_hash["sha256"].lower():
                 return None
         live_mtime = live_ident["mtime_ns"] / 1_000_000_000.0
-        exp_mtime = rec.get("expected_mtime")
-        if isinstance(exp_mtime, (int, float)) and not isinstance(exp_mtime, bool):
-            return "at-export" if abs(live_mtime - float(exp_mtime)) <= eds._MTIME_SLACK else None
-        not_after_mtime = rec.get("not_after_mtime")
-        if isinstance(not_after_mtime, (int, float)) and not isinstance(not_after_mtime, bool):
-            return "at-export" if live_mtime <= float(not_after_mtime) + eds._MTIME_SLACK else None
+        exp_f = _finite_float(rec.get("expected_mtime"))
+        if exp_f is not None:
+            return "at-export" if abs(live_mtime - exp_f) <= eds._MTIME_SLACK else None
+        not_after_f = _finite_float(rec.get("not_after_mtime"))
+        if not_after_f is not None:
+            return "at-export" if live_mtime <= not_after_f + eds._MTIME_SLACK else None
         # Timing bound unavailable and no independent byte mismatch vs tool_hash -> degrade to
         # `unverified` (`at-export`), never certifying `strict` and never falsely contradicting.
         return "at-export"
@@ -3633,16 +3723,24 @@ def _check_declared_step_inputs(
                         "disk_sha256": cur_sha,
                     })
                     continue
-                # [R13-P2-2] For Snakemake inputs with a persisted `not_after_mtime`, re-check
-                # live mtime alongside content digest so post-export mtime drift is caught live.
-                not_after_mtime = inp.get("not_after_mtime")
-                if isinstance(not_after_mtime, (int, float)) and not isinstance(not_after_mtime, bool):
+                # [R13-P2-2 + R18-P2-4] For Snakemake inputs with a persisted `not_after_mtime`,
+                # re-check live mtime alongside content digest; guard non-finite/overflow values.
+                raw_not_after = inp.get("not_after_mtime")
+                if raw_not_after is not None:
+                    not_after_f = _finite_float(raw_not_after)
+                    if not_after_f is None:
+                        unverified.append({
+                            "path": norm_path,
+                            "hash_status": "malformed-timing-bound",
+                            "code": "declared_input_unverified",
+                        })
+                        continue
                     _msha, live_ident, m_err, _ = hash_cache.digest_with_identity_contained(
                         norm_path, repo_root, algo="sha256"
                     )
                     if m_err is None and live_ident is not None:
                         live_mtime = live_ident["mtime_ns"] / 1_000_000_000.0
-                        if live_mtime > float(not_after_mtime) + eds._MTIME_SLACK:
+                        if live_mtime > not_after_f + eds._MTIME_SLACK:
                             drifted.append({
                                 "path": norm_path,
                                 "hash_status": "mtime-changed-on-disk",
@@ -4522,27 +4620,27 @@ def _collect_restored_declared_steps_for_observed(
         elif hstatus == "matches-run":
             if _normalize_sha256(ro.get("sha256")) == disk_sha256:
                 origin = "declared-tool-verified"
-            elif (
-                raw_step.get("tool") == "snakemake"
-                and _check_declared_step_output_mtime(
+            elif raw_step.get("tool") == "snakemake" and (
+                _check_declared_step_output_mtime(
                     raw_step, canonical_path, repo_root, root_real, hash_cache, write
                 )
                 == "drifted"
+                or _rec_has_timing_bound(ro)
             ):
                 origin = "declared-drifted"
         elif hstatus == "at-export":
             if _normalize_sha256(ro.get("sha256")) == disk_sha256:
                 origin = "declared-at-export"
-            elif (
-                raw_step.get("tool") == "snakemake"
-                and _check_declared_step_output_mtime(
+            elif raw_step.get("tool") == "snakemake" and (
+                _check_declared_step_output_mtime(
                     raw_step, canonical_path, repo_root, root_real, hash_cache, write
                 )
                 == "drifted"
+                or _rec_has_timing_bound(ro)
             ):
-                # [R17-P2-3] Clean `at-export` record whose export digest differs from disk still
-                # carries a persisted `expected_mtime`; when live disk mtime disagrees (and `write`
-                # did not prove a strictly newer rerun), carry into join as `declared-drifted`.
+                # [R17-P2-3 + R18-P2-3] Clean `at-export` record carrying persisted `expected_mtime`
+                # whose export digest differs from disk (and NOT superseded by a strictly newer
+                # observed rerun): carry into join as `declared-drifted` even when mtime matches!
                 origin = "declared-drifted"
         if origin is None:
             continue
@@ -5241,9 +5339,10 @@ def _verify_table(
                             break
                     if contradictions:
                         break
-                # [R17-P2-3] Standalone clean `declared-at-export` outputs (e.g. Snakemake) whose
-                # live bytes changed on disk ALSO carry persisted `expected_mtime`; verify it even
-                # when `dw.sha256 != disk_sha256` so replacing the file surfaces `declared_output_drifted`.
+                # [R17-P2-3 + R18-P2-3 + R18-P2-4] Standalone clean `declared-at-export` outputs
+                # (e.g. Snakemake) whose live bytes changed on disk ALSO carry persisted
+                # `expected_mtime`; verify finite timing bounds (catching both mtime drift and
+                # same-mtime byte replacement) without crashing on malformed overflow integers.
                 if not contradictions:
                     for dw in declared_writes:
                         if (
@@ -5269,25 +5368,33 @@ def _verify_table(
                                         isinstance(ro, dict)
                                         and _canonical_repo_rel(ro.get("path"), root_real) == canonical_path
                                     ):
-                                        exp_m = ro.get("expected_mtime")
-                                        if isinstance(exp_m, (int, float)) and not isinstance(exp_m, bool):
+                                        exp_f = _finite_float(ro.get("expected_mtime"))
+                                        if exp_f is not None:
                                             live_out_mtime = disk_identity["mtime_ns"] / 1_000_000_000.0
-                                            if abs(live_out_mtime - float(exp_m)) > eds._MTIME_SLACK:
-                                                contradictions.append(
-                                                    _issue(
-                                                        "contradiction",
-                                                        "declared_output_drifted",
-                                                        norm_table,
-                                                        (
-                                                            f"declared workflow output {norm_table} ({sid}) "
+                                            mtime_changed = abs(live_out_mtime - exp_f) > eds._MTIME_SLACK
+                                            contradictions.append(
+                                                _issue(
+                                                    "contradiction",
+                                                    "declared_output_drifted",
+                                                    norm_table,
+                                                    (
+                                                        f"declared workflow output {norm_table} ({sid}) "
+                                                        + (
                                                             "mtime changed on disk relative to expected_mtime"
-                                                        ),
-                                                        declared_step=sid,
-                                                        hash_status="mtime-changed-on-disk",
-                                                        recorded_sha256=dw.get("sha256"),
-                                                        disk_sha256=disk_sha256,
-                                                    )
+                                                            if mtime_changed
+                                                            else "bytes changed on disk relative to exported digest at expected_mtime"
+                                                        )
+                                                    ),
+                                                    declared_step=sid,
+                                                    hash_status=(
+                                                        "mtime-changed-on-disk"
+                                                        if mtime_changed
+                                                        else "changed-on-disk"
+                                                    ),
+                                                    recorded_sha256=dw.get("sha256"),
+                                                    disk_sha256=disk_sha256,
                                                 )
+                                            )
                                         break
                             if contradictions:
                                 break
@@ -5296,9 +5403,9 @@ def _verify_table(
             if contradictions:
                 pass
             elif has_matching_at_export:
-                # [R12-P2-1 + R13-P2-2] Even when the workflow output is only `declared-at-export`
-                # (e.g., normal Snakemake output), verify the step's declared inputs AND any
-                # persisted `expected_mtime` on the output so confirmed drift surfaces live!
+                # [R12-P2-1 + R13-P2-2 + R18-P2-4] Even when the workflow output is only
+                # `declared-at-export` (e.g., normal Snakemake output), verify the step's declared
+                # inputs AND any finite persisted `expected_mtime` on the output!
                 matching_at_export = [
                     dw
                     for dw in declared_writes
@@ -5324,10 +5431,10 @@ def _verify_table(
                                     isinstance(ro, dict)
                                     and _canonical_repo_rel(ro.get("path"), root_real) == canonical_path
                                 ):
-                                    exp_m = ro.get("expected_mtime")
-                                    if isinstance(exp_m, (int, float)) and not isinstance(exp_m, bool):
+                                    exp_f = _finite_float(ro.get("expected_mtime"))
+                                    if exp_f is not None:
                                         live_out_mtime = disk_identity["mtime_ns"] / 1_000_000_000.0
-                                        if abs(live_out_mtime - float(exp_m)) > eds._MTIME_SLACK:
+                                        if abs(live_out_mtime - exp_f) > eds._MTIME_SLACK:
                                             contradictions.append(
                                                 _issue(
                                                     "contradiction",

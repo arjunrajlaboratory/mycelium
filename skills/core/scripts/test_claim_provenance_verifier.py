@@ -6696,3 +6696,305 @@ def test_r17_p2_4_and_p2_5_script_arg_snakemake_and_uppercase_hex_digest(repo: P
     assert cpv._bash_cmd_invokes_snakemake("python3 analyze.py --label snakemake") is False
     assert cpv._bash_cmd_invokes_snakemake("python3 -m snakemake -s pipeline.workflow --cores 1") is True
     assert cpv._bash_cmd_invokes_snakemake("uv run snakemake -s pipeline.workflow --cores 1") is True
+
+
+def test_r18_p1_1_p1_2_and_p3_1_inherited_path_segments_package_wrappers_and_shebang_exec_c(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R18-P1-1, R18-P1-2, R18-P3-1]
+    1. Inherited PATH with empty segment (`:/usr/bin`, `/usr/bin:`, `/usr/bin::/bin`) or relative
+       segment (`.:/usr/bin`) must withhold BOTH `pre-run-proven` and `single-stage`.
+    2. Package wrappers (`uv run`, `conda run`, `poetry run`) must unwrap into inner wrappers/env
+       assignments (e.g. `uv run --offline --no-project env PATH= bash ./produce.sh`) and reject
+       chdir/env-file flags (`uv run --directory ...`).
+    3. Empty-PATH shebang (`#!/usr/bin/env PATH= bash`) and `LD_PRELOAD=... exec -c ...` both
+       withhold `pre-run-proven` and `single-stage`."""
+    import time
+
+    write_file(repo, "produce.sh", "#!/usr/bin/env bash\necho ok\n")
+    (repo / "produce.sh").chmod(0o755)
+    write_file(repo, "empty_path_shebang.sh", "#!/usr/bin/env PATH= bash\necho ok\n")
+    (repo / "empty_path_shebang.sh").chmod(0o755)
+    write_file(repo, "other.sh", "#!/usr/bin/env bash\necho other\n")
+    (repo / "other.sh").chmod(0o755)
+    (repo / "outputs").mkdir(parents=True, exist_ok=True)
+    time.sleep(0.05)
+
+    # 1. Inherited PATH with leading `:` and relative `.` segment.
+    orig_path = os.environ.get("PATH", "/usr/bin:/bin")
+    monkeypatch.setenv("PATH", f":{orig_path}")
+    _run_real_observed_call(
+        repo, "c_lead_colon", "bash ./produce.sh",
+        lambda: write_file(repo, "outputs/r18_lc.csv", "1\n"),
+    )
+    monkeypatch.setenv("PATH", f".:{orig_path}")
+    _run_real_observed_call(
+        repo, "c_rel_dot", "bash ./produce.sh",
+        lambda: write_file(repo, "outputs/r18_rd.csv", "2\n"),
+    )
+    monkeypatch.setenv("PATH", orig_path)
+
+    # 2. Package wrappers hiding inner `env PATH=` or unsafe flags.
+    _run_real_observed_call(
+        repo, "c_uv_env_path", "uv run --offline --no-project env PATH= bash ./produce.sh",
+        lambda: write_file(repo, "outputs/r18_uv1.csv", "3\n"),
+    )
+    _run_real_observed_call(
+        repo, "c_conda_env_path", "conda run -n bio env PATH= bash ./produce.sh",
+        lambda: write_file(repo, "outputs/r18_co1.csv", "4\n"),
+    )
+    _run_real_observed_call(
+        repo, "c_poetry_env_path", "poetry run env PATH= bash ./produce.sh",
+        lambda: write_file(repo, "outputs/r18_po1.csv", "5\n"),
+    )
+
+    # 3. [R18-P3-1] Empty-PATH shebang and `LD_PRELOAD=... exec -c ...`.
+    _run_real_observed_call(
+        repo, "c_shebang_ep", "./empty_path_shebang.sh",
+        lambda: write_file(repo, "outputs/r18_sep.csv", "6\n"),
+    )
+    _run_real_observed_call(
+        repo, "c_exec_c", "LD_PRELOAD=/tmp/fake.so exec -c bash ./other.sh",
+        lambda: write_file(repo, "outputs/r18_ec.csv", "7\n"),
+    )
+
+    manifest = stop.extract(
+        repo / "events.tmp", "sess_r18_env", str(repo), repo / ".mycelium" / "io" / "obs"
+    )
+    by_obs = {act.get("observation_id"): act for act in manifest["actions"]}
+    all_cids = (
+        "c_lead_colon",
+        "c_rel_dot",
+        "c_uv_env_path",
+        "c_conda_env_path",
+        "c_poetry_env_path",
+        "c_shebang_ep",
+        "c_exec_c",
+    )
+    for cid in all_cids:
+        act = by_obs[f"claude:{cid}"]
+        assert act.get("script_sha256_origin") != "pre-run-proven", act
+        assert act.get("call_isolation") == "unisolated", act
+
+    (repo / ".living" / "log" / "data-lineage").mkdir(parents=True, exist_ok=True)
+    stop.write_manifest_atomic(
+        repo / ".living" / "log" / "data-lineage" / "sess_r18_env.json", manifest
+    )
+    ledger = cl.ClaimLedger(
+        claims=[
+            cl.Claim(id="C_LC", title="lead colon", scripts=["produce.sh"], tables=["outputs/r18_lc.csv"]),
+            cl.Claim(id="C_RD", title="rel dot", scripts=["produce.sh"], tables=["outputs/r18_rd.csv"]),
+            cl.Claim(id="C_UV1", title="uv env PATH=", scripts=["produce.sh"], tables=["outputs/r18_uv1.csv"]),
+            cl.Claim(id="C_CO1", title="conda env PATH=", scripts=["produce.sh"], tables=["outputs/r18_co1.csv"]),
+            cl.Claim(id="C_PO1", title="poetry env PATH=", scripts=["produce.sh"], tables=["outputs/r18_po1.csv"]),
+            cl.Claim(id="C_SEP", title="shebang PATH=", scripts=["empty_path_shebang.sh"], tables=["outputs/r18_sep.csv"]),
+            cl.Claim(id="C_EC", title="LD_PRELOAD exec -c", scripts=["produce.sh"], tables=["outputs/r18_ec.csv"]),
+        ]
+    )
+    for cid in ("C_LC", "C_RD", "C_UV1", "C_CO1", "C_PO1", "C_SEP", "C_EC"):
+        _assert_unverified_three_modes(ledger, repo, cid, "compound_or_unisolated_shell_call")
+
+
+def test_r18_p2_1_to_p2_4_quoted_semi_same_sec_rerun_same_mtime_bytes_and_overflow_mtime(
+    repo: Path,
+) -> None:
+    """[R18-P2-1, R18-P2-2, R18-P2-3, R18-P2-4]
+    1. Quoted punctuation (`python3 analyze.py --label ';' snakemake`) must NOT split a stage or
+       trigger null-workflow Snakemake matching.
+    2. A same-second Snakemake rerun after fractional `expected_mtime` with whole-second
+       `observed_at` in that same second must supersede the older export (no false drift).
+    3. An older observation matching disk bytes `A` paired with a newer `at-export` record carrying
+       different bytes `B` at the SAME `expected_mtime` must NOT verify (catches drift).
+    4. A huge JSON integer (`10**400`) in `expected_mtime` / `not_after_mtime` must NOT raise
+       `OverflowError`."""
+    import base64
+
+    # 1. [R18-P2-1] Quoted `;` before `snakemake` argument.
+    assert cpv._bash_cmd_invokes_snakemake("python3 analyze.py --label ';' snakemake") is False
+    assert cpv._bash_cmd_invokes_snakemake('python3 analyze.py --label "&&" snakemake') is False
+    assert cpv._bash_cmd_invokes_snakemake("cd sub && snakemake -s custom.wf --cores 1") is True
+
+    in_path, in_sha = write_file(repo, "analysis/ef/data/r18_in.csv", "a\n1\n")
+    out_path, out_sha_a = write_file(repo, "analysis/ef/outputs/r18_out.csv", "y\nA\n")
+    _, py_sha = write_file(repo, "analyze.py", "print('ok')\n")
+    _, sf_sha = write_file(repo, "Snakefile", "rule fit:\n  output: 'analysis/ef/outputs/r18_out.csv'\n")
+
+    # Fractional `expected_mtime` inside 2026-12-05T00:00:10Z (`1796428810.20`).
+    t_start = 1796428805.0
+    t_end = 1796428810.20
+    os.utime(in_path, (t_start - 5.0, t_start - 5.0))
+    os.utime(out_path, (t_end, t_end))
+
+    meta_dir = repo / ".snakemake" / "metadata"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    enc = base64.urlsafe_b64encode(b"analysis/ef/outputs/r18_out.csv").decode().rstrip("=")
+    (meta_dir / enc).write_text(
+        json.dumps(
+            {
+                "rule": "fit",
+                "starttime": t_start,
+                "endtime": t_end,
+                "input": ["analysis/ef/data/r18_in.csv"],
+                "input_checksums": {"analysis/ef/data/r18_in.csv": f"sha256:{in_sha}"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    eds.export(repo, "snakemake")
+    write_file(repo, "analysis/ef/data/r18_in.csv", "a\nDRIFTED\n")
+    write_store(
+        repo,
+        [make_obs(repo, "c_qsemi", created=[("analysis/ef/outputs/r18_out.csv", out_sha_a)], pre=1, post=2)],
+    )
+    write_manifest(
+        repo,
+        "sess_r18_qsemi",
+        actions=[
+            make_action(
+                repo,
+                "e_qsemi",
+                "c_qsemi",
+                script="analyze.py",
+                script_sha256=py_sha,
+                script_sha256_origin="pre-run-proven",
+                bash_cmd="python3 analyze.py --label ';' snakemake",
+            )
+        ],
+    )
+    ledger_py = cl.ClaimLedger(
+        claims=[cl.Claim(id="C_PY", title="quoted semi", scripts=["analyze.py"], tables=["analysis/ef/outputs/r18_out.csv"])]
+    )
+    res_py = cpv.verify_ledger_provenance(ledger_py, repo, default_mode="strict")
+    assert res_py["claims"]["C_PY"]["status"] == "verified", res_py
+
+    # 2. [R18-P2-2] Same-second rerun at `1796428810.50` with whole-second `observed_at`
+    #    `"2026-12-05T00:00:10Z"` supersedes the `1796428810.20` export cleanly!
+    (repo / ".living" / "log" / "declared-steps" / "snakemake" / "fit.json").unlink()
+    write_file(repo, "analysis/ef/data/r18_in.csv", "a\n1\n")
+    os.utime(in_path, (t_start - 5.0, t_start - 5.0))
+    os.utime(out_path, (t_end, t_end))
+    (meta_dir / enc).write_text(
+        json.dumps(
+            {
+                "rule": "fit",
+                "snakefile": "Snakefile",
+                "starttime": t_start,
+                "endtime": t_end,
+                "input": ["analysis/ef/data/r18_in.csv"],
+                "input_checksums": {"analysis/ef/data/r18_in.csv": f"sha256:{in_sha}"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    eds.export(repo, "snakemake")
+    write_file(repo, "analysis/ef/data/r18_in.csv", "a\nNEW_INPUT\n")
+    os.utime(out_path, (1796428810.50, 1796428810.50))
+    st_same_sec = out_path.stat()
+    write_store(
+        repo,
+        [
+            make_obs(
+                repo,
+                "c_same_sec",
+                created=[("analysis/ef/outputs/r18_out.csv", out_sha_a)],
+                pre=1,
+                post=2,
+                observed_at="2026-12-05T00:00:10Z",
+                identity_by_path={
+                    "analysis/ef/outputs/r18_out.csv": {
+                        "size": st_same_sec.st_size,
+                        "mtime_ns": st_same_sec.st_mtime_ns,
+                        "ctime_ns": st_same_sec.st_ctime_ns,
+                        "ino": st_same_sec.st_ino,
+                        "dev": st_same_sec.st_dev,
+                    }
+                },
+            )
+        ],
+    )
+    write_manifest(
+        repo,
+        "sess_r18_qsemi",
+        actions=[
+            make_action(
+                repo,
+                "e_same_sec",
+                "c_same_sec",
+                script="Snakefile",
+                script_sha256=sf_sha,
+                script_sha256_origin="pre-run-proven",
+                bash_cmd="snakemake -s Snakefile --cores 1",
+            )
+        ],
+    )
+    ledger_sf = cl.ClaimLedger(
+        claims=[cl.Claim(id="C_SF", title="same sec rerun", scripts=["Snakefile"], tables=["analysis/ef/outputs/r18_out.csv"])]
+    )
+    res_same = cpv.verify_ledger_provenance(ledger_sf, repo, default_mode="strict")
+    assert res_same["claims"]["C_SF"]["status"] == "verified", res_same
+
+    # 3. [R18-P2-3] Different bytes `B` exported at the SAME `expected_mtime = t_end`, disk has `A`
+    #    at that exact `t_end` (matching older observation) + drifted input -> MUST contradict!
+    (repo / ".living" / "log" / "declared-steps" / "snakemake" / "fit.json").unlink()
+    write_file(repo, "analysis/ef/data/r18_in.csv", "a\n1\n")
+    os.utime(in_path, (t_start - 5.0, t_start - 5.0))
+    write_file(repo, "analysis/ef/outputs/r18_out.csv", "y\nB_DIFFERENT\n")
+    os.utime(out_path, (t_end, t_end))
+    eds.export(repo, "snakemake")
+    # Put back bytes `A` at the EXACT same `t_end`, drift input, keep observation of `A` at `t_end`!
+    write_file(repo, "analysis/ef/data/r18_in.csv", "a\nDRIFTED_AGAIN\n")
+    write_file(repo, "analysis/ef/outputs/r18_out.csv", "y\nA\n")
+    os.utime(out_path, (t_end, t_end))
+    st_same_mt = out_path.stat()
+    write_store(
+        repo,
+        [
+            make_obs(
+                repo,
+                "c_same_mt",
+                created=[("analysis/ef/outputs/r18_out.csv", out_sha_a)],
+                pre=1,
+                post=2,
+                observed_at="2026-12-05T00:00:10Z",
+                identity_by_path={
+                    "analysis/ef/outputs/r18_out.csv": {
+                        "size": st_same_mt.st_size,
+                        "mtime_ns": st_same_mt.st_mtime_ns,
+                        "ctime_ns": st_same_mt.st_ctime_ns,
+                        "ino": st_same_mt.st_ino,
+                        "dev": st_same_mt.st_dev,
+                    }
+                },
+            )
+        ],
+    )
+    write_manifest(
+        repo,
+        "sess_r18_qsemi",
+        actions=[
+            make_action(
+                repo,
+                "e_same_mt",
+                "c_same_mt",
+                script="Snakefile",
+                script_sha256=sf_sha,
+                script_sha256_origin="pre-run-proven",
+                bash_cmd="snakemake -s Snakefile --cores 1",
+            )
+        ],
+    )
+    _assert_contradiction_three_modes(ledger_sf, repo, "C_SF", "declared_output_drifted")
+
+    # 4. [R18-P2-4] Huge JSON integer (`10**400`) in `expected_mtime` & `not_after_mtime` must NOT
+    #    raise `OverflowError` in standalone verification!
+    for p in (repo / ".mycelium" / "io" / "obs").rglob("*.ndjson"):
+        p.unlink()
+    for p in (repo / ".living" / "log" / "data-lineage").glob("*.json"):
+        p.unlink()
+    rec_path = repo / ".living" / "log" / "declared-steps" / "snakemake" / "fit.json"
+    rec_obj = json.loads(rec_path.read_text(encoding="utf-8"))
+    rec_obj["steps"][0]["inputs"][0]["not_after_mtime"] = 10**400
+    rec_obj["steps"][0]["outputs"][0]["expected_mtime"] = 10**400
+    rec_path.write_text(json.dumps(rec_obj), encoding="utf-8")
+    res_ovf = cpv.verify_ledger_provenance(ledger_sf, repo, default_mode="strict")
+    assert res_ovf["claims"]["C_SF"]["status"] == "unverified", res_ovf

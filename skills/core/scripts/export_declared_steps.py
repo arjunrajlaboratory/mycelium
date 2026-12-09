@@ -83,6 +83,7 @@ import binascii
 import contextlib
 import hashlib
 import json
+import math
 import os
 import posixpath
 import stat
@@ -251,6 +252,17 @@ def _repo_path(root: Path, base: str, raw: str) -> tuple[str | None, str | None]
     if not parts:
         return None, "outside-repository"
     return "/".join(parts), None
+
+
+def _finite_float(value: Any) -> float | None:
+    """Convert a JSON int/float (excluding bool) to a finite float, or None on overflow/NaN/Inf."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    try:
+        out = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
 
 
 def _file_entry(hasher: Hasher, base: str, raw: str, tool_hash: dict[str, str] | None,
@@ -750,8 +762,7 @@ def _snakemake_steps(root: Path, hasher: Hasher, warnings: list[str]) -> list[di
                    for rel in [_repo_path(root, "", raw)[0]] if rel):
             continue  # every output is gone: a record of nothing here
         body = job["body"]
-        start = body.get("starttime") if isinstance(body.get("starttime"), (int, float)) \
-            else None
+        start = _finite_float(body.get("starttime"))
         checksums = body.get("input_checksums") if isinstance(body.get("input_checksums"),
                                                                 dict) else {}
         inputs = []
@@ -768,7 +779,7 @@ def _snakemake_steps(root: Path, hasher: Hasher, warnings: list[str]) -> list[di
         # end time, so a file newer than that was rewritten after the job.
         outputs = []
         for raw, own in job["outputs"]:
-            end = own.get("endtime") if isinstance(own.get("endtime"), (int, float)) else None
+            end = _finite_float(own.get("endtime"))
             outputs.append(_file_entry(hasher, "", raw, None, exact_mtime=end))
         paths = sorted(o["path"] for o in outputs)
         ident = paths[0] if len(paths) == 1 else \
