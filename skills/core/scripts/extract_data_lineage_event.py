@@ -8573,7 +8573,10 @@ def _interpreter_name(token: str) -> str:
     name = os.path.basename(token)
     for prefix in ("python", "Rscript", "R", "jupyter", "snakemake", "nextflow", "sbatch",
                    "dvc"):
-        if name == prefix or (prefix == "python" and re.fullmatch(r"python[0-9.]*", name)):
+        if name == prefix or (
+            prefix == "python"
+            and re.fullmatch(r"(?:python|pypy)(?:\d+(?:\.\d+)*(?:[td]{1,2})?)?(?:\.exe)?", name)
+        ):
             return "python" if prefix == "python" else prefix
     return name
 

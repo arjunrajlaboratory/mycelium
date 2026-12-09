@@ -8613,3 +8613,140 @@ def test_r25_p2_2_p2_3_and_p3_1_snakemake_truncated_sibling_unprefixed_sha_and_p
     (meta_dir / enc2).write_text(json.dumps(m2_valid_bad), encoding="utf-8")
     eds.export(repo, "snakemake")
     _assert_contradiction_three_modes(ledger, repo, "C1", "declared_input_drifted")
+
+
+def test_r26_p2_2_free_threaded_python_committed_snakemake_and_inline_digest(repo: Path) -> None:
+    """[R26-P2-2]
+    1. Manifest redaction (`lineage_redact.commit_safe_command`) preserves `python3.14t -m snakemake`
+       instead of turning it into `<v> -m <v>`, so committed lineage retains Snakemake attribution.
+    2. `_interpreter_name` classifies `python3.14t` as `"python"`, preserving inline source
+       digests (`inline_sha256`) for `python3.14t -c ...` end-to-end."""
+    import lineage_redact
+
+    redacted = lineage_redact.commit_safe_command(
+        "python3.14t -m snakemake -s Snakefile --cores 1",
+        keep_paths=lineage_redact.commit_keep_paths(["Snakefile"]),
+    )
+    assert "python3.14t -m snakemake" in redacted, redacted
+    assert cpv._bash_cmd_invokes_snakemake(redacted) is True, redacted
+
+    assert hook_ev._interpreter_name("python3.14t") == "python"
+    assert hook_ev._interpreter_name("/opt/homebrew/bin/python3.14td") == "python"
+
+    # End-to-end inline `-c` and `-m snakemake` extraction + manifest redaction!
+    write_file(repo, "Snakefile", "rule all:\n    input: 'outputs/ft_smk.csv'\n")
+    _run_real_observed_call(
+        repo, "c_ft_smk", "python3.14t -m snakemake -s Snakefile --cores 1",
+        lambda: write_file(repo, "outputs/ft_smk.csv", "a\n1\n"),
+    )
+    _run_real_observed_call(
+        repo, "c_ft_inline", "python3.14t -c 'print(42)'",
+        lambda: write_file(repo, "outputs/ft_inl.csv", "a\n2\n"),
+    )
+    manifest = stop.extract(
+        repo / "events.tmp", "sess_r26_ft", str(repo), repo / ".mycelium" / "io" / "obs"
+    )
+    by_obs = {act.get("observation_id"): act for act in manifest["actions"]}
+    act_smk = by_obs["claude:c_ft_smk"]
+    assert cpv._bash_cmd_invokes_snakemake(act_smk.get("bash_cmd") or "") is True, act_smk
+    act_inl = by_obs["claude:c_ft_inline"]
+    step_argv = (act_inl.get("step") or {}).get("argv") or []
+    assert any(isinstance(tok, dict) and "inline_sha256" in tok for tok in step_argv), act_inl
+
+
+def test_r26_p2_3_and_p2_4_snakemake_symlink_missing_job_hash_and_historical_job(repo: Path) -> None:
+    """[R26-P2-3, R26-P2-4]
+    1. A symlinked sibling metadata file or missing `job_hash` on one sibling of a recorded
+       two-output Snakemake job must NOT emit split 1-output fragments; a clean rerun verifies
+       with zero false `declared_output_drifted`.
+    2. When an older valid 1-output job `{out1}` coexists with a newer valid 2-output job
+       `{out1, out2}`, truncating `out2`'s metadata must preserve BOTH historical records
+       instead of deleting `{out1}`."""
+    import base64
+
+    in_path, in_sha = write_file(repo, "analysis/ef/data/r26_in.csv", "a\n1\n")
+    out1_path, _ = write_file(repo, "analysis/ef/outputs/r26_out1.csv", "y\n1\n")
+    out2_path, _ = write_file(repo, "analysis/ef/outputs/r26_out2.csv", "y\n2\n")
+    t_start = 1796428805.0
+    t_end = 1796428810.0
+    os.utime(in_path, (t_start - 5.0, t_start - 5.0))
+    os.utime(out1_path, (t_end, t_end))
+    os.utime(out2_path, (t_end, t_end))
+
+    meta_dir = repo / ".snakemake" / "metadata"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    enc1 = base64.urlsafe_b64encode(b"analysis/ef/outputs/r26_out1.csv").decode().rstrip("=")
+    enc2 = base64.urlsafe_b64encode(b"analysis/ef/outputs/r26_out2.csv").decode().rstrip("=")
+    base_meta = {
+        "rule": "fit26",
+        "job_hash": 88,
+        "shellcmd": "python run26.py",
+        "snakefile": "Snakefile",
+        "starttime": t_start,
+        "endtime": t_end,
+        "input": ["analysis/ef/data/r26_in.csv"],
+        "input_checksums": {"analysis/ef/data/r26_in.csv": f"sha256:{in_sha}"},
+    }
+    (meta_dir / enc1).write_text(json.dumps(base_meta), encoding="utf-8")
+    (meta_dir / enc2).write_text(json.dumps(base_meta), encoding="utf-8")
+    eds.export(repo, "snakemake")
+    rec_path = repo / eds.record_path("snakemake", "fit26")
+
+    # (a) Replace sibling `out2` metadata with a symlink -> NO split 1-output fragment!
+    target_json = repo / "analysis" / "ef" / "outputs" / "fake_meta.json"
+    target_json.write_text(json.dumps(base_meta), encoding="utf-8")
+    (meta_dir / enc2).unlink()
+    (meta_dir / enc2).symlink_to(target_json)
+    eds.export(repo, "snakemake")
+    rec_sym = json.loads(rec_path.read_text(encoding="utf-8"))
+    assert len(rec_sym["steps"]) == 1 and len(rec_sym["steps"][0]["outputs"]) == 2, rec_sym["steps"]
+
+    # (b) Delete `job_hash` from sibling `out2` metadata -> NO split 1-output fragments!
+    (meta_dir / enc2).unlink()
+    no_jh = dict(base_meta)
+    del no_jh["job_hash"]
+    (meta_dir / enc2).write_text(json.dumps(no_jh), encoding="utf-8")
+    eds.export(repo, "snakemake")
+    rec_njh = json.loads(rec_path.read_text(encoding="utf-8"))
+    assert len(rec_njh["steps"]) == 1 and len(rec_njh["steps"][0]["outputs"]) == 2, rec_njh["steps"]
+
+    # Clean rerun replaces cleanly with ZERO false `declared_output_drifted`!
+    t_start2 = t_start + 100.0
+    t_end2 = t_end + 100.0
+    write_file(repo, "analysis/ef/outputs/r26_out1.csv", "y\n10\n")
+    write_file(repo, "analysis/ef/outputs/r26_out2.csv", "y\n20\n")
+    os.utime(out1_path, (t_end2, t_end2))
+    os.utime(out2_path, (t_end2, t_end2))
+    rerun_meta = dict(base_meta, starttime=t_start2, endtime=t_end2)
+    (meta_dir / enc1).write_text(json.dumps(rerun_meta), encoding="utf-8")
+    (meta_dir / enc2).write_text(json.dumps(rerun_meta), encoding="utf-8")
+    eds.export(repo, "snakemake")
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="R26 smk", tables=["analysis/ef/outputs/r26_out1.csv"])]
+    )
+    res_clean = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    assert res_clean["claims"]["C1"]["contradictions"] == [], res_clean["claims"]["C1"]
+
+    # (c) [R26-P2-4] Historical 1-output job `{out1}` + newer 2-output job `{out1, out2}`:
+    # truncating `out2`'s metadata MUST preserve BOTH records (never delete `{out1}`)!
+    rec_path.unlink()
+    (meta_dir / enc2).unlink()
+    meta_1 = dict(base_meta, rule="fit26_hist", job_hash=101, starttime=t_start, endtime=t_end)
+    os.utime(out1_path, (t_end, t_end))
+    (meta_dir / enc1).write_text(json.dumps(meta_1), encoding="utf-8")
+    eds.export(repo, "snakemake")
+
+    meta_2 = dict(base_meta, rule="fit26_hist", job_hash=102, starttime=t_start2, endtime=t_end2)
+    os.utime(out1_path, (t_end2, t_end2))
+    os.utime(out2_path, (t_end2, t_end2))
+    (meta_dir / enc1).write_text(json.dumps(meta_2), encoding="utf-8")
+    (meta_dir / enc2).write_text(json.dumps(meta_2), encoding="utf-8")
+    eds.export(repo, "snakemake")
+    hist_path = repo / eds.record_path("snakemake", "fit26_hist")
+    before = json.loads(hist_path.read_text(encoding="utf-8"))
+    assert sorted(len(s["outputs"]) for s in before["steps"]) == [1, 2], before["steps"]
+
+    (meta_dir / enc2).write_text("{truncated", encoding="utf-8")
+    eds.export(repo, "snakemake")
+    after = json.loads(hist_path.read_text(encoding="utf-8"))
+    assert sorted(len(s["outputs"]) for s in after["steps"]) == [1, 2], after["steps"]

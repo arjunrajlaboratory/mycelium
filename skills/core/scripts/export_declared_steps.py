@@ -707,7 +707,12 @@ def _dvc_steps(root: Path, hasher: Hasher,
 # Snakemake
 
 
-def _b64_tree(folder: Path, warnings: list[str]) -> Iterator[tuple[str, Path]]:
+def _b64_tree(
+    folder: Path,
+    warnings: list[str],
+    *,
+    skipped_names: set[str] | None = None,
+) -> Iterator[tuple[str, Path]]:
     """(decoded name, file) for every record Snakemake keeps in ``folder``.
     Snakemake names a record by the urlsafe base64 of its output path, split
     into ``@``-prefixed folders when longer than a file name may be."""
@@ -716,16 +721,22 @@ def _b64_tree(folder: Path, warnings: list[str]) -> Iterator[tuple[str, Path]]:
         parts = Path(dirpath).relative_to(folder).parts
         prefix = "".join(part[1:] for part in parts if part.startswith("@"))
         for filename in sorted(filenames):
-            if (Path(dirpath) / filename).is_symlink():
-                warnings.append(f"linked Snakemake record {filename}; skipped")
-                continue
             encoded = prefix + filename
+            decoded_name: str | None = None
             try:
-                name = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode()
+                decoded_name = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode()
             except (binascii.Error, UnicodeDecodeError, ValueError):
+                decoded_name = None
+            full = Path(dirpath) / filename
+            if full.is_symlink():
+                warnings.append(f"linked Snakemake record {filename}; skipped")
+                if skipped_names is not None and decoded_name is not None:
+                    skipped_names.add(decoded_name)
+                continue
+            if decoded_name is None:
                 warnings.append(f"unreadable Snakemake record {filename}; skipped")
                 continue
-            yield name, Path(dirpath) / filename
+            yield decoded_name, full
 
 
 _HEX_CHARS = frozenset("0123456789abcdefABCDEF")
@@ -763,10 +774,14 @@ def _snakemake_steps(
                         "--directory); nothing exported")
         return []
     incomplete_dir = _real_dir(root, ".snakemake/incomplete")
-    incomplete = {name for name, _ in _b64_tree(incomplete_dir, warnings)} \
-        if incomplete_dir else set()
+    incomplete_skipped: set[str] = set()
+    incomplete = (
+        {name for name, _ in _b64_tree(incomplete_dir, warnings, skipped_names=incomplete_skipped)}
+        | incomplete_skipped
+    ) if incomplete_dir else set()
     jobs: dict[tuple, dict[str, Any]] = {}
-    for output, path in _b64_tree(meta, warnings):
+    skipped_meta_names: set[str] = set()
+    for output, path in _b64_tree(meta, warnings, skipped_names=skipped_meta_names):
         rel, _ = _repo_path(root, "", output)
         try:
             body = json.loads(path.read_text(encoding="utf-8"))
@@ -781,20 +796,47 @@ def _snakemake_steps(
             continue
         if rel is None:
             continue  # not a repository file
-        # [R24-P2-1 + R25-P2-2] Group EVERY output of a job BEFORE checking `incomplete` or
-        # malformed fields, and normalize non-scalar `job_hash`/`shellcmd` so list/dict values
-        # never abort export with `TypeError`.
+        # [R24-P2-1 + R25-P2-2 + R26-P2-3] Group EVERY output of a job BEFORE checking `incomplete`
+        # or malformed fields. Normalize non-scalar `job_hash`/`shellcmd`, track missing/null
+        # `job_hash` in `corrupted_outputs` so a damaged sibling cannot split a recorded
+        # multi-output job, and group valid-`job_hash` siblings by `(rule, job_hash)` so a mutated
+        # `shellcmd` on one sibling skips the whole job rather than splitting it.
         raw_jh = body.get("job_hash")
         raw_sc = body.get("shellcmd")
-        jh_scalar = isinstance(raw_jh, (type(None), bool, int, float, str))
+        jh_valid = (isinstance(raw_jh, int) and not isinstance(raw_jh, bool)) or (
+            isinstance(raw_jh, str) and bool(raw_jh.strip())
+        )
+        jh_missing = raw_jh is None
         sc_scalar = isinstance(raw_sc, (type(None), str))
-        jh_key = raw_jh if jh_scalar else json.dumps(raw_jh, sort_keys=True)
         sc_key = raw_sc if sc_scalar else json.dumps(raw_sc, sort_keys=True)
-        key = (body["rule"], jh_key, sc_key)
-        job = jobs.setdefault(key, {"body": body, "outputs": [], "skip": False})
+        if jh_valid:
+            key = (body["rule"], "jh", raw_jh)
+        elif jh_missing:
+            key = (body["rule"], "no_jh", sc_key)
+        else:
+            key = (body["rule"], "bad_jh", json.dumps(raw_jh, sort_keys=True), sc_key)
+        job = jobs.setdefault(
+            key, {"body": body, "outputs": [], "skip": False, "shellcmds": set(), "missing_jh": False}
+        )
         job["outputs"].append((output, body))
-        if not jh_scalar or not sc_scalar:
+        if sc_scalar:
+            job["shellcmds"].add(raw_sc)
+        if not sc_scalar or (not jh_valid and not jh_missing):
             warnings.append(f"malformed Snakemake job_hash/shellcmd for {output}; skipped")
+            job["skip"] = True
+            if corrupted_outputs is not None:
+                corrupted_outputs.add(rel)
+            continue
+        if jh_missing:
+            job["missing_jh"] = True
+            if corrupted_outputs is not None:
+                corrupted_outputs.add(rel)
+            if "job_hash" in body:
+                warnings.append(f"null Snakemake job_hash for {output}; skipped")
+                job["skip"] = True
+                continue
+        if len(job["shellcmds"]) > 1:
+            warnings.append(f"conflicting Snakemake shellcmd across siblings for {output}; skipped")
             job["skip"] = True
             if corrupted_outputs is not None:
                 corrupted_outputs.add(rel)
@@ -818,8 +860,14 @@ def _snakemake_steps(
             if corrupted_outputs is not None:
                 corrupted_outputs.add(rel)
             continue
+    if corrupted_outputs is not None:
+        for raw_skip in skipped_meta_names:
+            rel_skip, _ = _repo_path(root, "", raw_skip)
+            if rel_skip is not None:
+                corrupted_outputs.add(rel_skip)
     steps = []
-    for (rule, _, _), job in jobs.items():
+    for key_tuple, job in jobs.items():
+        rule = key_tuple[0]
         if job.get("skip"):
             if corrupted_outputs is not None:
                 for raw_o, _ in job["outputs"]:
@@ -1072,27 +1120,29 @@ def _snakemake_rule_steps(
                 return False
         return True
 
-    fresh = {key(s): s for s in new if fresh_job(s)}
-    kept = [_reverify(hasher, s) for s in old if isinstance(s, dict) and key(s) not in fresh]
-    kept_keys = {key(s) for s in kept}
+    old_steps = [s for s in old if isinstance(s, dict)]
+    old_keys = {key(s) for s in old_steps}
 
     def is_corrupted_split(step: dict[str, Any]) -> bool:
-        # [R25-P2-2] If a sibling output's metadata file was truncated/unreadable/malformed,
-        # do NOT add a strict-subset split fragment beside the kept full multi-output record.
+        # [R25-P2-2 + R26-P2-3 + R26-P2-4] If ANY member of a recorded multi-output job had
+        # truncated/symlinked/malformed/missing-job_hash metadata, reject strict-subset split
+        # fragments BEFORE building `fresh` and `kept` so neither a phantom fragment is added
+        # nor a legitimate historical single-output job is deleted!
         if not corrupted_outputs:
             return False
         s_outs = key(step)
         if not s_outs:
             return False
-        for o_outs in kept_keys:
-            if s_outs < o_outs and bool((o_outs - s_outs) & corrupted_outputs):
+        for o_outs in old_keys:
+            if s_outs < o_outs and bool(o_outs & corrupted_outputs):
                 return True
         return False
 
-    return kept + [
-        s for s in new
-        if not is_corrupted_split(s) and (key(s) in fresh or key(s) not in kept_keys)
-    ]
+    valid_new = [s for s in new if not is_corrupted_split(s)]
+    fresh = {key(s): s for s in valid_new if fresh_job(s)}
+    kept = [_reverify(hasher, s) for s in old_steps if key(s) not in fresh]
+    kept_keys = {key(s) for s in kept}
+    return kept + [s for s in valid_new if key(s) in fresh or key(s) not in kept_keys]
 
 
 def _tracked(root: Path, rel: Path) -> bool:

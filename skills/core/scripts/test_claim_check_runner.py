@@ -3331,13 +3331,28 @@ def test_r24_p1_2_toml_inline_tables_fallback_without_tomllib(
 def test_r25_p1_1_toml_unicode_escapes_fallback_without_tomllib(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """[R25-P1-1] Without `tomllib` (Python 3.10 fallback), TOML `\\uXXXX` and `\\UXXXXXXXX`
-    Unicode scalar escapes in keys and `python_files` patterns must decode identically to `tomllib`."""
+    """[R25-P1-1, R26-P3-1] Without `tomllib` (Python 3.10 fallback), TOML `\\uXXXX` and
+    `\\UXXXXXXXX` Unicode scalar escapes in keys and `python_files` patterns must decode
+    identically to `tomllib`, and surrogates, out-of-range scalars, and malformed escapes
+    must be rejected with `ValueError`."""
     monkeypatch.setitem(sys.modules, "tomllib", None)
 
     u_toml = '[tool."\\u0070ytest".ini_options]\n"\\u0070ython_files" = ["\\u0076erify_*.py", "\\U00000063heck_*.py"]\n'
     has_sec, pats = ccr._extract_toml_python_files(u_toml)
     assert has_sec is True and pats == ["verify_*.py", "check_*.py"], (has_sec, pats)
+
+    # [R26-P3-1] Pin rejection of surrogates, out-of-range scalars, and malformed/short escapes.
+    for bad_esc in (
+        '\\uD800',
+        '\\uDFFF',
+        '\\U00110000',
+        '\\u007',
+        '\\uZZZZ',
+        '\\U0000006',
+        '\\q',
+    ):
+        with pytest.raises(ValueError):
+            ccr._unescape_toml_basic_string(bad_esc, multiline=False)
 
     repo = tmp_path / "r_uni"
     _write(repo / "pyproject.toml", '[tool.pytest.ini_options]\npython_files = ["\\u0076erify_*.py"]\n')
@@ -3374,3 +3389,96 @@ def test_r25_p2_4_invalid_nested_pyproject_toml_not_bypassed(
     rec2 = ccr.run_claim_checks(c1, ledger, root, runner="pytest")
     assert rec2["status"] == "failed", rec2
     assert rec2["checks"][0]["exit_code"] == 4, rec2
+
+
+def test_r26_p1_1_auto_mode_malformed_nested_toml_never_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R26-P1-1] Under `runner='auto'`, a malformed nested `pyproject.toml` must NEVER fall
+    through to plain Python execution and emit a passing receipt for a custom-named test file
+    like `checks/verify_ok.py` containing a failing test function."""
+    _write(tmp_path / "pytest.ini", "[pytest]\npython_files = verify_*.py\n")
+    _write(tmp_path / "pkg" / "pyproject.toml", "[tool.pytest\nbroken = [1, 2\n")
+    _write(tmp_path / "pkg" / "checks" / "verify_ok.py", "def test_fail():\n    assert False\n")
+    root, ledger, c1 = _basic_repo(tmp_path, checks=["pkg/checks/verify_ok.py"])
+
+    rec_auto = ccr.run_claim_checks(c1, ledger, root, runner="auto")
+    assert rec_auto["status"] == "failed", rec_auto
+    assert rec_auto["checks"][0]["runner"] == "pytest", rec_auto
+    assert rec_auto["checks"][0]["exit_code"] == 4, rec_auto
+
+    # Also verify fail-closed when pytest is unavailable (never falls back to plain python).
+    monkeypatch.setattr(ccr, "_probe_pytest_available", lambda *_a, **_kw: False)
+    rec_nopy = ccr.run_claim_checks(c1, ledger, root, runner="auto")
+    assert rec_nopy["status"] == "error", rec_nopy
+    assert "invalid_pytest_config" in (rec_nopy["checks"][0]["failure_reason"] or ""), rec_nopy
+
+
+def test_r26_p2_1_toml_fallback_strict_bare_values_dups_and_invalid_utf8(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R26-P2-1]
+    1. Python 3.10 fallback TOML parser rejects bare non-scalar values (`version = nonsense`),
+       duplicate keys/tables, inline table trailing commas/newlines, and frozen inline table
+       mutations while accepting valid TOML 1.0 scalars.
+    2. Invalid UTF-8 bytes in nested `pyproject.toml` fail closed (`unsafe_pytest_config`)
+       under both `tomllib` and the 3.10 fallback, in both `pytest` and `auto` modes."""
+    # Valid TOML 1.0 scalars still parse cleanly under fallback.
+    monkeypatch.setitem(sys.modules, "tomllib", None)
+    valid_toml = (
+        '[project]\n'
+        'ok = true\n'
+        'n = 1_000\n'
+        'hx = 0xff_00\n'
+        'fl = -1.5e+2\n'
+        'infv = inf\n'
+        'd = 2026-12-09\n'
+        'dt = 2026-12-09 05:00:00Z\n'
+        '[tool.pytest.ini_options]\n'
+        'python_files = ["verify_*.py"]\n'
+    )
+    has_sec, pats, err = ccr._parse_toml_pytest_config(valid_toml)
+    assert (has_sec, pats, err) == (True, ["verify_*.py"], False), (has_sec, pats, err)
+
+    # Malformed TOML cases that previously slipped past the 3.10 fallback MUST fail.
+    for bad_toml in (
+        '[project]\nversion = nonsense\n',
+        '[project]\na = 1\na = 2\n',
+        '[tool.pytest]\naddopts = "-q"\n[tool.pytest]\nminversion = "8.0"\n',
+        't = { a = 1, }\n',
+        't = {\na = 1\n}\n',
+        't = { a = 1 }\nt.b = 2\n',
+        'a.b = 1\n[a]\nc = 2\n',
+        'foo$bar = 1\n',
+    ):
+        _hs, _p, perr = ccr._parse_toml_pytest_config(bad_toml)
+        assert perr is True, bad_toml
+
+    # End-to-end: `version = nonsense` in child `pyproject.toml` pins child (exits 4) under fallback.
+    repo1 = tmp_path / "r_bare"
+    _write(repo1 / "pytest.ini", "[pytest]\npython_files = verify_*.py\n")
+    _write(repo1 / "pkg" / "pyproject.toml", "[project]\nversion = nonsense\n")
+    _write(repo1 / "pkg" / "checks" / "verify_ok.py", "def test_fail():\n    assert False\n")
+    r1, l1, c1 = _basic_repo(repo1, checks=["pkg/checks/verify_ok.py"])
+    for mode in ("pytest", "auto"):
+        rec = ccr.run_claim_checks(c1, l1, r1, runner=mode)
+        assert rec["status"] == "failed", (mode, rec)
+        assert rec["checks"][0]["exit_code"] == 4, (mode, rec)
+
+    # End-to-end: invalid UTF-8 bytes in child `pyproject.toml` fail closed with BOTH parsers.
+    repo2 = tmp_path / "r_utf8"
+    _write(repo2 / "pytest.ini", "[pytest]\npython_files = verify_*.py\n")
+    (repo2 / "pkg").mkdir(parents=True, exist_ok=True)
+    (repo2 / "pkg" / "pyproject.toml").write_bytes(b"[project]\nname = '\xff\xfe'\n")
+    _write(repo2 / "pkg" / "checks" / "verify_ok.py", "def test_fail():\n    assert False\n")
+    r2, l2, c2 = _basic_repo(repo2, checks=["pkg/checks/verify_ok.py"])
+    for mode in ("pytest", "auto"):
+        rec_fb = ccr.run_claim_checks(c2, l2, r2, runner=mode)
+        assert rec_fb["status"] == "error", (mode, rec_fb)
+        assert "unsafe_pytest_config:pkg/pyproject.toml" in (rec_fb["checks"][0]["failure_reason"] or ""), rec_fb
+
+    monkeypatch.undo()
+    for mode in ("pytest", "auto"):
+        rec_nat = ccr.run_claim_checks(c2, l2, r2, runner=mode)
+        assert rec_nat["status"] == "error", (mode, rec_nat)
+        assert "unsafe_pytest_config:pkg/pyproject.toml" in (rec_nat["checks"][0]["failure_reason"] or ""), rec_nat

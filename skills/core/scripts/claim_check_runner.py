@@ -767,14 +767,112 @@ def _parse_toml_string_array(arr_text: str) -> list[str]:
     return out
 
 
+_TOML_BARE_KEY_RE = re.compile(r"\A[A-Za-z0-9_-]+\Z")
+_TOML_INT_DEC_RE = re.compile(r"\A[+-]?(?:0|[1-9](?:_?[0-9])*)\Z")
+_TOML_INT_HEX_RE = re.compile(r"\A0x[0-9a-fA-F](?:_?[0-9a-fA-F])*\Z")
+_TOML_INT_OCT_RE = re.compile(r"\A0o[0-7](?:_?[0-7])*\Z")
+_TOML_INT_BIN_RE = re.compile(r"\A0b[01](?:_?[01])*\Z")
+_TOML_FLOAT_SPECIAL_RE = re.compile(r"\A[+-]?(?:inf|nan)\Z")
+_TOML_FLOAT_DEC_RE = re.compile(
+    r"\A[+-]?(?:0|[1-9](?:_?[0-9])*)"
+    r"(?:\.[0-9](?:_?[0-9])*(?:[eE][+-]?[0-9](?:_?[0-9])*)?|[eE][+-]?[0-9](?:_?[0-9])*)\Z"
+)
+_TOML_DATE_RE = re.compile(r"\A(\d{4})-(\d{2})-(\d{2})\Z")
+_TOML_TIME_RE = re.compile(r"\A(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?\Z")
+_TOML_DATETIME_RE = re.compile(
+    r"\A(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?"
+    r"(?:([Zz])|([+-])(\d{2}):(\d{2}))?\Z"
+)
+
+
+def _check_toml_control_chars(raw: str, *, multiline: bool) -> None:
+    """Reject illegal unescaped TOML 1.0 control chars and bare CR."""
+    n = len(raw)
+    for i, ch in enumerate(raw):
+        o = ord(ch)
+        if ch == "\r":
+            if multiline and i + 1 < n and raw[i + 1] == "\n":
+                continue
+            raise ValueError("bare CR in TOML text")
+        if ch == "\n":
+            if multiline:
+                continue
+            raise ValueError("unescaped newline in TOML single-line string")
+        if ch == "\t":
+            continue
+        if o < 0x20 or o == 0x7F:
+            raise ValueError(f"illegal control character U+{o:04X} in TOML")
+
+
+def _parse_toml_bare_scalar(raw: str) -> Any:
+    """Validate and decode a TOML 1.0 bare scalar (bool, int, float, RFC 3339 date/time);
+    raises `ValueError` on arbitrary bare identifiers like `version = nonsense` [R26-P2-1]."""
+    if raw == "true":
+        return True
+    if raw == "false":
+        return False
+    if _TOML_INT_DEC_RE.fullmatch(raw):
+        return int(raw.replace("_", ""), 10)
+    if _TOML_INT_HEX_RE.fullmatch(raw):
+        return int(raw.replace("_", ""), 16)
+    if _TOML_INT_OCT_RE.fullmatch(raw):
+        return int(raw.replace("_", ""), 8)
+    if _TOML_INT_BIN_RE.fullmatch(raw):
+        return int(raw.replace("_", ""), 2)
+    if _TOML_FLOAT_SPECIAL_RE.fullmatch(raw):
+        return float(raw)
+    if _TOML_FLOAT_DEC_RE.fullmatch(raw):
+        return float(raw.replace("_", ""))
+    m_dt = _TOML_DATETIME_RE.fullmatch(raw)
+    if m_dt:
+        y, mo, d = int(m_dt.group(1)), int(m_dt.group(2)), int(m_dt.group(3))
+        hh, mm, ss = int(m_dt.group(4)), int(m_dt.group(5)), int(m_dt.group(6))
+        frac = m_dt.group(7)
+        us = int((frac[:6]).ljust(6, "0")) if frac else 0
+        tz: dt.timezone | None = None
+        if m_dt.group(8):
+            tz = dt.timezone.utc
+        elif m_dt.group(9):
+            off_h, off_m = int(m_dt.group(10)), int(m_dt.group(11))
+            if off_h > 23 or off_m > 59:
+                raise ValueError(f"invalid TOML timezone offset: {raw!r}")
+            delta = dt.timedelta(hours=off_h, minutes=off_m)
+            tz = dt.timezone(delta if m_dt.group(9) == "+" else -delta)
+        return dt.datetime(y, mo, d, hh, mm, ss, us, tzinfo=tz)
+    m_d = _TOML_DATE_RE.fullmatch(raw)
+    if m_d:
+        return dt.date(int(m_d.group(1)), int(m_d.group(2)), int(m_d.group(3)))
+    m_t = _TOML_TIME_RE.fullmatch(raw)
+    if m_t:
+        frac = m_t.group(4)
+        us = int((frac[:6]).ljust(6, "0")) if frac else 0
+        return dt.time(int(m_t.group(1)), int(m_t.group(2)), int(m_t.group(3)), us)
+    raise ValueError(f"invalid TOML bare value: {raw!r}")
+
+
 def _skip_toml_ws_and_comments(s: str, pos: int) -> int:
     n = len(s)
     while pos < n:
         ch = s[pos]
-        if ch in " \t\r\n":
+        if ch in " \t\n":
             pos += 1
+        elif ch == "\r":
+            if pos + 1 < n and s[pos + 1] == "\n":
+                pos += 2
+            else:
+                raise ValueError("bare CR in TOML document")
         elif ch == "#":
+            pos += 1
             while pos < n and s[pos] != "\n":
+                c = s[pos]
+                o = ord(c)
+                if c == "\r":
+                    if pos + 1 < n and s[pos + 1] == "\n":
+                        pos += 1
+                        break
+                    raise ValueError("bare CR in TOML comment")
+                if c != "\t" and (o < 0x20 or o == 0x7F):
+                    raise ValueError(f"illegal control character U+{o:04X} in TOML comment")
                 pos += 1
         else:
             break
@@ -782,7 +880,7 @@ def _skip_toml_ws_and_comments(s: str, pos: int) -> int:
 
 
 def _parse_toml_key_at(s: str, pos: int) -> tuple[tuple[str, ...] | None, int]:
-    """Parse a TOML dotted key starting at `pos` (bare, basic, or literal segments)."""
+    """Parse a TOML 1.0 dotted key starting at `pos` (bare, basic, or literal segments)."""
     n = len(s)
     parts: list[str] = []
     while pos < n:
@@ -795,6 +893,8 @@ def _parse_toml_key_at(s: str, pos: int) -> tuple[tuple[str, ...] | None, int]:
             pos += 1
             start = pos
             while pos < n:
+                if s[pos] in ("\n", "\r"):
+                    raise ValueError("unterminated TOML quoted key")
                 if s[pos] == "\\" and pos + 1 < n:
                     pos += 2
                     continue
@@ -803,23 +903,27 @@ def _parse_toml_key_at(s: str, pos: int) -> tuple[tuple[str, ...] | None, int]:
                 pos += 1
             if pos >= n or s[pos] != '"':
                 return None, pos
-            parts.append(_unescape_toml_basic_string(s[start:pos], multiline=False))
+            raw_seg = s[start:pos]
+            _check_toml_control_chars(raw_seg, multiline=False)
+            parts.append(_unescape_toml_basic_string(raw_seg, multiline=False))
             pos += 1
         elif ch == "'":
             pos += 1
             start = pos
-            while pos < n and s[pos] != "'":
+            while pos < n and s[pos] not in ("'", "\n", "\r"):
                 pos += 1
             if pos >= n or s[pos] != "'":
                 return None, pos
-            parts.append(s[start:pos])
+            raw_seg = s[start:pos]
+            _check_toml_control_chars(raw_seg, multiline=False)
+            parts.append(raw_seg)
             pos += 1
         else:
             start = pos
             while pos < n and s[pos] not in ".= \t\r\n\"'[]{},#":
                 pos += 1
             seg = s[start:pos]
-            if not seg:
+            if not seg or not _TOML_BARE_KEY_RE.fullmatch(seg):
                 return None, pos
             parts.append(seg)
         while pos < n and s[pos] in " \t":
@@ -831,24 +935,67 @@ def _parse_toml_key_at(s: str, pos: int) -> tuple[tuple[str, ...] | None, int]:
     return (tuple(parts) if parts else None), pos
 
 
-def _set_toml_dotted(target: dict[str, Any], key_parts: tuple[str, ...], val: Any) -> None:
+def _freeze_toml_subtree(obj: Any, frozen_tables: set[int]) -> None:
+    if isinstance(obj, dict):
+        frozen_tables.add(id(obj))
+        for v in obj.values():
+            _freeze_toml_subtree(v, frozen_tables)
+    elif isinstance(obj, list):
+        for item in obj:
+            _freeze_toml_subtree(item, frozen_tables)
+
+
+def _set_toml_dotted(
+    target: dict[str, Any],
+    key_parts: tuple[str, ...],
+    val: Any,
+    *,
+    explicit_tables: set[int],
+    header_tables: set[int],
+    frozen_tables: set[int],
+) -> None:
     cur = target
     for seg in key_parts[:-1]:
-        nxt = cur.get(seg)
-        if not isinstance(nxt, dict):
+        if id(cur) in frozen_tables:
+            raise ValueError(f"cannot mutate immutable TOML table at {seg!r}")
+        if seg in cur:
+            nxt = cur[seg]
+            if not isinstance(nxt, dict):
+                raise ValueError(f"cannot redefine TOML non-table key {seg!r}")
+            if id(nxt) in frozen_tables or id(nxt) in header_tables:
+                raise ValueError(f"cannot extend TOML table {seg!r} via dotted key")
+            cur = nxt
+        else:
             nxt = {}
             cur[seg] = nxt
-        cur = nxt
-    cur[key_parts[-1]] = val
+            explicit_tables.add(id(nxt))
+            cur = nxt
+    leaf = key_parts[-1]
+    if id(cur) in frozen_tables:
+        raise ValueError(f"cannot mutate immutable TOML table at {leaf!r}")
+    if leaf in cur:
+        raise ValueError(f"duplicate TOML key {leaf!r}")
+    cur[leaf] = val
 
 
-def _parse_toml_value_at(s: str, pos: int, depth: int = 0) -> tuple[Any, int]:
-    """Recursive-descent TOML value parser (Python 3.10 fallback without `tomllib`)
-    supporting strings (single/multiline basic & literal with `\\u`/`\\U` escapes), arrays,
-    and nested inline tables; raises `ValueError` on malformed TOML [R21-P2-3, R22-P2-4,
-    R23-P2-1, R24-P1-2, R25-P1-1, R25-P2-4]."""
+def _parse_toml_value_at(
+    s: str,
+    pos: int,
+    depth: int = 0,
+    *,
+    frozen_tables: set[int],
+    inline_only: bool = False,
+) -> tuple[Any, int]:
+    """Recursive-descent TOML 1.0 value parser (Python 3.10 fallback without `tomllib`)
+    supporting strings (single/multiline basic & literal with `\\u`/`\\U` escapes), validated
+    scalars, arrays, and nested inline tables; raises `ValueError` on malformed TOML
+    [R21-P2-3, R22-P2-4, R23-P2-1, R24-P1-2, R25-P1-1, R25-P2-4, R26-P2-1]."""
     n = len(s)
-    pos = _skip_toml_ws_and_comments(s, pos)
+    if inline_only:
+        while pos < n and s[pos] in " \t":
+            pos += 1
+    else:
+        pos = _skip_toml_ws_and_comments(s, pos)
     if pos >= n or depth > 32:
         raise ValueError("unexpected end of TOML value")
     if s.startswith('"""', pos):
@@ -861,7 +1008,9 @@ def _parse_toml_value_at(s: str, pos: int, depth: int = 0) -> tuple[Any, int]:
             pos += 1
         if not s.startswith('"""', pos):
             raise ValueError("unterminated TOML multiline basic string")
-        val = _unescape_toml_basic_string(s[start:pos], multiline=True)
+        raw_body = s[start:pos]
+        _check_toml_control_chars(raw_body, multiline=True)
+        val = _unescape_toml_basic_string(raw_body, multiline=True)
         pos += 3
         # Handle up to 2 extra quotes immediately before closing `"""` per TOML 1.0.
         extra_q = 0
@@ -869,6 +1018,8 @@ def _parse_toml_value_at(s: str, pos: int, depth: int = 0) -> tuple[Any, int]:
             val += '"'
             pos += 1
             extra_q += 1
+        if pos < n and s[pos] == '"':
+            raise ValueError("too many quotes closing TOML multiline basic string")
         return val, pos
     if s.startswith("'''", pos):
         pos += 3
@@ -876,13 +1027,17 @@ def _parse_toml_value_at(s: str, pos: int, depth: int = 0) -> tuple[Any, int]:
         end = s.find("'''", start)
         if end == -1:
             raise ValueError("unterminated TOML multiline literal string")
-        val = _trim_toml_multiline_literal(s[start:end])
+        raw_body = s[start:end]
+        _check_toml_control_chars(raw_body, multiline=True)
+        val = _trim_toml_multiline_literal(raw_body)
         pos = end + 3
         extra_q = 0
         while pos < n and s[pos] == "'" and extra_q < 2:
             val += "'"
             pos += 1
             extra_q += 1
+        if pos < n and s[pos] == "'":
+            raise ValueError("too many quotes closing TOML multiline literal string")
         return val, pos
     ch = s[pos]
     if ch == '"':
@@ -899,7 +1054,9 @@ def _parse_toml_value_at(s: str, pos: int, depth: int = 0) -> tuple[Any, int]:
             pos += 1
         if pos >= n or s[pos] != '"':
             raise ValueError("unterminated TOML basic string")
-        val = _unescape_toml_basic_string(s[start:pos], multiline=False)
+        raw_body = s[start:pos]
+        _check_toml_control_chars(raw_body, multiline=False)
+        val = _unescape_toml_basic_string(raw_body, multiline=False)
         return val, pos + 1
     if ch == "'":
         pos += 1
@@ -908,7 +1065,9 @@ def _parse_toml_value_at(s: str, pos: int, depth: int = 0) -> tuple[Any, int]:
             pos += 1
         if pos >= n or s[pos] != "'":
             raise ValueError("unterminated TOML literal string")
-        return s[start:pos], pos + 1
+        raw_body = s[start:pos]
+        _check_toml_control_chars(raw_body, multiline=False)
+        return raw_body, pos + 1
     if ch == "[":
         pos += 1
         items: list[Any] = []
@@ -918,7 +1077,9 @@ def _parse_toml_value_at(s: str, pos: int, depth: int = 0) -> tuple[Any, int]:
                 raise ValueError("unterminated TOML array")
             if s[pos] == "]":
                 return items, pos + 1
-            item, new_pos = _parse_toml_value_at(s, pos, depth + 1)
+            item, new_pos = _parse_toml_value_at(
+                s, pos, depth + 1, frozen_tables=frozen_tables, inline_only=False
+            )
             items.append(item)
             pos = _skip_toml_ws_and_comments(s, new_pos)
             if pos < n and s[pos] == ",":
@@ -931,45 +1092,70 @@ def _parse_toml_value_at(s: str, pos: int, depth: int = 0) -> tuple[Any, int]:
     if ch == "{":
         pos += 1
         tbl: dict[str, Any] = {}
+        inl_explicit: set[int] = set()
+        inl_header: set[int] = set()
+        first = True
         while pos < n:
-            pos = _skip_toml_ws_and_comments(s, pos)
+            while pos < n and s[pos] in " \t":
+                pos += 1
             if pos >= n:
                 raise ValueError("unterminated TOML inline table")
             if s[pos] == "}":
+                if not first:
+                    raise ValueError("trailing comma in TOML inline table")
+                _freeze_toml_subtree(tbl, frozen_tables)
                 return tbl, pos + 1
+            first = False
             kp, new_pos = _parse_toml_key_at(s, pos)
             if not kp:
                 raise ValueError("invalid key in TOML inline table")
-            pos = _skip_toml_ws_and_comments(s, new_pos)
+            pos = new_pos
+            while pos < n and s[pos] in " \t":
+                pos += 1
             if pos >= n or s[pos] != "=":
                 raise ValueError("expected '=' in TOML inline table")
             pos += 1
-            val, pos = _parse_toml_value_at(s, pos, depth + 1)
-            _set_toml_dotted(tbl, kp, val)
-            pos = _skip_toml_ws_and_comments(s, pos)
+            val, pos = _parse_toml_value_at(
+                s, pos, depth + 1, frozen_tables=frozen_tables, inline_only=True
+            )
+            _set_toml_dotted(
+                tbl,
+                kp,
+                val,
+                explicit_tables=inl_explicit,
+                header_tables=inl_header,
+                frozen_tables=frozen_tables,
+            )
+            while pos < n and s[pos] in " \t":
+                pos += 1
             if pos < n and s[pos] == ",":
                 pos += 1
             elif pos < n and s[pos] == "}":
+                _freeze_toml_subtree(tbl, frozen_tables)
                 return tbl, pos + 1
             else:
                 raise ValueError("expected ',' or '}' in TOML inline table")
         raise ValueError("unterminated TOML inline table")
-    # Bare scalar (int, float, bool, datetime): scan until delimiter.
+    # Bare scalar (int, float, bool, RFC 3339 datetime): scan until delimiter & validate strictly.
     start = pos
     while pos < n and s[pos] not in ",]}#\r\n":
         pos += 1
     raw_scalar = s[start:pos].strip()
     if not raw_scalar:
         raise ValueError("missing TOML value")
-    return raw_scalar, pos
+    return _parse_toml_bare_scalar(raw_scalar), pos
 
 
 def _parse_toml_fallback_doc(text: str) -> dict[str, Any]:
-    """Pure-stdlib Python 3.10 fallback TOML parser producing a nested dict compatible with
-    `tomllib.loads` for pytest config discovery; raises `ValueError` on malformed TOML
-    [R24-P1-2, R25-P2-4]."""
+    """Pure-stdlib Python 3.10 fallback TOML 1.0 parser producing a nested dict compatible with
+    `tomllib.loads` for pytest config discovery; raises `ValueError` on malformed TOML, invalid
+    bare values, or duplicate keys/tables [R24-P1-2, R25-P2-4, R26-P2-1]."""
     doc: dict[str, Any] = {}
     cur_table: dict[str, Any] = doc
+    explicit_tables: set[int] = {id(doc)}
+    header_tables: set[int] = {id(doc)}
+    frozen_tables: set[int] = set()
+    aot_lists: set[int] = set()
     n = len(text)
     pos = 0
     while pos < n:
@@ -996,40 +1182,57 @@ def _parse_toml_fallback_doc(text: str) -> dict[str, Any]:
                 pos += 1
             if pos < n and text[pos] not in ("\n", "\r", "#"):
                 raise ValueError("unexpected trailing content after TOML table header")
+            parent = doc
+            for seg in kp[:-1]:
+                if id(parent) in frozen_tables:
+                    raise ValueError(f"cannot define TOML table under inline table {seg!r}")
+                nxt = parent.get(seg)
+                if nxt is None:
+                    nxt = {}
+                    parent[seg] = nxt
+                    parent = nxt
+                elif isinstance(nxt, list):
+                    if id(nxt) not in aot_lists or not nxt or not isinstance(nxt[-1], dict):
+                        raise ValueError(f"cannot define TOML table under static array {seg!r}")
+                    parent = nxt[-1]
+                elif isinstance(nxt, dict):
+                    if id(nxt) in frozen_tables:
+                        raise ValueError(f"cannot define TOML table under inline table {seg!r}")
+                    parent = nxt
+                else:
+                    raise ValueError(f"cannot redefine TOML scalar {seg!r} as table")
+            leaf = kp[-1]
+            if id(parent) in frozen_tables:
+                raise ValueError(f"cannot define TOML table under inline table {leaf!r}")
             if is_aot:
-                parent = doc
-                for seg in kp[:-1]:
-                    nxt = parent.get(seg)
-                    if isinstance(nxt, list) and nxt and isinstance(nxt[-1], dict):
-                        parent = nxt[-1]
-                    elif isinstance(nxt, dict):
-                        parent = nxt
-                    else:
-                        nxt = {}
-                        parent[seg] = nxt
-                        parent = nxt
-                arr = parent.get(kp[-1])
-                if not isinstance(arr, list):
+                arr = parent.get(leaf)
+                if arr is None:
                     arr = []
-                    parent[kp[-1]] = arr
+                    parent[leaf] = arr
+                    aot_lists.add(id(arr))
+                elif not (isinstance(arr, list) and id(arr) in aot_lists):
+                    raise ValueError(f"cannot redefine TOML key {leaf!r} as array of tables")
                 new_item: dict[str, Any] = {}
                 arr.append(new_item)
+                explicit_tables.add(id(new_item))
+                header_tables.add(id(new_item))
                 cur_table = new_item
             else:
-                parent = doc
-                for seg in kp:
-                    nxt = parent.get(seg)
-                    if isinstance(nxt, list) and nxt and isinstance(nxt[-1], dict):
-                        parent = nxt[-1]
-                    elif isinstance(nxt, dict):
-                        parent = nxt
-                    else:
-                        nxt = {}
-                        parent[seg] = nxt
-                        parent = nxt
-                cur_table = parent
-            while pos < n and text[pos] != "\n":
-                pos += 1
+                nxt = parent.get(leaf)
+                if nxt is None:
+                    nxt = {}
+                    parent[leaf] = nxt
+                    explicit_tables.add(id(nxt))
+                    header_tables.add(id(nxt))
+                    cur_table = nxt
+                elif isinstance(nxt, dict):
+                    if id(nxt) in explicit_tables or id(nxt) in frozen_tables:
+                        raise ValueError(f"duplicate TOML table declaration: {kp!r}")
+                    explicit_tables.add(id(nxt))
+                    header_tables.add(id(nxt))
+                    cur_table = nxt
+                else:
+                    raise ValueError(f"cannot redefine TOML key {leaf!r} as table")
             continue
         kp, new_pos = _parse_toml_key_at(text, pos)
         if not kp:
@@ -1040,8 +1243,17 @@ def _parse_toml_fallback_doc(text: str) -> dict[str, Any]:
         if pos >= n or text[pos] != "=":
             raise ValueError("expected '=' in TOML key-value assignment")
         pos += 1
-        val, pos = _parse_toml_value_at(text, pos, 0)
-        _set_toml_dotted(cur_table, kp, val)
+        val, pos = _parse_toml_value_at(
+            text, pos, 0, frozen_tables=frozen_tables, inline_only=True
+        )
+        _set_toml_dotted(
+            cur_table,
+            kp,
+            val,
+            explicit_tables=explicit_tables,
+            header_tables=header_tables,
+            frozen_tables=frozen_tables,
+        )
         while pos < n and text[pos] in " \t":
             pos += 1
         if pos < n and text[pos] not in ("\n", "\r", "#"):
@@ -1049,16 +1261,85 @@ def _parse_toml_fallback_doc(text: str) -> dict[str, Any]:
     return doc
 
 
+def _parse_iniconfig_stdlib(text: str) -> dict[str, dict[str, str]]:
+    """Pure-stdlib INI parser matching pytest 9's `iniconfig.parse_ini_data` semantics;
+    raises `ValueError` on malformed INI syntax or duplicate sections/keys [R26-P1-1]."""
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    sections: dict[str, dict[str, str]] = {}
+    cur_sec: str | None = None
+    cur_key: str | None = None
+    cur_vals: list[str] | None = None
+
+    def _flush() -> None:
+        nonlocal cur_key, cur_vals
+        if cur_sec is not None and cur_key is not None and cur_vals is not None:
+            sections[cur_sec][cur_key] = "\n".join(cur_vals)
+        cur_key = None
+        cur_vals = None
+
+    for raw_line in text.splitlines(True):
+        c = raw_line.lstrip()[:1]
+        if c in ("#", ";"):
+            line = ""
+        else:
+            line = raw_line.rstrip()
+        if not line:
+            continue
+        if line[0] == "[":
+            realline = line
+            sec_line = line
+            for cc in ("#", ";"):
+                sec_line = sec_line.split(cc)[0].rstrip()
+            if sec_line.endswith("]"):
+                _flush()
+                sec_name = sec_line[1:-1]
+                if not sec_name:
+                    raise ValueError("empty INI section name")
+                if sec_name in sections:
+                    raise ValueError(f"duplicate INI section {sec_name!r}")
+                sections[sec_name] = {}
+                cur_sec = sec_name
+                continue
+            if cur_vals is None:
+                raise ValueError(f"unexpected INI continuation: {realline!r}")
+            cur_vals.append(realline.strip())
+            continue
+        if not line[0].isspace():
+            _flush()
+            if cur_sec is None:
+                raise ValueError("INI key without section header")
+            if "=" in line and (":" not in line or line.index("=") < line.index(":")):
+                k, v = line.split("=", 1)
+            elif ":" in line:
+                k, v = line.split(":", 1)
+            else:
+                raise ValueError(f"unexpected INI line: {line!r}")
+            key_name = k.strip()
+            if key_name in sections[cur_sec]:
+                raise ValueError(f"duplicate INI key {key_name!r} in [{cur_sec}]")
+            val_str = v.strip()
+            cur_key = key_name
+            cur_vals = [val_str] if val_str else []
+            continue
+        if cur_vals is None:
+            raise ValueError(f"unexpected INI continuation: {line!r}")
+        cur_vals.append(line.strip())
+    _flush()
+    return sections
+
+
 def _parse_toml_pytest_config(
     text: str, *, allow_bare_pytest: bool = False
 ) -> tuple[bool, list[str], bool]:
     """Return ``(has_pytest_section, python_files_patterns, parse_error)`` from TOML config.
 
-    Mirrors pytest 9's `_config_from_tool_pytest`: in `pyproject.toml`, an empty `[tool.pytest]`
-    table with no keys and no `[tool.pytest.ini_options]` does NOT count as a pytest config,
-    whereas `[tool.pytest.ini_options]`, any non-empty `[tool.pytest]`, or a TOML syntax error
-    stops discovery so pytest fails on the invalid nested file instead of falling back to a parent
-    config [R23-P2-1, R23-P2-4, R24-P1-2, R25-P2-4].
+    Mirrors pytest 9's `_config_from_tool_pytest` and `_config_from_pytest_table`: in
+    `pyproject.toml`, an empty `[tool.pytest]` table with no keys and no `[tool.pytest.ini_options]`
+    does NOT count as a pytest config, whereas `[tool.pytest.ini_options]`, any non-empty
+    `[tool.pytest]`, mixing both non-empty `[tool.pytest]` and `[tool.pytest.ini_options]`, or a
+    TOML syntax error stops discovery so pytest fails on the invalid nested file instead of
+    falling back to a parent config [R23-P2-1, R23-P2-4, R24-P1-2, R25-P2-4, R26-P1-1].
     """
     try:
         import tomllib as _tomllib  # type: ignore[import-not-found]
@@ -1072,17 +1353,31 @@ def _parse_toml_pytest_config(
     except ValueError:
         return False, [], True
     if not isinstance(doc, dict):
-        return False, [], False
+        return False, [], True
     section: dict[str, Any] | None = None
     if allow_bare_pytest:
-        if isinstance(doc.get("pytest"), dict):
+        if "pytest" in doc:
+            if not isinstance(doc["pytest"], dict):
+                return False, [], True
             section = doc["pytest"]
+        elif any(not isinstance(v, dict) for v in doc.values()):
+            # Matches pytest 9 `_config_from_pytest_table` top-level option UsageError.
+            return False, [], True
     else:
+        if "tool" in doc and not isinstance(doc["tool"], dict):
+            return False, [], True
         tool = doc.get("tool")
-        pytest_tbl = tool.get("pytest") if isinstance(tool, dict) else None
-        if isinstance(pytest_tbl, dict):
+        if isinstance(tool, dict) and "pytest" in tool:
+            if not isinstance(tool["pytest"], dict):
+                return False, [], True
+            pytest_tbl = tool["pytest"]
             toml_cfg = {k: v for k, v in pytest_tbl.items() if k != "ini_options"}
             ini_opts = pytest_tbl.get("ini_options")
+            if ini_opts is not None and not isinstance(ini_opts, dict):
+                return False, [], True
+            if toml_cfg and ini_opts:
+                # Matches pytest 9 UsageError for mixing [tool.pytest] and [tool.pytest.ini_options].
+                return False, [], True
             if toml_cfg:
                 section = toml_cfg
             elif isinstance(ini_opts, dict):
@@ -1105,10 +1400,11 @@ def _extract_toml_python_files(text: str, *, allow_bare_pytest: bool = False) ->
 
 def _inspect_pytest_config_for_check(
     abs_check: Path, repo_root: Path
-) -> tuple[Path | None, list[str], list[Path], Path | None]:
-    """Return ``(active_config_path, python_files_patterns, unsafe_config_paths, fallback_pyproject)``
-    matching pytest 9's exact discovery precedence and `pyproject.toml` rootdir fallback
-    [R19-P2-3, R20-P2-2, R21-P2-2, R21-P2-4, R22-P2-5].
+) -> tuple[Path | None, list[str], list[Path], Path | None, bool]:
+    """Return ``(active_config_path, python_files_patterns, unsafe_config_paths,
+    fallback_pyproject, parse_error)`` matching pytest 9's exact discovery precedence, strict
+    UTF-8 decoding, syntax-error pinning, and `pyproject.toml` rootdir fallback
+    [R19-P2-3, R20-P2-2, R21-P2-2, R21-P2-4, R22-P2-5, R25-P2-4, R26-P1-1, R26-P2-1].
 
     Order per directory (pytest 9 `CONFIG_LOADERS_BY_NAME`):
     `pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`,
@@ -1117,8 +1413,10 @@ def _inspect_pytest_config_for_check(
     The first four ALWAYS match as soon as present (even when empty). If no active pytest config
     is found inside `repo_root`, `fallback_pyproject` records the nearest regular `pyproject.toml`
     inside `repo_root` so nested subprojects preserve pytest 9's `rootpath` semantics. Any symlinked,
-    non-regular, or unreadable config encountered before an active regular config is reported in
-    `unsafe_config_paths` so callers fail closed instead of skipping it.
+    non-regular, unreadable, or invalid-UTF-8 config encountered before an active regular config is
+    reported in `unsafe_config_paths` so callers fail closed instead of skipping it. Any malformed
+    TOML/INI syntax sets `parse_error=True` and pins `cfg_path` so neither `pytest` nor `auto`
+    mode falls through to a parent config or plain Python execution.
     """
     cl = _cl()
     root_real = os.path.realpath(repo_root)
@@ -1150,49 +1448,50 @@ def _inspect_pytest_config_for_check(
                 continue
             except OSError:
                 unsafe_paths.append(cfg_path)
-                return None, [], unsafe_paths, fallback_pyproject
+                return None, [], unsafe_paths, fallback_pyproject, False
             if stat.S_ISDIR(st.st_mode):
                 continue
             if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
                 unsafe_paths.append(cfg_path)
-                return None, [], unsafe_paths, fallback_pyproject
+                return None, [], unsafe_paths, fallback_pyproject, False
             try:
-                text = cl._read_regular_utf8(cfg_path, "pytest_config", errors="replace")
+                # Strict UTF-8 matching pytest 9 (`read_text(encoding="utf-8")`) [R26-P2-1].
+                text = cl._read_regular_utf8(cfg_path, "pytest_config")
             except cl.ClaimLedgerError:
                 unsafe_paths.append(cfg_path)
-                return None, [], unsafe_paths, fallback_pyproject
+                return None, [], unsafe_paths, fallback_pyproject, False
             if fname == "pyproject.toml" and fallback_pyproject is None:
                 fallback_pyproject = cfg_path
             if kind == "toml":
                 has_sec, pats, parse_err = _parse_toml_pytest_config(text)
                 if has_sec or parse_err:
                     # Malformed `pyproject.toml` stops discovery (matching pytest 9 exit 4)
-                    # rather than falling through to a parent `pytest.ini` [R25-P2-4].
-                    return cfg_path, pats, [], fallback_pyproject
+                    # rather than falling through to a parent `pytest.ini` [R25-P2-4, R26-P1-1].
+                    return cfg_path, pats, [], fallback_pyproject, parse_err
             elif kind == "toml_always":
-                _has_sec, pats, _parse_err = _parse_toml_pytest_config(text, allow_bare_pytest=True)
-                return cfg_path, pats, [], fallback_pyproject
+                _has_sec, pats, parse_err = _parse_toml_pytest_config(text, allow_bare_pytest=True)
+                return cfg_path, pats, [], fallback_pyproject, parse_err
             else:
-                cp = configparser.ConfigParser(interpolation=None)
                 try:
-                    cp.read_string(text)
-                except configparser.Error:
-                    if kind == "ini_always":
-                        return cfg_path, [], [], fallback_pyproject
-                    continue
-                if cp.has_section(sec):
-                    raw = cp.get(sec, "python_files", fallback="")
-                    return cfg_path, _split_ini_patterns(raw), [], fallback_pyproject
+                    sections = _parse_iniconfig_stdlib(text)
+                except ValueError:
+                    return cfg_path, [], [], fallback_pyproject, True
+                if sec in sections:
+                    raw = sections[sec].get("python_files", "")
+                    return cfg_path, _split_ini_patterns(raw), [], fallback_pyproject, False
+                if fname == "setup.cfg" and "pytest" in sections:
+                    # Matches pytest 9 `CFG_PYTEST_SECTION` error for `[pytest]` in `setup.cfg`.
+                    return cfg_path, [], [], fallback_pyproject, True
                 if kind == "ini_always":
                     # Empty or headerless `pytest.ini` / `.pytest.ini` still stops pytest config search!
-                    return cfg_path, [], [], fallback_pyproject
+                    return cfg_path, [], [], fallback_pyproject, False
         if cur_real == root_real:
             break
         parent = cur.parent
         if parent == cur:
             break
         cur = parent
-    return None, [], unsafe_paths, fallback_pyproject
+    return None, [], unsafe_paths, fallback_pyproject, False
 
 
 def _inspect_conftest_files_for_check(
@@ -1235,7 +1534,7 @@ def _inspect_conftest_files_for_check(
 
 def _find_pytest_config_for_check(abs_check: Path, repo_root: Path) -> tuple[Path | None, list[str]]:
     """Return ``(active_config_path, python_files_patterns)`` matching pytest 9's discovery rules."""
-    cfg_path, pats, _unsafe, _fallback_pp = _inspect_pytest_config_for_check(abs_check, repo_root)
+    cfg_path, pats, _unsafe, _fallback_pp, _parse_err = _inspect_pytest_config_for_check(abs_check, repo_root)
     return cfg_path, pats
 
 
@@ -1279,7 +1578,9 @@ def collect_pytest_config_hashes(
             abs_chk = cl._resolve_contained_path(chk, repo_root)
         except cl.ClaimLedgerError:
             continue
-        cfg_path, _pats, unsafe_cfgs, fallback_pp = _inspect_pytest_config_for_check(abs_chk, repo_root)
+        cfg_path, _pats, unsafe_cfgs, fallback_pp, _parse_err = _inspect_pytest_config_for_check(
+            abs_chk, repo_root
+        )
         if cfg_path is not None:
             regular_paths.add(cfg_path)
         elif fallback_pp is not None and os.path.realpath(fallback_pp.parent) != os.path.realpath(repo_root):
@@ -1920,10 +2221,15 @@ def _execute_single_check(
                 duration_ms=int(round((time.monotonic() - t0) * 1000)),
             )
         configured_patterns: list[str] = []
+        pytest_cfg_parse_err = False
         if runner in ("auto", "pytest"):
-            active_pytest_cfg, configured_patterns, unsafe_pytest_cfgs, fallback_pyproject = (
-                _inspect_pytest_config_for_check(abs_check, repo_root)
-            )
+            (
+                active_pytest_cfg,
+                configured_patterns,
+                unsafe_pytest_cfgs,
+                fallback_pyproject,
+                pytest_cfg_parse_err,
+            ) = _inspect_pytest_config_for_check(abs_check, repo_root)
             if unsafe_pytest_cfgs:
                 bad_cfg = unsafe_pytest_cfgs[0]
                 try:
@@ -1938,7 +2244,25 @@ def _execute_single_check(
                     duration_ms=int(round((time.monotonic() - t0) * 1000)),
                 )
         if runner == "auto":
-            if _is_test_like_py(
+            if pytest_cfg_parse_err and active_pytest_cfg is not None:
+                # [R26-P1-1] A malformed nested pytest config prevents reliable `python_files`
+                # pattern discovery; NEVER fall through to plain Python execution (which could
+                # issue a passing receipt for a custom-named test file without running its tests).
+                if _probe_pytest_available(python_exe, env):
+                    used_runner = "pytest"
+                else:
+                    try:
+                        bad_rel = active_pytest_cfg.relative_to(repo_root).as_posix()
+                    except ValueError:
+                        bad_rel = active_pytest_cfg.name
+                    return _error_check_entry(
+                        check_rel,
+                        sha256=check_sha256,
+                        used_runner="pytest",
+                        failure_reason=f"invalid_pytest_config:{bad_rel}",
+                        duration_ms=int(round((time.monotonic() - t0) * 1000)),
+                    )
+            elif _is_test_like_py(
                 rel_target,
                 repo_root=repo_root,
                 abs_check=abs_check,
