@@ -1835,13 +1835,13 @@ def _extract_python_imports(
     *,
     ast_cache: dict[Path, list[tuple[int, str | None, list[str], bool]]],
 ) -> list[tuple[int, str | None, list[str], bool]]:
-    """Parse `script_abs` with `ast` and return `(level, module, names, is_dynamic)` tuples."""
+    """Parse `script_abs` with `ast` (iteratively) and return `(level, module, names, is_dynamic)` tuples."""
     if script_abs in ast_cache:
         return ast_cache[script_abs]
     try:
         source = _read_regular_utf8(script_abs, "python script")
         tree = ast.parse(source, filename=str(script_abs))
-    except (ClaimLedgerError, SyntaxError, ValueError, OSError):
+    except (ClaimLedgerError, SyntaxError, ValueError, OSError, RecursionError):
         ast_cache[script_abs] = []
         return []
 
@@ -1851,17 +1851,19 @@ def _extract_python_imports(
     rebound_names: set[str] = set()
     dynamic_calls: list[ast.Call] = []
 
-    def _walk(node: ast.AST) -> None:
+    stack: list[ast.AST] = [tree]
+    while stack:
+        node = stack.pop()
         if isinstance(node, ast.If) and _is_type_checking_guard(node.test):
-            for stmt in node.orelse:
-                _walk(stmt)
-            return
+            for stmt in reversed(node.orelse):
+                stack.append(stmt)
+            continue
         if isinstance(node, ast.Import):
             for alias in node.names:
                 imports.append((0, alias.name, [], False))
                 if alias.name == "importlib":
                     importlib_aliases.add(alias.asname or "importlib")
-            return
+            continue
         if isinstance(node, ast.ImportFrom):
             names = [a.name for a in node.names if a.name != "*"]
             imports.append((node.level, node.module, names, False))
@@ -1869,17 +1871,18 @@ def _extract_python_imports(
                 for alias in node.names:
                     if alias.name == "import_module":
                         import_module_aliases.add(alias.asname or "import_module")
-            return
+            continue
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             rebound_names.add(node.name)
-            for arg in (
-                *node.args.posonlyargs,
-                *node.args.args,
-                *node.args.kwonlyargs,
-                *([node.args.vararg] if node.args.vararg else []),
-                *([node.args.kwarg] if node.args.kwarg else []),
-            ) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) else ():
-                rebound_names.add(arg.arg)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for arg in (
+                    *node.args.posonlyargs,
+                    *node.args.args,
+                    *node.args.kwonlyargs,
+                    *([node.args.vararg] if node.args.vararg else []),
+                    *([node.args.kwarg] if node.args.kwarg else []),
+                ):
+                    rebound_names.add(arg.arg)
         elif isinstance(node, ast.Assign):
             for tgt in node.targets:
                 _collect_binding_names(tgt, rebound_names)
@@ -1898,10 +1901,9 @@ def _extract_python_imports(
             _collect_binding_names(node.target, rebound_names)
         elif isinstance(node, ast.Call):
             dynamic_calls.append(node)
-        for child in ast.iter_child_nodes(node):
-            _walk(child)
-
-    _walk(tree)
+        children = list(ast.iter_child_nodes(node))
+        for child in reversed(children):
+            stack.append(child)
 
     valid_importlib = importlib_aliases - rebound_names
     valid_import_module = import_module_aliases - rebound_names
@@ -1916,12 +1918,43 @@ def _extract_python_imports(
             is_target = True
         elif isinstance(call.func, ast.Name) and call.func.id in valid_import_module:
             is_target = True
-        if not is_target or not call.args or call.keywords:
+        if not is_target:
             continue
-        if len(call.args) == 1 and isinstance(call.args[0], ast.Constant) and isinstance(call.args[0].value, str):
-            raw_mod = call.args[0].value.strip()
-            if raw_mod and not raw_mod.startswith("."):
-                imports.append((0, raw_mod, [], True))
+        if len(call.args) > 2:
+            continue
+        kw_map: dict[str, ast.expr] = {}
+        bad_kw = False
+        for kw in call.keywords:
+            if kw.arg not in ("name", "package") or kw.arg in kw_map:
+                bad_kw = True
+                break
+            kw_map[kw.arg] = kw.value
+        if bad_kw:
+            continue
+        name_node = call.args[0] if len(call.args) >= 1 else kw_map.get("name")
+        pkg_node = call.args[1] if len(call.args) >= 2 else kw_map.get("package")
+        if name_node is None or not (
+            isinstance(name_node, ast.Constant) and isinstance(name_node.value, str)
+        ):
+            continue
+        raw_mod = name_node.value.strip()
+        if not raw_mod:
+            continue
+        if not raw_mod.startswith("."):
+            imports.append((0, raw_mod, [], True))
+            continue
+        dots = len(raw_mod) - len(raw_mod.lstrip("."))
+        rem = raw_mod[dots:]
+        if isinstance(pkg_node, ast.Name) and pkg_node.id == "__package__":
+            imports.append((dots, rem or None, [], True))
+        elif isinstance(pkg_node, ast.Constant) and isinstance(pkg_node.value, str) and pkg_node.value.strip():
+            pkg_parts = pkg_node.value.strip().split(".")
+            climb = dots - 1
+            if climb < len(pkg_parts):
+                base_parts = pkg_parts[: len(pkg_parts) - climb] if climb > 0 else pkg_parts
+                full_mod = ".".join((*base_parts, *(rem.split(".") if rem else ())))
+                if full_mod:
+                    imports.append((0, full_mod, [], True))
 
     ast_cache[script_abs] = imports
     return imports
@@ -1937,7 +1970,7 @@ def _is_nonempty_init_file(init_abs: Path, init_cache: dict[Path, bool]) -> bool
             init_cache[init_abs] = False
             return False
         tree = ast.parse(source, filename=str(init_abs))
-    except (ClaimLedgerError, SyntaxError, ValueError, OSError):
+    except (ClaimLedgerError, SyntaxError, ValueError, OSError, RecursionError):
         init_cache[init_abs] = False
         return False
     body = list(tree.body)
@@ -2459,18 +2492,19 @@ def _scan_observed_lineage(
                         continue
                     obs_ch = rec.get("observed_change")
                     if obs_ch in ("created", "modified"):
-                        sole_claimant = (
-                            okey is None
-                            or single_action_obs
-                            or observed_output_claimants[okey].get(out_rel) == {script_rel}
-                        )
-                        if isolated_obs and sole_claimant:
+                        # Only an isolated single-script call proves this script wrote the file;
+                        # multi-script calls, overlaps, and background runs stay inferred.
+                        if isolated_obs and (okey is None or single_action_obs):
                             observed_outputs.add(out_rel)
                         else:
                             inferred_outputs.add(out_rel)
                     elif obs_ch is None:
-                        # Unobserved v1/fallback output: report honestly as inferred, not observed.
-                        if action.get("observation_id") is None and act_obs_status is None:
+                        # Unobserved v1/fallback or unavailable observation: report honestly as inferred.
+                        if (
+                            action.get("observation_id") is None
+                            or act_obs_status == "unavailable"
+                            or obs_status == "unavailable"
+                        ):
                             inferred_outputs.add(out_rel)
 
                 inferred_outputs -= observed_outputs
@@ -3076,6 +3110,7 @@ class _ReviewReportMeta:
     scope: str | None = None
     subagents_run: str | None = None
     has_empirical_category: bool = False
+    empirical_finding_count: int = 0
 
 
 def _check_full_review_eligibility(
@@ -3105,9 +3140,19 @@ def _check_full_review_eligibility(
     target = ledger_analysis.strip()
     if target:
         target_rx = re.sub(r"[-_]+", "[-_]", re.escape(target))
-        names_target = bool(re.search(rf"(?<![A-Za-z0-9]){target_rx}(?![A-Za-z0-9])", meta.scope, re.IGNORECASE))
+        names_target = bool(
+            re.search(
+                rf"(?:(?<![A-Za-z0-9_/-])|\banalysis/){target_rx}(?:/(?![A-Za-z0-9_.-]))?(?![A-Za-z0-9_/-])",
+                meta.scope,
+                re.IGNORECASE,
+            )
+        )
         explicit_analysis_path = bool(
-            re.search(rf"\banalysis/{target_rx}(?![A-Za-z0-9_-])", meta.scope, re.IGNORECASE)
+            re.search(
+                rf"(?<![A-Za-z0-9_/-])analysis/{target_rx}(?:/(?![A-Za-z0-9_.-]))?(?![A-Za-z0-9_/-])",
+                meta.scope,
+                re.IGNORECASE,
+            )
         )
         if not covers_whole_repo and not (covers_whole_analysis and names_target) and not explicit_analysis_path:
             return (
@@ -3131,16 +3176,19 @@ def _check_full_review_eligibility(
             "(rerun ingest-review without --full for scoped/targeted passes)"
         )
     bio_na = bool(_DOC_BIO_NA_SKIP_RE.search(meta.subagents_run))
+    emp_na = meta.empirical_finding_count == 0 and bool(_DOC_EMP_NA_SKIP_RE.search(meta.subagents_run))
     stripped_skips = _ZERO_SKIP_PHRASE_RE.sub("", meta.subagents_run)
     stripped_skips = _DOC_BIO_NA_SKIP_RE.sub("", stripped_skips)
-    if not meta.has_empirical_category:
+    if emp_na:
         stripped_skips = _DOC_EMP_NA_SKIP_RE.sub("", stripped_skips)
     if _ANY_SKIP_RE.search(stripped_skips):
         return (
             "incomplete_full_review:specialists_skipped "
             "(report header records skipped applicable specialist(s); rerun without --full)"
         )
-    required = (7 if meta.has_empirical_category else 6) - (1 if bio_na else 0)
+    required = 7 if (meta.has_empirical_category and not emp_na) else 6
+    if bio_na:
+        required -= 1
     m_cnt = _SPECIALIST_COUNT_RE.search(meta.subagents_run)
     if not m_cnt:
         return (
@@ -3447,6 +3495,10 @@ def _parse_review_report_with_meta(
         scope=header_scope,
         subagents_run=header_subagents,
         has_empirical_category="Empirical claims & results" in required_categories,
+        empirical_finding_count=(
+            counts[("Empirical claims & results", "Major")]
+            + counts[("Empirical claims & results", "Minor")]
+        ),
     )
     return findings, report_meta
 
@@ -3670,26 +3722,35 @@ def ingest_review(
                     return True
         return False
 
-    def _has_explicit_stored_hygiene(pf: ParsedFinding) -> bool:
+    def _should_preserve_stored_hygiene(pf: ParsedFinding) -> bool:
         prev_h = existing_hygiene_by_key.get((rev_rel, pf.id))
-        if prev_h is None or not bool(prev_h.get("explicit_bind")):
+        if prev_h is None or prev_h.get("finding_hash") != pf.finding_hash:
             return False
-        if prev_h.get("finding_hash") != pf.finding_hash:
+        if str(prev_h.get("status") or "open").strip().lower() == "resolved":
+            return True
+        if not bool(prev_h.get("explicit_bind")):
             return False
         if not requires_epistemic_hygiene_waiver(pf.severity, pf.category):
-            return True
-        if str(prev_h.get("status") or "open").strip().lower() == "resolved":
             return True
         return has_valid_hygiene_waiver(
             prev_h.get("waived_by"), prev_h.get("waived_finding_hash"), pf.finding_hash
         )
 
-    # Preflight inline claim IDs before mutating the ledger.
+    # Preflight retained bindings and inline claim IDs before mutating the ledger.
     for pf in parsed:
         if pf.id in bind_map:
             continue
         stored_links = stored_by_fid.get(pf.id, [])
-        if any(f.explicit_bind for _, f in stored_links) or _has_explicit_stored_hygiene(pf):
+        if any(f.explicit_bind for _, f in stored_links):
+            for cid, f in stored_links:
+                if f.explicit_bind and f.refutes_assumption:
+                    if not any(a.id == f.refutes_assumption for a in cmap[cid].assumptions):
+                        raise ClaimLedgerError(
+                            f"Retained binding for {pf.id} on {cid}: refutes unknown assumption "
+                            f"{f.refutes_assumption!r} (rebind with --bind)"
+                        )
+            continue
+        if _should_preserve_stored_hygiene(pf):
             continue
         if pf.declared_claims or pf.declared_kind:
             eff_kind = pf.declared_kind or ("epistemic" if pf.severity == "major" else "hygiene")
@@ -3704,6 +3765,15 @@ def ingest_review(
                 raise ClaimLedgerError(
                     f"Finding {pf.id} in {rev_rel} references unknown claim ID(s): {', '.join(unknown_inline)}"
                 )
+        elif stored_links:
+            for cid, f in stored_links:
+                if f.refutes_assumption and not any(
+                    a.id == f.refutes_assumption for a in cmap[cid].assumptions
+                ):
+                    raise ClaimLedgerError(
+                        f"Retained binding for {pf.id} on {cid}: refutes unknown assumption "
+                        f"{f.refutes_assumption!r} (rebind with --bind)"
+                    )
 
     attached: list[dict[str, Any]] = []
     hygiene_added: list[dict[str, Any]] = []
@@ -3750,9 +3820,9 @@ def ingest_review(
             target_specs = [(cid, f.kind, f.refutes_assumption) for cid, f in stored_links if f.explicit_bind]
             kind = target_specs[0][1]
             is_explicit_now = True
-        elif _has_explicit_stored_hygiene(pf):
-            # Preserve explicit targetless --bind F<n>=:hygiene (and its human waiver)
-            # across unchanged re-ingestion even if the report carries inline **Claims:**.
+        elif _should_preserve_stored_hygiene(pf):
+            # Preserve explicit targetless --bind F<n>=:hygiene (and resolved legacy targetless
+            # hygiene entries) across unchanged re-ingestion even if the report has inline tags.
             continue
         elif pf.declared_claims or pf.declared_kind:
             kind = pf.declared_kind or ("epistemic" if pf.severity == "major" else "hygiene")

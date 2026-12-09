@@ -2593,11 +2593,13 @@ def test_codex_ast_ancestor_init_and_lineage_hardening(tmp_path: Path) -> None:
     assert ".living/log/data-lineage/2026-12-08-bad1.json" in bad_manifests
     assert ".living/log/data-lineage/2026-12-08-bad2.json" in bad_manifests
 
-    # 3. Call-wide write attributed ONLY to make_table.py, never summarize.py; uncertain_writer ignored;
-    #    inferred_writer labeled lineage_inferred_producer (not observed).
+    # 3. Call-wide write in a multi-script call stays inferred (never observed) for make_table.py,
+    #    never blames summarize.py; uncertain_writer ignored; inferred_writer labeled inferred.
     c1_deps = {(w["kind"], w["target"]) for w in ev.dependency_warnings if w["claim_id"] == "C1"}
-    assert ("lineage_undeclared_producer", "analysis/demo/make_table.py") in c1_deps
+    assert ("lineage_undeclared_producer", "analysis/demo/make_table.py") not in c1_deps
+    assert ("lineage_inferred_producer", "analysis/demo/make_table.py") in c1_deps
     assert ("lineage_undeclared_producer", "analysis/demo/summarize.py") not in c1_deps
+    assert ("lineage_inferred_producer", "analysis/demo/summarize.py") not in c1_deps
     assert ("lineage_undeclared_producer", "analysis/demo/uncertain_writer.py") not in c1_deps
     assert ("lineage_undeclared_producer", "analysis/demo/inferred_writer.py") not in c1_deps
     assert ("lineage_inferred_producer", "analysis/demo/inferred_writer.py") in c1_deps
@@ -2784,3 +2786,120 @@ def test_codex_round2_full_scope_continuations_reclassification_waiver_types_and
     assert "observed lineage" not in in_warn["message"].lower()
     # [P3] Enclosing package initializer pkg_rel/__init__.py flagged for relative import in pkg_rel/run.py!
     assert ("undeclared_local_import", "pkg_rel/__init__.py") in c1_deps
+
+
+def test_codex_round3_exact_scope_empirical_skip_deep_ast_legacy_hygiene_and_importlib(
+    tmp_path: Path,
+) -> None:
+    repo, ledger = _basic_repo(tmp_path)  # ledger.analysis == "demo"
+    ledger.accept_assumption("C2", "a1", accepted_by="Dr. Rivera")
+    snap = cl.evaluate_ledger(ledger, repo).full_snapshot_hash
+
+    # [P1] Subdirectory and hyphen-suffixed sibling scopes must NOT record --full for `demo`.
+    for slug, bad_scope in [
+        ("subdir", "Whole analysis directory `analysis/demo/scripts`"),
+        ("subdir_bare", "`analysis/demo/scripts`"),
+        ("sibling_hyphen", "Whole analysis directory `analysis/demo-v2`"),
+        ("sibling_under", "Whole analysis directory `analysis/demo_v2`"),
+    ]:
+        r_bad = _write(
+            repo / ".living" / "outputs" / "reviews" / f"r3_{slug}.md",
+            _valid_review(title=f"# {slug}", snapshot=snap, scope=bad_scope),
+        )
+        res = cl.ingest_review(ledger, r_bad, repo, clear_claims=["C1"], is_full_review=True)
+        assert res["full_review_recorded"] is False, (slug, res["full_review_skipped"])
+
+    # [P2] 7-category report with 0|0|0 Empirical row + documented results-and-claims self-skip passes --full.
+    r_emp_na = _write(
+        repo / ".living" / "outputs" / "reviews" / "r3_emp_na.md",
+        _valid_review(
+            title="# Software With 0-Row Empirical",
+            snapshot=snap,
+            include_7th=True,
+            scope="Whole analysis directory `analysis/demo`",
+            subagents_run="6 specialists in 4 sub-agents (results-and-claims self-skipped: no empirical results or output tables in scope)",
+        ),
+    )
+    assert cl.ingest_review(ledger, r_emp_na, repo, is_full_review=True)["full_review_recorded"] is True
+
+    # [P2] Resolved legacy targetless hygiene Major (without explicit_bind) survives unchanged re-ingest
+    # even when report has inline **Claims:** C1 and **Blocking:** no.
+    r_leg = _write(
+        repo / ".living" / "outputs" / "reviews" / "r3_leg.md",
+        _valid_review(
+            title="# Legacy Resolved",
+            snapshot=snap,
+            findings_body=(
+                "### Statistics & causal inference\n#### Major\n"
+                "##### F1. Historical resolved major\n"
+                "**Claims:** C1\n**Blocking:** no\nDetails.\n"
+            ),
+            tally_overrides={"Statistics & causal inference": (1, 0)},
+        ),
+    )
+    parsed_leg = cl.parse_review_report(r_leg, repo)
+    ledger.hygiene_todos.append({
+        "id": "F1",
+        "severity": "major",
+        "category": "Statistics & causal inference",
+        "summary": "Historical resolved major",
+        "review_report": ".living/outputs/reviews/r3_leg.md",
+        "status": "resolved",
+        "finding_hash": parsed_leg[0].finding_hash,
+    })
+    res_leg = cl.ingest_review(ledger, r_leg, repo, clear_claims=["C1"])
+    assert ledger.get_claim("C1").findings == []
+    assert any(h["id"] == "F1" and h["status"] == "resolved" for h in ledger.hygiene_todos)
+    assert res_leg["cleared_claims"] == ["C1"]
+
+    # [P3] Retained :refutes= binding targeting a removed assumption fails preflight before mutation.
+    r_ref = _write(
+        repo / ".living" / "outputs" / "reviews" / "r3_ref.md",
+        _valid_review(
+            title="# Refute",
+            snapshot=snap,
+            findings_body="### Statistics & causal inference\n#### Major\n##### F1. Refutes a1\nDetails.\n",
+            tally_overrides={"Statistics & causal inference": (1, 0)},
+        ),
+    )
+    cl.ingest_review(ledger, r_ref, repo, bindings=cl.parse_bind_specs(["F1=C2:epistemic:refutes=a1"]))
+    ledger.get_claim("C2").assumptions.clear()
+    with pytest.raises(cl.ClaimLedgerError, match="unknown assumption"):
+        cl.ingest_review(ledger, r_ref, repo)
+
+    # [P2 + P3] Deep AST (1,200 chained additions) never raises RecursionError; keyword & relative
+    # importlib.import_module calls resolve local modules; unavailable observation keeps inferred producer.
+    _write(repo / "analysis" / "demo" / "kw_helper.py", "K = 1\n")
+    _write(repo / "analysis" / "demo" / "rel_helper.py", "R = 2\n")
+    _write(repo / "analysis" / "demo" / "unavail_w.py", "print('u')\n")
+    deep_expr = " + ".join(["1"] * 1200)
+    _write(
+        repo / "analysis" / "demo" / "01_cov.py",
+        (
+            "import importlib\n"
+            f"X = {deep_expr}\n"
+            "m1 = importlib.import_module(name='kw_helper')\n"
+            "m2 = importlib.import_module('.rel_helper', __package__)\n"
+        ),
+    )
+    lineage_dir = repo / ".living" / "log" / "data-lineage"
+    _write(
+        lineage_dir / "2026-12-08-unavail.json",
+        json.dumps({
+            "schema": "mycelium.data_lineage.manifest.v2",
+            "session_id": "2026-12-08-unavail",
+            "repo_root": str(repo),
+            "actions": [{
+                "script": "analysis/demo/unavail_w.py",
+                "bash_exit": 0,
+                "observation_status": "unavailable",
+                "inputs": [],
+                "outputs": [{"rel_path": "analysis/demo/out_cov.csv"}],
+            }],
+        }),
+    )
+    ev = cl.evaluate_ledger(ledger, repo)
+    c1_deps = {(w["kind"], w["target"]) for w in ev.dependency_warnings if w["claim_id"] == "C1"}
+    assert ("undeclared_local_import", "analysis/demo/kw_helper.py") in c1_deps
+    assert ("undeclared_local_import", "analysis/demo/rel_helper.py") in c1_deps
+    assert ("lineage_inferred_producer", "analysis/demo/unavail_w.py") in c1_deps
