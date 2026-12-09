@@ -1354,8 +1354,8 @@ def test_p1_1_partial_receipts_and_missing_required_fields_are_invalid() -> None
 def test_p1_2_pytest_quiet_classic_console_style_catches_all_skipped_and_passes_real(
     tmp_path: Path,
 ) -> None:
-    # Exact Codex regression: addopts = "-q" + console_output_style = "classic"
-    # emits bare "s\n" with exit code 0 for an all-skipped test file.
+    # Classic console output style + repo addopts = "-q" (overridden by `-o addopts=`):
+    # JUnit XML catches an all-skipped test file and passes a real test.
     _write(
         tmp_path / "pyproject.toml",
         '[tool.pytest.ini_options]\naddopts = "-q"\nconsole_output_style = "classic"\n',
@@ -1373,7 +1373,7 @@ def test_p1_2_pytest_quiet_classic_console_style_catches_all_skipped_and_passes_
     rec_skip = ccr.run_claim_checks(c_skip, ledger, root)
     assert rec_skip["status"] == "failed"
     e_skip = rec_skip["checks"][0]
-    assert e_skip["stdout_tail"].strip() == "s"
+    assert e_skip["stdout_tail"].splitlines()[0].strip() == "s"
     assert e_skip["exit_code"] == 0
     assert e_skip["status"] == "failed"
     assert e_skip["passed_count"] == 0
@@ -1390,7 +1390,7 @@ def test_p1_2_pytest_quiet_classic_console_style_catches_all_skipped_and_passes_
     rec_pass = ccr.run_claim_checks(c_pass, ledger2, root2)
     assert rec_pass["status"] == "passed"
     e_pass = rec_pass["checks"][0]
-    assert e_pass["stdout_tail"].strip() == "."
+    assert e_pass["stdout_tail"].splitlines()[0].strip() == "."
     assert e_pass["exit_code"] == 0
     assert e_pass["status"] == "passed"
     assert e_pass["passed_count"] == 1
@@ -1411,7 +1411,10 @@ def test_p1_2_fail_closed_on_unparsed_counts_and_nonzero_failures(tmp_path: Path
     _write(tmp_path / "tests" / "test_ok.py", "def test_a(): assert True\n")
     root, ledger, c1 = _basic_repo(tmp_path, checks=["tests/test_ok.py"])
 
-    with patch.object(ccr, "_parse_pytest_junit_xml", return_value=(None, None, None)):
+    with (
+        patch.object(ccr, "_parse_pytest_junit_xml", return_value=(None, None, None)),
+        patch.object(ccr, "_parse_pytest_counts", return_value=(None, None, None)),
+    ):
         rec_unparsed_py = ccr.run_claim_checks(c1, ledger, root)
     assert rec_unparsed_py["status"] == "failed"
     assert rec_unparsed_py["checks"][0]["status"] == "failed"
@@ -2505,3 +2508,32 @@ def test_r8_p2_2_unittest_bootstrap_does_not_double_execute_eagerly_reexported_t
     rec = ccr.run_claim_checks(c1, ledger, root, runner="unittest")
     assert rec["status"] == "passed", rec
     assert rec["checks"][0]["passed_count"] == 1
+
+
+def test_r9_p2_1_pytest_ignores_pytest_addopts_and_pyproject_addopts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R9-P2-1] Inherited `PYTEST_ADDOPTS` and repo `pyproject.toml` `addopts` must NOT inject
+    unrelated passing test files to mask an all-skipped declared check."""
+    _write(
+        tmp_path / "tests" / "test_claim.py",
+        "import pytest\n\n@pytest.mark.skip(reason='skipped')\ndef test_declared():\n    assert False\n",
+    )
+    _write(
+        tmp_path / "tests" / "test_smoke.py",
+        "def test_unrelated_pass():\n    assert True\n",
+    )
+    _write(
+        tmp_path / "pyproject.toml",
+        '[tool.pytest.ini_options]\naddopts = "tests/test_smoke.py"\n',
+    )
+    monkeypatch.setenv("PYTEST_ADDOPTS", "tests/test_smoke.py")
+
+    root, ledger, c1 = _basic_repo(tmp_path, checks=["tests/test_claim.py"])
+    rec = ccr.run_claim_checks(c1, ledger, root, runner="pytest")
+    # Must run ONLY `tests/test_claim.py` (0 passed, 1 skipped) and fail soundness guard!
+    assert rec["status"] == "failed", rec
+    entry = rec["checks"][0]
+    assert entry["passed_count"] == 0
+    assert entry["skipped_count"] == 1
+    assert entry["failure_reason"] == "zero_tests_passed"

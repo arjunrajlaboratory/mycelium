@@ -2697,7 +2697,7 @@ def test_r2_p1_2_pre_run_proven_script_proof_vs_self_rewriting_script_and_hook_p
             make_action(repo_synth, "e_hp", "c_hp", script="scripts/synth.py", script_sha256=s_sha, script_sha256_origin="hook-post"),
             make_action(repo_synth, "e_sb", "c_sb", script="scripts/synth.py", script_sha256=s_sha, script_sha256_origin="stop-backfill"),
             make_action(repo_synth, "e_none", "c_none", script="scripts/synth.py", script_sha256=s_sha, script_sha256_origin=None),
-            make_action(repo_synth, "e_drift", "c_drift", script="scripts/synth.py", script_sha256=sha_text("OLD\n"), script_sha256_origin="hook-post"),
+            make_action(repo_synth, "e_drift", "c_drift", script="scripts/synth.py", script_sha256=sha_text("OLD\n"), script_sha256_origin="pre-run-proven"),
         ],
     )
 
@@ -2712,7 +2712,7 @@ def test_r2_p1_2_pre_run_proven_script_proof_vs_self_rewriting_script_and_hook_p
             cl.Claim(id="C_HP", title="hook-post origin", scripts=["scripts/synth.py"], tables=["outputs/hp.csv"]),
             cl.Claim(id="C_SB", title="stop-backfill origin", scripts=["scripts/synth.py"], tables=["outputs/sb.csv"]),
             cl.Claim(id="C_NONE", title="None origin", scripts=["scripts/synth.py"], tables=["outputs/none.csv"]),
-            cl.Claim(id="C_DRIFT", title="hook-post drifted", scripts=["scripts/synth.py"], tables=["outputs/drift.csv"]),
+            cl.Claim(id="C_DRIFT", title="pre-run drifted", scripts=["scripts/synth.py"], tables=["outputs/drift.csv"]),
         ]
     )
 
@@ -3356,8 +3356,9 @@ def test_r3_p1_3_dvc_params_binds_all_outputs_and_params_fingerprint(repo: Path)
     _assert_unverified_three_modes(ledger, repo, "C1", "declared_param_lock_mismatch")
 
     # Case 3: Legacy export omitting `params_sha256`:
-    # - When params.yaml matches dvc.lock -> fails closed to `unverified` (`declared_param_unverifiable`).
-    # - When params.yaml drifts relative to dvc.lock -> still surfaces `contradiction` (`declared_param_drifted`).
+    # Without `params_sha256` to cryptographically bind `dvc.lock` params to the exported run,
+    # BOTH matching and mismatching live params degrade to `unverified` (`declared_param_unverifiable`),
+    # preventing an unbound replacement lock from emitting a false `declared_param_drifted` contradiction.
     _write_lock(aux_md5_val=aux_md5, alpha=0.05)
     write_file(repo, "analysis/ef/params.yaml", "model:\n  alpha: 0.05\n")
     decl_files = list((repo / ".living" / "log" / "declared-steps" / "dvc").glob("*.json"))
@@ -3369,9 +3370,7 @@ def test_r3_p1_3_dvc_params_binds_all_outputs_and_params_fingerprint(repo: Path)
     _assert_unverified_three_modes(ledger, repo, "C1", "declared_param_unverifiable")
 
     write_file(repo, "analysis/ef/params.yaml", "model:\n  alpha: 0.77\n")
-    res_legacy_drift = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
-    assert res_legacy_drift["claims"]["C1"]["status"] == "contradiction"
-    assert res_legacy_drift["claims"]["C1"]["contradictions"][0]["code"] == "declared_param_drifted"
+    _assert_unverified_three_modes(ledger, repo, "C1", "declared_param_unverifiable")
 
     # Case 4: Malformed `params_sha256` -> fails closed to `unverified` (`declared_param_unverifiable`).
     write_file(repo, "analysis/ef/params.yaml", "model:\n  alpha: 0.05\n")
@@ -4269,3 +4268,181 @@ def test_r8_p2_1_restored_params_changed_with_missing_lock_degrades_to_unverifie
     (repo / "analysis" / "ef" / "dvc.lock").unlink()
     ledger = cl.ClaimLedger(claims=[cl.Claim(id="C1", title="Restored no-lock", tables=["analysis/ef/outputs/out.csv"])])
     _assert_unverified_three_modes(ledger, repo, "C1", "declared_param_unverifiable")
+
+
+def test_r9_p2_2_restored_dvc_input_and_output_clear_stale_changed_since_run_export(repo: Path) -> None:
+    """[R9-P2-2] Modifying a DVC input or output, exporting `changed-since-run`, then restoring
+    the original bytes matching `tool_hash` must clear the stale contradiction and verify live."""
+    in_text = "x\n1\n"
+    out_text = "y\n2\n"
+    in_md5 = hashlib.md5(in_text.encode("utf-8")).hexdigest()
+    out_md5 = hashlib.md5(out_text.encode("utf-8")).hexdigest()
+    write_file(repo, "data/in.csv", in_text)
+    write_file(repo, "analysis/ef/outputs/out.csv", out_text)
+    write_file(
+        repo,
+        "analysis/ef/dvc.yaml",
+        "stages:\n  fit:\n    cmd: python fit.py\n    deps: [../../data/in.csv]\n    outs: [outputs/out.csv]\n",
+    )
+    write_file(
+        repo,
+        "analysis/ef/dvc.lock",
+        "schema: '2.0'\nstages:\n  fit:\n    cmd: python fit.py\n"
+        f"    deps:\n    - path: ../../data/in.csv\n      hash: md5\n      md5: {in_md5}\n      size: {len(in_text.encode('utf-8'))}\n"
+        f"    outs:\n    - path: outputs/out.csv\n      hash: md5\n      md5: {out_md5}\n      size: {len(out_text.encode('utf-8'))}\n",
+    )
+    ledger = cl.ClaimLedger(claims=[cl.Claim(id="C1", title="Restored DVC", tables=["analysis/ef/outputs/out.csv"])])
+
+    # 1. Modify input AND output, export (`changed-since-run` on both!)
+    write_file(repo, "data/in.csv", "x\n999\n")
+    write_file(repo, "analysis/ef/outputs/out.csv", "y\n999\n")
+    assert eds.main(["--root", str(repo), "dvc"]) == 0
+    res_drifted = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    assert res_drifted["claims"]["C1"]["status"] == "contradiction"
+
+    # 2. Restore original output bytes ONLY (input still drifted) -> contradiction on input!
+    write_file(repo, "analysis/ef/outputs/out.csv", out_text)
+    res_in_only = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    assert res_in_only["claims"]["C1"]["status"] == "contradiction"
+    assert res_in_only["claims"]["C1"]["contradictions"][0]["code"] == "declared_input_drifted"
+
+    # 3. Restore original input bytes too (without re-exporting) -> live matches lock -> verified!
+    write_file(repo, "data/in.csv", in_text)
+    res_restored = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_restored["claims"]["C1"]["status"] == "verified", res_restored
+
+
+def test_r9_p2_3_and_p2_4_legacy_replacement_lock_and_hook_post_mismatch_never_false_contradict(
+    repo: Path,
+) -> None:
+    """[R9-P2-3 & R9-P2-4]
+    1. Legacy `params-changed` export (no `params_sha256`) with a replacement lock degrades to
+       `unverified` (`declared_param_unverifiable`), never `declared_param_drifted`.
+    2. `hook-post` digest differing from disk (e.g. A self-rewrote to B before Post, then restored A)
+       degrades to `unverified` on BOTH standalone and joined workflow paths."""
+    # [R9-P2-3]
+    out_text = "y\n2\n"
+    out_md5 = hashlib.md5(out_text.encode("utf-8")).hexdigest()
+    write_file(repo, "analysis/ef/outputs/out.csv", out_text)
+    write_file(repo, "analysis/ef/params.yaml", "alpha: 1\n")
+    write_file(repo, "analysis/ef/dvc.yaml", "stages:\n  fit:\n    cmd: python fit.py\n")
+    write_file(
+        repo,
+        "analysis/ef/dvc.lock",
+        "schema: '2.0'\nstages:\n  fit:\n    cmd: python fit.py\n    params:\n      params.yaml:\n        alpha: 2\n"
+        f"    outs:\n    - path: outputs/out.csv\n      hash: md5\n      md5: {out_md5}\n      size: {len(out_text.encode('utf-8'))}\n",
+    )
+    write_declared_record(
+        repo,
+        [
+            make_declared_step(
+                step_id="dvc:analysis/ef/dvc.yaml:fit",
+                inputs=[make_declared_file("analysis/ef/params.yaml", None, "params-changed")],
+                outputs=[
+                    make_declared_file(
+                        "analysis/ef/outputs/out.csv", out_text, "matches-run", tool_hash={"md5": out_md5}
+                    )
+                ],
+            )
+        ],
+    )
+    ledger_p = cl.ClaimLedger(claims=[cl.Claim(id="C1", title="Legacy lock", tables=["analysis/ef/outputs/out.csv"])])
+    _assert_unverified_three_modes(ledger_p, repo, "C1", "declared_param_unverifiable")
+
+    # [R9-P2-4] Standalone AND joined workflow `hook-post` mismatch -> never false contradiction!
+    _, t_sa_sha = write_file(repo, "outputs/hp_sa.csv", "1\n")
+    hp_out = "2\n"
+    hp_md5 = hashlib.md5(hp_out.encode("utf-8")).hexdigest()
+    _, t_jn_sha = write_file(repo, "analysis/hp/outputs/hp_jn.csv", hp_out)
+    write_file(repo, "scripts/model.py", "v = 'A'\n")
+    write_file(repo, "analysis/hp/dvc.yaml", "stages:\n  s:\n    cmd: x\n")
+    write_file(
+        repo,
+        "analysis/hp/dvc.lock",
+        "schema: '2.0'\nstages:\n  s:\n    cmd: x\n"
+        f"    outs:\n    - path: outputs/hp_jn.csv\n      hash: md5\n      md5: {hp_md5}\n      size: {len(hp_out.encode('utf-8'))}\n",
+    )
+    write_store(
+        repo,
+        [
+            make_obs(repo, "c_hp_sa", created=[("outputs/hp_sa.csv", t_sa_sha)], pre=1, post=2),
+            make_obs(repo, "c_hp_jn", created=[("analysis/hp/outputs/hp_jn.csv", t_jn_sha)], pre=3, post=4),
+        ],
+    )
+    write_manifest(
+        repo,
+        "sess_hp_mis",
+        actions=[
+            make_action(
+                repo,
+                "e_hp_sa",
+                "c_hp_sa",
+                script="scripts/model.py",
+                script_sha256=sha_text("v = 'B'\n"),
+                script_sha256_origin="hook-post",
+            ),
+            make_action(
+                repo,
+                "e_hp_jn",
+                "c_hp_jn",
+                script="analysis/hp/dvc.yaml",
+                script_sha256=sha_text("v = 'B'\n"),
+                script_sha256_origin="hook-post",
+                bash_cmd="dvc repro analysis/hp/dvc.yaml",
+            ),
+        ],
+    )
+    write_declared_record(
+        repo,
+        [
+            make_declared_step(
+                step_id="dvc:analysis/hp/dvc.yaml:s",
+                inputs=[],
+                outputs=[
+                    make_declared_file(
+                        "analysis/hp/outputs/hp_jn.csv",
+                        hp_out,
+                        "matches-run",
+                        tool_hash={"md5": hp_md5},
+                    )
+                ],
+            )
+        ],
+        source="analysis/hp/dvc.yaml",
+    )
+    ledger_sa = cl.ClaimLedger(
+        claims=[cl.Claim(id="C_SA", title="Standalone hook-post", scripts=["scripts/model.py"], tables=["outputs/hp_sa.csv"])]
+    )
+    _assert_unverified_three_modes(ledger_sa, repo, "C_SA", "producer_script_not_pre_run_proven")
+
+    ledger_jn = cl.ClaimLedger(
+        claims=[cl.Claim(id="C_JN", title="Joined hook-post", tables=["analysis/hp/outputs/hp_jn.csv"])]
+    )
+    res_jn = cpv.verify_ledger_provenance(ledger_jn, repo, default_mode="no-contradictions")
+    assert res_jn["claims"]["C_JN"]["status"] != "contradiction", res_jn
+    assert res_jn["claims"]["C_JN"]["contradictions"] == []
+    assert res_jn["claims"]["C_JN"]["blocking_reasons"] == []
+
+
+def test_r9_p3_1_deeply_nested_value_json_degrades_without_recursion_error(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R9-P3-1] Deeply nested arrays in auto-discovered `outputs/numbers.json` must report
+    `value_file_malformed` instead of aborting with `RecursionError`."""
+    write_file(repo, "outputs/tbl.csv", "a\n1\n")
+    deep_json = "[" * 1500 + "]" * 1500
+    write_file(repo, "outputs/numbers.json", deep_json)
+    ledger = cl.ClaimLedger(claims=[cl.Claim(id="C1", title="Deep JSON", tables=["outputs/tbl.csv"])])
+
+    # Trigger RecursionError cleanly regardless of Python's C-vs-Python JSON nesting limit.
+    orig_loads = cpv.json.loads
+
+    def _raising_loads(text: str, *args: Any, **kwargs: Any) -> Any:
+        if text.startswith("[[[["):
+            raise RecursionError("maximum recursion depth exceeded")
+        return orig_loads(text, *args, **kwargs)
+
+    monkeypatch.setattr(cpv.json, "loads", _raising_loads)
+    res = cpv.verify_ledger_provenance(ledger, repo, default_mode="advisory")
+    assert res["claims"]["C1"]["status"] == "unverified"
+    assert any(u["code"] == "value_file_malformed" for u in res["claims"]["C1"]["unverified"])

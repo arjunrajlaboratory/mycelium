@@ -1716,7 +1716,7 @@ def _store_contribution_from_bytes(raw_bytes: bytes, name: str) -> dict[str, Any
             continue
         try:
             record = json.loads(line.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
+        except (ValueError, UnicodeDecodeError, RecursionError):
             out["gaps"].append({
                 "kind": "store-record-unreadable",
                 "scope": "repo",
@@ -1882,7 +1882,7 @@ def _build_safe_index_readonly(
                     continue
                 try:
                     doc = json.loads(raw_text)
-                except ValueError as exc:
+                except (ValueError, RecursionError) as exc:
                     sources[f"manifest:{name}"] = _gap_source(
                         "manifest-unreadable", "repo", name, type(exc).__name__
                     )
@@ -1970,7 +1970,7 @@ def _build_safe_index_readonly(
                             continue
                         try:
                             doc = json.loads(raw_text)
-                        except ValueError as exc:
+                        except (ValueError, RecursionError) as exc:
                             sources[src_name] = _gap_source(
                                 "declared-record-unreadable",
                                 "info",
@@ -2140,7 +2140,7 @@ def _load_manifest_action_metadata(
                 continue
             try:
                 doc = json.loads(raw_text)
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue
             if isinstance(doc, dict):
                 _collect_manifest_metadata(doc, name, root, root_real, meta_by_event, call_meta)
@@ -2611,18 +2611,19 @@ def _verify_dvc_params_live(
         return "unverifiable", "dvc-lock-param-file-missing", "declared_param_unverifiable"
     tracked = lock_param_map[norm_param]
 
-    # Check 4 (R3-P1-3 + R4-P2-2): bind dvc.lock's tracked params to the exported params_sha256
-    # fingerprint (only computed when present, and guarded against cyclic YAML anchors).
-    if exp_params_sha256 is not None:
-        try:
-            actual_params_sha256 = eds.params_fingerprint(tracked)
-        except (ValueError, RecursionError):
-            return "unverifiable", "dvc-lock-param-cyclic", "declared_param_unverifiable"
-        if actual_params_sha256 != exp_params_sha256:
-            return "unverifiable", "dvc-lock-params-fingerprint-mismatch", "declared_param_lock_mismatch"
+    # Check 4 (R3-P1-3 + R4-P2-2 + R9-P2-3): bind dvc.lock's tracked params to the exported
+    # params_sha256 fingerprint BEFORE using dvc.lock's tracked params to assert live drift
+    # (a legacy export lacking params_sha256 cannot prove a replacement lock belongs to the run).
+    if exp_params_sha256 is None:
+        return "unverifiable", "declared-param-fingerprint-absent", "declared_param_unverifiable"
+    try:
+        actual_params_sha256 = eds.params_fingerprint(tracked)
+    except (ValueError, RecursionError):
+        return "unverifiable", "dvc-lock-param-cyclic", "declared_param_unverifiable"
+    if actual_params_sha256 != exp_params_sha256:
+        return "unverifiable", "dvc-lock-params-fingerprint-mismatch", "declared_param_lock_mismatch"
 
-    # Check parameter file on disk right now (even for legacy exports without params_sha256,
-    # so genuine parameter drift still surfaces as a contradiction).
+    # Check parameter file on disk right now against the fingerprint-bound dvc.lock params.
     param_doc, param_err = _load_yaml_safe_cached(norm_param, repo_root, loader, yaml_cache)
     if param_err == "missing":
         return "drifted", "params-file-missing", "declared_param_drifted"
@@ -2642,9 +2643,57 @@ def _verify_dvc_params_live(
         if not same:
             return "drifted", f"param-changed:{key}", "declared_param_drifted"
 
-    if exp_params_sha256 is None:
-        return "unverifiable", "declared-param-fingerprint-absent", "declared_param_unverifiable"
     return "verified", None, None
+
+
+def _live_file_matches_declared_record(
+    rec: dict[str, Any],
+    norm_path: str,
+    repo_root: Path,
+    hash_cache: _FileHashCache,
+    *,
+    step_tool: str | None = None,
+) -> str | None:
+    """Check whether live bytes of ``norm_path`` match a declared file's ``recorded`` or ``tool_hash`` digest.
+
+    Returns ``"tool-verified"`` when live bytes match a comparable ``tool_hash`` (or a
+    ``recorded`` entry with ``hash_status == "matches-run"``), ``"at-export"`` when live bytes
+    match an ``at-export`` ``recorded`` digest, or ``None`` otherwise.
+    """
+    recorded = rec.get("recorded")
+    if isinstance(recorded, dict):
+        rec_sha = _normalize_sha256(recorded.get("sha256"))
+        rec_status = recorded.get("hash_status")
+        if rec_sha is not None and rec_status in ("matches-run", "at-export"):
+            cur_sha, err_kind, _detail = hash_cache.sha256_contained(norm_path, repo_root)
+            if err_kind is None and cur_sha == rec_sha:
+                return "tool-verified" if rec_status == "matches-run" else "at-export"
+            return None
+    tool_hash = _normalize_tool_hash(rec.get("tool_hash"))
+    if tool_hash is not None and len(tool_hash) == 1:
+        algo, expected_digest = next(iter(tool_hash.items()))
+        if algo in ("md5", "sha256") and not expected_digest.endswith(".dir"):
+            # For Snakemake, `changed-since-run` can arise from a `not_after` mtime failure
+            # even when export-time sha256 already equaled `tool_hash["sha256"]`; only accept
+            # a Snakemake `tool_hash` restoration when export-time sha256 differed from `tool_hash`.
+            if step_tool == "snakemake":
+                if algo != "sha256":
+                    return None
+                export_sha = _normalize_sha256(rec.get("sha256"))
+                if export_sha == expected_digest.lower():
+                    return None
+            elif step_tool not in (None, "dvc"):
+                return None
+            live_digest, _ident, err_kind, _detail = hash_cache.digest_with_identity_contained(
+                norm_path, repo_root, algo=algo
+            )
+            if (
+                err_kind is None
+                and live_digest is not None
+                and live_digest.lower() == expected_digest.lower()
+            ):
+                return "tool-verified"
+    return None
 
 
 def _dvc_lock_check_zero_params(
@@ -2815,6 +2864,26 @@ def _check_declared_step_inputs(
             continue
 
         if isinstance(status, str) and status in _DECLARED_INPUT_DRIFT_STATUSES:
+            # [R9-P2-2] If the user restored the original input bytes after a `changed-since-run`
+            # export, check live bytes against `tool_hash` / `recorded` before claiming drift.
+            norm_drift_path = _normalize_repo_rel_posix(raw_path)
+            if norm_drift_path is not None:
+                restored = _live_file_matches_declared_record(
+                    inp,
+                    norm_drift_path,
+                    repo_root,
+                    hash_cache,
+                    step_tool=raw_step.get("tool"),
+                )
+                if restored == "tool-verified":
+                    continue
+                if restored == "at-export":
+                    unverified.append({
+                        "path": norm_drift_path,
+                        "hash_status": "at-export",
+                        "code": "declared_input_not_tool_verified",
+                    })
+                    continue
             drifted.append({
                 "path": rpath,
                 "hash_status": status,
@@ -3127,16 +3196,18 @@ def _evaluate_script_event(
         }
 
     sha_origin = meta.get("script_sha256_origin") if meta else None
-    if sha_origin == "stop-backfill":
-        # A stop-backfilled digest was read at session Stop, not when the producer ran:
-        # even if it disagrees with disk (e.g. A -> B at Stop -> restored A), it cannot
-        # positively prove script drift and must degrade to `unverified`.
+    if sha_origin not in _EXECUTION_BOUND_SCRIPT_ORIGINS:
+        # [R6-P2-4 + R9-P2-4] Only a pre-run-proven digest (`script_sha256_origin == "pre-run-proven"`)
+        # proves the bytes that executed. Any post-run digest (`hook-post`, `stop-backfill`, or
+        # legacy/unknown) cannot positively prove script drift (e.g. a script rewritten A -> B
+        # before Post or Stop and later restored to A), so it must degrade to `unverified`.
+        origin_label = sha_origin or "unknown/legacy"
         return {
             "verdict": "unverified",
             "code": "producer_script_not_pre_run_proven",
             "message": (
-                f"recorded script_sha256 for {script_rel} was backfilled at session Stop "
-                "(origin='stop-backfill') and cannot prove pre-run script identity or drift"
+                f"recorded script_sha256 for {script_rel} is not pre-run-proven "
+                f"(origin={origin_label!r}); cannot prove pre-execution script identity or drift"
             ),
             "event_id": event_id,
             "script": script_rel,
@@ -3155,20 +3226,6 @@ def _evaluate_script_event(
             "script": script_rel,
             "recorded_sha256": recorded_sha,
             "disk_sha256": current_sha,
-        }
-
-    if sha_origin not in _EXECUTION_BOUND_SCRIPT_ORIGINS:
-        origin_label = sha_origin or "unknown/legacy"
-        return {
-            "verdict": "unverified",
-            "code": "producer_script_not_pre_run_proven",
-            "message": (
-                f"recorded script_sha256 for {script_rel} is not pre-run-proven "
-                f"(origin={origin_label!r}); cannot prove script bytes matched pre-execution state"
-            ),
-            "event_id": event_id,
-            "script": script_rel,
-            "script_sha256_origin": sha_origin,
         }
 
     if _event_failed(ev, write):
@@ -3289,9 +3346,10 @@ def _evaluate_joined_declared_steps(
                 "message": f"workflow script {script_rel} is {err_kind or 'unreadable'} ({err_detail})",
                 "script": script_rel,
             }
-        # [R7-P2-1] A stop-backfilled digest was read at session Stop, not when the producer ran:
-        # never treat it as positive proof of `producer_script_drifted`!
-        if cur_sha != recorded_sha and sha_origin != "stop-backfill":
+        # [R7-P2-1 + R9-P2-4] Only a pre-run-proven digest (`script_sha256_origin == "pre-run-proven"`)
+        # can positively prove `producer_script_drifted`; post-run digests (`hook-post`, `stop-backfill`,
+        # legacy) must never emit false contradictions when restored.
+        if cur_sha != recorded_sha and sha_origin in _EXECUTION_BOUND_SCRIPT_ORIGINS:
             return {
                 "verdict": "contradiction",
                 "code": "producer_script_drifted",
@@ -3782,6 +3840,7 @@ def _verify_table(
         ]
 
         # Declared Snakemake/DVC outputs with explicit drift/failure hash_status.
+        restored_tool_verified: list[dict[str, Any]] = []
         if not ambiguous_matching_observed:
             for decl_out in q.get("declared_outputs") or []:
                 if not isinstance(decl_out, dict):
@@ -3792,6 +3851,47 @@ def _verify_table(
                         decl_out.get("event") if isinstance(decl_out.get("event"), dict) else {}
                     )
                     step_id = ev_info.get("event_id")
+                    # [R9-P2-2] Check whether the user restored the original output bytes on disk
+                    # matching the step's `tool_hash` or `recorded` digest before flagging drift.
+                    restored_out: str | None = None
+                    if isinstance(step_id, str):
+                        raw_step_out = declared_steps_meta.get(step_id)
+                        if (
+                            isinstance(raw_step_out, dict)
+                            and not raw_step_out.get("conflict")
+                            and isinstance(raw_step_out.get("outputs"), list)
+                        ):
+                            matching_outs = [
+                                ro
+                                for ro in raw_step_out["outputs"]
+                                if isinstance(ro, dict)
+                                and _normalize_repo_rel_posix(ro.get("path")) == norm_table
+                            ]
+                            if len(matching_outs) == 1:
+                                restored_out = _live_file_matches_declared_record(
+                                    matching_outs[0],
+                                    norm_table,
+                                    repo_root,
+                                    hash_cache,
+                                    step_tool=raw_step_out.get("tool"),
+                                )
+                    if restored_out == "tool-verified" and isinstance(step_id, str):
+                        restored_tool_verified.append({"events": [{"event_id": step_id}]})
+                        continue
+                    if restored_out == "at-export":
+                        unverified.append(
+                            _issue(
+                                "unverified",
+                                "declared_output_not_tool_verified",
+                                norm_table,
+                                (
+                                    f"declared workflow output {norm_table} ({step_id or 'declared step'}) "
+                                    "matches restored export-time bytes, but was not tool-verified"
+                                ),
+                                declared_step=step_id,
+                            )
+                        )
+                        continue
                     msg = (
                         f"declared workflow output {norm_table} ({step_id or 'declared step'}) "
                         f"has hash_status={hstatus!r}"
@@ -3827,7 +3927,7 @@ def _verify_table(
             and dw.get("sha256") == disk_sha256
             and dw.get("disk") in ("match", None)
             and dw.get("status") not in ("superseded", "superseded-unverified")
-        ]
+        ] + restored_tool_verified
 
         if matching_tool_verified and not contradictions:
             if conflicting_observed:
@@ -4223,7 +4323,7 @@ def _load_value_file_cached(
     try:
         doc = json.loads(raw_text)
         entries = crv.number_entries(doc)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         res = (None, digest, "invalid", f"invalid JSON or number schema: {exc}")
         if cache_key is not None:
             cache[cache_key] = res

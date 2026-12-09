@@ -1083,6 +1083,9 @@ def _execute_single_check(
 
         tmp_junit_xml = tmp_root / "junit.xml"
         if used_runner == "pytest":
+            # Strip inherited PYTEST_ADDOPTS and override repo addopts so neither the
+            # environment nor pyproject.toml/pytest.ini can inject extra test targets or `-k` filters.
+            check_env.pop("PYTEST_ADDOPTS", None)
             tmp_cache_dir = str(tmp_root / "pytest_cache")
             real_argv = [
                 exec_exe,
@@ -1090,6 +1093,8 @@ def _execute_single_check(
                 "pytest",
                 "-q",
                 "--no-header",
+                "-o",
+                "addopts=",
                 "-o",
                 f"cache_dir={tmp_cache_dir}",
                 f"--junitxml={tmp_junit_xml}",
@@ -1101,6 +1106,8 @@ def _execute_single_check(
                 "pytest",
                 "-q",
                 "--no-header",
+                "-o",
+                "addopts=",
                 "-o",
                 "cache_dir=<tmp>",
                 "--junitxml=<tmp>/junit.xml",
