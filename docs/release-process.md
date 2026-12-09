@@ -64,6 +64,51 @@ gated commit and version:
 3. Publish the GitHub release for the tag (see
    [`maintainer-runbook.md`](maintainer-runbook.md#6-releasing)).
 
+## Antigravity Marketplace release & Partner submission
+
+Publishing a GitHub Release for a `mycelium--vX.Y.Z` tag (via `gh release create`)
+automatically runs
+[`.github/workflows/release-antigravity.yml`](../.github/workflows/release-antigravity.yml),
+which checks out that tag, verifies tag/manifest version agreement, and attaches
+three assets to the published GitHub Release without touching
+`.claude-plugin/marketplace.json` or `.codex-plugin/plugin.json`:
+
+- `mycelium-X.Y.Z.zip` — deterministic, portable unified Antigravity plugin
+  bundle (IDE + App + CLI via `--host auto` and runtime Python 3.11+ discovery,
+  square `assets/logo.png`, rich `plugin.json`, no Codex `hooks/hooks.json`,
+  and every `SKILL.md` body under Antigravity's 24,000-byte limit).
+- `mycelium-X.Y.Z.zip.sha256` — SHA-256 checksum for the archive.
+- `antigravity-marketplace.json` — Antigravity Marketplace catalog entry with
+  `source: {url, sha256}` pointing at the release `.zip`.
+
+To verify locally before tagging (requires `agy` on `PATH`):
+
+```bash
+python3 tools/antigravity.py bundle \
+  --output /tmp/mycelium-X.Y.Z.zip \
+  --url "https://github.com/arjunrajlaboratory/mycelium/releases/download/mycelium--vX.Y.Z/mycelium-X.Y.Z.zip" \
+  --marketplace-out /tmp/antigravity-marketplace.json
+agy plugin validate --strict /tmp/mycelium-X.Y.Z.zip
+```
+
+Once the release is live, validate the published catalog URL directly:
+
+```bash
+agy plugin validate --strict \
+  "https://github.com/arjunrajlaboratory/mycelium/releases/download/mycelium--vX.Y.Z/antigravity-marketplace.json"
+```
+
+### Submitting to the official Antigravity Partner Marketplace
+
+The generated bundle satisfies Google's Antigravity Marketplace pre-publish
+checklist (`$schema`, `name`, `displayName`, `description`, `version`, square
+512×512 `assets/logo.png`, 3 `suggestedPrompts`, `author`, `homepage`,
+`repository`, `license`, `keywords`, `README.md`, `0755` helper scripts under
+`scripts/`, and zero errors/warnings under `agy plugin validate --strict`). To
+list Mycelium under `antigravity-plugins-partners`, submit the published
+release bundle / repository through the official
+[Antigravity Marketplace partner intake form](https://forms.gle/2EX5RFYPoJe1UgxR9).
+
 Lessons from past releases (stale plugin caches, flaky gates, macOS CI queue
 cancellations) are in [`maintainer-runbook.md`](maintainer-runbook.md#6-releasing).
 
