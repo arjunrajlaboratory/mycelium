@@ -419,6 +419,34 @@ def test_symlinked_store_is_left_alone_without_a_nag(tmp_path, link):
     assert (store / "INDEX.md").read_text() == "# Index\n"
 
 
+def test_store_path_through_a_symlink_and_dotdot_is_left_alone(tmp_path, home):
+    # MYCELIUM_KNOWLEDGE_DIR=<work>/current/../knowledge with <work>/current a
+    # symlink to <vol>/project: the OS reaches <vol>/knowledge. Collapsing
+    # `current/..` by text would audit <work>/knowledge instead, an unrelated
+    # directory, and rewrite its hand-made counts table. The worker applies
+    # the shared rule to the path as configured, so it refuses, like the
+    # writer and recall: nothing is written in either directory.
+    work, vol = tmp_path / "work", tmp_path / "vol"
+    (vol / "project").mkdir(parents=True)
+    (work).mkdir()
+    (work / "current").symlink_to(vol / "project")
+    stamp = f"{int(time.time()) - 48 * 3600} daily-audit\n"
+    index_text = ("# Unrelated\n\n| Domain | Entries | Maintainer |\n|---|---|---|\n"
+                  "| python-patterns | 7 | someone |\n")
+    for store in (work / "knowledge", vol / "knowledge"):
+        store.mkdir()
+        (store / ".last-audit").write_text(stamp)
+        (store / "INDEX.md").write_text(index_text)
+        (store / "python-patterns.md").write_text("# P\n\n### [2026-01-01] One\n\n**What:** a\n")
+    repo = _repo(tmp_path / "repo", "# Learnings\n" + _learning(_days_ago(0), "A lesson"))
+    configured = f"{work}/current/../knowledge"
+    context = _audited(repo, home, MYCELIUM_KNOWLEDGE_DIR=configured)
+    assert "KNOWLEDGE AUDIT" not in context and "KNOWLEDGE STORE" not in context
+    for store in (work / "knowledge", vol / "knowledge"):
+        assert (store / "INDEX.md").read_text() == index_text, store
+        assert (store / ".last-audit").read_text() == stamp, store
+
+
 def test_audit_runs_after_the_locks_are_released_and_the_marker_published(tmp_path, home):
     _stamp(home, 48)
     evidence = tmp_path / "evidence.json"

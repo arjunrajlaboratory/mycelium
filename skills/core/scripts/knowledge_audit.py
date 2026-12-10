@@ -104,7 +104,7 @@ def find_learnings_files(root: Path, *, deadline: float) -> list[Path]:
     followed, at most MAX_DEPTH levels below ``root`` and MAX_DIRS directories
     in all, so a wide or slow tree cannot stall SessionStart."""
     found: list[Path] = []
-    root = Path(os.path.abspath(root))
+    root = Path(root).absolute()
     queue: deque[tuple[Path, int]] = deque([(root, 0)])
     visited = 0
     while queue and visited < MAX_DIRS:
@@ -375,9 +375,12 @@ def main(argv: list[str] | None = None) -> int:
     # The deadline above is checked between operations; this one is not.
     signal.signal(signal.SIGALRM, signal.SIG_DFL)
     signal.alarm(max(1, int(args.deadline_seconds + 0.999)) + HARD_GRACE_SECONDS)
-    notice_file = Path(os.path.abspath(args.notice_file)) if args.notice_file else None
+    notice_file = Path(args.notice_file).absolute() if args.notice_file else None
 
-    knowledge_dir = Path(os.path.abspath(args.knowledge_dir))
+    # Absolute, but never collapsed by text: `link/..` is where the OS goes
+    # (the link's target's parent), and the writer and recall see the path as
+    # configured, so the shared rule below must see it the same way.
+    knowledge_dir = Path(args.knowledge_dir).absolute()
     # Eligibility before the stamp is read or anything is written. A store
     # under a symlink is refused by the writer and recall alike: no nag.
     if fr.global_store_symlink(knowledge_dir) is not None:
@@ -385,7 +388,7 @@ def main(argv: list[str] | None = None) -> int:
     if not knowledge_dir.is_dir():
         emit(store_notice(knowledge_dir), notice_file)
         return 0
-    scan_root = Path(os.path.abspath(args.scan_root))
+    scan_root = Path(args.scan_root).absolute()
     lock_path = fr.global_write_lock_path(knowledge_dir)
     try:
         _check(deadline)
@@ -403,7 +406,7 @@ def main(argv: list[str] | None = None) -> int:
 
 def _failure_notice_file(argv: list[str]) -> Path | None:
     if "--notice-file" in argv[:-1]:
-        return Path(os.path.abspath(argv[argv.index("--notice-file") + 1]))
+        return Path(argv[argv.index("--notice-file") + 1]).absolute()
     return None
 
 
