@@ -2949,3 +2949,73 @@ def test_audit_groups_multi_file_undeclared_inputs_per_directory(tmp_path: Path)
     shared_groups = [w for w in grouped if w["directory"] == "data/raw/shared"]
     assert {w["source"] for w in shared_groups} == {"declared:dvc:dvc.yaml:step_a", "declared:dvc:dvc.yaml:step_b"}
     assert all(w["count"] == 3 and "..." not in w["message"] for w in shared_groups)
+
+
+def test_audit_shared_overlapping_inputs_count_for_every_consuming_step(tmp_path: Path):
+    """When step A reads {a,b,c} and step B reads {b,c,d} in one dir, BOTH get a 3-file summary."""
+    repo = tmp_path / "repo_overlap"
+    (repo / ".living").mkdir(parents=True)
+    _write_workflow_json(repo, "dvc")
+
+    recs = {}
+    for name in ("a.gz", "b.gz", "c.gz", "d.gz"):
+        rel = f"data/raw/overlap/{name}"
+        _write(repo, rel, name + "\n")
+        recs[name] = _declared_file(rel, name + "\n", "matches-run")
+
+    _write(repo, "scripts/a.py", "print('a')\n")
+    _write(repo, "scripts/b.py", "print('b')\n")
+    _write(repo, "dvc.yaml", "stages: {}\n")
+    _write(repo, "outputs/a.csv", "1\n")
+    _write(repo, "outputs/b.csv", "2\n")
+
+    _write_declared_record(
+        repo,
+        [
+            _declared_step(
+                step_id="dvc:dvc.yaml:step_a",
+                step="step_a",
+                inputs=[
+                    _declared_file("scripts/a.py", "print('a')\n", "matches-run"),
+                    recs["a.gz"],
+                    recs["b.gz"],
+                    recs["c.gz"],
+                ],
+                outputs=[_declared_file("outputs/a.csv", "1\n", "matches-run")],
+            ),
+            _declared_step(
+                step_id="dvc:dvc.yaml:step_b",
+                step="step_b",
+                inputs=[
+                    _declared_file("scripts/b.py", "print('b')\n", "matches-run"),
+                    recs["b.gz"],
+                    recs["c.gz"],
+                    recs["d.gz"],
+                ],
+                outputs=[_declared_file("outputs/b.csv", "2\n", "matches-run")],
+            ),
+        ],
+    )
+
+    ledger = cl.ClaimLedger(
+        claims=[
+            cl.Claim(
+                id="C1",
+                title="Overlapping cohort consumers",
+                scripts=["scripts/a.py", "scripts/b.py", "dvc.yaml"],
+                tables=["outputs/a.csv", "outputs/b.csv"],
+            )
+        ]
+    )
+    ev = cl.evaluate_ledger(ledger, repo)
+    in_warns = [w for w in ev.dependency_warnings if w["kind"] == "declared_undeclared_input"]
+    assert len(in_warns) == 2
+    by_src = {w["source"]: w for w in in_warns}
+    assert set(by_src) == {"declared:dvc:dvc.yaml:step_a", "declared:dvc:dvc.yaml:step_b"}
+    assert by_src["declared:dvc:dvc.yaml:step_a"]["count"] == 3
+    assert by_src["declared:dvc:dvc.yaml:step_b"]["count"] == 3
+    assert by_src["declared:dvc:dvc.yaml:step_b"]["sample_paths"] == [
+        "data/raw/overlap/b.gz",
+        "data/raw/overlap/c.gz",
+        "data/raw/overlap/d.gz",
+    ]

@@ -256,18 +256,39 @@ def test_choose_dvc_prints_sandbox_site_cache_hint_until_configured(repo, capsys
     assert "core.site_cache_dir" in capsys.readouterr().out
     (dvc_dir / "config").write_text("[core]\n    analytics = false\n", encoding="utf-8")
 
-    # Real non-empty site_cache_dir in .dvc/config.local suppresses the hint.
+    # Inline comment after empty quotes must NOT suppress the hint.
     (dvc_dir / "config.local").write_text(
-        "[core]\n    site_cache_dir = /tmp/dvc-site-cache\n",
+        '[core]\n    site_cache_dir = "" # fallback\n',
+        encoding="utf-8",
+    )
+    assert run(repo, "choose", "dvc") == 0
+    assert "core.site_cache_dir" in capsys.readouterr().out
+
+    # Case-insensitive [CORE] section + inline comment after real value suppresses the hint.
+    (dvc_dir / "config.local").write_text(
+        "[CORE]\n    site_cache_dir = /tmp/dvc-site-cache # per-machine cache\n",
         encoding="utf-8",
     )
     assert run(repo, "choose", "dvc") == 0
     assert "site_cache_dir" not in capsys.readouterr().out
 
-    # Symlinked .dvc/config.local must never be read (fails safe by keeping the hint).
+    # Symlinked .dvc/config.local must warn and NEVER recommend writing through `dvc config --local`.
     outside = tmp_path_factory.mktemp("outside") / "evil_config"
     outside.write_text("[core]\n    site_cache_dir = /tmp/outside\n", encoding="utf-8")
     (dvc_dir / "config.local").unlink()
     (dvc_dir / "config.local").symlink_to(outside)
     assert run(repo, "choose", "dvc") == 0
-    assert "core.site_cache_dir" in capsys.readouterr().out
+    out_link = capsys.readouterr().out
+    assert "Warning:" in out_link and "symbolic link" in out_link
+    assert "dvc config --local" not in out_link
+
+    # Symlinked .dvc directory also warns instead of recommending `dvc config --local`.
+    other_dvc = tmp_path_factory.mktemp("other_dvc")
+    (other_dvc / "config.local").write_text("[core]\n    site_cache_dir = /tmp/other\n", encoding="utf-8")
+    repo_link_dvc = tmp_path_factory.mktemp("repo_link_dvc")
+    (repo_link_dvc / ".living").mkdir()
+    (repo_link_dvc / ".dvc").symlink_to(other_dvc, target_is_directory=True)
+    assert run(repo_link_dvc, "choose", "dvc") == 0
+    out_dvc_link = capsys.readouterr().out
+    assert "Warning:" in out_dvc_link and "symbolic link" in out_dvc_link
+    assert "dvc config --local" not in out_dvc_link

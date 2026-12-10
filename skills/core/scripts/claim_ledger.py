@@ -2860,10 +2860,17 @@ def _scan_observed_lineage(
     sample_lim = claim_declared_dag.MULTI_FILE_INPUT_SAMPLE_LIMIT
     for (cid, script_rel, parent_dir), items in sorted(grouped_obs.items()):
         if parent_dir and len(items) >= group_min:
-            first_manifest = items[0][1]
+            manifests_in_group = sorted({m for _, m in items})
+            first_manifest = manifests_in_group[0]
             sample_paths = [p for p, _ in items[:sample_lim]]
+            sample_sources = [{"path": p, "manifest": m} for p, m in items[:sample_lim]]
             sample_names = [posixpath.basename(p) for p in sample_paths]
             ellipsis = ", ..." if len(items) > sample_lim else ""
+            manifest_desc = (
+                first_manifest
+                if len(manifests_in_group) == 1
+                else f"{len(manifests_in_group)} manifests, e.g., {first_manifest}"
+            )
             dep_warnings.append({
                 "claim_id": cid,
                 "kind": "lineage_undeclared_input",
@@ -2871,12 +2878,14 @@ def _scan_observed_lineage(
                 "source": script_rel,
                 "target": f"{parent_dir}/",
                 "manifest": first_manifest,
+                "manifests": manifests_in_group,
                 "grouped": True,
                 "directory": parent_dir,
                 "count": len(items),
                 "sample_paths": sample_paths,
+                "sample_sources": sample_sources,
                 "message": (
-                    f"inferred lineage ({first_manifest}) lists {len(items)} possible input files "
+                    f"inferred lineage ({manifest_desc}) lists {len(items)} possible input files "
                     f"under {parent_dir}/ (e.g., {', '.join(sample_names)}{ellipsis}) for "
                     f"{script_rel}, which are not declared in {cid} depends_on"
                 ),

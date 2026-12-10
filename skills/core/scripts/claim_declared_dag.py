@@ -1004,16 +1004,20 @@ def _walk_upstream_from_tables(
                         },
                     )
                 else:
-                    discovered_inputs.setdefault(
-                        canon_in,
-                        {
+                    existing = discovered_inputs.get(canon_in)
+                    if existing is None:
+                        discovered_inputs[canon_in] = {
                             "path": canon_in,
                             "hop": hop,
                             "step_id": sid,
                             "is_param": is_param,
                             "chain": list(chain),
-                        },
-                    )
+                            "consumers": {sid: {"step_id": sid, "hop": hop, "chain": list(chain)}},
+                        }
+                    else:
+                        existing["consumers"].setdefault(
+                            sid, {"step_id": sid, "hop": hop, "chain": list(chain)}
+                        )
 
             # Even if an intermediate artifact also looks like a script/input (e.g. generated script),
             # we still record it in intermediates and let upstream-claim / asset matching inspect both.
@@ -1350,11 +1354,16 @@ def audit_declared_dependencies(
 
         # Collapse multi-file raw dataset directories (>=3 sibling leaf inputs under one
         # non-root directory for the same declared step) into one bounded summary warning.
+        # Retain every consuming step per path so shared files count toward each consumer.
         grouped_leaf: dict[tuple[str, str], list[tuple[str, dict[str, Any]]]] = defaultdict(list)
         for in_path, info in pending_leaf_inputs:
             parent_dir = posixpath.dirname(in_path)
-            grouped_leaf[(info["step_id"], parent_dir)].append((in_path, info))
+            consumers = info.get("consumers") or {info["step_id"]: info}
+            for c_step_id, c_info in sorted(consumers.items()):
+                grouped_leaf[(c_step_id, parent_dir)].append((in_path, c_info))
 
+        covered_by_group: set[str] = set()
+        deferred_individual: list[tuple[str, dict[str, Any]]] = []
         for (step_id, parent_dir), items in sorted(grouped_leaf.items()):
             items_sorted = sorted(items, key=lambda pair: pair[0])
             if parent_dir and len(items_sorted) >= MULTI_FILE_INPUT_GROUP_MIN:
@@ -1363,6 +1372,7 @@ def audit_declared_dependencies(
                 sample_paths = [p for p, _ in items_sorted[:MULTI_FILE_INPUT_SAMPLE_LIMIT]]
                 sample_names = [posixpath.basename(p) for p in sample_paths]
                 ellipsis = ", ..." if len(items_sorted) > MULTI_FILE_INPUT_SAMPLE_LIMIT else ""
+                covered_by_group.update(p for p, _ in items_sorted)
                 _emit(
                     cid,
                     "declared_undeclared_input",
@@ -1386,22 +1396,26 @@ def audit_declared_dependencies(
                     dedup_key=f"{step_id}\x00{parent_dir}/",
                 )
             else:
-                for in_path, info in items_sorted:
-                    _emit(
-                        cid,
-                        "declared_undeclared_input",
-                        in_path,
-                        {
-                            "evidence": "declared",
-                            "source": info["step_id"],
-                            "hop": info["hop"],
-                            "chain": info["chain"],
-                            "message": (
-                                f"declared workflow step {info['step_id']} (hop {info['hop']}) reads "
-                                f"input {in_path}, which is not declared in {cid} depends_on"
-                            ),
-                        },
-                    )
+                deferred_individual.extend(items_sorted)
+
+        for in_path, info in sorted(deferred_individual, key=lambda pair: (pair[0], pair[1]["step_id"])):
+            if in_path in covered_by_group:
+                continue
+            _emit(
+                cid,
+                "declared_undeclared_input",
+                in_path,
+                {
+                    "evidence": "declared",
+                    "source": info["step_id"],
+                    "hop": info["hop"],
+                    "chain": info["chain"],
+                    "message": (
+                        f"declared workflow step {info['step_id']} (hop {info['hop']}) reads "
+                        f"input {in_path}, which is not declared in {cid} depends_on"
+                    ),
+                },
+            )
 
     return dep_warnings, lineage_warnings
 
