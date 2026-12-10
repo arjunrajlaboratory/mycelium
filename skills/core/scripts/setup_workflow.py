@@ -20,8 +20,10 @@ bad arguments / the choice could not be written. Only ``status`` returns 2.
 from __future__ import annotations
 
 import argparse
+import configparser
 import json
 import os
+import stat
 import sys
 import tempfile
 from pathlib import Path
@@ -29,6 +31,7 @@ from pathlib import Path
 TOOLS = ("snakemake", "dvc", "none")
 EXIT_UNDECIDED = 2
 EXIT_ERROR = 3
+_MAX_DVC_CONFIG_BYTES = 64 * 1024
 
 # Files that show a tool is already in use, looked for at the root and one
 # analysis level down (`analysis/<name>/`), never by walking the tree.
@@ -62,6 +65,64 @@ def load(path: Path) -> str | None:
 def tools_in_use(root: Path) -> list[str]:
     return [tool for tool, patterns in _MARKERS.items()
             if any(p.is_file() for pattern in patterns for p in root.glob(pattern))]
+
+
+def _read_regular_text_nofollow(path: Path, max_bytes: int = _MAX_DVC_CONFIG_BYTES) -> str | None:
+    """Read a non-symlink regular file up to ``max_bytes`` without following symlinks."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 8192)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return None
+            chunks.append(chunk)
+        return b"".join(chunks).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _dvc_dir_exists_nofollow(root: Path) -> bool:
+    dvc_dir = root / ".dvc"
+    try:
+        st = os.lstat(dvc_dir)
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode)
+
+
+def _dvc_has_site_cache_dir(root: Path) -> bool:
+    """Return True if `.dvc/config.local` or `.dvc/config` defines a non-empty `core.site_cache_dir`."""
+    if not _dvc_dir_exists_nofollow(root):
+        return False
+    dvc_dir = root / ".dvc"
+    for name in ("config.local", "config"):
+        text = _read_regular_text_nofollow(dvc_dir / name)
+        if text is None:
+            continue
+        parser = configparser.ConfigParser(interpolation=None, strict=False)
+        try:
+            parser.read_string(text)
+        except configparser.Error:
+            continue
+        for section in ("core", "'core'", '"core"'):
+            if parser.has_option(section, "site_cache_dir"):
+                val = parser.get(section, "site_cache_dir").strip().strip("\"'").strip()
+                return bool(val)
+    return False
 
 
 def write(path: Path, tool: str) -> None:
@@ -126,6 +187,21 @@ def main(argv: list[str] | None = None) -> int:
 
     write(path, args.tool)
     print(f"Recorded in {path}: workflow={args.tool}")
+    if args.tool == "dvc" and not _dvc_has_site_cache_dir(args.target_dir):
+        if _dvc_dir_exists_nofollow(args.target_dir):
+            print(
+                'Note (sandboxed agents / macOS): run '
+                '`dvc config --local core.site_cache_dir "$PWD/.dvc/tmp/site-cache"` '
+                "from the repository root so DVC keeps its state cache inside the repository "
+                "(on macOS, DVC ignores XDG_CACHE_HOME)."
+            )
+        else:
+            print(
+                'Note (sandboxed agents / macOS): prefix `dvc init` with '
+                '`DVC_SITE_CACHE_DIR="$PWD/.dvc/tmp/site-cache"`, then run '
+                '`dvc config --local core.site_cache_dir "$PWD/.dvc/tmp/site-cache"` '
+                "from the repository root (on macOS, DVC ignores XDG_CACHE_HOME)."
+            )
     return 0
 
 

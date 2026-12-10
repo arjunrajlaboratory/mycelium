@@ -220,3 +220,54 @@ def test_unwritable_folder_is_reported_without_a_traceback(repo, monkeypatch):
     with pytest.raises(SystemExit) as exc:
         run(repo, "choose", "dvc")
     assert exc.value.code == sw.EXIT_ERROR
+
+
+def test_choose_dvc_prints_sandbox_site_cache_hint_until_configured(repo, capsys, tmp_path_factory):
+    # Before `dvc init`, remind the user to prefix `dvc init` and configure core.site_cache_dir.
+    assert run(repo, "choose", "dvc") == 0
+    out = capsys.readouterr().out
+    assert "DVC_SITE_CACHE_DIR" in out
+    assert "core.site_cache_dir" in out
+    assert "XDG_CACHE_HOME" in out
+
+    # Non-DVC choices never print DVC sandbox tips.
+    for other in ("snakemake", "none"):
+        assert run(repo, "choose", other) == 0
+        out_other = capsys.readouterr().out
+        assert "site_cache_dir" not in out_other
+
+    # Once `.dvc/` exists without site_cache_dir, print the config --local command (not dvc init).
+    dvc_dir = repo / ".dvc"
+    dvc_dir.mkdir()
+    (dvc_dir / "config").write_text("[core]\n    analytics = false\n", encoding="utf-8")
+    assert run(repo, "choose", "dvc") == 0
+    out_existing = capsys.readouterr().out
+    assert "core.site_cache_dir" in out_existing
+    assert "dvc init" not in out_existing
+
+    # Commented, empty, or empty-quoted site_cache_dir must NOT suppress the hint
+    # (and an empty override in config.local overrides a non-empty setting in config).
+    (dvc_dir / "config").write_text("[core]\n    site_cache_dir = /tmp/from-config\n", encoding="utf-8")
+    (dvc_dir / "config.local").write_text(
+        "[core]\n    # site_cache_dir = /tmp/fake\n    site_cache_dir = \"\"\n",
+        encoding="utf-8",
+    )
+    assert run(repo, "choose", "dvc") == 0
+    assert "core.site_cache_dir" in capsys.readouterr().out
+    (dvc_dir / "config").write_text("[core]\n    analytics = false\n", encoding="utf-8")
+
+    # Real non-empty site_cache_dir in .dvc/config.local suppresses the hint.
+    (dvc_dir / "config.local").write_text(
+        "[core]\n    site_cache_dir = /tmp/dvc-site-cache\n",
+        encoding="utf-8",
+    )
+    assert run(repo, "choose", "dvc") == 0
+    assert "site_cache_dir" not in capsys.readouterr().out
+
+    # Symlinked .dvc/config.local must never be read (fails safe by keeping the hint).
+    outside = tmp_path_factory.mktemp("outside") / "evil_config"
+    outside.write_text("[core]\n    site_cache_dir = /tmp/outside\n", encoding="utf-8")
+    (dvc_dir / "config.local").unlink()
+    (dvc_dir / "config.local").symlink_to(outside)
+    assert run(repo, "choose", "dvc") == 0
+    assert "core.site_cache_dir" in capsys.readouterr().out

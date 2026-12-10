@@ -163,7 +163,10 @@ and evaluates deterministically to one of five effective states:
     upstream from each claim's `depends_on.tables` to surface undeclared
     scripts/workflow files, registered `data_assets`, upstream claims (via
     intermediate tables), and upstream data/parameter inputs as non-blocking
-    `dependency_warnings` in `check`. Run `claim_ledger.py sync-declared-deps`
+    `dependency_warnings` in `check` (collapsing multi-file dataset directories
+    with 3+ sibling undeclared inputs into one bounded directory summary per
+    step/script, matching observed-lineage input warnings). Run
+    `claim_ledger.py sync-declared-deps`
     (dry-run default; `--write` to apply atomically) to populate missing
     `depends_on.scripts`, `depends_on.data_assets`, and acyclic
     `depends_on.claims` without duplicating edges already covered by upstream

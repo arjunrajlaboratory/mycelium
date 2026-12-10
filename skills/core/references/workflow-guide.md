@@ -222,14 +222,19 @@ stages:
   "no YAML parser", DVC lives in another environment (pipx, Homebrew): use
   that environment's Python, or tell the user.
 - `dvc status` lists what is out of date and why.
-- In a sandbox that only allows writes inside the repository (Codex's
-  default), DVC fails because it keeps a cache outside it. Prefix
-  `dvc init` with `DVC_SITE_CACHE_DIR="$PWD/.dvc/tmp/site-cache"`, then run
+- In a sandbox that only allows writes inside the repository (Codex's and
+  Antigravity's default), DVC fails at startup with
+  `sqlite3.OperationalError: unable to open database file` because it keeps a
+  state cache outside the workspace. On macOS, DVC ignores `XDG_CACHE_HOME` and
+  falls back to `/Library/Caches/dvc` unless `DVC_SITE_CACHE_DIR` or
+  `core.site_cache_dir` is set. Prefix `dvc init` with
+  `DVC_SITE_CACHE_DIR="$PWD/.dvc/tmp/site-cache"`, then run
   `dvc config --local core.site_cache_dir "$PWD/.dvc/tmp/site-cache"` once
-  from the repository root. `--local` keeps the setting out of the
-  committed `.dvc/config`. Where the sandbox also protects `.git`,
-  `dvc init` still ends with a permission error after creating its files:
-  it could not stage them. Stage them when you commit.
+  from the repository root. `--local` writes to the gitignored
+  `.dvc/config.local` so the setting stays out of the committed `.dvc/config`.
+  Where the sandbox also protects `.git`, `dvc init` still ends with a
+  permission error after creating its files: it could not stage them. Stage
+  them when you commit.
 - Experiments that run outside the workspace (`dvc exp run --temp`,
   `--run-all`, `--queue` with `dvc queue start`) leave `dvc.lock` as it
   was, and Mycelium does not see queued runs at all. Exporting then would

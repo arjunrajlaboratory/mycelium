@@ -89,6 +89,8 @@ _MAX_LOCK_FILE_BYTES = 4 * 1024 * 1024
 
 MAX_WALK_DEPTH = 64
 MAX_WALK_NODES = 10_000
+MULTI_FILE_INPUT_GROUP_MIN = 3
+MULTI_FILE_INPUT_SAMPLE_LIMIT = 3
 
 
 def _is_symlink_open_error(exc: OSError) -> bool:
@@ -1165,8 +1167,15 @@ def audit_declared_dependencies(
 
     seen_keys: set[tuple[str, str, str]] = set()
 
-    def _emit(cid: str, kind: str, target: str, payload: dict[str, Any]) -> None:
-        key = (cid, kind, target)
+    def _emit(
+        cid: str,
+        kind: str,
+        target: str,
+        payload: dict[str, Any],
+        *,
+        dedup_key: str | None = None,
+    ) -> None:
+        key = (cid, kind, dedup_key if dedup_key is not None else target)
         if key in seen_keys:
             return
         seen_keys.add(key)
@@ -1287,6 +1296,7 @@ def audit_declared_dependencies(
                 },
             )
 
+        pending_leaf_inputs: list[tuple[str, dict[str, Any]]] = []
         for in_path, info in sorted(all_upstream_paths.items()):
             matched_assets = assets_by_path.get(in_path, [])
             if matched_assets:
@@ -1319,23 +1329,79 @@ def audit_declared_dependencies(
                 continue
             if not _is_contained_regular_file(in_path, root):
                 continue
-            kind = "declared_undeclared_param" if info.get("is_param") else "declared_undeclared_input"
-            role_label = "parameter file" if info.get("is_param") else "input"
-            _emit(
-                cid,
-                kind,
-                in_path,
-                {
-                    "evidence": "declared",
-                    "source": info["step_id"],
-                    "hop": info["hop"],
-                    "chain": info["chain"],
-                    "message": (
-                        f"declared workflow step {info['step_id']} (hop {info['hop']}) reads "
-                        f"{role_label} {in_path}, which is not declared in {cid} depends_on"
-                    ),
-                },
-            )
+            if info.get("is_param"):
+                _emit(
+                    cid,
+                    "declared_undeclared_param",
+                    in_path,
+                    {
+                        "evidence": "declared",
+                        "source": info["step_id"],
+                        "hop": info["hop"],
+                        "chain": info["chain"],
+                        "message": (
+                            f"declared workflow step {info['step_id']} (hop {info['hop']}) reads "
+                            f"parameter file {in_path}, which is not declared in {cid} depends_on"
+                        ),
+                    },
+                )
+            else:
+                pending_leaf_inputs.append((in_path, info))
+
+        # Collapse multi-file raw dataset directories (>=3 sibling leaf inputs under one
+        # non-root directory for the same declared step) into one bounded summary warning.
+        grouped_leaf: dict[tuple[str, str], list[tuple[str, dict[str, Any]]]] = defaultdict(list)
+        for in_path, info in pending_leaf_inputs:
+            parent_dir = posixpath.dirname(in_path)
+            grouped_leaf[(info["step_id"], parent_dir)].append((in_path, info))
+
+        for (step_id, parent_dir), items in sorted(grouped_leaf.items()):
+            items_sorted = sorted(items, key=lambda pair: pair[0])
+            if parent_dir and len(items_sorted) >= MULTI_FILE_INPUT_GROUP_MIN:
+                min_hop = min(info["hop"] for _, info in items_sorted)
+                first_chain = items_sorted[0][1]["chain"]
+                sample_paths = [p for p, _ in items_sorted[:MULTI_FILE_INPUT_SAMPLE_LIMIT]]
+                sample_names = [posixpath.basename(p) for p in sample_paths]
+                ellipsis = ", ..." if len(items_sorted) > MULTI_FILE_INPUT_SAMPLE_LIMIT else ""
+                _emit(
+                    cid,
+                    "declared_undeclared_input",
+                    f"{parent_dir}/",
+                    {
+                        "evidence": "declared",
+                        "source": step_id,
+                        "hop": min_hop,
+                        "chain": first_chain,
+                        "grouped": True,
+                        "directory": parent_dir,
+                        "count": len(items_sorted),
+                        "sample_paths": sample_paths,
+                        "message": (
+                            f"declared workflow step {step_id} (hop {min_hop}) reads "
+                            f"{len(items_sorted)} input files under {parent_dir}/ "
+                            f"(e.g., {', '.join(sample_names)}{ellipsis}), "
+                            f"which are not declared in {cid} depends_on"
+                        ),
+                    },
+                    dedup_key=f"{step_id}\x00{parent_dir}/",
+                )
+            else:
+                for in_path, info in items_sorted:
+                    _emit(
+                        cid,
+                        "declared_undeclared_input",
+                        in_path,
+                        {
+                            "evidence": "declared",
+                            "source": info["step_id"],
+                            "hop": info["hop"],
+                            "chain": info["chain"],
+                            "message": (
+                                f"declared workflow step {info['step_id']} (hop {info['hop']}) reads "
+                                f"input {in_path}, which is not declared in {cid} depends_on"
+                            ),
+                        },
+                    )
 
     return dep_warnings, lineage_warnings
 

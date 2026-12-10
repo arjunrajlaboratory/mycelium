@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Grouped multi-file undeclared input warnings & DVC macOS/sandbox guidance
+  (`claim_declared_dag.py`, `claim_ledger.py`, `setup_workflow.py`,
+  `workflow-guide.md`).**
+  - Both `audit_declared_dependencies` (`declared_undeclared_input`) and
+    `_scan_observed_lineage` (`lineage_undeclared_input`) now collapse 3+
+    undeclared sibling input files under the same non-root directory into one
+    bounded directory-level warning (`grouped: true`, `directory`, `count`,
+    `sample_paths`) per step/script, preventing large multi-file cohorts from
+    flooding `claim_ledger.py check` and `validate_structure.py` while keeping
+    registered `data_assets`, parameter files, root files, and 1–2 file inputs
+    individually listed.
+  - `setup_workflow.py choose dvc` now prints the sandbox-safe
+    `DVC_SITE_CACHE_DIR` / `dvc config --local core.site_cache_dir` command when
+    `core.site_cache_dir` is not yet configured (parsing `.dvc/config.local` and
+    `.dvc/config` safely without following symlinks), and `workflow-guide.md`
+    documents both Codex and Antigravity sandboxes including macOS DVC ignoring
+    `XDG_CACHE_HOME`.
+
 ### Added
 
 - **Declared-step DAG verification, dependency sync, blast radius & workflow
