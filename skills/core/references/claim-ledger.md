@@ -37,8 +37,9 @@ and evaluates deterministically to one of five effective states:
   Likewise, a file that cannot be read or a report with an unclosed code fence
   becomes a `missing:unreadable:` reason on the claims that use it.
 - **Dry runs:** Every mutating command (`plan-review`, `ingest-review`,
-  `accept-assumption`, `resolve`, `flag-asset`, `unflag-asset`) saves nothing
-  without `--write` and says so (on stderr under `--json`).
+  `accept-assumption`, `resolve`, `flag-asset`, `unflag-asset`, `run-checks`,
+  `sync-declared-deps`) saves nothing without `--write` and says so (on stderr
+  under `--json`).
 - **Human-only `contingent` sign-off bound to exact wording:** Run
   `accept-assumption` and `unflag-asset` only after the user has explicitly
   accepted that exact caveat, or released that flag, in the conversation, and
@@ -92,12 +93,99 @@ and evaluates deterministically to one of five effective states:
   verification passes) should run `ingest-review --clear` **without `--full`** so
   dirty claims still clear cleanly while `full_pass_due` stays honest until a full
   specialist pass runs.
-- **Executable proof obligations (`depends_on.checks`):** Claims may optionally
-  list executable falsifier, known-answer, or tripwire files under
-  `depends_on.checks` (e.g., `tests/test_invariant.py`, `scripts/08_tripwires.py`).
-  Check files are hashed into `evidence_hash` alongside `scripts` and `tables`
-  (omitted when empty so existing ledgers keep byte-identical hashes) and checked
-  for containment, symlink safety, and post-review mtime freshness.
+- **Executable proof obligations (`depends_on.checks`) & snapshot-bound receipts (`run-checks`):**
+  Claims may optionally list ordinary project-native falsifier, known-answer, or
+  tripwire files under `depends_on.checks` (e.g., `tests/test_invariant.py`,
+  `scripts/08_tripwires.py`, `.R` checks). Check files are hashed into
+  `evidence_hash` alongside `scripts` and `tables` (omitted when empty so
+  existing ledgers keep byte-identical hashes) and checked for containment,
+  symlink safety, and post-review mtime freshness. Run
+  `claim_ledger.py run-checks --write` to execute declared checks (without
+  `shell=True`, isolated temp pytest cache & JUnit XML result capture,
+  `PYTHONDONTWRITEBYTECODE=1`, isolated process-group teardown, and full
+  transitive artifact + ledger SHA-256/`lstat` identity snapshotting so checks
+  that temporarily modify and restore evidence or run zero passing tests fail
+  closed as `mutated`/`failed`). Receipts stored under `check_receipts` require
+  the full runner-specific schema and positive pass counts for pytest/unittest;
+  because `.living/claims.json` is an editable project file, receipts are
+  snapshot-bound execution records (like `cleared_hash`), not cryptographic
+  anti-forgery attestations — re-run `claim_ledger.py run-checks` directly when
+  independent re-execution is needed. User-space check execution provides
+  best-effort process-group, sentinel-pipe, and environment-marker descendant
+  cleanup for project-owned tests; it is not an OS container/cgroup sandbox
+  against intentionally adversarial checks. Opt-in enforcement via
+  `verification.check_receipts` (`"advisory"` default vs `"required"`, at ledger
+  or claim level): in `"advisory"` mode missing/stale receipts warn while an
+  actively failing or mutating receipt on the current `evidence_hash` blocks
+  clearance and crystallization; in `"required"` mode a fresh passing receipt
+  matching `evidence_hash` is mandatory.
+- **Read-only mechanical provenance & report-value verification (`verify`):**
+  `claim_ledger.py verify` (and opt-in `verification.provenance`, at ledger or
+  claim level) cross-checks each claim's `tables` against freshly read,
+  symlink-safe, non-blocking lineage sources (`.living/log/data-lineage/*.json`,
+  `.mycelium/io/obs/`, and Snakemake/DVC `.living/log/declared-steps/`, bypassing
+  any cached index) and its linked `numbers.json` / `.manifest.json` values
+  (`depends_on.value_files` or auto-discovered value files, matched across
+  filesystem case aliases and pinned into review snapshots under opt-in
+  enforcement) via `check_report_values.py`, strictly separating three verdicts:
+  `verified` (sole isolated single-stage observed write — verified pre-redaction
+  via `call_isolation: "single-stage"` when command arguments are redacted — by
+  a declared transitive script whose pre-run-proven `script_sha256`
+  (`script_sha256_origin: "pre-run-proven"`) matches disk, or tool-verified
+  Snakemake/DVC `matches-run` output whose `matches-run` inputs and lock-bound
+  `params-match` parameters still match live on disk, plus fresh linked report
+  values), `unverified` (incomplete/lossy records such as missing observation
+  stores, compound/truncated/redacted-unproven shell calls, `hook-post` or
+  `stop-backfill` or legacy script digests not proven pre-run,
+  overlapping/background runs, or `at-export`/`declared-at-export` — never
+  misclassified as a contradiction), and
+  `contradiction` (positive proof of drift or mismatch: `stale-value`,
+  `changed-outside-record`, undeclared isolated observed producer,
+  `producer_script_drifted`, direct file-edit overwrite of a table, or drifted
+  declared workflow output/input/parameter). Modes: `"advisory"` (default,
+  surfaces contradictions without blocking), `"no-contradictions"` (blocks
+  positive contradictions while keeping `unverified` visible as flags in
+  `check`, `plan-review`, `gate-crystallize`, and `verify`), and `"strict"`
+  (requires full mechanical `verified` proof).
+- **Declared-step DAG verification, sync, blast radius & workflow coverage
+  (`claim_declared_dag.py`, `sync-declared-deps`, `blast-radius`):** When
+  committed Snakemake/DVC records exist under `.living/log/declared-steps/`,
+  Mycelium walks the declared workflow graph in both directions strictly
+  read-only (symlink-safe, bounded, cycle-safe):
+  - **Multi-hop transitive staleness (`verify`):** Walks chained declared steps
+    upstream across intermediate artifacts (including diamond DAGs), catching
+    upstream input, parameter, output, and inter-step handoff drift
+    (`declared_upstream_input_drifted`, `declared_upstream_param_drifted`,
+    `declared_upstream_output_drifted`, `declared_chain_handoff_mismatch`),
+    while degrading unexported clean DVC reruns, upstream `at-export` steps,
+    cycles, and ambiguous multi-producers honestly to `unverified`.
+  - **Backward dependency audit & sync (`check`, `sync-declared-deps`):** Walks
+    upstream from each claim's `depends_on.tables` to surface undeclared
+    scripts/workflow files, registered `data_assets`, upstream claims (via
+    intermediate tables), and upstream data/parameter inputs as non-blocking
+    `dependency_warnings` in `check`. Run `claim_ledger.py sync-declared-deps`
+    (dry-run default; `--write` to apply atomically) to populate missing
+    `depends_on.scripts`, `depends_on.data_assets`, and acyclic
+    `depends_on.claims` without duplicating edges already covered by upstream
+    claims or deleting manual edges.
+  - **Forward blast radius (`blast-radius`, `flag-asset`, `check`):** Walks
+    downstream from any `data_asset` ID, repo-relative file path, or DVC
+    parameter selector (`params.yaml` or `params.yaml:<dotted.key>` /
+    `--param <dotted.key>`, narrowed via live `dvc.lock` when readable and
+    conservatively file-level otherwise) to report every affected declared
+    step, downstream output, and impacted claim (direct, declared-workflow, and
+    transitive downstream via `depends_on.claims`). Flagging a `data_asset`
+    with a `path` automatically propagates `flagged_data_asset` into claims
+    whose tables lie downstream in `.living/log/declared-steps/`, even if the
+    asset was omitted from `claim.depends_on.data_assets`.
+  - **Declared-workflow coverage (`.living/workflow.json`):** When
+    `.living/workflow.json` declares `"snakemake"` or `"dvc"`, claim tables not
+    produced by any declared step (or containing declared directory output) are
+    flagged as `table_not_in_declared_workflow` (`unverified` in `verify`,
+    blocking `strict` and warning in `no-contradictions`/`advisory`, and an
+    advisory warning in `check`), even if produced by an ad-hoc observed script
+    run. Repositories with `"none"` or no `.living/workflow.json` are
+    unaffected.
 - **Non-blocking missing-edge & lineage warning floor:** `check`, `plan-review`,
   and `gate-crystallize` scan declared Python `scripts`/`checks` via `ast` for
   undeclared in-repo local `.py` imports (including `importlib.import_module`
@@ -175,6 +263,10 @@ CLAIM_LEDGER="$MYCELIUM_PLUGIN_ROOT/skills/core/scripts/claim_ledger.py"
 
 python3 "$CLAIM_LEDGER" init --analysis my-analysis
 python3 "$CLAIM_LEDGER" check
+python3 "$CLAIM_LEDGER" run-checks --write
+python3 "$CLAIM_LEDGER" verify --provenance-mode no-contradictions
+python3 "$CLAIM_LEDGER" sync-declared-deps --write
+python3 "$CLAIM_LEDGER" blast-radius params.yaml:model.alpha
 python3 "$CLAIM_LEDGER" plan-review --analysis-dir analysis/my-analysis --write
 # run the review; its report header carries **Claim ledger snapshot:** sha256:...
 python3 "$CLAIM_LEDGER" ingest-review .living/outputs/reviews/YYYY-MM-DD-review.md \

@@ -69,6 +69,85 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Declared-step DAG verification, dependency sync, blast radius & workflow
+  coverage (`claim_declared_dag.py`, `claim_provenance_verifier.py`,
+  `claim_ledger.py`, `claim-ledger.md`).** Extends the claim ledger over
+  committed Snakemake/DVC records (`.living/log/declared-steps/`) and
+  `.living/workflow.json`, strictly read-only on verification paths and 100%
+  backwards-compatible with plain (`workflow.tool == "none"` or absent) repos:
+  - **Multi-hop transitive staleness (`verify`):** Walks chained declared steps
+    upstream across intermediate artifacts (diamond-safe, cycle-safe, bounded),
+    propagating hop >= 2 input, DVC parameter, output, and inter-step handoff
+    drift (`declared_upstream_input_drifted`, `declared_upstream_param_drifted`,
+    `declared_upstream_output_drifted`, `declared_chain_handoff_mismatch`) while
+    degrading unexported clean DVC reruns, upstream `at-export` steps, cycles,
+    and ambiguous multi-producers to `unverified`.
+  - **Backward dependency audit & sync (`check`, `sync-declared-deps`):** Audits
+    missing upstream scripts/workflow files, registered `data_assets`, upstream
+    claims (via intermediate tables), and inputs/params as advisory
+    `dependency_warnings`, and provides transactional `sync-declared-deps`
+    (dry-run default, `--write` opt-in, idempotent, cycle-safe, symlink-safe)
+    to auto-populate `depends_on` edges without duplicating ancestor coverage.
+  - **Forward blast radius (`blast-radius`, `flag-asset`, `check`):** Computes
+    downstream declared steps, outputs, and affected claims (direct,
+    declared-DAG, and transitive via `depends_on.claims`) for any `data_asset`,
+    file path, or DVC `params.yaml` key (`params.yaml:<key>` / `--param <key>`
+    via live `dvc.lock` with safe file-level fallback), and automatically
+    propagates flagged `data_assets` with paths through declared workflows into
+    dependent claims.
+  - **Declared-workflow coverage (`.living/workflow.json`):** When a repo
+    declares `"snakemake"` or `"dvc"` in `.living/workflow.json`, flags claim
+    tables not produced by any declared step as `table_not_in_declared_workflow`
+    (`unverified` in `verify`, blocking `strict`, and advisory warning in
+    `check`), while failing safely on symlinked/malformed `workflow.json` or
+    corrupt declared-step records.
+
+- **Claim-ledger executable check receipts & mechanical provenance verification
+  (`claim_check_runner.py`, `claim_provenance_verifier.py`, `claim_ledger.py`,
+  `validate_structure.py`, `claim-ledger.md`).** Adds opt-in, zero-DSL
+  snapshot-bound verification on top of Mycelium's existing `depends_on.checks`,
+  `lineage_index.py`, `.living/log/declared-steps/`, and `check_report_values.py`
+  while keeping existing `mycelium-claims/0.1` ledgers 100% backwards compatible:
+  - **Snapshot-bound execution receipts (`claim_ledger.py run-checks`):** Runs
+    ordinary project-native `depends_on.checks` (`pytest`, `unittest`, `.py`,
+    `.R`) without `shell=True`, with isolated temp pytest cache & JUnit XML
+    count capture, `PYTHONDONTWRITEBYTECODE=1`, isolated process-group teardown,
+    and transitive artifact + ledger SHA-256/`lstat` identity snapshotting,
+    writing `mycelium-check-receipt/0.1` snapshot-bound execution records under
+    `check_receipts` bound to `evidence_hash` and `evidence_hash_after`
+    (re-validated under the publication lock to reject stale concurrent writes).
+    Fails closed on artifact mutation (including modify-and-restore),
+    zero-passing/all-skipped tests, timeouts, and partial/malformed receipts
+    (because `.living/claims.json` is an editable project file, re-run
+    `run-checks` directly when independent re-execution is required).
+    Opt-in `verification.check_receipts` (`advisory` default vs `required`,
+    ledger or per-claim) blocks clearance and crystallization immediately on any
+    current-snapshot failure or artifact mutation, and requires fresh passing
+    receipts under `required`.
+  - **Read-only mechanical table provenance & report-value binding
+    (`claim_ledger.py verify`):** Evaluates every claim's `tables` and linked
+    `numbers.json`/`.manifest.json` values (`depends_on.value_files` or
+    alias-aware auto-discovered value files, pinned and version-matched during
+    `ingest-review` under opt-in enforcement) directly from freshly read,
+    symlink-safe, non-blocking lineage sources (bypassing cached index files and
+    stamping pre-redaction `call_isolation` plus `pre-run-proven` / `hook-post` /
+    `stop-backfill` `script_sha256_origin`), strictly separating `verified`
+    (sole isolated single-stage observed write with pre-run-proven matching
+    `script_sha256` or tool-verified Snakemake/DVC `matches-run` whose
+    `matches-run` inputs and lock-bound `params-match` parameters (verified via
+    canonical `params_sha256` fingerprints plus full `dvc.lock` out/dep matching)
+    still match live on disk, plus fresh linked values), `unverified` (incomplete/lossy
+    observations, compound/truncated/unproven-redacted shell calls, `hook-post`
+    or `stop-backfill` or legacy script digests, overlaps, `at-export` /
+    `declared-at-export`), and `contradiction` (proven drift: `stale-value`,
+    `changed-outside-record`, undeclared isolated observed producer,
+    `producer_script_drifted`, direct file-edit overwrite, drifted declared
+    workflow output/input/parameter). Opt-in `verification.provenance`
+    (`advisory` default, `no-contradictions` blocking only proven contradictions
+    while keeping `unverified` visible across `check`, `plan-review`,
+    `gate-crystallize`, and `verify`, or `strict` requiring full mechanical
+    proof) integrates across the claim ledger and `validate_structure.py`.
+
 - **Portable Antigravity Marketplace plugin packaging and release workflow
   (`tools/antigravity.py`, `antigravity_hooks.py`, `release-antigravity.yml`).**
   - Added `tools/antigravity.py bundle` to build a deterministic, machine-independent

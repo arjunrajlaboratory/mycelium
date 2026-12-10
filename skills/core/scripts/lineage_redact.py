@@ -239,7 +239,9 @@ du df basename dirname realpath readlink stat file jq yq sqlite3 duckdb samtools
 bedtools tabix bgzip bwa bowtie2 minimap2 STAR salmon kallisto featureCounts fastqc
 multiqc cutadapt docker singularity apptainer rsync scp ssh open seq column comm split
 """.split())
-_COMMIT_VERSIONED_RX = re.compile(r"(?:python|pip|pypy)[23](?:\.[0-9]{1,2})?\Z")
+_COMMIT_VERSIONED_RX = re.compile(
+    r"(?:(?:python|pypy)[23](?:\.[0-9]{1,2})?(?:[td]{1,2})?|pip[23](?:\.[0-9]{1,2})?)\Z"
+)
 _COMMIT_SYSTEM_DIRS = frozenset({
     "/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin", "/opt/local/bin",
     "/sbin", "/usr/sbin",

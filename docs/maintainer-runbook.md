@@ -674,4 +674,11 @@ Follow `docs/release-process.md`. Lessons from past releases:
   them. macOS also has a 1024-byte `PATH_MAX` that Linux tests never hit.
 - **Flaky tests** have fallen into four patterns: wall-clock bounds,
   lock-contention assumptions, clock-second races, and APFS filename limits.
-  Fix the pattern, then mutation-check the rewritten test.
+  Fix the pattern, then mutation-check the rewritten test. The macOS shards
+  have run pure-Python code 7–9x slower than a laptop, wall-clock, because
+  `-n auto` puts it beside workers that spawn shells. For a cost guard, time
+  CPU (`time.process_time()`), keep any absolute bound far above that (it only
+  has to catch the old algorithm), and check complexity by a timing ratio:
+  run size N and 4N alternately, keep the best of three for each, and give
+  them disjoint data so the work a linear algorithm does grows exactly 4x
+  (`test_detect_recurrence_cost_grows_linearly`).
