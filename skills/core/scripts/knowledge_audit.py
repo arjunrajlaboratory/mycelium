@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Run the daily global-knowledge audit's deterministic part.
 
-SessionStart (`mycelium-health.sh`) launches this once the global store's
-`.last-audit` stamp is a day old, in its own session, after it has emitted its
-context: no start waits on it. The notice goes to ``--notice-file``, which
-the repository's next start shows. It used to ask the agent to
+SessionStart (`mycelium-health.sh`) launches this at every start, in its own
+session, after it has emitted its context, and never looks at the global
+store itself: no start waits on a read of it. Every store check is here: a
+missing store (or one that is not a directory) gets a notice naming
+`init_knowledge.py`; otherwise the audit runs once the store's `.last-audit`
+stamp is a day old. The notice goes to ``--notice-file``, which the
+repository's next start shows. It used to ask the agent to
 dispatch a background subagent for all of it; only "is this learning
 transferable?" needs judgment, so the rest happens here:
 
@@ -33,7 +36,7 @@ Exit status and stdout, read by the hook:
 - 0: done, or not due. The notice for the agent, possibly empty, goes to
   ``--notice-file`` (replacing an older one; removed when empty), or to
   stdout without it.
-- 3: skipped and still due (store not eligible, lock busy, past the
+- 3: skipped and still due (store under a symlink, lock busy, past the
   deadline). Nothing is written.
 - anything else: failed and still due. The notice is a one-line
   "KNOWLEDGE AUDIT FAILED" reason.
@@ -47,6 +50,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shlex
 import signal
 import stat
 import sys
@@ -275,22 +279,37 @@ def notice(candidates: list[tuple[str, str, Path, str]], stale: int, days: int,
             for _when, title, path, _key in candidates[:SHOWN_TITLES]
         )
         more = f"; and {n - SHOWN_TITLES} more" if n > SHOWN_TITLES else ""
+        # The first sentence is the whole offer: the SessionStart budgeter
+        # may cut the notice to it.
         parts.append(
             f"KNOWLEDGE AUDIT: {n} {noun} from the last {days} days {verb} not in the "
-            f"global knowledge store; the core skill's crystallize mode (/mycelium:core "
-            f"or $mycelium:core) promotes the ones that apply beyond their project. "
-            f"Mycelium ran the rest of the daily audit itself. Candidates: {shown}{more}. "
-            f"Promoting is optional: mention it to the user or do it when it fits; it is "
-            f"not part of the current task."
+            f"global knowledge store; promoting the ones that apply beyond their project "
+            f"is optional and not part of the current task (the core skill's crystallize "
+            f"mode, /mycelium:core or $mycelium:core). Mycelium ran the rest of the "
+            f"daily audit itself. "
+            f"Candidates: {shown}{more}."
         )
     if stale:
         lead = "" if parts else "KNOWLEDGE AUDIT: "
         entry = "entry was" if stale == 1 else "entries were"
         parts.append(
             f"{lead}{stale} global knowledge {entry} last validated over {stale_days} "
-            f"days ago and may be out of date."
+            f"days ago and may be out of date; reviewing them is optional and not part "
+            f"of the current task."
         )
     return " ".join(parts)
+
+
+def store_notice(knowledge_dir: Path) -> str:
+    """One sentence, so the SessionStart budgeter never cuts the command off."""
+    if os.path.lexists(knowledge_dir):
+        return (f"KNOWLEDGE STORE MISSING: {knowledge_dir} exists but is not a directory, "
+                f"so promoted learnings have nowhere to go.")
+    init = Path(__file__).resolve().parent / "init_knowledge.py"
+    return (f"KNOWLEDGE STORE MISSING: there is no global knowledge store at {knowledge_dir} "
+            f"yet, so learnings cannot be promoted across projects; the core skill's "
+            f"knowledge-init mode creates it (python3 {shlex.quote(str(init))} "
+            f"--knowledge-dir {shlex.quote(str(knowledge_dir))}).")
 
 
 def emit(text: str, notice_file: Path | None) -> None:
@@ -359,9 +378,13 @@ def main(argv: list[str] | None = None) -> int:
     notice_file = Path(os.path.abspath(args.notice_file)) if args.notice_file else None
 
     knowledge_dir = Path(os.path.abspath(args.knowledge_dir))
-    # Eligibility before the stamp is read or anything is written.
-    if fr.global_store_symlink(knowledge_dir) is not None or not knowledge_dir.is_dir():
+    # Eligibility before the stamp is read or anything is written. A store
+    # under a symlink is refused by the writer and recall alike: no nag.
+    if fr.global_store_symlink(knowledge_dir) is not None:
         return EXIT_SKIPPED
+    if not knowledge_dir.is_dir():
+        emit(store_notice(knowledge_dir), notice_file)
+        return 0
     scan_root = Path(os.path.abspath(args.scan_root))
     lock_path = fr.global_write_lock_path(knowledge_dir)
     try:

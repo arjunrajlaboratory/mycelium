@@ -122,9 +122,11 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
   counts) and lists its promotion candidates. A missing directory is not
   created; SessionStart only names the `init_knowledge.py` command. Tests
   that pin hook interpreter counts need an existing store with a fresh stamp
-  too: a due audit adds a launcher and a detached audit after the output.
-  The audit's notice appears at the start after the one that ran it; tests
-  set `MYCELIUM_KNOWLEDGE_AUDIT_WAIT=1` to have the start wait for it.
+  too: every start adds a launcher and a detached worker after the output
+  (the worker checks the store and whether the audit is due). The audit's
+  notice appears at the start after the one that ran it; tests set
+  `MYCELIUM_KNOWLEDGE_AUDIT_WAIT=1` to have the start wait for it (a test
+  helper that strips `MYCELIUM_*` variables must set it again).
 - **Changing agent-facing hook text.** The canonical lifecycle-audit prompt
   tells the child exactly what to write to `.living/`, so it proves dispatch
   and Stop, not whether the text still produces useful entries. For that, also
@@ -532,15 +534,23 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
   tool hooks of a session that had started) and must not be waited on at
   all: a deadline checked between operations does not bound a stalled read
   or `fsync` on a network home, and the agy adapter kills a slow startup
-  hook's process group and never retries the startup. Launch it after the
-  context is emitted, with `start_new_session` and no descriptor shared
-  with the host, bound it with a hard alarm, leave its stamp unwritten on
-  timeout or failure, and show its result at the next start.
+  hook's process group and never retries the startup. That includes a
+  `stat` or a one-line read of the global store: the hook does none.
+  Launch the work after the context is emitted, with `start_new_session`
+  and no descriptor shared with the host, bound it with a hard alarm,
+  leave its stamp unwritten on timeout or failure, and show its result at
+  the next start.
 - **An offer counts as made only once it was emitted.** The SessionStart
   budgeter can shorten or drop an advisory after the notice was built, so
   any "already offered" state is recorded after `mycelium_emit_context`,
-  and only when the final context carries the offer whole. Prefer no
-  offered-state at all (a daily repeat) when that is good enough.
+  and only when the final context carries the offer. The budgeter cuts the
+  longest advisory to its first sentence, so make that sentence the whole
+  offer (what, optional, not part of the current task, where); then a cut
+  offer is still an offer, and recording it does not hide anything. Its
+  last resort keeps the head of the context and can clip even that, so
+  count a notice as shown by its opening, or a tight cap repeats the same
+  clipped line at every start. Prefer
+  no offered-state at all (a daily repeat) when that is good enough.
 - **A new hook registration is not an upgrade.** A plugin update does not
   rewrite an existing repository's `.claude/settings.local.json`, so a
   behaviour that needs a new Claude registration never reaches existing

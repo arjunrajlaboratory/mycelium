@@ -215,7 +215,12 @@ def test_missing_store_gets_a_notice_and_nothing_is_created(tmp_path):
     legacy = home / ".claude" / "knowledge" / "python-patterns.md"
     legacy.parent.mkdir(parents=True)
     legacy.write_text("# legacy\n")
-    context, _ = _health(_repo(tmp_path / "repo"), home)
+    repo = _repo(tmp_path / "repo")
+    # SessionStart reads nothing from the global store: the detached worker
+    # finds it missing and the next start shows its notice.
+    first, _ = _health(repo, home)
+    assert "KNOWLEDGE STORE" not in first
+    context, _ = _health(repo, home)
     store = home / ".mycelium" / "knowledge"
     assert not store.exists() and not store.parent.exists()
     assert memory.read_text() == "# Memory\n"
@@ -227,7 +232,9 @@ def test_missing_store_gets_a_notice_and_nothing_is_created(tmp_path):
 
 def test_store_override_is_named_in_the_missing_store_notice(tmp_path, home):
     custom = tmp_path / "custom-store"
-    context, _ = _health(_repo(tmp_path / "repo"), home, MYCELIUM_KNOWLEDGE_DIR=str(custom))
+    repo = _repo(tmp_path / "repo")
+    _health(repo, home, MYCELIUM_KNOWLEDGE_DIR=str(custom))
+    context, _ = _health(repo, home, MYCELIUM_KNOWLEDGE_DIR=str(custom))
     assert not custom.exists()
     assert f"--knowledge-dir {custom}" in context
 
@@ -481,19 +488,94 @@ def test_audit_is_bounded_by_a_hard_deadline(tmp_path):
     assert not (store / ".last-audit").exists()
 
 
-def test_notice_cut_by_the_budget_waits_for_a_start_that_shows_it(tmp_path, home):
-    # Nothing is marked as offered: the notice file stays until a start's
-    # emitted context carries it whole, and the next day's audit replaces it.
+def _hook_budget():
+    sys.path.insert(0, str(HERE))
+    import hook_budget
+    return hook_budget
+
+
+def _offer(line: str) -> None:
+    for part in ("optional", "not part of the current task"):
+        assert part in line, (part, line)
+
+
+def test_the_first_sentence_of_each_offer_is_the_whole_offer(tmp_path, home):
+    # The budgeter cuts the longest advisories to their first sentence, so
+    # that sentence must still say what is offered, that it is optional and
+    # not part of the current task, and where to do it.
+    shorten = _hook_budget().shorten_advisory
+    _stamp(home, 48)
+    repo = _repo(tmp_path / "repo", "# Learnings\n" + _learning(_days_ago(1), "First lesson"))
+    context = _audited(repo, home)
+    cut = shorten(context[context.index("KNOWLEDGE AUDIT: "):].split("\n\n")[0])
+    _offer(cut)
+    assert "1 learning" in cut and "/mycelium:core" in cut
+    _stamp(home, 1)
+    meta = _repo(tmp_path / "meta")
+    _repo(meta / "a")
+    _repo(meta / "b")
+    context, _ = _health(meta, home, MYCELIUM_SESSION_START_MAX_CHARS="0")
+    cut = shorten(context[context.index("KNOWLEDGE TRANSFER DUE"):].split("\n\n")[0])
+    _offer(cut)
+    assert "/mycelium:transfer" in cut
+    store = tmp_path / "no-store"
+    ka = _ka()
+    ka.emit(ka.store_notice(store), notice := tmp_path / "notice.txt")
+    cut = shorten(notice.read_text().strip())
+    assert "init_knowledge.py" in cut and f"--knowledge-dir {store}" in cut
+
+
+def test_a_notice_shown_cut_is_acknowledged(tmp_path, home):
+    # Long candidate titles make the audit notice the longest advisory, so a
+    # cap just under the full context cuts it first. Shown cut, it counts as
+    # shown: the next daily audit publishes again what is still relevant.
+    _stamp(home, 48)
+    titles = [f"Lesson {i} " + "about a long pipeline gotcha " * 4 for i in range(5)]
+    repo = _repo(tmp_path / "repo", "# Learnings\n" + "".join(
+        _learning(_days_ago(1), t.strip()) for t in titles))
+    _health(repo, home)
+    [notice] = _notice_files(repo)
+    saved = notice.read_text()
+    full, _ = _health(repo, home, MYCELIUM_SESSION_START_MAX_CHARS="0")
+    notice.write_text(saved)
+    cap = str(len(full) - 30)
+    context, _ = _health(repo, home, MYCELIUM_SESSION_START_MAX_CHARS=cap)
+    line = context[context.index("KNOWLEDGE AUDIT: "):].split("\n\n")[0]
+    assert "details omitted" in line
+    _offer(line)
+    assert _notice_files(repo) == []
+    context, _ = _health(repo, home, MYCELIUM_SESSION_START_MAX_CHARS=cap)
+    assert "KNOWLEDGE AUDIT" not in context
+
+
+@pytest.mark.parametrize("cap", ["500", "700", "900", "1300"])
+def test_a_notice_is_acknowledged_whenever_its_opening_was_shown(tmp_path, home, cap):
+    # The budgeter's last resort keeps the head of the context and can cut a
+    # notice mid-sentence. Shown at all, it is acknowledged, so a tight cap
+    # never repeats the same clipped line at every start; never shown, it
+    # stays for a start that shows it.
     _stamp(home, 48)
     repo = _repo(tmp_path / "repo", "# Learnings\n" + _learning(_days_ago(1), "First lesson"))
     _health(repo, home)
     assert len(_notice_files(repo)) == 1
-    context, _ = _health(repo, home, MYCELIUM_SESSION_START_MAX_CHARS="300")
-    assert '"First lesson"' not in context
-    assert len(_notice_files(repo)) == 1
-    context, _ = _health(repo, home)
-    assert '"First lesson"' in context
-    assert _notice_files(repo) == []
+    context, _ = _health(repo, home, MYCELIUM_SESSION_START_MAX_CHARS=cap)
+    assert (_notice_files(repo) == []) == ("KNOWLEDGE AUDIT: " in context)
+
+
+def test_sessionstart_reads_nothing_from_the_global_store(tmp_path, home):
+    # A stalled read of a network home must not hold up the start: the
+    # store probes and the due check belong to the detached worker, which
+    # the start launches every time without looking at the store.
+    _stamp(home, 1)
+    launched = tmp_path / "launched"
+    fake = tmp_path / "fake_audit.py"
+    fake.write_text(f"open({str(launched)!r}, 'a').write('run\\n')\n")
+    repo = _repo(tmp_path / "repo")
+    _health(repo, home, MYCELIUM_KNOWLEDGE_AUDIT_HELPER=str(fake))
+    assert launched.read_text() == "run\n"
+    _health(repo, home, MYCELIUM_KNOWLEDGE_DIR=str(tmp_path / "nowhere"),
+            MYCELIUM_KNOWLEDGE_AUDIT_HELPER=str(fake))
+    assert launched.read_text() == "run\nrun\n"
 
 
 def test_unpromoted_candidates_come_back_with_the_next_audit(tmp_path, home):

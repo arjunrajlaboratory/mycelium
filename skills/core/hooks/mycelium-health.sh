@@ -465,7 +465,8 @@ if [ -n "$META_PROJECT" ]; then
   # The notice is an offer, not a task: once a week per repository, so a
   # transfer the user passed on does not come back at every start. The offer
   # is recorded in this repository's private shared state only once a start's
-  # emitted context carried it (after the budgeter; see the end of the hook).
+  # emitted context carried all of it (after the budgeter; see the end of the
+  # hook).
   _TRANSFER_OFFERED="${MYCELIUM_SHARED_STATE_DIR:-}/transfer-offered"
   if [ "$TRANSFER_STALE" = true ] && [[ -n "${MYCELIUM_SHARED_STATE_DIR:-}" \
     && -d "$MYCELIUM_SHARED_STATE_DIR" && ! -L "$MYCELIUM_SHARED_STATE_DIR" ]]; then
@@ -478,8 +479,10 @@ if [ -n "$META_PROJECT" ]; then
     fi
   fi
   if [ "$TRANSFER_STALE" = true ]; then
+    # One sentence, so the budgeter's first-sentence cut keeps all of it.
+    _TRANSFER_TEXT="KNOWLEDGE TRANSFER DUE (${TRANSFER_AGE_MSG}): the cross-project transfer for the subprojects under ${META_PROJECT} is due, optional and not part of the current task; mention it to the user or, when it fits, run the transfer skill (/mycelium:transfer or \$mycelium:transfer), which reviews their recent learnings and writes its report to ${META_PROJECT}/.living/outputs/knowledge-transfers/."
     _ADVISORY_AT=${#MESSAGES}
-    MESSAGES="${MESSAGES}KNOWLEDGE TRANSFER DUE (${TRANSFER_AGE_MSG}): the cross-project transfer for the subprojects under ${META_PROJECT} is due; the transfer skill (/mycelium:transfer or \$mycelium:transfer) reviews their recent learnings and writes its report to ${META_PROJECT}/.living/outputs/knowledge-transfers/. It is optional and not part of the current task: mention it to the user or run it when it fits.${MYCELIUM_NL}${MYCELIUM_NL}"
+    MESSAGES="${MESSAGES}${_TRANSFER_TEXT}${MYCELIUM_NL}${MYCELIUM_NL}"
     note_advisory "$_ADVISORY_AT"
   fi
 fi
@@ -719,56 +722,39 @@ fi
 MESSAGES="${LIVING_SKIP_NOTE}${MESSAGES}"
 
 # --- Knowledge store maintenance (every host SessionStart, never a reopen) ---
-# The deterministic part of the daily audit (promotion candidates by title,
-# staleness, INDEX counts, the stamp) runs in knowledge_audit.py. No start
-# waits on it: the hook decides here whether the audit is due and launches it
-# in its own session after the context is emitted (end of the hook), so a
-# stalled read on a network home can never hold up the start (Antigravity
-# kills a slow startup hook and does not retry it). The audit leaves its
-# notice, or why it failed, in this repository's private shared state; the
-# next start shows it, and removes it once the emitted context carried it
-# whole. The agent is never asked to dispatch a subagent or to work silently
-# alongside the user's task. A missing store gets a one-line notice: the
-# knowledge-init mode creates it.
+# The hook never touches the global store: a stalled stat or read on a
+# network home would hold up the start, and Antigravity kills a slow startup
+# hook and does not retry it. knowledge_audit.py does every store check, the
+# due check and the deterministic part of the daily audit (promotion
+# candidates by title, staleness, INDEX counts, the stamp). The hook launches
+# it at every start in its own session after the context is emitted (end of
+# the hook). It leaves its notice (a missing store, what the audit found, or
+# why it failed) in this repository's private shared state; the next start
+# shows it and, once the emitted context carried its opening, removes it. The agent is
+# never asked to dispatch a subagent or to work silently alongside the
+# user's task.
 KNOWLEDGE_DIR=$(mycelium_knowledge_dir)
-_KNOWLEDGE_PARENT="${KNOWLEDGE_DIR%/*}"
 _AUDIT_NOTICE_FILE=""
 _AUDIT_NOTICE_SHOWN=""
-_LAUNCH_AUDIT=false
 _NOTICE_SHARED="${MYCELIUM_SHARED_STATE_DIR:-}"
 _NOTICE_SHARED="${_NOTICE_SHARED%/}"
 if [[ -n "$_NOTICE_SHARED" && -d "$_NOTICE_SHARED" && ! -L "$_NOTICE_SHARED" && -O "$_NOTICE_SHARED" ]]; then
   _AUDIT_NOTICE_FILE="$_NOTICE_SHARED/knowledge-audit-notice.txt"
 fi
-if [[ -L "$KNOWLEDGE_DIR" || -L "$_KNOWLEDGE_PARENT" || -L "${_KNOWLEDGE_PARENT%/*}" ]]; then
-  # The global writer and recall refuse a store under a symlink (one rule,
-  # federated_recall.global_store_symlink), so there is nothing to maintain.
-  :
-elif [[ ! -e "$KNOWLEDGE_DIR" ]]; then
-  _ADVISORY_AT=${#MESSAGES}
-  MESSAGES="${MESSAGES}KNOWLEDGE STORE MISSING: there is no global knowledge store at ${KNOWLEDGE_DIR} yet, so learnings cannot be promoted across projects. The core skill's knowledge-init mode creates it: python3 $(printf '%q' "$HERE/../scripts/init_knowledge.py") --knowledge-dir $(printf '%q' "$KNOWLEDGE_DIR").${MYCELIUM_NL}${MYCELIUM_NL}"
-  note_advisory "$_ADVISORY_AT"
-elif [[ ! -d "$KNOWLEDGE_DIR" ]]; then
-  MESSAGES="${MESSAGES}KNOWLEDGE STORE MISSING: ${KNOWLEDGE_DIR} exists but is not a directory, so promoted learnings have nowhere to go.${MYCELIUM_NL}${MYCELIUM_NL}"
-elif [[ -n "$_AUDIT_NOTICE_FILE" ]]; then
-  if [[ -f "$_AUDIT_NOTICE_FILE" && ! -L "$_AUDIT_NOTICE_FILE" && -O "$_AUDIT_NOTICE_FILE" ]]; then
-    _AUDIT_NOTICE_SHOWN=$(head -c 4000 "$_AUDIT_NOTICE_FILE" 2>/dev/null) || _AUDIT_NOTICE_SHOWN=""
-    if [[ "$_AUDIT_NOTICE_SHOWN" == "KNOWLEDGE AUDIT: "* ]]; then
+if [[ -n "$_AUDIT_NOTICE_FILE" && -f "$_AUDIT_NOTICE_FILE" && ! -L "$_AUDIT_NOTICE_FILE" \
+  && -O "$_AUDIT_NOTICE_FILE" ]]; then
+  _AUDIT_NOTICE_SHOWN=$(head -c 4000 "$_AUDIT_NOTICE_FILE" 2>/dev/null) || _AUDIT_NOTICE_SHOWN=""
+  case "$_AUDIT_NOTICE_SHOWN" in
+    "KNOWLEDGE AUDIT: "* | "KNOWLEDGE STORE MISSING: "*)
       _ADVISORY_AT=${#MESSAGES}
       MESSAGES="${MESSAGES}${_AUDIT_NOTICE_SHOWN}${MYCELIUM_NL}${MYCELIUM_NL}"
       note_advisory "$_ADVISORY_AT"
-    elif [[ "$_AUDIT_NOTICE_SHOWN" == "KNOWLEDGE AUDIT FAILED: "* ]]; then
+      ;;
+    "KNOWLEDGE AUDIT FAILED: "*)
       MESSAGES="${MESSAGES}${_AUDIT_NOTICE_SHOWN}${MYCELIUM_NL}${MYCELIUM_NL}"
-    else
-      _AUDIT_NOTICE_SHOWN=""
-    fi
-  fi
-  if [[ -f "$KNOWLEDGE_DIR/.last-audit" ]]; then
-    stamp_due_reason "$(first_stamp_token "$KNOWLEDGE_DIR/.last-audit")" "since last"
-  else
-    STAMP_DUE_REASON="never run"
-  fi
-  [[ -n "$STAMP_DUE_REASON" ]] && _LAUNCH_AUDIT=true
+      ;;
+    *) _AUDIT_NOTICE_SHOWN="" ;;
+  esac
 fi
 
 _HANDOFF_PIECE=""
@@ -1082,23 +1068,29 @@ if [ -n "$MESSAGES" ] || [ -n "$SYSTEM_MESSAGE" ]; then
   fi
 fi
 
-# Offers count as made only when the emitted context carried them whole: one
-# the budgeter cut is shown again at the next start. An audit notice is
-# removed only if no newer audit replaced it meanwhile.
-if [[ "$_EMITTED" == true && -n "$_AUDIT_NOTICE_SHOWN" && "$MESSAGES" == *"$_AUDIT_NOTICE_SHOWN"* ]] \
+# An offer counts as made once the emitted context carried it. An audit
+# notice's first sentence is the whole offer, so the budgeter's first-sentence
+# cut keeps it; its last resort keeps the head of the context and can clip a
+# notice further. Either way the notice was shown, so it counts as shown once
+# its opening made it in (a clipped line never repeats at every start). It is
+# removed only if no newer audit replaced it meanwhile, and the next daily
+# audit publishes again what is still relevant. The transfer offer is one
+# sentence, recorded only when the context carried all of it.
+if [[ "$_EMITTED" == true && -n "$_AUDIT_NOTICE_SHOWN" \
+  && "$MESSAGES" == *"${_AUDIT_NOTICE_SHOWN:0:60}"* ]] \
   && [[ "$(head -c 4000 "$_AUDIT_NOTICE_FILE" 2>/dev/null)" == "$_AUDIT_NOTICE_SHOWN" ]]; then
   rm -f -- "$_AUDIT_NOTICE_FILE" 2>/dev/null || true
 fi
 if [[ "$_EMITTED" == true && "${_TRANSFER_RECORD:-}" == true \
-  && "$MESSAGES" == *"KNOWLEDGE TRANSFER DUE"* && ! -L "$_TRANSFER_OFFERED" ]]; then
+  && -n "${_TRANSFER_TEXT:-}" && "$MESSAGES" == *"$_TRANSFER_TEXT"* && ! -L "$_TRANSFER_OFFERED" ]]; then
   printf '%s transfer-offered\n' "$NOW_TS" > "$_TRANSFER_OFFERED" 2>/dev/null || true
 fi
 
-# The due audit, last: in its own session (start_new_session, so a host that
-# kills the hook's process group on a timeout cannot reach it), with no
-# descriptor shared with the host, so the start never waits on it.
-# MYCELIUM_KNOWLEDGE_AUDIT_WAIT=1 waits for it, for tests.
-if [[ "$_LAUNCH_AUDIT" == true ]]; then
+# The store checks and the audit, last: in their own session
+# (start_new_session, so a host that kills the hook's process group on a
+# timeout cannot reach them), with no descriptor shared with the host, so the
+# start never waits on them. MYCELIUM_KNOWLEDGE_AUDIT_WAIT=1 waits, for tests.
+if [[ -n "$_AUDIT_NOTICE_FILE" ]]; then
   _AUDIT_HELPER="${MYCELIUM_KNOWLEDGE_AUDIT_HELPER:-$HERE/../scripts/knowledge_audit.py}"
   python3 -I -c '
 import subprocess, sys

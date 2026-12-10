@@ -62,6 +62,9 @@ def _hook(host: str, name: str, repo: Path, payload: dict, bash: str | None = No
     env = {k: v for k, v in os.environ.items() if not k.startswith("MYCELIUM_")}
     env["MYCELIUM_HOOK_HOST"] = host
     env["MYCELIUM_KNOWLEDGE_DIR"] = str(repo.parent / "knowledge")
+    # SessionStart launches the store checks detached; wait, so their notice
+    # never lands in the middle of a test's state snapshot.
+    env["MYCELIUM_KNOWLEDGE_AUDIT_WAIT"] = "1"
     env.update(env_extra)
     argv = [bash, str(HOOKS_DIR / name)] if bash else [str(HOOKS_DIR / name)]
     res = subprocess.run(argv, cwd=repo,

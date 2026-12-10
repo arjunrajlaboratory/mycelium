@@ -40,13 +40,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **SessionStart does the knowledge store's deterministic maintenance
   itself.** It no longer tells the agent to "dispatch a background capable
   subagent (max_turns: 15)" for the daily audit or the cross-project
-  transfer, or to do either "silently". No start waits on it: once the
-  audit is due, SessionStart emits its context and then launches
-  `knowledge_audit.py` in its own session (out of reach of a host that
-  kills the hook's process group), bounded by a hard alarm. The audit
-  leaves its notice, or why it failed, in the repository's private state,
-  and the next start shows it. A missing store gets a one-line notice naming the
-  `knowledge-init` command; nothing is created. A store under a symlink,
+  transfer, or to do either "silently". No start waits on it, and the
+  hook never touches the global store: SessionStart emits its context and
+  then launches `knowledge_audit.py` in its own session (out of reach of a
+  host that kills the hook's process group), bounded by a hard alarm. The
+  worker does every store check and the due check. It leaves its notice (a
+  missing store, what the audit found, or why it failed) in the
+  repository's private state, and the next start shows it. A missing store
+  gets a one-sentence notice naming the `knowledge-init` command; nothing
+  is created. A store under a symlink,
   which the global writer and recall refuse (one shared rule), is left
   alone. A due audit runs `knowledge_audit.py` under the store's write
   lock: learnings from the last 14 days whose title is not in the store
@@ -55,13 +57,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   when that file exists; an older hand-made counts table is replaced, not
   duplicated), then the stamp, written after the notice is saved. A lock
   held elsewhere, the deadline, an unreadable domain file or any other
-  failure leaves the audit due. Nothing is marked as offered: a notice is
-  removed, and a due transfer recorded as offered for a week, only once a
-  start's emitted context carried it whole, after the budgeter; a
-  candidate not promoted comes back with the next day's audit. The agent
-  gets a notice only when there is something to review, naming the
-  crystallize mode or `/mycelium:transfer` (`$mycelium:transfer`); both
-  say the work is optional and not part of the current task.
+  failure leaves the audit due. Each offer's first sentence is the whole
+  offer (what is due, that it is optional and not part of the current task,
+  and the crystallize mode or `/mycelium:transfer` / `$mycelium:transfer`),
+  because the SessionStart budgeter may cut it to that sentence. Nothing
+  is marked as offered: a notice is removed once a start's emitted context
+  carried its opening (shown, even if a tight budget clipped it), and a due transfer (one sentence) is recorded as
+  offered for a week only when the context carried all of it; a candidate
+  not promoted comes back with the next day's audit. The agent gets a
+  notice only when there is something to review.
 
 ### Added
 

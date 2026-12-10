@@ -38,6 +38,9 @@ def fake_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     for name in list(os.environ):
         if name.startswith("MYCELIUM_"):
             monkeypatch.delenv(name)
+    # Every start launches the store checks detached; wait for them, so one
+    # start's audit never overlaps the next start's.
+    monkeypatch.setenv("MYCELIUM_KNOWLEDGE_AUDIT_WAIT", "1")
     return home
 
 
