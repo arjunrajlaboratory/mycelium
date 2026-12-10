@@ -301,11 +301,16 @@ def test_compaction_with_audit_due_keeps_the_map_under_a_small_cap(
     assert "KNOWLEDGE AUDIT:" in full_ctx
     _make_audit_due(fake_home, repo)  # the start above showed and removed the notice
     assert "KNOWLEDGE MAP (re-injected after compaction" in full_ctx
-    assert len(full_ctx) > 3000
 
-    out = _run_health(repo, {"MYCELIUM_SESSION_START_MAX_CHARS": "3000"}, source="compact")
+    # The compaction context is mostly fixed text plus the repository path,
+    # and its map is capped, so its full length moves with the temp path
+    # (under 3000 on a runner with a short TMPDIR). Derive the cap from the
+    # measured length: it always bites by 500 characters and never exceeds
+    # the small cap this test is about.
+    cap = min(3000, len(full_ctx) - 500)
+    out = _run_health(repo, {"MYCELIUM_SESSION_START_MAX_CHARS": str(cap)}, source="compact")
     ctx = out["hookSpecificOutput"]["additionalContext"]
-    assert len(ctx) <= 3000
+    assert len(ctx) <= cap < len(full_ctx)
     assert "KNOWLEDGE MAP (re-injected after compaction" in ctx
     assert "KNOWLEDGE AUDIT:" in ctx
 
