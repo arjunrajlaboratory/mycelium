@@ -93,6 +93,31 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
   reaches every session after analysis code runs) or `MYCELIUM.md`. To test
   that path, remove the skill from a copy of the candidate
   (`rm -r <copy>/skills/analyze`) and run against that copy.
+- **`MYCELIUM.md` reaches the agent only when the agent opens it.** Claude
+  Code loads the generated `CLAUDE.md`, which only points to it. A rule that
+  must reach the agent before any analysis runs, where the post-action
+  directive is too late, goes in the SessionStart context; a copy in
+  `MYCELIUM.md` reaches only sessions that open the file.
+- **A project inside an agent session's scratchpad does not get its
+  `CLAUDE.md` loaded.** Checked on Claude Code 2.1.332 (December 2026): a
+  headless session started in such a folder, whose `CLAUDE.md` held a code
+  word, answered that it had been given none. Hooks still run there, so the
+  run looks normal. A live test of anything that depends on `CLAUDE.md`, or
+  on the agent following its pointer to `MYCELIUM.md`, needs a project
+  folder somewhere else, such as one made with `mktemp -d` under `$TMPDIR`;
+  confirm with a code word in a `CLAUDE.md` there before trusting a run. The
+  first Claude Science live runs were made in a scratchpad before this was
+  known and were repeated in such a folder. The agent ran the check first
+  in both places; with `CLAUDE.md` loaded it then read `MYCELIUM.md` and
+  asked before running anything, and without it the agent ran the analysis
+  in the shell and asked at the end.
+- **A new fixed SessionStart line needs a short first sentence.** Over its
+  cap, the context keeps only the first sentence of each fixed line
+  (`note_advisory`), and a large project with long paths has about 250
+  characters to spare there (`test_session_start_cap.py`). A line that is
+  not registered, or whose first sentence holds absolute paths, pushes the
+  project summary and knowledge map out. Write the first sentence so it
+  says what to do with no path in it, and put the full command second.
 - Do not add `--disable-slash-commands` to a run that should exercise
   Mycelium: it disables all skills, plugin skills included, not only typed
   slash commands (`claude --help`: "Disable all skills and commands"). It
@@ -109,6 +134,30 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
 - Isolate the knowledge layer: launch with `MYCELIUM_KNOWLEDGE_DIR=<scratch>/knowledge`
   (containing a fresh `.last-audit`), or SessionStart may direct the agent to
   audit the real `~/.mycelium/knowledge`.
+- **Plugin state is per directory.** `claude plugin list --json` reports
+  `enabled` as it applies to the directory it runs in, and
+  `claude plugin disable <id> --scope local` writes one `enabledPlugins`
+  entry into that project's `.claude/settings.local.json` (the file that
+  holds Mycelium's hooks) without touching user settings. `claude plugin
+  enable <id> --scope local` reverses it. To try a per-project plugin change,
+  use a scratch git repository and any installed plugin, then delete the
+  folder. One plugin can appear in the list once per installed scope.
+  The list reads settings files only: a plugin turned on for one launch
+  with `--settings '{"enabledPlugins":{...}}'` loads in that session, while
+  `claude plugin list` run from that session's shell still reports it off.
+  A check built on the list needs the plugin enabled in a settings file.
+  Enabling a plugin with `--scope local` when it is off at user scope also
+  adds a local-scope row to the user's plugin registry, and
+  `claude plugin list` then shows that row in every folder. Remove it from
+  the scratch folder with
+  `claude plugin uninstall <id> --scope local --keep-data`; the user-scope
+  install and the plugin cache stay.
+- **Claude Science cells cannot be exercised from the CLI on macOS.** With
+  its core plugin enabled, `claude -p` connects the plugin's `code` server
+  with no tools (core plugin 0.7.47, December 2026): cells run only in the
+  desktop app's own chats and on Linux lab machines. Such a run shows skill
+  dispatch only. Do not read it as evidence about cells and Mycelium's
+  record; that needs a desktop chat or a Linux machine.
 
 ### Codex
 

@@ -9,6 +9,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Claude Code: ask once about the Claude Science core plugin
+  (`setup_claude_science.py`, `claude-science.md`).** The core plugin
+  (`claude-science@claudeai-claude-science`) runs analysis in its own cells
+  and tells the agent to keep analysis out of the shell, so that work is
+  missing from Mycelium's lineage record and Stop check. During setup and
+  once per analysis session on Claude Code,
+  `setup_claude_science.py status` exits 2 when that plugin is enabled in
+  the repository and no choice is recorded. The agent then explains the
+  conflict and asks, strongly recommending off. `choose off` turns the
+  plugin off for that repository only (`claude plugin disable ... --scope
+  local`, which leaves the user's own settings and other projects alone) and
+  `choose keep` leaves it on; either is recorded in
+  `.living/claude-science.json`. Nothing is asked when the plugin is not
+  enabled, on Codex or Antigravity, or when the plugin's state cannot be
+  read, and nothing is changed without the user's answer. The Claude Science
+  domain plugins (`sci-*`) are not affected. Three places tell the agent to
+  run the check. The SessionStart hook adds one line to every Claude Code
+  session: when anything in the session is named `claude-science`, or the
+  agent cannot tell, it runs the check before any analysis (the hook does
+  not read the plugin's state itself). The `core` setup step and the
+  `analyze` skill run it always. The rule is also in `MYCELIUM.md`'s "While
+  Working" list; migrating an existing repository inserts it after the
+  generated workflow rule (after the `run.sh` rule when the workflow rule
+  was rewritten) and never rewrites a rule that is already there. Known
+  limit: a plugin turned on only with the `--settings` launch flag loads in
+  the session but is reported as not enabled, so nothing is asked.
+
 - **Claim-ledger kernel hardening (`claim_ledger.py`, `validate_structure.py`,
   `claim-ledger.md`).** Tightens three enforcement and dependency-coverage
   boundaries while preserving 100% hash backwards compatibility with existing

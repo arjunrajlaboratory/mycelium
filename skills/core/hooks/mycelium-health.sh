@@ -732,6 +732,26 @@ _MAP_PIECE=""
 
 if [ "$SOURCE" = "startup" ]; then
 
+# --- Claude Science core plugin (Claude Code only) ---
+# That plugin runs analysis in its own cells, which no Mycelium hook sees, so
+# the agent has to be told before anything runs. Not every session loads a
+# Mycelium skill or opens MYCELIUM.md, and in live runs the agent followed
+# this hook's directives, so the line goes here. The hook cannot tell whether the plugin is enabled without starting
+# the `claude` CLI, so the agent decides from what its own session lists and
+# the helper settles it.
+# Over the cap, the budgeter keeps only the first sentence, and a large
+# project with long paths has about 250 characters to spare there. So the
+# first sentence names the check without any path, and the full command
+# (two absolute paths) comes second.
+_SCIENCE_HELPER="$HERE/../scripts/setup_claude_science.py"
+if [[ "$(mycelium_hook_host)" == "claude" && -d "$LIVING_DIR" && ! -L "$LIVING_DIR" \
+  && -f "$_SCIENCE_HELPER" ]]; then
+  _SCIENCE_CMD="python3 $(printf '%q' "$_SCIENCE_HELPER") --target-dir $(printf '%q' "$REPO_ROOT") status"
+  _ADVISORY_AT=${#MESSAGES}
+  MESSAGES="${MESSAGES}CLAUDE SCIENCE: If this session lists anything named \`claude-science\`, or you cannot tell, run Mycelium's \`setup_claude_science.py status\` check once before any analysis. The full command is \`${_SCIENCE_CMD}\`; do what it prints. The name can be on a skill, an agent type, a tool or an MCP server. Exit 2 means the Claude Science core plugin is enabled in this repository with no recorded answer: ask the user its question first, and never turn the plugin off without their yes. Until they answer, and whatever they answer, run analysis as scripts through the shell or the repository's workflow tool, not in that plugin's cells: Mycelium does not record what runs there. If nothing in this session has that name, skip this.${MYCELIUM_NL}${MYCELIUM_NL}"
+  note_advisory "$_ADVISORY_AT"
+fi
+
 # --- Session resume: load last-session.md if recent ---
 SESSION_FILE="$STATE_DIR/last-session.md"
 if [[ ! -f "$SESSION_FILE" && "$STATE_DIR" != "$MYCELIUM_SHARED_STATE_DIR" ]]; then
