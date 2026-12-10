@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Callable, TypeVar
 
 import claim_check_runner
+import claim_declared_dag
 import claim_provenance_verifier
 import markdown_fences as fences
 from mycelium_locks import (
@@ -2929,6 +2930,27 @@ def evaluate_ledger(
         dict(prov_result.get("claims") or {}) if isinstance(prov_result, dict) else {}
     )
 
+    has_flagged_asset_with_path = any(
+        a.status == "flagged" and bool(a.path) for a in ledger.data_assets.values()
+    )
+    declared_graph: claim_declared_dag.DeclaredStepGraph | None = None
+    workflow_cfg: claim_declared_dag.WorkflowConfig | None = None
+    if _include_advisories or has_flagged_asset_with_path:
+        declared_graph = claim_declared_dag.load_declared_step_graph(root)
+    if _include_advisories:
+        workflow_cfg = claim_declared_dag.load_workflow_config(root)
+    declared_flagged_warnings: list[dict[str, Any]] = []
+    declared_flagged_impacts: dict[str, list[dict[str, Any]]] = (
+        claim_declared_dag.flagged_asset_declared_impacts(
+            ledger,
+            root,
+            graph=declared_graph,
+            warnings_out=declared_flagged_warnings,
+        )
+        if has_flagged_asset_with_path
+        else {}
+    )
+
     eff_states: dict[str, str] = {}
     cur_hashes: dict[str, str] = {}
     ev_hashes: dict[str, str] = {}
@@ -2984,6 +3006,10 @@ def evaluate_ledger(
             if f.kind == "hygiene" and f.status == "open" and f.id not in unwaived_hygiene_findings
         ]
         flagged_assets = [aid for aid in c.data_assets if ledger.data_assets[aid].status == "flagged"]
+        declared_flagged = declared_flagged_impacts.get(cid, [])
+        for imp in declared_flagged:
+            if imp["asset_id"] not in flagged_assets:
+                flagged_assets.append(imp["asset_id"])
         unaccepted = [a for a in c.assumptions if not a.is_accepted]
         accepted = [a for a in c.assumptions if a.is_accepted]
 
@@ -3002,8 +3028,30 @@ def evaluate_ledger(
         reasons: list[str] = []
         for m in missing:
             reasons.append(f"missing:{m}")
+        declared_flagged_by_aid = {imp["asset_id"]: imp for imp in declared_flagged}
         for aid in flagged_assets:
-            reasons.append(f"flagged_data_asset:{aid} ({ledger.data_assets[aid].caveat})")
+            if aid in c.data_assets:
+                reasons.append(f"flagged_data_asset:{aid} ({ledger.data_assets[aid].caveat})")
+            else:
+                imp = declared_flagged_by_aid.get(aid)
+                target_label = (
+                    (imp.get("matched_table") or imp.get("matched_target"))
+                    if imp
+                    else None
+                )
+                if imp and imp.get("truncated"):
+                    via_note = (
+                        f" [declared workflow walk truncated; impact on {target_label} could not be bounded]"
+                        if target_label
+                        else " [declared workflow walk truncated; impact could not be bounded]"
+                    )
+                elif target_label:
+                    via_note = f" [via declared workflow -> {target_label}]"
+                else:
+                    via_note = " [via declared workflow]"
+                reasons.append(
+                    f"flagged_data_asset:{aid} ({ledger.data_assets[aid].caveat}){via_note}"
+                )
         for fid in open_blockers:
             if fid in stale_contingent_findings:
                 reasons.append(f"stale_contingent_finding:{fid} (requires valid human-accepted assumption)")
@@ -3179,10 +3227,20 @@ def evaluate_ledger(
     dep_warnings: list[dict[str, Any]] = []
     lineage_warnings: list[dict[str, Any]] = []
     if _include_advisories:
+        lineage_warnings.extend(declared_flagged_warnings)
         dep_warnings.extend(_scan_python_local_imports(ledger, root, order))
         lin_dep, lin_gaps = _scan_observed_lineage(ledger, root, order)
         dep_warnings.extend(lin_dep)
         lineage_warnings.extend(lin_gaps)
+        decl_dep, decl_gaps = claim_declared_dag.audit_declared_dependencies(
+            ledger,
+            root,
+            order,
+            graph=declared_graph,
+            workflow_cfg=workflow_cfg,
+        )
+        dep_warnings.extend(decl_dep)
+        lineage_warnings.extend(decl_gaps)
     return EvaluationResult(
         analysis=ledger.analysis,
         graph_hash=graph_hash,
@@ -5111,16 +5169,158 @@ def _cmd_accept_assumption(args: argparse.Namespace) -> int:
     return 0
 
 
+def sync_declared_deps(
+    ledger: ClaimLedger,
+    repo_root: Path,
+    *,
+    claim_ids: list[str] | None = None,
+    include_scripts: bool = True,
+    include_assets: bool = True,
+    include_claims: bool = True,
+) -> dict[str, Any]:
+    """Populate missing ``depends_on`` edges from ``.living/log/declared-steps/``."""
+    root = Path(os.path.abspath(repo_root))
+    order = topological_order(ledger)
+    try:
+        res = claim_declared_dag.sync_declared_dependencies(
+            ledger,
+            root,
+            order,
+            claim_ids=claim_ids,
+            include_scripts=include_scripts,
+            include_assets=include_assets,
+            include_claims=include_claims,
+        )
+    except ValueError as exc:
+        raise ClaimLedgerError(str(exc)) from exc
+    # Verify DAG integrity (no cycles or dangling references) after mutation.
+    topological_order(ledger)
+    return res
+
+
+def blast_radius(
+    ledger: ClaimLedger,
+    repo_root: Path,
+    targets: list[str],
+    *,
+    param_keys: list[str] | None = None,
+) -> dict[str, Any]:
+    """Compute forward blast radius across declared workflow steps and the claim DAG."""
+    root = Path(os.path.abspath(repo_root))
+    order = topological_order(ledger)
+    try:
+        return claim_declared_dag.compute_blast_radius(
+            ledger,
+            root,
+            order,
+            targets,
+            param_keys=param_keys,
+        )
+    except ValueError as exc:
+        raise ClaimLedgerError(str(exc)) from exc
+
+
 def _cmd_flag_asset(args: argparse.Namespace) -> int:
     root, path = _resolve_root_and_path(args)
-    _, asset = mutate_ledger(
+    updated_ledger, asset = mutate_ledger(
         path,
         root,
         lambda ledger: ledger.flag_data_asset(args.asset, caveat=args.caveat, flagged_by=args.by),
         write=args.write,
     )
+    br: dict[str, Any] | None = None
+    br_error: str | None = None
+    try:
+        br = blast_radius(updated_ledger, root, [asset.id])
+    except ClaimLedgerError as exc:
+        br_error = str(exc)
+    if getattr(args, "json", False):
+        payload: dict[str, Any] = {"asset": asset.to_dict(), "blast_radius": br}
+        if br_error is not None:
+            payload["blast_radius_error"] = br_error
+        print(json.dumps(payload, indent=2))
+        _print_dry_run_note(args)
+        return 0
     print(f"flagged data_asset {asset.id}: {asset.caveat} (by {asset.flagged_by})")
+    if br_error is not None:
+        print(f"  [warning] blast radius unavailable: {br_error}")
+    elif br is not None:
+        if br["affected_claims"] or br["affected_steps"]:
+            claims_str = ", ".join(br["affected_claims"]) or "(none)"
+            print(
+                f"  blast radius: {len(br['affected_steps'])} declared step(s), "
+                f"{len(br['affected_outputs'])} output(s), "
+                f"{len(br['affected_claims'])} claim(s) [{claims_str}]"
+            )
+        if br.get("truncated"):
+            print("  [warning] declared-workflow blast radius was truncated; downstream impact list is incomplete")
     _print_dry_run_note(args)
+    return 0
+
+
+def _cmd_sync_declared_deps(args: argparse.Namespace) -> int:
+    root, path = _resolve_root_and_path(args)
+    claim_ids = _parse_claim_id_args(args.claim)
+
+    def _op(ledger: ClaimLedger) -> dict[str, Any]:
+        return sync_declared_deps(
+            ledger,
+            root,
+            claim_ids=claim_ids,
+            include_scripts=not args.no_scripts,
+            include_assets=not args.no_assets,
+            include_claims=not args.no_claims,
+        )
+
+    _, res = mutate_ledger(path, root, _op, write=args.write)
+    if args.json:
+        print(json.dumps(res, indent=2))
+        _print_dry_run_note(args)
+        return 0
+    if not res["has_declared_steps"]:
+        print("sync-declared-deps: no declared steps found in .living/log/declared-steps/")
+        return 0
+    if not res["updated_claims"]:
+        print("sync-declared-deps: all selected claims already declare discovered upstream edges")
+        for g in res.get("gaps") or []:
+            print(f"  [gap] {g.get('message', g.get('kind', 'declared-steps gap'))}")
+        return 0
+    print(
+        f"sync-declared-deps: {res['total_edges_added']} edge(s) across "
+        f"{len(res['updated_claims'])} claim(s)"
+    )
+    for cid in res["updated_claims"]:
+        ch = res["changes"][cid]
+        parts: list[str] = []
+        if ch.get("claims"):
+            parts.append("claims+=" + ",".join(ch["claims"]))
+        if ch.get("scripts"):
+            parts.append("scripts+=" + ",".join(ch["scripts"]))
+        if ch.get("data_assets"):
+            parts.append("data_assets+=" + ",".join(ch["data_assets"]))
+        print(f"  {cid}: {'; '.join(parts)}")
+    for sk in res.get("skipped") or []:
+        print(f"  [skipped] {sk['message']}")
+    for g in res.get("gaps") or []:
+        print(f"  [gap] {g.get('message', g.get('kind', 'declared-steps gap'))}")
+    _print_dry_run_note(args)
+    return 0
+
+
+def _cmd_blast_radius(args: argparse.Namespace) -> int:
+    root, path = _resolve_root_and_path(args)
+    ledger = load_ledger(path, root)
+    param_keys = [
+        tok.strip()
+        for chunk in (args.param or [])
+        for tok in chunk.split(",")
+        if tok.strip()
+    ]
+    res = blast_radius(ledger, root, args.targets, param_keys=param_keys or None)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(claim_declared_dag.format_blast_radius_report(res))
     return 0
 
 
@@ -5405,6 +5605,7 @@ def main(argv: list[str] | None = None) -> int:
     p_flag.add_argument("--by", required=True)
     _add_common_flags(p_flag)
     p_flag.add_argument("--write", action="store_true")
+    p_flag.add_argument("--json", action="store_true")
     p_flag.set_defaults(func=_cmd_flag_asset)
 
     p_unflag = sub.add_parser(
@@ -5489,6 +5690,55 @@ def main(argv: list[str] | None = None) -> int:
     _add_common_flags(p_ver)
     p_ver.add_argument("--json", action="store_true")
     p_ver.set_defaults(func=_cmd_verify)
+
+    p_sync = sub.add_parser(
+        "sync-declared-deps",
+        help="walk .living/log/declared-steps/ backward to auto-populate missing depends_on edges",
+    )
+    p_sync.add_argument(
+        "--claim",
+        action="append",
+        default=[],
+        help="comma-separated claim ID(s) to sync (default: all claims)",
+    )
+    p_sync.add_argument(
+        "--no-scripts",
+        action="store_true",
+        help="do not add discovered upstream scripts/workflow files to depends_on.scripts",
+    )
+    p_sync.add_argument(
+        "--no-assets",
+        action="store_true",
+        help="do not add discovered upstream registered data_assets to depends_on.data_assets",
+    )
+    p_sync.add_argument(
+        "--no-claims",
+        action="store_true",
+        help="do not add discovered upstream claims (from intermediate tables) to depends_on.claims",
+    )
+    _add_common_flags(p_sync)
+    p_sync.add_argument("--write", action="store_true", help="persist updated ledger atomically")
+    p_sync.add_argument("--json", action="store_true")
+    p_sync.set_defaults(func=_cmd_sync_declared_deps)
+
+    p_br = sub.add_parser(
+        "blast-radius",
+        help="walk .living/log/declared-steps/ forward to compute affected steps, outputs, and claims",
+    )
+    p_br.add_argument(
+        "targets",
+        nargs="+",
+        help="data_asset ID(s), repo-relative file path(s), or '<params_file>:<dotted.key>' selector(s)",
+    )
+    p_br.add_argument(
+        "--param",
+        action="append",
+        default=[],
+        help="optional comma-separated DVC dotted parameter key(s) to filter stages reading params.yaml",
+    )
+    _add_common_flags(p_br)
+    p_br.add_argument("--json", action="store_true")
+    p_br.set_defaults(func=_cmd_blast_radius)
 
     args = parser.parse_args(argv)
     try:

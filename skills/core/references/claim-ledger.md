@@ -37,8 +37,9 @@ and evaluates deterministically to one of five effective states:
   Likewise, a file that cannot be read or a report with an unclosed code fence
   becomes a `missing:unreadable:` reason on the claims that use it.
 - **Dry runs:** Every mutating command (`plan-review`, `ingest-review`,
-  `accept-assumption`, `resolve`, `flag-asset`, `unflag-asset`) saves nothing
-  without `--write` and says so (on stderr under `--json`).
+  `accept-assumption`, `resolve`, `flag-asset`, `unflag-asset`, `run-checks`,
+  `sync-declared-deps`) saves nothing without `--write` and says so (on stderr
+  under `--json`).
 - **Human-only `contingent` sign-off bound to exact wording:** Run
   `accept-assumption` and `unflag-asset` only after the user has explicitly
   accepted that exact caveat, or released that flag, in the conversation, and
@@ -146,6 +147,45 @@ and evaluates deterministically to one of five effective states:
   positive contradictions while keeping `unverified` visible as flags in
   `check`, `plan-review`, `gate-crystallize`, and `verify`), and `"strict"`
   (requires full mechanical `verified` proof).
+- **Declared-step DAG verification, sync, blast radius & workflow coverage
+  (`claim_declared_dag.py`, `sync-declared-deps`, `blast-radius`):** When
+  committed Snakemake/DVC records exist under `.living/log/declared-steps/`,
+  Mycelium walks the declared workflow graph in both directions strictly
+  read-only (symlink-safe, bounded, cycle-safe):
+  - **Multi-hop transitive staleness (`verify`):** Walks chained declared steps
+    upstream across intermediate artifacts (including diamond DAGs), catching
+    upstream input, parameter, output, and inter-step handoff drift
+    (`declared_upstream_input_drifted`, `declared_upstream_param_drifted`,
+    `declared_upstream_output_drifted`, `declared_chain_handoff_mismatch`),
+    while degrading unexported clean DVC reruns, upstream `at-export` steps,
+    cycles, and ambiguous multi-producers honestly to `unverified`.
+  - **Backward dependency audit & sync (`check`, `sync-declared-deps`):** Walks
+    upstream from each claim's `depends_on.tables` to surface undeclared
+    scripts/workflow files, registered `data_assets`, upstream claims (via
+    intermediate tables), and upstream data/parameter inputs as non-blocking
+    `dependency_warnings` in `check`. Run `claim_ledger.py sync-declared-deps`
+    (dry-run default; `--write` to apply atomically) to populate missing
+    `depends_on.scripts`, `depends_on.data_assets`, and acyclic
+    `depends_on.claims` without duplicating edges already covered by upstream
+    claims or deleting manual edges.
+  - **Forward blast radius (`blast-radius`, `flag-asset`, `check`):** Walks
+    downstream from any `data_asset` ID, repo-relative file path, or DVC
+    parameter selector (`params.yaml` or `params.yaml:<dotted.key>` /
+    `--param <dotted.key>`, narrowed via live `dvc.lock` when readable and
+    conservatively file-level otherwise) to report every affected declared
+    step, downstream output, and impacted claim (direct, declared-workflow, and
+    transitive downstream via `depends_on.claims`). Flagging a `data_asset`
+    with a `path` automatically propagates `flagged_data_asset` into claims
+    whose tables lie downstream in `.living/log/declared-steps/`, even if the
+    asset was omitted from `claim.depends_on.data_assets`.
+  - **Declared-workflow coverage (`.living/workflow.json`):** When
+    `.living/workflow.json` declares `"snakemake"` or `"dvc"`, claim tables not
+    produced by any declared step (or containing declared directory output) are
+    flagged as `table_not_in_declared_workflow` (`unverified` in `verify`,
+    blocking `strict` and warning in `no-contradictions`/`advisory`, and an
+    advisory warning in `check`), even if produced by an ad-hoc observed script
+    run. Repositories with `"none"` or no `.living/workflow.json` are
+    unaffected.
 - **Non-blocking missing-edge & lineage warning floor:** `check`, `plan-review`,
   and `gate-crystallize` scan declared Python `scripts`/`checks` via `ast` for
   undeclared in-repo local `.py` imports (including `importlib.import_module`
@@ -225,6 +265,8 @@ python3 "$CLAIM_LEDGER" init --analysis my-analysis
 python3 "$CLAIM_LEDGER" check
 python3 "$CLAIM_LEDGER" run-checks --write
 python3 "$CLAIM_LEDGER" verify --provenance-mode no-contradictions
+python3 "$CLAIM_LEDGER" sync-declared-deps --write
+python3 "$CLAIM_LEDGER" blast-radius params.yaml:model.alpha
 python3 "$CLAIM_LEDGER" plan-review --analysis-dir analysis/my-analysis --write
 # run the review; its report header carries **Claim ledger snapshot:** sha256:...
 python3 "$CLAIM_LEDGER" ingest-review .living/outputs/reviews/YYYY-MM-DD-review.md \
