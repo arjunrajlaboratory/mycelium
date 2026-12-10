@@ -9,6 +9,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Declared-step DAG verification, dependency sync, blast radius & workflow
+  coverage (`claim_declared_dag.py`, `claim_provenance_verifier.py`,
+  `claim_ledger.py`, `claim-ledger.md`).** Extends the claim ledger over
+  committed Snakemake/DVC records (`.living/log/declared-steps/`) and
+  `.living/workflow.json`, strictly read-only on verification paths and 100%
+  backwards-compatible with plain (`workflow.tool == "none"` or absent) repos:
+  - **Multi-hop transitive staleness (`verify`):** Walks chained declared steps
+    upstream across intermediate artifacts (diamond-safe, cycle-safe, bounded),
+    propagating hop >= 2 input, DVC parameter, output, and inter-step handoff
+    drift (`declared_upstream_input_drifted`, `declared_upstream_param_drifted`,
+    `declared_upstream_output_drifted`, `declared_chain_handoff_mismatch`) while
+    degrading unexported clean DVC reruns, upstream `at-export` steps, cycles,
+    and ambiguous multi-producers to `unverified`.
+  - **Backward dependency audit & sync (`check`, `sync-declared-deps`):** Audits
+    missing upstream scripts/workflow files, registered `data_assets`, upstream
+    claims (via intermediate tables), and inputs/params as advisory
+    `dependency_warnings`, and provides transactional `sync-declared-deps`
+    (dry-run default, `--write` opt-in, idempotent, cycle-safe, symlink-safe)
+    to auto-populate `depends_on` edges without duplicating ancestor coverage.
+  - **Forward blast radius (`blast-radius`, `flag-asset`, `check`):** Computes
+    downstream declared steps, outputs, and affected claims (direct,
+    declared-DAG, and transitive via `depends_on.claims`) for any `data_asset`,
+    file path, or DVC `params.yaml` key (`params.yaml:<key>` / `--param <key>`
+    via live `dvc.lock` with safe file-level fallback), and automatically
+    propagates flagged `data_assets` with paths through declared workflows into
+    dependent claims.
+  - **Declared-workflow coverage (`.living/workflow.json`):** When a repo
+    declares `"snakemake"` or `"dvc"` in `.living/workflow.json`, flags claim
+    tables not produced by any declared step as `table_not_in_declared_workflow`
+    (`unverified` in `verify`, blocking `strict`, and advisory warning in
+    `check`), while failing safely on symlinked/malformed `workflow.json` or
+    corrupt declared-step records.
+
 - **Claim-ledger executable check receipts & mechanical provenance verification
   (`claim_check_runner.py`, `claim_provenance_verifier.py`, `claim_ledger.py`,
   `validate_structure.py`, `claim-ledger.md`).** Adds opt-in, zero-DSL
