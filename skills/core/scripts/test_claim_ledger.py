@@ -2307,6 +2307,112 @@ def test_observed_lineage_missing_edges_and_gap_warnings(tmp_path: Path) -> None
     assert any(w.get("kind") == "unsafe_lineage_dir" for w in ev_symlog.lineage_warnings)
 
 
+def test_observed_lineage_groups_multi_file_undeclared_inputs_per_directory(tmp_path: Path):
+    """Observed lineage scanner collapses >=3 undeclared sibling inputs per (claim, script, dir)."""
+    repo = tmp_path / "repo_lin_group"
+    (repo / ".living" / "log" / "data-lineage").mkdir(parents=True)
+    _write(repo / "scripts" / "run.py", "print('ok')\n")
+    _write(repo / "outputs" / "res.csv", "x\n1\n")
+
+    cohort_files = []
+    for i in range(1, 5):
+        rel = f"data/raw/cohort/sample_{i}.gz"
+        _write(repo / rel, f"v{i}\n")
+        cohort_files.append({"path": str(repo / rel), "rel_path": rel})
+    meta_files = []
+    for name in ("a.tsv", "b.tsv"):
+        rel = f"data/meta/{name}"
+        _write(repo / rel, "m\n")
+        meta_files.append({"path": str(repo / rel), "rel_path": rel})
+    root_files = []
+    for i in range(1, 4):
+        rel = f"root_{i}.csv"
+        _write(repo / rel, "r\n")
+        root_files.append({"path": str(repo / rel), "rel_path": rel})
+
+    manifest = json.dumps({
+        "repo_root": str(repo),
+        "actions": [{
+            "script": "scripts/run.py",
+            "bash_exit": 0,
+            "inputs": cohort_files + meta_files + root_files,
+            "outputs": [{"path": str(repo / "outputs/res.csv"), "rel_path": "outputs/res.csv"}],
+        }],
+    })
+    # Write the same reads across two manifests to ensure dedup occurs before grouping/counting.
+    _write(repo / ".living" / "log" / "data-lineage" / "2026-12-08-001.json", manifest)
+    _write(repo / ".living" / "log" / "data-lineage" / "2026-12-08-002.json", manifest)
+
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Observed cohort", scripts=["scripts/run.py"], tables=["outputs/res.csv"])]
+    )
+    ev = cl.evaluate_ledger(ledger, repo)
+    in_warns = [w for w in ev.dependency_warnings if w["kind"] == "lineage_undeclared_input"]
+    grouped = [w for w in in_warns if w.get("grouped")]
+    individual = [w for w in in_warns if not w.get("grouped")]
+
+    assert len(grouped) == 1
+    g = grouped[0]
+    assert g["target"] == "data/raw/cohort/"
+    assert g["directory"] == "data/raw/cohort"
+    assert g["count"] == 4
+    assert g["sample_paths"] == [
+        "data/raw/cohort/sample_1.gz",
+        "data/raw/cohort/sample_2.gz",
+        "data/raw/cohort/sample_3.gz",
+    ]
+    assert "4 possible input files under data/raw/cohort/" in g["message"]
+    assert "..." in g["message"]
+
+    assert {w["target"] for w in individual} == {
+        "data/meta/a.tsv",
+        "data/meta/b.tsv",
+        "root_1.csv",
+        "root_2.csv",
+        "root_3.csv",
+    }
+
+    # Multi-manifest group: 1 input per manifest across 3 manifests preserves all source manifests.
+    repo2 = tmp_path / "repo_lin_multi_manifest"
+    (repo2 / ".living" / "log" / "data-lineage").mkdir(parents=True)
+    _write(repo2 / "scripts" / "run.py", "print('ok')\n")
+    _write(repo2 / "outputs" / "res.csv", "x\n1\n")
+    for idx in (1, 2, 3):
+        rel = f"data/raw/split/s{idx}.gz"
+        _write(repo2 / rel, f"v{idx}\n")
+        m_doc = json.dumps({
+            "repo_root": str(repo2),
+            "actions": [{
+                "script": "scripts/run.py",
+                "bash_exit": 0,
+                "inputs": [{"path": str(repo2 / rel), "rel_path": rel}],
+                "outputs": [{"path": str(repo2 / "outputs/res.csv"), "rel_path": "outputs/res.csv"}],
+            }],
+        })
+        _write(repo2 / ".living" / "log" / "data-lineage" / f"2026-12-08-00{idx}.json", m_doc)
+
+    ledger2 = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Multi-manifest", scripts=["scripts/run.py"], tables=["outputs/res.csv"])]
+    )
+    ev2 = cl.evaluate_ledger(ledger2, repo2)
+    split_warns = [w for w in ev2.dependency_warnings if w["kind"] == "lineage_undeclared_input"]
+    assert len(split_warns) == 1
+    sw = split_warns[0]
+    assert sw["grouped"] is True
+    assert sw["count"] == 3
+    assert "3 manifests" in sw["message"]
+    assert sw["manifests"] == [
+        ".living/log/data-lineage/2026-12-08-001.json",
+        ".living/log/data-lineage/2026-12-08-002.json",
+        ".living/log/data-lineage/2026-12-08-003.json",
+    ]
+    assert sw["sample_sources"] == [
+        {"path": "data/raw/split/s1.gz", "manifest": ".living/log/data-lineage/2026-12-08-001.json"},
+        {"path": "data/raw/split/s2.gz", "manifest": ".living/log/data-lineage/2026-12-08-002.json"},
+        {"path": "data/raw/split/s3.gz", "manifest": ".living/log/data-lineage/2026-12-08-003.json"},
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Regression tests for PR #217 Codex CLI review (1 P1 + 9 P2)
 # ---------------------------------------------------------------------------

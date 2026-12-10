@@ -2809,3 +2809,213 @@ def test_r4_p1_1_retired_producer_during_dvc_rerun_does_not_emit_false_contradic
     assert res["claims"]["C1"]["status"] == "unverified"
     assert res["claims"]["C1"]["contradictions"] == []
     assert res["claims"]["C1"]["blocking_reasons"] == []
+
+
+def test_audit_groups_multi_file_undeclared_inputs_per_directory(tmp_path: Path):
+    """Multi-file raw dataset directories (>=3 files) collapse to one bounded warning per step/dir."""
+    repo = tmp_path / "repo_group"
+    (repo / ".living").mkdir(parents=True)
+    _write_workflow_json(repo, "dvc")
+
+    # 5 undeclared raw cohort files + 1 registered asset inside data/raw/bcg/
+    bcg_inputs = []
+    for i in range(1, 6):
+        rel = f"data/raw/bcg/sample_{i}.gz"
+        _, _, _ = _write(repo, rel, f"raw-{i}\n")
+        bcg_inputs.append(_declared_file(rel, f"raw-{i}\n", "matches-run"))
+    _write(repo, "data/raw/bcg/samples.tsv", "id\n1\n")
+    bcg_inputs.append(_declared_file("data/raw/bcg/samples.tsv", "id\n1\n", "matches-run"))
+
+    # 2 files in data/meta/ (< threshold -> remain individual)
+    meta_inputs = []
+    for name in ("a.tsv", "b.tsv"):
+        rel = f"data/meta/{name}"
+        _write(repo, rel, "meta\n")
+        meta_inputs.append(_declared_file(rel, "meta\n", "matches-run"))
+
+    # 3 files at repo root (parent_dir == "" -> never grouped)
+    root_inputs = []
+    for i in range(1, 4):
+        rel = f"root_{i}.csv"
+        _write(repo, rel, "r\n")
+        root_inputs.append(_declared_file(rel, "r\n", "matches-run"))
+
+    # 3 parameter files under conf/ (is_param=True -> never grouped)
+    param_inputs = []
+    for i in range(1, 4):
+        rel = f"conf/p{i}.yaml"
+        _write(repo, rel, f"k: {i}\n")
+        param_inputs.append({
+            "path": rel,
+            "sha256": None,
+            "size_bytes": None,
+            "hash_status": "params-match",
+        })
+
+    # Second step reading 3 different files from the same data/raw/shared/ folder as step A
+    shared_a = []
+    shared_b = []
+    for i in range(1, 4):
+        ra = f"data/raw/shared/a_{i}.gz"
+        rb = f"data/raw/shared/b_{i}.gz"
+        _write(repo, ra, "a\n")
+        _write(repo, rb, "b\n")
+        shared_a.append(_declared_file(ra, "a\n", "matches-run"))
+        shared_b.append(_declared_file(rb, "b\n", "matches-run"))
+
+    _write(repo, "scripts/run_a.py", "print('a')\n")
+    _write(repo, "scripts/run_b.py", "print('b')\n")
+    _write(repo, "dvc.yaml", "stages: {}\n")
+    _write(repo, "outputs/out_a.csv", "v\n1\n")
+    _write(repo, "outputs/out_b.csv", "v\n2\n")
+
+    _write_declared_record(
+        repo,
+        [
+            _declared_step(
+                step_id="dvc:dvc.yaml:step_a",
+                step="step_a",
+                inputs=[
+                    _declared_file("scripts/run_a.py", "print('a')\n", "matches-run"),
+                    *bcg_inputs,
+                    *meta_inputs,
+                    *root_inputs,
+                    *param_inputs,
+                    *shared_a,
+                ],
+                outputs=[_declared_file("outputs/out_a.csv", "v\n1\n", "matches-run")],
+            ),
+            _declared_step(
+                step_id="dvc:dvc.yaml:step_b",
+                step="step_b",
+                inputs=[
+                    _declared_file("scripts/run_b.py", "print('b')\n", "matches-run"),
+                    *shared_b,
+                ],
+                outputs=[_declared_file("outputs/out_b.csv", "v\n2\n", "matches-run")],
+            ),
+        ],
+    )
+
+    ledger = cl.ClaimLedger(
+        data_assets={"bcg_samples": cl.DataAsset(id="bcg_samples", path="data/raw/bcg/samples.tsv")},
+        claims=[
+            cl.Claim(
+                id="C1",
+                title="Cohort claim",
+                scripts=["scripts/run_a.py", "scripts/run_b.py", "dvc.yaml"],
+                tables=["outputs/out_a.csv", "outputs/out_b.csv"],
+            )
+        ],
+    )
+    ev = cl.evaluate_ledger(ledger, repo)
+    warns = [w for w in ev.dependency_warnings if w["claim_id"] == "C1"]
+
+    # Registered asset inside data/raw/bcg/ stays its own asset warning.
+    asset_warns = [w for w in warns if w["kind"] == "declared_undeclared_data_asset"]
+    assert [w["target"] for w in asset_warns] == ["bcg_samples"]
+
+    # Parameter files stay individually reported.
+    param_warns = [w for w in warns if w["kind"] == "declared_undeclared_param"]
+    assert {w["target"] for w in param_warns} == {"conf/p1.yaml", "conf/p2.yaml", "conf/p3.yaml"}
+
+    # Check declared_undeclared_input grouping vs individual entries.
+    in_warns = [w for w in warns if w["kind"] == "declared_undeclared_input"]
+    grouped = [w for w in in_warns if w.get("grouped")]
+    individual = [w for w in in_warns if not w.get("grouped")]
+
+    # Individual: 2 in data/meta/ + 3 at repo root = 5
+    assert {w["target"] for w in individual} == {
+        "data/meta/a.tsv",
+        "data/meta/b.tsv",
+        "root_1.csv",
+        "root_2.csv",
+        "root_3.csv",
+    }
+
+    # Grouped: 1 for data/raw/bcg/ (count=5), plus 2 separate ones for step_a and step_b on data/raw/shared/
+    assert len(grouped) == 3
+    bcg_g = next(w for w in grouped if w["directory"] == "data/raw/bcg")
+    assert bcg_g["target"] == "data/raw/bcg/"
+    assert bcg_g["count"] == 5
+    assert bcg_g["sample_paths"] == [
+        "data/raw/bcg/sample_1.gz",
+        "data/raw/bcg/sample_2.gz",
+        "data/raw/bcg/sample_3.gz",
+    ]
+    assert "5 input files under data/raw/bcg/" in bcg_g["message"]
+    assert "..." in bcg_g["message"]
+
+    shared_groups = [w for w in grouped if w["directory"] == "data/raw/shared"]
+    assert {w["source"] for w in shared_groups} == {"declared:dvc:dvc.yaml:step_a", "declared:dvc:dvc.yaml:step_b"}
+    assert all(w["count"] == 3 and "..." not in w["message"] for w in shared_groups)
+
+
+def test_audit_shared_overlapping_inputs_count_for_every_consuming_step(tmp_path: Path):
+    """When step A reads {a,b,c} and step B reads {b,c,d} in one dir, BOTH get a 3-file summary."""
+    repo = tmp_path / "repo_overlap"
+    (repo / ".living").mkdir(parents=True)
+    _write_workflow_json(repo, "dvc")
+
+    recs = {}
+    for name in ("a.gz", "b.gz", "c.gz", "d.gz"):
+        rel = f"data/raw/overlap/{name}"
+        _write(repo, rel, name + "\n")
+        recs[name] = _declared_file(rel, name + "\n", "matches-run")
+
+    _write(repo, "scripts/a.py", "print('a')\n")
+    _write(repo, "scripts/b.py", "print('b')\n")
+    _write(repo, "dvc.yaml", "stages: {}\n")
+    _write(repo, "outputs/a.csv", "1\n")
+    _write(repo, "outputs/b.csv", "2\n")
+
+    _write_declared_record(
+        repo,
+        [
+            _declared_step(
+                step_id="dvc:dvc.yaml:step_a",
+                step="step_a",
+                inputs=[
+                    _declared_file("scripts/a.py", "print('a')\n", "matches-run"),
+                    recs["a.gz"],
+                    recs["b.gz"],
+                    recs["c.gz"],
+                ],
+                outputs=[_declared_file("outputs/a.csv", "1\n", "matches-run")],
+            ),
+            _declared_step(
+                step_id="dvc:dvc.yaml:step_b",
+                step="step_b",
+                inputs=[
+                    _declared_file("scripts/b.py", "print('b')\n", "matches-run"),
+                    recs["b.gz"],
+                    recs["c.gz"],
+                    recs["d.gz"],
+                ],
+                outputs=[_declared_file("outputs/b.csv", "2\n", "matches-run")],
+            ),
+        ],
+    )
+
+    ledger = cl.ClaimLedger(
+        claims=[
+            cl.Claim(
+                id="C1",
+                title="Overlapping cohort consumers",
+                scripts=["scripts/a.py", "scripts/b.py", "dvc.yaml"],
+                tables=["outputs/a.csv", "outputs/b.csv"],
+            )
+        ]
+    )
+    ev = cl.evaluate_ledger(ledger, repo)
+    in_warns = [w for w in ev.dependency_warnings if w["kind"] == "declared_undeclared_input"]
+    assert len(in_warns) == 2
+    by_src = {w["source"]: w for w in in_warns}
+    assert set(by_src) == {"declared:dvc:dvc.yaml:step_a", "declared:dvc:dvc.yaml:step_b"}
+    assert by_src["declared:dvc:dvc.yaml:step_a"]["count"] == 3
+    assert by_src["declared:dvc:dvc.yaml:step_b"]["count"] == 3
+    assert by_src["declared:dvc:dvc.yaml:step_b"]["sample_paths"] == [
+        "data/raw/overlap/b.gz",
+        "data/raw/overlap/c.gz",
+        "data/raw/overlap/d.gz",
+    ]
