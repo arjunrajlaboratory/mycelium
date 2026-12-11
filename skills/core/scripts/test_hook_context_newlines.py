@@ -94,7 +94,7 @@ def test_session_start_and_post_action_context_has_real_newlines(tmp_path, host)
     (context,) = _texts(post)
     assert "MYCELIUM POST-ACTION PROTOCOL" in context
     assert LITERAL not in context, context
-    assert "\n\n--- TIER 1" in context
+    assert "\n\nWhere entries go:\n- " in context
 
 
 def test_data_with_a_backslash_n_is_kept_verbatim(tmp_path):

@@ -9,6 +9,96 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The post-action directive states facts and a completion criterion
+  instead of a ten-step procedure.** After the first analysis run of a work
+  cycle, the agent used to get "MYCELIUM POST-ACTION PROTOCOL — MANDATORY
+  … Do Tier 1 NOW" and ten numbered steps. It now gets where each kind of
+  entry goes, the writer and registry commands, the handoff path and
+  headings, the session's real start time (`git log --since=@<epoch>`,
+  read from the session log's `started:` field, instead of a
+  `<session-start>` placeholder), the subagent rule, and one criterion: before the turn ends,
+  `.living/` reflects what the work taught and the handoff covers the
+  session, because the next session starts from them and Stop checks them.
+  When to write is left to the agent. The core skill's "Post-Action Hook
+  Protocol" section (in `SKILL.md`) is now the one full description; it gained the findings
+  step, and the project template no longer describes Tier 1 and Tier 2.
+- **The post-action hook writes the session log line itself.** Each proven
+  analysis run appends a `### HH:MM — ran <script>` heading and an
+  `- Exit: N` line to the session log. The log is committed, so the label
+  is only the repo-relative path of each script the detector verified,
+  never an argument, and ASCII (it can never change the detector's
+  verdict, whatever the locale). The status is read the way the data
+  tracker reads it: `pending (background job)` for a background launch,
+  `unknown` when the host reports none (Codex), never a number from the
+  command's own output. Hook registrations are unchanged: Claude's failed
+  runs stay with the data tracker's lineage record and are not in the
+  session log, so a failed run never creates work for Stop. The per-command "SESSION LOG
+  UPDATE" request is gone; the agent is asked once per cycle for a
+  one-line note of what the runs showed. These lines sit under
+  `.living/log/`, which Stop's `.living/` check excludes, so they never
+  satisfy Stop on the agent's behalf.
+- **SessionStart does the knowledge store's deterministic maintenance
+  itself.** It no longer tells the agent to "dispatch a background capable
+  subagent (max_turns: 15)" for the daily audit or the cross-project
+  transfer, or to do either "silently". No start waits on it, and the
+  hook never touches the global store: SessionStart emits its context and
+  then launches `knowledge_audit.py` in its own session (out of reach of a
+  host that kills the hook's process group), bounded by a hard alarm. The
+  worker does every store check and the due check. It leaves its notice (a
+  missing store, what the audit found, or why it failed) in the
+  repository's private state, and the next start shows it. A missing store
+  gets a one-sentence notice naming the `knowledge-init` command; nothing
+  is created. A store under a symlink,
+  which the global writer and recall refuse (one shared rule), is left
+  alone. A due audit runs `knowledge_audit.py` under the store's write
+  lock: learnings from the last 14 days whose title is not in the store
+  (matched as the writer de-duplicates titles), global entries last
+  validated over 90 days ago, the store's `INDEX.md` domain counts (only
+  when that file exists; an older hand-made counts table is replaced, not
+  duplicated), an entry in the store's `.audit-log.md` (in the format the
+  subagent used: candidates found, stale count, what happened to
+  `INDEX.md`; appended, never rewritten, so a hand edit or bytes that are
+  not UTF-8 stay as they were, and best effort: a log that cannot be
+  appended to never keeps the stamp or the notice from landing), then the
+  stamp, written after the notice is saved. A lock
+  held elsewhere, the deadline, an unreadable domain file or any other
+  failure leaves the audit due.
+- **Global-knowledge promotion stays automatic, with a narrower
+  instruction.** When the audit finds candidates, the next start's
+  context is a `KNOWLEDGE PROMOTION` instruction, not an optional offer:
+  start a background subagent if the host has one (otherwise do it after
+  the current task's work, without interrupting it) that promotes each
+  listed candidate that applies beyond its project with
+  `record_living_entry.py global --candidates-file <file> --candidate <id>
+  ... --promoted-by 'backfill by mycelium'` and skips the rest, with no
+  user input. The audit writes the listed candidates (up to 10; the rest
+  come back the next day) to a JSON file next to the notice in the
+  repository's private state (0600): each one's id (from the title, source
+  root and store, resolved, so an id from another store's or project's
+  notice selects nothing, while the same learning keeps it day to day and
+  through any `..` spelling of the same store), exact title, source
+  root and the store it audited. A candidates file inside the store or on
+  the notice is neither written nor removed; that audit leaves promotion out
+  and still completes. The notice shows them as plain
+  `(id) title` for the agent to judge, and the writer's new `--candidate`
+  reads the title, source root and store from that file (refusing an id
+  that is not in it, a symlinked file or directory, or one another user
+  owns). So no title or path passes through a shell or through text the
+  budget can cut: a title with backticks, `$(...)`, quotes, a leading
+  `--` or a final full stop is written exactly, and a cut list only
+  shortens what is shown. The agent supplies only its own text
+  (`--domain`, `--what`, `--evidence`, `--when-useful`). The first
+  sentence is the whole instruction with the first candidate, because
+  the SessionStart budgeter may cut it to that sentence. SessionStart cuts a notice it reads on a
+  character boundary, so a long non-ASCII notice never splits a character
+  (which reached the JSON encoder as a lone surrogate). The stale-entry count is mentioned only when it rose since the
+  last recorded audit. The cross-project transfer stays an optional offer
+  (`/mycelium:transfer` / `$mycelium:transfer`) whose one sentence is the
+  whole offer. Nothing is marked as offered: a notice is removed once a
+  start's emitted context carried its opening (shown, even if a tight
+  budget clipped it), and a due transfer is recorded as offered for a week
+  only when the context carried all of it; a candidate not promoted comes
+  back with the next day's audit.
 - **Grouped multi-file undeclared input warnings & DVC macOS/sandbox guidance
   (`claim_declared_dag.py`, `claim_ledger.py`, `setup_workflow.py`,
   `workflow-guide.md`).**
