@@ -57,11 +57,13 @@ exit status. Only native file-edit tools are tracked as edits; missed callbacks 
 once at Stop from the host step store. When native `invoke_subagent` is available,
 use it for independent review specialists (`TypeName: "self"` with explicit
 read-only instructions for `results-and-claims` empirical recomputations;
-`TypeName: "research"` for read-only code/doc checklists; `Model: "inherit"` for
-primary tier and `Model: "flash"` for lighter tier); `browser` / `browser_subagent`
+`TypeName: "research"` for read-only code/doc checklists; `Model: "inherit"`
+(or omit `Model`) for primary tier, and `Model: "flash"` for lighter tier only
+when `"flash"` is listed in `invoke_subagent`'s `Model` choices (otherwise omit
+`Model` or use `"inherit"`); `browser` / `browser_subagent`
 cannot substitute for code/scientific review, and if general coding subagents are
-unavailable, run required review axes in-line (noting sub-agents unavailable in
-`**Sub-agents run**:`). Mycelium's scientific requirements and output
+unavailable, run required review axes in-line (noting sub-agents are unavailable
+on this host in `**Sub-agents run**:`). Mycelium's scientific requirements and output
 formats still apply. References to other Mycelium skills mean load them via native discovery.
 Do not invoke an external agent CLI to execute this skill. For knowledge indexing use
 `generate_index.py --summary-heuristic`; concept proposals support the offline default.
@@ -121,10 +123,12 @@ edits from the App's step record once, before finalizing. When native
 `invoke_subagent` is available, use it for independent review specialists
 (`TypeName: "self"` with explicit read-only instructions for `results-and-claims`
 empirical recomputations; `TypeName: "research"` for read-only code/doc checklists;
-`Model: "inherit"` for primary tier and `Model: "flash"` for lighter tier);
+`Model: "inherit"` (or omit `Model`) for primary tier, and `Model: "flash"` for
+lighter tier only when `"flash"` is listed in `invoke_subagent`'s `Model` choices
+(otherwise omit `Model` or use `"inherit"`);
 `browser` cannot substitute for code/scientific review, and if `invoke_subagent`
-is unavailable, run required review axes in-line (noting sub-agents unavailable
-in `**Sub-agents run**:`). Mycelium's scientific
+is unavailable, run required review axes in-line (noting sub-agents are
+unavailable on this host in `**Sub-agents run**:`). Mycelium's scientific
 requirements and output formats still apply. References to other Mycelium
 skills mean load that named skill through native discovery. Do not invoke an
 external agent CLI to execute this skill. For knowledge indexing use
@@ -150,10 +154,13 @@ for approval: a tool call that needs one is refused without a prompt.
 When native `invoke_subagent` is available, use it for independent review
 specialists (`TypeName: "self"` with explicit read-only instructions for
 `results-and-claims` empirical recomputations; `TypeName: "research"` for
-read-only code/doc checklists; `Model: "inherit"` for primary tier and
-`Model: "flash"` for lighter tier); `browser` cannot substitute for
+read-only code/doc checklists; `Model: "inherit"` (or omit `Model`) for primary
+tier, and `Model: "flash"` for lighter tier only when `"flash"` is listed in
+`invoke_subagent`'s `Model` choices (otherwise omit `Model` or use `"inherit"`);
+`browser` cannot substitute for
 code/scientific review, and if `invoke_subagent` is unavailable, run required
-review axes in-line (noting sub-agents unavailable in `**Sub-agents run**:`).
+review axes in-line (noting sub-agents are unavailable on this host in
+`**Sub-agents run**:`).
 Mycelium's scientific requirements and output formats still apply. References
 to other Mycelium skills mean load that named skill through native discovery.
 Do not invoke an external agent CLI to execute this skill. For knowledge indexing use

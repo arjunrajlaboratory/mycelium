@@ -308,11 +308,14 @@ def test_antigravity_adapters_wire_invoke_subagent_for_review_specialists():
         ("cli", package.CLI_GUIDANCE),
         ("marketplace", package.MARKETPLACE_GUIDANCE),
     ):
-        assert "invoke_subagent" in text, label
-        assert 'TypeName: "self"' in text, label
-        assert 'TypeName: "research"' in text, label
-        assert '"inherit"' in text and '"flash"' in text, label
-        assert "browser" in text.lower() and "cannot substitute" in text.lower(), label
-        assert "in-line" in text, label
+        flat = " ".join(text.split())
+        assert "invoke_subagent" in flat, label
+        assert 'TypeName: "self"' in flat, label
+        assert 'TypeName: "research"' in flat, label
+        assert '"inherit"' in flat and '"flash"' in flat, label
+        assert 'only when `"flash"` is listed' in flat and 'omit `Model`' in flat, label
+        assert "sub-agents are unavailable on this host" in flat, label
+        assert "browser" in flat.lower() and "cannot substitute" in flat.lower(), label
+        assert "in-line" in flat, label
     # App guidance still avoids IDE-only tool names.
     assert "view_file" not in package.APP_GUIDANCE and "ArtifactMetadata" not in package.APP_GUIDANCE

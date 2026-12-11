@@ -147,13 +147,24 @@ _SCOPED_SUBAGENTS_RE = re.compile(
     r"\bscoped\b|\b--focus\b|\btargeted\s+(?:re-?review|verification|audit|pass)\b",
     re.IGNORECASE,
 )
+_ZERO_INLINE_PHRASE_RE = re.compile(
+    r"\b(?:0|zero|no|none)\s+(?:specialists?\s+|sub-?agents?\s+|checklists?\s+)?(?:run\s+)?in[\s-]?line\b"
+    r"|\bin[\s-]?line\s*:\s*(?:0|none)\b"
+    r"|\bnot\s+(?:run\s+)?in[\s-]?line\b",
+    re.IGNORECASE,
+)
 _INLINE_SUBAGENTS_RE = re.compile(r"\bin[\s-]?line\b", re.IGNORECASE)
 _UNAVAILABLE_SUBAGENTS_RE = re.compile(
-    r"\b(?:(?:native\s+)?(?:coding\s+)?sub-?agents?|agent\s+tool|invoke_subagent)"
+    r"(?<!\bnot\s)(?<!\bno\s)(?<!\bnever\s)\b(?:(?:native\s+)?(?:coding\s+)?sub-?agents?|agent\s+tool|invoke_subagent)"
     r"(?:\s+(?:are|is))?\s+unavailable\b"
     r"|\bno\s+(?:native\s+)?(?:coding\s+)?sub-?agents?\s+available\b"
-    r"|\bhost\s+lacks\s+(?:native\s+)?(?:coding\s+)?sub-?agents?\b"
-    r"|\bagent\s+thread\s+limit\b",
+    r"|\bhost\s+lacks\s+(?:native\s+)?(?:coding\s+)?sub-?agents?\b",
+    re.IGNORECASE,
+)
+_THREAD_LIMIT_FALLBACK_RE = re.compile(
+    r"(?<!\bnot\s)(?<!\bnever\s)\bagent\s+thread\s+limit\s+(?:reached|hit|exceeded|blocked|triggered)\b"
+    r"|(?<!\bnot\s)(?<!\bnever\s)\b(?:hit|reached|exceeded)\s+(?:the\s+)?agent\s+thread\s+limit\b"
+    r"|(?<!\bnot\s)\bafter\s+(?:hitting\s+|reaching\s+)?(?:the\s+)?agent\s+thread\s+limit\b",
     re.IGNORECASE,
 )
 _SUBAGENT_DISPATCH_COUNT_RE = re.compile(
@@ -650,6 +661,7 @@ class FindingLink:
     kind: str = "epistemic"
     status: str = "open"
     review_report: str | None = None
+    review_hash: str | None = None
     category: str | None = None
     refutes_assumption: str | None = None
     resolved_note: str | None = None
@@ -662,7 +674,7 @@ class FindingLink:
     extras: dict[str, Any] = field(default_factory=dict)
 
     _KNOWN_KEYS = frozenset({
-        "id", "summary", "severity", "kind", "status", "review_report", "category",
+        "id", "summary", "severity", "kind", "status", "review_report", "review_hash", "category",
         "refutes_assumption", "resolved_note", "finding_hash", "accepted_assumption",
         "explicit_bind", "waived_by", "waived_at", "waived_finding_hash",
     })
@@ -699,6 +711,7 @@ class FindingLink:
             kind=kind,
             status=status,
             review_report=str(d["review_report"]) if d.get("review_report") else None,
+            review_hash=_opt_waiver_str("review_hash"),
             category=str(d["category"]) if d.get("category") else None,
             refutes_assumption=str(d["refutes_assumption"]) if d.get("refutes_assumption") else None,
             resolved_note=str(d["resolved_note"]) if d.get("resolved_note") else None,
@@ -722,6 +735,8 @@ class FindingLink:
         })
         if self.review_report:
             out["review_report"] = self.review_report
+        if self.review_hash:
+            out["review_hash"] = self.review_hash
         if self.category:
             out["category"] = self.category
         if self.refutes_assumption:
@@ -1258,6 +1273,18 @@ def _validate_snapshot_map(raw: dict[str, Any], field_name: str) -> dict[str, di
                     f"{field_name}[{k!r}].evidence_hashes must be a mapping of claim IDs to digest strings"
                 )
             rec["evidence_hashes"] = dict(ev_map)
+        np_map = rec.get("non_prose_hashes")
+        if np_map is not None:
+            if not isinstance(np_map, dict) or not all(
+                isinstance(cid, str) and isinstance(h, str) for cid, h in np_map.items()
+            ):
+                raise ClaimLedgerError(
+                    f"{field_name}[{k!r}].non_prose_hashes must be a mapping of claim IDs to digest strings"
+                )
+            rec["non_prose_hashes"] = dict(np_map)
+        ds = rec.get("dispatched_subagents")
+        if ds is not None and not isinstance(ds, bool):
+            raise ClaimLedgerError(f"{field_name}[{k!r}].dispatched_subagents must be a boolean")
         fsh = rec.get("full_snapshot_hash")
         if fsh is not None and not isinstance(fsh, str):
             raise ClaimLedgerError(f"{field_name}[{k!r}].full_snapshot_hash must be a string")
@@ -1652,11 +1679,13 @@ def compute_claim_hash(
     upstream_states: dict[str, str],
     upstream_hashes: dict[str, str],
     upstream_evidence_hashes: dict[str, str] | None = None,
+    upstream_non_prose_hashes: dict[str, str] | None = None,
     file_cache: dict[Path, str] | None = None,
     report_cache: dict[Path, list[tuple[str, bool]]] | None = None,
     resolved_line_out: dict[str, int] | None = None,
     check_hashes_out: dict[str, dict[str, str | None]] | None = None,
     value_file_hashes_out: dict[str, dict[str, str | None]] | None = None,
+    non_prose_hashes_out: dict[str, str] | None = None,
 ) -> tuple[str, str, list[str], str | None]:
     """Compute `(current_hash, evidence_hash, missing, anchor_method)` for `claim`."""
     missing: list[str] = []
@@ -1815,6 +1844,15 @@ def compute_claim_hash(
     if value_file_hashes:
         evidence_payload["value_files"] = value_file_hashes
     evidence_hash = _sha256_text(_canonical_json(evidence_payload))
+    if non_prose_hashes_out is not None:
+        up_np = upstream_non_prose_hashes if upstream_non_prose_hashes is not None else {}
+        non_prose_payload = {
+            k: v for k, v in evidence_payload.items() if k not in ("prose_hash", "upstream_evidence")
+        }
+        non_prose_payload["upstream_non_prose"] = {
+            up: up_np.get(up) for up in sorted(set(claim.depends_on_claims))
+        }
+        non_prose_hashes_out[claim.id] = _sha256_text(_canonical_json(non_prose_payload))
     full_payload = {
         "evidence_hash": evidence_hash,
         "upstream": {
@@ -1845,6 +1883,7 @@ class ClaimEvaluation:
     flagged_assets: list[str] = field(default_factory=list)
     check_status: str = "not_applicable"
     provenance_status: str = "not_applicable"
+    non_prose_hash: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -3012,6 +3051,7 @@ def evaluate_ledger(
     eff_states: dict[str, str] = {}
     cur_hashes: dict[str, str] = {}
     ev_hashes: dict[str, str] = {}
+    np_hashes: dict[str, str] = {}
     resolved_lines: dict[str, int] = {}
     check_hashes_by_claim: dict[str, dict[str, str | None]] = {}
     all_assumptions_by_claim: dict[str, list[dict[str, Any]]] = {}
@@ -3033,11 +3073,13 @@ def evaluate_ledger(
             upstream_states=eff_states,
             upstream_hashes=cur_hashes,
             upstream_evidence_hashes=ev_hashes,
+            upstream_non_prose_hashes=np_hashes,
             file_cache=file_cache,
             report_cache=report_cache,
             resolved_line_out=resolved_lines,
             check_hashes_out=check_hashes_by_claim,
             value_file_hashes_out=_value_file_hashes_out,
+            non_prose_hashes_out=np_hashes,
         )
         cur_hashes[cid] = chash
         ev_hashes[cid] = ehash
@@ -3234,6 +3276,7 @@ def evaluate_ledger(
             flagged_assets=flagged_assets,
             check_status=check_status,
             provenance_status=provenance_status,
+            non_prose_hash=np_hashes.get(cid, ""),
         )
 
     # Report coverage check ($0) + full-report byte hashes for full-pass invalidation.
@@ -3473,16 +3516,49 @@ def plan_review(
     target_dir = analysis_dir or (f"analysis/{ledger.analysis}" if ledger.analysis else ".")
     cmap = ledger.claim_map()
 
-    def _claim_has_verified_current_review(cid: str) -> bool:
+    def _rec_covers_current_non_prose(rec: dict[str, Any], cid: str) -> bool:
         cev = ev.claims[cid]
-        if cev.cleared_hash:
-            return cev.hash_synced
-        finding_reports = {f.review_report for f in cmap[cid].findings if f.review_report}
-        for rec in ledger.ingested_reviews.values():
-            ev_map = rec.get("evidence_hashes") or {}
-            if ev_map.get(cid) != cev.evidence_hash:
+        np_map = rec.get("non_prose_hashes")
+        if isinstance(np_map, dict) and cid in np_map and cev.non_prose_hash:
+            return np_map.get(cid) == cev.non_prose_hash
+        ev_map = rec.get("evidence_hashes") or {}
+        return ev_map.get(cid) == cev.evidence_hash
+
+    def _claim_has_verified_independent_review(cid: str) -> bool:
+        cev = ev.claims[cid]
+        claim = cmap[cid]
+        # 1. Previously cleared claim: verify the clearing review (or an earlier full/finding review)
+        #    dispatched independent sub-agents and still matches current non-prose evidence.
+        if claim.cleared_hash:
+            if claim.cleared_by_review_hash:
+                clr_rec = ledger.ingested_reviews.get(claim.cleared_by_review_hash)
+                if (
+                    clr_rec is not None
+                    and clr_rec.get("dispatched_subagents") is not False
+                    and _rec_covers_current_non_prose(clr_rec, cid)
+                ):
+                    return True
+            elif cev.hash_synced:
+                # Legacy manually stamped claim with no recorded review digest.
+                return True
+        # 2. Exact finding digest link to a verified independent review covering current non-prose evidence.
+        for f in claim.findings:
+            if not f.review_hash:
                 continue
-            if rec.get("full_snapshot_hash") or rec.get("report") in finding_reports:
+            f_rec = ledger.ingested_reviews.get(f.review_hash)
+            if (
+                f_rec is not None
+                and f_rec.get("dispatched_subagents") is not False
+                and _rec_covers_current_non_prose(f_rec, cid)
+            ):
+                return True
+        # 3. Verified full-report review with independent sub-agent dispatch covering current non-prose evidence.
+        for rec in ledger.ingested_reviews.values():
+            if (
+                rec.get("full_snapshot_hash")
+                and rec.get("dispatched_subagents") is not False
+                and _rec_covers_current_non_prose(rec, cid)
+            ):
                 return True
         return False
 
@@ -3491,15 +3567,15 @@ def plan_review(
         for cid in dirty
         if not ev.claims[cid].cleared_hash
         and not cmap[cid].findings
-        and not _claim_has_verified_current_review(cid)
+        and not _claim_has_verified_independent_review(cid)
     ]
     substantive_reason_prefixes = (
-        ("hash_changed_since_review", "missing:", "flagged_data_asset:")
+        ("missing:", "flagged_data_asset:")
         + _CHECK_BLOCKING_PREFIXES
         + _PROVENANCE_BLOCKING_PREFIXES
     )
     has_substantive_dirty = any(
-        (not _claim_has_verified_current_review(cid))
+        (not _claim_has_verified_independent_review(cid))
         or any(r.startswith(substantive_reason_prefixes) for r in reasons.get(cid, ()))
         for cid in dirty
     )
@@ -3759,6 +3835,20 @@ class _ReviewReportMeta:
     empirical_finding_count: int = 0
 
 
+def _header_dispatched_subagents(header: str | None) -> bool:
+    """Return True iff *header* affirmatively records independent sub-agent dispatch (>0 sub-agents)."""
+    if not header:
+        return False
+    stripped_skips = _ZERO_SKIP_PHRASE_RE.sub("", header)
+    m_disp = _SUBAGENT_DISPATCH_COUNT_RE.search(stripped_skips)
+    if not m_disp or int(m_disp.group(1)) <= 0:
+        return False
+    stripped_inline = _ZERO_INLINE_PHRASE_RE.sub("", header)
+    if _INLINE_SUBAGENTS_RE.search(stripped_inline) and not _THREAD_LIMIT_FALLBACK_RE.search(header):
+        return False
+    return True
+
+
 def _check_full_review_eligibility(
     meta: _ReviewReportMeta,
     *,
@@ -3821,8 +3911,13 @@ def _check_full_review_eligibility(
             "incomplete_full_review:subagents_header_marks_scoped_review "
             "(rerun ingest-review without --full for scoped/targeted passes)"
         )
-    unavailable_fallback = bool(_UNAVAILABLE_SUBAGENTS_RE.search(meta.subagents_run))
-    if _INLINE_SUBAGENTS_RE.search(meta.subagents_run) and not unavailable_fallback:
+    stripped_inline = _ZERO_INLINE_PHRASE_RE.sub("", meta.subagents_run)
+    has_inline = bool(_INLINE_SUBAGENTS_RE.search(stripped_inline))
+    unavailable_fallback = bool(
+        _UNAVAILABLE_SUBAGENTS_RE.search(meta.subagents_run)
+        or _THREAD_LIMIT_FALLBACK_RE.search(meta.subagents_run)
+    )
+    if has_inline and not unavailable_fallback:
         return (
             "incomplete_full_review:inline_full_review "
             "(full pass requires independent sub-agents unless the report explicitly records "
@@ -4625,6 +4720,7 @@ def ingest_review(
                         kind=link_kind,
                         status="open",
                         review_report=rev_rel,
+                        review_hash=rev_hash,
                         category=pf.category,
                         refutes_assumption=link_refutes,
                         finding_hash=pf.finding_hash,
@@ -4642,6 +4738,7 @@ def ingest_review(
                 )
                 existing.summary = pf.title
                 existing.severity = pf.severity
+                existing.review_hash = rev_hash
                 existing.category = pf.category
                 existing.kind = link_kind
                 existing.refutes_assumption = link_refutes
@@ -4972,6 +5069,9 @@ def ingest_review(
 
     # Pin ONLY evidence verified by snapshot + freshness checks (never skipped/unverified evidence).
     if prior_review is None and (verified_evidence or full_recorded):
+        pinned_cids = (
+            list(ev_final.topo_order) if full_recorded else sorted(verified_evidence.keys())
+        )
         pinned_rec: dict[str, Any] = {
             "report": rev_rel,
             "ingested_at": ts,
@@ -4980,6 +5080,10 @@ def ingest_review(
                 if full_recorded
                 else dict(verified_evidence)
             ),
+            "non_prose_hashes": {
+                cid: ev_final.claims[cid].non_prose_hash for cid in pinned_cids
+            },
+            "dispatched_subagents": _header_dispatched_subagents(report_meta.subagents_run),
         }
         if full_recorded:
             pinned_rec["full_snapshot_hash"] = ev_final.full_snapshot_hash

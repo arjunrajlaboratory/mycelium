@@ -4120,3 +4120,164 @@ def test_codex_p2_plan_review_detects_evidence_drift_on_uncleared_claim_and_miss
     assert plan_missing_rcpt["dirty_claims"] == ["C3"]
     assert any(r.startswith("check_receipt_missing:") for r in plan_missing_rcpt["priority_reasons"]["C3"])
     assert plan_missing_rcpt["recommended_dispatch"] == "subagents"
+
+
+def test_codex_r2_pr2_independent_dispatch_digest_binding_fallback_and_prose_shortcut(
+    tmp_path: Path,
+) -> None:
+    """PR 2 Codex R2:
+    1. Only prior independent sub-agent reviews unlock verification_re_review (never --inline).
+    2. Findings bind to exact ingested review digest, not mutable file path.
+    3. Full-review fallback requires affirmative thread-limit / unavailability wording and accepts 'none in-line'.
+    4. Prose-only edits after an independent review keep verification_re_review, while code edits require subagents.
+    """
+    # Part A: Full-review affirmative fallback and 'none in-line'.
+    repo_a, ledger_a = _basic_repo(tmp_path / "part_a")
+    snap_a = cl.evaluate_ledger(ledger_a, repo_a).full_snapshot_hash
+    for idx, bad_hdr in enumerate((
+        "7 specialists in 0 sub-agents (agent thread limit not reached)",
+        "7 specialists in 0 sub-agents (did not hit agent thread limit)",
+    )):
+        rev = _write(
+            repo_a / ".living" / "outputs" / "reviews" / f"neg_fb_{idx}.md",
+            _valid_review(
+                snapshot=snap_a,
+                scope="Whole analysis `analysis/demo`",
+                subagents_run=bad_hdr,
+                findings_body="No findings.\n",
+            ),
+        )
+        res = cl.ingest_review(ledger_a, rev, repo_a, is_full_review=True)
+        assert res["full_review_recorded"] is False, (bad_hdr, res)
+        assert ledger_a.last_full_review_hash is None
+
+    for idx, ok_hdr in enumerate((
+        "7 specialists in 5 sub-agents (none in-line)",
+        "7 specialists in 4 sub-agents (1 specialist run in-line after agent thread limit reached)",
+    )):
+        repo_ok, ledger_ok = _basic_repo(tmp_path / f"part_a_ok_{idx}")
+        snap_ok = cl.evaluate_ledger(ledger_ok, repo_ok).full_snapshot_hash
+        rev = _write(
+            repo_ok / ".living" / "outputs" / "reviews" / f"ok_fb_{idx}.md",
+            _valid_review(
+                snapshot=snap_ok,
+                scope="Whole analysis `analysis/demo`",
+                subagents_run=ok_hdr,
+                findings_body="No findings.\n",
+            ),
+        )
+        res = cl.ingest_review(ledger_ok, rev, repo_ok, is_full_review=True)
+        assert res["full_review_recorded"] is True, (ok_hdr, res)
+        assert ledger_ok.last_full_review_hash == snap_ok
+
+    # Part B: Overwriting a scoped C1 report at the same path with an unverified finding for C3
+    # must NOT satisfy C3's review check via path matching.
+    repo_b, ledger_b = _basic_repo(tmp_path / "part_b")
+    ledger_b.accept_assumption("C2", "a1", accepted_by="Dr. Ada Lovelace")
+    snap_b = cl.evaluate_ledger(ledger_b, repo_b).full_snapshot_hash
+    shared_path = repo_b / ".living" / "outputs" / "reviews" / "scoped.md"
+    _write(
+        shared_path,
+        _valid_review(
+            snapshot=snap_b,
+            scope="analysis directory `analysis/demo`; focus: C1, C2",
+            subagents_run="7 specialists in 5 sub-agents (scoped review)",
+            findings_body="No findings.\n",
+        ),
+    )
+    res_b1 = cl.ingest_review(ledger_b, shared_path, repo_b, clear_claims=["C1", "C2"])
+    assert set(res_b1["cleared_claims"]) == {"C1", "C2"}
+    # Overwrite the same path with a snapshot-less (unverified) report that adds F1 on C3.
+    _write(
+        shared_path,
+        _valid_review(
+            snapshot=None,
+            scope="analysis directory `analysis/demo`; focus: C3",
+            subagents_run="7 specialists in 5 sub-agents (scoped review)",
+            findings_body=(
+                "### Documentation & schema fidelity\n"
+                "#### Major\n"
+                "##### F1. Unverified overwrite finding on C3\n"
+                "**Claims:** C3\n"
+            ),
+            tally_overrides={"Documentation & schema fidelity": (1, 0)},
+        ),
+    )
+    cl.ingest_review(ledger_b, shared_path, repo_b)
+    plan_b = cl.plan_review(ledger_b, repo_b, analysis_dir="analysis/demo")
+    assert plan_b["mode"] == "scoped"
+    assert plan_b["dirty_claims"] == ["C3"]
+    assert plan_b["recommended_dispatch"] == "subagents"
+
+    # Part C: Prior --inline review must NOT unlock verification_re_review;
+    # prior independent sub-agent review DOES unlock verification_re_review for prose-only edits,
+    # while code edits switch back to subagents.
+    repo_c, ledger_c = _basic_repo(tmp_path / "part_c")
+    ledger_c.accept_assumption("C2", "a1", accepted_by="Dr. Ada Lovelace")
+    snap_c0 = cl.evaluate_ledger(ledger_c, repo_c).full_snapshot_hash
+    rev_c12 = _write(
+        repo_c / ".living" / "outputs" / "reviews" / "c12.md",
+        _valid_review(
+            snapshot=snap_c0,
+            scope="analysis directory `analysis/demo`; focus: C1, C2",
+            subagents_run="7 specialists in 5 sub-agents (scoped review)",
+            findings_body="No findings.\n",
+        ),
+    )
+    cl.ingest_review(ledger_c, rev_c12, repo_c, clear_claims=["C1", "C2"])
+
+    # Review C3 with --inline only (leaving F1) -> still requires independent subagents!
+    rev_c3_inline = _write(
+        repo_c / ".living" / "outputs" / "reviews" / "c3_inline.md",
+        _valid_review(
+            snapshot=cl.evaluate_ledger(ledger_c, repo_c).full_snapshot_hash,
+            scope="analysis directory `analysis/demo`; focus: C3; cleared: C1, C2",
+            subagents_run="7 specialists in-line (--inline; results-and-claims run first)",
+            findings_body=(
+                "### Documentation & schema fidelity\n"
+                "#### Major\n"
+                "##### F1. Inline-only finding on C3\n"
+                "**Claims:** C3\n"
+            ),
+            tally_overrides={"Documentation & schema fidelity": (1, 0)},
+        ),
+    )
+    cl.ingest_review(ledger_c, rev_c3_inline, repo_c)
+    plan_inline_only = cl.plan_review(ledger_c, repo_c, analysis_dir="analysis/demo")
+    assert plan_inline_only["recommended_dispatch"] == "subagents"
+
+    # Now review C3 with independent sub-agents (clear C3), then make a PROSE-ONLY edit to C3!
+    ledger_c.resolve_finding("C3", "F1", note="Addressed in sub-agent pass")
+    rev_c3_sub = _write(
+        repo_c / ".living" / "outputs" / "reviews" / "c3_subagents.md",
+        _valid_review(
+            snapshot=cl.evaluate_ledger(ledger_c, repo_c).full_snapshot_hash,
+            scope="analysis directory `analysis/demo`; focus: C3; cleared: C1, C2",
+            subagents_run="7 specialists in 5 sub-agents (scoped review)",
+            findings_body="No findings.\n",
+        ),
+    )
+    res_sub = cl.ingest_review(ledger_c, rev_c3_sub, repo_c, clear_claims=["C3"])
+    assert "C3" in res_sub["cleared_claims"]
+
+    # Prose-only edit to C3's REPORT.md section (03_reg.py and tables untouched):
+    report_path = repo_c / "analysis" / "demo" / "REPORT.md"
+    old_report = report_path.read_text(encoding="utf-8")
+    new_report = old_report.replace(
+        "Site effect survives adjustment for age and panel.",
+        "Site effect survives adjustment for age and gene panel (wording clarified).",
+    )
+    assert new_report != old_report
+    report_path.write_text(new_report, encoding="utf-8")
+    plan_prose_only = cl.plan_review(ledger_c, repo_c, analysis_dir="analysis/demo")
+    assert plan_prose_only["mode"] == "scoped"
+    assert plan_prose_only["dirty_claims"] == ["C3"]
+    assert "hash_changed_since_review" in plan_prose_only["priority_reasons"]["C3"]
+    assert plan_prose_only["recommended_dispatch"] == "verification_re_review"
+
+    # Now mutate C3's script (non-prose change!) -> MUST escalate to subagents.
+    _write(repo_c / "analysis" / "demo" / "03_reg.py", "print('reg=v3')\n")
+    plan_code_edit = cl.plan_review(ledger_c, repo_c, analysis_dir="analysis/demo")
+    assert plan_code_edit["mode"] == "scoped"
+    assert plan_code_edit["dirty_claims"] == ["C3"]
+    assert plan_code_edit["recommended_dispatch"] == "subagents"
