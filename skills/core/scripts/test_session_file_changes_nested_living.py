@@ -622,9 +622,9 @@ def _touch_later(path: Path, text: str) -> None:
 def test_notes_never_crowd_project_files_out_of_a_capped_fingerprint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The fingerprint samples a capped folder's smallest paths; ``.living/``
-    # sorts first, so notes alone could fill the sample and hide every
-    # project file. Notes get their own sample.
+    # ``.living/`` sorts first, so when the fingerprint sampled a capped
+    # folder's smallest paths, notes alone could fill the sample and hide
+    # every project file. Notes and project files are fingerprinted apart.
     monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "3")
     repo = _repo(tmp_path)
     lab = repo / "lab"
@@ -655,4 +655,55 @@ def test_a_notes_only_change_in_a_capped_folder_is_reported_as_notes(
     _append(lab / ".living" / "learnings.md")
     assert _collect(repo, baseline) == ["lab/.living/"]
     _touch_later(lab / "f0.txt", "yy\n")
+    assert _collect(repo, baseline) == ["lab/"]
+
+
+def test_a_note_edited_anywhere_in_a_capped_notes_folder_is_seen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The last of many untracked findings was outside the old sample: its
+    # edit was unseen, the carried baseline kept the older note fingerprint,
+    # and a later tracked edit was accepted on the strength of that note.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    repo = _repo(tmp_path)
+    (repo / "sub" / "work.py").write_text("x = 1\n")
+    _git(repo, "add", "sub/work.py")
+    _git(repo, "commit", "-q", "-m", "work")
+    findings = repo / "sub" / ".living" / "findings"
+    findings.mkdir()
+    for idx in range(11):
+        (findings / f"{idx:03d}.md").write_text("# finding\n")
+    baseline = sfc.build_snapshot(repo, [str(repo / "sub")])
+    assert "sub/.living/findings/" in baseline["overflow_dirs"]
+    assert _collect(repo, baseline) == []
+    _touch_later(findings / "010.md", "# finding, revised\n")
+    seen = _collect(repo, baseline)
+    # Seen, and as notes: every reported path lies inside the notes folder.
+    assert seen and all(path.startswith("sub/.living/") for path in seen)
+    # The turn's next baseline holds the note edit, so it cannot stand in for
+    # notes on a later turn's tracked edit.
+    carried = sfc.build_snapshot(repo, [str(repo / "sub")])
+    _touch_later(repo / "sub" / "work.py", "x = 2\n")
+    assert _collect(repo, carried) == ["sub/work.py"]
+
+
+def test_a_project_file_past_the_cap_beside_notes_is_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Notes and project files keep separate fingerprints, each over every
+    # listed path: a notes edit past the cap is notes, a project one is work.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "3")
+    repo = _repo(tmp_path)
+    lab = repo / "lab"
+    _notes(lab)
+    (lab / ".living" / "log").mkdir()
+    for idx in range(8):
+        (lab / ".living" / "log" / f"{idx}.md").write_text("n\n")
+        (lab / f"f{idx}.txt").write_text("x\n")
+    baseline = sfc.build_snapshot(repo, [str(repo)])
+    assert "lab/" in baseline["overflow_dirs"]
+    assert _collect(repo, baseline) == []
+    _touch_later(lab / ".living" / "log" / "7.md", "n, revised\n")
+    assert _collect(repo, baseline) == ["lab/.living/"]
+    _touch_later(lab / "f7.txt", "y\n")
     assert _collect(repo, baseline) == ["lab/"]

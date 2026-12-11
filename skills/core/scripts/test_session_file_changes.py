@@ -777,9 +777,8 @@ def test_capped_dir_summary_past_its_timeout_never_invents_a_change(
 def test_rename_past_the_capped_dir_sample_is_seen(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Only the first dir_cap listed paths are stat'ed, but every listed name
-    # is in the fingerprint: a rename between two names past the sample is
-    # session work even though the count and the sample stay the same.
+    # Every listed name is in the fingerprint: a rename between two names
+    # past the per-directory cap is session work though the count is the same.
     monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
     repo = _repo(tmp_path)
     big = repo / "big"
@@ -1088,3 +1087,152 @@ def test_tracked_and_edited_runtime_files_are_not_project_changes(tmp_path: Path
     assert collect_changes(repo, baseline, activity_file=activity) == [
         "src/.codex", "sub/claude/notes.txt"
     ]
+
+
+def _overwrite_later(path: Path, text: str) -> None:
+    """Rewrite ``path`` in place and move its mtime, so the edit is visible."""
+    before = path.lstat().st_mtime_ns
+    path.write_text(text)
+    os.utime(path, ns=(before + 5_000_000_000, before + 5_000_000_000))
+
+
+@pytest.mark.parametrize("edited", ["000.py", "005.py", "009.py", "010.py"])
+def test_an_in_place_edit_anywhere_in_a_capped_dir_is_seen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, edited: str
+) -> None:
+    # The fingerprint once covered only the dir_cap smallest listed paths, so
+    # an overwrite of the last file (501 numbered files under the default
+    # cap of 500; here 11 under a cap of 10) was accepted silently.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    repo = _repo(tmp_path)
+    big = repo / "big"
+    big.mkdir()
+    for idx in range(11):
+        (big / f"{idx:03d}.py").write_text("x = 1\n")
+    baseline = build_snapshot(repo)
+    assert list(baseline["overflow_dirs"]) == ["big/"]
+    assert collect_changes(repo, baseline) == []
+    _overwrite_later(big / edited, "x = 2\n")
+    assert collect_changes(repo, baseline) == ["big/"]
+    # The next baseline holds the edit, so a stable folder stops reporting.
+    assert collect_changes(repo, build_snapshot(repo)) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a symlink")
+def test_a_link_that_caps_a_dir_hides_no_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A ``.claude`` link is a listed file (only folders are runtime), sorts
+    # first, and pushed the last numbered file out of the old sample.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    repo = _repo(tmp_path)
+    big = repo / "big"
+    big.mkdir()
+    for idx in range(10):
+        (big / f"{idx:03d}.py").write_text("x = 1\n")
+    (tmp_path / "elsewhere").mkdir()
+    (big / ".claude").symlink_to(tmp_path / "elsewhere")
+    baseline = build_snapshot(repo)
+    assert list(baseline["overflow_dirs"]) == ["big/"]
+    assert collect_changes(repo, baseline) == []
+    _overwrite_later(big / "009.py", "x = 2\n")
+    assert collect_changes(repo, baseline) == ["big/"]
+
+
+def test_an_in_place_edit_anywhere_in_capped_loose_files_is_seen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The same sample rule covered loose untracked files of a tracked folder.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    repo = _repo(tmp_path)
+    src = repo / "src"
+    src.mkdir()
+    (src / "tracked.py").write_text("t = 1\n")
+    _git(repo, "add", "src/tracked.py")
+    _git(repo, "commit", "-q", "-m", "track src")
+    for idx in range(11):
+        (src / f"{idx:03d}.py").write_text("x = 1\n")
+    baseline = build_snapshot(repo)
+    assert baseline["overflow_dirs"]["src/"]["kind"] == "loose_dir"
+    assert collect_changes(repo, baseline) == []
+    _overwrite_later(src / "010.py", "x = 2\n")
+    assert collect_changes(repo, baseline) == ["src/"]
+    assert collect_changes(repo, build_snapshot(repo)) == []
+
+
+def test_a_listed_path_missing_from_disk_is_a_stable_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Every listed path is fingerprinted, index paths included. One staged
+    # and then deleted has no metadata: it is folded in as absent (the same
+    # fingerprint on every read, not an error that reports the folder on
+    # every turn), and its removal and return both change the fingerprint.
+    import session_file_changes as sfc
+
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    repo = _repo(tmp_path)
+    big = repo / "big"
+    big.mkdir()
+    for idx in range(12):
+        (big / f"{idx:03d}.py").write_text("x = 1\n")
+    baseline = build_snapshot(repo)
+    assert baseline["overflow_dirs"]["big/"]["kind"] == "untracked_dir"
+    present = sfc._untracked_summaries(repo, ["big"], 30.0)["big"]
+    _git(repo, "add", "big/011.py")
+    assert sfc._untracked_summaries(repo, ["big"], 30.0)["big"] == present
+    (big / "011.py").unlink()
+    absent = sfc._untracked_summaries(repo, ["big"], 30.0)["big"]
+    assert absent["listed"] == 12 and absent != present
+    assert sfc._untracked_summaries(repo, ["big"], 30.0)["big"] == absent
+    assert "big/" in collect_changes(repo, baseline)
+
+
+def test_capped_dir_fingerprint_holds_no_path_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Every listed path is folded into the digest as it streams: the summary
+    # stays a few fixed fields however many files the folder holds.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    repo = _repo(tmp_path)
+    big = repo / "big"
+    (big / ".living").mkdir(parents=True)
+    for idx in range(40):
+        (big / f"{idx:03d}.py").write_text("x = 1\n")
+    (big / ".living" / "learnings.md").write_text("# L\n")
+    summary = build_snapshot(repo)["overflow_dirs"]["big/"]["summary"]
+    assert summary["listed"] == 40 and summary["notes_listed"] == 1
+    assert set(summary) == {"format", "listed", "digest", "notes_listed", "notes_digest"}
+    assert all(len(summary[key]) == 32 for key in ("digest", "notes_digest"))
+
+
+def test_capped_dir_fingerprint_reads_stop_at_the_time_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The time limit covers reading each listed path, not only git's
+    # listing: slow reads leave the fingerprint unknown (never an invented
+    # change), and no further path is read once the limit has passed.
+    import session_file_changes as sfc
+
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    repo = _repo(tmp_path)
+    big = repo / "big"
+    big.mkdir()
+    for idx in range(40):
+        (big / f"{idx:03d}.py").write_text("x = 1\n")
+    baseline = build_snapshot(repo)
+    assert baseline["overflow_dirs"]["big/"]["summary"]["listed"] == 40
+
+    real_entry_hash = sfc._entry_hash
+    reads: list[bytes] = []
+
+    def slow_entry_hash(raw: bytes, full_path: bytes) -> Any:
+        reads.append(raw)
+        time.sleep(0.1)
+        return real_entry_hash(raw, full_path)
+
+    monkeypatch.setattr(sfc, "_entry_hash", slow_entry_hash)
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_EXPANDED_RECOUNT_TIMEOUT_MS", "1000")
+    slow = build_snapshot(repo)
+    assert slow["overflow_dirs"]["big/"]["summary"] == {"unknown": True}
+    assert len(reads) < 40
+    assert collect_changes(repo, baseline) == []

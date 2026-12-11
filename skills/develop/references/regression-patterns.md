@@ -16,7 +16,7 @@ pattern is added without a family.
 - **A. Imitated grammar**: 5, 13, 15, 18, 21, 26, 29, 33, 36, 41, 43.
   Code predicts what a shell, interpreter, runner, or markup parser will do,
   and each divergence becomes a bug.
-- **B. Unproven pass**: 8, 16, 37, 39, 40, 45, 52, 54, 55.
+- **B. Unproven pass**: 8, 16, 37, 39, 40, 45, 52, 54, 55, 57.
   Missing, partial, stale, or unreadable evidence is counted as success, or a
   failure goes silent.
 - **C. Path identity**: 14, 17, 24, 25, 50, 51.
@@ -1547,3 +1547,39 @@ edit tool satisfies Stop on the first try. After an idle scoped Stop beside
 a sibling's change, read the carried baseline and assert the change is in
 it; a second Stop refreshes the baseline by another route and hides the
 defect. Create files named with a newline, a tab and a backslash.
+
+## 58. A bounded sample is treated as proof of equality
+
+**Failure:** To keep Stop fast, a capped untracked folder (more files than
+`MYCELIUM_UNTRACKED_DIR_FILE_CAP`) was fingerprinted from the metadata of
+only its first-sorted `dir_cap` paths, plus a count and a sum of every name.
+Equal fingerprints were then read as "nothing in the folder changed". An
+overwrite of any file outside the sample moved none of the three, so Stop
+accepted the turn: the last of 501 numbered files; any numbered file once a
+`.claude` link sorted ahead of them and pushed it out; the last of many
+untracked notes, whose missed edit left an older note fingerprint standing
+in for a later turn's work. Each review round moved the sample (notes
+sampled apart, names summed) and the next round found the next file outside
+it.
+
+**Invariant:** A comparison may answer "unchanged" only when its evidence
+covers everything it speaks for. When full coverage costs too much, bound
+the work with a deadline, not with a sample, and give the bounded-out case
+its own answer (`unknown`) with a stated, weaker comparison. Never let a
+partial fingerprint compare equal as if it were whole. To cover a large set
+in constant memory, fold each element into an order-independent digest (a
+modular sum of per-element hashes) as the listing streams. Before choosing
+whether `unknown` means changed, check which way it fails for a large stable
+input: here counting it as changed would block every turn, so it compares
+the folder's own metadata instead, and the documentation says what that
+misses.
+
+**Regression evidence:** For a folder just past the cap, overwrite in place
+(moving the mtime explicitly) the first, a middle, the last-inside-the-cap
+and the first-past-the-cap file, and assert each is reported. Repeat with an
+entry that sorts first and pushes a file past the cap, with notes and
+project files past the cap separately (notes reported as notes, project
+files as work), and for loose untracked files of a tracked folder. Assert
+that a deadline hit during the per-file reads gives `unknown`, reads no
+further file, and reports no change on an untouched folder. Time the
+fingerprint on 5,000 and 50,000 files before and after.

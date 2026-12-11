@@ -80,15 +80,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   trade-off: while the scope holds, a subproject session's shell writes
   outside its folder (`../shared_data/`, a root-level `lib/`) are not counted;
   edits made with the host's edit tools still are.
+- **An edit anywhere in a large untracked folder is seen by Stop.** A folder
+  holding more untracked files than `MYCELIUM_UNTRACKED_DIR_FILE_CAP` (500 by
+  default) is recorded as one entry with a fingerprint. That fingerprint
+  covered the metadata of only the 500 first-sorted paths, so overwriting any
+  later file in place (the last of 501 numbered files, or the last of many
+  untracked notes under `.living/findings/`) went unseen: Stop accepted the
+  turn, and a note edit that was missed left an older note standing in for a
+  later turn's work. The fingerprint now covers the name and metadata of
+  every path git lists in the folder, read as the listing streams and folded
+  into a fixed-size digest; loose untracked files of a tracked folder past
+  the cap are covered the same way. Measured on a loaded machine: about 0.2 s
+  for 5,000 files and 0.4 to 0.5 s for 50,000 (0.1 to 0.2 s before). The
+  listing and the reads share the existing 2 s limit
+  (`MYCELIUM_UNTRACKED_EXPANDED_RECOUNT_TIMEOUT_MS`). A folder too large to
+  finish in that time keeps the earlier fallback, the folder's own metadata,
+  which sees files added or removed directly in it but not an edit made in
+  place; it is not counted as changed, because Stop would then block every
+  turn on a folder nothing touched. The fingerprint format changed again, so
+  a session already running reports each such folder as changed once.
 - **Host and Mycelium runtime folders are never project changes.** Files under
   a `.mycelium/`, `.claude/` or `.codex/` folder at any depth (a subproject's
   own session state, host scratch files, local settings) no longer count
   toward Stop, tracked ones included (`.claude/settings.json`,
   `.claude/commands/`), as the edit-tool tracker already treated them, and
   they no longer move the fingerprint of a capped untracked folder. Notes in a
-  capped folder are fingerprinted apart from its project files, so they never
-  crowd project files out of the sample, and a change to notes alone is
-  reported as notes, never as work. A project file moved into one of these
+  capped folder are fingerprinted apart from its project files, and a change
+  to notes alone is reported as notes, never as work. A project file moved into one of these
   folders still counts by its old path, and a file or folder only named like
   one (`claude/`, `.claude-notes/`, a file named `.codex`) still counts. Based
   on the subproject half of #209. The capped-folder fingerprint changed
