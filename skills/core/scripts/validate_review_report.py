@@ -233,6 +233,7 @@ def seal_report_sidecar(path: Path) -> tuple[str | None, list[str]]:
             report_sha256=report_sha256,
             md_findings=md_findings,
             category_counts=cat_totals,
+            report_path=path,
         )
     except review_report_meta.ReviewSidecarError as exc:
         return None, [str(exc)]

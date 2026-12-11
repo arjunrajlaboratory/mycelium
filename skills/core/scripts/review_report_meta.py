@@ -20,6 +20,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
+
 SCHEMA_VERSION = "mycelium-review-meta/0.1"
 MAX_SIDECAR_BYTES = 2 * 1024 * 1024  # 2 MiB hard cap
 
@@ -183,8 +188,10 @@ def _verify_ancestors_no_symlinks(parent: Path, *, display_path: Path, label: st
     """Verify every directory component of *parent* via lstat without requiring O_RDONLY on system roots."""
     parts = parent.parts
     if not parts:
-        raise ReviewSidecarError(f"{label} parent directory is empty for {display_path}")
-    if parent.is_absolute():
+        # Bare relative filename in current working directory: Path("review.md").parent == Path(".")
+        cur = Path(".")
+        rest: tuple[str, ...] = ()
+    elif parent.is_absolute():
         cur = Path(parts[0])
         rest = parts[1:]
     else:
@@ -456,19 +463,27 @@ def _is_clean_str(val: Any) -> bool:
     )
 
 
+def normalize_repo_relpath(raw: str) -> str | None:
+    """Normalize a clean, non-escaping POSIX repo-relative path, or return ``None`` if unsafe."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned or "\x00" in cleaned or "\\" in cleaned or _has_lone_surrogate(cleaned):
+        return None
+    if cleaned.startswith("/") or _WINDOWS_DRIVE_RE.match(cleaned):
+        return None
+    parts = cleaned.split("/")
+    if any(part == ".." for part in parts):
+        return None
+    norm = posixpath.normpath(cleaned)
+    if norm in ("", ".", "..") or norm.startswith(("/", "../")) or _WINDOWS_DRIVE_RE.match(norm):
+        return None
+    return norm
+
+
 def _is_safe_repo_relpath(path_str: str) -> bool:
     """Return True iff *path_str* is a clean, non-escaping POSIX repo-relative path."""
-    if not _is_clean_str(path_str):
-        return False
-    if path_str.startswith("/") or "\\" in path_str or _WINDOWS_DRIVE_RE.match(path_str):
-        return False
-    parts = path_str.split("/")
-    if any(part == ".." for part in parts):
-        return False
-    norm = posixpath.normpath(path_str)
-    if norm in ("", ".", "..") or norm.startswith(("/", "../")):
-        return False
-    return True
+    return _is_clean_str(path_str) and normalize_repo_relpath(path_str) is not None
 
 
 def _validate_str_list(
@@ -958,12 +973,19 @@ def seal_sidecar_file(
     md_findings: Sequence[MarkdownFindingDescriptor],
     category_counts: Mapping[str, int] | None = None,
     root: Path | None = None,
+    report_path: Path | None = None,
 ) -> tuple[ReviewSidecarMeta, str]:
     """Validate an unsealed sidecar against *report_sha256* and atomically stamp ``report_sha256``."""
     parent_fd, name = _open_parent_and_name_nofollow(
         sidecar_path, root=root, label="review report sidecar"
     )
+    report_name = report_path.name if report_path is not None else None
     try:
+        if fcntl is not None:
+            try:
+                fcntl.flock(parent_fd, fcntl.LOCK_EX)
+            except OSError:
+                pass
         orig_bytes, st = _read_regular_from_dirfd(
             parent_fd,
             name,
@@ -1007,6 +1029,7 @@ def seal_sidecar_file(
         if tmp_fd < 0 or not tmp_name:
             raise ReviewSidecarError(f"Failed to allocate temp file while sealing {sidecar_path}")
 
+        replaced = False
         try:
             with os.fdopen(tmp_fd, "wb") as handle:
                 os.fchmod(handle.fileno(), mode)
@@ -1028,13 +1051,37 @@ def seal_sidecar_file(
                 raise ReviewSidecarError(
                     f"Review sidecar {sidecar_path} changed concurrently during sealing; re-run --seal-sidecar"
                 )
+            if report_name is not None and report_path is not None:
+                cur_rep_bytes, _ = _read_regular_from_dirfd(
+                    parent_fd,
+                    report_name,
+                    display_path=report_path,
+                    label="review report",
+                )
+                if sha256_bytes(cur_rep_bytes) != report_sha256:
+                    raise ReviewSidecarError(
+                        f"Review report {report_path} changed concurrently during sealing; re-run --seal-sidecar"
+                    )
             os.replace(tmp_name, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            replaced = True
         except Exception:
-            try:
-                os.unlink(tmp_name, dir_fd=parent_fd)
-            except OSError:
-                pass
+            if not replaced:
+                try:
+                    os.unlink(tmp_name, dir_fd=parent_fd)
+                except OSError:
+                    pass
             raise
+        if report_name is not None and report_path is not None:
+            post_rep_bytes, _ = _read_regular_from_dirfd(
+                parent_fd,
+                report_name,
+                display_path=report_path,
+                label="review report",
+            )
+            if sha256_bytes(post_rep_bytes) != report_sha256:
+                raise ReviewSidecarError(
+                    f"Review report {report_path} changed concurrently after sealing; re-verify and re-seal"
+                )
         return parsed, sha256_bytes(payload)
     finally:
         os.close(parent_fd)

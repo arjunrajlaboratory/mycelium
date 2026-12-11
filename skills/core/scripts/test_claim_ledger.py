@@ -6808,3 +6808,78 @@ def test_structured_json_review_sidecar_codex_hardening_invariants(tmp_path: Pat
     linked_parent.symlink_to(outside_dir)
     with pytest.raises(cl.ClaimLedgerError, match="symlink|unsafe|escapes|cannot"):
         cl.ingest_review(ledger6, linked_parent / "r_ext.md", repo6)
+
+    # 8. [P1] Narrowing a sidecar's scope revokes prior clearance stamped by that same report on
+    #    now-out-of-scope claims (and blocks crystallization of those claims).
+    repo8, ledger8 = _basic_repo(tmp_path / "hard_revoke")
+    ledger8.analysis = "demo"
+    ledger8.accept_assumption("C2", "a1", accepted_by="Dr. Ada Lovelace")
+    snap8 = cl.evaluate_ledger(ledger8, repo8).full_snapshot_hash
+    rev8 = _write(
+        repo8 / ".living" / "outputs" / "reviews" / "r_narrow.md",
+        _valid_review(snapshot=snap8, findings_body="No findings.\n"),
+    )
+    _seal(
+        rev8,
+        {
+            "schema_version": rrm.SCHEMA_VERSION,
+            "report_sha256": None,
+            "snapshot": snap8,
+            "scope": {"kind": "whole_analysis", "analysis": "demo"},
+            "dispatch": {"mode": "subagents", "specialists_run": 7, "subagents_used": 5},
+            "findings": [],
+        },
+    )
+    res8a = cl.ingest_review(ledger8, rev8, repo8, clear_claims=["C1", "C2"], is_full_review=True)
+    assert set(res8a["cleared_claims"]) == {"C1", "C2"}
+    gate8a = cl.gate_crystallize(ledger8, repo8, ["C2"])
+    assert any(item["claim_id"] == "C2" for item in gate8a["allowed"]) and gate8a["blocked"] == []
+    # Now narrow the SAME report's sidecar to focus only on C1 -> C2 clearance must be revoked!
+    _seal(
+        rev8,
+        {
+            "schema_version": rrm.SCHEMA_VERSION,
+            "report_sha256": None,
+            "snapshot": snap8,
+            "scope": {"kind": "scoped", "analysis": "demo", "focus_claims": ["C1"]},
+            "dispatch": {"mode": "subagents", "specialists_run": 7, "subagents_used": 5},
+            "findings": [],
+        },
+    )
+    cl.ingest_review(ledger8, rev8, repo8, clear_claims=["C1"])
+    assert ledger8.get_claim("C2").cleared_hash is None
+    gate8b = cl.gate_crystallize(ledger8, repo8, ["C2"])
+    assert gate8b["allowed"] == [] and any(item["claim_id"] == "C2" for item in gate8b["blocked"])
+
+    # 9. [P2] Re-ingesting an already-known digest still supersedes older same-path records,
+    #    and .//analysis/demo/02_site.py matches C2 consistently with schema validation.
+    rev_rel8 = rev8.relative_to(repo8).as_posix()
+    ledger8.ingested_reviews["sha256:" + "0" * 64] = {
+        "report": rev_rel8,
+        "ingested_at": "2026-12-11T00:00:00Z",
+        "evidence_hashes": {},
+        "dispatched_subagents": True,
+        "covered_claims": ["C1", "C2", "C3"],
+    }
+    cl.ingest_review(ledger8, rev8, repo8, clear_claims=["C1"])
+    assert ("sha256:" + "0" * 64) not in ledger8.ingested_reviews
+
+    _seal(
+        rev8,
+        {
+            "schema_version": rrm.SCHEMA_VERSION,
+            "report_sha256": None,
+            "snapshot": snap8,
+            "scope": {"kind": "scoped", "analysis": "demo", "focus_paths": [".//analysis/demo/02_site.py"]},
+            "dispatch": {"mode": "subagents", "specialists_run": 7, "subagents_used": 5},
+            "findings": [],
+        },
+    )
+    res8c = cl.ingest_review(ledger8, rev8, repo8, clear_claims=["C2"])
+    # C1 was also revoked because rev8 no longer focuses on C1, so C2 sees upstream_open:C1 (not out_of_scope)!
+    assert ledger8.get_claim("C1").cleared_hash is None
+    assert any(
+        s["claim_id"] == "C2" and "upstream_open:C1" in s["reason"]
+        for s in res8c["clear_skipped"]
+    ), res8c["clear_skipped"]
+    assert "C2" in ledger8.ingested_reviews[res8c["review_hash"]]["covered_claims"]

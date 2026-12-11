@@ -4105,23 +4105,8 @@ def _scope_targets_ledger_analysis(
 
 
 def _normalize_repo_relpath(raw: str) -> str | None:
-    """Normalize a clean repo-relative POSIX path, rejecting absolute or escaping paths."""
-    cleaned = raw.strip()
-    if not cleaned or "\x00" in cleaned or "\\" in cleaned or cleaned.startswith("/"):
-        return None
-    if len(cleaned) >= 2 and cleaned[1] == ":" and cleaned[0].isalpha():
-        return None
-    while cleaned.startswith("./"):
-        cleaned = cleaned[2:]
-    if not cleaned:
-        return None
-    parts = cleaned.split("/")
-    if any(part == ".." for part in parts):
-        return None
-    norm = posixpath.normpath(cleaned)
-    if norm in ("", ".", "..") or norm.startswith(("/", "../")):
-        return None
-    return norm
+    """Normalize a clean repo-relative POSIX path via the shared review sidecar path helper."""
+    return review_report_meta.normalize_repo_relpath(raw)
 
 
 def _extract_scope_focus_claims(
@@ -6198,6 +6183,31 @@ def ingest_review(
             return "out_of_scope:not_in_focus"
         return None
 
+    # If a sidecar's scope was narrowed (or changed to diff / wrong_analysis), revoke any prior
+    # clearance that this exact review report previously stamped on now-out-of-scope claims.
+    if report_meta.sidecar is not None:
+        revoked_any = False
+        for claim_obj in ledger.claims:
+            if (
+                claim_obj.cleared_by_review == rev_rel
+                and _sidecar_claim_scope_error(claim_obj.id) is not None
+            ):
+                claim_obj.cleared_hash = None
+                claim_obj.cleared_at = None
+                claim_obj.cleared_by_review = None
+                claim_obj.cleared_by_review_hash = None
+                revoked_any = True
+        if revoked_any:
+            _evict_vf_cache()
+            ev_cur = evaluate_ledger(
+                ledger,
+                root_abs,
+                _file_cache=file_cache,
+                _report_cache=report_cache,
+                _include_advisories=False,
+                _provenance_result=prov_cache,
+            )
+
     prior_clear_state: dict[str, tuple[str | None, str | None, str | None, str | None]] = {}
     for cid in ev_cur.topo_order:
         if cid not in clear_set:
@@ -6428,16 +6438,17 @@ def ingest_review(
             if report_meta.sidecar is not None and report_meta.sidecar.scope.cleared_claims:
                 covered_now -= set(report_meta.sidecar.scope.cleared_claims)
 
-    if prior_review is None:
-        # Supersede any prior ingested_reviews records for this same report path so editing a
-        # review or correcting its sidecar (e.g. subagents -> inline) cannot leave ghost credit.
-        stale_keys = [
-            h for h, rec in ledger.ingested_reviews.items()
-            if h != rev_hash and rec.get("report") == rev_rel
-        ]
-        for stale_h in stale_keys:
-            ledger.ingested_reviews.pop(stale_h, None)
-        if not full_recorded and ledger.last_full_review_report == rev_rel:
+    # Unconditionally supersede any prior ingested_reviews records for this same report path
+    # (even when re-ingesting an already-known digest) so correcting or reverting a review/sidecar
+    # cannot leave ghost independent-review credit from another digest of the same file.
+    stale_keys = [
+        h for h, rec in ledger.ingested_reviews.items()
+        if h != rev_hash and rec.get("report") == rev_rel
+    ]
+    for stale_h in stale_keys:
+        ledger.ingested_reviews.pop(stale_h, None)
+    if not full_recorded and ledger.last_full_review_report == rev_rel:
+        if prior_review is None or prior_review.get("full_snapshot_hash") != ledger.last_full_review_hash:
             ledger.last_full_review_at = None
             ledger.last_full_review_report = None
             ledger.last_full_review_hash = None

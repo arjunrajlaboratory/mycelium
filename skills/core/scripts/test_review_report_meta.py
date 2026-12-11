@@ -316,13 +316,30 @@ def test_cross_field_schema_contradictions_rejected(tmp_path: Path) -> None:
     _, errs10 = rrm.validate_sidecar_data(d10, report_sha256=rep_sha, md_findings=md_f)
     assert any("requires at least one entry" in e for e in errs10), errs10
 
-    for bad_path in ("../analysis/demo/run.py", "/etc/passwd", "analysis\\demo\\run.py", "."):
+    for bad_path in ("../analysis/demo/run.py", "/etc/passwd", "analysis\\demo\\run.py", ".", "./C:/demo/run.py"):
         d_fp = _valid_sidecar_dict(
             report_sha256=rep_sha,
             scope={"kind": "scoped", "analysis": "demo", "focus_paths": [bad_path]},
         )
         _, errs_fp = rrm.validate_sidecar_data(d_fp, report_sha256=rep_sha, md_findings=md_f)
         assert any("focus_paths" in e for e in errs_fp), (bad_path, errs_fp)
+
+    # .//analysis/demo/run.py normalizes cleanly and identically via normalize_repo_relpath.
+    assert rrm.normalize_repo_relpath(".//analysis/demo/run.py") == "analysis/demo/run.py"
+    assert rrm.normalize_repo_relpath("./C:/demo/run.py") is None
+
+
+def test_bare_filename_in_cwd_validates_and_seals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    report = Path("review.md")
+    report.write_text(_sample_report(), encoding="utf-8")
+    sidecar = rrm.sidecar_path_for(report)
+    sidecar.write_text(json.dumps(_valid_sidecar_dict(report_sha256=None), indent=2), encoding="utf-8")
+    dig, errs = vrr.seal_report_sidecar(report)
+    assert errs == [] and dig is not None
+    assert vrr.validate_report(report, require_sidecar=True) == []
 
 
 def test_symlinked_or_missing_required_sidecar_fails_closed(tmp_path: Path) -> None:
