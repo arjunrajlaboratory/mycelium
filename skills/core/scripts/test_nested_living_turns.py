@@ -482,3 +482,29 @@ def test_a_compact_outside_the_subproject_drops_the_scope(tmp_path, host, in_fol
     stop = session.stop()
     assert _blocked(stop), stop.stdout
     assert "sibling.py" in stop.stdout
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+@pytest.mark.parametrize("hook", ["start", "stop"])
+def test_a_refused_hook_outside_the_subproject_still_drops_the_scope(
+    tmp_path, host, in_folder, hook
+):
+    repo = _repo(tmp_path)
+    session = Session(repo, host, in_folder, "refused-here")
+    session.start()
+    assert (session.run_dir / "session-scope.txt").exists()
+    # A link in the root's notes folder makes the hooks refuse to run.
+    learnings = repo / ".living" / "learnings.md"
+    saved = learnings.read_text()
+    learnings.unlink()
+    learnings.symlink_to(tmp_path / "elsewhere.md")
+    _move(session, repo)
+    if hook == "start":
+        session.run("mycelium-health.sh",
+                    {"source": "compact", "hook_event_name": "SessionStart"})
+    else:
+        session.run("mycelium-stop-check.sh",
+                    {"hook_event_name": "Stop", "stop_hook_active": False})
+    learnings.unlink()
+    learnings.write_text(saved)
+    assert not (session.run_dir / "session-scope.txt").exists()

@@ -965,7 +965,8 @@ mycelium__no_linked_component() {
   while [[ -n "$rest" ]]; do
     part="${rest%%/*}"
     [[ "$rest" == */* ]] && rest="${rest#*/}" || rest=""
-    [[ -n "$part" ]] || continue
+    [[ -n "$part" && "$part" != . ]] || continue
+    [[ "$part" != .. ]] || return 1
     path="$path/$part"
     [[ -d "$path" && ! -L "$path" ]] || return 1
   done
@@ -979,11 +980,18 @@ mycelium_drop_scope_outside() {
   local repo="" here="" rel="" root="" roots="" inside=false
   local line="" other="" host="" sid="${HOST_SESSION_ID:-}" sibling=""
   local own=false
-  # This checkout's file, only when STATE_DIR is this session's own run
-  # directory (a checkout where the session has no state yet has none).
+  # This checkout's file: in STATE_DIR when it is this session's own run
+  # directory, or, before the state runner has run (an early check), in the
+  # run directory a relative or default state folder gives.
   [[ "${MYCELIUM_SESSION_SCOPED:-false}" == true && -n "${STATE_DIR:-}" \
     && "$STATE_DIR" != "${MYCELIUM_SHARED_STATE_DIR:-}" ]] && own=true
   repo=$(cd "$repo_root" 2>/dev/null && pwd -P) || repo=""
+  if [[ "$own" != true && -z "${STATE_DIR:-}" && -n "$repo" && "$override" != /* ]] \
+    && mycelium_valid_session_id "$sid" \
+    && mycelium__no_linked_component "$repo" "${override:-.mycelium}/run/$(mycelium_hook_host)/$sid"; then
+    file="$repo/${override:-.mycelium}/run/$(mycelium_hook_host)/$sid/session-scope.txt"
+    own=true
+  fi
   if [[ "$own" == true && -f "$file" && ! -L "$file" ]]; then
     # Read once: a concurrent Stop may remove the file meanwhile.
     roots=$(cat "$file" 2>/dev/null) || roots=""

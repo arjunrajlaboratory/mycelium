@@ -1637,8 +1637,13 @@ def write_snapshot(
         # Written only for a session that starts in a subproject; no file
         # means the whole repository.
         roots = _session_scope_from_anchors(repo_root, session_dirs)
+        text = "".join(f"{root}\n" for root in roots)
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError:
+            roots = []  # a name the hooks cannot read back: no scope
         if roots:
-            _write_text(scope_output, "".join(f"{root}\n" for root in roots))
+            _write_text(scope_output, text)
         else:
             try:
                 scope_output.unlink()
@@ -1879,13 +1884,6 @@ def collect_changes(
         baseline_files = baseline.get("files", {}) if baseline else {}
         if not isinstance(baseline_files, dict):
             baseline_files = {}
-        # The old path of a rename already staged at the snapshot was absent
-        # then (git lists a commit of that rename by both paths).
-        staged_away = {
-            entry["previous_path"]: {"stat": None}
-            for entry in baseline_files.values()
-            if isinstance(entry, dict) and isinstance(entry.get("previous_path"), str)
-        }
         changed.update(
             path
             for path in committed
@@ -1893,9 +1891,7 @@ def collect_changes(
             and (
                 path in changed
                 or comparator is None
-                or not comparator.keeps_baseline_bytes(
-                    path, baseline_files.get(path, staged_away.get(path))
-                )
+                or not comparator.keeps_baseline_bytes(path, baseline_files.get(path))
             )
         )
     except GitFailed as exc:

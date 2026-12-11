@@ -566,24 +566,6 @@ def test_scope_uses_the_folder_spelling_git_reports(tmp_path: Path) -> None:
     assert sfc._in_scope(f"{composed}/x.py", (decomposed,))
 
 
-def test_committing_a_rename_staged_before_the_session_is_not_its_work(
-    tmp_path: Path,
-) -> None:
-    repo = _repo(tmp_path)
-    (repo / "sub" / "model.py").write_text("m = 1\n")
-    _git(repo, "add", "sub/model.py")
-    _git(repo, "commit", "-q", "-m", "model")
-    _git(repo, "mv", "sub/model.py", "other/model.py")
-    baseline = sfc.build_snapshot(repo)
-    _git(repo, "commit", "-q", "-m", "move")
-    assert sfc.collect_changes(repo, baseline) == []
-    assert _collect_scoped(repo, baseline, ("sub",)) == []
-    # A rename the session makes still counts by both paths.
-    _git(repo, "mv", "other/model.py", "sub/model2.py")
-    _git(repo, "commit", "-q", "-m", "back")
-    assert sfc.collect_changes(repo, baseline) == ["other/model.py", "sub/model2.py"]
-
-
 def _collect_scoped(repo: Path, baseline: dict, scope: tuple[str, ...]) -> list[str]:
     return sfc.collect_changes(repo, baseline, scope_roots=scope)
 
