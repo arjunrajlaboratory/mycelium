@@ -219,6 +219,22 @@ unreviewed or invalidated conclusions are not silently promoted into
 unchanged and are prompted once when starting a multi-conclusion analysis,
 report, or findings crystallization.
 
+**Claude Science (Claude Code only).** Anthropic's Claude Science plugins
+for Claude Code come in two kinds. The domain plugins (`sci-bio-*`,
+`sci-chem-*`, `sci-biochem-*`) add skills for particular databases and
+methods, and Mycelium leaves them alone. The core plugin,
+`claude-science@claudeai-claude-science`, does not fit a Mycelium project. It runs analysis in its own cells and tells the agent to keep
+analysis out of the shell, while Mycelium's hooks, lineage record and Stop
+check see only shell commands and file edits. Work done in cells is therefore
+missing from Mycelium's record, and both tools use `analysis/<name>/`. We
+strongly recommend turning the core plugin off in Mycelium projects. When
+setup, an analysis, or a session that has the plugin loaded finds it enabled,
+Mycelium explains this and asks once.
+On yes it turns the plugin off for that project only, so it stays on in your
+other projects. The answer is recorded in `.living/claude-science.json`; see
+[`claude-science.md`](skills/core/references/claude-science.md) for the
+reasons, the command, and what has and has not been tested.
+
 **Codex hook approval:** if you did not approve the plugin hooks during
 installation, trust all thirteen Mycelium command hooks now with the four steps
 under "Approve after the first start" above, and confirm with `hooks/list`.
