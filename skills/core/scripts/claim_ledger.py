@@ -142,7 +142,7 @@ _PROSE_FIELD_KEYS = frozenset({
     "notes",
     "context",
 })
-_BLOCKING_TOKEN_RE = re.compile(r"^([A-Za-z]+(?:-[A-Za-z]+)*)[.,;!?]?$")
+_BLOCKING_TOKEN_RE = re.compile(r"^([A-Za-z]+(?:-[A-Za-z]+)*)(.*)$")
 _SNAPSHOT_HASH_RE = re.compile(
     r"^(sha256:[0-9a-f]{64})(?:[.,;!?]?|[ \t]+\([^)]*\)[.,;!?]?)$",
     re.IGNORECASE,
@@ -150,6 +150,7 @@ _SNAPSHOT_HASH_RE = re.compile(
 _SNAPSHOT_HASH_FULL_RE = re.compile(r"sha256:[0-9a-f]{64}", re.IGNORECASE)
 _TRAILING_PUNCT_RE = re.compile(r"^[ \t]*[.,;!?]?$")
 _SNAPSHOT_REST_RE = re.compile(r"^(?:[ \t]*[.,;!?]?|[ \t]+\([^)]*\)[.,;!?]?)$")
+_TABLE_DELIM_CELL_RE = re.compile(r"^:?-{1,}:?$")
 _SOFT_WRAP_STOP_RE = re.compile(r"^(?:[#|>]|```|~~~|(?:[-*+]|\d+[.)])[ \t]+)")
 _SCOPED_SCOPE_RE = re.compile(
     r"(?:^|[;.,(\s])(?:focus|cleared)\s*:|\b--focus\b|"
@@ -3980,9 +3981,66 @@ def _mark_indented_code_lines(tagged_lines: Sequence[tuple[str, bool]]) -> set[i
     return indented_code
 
 
+def _is_gfm_table_delimiter(line: str) -> bool:
+    stripped = line.strip()
+    if "|" not in stripped:
+        return False
+    inner = stripped
+    if inner.startswith("|"):
+        inner = inner[1:]
+    if inner.endswith("|"):
+        inner = inner[:-1]
+    cells = [c.strip() for c in inner.split("|")]
+    return bool(cells) and all(_TABLE_DELIM_CELL_RE.fullmatch(c) for c in cells)
+
+
+def _mark_markdown_table_lines(
+    tagged_lines: Sequence[tuple[str, bool]],
+    indented_code: set[int],
+) -> set[int]:
+    """Identify GFM Markdown table lines (with or without outer pipes) via delimiter rows."""
+    table_lines: set[int] = set()
+    n = len(tagged_lines)
+    idx = 0
+    while idx < n:
+        line, is_fenced = tagged_lines[idx]
+        if is_fenced or idx in indented_code:
+            idx += 1
+            continue
+        if (
+            idx > 0
+            and _is_gfm_table_delimiter(line)
+            and not tagged_lines[idx - 1][1]
+            and (idx - 1) not in indented_code
+            and "|" in tagged_lines[idx - 1][0]
+            and tagged_lines[idx - 1][0].strip()
+        ):
+            table_lines.add(idx - 1)
+            table_lines.add(idx)
+            j = idx + 1
+            while j < n:
+                row, row_fenced = tagged_lines[j]
+                row_stripped = row.strip()
+                if (
+                    row_fenced
+                    or j in indented_code
+                    or not row_stripped
+                    or row_stripped.startswith(("#", ">"))
+                    or "|" not in row_stripped
+                ):
+                    break
+                table_lines.add(j)
+                j += 1
+            idx = j
+            continue
+        idx += 1
+    return table_lines
+
+
 def _paragraph_code_span_map(
     tagged_lines: Sequence[tuple[str, bool]],
     indented_code: set[int],
+    table_lines: set[int],
 ) -> tuple[set[int], dict[int, list[tuple[int, int]]]]:
     """Scan CommonMark inline code spans within each Markdown block.
 
@@ -4028,7 +4086,7 @@ def _paragraph_code_span_map(
             _flush_para(para)
             para = []
             continue
-        if stripped.startswith("|"):
+        if stripped.startswith("|") or idx in table_lines:
             _flush_para(para)
             _flush_para([idx])
             para = []
@@ -4100,7 +4158,8 @@ def _iter_metadata_fields(
     tag_re = _HEADER_TAG_PREFIX_RE if include_header_fields else _LEDGER_TAG_PREFIX_RE
     n_lines = len(tagged_lines)
     indented_code = _mark_indented_code_lines(tagged_lines)
-    lines_in_span, line_masked = _paragraph_code_span_map(tagged_lines, indented_code)
+    table_lines = _mark_markdown_table_lines(tagged_lines, indented_code)
+    lines_in_span, line_masked = _paragraph_code_span_map(tagged_lines, indented_code, table_lines)
     for idx, (line, is_fenced) in enumerate(tagged_lines):
         if is_fenced or idx in indented_code or idx in lines_in_span:
             continue
@@ -4110,8 +4169,9 @@ def _iter_metadata_fields(
             continue
         stripped_spans = _shift_spans(line_masked.get(idx, ()), lead_ws, len(stripped))
 
-        # 1. Markdown table row: recognized in report headers only (never finding evidence tables).
-        if stripped.startswith("|"):
+        # 1. Markdown table row (with or without outer pipes): recognized in report headers
+        #    for snapshot extraction only (never finding evidence tables, Scope, or Sub-agents).
+        if stripped.startswith("|") or idx in table_lines:
             if not include_header_fields:
                 continue
             for cell in _split_unquoted(stripped, frozenset({"|"}), masked_spans=stripped_spans):
@@ -4135,9 +4195,9 @@ def _iter_metadata_fields(
                 else:
                     cell_segs = [cell]
                 for seg in cell_segs:
-                    m = tag_re.match(seg)
-                    if m:
-                        yield (_normalize_ledger_tag_key(m.group(1)), m.group(2).strip())
+                    m = _LEDGER_TAG_PREFIX_RE.match(seg)
+                    if m and _normalize_ledger_tag_key(m.group(1)) == "snapshot":
+                        yield ("snapshot", m.group(2).strip())
             continue
 
         # 2. Metadata / list-item line.
@@ -4311,7 +4371,8 @@ def _parse_declared_claims(raw: str) -> list[str]:
 
 
 def _parse_blocking_value(raw: str) -> str | None:
-    """Parse a complete ``**Blocking**:`` / ``**Type**:`` value, rejecting trailing prose or dangling backticks."""
+    """Parse a ``**Blocking**:`` / ``**Type**:`` value, rejecting dangling backticks and
+    uncertain non-blocking prose while allowing parenthetical rationale after affirmative yes."""
     text = raw.strip()
     if not text:
         return None
@@ -4319,20 +4380,20 @@ def _parse_blocking_value(raw: str) -> str | None:
     if _has_unbalanced_backtick(text, spans):
         return None
     token: str | None = None
+    rest = ""
     if spans and spans[0][0] == 0:
         _, span_end, inner_start, inner_end = spans[0]
         rest = text[span_end:]
-        if not _TRAILING_PUNCT_RE.fullmatch(rest):
-            return None
         token = text[inner_start:inner_end].strip().lower()
     else:
         m = _BLOCKING_TOKEN_RE.match(text)
         if m:
             token = m.group(1).lower()
+            rest = m.group(2)
     if token in ("yes", "true", "epistemic", "blocking"):
-        return "epistemic"
+        return "epistemic" if _SNAPSHOT_REST_RE.fullmatch(rest) else None
     if token in ("no", "false", "hygiene", "todo", "nonblocking", "non-blocking"):
-        return "hygiene"
+        return "hygiene" if _TRAILING_PUNCT_RE.fullmatch(rest) else None
     return None
 
 

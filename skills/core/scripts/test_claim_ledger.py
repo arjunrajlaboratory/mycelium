@@ -4690,3 +4690,72 @@ def test_codex_r3_block_boundaries_indented_code_scope_strip_backtick_comma_and_
     res11 = cl.ingest_review(ledger11, rev11, repo11, is_full_review=True)
     assert res11["full_review_recorded"] is False, res11
     assert res11["full_review_skipped"] is not None
+
+    # 11. GFM evidence table without outer pipes containing '**Claims**: C2 | **Blocking**: yes'
+    #     must be skipped so the real **Claims:** C1 below wins.
+    repo12, ledger12 = _basic_repo(tmp_path / "r6_gfm_ev_table")
+    snap12 = cl.evaluate_ledger(ledger12, repo12).full_snapshot_hash
+    rev12 = _write(
+        repo12 / ".living" / "outputs" / "reviews" / "r6_ev.md",
+        _valid_review(
+            snapshot=snap12,
+            findings_body=(
+                "### Statistics & causal inference\n"
+                "#### Major\n"
+                "##### F1. GFM evidence table without outer pipes\n"
+                "Column A | Column B\n"
+                "--- | ---\n"
+                "**Claims**: C2 | **Blocking**: yes\n\n"
+                "**Claims:** C1\n"
+            ),
+            tally_overrides={"Statistics & causal inference": (1, 0)},
+        ),
+    )
+    sum12 = cl.ingest_review(ledger12, rev12, repo12, clear_claims=["C1"])
+    assert "C1" not in sum12["cleared_claims"]
+    assert cl.parse_review_report(rev12, repo12)[0].declared_claims == ["C1"]
+
+    # 12. Header GFM table without outer pipes still supplies **Claim ledger snapshot:**,
+    #     while header table rows NEVER supply **Sub-agents run**: to certify --full.
+    repo13, ledger13 = _basic_repo(tmp_path / "r6_hdr_gfm_table")
+    snap13 = cl.evaluate_ledger(ledger13, repo13).full_snapshot_hash
+    rev13_ok = _write(
+        repo13 / ".living" / "outputs" / "reviews" / "r6_hdr_tbl.md",
+        _valid_review(snapshot=snap13).replace(
+            f"**Claim ledger snapshot:** {snap13}",
+            f"\nReview metadata | Source\n--- | ---\n**Claim ledger snapshot:** {snap13} | Captured by plan-review\n",
+        ),
+    )
+    sum13_ok = cl.ingest_review(ledger13, rev13_ok, repo13, clear_claims=["C1"])
+    assert "C1" in sum13_ok["cleared_claims"]
+
+    rev13_skip_tbl = _write(
+        repo13 / ".living" / "outputs" / "reviews" / "r6_sub_tbl.md",
+        _valid_review(snapshot=snap13).replace(
+            "**Sub-agents run**: 7 specialists in 5 sub-agents",
+            "| **Sub-agents run**: 7 specialists in 5 sub-agents | **Specialists skipped**: statistics (timeout) |",
+        ),
+    )
+    res13_skip = cl.ingest_review(ledger13, rev13_skip_tbl, repo13, is_full_review=True)
+    assert res13_skip["full_review_recorded"] is False, res13_skip
+
+    # 13. Parenthetical explanation after '**Blocking:** yes (...)' preserves epistemic blocking.
+    repo14, ledger14 = _basic_repo(tmp_path / "r6_blocking_paren")
+    snap14 = cl.evaluate_ledger(ledger14, repo14).full_snapshot_hash
+    rev14 = _write(
+        repo14 / ".living" / "outputs" / "reviews" / "r6_paren.md",
+        _valid_review(
+            snapshot=snap14,
+            findings_body=(
+                "### Code quality\n"
+                "#### Minor\n"
+                "##### F1. Blocking minor with parenthetical rationale\n"
+                "**Claims:** C1\n"
+                "**Blocking:** yes (the coverage claim depends on the table)\n"
+            ),
+            tally_overrides={"Code quality": (0, 1)},
+        ),
+    )
+    sum14 = cl.ingest_review(ledger14, rev14, repo14, clear_claims=["C1"])
+    assert "C1" not in sum14["cleared_claims"]
+    assert cl.parse_review_report(rev14, repo14)[0].declared_kind == "epistemic"
