@@ -212,6 +212,79 @@ def test_unavailable_subproject_notes_do_not_satisfy_stop(
     assert not _blocked(session.stop())
 
 
+def _scoped_session(tmp_path: Path, host: str, in_folder: bool, scope: str):
+    repo = _repo(tmp_path)
+    session = Session(repo, host, in_folder, f"{scope}-session")
+    if scope == "root":
+        session.folder = repo
+        session.hook_cwd = repo
+    return repo, session
+
+
+def _shell_edit_blocks(session: Session, repo: Path) -> None:
+    """A later turn's shell-only edit (no hook) still owes its own note."""
+    work = repo / "sub" / "work.py"
+    work.write_text(work.read_text() + "x += 1\n")
+    stop = session.stop()
+    assert _blocked(stop), stop.stdout
+    assert "work.py" in json.loads(stop.stdout)["reason"]
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+@pytest.mark.parametrize("scope", ["sub", "root"])
+def test_a_note_in_a_turn_without_work_never_counts_for_later_work(
+    tmp_path, host, in_folder, scope
+):
+    # The transaction SessionStart opened accepts a turn whose only change
+    # is a note; the baseline it carries must already contain that note.
+    repo, session = _scoped_session(tmp_path, host, in_folder, scope)
+    session.start()
+    _note(repo / ".living", "a lesson recorded on its own")
+    assert not _blocked(session.stop())
+
+    _shell_edit_blocks(session, repo)
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+@pytest.mark.parametrize("scope", ["sub", "root"])
+def test_a_note_beside_a_recorded_read_never_counts_for_later_work(
+    tmp_path, host, in_folder, scope
+):
+    # An inline read is lineage, not work: the turn accepts without owing a
+    # note, so the note it wrote anyway must not carry into the next turn.
+    repo, session = _scoped_session(tmp_path, host, in_folder, scope)
+    data = repo / "data.csv"
+    data.write_text("a,b\n1,2\n")
+    session.start()
+    payload = {"tool_name": "Bash", "hook_event_name": "PostToolUse",
+               "tool_input": {"command": f"wc -l {data}"},
+               "tool_response": {"exit_code": 0}}
+    for hook in ("mycelium-post-action.sh", "mycelium-data-tracker.sh"):
+        assert session.run(hook, payload).returncode == 0
+    _note(repo / ".living", "what the read showed")
+    assert not _blocked(session.stop())
+
+    _shell_edit_blocks(session, repo)
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+@pytest.mark.parametrize("scope", ["sub", "root"])
+def test_a_note_beside_another_process_change_never_counts_for_later_work(
+    tmp_path, host, in_folder, scope
+):
+    # A no-hook turn that wrote a note while another process changed a
+    # sibling folder reopens a transaction; the baseline its acceptance
+    # carries must contain the note too.
+    repo, session = _scoped_session(tmp_path, host, in_folder, scope)
+    session.start()
+    assert not _blocked(session.stop())
+    (repo / "other" / "data.txt").write_text("from another process\n")
+    _note(repo / ".living", "a lesson recorded on its own")
+    session.stop()
+
+    _shell_edit_blocks(session, repo)
+
+
 @pytest.mark.parametrize("host,in_folder", HOSTS)
 def test_readonly_subproject_session_ignores_sibling_subproject_changes(
     tmp_path, host, in_folder

@@ -4,6 +4,36 @@ Read this before changing Mycelium itself. These patterns were extracted from
 cross-host migration work and repeated review rounds; each one is a defect class
 to audit, not a claim that every nearby construct is wrong.
 
+## Index by risk family
+
+Do not read all of the patterns before every change. Classify the change with
+the design gate in [`risk-families.md`](risk-families.md), then read in full
+the patterns listed for each family the change touches. Read the whole file
+only for a release or for a review of a broad branch. Every pattern belongs to
+exactly one family here; `test_develop_risk_families.py` fails when a new
+pattern is added without a family.
+
+- **A. Imitated grammar**: 5, 13, 15, 18, 21, 26, 29, 33, 36, 41, 43.
+  Code predicts what a shell, interpreter, runner, or markup parser will do,
+  and each divergence becomes a bug.
+- **B. Unproven pass**: 8, 16, 37, 39, 40, 45, 52, 54, 55.
+  Missing, partial, stale, or unreadable evidence is counted as success, or a
+  failure goes silent.
+- **C. Path identity**: 14, 17, 24, 25, 50, 51.
+  One file or checkout is reached under different names, or the wrong root is
+  resolved.
+- **D. State ordering**: 2, 2a, 6, 7, 9, 12, 19, 28, 30, 32, 44, 49, 53.
+  Durable state is published, cleaned, or claimed before the side effect it
+  describes succeeds.
+- **E. Drifted copies**: 3, 20, 22, 31, 38, 47, 48.
+  One rule, format, or contract lives in several places that stop agreeing.
+- **F. Host and platform**: 1, 4, 10, 11, 23, 34, 35, 46, 56.
+  Behaviour differs between hosts, platforms, or the source and the installed
+  build.
+- **G. Unbounded work**: 27, 42.
+  A hook does work that grows with the repository or input without a
+  deadline.
+
 ## 1. Source checkout is not the installed artifact
 
 **Failure:** A real-host smoke passes or fails against an older plugin cache
@@ -1048,7 +1078,10 @@ enforce it; record a script that deleted itself as a skip, never an event
 once; put U+2028 in a skipped command and require one intact record. Reopen
 after a long idle and require a resume to keep the transaction (accounting
 time is not the liveness clock), and require a `.living`-only turn to refresh
-the carried baseline so its note cannot excuse later work.
+the carried baseline so its note cannot excuse later work. Require the same
+of a transaction that accepts with no project work (a first turn that only
+wrote a note, or one beside an inline read): a baseline is carried unchanged
+only when nothing at all changed against it.
 Accept a working turn and require its log byte-identical while the next turn
 gets a second log. Race parallel hooks through a reopen (one transaction),
 keep another live root byte-identical, refuse a symlinked run tree, and require

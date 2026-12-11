@@ -206,6 +206,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Develop skill: design gate, review stopping rule, and supporting tools
+  (`skills/develop`, `skills/codex-review`, `tools/`, `mycelium_guards.py`).**
+  Maintainer-facing; Mycelium projects are unaffected.
+  - The develop skill classifies each change into seven risk families
+    (`references/risk-families.md`) and requires written design decisions
+    before code: the adversary and supported grammar for imitated tools, the
+    result for absent or stale evidence, the canonical home of each rule. The
+    regression patterns gain an index by family, so an agent reads the
+    relevant patterns instead of all 56.
+  - New workflow steps: an adversarial fresh-context review before external
+    review, a review-round table with a stopping rule (two rounds in the same
+    family and module, or a finding caused by the last fix, sends the change
+    back to the design gate), and a definition of "ready" that requires
+    observed exit statuses, green CI on the head commit, and a live host run
+    for host-boundary changes.
+  - `codex-review` sweeps the flagged input's class, not only other sites of
+    the same mistake, and stops patching when rounds do not converge.
+  - `tools/corpus_flip_check.py` runs each kept reviewer input through the
+    base and candidate versions of a classifier and lists every changed
+    answer, including hangs, crashes, and inputs the branch deleted. It fails
+    closed: a corpus is clean only when both versions answered every input.
+    `skills/core/scripts/testdata/corpora/` holds the corpora, seeded with 59
+    inputs for the lineage detector's `is_analysis`.
+  - `tools/develop_lint.py` flags, in lines a branch adds, paths compared as
+    text, new local atomic writers, and rule sentences copied between skill
+    documents.
+  - `skills/core/scripts/mycelium_guards.py` adds a three-way `Verdict` that
+    cannot be used as a bool, `same_file` and `is_within` by device and inode
+    (`is_within` answers only for paths that exist as written), and a shared
+    `Deadline` for hooks.
+
 - **Declared-step DAG verification, dependency sync, blast radius & workflow
   coverage (`claim_declared_dag.py`, `claim_provenance_verifier.py`,
   `claim_ledger.py`, `claim-ledger.md`).** Extends the claim ledger over
@@ -646,6 +677,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   guessed column names.
 
 ### Fixed
+
+- **A note written in a turn with no project work no longer excuses the next
+  turn's work.** When Stop accepted a transaction in which no project file
+  changed (a first turn that only wrote a `.living/` note, or one whose only
+  other record was an inline read) it carried that transaction's baseline,
+  from before the note, to the next turn as if nothing had changed. The note
+  then still differed from that baseline, so a shell-only edit in the next
+  turn (no hook) counted it as its reflection and Stop accepted silently.
+  Stop now keeps a baseline only when its comparison found no changed file at
+  all; any other turn, a notes-only one included, leaves the next turn a
+  fresh snapshot (Claude Code and Codex). For a session scoped to a
+  subproject, the notes folders Stop accepts as its reflection (the
+  repository root's, and those on the session's path) count as changes in
+  that comparison, so a note written to the root's `.living/` is not missed.
 
 - **Stop no longer blocks forever when `.living/` is not updated.** Only a
   `.living/` update lifted the ".living/ not updated" block, so an agent the
