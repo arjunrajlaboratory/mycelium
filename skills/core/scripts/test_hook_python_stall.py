@@ -177,7 +177,9 @@ def test_hook_gives_up_on_a_python3_that_never_starts(tmp_path, shell, label):
     before = _state_files(repo)
     result, elapsed = _run([shell, str(HOOKS / hook)], payload, env, repo)
     assert elapsed < LIMIT + SLACK, (label, elapsed, result.stderr)
-    assert result.returncode == 0, (label, result.stderr)
+    # The lineage phase fails instead, so the Stop that runs it blocks and
+    # keeps the raw events (test_stalled_lineage_phase_blocks_stop_...).
+    assert result.returncode == (1 if label == "lineage Stop" else 0), (label, result.stderr)
     # One bounded start, never a second try.
     assert _launches(log) == 1, label
     _assert_no_strays(log)
@@ -345,3 +347,94 @@ def test_active_recall_on_claude_starts_no_extra_python(tmp_path):
     result, _ = _run([str(HOOKS / hook)], payload, env, repo)
     assert result.returncode == 0, result.stderr
     assert _launches(log) == 1
+
+
+def test_stalled_lineage_phase_blocks_stop_and_keeps_the_events(tmp_path):
+    # Stop runs the lineage phase and reads exit 0 as "consolidated", then
+    # deletes the raw events. When only that phase's start stalls (a python3
+    # that is slow now and then), it must fail as a python3 that fails at once
+    # does there, so Stop blocks and keeps the events.
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / ".living").mkdir()
+    for name in ("learnings.md", "decisions.md", "conventions.md"):
+        (repo / ".living" / name).write_text(f"# {name}\n")
+    (repo / "analysis.py").write_text("import pandas as pd\npd.read_csv('input.csv')\n")
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    (shim / "python3").write_text(
+        "#!/bin/sh\n"
+        "if [ -n \"$STALL_LINEAGE\" ] && ps -o command= -p $PPID | grep -q lineage-stop; then\n"
+        "  exec /bin/sleep 20\n"
+        "fi\n"
+        f"exec {sys.executable!r} \"$@\"\n"
+    )
+    (shim / "python3").chmod(0o755)
+    env = _env(tmp_path, shim / "python3")
+    env["MYCELIUM_HOOK_HOST"] = "claude"
+    base = {"cwd": str(repo), "session_id": "s1"}
+    for hook in ("mycelium-health.sh", "mycelium-data-tracker.sh", "mycelium-post-action.sh"):
+        payload = ({**base, "source": "startup", "hook_event_name": "SessionStart"}
+                   if hook == "mycelium-health.sh" else
+                   {**base, "tool_name": "Bash", "hook_event_name": "PostToolUse",
+                    "tool_input": {"command": "python3 analysis.py"},
+                    "tool_response": {"exit_code": 0}})
+        result, _ = _run([str(HOOKS / hook)], payload, env, repo)
+        assert result.returncode == 0, (hook, result.stderr)
+    events = repo / ".mycelium" / "run" / "claude" / "s1" / "mycelium-data-events.tmp"
+    recorded = events.read_text()
+    assert recorded.strip()
+    with open(repo / ".living" / "learnings.md", "a") as handle:
+        handle.write("\n### [2026-12-11] pandas read needs input.csv\nbody\n")
+    result, elapsed = _run([str(HOOKS / "mycelium-stop-check.sh")],
+                           {**base, "hook_event_name": "Stop", "stop_hook_active": False},
+                           {**env, "STALL_LINEAGE": "1"}, repo)
+    assert elapsed < LIMIT + SLACK + 5, elapsed
+    assert result.returncode == 0, result.stderr
+    out = json.loads(result.stdout)
+    assert out.get("decision") == "block", out
+    assert "data-lineage consolidation failed" in out["reason"]
+    assert events.read_text() == recorded
+
+
+def test_preload_cut_short_keeps_nothing_and_the_hook_still_gives_up(tmp_path):
+    # A decoder killed part way through its output: nothing it wrote is used
+    # (no slot value ending in the stall marker), and the bare start check
+    # then finds python3 stalled.
+    partial = tmp_path / "partial"
+    partial.mkdir()
+    (partial / "python3").write_text(
+        "#!/bin/bash\n"
+        "printf 'env:\\0000\\000utf-8\\000get:cwd\\0000\\000/Users/someone/rep'\n"
+        "exec /bin/sleep 30\n"
+    )
+    (partial / "python3").chmod(0o755)
+    env = _env(tmp_path, partial / "python3")
+    env["MYCELIUM__PYTHON_START_SECONDS"] = "1"
+    script = (
+        'source "$1"; INPUT=\'{"cwd": "/tmp"}\'; mycelium_payload_preload INPUT get:cwd; '
+        'printf "state=%s\\n" "${MYCELIUM__PYTHON_STATE:-}"; '
+        'if mycelium__payload_cached get:cwd INPUT; then printf "cached=%s\\n" "$MYCELIUM__PC_OUT"; fi; '
+        'mycelium_python_stalled && echo stalled'
+    )
+    for shell in SHELLS:
+        res = subprocess.run([shell, "-c", f"set -euo pipefail; {script}", "x",
+                              str(HOOKS / "mycelium-hook-lib.sh")],
+                             env=env, capture_output=True, text=True, timeout=30, cwd=tmp_path)
+        lines = res.stdout.split()
+        assert lines[0] == "state=", (shell, res.stdout)
+        assert not any(line.startswith("cached=") for line in lines), (shell, res.stdout)
+        assert lines[-1] == "stalled", (shell, res.stdout)
+
+
+def test_claude_hook_ignores_an_inherited_stall_verdict(tmp_path):
+    # Only the Codex dispatcher hands a verdict to a hook.
+    repo = _repo(tmp_path)
+    env = _env(tmp_path, tmp_path / "empty")
+    env["MYCELIUM__PYTHON_STATE"] = "stalled"
+    hook, payload = _payloads(repo)["post-action"]
+    result, _ = _run([str(HOOKS / hook)], payload, env, repo)
+    assert result.returncode == 0, result.stderr
+    assert WARNING not in result.stderr
+    assert "MYCELIUM POST-ACTION PROTOCOL" in result.stdout

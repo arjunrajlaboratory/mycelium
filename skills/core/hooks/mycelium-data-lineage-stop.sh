@@ -25,7 +25,10 @@ exec 2>/dev/null
 INPUT=$(cat)
 
 mycelium_payload_preload INPUT 'get:cwd' 'opt:session_id'
-if mycelium_python_stalled; then exit 0; fi
+# Stop runs this phase and reads exit 0 as "consolidated", then deletes the
+# raw events. A stalled start consolidated nothing, so fail as a python3 that
+# fails at once does here: Stop blocks and keeps the events.
+if mycelium_python_stalled; then exit 1; fi
 
 SESSION_CWD=$(mycelium_json_get 'cwd' INPUT)
 HOST_SESSION_ID=$(mycelium_json_get_optional_string 'session_id' INPUT) || exit 0

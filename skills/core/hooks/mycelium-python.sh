@@ -143,6 +143,12 @@ mycelium__run_bounded_probe() (
 # seconds from 1 to 99). The Antigravity adapter pins the interpreter and
 # bounds each hook itself, so none of this applies to its hosts.
 
+# Only the Codex dispatcher passes a verdict to the hook it runs; any other
+# inherited value is ignored.
+if [[ "${MYCELIUM_HOOK_HOST:-}" != codex ]]; then
+  unset MYCELIUM__PYTHON_STATE
+fi
+
 mycelium__python_start_bounded() {
   case "${MYCELIUM_HOOK_HOST:-}" in
     antigravity-*) return 1 ;;

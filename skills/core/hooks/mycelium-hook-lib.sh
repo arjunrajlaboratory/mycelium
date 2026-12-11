@@ -2146,6 +2146,9 @@ except Exception:
     pass
 for slot, status, output in records:
     out.write(slot.encode() + b"\0" + str(status).encode() + b"\0" + output + b"\0")
+# Last: bash keeps the records only once it has read this one, so output cut
+# short (an interpreter killed when its start ran out of time) is never used.
+out.write(b"end:\0" + b"0\0" + b"\0")
 out.flush()
 '
 
@@ -2284,26 +2287,50 @@ mycelium_payload_preload() {
     [[ "$restore_nocasematch" == false ]] || shopt -s nocasematch
     return 0
   fi
+  # Records are kept only once the decoder's closing `end:` record arrives:
+  # output cut short is dropped whole, and each read then decodes on its own.
+  # A `stall:` record that is a record of its own (the start ran out of time
+  # before any output) is the stall verdict; after partial output it cannot
+  # be told apart, so the hook's own stall check decides.
+  local -a kept_vars=() kept_outputs=() kept_statuses=()
+  local enc="" ended=false
   while IFS= read -r -d '' slot \
     && IFS= read -r -d '' status \
     && IFS= read -r -d '' output; do
-    if [[ "$slot" == "env:" ]]; then
-      MYCELIUM__PC_ENC="$output"
-      mycelium__python_start_status 0 || true
-      continue
-    fi
-    if [[ "$slot" == "stall:" ]]; then
-      mycelium__python_start_status 137 || true
-      continue
-    fi
+    case "$slot" in
+      env:)
+        enc="$output"
+        continue
+        ;;
+      end:)
+        ended=true
+        break
+        ;;
+      stall:)
+        if (( ${#kept_vars[@]} == 0 )) && [[ -z "$enc" ]]; then
+          mycelium__python_start_status 137 || true
+        fi
+        break
+        ;;
+    esac
     mycelium__payload_slot_ok "$slot" || continue
     [[ "$status" =~ ^[0-9]+$ ]] || continue
     mycelium__payload_slot_var "$slot"
-    var="$MYCELIUM__PC_VAR"
-    printf -v "${var}_O" '%s' "$output"
-    printf -v "${var}_S" '%s' "$status"
+    kept_vars+=("$MYCELIUM__PC_VAR")
+    kept_outputs+=("$output")
+    kept_statuses+=("$status")
   done < <(printf '%s' "${!__mycelium_name}" \
     | mycelium__preload_python "${argv[@]}" 2>/dev/null)
+  if [[ "$ended" == true ]]; then
+    mycelium__python_start_status 0 || true
+    MYCELIUM__PC_ENC="$enc"
+    local i=0
+    while (( i < ${#kept_vars[@]} )); do
+      printf -v "${kept_vars[$i]}_O" '%s' "${kept_outputs[$i]}"
+      printf -v "${kept_vars[$i]}_S" '%s' "${kept_statuses[$i]}"
+      i=$((i + 1))
+    done
+  fi
 
   MYCELIUM__PC_RAW="${!__mycelium_name}"
   MYCELIUM__PC_READY=true
