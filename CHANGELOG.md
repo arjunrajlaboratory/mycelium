@@ -720,13 +720,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hook for two or three of its calls in a row, or until the host gave up
   after ten minutes, on every session start, tool call and Stop; on Codex
   this reached every project once the plugin was enabled. Each hook now
-  bounds the first `python3` it starts, which writes nothing, to 5 seconds,
+  bounds the first `python3` it starts, which writes nothing, to 10 seconds,
   and when that runs out it exits 0 with nothing written, as it already did
   when `python3` failed. Session start says so to the user and the agent.
-  Later calls are not bounded, so no real work is cut short. The bound adds
-  no Python start to the lifecycle hooks; auto-lint, and active recall on
-  Codex, start one short extra interpreter for it (Claude Code already limits
-  active recall to 15 seconds).
+  Later calls, and the hooks and phases a hook runs itself (Stop's lineage
+  consolidation among them), are not bounded, so a slow but working
+  interpreter only takes longer there and no real work is cut short. The
+  bound adds no Python start to the lifecycle hooks; auto-lint, and active
+  recall on Codex, start one short extra interpreter for it (Claude Code
+  already limits active recall to 15 seconds).
 
 - **Antigravity hooks can no longer stall while looking for Python.**
   `mycelium-python.sh` ran each candidate interpreter with no time limit, so

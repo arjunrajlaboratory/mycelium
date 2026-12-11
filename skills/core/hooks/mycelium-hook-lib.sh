@@ -2216,7 +2216,7 @@ mycelium__payload_slot_var() {
 # when time runs out it adds a `stall:` record instead.
 mycelium__preload_python() {
   local status=0
-  if ! mycelium__python_start_bounded; then
+  if ! mycelium__python_start_bounded || [[ "${MYCELIUM__PYTHON_STATE:-}" == ok ]]; then
     python3 -c "$MYCELIUM__PY_PRELOAD" "$@"
     return
   fi

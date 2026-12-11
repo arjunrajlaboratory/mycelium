@@ -139,13 +139,19 @@ mycelium__run_bounded_probe() (
 # first. Later calls do real work and are not bounded, so none is killed half
 # way. MYCELIUM__PYTHON_STATE holds the verdict for this process (ok or
 # stalled); the Codex dispatcher exports its own verdict to the hook it runs.
-# The limit is MYCELIUM__PYTHON_START_SECONDS (internal, default 5, whole
-# seconds from 1 to 99). The Antigravity adapter pins the interpreter and
+# The limit is MYCELIUM__PYTHON_START_SECONDS (internal, default 10, whole
+# seconds from 1 to 99). It is far above a working start: a python3 that
+# needs that long already makes every hook take several times as long, since
+# each later call starts it again. The Antigravity adapter pins the interpreter and
 # bounds each hook itself, so none of this applies to its hosts.
 
-# Only the Codex dispatcher passes a verdict to the hook it runs; any other
-# inherited value is ignored.
-if [[ "${MYCELIUM_HOOK_HOST:-}" != codex ]]; then
+# Only the first start in a hook's process tree is bounded. A start that
+# answered exports `ok`, so the hooks and phases this hook runs (Stop's
+# lineage phase, its re-run, recall) start python3 unbounded, as before: a
+# slow but working interpreter there just takes longer, and never turns into a
+# Stop block or a lost record. An inherited `ok` can only restore that old
+# behaviour. `stalled` is taken only from the Codex dispatcher.
+if [[ "${MYCELIUM__PYTHON_STATE:-}" != ok && "${MYCELIUM_HOOK_HOST:-}" != codex ]]; then
   unset MYCELIUM__PYTHON_STATE
 fi
 
@@ -157,7 +163,7 @@ mycelium__python_start_bounded() {
 }
 
 mycelium__python_start_limit() {
-  mycelium__limit_seconds "${MYCELIUM__PYTHON_START_SECONDS:-}" 5
+  mycelium__limit_seconds "${MYCELIUM__PYTHON_START_SECONDS:-}" 10
 }
 
 # Records the status of a bounded python3 start; succeeds when it stalled.
@@ -167,7 +173,10 @@ mycelium__python_start_status() {
       MYCELIUM__PYTHON_STATE=stalled
       return 0
       ;;
-    0) MYCELIUM__PYTHON_STATE=ok ;;
+    0)
+      MYCELIUM__PYTHON_STATE=ok
+      export MYCELIUM__PYTHON_STATE
+      ;;
   esac
   return 1
 }

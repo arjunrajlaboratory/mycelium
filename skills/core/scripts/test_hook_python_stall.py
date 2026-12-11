@@ -320,7 +320,7 @@ def test_stall_check_passes_a_responsive_python3(tmp_path):
 
 @pytest.mark.parametrize("value", ["0", "-1", "100", "1.5", "x", ""])
 def test_stall_check_ignores_invalid_limits(tmp_path, value):
-    # Anything but a whole number of seconds from 1 to 99 means the default (5).
+    # Anything but a whole number of seconds from 1 to 99 means the default (10).
     log = tmp_path / "launches"
     env = _env(tmp_path, _hanging_python(tmp_path / "hang", log))
     env["MYCELIUM__PYTHON_START_SECONDS"] = value
@@ -328,7 +328,7 @@ def test_stall_check_ignores_invalid_limits(tmp_path, value):
     res = _stall_check(env, tmp_path, "mycelium_python_stalled && echo stalled")
     elapsed = time.monotonic() - t0
     assert res.stdout.strip() == "stalled"
-    assert 4 <= elapsed < 5 + SLACK
+    assert 9 <= elapsed < 10 + SLACK
     _assert_no_strays(log)
 
 
@@ -349,11 +349,11 @@ def test_active_recall_on_claude_starts_no_extra_python(tmp_path):
     assert _launches(log) == 1
 
 
-def test_stalled_lineage_phase_blocks_stop_and_keeps_the_events(tmp_path):
-    # Stop runs the lineage phase and reads exit 0 as "consolidated", then
-    # deletes the raw events. When only that phase's start stalls (a python3
-    # that is slow now and then), it must fail as a python3 that fails at once
-    # does there, so Stop blocks and keeps the events.
+def _lineage_session(tmp_path: Path, shim_body: str):
+    """A session with recorded lineage and a new learning, ready for Stop.
+
+    `shim_body` is the start of a python3 shim that then runs the real one.
+    """
     repo = tmp_path / "repo"
     repo.mkdir()
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
@@ -363,13 +363,7 @@ def test_stalled_lineage_phase_blocks_stop_and_keeps_the_events(tmp_path):
     (repo / "analysis.py").write_text("import pandas as pd\npd.read_csv('input.csv')\n")
     shim = tmp_path / "shim"
     shim.mkdir()
-    (shim / "python3").write_text(
-        "#!/bin/sh\n"
-        "if [ -n \"$STALL_LINEAGE\" ] && ps -o command= -p $PPID | grep -q lineage-stop; then\n"
-        "  exec /bin/sleep 20\n"
-        "fi\n"
-        f"exec {sys.executable!r} \"$@\"\n"
-    )
+    (shim / "python3").write_text(f"#!/bin/sh\n{shim_body}exec {sys.executable!r} \"$@\"\n")
     (shim / "python3").chmod(0o755)
     env = _env(tmp_path, shim / "python3")
     env["MYCELIUM_HOOK_HOST"] = "claude"
@@ -383,19 +377,78 @@ def test_stalled_lineage_phase_blocks_stop_and_keeps_the_events(tmp_path):
         result, _ = _run([str(HOOKS / hook)], payload, env, repo)
         assert result.returncode == 0, (hook, result.stderr)
     events = repo / ".mycelium" / "run" / "claude" / "s1" / "mycelium-data-events.tmp"
-    recorded = events.read_text()
-    assert recorded.strip()
+    assert events.read_text().strip()
     with open(repo / ".living" / "learnings.md", "a") as handle:
         handle.write("\n### [2026-12-11] pandas read needs input.csv\nbody\n")
-    result, elapsed = _run([str(HOOKS / "mycelium-stop-check.sh")],
-                           {**base, "hook_event_name": "Stop", "stop_hook_active": False},
-                           {**env, "STALL_LINEAGE": "1"}, repo)
-    assert elapsed < LIMIT + SLACK + 5, elapsed
+    stop = {**base, "hook_event_name": "Stop", "stop_hook_active": False}
+    return repo, env, events, stop
+
+
+def _consolidated(repo: Path) -> list[Path]:
+    return sorted((repo / ".living" / "log").glob("data-lineage/*.json"))
+
+
+def test_slow_lineage_phase_is_not_bounded_and_consolidates(tmp_path):
+    # Stop's own start answered, so the lineage phase it runs starts python3
+    # unbounded: an interpreter that is slow there (longer than the limit)
+    # just takes longer. Stop neither blocks nor loses the events.
+    repo, env, events, stop = _lineage_session(
+        tmp_path,
+        "if [ -n \"$SLOW_LINEAGE\" ] && ps -o command= -p $PPID | grep -q lineage-stop; then\n"
+        f"  /bin/sleep {LIMIT + 2}\n"
+        "fi\n",
+    )
+    result, _ = _run([str(HOOKS / "mycelium-stop-check.sh")], stop,
+                     {**env, "SLOW_LINEAGE": "1"}, repo)
     assert result.returncode == 0, result.stderr
     out = json.loads(result.stdout)
-    assert out.get("decision") == "block", out
-    assert "data-lineage consolidation failed" in out["reason"]
+    assert "decision" not in out, out
+    assert not events.exists()
+    assert _consolidated(repo)
+
+
+def test_python3_slower_than_the_limit_at_stop_loses_nothing(tmp_path):
+    # Every start takes longer than the limit, then works. Stop gives up
+    # before reading or writing anything, so the raw events wait, and the
+    # next Stop with a quicker start consolidates them.
+    repo, env, events, stop = _lineage_session(
+        tmp_path, f"[ -n \"$SLOW_ALL\" ] && /bin/sleep {LIMIT + 1}\n")
+    recorded = events.read_text()
+    result, elapsed = _run([str(HOOKS / "mycelium-stop-check.sh")], stop,
+                           {**env, "SLOW_ALL": "1"}, repo)
+    assert elapsed < LIMIT + SLACK, elapsed
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
     assert events.read_text() == recorded
+    assert not _consolidated(repo)
+    result, _ = _run([str(HOOKS / "mycelium-stop-check.sh")], stop, env, repo)
+    assert result.returncode == 0, result.stderr
+    assert "decision" not in json.loads(result.stdout)
+    assert not events.exists()
+    assert _consolidated(repo)
+
+
+def test_child_of_a_hook_whose_start_answered_starts_python3_unbounded(tmp_path):
+    # An inherited `ok` (a parent hook's start answered) only restores the
+    # old, unbounded behaviour.
+    repo = _repo(tmp_path)
+    slow = tmp_path / "slow"
+    slow.mkdir()
+    (slow / "python3").write_text(
+        f"#!/bin/sh\n/bin/sleep {LIMIT + 1}\nexec {sys.executable!r} \"$@\"\n")
+    (slow / "python3").chmod(0o755)
+    env = _env(tmp_path, slow / "python3")
+    env["MYCELIUM__PYTHON_STATE"] = "ok"
+    hook, payload = _payloads(repo)["read tracker"]
+    payload = {**payload, "tool_input": {"file_path": str(repo / "a.py")}}
+    script = ('source "$1"; INPUT=$2; mycelium_payload_preload INPUT get:cwd; '
+              'mycelium_python_stalled && echo stalled; '
+              'mycelium__payload_cached get:cwd INPUT && printf "cwd=%s" "$MYCELIUM__PC_OUT"')
+    res = subprocess.run(["bash", "-c", script, "x", str(HOOKS / "mycelium-hook-lib.sh"),
+                          json.dumps(payload)],
+                         env=env, capture_output=True, text=True, timeout=60, cwd=repo)
+    assert "stalled" not in res.stdout
+    assert res.stdout.strip() == f"cwd={repo}"
 
 
 def test_preload_cut_short_keeps_nothing_and_the_hook_still_gives_up(tmp_path):
