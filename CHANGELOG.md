@@ -97,8 +97,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   finish in that time keeps the earlier fallback, the folder's own metadata,
   which sees files added or removed directly in it but not an edit made in
   place; it is not counted as changed, because Stop would then block every
-  turn on a folder nothing touched. The fingerprint format changed again, so
-  a session already running reports each such folder as changed once.
+  turn on a folder nothing touched. When several such folders are read in
+  one batch and time runs out, the ones already read in full keep their
+  fingerprints; only the unfinished ones fall back. The limit also holds
+  against a single read that stalls (a dead network mount): the reads run in
+  a separate thread, at the cost of one thread start per batch, and the
+  check stops waiting at the limit. Notes inside such a folder are
+  fingerprinted per notes folder and a notes-only change is reported under
+  the folder it happened in (`projects/lab/.living/`), not under the capped
+  folder (`projects/.living/`), so a subproject's own notes count as its
+  notes and a sibling's do not. A file whose full path is longer than the
+  system's path limit (1,024 bytes on macOS) is read relative to the
+  repository instead of making the folder count as changed on every
+  comparison. The fingerprint format changed again, so a session already
+  running reports each such folder as changed once.
 - **Host and Mycelium runtime folders are never project changes.** Files under
   a `.mycelium/`, `.claude/` or `.codex/` folder at any depth (a subproject's
   own session state, host scratch files, local settings) no longer count

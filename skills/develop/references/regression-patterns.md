@@ -1583,3 +1583,13 @@ files as work), and for loose untracked files of a tracked folder. Assert
 that a deadline hit during the per-file reads gives `unknown`, reads no
 further file, and reports no change on an untouched folder. Time the
 fingerprint on 5,000 and 50,000 files before and after.
+
+The same rule covers what the fingerprint is allowed to say about its parts.
+A whole batch marked `unknown` because one folder ran out of time threw away
+complete evidence for the others, and one notes digest for a capped folder
+could say "notes changed" but not whose: the change was reported under the
+capped folder (`projects/.living/`) when it happened in
+`projects/lab/.living/`, so it was credited to the wrong owner. Keep evidence
+at the grain the decision needs (per folder, per notes folder), and make a
+deadline real: check it before each read and before publishing, and run reads
+that can stall where the caller can stop waiting for them.

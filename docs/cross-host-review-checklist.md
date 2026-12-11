@@ -434,8 +434,12 @@ hook, filesystem, or lifecycle boundaries.
 - [ ] A capped untracked folder's fingerprint covers the name and metadata
       of every path git lists in it, never a sample: an in-place edit of any
       file (first, last, past the cap, notes or project) is reported. The
-      work is bounded by a deadline; past it the fingerprint is `unknown`
-      and only the folder's own metadata is compared (regression pattern 58).
+      work is bounded by a deadline that holds against one stalled read;
+      past it only the unfinished folders are `unknown` (their own metadata
+      is compared) and finished ones keep their fingerprints (regression
+      pattern 58). A notes-only change is reported under the notes folder
+      it happened in, never under the capped folder above it, and a listed
+      path longer than the platform's path limit is still read.
 - [ ] Session accounting reads a bounded amount of work-tree content:
       each snapshot hashes at most its file and byte budget, including when
       an output grows between scanning and reading, and each Stop

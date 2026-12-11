@@ -707,3 +707,86 @@ def test_a_project_file_past_the_cap_beside_notes_is_work(
     assert _collect(repo, baseline) == ["lab/.living/"]
     (lab / "f7.txt").write_text("yy\n")
     assert _collect(repo, baseline) == ["lab/"]
+
+
+def _capped_projects(repo: Path) -> tuple[Path, Path]:
+    """An untracked, capped ``projects/`` holding two subprojects with notes."""
+    lab, other = repo / "projects" / "lab", repo / "projects" / "other"
+    _notes(lab)
+    _notes(other)
+    for idx in range(11):
+        (lab / f"{idx}.py").write_text("x = 1\n")
+    return lab, other
+
+
+def test_notes_in_a_capped_ancestor_are_reported_under_their_own_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A session in untracked ``projects/lab`` changed only its own notes.
+    # The capped folder is ``projects/``, and the change was reported as
+    # ``projects/.living/``: a folder that does not exist and is not the
+    # session's, so the turn counted as someone else's notes and a later
+    # project edit was accepted on the stale baseline.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    repo = _repo(tmp_path)
+    lab, other = _capped_projects(repo)
+    baseline = sfc.build_snapshot(repo, [str(lab)])
+    assert list(baseline["overflow_dirs"]) == ["projects/"]
+    scope = sfc._deepest(baseline["nested_living_roots"])
+    assert scope == ("projects/lab",)
+
+    _append(lab / ".living" / "learnings.md")
+    changes = sfc.collect_session_changes(repo, baseline, scope_roots=scope)
+    assert (changes.work, changes.notes, changes.other_notes) == (
+        [], ["projects/lab/.living/"], [])
+
+    # The reverse: a sibling's notes never earn this session's credit.
+    baseline = sfc.build_snapshot(repo, [str(lab)])
+    _append(other / ".living" / "learnings.md")
+    changes = sfc.collect_session_changes(repo, baseline, scope_roots=scope)
+    assert (changes.work, changes.notes, changes.other_notes) == (
+        [], [], ["projects/other/.living/"])
+
+    # Both at once, and a notes folder that appears, are each named.
+    _append(lab / ".living" / "decisions.md")
+    _notes(repo / "projects" / "third")
+    changes = sfc.collect_session_changes(repo, baseline, scope_roots=scope)
+    assert changes.work == [] and changes.notes == ["projects/lab/.living/"]
+    assert changes.other_notes == ["projects/other/.living/", "projects/third/.living/"]
+
+    # A project file beside them is work, whatever the notes did.
+    (lab / "0.py").write_text("x = 20\n")
+    assert sfc.collect_session_changes(repo, baseline, scope_roots=scope).work == ["projects/"]
+
+
+def test_an_accepted_capped_root_gets_no_credit_for_a_notes_folder_below_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # ``projects`` keeps notes of its own and the session started there. A
+    # note written in ``projects/lab/.living`` is not its reflection.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    repo = _repo(tmp_path)
+    lab, _ = _capped_projects(repo)
+    _notes(repo / "projects")
+    baseline = sfc.build_snapshot(repo, [str(repo / "projects")])
+    assert list(baseline["overflow_dirs"]) == ["projects/"]
+    _append(lab / ".living" / "learnings.md")
+    assert _collect(repo, baseline) == ["projects/lab/.living/"]
+    _append(repo / "projects" / ".living" / "learnings.md")
+    assert _collect(repo, baseline) == ["projects/.living/", "projects/lab/.living/"]
+
+
+def test_notes_folders_past_the_per_folder_limit_count_as_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Only so many notes folders are fingerprinted one by one. A change in a
+    # further one is still seen: as the capped folder, never dropped.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    monkeypatch.setattr(sfc, "_NOTES_FOLDERS_PER_DIR", 1)
+    repo = _repo(tmp_path)
+    lab, other = _capped_projects(repo)
+    baseline = sfc.build_snapshot(repo, [str(lab)])
+    assert list(baseline["overflow_dirs"]["projects/"]["summary"]["notes"]) == [
+        "projects/lab/.living"]
+    _append(other / ".living" / "learnings.md")
+    assert _collect(repo, baseline) == ["projects/"]

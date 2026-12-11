@@ -12,6 +12,7 @@ create/delete ``apply_patch`` probe).
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import heapq
 import json
@@ -371,7 +372,58 @@ _STICKY_CAP_REASONS = ("total_cap", "count_budget")
 _DIGEST_MODULUS = 1 << 128
 
 
-def _entry_hash(raw: bytes, full_path: bytes) -> int | None:
+# Metadata reads go through a descriptor of the repository root, so a listed
+# path is never spelled from the filesystem root: macOS refuses a spelling
+# longer than 1,024 bytes, which a deep file in a deep checkout exceeds.
+_DIR_FD_READS = os.stat in os.supports_dir_fd and os.open in os.supports_dir_fd
+_DIR_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+# A path longer than the limit even from the root is walked in pieces of at
+# most this many bytes (far under every platform's limit).
+_PATH_PIECE_BYTES = 512
+
+
+class _ListedReader:
+    """Read the metadata of paths git lists, relative to the repository root."""
+
+    def __init__(self, repo_root: Path) -> None:
+        self._root = os.fsencode(repo_root)
+        self._fd = os.open(self._root, _DIR_OPEN_FLAGS) if _DIR_FD_READS else None
+
+    def close(self) -> None:
+        if self._fd is not None:
+            os.close(self._fd)
+            self._fd = None
+
+    def lstat(self, rel: bytes) -> os.stat_result:
+        if self._fd is None:
+            return os.lstat(os.path.join(self._root, rel))
+        try:
+            return os.lstat(rel, dir_fd=self._fd)
+        except OSError as exc:
+            if exc.errno != errno.ENAMETOOLONG:
+                raise
+        # Too long even from the root: open the folders above it piece by
+        # piece (no folder is listed), then read the last name from there.
+        *folders, name = rel.split(b"/")
+        opened: list[int] = []
+        fd = self._fd
+        try:
+            piece: list[bytes] = []
+            for folder in (*folders, None):
+                size = sum(len(part) + 1 for part in piece)
+                if piece and (folder is None or size + len(folder) > _PATH_PIECE_BYTES):
+                    fd = os.open(b"/".join(piece), _DIR_OPEN_FLAGS, dir_fd=fd)
+                    opened.append(fd)
+                    piece = []
+                if folder is not None:
+                    piece.append(folder)
+            return os.lstat(name, dir_fd=fd)
+        finally:
+            for extra in opened:
+                os.close(extra)
+
+
+def _entry_hash(raw: bytes, reader: _ListedReader) -> int | None:
     """Hash one listed path with its metadata; None when it cannot be read.
 
     A path git lists that is not on disk (an index path deleted from the
@@ -379,7 +431,7 @@ def _entry_hash(raw: bytes, full_path: bytes) -> int | None:
     a stable state, and its return or removal still changes the hash.
     """
     try:
-        st = os.lstat(full_path)
+        st = reader.lstat(raw.rstrip(b"/"))
     except (FileNotFoundError, NotADirectoryError):
         fields = b"absent"
     except OSError:
@@ -391,30 +443,77 @@ def _entry_hash(raw: bytes, full_path: bytes) -> int | None:
     return int.from_bytes(hashlib.sha256(raw + b"\0" + fields).digest()[:16], "big")
 
 
+# How long a caller waits past a time limit for the reads to notice it.
+_READ_GRACE_S = 0.25
+
+
+def _finishes_within(seconds: float, work: Callable[[], None]) -> bool:
+    """Run ``work`` apart from the caller; False when it has not ended in time.
+
+    A metadata read that stalls (a dead network mount) cannot be interrupted
+    from Python, so no check between reads can hold a time limit. The reads
+    therefore run in a daemon thread and the caller stops waiting at the
+    limit. A thread left behind is stuck in its read, publishes nothing (the
+    callers close its results first) and ends with the process. The cost is
+    one thread start per call, not per read.
+    """
+    failure: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            work()
+        except BaseException as exc:  # re-raised in the caller below
+            failure.append(exc)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(max(0.0, seconds))
+    if thread.is_alive():
+        return False
+    if failure:
+        raise failure[0]
+    return True
+
+
 def _bounded_paths_summary(
     repo_root: Path, paths: list[str], budget_s: float
 ) -> dict[str, Any]:
     """Return a metadata digest of every loose-dir path, within ``budget_s`` seconds.
 
     Every path is covered (see ``_untracked_summaries``): a sample would
-    leave an edit outside it unseen. Out of time gives ``{"unknown": True}``.
+    leave an edit outside it unseen. Out of time gives ``{"unknown": True}``:
+    the limit is checked before each read and again before the digest is
+    published, and a single read that stalls is left behind
+    (``_finishes_within``).
     """
-    root = os.fsencode(repo_root)
     deadline = time.monotonic() + budget_s
-    total = 0
-    for index, rel in enumerate(paths):
-        if index % 256 == 0 and time.monotonic() >= deadline:
-            return {"unknown": True}
-        raw = os.fsencode(rel)
-        entry = _entry_hash(raw, os.path.join(root, raw))
-        if entry is None:
-            return {"error": True}
-        total = (total + entry) % _DIGEST_MODULUS
-    return {
-        "format": _UNTRACKED_SUMMARY_FORMAT,
-        "entry_count": len(paths),
-        "digest": f"{total:032x}",
-    }
+    result: list[dict[str, Any]] = []
+
+    def work() -> None:
+        reader = _ListedReader(repo_root)
+        try:
+            total = 0
+            for rel in paths:
+                if time.monotonic() >= deadline:
+                    return
+                entry = _entry_hash(os.fsencode(rel), reader)
+                if entry is None:
+                    result.append({"error": True})
+                    return
+                total = (total + entry) % _DIGEST_MODULUS
+        finally:
+            reader.close()
+        result.append({
+            "format": _UNTRACKED_SUMMARY_FORMAT,
+            "entry_count": len(paths),
+            "digest": f"{total:032x}",
+        })
+
+    if budget_s <= 0 or not _finishes_within(budget_s + _READ_GRACE_S, work):
+        return {"unknown": True}
+    if not result or ("digest" in result[0] and time.monotonic() >= deadline):
+        return {"unknown": True}
+    return result[0]
 
 
 def _stale_listing_summary(summary: dict[str, Any]) -> bool:
@@ -424,7 +523,7 @@ def _stale_listing_summary(summary: dict[str, Any]) -> bool:
     return from_listing and summary.get("format") != _UNTRACKED_SUMMARY_FORMAT
 
 
-_NOTES_SUMMARY_KEYS = ("notes_listed", "notes_digest")
+_NOTES_SUMMARY_KEYS = ("notes",)
 
 
 def _overflow_change(before: Any, after: Any) -> str | None:
@@ -453,7 +552,28 @@ def _overflow_change(before: Any, after: Any) -> str | None:
     project = {k: v for k, v in b_sum.items() if k not in _NOTES_SUMMARY_KEYS}
     if project != {k: v for k, v in a_sum.items() if k not in _NOTES_SUMMARY_KEYS}:
         return "work"
+    if not _overflow_notes_changed(before, after):
+        return "work"  # malformed notes evidence: cannot be told apart
     return "notes"
+
+
+def _overflow_notes_changed(before: Any, after: Any) -> list[str]:
+    """The notes folders whose evidence differs between two overflow entries.
+
+    Each is the folder itself as git spells it (``projects/lab/.living``),
+    wherever it lies below the capped folder: the capped folder owns none of
+    the notes folders inside it, so a change is reported under the folder it
+    happened in and classified from there.
+    """
+    b_notes = before.get("summary", {}).get("notes") if isinstance(before, dict) else None
+    a_notes = after.get("summary", {}).get("notes") if isinstance(after, dict) else None
+    if not (isinstance(b_notes, dict) and isinstance(a_notes, dict)):
+        return []
+    return sorted(
+        folder
+        for folder in set(b_notes) | set(a_notes)
+        if isinstance(folder, str) and folder and b_notes.get(folder) != a_notes.get(folder)
+    )
 
 
 def _overflow_changed(before: Any, after: Any) -> bool:
@@ -799,14 +919,15 @@ def _stream_untracked(
     visit: Callable[[str, bytes], None],
     *,
     cached: bool = False,
+    others: bool = True,
     skip: tuple[bytes, ...] = _RUNTIME_RAW,
 ) -> str:
     """Stream git's untracked listing under ``chunk``, calling ``visit(dir, raw path)``.
 
     Paths inside a folder named in ``skip`` are never visited (runtime
     folders by default). With ``cached`` the index entries under ``chunk`` are
-    listed too: every
-    path git does not ignore. ``owners`` maps each directory's encoded name
+    listed too (alone when ``others`` is False): every path git does not
+    ignore. ``owners`` maps each directory's encoded name
     plus "/" to the directory. Returns "ok", "failed" (git could not run or
     exited nonzero) or "timeout". git runs in its own process group, killed
     as a whole after ``timeout`` seconds, so neither git nor a child holding
@@ -822,7 +943,7 @@ def _stream_untracked(
                 "-C",
                 str(repo_root),
                 "ls-files",
-                "--others",
+                *(("--others",) if others else ()),
                 *(("--cached",) if cached else ()),
                 "--exclude-standard",
                 "-z",
@@ -886,7 +1007,64 @@ def _stream_untracked(
     return "ok" if returncode == 0 else "failed"
 
 
-_UNTRACKED_SUMMARY_FORMAT = 5
+_UNTRACKED_SUMMARY_FORMAT = 6
+# Notes folders fingerprinted one by one per capped directory. Past this, the
+# further ones are folded into the project digest: a change there is then
+# reported as the directory (work), never dropped, and memory stays bounded.
+_NOTES_FOLDERS_PER_DIR = 256
+
+
+class _ChunkSummaries:
+    """What one batch of capped directories has read so far.
+
+    The reads run apart from the caller (``_finishes_within``); ``lock``
+    lets the caller close the results at the time limit and keep exactly the
+    directories that were finished by then.
+    """
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.closed = False
+        # owner -> [listed paths, sum of hashes, {notes folder: [count, sum]}]
+        self.totals: dict[str, list[Any]] = {}
+        self.unreadable: set[str] = set()
+        # The directory prefix the untracked listing is in, and whether it
+        # only ever moved forward (it is sorted, so a directory it has left
+        # is finished).
+        self.reached: bytes | None = None
+        self.ordered = True
+        self.outcome: str | None = None
+
+    def add(self, owner: str, raw: bytes, entry: int | None) -> None:
+        with self.lock:
+            if self.closed:
+                return
+            if entry is None:
+                self.unreadable.add(owner)
+                return
+            total = self.totals.setdefault(owner, [0, 0, {}])
+            location = path_class.notes_location(os.fsdecode(raw))
+            folder = location[1] if location else None
+            if folder is not None and (
+                folder in total[2] or len(total[2]) < _NOTES_FOLDERS_PER_DIR
+            ):
+                total = total[2].setdefault(folder, [0, 0])
+            total[0] += 1
+            total[1] = (total[1] + entry) % _DIGEST_MODULUS
+
+    def summary(self, rel_dir: str) -> dict[str, Any]:
+        if rel_dir in self.unreadable:
+            return {"error": True}
+        count, total, notes = self.totals.get(rel_dir, (0, 0, {}))
+        return {
+            "format": _UNTRACKED_SUMMARY_FORMAT,
+            "listed": count,
+            "digest": f"{total:032x}",
+            "notes": {
+                folder: [n_count, f"{n_total:032x}"]
+                for folder, (n_count, n_total) in sorted(notes.items())
+            },
+        }
 
 
 def _untracked_summaries(
@@ -894,66 +1072,103 @@ def _untracked_summaries(
 ) -> dict[str, dict[str, Any]]:
     """Fingerprint capped directories from every path git does not ignore in them.
 
-    git lists the untracked and index paths under each directory (index
-    paths too, so staging a file inside does not change the fingerprint).
-    Every listed path is read with ``lstat`` as the listing streams and its
-    name and metadata are folded into an order-independent digest (a sum of
-    per-path hashes), so an edit, rename, addition or removal anywhere in
-    the directory changes the fingerprint, memory stays constant per
-    directory, and ignored logs and caches changing inside never count. No
-    directory is read in this process. An earlier format covered only the
-    ``dir_cap`` smallest paths, and an edit outside that sample was unseen.
+    git lists the index paths and then the untracked paths under each
+    directory (index paths too, so staging a file inside does not change the
+    fingerprint). Every listed path is read with ``lstat`` as the listing
+    streams and its name and metadata are folded into an order-independent
+    digest (a sum of per-path hashes), so an edit, rename, addition or
+    removal anywhere in the directory changes the fingerprint, memory stays
+    constant per directory, and ignored logs and caches changing inside
+    never count. No directory is listed in this process. An earlier format
+    covered only the ``dir_cap`` smallest paths, and an edit outside that
+    sample was unseen.
 
     Notes (paths inside a ``.living`` folder, any spelling) are kept apart
-    from project files, with their own count and digest, so a change to
-    notes alone can be reported as notes rather than work
-    (``_overflow_change``).
+    from project files, with a count and digest for each notes folder, keyed
+    by that folder's own path. A change to notes alone can then be reported
+    as notes rather than work, under the folder it happened in
+    (``_overflow_change``, ``_overflow_notes_changed``): a capped directory
+    may hold several subprojects, and owns none of their notes.
 
-    The listing and the reads share ``call_timeout`` per git call: past it
-    the summary is ``{"unknown": True}`` (compare the directory's own
-    metadata instead; see ``_overflow_changed`` for why that is not counted
-    as a change). A listing git fails on, or a listed path whose metadata
-    cannot be read, gives ``{"error": True}`` (changed).
+    The two listings and the reads of one batch share ``call_timeout``. Past
+    it, a directory whose untracked listing had already been left behind
+    (the listing is sorted, and the index listing had ended) keeps its
+    fingerprint; every other directory of the batch is ``{"unknown": True}``
+    (compare the directory's own metadata instead; see ``_overflow_changed``
+    for why that is not counted as a change). The reads run apart from the
+    caller, so one that stalls cannot outlive the limit
+    (``_finishes_within``). A listing git fails on, or a listed path whose
+    metadata cannot be read, gives ``{"error": True}`` (changed).
     """
-    root = os.fsencode(repo_root)
     ordered = sorted(set(rel_dirs))
     owners = {os.fsencode(rel_dir) + b"/": rel_dir for rel_dir in ordered}
-    # (owner, notes?) -> [listed paths, sum of their hashes]
-    totals: dict[tuple[str, bool], list[int]] = {}
-    unreadable: set[str] = set()
+    prefixes = {rel_dir: prefix for prefix, rel_dir in owners.items()}
 
-    def visit(owner: str, raw: bytes) -> None:
-        if owner in unreadable:
-            return
-        entry = _entry_hash(raw, os.path.join(root, raw.rstrip(b"/")))
-        if entry is None:
-            unreadable.add(owner)
-            return
-        total = totals.setdefault((owner, _raw_is_notes(raw)), [0, 0])
-        total[0] += 1
-        total[1] = (total[1] + entry) % _DIGEST_MODULUS
+    def read_chunk(chunk: list[str], state: _ChunkSummaries, deadline: float) -> None:
+        reader = _ListedReader(repo_root)
+        untracked = False
 
-    def summarize(rel_dir: str) -> dict[str, Any]:
-        if rel_dir in unreadable:
-            return {"error": True}
-        summary: dict[str, Any] = {"format": _UNTRACKED_SUMMARY_FORMAT}
-        for notes, prefix in ((False, ""), (True, "notes_")):
-            count, total = totals.get((rel_dir, notes), (0, 0))
-            summary[prefix + "listed"] = count
-            summary[prefix + "digest"] = f"{total:032x}"
-        return summary
+        def visit(owner: str, raw: bytes) -> None:
+            if untracked:
+                prefix = prefixes[owner]
+                with state.lock:
+                    if state.reached is not None and prefix < state.reached:
+                        state.ordered = False
+                    state.reached = prefix
+            state.add(owner, raw, _entry_hash(raw, reader))
+
+        try:
+            outcome = _stream_untracked(
+                repo_root, chunk, deadline - time.monotonic(), owners, visit,
+                cached=True, others=False,
+            )
+            if outcome == "ok":
+                untracked = True
+                outcome = _stream_untracked(
+                    repo_root, chunk, deadline - time.monotonic(), owners, visit
+                )
+                if outcome == "timeout":
+                    outcome = "partial"
+        finally:
+            reader.close()
+        with state.lock:
+            state.outcome = outcome
 
     summaries: dict[str, dict[str, Any]] = {}
     for start in range(0, len(ordered), _UNTRACKED_CHUNK):
         chunk = ordered[start : start + _UNTRACKED_CHUNK]
-        outcome = _stream_untracked(repo_root, chunk, call_timeout, owners, visit, cached=True)
-        for rel_dir in chunk:
-            if outcome == "timeout":
-                summaries[rel_dir] = {"unknown": True}
-            elif outcome == "failed":
-                summaries[rel_dir] = {"error": True}
-            else:
-                summaries[rel_dir] = summarize(rel_dir)
+        state = _ChunkSummaries()
+        if call_timeout > 0:
+            deadline = time.monotonic() + call_timeout
+            finished = _finishes_within(
+                call_timeout + _READ_GRACE_S,
+                lambda chunk=chunk, state=state, deadline=deadline: read_chunk(
+                    chunk, state, deadline
+                ),
+            )
+        else:
+            finished = True
+            state.outcome = "timeout"
+        with state.lock:
+            state.closed = True
+            # A read still running when the wait ended was in the untracked
+            # listing only if that listing had begun.
+            outcome = state.outcome if finished else (
+                "partial" if state.reached is not None else "timeout"
+            )
+            for rel_dir in chunk:
+                if outcome == "ok":
+                    summaries[rel_dir] = state.summary(rel_dir)
+                elif outcome == "partial" and (
+                    state.ordered
+                    and state.reached is not None
+                    and prefixes[rel_dir] < state.reached
+                ):
+                    summaries[rel_dir] = state.summary(rel_dir)
+                elif outcome == "failed":
+                    summaries[rel_dir] = {"error": True}
+                else:
+                    summaries[rel_dir] = {"unknown": True}
     return summaries
 
 
@@ -2271,10 +2486,17 @@ def _collect_worktree_changes(
                 if kind == "work":
                     changed.add(shared_overflow)
                 elif kind == "notes":
-                    # Notes alone changed: report them as notes (Stop never
-                    # counts a path inside a ``.living/`` folder as work), so
-                    # the turn is still seen and its baseline moves on.
-                    changed.add(f"{shared_overflow.rstrip('/')}/{path_class.NOTES_DIR}/")
+                    # Notes alone changed: report each notes folder that
+                    # changed, by its own path (Stop never counts a path
+                    # inside a ``.living/`` folder as work), so the turn is
+                    # still seen and its baseline moves on.
+                    changed.update(
+                        f"{folder}/"
+                        for folder in _overflow_notes_changed(
+                            baseline_overflow[shared_overflow],
+                            current_overflow[shared_overflow],
+                        )
+                    )
             elif _overflow_change(
                 baseline_overflow[shared_overflow], current_overflow[shared_overflow]
             ):

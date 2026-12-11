@@ -1200,9 +1200,12 @@ def test_capped_dir_fingerprint_holds_no_path_list(
         (big / f"{idx:03d}.py").write_text("x = 1\n")
     (big / ".living" / "learnings.md").write_text("# L\n")
     summary = build_snapshot(repo)["overflow_dirs"]["big/"]["summary"]
-    assert summary["listed"] == 40 and summary["notes_listed"] == 1
-    assert set(summary) == {"format", "listed", "digest", "notes_listed", "notes_digest"}
-    assert all(len(summary[key]) == 32 for key in ("digest", "notes_digest"))
+    assert summary["listed"] == 40 and len(summary["digest"]) == 32
+    assert set(summary) == {"format", "listed", "digest", "notes"}
+    # Notes are kept per notes folder: a count and a digest for each.
+    assert list(summary["notes"]) == ["big/.living"]
+    count, digest = summary["notes"]["big/.living"]
+    assert count == 1 and len(digest) == 32
 
 
 def test_capped_dir_fingerprint_reads_stop_at_the_time_limit(
@@ -1225,10 +1228,10 @@ def test_capped_dir_fingerprint_reads_stop_at_the_time_limit(
     real_entry_hash = sfc._entry_hash
     reads: list[bytes] = []
 
-    def slow_entry_hash(raw: bytes, full_path: bytes) -> Any:
+    def slow_entry_hash(raw: bytes, *args: Any) -> Any:
         reads.append(raw)
         time.sleep(0.1)
-        return real_entry_hash(raw, full_path)
+        return real_entry_hash(raw, *args)
 
     monkeypatch.setattr(sfc, "_entry_hash", slow_entry_hash)
     monkeypatch.setenv("MYCELIUM_UNTRACKED_EXPANDED_RECOUNT_TIMEOUT_MS", "1000")
@@ -1236,3 +1239,168 @@ def test_capped_dir_fingerprint_reads_stop_at_the_time_limit(
     assert slow["overflow_dirs"]["big/"]["summary"] == {"unknown": True}
     assert len(reads) < 40
     assert collect_changes(repo, baseline) == []
+
+
+def _slow_reads(monkeypatch: pytest.MonkeyPatch, delay: Any) -> list[bytes]:
+    """Make each metadata read of a listed path take ``delay(raw)`` seconds."""
+    import session_file_changes as sfc
+
+    real_entry_hash = sfc._entry_hash
+    reads: list[bytes] = []
+
+    def slow_entry_hash(raw: bytes, *args: Any) -> Any:
+        reads.append(raw)
+        time.sleep(delay(raw))
+        return real_entry_hash(raw, *args)
+
+    monkeypatch.setattr(sfc, "_entry_hash", slow_entry_hash)
+    return reads
+
+
+def test_a_time_limit_leaves_only_the_unfinished_capped_dirs_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Capped folders are fingerprinted in one batch. When the batch runs out
+    # of time, a folder whose every path was already read keeps its
+    # fingerprint; only the ones not finished are unknown. Marking the whole
+    # batch unknown hid an edit in a folder that had been read in full.
+    import session_file_changes as sfc
+
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "5")
+    repo = _repo(tmp_path)
+    for name in ("aa", "bb", "cc"):
+        (repo / name).mkdir()
+        for idx in range(30):
+            (repo / name / f"{idx:03d}.py").write_text("x = 1\n")
+    baseline = build_snapshot(repo)
+    assert sorted(baseline["overflow_dirs"]) == ["aa/", "bb/", "cc/"]
+
+    _slow_reads(monkeypatch, lambda raw: 0.2 if raw.startswith(b"bb/") else 0.0)
+    summaries = sfc._untracked_summaries(repo, ["aa", "bb", "cc"], 2.0)
+    assert summaries["aa"] == baseline["overflow_dirs"]["aa/"]["summary"]
+    assert summaries["bb"] == {"unknown": True}
+    assert summaries["cc"] == {"unknown": True}
+
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_EXPANDED_RECOUNT_TIMEOUT_MS", "2000")
+    assert collect_changes(repo, baseline) == []
+    (repo / "aa" / "029.py").write_text("x = 20\n")
+    assert collect_changes(repo, baseline) == ["aa/"]
+
+
+def test_loose_file_reads_stop_at_their_time_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The limit is checked before every read and before the digest is
+    # published, not once per few hundred paths.
+    import session_file_changes as sfc
+
+    repo = _repo(tmp_path)
+    paths = []
+    for idx in range(12):
+        (repo / f"{idx:03d}.py").write_text("x = 1\n")
+        paths.append(f"{idx:03d}.py")
+    assert "digest" in sfc._bounded_paths_summary(repo, paths, 30.0)
+    reads = _slow_reads(monkeypatch, lambda raw: 0.05)
+    assert sfc._bounded_paths_summary(repo, paths, 0.02) == {"unknown": True}
+    assert len(reads) <= 1
+    # The last read ending past the limit publishes nothing either.
+    reads.clear()
+    assert sfc._bounded_paths_summary(repo, paths[:1], 0.02) == {"unknown": True}
+
+
+@pytest.mark.parametrize("kind", ["loose", "listing"])
+def test_one_stalled_read_cannot_outlive_the_time_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    # A read that stalls (a dead network mount) cannot be interrupted, so the
+    # reads run apart from the caller, which stops waiting at the limit.
+    import session_file_changes as sfc
+
+    repo = _repo(tmp_path)
+    big = repo / "big"
+    big.mkdir()
+    for idx in range(12):
+        (big / f"{idx:03d}.py").write_text("x = 1\n")
+    _slow_reads(monkeypatch, lambda raw: 8.0 if raw.endswith(b"005.py") else 0.0)
+    started = time.monotonic()
+    if kind == "loose":
+        paths = [f"big/{idx:03d}.py" for idx in range(12)]
+        summary = sfc._bounded_paths_summary(repo, paths, 0.3)
+    else:
+        summary = sfc._untracked_summaries(repo, ["big"], 0.3)["big"]
+    assert summary == {"unknown": True}
+    assert time.monotonic() - started < 4.0
+
+
+def _deep_file(folder: Path, parts: int) -> tuple[bytes, Path]:
+    """Create ``folder/<200 x>/.../deep.py`` without ever spelling it in full."""
+    name = "x" * 200
+    fd = os.open(folder, os.O_RDONLY)
+    try:
+        for _ in range(parts):
+            os.mkdir(name, dir_fd=fd)
+            inner = os.open(name, os.O_RDONLY, dir_fd=fd)
+            os.close(fd)
+            fd = inner
+        handle = os.open("deep.py", os.O_WRONLY | os.O_CREAT, 0o644, dir_fd=fd)
+        os.write(handle, b"x = 1\n")
+        os.close(handle)
+    finally:
+        os.close(fd)
+    return ("/".join([name] * parts) + "/deep.py").encode(), folder
+
+
+def _rewrite_deep(folder: Path, rel: bytes, data: bytes) -> None:
+    parts = rel.split(b"/")
+    fd = os.open(folder, os.O_RDONLY)
+    try:
+        for part in parts[:-1]:
+            inner = os.open(part, os.O_RDONLY, dir_fd=fd)
+            os.close(fd)
+            fd = inner
+        handle = os.open(parts[-1], os.O_WRONLY | os.O_TRUNC, dir_fd=fd)
+        os.write(handle, data)
+        os.close(handle)
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs directory file descriptors")
+@pytest.mark.parametrize("parts", [5, 8])
+def test_a_listed_path_longer_than_the_path_limit_is_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parts: int
+) -> None:
+    # macOS refuses a path spelled in more than 1,024 bytes. A file git lists
+    # can be deeper than that from the filesystem root (five 200-byte
+    # folders) or from the repository root (eight). Reading it by its full
+    # spelling failed, and the untouched folder then counted as changed on
+    # every comparison.
+    import session_file_changes as sfc
+
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    repo = _repo(tmp_path)
+    big = repo / "big"
+    big.mkdir()
+    for idx in range(11):
+        (big / f"{idx:03d}.py").write_text("x = 1\n")
+    rel, _ = _deep_file(big, parts)
+    raw = b"big/" + rel
+    assert len(os.fsencode(repo)) + len(raw) > 1024
+
+    with_deep = sfc._bounded_paths_summary(repo, [os.fsdecode(raw)], 30.0)
+    assert "digest" in with_deep
+    _rewrite_deep(big, rel, b"x = 20\n")
+    assert sfc._bounded_paths_summary(repo, [os.fsdecode(raw)], 30.0) != with_deep
+
+    listed = subprocess.run(
+        ["git", "-C", str(repo), "ls-files", "--others", "-z", "--", "big"],
+        capture_output=True,
+    )
+    if listed.returncode != 0 or raw not in listed.stdout.split(b"\0"):
+        pytest.skip("git does not list a path this long here")
+    baseline = build_snapshot(repo)
+    summary = baseline["overflow_dirs"]["big/"]["summary"]
+    assert summary.get("listed") == 12, summary
+    assert collect_changes(repo, baseline) == []
+    _rewrite_deep(big, rel, b"x = 300\n")
+    assert collect_changes(repo, baseline) == ["big/"]
