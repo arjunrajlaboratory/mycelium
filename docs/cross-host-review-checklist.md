@@ -10,7 +10,9 @@ hook, filesystem, or lifecycle boundaries.
 
 ## How to Use This Checklist
 
-1. Record the exact base commit and head commit being reviewed.
+1. Record the exact base commit and head commit being reviewed, and the risk
+   families (`skills/develop/references/risk-families.md`) the change touches,
+   with the design decisions written for each.
 2. Review the complete `base...head` diff, including generated or packaged
    files, rather than only the most recent commit.
 3. Mark every item **Pass**, **Fail**, or **N/A**, with a test, command, or code
@@ -787,6 +789,8 @@ python3 -m compileall -q skills/core/scripts
 python3 -m json.tool .claude-plugin/plugin.json >/dev/null
 python3 -m json.tool .codex-plugin/plugin.json >/dev/null
 python3 -m json.tool hooks/hooks.json >/dev/null
+python3 tools/corpus_flip_check.py --base origin/main
+python3 tools/develop_lint.py --base origin/main
 git diff --check
 ```
 
@@ -805,9 +809,11 @@ Also perform:
 - [ ] Real-host conclusions come from the automatic event stream and filesystem
       effects; the agent's self-report is checked against, not substituted for,
       those primary observations.
+- [ ] `tools/corpus_flip_check.py` and `tools/develop_lint.py` output on the
+      final head, with every changed answer and every finding explained.
 - [ ] CI verification against the exact final head commit.
 - [ ] Codex review against the exact final head, with no unresolved P1 or P2
-      findings.
+      findings (except as the merge gate's stopping-rule item allows).
 
 ## Merge Gate
 
@@ -817,5 +823,9 @@ A cross-host lifecycle change is ready to merge only when:
 - [ ] All required regression and stress tests pass locally and in CI.
 - [ ] Fresh install, migration, and natural-dispatch smoke tests pass.
 - [ ] The exact final commit has been reviewed, not merely an earlier revision.
-- [ ] There are no unresolved P1 or P2 findings.
+- [ ] There are no unresolved P1 or P2 findings, or the develop skill's
+      review stopping rule (step 8) fired, the design changed, and each
+      remaining finding is outside the design contract stated in the PR.
+- [ ] The PR records the review-round table: findings per round by risk
+      family and module, and which findings earlier fixes caused.
 - [ ] Any remaining lower-priority risk is recorded and explicitly accepted.

@@ -1,0 +1,223 @@
+"""Tests for the corpus flip check. Synthetic repositories only."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+SCRIPT = Path(__file__).with_name("corpus_flip_check.py")
+SPEC = importlib.util.spec_from_file_location("corpus_flip_check", SCRIPT)
+assert SPEC is not None and SPEC.loader is not None
+flip = importlib.util.module_from_spec(SPEC)
+sys.modules["corpus_flip_check"] = flip
+SPEC.loader.exec_module(flip)
+
+BASE_MODULE = """\
+import os
+import sys
+import time
+
+import helper
+
+
+def crashy(cmd):
+    if cmd == "exit":
+        sys.exit(3)
+    if cmd == "die":
+        os._exit(4)
+    return cmd.startswith("python")
+
+
+def chatty(cmd):
+    print('{"value": true}')
+    print("debug")
+    sys.stderr.write("x" * 200_000)
+    return cmd == "zz"
+
+
+def reads(cmd):
+    return sys.stdin.read()
+
+
+def helped(cmd):
+    return helper.is_python(cmd)
+
+def classify(cmd):
+    if cmd == "hang":
+        time.sleep(60)
+    return cmd.startswith("python")
+
+def where(path):
+    return path.replace("@", "at")
+"""
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+
+
+def _write_corpus(repo: Path, name: str, cases: list[dict]) -> None:
+    corpora = repo / flip.CORPORA_REL
+    corpora.mkdir(parents=True, exist_ok=True)
+    (corpora / name).write_text("".join(json.dumps(case) + "\n" for case in cases))
+
+
+@pytest.fixture()
+def repo(tmp_path: Path) -> Path:
+    root = tmp_path / "repo"
+    scripts = root / flip.SCRIPTS_REL
+    scripts.mkdir(parents=True)
+    _git(root, "init", "-q", "-b", "main")
+    _git(root, "config", "user.email", "flip@example.invalid")
+    _git(root, "config", "user.name", "Flip Test")
+    _git(root, "config", "commit.gpgsign", "false")
+    (scripts / "mod.py").write_text(BASE_MODULE)
+    (scripts / "other.py").write_text("def f(x):\n    return x\n")
+    (scripts / "helper.py").write_text(
+        "def is_python(cmd):\n    return cmd.startswith('python')\n")
+    _write_corpus(root, "mod.classify.jsonl", [
+        {"args": ["python run.py"], "expect": True, "note": "pinned"},
+        {"args": ["pythonic run.py"], "note": "word boundary"},
+        {"args": ["ls"], "expect": False},
+    ])
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "base")
+    _git(root, "checkout", "-q", "-b", "feature")
+    return root
+
+
+def _change(repo: Path, old: str, new: str) -> None:
+    path = repo / flip.SCRIPTS_REL / "mod.py"
+    path.write_text(path.read_text().replace(old, new))
+
+
+def _reports(repo: Path, **kwargs) -> list:
+    return flip.run(repo, "main", all_corpora=kwargs.pop("all_corpora", False),
+                    python=sys.executable, **kwargs)
+
+
+def test_unchanged_module_is_skipped_unless_all(repo: Path) -> None:
+    assert _reports(repo) == []
+    (report,) = _reports(repo, all_corpora=True)
+    assert report.clean and report.inputs == 3
+
+
+def test_a_helper_change_checks_every_corpus(repo: Path) -> None:
+    _write_corpus(repo, "mod.helped.jsonl", [{"args": ["python a.py"]}])
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "corpus")
+    helper = repo / flip.SCRIPTS_REL / "helper.py"
+    helper.write_text("def is_python(cmd):\n    return False\n")
+    reports = {r.name: r for r in _reports(repo)}
+    assert reports["mod.helped.jsonl"].changes == [
+        'LOST ["python a.py"]: {"value": true} -> {"value": false}']
+
+
+def test_one_crashing_input_does_not_hide_the_others(repo: Path) -> None:
+    _write_corpus(repo, "mod.crashy.jsonl", [
+        {"args": ["exit"]}, {"args": ["die"]}, {"args": ["python a.py"]},
+    ])
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "corpus")
+    _change(repo, 'return cmd.startswith("python")\n\n\ndef chatty',
+            'return False\n\n\ndef chatty')
+    reports = {r.name: r for r in _reports(repo)}
+    report = reports["mod.crashy.jsonl"]
+    assert report.note == ""
+    assert report.changes == ['LOST ["python a.py"]: {"value": true} -> {"value": false}']
+    assert flip.main(["--repo", str(repo), "--base", "main"]) == 1
+
+
+def test_crash_answers_are_recorded(repo: Path) -> None:
+    _write_corpus(repo, "mod.crashy.jsonl", [
+        {"args": ["exit"], "expect": "never"}, {"args": ["die"], "expect": "never"},
+        {"args": ["python a.py"], "expect": True},
+    ])
+    failures = {r.name: r for r in _reports(repo, all_corpora=True)}["mod.crashy.jsonl"]
+    assert failures.expect_failures[0].endswith('got {"error": "SystemExit"}')
+    assert failures.expect_failures[1].endswith('got {"error": "Exit 4"}')
+    assert len(failures.expect_failures) == 2
+
+
+def test_printed_output_cannot_shift_answers(repo: Path) -> None:
+    _write_corpus(repo, "mod.chatty.jsonl", [{"args": ["a"]}, {"args": ["zz"]}])
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "corpus")
+    _change(repo, 'return cmd == "zz"', 'return cmd == "a"')
+    reports = {r.name: r for r in _reports(repo, case_timeout=5.0)}
+    assert sorted(reports["mod.chatty.jsonl"].changes) == [
+        'GAINED ["a"]: {"value": false} -> {"value": true}',
+        'LOST ["zz"]: {"value": true} -> {"value": false}',
+    ]
+
+
+def test_the_function_sees_an_empty_stdin(repo: Path) -> None:
+    _write_corpus(repo, "mod.reads.jsonl", [{"args": ["x"], "expect": ""}])
+    reports = {r.name: r for r in _reports(repo, all_corpora=True, case_timeout=5.0)}
+    assert reports["mod.reads.jsonl"].clean
+
+
+def test_lost_and_gained_answers_are_reported(repo: Path) -> None:
+    _change(repo, 'return cmd.startswith("python")',
+            'return cmd.startswith("python ") or cmd == "ls"')
+    (report,) = _reports(repo)
+    tags = sorted(line.split()[0] for line in report.changes)
+    assert tags == ["GAINED", "LOST"]
+    assert any("word boundary" in line for line in report.changes)
+    # The pinned answer for "ls" no longer holds either.
+    assert len(report.expect_failures) == 1 and '"ls"' in report.expect_failures[0]
+    assert flip.main(["--repo", str(repo), "--base", "main"]) == 1
+
+
+def test_exceptions_are_answers_too(repo: Path) -> None:
+    _change(repo, 'return cmd.startswith("python")', 'return cmd.startswith(None)')
+    (report,) = _reports(repo)
+    assert all('"TypeError"' in line for line in report.changes)
+    assert len(report.changes) == 3
+
+
+def test_a_hang_is_recorded_and_later_inputs_still_run(repo: Path) -> None:
+    _write_corpus(repo, "mod.classify.jsonl", [
+        {"args": ["hang"]},
+        {"args": ["python x.py"], "expect": True},
+    ])
+    _change(repo, "time.sleep(60)", "return False")
+    (report,) = _reports(repo, case_timeout=1.0)
+    assert report.changes == ['CHANGED ["hang"]: {"error": "Timeout"} -> {"value": false}']
+    assert report.expect_failures == []
+
+
+def test_tmpdir_placeholder_is_the_same_path_for_both_versions(repo: Path) -> None:
+    _write_corpus(repo, "mod.where.jsonl", [{"args": ["@TMPDIR@/a"]}])
+    path = repo / flip.SCRIPTS_REL / "mod.py"
+    path.write_text(path.read_text() + "\n# touched\n")
+    reports = {r.name: r for r in _reports(repo)}
+    assert reports["mod.where.jsonl"].clean
+
+
+def test_new_module_has_no_base_to_compare(repo: Path) -> None:
+    scripts = repo / flip.SCRIPTS_REL
+    (scripts / "fresh.py").write_text("def g(x):\n    return x * 2\n")
+    _write_corpus(repo, "fresh.g.jsonl", [{"args": [2], "expect": 4}])
+    reports = {r.name: r for r in _reports(repo)}
+    assert reports["fresh.g.jsonl"].clean
+    assert "no base version" in reports["fresh.g.jsonl"].note
+
+
+def test_missing_function_is_a_setup_error(repo: Path) -> None:
+    _write_corpus(repo, "mod.nothing.jsonl", [{"args": [1]}])
+    _change(repo, "import time", "import time  # touched")
+    with pytest.raises(flip.SetupError):
+        _reports(repo)
+    assert flip.main(["--repo", str(repo), "--base", "main"]) == 2
+
+
+def test_neither_version_writes_bytecode_into_the_tree(repo: Path) -> None:
+    _change(repo, "import time", "import time  # touched")
+    _reports(repo)
+    assert not list((repo / flip.SCRIPTS_REL).rglob("__pycache__"))

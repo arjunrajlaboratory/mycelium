@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""Flag recurring defect idioms in the lines a branch adds.
+
+The develop skill's risk families (``skills/develop/references/risk-families.md``)
+name idioms that reviewers have reported again and again. This lint looks only
+at lines the branch adds or changes relative to ``--base`` (committed, staged,
+unstaged, and untracked), so existing code does not drown the signal:
+
+* ``path-text-compare`` (family C): a path compared as text after
+  ``resolve()``, ``realpath``, or ``abspath``. Text comparison misses macOS case
+  aliases, Unicode spellings, and hard links; use
+  ``mycelium_guards.same_file`` or ``is_within``.
+* ``local-atomic-writer`` (families D and E): a new local atomic-write helper.
+  Six modules already carry their own copy; use
+  ``mycelium_locks.atomic_write_text``.
+* ``copied-rule`` (family E): a sentence of twelve or more words, added to a
+  skill, convention, hook, or README document, that already appears in another
+  such document. Copies of one rule drift apart; state it once and refer to it.
+
+Suppress one finding with ``develop-lint: allow <rule>`` on the same line (a
+``#`` comment in Python, an HTML comment in Markdown) and say why in the PR.
+
+Exit status: 0 with no findings, 1 with findings, 2 when Git cannot answer.
+Stdlib only and Python 3.10+ compatible.
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+# A normalized path (resolve/realpath/abspath, optionally wrapped in str() or
+# followed by .as_posix()) compared with == / != or tested with .startswith().
+_NORMALIZED = (
+    r"(?:\.resolve\([^()]*\)(?:\.as_posix\(\))?|realpath\([^()]*\)|abspath\([^()]*\))\)?"
+)
+PATH_TEXT_COMPARE = re.compile(
+    _NORMALIZED + r"\s*(?:==|!=|\.startswith\()"
+    r"|(?:==|!=)\s*[\w.\[\]()\"']*?(?:\.resolve\(|realpath\(|abspath\()"
+)
+LOCAL_ATOMIC_WRITER = re.compile(r"^\s*(?:async\s+)?def\s+_?\w*atomic\w*\s*\(")
+ALLOW = re.compile(r"develop-lint:\s*allow\s+([\w-]+)")
+
+RULE_DOC_ROOTS = ("skills/", "network/", "hooks/", "commands/")
+RULE_DOC_FILES = ("README.md", "AGENTS.md", "CONTRIBUTING.md")
+MIN_RULE_WORDS = 12
+ATOMIC_HOME = "skills/core/scripts/mycelium_locks.py"
+
+
+@dataclass(frozen=True)
+class Finding:
+    path: str
+    line: int
+    rule: str
+    message: str
+
+    def render(self) -> str:
+        return f"{self.path}:{self.line}: {self.rule}: {self.message}"
+
+
+class GitError(RuntimeError):
+    pass
+
+
+def _git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise GitError(f"git {' '.join(args)}: {proc.stderr.strip()}")
+    return proc.stdout
+
+
+def _unquote(name: str) -> str:
+    """Undo Git's C-style quoting of a path that holds special characters."""
+    if len(name) < 2 or not (name.startswith('"') and name.endswith('"')):
+        return name
+    raw = name[1:-1].encode("latin-1", errors="backslashreplace")
+    return raw.decode("unicode_escape").encode("latin-1").decode("utf-8", errors="replace")
+
+
+def added_lines(repo: Path, base: str) -> dict[str, list[tuple[int, str]]]:
+    """Lines added since the merge base of ``base`` and HEAD, by file."""
+    merge_base = _git(repo, "merge-base", base, "HEAD").strip()
+    diff = _git(
+        repo, "-c", "core.quotePath=false", "diff", "--unified=0", "--no-color",
+        "--no-ext-diff", "--no-renames", "--diff-filter=AM", merge_base, "--",
+    )
+    result: dict[str, list[tuple[int, str]]] = {}
+    current: str | None = None
+    in_header = False
+    line_no = 0
+    for raw in diff.splitlines():
+        if raw.startswith("diff --git "):
+            in_header = True
+            current = None
+            continue
+        if in_header:
+            # Only the header names the file; an added line that itself
+            # starts with "++ " must not be read as one.
+            if raw.startswith("+++ "):
+                target = _unquote(raw[4:])
+                current = target[2:] if target.startswith("b/") else None
+            elif raw.startswith("@@"):
+                in_header = False
+            else:
+                continue
+            if in_header:
+                continue
+        if raw.startswith("@@"):
+            match = re.search(r"\+(\d+)(?:,(\d+))?", raw)
+            line_no = int(match.group(1)) if match else 0
+            continue
+        if current is None:
+            continue
+        if raw.startswith("+"):
+            result.setdefault(current, []).append((line_no, raw[1:]))
+            line_no += 1
+    untracked = _git(repo, "-c", "core.quotePath=false", "ls-files", "--others",
+                     "--exclude-standard", "-z")
+    for rel in filter(None, untracked.split("\0")):
+        path = repo / rel
+        if not path.is_file() or path.is_symlink():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        result[rel] = list(enumerate(text.splitlines(), start=1))
+    return result
+
+
+def _allowed(line: str, rule: str) -> bool:
+    return any(match.group(1) == rule for match in ALLOW.finditer(line))
+
+
+def _is_test(rel: str) -> bool:
+    name = Path(rel).name
+    return name.startswith("test_") or name == "conftest.py"
+
+
+def check_python(rel: str, lines: list[tuple[int, str]]) -> list[Finding]:
+    if not rel.endswith(".py") or _is_test(rel):
+        return []
+    findings = []
+    for number, line in lines:
+        code = line.split("#", 1)[0]
+        if PATH_TEXT_COMPARE.search(code) and not _allowed(line, "path-text-compare"):
+            findings.append(Finding(
+                rel, number, "path-text-compare",
+                "paths compared as text; use mycelium_guards.same_file or is_within",
+            ))
+        if (
+            rel != ATOMIC_HOME
+            and LOCAL_ATOMIC_WRITER.search(code)
+            and not _allowed(line, "local-atomic-writer")
+        ):
+            findings.append(Finding(
+                rel, number, "local-atomic-writer",
+                "new local atomic writer; use mycelium_locks.atomic_write_text",
+            ))
+    return findings
+
+
+def _is_rule_doc(rel: str) -> bool:
+    if not rel.endswith(".md"):
+        return False
+    return rel in RULE_DOC_FILES or rel.startswith(RULE_DOC_ROOTS)
+
+
+_MARKUP = re.compile(r"^\s*(?:>\s*)*(?:[-*+]\s+|\d+[.)]\s+|#+\s+)?")
+
+
+def _normalize(text: str) -> str:
+    stripped = "\n".join(_MARKUP.sub("", line) for line in text.splitlines())
+    stripped = stripped.replace("*", "").replace("`", "")
+    return " ".join(stripped.split()).lower()
+
+
+def _sentences(block: str) -> list[str]:
+    flat = " ".join(_MARKUP.sub("", line) for line in block.splitlines())
+    flat = flat.replace("*", "").replace("`", "")
+    parts = re.split(r"(?<=[.!?])\s+", flat)
+    return [part.strip() for part in parts if len(part.split()) >= MIN_RULE_WORDS]
+
+
+_HEADING = re.compile(r"^\s{0,3}#{1,6}(?:\s|$)")
+_ITEM_START = re.compile(r"^\s*(?:>\s*)*(?:[-*+]|\d+[.)])\s")
+
+
+def _blocks(lines: list[tuple[int, str]]) -> list[tuple[int, str]]:
+    """Paragraphs and list items of added lines; headings are skipped."""
+    blocks: list[tuple[int, list[str]]] = []
+    previous = None
+    for number, line in lines:
+        if not line.strip() or _HEADING.match(line):
+            previous = None
+            continue
+        if _ITEM_START.match(line):
+            previous = None
+        if previous is not None and number == previous + 1:
+            blocks[-1][1].append(line)
+        else:
+            blocks.append((number, [line]))
+        previous = number
+    return [(start, "\n".join(body)) for start, body in blocks]
+
+
+def rule_docs(repo: Path) -> dict[str, str]:
+    tracked = _git(repo, "-c", "core.quotePath=false", "ls-files", "-z", "--cached",
+                   "--others", "--exclude-standard")
+    docs = {}
+    for rel in filter(None, tracked.split("\0")):
+        if not _is_rule_doc(rel):
+            continue
+        path = repo / rel
+        if not path.is_file() or path.is_symlink():
+            continue
+        try:
+            docs[rel] = _normalize(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError):
+            continue
+    return docs
+
+
+def check_copied_rules(
+    rel: str, lines: list[tuple[int, str]], docs: dict[str, str]
+) -> list[Finding]:
+    if not _is_rule_doc(rel):
+        return []
+    findings = []
+    for start, block in _blocks(lines):
+        if _allowed(block, "copied-rule"):
+            continue
+        for sentence in _sentences(block):
+            needle = _normalize(sentence)
+            others = sorted(other for other, text in docs.items()
+                            if other != rel and needle in text)
+            if others:
+                preview = sentence if len(sentence) <= 80 else sentence[:77] + "..."
+                findings.append(Finding(
+                    rel, start, "copied-rule",
+                    f"sentence also in {', '.join(others[:3])}: \"{preview}\"",
+                ))
+    return findings
+
+
+def lint(repo: Path, base: str) -> list[Finding]:
+    changes = added_lines(repo, base)
+    docs = rule_docs(repo) if any(_is_rule_doc(rel) for rel in changes) else {}
+    findings: list[Finding] = []
+    for rel in sorted(changes):
+        findings.extend(check_python(rel, changes[rel]))
+        findings.extend(check_copied_rules(rel, changes[rel], docs))
+    return findings
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
+    parser.add_argument("--base", default="origin/main",
+                        help="ref the branch is compared with (default: origin/main)")
+    parser.add_argument("--repo", type=Path, default=Path.cwd(),
+                        help="repository to lint (default: current directory)")
+    args = parser.parse_args(argv)
+    try:
+        root = Path(_git(args.repo, "rev-parse", "--show-toplevel").strip())
+        findings = lint(root, args.base)
+    except GitError as error:
+        print(f"develop_lint: {error}", file=sys.stderr)
+        return 2
+    for finding in findings:
+        print(finding.render())
+    if findings:
+        print(f"{len(findings)} finding(s). Fix them, or explain each in the PR "
+              "and suppress it with `develop-lint: allow <rule>`.")
+        return 1
+    print("develop_lint: no findings.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
