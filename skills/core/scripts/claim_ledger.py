@@ -21,6 +21,7 @@ import errno
 import hashlib
 import json
 import os
+import posixpath
 import re
 import stat
 import sys
@@ -2505,6 +2506,7 @@ def _scan_observed_lineage(
     dep_warnings: list[dict[str, Any]] = []
     lineage_warnings: list[dict[str, Any]] = []
     seen_dep: set[tuple[str, str, str, str]] = set()
+    pending_observed_inputs: dict[tuple[str, str, str], str] = {}
 
     try:
         entries = sorted(lineage_dir.iterdir(), key=lambda p: p.name)
@@ -2753,21 +2755,7 @@ def _scan_observed_lineage(
                     for cid in target_claims:
                         _, covered_all = coverage_by_claim[cid]
                         if in_rel not in covered_all:
-                            key = (cid, "lineage_undeclared_input", script_rel, in_rel)
-                            if key not in seen_dep:
-                                seen_dep.add(key)
-                                dep_warnings.append({
-                                    "claim_id": cid,
-                                    "kind": "lineage_undeclared_input",
-                                    "evidence": "inferred",
-                                    "source": script_rel,
-                                    "target": in_rel,
-                                    "manifest": manifest_rel,
-                                    "message": (
-                                        f"inferred lineage ({manifest_rel}) lists {in_rel} as a possible "
-                                        f"input to {script_rel}, which is not declared in {cid} depends_on"
-                                    ),
-                                })
+                            pending_observed_inputs.setdefault((cid, script_rel, in_rel), manifest_rel)
 
         raw_data_cmds = doc.get("data_commands")
         if raw_data_cmds is not None:
@@ -2860,6 +2848,62 @@ def _scan_observed_lineage(
                 "unresolved_calls": unresolved_calls,
                 "message": f"{manifest_rel}: " + "; ".join(parts),
             })
+
+    # Collapse >=3 unique undeclared sibling inputs under one non-root directory per
+    # (claim_id, script_rel) into one bounded summary warning (mirroring claim_declared_dag).
+    grouped_obs: dict[tuple[str, str, str], list[tuple[str, str]]] = defaultdict(list)
+    for (cid, script_rel, in_rel), first_manifest in sorted(pending_observed_inputs.items()):
+        parent_dir = posixpath.dirname(in_rel)
+        grouped_obs[(cid, script_rel, parent_dir)].append((in_rel, first_manifest))
+
+    group_min = claim_declared_dag.MULTI_FILE_INPUT_GROUP_MIN
+    sample_lim = claim_declared_dag.MULTI_FILE_INPUT_SAMPLE_LIMIT
+    for (cid, script_rel, parent_dir), items in sorted(grouped_obs.items()):
+        if parent_dir and len(items) >= group_min:
+            manifests_in_group = sorted({m for _, m in items})
+            first_manifest = manifests_in_group[0]
+            sample_paths = [p for p, _ in items[:sample_lim]]
+            sample_sources = [{"path": p, "manifest": m} for p, m in items[:sample_lim]]
+            sample_names = [posixpath.basename(p) for p in sample_paths]
+            ellipsis = ", ..." if len(items) > sample_lim else ""
+            manifest_desc = (
+                first_manifest
+                if len(manifests_in_group) == 1
+                else f"{len(manifests_in_group)} manifests, e.g., {first_manifest}"
+            )
+            dep_warnings.append({
+                "claim_id": cid,
+                "kind": "lineage_undeclared_input",
+                "evidence": "inferred",
+                "source": script_rel,
+                "target": f"{parent_dir}/",
+                "manifest": first_manifest,
+                "manifests": manifests_in_group,
+                "grouped": True,
+                "directory": parent_dir,
+                "count": len(items),
+                "sample_paths": sample_paths,
+                "sample_sources": sample_sources,
+                "message": (
+                    f"inferred lineage ({manifest_desc}) lists {len(items)} possible input files "
+                    f"under {parent_dir}/ (e.g., {', '.join(sample_names)}{ellipsis}) for "
+                    f"{script_rel}, which are not declared in {cid} depends_on"
+                ),
+            })
+        else:
+            for in_rel, first_manifest in items:
+                dep_warnings.append({
+                    "claim_id": cid,
+                    "kind": "lineage_undeclared_input",
+                    "evidence": "inferred",
+                    "source": script_rel,
+                    "target": in_rel,
+                    "manifest": first_manifest,
+                    "message": (
+                        f"inferred lineage ({first_manifest}) lists {in_rel} as a possible "
+                        f"input to {script_rel}, which is not declared in {cid} depends_on"
+                    ),
+                })
 
     return dep_warnings, lineage_warnings
 
