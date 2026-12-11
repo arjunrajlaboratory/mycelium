@@ -448,7 +448,7 @@ def test_handoff_guidance_names_the_exact_required_headings(tmp_path):
     assert acted.returncode == 0, acted.stderr
     directive = json.loads(acted.stdout)["hookSpecificOutput"]["additionalContext"]
     assert "MYCELIUM POST-ACTION PROTOCOL" in directive
-    summary_step = directive[directive.index("10. SESSION SUMMARY:"):]
+    summary_step = directive[directive.index("Handoff:"):]
     assert _named_headings(summary_step) == list(headings)
     assert FALLBACK_RULE in summary_step
     assert BODY_RULE in summary_step

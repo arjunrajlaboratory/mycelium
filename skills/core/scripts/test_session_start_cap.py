@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import time
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
@@ -37,12 +38,26 @@ def fake_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     for name in list(os.environ):
         if name.startswith("MYCELIUM_"):
             monkeypatch.delenv(name)
+    # Every start launches the store checks detached; wait for them, so one
+    # start's audit never overlaps the next start's.
+    monkeypatch.setenv("MYCELIUM_KNOWLEDGE_AUDIT_WAIT", "1")
     return home
 
 
-def _make_audit_due(home: Path) -> None:
-    stamp = home / ".mycelium" / "knowledge" / ".last-audit"
-    stamp.write_text(f"{int(time.time()) - 3 * 86400} daily-audit\n", encoding="utf-8")
+def _make_audit_due(home: Path, repo: Path) -> None:
+    """Leave a knowledge-audit notice pending for the repository's next start.
+
+    A start launches a due audit after its context is out, and the audit's
+    notice is shown by the start after it. So: make the audit due, run one
+    start that waits for it (MYCELIUM_KNOWLEDGE_AUDIT_WAIT=1), and forget the
+    transfer offer that start may have recorded, so the next start shows both.
+    """
+    store = home / ".mycelium" / "knowledge"
+    (store / ".last-audit").write_text(f"{int(time.time()) - 3 * 86400} daily-audit\n", encoding="utf-8")
+    _run_health(repo, {"MYCELIUM_KNOWLEDGE_AUDIT_WAIT": "1", "MYCELIUM_SESSION_START_MAX_CHARS": "0"})
+    for offered in repo.rglob("transfer-offered"):
+        offered.unlink()
+    assert list(repo.rglob("knowledge-audit-notice.txt")), "the audit left no notice"
 
 
 def _init_git_repo(repo: Path) -> None:
@@ -177,18 +192,21 @@ def test_over_cap_session_log_keeps_only_the_newest_two_rows(tmp_path: Path) -> 
 def test_hook_reads_the_knowledge_stamp_from_the_fake_home(tmp_path: Path, fake_home: Path) -> None:
     repo = tmp_path / "stamp-repo"
     _init_git_repo(repo)
+    _write_tagged_learnings(repo, 3)
     ctx = _run_health(repo)["hookSpecificOutput"]["additionalContext"]
-    assert "KNOWLEDGE AUDIT DUE" not in ctx
-    _make_audit_due(fake_home)
+    assert "KNOWLEDGE AUDIT" not in ctx and "KNOWLEDGE PROMOTION" not in ctx
+    _make_audit_due(fake_home, repo)
     ctx = _run_health(repo)["hookSpecificOutput"]["additionalContext"]
-    assert "KNOWLEDGE AUDIT DUE" in ctx
+    assert "KNOWLEDGE PROMOTION:" in ctx
+    stamp = (fake_home / ".mycelium" / "knowledge" / ".last-audit").read_text().split()
+    assert stamp[1] == "daily-audit" and abs(int(stamp[0]) - time.time()) < 120
 
 
 def _write_tagged_learnings(repo: Path, count: int) -> None:
     entries = ["# Learnings\n"]
     for i in range(count):
         entries.append(
-            f"### [2026-11-{(i % 28) + 1:02d}] Learning number {i} about stage {i}\n"
+            f"### [{(date.today() - timedelta(days=i % 10)).isoformat()}] Learning number {i} about stage {i}\n"
             f"- **Tags:** topic-{i % 12}, stage-{i % 7}\n"
             f"Details for entry {i}.\n"
         )
@@ -245,26 +263,26 @@ def test_advisory_blocks_are_shortened_before_the_map_is_cut(
         + "\n".join(f"- Verified step {i} of the clustering pipeline." for i in range(40)),
         encoding="utf-8",
     )
-    _make_audit_due(fake_home)
+    _make_audit_due(fake_home, repo)
 
     full = _run_health(repo, {"MYCELIUM_SESSION_START_MAX_CHARS": "0"})
     full_ctx = full["hookSpecificOutput"]["additionalContext"]
     assert "SESSION HANDOFF PATH" in full_ctx
-    assert "KNOWLEDGE AUDIT DUE" in full_ctx
+    assert "KNOWLEDGE PROMOTION:" in full_ctx
     assert "KNOWLEDGE TRANSFER DUE" in full_ctx
     assert "KNOWLEDGE MAP" in full_ctx
     assert len(full_ctx) > 6000
 
+    _make_audit_due(fake_home, repo)  # the start above showed and removed the notice
     ctx = _run_health(repo)["hookSpecificOutput"]["additionalContext"]
     assert len(ctx) <= 6000
     assert "MYCELIUM SUMMARY" in ctx
     assert "KNOWLEDGE MAP" in ctx
     # Shortened, not dropped: the model still learns what is due and where
-    # the handoff goes.
-    assert "KNOWLEDGE AUDIT DUE" in ctx
-    # The audit block is the only copy of the audit steps, so it is never
-    # shortened: the step that rewrites the stamp must survive the cap.
-    assert "TIMESTAMP — overwrite" in ctx and ".last-audit" in ctx
+    # the handoff goes. The audit's notice can be shortened too: the audit
+    # already ran, so no step of it lives in the text (and a notice that is
+    # not carried whole stays pending for the next start).
+    assert "KNOWLEDGE PROMOTION:" in ctx
     assert "KNOWLEDGE TRANSFER DUE" in ctx
     assert "last-session.md" in ctx
 
@@ -276,22 +294,25 @@ def test_compaction_with_audit_due_keeps_the_map_under_a_small_cap(
     _init_git_repo(repo)
     _write_tagged_learnings(repo, 60)
     _run_health(repo)  # starts the session and builds .living/INDEX.md
-    _make_audit_due(fake_home)
+    _make_audit_due(fake_home, repo)
 
     full = _run_health(repo, {"MYCELIUM_SESSION_START_MAX_CHARS": "0"}, source="compact")
     full_ctx = full["hookSpecificOutput"]["additionalContext"]
-    assert "KNOWLEDGE AUDIT DUE" in full_ctx
+    assert "KNOWLEDGE PROMOTION:" in full_ctx
+    _make_audit_due(fake_home, repo)  # the start above showed and removed the notice
     assert "KNOWLEDGE MAP (re-injected after compaction" in full_ctx
-    assert len(full_ctx) > 3000
 
-    out = _run_health(repo, {"MYCELIUM_SESSION_START_MAX_CHARS": "3000"}, source="compact")
+    # The compaction context is mostly fixed text plus the repository path,
+    # and its map is capped, so its full length moves with the temp path
+    # (under 3000 on a runner with a short TMPDIR). Derive the cap from the
+    # measured length: it always bites by 500 characters and never exceeds
+    # the small cap this test is about.
+    cap = min(3000, len(full_ctx) - 500)
+    out = _run_health(repo, {"MYCELIUM_SESSION_START_MAX_CHARS": str(cap)}, source="compact")
     ctx = out["hookSpecificOutput"]["additionalContext"]
-    assert len(ctx) <= 3000
+    assert len(ctx) <= cap < len(full_ctx)
     assert "KNOWLEDGE MAP (re-injected after compaction" in ctx
-    assert "KNOWLEDGE AUDIT DUE" in ctx
-    # The audit block is the only copy of the audit steps, so it is never
-    # shortened: the step that rewrites the stamp must survive the cap.
-    assert "TIMESTAMP — overwrite" in ctx and ".last-audit" in ctx
+    assert "KNOWLEDGE PROMOTION:" in ctx
 
 
 def test_log_trim_keeps_rows_that_contain_a_literal_backslash_n() -> None:

@@ -183,8 +183,8 @@ def test_core_routes_to_the_reference() -> None:
 
 def test_post_action_directive_names_the_template_and_supersedes() -> None:
     hook = _text(POST_ACTION)
-    line = next(l for l in hook.splitlines() if "5. DECISIONS:" in l)
-    step = line.split("5. DECISIONS:", 1)[1].split("\\n", 1)[0]
+    line = next(l for l in hook.splitlines() if "→ .living/decisions.md" in l)
+    step = line.split("→ .living/decisions.md", 1)[1].split("${MYCELIUM_NL}", 1)[0]
     assert "skills/core/templates/decision-log-entry.md" in step
     assert "**Supersedes**" in step
 
