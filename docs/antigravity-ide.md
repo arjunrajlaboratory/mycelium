@@ -75,7 +75,10 @@ installation under `~/.gemini/config/plugins/mycelium`.
   resolver scans absolute `PATH` entries and standard macOS/Linux GUI fallback
   locations (`/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`,
   `~/.local/bin`, `~/.pyenv/shims`) using isolated `-I -S` probes from `/`.
-  Child base hooks inherit the resolved interpreter through `scripts/shim/python3`.
+  Each probe is killed after 3 seconds (with anything it started) and the next
+  candidate is tried; the search gives up after about 10 seconds, as if no
+  interpreter were found. A pinned `MYCELIUM_PYTHON` that hangs fails the same
+  way, without falling back. Child base hooks inherit the resolved interpreter through `scripts/shim/python3`.
 - **Fail-safe `PreToolUse`:** Even if Python 3.11+ is absent or a Python shim
   hangs, `./scripts/mycelium-antigravity-pre.sh` terminates the worker process
   group at ~1.8 s and always prints `{"decision": "allow"}` with exit status 0.

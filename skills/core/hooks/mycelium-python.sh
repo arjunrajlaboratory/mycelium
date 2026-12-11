@@ -7,6 +7,15 @@
 #
 # If MYCELIUM_PYTHON is set, only that exact interpreter is validated (no
 # silent fallback to another installation).
+#
+# Discovery is time-bounded so a hook can never stall on it. Each probe is
+# killed after MYCELIUM__PYTHON_PROBE_SECONDS (default 3), together with
+# everything it started, and the candidate is skipped. The PATH and fallback
+# search stops after MYCELIUM__PYTHON_SEARCH_SECONDS (default 10) and then fails
+# exactly as when nothing is found. Both knobs are internal (tests shrink them)
+# and accept whole seconds from 1 to 99; any other value means the default.
+# Known limit: a process stuck in uninterruptible I/O (a hard-mounted dead
+# network share) ignores SIGKILL, so no shell-level bound can end that probe.
 
 mycelium__is_safe_abs_path() {
   local candidate="$1"
@@ -20,12 +29,46 @@ mycelium__is_safe_abs_path() {
   return 0
 }
 
+mycelium__limit_seconds() {
+  case "$1" in
+    [1-9]|[1-9][0-9]) printf '%s\n' "$1" ;;
+    *) printf '%s\n' "$2" ;;
+  esac
+}
+
+# Runs "$1" -I -S -c ... from / with stdin closed, for at most "$2" seconds.
+# The candidate runs as its own process group (set -m), and a watchdog inside
+# that group kills the whole group (kill 0) when the limit passes. That reaches
+# a shim's children too, which would otherwise hold the output pipe open, and it
+# still fires if the caller is killed first (the PreToolUse wrapper's watchdog
+# SIGKILLs its own group, which no longer contains the candidate). Once the
+# candidate exits, the group is killed so the watchdog and any leftover child go
+# with it. The function body is a subshell, so set -m never leaks to the caller.
+mycelium__run_bounded_probe() (
+  candidate="$1"
+  limit="$2"
+  set -m
+  (
+    ( PATH="${PATH:-}:/usr/bin:/bin" sleep "$limit" && kill -KILL 0 ) </dev/null >/dev/null 2>&1 &
+    cd / || exit 1
+    exec "$candidate" -I -S -c 'import sys; sys.exit(1) if sys.version_info < (3, 11) else print(sys.executable)' </dev/null 2>/dev/null
+  ) &
+  pid=$!
+  set +m
+  # The shell reports a killed job ("Killed: 9") on its own stderr.
+  { wait "$pid"; } 2>/dev/null
+  status=$?
+  kill -KILL -- "-$pid" 2>/dev/null
+  exit "$status"
+)
+
 mycelium__probe_python_311() {
   local candidate="$1"
+  local limit="${2:-3}"
   mycelium__is_safe_abs_path "$candidate" || return 1
   [[ -f "$candidate" && -x "$candidate" ]] || return 1
   local resolved
-  resolved="$(cd / && "$candidate" -I -S -c 'import sys; sys.exit(1) if sys.version_info < (3, 11) else print(sys.executable)' 2>/dev/null)" || return 1
+  resolved="$(mycelium__run_bounded_probe "$candidate" "$limit")" || return 1
   mycelium__is_safe_abs_path "$resolved" || return 1
   [[ -f "$resolved" && -x "$resolved" ]] || return 1
   printf '%s\n' "$resolved"
@@ -34,8 +77,11 @@ mycelium__probe_python_311() {
 mycelium_resolve_python() {
   local override="${MYCELIUM_PYTHON:-}"
   local resolved
+  local probe_limit search_budget
+  probe_limit="$(mycelium__limit_seconds "${MYCELIUM__PYTHON_PROBE_SECONDS:-}" 3)"
+  search_budget="$(mycelium__limit_seconds "${MYCELIUM__PYTHON_SEARCH_SECONDS:-}" 10)"
   if [[ -n "$override" ]]; then
-    if resolved="$(mycelium__probe_python_311 "$override")"; then
+    if resolved="$(mycelium__probe_python_311 "$override" "$probe_limit")"; then
       printf '%s\n' "$resolved"
       return 0
     fi
@@ -43,30 +89,23 @@ mycelium_resolve_python() {
     return 1
   fi
 
+  # Collect candidates first, in the same order as before: each name across
+  # PATH, then the GUI fallback directories, then the pyenv shim.
   local seen=$'\n'
+  local candidates=()
   local names=(python3 python3.14 python3.13 python3.12 python3.11)
   local dirs=()
   local raw_dirs=()
-  local dir
+  local dir name candidate
   IFS=':' read -r -a raw_dirs <<< "${PATH:-}"
   for dir in "${raw_dirs[@]}"; do
     [[ -n "$dir" ]] || continue
     mycelium__is_safe_abs_path "$dir" || continue
     dirs+=("${dir%/}")
   done
-
-  local name candidate
   for name in "${names[@]}"; do
     for dir in "${dirs[@]}"; do
-      candidate="${dir}/${name}"
-      case "$seen" in
-        *$'\n'"$candidate"$'\n'*) continue ;;
-      esac
-      seen="${seen}${candidate}"$'\n'
-      if resolved="$(mycelium__probe_python_311 "$candidate")"; then
-        printf '%s\n' "$resolved"
-        return 0
-      fi
+      candidates+=("${dir}/${name}")
     done
   done
 
@@ -74,33 +113,41 @@ mycelium_resolve_python() {
   if [[ -n "${HOME:-}" ]] && mycelium__is_safe_abs_path "${HOME%/}"; then
     fallback_dirs+=("${HOME%/}/.local/bin")
   fi
-
   for dir in "${fallback_dirs[@]}"; do
     for name in "${names[@]}"; do
-      candidate="${dir}/${name}"
-      case "$seen" in
-        *$'\n'"$candidate"$'\n'*) continue ;;
-      esac
-      seen="${seen}${candidate}"$'\n'
-      if resolved="$(mycelium__probe_python_311 "$candidate")"; then
-        printf '%s\n' "$resolved"
-        return 0
-      fi
+      candidates+=("${dir}/${name}")
     done
   done
-
   if [[ -n "${HOME:-}" ]] && mycelium__is_safe_abs_path "${HOME%/}"; then
-    candidate="${HOME%/}/.pyenv/shims/python3"
-    case "$seen" in
-      *$'\n'"$candidate"$'\n'*) ;;
-      *)
-        if resolved="$(mycelium__probe_python_311 "$candidate")"; then
-          printf '%s\n' "$resolved"
-          return 0
-        fi
-        ;;
-    esac
+    candidates+=("${HOME%/}/.pyenv/shims/python3")
   fi
+
+  # Bash's SECONDS counts whole seconds, so the search can overrun the budget
+  # by under a second. Each probe gets the smaller of its own limit and the
+  # time left.
+  local started="$SECONDS"
+  local remaining limit
+  for candidate in "${candidates[@]}"; do
+    case "$seen" in
+      *$'\n'"$candidate"$'\n'*) continue ;;
+    esac
+    seen="${seen}${candidate}"$'\n'
+    mycelium__is_safe_abs_path "$candidate" || continue
+    [[ -f "$candidate" && -x "$candidate" ]] || continue
+    remaining=$(( search_budget - (SECONDS - started) ))
+    if (( remaining <= 0 )); then
+      printf 'Mycelium Antigravity: stopped looking for Python 3.11+ after %s seconds.\n' "$search_budget" >&2
+      break
+    fi
+    limit="$probe_limit"
+    if (( remaining < limit )); then
+      limit="$remaining"
+    fi
+    if resolved="$(mycelium__probe_python_311 "$candidate" "$limit")"; then
+      printf '%s\n' "$resolved"
+      return 0
+    fi
+  done
 
   printf 'Mycelium Antigravity: Python 3.11 or newer is required; install Python 3.11+ or set MYCELIUM_PYTHON.\n' >&2
   return 1

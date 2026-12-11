@@ -25,7 +25,15 @@ something new and durable, add it here in the same PR.
 - macOS ships bash 3.2 as `/bin/bash`. To force the hook suites onto it, put a
   directory containing `bash -> /bin/bash` first on `PATH`. Hook code must work
   on both 3.2 and current bash (regression pattern 43).
-- macOS has no `timeout` binary.
+- macOS has no `timeout` binary. To bound a child in hook code, start it as
+  its own process group (`set -m` around a backgrounded subshell, inside a
+  subshell function so job control does not leak), and put the watchdog in
+  that group: `( sleep N && kill -KILL 0 ) &` before `exec`ing the child. Killing
+  only the child's PID is not enough: a shim's own children keep a `$(...)`
+  pipe open. A watchdog outside the group dies with its caller when the
+  PreToolUse wrapper SIGKILLs its group, leaving the child running forever.
+  Wrap `wait` in `{ wait "$pid"; } 2>/dev/null`, or bash prints `Killed: 9`.
+  See `mycelium__run_bounded_probe` in `skills/core/hooks/mycelium-python.sh`.
 - Bash 3.2 and 5 disagree on an escaped quote in a double-quoted pattern
   replacement: `"${v//x/\'}"` gives `\'` on 3.2 and `'` on 5. Put the
   replacement in a variable (`q="'"; "${v//x/$q}"`), and run any new

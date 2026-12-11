@@ -560,6 +560,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Antigravity hooks can no longer stall while looking for Python.**
+  `mycelium-python.sh` ran each candidate interpreter with no time limit, so
+  one that hung (a blocking version-manager shim, an interpreter on a stalled
+  network mount, the macOS `/usr/bin/python3` stub) held up the whole hook,
+  and slow candidates added up. Each probe now ends after 3 seconds, together
+  with any process it started, and the next candidate is tried. The whole
+  search stops after about 10 seconds and then fails as before when nothing is
+  found: a stderr line and a non-zero exit, so the hooks keep their fail-open
+  output. `MYCELIUM_PYTHON` gets the same per-probe limit and still never falls
+  back to another interpreter. Probes no longer read the hook's stdin. The
+  limits work on macOS `/bin/bash` 3.2 with no `timeout` binary.
+
 - **Stop no longer blocks forever when `.living/` is not updated.** Only a
   `.living/` update lifted the ".living/ not updated" block, so an agent the
   user had told not to write `.living/` (or whose write a permission prompt

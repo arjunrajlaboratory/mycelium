@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -357,3 +359,197 @@ def test_portable_python_resolver_handles_glob_chars_and_spaces_in_path(tmp_path
     )
     assert res.returncode == 0, res.stderr
     assert res.stdout.strip() == sys.executable
+
+
+# Python discovery is time-bounded: a candidate that hangs (a blocking
+# version-manager shim, an interpreter on a stalled mount, the macOS
+# /usr/bin/python3 stub) is killed after a per-candidate limit, together with
+# anything it started, and discovery as a whole stops at an overall budget.
+# These knobs are internal (double underscore); the tests shrink them.
+PROBE_KNOBS = {"MYCELIUM__PYTHON_PROBE_SECONDS": "1", "MYCELIUM__PYTHON_SEARCH_SECONDS": "2"}
+RESOLVER_SHELLS = sorted({os.path.realpath(p) for p in ("/bin/bash", shutil.which("bash") or "/bin/bash")})
+
+
+def _hanging_python(directory: Path, pid_log: Path, name: str = "python3") -> Path:
+    """A fake interpreter that never answers, through a child process.
+
+    The child holds the probe's stdout open, so killing only the candidate's
+    own PID would still leave the probe waiting on the pipe.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    fake = directory / name
+    fake.write_text(
+        "#!/bin/sh\n"
+        "/bin/sleep 30 &\n"
+        f"echo \"$$ $!\" >> '{pid_log}'\n"
+        "wait\n"
+    )
+    fake.chmod(0o755)
+    return fake
+
+
+def _good_python(directory: Path, name: str = "python3.11") -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    good = directory / name
+    good.write_text(f"#!/bin/sh\nexec {sys.executable!r} \"$@\"\n")
+    good.chmod(0o755)
+    return good
+
+
+def _logged_pids(pid_log: Path) -> list[int]:
+    if not pid_log.exists():
+        return []
+    return [int(tok) for tok in pid_log.read_text().split()]
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _assert_no_strays(pid_log: Path, grace: float = 2.0) -> None:
+    pids = _logged_pids(pid_log)
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline and any(_alive(p) for p in pids):
+        time.sleep(0.05)
+    strays = [p for p in pids if _alive(p)]
+    for p in strays:
+        try:
+            os.kill(p, signal.SIGKILL)
+        except OSError:
+            pass
+    assert not strays, f"probe left processes running: {strays}"
+
+
+def _run_resolver(shell: str, env: dict, timeout: float = 20) -> tuple[subprocess.CompletedProcess, float]:
+    t0 = time.monotonic()
+    res = subprocess.run(
+        [shell, str(PYTHON_RESOLVER)], env=env, capture_output=True, text=True, timeout=timeout
+    )
+    return res, time.monotonic() - t0
+
+
+@pytest.mark.parametrize("shell", RESOLVER_SHELLS)
+def test_portable_python_resolver_skips_hanging_candidate_within_probe_limit(tmp_path, shell):
+    pid_log = tmp_path / "pids"
+    hang_dir = tmp_path / "hang_bin"
+    _hanging_python(hang_dir, pid_log)
+    good_dir = tmp_path / "good_bin"
+    _good_python(good_dir)
+    env = {"PATH": f"{hang_dir}:{good_dir}", "HOME": str(tmp_path), **PROBE_KNOBS}
+    env["MYCELIUM__PYTHON_SEARCH_SECONDS"] = "10"
+    res, elapsed = _run_resolver(shell, env)
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.strip() == str(Path(sys.executable))
+    assert _logged_pids(pid_log), "the hanging candidate was never probed"
+    assert elapsed < 4.0, elapsed
+    _assert_no_strays(pid_log)
+
+
+@pytest.mark.parametrize("shell", RESOLVER_SHELLS)
+def test_portable_python_resolver_fails_within_budget_when_every_candidate_hangs(tmp_path, shell):
+    # More hanging candidates than the budget allows: discovery must stop at
+    # the budget, never reach the real fallback directories, fail like "not
+    # found", and leave nothing running.
+    pid_log = tmp_path / "pids"
+    dirs = []
+    for i in range(6):
+        d = tmp_path / f"hang_{i}"
+        _hanging_python(d, pid_log)
+        dirs.append(str(d))
+    env = {"PATH": ":".join(dirs), "HOME": str(tmp_path), **PROBE_KNOBS}
+    res, elapsed = _run_resolver(shell, env)
+    assert res.returncode != 0
+    assert res.stdout == ""
+    assert "Python 3.11 or newer is required" in res.stderr
+    assert elapsed < 4.5, elapsed
+    assert len(_logged_pids(pid_log)) >= 2
+    _assert_no_strays(pid_log)
+
+
+@pytest.mark.parametrize("shell", RESOLVER_SHELLS)
+def test_portable_python_resolver_bounds_hanging_override_without_fallback(tmp_path, shell):
+    pid_log = tmp_path / "pids"
+    hang = _hanging_python(tmp_path / "override_bin", pid_log)
+    good_dir = tmp_path / "good_bin"
+    _good_python(good_dir, "python3")
+    env = {"PATH": str(good_dir), "HOME": str(tmp_path), "MYCELIUM_PYTHON": str(hang), **PROBE_KNOBS}
+    res, elapsed = _run_resolver(shell, env)
+    assert res.returncode != 0
+    assert res.stdout == ""  # never a silent fallback to the valid PATH python
+    assert "MYCELIUM_PYTHON" in res.stderr
+    assert elapsed < 3.0, elapsed
+    _assert_no_strays(pid_log)
+
+
+def test_portable_python_resolver_default_limits_are_bounded(tmp_path):
+    # Without the test knobs a hanging override still fails, within the
+    # default per-candidate limit (a few seconds, far below the hosts'
+    # 45 s hook timeout).
+    pid_log = tmp_path / "pids"
+    hang = _hanging_python(tmp_path / "override_bin", pid_log)
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "MYCELIUM_PYTHON": str(hang)}
+    res, elapsed = _run_resolver("/bin/bash", env)
+    assert res.returncode != 0
+    assert elapsed < 8.0, elapsed
+    _assert_no_strays(pid_log)
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "abc", "1.5", "999", ""])
+def test_portable_python_resolver_ignores_invalid_limit_knobs(tmp_path, value):
+    # A malformed knob falls back to the default instead of disabling the bound.
+    pid_log = tmp_path / "pids"
+    hang = _hanging_python(tmp_path / "override_bin", pid_log)
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "MYCELIUM_PYTHON": str(hang),
+        "MYCELIUM__PYTHON_PROBE_SECONDS": value,
+        "MYCELIUM__PYTHON_SEARCH_SECONDS": value,
+    }
+    res, elapsed = _run_resolver("/bin/bash", env)
+    assert res.returncode != 0
+    assert elapsed < 8.0, elapsed
+    _assert_no_strays(pid_log)
+
+
+def test_portable_hook_falls_back_within_budget_when_every_candidate_hangs(tmp_path):
+    # The full hook keeps its fail-open shape ({} and a non-zero exit) and
+    # ends within the discovery budget instead of the host's hook timeout.
+    pid_log = tmp_path / "pids"
+    dirs = []
+    for i in range(4):
+        d = tmp_path / f"hang_{i}"
+        _hanging_python(d, pid_log)
+        dirs.append(str(d))
+    env = {"PATH": ":".join(dirs), "HOME": str(tmp_path), **PROBE_KNOBS}
+    t0 = time.monotonic()
+    res = subprocess.run(
+        ["/bin/bash", str(PORTABLE_HOOK), "PreInvocation"],
+        input="{}", env=env, capture_output=True, text=True, timeout=20,
+    )
+    elapsed = time.monotonic() - t0
+    assert res.returncode != 0
+    assert json.loads(res.stdout) == {}
+    assert "Python 3.11" in res.stderr
+    assert elapsed < 4.5, elapsed
+    _assert_no_strays(pid_log)
+
+
+def test_portable_pre_watchdog_kill_leaves_no_lasting_probe_processes(tmp_path):
+    # The PreToolUse wrapper SIGKILLs its worker group at ~1.8 s. A probe
+    # running then must not outlive its own limit as an orphan.
+    pid_log = tmp_path / "pids"
+    hang = _hanging_python(tmp_path / "override_bin", pid_log)
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "MYCELIUM_PYTHON": str(hang)}
+    res = subprocess.run(
+        ["/bin/bash", str(PORTABLE_PRE)], input="{}", env=env, capture_output=True, text=True, timeout=10,
+    )
+    assert res.returncode == 0
+    assert res.stdout == '{"decision": "allow"}\n'
+    _assert_no_strays(pid_log, grace=5.0)
