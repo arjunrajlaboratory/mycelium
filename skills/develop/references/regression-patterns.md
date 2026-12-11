@@ -16,7 +16,7 @@ pattern is added without a family.
 - **A. Imitated grammar**: 5, 13, 15, 18, 21, 26, 29, 33, 36, 41, 43.
   Code predicts what a shell, interpreter, runner, or markup parser will do,
   and each divergence becomes a bug.
-- **B. Unproven pass**: 8, 16, 37, 39, 40, 45, 52, 54, 55, 57.
+- **B. Unproven pass**: 8, 16, 37, 39, 40, 45, 52, 54, 55, 58.
   Missing, partial, stale, or unreadable evidence is counted as success, or a
   failure goes silent.
 - **C. Path identity**: 14, 17, 24, 25, 50, 51.
