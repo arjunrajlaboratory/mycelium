@@ -484,7 +484,18 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
 - When rounds stop converging, change the design rather than adding another
   heuristic: an exact-grammar reader that refuses everything else, an allowlist
   instead of a blocklist, positive proof instead of gap-by-default, warn-only
-  instead of blocking.
+  instead of blocking. The develop skill's step 8 makes this a rule with a
+  trigger (two rounds in the same family and module, or a finding caused by
+  the previous fix). A survey on 2026-12-11 of about 900 review findings and
+  maintainer-session defects found most review effort spent on branches where
+  this lesson was known but applied late: one provenance branch ran 26 rounds
+  at about three findings per round without reaching zero.
+- Keep each round's reproducers in the module's corpus under
+  `skills/core/scripts/testdata/corpora/` and run `tools/corpus_flip_check.py`
+  before asking for the next round. It lists every answer the fix changed,
+  which catches the fixes that cause the next round's findings. A per-input
+  timeout records a hang as an answer, so a regular expression that backtracks
+  shows up too.
 - **Live-testing changes to `/mycelium:review` itself.** Run
   `claude -p "/mycelium:review <scope> --no-tripwires" --plugin-dir <frozen
   candidate> --settings '{"enabledPlugins":{"mycelium@mycelium":false}}'

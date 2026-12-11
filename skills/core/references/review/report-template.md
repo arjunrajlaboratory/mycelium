@@ -50,6 +50,8 @@ context). The diff can't answer these — only the analyst can.
 ```
 **Why it matters here**: ... (say whether the conclusion's core verdict holds)
 **Fix**: ...
+**Claims**: <optional in claim-ledger repos: comma-separated claim IDs such as C1, C2>
+**Blocking**: <optional in claim-ledger repos: yes | no>
 
 ### Statistics & causal inference
 #### Major

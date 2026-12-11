@@ -7,8 +7,88 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A session in a subproject no longer answers for the rest of the
+  repository.** When a session starts inside a folder that keeps its own
+  `.living/` (one project in a repository that holds several), Stop now counts
+  only the changes inside that folder, plus any file the session's own tools
+  touched anywhere. Edits in a sibling project, or another session's work
+  elsewhere in the repository, no longer block it or appear in its block
+  message. A file moved into or out of the subproject counts by either path,
+  in the working tree and in commits; a capped untracked folder that contains
+  the subproject still counts. The scope is set where the session starts and
+  can only widen: a session started at the repository root stays unscoped
+  after a `cd` into a subproject, and one that moves into a second subproject
+  covers both. The trade-off: a subproject session's shell writes outside its
+  folder (`../shared_data/`, a root-level `lib/`) are no longer counted; edits
+  made with the host's edit tools still are.
+- **Host and Mycelium runtime folders are never project changes.** Files under
+  `.mycelium/`, `.claude/` or `.codex/` at any depth (a subproject's own
+  session state, host scratch files, local settings) no longer count toward
+  Stop, tracked ones included (`.claude/settings.json`, `.claude/commands/`),
+  as the edit-tool tracker already treated them. Neither runtime nor notes
+  folders move the fingerprint of a capped untracked folder. A project file
+  moved into one of these folders still counts by its old path, and a folder
+  only named like one (`claude/`, `.claude-notes/`) still counts. Based on the
+  subproject half of #209.
+
 ### Changed
 
+- **Review-report claim-tag parsing & ingestion diagnostics (`claim_ledger.py`,
+  `validate_review_report.py`, `report-template.md`, `synthesis.md`,
+  `claim-ledger.md`).**
+  - Replaced regex scanning of `**Claims**:`, `**Blocking**:` / `**Type**:`,
+    and report header fields (`**Claim ledger snapshot**:`, `**Scope**:`,
+    `**Sub-agents run**:`) with a CommonMark block- and inline-code-span-aware
+    metadata parser that accepts colons placed either inside or outside bold
+    (`**Claims:**` and `**Claims**:`), balanced backticks (including padded
+    code spans such as ``**Claims**: ` C1 `, ` C2 ` `` and ``**Claim ledger
+    snapshot**: ` sha256:... ` ``), `non-blocking` alongside `nonblocking`,
+    `-`/`*`/`+` bullets, immediate Markdown soft wraps, comma-wrapped claim
+    lists (including trailing commas inside backticks), trailing sentence
+    punctuation (preferring exact registered claim IDs first), report header
+    table rows, and pipe/semicolon metadata strips — while ignoring fenced and
+    indented code blocks, single- and multiline inline code spans, blockquotes,
+    HTML comments, and prose mentions, and failing closed on unbalanced
+    backticks, incomplete blocking phrases, conflicting duplicate tags, or
+    dangling commas.
+  - `claim_ledger.py ingest-review` now prints an actionable binding hint
+    (`--bind F<n>=<CLAIM_ID>:epistemic` or `**Claims**: <CLAIM_ID>`) for each
+    unmapped Major finding, and both `validate_review_report.py` and
+    `claim_ledger.py` report top-to-bottom ordering with the observed finding ID
+    sequence when IDs are out of order.
+  - Documented optional `**Claims**:` / `**Blocking**:` finding-body tags and
+    top-to-bottom finding numbering in `report-template.md`, `synthesis.md`, and
+    `claim-ledger.md`.
+- **Independent sub-agents for substantive scoped reviews & Antigravity
+  `invoke_subagent` wiring (`skills/review/SKILL.md`, `synthesis.md`,
+  `tools/antigravity.py`, `claim_ledger.py`, `claim-ledger.md`).**
+  - Substantive scoped reviews (`--focus` covering any unreviewed claim or
+    code/table changes) now default to dispatching independent specialist
+    sub-agents instead of running in-line in the authoring session, reserving the
+    in-line shortcut for small targeted verification re-reviews, explicit
+    `--inline`, or hosts without sub-agent tools.
+  - Replaced Claude-specific `Agent` wording in `skills/review/SKILL.md` with
+    host-neutral native sub-agent dispatch and updated `APP_GUIDANCE`,
+    `CLI_GUIDANCE`, and `MARKETPLACE_GUIDANCE` in `tools/antigravity.py` to map
+    review specialists to `invoke_subagent` (`TypeName: "self"` read-only for
+    `results-and-claims`, `TypeName: "research"` for read-only checklists,
+    `Model: "inherit"` / `"flash"` when advertised with fallback to omitting
+    `Model`, and the `browser` non-substitution guard).
+  - `claim_ledger.py ingest-review --full` now requires a positive sub-agent
+    dispatch count (`<N> specialists in <K> sub-agents` with `K >= 1`) and
+    rejects voluntary `in-line` or zero-subagent reports unless `**Sub-agents
+    run**:` includes a canonical affirmative fallback clause (such as
+    `sub-agents are unavailable on this host` or `agent thread limit reached`),
+    while allowing negated inline phrases such as `(none in-line)`.
+    `ingest-review` pins `dispatched_subagents`, `covered_claims`,
+    `non_prose_hashes` (including embedded Markdown results tables in anchored
+    report sections), and finding `review_hash` digests, and `plan-review`
+    reports `unreviewed_dirty_claims` and `recommended_dispatch` (`subagents`
+    vs. `verification_re_review`), requiring positive proof of a prior verified
+    independent sub-agent review covering each dirty claim at its current
+    non-prose evidence hash before recommending a verification shortcut.
 - **The post-action directive states facts and a completion criterion
   instead of a ten-step procedure.** After the first analysis run of a work
   cycle, the agent used to get "MYCELIUM POST-ACTION PROTOCOL — MANDATORY
@@ -118,6 +198,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `XDG_CACHE_HOME`.
 
 ### Added
+
+- **Develop skill: design gate, review stopping rule, and supporting tools
+  (`skills/develop`, `skills/codex-review`, `tools/`, `mycelium_guards.py`).**
+  Maintainer-facing; Mycelium projects are unaffected.
+  - The develop skill classifies each change into seven risk families
+    (`references/risk-families.md`) and requires written design decisions
+    before code: the adversary and supported grammar for imitated tools, the
+    result for absent or stale evidence, the canonical home of each rule. The
+    regression patterns gain an index by family, so an agent reads the
+    relevant patterns instead of all 56.
+  - New workflow steps: an adversarial fresh-context review before external
+    review, a review-round table with a stopping rule (two rounds in the same
+    family and module, or a finding caused by the last fix, sends the change
+    back to the design gate), and a definition of "ready" that requires
+    observed exit statuses, green CI on the head commit, and a live host run
+    for host-boundary changes.
+  - `codex-review` sweeps the flagged input's class, not only other sites of
+    the same mistake, and stops patching when rounds do not converge.
+  - `tools/corpus_flip_check.py` runs each kept reviewer input through the
+    base and candidate versions of a classifier and lists every changed
+    answer, including hangs, crashes, and inputs the branch deleted. It fails
+    closed: a corpus is clean only when both versions answered every input.
+    `skills/core/scripts/testdata/corpora/` holds the corpora, seeded with 59
+    inputs for the lineage detector's `is_analysis`.
+  - `tools/develop_lint.py` flags, in lines a branch adds, paths compared as
+    text, new local atomic writers, and rule sentences copied between skill
+    documents.
+  - `skills/core/scripts/mycelium_guards.py` adds a three-way `Verdict` that
+    cannot be used as a bool, `same_file` and `is_within` by device and inode
+    (`is_within` answers only for paths that exist as written), and a shared
+    `Deadline` for hooks.
 
 - **Declared-step DAG verification, dependency sync, blast radius & workflow
   coverage (`claim_declared_dag.py`, `claim_provenance_verifier.py`,
@@ -559,6 +670,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   guessed column names.
 
 ### Fixed
+
+- **A note written in a turn with no project work no longer excuses the next
+  turn's work.** When Stop accepted a transaction in which no project file
+  changed (a first turn that only wrote a `.living/` note, or one whose only
+  other record was an inline read) it carried that transaction's baseline,
+  from before the note, to the next turn as if nothing had changed. The note
+  then still differed from that baseline, so a shell-only edit in the next
+  turn (no hook) counted it as its reflection and Stop accepted silently.
+  Stop now keeps a baseline only when its comparison found no changed file at
+  all; any other turn, a notes-only one included, leaves the next turn a
+  fresh snapshot (Claude Code and Codex). For a session scoped to a
+  subproject, the notes folders Stop accepts as its reflection (the
+  repository root's, and those on the session's path) count as changes in
+  that comparison, so a note written to the root's `.living/` is not missed.
 
 - **Antigravity hooks can no longer stall while looking for Python.**
   `mycelium-python.sh` ran each candidate interpreter with no time limit, so
