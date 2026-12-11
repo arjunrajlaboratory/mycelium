@@ -735,6 +735,34 @@ MESSAGES="${LIVING_SKIP_NOTE}${MESSAGES}"
 # promote them in a background subagent (or after the task's work), with the
 # candidate list and the writer's command; only "does this apply beyond its
 # project?" is left to judgment.
+# At most $2 bytes of file $1, never ending inside a UTF-8 character: a split
+# character would reach the JSON encoder as a lone surrogate, which a strict
+# decoder rejects. Bytes are counted in the C locale.
+_mycelium_head_utf8() (
+  LC_ALL=C
+  _s=$(head -c "$2" -- "$1" 2>/dev/null) || exit 1
+  _i=${#_s}
+  _k=0
+  while (( _i > 0 && _k < 3 )); do
+    case "${_s:_i-1:1}" in
+      [$'\x80'-$'\xbf']) _i=$((_i - 1)); _k=$((_k + 1)) ;;
+      *) break ;;
+    esac
+  done
+  _need=0
+  if (( _i > 0 )); then
+    case "${_s:_i-1:1}" in
+      [$'\xc0'-$'\xdf']) _need=1 ;;
+      [$'\xe0'-$'\xef']) _need=2 ;;
+      [$'\xf0'-$'\xf7']) _need=3 ;;
+    esac
+  fi
+  if (( _need > _k )); then
+    _s=${_s:0:_i-1}
+  fi
+  printf '%s' "$_s"
+)
+
 KNOWLEDGE_DIR=$(mycelium_knowledge_dir)
 _AUDIT_NOTICE_FILE=""
 _AUDIT_NOTICE_SHOWN=""
@@ -745,7 +773,7 @@ if [[ -n "$_NOTICE_SHARED" && -d "$_NOTICE_SHARED" && ! -L "$_NOTICE_SHARED" && 
 fi
 if [[ -n "$_AUDIT_NOTICE_FILE" && -f "$_AUDIT_NOTICE_FILE" && ! -L "$_AUDIT_NOTICE_FILE" \
   && -O "$_AUDIT_NOTICE_FILE" ]]; then
-  _AUDIT_NOTICE_SHOWN=$(head -c 4000 "$_AUDIT_NOTICE_FILE" 2>/dev/null) || _AUDIT_NOTICE_SHOWN=""
+  _AUDIT_NOTICE_SHOWN=$(_mycelium_head_utf8 "$_AUDIT_NOTICE_FILE" 4000) || _AUDIT_NOTICE_SHOWN=""
   case "$_AUDIT_NOTICE_SHOWN" in
     "KNOWLEDGE PROMOTION: "* | "KNOWLEDGE AUDIT: "* | "KNOWLEDGE STORE MISSING: "*)
       _ADVISORY_AT=${#MESSAGES}
@@ -1082,7 +1110,7 @@ fi
 # sentence, recorded only when the context carried all of it.
 if [[ "$_EMITTED" == true && -n "$_AUDIT_NOTICE_SHOWN" \
   && "$MESSAGES" == *"${_AUDIT_NOTICE_SHOWN:0:60}"* ]] \
-  && [[ "$(head -c 4000 "$_AUDIT_NOTICE_FILE" 2>/dev/null)" == "$_AUDIT_NOTICE_SHOWN" ]]; then
+  && [[ "$(_mycelium_head_utf8 "$_AUDIT_NOTICE_FILE" 4000)" == "$_AUDIT_NOTICE_SHOWN" ]]; then
   rm -f -- "$_AUDIT_NOTICE_FILE" 2>/dev/null || true
 fi
 if [[ "$_EMITTED" == true && "${_TRANSFER_RECORD:-}" == true \

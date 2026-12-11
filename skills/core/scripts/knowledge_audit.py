@@ -89,8 +89,11 @@ SKIP_DIRS = frozenset({
 })
 MAX_DEPTH = 4
 MAX_DIRS = 4000
-FIRST_CANDIDATES = 3
+FIRST_CANDIDATES = 1
 SHOWN_CANDIDATES = 10
+# The hook reads at most 4,000 bytes of a notice; stay under it with whole
+# candidates, so no cut lands inside a quoted argument.
+NOTICE_MAX_BYTES = 3900
 AUDIT_LOG = ".audit-log.md"
 AUDIT_LOG_HEADER = "# Knowledge Audit Log\n"
 # The stale count of a recorded audit, as this script and the subagent before
@@ -273,57 +276,58 @@ def write_stamp(knowledge_dir: Path, now: int) -> None:
     atomic_write_text(stamp, f"{now} daily-audit\n", root=knowledge_dir.parent)
 
 
-def _display(path: Path, scan_root: Path) -> str:
-    try:
-        return str(path.relative_to(scan_root)) or "."
-    except ValueError:
-        return str(path)
-
-
 def promotion(candidates: list[tuple[str, str, Path, str]], days: int,
-              scan_root: Path) -> str:
+              knowledge_dir: Path, limit: int = SHOWN_CANDIDATES) -> str:
     """The instruction to promote. The SessionStart budgeter may cut an
     advisory to its first sentence, so that sentence is the whole instruction
     with the first FIRST_CANDIDATES candidates (no ". " before its end; a
     title holding one is cut there, quote unclosed). The next sentence lists
-    more, up to SHOWN_CANDIDATES in all. A candidate cut or left out is not
-    promoted today and comes back with the next daily audit."""
-    def items(part: list[tuple[str, str, Path, str]]) -> str:
-        return "; ".join(f'"{title}" ({_display(path.parent.parent, scan_root)})'
-                         for _when, title, path, _key in part)
+    more, up to ``limit`` in all. Each candidate's --source-root and --title
+    are shell-quoted, ready to copy, and the command names the store this
+    audit read. A candidate cut or left out is not promoted today and comes
+    back with the next daily audit."""
+    def items(part: list[tuple[str, str, Path, str]], start: int) -> str:
+        return "; ".join(
+            f"({start + i}) --source-root {shlex.quote(str(path.parent.parent))} "
+            f"--title {shlex.quote(title)}"
+            for i, (_when, title, path, _key) in enumerate(part))
 
     n = len(candidates)
-    noun, verb = ("learning", "is") if n == 1 else ("learnings", "are")
-    first = candidates[:FIRST_CANDIDATES]
-    more = candidates[FIRST_CANDIDATES:SHOWN_CANDIDATES]
+    noun, verb, them = ("learning", "is", "it") if n == 1 else ("learnings", "are", "them")
+    first = candidates[:min(FIRST_CANDIDATES, limit)]
+    more = candidates[len(first):limit]
     rest = n - len(first) - len(more)
     record = shlex.quote(str(Path(__file__).resolve().parent / "record_living_entry.py"))
     text = (
         f"KNOWLEDGE PROMOTION: {n} {noun} from the last {days} days {verb} not in the "
-        f"global knowledge store, and promoting them needs no user input: start a "
+        f"global knowledge store, and promoting {them} needs no user input: start a "
         f"background subagent if your host has one (otherwise do it after the current "
         f"task's work, without interrupting it) that, for each candidate listed here "
-        f"that applies beyond its project, runs python3 {record} global --source-root "
-        f"{shlex.quote(str(scan_root))}/<the directory given with it> --domain "
-        f"<the store domain it fits> --title <its exact title> --what <the pattern> "
-        f"--evidence <what showed it, said generically> --when-useful <when it applies> "
-        f"--promoted-by 'backfill by mycelium' (if the writer refuses a path, URL or "
-        f"project name, generalize that text and rerun), and skips the ones specific to "
-        f"their project; a candidate not promoted today comes back with the next daily "
-        f"audit; candidates, each with the directory holding its .living/: "
-        f"{items(first)}."
+        f"that applies beyond its project, runs python3 {record} global --global-dir "
+        f"{shlex.quote(str(knowledge_dir))} <that candidate's arguments, copied as given> "
+        f"--domain <the store domain it fits> --what '<the pattern>' --evidence '<what "
+        f"showed it, said generically>' --when-useful '<when it applies>' --promoted-by "
+        f"'backfill by mycelium' (if the writer refuses a path, URL or project name, "
+        f"generalize that text and rerun), and skips the ones specific to their project; "
+        f"a candidate not promoted today comes back with the next daily audit; "
+        f"candidates: {items(first, 1)}"
     )
     if more:
-        text += f" More candidates: {items(more)}"
-        text += f"; the other {rest} come back with the next daily audit." if rest else "."
+        text += f". More candidates: {items(more, len(first) + 1)}"
+    text += f"; the other {rest} come back with the next daily audit." if rest else "."
     return text
 
 
 def notice(candidates: list[tuple[str, str, Path, str]], stale: int, days: int,
-           stale_days: int, scan_root: Path, previous_stale: int | None = None) -> str:
+           stale_days: int, knowledge_dir: Path, previous_stale: int | None = None) -> str:
     parts: list[str] = []
     if candidates:
-        parts.append(promotion(candidates, days, scan_root))
+        limit = SHOWN_CANDIDATES
+        text = promotion(candidates, days, knowledge_dir, limit)
+        while len(text.encode("utf-8")) > NOTICE_MAX_BYTES and limit > 1:
+            limit -= 1
+            text = promotion(candidates, days, knowledge_dir, limit)
+        parts.append(text)
     # Most stores keep a steady number of old entries; say so only when it rose.
     if stale and (previous_stale is None or stale > previous_stale):
         lead = "" if parts else "KNOWLEDGE AUDIT: "
@@ -346,7 +350,36 @@ def read_audit_log(knowledge_dir: Path) -> str | None:
         return ""
     if log.is_symlink() or not log.is_file():
         return None
-    return log.read_text(encoding="utf-8", errors="replace")
+    # Read only for the last stale count: bytes that are not UTF-8 are
+    # tolerated here and never written back.
+    return log.read_bytes().decode("utf-8", errors="replace")
+
+
+def append_audit_log(knowledge_dir: Path, entry: str) -> None:
+    """Append ``entry`` to the log, never rewriting it: a hand edit saved
+    meanwhile is kept, and so are bytes that are not UTF-8. Called under the
+    store lock; a symlink is refused."""
+    fd = os.open(knowledge_dir / AUDIT_LOG,
+                 os.O_RDWR | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    with os.fdopen(fd, "r+b") as log:
+        if not stat.S_ISREG(os.fstat(log.fileno()).st_mode):
+            raise OSError(f"{knowledge_dir / AUDIT_LOG} is not a regular file")
+        size = log.seek(0, os.SEEK_END)
+        tail = b""
+        if size:
+            log.seek(max(0, size - 2))
+            tail = log.read(2)
+        if not size:
+            lead = AUDIT_LOG_HEADER + "\n"
+        elif tail.endswith(b"\n\n"):
+            lead = ""
+        elif tail.endswith(b"\n"):
+            lead = "\n"
+        else:
+            lead = "\n\n"
+        log.write((lead + entry).encode("utf-8"))
+        log.flush()
+        os.fsync(log.fileno())
 
 
 def previous_stale_count(log_text: str | None) -> int | None:
@@ -424,7 +457,7 @@ def audit(knowledge_dir: Path, scan_root: Path, days: int, stale_days: int,
     if index.is_file() and not index.is_symlink():
         index_text = index.read_text(encoding="utf-8")
 
-    line = notice(found, len(stale), days, stale_days, scan_root,
+    line = notice(found, len(stale), days, stale_days, knowledge_dir,
                   previous_stale_count(log_text))
     emit(line, notice_file)
     index_status = "no INDEX.md present"
@@ -435,10 +468,8 @@ def audit(knowledge_dir: Path, scan_root: Path, days: int, stale_days: int,
             atomic_write_text(index, updated, root=knowledge_dir.parent)
             index_status = "INDEX.md counts rewritten"
     if log_text is not None:
-        entry = audit_log_entry(today, days, stale_cutoff, len(found), len(stale), index_status)
-        base = log_text.rstrip("\n") if log_text.strip() else AUDIT_LOG_HEADER.rstrip("\n")
-        atomic_write_text(knowledge_dir / AUDIT_LOG, f"{base}\n\n{entry}",
-                          root=knowledge_dir.parent)
+        append_audit_log(knowledge_dir, audit_log_entry(
+            today, days, stale_cutoff, len(found), len(stale), index_status))
     write_stamp(knowledge_dir, now)
     return 0
 

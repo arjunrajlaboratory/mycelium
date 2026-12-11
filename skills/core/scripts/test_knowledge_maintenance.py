@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -132,8 +133,10 @@ def test_due_audit_runs_in_code_and_lists_unpromoted_recent_titles(tmp_path, hom
     assert _stamp_is_fresh(stamp)
     audit = context[context.index("KNOWLEDGE PROMOTION:"):].split("\n\n")[0]
     assert "2 learnings" in audit
-    assert '"Pandas merge drops NaN keys" (.)' in audit
-    assert '"Subproject lesson" (sub)' in audit
+    assert _candidate_args(audit) == [
+        ["--source-root", str(repo / "sub"), "--title", "Subproject lesson"],
+        ["--source-root", str(repo), "--title", "Pandas merge drops NaN keys"],
+    ]
     for absent in ("Already promoted lesson", "An old lesson", "Fenced example heading"):
         assert absent not in audit
     _promotion(audit, repo)
@@ -149,13 +152,82 @@ def _promotion(text: str, scan_root: Path) -> None:
     """An instruction a subagent can carry out from the text alone."""
     for part in ("background subagent", "if your host has one",
                  "after the current task's work, without interrupting it",
-                 f"python3 {RECORD} global", f"--source-root {scan_root}/",
+                 f"python3 {RECORD} global --global-dir ", "copied as given",
+                 f"--source-root {shlex.quote(str(scan_root))}",
                  "--domain", "--title", "--what", "--evidence", "--when-useful",
                  "--promoted-by 'backfill by mycelium'", "applies beyond its project",
                  "needs no user input"):
         assert part in text, (part, text)
     for word in BOOSTERS:
         assert word not in text, word
+
+
+def _candidate_args(text: str) -> list[list[str]]:
+    """Each listed candidate's ready-made arguments, as a shell would split them."""
+    return [shlex.split(m) for m in re.findall(r"\(\d+\) (--source-root .*?)(?=; \(\d+\) |\. More candidates: |; the other |\.$|\. \d+ global|\. KNOWLEDGE)", text)]
+
+
+def test_candidate_arguments_are_shell_quoted_and_name_the_store(tmp_path, home):
+    # Titles often hold `code`, $(...) or "quotes", and directories spaces:
+    # the agent copies ready-made, quoted arguments, and the store the
+    # worker audited is named, so an override store is the one written.
+    _stamp(home, 48)
+    store = tmp_path / "other store"
+    store.mkdir()
+    (store / ".last-audit").write_text(f"{int(time.time()) - 48 * 3600} daily-audit\n")
+    title = 'Pandas treats "NA" as missing: use `keep_default_na=False` not $(guess) — 欠損値'
+    repo = _repo(tmp_path / "repo", "# Learnings\n" + _learning(_days_ago(0), "Top lesson"))
+    batch = _repo(repo / "Batch 2", "# Learnings\n" + _learning(_days_ago(1), title))
+    context = _audited(repo, home, MYCELIUM_KNOWLEDGE_DIR=str(store))
+    line = context[context.index("KNOWLEDGE PROMOTION:"):].split("\n\n")[0]
+    assert f"--global-dir {shlex.quote(str(store))} " in line
+    assert sorted(_candidate_args(line)) == sorted([
+        ["--source-root", str(repo), "--title", "Top lesson"],
+        ["--source-root", str(batch), "--title", title],
+    ])
+
+
+def test_one_candidate_reads_as_one(tmp_path, home):
+    _stamp(home, 48)
+    repo = _repo(tmp_path / "repo", "# Learnings\n" + _learning(_days_ago(1), "First lesson"))
+    line = _audited(repo, home)
+    assert "1 learning from the last 14 days is not in the global knowledge store, and promoting it " in line
+
+
+def _strict(context: str) -> str:
+    context.encode("utf-8")  # a lone surrogate (a split character) raises here
+    return context
+
+
+def test_long_non_ascii_candidates_keep_the_hook_output_strict_utf8(tmp_path, home):
+    # Ten long Japanese titles make a promotion notice past the hook's
+    # 4,000-byte read: the worker keeps the notice under it, whole candidates
+    # only, and the rest come back with the next audit.
+    _stamp(home, 48)
+    titles = [f"{i:02d} " + "日本語のタイトルはとても長いです" * 6 for i in range(10)]
+    repo = _repo(tmp_path / "repo", "# Learnings\n" + "".join(
+        _learning(_days_ago(1), t) for t in titles))
+    context = _strict(_audited(repo, home))
+    line = context[context.index("KNOWLEDGE PROMOTION:"):].split("\n\n")[0]
+    listed = _candidate_args(line)
+    assert listed and all(args[3] in titles for args in listed)
+    assert f"the other {10 - len(listed)} come back with the next daily audit" in line
+
+
+def test_a_notice_cut_at_the_read_limit_never_splits_a_character(tmp_path, home):
+    # The hook reads at most 4,000 bytes of a notice; a cut inside a UTF-8
+    # character used to reach the JSON encoder as a lone surrogate.
+    _stamp(home, 1)
+    repo = _repo(tmp_path / "repo")
+    _health(repo, home)
+    for pad in range(3):
+        notice = repo / ".mycelium" / "knowledge-audit-notice.txt"
+        notice.parent.mkdir(exist_ok=True)
+        notice.write_text("KNOWLEDGE AUDIT: " + "x" * pad + "日本" * 1400 + ".\n")
+        _, emitted = _health(repo, home)
+        context = _strict(emitted["hookSpecificOutput"]["additionalContext"])
+        assert "KNOWLEDGE AUDIT: " + "x" * pad + "日本" in context
+        assert not notice.exists()
 
 
 def test_promotion_lists_ten_candidates_and_leaves_the_rest_for_the_next_audit(tmp_path, home):
@@ -166,7 +238,7 @@ def test_promotion_lists_ten_candidates_and_leaves_the_rest_for_the_next_audit(t
     context = _audited(repo, home)
     line = context[context.index("KNOWLEDGE PROMOTION:"):].split("\n\n")[0]
     assert "12 learnings" in line
-    assert sum(f'"{t}"' in line for t in titles) == 10
+    assert [args[3] for args in _candidate_args(line)] == titles[:10]
     assert "the other 2 come back with the next daily audit" in line
     assert "and 2 more" not in line
     _promotion(line, repo)
@@ -197,6 +269,29 @@ def test_each_completed_audit_appends_an_entry_to_the_audit_log(tmp_path, home):
     # Not due again: nothing more is recorded.
     _health(repo, home)
     assert _audit_log(home) == log
+
+
+def test_audit_log_is_appended_never_rewritten(tmp_path, home, monkeypatch):
+    # The log is appended to: a hand edit saved while the audit runs is
+    # kept, and bytes that are not UTF-8 are left as they were.
+    ka = _ka()
+    store = _store(home)
+    _stamp(home, 48)
+    old = b"# Knowledge Audit Log\n\n### [2026-01-01] Daily audit\n**Result:** caf\xe9 7 stale entries\n"
+    (store / ".audit-log.md").write_bytes(old)
+    original = ka.emit
+
+    def emit_then_edit(text, notice_file):
+        with (store / ".audit-log.md").open("ab") as log:
+            log.write(b"hand edit\n")
+        original(text, notice_file)
+
+    monkeypatch.setattr(ka, "emit", emit_then_edit)
+    deadline = time.monotonic() + 30
+    assert ka.audit(store, _repo(tmp_path / "repo"), 14, 90, deadline) == 0
+    log = (store / ".audit-log.md").read_bytes()
+    assert log.startswith(old + b"hand edit\n")
+    assert log.count(b"] Daily audit") == 2
 
 
 def test_audit_log_is_created_and_names_a_missing_index(tmp_path, home):
@@ -435,7 +530,7 @@ def test_audit_skips_while_another_writer_holds_the_store_lock(tmp_path):
     assert not (store / ".last-audit").exists()
     assert not (store / ".audit-log.md").exists()
     res = _cli(store, repo)
-    assert res.returncode == 0 and '"A lesson"' in res.stdout
+    assert res.returncode == 0 and "--title 'A lesson'" in res.stdout
     assert _stamp_is_fresh(store / ".last-audit")
     assert (store / ".audit-log.md").read_text().count("] Daily audit") == 1
 
@@ -624,7 +719,7 @@ def test_the_first_sentence_of_each_offer_is_the_whole_offer(tmp_path, home):
     context = _audited(repo, home)
     cut = shorten(context[context.index("KNOWLEDGE PROMOTION: "):].split("\n\n")[0])
     _promotion(cut, repo)
-    assert "1 learning" in cut and '"First lesson"' in cut
+    assert "1 learning" in cut and "--title 'First lesson'" in cut
     _stamp(home, 1)
     meta = _repo(tmp_path / "meta")
     _repo(meta / "a")
@@ -643,7 +738,7 @@ def test_the_first_sentence_of_each_offer_is_the_whole_offer(tmp_path, home):
 def test_a_notice_shown_cut_is_acknowledged(tmp_path, home):
     # Long candidate titles make the audit notice the longest advisory, so a
     # cap just under the full context cuts it first, to its first sentence:
-    # the whole promotion instruction with the first three candidates. Shown
+    # the whole promotion instruction with the first candidate. Shown
     # cut, it counts as shown: the candidates not promoted come back with the
     # next daily audit.
     _stamp(home, 48)
@@ -662,7 +757,7 @@ def test_a_notice_shown_cut_is_acknowledged(tmp_path, home):
     line = context[context.index("KNOWLEDGE PROMOTION: "):].split("\n\n")[0]
     assert "details omitted" in line and "More candidates" not in line
     _promotion(line, repo)
-    assert [f'"{t.strip()}"' in line for t in titles] == [True] * 3 + [False] * 2
+    assert [f"--title {shlex.quote(t.strip())}" in line for t in titles] == [True] + [False] * 4
     assert "a candidate not promoted today comes back with the next daily audit" in line
     assert _notice_files(repo) == []
     context, _ = _health(repo, home, MYCELIUM_SESSION_START_MAX_CHARS=cap)
@@ -702,10 +797,10 @@ def test_sessionstart_reads_nothing_from_the_global_store(tmp_path, home):
 def test_unpromoted_candidates_come_back_with_the_next_audit(tmp_path, home):
     _stamp(home, 48)
     repo = _repo(tmp_path / "repo", "# Learnings\n" + _learning(_days_ago(1), "First lesson"))
-    assert '"First lesson"' in _audited(repo, home)
+    assert "--title 'First lesson'" in _audited(repo, home)
     assert not (_store(home) / ".audit-offered.json").exists()
     _stamp(home, 48)
-    assert '"First lesson"' in _audited(repo, home)
+    assert "--title 'First lesson'" in _audited(repo, home)
 
 
 def test_transfer_notice_is_offered_once_a_week(tmp_path, home):
