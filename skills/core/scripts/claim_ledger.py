@@ -4058,7 +4058,8 @@ def _mark_excluded_code_and_comment_lines(
             continue
         if _BLOCK_ATX_HEADING_RE.match(stripped) or _THEMATIC_BREAK_RE.fullmatch(stripped):
             prev_blank_or_start = True
-            list_stack.clear()
+            while list_stack and indent < list_stack[-1]:
+                list_stack.pop()
             continue
         m_list = _LIST_ITEM_RE.match(stripped)
         if m_list:
@@ -4382,12 +4383,21 @@ def _iter_metadata_fields(
             allow_strip = first_key not in _PROSE_FIELD_KEYS
         else:
             # In finding bodies, only allowlisted ledger tags (**Claims**, **Blocking**, **Type**)
-            # may start or compose a metadata line — preventing evidence tables or prose fields
-            # (e.g. '**Previous review**: F4 | **Claims**: C3') from matching.
+            # may start a metadata line — preventing evidence tables or prose fields
+            # (e.g. '**Previous review**: F4 | **Claims**: C3') from matching — while permitting
+            # non-prose sibling metadata fields (e.g. '**Confidence**: high') in pipe/semicolon strips.
             if not _LEDGER_TAG_PREFIX_RE.match(body_line):
                 continue
-            strip_part_re = _LEDGER_TAG_PREFIX_RE
+            strip_part_re = _META_TAG_PREFIX_RE
             allow_strip = True
+
+        def _is_valid_strip_segment(seg: str) -> bool:
+            m_seg = strip_part_re.match(seg)
+            if not m_seg:
+                return False
+            if include_header_fields:
+                return True
+            return " ".join(m_seg.group(1).lower().split()) not in _PROSE_FIELD_KEYS
 
         raw_pipe = _split_unquoted(body_line, frozenset({"|"}), masked_spans=body_spans)
         non_empty_pipe = [p.strip() for p in raw_pipe if p.strip()]
@@ -4396,13 +4406,13 @@ def _iter_metadata_fields(
         if (
             allow_strip
             and len(non_empty_pipe) > 1
-            and all(strip_part_re.match(p) for p in non_empty_pipe)
+            and all(_is_valid_strip_segment(p) for p in non_empty_pipe)
         ):
             segments = non_empty_pipe
         elif (
             allow_strip
             and len(non_empty_semi) > 1
-            and all(strip_part_re.match(p) for p in non_empty_semi)
+            and all(_is_valid_strip_segment(p) for p in non_empty_semi)
         ):
             segments = non_empty_semi
         else:
@@ -4429,8 +4439,9 @@ def _iter_metadata_fields(
             if len(segments) == 1:
                 next_idx = idx + 1
                 if key in ("scope", "subagents"):
-                    # Fold indented continuations (including sub-bullets such as '- focus: C1'
-                    # or '- Skipped: ...') and unindented paragraph soft wraps (such as '(focus: C1)').
+                    # Fold indented continuations (including sub-bullets such as '- focus: C1',
+                    # '- **Coverage**: focused review of C1', or '- **Skipped**: Bioinformatics')
+                    # and unindented paragraph soft wraps (such as '(focus: C1)').
                     while next_idx < n_lines:
                         next_line, next_fenced = tagged_lines[next_idx]
                         if (
@@ -4442,14 +4453,18 @@ def _iter_metadata_fields(
                         ):
                             break
                         next_stripped = next_line.strip()
-                        if not next_stripped or _META_TAG_PREFIX_RE.match(next_stripped):
+                        if not next_stripped:
                             break
                         is_indented = next_line.startswith((" ", "\t"))
                         if is_indented:
                             if next_stripped.startswith(("**", "#")):
                                 break
                         else:
-                            if _SOFT_WRAP_STOP_RE.match(next_stripped) or next_stripped.startswith("**"):
+                            if (
+                                _SOFT_WRAP_STOP_RE.match(next_stripped)
+                                or _META_TAG_PREFIX_RE.match(next_stripped)
+                                or next_stripped.startswith("**")
+                            ):
                                 break
                         val = f"{val} {next_stripped}".strip()
                         next_idx += 1
@@ -4549,11 +4564,14 @@ def _iter_metadata_fields(
                         and (idx + 1) not in excluded_blocks
                         and (idx + 1) not in table_lines
                         and next_stripped
-                        and not _META_TAG_PREFIX_RE.match(next_stripped)
-                        and not next_stripped.startswith("**")
                         and (
-                            (next_indented and not next_stripped.startswith("#"))
-                            or (not next_indented and not _SOFT_WRAP_STOP_RE.match(next_stripped))
+                            (next_indented and not next_stripped.startswith(("**", "#")))
+                            or (
+                                not next_indented
+                                and not _SOFT_WRAP_STOP_RE.match(next_stripped)
+                                and not _META_TAG_PREFIX_RE.match(next_stripped)
+                                and not next_stripped.startswith("**")
+                            )
                         )
                     ):
                         yield ("ambiguous_header_continuation", "true")
@@ -5262,7 +5280,7 @@ def ingest_review(
             ):
                 eff_kind = "epistemic"
             unknown_inline = [c for c in _resolve_inline_claims(pf) if c not in cmap]
-            if eff_kind == "epistemic" and unknown_inline:
+            if unknown_inline:
                 raise ClaimLedgerError(
                     f"Finding {pf.id} in {rev_rel} references unknown claim ID(s): {', '.join(unknown_inline)}"
                 )

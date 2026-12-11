@@ -5075,3 +5075,66 @@ def test_codex_r3_block_boundaries_indented_code_scope_strip_backtick_comma_and_
     )
     with pytest.raises(cl.ClaimLedgerError, match="conflicting_blocking_tags"):
         cl.ingest_review(ledger18, rev18_dup_blk, repo18, clear_claims=["C1"])
+
+    # 17. Bold-labeled indented Scope/Sub-agents bullets, indented heading inside numbered list,
+    #     and non-prose sibling metadata field ('**Confidence:** high') in pipe strip on a Minor.
+    rev18_bold_scope = _write(
+        repo18 / ".living" / "outputs" / "reviews" / "r10_bold_scope.md",
+        _valid_review(snapshot=snap18).replace(
+            "**Scope**: Whole repository",
+            "**Scope**: Whole repository\n  - **Coverage**: focused review of C1 only",
+        ),
+    )
+    assert cl.ingest_review(ledger18, rev18_bold_scope, repo18, is_full_review=True)["full_review_recorded"] is False
+
+    rev18_bold_skip = _write(
+        repo18 / ".living" / "outputs" / "reviews" / "r10_bold_skip.md",
+        _valid_review(snapshot=snap18).replace(
+            "**Sub-agents run**: 7 specialists in 5 sub-agents",
+            "**Sub-agents run**: 7 specialists in 5 sub-agents\n  - **Skipped**: Bioinformatics",
+        ),
+    )
+    assert cl.ingest_review(ledger18, rev18_bold_skip, repo18, is_full_review=True)["full_review_recorded"] is False
+
+    rev18_list_hdg = _write(
+        repo18 / ".living" / "outputs" / "reviews" / "r10_list_heading_and_conf.md",
+        _valid_review(
+            snapshot=snap18,
+            findings_body=(
+                "### Code quality\n"
+                "#### Minor\n"
+                "##### F1. Heading inside numbered list keeps outer list column\n"
+                "1.  Reproduction\n"
+                "    ### Details\n\n"
+                "    **Claims:** C1\n"
+                "    **Blocking:** yes\n\n"
+                "##### F2. Confidence sibling in pipe strip preserves Blocking yes\n"
+                "**Claims:** C2 | **Blocking:** yes | **Confidence:** high\n"
+            ),
+            tally_overrides={"Code quality": (0, 2)},
+        ),
+    )
+    by18_r10 = {pf.id: pf for pf in cl.parse_review_report(rev18_list_hdg, repo18)}
+    assert by18_r10["F1"].declared_claims == ["C1"]
+    assert by18_r10["F1"].declared_kind == "epistemic"
+    assert by18_r10["F2"].declared_claims == ["C2"]
+    assert by18_r10["F2"].declared_kind == "epistemic"
+    sum18_r10 = cl.ingest_review(ledger18, rev18_list_hdg, repo18, clear_claims=["C1", "C2"])
+    assert sum18_r10["cleared_claims"] == []
+
+    # Even if a prose field prevents strip splitting on a Minor, unknown tokens in Claims fail closed.
+    rev18_prose_strip = _write(
+        repo18 / ".living" / "outputs" / "reviews" / "r10_prose_strip.md",
+        _valid_review(
+            snapshot=snap18,
+            findings_body=(
+                "### Code quality\n"
+                "#### Minor\n"
+                "##### F1. Prose sibling in Claims strip fails closed\n"
+                "**Claims:** C1 | **Note:** checked | **Blocking:** yes\n"
+            ),
+            tally_overrides={"Code quality": (0, 1)},
+        ),
+    )
+    with pytest.raises(cl.ClaimLedgerError, match="unknown claim ID"):
+        cl.ingest_review(ledger18, rev18_prose_strip, repo18, clear_claims=["C1"])
