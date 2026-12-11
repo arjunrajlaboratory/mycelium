@@ -9,6 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Independent sub-agents for substantive scoped reviews & Antigravity
+  `invoke_subagent` wiring (`skills/review/SKILL.md`, `synthesis.md`,
+  `tools/antigravity.py`, `claim_ledger.py`, `claim-ledger.md`).**
+  - Substantive scoped reviews (`--focus` covering any unreviewed claim or
+    code/table changes) now default to dispatching independent specialist
+    sub-agents instead of running in-line in the authoring session, reserving the
+    in-line shortcut for small targeted verification re-reviews, explicit
+    `--inline`, or hosts without sub-agent tools.
+  - Replaced Claude-specific `Agent` wording in `skills/review/SKILL.md` with
+    host-neutral native sub-agent dispatch and updated `APP_GUIDANCE`,
+    `CLI_GUIDANCE`, and `MARKETPLACE_GUIDANCE` in `tools/antigravity.py` to map
+    review specialists to `invoke_subagent` (`TypeName: "self"` read-only for
+    `results-and-claims`, `TypeName: "research"` for read-only checklists,
+    `Model: "inherit"` / `"flash"` tiers, and the `browser` non-substitution
+    guard).
+  - `claim_ledger.py ingest-review --full` now rejects voluntary `in-line`
+    reports unless `**Sub-agents run**:` explicitly records that sub-agents are
+    unavailable on the host (or hit the thread limit), and `plan-review` reports
+    `unreviewed_dirty_claims` and `recommended_dispatch` (`subagents` vs.
+    `verification_re_review`).
+
 - **Grouped multi-file undeclared input warnings & DVC macOS/sandbox guidance
   (`claim_declared_dag.py`, `claim_ledger.py`, `setup_workflow.py`,
   `workflow-guide.md`).**

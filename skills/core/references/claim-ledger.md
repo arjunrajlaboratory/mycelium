@@ -86,13 +86,19 @@ and evaluates deterministically to one of five effective states:
   this ledger's analysis (rejecting incremental diff/PR/commit/working-tree
   reviews, wrong-analysis scopes, and `focus:` / `cleared:` markers) and a
   `**Sub-agents run**:` line documenting all applicable specialists with no
-  skipped applicable specialists (allowing explicit `0 skipped` / `skipped: none`,
+  skipped applicable specialists and independent sub-agent dispatch (rejecting
+  voluntary `in-line` self-review unless the header explicitly notes that
+  sub-agents are unavailable on the host or hit the thread limit; allowing
+  explicit `0 skipped` / `skipped: none`,
   the documented `bioinformatics self-skipped: no biology here` N/A self-skip on
   non-biology analyses, and `results-and-claims self-skipped: no empirical ...` on
   6-category pure-software reports). Targeted re-reviews (e.g., 2-agent
-  verification passes) should run `ingest-review --clear` **without `--full`** so
-  dirty claims still clear cleanly while `full_pass_due` stays honest until a full
-  specialist pass runs.
+  verification passes or in-line verification re-reviews of prose fixes) should
+  run `ingest-review --clear` **without `--full`** so dirty claims still clear
+  cleanly while `full_pass_due` stays honest until a full specialist pass runs.
+  `plan-review` also reports `recommended_dispatch` (`subagents` for unreviewed
+  or substantively drifted claims vs. `verification_re_review` when every dirty
+  claim already has a prior ingested review without post-clearance drift).
 - **Executable proof obligations (`depends_on.checks`) & snapshot-bound receipts (`run-checks`):**
   Claims may optionally list ordinary project-native falsifier, known-answer, or
   tripwire files under `depends_on.checks` (e.g., `tests/test_invariant.py`,

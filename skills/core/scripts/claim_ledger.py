@@ -147,6 +147,14 @@ _SCOPED_SUBAGENTS_RE = re.compile(
     r"\bscoped\b|\b--focus\b|\btargeted\s+(?:re-?review|verification|audit|pass)\b",
     re.IGNORECASE,
 )
+_INLINE_SUBAGENTS_RE = re.compile(r"\bin[\s-]?line\b", re.IGNORECASE)
+_UNAVAILABLE_SUBAGENTS_RE = re.compile(
+    r"(?<!\bnot\s)\b(?:(?:coding\s+)?sub-?agents?|agent\s+tool|invoke_subagent)\s+unavailable\b"
+    r"|\bno\s+(?:native\s+)?(?:coding\s+)?sub-?agents?\s+available\b"
+    r"|\bhost\s+lacks\s+(?:native\s+)?(?:coding\s+)?sub-?agents?\b"
+    r"|\bagent\s+thread\s+limit\b",
+    re.IGNORECASE,
+)
 _SPECIALIST_COUNT_RE = re.compile(r"^\s*(?:all\s+)?(\d+)\s+specialists?\b", re.IGNORECASE)
 _ZERO_SKIP_PHRASE_RE = re.compile(
     r"\b(?:0|zero|no|none)\s+(?:specialists?\s+|sub-?agents?\s+)?(?:self-)?skipped\b"
@@ -3457,31 +3465,55 @@ def plan_review(
     full_pass_due = ledger.last_full_review_hash != ev.full_snapshot_hash
 
     target_dir = analysis_dir or (f"analysis/{ledger.analysis}" if ledger.analysis else ".")
+    cmap = ledger.claim_map()
+    unreviewed_dirty = [
+        cid
+        for cid in dirty
+        if not ev.claims[cid].cleared_hash and not cmap[cid].findings
+    ]
+    substantive_reason_prefixes = (
+        "hash_changed_since_review",
+        "flagged_data_asset:",
+        "provenance_contradiction:",
+        "check_failed:",
+        "check_missing_receipt:",
+        "check_stale_receipt:",
+    )
+    has_substantive_dirty = bool(unreviewed_dirty) or any(
+        any(r.startswith(substantive_reason_prefixes) for r in reasons.get(cid, ()))
+        for cid in dirty
+    )
     if not dirty:
         if full_pass_due:
             mode = "full_report_pass"
             cmd: str | None = f"/mycelium:review {target_dir}"
+            recommended_dispatch: str | None = "subagents"
         else:
             mode = "clean"
             cmd = None
+            recommended_dispatch = None
     elif active_total > 0 and (len(dirty) / active_total) >= full_pass_threshold:
         mode = "full_report_pass"
         cmd = f"/mycelium:review {target_dir}"
+        recommended_dispatch = "subagents"
     else:
         mode = "scoped"
         focus_arg = ",".join(dirty)
         cleared_arg = f" --cleared {','.join(cleared)}" if cleared else ""
         cmd = f"/mycelium:review {target_dir} --focus {focus_arg}{cleared_arg}"
+        recommended_dispatch = "subagents" if has_substantive_dirty else "verification_re_review"
 
     return {
         "mode": mode,
         "dirty_claims": dirty,
+        "unreviewed_dirty_claims": unreviewed_dirty,
         "cleared_claims": cleared,
         "conjecture_claims": conjectures,
         "retracted_claims": retracted,
         "skip_fraction": round(skip_frac, 4),
         "full_pass_due": full_pass_due,
         "recommended_command": cmd,
+        "recommended_dispatch": recommended_dispatch,
         "priority_reasons": reasons,
         "unmapped_findings": ev.unmapped_findings,
         "unwaived_hygiene_majors": ev.unwaived_hygiene_majors,
@@ -3768,6 +3800,14 @@ def _check_full_review_eligibility(
         return (
             "incomplete_full_review:subagents_header_marks_scoped_review "
             "(rerun ingest-review without --full for scoped/targeted passes)"
+        )
+    if _INLINE_SUBAGENTS_RE.search(meta.subagents_run) and not _UNAVAILABLE_SUBAGENTS_RE.search(
+        meta.subagents_run
+    ):
+        return (
+            "incomplete_full_review:inline_full_review "
+            "(full pass requires independent sub-agents unless the report explicitly records "
+            "that sub-agents are unavailable on this host; rerun ingest-review without --full)"
         )
     bio_na = bool(_DOC_BIO_NA_SKIP_RE.search(meta.subagents_run))
     emp_na = meta.empirical_finding_count == 0 and bool(_DOC_EMP_NA_SKIP_RE.search(meta.subagents_run))
@@ -5123,6 +5163,18 @@ def _cmd_plan_review(args: argparse.Namespace) -> int:
         print(f"  cleared ({len(plan['cleared_claims'])}): {', '.join(plan['cleared_claims']) or '(none)'}")
         if plan["recommended_command"]:
             print(f"  command: {plan['recommended_command']}")
+        if plan.get("recommended_dispatch"):
+            dispatch = plan["recommended_dispatch"]
+            if dispatch == "subagents" and plan.get("unreviewed_dirty_claims"):
+                unrev = ", ".join(plan["unreviewed_dirty_claims"])
+                print(f"  dispatch: {dispatch} (independent cold-read required for unreviewed claim(s): {unrev})")
+            elif dispatch == "verification_re_review":
+                print(
+                    f"  dispatch: {dispatch} (prior review exists; in-line allowed for prose-only/small fixes, "
+                    "sub-agents for substantive code/table edits)"
+                )
+            else:
+                print(f"  dispatch: {dispatch}")
         for u in plan["unmapped_findings"]:
             print(f"  [unmapped Major] {u['review_report']}#{u['id']}: {u.get('summary', '')}")
         for u in plan.get("unwaived_hygiene_majors", []):

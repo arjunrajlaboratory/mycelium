@@ -3874,3 +3874,128 @@ def test_r10_p3_1_huge_integer_json_handled_cleanly(tmp_path: Path) -> None:
     finally:
         if prev_limit is not None:
             sys.set_int_max_str_digits(prev_limit)
+
+
+def test_full_review_rejects_inline_self_review_unless_host_lacks_subagents(
+    tmp_path: Path,
+) -> None:
+    """PR 2: ingest-review --full rejects in-line self-review unless the header explicitly
+    records that sub-agents are unavailable on this host."""
+    repo, ledger = _basic_repo(tmp_path)
+    ev = cl.evaluate_ledger(ledger, repo)
+    snap = ev.full_snapshot_hash
+
+    for bad_header in (
+        "7 specialists in-line (results-and-claims run first)",
+        "7 specialists inline",
+    ):
+        rev_bad = _write(
+            repo / ".living" / "outputs" / "reviews" / f"full_inline_{abs(hash(bad_header))}.md",
+            _valid_review(
+                snapshot=snap,
+                scope="Whole analysis `analysis/demo`",
+                subagents_run=bad_header,
+                findings_body="No findings.\n",
+            ),
+        )
+        res = cl.ingest_review(ledger, rev_bad, repo, clear_claims=["C1", "C2", "C3"], is_full_review=True)
+        assert res["full_review_recorded"] is False
+        assert res["full_review_skipped"] is not None
+        assert "inline_full_review" in res["full_review_skipped"], res["full_review_skipped"]
+        assert ledger.last_full_review_hash is None
+
+    # Positive: host genuinely lacks sub-agents (documented explicitly) -> accepted.
+    rev_unavail = _write(
+        repo / ".living" / "outputs" / "reviews" / "full_unavail.md",
+        _valid_review(
+            snapshot=snap,
+            scope="Whole analysis `analysis/demo`",
+            subagents_run="7 specialists in-line (host lacks sub-agents; results-and-claims run first)",
+            findings_body="No findings.\n",
+        ),
+    )
+    res_ok = cl.ingest_review(ledger, rev_unavail, repo, clear_claims=["C1", "C2", "C3"], is_full_review=True)
+    assert res_ok["full_review_recorded"] is True
+    assert res_ok["full_review_skipped"] is None
+    assert ledger.last_full_review_hash == snap
+
+
+def test_plan_review_distinguishes_substantive_scoped_subagents_from_verification_rereview(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """PR 2: plan-review recommends independent sub-agents for unreviewed claims or
+    evidence-drifted claims under --focus, and verification_re_review only when every
+    dirty claim already has a prior ingested review without post-clearance drift."""
+    repo, ledger = _basic_repo(tmp_path)
+    ledger.accept_assumption("C2", "a1", accepted_by="Dr. Ada Lovelace")
+    ev0 = cl.evaluate_ledger(ledger, repo)
+    # Clear C1 and C2 via an initial review; leave C3 unreviewed.
+    rev_init = _write(
+        repo / ".living" / "outputs" / "reviews" / "r1_c1_c2.md",
+        _valid_review(
+            snapshot=ev0.full_snapshot_hash,
+            scope="analysis directory `analysis/demo`; focus: C1, C2",
+            subagents_run="7 specialists in 5 sub-agents (scoped review)",
+            findings_body="No findings.\n",
+        ),
+    )
+    res_init = cl.ingest_review(ledger, rev_init, repo, clear_claims=["C1", "C2"])
+    assert set(res_init["cleared_claims"]) == {"C1", "C2"}, res_init
+    cl.save_ledger(ledger, repo / ".living" / "claims.json", repo)
+
+    # Case 1: C3 has never been reviewed -> scoped mode, dispatch=subagents.
+    plan1 = cl.plan_review(ledger, repo, analysis_dir="analysis/demo")
+    assert plan1["mode"] == "scoped"
+    assert plan1["dirty_claims"] == ["C3"]
+    assert plan1["unreviewed_dirty_claims"] == ["C3"]
+    assert plan1["recommended_dispatch"] == "subagents"
+    rc = cl.main(["plan-review", "--repo", str(repo), "--analysis-dir", "analysis/demo"])
+    assert rc == 0
+    assert "dispatch: subagents" in capsys.readouterr().out
+
+    # Case 2: Initial review of C3 is ingested with an open finding F1 (not yet cleared).
+    ev1 = cl.evaluate_ledger(ledger, repo)
+    rev_c3 = _write(
+        repo / ".living" / "outputs" / "reviews" / "r2_c3.md",
+        _valid_review(
+            snapshot=ev1.full_snapshot_hash,
+            scope="analysis directory `analysis/demo`; focus: C3; cleared: C1, C2",
+            subagents_run="7 specialists in 5 sub-agents (scoped review)",
+            findings_body=(
+                "### Documentation & schema fidelity\n"
+                "#### Major\n"
+                "##### F1. Misstated covariate in prose\n"
+                "**Claims:** C3\n"
+            ),
+            tally_overrides={"Documentation & schema fidelity": (1, 0)},
+        ),
+    )
+    cl.ingest_review(ledger, rev_c3, repo)
+    cl.save_ledger(ledger, repo / ".living" / "claims.json", repo)
+    plan2 = cl.plan_review(ledger, repo, analysis_dir="analysis/demo")
+    assert plan2["mode"] == "scoped"
+    assert plan2["dirty_claims"] == ["C3"]
+    assert plan2["unreviewed_dirty_claims"] == []
+    assert plan2["recommended_dispatch"] == "verification_re_review"
+    rc2 = cl.main(["plan-review", "--repo", str(repo), "--analysis-dir", "analysis/demo"])
+    assert rc2 == 0
+    assert "dispatch: verification_re_review" in capsys.readouterr().out
+
+    # Case 3: Resolve F1, clear C3, then mutate C3's script -> substantive drift -> dispatch=subagents.
+    ledger.resolve_finding("C3", "F1", note="Fixed prose")
+    ev2 = cl.evaluate_ledger(ledger, repo)
+    rev_c3_clear = _write(
+        repo / ".living" / "outputs" / "reviews" / "r3_c3_clear.md",
+        _valid_review(
+            snapshot=ev2.full_snapshot_hash,
+            scope="analysis directory `analysis/demo`; focus: C3; cleared: C1, C2",
+            subagents_run="7 specialists in-line (scoped verification re-review; results-and-claims run first)",
+            findings_body="No findings.\n",
+        ),
+    )
+    cl.ingest_review(ledger, rev_c3_clear, repo, clear_claims=["C3"])
+    _write(repo / "analysis" / "demo" / "03_reg.py", "print('reg=changed')\n")
+    plan3 = cl.plan_review(ledger, repo, analysis_dir="analysis/demo")
+    assert plan3["mode"] == "scoped"
+    assert plan3["dirty_claims"] == ["C3"]
+    assert plan3["recommended_dispatch"] == "subagents"
