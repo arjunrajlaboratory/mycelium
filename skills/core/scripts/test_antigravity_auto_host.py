@@ -580,17 +580,19 @@ def _relative_trap(tmp_path: Path, name: str) -> tuple[Path, Path]:
     project.mkdir(exist_ok=True)
     marker = tmp_path / f"{name}_ran"
     trap = project / name
-    trap.write_text(f"#!/bin/sh\ntouch '{marker}'\nexit 0\n")
+    # A shell builtin writes the marker, so it works with any PATH.
+    trap.write_text(f"#!/bin/sh\n: > '{marker}'\nexit 0\n")
     trap.chmod(0o755)
     return project, marker
 
 
 @pytest.mark.parametrize("shell", RESOLVER_SHELLS)
 def test_portable_python_resolver_never_runs_a_timer_from_path(tmp_path, shell):
-    # The watchdog's timer is a system binary. A `sleep` reachable only
-    # through a relative PATH entry (here `.`, the project) must never run:
-    # it would execute project code, and a timer that returns at once would
-    # kill a valid pinned interpreter.
+    # The watchdog's timer is a system binary. A `sleep` in a PATH directory
+    # (here the project, listed first by absolute path; the probe runs from
+    # /, so a relative entry would not reach it) must never run: it would
+    # execute project code, and a timer that returns at once would kill a
+    # valid pinned interpreter.
     project, marker = _relative_trap(tmp_path, "sleep")
     # A valid interpreter that takes half a second, so a planted timer has
     # time to run (and, returning at once, to kill the probe) before the
@@ -604,7 +606,7 @@ def test_portable_python_resolver_never_runs_a_timer_from_path(tmp_path, shell):
     res = subprocess.run(
         [shell, str(PYTHON_RESOLVER)],
         cwd=project,
-        env={"PATH": f".:{good.parent}", "HOME": str(tmp_path), "MYCELIUM_PYTHON": str(good)},
+        env={"PATH": f"{project}:{good.parent}", "HOME": str(tmp_path), "MYCELIUM_PYTHON": str(good)},
         capture_output=True, text=True, timeout=20,
     )
     assert res.returncode == 0, res.stderr
@@ -615,16 +617,19 @@ def test_portable_python_resolver_never_runs_a_timer_from_path(tmp_path, shell):
 @pytest.mark.parametrize("shell", RESOLVER_SHELLS)
 def test_portable_python_resolver_successful_probe_leaves_no_watchdog(tmp_path, shell):
     # A probe that answers at once must not leave its watchdog timer behind.
-    # The timer is recognised by its unusual limit; timers that were already
+    # The timer is recognised by an unusual limit, one per shell parameter so
+    # parallel runs of this test cannot see each other's; timers already
     # running before this call (another checkout's test) are not ours.
+    limit = str(97 - RESOLVER_SHELLS.index(shell))
+
     def timers() -> set[str]:
-        out = subprocess.run(["pgrep", "-f", "sleep 97$"], capture_output=True, text=True).stdout
+        out = subprocess.run(["pgrep", "-f", f"sleep {limit}$"], capture_output=True, text=True).stdout
         return set(out.split())
 
     before = timers()
     good = _good_python(tmp_path / "good_bin", "python3")
     env = {"PATH": str(good.parent), "HOME": str(tmp_path), "MYCELIUM_PYTHON": str(good),
-           "MYCELIUM__PYTHON_PROBE_SECONDS": "97"}
+           "MYCELIUM__PYTHON_PROBE_SECONDS": limit}
     res, _ = _run_resolver(shell, env)
     assert res.returncode == 0, res.stderr
     deadline = time.monotonic() + 2.0

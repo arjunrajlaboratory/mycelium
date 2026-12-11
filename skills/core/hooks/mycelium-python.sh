@@ -41,8 +41,9 @@ mycelium__limit_seconds() {
 # Runs "$1" -I -S -c ... from / with stdin closed, for at most "$2" seconds.
 # The probe runs as its own process group (set -m). Its leader starts a system
 # timer, then the candidate inside a wrapper that SIGKILLs the timer as soon as
-# the candidate exits, and waits for the timer. If the timer ran out, the leader
-# kills the whole group (kill 0): that reaches a shim's children too, which
+# the candidate exits, and waits for the timer. Unless the wrapper killed it
+# (the timer ran out, or could not run at all), the leader kills the whole
+# group (kill 0): that reaches a shim's children too, which
 # would otherwise hold the output pipe open. If the timer was killed, the
 # candidate finished in time and the leader reaps the wrapper. Every process is
 # the leader's own child, so a healthy probe leaves no zombie even where PID 1
@@ -88,7 +89,11 @@ mycelium__run_bounded_probe() (
       exit "$status"
     ) &
     probe=$!
-    if wait "$nap"; then
+    # Only the wrapper's SIGKILL (137) means the candidate finished. 0 means
+    # time ran out; any other status means the timer itself failed to run,
+    # and an unbounded probe is not allowed either way.
+    wait "$nap"
+    if [[ $? -ne 137 ]]; then
       kill -KILL 0
     fi
     wait "$probe"
