@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Review-report claim-tag parsing & ingestion diagnostics (`claim_ledger.py`,
+  `validate_review_report.py`, `report-template.md`, `synthesis.md`,
+  `claim-ledger.md`).**
+  - `_CLAIMS_TAG_RE`, `_BLOCKING_TAG_RE`, and `_SNAPSHOT_TAG_RE` now accept
+    colons placed either inside or outside bold (`**Claims:**` and
+    `**Claims**:`), balanced backticks around claim IDs, blocking values, and
+    snapshot hashes (e.g. ``**Claims**: `C1`, `C2` ``, ``**Claim ledger
+    snapshot**: `sha256:...` ``), `non-blocking` alongside `nonblocking`, and
+    line/bullet/pipe/semicolon boundaries so mid-sentence prose mentions do not
+    trigger false inline tags while unbalanced backticks still fail closed.
+  - `claim_ledger.py ingest-review` now prints an actionable binding hint
+    (`--bind F<n>=<CLAIM_ID>:epistemic` or `**Claims**: <CLAIM_ID>`) for each
+    unmapped Major finding, and both `validate_review_report.py` and
+    `claim_ledger.py` report top-to-bottom ordering with the observed finding ID
+    sequence when IDs are out of order.
+  - Documented optional `**Claims**:` / `**Blocking**:` finding-body tags and
+    top-to-bottom finding numbering in `report-template.md`, `synthesis.md`, and
+    `claim-ledger.md`.
+
 - **Grouped multi-file undeclared input warnings & DVC macOS/sandbox guidance
   (`claim_declared_dag.py`, `claim_ledger.py`, `setup_workflow.py`,
   `workflow-guide.md`).**

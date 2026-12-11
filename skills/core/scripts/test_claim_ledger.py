@@ -3874,3 +3874,145 @@ def test_r10_p3_1_huge_integer_json_handled_cleanly(tmp_path: Path) -> None:
     finally:
         if prev_limit is not None:
             sys.set_int_max_str_digits(prev_limit)
+
+
+def test_inline_claim_blocking_and_snapshot_tags_support_colon_outside_bold_and_backticks(
+    tmp_path: Path,
+) -> None:
+    """PR 1: inline **Claims**: / **Blocking**: / **Claim ledger snapshot**: tags accept
+    colons outside bold and backticked values while rejecting mid-sentence prose mentions
+    and unbalanced backticks."""
+    repo, ledger = _basic_repo(tmp_path)
+    ev = cl.evaluate_ledger(ledger, repo)
+    snap = ev.full_snapshot_hash
+
+    review_text = (
+        "# Review — tag formatting — 2026-12-11\n\n"
+        f"**Claim ledger snapshot**: `{snap}`\n"
+        "**Scope**: analysis directory `analysis/demo`\n"
+        "**Files reviewed**: 2\n"
+        "**Sub-agents run**: 7 specialists in 5 sub-agents (all on the primary model)\n\n"
+        "## Findings\n\n"
+        "### Statistics & causal inference\n"
+        "#### Major\n"
+        "##### F1. Colon outside bold with backticked list\n"
+        "**Claims**: `C1`, `C2`\n"
+        "**Blocking**: `yes`\n\n"
+        "### Code quality\n"
+        "#### Minor\n"
+        "##### F2. Pipe-separated backticked claim and non-blocking tag\n"
+        "- **Claim**: `C1` | **Blocking**: non-blocking\n\n"
+        "##### F3. Semicolon-separated single backticked list and Type tag\n"
+        "**Claims:** `C1, C2`; **Type**: `hygiene`\n\n"
+        "##### F4. Prose mention inside backticks must not parse as tags\n"
+        "Note: remember to pass `**Claims**: C1` or `**Blocking**: yes` on a metadata line.\n\n"
+        "## Finding tally\n\n"
+        "| Category | Major | Minor | Total |\n"
+        "| --- | ---: | ---: | ---: |\n"
+        "| Empirical claims & results | 0 | 0 | 0 |\n"
+        "| Statistics & causal inference | 1 | 0 | 1 |\n"
+        "| Data pipeline & leakage | 0 | 0 | 0 |\n"
+        "| Bioinformatics | 0 | 0 | 0 |\n"
+        "| LLM coding antipatterns | 0 | 0 | 0 |\n"
+        "| Documentation & schema fidelity | 0 | 0 | 0 |\n"
+        "| Code quality | 0 | 3 | 3 |\n"
+        "| **Total** | **1** | **3** | **4** |\n"
+    )
+    rev = _write(repo / ".living" / "outputs" / "reviews" / "tags.md", review_text)
+    parsed, meta = cl._parse_review_report_with_meta(rev, repo)
+    assert meta.snapshot == snap
+    by_id = {pf.id: pf for pf in parsed}
+    assert by_id["F1"].declared_claims == ["C1", "C2"]
+    assert by_id["F1"].declared_kind == "epistemic"
+    assert by_id["F2"].declared_claims == ["C1"]
+    assert by_id["F2"].declared_kind == "hygiene"
+    assert by_id["F3"].declared_claims == ["C1", "C2"]
+    assert by_id["F3"].declared_kind == "hygiene"
+    # Negative: prose mention must not extract claim or blocking tags
+    assert by_id["F4"].declared_claims == []
+    assert by_id["F4"].declared_kind is None
+
+    # Negative: unbalanced backtick on snapshot header is ignored (does not parse)
+    bad_snap_rev = _write(
+        repo / ".living" / "outputs" / "reviews" / "bad_snap.md",
+        review_text.replace(f"**Claim ledger snapshot**: `{snap}`", f"**Claim ledger snapshot**: `{snap}"),
+    )
+    _, bad_meta = cl._parse_review_report_with_meta(bad_snap_rev, repo)
+    assert bad_meta.snapshot is None
+
+    # Negative: unbalanced backtick on claim token fails loudly on ingest instead of silently stripping
+    bad_claim_rev = _write(
+        repo / ".living" / "outputs" / "reviews" / "bad_claim.md",
+        _valid_review(
+            snapshot=snap,
+            findings_body="### Statistics & causal inference\n#### Major\n##### F1. Broken tick\n**Claims**: `C1\n",
+            tally_overrides={"Statistics & causal inference": (1, 0)},
+        ),
+    )
+    with pytest.raises(cl.ClaimLedgerError, match="unknown claim ID"):
+        cl.ingest_review(ledger, bad_claim_rev, repo)
+
+    # Negative: unbalanced backtick on blocking tag is ignored
+    bad_block_rev = _write(
+        repo / ".living" / "outputs" / "reviews" / "bad_block.md",
+        _valid_review(
+            snapshot=snap,
+            findings_body="### Code quality\n#### Minor\n##### F1. Broken block\n**Blocking**: `yes\n",
+            tally_overrides={"Code quality": (0, 1)},
+        ),
+    )
+    parsed_bb = cl.parse_review_report(bad_block_rev, repo)
+    assert parsed_bb[0].declared_kind is None
+
+
+def test_ingest_review_cli_prints_binding_hint_for_unmapped_major(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """PR 1: bare parenthetical `(C1)` in a finding title is not silently auto-bound,
+    and CLI output tells the analyst how to bind unmapped Majors."""
+    repo, ledger = _basic_repo(tmp_path)
+    cl.save_ledger(ledger, repo / ".living" / "claims.json", repo)
+    ev = cl.evaluate_ledger(ledger, repo)
+    rev = _write(
+        repo / ".living" / "outputs" / "reviews" / "unmapped_hint.md",
+        _valid_review(
+            snapshot=ev.full_snapshot_hash,
+            findings_body=(
+                "### Documentation & schema fidelity\n"
+                "#### Major\n"
+                "##### F1. Covariate mismatch in prose (`C1`)\n"
+                "Details without a **Claims**: metadata line.\n"
+            ),
+            tally_overrides={"Documentation & schema fidelity": (1, 0)},
+        ),
+    )
+    rc = cl.main(["ingest-review", str(rev), "--repo", str(repo)])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "[unmapped Major] F1" in out
+    assert "--bind F1=<CLAIM_ID>:epistemic" in out
+    assert "**Claims**: <CLAIM_ID>" in out
+
+
+def test_out_of_order_finding_ids_report_observed_order(tmp_path: Path) -> None:
+    """PR 1: parse_review_report explains top-to-bottom ordering and prints observed IDs."""
+    repo, _ = _basic_repo(tmp_path)
+    rev = _write(
+        repo / ".living" / "outputs" / "reviews" / "out_of_order.md",
+        _valid_review(
+            findings_body=(
+                "### Statistics & causal inference\n"
+                "#### Minor\n"
+                "##### F2. Listed first despite being F2\n\n"
+                "### Documentation & schema fidelity\n"
+                "#### Major\n"
+                "##### F1. Numbered F1 by severity\n"
+            ),
+            tally_overrides={
+                "Statistics & causal inference": (0, 1),
+                "Documentation & schema fidelity": (1, 0),
+            },
+        ),
+    )
+    with pytest.raises(cl.ClaimLedgerError, match=r"top-to-bottom order \(got F2, F1\)"):
+        cl.parse_review_report(rev, repo)

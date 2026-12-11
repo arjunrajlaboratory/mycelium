@@ -117,10 +117,16 @@ _NUM_HEADING_RE = re.compile(r"^(#{1,6})\s+(\d+)\.\s+(.*)$")
 _NUM_LIST_RE = re.compile(r"^(\d+)\.\s+\*\*(.+)")
 _FINDING_RE = re.compile(r"^##### F(\d+)\.\s+(.+?)\s*$")
 _TABLE_ROW_RE = re.compile(r"^\|(.+)\|\s*$")
-_CLAIMS_TAG_RE = re.compile(r"\*\*Claims?\s*:\*\*\s*([^\n|*]+)", re.IGNORECASE)
-_BLOCKING_TAG_RE = re.compile(r"\*\*(?:Blocking|Type)\s*:\*\*\s*([A-Za-z]+)", re.IGNORECASE)
+_CLAIMS_TAG_RE = re.compile(
+    r"(?:^|[|;\n])[ \t]*(?:[-*][ \t]+)?\*\*Claims?(?:\s*:\*\*|\*\*\s*:)[ \t]*([^\n|*;]+)",
+    re.IGNORECASE,
+)
+_BLOCKING_TAG_RE = re.compile(
+    r"(?:^|[|;\n])[ \t]*(?:[-*][ \t]+)?\*\*(?:Blocking|Type)(?:\s*:\*\*|\*\*\s*:)[ \t]*(`?)([A-Za-z-]+)\1(?=$|[ \t|;,\n])",
+    re.IGNORECASE,
+)
 _SNAPSHOT_TAG_RE = re.compile(
-    r"\*\*Claim ledger snapshot(?:\s*:\*\*|\*\*\s*:)\s*(sha256:[0-9a-f]{64})",
+    r"^[ \t]*(?:[-*][ \t]+)?\*\*Claim ledger snapshot(?:\s*:\*\*|\*\*\s*:)[ \t]*(`?)(?P<hash>sha256:[0-9a-f]{64})\1(?=$|[ \t(])",
     re.IGNORECASE,
 )
 _SCOPE_HEADER_RE = re.compile(r"^\*\*Scope(?:\s*:\*\*|\*\*\s*:)\s*(.+?)\s*$", re.IGNORECASE)
@@ -3799,6 +3805,38 @@ def _check_full_review_eligibility(
     return None
 
 
+def _parse_declared_claims(raw: str) -> list[str]:
+    """Parse comma/whitespace-separated claim IDs from an inline ``**Claims**:`` tag.
+
+    Strips balanced outer backticks around the whole list (`` `C1, C2` ``) or
+    around individual tokens (`` `C1`, `C2` ``) while preserving unbalanced
+    backticks so malformed tags fail closed as unknown claim IDs.
+    """
+    text = raw.strip()
+    if (
+        len(text) >= 2
+        and text.startswith("`")
+        and text.endswith("`")
+        and "`" not in text[1:-1]
+    ):
+        text = text[1:-1].strip()
+    tokens: list[str] = []
+    for tok in re.split(r"[,\s]+", text):
+        tok = tok.strip()
+        if not tok:
+            continue
+        if (
+            len(tok) >= 2
+            and tok.startswith("`")
+            and tok.endswith("`")
+            and "`" not in tok[1:-1]
+        ):
+            tok = tok[1:-1].strip()
+        if tok:
+            tokens.append(tok)
+    return tokens
+
+
 def parse_review_report(path: Path, repo_root: Path | None = None) -> list[ParsedFinding]:
     """Validate structure and parse findings from a 6- or 7-category Mycelium `/review` report."""
     findings, _ = _parse_review_report_with_meta(path, repo_root)
@@ -3851,7 +3889,7 @@ def _parse_review_report_with_meta(
         if header_snapshot is None:
             ms = _SNAPSHOT_TAG_RE.search(line)
             if ms:
-                header_snapshot = ms.group(1)
+                header_snapshot = ms.group("hash")
         msc = _SCOPE_HEADER_RE.match(line)
         if msc:
             if header_scope is None:
@@ -3922,15 +3960,13 @@ def _parse_review_report_with_meta(
         declared_kind: str | None = None
         mc = _CLAIMS_TAG_RE.search(unfenced_body)
         if mc:
-            declared_claims = [
-                tok.strip() for tok in re.split(r"[,\s]+", mc.group(1).strip()) if tok.strip()
-            ]
+            declared_claims = _parse_declared_claims(mc.group(1))
         mb = _BLOCKING_TAG_RE.search(unfenced_body)
         if mb:
-            val = mb.group(1).strip().lower()
+            val = mb.group(2).strip().lower()
             if val in ("yes", "true", "epistemic", "blocking"):
                 declared_kind = "epistemic"
-            elif val in ("no", "false", "hygiene", "todo", "nonblocking"):
+            elif val in ("no", "false", "hygiene", "todo", "nonblocking", "non-blocking"):
                 declared_kind = "hygiene"
         fhash = _sha256_text(
             _canonical_json({
@@ -4015,8 +4051,10 @@ def _parse_review_report_with_meta(
     _flush()
 
     if ids != list(range(1, len(ids) + 1)):
+        observed = ", ".join(f"F{num}" for num in ids) or "none"
         raise ClaimLedgerError(
-            f"Invalid review report {path}: finding IDs must be unique and consecutive from F1"
+            f"Invalid review report {path}: finding IDs must be unique and consecutive from F1 "
+            f"in top-to-bottom order (got {observed})"
         )
     unexpected_cats = sorted(categories_seen - EXPECTED_REVIEW_CATEGORIES)
     if unexpected_cats:
@@ -5192,6 +5230,10 @@ def _cmd_ingest_review(args: argparse.Namespace) -> int:
         )
         for um in summary["unmapped_majors"]:
             print(f"  [unmapped Major] {um['id']} ({um['category']}): {um['title']}")
+            print(
+                f"    hint: bind with --bind {um['id']}=<CLAIM_ID>:epistemic "
+                "(or add '**Claims**: <CLAIM_ID>' to the finding body)"
+            )
         for sk in summary["clear_skipped"]:
             print(f"  [not cleared] {sk['claim_id']}: {sk['reason']}")
         if summary["full_review_skipped"]:
