@@ -4598,3 +4598,50 @@ def test_codex_r3_pr2_positive_proof_scope_embedded_tables_fallback_legacy_and_s
         encoding="utf-8",
     )
     assert cl.plan_review(ledger10, repo10, analysis_dir="analysis/demo")["recommended_dispatch"] == "subagents"
+
+    # 11. Re-ingesting a focus: C1,C2 report with --clear C3 after resolving a boundary finding
+    #     must NOT add out-of-focus C3 to covered_claims.
+    ledger1.resolve_finding("C3", "F1", note="Verified wording")
+    cl.ingest_review(ledger1, rev_b, repo1, clear_claims=["C3"])
+    rec_b = next(iter(ledger1.ingested_reviews.values()))
+    assert "C3" not in rec_b["covered_claims"]
+    rep1 = repo1 / "analysis" / "demo" / "REPORT.md"
+    rep1.write_text(
+        rep1.read_text(encoding="utf-8").replace(
+            "Site effect survives adjustment for age and panel.",
+            "Site effect survives adjustment for age and gene panel.",
+        ),
+        encoding="utf-8",
+    )
+    assert cl.plan_review(ledger1, repo1, analysis_dir="analysis/demo")["recommended_dispatch"] == "subagents"
+
+    # 12. Commit/PR/diff-scoped review must NOT grant independent working-tree coverage credit.
+    repo11, ledger11 = _basic_repo(tmp_path / "r6_commit_scope")
+    ledger11.accept_assumption("C2", "a1", accepted_by="Dr. Ada Lovelace")
+    snap11_0 = cl.evaluate_ledger(ledger11, repo11).full_snapshot_hash
+    rev11_0 = _write(
+        repo11 / ".living" / "outputs" / "reviews" / "r11_0.md",
+        _valid_review(
+            snapshot=snap11_0,
+            scope="Whole analysis `analysis/demo`",
+            subagents_run="7 specialists in 5 sub-agents",
+            findings_body="No findings.\n",
+        ),
+    )
+    assert cl.ingest_review(ledger11, rev11_0, repo11, clear_claims=["C1", "C2", "C3"], is_full_review=True)[
+        "full_review_recorded"
+    ]
+    _write(repo11 / "analysis" / "demo" / "03_reg.py", "print('reg=modified_wt')\n")
+    snap11_1 = cl.evaluate_ledger(ledger11, repo11).full_snapshot_hash
+    rev11_commit = _write(
+        repo11 / ".living" / "outputs" / "reviews" / "r11_commit.md",
+        _valid_review(
+            snapshot=snap11_1,
+            scope="Commit `abcdef1`; focus: C3; cleared: C1, C2",
+            subagents_run="7 specialists in 5 sub-agents (scoped review)",
+            findings_body="No findings.\n",
+        ),
+    )
+    res11 = cl.ingest_review(ledger11, rev11_commit, repo11)
+    assert ledger11.ingested_reviews[res11["review_hash"]]["covered_claims"] == []
+    assert cl.plan_review(ledger11, repo11, analysis_dir="analysis/demo")["recommended_dispatch"] == "subagents"

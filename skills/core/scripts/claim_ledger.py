@@ -5097,14 +5097,19 @@ def ingest_review(
 
     # Pin ONLY evidence verified by snapshot + freshness checks (never skipped/unverified evidence).
     known_cids = set(ev_final.topo_order)
+    is_diff_scope = bool(report_meta.scope and _DIFF_SCOPE_RE.search(report_meta.scope))
     if full_recorded:
         covered_now = set(ev_final.topo_order)
+    elif is_diff_scope or not report_meta.scope:
+        # Commit/PR/diff-only reports review a diff or historical commit, not the live working tree.
+        covered_now = set()
     else:
-        covered_now = set(cleared_now)
         focus_cids = _extract_scope_focus_claims(report_meta.scope, known_cids)
         if focus_cids is not None:
-            covered_now |= focus_cids & set(verified_evidence.keys())
+            # Explicit focus bounds independent coverage even if --clear names out-of-focus claims.
+            covered_now = focus_cids & (set(verified_evidence.keys()) | set(pinned_evidence.keys()))
         else:
+            covered_now = set(cleared_now)
             for att in attached:
                 pf_att = parsed_by_id.get(att["finding_id"])
                 if pf_att is not None and pf_att.title.lower().startswith("boundary:"):
