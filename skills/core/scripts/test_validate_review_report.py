@@ -582,3 +582,33 @@ def test_llm_failure_modes_runs_on_primary_tier_with_data_pipeline_leakage() -> 
     assert "Hardcoded or stubbed" in llm
     assert "unwired" in synthesis.lower()
     assert "vacuous assertion, guard, or positive-control" in synthesis.lower()
+
+
+def test_substantive_scoped_reviews_default_to_independent_subagents_and_host_neutral_dispatch() -> None:
+    skill_raw = (PLUGIN_ROOT / "skills" / "review" / "SKILL.md").read_text()
+    skill = " ".join(skill_raw.split())
+    synthesis = _flat(REVIEW_REFS / "synthesis.md")
+
+    # No longer blanket-forces all scoped reviews to run in-line.
+    assert "A scoped review runs every checklist **in-line, in this session** unless the user asks for sub-agents" not in skill
+    # Step 2 names host-neutral native coding sub-agents including Antigravity invoke_subagent.
+    step2 = " ".join(skill_raw.split("### Step 2", 1)[1].split("#### Model tiers", 1)[0].split())
+    assert "invoke_subagent" in step2
+    assert "`Agent`" in step2
+    # Invocation options expose explicit --inline opt-in for scoped verification passes.
+    assert "`--inline`" in skill
+    # Scoped review defaults substantive passes (unreviewed claims or code/table changes)
+    # to independent sub-agents, keeping the in-line shortcut for verification re-reviews.
+    scoped = " ".join(
+        skill_raw.split("#### Scoped review", 1)[1].split("With `--focus`", 1)[0].split()
+    )
+    assert "substantive scoped review" in scoped.lower()
+    assert "independent sub-agents" in scoped.lower()
+    assert "verification re-review" in scoped.lower()
+    assert "`--inline`" in scoped
+    # Synthesis scoped-review rules mirror the same distinction.
+    scoped_syn = " ".join(
+        (REVIEW_REFS / "synthesis.md").read_text().split("### Scoped reviews", 1)[1].split("### Step 4", 1)[0].split()
+    )
+    assert "independent sub-agents" in scoped_syn.lower()
+    assert "verification re-review" in scoped_syn.lower()

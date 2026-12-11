@@ -160,7 +160,12 @@ _SCOPED_SCOPE_RE = re.compile(
     re.IGNORECASE,
 )
 _DIFF_SCOPE_RE = re.compile(
-    r"\b(?:pr\s*#?\d+|pull\s+request|commit\s+range|commit\s+[`'\"]?[0-9a-f]{6,}|"
+    r"\b(?:pr\s*#?\d+|pull\s+request|commit\s+range|"
+    r"(?:commit|rev(?:ision)?|ref)\s+[`'\"]?(?:[0-9a-f]{6,}|HEAD(?:[~^]\d*)*|[A-Za-z0-9._/-]+[~^]\d+)|"
+    r"at\s+[`'\"]?HEAD(?:[~^]\d*)*|"
+    r"HEAD[~^]\d*|"
+    r"(?:HEAD(?:[~^]\d*)*|origin/[A-Za-z0-9._/-]+|main|master|[0-9a-f]{7,})\.\.\.?"
+    r"(?:HEAD(?:[~^]\d*)*|origin/[A-Za-z0-9._/-]+|main|master|[0-9a-f]{7,})|"
     r"working\s+tree|branch\s+vs|pasted\s+diff|git\s+diff)\b",
     re.IGNORECASE,
 )
@@ -176,6 +181,40 @@ _SCOPED_SUBAGENTS_RE = re.compile(
     r"\bscoped\b|\b--focus\b|\btargeted\s+(?:re-?review|verification|audit|pass)\b",
     re.IGNORECASE,
 )
+_ZERO_INLINE_PHRASE_RE = re.compile(
+    r"\b(?:0|zero|no|none)\s+(?:specialists?\s+|sub-?agents?\s+|checklists?\s+)?(?:run\s+)?in[\s-]?line\b"
+    r"|\bin[\s-]?line\s*:\s*(?:0|none)\b"
+    r"|\bnot\s+(?:run\s+)?in[\s-]?line\b"
+    r"|\b(?:0|zero|no|none)\s+(?:in[\s-]?line\s+|main[\s-]?session\s+)?fallback\b"
+    r"|\bfallback\s*:\s*(?:0|none)\b",
+    re.IGNORECASE,
+)
+_INLINE_SUBAGENTS_RE = re.compile(r"\bin[\s-]?line\b", re.IGNORECASE)
+_NON_INDEPENDENT_DISPATCH_RE = re.compile(
+    r"\b(?:thread\s+limit|(?:main|parent|authoring)[\s-]+(?:session|thread|agent|context)|"
+    r"sub-?agents?\s+(?:are\s+)?unavailable|unavailable\s+on\s+this\s+host|"
+    r"lacks\s+(?:native\s+)?(?:coding\s+)?sub-?agents?|fallback)\b",
+    re.IGNORECASE,
+)
+_CANONICAL_FALLBACK_CLAUSE_RE = re.compile(
+    r"(?:^|[(;,:])\s*(?:"
+    r"(?:native\s+)?(?:coding\s+)?sub-?agents?(?:\s+are)?\s+unavailable(?:\s+on\s+this\s+host)?"
+    r"|host\s+lacks\s+(?:native\s+)?(?:coding\s+)?sub-?agents?"
+    r"|no\s+(?:native\s+)?(?:coding\s+)?sub-?agents?\s+available"
+    r"|agent\s+thread\s+limit\s+(?:reached|hit|exceeded)"
+    r"|(?:\d+\s+)?(?:specialists?|checklists?)\s+run\s+in[\s-]?line\s+after\s+agent\s+thread\s+limit(?:\s+(?:reached|hit|exceeded))?"
+    r")\b",
+    re.IGNORECASE,
+)
+_SPECIALIST_DISPATCH_RE = re.compile(
+    r"^\s*(?:all\s+)?\d+\s+specialists?\s+(?:in|across|via|using)\s+(\d+)\s+(?:independent\s+)?(?:coding\s+)?sub-?agents?\b",
+    re.IGNORECASE,
+)
+_SCOPE_FOCUS_CLAUSE_RE = re.compile(
+    r"(?:^|[;.,(\s])(?:focus\s*:|--focus(?:=|\s+))([^;)]+)",
+    re.IGNORECASE,
+)
+_BQ_PREFIX_RE = re.compile(r"^[ \t]*>[ \t]?")
 _SPECIALIST_COUNT_RE = re.compile(r"^\s*(?:all\s+)?(\d+)\s+specialists?\b", re.IGNORECASE)
 _ZERO_SKIP_PHRASE_RE = re.compile(
     r"\b(?:0|zero|no|none)\s+(?:specialists?\s+|sub-?agents?\s+)?(?:self-)?skipped\b"
@@ -665,6 +704,7 @@ class FindingLink:
     kind: str = "epistemic"
     status: str = "open"
     review_report: str | None = None
+    review_hash: str | None = None
     category: str | None = None
     refutes_assumption: str | None = None
     resolved_note: str | None = None
@@ -677,7 +717,7 @@ class FindingLink:
     extras: dict[str, Any] = field(default_factory=dict)
 
     _KNOWN_KEYS = frozenset({
-        "id", "summary", "severity", "kind", "status", "review_report", "category",
+        "id", "summary", "severity", "kind", "status", "review_report", "review_hash", "category",
         "refutes_assumption", "resolved_note", "finding_hash", "accepted_assumption",
         "explicit_bind", "waived_by", "waived_at", "waived_finding_hash",
     })
@@ -714,6 +754,7 @@ class FindingLink:
             kind=kind,
             status=status,
             review_report=str(d["review_report"]) if d.get("review_report") else None,
+            review_hash=_opt_waiver_str("review_hash"),
             category=str(d["category"]) if d.get("category") else None,
             refutes_assumption=str(d["refutes_assumption"]) if d.get("refutes_assumption") else None,
             resolved_note=str(d["resolved_note"]) if d.get("resolved_note") else None,
@@ -737,6 +778,8 @@ class FindingLink:
         })
         if self.review_report:
             out["review_report"] = self.review_report
+        if self.review_hash:
+            out["review_hash"] = self.review_hash
         if self.category:
             out["category"] = self.category
         if self.refutes_assumption:
@@ -1273,6 +1316,23 @@ def _validate_snapshot_map(raw: dict[str, Any], field_name: str) -> dict[str, di
                     f"{field_name}[{k!r}].evidence_hashes must be a mapping of claim IDs to digest strings"
                 )
             rec["evidence_hashes"] = dict(ev_map)
+        np_map = rec.get("non_prose_hashes")
+        if np_map is not None:
+            if not isinstance(np_map, dict) or not all(
+                isinstance(cid, str) and isinstance(h, str) for cid, h in np_map.items()
+            ):
+                raise ClaimLedgerError(
+                    f"{field_name}[{k!r}].non_prose_hashes must be a mapping of claim IDs to digest strings"
+                )
+            rec["non_prose_hashes"] = dict(np_map)
+        ds = rec.get("dispatched_subagents")
+        if ds is not None and not isinstance(ds, bool):
+            raise ClaimLedgerError(f"{field_name}[{k!r}].dispatched_subagents must be a boolean")
+        cov = rec.get("covered_claims")
+        if cov is not None:
+            if not isinstance(cov, list) or not all(isinstance(cid, str) for cid in cov):
+                raise ClaimLedgerError(f"{field_name}[{k!r}].covered_claims must be a list of claim IDs")
+            rec["covered_claims"] = list(cov)
         fsh = rec.get("full_snapshot_hash")
         if fsh is not None and not isinstance(fsh, str):
             raise ClaimLedgerError(f"{field_name}[{k!r}].full_snapshot_hash must be a string")
@@ -1667,16 +1727,19 @@ def compute_claim_hash(
     upstream_states: dict[str, str],
     upstream_hashes: dict[str, str],
     upstream_evidence_hashes: dict[str, str] | None = None,
+    upstream_non_prose_hashes: dict[str, str] | None = None,
     file_cache: dict[Path, str] | None = None,
     report_cache: dict[Path, list[tuple[str, bool]]] | None = None,
     resolved_line_out: dict[str, int] | None = None,
     check_hashes_out: dict[str, dict[str, str | None]] | None = None,
     value_file_hashes_out: dict[str, dict[str, str | None]] | None = None,
+    non_prose_hashes_out: dict[str, str] | None = None,
 ) -> tuple[str, str, list[str], str | None]:
     """Compute `(current_hash, evidence_hash, missing, anchor_method)` for `claim`."""
     missing: list[str] = []
     anchor_method: str | None = None
     prose_hash: str | None = None
+    embedded_tables_hash: str | None = None
 
     rp = _resolve_or_unsafe(claim.report, repo_root, missing) if claim.report else None
     if claim.report and rp is None:
@@ -1702,6 +1765,14 @@ def compute_claim_hash(
                 missing.append(f"report_section:{claim.report}#{claim.section or claim.id}")
         else:
             prose_hash = _sha256_text(sec_text)
+            tagged_rep = _load_tagged_report(rp, report_cache=report_cache)
+            if tagged_rep is not None:
+                table_idxs = _mark_gfm_table_lines(tagged_rep)
+                table_lines = [
+                    tagged_rep[i][0].strip() for i in sorted(table_idxs)
+                ]
+                if table_lines:
+                    embedded_tables_hash = _sha256_text("\n".join(table_lines))
             if resolved_line_out is not None and resolved_line is not None:
                 resolved_line_out[claim.id] = resolved_line
     else:
@@ -1830,6 +1901,17 @@ def compute_claim_hash(
     if value_file_hashes:
         evidence_payload["value_files"] = value_file_hashes
     evidence_hash = _sha256_text(_canonical_json(evidence_payload))
+    if non_prose_hashes_out is not None:
+        up_np = upstream_non_prose_hashes if upstream_non_prose_hashes is not None else {}
+        non_prose_payload = {
+            k: v for k, v in evidence_payload.items() if k not in ("prose_hash", "upstream_evidence")
+        }
+        if embedded_tables_hash is not None:
+            non_prose_payload["embedded_tables_hash"] = embedded_tables_hash
+        non_prose_payload["upstream_non_prose"] = {
+            up: up_np.get(up) for up in sorted(set(claim.depends_on_claims))
+        }
+        non_prose_hashes_out[claim.id] = _sha256_text(_canonical_json(non_prose_payload))
     full_payload = {
         "evidence_hash": evidence_hash,
         "upstream": {
@@ -1860,6 +1942,7 @@ class ClaimEvaluation:
     flagged_assets: list[str] = field(default_factory=list)
     check_status: str = "not_applicable"
     provenance_status: str = "not_applicable"
+    non_prose_hash: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -3027,6 +3110,7 @@ def evaluate_ledger(
     eff_states: dict[str, str] = {}
     cur_hashes: dict[str, str] = {}
     ev_hashes: dict[str, str] = {}
+    np_hashes: dict[str, str] = {}
     resolved_lines: dict[str, int] = {}
     check_hashes_by_claim: dict[str, dict[str, str | None]] = {}
     all_assumptions_by_claim: dict[str, list[dict[str, Any]]] = {}
@@ -3048,11 +3132,13 @@ def evaluate_ledger(
             upstream_states=eff_states,
             upstream_hashes=cur_hashes,
             upstream_evidence_hashes=ev_hashes,
+            upstream_non_prose_hashes=np_hashes,
             file_cache=file_cache,
             report_cache=report_cache,
             resolved_line_out=resolved_lines,
             check_hashes_out=check_hashes_by_claim,
             value_file_hashes_out=_value_file_hashes_out,
+            non_prose_hashes_out=np_hashes,
         )
         cur_hashes[cid] = chash
         ev_hashes[cid] = ehash
@@ -3249,6 +3335,7 @@ def evaluate_ledger(
             flagged_assets=flagged_assets,
             check_status=check_status,
             provenance_status=provenance_status,
+            non_prose_hash=np_hashes.get(cid, ""),
         )
 
     # Report coverage check ($0) + full-report byte hashes for full-pass invalidation.
@@ -3486,31 +3573,80 @@ def plan_review(
     full_pass_due = ledger.last_full_review_hash != ev.full_snapshot_hash
 
     target_dir = analysis_dir or (f"analysis/{ledger.analysis}" if ledger.analysis else ".")
+    cmap = ledger.claim_map()
+
+    def _rec_covers_current_non_prose(rec: dict[str, Any], cid: str) -> bool:
+        cev = ev.claims[cid]
+        np_map = rec.get("non_prose_hashes")
+        return bool(
+            isinstance(np_map, dict)
+            and cev.non_prose_hash
+            and np_map.get(cid) == cev.non_prose_hash
+        )
+
+    def _claim_has_verified_independent_review(cid: str) -> bool:
+        """Return True only with positive proof that an independent sub-agent review covered *cid*
+        at its current non-prose evidence hash."""
+        for rec in ledger.ingested_reviews.values():
+            if rec.get("dispatched_subagents") is not True:
+                continue
+            if not _rec_covers_current_non_prose(rec, cid):
+                continue
+            if rec.get("full_snapshot_hash"):
+                return True
+            covered = rec.get("covered_claims")
+            if isinstance(covered, list) and cid in covered:
+                return True
+        return False
+
+    unreviewed_dirty = [
+        cid
+        for cid in dirty
+        if not ev.claims[cid].cleared_hash
+        and not cmap[cid].findings
+        and not _claim_has_verified_independent_review(cid)
+    ]
+    substantive_reason_prefixes = (
+        ("missing:", "flagged_data_asset:")
+        + _CHECK_BLOCKING_PREFIXES
+        + _PROVENANCE_BLOCKING_PREFIXES
+    )
+    has_substantive_dirty = any(
+        (not _claim_has_verified_independent_review(cid))
+        or any(r.startswith(substantive_reason_prefixes) for r in reasons.get(cid, ()))
+        for cid in dirty
+    )
     if not dirty:
         if full_pass_due:
             mode = "full_report_pass"
             cmd: str | None = f"/mycelium:review {target_dir}"
+            recommended_dispatch: str | None = "subagents"
         else:
             mode = "clean"
             cmd = None
+            recommended_dispatch = None
     elif active_total > 0 and (len(dirty) / active_total) >= full_pass_threshold:
         mode = "full_report_pass"
         cmd = f"/mycelium:review {target_dir}"
+        recommended_dispatch = "subagents"
     else:
         mode = "scoped"
         focus_arg = ",".join(dirty)
         cleared_arg = f" --cleared {','.join(cleared)}" if cleared else ""
         cmd = f"/mycelium:review {target_dir} --focus {focus_arg}{cleared_arg}"
+        recommended_dispatch = "subagents" if has_substantive_dirty else "verification_re_review"
 
     return {
         "mode": mode,
         "dirty_claims": dirty,
+        "unreviewed_dirty_claims": unreviewed_dirty,
         "cleared_claims": cleared,
         "conjecture_claims": conjectures,
         "retracted_claims": retracted,
         "skip_fraction": round(skip_frac, 4),
         "full_pass_due": full_pass_due,
         "recommended_command": cmd,
+        "recommended_dispatch": recommended_dispatch,
         "priority_reasons": reasons,
         "unmapped_findings": ev.unmapped_findings,
         "unwaived_hygiene_majors": ev.unwaived_hygiene_majors,
@@ -3740,6 +3876,199 @@ class _ReviewReportMeta:
     empirical_finding_count: int = 0
 
 
+def _check_specialist_coverage(meta: _ReviewReportMeta) -> str | None:
+    """Validate specialist count and skip rules shared by full-review eligibility and dispatch proof."""
+    if not meta.subagents_run:
+        return (
+            "incomplete_full_review:missing_subagents_header "
+            "(report header must declare '**Sub-agents run**: <N> specialists ...' to record --full)"
+        )
+    subagents_text = meta.subagents_run.replace("**", "")
+    bio_na = bool(_DOC_BIO_NA_SKIP_RE.search(subagents_text))
+    emp_na = meta.empirical_finding_count == 0 and bool(_DOC_EMP_NA_SKIP_RE.search(subagents_text))
+    stripped_skips = _ZERO_SKIP_PHRASE_RE.sub("", subagents_text)
+    stripped_skips = _DOC_BIO_NA_SKIP_RE.sub("", stripped_skips)
+    if emp_na:
+        stripped_skips = _DOC_EMP_NA_SKIP_RE.sub("", stripped_skips)
+    if _ANY_SKIP_RE.search(stripped_skips):
+        return (
+            "incomplete_full_review:specialists_skipped "
+            "(report header records skipped applicable specialist(s); rerun without --full)"
+        )
+    required = 7 if (meta.has_empirical_category and not emp_na) else 6
+    if bio_na:
+        required -= 1
+    m_cnt = _SPECIALIST_COUNT_RE.search(subagents_text)
+    if not m_cnt:
+        return (
+            f"incomplete_full_review:unverified_specialist_coverage "
+            f"(header does not start with '<N> specialists' covering all {required} applicable specialists; "
+            "rerun without --full for targeted re-reviews)"
+        )
+    ran = int(m_cnt.group(1))
+    if ran < required:
+        return (
+            f"incomplete_full_review:insufficient_specialists "
+            f"({ran} < {required}; full pass requires all {required} applicable specialists)"
+        )
+    return None
+
+
+def _strip_blockquote_prefix(line: str) -> tuple[int, str]:
+    """Strip leading CommonMark blockquote markers and return ``(depth, inner)``."""
+    depth = 0
+    rest = line
+    while True:
+        m = _BQ_PREFIX_RE.match(rest)
+        if not m:
+            break
+        depth += 1
+        rest = rest[m.end():]
+    return depth, rest
+
+
+def _is_gfm_table_delimiter(line: str) -> bool:
+    stripped = line.strip()
+    if "|" not in stripped:
+        return False
+    inner = stripped
+    if inner.startswith("|"):
+        inner = inner[1:]
+    if inner.endswith("|"):
+        inner = inner[:-1]
+    cells = [c.strip() for c in inner.split("|")]
+    return bool(cells) and all(_TABLE_DELIM_CELL_RE.fullmatch(c) for c in cells)
+
+
+def _has_pipe_outside_parens(line: str) -> bool:
+    """Return True if *line* contains a ``|`` outside balanced parentheses (ignoring inline ``P(Y | X)``)."""
+    depth = 0
+    for ch in line:
+        if ch == "(":
+            depth += 1
+        elif ch == ")" and depth > 0:
+            depth -= 1
+        elif ch == "|" and depth == 0:
+            return True
+    return False
+
+
+def _mark_gfm_table_lines(tagged_lines: list[tuple[str, bool]]) -> set[int]:
+    """Identify unfenced table-like lines fail-closed: all delimiter-anchored GFM tables
+    (including blockquote tables, ``#Cell`` rows, and pipe-free single-cell body rows) plus
+    any unfenced line containing ``|`` outside parentheses (ignoring prose like ``P(Y | X)``)."""
+    table_lines: set[int] = set()
+    n = len(tagged_lines)
+    idx = 0
+    while idx < n:
+        line, is_fenced = tagged_lines[idx]
+        if is_fenced:
+            idx += 1
+            continue
+        bq_depth, inner = _strip_blockquote_prefix(line)
+        if _has_pipe_outside_parens(inner):
+            table_lines.add(idx)
+        if idx > 0 and _is_gfm_table_delimiter(inner) and not tagged_lines[idx - 1][1]:
+            prev_bq, prev_inner = _strip_blockquote_prefix(tagged_lines[idx - 1][0])
+            if prev_bq == bq_depth and "|" in prev_inner and prev_inner.strip():
+                table_lines.add(idx - 1)
+                table_lines.add(idx)
+                j = idx + 1
+                while j < n:
+                    row, row_fenced = tagged_lines[j]
+                    if row_fenced:
+                        break
+                    row_bq, row_inner = _strip_blockquote_prefix(row)
+                    row_stripped = row_inner.strip()
+                    if (
+                        row_bq != bq_depth
+                        or not row_stripped
+                        or _BLOCK_ATX_HEADING_RE.match(row_stripped)
+                        or _THEMATIC_BREAK_RE.fullmatch(row_stripped)
+                        or _LIST_ITEM_RE.match(row_stripped)
+                    ):
+                        break
+                    table_lines.add(j)
+                    j += 1
+                idx = j
+                continue
+        idx += 1
+    return table_lines
+
+
+def _header_dispatched_subagents(meta: _ReviewReportMeta) -> bool:
+    """Return True iff *meta* affirmatively records full applicable specialist coverage in
+    independent sub-agents with no in-line, main-session, or thread-limit fallback."""
+    if not meta.subagents_run or meta.ambiguous_header_continuation or meta.ambiguous_compact_header:
+        return False
+    header = meta.subagents_run.replace("**", "")
+    if _check_specialist_coverage(meta) is not None:
+        return False
+    m_disp = _SPECIALIST_DISPATCH_RE.search(header)
+    if not m_disp or int(m_disp.group(1)) <= 0:
+        return False
+    if _CANONICAL_FALLBACK_CLAUSE_RE.search(header):
+        return False
+    stripped_inline = _ZERO_INLINE_PHRASE_RE.sub("", header)
+    if _INLINE_SUBAGENTS_RE.search(stripped_inline):
+        return False
+    if _NON_INDEPENDENT_DISPATCH_RE.search(stripped_inline):
+        return False
+    return True
+
+
+def _scope_targets_ledger_analysis(scope: str | None, ledger_analysis: str = "") -> bool:
+    """Return True if *scope* targets *ledger_analysis* (or whole repository / unset analysis)."""
+    if not scope:
+        return False
+    scope_text = scope.replace("**", "")
+    target = ledger_analysis.strip()
+    if not target:
+        return True
+    if _WHOLE_REPO_SCOPE_RE.search(scope_text):
+        return True
+    target_rx = re.sub(r"[-_]+", "[-_]", re.escape(target))
+    return bool(
+        re.search(
+            rf"(?:(?<![A-Za-z0-9_/-])|\banalysis/){target_rx}(?:/|(?![A-Za-z0-9_/-]))",
+            scope_text,
+            re.IGNORECASE,
+        )
+    )
+
+
+def _extract_scope_focus_claims(
+    scope: str | None, ledger: ClaimLedger, known_ids: set[str]
+) -> set[str] | None:
+    """Extract explicitly focused claim IDs (or claims backed by focused file paths) from ``**Scope**:``."""
+    if not scope:
+        return None
+    m = _SCOPE_FOCUS_CLAUSE_RE.search(scope.replace("**", ""))
+    if not m:
+        return None
+    raw_list = re.split(
+        r"(?:^|\s)(?:cleared\s*:|--cleared(?:\b|=))", m.group(1), maxsplit=1, flags=re.IGNORECASE
+    )[0]
+    tokens = [tok.strip("` ") for tok in re.split(r"[,\s]+", raw_list) if tok.strip("` ")]
+    path_to_claims: dict[str, set[str]] = defaultdict(set)
+    for c in ledger.claims:
+        for rel in (*c.scripts, *c.tables, *c.checks, *c.value_files):
+            norm = posixpath.normpath(rel.strip().lstrip("./"))
+            path_to_claims[norm].add(c.id)
+    out: set[str] = set()
+    for tok in tokens:
+        clean = tok.rstrip(".")
+        if tok in known_ids:
+            out.add(tok)
+        elif clean in known_ids:
+            out.add(clean)
+        else:
+            norm = posixpath.normpath(clean.lstrip("./"))
+            if norm in path_to_claims:
+                out |= path_to_claims[norm]
+    return out
+
+
 def _check_full_review_eligibility(
     meta: _ReviewReportMeta,
     *,
@@ -3804,33 +4133,27 @@ def _check_full_review_eligibility(
             "incomplete_full_review:subagents_header_marks_scoped_review "
             "(rerun ingest-review without --full for scoped/targeted passes)"
         )
-    bio_na = bool(_DOC_BIO_NA_SKIP_RE.search(subagents_text))
-    emp_na = meta.empirical_finding_count == 0 and bool(_DOC_EMP_NA_SKIP_RE.search(subagents_text))
-    stripped_skips = _ZERO_SKIP_PHRASE_RE.sub("", subagents_text)
-    stripped_skips = _DOC_BIO_NA_SKIP_RE.sub("", stripped_skips)
-    if emp_na:
-        stripped_skips = _DOC_EMP_NA_SKIP_RE.sub("", stripped_skips)
-    if _ANY_SKIP_RE.search(stripped_skips):
+    stripped_inline = _ZERO_INLINE_PHRASE_RE.sub("", subagents_text)
+    has_inline = bool(_INLINE_SUBAGENTS_RE.search(stripped_inline))
+    unavailable_fallback = bool(_CANONICAL_FALLBACK_CLAUSE_RE.search(subagents_text))
+    if has_inline and not unavailable_fallback:
         return (
-            "incomplete_full_review:specialists_skipped "
-            "(report header records skipped applicable specialist(s); rerun without --full)"
+            "incomplete_full_review:inline_full_review "
+            "(full pass requires independent sub-agents unless the report explicitly records "
+            "that sub-agents are unavailable on this host; rerun ingest-review without --full)"
         )
-    required = 7 if (meta.has_empirical_category and not emp_na) else 6
-    if bio_na:
-        required -= 1
-    m_cnt = _SPECIALIST_COUNT_RE.search(subagents_text)
-    if not m_cnt:
-        return (
-            f"incomplete_full_review:unverified_specialist_coverage "
-            f"(header does not start with '<N> specialists' covering all {required} applicable specialists; "
-            "rerun without --full for targeted re-reviews)"
-        )
-    ran = int(m_cnt.group(1))
-    if ran < required:
-        return (
-            f"incomplete_full_review:insufficient_specialists "
-            f"({ran} < {required}; full pass requires all {required} applicable specialists)"
-        )
+    spec_err = _check_specialist_coverage(meta)
+    if spec_err is not None:
+        return spec_err
+    if not unavailable_fallback:
+        m_disp = _SPECIALIST_DISPATCH_RE.search(subagents_text)
+        if not m_disp or int(m_disp.group(1)) <= 0:
+            return (
+                "incomplete_full_review:no_subagents_dispatched "
+                "(header must record a positive sub-agent count such as '<N> specialists in <K> sub-agents' "
+                "or explicitly note that sub-agents are unavailable on this host; "
+                "rerun ingest-review without --full)"
+            )
     if meta.ambiguous_header_continuation:
         return (
             "incomplete_full_review:ambiguous_compact_header_continuation "
@@ -4130,19 +4453,6 @@ def _mark_blockquote_lines(
             else:
                 excluded.add(idx)
     return excluded
-
-
-def _is_gfm_table_delimiter(line: str) -> bool:
-    stripped = line.strip()
-    if "|" not in stripped:
-        return False
-    inner = stripped
-    if inner.startswith("|"):
-        inner = inner[1:]
-    if inner.endswith("|"):
-        inner = inner[:-1]
-    cells = [c.strip() for c in inner.split("|")]
-    return bool(cells) and all(_TABLE_DELIM_CELL_RE.fullmatch(c) for c in cells)
 
 
 def _mark_markdown_table_lines(
@@ -5460,6 +5770,7 @@ def ingest_review(
                         kind=link_kind,
                         status="open",
                         review_report=rev_rel,
+                        review_hash=rev_hash,
                         category=pf.category,
                         refutes_assumption=link_refutes,
                         finding_hash=pf.finding_hash,
@@ -5477,6 +5788,7 @@ def ingest_review(
                 )
                 existing.summary = pf.title
                 existing.severity = pf.severity
+                existing.review_hash = rev_hash
                 existing.category = pf.category
                 existing.kind = link_kind
                 existing.refutes_assumption = link_refutes
@@ -5601,11 +5913,17 @@ def ingest_review(
                 return "stale_review:claim_missing_from_pinned_review"
             if pinned_evidence[cid] != cev.evidence_hash:
                 return "stale_review:evidence_changed_since_review_ingested"
+            pinned_np = prior_review.get("non_prose_hashes")
+            if isinstance(pinned_np, dict) and cid in pinned_np and pinned_np[cid] != cev.non_prose_hash:
+                return "stale_review:non_prose_changed_since_review_ingested"
         elif snap_id is not None:
             if plan_snap is not None:
                 snap_ev = plan_snap.get("evidence_hashes") or {}
                 if cid not in snap_ev or snap_ev[cid] != cev.evidence_hash:
                     return "stale_review:evidence_changed_since_snapshot" + mismatch_hint
+                snap_np = plan_snap.get("non_prose_hashes")
+                if isinstance(snap_np, dict) and cid in snap_np and snap_np[cid] != cev.non_prose_hash:
+                    return "stale_review:non_prose_changed_since_snapshot" + mismatch_hint
             elif snap_id not in (ev_cur.full_snapshot_hash, cev.evidence_hash):
                 return "stale_review:snapshot_mismatch" + mismatch_hint
         else:
@@ -5806,7 +6124,37 @@ def ingest_review(
             full_recorded = True
 
     # Pin ONLY evidence verified by snapshot + freshness checks (never skipped/unverified evidence).
+    known_cids = set(ev_final.topo_order)
+    is_diff_scope = bool(report_meta.scope and _DIFF_SCOPE_RE.search(report_meta.scope.replace("**", "")))
+    if full_recorded:
+        covered_now = set(ev_final.topo_order)
+    elif is_diff_scope or not _scope_targets_ledger_analysis(report_meta.scope, ledger.analysis):
+        # Commit/PR/diff-only or wrong-analysis reports do not certify live coverage for this ledger.
+        covered_now = set()
+    else:
+        focus_cids = _extract_scope_focus_claims(report_meta.scope, ledger, known_cids)
+        if focus_cids is not None:
+            # Explicit focus bounds independent coverage even if --clear names out-of-focus claims.
+            covered_now = focus_cids & (set(verified_evidence.keys()) | set(pinned_evidence.keys()))
+        else:
+            covered_now = set(cleared_now)
+            for att in attached:
+                pf_att = parsed_by_id.get(att["finding_id"])
+                if pf_att is not None and pf_att.title.lower().startswith("boundary:"):
+                    continue
+                if att["claim_id"] in verified_evidence:
+                    covered_now.add(att["claim_id"])
+
     if prior_review is None and (verified_evidence or full_recorded):
+        pinned_cids = (
+            list(ev_final.topo_order) if full_recorded else sorted(verified_evidence.keys())
+        )
+        plan_snap_np = (plan_snap.get("non_prose_hashes") or {}) if plan_snap is not None else {}
+        non_prose_verified = (
+            full_recorded
+            or (snap_id is not None and snap_id == ev_final.full_snapshot_hash)
+            or bool(plan_snap_np)
+        )
         pinned_rec: dict[str, Any] = {
             "report": rev_rel,
             "ingested_at": ts,
@@ -5815,10 +6163,23 @@ def ingest_review(
                 if full_recorded
                 else dict(verified_evidence)
             ),
+            "dispatched_subagents": _header_dispatched_subagents(report_meta),
+            "covered_claims": sorted(covered_now),
         }
+        if non_prose_verified:
+            pinned_rec["non_prose_hashes"] = {
+                cid: ev_final.claims[cid].non_prose_hash
+                for cid in pinned_cids
+                if full_recorded
+                or (snap_id is not None and snap_id == ev_final.full_snapshot_hash)
+                or cid in plan_snap_np
+            }
         if full_recorded:
             pinned_rec["full_snapshot_hash"] = ev_final.full_snapshot_hash
         ledger.ingested_reviews[rev_hash] = pinned_rec
+    elif prior_review is not None and covered_now:
+        existing_cov = set(prior_review.get("covered_claims") or [])
+        prior_review["covered_claims"] = sorted(existing_cov | covered_now)
 
     return {
         "review_report": rev_rel,
@@ -6012,6 +6373,7 @@ def _cmd_plan_review(args: argparse.Namespace) -> int:
             ledger.review_snapshots[ev.full_snapshot_hash] = {
                 "created_at": utc_now_iso(),
                 "evidence_hashes": {cid: ev.claims[cid].evidence_hash for cid in ev.topo_order},
+                "non_prose_hashes": {cid: ev.claims[cid].non_prose_hash for cid in ev.topo_order},
                 "full_snapshot_hash": ev.full_snapshot_hash,
             }
         return plan
@@ -6026,6 +6388,18 @@ def _cmd_plan_review(args: argparse.Namespace) -> int:
         print(f"  cleared ({len(plan['cleared_claims'])}): {', '.join(plan['cleared_claims']) or '(none)'}")
         if plan["recommended_command"]:
             print(f"  command: {plan['recommended_command']}")
+        if plan.get("recommended_dispatch"):
+            dispatch = plan["recommended_dispatch"]
+            if dispatch == "subagents" and plan.get("unreviewed_dirty_claims"):
+                unrev = ", ".join(plan["unreviewed_dirty_claims"])
+                print(f"  dispatch: {dispatch} (independent cold-read required for unreviewed claim(s): {unrev})")
+            elif dispatch == "verification_re_review":
+                print(
+                    f"  dispatch: {dispatch} (prior review exists; in-line allowed for prose-only/small fixes, "
+                    "sub-agents for substantive code/table edits)"
+                )
+            else:
+                print(f"  dispatch: {dispatch}")
         for u in plan["unmapped_findings"]:
             print(f"  [unmapped Major] {u['review_report']}#{u['id']}: {u.get('summary', '')}")
         for u in plan.get("unwaived_hygiene_majors", []):

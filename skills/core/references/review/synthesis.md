@@ -155,6 +155,10 @@ recalibrations:
 
 When the review ran with `--focus` (and optionally `--cleared`):
 
+- Substantive scoped reviews (unreviewed claims or code/table changes) still
+  dispatch independent sub-agents when the host supports them; reserve the
+  in-line shortcut for small targeted verification re-reviews (or explicit
+  `--inline` / sub-agent-free hosts).
 - Keep findings on the focused conclusions and files, their producing
   scripts, and their tables.
 - Drop any standalone finding about a cleared item. Keep it only if it is a

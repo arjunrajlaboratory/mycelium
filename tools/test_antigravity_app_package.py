@@ -300,3 +300,24 @@ def test_installed_app_hook_command_runs_from_plugin_root_with_exact_native_iden
                              cwd=target, env=env, timeout=120)
     assert refused.returncode == 1 and refused.stdout.strip() == "{}"
     assert snapshot(workspace / ".mycelium") == before
+
+
+def test_antigravity_adapters_wire_invoke_subagent_for_review_specialists():
+    """App, CLI, and Marketplace adapters map review specialist dispatch to native
+    invoke_subagent (with self/research roles, inherit/flash tiers, and browser guard)."""
+    for label, text in (
+        ("app", package.APP_GUIDANCE),
+        ("cli", package.CLI_GUIDANCE),
+        ("marketplace", package.MARKETPLACE_GUIDANCE),
+    ):
+        flat = " ".join(text.split())
+        assert "invoke_subagent" in flat, label
+        assert 'TypeName: "self"' in flat, label
+        assert 'TypeName: "research"' in flat, label
+        assert '"inherit"' in flat and '"flash"' in flat, label
+        assert 'only when `"flash"` is listed' in flat and 'omit `Model`' in flat, label
+        assert "sub-agents are unavailable on this host" in flat, label
+        assert "browser" in flat.lower() and "cannot substitute" in flat.lower(), label
+        assert "in-line" in flat, label
+    # App guidance still avoids IDE-only tool names.
+    assert "view_file" not in package.APP_GUIDANCE and "ArtifactMetadata" not in package.APP_GUIDANCE
