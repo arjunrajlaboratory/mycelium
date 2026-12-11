@@ -855,8 +855,8 @@ mycelium_with_lineage_gap() {
 # not the host session. The next turn's work reopens a transaction from a
 # PostToolUse hook, after its first command already ran, so SessionStart's
 # snapshot at that moment would count that command's changes as pre-existing.
-# Leave the next turn a baseline taken here instead: an idle turn's baseline
-# is still exact (nothing changed against it), and a turn with work gets a
+# Leave the next turn a baseline taken here instead: a turn in which no file
+# changed keeps its baseline, which is still exact, and any other turn gets a
 # fresh snapshot of where it ended. Reopen, resume, and compaction use it,
 # together with the turn's start time (next-turn-start-ts.tmp).
 TURN_HAD_WORK=1
@@ -866,16 +866,26 @@ mycelium__carry_is_scoped() {
     && "$STATE_DIR" != "$MYCELIUM_SHARED_STATE_DIR" ]]
 }
 
-# Take a turn-with-work's successor snapshot before any active state is
-# removed. It fails, and the caller blocks with the transaction intact, when
-# the snapshot cannot be written: accepting without a successor baseline would
-# let the next turn's shell-only edits go unenforced.
+# The transaction's baseline may be carried as it is only when this Stop's
+# comparison found no changed file at all. A turn with no project work can
+# still have changed a note (a .living/ entry written with no hook): carrying
+# the baseline from before it would let that note differ from the next
+# turn's baseline and count as the reflection that turn's work owes.
+mycelium__baseline_still_exact() {
+  [[ "$TURN_HAD_WORK" == 0 && "${FILES_CHANGED:-}" =~ ^0+$ ]]
+}
+
+# Take the successor snapshot of a turn in which anything changed before any
+# active state is removed. It fails, and the caller blocks with the
+# transaction intact, when the snapshot cannot be written: accepting without
+# a successor baseline would let the next turn's shell-only edits go
+# unenforced.
 mycelium_prepare_carried_baseline() {
   local helper="${MYCELIUM_SESSION_CHANGES_HELPER:-$SCRIPT_DIR/scripts/session_file_changes.py}"
   local next="$STATE_DIR/next-turn-baseline.json.next"
   rm -f "$next"
   mycelium__carry_is_scoped || return 0
-  [[ "$TURN_HAD_WORK" == 0 ]] && return 0
+  mycelium__baseline_still_exact && return 0
   [[ -f "$helper" ]] || return 1
   python3 "$helper" snapshot --repo-root "$REPO_ROOT" \
     ${SESSION_CWD:+--session-dir "$SESSION_CWD"} --output "$next" \
@@ -885,8 +895,8 @@ mycelium_prepare_carried_baseline() {
   }
 }
 
-# Install what the next turn starts from: the prepared snapshot after a turn
-# with work, or this idle turn's own baseline, which is still exact.
+# Install what the next turn starts from: the prepared snapshot, or, after a
+# turn in which no file changed, this turn's own baseline, which is still exact.
 mycelium_carry_baseline_forward() {
   local baseline="$STATE_DIR/session-file-baseline.json"
   local carried="$STATE_DIR/next-turn-baseline.json"
@@ -905,7 +915,8 @@ mycelium_carry_baseline_forward() {
   if [[ -f "$next" && ! -L "$next" ]]; then
     mv -f "$next" "$carried" 2>/dev/null || rm -f "$next"
     rm -f "$baseline"
-  elif [[ "$TURN_HAD_WORK" == 0 && -f "$baseline" && ! -L "$baseline" ]]; then
+  elif mycelium__baseline_still_exact \
+    && [[ -f "$baseline" && ! -L "$baseline" ]]; then
     mv -f "$baseline" "$carried" 2>/dev/null || rm -f "$baseline"
   else
     rm -f "$baseline"

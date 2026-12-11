@@ -470,6 +470,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A note written in a turn with no project work no longer excuses the next
+  turn's work.** When Stop accepted a transaction in which no project file
+  changed (a first turn that only wrote a `.living/` note, or one whose only
+  other record was an inline read) it carried that transaction's baseline,
+  from before the note, to the next turn as if nothing had changed. The note
+  then still differed from that baseline, so a shell-only edit in the next
+  turn (no hook) counted it as its reflection and Stop accepted silently.
+  Stop now keeps a baseline only when its comparison found no changed file at
+  all; any other turn, a notes-only one included, leaves the next turn a
+  fresh snapshot (Claude Code and Codex).
+
 - **Stop no longer blocks forever when `.living/` is not updated.** Only a
   `.living/` update lifted the ".living/ not updated" block, so an agent the
   user had told not to write `.living/` (or whose write a permission prompt

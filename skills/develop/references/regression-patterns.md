@@ -1048,7 +1048,10 @@ enforce it; record a script that deleted itself as a skip, never an event
 once; put U+2028 in a skipped command and require one intact record. Reopen
 after a long idle and require a resume to keep the transaction (accounting
 time is not the liveness clock), and require a `.living`-only turn to refresh
-the carried baseline so its note cannot excuse later work.
+the carried baseline so its note cannot excuse later work. Require the same
+of a transaction that accepts with no project work (a first turn that only
+wrote a note, or one beside an inline read): a baseline is carried unchanged
+only when nothing at all changed against it.
 Accept a working turn and require its log byte-identical while the next turn
 gets a second log. Race parallel hooks through a reopen (one transaction),
 keep another live root byte-identical, refuse a symlinked run tree, and require
