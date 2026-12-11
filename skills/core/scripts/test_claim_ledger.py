@@ -7042,3 +7042,16 @@ def test_claim_ledger_modular_architecture_is_acyclic_and_cli_bootstraps(tmp_pat
     with patch.object(cl, "compute_claim_hash", side_effect=_counting_cch):
         cl.evaluate_ledger(ledger, repo)
     assert cch_calls == len(ledger.claims)
+
+    # Check-runner pytest-config hashing (conftest.py) also honors cl._sha256_file patches.
+    chk_repo = tmp_path / "chk_patch"
+    _write(chk_repo / "conftest.py", "def pytest_configure(config): pass\n")
+    _write(chk_repo / "test_one.py", "def test_ok(): assert True\n")
+    chk_claim = cl.Claim(id="C1", title="Check", checks=["test_one.py"])
+    chk_ledger = cl.ClaimLedger(claims=[chk_claim])
+    with patch.object(cl, "_sha256_file", return_value="sha256:" + "e" * 64) as mock_chk_sha:
+        cl.compute_claim_hash(
+            chk_claim, chk_ledger, chk_repo, upstream_states={}, upstream_hashes={}
+        )
+    hashed_names = [call.args[0].name for call in mock_chk_sha.call_args_list]
+    assert "test_one.py" in hashed_names and "conftest.py" in hashed_names, hashed_names

@@ -434,7 +434,21 @@ _UNITTEST_BOOTSTRAP = "\n".join(
 
 
 def _model() -> Any:
-    """Return `claim_model` directly so model-only checks never pull in the `claim_ledger` facade."""
+    """Return active `claim_ledger` when already loaded (preserving facade patches), else `claim_model`.
+
+    Avoids importing `claim_ledger` transitively when callers use `claim_model` directly.
+    """
+    mod = sys.modules.get("claim_ledger")
+    if mod is not None:
+        return mod
+    main_mod = sys.modules.get("__main__")
+    if main_mod is not None and getattr(main_mod, "__file__", None):
+        try:
+            sibling = (Path(__file__).resolve().parent / "claim_ledger.py").resolve()
+            if Path(main_mod.__file__).resolve() == sibling:
+                return main_mod
+        except OSError:
+            pass
     mod = sys.modules.get("claim_model")
     if mod is not None:
         return mod
