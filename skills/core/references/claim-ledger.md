@@ -58,12 +58,16 @@ and evaluates deterministically to one of five effective states:
   `<report>.md`, and 1-to-1 `F1..Fk` ID/category/severity parity) and read
   `snapshot`, `scope`, `dispatch`, and per-finding `claims`/`blocking`/`boundary`
   solely from the sidecar (enforcing sidecar scope on both claim clearance and
-  coverage, and folding sidecar finding bindings into `finding_hash`). A stale,
-  malformed, or symlinked sidecar fails closed — ingestion never silently falls
-  back to Markdown parsing when a sidecar file exists. Legacy reports without a
-  sidecar continue using the Markdown metadata parser unchanged; pass
-  `--require-sidecar` on `validate_review_report.py` or `ingest-review` to
-  require a sealed sidecar.
+  coverage, and folding sidecar finding bindings into `finding_hash`). When the
+  sealed sidecar already sets `claims` and `blocking` for every finding, omit
+  redundant `--bind` flags on `ingest-review` — pass `--bind` only to override
+  the sidecar or attach a human `--waive-hygiene-by` waiver (note that any
+  `--bind F<n>=<C>:epistemic` makes `F<n>` blocking regardless of severity or
+  sidecar `blocking: false`). A stale, malformed, or symlinked sidecar fails
+  closed — ingestion never silently falls back to Markdown parsing when a
+  sidecar file exists. Legacy reports without a sidecar continue using the
+  Markdown metadata parser unchanged; pass `--require-sidecar` on
+  `validate_review_report.py` or `ingest-review` to require a sealed sidecar.
 - **Validated review ingestion & evidence binding:** `ingest-review` validates
   `## Findings`, consecutive `F1..Fk` IDs, no misplaced findings or unclosed
   fences, and the `## Finding tally` table before modifying the ledger. It

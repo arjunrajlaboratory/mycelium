@@ -167,6 +167,9 @@ Rules enforced by `review_report_meta.py`:
 - `dispatch.mode`: `"subagents"` requires `subagents_used >= 1` (`subagents_used`
   may exceed `specialists_run` when `results-and-claims` splits into Half A and
   Half B); `"inline"` and `"fallback_unavailable"` require `subagents_used == 0`;
+  `specialists_run` counts only executed specialists, **excluding** `self_skipped`
+  and `skipped_specialists` (`specialists_run + len(self_skipped) + len(skipped_specialists) <= 7`,
+  so set `specialists_run: 6` when `bioinformatics` self-skips as `no_biology`);
   `"self_skipped"` allows only `{"specialist": "bioinformatics", "reason": "no_biology"}`
   and `{"specialist": "results-and-claims", "reason": "no_empirical"}` (when that
   category has 0 findings).
