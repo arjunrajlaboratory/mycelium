@@ -24,11 +24,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `results-and-claims`, `TypeName: "research"` for read-only checklists,
     `Model: "inherit"` / `"flash"` tiers, and the `browser` non-substitution
     guard).
-  - `claim_ledger.py ingest-review --full` now rejects voluntary `in-line`
-    reports unless `**Sub-agents run**:` explicitly records that sub-agents are
-    unavailable on the host (or hit the thread limit), and `plan-review` reports
-    `unreviewed_dirty_claims` and `recommended_dispatch` (`subagents` vs.
-    `verification_re_review`).
+  - `claim_ledger.py ingest-review --full` now requires a positive sub-agent
+    dispatch count (`<N> specialists in <K> sub-agents` with `K >= 1`) and
+    rejects voluntary `in-line` or zero-subagent reports unless `**Sub-agents
+    run**:` explicitly records that sub-agents are unavailable on this host (or
+    hit the thread limit), and `plan-review` reports `unreviewed_dirty_claims`
+    and `recommended_dispatch` (`subagents` vs. `verification_re_review`),
+    verifying prior review evidence hashes and evaluator check/provenance
+    blocking reasons before recommending a verification shortcut.
 
 - **Grouped multi-file undeclared input warnings & DVC macOS/sandbox guidance
   (`claim_declared_dag.py`, `claim_ledger.py`, `setup_workflow.py`,

@@ -3999,3 +3999,124 @@ def test_plan_review_distinguishes_substantive_scoped_subagents_from_verificatio
     assert plan3["mode"] == "scoped"
     assert plan3["dirty_claims"] == ["C3"]
     assert plan3["recommended_dispatch"] == "subagents"
+
+
+def test_codex_p2_full_review_accepts_documented_fallback_and_rejects_zero_subagents(
+    tmp_path: Path,
+) -> None:
+    """PR 2 Codex P2 #2 & #3: ingest-review --full accepts the exact documented SKILL.md
+    fallback wording ('sub-agents are unavailable on this host'), rejects negated claims,
+    and rejects zero-subagent or missing-dispatch-count headers."""
+    repo, ledger = _basic_repo(tmp_path)
+    ev = cl.evaluate_ledger(ledger, repo)
+    snap = ev.full_snapshot_hash
+
+    # Negative: zero-subagent / missing dispatch count / negated unavailability must fail --full.
+    for idx, bad_header in enumerate((
+        "7 specialists in 0 sub-agents",
+        "7 specialists in 0 sub-agents (0 sub-agents skipped)",
+        "7 specialists",
+        "7 specialists in-line (sub-agents are not unavailable)",
+    )):
+        rev_bad = _write(
+            repo / ".living" / "outputs" / "reviews" / f"full_bad_{idx}.md",
+            _valid_review(
+                snapshot=snap,
+                scope="Whole analysis `analysis/demo`",
+                subagents_run=bad_header,
+                findings_body="No findings.\n",
+            ),
+        )
+        res = cl.ingest_review(ledger, rev_bad, repo, is_full_review=True)
+        assert res["full_review_recorded"] is False, (bad_header, res)
+        assert res["full_review_skipped"] is not None, (bad_header, res)
+        assert ledger.last_full_review_hash is None
+
+    # Positive: exact SKILL.md fallback wording ('sub-agents are unavailable on this host') succeeds.
+    rev_doc_fallback = _write(
+        repo / ".living" / "outputs" / "reviews" / "full_doc_fallback.md",
+        _valid_review(
+            snapshot=snap,
+            scope="Whole analysis `analysis/demo`",
+            subagents_run="7 specialists in-line (sub-agents are unavailable on this host; results-and-claims run first)",
+            findings_body="No findings.\n",
+        ),
+    )
+    res_ok = cl.ingest_review(ledger, rev_doc_fallback, repo, is_full_review=True)
+    assert res_ok["full_review_recorded"] is True, res_ok
+    assert res_ok["full_review_skipped"] is None
+    assert ledger.last_full_review_hash == snap
+
+
+def test_codex_p2_plan_review_detects_evidence_drift_on_uncleared_claim_and_missing_check_receipt(
+    tmp_path: Path,
+) -> None:
+    """PR 2 Codex P2 #1 & P3 #4: editing code to fix a finding on an uncleared claim
+    and enabling required check receipts without a fresh receipt both require independent
+    subagents rather than verification_re_review."""
+    repo, ledger = _basic_repo(tmp_path)
+    ledger.accept_assumption("C2", "a1", accepted_by="Dr. Ada Lovelace")
+    ev0 = cl.evaluate_ledger(ledger, repo)
+
+    # Clear C1 and C2; leave C3 open with a blocking finding F1 (no cleared_hash on C3).
+    rev1 = _write(
+        repo / ".living" / "outputs" / "reviews" / "r1_c3_finding.md",
+        _valid_review(
+            snapshot=ev0.full_snapshot_hash,
+            scope="analysis directory `analysis/demo`; focus: C1, C2, C3",
+            subagents_run="7 specialists in 5 sub-agents (scoped review)",
+            findings_body=(
+                "### Statistics & causal inference\n"
+                "#### Major\n"
+                "##### F1. Regression bug in 03_reg.py\n"
+                "**Claims:** C3\n"
+            ),
+            tally_overrides={"Statistics & causal inference": (1, 0)},
+        ),
+    )
+    res1 = cl.ingest_review(ledger, rev1, repo, clear_claims=["C1", "C2"])
+    assert set(res1["cleared_claims"]) == {"C1", "C2"}
+    assert ledger.get_claim("C3").cleared_hash is None
+
+    # Before editing code, C3 matches the verified review snapshot -> verification_re_review.
+    plan_unchanged = cl.plan_review(ledger, repo, analysis_dir="analysis/demo")
+    assert plan_unchanged["mode"] == "scoped"
+    assert plan_unchanged["dirty_claims"] == ["C3"]
+    assert plan_unchanged["recommended_dispatch"] == "verification_re_review"
+
+    # Author edits C3's script to fix F1 -> evidence drifted since rev1 -> MUST recommend subagents.
+    _write(repo / "analysis" / "demo" / "03_reg.py", "print('reg=fixed_v2')\n")
+    plan_drifted_open = cl.plan_review(ledger, repo, analysis_dir="analysis/demo")
+    assert plan_drifted_open["mode"] == "scoped"
+    assert plan_drifted_open["dirty_claims"] == ["C3"]
+    assert plan_drifted_open["recommended_dispatch"] == "subagents"
+
+    # Still recommends subagents even after marking F1 resolved (C3 code changed since review).
+    ledger.resolve_finding("C3", "F1", note="Fixed regression in 03_reg.py")
+    plan_drifted_resolved = cl.plan_review(ledger, repo, analysis_dir="analysis/demo")
+    assert plan_drifted_resolved["mode"] == "scoped"
+    assert plan_drifted_resolved["dirty_claims"] == ["C3"]
+    assert plan_drifted_resolved["recommended_dispatch"] == "subagents"
+
+    # Now add a check to C3, clear C1-C3 in a full review, then require check receipts (missing receipt).
+    _write(repo / "tests" / "test_c3.py", "def test_ok():\n    assert 1 == 1\n")
+    ledger.get_claim("C3").checks.append("tests/test_c3.py")
+    ev_full = cl.evaluate_ledger(ledger, repo)
+    rev_full = _write(
+        repo / ".living" / "outputs" / "reviews" / "r2_full.md",
+        _valid_review(
+            snapshot=ev_full.full_snapshot_hash,
+            scope="Whole analysis `analysis/demo`",
+            subagents_run="7 specialists in 5 sub-agents",
+            findings_body="No findings.\n",
+        ),
+    )
+    res_full = cl.ingest_review(ledger, rev_full, repo, clear_claims=["C1", "C2", "C3"], is_full_review=True)
+    assert set(res_full["cleared_claims"]) == {"C1", "C2", "C3"}
+
+    ledger.verification = {"check_receipts": "required"}
+    plan_missing_rcpt = cl.plan_review(ledger, repo, analysis_dir="analysis/demo")
+    assert plan_missing_rcpt["mode"] == "scoped"
+    assert plan_missing_rcpt["dirty_claims"] == ["C3"]
+    assert any(r.startswith("check_receipt_missing:") for r in plan_missing_rcpt["priority_reasons"]["C3"])
+    assert plan_missing_rcpt["recommended_dispatch"] == "subagents"

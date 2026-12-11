@@ -149,10 +149,16 @@ _SCOPED_SUBAGENTS_RE = re.compile(
 )
 _INLINE_SUBAGENTS_RE = re.compile(r"\bin[\s-]?line\b", re.IGNORECASE)
 _UNAVAILABLE_SUBAGENTS_RE = re.compile(
-    r"(?<!\bnot\s)\b(?:(?:coding\s+)?sub-?agents?|agent\s+tool|invoke_subagent)\s+unavailable\b"
+    r"\b(?:(?:native\s+)?(?:coding\s+)?sub-?agents?|agent\s+tool|invoke_subagent)"
+    r"(?:\s+(?:are|is))?\s+unavailable\b"
     r"|\bno\s+(?:native\s+)?(?:coding\s+)?sub-?agents?\s+available\b"
     r"|\bhost\s+lacks\s+(?:native\s+)?(?:coding\s+)?sub-?agents?\b"
     r"|\bagent\s+thread\s+limit\b",
+    re.IGNORECASE,
+)
+_SUBAGENT_DISPATCH_COUNT_RE = re.compile(
+    r"(?:\bin|\bacross|\bvia|\busing|[(:,;])\s*(\d+)\s+(?:independent\s+)?(?:coding\s+)?sub-?agents?\b"
+    r"(?!\s+(?:self-)?skipped\b|\s+unavailable\b|\s+failed\b)",
     re.IGNORECASE,
 )
 _SPECIALIST_COUNT_RE = re.compile(r"^\s*(?:all\s+)?(\d+)\s+specialists?\b", re.IGNORECASE)
@@ -3466,21 +3472,35 @@ def plan_review(
 
     target_dir = analysis_dir or (f"analysis/{ledger.analysis}" if ledger.analysis else ".")
     cmap = ledger.claim_map()
+
+    def _claim_has_verified_current_review(cid: str) -> bool:
+        cev = ev.claims[cid]
+        if cev.cleared_hash:
+            return cev.hash_synced
+        finding_reports = {f.review_report for f in cmap[cid].findings if f.review_report}
+        for rec in ledger.ingested_reviews.values():
+            ev_map = rec.get("evidence_hashes") or {}
+            if ev_map.get(cid) != cev.evidence_hash:
+                continue
+            if rec.get("full_snapshot_hash") or rec.get("report") in finding_reports:
+                return True
+        return False
+
     unreviewed_dirty = [
         cid
         for cid in dirty
-        if not ev.claims[cid].cleared_hash and not cmap[cid].findings
+        if not ev.claims[cid].cleared_hash
+        and not cmap[cid].findings
+        and not _claim_has_verified_current_review(cid)
     ]
     substantive_reason_prefixes = (
-        "hash_changed_since_review",
-        "flagged_data_asset:",
-        "provenance_contradiction:",
-        "check_failed:",
-        "check_missing_receipt:",
-        "check_stale_receipt:",
+        ("hash_changed_since_review", "missing:", "flagged_data_asset:")
+        + _CHECK_BLOCKING_PREFIXES
+        + _PROVENANCE_BLOCKING_PREFIXES
     )
-    has_substantive_dirty = bool(unreviewed_dirty) or any(
-        any(r.startswith(substantive_reason_prefixes) for r in reasons.get(cid, ()))
+    has_substantive_dirty = any(
+        (not _claim_has_verified_current_review(cid))
+        or any(r.startswith(substantive_reason_prefixes) for r in reasons.get(cid, ()))
         for cid in dirty
     )
     if not dirty:
@@ -3801,9 +3821,8 @@ def _check_full_review_eligibility(
             "incomplete_full_review:subagents_header_marks_scoped_review "
             "(rerun ingest-review without --full for scoped/targeted passes)"
         )
-    if _INLINE_SUBAGENTS_RE.search(meta.subagents_run) and not _UNAVAILABLE_SUBAGENTS_RE.search(
-        meta.subagents_run
-    ):
+    unavailable_fallback = bool(_UNAVAILABLE_SUBAGENTS_RE.search(meta.subagents_run))
+    if _INLINE_SUBAGENTS_RE.search(meta.subagents_run) and not unavailable_fallback:
         return (
             "incomplete_full_review:inline_full_review "
             "(full pass requires independent sub-agents unless the report explicitly records "
@@ -3836,6 +3855,15 @@ def _check_full_review_eligibility(
             f"incomplete_full_review:insufficient_specialists "
             f"({ran} < {required}; full pass requires all {required} applicable specialists)"
         )
+    if not unavailable_fallback:
+        m_disp = _SUBAGENT_DISPATCH_COUNT_RE.search(stripped_skips)
+        if not m_disp or int(m_disp.group(1)) <= 0:
+            return (
+                "incomplete_full_review:no_subagents_dispatched "
+                "(header must record a positive sub-agent count such as '<N> specialists in <K> sub-agents' "
+                "or explicitly note that sub-agents are unavailable on this host; "
+                "rerun ingest-review without --full)"
+            )
     return None
 
 
