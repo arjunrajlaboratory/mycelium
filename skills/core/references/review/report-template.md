@@ -11,6 +11,13 @@ Validate the finished report before reporting or writing a handoff:
 python3 "<plugin-root>/skills/core/scripts/validate_review_report.py" <report>
 ```
 
+When writing the companion `<report>.meta.json` sidecar (recommended in all
+claim-ledger repos), validate and stamp `report_sha256` atomically in one step:
+
+```bash
+python3 "<plugin-root>/skills/core/scripts/validate_review_report.py" --seal-sidecar <report>
+```
+
 ## Report Structure
 
 ```markdown
@@ -108,3 +115,60 @@ Print the path of the written file at the end. In chat, surface the
 validator-confirmed count of Major findings per category and the
 "Key decisions" list so the user sees the shape of the report without opening
 the file.
+
+## Companion Structured Sidecar (`<report>.meta.json`)
+
+For repos with `.living/claims.json`, emit `<report-stem>.meta.json` next to
+`<report>.md` and seal it with `validate_review_report.py --seal-sidecar <report>`.
+When present, `claim_ledger.py ingest-review` reads trust metadata strictly from
+this exact JSON grammar (failing closed if `report_sha256` is stale or any field
+is invalid, never silently falling back to Markdown prose parsing):
+
+```json
+{
+  "schema_version": "mycelium-review-meta/0.1",
+  "report_sha256": null,
+  "snapshot": "sha256:<64-hex-digest-from-plan-review-or-null>",
+  "scope": {
+    "kind": "whole_repo | whole_analysis | scoped | diff",
+    "analysis": "my_analysis",
+    "focus_claims": ["C9"],
+    "cleared_claims": ["C1", "C2"],
+    "focus_paths": []
+  },
+  "dispatch": {
+    "mode": "subagents | inline | fallback_unavailable | fallback_thread_limit",
+    "specialists_run": 7,
+    "subagents_used": 5,
+    "self_skipped": [],
+    "skipped_specialists": []
+  },
+  "findings": [
+    {
+      "id": "F1",
+      "category": "Documentation & schema fidelity",
+      "severity": "major",
+      "claims": ["C9"],
+      "blocking": true,
+      "boundary": false
+    }
+  ]
+}
+```
+
+Rules enforced by `review_report_meta.py`:
+- `scope.kind`: `"whole_repo"` requires `analysis: null` and empty focus/cleared
+  lists; `"whole_analysis"` requires a non-empty `analysis` matching
+  `claims.json`'s `analysis` and empty focus/cleared lists; `"scoped"` names
+  `analysis` (when `claims.json` sets one) plus optional `focus_claims`,
+  `cleared_claims` (disjoint from `focus_claims`), and `focus_paths`.
+- `dispatch.mode`: `"subagents"` requires `subagents_used >= 1`; `"inline"` and
+  `"fallback_unavailable"` require `subagents_used == 0`; `"self_skipped"` allows
+  only `{"specialist": "bioinformatics", "reason": "no_biology"}` and
+  `{"specialist": "results-and-claims", "reason": "no_empirical"}` (when that
+  category has 0 findings).
+- `findings`: exact 1-to-1 match in top-to-bottom order (`F1..Fk`) with the
+  Markdown report's finding IDs, categories, and lowercase severities
+  (`"major"` | `"minor"`). `blocking` is `true`, `false`, or `null` (default by
+  severity). `--seal-sidecar` stamps `report_sha256` only after both Markdown
+  and sidecar validation pass.

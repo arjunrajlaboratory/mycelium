@@ -34,6 +34,7 @@ import claim_check_runner
 import claim_declared_dag
 import claim_provenance_verifier
 import markdown_fences as fences
+import review_report_meta
 from mycelium_locks import (
     LockError,
     atomic_write_text,
@@ -3858,6 +3859,7 @@ class ParsedFinding:
     declared_claims_final_unquoted: bool = False
     declared_kind: str | None = None
     metadata_conflicts: list[str] = field(default_factory=list)
+    is_boundary: bool = False
     body: str = ""
 
 
@@ -3874,10 +3876,57 @@ class _ReviewReportMeta:
     ambiguous_compact_header: bool = False
     has_empirical_category: bool = False
     empirical_finding_count: int = 0
+    sidecar: review_report_meta.ReviewSidecarMeta | None = None
+    report_sha256: str = ""
+    sidecar_sha256: str | None = None
+    report_mtime_ns: int = 0
+    sidecar_mtime_ns: int | None = None
+
+
+def _sidecar_analysis_matches(scope_analysis: str | None, ledger_analysis: str) -> bool:
+    """Exact normalized match between a sidecar ``scope.analysis`` and ``ledger.analysis``."""
+    target = ledger_analysis.strip()
+    if not target:
+        return True
+    if not scope_analysis:
+        return False
+    norm_scope = scope_analysis.strip().strip("/")
+    if norm_scope.lower().startswith("analysis/"):
+        norm_scope = norm_scope[len("analysis/"):].strip("/")
+    norm_target = target.strip("/")
+    if norm_target.lower().startswith("analysis/"):
+        norm_target = norm_target[len("analysis/"):].strip("/")
+    return re.sub(r"[-_]+", "_", norm_scope.lower()) == re.sub(r"[-_]+", "_", norm_target.lower())
 
 
 def _check_specialist_coverage(meta: _ReviewReportMeta) -> str | None:
     """Validate specialist count and skip rules shared by full-review eligibility and dispatch proof."""
+    if meta.sidecar is not None:
+        disp = meta.sidecar.dispatch
+        if disp.skipped_specialists:
+            return (
+                "incomplete_full_review:specialists_skipped "
+                f"(review sidecar records skipped applicable specialist(s): {', '.join(disp.skipped_specialists)}; "
+                "rerun without --full)"
+            )
+        self_skip_set = set(disp.self_skipped)
+        bio_na = ("bioinformatics", "no_biology") in self_skip_set
+        emp_skip_declared = ("results-and-claims", "no_empirical") in self_skip_set
+        if emp_skip_declared and meta.empirical_finding_count > 0:
+            return (
+                "incomplete_full_review:specialists_skipped "
+                "(review sidecar marks results-and-claims no_empirical despite empirical findings; rerun without --full)"
+            )
+        emp_na = emp_skip_declared and meta.empirical_finding_count == 0
+        required = 7 if (meta.has_empirical_category and not emp_na) else 6
+        if bio_na:
+            required -= 1
+        if disp.specialists_run < required:
+            return (
+                f"incomplete_full_review:insufficient_specialists "
+                f"({disp.specialists_run} < {required}; full pass requires all {required} applicable specialists)"
+            )
+        return None
     if not meta.subagents_run:
         return (
             "incomplete_full_review:missing_subagents_header "
@@ -3999,6 +4048,13 @@ def _mark_gfm_table_lines(tagged_lines: list[tuple[str, bool]]) -> set[int]:
 def _header_dispatched_subagents(meta: _ReviewReportMeta) -> bool:
     """Return True iff *meta* affirmatively records full applicable specialist coverage in
     independent sub-agents with no in-line, main-session, or thread-limit fallback."""
+    if meta.sidecar is not None:
+        disp = meta.sidecar.dispatch
+        return (
+            disp.mode == "subagents"
+            and disp.subagents_used >= 1
+            and _check_specialist_coverage(meta) is None
+        )
     if not meta.subagents_run or meta.ambiguous_header_continuation or meta.ambiguous_compact_header:
         return False
     header = meta.subagents_run.replace("**", "")
@@ -4017,8 +4073,19 @@ def _header_dispatched_subagents(meta: _ReviewReportMeta) -> bool:
     return True
 
 
-def _scope_targets_ledger_analysis(scope: str | None, ledger_analysis: str = "") -> bool:
-    """Return True if *scope* targets *ledger_analysis* (or whole repository / unset analysis)."""
+def _scope_targets_ledger_analysis(
+    scope: str | None,
+    ledger_analysis: str = "",
+    *,
+    sidecar: review_report_meta.ReviewSidecarMeta | None = None,
+) -> bool:
+    """Return True if *scope* (or *sidecar*) targets *ledger_analysis* (or whole repository / unset analysis)."""
+    if sidecar is not None:
+        if sidecar.scope.kind == "whole_repo":
+            return True
+        if sidecar.scope.kind == "diff":
+            return False
+        return _sidecar_analysis_matches(sidecar.scope.analysis, ledger_analysis)
     if not scope:
         return False
     scope_text = scope.replace("**", "")
@@ -4038,9 +4105,31 @@ def _scope_targets_ledger_analysis(scope: str | None, ledger_analysis: str = "")
 
 
 def _extract_scope_focus_claims(
-    scope: str | None, ledger: ClaimLedger, known_ids: set[str]
+    scope: str | None,
+    ledger: ClaimLedger,
+    known_ids: set[str],
+    *,
+    sidecar: review_report_meta.ReviewSidecarMeta | None = None,
 ) -> set[str] | None:
-    """Extract explicitly focused claim IDs (or claims backed by focused file paths) from ``**Scope**:``."""
+    """Extract explicitly focused claim IDs (or claims backed by focused file paths)."""
+    path_to_claims: dict[str, set[str]] = defaultdict(set)
+    for c in ledger.claims:
+        for rel in (*c.scripts, *c.tables, *c.checks, *c.value_files):
+            norm = posixpath.normpath(rel.strip().lstrip("./"))
+            path_to_claims[norm].add(c.id)
+    if sidecar is not None:
+        if sidecar.scope.kind != "scoped":
+            return None
+        if not sidecar.scope.focus_claims and not sidecar.scope.focus_paths:
+            return None
+        out_sc: set[str] = {cid for cid in sidecar.scope.focus_claims if cid in known_ids}
+        for rel_p in sidecar.scope.focus_paths:
+            norm = posixpath.normpath(rel_p.strip().lstrip("./"))
+            if norm in path_to_claims:
+                out_sc |= path_to_claims[norm]
+        if sidecar.scope.cleared_claims:
+            out_sc -= set(sidecar.scope.cleared_claims)
+        return out_sc
     if not scope:
         return None
     m = _SCOPE_FOCUS_CLAUSE_RE.search(scope.replace("**", ""))
@@ -4050,11 +4139,6 @@ def _extract_scope_focus_claims(
         r"(?:^|\s)(?:cleared\s*:|--cleared(?:\b|=))", m.group(1), maxsplit=1, flags=re.IGNORECASE
     )[0]
     tokens = [tok.strip("` ") for tok in re.split(r"[,\s]+", raw_list) if tok.strip("` ")]
-    path_to_claims: dict[str, set[str]] = defaultdict(set)
-    for c in ledger.claims:
-        for rel in (*c.scripts, *c.tables, *c.checks, *c.value_files):
-            norm = posixpath.normpath(rel.strip().lstrip("./"))
-            path_to_claims[norm].add(c.id)
     out: set[str] = set()
     for tok in tokens:
         clean = tok.rstrip(".")
@@ -4075,6 +4159,40 @@ def _check_full_review_eligibility(
     ledger_analysis: str = "",
 ) -> str | None:
     """Return None when `meta` documents an unscoped full specialist review covering this ledger."""
+    if meta.sidecar is not None:
+        sc = meta.sidecar
+        if sc.scope.kind == "scoped":
+            return (
+                "incomplete_full_review:report_scope_is_scoped "
+                "(review sidecar scope.kind is 'scoped'; rerun ingest-review without --full)"
+            )
+        if sc.scope.kind == "diff":
+            return (
+                "incomplete_full_review:incremental_diff_scope "
+                "(review sidecar scope.kind is 'diff'; rerun ingest-review without --full)"
+            )
+        if sc.scope.kind == "whole_analysis" and not _sidecar_analysis_matches(
+            sc.scope.analysis, ledger_analysis
+        ):
+            return (
+                f"incomplete_full_review:scope_analysis_mismatch "
+                f"(review sidecar scope.analysis {sc.scope.analysis!r} does not match ledger analysis {ledger_analysis!r})"
+            )
+        if sc.dispatch.mode == "inline":
+            return (
+                "incomplete_full_review:inline_full_review "
+                "(full pass requires independent sub-agents unless the review sidecar records "
+                "'fallback_unavailable' or 'fallback_thread_limit'; rerun ingest-review without --full)"
+            )
+        spec_err = _check_specialist_coverage(meta)
+        if spec_err is not None:
+            return spec_err
+        if sc.dispatch.mode == "subagents" and sc.dispatch.subagents_used < 1:
+            return (
+                "incomplete_full_review:no_subagents_dispatched "
+                "(review sidecar dispatch.subagents_used must be >= 1 for mode 'subagents')"
+            )
+        return None
     if not meta.scope:
         return (
             "incomplete_full_review:missing_scope_header "
@@ -4999,12 +5117,33 @@ def parse_review_report(path: Path, repo_root: Path | None = None) -> list[Parse
 def _parse_review_report_with_meta(
     path: Path, repo_root: Path | None = None
 ) -> tuple[list[ParsedFinding], _ReviewReportMeta]:
-    """Validate structure, parse findings, and extract header metadata outside code fences."""
+    """Validate structure, parse findings, and extract metadata from ``<report>.meta.json`` (preferred)
+    or legacy Markdown headers/tags outside code fences."""
     if repo_root is not None:
-        target, _ = _require_contained_regular_file(path, repo_root, "review report")
+        root_abs = Path(os.path.abspath(repo_root))
+        target, _ = _require_contained_regular_file(path, root_abs, "review report")
     else:
+        root_abs = None
         target = path
-    raw_lines = _read_regular_utf8(target, "review report").splitlines()
+    try:
+        raw_bytes, md_stat = review_report_meta.read_regular_bytes_nofollow(target, label="review report")
+    except review_report_meta.ReviewSidecarError as exc:
+        raise ClaimLedgerError(str(exc)) from exc
+    md_sha256 = review_report_meta.sha256_bytes(raw_bytes)
+    try:
+        raw_lines = raw_bytes.decode("utf-8").splitlines()
+    except UnicodeDecodeError as exc:
+        raise ClaimLedgerError(f"Invalid UTF-8 in review report {path}: {exc}") from exc
+
+    sidecar_candidate = review_report_meta.sidecar_path_for(target)
+    has_sidecar = os.path.lexists(sidecar_candidate)
+    if has_sidecar and root_abs is not None:
+        sidecar_target, _ = _require_contained_regular_file(
+            sidecar_candidate, root_abs, "review report sidecar"
+        )
+    else:
+        sidecar_target = sidecar_candidate
+
     unclosed = fences.unclosed_fence_line(raw_lines)
     if unclosed is not None:
         raise ClaimLedgerError(f"Invalid review report {path}: unclosed code fence at line {unclosed}")
@@ -5027,38 +5166,42 @@ def _parse_review_report_with_meta(
             f"Invalid review report {path}: '## Findings' must precede '## Finding tally'"
         )
 
-    header_end = next(
-        (idx for idx, (line, is_fenced) in enumerate(tagged[:findings_index]) if not is_fenced and line.startswith("## ")),
-        findings_index,
-    )
-    header_snapshots_seen: list[str | None] = []
-    header_scopes_seen: list[str] = []
-    header_subagents_seen: list[str] = []
+    header_snapshot: str | None = None
+    header_scope: str | None = None
+    header_subagents: str | None = None
     ambiguous_header_continuation = False
     ambiguous_compact_header = False
-    for key, val in _iter_metadata_fields(tagged[:header_end], include_header_fields=True):
-        if key == "ambiguous_header_continuation":
-            ambiguous_header_continuation = True
-        elif key == "ambiguous_compact_header":
+    if not has_sidecar:
+        header_end = next(
+            (idx for idx, (line, is_fenced) in enumerate(tagged[:findings_index]) if not is_fenced and line.startswith("## ")),
+            findings_index,
+        )
+        header_snapshots_seen: list[str | None] = []
+        header_scopes_seen: list[str] = []
+        header_subagents_seen: list[str] = []
+        for key, val in _iter_metadata_fields(tagged[:header_end], include_header_fields=True):
+            if key == "ambiguous_header_continuation":
+                ambiguous_header_continuation = True
+            elif key == "ambiguous_compact_header":
+                ambiguous_compact_header = True
+            elif key == "snapshot":
+                header_snapshots_seen.append(_parse_snapshot_value(val))
+            elif key == "scope" and val:
+                header_scopes_seen.append(val)
+            elif key == "subagents" and val:
+                header_subagents_seen.append(val)
+        valid_snaps = {s for s in header_snapshots_seen if s is not None}
+        header_snapshot = (
+            next(iter(valid_snaps))
+            if len(valid_snaps) == 1 and all(s is not None for s in header_snapshots_seen)
+            else None
+        )
+        header_scope = header_scopes_seen[0] if header_scopes_seen else None
+        if len(set(header_scopes_seen)) > 1:
             ambiguous_compact_header = True
-        elif key == "snapshot":
-            header_snapshots_seen.append(_parse_snapshot_value(val))
-        elif key == "scope" and val:
-            header_scopes_seen.append(val)
-        elif key == "subagents" and val:
-            header_subagents_seen.append(val)
-    valid_snaps = {s for s in header_snapshots_seen if s is not None}
-    header_snapshot: str | None = (
-        next(iter(valid_snaps))
-        if len(valid_snaps) == 1 and all(s is not None for s in header_snapshots_seen)
-        else None
-    )
-    header_scope: str | None = header_scopes_seen[0] if header_scopes_seen else None
-    if len(set(header_scopes_seen)) > 1:
-        ambiguous_compact_header = True
-    header_subagents: str | None = header_subagents_seen[0] if header_subagents_seen else None
-    if len(set(header_subagents_seen)) > 1:
-        ambiguous_compact_header = True
+        header_subagents = header_subagents_seen[0] if header_subagents_seen else None
+        if len(set(header_subagents_seen)) > 1:
+            ambiguous_compact_header = True
     extra_findings_after_tally = any(
         not is_fenced and line == "## Findings"
         for line, is_fenced in tagged[tally_index + 1:]
@@ -5095,33 +5238,34 @@ def _parse_review_report_with_meta(
         if not current_id:
             return
         body = "\n".join(all_body_lines).strip()
-        claims_entries: list[tuple[list[str], bool]] = []
-        blocking_entries: list[str | None] = []
-        for key, val in _iter_metadata_fields(body_tagged_lines):
-            if key == "claims":
-                claims_entries.append(_parse_declared_claims_detailed(val))
-            elif key == "blocking":
-                blocking_entries.append(_parse_blocking_value(val))
         metadata_conflicts: list[str] = []
         declared_claims: list[str] = []
         declared_claims_final_unquoted = False
-        if len(claims_entries) == 1:
-            declared_claims, declared_claims_final_unquoted = claims_entries[0]
-        elif len(claims_entries) > 1:
-            first_ids = claims_entries[0][0]
-            if first_ids and all(ids == first_ids for ids, _ in claims_entries[1:]):
-                declared_claims, declared_claims_final_unquoted = claims_entries[0]
-            else:
-                metadata_conflicts.append("conflicting_claims_tags")
         declared_kind: str | None = None
-        if len(blocking_entries) == 1:
-            declared_kind = blocking_entries[0]
-        elif len(blocking_entries) > 1:
-            first_kind = blocking_entries[0]
-            if first_kind is not None and all(k == first_kind for k in blocking_entries[1:]):
-                declared_kind = first_kind
-            else:
-                metadata_conflicts.append("conflicting_blocking_tags")
+        if not has_sidecar:
+            claims_entries: list[tuple[list[str], bool]] = []
+            blocking_entries: list[str | None] = []
+            for key, val in _iter_metadata_fields(body_tagged_lines):
+                if key == "claims":
+                    claims_entries.append(_parse_declared_claims_detailed(val))
+                elif key == "blocking":
+                    blocking_entries.append(_parse_blocking_value(val))
+            if len(claims_entries) == 1:
+                declared_claims, declared_claims_final_unquoted = claims_entries[0]
+            elif len(claims_entries) > 1:
+                first_ids = claims_entries[0][0]
+                if first_ids and all(ids == first_ids for ids, _ in claims_entries[1:]):
+                    declared_claims, declared_claims_final_unquoted = claims_entries[0]
+                else:
+                    metadata_conflicts.append("conflicting_claims_tags")
+            if len(blocking_entries) == 1:
+                declared_kind = blocking_entries[0]
+            elif len(blocking_entries) > 1:
+                first_kind = blocking_entries[0]
+                if first_kind is not None and all(k == first_kind for k in blocking_entries[1:]):
+                    declared_kind = first_kind
+                else:
+                    metadata_conflicts.append("conflicting_blocking_tags")
         fhash = _sha256_text(
             _canonical_json({
                 "id": current_id,
@@ -5279,6 +5423,40 @@ def _parse_review_report_with_meta(
                 f"Invalid review report {path}: category tally for {cat!r} {tally.get(cat)} does not match {expected}"
             )
 
+    sidecar_meta: review_report_meta.ReviewSidecarMeta | None = None
+    sidecar_sha256: str | None = None
+    sidecar_mtime_ns: int | None = None
+    if has_sidecar:
+        md_descriptors = [
+            review_report_meta.MarkdownFindingDescriptor(
+                id=pf.id, category=pf.category, severity=pf.severity
+            )
+            for pf in findings
+        ]
+        cat_totals = {
+            cat: counts[(cat, "Major")] + counts[(cat, "Minor")]
+            for cat in EXPECTED_REVIEW_CATEGORIES
+        }
+        try:
+            sidecar_meta, sidecar_sha256, sc_stat, _ = review_report_meta.load_and_validate_sidecar(
+                sidecar_target,
+                report_sha256=md_sha256,
+                md_findings=md_descriptors,
+                category_counts=cat_totals,
+                allow_unsealed=False,
+            )
+        except review_report_meta.ReviewSidecarError as exc:
+            raise ClaimLedgerError(str(exc)) from exc
+        sidecar_mtime_ns = sc_stat.st_mtime_ns
+        header_snapshot = sidecar_meta.snapshot
+        for pf, sf in zip(findings, sidecar_meta.findings):
+            pf.declared_claims = list(sf.claims)
+            pf.declared_claims_final_unquoted = False
+            pf.declared_kind = (
+                "epistemic" if sf.blocking is True else ("hygiene" if sf.blocking is False else None)
+            )
+            pf.is_boundary = sf.boundary
+
     report_meta = _ReviewReportMeta(
         snapshot=header_snapshot,
         scope=header_scope,
@@ -5290,6 +5468,11 @@ def _parse_review_report_with_meta(
             counts[("Empirical claims & results", "Major")]
             + counts[("Empirical claims & results", "Minor")]
         ),
+        sidecar=sidecar_meta,
+        report_sha256=md_sha256,
+        sidecar_sha256=sidecar_sha256,
+        report_mtime_ns=md_stat.st_mtime_ns,
+        sidecar_mtime_ns=sidecar_mtime_ns,
     )
     return findings, report_meta
 
@@ -5428,6 +5611,7 @@ def ingest_review(
     reviewed_at: str | None = None,
     expected_snapshot: str | None = None,
     hygiene_waived_by: str | None = None,
+    require_sidecar: bool = False,
 ) -> dict[str, Any]:
     """Validate and bind findings from a Mycelium `/review` report and stamp cleared hashes."""
     root_abs = Path(os.path.abspath(repo_root))
@@ -5437,13 +5621,28 @@ def ingest_review(
         else None
     )
     target_rev, rev_rel = _require_contained_regular_file(review_path, root_abs, "review report")
-    rev_meta = _check_regular_file(target_rev, "review report")
-    rev_mtime_ns = rev_meta.st_mtime_ns
     file_cache: dict[Path, str] = {}
     report_cache: dict[Path, list[tuple[str, bool]]] = {}
-    rev_hash = _sha256_file(target_rev, file_cache)
 
     parsed, report_meta = _parse_review_report_with_meta(target_rev, root_abs)
+    if require_sidecar and report_meta.sidecar is None:
+        raise ClaimLedgerError(
+            f"Missing required review sidecar {review_report_meta.sidecar_path_for(target_rev)}"
+        )
+    if report_meta.sidecar is not None and report_meta.sidecar_sha256 is not None:
+        rev_hash = _sha256_text(
+            _canonical_json({
+                "report_sha256": report_meta.report_sha256,
+                "sidecar_sha256": report_meta.sidecar_sha256,
+            })
+        )
+        rev_mtime_ns = min(
+            report_meta.report_mtime_ns,
+            report_meta.sidecar_mtime_ns if report_meta.sidecar_mtime_ns is not None else report_meta.report_mtime_ns,
+        )
+    else:
+        rev_hash = report_meta.report_sha256
+        rev_mtime_ns = report_meta.report_mtime_ns
     header_snapshot = report_meta.snapshot
     if expected_snapshot and header_snapshot and expected_snapshot != header_snapshot:
         raise ClaimLedgerError(
@@ -6125,14 +6324,21 @@ def ingest_review(
 
     # Pin ONLY evidence verified by snapshot + freshness checks (never skipped/unverified evidence).
     known_cids = set(ev_final.topo_order)
-    is_diff_scope = bool(report_meta.scope and _DIFF_SCOPE_RE.search(report_meta.scope.replace("**", "")))
+    if report_meta.sidecar is not None:
+        is_diff_scope = report_meta.sidecar.scope.kind == "diff"
+    else:
+        is_diff_scope = bool(report_meta.scope and _DIFF_SCOPE_RE.search(report_meta.scope.replace("**", "")))
     if full_recorded:
         covered_now = set(ev_final.topo_order)
-    elif is_diff_scope or not _scope_targets_ledger_analysis(report_meta.scope, ledger.analysis):
+    elif is_diff_scope or not _scope_targets_ledger_analysis(
+        report_meta.scope, ledger.analysis, sidecar=report_meta.sidecar
+    ):
         # Commit/PR/diff-only or wrong-analysis reports do not certify live coverage for this ledger.
         covered_now = set()
     else:
-        focus_cids = _extract_scope_focus_claims(report_meta.scope, ledger, known_cids)
+        focus_cids = _extract_scope_focus_claims(
+            report_meta.scope, ledger, known_cids, sidecar=report_meta.sidecar
+        )
         if focus_cids is not None:
             # Explicit focus bounds independent coverage even if --clear names out-of-focus claims.
             covered_now = focus_cids & (set(verified_evidence.keys()) | set(pinned_evidence.keys()))
@@ -6140,10 +6346,12 @@ def ingest_review(
             covered_now = set(cleared_now)
             for att in attached:
                 pf_att = parsed_by_id.get(att["finding_id"])
-                if pf_att is not None and pf_att.title.lower().startswith("boundary:"):
+                if pf_att is not None and (pf_att.is_boundary or pf_att.title.lower().startswith("boundary:")):
                     continue
                 if att["claim_id"] in verified_evidence:
                     covered_now.add(att["claim_id"])
+            if report_meta.sidecar is not None and report_meta.sidecar.scope.cleared_claims:
+                covered_now -= set(report_meta.sidecar.scope.cleared_claims)
 
     if prior_review is None and (verified_evidence or full_recorded):
         pinned_cids = (
@@ -6184,6 +6392,7 @@ def ingest_review(
     return {
         "review_report": rev_rel,
         "review_hash": rev_hash,
+        "sidecar_used": report_meta.sidecar is not None,
         "parsed_findings": len(parsed),
         "attached": attached,
         "hygiene_added": hygiene_added,
@@ -6455,6 +6664,7 @@ def _cmd_ingest_review(args: argparse.Namespace) -> int:
             is_full_review=args.full,
             expected_snapshot=args.snapshot,
             hygiene_waived_by=args.waive_hygiene_by,
+            require_sidecar=args.require_sidecar,
         )
 
     _, summary = mutate_ledger(path, root, _op, write=args.write)
@@ -6912,6 +7122,11 @@ def main(argv: list[str] | None = None) -> int:
         help="human reviewer name required to triage a Major epistemic-category finding as :hygiene",
     )
     p_ing.add_argument("--full", action="store_true", help="record as a full top-down report-time review pass")
+    p_ing.add_argument(
+        "--require-sidecar",
+        action="store_true",
+        help="fail if the companion <report>.meta.json structured sidecar is missing",
+    )
     p_ing.add_argument("--write", action="store_true", help="persist updated ledger atomically")
     p_ing.add_argument("--json", action="store_true")
     p_ing.set_defaults(func=_cmd_ingest_review)

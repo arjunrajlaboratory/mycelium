@@ -6188,3 +6188,302 @@ def test_codex_r3_block_boundaries_indented_code_scope_strip_backtick_comma_and_
     )
     with pytest.raises(cl.ClaimLedgerError, match="unknown claim ID"):
         cl.ingest_review(ledger18, rev18_prose_strip, repo18, clear_claims=["C1"])
+
+
+def test_structured_json_review_sidecar_exact_grammar_ingestion_and_fail_closed_boundaries(
+    tmp_path: Path,
+) -> None:
+    """Structured `<report>.meta.json` sidecar drives snapshot, scope, dispatch, and finding
+    binding via exact JSON grammar without reverse-engineering Markdown prose, while failing
+    closed on stale/corrupt/symlinked sidecars and enforcing all epistemic/waiver invariants."""
+    import review_report_meta as rrm
+    import validate_review_report as vrr
+
+    def _seal(report: Path, payload: dict) -> Path:
+        sc = rrm.sidecar_path_for(report)
+        sc.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        digest, errs = vrr.seal_report_sidecar(report)
+        assert errs == [] and digest is not None, errs
+        return sc
+
+    # 1. Full whole_analysis review via sealed sidecar (even with minimal/prose-only Markdown header
+    #    that has NO **Scope** / **Sub-agents run** / **Claim ledger snapshot** lines in Markdown!).
+    repo, ledger = _basic_repo(tmp_path / "sc_full")
+    ledger.analysis = "demo"
+    ledger.accept_assumption("C2", "a1", accepted_by="Dr. Ada Lovelace")
+    snap = cl.evaluate_ledger(ledger, repo).full_snapshot_hash
+    bare_md = (
+        "# Review — Demo Full — 2026-12-11\n\n"
+        "Human prose header with no bold tags at all.\n\n"
+        "## Findings\n\n"
+        "No findings.\n\n"
+        "## Finding tally\n\n"
+        "| Category | Major | Minor | Total |\n"
+        "| --- | ---: | ---: | ---: |\n"
+        "| Empirical claims & results | 0 | 0 | 0 |\n"
+        "| Statistics & causal inference | 0 | 0 | 0 |\n"
+        "| Data pipeline & leakage | 0 | 0 | 0 |\n"
+        "| Bioinformatics | 0 | 0 | 0 |\n"
+        "| LLM coding antipatterns | 0 | 0 | 0 |\n"
+        "| Documentation & schema fidelity | 0 | 0 | 0 |\n"
+        "| Code quality | 0 | 0 | 0 |\n"
+        "| **Total** | **0** | **0** | **0** |\n"
+    )
+    rev_full = _write(repo / ".living" / "outputs" / "reviews" / "r_full.md", bare_md)
+    _seal(
+        rev_full,
+        {
+            "schema_version": rrm.SCHEMA_VERSION,
+            "report_sha256": None,
+            "snapshot": snap,
+            "scope": {"kind": "whole_analysis", "analysis": "analysis/demo"},
+            "dispatch": {"mode": "subagents", "specialists_run": 7, "subagents_used": 5},
+            "findings": [],
+        },
+    )
+    res_full = cl.ingest_review(
+        ledger, rev_full, repo, clear_claims=["C1", "C2", "C3"], is_full_review=True, require_sidecar=True
+    )
+    assert res_full["sidecar_used"] is True
+    assert res_full["full_review_recorded"] is True
+    assert set(res_full["cleared_claims"]) == {"C1", "C2", "C3"}
+    rec_full = ledger.ingested_reviews[res_full["review_hash"]]
+    assert rec_full["dispatched_subagents"] is True
+    assert set(rec_full["covered_claims"]) == {"C1", "C2", "C3"}
+
+    # 2. Scoped sidecar with focus_claims / focus_paths / boundary finding / epistemic-Major blocking:false guard.
+    #    Note: _basic_repo has C1 -> C2 -> C3, so put the mechanical non-blocking Major on root C1 (clears),
+    #    the epistemic blocking=false Major on C2 (stays blocked without human waiver), and the boundary
+    #    Minor on cleared boundary claim C3 (blocked and excluded from covered_claims). Also include
+    #    contradictory Markdown inline tags to prove sidecar grammar completely bypasses Markdown heuristics.
+    repo2, ledger2 = _basic_repo(tmp_path / "sc_scoped")
+    ledger2.analysis = "demo"
+    ledger2.accept_assumption("C2", "a1", accepted_by="Dr. Ada Lovelace")
+    snap2 = cl.evaluate_ledger(ledger2, repo2).full_snapshot_hash
+    rev_sc = _write(
+        repo2 / ".living" / "outputs" / "reviews" / "r_scoped.md",
+        _valid_review(
+            snapshot=snap2,
+            findings_body=(
+                "### Statistics & causal inference\n"
+                "#### Major\n"
+                "##### F1. Epistemic major trying blocking=false in sidecar still blocks without human waiver\n"
+                "**Claims**: C3\n"
+                "**Blocking**: no\n\n"
+                "### Documentation & schema fidelity\n"
+                "#### Major\n"
+                "##### F2. Mechanical major marked non-blocking in sidecar routes to hygiene\n"
+                "**Claims**: C1\n"
+                "**Blocking**: yes\n\n"
+                "#### Minor\n"
+                "##### F3. Out-of-focus boundary finding on C3\n"
+                "**Claims**: C1\n"
+                "**Blocking**: no\n"
+            ),
+            tally_overrides={
+                "Statistics & causal inference": (1, 0),
+                "Documentation & schema fidelity": (1, 1),
+            },
+        ),
+    )
+    _seal(
+        rev_sc,
+        {
+            "schema_version": rrm.SCHEMA_VERSION,
+            "report_sha256": None,
+            "snapshot": snap2,
+            "scope": {
+                "kind": "scoped",
+                "analysis": "demo",
+                "focus_claims": ["C1"],
+                "cleared_claims": ["C3"],
+                "focus_paths": ["analysis/demo/02_site.py"],
+            },
+            "dispatch": {"mode": "subagents", "specialists_run": 7, "subagents_used": 5},
+            "findings": [
+                {
+                    "id": "F1",
+                    "category": "Statistics & causal inference",
+                    "severity": "major",
+                    "claims": ["C2"],
+                    "blocking": False,
+                    "boundary": False,
+                },
+                {
+                    "id": "F2",
+                    "category": "Documentation & schema fidelity",
+                    "severity": "major",
+                    "claims": ["C1"],
+                    "blocking": False,
+                    "boundary": False,
+                },
+                {
+                    "id": "F3",
+                    "category": "Documentation & schema fidelity",
+                    "severity": "minor",
+                    "claims": ["C3"],
+                    "blocking": True,
+                    "boundary": True,
+                },
+            ],
+        },
+    )
+    res_sc = cl.ingest_review(ledger2, rev_sc, repo2, clear_claims=["C1", "C2", "C3"], is_full_review=True)
+    assert res_sc["sidecar_used"] is True
+    assert res_sc["full_review_recorded"] is False
+    assert "report_scope_is_scoped" in (res_sc["full_review_skipped"] or "")
+    # F2 (mechanical blocking=false in sidecar, despite Markdown '**Blocking**: yes') -> hygiene on C1 -> C1 cleared;
+    # F1 (epistemic Major on C2 in sidecar, despite Markdown '**Claims**: C3' & blocking=false) -> C2 blocked;
+    # F3 (boundary blocking=true on C3 in sidecar, despite Markdown '**Claims**: C1' & '**Blocking**: no') -> C3 blocked.
+    assert "C1" in res_sc["cleared_claims"]
+    assert "C2" not in res_sc["cleared_claims"]
+    assert "C3" not in res_sc["cleared_claims"]
+    cmap2 = {c.id: c for c in ledger2.claims}
+    assert any(f.id == "F2" and f.kind == "hygiene" for f in cmap2["C1"].findings)
+    assert any(f.id == "F1" and f.kind == "epistemic" for f in cmap2["C2"].findings)
+    assert any(f.id == "F3" and f.kind == "epistemic" for f in cmap2["C3"].findings)
+    rec_sc = ledger2.ingested_reviews[res_sc["review_hash"]]
+    assert rec_sc["dispatched_subagents"] is True
+    # focus_claims (C1) + focus_paths (02_site.py -> C2) bound covered_claims; cleared boundary claim C3 excluded!
+    assert set(rec_sc["covered_claims"]) == {"C1", "C2"}
+
+    # 3. Dispatch modes: inline rejected for --full & dispatched_subagents=False;
+    #    fallback_thread_limit / fallback_unavailable allowed for --full but dispatched_subagents=False;
+    #    diff scope rejected for --full and grants covered_claims=[].
+    repo3, ledger3 = _basic_repo(tmp_path / "sc_dispatch")
+    ledger3.analysis = "demo"
+    snap3 = cl.evaluate_ledger(ledger3, repo3).full_snapshot_hash
+    for name, scope_d, disp_d, expect_full, expect_indep, expect_cov in [
+        (
+            "inline_full",
+            {"kind": "whole_repo"},
+            {"mode": "inline", "specialists_run": 7, "subagents_used": 0},
+            False,
+            False,
+            ["C1"],
+        ),
+        (
+            "fallback_limit",
+            {"kind": "whole_repo"},
+            {"mode": "fallback_thread_limit", "specialists_run": 7, "subagents_used": 4},
+            True,
+            False,
+            ["C1", "C2", "C3"],
+        ),
+        (
+            "wrong_analysis",
+            {"kind": "whole_analysis", "analysis": "other"},
+            {"mode": "subagents", "specialists_run": 7, "subagents_used": 5},
+            False,
+            True,
+            [],
+        ),
+        (
+            "diff_scope",
+            {"kind": "diff", "analysis": "demo"},
+            {"mode": "subagents", "specialists_run": 7, "subagents_used": 5},
+            False,
+            True,
+            [],
+        ),
+        (
+            "skipped_spec",
+            {"kind": "whole_repo"},
+            {
+                "mode": "subagents",
+                "specialists_run": 6,
+                "subagents_used": 4,
+                "skipped_specialists": ["stats-causal"],
+            },
+            False,
+            False,
+            ["C1"],
+        ),
+        (
+            "bio_na_self_skip",
+            {"kind": "whole_repo"},
+            {
+                "mode": "subagents",
+                "specialists_run": 6,
+                "subagents_used": 4,
+                "self_skipped": [{"specialist": "bioinformatics", "reason": "no_biology"}],
+            },
+            True,
+            True,
+            ["C1", "C2", "C3"],
+        ),
+    ]:
+        rev_k = _write(
+            repo3 / ".living" / "outputs" / "reviews" / f"r_{name}.md",
+            _valid_review(snapshot=snap3, findings_body="No findings.\n"),
+        )
+        _seal(
+            rev_k,
+            {
+                "schema_version": rrm.SCHEMA_VERSION,
+                "report_sha256": None,
+                "snapshot": snap3,
+                "scope": scope_d,
+                "dispatch": disp_d,
+                "findings": [],
+            },
+        )
+        res_k = cl.ingest_review(ledger3, rev_k, repo3, clear_claims=["C1"], is_full_review=True)
+        assert res_k["full_review_recorded"] is expect_full, (name, res_k)
+        rec_k = ledger3.ingested_reviews[res_k["review_hash"]]
+        assert rec_k["dispatched_subagents"] is expect_indep, (name, rec_k)
+        assert rec_k["covered_claims"] == expect_cov, (name, rec_k)
+
+    # 4. Tampering with sidecar changes review_hash; stale/malformed/dangling-symlink sidecar
+    #    fails closed (NEVER falls back to Markdown!).
+    rev_tamper = _write(
+        repo3 / ".living" / "outputs" / "reviews" / "r_tamper.md",
+        _valid_review(snapshot=snap3, findings_body="No findings.\n"),
+    )
+    sc_tamper = _seal(
+        rev_tamper,
+        {
+            "schema_version": rrm.SCHEMA_VERSION,
+            "report_sha256": None,
+            "snapshot": snap3,
+            "scope": {"kind": "scoped", "analysis": "demo", "focus_claims": ["C1"]},
+            "dispatch": {"mode": "inline", "specialists_run": 7, "subagents_used": 0},
+            "findings": [],
+        },
+    )
+    res_t1 = cl.ingest_review(ledger3, rev_tamper, repo3, clear_claims=["C1"])
+    h1 = res_t1["review_hash"]
+    # Re-seal sidecar with different dispatch mode (without touching r_tamper.md!) -> distinct review_hash.
+    _seal(
+        rev_tamper,
+        {
+            "schema_version": rrm.SCHEMA_VERSION,
+            "report_sha256": None,
+            "snapshot": snap3,
+            "scope": {"kind": "scoped", "analysis": "demo", "focus_claims": ["C1"]},
+            "dispatch": {"mode": "subagents", "specialists_run": 7, "subagents_used": 5},
+            "findings": [],
+        },
+    )
+    res_t2 = cl.ingest_review(ledger3, rev_tamper, repo3, clear_claims=["C1"])
+    assert res_t2["review_hash"] != h1
+
+    # Corrupt sidecar fails closed instead of falling back to valid Markdown header!
+    sc_tamper.write_text("{corrupt json", encoding="utf-8")
+    with pytest.raises(cl.ClaimLedgerError, match="Invalid JSON"):
+        cl.ingest_review(ledger3, rev_tamper, repo3, clear_claims=["C1"])
+
+    # Dangling symlink at sidecar path also fails closed instead of falling back to Markdown!
+    sc_tamper.unlink()
+    sc_tamper.symlink_to(repo3 / "does_not_exist.json")
+    with pytest.raises(cl.ClaimLedgerError, match="symlink|cannot|safe|not"):
+        cl.ingest_review(ledger3, rev_tamper, repo3, clear_claims=["C1"])
+    sc_tamper.unlink()
+
+    # --require-sidecar rejects a legacy Markdown-only report (Python API + CLI).
+    with pytest.raises(cl.ClaimLedgerError, match="Missing required review sidecar"):
+        cl.ingest_review(ledger3, rev_tamper, repo3, require_sidecar=True)
+    cl.save_ledger(ledger3, repo3 / ".living" / "claims.json", repo3)
+    assert cl.main(["ingest-review", str(rev_tamper), "--repo", str(repo3), "--require-sidecar"]) == 1
+    cl.save_ledger(ledger, repo / ".living" / "claims.json", repo)
+    assert cl.main(["ingest-review", str(rev_full), "--repo", str(repo), "--require-sidecar", "--json"]) == 0

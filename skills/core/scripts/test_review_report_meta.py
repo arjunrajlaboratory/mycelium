@@ -1,0 +1,322 @@
+"""Unit and adversarial tests for the exact-grammar review report JSON sidecar."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+import review_report_meta as rrm
+import validate_review_report as vrr
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+VALIDATOR_SCRIPT = SCRIPT_DIR / "validate_review_report.py"
+SAMPLE_SNAP = "sha256:" + "a" * 64
+
+
+def _sample_report(
+    *,
+    findings_block: str = (
+        "### Statistics & causal inference\n\n"
+        "#### Major\n\n"
+        "##### F1. Missing multiple testing correction\n\n"
+        "### Code quality\n\n"
+        "#### Minor\n\n"
+        "##### F2. Unused helper constant\n"
+    ),
+    stats_row: str = "| Statistics & causal inference | 1 | 0 | 1 |",
+    code_row: str = "| Code quality | 0 | 1 | 1 |",
+    emp_row: str = "| Empirical claims & results | 0 | 0 | 0 |",
+    bio_row: str = "| Bioinformatics | 0 | 0 | 0 |",
+    total_row: str = "| **Total** | **1** | **1** | **2** |",
+) -> str:
+    return (
+        "# Review — demo — 2026-12-11\n\n"
+        "## Findings\n\n"
+        f"{findings_block}\n"
+        "## Finding tally\n\n"
+        "| Category | Major | Minor | Total |\n"
+        "| --- | ---: | ---: | ---: |\n"
+        f"{emp_row}\n"
+        f"{stats_row}\n"
+        "| Data pipeline & leakage | 0 | 0 | 0 |\n"
+        f"{bio_row}\n"
+        "| LLM coding antipatterns | 0 | 0 | 0 |\n"
+        "| Documentation & schema fidelity | 0 | 0 | 0 |\n"
+        f"{code_row}\n"
+        f"{total_row}\n"
+    )
+
+
+def _valid_sidecar_dict(
+    *,
+    report_sha256: str | None = None,
+    snapshot: str | None = SAMPLE_SNAP,
+    scope: dict | None = None,
+    dispatch: dict | None = None,
+    findings: list[dict] | None = None,
+) -> dict:
+    return {
+        "schema_version": rrm.SCHEMA_VERSION,
+        "report_sha256": report_sha256,
+        "snapshot": snapshot,
+        "scope": scope
+        if scope is not None
+        else {
+            "kind": "whole_analysis",
+            "analysis": "demo",
+            "focus_claims": [],
+            "cleared_claims": [],
+            "focus_paths": [],
+        },
+        "dispatch": dispatch
+        if dispatch is not None
+        else {
+            "mode": "subagents",
+            "specialists_run": 7,
+            "subagents_used": 5,
+            "self_skipped": [],
+            "skipped_specialists": [],
+        },
+        "findings": findings
+        if findings is not None
+        else [
+            {
+                "id": "F1",
+                "category": "Statistics & causal inference",
+                "severity": "major",
+                "claims": ["C1"],
+                "blocking": True,
+                "boundary": False,
+            },
+            {
+                "id": "F2",
+                "category": "Code quality",
+                "severity": "minor",
+                "claims": ["C1"],
+                "blocking": False,
+                "boundary": False,
+            },
+        ],
+    }
+
+
+def test_seal_and_validate_sidecar_roundtrip_and_staleness_detection(tmp_path: Path) -> None:
+    report = tmp_path / "2026-12-11-demo.md"
+    report.write_text(_sample_report(), encoding="utf-8")
+    sidecar = rrm.sidecar_path_for(report)
+    assert sidecar.name == "2026-12-11-demo.meta.json"
+    sidecar.write_text(json.dumps(_valid_sidecar_dict(report_sha256=None), indent=2), encoding="utf-8")
+
+    # Unsealed sidecar fails ordinary validation (fail-closed).
+    unsealed_errors = vrr.validate_report(report)
+    assert any("report_sha256" in err for err in unsealed_errors), unsealed_errors
+
+    # --seal-sidecar validates and atomically stamps report_sha256.
+    proc = subprocess.run(
+        [sys.executable, str(VALIDATOR_SCRIPT), "--seal-sidecar", str(report)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "sealed:" in proc.stdout
+
+    # Now ordinary validation and --require-sidecar both pass.
+    assert vrr.validate_report(report) == []
+    assert vrr.validate_report(report, require_sidecar=True) == []
+    sealed_data = json.loads(sidecar.read_text(encoding="utf-8"))
+    assert sealed_data["report_sha256"] == rrm.sha256_bytes(report.read_bytes())
+
+    # Any edit to the Markdown report invalidates the sealed sidecar.
+    report.write_text(report.read_text(encoding="utf-8") + "\nExtra line.\n", encoding="utf-8")
+    stale_errors = vrr.validate_report(report)
+    assert any("mismatch" in err.lower() for err in stale_errors), stale_errors
+
+
+def test_seal_sidecar_failure_boundary_preserves_original_bytes_and_mode(tmp_path: Path) -> None:
+    report = tmp_path / "review.md"
+    report.write_text(_sample_report(), encoding="utf-8")
+    sidecar = rrm.sidecar_path_for(report)
+
+    # Bad sidecar: F2 severity swapped to 'major' (disagrees with Markdown 'Minor').
+    bad = _valid_sidecar_dict()
+    bad["findings"][1]["severity"] = "major"
+    orig_bytes = (json.dumps(bad, indent=2) + "\n").encode("utf-8")
+    sidecar.write_bytes(orig_bytes)
+    os.chmod(sidecar, 0o640)
+
+    digest, errors = vrr.seal_report_sidecar(report)
+    assert digest is None
+    assert any("severity" in err for err in errors), errors
+    assert sidecar.read_bytes() == orig_bytes
+    assert (sidecar.stat().st_mode & 0o777) == 0o640
+
+    # Valid sidecar with broken Markdown tally also refuses to seal and leaves bytes untouched.
+    sidecar.write_bytes((json.dumps(_valid_sidecar_dict(), indent=2) + "\n").encode("utf-8"))
+    good_orig = sidecar.read_bytes()
+    report.write_text(_sample_report(total_row="| **Total** | **9** | **1** | **10** |"), encoding="utf-8")
+    digest2, errors2 = vrr.seal_report_sidecar(report)
+    assert digest2 is None
+    assert any("tally" in err.lower() for err in errors2), errors2
+    assert sidecar.read_bytes() == good_orig
+
+
+def test_strict_json_rejects_duplicate_keys_nan_unknown_keys_and_bool_as_int(tmp_path: Path) -> None:
+    report = tmp_path / "strict.md"
+    report.write_text(_sample_report(), encoding="utf-8")
+    rep_sha = rrm.sha256_bytes(report.read_bytes())
+    sidecar = rrm.sidecar_path_for(report)
+
+    # 1. Duplicate JSON keys must fail closed (never silently pick last key).
+    sidecar.write_text(
+        '{"schema_version": "mycelium-review-meta/0.1", "schema_version": "mycelium-review-meta/0.1"}',
+        encoding="utf-8",
+    )
+    errs = vrr.validate_report(report)
+    assert any("duplicate json" in e.lower() for e in errs), errs
+
+    # 2. NaN / Infinity rejected.
+    sidecar.write_text('{"schema_version": "mycelium-review-meta/0.1", "x": NaN}', encoding="utf-8")
+    errs = vrr.validate_report(report)
+    assert any("constant" in e.lower() or "invalid json" in e.lower() for e in errs), errs
+
+    # 3. Unknown top-level key rejected.
+    extra = _valid_sidecar_dict(report_sha256=rep_sha)
+    extra["sneaky"] = True
+    sidecar.write_text(json.dumps(extra), encoding="utf-8")
+    errs = vrr.validate_report(report)
+    assert any("unexpected top-level" in e.lower() for e in errs), errs
+
+    # 4. Python bool must not pass as int for specialists_run / subagents_used.
+    bool_int = _valid_sidecar_dict(report_sha256=rep_sha)
+    bool_int["dispatch"]["subagents_used"] = True
+    sidecar.write_text(json.dumps(bool_int), encoding="utf-8")
+    errs = vrr.validate_report(report)
+    assert any("subagents_used" in e for e in errs), errs
+
+    # 5. Explicit null for list field rejected.
+    null_list = _valid_sidecar_dict(report_sha256=rep_sha)
+    null_list["findings"][0]["claims"] = None
+    sidecar.write_text(json.dumps(null_list), encoding="utf-8")
+    errs = vrr.validate_report(report)
+    assert any("claims" in e for e in errs), errs
+
+
+def test_cross_field_schema_contradictions_rejected(tmp_path: Path) -> None:
+    report = tmp_path / "contradictions.md"
+    report.write_text(_sample_report(), encoding="utf-8")
+    rep_sha = rrm.sha256_bytes(report.read_bytes())
+    md_f = [
+        rrm.MarkdownFindingDescriptor("F1", "Statistics & causal inference", "major"),
+        rrm.MarkdownFindingDescriptor("F2", "Code quality", "minor"),
+    ]
+
+    # 1. whole_repo with non-null analysis or focus_claims.
+    d1 = _valid_sidecar_dict(
+        report_sha256=rep_sha,
+        scope={"kind": "whole_repo", "analysis": "demo", "focus_claims": ["C1"]},
+    )
+    _, errs1 = rrm.validate_sidecar_data(d1, report_sha256=rep_sha, md_findings=md_f)
+    assert any("whole_repo" in e for e in errs1), errs1
+
+    # 2. whole_analysis missing analysis name.
+    d2 = _valid_sidecar_dict(report_sha256=rep_sha, scope={"kind": "whole_analysis"})
+    _, errs2 = rrm.validate_sidecar_data(d2, report_sha256=rep_sha, md_findings=md_f)
+    assert any("scope.analysis is required" in e for e in errs2), errs2
+
+    # 3. focus_claims and cleared_claims overlap.
+    d3 = _valid_sidecar_dict(
+        report_sha256=rep_sha,
+        scope={"kind": "scoped", "analysis": "demo", "focus_claims": ["C1"], "cleared_claims": ["C1"]},
+    )
+    _, errs3 = rrm.validate_sidecar_data(d3, report_sha256=rep_sha, md_findings=md_f)
+    assert any("overlap" in e for e in errs3), errs3
+
+    # 4. subagents mode with 0 subagents_used; inline mode with >0 subagents_used.
+    d4 = _valid_sidecar_dict(
+        report_sha256=rep_sha,
+        dispatch={"mode": "subagents", "specialists_run": 7, "subagents_used": 0},
+    )
+    _, errs4 = rrm.validate_sidecar_data(d4, report_sha256=rep_sha, md_findings=md_f)
+    assert any("subagents_used must be >= 1" in e for e in errs4), errs4
+
+    d5 = _valid_sidecar_dict(
+        report_sha256=rep_sha,
+        dispatch={"mode": "inline", "specialists_run": 7, "subagents_used": 2},
+    )
+    _, errs5 = rrm.validate_sidecar_data(d5, report_sha256=rep_sha, md_findings=md_f)
+    assert any("subagents_used must be 0" in e for e in errs5), errs5
+
+    # 5. self_skipped no_empirical contradicted by empirical finding in Markdown report.
+    md_emp = [
+        rrm.MarkdownFindingDescriptor("F1", "Empirical claims & results", "major"),
+        rrm.MarkdownFindingDescriptor("F2", "Code quality", "minor"),
+    ]
+    d6 = _valid_sidecar_dict(
+        report_sha256=rep_sha,
+        dispatch={
+            "mode": "subagents",
+            "specialists_run": 6,
+            "subagents_used": 4,
+            "self_skipped": [{"specialist": "results-and-claims", "reason": "no_empirical"}],
+        },
+        findings=[
+            {"id": "F1", "category": "Empirical claims & results", "severity": "major", "claims": ["C1"]},
+            {"id": "F2", "category": "Code quality", "severity": "minor", "claims": []},
+        ],
+    )
+    _, errs6 = rrm.validate_sidecar_data(d6, report_sha256=rep_sha, md_findings=md_emp)
+    assert any("no_empirical" in e for e in errs6), errs6
+
+    # 6. Finding order mismatch (F2 before F1) or missing finding rejected.
+    d7 = _valid_sidecar_dict(report_sha256=rep_sha)
+    d7["findings"] = [d7["findings"][1], d7["findings"][0]]
+    _, errs7 = rrm.validate_sidecar_data(d7, report_sha256=rep_sha, md_findings=md_f)
+    assert any("do not match" in e for e in errs7), errs7
+
+    # 7. specialists_run + self_skipped > 7 and subagents_used > specialists_run rejected.
+    d8 = _valid_sidecar_dict(
+        report_sha256=rep_sha,
+        dispatch={
+            "mode": "subagents",
+            "specialists_run": 7,
+            "subagents_used": 5,
+            "self_skipped": [{"specialist": "bioinformatics", "reason": "no_biology"}],
+        },
+    )
+    _, errs8 = rrm.validate_sidecar_data(d8, report_sha256=rep_sha, md_findings=md_f)
+    assert any("exceeds total canonical specialists" in e for e in errs8), errs8
+
+    d9 = _valid_sidecar_dict(
+        report_sha256=rep_sha,
+        dispatch={"mode": "subagents", "specialists_run": 2, "subagents_used": 5},
+    )
+    _, errs9 = rrm.validate_sidecar_data(d9, report_sha256=rep_sha, md_findings=md_f)
+    assert any("cannot exceed dispatch.specialists_run" in e for e in errs9), errs9
+
+
+def test_symlinked_or_missing_required_sidecar_fails_closed(tmp_path: Path) -> None:
+    report = tmp_path / "sym.md"
+    report.write_text(_sample_report(), encoding="utf-8")
+    # Missing sidecar passes ordinary validation, fails --require-sidecar.
+    assert vrr.validate_report(report) == []
+    req_errs = vrr.validate_report(report, require_sidecar=True)
+    assert any("missing required review sidecar" in e.lower() for e in req_errs), req_errs
+
+    # Symlinked sidecar fails closed.
+    target = tmp_path / "outside.json"
+    target.write_text(
+        json.dumps(_valid_sidecar_dict(report_sha256=rrm.sha256_bytes(report.read_bytes()))),
+        encoding="utf-8",
+    )
+    sidecar = rrm.sidecar_path_for(report)
+    sidecar.symlink_to(target)
+    sym_errs = vrr.validate_report(report)
+    assert sym_errs, "symlinked sidecar must be rejected"
+    _, seal_errs = vrr.seal_report_sidecar(report)
+    assert seal_errs, "sealing symlinked sidecar must fail"
