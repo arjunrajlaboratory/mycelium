@@ -346,3 +346,31 @@ def test_a_state_folder_other_checkouts_cannot_find_records_no_scope(
     )
     assert start.returncode == 0, start.stderr
     assert not list(tmp_path.rglob("session-scope.txt"))
+
+
+def test_the_dispatcher_leaves_a_plain_repository_alone(tmp_path):
+    # A repository with no linked worktree and no superproject can hold no
+    # other checkout's scope: the dispatcher must not even start Python.
+    repo = tmp_path / "plain"
+    _git("init", "-q", str(repo))
+    stub = tmp_path / "bin"
+    stub.mkdir()
+    marker = tmp_path / "python-ran"
+    (stub / "python3").write_text(f"#!/bin/sh\necho run >> '{marker}'\nexit 0\n")
+    (stub / "python3").chmod(0o755)
+    env = os.environ.copy()
+    env.pop("CLAUDE_PROJECT_DIR", None)
+    env["PLUGIN_ROOT"] = str(DISPATCH.parent.parent)
+    env["PATH"] = f"{stub}:{env['PATH']}"
+    for hook in ("mycelium-health.sh", "mycelium-stop-check.sh"):
+        result = subprocess.run(
+            ["bash", str(DISPATCH), hook], cwd=repo,
+            input=json.dumps({"cwd": str(repo), "session_id": SID}),
+            text=True, capture_output=True, env=env, check=False, timeout=120,
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == ""
+    # The dispatcher's own cwd parsing starts Python once per call; nothing
+    # more, and nothing is written in the repository.
+    assert marker.read_text().count("run") == 2
+    assert sorted(p.name for p in repo.iterdir()) == [".git"]

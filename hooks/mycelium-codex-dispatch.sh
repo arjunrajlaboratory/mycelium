@@ -127,10 +127,14 @@ fi
 REPO_ROOT=$(git -C "$SESSION_CWD" rev-parse --show-toplevel 2>/dev/null || true)
 # A refused hook still ends a subproject scope this session recorded in
 # another checkout of the repository (mycelium_drop_scope_outside). It only
-# removes files there; nothing is written in this checkout.
+# removes files there; nothing is written in this checkout. Only a linked
+# worktree or a submodule (`.git` is a file) or a checkout with linked
+# worktrees can have such a checkout, so a plain repository costs two file
+# tests and nothing else.
 _drop_scope_elsewhere() {
   if [[ -n "$REPO_ROOT" && ( "$HOOK_NAME" == mycelium-health.sh \
-    || "$HOOK_NAME" == mycelium-stop-check.sh ) ]]; then
+    || "$HOOK_NAME" == mycelium-stop-check.sh ) ]] \
+    && [[ -f "$REPO_ROOT/.git" || -d "$REPO_ROOT/.git/worktrees" ]]; then
     (
       INPUT="$INPUT"
       export MYCELIUM_HOOK_HOST=codex
