@@ -118,14 +118,14 @@ _NUM_LIST_RE = re.compile(r"^(\d+)\.\s+\*\*(.+)")
 _FINDING_RE = re.compile(r"^##### F(\d+)\.\s+(.+?)\s*$")
 _TABLE_ROW_RE = re.compile(r"^\|(.+)\|\s*$")
 _META_TAG_PREFIX_RE = re.compile(
-    r"^(?:[-*+][ \t]+)?\*\*([A-Za-z][A-Za-z0-9 _-]{0,40})(?:\s*:\*\*|\*\*\s*:)[ \t]*(.*)$"
+    r"^(?:(?:[-*+]|\d+[.)])[ \t]+)?\*\*([A-Za-z][A-Za-z0-9 _-]{0,40})(?:\s*:\*\*|\*\*\s*:)[ \t]*(.*)$"
 )
 _LEDGER_TAG_PREFIX_RE = re.compile(
-    r"^(?:[-*+][ \t]+)?\*\*(Claims?|Blocking|Type|Claim ledger snapshot)(?:\s*:\*\*|\*\*\s*:)[ \t]*(.*)$",
+    r"^(?:(?:[-*+]|\d+[.)])[ \t]+)?\*\*(Claims?|Blocking|Type|Claim ledger snapshot)(?:\s*:\*\*|\*\*\s*:)[ \t]*(.*)$",
     re.IGNORECASE,
 )
 _HEADER_TAG_PREFIX_RE = re.compile(
-    r"^(?:[-*+][ \t]+)?\*\*(Claims?|Blocking|Type|Claim ledger snapshot|Scope|Sub-agents run)(?:\s*:\*\*|\*\*\s*:)[ \t]*(.*)$",
+    r"^(?:(?:[-*+]|\d+[.)])[ \t]+)?\*\*(Claims?|Blocking|Type|Claim ledger snapshot|Scope|Sub-agents run)(?:\s*:\*\*|\*\*\s*:)[ \t]*(.*)$",
     re.IGNORECASE,
 )
 _LIST_ITEM_RE = re.compile(r"^(?:[-*+]|\d+[.)])[ \t]+")
@@ -150,7 +150,7 @@ _SNAPSHOT_HASH_RE = re.compile(
 _SNAPSHOT_HASH_FULL_RE = re.compile(r"sha256:[0-9a-f]{64}", re.IGNORECASE)
 _TRAILING_PUNCT_RE = re.compile(r"^[ \t]*[.,;!?]?$")
 _SNAPSHOT_REST_RE = re.compile(r"^(?:[ \t]*[.,;!?]?|[ \t]+\([^)]*\)[.,;!?]?)$")
-_SOFT_WRAP_STOP_RE = re.compile(r"^(?:[#|>]|```|~~~|[-*+][ \t]+)")
+_SOFT_WRAP_STOP_RE = re.compile(r"^(?:[#|>]|```|~~~|(?:[-*+]|\d+[.)])[ \t]+)")
 _SCOPED_SCOPE_RE = re.compile(
     r"(?:^|[;.,(\s])(?:focus|cleared)\s*:|\b--focus\b|"
     r"\b(?:scoped|focused|targeted|partial)\s+(?:review|re-?review|verification|audit|pass)\b",
@@ -3731,6 +3731,7 @@ class _ReviewReportMeta:
     scope: str | None = None
     subagents_run: str | None = None
     ambiguous_header_continuation: bool = False
+    ambiguous_compact_header: bool = False
     has_empirical_category: bool = False
     empirical_finding_count: int = 0
 
@@ -3741,12 +3742,6 @@ def _check_full_review_eligibility(
     ledger_analysis: str = "",
 ) -> str | None:
     """Return None when `meta` documents an unscoped full specialist review covering this ledger."""
-    if meta.ambiguous_header_continuation:
-        return (
-            "incomplete_full_review:ambiguous_compact_header_continuation "
-            "(indented continuation line follows a multi-field Scope/Sub-agents header; "
-            "put Scope and Sub-agents run on their own lines or rerun without --full)"
-        )
     if not meta.scope:
         return (
             "incomplete_full_review:missing_scope_header "
@@ -3829,6 +3824,18 @@ def _check_full_review_eligibility(
         return (
             f"incomplete_full_review:insufficient_specialists "
             f"({ran} < {required}; full pass requires all {required} applicable specialists)"
+        )
+    if meta.ambiguous_header_continuation:
+        return (
+            "incomplete_full_review:ambiguous_compact_header_continuation "
+            "(indented continuation line follows a multi-field Scope/Sub-agents header; "
+            "put Scope and Sub-agents run on their own lines or rerun without --full)"
+        )
+    if meta.ambiguous_compact_header:
+        return (
+            "incomplete_full_review:ambiguous_compact_header "
+            "(Scope or Sub-agents run shares a line with another metadata field; "
+            "put Scope and Sub-agents run on their own lines or rerun without --full)"
         )
     return None
 
@@ -4133,36 +4140,59 @@ def _iter_metadata_fields(
                         yield (_normalize_ledger_tag_key(m.group(1)), m.group(2).strip())
             continue
 
-        # 2. Metadata / bullet line: must start with a bold **Key**: tag.
-        m_bullet = re.match(r"^[-*+][ \t]+", stripped)
+        # 2. Metadata / list-item line.
+        m_bullet = _LIST_ITEM_RE.match(stripped)
         bullet_len = m_bullet.end() if m_bullet else 0
         body_line = stripped[bullet_len:]
         body_spans = _shift_spans(stripped_spans, bullet_len, len(body_line))
-        m_first = _META_TAG_PREFIX_RE.match(body_line)
-        if not m_first:
-            continue
-        first_key = " ".join(m_first.group(1).lower().split())
+        if include_header_fields:
+            m_first = _META_TAG_PREFIX_RE.match(body_line)
+            if not m_first:
+                continue
+            first_key = " ".join(m_first.group(1).lower().split())
+            strip_part_re = _META_TAG_PREFIX_RE
+            allow_strip = first_key not in _PROSE_FIELD_KEYS
+        else:
+            # In finding bodies, only allowlisted ledger tags (**Claims**, **Blocking**, **Type**)
+            # may start or compose a metadata line — preventing evidence tables or prose fields
+            # (e.g. '**Previous review**: F4 | **Claims**: C3') from matching.
+            if not _LEDGER_TAG_PREFIX_RE.match(body_line):
+                continue
+            strip_part_re = _LEDGER_TAG_PREFIX_RE
+            allow_strip = True
 
         raw_pipe = _split_unquoted(body_line, frozenset({"|"}), masked_spans=body_spans)
         non_empty_pipe = [p.strip() for p in raw_pipe if p.strip()]
         raw_semi = _split_unquoted(body_line, frozenset({";"}), masked_spans=body_spans)
         non_empty_semi = [p.strip() for p in raw_semi if p.strip()]
         if (
-            len(raw_pipe) > 1
+            allow_strip
+            and len(raw_pipe) > 1
             and non_empty_pipe
-            and first_key not in _PROSE_FIELD_KEYS
-            and all(_META_TAG_PREFIX_RE.match(p) for p in non_empty_pipe)
+            and all(strip_part_re.match(p) for p in non_empty_pipe)
         ):
             segments = non_empty_pipe
         elif (
-            len(raw_semi) > 1
+            allow_strip
+            and len(raw_semi) > 1
             and non_empty_semi
-            and first_key not in _PROSE_FIELD_KEYS
-            and all(_META_TAG_PREFIX_RE.match(p) for p in non_empty_semi)
+            and all(strip_part_re.match(p) for p in non_empty_semi)
         ):
             segments = non_empty_semi
         else:
             segments = [body_line]
+
+        has_non_ledger_header_sibling = False
+        if include_header_fields and len(segments) > 1:
+            for seg_check in segments:
+                mc = _META_TAG_PREFIX_RE.match(seg_check)
+                if mc and _normalize_ledger_tag_key(mc.group(1)) not in (
+                    "scope",
+                    "subagents",
+                    "snapshot",
+                ):
+                    has_non_ledger_header_sibling = True
+                    break
 
         for seg in segments:
             m = tag_re.match(seg)
@@ -4206,16 +4236,19 @@ def _iter_metadata_fields(
                         next_idx += 1
                         if key != "claims":
                             break
-            elif key in ("scope", "subagents") and idx + 1 < n_lines:
-                next_line, next_fenced = tagged_lines[idx + 1]
-                if (
-                    not next_fenced
-                    and (idx + 1) not in indented_code
-                    and next_line.startswith((" ", "\t"))
-                    and next_line.strip()
-                    and not next_line.lstrip().startswith(("**", "#"))
-                ):
-                    yield ("ambiguous_header_continuation", "true")
+            elif key in ("scope", "subagents"):
+                if has_non_ledger_header_sibling:
+                    yield ("ambiguous_compact_header", "true")
+                if idx + 1 < n_lines:
+                    next_line, next_fenced = tagged_lines[idx + 1]
+                    if (
+                        not next_fenced
+                        and (idx + 1) not in indented_code
+                        and next_line.startswith((" ", "\t"))
+                        and next_line.strip()
+                        and not next_line.lstrip().startswith(("**", "#"))
+                    ):
+                        yield ("ambiguous_header_continuation", "true")
             yield (key, val)
 
 
@@ -4371,9 +4404,12 @@ def _parse_review_report_with_meta(
     header_scope: str | None = None
     header_subagents: str | None = None
     ambiguous_header_continuation = False
+    ambiguous_compact_header = False
     for key, val in _iter_metadata_fields(tagged[:header_end], include_header_fields=True):
         if key == "ambiguous_header_continuation":
             ambiguous_header_continuation = True
+        elif key == "ambiguous_compact_header":
+            ambiguous_compact_header = True
         elif key == "snapshot" and header_snapshot is None:
             parsed_snap = _parse_snapshot_value(val)
             if parsed_snap is not None:
@@ -4587,6 +4623,7 @@ def _parse_review_report_with_meta(
         scope=header_scope,
         subagents_run=header_subagents,
         ambiguous_header_continuation=ambiguous_header_continuation,
+        ambiguous_compact_header=ambiguous_compact_header,
         has_empirical_category="Empirical claims & results" in required_categories,
         empirical_finding_count=(
             counts[("Empirical claims & results", "Major")]

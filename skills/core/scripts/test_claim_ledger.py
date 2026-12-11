@@ -4628,3 +4628,65 @@ def test_codex_r3_block_boundaries_indented_code_scope_strip_backtick_comma_and_
     res8_sub = cl.ingest_review(ledger8, rev8_sub, repo8, is_full_review=True)
     assert res8_sub["full_review_recorded"] is False
     assert "ambiguous_compact_header_continuation" in (res8_sub["full_review_skipped"] or "")
+
+    # 8. Evidence table WITHOUT outer pipes ('**Previous review**: F4 | **Claims**: C3') must NOT shadow real **Claims:** C1.
+    repo9, ledger9 = _basic_repo(tmp_path / "r5_no_outer_pipe_table")
+    snap9 = cl.evaluate_ledger(ledger9, repo9).full_snapshot_hash
+    rev9 = _write(
+        repo9 / ".living" / "outputs" / "reviews" / "r5_tbl.md",
+        _valid_review(
+            snapshot=snap9,
+            findings_body=(
+                "### Statistics & causal inference\n"
+                "#### Major\n"
+                "##### F1. Evidence table without outer pipes before real claim tag\n"
+                "Record | Affected claims\n"
+                "--- | ---\n"
+                "**Previous review**: F4 | **Claims**: C3\n\n"
+                "**Claims:** C1\n"
+            ),
+            tally_overrides={"Statistics & causal inference": (1, 0)},
+        ),
+    )
+    sum9 = cl.ingest_review(ledger9, rev9, repo9, clear_claims=["C1"])
+    assert "C1" not in sum9["cleared_claims"]
+    assert cl.parse_review_report(rev9, repo9)[0].declared_claims == ["C1"]
+
+    # 9. Ordered list markers ('2. **Claims:** C1', '3. **Blocking:** yes') must be recognized.
+    repo10, ledger10 = _basic_repo(tmp_path / "r5_ordered_list")
+    snap10 = cl.evaluate_ledger(ledger10, repo10).full_snapshot_hash
+    rev10 = _write(
+        repo10 / ".living" / "outputs" / "reviews" / "r5_ordered.md",
+        _valid_review(
+            snapshot=snap10,
+            findings_body=(
+                "### Code quality\n"
+                "#### Minor\n"
+                "##### F1. Ordered list metadata fields\n"
+                "1. Impact details.\n"
+                "2. **Claims:** C1\n"
+                "3. **Blocking:** yes\n"
+            ),
+            tally_overrides={"Code quality": (0, 1)},
+        ),
+    )
+    sum10 = cl.ingest_review(ledger10, rev10, repo10, clear_claims=["C1"])
+    assert "C1" not in sum10["cleared_claims"]
+    p10 = cl.parse_review_report(rev10, repo10)[0]
+    assert p10.declared_claims == ["C1"]
+    assert p10.declared_kind == "epistemic"
+
+    # 10. Same-line extra **Specialists skipped**: field on **Sub-agents run**: line must refuse --full.
+    repo11, ledger11 = _basic_repo(tmp_path / "r5_same_line_skip")
+    snap11 = cl.evaluate_ledger(ledger11, repo11).full_snapshot_hash
+    rev11 = _write(
+        repo11 / ".living" / "outputs" / "reviews" / "r5_skip_hdr.md",
+        _valid_review(
+            snapshot=snap11,
+            subagents_run="7 specialists in 5 sub-agents; **Specialists skipped**: statistics (timeout)",
+            findings_body="No findings.\n",
+        ),
+    )
+    res11 = cl.ingest_review(ledger11, rev11, repo11, is_full_review=True)
+    assert res11["full_review_recorded"] is False, res11
+    assert res11["full_review_skipped"] is not None
