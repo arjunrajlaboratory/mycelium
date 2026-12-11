@@ -4430,3 +4430,87 @@ def test_codex_r3_pr2_positive_proof_scope_embedded_tables_fallback_legacy_and_s
     plan5_second = cl.plan_review(ledger5, repo5, analysis_dir="analysis/demo")
     assert plan5_second["dirty_claims"] == ["C3"]
     assert plan5_second["recommended_dispatch"] == "verification_re_review"
+
+    # 6. '--focus C1,C2 --cleared C3' must NOT credit C3 with independent coverage.
+    repo6, ledger6 = _basic_repo(tmp_path / "r4_cleared_flag")
+    ledger6.accept_assumption("C2", "a1", accepted_by="Dr. Ada Lovelace")
+    snap6 = cl.evaluate_ledger(ledger6, repo6).full_snapshot_hash
+    rev6 = _write(
+        repo6 / ".living" / "outputs" / "reviews" / "r6_flag.md",
+        _valid_review(
+            snapshot=snap6,
+            scope="analysis directory `analysis/demo` --focus C1,C2 --cleared C3",
+            subagents_run="7 specialists in 5 sub-agents (scoped review)",
+            findings_body="No findings.\n",
+        ),
+    )
+    res6 = cl.ingest_review(ledger6, rev6, repo6, clear_claims=["C1", "C2"])
+    assert set(ledger6.ingested_reviews[res6["review_hash"]]["covered_claims"]) == {"C1", "C2"}
+    plan6 = cl.plan_review(ledger6, repo6, analysis_dir="analysis/demo")
+    assert plan6["dirty_claims"] == ["C3"]
+    assert plan6["recommended_dispatch"] == "subagents"
+
+    # 7. Thread-limit fallback running a specialist in-line still passes --full,
+    #    but does NOT grant independent-dispatch credit for future verification_re_review shortcuts.
+    repo7, ledger7 = _basic_repo(tmp_path / "r4_thread_limit")
+    ledger7.accept_assumption("C2", "a1", accepted_by="Dr. Ada Lovelace")
+    snap7 = cl.evaluate_ledger(ledger7, repo7).full_snapshot_hash
+    rev7 = _write(
+        repo7 / ".living" / "outputs" / "reviews" / "r7_tl.md",
+        _valid_review(
+            snapshot=snap7,
+            scope="Whole analysis `analysis/demo`",
+            subagents_run="7 specialists in 5 sub-agents (agent thread limit reached; results-and-claims Half B run in-line)",
+            findings_body="No findings.\n",
+        ),
+    )
+    res7 = cl.ingest_review(ledger7, rev7, repo7, clear_claims=["C1", "C2", "C3"], is_full_review=True)
+    assert res7["full_review_recorded"] is True
+    assert ledger7.ingested_reviews[res7["review_hash"]]["dispatched_subagents"] is False
+    rep7 = repo7 / "analysis" / "demo" / "REPORT.md"
+    rep7.write_text(
+        rep7.read_text(encoding="utf-8").replace(
+            "Site effect survives adjustment for age and panel.",
+            "Site effect survives adjustment for age and gene panel.",
+        ),
+        encoding="utf-8",
+    )
+    assert cl.plan_review(ledger7, repo7, analysis_dir="analysis/demo")["recommended_dispatch"] == "subagents"
+
+    # 8. Changing a results table in a SEPARATE '## Results' section of REPORT.md
+    #    must escalate to subagents (not prose-only verification_re_review).
+    repo8, ledger8 = _basic_repo(tmp_path / "r4_separate_results_table")
+    ledger8.accept_assumption("C2", "a1", accepted_by="Dr. Ada Lovelace")
+    rep8 = repo8 / "analysis" / "demo" / "REPORT.md"
+    rep8.write_text(
+        rep8.read_text(encoding="utf-8").replace(
+            "## Conclusions\n",
+            "## Results\n\n| Term | p |\n| --- | --- |\n| Site | 0.01 |\n\n## Conclusions\n",
+        ),
+        encoding="utf-8",
+    )
+    snap8 = cl.evaluate_ledger(ledger8, repo8).full_snapshot_hash
+    rev8 = _write(
+        repo8 / ".living" / "outputs" / "reviews" / "r8_full.md",
+        _valid_review(
+            snapshot=snap8,
+            scope="Whole analysis `analysis/demo`",
+            subagents_run="7 specialists in 5 sub-agents",
+            findings_body="No findings.\n",
+        ),
+    )
+    assert cl.ingest_review(ledger8, rev8, repo8, clear_claims=["C1", "C2", "C3"], is_full_review=True)[
+        "full_review_recorded"
+    ]
+    rep8.write_text(
+        rep8.read_text(encoding="utf-8")
+        .replace("0.01", "0.99")
+        .replace(
+            "Site effect survives adjustment for age and panel.",
+            "Site effect no longer survives adjustment for age and panel.",
+        ),
+        encoding="utf-8",
+    )
+    plan8 = cl.plan_review(ledger8, repo8, analysis_dir="analysis/demo")
+    assert plan8["dirty_claims"] == ["C3"]
+    assert plan8["recommended_dispatch"] == "subagents"

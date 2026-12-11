@@ -164,13 +164,6 @@ _CANONICAL_FALLBACK_CLAUSE_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
-_CANONICAL_THREAD_LIMIT_CLAUSE_RE = re.compile(
-    r"(?:^|[(;,:])\s*(?:"
-    r"agent\s+thread\s+limit\s+(?:reached|hit|exceeded)"
-    r"|(?:\d+\s+)?(?:specialists?|checklists?)\s+run\s+in[\s-]?line\s+after\s+agent\s+thread\s+limit(?:\s+(?:reached|hit|exceeded))?"
-    r")\b",
-    re.IGNORECASE,
-)
 _SUBAGENT_DISPATCH_COUNT_RE = re.compile(
     r"(?:\bin|\bacross|\bvia|\busing|[(:,;])\s*(\d+)\s+(?:independent\s+)?(?:coding\s+)?sub-?agents?\b"
     r"(?!\s+(?:self-)?skipped\b|\s+unavailable\b|\s+failed\b)",
@@ -1730,13 +1723,15 @@ def compute_claim_hash(
                 missing.append(f"report_section:{claim.report}#{claim.section or claim.id}")
         else:
             prose_hash = _sha256_text(sec_text)
-            table_lines = [
-                line.strip()
-                for line, is_fenced in fences.mark_fenced(sec_text.splitlines())
-                if not is_fenced and "|" in line
-            ]
-            if table_lines:
-                embedded_tables_hash = _sha256_text("\n".join(table_lines))
+            tagged_rep = _load_tagged_report(rp, report_cache=report_cache)
+            if tagged_rep is not None:
+                table_lines = [
+                    line.strip()
+                    for line, is_fenced in tagged_rep
+                    if not is_fenced and "|" in line
+                ]
+                if table_lines:
+                    embedded_tables_hash = _sha256_text("\n".join(table_lines))
             if resolved_line_out is not None and resolved_line is not None:
                 resolved_line_out[claim.id] = resolved_line
     else:
@@ -3836,7 +3831,7 @@ class _ReviewReportMeta:
 
 
 def _header_dispatched_subagents(header: str | None) -> bool:
-    """Return True iff *header* affirmatively records independent sub-agent dispatch (>0 sub-agents)."""
+    """Return True iff *header* affirmatively records independent sub-agent dispatch with no in-line fallback."""
     if not header:
         return False
     stripped_skips = _ZERO_SKIP_PHRASE_RE.sub("", header)
@@ -3844,9 +3839,7 @@ def _header_dispatched_subagents(header: str | None) -> bool:
     if not m_disp or int(m_disp.group(1)) <= 0:
         return False
     stripped_inline = _ZERO_INLINE_PHRASE_RE.sub("", header)
-    if _INLINE_SUBAGENTS_RE.search(stripped_inline) and not _CANONICAL_THREAD_LIMIT_CLAUSE_RE.search(
-        header
-    ):
+    if _INLINE_SUBAGENTS_RE.search(stripped_inline):
         return False
     return True
 
@@ -3859,7 +3852,7 @@ def _extract_scope_focus_claims(scope: str | None, known_ids: set[str]) -> set[s
     if not m:
         return None
     raw_list = re.split(
-        r"\b(?:cleared\s*:|--cleared)\b", m.group(1), maxsplit=1, flags=re.IGNORECASE
+        r"(?:^|\s)(?:cleared\s*:|--cleared(?:\b|=))", m.group(1), maxsplit=1, flags=re.IGNORECASE
     )[0]
     tokens = [tok.strip("` ") for tok in re.split(r"[,\s]+", raw_list) if tok.strip("` ")]
     return {tok for tok in tokens if tok in known_ids}
