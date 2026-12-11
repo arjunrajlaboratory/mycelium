@@ -6947,3 +6947,55 @@ def test_structured_json_review_sidecar_codex_hardening_invariants(tmp_path: Pat
     assert ledger8.get_claim("C2").cleared_hash is not None
     assert res_hl1["review_hash"] in ledger8.ingested_reviews
     assert ledger8.last_full_review_hash == snap8
+
+
+def test_claim_ledger_modular_architecture_is_acyclic_and_cli_bootstraps(tmp_path: Path) -> None:
+    """Verify the split claim-ledger modules form a strict DAG and CLI __main__ execution works."""
+    import ast
+    import subprocess
+    import sys
+
+    scripts_dir = Path(cl.__file__).resolve().parent
+    layers = [
+        "claim_model",
+        "claim_prose_anchors",
+        "claim_dag_eval",
+        "claim_review_ingest",
+        "claim_ledger",
+    ]
+    rank = {name: i for i, name in enumerate(layers)}
+
+    for name in layers:
+        src_path = scripts_dir / f"{name}.py"
+        text = src_path.read_text(encoding="utf-8")
+        if name != "claim_ledger":
+            assert not text.startswith("#!"), f"library module {name}.py must not have a shebang"
+        tree = ast.parse(text, filename=str(src_path))
+        for node in ast.walk(tree):
+            imported: list[str] = []
+            if isinstance(node, ast.Import):
+                imported = [a.name.split(".")[0] for a in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported = [node.module.split(".")[0]]
+            for target in imported:
+                if target in rank:
+                    assert rank[target] < rank[name], (
+                        f"cyclic or inverted layer dependency: {name} imports {target}"
+                    )
+
+    # Execute claim_ledger.py directly as __main__ from an unrelated cwd.
+    repo, ledger = _basic_repo(tmp_path / "cli_boot")
+    cl.save_ledger(ledger, repo / ".living" / "claims.json", repo)
+    unrelated_cwd = tmp_path / "elsewhere"
+    unrelated_cwd.mkdir()
+    proc = subprocess.run(
+        [sys.executable, str(scripts_dir / "claim_ledger.py"), "check", "--repo", str(repo), "--json"],
+        cwd=str(unrelated_cwd),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode in (0, 1), proc.stderr
+    payload = json.loads(proc.stdout)
+    assert payload["analysis"] == "demo"
+    assert payload["topo_order"] == ["C1", "C2", "C3"]

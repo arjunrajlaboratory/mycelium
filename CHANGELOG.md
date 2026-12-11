@@ -35,6 +35,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Modularized `claim_ledger.py` into focused acyclic library modules
+  (`claim_model.py`, `claim_prose_anchors.py`, `claim_dag_eval.py`,
+  `claim_review_ingest.py`, `claim_ledger.py`).**
+  - Split the ~7.4k-line monolith into strict DAG-ordered libraries covering
+    the data model/containment/locked I/O (`claim_model.py`), fence-aware
+    Markdown conclusion anchors & GFM table scanning (`claim_prose_anchors.py`),
+    DAG evaluation/hashing/missing-edge floor/gates/planner/checks
+    (`claim_dag_eval.py`), and review report validation/sidecar/legacy
+    ingestion (`claim_review_ingest.py`), keeping `claim_ledger.py` as the CLI
+    entrypoint and backward-compatible re-export facade with zero breaking API
+    changes.
 - **Structured review-report JSON sidecar (`review_report_meta.py`,
   `validate_review_report.py`, `claim_ledger.py`, `skills/review/SKILL.md`,
   `report-template.md`, `synthesis.md`, `claim-ledger.md`).**
