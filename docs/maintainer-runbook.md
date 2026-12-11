@@ -25,26 +25,32 @@ something new and durable, add it here in the same PR.
 - macOS ships bash 3.2 as `/bin/bash`. To force the hook suites onto it, put a
   directory containing `bash -> /bin/bash` first on `PATH`. Hook code must work
   on both 3.2 and current bash (regression pattern 43).
-- macOS has no `timeout` binary. To bound a child in hook code, start it as
-  its own process group (`set -m` around a backgrounded subshell, inside a
-  subshell function so job control does not leak), and put the watchdog in
-  that group: a subshell that runs the timer and then `kill -KILL 0`. Killing
-  only the child's PID is not enough: a shim's own children keep a `$(...)`
-  pipe open. When the child finishes in time, cancel the watchdog (TERM that
-  only sets a flag, checked once the timer's PID is known) and `wait` for it,
-  instead of killing the group: a killed watchdog is reparented, and where
-  PID 1 never reaps (some containers) every healthy call leaves zombies. A watchdog outside the group dies with its caller when the
-  PreToolUse wrapper SIGKILLs its group, leaving the child running forever.
-  Wrap `wait` in `{ wait "$pid"; } 2>/dev/null`, or bash prints `Killed: 9`.
-  The new group is a background group: if the hook has a controlling
-  terminal and any member touches it, SIGTTIN/SIGTTOU stops the whole group,
-  watchdog included, and `wait` never returns. Run `trap '' TTIN TTOU TSTP`
-  in the group before forking anything (the child inherits the ignore
-  through `exec`, so a terminal read fails with EIO). Use a system timer
-  (`/bin/sleep`, `/usr/bin/sleep`), never `sleep` from PATH: a relative PATH
-  entry runs a project file, and a timer that returns at once kills a valid
-  child. Test the terminal case under `pty.fork()`. See
-  `mycelium__run_bounded_probe` in `skills/core/hooks/mycelium-python.sh`.
+- macOS has no `timeout` binary. To bound a child in hook code, run it in its
+  own process group: `set -m` around a backgrounded leader subshell, inside a
+  subshell function so job control does not leak. The leader starts a system
+  timer (`/bin/sleep`, never `sleep` from PATH), runs the child in a wrapper
+  that SIGKILLs the timer when the child exits, then waits for the timer:
+  exit 0 means time ran out, so `kill -KILL 0`; otherwise reap the wrapper.
+  Lessons behind each part:
+  - Killing only the child's PID is not enough: a shim's own children keep a
+    `$(...)` pipe open. The group kill reaches them.
+  - A watchdog outside the group dies with its caller when the PreToolUse
+    wrapper SIGKILLs its group, leaving the child running forever.
+  - Do not cancel a watchdog with a trapped signal: a host may start hooks
+    with TERM ignored, which a non-interactive bash cannot trap again. Keep
+    every process the leader's own child, so all are reaped: a killed,
+    reparented watchdog leaves a zombie where PID 1 never reaps.
+  - The group is a background group. If the hook has a controlling terminal
+    and any member touches it, SIGTTIN/SIGTTOU stops the whole group, timer
+    included. Run `trap '' TTIN TTOU TSTP` in the leader before forking
+    (children inherit the ignore, so a terminal read fails with EIO).
+  - A relative PATH entry runs a project file as the timer, and a timer that
+    returns at once kills a valid child.
+  - Send the function's stderr to `/dev/null`: bash prints `Killed: 9`, and
+    now and then a harmless `setpgid` race message.
+  Test under `pty.fork()`, with a launcher that ignores TERM, and with a
+  child that sends `kill -TTIN 0`. See `mycelium__run_bounded_probe` in
+  `skills/core/hooks/mycelium-python.sh`.
 - An endpoint scanner can hold a newly created executable for most of a
   second on its first exec, and longer under load. A timing test with a fake
   interpreter should run the fake once before the timed call.
