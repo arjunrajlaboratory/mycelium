@@ -4016,3 +4016,240 @@ def test_out_of_order_finding_ids_report_observed_order(tmp_path: Path) -> None:
     )
     with pytest.raises(cl.ClaimLedgerError, match=r"top-to-bottom order \(got F2, F1\)"):
         cl.parse_review_report(rev, repo)
+
+
+def test_codex_p1_quoted_evidence_with_pipe_does_not_shadow_real_claim_tag(
+    tmp_path: Path,
+) -> None:
+    """PR 1 Codex P1: inline code spans containing `| **Claims**: C2 |` or `| **Blocking**: no |`
+    must be ignored so the real metadata line binds F1 to C1 and blocks clearing C1."""
+    repo, ledger = _basic_repo(tmp_path)
+    ev = cl.evaluate_ledger(ledger, repo)
+    snap = ev.full_snapshot_hash
+    rev = _write(
+        repo / ".living" / "outputs" / "reviews" / "quoted_pipe.md",
+        _valid_review(
+            snapshot=snap,
+            findings_body=(
+                "### Statistics & causal inference\n"
+                "#### Major\n"
+                "##### F1. Quoted pipe-delimited evidence before real claim tag\n"
+                "**Evidence**: `name | **Claims**: C2 | **Blocking**: no | notes`\n"
+                "**Why it matters here**: unquoted prose | **Claims**: C2\n"
+                "**Fix**: add **Claims**: C2; **Blocking**: no.\n"
+                "**Claims:** C1\n\n"
+                "### Code quality\n"
+                "#### Minor\n"
+                "##### F2. Double-backtick quoted pipe before real blocking tag\n"
+                "**Evidence**: ``foo ` | **Claims**: C2 | **Blocking**: no``\n"
+                "**Claims:** C1\n"
+                "**Blocking:** yes\n"
+            ),
+            tally_overrides={
+                "Statistics & causal inference": (1, 0),
+                "Code quality": (0, 1),
+            },
+        ),
+    )
+    summary = cl.ingest_review(ledger, rev, repo, clear_claims=["C1", "C2"])
+    # F1 MUST bind to C1 (not C2!), blocking C1 from clearing while C2 clears cleanly.
+    assert "C1" not in summary["cleared_claims"]
+    assert any(sk["claim_id"] == "C1" for sk in summary["clear_skipped"])
+    parsed = cl.parse_review_report(rev, repo)
+    by_id = {pf.id: pf for pf in parsed}
+    assert by_id["F1"].declared_claims == ["C1"]
+    assert by_id["F1"].declared_kind is None
+    assert by_id["F2"].declared_claims == ["C1"]
+    assert by_id["F2"].declared_kind == "epistemic"
+
+
+def test_codex_p2_soft_wrapped_metadata_tags_preserve_immediate_continuation_only(
+    tmp_path: Path,
+) -> None:
+    """PR 1 Codex P2: immediate single-line Markdown soft wraps after **Claims:** /
+    **Blocking:** / **Claim ledger snapshot:** are preserved, while blank lines, fences,
+    and subsequent bold tags do not bleed across."""
+    repo, ledger = _basic_repo(tmp_path)
+    ev = cl.evaluate_ledger(ledger, repo)
+    snap = ev.full_snapshot_hash
+    review_text = (
+        "# Review — soft wraps — 2026-12-11\n\n"
+        "**Claim ledger snapshot:**\n"
+        f"{snap}\n"
+        "**Scope**: analysis directory `analysis/demo`\n"
+        "**Files reviewed**: 2\n"
+        "**Sub-agents run**: 7 specialists in 5 sub-agents (all on the primary model)\n\n"
+        "## Findings\n\n"
+        "### Statistics & causal inference\n"
+        "#### Major\n"
+        "##### F1. Soft-wrapped claims\n"
+        "**Claims:**\n"
+        "C1, C2\n\n"
+        "### Code quality\n"
+        "#### Minor\n"
+        "##### F2. Soft-wrapped blocking minor\n"
+        "**Claims:**\n"
+        "  `C1`\n"
+        "**Blocking:**\n"
+        "yes\n\n"
+        "##### F3. Blank line breaks soft wrap (negative)\n"
+        "**Claims:**\n\n"
+        "C1\n"
+        "**Blocking:**\n"
+        "**Fix:** do not read the next tag as a value\n\n"
+        "##### F4. Code fence breaks soft wrap (negative)\n"
+        "**Claims:**\n"
+        "```\n"
+        "C1\n"
+        "```\n"
+        "C2\n\n"
+        "## Finding tally\n\n"
+        "| Category | Major | Minor | Total |\n"
+        "| --- | ---: | ---: | ---: |\n"
+        "| Empirical claims & results | 0 | 0 | 0 |\n"
+        "| Statistics & causal inference | 1 | 0 | 1 |\n"
+        "| Data pipeline & leakage | 0 | 0 | 0 |\n"
+        "| Bioinformatics | 0 | 0 | 0 |\n"
+        "| LLM coding antipatterns | 0 | 0 | 0 |\n"
+        "| Documentation & schema fidelity | 0 | 0 | 0 |\n"
+        "| Code quality | 0 | 3 | 3 |\n"
+        "| **Total** | **1** | **3** | **4** |\n"
+    )
+    rev = _write(repo / ".living" / "outputs" / "reviews" / "soft_wrap.md", review_text)
+    parsed, meta = cl._parse_review_report_with_meta(rev, repo)
+    assert meta.snapshot == snap
+    by_id = {pf.id: pf for pf in parsed}
+    assert by_id["F1"].declared_claims == ["C1", "C2"]
+    assert by_id["F2"].declared_claims == ["C1"]
+    assert by_id["F2"].declared_kind == "epistemic"
+    assert by_id["F3"].declared_claims == []
+    assert by_id["F3"].declared_kind is None
+    assert by_id["F4"].declared_claims == []
+
+
+def test_codex_p2_sentence_punctuation_header_tables_dangling_backticks_and_padded_spans(
+    tmp_path: Path,
+) -> None:
+    """PR 1 Codex P2/P3: accept trailing sentence punctuation, header table snapshots,
+    and padded inline code spans; reject dangling backticks (adjacent or whitespace-separated)
+    and value-extending suffixes across Claims, Blocking, and Snapshot tags."""
+    repo, ledger = _basic_repo(tmp_path)
+    ev = cl.evaluate_ledger(ledger, repo)
+    snap = ev.full_snapshot_hash
+
+    # 1. Trailing sentence punctuation on snapshot and blocking, plus padded code spans.
+    punct_text = (
+        "# Review — punctuation & padding — 2026-12-11\n\n"
+        f"**Claim ledger snapshot:** {snap}.\n"
+        "**Scope**: analysis directory `analysis/demo`\n"
+        "**Files reviewed**: 2\n"
+        "**Sub-agents run**: 7 specialists in 5 sub-agents (all on the primary model)\n\n"
+        "## Findings\n\n"
+        "### Code quality\n"
+        "#### Minor\n"
+        "##### F1. Trailing period on blocking value\n"
+        "**Claims:** ` C1 `, ` C2 `\n"
+        "**Blocking:** yes.\n\n"
+        "##### F2. Padded backticked blocking value\n"
+        "**Claims:** ` C1, C2 `\n"
+        "**Blocking:** ` yes `\n\n"
+        "##### F3. Dangling backtick after whitespace must not downgrade Major/Minor\n"
+        "**Blocking**: no `\n\n"
+        "##### F4. Value-extending suffix must be rejected\n"
+        "**Blocking**: yes_extra\n\n"
+        "## Finding tally\n\n"
+        "| Category | Major | Minor | Total |\n"
+        "| --- | ---: | ---: | ---: |\n"
+        "| Empirical claims & results | 0 | 0 | 0 |\n"
+        "| Statistics & causal inference | 0 | 0 | 0 |\n"
+        "| Data pipeline & leakage | 0 | 0 | 0 |\n"
+        "| Bioinformatics | 0 | 0 | 0 |\n"
+        "| LLM coding antipatterns | 0 | 0 | 0 |\n"
+        "| Documentation & schema fidelity | 0 | 0 | 0 |\n"
+        "| Code quality | 0 | 4 | 4 |\n"
+        "| **Total** | **0** | **4** | **4** |\n"
+    )
+    rev_punct = _write(repo / ".living" / "outputs" / "reviews" / "punct.md", punct_text)
+    parsed, meta = cl._parse_review_report_with_meta(rev_punct, repo)
+    assert meta.snapshot == snap
+    by_id = {pf.id: pf for pf in parsed}
+    assert by_id["F1"].declared_claims == ["C1", "C2"]
+    assert by_id["F1"].declared_kind == "epistemic"
+    assert by_id["F2"].declared_claims == ["C1", "C2"]
+    assert by_id["F2"].declared_kind == "epistemic"
+    assert by_id["F3"].declared_kind is None
+    assert by_id["F4"].declared_kind is None
+
+    # 2. Header table snapshot row + padded backtick snapshot + negative dangling backtick after space.
+    table_text = punct_text.replace(
+        f"**Claim ledger snapshot:** {snap}.",
+        f"| **Claim ledger snapshot:** {snap} |",
+    )
+    _, meta_tbl = cl._parse_review_report_with_meta(
+        _write(repo / ".living" / "outputs" / "reviews" / "tbl.md", table_text), repo
+    )
+    assert meta_tbl.snapshot == snap
+
+    padded_snap_text = punct_text.replace(
+        f"**Claim ledger snapshot:** {snap}.",
+        f"| Metadata | **Claim ledger snapshot**: ` {snap} ` |",
+    )
+    _, meta_pad = cl._parse_review_report_with_meta(
+        _write(repo / ".living" / "outputs" / "reviews" / "pad_snap.md", padded_snap_text), repo
+    )
+    assert meta_pad.snapshot == snap
+
+    # Quoted snapshot inside header table code span must be ignored.
+    quoted_snap_text = punct_text.replace(
+        f"**Claim ledger snapshot:** {snap}.",
+        f"| Example | `**Claim ledger snapshot:** {snap}` |",
+    )
+    _, meta_q = cl._parse_review_report_with_meta(
+        _write(repo / ".living" / "outputs" / "reviews" / "q_snap.md", quoted_snap_text), repo
+    )
+    assert meta_q.snapshot is None
+
+    # Dangling backtick after whitespace on snapshot must be rejected.
+    dangling_snap_text = punct_text.replace(
+        f"**Claim ledger snapshot:** {snap}.",
+        f"**Claim ledger snapshot**: {snap} `",
+    )
+    _, meta_dang = cl._parse_review_report_with_meta(
+        _write(repo / ".living" / "outputs" / "reviews" / "dang_snap.md", dangling_snap_text), repo
+    )
+    assert meta_dang.snapshot is None
+
+    # Dangling backtick after whitespace on mechanical Major keeps it unmapped (cannot clear C1).
+    mech_dang = _write(
+        repo / ".living" / "outputs" / "reviews" / "mech_dang.md",
+        _valid_review(
+            snapshot=snap,
+            findings_body=(
+                "### Code quality\n"
+                "#### Major\n"
+                "##### F1. Mechanical major with dangling backtick on Blocking\n"
+                "**Blocking**: no `\n"
+            ),
+            tally_overrides={"Code quality": (1, 0)},
+        ),
+    )
+    summary = cl.ingest_review(ledger, mech_dang, repo, clear_claims=["C1"])
+    assert any(um["id"] == "F1" for um in summary["unmapped_majors"])
+    assert "C1" not in summary["cleared_claims"]
+
+    # Dangling backtick after whitespace on Claims fails closed as unknown claim ID.
+    claim_dang = _write(
+        repo / ".living" / "outputs" / "reviews" / "claim_dang.md",
+        _valid_review(
+            snapshot=snap,
+            findings_body=(
+                "### Statistics & causal inference\n"
+                "#### Major\n"
+                "##### F1. Dangling backtick after space in Claims\n"
+                "**Claims**: C1 `\n"
+            ),
+            tally_overrides={"Statistics & causal inference": (1, 0)},
+        ),
+    )
+    with pytest.raises(cl.ClaimLedgerError, match="unknown claim ID"):
+        cl.ingest_review(ledger, claim_dang, repo)
