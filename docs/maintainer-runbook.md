@@ -51,6 +51,12 @@ something new and durable, add it here in the same PR.
   Test under `pty.fork()`, with a launcher that ignores TERM, and with a
   child that sends `kill -TTIN 0`. See `mycelium__run_bounded_probe` in
   `skills/core/hooks/mycelium-python.sh`.
+- `subprocess.run(..., timeout=...)` kills only the process it started. A
+  test whose subject makes its own process groups (the Python probe) leaves
+  them behind when it hangs, stopped for hours if the group was stopped.
+  `test_antigravity_auto_host.py` checks after every test for processes that
+  name the test's `tmp_path`, kills their groups (SIGCONT, then SIGKILL) and
+  fails the test; do the same in a new module that spawns process groups.
 - An endpoint scanner can hold a newly created executable for most of a
   second on its first exec, and longer under load. A timing test with a fake
   interpreter should run the fake once before the timed call.
