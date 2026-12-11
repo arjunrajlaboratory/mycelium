@@ -4104,6 +4104,26 @@ def _scope_targets_ledger_analysis(
     )
 
 
+def _normalize_repo_relpath(raw: str) -> str | None:
+    """Normalize a clean repo-relative POSIX path, rejecting absolute or escaping paths."""
+    cleaned = raw.strip()
+    if not cleaned or "\x00" in cleaned or "\\" in cleaned or cleaned.startswith("/"):
+        return None
+    if len(cleaned) >= 2 and cleaned[1] == ":" and cleaned[0].isalpha():
+        return None
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    if not cleaned:
+        return None
+    parts = cleaned.split("/")
+    if any(part == ".." for part in parts):
+        return None
+    norm = posixpath.normpath(cleaned)
+    if norm in ("", ".", "..") or norm.startswith(("/", "../")):
+        return None
+    return norm
+
+
 def _extract_scope_focus_claims(
     scope: str | None,
     ledger: ClaimLedger,
@@ -4115,17 +4135,16 @@ def _extract_scope_focus_claims(
     path_to_claims: dict[str, set[str]] = defaultdict(set)
     for c in ledger.claims:
         for rel in (*c.scripts, *c.tables, *c.checks, *c.value_files):
-            norm = posixpath.normpath(rel.strip().lstrip("./"))
-            path_to_claims[norm].add(c.id)
+            norm = _normalize_repo_relpath(rel)
+            if norm is not None:
+                path_to_claims[norm].add(c.id)
     if sidecar is not None:
         if sidecar.scope.kind != "scoped":
             return None
-        if not sidecar.scope.focus_claims and not sidecar.scope.focus_paths:
-            return None
         out_sc: set[str] = {cid for cid in sidecar.scope.focus_claims if cid in known_ids}
         for rel_p in sidecar.scope.focus_paths:
-            norm = posixpath.normpath(rel_p.strip().lstrip("./"))
-            if norm in path_to_claims:
+            norm = _normalize_repo_relpath(rel_p)
+            if norm is not None and norm in path_to_claims:
                 out_sc |= path_to_claims[norm]
         if sidecar.scope.cleared_claims:
             out_sc -= set(sidecar.scope.cleared_claims)
@@ -4147,8 +4166,8 @@ def _extract_scope_focus_claims(
         elif clean in known_ids:
             out.add(clean)
         else:
-            norm = posixpath.normpath(clean.lstrip("./"))
-            if norm in path_to_claims:
+            norm = _normalize_repo_relpath(clean)
+            if norm is not None and norm in path_to_claims:
                 out |= path_to_claims[norm]
     return out
 
@@ -5120,13 +5139,13 @@ def _parse_review_report_with_meta(
     """Validate structure, parse findings, and extract metadata from ``<report>.meta.json`` (preferred)
     or legacy Markdown headers/tags outside code fences."""
     if repo_root is not None:
-        root_abs = Path(os.path.abspath(repo_root))
-        target, _ = _require_contained_regular_file(path, root_abs, "review report")
+        root_abs: Path | None = Path(os.path.abspath(repo_root))
     else:
         root_abs = None
-        target = path
     try:
-        raw_bytes, md_stat = review_report_meta.read_regular_bytes_nofollow(target, label="review report")
+        raw_bytes, md_stat, sidecar_target, sidecar_bytes, sc_stat = (
+            review_report_meta.read_report_and_optional_sidecar_bytes(path, root=root_abs)
+        )
     except review_report_meta.ReviewSidecarError as exc:
         raise ClaimLedgerError(str(exc)) from exc
     md_sha256 = review_report_meta.sha256_bytes(raw_bytes)
@@ -5135,14 +5154,7 @@ def _parse_review_report_with_meta(
     except UnicodeDecodeError as exc:
         raise ClaimLedgerError(f"Invalid UTF-8 in review report {path}: {exc}") from exc
 
-    sidecar_candidate = review_report_meta.sidecar_path_for(target)
-    has_sidecar = os.path.lexists(sidecar_candidate)
-    if has_sidecar and root_abs is not None:
-        sidecar_target, _ = _require_contained_regular_file(
-            sidecar_candidate, root_abs, "review report sidecar"
-        )
-    else:
-        sidecar_target = sidecar_candidate
+    has_sidecar = sidecar_bytes is not None
 
     unclosed = fences.unclosed_fence_line(raw_lines)
     if unclosed is not None:
@@ -5391,12 +5403,15 @@ def _parse_review_report_with_meta(
             f"Invalid review report {path}: unexpected tally rows: {', '.join(unexpected_rows)}"
         )
 
-    required_categories = set(CORE_REVIEW_CATEGORIES)
-    if (
-        "Empirical claims & results" in categories_seen
-        or "Empirical claims & results" in tally
-    ):
-        required_categories.add("Empirical claims & results")
+    if has_sidecar:
+        required_categories = set(EXPECTED_REVIEW_CATEGORIES)
+    else:
+        required_categories = set(CORE_REVIEW_CATEGORIES)
+        if (
+            "Empirical claims & results" in categories_seen
+            or "Empirical claims & results" in tally
+        ):
+            required_categories.add("Empirical claims & results")
     missing_rows = sorted(required_categories - set(tally))
     if missing_rows:
         raise ClaimLedgerError(
@@ -5427,6 +5442,7 @@ def _parse_review_report_with_meta(
     sidecar_sha256: str | None = None
     sidecar_mtime_ns: int | None = None
     if has_sidecar:
+        assert sidecar_bytes is not None and sc_stat is not None
         md_descriptors = [
             review_report_meta.MarkdownFindingDescriptor(
                 id=pf.id, category=pf.category, severity=pf.severity
@@ -5438,8 +5454,9 @@ def _parse_review_report_with_meta(
             for cat in EXPECTED_REVIEW_CATEGORIES
         }
         try:
-            sidecar_meta, sidecar_sha256, sc_stat, _ = review_report_meta.load_and_validate_sidecar(
-                sidecar_target,
+            sidecar_meta, sidecar_sha256, _ = review_report_meta.validate_sidecar_bytes(
+                sidecar_bytes,
+                sidecar_path=sidecar_target,
                 report_sha256=md_sha256,
                 md_findings=md_descriptors,
                 category_counts=cat_totals,
@@ -5456,6 +5473,18 @@ def _parse_review_report_with_meta(
                 "epistemic" if sf.blocking is True else ("hygiene" if sf.blocking is False else None)
             )
             pf.is_boundary = sf.boundary
+            pf.finding_hash = _sha256_text(
+                _canonical_json({
+                    "id": pf.id,
+                    "title": pf.title,
+                    "category": pf.category,
+                    "severity": pf.severity,
+                    "body": pf.body,
+                    "sidecar_claims": list(sf.claims),
+                    "sidecar_blocking": sf.blocking,
+                    "sidecar_boundary": sf.boundary,
+                })
+            )
 
     report_meta = _ReviewReportMeta(
         snapshot=header_snapshot,
@@ -5824,6 +5853,14 @@ def ingest_review(
             ]
             existing_hygiene_by_key.pop(key, None)
 
+    def _detach_stored_links(fid: str) -> None:
+        for old_cid, _ in stored_by_fid.get(fid, []):
+            old_claim = cmap[old_cid]
+            old_claim.findings = [
+                f for f in old_claim.findings
+                if not (f.id == fid and f.review_report == rev_rel)
+            ]
+
     for pf in parsed:
         stored_links = stored_by_fid.get(pf.id, [])
         has_explicit_stored = any(f.explicit_bind for _, f in stored_links)
@@ -5859,14 +5896,20 @@ def ingest_review(
             target_claims = [c for c in _resolve_inline_claims(pf) if c in cmap]
             if kind == "epistemic" and not target_claims:
                 _drop_hygiene_todo(pf.id)
+                if stored_links:
+                    _detach_stored_links(pf.id)
                 _record_unmapped(pf)
                 continue
             target_specs = [(cid, kind, None) for cid in target_claims]
             reconcile_superseded = True
-        elif stored_links:
+        elif stored_links and report_meta.sidecar is None:
             target_specs = [(cid, f.kind, f.refutes_assumption) for cid, f in stored_links]
             kind = stored_links[0][1].kind
         else:
+            if stored_links and report_meta.sidecar is not None:
+                # Sidecar explicitly cleared claims/blocking without an explicit --bind override;
+                # detach stale auto-derived links instead of silently reusing them.
+                _detach_stored_links(pf.id)
             prev_h = existing_hygiene_by_key.get((rev_rel, pf.id))
             same_hash = prev_h is not None and prev_h.get("finding_hash") == pf.finding_hash
             if same_hash and requires_epistemic_hygiene_waiver(pf.severity, pf.category):
@@ -6134,9 +6177,34 @@ def ingest_review(
             return f"stale_review:artifact_modified_after_review:{','.join(newer_artifacts)}"
         return None
 
+    sidecar_scope_err_all: str | None = None
+    sidecar_focus_cids: set[str] | None = None
+    if report_meta.sidecar is not None:
+        if report_meta.sidecar.scope.kind == "diff":
+            sidecar_scope_err_all = "out_of_scope:incremental_diff_scope"
+        elif not _scope_targets_ledger_analysis(
+            report_meta.scope, ledger.analysis, sidecar=report_meta.sidecar
+        ):
+            sidecar_scope_err_all = "out_of_scope:wrong_analysis"
+        elif report_meta.sidecar.scope.kind == "scoped":
+            sidecar_focus_cids = _extract_scope_focus_claims(
+                report_meta.scope, ledger, set(ev_cur.topo_order), sidecar=report_meta.sidecar
+            )
+
+    def _sidecar_claim_scope_error(cid: str) -> str | None:
+        if sidecar_scope_err_all is not None:
+            return sidecar_scope_err_all
+        if sidecar_focus_cids is not None and cid not in sidecar_focus_cids:
+            return "out_of_scope:not_in_focus"
+        return None
+
     prior_clear_state: dict[str, tuple[str | None, str | None, str | None, str | None]] = {}
     for cid in ev_cur.topo_order:
         if cid not in clear_set:
+            continue
+        scope_err = _sidecar_claim_scope_error(cid)
+        if scope_err is not None:
+            clear_skipped.append({"claim_id": cid, "reason": scope_err})
             continue
         if cleared_now:
             # Evict cached value-file digests so each clear-loop re-evaluation reads live
@@ -6270,11 +6338,13 @@ def ingest_review(
             )
 
     if prior_review is None:
-        # Pin every claim whose evidence this review verifiably saw, not only the --clear
-        # list, so a later re-ingest of the same review can clear a claim once its
-        # blockers are resolved (e.g. accept-assumption + resolve --status accepted_contingent).
+        # Pin every claim whose evidence this review verifiably saw (within scope when a sidecar
+        # defines exact scope), not only the --clear list, so a later re-ingest of the same review
+        # can clear a claim once its blockers are resolved.
         for cid in ev_final.topo_order:
             if cid in verified_evidence or cid in raced_or_tainted:
+                continue
+            if _sidecar_claim_scope_error(cid) is not None:
                 continue
             cev_pin = ev_final.claims[cid]
             if _evidence_passes_snapshot_and_mtime(cid, cev_pin, cmap[cid]) is None:
@@ -6346,12 +6416,31 @@ def ingest_review(
             covered_now = set(cleared_now)
             for att in attached:
                 pf_att = parsed_by_id.get(att["finding_id"])
-                if pf_att is not None and (pf_att.is_boundary or pf_att.title.lower().startswith("boundary:")):
+                is_bnd = (
+                    pf_att.is_boundary
+                    if report_meta.sidecar is not None
+                    else pf_att.title.lower().startswith("boundary:")
+                ) if pf_att is not None else False
+                if is_bnd:
                     continue
                 if att["claim_id"] in verified_evidence:
                     covered_now.add(att["claim_id"])
             if report_meta.sidecar is not None and report_meta.sidecar.scope.cleared_claims:
                 covered_now -= set(report_meta.sidecar.scope.cleared_claims)
+
+    if prior_review is None:
+        # Supersede any prior ingested_reviews records for this same report path so editing a
+        # review or correcting its sidecar (e.g. subagents -> inline) cannot leave ghost credit.
+        stale_keys = [
+            h for h, rec in ledger.ingested_reviews.items()
+            if h != rev_hash and rec.get("report") == rev_rel
+        ]
+        for stale_h in stale_keys:
+            ledger.ingested_reviews.pop(stale_h, None)
+        if not full_recorded and ledger.last_full_review_report == rev_rel:
+            ledger.last_full_review_at = None
+            ledger.last_full_review_report = None
+            ledger.last_full_review_hash = None
 
     if prior_review is None and (verified_evidence or full_recorded):
         pinned_cids = (

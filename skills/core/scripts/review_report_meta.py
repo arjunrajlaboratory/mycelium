@@ -11,9 +11,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import posixpath
 import re
+import secrets
 import stat
-import tempfile
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -23,6 +25,8 @@ MAX_SIDECAR_BYTES = 2 * 1024 * 1024  # 2 MiB hard cap
 
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _FINDING_ID_RE = re.compile(r"^F([1-9]\d*)$")
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_DARWIN_ROOT_SYMLINKS = frozenset({"tmp", "var", "etc"})
 
 EXPECTED_REVIEW_CATEGORIES = frozenset({
     "Statistics & causal inference",
@@ -153,26 +157,186 @@ def sha256_bytes(data: bytes) -> str:
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
-def read_regular_bytes_nofollow(
-    path: Path, *, label: str = "file", max_bytes: int | None = None
+def _dir_open_flags(*, nofollow: bool = True) -> int:
+    flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        flags |= os.O_DIRECTORY
+    if nofollow and hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    return flags
+
+
+def _is_darwin_root_symlink(prefix: Path) -> bool:
+    """Return True iff *prefix* is a canonical macOS depth-1 OS symlink (/tmp, /var, /etc -> private/*)."""
+    if sys.platform != "darwin":
+        return False
+    parts = prefix.parts
+    if len(parts) != 2 or parts[0] != "/" or parts[1] not in _DARWIN_ROOT_SYMLINKS:
+        return False
+    try:
+        return os.readlink(str(prefix)) == f"private/{parts[1]}"
+    except OSError:
+        return False
+
+
+def _verify_ancestors_no_symlinks(parent: Path, *, display_path: Path, label: str) -> os.stat_result:
+    """Verify every directory component of *parent* via lstat without requiring O_RDONLY on system roots."""
+    parts = parent.parts
+    if not parts:
+        raise ReviewSidecarError(f"{label} parent directory is empty for {display_path}")
+    if parent.is_absolute():
+        cur = Path(parts[0])
+        rest = parts[1:]
+    else:
+        cur = Path(".")
+        rest = parts
+    last_st: os.stat_result | None = None
+    for part in rest:
+        if part == ".":
+            continue
+        cur = cur / part
+        if part == "..":
+            try:
+                last_st = os.lstat(cur)
+            except OSError as exc:
+                raise ReviewSidecarError(
+                    f"Cannot stat {label} ancestor {cur} for {display_path}: {exc}"
+                ) from exc
+            continue
+        try:
+            st = os.lstat(cur)
+        except OSError as exc:
+            raise ReviewSidecarError(
+                f"Cannot stat {label} ancestor {cur} for {display_path}: {exc}"
+            ) from exc
+        if stat.S_ISLNK(st.st_mode):
+            if _is_darwin_root_symlink(cur):
+                continue
+            raise ReviewSidecarError(
+                f"{label} traverses symlinked directory {cur} in {display_path}"
+            )
+        if not stat.S_ISDIR(st.st_mode):
+            raise ReviewSidecarError(
+                f"{label} traverses non-directory ancestor {cur} in {display_path}"
+            )
+        last_st = st
+    if last_st is None:
+        try:
+            last_st = os.lstat(cur)
+        except OSError as exc:
+            raise ReviewSidecarError(
+                f"Cannot stat {label} parent {cur} for {display_path}: {exc}"
+            ) from exc
+        if stat.S_ISLNK(last_st.st_mode) or not stat.S_ISDIR(last_st.st_mode):
+            raise ReviewSidecarError(
+                f"{label} parent {cur} is not a real directory for {display_path}"
+            )
+    return last_st
+
+
+def _open_parent_and_name_nofollow(
+    path: Path, *, root: Path | None = None, label: str = "file"
+) -> tuple[int, str]:
+    """Open *path*'s parent directory without following directory symlinks.
+
+    When *root* is supplied, enforces lexical containment inside *root* and walks every
+    directory component below *root* with ``O_DIRECTORY | O_NOFOLLOW`` via ``dir_fd``.
+    When *root* is ``None``, verifies every ancestor via ``lstat`` (compatible with sandboxes
+    and ``0711`` traverse-only system roots), opens the parent with ``O_DIRECTORY | O_NOFOLLOW``,
+    and re-verifies ancestor non-symlink identity against ``fstat(parent_fd)``.
+    """
+    raw_str = str(path)
+    if "\x00" in raw_str:
+        raise ReviewSidecarError(f"{label} path contains NUL byte")
+    if root is not None and "\x00" in str(root):
+        raise ReviewSidecarError(f"{label} root path contains NUL byte")
+
+    dir_nf = _dir_open_flags(nofollow=True)
+    dir_plain = _dir_open_flags(nofollow=False)
+
+    if root is not None:
+        root_abs = Path(os.path.abspath(root))
+        target = Path(os.path.abspath(path if path.is_absolute() else root_abs / path))
+        try:
+            rel = target.relative_to(root_abs)
+        except ValueError as exc:
+            raise ReviewSidecarError(f"{label} escapes repository root: {path}") from exc
+        if not rel.parts:
+            raise ReviewSidecarError(f"{label} {path} is not a regular file")
+        try:
+            cur_fd = os.open(str(root_abs), dir_plain)
+        except OSError as exc:
+            raise ReviewSidecarError(f"Cannot safely open {label} root {root_abs}: {exc}") from exc
+        try:
+            for part in rel.parts[:-1]:
+                try:
+                    next_fd = os.open(part, dir_nf, dir_fd=cur_fd)
+                except OSError as exc:
+                    raise ReviewSidecarError(
+                        f"{label} traverses unsafe or symlinked directory {part!r} in {path}: {exc}"
+                    ) from exc
+                os.close(cur_fd)
+                cur_fd = next_fd
+            return cur_fd, rel.parts[-1]
+        except Exception:
+            os.close(cur_fd)
+            raise
+
+    raw_path = Path(path)
+    parts = raw_path.parts
+    if not parts:
+        raise ReviewSidecarError(f"{label} {path} is empty")
+    leaf = parts[-1]
+    if leaf in ("", ".", "..", os.sep, "/"):
+        raise ReviewSidecarError(f"{label} {path} is not a regular file")
+
+    parent = raw_path.parent
+    _verify_ancestors_no_symlinks(parent, display_path=path, label=label)
+    try:
+        parent_fd = os.open(str(parent), dir_nf)
+    except OSError as exc:
+        raise ReviewSidecarError(
+            f"Cannot safely open {label} parent directory {parent}: {exc}"
+        ) from exc
+    try:
+        fd_st = os.fstat(parent_fd)
+        if not stat.S_ISDIR(fd_st.st_mode):
+            raise ReviewSidecarError(f"{label} parent {parent} is not a directory")
+        recheck_st = _verify_ancestors_no_symlinks(parent, display_path=path, label=label)
+        if (fd_st.st_dev, fd_st.st_ino) != (recheck_st.st_dev, recheck_st.st_ino):
+            raise ReviewSidecarError(
+                f"{label} parent directory {parent} changed concurrently during open"
+            )
+        return parent_fd, leaf
+    except Exception:
+        os.close(parent_fd)
+        raise
+
+
+def _read_regular_from_dirfd(
+    parent_fd: int,
+    name: str,
+    *,
+    display_path: Path,
+    label: str = "file",
+    max_bytes: int | None = None,
 ) -> tuple[bytes, os.stat_result]:
-    """Read a regular file without following symlinks and return ``(bytes, fstat)``."""
     flags = os.O_RDONLY
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     if hasattr(os, "O_NONBLOCK"):
         flags |= os.O_NONBLOCK
     try:
-        fd = os.open(str(path), flags)
+        fd = os.open(name, flags, dir_fd=parent_fd)
     except OSError as exc:
-        raise ReviewSidecarError(f"Cannot safely open {label} {path}: {exc}") from exc
+        raise ReviewSidecarError(f"Cannot safely open {label} {display_path}: {exc}") from exc
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            raise ReviewSidecarError(f"{label} {path} is not a regular file")
+            raise ReviewSidecarError(f"{label} {display_path} is not a regular file")
         if max_bytes is not None and st.st_size > max_bytes:
             raise ReviewSidecarError(
-                f"{label} {path} exceeds maximum size ({st.st_size} > {max_bytes} bytes)"
+                f"{label} {display_path} exceeds maximum size ({st.st_size} > {max_bytes} bytes)"
             )
         chunks: list[bytes] = []
         total = 0
@@ -183,7 +347,7 @@ def read_regular_bytes_nofollow(
             total += len(chunk)
             if max_bytes is not None and total > max_bytes:
                 raise ReviewSidecarError(
-                    f"{label} {path} exceeds maximum size (> {max_bytes} bytes)"
+                    f"{label} {display_path} exceeds maximum size (> {max_bytes} bytes)"
                 )
             chunks.append(chunk)
         return b"".join(chunks), st
@@ -191,9 +355,32 @@ def read_regular_bytes_nofollow(
         os.close(fd)
 
 
+def read_regular_bytes_nofollow(
+    path: Path,
+    *,
+    label: str = "file",
+    max_bytes: int | None = None,
+    root: Path | None = None,
+) -> tuple[bytes, os.stat_result]:
+    """Read a regular file without following any directory or file symlinks."""
+    parent_fd, name = _open_parent_and_name_nofollow(path, root=root, label=label)
+    try:
+        return _read_regular_from_dirfd(
+            parent_fd, name, display_path=path, label=label, max_bytes=max_bytes
+        )
+    finally:
+        os.close(parent_fd)
+
+
+def _has_lone_surrogate(text: str) -> bool:
+    return any(0xD800 <= ord(ch) <= 0xDFFF for ch in text)
+
+
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key, val in pairs:
+        if _has_lone_surrogate(key):
+            raise ReviewSidecarError("JSON object key contains invalid lone UTF-16 surrogate")
         if key in out:
             raise ReviewSidecarError(f"Duplicate JSON object key {key!r}")
         out[key] = val
@@ -204,8 +391,35 @@ def _reject_json_constant(token: str) -> Any:
     raise ReviewSidecarError(f"Invalid JSON constant {token!r}")
 
 
+_MAX_JSON_DEPTH = 64
+
+
+def _reject_surrogates_and_depth_iterative(root_obj: Any, source: Path | str) -> None:
+    """Iteratively reject excessive nesting depth and lone UTF-16 surrogates in decoded JSON."""
+    stack: list[tuple[Any, int]] = [(root_obj, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        if depth > _MAX_JSON_DEPTH:
+            raise ReviewSidecarError(
+                f"Invalid JSON in {source}: nesting depth exceeded (> {_MAX_JSON_DEPTH})"
+            )
+        if isinstance(cur, str):
+            if _has_lone_surrogate(cur):
+                raise ReviewSidecarError(
+                    f"Invalid JSON in {source}: string contains lone UTF-16 surrogate"
+                )
+        elif isinstance(cur, dict):
+            next_depth = depth + 1
+            for val in cur.values():
+                stack.append((val, next_depth))
+        elif isinstance(cur, list):
+            next_depth = depth + 1
+            for item in cur:
+                stack.append((item, next_depth))
+
+
 def parse_strict_json_bytes(raw: bytes, *, source: Path | str = "sidecar") -> dict[str, Any]:
-    """Decode UTF-8 and parse a strict JSON object rejecting duplicate keys and NaN/Infinity."""
+    """Decode UTF-8 and parse a strict JSON object rejecting duplicate keys, surrogates, and NaN/Infinity."""
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -218,10 +432,13 @@ def parse_strict_json_bytes(raw: bytes, *, source: Path | str = "sidecar") -> di
         )
     except ReviewSidecarError:
         raise
+    except RecursionError as exc:
+        raise ReviewSidecarError(f"Invalid JSON in {source}: nesting depth exceeded") from exc
     except (json.JSONDecodeError, ValueError) as exc:
         raise ReviewSidecarError(f"Invalid JSON in {source}: {exc}") from exc
     if not isinstance(parsed, dict):
         raise ReviewSidecarError(f"Review sidecar {source} must be a JSON object")
+    _reject_surrogates_and_depth_iterative(parsed, source)
     return parsed
 
 
@@ -230,7 +447,28 @@ def _is_exact_int(val: Any) -> bool:
 
 
 def _is_clean_str(val: Any) -> bool:
-    return isinstance(val, str) and bool(val) and val == val.strip()
+    return (
+        isinstance(val, str)
+        and bool(val)
+        and val == val.strip()
+        and "\x00" not in val
+        and not _has_lone_surrogate(val)
+    )
+
+
+def _is_safe_repo_relpath(path_str: str) -> bool:
+    """Return True iff *path_str* is a clean, non-escaping POSIX repo-relative path."""
+    if not _is_clean_str(path_str):
+        return False
+    if path_str.startswith("/") or "\\" in path_str or _WINDOWS_DRIVE_RE.match(path_str):
+        return False
+    parts = path_str.split("/")
+    if any(part == ".." for part in parts):
+        return False
+    norm = posixpath.normpath(path_str)
+    if norm in ("", ".", "..") or norm.startswith(("/", "../")):
+        return False
+    return True
 
 
 def _validate_str_list(
@@ -292,12 +530,16 @@ def validate_sidecar_data(
 
     raw_rep_sha = data.get("report_sha256")
     if allow_unsealed:
-        if raw_rep_sha is not None and not (
-            isinstance(raw_rep_sha, str) and _SHA256_RE.fullmatch(raw_rep_sha)
-        ):
-            errors.append(
-                "report_sha256 must be null or 'sha256:<64 lowercase hex>' before sealing"
-            )
+        if raw_rep_sha is not None:
+            if not (isinstance(raw_rep_sha, str) and _SHA256_RE.fullmatch(raw_rep_sha)):
+                errors.append(
+                    "report_sha256 must be null or 'sha256:<64 lowercase hex>' before sealing"
+                )
+            elif raw_rep_sha != report_sha256:
+                errors.append(
+                    f"Sidecar is already sealed for a different report digest ({raw_rep_sha} != {report_sha256}); "
+                    "verify sidecar metadata matches the edited report and reset report_sha256 to null before re-sealing"
+                )
     else:
         if not isinstance(raw_rep_sha, str) or not _SHA256_RE.fullmatch(raw_rep_sha):
             errors.append(
@@ -352,6 +594,12 @@ def validate_sidecar_data(
             raw_scope, "cleared_claims", "scope.cleared_claims", errors
         )
         focus_paths = _validate_str_list(raw_scope, "focus_paths", "scope.focus_paths", errors)
+        for i, fp in enumerate(focus_paths):
+            if not _is_safe_repo_relpath(fp):
+                errors.append(
+                    f"scope.focus_paths[{i}] ({fp!r}) must be a clean repo-relative POSIX path "
+                    "without leading '/', backslashes, or '..' segments"
+                )
 
         overlap = sorted(set(focus_claims) & set(cleared_claims))
         if overlap:
@@ -371,6 +619,11 @@ def validate_sidecar_data(
             if focus_claims or cleared_claims or focus_paths:
                 errors.append(
                     "scope.focus_claims, cleared_claims, and focus_paths must be empty for 'whole_analysis'"
+                )
+        elif kind == "scoped":
+            if not focus_claims and not focus_paths:
+                errors.append(
+                    "scope.kind 'scoped' requires at least one entry in scope.focus_claims or scope.focus_paths"
                 )
         if kind:
             scope_meta = ReviewScopeMeta(
@@ -415,9 +668,9 @@ def validate_sidecar_data(
             errors.append(
                 f"dispatch.subagents_used must be 0 when dispatch.mode is {mode!r}"
             )
-        if spec_run >= 0 and sub_used > spec_run:
+        if spec_run == 0 and sub_used > 0:
             errors.append(
-                f"dispatch.subagents_used ({sub_used}) cannot exceed dispatch.specialists_run ({spec_run})"
+                "dispatch.subagents_used must be 0 when dispatch.specialists_run is 0"
             )
 
         self_skipped_pairs: list[tuple[str, str]] = []
@@ -609,18 +862,56 @@ def validate_sidecar_data(
     )
 
 
-def load_and_validate_sidecar(
-    sidecar_path: Path,
+def read_report_and_optional_sidecar_bytes(
+    report_path: Path,
     *,
+    root: Path | None = None,
+) -> tuple[bytes, os.stat_result, Path, bytes | None, os.stat_result | None]:
+    """Read *report_path* and its optional sibling ``.meta.json`` from a single pinned parent dirfd.
+
+    Eliminates parent-directory swap TOCTOU between checking/reading the report and its sidecar.
+    Raises ``ReviewSidecarError`` if either file traverses a symlink or if a present sidecar is
+    a symlink, non-regular file, or exceeds ``MAX_SIDECAR_BYTES``.
+    """
+    sidecar_path = sidecar_path_for(report_path)
+    parent_fd, report_name = _open_parent_and_name_nofollow(
+        report_path, root=root, label="review report"
+    )
+    try:
+        report_bytes, report_stat = _read_regular_from_dirfd(
+            parent_fd, report_name, display_path=report_path, label="review report"
+        )
+        sidecar_name = sidecar_path.name
+        try:
+            os.lstat(sidecar_name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            return report_bytes, report_stat, sidecar_path, None, None
+        except OSError as exc:
+            raise ReviewSidecarError(
+                f"Cannot safely stat review report sidecar {sidecar_path}: {exc}"
+            ) from exc
+        sidecar_bytes, sidecar_stat = _read_regular_from_dirfd(
+            parent_fd,
+            sidecar_name,
+            display_path=sidecar_path,
+            label="review report sidecar",
+            max_bytes=MAX_SIDECAR_BYTES,
+        )
+        return report_bytes, report_stat, sidecar_path, sidecar_bytes, sidecar_stat
+    finally:
+        os.close(parent_fd)
+
+
+def validate_sidecar_bytes(
+    raw_bytes: bytes,
+    *,
+    sidecar_path: Path | str,
     report_sha256: str,
     md_findings: Sequence[MarkdownFindingDescriptor],
     category_counts: Mapping[str, int] | None = None,
     allow_unsealed: bool = False,
-) -> tuple[ReviewSidecarMeta, str, os.stat_result, dict[str, Any]]:
-    """Load, verify, and parse *sidecar_path*, returning ``(meta, sidecar_sha256, stat, raw_dict)``."""
-    raw_bytes, st = read_regular_bytes_nofollow(
-        sidecar_path, label="review report sidecar", max_bytes=MAX_SIDECAR_BYTES
-    )
+) -> tuple[ReviewSidecarMeta, str, dict[str, Any]]:
+    """Parse and validate already-read sidecar bytes, returning ``(meta, sidecar_sha256, raw_dict)``."""
     raw_dict = parse_strict_json_bytes(raw_bytes, source=sidecar_path)
     parsed, errors = validate_sidecar_data(
         raw_dict,
@@ -633,7 +924,31 @@ def load_and_validate_sidecar(
         raise ReviewSidecarError(
             f"Invalid review sidecar {sidecar_path}: " + "; ".join(errors)
         )
-    return parsed, sha256_bytes(raw_bytes), st, raw_dict
+    return parsed, sha256_bytes(raw_bytes), raw_dict
+
+
+def load_and_validate_sidecar(
+    sidecar_path: Path,
+    *,
+    report_sha256: str,
+    md_findings: Sequence[MarkdownFindingDescriptor],
+    category_counts: Mapping[str, int] | None = None,
+    allow_unsealed: bool = False,
+    root: Path | None = None,
+) -> tuple[ReviewSidecarMeta, str, os.stat_result, dict[str, Any]]:
+    """Load, verify, and parse *sidecar_path*, returning ``(meta, sidecar_sha256, stat, raw_dict)``."""
+    raw_bytes, st = read_regular_bytes_nofollow(
+        sidecar_path, label="review report sidecar", max_bytes=MAX_SIDECAR_BYTES, root=root
+    )
+    parsed, sc_sha, raw_dict = validate_sidecar_bytes(
+        raw_bytes,
+        sidecar_path=sidecar_path,
+        report_sha256=report_sha256,
+        md_findings=md_findings,
+        category_counts=category_counts,
+        allow_unsealed=allow_unsealed,
+    )
+    return parsed, sc_sha, st, raw_dict
 
 
 def seal_sidecar_file(
@@ -642,38 +957,84 @@ def seal_sidecar_file(
     report_sha256: str,
     md_findings: Sequence[MarkdownFindingDescriptor],
     category_counts: Mapping[str, int] | None = None,
+    root: Path | None = None,
 ) -> tuple[ReviewSidecarMeta, str]:
     """Validate an unsealed sidecar against *report_sha256* and atomically stamp ``report_sha256``."""
-    parsed, _, st, raw_dict = load_and_validate_sidecar(
-        sidecar_path,
-        report_sha256=report_sha256,
-        md_findings=md_findings,
-        category_counts=category_counts,
-        allow_unsealed=True,
+    parent_fd, name = _open_parent_and_name_nofollow(
+        sidecar_path, root=root, label="review report sidecar"
     )
-    sealed_dict = dict(raw_dict)
-    sealed_dict["report_sha256"] = report_sha256
-    payload = (json.dumps(sealed_dict, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-
-    # Refuse symlinked parent or target before replacing.
-    if sidecar_path.is_symlink():
-        raise ReviewSidecarError(f"Refusing to seal symlinked sidecar {sidecar_path}")
-    parent = sidecar_path.parent
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{sidecar_path.name}.", suffix=".tmp", dir=str(parent))
-    tmp_path = Path(tmp_name)
     try:
-        with os.fdopen(fd, "wb") as handle:
-            os.fchmod(handle.fileno(), stat.S_IMODE(st.st_mode))
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        if sidecar_path.is_symlink():
-            raise ReviewSidecarError(f"Refusing to overwrite symlinked sidecar {sidecar_path}")
-        os.replace(str(tmp_path), str(sidecar_path))
-    except Exception:
+        orig_bytes, st = _read_regular_from_dirfd(
+            parent_fd,
+            name,
+            display_path=sidecar_path,
+            label="review report sidecar",
+            max_bytes=MAX_SIDECAR_BYTES,
+        )
+        raw_dict = parse_strict_json_bytes(orig_bytes, source=sidecar_path)
+        parsed, errors = validate_sidecar_data(
+            raw_dict,
+            report_sha256=report_sha256,
+            md_findings=md_findings,
+            category_counts=category_counts,
+            allow_unsealed=True,
+        )
+        if errors or parsed is None:
+            raise ReviewSidecarError(
+                f"Invalid review sidecar {sidecar_path}: " + "; ".join(errors)
+            )
+        sealed_dict = dict(raw_dict)
+        sealed_dict["report_sha256"] = report_sha256
         try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
-    return parsed, sha256_bytes(payload)
+            payload = (json.dumps(sealed_dict, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        except (UnicodeEncodeError, ValueError, TypeError) as exc:
+            raise ReviewSidecarError(f"Cannot encode sealed sidecar {sidecar_path}: {exc}") from exc
+
+        tmp_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            tmp_flags |= os.O_NOFOLLOW
+        mode = stat.S_IMODE(st.st_mode)
+        tmp_name = ""
+        tmp_fd = -1
+        for _ in range(16):
+            candidate = f".{name}.{secrets.token_hex(8)}.tmp"
+            try:
+                tmp_fd = os.open(candidate, tmp_flags, mode, dir_fd=parent_fd)
+                tmp_name = candidate
+                break
+            except FileExistsError:
+                continue
+        if tmp_fd < 0 or not tmp_name:
+            raise ReviewSidecarError(f"Failed to allocate temp file while sealing {sidecar_path}")
+
+        try:
+            with os.fdopen(tmp_fd, "wb") as handle:
+                os.fchmod(handle.fileno(), mode)
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            cur_bytes, st2 = _read_regular_from_dirfd(
+                parent_fd,
+                name,
+                display_path=sidecar_path,
+                label="review report sidecar",
+                max_bytes=MAX_SIDECAR_BYTES,
+            )
+            if (
+                (st2.st_dev, st2.st_ino, st2.st_size, st2.st_mtime_ns)
+                != (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+                or cur_bytes != orig_bytes
+            ):
+                raise ReviewSidecarError(
+                    f"Review sidecar {sidecar_path} changed concurrently during sealing; re-run --seal-sidecar"
+                )
+            os.replace(tmp_name, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        except Exception:
+            try:
+                os.unlink(tmp_name, dir_fd=parent_fd)
+            except OSError:
+                pass
+            raise
+        return parsed, sha256_bytes(payload)
+    finally:
+        os.close(parent_fd)

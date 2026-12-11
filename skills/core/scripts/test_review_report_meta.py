@@ -279,7 +279,9 @@ def test_cross_field_schema_contradictions_rejected(tmp_path: Path) -> None:
     _, errs7 = rrm.validate_sidecar_data(d7, report_sha256=rep_sha, md_findings=md_f)
     assert any("do not match" in e for e in errs7), errs7
 
-    # 7. specialists_run + self_skipped > 7 and subagents_used > specialists_run rejected.
+    # 7. specialists_run + self_skipped > 7 rejected; subagents_used=8 for 7 specialists ALLOWED
+    #    (e.g. --all-frontier with >6 conclusions splits results-and-claims into Half A + Half B);
+    #    specialists_run=0 with subagents_used>0 rejected.
     d8 = _valid_sidecar_dict(
         report_sha256=rep_sha,
         dispatch={
@@ -292,12 +294,35 @@ def test_cross_field_schema_contradictions_rejected(tmp_path: Path) -> None:
     _, errs8 = rrm.validate_sidecar_data(d8, report_sha256=rep_sha, md_findings=md_f)
     assert any("exceeds total canonical specialists" in e for e in errs8), errs8
 
-    d9 = _valid_sidecar_dict(
+    d9_ok = _valid_sidecar_dict(
         report_sha256=rep_sha,
-        dispatch={"mode": "subagents", "specialists_run": 2, "subagents_used": 5},
+        dispatch={"mode": "subagents", "specialists_run": 7, "subagents_used": 8},
     )
-    _, errs9 = rrm.validate_sidecar_data(d9, report_sha256=rep_sha, md_findings=md_f)
-    assert any("cannot exceed dispatch.specialists_run" in e for e in errs9), errs9
+    parsed9, errs9 = rrm.validate_sidecar_data(d9_ok, report_sha256=rep_sha, md_findings=md_f)
+    assert errs9 == [] and parsed9 is not None and parsed9.dispatch.subagents_used == 8
+
+    d9_bad = _valid_sidecar_dict(
+        report_sha256=rep_sha,
+        dispatch={"mode": "subagents", "specialists_run": 0, "subagents_used": 1},
+    )
+    _, errs9_bad = rrm.validate_sidecar_data(d9_bad, report_sha256=rep_sha, md_findings=md_f)
+    assert any("specialists_run is 0" in e for e in errs9_bad), errs9_bad
+
+    # 8. scoped without focus_claims or focus_paths rejected; escaping focus_paths rejected.
+    d10 = _valid_sidecar_dict(
+        report_sha256=rep_sha,
+        scope={"kind": "scoped", "analysis": "demo", "focus_claims": [], "focus_paths": []},
+    )
+    _, errs10 = rrm.validate_sidecar_data(d10, report_sha256=rep_sha, md_findings=md_f)
+    assert any("requires at least one entry" in e for e in errs10), errs10
+
+    for bad_path in ("../analysis/demo/run.py", "/etc/passwd", "analysis\\demo\\run.py", "."):
+        d_fp = _valid_sidecar_dict(
+            report_sha256=rep_sha,
+            scope={"kind": "scoped", "analysis": "demo", "focus_paths": [bad_path]},
+        )
+        _, errs_fp = rrm.validate_sidecar_data(d_fp, report_sha256=rep_sha, md_findings=md_f)
+        assert any("focus_paths" in e for e in errs_fp), (bad_path, errs_fp)
 
 
 def test_symlinked_or_missing_required_sidecar_fails_closed(tmp_path: Path) -> None:
@@ -320,3 +345,64 @@ def test_symlinked_or_missing_required_sidecar_fails_closed(tmp_path: Path) -> N
     assert sym_errs, "symlinked sidecar must be rejected"
     _, seal_errs = vrr.seal_report_sidecar(report)
     assert seal_errs, "sealing symlinked sidecar must fail"
+
+    # Symlinked ancestor directory fails closed for both validation and sealing.
+    real_dir = tmp_path / "other_project" / "reviews"
+    real_dir.mkdir(parents=True)
+    real_report = real_dir / "r.md"
+    real_report.write_text(_sample_report(), encoding="utf-8")
+    real_sidecar = rrm.sidecar_path_for(real_report)
+    real_sidecar.write_text(
+        json.dumps(_valid_sidecar_dict(report_sha256=None), indent=2) + "\n", encoding="utf-8"
+    )
+    orig_real_bytes = real_sidecar.read_bytes()
+    linked_dir = tmp_path / "linked_reviews"
+    linked_dir.symlink_to(real_dir)
+    linked_report = linked_dir / "r.md"
+    assert vrr.validate_report(linked_report), "symlinked parent must fail validate_report"
+    dig_link, errs_link = vrr.seal_report_sidecar(linked_report)
+    assert dig_link is None and errs_link, "symlinked parent must fail seal_report_sidecar"
+    assert real_sidecar.read_bytes() == orig_real_bytes
+
+
+def test_reseal_refuses_stale_digest_malformed_json_and_unclosed_fences(tmp_path: Path) -> None:
+    # 1. Sealing refuses to silently overwrite a sidecar already sealed for an older report digest.
+    report = tmp_path / "reseal.md"
+    report.write_text(_sample_report(), encoding="utf-8")
+    sidecar = rrm.sidecar_path_for(report)
+    sidecar.write_text(json.dumps(_valid_sidecar_dict(report_sha256=None), indent=2), encoding="utf-8")
+    dig1, errs1 = vrr.seal_report_sidecar(report)
+    assert errs1 == [] and dig1 is not None
+    # Re-sealing when report hasn't changed (matching digest) is idempotent.
+    dig_same, errs_same = vrr.seal_report_sidecar(report)
+    assert errs_same == [] and dig_same == dig1
+    # Edit Markdown prose (keeping IDs/categories/severities identical) -> re-sealing refuses!
+    report.write_text(report.read_text(encoding="utf-8") + "\nEdited prose.\n", encoding="utf-8")
+    dig2, errs2 = vrr.seal_report_sidecar(report)
+    assert dig2 is None and any("already sealed for a different report digest" in e for e in errs2), errs2
+    # Resetting report_sha256 to null after verifying metadata allows sealing cleanly.
+    data = json.loads(sidecar.read_text(encoding="utf-8"))
+    data["report_sha256"] = None
+    sidecar.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    dig3, errs3 = vrr.seal_report_sidecar(report)
+    assert errs3 == [] and dig3 is not None and dig3 != dig1
+
+    # 2. Deeply nested JSON raises clean ReviewSidecarError (never uncaught RecursionError).
+    deep_raw = (b'{"a":' * 2000) + b"1" + (b"}" * 2000)
+    with pytest.raises(rrm.ReviewSidecarError, match="nesting depth|Invalid JSON"):
+        rrm.parse_strict_json_bytes(deep_raw, source="deep.meta.json")
+
+    # 3. Lone UTF-16 surrogate in JSON string fails cleanly during parsing (never UnicodeEncodeError).
+    surrogate_raw = b'{"schema_version": "mycelium-review-meta/0.1", "scope": {"kind": "whole_analysis", "analysis": "bad\\uD800"}}'
+    with pytest.raises(rrm.ReviewSidecarError, match="surrogate"):
+        rrm.parse_strict_json_bytes(surrogate_raw, source="surrogate.meta.json")
+
+    # 4. Trailing unclosed code fence fails both validate_report and seal_report_sidecar.
+    unclosed_rep = tmp_path / "unclosed.md"
+    unclosed_rep.write_text(_sample_report() + "\n```python\nprint(1)\n", encoding="utf-8")
+    unclosed_sc = rrm.sidecar_path_for(unclosed_rep)
+    unclosed_sc.write_text(json.dumps(_valid_sidecar_dict(report_sha256=None), indent=2), encoding="utf-8")
+    v_errs = vrr.validate_report(unclosed_rep)
+    assert any("unclosed code fence" in e.lower() for e in v_errs), v_errs
+    s_dig, s_errs = vrr.seal_report_sidecar(unclosed_rep)
+    assert s_dig is None and any("unclosed code fence" in e.lower() for e in s_errs), s_errs

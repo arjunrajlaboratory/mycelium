@@ -160,13 +160,20 @@ Rules enforced by `review_report_meta.py`:
 - `scope.kind`: `"whole_repo"` requires `analysis: null` and empty focus/cleared
   lists; `"whole_analysis"` requires a non-empty `analysis` matching
   `claims.json`'s `analysis` and empty focus/cleared lists; `"scoped"` names
-  `analysis` (when `claims.json` sets one) plus optional `focus_claims`,
-  `cleared_claims` (disjoint from `focus_claims`), and `focus_paths`.
-- `dispatch.mode`: `"subagents"` requires `subagents_used >= 1`; `"inline"` and
-  `"fallback_unavailable"` require `subagents_used == 0`; `"self_skipped"` allows
-  only `{"specialist": "bioinformatics", "reason": "no_biology"}` and
-  `{"specialist": "results-and-claims", "reason": "no_empirical"}` (when that
+  `analysis` (when `claims.json` sets one) plus at least one entry in
+  `focus_claims` or repo-relative `focus_paths` (and optional `cleared_claims`,
+  disjoint from `focus_claims`). `ingest-review` enforces sidecar scope on both
+  claim clearance (`--clear`) and independent review coverage.
+- `dispatch.mode`: `"subagents"` requires `subagents_used >= 1` (`subagents_used`
+  may exceed `specialists_run` when `results-and-claims` splits into Half A and
+  Half B); `"inline"` and `"fallback_unavailable"` require `subagents_used == 0`;
+  `"self_skipped"` allows only `{"specialist": "bioinformatics", "reason": "no_biology"}`
+  and `{"specialist": "results-and-claims", "reason": "no_empirical"}` (when that
   category has 0 findings).
+- `report_sha256`: leave `null` before sealing. `--seal-sidecar` refuses to
+  silently re-stamp a sidecar already sealed for a different report digest —
+  verify sidecar metadata after editing `<report>.md` and reset `report_sha256`
+  to `null` before re-sealing.
 - `findings`: exact 1-to-1 match in top-to-bottom order (`F1..Fk`) with the
   Markdown report's finding IDs, categories, and lowercase severities
   (`"major"` | `"minor"`). `blocking` is `true`, `false`, or `null` (default by

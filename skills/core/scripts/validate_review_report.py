@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import os
 import re
 import sys
 from collections import Counter
@@ -14,11 +13,11 @@ _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
+import markdown_fences as fences
 import review_report_meta
 
 FINDING = re.compile(r"^##### F(\d+)\.\s+\S")
 TABLE_ROW = re.compile(r"^\|(.+)\|\s*$")
-FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 EXPECTED_CATEGORIES = set(review_report_meta.EXPECTED_REVIEW_CATEGORIES)
 
 
@@ -27,46 +26,26 @@ def _clean_cell(value: str) -> str:
 
 
 def _visible_lines(lines: list[str]) -> list[tuple[int, str]]:
-    """Return Markdown lines outside fenced code blocks with source indices."""
-    visible: list[tuple[int, str]] = []
-    fence_char = ""
-    fence_length = 0
-    for index, line in enumerate(lines):
-        match = FENCE.match(line)
-        if not fence_char:
-            if match:
-                marker = match.group(1)
-                fence_char = marker[0]
-                fence_length = len(marker)
-                continue
-            visible.append((index, line))
-            continue
-
-        if match:
-            marker = match.group(1)
-            remainder = line[match.end() :]
-            if (
-                marker[0] == fence_char
-                and len(marker) >= fence_length
-                and not remainder.strip()
-            ):
-                fence_char = ""
-                fence_length = 0
-    return visible
+    """Return Markdown lines outside CommonMark 4.5 fenced code blocks with source indices."""
+    return [
+        (index, line)
+        for index, (line, is_fenced) in enumerate(fences.mark_fenced(lines))
+        if not is_fenced
+    ]
 
 
-def _validate_markdown_report(
+def _validate_markdown_bytes(
+    raw_bytes: bytes,
     path: Path,
-) -> tuple[str | None, list[review_report_meta.MarkdownFindingDescriptor], dict[str, int], list[str]]:
-    try:
-        raw_bytes, _ = review_report_meta.read_regular_bytes_nofollow(path, label="review report")
-    except review_report_meta.ReviewSidecarError as exc:
-        return None, [], {}, [str(exc)]
+) -> tuple[str, list[review_report_meta.MarkdownFindingDescriptor], dict[str, int], list[str]]:
     report_sha256 = review_report_meta.sha256_bytes(raw_bytes)
     try:
         lines = raw_bytes.decode("utf-8").splitlines()
     except UnicodeDecodeError as exc:
         return report_sha256, [], {}, [f"Invalid UTF-8 in review report {path}: {exc}"]
+    unclosed = fences.unclosed_fence_line(lines)
+    if unclosed is not None:
+        return report_sha256, [], {}, [f"Unclosed code fence at line {unclosed}"]
     visible = _visible_lines(lines)
     ids: list[int] = []
     md_findings: list[review_report_meta.MarkdownFindingDescriptor] = []
@@ -75,10 +54,19 @@ def _validate_markdown_report(
     category = ""
     severity = ""
     in_findings = False
+    findings_index = next(
+        (index for index, line in visible if line == "## Findings"),
+        None,
+    )
     tally_index = next(
         (index for index, line in visible if line == "## Finding tally"),
         None,
     )
+    errors: list[str] = []
+    if findings_index is None:
+        errors.append("Missing ## Findings section")
+    if tally_index is not None and findings_index is not None and findings_index > tally_index:
+        errors.append("'## Findings' must precede '## Finding tally'")
     scan_end = tally_index if tally_index is not None else len(lines)
 
     for index, line in visible:
@@ -86,6 +74,10 @@ def _validate_markdown_report(
             break
         if line == "## Findings":
             in_findings = True
+        elif in_findings and line.startswith("## ") and line != "## Findings":
+            in_findings = False
+            category = ""
+            severity = ""
         elif in_findings and line.startswith("### ") and not line.startswith("#### "):
             category = line[4:].strip()
             categories_seen.add(category)
@@ -95,6 +87,13 @@ def _validate_markdown_report(
         else:
             match = FINDING.match(line)
             if match:
+                if not in_findings:
+                    return (
+                        report_sha256,
+                        md_findings,
+                        {},
+                        [f"Finding F{match.group(1)} appears outside '## Findings'"],
+                    )
                 ids.append(int(match.group(1)))
                 if not category or severity not in {"Major", "Minor"}:
                     return (
@@ -112,7 +111,17 @@ def _validate_markdown_report(
                     )
                 )
 
-    errors: list[str] = []
+    if tally_index is not None:
+        for index, line in visible:
+            if index <= tally_index:
+                continue
+            if line == "## Findings":
+                errors.append("Unexpected '## Findings' section after '## Finding tally'")
+            else:
+                m_after = FINDING.match(line)
+                if m_after:
+                    errors.append(f"Finding F{m_after.group(1)} appears after '## Finding tally'")
+
     if ids != list(range(1, len(ids) + 1)):
         observed = ", ".join(f"F{num}" for num in ids) or "none"
         errors.append(
@@ -184,20 +193,25 @@ def _validate_markdown_report(
 
 
 def validate_report(path: Path, *, require_sidecar: bool = False) -> list[str]:
-    report_sha256, md_findings, cat_totals, errors = _validate_markdown_report(path)
-    sidecar_path = review_report_meta.sidecar_path_for(path)
-    if os.path.lexists(sidecar_path):
-        if report_sha256 is not None:
-            try:
-                review_report_meta.load_and_validate_sidecar(
-                    sidecar_path,
-                    report_sha256=report_sha256,
-                    md_findings=md_findings,
-                    category_counts=cat_totals,
-                    allow_unsealed=False,
-                )
-            except review_report_meta.ReviewSidecarError as exc:
-                errors.append(str(exc))
+    try:
+        raw_bytes, _, sidecar_path, sidecar_bytes, _ = (
+            review_report_meta.read_report_and_optional_sidecar_bytes(path)
+        )
+    except review_report_meta.ReviewSidecarError as exc:
+        return [str(exc)]
+    report_sha256, md_findings, cat_totals, errors = _validate_markdown_bytes(raw_bytes, path)
+    if sidecar_bytes is not None:
+        try:
+            review_report_meta.validate_sidecar_bytes(
+                sidecar_bytes,
+                sidecar_path=sidecar_path,
+                report_sha256=report_sha256,
+                md_findings=md_findings,
+                category_counts=cat_totals,
+                allow_unsealed=False,
+            )
+        except review_report_meta.ReviewSidecarError as exc:
+            errors.append(str(exc))
     elif require_sidecar:
         errors.append(f"Missing required review sidecar {sidecar_path}")
     return errors
@@ -205,12 +219,14 @@ def validate_report(path: Path, *, require_sidecar: bool = False) -> list[str]:
 
 def seal_report_sidecar(path: Path) -> tuple[str | None, list[str]]:
     """Validate *path* and its companion ``.meta.json`` sidecar, then stamp ``report_sha256``."""
-    report_sha256, md_findings, cat_totals, errors = _validate_markdown_report(path)
-    if errors or report_sha256 is None:
+    try:
+        raw_bytes, _ = review_report_meta.read_regular_bytes_nofollow(path, label="review report")
+    except review_report_meta.ReviewSidecarError as exc:
+        return None, [str(exc)]
+    report_sha256, md_findings, cat_totals, errors = _validate_markdown_bytes(raw_bytes, path)
+    if errors:
         return None, errors
     sidecar_path = review_report_meta.sidecar_path_for(path)
-    if not os.path.lexists(sidecar_path):
-        return None, [f"Missing review sidecar {sidecar_path} to seal"]
     try:
         review_report_meta.seal_sidecar_file(
             sidecar_path,
