@@ -4253,3 +4253,150 @@ def test_codex_p2_sentence_punctuation_header_tables_dangling_backticks_and_padd
     )
     with pytest.raises(cl.ClaimLedgerError, match="unknown claim ID"):
         cl.ingest_review(ledger, claim_dang, repo)
+
+
+def test_codex_r2_multiline_code_spans_wrapped_claims_complete_blocking_plus_bullets_and_strips(
+    tmp_path: Path,
+) -> None:
+    """PR 1 Codex R2: ignore metadata inside multiline inline code spans, consume comma-wrapped
+    claim lists (and fail closed on dangling commas), require complete blocking values,
+    support '+' bullets, parse snapshots after other fields in pipe metadata strips, and
+    accept trailing sentence punctuation on claim tags."""
+    repo, ledger = _basic_repo(tmp_path)
+    ev = cl.evaluate_ledger(ledger, repo)
+    snap = ev.full_snapshot_hash
+
+    # 1. Multiline inline code span quoting **Claims**: C3 must not shadow real **Claims:** C1.
+    rev_multiline = _write(
+        repo / ".living" / "outputs" / "reviews" / "r2_multiline_code_span.md",
+        _valid_review(
+            snapshot=snap,
+            findings_body=(
+                "### Statistics & causal inference\n"
+                "#### Major\n"
+                "##### F1. Quoted multiline code span before real claim tag\n"
+                "Quoted snippet: `header\n"
+                "**Claims**: C3\n"
+                "footer`\n"
+                "**Claims:** C1\n"
+            ),
+            tally_overrides={"Statistics & causal inference": (1, 0)},
+        ),
+    )
+    sum_ml = cl.ingest_review(ledger, rev_multiline, repo, clear_claims=["C1", "C3"])
+    assert "C1" not in sum_ml["cleared_claims"]
+    parsed_ml = cl.parse_review_report(rev_multiline, repo)
+    assert parsed_ml[0].declared_claims == ["C1"]
+
+    # 2. Comma-wrapped claim list binds BOTH C3 and C1 (blocks clearing C1!).
+    repo2, ledger2 = _basic_repo(tmp_path / "r2_wrap")
+    ev2 = cl.evaluate_ledger(ledger2, repo2)
+    rev_wrap = _write(
+        repo2 / ".living" / "outputs" / "reviews" / "r2_wrapped_claims.md",
+        _valid_review(
+            snapshot=ev2.full_snapshot_hash,
+            findings_body=(
+                "### Statistics & causal inference\n"
+                "#### Major\n"
+                "##### F1. Wrapped multi-line claim list\n"
+                "**Claims**: C3,\n"
+                "  `C1`.\n"
+            ),
+            tally_overrides={"Statistics & causal inference": (1, 0)},
+        ),
+    )
+    sum_wrap = cl.ingest_review(ledger2, rev_wrap, repo2, clear_claims=["C1"])
+    assert "C1" not in sum_wrap["cleared_claims"]
+    assert cl.parse_review_report(rev_wrap, repo2)[0].declared_claims == ["C3", "C1"]
+
+    # Negative: dangling trailing comma with no continuation fails closed instead of truncating.
+    rev_dangling_comma = _write(
+        repo2 / ".living" / "outputs" / "reviews" / "r2_dangling_comma.md",
+        _valid_review(
+            snapshot=ev2.full_snapshot_hash,
+            findings_body=(
+                "### Statistics & causal inference\n"
+                "#### Major\n"
+                "##### F1. Incomplete trailing comma before blank line\n"
+                "**Claims**: C3,\n\n"
+                "C1\n"
+            ),
+            tally_overrides={"Statistics & causal inference": (1, 0)},
+        ),
+    )
+    with pytest.raises(cl.ClaimLedgerError, match="unknown claim ID"):
+        cl.ingest_review(ledger2, rev_dangling_comma, repo2)
+
+    # 3. Complete blocking value required: 'no decision yet' must NOT mark a mechanical Major hygiene.
+    repo3, ledger3 = _basic_repo(tmp_path / "r2_blocking")
+    ev3 = cl.evaluate_ledger(ledger3, repo3)
+    rev_undecided = _write(
+        repo3 / ".living" / "outputs" / "reviews" / "r2_undecided.md",
+        _valid_review(
+            snapshot=ev3.full_snapshot_hash,
+            findings_body=(
+                "### Code quality\n"
+                "#### Major\n"
+                "##### F1. Undecided mechanical major\n"
+                "**Blocking**: no decision yet\n"
+            ),
+            tally_overrides={"Code quality": (1, 0)},
+        ),
+    )
+    sum_und = cl.ingest_review(ledger3, rev_undecided, repo3, clear_claims=["C1"])
+    assert any(um["id"] == "F1" for um in sum_und["unmapped_majors"])
+    assert "C1" not in sum_und["cleared_claims"]
+    assert cl.parse_review_report(rev_undecided, repo3)[0].declared_kind is None
+
+    # 4. Plus-sign bullets ('+ **Blocking:** yes'), snapshot after **Scope**: in pipe strip,
+    #    and trailing period on backticked claim IDs ('**Claims**: `C1`.').
+    repo4, ledger4 = _basic_repo(tmp_path / "r2_plus_strip")
+    ev4 = cl.evaluate_ledger(ledger4, repo4)
+    snap4 = ev4.full_snapshot_hash
+    strip_text = (
+        "# Review — metadata strip & plus bullet — 2026-12-11\n\n"
+        f"**Scope**: Whole repository | **Claim ledger snapshot:** {snap4}\n"
+        "**Files reviewed**: 2\n"
+        "**Sub-agents run**: 7 specialists in 5 sub-agents\n\n"
+        "## Findings\n\n"
+        "### Code quality\n"
+        "#### Minor\n"
+        "##### F1. Plus bullet blocking minor with trailing period on backticked claim\n"
+        "+ **Claims**: `C1`.\n"
+        "+ **Blocking:** yes.\n\n"
+        "## Finding tally\n\n"
+        "| Category | Major | Minor | Total |\n"
+        "| --- | ---: | ---: | ---: |\n"
+        "| Empirical claims & results | 0 | 0 | 0 |\n"
+        "| Statistics & causal inference | 0 | 0 | 0 |\n"
+        "| Data pipeline & leakage | 0 | 0 | 0 |\n"
+        "| Bioinformatics | 0 | 0 | 0 |\n"
+        "| LLM coding antipatterns | 0 | 0 | 0 |\n"
+        "| Documentation & schema fidelity | 0 | 0 | 0 |\n"
+        "| Code quality | 0 | 1 | 1 |\n"
+        "| **Total** | **0** | **1** | **1** |\n"
+    )
+    rev_strip = _write(repo4 / ".living" / "outputs" / "reviews" / "r2_strip.md", strip_text)
+    parsed4, meta4 = cl._parse_review_report_with_meta(rev_strip, repo4)
+    assert meta4.snapshot == snap4
+    assert parsed4[0].declared_claims == ["C1"]
+    assert parsed4[0].declared_kind == "epistemic"
+    sum4 = cl.ingest_review(ledger4, rev_strip, repo4, clear_claims=["C1"])
+    assert "C1" not in sum4["cleared_claims"]
+
+    # Negative: suffix attached directly to backticked claim ID still fails closed.
+    rev_suffix = _write(
+        repo4 / ".living" / "outputs" / "reviews" / "r2_suffix.md",
+        _valid_review(
+            snapshot=snap4,
+            findings_body=(
+                "### Statistics & causal inference\n"
+                "#### Major\n"
+                "##### F1. Attached suffix after backticked claim\n"
+                "**Claims**: `C1`extra.\n"
+            ),
+            tally_overrides={"Statistics & causal inference": (1, 0)},
+        ),
+    )
+    with pytest.raises(cl.ClaimLedgerError, match="unknown claim ID"):
+        cl.ingest_review(ledger4, rev_suffix, repo4)

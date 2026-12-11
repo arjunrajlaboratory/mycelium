@@ -118,15 +118,32 @@ _NUM_LIST_RE = re.compile(r"^(\d+)\.\s+\*\*(.+)")
 _FINDING_RE = re.compile(r"^##### F(\d+)\.\s+(.+?)\s*$")
 _TABLE_ROW_RE = re.compile(r"^\|(.+)\|\s*$")
 _META_TAG_PREFIX_RE = re.compile(
-    r"^(?:[-*][ \t]+)?\*\*([A-Za-z][A-Za-z0-9 _-]{0,40})(?:\s*:\*\*|\*\*\s*:)[ \t]*(.*)$"
+    r"^(?:[-*+][ \t]+)?\*\*([A-Za-z][A-Za-z0-9 _-]{0,40})(?:\s*:\*\*|\*\*\s*:)[ \t]*(.*)$"
 )
 _LEDGER_TAG_PREFIX_RE = re.compile(
-    r"^(?:[-*][ \t]+)?\*\*(Claims?|Blocking|Type|Claim ledger snapshot)(?:\s*:\*\*|\*\*\s*:)[ \t]*(.*)$",
+    r"^(?:[-*+][ \t]+)?\*\*(Claims?|Blocking|Type|Claim ledger snapshot)(?:\s*:\*\*|\*\*\s*:)[ \t]*(.*)$",
     re.IGNORECASE,
 )
-_BLOCKING_TOKEN_RE = re.compile(r"^([A-Za-z]+(?:-[A-Za-z]+)*)(?=$|[^A-Za-z0-9_-])")
-_SNAPSHOT_HASH_RE = re.compile(r"^(sha256:[0-9a-f]{64})(?=$|[^A-Za-z0-9_-])", re.IGNORECASE)
+_PROSE_FIELD_KEYS = frozenset({
+    "evidence",
+    "fix",
+    "why it matters",
+    "why it matters here",
+    "rationale",
+    "explanation",
+    "details",
+    "note",
+    "notes",
+    "context",
+})
+_BLOCKING_TOKEN_RE = re.compile(r"^([A-Za-z]+(?:-[A-Za-z]+)*)[.,;!?]?$")
+_SNAPSHOT_HASH_RE = re.compile(
+    r"^(sha256:[0-9a-f]{64})(?:[.,;!?]?|[ \t]+\([^)]*\)[.,;!?]?)$",
+    re.IGNORECASE,
+)
 _SNAPSHOT_HASH_FULL_RE = re.compile(r"sha256:[0-9a-f]{64}", re.IGNORECASE)
+_TRAILING_PUNCT_RE = re.compile(r"^[ \t]*[.,;!?]?$")
+_SNAPSHOT_REST_RE = re.compile(r"^(?:[ \t]*[.,;!?]?|[ \t]+\([^)]*\)[.,;!?]?)$")
 _SOFT_WRAP_STOP_RE = re.compile(r"^(?:[#|>]|```|~~~|[-*+][ \t]+)")
 _SCOPE_HEADER_RE = re.compile(r"^\*\*Scope(?:\s*:\*\*|\*\*\s*:)\s*(.+?)\s*$", re.IGNORECASE)
 _SUBAGENTS_HEADER_RE = re.compile(r"^\*\*Sub-agents run(?:\s*:\*\*|\*\*\s*:)\s*(.+?)\s*$", re.IGNORECASE)
@@ -3850,9 +3867,17 @@ def _has_unbalanced_backtick(text: str, spans: list[tuple[int, int, int, int]]) 
     return "`" in text[pos:]
 
 
-def _split_unquoted(text: str, seps: frozenset[str]) -> list[str]:
+def _split_unquoted(
+    text: str,
+    seps: frozenset[str],
+    masked_spans: Sequence[tuple[int, int]] | None = None,
+) -> list[str]:
     """Split *text* on characters in *seps* outside balanced inline code spans."""
-    spans = _scan_inline_code_spans(text)
+    spans: list[tuple[int, int]] = (
+        sorted(masked_spans)
+        if masked_spans is not None
+        else [(s, e) for s, e, _, _ in _scan_inline_code_spans(text)]
+    )
     parts: list[str] = []
     span_idx = 0
     n_spans = len(spans)
@@ -3878,6 +3903,63 @@ def _split_unquoted(text: str, seps: frozenset[str]) -> list[str]:
     return parts
 
 
+def _paragraph_code_span_map(
+    tagged_lines: Sequence[tuple[str, bool]],
+) -> tuple[set[int], dict[int, list[tuple[int, int]]]]:
+    """Scan CommonMark inline code spans across unfenced paragraphs.
+
+    Returns ``(lines_starting_in_span, line_masked_spans)`` so metadata lines
+    inside multiline inline code spans are ignored and spans that open on one
+    line and close on a later line still mask delimiters on the opening line.
+    """
+    lines_in_span: set[int] = set()
+    line_masked: dict[int, list[tuple[int, int]]] = {}
+
+    def _flush_para(para_indices: list[int]) -> None:
+        if not para_indices:
+            return
+        offsets: list[tuple[int, int, int]] = []
+        pos = 0
+        parts: list[str] = []
+        for idx in para_indices:
+            line = tagged_lines[idx][0]
+            parts.append(line)
+            offsets.append((idx, pos, pos + len(line)))
+            pos += len(line) + 1
+        para_text = "\n".join(parts)
+        for span_start, span_end, _, _ in _scan_inline_code_spans(para_text):
+            for idx, ls, le in offsets:
+                if span_start < ls < span_end:
+                    lines_in_span.add(idx)
+                if span_start < le and span_end > ls:
+                    line_masked.setdefault(idx, []).append(
+                        (max(span_start, ls) - ls, min(span_end, le) - ls)
+                    )
+
+    para: list[int] = []
+    for idx, (line, is_fenced) in enumerate(tagged_lines):
+        stripped = line.strip()
+        if is_fenced or not stripped or stripped.startswith("#"):
+            _flush_para(para)
+            para = []
+            continue
+        para.append(idx)
+    _flush_para(para)
+    return lines_in_span, line_masked
+
+
+def _shift_spans(
+    spans: Sequence[tuple[int, int]], offset: int, limit: int
+) -> list[tuple[int, int]]:
+    out: list[tuple[int, int]] = []
+    for s, e in spans:
+        ns = max(0, s - offset)
+        ne = min(limit, e - offset)
+        if ns < ne:
+            out.append((ns, ne))
+    return out
+
+
 def _normalize_ledger_tag_key(raw_key: str) -> str:
     lowered = " ".join(raw_key.lower().split())
     if lowered in ("claim", "claims"):
@@ -3894,22 +3976,26 @@ def _iter_metadata_fields(
 ) -> Iterator[tuple[str, str]]:
     """Yield ``(normalized_key, raw_value)`` pairs from structured Markdown metadata lines.
 
-    Recognizes standalone metadata lines, bullet metadata lines, multi-field
-    pipe/semicolon metadata strips, Markdown table rows (e.g. report header
-    tables), and immediate single-line Markdown soft wraps, while ignoring
-    fenced blocks, inline code spans, blockquotes, and prose mentions.
+    Recognizes standalone metadata lines, bullet metadata lines (`-`, `*`, `+`),
+    multi-field pipe/semicolon metadata strips, Markdown table rows (e.g. report
+    header tables), immediate single-line Markdown soft wraps, and comma-wrapped
+    claim lists, while ignoring fenced blocks, single- and multiline inline code
+    spans, blockquotes, and prose mentions.
     """
     n_lines = len(tagged_lines)
+    lines_in_span, line_masked = _paragraph_code_span_map(tagged_lines)
     for idx, (line, is_fenced) in enumerate(tagged_lines):
-        if is_fenced:
+        if is_fenced or idx in lines_in_span:
             continue
-        stripped = line.strip()
+        lead_ws = len(line) - len(line.lstrip())
+        stripped = line[lead_ws:].rstrip()
         if not stripped:
             continue
+        stripped_spans = _shift_spans(line_masked.get(idx, ()), lead_ws, len(stripped))
 
         # 1. Markdown table row: split cells on unquoted pipes and inspect each cell.
         if stripped.startswith("|"):
-            for cell in _split_unquoted(stripped, frozenset({"|"})):
+            for cell in _split_unquoted(stripped, frozenset({"|"}), masked_spans=stripped_spans):
                 cell = cell.strip()
                 if not cell:
                     continue
@@ -3930,19 +4016,24 @@ def _iter_metadata_fields(
                         yield (_normalize_ledger_tag_key(m.group(1)), m.group(2).strip())
             continue
 
-        # 2. Metadata / bullet line: must start with a bold ledger **Key**: tag.
-        body_line = re.sub(r"^[-*][ \t]+", "", stripped)
-        if not _LEDGER_TAG_PREFIX_RE.match(body_line):
+        # 2. Metadata / bullet line: must start with a bold **Key**: tag.
+        m_bullet = re.match(r"^[-*+][ \t]+", stripped)
+        bullet_len = m_bullet.end() if m_bullet else 0
+        body_line = stripped[bullet_len:]
+        body_spans = _shift_spans(stripped_spans, bullet_len, len(body_line))
+        m_first = _META_TAG_PREFIX_RE.match(body_line)
+        if not m_first:
             continue
+        first_key = " ".join(m_first.group(1).lower().split())
 
-        raw_pipe = _split_unquoted(body_line, frozenset({"|"}))
+        raw_pipe = _split_unquoted(body_line, frozenset({"|"}), masked_spans=body_spans)
         non_empty_pipe = [p.strip() for p in raw_pipe if p.strip()]
-        raw_semi = _split_unquoted(body_line, frozenset({";"}))
+        raw_semi = _split_unquoted(body_line, frozenset({";"}), masked_spans=body_spans)
         non_empty_semi = [p.strip() for p in raw_semi if p.strip()]
         if (
             len(raw_pipe) > 1
             and non_empty_pipe
-            and _LEDGER_TAG_PREFIX_RE.match(non_empty_pipe[0])
+            and first_key not in _PROSE_FIELD_KEYS
             and all(_META_TAG_PREFIX_RE.match(p) for p in non_empty_pipe)
         ):
             segments = non_empty_pipe
@@ -3962,17 +4053,26 @@ def _iter_metadata_fields(
                 continue
             key = _normalize_ledger_tag_key(m.group(1))
             val = m.group(2).strip()
-            # Preserve Markdown soft wraps: **Claims:**\nC1 (immediate non-blank continuation only).
-            if not val and len(segments) == 1 and idx + 1 < n_lines:
-                next_line, next_fenced = tagged_lines[idx + 1]
-                if not next_fenced:
+            # Preserve Markdown soft wraps (**Claims:**\nC1) and comma-wrapped claim lists (**Claims**: C3,\nC1).
+            if len(segments) == 1:
+                next_idx = idx + 1
+                while next_idx < n_lines and (
+                    not val or (key == "claims" and val.rstrip().endswith(","))
+                ):
+                    next_line, next_fenced = tagged_lines[next_idx]
+                    if next_fenced or next_idx in lines_in_span:
+                        break
                     next_stripped = next_line.strip()
                     if (
-                        next_stripped
-                        and not _SOFT_WRAP_STOP_RE.match(next_stripped)
-                        and not _META_TAG_PREFIX_RE.match(next_stripped)
+                        not next_stripped
+                        or _SOFT_WRAP_STOP_RE.match(next_stripped)
+                        or _META_TAG_PREFIX_RE.match(next_stripped)
                     ):
-                        val = next_stripped
+                        break
+                    val = f"{val} {next_stripped}".strip() if val else next_stripped
+                    next_idx += 1
+                    if key != "claims":
+                        break
             yield (key, val)
 
 
@@ -3981,14 +4081,20 @@ def _parse_declared_claims(raw: str) -> list[str]:
 
     Recognizes balanced CommonMark inline code spans (including padded spans
     such as `` ` C1 ` `` and multi-claim spans such as `` `C1, C2` ``) only
-    when delimited by commas, whitespace, or string boundaries; unbalanced
-    backticks and malformed glued spans are preserved verbatim so ingestion
-    fails closed with an unknown claim ID error.
+    when delimited by commas, whitespace, or string boundaries, and strips
+    trailing sentence punctuation (``.`` / ``;``) outside code spans. Unbalanced
+    backticks, dangling trailing commas, and glued suffixes are preserved
+    verbatim so ingestion fails closed with an unknown claim ID error.
     """
     text = raw.strip()
     if not text:
         return []
     spans = _scan_inline_code_spans(text)
+    if text and text[-1] in ".;" and (not spans or spans[-1][1] < len(text)):
+        text = text[:-1].rstrip()
+    if not text:
+        return []
+    trailing_comma = text.endswith(",") and (not spans or spans[-1][1] < len(text))
     tokens: list[str] = []
     pos = 0
     n = len(text)
@@ -4010,11 +4116,13 @@ def _parse_declared_claims(raw: str) -> list[str]:
     for tok in re.split(r"[,\s]+", text[pos:]):
         if tok:
             tokens.append(tok)
+    if trailing_comma:
+        tokens.append(",")
     return tokens
 
 
 def _parse_blocking_value(raw: str) -> str | None:
-    """Parse a ``**Blocking**:`` / ``**Type**:`` value, rejecting dangling backticks."""
+    """Parse a complete ``**Blocking**:`` / ``**Type**:`` value, rejecting trailing prose or dangling backticks."""
     text = raw.strip()
     if not text:
         return None
@@ -4025,7 +4133,7 @@ def _parse_blocking_value(raw: str) -> str | None:
     if spans and spans[0][0] == 0:
         _, span_end, inner_start, inner_end = spans[0]
         rest = text[span_end:]
-        if rest and re.match(r"[A-Za-z0-9_-]", rest):
+        if not _TRAILING_PUNCT_RE.fullmatch(rest):
             return None
         token = text[inner_start:inner_end].strip().lower()
     else:
@@ -4050,7 +4158,7 @@ def _parse_snapshot_value(raw: str) -> str | None:
     if spans and spans[0][0] == 0:
         _, span_end, inner_start, inner_end = spans[0]
         rest = text[span_end:]
-        if rest and re.match(r"[A-Za-z0-9_-]", rest):
+        if not _SNAPSHOT_REST_RE.fullmatch(rest):
             return None
         candidate = text[inner_start:inner_end].strip()
         if _SNAPSHOT_HASH_FULL_RE.fullmatch(candidate):
