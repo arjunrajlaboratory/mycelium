@@ -25,7 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     table rows, and pipe/semicolon metadata strips — while ignoring fenced and
     indented code blocks, single- and multiline inline code spans, blockquotes,
     HTML comments, and prose mentions, and failing closed on unbalanced
-    backticks, incomplete blocking phrases, or dangling commas.
+    backticks, incomplete blocking phrases, conflicting duplicate tags, or
+    dangling commas.
   - `claim_ledger.py ingest-review` now prints an actionable binding hint
     (`--bind F<n>=<CLAIM_ID>:epistemic` or `**Claims**: <CLAIM_ID>`) for each
     unmapped Major finding, and both `validate_review_report.py` and

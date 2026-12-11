@@ -148,10 +148,12 @@ _SNAPSHOT_HASH_RE = re.compile(
     re.IGNORECASE,
 )
 _SNAPSHOT_HASH_FULL_RE = re.compile(r"sha256:[0-9a-f]{64}", re.IGNORECASE)
-_TRAILING_PUNCT_RE = re.compile(r"^[ \t]*[.,;]?$")
+_TRAILING_PUNCT_RE = re.compile(r"^[ \t]*[.,;!]?$")
 _SNAPSHOT_REST_RE = re.compile(r"^(?:[ \t]*[.,;!?]?|[ \t]+\([^)]*\)[.,;!?]?)$")
 _TABLE_DELIM_CELL_RE = re.compile(r"^:?-{1,}:?$")
-_SOFT_WRAP_STOP_RE = re.compile(r"^(?:[#|>]|```|~~~|(?:[-*+]|\d+[.)])[ \t]+)")
+_BLOCK_ATX_HEADING_RE = re.compile(r"^#{1,6}(?:[ \t]|$)")
+_LIST_FENCE_OPEN_RE = re.compile(r"^(```+|~~~+)(.*)$")
+_SOFT_WRAP_STOP_RE = re.compile(r"^(?:[|>]|#{1,6}(?:[ \t]|$)|```|~~~|(?:[-*+]|\d+[.)])[ \t]+)")
 _SCOPED_SCOPE_RE = re.compile(
     r"(?:^|[;.,(\s])(?:focus|cleared)\s*:|\b--focus\b|"
     r"\b(?:scoped|focused|targeted|partial)\s+(?:review|re-?review|verification|audit|pass)\b",
@@ -3719,6 +3721,7 @@ class ParsedFinding:
     declared_claims: list[str] = field(default_factory=list)
     declared_claims_final_unquoted: bool = False
     declared_kind: str | None = None
+    metadata_conflicts: list[str] = field(default_factory=list)
     body: str = ""
 
 
@@ -3936,14 +3939,82 @@ def _leading_columns(line: str, start_col: int = 0) -> int:
     return col - start_col
 
 
-def _mark_indented_code_lines(tagged_lines: Sequence[tuple[str, bool]]) -> set[int]:
-    """Identify unfenced CommonMark indented code block lines (including nested list stacks
-    and list-marker lines with 5+ spaces of code padding)."""
-    indented_code: set[int] = set()
+def _comment_state_after_line(line: str, in_comment: bool) -> tuple[bool, bool]:
+    """Scan HTML comment openers/closers on *line* outside inline code spans.
+
+    Returns ``(exclude_this_line, still_in_comment)``.
+    """
+    if in_comment:
+        close_idx = line.find("-->")
+        if close_idx == -1:
+            return True, True
+        rest = line[close_idx + 3:]
+        _, still_open = _comment_state_after_line(rest, False)
+        return True, still_open
+
+    stripped = line.lstrip()
+    is_block_opener = stripped.startswith("<!--")
+    spans = [(s, e) for s, e, _, _ in _scan_inline_code_spans(line)]
+    cur = False
+    pos = 0
+    n = len(line)
+    span_idx = 0
+    n_spans = len(spans)
+    while pos < n:
+        if not cur:
+            while span_idx < n_spans and spans[span_idx][1] <= pos:
+                span_idx += 1
+            if span_idx < n_spans and spans[span_idx][0] <= pos < spans[span_idx][1]:
+                pos = spans[span_idx][1]
+                continue
+            if line.startswith("<!--", pos):
+                cur = True
+                pos += 4
+                continue
+            pos += 1
+        else:
+            close_idx = line.find("-->", pos)
+            if close_idx == -1:
+                break
+            cur = False
+            pos = close_idx + 3
+    return is_block_opener, cur
+
+
+def _mark_excluded_code_and_comment_lines(
+    tagged_lines: Sequence[tuple[str, bool]],
+) -> set[int]:
+    """Identify unfenced CommonMark indented code blocks, list-indented fenced code blocks,
+    list-marker lines with 5+ spaces of code padding, and block/inline HTML comments."""
+    excluded: set[int] = set()
     prev_blank_or_start = True
     in_indented_code = False
+    in_comment = False
     list_stack: list[int] = []
+    list_fence: tuple[str, int] | None = None
     for idx, (line, is_fenced) in enumerate(tagged_lines):
+        if in_comment:
+            excluded.add(idx)
+            _, in_comment = _comment_state_after_line(line, True)
+            if not in_comment:
+                prev_blank_or_start = True
+                in_indented_code = False
+            continue
+        if list_fence is not None:
+            excluded.add(idx)
+            marker, max_close_indent = list_fence
+            stripped_close = line.strip()
+            indent_close = _leading_columns(line)
+            if (
+                stripped_close
+                and indent_close <= max_close_indent
+                and stripped_close[0] == marker[0]
+                and set(stripped_close) == {marker[0]}
+                and len(stripped_close) >= len(marker)
+            ):
+                list_fence = None
+                prev_blank_or_start = True
+            continue
         if is_fenced:
             prev_blank_or_start = True
             in_indented_code = False
@@ -3957,20 +4028,35 @@ def _mark_indented_code_lines(tagged_lines: Sequence[tuple[str, bool]]) -> set[i
         if in_indented_code:
             active_col = list_stack[-1] if list_stack else 0
             if indent >= active_col + 4:
-                indented_code.add(idx)
+                excluded.add(idx)
                 prev_blank_or_start = False
                 continue
             in_indented_code = False
         if prev_blank_or_start:
             while list_stack and indent < list_stack[-1]:
                 list_stack.pop()
-            active_col = list_stack[-1] if list_stack else 0
-            if indent >= active_col + 4:
-                indented_code.add(idx)
-                in_indented_code = True
+        active_col = list_stack[-1] if list_stack else 0
+        m_fence = _LIST_FENCE_OPEN_RE.match(stripped)
+        if m_fence and indent <= active_col + 3:
+            f_marker, f_info = m_fence.group(1), m_fence.group(2)
+            if not (f_marker[0] == "`" and "`" in f_info):
+                excluded.add(idx)
+                list_fence = (f_marker, active_col + 3)
+                in_indented_code = False
                 prev_blank_or_start = False
                 continue
-        if stripped.startswith("#") or _THEMATIC_BREAK_RE.fullmatch(stripped):
+        if prev_blank_or_start and indent >= active_col + 4:
+            excluded.add(idx)
+            in_indented_code = True
+            prev_blank_or_start = False
+            continue
+        is_block_comment, still_in_comment = _comment_state_after_line(line, False)
+        if is_block_comment:
+            excluded.add(idx)
+            in_comment = still_in_comment
+            prev_blank_or_start = not still_in_comment
+            continue
+        if _BLOCK_ATX_HEADING_RE.match(stripped) or _THEMATIC_BREAK_RE.fullmatch(stripped):
             prev_blank_or_start = True
             list_stack.clear()
             continue
@@ -3984,41 +4070,40 @@ def _mark_indented_code_lines(tagged_lines: Sequence[tuple[str, bool]]) -> set[i
                 list_stack.pop()
             if pad_cols >= 5:
                 # CommonMark 5.2: 1 mandatory space + 4+ spaces starts an indented code block inside the item.
-                indented_code.add(idx)
+                excluded.add(idx)
                 in_indented_code = True
                 list_stack.append(indent + marker_len + 1)
-            else:
-                list_stack.append(indent + marker_len + pad_cols)
+                prev_blank_or_start = False
+                continue
+            item_content_col = indent + marker_len + pad_cols
+            list_stack.append(item_content_col)
+            after_text = after_marker.lstrip()
+            m_ifence = _LIST_FENCE_OPEN_RE.match(after_text)
+            if m_ifence and not (m_ifence.group(1)[0] == "`" and "`" in m_ifence.group(2)):
+                excluded.add(idx)
+                list_fence = (m_ifence.group(1), item_content_col + 3)
+                prev_blank_or_start = False
+                continue
         elif prev_blank_or_start and indent == 0:
             list_stack.clear()
+        if still_in_comment:
+            in_comment = True
         prev_blank_or_start = False
-    return indented_code
+    return excluded
 
 
-def _mark_blockquote_and_comment_lines(
+def _mark_blockquote_lines(
     tagged_lines: Sequence[tuple[str, bool]],
-    indented_code: set[int],
+    excluded_code_or_comment: set[int],
 ) -> set[int]:
-    """Identify blockquote lines (including CommonMark lazy continuations) and HTML comment blocks."""
+    """Identify blockquote lines (including CommonMark lazy continuations)."""
     excluded: set[int] = set()
     in_blockquote = False
-    in_comment = False
     for idx, (line, is_fenced) in enumerate(tagged_lines):
-        if is_fenced or idx in indented_code:
+        if is_fenced or idx in excluded_code_or_comment:
             in_blockquote = False
             continue
         stripped = line.strip()
-        if in_comment:
-            excluded.add(idx)
-            if "-->" in stripped:
-                in_comment = False
-            continue
-        if stripped.startswith("<!--"):
-            excluded.add(idx)
-            in_blockquote = False
-            if "-->" not in stripped:
-                in_comment = True
-            continue
         if not stripped:
             in_blockquote = False
             continue
@@ -4026,13 +4111,14 @@ def _mark_blockquote_and_comment_lines(
             excluded.add(idx)
             bq_inner = stripped.lstrip("> \t")
             in_blockquote = bool(bq_inner) and not (
-                bq_inner.startswith(("#", "```", "~~~", "<!--"))
+                _BLOCK_ATX_HEADING_RE.match(bq_inner)
+                or bq_inner.startswith(("```", "~~~", "<!--"))
                 or _THEMATIC_BREAK_RE.fullmatch(bq_inner)
             )
             continue
         if in_blockquote:
             if (
-                stripped.startswith("#")
+                _BLOCK_ATX_HEADING_RE.match(stripped)
                 or _THEMATIC_BREAK_RE.fullmatch(stripped)
                 or _LIST_ITEM_RE.match(stripped)
                 or stripped.startswith("|")
@@ -4090,7 +4176,8 @@ def _mark_markdown_table_lines(
                     or j in indented_code
                     or j in excluded_blocks
                     or not row_stripped
-                    or row_stripped.startswith(("#", ">"))
+                    or _BLOCK_ATX_HEADING_RE.match(row_stripped)
+                    or row_stripped.startswith(">")
                     or _THEMATIC_BREAK_RE.fullmatch(row_stripped)
                     or _LIST_ITEM_RE.match(row_stripped)
                 ):
@@ -4157,7 +4244,7 @@ def _paragraph_code_span_map(
             or idx in indented_code
             or idx in excluded_blocks
             or not stripped
-            or stripped.startswith("#")
+            or _BLOCK_ATX_HEADING_RE.match(stripped)
             or stripped.startswith(">")
             or _THEMATIC_BREAK_RE.fullmatch(stripped)
         ):
@@ -4235,8 +4322,8 @@ def _iter_metadata_fields(
     """
     tag_re = _HEADER_TAG_PREFIX_RE if include_header_fields else _LEDGER_TAG_PREFIX_RE
     n_lines = len(tagged_lines)
-    indented_code = _mark_indented_code_lines(tagged_lines)
-    excluded_blocks = _mark_blockquote_and_comment_lines(tagged_lines, indented_code)
+    indented_code = _mark_excluded_code_and_comment_lines(tagged_lines)
+    excluded_blocks = _mark_blockquote_lines(tagged_lines, indented_code)
     table_lines = _mark_markdown_table_lines(tagged_lines, indented_code, excluded_blocks)
     lines_in_span, span_opener_line, line_masked = _paragraph_code_span_map(
         tagged_lines, indented_code, excluded_blocks, table_lines
@@ -4342,7 +4429,8 @@ def _iter_metadata_fields(
             if len(segments) == 1:
                 next_idx = idx + 1
                 if key in ("scope", "subagents"):
-                    # Fold soft-wrapped and indented continuation lines under standalone Scope / Sub-agents headers.
+                    # Fold indented continuations (including sub-bullets such as '- focus: C1'
+                    # or '- Skipped: ...') and unindented paragraph soft wraps (such as '(focus: C1)').
                     while next_idx < n_lines:
                         next_line, next_fenced = tagged_lines[next_idx]
                         if (
@@ -4354,23 +4442,27 @@ def _iter_metadata_fields(
                         ):
                             break
                         next_stripped = next_line.strip()
-                        if (
-                            not next_stripped
-                            or _SOFT_WRAP_STOP_RE.match(next_stripped)
-                            or _META_TAG_PREFIX_RE.match(next_stripped)
-                            or next_stripped.startswith("**")
-                        ):
+                        if not next_stripped or _META_TAG_PREFIX_RE.match(next_stripped):
                             break
+                        is_indented = next_line.startswith((" ", "\t"))
+                        if is_indented:
+                            if next_stripped.startswith(("**", "#")):
+                                break
+                        else:
+                            if _SOFT_WRAP_STOP_RE.match(next_stripped) or next_stripped.startswith("**"):
+                                break
                         val = f"{val} {next_stripped}".strip()
                         next_idx += 1
                 elif key == "blocking":
                     # Preserve soft-wrapped Blocking values (including lowercase/parenthetical continuations
-                    # like 'no\ndecision yet' or 'no\n(pending)' and wrapped backticked rationale) without
-                    # swallowing a capitalized following sentence such as 'Note.' or 'Details.'.
+                    # like 'no\ndecision yet' or 'no\n(pending)' and wrapped backticked rationale, even when
+                    # the value itself starts on the line below '**Blocking**:') without swallowing a
+                    # capitalized following sentence such as 'Note.' or 'Details.'.
                     line_cols = _leading_columns(line)
+                    consumed_lines = {idx}
                     while next_idx < n_lines:
                         next_line, next_fenced = tagged_lines[next_idx]
-                        in_own_span = span_opener_line.get(next_idx) == idx
+                        in_own_span = span_opener_line.get(next_idx) in consumed_lines
                         if (
                             next_fenced
                             or next_idx in indented_code
@@ -4398,13 +4490,15 @@ def _iter_metadata_fields(
                         if not need_cont:
                             break
                         val = f"{val} {next_stripped}".strip() if val else next_stripped
+                        consumed_lines.add(next_idx)
                         next_idx += 1
                 else:
                     # Preserve Markdown soft wraps (**Claims:**\nC1) and comma-wrapped claim lists
-                    # (including wrapped claims inside a code span opened by this line itself).
+                    # (including wrapped claims inside a code span opened by this field).
+                    consumed_lines = {idx}
                     while next_idx < n_lines:
                         next_line, next_fenced = tagged_lines[next_idx]
-                        in_own_span = span_opener_line.get(next_idx) == idx
+                        in_own_span = span_opener_line.get(next_idx) in consumed_lines
                         need_cont = (
                             not val
                             or (
@@ -4438,6 +4532,7 @@ def _iter_metadata_fields(
                         ):
                             break
                         val = f"{val} {next_stripped}".strip() if val else next_stripped
+                        consumed_lines.add(next_idx)
                         next_idx += 1
                         if key != "claims":
                             break
@@ -4447,14 +4542,19 @@ def _iter_metadata_fields(
                 if idx + 1 < n_lines:
                     next_line, next_fenced = tagged_lines[idx + 1]
                     next_stripped = next_line.strip()
+                    next_indented = next_line.startswith((" ", "\t"))
                     if (
                         not next_fenced
                         and (idx + 1) not in indented_code
                         and (idx + 1) not in excluded_blocks
                         and (idx + 1) not in table_lines
                         and next_stripped
-                        and not _SOFT_WRAP_STOP_RE.match(next_stripped)
                         and not _META_TAG_PREFIX_RE.match(next_stripped)
+                        and not next_stripped.startswith("**")
+                        and (
+                            (next_indented and not next_stripped.startswith("#"))
+                            or (not next_indented and not _SOFT_WRAP_STOP_RE.match(next_stripped))
+                        )
                     ):
                         yield ("ambiguous_header_continuation", "true")
             yield (key, val)
@@ -4609,9 +4709,9 @@ def _parse_review_report_with_meta(
         (idx for idx, (line, is_fenced) in enumerate(tagged[:findings_index]) if not is_fenced and line.startswith("## ")),
         findings_index,
     )
-    header_snapshot: str | None = None
-    header_scope: str | None = None
-    header_subagents: str | None = None
+    header_snapshots_seen: list[str | None] = []
+    header_scopes_seen: list[str] = []
+    header_subagents_seen: list[str] = []
     ambiguous_header_continuation = False
     ambiguous_compact_header = False
     for key, val in _iter_metadata_fields(tagged[:header_end], include_header_fields=True):
@@ -4619,14 +4719,24 @@ def _parse_review_report_with_meta(
             ambiguous_header_continuation = True
         elif key == "ambiguous_compact_header":
             ambiguous_compact_header = True
-        elif key == "snapshot" and header_snapshot is None:
-            parsed_snap = _parse_snapshot_value(val)
-            if parsed_snap is not None:
-                header_snapshot = parsed_snap
-        elif key == "scope" and header_scope is None and val:
-            header_scope = val
-        elif key == "subagents" and header_subagents is None and val:
-            header_subagents = val
+        elif key == "snapshot":
+            header_snapshots_seen.append(_parse_snapshot_value(val))
+        elif key == "scope" and val:
+            header_scopes_seen.append(val)
+        elif key == "subagents" and val:
+            header_subagents_seen.append(val)
+    valid_snaps = {s for s in header_snapshots_seen if s is not None}
+    header_snapshot: str | None = (
+        next(iter(valid_snaps))
+        if len(valid_snaps) == 1 and all(s is not None for s in header_snapshots_seen)
+        else None
+    )
+    header_scope: str | None = header_scopes_seen[0] if header_scopes_seen else None
+    if len(set(header_scopes_seen)) > 1:
+        ambiguous_compact_header = True
+    header_subagents: str | None = header_subagents_seen[0] if header_subagents_seen else None
+    if len(set(header_subagents_seen)) > 1:
+        ambiguous_compact_header = True
     extra_findings_after_tally = any(
         not is_fenced and line == "## Findings"
         for line, is_fenced in tagged[tally_index + 1:]
@@ -4663,14 +4773,33 @@ def _parse_review_report_with_meta(
         if not current_id:
             return
         body = "\n".join(all_body_lines).strip()
+        claims_entries: list[tuple[list[str], bool]] = []
+        blocking_entries: list[str | None] = []
+        for key, val in _iter_metadata_fields(body_tagged_lines):
+            if key == "claims":
+                claims_entries.append(_parse_declared_claims_detailed(val))
+            elif key == "blocking":
+                blocking_entries.append(_parse_blocking_value(val))
+        metadata_conflicts: list[str] = []
         declared_claims: list[str] = []
         declared_claims_final_unquoted = False
+        if len(claims_entries) == 1:
+            declared_claims, declared_claims_final_unquoted = claims_entries[0]
+        elif len(claims_entries) > 1:
+            first_ids = claims_entries[0][0]
+            if first_ids and all(ids == first_ids for ids, _ in claims_entries[1:]):
+                declared_claims, declared_claims_final_unquoted = claims_entries[0]
+            else:
+                metadata_conflicts.append("conflicting_claims_tags")
         declared_kind: str | None = None
-        for key, val in _iter_metadata_fields(body_tagged_lines):
-            if key == "claims" and not declared_claims:
-                declared_claims, declared_claims_final_unquoted = _parse_declared_claims_detailed(val)
-            elif key == "blocking" and declared_kind is None:
-                declared_kind = _parse_blocking_value(val)
+        if len(blocking_entries) == 1:
+            declared_kind = blocking_entries[0]
+        elif len(blocking_entries) > 1:
+            first_kind = blocking_entries[0]
+            if first_kind is not None and all(k == first_kind for k in blocking_entries[1:]):
+                declared_kind = first_kind
+            else:
+                metadata_conflicts.append("conflicting_blocking_tags")
         fhash = _sha256_text(
             _canonical_json({
                 "id": current_id,
@@ -4690,6 +4819,7 @@ def _parse_review_report_with_meta(
                 declared_claims=declared_claims,
                 declared_claims_final_unquoted=declared_claims_final_unquoted,
                 declared_kind=declared_kind,
+                metadata_conflicts=metadata_conflicts,
                 body=body,
             )
         )
@@ -5117,6 +5247,12 @@ def ingest_review(
             continue
         if _should_preserve_stored_hygiene(pf):
             continue
+        if pf.metadata_conflicts:
+            raise ClaimLedgerError(
+                f"Finding {pf.id} in {rev_rel} has conflicting inline metadata "
+                f"({', '.join(pf.metadata_conflicts)}); disambiguate the finding body or "
+                f"bind explicitly with --bind {pf.id}=<CLAIM_ID>:epistemic (or :hygiene)"
+            )
         if pf.declared_claims or pf.declared_kind:
             eff_kind = pf.declared_kind or ("epistemic" if pf.severity == "major" else "hygiene")
             if (

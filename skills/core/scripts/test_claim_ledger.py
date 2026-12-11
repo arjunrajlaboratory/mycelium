@@ -4950,3 +4950,128 @@ def test_codex_r3_block_boundaries_indented_code_scope_strip_backtick_comma_and_
     assert by16d["F4"].declared_kind == "hygiene"
     res16d = cl.ingest_review(ledger16, rev16d, repo16, is_full_review=True)
     assert res16d["full_review_recorded"] is False
+
+    # 16. Indented Scope/Sub-agents bullets, inline HTML comments + 4-space indented `-->`,
+    #     list-indented fenced code blocks, wrapped Blocking value below label with multiline code span,
+    #     conflicting repeated Claims/Blocking tags fail closed, `#Cell` evidence-table rows, and `no!`.
+    repo18, ledger18 = _basic_repo(tmp_path / "r9_hardening")
+    snap18 = cl.evaluate_ledger(ledger18, repo18).full_snapshot_hash
+
+    # 16a: Indented '- focus: C1 only' under Scope AND '- Skipped: Bioinformatics' under Sub-agents refuse --full.
+    rev18_scope = _write(
+        repo18 / ".living" / "outputs" / "reviews" / "r9_scope_bullet.md",
+        _valid_review(snapshot=snap18).replace(
+            "**Scope**: Whole repository",
+            "**Scope**: Whole repository\n  - focus: C1 only",
+        ),
+    )
+    assert cl.ingest_review(ledger18, rev18_scope, repo18, is_full_review=True)["full_review_recorded"] is False
+
+    rev18_skip = _write(
+        repo18 / ".living" / "outputs" / "reviews" / "r9_skip_bullet.md",
+        _valid_review(snapshot=snap18).replace(
+            "**Sub-agents run**: 7 specialists in 5 sub-agents",
+            "**Sub-agents run**: 7 specialists in 5 sub-agents\n  - Skipped: Bioinformatics",
+        ),
+    )
+    assert cl.ingest_review(ledger18, rev18_skip, repo18, is_full_review=True)["full_review_recorded"] is False
+
+    # 16b: Inline HTML comment, 4-space indented `-->` after blank line, 4-space fenced code block
+    #      inside numbered list, wrapped Blocking value below label, `#Cell` table row, and emphatic `no!`.
+    rev18_md = _write(
+        repo18 / ".living" / "outputs" / "reviews" / "r9_md_containers.md",
+        _valid_review(
+            snapshot=snap18,
+            findings_body=(
+                "### Code quality\n"
+                "#### Major\n"
+                "##### F1. Inline HTML comment hides draft C2 before live C1\n"
+                "Denominator checked <!-- Draft mapping:\n"
+                "**Claims**: C2\n"
+                "-->\n"
+                "**Claims**: C1\n\n"
+                "##### F2. Indented closer after blank line closes HTML comment cleanly\n"
+                "<!--\n"
+                "Draft note\n\n"
+                "    -->\n"
+                "**Claims**: C1\n\n"
+                "##### F3. Four-space fenced excerpt inside numbered list hides C2\n"
+                "1.  Previous review excerpt:\n\n"
+                "    ```markdown\n"
+                "    Draft mapping:\n\n"
+                "    **Claims**: C2\n"
+                "    ```\n\n"
+                "**Claims**: C1\n\n"
+                "##### F4. Hash-prefixed table cell must not end evidence table early\n"
+                "Metric | Value\n"
+                "--- | ---\n"
+                "#Patients | 220\n"
+                "**Blocking**: no\n\n"
+                "##### F5. Emphatic no! accepted as hygiene on bound mechanical Major\n"
+                "**Claims**: C2\n"
+                "**Blocking**: no!\n\n"
+                "#### Minor\n"
+                "##### F6. Blocking value wrapped below label with multiline backtick rationale\n"
+                "**Claims**: C1\n"
+                "**Blocking**:\n"
+                "yes (`manual check\n"
+                "could not reproduce the result`)\n"
+            ),
+            tally_overrides={"Code quality": (5, 1)},
+        ),
+    )
+    by18 = {pf.id: pf for pf in cl.parse_review_report(rev18_md, repo18)}
+    assert by18["F1"].declared_claims == ["C1"]
+    assert by18["F2"].declared_claims == ["C1"]
+    assert by18["F3"].declared_claims == ["C1"]
+    assert by18["F4"].declared_kind is None
+    assert by18["F5"].declared_kind == "hygiene"
+    assert by18["F6"].declared_kind == "epistemic"
+    sum18 = cl.ingest_review(ledger18, rev18_md, repo18, clear_claims=["C1", "C2"])
+    assert {u["id"] for u in sum18["unmapped_majors"]} == {"F4"}
+    assert "C1" not in sum18["cleared_claims"]
+
+    # 16c: Conflicting repeated **Claims** or **Blocking** tags fail closed until resolved or --bind overridden.
+    rev18_dup = _write(
+        repo18 / ".living" / "outputs" / "reviews" / "r9_dup_claims.md",
+        _valid_review(
+            snapshot=snap18,
+            findings_body=(
+                "### Statistics & causal inference\n"
+                "#### Major\n"
+                "##### F1. Conflicting repeated Claims tags\n"
+                "**Claims**: C2\n"
+                "**Claims**: C1\n"
+            ),
+            tally_overrides={"Statistics & causal inference": (1, 0)},
+        ),
+    )
+    with pytest.raises(cl.ClaimLedgerError, match="conflicting_claims_tags"):
+        cl.ingest_review(ledger18, rev18_dup, repo18, clear_claims=["C1", "C2"])
+    # Explicit --bind overrides the conflict cleanly.
+    sum18_bound = cl.ingest_review(
+        ledger18,
+        rev18_dup,
+        repo18,
+        bindings={"F1": (["C1"], "epistemic", None)},
+        clear_claims=["C1", "C2"],
+    )
+    assert "C1" not in sum18_bound["cleared_claims"]
+
+    rev18_dup_blk = _write(
+        repo18 / ".living" / "outputs" / "reviews" / "r9_dup_blocking.md",
+        _valid_review(
+            snapshot=snap18,
+            findings_body=(
+                "### Code quality\n"
+                "#### Minor\n"
+                "##### F1. Conflicting repeated Blocking tags\n"
+                "**Claims**: C1\n"
+                "**Blocking**: no\n"
+                "**Blocking**: yes\n"
+            ),
+            tally_overrides={"Code quality": (0, 1)},
+        ),
+    )
+    with pytest.raises(cl.ClaimLedgerError, match="conflicting_blocking_tags"):
+        cl.ingest_review(ledger18, rev18_dup_blk, repo18, clear_claims=["C1"])
