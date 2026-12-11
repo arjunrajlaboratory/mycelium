@@ -4645,3 +4645,117 @@ def test_codex_r3_pr2_positive_proof_scope_embedded_tables_fallback_legacy_and_s
     res11 = cl.ingest_review(ledger11, rev11_commit, repo11)
     assert ledger11.ingested_reviews[res11["review_hash"]]["covered_claims"] == []
     assert cl.plan_review(ledger11, repo11, analysis_dir="analysis/demo")["recommended_dispatch"] == "subagents"
+
+    # 13. Capacity note '7 specialists (host capacity: 5 sub-agents)' must NOT satisfy --full or dispatch proof.
+    repo12, ledger12 = _basic_repo(tmp_path / "r7_capacity_note")
+    snap12 = cl.evaluate_ledger(ledger12, repo12).full_snapshot_hash
+    rev12_cap = _write(
+        repo12 / ".living" / "outputs" / "reviews" / "r12_cap.md",
+        _valid_review(
+            snapshot=snap12,
+            scope="Whole analysis `analysis/demo`",
+            subagents_run="7 specialists (host capacity: 5 sub-agents)",
+            findings_body="No findings.\n",
+        ),
+    )
+    res12_cap = cl.ingest_review(ledger12, rev12_cap, repo12, is_full_review=True)
+    assert res12_cap["full_review_recorded"] is False
+    assert ledger12.ingested_reviews[res12_cap["review_hash"]]["dispatched_subagents"] is False
+
+    # 14. Thread-limit fallback without explicit 'in-line' ('7 specialists in 4 sub-agents (agent thread limit reached)')
+    #     remains eligible for --full fallback, but does NOT grant dispatched_subagents=True for future shortcuts.
+    rev12_tl = _write(
+        repo12 / ".living" / "outputs" / "reviews" / "r12_tl.md",
+        _valid_review(
+            snapshot=snap12,
+            scope="Whole analysis `analysis/demo`",
+            subagents_run="7 specialists in 4 sub-agents (agent thread limit reached)",
+            findings_body="No findings.\n",
+        ),
+    )
+    res12_tl = cl.ingest_review(ledger12, rev12_tl, repo12, is_full_review=True)
+    assert res12_tl["full_review_recorded"] is True
+    assert ledger12.ingested_reviews[res12_tl["review_hash"]]["dispatched_subagents"] is False
+
+    # 15. Pre-upgrade record lacking non_prose_hashes must NOT grant verification_re_review.
+    repo13, ledger13 = _basic_repo(tmp_path / "r7_no_non_prose")
+    ledger13.accept_assumption("C2", "a1", accepted_by="Dr. Ada Lovelace")
+    snap13 = cl.evaluate_ledger(ledger13, repo13).full_snapshot_hash
+    rev13 = _write(
+        repo13 / ".living" / "outputs" / "reviews" / "r13.md",
+        _valid_review(
+            snapshot=snap13,
+            scope="Whole analysis `analysis/demo`",
+            subagents_run="7 specialists in 5 sub-agents",
+            findings_body="No findings.\n",
+        ),
+    )
+    res13 = cl.ingest_review(ledger13, rev13, repo13, clear_claims=["C1", "C2", "C3"], is_full_review=True)
+    ledger13.ingested_reviews[res13["review_hash"]].pop("non_prose_hashes", None)
+    rep13 = repo13 / "analysis" / "demo" / "REPORT.md"
+    rep13.write_text(
+        rep13.read_text(encoding="utf-8").replace(
+            "Site effect survives adjustment for age and panel.",
+            "Site effect survives adjustment for age and gene panel.",
+        ),
+        encoding="utf-8",
+    )
+    assert cl.plan_review(ledger13, repo13, analysis_dir="analysis/demo")["recommended_dispatch"] == "subagents"
+
+    # 16. Wrong-analysis scoped report ('analysis directory analysis/other; focus: C3') must NOT grant coverage to 'demo'.
+    repo14, ledger14 = _basic_repo(tmp_path / "r7_wrong_analysis")
+    ledger14.accept_assumption("C2", "a1", accepted_by="Dr. Ada Lovelace")
+    snap14 = cl.evaluate_ledger(ledger14, repo14).full_snapshot_hash
+    rev14 = _write(
+        repo14 / ".living" / "outputs" / "reviews" / "r14_other.md",
+        _valid_review(
+            snapshot=snap14,
+            scope="analysis directory `analysis/other`; focus: C3",
+            subagents_run="7 specialists in 5 sub-agents (scoped review)",
+            findings_body="No findings.\n",
+        ),
+    )
+    res14 = cl.ingest_review(ledger14, rev14, repo14)
+    assert ledger14.ingested_reviews[res14["review_hash"]]["covered_claims"] == []
+
+    # 17. File-path focus ('focus: analysis/demo/03_reg.py') resolves to C3, and pipe-bearing prose
+    #     like 'P(Y | X)' does NOT invalidate embedded-table digest on prose-only edits.
+    repo15, ledger15 = _basic_repo(tmp_path / "r7_path_focus_and_pipe_prose")
+    ledger15.accept_assumption("C2", "a1", accepted_by="Dr. Ada Lovelace")
+    rep15 = repo15 / "analysis" / "demo" / "REPORT.md"
+    rep15.write_text(
+        rep15.read_text(encoding="utf-8").replace(
+            "Site effect survives adjustment for age and panel.",
+            "Conditional probability P(Y | X) > 0.5 survives adjustment for age and panel.",
+        ),
+        encoding="utf-8",
+    )
+    snap15_0 = cl.evaluate_ledger(ledger15, repo15).full_snapshot_hash
+    rev15_c12 = _write(
+        repo15 / ".living" / "outputs" / "reviews" / "r15_c12.md",
+        _valid_review(
+            snapshot=snap15_0,
+            scope="analysis directory `analysis/demo`; focus: C1, C2",
+            subagents_run="7 specialists in 5 sub-agents (scoped review)",
+            findings_body="No findings.\n",
+        ),
+    )
+    cl.ingest_review(ledger15, rev15_c12, repo15, clear_claims=["C1", "C2"])
+    rev15_path = _write(
+        repo15 / ".living" / "outputs" / "reviews" / "r15_path.md",
+        _valid_review(
+            snapshot=cl.evaluate_ledger(ledger15, repo15).full_snapshot_hash,
+            scope="analysis directory `analysis/demo`; focus: analysis/demo/03_reg.py",
+            subagents_run="7 specialists in 5 sub-agents (scoped review)",
+            findings_body="No findings.\n",
+        ),
+    )
+    res15_p = cl.ingest_review(ledger15, rev15_path, repo15, clear_claims=["C3"])
+    assert "C3" in ledger15.ingested_reviews[res15_p["review_hash"]]["covered_claims"]
+    rep15.write_text(
+        rep15.read_text(encoding="utf-8").replace("P(Y | X) > 0.5", "P(Y | X) exceeds 0.5"),
+        encoding="utf-8",
+    )
+    plan15 = cl.plan_review(ledger15, repo15, analysis_dir="analysis/demo")
+    assert plan15["dirty_claims"] == ["C3"]
+    assert plan15["recommended_dispatch"] == "verification_re_review"

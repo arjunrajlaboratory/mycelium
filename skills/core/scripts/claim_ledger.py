@@ -164,15 +164,15 @@ _CANONICAL_FALLBACK_CLAUSE_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
-_SUBAGENT_DISPATCH_COUNT_RE = re.compile(
-    r"(?:\bin|\bacross|\bvia|\busing|[(:,;])\s*(\d+)\s+(?:independent\s+)?(?:coding\s+)?sub-?agents?\b"
-    r"(?!\s+(?:self-)?skipped\b|\s+unavailable\b|\s+failed\b)",
+_SPECIALIST_DISPATCH_RE = re.compile(
+    r"^\s*(?:all\s+)?\d+\s+specialists?\s+(?:in|across|via|using)\s+(\d+)\s+(?:independent\s+)?(?:coding\s+)?sub-?agents?\b",
     re.IGNORECASE,
 )
 _SCOPE_FOCUS_CLAUSE_RE = re.compile(
-    r"(?:^|[;.,(\s])(?:focus\s*:|--focus(?:=|\s+))([^;.)]+)",
+    r"(?:^|[;.,(\s])(?:focus\s*:|--focus(?:=|\s+))([^;)]+)",
     re.IGNORECASE,
 )
+_TABLE_DELIM_CELL_RE = re.compile(r"^:?-{1,}:?$")
 _SPECIALIST_COUNT_RE = re.compile(r"^\s*(?:all\s+)?(\d+)\s+specialists?\b", re.IGNORECASE)
 _ZERO_SKIP_PHRASE_RE = re.compile(
     r"\b(?:0|zero|no|none)\s+(?:specialists?\s+|sub-?agents?\s+)?(?:self-)?skipped\b"
@@ -1725,10 +1725,9 @@ def compute_claim_hash(
             prose_hash = _sha256_text(sec_text)
             tagged_rep = _load_tagged_report(rp, report_cache=report_cache)
             if tagged_rep is not None:
+                table_idxs = _mark_gfm_table_lines(tagged_rep)
                 table_lines = [
-                    line.strip()
-                    for line, is_fenced in tagged_rep
-                    if not is_fenced and "|" in line
+                    tagged_rep[i][0].strip() for i in sorted(table_idxs)
                 ]
                 if table_lines:
                     embedded_tables_hash = _sha256_text("\n".join(table_lines))
@@ -3537,10 +3536,11 @@ def plan_review(
     def _rec_covers_current_non_prose(rec: dict[str, Any], cid: str) -> bool:
         cev = ev.claims[cid]
         np_map = rec.get("non_prose_hashes")
-        if isinstance(np_map, dict) and cid in np_map and cev.non_prose_hash:
-            return np_map.get(cid) == cev.non_prose_hash
-        ev_map = rec.get("evidence_hashes") or {}
-        return ev_map.get(cid) == cev.evidence_hash
+        return bool(
+            isinstance(np_map, dict)
+            and cev.non_prose_hash
+            and np_map.get(cid) == cev.non_prose_hash
+        )
 
     def _claim_has_verified_independent_review(cid: str) -> bool:
         """Return True only with positive proof that an independent sub-agent review covered *cid*
@@ -3867,15 +3867,62 @@ def _check_specialist_coverage(meta: _ReviewReportMeta) -> str | None:
     return None
 
 
+def _is_gfm_table_delimiter(line: str) -> bool:
+    stripped = line.strip()
+    if "|" not in stripped:
+        return False
+    inner = stripped
+    if inner.startswith("|"):
+        inner = inner[1:]
+    if inner.endswith("|"):
+        inner = inner[:-1]
+    cells = [c.strip() for c in inner.split("|")]
+    return bool(cells) and all(_TABLE_DELIM_CELL_RE.fullmatch(c) for c in cells)
+
+
+def _mark_gfm_table_lines(tagged_lines: list[tuple[str, bool]]) -> set[int]:
+    """Identify unfenced GFM Markdown table rows via delimiter rows, ignoring pipe-bearing prose."""
+    table_lines: set[int] = set()
+    n = len(tagged_lines)
+    idx = 0
+    while idx < n:
+        line, is_fenced = tagged_lines[idx]
+        if is_fenced:
+            idx += 1
+            continue
+        if (
+            idx > 0
+            and _is_gfm_table_delimiter(line)
+            and not tagged_lines[idx - 1][1]
+            and "|" in tagged_lines[idx - 1][0]
+            and tagged_lines[idx - 1][0].strip()
+        ):
+            table_lines.add(idx - 1)
+            table_lines.add(idx)
+            j = idx + 1
+            while j < n:
+                row, row_fenced = tagged_lines[j]
+                row_stripped = row.strip()
+                if row_fenced or not row_stripped or row_stripped.startswith(("#", ">")) or "|" not in row_stripped:
+                    break
+                table_lines.add(j)
+                j += 1
+            idx = j
+            continue
+        idx += 1
+    return table_lines
+
+
 def _header_dispatched_subagents(meta: _ReviewReportMeta) -> bool:
     """Return True iff *meta* affirmatively records full applicable specialist coverage in
-    independent sub-agents with no in-line fallback."""
+    independent sub-agents with no in-line or thread-limit fallback."""
     header = meta.subagents_run
     if not header or _check_specialist_coverage(meta) is not None:
         return False
-    stripped_skips = _ZERO_SKIP_PHRASE_RE.sub("", header)
-    m_disp = _SUBAGENT_DISPATCH_COUNT_RE.search(stripped_skips)
+    m_disp = _SPECIALIST_DISPATCH_RE.search(header)
     if not m_disp or int(m_disp.group(1)) <= 0:
+        return False
+    if _CANONICAL_FALLBACK_CLAUSE_RE.search(header):
         return False
     stripped_inline = _ZERO_INLINE_PHRASE_RE.sub("", header)
     if _INLINE_SUBAGENTS_RE.search(stripped_inline):
@@ -3883,8 +3930,29 @@ def _header_dispatched_subagents(meta: _ReviewReportMeta) -> bool:
     return True
 
 
-def _extract_scope_focus_claims(scope: str | None, known_ids: set[str]) -> set[str] | None:
-    """Extract explicitly focused claim IDs from a ``**Scope**:`` header, if a focus clause exists."""
+def _scope_targets_ledger_analysis(scope: str | None, ledger_analysis: str = "") -> bool:
+    """Return True if *scope* targets *ledger_analysis* (or whole repository / unset analysis)."""
+    if not scope:
+        return False
+    target = ledger_analysis.strip()
+    if not target:
+        return True
+    if _WHOLE_REPO_SCOPE_RE.search(scope):
+        return True
+    target_rx = re.sub(r"[-_]+", "[-_]", re.escape(target))
+    return bool(
+        re.search(
+            rf"(?:(?<![A-Za-z0-9_/-])|\banalysis/){target_rx}(?:/|(?![A-Za-z0-9_/-]))",
+            scope,
+            re.IGNORECASE,
+        )
+    )
+
+
+def _extract_scope_focus_claims(
+    scope: str | None, ledger: ClaimLedger, known_ids: set[str]
+) -> set[str] | None:
+    """Extract explicitly focused claim IDs (or claims backed by focused file paths) from ``**Scope**:``."""
     if not scope:
         return None
     m = _SCOPE_FOCUS_CLAUSE_RE.search(scope)
@@ -3894,7 +3962,23 @@ def _extract_scope_focus_claims(scope: str | None, known_ids: set[str]) -> set[s
         r"(?:^|\s)(?:cleared\s*:|--cleared(?:\b|=))", m.group(1), maxsplit=1, flags=re.IGNORECASE
     )[0]
     tokens = [tok.strip("` ") for tok in re.split(r"[,\s]+", raw_list) if tok.strip("` ")]
-    return {tok for tok in tokens if tok in known_ids}
+    path_to_claims: dict[str, set[str]] = defaultdict(set)
+    for c in ledger.claims:
+        for rel in (*c.scripts, *c.tables, *c.checks, *c.value_files):
+            norm = posixpath.normpath(rel.strip().lstrip("./"))
+            path_to_claims[norm].add(c.id)
+    out: set[str] = set()
+    for tok in tokens:
+        clean = tok.rstrip(".")
+        if tok in known_ids:
+            out.add(tok)
+        elif clean in known_ids:
+            out.add(clean)
+        else:
+            norm = posixpath.normpath(clean.lstrip("./"))
+            if norm in path_to_claims:
+                out |= path_to_claims[norm]
+    return out
 
 
 def _check_full_review_eligibility(
@@ -3971,9 +4055,8 @@ def _check_full_review_eligibility(
     spec_err = _check_specialist_coverage(meta)
     if spec_err is not None:
         return spec_err
-    stripped_skips = _ZERO_SKIP_PHRASE_RE.sub("", meta.subagents_run)
     if not unavailable_fallback:
-        m_disp = _SUBAGENT_DISPATCH_COUNT_RE.search(stripped_skips)
+        m_disp = _SPECIALIST_DISPATCH_RE.search(meta.subagents_run)
         if not m_disp or int(m_disp.group(1)) <= 0:
             return (
                 "incomplete_full_review:no_subagents_dispatched "
@@ -5100,11 +5183,11 @@ def ingest_review(
     is_diff_scope = bool(report_meta.scope and _DIFF_SCOPE_RE.search(report_meta.scope))
     if full_recorded:
         covered_now = set(ev_final.topo_order)
-    elif is_diff_scope or not report_meta.scope:
-        # Commit/PR/diff-only reports review a diff or historical commit, not the live working tree.
+    elif is_diff_scope or not _scope_targets_ledger_analysis(report_meta.scope, ledger.analysis):
+        # Commit/PR/diff-only or wrong-analysis reports do not certify live coverage for this ledger.
         covered_now = set()
     else:
-        focus_cids = _extract_scope_focus_claims(report_meta.scope, known_cids)
+        focus_cids = _extract_scope_focus_claims(report_meta.scope, ledger, known_cids)
         if focus_cids is not None:
             # Explicit focus bounds independent coverage even if --clear names out-of-focus claims.
             covered_now = focus_cids & (set(verified_evidence.keys()) | set(pinned_evidence.keys()))
