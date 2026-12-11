@@ -947,35 +947,63 @@ mycelium_reopen_post_tool_transaction() {
 # A session started inside a subproject (a folder with its own .living/) is
 # confined to it: Stop counts changes found by comparing the tree or the
 # history only there (session_file_changes.py read_scope_file).
-# SessionStart writes STATE_DIR/session-scope.txt once, at a fresh start.
-# Every Stop and later SessionStart passes the folder the session runs in
-# now; the first time that lies outside the scope, the file is removed for
-# good and the whole repository counts, as for a session started at the
-# root. Comparison is exact, so a folder spelled differently drops the scope
-# too: being unscoped only ever makes Stop see more.
+# SessionStart writes STATE_DIR/session-scope.txt once, at a fresh start, and
+# only when the session starts in a subproject. Every Stop and SessionStart
+# passes the folder the session runs in now. The file is removed for good,
+# and the whole repository counts, as for a session started at the root,
+# the first time that folder lies outside the scope, or once the session is
+# seen in another checkout of the repository: a hook there removes this
+# checkout's file, and a run directory there removes it here. Comparison is
+# exact, so a folder spelled differently drops the scope too: being unscoped
+# only ever makes Stop see more.
 mycelium_drop_scope_outside() {
   local repo_root="$1"
   local cwd="$2"
   local file="${STATE_DIR:-}/session-scope.txt"
-  local repo="" here="" rel="" root="" inside=false
+  local override="${MYCELIUM_STATE_DIR:-}"
+  local repo="" here="" rel="" root="" roots="" inside=false
+  local line="" other="" host="" sid="${HOST_SESSION_ID:-}" sibling=""
+  local own=false
+  # This checkout's file, only when STATE_DIR is this session's own run
+  # directory (a checkout where the session has no state yet has none).
   [[ "${MYCELIUM_SESSION_SCOPED:-false}" == true && -n "${STATE_DIR:-}" \
-    && "$STATE_DIR" != "${MYCELIUM_SHARED_STATE_DIR:-}" ]] || return 0
-  [[ -f "$file" && ! -L "$file" && -s "$file" ]] || return 0
+    && "$STATE_DIR" != "${MYCELIUM_SHARED_STATE_DIR:-}" ]] && own=true
   repo=$(cd "$repo_root" 2>/dev/null && pwd -P) || repo=""
-  here=$(cd "$cwd" 2>/dev/null && pwd -P) || here=""
-  if [[ -n "$repo" && -n "$here" ]]; then
-    rel="$here/"
-    case "$rel" in
-      "$repo/"*)
-        rel="${rel#"$repo"/}"
-        while IFS= read -r root || [[ -n "$root" ]]; do
-          [[ -n "$root" ]] || continue
-          case "$rel" in "$root/"*) inside=true ;; esac
-        done < "$file"
-        ;;
-    esac
+  if [[ "$own" == true && -f "$file" && ! -L "$file" ]]; then
+    # Read once: a concurrent Stop may remove the file meanwhile.
+    roots=$(cat "$file" 2>/dev/null) || roots=""
+    here=$(cd "$cwd" 2>/dev/null && pwd -P) || here=""
+    if [[ -n "$roots" && -n "$repo" && -n "$here" ]]; then
+      rel="$here/"
+      case "$rel" in
+        "$repo/"*)
+          rel="${rel#"$repo"/}"
+          while IFS= read -r root; do
+            [[ -n "$root" ]] || continue
+            case "$rel" in "$root/"*) inside=true ;; esac
+          done <<<"$roots"
+          ;;
+      esac
+    fi
   fi
-  [[ "$inside" == true ]] && return 0
+  # Other checkouts of this repository (only when it has linked worktrees,
+  # which plain file tests tell): a run directory there means this session
+  # was there; a scope file there was recorded before this checkout saw it.
+  if [[ -n "$repo" && "$override" != /* ]] && mycelium_valid_session_id "$sid" \
+    && { [[ -f "$repo/.git" ]] || [[ -d "$repo/.git/worktrees" ]]; }; then
+    host=$(mycelium_hook_host)
+    while IFS= read -r line; do
+      [[ "$line" == "worktree "* ]] || continue
+      other=$(cd "${line#worktree }" 2>/dev/null && pwd -P) || continue
+      [[ "$other" != "$repo" ]] || continue
+      sibling="$other/${override:-.mycelium}/run/$host/$sid"
+      [[ -e "$sibling" ]] || continue
+      inside=false
+      [[ -d "$sibling" && ! -L "$sibling" ]] \
+        && rm -f "$sibling/session-scope.txt" 2>/dev/null
+    done < <(git -C "$repo" worktree list --porcelain 2>/dev/null)
+  fi
+  [[ "$inside" == true || "$own" != true ]] && return 0
   rm -f "$file" 2>/dev/null || true
 }
 

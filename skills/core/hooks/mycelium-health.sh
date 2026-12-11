@@ -678,9 +678,12 @@ LOG_EOF
         --output "$SESSION_BASELINE_FILE" >/dev/null 2>&1 \
         || rm -f "$SESSION_BASELINE_FILE" "$STATE_DIR/session-scope.txt"
     fi
-    mycelium_drop_scope_outside "$REPO_ROOT" "$CWD"
   fi
 fi
+
+# Every start, including one that keeps an open transaction (compact,
+# resume), checks the folder the session runs in now against its scope.
+mycelium_drop_scope_outside "$REPO_ROOT" "$CWD"
 
 # A fresh startup never continues an earlier turn, so it drops any carried
 # baseline and start time. Run directories of ended host sessions keep theirs

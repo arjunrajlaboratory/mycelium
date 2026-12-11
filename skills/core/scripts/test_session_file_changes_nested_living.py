@@ -367,11 +367,12 @@ def test_collect_scopes_unattributed_changes_to_session_subproject(
     for idx in range(5):
         (other_overflow / f"f_{idx}.txt").write_text("x\n")
 
-    assert _collect(repo, baseline) == []
+    # Only the sibling's notes are listed (Stop never counts notes as work).
+    assert _collect(repo, baseline) == ["other/.living/decisions.md"]
 
     # Unattributed shell edit inside sub/ IS detected.
     (repo / "sub" / "shell_edit.py").write_text("print(1)\n")
-    assert _collect(repo, baseline) == ["sub/shell_edit.py"]
+    assert _collect(repo, baseline) == ["other/.living/decisions.md", "sub/shell_edit.py"]
 
 
 def test_collect_keeps_explicit_activity_outside_subproject(
@@ -515,6 +516,8 @@ def test_scope_file_records_where_the_session_starts(tmp_path: Path) -> None:
 
     # Missing, emptied, malformed, undecodable or linked: the whole repository.
     assert sfc.read_scope_file(state / "missing.txt") == ()
+    (state / "sep.txt").write_text("a\u2028b\n")
+    assert sfc.read_scope_file(state / "sep.txt") == ("a\u2028b",)
     for bad in (b"../up\n", b"/abs\n", b"sub/../other\n", b"s\xffb\n"):
         (state / "bad.txt").write_bytes(bad)
         assert sfc.read_scope_file(state / "bad.txt") == ()
@@ -534,7 +537,7 @@ def test_scope_comes_from_the_reported_folder_not_the_start_folder(
     assert sfc._session_scope_from_anchors(repo, [str(repo / "sub")]) == ["sub"]
 
 
-def test_root_notes_count_for_a_subproject_session_but_sibling_notes_do_not(
+def test_every_notes_folder_counts_so_a_notes_only_turn_is_seen(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo = _repo(tmp_path)
@@ -542,7 +545,9 @@ def test_root_notes_count_for_a_subproject_session_but_sibling_notes_do_not(
     baseline = sfc.build_snapshot(repo, [str(repo / "sub")])
     _append(repo / ".living" / "learnings.md")
     _append(repo / "other" / ".living" / "learnings.md")
-    assert _collect(repo, baseline) == [".living/learnings.md"]
+    assert _collect(repo, baseline) == [
+        ".living/learnings.md", "other/.living/learnings.md"
+    ]
 
 
 def test_scope_uses_the_folder_spelling_git_reports(tmp_path: Path) -> None:
@@ -557,3 +562,25 @@ def test_scope_uses_the_folder_spelling_git_reports(tmp_path: Path) -> None:
     assert sfc.collect_changes(repo, baseline, scope_roots=("SUB",)) == ["sub/work.py"]
     composed, decomposed = "caf\u00e9", "cafe\u0301"
     assert sfc._in_scope(f"{composed}/x.py", (decomposed,))
+
+
+def test_committing_a_rename_staged_before_the_session_is_not_its_work(
+    tmp_path: Path,
+) -> None:
+    repo = _repo(tmp_path)
+    (repo / "sub" / "model.py").write_text("m = 1\n")
+    _git(repo, "add", "sub/model.py")
+    _git(repo, "commit", "-q", "-m", "model")
+    _git(repo, "mv", "sub/model.py", "other/model.py")
+    baseline = sfc.build_snapshot(repo)
+    _git(repo, "commit", "-q", "-m", "move")
+    assert sfc.collect_changes(repo, baseline) == []
+    assert _collect_scoped(repo, baseline, ("sub",)) == []
+    # A rename the session makes still counts by both paths.
+    _git(repo, "mv", "other/model.py", "sub/model2.py")
+    _git(repo, "commit", "-q", "-m", "back")
+    assert sfc.collect_changes(repo, baseline) == ["other/model.py", "sub/model2.py"]
+
+
+def _collect_scoped(repo: Path, baseline: dict, scope: tuple[str, ...]) -> list[str]:
+    return sfc.collect_changes(repo, baseline, scope_roots=scope)

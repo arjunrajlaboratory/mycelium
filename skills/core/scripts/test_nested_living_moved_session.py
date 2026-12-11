@@ -200,3 +200,23 @@ def test_a_root_session_moving_between_turns_stays_unscoped(tmp_path, host, in_f
     stop = _stop(host, proc_cwd, payload, active=False)
     assert _blocked(stop), stop.stdout
     assert "later.py" in stop.stdout
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+def test_a_round_trip_through_a_worktree_drops_the_scope(tmp_path, host, in_folder):
+    main, worktree = _checkouts(tmp_path)
+    start_cwd = main / "sub" if in_folder else main
+    home = {"cwd": str(main / "sub"), "session_id": SID}
+    start = _run(host, "mycelium-health.sh", start_cwd,
+                 {**home, "source": "startup", "hook_event_name": "SessionStart"})
+    assert start.returncode == 0, start.stderr
+    assert not _blocked(_stop(host, start_cwd, home, active=False))
+
+    # An idle turn in the linked worktree's sub/, then back home.
+    sub = worktree / "sub"
+    away = {"cwd": str(sub), "session_id": SID}
+    assert not _blocked(_stop(host, sub if in_folder else worktree, away, active=False))
+    (main / "other.py").write_text("y = 5\n")
+    stop = _stop(host, start_cwd, home, active=False)
+    assert _blocked(stop), stop.stdout
+    assert "other.py" in stop.stdout

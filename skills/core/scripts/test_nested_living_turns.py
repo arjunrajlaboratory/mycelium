@@ -442,3 +442,43 @@ def test_a_notes_only_turn_in_a_capped_subproject_cannot_excuse_later_work(
     (lab / "part-000.txt").write_text("changed\n")
     later = stop()
     assert _blocked(later), later.stdout
+
+
+def test_a_cleared_session_cannot_reuse_a_note_from_its_old_folder(tmp_path):
+    # After /clear Claude Code keeps CLAUDE_PROJECT_DIR at the old folder, so
+    # its notes satisfy Stop; a notes-only turn there must still be seen.
+    repo = _repo(tmp_path)
+    env = {"CLAUDE_PROJECT_DIR": str(repo / "other")}
+    session = Session(repo, "claude", True, "cleared")
+    assert session.run("mycelium-health.sh",
+                       {"source": "clear", "hook_event_name": "SessionStart"},
+                       env).returncode == 0
+    stop = lambda: session.run(  # noqa: E731
+        "mycelium-stop-check.sh",
+        {"hook_event_name": "Stop", "stop_hook_active": False}, env)
+    assert not _blocked(stop())
+    _note(repo / "other" / ".living", "notes only")
+    assert not _blocked(stop())
+    time.sleep(1.1)
+    (repo / "sub" / "work.py").write_text("x = 7\n")
+    later = stop()
+    assert _blocked(later), later.stdout
+    assert "work.py" in later.stdout
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+def test_a_compact_outside_the_subproject_drops_the_scope(tmp_path, host, in_folder):
+    repo = _repo(tmp_path)
+    session = Session(repo, host, in_folder, "compact-out")
+    session.start()
+    session.edit()  # opens this turn's transaction
+    _move(session, repo)
+    assert session.run("mycelium-health.sh",
+                       {"source": "compact", "hook_event_name": "SessionStart"}
+                       ).returncode == 0
+    _move(session, repo / "sub")
+    assert not (session.run_dir / "session-scope.txt").exists()
+    (repo / "other" / "sibling.py").write_text("s = 1\n")
+    stop = session.stop()
+    assert _blocked(stop), stop.stdout
+    assert "sibling.py" in stop.stdout

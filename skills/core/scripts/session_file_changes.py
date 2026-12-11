@@ -1518,7 +1518,9 @@ def read_scope_file(path: Path | None) -> tuple[str, ...]:
         text = path.read_text(encoding="utf-8")
     except (OSError, ValueError):
         return ()
-    roots = _valid_root_list([line for line in text.splitlines() if line])
+    # Lines end in "\n" only (as the hooks read them); a folder name with any
+    # other line separator stays one root.
+    roots = _valid_root_list([line for line in text.split("\n") if line])
     return tuple(roots) if roots else ()
 
 
@@ -1535,20 +1537,18 @@ def _scope_key(path: str) -> str:
 def _in_scope(path: str, scope_roots: tuple[str, ...]) -> bool:
     """True when no scope is set or ``path`` is a scope root or lies inside one.
 
-    Notes in the root's ``.living/`` or an enclosing project's also count:
-    Stop never treats them as work, but a turn that changed only notes must
-    still be seen, so the next turn's baseline moves past them and they cannot
-    excuse later work. A sibling project's notes are not the session's.
+    Notes in any ``.living/`` folder also count. Stop never treats them as
+    work, but a turn that changed only notes must still be seen, so the next
+    turn's baseline moves past them: any notes folder Stop accepts as
+    reflection (the root's, one on the session's path, one named by the
+    host's project folder) can then never excuse a later turn's work.
     """
     if not scope_roots:
         return True
     normalized = _scope_key(path.rstrip("/"))
     roots = [_scope_key(root) for root in scope_roots]
-    parts = normalized.split("/")
-    if ".living" in parts:
-        owner = "/".join(parts[: parts.index(".living")])
-        if not owner or any(root.startswith(owner + "/") for root in roots):
-            return True
+    if ".living" in normalized.split("/"):
+        return True
     return any(normalized == root or normalized.startswith(root + "/") for root in roots)
 
 
@@ -1866,6 +1866,13 @@ def collect_changes(
         baseline_files = baseline.get("files", {}) if baseline else {}
         if not isinstance(baseline_files, dict):
             baseline_files = {}
+        # The old path of a rename already staged at the snapshot was absent
+        # then (git lists a commit of that rename by both paths).
+        staged_away = {
+            entry["previous_path"]: {"stat": None}
+            for entry in baseline_files.values()
+            if isinstance(entry, dict) and isinstance(entry.get("previous_path"), str)
+        }
         changed.update(
             path
             for path in committed
@@ -1873,7 +1880,9 @@ def collect_changes(
             and (
                 path in changed
                 or comparator is None
-                or not comparator.keeps_baseline_bytes(path, baseline_files.get(path))
+                or not comparator.keeps_baseline_bytes(
+                    path, baseline_files.get(path, staged_away.get(path))
+                )
             )
         )
     except GitFailed as exc:
