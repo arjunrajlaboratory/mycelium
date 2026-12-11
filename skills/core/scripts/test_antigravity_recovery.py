@@ -89,7 +89,7 @@ def test_batched_positive_reminders_survive_until_individual_acknowledgement(cyc
                 record["status"] = "DONE"
         write()
     first = ag.dispatch("PreInvocation", dict(payload, initialNumSteps=6))["injectSteps"][0]["ephemeralMessage"]
-    assert "MYCELIUM POST-ACTION PROTOCOL — MANDATORY" in first
+    assert "MYCELIUM POST-ACTION PROTOCOL:" in first
     tokens = [f"{payload['conversationId']}-turn-0-step-{step}" for step in (3, 5)]
     for token in tokens:
         assert first.count(f"[Mycelium reminder {token}]") == 1

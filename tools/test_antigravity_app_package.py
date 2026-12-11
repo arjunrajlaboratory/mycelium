@@ -279,7 +279,9 @@ def test_installed_app_hook_command_runs_from_plugin_root_with_exact_native_iden
                "transcriptPath": str(transcript), "invocationNum": 0, "initialNumSteps": 1,
                "lastUserInput": "synthetic", "modelName": "gemini-4-argon-medium"}
     command = json.loads((target / "hooks.json").read_text())["mycelium"]["PreInvocation"][0]["command"]
-    env = dict(os.environ, HOME=str(home))
+    # The start launches its knowledge worker detached; wait for it, so its
+    # notice never lands between the snapshots below.
+    env = dict(os.environ, HOME=str(home), MYCELIUM_KNOWLEDGE_AUDIT_WAIT="1")
     result = subprocess.run(["bash", "-c", command], input=json.dumps(payload), text=True, capture_output=True,
                             cwd=target, env=env, timeout=120)
     assert result.returncode == 0, result.stderr

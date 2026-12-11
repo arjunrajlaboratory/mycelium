@@ -151,7 +151,7 @@ knowledge and optional domain steps below after the base scaffold succeeds.
 1. Run `skills/core/scripts/init_knowledge.py` to create domain files from templates. Existing files are preserved (idempotent).
 2. For each project with a `.living/` directory: run `skills/core/scripts/generate_index.py` to create/update `.living/INDEX.md`.
 3. Check each project's MEMORY.md (in `~/.claude/projects/*/memory/`). If missing the "Global Knowledge Domains" table, append it from `skills/core/templates/knowledge/domain-table.md`.
-4. Verify the knowledge system is functional: check `~/.mycelium/knowledge/.last-audit` exists, confirm domain file count, report summary.
+4. Verify the knowledge system is functional: confirm the domain file count and report a summary. The first daily audit writes `~/.mycelium/knowledge/.last-audit` after the next session start.
 
 **Notes**:
 - This mode is **global** — it sets up `~/.mycelium/knowledge/` which is shared across all projects.

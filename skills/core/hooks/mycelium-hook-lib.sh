@@ -2395,6 +2395,47 @@ mycelium_bash_exit() {
   python3 -c "$MYCELIUM__PY_BASH_EXIT"
 }
 
+# mycelium_post_tool_bash_exit VAR: the exit status of the Bash call whose
+# PostToolUse or PostToolUseFailure payload is held in variable VAR, read the
+# way each host proves it. Sets MYCELIUM_HOOK_EVENT, MYCELIUM_BACKGROUND_LAUNCH
+# (1 when the hook ran as a background job started, before it ended) and
+# MYCELIUM_BASH_EXIT (a number, or empty when the host gave no status).
+# - A background launch: no status yet, whatever the payload says.
+# - Claude's PostToolUseFailure: "Exit code N" in its error text, else none
+#   (a denied, interrupted or timed-out call carries no code).
+# - Claude's PostToolUse fires only for a successful call and its response
+#   has no exit field, so the event is the evidence: 0. A number decoded from
+#   the response would come from the command's own output.
+# - Other hosts: the structured exit field of the response, when there is one
+#   (Codex's Bash response is empty: no status).
+# Callers preload: opt:hook_event_name, get:tool_input.run_in_background,
+# get:tool_response.backgroundTaskId, opt:error and exit:.
+mycelium_post_tool_bash_exit() {
+  mycelium__payload_name_ok "$1" || return 1
+  MYCELIUM_HOOK_EVENT=$(mycelium_json_get_optional_string 'hook_event_name' "$1") \
+    || MYCELIUM_HOOK_EVENT=""
+  MYCELIUM_BACKGROUND_LAUNCH=0
+  if [[ "$(mycelium_json_get 'tool_input.run_in_background' "$1")" == "True" \
+    || -n "$(mycelium_json_get 'tool_response.backgroundTaskId' "$1")" ]]; then
+    MYCELIUM_BACKGROUND_LAUNCH=1
+  fi
+  MYCELIUM_BASH_EXIT=""
+  if [[ "$MYCELIUM_HOOK_EVENT" == "PostToolUseFailure" ]]; then
+    local failure_text
+    failure_text=$(mycelium_json_get_optional_string 'error' "$1") || failure_text=""
+    if [[ "$failure_text" =~ ^Exit\ code\ (-?[0-9]+) ]]; then
+      MYCELIUM_BASH_EXIT="${BASH_REMATCH[1]}"
+    fi
+  elif [[ "$MYCELIUM_BACKGROUND_LAUNCH" == 1 ]]; then
+    :
+  elif [[ "$(mycelium_hook_host)" == "claude" \
+    && ( -z "$MYCELIUM_HOOK_EVENT" || "$MYCELIUM_HOOK_EVENT" == "PostToolUse" ) ]]; then
+    MYCELIUM_BASH_EXIT=0
+  else
+    MYCELIUM_BASH_EXIT=$(mycelium_bash_exit "$1")
+  fi
+}
+
 # mycelium_edit_status VAR: print true, false, or unknown for the edit whose
 # payload is held in variable VAR.
 mycelium_edit_status() {
