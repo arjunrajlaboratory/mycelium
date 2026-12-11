@@ -611,9 +611,9 @@ def test_a_notes_folder_in_another_spelling_counts_in_scope():
 
 
 def _touch_later(path: Path, text: str) -> None:
-    before = path.stat().st_mtime_ns
+    # A new size, so the change is seen whatever the clock's resolution.
+    assert len(text) != path.stat().st_size
     path.write_text(text)
-    os.utime(path, ns=(before + 5_000_000_000, before + 5_000_000_000))
 
 
 def test_notes_never_crowd_project_files_out_of_a_capped_fingerprint(
@@ -632,7 +632,7 @@ def test_notes_never_crowd_project_files_out_of_a_capped_fingerprint(
     (lab / "analysis.py").write_text("x = 1\n")
     baseline = sfc.build_snapshot(repo, [str(repo)])
     assert "lab/" in baseline["overflow_dirs"]
-    _touch_later(lab / "analysis.py", "x = 2\n")
+    _touch_later(lab / "analysis.py", "x = 20\n")
     assert _collect(repo, baseline) == ["lab/"]
 
 
@@ -651,5 +651,5 @@ def test_a_notes_only_change_in_a_capped_folder_is_reported_as_notes(
     assert "lab/" in baseline["overflow_dirs"]
     _append(lab / ".living" / "learnings.md")
     assert _collect(repo, baseline) == ["lab/.living/"]
-    _touch_later(lab / "f0.txt", "y\n")
+    _touch_later(lab / "f0.txt", "yy\n")
     assert _collect(repo, baseline) == ["lab/"]
