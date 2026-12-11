@@ -435,7 +435,7 @@ hook, filesystem, or lifecycle boundaries.
       of every path git lists in it, never a sample: an in-place edit of any
       file (first, last, past the cap, notes or project) is reported. The
       work is bounded by a deadline; past it the fingerprint is `unknown`
-      and only the folder's own metadata is compared (regression pattern 57).
+      and only the folder's own metadata is compared (regression pattern 58).
 - [ ] Session accounting reads a bounded amount of work-tree content:
       each snapshot hashes at most its file and byte budget, including when
       an output grows between scanning and reading, and each Stop
