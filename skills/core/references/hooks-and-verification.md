@@ -27,15 +27,11 @@ native `PreInvocation`, `PreToolUse`, `PostToolUse`, `PostInvocation`, and
 
 Codex requires each exact plugin command hook to be reviewed and trusted, and
 it binds each approval to the installed plugin's contents, so after first
-install and after every plugin upgrade or reinstall, approve all thirteen Mycelium
-hooks in order: fully quit the desktop app if it is running and start it again,
-trust only the `mycelium@mycelium`
-hooks, then fully exit and restart it (on 0.169.0 the first start after a
-GitHub-marketplace install changed the plugin and voided earlier approval). Until then Codex skips the hooks
-without any warning inside the task. On Codex 0.169.0 (observed on one machine),
-trusting in the terminal CLI's `/hooks` saved an incomplete approval: `/hooks`
-showed every hook as active while Codex still skipped them. Approvals saved
-while the Codex desktop app was running were complete. The generated
+install and after every plugin upgrade or reinstall, the user approves all
+thirteen Mycelium hooks and restarts Codex, in the order of step 14 of
+`Mode: init` in `modes-setup.md` (open the app once before trusting). Until
+then Codex skips the hooks without any warning inside the task, and an
+incomplete approval can look complete in `/hooks`. The generated
 `MYCELIUM.md` therefore tells the root agent to check once, at the start of the
 task, for the `SESSION HANDOFF PATH:` line that SessionStart injects and to
 warn the user when it is missing.

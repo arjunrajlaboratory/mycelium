@@ -49,16 +49,14 @@ knowledge and optional domain steps below after the base scaffold succeeds.
     the installed plugin's contents, so after every plugin install, upgrade, or
     reinstall tell the user to review and trust the thirteen plugin hooks, fully
     exit Codex, and restart it so the approved hook set is loaded at
-    SessionStart. On Codex 0.169.0, terminal `/hooks` was observed to save an
-    incomplete approval (the hooks show as trusted but are still skipped);
-    only approvals made while the Codex desktop app was running were complete,
-    so point the user to the desktop app for now (Settings → Hooks, Mycelium
-    under From Plugins; approve only the `mycelium@mycelium` hooks, not other
-    pending ones). Also on 0.169.0, the first desktop-app start after a GitHub-marketplace
-    install or upgrade changed the installed plugin and voided earlier
-    approval, so the user should fully quit the app if it is running and open
-    it again, then trust, then quit and reopen it (the README's "Approve after
-    the first start" steps).
+    SessionStart. Give the user the order, because the first start after an
+    install can change the installed plugin and void an approval given before
+    it: (1) fully quit and reopen the Codex desktop app; (2) trust only the
+    thirteen `mycelium@mycelium` hooks there (terminal `/hooks` approvals have
+    been incomplete); (3) fully quit and reopen the app, and restart open CLI
+    sessions; (4) confirm with `codex app-server` `hooks/list` that all
+    thirteen are `trusted`. The README's "Approve after the first start"
+    section has the details.
 
 **References to consult**:
 - `skills/core/references/folder-structure.md` — canonical target structure
@@ -158,7 +156,7 @@ knowledge and optional domain steps below after the base scaffold succeeds.
 **Notes**:
 - This mode is **global** — it sets up `~/.mycelium/knowledge/` which is shared across all projects.
 - Safe to run multiple times. Existing domain files and their entries are never overwritten.
-- The weekly audit (triggered by `mycelium-health.sh`) handles ongoing maintenance: staleness checks, INDEX.md regeneration, skills sync, dedup.
+- The daily audit (triggered by `mycelium-health.sh`) handles ongoing maintenance: staleness checks, INDEX.md regeneration, skills sync, dedup.
 - Domain files start empty (header + trigger only). Entries accumulate through the post-action protocol's knowledge promotion step and the crystallize mode.
 
 **References to consult**:
