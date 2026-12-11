@@ -6188,6 +6188,8 @@ def ingest_review(
             return False
         if stored_rel == rev_rel:
             return True
+        if stored_rel.casefold() != rev_rel.casefold():
+            return False
         try:
             stored_target = _resolve_contained_path(stored_rel, root_abs)
             return os.path.samefile(stored_target, target_rev)

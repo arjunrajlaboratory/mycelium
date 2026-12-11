@@ -6916,3 +6916,34 @@ def test_structured_json_review_sidecar_codex_hardening_invariants(tmp_path: Pat
         assert ledger8.get_claim("C2").cleared_hash is None
         assert res_alias1["review_hash"] not in ledger8.ingested_reviews
         assert cl.gate_crystallize(ledger8, repo8, ["C2"])["allowed"] == []
+
+    # Distinct hardlinked report path with its own sidecar must NOT revoke/supersede rev8.
+    _seal(
+        rev8,
+        {
+            "schema_version": rrm.SCHEMA_VERSION,
+            "report_sha256": None,
+            "snapshot": snap8,
+            "scope": {"kind": "whole_analysis", "analysis": "demo"},
+            "dispatch": {"mode": "subagents", "specialists_run": 7, "subagents_used": 5},
+            "findings": [],
+        },
+    )
+    res_hl1 = cl.ingest_review(ledger8, rev8, repo8, clear_claims=["C1", "C2"], is_full_review=True)
+    hardlink_rev = rev8.with_name("r_hardlink_copy.md")
+    os.link(rev8, hardlink_rev)
+    _seal(
+        hardlink_rev,
+        {
+            "schema_version": rrm.SCHEMA_VERSION,
+            "report_sha256": None,
+            "snapshot": snap8,
+            "scope": {"kind": "scoped", "analysis": "demo", "focus_claims": ["C1"]},
+            "dispatch": {"mode": "subagents", "specialists_run": 7, "subagents_used": 5},
+            "findings": [],
+        },
+    )
+    cl.ingest_review(ledger8, hardlink_rev, repo8, clear_claims=["C1"])
+    assert ledger8.get_claim("C2").cleared_hash is not None
+    assert res_hl1["review_hash"] in ledger8.ingested_reviews
+    assert ledger8.last_full_review_hash == snap8

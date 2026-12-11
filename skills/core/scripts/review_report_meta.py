@@ -1092,7 +1092,6 @@ def seal_sidecar_file(
                 except OSError:
                     pass
             raise
-        _assert_parent_unchanged()
         if report_name is not None and report_path is not None:
             post_rep_bytes, _ = _read_regular_from_dirfd(
                 parent_fd,
@@ -1104,6 +1103,7 @@ def seal_sidecar_file(
                 raise ReviewSidecarError(
                     f"Review report {report_path} changed concurrently after sealing; re-verify and re-seal"
                 )
+        _assert_parent_unchanged()
         return parsed, sha256_bytes(payload)
     finally:
         os.close(parent_fd)
