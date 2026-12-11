@@ -220,3 +220,38 @@ def test_a_round_trip_through_a_worktree_drops_the_scope(tmp_path, host, in_fold
     stop = _stop(host, start_cwd, home, active=False)
     assert _blocked(stop), stop.stdout
     assert "other.py" in stop.stdout
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+def test_a_refused_start_elsewhere_still_drops_the_scope(tmp_path, host, in_folder):
+    main, worktree = _checkouts(tmp_path)
+    start_cwd = main / "sub" if in_folder else main
+    home = {"cwd": str(main / "sub"), "session_id": SID}
+    start = _run(host, "mycelium-health.sh", start_cwd,
+                 {**home, "source": "startup", "hook_event_name": "SessionStart"})
+    assert start.returncode == 0, start.stderr
+    # The worktree's notes folder holds a link, so SessionStart refuses there.
+    learnings = worktree / ".living" / "learnings.md"
+    learnings.unlink()
+    learnings.symlink_to(tmp_path / "elsewhere.md")
+    away = {"cwd": str(worktree / "sub"), "session_id": SID}
+    _run(host, "mycelium-health.sh", worktree / "sub" if in_folder else worktree,
+         {**away, "source": "compact", "hook_event_name": "SessionStart"})
+    assert not (main / ".mycelium" / "run" / host / SID / "session-scope.txt").exists()
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+def test_a_read_only_sibling_run_does_not_fail_stop(tmp_path, host, in_folder):
+    main, worktree = _checkouts(tmp_path)
+    start_cwd = main / "sub" if in_folder else main
+    home = {"cwd": str(main / "sub"), "session_id": SID}
+    _run(host, "mycelium-health.sh", start_cwd,
+         {**home, "source": "startup", "hook_event_name": "SessionStart"})
+    assert not _blocked(_stop(host, start_cwd, home, active=False))
+    run = main / ".mycelium" / "run" / host / SID
+    run.chmod(0o555)
+    try:
+        away = {"cwd": str(worktree / "sub"), "session_id": SID}
+        _stop(host, worktree / "sub" if in_folder else worktree, away, active=False)
+    finally:
+        run.chmod(0o755)

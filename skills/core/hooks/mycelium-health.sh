@@ -56,6 +56,11 @@ if [ -z "$REPO_ROOT" ]; then
   exit 0  # Not in a git repo
 fi
 
+# Seen in this checkout: a subproject scope this session recorded in another
+# checkout of the repository no longer holds (mycelium_drop_scope_outside).
+# Done before anything below can return early.
+STATE_DIR="" mycelium_drop_scope_outside "$REPO_ROOT" "$CWD"
+
 # Generated guidance runs `$(cat .mycelium/plugin-root)`. Initialization writes
 # that machine-local pointer in the checkout it ran in, so a linked worktree
 # (issue #144) or a fresh clone has none. Seed a missing pointer with this hook

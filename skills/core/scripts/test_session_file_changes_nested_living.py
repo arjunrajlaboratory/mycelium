@@ -518,6 +518,8 @@ def test_scope_file_records_where_the_session_starts(tmp_path: Path) -> None:
     assert sfc.read_scope_file(state / "missing.txt") == ()
     (state / "sep.txt").write_text("a\u2028b\n")
     assert sfc.read_scope_file(state / "sep.txt") == ("a\u2028b",)
+    (state / "cr.txt").write_bytes(b"sub\r\n")
+    assert sfc.read_scope_file(state / "cr.txt") == ("sub\r",)
     for bad in (b"../up\n", b"/abs\n", b"sub/../other\n", b"s\xffb\n"):
         (state / "bad.txt").write_bytes(bad)
         assert sfc.read_scope_file(state / "bad.txt") == ()
@@ -584,3 +586,32 @@ def test_committing_a_rename_staged_before_the_session_is_not_its_work(
 
 def _collect_scoped(repo: Path, baseline: dict, scope: tuple[str, ...]) -> list[str]:
     return sfc.collect_changes(repo, baseline, scope_roots=scope)
+
+
+def test_only_real_notes_folders_pass_the_scope(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    baseline = sfc.build_snapshot(repo)
+    (repo / "other" / "x").mkdir()
+    (repo / "other" / "x" / ".living").write_text("a file, not notes\n")
+    (repo / "other" / "y" / ".Living").mkdir(parents=True)
+    (repo / "other" / "y" / ".Living" / "n.md").write_text("n\n")
+    _append(repo / "other" / ".living" / "learnings.md")
+    assert _collect_scoped(repo, baseline, ("sub",)) == ["other/.living/learnings.md"]
+
+
+def test_a_capped_folder_holding_an_accepted_notes_folder_is_seen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # After /clear, Claude Code's project folder can be an untracked, capped
+    # old project; Stop accepts its notes, so a note there must be seen.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "3")
+    repo = _repo(tmp_path)
+    old = repo / "oldproj"
+    _notes(old)
+    for idx in range(6):
+        (old / f"f{idx}.txt").write_text("x\n")
+    baseline = sfc.build_snapshot(repo, [str(repo / "sub"), str(old)])
+    assert "oldproj/" in baseline["overflow_dirs"]
+    assert "oldproj" in baseline["nested_living_roots"]
+    _append(old / ".living" / "learnings.md")
+    assert _collect_scoped(repo, baseline, ("sub",)) == ["oldproj/"]

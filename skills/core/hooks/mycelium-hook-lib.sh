@@ -956,6 +956,21 @@ mycelium_reopen_post_tool_transaction() {
 # checkout's file, and a run directory there removes it here. Comparison is
 # exact, so a folder spelled differently drops the scope too: being unscoped
 # only ever makes Stop see more.
+# True when every component of RELATIVE below BASE is a real folder (none a
+# link), so a path built from them stays inside BASE.
+mycelium__no_linked_component() {
+  local path="$1"
+  local rest="$2"
+  local part=""
+  while [[ -n "$rest" ]]; do
+    part="${rest%%/*}"
+    [[ "$rest" == */* ]] && rest="${rest#*/}" || rest=""
+    [[ -n "$part" ]] || continue
+    path="$path/$part"
+    [[ -d "$path" && ! -L "$path" ]] || return 1
+  done
+}
+
 mycelium_drop_scope_outside() {
   local repo_root="$1"
   local cwd="$2"
@@ -999,8 +1014,10 @@ mycelium_drop_scope_outside() {
       sibling="$other/${override:-.mycelium}/run/$host/$sid"
       [[ -e "$sibling" ]] || continue
       inside=false
-      [[ -d "$sibling" && ! -L "$sibling" ]] \
-        && rm -f "$sibling/session-scope.txt" 2>/dev/null
+      # Remove only through real folders inside that checkout.
+      if mycelium__no_linked_component "$other" "${override:-.mycelium}/run/$host/$sid"; then
+        rm -f "$sibling/session-scope.txt" 2>/dev/null || true
+      fi
     done < <(git -C "$repo" worktree list --porcelain 2>/dev/null)
   fi
   [[ "$inside" == true || "$own" != true ]] && return 0

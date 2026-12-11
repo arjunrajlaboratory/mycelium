@@ -41,6 +41,11 @@ REPO_ROOT=$(mycelium_session_repo_root "$PAYLOAD_CWD" "$HOST_SESSION_ID")
 if [ -z "$REPO_ROOT" ]; then
   exit 0
 fi
+
+# Seen in this checkout: a subproject scope this session recorded in another
+# checkout of the repository no longer holds (mycelium_drop_scope_outside).
+# Done before anything below can return early.
+STATE_DIR="" mycelium_drop_scope_outside "$REPO_ROOT" "$SESSION_CWD"
 # Claude Code runs no foreground tool call past the end of its turn, so this
 # session's calls that never got a Post (denied or interrupted) are closed in
 # the observation journal now; left open, they would mark every later call

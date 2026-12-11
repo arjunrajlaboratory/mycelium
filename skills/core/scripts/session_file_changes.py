@@ -1515,7 +1515,8 @@ def read_scope_file(path: Path | None) -> tuple[str, ...]:
     try:
         if path.is_symlink() or not path.is_file():
             return ()
-        text = path.read_text(encoding="utf-8")
+        # No newline translation: a folder name may end in "\r".
+        text = path.read_bytes().decode("utf-8")
     except (OSError, ValueError):
         return ()
     # Lines end in "\n" only (as the hooks read them); a folder name with any
@@ -1545,19 +1546,28 @@ def _in_scope(path: str, scope_roots: tuple[str, ...]) -> bool:
     """
     if not scope_roots:
         return True
+    # A notes file, as Stop tells one (a path inside a folder named exactly
+    # ``.living``), never a file of that name or another spelling.
+    if ".living" in path.split("/")[:-1]:
+        return True
     normalized = _scope_key(path.rstrip("/"))
     roots = [_scope_key(root) for root in scope_roots]
-    if ".living" in normalized.split("/"):
-        return True
     return any(normalized == root or normalized.startswith(root + "/") for root in roots)
 
 
-def _overflow_in_scope(overflow_dir: str, meta: Any, scope_roots: tuple[str, ...]) -> bool:
+def _overflow_in_scope(
+    overflow_dir: str,
+    meta: Any,
+    scope_roots: tuple[str, ...],
+    notes_roots: tuple[str, ...] = (),
+) -> bool:
     """True when a capped directory is in scope or contains a scope root.
 
     A capped untracked directory above the subproject holds it, so a change
-    inside counts. A capped group of loose files covers only the files
-    directly in its folder, never a subfolder, so it counts only in scope.
+    inside counts. So does one holding a subproject whose notes Stop accepts
+    (``notes_roots``): a notes-only turn there must be seen, as for any other
+    notes. A capped group of loose files covers only the files directly in
+    its folder, never a subfolder, so it counts only in scope.
     """
     if _in_scope(overflow_dir, scope_roots):
         return True
@@ -1566,7 +1576,10 @@ def _overflow_in_scope(overflow_dir: str, meta: Any, scope_roots: tuple[str, ...
     normalized = _scope_key(overflow_dir.rstrip("/"))
     if normalized in ("", "."):
         return True
-    return any(_scope_key(root).startswith(normalized + "/") for root in scope_roots)
+    return any(
+        _scope_key(root) == normalized or _scope_key(root).startswith(normalized + "/")
+        for root in (*scope_roots, *notes_roots)
+    )
 
 
 def build_snapshot(
@@ -1925,19 +1938,21 @@ def _collect_worktree_changes(
         )
         # A capped directory that appeared or disappeared is reported once, as
         # the directory; its files are not also reported one by one.
+        notes_roots = tuple(_baseline_nested_roots(baseline)) if baseline else ()
         disappeared_overflow = set(baseline_overflow) - set(current_overflow)
         new_overflow = set(current_overflow) - set(baseline_overflow)
         changed.update(
             d for d in disappeared_overflow
-            if _overflow_in_scope(d, baseline_overflow[d], scope_roots)
+            if _overflow_in_scope(d, baseline_overflow[d], scope_roots, notes_roots)
         )
         changed.update(
             d for d in new_overflow
-            if _overflow_in_scope(d, current_overflow[d], scope_roots)
+            if _overflow_in_scope(d, current_overflow[d], scope_roots, notes_roots)
         )
         for shared_overflow in sorted(set(baseline_overflow) & set(current_overflow)):
             if _overflow_in_scope(
-                shared_overflow, current_overflow[shared_overflow], scope_roots
+                shared_overflow, current_overflow[shared_overflow], scope_roots,
+                notes_roots,
             ) and _overflow_changed(
                 baseline_overflow[shared_overflow], current_overflow[shared_overflow]
             ):

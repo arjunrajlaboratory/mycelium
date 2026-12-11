@@ -21,8 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still refresh the next turn's baseline. The scope only ever narrows a
   session that stays put: it is recorded once, at a fresh start, and dropped
   for good the first time SessionStart or Stop sees the session in any other
-  folder, or in a checkout it did not start in. Then the whole repository
-  counts again, as before this change. Folder names match without regard to
+  folder, or in another linked worktree of the repository. Then the whole
+  repository counts again, as before this change. (A visit to a separate
+  clone of the repository is not tracked.) Folder names match without regard to
   case or Unicode form. The trade-off: while the scope holds, a subproject
   session's shell writes outside its folder (`../shared_data/`, a root-level
   `lib/`) are not counted; edits made with the host's edit tools still are.
