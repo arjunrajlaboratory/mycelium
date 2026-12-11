@@ -20,6 +20,7 @@ source "$HERE/mycelium-hook-lib.sh"
 INPUT=$(cat)
 
 mycelium_payload_preload INPUT 'edit:' 'get:cwd' 'opt:session_id'
+if mycelium_python_stalled; then exit 0; fi
 
 # Optional structured batch (Antigravity App or CLI Stop recovery only):
 # tool_input.file_paths plus mycelium_activity_batch {id, count, sha256}. Batch mode

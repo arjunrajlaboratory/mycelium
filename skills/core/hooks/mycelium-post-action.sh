@@ -24,6 +24,7 @@ INPUT=$(cat)
 mycelium_payload_preload INPUT 'get:tool_input.command' 'get:cwd' 'opt:session_id' 'exit:' \
   'opt:hook_event_name' 'get:tool_input.run_in_background' 'opt:error' \
   'get:tool_response.backgroundTaskId'
+if mycelium_python_stalled; then exit 0; fi
 
 # A failed Claude call touches no session state here: no log line, no work,
 # no reopened transaction, so it can never make Stop ask for a .living/

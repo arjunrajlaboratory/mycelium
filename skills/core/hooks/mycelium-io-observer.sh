@@ -26,6 +26,7 @@ source "$HERE/mycelium-hook-lib.sh" 2>/dev/null || exit 0
   INPUT=$(cat)
   [[ -n "$INPUT" ]] || exit 0
   mycelium_payload_preload INPUT 'get:cwd'
+  if mycelium_python_stalled; then exit 0; fi
   SESSION_CWD=$(mycelium_json_get 'cwd' INPUT)
   if [[ -z "$SESSION_CWD" || ! -d "$SESSION_CWD" ]]; then exit 0; fi
   REPO_ROOT=$(git -C "$SESSION_CWD" rev-parse --show-toplevel 2>/dev/null || echo "")

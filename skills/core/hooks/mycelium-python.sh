@@ -18,6 +18,10 @@
 # network share) ignores SIGKILL, so no shell-level bound can end that probe.
 # If no system sleep exists (/bin, /usr/bin, or NixOS's system profile), probes
 # run unbounded, as they did before.
+#
+# The same bounded runner keeps the Claude Code and Codex hooks from stalling
+# on a `python3` that never starts (mycelium_python_stalled, below). The hook
+# library sources this file for it.
 
 mycelium__is_safe_abs_path() {
   local candidate="$1"
@@ -38,39 +42,46 @@ mycelium__limit_seconds() {
   esac
 }
 
-# Runs "$1" -I -S -c ... from / with stdin closed, for at most "$2" seconds.
-# The probe runs as its own process group (set -m). Its leader starts a system
-# timer, then the candidate inside a wrapper that SIGKILLs the timer as soon as
-# the candidate exits, and waits for the timer. Unless the wrapper killed it
-# (the timer ran out, or could not run at all), the leader kills the whole
-# group (kill 0): that reaches a shim's children too, which
-# would otherwise hold the output pipe open. If the timer was killed, the
-# candidate finished in time and the leader reaps the wrapper. Every process is
-# the leader's own child, so a healthy probe leaves no zombie even where PID 1
-# never reaps, and no signal handshake can be lost. If the caller is killed
-# first (the PreToolUse wrapper's watchdog SIGKILLs its own group, which does
-# not contain the probe's group), a hanging candidate still dies when the
-# timer runs out. The function body is a subshell, so set -m, cd and its
-# stderr never leak.
+# mycelium__run_bounded LIMIT COMMAND [ARG...]: runs COMMAND with the
+# caller's stdin and stdout, and stderr discarded, for at most LIMIT seconds.
+# Its status is COMMAND's, or 137 when time ran out (a COMMAND that SIGKILL
+# ended looks the same). It changes no directory: callers that need / cd there.
+#
+# COMMAND runs as its own process group (set -m). The group's leader starts a
+# system timer, then COMMAND inside a wrapper that SIGKILLs the timer as soon
+# as COMMAND exits, and waits for the timer. Unless the wrapper killed it (the
+# timer ran out, or could not run at all), the leader kills the whole group
+# (kill 0): that reaches a shim's children too, which would otherwise hold the
+# output pipe open. If the timer was killed, COMMAND finished in time and the
+# leader reaps the wrapper. Every process is the leader's own child, so a
+# command that finishes leaves no zombie even where PID 1 never reaps, and no
+# signal handshake can be lost. If the caller is killed first (the PreToolUse
+# wrapper's watchdog SIGKILLs its own group, which does not contain this
+# group), a hanging COMMAND still dies when the timer runs out. The function
+# body is a subshell, so set -m and its stderr never leak.
 #
 # The group is a background group, so when the hook has a controlling terminal
 # a member that touches it would stop the whole group. The leader therefore
 # ignores TTIN, TTOU and TSTP before it forks anything, and its children
-# inherit that, so a terminal read fails (EIO) instead of stopping. The timer
-# is a system sleep, never one found through PATH.
+# inherit that, so a terminal read fails (EIO) instead of stopping. Without
+# job control a background job reads /dev/null, so COMMAND reads the caller's
+# stdin through fd 9. The timer is a system sleep, never one found through
+# PATH. Errexit is off inside, whatever the caller set.
 #
-# Known limits, all needing a shim that leaves processes behind: a helper that
-# moves to another process group (setsid, or setpgid as `set -m` does) while
-# holding stdout keeps the probe waiting until it exits; a child a shim leaves
+# Known limits, all needing a command that leaves processes behind: a helper
+# that moves to another process group (setsid, or setpgid as `set -m` does)
+# while holding stdout keeps the caller waiting until it exits; a child left
 # running is killed by the final group kill below, which does not run if the
-# caller is killed after the candidate succeeded but before that kill, and such
-# a killed child is reparented, so a PID 1 that never reaps keeps its zombie.
-mycelium__run_bounded_probe() (
-  candidate="$1"
-  limit="$2"
-  # Job control can report a harmless setpgid race on stderr.
+# caller is killed after COMMAND succeeded but before that kill, and such a
+# killed child is reparented, so a PID 1 that never reaps keeps its zombie.
+mycelium__run_bounded() (
+  limit="$1"
+  shift
+  set +e
+  # Job control can report a harmless setpgid race on stderr, and bash
+  # reports the killed group.
   exec 2>/dev/null
-  cd / || exit 1
+  exec 9<&0 || exec 9</dev/null
   # Only a system timer: any PATH directory may belong to the workspace.
   timer=""
   for t in /bin/sleep /usr/bin/sleep /run/current-system/sw/bin/sleep; do
@@ -83,20 +94,20 @@ mycelium__run_bounded_probe() (
   (
     trap '' TTIN TTOU TSTP
     if [[ -z "$timer" ]]; then
-      exec "$candidate" -I -S -c 'import sys; sys.exit(1) if sys.version_info < (3, 11) else print(sys.executable)' </dev/null
+      exec "$@" <&9 9<&-
     fi
-    "$timer" "$limit" </dev/null >/dev/null &
+    "$timer" "$limit" </dev/null >/dev/null 9<&- &
     nap=$!
     (
-      "$candidate" -I -S -c 'import sys; sys.exit(1) if sys.version_info < (3, 11) else print(sys.executable)' </dev/null
+      "$@" <&9 9<&-
       status=$?
       kill -KILL "$nap"
       exit "$status"
     ) &
     probe=$!
-    # Only the wrapper's SIGKILL (137) means the candidate finished. 0 means
-    # time ran out; any other status means the timer itself failed to run,
-    # and an unbounded probe is not allowed either way.
+    # Only the wrapper's SIGKILL (137) means COMMAND finished. 0 means time
+    # ran out; any other status means the timer itself failed to run, and an
+    # unbounded command is not allowed either way.
     wait "$nap"
     if [[ $? -ne 137 ]]; then
       kill -KILL 0
@@ -105,11 +116,79 @@ mycelium__run_bounded_probe() (
   ) &
   pid=$!
   set +m
+  exec 9<&-
   wait "$pid"
   status=$?
   kill -KILL -- "-$pid"
   exit "$status"
 )
+
+# Runs "$1" -I -S -c ... from / with stdin closed, for at most "$2" seconds,
+# and prints sys.executable when it is Python 3.11 or newer.
+mycelium__run_bounded_probe() (
+  cd / || exit 1
+  mycelium__run_bounded "$2" "$1" -I -S -c 'import sys; sys.exit(1) if sys.version_info < (3, 11) else print(sys.executable)' </dev/null
+)
+
+# The Claude Code and Codex hooks run `python3` from PATH. One that never
+# starts (a blocking version-manager shim, an interpreter on a stalled network
+# mount) would hold every hook until the host killed it, after ten minutes. So
+# each hook bounds the first python3 it starts, which does no writing, and
+# exits 0 when that start runs out of time: the payload preload in
+# mycelium-hook-lib.sh, or mycelium_python_stalled when nothing was decoded
+# first. Later calls do real work and are not bounded, so none is killed half
+# way. MYCELIUM__PYTHON_STATE holds the verdict for this process (ok or
+# stalled); the Codex dispatcher exports its own verdict to the hook it runs.
+# The limit is MYCELIUM__PYTHON_START_SECONDS (internal, default 5, whole
+# seconds from 1 to 99). The Antigravity adapter pins the interpreter and
+# bounds each hook itself, so none of this applies to its hosts.
+
+mycelium__python_start_bounded() {
+  case "${MYCELIUM_HOOK_HOST:-}" in
+    antigravity-*) return 1 ;;
+  esac
+  return 0
+}
+
+mycelium__python_start_limit() {
+  mycelium__limit_seconds "${MYCELIUM__PYTHON_START_SECONDS:-}" 5
+}
+
+# Records the status of a bounded python3 start; succeeds when it stalled.
+mycelium__python_start_status() {
+  case "$1" in
+    137)
+      MYCELIUM__PYTHON_STATE=stalled
+      return 0
+      ;;
+    0) MYCELIUM__PYTHON_STATE=ok ;;
+  esac
+  return 1
+}
+
+# mycelium_python_stalled: succeeds when `python3` from PATH did not start in
+# time, printing why on stderr once. Starts python3 only when no earlier start
+# in this process gave a verdict. A python3 that is missing or fails at once is
+# not stalled: the hooks keep their old outcome for it.
+mycelium_python_stalled() {
+  mycelium__python_start_bounded || return 1
+  case "${MYCELIUM__PYTHON_STATE:-}" in
+    ok) return 1 ;;
+    stalled) ;;
+    *)
+      local status=0 limit
+      limit="$(mycelium__python_start_limit)"
+      mycelium__run_bounded "$limit" python3 -I -S -c pass </dev/null >/dev/null || status=$?
+      mycelium__python_start_status "$status" || return 1
+      ;;
+  esac
+  if [[ "${MYCELIUM__PYTHON_STALL_TOLD:-}" != 1 ]]; then
+    MYCELIUM__PYTHON_STALL_TOLD=1
+    printf 'Mycelium: python3 did not start within %s seconds, so this hook did nothing.\n' \
+      "$(mycelium__python_start_limit)" >&2
+  fi
+  return 0
+}
 
 mycelium__probe_python_311() {
   local candidate="$1"

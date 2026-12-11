@@ -8,6 +8,10 @@
 # replaced, including the variables that helper assigned.
 MYCELIUM__HOOKS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
 MYCELIUM__STATE_PY="$MYCELIUM__HOOKS_DIR/mycelium_hook_state.py"
+# The bounded runner and mycelium_python_stalled: each hook bounds the first
+# python3 it starts (see mycelium-python.sh).
+# shellcheck source=/dev/null
+source "$MYCELIUM__HOOKS_DIR/mycelium-python.sh"
 # Results of the marker and owner ops (states: absent, invalid, valid).
 MYCELIUM_MARKER_STATE=""
 MYCELIUM_MARKER_LOG=""
@@ -2204,6 +2208,22 @@ mycelium__payload_slot_var() {
   MYCELIUM__PC_VAR="MYCELIUM__PC_SLOT_$slot"
 }
 
+# Runs the preload decoder on stdin. It is the first python3 most hooks
+# start, and it writes nothing, so its start is bounded (mycelium-python.sh):
+# when time runs out it adds a `stall:` record instead.
+mycelium__preload_python() {
+  local status=0
+  if ! mycelium__python_start_bounded; then
+    python3 -c "$MYCELIUM__PY_PRELOAD" "$@"
+    return
+  fi
+  mycelium__run_bounded "$(mycelium__python_start_limit)" \
+    python3 -c "$MYCELIUM__PY_PRELOAD" "$@" || status=$?
+  if (( status == 137 )); then
+    printf '%s\0%s\0\0' 'stall:' 0
+  fi
+}
+
 # mycelium_payload_preload VAR SLOT...: decode the named fields of the payload
 # held in variable VAR in a single Python process, keeping the exact stdout
 # and exit status each decoder would have produced. Slots are `get:PATH`,
@@ -2258,11 +2278,22 @@ mycelium_payload_preload() {
   fi
 
   MYCELIUM__PC_ENC=""
+  # A python3 already found stalled is not started again; the hook's
+  # mycelium_python_stalled check then ends it.
+  if mycelium__python_start_bounded && [[ "${MYCELIUM__PYTHON_STATE:-}" == stalled ]]; then
+    [[ "$restore_nocasematch" == false ]] || shopt -s nocasematch
+    return 0
+  fi
   while IFS= read -r -d '' slot \
     && IFS= read -r -d '' status \
     && IFS= read -r -d '' output; do
     if [[ "$slot" == "env:" ]]; then
       MYCELIUM__PC_ENC="$output"
+      mycelium__python_start_status 0 || true
+      continue
+    fi
+    if [[ "$slot" == "stall:" ]]; then
+      mycelium__python_start_status 137 || true
       continue
     fi
     mycelium__payload_slot_ok "$slot" || continue
@@ -2272,7 +2303,7 @@ mycelium_payload_preload() {
     printf -v "${var}_O" '%s' "$output"
     printf -v "${var}_S" '%s' "$status"
   done < <(printf '%s' "${!__mycelium_name}" \
-    | python3 -c "$MYCELIUM__PY_PRELOAD" "${argv[@]}" 2>/dev/null)
+    | mycelium__preload_python "${argv[@]}" 2>/dev/null)
 
   MYCELIUM__PC_RAW="${!__mycelium_name}"
   MYCELIUM__PC_READY=true

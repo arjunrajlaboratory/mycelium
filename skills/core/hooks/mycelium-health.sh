@@ -14,6 +14,12 @@ source "$HERE/mycelium-hook-lib.sh"
 # Read stdin JSON
 INPUT=$(cat)
 mycelium_payload_preload INPUT 'opt:session_id' 'get:source' 'cwd0:'
+if mycelium_python_stalled; then
+  # Built without python3, and plain ASCII: nothing to escape.
+  _LIMIT=$(mycelium__python_start_limit)
+  printf '{"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "MYCELIUM WARNING: python3 did not start within %s seconds, so Mycelium skipped session start. Its other hooks are skipped too while python3 does not respond, so this session may not be logged or checked."}, "systemMessage": "Mycelium: python3 did not start within %s seconds, so Mycelium hooks are skipped while it does not respond. Check the python3 first on PATH (a version-manager shim, or an interpreter on a network mount)."}\n' "$_LIMIT" "$_LIMIT"
+  exit 0
+fi
 HOST_SESSION_ID=$(mycelium_json_get_optional_string 'session_id' INPUT) || exit 0
 if [[ -n "$HOST_SESSION_ID" ]] \
   && ! mycelium_valid_session_id "$HOST_SESSION_ID"; then

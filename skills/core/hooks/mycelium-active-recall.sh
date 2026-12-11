@@ -170,6 +170,16 @@ ROUTER="$HERE/../scripts/active_recall.py"
 if [[ ! -f "$ROUTER" ]]; then
   exit 0
 fi
+# Claude Code registers this hook with a 15 s timeout (init_repo.py), which
+# also bounds a python3 that never starts. Codex has no such limit, and the
+# router does real work, so there a bare start is bounded first unless the
+# dispatcher already decoded the payload (mycelium-python.sh).
+if [[ "${MYCELIUM_HOOK_HOST:-}" == codex ]]; then
+  # shellcheck source=/dev/null
+  if source "$HERE/mycelium-python.sh" 2>/dev/null && mycelium_python_stalled; then
+    exit 0
+  fi
+fi
 
 _ERR_FILE=$(mktemp "${TMPDIR:-/tmp}/mycelium-recall-err.XXXXXX" 2>/dev/null || true)
 _RC=0

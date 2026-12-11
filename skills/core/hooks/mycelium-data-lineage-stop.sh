@@ -25,6 +25,7 @@ exec 2>/dev/null
 INPUT=$(cat)
 
 mycelium_payload_preload INPUT 'get:cwd' 'opt:session_id'
+if mycelium_python_stalled; then exit 0; fi
 
 SESSION_CWD=$(mycelium_json_get 'cwd' INPUT)
 HOST_SESSION_ID=$(mycelium_json_get_optional_string 'session_id' INPUT) || exit 0

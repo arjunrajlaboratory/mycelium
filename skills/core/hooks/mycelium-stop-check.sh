@@ -20,6 +20,7 @@ source "$HERE/mycelium-hook-lib.sh"
 # blocking once .living/ has been updated, which is the recursion guard.
 INPUT=$(cat)
 mycelium_payload_preload INPUT 'opt:session_id' 'get:cwd'
+if mycelium_python_stalled; then exit 0; fi
 HOST_SESSION_ID=$(mycelium_json_get_optional_string 'session_id' INPUT) || exit 0
 # The working directory the host reported for this session, read once and
 # used twice: the repository root is resolved from it (below), and it is the
