@@ -662,9 +662,17 @@ LOG_EOF
       && mv -f "$CARRIED_BASELINE_FILE" "$SESSION_BASELINE_FILE" 2>/dev/null; then
       :
     elif [ -f "$SESSION_CHANGES_SCRIPT" ]; then
+      # A resumed or compacted session keeps the subproject scope it had.
+      PREVIOUS_BASELINE_ARGS=()
+      if [[ "$SOURCE" != "startup" && -f "$SESSION_BASELINE_FILE" \
+        && ! -L "$SESSION_BASELINE_FILE" ]]; then
+        # Read before the new snapshot atomically replaces it.
+        PREVIOUS_BASELINE_ARGS=(--previous-baseline "$SESSION_BASELINE_FILE")
+      fi
       python3 "$SESSION_CHANGES_SCRIPT" snapshot \
         --repo-root "$REPO_ROOT" \
         --session-dir "$CWD" \
+        ${PREVIOUS_BASELINE_ARGS[@]+"${PREVIOUS_BASELINE_ARGS[@]}"} \
         --output "$SESSION_BASELINE_FILE" >/dev/null 2>&1 \
         || rm -f "$SESSION_BASELINE_FILE"
     fi

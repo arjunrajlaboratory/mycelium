@@ -280,6 +280,7 @@ def _session_reflog_change_paths(
                     _run_git(
                         repo_root,
                         "diff",
+                        "--no-renames",
                         "--name-only",
                         "-z",
                         previous_head,
@@ -290,6 +291,32 @@ def _session_reflog_change_paths(
             )
         previous_head = current_head
     return changed
+
+
+# Host and Mycelium runtime folders, at any depth: session state, locks and
+# host scratch files there are never project work. A subproject keeps its own
+# ``.mycelium/`` (and often ``.claude/`` or ``.codex/``) beside its notes.
+_RUNTIME_DIRS = frozenset({".mycelium", ".claude", ".codex"})
+_RUNTIME_RAW = tuple(b"/" + os.fsencode(name) + b"/" for name in sorted(_RUNTIME_DIRS))
+# A capped directory's fingerprint also leaves out notes folders: Stop treats
+# a ``.living/`` edit as reflection, never as the work that owes one, and a
+# capped directory is reported as a whole, so notes inside must not move it.
+# Counting and expanding directories still lists notes, so a notes file stays
+# visible as itself.
+_FINGERPRINT_SKIP_RAW = tuple(
+    b"/" + os.fsencode(name) + b"/" for name in sorted(_RUNTIME_DIRS | {".living"})
+)
+
+
+def _is_runtime_path(path: str) -> bool:
+    """Return True if ``path`` is, or lies inside, a host or Mycelium runtime folder."""
+    return any(part in _RUNTIME_DIRS for part in path.rstrip("/").split("/"))
+
+
+def _raw_inside(raw: bytes, markers: tuple[bytes, ...]) -> bool:
+    """True when a path from git's listing lies inside one of ``markers``."""
+    wrapped = b"/" + raw.rstrip(b"/") + b"/"
+    return any(marker in wrapped for marker in markers)
 
 
 def _parse_porcelain_records(payload: bytes) -> list[tuple[str, str, str | None]]:
@@ -453,6 +480,16 @@ def read_worktree_state_bounded(
     split_overflow_dirs: dict[str, list[str]] = {}
 
     for status, path, previous_path in _parse_porcelain_records(payload):
+        if _is_runtime_path(path):
+            if previous_path is not None and not _is_runtime_path(previous_path):
+                # A project file moved into a runtime folder: its old path
+                # was removed, and that removal is project work.
+                entries[previous_path] = {
+                    "status": status,
+                    "previous_path": None,
+                    "stat": _metadata(repo_root, previous_path),
+                }
+            continue
         if status != "??":
             entries[path] = {
                 "status": status,
@@ -477,8 +514,6 @@ def read_worktree_state_bounded(
             continue
 
         rel_dir = path.rstrip("/")
-        if rel_dir == ".mycelium" or rel_dir.startswith(".mycelium/"):
-            continue
         full_dir = repo_root / rel_dir
         if os.path.lexists(full_dir / ".git"):
             entries[path] = {
@@ -676,10 +711,13 @@ def _stream_untracked(
     visit: Callable[[str, bytes], None],
     *,
     cached: bool = False,
+    skip: tuple[bytes, ...] = _RUNTIME_RAW,
 ) -> str:
     """Stream git's untracked listing under ``chunk``, calling ``visit(dir, raw path)``.
 
-    With ``cached`` the index entries under ``chunk`` are listed too: every
+    Paths inside a folder named in ``skip`` are never visited (runtime
+    folders by default). With ``cached`` the index entries under ``chunk`` are
+    listed too: every
     path git does not ignore. ``owners`` maps each directory's encoded name
     plus "/" to the directory. Returns "ok", "failed" (git could not run or
     exited nonzero) or "timeout". git runs in its own process group, killed
@@ -738,6 +776,8 @@ def _stream_untracked(
                 records = (pending + block).split(b"\0")
                 pending = records.pop()
                 for raw in records:
+                    if _raw_inside(raw, skip):
+                        continue
                     if owner is None or not raw.startswith(prefix):
                         index = raw.find(b"/")
                         while index != -1 and raw[: index + 1] not in owners:
@@ -756,7 +796,8 @@ def _stream_untracked(
     return "ok" if returncode == 0 else "failed"
 
 
-_UNTRACKED_SUMMARY_FORMAT = 2
+# Format 3 leaves runtime and notes folders out of the fingerprint.
+_UNTRACKED_SUMMARY_FORMAT = 3
 _NAME_SUM_MODULUS = 1 << 128
 
 
@@ -826,7 +867,10 @@ def _untracked_summaries(
     summaries: dict[str, dict[str, Any]] = {}
     for start in range(0, len(ordered), _UNTRACKED_CHUNK):
         chunk = ordered[start : start + _UNTRACKED_CHUNK]
-        outcome = _stream_untracked(repo_root, chunk, call_timeout, owners, visit, cached=True)
+        outcome = _stream_untracked(
+            repo_root, chunk, call_timeout, owners, visit,
+            cached=True, skip=_FINGERPRINT_SKIP_RAW,
+        )
         for rel_dir in chunk:
             if outcome == "timeout":
                 summaries[rel_dir] = {"unknown": True}
@@ -1398,29 +1442,112 @@ def _nested_living_baseline(
 
 def _baseline_nested_roots(baseline: dict[str, Any]) -> list[str]:
     """Validated subfolder list from a baseline; empty when absent or malformed."""
-    raw = baseline.get("nested_living_roots")
+    return _valid_root_list(baseline.get("nested_living_roots")) or []
+
+
+def _valid_root_list(raw: Any) -> list[str] | None:
+    """A list of repository-relative folders, or None when ``raw`` is not one."""
     if not isinstance(raw, list):
-        return []
+        return None
     roots: list[str] = []
     for item in raw:
         if not isinstance(item, str) or not item or "\x00" in item:
-            return []
+            return None
         path = PurePosixPath(item)
         if path.is_absolute() or path.as_posix() != item:
-            return []
+            return None
         if any(part in ("", ".", "..") for part in path.parts):
-            return []
+            return None
         roots.append(item)
     return roots
 
 
-def build_snapshot(repo_root: Path, session_dirs: Iterable[str] = ()) -> dict[str, Any]:
+def _deepest(roots: Iterable[str]) -> tuple[str, ...]:
+    """The roots with no other root below them, sorted."""
+    unique = sorted(set(roots))
+    return tuple(r for r in unique if not any(o.startswith(r + "/") for o in unique))
+
+
+def _shallowest(roots: Iterable[str]) -> tuple[str, ...]:
+    """The roots with no other root above them, sorted."""
+    unique = sorted(set(roots))
+    return tuple(r for r in unique if not any(r.startswith(o + "/") for o in unique))
+
+
+def _session_scope_roots(baseline: dict[str, Any] | None) -> tuple[str, ...]:
+    """The subprojects a session works in; empty means the whole repository.
+
+    A session started inside ``<repo>/<project>/`` whose folder keeps its own
+    ``.living/`` reflects there, so changes elsewhere in the repository (a
+    sibling project, another session's work) are not its own. A baseline
+    records the scope in ``scope_roots``; one from an earlier runtime has the
+    deepest notes roots on the session's path instead.
+    """
+    if baseline is None:
+        return ()
+    if "scope_roots" in baseline:
+        recorded = _valid_root_list(baseline.get("scope_roots"))
+        return tuple(recorded) if recorded else ()
+    return _deepest(_baseline_nested_roots(baseline))
+
+
+def _carried_scope(
+    previous: dict[str, Any] | None, roots: list[str]
+) -> list[str]:
+    """The scope a new baseline records, given the one it follows.
+
+    A session's scope is set where it starts and can only widen: the folder a
+    later turn runs from (a ``cd``) never narrows it. A session that was ever
+    unscoped, or now runs outside every subproject, stays unscoped; one that
+    moves between subprojects covers each of them.
+    """
+    current = _deepest(roots)
+    if previous is None:
+        return list(current)
+    before = _session_scope_roots(previous)
+    if not before or not current:
+        return []
+    return list(_shallowest((*before, *current)))
+
+
+def _in_scope(path: str, scope_roots: tuple[str, ...]) -> bool:
+    """True when no scope is set or ``path`` is a scope root or lies inside one."""
+    if not scope_roots:
+        return True
+    normalized = path.rstrip("/")
+    return any(normalized == root or normalized.startswith(root + "/") for root in scope_roots)
+
+
+def _overflow_in_scope(overflow_dir: str, meta: Any, scope_roots: tuple[str, ...]) -> bool:
+    """True when a capped directory is in scope or contains a scope root.
+
+    A capped untracked directory above the subproject holds it, so a change
+    inside counts. A capped group of loose files covers only the files
+    directly in its folder, never a subfolder, so it counts only in scope.
+    """
+    if _in_scope(overflow_dir, scope_roots):
+        return True
+    if isinstance(meta, dict) and meta.get("kind") == "loose_dir":
+        return False
+    normalized = overflow_dir.rstrip("/")
+    if normalized in ("", "."):
+        return True
+    return any(root.startswith(normalized + "/") for root in scope_roots)
+
+
+def build_snapshot(
+    repo_root: Path,
+    session_dirs: Iterable[str] = (),
+    previous: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Snapshot the worktree; ``previous`` is the baseline this one follows."""
     # Taken before any path is observed, so every write that lands after a
     # path's metadata was read has a ctime at or beyond this reference.
     started_ns = time.time_ns()
     reflog = _head_reflog(repo_root)
     files, overflow_dirs = read_worktree_state_bounded(repo_root)
     _record_snapshot_content(repo_root, files, started_ns)
+    nested = _nested_living_baseline(repo_root, session_dirs)
     return {
         "schema_version": SCHEMA_VERSION,
         "snapshot_started_ns": started_ns,
@@ -1429,7 +1556,8 @@ def build_snapshot(repo_root: Path, session_dirs: Iterable[str] = ()) -> dict[st
         "files": files,
         "overflow_dirs": overflow_dirs,
         "living_files": read_living_state(repo_root),
-        **_nested_living_baseline(repo_root, session_dirs),
+        **nested,
+        "scope_roots": _carried_scope(previous, nested["nested_living_roots"]),
     }
 
 
@@ -1451,9 +1579,12 @@ def _write_payload(output: Path, payload: dict[str, Any]) -> None:
 
 
 def write_snapshot(
-    repo_root: Path, output: Path, session_dirs: Iterable[str] = ()
+    repo_root: Path,
+    output: Path,
+    session_dirs: Iterable[str] = (),
+    previous: dict[str, Any] | None = None,
 ) -> None:
-    _write_payload(output, build_snapshot(repo_root, session_dirs))
+    _write_payload(output, build_snapshot(repo_root, session_dirs, previous))
 
 
 def write_living_snapshot(
@@ -1576,7 +1707,9 @@ def _committed_paths(
             # Restrict the range to commits created during this session so the
             # destination branch's older history is not reported as new work.
             log_args.append(f"--since=@{start_ts}")
-        log_args.extend(("--name-only", "-z", "--pretty=format:"))
+        # --no-renames: a move lists its old path too, so a file moved out of
+        # the session's subproject still counts there.
+        log_args.extend(("--no-renames", "--name-only", "-z", "--pretty=format:"))
         committed = _decode_paths(_run_git(repo_root, *log_args, strict=True))
         if not is_descendant:
             # Amend/rebase/branch-switch transitions rewrite ancestry. Commit
@@ -1588,6 +1721,7 @@ def _committed_paths(
                 _run_git(
                     repo_root,
                     "diff",
+                    "--no-renames",
                     "--name-only",
                     "-z",
                     baseline_head,
@@ -1602,6 +1736,7 @@ def _committed_paths(
             repo_root,
             "log",
             f"--since=@{start_ts}",
+            "--no-renames",
             "--name-only",
             "-z",
             "--pretty=format:",
@@ -1648,7 +1783,12 @@ def collect_changes(
     paths it could see while knowing the result is incomplete.
     """
     excludes = excludes or set()
-    changed: set[str] = _activity_paths(repo_root, activity_file)
+    # Paths this session's own tools touched count wherever they are. Paths
+    # seen only by comparing the tree or the history count when they lie in
+    # the session's subproject (see ``_session_scope_roots``).
+    activity = _activity_paths(repo_root, activity_file)
+    scope_roots = _session_scope_roots(baseline)
+    changed: set[str] = set(activity)
     # One comparator, so one content budget and one decision per path, for
     # both the worktree comparison and the commit history below.
     comparator = (
@@ -1657,7 +1797,9 @@ def collect_changes(
         else None
     )
     try:
-        _collect_worktree_changes(repo_root, baseline, comparator, changed, start_ts)
+        _collect_worktree_changes(
+            repo_root, baseline, comparator, changed, start_ts, scope_roots
+        )
     except GitFailed as exc:
         if failures is None:
             raise
@@ -1678,9 +1820,12 @@ def collect_changes(
         changed.update(
             path
             for path in committed
-            if path in changed
-            or comparator is None
-            or not comparator.keeps_baseline_bytes(path, baseline_files.get(path))
+            if _in_scope(path, scope_roots)
+            and (
+                path in changed
+                or comparator is None
+                or not comparator.keeps_baseline_bytes(path, baseline_files.get(path))
+            )
         )
     except GitFailed as exc:
         if failures is None:
@@ -1691,6 +1836,7 @@ def collect_changes(
         for path in changed
         if path
         and path not in excludes
+        and not _is_runtime_path(path)
         and not any(path.startswith(prefix) for prefix in exclude_prefixes)
     )
 
@@ -1701,8 +1847,13 @@ def _collect_worktree_changes(
     comparator: _ContentComparator | None,
     changed: set[str],
     start_ts: int | None = None,
+    scope_roots: tuple[str, ...] = (),
 ) -> None:
-    """Add the worktree's session-local changes (against the baseline) to ``changed``."""
+    """Add the worktree's session-local changes (against the baseline) to ``changed``.
+
+    Only changes in ``scope_roots`` count (all of them when it is empty); a
+    file moved into or out of scope counts by either of its paths.
+    """
     if baseline is not None:
         baseline_files = baseline.get("files", {})
         raw_overflow = baseline.get("overflow_dirs")
@@ -1718,10 +1869,18 @@ def _collect_worktree_changes(
         # the directory; its files are not also reported one by one.
         disappeared_overflow = set(baseline_overflow) - set(current_overflow)
         new_overflow = set(current_overflow) - set(baseline_overflow)
-        changed.update(disappeared_overflow)
-        changed.update(new_overflow)
+        changed.update(
+            d for d in disappeared_overflow
+            if _overflow_in_scope(d, baseline_overflow[d], scope_roots)
+        )
+        changed.update(
+            d for d in new_overflow
+            if _overflow_in_scope(d, current_overflow[d], scope_roots)
+        )
         for shared_overflow in sorted(set(baseline_overflow) & set(current_overflow)):
-            if _overflow_changed(
+            if _overflow_in_scope(
+                shared_overflow, current_overflow[shared_overflow], scope_roots
+            ) and _overflow_changed(
                 baseline_overflow[shared_overflow], current_overflow[shared_overflow]
             ):
                 changed.add(shared_overflow)
@@ -1732,6 +1891,16 @@ def _collect_worktree_changes(
         for path in sorted(set(current) | set(baseline_files)):
             before = baseline_files.get(path)
             after = current.get(path)
+            if not (
+                _in_scope(path, scope_roots)
+                or any(
+                    isinstance(entry, dict)
+                    and isinstance(entry.get("previous_path"), str)
+                    and _in_scope(entry["previous_path"], scope_roots)
+                    for entry in (before, after)
+                )
+            ):
+                continue
             if (
                 before is None
                 and isinstance(after, dict)
@@ -1775,7 +1944,11 @@ def _collect_worktree_changes(
         threshold_ns = start_ts * 1_000_000_000
         for path, entry in (*current.items(), *current_overflow.items()):
             stat = entry.get("stat")
-            if isinstance(stat, dict) and int(stat.get("mtime_ns", 0)) > threshold_ns:
+            if (
+                isinstance(stat, dict)
+                and int(stat.get("mtime_ns", 0)) > threshold_ns
+                and _in_scope(path, scope_roots)
+            ):
                 changed.add(path)
 
 
@@ -1797,6 +1970,15 @@ def _build_parser() -> argparse.ArgumentParser:
                 "repository root"
             ),
         )
+        if name == "snapshot":
+            baseline_parser.add_argument(
+                "--previous-baseline",
+                type=Path,
+                help=(
+                    "the baseline this snapshot follows in the same session; its "
+                    "subproject scope carries forward and can only widen"
+                ),
+            )
 
     collect_parser = subparsers.add_parser("collect")
     collect_parser.add_argument("--repo-root", type=Path, required=True)
@@ -1828,7 +2010,14 @@ def main() -> int:
     args = _build_parser().parse_args()
     repo_root = args.repo_root.resolve()
     if args.command == "snapshot":
-        write_snapshot(repo_root, args.output, args.session_dir)
+        previous = (
+            load_snapshot(args.previous_baseline) if args.previous_baseline else None
+        )
+        if args.previous_baseline and previous is None:
+            # A baseline that cannot be read gives no scope to carry: the
+            # whole repository is in scope, never a narrower guess.
+            previous = {}
+        write_snapshot(repo_root, args.output, args.session_dir, previous)
         return 0
     if args.command == "living-snapshot":
         write_living_snapshot(repo_root, args.output, args.session_dir)
