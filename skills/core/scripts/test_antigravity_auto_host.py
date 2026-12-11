@@ -228,6 +228,7 @@ def test_portable_python_resolver_skips_old_and_relative_path_entries(tmp_path):
     good_py = good_bin / "python3.11"
     good_py.write_text(f"#!/bin/sh\nexec {sys.executable!r} \"$@\"\n")
     good_py.chmod(0o755)
+    _warm(good_py, "-I", "-S", "-c", "pass")  # timed probe: skip a first-exec scan
 
     # Use a fixture-only PATH (no /usr/bin) so this test does not depend on
     # whether the runner's system /usr/bin/python3 is >= 3.11 (e.g. Ubuntu CI).
@@ -304,6 +305,7 @@ def test_hook_environment_pins_running_interpreter_not_pyenv_shim(tmp_path, monk
         f"exec {sys.executable!r} \"$@\"\n"
     )
     mock_shim.chmod(0o755)
+    _warm(mock_shim, "-I", "-S", "-c", "pass")  # timed probe: skip a first-exec scan
 
     pkg = tmp_path / "pkg"
     (pkg / "scripts" / "shim").mkdir(parents=True)
@@ -348,6 +350,7 @@ def test_portable_python_resolver_handles_glob_chars_and_spaces_in_path(tmp_path
     good_py = good_dir / "python3"
     good_py.write_text(f"#!/bin/sh\nexec {sys.executable!r} \"$@\"\n")
     good_py.chmod(0o755)
+    _warm(good_py, "-I", "-S", "-c", "pass")  # timed probe: skip a first-exec scan
 
     res = subprocess.run(
         ["/bin/bash", str(PYTHON_RESOLVER)],
