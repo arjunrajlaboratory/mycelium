@@ -4869,3 +4869,39 @@ def test_codex_r3_pr2_positive_proof_scope_embedded_tables_fallback_legacy_and_s
         encoding="utf-8",
     )
     assert cl.plan_review(ledger19, repo19, analysis_dir="analysis/demo")["recommended_dispatch"] == "subagents"
+
+    # Also verify `commit main~1`, hyphenated `main-session`, and negated `(no fallback)`.
+    rev19_main_tilde = _write(
+        repo19 / ".living" / "outputs" / "reviews" / "r9_main_tilde.md",
+        _valid_review(
+            snapshot=snap19,
+            scope="Whole analysis analysis/demo at commit main~1",
+            subagents_run="7 specialists in 5 sub-agents",
+            findings_body="No findings.\n",
+        ),
+    )
+    assert cl.ingest_review(ledger19, rev19_main_tilde, repo19, is_full_review=True)["full_review_recorded"] is False
+
+    rev19_hyph = _write(
+        repo19 / ".living" / "outputs" / "reviews" / "r9_hyphen_main.md",
+        _valid_review(
+            snapshot=snap19,
+            scope="analysis directory `analysis/demo`; focus: C2",
+            subagents_run="7 specialists in 4 sub-agents (main-session execution for results-and-claims)",
+            findings_body="No findings.\n",
+        ),
+    )
+    res19_h = cl.ingest_review(ledger19, rev19_hyph, repo19)
+    assert ledger19.ingested_reviews[res19_h["review_hash"]]["dispatched_subagents"] is False
+
+    rev19_nofb = _write(
+        repo19 / ".living" / "outputs" / "reviews" / "r9_no_fallback.md",
+        _valid_review(
+            snapshot=snap19,
+            scope="analysis directory `analysis/demo`; focus: C2",
+            subagents_run="7 specialists in 5 sub-agents (no fallback)",
+            findings_body="No findings.\n",
+        ),
+    )
+    res19_nf = cl.ingest_review(ledger19, rev19_nofb, repo19)
+    assert ledger19.ingested_reviews[res19_nf["review_hash"]]["dispatched_subagents"] is True

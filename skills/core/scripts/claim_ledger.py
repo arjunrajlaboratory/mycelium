@@ -132,7 +132,7 @@ _SCOPED_SCOPE_RE = re.compile(
 )
 _DIFF_SCOPE_RE = re.compile(
     r"\b(?:pr\s*#?\d+|pull\s+request|commit\s+range|"
-    r"(?:commit|rev(?:ision)?|ref)\s+[`'\"]?(?:[0-9a-f]{6,}|HEAD(?:[~^]\d*)*)|"
+    r"(?:commit|rev(?:ision)?|ref)\s+[`'\"]?(?:[0-9a-f]{6,}|HEAD(?:[~^]\d*)*|[A-Za-z0-9._/-]+[~^]\d+)|"
     r"at\s+[`'\"]?HEAD(?:[~^]\d*)*|"
     r"HEAD[~^]\d*|"
     r"(?:HEAD(?:[~^]\d*)*|origin/[A-Za-z0-9._/-]+|main|master|[0-9a-f]{7,})\.\.\.?"
@@ -155,12 +155,14 @@ _SCOPED_SUBAGENTS_RE = re.compile(
 _ZERO_INLINE_PHRASE_RE = re.compile(
     r"\b(?:0|zero|no|none)\s+(?:specialists?\s+|sub-?agents?\s+|checklists?\s+)?(?:run\s+)?in[\s-]?line\b"
     r"|\bin[\s-]?line\s*:\s*(?:0|none)\b"
-    r"|\bnot\s+(?:run\s+)?in[\s-]?line\b",
+    r"|\bnot\s+(?:run\s+)?in[\s-]?line\b"
+    r"|\b(?:0|zero|no|none)\s+(?:in[\s-]?line\s+|main[\s-]?session\s+)?fallback\b"
+    r"|\bfallback\s*:\s*(?:0|none)\b",
     re.IGNORECASE,
 )
 _INLINE_SUBAGENTS_RE = re.compile(r"\bin[\s-]?line\b", re.IGNORECASE)
 _NON_INDEPENDENT_DISPATCH_RE = re.compile(
-    r"\b(?:thread\s+limit|(?:main|parent|authoring)\s+(?:session|thread|agent|context)|"
+    r"\b(?:thread\s+limit|(?:main|parent|authoring)[\s-]+(?:session|thread|agent|context)|"
     r"sub-?agents?\s+(?:are\s+)?unavailable|unavailable\s+on\s+this\s+host|"
     r"lacks\s+(?:native\s+)?(?:coding\s+)?sub-?agents?|fallback)\b",
     re.IGNORECASE,
