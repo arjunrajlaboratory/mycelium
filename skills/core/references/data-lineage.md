@@ -594,19 +594,22 @@ plain digest of the script file or inline body, and adds
 recorders may carry `script_sha256_of: "sanitized"` (a digest of
 denylist-redacted text) or an inline placeholder's `sha256_of`; both still
 load and pass through. `filters_detected` (0.9.7 regex text) is dropped.
-Input and output records' `path` and `rel_path`, the event's `script`, and
-`cwd` and `repo_root` are structured data and stay, whether or not they
-carry evidence. Events recorded before an upgrade get the same treatment
-when a new manifest consolidates them. A manifest without `text_policy` was
-written by 0.9.7 or earlier and still loads.
+The event's `script`, and `cwd` and `repo_root`, are structured data and
+stay, whether or not they carry evidence. An input or output record's
+`path` and `rel_path` stay when the record has a hash, an observed change
+or a size. Otherwise nothing shows the file was ever there, and whichever
+of the two is set becomes `<v>`. Events recorded before an upgrade get the
+same treatment when a new manifest consolidates them. A manifest without
+`text_policy` was written by 0.9.7 or earlier and still loads.
 
 Known limits of the allowlist. A secret is kept if it is exactly a
 vocabulary word, a fixed subcommand, a common or command-known option
 name, or a short number. It is also kept if the run's own source spells it
 as `--name` and it is passed to that run, or if it is shaped as a one-case
 assignment or loop name (`SECRETVALUE=1`), since it cannot be told apart
-from a variable. Structured input/output paths and `script` are
-published as recorded.
+from a variable. The `script` path, and the path of an input or output
+record that has a hash, an observed change or a size, are published as
+recorded.
 
 `argv`, `script_args`, `params`, and a data command's `argv` keep at most
 4 KiB per word (`…[truncated]`); a clipped word is never kept in a

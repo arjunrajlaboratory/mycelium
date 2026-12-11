@@ -416,15 +416,34 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
 
 ## 3. Reviews
 
+- **Scope and severity come from `docs/threat-model.md`.** Its section 5 is
+  the rule; where this summary differs, the model governs. A finding is P1
+  when a realistic input (one an agent or scientist would plausibly produce
+  in normal use) leads to a protected harm: lost user data or notes, a
+  secret in a committed file, or a hook that hangs, crashes the turn, or
+  blocks a tool call. Command text of any shape that puts a secret in a
+  committed file is P1 too. Less precise or undetected lineage on unusual
+  input is at most a note. A finding the model declines (for example a
+  same-user symlink swap in the state directory) gets a one-line reason and
+  no fix, regression pattern, or adversarial-matrix row.
 - Run an independent fresh-context reviewer alongside Codex for hook changes.
   Codex-clean has missed real regressions.
 - `codex review --base <ref>` takes no custom prompt. For a targeted pass, run
   `codex exec -s read-only "<instructions; run git diff origin/main...HEAD>" <
   /dev/null` next to `codex review -c sandbox_mode='"read-only"' --base
   origin/main < /dev/null`. Use `origin/main`: a local `main` is often stale.
+  Start the instructions with the threat model, for example: "Read
+  `docs/threat-model.md` first. Review `git diff origin/main...HEAD`. Report
+  P1 and P2 findings as its section 5 defines them. For each, name the input
+  and say whether it is realistic or unusual but innocent, or name the
+  existing defence it regresses. List notes in one line each. Do not report
+  what its section 5 rates as declined."
 - Reviews of trust and emulation code find progressively narrower issues forever.
-  Stop with "P1 findings reachable with realistic inputs", and state the design
-  contract in the prompt (for example "refusing exotic input is intended").
+  Stop when no P1 or P2 finding remains, as section 5 of
+  `docs/threat-model.md` defines them, and state the design contract in the
+  prompt (for example "refusing exotic input is intended"). The threat model
+  is that contract, written down, and its P1 and P2 are what the merge gate
+  counts.
 - When rounds stop converging, change the design rather than adding another
   heuristic: an exact-grammar reader that refuses everything else, an allowlist
   instead of a blocklist, positive proof instead of gap-by-default, warn-only

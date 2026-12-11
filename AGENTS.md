@@ -14,6 +14,10 @@ projects that use it.
 - The release gate and tagging: [`docs/release-process.md`](docs/release-process.md).
   The validation ladder and review checklist:
   [`docs/cross-host-review-checklist.md`](docs/cross-host-review-checklist.md).
+- Before rating, fixing, or declining a review finding (your own, a
+  reviewer's, or Codex's), read [`docs/threat-model.md`](docs/threat-model.md).
+  Its section 5 sets the rating, and a finding it declines gets a one-line
+  reason, not a fix.
 - When a task teaches something durable about developing, testing, or releasing
   Mycelium, add it to the runbook in the same PR instead of keeping it only in
   private agent memory.
