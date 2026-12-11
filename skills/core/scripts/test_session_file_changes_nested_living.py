@@ -21,8 +21,6 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent))
 import session_file_changes as sfc  # noqa: E402
 
-pytestmark = pytest.mark.platform
-
 HELPER = Path(__file__).parent / "session_file_changes.py"
 
 
