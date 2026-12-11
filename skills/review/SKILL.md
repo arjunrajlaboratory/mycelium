@@ -215,14 +215,21 @@ Read and follow `skills/core/references/review/synthesis.md`:
 - Derive every count from the final `##### F<n>.` headings and validate before
   reporting or writing a handoff using the active skill bundle's validator (two
   levels above `skills/review/`, never `.mycelium/plugin-root`):
-  `python3 "<plugin-root>/skills/core/scripts/validate_review_report.py" <report>`.
-  Repair and rerun on failure; never copy an earlier draft's hand-count.
+  `python3 "<plugin-root>/skills/core/scripts/validate_review_report.py" <report>`
+  (or pass `--seal-sidecar` when emitting the companion `<report>.meta.json`
+  sidecar). Repair and rerun on failure; never copy an earlier draft's hand-count.
 
 ### Step 4 — Render the report
 
 Follow the full markdown template in
 `skills/core/references/review/report-template.md` and write to
-`.living/outputs/reviews/YYYY-MM-DD-<scope-slug>.md`. Include the required
+`.living/outputs/reviews/YYYY-MM-DD-<scope-slug>.md`. In repositories with
+`.living/claims.json` (and optionally in any repository), also write the
+companion structured sidecar `.living/outputs/reviews/YYYY-MM-DD-<scope-slug>.meta.json`
+(`schema_version: "mycelium-review-meta/0.1"`) following `report-template.md`
+and seal it with `validate_review_report.py --seal-sidecar <report>` so
+`claim_ledger.py ingest-review` parses an exact JSON grammar instead of
+Markdown prose headers. Include the required
 `## Finding tally` table with all seven categories:
 
 ## Finding tally

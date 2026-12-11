@@ -50,6 +50,24 @@ and evaluates deterministically to one of five effective states:
   findings (`refutes_assumption`) block sign-off, editing an assumption's text or
   kind invalidates its prior sign-off, and `resolve --status accepted_contingent`
   requires `--assumption <id>` pointing to a currently valid human-accepted caveat.
+- **Structured review sidecar (`<report>.meta.json`) preferred over prose parsing:**
+  When `<report-stem>.meta.json` (`schema_version: "mycelium-review-meta/0.1"`)
+  exists next to a review report, `validate_review_report.py` and
+  `claim_ledger.py ingest-review` validate it strictly (contained regular file,
+  no duplicate JSON keys, exact schema/enums, exact `report_sha256` match to
+  `<report>.md`, and 1-to-1 `F1..Fk` ID/category/severity parity) and read
+  `snapshot`, `scope`, `dispatch`, and per-finding `claims`/`blocking`/`boundary`
+  solely from the sidecar (enforcing sidecar scope on both claim clearance and
+  coverage, and folding sidecar finding bindings into `finding_hash`). When the
+  sealed sidecar already sets `claims` and `blocking` for every finding, omit
+  redundant `--bind` flags on `ingest-review` — pass `--bind` only to override
+  the sidecar or attach a human `--waive-hygiene-by` waiver (note that any
+  `--bind F<n>=<C>:epistemic` makes `F<n>` blocking regardless of severity or
+  sidecar `blocking: false`). A stale, malformed, or symlinked sidecar fails
+  closed — ingestion never silently falls back to Markdown parsing when a
+  sidecar file exists. Legacy reports without a sidecar continue using the
+  Markdown metadata parser unchanged; pass `--require-sidecar` on
+  `validate_review_report.py` or `ingest-review` to require a sealed sidecar.
 - **Validated review ingestion & evidence binding:** `ingest-review` validates
   `## Findings`, consecutive `F1..Fk` IDs, no misplaced findings or unclosed
   fences, and the `## Finding tally` table before modifying the ledger. It

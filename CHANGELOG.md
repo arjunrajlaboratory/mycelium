@@ -35,6 +35,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Structured review-report JSON sidecar (`review_report_meta.py`,
+  `validate_review_report.py`, `claim_ledger.py`, `skills/review/SKILL.md`,
+  `report-template.md`, `synthesis.md`, `claim-ledger.md`).**
+  - Added exact-grammar `<report>.meta.json` sidecar support
+    (`schema_version: "mycelium-review-meta/0.1"`) shared by
+    `validate_review_report.py` and `claim_ledger.py ingest-review` so review
+    trust decisions (`snapshot`, `scope`, `dispatch`, and per-finding
+    `claims`/`blocking`/`boundary`) are read from strict validated JSON rather
+    than reverse-engineered from Markdown prose.
+  - Sidecars are cryptographically bound to the companion Markdown report via
+    `report_sha256`, reject duplicate JSON keys, `NaN`/`Infinity`, unknown keys,
+    bool-as-int coercions, symlinks, out-of-repo paths, and any `F1..Fk`
+    ID/category/severity mismatch against the Markdown report, and fail closed
+    without falling back to Markdown whenever a sidecar path exists.
+  - Added `--seal-sidecar` (validates both Markdown and sidecar, then atomically
+    stamps `report_sha256`) and `--require-sidecar` to `validate_review_report.py`,
+    and `--require-sidecar` plus `sidecar_used` summary reporting and combined
+    `(report_sha256, sidecar_sha256)` `review_hash` pinning to
+    `claim_ledger.py ingest-review`. Legacy reports without a sidecar continue
+    unchanged.
 - **Review-report claim-tag parsing & ingestion diagnostics (`claim_ledger.py`,
   `validate_review_report.py`, `report-template.md`, `synthesis.md`,
   `claim-ledger.md`).**

@@ -425,13 +425,15 @@ the analysis process itself, sub-agents that struggled.>
    `**Behavioral check:** `missing-counts-file` fault-injection
    tripwire (see Step 5)`. Step 5 of the parent skill collects these
    tags to compose the tripwire offer menu.
-7. **Claim-ledger tags** (optional, for repos with `.living/claims.json`):
-   put `**Claims**: C1, C2` (and optionally `**Blocking**: yes` or `no`) on its
-   own line in the finding body so `claim_ledger.py ingest-review` can bind
-   findings directly (colons inside or outside bold and backticked IDs like
-   ``**Claims**: `C1` `` are accepted; bare parentheticals in the `##### F<n>.`
-   heading are not auto-parsed). Explicit `--bind` flags on `ingest-review`
-   always work and override inline tags.
+7. **Claim-ledger metadata** (for repos with `.living/claims.json`):
+   emit the companion `<report>.meta.json` sidecar (see `report-template.md`)
+   and seal it with `validate_review_report.py --seal-sidecar <report>` so
+   `claim_ledger.py ingest-review` reads an exact JSON grammar for `snapshot`,
+   `scope`, `dispatch`, and per-finding `claims`/`blocking`/`boundary`. You may
+   also keep readable inline `**Claims**: C1, C2` (and optional `**Blocking**:
+   yes` or `no`) lines in the finding body; for legacy reports without a sidecar,
+   `ingest-review` falls back to parsing those inline tags. Explicit `--bind`
+   flags on `ingest-review` always work and override both sidecar and inline tags.
 
 If a finding *cannot* point to specific source lines (e.g., "no random
 seed anywhere"), still pick the most representative location and show
