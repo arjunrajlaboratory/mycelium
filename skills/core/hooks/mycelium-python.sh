@@ -49,17 +49,22 @@ mycelium__limit_seconds() {
 # the leader's own child, so a healthy probe leaves no zombie even where PID 1
 # never reaps, and no signal handshake can be lost. If the caller is killed
 # first (the PreToolUse wrapper's watchdog SIGKILLs its own group, which does
-# not contain the probe's group), the leader lives on and still kills the
-# group when the timer runs out. The function body is a subshell, so set -m,
-# cd and its stderr never leak.
+# not contain the probe's group), a hanging candidate still dies when the
+# timer runs out. The function body is a subshell, so set -m, cd and its
+# stderr never leak.
 #
 # The group is a background group, so when the hook has a controlling terminal
 # a member that touches it would stop the whole group. The leader therefore
 # ignores TTIN, TTOU and TSTP before it forks anything, and its children
 # inherit that, so a terminal read fails (EIO) instead of stopping. The timer
-# is a system sleep, never one found through PATH. Known limit: a helper that
-# leaves the group (setsid) while holding stdout keeps the probe waiting until
-# it exits.
+# is a system sleep, never one found through PATH.
+#
+# Known limits, all needing a shim that leaves processes behind: a helper that
+# moves to another process group (setsid, or setpgid as `set -m` does) while
+# holding stdout keeps the probe waiting until it exits; a child a shim leaves
+# running is killed by the final group kill below, which does not run if the
+# caller is killed after the candidate succeeded but before that kill, and such
+# a killed child is reparented, so a PID 1 that never reaps keeps its zombie.
 mycelium__run_bounded_probe() (
   candidate="$1"
   limit="$2"
