@@ -1546,9 +1546,11 @@ def _in_scope(path: str, scope_roots: tuple[str, ...]) -> bool:
     """
     if not scope_roots:
         return True
-    # A notes file, as Stop tells one (a path inside a folder named exactly
-    # ``.living``), never a file of that name or another spelling.
-    if ".living" in path.split("/")[:-1]:
+    # A path inside a notes folder, in any spelling: on a case-insensitive
+    # volume ``.Living`` is the notes folder. Counting more is safe, since
+    # Stop never treats notes as work; missing one could let it excuse later
+    # work. A file named ``.living`` is not a notes file.
+    if any(_scope_key(part) == ".living" for part in path.split("/")[:-1]):
         return True
     normalized = _scope_key(path.rstrip("/"))
     roots = [_scope_key(root) for root in scope_roots]

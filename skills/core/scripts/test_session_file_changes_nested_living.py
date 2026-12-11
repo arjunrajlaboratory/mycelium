@@ -595,3 +595,12 @@ def test_a_capped_folder_holding_an_accepted_notes_folder_is_seen(
     assert "oldproj" in baseline["nested_living_roots"]
     _append(old / ".living" / "learnings.md")
     assert _collect_scoped(repo, baseline, ("sub",)) == ["oldproj/"]
+
+
+def test_a_notes_folder_in_another_spelling_counts_in_scope():
+    # On a case-insensitive volume Git may track the notes folder as
+    # ``.Living``; a notes-only turn there must still move the baseline.
+    assert sfc._in_scope(".Living/learnings.md", ("sub",))
+    assert sfc._in_scope("other/.LIVING/decisions.md", ("sub",))
+    assert not sfc._in_scope("other/.Living", ("sub",))
+    assert not sfc._in_scope("other/x.py", ("sub",))

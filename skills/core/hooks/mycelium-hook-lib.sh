@@ -972,6 +972,19 @@ mycelium__no_linked_component() {
   done
 }
 
+# True when MYCELIUM_STATE_DIR is unset or a plain relative path (no empty,
+# "." or ".." component). Only then can every checkout find this session's run
+# directory by the same path, so only then is a subproject scope recorded.
+mycelium__plain_state_override() {
+  local rest="${MYCELIUM_STATE_DIR:-}" part=""
+  [[ "$rest" != /* ]] || return 1
+  while [[ -n "$rest" ]]; do
+    part="${rest%%/*}"
+    [[ "$rest" == */* ]] && rest="${rest#*/}" || rest=""
+    [[ -n "$part" && "$part" != . && "$part" != .. ]] || return 1
+  done
+}
+
 mycelium_drop_scope_outside() {
   local repo_root="$1"
   local cwd="$2"
@@ -1027,6 +1040,14 @@ mycelium_drop_scope_outside() {
         rm -f "$sibling/session-scope.txt" 2>/dev/null || true
       fi
     done < <(git -C "$repo" worktree list --porcelain 2>/dev/null)
+  fi
+  # A submodule is a checkout of its own: the enclosing checkout's scope
+  # cannot hold the folder the session is in now either.
+  if [[ -z "${STATE_DIR:-}" && -n "$repo" ]]; then
+    other=$(git -C "$repo" rev-parse --show-superproject-working-tree 2>/dev/null) || other=""
+    if [[ -n "$other" && "$other" != "$repo" ]]; then
+      mycelium_drop_scope_outside "$other" "$cwd"
+    fi
   fi
   [[ "$inside" == true || "$own" != true ]] && return 0
   rm -f "$file" 2>/dev/null || true

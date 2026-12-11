@@ -21,9 +21,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still refresh the next turn's baseline. The scope only ever narrows a
   session that stays put: it is recorded once, at a fresh start, and dropped
   for good the first time SessionStart or Stop sees the session in any other
-  folder, or in another linked worktree of the repository. Then the whole
-  repository counts again, as before this change. (A visit to a separate
-  clone of the repository is not tracked.) Folder names match without regard to
+  folder, in another linked worktree of the repository, or in one of its
+  submodules, including a worktree where the Codex hooks do not run. Then the
+  whole repository counts again, as before this change. A session whose state
+  folder (`MYCELIUM_STATE_DIR`) is absolute or holds `.` or `..` is never
+  scoped. Not tracked: a visit to a separate clone of the repository, or to a
+  folder outside any Git repository. Folder names match without regard to
   case or Unicode form. The trade-off: while the scope holds, a subproject
   session's shell writes outside its folder (`../shared_data/`, a root-level
   `lib/`) are not counted; edits made with the host's edit tools still are.

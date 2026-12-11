@@ -255,3 +255,94 @@ def test_a_read_only_sibling_run_does_not_fail_stop(tmp_path, host, in_folder):
         _stop(host, worktree / "sub" if in_folder else worktree, away, active=False)
     finally:
         run.chmod(0o755)
+
+
+DISPATCH = Path(__file__).resolve().parents[3] / "hooks" / "mycelium-codex-dispatch.sh"
+
+
+@pytest.mark.parametrize("replacement", ["missing", "symlink"])
+@pytest.mark.parametrize("hook", ["mycelium-health.sh", "mycelium-stop-check.sh"])
+def test_a_codex_visit_the_dispatcher_refuses_still_drops_the_scope(
+    tmp_path, replacement, hook
+):
+    main, worktree = _checkouts(tmp_path)
+    home = {"cwd": str(main / "sub"), "session_id": SID}
+    start = _run("codex", "mycelium-health.sh", main,
+                 {**home, "source": "startup", "hook_event_name": "SessionStart"})
+    assert start.returncode == 0, start.stderr
+    scope = main / ".mycelium" / "run" / "codex" / SID / "session-scope.txt"
+    assert scope.exists()
+    # The linked worktree has no usable root notes folder, so the Codex
+    # dispatcher declines to run the hook there at all.
+    living = worktree / ".living"
+    for child in living.iterdir():
+        child.unlink()
+    living.rmdir()
+    if replacement == "symlink":
+        (tmp_path / "notes").mkdir()
+        living.symlink_to(tmp_path / "notes")
+    env = os.environ.copy()
+    env.pop("CLAUDE_PROJECT_DIR", None)
+    env["PLUGIN_ROOT"] = str(DISPATCH.parent.parent)
+    payload = {"cwd": str(worktree / "sub"), "session_id": SID,
+               "hook_event_name": "Stop", "stop_hook_active": False,
+               "source": "compact"}
+    result = subprocess.run(
+        ["bash", str(DISPATCH), hook], cwd=worktree, input=json.dumps(payload),
+        text=True, capture_output=True, env=env, check=False, timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    assert not (worktree / ".mycelium").exists()
+    assert not scope.exists()
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+def test_a_compact_in_a_submodule_drops_the_enclosing_scope(tmp_path, host, in_folder):
+    main, _ = _checkouts(tmp_path)
+    lib = tmp_path / "lib"
+    _git("init", "-q", "-b", "main", str(lib))
+    (lib / ".living").mkdir()
+    for name in ("learnings.md", "decisions.md", "conventions.md"):
+        (lib / ".living" / name).write_text(f"# {name}\n")
+    _git("-C", str(lib), "add", "-A")
+    _git("-C", str(lib), "-c", "user.email=t@t", "-c", "user.name=T",
+         "commit", "-q", "-m", "lib")
+    _git("-C", str(main), "-c", "protocol.file.allow=always",
+         "submodule", "add", "-q", str(lib), "vendor")
+    _git("-C", str(main), "commit", "-q", "-m", "vendor")
+    start_cwd = main / "sub" if in_folder else main
+    home = {"cwd": str(main / "sub"), "session_id": SID}
+    start = _run(host, "mycelium-health.sh", start_cwd,
+                 {**home, "source": "startup", "hook_event_name": "SessionStart"})
+    assert start.returncode == 0, start.stderr
+    scope = main / ".mycelium" / "run" / host / SID / "session-scope.txt"
+    assert scope.exists()
+    vendor = main / "vendor"
+    _run(host, "mycelium-health.sh", vendor,
+         {"cwd": str(vendor), "session_id": SID,
+          "source": "compact", "hook_event_name": "SessionStart"})
+    assert not scope.exists()
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+@pytest.mark.parametrize("override", ["unused/../.custom-state", "./.custom-state",
+                                      "ABSOLUTE"])
+def test_a_state_folder_other_checkouts_cannot_find_records_no_scope(
+    tmp_path, host, in_folder, override
+):
+    main, _ = _checkouts(tmp_path)
+    if override == "ABSOLUTE":
+        override = str(tmp_path / "state")
+    start_cwd = main / "sub" if in_folder else main
+    env = os.environ.copy()
+    env["MYCELIUM_HOOK_HOST"] = host
+    env["MYCELIUM_STATE_DIR"] = override
+    env.pop("CLAUDE_PROJECT_DIR", None)
+    start = subprocess.run(
+        [str(HOOKS_DIR / "mycelium-health.sh")], cwd=start_cwd,
+        input=json.dumps({"cwd": str(main / "sub"), "session_id": SID,
+                          "source": "startup", "hook_event_name": "SessionStart"}),
+        text=True, capture_output=True, env=env, check=False, timeout=120,
+    )
+    assert start.returncode == 0, start.stderr
+    assert not list(tmp_path.rglob("session-scope.txt"))

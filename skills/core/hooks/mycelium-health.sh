@@ -672,7 +672,8 @@ LOG_EOF
       # had, or none: a session that moved here never brings one.
       SCOPE_ARGS=()
       if [[ ("$SOURCE" == "startup" || "$SOURCE" == "clear") \
-        && "${MYCELIUM_SESSION_SCOPED:-false}" == true ]]; then
+        && "${MYCELIUM_SESSION_SCOPED:-false}" == true ]] \
+        && mycelium__plain_state_override; then
         rm -f "$STATE_DIR/session-scope.txt"
         SCOPE_ARGS=(--scope-output "$STATE_DIR/session-scope.txt")
       fi
