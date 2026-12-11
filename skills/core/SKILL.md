@@ -44,6 +44,7 @@ case is followed faithfully.
 - **Protocol**: Read `skills/core/references/modes-setup.md` (`Mode: init`).
 - **Antigravity IDE, App or CLI**: Follow `skills/core/references/antigravity-init.md` for the authorized initial scaffold; for existing repos, audit and confirm the plan first.
 - **Required opt-in prompts after scaffold**: scientific linters (`setup_linters.py`, recommend yes), workflow tool (`setup_workflow.py status`), and **claim ledger** (strongly recommend enabling `.living/claims.json` via `claim_ledger.py init`; see `skills/core/references/claim-ledger.md`; log opt-out in `.living/decisions.md` if declined).
+- **Claude Code only**: after the scaffold, run `python3 skills/core/scripts/setup_claude_science.py status`; when it exits 2, ask about the Claude Science core plugin as step 4d of `modes-setup.md` says, and never turn the plugin off without the user's yes.
 - **Codex only**: Never write versioned cache paths into `.codex/hooks.json`; tell the user to trust all thirteen `mycelium@mycelium` plugin hooks in the Codex desktop app after its first start, then quit and restart Codex.
 
 ### Mode: `ingest`

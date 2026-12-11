@@ -802,6 +802,47 @@ _MAP_PIECE=""
 
 if [ "$SOURCE" = "startup" ]; then
 
+# --- Claude Science core plugin (Claude Code only) ---
+# That plugin runs analysis in its own cells, which no Mycelium hook sees, so
+# the agent has to be told before anything runs. Not every session loads a
+# Mycelium skill or opens MYCELIUM.md, and in live runs the agent followed
+# this hook's directives, so the line goes here.
+# The line is given only when a settings file this session reads switches the
+# plugin on and the repository has not recorded "keep". Asking the `claude`
+# CLI would cost a process start at every session start, so the hook reads
+# the three settings files itself: the first of them that names the plugin
+# decides, in Claude Code's order (the project's local file, its shared file,
+# then the user's). A plugin switched on any other way (managed settings, the
+# `--settings` launch flag) gets no line here; the setup step, the analyze
+# skill and MYCELIUM.md still run the check. The helper settles the answer.
+# Over the cap, the budgeter keeps only the first sentence, and a large
+# project with long paths has almost no room to spare there. So the first
+# sentence names the check without any path, and the full command (two
+# absolute paths) comes second.
+_SCIENCE_HELPER="$HERE/../scripts/setup_claude_science.py"
+_science_plugin_on_in_settings() {
+  local file key='"claude-science@claudeai-claude-science"[[:space:]]*:[[:space:]]*'
+  for file in "$REPO_ROOT/.claude/settings.local.json" "$REPO_ROOT/.claude/settings.json" \
+    "${CLAUDE_CONFIG_DIR:-${HOME:-}/.claude}/settings.json"; do
+    [[ -f "$file" ]] || continue
+    if grep -Eq "${key}true" "$file" 2>/dev/null; then return 0; fi
+    if grep -Eq "${key}false" "$file" 2>/dev/null; then return 1; fi
+  done
+  return 1
+}
+_science_keep_recorded() {
+  local record="$LIVING_DIR/claude-science.json"
+  [[ -f "$record" && ! -L "$record" ]] \
+    && grep -Eq '"core_plugin"[[:space:]]*:[[:space:]]*"keep"' "$record" 2>/dev/null
+}
+if [[ "$(mycelium_hook_host)" == "claude" && -d "$LIVING_DIR" && ! -L "$LIVING_DIR" \
+  && -f "$_SCIENCE_HELPER" ]] && _science_plugin_on_in_settings && ! _science_keep_recorded; then
+  _SCIENCE_CMD="python3 $(printf '%q' "$_SCIENCE_HELPER") --target-dir $(printf '%q' "$REPO_ROOT") status"
+  _ADVISORY_AT=${#MESSAGES}
+  MESSAGES="${MESSAGES}CLAUDE SCIENCE: If this session lists anything named \`claude-science\`, or you cannot tell, run Mycelium's \`setup_claude_science.py status\` check once before any analysis. The full command is \`${_SCIENCE_CMD}\`; do what it prints. The name can be on a skill, an agent type, a tool or an MCP server. Exit 2 means the Claude Science core plugin is enabled in this repository with no recorded answer: ask the user its question first, and never turn the plugin off without their yes. Until they answer, and whatever they answer, run analysis as scripts through the shell or the repository's workflow tool, not in that plugin's cells: Mycelium does not record what runs there. If nothing in this session has that name, skip this.${MYCELIUM_NL}${MYCELIUM_NL}"
+  note_advisory "$_ADVISORY_AT"
+fi
+
 # --- Session resume: load last-session.md if recent ---
 SESSION_FILE="$STATE_DIR/last-session.md"
 if [[ ! -f "$SESSION_FILE" && "$STATE_DIR" != "$MYCELIUM_SHARED_STATE_DIR" ]]; then
