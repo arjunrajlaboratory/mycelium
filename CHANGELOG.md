@@ -13,15 +13,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `validate_review_report.py`, `report-template.md`, `synthesis.md`,
   `claim-ledger.md`).**
   - Replaced regex scanning of `**Claims**:`, `**Blocking**:` / `**Type**:`,
-    and `**Claim ledger snapshot**:` tags with a CommonMark inline-code-span-aware
+    and report header fields (`**Claim ledger snapshot**:`, `**Scope**:`,
+    `**Sub-agents run**:`) with a CommonMark block- and inline-code-span-aware
     metadata parser that accepts colons placed either inside or outside bold
     (`**Claims:**` and `**Claims**:`), balanced backticks (including padded
     code spans such as ``**Claims**: ` C1 `, ` C2 ` `` and ``**Claim ledger
     snapshot**: ` sha256:... ` ``), `non-blocking` alongside `nonblocking`,
-    immediate single-line Markdown soft wraps, trailing sentence punctuation,
-    report header table rows, and pipe/semicolon metadata strips — while
-    ignoring inline code spans and mid-sentence prose mentions and failing
-    closed on unbalanced or dangling backticks.
+    `-`/`*`/`+` bullets, immediate Markdown soft wraps, comma-wrapped claim
+    lists (including trailing commas inside backticks), trailing sentence
+    punctuation (preferring exact registered claim IDs first), report header
+    table rows, and pipe/semicolon metadata strips — while ignoring fenced and
+    indented code blocks, single- and multiline inline code spans, blockquotes,
+    and prose mentions, and failing closed on unbalanced backticks, incomplete
+    blocking phrases, or dangling commas.
   - `claim_ledger.py ingest-review` now prints an actionable binding hint
     (`--bind F<n>=<CLAIM_ID>:epistemic` or `**Claims**: <CLAIM_ID>`) for each
     unmapped Major finding, and both `validate_review_report.py` and

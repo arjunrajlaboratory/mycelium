@@ -4400,3 +4400,183 @@ def test_codex_r2_multiline_code_spans_wrapped_claims_complete_blocking_plus_bul
     )
     with pytest.raises(cl.ClaimLedgerError, match="unknown claim ID"):
         cl.ingest_review(ledger4, rev_suffix, repo4)
+
+
+def test_codex_r3_block_boundaries_indented_code_scope_strip_backtick_comma_and_exact_ids(
+    tmp_path: Path,
+) -> None:
+    """PR 1 Codex R3:
+    1. Unmatched backticks in one list item must not pair across list-item boundaries to hide **Blocking:** yes.
+    2. Four-space indented code blocks after a blank line must not be parsed as live metadata tags.
+    3. Pipe- or semicolon-delimited headers parse **Scope** and **Claim ledger snapshot** as separate fields
+       so an excluded analysis in another header field cannot satisfy --full.
+    4. Wrapped claim lists ending with a comma inside backticks (`C3,`) consume the next line or fail closed.
+    5. Exact registered claim IDs ending in '.' (e.g. 'C1.') take precedence over trailing-punctuation stripping.
+    """
+    # 1. List-item boundary: unmatched backtick in item 1 must not pair with item 3 to hide item 2.
+    repo1, ledger1 = _basic_repo(tmp_path / "r3_list_boundary")
+    snap1 = cl.evaluate_ledger(ledger1, repo1).full_snapshot_hash
+    rev1 = _write(
+        repo1 / ".living" / "outputs" / "reviews" / "r3_list.md",
+        _valid_review(
+            snapshot=snap1,
+            findings_body=(
+                "### Code quality\n"
+                "#### Minor\n"
+                "##### F1. List items with unmatched backtick in sibling item\n"
+                "- Note with unmatched `backtick\n"
+                "- **Claims:** C1\n"
+                "- **Blocking:** yes\n"
+                "- Later item with `code`\n"
+            ),
+            tally_overrides={"Code quality": (0, 1)},
+        ),
+    )
+    sum1 = cl.ingest_review(ledger1, rev1, repo1, clear_claims=["C1"])
+    assert "C1" not in sum1["cleared_claims"]
+    p1 = cl.parse_review_report(rev1, repo1)[0]
+    assert p1.declared_claims == ["C1"]
+    assert p1.declared_kind == "epistemic"
+
+    # 2. Four-space indented code block after a blank line must be ignored.
+    repo2, ledger2 = _basic_repo(tmp_path / "r3_indented_code")
+    snap2 = cl.evaluate_ledger(ledger2, repo2).full_snapshot_hash
+    rev2 = _write(
+        repo2 / ".living" / "outputs" / "reviews" / "r3_indented.md",
+        _valid_review(
+            snapshot=snap2,
+            findings_body=(
+                "### Code quality\n"
+                "#### Major\n"
+                "##### F1. Indented code example must not downgrade Major\n"
+                "Example metadata:\n\n"
+                "    **Blocking**: no\n"
+            ),
+            tally_overrides={"Code quality": (1, 0)},
+        ),
+    )
+    sum2 = cl.ingest_review(ledger2, rev2, repo2, clear_claims=["C1"])
+    assert any(um["id"] == "F1" for um in sum2["unmapped_majors"])
+    assert "C1" not in sum2["cleared_claims"]
+    assert cl.parse_review_report(rev2, repo2)[0].declared_kind is None
+
+    # 3a. Pipe-separated header: **Excluded**: analysis/demo must NOT satisfy --full for analysis 'demo'.
+    repo3, ledger3 = _basic_repo(tmp_path / "r3_scope_strip")
+    snap3 = cl.evaluate_ledger(ledger3, repo3).full_snapshot_hash
+    rev3_bad_scope = _write(
+        repo3 / ".living" / "outputs" / "reviews" / "r3_excluded.md",
+        _valid_review(snapshot=snap3).replace(
+            f"**Scope**: Whole repository\n**Claim ledger snapshot:** {snap3}",
+            f"**Scope**: Whole analysis directory analysis/other | **Excluded**: analysis/demo | **Claim ledger snapshot**: `{snap3}`",
+        ),
+    )
+    res3_bad = cl.ingest_review(ledger3, rev3_bad_scope, repo3, is_full_review=True)
+    assert res3_bad["full_review_recorded"] is False, res3_bad
+    assert res3_bad["full_review_skipped"] is not None
+    assert "scope_analysis_mismatch" in res3_bad["full_review_skipped"]
+
+    # 3b. Semicolon-separated header: **Scope**: Whole repository; **Claim ledger snapshot:** sha256:...
+    rev3_semi = _write(
+        repo3 / ".living" / "outputs" / "reviews" / "r3_semi.md",
+        _valid_review(snapshot=snap3).replace(
+            f"**Scope**: Whole repository\n**Claim ledger snapshot:** {snap3}",
+            f"**Scope**: Whole repository; **Claim ledger snapshot:** {snap3}",
+        ),
+    )
+    _, meta3_semi = cl._parse_review_report_with_meta(rev3_semi, repo3)
+    assert meta3_semi.snapshot == snap3
+    assert meta3_semi.scope == "Whole repository"
+    res3_ok = cl.ingest_review(ledger3, rev3_semi, repo3, is_full_review=True)
+    assert res3_ok["full_review_recorded"] is True, res3_ok
+
+    # 4. Wrapped claim list with trailing comma inside backticks (`C3,`) binds BOTH C3 and C1.
+    repo4, ledger4 = _basic_repo(tmp_path / "r3_bt_comma")
+    snap4 = cl.evaluate_ledger(ledger4, repo4).full_snapshot_hash
+    rev4 = _write(
+        repo4 / ".living" / "outputs" / "reviews" / "r3_bt_comma.md",
+        _valid_review(
+            snapshot=snap4,
+            findings_body=(
+                "### Statistics & causal inference\n"
+                "#### Major\n"
+                "##### F1. Wrapped list with comma inside backticks\n"
+                "**Claims**: `C3,`\n"
+                "`C1`\n"
+            ),
+            tally_overrides={"Statistics & causal inference": (1, 0)},
+        ),
+    )
+    sum4 = cl.ingest_review(ledger4, rev4, repo4, clear_claims=["C1"])
+    assert "C1" not in sum4["cleared_claims"]
+    assert cl.parse_review_report(rev4, repo4)[0].declared_claims == ["C3", "C1"]
+
+    # Negative: comma inside backticks with NO continuation fails closed.
+    rev4_bad = _write(
+        repo4 / ".living" / "outputs" / "reviews" / "r3_bt_comma_bad.md",
+        _valid_review(
+            snapshot=snap4,
+            findings_body=(
+                "### Statistics & causal inference\n"
+                "#### Major\n"
+                "##### F1. Dangling comma inside backticks\n"
+                "**Claims**: `C3,`\n\n"
+                "`C1`\n"
+            ),
+            tally_overrides={"Statistics & causal inference": (1, 0)},
+        ),
+    )
+    with pytest.raises(cl.ClaimLedgerError, match="unknown claim ID"):
+        cl.ingest_review(ledger4, rev4_bad, repo4)
+
+    # 5. Exact registered claim ID ending in '.' ('C1.') takes precedence over stripping '.' to 'C1'.
+    repo5, ledger5 = _basic_repo(tmp_path / "r3_exact_dot_id")
+    ledger5.claims.append(
+        cl.Claim(
+            id="C1.",
+            title="Legacy dotted claim ID",
+            report="analysis/demo/REPORT.md",
+            scripts=["analysis/demo/01_cov.py"],
+        )
+    )
+    report5 = repo5 / "analysis" / "demo" / "REPORT.md"
+    report5.write_text(
+        report5.read_text(encoding="utf-8") + "\n<!-- claim:C1. -->\n### 4. Dotted claim\nDetails.\n",
+        encoding="utf-8",
+    )
+    snap5 = cl.evaluate_ledger(ledger5, repo5).full_snapshot_hash
+    rev5 = _write(
+        repo5 / ".living" / "outputs" / "reviews" / "r3_dot_id.md",
+        _valid_review(
+            snapshot=snap5,
+            findings_body=(
+                "### Statistics & causal inference\n"
+                "#### Major\n"
+                "##### F1. Blocks exact registered ID C1.\n"
+                "**Claims:** C1.\n"
+            ),
+            tally_overrides={"Statistics & causal inference": (1, 0)},
+        ),
+    )
+    sum5 = cl.ingest_review(ledger5, rev5, repo5, clear_claims=["C1", "C1."])
+    assert "C1." not in sum5["cleared_claims"]
+    assert "C1" in sum5["cleared_claims"]
+
+    # And when 'C1.' is NOT registered, bare '**Claims:** C1.' still resolves to 'C1'.
+    repo6, ledger6 = _basic_repo(tmp_path / "r3_bare_dot_fallback")
+    snap6 = cl.evaluate_ledger(ledger6, repo6).full_snapshot_hash
+    rev6 = _write(
+        repo6 / ".living" / "outputs" / "reviews" / "r3_bare_dot.md",
+        _valid_review(
+            snapshot=snap6,
+            findings_body=(
+                "### Statistics & causal inference\n"
+                "#### Major\n"
+                "##### F1. Bare period sentence terminator on C1\n"
+                "**Claims:** C1.\n"
+            ),
+            tally_overrides={"Statistics & causal inference": (1, 0)},
+        ),
+    )
+    sum6 = cl.ingest_review(ledger6, rev6, repo6, clear_claims=["C1"])
+    assert "C1" not in sum6["cleared_claims"]
+    assert any(a["claim_id"] == "C1" for a in sum6["attached"])

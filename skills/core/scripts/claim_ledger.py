@@ -124,6 +124,12 @@ _LEDGER_TAG_PREFIX_RE = re.compile(
     r"^(?:[-*+][ \t]+)?\*\*(Claims?|Blocking|Type|Claim ledger snapshot)(?:\s*:\*\*|\*\*\s*:)[ \t]*(.*)$",
     re.IGNORECASE,
 )
+_HEADER_TAG_PREFIX_RE = re.compile(
+    r"^(?:[-*+][ \t]+)?\*\*(Claims?|Blocking|Type|Claim ledger snapshot|Scope|Sub-agents run)(?:\s*:\*\*|\*\*\s*:)[ \t]*(.*)$",
+    re.IGNORECASE,
+)
+_LIST_ITEM_RE = re.compile(r"^(?:[-*+]|\d+[.)])[ \t]+")
+_THEMATIC_BREAK_RE = re.compile(r"^(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$")
 _PROSE_FIELD_KEYS = frozenset({
     "evidence",
     "fix",
@@ -145,8 +151,6 @@ _SNAPSHOT_HASH_FULL_RE = re.compile(r"sha256:[0-9a-f]{64}", re.IGNORECASE)
 _TRAILING_PUNCT_RE = re.compile(r"^[ \t]*[.,;!?]?$")
 _SNAPSHOT_REST_RE = re.compile(r"^(?:[ \t]*[.,;!?]?|[ \t]+\([^)]*\)[.,;!?]?)$")
 _SOFT_WRAP_STOP_RE = re.compile(r"^(?:[#|>]|```|~~~|[-*+][ \t]+)")
-_SCOPE_HEADER_RE = re.compile(r"^\*\*Scope(?:\s*:\*\*|\*\*\s*:)\s*(.+?)\s*$", re.IGNORECASE)
-_SUBAGENTS_HEADER_RE = re.compile(r"^\*\*Sub-agents run(?:\s*:\*\*|\*\*\s*:)\s*(.+?)\s*$", re.IGNORECASE)
 _SCOPED_SCOPE_RE = re.compile(
     r"(?:^|[;.,(\s])(?:focus|cleared)\s*:|\b--focus\b|"
     r"\b(?:scoped|focused|targeted|partial)\s+(?:review|re-?review|verification|audit|pass)\b",
@@ -3712,6 +3716,7 @@ class ParsedFinding:
     severity: str
     finding_hash: str
     declared_claims: list[str] = field(default_factory=list)
+    declared_claims_final_unquoted: bool = False
     declared_kind: str | None = None
     body: str = ""
 
@@ -3903,14 +3908,73 @@ def _split_unquoted(
     return parts
 
 
+def _leading_columns(line: str) -> int:
+    """Return leading indentation width in CommonMark columns (tabs advance to multiples of 4)."""
+    col = 0
+    for ch in line:
+        if ch == " ":
+            col += 1
+        elif ch == "\t":
+            col = (col // 4 + 1) * 4
+        else:
+            break
+    return col
+
+
+def _mark_indented_code_lines(tagged_lines: Sequence[tuple[str, bool]]) -> set[int]:
+    """Identify unfenced CommonMark indented code block lines (4+ columns after a blank/start)."""
+    indented_code: set[int] = set()
+    prev_blank_or_start = True
+    in_indented_code = False
+    active_list_col: int | None = None
+    for idx, (line, is_fenced) in enumerate(tagged_lines):
+        if is_fenced:
+            prev_blank_or_start = True
+            in_indented_code = False
+            active_list_col = None
+            continue
+        stripped = line.strip()
+        if not stripped:
+            prev_blank_or_start = True
+            continue
+        indent = _leading_columns(line)
+        if in_indented_code:
+            if indent >= 4:
+                indented_code.add(idx)
+                prev_blank_or_start = False
+                continue
+            in_indented_code = False
+        if active_list_col is not None:
+            if prev_blank_or_start and indent < active_list_col:
+                active_list_col = None
+            elif prev_blank_or_start and indent >= active_list_col + 4:
+                indented_code.add(idx)
+                in_indented_code = True
+                prev_blank_or_start = False
+                continue
+        if active_list_col is None and prev_blank_or_start and indent >= 4:
+            indented_code.add(idx)
+            in_indented_code = True
+            prev_blank_or_start = False
+            continue
+        m_list = _LIST_ITEM_RE.match(stripped)
+        if m_list:
+            active_list_col = indent + len(m_list.group(0))
+        elif prev_blank_or_start and indent == 0:
+            active_list_col = None
+        prev_blank_or_start = False
+    return indented_code
+
+
 def _paragraph_code_span_map(
     tagged_lines: Sequence[tuple[str, bool]],
+    indented_code: set[int],
 ) -> tuple[set[int], dict[int, list[tuple[int, int]]]]:
-    """Scan CommonMark inline code spans across unfenced paragraphs.
+    """Scan CommonMark inline code spans within each Markdown block.
 
-    Returns ``(lines_starting_in_span, line_masked_spans)`` so metadata lines
-    inside multiline inline code spans are ignored and spans that open on one
-    line and close on a later line still mask delimiters on the opening line.
+    Flushes at fenced blocks, indented code blocks, blank lines, ATX headings,
+    thematic breaks, blockquotes, table rows, and list-item starts so unmatched
+    backticks in one list item or block never pair across block boundaries.
     """
     lines_in_span: set[int] = set()
     line_masked: dict[int, list[tuple[int, int]]] = {}
@@ -3939,9 +4003,25 @@ def _paragraph_code_span_map(
     para: list[int] = []
     for idx, (line, is_fenced) in enumerate(tagged_lines):
         stripped = line.strip()
-        if is_fenced or not stripped or stripped.startswith("#"):
+        if (
+            is_fenced
+            or idx in indented_code
+            or not stripped
+            or stripped.startswith("#")
+            or stripped.startswith(">")
+            or _THEMATIC_BREAK_RE.fullmatch(stripped)
+        ):
             _flush_para(para)
             para = []
+            continue
+        if stripped.startswith("|"):
+            _flush_para(para)
+            _flush_para([idx])
+            para = []
+            continue
+        if _LIST_ITEM_RE.match(stripped):
+            _flush_para(para)
+            para = [idx]
             continue
         para.append(idx)
     _flush_para(para)
@@ -3968,24 +4048,47 @@ def _normalize_ledger_tag_key(raw_key: str) -> str:
         return "blocking"
     if lowered == "claim ledger snapshot":
         return "snapshot"
+    if lowered == "scope":
+        return "scope"
+    if lowered == "sub-agents run":
+        return "subagents"
     return lowered
+
+
+def _claims_val_has_trailing_comma(val: str) -> bool:
+    """Return True if *val* ends with a trailing comma (bare or at the end of a code span)."""
+    text = val.rstrip()
+    if not text:
+        return False
+    if text.endswith(","):
+        return True
+    spans = _scan_inline_code_spans(text)
+    if spans and spans[-1][1] == len(text):
+        return text[spans[-1][2]:spans[-1][3]].rstrip().endswith(",")
+    return False
 
 
 def _iter_metadata_fields(
     tagged_lines: Sequence[tuple[str, bool]],
+    *,
+    include_header_fields: bool = False,
 ) -> Iterator[tuple[str, str]]:
     """Yield ``(normalized_key, raw_value)`` pairs from structured Markdown metadata lines.
 
     Recognizes standalone metadata lines, bullet metadata lines (`-`, `*`, `+`),
     multi-field pipe/semicolon metadata strips, Markdown table rows (e.g. report
-    header tables), immediate single-line Markdown soft wraps, and comma-wrapped
-    claim lists, while ignoring fenced blocks, single- and multiline inline code
-    spans, blockquotes, and prose mentions.
+    header tables), immediate single-line Markdown soft wraps, comma-wrapped
+    claim lists (including commas inside backticks), and indented continuations
+    for ``Scope`` / ``Sub-agents run`` headers, while ignoring fenced blocks,
+    indented code blocks, single- and multiline inline code spans, blockquotes,
+    and prose mentions.
     """
+    tag_re = _HEADER_TAG_PREFIX_RE if include_header_fields else _LEDGER_TAG_PREFIX_RE
     n_lines = len(tagged_lines)
-    lines_in_span, line_masked = _paragraph_code_span_map(tagged_lines)
+    indented_code = _mark_indented_code_lines(tagged_lines)
+    lines_in_span, line_masked = _paragraph_code_span_map(tagged_lines, indented_code)
     for idx, (line, is_fenced) in enumerate(tagged_lines):
-        if is_fenced or idx in lines_in_span:
+        if is_fenced or idx in indented_code or idx in lines_in_span:
             continue
         lead_ws = len(line) - len(line.lstrip())
         stripped = line[lead_ws:].rstrip()
@@ -4001,17 +4104,22 @@ def _iter_metadata_fields(
                     continue
                 raw_semi = _split_unquoted(cell, frozenset({";"}))
                 non_empty_semi = [p.strip() for p in raw_semi if p.strip()]
+                m_cell_first = _META_TAG_PREFIX_RE.match(non_empty_semi[0]) if non_empty_semi else None
+                cell_first_key = (
+                    " ".join(m_cell_first.group(1).lower().split()) if m_cell_first else ""
+                )
                 if (
                     len(raw_semi) > 1
                     and non_empty_semi
-                    and _LEDGER_TAG_PREFIX_RE.match(non_empty_semi[0])
+                    and m_cell_first is not None
+                    and cell_first_key not in _PROSE_FIELD_KEYS
                     and all(_META_TAG_PREFIX_RE.match(p) for p in non_empty_semi)
                 ):
                     cell_segs = non_empty_semi
                 else:
                     cell_segs = [cell]
                 for seg in cell_segs:
-                    m = _LEDGER_TAG_PREFIX_RE.match(seg)
+                    m = tag_re.match(seg)
                     if m:
                         yield (_normalize_ledger_tag_key(m.group(1)), m.group(2).strip())
             continue
@@ -4040,7 +4148,7 @@ def _iter_metadata_fields(
         elif (
             len(raw_semi) > 1
             and non_empty_semi
-            and _LEDGER_TAG_PREFIX_RE.match(non_empty_semi[0])
+            and first_key not in _PROSE_FIELD_KEYS
             and all(_META_TAG_PREFIX_RE.match(p) for p in non_empty_semi)
         ):
             segments = non_empty_semi
@@ -4048,54 +4156,74 @@ def _iter_metadata_fields(
             segments = [body_line]
 
         for seg in segments:
-            m = _LEDGER_TAG_PREFIX_RE.match(seg)
+            m = tag_re.match(seg)
             if not m:
                 continue
             key = _normalize_ledger_tag_key(m.group(1))
             val = m.group(2).strip()
-            # Preserve Markdown soft wraps (**Claims:**\nC1) and comma-wrapped claim lists (**Claims**: C3,\nC1).
             if len(segments) == 1:
                 next_idx = idx + 1
-                while next_idx < n_lines and (
-                    not val or (key == "claims" and val.rstrip().endswith(","))
-                ):
-                    next_line, next_fenced = tagged_lines[next_idx]
-                    if next_fenced or next_idx in lines_in_span:
-                        break
-                    next_stripped = next_line.strip()
-                    if (
-                        not next_stripped
-                        or _SOFT_WRAP_STOP_RE.match(next_stripped)
-                        or _META_TAG_PREFIX_RE.match(next_stripped)
+                if key in ("scope", "subagents"):
+                    # Fold indented continuation lines under standalone Scope / Sub-agents headers.
+                    while next_idx < n_lines:
+                        next_line, next_fenced = tagged_lines[next_idx]
+                        if next_fenced or next_idx in indented_code:
+                            break
+                        if (
+                            next_line.startswith((" ", "\t"))
+                            and next_line.strip()
+                            and not next_line.lstrip().startswith(("**", "#"))
+                        ):
+                            val = f"{val} {next_line.strip()}".strip()
+                            next_idx += 1
+                        else:
+                            break
+                else:
+                    # Preserve Markdown soft wraps (**Claims:**\nC1) and comma-wrapped claim lists.
+                    while next_idx < n_lines and (
+                        not val or (key == "claims" and _claims_val_has_trailing_comma(val))
                     ):
-                        break
-                    val = f"{val} {next_stripped}".strip() if val else next_stripped
-                    next_idx += 1
-                    if key != "claims":
-                        break
+                        next_line, next_fenced = tagged_lines[next_idx]
+                        if next_fenced or next_idx in indented_code or next_idx in lines_in_span:
+                            break
+                        next_stripped = next_line.strip()
+                        if (
+                            not next_stripped
+                            or _SOFT_WRAP_STOP_RE.match(next_stripped)
+                            or _META_TAG_PREFIX_RE.match(next_stripped)
+                        ):
+                            break
+                        val = f"{val} {next_stripped}".strip() if val else next_stripped
+                        next_idx += 1
+                        if key != "claims":
+                            break
             yield (key, val)
 
 
-def _parse_declared_claims(raw: str) -> list[str]:
-    """Parse comma/whitespace-separated claim IDs from an inline ``**Claims**:`` tag.
+def _parse_declared_claims_detailed(raw: str) -> tuple[list[str], bool]:
+    """Parse claim IDs from an inline ``**Claims**:`` tag and note whether the final token was unquoted.
 
     Recognizes balanced CommonMark inline code spans (including padded spans
     such as `` ` C1 ` `` and multi-claim spans such as `` `C1, C2` ``) only
-    when delimited by commas, whitespace, or string boundaries, and strips
-    trailing sentence punctuation (``.`` / ``;``) outside code spans. Unbalanced
-    backticks, dangling trailing commas, and glued suffixes are preserved
-    verbatim so ingestion fails closed with an unknown claim ID error.
+    when delimited by commas, whitespace, or string boundaries, and strips a
+    single trailing sentence terminator (``.`` / ``;``) placed *outside* a
+    balanced code span (e.g. `` `C1`. ``). Bare trailing punctuation is
+    preserved so ingestion can match exact registered IDs like ``C1.`` before
+    falling back to sentence-punctuation stripping. Unbalanced backticks,
+    dangling trailing commas (bare or inside backticks), and glued suffixes are
+    preserved verbatim so ingestion fails closed.
     """
     text = raw.strip()
     if not text:
-        return []
+        return [], False
     spans = _scan_inline_code_spans(text)
-    if text and text[-1] in ".;" and (not spans or spans[-1][1] < len(text)):
-        text = text[:-1].rstrip()
+    if spans and spans[-1][1] < len(text) and text[spans[-1][1]:].strip() in (".", ";"):
+        text = text[:spans[-1][1]].rstrip()
     if not text:
-        return []
-    trailing_comma = text.endswith(",") and (not spans or spans[-1][1] < len(text))
+        return [], False
+    trailing_comma = _claims_val_has_trailing_comma(text)
     tokens: list[str] = []
+    last_from_span = False
     pos = 0
     n = len(text)
     for span_start, span_end, inner_start, inner_end in spans:
@@ -4106,19 +4234,28 @@ def _parse_declared_claims(raw: str) -> list[str]:
         for tok in re.split(r"[,\s]+", text[pos:span_start]):
             if tok:
                 tokens.append(tok)
+                last_from_span = False
         inner = text[inner_start:inner_end].strip()
         inner_toks = [tok for tok in re.split(r"[,\s]+", inner) if tok]
         if inner_toks:
             tokens.extend(inner_toks)
         else:
             tokens.append(text[span_start:span_end])
+        last_from_span = True
         pos = span_end
     for tok in re.split(r"[,\s]+", text[pos:]):
         if tok:
             tokens.append(tok)
+            last_from_span = False
     if trailing_comma:
         tokens.append(",")
-    return tokens
+        last_from_span = False
+    return tokens, (bool(tokens) and not last_from_span)
+
+
+def _parse_declared_claims(raw: str) -> list[str]:
+    """Parse comma/whitespace-separated claim IDs from an inline ``**Claims**:`` tag."""
+    return _parse_declared_claims_detailed(raw)[0]
 
 
 def _parse_blocking_value(raw: str) -> str | None:
@@ -4212,48 +4349,17 @@ def _parse_review_report_with_meta(
         findings_index,
     )
     header_snapshot: str | None = None
-    for key, val in _iter_metadata_fields(tagged[:header_end]):
-        if key == "snapshot":
+    header_scope: str | None = None
+    header_subagents: str | None = None
+    for key, val in _iter_metadata_fields(tagged[:header_end], include_header_fields=True):
+        if key == "snapshot" and header_snapshot is None:
             parsed_snap = _parse_snapshot_value(val)
             if parsed_snap is not None:
                 header_snapshot = parsed_snap
-                break
-    header_scope: str | None = None
-    header_subagents: str | None = None
-    active_header: str | None = None
-    for line, is_fenced in tagged[:header_end]:
-        if is_fenced:
-            active_header = None
-            continue
-        msc = _SCOPE_HEADER_RE.match(line)
-        if msc:
-            if header_scope is None:
-                header_scope = msc.group(1).strip()
-                active_header = "scope"
-            else:
-                active_header = None
-            continue
-        msa = _SUBAGENTS_HEADER_RE.match(line)
-        if msa:
-            if header_subagents is None:
-                header_subagents = msa.group(1).strip()
-                active_header = "subagents"
-            else:
-                active_header = None
-            continue
-        # Fold indented continuation lines belonging to multi-line Scope / Sub-agents headers.
-        if (
-            active_header is not None
-            and line.startswith((" ", "\t"))
-            and line.strip()
-            and not line.lstrip().startswith(("**", "#"))
-        ):
-            if active_header == "scope" and header_scope is not None:
-                header_scope = f"{header_scope} {line.strip()}"
-            elif active_header == "subagents" and header_subagents is not None:
-                header_subagents = f"{header_subagents} {line.strip()}"
-        else:
-            active_header = None
+        elif key == "scope" and header_scope is None and val:
+            header_scope = val
+        elif key == "subagents" and header_subagents is None and val:
+            header_subagents = val
     extra_findings_after_tally = any(
         not is_fenced and line == "## Findings"
         for line, is_fenced in tagged[tally_index + 1:]
@@ -4291,10 +4397,11 @@ def _parse_review_report_with_meta(
             return
         body = "\n".join(all_body_lines).strip()
         declared_claims: list[str] = []
+        declared_claims_final_unquoted = False
         declared_kind: str | None = None
         for key, val in _iter_metadata_fields(body_tagged_lines):
             if key == "claims" and not declared_claims:
-                declared_claims = _parse_declared_claims(val)
+                declared_claims, declared_claims_final_unquoted = _parse_declared_claims_detailed(val)
             elif key == "blocking" and declared_kind is None:
                 declared_kind = _parse_blocking_value(val)
         fhash = _sha256_text(
@@ -4314,6 +4421,7 @@ def _parse_review_report_with_meta(
                 severity=current_sev,
                 finding_hash=fhash,
                 declared_claims=declared_claims,
+                declared_claims_final_unquoted=declared_claims_final_unquoted,
                 declared_kind=declared_kind,
                 body=body,
             )
@@ -4714,6 +4822,16 @@ def ingest_review(
             prev_h.get("waived_by"), prev_h.get("waived_finding_hash"), pf.finding_hash
         )
 
+    def _resolve_inline_claims(pf: ParsedFinding) -> list[str]:
+        if not pf.declared_claims:
+            return []
+        resolved = list(pf.declared_claims)
+        if pf.declared_claims_final_unquoted:
+            last = resolved[-1]
+            if last not in cmap and len(last) >= 2 and last[-1] in ".;" and last[:-1] in cmap:
+                resolved[-1] = last[:-1]
+        return resolved
+
     # Preflight retained bindings and inline claim IDs before mutating the ledger.
     for pf in parsed:
         if pf.id in bind_map:
@@ -4738,7 +4856,7 @@ def ingest_review(
                 and not _has_existing_epistemic_hygiene_clearance(pf)
             ):
                 eff_kind = "epistemic"
-            unknown_inline = [c for c in pf.declared_claims if c not in cmap]
+            unknown_inline = [c for c in _resolve_inline_claims(pf) if c not in cmap]
             if eff_kind == "epistemic" and unknown_inline:
                 raise ClaimLedgerError(
                     f"Finding {pf.id} in {rev_rel} references unknown claim ID(s): {', '.join(unknown_inline)}"
@@ -4812,7 +4930,7 @@ def ingest_review(
                 # Inline **Blocking:** no cannot silently downgrade a Major epistemic finding;
                 # waivers apply only when explicitly selected via --bind ...:hygiene.
                 kind = "epistemic"
-            target_claims = [c for c in pf.declared_claims if c in cmap]
+            target_claims = [c for c in _resolve_inline_claims(pf) if c in cmap]
             if kind == "epistemic" and not target_claims:
                 _drop_hygiene_todo(pf.id)
                 _record_unmapped(pf)
