@@ -789,8 +789,6 @@ python3 -m compileall -q skills/core/scripts
 python3 -m json.tool .claude-plugin/plugin.json >/dev/null
 python3 -m json.tool .codex-plugin/plugin.json >/dev/null
 python3 -m json.tool hooks/hooks.json >/dev/null
-python3 tools/corpus_flip_check.py --base origin/main
-python3 tools/develop_lint.py --base origin/main
 git diff --check
 ```
 
@@ -809,8 +807,11 @@ Also perform:
 - [ ] Real-host conclusions come from the automatic event stream and filesystem
       effects; the agent's self-report is checked against, not substituted for,
       those primary observations.
-- [ ] `tools/corpus_flip_check.py` and `tools/develop_lint.py` output on the
-      final head, with every changed answer and every finding explained.
+- [ ] Before merge only (after merge the candidate equals `origin/main` and
+      the comparison is empty): `python3 tools/corpus_flip_check.py --base
+      origin/main` and `python3 tools/develop_lint.py --base origin/main` on
+      the final head, with every changed answer and every finding explained
+      in the PR. `release_gate.py` does not run them.
 - [ ] CI verification against the exact final head commit.
 - [ ] Codex review against the exact final head, with no unresolved P1 or P2
       findings (except as the merge gate's stopping-rule item allows).

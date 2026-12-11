@@ -212,3 +212,26 @@ def test_non_finite_budgets_and_caps_are_rejected() -> None:
             Deadline(seconds, clock=FakeClock())
     with pytest.raises(ValueError):
         Deadline(5, clock=FakeClock()).timeout(cap=float("nan"))
+
+
+def test_is_within_needs_a_traversable_path(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "file.txt").write_text("x")
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    # A regular file cannot have children.
+    assert is_within(root / "file.txt" / "child", root) is None
+    # A missing component followed by ".." has not been resolved by the filesystem.
+    assert is_within(root / "missing" / ".." / ".." / "elsewhere" / "x", root) is None
+    # A plain missing suffix under an existing directory is fine.
+    assert is_within(root / "new" / "deeper" / "file.py", root) is True
+    assert is_within(outside / "new" / "file.py", root) is False
+
+
+def test_is_within_handles_a_symlink_loop(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    loop = root / "loop"
+    loop.symlink_to(loop)
+    assert is_within(loop / "x", root) is None

@@ -109,18 +109,43 @@ def same_file(a: PathLike, b: PathLike, *, follow_symlinks: bool = True) -> Opti
 def is_within(path: PathLike, root: PathLike) -> Optional[bool]:
     """Whether ``path`` is ``root`` or lies inside it, by file identity.
 
-    ``path`` need not exist: its nearest existing ancestor is used. Symlinks
-    and ``..`` are resolved the way the filesystem resolves them, and each
-    ancestor is compared with ``root`` by device and inode, so a case alias or
-    a hard-linked directory of ``root`` still counts. Returns ``None`` when
-    ``root`` cannot be examined.
+    ``path`` need not exist, but only a plain missing suffix under an
+    existing directory is allowed (``root/new/file.py``). The existing part is
+    resolved by the filesystem (symlinks and ``..`` included), and each of its
+    ancestors is compared with ``root`` by device and inode, so a case alias
+    or a hard-linked directory of ``root`` still counts.
+
+    Returns ``None`` when the answer cannot be established: ``root`` cannot be
+    examined, the path cannot be traversed (a component is a regular file, a
+    loop, or unreadable), or the missing suffix holds ``.`` or ``..``, which
+    the filesystem has not resolved.
     """
     root_id = _identity(root)
     if root_id is None:
         return None
     try:
-        resolved = Path(os.fspath(path)).resolve(strict=False)
-    except (OSError, ValueError, RuntimeError):
+        raw = Path(os.fspath(path))
+        if not raw.is_absolute():
+            raw = Path.cwd() / raw
+    except (OSError, ValueError):
+        return None
+    parts = raw.parts
+    resolved = None
+    split = len(parts)
+    while split > 0:
+        try:
+            resolved = Path(*parts[:split]).resolve(strict=True)
+            break
+        except FileNotFoundError:
+            split -= 1
+        except (OSError, ValueError, RuntimeError):
+            return None
+    if resolved is None:
+        return None
+    missing = parts[split:]
+    if any(part in (".", "..") for part in missing):
+        return None
+    if missing and not resolved.is_dir():
         return None
     for candidate in (resolved, *resolved.parents):
         ident = _identity(candidate)

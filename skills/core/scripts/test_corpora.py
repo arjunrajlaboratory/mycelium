@@ -36,7 +36,9 @@ def test_every_corpus_names_a_function_and_parses() -> None:
     for corpus in corpora:
         module, _, function = corpus.stem.rpartition(".")
         assert callable(getattr(importlib.import_module(module), function)), corpus.name
-        for line in corpus.read_text(encoding="utf-8").splitlines():
+        lines = [line for line in corpus.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert lines, f"{corpus.name} has no inputs"
+        for line in lines:
             if line.strip():
                 case = json.loads(line)
                 assert isinstance(case.get("args", []), list), corpus.name
@@ -59,4 +61,6 @@ def test_reviewed_answers_hold(corpus: Path, case: dict, tmp_path: Path) -> None
         return value
 
     result = fn(*fill(case.get("args", [])), **fill(case.get("kwargs", {})))
-    assert json.loads(json.dumps(result, default=str)) == case["expect"], case.get("note")
+    # Type-sensitive, like tools/corpus_flip_check.py: 1 must not satisfy true.
+    got = json.dumps(json.loads(json.dumps(result, default=str)), sort_keys=True)
+    assert got == json.dumps(case["expect"], sort_keys=True), case.get("note")

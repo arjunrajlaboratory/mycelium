@@ -96,8 +96,8 @@ def _change(repo: Path, old: str, new: str) -> None:
     path.write_text(path.read_text().replace(old, new))
 
 
-def _reports(repo: Path, **kwargs) -> list:
-    return flip.run(repo, "main", all_corpora=kwargs.pop("all_corpora", False),
+def _reports(repo: Path, base: str = "main", **kwargs) -> list:
+    return flip.run(repo, base, all_corpora=kwargs.pop("all_corpora", False),
                     python=sys.executable, **kwargs)
 
 
@@ -221,3 +221,58 @@ def test_neither_version_writes_bytecode_into_the_tree(repo: Path) -> None:
     _change(repo, "import time", "import time  # touched")
     _reports(repo)
     assert not list((repo / flip.SCRIPTS_REL).rglob("__pycache__"))
+
+
+def test_a_base_that_exists_but_cannot_run_is_an_error(repo: Path) -> None:
+    scripts = repo / flip.SCRIPTS_REL
+    (scripts / "broken.py").write_text("import not_installed_anywhere\n\ndef g(x):\n    return x\n")
+    _write_corpus(repo, "broken.g.jsonl", [{"args": [1], "expect": 1}])
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "broken base")
+    (scripts / "broken.py").write_text("def g(x):\n    return x\n")
+    # HEAD holds the broken base; main (the merge base) has no broken.py.
+    with pytest.raises(flip.SetupError, match="base version could not run"):
+        _reports(repo, base="HEAD")
+    assert flip.main(["--repo", str(repo), "--base", "HEAD"]) == 2
+
+
+def test_a_function_added_to_an_existing_module_has_no_base(repo: Path) -> None:
+    _change(repo, "def where(path):", "def added(x):\n    return x\n\n\ndef where(path):")
+    _write_corpus(repo, "mod.added.jsonl", [{"args": [3], "expect": 3}])
+    reports = {r.name: r for r in _reports(repo)}
+    assert reports["mod.added.jsonl"].clean
+    assert "no base version" in reports["mod.added.jsonl"].note
+
+
+def test_answers_are_compared_with_their_json_types(repo: Path) -> None:
+    _write_corpus(repo, "mod.classify.jsonl", [{"args": ["python a.py"], "expect": True}])
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "corpus")
+    _change(repo, 'return cmd.startswith("python")\n\ndef where',
+            'return int(cmd.startswith("python"))\n\ndef where')
+    (report,) = [r for r in _reports(repo) if r.name == "mod.classify.jsonl"]
+    assert report.changes == ['LOST ["python a.py"]: {"value": true} -> {"value": 1}']
+    assert len(report.expect_failures) == 1
+
+
+def test_an_empty_corpus_is_an_error(repo: Path) -> None:
+    _write_corpus(repo, "mod.classify.jsonl", [])
+    with pytest.raises(flip.SetupError, match="no inputs"):
+        _reports(repo)
+
+
+def test_the_case_budget_starts_at_readiness_not_after_the_startup_allowance(repo: Path) -> None:
+    _change(repo, 'if cmd == "hang":\n        time.sleep(60)',
+            'if cmd == "hang":\n        time.sleep(60)\n    if cmd == "slow":\n        time.sleep(1.5)')
+    _write_corpus(repo, "mod.classify.jsonl", [{"args": ["slow"]}, {"args": ["python a.py"]}])
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "slow base")
+    _change(repo, "time.sleep(1.5)", "time.sleep(1.5)  # touched")
+    (report,) = [r for r in _reports(repo, base="HEAD", case_timeout=0.5)
+                 if r.name == "mod.classify.jsonl"]
+    # Both versions time out on the slow first input; the next input still runs.
+    assert report.clean
+    head = flip._run(repo / flip.SCRIPTS_REL, "mod", "classify",
+                     repo / flip.CORPORA_REL / "mod.classify.jsonl",
+                     repo, sys.executable, 2, 0.5)
+    assert head == [{"error": "Timeout"}, {"value": True}]

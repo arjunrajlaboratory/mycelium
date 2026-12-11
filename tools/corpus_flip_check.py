@@ -29,8 +29,14 @@ prints cannot shift them. Every input whose answer differs is listed; a change
 from true to false is marked ``LOST`` and the reverse ``GAINED``, because in a
 check where a miss is worse than a false alarm the first needs proof.
 
+Answers are compared type-sensitively (``true`` never equals ``1``). A corpus
+is clean only when both versions answered every input and the answers were
+compared; the one exception is a base version confirmed absent (no module
+file, or a module without the function).
+
 Exit status: 0 when nothing changed and every ``expect`` holds, 1 otherwise,
-2 on a setup error. Stdlib only and Python 3.10+ compatible.
+2 on a setup error, including an empty corpus or a base version that exists
+but cannot run. Stdlib only and Python 3.10+ compatible.
 """
 
 from __future__ import annotations
@@ -44,6 +50,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -99,6 +106,9 @@ try:
     loaded = importlib.import_module(module)
     if not from_scripts_tree(getattr(loaded, "__file__", None) or "/"):
         raise ImportError(f"{module} is not loaded from the scripts tree")
+    if not hasattr(loaded, function):
+        emit({"absent": True})
+        sys.exit(0)
     fn = getattr(loaded, function)
     with open(corpus, encoding="utf-8") as handle:
         cases = [json.loads(line) for line in handle if line.strip()]
@@ -152,8 +162,9 @@ def _export_base(repo: Path, ref: str, dest: Path) -> Path:
 
 
 def _run(scripts: Path, module: str, function: str, corpus: Path, tmpdir: Path,
-         python: str, cases: int, case_timeout: float) -> list[dict] | str:
-    """Answers for every case, or a setup error message.
+         python: str, cases: int, case_timeout: float) -> list[dict] | str | None:
+    """Answers for every case, ``None`` if the function does not exist, or a
+    setup error message.
 
     A case that hangs is answered ``Timeout`` and a case that kills the
     interpreter is answered ``Exit <code>``; the runner then restarts at the
@@ -182,6 +193,8 @@ def _run(scripts: Path, module: str, function: str, corpus: Path, tmpdir: Path,
                 proc.wait()
             if status == "setup":
                 return detail
+            if status == "absent":
+                return None
             if status == "not-ready":
                 errors.seek(0)
                 tail = errors.read().decode(errors="replace").strip()[-300:]
@@ -196,16 +209,18 @@ def _collect(fd: int, results: list[dict], cases: int,
              case_timeout: float) -> tuple[str, str]:
     """Read answers until the runner ends, a case hangs, or setup fails.
 
-    Returns ("ended", ""), ("timeout", ""), ("not-ready", ""), or
-    ("setup", message).
+    Returns ("ended", ""), ("timeout", ""), ("not-ready", ""), ("absent", ""),
+    or ("setup", message). Setup has its own allowance; each case's budget
+    starts when the previous answer (or readiness) arrives and is not renewed
+    by partial reads.
     """
     buffer = b""
     ready = False
-    first = True
+    deadline = time.monotonic() + STARTUP_ALLOWANCE_SECONDS
     with selectors.DefaultSelector() as selector:
         selector.register(fd, selectors.EVENT_READ)
         while len(results) < cases:
-            wait = case_timeout + (STARTUP_ALLOWANCE_SECONDS if first else 0)
+            wait = max(0.0, deadline - time.monotonic())
             if not selector.select(timeout=wait):
                 return ("timeout", "") if ready else ("not-ready", "")
             chunk = os.read(fd, 65536)
@@ -217,12 +232,19 @@ def _collect(fd: int, results: list[dict], cases: int,
                 record = json.loads(line)
                 if "setup_error" in record:
                     return ("setup", str(record["setup_error"]))
+                if record == {"absent": True}:
+                    return ("absent", "")
                 if record == {"ready": True}:
                     ready = True
-                    continue
-                results.append(record)
-                first = False
+                else:
+                    results.append(record)
+                deadline = time.monotonic() + case_timeout
     return ("ended", "")
+
+
+def canonical(value: object) -> str:
+    """A type-sensitive form for comparing answers: ``true`` never equals ``1``."""
+    return json.dumps(value, sort_keys=True)
 
 
 def _short(value: object) -> str:
@@ -243,25 +265,33 @@ def check_corpus(corpus: Path, head_scripts: Path, base_scripts: Path | None,
         raise SetupError(f"{corpus.name}: name must be <module>.<function>.jsonl")
     cases = [json.loads(line) for line in corpus.read_text(encoding="utf-8").splitlines()
              if line.strip()]
+    if not cases:
+        raise SetupError(f"{corpus.name}: the corpus has no inputs")
     with tempfile.TemporaryDirectory(prefix="flip-") as tmp:
         tmpdir = Path(tmp).resolve()
         head = _run(head_scripts, module, function, corpus, tmpdir, python,
                     len(cases), case_timeout)
+        if head is None:
+            raise SetupError(f"{corpus.name}: the candidate has no function {function!r}")
         if isinstance(head, str):
             raise SetupError(f"{corpus.name}: candidate could not run: {head}")
         base: list[dict] | str | None = None
         if base_scripts is not None:
             base = _run(base_scripts, module, function, corpus, tmpdir, python,
                         len(cases), case_timeout)
+    # Clean means compared. The only exception is a base that is confirmed
+    # absent (no module file, or a module without the function); a base that
+    # exists but cannot run is an error, never a pass.
+    if isinstance(base, str):
+        raise SetupError(f"{corpus.name}: the base version could not run: {base}")
     report = CorpusReport(corpus.name, len(cases), [], [])
-    if isinstance(base, str) or base is None:
-        report.note = "no base version to compare" if base is None else f"base did not run ({base})"
-        base = None
+    if base is None:
+        report.note = "no base version to compare (new module or function)"
     for index, case in enumerate(cases):
         new = head[index] if index < len(head) else {"error": "missing"}
         if base is not None:
             old = base[index] if index < len(base) else {"error": "missing"}
-            if old != new:
+            if canonical(old) != canonical(new):
                 tag = "CHANGED"
                 if old.get("value") is True and new.get("value") is not True:
                     tag = "LOST"
@@ -269,7 +299,7 @@ def check_corpus(corpus: Path, head_scripts: Path, base_scripts: Path | None,
                     tag = "GAINED"
                 report.changes.append(
                     f"{tag} {_label(case)}: {_short(old)} -> {_short(new)}")
-        if "expect" in case and new != {"value": case["expect"]}:
+        if "expect" in case and canonical(new) != canonical({"value": case["expect"]}):
             report.expect_failures.append(
                 f"EXPECT {_label(case)}: expected {_short(case['expect'])}, got {_short(new)}")
     return report

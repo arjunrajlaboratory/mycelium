@@ -91,9 +91,13 @@ def _unquote(name: str) -> str:
 def added_lines(repo: Path, base: str) -> dict[str, list[tuple[int, str]]]:
     """Lines added since the merge base of ``base`` and HEAD, by file."""
     merge_base = _git(repo, "merge-base", base, "HEAD").strip()
+    # Pin every display setting that changes the patch headers, so a
+    # user's Git configuration cannot make the lint silently read nothing.
     diff = _git(
-        repo, "-c", "core.quotePath=false", "diff", "--unified=0", "--no-color",
-        "--no-ext-diff", "--no-renames", "--diff-filter=AM", merge_base, "--",
+        repo, "-c", "core.quotePath=false", "-c", "diff.noprefix=false",
+        "-c", "diff.mnemonicPrefix=false", "diff", "--unified=0", "--no-color",
+        "--no-ext-diff", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/",
+        "--diff-filter=AM", merge_base, "--",
     )
     result: dict[str, list[tuple[int, str]]] = {}
     current: str | None = None
@@ -108,9 +112,14 @@ def added_lines(repo: Path, base: str) -> dict[str, list[tuple[int, str]]]:
             # Only the header names the file; an added line that itself
             # starts with "++ " must not be read as one.
             if raw.startswith("+++ "):
-                target = _unquote(raw[4:])
-                current = target[2:] if target.startswith("b/") else None
+                # Git ends the name with a tab when it contains a space.
+                target = _unquote(raw[4:].split("\t", 1)[0])
+                if not target.startswith("b/"):
+                    raise GitError(f"unexpected patch header: {raw!r}")
+                current = target[2:]
             elif raw.startswith("@@"):
+                if current is None:
+                    raise GitError("a patch hunk has no file name; cannot read the diff")
                 in_header = False
             else:
                 continue
@@ -186,20 +195,33 @@ def _normalize(text: str) -> str:
     return " ".join(stripped.split()).lower()
 
 
-def _sentences(block: str) -> list[str]:
-    flat = " ".join(_MARKUP.sub("", line) for line in block.splitlines())
-    flat = flat.replace("*", "").replace("`", "")
-    parts = re.split(r"(?<=[.!?])\s+", flat)
-    return [part.strip() for part in parts if len(part.split()) >= MIN_RULE_WORDS]
+def _sentences(block: list[tuple[int, str]]) -> list[tuple[set[int], str]]:
+    """Sentences of a block, each with the line numbers it spans."""
+    flat = ""
+    owner: list[int] = []
+    for number, line in block:
+        piece = _MARKUP.sub("", line).replace("*", "").replace("`", "") + " "
+        flat += piece
+        owner.extend([number] * len(piece))
+    sentences = []
+    start = 0
+    for match in [*re.finditer(r"(?<=[.!?])\s+", flat), None]:
+        end = match.start() if match else len(flat)
+        text = flat[start:end].strip()
+        if len(text.split()) >= MIN_RULE_WORDS:
+            sentences.append((set(owner[start:end]), text))
+        if match:
+            start = match.end()
+    return sentences
 
 
 _HEADING = re.compile(r"^\s{0,3}#{1,6}(?:\s|$)")
 _ITEM_START = re.compile(r"^\s*(?:>\s*)*(?:[-*+]|\d+[.)])\s")
 
 
-def _blocks(lines: list[tuple[int, str]]) -> list[tuple[int, str]]:
-    """Paragraphs and list items of added lines; headings are skipped."""
-    blocks: list[tuple[int, list[str]]] = []
+def _blocks(lines: list[tuple[int, str]]) -> list[list[tuple[int, str]]]:
+    """Paragraphs and list items of a document; headings are skipped."""
+    blocks: list[list[tuple[int, str]]] = []
     previous = None
     for number, line in lines:
         if not line.strip() or _HEADING.match(line):
@@ -208,11 +230,11 @@ def _blocks(lines: list[tuple[int, str]]) -> list[tuple[int, str]]:
         if _ITEM_START.match(line):
             previous = None
         if previous is not None and number == previous + 1:
-            blocks[-1][1].append(line)
+            blocks[-1].append((number, line))
         else:
-            blocks.append((number, [line]))
+            blocks.append([(number, line)])
         previous = number
-    return [(start, "\n".join(body)) for start, body in blocks]
+    return blocks
 
 
 def rule_docs(repo: Path) -> dict[str, str]:
@@ -233,15 +255,30 @@ def rule_docs(repo: Path) -> dict[str, str]:
 
 
 def check_copied_rules(
-    rel: str, lines: list[tuple[int, str]], docs: dict[str, str]
+    rel: str, lines: list[tuple[int, str]], docs: dict[str, str], repo: Path
 ) -> list[Finding]:
+    """Check every whole sentence of the document that touches a changed line.
+
+    Reading the whole document, not only the changed lines, catches an edit
+    to one line of a wrapped sentence that makes the sentence a copy.
+    """
     if not _is_rule_doc(rel):
         return []
+    try:
+        document = (repo / rel).read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return []
+    changed = {number for number, _ in lines}
     findings = []
-    for start, block in _blocks(lines):
-        if _allowed(block, "copied-rule"):
+    for block in _blocks(list(enumerate(document, start=1))):
+        if not changed & {number for number, _ in block}:
             continue
-        for sentence in _sentences(block):
+        if _allowed("\n".join(line for _, line in block), "copied-rule"):
+            continue
+        for spanned, sentence in _sentences(block):
+            if not spanned & changed:
+                continue
+            start = min(spanned & changed)
             needle = _normalize(sentence)
             others = sorted(other for other, text in docs.items()
                             if other != rel and needle in text)
@@ -260,7 +297,7 @@ def lint(repo: Path, base: str) -> list[Finding]:
     findings: list[Finding] = []
     for rel in sorted(changes):
         findings.extend(check_python(rel, changes[rel]))
-        findings.extend(check_copied_rules(rel, changes[rel], docs))
+        findings.extend(check_copied_rules(rel, changes[rel], docs, repo))
     return findings
 
 

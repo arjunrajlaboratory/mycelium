@@ -95,6 +95,26 @@ is present but stale". Reviewers of parsers and checks tend to report the next
 member of the same input class on every round; Step 3 handles the class, not
 the single input.
 
+### Step 1a — Check that the review is converging, before any edit
+
+Before fixing anything, count this PR's Codex rounds (one per Codex review or
+batch of comments on a new head commit) and group each round's comments by
+error pattern and module. Stop patching and talk to the user when either holds:
+
+- Two consecutive rounds flagged the same kind of pattern in the same module.
+  The rounds are enumerating an input space one case at a time.
+- A comment in this round is about a defect that the previous round's fix
+  introduced.
+
+In that case, do not add the next special case. Propose a design change
+instead, such as: accept a narrower, explicitly stated input and refuse or
+report everything else; require positive proof before passing rather than
+passing unless a problem is found; use the real tool or parser instead of
+imitating it; or make the check a warning rather than a block. Draft the
+design contract into the next review request (for example "refusing unusual
+input is intended") so the reviewer reports only realistic defects. In the
+Mycelium source repository, this is step 8 of `$mycelium:develop`.
+
 ### Step 2 — Fix the flagged instance
 
 Apply the smallest correct change that resolves the comment, consistent with the
@@ -133,26 +153,6 @@ flagged file — for other instances, and fix them all now.
 5. Keep a tally per pattern: where you searched, how many other instances you
    found, and how many you fixed. You will report this in the reply so the audit
    scope is explicit.
-
-### Step 3a — Check that the review is converging
-
-Before fixing more, count this PR's Codex rounds (one per Codex review or
-batch of comments on a new head commit) and group each round's comments by
-error pattern and module. Stop patching and talk to the user when either holds:
-
-- Two consecutive rounds flagged the same kind of pattern in the same module.
-  The rounds are enumerating an input space one case at a time.
-- A comment in this round is about a defect that the previous round's fix
-  introduced.
-
-In that case, do not add the next special case. Propose a design change
-instead, such as: accept a narrower, explicitly stated input and refuse or
-report everything else; require positive proof before passing rather than
-passing unless a problem is found; use the real tool or parser instead of
-imitating it; or make the check a warning rather than a block. Draft the
-design contract into the next review request (for example "refusing unusual
-input is intended") so the reviewer reports only realistic defects. In the
-Mycelium source repository, this is step 8 of `$mycelium:develop`.
 
 ### Step 4 — Verify
 

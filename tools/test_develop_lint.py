@@ -185,3 +185,46 @@ def test_added_line_starting_with_plus_plus_is_not_a_header(repo: Path) -> None:
     _git(repo, "commit", "-q", "-m", "new")
     code.write_text("x = 1\n++ y\nok = a.resolve() == b\n")
     assert _rules(repo) == [("skills/core/scripts/new.py", "path-text-compare")]
+
+
+def test_user_diff_display_settings_do_not_hide_changes(repo: Path) -> None:
+    _git(repo, "config", "diff.noprefix", "true")
+    _git(repo, "config", "diff.mnemonicPrefix", "true")
+    old = repo / "skills" / "core" / "scripts" / "old.py"
+    old.write_text(old.read_text() + "ok = a.resolve() == b\n")
+    assert _rules(repo) == [("skills/core/scripts/old.py", "path-text-compare")]
+
+
+def test_tracked_path_with_a_space_is_linted(repo: Path) -> None:
+    spaced = repo / "skills" / "core" / "scripts" / "my module.py"
+    spaced.write_text("x = 1\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "spaced")
+    spaced.write_text("x = 1\nok = a.resolve() == b\n")
+    assert _rules(repo) == [("skills/core/scripts/my module.py", "path-text-compare")]
+
+
+def test_editing_one_line_of_a_wrapped_sentence_into_a_copy_is_flagged(repo: Path) -> None:
+    other = repo / "skills" / "develop"
+    other.mkdir()
+    doc = other / "SKILL.md"
+    first, second = RULE.split(" before ")
+    doc.write_text(f"# Develop\n\n{first}\nbefore something else entirely.\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "near copy")
+    doc.write_text(f"# Develop\n\n{first}\nbefore {second}\n")
+    # Compare with the commit holding the near copy, so only line 4 changed.
+    findings = develop_lint.lint(repo, "HEAD")
+    assert [(f.path, f.line, f.rule) for f in findings] == [
+        ("skills/develop/SKILL.md", 4, "copied-rule")]
+
+
+def test_unchanged_copied_sentence_next_to_an_edit_is_not_flagged(repo: Path) -> None:
+    other = repo / "skills" / "develop"
+    other.mkdir()
+    doc = other / "SKILL.md"
+    doc.write_text(f"# Develop\n\n{RULE}\nA short line.\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "existing copy")
+    doc.write_text(f"# Develop\n\n{RULE}\nA short line, edited.\n")
+    assert develop_lint.lint(repo, "HEAD") == []
