@@ -2417,9 +2417,11 @@ mycelium_json_get() {
       # stdout and report whatever it would.
       mycelium__payload_write && return "$MYCELIUM__PC_STATUS"
     fi
+    mycelium__python_known_stalled && return 1
     printf '%s' "${!2}" | python3 -c "$MYCELIUM__PY_JSON_GET" "$__mycelium_path"
     return
   fi
+  mycelium__python_known_stalled && return 1
   python3 -c "$MYCELIUM__PY_JSON_GET" "$__mycelium_path"
 }
 
@@ -2432,10 +2434,12 @@ mycelium_json_get_optional_string() {
     if mycelium__payload_cached "opt:$__mycelium_path" "$2"; then
       mycelium__payload_write && return "$MYCELIUM__PC_STATUS"
     fi
+    mycelium__python_known_stalled && return 1
     printf '%s' "${!2}" \
       | python3 -c "$MYCELIUM__PY_JSON_OPTIONAL_STRING" "$__mycelium_path"
     return
   fi
+  mycelium__python_known_stalled && return 1
   python3 -c "$MYCELIUM__PY_JSON_OPTIONAL_STRING" "$__mycelium_path"
 }
 
@@ -2447,9 +2451,11 @@ mycelium_bash_exit() {
     if mycelium__payload_cached "exit:" "$1"; then
       mycelium__payload_write && return "$MYCELIUM__PC_STATUS"
     fi
+    mycelium__python_known_stalled && return 1
     printf '%s' "${!1}" | python3 -c "$MYCELIUM__PY_BASH_EXIT"
     return
   fi
+  mycelium__python_known_stalled && return 1
   python3 -c "$MYCELIUM__PY_BASH_EXIT"
 }
 
@@ -2501,6 +2507,7 @@ mycelium_edit_status() {
   if mycelium__payload_cached "edit:" "$1"; then
     mycelium__payload_write && return "$MYCELIUM__PC_STATUS"
   fi
+  mycelium__python_known_stalled && return 1
   printf '%s' "${!1}" | python3 -c "$MYCELIUM__PY_EDIT_STATUS"
 }
 
@@ -2518,6 +2525,10 @@ mycelium_session_start_cwd() {
       echo ""
       return 0
     fi
+  fi
+  if mycelium__python_known_stalled; then
+    echo ""
+    return 0
   fi
   echo "${!1}" | python3 -c "$MYCELIUM__PY_START_CWD" 2>/dev/null || echo ""
 }

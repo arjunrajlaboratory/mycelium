@@ -153,11 +153,11 @@ def _state_files(repo: Path) -> list[str]:
     return sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file())
 
 
-def _run(argv: list[str], payload: dict | str, env: dict, cwd: Path):
+def _run(argv: list[str], payload: dict | str, env: dict, cwd: Path, timeout: float = LIMIT + SLACK + 20):
     data = payload if isinstance(payload, str) else json.dumps(payload)
     t0 = time.monotonic()
     result = subprocess.run(argv, cwd=cwd, input=data, text=True, capture_output=True, env=env,
-                            timeout=LIMIT + SLACK + 20)
+                            timeout=timeout)
     return result, time.monotonic() - t0
 
 
@@ -374,7 +374,7 @@ def _lineage_session(tmp_path: Path, shim_body: str):
                    {**base, "tool_name": "Bash", "hook_event_name": "PostToolUse",
                     "tool_input": {"command": "python3 analysis.py"},
                     "tool_response": {"exit_code": 0}})
-        result, _ = _run([str(HOOKS / hook)], payload, env, repo)
+        result, _ = _run([str(HOOKS / hook)], payload, env, repo, timeout=180)
         assert result.returncode == 0, (hook, result.stderr)
     events = repo / ".mycelium" / "run" / "claude" / "s1" / "mycelium-data-events.tmp"
     assert events.read_text().strip()
@@ -399,7 +399,7 @@ def test_slow_lineage_phase_is_not_bounded_and_consolidates(tmp_path):
         "fi\n",
     )
     result, _ = _run([str(HOOKS / "mycelium-stop-check.sh")], stop,
-                     {**env, "SLOW_LINEAGE": "1"}, repo)
+                     {**env, "SLOW_LINEAGE": "1"}, repo, timeout=180)
     assert result.returncode == 0, result.stderr
     out = json.loads(result.stdout)
     assert "decision" not in out, out
@@ -421,7 +421,7 @@ def test_python3_slower_than_the_limit_at_stop_loses_nothing(tmp_path):
     assert result.stdout == ""
     assert events.read_text() == recorded
     assert not _consolidated(repo)
-    result, _ = _run([str(HOOKS / "mycelium-stop-check.sh")], stop, env, repo)
+    result, _ = _run([str(HOOKS / "mycelium-stop-check.sh")], stop, env, repo, timeout=180)
     assert result.returncode == 0, result.stderr
     assert "decision" not in json.loads(result.stdout)
     assert not events.exists()
@@ -491,3 +491,28 @@ def test_claude_hook_ignores_an_inherited_stall_verdict(tmp_path):
     assert result.returncode == 0, result.stderr
     assert WARNING not in result.stderr
     assert "MYCELIUM POST-ACTION PROTOCOL" in result.stdout
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+def test_decoders_start_no_python3_once_it_stalled(tmp_path, shell):
+    # Code that keeps going after the Codex dispatcher's decode stalled (a
+    # cleanup that sources the library and reads the session id) must not
+    # start python3 again: each decoder fails at once, as when python3 fails.
+    log = tmp_path / "launches"
+    env = _env(tmp_path, _hanging_python(tmp_path / "hang", log))
+    env["MYCELIUM_HOOK_HOST"] = "codex"
+    env["MYCELIUM__PYTHON_STATE"] = "stalled"
+    script = (
+        'set -euo pipefail; source "$1"; INPUT=\'{"session_id": "s1", "cwd": "/tmp"}\'; '
+        'mycelium_json_get_optional_string session_id INPUT || echo opt-failed; '
+        'mycelium_json_get cwd INPUT || echo get-failed; '
+        'mycelium_bash_exit INPUT || echo exit-failed; '
+        'mycelium_edit_status INPUT || echo edit-failed; '
+        'printf "cwd=[%s]\\n" "$(mycelium_session_start_cwd INPUT)"'
+    )
+    t0 = time.monotonic()
+    res = subprocess.run([shell, "-c", script, "x", str(HOOKS / "mycelium-hook-lib.sh")],
+                         env=env, capture_output=True, text=True, timeout=60, cwd=tmp_path)
+    assert time.monotonic() - t0 < SLACK
+    assert res.stdout.split() == ["opt-failed", "get-failed", "exit-failed", "edit-failed", "cwd=[]"]
+    assert _launches(log) == 0

@@ -162,6 +162,14 @@ mycelium__python_start_bounded() {
   return 0
 }
 
+# Succeeds when this process already found python3 stalled. The hook
+# library's payload decoders then fail at once, as when python3 fails,
+# instead of starting it again (a hook that keeps going, such as a cleanup
+# the Codex dispatcher runs after its own decode stalled).
+mycelium__python_known_stalled() {
+  mycelium__python_start_bounded && [[ "${MYCELIUM__PYTHON_STATE:-}" == stalled ]]
+}
+
 mycelium__python_start_limit() {
   mycelium__limit_seconds "${MYCELIUM__PYTHON_START_SECONDS:-}" 10
 }
