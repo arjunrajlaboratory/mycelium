@@ -20,6 +20,7 @@ import os
 import signal
 import stat as stat_module
 import subprocess
+import unicodedata
 import sys
 import tempfile
 import threading
@@ -309,16 +310,6 @@ def _is_runtime_path(path: str) -> bool:
 
 
 _RUNTIME_RAW = tuple(b"/" + os.fsencode(name) + b"/" for name in sorted(_RUNTIME_DIRS))
-# A capped directory's fingerprint also leaves out notes folders: Stop treats
-# a ``.living/`` edit as reflection, never as the work that owes one, and a
-# capped directory is reported as a whole, so notes inside must not move it.
-# Counting and expanding directories still lists notes, so a notes file stays
-# visible as itself. The summary format is unchanged: a summary taken before
-# these folders were left out differs at most once, which reports the
-# directory (a block), never hides a change.
-_FINGERPRINT_SKIP_RAW = tuple(
-    b"/" + os.fsencode(name) + b"/" for name in sorted(_RUNTIME_DIRS | {".living"})
-)
 
 
 def _raw_inside(raw: bytes, markers: tuple[bytes, ...]) -> bool:
@@ -877,10 +868,7 @@ def _untracked_summaries(
     summaries: dict[str, dict[str, Any]] = {}
     for start in range(0, len(ordered), _UNTRACKED_CHUNK):
         chunk = ordered[start : start + _UNTRACKED_CHUNK]
-        outcome = _stream_untracked(
-            repo_root, chunk, call_timeout, owners, visit,
-            cached=True, skip=_FINGERPRINT_SKIP_RAW,
-        )
+        outcome = _stream_untracked(repo_root, chunk, call_timeout, owners, visit, cached=True)
         for rel_dir in chunk:
             if outcome == "timeout":
                 summaries[rel_dir] = {"unknown": True}
@@ -1372,29 +1360,6 @@ def _session_anchors(session_dirs: Iterable[str] = ()) -> list[str]:
     return anchors
 
 
-def _true_case(path: Path) -> Path:
-    """``path`` with each component spelled as the folder lists it.
-
-    On a case-insensitive volume a host can report ``alpha/`` for the folder
-    git lists as ``Alpha/``; resolving keeps the reported spelling, so a
-    subproject would never match git's paths. An exact entry wins, so distinct
-    folders on a case-sensitive volume are never merged; a component with no
-    single case-insensitive match is kept as given.
-    """
-    current = Path(path.anchor)
-    for part in path.parts[1:]:
-        try:
-            names = os.listdir(current)
-        except OSError:
-            names = []
-        if part not in names:
-            matches = [name for name in names if name.casefold() == part.casefold()]
-            if len(matches) == 1:
-                part = matches[0]
-        current = current / part
-    return current
-
-
 def _session_scope_from_anchors(
     repo_root: Path, session_dirs: Iterable[str] = ()
 ) -> list[str]:
@@ -1443,11 +1408,10 @@ def discover_nested_living_roots(
         root = repo_root.resolve(strict=True)
     except (OSError, RuntimeError):
         return []
-    root = _true_case(root)
     found: set[str] = set()
     for anchor in anchors:
         try:
-            current = _true_case(Path(anchor).resolve(strict=True))
+            current = Path(anchor).resolve(strict=True)
         except (OSError, RuntimeError, ValueError):
             continue
         if current != root and root not in current.parents:
@@ -1534,39 +1498,38 @@ def _shallowest(roots: Iterable[str]) -> tuple[str, ...]:
     return tuple(r for r in unique if not any(r.startswith(o + "/") for o in unique))
 
 
-def _session_scope_roots(baseline: dict[str, Any] | None) -> tuple[str, ...]:
-    """The subprojects a session works in; empty means the whole repository.
+def read_scope_file(path: Path | None) -> tuple[str, ...]:
+    """The subprojects a session is confined to; empty means the repository.
 
-    A session started inside ``<repo>/<project>/`` whose folder keeps its own
-    ``.living/`` reflects there, so changes elsewhere in the repository (a
-    sibling project, another session's work) are not its own. A baseline
-    records the scope in ``scope_roots``; one from an earlier runtime has the
-    deepest notes roots on the session's path instead.
+    SessionStart writes the file once, at a fresh start, with the deepest
+    notes roots on the folder the session started in (``snapshot
+    --scope-output``), and only when it started in a subproject. Stop removes
+    it for good the first time it sees the session anywhere else, so a scope
+    can only ever be dropped, never moved. A missing, empty, linked,
+    unreadable or malformed file leaves the whole
+    repository in scope: a session that moved here from another checkout, a
+    resumed session from an earlier runtime, a scope that was dropped.
     """
-    if baseline is None:
+    if path is None:
         return ()
-    if "scope_roots" in baseline:
-        recorded = _valid_root_list(baseline.get("scope_roots"))
-        return tuple(recorded) if recorded else ()
-    return _deepest(_baseline_nested_roots(baseline))
+    try:
+        if path.is_symlink() or not path.is_file():
+            return ()
+        text = path.read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return ()
+    roots = _valid_root_list([line for line in text.splitlines() if line])
+    return tuple(roots) if roots else ()
 
 
-def _carried_scope(
-    previous: dict[str, Any] | None, current: list[str]
-) -> list[str]:
-    """The scope a new baseline records, given the one it follows.
+def _scope_key(path: str) -> str:
+    """A path as it compares for scope: NFC-normalized and case-folded.
 
-    A session's scope is set where it starts and can only widen: the folder a
-    later turn runs from (a ``cd``) never narrows it. A session that was ever
-    unscoped, or now runs outside every subproject, stays unscoped; one that
-    moves between subprojects covers each of them.
+    A host can report a folder in a different case or Unicode form than git
+    lists it (``alpha/`` for ``Alpha/``, decomposed ``é``). Matching more
+    loosely only ever puts more paths in scope, so Stop sees more, never less.
     """
-    if previous is None:
-        return list(_shallowest(current))
-    before = _session_scope_roots(previous)
-    if not before or not current:
-        return []
-    return list(_shallowest((*before, *current)))
+    return unicodedata.normalize("NFC", path).casefold()
 
 
 def _in_scope(path: str, scope_roots: tuple[str, ...]) -> bool:
@@ -1579,13 +1542,14 @@ def _in_scope(path: str, scope_roots: tuple[str, ...]) -> bool:
     """
     if not scope_roots:
         return True
-    normalized = path.rstrip("/")
+    normalized = _scope_key(path.rstrip("/"))
+    roots = [_scope_key(root) for root in scope_roots]
     parts = normalized.split("/")
     if ".living" in parts:
         owner = "/".join(parts[: parts.index(".living")])
-        if not owner or any(root.startswith(owner + "/") for root in scope_roots):
+        if not owner or any(root.startswith(owner + "/") for root in roots):
             return True
-    return any(normalized == root or normalized.startswith(root + "/") for root in scope_roots)
+    return any(normalized == root or normalized.startswith(root + "/") for root in roots)
 
 
 def _overflow_in_scope(overflow_dir: str, meta: Any, scope_roots: tuple[str, ...]) -> bool:
@@ -1599,18 +1563,16 @@ def _overflow_in_scope(overflow_dir: str, meta: Any, scope_roots: tuple[str, ...
         return True
     if isinstance(meta, dict) and meta.get("kind") == "loose_dir":
         return False
-    normalized = overflow_dir.rstrip("/")
+    normalized = _scope_key(overflow_dir.rstrip("/"))
     if normalized in ("", "."):
         return True
-    return any(root.startswith(normalized + "/") for root in scope_roots)
+    return any(_scope_key(root).startswith(normalized + "/") for root in scope_roots)
 
 
 def build_snapshot(
     repo_root: Path,
     session_dirs: Iterable[str] = (),
-    previous: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Snapshot the worktree; ``previous`` is the baseline this one follows."""
     # Taken before any path is observed, so every write that lands after a
     # path's metadata was read has a ctime at or beyond this reference.
     started_ns = time.time_ns()
@@ -1627,21 +1589,22 @@ def build_snapshot(
         "overflow_dirs": overflow_dirs,
         "living_files": read_living_state(repo_root),
         **nested,
-        "scope_roots": _carried_scope(
-            previous, _session_scope_from_anchors(repo_root, session_dirs)
-        ),
     }
 
 
 def _write_payload(output: Path, payload: dict[str, Any]) -> None:
+    _write_text(output, json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n")
+
+
+def _write_text(output: Path, text: str) -> None:
+    """Publish ``text`` at ``output`` by atomic replacement (never through a link)."""
     output.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary_name = tempfile.mkstemp(
         prefix=f".{output.name}.", suffix=".tmp", dir=output.parent
     )
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, separators=(",", ":"), sort_keys=True)
-            handle.write("\n")
+            handle.write(text)
         os.replace(temporary_name, output)
     finally:
         try:
@@ -1654,9 +1617,20 @@ def write_snapshot(
     repo_root: Path,
     output: Path,
     session_dirs: Iterable[str] = (),
-    previous: dict[str, Any] | None = None,
+    scope_output: Path | None = None,
 ) -> None:
-    _write_payload(output, build_snapshot(repo_root, session_dirs, previous))
+    _write_payload(output, build_snapshot(repo_root, session_dirs))
+    if scope_output is not None:
+        # Written only for a session that starts in a subproject; no file
+        # means the whole repository.
+        roots = _session_scope_from_anchors(repo_root, session_dirs)
+        if roots:
+            _write_text(scope_output, "".join(f"{root}\n" for root in roots))
+        else:
+            try:
+                scope_output.unlink()
+            except FileNotFoundError:
+                pass
 
 
 def write_living_snapshot(
@@ -1846,13 +1820,12 @@ def collect_changes(
     exclude_prefixes: tuple[str, ...] = (".mycelium/",),
     legacy_reference_ns: int | None = None,
     failures: list[str] | None = None,
-    session_dirs: Iterable[str] = (),
+    scope_roots: tuple[str, ...] = (),
 ) -> list[str]:
     """Return a sorted, de-duplicated list of session-local paths.
 
-    With ``session_dirs`` (the folder the session runs in now), the scope is
-    first widened to include it, as the next baseline will be: a turn that
-    moved to another subproject is judged on that one too.
+    With ``scope_roots`` (see ``read_scope_file``), changes seen only by
+    comparing the tree or the history count inside those folders alone.
 
     Under ``collect`` a failed git read raises GitFailed. With ``failures``
     given, each failed part (the worktree comparison, the commit history) is
@@ -1862,14 +1835,8 @@ def collect_changes(
     excludes = excludes or set()
     # Paths this session's own tools touched count wherever they are. Paths
     # seen only by comparing the tree or the history count when they lie in
-    # the session's subproject (see ``_session_scope_roots``).
+    # the session's subproject.
     activity = _activity_paths(repo_root, activity_file)
-    scope_roots = _session_scope_roots(baseline)
-    session_dirs = [d for d in session_dirs if d]
-    if scope_roots and session_dirs:
-        scope_roots = tuple(
-            _carried_scope(baseline, _session_scope_from_anchors(repo_root, session_dirs))
-        )
     changed: set[str] = set(activity)
     # One comparator, so one content budget and one decision per path, for
     # both the worktree comparison and the commit history below.
@@ -2054,11 +2021,12 @@ def _build_parser() -> argparse.ArgumentParser:
         )
         if name == "snapshot":
             baseline_parser.add_argument(
-                "--previous-baseline",
+                "--scope-output",
                 type=Path,
                 help=(
-                    "the baseline this snapshot follows in the same session; its "
-                    "subproject scope carries forward and can only widen"
+                    "also write the subprojects the session starts in, one per "
+                    "line, or remove the file when it starts in none; see "
+                    "read_scope_file"
                 ),
             )
 
@@ -2070,10 +2038,9 @@ def _build_parser() -> argparse.ArgumentParser:
     collect_parser.add_argument("--exclude", action="append", default=[])
     collect_parser.add_argument("--exclude-prefix", action="append", default=[])
     collect_parser.add_argument(
-        "--session-dir",
-        action="append",
-        default=[],
-        help="folder the session runs in now (repeatable); widens a subproject scope",
+        "--scope-file",
+        type=Path,
+        help="the session's scope file; without it the whole repository is in scope",
     )
     collect_parser.add_argument(
         "--require-baseline",
@@ -2098,14 +2065,7 @@ def main() -> int:
     args = _build_parser().parse_args()
     repo_root = args.repo_root.resolve()
     if args.command == "snapshot":
-        previous = (
-            load_snapshot(args.previous_baseline) if args.previous_baseline else None
-        )
-        if args.previous_baseline and previous is None:
-            # A baseline that cannot be read gives no scope to carry: the
-            # whole repository is in scope, never a narrower guess.
-            previous = {}
-        write_snapshot(repo_root, args.output, args.session_dir, previous)
+        write_snapshot(repo_root, args.output, args.session_dir, args.scope_output)
         return 0
     if args.command == "living-snapshot":
         write_living_snapshot(repo_root, args.output, args.session_dir)
@@ -2148,7 +2108,7 @@ def main() -> int:
             exclude_prefixes=(".mycelium/", *args.exclude_prefix),
             legacy_reference_ns=legacy_reference_ns,
             failures=failures,
-            session_dirs=args.session_dir,
+            scope_roots=read_scope_file(args.scope_file),
         )
     finally:
         _STRICT_GIT = False

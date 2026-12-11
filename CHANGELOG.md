@@ -17,21 +17,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   elsewhere in the repository, no longer block it or appear in its block
   message. A file moved into or out of the subproject counts by either path,
   in the working tree and in commits; a capped untracked folder that contains
-  the subproject still counts. The scope is set where the session starts and
-  can only widen: a session started at the repository root stays unscoped
-  after a `cd` into a subproject, and one that moves into a second subproject
-  covers both. The trade-off: a subproject session's shell writes outside its
-  folder (`../shared_data/`, a root-level `lib/`) are no longer counted; edits
-  made with the host's edit tools still are.
+  the subproject still counts, and notes in the repository root's `.living/`
+  still refresh the next turn's baseline. The scope only ever narrows a
+  session that stays put: it is recorded once, at a fresh start, and dropped
+  for good the first time SessionStart or Stop sees the session in any other
+  folder, or in a checkout it did not start in. Then the whole repository
+  counts again, as before this change. Folder names match without regard to
+  case or Unicode form. The trade-off: while the scope holds, a subproject
+  session's shell writes outside its folder (`../shared_data/`, a root-level
+  `lib/`) are not counted; edits made with the host's edit tools still are.
 - **Host and Mycelium runtime folders are never project changes.** Files under
-  `.mycelium/`, `.claude/` or `.codex/` at any depth (a subproject's own
-  session state, host scratch files, local settings) no longer count toward
-  Stop, tracked ones included (`.claude/settings.json`, `.claude/commands/`),
-  as the edit-tool tracker already treated them. Neither runtime nor notes
-  folders move the fingerprint of a capped untracked folder. A project file
-  moved into one of these folders still counts by its old path, and a folder
-  only named like one (`claude/`, `.claude-notes/`) still counts. Based on the
-  subproject half of #209.
+  a `.mycelium/`, `.claude/` or `.codex/` folder at any depth (a subproject's
+  own session state, host scratch files, local settings) no longer count
+  toward Stop, tracked ones included (`.claude/settings.json`,
+  `.claude/commands/`), as the edit-tool tracker already treated them, and
+  they no longer move the fingerprint of a capped untracked folder. A project
+  file moved into one of these folders still counts by its old path, and a
+  file or folder only named like one (`claude/`, `.claude-notes/`, a file
+  named `.codex`) still counts. Based on the subproject half of #209.
 
 ### Changed
 

@@ -112,10 +112,8 @@ mycelium_stop_reopen_for_shell_changes() {
   [[ -f "$carried" && ! -L "$carried" && -f "$helper" ]] || return 1
   start_ts=$(head -1 "$state_dir/next-turn-start-ts.tmp" 2>/dev/null || true)
   collect_args=(collect --repo-root "$REPO_ROOT" --baseline "$carried" \
+    --scope-file "$state_dir/session-scope.txt" \
     --exclude-prefix ".living/log/" --exclude ".living/INDEX.md")
-  # The folder the session runs in now widens a subproject scope, so a turn
-  # that moved to another subproject is judged there too.
-  [[ -n "${SESSION_CWD:-}" ]] && collect_args+=(--session-dir "$SESSION_CWD")
   if [[ "$start_ts" =~ ^[0-9]{1,18}$ ]]; then
     collect_args+=(--start-ts "$start_ts")
   fi
@@ -134,8 +132,7 @@ mycelium_stop_reopen_for_shell_changes() {
     return $?
   fi
   python3 "$helper" snapshot --repo-root "$REPO_ROOT" \
-    ${SESSION_CWD:+--session-dir "$SESSION_CWD"} --previous-baseline "$carried" \
-    --output "$carried.tmp" \
+    ${SESSION_CWD:+--session-dir "$SESSION_CWD"} --output "$carried.tmp" \
     >/dev/null 2>&1 && mv -f "$carried.tmp" "$carried" \
     && printf '%s\n' "$(date +%s)" > "$state_dir/next-turn-start-ts.tmp"
   rm -f "$carried.tmp"
@@ -391,6 +388,7 @@ if ! mycelium__state "$REPO_ROOT" "$INPUT" "${_STOP_OPS[@]}"; then
     mycelium_emit_stop_block \
       "STOP BLOCKED — the active session state could not be read. Active state was preserved; retry Stop."
   elif [[ -n "$HOST_SESSION_ID" ]]; then
+    mycelium_drop_scope_outside "$REPO_ROOT" "$SESSION_CWD"
     # This host session has no transaction. A turn whose only work was shell
     # edits (`printf > model.py`) reopens nothing from PostToolUse, so check
     # the baseline the last accepted Stop carried forward; if project files
@@ -418,6 +416,7 @@ if ! mycelium__state "$REPO_ROOT" "$INPUT" "${_STOP_OPS[@]}"; then
   exit 0
 fi
 
+mycelium_drop_scope_outside "$REPO_ROOT" "$SESSION_CWD"
 HANDOFF_PATH="$STATE_DIR/last-session.md"
 
 # Resolve and validate the active transaction before any Stop-side mutation.
@@ -881,16 +880,8 @@ mycelium_prepare_carried_baseline() {
   mycelium__carry_is_scoped || return 0
   [[ "$TURN_HAD_WORK" == 0 ]] && return 0
   [[ -f "$helper" ]] || return 1
-  # The turn's own baseline carries the session's subproject scope forward,
-  # so a `cd` during the turn cannot narrow what the next turn checks.
-  local previous_args=()
-  if [[ -f "$STATE_DIR/session-file-baseline.json" \
-    && ! -L "$STATE_DIR/session-file-baseline.json" ]]; then
-    previous_args=(--previous-baseline "$STATE_DIR/session-file-baseline.json")
-  fi
   python3 "$helper" snapshot --repo-root "$REPO_ROOT" \
-    ${SESSION_CWD:+--session-dir "$SESSION_CWD"} \
-    ${previous_args[@]+"${previous_args[@]}"} --output "$next" \
+    ${SESSION_CWD:+--session-dir "$SESSION_CWD"} --output "$next" \
     >/dev/null 2>&1 && [[ -f "$next" && ! -L "$next" ]] || {
     rm -f "$next"
     return 1
@@ -1343,7 +1334,13 @@ if [[ "$ACTIVE_MARKER_VALID" == true ]]; then
     esac
     if [ -f "$SESSION_CHANGES_SCRIPT" ]; then
       _CHANGE_ARGS=(collect --repo-root "$LOG_REPO" --baseline "$SESSION_BASELINE_FILE" --activity-file "$ACTIVITY_FILE_CHECK")
-      [[ -n "${SESSION_CWD:-}" ]] && _CHANGE_ARGS+=(--session-dir "$SESSION_CWD")
+      # The session's subproject scope, if it still has one; a log kept in
+      # another checkout is compared there over the whole repository.
+      if [[ "$LOG_REPO" == "$REPO_ROOT" \
+        && "${MYCELIUM_SESSION_SCOPED:-false}" == true \
+        && "$STATE_DIR" != "${MYCELIUM_SHARED_STATE_DIR:-}" ]]; then
+        _CHANGE_ARGS+=(--scope-file "$STATE_DIR/session-scope.txt")
+      fi
       if [ -n "$START_TS" ] && [ "$START_TS" -gt 0 ] 2>/dev/null; then
         _CHANGE_ARGS+=(--start-ts "$START_TS")
       fi

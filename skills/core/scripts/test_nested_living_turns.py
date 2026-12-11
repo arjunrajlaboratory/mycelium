@@ -390,3 +390,55 @@ def test_codex_session_folder_spelled_differently_still_scopes_its_work(tmp_path
     stop = session.stop()
     assert _blocked(stop), stop.stdout
     assert "work.py" in stop.stdout
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+def test_an_idle_visit_outside_the_subproject_drops_the_scope_for_good(
+    tmp_path, host, in_folder
+):
+    repo = _repo(tmp_path)
+    session = Session(repo, host, in_folder, "idle-visit")
+    session.start()
+    assert not _blocked(session.stop())
+    _move(session, repo)
+    assert not _blocked(session.stop())  # an idle turn at the root
+    _move(session, repo / "sub")
+    assert not _blocked(session.stop())
+
+    (repo / "other" / "later.py").write_text("y = 1\n")
+    stop = session.stop()
+    assert _blocked(stop), stop.stdout
+    assert "later.py" in stop.stdout
+    assert not (session.run_dir / "session-scope.txt").exists()
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+def test_a_notes_only_turn_in_a_capped_subproject_cannot_excuse_later_work(
+    tmp_path, host, in_folder
+):
+    repo = _repo(tmp_path)
+    lab = repo / "lab"
+    (lab / ".living").mkdir(parents=True)
+    for name in ("learnings.md", "decisions.md", "conventions.md"):
+        (lab / ".living" / name).write_text(f"# {name}\n")
+    for idx in range(8):
+        (lab / f"part-{idx:03d}.txt").write_text("row\n")
+    env = {"MYCELIUM_UNTRACKED_DIR_FILE_CAP": "5"}
+    session = Session(repo, host, in_folder, "capped-notes")
+    _move(session, lab)
+    session.run("mycelium-health.sh",
+                {"source": "startup", "hook_event_name": "SessionStart"}, env)
+    stop = lambda: session.run(  # noqa: E731
+        "mycelium-stop-check.sh",
+        {"hook_event_name": "Stop", "stop_hook_active": False}, env)
+    assert not _blocked(stop())
+
+    _note(lab / ".living", "notes only")
+    first = stop()
+    if _blocked(first):  # the folder is reported as a whole: one block
+        assert not _blocked(stop())
+    time.sleep(1.1)
+
+    (lab / "part-000.txt").write_text("changed\n")
+    later = stop()
+    assert _blocked(later), later.stdout

@@ -944,6 +944,41 @@ mycelium_reopen_post_tool_transaction() {
     | "$MYCELIUM__HOOKS_DIR/mycelium-health.sh" >/dev/null 2>&1
 }
 
+# A session started inside a subproject (a folder with its own .living/) is
+# confined to it: Stop counts changes found by comparing the tree or the
+# history only there (session_file_changes.py read_scope_file).
+# SessionStart writes STATE_DIR/session-scope.txt once, at a fresh start.
+# Every Stop and later SessionStart passes the folder the session runs in
+# now; the first time that lies outside the scope, the file is removed for
+# good and the whole repository counts, as for a session started at the
+# root. Comparison is exact, so a folder spelled differently drops the scope
+# too: being unscoped only ever makes Stop see more.
+mycelium_drop_scope_outside() {
+  local repo_root="$1"
+  local cwd="$2"
+  local file="${STATE_DIR:-}/session-scope.txt"
+  local repo="" here="" rel="" root="" inside=false
+  [[ "${MYCELIUM_SESSION_SCOPED:-false}" == true && -n "${STATE_DIR:-}" \
+    && "$STATE_DIR" != "${MYCELIUM_SHARED_STATE_DIR:-}" ]] || return 0
+  [[ -f "$file" && ! -L "$file" && -s "$file" ]] || return 0
+  repo=$(cd "$repo_root" 2>/dev/null && pwd -P) || repo=""
+  here=$(cd "$cwd" 2>/dev/null && pwd -P) || here=""
+  if [[ -n "$repo" && -n "$here" ]]; then
+    rel="$here/"
+    case "$rel" in
+      "$repo/"*)
+        rel="${rel#"$repo"/}"
+        while IFS= read -r root || [[ -n "$root" ]]; do
+          [[ -n "$root" ]] || continue
+          case "$rel" in "$root/"*) inside=true ;; esac
+        done < "$file"
+        ;;
+    esac
+  fi
+  [[ "$inside" == true ]] && return 0
+  rm -f "$file" 2>/dev/null || true
+}
+
 # mycelium_take_moved_transaction REPO_ROOT SID MODE: take over this host
 # session's reservation from a sibling checkout of the same repository.
 #
@@ -1168,16 +1203,6 @@ mycelium__take_moved_from() {
       # A post-tool hook that timed out on the session lock records its event
       # outside that lock; look once more just before anything moves.
       mycelium__moved_evidence "$run" && break
-      # The session's subproject scope moves with it: this checkout's first
-      # baseline follows that one, so a move can never narrow the scope.
-      if [[ -f "$run/session-file-baseline.json" \
-        && ! -L "$run/session-file-baseline.json" ]]; then
-        cp "$run/session-file-baseline.json" "$STATE_DIR/moved-scope-baseline.json.tmp" \
-          2>/dev/null \
-          && mv -f "$STATE_DIR/moved-scope-baseline.json.tmp" \
-            "$STATE_DIR/moved-scope-baseline.json" 2>/dev/null \
-          || { rm -f "$STATE_DIR/moved-scope-baseline.json.tmp"; break; }
-      fi
       if [[ -n "$carried" ]]; then
         printf '%s' "$carried" >> "$STATE_DIR/moved-checkout-changes.tmp" \
           2>/dev/null || break

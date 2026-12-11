@@ -1009,12 +1009,17 @@ def test_provider_runtime_dirs_are_omitted_everywhere(
     (repo / "sub" / ".codex" / "state.json").write_text('{"n": 1}\n')
     (overflow / ".claude" / "session-state.tmp").write_text("2\n")
     (overflow / ".codex" / "state.json").write_text("2\n")
-    (overflow / ".living" / "learnings.md").write_text("# L\n### note\n")
 
     assert collect_changes(repo, baseline) == []
 
+    # A note inside a capped folder is still seen (as the folder, as before
+    # runtime folders were left out), so a notes-only turn there refreshes
+    # the next turn's baseline and that note cannot excuse later work.
+    (overflow / ".living" / "learnings.md").write_text("# L\n### note\n")
+    assert collect_changes(repo, baseline) == ["overflow_proj/"]
+
     (repo / ".claude-notes" / "x.txt").write_text("real note\n")
-    assert collect_changes(repo, baseline) == [".claude-notes/x.txt"]
+    assert collect_changes(repo, baseline) == [".claude-notes/x.txt", "overflow_proj/"]
 
 
 def test_tracked_and_edited_runtime_files_are_not_project_changes(tmp_path: Path) -> None:

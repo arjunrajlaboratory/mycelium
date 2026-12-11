@@ -167,3 +167,36 @@ def test_a_move_into_a_worktree_subproject_keeps_a_root_session_unscoped(
     stop = _stop(host, proc_cwd, payload, active=False)
     assert _blocked(stop), stop.stdout
     assert "new_work.py" in stop.stdout
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+def test_a_root_session_moving_between_turns_stays_unscoped(tmp_path, host, in_folder):
+    main, worktree = _checkouts(tmp_path)
+    start = _run(host, "mycelium-health.sh", main,
+                 {"cwd": str(main), "session_id": SID,
+                  "source": "startup", "hook_event_name": "SessionStart"})
+    assert start.returncode == 0, start.stderr
+    root = {"cwd": str(main), "session_id": SID}
+    assert not _blocked(_stop(host, main, root, active=False))
+
+    # Next turn: edit and reflect in the linked worktree's sub/.
+    sub = worktree / "sub"
+    proc_cwd = sub if in_folder else worktree
+    payload = {"cwd": str(sub), "session_id": SID}
+    (sub / "work.py").write_text("x = 2\n")
+    edit = _run(host, "mycelium-activity-tracker.sh", proc_cwd,
+                {**payload, "tool_name": "Edit", "hook_event_name": "PostToolUse",
+                 "tool_input": {"file_path": str(sub / "work.py")},
+                 "tool_response": {"exit_code": 0}})
+    assert edit.returncode == 0, edit.stderr
+    _note(sub / ".living")
+    first = _stop(host, proc_cwd, payload, active=False)
+    if _blocked(first):
+        _note(sub.parent / ".living")
+        assert not _blocked(_stop(host, proc_cwd, payload, active=True))
+
+    # Later: a shell-only write at the worktree root is still its work.
+    (worktree / "later.py").write_text("z = 1\n")
+    stop = _stop(host, proc_cwd, payload, active=False)
+    assert _blocked(stop), stop.stdout
+    assert "later.py" in stop.stdout
