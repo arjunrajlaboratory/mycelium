@@ -48,14 +48,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     the same mistake, and stops patching when rounds do not converge.
   - `tools/corpus_flip_check.py` runs each kept reviewer input through the
     base and candidate versions of a classifier and lists every changed
-    answer; `skills/core/scripts/testdata/corpora/` holds the corpora, seeded
-    with 59 inputs for the lineage detector's `is_analysis`.
+    answer, including hangs, crashes, and inputs the branch deleted. It fails
+    closed: a corpus is clean only when both versions answered every input.
+    `skills/core/scripts/testdata/corpora/` holds the corpora, seeded with 59
+    inputs for the lineage detector's `is_analysis`.
   - `tools/develop_lint.py` flags, in lines a branch adds, paths compared as
     text, new local atomic writers, and rule sentences copied between skill
     documents.
   - `skills/core/scripts/mycelium_guards.py` adds a three-way `Verdict` that
-    cannot be used as a bool, `same_file` and `is_within` by device and inode,
-    and a shared `Deadline` for hooks.
+    cannot be used as a bool, `same_file` and `is_within` by device and inode
+    (`is_within` answers only for paths that exist as written), and a shared
+    `Deadline` for hooks.
 
 - **Declared-step DAG verification, dependency sync, blast radius & workflow
   coverage (`claim_declared_dag.py`, `claim_provenance_verifier.py`,

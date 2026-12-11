@@ -20,7 +20,8 @@ CORPORA = Path(__file__).resolve().parent / "testdata" / "corpora"
 def _cases() -> list:
     params = []
     for corpus in sorted(CORPORA.glob("*.jsonl")):
-        lines = corpus.read_text(encoding="utf-8").splitlines()
+        # Split only at physical newlines: U+2028 may appear inside a JSON string.
+        lines = corpus.read_text(encoding="utf-8").split("\n")
         for number, line in enumerate(lines, start=1):
             if not line.strip():
                 continue
@@ -36,7 +37,7 @@ def test_every_corpus_names_a_function_and_parses() -> None:
     for corpus in corpora:
         module, _, function = corpus.stem.rpartition(".")
         assert callable(getattr(importlib.import_module(module), function)), corpus.name
-        lines = [line for line in corpus.read_text(encoding="utf-8").splitlines() if line.strip()]
+        lines = [line for line in corpus.read_text(encoding="utf-8").split("\n") if line.strip()]
         assert lines, f"{corpus.name} has no inputs"
         for line in lines:
             if line.strip():

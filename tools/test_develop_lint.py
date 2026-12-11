@@ -228,3 +228,42 @@ def test_unchanged_copied_sentence_next_to_an_edit_is_not_flagged(repo: Path) ->
     _git(repo, "commit", "-q", "-m", "existing copy")
     doc.write_text(f"# Develop\n\n{RULE}\nA short line, edited.\n")
     assert develop_lint.lint(repo, "HEAD") == []
+
+
+def test_inter_hunk_context_does_not_shift_line_numbers(repo: Path) -> None:
+    _git(repo, "config", "diff.interHunkContext", "10")
+    code = repo / "skills" / "core" / "scripts" / "new.py"
+    code.write_text("".join(f"x{i} = {i}\n" for i in range(10)))
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "ten lines")
+    lines = code.read_text().splitlines()
+    lines[1] = "y = 1"
+    lines[5] = "ok = a.resolve() == b"
+    code.write_text("\n".join(lines) + "\n")
+    findings = develop_lint.lint(repo, "HEAD")
+    assert [(f.rule, f.line) for f in findings] == [("path-text-compare", 6)]
+
+
+def test_a_copied_rule_waiver_covers_only_its_own_sentence(repo: Path) -> None:
+    other = repo / "skills" / "develop"
+    other.mkdir()
+    second = ("Keep the corpus of every reviewer input so that later changes are "
+              "checked against all of the earlier answers.")
+    (repo / "skills" / "core" / "SKILL.md").write_text(f"# Core\n\n{RULE}\n\n{second}\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "two rules")
+    (other / "SKILL.md").write_text(
+        f"{RULE} <!-- develop-lint: allow copied-rule -->\n{second}\n")
+    findings = develop_lint.lint(repo, "HEAD")
+    assert [(f.line, f.rule) for f in findings] == [(2, "copied-rule")]
+
+
+def test_quoted_path_keeps_its_utf8_characters(repo: Path) -> None:
+    folder = repo / "skills" / 'qu"ote café'
+    folder.mkdir()
+    doc = folder / "old.md"
+    doc.write_text("# Old\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "quoted")
+    doc.write_text(f"# Old\n\n{RULE}\n")
+    assert develop_lint.lint(repo, "HEAD")[0].path == 'skills/qu"ote café/old.md'

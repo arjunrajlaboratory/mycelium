@@ -91,6 +91,11 @@ def repo(tmp_path: Path) -> Path:
     return root
 
 
+def _answers(report) -> list[str]:
+    """Changed answers, leaving out inputs a test deliberately removed."""
+    return [line for line in report.changes if not line.startswith("REMOVED")]
+
+
 def _change(repo: Path, old: str, new: str) -> None:
     path = repo / flip.SCRIPTS_REL / "mod.py"
     path.write_text(path.read_text().replace(old, new))
@@ -188,7 +193,7 @@ def test_a_hang_is_recorded_and_later_inputs_still_run(repo: Path) -> None:
     ])
     _change(repo, "time.sleep(60)", "return False")
     (report,) = _reports(repo, case_timeout=1.0)
-    assert report.changes == ['CHANGED ["hang"]: {"error": "Timeout"} -> {"value": false}']
+    assert _answers(report) == ['CHANGED ["hang"]: {"error": "Timeout"} -> {"value": false}']
     assert report.expect_failures == []
 
 
@@ -251,7 +256,7 @@ def test_answers_are_compared_with_their_json_types(repo: Path) -> None:
     _change(repo, 'return cmd.startswith("python")\n\ndef where',
             'return int(cmd.startswith("python"))\n\ndef where')
     (report,) = [r for r in _reports(repo) if r.name == "mod.classify.jsonl"]
-    assert report.changes == ['LOST ["python a.py"]: {"value": true} -> {"value": 1}']
+    assert _answers(report) == ['LOST ["python a.py"]: {"value": true} -> {"value": 1}']
     assert len(report.expect_failures) == 1
 
 
@@ -276,3 +281,56 @@ def test_the_case_budget_starts_at_readiness_not_after_the_startup_allowance(rep
                      repo / flip.CORPORA_REL / "mod.classify.jsonl",
                      repo, sys.executable, 2, 0.5)
     assert head == [{"error": "Timeout"}, {"value": True}]
+
+
+def test_inputs_deleted_from_a_corpus_are_reported(repo: Path) -> None:
+    _write_corpus(repo, "mod.classify.jsonl", [{"args": ["python run.py"], "expect": True}])
+    reports = {r.name: r for r in _reports(repo)}
+    removed = reports["mod.classify.jsonl"].changes
+    assert sorted(removed) == [
+        'REMOVED ["ls"]: no longer in the corpus',
+        'REMOVED ["pythonic run.py"] (word boundary): no longer in the corpus',
+    ]
+
+
+def test_a_deleted_corpus_is_reported(repo: Path) -> None:
+    (repo / flip.CORPORA_REL / "mod.classify.jsonl").unlink()
+    (report,) = _reports(repo)
+    assert report.changes == [
+        "REMOVED corpus mod.classify.jsonl: every earlier input is gone"]
+    assert flip.main(["--repo", str(repo), "--base", "main"]) == 1
+
+
+@pytest.mark.parametrize("row, message", [
+    ({"args": None}, "args must be a list"),
+    ({"args": [], "kwargs": []}, "kwargs must be an object"),
+    ({"args": [], "typo": 1}, "a row is an object"),
+    (["not", "an", "object"], "a row is an object"),
+])
+def test_malformed_rows_are_rejected_before_anything_runs(
+        repo: Path, row: object, message: str) -> None:
+    corpora = repo / flip.CORPORA_REL
+    (corpora / "mod.classify.jsonl").write_text(json.dumps(row) + "\n")
+    with pytest.raises(flip.SetupError, match=message):
+        _reports(repo, all_corpora=True)
+
+
+def test_dotted_module_names_are_rejected(repo: Path) -> None:
+    _write_corpus(repo, "pkg.mod.f.jsonl", [{"args": [1]}])
+    with pytest.raises(flip.SetupError, match="top-level module"):
+        _reports(repo, all_corpora=True)
+
+
+def test_line_separators_inside_json_strings_are_one_record(repo: Path) -> None:
+    _write_corpus(repo, "mod.classify.jsonl", [
+        {"args": ["python a b.py"], "expect": True},
+        {"args": ["x y"], "expect": False},
+    ])
+    raw = (repo / flip.CORPORA_REL / "mod.classify.jsonl").read_text(encoding="utf-8")
+    assert " " in raw or "\\u2028" in raw
+    # Write the separators literally, as a JSON encoder may leave them.
+    (repo / flip.CORPORA_REL / "mod.classify.jsonl").write_text(
+        raw.replace("\\u2028", " ").replace("\\u2029", " "), encoding="utf-8")
+    (report,) = _reports(repo, all_corpora=True)
+    assert report.inputs == 2
+    assert _answers(report) == [] and report.expect_failures == []

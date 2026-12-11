@@ -80,12 +80,35 @@ def _git(repo: Path, *args: str) -> str:
     return proc.stdout
 
 
+_C_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
+
+
 def _unquote(name: str) -> str:
-    """Undo Git's C-style quoting of a path that holds special characters."""
+    """Undo Git's C-style quoting of a path that holds special characters.
+
+    Octal escapes are bytes of the UTF-8 name; any other character (including
+    literal non-ASCII text under ``core.quotePath=false``) is kept as is.
+    """
     if len(name) < 2 or not (name.startswith('"') and name.endswith('"')):
         return name
-    raw = name[1:-1].encode("latin-1", errors="backslashreplace")
-    return raw.decode("unicode_escape").encode("latin-1").decode("utf-8", errors="replace")
+    body = name[1:-1]
+    out = bytearray()
+    index = 0
+    while index < len(body):
+        char = body[index]
+        if char == "\\" and index + 1 < len(body):
+            octal = body[index + 1:index + 4]
+            if len(octal) == 3 and all(c in "01234567" for c in octal):
+                out.append(int(octal, 8))
+                index += 4
+                continue
+            if body[index + 1] in _C_ESCAPES:
+                out.append(_C_ESCAPES[body[index + 1]])
+                index += 2
+                continue
+        out.extend(char.encode("utf-8"))
+        index += 1
+    return out.decode("utf-8", errors="replace")
 
 
 def added_lines(repo: Path, base: str) -> dict[str, list[tuple[int, str]]]:
@@ -97,6 +120,7 @@ def added_lines(repo: Path, base: str) -> dict[str, list[tuple[int, str]]]:
         repo, "-c", "core.quotePath=false", "-c", "diff.noprefix=false",
         "-c", "diff.mnemonicPrefix=false", "diff", "--unified=0", "--no-color",
         "--no-ext-diff", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/",
+        "--inter-hunk-context=0",
         "--diff-filter=AM", merge_base, "--",
     )
     result: dict[str, list[tuple[int, str]]] = {}
@@ -134,6 +158,8 @@ def added_lines(repo: Path, base: str) -> dict[str, list[tuple[int, str]]]:
         if raw.startswith("+"):
             result.setdefault(current, []).append((line_no, raw[1:]))
             line_no += 1
+        elif raw.startswith(" "):
+            line_no += 1  # an unchanged context line still occupies a line
     untracked = _git(repo, "-c", "core.quotePath=false", "ls-files", "--others",
                      "--exclude-standard", "-z")
     for rel in filter(None, untracked.split("\0")):
@@ -195,12 +221,16 @@ def _normalize(text: str) -> str:
     return " ".join(stripped.split()).lower()
 
 
+_HTML_COMMENT = re.compile(r"<!--.*?-->")
+
+
 def _sentences(block: list[tuple[int, str]]) -> list[tuple[set[int], str]]:
     """Sentences of a block, each with the line numbers it spans."""
     flat = ""
     owner: list[int] = []
     for number, line in block:
-        piece = _MARKUP.sub("", line).replace("*", "").replace("`", "") + " "
+        visible = _HTML_COMMENT.sub("", line)
+        piece = _MARKUP.sub("", visible).replace("*", "").replace("`", "") + " "
         flat += piece
         owner.extend([number] * len(piece))
     sentences = []
@@ -273,10 +303,12 @@ def check_copied_rules(
     for block in _blocks(list(enumerate(document, start=1))):
         if not changed & {number for number, _ in block}:
             continue
-        if _allowed("\n".join(line for _, line in block), "copied-rule"):
-            continue
+        text_of = dict(block)
         for spanned, sentence in _sentences(block):
             if not spanned & changed:
+                continue
+            # A waiver covers only the sentence on whose lines it is written.
+            if any(_allowed(text_of[number], "copied-rule") for number in spanned):
                 continue
             start = min(spanned & changed)
             needle = _normalize(sentence)

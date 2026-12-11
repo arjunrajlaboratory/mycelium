@@ -136,19 +136,19 @@ def test_is_within_uses_identity_not_text(tmp_path: Path) -> None:
     escape.symlink_to(outside, target_is_directory=True)
 
     assert is_within(root, root) is True
-    assert is_within(root / "analysis" / "new.py", root) is True
-    assert is_within(link_in / "analysis" / "new.py", root) is True
+    assert is_within(root / "analysis", root) is True
+    assert is_within(link_in / "analysis", root) is True
     assert is_within(root / "analysis" / ".." / ".." / "elsewhere", root) is False
-    assert is_within(escape / "x.csv", root) is False
-    assert is_within(outside / "x.csv", root) is False
+    assert is_within(escape, root) is False
+    assert is_within(outside, root) is False
     # A sibling whose name only starts with the root's name is not inside it.
     sibling = tmp_path / "repo-other"
     sibling.mkdir()
-    assert is_within(sibling / "x", root) is False
+    assert is_within(sibling, root) is False
 
 
 def test_is_within_is_unknown_when_the_root_is_missing(tmp_path: Path) -> None:
-    assert is_within(tmp_path / "x", tmp_path / "no-such-root") is None
+    assert is_within(tmp_path, tmp_path / "no-such-root") is None
 
 
 # --- Deadline (family G: unbounded work) -------------------------------------
@@ -214,19 +214,25 @@ def test_non_finite_budgets_and_caps_are_rejected() -> None:
         Deadline(5, clock=FakeClock()).timeout(cap=float("nan"))
 
 
-def test_is_within_needs_a_traversable_path(tmp_path: Path) -> None:
+def test_is_within_answers_only_for_paths_that_exist_as_written(tmp_path: Path) -> None:
     root = tmp_path / "repo"
     root.mkdir()
     (root / "file.txt").write_text("x")
     outside = tmp_path / "elsewhere"
     outside.mkdir()
-    # A regular file cannot have children.
+    dangling = root / "dangling"
+    dangling.symlink_to(outside / "missing-target")
+    assert is_within(root / "file.txt", root) is True
+    # A regular file cannot have children or be used as a directory.
     assert is_within(root / "file.txt" / "child", root) is None
-    # A missing component followed by ".." has not been resolved by the filesystem.
-    assert is_within(root / "missing" / ".." / ".." / "elsewhere" / "x", root) is None
-    # A plain missing suffix under an existing directory is fine.
-    assert is_within(root / "new" / "deeper" / "file.py", root) is True
-    assert is_within(outside / "new" / "file.py", root) is False
+    assert is_within(f"{root / 'file.txt'}/.", root) is None
+    assert is_within(f"{root / 'file.txt'}/", root) is None
+    # A missing component, even followed by "..", is unknown.
+    assert is_within(root / "missing" / ".." / ".." / "elsewhere", root) is None
+    assert is_within(root / "new" / "file.py", root) is None
+    # A dangling symlink inside the root is not treated as a missing file.
+    assert is_within(dangling, root) is None
+    assert is_within(dangling / "x", root) is None
 
 
 def test_is_within_handles_a_symlink_loop(tmp_path: Path) -> None:

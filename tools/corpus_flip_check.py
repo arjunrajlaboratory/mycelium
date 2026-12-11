@@ -34,6 +34,10 @@ is clean only when both versions answered every input and the answers were
 compared; the one exception is a base version confirmed absent (no module
 file, or a module without the function).
 
+Only top-level modules of the scripts folder are supported, and every row
+is validated before either version runs. An input the branch deleted from a
+corpus, or a deleted corpus, is reported as ``REMOVED``.
+
 Exit status: 0 when nothing changed and every ``expect`` holds, 1 otherwise,
 2 on a setup error, including an empty corpus or a base version that exists
 but cannot run. Stdlib only and Python 3.10+ compatible.
@@ -110,8 +114,8 @@ try:
         emit({"absent": True})
         sys.exit(0)
     fn = getattr(loaded, function)
-    with open(corpus, encoding="utf-8") as handle:
-        cases = [json.loads(line) for line in handle if line.strip()]
+    with open(corpus, encoding="utf-8", newline="") as handle:
+        cases = [json.loads(line) for line in handle.read().split("\n") if line.strip()]
 except BaseException as error:
     emit({"setup_error": f"{type(error).__name__}: {error}"})
     sys.exit(0)
@@ -220,8 +224,8 @@ def _collect(fd: int, results: list[dict], cases: int,
     with selectors.DefaultSelector() as selector:
         selector.register(fd, selectors.EVENT_READ)
         while len(results) < cases:
-            wait = max(0.0, deadline - time.monotonic())
-            if not selector.select(timeout=wait):
+            wait = deadline - time.monotonic()
+            if wait <= 0 or not selector.select(timeout=wait):
                 return ("timeout", "") if ready else ("not-ready", "")
             chunk = os.read(fd, 65536)
             if not chunk:
@@ -229,6 +233,8 @@ def _collect(fd: int, results: list[dict], cases: int,
             buffer += chunk
             while b"\n" in buffer and len(results) < cases:
                 line, buffer = buffer.split(b"\n", 1)
+                if time.monotonic() > deadline:
+                    return ("timeout", "") if ready else ("not-ready", "")
                 record = json.loads(line)
                 if "setup_error" in record:
                     return ("setup", str(record["setup_error"]))
@@ -240,6 +246,40 @@ def _collect(fd: int, results: list[dict], cases: int,
                     results.append(record)
                 deadline = time.monotonic() + case_timeout
     return ("ended", "")
+
+
+CASE_KEYS = {"args", "kwargs", "note", "expect"}
+
+
+def read_corpus(path: Path) -> list[dict]:
+    """The validated rows of a corpus, split only at physical newlines."""
+    rows = []
+    text = path.read_text(encoding="utf-8")
+    for number, line in enumerate(text.split("\n"), start=1):
+        if not line.strip():
+            continue
+        try:
+            case = json.loads(line)
+        except json.JSONDecodeError as error:
+            raise SetupError(f"{path.name}:{number}: not JSON ({error})") from None
+        if not isinstance(case, dict) or not set(case) <= CASE_KEYS:
+            raise SetupError(f"{path.name}:{number}: a row is an object with keys "
+                             f"{sorted(CASE_KEYS)}")
+        if not isinstance(case.get("args", []), list):
+            raise SetupError(f"{path.name}:{number}: args must be a list")
+        kwargs = case.get("kwargs", {})
+        if not isinstance(kwargs, dict) or not all(isinstance(k, str) for k in kwargs):
+            raise SetupError(f"{path.name}:{number}: kwargs must be an object")
+        if "note" in case and not isinstance(case["note"], str):
+            raise SetupError(f"{path.name}:{number}: note must be a string")
+        rows.append(case)
+    if not rows:
+        raise SetupError(f"{path.name}: the corpus has no inputs")
+    return rows
+
+
+def _call_key(case: dict) -> str:
+    return canonical([case.get("args", []), case.get("kwargs", {})])
 
 
 def canonical(value: object) -> str:
@@ -258,15 +298,20 @@ def _label(case: dict) -> str:
     return f"{call} ({note})" if note else call
 
 
-def check_corpus(corpus: Path, head_scripts: Path, base_scripts: Path | None,
-                 python: str, case_timeout: float = CASE_TIMEOUT_SECONDS) -> CorpusReport:
+def corpus_target(corpus: Path) -> tuple[str, str]:
+    """The top-level module and function a corpus file name names."""
     module, _, function = corpus.stem.rpartition(".")
-    if not module or not function:
-        raise SetupError(f"{corpus.name}: name must be <module>.<function>.jsonl")
-    cases = [json.loads(line) for line in corpus.read_text(encoding="utf-8").splitlines()
-             if line.strip()]
-    if not cases:
-        raise SetupError(f"{corpus.name}: the corpus has no inputs")
+    if not module.isidentifier() or not function.isidentifier():
+        raise SetupError(f"{corpus.name}: name must be <module>.<function>.jsonl for a "
+                         "top-level module of the scripts folder")
+    return module, function
+
+
+def check_corpus(corpus: Path, head_scripts: Path, base_scripts: Path | None,
+                 python: str, case_timeout: float = CASE_TIMEOUT_SECONDS,
+                 base_corpus: Path | None = None) -> CorpusReport:
+    module, function = corpus_target(corpus)
+    cases = read_corpus(corpus)
     with tempfile.TemporaryDirectory(prefix="flip-") as tmp:
         tmpdir = Path(tmp).resolve()
         head = _run(head_scripts, module, function, corpus, tmpdir, python,
@@ -285,6 +330,13 @@ def check_corpus(corpus: Path, head_scripts: Path, base_scripts: Path | None,
     if isinstance(base, str):
         raise SetupError(f"{corpus.name}: the base version could not run: {base}")
     report = CorpusReport(corpus.name, len(cases), [], [])
+    if base_corpus is not None:
+        # Earlier reviewers' inputs stay visible: an input the branch
+        # deleted from the corpus is reported, not silently dropped.
+        kept = {_call_key(case) for case in cases}
+        for case in read_corpus(base_corpus):
+            if _call_key(case) not in kept:
+                report.changes.append(f"REMOVED {_label(case)}: no longer in the corpus")
     if base is None:
         report.note = "no base version to compare (new module or function)"
     for index, case in enumerate(cases):
@@ -318,21 +370,27 @@ def run(repo: Path, base: str, *, all_corpora: bool, python: str,
         case_timeout: float = CASE_TIMEOUT_SECONDS) -> list[CorpusReport]:
     merge_base = _git(repo, "merge-base", base, "HEAD").strip()
     corpora = sorted((repo / CORPORA_REL).glob("*.jsonl"))
-    if not all_corpora and not changed_modules(repo, merge_base):
+    changed = changed_modules(repo, merge_base)
+    if not all_corpora and not changed:
         # A helper module can change a classifier's answers, so any change
         # under the scripts tree (code or corpus) runs every corpus.
-        corpora = []
-    if not corpora:
         return []
     reports = []
     with tempfile.TemporaryDirectory(prefix="flip-base-") as tmp:
         base_scripts = _export_base(repo, merge_base, Path(tmp))
+        base_corpora = base_scripts / "testdata" / "corpora"
+        names = {corpus.name for corpus in corpora}
         for corpus in corpora:
-            module = corpus.stem.rpartition(".")[0]
+            module, _ = corpus_target(corpus)
             has_base = (base_scripts / f"{module}.py").is_file()
-            reports.append(check_corpus(corpus, repo / SCRIPTS_REL,
-                                        base_scripts if has_base else None, python,
-                                        case_timeout))
+            base_corpus = base_corpora / corpus.name
+            reports.append(check_corpus(
+                corpus, repo / SCRIPTS_REL, base_scripts if has_base else None, python,
+                case_timeout, base_corpus if base_corpus.is_file() else None))
+        for gone in sorted(base_corpora.glob("*.jsonl")):
+            if gone.name not in names and (all_corpora or changed):
+                reports.append(CorpusReport(gone.name, 0, [
+                    f"REMOVED corpus {gone.name}: every earlier input is gone"], []))
     return reports
 
 

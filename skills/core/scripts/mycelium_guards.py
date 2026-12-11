@@ -107,45 +107,25 @@ def same_file(a: PathLike, b: PathLike, *, follow_symlinks: bool = True) -> Opti
 
 
 def is_within(path: PathLike, root: PathLike) -> Optional[bool]:
-    """Whether ``path`` is ``root`` or lies inside it, by file identity.
+    """Whether the existing ``path`` is ``root`` or lies inside it, by identity.
 
-    ``path`` need not exist, but only a plain missing suffix under an
-    existing directory is allowed (``root/new/file.py``). The existing part is
-    resolved by the filesystem (symlinks and ``..`` included), and each of its
-    ancestors is compared with ``root`` by device and inode, so a case alias
-    or a hard-linked directory of ``root`` still counts.
+    ``path`` must exist exactly as written: the filesystem resolves it
+    (symlinks, ``..``, and a trailing ``/.`` that requires a directory), and
+    each ancestor of the result is compared with ``root`` by device and
+    inode, so a case alias or a hard-linked directory of ``root`` still
+    counts. To ask about a file that does not exist yet, ask about the
+    existing directory that will hold it.
 
-    Returns ``None`` when the answer cannot be established: ``root`` cannot be
-    examined, the path cannot be traversed (a component is a regular file, a
-    loop, or unreadable), or the missing suffix holds ``.`` or ``..``, which
-    the filesystem has not resolved.
+    Returns ``None`` when the answer cannot be established: ``path`` or
+    ``root`` does not exist or cannot be examined (a missing component, a
+    dangling or looping symlink, a regular file used as a directory).
     """
     root_id = _identity(root)
-    if root_id is None:
+    if root_id is None or _identity(path) is None:
         return None
     try:
-        raw = Path(os.fspath(path))
-        if not raw.is_absolute():
-            raw = Path.cwd() / raw
+        resolved = Path(os.path.realpath(os.fspath(path)))
     except (OSError, ValueError):
-        return None
-    parts = raw.parts
-    resolved = None
-    split = len(parts)
-    while split > 0:
-        try:
-            resolved = Path(*parts[:split]).resolve(strict=True)
-            break
-        except FileNotFoundError:
-            split -= 1
-        except (OSError, ValueError, RuntimeError):
-            return None
-    if resolved is None:
-        return None
-    missing = parts[split:]
-    if any(part in (".", "..") for part in missing):
-        return None
-    if missing and not resolved.is_dir():
         return None
     for candidate in (resolved, *resolved.parents):
         ident = _identity(candidate)
