@@ -297,28 +297,39 @@ def _session_reflog_change_paths(
 # host scratch files there are never project work. A subproject keeps its own
 # ``.mycelium/`` (and often ``.claude/`` or ``.codex/``) beside its notes.
 _RUNTIME_DIRS = frozenset({".mycelium", ".claude", ".codex"})
+
+
+def _is_runtime_path(path: str) -> bool:
+    """Return True if ``path`` lies inside a host or Mycelium runtime folder.
+
+    Only folder components count: a regular file named ``.codex`` is project
+    work, while git's ``.claude/`` entry for an untracked folder is not.
+    """
+    return any(part in _RUNTIME_DIRS for part in path.split("/")[:-1])
+
+
 _RUNTIME_RAW = tuple(b"/" + os.fsencode(name) + b"/" for name in sorted(_RUNTIME_DIRS))
 # A capped directory's fingerprint also leaves out notes folders: Stop treats
 # a ``.living/`` edit as reflection, never as the work that owes one, and a
 # capped directory is reported as a whole, so notes inside must not move it.
 # Counting and expanding directories still lists notes, so a notes file stays
-# visible as itself.
+# visible as itself. The summary format is unchanged: a summary taken before
+# these folders were left out differs at most once, which reports the
+# directory (a block), never hides a change.
 _FINGERPRINT_SKIP_RAW = tuple(
     b"/" + os.fsencode(name) + b"/" for name in sorted(_RUNTIME_DIRS | {".living"})
 )
 
 
-def _is_runtime_path(path: str) -> bool:
-    """Return True if ``path`` is, or lies inside, a host or Mycelium runtime folder."""
-    return any(part in _RUNTIME_DIRS for part in path.rstrip("/").split("/"))
-
-
 def _raw_inside(raw: bytes, markers: tuple[bytes, ...]) -> bool:
-    """True when a path from git's listing lies inside one of ``markers``."""
-    wrapped = b"/" + raw.rstrip(b"/") + b"/"
+    """True when a path from git's listing lies inside one of ``markers``.
+
+    As in ``_is_runtime_path``, only folders count: git lists an untracked
+    folder with a trailing slash, and a file's own name is never a folder.
+    """
+    folder = raw if raw.endswith(b"/") else raw.rpartition(b"/")[0] + b"/"
+    wrapped = b"/" + folder
     return any(marker in wrapped for marker in markers)
-
-
 def _parse_porcelain_records(payload: bytes) -> list[tuple[str, str, str | None]]:
     """Split ``git status --porcelain=v1 -z`` output into (status, path, previous)."""
     fields = payload.split(b"\0")
@@ -796,8 +807,7 @@ def _stream_untracked(
     return "ok" if returncode == 0 else "failed"
 
 
-# Format 3 leaves runtime and notes folders out of the fingerprint.
-_UNTRACKED_SUMMARY_FORMAT = 3
+_UNTRACKED_SUMMARY_FORMAT = 2
 _NAME_SUM_MODULUS = 1 << 128
 
 
@@ -1362,6 +1372,55 @@ def _session_anchors(session_dirs: Iterable[str] = ()) -> list[str]:
     return anchors
 
 
+def _true_case(path: Path) -> Path:
+    """``path`` with each component spelled as the folder lists it.
+
+    On a case-insensitive volume a host can report ``alpha/`` for the folder
+    git lists as ``Alpha/``; resolving keeps the reported spelling, so a
+    subproject would never match git's paths. An exact entry wins, so distinct
+    folders on a case-sensitive volume are never merged; a component with no
+    single case-insensitive match is kept as given.
+    """
+    current = Path(path.anchor)
+    for part in path.parts[1:]:
+        try:
+            names = os.listdir(current)
+        except OSError:
+            names = []
+        if part not in names:
+            matches = [name for name in names if name.casefold() == part.casefold()]
+            if len(matches) == 1:
+                part = matches[0]
+        current = current / part
+    return current
+
+
+def _session_scope_from_anchors(
+    repo_root: Path, session_dirs: Iterable[str] = ()
+) -> list[str]:
+    """The subprojects the session runs in now; empty means the repository.
+
+    The anchor is the folder the host reported (``--session-dir``), or the
+    hook's own folder when it reported none. ``CLAUDE_PROJECT_DIR`` names
+    where a session started, not where it runs now, so it is not used. Each
+    anchor contributes the deepest notes root on its path; an anchor in no
+    subproject leaves the whole repository in scope.
+    """
+    anchors = [d for d in session_dirs if d]
+    if not anchors:
+        try:
+            anchors = [os.getcwd()]
+        except OSError:
+            return []
+    roots: set[str] = set()
+    for anchor in anchors:
+        chain = discover_nested_living_roots(repo_root, anchors=[anchor])
+        if not chain:
+            return []
+        roots.update(_deepest(chain))
+    return list(_shallowest(roots))
+
+
 def discover_nested_living_roots(
     repo_root: Path,
     anchors: Iterable[str] | None = None,
@@ -1384,10 +1443,11 @@ def discover_nested_living_roots(
         root = repo_root.resolve(strict=True)
     except (OSError, RuntimeError):
         return []
+    root = _true_case(root)
     found: set[str] = set()
     for anchor in anchors:
         try:
-            current = Path(anchor).resolve(strict=True)
+            current = _true_case(Path(anchor).resolve(strict=True))
         except (OSError, RuntimeError, ValueError):
             continue
         if current != root and root not in current.parents:
@@ -1492,7 +1552,7 @@ def _session_scope_roots(baseline: dict[str, Any] | None) -> tuple[str, ...]:
 
 
 def _carried_scope(
-    previous: dict[str, Any] | None, roots: list[str]
+    previous: dict[str, Any] | None, current: list[str]
 ) -> list[str]:
     """The scope a new baseline records, given the one it follows.
 
@@ -1501,9 +1561,8 @@ def _carried_scope(
     unscoped, or now runs outside every subproject, stays unscoped; one that
     moves between subprojects covers each of them.
     """
-    current = _deepest(roots)
     if previous is None:
-        return list(current)
+        return list(_shallowest(current))
     before = _session_scope_roots(previous)
     if not before or not current:
         return []
@@ -1511,10 +1570,21 @@ def _carried_scope(
 
 
 def _in_scope(path: str, scope_roots: tuple[str, ...]) -> bool:
-    """True when no scope is set or ``path`` is a scope root or lies inside one."""
+    """True when no scope is set or ``path`` is a scope root or lies inside one.
+
+    Notes in the root's ``.living/`` or an enclosing project's also count:
+    Stop never treats them as work, but a turn that changed only notes must
+    still be seen, so the next turn's baseline moves past them and they cannot
+    excuse later work. A sibling project's notes are not the session's.
+    """
     if not scope_roots:
         return True
     normalized = path.rstrip("/")
+    parts = normalized.split("/")
+    if ".living" in parts:
+        owner = "/".join(parts[: parts.index(".living")])
+        if not owner or any(root.startswith(owner + "/") for root in scope_roots):
+            return True
     return any(normalized == root or normalized.startswith(root + "/") for root in scope_roots)
 
 
@@ -1557,7 +1627,9 @@ def build_snapshot(
         "overflow_dirs": overflow_dirs,
         "living_files": read_living_state(repo_root),
         **nested,
-        "scope_roots": _carried_scope(previous, nested["nested_living_roots"]),
+        "scope_roots": _carried_scope(
+            previous, _session_scope_from_anchors(repo_root, session_dirs)
+        ),
     }
 
 
@@ -1609,7 +1681,7 @@ def load_snapshot(path: Path | None) -> dict[str, Any] | None:
         return None
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):  # JSONDecodeError and UnicodeDecodeError
         return None
     if not isinstance(value, dict):
         return None
@@ -1774,8 +1846,13 @@ def collect_changes(
     exclude_prefixes: tuple[str, ...] = (".mycelium/",),
     legacy_reference_ns: int | None = None,
     failures: list[str] | None = None,
+    session_dirs: Iterable[str] = (),
 ) -> list[str]:
     """Return a sorted, de-duplicated list of session-local paths.
+
+    With ``session_dirs`` (the folder the session runs in now), the scope is
+    first widened to include it, as the next baseline will be: a turn that
+    moved to another subproject is judged on that one too.
 
     Under ``collect`` a failed git read raises GitFailed. With ``failures``
     given, each failed part (the worktree comparison, the commit history) is
@@ -1788,6 +1865,11 @@ def collect_changes(
     # the session's subproject (see ``_session_scope_roots``).
     activity = _activity_paths(repo_root, activity_file)
     scope_roots = _session_scope_roots(baseline)
+    session_dirs = [d for d in session_dirs if d]
+    if scope_roots and session_dirs:
+        scope_roots = tuple(
+            _carried_scope(baseline, _session_scope_from_anchors(repo_root, session_dirs))
+        )
     changed: set[str] = set(activity)
     # One comparator, so one content budget and one decision per path, for
     # both the worktree comparison and the commit history below.
@@ -1988,6 +2070,12 @@ def _build_parser() -> argparse.ArgumentParser:
     collect_parser.add_argument("--exclude", action="append", default=[])
     collect_parser.add_argument("--exclude-prefix", action="append", default=[])
     collect_parser.add_argument(
+        "--session-dir",
+        action="append",
+        default=[],
+        help="folder the session runs in now (repeatable); widens a subproject scope",
+    )
+    collect_parser.add_argument(
         "--require-baseline",
         action="store_true",
         help="exit 3 when the baseline cannot be read, instead of guessing from mtimes",
@@ -2060,6 +2148,7 @@ def main() -> int:
             exclude_prefixes=(".mycelium/", *args.exclude_prefix),
             legacy_reference_ns=legacy_reference_ns,
             failures=failures,
+            session_dirs=args.session_dir,
         )
     finally:
         _STRICT_GIT = False

@@ -113,6 +113,9 @@ mycelium_stop_reopen_for_shell_changes() {
   start_ts=$(head -1 "$state_dir/next-turn-start-ts.tmp" 2>/dev/null || true)
   collect_args=(collect --repo-root "$REPO_ROOT" --baseline "$carried" \
     --exclude-prefix ".living/log/" --exclude ".living/INDEX.md")
+  # The folder the session runs in now widens a subproject scope, so a turn
+  # that moved to another subproject is judged there too.
+  [[ -n "${SESSION_CWD:-}" ]] && collect_args+=(--session-dir "$SESSION_CWD")
   if [[ "$start_ts" =~ ^[0-9]{1,18}$ ]]; then
     collect_args+=(--start-ts "$start_ts")
   fi
@@ -1340,6 +1343,7 @@ if [[ "$ACTIVE_MARKER_VALID" == true ]]; then
     esac
     if [ -f "$SESSION_CHANGES_SCRIPT" ]; then
       _CHANGE_ARGS=(collect --repo-root "$LOG_REPO" --baseline "$SESSION_BASELINE_FILE" --activity-file "$ACTIVITY_FILE_CHECK")
+      [[ -n "${SESSION_CWD:-}" ]] && _CHANGE_ARGS+=(--session-dir "$SESSION_CWD")
       if [ -n "$START_TS" ] && [ "$START_TS" -gt 0 ] 2>/dev/null; then
         _CHANGE_ARGS+=(--start-ts "$START_TS")
       fi

@@ -330,3 +330,63 @@ def test_notes_only_turn_after_cd_does_not_narrow_a_root_session(tmp_path, host)
     stop3 = session.stop()
     assert _blocked(stop3), stop3.stdout
     assert "made.py" in stop3.stdout
+
+
+def _move(session: Session, folder: Path) -> None:
+    """The session now runs from ``folder`` (Claude's hook follows the cd)."""
+    session.folder = folder
+    if session.host == "claude":
+        session.hook_cwd = folder
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+@pytest.mark.parametrize("target", ["other", ""])
+def test_an_idle_move_widens_scope_before_later_work(tmp_path, host, in_folder, target):
+    repo = _repo(tmp_path)
+    session = Session(repo, host, in_folder, "idle-move")
+    session.start()
+    assert not _blocked(session.stop())
+
+    # An idle turn after moving to another subproject (or the root).
+    _move(session, repo / target if target else repo)
+    assert not _blocked(session.stop())
+
+    # A later shell-only write there is this session's work.
+    made = (repo / target / "made.py") if target else (repo / "made.py")
+    made.write_text("y = 1\n")
+    stop = session.stop()
+    assert _blocked(stop), stop.stdout
+    assert "made.py" in stop.stdout
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+def test_a_root_notes_only_turn_cannot_excuse_later_subproject_work(
+    tmp_path, host, in_folder
+):
+    session = Session(_repo(tmp_path), host, in_folder, "root-notes-sub")
+    session.start()
+    assert not _blocked(_working_turn(session, "turn one"))
+
+    # Turn 2 writes only a note in the repository root's .living/.
+    _note(session.repo / ".living", "turn two")
+    assert not _blocked(session.stop())
+    time.sleep(1.1)
+
+    # Turn 3: a shell-only edit in sub/ owes its own reflection.
+    (session.folder / "work.py").write_text("x = 99\n")
+    stop = session.stop()
+    assert _blocked(stop), stop.stdout
+    assert "work.py" in stop.stdout
+
+
+def test_codex_session_folder_spelled_differently_still_scopes_its_work(tmp_path):
+    repo = _repo(tmp_path)
+    if not (repo / "SUB").exists():
+        pytest.skip("needs a case-insensitive volume")
+    session = Session(repo, "codex", False, "case-alias")
+    session.folder = repo / "SUB"  # as the host reported it
+    session.start()
+    (repo / "sub" / "work.py").write_text("x = 5\n")
+    stop = session.stop()
+    assert _blocked(stop), stop.stdout
+    assert "work.py" in stop.stdout

@@ -143,3 +143,27 @@ def test_notes_only_after_an_idle_move_are_accepted(tmp_path, host, in_folder):
     assert not _blocked(stop), stop.stdout
     assert not (worktree / ".mycelium" / "run" / host / SID
                 / "active-session-log.tmp").exists()
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+def test_a_move_into_a_worktree_subproject_keeps_a_root_session_unscoped(
+    tmp_path, host, in_folder
+):
+    main, worktree = _checkouts(tmp_path)
+    start = _run(host, "mycelium-health.sh", main,
+                 {"cwd": str(main), "session_id": SID,
+                  "source": "startup", "hook_event_name": "SessionStart"})
+    assert start.returncode == 0, start.stderr
+
+    # The session moves into the linked worktree's sub/ and ends an idle turn.
+    sub = worktree / "sub"
+    proc_cwd = sub if in_folder else worktree
+    payload = {"cwd": str(sub), "session_id": SID}
+    idle = _stop(host, proc_cwd, payload, active=False)
+    assert not _blocked(idle), idle.stdout
+
+    # A shell-only write outside sub/ is still this root session's work.
+    (worktree / "new_work.py").write_text("z = 1\n")
+    stop = _stop(host, proc_cwd, payload, active=False)
+    assert _blocked(stop), stop.stdout
+    assert "new_work.py" in stop.stdout

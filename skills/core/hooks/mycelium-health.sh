@@ -662,9 +662,15 @@ LOG_EOF
       && mv -f "$CARRIED_BASELINE_FILE" "$SESSION_BASELINE_FILE" 2>/dev/null; then
       :
     elif [ -f "$SESSION_CHANGES_SCRIPT" ]; then
-      # A resumed or compacted session keeps the subproject scope it had.
+      # A resumed or compacted session keeps the subproject scope it had, and
+      # so does one that moved here from another checkout (its baseline there
+      # was left in moved-scope-baseline.json when the transaction moved).
       PREVIOUS_BASELINE_ARGS=()
-      if [[ "$SOURCE" != "startup" && -f "$SESSION_BASELINE_FILE" \
+      MOVED_SCOPE_FILE="$STATE_DIR/moved-scope-baseline.json"
+      if [[ "$SOURCE" != "startup" && -f "$MOVED_SCOPE_FILE" \
+        && ! -L "$MOVED_SCOPE_FILE" ]]; then
+        PREVIOUS_BASELINE_ARGS=(--previous-baseline "$MOVED_SCOPE_FILE")
+      elif [[ "$SOURCE" != "startup" && -f "$SESSION_BASELINE_FILE" \
         && ! -L "$SESSION_BASELINE_FILE" ]]; then
         # Read before the new snapshot atomically replaces it.
         PREVIOUS_BASELINE_ARGS=(--previous-baseline "$SESSION_BASELINE_FILE")
@@ -676,6 +682,7 @@ LOG_EOF
         --output "$SESSION_BASELINE_FILE" >/dev/null 2>&1 \
         || rm -f "$SESSION_BASELINE_FILE"
     fi
+    rm -f "$STATE_DIR/moved-scope-baseline.json" 2>/dev/null || true
   fi
 fi
 

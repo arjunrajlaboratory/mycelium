@@ -1168,6 +1168,16 @@ mycelium__take_moved_from() {
       # A post-tool hook that timed out on the session lock records its event
       # outside that lock; look once more just before anything moves.
       mycelium__moved_evidence "$run" && break
+      # The session's subproject scope moves with it: this checkout's first
+      # baseline follows that one, so a move can never narrow the scope.
+      if [[ -f "$run/session-file-baseline.json" \
+        && ! -L "$run/session-file-baseline.json" ]]; then
+        cp "$run/session-file-baseline.json" "$STATE_DIR/moved-scope-baseline.json.tmp" \
+          2>/dev/null \
+          && mv -f "$STATE_DIR/moved-scope-baseline.json.tmp" \
+            "$STATE_DIR/moved-scope-baseline.json" 2>/dev/null \
+          || { rm -f "$STATE_DIR/moved-scope-baseline.json.tmp"; break; }
+      fi
       if [[ -n "$carried" ]]; then
         printf '%s' "$carried" >> "$STATE_DIR/moved-checkout-changes.tmp" \
           2>/dev/null || break

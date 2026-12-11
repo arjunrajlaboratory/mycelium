@@ -530,3 +530,67 @@ def test_staged_move_into_a_runtime_folder_still_counts(tmp_path: Path) -> None:
     baseline = sfc.build_snapshot(repo)
     _git(repo, "mv", "docs/x.md", ".claude/x.md")
     assert sfc.collect_changes(repo, baseline) == ["docs/x.md"]
+
+
+def test_unreadable_bytes_in_a_previous_baseline_mean_unscoped(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    state = tmp_path / "state"
+    state.mkdir()
+    _cli_snapshot(repo, repo / "sub", state / "sub.json")
+    data = (state / "sub.json").read_bytes()
+    (state / "sub.json").write_bytes(data[:20] + b"\xff" + data[20:])
+    assert sfc.load_snapshot(state / "sub.json") is None
+    after = _cli_snapshot(repo, repo / "sub", state / "next.json", state / "sub.json")
+    assert after["scope_roots"] == []
+
+
+def test_scope_follows_the_reported_folder_not_the_start_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Claude Code keeps CLAUDE_PROJECT_DIR at the folder the session started
+    # in; a session now running from the root covers the whole repository.
+    repo = _repo(tmp_path)
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(repo / "sub"))
+    monkeypatch.chdir(repo / "sub")
+    previous = sfc.build_snapshot(repo, [str(repo / "sub")])
+    assert previous["scope_roots"] == ["sub"]
+    after = sfc.build_snapshot(repo, [str(repo)], previous)
+    assert after["scope_roots"] == []
+    assert sfc._session_scope_from_anchors(repo, [str(repo)]) == []
+
+
+def test_collect_widens_scope_to_the_folder_the_session_runs_in_now(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _repo(tmp_path)
+    monkeypatch.chdir(repo / "sub")
+    baseline = sfc.build_snapshot(repo, [str(repo / "sub")])
+    assert baseline["scope_roots"] == ["sub"]
+    (repo / "other" / "made.py").write_text("y = 1\n")
+    assert sfc.collect_changes(repo, baseline) == []
+    assert sfc.collect_changes(
+        repo, baseline, session_dirs=[str(repo / "other")]
+    ) == ["other/made.py"]
+    (repo / "top.py").write_text("t = 1\n")
+    assert sfc.collect_changes(repo, baseline, session_dirs=[str(repo)]) == [
+        "other/made.py", "top.py"
+    ]
+
+
+def test_root_notes_count_for_a_subproject_session_but_sibling_notes_do_not(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _repo(tmp_path)
+    monkeypatch.chdir(repo / "sub")
+    baseline = sfc.build_snapshot(repo, [str(repo / "sub")])
+    _append(repo / ".living" / "learnings.md")
+    _append(repo / "other" / ".living" / "learnings.md")
+    assert sfc.collect_changes(repo, baseline) == [".living/learnings.md"]
+
+
+def test_scope_uses_the_folder_spelling_git_reports(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    if not (repo / "SUB").exists():
+        pytest.skip("needs a case-insensitive volume")
+    assert sfc._session_scope_from_anchors(repo, [str(repo / "SUB")]) == ["sub"]
+    assert sfc.discover_nested_living_roots(repo, anchors=[str(repo / "SUB")]) == ["sub"]

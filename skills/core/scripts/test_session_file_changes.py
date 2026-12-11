@@ -1042,3 +1042,10 @@ def test_tracked_and_edited_runtime_files_are_not_project_changes(tmp_path: Path
     (repo / "sub" / "claude").mkdir()
     (repo / "sub" / "claude" / "notes.txt").write_text("x\n")
     assert collect_changes(repo, baseline, activity_file=activity) == ["sub/claude/notes.txt"]
+
+    # So is a regular file whose own name matches one, tracked or not.
+    (repo / "src").mkdir()
+    (repo / "src" / ".codex").write_text("profile\n")
+    assert collect_changes(repo, baseline, activity_file=activity) == [
+        "src/.codex", "sub/claude/notes.txt"
+    ]
