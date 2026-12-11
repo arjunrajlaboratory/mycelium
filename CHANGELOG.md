@@ -9,6 +9,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Independent sub-agents for substantive scoped reviews & Antigravity
+  `invoke_subagent` wiring (`skills/review/SKILL.md`, `synthesis.md`,
+  `tools/antigravity.py`, `claim_ledger.py`, `claim-ledger.md`).**
+  - Substantive scoped reviews (`--focus` covering any unreviewed claim or
+    code/table changes) now default to dispatching independent specialist
+    sub-agents instead of running in-line in the authoring session, reserving the
+    in-line shortcut for small targeted verification re-reviews, explicit
+    `--inline`, or hosts without sub-agent tools.
+  - Replaced Claude-specific `Agent` wording in `skills/review/SKILL.md` with
+    host-neutral native sub-agent dispatch and updated `APP_GUIDANCE`,
+    `CLI_GUIDANCE`, and `MARKETPLACE_GUIDANCE` in `tools/antigravity.py` to map
+    review specialists to `invoke_subagent` (`TypeName: "self"` read-only for
+    `results-and-claims`, `TypeName: "research"` for read-only checklists,
+    `Model: "inherit"` / `"flash"` when advertised with fallback to omitting
+    `Model`, and the `browser` non-substitution guard).
+  - `claim_ledger.py ingest-review --full` now requires a positive sub-agent
+    dispatch count (`<N> specialists in <K> sub-agents` with `K >= 1`) and
+    rejects voluntary `in-line` or zero-subagent reports unless `**Sub-agents
+    run**:` includes a canonical affirmative fallback clause (such as
+    `sub-agents are unavailable on this host` or `agent thread limit reached`),
+    while allowing negated inline phrases such as `(none in-line)`.
+    `ingest-review` pins `dispatched_subagents`, `covered_claims`,
+    `non_prose_hashes` (including embedded Markdown results tables in anchored
+    report sections), and finding `review_hash` digests, and `plan-review`
+    reports `unreviewed_dirty_claims` and `recommended_dispatch` (`subagents`
+    vs. `verification_re_review`), requiring positive proof of a prior verified
+    independent sub-agent review covering each dirty claim at its current
+    non-prose evidence hash before recommending a verification shortcut.
 - **The post-action directive states facts and a completion criterion
   instead of a ten-step procedure.** After the first analysis run of a work
   cycle, the agent used to get "MYCELIUM POST-ACTION PROTOCOL — MANDATORY
