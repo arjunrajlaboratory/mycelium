@@ -1575,7 +1575,7 @@ the folder's own metadata instead, and the documentation says what that
 misses.
 
 **Regression evidence:** For a folder just past the cap, overwrite in place
-(moving the mtime explicitly) the first, a middle, the last-inside-the-cap
+(changing its size, so no timestamp is relied on) the first, a middle, the last-inside-the-cap
 and the first-past-the-cap file, and assert each is reported. Repeat with an
 entry that sorts first and pushes a file past the cap, with notes and
 project files past the cap separately (notes reported as notes, project

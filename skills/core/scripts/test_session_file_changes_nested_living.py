@@ -676,14 +676,14 @@ def test_a_note_edited_anywhere_in_a_capped_notes_folder_is_seen(
     baseline = sfc.build_snapshot(repo, [str(repo / "sub")])
     assert "sub/.living/findings/" in baseline["overflow_dirs"]
     assert _collect(repo, baseline) == []
-    _touch_later(findings / "010.md", "# finding, revised\n")
+    (findings / "010.md").write_text("# finding, revised\n")
     seen = _collect(repo, baseline)
     # Seen, and as notes: every reported path lies inside the notes folder.
     assert seen and all(path.startswith("sub/.living/") for path in seen)
     # The turn's next baseline holds the note edit, so it cannot stand in for
     # notes on a later turn's tracked edit.
     carried = sfc.build_snapshot(repo, [str(repo / "sub")])
-    _touch_later(repo / "sub" / "work.py", "x = 2\n")
+    (repo / "sub" / "work.py").write_text("x = 20\n")
     assert _collect(repo, carried) == ["sub/work.py"]
 
 
@@ -703,7 +703,7 @@ def test_a_project_file_past_the_cap_beside_notes_is_work(
     baseline = sfc.build_snapshot(repo, [str(repo)])
     assert "lab/" in baseline["overflow_dirs"]
     assert _collect(repo, baseline) == []
-    _touch_later(lab / ".living" / "log" / "7.md", "n, revised\n")
+    (lab / ".living" / "log" / "7.md").write_text("n, revised\n")
     assert _collect(repo, baseline) == ["lab/.living/"]
-    _touch_later(lab / "f7.txt", "y\n")
+    (lab / "f7.txt").write_text("yy\n")
     assert _collect(repo, baseline) == ["lab/"]

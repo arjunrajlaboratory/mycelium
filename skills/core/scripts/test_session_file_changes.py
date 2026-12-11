@@ -1090,10 +1090,10 @@ def test_tracked_and_edited_runtime_files_are_not_project_changes(tmp_path: Path
 
 
 def _overwrite_later(path: Path, text: str) -> None:
-    """Rewrite ``path`` in place and move its mtime, so the edit is visible."""
-    before = path.lstat().st_mtime_ns
+    """Rewrite ``path`` in place with text of another size, so the edit is
+    visible in its metadata whatever the filesystem's timestamp resolution."""
+    assert len(text.encode()) != path.lstat().st_size
     path.write_text(text)
-    os.utime(path, ns=(before + 5_000_000_000, before + 5_000_000_000))
 
 
 @pytest.mark.parametrize("edited", ["000.py", "005.py", "009.py", "010.py"])
@@ -1112,7 +1112,7 @@ def test_an_in_place_edit_anywhere_in_a_capped_dir_is_seen(
     baseline = build_snapshot(repo)
     assert list(baseline["overflow_dirs"]) == ["big/"]
     assert collect_changes(repo, baseline) == []
-    _overwrite_later(big / edited, "x = 2\n")
+    _overwrite_later(big / edited, "x = 20\n")
     assert collect_changes(repo, baseline) == ["big/"]
     # The next baseline holds the edit, so a stable folder stops reporting.
     assert collect_changes(repo, build_snapshot(repo)) == []
@@ -1135,7 +1135,7 @@ def test_a_link_that_caps_a_dir_hides_no_edit(
     baseline = build_snapshot(repo)
     assert list(baseline["overflow_dirs"]) == ["big/"]
     assert collect_changes(repo, baseline) == []
-    _overwrite_later(big / "009.py", "x = 2\n")
+    _overwrite_later(big / "009.py", "x = 20\n")
     assert collect_changes(repo, baseline) == ["big/"]
 
 
@@ -1155,7 +1155,7 @@ def test_an_in_place_edit_anywhere_in_capped_loose_files_is_seen(
     baseline = build_snapshot(repo)
     assert baseline["overflow_dirs"]["src/"]["kind"] == "loose_dir"
     assert collect_changes(repo, baseline) == []
-    _overwrite_later(src / "010.py", "x = 2\n")
+    _overwrite_later(src / "010.py", "x = 20\n")
     assert collect_changes(repo, baseline) == ["src/"]
     assert collect_changes(repo, build_snapshot(repo)) == []
 
