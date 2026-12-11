@@ -3751,33 +3751,34 @@ def _check_full_review_eligibility(
             "incomplete_full_review:missing_scope_header "
             "(report header must declare an unscoped '**Scope**: ...' line to record --full)"
         )
-    if _SCOPED_SCOPE_RE.search(meta.scope):
+    scope_text = meta.scope.replace("**", "")
+    if _SCOPED_SCOPE_RE.search(scope_text):
         return (
             "incomplete_full_review:report_scope_is_scoped "
             "(rerun ingest-review without --full for scoped/focused passes)"
         )
-    if _DIFF_SCOPE_RE.search(meta.scope):
+    if _DIFF_SCOPE_RE.search(scope_text):
         return (
             "incomplete_full_review:incremental_diff_scope "
             "(diff/commit/PR/working-tree reviews do not certify a full whole-analysis pass; "
             "rerun ingest-review without --full)"
         )
-    covers_whole_repo = bool(_WHOLE_REPO_SCOPE_RE.search(meta.scope))
-    covers_whole_analysis = bool(_WHOLE_ANALYSIS_SCOPE_RE.search(meta.scope))
+    covers_whole_repo = bool(_WHOLE_REPO_SCOPE_RE.search(scope_text))
+    covers_whole_analysis = bool(_WHOLE_ANALYSIS_SCOPE_RE.search(scope_text))
     target = ledger_analysis.strip()
     if target:
         target_rx = re.sub(r"[-_]+", "[-_]", re.escape(target))
         names_target = bool(
             re.search(
                 rf"(?:(?<![A-Za-z0-9_/-])|\banalysis/){target_rx}(?:/(?![A-Za-z0-9_.-]))?(?![A-Za-z0-9_/-])",
-                meta.scope,
+                scope_text,
                 re.IGNORECASE,
             )
         )
         explicit_analysis_path = bool(
             re.search(
                 rf"(?<![A-Za-z0-9_/-])analysis/{target_rx}(?:/(?![A-Za-z0-9_.-]))?(?![A-Za-z0-9_/-])",
-                meta.scope,
+                scope_text,
                 re.IGNORECASE,
             )
         )
@@ -3797,14 +3798,15 @@ def _check_full_review_eligibility(
             "incomplete_full_review:missing_subagents_header "
             "(report header must declare '**Sub-agents run**: <N> specialists ...' to record --full)"
         )
-    if _SCOPED_SUBAGENTS_RE.search(meta.subagents_run):
+    subagents_text = meta.subagents_run.replace("**", "")
+    if _SCOPED_SUBAGENTS_RE.search(subagents_text):
         return (
             "incomplete_full_review:subagents_header_marks_scoped_review "
             "(rerun ingest-review without --full for scoped/targeted passes)"
         )
-    bio_na = bool(_DOC_BIO_NA_SKIP_RE.search(meta.subagents_run))
-    emp_na = meta.empirical_finding_count == 0 and bool(_DOC_EMP_NA_SKIP_RE.search(meta.subagents_run))
-    stripped_skips = _ZERO_SKIP_PHRASE_RE.sub("", meta.subagents_run)
+    bio_na = bool(_DOC_BIO_NA_SKIP_RE.search(subagents_text))
+    emp_na = meta.empirical_finding_count == 0 and bool(_DOC_EMP_NA_SKIP_RE.search(subagents_text))
+    stripped_skips = _ZERO_SKIP_PHRASE_RE.sub("", subagents_text)
     stripped_skips = _DOC_BIO_NA_SKIP_RE.sub("", stripped_skips)
     if emp_na:
         stripped_skips = _DOC_EMP_NA_SKIP_RE.sub("", stripped_skips)
@@ -3816,7 +3818,7 @@ def _check_full_review_eligibility(
     required = 7 if (meta.has_empirical_category and not emp_na) else 6
     if bio_na:
         required -= 1
-    m_cnt = _SPECIALIST_COUNT_RE.search(meta.subagents_run)
+    m_cnt = _SPECIALIST_COUNT_RE.search(subagents_text)
     if not m_cnt:
         return (
             f"incomplete_full_review:unverified_specialist_coverage "
@@ -4385,19 +4387,11 @@ def _iter_metadata_fields(
             # In finding bodies, only allowlisted ledger tags (**Claims**, **Blocking**, **Type**)
             # may start a metadata line — preventing evidence tables or prose fields
             # (e.g. '**Previous review**: F4 | **Claims**: C3') from matching — while permitting
-            # non-prose sibling metadata fields (e.g. '**Confidence**: high') in pipe/semicolon strips.
+            # sibling metadata fields (e.g. '**Confidence**: high', '**Note**: checked') in strips.
             if not _LEDGER_TAG_PREFIX_RE.match(body_line):
                 continue
             strip_part_re = _META_TAG_PREFIX_RE
             allow_strip = True
-
-        def _is_valid_strip_segment(seg: str) -> bool:
-            m_seg = strip_part_re.match(seg)
-            if not m_seg:
-                return False
-            if include_header_fields:
-                return True
-            return " ".join(m_seg.group(1).lower().split()) not in _PROSE_FIELD_KEYS
 
         raw_pipe = _split_unquoted(body_line, frozenset({"|"}), masked_spans=body_spans)
         non_empty_pipe = [p.strip() for p in raw_pipe if p.strip()]
@@ -4406,13 +4400,13 @@ def _iter_metadata_fields(
         if (
             allow_strip
             and len(non_empty_pipe) > 1
-            and all(_is_valid_strip_segment(p) for p in non_empty_pipe)
+            and all(strip_part_re.match(p) for p in non_empty_pipe)
         ):
             segments = non_empty_pipe
         elif (
             allow_strip
             and len(non_empty_semi) > 1
-            and all(_is_valid_strip_segment(p) for p in non_empty_semi)
+            and all(strip_part_re.match(p) for p in non_empty_semi)
         ):
             segments = non_empty_semi
         else:

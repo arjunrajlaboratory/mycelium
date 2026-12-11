@@ -5122,7 +5122,26 @@ def test_codex_r3_block_boundaries_indented_code_scope_strip_backtick_comma_and_
     sum18_r10 = cl.ingest_review(ledger18, rev18_list_hdg, repo18, clear_claims=["C1", "C2"])
     assert sum18_r10["cleared_claims"] == []
 
-    # Even if a prose field prevents strip splitting on a Minor, unknown tokens in Claims fail closed.
+    # Bold **Focus**: bullet rejects --full, bold **Skipped**: none preserves --full,
+    # and **Blocking:** no | **Note:** checked | **Claims:** C999 still catches unknown C999.
+    rev18_bold_focus = _write(
+        repo18 / ".living" / "outputs" / "reviews" / "r10_bold_focus.md",
+        _valid_review(snapshot=snap18).replace(
+            "**Scope**: Whole repository",
+            "**Scope**: Whole repository\n  - **Focus**: C1 only",
+        ),
+    )
+    assert cl.ingest_review(ledger18, rev18_bold_focus, repo18, is_full_review=True)["full_review_recorded"] is False
+
+    rev18_bold_skip_none = _write(
+        repo18 / ".living" / "outputs" / "reviews" / "r10_bold_skip_none.md",
+        _valid_review(snapshot=snap18).replace(
+            "**Sub-agents run**: 7 specialists in 5 sub-agents",
+            "**Sub-agents run**: 7 specialists in 5 sub-agents\n  - **Skipped**: none",
+        ),
+    )
+    assert cl.ingest_review(ledger18, rev18_bold_skip_none, repo18, is_full_review=True)["full_review_recorded"] is True
+
     rev18_prose_strip = _write(
         repo18 / ".living" / "outputs" / "reviews" / "r10_prose_strip.md",
         _valid_review(
@@ -5130,8 +5149,8 @@ def test_codex_r3_block_boundaries_indented_code_scope_strip_backtick_comma_and_
             findings_body=(
                 "### Code quality\n"
                 "#### Minor\n"
-                "##### F1. Prose sibling in Claims strip fails closed\n"
-                "**Claims:** C1 | **Note:** checked | **Blocking:** yes\n"
+                "##### F1. Unknown claim after Note sibling still fails closed\n"
+                "**Blocking:** no | **Note:** checked | **Claims:** C999\n"
             ),
             tally_overrides={"Code quality": (0, 1)},
         ),
