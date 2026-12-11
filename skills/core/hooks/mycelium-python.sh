@@ -14,8 +14,9 @@
 # search stops after MYCELIUM__PYTHON_SEARCH_SECONDS (default 10) and then fails
 # exactly as when nothing is found. Both knobs are internal (tests shrink them)
 # and accept whole seconds from 1 to 99; any other value means the default.
-# Known limit: a process stuck in uninterruptible I/O (a hard-mounted dead
+# Known limit: a stat or exec stuck in uninterruptible I/O (a hard-mounted dead
 # network share) ignores SIGKILL, so no shell-level bound can end that probe.
+# If no system sleep exists, probes run unbounded, as they did before.
 
 mycelium__is_safe_abs_path() {
   local candidate="$1"
@@ -43,14 +44,37 @@ mycelium__limit_seconds() {
 # still fires if the caller is killed first (the PreToolUse wrapper's watchdog
 # SIGKILLs its own group, which no longer contains the candidate). Once the
 # candidate exits, the group is killed so the watchdog and any leftover child go
-# with it. The function body is a subshell, so set -m never leaks to the caller.
+# with it. The function body is a subshell, so set -m and cd never leak.
+#
+# The group is a background group, so when the hook has a controlling terminal
+# a member that touches it would stop the whole group, watchdog included. The
+# group therefore ignores TTIN, TTOU and TSTP before anything is forked: the
+# candidate inherits that through exec, so a terminal read fails (EIO) instead
+# of stopping. The timer is a system sleep, never one found through a relative
+# PATH entry. Known limit: a helper that leaves the group (setsid) while
+# holding stdout keeps the probe waiting until it exits.
 mycelium__run_bounded_probe() (
   candidate="$1"
   limit="$2"
+  cd / || exit 1
+  timer=""
+  if [[ -x /bin/sleep ]]; then
+    timer=/bin/sleep
+  elif [[ -x /usr/bin/sleep ]]; then
+    timer=/usr/bin/sleep
+  else
+    timer="$(command -v sleep 2>/dev/null)" || timer=""
+    case "$timer" in
+      /*) ;;
+      *) timer="" ;;
+    esac
+  fi
   set -m
   (
-    ( PATH="${PATH:-}:/usr/bin:/bin" sleep "$limit" && kill -KILL 0 ) </dev/null >/dev/null 2>&1 &
-    cd / || exit 1
+    trap '' TTIN TTOU TSTP
+    if [[ -n "$timer" ]]; then
+      ( "$timer" "$limit" && kill -KILL 0 ) </dev/null >/dev/null 2>&1 &
+    fi
     exec "$candidate" -I -S -c 'import sys; sys.exit(1) if sys.version_info < (3, 11) else print(sys.executable)' </dev/null 2>/dev/null
   ) &
   pid=$!

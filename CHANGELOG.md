@@ -569,8 +569,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   search stops after about 10 seconds and then fails as before when nothing is
   found: a stderr line and a non-zero exit, so the hooks keep their fail-open
   output. `MYCELIUM_PYTHON` gets the same per-probe limit and still never falls
-  back to another interpreter. Probes no longer read the hook's stdin. The
-  limits work on macOS `/bin/bash` 3.2 with no `timeout` binary.
+  back to another interpreter. Probes no longer read the hook's stdin, and a
+  candidate that touches the terminal fails instead of stopping the hook. The
+  limits use a system `sleep`, never one found through `PATH`, and work on
+  macOS `/bin/bash` 3.2 with no `timeout` binary.
 
 - **Stop no longer blocks forever when `.living/` is not updated.** Only a
   `.living/` update lifted the ".living/ not updated" block, so an agent the

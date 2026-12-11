@@ -33,7 +33,18 @@ something new and durable, add it here in the same PR.
   pipe open. A watchdog outside the group dies with its caller when the
   PreToolUse wrapper SIGKILLs its group, leaving the child running forever.
   Wrap `wait` in `{ wait "$pid"; } 2>/dev/null`, or bash prints `Killed: 9`.
-  See `mycelium__run_bounded_probe` in `skills/core/hooks/mycelium-python.sh`.
+  The new group is a background group: if the hook has a controlling
+  terminal and any member touches it, SIGTTIN/SIGTTOU stops the whole group,
+  watchdog included, and `wait` never returns. Run `trap '' TTIN TTOU TSTP`
+  in the group before forking anything (the child inherits the ignore
+  through `exec`, so a terminal read fails with EIO). Use a system timer
+  (`/bin/sleep`, `/usr/bin/sleep`), never `sleep` from PATH: a relative PATH
+  entry runs a project file, and a timer that returns at once kills a valid
+  child. Test the terminal case under `pty.fork()`. See
+  `mycelium__run_bounded_probe` in `skills/core/hooks/mycelium-python.sh`.
+- An endpoint scanner can hold a newly created executable for most of a
+  second on its first exec, and longer under load. A timing test with a fake
+  interpreter should run the fake once before the timed call.
 - Bash 3.2 and 5 disagree on an escaped quote in a double-quoted pattern
   replacement: `"${v//x/\'}"` gives `\'` on 3.2 and `'` on 5. Put the
   replacement in a variable (`q="'"; "${v//x/$q}"`), and run any new
