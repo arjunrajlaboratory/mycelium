@@ -554,8 +554,6 @@ def test_every_notes_folder_counts_so_a_notes_only_turn_is_seen(
 
 def test_scope_uses_the_folder_spelling_git_reports(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
-    if not (repo / "SUB").exists():
-        pytest.skip("needs a case-insensitive volume")
     # The host reports SUB/; git lists sub/. Matching is case-insensitive, so
     # the session's own work still counts and a sibling's still does not.
     baseline = sfc.build_snapshot(repo)
