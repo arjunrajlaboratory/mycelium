@@ -21,6 +21,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent))
 import session_file_changes as sfc  # noqa: E402
 
+pytestmark = pytest.mark.platform
+
 HELPER = Path(__file__).parent / "session_file_changes.py"
 
 
@@ -601,13 +603,16 @@ def test_a_capped_folder_holding_an_accepted_notes_folder_is_seen(
     assert _collect_scoped(repo, baseline, ("sub",)) == ["oldproj/.living/"]
 
 
-def test_a_notes_folder_in_another_spelling_counts_in_scope():
+def test_a_notes_folder_in_another_spelling_is_seen_outside_the_scope():
     # On a case-insensitive volume Git may track the notes folder as
     # ``.Living``; a notes-only turn there must still move the baseline.
-    assert sfc._in_scope(".Living/learnings.md", ("sub",))
-    assert sfc._in_scope("other/.LIVING/decisions.md", ("sub",))
-    assert not sfc._in_scope("other/.Living", ("sub",))
-    assert not sfc._in_scope("other/x.py", ("sub",))
+    assert sfc._seen(".Living/learnings.md", ("sub",))
+    assert sfc._seen("other/.LIVING/decisions.md", ("sub",))
+    assert not sfc._seen("other/.Living", ("sub",))
+    assert not sfc._seen("other/x.py", ("sub",))
+    # Being notes does not put a path in the scope: the other end of a move
+    # is judged by where it lies.
+    assert not sfc._in_scope("other/.living/decisions.md", ("sub",))
 
 
 def _touch_later(path: Path, text: str) -> None:

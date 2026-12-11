@@ -604,3 +604,184 @@ def test_notes_tracked_as_dot_living_capitalised_are_never_work(tmp_path, host, 
     # A sibling's notes edit is notes, not this session's work.
     _note(repo / "other" / ".living", "sibling note")
     assert not _blocked(session.stop())
+
+
+# --- one classifier for notes, runtime and project paths --------------------
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+        check=True, capture_output=True,
+    )
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+@pytest.mark.parametrize("scope", ["sub", "root"])
+@pytest.mark.parametrize("idle_stop_first", [False, True])
+def test_a_staged_move_into_notes_still_owes_a_reflection(
+    tmp_path, host, in_folder, scope, idle_stop_first
+):
+    # The file left the project; only its new path is notes.
+    repo, session = _scoped_session(tmp_path, host, in_folder, scope)
+    (repo / "analysis-plan.md").write_text("plan\n")
+    _git(repo, "add", "analysis-plan.md")
+    _git(repo, "commit", "-q", "-m", "plan")
+    session.start()
+    if idle_stop_first:
+        assert not _blocked(session.stop())
+
+    _git(repo, "mv", "analysis-plan.md", "sub/.living/analysis-plan.md")
+    stop = session.stop()
+
+    assert _blocked(stop), stop.stdout
+    assert "analysis-plan.md" in json.loads(stop.stdout)["reason"]
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+@pytest.mark.parametrize("idle_stop_first", [False, True])
+def test_a_move_out_of_a_siblings_notes_is_not_this_sessions_work(
+    tmp_path, host, in_folder, idle_stop_first
+):
+    repo = _repo(tmp_path)
+    session = Session(repo, host, in_folder, "sub-session")
+    session.start()
+    if idle_stop_first:
+        assert not _blocked(session.stop())
+
+    _git(repo, "mv", "other/.living/decisions.md", "other/decisions.md")
+    stop = session.stop()
+
+    assert not _blocked(stop), stop.stdout
+
+
+def _log_names(repo: Path) -> list[str]:
+    return sorted(p.name for p in (repo / ".living" / "log").iterdir())
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+def test_an_idle_session_is_not_credited_with_a_siblings_notes(
+    tmp_path, host, in_folder
+):
+    # Compared with the same idle session and no sibling: Stop must leave the
+    # same files, with no registry row or handoff for work it did not do.
+    for name in ("quiet", "busy"):
+        (tmp_path / name).mkdir()
+    quiet = Session(_repo(tmp_path / "quiet"), host, in_folder, "idle-session")
+    quiet.start()
+    assert quiet.stop().stdout == ""
+    repo = _repo(tmp_path / "busy")
+    session = Session(repo, host, in_folder, "idle-session")
+    session.start()
+
+    _note(repo / "other" / ".living", "a sibling session's lesson")
+    stop = session.stop()
+
+    assert stop.stdout == "", stop.stdout
+    assert _log_names(repo) == _log_names(quiet.repo)
+    registry = repo / ".living" / "log" / "LOG_REGISTRY.md"
+    if registry.exists():
+        assert "idle-session" not in registry.read_text()
+        assert "other/.living" not in registry.read_text()
+    assert not (session.run_dir / "active-session-log.tmp").exists()
+    # The sibling's note is still behind the next turn's baseline.
+    assert not _blocked(session.stop())
+    _shell_edit_blocks(session, repo)
+
+
+def _tracker_edit(session: Session, *paths: Path):
+    if len(paths) == 1 and session.host == "claude":
+        tool_input = {"file_path": str(paths[0])}
+        tool = "Edit"
+    else:
+        patch = "*** Begin Patch\n" + "".join(
+            f"*** Update File: {path}\n@@\n+x\n" for path in paths
+        ) + "*** End Patch\n"
+        tool_input = {"command": patch}
+        tool = "apply_patch"
+    result = session.run(
+        "mycelium-activity-tracker.sh",
+        {"tool_name": tool, "hook_event_name": "PostToolUse",
+         "tool_input": tool_input, "tool_response": {"exit_code": 0}},
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+def test_an_edit_inside_a_notes_folder_in_any_spelling_is_not_tracked_as_work(
+    tmp_path, host, in_folder
+):
+    repo = _repo(tmp_path)
+    session = Session(repo, host, in_folder, "sub-session")
+    session.start()
+    capital = repo / "sub" / ".Living"
+    capital.mkdir(exist_ok=True)
+    (capital / "learnings.md").write_text("# learnings\n\n### a lesson\n- noted\n")
+    (repo / "sub" / ".mycelium").mkdir(exist_ok=True)
+    (repo / "sub" / ".mycelium" / "state.json").write_text("{}\n")
+
+    _tracker_edit(session, capital / "learnings.md")
+    _tracker_edit(session, repo / "sub" / ".mycelium" / "state.json")
+
+    activity = session.run_dir / "mycelium-session-activity.tmp"
+    assert not activity.exists() or activity.read_text() == "", activity.read_text()
+    assert not (session.run_dir / "mycelium-reminded.tmp").exists()
+
+
+def _capital_notes_repo(tmp_path: Path) -> Path:
+    """A repository whose root notes folder is tracked as ``.Living``."""
+    probe = tmp_path / "Probe"
+    probe.mkdir()
+    if not (tmp_path / "probe").exists():
+        pytest.skip("needs a case-insensitive volume")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    living = repo / ".Living"
+    living.mkdir()
+    for name in ("learnings.md", "decisions.md", "conventions.md"):
+        (living / name).write_text(f"# {name}\n")
+    (repo / "work.py").write_text("x = 0\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "project")
+    return repo
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+def test_a_note_edited_under_capitalised_root_notes_satisfies_stop(tmp_path, host):
+    # The edit tool reports the path as the volume spells it (.Living). Read
+    # as project work, each note restarted the work cycle, took the note into
+    # the cycle's fingerprint and reset Stop's count of repeated blocks, so
+    # Stop blocked without end.
+    repo = _capital_notes_repo(tmp_path)
+    session = Session(repo, host, True, "capital-root")
+    session.folder = repo
+    session.hook_cwd = repo
+    session.start()
+    session.edit()
+    assert _blocked(session.stop())
+
+    blocked = []
+    for attempt in range(5):
+        _note(repo / ".Living", f"lesson, attempt {attempt}")
+        _tracker_edit(session, repo / ".Living" / "learnings.md")
+        blocked.append(_blocked(session.stop()))
+        if not blocked[-1]:
+            break
+
+    assert blocked == [False], blocked
+
+
+def test_a_patch_with_work_and_capitalised_root_notes_satisfies_stop(tmp_path):
+    repo = _capital_notes_repo(tmp_path)
+    session = Session(repo, "codex", False, "capital-patch")
+    session.folder = repo
+    session.hook_cwd = repo
+    session.start()
+    work = repo / "work.py"
+    work.write_text(work.read_text() + "x += 1\n")
+    _note(repo / ".Living", "what the edit taught")
+
+    _tracker_edit(session, work, repo / ".Living" / "learnings.md")
+
+    assert not _blocked(session.stop())

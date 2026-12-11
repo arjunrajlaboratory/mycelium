@@ -410,6 +410,14 @@ hook, filesystem, or lifecycle boundaries.
       intentional and do not suppress real scientific or source changes.
 - [ ] The final file list is deduplicated without losing the strongest evidence
       for a change.
+- [ ] What a changed path is (runtime state, notes or project work) is decided
+      only by `path_class.classify`. Hooks read labelled output
+      (`collect --classes`, `mycelium_classify_paths`) and match no notes or
+      runtime folder name themselves; any fast copy of the rule runs over the
+      classifier's corpus. A move is classified by both of its paths, and a
+      notes path never puts the other end of a move into a session's scope.
+      Notes count toward a session's file list only where its Stop reads them
+      as reflection; other notes changes only refresh a baseline.
 - [ ] Pre-existing dirty and untracked files use a content identity, so a
       same-size rewrite whose mtime is restored still counts as session work.
 - [ ] Session accounting reads a bounded amount of work-tree content:
@@ -765,6 +773,7 @@ exercise them.
 | `bash run.sh`, `./run.sh`, `snakemake -c1`, `sbatch job.sh`, or `nextflow run main.nf` runs; or `snakemake -n`, `bash -n run.sh`, `sbatch --test-only job.sh`, or `cat run.sh` runs | Runs open the post-action cycle and record their entry script as lineage; non-executing modes and mentions produce neither. |
 | Codex has skipped every Mycelium hook because an upgrade invalidated its approval | The root agent finds no `SESSION HANDOFF PATH:` line in its context and tells the user the hooks are probably not running and to re-trust the `mycelium@mycelium` hooks (from the desktop app on Codex 0.169.0); `hooks/list` confirms `trustStatus` `trusted` before an audit; migration delivers that check to existing projects, and renaming the SessionStart sentinel fails a test. |
 | A hook state check, lock attempt, or encoder moves out of its own interpreter | A differential test runs the moved code and the code it replaced on the same adversarial state and requires identical statuses, variables, output, and filesystem effects; launch counts per hook are pinned. |
+| A project file is moved into a notes folder with `git mv`; a scoped session sees `git mv` out of a sibling subproject's notes; an idle scoped session sees a sibling's notes edit; root notes are tracked as `.Living` on a case-insensitive volume and a note is written with an edit tool | The move's old path is a deleted project file and Stop asks for a reflection. The sibling's move does not block. The idle session leaves no log, registry row or handoff, and its next baseline is past the sibling's note. The note satisfies Stop on the first try and does not restart the work cycle. |
 | Integration stress suite runs in CI | CI invokes `skills/core/tests/test_integration_stress.sh` and fails if it fails. |
 | Stop runs with more than 128 KiB of changed-file or activity path text, including a name with a quote, a name starting with `-` and a path of 255 bytes or more, with SIGPIPE inherited ignored and default | Stop exits 0 with no "Broken pipe": it blocks with the full count and 15 names (the `-` name among them), blocks again on retry, then finalizes after a `.living/` update with `ended:`, the counted registry summary and a published handoff. |
 

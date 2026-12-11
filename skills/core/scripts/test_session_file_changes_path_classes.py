@@ -1,0 +1,296 @@
+"""One classifier decides what a changed path is, for every component.
+
+``path_class.classify`` maps a repository-relative path to runtime, notes or
+project. ``session_file_changes.py collect --classes`` reports a session's
+changes already split by it: project work (subject to the session's scope),
+notes that count for this session, and notes elsewhere (seen only so the next
+turn's baseline moves past them). The hooks read that output and keep no
+pattern of their own; the last tests here hold them to it.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent))
+import path_class  # noqa: E402
+import session_file_changes as sfc  # noqa: E402
+
+pytestmark = pytest.mark.platform
+
+SCRIPTS = Path(__file__).parent
+HOOKS = SCRIPTS.parent / "hooks"
+HELPER = SCRIPTS / "session_file_changes.py"
+CORPUS = SCRIPTS / "testdata" / "corpora" / "path_class.classify.jsonl"
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+
+
+def _notes(folder: Path) -> None:
+    (folder / ".living").mkdir(parents=True, exist_ok=True)
+    for name in ("learnings.md", "decisions.md", "conventions.md"):
+        (folder / ".living" / name).write_text(f"# {name}\n")
+
+
+def _repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test")
+    for folder in (repo, repo / "sub", repo / "other"):
+        _notes(folder)
+    (repo / "analysis-plan.md").write_text("plan\n")
+    (repo / "sub" / "work.py").write_text("x = 0\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "initial")
+    return repo
+
+
+@pytest.fixture(autouse=True)
+def _no_host_project_dir(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
+
+
+def _append(path: Path) -> None:
+    with path.open("a") as handle:
+        handle.write("\n### [2026-12-11] note\n- noted\n")
+
+
+def _cli(repo: Path, baseline: dict, tmp_path: Path, *extra: str,
+         scope: tuple[str, ...] = ()) -> list[str]:
+    baseline_file = tmp_path / "baseline.json"
+    baseline_file.write_text(json.dumps(baseline))
+    args = [sys.executable, str(HELPER), "collect", "--repo-root", str(repo),
+            "--baseline", str(baseline_file), *extra]
+    if scope:
+        scope_file = tmp_path / "scope.txt"
+        scope_file.write_text("".join(f"{root}\n" for root in scope))
+        args += ["--scope-file", str(scope_file)]
+    env = {k: v for k, v in os.environ.items() if k != "CLAUDE_PROJECT_DIR"}
+    result = subprocess.run(args, capture_output=True, text=True, cwd=repo, env=env)
+    assert result.returncode == 0, result.stderr
+    return result.stdout.splitlines()
+
+
+def _classes(repo: Path, baseline: dict, tmp_path: Path,
+             scope: tuple[str, ...] = (), *extra: str) -> dict[str, list[str]]:
+    found: dict[str, list[str]] = {"work": [], "notes": [], "other-notes": []}
+    for line in _cli(repo, baseline, tmp_path, "--classes", *extra, scope=scope):
+        label, _, path = line.partition("\t")
+        found[label].append(path)
+    return found
+
+
+# --- the classifier itself -------------------------------------------------
+
+
+def _corpus() -> list[tuple[str, str]]:
+    rows = [json.loads(line) for line in CORPUS.read_text().splitlines() if line]
+    return [(row["args"][0], row["expect"]) for row in rows]
+
+
+@pytest.mark.parametrize("path,expected", _corpus())
+def test_classify_matches_the_reviewed_table(path: str, expected: str) -> None:
+    assert path_class.classify(path) == expected
+
+
+@pytest.mark.parametrize("path,expected", _corpus())
+def test_notes_location_agrees_with_classify(path: str, expected: str) -> None:
+    location = path_class.notes_location(path)
+    assert (location is not None) == (expected == "notes")
+    if location is not None:
+        owner, notes_dir, inner = location
+        assert "/".join(part for part in (notes_dir, inner) if part or notes_dir) \
+            .rstrip("/") == path.rstrip("/")
+        assert notes_dir == (f"{owner}/" if owner else "") + notes_dir.rsplit("/", 1)[-1]
+        assert notes_dir.rsplit("/", 1)[-1].casefold() == ".living"
+        assert path_class.classify(f"{owner}/x" if owner else "x") != "notes"
+
+
+def test_the_command_line_labels_each_path() -> None:
+    paths = [path for path, _ in _corpus() if path and "\n" not in path]
+    result = subprocess.run(
+        [sys.executable, "-I", str(SCRIPTS / "path_class.py")],
+        input="".join(f"{path}\n" for path in paths).encode(),
+        capture_output=True, check=True,
+    )
+    assert result.stdout.decode().splitlines() == [
+        f"{path_class.classify(path)}\t{path}" for path in paths
+    ]
+
+
+@pytest.mark.parametrize("path,expected", _corpus())
+def test_the_byte_filters_of_the_untracked_listing_agree(path: str, expected: str) -> None:
+    # The untracked listing filters git's raw bytes before decoding them. It
+    # drops runtime paths first, then asks whether the rest are notes.
+    raw = os.fsencode(path)
+    runtime = sfc._raw_inside(raw, sfc._RUNTIME_RAW)
+    assert runtime == (expected == "runtime")
+    if not runtime:
+        assert sfc._raw_is_notes(raw) == (expected == "notes")
+
+
+# --- collect reports classes, by both ends of a move ------------------------
+
+
+@pytest.mark.parametrize("notes_dir", [".living", ".Living"])
+@pytest.mark.parametrize("scope", [(), ("sub",)])
+def test_a_staged_move_into_notes_is_a_project_deletion(
+    tmp_path: Path, notes_dir: str, scope: tuple[str, ...]
+) -> None:
+    repo = _repo(tmp_path)
+    baseline = sfc.build_snapshot(repo, [str(repo / "sub")] if scope else [])
+    (repo / "sub" / notes_dir).mkdir(exist_ok=True)
+    _git(repo, "mv", "analysis-plan.md", f"sub/{notes_dir}/analysis-plan.md")
+
+    found = _classes(repo, baseline, tmp_path, scope)
+
+    assert found["work"] == ["analysis-plan.md"]
+    assert [path.casefold() for path in found["notes"]] == [
+        "sub/.living/analysis-plan.md"]
+    # Existing callers of the plain output see the deletion too.
+    assert "analysis-plan.md" in _cli(repo, baseline, tmp_path, scope=scope)
+
+
+def test_a_move_out_of_a_siblings_notes_is_not_in_scope_work(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    baseline = sfc.build_snapshot(repo, [str(repo / "sub")])
+    _git(repo, "mv", "other/.living/decisions.md", "other/decisions.md")
+
+    found = _classes(repo, baseline, tmp_path, ("sub",))
+
+    assert found == {"work": [], "notes": [],
+                     "other-notes": ["other/.living/decisions.md"]}
+    assert _cli(repo, baseline, tmp_path, scope=("sub",)) == [
+        "other/.living/decisions.md"]
+    # With the whole repository in scope the destination is project work.
+    assert _classes(repo, baseline, tmp_path)["work"] == ["other/decisions.md"]
+
+
+def test_a_move_out_of_the_sessions_own_notes_is_work(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    baseline = sfc.build_snapshot(repo, [str(repo / "sub")])
+    _git(repo, "mv", "sub/.living/decisions.md", "other/decisions.md")
+
+    found = _classes(repo, baseline, tmp_path, ("sub",))
+
+    assert found["work"] == ["other/decisions.md"]
+    assert found["notes"] == ["sub/.living/decisions.md"]
+
+
+def test_a_project_rename_still_reports_one_path(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    baseline = sfc.build_snapshot(repo)
+    _git(repo, "mv", "sub/work.py", "sub/renamed.py")
+
+    assert _classes(repo, baseline, tmp_path) == {
+        "work": ["sub/renamed.py"], "notes": [], "other-notes": []}
+
+
+def test_a_move_staged_before_the_session_is_not_its_deletion(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _git(repo, "mv", "analysis-plan.md", "sub/.living/analysis-plan.md")
+    baseline = sfc.build_snapshot(repo)
+    _append(repo / "sub" / ".living" / "analysis-plan.md")
+
+    found = _classes(repo, baseline, tmp_path)
+
+    assert found["work"] == []
+    assert found["notes"] == ["sub/.living/analysis-plan.md"]
+
+
+# --- only notes this session's Stop reads are attributed to it --------------
+
+
+def test_a_siblings_notes_are_not_this_sessions(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    baseline = sfc.build_snapshot(repo, [str(repo / "sub")])
+    for folder in (repo, repo / "sub", repo / "other"):
+        _append(folder / ".living" / "learnings.md")
+
+    found = _classes(repo, baseline, tmp_path, ("sub",))
+
+    assert found == {
+        "work": [],
+        "notes": [".living/learnings.md", "sub/.living/learnings.md"],
+        "other-notes": ["other/.living/learnings.md"],
+    }
+
+
+def test_without_a_scope_every_notes_folder_is_the_sessions(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    baseline = sfc.build_snapshot(repo)
+    for folder in (repo, repo / "sub", repo / "other"):
+        _append(folder / ".living" / "learnings.md")
+    (repo / "sub" / "work.py").write_text("x = 1\n")
+
+    assert _classes(repo, baseline, tmp_path) == {
+        "work": ["sub/work.py"],
+        "notes": [".living/learnings.md", "other/.living/learnings.md",
+                  "sub/.living/learnings.md"],
+        "other-notes": [],
+    }
+
+
+def test_a_file_named_like_the_notes_folder_is_work(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    baseline = sfc.build_snapshot(repo)
+    (repo / "sub" / "x").mkdir()
+    (repo / "sub" / "x" / ".living").write_text("a file, not notes\n")
+    (repo / "sub" / ".claude").mkdir()
+    (repo / "sub" / ".claude" / "scratch.json").write_text("{}\n")
+
+    assert _classes(repo, baseline, tmp_path, ("sub",)) == {
+        "work": ["sub/x/.living"], "notes": [], "other-notes": []}
+
+
+def test_the_log_exclusions_hold_for_notes_in_any_spelling(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    baseline = sfc.build_snapshot(repo)
+    activity = tmp_path / "activity.tmp"
+    activity.write_text(".Living/log/2026-12-11.md\n.Living/INDEX.md\n"
+                        ".Living/learnings.md\nsub/work.py\n")
+
+    found = _classes(repo, baseline, tmp_path, (), "--activity-file", str(activity),
+                     "--exclude-prefix", ".living/log/", "--exclude", ".living/INDEX.md")
+
+    assert found["work"] == ["sub/work.py"]
+    assert [path.casefold() for path in found["notes"]] == [".living/learnings.md"]
+
+
+# --- the hooks keep no pattern of their own ---------------------------------
+
+# Spellings of the notes or runtime folders as a shell pattern or a Python
+# substring test, in the hooks that account for a session's changes.
+_OWN_RULES = re.compile(
+    r"\[Ll\]\[Ii\]"                               # a hand-written any-case .living
+    r"|[\"']?\*?/?\.(living|mycelium|claude|codex)/[\"']?\*"   # a shell glob on the folder
+    r"|[\"']/\.(living|mycelium|claude|codex)/[\"']"           # a substring test
+    r"|\\\.living/"                               # a regular expression on the folder
+)
+_ACCOUNTING_HOOKS = ("mycelium-stop-check.sh", "mycelium-activity-tracker.sh",
+                     "mycelium-hook-lib.sh")
+
+
+@pytest.mark.parametrize("hook", _ACCOUNTING_HOOKS)
+def test_accounting_hooks_do_not_classify_paths_themselves(hook: str) -> None:
+    offenders = []
+    for number, line in enumerate((HOOKS / hook).read_text().splitlines(), 1):
+        code = line.split("#", 1)[0] if line.lstrip().startswith("#") else line
+        if _OWN_RULES.search(code):
+            offenders.append(f"{hook}:{number}: {line.strip()}")
+    assert not offenders, (
+        "these lines decide notes/runtime/project with their own pattern; "
+        "use path_class.py (collect --classes, mycelium_classify_paths):\n"
+        + "\n".join(offenders)
+    )

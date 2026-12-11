@@ -25,8 +25,17 @@ import sys
 import tempfile
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+import path_class  # noqa: E402
+
+LIVING_FILES = path_class.REFLECTION_FILES
 
 SCHEMA_VERSION = 3
 # Schema 2 baselines (a content hash for every dirty and untracked file) are
@@ -82,7 +91,6 @@ UNTRACKED_COUNT_BUDGET_MS = 2_000
 # is treated as over the cap. Override with
 # MYCELIUM_UNTRACKED_EXPANDED_RECOUNT_TIMEOUT_MS.
 UNTRACKED_EXPANDED_RECOUNT_TIMEOUT_MS = 2_000
-LIVING_FILES = ("learnings.md", "decisions.md", "conventions.md")
 
 
 def _git_env() -> dict[str, str]:
@@ -294,31 +302,31 @@ def _session_reflog_change_paths(
     return changed
 
 
-# Host and Mycelium runtime folders, at any depth: session state, locks and
-# host scratch files there are never project work. A subproject keeps its own
+# What a path is (runtime state, notes, or project work) is decided in
+# ``path_class.py`` and nowhere else. A subproject keeps its own
 # ``.mycelium/`` (and often ``.claude/`` or ``.codex/``) beside its notes.
-_RUNTIME_DIRS = frozenset({".mycelium", ".claude", ".codex"})
-
-
 def _is_runtime_path(path: str) -> bool:
-    """Return True if ``path`` lies inside a host or Mycelium runtime folder.
-
-    Only folder components count: a regular file named ``.codex`` is project
-    work, while git's ``.claude/`` entry for an untracked folder is not.
-    """
-    return any(part in _RUNTIME_DIRS for part in path.split("/")[:-1])
+    """Return True if ``path`` lies inside a host or Mycelium runtime folder."""
+    return path_class.classify(path) == path_class.RUNTIME
 
 
-_RUNTIME_RAW = tuple(b"/" + os.fsencode(name) + b"/" for name in sorted(_RUNTIME_DIRS))
+def _is_notes_path(path: str) -> bool:
+    """Return True if ``path`` lies inside a notes folder (and no runtime one)."""
+    return path_class.classify(path) == path_class.NOTES
+
+
+# The untracked listing filters git's raw bytes before it decodes them, for
+# speed: runtime paths first (``_raw_inside`` with these markers), then notes
+# (``_raw_is_notes``). Both follow path_class.classify; a test runs them over
+# its corpus (test_session_file_changes_path_classes.py).
+_RUNTIME_RAW = tuple(
+    b"/" + os.fsencode(name) + b"/" for name in sorted(path_class.RUNTIME_DIRS)
+)
 
 
 def _raw_is_notes(raw: bytes) -> bool:
-    """True when a path from git's listing lies inside a ``.living`` folder.
-
-    Any spelling counts, as in ``_in_scope``: on a case-insensitive volume
-    ``.Living`` is the notes folder.
-    """
-    return b"/.living/" in b"/" + raw.lower().rpartition(b"/")[0] + b"/"
+    """True when a non-runtime path from git's listing is notes."""
+    return path_class.classify(os.fsdecode(raw)) == path_class.NOTES
 
 
 def _raw_inside(raw: bytes, markers: tuple[bytes, ...]) -> bool:
@@ -1589,23 +1597,28 @@ def _scope_key(path: str) -> str:
 def _in_scope(path: str, scope_roots: tuple[str, ...]) -> bool:
     """True when no scope is set or ``path`` is a scope root or lies inside one.
 
-    Notes in any ``.living/`` folder also count. Stop never treats them as
-    work, but a turn that changed only notes must still be seen, so the next
-    turn's baseline moves past them: any notes folder Stop accepts as
-    reflection (the root's, one on the session's path, one named by the
-    host's project folder) can then never excuse a later turn's work.
+    This is about place only. What the path is (notes, project work) is
+    ``path_class.classify``'s answer, and callers that must see a notes
+    change outside the scope (``_seen``) ask for it separately, so a notes
+    path never brings the other end of a move into scope.
     """
     if not scope_roots:
-        return True
-    # A path inside a notes folder, in any spelling: on a case-insensitive
-    # volume ``.Living`` is the notes folder. Counting more is safe, since
-    # Stop never treats notes as work; missing one could let it excuse later
-    # work. A file named ``.living`` is not a notes file.
-    if any(_scope_key(part) == ".living" for part in path.split("/")[:-1]):
         return True
     normalized = _scope_key(path.rstrip("/"))
     roots = [_scope_key(root) for root in scope_roots]
     return any(normalized == root or normalized.startswith(root + "/") for root in roots)
+
+
+def _seen(path: str, scope_roots: tuple[str, ...]) -> bool:
+    """True when a change at ``path`` must be reported: in scope, or notes.
+
+    Stop never treats notes as work, but a turn that changed only notes must
+    still be seen, so the next turn's baseline moves past them: any notes
+    folder Stop accepts as reflection (the root's, one on the session's path,
+    one named by the host's project folder) can then never excuse a later
+    turn's work.
+    """
+    return _in_scope(path, scope_roots) or _is_notes_path(path)
 
 
 def _overflow_in_scope(
@@ -1622,7 +1635,7 @@ def _overflow_in_scope(
     notes. A capped group of loose files covers only the files directly in
     its folder, never a subfolder, so it counts only in scope.
     """
-    if _in_scope(overflow_dir, scope_roots):
+    if _seen(overflow_dir, scope_roots):
         return True
     if isinstance(meta, dict) and meta.get("kind") == "loose_dir":
         return False
@@ -1882,6 +1895,46 @@ def _expanded_loose_parents(baseline_files: dict[str, Any]) -> set[str]:
     }
 
 
+@dataclass(frozen=True)
+class SessionChanges:
+    """A session's changed paths, each in exactly one sorted list.
+
+    ``work``: project paths, in the session's scope or touched by its own
+    tools. They owe a reflection. ``notes``: notes paths that count for this
+    session (its registry row, handoff and file count): everything when the
+    whole repository is in scope, otherwise notes in the scope, in a folder
+    Stop reads as this session's reflection (the root's, and the folders the
+    baseline recorded), or touched by its own tools. ``other_notes``: notes
+    anywhere else. They are no part of this session, and are reported only so
+    a caller can move its baseline past them. Runtime paths are in none.
+    """
+
+    work: list[str]
+    notes: list[str]
+    other_notes: list[str]
+
+    def all_paths(self) -> list[str]:
+        return sorted({*self.work, *self.notes, *self.other_notes})
+
+
+def _excluded(
+    path: str, notes: bool, excludes: set[str], exclude_prefixes: tuple[str, ...]
+) -> bool:
+    """True when a caller asked not to see ``path``.
+
+    Callers name notes files to skip (``.living/log/``) in the usual
+    spelling; a notes path is compared in any spelling, as it is classified.
+    """
+    if path in excludes or any(path.startswith(prefix) for prefix in exclude_prefixes):
+        return True
+    if not notes:
+        return False
+    key = _scope_key(path)
+    return any(key == _scope_key(item) for item in excludes) or any(
+        key.startswith(_scope_key(prefix)) for prefix in exclude_prefixes
+    )
+
+
 def collect_changes(
     repo_root: Path,
     baseline: dict[str, Any] | None,
@@ -1893,10 +1946,36 @@ def collect_changes(
     failures: list[str] | None = None,
     scope_roots: tuple[str, ...] = (),
 ) -> list[str]:
-    """Return a sorted, de-duplicated list of session-local paths.
+    """Return every path ``collect_session_changes`` reports, as one sorted list."""
+    return collect_session_changes(
+        repo_root,
+        baseline,
+        activity_file=activity_file,
+        start_ts=start_ts,
+        excludes=excludes,
+        exclude_prefixes=exclude_prefixes,
+        legacy_reference_ns=legacy_reference_ns,
+        failures=failures,
+        scope_roots=scope_roots,
+    ).all_paths()
 
-    With ``scope_roots`` (see ``read_scope_file``), changes seen only by
-    comparing the tree or the history count inside those folders alone.
+
+def collect_session_changes(
+    repo_root: Path,
+    baseline: dict[str, Any] | None,
+    activity_file: Path | None = None,
+    start_ts: int | None = None,
+    excludes: set[str] | None = None,
+    exclude_prefixes: tuple[str, ...] = (".mycelium/",),
+    legacy_reference_ns: int | None = None,
+    failures: list[str] | None = None,
+    scope_roots: tuple[str, ...] = (),
+) -> SessionChanges:
+    """Return the session-local paths, split by what they are.
+
+    With ``scope_roots`` (see ``read_scope_file``), project changes seen only
+    by comparing the tree or the history count inside those folders alone;
+    notes changes are seen everywhere (see ``SessionChanges``).
 
     Under ``collect`` a failed git read raises GitFailed. With ``failures``
     given, each failed part (the worktree comparison, the commit history) is
@@ -1940,7 +2019,7 @@ def collect_changes(
         changed.update(
             path
             for path in committed
-            if _in_scope(path, scope_roots)
+            if _seen(path, scope_roots)
             and (
                 path in changed
                 or comparator is None
@@ -1951,14 +2030,69 @@ def collect_changes(
         if failures is None:
             raise
         failures.append(str(exc))
-    return sorted(
-        path
-        for path in changed
-        if path
-        and path not in excludes
-        and not _is_runtime_path(path)
-        and not any(path.startswith(prefix) for prefix in exclude_prefixes)
-    )
+    # Every path in ``changed`` was admitted above: by the session's own
+    # tools, by its scope, or as notes. What each one is decides its list.
+    accepted_notes = {""}
+    if baseline is not None:
+        accepted_notes.update(_scope_key(root) for root in _baseline_nested_roots(baseline))
+    work: list[str] = []
+    notes: list[str] = []
+    other_notes: list[str] = []
+    for path in sorted(changed):
+        kind = path_class.classify(path)
+        if not path or kind == path_class.RUNTIME:
+            continue
+        if _excluded(path, kind == path_class.NOTES, excludes, exclude_prefixes):
+            continue
+        if kind == path_class.PROJECT:
+            work.append(path)
+            continue
+        location = path_class.notes_location(path)
+        owner = location[0] if location else ""
+        if (
+            path in activity
+            or _in_scope(path, scope_roots)
+            or _scope_key(owner) in accepted_notes
+        ):
+            notes.append(path)
+        else:
+            other_notes.append(path)
+    return SessionChanges(work, notes, other_notes)
+
+
+def _report_change(
+    changed: set[str], path: str, before: Any, after: Any, in_scope: bool
+) -> None:
+    """Add a changed worktree entry to ``changed``, by each end of a move.
+
+    ``in_scope`` says the entry lies in the session's scope by either of its
+    paths. A notes path is always reported. A project path is reported only
+    in scope: the entry's own path, and the path a file was renamed from when
+    its new path is not project work (moved into notes, the old path is a
+    project deletion; two project paths stay one entry, as before). A rename
+    the baseline already held is not this session's deletion.
+    """
+    moved_from = None
+    if (
+        isinstance(after, dict)
+        and "R" in str(after.get("status", ""))
+        and isinstance(after.get("previous_path"), str)
+        and not (isinstance(before, dict) and before.get("previous_path") == after["previous_path"])
+    ):
+        moved_from = after["previous_path"]
+    path_is_project = path_class.classify(path) == path_class.PROJECT
+    if _is_notes_path(path) or (path_is_project and in_scope):
+        changed.add(path)
+    if moved_from is None:
+        return
+    if _is_notes_path(moved_from):
+        changed.add(moved_from)
+    elif (
+        in_scope
+        and not path_is_project
+        and path_class.classify(moved_from) == path_class.PROJECT
+    ):
+        changed.add(moved_from)
 
 
 def _collect_worktree_changes(
@@ -1971,8 +2105,10 @@ def _collect_worktree_changes(
 ) -> None:
     """Add the worktree's session-local changes (against the baseline) to ``changed``.
 
-    Only changes in ``scope_roots`` count (all of them when it is empty); a
-    file moved into or out of scope counts by either of its paths.
+    Project changes count in ``scope_roots`` (everywhere when it is empty)
+    and notes changes everywhere (``_seen``). A move counts by both of its
+    paths: it is in scope when either lies in the scope, and each path is
+    then reported for what it is (``_report_change``).
     """
     if baseline is not None:
         baseline_files = baseline.get("files", {})
@@ -2012,23 +2148,21 @@ def _collect_worktree_changes(
                     # Notes alone changed: report them as notes (Stop never
                     # counts a path inside a ``.living/`` folder as work), so
                     # the turn is still seen and its baseline moves on.
-                    changed.add(shared_overflow.rstrip("/") + "/.living/")
+                    changed.add(f"{shared_overflow.rstrip('/')}/{path_class.NOTES_DIR}/")
         if comparator is None:
             comparator = _ContentComparator(repo_root, baseline, start_ts, None)
-        must_verify: list[str] = []
-        may_verify: list[tuple[tuple[int, int], str]] = []
+        must_verify: list[tuple[str, bool]] = []
+        may_verify: list[tuple[tuple[int, int], str, bool]] = []
         for path in sorted(set(current) | set(baseline_files)):
             before = baseline_files.get(path)
             after = current.get(path)
-            if not (
-                _in_scope(path, scope_roots)
-                or any(
-                    isinstance(entry, dict)
-                    and isinstance(entry.get("previous_path"), str)
-                    and _in_scope(entry["previous_path"], scope_roots)
-                    for entry in (before, after)
-                )
-            ):
+            ends = [path] + [
+                entry["previous_path"]
+                for entry in (before, after)
+                if isinstance(entry, dict) and isinstance(entry.get("previous_path"), str)
+            ]
+            in_scope = any(_in_scope(end, scope_roots) for end in ends)
+            if not in_scope and not any(_is_notes_path(end) for end in ends):
                 continue
             if (
                 before is None
@@ -2053,21 +2187,25 @@ def _collect_worktree_changes(
                 # Committed, staged or added with the same bytes: no change.
                 continue
             if decision == _CHANGED:
-                changed.add(path)
+                _report_change(changed, path, before, after, in_scope)
             elif decision == _MUST_VERIFY:
-                must_verify.append(path)
+                must_verify.append((path, in_scope))
             elif decision == _MAY_VERIFY:
-                may_verify.append((_content_priority(before, racy=False), path))
-        for path in must_verify:
+                may_verify.append((_content_priority(before, racy=False), path, in_scope))
+        for path, in_scope in must_verify:
             if comparator.content_differs(
                 path, baseline_files[path], current[path], required=True
             ):
-                changed.add(path)
-        for _, path in sorted(may_verify):
+                _report_change(
+                    changed, path, baseline_files[path], current[path], in_scope
+                )
+        for _, path, in_scope in sorted(may_verify):
             if comparator.content_differs(
                 path, baseline_files[path], current[path], required=False
             ):
-                changed.add(path)
+                _report_change(
+                    changed, path, baseline_files[path], current[path], in_scope
+                )
     elif start_ts is not None:
         current, current_overflow = read_worktree_state_bounded(repo_root)
         threshold_ns = start_ts * 1_000_000_000
@@ -2076,7 +2214,7 @@ def _collect_worktree_changes(
             if (
                 isinstance(stat, dict)
                 and int(stat.get("mtime_ns", 0)) > threshold_ns
-                and _in_scope(path, scope_roots)
+                and _seen(path, scope_roots)
             ):
                 changed.add(path)
 
@@ -2121,6 +2259,15 @@ def _build_parser() -> argparse.ArgumentParser:
         "--scope-file",
         type=Path,
         help="the session's scope file; without it the whole repository is in scope",
+    )
+    collect_parser.add_argument(
+        "--classes",
+        action="store_true",
+        help=(
+            "print each path after its class and a tab: 'work' (project paths), "
+            "'notes' (notes that count for this session) or 'other-notes' "
+            "(notes elsewhere, for refreshing a baseline only); see SessionChanges"
+        ),
     )
     collect_parser.add_argument(
         "--require-baseline",
@@ -2179,7 +2326,7 @@ def main() -> int:
     _STRICT_GIT = True
     failures: list[str] = []
     try:
-        changes = collect_changes(
+        changes = collect_session_changes(
             repo_root,
             baseline,
             activity_file=args.activity_file,
@@ -2192,8 +2339,17 @@ def main() -> int:
         )
     finally:
         _STRICT_GIT = False
-    for path in changes:
-        print(path)
+    if args.classes:
+        for label, paths in (
+            ("work", changes.work),
+            ("notes", changes.notes),
+            ("other-notes", changes.other_notes),
+        ):
+            for path in paths:
+                print(f"{label}\t{path}")
+    else:
+        for path in changes.all_paths():
+            print(path)
     if failures:
         # Incomplete, not "no changes": the paths above are what could be
         # seen; exit 4 says the rest is unknown.

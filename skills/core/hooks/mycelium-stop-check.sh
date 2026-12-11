@@ -110,14 +110,12 @@ mycelium_stop_reopen_for_shell_changes() {
   local helper="${MYCELIUM_SESSION_CHANGES_HELPER:-$HERE/../scripts/session_file_changes.py}"
   local start_ts=""
   local changed=""
-  local changed_path=""
-  local project_changed=false
   local collect_args=()
   [[ "${MYCELIUM_SESSION_SCOPED:-false}" == true && -n "$state_dir" \
     && "$state_dir" != "${MYCELIUM_SHARED_STATE_DIR:-}" ]] || return 1
   [[ -f "$carried" && ! -L "$carried" && -f "$helper" ]] || return 1
   start_ts=$(head -1 "$state_dir/next-turn-start-ts.tmp" 2>/dev/null || true)
-  collect_args=(collect --repo-root "$REPO_ROOT" --baseline "$carried" \
+  collect_args=(collect --classes --repo-root "$REPO_ROOT" --baseline "$carried" \
     --scope-file "$state_dir/session-scope.txt" \
     --exclude-prefix ".living/log/" --exclude ".living/INDEX.md")
   if [[ "$start_ts" =~ ^[0-9]{1,18}$ ]]; then
@@ -125,17 +123,10 @@ mycelium_stop_reopen_for_shell_changes() {
   fi
   changed=$(python3 "$helper" "${collect_args[@]}" 2>/dev/null) || return 1
   [[ -n "$changed" ]] || return 1
-  # Notes in any .living/ folder (the root's, a subproject's) are not
-  # project work, as in the transaction's own count of changed files.
-  while IFS= read -r changed_path; do
-    case "$changed_path" in
-      # Any spelling: on a case-insensitive volume .Living is the notes
-      # folder, as session_file_changes.py counts it.
-      ""|.[Ll][Ii][Vv][Ii][Nn][Gg]/*|*/.[Ll][Ii][Vv][Ii][Nn][Gg]/*) continue ;;
-    esac
-    project_changed=true
-  done <<<"$changed"
-  if [[ "$project_changed" == true ]]; then
+  # Only project work reopens. Notes in any notes folder (this session's or
+  # another's) are not work, as in the transaction's own count of changed
+  # files; they only move the carried baseline, below.
+  if [[ -n "$(mycelium_changes_of work <<<"$changed")" ]]; then
     mycelium_reopen_post_tool_transaction "$REPO_ROOT" "$INPUT"
     return $?
   fi
@@ -1352,7 +1343,7 @@ if [[ "$ACTIVE_MARKER_VALID" == true ]]; then
       "$LOG_REPO"/*) ACTIVE_LOG_REL="${LOG_PATH#"$LOG_REPO"/}" ;;
     esac
     if [ -f "$SESSION_CHANGES_SCRIPT" ]; then
-      _CHANGE_ARGS=(collect --repo-root "$LOG_REPO" --baseline "$SESSION_BASELINE_FILE" --activity-file "$ACTIVITY_FILE_CHECK")
+      _CHANGE_ARGS=(collect --classes --repo-root "$LOG_REPO" --baseline "$SESSION_BASELINE_FILE" --activity-file "$ACTIVITY_FILE_CHECK")
       # The session's subproject scope, if it still has one; a log kept in
       # another checkout is compared there over the whole repository.
       if [[ "$LOG_REPO" == "$REPO_ROOT" \
@@ -1378,16 +1369,25 @@ if [[ "$ACTIVE_MARKER_VALID" == true ]]; then
       # could still see, such as commits, but is never read as an idle turn:
       # Stop then blocks strictly and keeps the transaction.
       _COLLECT_STATUS=0
-      SESSION_CHANGED_FILES=$(python3 "$SESSION_CHANGES_SCRIPT" "${_CHANGE_ARGS[@]}" \
+      _CLASSIFIED_CHANGES=$(python3 "$SESSION_CHANGES_SCRIPT" "${_CHANGE_ARGS[@]}" \
         --require-baseline 2>/dev/null) || _COLLECT_STATUS=$?
       if [ "$_COLLECT_STATUS" -eq 0 ]; then
         SESSION_CHANGES_KNOWN=1
       elif [ "$_COLLECT_STATUS" -eq 3 ]; then
-        SESSION_CHANGED_FILES=$(python3 "$SESSION_CHANGES_SCRIPT" "${_CHANGE_ARGS[@]}" 2>/dev/null) \
+        _CLASSIFIED_CHANGES=$(python3 "$SESSION_CHANGES_SCRIPT" "${_CHANGE_ARGS[@]}" 2>/dev/null) \
           || COLLECT_FAILED=1
       else
         COLLECT_FAILED=1
       fi
+      # The helper has already said what each path is. Project work owes a
+      # reflection; notes are the reflection, never the work that owes one,
+      # and neither require one nor appear among the files a block names.
+      # The session's file list (registry row, handoff, file count) is its
+      # work and the notes that count for it; another project's notes
+      # ("other-notes") are no part of this session.
+      PROJECT_CHANGED_FILES=$(mycelium_changes_of work <<<"$_CLASSIFIED_CHANGES")
+      SESSION_CHANGED_FILES=$(mycelium_changes_of work notes <<<"$_CLASSIFIED_CHANGES" \
+        | LC_ALL=C sort -u)
     else
       # Compatibility fallback for an incomplete/older installation.
       SESSION_CHANGED_FILES=$(
@@ -1406,18 +1406,20 @@ if [[ "$ACTIVE_MARKER_VALID" == true ]]; then
           fi
         } | sed '/^[[:space:]]*$/d' | sort -u
       )
+      # Without the classifier nothing can be called notes: every path then
+      # counts as project work.
+      if _CLASSIFIED_CHANGES=$(printf '%s\n' "$SESSION_CHANGED_FILES" \
+        | mycelium_classify_paths 2>/dev/null); then
+        PROJECT_CHANGED_FILES=$(mycelium_changes_of project <<<"$_CLASSIFIED_CHANGES")
+      else
+        PROJECT_CHANGED_FILES=$SESSION_CHANGED_FILES
+      fi
     fi
     FILES_CHANGED=0
     if [ -n "$SESSION_CHANGED_FILES" ]; then
       FILES_CHANGED=$(printf '%s\n' "$SESSION_CHANGED_FILES" | LC_ALL=C grep -c . || true)
       FILES_CHANGED=${FILES_CHANGED:-0}
     fi
-    # Notes (any .living/ folder, the root's or a subproject's) are the
-    # reflection, never the work that owes one: they neither require a
-    # reflection nor appear among the changed files a block names. The
-    # session's full file list still feeds the registry row and handoff.
-    PROJECT_CHANGED_FILES=$(printf '%s\n' "$SESSION_CHANGED_FILES" \
-      | LC_ALL=C grep -v -E '(^|/)\.[Ll][Ii][Vv][Ii][Nn][Gg]/' | LC_ALL=C sed '/^$/d' || true)
     PROJECT_FILES_CHANGED=0
     if [ -n "$PROJECT_CHANGED_FILES" ]; then
       PROJECT_FILES_CHANGED=$(printf '%s\n' "$PROJECT_CHANGED_FILES" | LC_ALL=C grep -c . || true)

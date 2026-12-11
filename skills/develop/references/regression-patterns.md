@@ -25,7 +25,7 @@ pattern is added without a family.
 - **D. State ordering**: 2, 2a, 6, 7, 9, 12, 19, 28, 30, 32, 44, 49, 53.
   Durable state is published, cleaned, or claimed before the side effect it
   describes succeeds.
-- **E. Drifted copies**: 3, 20, 22, 31, 38, 47, 48.
+- **E. Drifted copies**: 3, 20, 22, 31, 38, 47, 48, 57.
   One rule, format, or contract lives in several places that stop agreeing.
 - **F. Host and platform**: 1, 4, 10, 11, 23, 34, 35, 46, 56.
   Behaviour differs between hosts, platforms, or the source and the installed
@@ -1486,3 +1486,44 @@ Put an `.Rprofile`, an `.Renviron`, a `.lintr` with an R expression, and a
 `scilintr/__main__.py` in the repository, each writing a marker, and assert
 that no marker is written. Assert that a relative launcher override still
 runs.
+
+## 57. Each component decides for itself what a changed path is
+
+**Failure:** Whether a changed path is notes, project work or runtime state
+was decided separately by the tree comparison (`session_file_changes.py`),
+two filters in Stop, the moved-checkout handover in the hook library, the
+edit tracker (in shell and again in Python), and the Antigravity adapter.
+The copies drifted. Stop's filters knew only lowercase `.living/` while the
+comparison accepted any spelling, so notes tracked as `.Living` were work to
+one and notes to the other. The edit tracker read `.Living/learnings.md` as
+a project edit, so every note restarted the work cycle and reset Stop's
+count of repeated blocks, and Stop blocked without end. A staged move from
+the project into a notes folder reached the filters only as its new path, so
+the deletion on the project side was lost. A scope test that also answered
+"is this notes?" pulled the other end of a move out of a sibling's notes
+into the session's scope. Every notes folder passed the scope, so an idle
+session was credited with a sibling session's notes. Each was patched at one
+site, and the next review found the same rule at another.
+
+**Invariant:** One function answers "what is this path": `classify` in
+`skills/core/scripts/path_class.py` (runtime, notes or project; folder
+components only; `.living` in any letter case). The comparison reports
+changes already labelled (`collect --classes`: `work`, `notes`,
+`other-notes`), and shell hooks read the labels through
+`mycelium_changes_of` or `mycelium_classify_paths`. No hook that accounts
+for a session's changes may match these folder names itself. "Where is the
+path" (the session's scope) and "what is the path" are separate questions:
+a function that answers one must not answer the other. A move is judged by
+both ends, each for what it is. Notes count toward a session only where
+its Stop would read them as reflection; any other notes change is reported
+only so the baseline can move past it.
+
+**Regression evidence:** Run the classifier's corpus
+(`testdata/corpora/path_class.classify.jsonl`) through every remaining fast
+copy of the rule (the byte filters of the untracked listing). A test scans
+the accounting hooks for folder patterns of their own. At the hook level:
+a staged move into notes still blocks; a move out of a sibling's notes does
+not block a scoped session; an idle scoped session beside a sibling's notes
+edit leaves no log, registry row or handoff; and on a case-insensitive
+volume with root notes tracked as `.Living`, a note written through the
+edit tool satisfies Stop on the first try.

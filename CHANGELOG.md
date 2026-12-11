@@ -9,6 +9,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **One rule now decides whether a changed file is notes, project work or
+  runtime state.** Stop, the edit tracker, the handover between checkouts and
+  the Antigravity adapters each had their own pattern for this, and they
+  disagreed. They now all ask `skills/core/scripts/path_class.py`: a path
+  inside `.mycelium/`, `.claude/` or `.codex/` is runtime state; otherwise a
+  path inside a folder named `.living` in any letter case is notes; everything
+  else is project work (a file that is merely named `.living` included). This
+  fixes:
+  - On a case-insensitive volume whose root notes folder is tracked as
+    `.Living`, a note written with an edit tool was counted as project work.
+    Each note then restarted the work cycle and reset the count of repeated
+    blocks, so Stop kept blocking however many notes were written. The same
+    notes are now recognized when one patch changes a project file and its
+    note together.
+  - A staged move from the project into a notes folder
+    (`git mv analysis-plan.md sub/.living/analysis-plan.md`) was accepted
+    without a reflection, because only the new path was looked at. The old
+    path now counts as a deleted project file.
+  - A session scoped to one subproject was blocked by a move out of another
+    subproject's notes (`git mv other/.living/decisions.md
+    other/decisions.md`), which is not its work.
+  - An idle session in one subproject was credited with a notes edit that
+    another session made in a sibling subproject: it got a session log, a
+    registry row and a handoff for work it did not do. Notes now count toward
+    a session only where its Stop reads them as reflection (the repository
+    root's notes, the notes folders on the session's path, and notes inside
+    its scope); a session with no scope still counts every notes folder, as
+    before. Any other notes change only moves the next turn's baseline.
+  `session_file_changes.py collect` keeps its output; the new `--classes`
+  flag prefixes each path with `work`, `notes` or `other-notes`. In its plain
+  output a staged move into notes now lists the old path too.
 - **A session in a subproject no longer answers for the rest of the
   repository.** When a session starts inside a folder that keeps its own
   `.living/` (one project in a repository that holds several), Stop now counts

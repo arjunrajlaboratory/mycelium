@@ -32,6 +32,7 @@ import uuid
 import antigravity_app_store as app_store
 from init_repo import ensure_safe_project_directory, ensure_safe_regular_file
 from mycelium_locks import atomic_write_text, durable_lock
+import path_class
 
 HOST = "antigravity-ide"  # default profile; existing IDE packages pass no --host
 APP_HOST = "antigravity-app"
@@ -398,11 +399,7 @@ def file_sha256(path, limit=app_store.MAX_SCAN_BYTES, deadline=None):
 
 def tracker_ignores(relative):
     """The shared activity tracker's own exclusions, applied to a repository-relative path."""
-    for name in (".living", ".mycelium", ".claude", ".codex"):
-        if relative.startswith(name + "/") or f"/{name}/" in relative:
-            return True
-    return ("/node_modules/" in relative or "/__pycache__/" in relative or
-            relative.endswith(".pyc") or relative.endswith(".lock"))
+    return not path_class.is_edit_work(relative)
 
 
 def integer(value):
