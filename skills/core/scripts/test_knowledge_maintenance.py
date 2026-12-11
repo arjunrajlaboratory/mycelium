@@ -19,6 +19,7 @@ launch waits for the audit (still after the context is emitted).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -319,6 +320,61 @@ def test_ids_do_not_depend_on_how_the_store_and_project_are_spelled(tmp_path, ho
     res = _promote(cfile, ids[0], project, home)
     assert res.returncode == 0, res.stderr
     assert _store_titles(tmp_path / "knowledge") == ["Units need conversion"]
+
+
+def _candidates_under(roots: list[Path], per_root: int) -> list[tuple[str, str, Path, str]]:
+    return [(_days_ago(1), f"Lesson {r} {i}", root / ".living" / "learnings.md", f"lesson {r} {i}")
+            for r, root in enumerate(roots) for i in range(per_root)]
+
+
+def test_ids_resolve_the_store_once_and_each_project_once(tmp_path, monkeypatch):
+    # Resolving a path can take a metadata round trip per component on a
+    # network home: ten candidates must not mean twenty resolutions.
+    ka = _ka()
+    store, roots = tmp_path / "store", [tmp_path / "a", tmp_path / "b"]
+    candidates = _candidates_under(roots, 5)
+    real = os.path.realpath
+    calls: list[str] = []
+
+    def counting(path, *args, **kwargs):
+        calls.append(os.fspath(path))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(ka.os.path, "realpath", counting)
+    ids = ka.candidate_ids(candidates, store)
+    monkeypatch.undo()
+    assert sorted(calls) == sorted([str(store), *map(str, roots)])
+    # Ids for ordinary paths are the ones 284733b gave, so candidates files
+    # already written stay valid.
+    assert ids == [hashlib.sha256("\0".join((key, real(path.parent.parent), real(store)))
+                                  .encode("utf-8")).hexdigest()[:8]
+                   for _w, _t, path, key in candidates]
+
+
+def test_a_path_that_is_not_utf8_still_gets_an_id_and_the_audit_stamps(tmp_path, home, monkeypatch):
+    # On Linux a store or project resolved through a symlink can name a
+    # directory with a byte that is not UTF-8: realpath returns it
+    # surrogate-escaped, and the id must still be made from it.
+    ka = _ka()
+    real = os.path.realpath
+    odd = lambda path, *a, **k: real(path, *a, **k) + "/caf\udce9"  # noqa: E731
+    monkeypatch.setattr(ka.os.path, "realpath", odd)
+    ids = ka.candidate_ids(_candidates_under([tmp_path / "a"], 2), tmp_path / "store")
+    monkeypatch.undo()
+    assert len(set(ids)) == 2
+
+    store = _store(home)
+    stamp = _stamp(home, 48)
+    repo = _repo(tmp_path / "repo", "# Learnings\n" + _learning(_days_ago(1), "A lesson"))
+    (repo / ".mycelium").mkdir(exist_ok=True)
+    for_root = lambda path, *a, **k: (  # noqa: E731
+        real(path, *a, **k) + "/caf\udce9" if real(path) == real(repo) else real(path, *a, **k))
+    monkeypatch.setattr(ka.os.path, "realpath", for_root)
+    assert ka.audit(store, repo, 14, 90, time.monotonic() + 30,
+                    repo / ".mycelium" / "notice.txt") == 0
+    monkeypatch.undo()
+    assert _stamp_is_fresh(stamp)
+    assert "KNOWLEDGE PROMOTION" in (repo / ".mycelium" / "notice.txt").read_text()
 
 
 def test_a_candidates_file_in_the_store_or_on_the_notice_is_refused(tmp_path, home):

@@ -291,13 +291,20 @@ def candidate_ids(candidates: list[tuple[str, str, Path, str]],
     project's notice selects nothing; paths are resolved for the id, so two
     spellings of one store or project share it. The list holds one candidate per title
     key, so the inputs differ and widening a shared prefix always ends."""
+    # Resolved here only, so `..` spellings of one store or project share an
+    # id; the paths written to the file keep their spelling. Each path is
+    # resolved once (a lookup can be slow on a network home), and the seed is
+    # bytes, so a name that is not UTF-8 (surrogate-escaped) still hashes; for
+    # UTF-8 names the bytes, and so the ids, are what they were.
+    store = os.fsencode(os.path.realpath(knowledge_dir))
+    roots: dict[Path, bytes] = {}
     ids: list[str] = []
     for _when, _title, path, key in candidates:
-        # Resolved here only, so `..` spellings of one store or project share
-        # an id; the paths written to the file keep their spelling.
-        seed = "\0".join((key, os.path.realpath(path.parent.parent),
-                           os.path.realpath(knowledge_dir)))
-        digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()
+        root = path.parent.parent
+        if root not in roots:
+            roots[root] = os.fsencode(os.path.realpath(root))
+        seed = b"\0".join((key.encode("utf-8", "surrogateescape"), roots[root], store))
+        digest = hashlib.sha256(seed).hexdigest()
         width = 8
         while digest[:width] in ids:
             width += 1
