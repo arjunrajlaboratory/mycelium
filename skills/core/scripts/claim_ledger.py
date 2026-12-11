@@ -154,22 +154,30 @@ _ZERO_INLINE_PHRASE_RE = re.compile(
     re.IGNORECASE,
 )
 _INLINE_SUBAGENTS_RE = re.compile(r"\bin[\s-]?line\b", re.IGNORECASE)
-_UNAVAILABLE_SUBAGENTS_RE = re.compile(
-    r"(?<!\bnot\s)(?<!\bno\s)(?<!\bnever\s)\b(?:(?:native\s+)?(?:coding\s+)?sub-?agents?|agent\s+tool|invoke_subagent)"
-    r"(?:\s+(?:are|is))?\s+unavailable\b"
-    r"|\bno\s+(?:native\s+)?(?:coding\s+)?sub-?agents?\s+available\b"
-    r"|\bhost\s+lacks\s+(?:native\s+)?(?:coding\s+)?sub-?agents?\b",
+_CANONICAL_FALLBACK_CLAUSE_RE = re.compile(
+    r"(?:^|[(;,:])\s*(?:"
+    r"(?:native\s+)?(?:coding\s+)?sub-?agents?(?:\s+are)?\s+unavailable(?:\s+on\s+this\s+host)?"
+    r"|host\s+lacks\s+(?:native\s+)?(?:coding\s+)?sub-?agents?"
+    r"|no\s+(?:native\s+)?(?:coding\s+)?sub-?agents?\s+available"
+    r"|agent\s+thread\s+limit\s+(?:reached|hit|exceeded)"
+    r"|(?:\d+\s+)?(?:specialists?|checklists?)\s+run\s+in[\s-]?line\s+after\s+agent\s+thread\s+limit(?:\s+(?:reached|hit|exceeded))?"
+    r")\b",
     re.IGNORECASE,
 )
-_THREAD_LIMIT_FALLBACK_RE = re.compile(
-    r"(?<!\bnot\s)(?<!\bnever\s)\bagent\s+thread\s+limit\s+(?:reached|hit|exceeded|blocked|triggered)\b"
-    r"|(?<!\bnot\s)(?<!\bnever\s)\b(?:hit|reached|exceeded)\s+(?:the\s+)?agent\s+thread\s+limit\b"
-    r"|(?<!\bnot\s)\bafter\s+(?:hitting\s+|reaching\s+)?(?:the\s+)?agent\s+thread\s+limit\b",
+_CANONICAL_THREAD_LIMIT_CLAUSE_RE = re.compile(
+    r"(?:^|[(;,:])\s*(?:"
+    r"agent\s+thread\s+limit\s+(?:reached|hit|exceeded)"
+    r"|(?:\d+\s+)?(?:specialists?|checklists?)\s+run\s+in[\s-]?line\s+after\s+agent\s+thread\s+limit(?:\s+(?:reached|hit|exceeded))?"
+    r")\b",
     re.IGNORECASE,
 )
 _SUBAGENT_DISPATCH_COUNT_RE = re.compile(
     r"(?:\bin|\bacross|\bvia|\busing|[(:,;])\s*(\d+)\s+(?:independent\s+)?(?:coding\s+)?sub-?agents?\b"
     r"(?!\s+(?:self-)?skipped\b|\s+unavailable\b|\s+failed\b)",
+    re.IGNORECASE,
+)
+_SCOPE_FOCUS_CLAUSE_RE = re.compile(
+    r"(?:^|[;.,(\s])(?:focus\s*:|--focus(?:=|\s+))([^;.)]+)",
     re.IGNORECASE,
 )
 _SPECIALIST_COUNT_RE = re.compile(r"^\s*(?:all\s+)?(\d+)\s+specialists?\b", re.IGNORECASE)
@@ -1285,6 +1293,11 @@ def _validate_snapshot_map(raw: dict[str, Any], field_name: str) -> dict[str, di
         ds = rec.get("dispatched_subagents")
         if ds is not None and not isinstance(ds, bool):
             raise ClaimLedgerError(f"{field_name}[{k!r}].dispatched_subagents must be a boolean")
+        cov = rec.get("covered_claims")
+        if cov is not None:
+            if not isinstance(cov, list) or not all(isinstance(cid, str) for cid in cov):
+                raise ClaimLedgerError(f"{field_name}[{k!r}].covered_claims must be a list of claim IDs")
+            rec["covered_claims"] = list(cov)
         fsh = rec.get("full_snapshot_hash")
         if fsh is not None and not isinstance(fsh, str):
             raise ClaimLedgerError(f"{field_name}[{k!r}].full_snapshot_hash must be a string")
@@ -1691,6 +1704,7 @@ def compute_claim_hash(
     missing: list[str] = []
     anchor_method: str | None = None
     prose_hash: str | None = None
+    embedded_tables_hash: str | None = None
 
     rp = _resolve_or_unsafe(claim.report, repo_root, missing) if claim.report else None
     if claim.report and rp is None:
@@ -1716,6 +1730,13 @@ def compute_claim_hash(
                 missing.append(f"report_section:{claim.report}#{claim.section or claim.id}")
         else:
             prose_hash = _sha256_text(sec_text)
+            table_lines = [
+                line.strip()
+                for line, is_fenced in fences.mark_fenced(sec_text.splitlines())
+                if not is_fenced and "|" in line
+            ]
+            if table_lines:
+                embedded_tables_hash = _sha256_text("\n".join(table_lines))
             if resolved_line_out is not None and resolved_line is not None:
                 resolved_line_out[claim.id] = resolved_line
     else:
@@ -1849,6 +1870,8 @@ def compute_claim_hash(
         non_prose_payload = {
             k: v for k, v in evidence_payload.items() if k not in ("prose_hash", "upstream_evidence")
         }
+        if embedded_tables_hash is not None:
+            non_prose_payload["embedded_tables_hash"] = embedded_tables_hash
         non_prose_payload["upstream_non_prose"] = {
             up: up_np.get(up) for up in sorted(set(claim.depends_on_claims))
         }
@@ -3525,40 +3548,17 @@ def plan_review(
         return ev_map.get(cid) == cev.evidence_hash
 
     def _claim_has_verified_independent_review(cid: str) -> bool:
-        cev = ev.claims[cid]
-        claim = cmap[cid]
-        # 1. Previously cleared claim: verify the clearing review (or an earlier full/finding review)
-        #    dispatched independent sub-agents and still matches current non-prose evidence.
-        if claim.cleared_hash:
-            if claim.cleared_by_review_hash:
-                clr_rec = ledger.ingested_reviews.get(claim.cleared_by_review_hash)
-                if (
-                    clr_rec is not None
-                    and clr_rec.get("dispatched_subagents") is not False
-                    and _rec_covers_current_non_prose(clr_rec, cid)
-                ):
-                    return True
-            elif cev.hash_synced:
-                # Legacy manually stamped claim with no recorded review digest.
-                return True
-        # 2. Exact finding digest link to a verified independent review covering current non-prose evidence.
-        for f in claim.findings:
-            if not f.review_hash:
-                continue
-            f_rec = ledger.ingested_reviews.get(f.review_hash)
-            if (
-                f_rec is not None
-                and f_rec.get("dispatched_subagents") is not False
-                and _rec_covers_current_non_prose(f_rec, cid)
-            ):
-                return True
-        # 3. Verified full-report review with independent sub-agent dispatch covering current non-prose evidence.
+        """Return True only with positive proof that an independent sub-agent review covered *cid*
+        at its current non-prose evidence hash."""
         for rec in ledger.ingested_reviews.values():
-            if (
-                rec.get("full_snapshot_hash")
-                and rec.get("dispatched_subagents") is not False
-                and _rec_covers_current_non_prose(rec, cid)
-            ):
+            if rec.get("dispatched_subagents") is not True:
+                continue
+            if not _rec_covers_current_non_prose(rec, cid):
+                continue
+            if rec.get("full_snapshot_hash"):
+                return True
+            covered = rec.get("covered_claims")
+            if isinstance(covered, list) and cid in covered:
                 return True
         return False
 
@@ -3844,9 +3844,25 @@ def _header_dispatched_subagents(header: str | None) -> bool:
     if not m_disp or int(m_disp.group(1)) <= 0:
         return False
     stripped_inline = _ZERO_INLINE_PHRASE_RE.sub("", header)
-    if _INLINE_SUBAGENTS_RE.search(stripped_inline) and not _THREAD_LIMIT_FALLBACK_RE.search(header):
+    if _INLINE_SUBAGENTS_RE.search(stripped_inline) and not _CANONICAL_THREAD_LIMIT_CLAUSE_RE.search(
+        header
+    ):
         return False
     return True
+
+
+def _extract_scope_focus_claims(scope: str | None, known_ids: set[str]) -> set[str] | None:
+    """Extract explicitly focused claim IDs from a ``**Scope**:`` header, if a focus clause exists."""
+    if not scope:
+        return None
+    m = _SCOPE_FOCUS_CLAUSE_RE.search(scope)
+    if not m:
+        return None
+    raw_list = re.split(
+        r"\b(?:cleared\s*:|--cleared)\b", m.group(1), maxsplit=1, flags=re.IGNORECASE
+    )[0]
+    tokens = [tok.strip("` ") for tok in re.split(r"[,\s]+", raw_list) if tok.strip("` ")]
+    return {tok for tok in tokens if tok in known_ids}
 
 
 def _check_full_review_eligibility(
@@ -3913,10 +3929,7 @@ def _check_full_review_eligibility(
         )
     stripped_inline = _ZERO_INLINE_PHRASE_RE.sub("", meta.subagents_run)
     has_inline = bool(_INLINE_SUBAGENTS_RE.search(stripped_inline))
-    unavailable_fallback = bool(
-        _UNAVAILABLE_SUBAGENTS_RE.search(meta.subagents_run)
-        or _THREAD_LIMIT_FALLBACK_RE.search(meta.subagents_run)
-    )
+    unavailable_fallback = bool(_CANONICAL_FALLBACK_CLAUSE_RE.search(meta.subagents_run))
     if has_inline and not unavailable_fallback:
         return (
             "incomplete_full_review:inline_full_review "
@@ -5068,6 +5081,22 @@ def ingest_review(
             full_recorded = True
 
     # Pin ONLY evidence verified by snapshot + freshness checks (never skipped/unverified evidence).
+    known_cids = set(ev_final.topo_order)
+    if full_recorded:
+        covered_now = set(ev_final.topo_order)
+    else:
+        covered_now = set(cleared_now)
+        focus_cids = _extract_scope_focus_claims(report_meta.scope, known_cids)
+        if focus_cids is not None:
+            covered_now |= focus_cids & set(verified_evidence.keys())
+        else:
+            for att in attached:
+                pf_att = parsed_by_id.get(att["finding_id"])
+                if pf_att is not None and pf_att.title.lower().startswith("boundary:"):
+                    continue
+                if att["claim_id"] in verified_evidence:
+                    covered_now.add(att["claim_id"])
+
     if prior_review is None and (verified_evidence or full_recorded):
         pinned_cids = (
             list(ev_final.topo_order) if full_recorded else sorted(verified_evidence.keys())
@@ -5084,10 +5113,14 @@ def ingest_review(
                 cid: ev_final.claims[cid].non_prose_hash for cid in pinned_cids
             },
             "dispatched_subagents": _header_dispatched_subagents(report_meta.subagents_run),
+            "covered_claims": sorted(covered_now),
         }
         if full_recorded:
             pinned_rec["full_snapshot_hash"] = ev_final.full_snapshot_hash
         ledger.ingested_reviews[rev_hash] = pinned_rec
+    elif prior_review is not None and covered_now:
+        existing_cov = set(prior_review.get("covered_claims") or [])
+        prior_review["covered_claims"] = sorted(existing_cov | covered_now)
 
     return {
         "review_report": rev_rel,

@@ -27,14 +27,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `claim_ledger.py ingest-review --full` now requires a positive sub-agent
     dispatch count (`<N> specialists in <K> sub-agents` with `K >= 1`) and
     rejects voluntary `in-line` or zero-subagent reports unless `**Sub-agents
-    run**:` affirmatively records that sub-agents are unavailable on this host
-    or that the agent thread limit was reached, while allowing negated phrases
-    such as `(none in-line)`. `ingest-review` pins `dispatched_subagents`,
-    `non_prose_hashes`, and finding `review_hash` digests, and `plan-review`
+    run**:` includes a canonical affirmative fallback clause (such as
+    `sub-agents are unavailable on this host` or `agent thread limit reached`),
+    while allowing negated inline phrases such as `(none in-line)`.
+    `ingest-review` pins `dispatched_subagents`, `covered_claims`,
+    `non_prose_hashes` (including embedded Markdown results tables in anchored
+    report sections), and finding `review_hash` digests, and `plan-review`
     reports `unreviewed_dirty_claims` and `recommended_dispatch` (`subagents`
-    vs. `verification_re_review`), requiring a prior verified independent
-    sub-agent review matching current non-prose evidence and evaluator
-    check/provenance status before recommending a verification shortcut.
+    vs. `verification_re_review`), requiring positive proof of a prior verified
+    independent sub-agent review covering each dirty claim at its current
+    non-prose evidence hash before recommending a verification shortcut.
 
 - **Grouped multi-file undeclared input warnings & DVC macOS/sandbox guidance
   (`claim_declared_dag.py`, `claim_ledger.py`, `setup_workflow.py`,

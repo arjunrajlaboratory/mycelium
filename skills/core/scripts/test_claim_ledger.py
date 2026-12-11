@@ -4281,3 +4281,152 @@ def test_codex_r2_pr2_independent_dispatch_digest_binding_fallback_and_prose_sho
     assert plan_code_edit["mode"] == "scoped"
     assert plan_code_edit["dirty_claims"] == ["C3"]
     assert plan_code_edit["recommended_dispatch"] == "subagents"
+
+
+def test_codex_r3_pr2_positive_proof_scope_embedded_tables_fallback_legacy_and_successive_prose(
+    tmp_path: Path,
+) -> None:
+    """PR 2 Codex R3:
+    1. Out-of-focus boundary finding on C3 during --focus C1,C2 does NOT count as independent coverage of C3.
+    2. Negated unavailability ('not because sub-agents are unavailable on this host') fails --full.
+    3. Editing an embedded Markdown results table inside C3's anchored report section escalates to subagents.
+    4. Legacy ingested_reviews lacking dispatched_subagents do NOT falsely unlock verification_re_review.
+    5. Successive prose-only edits after an in-line verification clearance still retain independent coverage.
+    """
+    # 1. Out-of-focus boundary finding on C3 during --focus C1,C2.
+    repo1, ledger1 = _basic_repo(tmp_path / "r3_boundary")
+    ledger1.accept_assumption("C2", "a1", accepted_by="Dr. Ada Lovelace")
+    snap1 = cl.evaluate_ledger(ledger1, repo1).full_snapshot_hash
+    rev_b = _write(
+        repo1 / ".living" / "outputs" / "reviews" / "r3_boundary.md",
+        _valid_review(
+            snapshot=snap1,
+            scope="analysis directory `analysis/demo`; focus: C1, C2",
+            subagents_run="7 specialists in 5 sub-agents (scoped review)",
+            findings_body=(
+                "### Documentation & schema fidelity\n"
+                "#### Major\n"
+                "##### F1. boundary: C3 wording disagrees with C2\n"
+                "**Claims:** C3\n"
+            ),
+            tally_overrides={"Documentation & schema fidelity": (1, 0)},
+        ),
+    )
+    cl.ingest_review(ledger1, rev_b, repo1, clear_claims=["C1", "C2"])
+    plan1 = cl.plan_review(ledger1, repo1, analysis_dir="analysis/demo")
+    assert plan1["mode"] == "scoped"
+    assert plan1["dirty_claims"] == ["C3"]
+    assert plan1["recommended_dispatch"] == "subagents"
+
+    # 2. Negated unavailability in parenthetical note must fail --full.
+    repo2, ledger2 = _basic_repo(tmp_path / "r3_neg_unavail")
+    snap2 = cl.evaluate_ledger(ledger2, repo2).full_snapshot_hash
+    rev_neg = _write(
+        repo2 / ".living" / "outputs" / "reviews" / "r3_neg.md",
+        _valid_review(
+            snapshot=snap2,
+            scope="Whole analysis `analysis/demo`",
+            subagents_run="7 specialists in-line (not because sub-agents are unavailable on this host)",
+            findings_body="No findings.\n",
+        ),
+    )
+    res_neg = cl.ingest_review(ledger2, rev_neg, repo2, is_full_review=True)
+    assert res_neg["full_review_recorded"] is False, res_neg
+    assert ledger2.last_full_review_hash is None
+
+    # 3. Embedded results table cell edit inside REPORT.md -> subagents (not prose-only shortcut).
+    repo3, ledger3 = _basic_repo(tmp_path / "r3_embedded_table")
+    ledger3.accept_assumption("C2", "a1", accepted_by="Dr. Ada Lovelace")
+    rep3 = repo3 / "analysis" / "demo" / "REPORT.md"
+    rep3.write_text(
+        rep3.read_text(encoding="utf-8") + "\n| Term | p |\n| --- | --- |\n| Site | 0.01 |\n",
+        encoding="utf-8",
+    )
+    snap3 = cl.evaluate_ledger(ledger3, repo3).full_snapshot_hash
+    rev3 = _write(
+        repo3 / ".living" / "outputs" / "reviews" / "r3_full.md",
+        _valid_review(
+            snapshot=snap3,
+            scope="Whole analysis `analysis/demo`",
+            subagents_run="7 specialists in 5 sub-agents",
+            findings_body="No findings.\n",
+        ),
+    )
+    assert cl.ingest_review(ledger3, rev3, repo3, clear_claims=["C1", "C2", "C3"], is_full_review=True)[
+        "full_review_recorded"
+    ]
+    rep3.write_text(rep3.read_text(encoding="utf-8").replace("0.01", "0.99"), encoding="utf-8")
+    plan3 = cl.plan_review(ledger3, repo3, analysis_dir="analysis/demo")
+    assert plan3["dirty_claims"] == ["C3"]
+    assert plan3["recommended_dispatch"] == "subagents"
+
+    # 4. Legacy ingested_reviews lacking dispatched_subagents must NOT assume independent dispatch.
+    repo4, ledger4 = _basic_repo(tmp_path / "r3_legacy")
+    ledger4.accept_assumption("C2", "a1", accepted_by="Dr. Ada Lovelace")
+    snap4 = cl.evaluate_ledger(ledger4, repo4).full_snapshot_hash
+    rev4 = _write(
+        repo4 / ".living" / "outputs" / "reviews" / "r3_leg.md",
+        _valid_review(
+            snapshot=snap4,
+            scope="Whole analysis `analysis/demo`",
+            subagents_run="7 specialists in 5 sub-agents",
+            findings_body="No findings.\n",
+        ),
+    )
+    res4 = cl.ingest_review(ledger4, rev4, repo4, clear_claims=["C1", "C2", "C3"], is_full_review=True)
+    # Strip dispatched_subagents to simulate a pre-upgrade ledger entry.
+    ledger4.ingested_reviews[res4["review_hash"]].pop("dispatched_subagents", None)
+    rep4 = repo4 / "analysis" / "demo" / "REPORT.md"
+    rep4.write_text(
+        rep4.read_text(encoding="utf-8").replace(
+            "Site effect survives adjustment for age and panel.",
+            "Site effect survives adjustment for age and gene panel.",
+        ),
+        encoding="utf-8",
+    )
+    plan4 = cl.plan_review(ledger4, repo4, analysis_dir="analysis/demo")
+    assert plan4["dirty_claims"] == ["C3"]
+    assert plan4["recommended_dispatch"] == "subagents"
+
+    # 5. Successive prose-only edits after an in-line verification clearance still retain independent coverage.
+    repo5, ledger5 = _basic_repo(tmp_path / "r3_successive_prose")
+    ledger5.accept_assumption("C2", "a1", accepted_by="Dr. Ada Lovelace")
+    snap5 = cl.evaluate_ledger(ledger5, repo5).full_snapshot_hash
+    rev5_sub = _write(
+        repo5 / ".living" / "outputs" / "reviews" / "r5_sub.md",
+        _valid_review(
+            snapshot=snap5,
+            scope="analysis directory `analysis/demo`; focus: C1, C2, C3",
+            subagents_run="7 specialists in 5 sub-agents (scoped review)",
+            findings_body="No findings.\n",
+        ),
+    )
+    cl.ingest_review(ledger5, rev5_sub, repo5, clear_claims=["C1", "C2", "C3"])
+    rep5 = repo5 / "analysis" / "demo" / "REPORT.md"
+    # First prose-only edit -> cleared via in-line verification re-review.
+    rep5.write_text(
+        rep5.read_text(encoding="utf-8").replace(
+            "Site effect survives adjustment for age and panel.",
+            "Site effect survives adjustment for age and gene panel (pass 1).",
+        ),
+        encoding="utf-8",
+    )
+    assert cl.plan_review(ledger5, repo5, analysis_dir="analysis/demo")["recommended_dispatch"] == "verification_re_review"
+    rev5_inline = _write(
+        repo5 / ".living" / "outputs" / "reviews" / "r5_inline.md",
+        _valid_review(
+            snapshot=cl.evaluate_ledger(ledger5, repo5).full_snapshot_hash,
+            scope="analysis directory `analysis/demo`; focus: C3; cleared: C1, C2",
+            subagents_run="7 specialists in-line (scoped verification re-review; results-and-claims run first)",
+            findings_body="No findings.\n",
+        ),
+    )
+    assert "C3" in cl.ingest_review(ledger5, rev5_inline, repo5, clear_claims=["C3"])["cleared_claims"]
+    # Second prose-only edit -> original independent review still matches non-prose evidence!
+    rep5.write_text(
+        rep5.read_text(encoding="utf-8").replace("(pass 1)", "(pass 2)"),
+        encoding="utf-8",
+    )
+    plan5_second = cl.plan_review(ledger5, repo5, analysis_dir="analysis/demo")
+    assert plan5_second["dirty_claims"] == ["C3"]
+    assert plan5_second["recommended_dispatch"] == "verification_re_review"
