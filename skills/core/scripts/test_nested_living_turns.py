@@ -581,3 +581,26 @@ def test_a_refused_hook_outside_the_subproject_still_drops_the_scope(
     learnings.unlink()
     learnings.write_text(saved)
     assert not (session.run_dir / "session-scope.txt").exists()
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+def test_notes_tracked_as_dot_living_capitalised_are_never_work(tmp_path, host, in_folder):
+    repo = _repo(tmp_path)
+    probe = tmp_path / "Probe"
+    probe.mkdir()
+    if not (tmp_path / "probe").exists():
+        pytest.skip("needs a case-insensitive volume")
+    subprocess.run(["git", "-C", str(repo), "mv", ".living", ".Living-tmp"], check=True)
+    subprocess.run(["git", "-C", str(repo), "mv", ".Living-tmp", ".Living"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t",
+         "commit", "-q", "-m", "capitalise notes"],
+        check=True,
+    )
+    session = Session(repo, host, in_folder, "capital-notes")
+    session.start()
+    assert not _blocked(session.stop())
+    assert not _blocked(session.stop())
+    # A sibling's notes edit is notes, not this session's work.
+    _note(repo / "other" / ".living", "sibling note")
+    assert not _blocked(session.stop())

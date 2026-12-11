@@ -956,6 +956,8 @@ mycelium_reopen_post_tool_transaction() {
 # checkout's file, and a run directory there removes it here. Comparison is
 # exact, so a folder spelled differently drops the scope too: being unscoped
 # only ever makes Stop see more.
+# mycelium_drop_scope_outside REPO_ROOT CWD [force]: with ``force`` the
+# scope is dropped even when CWD lies inside it (CWD is in a submodule).
 # True when every component of RELATIVE below BASE is a real folder (none a
 # link), so a path built from them stays inside BASE.
 mycelium__no_linked_component() {
@@ -1021,6 +1023,13 @@ mycelium_drop_scope_outside() {
           ;;
       esac
     fi
+    # Inside the scope by path, but in a repository of its own there (a
+    # submodule or a nested clone): not this checkout's scope either.
+    if [[ "$inside" == true ]]; then
+      line=$(git -c core.fsmonitor=false -C "$here" rev-parse --show-toplevel 2>/dev/null) || line=""
+      line=$(cd "$line" 2>/dev/null && pwd -P) || line=""
+      [[ "$line" == "$repo" ]] || inside=false
+    fi
   fi
   # Other checkouts of this repository (only when it has linked worktrees,
   # which plain file tests tell): a run directory there means this session
@@ -1042,13 +1051,17 @@ mycelium_drop_scope_outside() {
     done < <(git -C "$repo" worktree list --porcelain 2>/dev/null)
   fi
   # A submodule is a checkout of its own: the enclosing checkout's scope
-  # cannot hold the folder the session is in now either.
+  # cannot hold the folder the session is in now, even one inside the scope
+  # (``force``). The filesystem monitor is off for this one lookup: it would
+  # run the enclosing checkout's monitor, with no time limit.
   if [[ -z "${STATE_DIR:-}" && -n "$repo" ]]; then
-    other=$(git -C "$repo" rev-parse --show-superproject-working-tree 2>/dev/null) || other=""
+    other=$(git -c core.fsmonitor=false -C "$repo" \
+      rev-parse --show-superproject-working-tree 2>/dev/null) || other=""
     if [[ -n "$other" && "$other" != "$repo" ]]; then
-      mycelium_drop_scope_outside "$other" "$cwd"
+      mycelium_drop_scope_outside "$other" "$cwd" force
     fi
   fi
+  [[ "${3:-}" != force ]] || inside=false
   [[ "$inside" == true || "$own" != true ]] && return 0
   rm -f "$file" 2>/dev/null || true
 }

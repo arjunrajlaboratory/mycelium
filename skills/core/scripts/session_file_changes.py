@@ -312,6 +312,15 @@ def _is_runtime_path(path: str) -> bool:
 _RUNTIME_RAW = tuple(b"/" + os.fsencode(name) + b"/" for name in sorted(_RUNTIME_DIRS))
 
 
+def _raw_is_notes(raw: bytes) -> bool:
+    """True when a path from git's listing lies inside a ``.living`` folder.
+
+    Any spelling counts, as in ``_in_scope``: on a case-insensitive volume
+    ``.Living`` is the notes folder.
+    """
+    return b"/.living/" in b"/" + raw.lower().rpartition(b"/")[0] + b"/"
+
+
 def _raw_inside(raw: bytes, markers: tuple[bytes, ...]) -> bool:
     """True when a path from git's listing lies inside one of ``markers``.
 
@@ -377,6 +386,35 @@ def _stale_listing_summary(summary: dict[str, Any]) -> bool:
         return False
     from_listing = "visited" in summary or "listed" in summary
     return from_listing and summary.get("format") != _UNTRACKED_SUMMARY_FORMAT
+
+
+_NOTES_SUMMARY_KEYS = ("notes_listed", "notes_truncated", "notes_names", "notes_digest")
+
+
+def _overflow_change(before: Any, after: Any) -> str | None:
+    """How a shared overflow_dirs entry changed: None, ``"notes"`` or ``"work"``.
+
+    ``"notes"`` when only the notes inside it changed (see
+    ``_untracked_summaries``); any other change, or one that cannot be told
+    apart, is ``"work"``.
+    """
+    if not _overflow_changed(before, after):
+        return None
+    b_sum = before.get("summary") if isinstance(before, dict) else None
+    a_sum = after.get("summary") if isinstance(after, dict) else None
+    if not (isinstance(b_sum, dict) and isinstance(a_sum, dict)):
+        return "work"
+    if not all(key in b_sum and key in a_sum for key in _NOTES_SUMMARY_KEYS):
+        return "work"
+    if _stale_listing_summary(b_sum) or _stale_listing_summary(a_sum):
+        return "work"
+    for field in ("mode", "ino"):
+        if before["stat"].get(field) != after["stat"].get(field):
+            return "work"
+    project = {k: v for k, v in b_sum.items() if k not in _NOTES_SUMMARY_KEYS}
+    if project != {k: v for k, v in a_sum.items() if k not in _NOTES_SUMMARY_KEYS}:
+        return "work"
+    return "notes"
 
 
 def _overflow_changed(before: Any, after: Any) -> bool:
@@ -798,7 +836,7 @@ def _stream_untracked(
     return "ok" if returncode == 0 else "failed"
 
 
-_UNTRACKED_SUMMARY_FORMAT = 2
+_UNTRACKED_SUMMARY_FORMAT = 4
 _NAME_SUM_MODULUS = 1 << 128
 
 
@@ -824,46 +862,53 @@ def _untracked_summaries(
     # fingerprint covers the ``limit`` smallest paths of both runs together, so
     # a file staged inside moves between runs without changing it. Only the
     # first ``limit`` of each run can be among them, which bounds memory.
-    listed: dict[str, int] = {}
+    # Notes (paths inside a ``.living`` folder, any spelling) are kept apart
+    # from project files: their own count, name sum and sample, so notes can
+    # never crowd project files out of the sample, and a change to notes
+    # alone can be reported as notes rather than work (_overflow_change).
+    listed: dict[tuple[str, bool], int] = {}
     # Every listed name counts toward an order-independent sum of name
     # hashes, so a rename anywhere in the directory changes the fingerprint,
     # not only one inside the sampled paths. Only the sample is stat'ed.
-    names: dict[str, int] = {}
-    picks: dict[str, list[bytes]] = {}
-    run_state: dict[str, list[Any]] = {}  # owner -> [last path, paths kept in this run]
+    names: dict[tuple[str, bool], int] = {}
+    picks: dict[tuple[str, bool], list[bytes]] = {}
+    # (owner, notes?) -> [last path, paths kept in this run]
+    run_state: dict[tuple[str, bool], list[Any]] = {}
 
     def visit(owner: str, raw: bytes) -> None:
-        listed[owner] = listed.get(owner, 0) + 1
-        names[owner] = (
-            names.get(owner, 0) + int.from_bytes(hashlib.sha256(raw).digest()[:16], "big")
+        key = (owner, _raw_is_notes(raw))
+        listed[key] = listed.get(key, 0) + 1
+        names[key] = (
+            names.get(key, 0) + int.from_bytes(hashlib.sha256(raw).digest()[:16], "big")
         ) % _NAME_SUM_MODULUS
-        state = run_state.setdefault(owner, [b"", 0])
+        state = run_state.setdefault(key, [b"", 0])
         if raw < state[0]:
             state[1] = 0  # the listing started its next sorted run
         state[0] = raw
         if state[1] < limit:
             state[1] += 1
-            picks.setdefault(owner, []).append(raw)
+            picks.setdefault(key, []).append(raw)
 
     def summarize(rel_dir: str) -> dict[str, Any]:
-        digest = hashlib.sha256()
-        for raw in sorted(picks.pop(rel_dir, []))[:limit]:
-            try:
-                st = os.lstat(os.path.join(root, raw.rstrip(b"/")))
-            except OSError:
-                return {"error": True}
-            digest.update(
-                raw
-                + f"\0{st.st_mode}\0{st.st_size}\0{st.st_mtime_ns}\0{st.st_ctime_ns}\0{st.st_ino}\n".encode()
-            )
-        count = listed.get(rel_dir, 0)
-        return {
-            "format": _UNTRACKED_SUMMARY_FORMAT,
-            "listed": count,
-            "truncated": count > limit,
-            "names": f"{names.get(rel_dir, 0):032x}",
-            "digest": digest.hexdigest(),
-        }
+        summary: dict[str, Any] = {"format": _UNTRACKED_SUMMARY_FORMAT}
+        for notes, prefix in ((False, ""), (True, "notes_")):
+            key = (rel_dir, notes)
+            digest = hashlib.sha256()
+            for raw in sorted(picks.pop(key, []))[:limit]:
+                try:
+                    st = os.lstat(os.path.join(root, raw.rstrip(b"/")))
+                except OSError:
+                    return {"error": True}
+                digest.update(
+                    raw
+                    + f"\0{st.st_mode}\0{st.st_size}\0{st.st_mtime_ns}\0{st.st_ctime_ns}\0{st.st_ino}\n".encode()
+                )
+            count = listed.get(key, 0)
+            summary[prefix + "listed"] = count
+            summary[prefix + "truncated"] = count > limit
+            summary[prefix + "names"] = f"{names.get(key, 0):032x}"
+            summary[prefix + "digest"] = digest.hexdigest()
+        return summary
 
     summaries: dict[str, dict[str, Any]] = {}
     for start in range(0, len(ordered), _UNTRACKED_CHUNK):
@@ -876,7 +921,8 @@ def _untracked_summaries(
                 summaries[rel_dir] = {"error": True}
             else:
                 summaries[rel_dir] = summarize(rel_dir)
-            picks.pop(rel_dir, None)
+            picks.pop((rel_dir, False), None)
+            picks.pop((rel_dir, True), None)
     return summaries
 
 
@@ -1951,10 +1997,17 @@ def _collect_worktree_changes(
             if _overflow_in_scope(
                 shared_overflow, current_overflow[shared_overflow], scope_roots,
                 notes_roots,
-            ) and _overflow_changed(
-                baseline_overflow[shared_overflow], current_overflow[shared_overflow]
             ):
-                changed.add(shared_overflow)
+                kind = _overflow_change(
+                    baseline_overflow[shared_overflow], current_overflow[shared_overflow]
+                )
+                if kind == "work":
+                    changed.add(shared_overflow)
+                elif kind == "notes":
+                    # Notes alone changed: report them as notes (Stop never
+                    # counts a path inside a ``.living/`` folder as work), so
+                    # the turn is still seen and its baseline moves on.
+                    changed.add(shared_overflow.rstrip("/") + "/.living/")
         if comparator is None:
             comparator = _ContentComparator(repo_root, baseline, start_ts, None)
         must_verify: list[str] = []

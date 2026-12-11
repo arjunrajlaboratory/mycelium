@@ -374,3 +374,99 @@ def test_the_dispatcher_leaves_a_plain_repository_alone(tmp_path):
     # more, and nothing is written in the repository.
     assert marker.read_text().count("run") == 2
     assert sorted(p.name for p in repo.iterdir()) == [".git"]
+
+
+def _scoped_codex_start(main: Path) -> Path:
+    home = {"cwd": str(main / "sub"), "session_id": SID}
+    start = _run("codex", "mycelium-health.sh", main,
+                 {**home, "source": "startup", "hook_event_name": "SessionStart"})
+    assert start.returncode == 0, start.stderr
+    scope = main / ".mycelium" / "run" / "codex" / SID / "session-scope.txt"
+    assert scope.exists()
+    return scope
+
+
+def _dispatch(hook: str, repo_cwd: Path, folder: Path):
+    env = os.environ.copy()
+    env.pop("CLAUDE_PROJECT_DIR", None)
+    env["PLUGIN_ROOT"] = str(DISPATCH.parent.parent)
+    payload = {"cwd": str(folder), "session_id": SID, "hook_event_name": "Stop",
+               "stop_hook_active": False, "source": "compact"}
+    result = subprocess.run(
+        ["bash", str(DISPATCH), hook], cwd=repo_cwd, input=json.dumps(payload),
+        text=True, capture_output=True, env=env, check=False, timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    return result
+
+
+@pytest.mark.parametrize("hook", ["mycelium-health.sh", "mycelium-stop-check.sh"])
+def test_a_refused_codex_hook_in_the_same_checkout_drops_the_scope(tmp_path, hook):
+    # No linked worktree: the scope file in this checkout is enough reason
+    # for the dispatcher to look.
+    main = tmp_path / "solo"
+    main.mkdir()
+    _git("init", "-q", "-b", "main", str(main))
+    for folder in (main, main / "sub"):
+        (folder / ".living").mkdir(parents=True)
+        for name in ("learnings.md", "decisions.md", "conventions.md"):
+            (folder / ".living" / name).write_text(f"# {name}\n")
+    (main / ".gitignore").write_text(".mycelium/\n")
+    _git("-C", str(main), "add", "-A")
+    _git("-C", str(main), "-c", "user.email=t@t", "-c", "user.name=T",
+         "commit", "-q", "-m", "init")
+    scope = _scoped_codex_start(main)
+    (main / ".living").rename(main / ".living-away")
+    _dispatch(hook, main, main)
+    (main / ".living-away").rename(main / ".living")
+    assert not scope.exists()
+
+
+def test_a_submodule_cloned_in_place_still_drops_the_scope(tmp_path):
+    # A submodule made by adding an existing clone keeps a real .git folder.
+    main, _ = _checkouts(tmp_path)
+    scope = _scoped_codex_start(main)
+    vendor = main / "vendor"
+    _git("init", "-q", "-b", "main", str(vendor))
+    (vendor / "a.txt").write_text("a\n")
+    _git("-C", str(vendor), "add", "-A")
+    _git("-C", str(vendor), "-c", "user.email=t@t", "-c", "user.name=T",
+         "commit", "-q", "-m", "a")
+    _git("-C", str(main), "submodule", "add", "-q", "./vendor", "vendor")
+    assert (vendor / ".git").is_dir()
+    # The refused hook's superproject lookup must not run the enclosing
+    # checkout's filesystem monitor (it has no time limit).
+    marker = tmp_path / "fsmonitor-ran"
+    monitor = tmp_path / "monitor.sh"
+    monitor.write_text(f"#!/bin/sh\ntouch '{marker}'\nexit 1\n")
+    monitor.chmod(0o755)
+    _git("-C", str(main), "config", "core.fsmonitor", str(monitor))
+    _dispatch("mycelium-stop-check.sh", vendor, vendor)
+    assert not scope.exists()
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+def test_a_submodule_inside_the_subproject_drops_the_scope(tmp_path, host, in_folder):
+    main, _ = _checkouts(tmp_path)
+    lib = tmp_path / "lib"
+    _git("init", "-q", "-b", "main", str(lib))
+    (lib / "a.txt").write_text("a\n")
+    _git("-C", str(lib), "add", "-A")
+    _git("-C", str(lib), "-c", "user.email=t@t", "-c", "user.name=T",
+         "commit", "-q", "-m", "lib")
+    _git("-C", str(main), "-c", "protocol.file.allow=always",
+         "submodule", "add", "-q", str(lib), "sub/vendor")
+    _git("-C", str(main), "commit", "-q", "-m", "vendor")
+    start_cwd = main / "sub" if in_folder else main
+    home = {"cwd": str(main / "sub"), "session_id": SID}
+    start = _run(host, "mycelium-health.sh", start_cwd,
+                 {**home, "source": "startup", "hook_event_name": "SessionStart"})
+    assert start.returncode == 0, start.stderr
+    scope = main / ".mycelium" / "run" / host / SID / "session-scope.txt"
+    assert scope.exists()
+    vendor = main / "sub" / "vendor"
+    _run(host, "mycelium-stop-check.sh", vendor,
+         {"cwd": str(vendor), "session_id": SID,
+          "hook_event_name": "Stop", "stop_hook_active": False})
+    assert not scope.exists()

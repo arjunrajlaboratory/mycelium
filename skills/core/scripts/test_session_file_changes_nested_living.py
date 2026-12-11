@@ -597,7 +597,8 @@ def test_a_capped_folder_holding_an_accepted_notes_folder_is_seen(
     assert "oldproj/" in baseline["overflow_dirs"]
     assert "oldproj" in baseline["nested_living_roots"]
     _append(old / ".living" / "learnings.md")
-    assert _collect_scoped(repo, baseline, ("sub",)) == ["oldproj/"]
+    # Seen as notes: Stop never counts them as work.
+    assert _collect_scoped(repo, baseline, ("sub",)) == ["oldproj/.living/"]
 
 
 def test_a_notes_folder_in_another_spelling_counts_in_scope():
@@ -607,3 +608,48 @@ def test_a_notes_folder_in_another_spelling_counts_in_scope():
     assert sfc._in_scope("other/.LIVING/decisions.md", ("sub",))
     assert not sfc._in_scope("other/.Living", ("sub",))
     assert not sfc._in_scope("other/x.py", ("sub",))
+
+
+def _touch_later(path: Path, text: str) -> None:
+    before = path.stat().st_mtime_ns
+    path.write_text(text)
+    os.utime(path, ns=(before + 5_000_000_000, before + 5_000_000_000))
+
+
+def test_notes_never_crowd_project_files_out_of_a_capped_fingerprint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The fingerprint samples a capped folder's smallest paths; ``.living/``
+    # sorts first, so notes alone could fill the sample and hide every
+    # project file. Notes get their own sample.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "3")
+    repo = _repo(tmp_path)
+    lab = repo / "lab"
+    _notes(lab)
+    (lab / ".living" / "log").mkdir()
+    for idx in range(6):
+        (lab / ".living" / "log" / f"{idx}.md").write_text("n\n")
+    (lab / "analysis.py").write_text("x = 1\n")
+    baseline = sfc.build_snapshot(repo, [str(repo)])
+    assert "lab/" in baseline["overflow_dirs"]
+    _touch_later(lab / "analysis.py", "x = 2\n")
+    assert _collect(repo, baseline) == ["lab/"]
+
+
+def test_a_notes_only_change_in_a_capped_folder_is_reported_as_notes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A root session writing notes in an untracked, capped subproject: seen
+    # (the baseline moves on) but never project work.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "3")
+    repo = _repo(tmp_path)
+    lab = repo / "lab"
+    _notes(lab)
+    for idx in range(6):
+        (lab / f"f{idx}.txt").write_text("x\n")
+    baseline = sfc.build_snapshot(repo, [str(repo)])
+    assert "lab/" in baseline["overflow_dirs"]
+    _append(lab / ".living" / "learnings.md")
+    assert _collect(repo, baseline) == ["lab/.living/"]
+    _touch_later(lab / "f0.txt", "y\n")
+    assert _collect(repo, baseline) == ["lab/"]

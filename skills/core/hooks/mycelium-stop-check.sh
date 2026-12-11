@@ -128,7 +128,9 @@ mycelium_stop_reopen_for_shell_changes() {
   # project work, as in the transaction's own count of changed files.
   while IFS= read -r changed_path; do
     case "$changed_path" in
-      ""|.living/*|*/.living/*) continue ;;
+      # Any spelling: on a case-insensitive volume .Living is the notes
+      # folder, as session_file_changes.py counts it.
+      ""|.[Ll][Ii][Vv][Ii][Nn][Gg]/*|*/.[Ll][Ii][Vv][Ii][Nn][Gg]/*) continue ;;
     esac
     project_changed=true
   done <<<"$changed"
@@ -1414,7 +1416,7 @@ if [[ "$ACTIVE_MARKER_VALID" == true ]]; then
     # reflection nor appear among the changed files a block names. The
     # session's full file list still feeds the registry row and handoff.
     PROJECT_CHANGED_FILES=$(printf '%s\n' "$SESSION_CHANGED_FILES" \
-      | LC_ALL=C grep -v -E '(^|/)\.living/' | LC_ALL=C sed '/^$/d' || true)
+      | LC_ALL=C grep -v -E '(^|/)\.[Ll][Ii][Vv][Ii][Nn][Gg]/' | LC_ALL=C sed '/^$/d' || true)
     PROJECT_FILES_CHANGED=0
     if [ -n "$PROJECT_CHANGED_FILES" ]; then
       PROJECT_FILES_CHANGED=$(printf '%s\n' "$PROJECT_CHANGED_FILES" | LC_ALL=C grep -c . || true)

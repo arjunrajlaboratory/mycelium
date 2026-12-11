@@ -26,16 +26,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whole repository counts again, as before this change. A session whose state
   folder (`MYCELIUM_STATE_DIR`) is absolute or holds `.` or `..` is never
   scoped. Not tracked: a visit to a separate clone of the repository, or to a
-  folder outside any Git repository. Folder names match without regard to
-  case or Unicode form. The trade-off: while the scope holds, a subproject
-  session's shell writes outside its folder (`../shared_data/`, a root-level
-  `lib/`) are not counted; edits made with the host's edit tools still are.
+  folder outside any Git repository. Folder names match without regard to case
+  or Unicode form, and notes folders count in any spelling (`.Living`). The
+  trade-off: while the scope holds, a subproject session's shell writes
+  outside its folder (`../shared_data/`, a root-level `lib/`) are not counted;
+  edits made with the host's edit tools still are.
 - **Host and Mycelium runtime folders are never project changes.** Files under
   a `.mycelium/`, `.claude/` or `.codex/` folder at any depth (a subproject's
   own session state, host scratch files, local settings) no longer count
   toward Stop, tracked ones included (`.claude/settings.json`,
   `.claude/commands/`), as the edit-tool tracker already treated them, and
-  they no longer move the fingerprint of a capped untracked folder. A project
+  they no longer move the fingerprint of a capped untracked folder. Notes in
+  a capped folder are fingerprinted apart from its project files, so they
+  never crowd project files out of the sample, and a change to notes alone is
+  reported as notes, never as work. A project
   file moved into one of these folders still counts by its old path, and a
   file or folder only named like one (`claude/`, `.claude-notes/`, a file
   named `.codex`) still counts. Based on the subproject half of #209.
