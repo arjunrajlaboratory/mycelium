@@ -16,7 +16,8 @@
 # and accept whole seconds from 1 to 99; any other value means the default.
 # Known limit: a stat or exec stuck in uninterruptible I/O (a hard-mounted dead
 # network share) ignores SIGKILL, so no shell-level bound can end that probe.
-# If no system sleep exists, probes run unbounded, as they did before.
+# If no system sleep exists (/bin, /usr/bin, or NixOS's system profile), probes
+# run unbounded, as they did before.
 
 mycelium__is_safe_abs_path() {
   local candidate="$1"
@@ -38,76 +39,65 @@ mycelium__limit_seconds() {
 }
 
 # Runs "$1" -I -S -c ... from / with stdin closed, for at most "$2" seconds.
-# The probe runs as its own process group (set -m): a leader subshell, the
-# candidate as its child, and a watchdog inside the same group that kills the
-# whole group (kill 0) when the limit passes. That reaches a shim's children
-# too, which would otherwise hold the output pipe open, and it still fires if
-# the caller is killed first (the PreToolUse wrapper's watchdog SIGKILLs its
-# own group, which no longer contains the candidate). When the candidate exits
-# in time, the leader stops the watchdog with TERM and reaps it, so a healthy
-# probe leaves no zombie even where PID 1 never reaps; the final group kill
-# then only removes what a shim left running. The function body is a subshell,
-# so set -m and cd never leak.
+# The probe runs as its own process group (set -m). Its leader starts a system
+# timer, then the candidate inside a wrapper that SIGKILLs the timer as soon as
+# the candidate exits, and waits for the timer. If the timer ran out, the leader
+# kills the whole group (kill 0): that reaches a shim's children too, which
+# would otherwise hold the output pipe open. If the timer was killed, the
+# candidate finished in time and the leader reaps the wrapper. Every process is
+# the leader's own child, so a healthy probe leaves no zombie even where PID 1
+# never reaps, and no signal handshake can be lost. If the caller is killed
+# first (the PreToolUse wrapper's watchdog SIGKILLs its own group, which does
+# not contain the probe's group), the leader lives on and still kills the
+# group when the timer runs out. The function body is a subshell, so set -m,
+# cd and its stderr never leak.
 #
 # The group is a background group, so when the hook has a controlling terminal
-# a member that touches it would stop the whole group, watchdog included. The
-# group therefore ignores TTIN, TTOU and TSTP before anything is forked, and the
-# candidate inherits that, so a terminal read fails (EIO) instead of stopping.
-# The timer is a system sleep, never one found through a relative PATH entry.
-# Known limit: a helper that leaves the group (setsid) while holding stdout
-# keeps the probe waiting until it exits.
+# a member that touches it would stop the whole group. The leader therefore
+# ignores TTIN, TTOU and TSTP before it forks anything, and its children
+# inherit that, so a terminal read fails (EIO) instead of stopping. The timer
+# is a system sleep, never one found through PATH. Known limit: a helper that
+# leaves the group (setsid) while holding stdout keeps the probe waiting until
+# it exits.
 mycelium__run_bounded_probe() (
   candidate="$1"
   limit="$2"
+  # Job control can report a harmless setpgid race on stderr.
+  exec 2>/dev/null
   cd / || exit 1
+  # Only a system timer: any PATH directory may belong to the workspace.
   timer=""
-  if [[ -x /bin/sleep ]]; then
-    timer=/bin/sleep
-  elif [[ -x /usr/bin/sleep ]]; then
-    timer=/usr/bin/sleep
-  else
-    timer="$(command -v sleep 2>/dev/null)" || timer=""
-    case "$timer" in
-      /*) ;;
-      *) timer="" ;;
-    esac
-  fi
+  for t in /bin/sleep /usr/bin/sleep /run/current-system/sw/bin/sleep; do
+    if [[ -x "$t" ]]; then
+      timer="$t"
+      break
+    fi
+  done
   set -m
   (
     trap '' TTIN TTOU TSTP
-    dog=""
-    if [[ -n "$timer" ]]; then
-      (
-        # TERM may arrive before nap is set, so it only raises a flag that
-        # is checked once nap exists; a trapped TERM also ends the wait.
-        stop=""
-        trap 'stop=1' TERM
-        "$timer" "$limit" &
-        nap=$!
-        [[ -z "$stop" ]] && wait "$nap"
-        if [[ -n "$stop" ]]; then
-          kill -KILL "$nap" 2>/dev/null
-          wait "$nap" 2>/dev/null
-          exit 0
-        fi
-        kill -KILL 0
-      ) </dev/null >/dev/null 2>&1 &
-      dog=$!
+    if [[ -z "$timer" ]]; then
+      exec "$candidate" -I -S -c 'import sys; sys.exit(1) if sys.version_info < (3, 11) else print(sys.executable)' </dev/null
     fi
-    "$candidate" -I -S -c 'import sys; sys.exit(1) if sys.version_info < (3, 11) else print(sys.executable)' </dev/null 2>/dev/null
-    status=$?
-    if [[ -n "$dog" ]]; then
-      kill -TERM "$dog" 2>/dev/null
-      wait "$dog" 2>/dev/null
+    "$timer" "$limit" </dev/null >/dev/null &
+    nap=$!
+    (
+      "$candidate" -I -S -c 'import sys; sys.exit(1) if sys.version_info < (3, 11) else print(sys.executable)' </dev/null
+      status=$?
+      kill -KILL "$nap"
+      exit "$status"
+    ) &
+    probe=$!
+    if wait "$nap"; then
+      kill -KILL 0
     fi
-    exit "$status"
+    wait "$probe"
   ) &
   pid=$!
   set +m
-  # The shell reports a killed job ("Killed: 9") on its own stderr.
-  { wait "$pid"; } 2>/dev/null
+  wait "$pid"
   status=$?
-  kill -KILL -- "-$pid" 2>/dev/null
+  kill -KILL -- "-$pid"
   exit "$status"
 )
 

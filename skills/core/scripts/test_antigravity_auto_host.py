@@ -421,7 +421,9 @@ def _alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
-    return True
+    # A zombie (dead, not yet reaped where PID 1 does not reap) is not running.
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout
+    return bool(state.strip()) and not state.strip().startswith("Z")
 
 
 def _assert_no_strays(pid_log: Path, grace: float = 2.0) -> None:
@@ -634,6 +636,30 @@ def test_portable_python_resolver_successful_probe_leaves_no_watchdog(tmp_path, 
         except OSError:
             pass
     assert not left, f"watchdog timers left running: {left}"
+
+
+@pytest.mark.parametrize("shell", RESOLVER_SHELLS)
+def test_portable_python_resolver_works_when_launched_with_signals_ignored(tmp_path, shell):
+    # A host may start hooks with SIGTERM (or other signals) ignored, which a
+    # non-interactive bash cannot trap again. Cancelling the watchdog must not
+    # depend on a trap, or every valid probe would wait out the limit and fail.
+    good = _good_python(tmp_path / "good_bin", "python3")
+    env = {"PATH": str(good.parent), "HOME": str(tmp_path), "MYCELIUM_PYTHON": str(good),
+           "MYCELIUM__PYTHON_PROBE_SECONDS": "5"}
+
+    def ignore_signals():
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
+            signal.signal(sig, signal.SIG_IGN)
+
+    t0 = time.monotonic()
+    res = subprocess.run(
+        [shell, str(PYTHON_RESOLVER)], env=env, capture_output=True, text=True, timeout=20,
+        preexec_fn=ignore_signals,
+    )
+    elapsed = time.monotonic() - t0
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.strip() == str(Path(sys.executable))
+    assert elapsed < 3.0, elapsed
 
 
 @pytest.mark.parametrize("shell", RESOLVER_SHELLS)
