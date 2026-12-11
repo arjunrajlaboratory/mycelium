@@ -23,6 +23,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import time
@@ -133,10 +134,8 @@ def test_due_audit_runs_in_code_and_lists_unpromoted_recent_titles(tmp_path, hom
     assert _stamp_is_fresh(stamp)
     audit = context[context.index("KNOWLEDGE PROMOTION:"):].split("\n\n")[0]
     assert "2 learnings" in audit
-    assert _candidate_args(audit) == [
-        ["--source-root", str(repo / "sub"), "--title", "Subproject lesson"],
-        ["--source-root", str(repo), "--title", "Pandas merge drops NaN keys"],
-    ]
+    assert [title for _id, title in _listed(audit)] == [
+        "Subproject lesson", "Pandas merge drops NaN keys"]
     for absent in ("Already promoted lesson", "An old lesson", "Fenced example heading"):
         assert absent not in audit
     _promotion(audit, repo)
@@ -148,43 +147,138 @@ def test_due_audit_runs_in_code_and_lists_unpromoted_recent_titles(tmp_path, hom
     assert "KNOWLEDGE AUDIT" not in context and "KNOWLEDGE PROMOTION" not in context
 
 
-def _promotion(text: str, scan_root: Path) -> None:
-    """An instruction a subagent can carry out from the text alone."""
+ID = r"[0-9a-f]{8}"
+
+
+def _listed(text: str) -> list[tuple[str, str]]:
+    """(id, title) of each candidate the text shows; a title runs to the next
+    candidate or the end of the list."""
+    return re.findall(
+        rf"\(({ID})\) (.*?)(?=; \({ID}\) |\. More candidates: |; the other \d+ come back"
+        rf"|\.(?: \d+ global|$)| \[details omitted)", text)
+
+
+def _candidates_file(repo: Path) -> Path:
+    [found] = list((repo / ".mycelium").rglob("knowledge-promotion-candidates.json"))
+    return found
+
+
+def _promotion(text: str, repo: Path) -> None:
+    """An instruction a subagent can carry out from the text alone. Titles,
+    source roots and the store come from the candidates file by id: none of
+    them is ever an argument the agent copies."""
+    cfile = _candidates_file(repo)
     for part in ("background subagent", "if your host has one",
                  "after the current task's work, without interrupting it",
-                 f"python3 {RECORD} global --global-dir ", "copied as given",
-                 f"--source-root {shlex.quote(str(scan_root))}",
-                 "--domain", "--title", "--what", "--evidence", "--when-useful",
+                 f"python3 {RECORD} global --candidates-file {shlex.quote(str(cfile))} "
+                 "--candidate <its id>",
+                 "--domain", "--what", "--evidence", "--when-useful",
                  "--promoted-by 'backfill by mycelium'", "applies beyond its project",
                  "needs no user input"):
         assert part in text, (part, text)
-    for word in BOOSTERS:
-        assert word not in text, word
+    for absent in ("--title", "--source-root", "--global-dir", *BOOSTERS):
+        assert absent not in text, absent
 
 
-def _candidate_args(text: str) -> list[list[str]]:
-    """Each listed candidate's ready-made arguments, as a shell would split them."""
-    return [shlex.split(m) for m in re.findall(r"\(\d+\) (--source-root .*?)(?=; \(\d+\) |\. More candidates: |; the other |\.$|\. \d+ global|\. KNOWLEDGE)", text)]
+def _promote(cfile: Path, cid: str, cwd: Path, home: Path, *extra: str) -> subprocess.CompletedProcess:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("MYCELIUM_")}
+    env["HOME"] = str(home)
+    return subprocess.run(
+        [sys.executable, str(RECORD), "global", "--candidates-file", str(cfile), "--candidate", cid,
+         "--domain", "data-io", "--what", "A general pattern.", "--evidence", "Seen in a run.",
+         "--when-useful", "When it applies.", "--promoted-by", "backfill by mycelium", *extra],
+        cwd=cwd, env=env, capture_output=True, text=True)
 
 
-def test_candidate_arguments_are_shell_quoted_and_name_the_store(tmp_path, home):
-    # Titles often hold `code`, $(...) or "quotes", and directories spaces:
-    # the agent copies ready-made, quoted arguments, and the store the
-    # worker audited is named, so an override store is the one written.
+def _store_titles(store: Path) -> list[str]:
+    return [line[len("### [2026-01-01] "):].rstrip("\n")
+            for f in sorted(store.glob("*.md")) if f.name not in ("INDEX.md", ".audit-log.md")
+            for line in f.read_text(encoding="utf-8").splitlines(keepends=True)
+            if re.match(r"### \[\d{4}-\d{2}-\d{2}\] ", line)]
+
+
+def test_candidates_reach_the_writer_by_id_never_through_a_shell(tmp_path, home):
+    # Titles hold `code`, $(...), "quotes", a leading "--" and non-ASCII;
+    # the last one listed ends in a full stop, which the list's own full
+    # stop follows. The agent passes only an id: the writer takes the exact
+    # title, the source root and the audited store from the worker's file.
     _stamp(home, 48)
     store = tmp_path / "other store"
     store.mkdir()
     (store / ".last-audit").write_text(f"{int(time.time()) - 48 * 3600} daily-audit\n")
-    title = 'Pandas treats "NA" as missing: use `keep_default_na=False` not $(guess) — 欠損値'
-    repo = _repo(tmp_path / "repo", "# Learnings\n" + _learning(_days_ago(0), "Top lesson"))
-    batch = _repo(repo / "Batch 2", "# Learnings\n" + _learning(_days_ago(1), title))
+    titles = ['Pandas treats "NA" as missing: use `keep_default_na=False` not $(guess) — 欠損値',
+              "--force is not a flag here",
+              "Track 2 review needs the propagation step."]
+    repo = _repo(tmp_path / "repo", "# Learnings\n" + _learning(_days_ago(0), titles[0]))
+    _repo(repo / "Batch 2", "# Learnings\n" + _learning(_days_ago(1), titles[1])
+          + _learning(_days_ago(2), titles[2]))
     context = _audited(repo, home, MYCELIUM_KNOWLEDGE_DIR=str(store))
     line = context[context.index("KNOWLEDGE PROMOTION:"):].split("\n\n")[0]
-    assert f"--global-dir {shlex.quote(str(store))} " in line
-    assert sorted(_candidate_args(line)) == sorted([
-        ["--source-root", str(repo), "--title", "Top lesson"],
-        ["--source-root", str(batch), "--title", title],
-    ])
+    listed = _listed(line)
+    assert [title for _id, title in listed] == titles
+    _promotion(line, repo)
+    cfile = _candidates_file(repo)
+    assert stat.S_IMODE(cfile.stat().st_mode) == 0o600
+    for cid, _title in listed:
+        res = _promote(cfile, cid, repo, home)
+        assert res.returncode == 0, res.stderr
+    assert sorted(_store_titles(store)) == sorted(titles)
+    assert _store_titles(_store(home)) == []
+
+
+def test_a_cut_list_never_changes_the_title_written(tmp_path, home):
+    # A budget cut can end the shown list anywhere, even inside a title or
+    # an id. Whatever is shown, the writer writes the title the worker
+    # recorded for a whole id, and refuses a clipped one.
+    _stamp(home, 48)
+    repo = _repo(tmp_path / "repo", "# Learnings\n" + _learning(_days_ago(1), "Vectorization beats loops"))
+    _health(repo, home)
+    [notice] = _notice_files(repo)
+    text = notice.read_text().strip()
+    cfile = _candidates_file(repo)
+    [(cid, title)] = _listed(text)
+    clipped = text[:text.index(f"({cid}) ") + len(f"({cid}) Vector")]
+    assert _listed(clipped + " [details omitted to fit the SessionStart budget]") == [(cid, "Vector")]
+    for short in (cid[:5], cid[:-1]):
+        res = _promote(cfile, short, repo, home)
+        assert res.returncode == 2 and "not in" in res.stderr, res.stderr
+    assert _store_titles(_store(home)) == []
+    assert _promote(cfile, cid, repo, home).returncode == 0
+    assert _store_titles(_store(home)) == ["Vectorization beats loops"]
+
+
+def test_writer_refuses_unknown_ids_mixed_arguments_and_unsafe_candidate_files(tmp_path, home):
+    _stamp(home, 48)
+    repo = _repo(tmp_path / "repo", "# Learnings\n" + _learning(_days_ago(1), "First lesson"))
+    _health(repo, home)
+    cfile = _candidates_file(repo)
+    [(cid, _title)] = _listed(_notice_files(repo)[0].read_text())
+    assert _promote(cfile, "0" * 8, repo, home).returncode == 2
+    assert _promote(cfile, cid, repo, home, "--title", "Other").returncode == 2
+    linked = tmp_path / "linked.json"
+    linked.symlink_to(cfile)
+    assert _promote(linked, cid, repo, home).returncode == 2
+    linked_dir = tmp_path / "linked-dir"
+    linked_dir.symlink_to(cfile.parent)
+    assert _promote(linked_dir / cfile.name, cid, repo, home).returncode == 2
+    assert _store_titles(_store(home)) == []
+
+
+def test_an_unwritable_audit_log_does_not_stop_the_audit(tmp_path, home):
+    # Appending to the log is best effort: the stamp and the notice still
+    # land, so the audit is not due again at every start.
+    stamp = _stamp(home, 48)
+    log = _store(home) / ".audit-log.md"
+    log.write_text("# Knowledge Audit Log\n")
+    log.chmod(0o444)
+    try:
+        repo = _repo(tmp_path / "repo", "# Learnings\n" + _learning(_days_ago(1), "First lesson"))
+        context = _audited(repo, home)
+        assert "KNOWLEDGE PROMOTION:" in context
+        assert _stamp_is_fresh(stamp)
+        assert log.read_text() == "# Knowledge Audit Log\n"
+    finally:
+        log.chmod(0o644)
 
 
 def test_one_candidate_reads_as_one(tmp_path, home):
@@ -209,9 +303,8 @@ def test_long_non_ascii_candidates_keep_the_hook_output_strict_utf8(tmp_path, ho
         _learning(_days_ago(1), t) for t in titles))
     context = _strict(_audited(repo, home))
     line = context[context.index("KNOWLEDGE PROMOTION:"):].split("\n\n")[0]
-    listed = _candidate_args(line)
-    assert listed and all(args[3] in titles for args in listed)
-    assert f"the other {10 - len(listed)} come back with the next daily audit" in line
+    listed = _listed(line)
+    assert listed and all(title in titles for _id, title in listed[:-1])
 
 
 def test_a_notice_cut_at_the_read_limit_never_splits_a_character(tmp_path, home):
@@ -238,7 +331,7 @@ def test_promotion_lists_ten_candidates_and_leaves_the_rest_for_the_next_audit(t
     context = _audited(repo, home)
     line = context[context.index("KNOWLEDGE PROMOTION:"):].split("\n\n")[0]
     assert "12 learnings" in line
-    assert [args[3] for args in _candidate_args(line)] == titles[:10]
+    assert [title for _id, title in _listed(line)] == titles[:10]
     assert "the other 2 come back with the next daily audit" in line
     assert "and 2 more" not in line
     _promotion(line, repo)
@@ -530,7 +623,7 @@ def test_audit_skips_while_another_writer_holds_the_store_lock(tmp_path):
     assert not (store / ".last-audit").exists()
     assert not (store / ".audit-log.md").exists()
     res = _cli(store, repo)
-    assert res.returncode == 0 and "--title 'A lesson'" in res.stdout
+    assert res.returncode == 0 and ") A lesson." in res.stdout
     assert _stamp_is_fresh(store / ".last-audit")
     assert (store / ".audit-log.md").read_text().count("] Daily audit") == 1
 
@@ -719,7 +812,7 @@ def test_the_first_sentence_of_each_offer_is_the_whole_offer(tmp_path, home):
     context = _audited(repo, home)
     cut = shorten(context[context.index("KNOWLEDGE PROMOTION: "):].split("\n\n")[0])
     _promotion(cut, repo)
-    assert "1 learning" in cut and "--title 'First lesson'" in cut
+    assert "1 learning" in cut and _listed(cut)[0][1] == "First lesson"
     _stamp(home, 1)
     meta = _repo(tmp_path / "meta")
     _repo(meta / "a")
@@ -757,7 +850,8 @@ def test_a_notice_shown_cut_is_acknowledged(tmp_path, home):
     line = context[context.index("KNOWLEDGE PROMOTION: "):].split("\n\n")[0]
     assert "details omitted" in line and "More candidates" not in line
     _promotion(line, repo)
-    assert [f"--title {shlex.quote(t.strip())}" in line for t in titles] == [True] + [False] * 4
+    shown = [f") {t.strip()}" in line for t in titles]
+    assert shown[0] and not shown[-1] and shown == sorted(shown, reverse=True)
     assert "a candidate not promoted today comes back with the next daily audit" in line
     assert _notice_files(repo) == []
     context, _ = _health(repo, home, MYCELIUM_SESSION_START_MAX_CHARS=cap)
@@ -797,10 +891,10 @@ def test_sessionstart_reads_nothing_from_the_global_store(tmp_path, home):
 def test_unpromoted_candidates_come_back_with_the_next_audit(tmp_path, home):
     _stamp(home, 48)
     repo = _repo(tmp_path / "repo", "# Learnings\n" + _learning(_days_ago(1), "First lesson"))
-    assert "--title 'First lesson'" in _audited(repo, home)
+    assert ") First lesson." in _audited(repo, home)
     assert not (_store(home) / ".audit-offered.json").exists()
     _stamp(home, 48)
-    assert "--title 'First lesson'" in _audited(repo, home)
+    assert ") First lesson." in _audited(repo, home)
 
 
 def test_transfer_notice_is_offered_once_a_week(tmp_path, home):

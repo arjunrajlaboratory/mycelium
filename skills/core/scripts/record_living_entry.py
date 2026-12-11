@@ -601,6 +601,41 @@ def _current_project_names(start: Path) -> list[str]:
     return list(dict.fromkeys(n for n in names if n))
 
 
+def load_promotion_candidate(path: Path, candidate_id: str) -> dict[str, str]:
+    """One candidate from the daily audit's candidates file: its exact title,
+    source root and store, so none of them passes through a shell. The file
+    must be this user's regular file, not a symlink, in a directory that is
+    this user's and not a symlink; the id must be in it exactly."""
+    path = Path(path).absolute()
+    try:
+        parent = os.lstat(path.parent)
+    except OSError as exc:
+        raise ValueError(f"Cannot read --candidates-file {path}: {exc}") from exc
+    if (stat.S_ISLNK(parent.st_mode) or not stat.S_ISDIR(parent.st_mode)
+            or parent.st_uid != os.getuid()):
+        raise ValueError(f"Refusing --candidates-file in a symlinked or foreign directory: {path}")
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError as exc:
+        raise ValueError(f"Refusing --candidates-file {path}: {exc}") from exc
+    with os.fdopen(fd, "rb") as handle:
+        st = os.fstat(handle.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            raise ValueError(f"Refusing --candidates-file that is not this user's regular file: {path}")
+        try:
+            data = json.loads(handle.read().decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Unreadable --candidates-file {path}: {exc}") from exc
+    rows = data.get("candidates") if isinstance(data, dict) else None
+    for row in rows if isinstance(rows, list) else []:
+        if isinstance(row, dict) and row.get("id") == candidate_id:
+            if not all(isinstance(row.get(k), str) and row.get(k)
+                       for k in ("title", "source_root", "global_dir")):
+                raise ValueError(f"Malformed candidate {candidate_id!r} in {path}")
+            return row
+    raise ValueError(f"--candidate {candidate_id!r} is not in {path}")
+
+
 def refuse_private_global_text(fields: list[str], project_names: list[str]) -> None:
     """Raise ValueError when text bound for the shared global store names a
     filesystem path, a non-public URL or one of ``project_names``.
@@ -946,7 +981,12 @@ def main() -> None:
     p_g = sub.add_parser("global", help="Append a deduplicated global learning to ~/.mycelium/knowledge.")
     p_g.add_argument("--global-dir", type=Path, default=None)
     p_g.add_argument("--domain", required=True)
-    p_g.add_argument("--title", required=True)
+    p_g.add_argument("--title", default=None,
+                     help="Required unless --candidate gives it.")
+    p_g.add_argument("--candidate", default=None,
+                     help="A daily-audit candidate id: its exact title, source root and store "
+                     "come from --candidates-file.")
+    p_g.add_argument("--candidates-file", type=Path, default=None)
     p_g.add_argument("--what", required=True)
     p_g.add_argument("--evidence", required=True)
     p_g.add_argument("--when-useful", required=True)
@@ -1042,6 +1082,18 @@ def main() -> None:
             # copied from another project (the audit backfill runs from a parent
             # checkout) names that project with --source-root; its names are
             # checked as well as the ones around the working directory.
+            if args.candidate is not None:
+                if args.title is not None or args.source_root is not None or args.global_dir is not None:
+                    raise ValueError("--candidate takes the title, source root and store from "
+                                     "--candidates-file; do not pass --title, --source-root or --global-dir")
+                if args.candidates_file is None:
+                    raise ValueError("--candidate needs --candidates-file")
+                row = load_promotion_candidate(args.candidates_file, args.candidate)
+                args.title = row["title"]
+                args.source_root = Path(row["source_root"])
+                args.global_dir = Path(row["global_dir"])
+            elif args.title is None:
+                raise ValueError("global needs --title, or --candidate with --candidates-file")
             project_names = _current_project_names(Path.cwd())
             if args.source_root is not None:
                 if not args.source_root.is_dir():

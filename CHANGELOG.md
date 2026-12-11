@@ -58,8 +58,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   duplicated), an entry in the store's `.audit-log.md` (in the format the
   subagent used: candidates found, stale count, what happened to
   `INDEX.md`; appended, never rewritten, so a hand edit or bytes that are
-  not UTF-8 stay as they were), then the stamp, written after the notice
-  is saved. A lock
+  not UTF-8 stay as they were, and best effort: a log that cannot be
+  appended to never keeps the stamp or the notice from landing), then the
+  stamp, written after the notice is saved. A lock
   held elsewhere, the deadline, an unreadable domain file or any other
   failure leaves the audit due.
 - **Global-knowledge promotion stays automatic, with a narrower
@@ -68,16 +69,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   start a background subagent if the host has one (otherwise do it after
   the current task's work, without interrupting it) that promotes each
   listed candidate that applies beyond its project with
-  `record_living_entry.py global --global-dir <the store the audit read>
+  `record_living_entry.py global --candidates-file <file> --candidate <id>
   ... --promoted-by 'backfill by mycelium'` and skips the rest, with no
-  user input. Each candidate comes as ready-made, shell-quoted
-  `--source-root` and `--title` arguments to copy as given (titles holding
-  backticks, `$(...)` or quotes, and directories with spaces, stay
-  intact), up to 10 and under the 4,000 bytes SessionStart reads (the rest
-  come back the next day), so the subagent judges transferability and
-  writes, without scanning files. Its first sentence is the whole
-  instruction with the first candidate, because the SessionStart budgeter
-  may cut it to that sentence. SessionStart cuts a notice it reads on a
+  user input. The audit writes the listed candidates (up to 10; the rest
+  come back the next day) to a JSON file next to the notice in the
+  repository's private state (0600): each one's id, exact title, source
+  root and the store it audited. The notice shows them as plain
+  `(id) title` for the agent to judge, and the writer's new `--candidate`
+  reads the title, source root and store from that file (refusing an id
+  that is not in it, a symlinked file or directory, or one another user
+  owns). So no title or path passes through a shell or through text the
+  budget can cut: a title with backticks, `$(...)`, quotes, a leading
+  `--` or a final full stop is written exactly, and a cut list only
+  shortens what is shown. The agent supplies only its own text
+  (`--domain`, `--what`, `--evidence`, `--when-useful`). The first
+  sentence is the whole instruction with the first candidate, because
+  the SessionStart budgeter may cut it to that sentence. SessionStart cuts a notice it reads on a
   character boundary, so a long non-ASCII notice never splits a character
   (which reached the JSON encoder as a lone surrogate). The stale-entry count is mentioned only when it rose since the
   last recorded audit. The cross-project transfer stays an optional offer

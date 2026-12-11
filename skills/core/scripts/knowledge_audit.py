@@ -30,8 +30,13 @@ gives that subagent the candidate list and the writer's command:
 
 Promotion stays automatic: the notice is an instruction to promote, in a
 background subagent, each listed candidate that applies beyond its project
-with `record_living_entry.py global`. Nothing is recorded as offered: a
-candidate that was not promoted comes back with the next day's audit.
+with `record_living_entry.py global --candidate <id>`. The candidates go to
+a JSON file next to the notice (repository-private, 0600): the writer reads
+each one's exact title, source root and store from it, so no title or path
+passes through a shell or through text a budget can cut. Nothing is
+recorded as offered: a candidate that was not promoted comes back with the
+next day's audit. The audit log is best effort: failing to append to it
+never keeps the stamp or the notice from landing.
 
 Everything from the due check to the stamp runs under the store's global
 write lock, the one the checked writer and triage hold, so two sessions
@@ -55,6 +60,8 @@ whatever call it is in (a stalled read on a network home), before the stamp.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import os
 import re
 import shlex
@@ -91,9 +98,9 @@ MAX_DEPTH = 4
 MAX_DIRS = 4000
 FIRST_CANDIDATES = 1
 SHOWN_CANDIDATES = 10
-# The hook reads at most 4,000 bytes of a notice; stay under it with whole
-# candidates, so no cut lands inside a quoted argument.
-NOTICE_MAX_BYTES = 3900
+# Next to the notice, in the repository's private state: the listed
+# candidates by id, which `record_living_entry.py global --candidate` reads.
+CANDIDATES_NAME = "knowledge-promotion-candidates.json"
 AUDIT_LOG = ".audit-log.md"
 AUDIT_LOG_HEADER = "# Knowledge Audit Log\n"
 # The stale count of a recorded audit, as this script and the subagent before
@@ -276,58 +283,80 @@ def write_stamp(knowledge_dir: Path, now: int) -> None:
     atomic_write_text(stamp, f"{now} daily-audit\n", root=knowledge_dir.parent)
 
 
-def promotion(candidates: list[tuple[str, str, Path, str]], days: int,
-              knowledge_dir: Path, limit: int = SHOWN_CANDIDATES) -> str:
-    """The instruction to promote. The SessionStart budgeter may cut an
-    advisory to its first sentence, so that sentence is the whole instruction
-    with the first FIRST_CANDIDATES candidates (no ". " before its end; a
-    title holding one is cut there, quote unclosed). The next sentence lists
-    more, up to ``limit`` in all. Each candidate's --source-root and --title
-    are shell-quoted, ready to copy, and the command names the store this
-    audit read. A candidate cut or left out is not promoted today and comes
-    back with the next daily audit."""
-    def items(part: list[tuple[str, str, Path, str]], start: int) -> str:
-        return "; ".join(
-            f"({start + i}) --source-root {shlex.quote(str(path.parent.parent))} "
-            f"--title {shlex.quote(title)}"
-            for i, (_when, title, path, _key) in enumerate(part))
+def candidate_ids(candidates: list[tuple[str, str, Path, str]]) -> list[str]:
+    """A short id per candidate, from its title key: the same learning keeps
+    its id from one day's audit to the next."""
+    ids: list[str] = []
+    for _when, _title, _path, key in candidates:
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+        width = 8
+        while digest[:width] in ids:
+            width += 1
+        ids.append(digest[:width])
+    return ids
+
+
+def write_candidates(path: Path, knowledge_dir: Path,
+                     candidates: list[tuple[str, str, Path, str]], ids: list[str]) -> None:
+    """The listed candidates by id, with the exact title, the source root and
+    the store this audit read, so none of them passes through a shell."""
+    rows = [{"id": cid, "title": title, "source_root": str(path_.parent.parent),
+             "global_dir": str(knowledge_dir)}
+            for cid, (_when, title, path_, _key) in zip(ids, candidates)]
+    atomic_write_text(path, json.dumps({"version": 1, "candidates": rows},
+                                       ensure_ascii=False, indent=1) + "\n",
+                      root=path.parent, default_mode=0o600)
+    os.chmod(path, 0o600)
+
+
+def promotion(candidates: list[tuple[str, str, Path, str]], ids: list[str], days: int,
+              candidates_file: Path | None) -> str:
+    """The instruction to promote. The candidates are listed as plain
+    `(id) title` for the agent to judge; the command takes an id, and the
+    writer reads the title, source root and store from the candidates file,
+    so a budget cut can shorten the list on screen but never what is written.
+    The first sentence is the whole instruction with the first
+    FIRST_CANDIDATES candidates; the next lists the rest of the
+    SHOWN_CANDIDATES. A candidate cut or left out comes back with the next
+    daily audit."""
+    def items(part: list[tuple[str, str, Path, str]], part_ids: list[str]) -> str:
+        return "; ".join(f"({cid}) {title}" for cid, (_w, title, _p, _k) in zip(part_ids, part))
 
     n = len(candidates)
     noun, verb, them = ("learning", "is", "it") if n == 1 else ("learnings", "are", "them")
-    first = candidates[:min(FIRST_CANDIDATES, limit)]
-    more = candidates[len(first):limit]
-    rest = n - len(first) - len(more)
+    shown = candidates[:SHOWN_CANDIDATES]
+    first, more = shown[:FIRST_CANDIDATES], shown[FIRST_CANDIDATES:]
+    rest = n - len(shown)
     record = shlex.quote(str(Path(__file__).resolve().parent / "record_living_entry.py"))
+    cfile = shlex.quote(str(candidates_file)) if candidates_file else "<candidates file>"
     text = (
         f"KNOWLEDGE PROMOTION: {n} {noun} from the last {days} days {verb} not in the "
         f"global knowledge store, and promoting {them} needs no user input: start a "
         f"background subagent if your host has one (otherwise do it after the current "
         f"task's work, without interrupting it) that, for each candidate listed here "
-        f"that applies beyond its project, runs python3 {record} global --global-dir "
-        f"{shlex.quote(str(knowledge_dir))} <that candidate's arguments, copied as given> "
-        f"--domain <the store domain it fits> --what '<the pattern>' --evidence '<what "
-        f"showed it, said generically>' --when-useful '<when it applies>' --promoted-by "
-        f"'backfill by mycelium' (if the writer refuses a path, URL or project name, "
-        f"generalize that text and rerun), and skips the ones specific to their project; "
-        f"a candidate not promoted today comes back with the next daily audit; "
-        f"candidates: {items(first, 1)}"
+        f"that applies beyond its project, runs python3 {record} global --candidates-file "
+        f"{cfile} --candidate <its id> --domain <the store domain it fits> --what "
+        f"'<the pattern>' --evidence '<what showed it, said generically>' --when-useful "
+        f"'<when it applies>' --promoted-by 'backfill by mycelium' (the title, source and "
+        f"store come from that file; if the writer refuses a path, URL or project name in "
+        f"your text, generalize it and rerun; if it refuses the title, skip it), and skips "
+        f"the ones specific to their project; a candidate not "
+        f"promoted today comes back with the next daily audit; candidates, by id: "
+        f"{items(first, ids)}"
     )
     if more:
-        text += f". More candidates: {items(more, len(first) + 1)}"
+        text += f". More candidates: {items(more, ids[len(first):])}"
     text += f"; the other {rest} come back with the next daily audit." if rest else "."
     return text
 
 
 def notice(candidates: list[tuple[str, str, Path, str]], stale: int, days: int,
-           stale_days: int, knowledge_dir: Path, previous_stale: int | None = None) -> str:
+           stale_days: int, candidates_file: Path | None = None,
+           previous_stale: int | None = None, ids: list[str] | None = None) -> str:
     parts: list[str] = []
     if candidates:
-        limit = SHOWN_CANDIDATES
-        text = promotion(candidates, days, knowledge_dir, limit)
-        while len(text.encode("utf-8")) > NOTICE_MAX_BYTES and limit > 1:
-            limit -= 1
-            text = promotion(candidates, days, knowledge_dir, limit)
-        parts.append(text)
+        parts.append(promotion(candidates, ids or candidate_ids(candidates), days,
+                               candidates_file))
     # Most stores keep a steady number of old entries; say so only when it rose.
     if stale and (previous_stale is None or stale > previous_stale):
         lead = "" if parts else "KNOWLEDGE AUDIT: "
@@ -342,23 +371,24 @@ def notice(candidates: list[tuple[str, str, Path, str]], stale: int, days: int,
     return " ".join(parts)
 
 
-def read_audit_log(knowledge_dir: Path) -> str | None:
-    """The audit log's text: "" when there is none yet, None when it is not a
-    regular file (left alone, never written through)."""
+def read_audit_log(knowledge_dir: Path) -> str:
+    """The audit log's text, read only for the last stale count: "" when there
+    is none, it is not a regular file, or it cannot be read; bytes that are
+    not UTF-8 are tolerated and never written back."""
     log = knowledge_dir / AUDIT_LOG
-    if not os.path.lexists(log):
+    try:
+        if log.is_symlink() or not log.is_file():
+            return ""
+        return log.read_bytes().decode("utf-8", errors="replace")
+    except OSError:
         return ""
-    if log.is_symlink() or not log.is_file():
-        return None
-    # Read only for the last stale count: bytes that are not UTF-8 are
-    # tolerated here and never written back.
-    return log.read_bytes().decode("utf-8", errors="replace")
 
 
 def append_audit_log(knowledge_dir: Path, entry: str) -> None:
     """Append ``entry`` to the log, never rewriting it: a hand edit saved
     meanwhile is kept, and so are bytes that are not UTF-8. Called under the
-    store lock; a symlink is refused."""
+    store lock; a symlink is refused. Raises on any failure; the caller
+    treats the log as best effort."""
     fd = os.open(knowledge_dir / AUDIT_LOG,
                  os.O_RDWR | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o644)
     with os.fdopen(fd, "r+b") as log:
@@ -382,8 +412,8 @@ def append_audit_log(knowledge_dir: Path, entry: str) -> None:
         os.fsync(log.fileno())
 
 
-def previous_stale_count(log_text: str | None) -> int | None:
-    found = STALE_IN_LOG_RE.findall(log_text or "")
+def previous_stale_count(log_text: str) -> int | None:
+    found = STALE_IN_LOG_RE.findall(log_text)
     return int(found[-1]) if found else None
 
 
@@ -435,7 +465,8 @@ def emit(text: str, notice_file: Path | None) -> None:
 
 
 def audit(knowledge_dir: Path, scan_root: Path, days: int, stale_days: int,
-          deadline: float, notice_file: Path | None = None) -> int:
+          deadline: float, notice_file: Path | None = None,
+          candidates_file: Path | None = None) -> int:
     now = int(time.time())
     if not stamp_due(knowledge_dir, now):
         return 0
@@ -457,8 +488,21 @@ def audit(knowledge_dir: Path, scan_root: Path, days: int, stale_days: int,
     if index.is_file() and not index.is_symlink():
         index_text = index.read_text(encoding="utf-8")
 
-    line = notice(found, len(stale), days, stale_days, knowledge_dir,
-                  previous_stale_count(log_text))
+    if candidates_file is None and notice_file is not None:
+        candidates_file = notice_file.parent / CANDIDATES_NAME
+    listed = found[:SHOWN_CANDIDATES]
+    ids = candidate_ids(listed)
+    # The file before the notice, so a notice that is shown can always be acted on.
+    if candidates_file is not None:
+        if listed:
+            write_candidates(candidates_file, knowledge_dir, listed, ids)
+        else:
+            try:
+                candidates_file.unlink()
+            except FileNotFoundError:
+                pass
+    line = notice(found, len(stale), days, stale_days, candidates_file,
+                  previous_stale_count(log_text), ids)
     emit(line, notice_file)
     index_status = "no INDEX.md present"
     if index_text is not None:
@@ -467,9 +511,14 @@ def audit(knowledge_dir: Path, scan_root: Path, days: int, stale_days: int,
         if updated != index_text:
             atomic_write_text(index, updated, root=knowledge_dir.parent)
             index_status = "INDEX.md counts rewritten"
-    if log_text is not None:
+    # Best effort: a log this user cannot append to (read-only, a symlink,
+    # anything) must not keep the stamp from landing, or the audit would run
+    # and fail again at every start.
+    try:
         append_audit_log(knowledge_dir, audit_log_entry(
             today, days, stale_cutoff, len(found), len(stale), index_status))
+    except Exception:
+        pass
     write_stamp(knowledge_dir, now)
     return 0
 
@@ -482,6 +531,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--stale-days", type=int, default=90)
     parser.add_argument("--deadline-seconds", type=float, default=30.0)
     parser.add_argument("--notice-file", type=Path, default=None)
+    parser.add_argument("--candidates-file", type=Path, default=None,
+                        help=f"where the listed candidates go (default: {CANDIDATES_NAME} "
+                             f"next to --notice-file)")
     args = parser.parse_args(argv)
     deadline = time.monotonic() + max(0.0, args.deadline_seconds)
     # The deadline above is checked between operations; this one is not.
@@ -507,7 +559,8 @@ def main(argv: list[str] | None = None) -> int:
         with durable_path_lock(lock_path, root=knowledge_dir.resolve().parent,
                                timeout=LOCK_WAIT_SECONDS):
             return audit(knowledge_dir, scan_root, args.days, args.stale_days, deadline,
-                         notice_file)
+                         notice_file,
+                         Path(args.candidates_file).absolute() if args.candidates_file else None)
     except DeadlineExceeded:
         return EXIT_SKIPPED
     except LockError as exc:

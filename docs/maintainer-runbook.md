@@ -553,14 +553,16 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
   count a notice as shown by its opening, or a tight cap repeats the same
   clipped line at every start. Prefer
   no offered-state at all (a daily repeat) when that is good enough.
-- **Commands handed to the agent carry data already quoted.** A hook that
-  builds a command line from titles or paths (learning titles hold
-  backticks, `$(...)` and quotes; directories hold spaces) emits each
-  value through `shlex.quote` and asks the agent to copy the arguments as
-  given; a placeholder like `<its exact title>` invites the agent to wrap
-  it in double quotes, which a shell evaluates. Name the target store too
-  (`--global-dir`), or an override in one process becomes the default in
-  another.
+- **Hand data to an agent's command by id, not as shell text in prose.**
+  A hook that builds a command line from titles or paths (learning titles
+  hold backticks, `$(...)`, quotes, a leading `--`, a final full stop)
+  cannot make them safe by quoting: the sentence's own punctuation, a
+  budget cut inside a quoted title, or argparse all change what is
+  written, and each fix invites the next review finding. Write the data to
+  a private file and have the command take an id (as the daily audit's
+  `--candidate` does); the agent then only adds its own text. Name the
+  target store in that file too, or an override in one process becomes the
+  default in another.
 - **Byte limits on hook text cut on character boundaries.** `head -c` can
   split a UTF-8 character; the context then reaches `python3` argv, which
   decodes the stray byte as a lone surrogate, and a strict JSON decoder
