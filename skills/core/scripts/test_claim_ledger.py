@@ -4580,3 +4580,51 @@ def test_codex_r3_block_boundaries_indented_code_scope_strip_backtick_comma_and_
     sum6 = cl.ingest_review(ledger6, rev6, repo6, clear_claims=["C1"])
     assert "C1" not in sum6["cleared_claims"]
     assert any(a["claim_id"] == "C1" for a in sum6["attached"])
+
+    # 6. Evidence table inside a finding body must NOT shadow the finding's real **Claims:** line.
+    repo7, ledger7 = _basic_repo(tmp_path / "r4_evidence_table")
+    snap7 = cl.evaluate_ledger(ledger7, repo7).full_snapshot_hash
+    rev7 = _write(
+        repo7 / ".living" / "outputs" / "reviews" / "r4_ev_tbl.md",
+        _valid_review(
+            snapshot=snap7,
+            findings_body=(
+                "### Statistics & causal inference\n"
+                "#### Major\n"
+                "##### F1. Evidence table quotes **Claims**: C2 before real C1 tag\n"
+                "| Source | Output |\n"
+                "| --- | --- |\n"
+                "| Generated summary | **Claims**: C2 |\n\n"
+                "**Claims:** C1\n"
+            ),
+            tally_overrides={"Statistics & causal inference": (1, 0)},
+        ),
+    )
+    sum7 = cl.ingest_review(ledger7, rev7, repo7, clear_claims=["C1"])
+    assert "C1" not in sum7["cleared_claims"]
+    assert cl.parse_review_report(rev7, repo7)[0].declared_claims == ["C1"]
+
+    # 7. Compact multi-field Scope/Sub-agents headers followed by indented continuation lines fail closed on --full.
+    repo8, ledger8 = _basic_repo(tmp_path / "r4_compact_cont")
+    snap8 = cl.evaluate_ledger(ledger8, repo8).full_snapshot_hash
+    rev8_scope = _write(
+        repo8 / ".living" / "outputs" / "reviews" / "r4_compact_scope.md",
+        _valid_review(snapshot=snap8).replace(
+            "**Scope**: Whole repository",
+            "**Scope**: Whole analysis directory `analysis/demo` | **Files reviewed**: 12\n  (focus: C2; cleared: C1)",
+        ),
+    )
+    res8_scope = cl.ingest_review(ledger8, rev8_scope, repo8, is_full_review=True)
+    assert res8_scope["full_review_recorded"] is False
+    assert "ambiguous_compact_header_continuation" in (res8_scope["full_review_skipped"] or "")
+
+    rev8_sub = _write(
+        repo8 / ".living" / "outputs" / "reviews" / "r4_compact_sub.md",
+        _valid_review(snapshot=snap8).replace(
+            "**Sub-agents run**: 7 specialists in 5 sub-agents",
+            "**Sub-agents run**: 7 specialists in 5 sub-agents | **Files reviewed**: 12\n  (statistics specialist skipped: timeout)",
+        ),
+    )
+    res8_sub = cl.ingest_review(ledger8, rev8_sub, repo8, is_full_review=True)
+    assert res8_sub["full_review_recorded"] is False
+    assert "ambiguous_compact_header_continuation" in (res8_sub["full_review_skipped"] or "")

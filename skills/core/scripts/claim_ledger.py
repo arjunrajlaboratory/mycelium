@@ -3730,6 +3730,7 @@ class _ReviewReportMeta:
     snapshot: str | None = None
     scope: str | None = None
     subagents_run: str | None = None
+    ambiguous_header_continuation: bool = False
     has_empirical_category: bool = False
     empirical_finding_count: int = 0
 
@@ -3740,6 +3741,12 @@ def _check_full_review_eligibility(
     ledger_analysis: str = "",
 ) -> str | None:
     """Return None when `meta` documents an unscoped full specialist review covering this ledger."""
+    if meta.ambiguous_header_continuation:
+        return (
+            "incomplete_full_review:ambiguous_compact_header_continuation "
+            "(indented continuation line follows a multi-field Scope/Sub-agents header; "
+            "put Scope and Sub-agents run on their own lines or rerun without --full)"
+        )
     if not meta.scope:
         return (
             "incomplete_full_review:missing_scope_header "
@@ -4096,8 +4103,10 @@ def _iter_metadata_fields(
             continue
         stripped_spans = _shift_spans(line_masked.get(idx, ()), lead_ws, len(stripped))
 
-        # 1. Markdown table row: split cells on unquoted pipes and inspect each cell.
+        # 1. Markdown table row: recognized in report headers only (never finding evidence tables).
         if stripped.startswith("|"):
+            if not include_header_fields:
+                continue
             for cell in _split_unquoted(stripped, frozenset({"|"}), masked_spans=stripped_spans):
                 cell = cell.strip()
                 if not cell:
@@ -4197,6 +4206,16 @@ def _iter_metadata_fields(
                         next_idx += 1
                         if key != "claims":
                             break
+            elif key in ("scope", "subagents") and idx + 1 < n_lines:
+                next_line, next_fenced = tagged_lines[idx + 1]
+                if (
+                    not next_fenced
+                    and (idx + 1) not in indented_code
+                    and next_line.startswith((" ", "\t"))
+                    and next_line.strip()
+                    and not next_line.lstrip().startswith(("**", "#"))
+                ):
+                    yield ("ambiguous_header_continuation", "true")
             yield (key, val)
 
 
@@ -4351,8 +4370,11 @@ def _parse_review_report_with_meta(
     header_snapshot: str | None = None
     header_scope: str | None = None
     header_subagents: str | None = None
+    ambiguous_header_continuation = False
     for key, val in _iter_metadata_fields(tagged[:header_end], include_header_fields=True):
-        if key == "snapshot" and header_snapshot is None:
+        if key == "ambiguous_header_continuation":
+            ambiguous_header_continuation = True
+        elif key == "snapshot" and header_snapshot is None:
             parsed_snap = _parse_snapshot_value(val)
             if parsed_snap is not None:
                 header_snapshot = parsed_snap
@@ -4564,6 +4586,7 @@ def _parse_review_report_with_meta(
         snapshot=header_snapshot,
         scope=header_scope,
         subagents_run=header_subagents,
+        ambiguous_header_continuation=ambiguous_header_continuation,
         has_empirical_category="Empirical claims & results" in required_categories,
         empirical_finding_count=(
             counts[("Empirical claims & results", "Major")]
