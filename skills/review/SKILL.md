@@ -64,6 +64,7 @@ to that revision.
 |--------|--------|
 | `--focus <items>` | Comma-separated conclusion IDs (`C7,C8`) or paths to review in depth. |
 | `--cleared <items>` | Previously cleared items used as read-only boundary context (requires `--focus`). |
+| `--inline` | Run a scoped review in-line instead of dispatching sub-agents (disallowed for `--full` passes when native sub-agents are available). |
 | `--all-frontier` | Run every specialist on the primary model; disables the lighter tier. |
 | `--no-tripwires` | Skip Step 5. |
 
@@ -96,15 +97,19 @@ combined passes into separate sub-agents (`data-pipeline-leakage` apart from
 with `--all-frontier` (all on the primary model) or when the change is mostly
 software (no results document in scope).
 
-When the `Agent` tool is available, schedule specialists up to host capacity in
-waves (put `results-and-claims` and `stats-causal` first when slots are
-limited). In a full review, do not run the checklists in-line to save cost when
-`Agent` works (`results-and-claims` must stay independent; offer a scoped review
-instead if a spend cap binds). On `agent thread limit reached`, wait for a
-running specialist and retry once; if still blocked, run every checklist
-assigned to that dispatch in-line. When `Agent` is unavailable, run checklists in-line: run `results-and-claims`
-first and write its findings before reading other checklists. Every applicable
-checklist runs exactly once.
+When a native coding sub-agent tool is available (for example, `Agent` on
+Claude Code, `invoke_subagent` on Antigravity App/CLI, or Codex sub-agents),
+schedule specialists up to host capacity in waves (put `results-and-claims`
+and `stats-causal` first when slots are limited). In a full review, do not run
+the checklists in-line to save cost when native sub-agents work
+(`results-and-claims` must stay independent; offer a scoped review instead if
+a spend cap binds). On `agent thread limit reached`, wait for a running
+specialist and retry once; if still blocked, run every checklist assigned to
+that dispatch in-line and note the thread limit in **Sub-agents run**. When no
+native coding sub-agent tool is available, run checklists in-line: run
+`results-and-claims` first and write its findings before reading other
+checklists, and note in **Sub-agents run** that sub-agents are unavailable on
+this host. Every applicable checklist runs exactly once.
 
 Give each specialist:
 1. The context pack path and instruction to follow the effort budget and exact
@@ -174,14 +179,23 @@ self-skips.
 
 #### Scoped review
 
-A scoped review runs every checklist **in-line, in this session** unless the
-user asks for sub-agents:
-1. Run the `results-and-claims` checklist first on the primary model and write
-   its findings to a scratch file outside the repo.
-2. Run `stats-causal`, `data-pipeline-leakage`, `llm-failure-modes`,
-   `bioinformatics`, and the two lighter-tier checklists (`doc-schema-fidelity`,
-   `code-quality`) on focused files without editing pass 1's findings.
-3. Synthesize and record `7 specialists in-line (scoped review; results-and-claims run first)`.
+- **Substantive scoped review (default when `--focus` includes any unreviewed
+  claim or code/table changes):** dispatch the same five independent
+  sub-agents as a full review whenever a native coding sub-agent tool is
+  available, passing the focus and boundary sets in the context pack so
+  `results-and-claims` and the scientific specialists stay independent of the
+  authoring session. Record `7 specialists in <n> sub-agents (scoped review; ...)`
+  in **Sub-agents run**.
+- **In-line scoped shortcut (only for small targeted verification re-reviews —
+  confirming resolved findings or prose-only fixes on claims that already
+  passed a sub-agent review — or when `--inline` is requested, or when the
+  host lacks native sub-agents):**
+  1. Run the `results-and-claims` checklist first on the primary model and write
+     its findings to a scratch file outside the repo.
+  2. Run `stats-causal`, `data-pipeline-leakage`, `llm-failure-modes`,
+     `bioinformatics`, and the two lighter-tier checklists (`doc-schema-fidelity`,
+     `code-quality`) on focused files without editing pass 1's findings.
+  3. Synthesize and record `7 specialists in-line (scoped verification re-review; results-and-claims run first)` (or note `--inline` / sub-agents unavailable).
 
 With `--focus`, review focused items in full and treat `--cleared` and
 out-of-focus items as read-only boundary context — filing standalone issues on

@@ -24,8 +24,8 @@ fi
 MESSAGES=""
 SYSTEM_MESSAGE=""
 # Fixed directives the budgeter may shorten to their first sentence when the
-# context is over its cap (the handoff path and a due transfer; never the
-# audit), joined by the ASCII unit separator.
+# context is over its cap (the handoff path, a due transfer, the audit's
+# notice), joined by the ASCII unit separator.
 # note_advisory OFFSET records the block appended to MESSAGES since OFFSET.
 _ADVISORY_PIECES=""
 note_advisory() {
@@ -407,28 +407,6 @@ stamp_due_reason() {
   fi
 }
 
-# --- Knowledge audit check (every host SessionStart, never a reopen) ---
-KNOWLEDGE_DIR=$(mycelium_knowledge_dir)
-if [[ "$REOPEN" == true ]]; then
-  :
-elif [ ! -d "$KNOWLEDGE_DIR" ]; then
-  MESSAGES="${MESSAGES}KNOWLEDGE SYSTEM INIT: ~/.mycelium/knowledge/ does not exist. Create the directory and initialize domain files per the progressive disclosure spec. Run this silently as a background task.${MYCELIUM_NL}${MYCELIUM_NL}"
-elif [ -f "$KNOWLEDGE_DIR/.last-audit" ]; then
-  stamp_due_reason "$(first_stamp_token "$KNOWLEDGE_DIR/.last-audit")" "since last"
-  if [ -n "$STAMP_DUE_REASON" ]; then
-    # Backfilled entries go through the checked writer, which refuses paths,
-    # private URLs and project names before they reach the shared store. It
-    # resolves the store as mycelium_knowledge_dir does, so no --global-dir.
-    _RECORD_HELPER=$(printf '%q' "$HERE/../scripts/record_living_entry.py")
-    # Not offered to the budgeter for shortening: this block is the only
-    # copy of the audit steps, including the stamp rewrite, so a shortened
-    # notice would leave the audit due every session with no way to clear it.
-    MESSAGES="${MESSAGES}KNOWLEDGE AUDIT DUE (${STAMP_DUE_REASON}): Dispatch a background capable subagent (max_turns: 15) to run the knowledge audit. Tasks: (1) BACKFILL PROMOTIONS — scan last ~14 days of entries in every .living/learnings.md under this tree (use tail -120, never full files); for each transferable learning (applies beyond one project) NOT already in the matching ${KNOWLEDGE_DIR}/{domain}.md file (grep for its exact title), run python3 ${_RECORD_HELPER} global --source-root <the dir holding that .living/> --domain {domain} --title <its EXACT title> --what <the pattern> --evidence <what showed it, generically> --when-useful <trigger> --promoted-by 'backfill by mycelium' (if it refuses a path, URL or project name, generalize and rerun). (2) STALENESS — flag domain-file entries last validated >90d ago. (3) INDEX — if ${KNOWLEDGE_DIR}/INDEX.md exists, regenerate it with current per-domain entry counts. (4) TIMESTAMP — overwrite ${KNOWLEDGE_DIR}/.last-audit with exactly one line by running: printf '%s daily-audit\\n' \"\$(date +%s)\" > \"${KNOWLEDGE_DIR}/.last-audit\". Report a one-line summary of promotions. Do this silently alongside your current task.${MYCELIUM_NL}${MYCELIUM_NL}"
-  fi
-else
-  echo "$(date +%s) auto-initialized" > "$KNOWLEDGE_DIR/.last-audit"
-fi
-
 # --- Knowledge transfer staleness check ---
 # Only runs if we're inside a meta-project (portfolio with multiple subprojects)
 META_PROJECT=""
@@ -484,9 +462,27 @@ if [ -n "$META_PROJECT" ]; then
     fi
   fi
 
+  # The notice is an offer, not a task: once a week per repository, so a
+  # transfer the user passed on does not come back at every start. The offer
+  # is recorded in this repository's private shared state only once a start's
+  # emitted context carried all of it (after the budgeter; see the end of the
+  # hook).
+  _TRANSFER_OFFERED="${MYCELIUM_SHARED_STATE_DIR:-}/transfer-offered"
+  if [ "$TRANSFER_STALE" = true ] && [[ -n "${MYCELIUM_SHARED_STATE_DIR:-}" \
+    && -d "$MYCELIUM_SHARED_STATE_DIR" && ! -L "$MYCELIUM_SHARED_STATE_DIR" ]]; then
+    _OFFERED_AT=$(first_stamp_token "$_TRANSFER_OFFERED")
+    if [[ ! -L "$_TRANSFER_OFFERED" && "$_OFFERED_AT" =~ ^[0-9]{1,12}$ ]] \
+      && (( NOW_TS - 10#$_OFFERED_AT < 7 * 86400 && 10#$_OFFERED_AT <= NOW_TS + 300 )); then
+      TRANSFER_STALE=false
+    elif [[ ! -L "$_TRANSFER_OFFERED" ]]; then
+      _TRANSFER_RECORD=true
+    fi
+  fi
   if [ "$TRANSFER_STALE" = true ]; then
+    # One sentence, so the budgeter's first-sentence cut keeps all of it.
+    _TRANSFER_TEXT="KNOWLEDGE TRANSFER DUE (${TRANSFER_AGE_MSG}): the cross-project transfer for the subprojects under ${META_PROJECT} is due, optional and not part of the current task; mention it to the user or, when it fits, run the transfer skill (/mycelium:transfer or \$mycelium:transfer), which reviews their recent learnings and writes its report to ${META_PROJECT}/.living/outputs/knowledge-transfers/."
     _ADVISORY_AT=${#MESSAGES}
-    MESSAGES="${MESSAGES}KNOWLEDGE TRANSFER DUE (${TRANSFER_AGE_MSG}): Dispatch a background capable subagent to run the mycelium transfer protocol. The subagent should: read recent learnings from all subprojects under ${META_PROJECT}, identify cross-project transfer opportunities, and write a report to ${META_PROJECT}/.living/outputs/knowledge-transfers/$(date +%Y-%m-%d).md. Do not block on results.${MYCELIUM_NL}${MYCELIUM_NL}"
+    MESSAGES="${MESSAGES}${_TRANSFER_TEXT}${MYCELIUM_NL}${MYCELIUM_NL}"
     note_advisory "$_ADVISORY_AT"
   fi
 fi
@@ -666,9 +662,17 @@ LOG_EOF
       && mv -f "$CARRIED_BASELINE_FILE" "$SESSION_BASELINE_FILE" 2>/dev/null; then
       :
     elif [ -f "$SESSION_CHANGES_SCRIPT" ]; then
+      # A resumed or compacted session keeps the subproject scope it had.
+      PREVIOUS_BASELINE_ARGS=()
+      if [[ "$SOURCE" != "startup" && -f "$SESSION_BASELINE_FILE" \
+        && ! -L "$SESSION_BASELINE_FILE" ]]; then
+        # Read before the new snapshot atomically replaces it.
+        PREVIOUS_BASELINE_ARGS=(--previous-baseline "$SESSION_BASELINE_FILE")
+      fi
       python3 "$SESSION_CHANGES_SCRIPT" snapshot \
         --repo-root "$REPO_ROOT" \
         --session-dir "$CWD" \
+        ${PREVIOUS_BASELINE_ARGS[@]+"${PREVIOUS_BASELINE_ARGS[@]}"} \
         --output "$SESSION_BASELINE_FILE" >/dev/null 2>&1 \
         || rm -f "$SESSION_BASELINE_FILE"
     fi
@@ -724,6 +728,72 @@ if [[ "$REOPEN" == true ]]; then
 fi
 # First, so the budgeter's head-keeping cut cannot reach it (see above).
 MESSAGES="${LIVING_SKIP_NOTE}${MESSAGES}"
+
+# --- Knowledge store maintenance (every host SessionStart, never a reopen) ---
+# The hook never touches the global store: a stalled stat or read on a
+# network home would hold up the start, and Antigravity kills a slow startup
+# hook and does not retry it. knowledge_audit.py does every store check, the
+# due check and the deterministic part of the daily audit (promotion
+# candidates by title, staleness, INDEX counts, the stamp). The hook launches
+# it at every start in its own session after the context is emitted (end of
+# the hook). It leaves its notice (a missing store, what the audit found, or
+# why it failed) in this repository's private shared state; the next start
+# shows it and, once the emitted context carried its opening, removes it.
+# Promotion stays automatic: a notice with candidates is an instruction to
+# promote them in a background subagent (or after the task's work), with the
+# candidate list and the writer's command; only "does this apply beyond its
+# project?" is left to judgment.
+# At most $2 bytes of file $1, never ending inside a UTF-8 character: a split
+# character would reach the JSON encoder as a lone surrogate, which a strict
+# decoder rejects. Bytes are counted in the C locale.
+_mycelium_head_utf8() (
+  LC_ALL=C
+  _s=$(head -c "$2" -- "$1" 2>/dev/null) || exit 1
+  _i=${#_s}
+  _k=0
+  while (( _i > 0 && _k < 3 )); do
+    case "${_s:_i-1:1}" in
+      [$'\x80'-$'\xbf']) _i=$((_i - 1)); _k=$((_k + 1)) ;;
+      *) break ;;
+    esac
+  done
+  _need=0
+  if (( _i > 0 )); then
+    case "${_s:_i-1:1}" in
+      [$'\xc0'-$'\xdf']) _need=1 ;;
+      [$'\xe0'-$'\xef']) _need=2 ;;
+      [$'\xf0'-$'\xf7']) _need=3 ;;
+    esac
+  fi
+  if (( _need > _k )); then
+    _s=${_s:0:_i-1}
+  fi
+  printf '%s' "$_s"
+)
+
+KNOWLEDGE_DIR=$(mycelium_knowledge_dir)
+_AUDIT_NOTICE_FILE=""
+_AUDIT_NOTICE_SHOWN=""
+_NOTICE_SHARED="${MYCELIUM_SHARED_STATE_DIR:-}"
+_NOTICE_SHARED="${_NOTICE_SHARED%/}"
+if [[ -n "$_NOTICE_SHARED" && -d "$_NOTICE_SHARED" && ! -L "$_NOTICE_SHARED" && -O "$_NOTICE_SHARED" ]]; then
+  _AUDIT_NOTICE_FILE="$_NOTICE_SHARED/knowledge-audit-notice.txt"
+fi
+if [[ -n "$_AUDIT_NOTICE_FILE" && -f "$_AUDIT_NOTICE_FILE" && ! -L "$_AUDIT_NOTICE_FILE" \
+  && -O "$_AUDIT_NOTICE_FILE" ]]; then
+  _AUDIT_NOTICE_SHOWN=$(_mycelium_head_utf8 "$_AUDIT_NOTICE_FILE" 4000) || _AUDIT_NOTICE_SHOWN=""
+  case "$_AUDIT_NOTICE_SHOWN" in
+    "KNOWLEDGE PROMOTION: "* | "KNOWLEDGE AUDIT: "* | "KNOWLEDGE STORE MISSING: "*)
+      _ADVISORY_AT=${#MESSAGES}
+      MESSAGES="${MESSAGES}${_AUDIT_NOTICE_SHOWN}${MYCELIUM_NL}${MYCELIUM_NL}"
+      note_advisory "$_ADVISORY_AT"
+      ;;
+    "KNOWLEDGE AUDIT FAILED: "*)
+      MESSAGES="${MESSAGES}${_AUDIT_NOTICE_SHOWN}${MYCELIUM_NL}${MYCELIUM_NL}"
+      ;;
+    *) _AUDIT_NOTICE_SHOWN="" ;;
+  esac
+fi
 
 _HANDOFF_PIECE=""
 _LOG_PIECE=""
@@ -1021,15 +1091,56 @@ if [ -f "$_HOOK_BUDGET_SCRIPT" ] && {
 fi
 
 # --- Emit combined JSON ---
+_EMITTED=false
 if [ -n "$MESSAGES" ] || [ -n "$SYSTEM_MESSAGE" ]; then
-  if mycelium_emit_context "SessionStart" "$MESSAGES" "$SYSTEM_MESSAGE" \
-    && [[ -n "$_SKIP_DIGEST" && "$MESSAGES" == *"$LIVING_SKIP_NOTE"* ]] \
-    && MYCELIUM_STOP_LOCK_MAX_ATTEMPTS=20 mycelium_acquire_stop_lock "$_SKIP_SHARED"; then
-    # Delivered: acknowledge the note under the lock Stop writes it under,
-    # removing it only if no newer skip replaced it meanwhile.
-    python3 -I "$HERE/../scripts/living_skip_notice.py" ack --note-file "$_SKIP_FILE" \
-      --digest "$_SKIP_DIGEST" >/dev/null 2>&1 || true
-    mycelium_release_stop_lock
+  if mycelium_emit_context "SessionStart" "$MESSAGES" "$SYSTEM_MESSAGE"; then
+    _EMITTED=true
+    if [[ -n "$_SKIP_DIGEST" && "$MESSAGES" == *"$LIVING_SKIP_NOTE"* ]] \
+      && MYCELIUM_STOP_LOCK_MAX_ATTEMPTS=20 mycelium_acquire_stop_lock "$_SKIP_SHARED"; then
+      # Delivered: acknowledge the note under the lock Stop writes it under,
+      # removing it only if no newer skip replaced it meanwhile.
+      python3 -I "$HERE/../scripts/living_skip_notice.py" ack --note-file "$_SKIP_FILE" \
+        --digest "$_SKIP_DIGEST" >/dev/null 2>&1 || true
+      mycelium_release_stop_lock
+    fi
   fi
+fi
+
+# A notice counts as shown once the emitted context carried it. An audit
+# notice's first sentence is a whole instruction (promotion: the command and
+# the first candidates), so the budgeter's first-sentence cut keeps it; its
+# last resort keeps the head of the context and can clip a notice further.
+# Either way the notice was shown, so it counts as shown once its opening
+# made it in (a clipped line never repeats at every start). It is removed
+# only if no newer audit replaced it meanwhile, and the next daily audit
+# publishes again what is still relevant (a candidate not promoted is listed
+# again). The transfer offer is one
+# sentence, recorded only when the context carried all of it.
+if [[ "$_EMITTED" == true && -n "$_AUDIT_NOTICE_SHOWN" \
+  && "$MESSAGES" == *"${_AUDIT_NOTICE_SHOWN:0:60}"* ]] \
+  && [[ "$(_mycelium_head_utf8 "$_AUDIT_NOTICE_FILE" 4000)" == "$_AUDIT_NOTICE_SHOWN" ]]; then
+  rm -f -- "$_AUDIT_NOTICE_FILE" 2>/dev/null || true
+fi
+if [[ "$_EMITTED" == true && "${_TRANSFER_RECORD:-}" == true \
+  && -n "${_TRANSFER_TEXT:-}" && "$MESSAGES" == *"$_TRANSFER_TEXT"* && ! -L "$_TRANSFER_OFFERED" ]]; then
+  printf '%s transfer-offered\n' "$NOW_TS" > "$_TRANSFER_OFFERED" 2>/dev/null || true
+fi
+
+# The store checks and the audit, last: in their own session
+# (start_new_session, so a host that kills the hook's process group on a
+# timeout cannot reach them), with no descriptor shared with the host, so the
+# start never waits on them. MYCELIUM_KNOWLEDGE_AUDIT_WAIT=1 waits, for tests.
+if [[ -n "$_AUDIT_NOTICE_FILE" ]]; then
+  _AUDIT_HELPER="${MYCELIUM_KNOWLEDGE_AUDIT_HELPER:-$HERE/../scripts/knowledge_audit.py}"
+  python3 -I -c '
+import subprocess, sys
+child = subprocess.Popen([sys.executable] + sys.argv[2:], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True, close_fds=True)
+if sys.argv[1] == "1":
+    child.wait()
+' "${MYCELIUM_KNOWLEDGE_AUDIT_WAIT:-0}" "$_AUDIT_HELPER" --knowledge-dir "$KNOWLEDGE_DIR" \
+    --scan-root "$REPO_ROOT" --notice-file "$_AUDIT_NOTICE_FILE" \
+    </dev/null >/dev/null 2>&1 || true
 fi
 exit 0

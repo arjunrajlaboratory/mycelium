@@ -374,12 +374,29 @@ def global_knowledge_dir_candidate(override: Path | None = None) -> Path:
     return Path(env_dir) if env_dir else Path.home() / ".mycelium" / "knowledge"
 
 
+def global_store_symlink(cand: Path) -> Path | None:
+    """The first symlink among the store path, its parent and its grandparent.
+
+    The one eligibility rule for the global store: the reader, promotion, the
+    checked writer and the daily audit all refuse a store under a symlink
+    (a dotfile manager's `~/.mycelium`, a linked home), so none of them
+    writes where another would not read.
+    """
+    stop = cand.parent.parent if cand.parent.parent != cand.parent else None
+    cur = cand
+    while True:
+        if _safe_is_symlink(cur):
+            return cur
+        if stop is None or cur == stop or cur.parent == cur:
+            return None
+        cur = cur.parent
+
+
 def resolve_global_knowledge_dir(override: Path | None = None) -> Path | None:
     """Resolve `~/.mycelium/knowledge` (or `MYCELIUM_GLOBAL_KNOWLEDGE_DIR` / `MYCELIUM_KNOWLEDGE_DIR`)."""
     cand = global_knowledge_dir_candidate(override)
     try:
-        stop = cand.parent.parent if cand.parent.parent != cand.parent else None
-        if _has_symlink_ancestor(cand, stop_at=stop):
+        if global_store_symlink(cand) is not None:
             return None
         if not cand.is_dir():
             return None
@@ -515,10 +532,17 @@ def _global_block_lines(lines: list[str], start: int, end: int) -> list[str]:
     return block
 
 
-def parse_global_knowledge(global_dir: Path) -> list[dict[str, Any]]:
-    """Parse all domain `.md` files inside `~/.mycelium/knowledge/` safely."""
+def parse_global_knowledge(global_dir: Path, *, strict: bool = False) -> list[dict[str, Any]]:
+    """Parse all domain `.md` files inside `~/.mycelium/knowledge/` safely.
+
+    By default an unusable store or an unreadable domain file reads as empty.
+    ``strict`` raises OSError instead, for callers (the daily audit) that must
+    not publish counts or a stamp from a partial read.
+    """
     resolved = resolve_global_knowledge_dir(global_dir)
     if resolved is None:
+        if strict:
+            raise OSError(f"global knowledge store unavailable: {global_dir}")
         return []
 
     today_cutoff = (datetime.now(timezone.utc) - timedelta(days=STALE_AGE_DAYS)).strftime("%Y-%m-%d")
@@ -533,6 +557,8 @@ def parse_global_knowledge(global_dir: Path) -> list[dict[str, Any]]:
         try:
             raw_lines = _global_reader_lines(path.read_bytes())
         except OSError:
+            if strict:
+                raise
             continue
         id_slug = _global_id_slug(domain, domain_slug, claimed_id_slugs)
 
@@ -2336,8 +2362,7 @@ def apply_promotions(
         # fall back to ~/.mycelium/knowledge. Refuse a path that exists but is not
         # a usable directory, or that sits under a symlink.
         cand = global_knowledge_dir_candidate(global_dir)
-        stop = cand.parent.parent if cand.parent.parent != cand.parent else None
-        if cand.exists() or _safe_is_symlink(cand) or _has_symlink_ancestor(cand, stop_at=stop):
+        if cand.exists() or global_store_symlink(cand) is not None:
             return {
                 "ok": False,
                 "reason": "global_dir_unavailable",

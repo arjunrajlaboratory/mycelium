@@ -279,7 +279,9 @@ def test_installed_app_hook_command_runs_from_plugin_root_with_exact_native_iden
                "transcriptPath": str(transcript), "invocationNum": 0, "initialNumSteps": 1,
                "lastUserInput": "synthetic", "modelName": "gemini-4-argon-medium"}
     command = json.loads((target / "hooks.json").read_text())["mycelium"]["PreInvocation"][0]["command"]
-    env = dict(os.environ, HOME=str(home))
+    # The start launches its knowledge worker detached; wait for it, so its
+    # notice never lands between the snapshots below.
+    env = dict(os.environ, HOME=str(home), MYCELIUM_KNOWLEDGE_AUDIT_WAIT="1")
     result = subprocess.run(["bash", "-c", command], input=json.dumps(payload), text=True, capture_output=True,
                             cwd=target, env=env, timeout=120)
     assert result.returncode == 0, result.stderr
@@ -298,3 +300,24 @@ def test_installed_app_hook_command_runs_from_plugin_root_with_exact_native_iden
                              cwd=target, env=env, timeout=120)
     assert refused.returncode == 1 and refused.stdout.strip() == "{}"
     assert snapshot(workspace / ".mycelium") == before
+
+
+def test_antigravity_adapters_wire_invoke_subagent_for_review_specialists():
+    """App, CLI, and Marketplace adapters map review specialist dispatch to native
+    invoke_subagent (with self/research roles, inherit/flash tiers, and browser guard)."""
+    for label, text in (
+        ("app", package.APP_GUIDANCE),
+        ("cli", package.CLI_GUIDANCE),
+        ("marketplace", package.MARKETPLACE_GUIDANCE),
+    ):
+        flat = " ".join(text.split())
+        assert "invoke_subagent" in flat, label
+        assert 'TypeName: "self"' in flat, label
+        assert 'TypeName: "research"' in flat, label
+        assert '"inherit"' in flat and '"flash"' in flat, label
+        assert 'only when `"flash"` is listed' in flat and 'omit `Model`' in flat, label
+        assert "sub-agents are unavailable on this host" in flat, label
+        assert "browser" in flat.lower() and "cannot substitute" in flat.lower(), label
+        assert "in-line" in flat, label
+    # App guidance still avoids IDE-only tool names.
+    assert "view_file" not in package.APP_GUIDANCE and "ArtifactMetadata" not in package.APP_GUIDANCE

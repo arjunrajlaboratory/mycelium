@@ -63,11 +63,14 @@ and evaluates deterministically to one of five effective states:
   `--snapshot` on `ingest-review` is a cross-check that must match it. If
   ingestion says the evidence changed since the snapshot, re-run the review.
   Never take a new snapshot or edit the header to make an old review fit.
-- **Untagged Major findings block clearing:** `/mycelium:review` does not tag
-  findings with claim IDs, so bind every Major finding with
-  `--bind F<n>=<claim>:epistemic`, or `--bind F<n>=:hygiene` when it affects no
-  conclusion. Until then the finding is stored in `unmapped_findings`, `check`
-  exits non-zero, and no claim can be cleared or crystallized.
+- **Untagged Major findings block clearing:** Bind every Major finding either
+  inline in the finding body (`**Claims**: C1, C2` and optional `**Blocking**:
+  yes|no` — colons inside or outside bold and backticked IDs are accepted; bare
+  parentheticals in `##### F<n>.` headings like `(C1)` are not auto-parsed) or
+  explicitly with `--bind F<n>=<claim>:epistemic`, or `--bind F<n>=:hygiene`
+  when it affects no conclusion. Until then the finding is stored in
+  `unmapped_findings`, `check` exits non-zero, and no claim can be cleared or
+  crystallized.
 - **Epistemic blockers vs. hygiene TODOs (human waiver required for epistemic Majors):**
   Only `epistemic` findings block a claim or crystallization. Mechanical-category
   items (`Documentation & schema fidelity`, `Code quality`) and `Minor` findings
@@ -86,13 +89,25 @@ and evaluates deterministically to one of five effective states:
   this ledger's analysis (rejecting incremental diff/PR/commit/working-tree
   reviews, wrong-analysis scopes, and `focus:` / `cleared:` markers) and a
   `**Sub-agents run**:` line documenting all applicable specialists with no
-  skipped applicable specialists (allowing explicit `0 skipped` / `skipped: none`,
+  skipped applicable specialists and a positive independent sub-agent dispatch
+  count (`<N> specialists in <K> sub-agents` with `K >= 1`), rejecting
+  voluntary `in-line` or zero-subagent self-reviews unless the header
+  explicitly notes that sub-agents are unavailable on this host or hit the
+  thread limit; allowing
+  explicit `0 skipped` / `skipped: none`,
   the documented `bioinformatics self-skipped: no biology here` N/A self-skip on
   non-biology analyses, and `results-and-claims self-skipped: no empirical ...` on
   6-category pure-software reports). Targeted re-reviews (e.g., 2-agent
-  verification passes) should run `ingest-review --clear` **without `--full`** so
-  dirty claims still clear cleanly while `full_pass_due` stays honest until a full
-  specialist pass runs.
+  verification passes or in-line verification re-reviews of prose fixes) should
+  run `ingest-review --clear` **without `--full`** so dirty claims still clear
+  cleanly while `full_pass_due` stays honest until a full specialist pass runs.
+  `plan-review` also reports `recommended_dispatch` (`subagents` whenever any
+  dirty claim lacks a verified independent sub-agent review matching its
+  current non-prose evidence hash or has substantive check, provenance,
+  missing-artifact, or flagged-asset blockers, vs. `verification_re_review`
+  only when every dirty claim already matches a verified independent sub-agent
+  review's non-prose evidence — such as prose-only fixes or finding
+  confirmations — with no substantive drift or missing proof).
 - **Executable proof obligations (`depends_on.checks`) & snapshot-bound receipts (`run-checks`):**
   Claims may optionally list ordinary project-native falsifier, known-answer, or
   tripwire files under `depends_on.checks` (e.g., `tests/test_invariant.py`,

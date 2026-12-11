@@ -155,6 +155,10 @@ recalibrations:
 
 When the review ran with `--focus` (and optionally `--cleared`):
 
+- Substantive scoped reviews (unreviewed claims or code/table changes) still
+  dispatch independent sub-agents when the host supports them; reserve the
+  in-line shortcut for small targeted verification re-reviews (or explicit
+  `--inline` / sub-agent-free hosts).
 - Keep findings on the focused conclusions and files, their producing
   scripts, and their tables.
 - Drop any standalone finding about a cleared item. Keep it only if it is a
@@ -421,6 +425,13 @@ the analysis process itself, sub-agents that struggled.>
    `**Behavioral check:** `missing-counts-file` fault-injection
    tripwire (see Step 5)`. Step 5 of the parent skill collects these
    tags to compose the tripwire offer menu.
+7. **Claim-ledger tags** (optional, for repos with `.living/claims.json`):
+   put `**Claims**: C1, C2` (and optionally `**Blocking**: yes` or `no`) on its
+   own line in the finding body so `claim_ledger.py ingest-review` can bind
+   findings directly (colons inside or outside bold and backticked IDs like
+   ``**Claims**: `C1` `` are accepted; bare parentheticals in the `##### F<n>.`
+   heading are not auto-parsed). Explicit `--bind` flags on `ingest-review`
+   always work and override inline tags.
 
 If a finding *cannot* point to specific source lines (e.g., "no random
 seed anywhere"), still pick the most representative location and show
@@ -429,9 +440,11 @@ comment.
 
 ### Numbering
 
-Number findings F1, F2, F3 ... globally across the whole report so
-that the "Key decisions" section can link to them and so the user can
-say "F4 is fine, F7 is wrong" in follow-up.
+Number findings F1, F2, F3 ... globally across the whole report in
+top-to-bottom document order (never sorted by severity across categories) so
+that the "Key decisions" section can link to them, `validate_review_report.py`
+accepts the sequence, and the user can say "F4 is fine, F7 is wrong" in
+follow-up.
 
 ## Confidence handling
 
