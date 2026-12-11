@@ -295,6 +295,32 @@ def test_ids_name_the_learning_its_project_and_the_store(tmp_path, home):
     assert res.returncode == 2 and "not in" in res.stderr
 
 
+def test_ids_do_not_depend_on_how_the_store_and_project_are_spelled(tmp_path, home):
+    # MYCELIUM_KNOWLEDGE_DIR=../../knowledge from two subfolders reaches one
+    # store and one candidates file through two spellings; the paths keep
+    # their spelling (never collapsing ..), but the id is the same, so the
+    # first notice's id still works after the second audit.
+    project = _repo(tmp_path / "project", "# Learnings\n" + _learning(_days_ago(1), "Units need conversion"))
+    for sub in ("analysis", "pipeline"):
+        (project / sub).mkdir()
+    (tmp_path / "knowledge").mkdir()
+    cfile = project / ".mycelium" / "candidates.json"
+    cfile.parent.mkdir(exist_ok=True)
+    ids = []
+    for sub in ("analysis", "pipeline"):
+        store = project / sub / ".." / ".." / "knowledge"
+        _due(store)
+        res = _cli(store, project / sub / "..", "--candidates-file", str(cfile))
+        assert res.returncode == 0, res.stderr
+        [cid] = _file_ids(cfile)
+        ids.append(cid)
+        assert f"{sub}/../../knowledge" in json.loads(cfile.read_text())["candidates"][0]["global_dir"]
+    assert ids[0] == ids[1]
+    res = _promote(cfile, ids[0], project, home)
+    assert res.returncode == 0, res.stderr
+    assert _store_titles(tmp_path / "knowledge") == ["Units need conversion"]
+
+
 def test_a_candidates_file_in_the_store_or_on_the_notice_is_refused(tmp_path, home):
     # A candidates file inside the knowledge store (directly or through a
     # symlink) or on the notice itself is neither written nor removed; the

@@ -74,8 +74,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   user input. The audit writes the listed candidates (up to 10; the rest
   come back the next day) to a JSON file next to the notice in the
   repository's private state (0600): each one's id (from the title, source
-  root and store, so an id from another store's or project's notice selects
-  nothing, and the same learning keeps it day to day), exact title, source
+  root and store, resolved, so an id from another store's or project's
+  notice selects nothing, while the same learning keeps it day to day and
+  through any `..` spelling of the same store), exact title, source
   root and the store it audited. A candidates file inside the store or on
   the notice is neither written nor removed; that audit leaves promotion out
   and still completes. The notice shows them as plain

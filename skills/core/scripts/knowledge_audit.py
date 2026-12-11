@@ -288,11 +288,15 @@ def candidate_ids(candidates: list[tuple[str, str, Path, str]],
     """A short id per candidate, from its title key, its source root and the
     store audited: the same learning in the same project and store keeps its
     id from one day's audit to the next, and an id from another store's or
-    project's notice selects nothing. The list holds one candidate per title
+    project's notice selects nothing; paths are resolved for the id, so two
+    spellings of one store or project share it. The list holds one candidate per title
     key, so the inputs differ and widening a shared prefix always ends."""
     ids: list[str] = []
     for _when, _title, path, key in candidates:
-        seed = "\0".join((key, str(path.parent.parent), str(knowledge_dir)))
+        # Resolved here only, so `..` spellings of one store or project share
+        # an id; the paths written to the file keep their spelling.
+        seed = "\0".join((key, os.path.realpath(path.parent.parent),
+                           os.path.realpath(knowledge_dir)))
         digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()
         width = 8
         while digest[:width] in ids:
