@@ -3874,3 +3874,2317 @@ def test_r10_p3_1_huge_integer_json_handled_cleanly(tmp_path: Path) -> None:
     finally:
         if prev_limit is not None:
             sys.set_int_max_str_digits(prev_limit)
+
+
+def test_full_review_rejects_inline_self_review_unless_host_lacks_subagents(
+    tmp_path: Path,
+) -> None:
+    """PR 2: ingest-review --full rejects in-line self-review unless the header explicitly
+    records that sub-agents are unavailable on this host."""
+    repo, ledger = _basic_repo(tmp_path)
+    ev = cl.evaluate_ledger(ledger, repo)
+    snap = ev.full_snapshot_hash
+
+    for bad_header in (
+        "7 specialists in-line (results-and-claims run first)",
+        "7 specialists inline",
+    ):
+        rev_bad = _write(
+            repo / ".living" / "outputs" / "reviews" / f"full_inline_{abs(hash(bad_header))}.md",
+            _valid_review(
+                snapshot=snap,
+                scope="Whole analysis `analysis/demo`",
+                subagents_run=bad_header,
+                findings_body="No findings.\n",
+            ),
+        )
+        res = cl.ingest_review(ledger, rev_bad, repo, clear_claims=["C1", "C2", "C3"], is_full_review=True)
+        assert res["full_review_recorded"] is False
+        assert res["full_review_skipped"] is not None
+        assert "inline_full_review" in res["full_review_skipped"], res["full_review_skipped"]
+        assert ledger.last_full_review_hash is None
+
+    # Positive: host genuinely lacks sub-agents (documented explicitly) -> accepted.
+    rev_unavail = _write(
+        repo / ".living" / "outputs" / "reviews" / "full_unavail.md",
+        _valid_review(
+            snapshot=snap,
+            scope="Whole analysis `analysis/demo`",
+            subagents_run="7 specialists in-line (host lacks sub-agents; results-and-claims run first)",
+            findings_body="No findings.\n",
+        ),
+    )
+    res_ok = cl.ingest_review(ledger, rev_unavail, repo, clear_claims=["C1", "C2", "C3"], is_full_review=True)
+    assert res_ok["full_review_recorded"] is True
+    assert res_ok["full_review_skipped"] is None
+    assert ledger.last_full_review_hash == snap
+
+
+def test_plan_review_distinguishes_substantive_scoped_subagents_from_verification_rereview(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """PR 2: plan-review recommends independent sub-agents for unreviewed claims or
+    evidence-drifted claims under --focus, and verification_re_review only when every
+    dirty claim already has a prior ingested review without post-clearance drift."""
+    repo, ledger = _basic_repo(tmp_path)
+    ledger.accept_assumption("C2", "a1", accepted_by="Dr. Ada Lovelace")
+    ev0 = cl.evaluate_ledger(ledger, repo)
+    # Clear C1 and C2 via an initial review; leave C3 unreviewed.
+    rev_init = _write(
+        repo / ".living" / "outputs" / "reviews" / "r1_c1_c2.md",
+        _valid_review(
+            snapshot=ev0.full_snapshot_hash,
+            scope="analysis directory `analysis/demo`; focus: C1, C2",
+            subagents_run="7 specialists in 5 sub-agents (scoped review)",
+            findings_body="No findings.\n",
+        ),
+    )
+    res_init = cl.ingest_review(ledger, rev_init, repo, clear_claims=["C1", "C2"])
+    assert set(res_init["cleared_claims"]) == {"C1", "C2"}, res_init
+    cl.save_ledger(ledger, repo / ".living" / "claims.json", repo)
+
+    # Case 1: C3 has never been reviewed -> scoped mode, dispatch=subagents.
+    plan1 = cl.plan_review(ledger, repo, analysis_dir="analysis/demo")
+    assert plan1["mode"] == "scoped"
+    assert plan1["dirty_claims"] == ["C3"]
+    assert plan1["unreviewed_dirty_claims"] == ["C3"]
+    assert plan1["recommended_dispatch"] == "subagents"
+    rc = cl.main(["plan-review", "--repo", str(repo), "--analysis-dir", "analysis/demo"])
+    assert rc == 0
+    assert "dispatch: subagents" in capsys.readouterr().out
+
+    # Case 2: Initial review of C3 is ingested with an open finding F1 (not yet cleared).
+    ev1 = cl.evaluate_ledger(ledger, repo)
+    rev_c3 = _write(
+        repo / ".living" / "outputs" / "reviews" / "r2_c3.md",
+        _valid_review(
+            snapshot=ev1.full_snapshot_hash,
+            scope="analysis directory `analysis/demo`; focus: C3; cleared: C1, C2",
+            subagents_run="7 specialists in 5 sub-agents (scoped review)",
+            findings_body=(
+                "### Documentation & schema fidelity\n"
+                "#### Major\n"
+                "##### F1. Misstated covariate in prose\n"
+                "**Claims:** C3\n"
+            ),
+            tally_overrides={"Documentation & schema fidelity": (1, 0)},
+        ),
+    )
+    cl.ingest_review(ledger, rev_c3, repo)
+    cl.save_ledger(ledger, repo / ".living" / "claims.json", repo)
+    plan2 = cl.plan_review(ledger, repo, analysis_dir="analysis/demo")
+    assert plan2["mode"] == "scoped"
+    assert plan2["dirty_claims"] == ["C3"]
+    assert plan2["unreviewed_dirty_claims"] == []
+    assert plan2["recommended_dispatch"] == "verification_re_review"
+    rc2 = cl.main(["plan-review", "--repo", str(repo), "--analysis-dir", "analysis/demo"])
+    assert rc2 == 0
+    assert "dispatch: verification_re_review" in capsys.readouterr().out
+
+    # Case 3: Resolve F1, clear C3, then mutate C3's script -> substantive drift -> dispatch=subagents.
+    ledger.resolve_finding("C3", "F1", note="Fixed prose")
+    ev2 = cl.evaluate_ledger(ledger, repo)
+    rev_c3_clear = _write(
+        repo / ".living" / "outputs" / "reviews" / "r3_c3_clear.md",
+        _valid_review(
+            snapshot=ev2.full_snapshot_hash,
+            scope="analysis directory `analysis/demo`; focus: C3; cleared: C1, C2",
+            subagents_run="7 specialists in-line (scoped verification re-review; results-and-claims run first)",
+            findings_body="No findings.\n",
+        ),
+    )
+    cl.ingest_review(ledger, rev_c3_clear, repo, clear_claims=["C3"])
+    _write(repo / "analysis" / "demo" / "03_reg.py", "print('reg=changed')\n")
+    plan3 = cl.plan_review(ledger, repo, analysis_dir="analysis/demo")
+    assert plan3["mode"] == "scoped"
+    assert plan3["dirty_claims"] == ["C3"]
+    assert plan3["recommended_dispatch"] == "subagents"
+
+
+def test_codex_p2_full_review_accepts_documented_fallback_and_rejects_zero_subagents(
+    tmp_path: Path,
+) -> None:
+    """PR 2 Codex P2 #2 & #3: ingest-review --full accepts the exact documented SKILL.md
+    fallback wording ('sub-agents are unavailable on this host'), rejects negated claims,
+    and rejects zero-subagent or missing-dispatch-count headers."""
+    repo, ledger = _basic_repo(tmp_path)
+    ev = cl.evaluate_ledger(ledger, repo)
+    snap = ev.full_snapshot_hash
+
+    # Negative: zero-subagent / missing dispatch count / negated unavailability must fail --full.
+    for idx, bad_header in enumerate((
+        "7 specialists in 0 sub-agents",
+        "7 specialists in 0 sub-agents (0 sub-agents skipped)",
+        "7 specialists",
+        "7 specialists in-line (sub-agents are not unavailable)",
+    )):
+        rev_bad = _write(
+            repo / ".living" / "outputs" / "reviews" / f"full_bad_{idx}.md",
+            _valid_review(
+                snapshot=snap,
+                scope="Whole analysis `analysis/demo`",
+                subagents_run=bad_header,
+                findings_body="No findings.\n",
+            ),
+        )
+        res = cl.ingest_review(ledger, rev_bad, repo, is_full_review=True)
+        assert res["full_review_recorded"] is False, (bad_header, res)
+        assert res["full_review_skipped"] is not None, (bad_header, res)
+        assert ledger.last_full_review_hash is None
+
+    # Positive: exact SKILL.md fallback wording ('sub-agents are unavailable on this host') succeeds.
+    rev_doc_fallback = _write(
+        repo / ".living" / "outputs" / "reviews" / "full_doc_fallback.md",
+        _valid_review(
+            snapshot=snap,
+            scope="Whole analysis `analysis/demo`",
+            subagents_run="7 specialists in-line (sub-agents are unavailable on this host; results-and-claims run first)",
+            findings_body="No findings.\n",
+        ),
+    )
+    res_ok = cl.ingest_review(ledger, rev_doc_fallback, repo, is_full_review=True)
+    assert res_ok["full_review_recorded"] is True, res_ok
+    assert res_ok["full_review_skipped"] is None
+    assert ledger.last_full_review_hash == snap
+
+
+def test_codex_p2_plan_review_detects_evidence_drift_on_uncleared_claim_and_missing_check_receipt(
+    tmp_path: Path,
+) -> None:
+    """PR 2 Codex P2 #1 & P3 #4: editing code to fix a finding on an uncleared claim
+    and enabling required check receipts without a fresh receipt both require independent
+    subagents rather than verification_re_review."""
+    repo, ledger = _basic_repo(tmp_path)
+    ledger.accept_assumption("C2", "a1", accepted_by="Dr. Ada Lovelace")
+    ev0 = cl.evaluate_ledger(ledger, repo)
+
+    # Clear C1 and C2; leave C3 open with a blocking finding F1 (no cleared_hash on C3).
+    rev1 = _write(
+        repo / ".living" / "outputs" / "reviews" / "r1_c3_finding.md",
+        _valid_review(
+            snapshot=ev0.full_snapshot_hash,
+            scope="analysis directory `analysis/demo`; focus: C1, C2, C3",
+            subagents_run="7 specialists in 5 sub-agents (scoped review)",
+            findings_body=(
+                "### Statistics & causal inference\n"
+                "#### Major\n"
+                "##### F1. Regression bug in 03_reg.py\n"
+                "**Claims:** C3\n"
+            ),
+            tally_overrides={"Statistics & causal inference": (1, 0)},
+        ),
+    )
+    res1 = cl.ingest_review(ledger, rev1, repo, clear_claims=["C1", "C2"])
+    assert set(res1["cleared_claims"]) == {"C1", "C2"}
+    assert ledger.get_claim("C3").cleared_hash is None
+
+    # Before editing code, C3 matches the verified review snapshot -> verification_re_review.
+    plan_unchanged = cl.plan_review(ledger, repo, analysis_dir="analysis/demo")
+    assert plan_unchanged["mode"] == "scoped"
+    assert plan_unchanged["dirty_claims"] == ["C3"]
+    assert plan_unchanged["recommended_dispatch"] == "verification_re_review"
+
+    # Author edits C3's script to fix F1 -> evidence drifted since rev1 -> MUST recommend subagents.
+    _write(repo / "analysis" / "demo" / "03_reg.py", "print('reg=fixed_v2')\n")
+    plan_drifted_open = cl.plan_review(ledger, repo, analysis_dir="analysis/demo")
+    assert plan_drifted_open["mode"] == "scoped"
+    assert plan_drifted_open["dirty_claims"] == ["C3"]
+    assert plan_drifted_open["recommended_dispatch"] == "subagents"
+
+    # Still recommends subagents even after marking F1 resolved (C3 code changed since review).
+    ledger.resolve_finding("C3", "F1", note="Fixed regression in 03_reg.py")
+    plan_drifted_resolved = cl.plan_review(ledger, repo, analysis_dir="analysis/demo")
+    assert plan_drifted_resolved["mode"] == "scoped"
+    assert plan_drifted_resolved["dirty_claims"] == ["C3"]
+    assert plan_drifted_resolved["recommended_dispatch"] == "subagents"
+
+    # Now add a check to C3, clear C1-C3 in a full review, then require check receipts (missing receipt).
+    _write(repo / "tests" / "test_c3.py", "def test_ok():\n    assert 1 == 1\n")
+    ledger.get_claim("C3").checks.append("tests/test_c3.py")
+    ev_full = cl.evaluate_ledger(ledger, repo)
+    rev_full = _write(
+        repo / ".living" / "outputs" / "reviews" / "r2_full.md",
+        _valid_review(
+            snapshot=ev_full.full_snapshot_hash,
+            scope="Whole analysis `analysis/demo`",
+            subagents_run="7 specialists in 5 sub-agents",
+            findings_body="No findings.\n",
+        ),
+    )
+    res_full = cl.ingest_review(ledger, rev_full, repo, clear_claims=["C1", "C2", "C3"], is_full_review=True)
+    assert set(res_full["cleared_claims"]) == {"C1", "C2", "C3"}
+
+    ledger.verification = {"check_receipts": "required"}
+    plan_missing_rcpt = cl.plan_review(ledger, repo, analysis_dir="analysis/demo")
+    assert plan_missing_rcpt["mode"] == "scoped"
+    assert plan_missing_rcpt["dirty_claims"] == ["C3"]
+    assert any(r.startswith("check_receipt_missing:") for r in plan_missing_rcpt["priority_reasons"]["C3"])
+    assert plan_missing_rcpt["recommended_dispatch"] == "subagents"
+
+
+def test_codex_r2_pr2_independent_dispatch_digest_binding_fallback_and_prose_shortcut(
+    tmp_path: Path,
+) -> None:
+    """PR 2 Codex R2:
+    1. Only prior independent sub-agent reviews unlock verification_re_review (never --inline).
+    2. Findings bind to exact ingested review digest, not mutable file path.
+    3. Full-review fallback requires affirmative thread-limit / unavailability wording and accepts 'none in-line'.
+    4. Prose-only edits after an independent review keep verification_re_review, while code edits require subagents.
+    """
+    # Part A: Full-review affirmative fallback and 'none in-line'.
+    repo_a, ledger_a = _basic_repo(tmp_path / "part_a")
+    snap_a = cl.evaluate_ledger(ledger_a, repo_a).full_snapshot_hash
+    for idx, bad_hdr in enumerate((
+        "7 specialists in 0 sub-agents (agent thread limit not reached)",
+        "7 specialists in 0 sub-agents (did not hit agent thread limit)",
+    )):
+        rev = _write(
+            repo_a / ".living" / "outputs" / "reviews" / f"neg_fb_{idx}.md",
+            _valid_review(
+                snapshot=snap_a,
+                scope="Whole analysis `analysis/demo`",
+                subagents_run=bad_hdr,
+                findings_body="No findings.\n",
+            ),
+        )
+        res = cl.ingest_review(ledger_a, rev, repo_a, is_full_review=True)
+        assert res["full_review_recorded"] is False, (bad_hdr, res)
+        assert ledger_a.last_full_review_hash is None
+
+    for idx, ok_hdr in enumerate((
+        "7 specialists in 5 sub-agents (none in-line)",
+        "7 specialists in 4 sub-agents (1 specialist run in-line after agent thread limit reached)",
+    )):
+        repo_ok, ledger_ok = _basic_repo(tmp_path / f"part_a_ok_{idx}")
+        snap_ok = cl.evaluate_ledger(ledger_ok, repo_ok).full_snapshot_hash
+        rev = _write(
+            repo_ok / ".living" / "outputs" / "reviews" / f"ok_fb_{idx}.md",
+            _valid_review(
+                snapshot=snap_ok,
+                scope="Whole analysis `analysis/demo`",
+                subagents_run=ok_hdr,
+                findings_body="No findings.\n",
+            ),
+        )
+        res = cl.ingest_review(ledger_ok, rev, repo_ok, is_full_review=True)
+        assert res["full_review_recorded"] is True, (ok_hdr, res)
+        assert ledger_ok.last_full_review_hash == snap_ok
+
+    # Part B: Overwriting a scoped C1 report at the same path with an unverified finding for C3
+    # must NOT satisfy C3's review check via path matching.
+    repo_b, ledger_b = _basic_repo(tmp_path / "part_b")
+    ledger_b.accept_assumption("C2", "a1", accepted_by="Dr. Ada Lovelace")
+    snap_b = cl.evaluate_ledger(ledger_b, repo_b).full_snapshot_hash
+    shared_path = repo_b / ".living" / "outputs" / "reviews" / "scoped.md"
+    _write(
+        shared_path,
+        _valid_review(
+            snapshot=snap_b,
+            scope="analysis directory `analysis/demo`; focus: C1, C2",
+            subagents_run="7 specialists in 5 sub-agents (scoped review)",
+            findings_body="No findings.\n",
+        ),
+    )
+    res_b1 = cl.ingest_review(ledger_b, shared_path, repo_b, clear_claims=["C1", "C2"])
+    assert set(res_b1["cleared_claims"]) == {"C1", "C2"}
+    # Overwrite the same path with a snapshot-less (unverified) report that adds F1 on C3.
+    _write(
+        shared_path,
+        _valid_review(
+            snapshot=None,
+            scope="analysis directory `analysis/demo`; focus: C3",
+            subagents_run="7 specialists in 5 sub-agents (scoped review)",
+            findings_body=(
+                "### Documentation & schema fidelity\n"
+                "#### Major\n"
+                "##### F1. Unverified overwrite finding on C3\n"
+                "**Claims:** C3\n"
+            ),
+            tally_overrides={"Documentation & schema fidelity": (1, 0)},
+        ),
+    )
+    cl.ingest_review(ledger_b, shared_path, repo_b)
+    plan_b = cl.plan_review(ledger_b, repo_b, analysis_dir="analysis/demo")
+    assert plan_b["mode"] == "scoped"
+    assert plan_b["dirty_claims"] == ["C3"]
+    assert plan_b["recommended_dispatch"] == "subagents"
+
+    # Part C: Prior --inline review must NOT unlock verification_re_review;
+    # prior independent sub-agent review DOES unlock verification_re_review for prose-only edits,
+    # while code edits switch back to subagents.
+    repo_c, ledger_c = _basic_repo(tmp_path / "part_c")
+    ledger_c.accept_assumption("C2", "a1", accepted_by="Dr. Ada Lovelace")
+    snap_c0 = cl.evaluate_ledger(ledger_c, repo_c).full_snapshot_hash
+    rev_c12 = _write(
+        repo_c / ".living" / "outputs" / "reviews" / "c12.md",
+        _valid_review(
+            snapshot=snap_c0,
+            scope="analysis directory `analysis/demo`; focus: C1, C2",
+            subagents_run="7 specialists in 5 sub-agents (scoped review)",
+            findings_body="No findings.\n",
+        ),
+    )
+    cl.ingest_review(ledger_c, rev_c12, repo_c, clear_claims=["C1", "C2"])
+
+    # Review C3 with --inline only (leaving F1) -> still requires independent subagents!
+    rev_c3_inline = _write(
+        repo_c / ".living" / "outputs" / "reviews" / "c3_inline.md",
+        _valid_review(
+            snapshot=cl.evaluate_ledger(ledger_c, repo_c).full_snapshot_hash,
+            scope="analysis directory `analysis/demo`; focus: C3; cleared: C1, C2",
+            subagents_run="7 specialists in-line (--inline; results-and-claims run first)",
+            findings_body=(
+                "### Documentation & schema fidelity\n"
+                "#### Major\n"
+                "##### F1. Inline-only finding on C3\n"
+                "**Claims:** C3\n"
+            ),
+            tally_overrides={"Documentation & schema fidelity": (1, 0)},
+        ),
+    )
+    cl.ingest_review(ledger_c, rev_c3_inline, repo_c)
+    plan_inline_only = cl.plan_review(ledger_c, repo_c, analysis_dir="analysis/demo")
+    assert plan_inline_only["recommended_dispatch"] == "subagents"
+
+    # Now review C3 with independent sub-agents (clear C3), then make a PROSE-ONLY edit to C3!
+    ledger_c.resolve_finding("C3", "F1", note="Addressed in sub-agent pass")
+    rev_c3_sub = _write(
+        repo_c / ".living" / "outputs" / "reviews" / "c3_subagents.md",
+        _valid_review(
+            snapshot=cl.evaluate_ledger(ledger_c, repo_c).full_snapshot_hash,
+            scope="analysis directory `analysis/demo`; focus: C3; cleared: C1, C2",
+            subagents_run="7 specialists in 5 sub-agents (scoped review)",
+            findings_body="No findings.\n",
+        ),
+    )
+    res_sub = cl.ingest_review(ledger_c, rev_c3_sub, repo_c, clear_claims=["C3"])
+    assert "C3" in res_sub["cleared_claims"]
+
+    # Prose-only edit to C3's REPORT.md section (03_reg.py and tables untouched):
+    report_path = repo_c / "analysis" / "demo" / "REPORT.md"
+    old_report = report_path.read_text(encoding="utf-8")
+    new_report = old_report.replace(
+        "Site effect survives adjustment for age and panel.",
+        "Site effect survives adjustment for age and gene panel (wording clarified).",
+    )
+    assert new_report != old_report
+    report_path.write_text(new_report, encoding="utf-8")
+    plan_prose_only = cl.plan_review(ledger_c, repo_c, analysis_dir="analysis/demo")
+    assert plan_prose_only["mode"] == "scoped"
+    assert plan_prose_only["dirty_claims"] == ["C3"]
+    assert "hash_changed_since_review" in plan_prose_only["priority_reasons"]["C3"]
+    assert plan_prose_only["recommended_dispatch"] == "verification_re_review"
+
+    # Now mutate C3's script (non-prose change!) -> MUST escalate to subagents.
+    _write(repo_c / "analysis" / "demo" / "03_reg.py", "print('reg=v3')\n")
+    plan_code_edit = cl.plan_review(ledger_c, repo_c, analysis_dir="analysis/demo")
+    assert plan_code_edit["mode"] == "scoped"
+    assert plan_code_edit["dirty_claims"] == ["C3"]
+    assert plan_code_edit["recommended_dispatch"] == "subagents"
+
+
+def test_codex_r3_pr2_positive_proof_scope_embedded_tables_fallback_legacy_and_successive_prose(
+    tmp_path: Path,
+) -> None:
+    """PR 2 Codex R3:
+    1. Out-of-focus boundary finding on C3 during --focus C1,C2 does NOT count as independent coverage of C3.
+    2. Negated unavailability ('not because sub-agents are unavailable on this host') fails --full.
+    3. Editing an embedded Markdown results table inside C3's anchored report section escalates to subagents.
+    4. Legacy ingested_reviews lacking dispatched_subagents do NOT falsely unlock verification_re_review.
+    5. Successive prose-only edits after an in-line verification clearance still retain independent coverage.
+    """
+    # 1. Out-of-focus boundary finding on C3 during --focus C1,C2.
+    repo1, ledger1 = _basic_repo(tmp_path / "r3_boundary")
+    ledger1.accept_assumption("C2", "a1", accepted_by="Dr. Ada Lovelace")
+    snap1 = cl.evaluate_ledger(ledger1, repo1).full_snapshot_hash
+    rev_b = _write(
+        repo1 / ".living" / "outputs" / "reviews" / "r3_boundary.md",
+        _valid_review(
+            snapshot=snap1,
+            scope="analysis directory `analysis/demo`; focus: C1, C2",
+            subagents_run="7 specialists in 5 sub-agents (scoped review)",
+            findings_body=(
+                "### Documentation & schema fidelity\n"
+                "#### Major\n"
+                "##### F1. boundary: C3 wording disagrees with C2\n"
+                "**Claims:** C3\n"
+            ),
+            tally_overrides={"Documentation & schema fidelity": (1, 0)},
+        ),
+    )
+    cl.ingest_review(ledger1, rev_b, repo1, clear_claims=["C1", "C2"])
+    plan1 = cl.plan_review(ledger1, repo1, analysis_dir="analysis/demo")
+    assert plan1["mode"] == "scoped"
+    assert plan1["dirty_claims"] == ["C3"]
+    assert plan1["recommended_dispatch"] == "subagents"
+
+    # 2. Negated unavailability in parenthetical note must fail --full.
+    repo2, ledger2 = _basic_repo(tmp_path / "r3_neg_unavail")
+    snap2 = cl.evaluate_ledger(ledger2, repo2).full_snapshot_hash
+    rev_neg = _write(
+        repo2 / ".living" / "outputs" / "reviews" / "r3_neg.md",
+        _valid_review(
+            snapshot=snap2,
+            scope="Whole analysis `analysis/demo`",
+            subagents_run="7 specialists in-line (not because sub-agents are unavailable on this host)",
+            findings_body="No findings.\n",
+        ),
+    )
+    res_neg = cl.ingest_review(ledger2, rev_neg, repo2, is_full_review=True)
+    assert res_neg["full_review_recorded"] is False, res_neg
+    assert ledger2.last_full_review_hash is None
+
+    # 3. Embedded results table cell edit inside REPORT.md -> subagents (not prose-only shortcut).
+    repo3, ledger3 = _basic_repo(tmp_path / "r3_embedded_table")
+    ledger3.accept_assumption("C2", "a1", accepted_by="Dr. Ada Lovelace")
+    rep3 = repo3 / "analysis" / "demo" / "REPORT.md"
+    rep3.write_text(
+        rep3.read_text(encoding="utf-8") + "\n| Term | p |\n| --- | --- |\n| Site | 0.01 |\n",
+        encoding="utf-8",
+    )
+    snap3 = cl.evaluate_ledger(ledger3, repo3).full_snapshot_hash
+    rev3 = _write(
+        repo3 / ".living" / "outputs" / "reviews" / "r3_full.md",
+        _valid_review(
+            snapshot=snap3,
+            scope="Whole analysis `analysis/demo`",
+            subagents_run="7 specialists in 5 sub-agents",
+            findings_body="No findings.\n",
+        ),
+    )
+    assert cl.ingest_review(ledger3, rev3, repo3, clear_claims=["C1", "C2", "C3"], is_full_review=True)[
+        "full_review_recorded"
+    ]
+    rep3.write_text(rep3.read_text(encoding="utf-8").replace("0.01", "0.99"), encoding="utf-8")
+    plan3 = cl.plan_review(ledger3, repo3, analysis_dir="analysis/demo")
+    assert plan3["dirty_claims"] == ["C3"]
+    assert plan3["recommended_dispatch"] == "subagents"
+
+    # 4. Legacy ingested_reviews lacking dispatched_subagents must NOT assume independent dispatch.
+    repo4, ledger4 = _basic_repo(tmp_path / "r3_legacy")
+    ledger4.accept_assumption("C2", "a1", accepted_by="Dr. Ada Lovelace")
+    snap4 = cl.evaluate_ledger(ledger4, repo4).full_snapshot_hash
+    rev4 = _write(
+        repo4 / ".living" / "outputs" / "reviews" / "r3_leg.md",
+        _valid_review(
+            snapshot=snap4,
+            scope="Whole analysis `analysis/demo`",
+            subagents_run="7 specialists in 5 sub-agents",
+            findings_body="No findings.\n",
+        ),
+    )
+    res4 = cl.ingest_review(ledger4, rev4, repo4, clear_claims=["C1", "C2", "C3"], is_full_review=True)
+    # Strip dispatched_subagents to simulate a pre-upgrade ledger entry.
+    ledger4.ingested_reviews[res4["review_hash"]].pop("dispatched_subagents", None)
+    rep4 = repo4 / "analysis" / "demo" / "REPORT.md"
+    rep4.write_text(
+        rep4.read_text(encoding="utf-8").replace(
+            "Site effect survives adjustment for age and panel.",
+            "Site effect survives adjustment for age and gene panel.",
+        ),
+        encoding="utf-8",
+    )
+    plan4 = cl.plan_review(ledger4, repo4, analysis_dir="analysis/demo")
+    assert plan4["dirty_claims"] == ["C3"]
+    assert plan4["recommended_dispatch"] == "subagents"
+
+    # 5. Successive prose-only edits after an in-line verification clearance still retain independent coverage.
+    repo5, ledger5 = _basic_repo(tmp_path / "r3_successive_prose")
+    ledger5.accept_assumption("C2", "a1", accepted_by="Dr. Ada Lovelace")
+    snap5 = cl.evaluate_ledger(ledger5, repo5).full_snapshot_hash
+    rev5_sub = _write(
+        repo5 / ".living" / "outputs" / "reviews" / "r5_sub.md",
+        _valid_review(
+            snapshot=snap5,
+            scope="analysis directory `analysis/demo`; focus: C1, C2, C3",
+            subagents_run="7 specialists in 5 sub-agents (scoped review)",
+            findings_body="No findings.\n",
+        ),
+    )
+    cl.ingest_review(ledger5, rev5_sub, repo5, clear_claims=["C1", "C2", "C3"])
+    rep5 = repo5 / "analysis" / "demo" / "REPORT.md"
+    # First prose-only edit -> cleared via in-line verification re-review.
+    rep5.write_text(
+        rep5.read_text(encoding="utf-8").replace(
+            "Site effect survives adjustment for age and panel.",
+            "Site effect survives adjustment for age and gene panel (pass 1).",
+        ),
+        encoding="utf-8",
+    )
+    assert cl.plan_review(ledger5, repo5, analysis_dir="analysis/demo")["recommended_dispatch"] == "verification_re_review"
+    rev5_inline = _write(
+        repo5 / ".living" / "outputs" / "reviews" / "r5_inline.md",
+        _valid_review(
+            snapshot=cl.evaluate_ledger(ledger5, repo5).full_snapshot_hash,
+            scope="analysis directory `analysis/demo`; focus: C3; cleared: C1, C2",
+            subagents_run="7 specialists in-line (scoped verification re-review; results-and-claims run first)",
+            findings_body="No findings.\n",
+        ),
+    )
+    assert "C3" in cl.ingest_review(ledger5, rev5_inline, repo5, clear_claims=["C3"])["cleared_claims"]
+    # Second prose-only edit -> original independent review still matches non-prose evidence!
+    rep5.write_text(
+        rep5.read_text(encoding="utf-8").replace("(pass 1)", "(pass 2)"),
+        encoding="utf-8",
+    )
+    plan5_second = cl.plan_review(ledger5, repo5, analysis_dir="analysis/demo")
+    assert plan5_second["dirty_claims"] == ["C3"]
+    assert plan5_second["recommended_dispatch"] == "verification_re_review"
+
+    # 6. '--focus C1,C2 --cleared C3' must NOT credit C3 with independent coverage.
+    repo6, ledger6 = _basic_repo(tmp_path / "r4_cleared_flag")
+    ledger6.accept_assumption("C2", "a1", accepted_by="Dr. Ada Lovelace")
+    snap6 = cl.evaluate_ledger(ledger6, repo6).full_snapshot_hash
+    rev6 = _write(
+        repo6 / ".living" / "outputs" / "reviews" / "r6_flag.md",
+        _valid_review(
+            snapshot=snap6,
+            scope="analysis directory `analysis/demo` --focus C1,C2 --cleared C3",
+            subagents_run="7 specialists in 5 sub-agents (scoped review)",
+            findings_body="No findings.\n",
+        ),
+    )
+    res6 = cl.ingest_review(ledger6, rev6, repo6, clear_claims=["C1", "C2"])
+    assert set(ledger6.ingested_reviews[res6["review_hash"]]["covered_claims"]) == {"C1", "C2"}
+    plan6 = cl.plan_review(ledger6, repo6, analysis_dir="analysis/demo")
+    assert plan6["dirty_claims"] == ["C3"]
+    assert plan6["recommended_dispatch"] == "subagents"
+
+    # 7. Thread-limit fallback running a specialist in-line still passes --full,
+    #    but does NOT grant independent-dispatch credit for future verification_re_review shortcuts.
+    repo7, ledger7 = _basic_repo(tmp_path / "r4_thread_limit")
+    ledger7.accept_assumption("C2", "a1", accepted_by="Dr. Ada Lovelace")
+    snap7 = cl.evaluate_ledger(ledger7, repo7).full_snapshot_hash
+    rev7 = _write(
+        repo7 / ".living" / "outputs" / "reviews" / "r7_tl.md",
+        _valid_review(
+            snapshot=snap7,
+            scope="Whole analysis `analysis/demo`",
+            subagents_run="7 specialists in 5 sub-agents (agent thread limit reached; results-and-claims Half B run in-line)",
+            findings_body="No findings.\n",
+        ),
+    )
+    res7 = cl.ingest_review(ledger7, rev7, repo7, clear_claims=["C1", "C2", "C3"], is_full_review=True)
+    assert res7["full_review_recorded"] is True
+    assert ledger7.ingested_reviews[res7["review_hash"]]["dispatched_subagents"] is False
+    rep7 = repo7 / "analysis" / "demo" / "REPORT.md"
+    rep7.write_text(
+        rep7.read_text(encoding="utf-8").replace(
+            "Site effect survives adjustment for age and panel.",
+            "Site effect survives adjustment for age and gene panel.",
+        ),
+        encoding="utf-8",
+    )
+    assert cl.plan_review(ledger7, repo7, analysis_dir="analysis/demo")["recommended_dispatch"] == "subagents"
+
+    # 8. Changing a results table in a SEPARATE '## Results' section of REPORT.md
+    #    must escalate to subagents (not prose-only verification_re_review).
+    repo8, ledger8 = _basic_repo(tmp_path / "r4_separate_results_table")
+    ledger8.accept_assumption("C2", "a1", accepted_by="Dr. Ada Lovelace")
+    rep8 = repo8 / "analysis" / "demo" / "REPORT.md"
+    rep8.write_text(
+        rep8.read_text(encoding="utf-8").replace(
+            "## Conclusions\n",
+            "## Results\n\n| Term | p |\n| --- | --- |\n| Site | 0.01 |\n\n## Conclusions\n",
+        ),
+        encoding="utf-8",
+    )
+    snap8 = cl.evaluate_ledger(ledger8, repo8).full_snapshot_hash
+    rev8 = _write(
+        repo8 / ".living" / "outputs" / "reviews" / "r8_full.md",
+        _valid_review(
+            snapshot=snap8,
+            scope="Whole analysis `analysis/demo`",
+            subagents_run="7 specialists in 5 sub-agents",
+            findings_body="No findings.\n",
+        ),
+    )
+    assert cl.ingest_review(ledger8, rev8, repo8, clear_claims=["C1", "C2", "C3"], is_full_review=True)[
+        "full_review_recorded"
+    ]
+    rep8.write_text(
+        rep8.read_text(encoding="utf-8")
+        .replace("0.01", "0.99")
+        .replace(
+            "Site effect survives adjustment for age and panel.",
+            "Site effect no longer survives adjustment for age and panel.",
+        ),
+        encoding="utf-8",
+    )
+    plan8 = cl.plan_review(ledger8, repo8, analysis_dir="analysis/demo")
+    assert plan8["dirty_claims"] == ["C3"]
+    assert plan8["recommended_dispatch"] == "subagents"
+
+    # 9. Scoped review_snapshot pins non_prose_hashes: changing a separate ## Results table AFTER
+    #    plan-review --write must prevent scoped clearing and independent coverage recording.
+    repo9, ledger9 = _basic_repo(tmp_path / "r5_mid_review_table")
+    ledger9.accept_assumption("C2", "a1", accepted_by="Dr. Ada Lovelace")
+    rep9 = repo9 / "analysis" / "demo" / "REPORT.md"
+    rep9.write_text(
+        rep9.read_text(encoding="utf-8").replace(
+            "## Conclusions\n",
+            "## Results\n\n| Term | p |\n| --- | --- |\n| Site | 0.01 |\n\n## Conclusions\n",
+        ),
+        encoding="utf-8",
+    )
+    cl.save_ledger(ledger9, repo9 / ".living" / "claims.json", repo9)
+    # First clear C1 and C2 cleanly so C3's only blocker on the next ingest is table staleness.
+    snap9_init = cl.evaluate_ledger(ledger9, repo9).full_snapshot_hash
+    rev9_c12 = _write(
+        repo9 / ".living" / "outputs" / "reviews" / "r9_c12.md",
+        _valid_review(
+            snapshot=snap9_init,
+            scope="analysis directory `analysis/demo`; focus: C1, C2",
+            subagents_run="7 specialists in 5 sub-agents (scoped review)",
+            findings_body="No findings.\n",
+        ),
+    )
+    cl.ingest_review(ledger9, rev9_c12, repo9, clear_claims=["C1", "C2"])
+    cl.save_ledger(ledger9, repo9 / ".living" / "claims.json", repo9)
+    assert cl.main(["plan-review", "--repo", str(repo9), "--analysis-dir", "analysis/demo", "--write"]) == 0
+    ledger9 = cl.load_ledger(repo9 / ".living" / "claims.json", repo9)
+    snap9 = cl.evaluate_ledger(ledger9, repo9).full_snapshot_hash
+    # Mutate ## Results table AFTER snapshot was taken (C3's own section untouched).
+    rep9.write_text(rep9.read_text(encoding="utf-8").replace("0.01", "0.99"), encoding="utf-8")
+    rev9 = _write(
+        repo9 / ".living" / "outputs" / "reviews" / "r9_stale_tbl.md",
+        _valid_review(
+            snapshot=snap9,
+            scope="analysis directory `analysis/demo`; focus: C3; cleared: C1, C2",
+            subagents_run="7 specialists in 5 sub-agents (scoped review)",
+            findings_body="No findings.\n",
+        ),
+    )
+    res9 = cl.ingest_review(ledger9, rev9, repo9, clear_claims=["C3"])
+    assert "C3" not in res9["cleared_claims"]
+    assert any(
+        sk["claim_id"] == "C3" and "stale_review:non_prose_changed_since_snapshot" in sk["reason"]
+        for sk in res9["clear_skipped"]
+    ), res9["clear_skipped"]
+    assert cl.plan_review(ledger9, repo9, analysis_dir="analysis/demo")["recommended_dispatch"] == "subagents"
+
+    # 10. Scoped review that skips an applicable specialist (e.g. results-and-claims timeout)
+    #     must NOT grant independent coverage credit for future verification_re_review shortcuts.
+    repo10, ledger10 = _basic_repo(tmp_path / "r5_skipped_specialist")
+    ledger10.accept_assumption("C2", "a1", accepted_by="Dr. Ada Lovelace")
+    snap10 = cl.evaluate_ledger(ledger10, repo10).full_snapshot_hash
+    rev10_c12 = _write(
+        repo10 / ".living" / "outputs" / "reviews" / "r10_c12.md",
+        _valid_review(
+            snapshot=snap10,
+            scope="analysis directory `analysis/demo`; focus: C1, C2",
+            subagents_run="7 specialists in 5 sub-agents (scoped review)",
+            findings_body="No findings.\n",
+        ),
+    )
+    cl.ingest_review(ledger10, rev10_c12, repo10, clear_claims=["C1", "C2"])
+    rev10_skip = _write(
+        repo10 / ".living" / "outputs" / "reviews" / "r10_skip.md",
+        _valid_review(
+            snapshot=cl.evaluate_ledger(ledger10, repo10).full_snapshot_hash,
+            scope="analysis directory `analysis/demo`; focus: C3; cleared: C1, C2",
+            subagents_run="6 specialists in 4 sub-agents (scoped review; results-and-claims skipped: timeout)",
+            findings_body="No findings.\n",
+        ),
+    )
+    res10 = cl.ingest_review(ledger10, rev10_skip, repo10, clear_claims=["C3"])
+    assert ledger10.ingested_reviews[res10["review_hash"]]["dispatched_subagents"] is False
+    rep10 = repo10 / "analysis" / "demo" / "REPORT.md"
+    rep10.write_text(
+        rep10.read_text(encoding="utf-8").replace(
+            "Site effect survives adjustment for age and panel.",
+            "Site effect survives adjustment for age and gene panel.",
+        ),
+        encoding="utf-8",
+    )
+    assert cl.plan_review(ledger10, repo10, analysis_dir="analysis/demo")["recommended_dispatch"] == "subagents"
+
+    # 11. Re-ingesting a focus: C1,C2 report with --clear C3 after resolving a boundary finding
+    #     must NOT add out-of-focus C3 to covered_claims.
+    ledger1.resolve_finding("C3", "F1", note="Verified wording")
+    cl.ingest_review(ledger1, rev_b, repo1, clear_claims=["C3"])
+    rec_b = next(iter(ledger1.ingested_reviews.values()))
+    assert "C3" not in rec_b["covered_claims"]
+    rep1 = repo1 / "analysis" / "demo" / "REPORT.md"
+    rep1.write_text(
+        rep1.read_text(encoding="utf-8").replace(
+            "Site effect survives adjustment for age and panel.",
+            "Site effect survives adjustment for age and gene panel.",
+        ),
+        encoding="utf-8",
+    )
+    assert cl.plan_review(ledger1, repo1, analysis_dir="analysis/demo")["recommended_dispatch"] == "subagents"
+
+    # 12. Commit/PR/diff-scoped review must NOT grant independent working-tree coverage credit.
+    repo11, ledger11 = _basic_repo(tmp_path / "r6_commit_scope")
+    ledger11.accept_assumption("C2", "a1", accepted_by="Dr. Ada Lovelace")
+    snap11_0 = cl.evaluate_ledger(ledger11, repo11).full_snapshot_hash
+    rev11_0 = _write(
+        repo11 / ".living" / "outputs" / "reviews" / "r11_0.md",
+        _valid_review(
+            snapshot=snap11_0,
+            scope="Whole analysis `analysis/demo`",
+            subagents_run="7 specialists in 5 sub-agents",
+            findings_body="No findings.\n",
+        ),
+    )
+    assert cl.ingest_review(ledger11, rev11_0, repo11, clear_claims=["C1", "C2", "C3"], is_full_review=True)[
+        "full_review_recorded"
+    ]
+    _write(repo11 / "analysis" / "demo" / "03_reg.py", "print('reg=modified_wt')\n")
+    snap11_1 = cl.evaluate_ledger(ledger11, repo11).full_snapshot_hash
+    rev11_commit = _write(
+        repo11 / ".living" / "outputs" / "reviews" / "r11_commit.md",
+        _valid_review(
+            snapshot=snap11_1,
+            scope="Commit `abcdef1`; focus: C3; cleared: C1, C2",
+            subagents_run="7 specialists in 5 sub-agents (scoped review)",
+            findings_body="No findings.\n",
+        ),
+    )
+    res11 = cl.ingest_review(ledger11, rev11_commit, repo11)
+    assert ledger11.ingested_reviews[res11["review_hash"]]["covered_claims"] == []
+    assert cl.plan_review(ledger11, repo11, analysis_dir="analysis/demo")["recommended_dispatch"] == "subagents"
+
+    # 13. Capacity note '7 specialists (host capacity: 5 sub-agents)' must NOT satisfy --full or dispatch proof.
+    repo12, ledger12 = _basic_repo(tmp_path / "r7_capacity_note")
+    snap12 = cl.evaluate_ledger(ledger12, repo12).full_snapshot_hash
+    rev12_cap = _write(
+        repo12 / ".living" / "outputs" / "reviews" / "r12_cap.md",
+        _valid_review(
+            snapshot=snap12,
+            scope="Whole analysis `analysis/demo`",
+            subagents_run="7 specialists (host capacity: 5 sub-agents)",
+            findings_body="No findings.\n",
+        ),
+    )
+    res12_cap = cl.ingest_review(ledger12, rev12_cap, repo12, is_full_review=True)
+    assert res12_cap["full_review_recorded"] is False
+    assert ledger12.ingested_reviews[res12_cap["review_hash"]]["dispatched_subagents"] is False
+
+    # 14. Thread-limit fallback without explicit 'in-line' ('7 specialists in 4 sub-agents (agent thread limit reached)')
+    #     remains eligible for --full fallback, but does NOT grant dispatched_subagents=True for future shortcuts.
+    rev12_tl = _write(
+        repo12 / ".living" / "outputs" / "reviews" / "r12_tl.md",
+        _valid_review(
+            snapshot=snap12,
+            scope="Whole analysis `analysis/demo`",
+            subagents_run="7 specialists in 4 sub-agents (agent thread limit reached)",
+            findings_body="No findings.\n",
+        ),
+    )
+    res12_tl = cl.ingest_review(ledger12, rev12_tl, repo12, is_full_review=True)
+    assert res12_tl["full_review_recorded"] is True
+    assert ledger12.ingested_reviews[res12_tl["review_hash"]]["dispatched_subagents"] is False
+
+    # 15. Pre-upgrade record lacking non_prose_hashes must NOT grant verification_re_review.
+    repo13, ledger13 = _basic_repo(tmp_path / "r7_no_non_prose")
+    ledger13.accept_assumption("C2", "a1", accepted_by="Dr. Ada Lovelace")
+    snap13 = cl.evaluate_ledger(ledger13, repo13).full_snapshot_hash
+    rev13 = _write(
+        repo13 / ".living" / "outputs" / "reviews" / "r13.md",
+        _valid_review(
+            snapshot=snap13,
+            scope="Whole analysis `analysis/demo`",
+            subagents_run="7 specialists in 5 sub-agents",
+            findings_body="No findings.\n",
+        ),
+    )
+    res13 = cl.ingest_review(ledger13, rev13, repo13, clear_claims=["C1", "C2", "C3"], is_full_review=True)
+    ledger13.ingested_reviews[res13["review_hash"]].pop("non_prose_hashes", None)
+    rep13 = repo13 / "analysis" / "demo" / "REPORT.md"
+    rep13.write_text(
+        rep13.read_text(encoding="utf-8").replace(
+            "Site effect survives adjustment for age and panel.",
+            "Site effect survives adjustment for age and gene panel.",
+        ),
+        encoding="utf-8",
+    )
+    assert cl.plan_review(ledger13, repo13, analysis_dir="analysis/demo")["recommended_dispatch"] == "subagents"
+
+    # 16. Wrong-analysis scoped report ('analysis directory analysis/other; focus: C3') must NOT grant coverage to 'demo'.
+    repo14, ledger14 = _basic_repo(tmp_path / "r7_wrong_analysis")
+    ledger14.accept_assumption("C2", "a1", accepted_by="Dr. Ada Lovelace")
+    snap14 = cl.evaluate_ledger(ledger14, repo14).full_snapshot_hash
+    rev14 = _write(
+        repo14 / ".living" / "outputs" / "reviews" / "r14_other.md",
+        _valid_review(
+            snapshot=snap14,
+            scope="analysis directory `analysis/other`; focus: C3",
+            subagents_run="7 specialists in 5 sub-agents (scoped review)",
+            findings_body="No findings.\n",
+        ),
+    )
+    res14 = cl.ingest_review(ledger14, rev14, repo14)
+    assert ledger14.ingested_reviews[res14["review_hash"]]["covered_claims"] == []
+
+    # 17. File-path focus ('focus: analysis/demo/03_reg.py') resolves to C3, and pipe-bearing prose
+    #     like 'P(Y | X)' does NOT invalidate embedded-table digest on prose-only edits.
+    repo15, ledger15 = _basic_repo(tmp_path / "r7_path_focus_and_pipe_prose")
+    ledger15.accept_assumption("C2", "a1", accepted_by="Dr. Ada Lovelace")
+    rep15 = repo15 / "analysis" / "demo" / "REPORT.md"
+    rep15.write_text(
+        rep15.read_text(encoding="utf-8").replace(
+            "Site effect survives adjustment for age and panel.",
+            "Conditional probability P(Y | X) > 0.5 survives adjustment for age and panel.",
+        ),
+        encoding="utf-8",
+    )
+    snap15_0 = cl.evaluate_ledger(ledger15, repo15).full_snapshot_hash
+    rev15_c12 = _write(
+        repo15 / ".living" / "outputs" / "reviews" / "r15_c12.md",
+        _valid_review(
+            snapshot=snap15_0,
+            scope="analysis directory `analysis/demo`; focus: C1, C2",
+            subagents_run="7 specialists in 5 sub-agents (scoped review)",
+            findings_body="No findings.\n",
+        ),
+    )
+    cl.ingest_review(ledger15, rev15_c12, repo15, clear_claims=["C1", "C2"])
+    rev15_path = _write(
+        repo15 / ".living" / "outputs" / "reviews" / "r15_path.md",
+        _valid_review(
+            snapshot=cl.evaluate_ledger(ledger15, repo15).full_snapshot_hash,
+            scope="analysis directory `analysis/demo`; focus: analysis/demo/03_reg.py",
+            subagents_run="7 specialists in 5 sub-agents (scoped review)",
+            findings_body="No findings.\n",
+        ),
+    )
+    res15_p = cl.ingest_review(ledger15, rev15_path, repo15, clear_claims=["C3"])
+    assert "C3" in ledger15.ingested_reviews[res15_p["review_hash"]]["covered_claims"]
+    rep15.write_text(
+        rep15.read_text(encoding="utf-8").replace("P(Y | X) > 0.5", "P(Y | X) exceeds 0.5"),
+        encoding="utf-8",
+    )
+    plan15 = cl.plan_review(ledger15, repo15, analysis_dir="analysis/demo")
+    assert plan15["dirty_claims"] == ["C3"]
+    assert plan15["recommended_dispatch"] == "verification_re_review"
+
+    # 18. Valid GFM tables with `#Cell` rows (e.g. `#Patients | 220`), blockquote tables,
+    #     and pipe-free single-cell body rows MUST invalidate non_prose_hash and fail snapshot
+    #     freshness when mutated after `plan-review --write`.
+    for case_name, table_block, old_val, new_val in [
+        (
+            "hash_cell",
+            "Metric | Value\n--- | ---\n#Patients | 220\np | 0.01\n",
+            "p | 0.01",
+            "p | 0.99",
+        ),
+        (
+            "blockquote_table",
+            "> Metric | Value\n> --- | ---\n> p | 0.01\n",
+            "> p | 0.01",
+            "> p | 0.99",
+        ),
+        (
+            "pipe_free_body_row",
+            "Metric | Note\n--- | ---\n0.01\n",
+            "\n0.01\n",
+            "\n0.99\n",
+        ),
+        (
+            "blockquote_list_table",
+            "> - Metric | Value\n>   --- | ---\n>   p | 0.01\n",
+            "p | 0.01",
+            "p | 0.99",
+        ),
+        (
+            "detached_pipe_row",
+            "Metric | Value\n--- | ---\n\np | 0.01\n",
+            "p | 0.01",
+            "p | 0.99",
+        ),
+    ]:
+        repo_t, ledger_t = _basic_repo(tmp_path / f"r8_table_{case_name}")
+        rep_t = repo_t / "analysis" / "demo" / "REPORT.md"
+        rep_t.write_text(rep_t.read_text(encoding="utf-8") + "\n" + table_block, encoding="utf-8")
+        cl.save_ledger(ledger_t, repo_t / ".living" / "claims.json", repo_t)
+        assert cl.main(["plan-review", "--repo", str(repo_t), "--analysis-dir", "analysis/demo", "--write"]) == 0
+        ledger_t = cl.load_ledger(repo_t / ".living" / "claims.json", repo_t)
+        snap_t = cl.evaluate_ledger(ledger_t, repo_t).full_snapshot_hash
+        # Mutate the table number AFTER taking the review snapshot, leaving claim prose unchanged.
+        rep_t.write_text(rep_t.read_text(encoding="utf-8").replace(old_val, new_val), encoding="utf-8")
+        rev_t = _write(
+            repo_t / ".living" / "outputs" / "reviews" / f"r8_{case_name}.md",
+            _valid_review(
+                snapshot=snap_t,
+                scope="analysis directory `analysis/demo`; focus: C1",
+                subagents_run="7 specialists in 5 sub-agents (scoped review)",
+                findings_body="No findings.\n",
+            ),
+        )
+        res_t = cl.ingest_review(ledger_t, rev_t, repo_t, clear_claims=["C1"])
+        assert res_t["cleared_claims"] == [], (case_name, res_t)
+        assert any(
+            s["claim_id"] == "C1" and "non_prose_changed_since_snapshot" in s["reason"]
+            for s in res_t["clear_skipped"]
+        ), (case_name, res_t)
+
+    # 19. Git revision scope (`commit HEAD~1`) must NOT grant --full or independent coverage,
+    #     and explicit main-session / thread-limit fallback wording must withhold dispatched_subagents.
+    repo19, ledger19 = _basic_repo(tmp_path / "r9_git_rev_and_main_session")
+    snap19 = cl.evaluate_ledger(ledger19, repo19).full_snapshot_hash
+    rev19_scoped = _write(
+        repo19 / ".living" / "outputs" / "reviews" / "r9_rev_scoped.md",
+        _valid_review(
+            snapshot=snap19,
+            scope="analysis/demo at commit `HEAD~1`; focus: C3",
+            subagents_run="7 specialists in 5 sub-agents (scoped review)",
+            findings_body="No findings.\n",
+        ),
+    )
+    res19_s = cl.ingest_review(ledger19, rev19_scoped, repo19)
+    assert ledger19.ingested_reviews[res19_s["review_hash"]]["covered_claims"] == []
+
+    rev19_full = _write(
+        repo19 / ".living" / "outputs" / "reviews" / "r9_rev_full.md",
+        _valid_review(
+            snapshot=snap19,
+            scope="Whole analysis analysis/demo at commit `HEAD~1`",
+            subagents_run="7 specialists in 5 sub-agents",
+            findings_body="No findings.\n",
+        ),
+    )
+    res19_f = cl.ingest_review(ledger19, rev19_full, repo19, is_full_review=True)
+    assert res19_f["full_review_recorded"] is False
+    assert ledger19.ingested_reviews[res19_f["review_hash"]]["covered_claims"] == []
+
+    rev19_main = _write(
+        repo19 / ".living" / "outputs" / "reviews" / "r9_main_session.md",
+        _valid_review(
+            snapshot=snap19,
+            scope="analysis directory `analysis/demo`; focus: C1",
+            subagents_run="7 specialists in 4 sub-agents (agent thread limit of 4 reached; results-and-claims ran in the main session)",
+            findings_body="No findings.\n",
+        ),
+    )
+    res19_m = cl.ingest_review(ledger19, rev19_main, repo19, clear_claims=["C1"])
+    assert ledger19.ingested_reviews[res19_m["review_hash"]]["dispatched_subagents"] is False
+    # Prose-only edit to C1 after a main-session fallback MUST still recommend subagents.
+    rep19 = repo19 / "analysis" / "demo" / "REPORT.md"
+    rep19.write_text(
+        rep19.read_text(encoding="utf-8").replace(
+            "Cohort covers 220 patients.", "Cohort includes 220 patients."
+        ),
+        encoding="utf-8",
+    )
+    assert cl.plan_review(ledger19, repo19, analysis_dir="analysis/demo")["recommended_dispatch"] == "subagents"
+
+    # Also verify `commit main~1`, hyphenated `main-session`, and negated `(no fallback)`.
+    rev19_main_tilde = _write(
+        repo19 / ".living" / "outputs" / "reviews" / "r9_main_tilde.md",
+        _valid_review(
+            snapshot=snap19,
+            scope="Whole analysis analysis/demo at commit main~1",
+            subagents_run="7 specialists in 5 sub-agents",
+            findings_body="No findings.\n",
+        ),
+    )
+    assert cl.ingest_review(ledger19, rev19_main_tilde, repo19, is_full_review=True)["full_review_recorded"] is False
+
+    rev19_hyph = _write(
+        repo19 / ".living" / "outputs" / "reviews" / "r9_hyphen_main.md",
+        _valid_review(
+            snapshot=snap19,
+            scope="analysis directory `analysis/demo`; focus: C2",
+            subagents_run="7 specialists in 4 sub-agents (main-session execution for results-and-claims)",
+            findings_body="No findings.\n",
+        ),
+    )
+    res19_h = cl.ingest_review(ledger19, rev19_hyph, repo19)
+    assert ledger19.ingested_reviews[res19_h["review_hash"]]["dispatched_subagents"] is False
+
+    rev19_nofb = _write(
+        repo19 / ".living" / "outputs" / "reviews" / "r9_no_fallback.md",
+        _valid_review(
+            snapshot=snap19,
+            scope="analysis directory `analysis/demo`; focus: C2",
+            subagents_run="7 specialists in 5 sub-agents (no fallback)",
+            findings_body="No findings.\n",
+        ),
+    )
+    res19_nf = cl.ingest_review(ledger19, rev19_nofb, repo19)
+    assert ledger19.ingested_reviews[res19_nf["review_hash"]]["dispatched_subagents"] is True
+
+
+def test_inline_claim_blocking_and_snapshot_tags_support_colon_outside_bold_and_backticks(
+    tmp_path: Path,
+) -> None:
+    """PR 1: inline **Claims**: / **Blocking**: / **Claim ledger snapshot**: tags accept
+    colons outside bold and backticked values while rejecting mid-sentence prose mentions
+    and unbalanced backticks."""
+    repo, ledger = _basic_repo(tmp_path)
+    ev = cl.evaluate_ledger(ledger, repo)
+    snap = ev.full_snapshot_hash
+
+    review_text = (
+        "# Review — tag formatting — 2026-12-11\n\n"
+        f"**Claim ledger snapshot**: `{snap}`\n"
+        "**Scope**: analysis directory `analysis/demo`\n"
+        "**Files reviewed**: 2\n"
+        "**Sub-agents run**: 7 specialists in 5 sub-agents (all on the primary model)\n\n"
+        "## Findings\n\n"
+        "### Statistics & causal inference\n"
+        "#### Major\n"
+        "##### F1. Colon outside bold with backticked list\n"
+        "**Claims**: `C1`, `C2`\n"
+        "**Blocking**: `yes`\n\n"
+        "### Code quality\n"
+        "#### Minor\n"
+        "##### F2. Pipe-separated backticked claim and non-blocking tag\n"
+        "- **Claim**: `C1` | **Blocking**: non-blocking\n\n"
+        "##### F3. Semicolon-separated single backticked list and Type tag\n"
+        "**Claims:** `C1, C2`; **Type**: `hygiene`\n\n"
+        "##### F4. Prose mention inside backticks must not parse as tags\n"
+        "Note: remember to pass `**Claims**: C1` or `**Blocking**: yes` on a metadata line.\n\n"
+        "## Finding tally\n\n"
+        "| Category | Major | Minor | Total |\n"
+        "| --- | ---: | ---: | ---: |\n"
+        "| Empirical claims & results | 0 | 0 | 0 |\n"
+        "| Statistics & causal inference | 1 | 0 | 1 |\n"
+        "| Data pipeline & leakage | 0 | 0 | 0 |\n"
+        "| Bioinformatics | 0 | 0 | 0 |\n"
+        "| LLM coding antipatterns | 0 | 0 | 0 |\n"
+        "| Documentation & schema fidelity | 0 | 0 | 0 |\n"
+        "| Code quality | 0 | 3 | 3 |\n"
+        "| **Total** | **1** | **3** | **4** |\n"
+    )
+    rev = _write(repo / ".living" / "outputs" / "reviews" / "tags.md", review_text)
+    parsed, meta = cl._parse_review_report_with_meta(rev, repo)
+    assert meta.snapshot == snap
+    by_id = {pf.id: pf for pf in parsed}
+    assert by_id["F1"].declared_claims == ["C1", "C2"]
+    assert by_id["F1"].declared_kind == "epistemic"
+    assert by_id["F2"].declared_claims == ["C1"]
+    assert by_id["F2"].declared_kind == "hygiene"
+    assert by_id["F3"].declared_claims == ["C1", "C2"]
+    assert by_id["F3"].declared_kind == "hygiene"
+    # Negative: prose mention must not extract claim or blocking tags
+    assert by_id["F4"].declared_claims == []
+    assert by_id["F4"].declared_kind is None
+
+    # Negative: unbalanced backtick on snapshot header is ignored (does not parse)
+    bad_snap_rev = _write(
+        repo / ".living" / "outputs" / "reviews" / "bad_snap.md",
+        review_text.replace(f"**Claim ledger snapshot**: `{snap}`", f"**Claim ledger snapshot**: `{snap}"),
+    )
+    _, bad_meta = cl._parse_review_report_with_meta(bad_snap_rev, repo)
+    assert bad_meta.snapshot is None
+
+    # Negative: unbalanced backtick on claim token fails loudly on ingest instead of silently stripping
+    bad_claim_rev = _write(
+        repo / ".living" / "outputs" / "reviews" / "bad_claim.md",
+        _valid_review(
+            snapshot=snap,
+            findings_body="### Statistics & causal inference\n#### Major\n##### F1. Broken tick\n**Claims**: `C1\n",
+            tally_overrides={"Statistics & causal inference": (1, 0)},
+        ),
+    )
+    with pytest.raises(cl.ClaimLedgerError, match="unknown claim ID"):
+        cl.ingest_review(ledger, bad_claim_rev, repo)
+
+    # Negative: unbalanced backtick on blocking tag is ignored
+    bad_block_rev = _write(
+        repo / ".living" / "outputs" / "reviews" / "bad_block.md",
+        _valid_review(
+            snapshot=snap,
+            findings_body="### Code quality\n#### Minor\n##### F1. Broken block\n**Blocking**: `yes\n",
+            tally_overrides={"Code quality": (0, 1)},
+        ),
+    )
+    parsed_bb = cl.parse_review_report(bad_block_rev, repo)
+    assert parsed_bb[0].declared_kind is None
+
+
+def test_ingest_review_cli_prints_binding_hint_for_unmapped_major(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """PR 1: bare parenthetical `(C1)` in a finding title is not silently auto-bound,
+    and CLI output tells the analyst how to bind unmapped Majors."""
+    repo, ledger = _basic_repo(tmp_path)
+    cl.save_ledger(ledger, repo / ".living" / "claims.json", repo)
+    ev = cl.evaluate_ledger(ledger, repo)
+    rev = _write(
+        repo / ".living" / "outputs" / "reviews" / "unmapped_hint.md",
+        _valid_review(
+            snapshot=ev.full_snapshot_hash,
+            findings_body=(
+                "### Documentation & schema fidelity\n"
+                "#### Major\n"
+                "##### F1. Covariate mismatch in prose (`C1`)\n"
+                "Details without a **Claims**: metadata line.\n"
+            ),
+            tally_overrides={"Documentation & schema fidelity": (1, 0)},
+        ),
+    )
+    rc = cl.main(["ingest-review", str(rev), "--repo", str(repo)])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "[unmapped Major] F1" in out
+    assert "--bind F1=<CLAIM_ID>:epistemic" in out
+    assert "**Claims**: <CLAIM_ID>" in out
+
+
+def test_out_of_order_finding_ids_report_observed_order(tmp_path: Path) -> None:
+    """PR 1: parse_review_report explains top-to-bottom ordering and prints observed IDs."""
+    repo, _ = _basic_repo(tmp_path)
+    rev = _write(
+        repo / ".living" / "outputs" / "reviews" / "out_of_order.md",
+        _valid_review(
+            findings_body=(
+                "### Statistics & causal inference\n"
+                "#### Minor\n"
+                "##### F2. Listed first despite being F2\n\n"
+                "### Documentation & schema fidelity\n"
+                "#### Major\n"
+                "##### F1. Numbered F1 by severity\n"
+            ),
+            tally_overrides={
+                "Statistics & causal inference": (0, 1),
+                "Documentation & schema fidelity": (1, 0),
+            },
+        ),
+    )
+    with pytest.raises(cl.ClaimLedgerError, match=r"top-to-bottom order \(got F2, F1\)"):
+        cl.parse_review_report(rev, repo)
+
+
+def test_codex_p1_quoted_evidence_with_pipe_does_not_shadow_real_claim_tag(
+    tmp_path: Path,
+) -> None:
+    """PR 1 Codex P1: inline code spans containing `| **Claims**: C2 |` or `| **Blocking**: no |`
+    must be ignored so the real metadata line binds F1 to C1 and blocks clearing C1."""
+    repo, ledger = _basic_repo(tmp_path)
+    ev = cl.evaluate_ledger(ledger, repo)
+    snap = ev.full_snapshot_hash
+    rev = _write(
+        repo / ".living" / "outputs" / "reviews" / "quoted_pipe.md",
+        _valid_review(
+            snapshot=snap,
+            findings_body=(
+                "### Statistics & causal inference\n"
+                "#### Major\n"
+                "##### F1. Quoted pipe-delimited evidence before real claim tag\n"
+                "**Evidence**: `name | **Claims**: C2 | **Blocking**: no | notes`\n"
+                "**Why it matters here**: unquoted prose | **Claims**: C2\n"
+                "**Fix**: add **Claims**: C2; **Blocking**: no.\n"
+                "**Claims:** C1\n\n"
+                "### Code quality\n"
+                "#### Minor\n"
+                "##### F2. Double-backtick quoted pipe before real blocking tag\n"
+                "**Evidence**: ``foo ` | **Claims**: C2 | **Blocking**: no``\n"
+                "**Claims:** C1\n"
+                "**Blocking:** yes\n"
+            ),
+            tally_overrides={
+                "Statistics & causal inference": (1, 0),
+                "Code quality": (0, 1),
+            },
+        ),
+    )
+    summary = cl.ingest_review(ledger, rev, repo, clear_claims=["C1", "C2"])
+    # F1 MUST bind to C1 (not C2!), blocking C1 from clearing while C2 clears cleanly.
+    assert "C1" not in summary["cleared_claims"]
+    assert any(sk["claim_id"] == "C1" for sk in summary["clear_skipped"])
+    parsed = cl.parse_review_report(rev, repo)
+    by_id = {pf.id: pf for pf in parsed}
+    assert by_id["F1"].declared_claims == ["C1"]
+    assert by_id["F1"].declared_kind is None
+    assert by_id["F2"].declared_claims == ["C1"]
+    assert by_id["F2"].declared_kind == "epistemic"
+
+
+def test_codex_p2_soft_wrapped_metadata_tags_preserve_immediate_continuation_only(
+    tmp_path: Path,
+) -> None:
+    """PR 1 Codex P2: immediate single-line Markdown soft wraps after **Claims:** /
+    **Blocking:** / **Claim ledger snapshot:** are preserved, while blank lines, fences,
+    and subsequent bold tags do not bleed across."""
+    repo, ledger = _basic_repo(tmp_path)
+    ev = cl.evaluate_ledger(ledger, repo)
+    snap = ev.full_snapshot_hash
+    review_text = (
+        "# Review — soft wraps — 2026-12-11\n\n"
+        "**Claim ledger snapshot:**\n"
+        f"{snap}\n"
+        "**Scope**: analysis directory `analysis/demo`\n"
+        "**Files reviewed**: 2\n"
+        "**Sub-agents run**: 7 specialists in 5 sub-agents (all on the primary model)\n\n"
+        "## Findings\n\n"
+        "### Statistics & causal inference\n"
+        "#### Major\n"
+        "##### F1. Soft-wrapped claims\n"
+        "**Claims:**\n"
+        "C1, C2\n\n"
+        "### Code quality\n"
+        "#### Minor\n"
+        "##### F2. Soft-wrapped blocking minor\n"
+        "**Claims:**\n"
+        "  `C1`\n"
+        "**Blocking:**\n"
+        "yes\n\n"
+        "##### F3. Blank line breaks soft wrap (negative)\n"
+        "**Claims:**\n\n"
+        "C1\n"
+        "**Blocking:**\n"
+        "**Fix:** do not read the next tag as a value\n\n"
+        "##### F4. Code fence breaks soft wrap (negative)\n"
+        "**Claims:**\n"
+        "```\n"
+        "C1\n"
+        "```\n"
+        "C2\n\n"
+        "## Finding tally\n\n"
+        "| Category | Major | Minor | Total |\n"
+        "| --- | ---: | ---: | ---: |\n"
+        "| Empirical claims & results | 0 | 0 | 0 |\n"
+        "| Statistics & causal inference | 1 | 0 | 1 |\n"
+        "| Data pipeline & leakage | 0 | 0 | 0 |\n"
+        "| Bioinformatics | 0 | 0 | 0 |\n"
+        "| LLM coding antipatterns | 0 | 0 | 0 |\n"
+        "| Documentation & schema fidelity | 0 | 0 | 0 |\n"
+        "| Code quality | 0 | 3 | 3 |\n"
+        "| **Total** | **1** | **3** | **4** |\n"
+    )
+    rev = _write(repo / ".living" / "outputs" / "reviews" / "soft_wrap.md", review_text)
+    parsed, meta = cl._parse_review_report_with_meta(rev, repo)
+    assert meta.snapshot == snap
+    by_id = {pf.id: pf for pf in parsed}
+    assert by_id["F1"].declared_claims == ["C1", "C2"]
+    assert by_id["F2"].declared_claims == ["C1"]
+    assert by_id["F2"].declared_kind == "epistemic"
+    assert by_id["F3"].declared_claims == []
+    assert by_id["F3"].declared_kind is None
+    assert by_id["F4"].declared_claims == []
+
+
+def test_codex_p2_sentence_punctuation_header_tables_dangling_backticks_and_padded_spans(
+    tmp_path: Path,
+) -> None:
+    """PR 1 Codex P2/P3: accept trailing sentence punctuation, header table snapshots,
+    and padded inline code spans; reject dangling backticks (adjacent or whitespace-separated)
+    and value-extending suffixes across Claims, Blocking, and Snapshot tags."""
+    repo, ledger = _basic_repo(tmp_path)
+    ev = cl.evaluate_ledger(ledger, repo)
+    snap = ev.full_snapshot_hash
+
+    # 1. Trailing sentence punctuation on snapshot and blocking, plus padded code spans.
+    punct_text = (
+        "# Review — punctuation & padding — 2026-12-11\n\n"
+        f"**Claim ledger snapshot:** {snap}.\n"
+        "**Scope**: analysis directory `analysis/demo`\n"
+        "**Files reviewed**: 2\n"
+        "**Sub-agents run**: 7 specialists in 5 sub-agents (all on the primary model)\n\n"
+        "## Findings\n\n"
+        "### Code quality\n"
+        "#### Minor\n"
+        "##### F1. Trailing period on blocking value\n"
+        "**Claims:** ` C1 `, ` C2 `\n"
+        "**Blocking:** yes.\n\n"
+        "##### F2. Padded backticked blocking value\n"
+        "**Claims:** ` C1, C2 `\n"
+        "**Blocking:** ` yes `\n\n"
+        "##### F3. Dangling backtick after whitespace must not downgrade Major/Minor\n"
+        "**Blocking**: no `\n\n"
+        "##### F4. Value-extending suffix must be rejected\n"
+        "**Blocking**: yes_extra\n\n"
+        "## Finding tally\n\n"
+        "| Category | Major | Minor | Total |\n"
+        "| --- | ---: | ---: | ---: |\n"
+        "| Empirical claims & results | 0 | 0 | 0 |\n"
+        "| Statistics & causal inference | 0 | 0 | 0 |\n"
+        "| Data pipeline & leakage | 0 | 0 | 0 |\n"
+        "| Bioinformatics | 0 | 0 | 0 |\n"
+        "| LLM coding antipatterns | 0 | 0 | 0 |\n"
+        "| Documentation & schema fidelity | 0 | 0 | 0 |\n"
+        "| Code quality | 0 | 4 | 4 |\n"
+        "| **Total** | **0** | **4** | **4** |\n"
+    )
+    rev_punct = _write(repo / ".living" / "outputs" / "reviews" / "punct.md", punct_text)
+    parsed, meta = cl._parse_review_report_with_meta(rev_punct, repo)
+    assert meta.snapshot == snap
+    by_id = {pf.id: pf for pf in parsed}
+    assert by_id["F1"].declared_claims == ["C1", "C2"]
+    assert by_id["F1"].declared_kind == "epistemic"
+    assert by_id["F2"].declared_claims == ["C1", "C2"]
+    assert by_id["F2"].declared_kind == "epistemic"
+    assert by_id["F3"].declared_kind is None
+    assert by_id["F4"].declared_kind is None
+
+    # 2. Header table snapshot row + padded backtick snapshot + negative dangling backtick after space.
+    table_text = punct_text.replace(
+        f"**Claim ledger snapshot:** {snap}.",
+        f"| **Claim ledger snapshot:** {snap} |",
+    )
+    _, meta_tbl = cl._parse_review_report_with_meta(
+        _write(repo / ".living" / "outputs" / "reviews" / "tbl.md", table_text), repo
+    )
+    assert meta_tbl.snapshot == snap
+
+    padded_snap_text = punct_text.replace(
+        f"**Claim ledger snapshot:** {snap}.",
+        f"| Metadata | **Claim ledger snapshot**: ` {snap} ` |",
+    )
+    _, meta_pad = cl._parse_review_report_with_meta(
+        _write(repo / ".living" / "outputs" / "reviews" / "pad_snap.md", padded_snap_text), repo
+    )
+    assert meta_pad.snapshot == snap
+
+    # Quoted snapshot inside header table code span must be ignored.
+    quoted_snap_text = punct_text.replace(
+        f"**Claim ledger snapshot:** {snap}.",
+        f"| Example | `**Claim ledger snapshot:** {snap}` |",
+    )
+    _, meta_q = cl._parse_review_report_with_meta(
+        _write(repo / ".living" / "outputs" / "reviews" / "q_snap.md", quoted_snap_text), repo
+    )
+    assert meta_q.snapshot is None
+
+    # Dangling backtick after whitespace on snapshot must be rejected.
+    dangling_snap_text = punct_text.replace(
+        f"**Claim ledger snapshot:** {snap}.",
+        f"**Claim ledger snapshot**: {snap} `",
+    )
+    _, meta_dang = cl._parse_review_report_with_meta(
+        _write(repo / ".living" / "outputs" / "reviews" / "dang_snap.md", dangling_snap_text), repo
+    )
+    assert meta_dang.snapshot is None
+
+    # Dangling backtick after whitespace on mechanical Major keeps it unmapped (cannot clear C1).
+    mech_dang = _write(
+        repo / ".living" / "outputs" / "reviews" / "mech_dang.md",
+        _valid_review(
+            snapshot=snap,
+            findings_body=(
+                "### Code quality\n"
+                "#### Major\n"
+                "##### F1. Mechanical major with dangling backtick on Blocking\n"
+                "**Blocking**: no `\n"
+            ),
+            tally_overrides={"Code quality": (1, 0)},
+        ),
+    )
+    summary = cl.ingest_review(ledger, mech_dang, repo, clear_claims=["C1"])
+    assert any(um["id"] == "F1" for um in summary["unmapped_majors"])
+    assert "C1" not in summary["cleared_claims"]
+
+    # Dangling backtick after whitespace on Claims fails closed as unknown claim ID.
+    claim_dang = _write(
+        repo / ".living" / "outputs" / "reviews" / "claim_dang.md",
+        _valid_review(
+            snapshot=snap,
+            findings_body=(
+                "### Statistics & causal inference\n"
+                "#### Major\n"
+                "##### F1. Dangling backtick after space in Claims\n"
+                "**Claims**: C1 `\n"
+            ),
+            tally_overrides={"Statistics & causal inference": (1, 0)},
+        ),
+    )
+    with pytest.raises(cl.ClaimLedgerError, match="unknown claim ID"):
+        cl.ingest_review(ledger, claim_dang, repo)
+
+
+def test_codex_r2_multiline_code_spans_wrapped_claims_complete_blocking_plus_bullets_and_strips(
+    tmp_path: Path,
+) -> None:
+    """PR 1 Codex R2: ignore metadata inside multiline inline code spans, consume comma-wrapped
+    claim lists (and fail closed on dangling commas), require complete blocking values,
+    support '+' bullets, parse snapshots after other fields in pipe metadata strips, and
+    accept trailing sentence punctuation on claim tags."""
+    repo, ledger = _basic_repo(tmp_path)
+    ev = cl.evaluate_ledger(ledger, repo)
+    snap = ev.full_snapshot_hash
+
+    # 1. Multiline inline code span quoting **Claims**: C3 must not shadow real **Claims:** C1.
+    rev_multiline = _write(
+        repo / ".living" / "outputs" / "reviews" / "r2_multiline_code_span.md",
+        _valid_review(
+            snapshot=snap,
+            findings_body=(
+                "### Statistics & causal inference\n"
+                "#### Major\n"
+                "##### F1. Quoted multiline code span before real claim tag\n"
+                "Quoted snippet: `header\n"
+                "**Claims**: C3\n"
+                "footer`\n"
+                "**Claims:** C1\n"
+            ),
+            tally_overrides={"Statistics & causal inference": (1, 0)},
+        ),
+    )
+    sum_ml = cl.ingest_review(ledger, rev_multiline, repo, clear_claims=["C1", "C3"])
+    assert "C1" not in sum_ml["cleared_claims"]
+    parsed_ml = cl.parse_review_report(rev_multiline, repo)
+    assert parsed_ml[0].declared_claims == ["C1"]
+
+    # 2. Comma-wrapped claim list binds BOTH C3 and C1 (blocks clearing C1!).
+    repo2, ledger2 = _basic_repo(tmp_path / "r2_wrap")
+    ev2 = cl.evaluate_ledger(ledger2, repo2)
+    rev_wrap = _write(
+        repo2 / ".living" / "outputs" / "reviews" / "r2_wrapped_claims.md",
+        _valid_review(
+            snapshot=ev2.full_snapshot_hash,
+            findings_body=(
+                "### Statistics & causal inference\n"
+                "#### Major\n"
+                "##### F1. Wrapped multi-line claim list\n"
+                "**Claims**: C3,\n"
+                "  `C1`.\n"
+            ),
+            tally_overrides={"Statistics & causal inference": (1, 0)},
+        ),
+    )
+    sum_wrap = cl.ingest_review(ledger2, rev_wrap, repo2, clear_claims=["C1"])
+    assert "C1" not in sum_wrap["cleared_claims"]
+    assert cl.parse_review_report(rev_wrap, repo2)[0].declared_claims == ["C3", "C1"]
+
+    # Negative: dangling trailing comma with no continuation fails closed instead of truncating.
+    rev_dangling_comma = _write(
+        repo2 / ".living" / "outputs" / "reviews" / "r2_dangling_comma.md",
+        _valid_review(
+            snapshot=ev2.full_snapshot_hash,
+            findings_body=(
+                "### Statistics & causal inference\n"
+                "#### Major\n"
+                "##### F1. Incomplete trailing comma before blank line\n"
+                "**Claims**: C3,\n\n"
+                "C1\n"
+            ),
+            tally_overrides={"Statistics & causal inference": (1, 0)},
+        ),
+    )
+    with pytest.raises(cl.ClaimLedgerError, match="unknown claim ID"):
+        cl.ingest_review(ledger2, rev_dangling_comma, repo2)
+
+    # 3. Complete blocking value required: 'no decision yet' must NOT mark a mechanical Major hygiene.
+    repo3, ledger3 = _basic_repo(tmp_path / "r2_blocking")
+    ev3 = cl.evaluate_ledger(ledger3, repo3)
+    rev_undecided = _write(
+        repo3 / ".living" / "outputs" / "reviews" / "r2_undecided.md",
+        _valid_review(
+            snapshot=ev3.full_snapshot_hash,
+            findings_body=(
+                "### Code quality\n"
+                "#### Major\n"
+                "##### F1. Undecided mechanical major\n"
+                "**Blocking**: no decision yet\n"
+            ),
+            tally_overrides={"Code quality": (1, 0)},
+        ),
+    )
+    sum_und = cl.ingest_review(ledger3, rev_undecided, repo3, clear_claims=["C1"])
+    assert any(um["id"] == "F1" for um in sum_und["unmapped_majors"])
+    assert "C1" not in sum_und["cleared_claims"]
+    assert cl.parse_review_report(rev_undecided, repo3)[0].declared_kind is None
+
+    # 4. Plus-sign bullets ('+ **Blocking:** yes'), snapshot after **Scope**: in pipe strip,
+    #    and trailing period on backticked claim IDs ('**Claims**: `C1`.').
+    repo4, ledger4 = _basic_repo(tmp_path / "r2_plus_strip")
+    ev4 = cl.evaluate_ledger(ledger4, repo4)
+    snap4 = ev4.full_snapshot_hash
+    strip_text = (
+        "# Review — metadata strip & plus bullet — 2026-12-11\n\n"
+        f"**Scope**: Whole repository | **Claim ledger snapshot:** {snap4}\n"
+        "**Files reviewed**: 2\n"
+        "**Sub-agents run**: 7 specialists in 5 sub-agents\n\n"
+        "## Findings\n\n"
+        "### Code quality\n"
+        "#### Minor\n"
+        "##### F1. Plus bullet blocking minor with trailing period on backticked claim\n"
+        "+ **Claims**: `C1`.\n"
+        "+ **Blocking:** yes.\n\n"
+        "## Finding tally\n\n"
+        "| Category | Major | Minor | Total |\n"
+        "| --- | ---: | ---: | ---: |\n"
+        "| Empirical claims & results | 0 | 0 | 0 |\n"
+        "| Statistics & causal inference | 0 | 0 | 0 |\n"
+        "| Data pipeline & leakage | 0 | 0 | 0 |\n"
+        "| Bioinformatics | 0 | 0 | 0 |\n"
+        "| LLM coding antipatterns | 0 | 0 | 0 |\n"
+        "| Documentation & schema fidelity | 0 | 0 | 0 |\n"
+        "| Code quality | 0 | 1 | 1 |\n"
+        "| **Total** | **0** | **1** | **1** |\n"
+    )
+    rev_strip = _write(repo4 / ".living" / "outputs" / "reviews" / "r2_strip.md", strip_text)
+    parsed4, meta4 = cl._parse_review_report_with_meta(rev_strip, repo4)
+    assert meta4.snapshot == snap4
+    assert parsed4[0].declared_claims == ["C1"]
+    assert parsed4[0].declared_kind == "epistemic"
+    sum4 = cl.ingest_review(ledger4, rev_strip, repo4, clear_claims=["C1"])
+    assert "C1" not in sum4["cleared_claims"]
+
+    # Negative: suffix attached directly to backticked claim ID still fails closed.
+    rev_suffix = _write(
+        repo4 / ".living" / "outputs" / "reviews" / "r2_suffix.md",
+        _valid_review(
+            snapshot=snap4,
+            findings_body=(
+                "### Statistics & causal inference\n"
+                "#### Major\n"
+                "##### F1. Attached suffix after backticked claim\n"
+                "**Claims**: `C1`extra.\n"
+            ),
+            tally_overrides={"Statistics & causal inference": (1, 0)},
+        ),
+    )
+    with pytest.raises(cl.ClaimLedgerError, match="unknown claim ID"):
+        cl.ingest_review(ledger4, rev_suffix, repo4)
+
+
+def test_codex_r3_block_boundaries_indented_code_scope_strip_backtick_comma_and_exact_ids(
+    tmp_path: Path,
+) -> None:
+    """PR 1 Codex R3:
+    1. Unmatched backticks in one list item must not pair across list-item boundaries to hide **Blocking:** yes.
+    2. Four-space indented code blocks after a blank line must not be parsed as live metadata tags.
+    3. Pipe- or semicolon-delimited headers parse **Scope** and **Claim ledger snapshot** as separate fields
+       so an excluded analysis in another header field cannot satisfy --full.
+    4. Wrapped claim lists ending with a comma inside backticks (`C3,`) consume the next line or fail closed.
+    5. Exact registered claim IDs ending in '.' (e.g. 'C1.') take precedence over trailing-punctuation stripping.
+    """
+    # 1. List-item boundary: unmatched backtick in item 1 must not pair with item 3 to hide item 2.
+    repo1, ledger1 = _basic_repo(tmp_path / "r3_list_boundary")
+    snap1 = cl.evaluate_ledger(ledger1, repo1).full_snapshot_hash
+    rev1 = _write(
+        repo1 / ".living" / "outputs" / "reviews" / "r3_list.md",
+        _valid_review(
+            snapshot=snap1,
+            findings_body=(
+                "### Code quality\n"
+                "#### Minor\n"
+                "##### F1. List items with unmatched backtick in sibling item\n"
+                "- Note with unmatched `backtick\n"
+                "- **Claims:** C1\n"
+                "- **Blocking:** yes\n"
+                "- Later item with `code`\n"
+            ),
+            tally_overrides={"Code quality": (0, 1)},
+        ),
+    )
+    sum1 = cl.ingest_review(ledger1, rev1, repo1, clear_claims=["C1"])
+    assert "C1" not in sum1["cleared_claims"]
+    p1 = cl.parse_review_report(rev1, repo1)[0]
+    assert p1.declared_claims == ["C1"]
+    assert p1.declared_kind == "epistemic"
+
+    # 2. Four-space indented code block after a blank line must be ignored.
+    repo2, ledger2 = _basic_repo(tmp_path / "r3_indented_code")
+    snap2 = cl.evaluate_ledger(ledger2, repo2).full_snapshot_hash
+    rev2 = _write(
+        repo2 / ".living" / "outputs" / "reviews" / "r3_indented.md",
+        _valid_review(
+            snapshot=snap2,
+            findings_body=(
+                "### Code quality\n"
+                "#### Major\n"
+                "##### F1. Indented code example must not downgrade Major\n"
+                "Example metadata:\n\n"
+                "    **Blocking**: no\n"
+            ),
+            tally_overrides={"Code quality": (1, 0)},
+        ),
+    )
+    sum2 = cl.ingest_review(ledger2, rev2, repo2, clear_claims=["C1"])
+    assert any(um["id"] == "F1" for um in sum2["unmapped_majors"])
+    assert "C1" not in sum2["cleared_claims"]
+    assert cl.parse_review_report(rev2, repo2)[0].declared_kind is None
+
+    # 3a. Pipe-separated header: **Excluded**: analysis/demo must NOT satisfy --full for analysis 'demo'.
+    repo3, ledger3 = _basic_repo(tmp_path / "r3_scope_strip")
+    snap3 = cl.evaluate_ledger(ledger3, repo3).full_snapshot_hash
+    rev3_bad_scope = _write(
+        repo3 / ".living" / "outputs" / "reviews" / "r3_excluded.md",
+        _valid_review(snapshot=snap3).replace(
+            f"**Scope**: Whole repository\n**Claim ledger snapshot:** {snap3}",
+            f"**Scope**: Whole analysis directory analysis/other | **Excluded**: analysis/demo | **Claim ledger snapshot**: `{snap3}`",
+        ),
+    )
+    res3_bad = cl.ingest_review(ledger3, rev3_bad_scope, repo3, is_full_review=True)
+    assert res3_bad["full_review_recorded"] is False, res3_bad
+    assert res3_bad["full_review_skipped"] is not None
+    assert "scope_analysis_mismatch" in res3_bad["full_review_skipped"]
+
+    # 3b. Semicolon-separated header: **Scope**: Whole repository; **Claim ledger snapshot:** sha256:...
+    rev3_semi = _write(
+        repo3 / ".living" / "outputs" / "reviews" / "r3_semi.md",
+        _valid_review(snapshot=snap3).replace(
+            f"**Scope**: Whole repository\n**Claim ledger snapshot:** {snap3}",
+            f"**Scope**: Whole repository; **Claim ledger snapshot:** {snap3}",
+        ),
+    )
+    _, meta3_semi = cl._parse_review_report_with_meta(rev3_semi, repo3)
+    assert meta3_semi.snapshot == snap3
+    assert meta3_semi.scope == "Whole repository"
+    res3_ok = cl.ingest_review(ledger3, rev3_semi, repo3, is_full_review=True)
+    assert res3_ok["full_review_recorded"] is True, res3_ok
+
+    # 4. Wrapped claim list with trailing comma inside backticks (`C3,`) binds BOTH C3 and C1.
+    repo4, ledger4 = _basic_repo(tmp_path / "r3_bt_comma")
+    snap4 = cl.evaluate_ledger(ledger4, repo4).full_snapshot_hash
+    rev4 = _write(
+        repo4 / ".living" / "outputs" / "reviews" / "r3_bt_comma.md",
+        _valid_review(
+            snapshot=snap4,
+            findings_body=(
+                "### Statistics & causal inference\n"
+                "#### Major\n"
+                "##### F1. Wrapped list with comma inside backticks\n"
+                "**Claims**: `C3,`\n"
+                "`C1`\n"
+            ),
+            tally_overrides={"Statistics & causal inference": (1, 0)},
+        ),
+    )
+    sum4 = cl.ingest_review(ledger4, rev4, repo4, clear_claims=["C1"])
+    assert "C1" not in sum4["cleared_claims"]
+    assert cl.parse_review_report(rev4, repo4)[0].declared_claims == ["C3", "C1"]
+
+    # Negative: comma inside backticks with NO continuation fails closed.
+    rev4_bad = _write(
+        repo4 / ".living" / "outputs" / "reviews" / "r3_bt_comma_bad.md",
+        _valid_review(
+            snapshot=snap4,
+            findings_body=(
+                "### Statistics & causal inference\n"
+                "#### Major\n"
+                "##### F1. Dangling comma inside backticks\n"
+                "**Claims**: `C3,`\n\n"
+                "`C1`\n"
+            ),
+            tally_overrides={"Statistics & causal inference": (1, 0)},
+        ),
+    )
+    with pytest.raises(cl.ClaimLedgerError, match="unknown claim ID"):
+        cl.ingest_review(ledger4, rev4_bad, repo4)
+
+    # 5. Exact registered claim ID ending in '.' ('C1.') takes precedence over stripping '.' to 'C1'.
+    repo5, ledger5 = _basic_repo(tmp_path / "r3_exact_dot_id")
+    ledger5.claims.append(
+        cl.Claim(
+            id="C1.",
+            title="Legacy dotted claim ID",
+            report="analysis/demo/REPORT.md",
+            scripts=["analysis/demo/01_cov.py"],
+        )
+    )
+    report5 = repo5 / "analysis" / "demo" / "REPORT.md"
+    report5.write_text(
+        report5.read_text(encoding="utf-8") + "\n<!-- claim:C1. -->\n### 4. Dotted claim\nDetails.\n",
+        encoding="utf-8",
+    )
+    snap5 = cl.evaluate_ledger(ledger5, repo5).full_snapshot_hash
+    rev5 = _write(
+        repo5 / ".living" / "outputs" / "reviews" / "r3_dot_id.md",
+        _valid_review(
+            snapshot=snap5,
+            findings_body=(
+                "### Statistics & causal inference\n"
+                "#### Major\n"
+                "##### F1. Blocks exact registered ID C1.\n"
+                "**Claims:** C1.\n"
+            ),
+            tally_overrides={"Statistics & causal inference": (1, 0)},
+        ),
+    )
+    sum5 = cl.ingest_review(ledger5, rev5, repo5, clear_claims=["C1", "C1."])
+    assert "C1." not in sum5["cleared_claims"]
+    assert "C1" in sum5["cleared_claims"]
+
+    # And when 'C1.' is NOT registered, bare '**Claims:** C1.' still resolves to 'C1'.
+    repo6, ledger6 = _basic_repo(tmp_path / "r3_bare_dot_fallback")
+    snap6 = cl.evaluate_ledger(ledger6, repo6).full_snapshot_hash
+    rev6 = _write(
+        repo6 / ".living" / "outputs" / "reviews" / "r3_bare_dot.md",
+        _valid_review(
+            snapshot=snap6,
+            findings_body=(
+                "### Statistics & causal inference\n"
+                "#### Major\n"
+                "##### F1. Bare period sentence terminator on C1\n"
+                "**Claims:** C1.\n"
+            ),
+            tally_overrides={"Statistics & causal inference": (1, 0)},
+        ),
+    )
+    sum6 = cl.ingest_review(ledger6, rev6, repo6, clear_claims=["C1"])
+    assert "C1" not in sum6["cleared_claims"]
+    assert any(a["claim_id"] == "C1" for a in sum6["attached"])
+
+    # 6. Evidence table inside a finding body must NOT shadow the finding's real **Claims:** line.
+    repo7, ledger7 = _basic_repo(tmp_path / "r4_evidence_table")
+    snap7 = cl.evaluate_ledger(ledger7, repo7).full_snapshot_hash
+    rev7 = _write(
+        repo7 / ".living" / "outputs" / "reviews" / "r4_ev_tbl.md",
+        _valid_review(
+            snapshot=snap7,
+            findings_body=(
+                "### Statistics & causal inference\n"
+                "#### Major\n"
+                "##### F1. Evidence table quotes **Claims**: C2 before real C1 tag\n"
+                "| Source | Output |\n"
+                "| --- | --- |\n"
+                "| Generated summary | **Claims**: C2 |\n\n"
+                "**Claims:** C1\n"
+            ),
+            tally_overrides={"Statistics & causal inference": (1, 0)},
+        ),
+    )
+    sum7 = cl.ingest_review(ledger7, rev7, repo7, clear_claims=["C1"])
+    assert "C1" not in sum7["cleared_claims"]
+    assert cl.parse_review_report(rev7, repo7)[0].declared_claims == ["C1"]
+
+    # 7. Compact multi-field Scope/Sub-agents headers followed by indented continuation lines fail closed on --full.
+    repo8, ledger8 = _basic_repo(tmp_path / "r4_compact_cont")
+    snap8 = cl.evaluate_ledger(ledger8, repo8).full_snapshot_hash
+    rev8_scope = _write(
+        repo8 / ".living" / "outputs" / "reviews" / "r4_compact_scope.md",
+        _valid_review(snapshot=snap8).replace(
+            "**Scope**: Whole repository",
+            "**Scope**: Whole analysis directory `analysis/demo` | **Files reviewed**: 12\n  (focus: C2; cleared: C1)",
+        ),
+    )
+    res8_scope = cl.ingest_review(ledger8, rev8_scope, repo8, is_full_review=True)
+    assert res8_scope["full_review_recorded"] is False
+    assert "ambiguous_compact_header_continuation" in (res8_scope["full_review_skipped"] or "")
+
+    rev8_sub = _write(
+        repo8 / ".living" / "outputs" / "reviews" / "r4_compact_sub.md",
+        _valid_review(snapshot=snap8).replace(
+            "**Sub-agents run**: 7 specialists in 5 sub-agents",
+            "**Sub-agents run**: 7 specialists in 5 sub-agents | **Files reviewed**: 12\n  (statistics specialist skipped: timeout)",
+        ),
+    )
+    res8_sub = cl.ingest_review(ledger8, rev8_sub, repo8, is_full_review=True)
+    assert res8_sub["full_review_recorded"] is False
+    assert "ambiguous_compact_header_continuation" in (res8_sub["full_review_skipped"] or "")
+
+    # 8. Evidence table WITHOUT outer pipes ('**Previous review**: F4 | **Claims**: C3') must NOT shadow real **Claims:** C1.
+    repo9, ledger9 = _basic_repo(tmp_path / "r5_no_outer_pipe_table")
+    snap9 = cl.evaluate_ledger(ledger9, repo9).full_snapshot_hash
+    rev9 = _write(
+        repo9 / ".living" / "outputs" / "reviews" / "r5_tbl.md",
+        _valid_review(
+            snapshot=snap9,
+            findings_body=(
+                "### Statistics & causal inference\n"
+                "#### Major\n"
+                "##### F1. Evidence table without outer pipes before real claim tag\n"
+                "Record | Affected claims\n"
+                "--- | ---\n"
+                "**Previous review**: F4 | **Claims**: C3\n\n"
+                "**Claims:** C1\n"
+            ),
+            tally_overrides={"Statistics & causal inference": (1, 0)},
+        ),
+    )
+    sum9 = cl.ingest_review(ledger9, rev9, repo9, clear_claims=["C1"])
+    assert "C1" not in sum9["cleared_claims"]
+    assert cl.parse_review_report(rev9, repo9)[0].declared_claims == ["C1"]
+
+    # 9. Ordered list markers ('2. **Claims:** C1', '3. **Blocking:** yes') must be recognized.
+    repo10, ledger10 = _basic_repo(tmp_path / "r5_ordered_list")
+    snap10 = cl.evaluate_ledger(ledger10, repo10).full_snapshot_hash
+    rev10 = _write(
+        repo10 / ".living" / "outputs" / "reviews" / "r5_ordered.md",
+        _valid_review(
+            snapshot=snap10,
+            findings_body=(
+                "### Code quality\n"
+                "#### Minor\n"
+                "##### F1. Ordered list metadata fields\n"
+                "1. Impact details.\n"
+                "2. **Claims:** C1\n"
+                "3. **Blocking:** yes\n"
+            ),
+            tally_overrides={"Code quality": (0, 1)},
+        ),
+    )
+    sum10 = cl.ingest_review(ledger10, rev10, repo10, clear_claims=["C1"])
+    assert "C1" not in sum10["cleared_claims"]
+    p10 = cl.parse_review_report(rev10, repo10)[0]
+    assert p10.declared_claims == ["C1"]
+    assert p10.declared_kind == "epistemic"
+
+    # 10. Same-line extra **Specialists skipped**: field on **Sub-agents run**: line must refuse --full.
+    repo11, ledger11 = _basic_repo(tmp_path / "r5_same_line_skip")
+    snap11 = cl.evaluate_ledger(ledger11, repo11).full_snapshot_hash
+    rev11 = _write(
+        repo11 / ".living" / "outputs" / "reviews" / "r5_skip_hdr.md",
+        _valid_review(
+            snapshot=snap11,
+            subagents_run="7 specialists in 5 sub-agents; **Specialists skipped**: statistics (timeout)",
+            findings_body="No findings.\n",
+        ),
+    )
+    res11 = cl.ingest_review(ledger11, rev11, repo11, is_full_review=True)
+    assert res11["full_review_recorded"] is False, res11
+    assert res11["full_review_skipped"] is not None
+
+    # 11. GFM evidence table without outer pipes containing '**Claims**: C2 | **Blocking**: yes'
+    #     must be skipped so the real **Claims:** C1 below wins.
+    repo12, ledger12 = _basic_repo(tmp_path / "r6_gfm_ev_table")
+    snap12 = cl.evaluate_ledger(ledger12, repo12).full_snapshot_hash
+    rev12 = _write(
+        repo12 / ".living" / "outputs" / "reviews" / "r6_ev.md",
+        _valid_review(
+            snapshot=snap12,
+            findings_body=(
+                "### Statistics & causal inference\n"
+                "#### Major\n"
+                "##### F1. GFM evidence table without outer pipes\n"
+                "Column A | Column B\n"
+                "--- | ---\n"
+                "**Claims**: C2 | **Blocking**: yes\n\n"
+                "**Claims:** C1\n"
+            ),
+            tally_overrides={"Statistics & causal inference": (1, 0)},
+        ),
+    )
+    sum12 = cl.ingest_review(ledger12, rev12, repo12, clear_claims=["C1"])
+    assert "C1" not in sum12["cleared_claims"]
+    assert cl.parse_review_report(rev12, repo12)[0].declared_claims == ["C1"]
+
+    # 12. Header GFM table without outer pipes still supplies **Claim ledger snapshot:**,
+    #     while header table rows NEVER supply **Sub-agents run**: to certify --full.
+    repo13, ledger13 = _basic_repo(tmp_path / "r6_hdr_gfm_table")
+    snap13 = cl.evaluate_ledger(ledger13, repo13).full_snapshot_hash
+    rev13_ok = _write(
+        repo13 / ".living" / "outputs" / "reviews" / "r6_hdr_tbl.md",
+        _valid_review(snapshot=snap13).replace(
+            f"**Claim ledger snapshot:** {snap13}",
+            f"\nReview metadata | Source\n--- | ---\n**Claim ledger snapshot:** {snap13} | Captured by plan-review\n",
+        ),
+    )
+    sum13_ok = cl.ingest_review(ledger13, rev13_ok, repo13, clear_claims=["C1"])
+    assert "C1" in sum13_ok["cleared_claims"]
+
+    rev13_skip_tbl = _write(
+        repo13 / ".living" / "outputs" / "reviews" / "r6_sub_tbl.md",
+        _valid_review(snapshot=snap13).replace(
+            "**Sub-agents run**: 7 specialists in 5 sub-agents",
+            "| **Sub-agents run**: 7 specialists in 5 sub-agents | **Specialists skipped**: statistics (timeout) |",
+        ),
+    )
+    res13_skip = cl.ingest_review(ledger13, rev13_skip_tbl, repo13, is_full_review=True)
+    assert res13_skip["full_review_recorded"] is False, res13_skip
+
+    # 13. Parenthetical explanation after '**Blocking:** yes (...)' preserves epistemic blocking.
+    repo14, ledger14 = _basic_repo(tmp_path / "r6_blocking_paren")
+    snap14 = cl.evaluate_ledger(ledger14, repo14).full_snapshot_hash
+    rev14 = _write(
+        repo14 / ".living" / "outputs" / "reviews" / "r6_paren.md",
+        _valid_review(
+            snapshot=snap14,
+            findings_body=(
+                "### Code quality\n"
+                "#### Minor\n"
+                "##### F1. Blocking minor with parenthetical rationale\n"
+                "**Claims:** C1\n"
+                "**Blocking:** yes (the coverage claim depends on the table)\n"
+            ),
+            tally_overrides={"Code quality": (0, 1)},
+        ),
+    )
+    sum14 = cl.ingest_review(ledger14, rev14, repo14, clear_claims=["C1"])
+    assert "C1" not in sum14["cleared_claims"]
+    assert cl.parse_review_report(rev14, repo14)[0].declared_kind == "epistemic"
+
+    # 14. Nested parentheses and wrapped rationale after '**Blocking:** yes' preserve blocking,
+    #     and 4-space indented code immediately after an ATX heading is ignored.
+    repo15, ledger15 = _basic_repo(tmp_path / "r7_nested_and_heading_code")
+    snap15 = cl.evaluate_ledger(ledger15, repo15).full_snapshot_hash
+    rev15 = _write(
+        repo15 / ".living" / "outputs" / "reviews" / "r7.md",
+        _valid_review(
+            snapshot=snap15,
+            findings_body=(
+                "### Code quality\n"
+                "#### Major\n"
+                "##### F1. Indented code directly under subheading before real C1 tag\n"
+                "###### Previous tool output\n"
+                "    **Claims**: C2\n"
+                "**Claims:** C1\n\n"
+                "#### Minor\n"
+                "##### F2. Nested/wrapped rationale on blocking minor\n"
+                "**Claims:** C2\n"
+                "**Blocking:** yes (estimate shifts after dedup (Table 2)\n"
+                "continued on next line)\n"
+            ),
+            tally_overrides={"Code quality": (1, 1)},
+        ),
+    )
+    sum15 = cl.ingest_review(ledger15, rev15, repo15, clear_claims=["C1", "C2"])
+    assert "C1" not in sum15["cleared_claims"]
+    assert "C2" not in sum15["cleared_claims"]
+    by_id15 = {pf.id: pf for pf in cl.parse_review_report(rev15, repo15)}
+    assert by_id15["F1"].declared_claims == ["C1"]
+    assert by_id15["F2"].declared_kind == "epistemic"
+
+    # 15. Soft-wrapped 'no\ndecision yet', wrapped backticked yes rationale, lazy blockquote,
+    #     pipe-free GFM table row, HTML comment snapshot, nested list column restoration,
+    #     5-space code-in-list-item, exact semicolon ID 'C1;', wrapped backticked claims '`C1,\nC2`',
+    #     unindented compact scope continuation, and questioned 'no?'.
+    repo16, ledger16 = _basic_repo(tmp_path / "r8_commonmark_edge_cases")
+    snap16 = cl.evaluate_ledger(ledger16, repo16).full_snapshot_hash
+
+    # 15a: soft-wrapped 'no\ndecision yet' stays unmapped; 'no?' stays unmapped; wrapped yes rationale blocks.
+    rev16a = _write(
+        repo16 / ".living" / "outputs" / "reviews" / "r8a.md",
+        _valid_review(
+            snapshot=snap16,
+            findings_body=(
+                "### Code quality\n"
+                "#### Major\n"
+                "##### F1. Wrapped undecided no\n"
+                "**Blocking**: no\n"
+                "decision yet\n\n"
+                "##### F2. Questioned non-blocking\n"
+                "**Blocking**: no?\n\n"
+                "##### F3. Five-space code in list item must not mark hygiene\n"
+                "-     **Blocking**: no\n\n"
+                "##### F4. Pipe-free GFM table row must stay inside evidence table\n"
+                "Item | Value\n"
+                "--- | ---\n"
+                "**Blocking**: no\n\n"
+                "#### Minor\n"
+                "##### F5. Wrapped backticked yes rationale + nested list restoration\n"
+                "1.  Evidence:\n"
+                "    - Nested note.\n\n"
+                "    **Claims:** `C1,\n"
+                "    C2`\n"
+                "    **Blocking:** yes (`rationale\n"
+                "    continued`)\n"
+            ),
+            tally_overrides={"Code quality": (4, 1)},
+        ),
+    )
+    sum16a = cl.ingest_review(ledger16, rev16a, repo16, clear_claims=["C1", "C2"])
+    assert {u["id"] for u in sum16a["unmapped_majors"]} == {"F1", "F2", "F3", "F4"}
+    assert "C1" not in sum16a["cleared_claims"]
+    assert "C2" not in sum16a["cleared_claims"]
+    by16a = {pf.id: pf for pf in cl.parse_review_report(rev16a, repo16)}
+    assert by16a["F5"].declared_claims == ["C1", "C2"]
+    assert by16a["F5"].declared_kind == "epistemic"
+
+    # 15b: Lazy blockquote continuation + HTML comment snapshot ignored + unindented compact scope continuation rejected.
+    rev16b = _write(
+        repo16 / ".living" / "outputs" / "reviews" / "r8b.md",
+        (
+            "# Review — comment & lazy quote — 2026-12-11\n\n"
+            f"<!--\n**Claim ledger snapshot**: `{snap16}`\n-->\n"
+            "**Scope**: Whole repository\n"
+            "**Sub-agents run**: 7 specialists in 5 sub-agents\n\n"
+            "## Findings\n\n"
+            "### Statistics & causal inference\n"
+            "#### Major\n"
+            "##### F1. Lazy blockquote before real C1 tag\n"
+            "> Previous review:\n"
+            "**Claims**: C2\n\n"
+            "**Claims**: C1\n\n"
+            "## Finding tally\n\n"
+            "| Category | Major | Minor | Total |\n"
+            "| --- | ---: | ---: | ---: |\n"
+            "| Empirical claims & results | 0 | 0 | 0 |\n"
+            "| Statistics & causal inference | 1 | 0 | 1 |\n"
+            "| Data pipeline & leakage | 0 | 0 | 0 |\n"
+            "| Bioinformatics | 0 | 0 | 0 |\n"
+            "| LLM coding antipatterns | 0 | 0 | 0 |\n"
+            "| Documentation & schema fidelity | 0 | 0 | 0 |\n"
+            "| Code quality | 0 | 0 | 0 |\n"
+            "| **Total** | **1** | **0** | **1** |\n"
+        ),
+    )
+    parsed16b, meta16b = cl._parse_review_report_with_meta(rev16b, repo16)
+    assert meta16b.snapshot is None
+    assert parsed16b[0].declared_claims == ["C1"]
+
+    rev16c = _write(
+        repo16 / ".living" / "outputs" / "reviews" / "r8c.md",
+        _valid_review(snapshot=snap16).replace(
+            f"**Scope**: Whole repository\n**Claim ledger snapshot:** {snap16}",
+            f"**Claim ledger snapshot:** {snap16} | **Scope**: Whole repository\n(focus: C1)",
+        ),
+    )
+    res16c = cl.ingest_review(ledger16, rev16c, repo16, is_full_review=True)
+    assert res16c["full_review_recorded"] is False
+
+    # 15c: Exact registered semicolon claim ID 'C1;' takes precedence over stripping ';'.
+    repo17, ledger17 = _basic_repo(tmp_path / "r8_exact_semi_id")
+    ledger17.claims.append(
+        cl.Claim(
+            id="C1;",
+            title="Legacy semicolon claim ID",
+            report="analysis/demo/REPORT.md",
+            scripts=["analysis/demo/01_cov.py"],
+        )
+    )
+    rep17 = repo17 / "analysis" / "demo" / "REPORT.md"
+    rep17.write_text(
+        rep17.read_text(encoding="utf-8") + "\n<!-- claim:C1; -->\n### 4. Semicolon claim\nDetails.\n",
+        encoding="utf-8",
+    )
+    snap17 = cl.evaluate_ledger(ledger17, repo17).full_snapshot_hash
+    rev17 = _write(
+        repo17 / ".living" / "outputs" / "reviews" / "r8_semi_id.md",
+        _valid_review(
+            snapshot=snap17,
+            findings_body=(
+                "### Statistics & causal inference\n"
+                "#### Major\n"
+                "##### F1. Blocks exact registered ID C1;\n"
+                "**Claims:** C1;\n"
+            ),
+            tally_overrides={"Statistics & causal inference": (1, 0)},
+        ),
+    )
+    sum17 = cl.ingest_review(ledger17, rev17, repo17, clear_claims=["C1", "C1;"])
+    assert "C1;" not in sum17["cleared_claims"]
+    assert "C1" in sum17["cleared_claims"]
+
+    # 15d: Blank blockquote separator `>` ends quote; standalone soft-wrapped Scope `(focus: C1)`
+    #      rejects --full; 6-space continuation after 5-space list code stays code; same-indent
+    #      `Details.` in a list item does not swallow `**Blocking:** no`, while `(pending)` fails closed.
+    rev16d = _write(
+        repo16 / ".living" / "outputs" / "reviews" / "r8d.md",
+        _valid_review(
+            snapshot=snap16,
+            findings_body=(
+                "### Code quality\n"
+                "#### Major\n"
+                "##### F1. Blank blockquote line ends quote before live Claims tag\n"
+                "> Quoted context\n"
+                ">\n"
+                "**Claims**: C1\n\n"
+                "##### F2. Multi-line 5-space indented code inside list item\n"
+                "-     code line 1\n"
+                "      **Blocking**: no\n\n"
+                "##### F3. Parenthetical soft-wrapped no fails closed\n"
+                "**Blocking**: no\n"
+                "(pending human review)\n\n"
+                "##### F4. Same-indent Details in list item does not swallow Blocking no\n"
+                "1.  Notes.\n\n"
+                "    **Blocking:** no\n"
+                "    Details.\n"
+            ),
+            tally_overrides={"Code quality": (4, 0)},
+        ).replace(
+            "**Scope**: Whole repository",
+            "**Scope**: Whole repository\n(focus: C1)",
+        ),
+    )
+    by16d = {pf.id: pf for pf in cl.parse_review_report(rev16d, repo16)}
+    assert by16d["F1"].declared_claims == ["C1"]
+    assert by16d["F2"].declared_kind is None
+    assert by16d["F3"].declared_kind is None
+    assert by16d["F4"].declared_kind == "hygiene"
+    res16d = cl.ingest_review(ledger16, rev16d, repo16, is_full_review=True)
+    assert res16d["full_review_recorded"] is False
+
+    # 16. Indented Scope/Sub-agents bullets, inline HTML comments + 4-space indented `-->`,
+    #     list-indented fenced code blocks, wrapped Blocking value below label with multiline code span,
+    #     conflicting repeated Claims/Blocking tags fail closed, `#Cell` evidence-table rows, and `no!`.
+    repo18, ledger18 = _basic_repo(tmp_path / "r9_hardening")
+    snap18 = cl.evaluate_ledger(ledger18, repo18).full_snapshot_hash
+
+    # 16a: Indented '- focus: C1 only' under Scope AND '- Skipped: Bioinformatics' under Sub-agents refuse --full.
+    rev18_scope = _write(
+        repo18 / ".living" / "outputs" / "reviews" / "r9_scope_bullet.md",
+        _valid_review(snapshot=snap18).replace(
+            "**Scope**: Whole repository",
+            "**Scope**: Whole repository\n  - focus: C1 only",
+        ),
+    )
+    assert cl.ingest_review(ledger18, rev18_scope, repo18, is_full_review=True)["full_review_recorded"] is False
+
+    rev18_skip = _write(
+        repo18 / ".living" / "outputs" / "reviews" / "r9_skip_bullet.md",
+        _valid_review(snapshot=snap18).replace(
+            "**Sub-agents run**: 7 specialists in 5 sub-agents",
+            "**Sub-agents run**: 7 specialists in 5 sub-agents\n  - Skipped: Bioinformatics",
+        ),
+    )
+    assert cl.ingest_review(ledger18, rev18_skip, repo18, is_full_review=True)["full_review_recorded"] is False
+
+    # 16b: Inline HTML comment, 4-space indented `-->` after blank line, 4-space fenced code block
+    #      inside numbered list, wrapped Blocking value below label, `#Cell` table row, and emphatic `no!`.
+    rev18_md = _write(
+        repo18 / ".living" / "outputs" / "reviews" / "r9_md_containers.md",
+        _valid_review(
+            snapshot=snap18,
+            findings_body=(
+                "### Code quality\n"
+                "#### Major\n"
+                "##### F1. Inline HTML comment hides draft C2 before live C1\n"
+                "Denominator checked <!-- Draft mapping:\n"
+                "**Claims**: C2\n"
+                "-->\n"
+                "**Claims**: C1\n\n"
+                "##### F2. Indented closer after blank line closes HTML comment cleanly\n"
+                "<!--\n"
+                "Draft note\n\n"
+                "    -->\n"
+                "**Claims**: C1\n\n"
+                "##### F3. Four-space fenced excerpt inside numbered list hides C2\n"
+                "1.  Previous review excerpt:\n\n"
+                "    ```markdown\n"
+                "    Draft mapping:\n\n"
+                "    **Claims**: C2\n"
+                "    ```\n\n"
+                "**Claims**: C1\n\n"
+                "##### F4. Hash-prefixed table cell must not end evidence table early\n"
+                "Metric | Value\n"
+                "--- | ---\n"
+                "#Patients | 220\n"
+                "**Blocking**: no\n\n"
+                "##### F5. Emphatic no! accepted as hygiene on bound mechanical Major\n"
+                "**Claims**: C2\n"
+                "**Blocking**: no!\n\n"
+                "#### Minor\n"
+                "##### F6. Blocking value wrapped below label with multiline backtick rationale\n"
+                "**Claims**: C1\n"
+                "**Blocking**:\n"
+                "yes (`manual check\n"
+                "could not reproduce the result`)\n"
+            ),
+            tally_overrides={"Code quality": (5, 1)},
+        ),
+    )
+    by18 = {pf.id: pf for pf in cl.parse_review_report(rev18_md, repo18)}
+    assert by18["F1"].declared_claims == ["C1"]
+    assert by18["F2"].declared_claims == ["C1"]
+    assert by18["F3"].declared_claims == ["C1"]
+    assert by18["F4"].declared_kind is None
+    assert by18["F5"].declared_kind == "hygiene"
+    assert by18["F6"].declared_kind == "epistemic"
+    sum18 = cl.ingest_review(ledger18, rev18_md, repo18, clear_claims=["C1", "C2"])
+    assert {u["id"] for u in sum18["unmapped_majors"]} == {"F4"}
+    assert "C1" not in sum18["cleared_claims"]
+
+    # 16c: Conflicting repeated **Claims** or **Blocking** tags fail closed until resolved or --bind overridden.
+    rev18_dup = _write(
+        repo18 / ".living" / "outputs" / "reviews" / "r9_dup_claims.md",
+        _valid_review(
+            snapshot=snap18,
+            findings_body=(
+                "### Statistics & causal inference\n"
+                "#### Major\n"
+                "##### F1. Conflicting repeated Claims tags\n"
+                "**Claims**: C2\n"
+                "**Claims**: C1\n"
+            ),
+            tally_overrides={"Statistics & causal inference": (1, 0)},
+        ),
+    )
+    with pytest.raises(cl.ClaimLedgerError, match="conflicting_claims_tags"):
+        cl.ingest_review(ledger18, rev18_dup, repo18, clear_claims=["C1", "C2"])
+    # Explicit --bind overrides the conflict cleanly.
+    sum18_bound = cl.ingest_review(
+        ledger18,
+        rev18_dup,
+        repo18,
+        bindings={"F1": (["C1"], "epistemic", None)},
+        clear_claims=["C1", "C2"],
+    )
+    assert "C1" not in sum18_bound["cleared_claims"]
+
+    rev18_dup_blk = _write(
+        repo18 / ".living" / "outputs" / "reviews" / "r9_dup_blocking.md",
+        _valid_review(
+            snapshot=snap18,
+            findings_body=(
+                "### Code quality\n"
+                "#### Minor\n"
+                "##### F1. Conflicting repeated Blocking tags\n"
+                "**Claims**: C1\n"
+                "**Blocking**: no\n"
+                "**Blocking**: yes\n"
+            ),
+            tally_overrides={"Code quality": (0, 1)},
+        ),
+    )
+    with pytest.raises(cl.ClaimLedgerError, match="conflicting_blocking_tags"):
+        cl.ingest_review(ledger18, rev18_dup_blk, repo18, clear_claims=["C1"])
+
+    # 17. Bold-labeled indented Scope/Sub-agents bullets, indented heading inside numbered list,
+    #     and non-prose sibling metadata field ('**Confidence:** high') in pipe strip on a Minor.
+    rev18_bold_scope = _write(
+        repo18 / ".living" / "outputs" / "reviews" / "r10_bold_scope.md",
+        _valid_review(snapshot=snap18).replace(
+            "**Scope**: Whole repository",
+            "**Scope**: Whole repository\n  - **Coverage**: focused review of C1 only",
+        ),
+    )
+    assert cl.ingest_review(ledger18, rev18_bold_scope, repo18, is_full_review=True)["full_review_recorded"] is False
+
+    rev18_bold_skip = _write(
+        repo18 / ".living" / "outputs" / "reviews" / "r10_bold_skip.md",
+        _valid_review(snapshot=snap18).replace(
+            "**Sub-agents run**: 7 specialists in 5 sub-agents",
+            "**Sub-agents run**: 7 specialists in 5 sub-agents\n  - **Skipped**: Bioinformatics",
+        ),
+    )
+    assert cl.ingest_review(ledger18, rev18_bold_skip, repo18, is_full_review=True)["full_review_recorded"] is False
+
+    rev18_list_hdg = _write(
+        repo18 / ".living" / "outputs" / "reviews" / "r10_list_heading_and_conf.md",
+        _valid_review(
+            snapshot=snap18,
+            findings_body=(
+                "### Code quality\n"
+                "#### Minor\n"
+                "##### F1. Heading inside numbered list keeps outer list column\n"
+                "1.  Reproduction\n"
+                "    ### Details\n\n"
+                "    **Claims:** C1\n"
+                "    **Blocking:** yes\n\n"
+                "##### F2. Confidence sibling in pipe strip preserves Blocking yes\n"
+                "**Claims:** C2 | **Blocking:** yes | **Confidence:** high\n"
+            ),
+            tally_overrides={"Code quality": (0, 2)},
+        ),
+    )
+    by18_r10 = {pf.id: pf for pf in cl.parse_review_report(rev18_list_hdg, repo18)}
+    assert by18_r10["F1"].declared_claims == ["C1"]
+    assert by18_r10["F1"].declared_kind == "epistemic"
+    assert by18_r10["F2"].declared_claims == ["C2"]
+    assert by18_r10["F2"].declared_kind == "epistemic"
+    sum18_r10 = cl.ingest_review(ledger18, rev18_list_hdg, repo18, clear_claims=["C1", "C2"])
+    assert sum18_r10["cleared_claims"] == []
+
+    # Bold **Focus**: bullet rejects --full, bold **Skipped**: none preserves --full,
+    # and **Blocking:** no | **Note:** checked | **Claims:** C999 still catches unknown C999.
+    rev18_bold_focus = _write(
+        repo18 / ".living" / "outputs" / "reviews" / "r10_bold_focus.md",
+        _valid_review(snapshot=snap18).replace(
+            "**Scope**: Whole repository",
+            "**Scope**: Whole repository\n  - **Focus**: C1 only",
+        ),
+    )
+    assert cl.ingest_review(ledger18, rev18_bold_focus, repo18, is_full_review=True)["full_review_recorded"] is False
+
+    rev18_bold_skip_none = _write(
+        repo18 / ".living" / "outputs" / "reviews" / "r10_bold_skip_none.md",
+        _valid_review(snapshot=snap18).replace(
+            "**Sub-agents run**: 7 specialists in 5 sub-agents",
+            "**Sub-agents run**: 7 specialists in 5 sub-agents\n  - **Skipped**: none",
+        ),
+    )
+    assert cl.ingest_review(ledger18, rev18_bold_skip_none, repo18, is_full_review=True)["full_review_recorded"] is True
+
+    rev18_prose_strip = _write(
+        repo18 / ".living" / "outputs" / "reviews" / "r10_prose_strip.md",
+        _valid_review(
+            snapshot=snap18,
+            findings_body=(
+                "### Code quality\n"
+                "#### Minor\n"
+                "##### F1. Unknown claim after Note sibling still fails closed\n"
+                "**Blocking:** no | **Note:** checked | **Claims:** C999\n"
+            ),
+            tally_overrides={"Code quality": (0, 1)},
+        ),
+    )
+    with pytest.raises(cl.ClaimLedgerError, match="unknown claim ID"):
+        cl.ingest_review(ledger18, rev18_prose_strip, repo18, clear_claims=["C1"])

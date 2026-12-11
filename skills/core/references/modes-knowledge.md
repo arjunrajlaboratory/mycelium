@@ -66,7 +66,7 @@ plugin root.
 4. Audit reports are written to `{meta-project}/.living/outputs/knowledge-transfers/YYYY-MM-DD.md`.
 
 **When this runs**:
-- **Automatic**: `mycelium-health.sh` checks `.living/outputs/knowledge-transfers/.last-run` at session start. If >24h old, missing, unreadable (line 1 must be a `YYYY-MM-DDTHH:MM:SSZ` UTC stamp), or in the future, it emits a directive to dispatch the transfer as a background subagent.
+- **Automatic**: `mycelium-health.sh` checks `.living/outputs/knowledge-transfers/.last-run` at session start. If >24h old, missing, unreadable (line 1 must be a `YYYY-MM-DDTHH:MM:SSZ` UTC stamp), or in the future, it adds a one-line notice that the transfer is due, naming this skill; the agent mentions it to the user or runs it when it fits.
 - **Manual**: User invokes `/mycelium:transfer` or says "transfer knowledge", "cross-pollinate".
 
 **Lifecycle position**: This phase sits between crystallization (patterns → conventions) and contribution (conventions → network). Crystallize extracts patterns within a project; transfer propagates relevant patterns across projects; contribute shares generalized patterns with the network.

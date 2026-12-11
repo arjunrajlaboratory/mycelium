@@ -74,11 +74,16 @@ from the repository root and record `choose keep`.
 
 ### Where the agent is told to run it
 
-- **Every Claude Code session.** The session-start hook adds one line: when
-  anything in the session is named `claude-science` (a skill, agent type,
-  tool or MCP server), or the agent cannot tell, it runs the check before
-  any analysis. The hook does not look up the plugin's state itself, because
-  that would start the `claude` CLI at every session start.
+- **A Claude Code session in a repository where a settings file switches
+  the plugin on.** The session-start hook adds one line: when anything in
+  the session is named `claude-science` (a skill, agent type, tool or MCP
+  server), or the agent cannot tell, it runs the check before any analysis.
+  The hook reads the project's `.claude/settings.local.json`, its
+  `.claude/settings.json` and the user's `settings.json` itself; the first
+  of them that names the plugin decides. It does not ask the `claude` CLI,
+  which would cost a process start at every session start. It adds no line
+  when none of those files switches the plugin on, or when `keep` is
+  recorded.
 - **Project setup (the `core` skill) and the `analyze` skill.** Both run the
   check whether or not the plugin shows in the session.
 - **The "While Working" list in the project's `MYCELIUM.md`.** Claude Code
@@ -91,7 +96,9 @@ from the repository root and record `choose keep`.
 The check reads plugin state from settings files, through
 `claude plugin list`. A plugin turned on only for one launch, with the
 `--settings` flag, loads in that session but is reported as not enabled, so
-nothing is asked.
+nothing is asked. A plugin switched on in managed settings is seen by the
+check but not by the session-start hook, so the question then comes from
+setup, the `analyze` skill or `MYCELIUM.md`.
 
 ## When the user keeps it
 
@@ -138,6 +145,12 @@ Checked in December 2026 against core plugin 0.7.47 and Claude Code on macOS:
   analysis to ask the user, recommending off. Neither recorded an answer or
   changed a setting. One control run, with the plugin not loaded, did not
   run the check or mention it, and completed the analysis.
+- Those live runs were made when the session-start line was given to every
+  Claude Code session. It is now given only when a settings file switches
+  the plugin on, which each plugin-on project above did in its local
+  settings file, so those sessions would get the same line. The control
+  sessions would get none. The gate itself is covered by unit tests, not by
+  a new live run.
 
 Not checked:
 

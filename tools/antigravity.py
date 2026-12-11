@@ -54,9 +54,16 @@ files including `.living` and `.mycelium`). In the App and CLI (`agy --sandbox`)
 commands synchronously in the sandbox without `BypassSandbox`; output provenance is recorded
 only when the host step record proves an in-project working directory, sandboxed run, and
 exit status. Only native file-edit tools are tracked as edits; missed callbacks are recovered
-once at Stop from the host step store. Use general coding subagents only when native tool
-definitions are available (`browser_subagent` cannot substitute for code/scientific review);
-otherwise run required review axes in-line. Mycelium's scientific requirements and output
+once at Stop from the host step store. When native `invoke_subagent` is available,
+use it for independent review specialists (`TypeName: "self"` with explicit
+read-only instructions for `results-and-claims` empirical recomputations;
+`TypeName: "research"` for read-only code/doc checklists; `Model: "inherit"`
+(or omit `Model`) for primary tier, and `Model: "flash"` for lighter tier only
+when `"flash"` is listed in `invoke_subagent`'s `Model` choices (otherwise omit
+`Model` or use `"inherit"`); `browser` / `browser_subagent`
+cannot substitute for code/scientific review, and if general coding subagents are
+unavailable, run required review axes in-line (noting sub-agents are unavailable
+on this host in `**Sub-agents run**:`). Mycelium's scientific requirements and output
 formats still apply. References to other Mycelium skills mean load them via native discovery.
 Do not invoke an external agent CLI to execute this skill. For knowledge indexing use
 `generate_index.py --summary-heuristic`; concept proposals support the offline default.
@@ -112,7 +119,16 @@ for that reason. An asynchronous command holds Stop, for a few attempts at
 most, until the App records its result. Only successful native `write_file` creations,
 overwrites or appends and `edit_file` edits are tracked as edits; other edit tools are not.
 If an edit callback is missed, a normal Stop recovers this request's verified
-edits from the App's step record once, before finalizing. Mycelium's scientific
+edits from the App's step record once, before finalizing. When native
+`invoke_subagent` is available, use it for independent review specialists
+(`TypeName: "self"` with explicit read-only instructions for `results-and-claims`
+empirical recomputations; `TypeName: "research"` for read-only code/doc checklists;
+`Model: "inherit"` (or omit `Model`) for primary tier, and `Model: "flash"` for
+lighter tier only when `"flash"` is listed in `invoke_subagent`'s `Model` choices
+(otherwise omit `Model` or use `"inherit"`);
+`browser` cannot substitute for code/scientific review, and if `invoke_subagent`
+is unavailable, run required review axes in-line (noting sub-agents are
+unavailable on this host in `**Sub-agents run**:`). Mycelium's scientific
 requirements and output formats still apply. References to other Mycelium
 skills mean load that named skill through native discovery. Do not invoke an
 external agent CLI to execute this skill. For knowledge indexing use
@@ -135,6 +151,16 @@ appends and `edit_file` edits are tracked as edits; other edit tools are not. If
 callback is missed, a normal Stop recovers this request's verified edits from
 the CLI's step record once, before finalizing. Print mode (`agy -p`) never asks
 for approval: a tool call that needs one is refused without a prompt.
+When native `invoke_subagent` is available, use it for independent review
+specialists (`TypeName: "self"` with explicit read-only instructions for
+`results-and-claims` empirical recomputations; `TypeName: "research"` for
+read-only code/doc checklists; `Model: "inherit"` (or omit `Model`) for primary
+tier, and `Model: "flash"` for lighter tier only when `"flash"` is listed in
+`invoke_subagent`'s `Model` choices (otherwise omit `Model` or use `"inherit"`);
+`browser` cannot substitute for
+code/scientific review, and if `invoke_subagent` is unavailable, run required
+review axes in-line (noting sub-agents are unavailable on this host in
+`**Sub-agents run**:`).
 Mycelium's scientific requirements and output formats still apply. References
 to other Mycelium skills mean load that named skill through native discovery.
 Do not invoke an external agent CLI to execute this skill. For knowledge indexing use

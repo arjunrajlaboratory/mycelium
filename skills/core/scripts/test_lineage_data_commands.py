@@ -911,7 +911,7 @@ def test_a_data_command_inside_a_transaction_joins_the_manifest(tmp_path, host):
 
     # Not a post-action cycle, and not work: an idle turn with a look at
     # data is still accepted without a session log.
-    assert "SESSION LOG UPDATE" not in post.stdout
+    assert "MYCELIUM POST-ACTION PROTOCOL" not in post.stdout
     assert not _blocked(stop), stop.stdout
     assert [p.name for p in (repo / ".living" / "log").glob("*.md")
             if p.name != "LOG_REGISTRY.md"] == []

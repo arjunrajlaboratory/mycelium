@@ -65,38 +65,18 @@ MYCELIUM_POST_TOOL_EVENT_KIND=lineage
 
   AGENT_ID=$(mycelium_json_get 'agent_id' INPUT)
   AGENT_TYPE=$(mycelium_json_get 'agent_type' INPUT)
-  HOOK_EVENT=$(mycelium_json_get_optional_string 'hook_event_name' INPUT) || HOOK_EVENT=""
   OUTCOME=unknown
   # A background launch (the agent asked for one, or the host moved a long
   # command to the background and returned a backgroundTaskId) fires
   # PostToolUse when the job starts, not when it ends: its exit status is
-  # unknown, so nothing may claim the job's writes as completed.
-  BACKGROUND_LAUNCH=0
-  if [[ "$(mycelium_json_get 'tool_input.run_in_background' INPUT)" == "True" \
-    || -n "$(mycelium_json_get 'tool_response.backgroundTaskId' INPUT)" ]]; then
-    BACKGROUND_LAUNCH=1
-  fi
-  if [[ "$BACKGROUND_LAUNCH" == 1 && "$HOOK_EVENT" != "PostToolUseFailure" ]]; then
-    BASH_EXIT=""
-  elif [[ "$HOOK_EVENT" == "PostToolUseFailure" ]]; then
-    # Claude Code's failure event carries no tool_response; its `error`
-    # text starts "Exit code N" for an ordinary nonzero exit. An interrupt
-    # or timeout may carry no code: the exit stays unknown, never 0.
+  # unknown, so nothing may claim the job's writes as completed. The shared
+  # helper reads each host's exit evidence (post-action logs the same status).
+  mycelium_post_tool_bash_exit INPUT
+  HOOK_EVENT="$MYCELIUM_HOOK_EVENT"
+  BACKGROUND_LAUNCH="$MYCELIUM_BACKGROUND_LAUNCH"
+  BASH_EXIT="$MYCELIUM_BASH_EXIT"
+  if [[ "$HOOK_EVENT" == "PostToolUseFailure" ]]; then
     OUTCOME=failure
-    FAILURE_TEXT=$(mycelium_json_get_optional_string 'error' INPUT) || FAILURE_TEXT=""
-    BASH_EXIT=""
-    if [[ "$FAILURE_TEXT" =~ ^Exit\ code\ (-?[0-9]+) ]]; then
-      BASH_EXIT="${BASH_REMATCH[1]}"
-    fi
-  elif [[ "$(mycelium_hook_host)" == "claude" \
-    && ( -z "$HOOK_EVENT" || "$HOOK_EVENT" == "PostToolUse" ) ]]; then
-    # Claude Code invokes PostToolUse only for successful Bash calls;
-    # failures arrive through PostToolUseFailure, handled above. Its
-    # response carries no exit field, so any decoded number would come from
-    # the command's own output: the event itself is the exit evidence.
-    BASH_EXIT=0
-  else
-    BASH_EXIT=$(mycelium_bash_exit INPUT)
   fi
   if [[ "$BASH_EXIT" == 0 ]]; then
     OUTCOME=success

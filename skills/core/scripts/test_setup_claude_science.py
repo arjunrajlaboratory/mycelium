@@ -497,7 +497,31 @@ HEALTH_HOOK = REPO_ROOT / "skills/core/hooks/mycelium-health.sh"
 LINE_START = "CLAUDE SCIENCE:"
 
 
-def _session_start(tmp_path, host_name, source="startup", living=True, folder="my project"):
+def _plugin_setting(value, compact=False):
+    text = json.dumps({"enabledPlugins": {cs.PLUGIN_ID: value}}, indent=None if compact else 2)
+    return text.replace(": ", ":") if compact else text + "\n"
+
+
+def _session_start(
+    tmp_path,
+    host_name,
+    source="startup",
+    living=True,
+    folder="my project",
+    local=True,
+    shared=None,
+    user=None,
+    record=None,
+    config_dir=False,
+    compact=False,
+):
+    """Run the SessionStart hook in a scratch project.
+
+    ``local``, ``shared`` and ``user`` set the plugin's switch in the
+    project's local settings, its shared settings and the user's settings
+    (None leaves the file out). By default the project's local file switches
+    the plugin on, as ``claude plugin enable --scope local`` writes it.
+    """
     import subprocess
 
     project = tmp_path / folder  # a space: the printed command must survive it
@@ -507,13 +531,32 @@ def _session_start(tmp_path, host_name, source="startup", living=True, folder="m
         (project / ".living").mkdir()
         for name in ("learnings.md", "decisions.md", "conventions.md"):
             (project / ".living" / name).write_text(f"# {name}\n")
+        if record is not None:
+            (project / ".living" / "claude-science.json").write_text(
+                json.dumps({"claude_science": {"core_plugin": record}}, indent=2) + "\n"
+            )
+    home = tmp_path / "home"
+    user_dir = tmp_path / "claude-config" if config_dir else home / ".claude"
+    user_dir.mkdir(parents=True)
+    (project / ".claude").mkdir()
+    for path, value in (
+        (project / ".claude" / "settings.local.json", local),
+        (project / ".claude" / "settings.json", shared),
+        (user_dir / "settings.json", user),
+    ):
+        if value is not None:
+            path.write_text(_plugin_setting(value, compact))
     knowledge = tmp_path / "knowledge"
     knowledge.mkdir(exist_ok=True)
     env = dict(
         os.environ,
+        HOME=str(home),
         MYCELIUM_HOOK_HOST=host_name,
         MYCELIUM_KNOWLEDGE_DIR=str(knowledge),
     )
+    env.pop("CLAUDE_CONFIG_DIR", None)
+    if config_dir:
+        env["CLAUDE_CONFIG_DIR"] = str(user_dir)
     result = subprocess.run(
         [str(HEALTH_HOOK)],
         cwd=project,
@@ -591,6 +634,49 @@ def test_over_budget_the_line_is_cut_to_a_short_sentence_that_still_says_what_to
     assert "`setup_claude_science.py status`" in short
     assert "before any analysis." in short
     assert str(project) not in short
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"local": True},
+        {"local": None, "shared": True},
+        {"local": None, "user": True},
+        {"local": None, "user": True, "config_dir": True},
+        {"local": True, "shared": False, "user": False},  # the local file decides
+        {"local": None, "shared": True, "user": False},
+        {"local": True, "compact": True},  # "id":true, with no space
+        {"local": True, "record": "off"},  # recorded off, switched on again
+    ],
+)
+def test_the_line_is_given_when_a_settings_file_switches_the_plugin_on(tmp_path, settings):
+    _, stdout = _session_start(tmp_path, "claude", **settings)
+    assert len(_science_lines(stdout)) == 1
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"local": None},  # no settings file names the plugin
+        {"local": False},
+        {"local": False, "shared": True, "user": True},  # the local file decides
+        {"local": None, "shared": False, "user": True},
+        {"local": None, "user": False},
+        {"local": True, "record": "keep"},  # the user already said keep
+    ],
+)
+def test_no_line_when_the_plugin_is_not_switched_on_or_keep_is_recorded(tmp_path, settings):
+    # The line costs room that a large project does not have
+    # (test_session_start_cap), so a session that cannot need it gets none.
+    _, stdout = _session_start(tmp_path, "claude", **settings)
+    assert LINE_START not in stdout
+
+
+def test_the_hook_reads_the_plugin_switch_the_cli_writes(tmp_path):
+    # `claude plugin enable <id> --scope local` writes this entry; the hook's
+    # pattern and the helper's plugin id must stay the same string.
+    hook = HEALTH_HOOK.read_text(encoding="utf-8")
+    assert f'"{cs.PLUGIN_ID}"' in hook
 
 
 @pytest.mark.parametrize(

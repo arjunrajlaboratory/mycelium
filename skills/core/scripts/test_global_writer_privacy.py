@@ -162,9 +162,13 @@ def test_source_root_must_be_a_real_directory(
     assert _store_text(gdir) == ""
 
 
-def test_audit_directive_passes_each_entry_source_root() -> None:
-    audit = _global_store_directives()["health"]
-    assert "--source-root" in audit
+def test_session_start_no_longer_asks_the_agent_to_write_the_store() -> None:
+    # The daily audit lists candidates in code and points at the crystallize
+    # mode (whose writer passes the checks above); SessionStart's own text
+    # carries no write command for the global store.
+    health = (HOOKS / "mycelium-health.sh").read_text(encoding="utf-8")
+    assert "record_living_entry" not in health
+    assert "knowledge_audit.py" in health
 
 
 def test_private_text_reason_is_public() -> None:
@@ -178,14 +182,13 @@ def test_private_text_reason_is_public() -> None:
 # The directives that tell agents to write the global store.
 def _global_store_directives() -> dict[str, str]:
     post = (HOOKS / "mycelium-post-action.sh").read_text(encoding="utf-8")
-    health = (HOOKS / "mycelium-health.sh").read_text(encoding="utf-8")
-    # Step 4 names the writer; its KNOWLEDGE PROMOTION part runs its global subcommand.
-    promotion = re.search(r"4\. LEARNINGS:.*?\$\{MYCELIUM_NL\}5\. DECISIONS", post)
-    audit = re.search(r"KNOWLEDGE AUDIT DUE .*?\(2\) STALENESS", health)
+    # The writer paragraph names the script; the knowledge promotion paragraph
+    # runs its global subcommand.
+    promotion = re.search(r"Writer: python3 .*?If no domain fits", post)
     skill = SKILL.read_text(encoding="utf-8")
     crystallize = re.search(r"5\. \*\*Promote transferable knowledge\*\*.*?\n6\. ", skill, re.S)
-    assert promotion and audit and crystallize
-    return {"post-action": promotion.group(0), "health": audit.group(0), "SKILL.md": crystallize.group(0)}
+    assert promotion and crystallize
+    return {"post-action": promotion.group(0), "SKILL.md": crystallize.group(0)}
 
 
 def _writer_vars() -> set[str]:
@@ -196,7 +199,7 @@ def _writer_vars() -> set[str]:
     return found
 
 
-@pytest.mark.parametrize("where", ["post-action", "health", "SKILL.md"])
+@pytest.mark.parametrize("where", ["post-action", "SKILL.md"])
 def test_global_directives_use_the_checked_writer(where: str) -> None:
     text = _global_store_directives()[where]
     names_writer = "record_living_entry.py" in text or any(f"${{{v}}}" in text for v in _writer_vars())

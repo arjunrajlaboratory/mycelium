@@ -910,3 +910,135 @@ def test_directory_names_are_never_read_as_pathspec_magic(
     for name in names:
         (repo / name / "f.txt").write_text("edited, longer\n")
     assert collect_changes(repo, baseline) == sorted(f"{name}/f.txt" for name in names)
+
+
+def test_nested_mycelium_runtime_state_is_omitted_everywhere(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "5")
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_TOTAL_FILE_CAP", "25")
+    repo = _repo(tmp_path)
+
+    tracked_sub = repo / "tracked_sub"
+    tracked_sub.mkdir()
+    (tracked_sub / "work.py").write_text("x = 1\n")
+    _git(repo, "add", "tracked_sub/work.py")
+    _git(repo, "commit", "-q", "-m", "add tracked sub")
+    (tracked_sub / ".mycelium" / "locks").mkdir(parents=True)
+    (tracked_sub / ".mycelium" / "locks" / "a.lock").write_text("1\n")
+    (tracked_sub / ".mycelium" / "memory-index.sqlite").write_text("db1\n")
+
+    small_sub = repo / "small_sub"
+    (small_sub / ".mycelium").mkdir(parents=True)
+    (small_sub / "a.py").write_text("a = 1\n")
+    (small_sub / ".mycelium" / "recall-ledger.json").write_text("{}\n")
+
+    big_sub = repo / "big_sub"
+    (big_sub / ".mycelium" / "locks").mkdir(parents=True)
+    (big_sub / ".mycelium" / "sessions" / "s1").mkdir(parents=True)
+    (big_sub / ".mycelium" / "locks" / "l.lock").write_text("1\n")
+    (big_sub / ".mycelium" / "sessions" / "s1" / "state.json").write_text("{}\n")
+    for idx in range(8):
+        (big_sub / f"file-{idx:03d}.txt").write_text(f"row {idx}\n")
+
+    # Paired positive/negative: substring-similar folder names must still be tracked.
+    (repo / "sub" / ".mycelium-backup").mkdir(parents=True)
+    (repo / "sub" / "mycelium").mkdir(parents=True)
+
+    baseline = build_snapshot(repo)
+    assert "big_sub/" in baseline["overflow_dirs"]
+    assert not any(".mycelium/" in p or p.endswith("/.mycelium") for p in baseline["files"])
+
+    # Mutate files inside nested .mycelium/ in all three layouts.
+    (tracked_sub / ".mycelium" / "locks" / "new.lock").write_text("2\n")
+    (tracked_sub / ".mycelium" / "memory-index.sqlite").write_text("db2\n")
+    (small_sub / ".mycelium" / "recall-ledger.json").write_text('{"n": 1}\n')
+    (small_sub / ".mycelium" / "extra.tmp").write_text("tmp\n")
+    (big_sub / ".mycelium" / "locks" / "new.lock").write_text("2\n")
+    (big_sub / ".mycelium" / "sessions" / "s1" / "state.json").write_text('{"x": 1}\n')
+
+    assert collect_changes(repo, baseline) == []
+
+    # Real file mutation inside big_sub still reports big_sub/, and non-.mycelium
+    # lookalike folders are still detected.
+    (big_sub / "file-000.txt").write_text("changed\n")
+    (repo / "sub" / ".mycelium-backup" / "x.txt").write_text("keep\n")
+    (repo / "sub" / "mycelium" / "x.txt").write_text("keep\n")
+    assert collect_changes(repo, baseline) == [
+        "big_sub/",
+        "sub/.mycelium-backup/x.txt",
+        "sub/mycelium/x.txt",
+    ]
+
+
+def test_provider_runtime_dirs_are_omitted_everywhere(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "5")
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_TOTAL_FILE_CAP", "25")
+    repo = _repo(tmp_path)
+
+    (repo / ".claude").mkdir()
+    (repo / ".claude" / "session-state.tmp").write_text("s1\n")
+    (repo / ".codex").mkdir()
+    (repo / ".codex" / "tmp.json").write_text("{}\n")
+    (repo / "sub" / ".claude").mkdir(parents=True)
+    (repo / "sub" / ".claude" / "settings.local.json").write_text("{}\n")
+    (repo / "sub" / ".codex").mkdir(parents=True)
+    (repo / "sub" / ".codex" / "state.json").write_text("{}\n")
+
+    overflow = repo / "overflow_proj"
+    (overflow / ".claude").mkdir(parents=True)
+    (overflow / ".codex").mkdir(parents=True)
+    (overflow / ".living").mkdir(parents=True)
+    (overflow / ".claude" / "session-state.tmp").write_text("1\n")
+    (overflow / ".codex" / "state.json").write_text("1\n")
+    (overflow / ".living" / "learnings.md").write_text("# L\n")
+    for idx in range(7):
+        (overflow / f"f_{idx:02d}.txt").write_text("row\n")
+
+    (repo / ".claude-notes").mkdir()
+
+    baseline = build_snapshot(repo)
+    assert "overflow_proj/" in baseline["overflow_dirs"]
+
+    (repo / ".claude" / "session-state.tmp").write_text("s2\n")
+    (repo / ".claude" / "new.tmp").write_text("new\n")
+    (repo / ".codex" / "tmp.json").write_text('{"n": 1}\n')
+    (repo / "sub" / ".claude" / "settings.local.json").write_text('{"n": 1}\n')
+    (repo / "sub" / ".codex" / "state.json").write_text('{"n": 1}\n')
+    (overflow / ".claude" / "session-state.tmp").write_text("2\n")
+    (overflow / ".codex" / "state.json").write_text("2\n")
+    (overflow / ".living" / "learnings.md").write_text("# L\n### note\n")
+
+    assert collect_changes(repo, baseline) == []
+
+    (repo / ".claude-notes" / "x.txt").write_text("real note\n")
+    assert collect_changes(repo, baseline) == [".claude-notes/x.txt"]
+
+
+def test_tracked_and_edited_runtime_files_are_not_project_changes(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _repo(repo)
+    (repo / ".claude").mkdir()
+    (repo / ".claude" / "settings.json").write_text("{}\n")
+    (repo / "sub" / ".codex").mkdir(parents=True)
+    (repo / "sub" / ".codex" / "config.toml").write_text("a = 1\n")
+    _git(repo, "add", ".claude/settings.json", "sub/.codex/config.toml")
+    _git(repo, "commit", "-q", "-m", "track host config")
+    baseline = build_snapshot(repo)
+
+    (repo / ".claude" / "settings.json").write_text('{"hooks": {}}\n')
+    (repo / "sub" / ".codex" / "config.toml").write_text("a = 2\n")
+    activity = tmp_path / "activity.txt"
+    activity.write_text(".claude/settings.json\nsub/.codex/config.toml\n")
+    assert collect_changes(repo, baseline, activity_file=activity) == []
+
+    _git(repo, "commit", "-qam", "edit host config")
+    assert collect_changes(repo, baseline, activity_file=activity) == []
+
+    # A folder merely named like one is project work.
+    (repo / "sub" / "claude").mkdir()
+    (repo / "sub" / "claude" / "notes.txt").write_text("x\n")
+    assert collect_changes(repo, baseline, activity_file=activity) == ["sub/claude/notes.txt"]

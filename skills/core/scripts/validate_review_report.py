@@ -91,7 +91,10 @@ def validate_report(path: Path) -> list[str]:
 
     errors: list[str] = []
     if ids != list(range(1, len(ids) + 1)):
-        errors.append("Finding IDs must be unique and consecutive from F1")
+        observed = ", ".join(f"F{num}" for num in ids) or "none"
+        errors.append(
+            f"Finding IDs must be unique and consecutive from F1 in top-to-bottom order (got {observed})"
+        )
     if tally_index is None:
         errors.append("Missing ## Finding tally section")
         return errors
