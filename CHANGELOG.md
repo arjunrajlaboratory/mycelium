@@ -55,17 +55,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (matched as the writer de-duplicates titles), global entries last
   validated over 90 days ago, the store's `INDEX.md` domain counts (only
   when that file exists; an older hand-made counts table is replaced, not
-  duplicated), then the stamp, written after the notice is saved. A lock
+  duplicated), an entry in the store's `.audit-log.md` (in the format the
+  subagent used: candidates found, stale count, what happened to
+  `INDEX.md`), then the stamp, written after the notice is saved. A lock
   held elsewhere, the deadline, an unreadable domain file or any other
-  failure leaves the audit due. Each offer's first sentence is the whole
-  offer (what is due, that it is optional and not part of the current task,
-  and the crystallize mode or `/mycelium:transfer` / `$mycelium:transfer`),
-  because the SessionStart budgeter may cut it to that sentence. Nothing
-  is marked as offered: a notice is removed once a start's emitted context
-  carried its opening (shown, even if a tight budget clipped it), and a due transfer (one sentence) is recorded as
-  offered for a week only when the context carried all of it; a candidate
-  not promoted comes back with the next day's audit. The agent gets a
-  notice only when there is something to review.
+  failure leaves the audit due.
+- **Global-knowledge promotion stays automatic, with a narrower
+  instruction.** When the audit finds candidates, the next start's
+  context is a `KNOWLEDGE PROMOTION` instruction, not an optional offer:
+  start a background subagent if the host has one (otherwise do it after
+  the current task's work, without interrupting it) that promotes each
+  listed candidate that applies beyond its project with
+  `record_living_entry.py global ... --promoted-by 'backfill by mycelium'`
+  and skips the rest, with no user input. It carries the candidates' exact
+  titles and source directories (up to 10; the rest come back the next
+  day), so the subagent judges transferability and writes, without scanning
+  files. Its first sentence is the whole instruction with the first three
+  candidates, because the SessionStart budgeter may cut it to that
+  sentence. The stale-entry count is mentioned only when it rose since the
+  last recorded audit. The cross-project transfer stays an optional offer
+  (`/mycelium:transfer` / `$mycelium:transfer`) whose one sentence is the
+  whole offer. Nothing is marked as offered: a notice is removed once a
+  start's emitted context carried its opening (shown, even if a tight
+  budget clipped it), and a due transfer is recorded as offered for a week
+  only when the context carried all of it; a candidate not promoted comes
+  back with the next day's audit.
 - **Grouped multi-file undeclared input warnings & DVC macOS/sandbox guidance
   (`claim_declared_dag.py`, `claim_ledger.py`, `setup_workflow.py`,
   `workflow-guide.md`).**

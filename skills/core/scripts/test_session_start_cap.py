@@ -194,10 +194,10 @@ def test_hook_reads_the_knowledge_stamp_from_the_fake_home(tmp_path: Path, fake_
     _init_git_repo(repo)
     _write_tagged_learnings(repo, 3)
     ctx = _run_health(repo)["hookSpecificOutput"]["additionalContext"]
-    assert "KNOWLEDGE AUDIT" not in ctx
+    assert "KNOWLEDGE AUDIT" not in ctx and "KNOWLEDGE PROMOTION" not in ctx
     _make_audit_due(fake_home, repo)
     ctx = _run_health(repo)["hookSpecificOutput"]["additionalContext"]
-    assert "KNOWLEDGE AUDIT:" in ctx
+    assert "KNOWLEDGE PROMOTION:" in ctx
     stamp = (fake_home / ".mycelium" / "knowledge" / ".last-audit").read_text().split()
     assert stamp[1] == "daily-audit" and abs(int(stamp[0]) - time.time()) < 120
 
@@ -268,7 +268,7 @@ def test_advisory_blocks_are_shortened_before_the_map_is_cut(
     full = _run_health(repo, {"MYCELIUM_SESSION_START_MAX_CHARS": "0"})
     full_ctx = full["hookSpecificOutput"]["additionalContext"]
     assert "SESSION HANDOFF PATH" in full_ctx
-    assert "KNOWLEDGE AUDIT:" in full_ctx
+    assert "KNOWLEDGE PROMOTION:" in full_ctx
     assert "KNOWLEDGE TRANSFER DUE" in full_ctx
     assert "KNOWLEDGE MAP" in full_ctx
     assert len(full_ctx) > 6000
@@ -282,7 +282,7 @@ def test_advisory_blocks_are_shortened_before_the_map_is_cut(
     # the handoff goes. The audit's notice can be shortened too: the audit
     # already ran, so no step of it lives in the text (and a notice that is
     # not carried whole stays pending for the next start).
-    assert "KNOWLEDGE AUDIT:" in ctx
+    assert "KNOWLEDGE PROMOTION:" in ctx
     assert "KNOWLEDGE TRANSFER DUE" in ctx
     assert "last-session.md" in ctx
 
@@ -298,7 +298,7 @@ def test_compaction_with_audit_due_keeps_the_map_under_a_small_cap(
 
     full = _run_health(repo, {"MYCELIUM_SESSION_START_MAX_CHARS": "0"}, source="compact")
     full_ctx = full["hookSpecificOutput"]["additionalContext"]
-    assert "KNOWLEDGE AUDIT:" in full_ctx
+    assert "KNOWLEDGE PROMOTION:" in full_ctx
     _make_audit_due(fake_home, repo)  # the start above showed and removed the notice
     assert "KNOWLEDGE MAP (re-injected after compaction" in full_ctx
 
@@ -312,7 +312,7 @@ def test_compaction_with_audit_due_keeps_the_map_under_a_small_cap(
     ctx = out["hookSpecificOutput"]["additionalContext"]
     assert len(ctx) <= cap < len(full_ctx)
     assert "KNOWLEDGE MAP (re-injected after compaction" in ctx
-    assert "KNOWLEDGE AUDIT:" in ctx
+    assert "KNOWLEDGE PROMOTION:" in ctx
 
 
 def test_log_trim_keeps_rows_that_contain_a_literal_backslash_n() -> None:

@@ -544,13 +544,23 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
   budgeter can shorten or drop an advisory after the notice was built, so
   any "already offered" state is recorded after `mycelium_emit_context`,
   and only when the final context carries the offer. The budgeter cuts the
-  longest advisory to its first sentence, so make that sentence the whole
-  offer (what, optional, not part of the current task, where); then a cut
-  offer is still an offer, and recording it does not hide anything. Its
+  longest advisory to its first sentence (it splits at the first `. `), so
+  make that sentence the whole offer or instruction (what, whether it is
+  optional, where or with which command); then a cut one still works, and
+  recording it does not hide anything. Keep `. ` (as in "e.g. ") out of
+  that sentence before its end. Its
   last resort keeps the head of the context and can clip even that, so
   count a notice as shown by its opening, or a tight cap repeats the same
   clipped line at every start. Prefer
   no offered-state at all (a daily repeat) when that is good enough.
+- **Check what an automatic agent step really does before demoting it.**
+  Turning a hook's "do this in a background subagent" into an optional
+  offer can quietly end the behaviour: an offer the agent may skip is
+  mostly skipped. Before such a change, look at the evidence that the step
+  ran (for the knowledge audit, the store's `.audit-log.md`, which showed
+  daily promotions) and dry-run the new code on a copy of the real store.
+  Narrow the instruction instead (do the deterministic part in code, hand
+  the agent the list and the command) unless the user decides otherwise.
 - **A new hook registration is not an upgrade.** A plugin update does not
   rewrite an existing repository's `.claude/settings.local.json`, so a
   behaviour that needs a new Claude registration never reaches existing

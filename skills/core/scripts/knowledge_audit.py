@@ -9,7 +9,8 @@ missing store (or one that is not a directory) gets a notice naming
 stamp is a day old. The notice goes to ``--notice-file``, which the
 repository's next start shows. It used to ask the agent to
 dispatch a background subagent for all of it; only "is this learning
-transferable?" needs judgment, so the rest happens here:
+transferable?" needs judgment, so the rest happens here, and the notice
+gives that subagent the candidate list and the writer's command:
 
 1. Promotion candidates: learnings dated in the last ``--days`` days, in every
    `.living/learnings.md` under ``--scan-root``, whose title is not yet in the
@@ -21,10 +22,16 @@ transferable?" needs judgment, so the rest happens here:
 3. INDEX: when the store has an `INDEX.md`, its per-domain entry counts are
    rewritten between sentinels (an older hand-made counts table is replaced);
    the rest of the file is kept. A store without one gets none.
-4. The stamp: `<epoch> daily-audit`, written last and atomically.
+4. The audit log: one `### [date] Daily audit` entry in `.audit-log.md`
+   (the format the subagent used to write) with the candidates found, the
+   stale count and what happened to INDEX. The stale count is in the notice
+   only when it rose since the last recorded audit.
+5. The stamp: `<epoch> daily-audit`, written last and atomically.
 
-Nothing is recorded as offered: a candidate the agent did not promote comes
-back with the next day's audit.
+Promotion stays automatic: the notice is an instruction to promote, in a
+background subagent, each listed candidate that applies beyond its project
+with `record_living_entry.py global`. Nothing is recorded as offered: a
+candidate that was not promoted comes back with the next day's audit.
 
 Everything from the due check to the stamp runs under the store's global
 write lock, the one the checked writer and triage hold, so two sessions
@@ -82,7 +89,13 @@ SKIP_DIRS = frozenset({
 })
 MAX_DEPTH = 4
 MAX_DIRS = 4000
-SHOWN_TITLES = 5
+FIRST_CANDIDATES = 3
+SHOWN_CANDIDATES = 10
+AUDIT_LOG = ".audit-log.md"
+AUDIT_LOG_HEADER = "# Knowledge Audit Log\n"
+# The stale count of a recorded audit, as this script and the subagent before
+# it wrote it: "**Result:** 6 promotions; 101 stale entries flagged ...".
+STALE_IN_LOG_RE = re.compile(r"^\*\*Result:\*\*.*?\b(\d+) stale entr", re.M)
 DUE_SECONDS = 24 * 3600
 FUTURE_SKEW_SECONDS = 300
 LOCK_WAIT_SECONDS = 1.0
@@ -262,42 +275,99 @@ def write_stamp(knowledge_dir: Path, now: int) -> None:
 
 def _display(path: Path, scan_root: Path) -> str:
     try:
-        return str(path.relative_to(scan_root))
+        return str(path.relative_to(scan_root)) or "."
     except ValueError:
         return str(path)
 
 
+def promotion(candidates: list[tuple[str, str, Path, str]], days: int,
+              scan_root: Path) -> str:
+    """The instruction to promote. The SessionStart budgeter may cut an
+    advisory to its first sentence, so that sentence is the whole instruction
+    with the first FIRST_CANDIDATES candidates (no ". " before its end; a
+    title holding one is cut there, quote unclosed). The next sentence lists
+    more, up to SHOWN_CANDIDATES in all. A candidate cut or left out is not
+    promoted today and comes back with the next daily audit."""
+    def items(part: list[tuple[str, str, Path, str]]) -> str:
+        return "; ".join(f'"{title}" ({_display(path.parent.parent, scan_root)})'
+                         for _when, title, path, _key in part)
+
+    n = len(candidates)
+    noun, verb = ("learning", "is") if n == 1 else ("learnings", "are")
+    first = candidates[:FIRST_CANDIDATES]
+    more = candidates[FIRST_CANDIDATES:SHOWN_CANDIDATES]
+    rest = n - len(first) - len(more)
+    record = shlex.quote(str(Path(__file__).resolve().parent / "record_living_entry.py"))
+    text = (
+        f"KNOWLEDGE PROMOTION: {n} {noun} from the last {days} days {verb} not in the "
+        f"global knowledge store, and promoting them needs no user input: start a "
+        f"background subagent if your host has one (otherwise do it after the current "
+        f"task's work, without interrupting it) that, for each candidate listed here "
+        f"that applies beyond its project, runs python3 {record} global --source-root "
+        f"{shlex.quote(str(scan_root))}/<the directory given with it> --domain "
+        f"<the store domain it fits> --title <its exact title> --what <the pattern> "
+        f"--evidence <what showed it, said generically> --when-useful <when it applies> "
+        f"--promoted-by 'backfill by mycelium' (if the writer refuses a path, URL or "
+        f"project name, generalize that text and rerun), and skips the ones specific to "
+        f"their project; a candidate not promoted today comes back with the next daily "
+        f"audit; candidates, each with the directory holding its .living/: "
+        f"{items(first)}."
+    )
+    if more:
+        text += f" More candidates: {items(more)}"
+        text += f"; the other {rest} come back with the next daily audit." if rest else "."
+    return text
+
+
 def notice(candidates: list[tuple[str, str, Path, str]], stale: int, days: int,
-           stale_days: int, scan_root: Path) -> str:
+           stale_days: int, scan_root: Path, previous_stale: int | None = None) -> str:
     parts: list[str] = []
     if candidates:
-        n = len(candidates)
-        noun = "learning" if n == 1 else "learnings"
-        verb = "is" if n == 1 else "are"
-        shown = "; ".join(
-            f'"{title}" ({_display(path, scan_root)})'
-            for _when, title, path, _key in candidates[:SHOWN_TITLES]
-        )
-        more = f"; and {n - SHOWN_TITLES} more" if n > SHOWN_TITLES else ""
-        # The first sentence is the whole offer: the SessionStart budgeter
-        # may cut the notice to it.
-        parts.append(
-            f"KNOWLEDGE AUDIT: {n} {noun} from the last {days} days {verb} not in the "
-            f"global knowledge store; promoting the ones that apply beyond their project "
-            f"is optional and not part of the current task (the core skill's crystallize "
-            f"mode, /mycelium:core or $mycelium:core). Mycelium ran the rest of the "
-            f"daily audit itself. "
-            f"Candidates: {shown}{more}."
-        )
-    if stale:
+        parts.append(promotion(candidates, days, scan_root))
+    # Most stores keep a steady number of old entries; say so only when it rose.
+    if stale and (previous_stale is None or stale > previous_stale):
         lead = "" if parts else "KNOWLEDGE AUDIT: "
         entry = "entry was" if stale == 1 else "entries were"
+        before = ("none recorded before" if previous_stale is None
+                  else f"up from {previous_stale} at the last recorded audit")
         parts.append(
             f"{lead}{stale} global knowledge {entry} last validated over {stale_days} "
-            f"days ago and may be out of date; reviewing them is optional and not part "
-            f"of the current task."
+            f"days ago ({before}) and may be out of date; reviewing them is optional and "
+            f"not part of the current task."
         )
     return " ".join(parts)
+
+
+def read_audit_log(knowledge_dir: Path) -> str | None:
+    """The audit log's text: "" when there is none yet, None when it is not a
+    regular file (left alone, never written through)."""
+    log = knowledge_dir / AUDIT_LOG
+    if not os.path.lexists(log):
+        return ""
+    if log.is_symlink() or not log.is_file():
+        return None
+    return log.read_text(encoding="utf-8", errors="replace")
+
+
+def previous_stale_count(log_text: str | None) -> int | None:
+    found = STALE_IN_LOG_RE.findall(log_text or "")
+    return int(found[-1]) if found else None
+
+
+def _count(n: int, one: str, many: str) -> str:
+    return f"{n} {one if n == 1 else many}"
+
+
+def audit_log_entry(today: date, days: int, cutoff: date, found: int, stale: int,
+                    index_status: str) -> str:
+    return (
+        f"### [{today.isoformat()}] Daily audit\n"
+        f"**Action:** knowledge_audit.py listed learnings from the last {days} days not in "
+        f"the store, for the next session start's promotion subagent; staleness scan "
+        f"(cutoff < {cutoff.isoformat()})\n"
+        f"**Result:** {_count(found, 'promotion candidate', 'promotion candidates')}; "
+        f"{_count(stale, 'stale entry', 'stale entries')}; {index_status}\n"
+    )
 
 
 def store_notice(knowledge_dir: Path) -> str:
@@ -344,7 +414,9 @@ def audit(knowledge_dir: Path, scan_root: Path, days: int, stale_days: int,
                              deadline=deadline)
         if scan_root.is_dir() else []
     )
-    stale = stale_entries(entries, today - timedelta(days=stale_days))
+    stale_cutoff = today - timedelta(days=stale_days)
+    stale = stale_entries(entries, stale_cutoff)
+    log_text = read_audit_log(knowledge_dir)
     _check(deadline)
 
     index = knowledge_dir / "INDEX.md"
@@ -352,12 +424,21 @@ def audit(knowledge_dir: Path, scan_root: Path, days: int, stale_days: int,
     if index.is_file() and not index.is_symlink():
         index_text = index.read_text(encoding="utf-8")
 
-    line = notice(found, len(stale), days, stale_days, scan_root)
+    line = notice(found, len(stale), days, stale_days, scan_root,
+                  previous_stale_count(log_text))
     emit(line, notice_file)
+    index_status = "no INDEX.md present"
     if index_text is not None:
         updated = render_index(index_text, entries)
+        index_status = "INDEX.md counts unchanged"
         if updated != index_text:
             atomic_write_text(index, updated, root=knowledge_dir.parent)
+            index_status = "INDEX.md counts rewritten"
+    if log_text is not None:
+        entry = audit_log_entry(today, days, stale_cutoff, len(found), len(stale), index_status)
+        base = log_text.rstrip("\n") if log_text.strip() else AUDIT_LOG_HEADER.rstrip("\n")
+        atomic_write_text(knowledge_dir / AUDIT_LOG, f"{base}\n\n{entry}",
+                          root=knowledge_dir.parent)
     write_stamp(knowledge_dir, now)
     return 0
 

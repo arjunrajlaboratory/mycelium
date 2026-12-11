@@ -5,8 +5,10 @@ It used to tell the agent to "Dispatch a background capable subagent
 transfer, "silently alongside your current task", and to create a missing
 store "silently as a background task". The deterministic parts (creating the
 store, finding promotion candidates by exact title, staleness, INDEX counts,
-the stamp) now run in code; the agent gets a short notice of what is due and
-the command that does it, and decides whether and when it fits.
+the stamp, the audit log) now run in code. Promotion stays automatic: the
+agent gets the candidate list and the writer's command, to run in a
+background subagent for the ones that apply beyond their project; the
+transfer stays an optional offer.
 
 SessionStart never waits on the audit: it emits its context, then launches
 the audit in its own session. The audit leaves its notice for the
@@ -19,6 +21,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -33,6 +36,10 @@ HERE = Path(__file__).resolve().parent
 HEALTH = HERE.parent / "hooks" / "mycelium-health.sh"
 AUDIT = HERE / "knowledge_audit.py"
 DELEGATION = ("Dispatch", "subagent", "silently", "max_turns", "background", "Do not block")
+# Promotion stays automatic: the instruction names a background subagent, but
+# none of the old directive's pressure words.
+BOOSTERS = ("silently", "max_turns", "Do not block", "MANDATORY", "IMPORTANT", "optional")
+RECORD = HERE / "record_living_entry.py"
 TODAY = date.today()
 
 
@@ -93,7 +100,7 @@ def _audited(repo: Path, home: Path, host: str = "claude", **env_extra: str) -> 
     """Two starts: the first runs the due audit after its context is out and
     must not show its notice; the second shows what the audit found."""
     first, _ = _health(repo, home, host, **env_extra)
-    assert "KNOWLEDGE AUDIT" not in first
+    assert "KNOWLEDGE AUDIT" not in first and "KNOWLEDGE PROMOTION" not in first
     context, _ = _health(repo, home, host, **env_extra)
     return context
 
@@ -123,22 +130,99 @@ def test_due_audit_runs_in_code_and_lists_unpromoted_recent_titles(tmp_path, hom
     context = _audited(repo, home)
 
     assert _stamp_is_fresh(stamp)
-    audit = context[context.index("KNOWLEDGE AUDIT:"):].split("\n\n")[0]
+    audit = context[context.index("KNOWLEDGE PROMOTION:"):].split("\n\n")[0]
     assert "2 learnings" in audit
-    assert '"Pandas merge drops NaN keys" (.living/learnings.md)' in audit
-    assert '"Subproject lesson" (sub/.living/learnings.md)' in audit
+    assert '"Pandas merge drops NaN keys" (.)' in audit
+    assert '"Subproject lesson" (sub)' in audit
     for absent in ("Already promoted lesson", "An old lesson", "Fenced example heading"):
         assert absent not in audit
-    assert "/mycelium:core" in audit and "crystallize" in audit
-    assert "optional" in audit
-    for word in DELEGATION:
-        assert word not in audit, word
+    _promotion(audit, repo)
 
     # Shown once: the emitted context carried it, so it is gone; and the
     # audit is not due again the same day.
     assert _notice_files(repo) == []
     context, _ = _health(repo, home)
-    assert "KNOWLEDGE AUDIT" not in context
+    assert "KNOWLEDGE AUDIT" not in context and "KNOWLEDGE PROMOTION" not in context
+
+
+def _promotion(text: str, scan_root: Path) -> None:
+    """An instruction a subagent can carry out from the text alone."""
+    for part in ("background subagent", "if your host has one",
+                 "after the current task's work, without interrupting it",
+                 f"python3 {RECORD} global", f"--source-root {scan_root}/",
+                 "--domain", "--title", "--what", "--evidence", "--when-useful",
+                 "--promoted-by 'backfill by mycelium'", "applies beyond its project",
+                 "needs no user input"):
+        assert part in text, (part, text)
+    for word in BOOSTERS:
+        assert word not in text, word
+
+
+def test_promotion_lists_ten_candidates_and_leaves_the_rest_for_the_next_audit(tmp_path, home):
+    _stamp(home, 48)
+    titles = [f"Lesson number {i:02d}" for i in range(12)]
+    repo = _repo(tmp_path / "repo", "# Learnings\n" + "".join(
+        _learning(_days_ago(1), t) for t in titles))
+    context = _audited(repo, home)
+    line = context[context.index("KNOWLEDGE PROMOTION:"):].split("\n\n")[0]
+    assert "12 learnings" in line
+    assert sum(f'"{t}"' in line for t in titles) == 10
+    assert "the other 2 come back with the next daily audit" in line
+    assert "and 2 more" not in line
+    _promotion(line, repo)
+
+
+def _audit_log(home: Path) -> str:
+    return (_store(home) / ".audit-log.md").read_text()
+
+
+def test_each_completed_audit_appends_an_entry_to_the_audit_log(tmp_path, home):
+    _stamp(home, 48)
+    old = "# Knowledge Audit Log\n\n---\n\n### [2026-12-01] Daily audit\n**Action:** a\n**Result:** 3 promotions; 7 stale entries flagged\n"
+    (_store(home) / ".audit-log.md").write_text(old)
+    (_store(home) / "INDEX.md").write_text("# Index\n")
+    (_store(home) / "debugging-patterns.md").write_text(
+        f"# D\n\n### [2025-01-01] Old check\n\n**What:** x\n**Last validated:** {_days_ago(200)}\n")
+    repo = _repo(tmp_path / "repo", "# Learnings\n" + _learning(_days_ago(1), "First lesson"))
+    _health(repo, home)
+    log = _audit_log(home)
+    assert log.startswith(old)
+    entry = log[len(old):].strip().splitlines()
+    assert re.fullmatch(r"### \[\d{4}-\d{2}-\d{2}\] Daily audit", entry[0]), entry
+    assert entry[1].startswith("**Action:** ")
+    result = entry[2]
+    assert result.startswith("**Result:** ")
+    assert "1 promotion candidate" in result and "1 stale entry" in result
+    assert "INDEX.md counts rewritten" in result
+    # Not due again: nothing more is recorded.
+    _health(repo, home)
+    assert _audit_log(home) == log
+
+
+def test_audit_log_is_created_and_names_a_missing_index(tmp_path, home):
+    _stamp(home, 48)
+    _health(_repo(tmp_path / "repo"), home)
+    log = _audit_log(home)
+    assert log.startswith("# Knowledge Audit Log")
+    assert log.count("] Daily audit") == 1
+    assert "0 promotion candidates" in log and "0 stale entries" in log
+    assert "no INDEX.md present" in log
+
+
+@pytest.mark.parametrize("previous, shown", [
+    (None, True), ("0 stale entries", True), ("1 stale entry", False),
+    ("105 stale entries flagged across 15 domain files", False)])
+def test_stale_count_is_mentioned_only_when_it_rose(tmp_path, home, previous, shown):
+    _stamp(home, 48)
+    if previous is not None:
+        (_store(home) / ".audit-log.md").write_text(
+            "# Knowledge Audit Log\n\n### [2026-12-01] Daily audit\n**Action:** a\n"
+            f"**Result:** 2 promotions; {previous}; no INDEX.md present\n")
+    (_store(home) / "debugging-patterns.md").write_text(
+        f"# D\n\n### [2025-01-01] Old check\n\n**What:** x\n**Last validated:** {_days_ago(200)}\n")
+    context = _audited(_repo(tmp_path / "repo"), home)
+    assert ("last validated over 90 days ago" in context) == shown
+    assert "1 stale entry" in _audit_log(home).split("] Daily audit")[-1]
 
 
 def test_due_audit_with_nothing_to_review_says_nothing_but_stamps(tmp_path, home):
@@ -337,6 +421,7 @@ def test_audit_rechecks_the_stamp_itself(tmp_path):
 
 
 def test_audit_skips_while_another_writer_holds_the_store_lock(tmp_path):
+    # Skipped under a held lock: no stamp, and no audit-log entry either.
     sys.path.insert(0, str(HERE))
     import federated_recall as fr
     from mycelium_locks import durable_path_lock
@@ -348,9 +433,11 @@ def test_audit_skips_while_another_writer_holds_the_store_lock(tmp_path):
         res = _cli(store, repo)
     assert res.returncode == 3 and res.stdout == "", res.stdout + res.stderr
     assert not (store / ".last-audit").exists()
+    assert not (store / ".audit-log.md").exists()
     res = _cli(store, repo)
     assert res.returncode == 0 and '"A lesson"' in res.stdout
     assert _stamp_is_fresh(store / ".last-audit")
+    assert (store / ".audit-log.md").read_text().count("] Daily audit") == 1
 
 
 def test_audit_notice_survives_an_ascii_stdout(tmp_path):
@@ -535,9 +622,9 @@ def test_the_first_sentence_of_each_offer_is_the_whole_offer(tmp_path, home):
     _stamp(home, 48)
     repo = _repo(tmp_path / "repo", "# Learnings\n" + _learning(_days_ago(1), "First lesson"))
     context = _audited(repo, home)
-    cut = shorten(context[context.index("KNOWLEDGE AUDIT: "):].split("\n\n")[0])
-    _offer(cut)
-    assert "1 learning" in cut and "/mycelium:core" in cut
+    cut = shorten(context[context.index("KNOWLEDGE PROMOTION: "):].split("\n\n")[0])
+    _promotion(cut, repo)
+    assert "1 learning" in cut and '"First lesson"' in cut
     _stamp(home, 1)
     meta = _repo(tmp_path / "meta")
     _repo(meta / "a")
@@ -555,10 +642,14 @@ def test_the_first_sentence_of_each_offer_is_the_whole_offer(tmp_path, home):
 
 def test_a_notice_shown_cut_is_acknowledged(tmp_path, home):
     # Long candidate titles make the audit notice the longest advisory, so a
-    # cap just under the full context cuts it first. Shown cut, it counts as
-    # shown: the next daily audit publishes again what is still relevant.
+    # cap just under the full context cuts it first, to its first sentence:
+    # the whole promotion instruction with the first three candidates. Shown
+    # cut, it counts as shown: the candidates not promoted come back with the
+    # next daily audit.
     _stamp(home, 48)
     titles = [f"Lesson {i} " + "about a long pipeline gotcha " * 4 for i in range(5)]
+    (_store(home) / "debugging-patterns.md").write_text(
+        f"# D\n\n### [2025-01-01] Old check\n\n**What:** x\n**Last validated:** {_days_ago(200)}\n")
     repo = _repo(tmp_path / "repo", "# Learnings\n" + "".join(
         _learning(_days_ago(1), t.strip()) for t in titles))
     _health(repo, home)
@@ -568,12 +659,14 @@ def test_a_notice_shown_cut_is_acknowledged(tmp_path, home):
     notice.write_text(saved)
     cap = str(len(full) - 30)
     context, _ = _health(repo, home, MYCELIUM_SESSION_START_MAX_CHARS=cap)
-    line = context[context.index("KNOWLEDGE AUDIT: "):].split("\n\n")[0]
-    assert "details omitted" in line
-    _offer(line)
+    line = context[context.index("KNOWLEDGE PROMOTION: "):].split("\n\n")[0]
+    assert "details omitted" in line and "More candidates" not in line
+    _promotion(line, repo)
+    assert [f'"{t.strip()}"' in line for t in titles] == [True] * 3 + [False] * 2
+    assert "a candidate not promoted today comes back with the next daily audit" in line
     assert _notice_files(repo) == []
     context, _ = _health(repo, home, MYCELIUM_SESSION_START_MAX_CHARS=cap)
-    assert "KNOWLEDGE AUDIT" not in context
+    assert "KNOWLEDGE PROMOTION" not in context
 
 
 @pytest.mark.parametrize("cap", ["500", "700", "900", "1300"])
@@ -587,7 +680,7 @@ def test_a_notice_is_acknowledged_whenever_its_opening_was_shown(tmp_path, home,
     _health(repo, home)
     assert len(_notice_files(repo)) == 1
     context, _ = _health(repo, home, MYCELIUM_SESSION_START_MAX_CHARS=cap)
-    assert (_notice_files(repo) == []) == ("KNOWLEDGE AUDIT: " in context)
+    assert (_notice_files(repo) == []) == ("KNOWLEDGE PROMOTION: " in context)
 
 
 def test_sessionstart_reads_nothing_from_the_global_store(tmp_path, home):

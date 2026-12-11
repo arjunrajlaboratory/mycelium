@@ -730,9 +730,11 @@ MESSAGES="${LIVING_SKIP_NOTE}${MESSAGES}"
 # it at every start in its own session after the context is emitted (end of
 # the hook). It leaves its notice (a missing store, what the audit found, or
 # why it failed) in this repository's private shared state; the next start
-# shows it and, once the emitted context carried its opening, removes it. The agent is
-# never asked to dispatch a subagent or to work silently alongside the
-# user's task.
+# shows it and, once the emitted context carried its opening, removes it.
+# Promotion stays automatic: a notice with candidates is an instruction to
+# promote them in a background subagent (or after the task's work), with the
+# candidate list and the writer's command; only "does this apply beyond its
+# project?" is left to judgment.
 KNOWLEDGE_DIR=$(mycelium_knowledge_dir)
 _AUDIT_NOTICE_FILE=""
 _AUDIT_NOTICE_SHOWN=""
@@ -745,7 +747,7 @@ if [[ -n "$_AUDIT_NOTICE_FILE" && -f "$_AUDIT_NOTICE_FILE" && ! -L "$_AUDIT_NOTI
   && -O "$_AUDIT_NOTICE_FILE" ]]; then
   _AUDIT_NOTICE_SHOWN=$(head -c 4000 "$_AUDIT_NOTICE_FILE" 2>/dev/null) || _AUDIT_NOTICE_SHOWN=""
   case "$_AUDIT_NOTICE_SHOWN" in
-    "KNOWLEDGE AUDIT: "* | "KNOWLEDGE STORE MISSING: "*)
+    "KNOWLEDGE PROMOTION: "* | "KNOWLEDGE AUDIT: "* | "KNOWLEDGE STORE MISSING: "*)
       _ADVISORY_AT=${#MESSAGES}
       MESSAGES="${MESSAGES}${_AUDIT_NOTICE_SHOWN}${MYCELIUM_NL}${MYCELIUM_NL}"
       note_advisory "$_ADVISORY_AT"
@@ -1068,13 +1070,15 @@ if [ -n "$MESSAGES" ] || [ -n "$SYSTEM_MESSAGE" ]; then
   fi
 fi
 
-# An offer counts as made once the emitted context carried it. An audit
-# notice's first sentence is the whole offer, so the budgeter's first-sentence
-# cut keeps it; its last resort keeps the head of the context and can clip a
-# notice further. Either way the notice was shown, so it counts as shown once
-# its opening made it in (a clipped line never repeats at every start). It is
-# removed only if no newer audit replaced it meanwhile, and the next daily
-# audit publishes again what is still relevant. The transfer offer is one
+# A notice counts as shown once the emitted context carried it. An audit
+# notice's first sentence is a whole instruction (promotion: the command and
+# the first candidates), so the budgeter's first-sentence cut keeps it; its
+# last resort keeps the head of the context and can clip a notice further.
+# Either way the notice was shown, so it counts as shown once its opening
+# made it in (a clipped line never repeats at every start). It is removed
+# only if no newer audit replaced it meanwhile, and the next daily audit
+# publishes again what is still relevant (a candidate not promoted is listed
+# again). The transfer offer is one
 # sentence, recorded only when the context carried all of it.
 if [[ "$_EMITTED" == true && -n "$_AUDIT_NOTICE_SHOWN" \
   && "$MESSAGES" == *"${_AUDIT_NOTICE_SHOWN:0:60}"* ]] \
