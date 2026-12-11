@@ -568,7 +568,7 @@ def _collect_scoped(repo: Path, baseline: dict, scope: tuple[str, ...]) -> list[
     return sfc.collect_changes(repo, baseline, scope_roots=scope)
 
 
-def test_only_real_notes_folders_pass_the_scope(tmp_path: Path) -> None:
+def test_notes_folders_in_any_spelling_pass_the_scope(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     baseline = sfc.build_snapshot(repo)
     (repo / "other" / "x").mkdir()
@@ -576,7 +576,10 @@ def test_only_real_notes_folders_pass_the_scope(tmp_path: Path) -> None:
     (repo / "other" / "y" / ".Living").mkdir(parents=True)
     (repo / "other" / "y" / ".Living" / "n.md").write_text("n\n")
     _append(repo / "other" / ".living" / "learnings.md")
-    assert _collect_scoped(repo, baseline, ("sub",)) == ["other/.living/learnings.md"]
+    # A notes folder in another spelling counts (it may be the notes folder
+    # on a case-insensitive volume); a file named ``.living`` does not.
+    assert _collect_scoped(repo, baseline, ("sub",)) == [
+        "other/.living/learnings.md", "other/y/.Living/n.md"]
 
 
 def test_a_capped_folder_holding_an_accepted_notes_folder_is_seen(
