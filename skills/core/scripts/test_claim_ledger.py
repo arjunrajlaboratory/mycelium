@@ -4514,3 +4514,87 @@ def test_codex_r3_pr2_positive_proof_scope_embedded_tables_fallback_legacy_and_s
     plan8 = cl.plan_review(ledger8, repo8, analysis_dir="analysis/demo")
     assert plan8["dirty_claims"] == ["C3"]
     assert plan8["recommended_dispatch"] == "subagents"
+
+    # 9. Scoped review_snapshot pins non_prose_hashes: changing a separate ## Results table AFTER
+    #    plan-review --write must prevent scoped clearing and independent coverage recording.
+    repo9, ledger9 = _basic_repo(tmp_path / "r5_mid_review_table")
+    ledger9.accept_assumption("C2", "a1", accepted_by="Dr. Ada Lovelace")
+    rep9 = repo9 / "analysis" / "demo" / "REPORT.md"
+    rep9.write_text(
+        rep9.read_text(encoding="utf-8").replace(
+            "## Conclusions\n",
+            "## Results\n\n| Term | p |\n| --- | --- |\n| Site | 0.01 |\n\n## Conclusions\n",
+        ),
+        encoding="utf-8",
+    )
+    cl.save_ledger(ledger9, repo9 / ".living" / "claims.json", repo9)
+    # First clear C1 and C2 cleanly so C3's only blocker on the next ingest is table staleness.
+    snap9_init = cl.evaluate_ledger(ledger9, repo9).full_snapshot_hash
+    rev9_c12 = _write(
+        repo9 / ".living" / "outputs" / "reviews" / "r9_c12.md",
+        _valid_review(
+            snapshot=snap9_init,
+            scope="analysis directory `analysis/demo`; focus: C1, C2",
+            subagents_run="7 specialists in 5 sub-agents (scoped review)",
+            findings_body="No findings.\n",
+        ),
+    )
+    cl.ingest_review(ledger9, rev9_c12, repo9, clear_claims=["C1", "C2"])
+    cl.save_ledger(ledger9, repo9 / ".living" / "claims.json", repo9)
+    assert cl.main(["plan-review", "--repo", str(repo9), "--analysis-dir", "analysis/demo", "--write"]) == 0
+    ledger9 = cl.load_ledger(repo9 / ".living" / "claims.json", repo9)
+    snap9 = cl.evaluate_ledger(ledger9, repo9).full_snapshot_hash
+    # Mutate ## Results table AFTER snapshot was taken (C3's own section untouched).
+    rep9.write_text(rep9.read_text(encoding="utf-8").replace("0.01", "0.99"), encoding="utf-8")
+    rev9 = _write(
+        repo9 / ".living" / "outputs" / "reviews" / "r9_stale_tbl.md",
+        _valid_review(
+            snapshot=snap9,
+            scope="analysis directory `analysis/demo`; focus: C3; cleared: C1, C2",
+            subagents_run="7 specialists in 5 sub-agents (scoped review)",
+            findings_body="No findings.\n",
+        ),
+    )
+    res9 = cl.ingest_review(ledger9, rev9, repo9, clear_claims=["C3"])
+    assert "C3" not in res9["cleared_claims"]
+    assert any(
+        sk["claim_id"] == "C3" and "stale_review:non_prose_changed_since_snapshot" in sk["reason"]
+        for sk in res9["clear_skipped"]
+    ), res9["clear_skipped"]
+    assert cl.plan_review(ledger9, repo9, analysis_dir="analysis/demo")["recommended_dispatch"] == "subagents"
+
+    # 10. Scoped review that skips an applicable specialist (e.g. results-and-claims timeout)
+    #     must NOT grant independent coverage credit for future verification_re_review shortcuts.
+    repo10, ledger10 = _basic_repo(tmp_path / "r5_skipped_specialist")
+    ledger10.accept_assumption("C2", "a1", accepted_by="Dr. Ada Lovelace")
+    snap10 = cl.evaluate_ledger(ledger10, repo10).full_snapshot_hash
+    rev10_c12 = _write(
+        repo10 / ".living" / "outputs" / "reviews" / "r10_c12.md",
+        _valid_review(
+            snapshot=snap10,
+            scope="analysis directory `analysis/demo`; focus: C1, C2",
+            subagents_run="7 specialists in 5 sub-agents (scoped review)",
+            findings_body="No findings.\n",
+        ),
+    )
+    cl.ingest_review(ledger10, rev10_c12, repo10, clear_claims=["C1", "C2"])
+    rev10_skip = _write(
+        repo10 / ".living" / "outputs" / "reviews" / "r10_skip.md",
+        _valid_review(
+            snapshot=cl.evaluate_ledger(ledger10, repo10).full_snapshot_hash,
+            scope="analysis directory `analysis/demo`; focus: C3; cleared: C1, C2",
+            subagents_run="6 specialists in 4 sub-agents (scoped review; results-and-claims skipped: timeout)",
+            findings_body="No findings.\n",
+        ),
+    )
+    res10 = cl.ingest_review(ledger10, rev10_skip, repo10, clear_claims=["C3"])
+    assert ledger10.ingested_reviews[res10["review_hash"]]["dispatched_subagents"] is False
+    rep10 = repo10 / "analysis" / "demo" / "REPORT.md"
+    rep10.write_text(
+        rep10.read_text(encoding="utf-8").replace(
+            "Site effect survives adjustment for age and panel.",
+            "Site effect survives adjustment for age and gene panel.",
+        ),
+        encoding="utf-8",
+    )
+    assert cl.plan_review(ledger10, repo10, analysis_dir="analysis/demo")["recommended_dispatch"] == "subagents"

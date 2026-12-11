@@ -3830,9 +3830,48 @@ class _ReviewReportMeta:
     empirical_finding_count: int = 0
 
 
-def _header_dispatched_subagents(header: str | None) -> bool:
-    """Return True iff *header* affirmatively records independent sub-agent dispatch with no in-line fallback."""
-    if not header:
+def _check_specialist_coverage(meta: _ReviewReportMeta) -> str | None:
+    """Validate specialist count and skip rules shared by full-review eligibility and dispatch proof."""
+    if not meta.subagents_run:
+        return (
+            "incomplete_full_review:missing_subagents_header "
+            "(report header must declare '**Sub-agents run**: <N> specialists ...' to record --full)"
+        )
+    bio_na = bool(_DOC_BIO_NA_SKIP_RE.search(meta.subagents_run))
+    emp_na = meta.empirical_finding_count == 0 and bool(_DOC_EMP_NA_SKIP_RE.search(meta.subagents_run))
+    stripped_skips = _ZERO_SKIP_PHRASE_RE.sub("", meta.subagents_run)
+    stripped_skips = _DOC_BIO_NA_SKIP_RE.sub("", stripped_skips)
+    if emp_na:
+        stripped_skips = _DOC_EMP_NA_SKIP_RE.sub("", stripped_skips)
+    if _ANY_SKIP_RE.search(stripped_skips):
+        return (
+            "incomplete_full_review:specialists_skipped "
+            "(report header records skipped applicable specialist(s); rerun without --full)"
+        )
+    required = 7 if (meta.has_empirical_category and not emp_na) else 6
+    if bio_na:
+        required -= 1
+    m_cnt = _SPECIALIST_COUNT_RE.search(meta.subagents_run)
+    if not m_cnt:
+        return (
+            f"incomplete_full_review:unverified_specialist_coverage "
+            f"(header does not start with '<N> specialists' covering all {required} applicable specialists; "
+            "rerun without --full for targeted re-reviews)"
+        )
+    ran = int(m_cnt.group(1))
+    if ran < required:
+        return (
+            f"incomplete_full_review:insufficient_specialists "
+            f"({ran} < {required}; full pass requires all {required} applicable specialists)"
+        )
+    return None
+
+
+def _header_dispatched_subagents(meta: _ReviewReportMeta) -> bool:
+    """Return True iff *meta* affirmatively records full applicable specialist coverage in
+    independent sub-agents with no in-line fallback."""
+    header = meta.subagents_run
+    if not header or _check_specialist_coverage(meta) is not None:
         return False
     stripped_skips = _ZERO_SKIP_PHRASE_RE.sub("", header)
     m_disp = _SUBAGENT_DISPATCH_COUNT_RE.search(stripped_skips)
@@ -3929,33 +3968,10 @@ def _check_full_review_eligibility(
             "(full pass requires independent sub-agents unless the report explicitly records "
             "that sub-agents are unavailable on this host; rerun ingest-review without --full)"
         )
-    bio_na = bool(_DOC_BIO_NA_SKIP_RE.search(meta.subagents_run))
-    emp_na = meta.empirical_finding_count == 0 and bool(_DOC_EMP_NA_SKIP_RE.search(meta.subagents_run))
+    spec_err = _check_specialist_coverage(meta)
+    if spec_err is not None:
+        return spec_err
     stripped_skips = _ZERO_SKIP_PHRASE_RE.sub("", meta.subagents_run)
-    stripped_skips = _DOC_BIO_NA_SKIP_RE.sub("", stripped_skips)
-    if emp_na:
-        stripped_skips = _DOC_EMP_NA_SKIP_RE.sub("", stripped_skips)
-    if _ANY_SKIP_RE.search(stripped_skips):
-        return (
-            "incomplete_full_review:specialists_skipped "
-            "(report header records skipped applicable specialist(s); rerun without --full)"
-        )
-    required = 7 if (meta.has_empirical_category and not emp_na) else 6
-    if bio_na:
-        required -= 1
-    m_cnt = _SPECIALIST_COUNT_RE.search(meta.subagents_run)
-    if not m_cnt:
-        return (
-            f"incomplete_full_review:unverified_specialist_coverage "
-            f"(header does not start with '<N> specialists' covering all {required} applicable specialists; "
-            "rerun without --full for targeted re-reviews)"
-        )
-    ran = int(m_cnt.group(1))
-    if ran < required:
-        return (
-            f"incomplete_full_review:insufficient_specialists "
-            f"({ran} < {required}; full pass requires all {required} applicable specialists)"
-        )
     if not unavailable_fallback:
         m_disp = _SUBAGENT_DISPATCH_COUNT_RE.search(stripped_skips)
         if not m_disp or int(m_disp.group(1)) <= 0:
@@ -4869,11 +4885,17 @@ def ingest_review(
                 return "stale_review:claim_missing_from_pinned_review"
             if pinned_evidence[cid] != cev.evidence_hash:
                 return "stale_review:evidence_changed_since_review_ingested"
+            pinned_np = prior_review.get("non_prose_hashes")
+            if isinstance(pinned_np, dict) and cid in pinned_np and pinned_np[cid] != cev.non_prose_hash:
+                return "stale_review:non_prose_changed_since_review_ingested"
         elif snap_id is not None:
             if plan_snap is not None:
                 snap_ev = plan_snap.get("evidence_hashes") or {}
                 if cid not in snap_ev or snap_ev[cid] != cev.evidence_hash:
                     return "stale_review:evidence_changed_since_snapshot" + mismatch_hint
+                snap_np = plan_snap.get("non_prose_hashes")
+                if isinstance(snap_np, dict) and cid in snap_np and snap_np[cid] != cev.non_prose_hash:
+                    return "stale_review:non_prose_changed_since_snapshot" + mismatch_hint
             elif snap_id not in (ev_cur.full_snapshot_hash, cev.evidence_hash):
                 return "stale_review:snapshot_mismatch" + mismatch_hint
         else:
@@ -5094,6 +5116,12 @@ def ingest_review(
         pinned_cids = (
             list(ev_final.topo_order) if full_recorded else sorted(verified_evidence.keys())
         )
+        plan_snap_np = (plan_snap.get("non_prose_hashes") or {}) if plan_snap is not None else {}
+        non_prose_verified = (
+            full_recorded
+            or (snap_id is not None and snap_id == ev_final.full_snapshot_hash)
+            or bool(plan_snap_np)
+        )
         pinned_rec: dict[str, Any] = {
             "report": rev_rel,
             "ingested_at": ts,
@@ -5102,12 +5130,17 @@ def ingest_review(
                 if full_recorded
                 else dict(verified_evidence)
             ),
-            "non_prose_hashes": {
-                cid: ev_final.claims[cid].non_prose_hash for cid in pinned_cids
-            },
-            "dispatched_subagents": _header_dispatched_subagents(report_meta.subagents_run),
+            "dispatched_subagents": _header_dispatched_subagents(report_meta),
             "covered_claims": sorted(covered_now),
         }
+        if non_prose_verified:
+            pinned_rec["non_prose_hashes"] = {
+                cid: ev_final.claims[cid].non_prose_hash
+                for cid in pinned_cids
+                if full_recorded
+                or (snap_id is not None and snap_id == ev_final.full_snapshot_hash)
+                or cid in plan_snap_np
+            }
         if full_recorded:
             pinned_rec["full_snapshot_hash"] = ev_final.full_snapshot_hash
         ledger.ingested_reviews[rev_hash] = pinned_rec
@@ -5307,6 +5340,7 @@ def _cmd_plan_review(args: argparse.Namespace) -> int:
             ledger.review_snapshots[ev.full_snapshot_hash] = {
                 "created_at": utc_now_iso(),
                 "evidence_hashes": {cid: ev.claims[cid].evidence_hash for cid in ev.topo_order},
+                "non_prose_hashes": {cid: ev.claims[cid].non_prose_hash for cid in ev.topo_order},
                 "full_snapshot_hash": ev.full_snapshot_hash,
             }
         return plan
