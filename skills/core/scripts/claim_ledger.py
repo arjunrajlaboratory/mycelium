@@ -3972,6 +3972,10 @@ def _mark_indented_code_lines(tagged_lines: Sequence[tuple[str, bool]]) -> set[i
             in_indented_code = True
             prev_blank_or_start = False
             continue
+        if stripped.startswith("#") or _THEMATIC_BREAK_RE.fullmatch(stripped):
+            prev_blank_or_start = True
+            active_list_col = None
+            continue
         m_list = _LIST_ITEM_RE.match(stripped)
         if m_list:
             active_list_col = indent + len(m_list.group(0))
@@ -4391,7 +4395,7 @@ def _parse_blocking_value(raw: str) -> str | None:
             token = m.group(1).lower()
             rest = m.group(2)
     if token in ("yes", "true", "epistemic", "blocking"):
-        return "epistemic" if _SNAPSHOT_REST_RE.fullmatch(rest) else None
+        return "epistemic" if (not rest or not re.match(r"[A-Za-z0-9_-]", rest)) else None
     if token in ("no", "false", "hygiene", "todo", "nonblocking", "non-blocking"):
         return "hygiene" if _TRAILING_PUNCT_RE.fullmatch(rest) else None
     return None

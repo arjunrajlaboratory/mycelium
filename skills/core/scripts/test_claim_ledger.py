@@ -4759,3 +4759,34 @@ def test_codex_r3_block_boundaries_indented_code_scope_strip_backtick_comma_and_
     sum14 = cl.ingest_review(ledger14, rev14, repo14, clear_claims=["C1"])
     assert "C1" not in sum14["cleared_claims"]
     assert cl.parse_review_report(rev14, repo14)[0].declared_kind == "epistemic"
+
+    # 14. Nested parentheses and wrapped rationale after '**Blocking:** yes' preserve blocking,
+    #     and 4-space indented code immediately after an ATX heading is ignored.
+    repo15, ledger15 = _basic_repo(tmp_path / "r7_nested_and_heading_code")
+    snap15 = cl.evaluate_ledger(ledger15, repo15).full_snapshot_hash
+    rev15 = _write(
+        repo15 / ".living" / "outputs" / "reviews" / "r7.md",
+        _valid_review(
+            snapshot=snap15,
+            findings_body=(
+                "### Code quality\n"
+                "#### Major\n"
+                "##### F1. Indented code directly under subheading before real C1 tag\n"
+                "###### Previous tool output\n"
+                "    **Claims**: C2\n"
+                "**Claims:** C1\n\n"
+                "#### Minor\n"
+                "##### F2. Nested/wrapped rationale on blocking minor\n"
+                "**Claims:** C2\n"
+                "**Blocking:** yes (estimate shifts after dedup (Table 2)\n"
+                "continued on next line)\n"
+            ),
+            tally_overrides={"Code quality": (1, 1)},
+        ),
+    )
+    sum15 = cl.ingest_review(ledger15, rev15, repo15, clear_claims=["C1", "C2"])
+    assert "C1" not in sum15["cleared_claims"]
+    assert "C2" not in sum15["cleared_claims"]
+    by_id15 = {pf.id: pf for pf in cl.parse_review_report(rev15, repo15)}
+    assert by_id15["F1"].declared_claims == ["C1"]
+    assert by_id15["F2"].declared_kind == "epistemic"
