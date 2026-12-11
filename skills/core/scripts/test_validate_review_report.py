@@ -64,6 +64,35 @@ def test_duplicate_or_nonconsecutive_finding_ids_are_rejected(tmp_path: Path) ->
     assert any("consecutive" in error.lower() for error in errors)
 
 
+def test_out_of_order_finding_ids_report_top_to_bottom_order(tmp_path: Path) -> None:
+    report = tmp_path / "review.md"
+    report.write_text(
+        _report()
+        .replace("##### F1.", "##### F2_TMP.")
+        .replace("##### F2.", "##### F1.")
+        .replace("##### F2_TMP.", "##### F2.")
+    )
+
+    errors = validate_report(report)
+
+    assert any(
+        "consecutive" in error.lower() and "top-to-bottom order (got F2, F1)" in error
+        for error in errors
+    ), errors
+
+
+def test_review_templates_document_inline_claim_tags_and_top_to_bottom_numbering() -> None:
+    template = _flat(REVIEW_REFS / "report-template.md")
+    synthesis = _flat(REVIEW_REFS / "synthesis.md")
+    ledger_ref = _flat(PLUGIN_ROOT / "skills" / "core" / "references" / "claim-ledger.md")
+
+    assert "**Claims**:" in template
+    assert "**Blocking**:" in template
+    assert "top-to-bottom" in synthesis.lower()
+    assert "**Claims**:" in synthesis
+    assert "**Claims**:" in ledger_ref
+
+
 def test_missing_category_tally_row_is_rejected(tmp_path: Path) -> None:
     report = tmp_path / "review.md"
     report.write_text(_report().replace("| Bioinformatics | 0 | 0 | 0 |\n", ""))

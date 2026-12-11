@@ -9,6 +9,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Review-report claim-tag parsing & ingestion diagnostics (`claim_ledger.py`,
+  `validate_review_report.py`, `report-template.md`, `synthesis.md`,
+  `claim-ledger.md`).**
+  - Replaced regex scanning of `**Claims**:`, `**Blocking**:` / `**Type**:`,
+    and report header fields (`**Claim ledger snapshot**:`, `**Scope**:`,
+    `**Sub-agents run**:`) with a CommonMark block- and inline-code-span-aware
+    metadata parser that accepts colons placed either inside or outside bold
+    (`**Claims:**` and `**Claims**:`), balanced backticks (including padded
+    code spans such as ``**Claims**: ` C1 `, ` C2 ` `` and ``**Claim ledger
+    snapshot**: ` sha256:... ` ``), `non-blocking` alongside `nonblocking`,
+    `-`/`*`/`+` bullets, immediate Markdown soft wraps, comma-wrapped claim
+    lists (including trailing commas inside backticks), trailing sentence
+    punctuation (preferring exact registered claim IDs first), report header
+    table rows, and pipe/semicolon metadata strips — while ignoring fenced and
+    indented code blocks, single- and multiline inline code spans, blockquotes,
+    HTML comments, and prose mentions, and failing closed on unbalanced
+    backticks, incomplete blocking phrases, conflicting duplicate tags, or
+    dangling commas.
+  - `claim_ledger.py ingest-review` now prints an actionable binding hint
+    (`--bind F<n>=<CLAIM_ID>:epistemic` or `**Claims**: <CLAIM_ID>`) for each
+    unmapped Major finding, and both `validate_review_report.py` and
+    `claim_ledger.py` report top-to-bottom ordering with the observed finding ID
+    sequence when IDs are out of order.
+  - Documented optional `**Claims**:` / `**Blocking**:` finding-body tags and
+    top-to-bottom finding numbering in `report-template.md`, `synthesis.md`, and
+    `claim-ledger.md`.
 - **Independent sub-agents for substantive scoped reviews & Antigravity
   `invoke_subagent` wiring (`skills/review/SKILL.md`, `synthesis.md`,
   `tools/antigravity.py`, `claim_ledger.py`, `claim-ledger.md`).**
