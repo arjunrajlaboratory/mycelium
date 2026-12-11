@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Grouped multi-file undeclared input warnings & DVC macOS/sandbox guidance
+  (`claim_declared_dag.py`, `claim_ledger.py`, `setup_workflow.py`,
+  `workflow-guide.md`).**
+  - Both `audit_declared_dependencies` (`declared_undeclared_input`) and
+    `_scan_observed_lineage` (`lineage_undeclared_input`) now collapse 3+
+    undeclared sibling input files under the same non-root directory into one
+    bounded directory-level warning (`grouped: true`, `directory`, `count`,
+    `sample_paths`) per step/script, preventing large multi-file cohorts from
+    flooding `claim_ledger.py check` and `validate_structure.py` while keeping
+    registered `data_assets`, parameter files, root files, and 1–2 file inputs
+    individually listed.
+  - `setup_workflow.py choose dvc` now prints the sandbox-safe
+    `DVC_SITE_CACHE_DIR` / `dvc config --local core.site_cache_dir` command when
+    `core.site_cache_dir` is not yet configured (parsing `.dvc/config.local` and
+    `.dvc/config` safely without following symlinks), and `workflow-guide.md`
+    documents both Codex and Antigravity sandboxes including macOS DVC ignoring
+    `XDG_CACHE_HOME`.
+
 ### Added
 
 - **Claude Code: ask once about the Claude Science core plugin
@@ -35,6 +55,111 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was rewritten) and never rewrites a rule that is already there. Known
   limit: a plugin turned on only with the `--settings` launch flag loads in
   the session but is reported as not enabled, so nothing is asked.
+
+- **Declared-step DAG verification, dependency sync, blast radius & workflow
+  coverage (`claim_declared_dag.py`, `claim_provenance_verifier.py`,
+  `claim_ledger.py`, `claim-ledger.md`).** Extends the claim ledger over
+  committed Snakemake/DVC records (`.living/log/declared-steps/`) and
+  `.living/workflow.json`, strictly read-only on verification paths and 100%
+  backwards-compatible with plain (`workflow.tool == "none"` or absent) repos:
+  - **Multi-hop transitive staleness (`verify`):** Walks chained declared steps
+    upstream across intermediate artifacts (diamond-safe, cycle-safe, bounded),
+    propagating hop >= 2 input, DVC parameter, output, and inter-step handoff
+    drift (`declared_upstream_input_drifted`, `declared_upstream_param_drifted`,
+    `declared_upstream_output_drifted`, `declared_chain_handoff_mismatch`) while
+    degrading unexported clean DVC reruns, upstream `at-export` steps, cycles,
+    and ambiguous multi-producers to `unverified`.
+  - **Backward dependency audit & sync (`check`, `sync-declared-deps`):** Audits
+    missing upstream scripts/workflow files, registered `data_assets`, upstream
+    claims (via intermediate tables), and inputs/params as advisory
+    `dependency_warnings`, and provides transactional `sync-declared-deps`
+    (dry-run default, `--write` opt-in, idempotent, cycle-safe, symlink-safe)
+    to auto-populate `depends_on` edges without duplicating ancestor coverage.
+  - **Forward blast radius (`blast-radius`, `flag-asset`, `check`):** Computes
+    downstream declared steps, outputs, and affected claims (direct,
+    declared-DAG, and transitive via `depends_on.claims`) for any `data_asset`,
+    file path, or DVC `params.yaml` key (`params.yaml:<key>` / `--param <key>`
+    via live `dvc.lock` with safe file-level fallback), and automatically
+    propagates flagged `data_assets` with paths through declared workflows into
+    dependent claims.
+  - **Declared-workflow coverage (`.living/workflow.json`):** When a repo
+    declares `"snakemake"` or `"dvc"` in `.living/workflow.json`, flags claim
+    tables not produced by any declared step as `table_not_in_declared_workflow`
+    (`unverified` in `verify`, blocking `strict`, and advisory warning in
+    `check`), while failing safely on symlinked/malformed `workflow.json` or
+    corrupt declared-step records.
+
+- **Claim-ledger executable check receipts & mechanical provenance verification
+  (`claim_check_runner.py`, `claim_provenance_verifier.py`, `claim_ledger.py`,
+  `validate_structure.py`, `claim-ledger.md`).** Adds opt-in, zero-DSL
+  snapshot-bound verification on top of Mycelium's existing `depends_on.checks`,
+  `lineage_index.py`, `.living/log/declared-steps/`, and `check_report_values.py`
+  while keeping existing `mycelium-claims/0.1` ledgers 100% backwards compatible:
+  - **Snapshot-bound execution receipts (`claim_ledger.py run-checks`):** Runs
+    ordinary project-native `depends_on.checks` (`pytest`, `unittest`, `.py`,
+    `.R`) without `shell=True`, with isolated temp pytest cache & JUnit XML
+    count capture, `PYTHONDONTWRITEBYTECODE=1`, isolated process-group teardown,
+    and transitive artifact + ledger SHA-256/`lstat` identity snapshotting,
+    writing `mycelium-check-receipt/0.1` snapshot-bound execution records under
+    `check_receipts` bound to `evidence_hash` and `evidence_hash_after`
+    (re-validated under the publication lock to reject stale concurrent writes).
+    Fails closed on artifact mutation (including modify-and-restore),
+    zero-passing/all-skipped tests, timeouts, and partial/malformed receipts
+    (because `.living/claims.json` is an editable project file, re-run
+    `run-checks` directly when independent re-execution is required).
+    Opt-in `verification.check_receipts` (`advisory` default vs `required`,
+    ledger or per-claim) blocks clearance and crystallization immediately on any
+    current-snapshot failure or artifact mutation, and requires fresh passing
+    receipts under `required`.
+  - **Read-only mechanical table provenance & report-value binding
+    (`claim_ledger.py verify`):** Evaluates every claim's `tables` and linked
+    `numbers.json`/`.manifest.json` values (`depends_on.value_files` or
+    alias-aware auto-discovered value files, pinned and version-matched during
+    `ingest-review` under opt-in enforcement) directly from freshly read,
+    symlink-safe, non-blocking lineage sources (bypassing cached index files and
+    stamping pre-redaction `call_isolation` plus `pre-run-proven` / `hook-post` /
+    `stop-backfill` `script_sha256_origin`), strictly separating `verified`
+    (sole isolated single-stage observed write with pre-run-proven matching
+    `script_sha256` or tool-verified Snakemake/DVC `matches-run` whose
+    `matches-run` inputs and lock-bound `params-match` parameters (verified via
+    canonical `params_sha256` fingerprints plus full `dvc.lock` out/dep matching)
+    still match live on disk, plus fresh linked values), `unverified` (incomplete/lossy
+    observations, compound/truncated/unproven-redacted shell calls, `hook-post`
+    or `stop-backfill` or legacy script digests, overlaps, `at-export` /
+    `declared-at-export`), and `contradiction` (proven drift: `stale-value`,
+    `changed-outside-record`, undeclared isolated observed producer,
+    `producer_script_drifted`, direct file-edit overwrite, drifted declared
+    workflow output/input/parameter). Opt-in `verification.provenance`
+    (`advisory` default, `no-contradictions` blocking only proven contradictions
+    while keeping `unverified` visible across `check`, `plan-review`,
+    `gate-crystallize`, and `verify`, or `strict` requiring full mechanical
+    proof) integrates across the claim ledger and `validate_structure.py`.
+
+- **Portable Antigravity Marketplace plugin packaging and release workflow
+  (`tools/antigravity.py`, `antigravity_hooks.py`, `release-antigravity.yml`).**
+  - Added `tools/antigravity.py bundle` to build a deterministic, machine-independent
+    unified Antigravity plugin `.zip` (supporting Antigravity App, CLI `agy`, and
+    IDE in one bundle) plus an Antigravity-formatted `antigravity-marketplace.json`
+    (`source: {url, sha256}`) without modifying `.claude-plugin/marketplace.json`
+    or `.codex-plugin/plugin.json`.
+  - Added strict runtime host resolution (`--host auto` in `antigravity_hooks.py`)
+    keyed on exact, non-symlinked native brain directories, preserving per-host
+    state/lock/tool isolation and explicit-host strictness.
+  - Added portable Python 3.11+ runtime discovery (`mycelium-python.sh`),
+    `scripts/shim/python3`, and process-group-watched `PreToolUse` wrapper
+    (`mycelium-antigravity-pre-portable.sh`) with zero baked developer paths.
+  - Added a 512×512 square emblem (`assets/mycelium-logo.png`), complete
+    Antigravity `plugin.json` metadata, and omitted Codex `hooks/hooks.json`
+    from the Marketplace bundle so `agy plugin validate --strict` passes with
+    0 errors and 0 warnings.
+  - Refactored `skills/core/SKILL.md` and `skills/review/SKILL.md` to extract
+    verbose mode runbooks and report templates into `skills/core/references/`,
+    keeping every skill body well below Antigravity's 24,000-byte load limit
+    while preserving full behavior across Claude Code, Codex, and Antigravity
+    (guarded by `test_all_skills_fit_under_antigravity_body_limit`).
+  - Added `.github/workflows/release-antigravity.yml` to build, verify, and
+    attach `mycelium-<version>.zip`, `.sha256`, and `antigravity-marketplace.json`
+    when a `mycelium--v*` GitHub Release is published.
 
 - **Claim-ledger kernel hardening (`claim_ledger.py`, `validate_structure.py`,
   `claim-ledger.md`).** Tightens three enforcement and dependency-coverage

@@ -430,7 +430,7 @@ def _text(relpath):
 
 
 @pytest.mark.parametrize("relpath", [
-    "skills/core/SKILL.md",
+    "skills/core/references/modes-setup.md",
     "skills/analyze/SKILL.md",
     "skills/core/references/claude-science.md",
 ])
@@ -457,13 +457,18 @@ def test_the_guide_and_readme_name_the_plugin_and_scope_the_advice():
 
 
 def test_the_question_is_for_claude_code_only():
-    for relpath in ("skills/core/SKILL.md", "skills/analyze/SKILL.md"):
+    # The core skill body only points at the setup step, which holds the detail.
+    for relpath in (
+        "skills/core/SKILL.md",
+        "skills/core/references/modes-setup.md",
+        "skills/analyze/SKILL.md",
+    ):
         line = next(l for l in _text(relpath).splitlines() if "setup_claude_science.py" in l)
         assert "Claude Code" in line
 
 
 def test_project_guidance_carries_the_check_for_sessions_that_load_no_skill():
-    # MYCELIUM.md is read by every session; the skills are not. The command
+    # A session can load no skill and still open MYCELIUM.md. The command
     # there must resolve the plugin from the project, as its other rules do.
     template = _text("skills/core/templates/MYCELIUM.md.template")
     lines = [l for l in template.splitlines() if "setup_claude_science.py" in l]

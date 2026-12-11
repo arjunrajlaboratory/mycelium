@@ -15,10 +15,13 @@ from __future__ import annotations
 
 import argparse
 import ast
+import copy
 import datetime as dt
+import errno
 import hashlib
 import json
 import os
+import posixpath
 import re
 import stat
 import sys
@@ -27,6 +30,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, TypeVar
 
+import claim_check_runner
+import claim_declared_dag
+import claim_provenance_verifier
 import markdown_fences as fences
 from mycelium_locks import (
     LockError,
@@ -46,6 +52,9 @@ ASSUMPTION_KINDS = ("data_quality", "external_metadata", "modeling")
 FINDING_KINDS = ("epistemic", "hygiene")
 FINDING_STATUSES = ("open", "resolved", "accepted_contingent")
 ASSET_STATUSES = ("ok", "flagged")
+CHECK_RECEIPT_MODES = claim_check_runner.CHECK_RECEIPT_MODES
+PROVENANCE_MODES = claim_provenance_verifier.PROVENANCE_MODES
+_VERIFICATION_KEYS = frozenset({"check_receipts", "provenance"})
 
 CORE_REVIEW_CATEGORIES = frozenset({
     "Statistics & causal inference",
@@ -187,6 +196,28 @@ def _sha256_text(text: str) -> str:
     return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _open_regular_fd_readonly(path: Path, label: str) -> int:
+    """Open `path` without following symlinks or blocking on FIFOs, verifying S_ISREG via fstat."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ClaimLedgerError(f"Unsafe non-regular symlink {label}: {path}") from exc
+        if exc.errno == errno.ENXIO:
+            raise ClaimLedgerError(f"Unsafe non-regular FIFO/special {label}: {path}") from exc
+        raise ClaimLedgerError(f"Cannot open {label} {path}: {exc}") from exc
+    try:
+        meta = os.fstat(fd)
+    except OSError as exc:
+        os.close(fd)
+        raise ClaimLedgerError(f"Cannot fstat {label} {path}: {exc}") from exc
+    if not stat.S_ISREG(meta.st_mode):
+        os.close(fd)
+        raise ClaimLedgerError(f"Unsafe non-regular {label}: {path}")
+    return fd
+
+
 def _check_regular_file(path: Path, label: str) -> os.stat_result:
     try:
         meta = path.lstat()
@@ -197,21 +228,26 @@ def _check_regular_file(path: Path, label: str) -> os.stat_result:
     return meta
 
 
-def _read_regular_utf8(path: Path, label: str) -> str:
-    _check_regular_file(path, label)
+def _read_regular_utf8(path: Path, label: str, *, errors: str = "strict") -> str:
+    fd = _open_regular_fd_readonly(path, label)
     try:
-        return path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
+        with os.fdopen(fd, "rb") as fh:
+            raw = fh.read()
+    except OSError as exc:
+        raise ClaimLedgerError(f"Cannot read UTF-8 {label} {path}: {exc}") from exc
+    try:
+        return raw.decode("utf-8", errors=errors)
+    except UnicodeDecodeError as exc:
         raise ClaimLedgerError(f"Cannot read UTF-8 {label} {path}: {exc}") from exc
 
 
 def _sha256_file(path: Path, digest_cache: dict[Path, str] | None = None) -> str:
     if digest_cache is not None and path in digest_cache:
         return digest_cache[path]
-    _check_regular_file(path, "file")
+    fd = _open_regular_fd_readonly(path, "file")
     h = hashlib.sha256()
     try:
-        with open(path, "rb") as fh:
+        with os.fdopen(fd, "rb") as fh:
             for chunk in iter(lambda: fh.read(65536), b""):
                 h.update(chunk)
     except OSError as exc:
@@ -245,6 +281,35 @@ def _require_str_list(val: Any, context: str, *, dedupe: bool = True) -> list[st
             items.append(s)
             seen.add(s)
     return items
+
+
+def _parse_verification_policy(val: Any, context: str) -> dict[str, str]:
+    """Validate optional `verification` policy (`check_receipts` / `provenance`)."""
+    raw = _require_mapping(val, context)
+    unknown = sorted(set(raw) - _VERIFICATION_KEYS)
+    if unknown:
+        raise ClaimLedgerError(
+            f"{context}: unsupported verification key(s) {', '.join(unknown)} "
+            f"(expected subset of {sorted(_VERIFICATION_KEYS)})"
+        )
+    out: dict[str, str] = {}
+    if "check_receipts" in raw and raw["check_receipts"] is not None:
+        mode = raw["check_receipts"]
+        if not isinstance(mode, str) or mode.strip().lower() not in CHECK_RECEIPT_MODES:
+            raise ClaimLedgerError(
+                f"{context}.check_receipts: invalid mode {mode!r} "
+                f"(expected one of {', '.join(CHECK_RECEIPT_MODES)})"
+            )
+        out["check_receipts"] = mode.strip().lower()
+    if "provenance" in raw and raw["provenance"] is not None:
+        mode = raw["provenance"]
+        if not isinstance(mode, str) or mode.strip().lower() not in PROVENANCE_MODES:
+            raise ClaimLedgerError(
+                f"{context}.provenance: invalid mode {mode!r} "
+                f"(expected one of {', '.join(PROVENANCE_MODES)})"
+            )
+        out["provenance"] = mode.strip().lower()
+    return out
 
 
 def validate_human_signer(signer: str, *, action: str = "contingent sign-off") -> str:
@@ -701,11 +766,15 @@ class Claim:
     cleared_by_review: str | None = None
     cleared_by_review_hash: str | None = None
     extras: dict[str, Any] = field(default_factory=dict)
+    # New verification fields are keyword-only so older positional Claim(...) calls never shift.
+    value_files: list[str] = field(default_factory=list, kw_only=True)
+    check_receipt_mode: str | None = field(default=None, kw_only=True)
+    provenance_mode: str | None = field(default=None, kw_only=True)
 
     _KNOWN_KEYS = frozenset({
         "id", "title", "analysis", "report", "section", "declared_state", "depends_on",
-        "assumptions", "findings", "cleared_hash", "cleared_at", "cleared_by_review",
-        "cleared_by_review_hash",
+        "verification", "assumptions", "findings", "cleared_hash", "cleared_at",
+        "cleared_by_review", "cleared_by_review_hash",
     })
 
     @classmethod
@@ -722,6 +791,7 @@ class Claim:
         if state not in DECLARED_STATES:
             raise ClaimLedgerError(f"claim {cid}: invalid declared_state {state!r}")
         dep = _require_mapping(d.get("depends_on"), f"claim {cid}: depends_on")
+        verification = _parse_verification_policy(d.get("verification"), f"claim {cid}: verification")
         raw_assumptions = d.get("assumptions")
         if raw_assumptions is not None and not isinstance(raw_assumptions, list):
             raise ClaimLedgerError(f"claim {cid}: assumptions must be a list")
@@ -747,7 +817,10 @@ class Claim:
             scripts=_require_str_list(dep.get("scripts"), f"claim {cid}: depends_on.scripts"),
             tables=_require_str_list(dep.get("tables"), f"claim {cid}: depends_on.tables"),
             checks=_require_str_list(dep.get("checks"), f"claim {cid}: depends_on.checks"),
+            value_files=_require_str_list(dep.get("value_files"), f"claim {cid}: depends_on.value_files"),
             data_assets=_require_str_list(dep.get("data_assets"), f"claim {cid}: depends_on.data_assets"),
+            check_receipt_mode=verification.get("check_receipts"),
+            provenance_mode=verification.get("provenance"),
             assumptions=assumptions,
             findings=findings,
             cleared_hash=str(d["cleared_hash"]) if d.get("cleared_hash") else None,
@@ -779,10 +852,19 @@ class Claim:
             dep["tables"] = list(self.tables)
         if self.checks:
             dep["checks"] = list(self.checks)
+        if self.value_files:
+            dep["value_files"] = list(self.value_files)
         if self.data_assets:
             dep["data_assets"] = list(self.data_assets)
         if dep:
             out["depends_on"] = dep
+        ver: dict[str, str] = {}
+        if self.check_receipt_mode:
+            ver["check_receipts"] = self.check_receipt_mode
+        if self.provenance_mode:
+            ver["provenance"] = self.provenance_mode
+        if ver:
+            out["verification"] = ver
         if self.assumptions:
             out["assumptions"] = [a.to_dict() for a in self.assumptions]
         if self.findings:
@@ -816,11 +898,15 @@ class ClaimLedger:
     last_full_review_report: str | None = None
     last_full_review_hash: str | None = None
     extras: dict[str, Any] = field(default_factory=dict)
+    # New verification fields are keyword-only so older positional ClaimLedger(...) calls never shift.
+    verification: dict[str, str] = field(default_factory=dict, kw_only=True)
+    check_receipts: dict[str, dict[str, Any]] = field(default_factory=dict, kw_only=True)
 
     _KNOWN_KEYS = frozenset({
-        "schema_version", "analysis", "claims", "data_assets", "hygiene_todos",
-        "ingested_reviews", "review_snapshots", "unmapped_findings", "last_full_review_at",
-        "last_full_review_report", "last_full_review_hash",
+        "schema_version", "analysis", "claims", "data_assets", "verification",
+        "check_receipts", "hygiene_todos", "ingested_reviews", "review_snapshots",
+        "unmapped_findings", "last_full_review_at", "last_full_review_report",
+        "last_full_review_hash",
     })
 
     def claim_map(self) -> dict[str, Claim]:
@@ -831,6 +917,21 @@ class ClaimLedger:
         if claim_id not in cmap:
             raise ClaimLedgerError(f"Unknown claim id {claim_id!r}")
         return cmap[claim_id]
+
+    def check_receipt_mode(self, claim: Claim | None = None) -> str:
+        if claim is not None and claim.check_receipt_mode:
+            return claim.check_receipt_mode
+        return self.verification.get("check_receipts", "advisory")
+
+    def provenance_mode(self, claim: Claim | None = None) -> str:
+        if claim is not None and claim.provenance_mode:
+            return claim.provenance_mode
+        return self.verification.get("provenance", "advisory")
+
+    def has_enforcing_provenance(self) -> bool:
+        if self.verification.get("provenance", "advisory") != "advisory":
+            return True
+        return any(c.provenance_mode and c.provenance_mode != "advisory" for c in self.claims)
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "ClaimLedger":
@@ -870,12 +971,18 @@ class ClaimLedger:
         validated_reviews = _validate_snapshot_map(raw_reviews, "ingested_reviews")
         raw_snapshots = _require_mapping(d.get("review_snapshots"), "review_snapshots")
         validated_snapshots = _validate_snapshot_map(raw_snapshots, "review_snapshots")
+        verification = _parse_verification_policy(d.get("verification"), "verification")
+        check_receipts = claim_check_runner.validate_receipt_map(
+            d.get("check_receipts"), "check_receipts"
+        )
         extras = {k: v for k, v in d.items() if k not in cls._KNOWN_KEYS}
         return cls(
             schema_version=version,
             analysis=str(d.get("analysis") or ""),
             claims=claims,
             data_assets=assets,
+            verification=verification,
+            check_receipts=check_receipts,
             hygiene_todos=list(raw_hygiene or []),
             ingested_reviews=validated_reviews,
             review_snapshots=validated_snapshots,
@@ -891,9 +998,15 @@ class ClaimLedger:
         out["schema_version"] = self.schema_version
         if self.analysis:
             out["analysis"] = self.analysis
+        if self.verification:
+            out["verification"] = dict(self.verification)
         if self.data_assets:
             out["data_assets"] = {k: v.to_dict() for k, v in self.data_assets.items()}
         out["claims"] = [c.to_dict() for c in self.claims]
+        if self.check_receipts:
+            out["check_receipts"] = claim_check_runner.validate_receipt_map(
+                self.check_receipts, "check_receipts"
+            )
         if self.hygiene_todos:
             out["hygiene_todos"] = list(self.hygiene_todos)
         if self.ingested_reviews:
@@ -1071,7 +1184,7 @@ def load_ledger(path: Path, repo_root: Path) -> ClaimLedger:
     raw_text = _read_regular_utf8(target, "claim ledger")
     try:
         data = json.loads(raw_text)
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
         raise ClaimLedgerError(f"Invalid JSON in {target}: {exc}") from exc
     return ClaimLedger.from_dict(data)
 
@@ -1528,6 +1641,8 @@ def compute_claim_hash(
     file_cache: dict[Path, str] | None = None,
     report_cache: dict[Path, list[tuple[str, bool]]] | None = None,
     resolved_line_out: dict[str, int] | None = None,
+    check_hashes_out: dict[str, dict[str, str | None]] | None = None,
+    value_file_hashes_out: dict[str, dict[str, str | None]] | None = None,
 ) -> tuple[str, str, list[str], str | None]:
     """Compute `(current_hash, evidence_hash, missing, anchor_method)` for `claim`."""
     missing: list[str] = []
@@ -1595,6 +1710,45 @@ def compute_claim_hash(
         else:
             check_hashes[chk] = None
             missing.append(f"check:{chk}")
+    if check_hashes_out is not None:
+        check_hashes_out[claim.id] = dict(check_hashes)
+
+    effective_value_files: list[str] = list(claim.value_files)
+    _norm_vf = (
+        claim_provenance_verifier._normalize_repo_rel_posix
+        if hasattr(claim_provenance_verifier, "_normalize_repo_rel_posix")
+        else None
+    )
+    seen_vf_norm: set[str] = set()
+    for vf in effective_value_files:
+        norm = _norm_vf(vf) if _norm_vf is not None else vf
+        if norm:
+            seen_vf_norm.add(norm)
+    if ledger.provenance_mode(claim) != "advisory" and hasattr(
+        claim_provenance_verifier, "discover_claim_value_files"
+    ):
+        for vf in claim_provenance_verifier.discover_claim_value_files(claim, ledger, repo_root):
+            norm = _norm_vf(vf) if _norm_vf is not None else vf
+            if vf not in effective_value_files and (norm is None or norm not in seen_vf_norm):
+                effective_value_files.append(vf)
+                if norm:
+                    seen_vf_norm.add(norm)
+    value_file_hashes: dict[str, str | None] = {}
+    value_file_hashes_norm: dict[str, str | None] = {}
+    for vf in sorted(set(effective_value_files)):
+        vp = _resolve_or_unsafe(vf, repo_root, missing)
+        if vp is None:
+            vf_digest: str | None = None
+        elif vp.is_file():
+            vf_digest = _hash_or_unreadable(vp, vf, file_cache, missing)
+        else:
+            vf_digest = None
+            missing.append(f"value_file:{vf}")
+        value_file_hashes[vf] = vf_digest
+        norm_key = (_norm_vf(vf) if _norm_vf is not None else vf) or vf
+        value_file_hashes_norm[norm_key] = vf_digest
+    if value_file_hashes_out is not None:
+        value_file_hashes_out[claim.id] = value_file_hashes_norm
 
     asset_snapshot: dict[str, dict[str, Any]] = {}
     for aid in sorted(set(claim.data_assets)):
@@ -1633,10 +1787,19 @@ def compute_claim_hash(
             up: up_ev.get(up) for up in sorted(set(claim.depends_on_claims))
         },
     }
-    # Omit `"checks"` when empty so existing ledgers without depends_on.checks keep
-    # byte-identical evidence_hash and cleared_hash values.
+    # Omit `"checks"`, `"check_configs"`, and `"value_files"` when empty so existing
+    # ledgers without them keep byte-identical evidence_hash and cleared_hash values.
     if check_hashes:
         evidence_payload["checks"] = check_hashes
+        check_cfg_hashes = (
+            claim_check_runner.collect_pytest_config_hashes(claim, repo_root, file_cache=file_cache)
+            if hasattr(claim_check_runner, "collect_pytest_config_hashes")
+            else {}
+        )
+        if check_cfg_hashes:
+            evidence_payload["check_configs"] = check_cfg_hashes
+    if value_file_hashes:
+        evidence_payload["value_files"] = value_file_hashes
     evidence_hash = _sha256_text(_canonical_json(evidence_payload))
     full_payload = {
         "evidence_hash": evidence_hash,
@@ -1666,6 +1829,8 @@ class ClaimEvaluation:
     own_assumptions: list[dict[str, Any]] = field(default_factory=list)
     inherited_assumptions: list[dict[str, Any]] = field(default_factory=list)
     flagged_assets: list[str] = field(default_factory=list)
+    check_status: str = "not_applicable"
+    provenance_status: str = "not_applicable"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1685,6 +1850,8 @@ class ClaimEvaluation:
             "own_assumptions": self.own_assumptions,
             "inherited_assumptions": self.inherited_assumptions,
             "flagged_assets": self.flagged_assets,
+            "check_status": self.check_status,
+            "provenance_status": self.provenance_status,
         }
 
 
@@ -1701,6 +1868,9 @@ class EvaluationResult:
     unwaived_hygiene_majors: list[dict[str, Any]] = field(default_factory=list)
     dependency_warnings: list[dict[str, Any]] = field(default_factory=list)
     lineage_warnings: list[dict[str, Any]] = field(default_factory=list)
+    check_warnings: list[dict[str, Any]] = field(default_factory=list)
+    provenance_contradictions: list[dict[str, Any]] = field(default_factory=list)
+    provenance_warnings: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         counts: dict[str, int] = defaultdict(int)
@@ -1719,8 +1889,23 @@ class EvaluationResult:
             "unwaived_hygiene_majors": self.unwaived_hygiene_majors,
             "dependency_warnings": self.dependency_warnings,
             "lineage_warnings": self.lineage_warnings,
+            "check_warnings": self.check_warnings,
+            "provenance_contradictions": self.provenance_contradictions,
+            "provenance_warnings": self.provenance_warnings,
         }
 
+
+_CHECK_BLOCKING_PREFIXES = (
+    "check_failed:",
+    "check_mutated_artifacts:",
+    "check_receipt_missing:",
+    "check_receipt_stale:",
+    "check_receipt_invalid:",
+)
+_PROVENANCE_BLOCKING_PREFIXES = (
+    "provenance_contradiction:",
+    "provenance_unverified:",
+)
 
 # Reasons that make a claim itself a known-bad premise for everything downstream.
 _OWN_BAD_PREMISE_PREFIXES = (
@@ -1729,6 +1914,9 @@ _OWN_BAD_PREMISE_PREFIXES = (
     "open_blocker:",
     "stale_contingent_finding:",
     "unwaived_epistemic_hygiene:",
+    "check_failed:",
+    "check_mutated_artifacts:",
+    "provenance_contradiction:",
 )
 
 
@@ -2318,6 +2506,7 @@ def _scan_observed_lineage(
     dep_warnings: list[dict[str, Any]] = []
     lineage_warnings: list[dict[str, Any]] = []
     seen_dep: set[tuple[str, str, str, str]] = set()
+    pending_observed_inputs: dict[tuple[str, str, str], str] = {}
 
     try:
         entries = sorted(lineage_dir.iterdir(), key=lambda p: p.name)
@@ -2349,7 +2538,7 @@ def _scan_observed_lineage(
         try:
             raw_text = _read_regular_utf8(entry, "lineage manifest")
             doc = json.loads(raw_text)
-        except (ClaimLedgerError, json.JSONDecodeError, OSError) as exc:
+        except (ClaimLedgerError, ValueError, OSError, RecursionError) as exc:
             lineage_warnings.append({
                 "manifest": manifest_rel,
                 "kind": "unreadable_manifest",
@@ -2566,21 +2755,7 @@ def _scan_observed_lineage(
                     for cid in target_claims:
                         _, covered_all = coverage_by_claim[cid]
                         if in_rel not in covered_all:
-                            key = (cid, "lineage_undeclared_input", script_rel, in_rel)
-                            if key not in seen_dep:
-                                seen_dep.add(key)
-                                dep_warnings.append({
-                                    "claim_id": cid,
-                                    "kind": "lineage_undeclared_input",
-                                    "evidence": "inferred",
-                                    "source": script_rel,
-                                    "target": in_rel,
-                                    "manifest": manifest_rel,
-                                    "message": (
-                                        f"inferred lineage ({manifest_rel}) lists {in_rel} as a possible "
-                                        f"input to {script_rel}, which is not declared in {cid} depends_on"
-                                    ),
-                                })
+                            pending_observed_inputs.setdefault((cid, script_rel, in_rel), manifest_rel)
 
         raw_data_cmds = doc.get("data_commands")
         if raw_data_cmds is not None:
@@ -2674,7 +2849,91 @@ def _scan_observed_lineage(
                 "message": f"{manifest_rel}: " + "; ".join(parts),
             })
 
+    # Collapse >=3 unique undeclared sibling inputs under one non-root directory per
+    # (claim_id, script_rel) into one bounded summary warning (mirroring claim_declared_dag).
+    grouped_obs: dict[tuple[str, str, str], list[tuple[str, str]]] = defaultdict(list)
+    for (cid, script_rel, in_rel), first_manifest in sorted(pending_observed_inputs.items()):
+        parent_dir = posixpath.dirname(in_rel)
+        grouped_obs[(cid, script_rel, parent_dir)].append((in_rel, first_manifest))
+
+    group_min = claim_declared_dag.MULTI_FILE_INPUT_GROUP_MIN
+    sample_lim = claim_declared_dag.MULTI_FILE_INPUT_SAMPLE_LIMIT
+    for (cid, script_rel, parent_dir), items in sorted(grouped_obs.items()):
+        if parent_dir and len(items) >= group_min:
+            manifests_in_group = sorted({m for _, m in items})
+            first_manifest = manifests_in_group[0]
+            sample_paths = [p for p, _ in items[:sample_lim]]
+            sample_sources = [{"path": p, "manifest": m} for p, m in items[:sample_lim]]
+            sample_names = [posixpath.basename(p) for p in sample_paths]
+            ellipsis = ", ..." if len(items) > sample_lim else ""
+            manifest_desc = (
+                first_manifest
+                if len(manifests_in_group) == 1
+                else f"{len(manifests_in_group)} manifests, e.g., {first_manifest}"
+            )
+            dep_warnings.append({
+                "claim_id": cid,
+                "kind": "lineage_undeclared_input",
+                "evidence": "inferred",
+                "source": script_rel,
+                "target": f"{parent_dir}/",
+                "manifest": first_manifest,
+                "manifests": manifests_in_group,
+                "grouped": True,
+                "directory": parent_dir,
+                "count": len(items),
+                "sample_paths": sample_paths,
+                "sample_sources": sample_sources,
+                "message": (
+                    f"inferred lineage ({manifest_desc}) lists {len(items)} possible input files "
+                    f"under {parent_dir}/ (e.g., {', '.join(sample_names)}{ellipsis}) for "
+                    f"{script_rel}, which are not declared in {cid} depends_on"
+                ),
+            })
+        else:
+            for in_rel, first_manifest in items:
+                dep_warnings.append({
+                    "claim_id": cid,
+                    "kind": "lineage_undeclared_input",
+                    "evidence": "inferred",
+                    "source": script_rel,
+                    "target": in_rel,
+                    "manifest": first_manifest,
+                    "message": (
+                        f"inferred lineage ({first_manifest}) lists {in_rel} as a possible "
+                        f"input to {script_rel}, which is not declared in {cid} depends_on"
+                    ),
+                })
+
     return dep_warnings, lineage_warnings
+
+
+def _run_provenance_verification(
+    ledger: ClaimLedger,
+    repo_root: Path,
+    order: list[str],
+    *,
+    provenance_mode_override: str | None = None,
+    state_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Run read-only mechanical provenance verification once across `order`."""
+    if provenance_mode_override is not None:
+        default_mode = provenance_mode_override
+        claim_modes: dict[str, str] = {cid: provenance_mode_override for cid in order}
+    else:
+        default_mode = ledger.provenance_mode()
+        claim_modes = {c.id: c.provenance_mode for c in ledger.claims if c.provenance_mode}
+    value_files_by_claim = {c.id: list(c.value_files) for c in ledger.claims if c.value_files}
+    kwargs: dict[str, Any] = {
+        "order": order,
+        "default_mode": default_mode,
+        "claim_modes": claim_modes,
+        "value_files_by_claim": value_files_by_claim,
+        "state_dir": state_dir,
+    }
+    if provenance_mode_override is not None:
+        kwargs["override_mode"] = provenance_mode_override
+    return claim_provenance_verifier.verify_ledger_provenance(ledger, repo_root, **kwargs)
 
 
 def evaluate_ledger(
@@ -2684,6 +2943,9 @@ def evaluate_ledger(
     _file_cache: dict[Path, str] | None = None,
     _report_cache: dict[Path, list[tuple[str, bool]]] | None = None,
     _include_advisories: bool = True,
+    _include_provenance: bool = True,
+    _provenance_result: dict[str, Any] | None = None,
+    _value_file_hashes_out: dict[str, dict[str, str | None]] | None = None,
 ) -> EvaluationResult:
     """Deterministically evaluate claim states, hashes, DAG propagation, and report coverage."""
     root = Path(os.path.abspath(repo_root))
@@ -2703,15 +2965,50 @@ def evaluate_ledger(
     desc = descendant_counts(ledger)
     cmap = ledger.claim_map()
 
+    prov_result: dict[str, Any] | None = _provenance_result
+    if prov_result is None and _include_provenance and (
+        _include_advisories or ledger.has_enforcing_provenance()
+    ):
+        prov_result = _run_provenance_verification(ledger, root, order)
+    prov_claims: dict[str, dict[str, Any]] = (
+        dict(prov_result.get("claims") or {}) if isinstance(prov_result, dict) else {}
+    )
+
+    has_flagged_asset_with_path = any(
+        a.status == "flagged" and bool(a.path) for a in ledger.data_assets.values()
+    )
+    declared_graph: claim_declared_dag.DeclaredStepGraph | None = None
+    workflow_cfg: claim_declared_dag.WorkflowConfig | None = None
+    if _include_advisories or has_flagged_asset_with_path:
+        declared_graph = claim_declared_dag.load_declared_step_graph(root)
+    if _include_advisories:
+        workflow_cfg = claim_declared_dag.load_workflow_config(root)
+    declared_flagged_warnings: list[dict[str, Any]] = []
+    declared_flagged_impacts: dict[str, list[dict[str, Any]]] = (
+        claim_declared_dag.flagged_asset_declared_impacts(
+            ledger,
+            root,
+            graph=declared_graph,
+            warnings_out=declared_flagged_warnings,
+        )
+        if has_flagged_asset_with_path
+        else {}
+    )
+
     eff_states: dict[str, str] = {}
     cur_hashes: dict[str, str] = {}
     ev_hashes: dict[str, str] = {}
     resolved_lines: dict[str, int] = {}
+    check_hashes_by_claim: dict[str, dict[str, str | None]] = {}
     all_assumptions_by_claim: dict[str, list[dict[str, Any]]] = {}
     # Known-bad premises (retracted claims, missing/unreadable evidence, flagged assets,
-    # open epistemic findings) anywhere upstream, carried down the whole DAG.
+    # open epistemic findings, failed/mutating checks, provenance contradictions) anywhere
+    # upstream, carried down the whole DAG.
     bad_roots: dict[str, list[str]] = {}
     evals: dict[str, ClaimEvaluation] = {}
+    check_warnings: list[dict[str, Any]] = []
+    provenance_contradictions: list[dict[str, Any]] = []
+    provenance_warnings: list[dict[str, Any]] = []
 
     for cid in order:
         c = cmap[cid]
@@ -2725,6 +3022,8 @@ def evaluate_ledger(
             file_cache=file_cache,
             report_cache=report_cache,
             resolved_line_out=resolved_lines,
+            check_hashes_out=check_hashes_by_claim,
+            value_file_hashes_out=_value_file_hashes_out,
         )
         cur_hashes[cid] = chash
         ev_hashes[cid] = ehash
@@ -2751,6 +3050,10 @@ def evaluate_ledger(
             if f.kind == "hygiene" and f.status == "open" and f.id not in unwaived_hygiene_findings
         ]
         flagged_assets = [aid for aid in c.data_assets if ledger.data_assets[aid].status == "flagged"]
+        declared_flagged = declared_flagged_impacts.get(cid, [])
+        for imp in declared_flagged:
+            if imp["asset_id"] not in flagged_assets:
+                flagged_assets.append(imp["asset_id"])
         unaccepted = [a for a in c.assumptions if not a.is_accepted]
         accepted = [a for a in c.assumptions if a.is_accepted]
 
@@ -2769,8 +3072,30 @@ def evaluate_ledger(
         reasons: list[str] = []
         for m in missing:
             reasons.append(f"missing:{m}")
+        declared_flagged_by_aid = {imp["asset_id"]: imp for imp in declared_flagged}
         for aid in flagged_assets:
-            reasons.append(f"flagged_data_asset:{aid} ({ledger.data_assets[aid].caveat})")
+            if aid in c.data_assets:
+                reasons.append(f"flagged_data_asset:{aid} ({ledger.data_assets[aid].caveat})")
+            else:
+                imp = declared_flagged_by_aid.get(aid)
+                target_label = (
+                    (imp.get("matched_table") or imp.get("matched_target"))
+                    if imp
+                    else None
+                )
+                if imp and imp.get("truncated"):
+                    via_note = (
+                        f" [declared workflow walk truncated; impact on {target_label} could not be bounded]"
+                        if target_label
+                        else " [declared workflow walk truncated; impact could not be bounded]"
+                    )
+                elif target_label:
+                    via_note = f" [via declared workflow -> {target_label}]"
+                else:
+                    via_note = " [via declared workflow]"
+                reasons.append(
+                    f"flagged_data_asset:{aid} ({ledger.data_assets[aid].caveat}){via_note}"
+                )
         for fid in open_blockers:
             if fid in stale_contingent_findings:
                 reasons.append(f"stale_contingent_finding:{fid} (requires valid human-accepted assumption)")
@@ -2792,6 +3117,53 @@ def evaluate_ledger(
                 reasons.append(f"stale_assumption_signoff:{a.id} (wording changed; requires human re-sign-off)")
             else:
                 reasons.append(f"unaccepted_assumption:{a.id} (requires human --by sign-off)")
+
+        chk_eval = claim_check_runner.evaluate_check_receipt(
+            c,
+            ledger.check_receipts.get(cid),
+            current_evidence_hash=ehash,
+            check_hashes=check_hashes_by_claim.get(cid, {}),
+            mode=ledger.check_receipt_mode(c),
+        )
+        check_status = str(chk_eval.get("status") or "not_applicable")
+        for r in chk_eval.get("blocking_reasons") or []:
+            reasons.append(r)
+        if _include_advisories:
+            for w in chk_eval.get("advisory_warnings") or []:
+                check_warnings.append(dict(w))
+
+        prov_claim = prov_claims.get(cid)
+        provenance_status = (
+            str(prov_claim.get("status") or "not_applicable")
+            if isinstance(prov_claim, dict)
+            else "not_applicable"
+        )
+        if isinstance(prov_claim, dict):
+            for r in prov_claim.get("blocking_reasons") or []:
+                reasons.append(r)
+            if _include_advisories:
+                for item in prov_claim.get("contradictions") or []:
+                    entry = dict(item) if isinstance(item, dict) else {"detail": str(item)}
+                    code = entry.get("code", "contradiction")
+                    target = entry.get("target")
+                    detail = entry.get("detail") or entry.get("message") or code
+                    msg = f"{code}: {target} ({detail})" if target else f"{code}: {detail}"
+                    provenance_contradictions.append({
+                        "claim_id": cid,
+                        "mode": prov_claim.get("mode", ledger.provenance_mode(c)),
+                        "message": msg,
+                        **entry,
+                    })
+                for w in prov_claim.get("advisory_warnings") or []:
+                    if isinstance(w, dict):
+                        provenance_warnings.append(dict(w))
+                    else:
+                        provenance_warnings.append({
+                            "claim_id": cid,
+                            "mode": prov_claim.get("mode", ledger.provenance_mode(c)),
+                            "message": str(w),
+                        })
+
         for up in c.depends_on_claims:
             up_st = eff_states[up]
             if up_st in ("open", "retracted", "conjecture"):
@@ -2846,6 +3218,8 @@ def evaluate_ledger(
             own_assumptions=own_dicts,
             inherited_assumptions=inherited,
             flagged_assets=flagged_assets,
+            check_status=check_status,
+            provenance_status=provenance_status,
         )
 
     # Report coverage check ($0) + full-report byte hashes for full-pass invalidation.
@@ -2897,10 +3271,20 @@ def evaluate_ledger(
     dep_warnings: list[dict[str, Any]] = []
     lineage_warnings: list[dict[str, Any]] = []
     if _include_advisories:
+        lineage_warnings.extend(declared_flagged_warnings)
         dep_warnings.extend(_scan_python_local_imports(ledger, root, order))
         lin_dep, lin_gaps = _scan_observed_lineage(ledger, root, order)
         dep_warnings.extend(lin_dep)
         lineage_warnings.extend(lin_gaps)
+        decl_dep, decl_gaps = claim_declared_dag.audit_declared_dependencies(
+            ledger,
+            root,
+            order,
+            graph=declared_graph,
+            workflow_cfg=workflow_cfg,
+        )
+        dep_warnings.extend(decl_dep)
+        lineage_warnings.extend(decl_gaps)
     return EvaluationResult(
         analysis=ledger.analysis,
         graph_hash=graph_hash,
@@ -2913,14 +3297,20 @@ def evaluate_ledger(
         unwaived_hygiene_majors=[dict(u) for u in _unwaived_hygiene_majors(ledger.hygiene_todos)],
         dependency_warnings=dep_warnings,
         lineage_warnings=lineage_warnings,
+        check_warnings=check_warnings,
+        provenance_contradictions=provenance_contradictions,
+        provenance_warnings=provenance_warnings,
     )
 
 
-# A conjecture is crystallizable as exploratory, but not when its data or premises are
-# known to be bad: missing, unsafe or unreadable evidence, a flagged data asset, an open
-# epistemic finding, or a retracted or compromised claim anywhere upstream.
+# A conjecture is crystallizable as exploratory, but not when its data, premises,
+# or opted-in verification policies are failing or unmet: missing/unsafe/unreadable
+# evidence, flagged data asset, open epistemic finding, check/provenance policy blockers,
+# or a retracted/compromised claim anywhere upstream.
 _CONJECTURE_BLOCKING_PREFIXES = (
     *_OWN_BAD_PREMISE_PREFIXES,
+    *_CHECK_BLOCKING_PREFIXES,
+    *_PROVENANCE_BLOCKING_PREFIXES,
     "upstream_retracted:",
     "upstream_compromised:",
 )
@@ -2997,12 +3387,24 @@ def gate_crystallize(
     relevant_dep_warnings = [
         w for w in ev.dependency_warnings if w.get("claim_id") in relevant_claims
     ]
+    relevant_check_warnings = [
+        w for w in ev.check_warnings if w.get("claim_id") in relevant_claims
+    ]
+    relevant_prov_contradictions = [
+        w for w in ev.provenance_contradictions if w.get("claim_id") in relevant_claims
+    ]
+    relevant_prov_warnings = [
+        w for w in ev.provenance_warnings if w.get("claim_id") in relevant_claims
+    ]
     return {
         "eligible": len(blocked) == 0,
         "allowed": allowed,
         "blocked": blocked,
         "dependency_warnings": relevant_dep_warnings,
         "lineage_warnings": ev.lineage_warnings,
+        "check_warnings": relevant_check_warnings,
+        "provenance_contradictions": relevant_prov_contradictions,
+        "provenance_warnings": relevant_prov_warnings,
         "graph_hash": ev.graph_hash,
     }
 
@@ -3030,7 +3432,14 @@ def plan_review(
             retracted.append(cid)
         elif cev.effective_state == "conjecture":
             conjectures.append(cid)
-            if not cev.hash_synced or not cev.cleared_hash or cev.open_blockers or cev.flagged_assets:
+            conjecture_bad = any(r.startswith(_CONJECTURE_BLOCKING_PREFIXES) for r in cev.reasons)
+            if (
+                not cev.hash_synced
+                or not cev.cleared_hash
+                or cev.open_blockers
+                or cev.flagged_assets
+                or conjecture_bad
+            ):
                 dirty.append(cid)
                 reasons[cid] = cev.reasons or ["unreviewed_conjecture"]
             else:
@@ -3078,8 +3487,193 @@ def plan_review(
         "unwaived_hygiene_majors": ev.unwaived_hygiene_majors,
         "dependency_warnings": ev.dependency_warnings,
         "lineage_warnings": ev.lineage_warnings,
+        "check_warnings": ev.check_warnings,
+        "provenance_contradictions": ev.provenance_contradictions,
+        "provenance_warnings": ev.provenance_warnings,
         "graph_hash": ev.graph_hash,
         "full_snapshot_hash": ev.full_snapshot_hash,
+    }
+
+
+def run_ledger_checks(
+    ledger: ClaimLedger,
+    repo_root: Path,
+    *,
+    claim_ids: list[str] | None = None,
+    runner: str = "auto",
+    python_exe: str | None = None,
+    rscript_exe: str | None = None,
+    timeout_s: float = claim_check_runner.DEFAULT_CHECK_TIMEOUT_S,
+    ledger_path: Path | None = None,
+) -> dict[str, Any]:
+    """Execute declared `depends_on.checks` and build snapshot-bound receipts without locking."""
+    root = Path(os.path.abspath(repo_root))
+    order = topological_order(ledger)
+    for asset in ledger.data_assets.values():
+        if asset.path:
+            try:
+                _resolve_contained_path(asset.path, root)
+            except UnsafePathError:
+                pass
+    cmap = ledger.claim_map()
+    if claim_ids is not None:
+        targets: list[str] = []
+        seen: set[str] = set()
+        for raw in claim_ids:
+            cid = raw.strip()
+            if not cid:
+                continue
+            claim = ledger.get_claim(cid)
+            if not claim.checks:
+                raise ClaimLedgerError(f"claim {cid}: has no depends_on.checks declared")
+            if cid not in seen:
+                targets.append(cid)
+                seen.add(cid)
+    else:
+        targets = [cid for cid in order if cmap[cid].checks]
+
+    receipts: dict[str, dict[str, Any]] = {}
+    for cid in targets:
+        receipts[cid] = claim_check_runner.run_claim_checks(
+            cmap[cid],
+            ledger,
+            root,
+            runner=runner,
+            python_exe=python_exe,
+            rscript_exe=rscript_exe,
+            timeout_s=timeout_s,
+            ledger_path=ledger_path,
+        )
+    all_passed = all(r.get("status") == "passed" for r in receipts.values())
+    return {
+        "analysis": ledger.analysis,
+        "ran_claims": targets,
+        "receipts": receipts,
+        "all_passed": all_passed,
+    }
+
+
+def verify_ledger(
+    ledger: ClaimLedger,
+    repo_root: Path,
+    *,
+    claim_ids: list[str] | None = None,
+    provenance_mode: str | None = None,
+    check_mode: str | None = None,
+    state_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Read-only verification of check receipts + mechanical table/value provenance."""
+    if provenance_mode is not None and provenance_mode not in PROVENANCE_MODES:
+        raise ClaimLedgerError(
+            f"Invalid provenance_mode {provenance_mode!r} (expected one of {', '.join(PROVENANCE_MODES)})"
+        )
+    if check_mode is not None and check_mode not in CHECK_RECEIPT_MODES:
+        raise ClaimLedgerError(
+            f"Invalid check_mode {check_mode!r} (expected one of {', '.join(CHECK_RECEIPT_MODES)})"
+        )
+    root = Path(os.path.abspath(repo_root))
+    order = topological_order(ledger)
+    for asset in ledger.data_assets.values():
+        if asset.path:
+            try:
+                _resolve_contained_path(asset.path, root)
+            except UnsafePathError:
+                pass
+    cmap = ledger.claim_map()
+    if claim_ids is not None:
+        selected_set: set[str] = set()
+        for raw in claim_ids:
+            cid = raw.strip()
+            if cid:
+                ledger.get_claim(cid)
+                selected_set.add(cid)
+        selected = [cid for cid in order if cid in selected_set]
+    else:
+        selected = list(order)
+
+    file_cache: dict[Path, str] = {}
+    report_cache: dict[Path, list[tuple[str, bool]]] = {}
+    ev_hashes: dict[str, str] = {}
+    cur_hashes: dict[str, str] = {}
+    eff_states: dict[str, str] = {}
+    check_hashes_by_claim: dict[str, dict[str, str | None]] = {}
+    for cid in order:
+        c = cmap[cid]
+        chash, ehash, _, _ = compute_claim_hash(
+            c,
+            ledger,
+            root,
+            upstream_states=eff_states,
+            upstream_hashes=cur_hashes,
+            upstream_evidence_hashes=ev_hashes,
+            file_cache=file_cache,
+            report_cache=report_cache,
+            check_hashes_out=check_hashes_by_claim,
+        )
+        cur_hashes[cid] = chash
+        ev_hashes[cid] = ehash
+        eff_states[cid] = c.declared_state
+
+    checks_out: dict[str, dict[str, Any]] = {}
+    for cid in selected:
+        c = cmap[cid]
+        eff_chk_mode = check_mode or ledger.check_receipt_mode(c)
+        checks_out[cid] = claim_check_runner.evaluate_check_receipt(
+            c,
+            ledger.check_receipts.get(cid),
+            current_evidence_hash=ev_hashes[cid],
+            check_hashes=check_hashes_by_claim.get(cid, {}),
+            mode=eff_chk_mode,
+        )
+
+    prov_full = _run_provenance_verification(
+        ledger,
+        root,
+        order,
+        provenance_mode_override=provenance_mode,
+        state_dir=state_dir,
+    )
+    filtered_prov_claims = {
+        cid: prov_full["claims"][cid] for cid in selected if cid in prov_full["claims"]
+    }
+    prov_summary = {
+        "verified": 0,
+        "unverified": 0,
+        "contradiction": 0,
+        "not_applicable": 0,
+        "total_contradictions": 0,
+        "total_unverified": 0,
+    }
+    for pdata in filtered_prov_claims.values():
+        st = pdata.get("status", "not_applicable")
+        if st in ("verified", "unverified", "contradiction", "not_applicable"):
+            prov_summary[st] += 1
+        prov_summary["total_contradictions"] += len(pdata.get("contradictions") or [])
+        prov_summary["total_unverified"] += len(pdata.get("unverified") or [])
+    prov_out = {
+        "default_mode": prov_full["default_mode"],
+        "coverage": prov_full["coverage"],
+        "claims": filtered_prov_claims,
+        "summary": prov_summary,
+    }
+
+    blocking_reasons: dict[str, list[str]] = {}
+    for cid in selected:
+        reasons_cid = list(checks_out[cid].get("blocking_reasons") or []) + list(
+            (filtered_prov_claims.get(cid) or {}).get("blocking_reasons") or []
+        )
+        if reasons_cid:
+            blocking_reasons[cid] = reasons_cid
+
+    return {
+        "analysis": ledger.analysis,
+        "selected_claims": selected,
+        "check_mode_override": check_mode,
+        "provenance_mode_override": provenance_mode,
+        "passed": len(blocking_reasons) == 0,
+        "blocking_reasons": blocking_reasons,
+        "checks": checks_out,
+        "provenance": prov_out,
     }
 
 
@@ -3530,7 +4124,9 @@ def parse_bind_specs(bind_args: list[str]) -> dict[str, tuple[list[str], str, st
     return out
 
 
-def _transitive_claim_artifacts(claim: Claim, ledger: ClaimLedger) -> list[str]:
+def _transitive_claim_artifacts(
+    claim: Claim, ledger: ClaimLedger, repo_root: Path | None = None
+) -> list[str]:
     """Collect all repo-relative artifact paths owned by `claim` and its transitive upstream claims."""
     cmap = ledger.claim_map()
     visited: set[str] = set()
@@ -3547,6 +4143,13 @@ def _transitive_claim_artifacts(claim: Claim, ledger: ClaimLedger) -> list[str]:
         paths.update(cur.scripts)
         paths.update(cur.tables)
         paths.update(cur.checks)
+        paths.update(cur.value_files)
+        if (
+            repo_root is not None
+            and ledger.provenance_mode(cur) != "advisory"
+            and hasattr(claim_provenance_verifier, "discover_claim_value_files")
+        ):
+            paths.update(claim_provenance_verifier.discover_claim_value_files(cur, ledger, repo_root))
         for aid in cur.data_assets:
             a = ledger.data_assets.get(aid)
             if a and a.path:
@@ -3573,7 +4176,7 @@ def _artifacts_newer_than(paths: list[str], repo_root: Path, review_mtime_ns: in
     return newer
 
 
-def _all_ledger_artifacts(ledger: ClaimLedger) -> list[str]:
+def _all_ledger_artifacts(ledger: ClaimLedger, repo_root: Path | None = None) -> list[str]:
     paths: set[str] = set()
     for c in ledger.claims:
         if c.report:
@@ -3581,6 +4184,13 @@ def _all_ledger_artifacts(ledger: ClaimLedger) -> list[str]:
         paths.update(c.scripts)
         paths.update(c.tables)
         paths.update(c.checks)
+        paths.update(c.value_files)
+        if (
+            repo_root is not None
+            and ledger.provenance_mode(c) != "advisory"
+            and hasattr(claim_provenance_verifier, "discover_claim_value_files")
+        ):
+            paths.update(claim_provenance_verifier.discover_claim_value_files(c, ledger, repo_root))
     for a in ledger.data_assets.values():
         if a.path:
             paths.add(a.path)
@@ -4013,12 +4623,76 @@ def ingest_review(
     cleared_now: list[str] = []
     clear_skipped: list[dict[str, Any]] = []
     verified_evidence: dict[str, str] = {}
-    ev_cur = evaluate_ledger(
-        ledger, root_abs, _file_cache=file_cache, _report_cache=report_cache, _include_advisories=False
+    hashed_vf_by_claim: dict[str, dict[str, str | None]] = {}
+    value_file_race: dict[str, str] = {}
+    ev_pre = evaluate_ledger(
+        ledger,
+        root_abs,
+        _file_cache=file_cache,
+        _report_cache=report_cache,
+        _include_advisories=False,
+        _include_provenance=False,
+        _value_file_hashes_out=hashed_vf_by_claim,
     )
+    prov_cache: dict[str, Any] | None = None
+    tracked_vf_rels: set[str] = {
+        vf_rel
+        for vf_map in hashed_vf_by_claim.values()
+        for vf_rel in vf_map
+    }
+    for c in ledger.claims:
+        tracked_vf_rels.update(c.value_files)
+
+    def _evict_vf_cache() -> None:
+        for vf_rel in tracked_vf_rels:
+            file_cache.pop(root_abs / vf_rel, None)
+            file_cache.pop(Path(os.path.abspath(root_abs / vf_rel)), None)
+
+    if ledger.has_enforcing_provenance():
+        prov_cache = _run_provenance_verification(ledger, root_abs, ev_pre.topo_order)
+        prov_claims_map = prov_cache.get("claims") or {}
+        for cid in ev_pre.topo_order:
+            if ledger.provenance_mode(cmap[cid]) == "advisory":
+                continue
+            prov_vf = (prov_claims_map.get(cid) or {}).get("value_file_hashes")
+            if not isinstance(prov_vf, dict):
+                continue
+            tracked_vf_rels.update(prov_vf.keys())
+            eval_vf = {
+                k: v for k, v in (hashed_vf_by_claim.get(cid) or {}).items() if v is not None
+            }
+            if eval_vf != prov_vf:
+                value_file_race[cid] = "stale_review:value_file_changed_during_verification"
+        # Drop cached value-file digests so post-provenance evaluation re-reads live value files
+        # and catches a delete-then-restore or same-mtime swap race between prov_cache and ev_cur.
+        _evict_vf_cache()
+        post_prov_vf: dict[str, dict[str, str | None]] = {}
+        ev_cur = evaluate_ledger(
+            ledger,
+            root_abs,
+            _file_cache=file_cache,
+            _report_cache=report_cache,
+            _include_advisories=False,
+            _provenance_result=prov_cache,
+            _value_file_hashes_out=post_prov_vf,
+        )
+        for cid in ev_cur.topo_order:
+            tracked_vf_rels.update((post_prov_vf.get(cid) or {}).keys())
+            if ledger.provenance_mode(cmap[cid]) == "advisory":
+                continue
+            prov_vf = (prov_claims_map.get(cid) or {}).get("value_file_hashes")
+            if not isinstance(prov_vf, dict):
+                continue
+            cur_vf = {k: v for k, v in (post_prov_vf.get(cid) or {}).items() if v is not None}
+            if cur_vf != prov_vf:
+                value_file_race[cid] = "stale_review:value_file_changed_during_verification"
+    else:
+        ev_cur = ev_pre
 
     def _evidence_passes_snapshot_and_mtime(cid: str, cev: ClaimEvaluation, claim: Claim) -> str | None:
         """Return None if `cid` passes review-time snapshot + transitive mtime checks, else skip reason."""
+        if cid in value_file_race:
+            return value_file_race[cid]
         if prior_review is not None:
             if cid not in pinned_evidence:
                 return "stale_review:claim_missing_from_pinned_review"
@@ -4034,20 +4708,37 @@ def ingest_review(
         else:
             return missing_snapshot_reason
         newer_artifacts = _artifacts_newer_than(
-            _transitive_claim_artifacts(claim, ledger), root_abs, rev_mtime_ns
+            _transitive_claim_artifacts(claim, ledger, root_abs), root_abs, rev_mtime_ns
         )
         if newer_artifacts:
             return f"stale_review:artifact_modified_after_review:{','.join(newer_artifacts)}"
         return None
 
+    prior_clear_state: dict[str, tuple[str | None, str | None, str | None, str | None]] = {}
     for cid in ev_cur.topo_order:
         if cid not in clear_set:
             continue
         if cleared_now:
-            # Reuses cached file/report digests (zero extra disk reads).
+            # Evict cached value-file digests so each clear-loop re-evaluation reads live
+            # value-file bytes from disk (catching same-mtime replacements mid-loop).
+            _evict_vf_cache()
+            loop_vf: dict[str, dict[str, str | None]] = {}
             ev_cur = evaluate_ledger(
-                ledger, root_abs, _file_cache=file_cache, _report_cache=report_cache, _include_advisories=False
+                ledger,
+                root_abs,
+                _file_cache=file_cache,
+                _report_cache=report_cache,
+                _include_advisories=False,
+                _provenance_result=prov_cache,
+                _value_file_hashes_out=loop_vf,
             )
+            for _lcid, _lmap in loop_vf.items():
+                tracked_vf_rels.update(_lmap.keys())
+            if prov_cache is not None and ledger.provenance_mode(cmap[cid]) != "advisory":
+                prov_vf = ((prov_cache.get("claims") or {}).get(cid) or {}).get("value_file_hashes")
+                cur_vf = {k: v for k, v in (loop_vf.get(cid) or {}).items() if v is not None}
+                if isinstance(prov_vf, dict) and cur_vf != prov_vf:
+                    value_file_race[cid] = "stale_review:value_file_changed_during_verification"
         cev = ev_cur.claims[cid]
         claim = cmap[cid]
         freshness_err = _evidence_passes_snapshot_and_mtime(cid, cev, claim)
@@ -4076,23 +4767,94 @@ def ingest_review(
         if upstream_bad:
             clear_skipped.append({"claim_id": cid, "reason": ";".join(upstream_bad)})
             continue
+        check_bad = [r for r in cev.reasons if r.startswith(_CHECK_BLOCKING_PREFIXES)]
+        if check_bad:
+            clear_skipped.append({"claim_id": cid, "reason": ";".join(check_bad)})
+            continue
+        prov_bad = [r for r in cev.reasons if r.startswith(_PROVENANCE_BLOCKING_PREFIXES)]
+        if prov_bad:
+            clear_skipped.append({"claim_id": cid, "reason": ";".join(prov_bad)})
+            continue
 
+        prior_clear_state[cid] = (
+            claim.cleared_hash,
+            claim.cleared_at,
+            claim.cleared_by_review,
+            claim.cleared_by_review_hash,
+        )
         claim.cleared_hash = cev.current_hash
         claim.cleared_at = ts
         claim.cleared_by_review = rev_rel
         claim.cleared_by_review_hash = rev_hash
         cleared_now.append(cid)
 
+    _evict_vf_cache()
+    final_vf: dict[str, dict[str, str | None]] = {}
     ev_final = evaluate_ledger(
-        ledger, root_abs, _file_cache=file_cache, _report_cache=report_cache, _include_advisories=False
+        ledger,
+        root_abs,
+        _file_cache=file_cache,
+        _report_cache=report_cache,
+        _include_advisories=False,
+        _provenance_result=prov_cache,
+        _value_file_hashes_out=final_vf,
     )
+    if prov_cache is not None:
+        prov_claims_map = prov_cache.get("claims") or {}
+        for cid in ev_final.topo_order:
+            if ledger.provenance_mode(cmap[cid]) == "advisory":
+                continue
+            prov_vf = (prov_claims_map.get(cid) or {}).get("value_file_hashes")
+            if not isinstance(prov_vf, dict):
+                continue
+            cur_vf = {k: v for k, v in (final_vf.get(cid) or {}).items() if v is not None}
+            if cur_vf != prov_vf:
+                value_file_race[cid] = "stale_review:value_file_changed_during_verification"
+
+    # [R5-P2-1 + R6-P2-1] Propagate any value-file race (including on already-standing upstream
+    # claims not cleared in this ingest) across the DAG: roll back cleared descendants and drop
+    # all tainted claims from `verified_evidence` before pinning or returning.
+    raced_or_tainted: set[str] = set(value_file_race.keys())
+    if raced_or_tainted:
+        rolled_back: set[str] = set()
+        for cid in ev_final.topo_order:
+            raced_ancestor = next(
+                (up for up in cmap[cid].depends_on_claims if up in raced_or_tainted), None
+            )
+            if cid in raced_or_tainted or raced_ancestor is not None:
+                raced_or_tainted.add(cid)
+                verified_evidence.pop(cid, None)
+                if cid in prior_clear_state:
+                    prev_hash, prev_at, prev_rev, prev_rev_hash = prior_clear_state[cid]
+                    c_obj = cmap[cid]
+                    c_obj.cleared_hash = prev_hash
+                    c_obj.cleared_at = prev_at
+                    c_obj.cleared_by_review = prev_rev
+                    c_obj.cleared_by_review_hash = prev_rev_hash
+                    rolled_back.add(cid)
+                    reason = (
+                        value_file_race[cid]
+                        if cid in value_file_race
+                        else f"upstream_value_file_race:{raced_ancestor}"
+                    )
+                    clear_skipped.append({"claim_id": cid, "reason": reason})
+        if rolled_back:
+            cleared_now = [cid for cid in cleared_now if cid not in rolled_back]
+            ev_final = evaluate_ledger(
+                ledger,
+                root_abs,
+                _file_cache=file_cache,
+                _report_cache=report_cache,
+                _include_advisories=False,
+                _provenance_result=prov_cache,
+            )
 
     if prior_review is None:
         # Pin every claim whose evidence this review verifiably saw, not only the --clear
         # list, so a later re-ingest of the same review can clear a claim once its
         # blockers are resolved (e.g. accept-assumption + resolve --status accepted_contingent).
         for cid in ev_final.topo_order:
-            if cid in verified_evidence:
+            if cid in verified_evidence or cid in raced_or_tainted:
                 continue
             cev_pin = ev_final.claims[cid]
             if _evidence_passes_snapshot_and_mtime(cid, cev_pin, cmap[cid]) is None:
@@ -4101,7 +4863,7 @@ def ingest_review(
     full_recorded = False
     full_skipped_reason: str | None = None
     if is_full_review:
-        all_artifacts = _all_ledger_artifacts(ledger)
+        all_artifacts = _all_ledger_artifacts(ledger, root_abs)
         missing_artifacts = []
         for rel in all_artifacts:
             try:
@@ -4112,7 +4874,9 @@ def ingest_review(
                 missing_artifacts.append(rel)
         newer_artifacts = _artifacts_newer_than(all_artifacts, root_abs, rev_mtime_ns)
         full_hdr_err = _check_full_review_eligibility(report_meta, ledger_analysis=ledger.analysis)
-        if missing_artifacts:
+        if value_file_race:
+            full_skipped_reason = "stale_review:value_file_changed_during_verification"
+        elif missing_artifacts:
             full_skipped_reason = f"missing_artifacts:{','.join(missing_artifacts)}"
         elif newer_artifacts:
             full_skipped_reason = f"stale_review:artifact_modified_after_review:{','.join(newer_artifacts)}"
@@ -4252,6 +5016,25 @@ def _cmd_check(args: argparse.Namespace) -> int:
             print(f"  [lineage] {lw['message']}")
         if len(ev.lineage_warnings) > 5:
             print(f"  [lineage] ... and {len(ev.lineage_warnings) - 5} more (use --json for full list)")
+        for cw in ev.check_warnings[:5]:
+            print(f"  [check] {cw['claim_id']}: {cw['message']}")
+        if len(ev.check_warnings) > 5:
+            print(f"  [check] ... and {len(ev.check_warnings) - 5} more (use --json for full list)")
+        for pc in ev.provenance_contradictions[:5]:
+            print(f"  [provenance] {pc['claim_id']}: {pc.get('message', pc.get('code', 'contradiction'))}")
+        if len(ev.provenance_contradictions) > 5:
+            print(
+                f"  [provenance] ... and {len(ev.provenance_contradictions) - 5} more "
+                "(use --json or `verify` for full list)"
+            )
+        nc_prov_warns = [w for w in ev.provenance_warnings if w.get("mode") == "no-contradictions"]
+        for pw in nc_prov_warns[:5]:
+            print(f"  [provenance-unverified] {pw['claim_id']}: {pw['message']}")
+        if len(nc_prov_warns) > 5:
+            print(
+                f"  [provenance-unverified] ... and {len(nc_prov_warns) - 5} more "
+                "(use --json or `verify` for full list)"
+            )
         if ev.hygiene_todos:
             print(f"  [hygiene] {len(ev.hygiene_todos)} non-blocking todo item(s)")
         for u in ev.unmapped_findings:
@@ -4293,6 +5076,21 @@ def _cmd_gate_crystallize(args: argparse.Namespace) -> int:
             print(f"  [lineage] {lw['message']}")
         if len(res.get("lineage_warnings", [])) > 5:
             print(f"  [lineage] ... and {len(res['lineage_warnings']) - 5} more")
+        for cw in res.get("check_warnings", [])[:5]:
+            print(f"  [check] {cw['claim_id']}: {cw['message']}")
+        if len(res.get("check_warnings", [])) > 5:
+            print(f"  [check] ... and {len(res['check_warnings']) - 5} more")
+        for pc in res.get("provenance_contradictions", [])[:5]:
+            print(f"  [provenance] {pc['claim_id']}: {pc.get('message', pc.get('code', 'contradiction'))}")
+        if len(res.get("provenance_contradictions", [])) > 5:
+            print(f"  [provenance] ... and {len(res['provenance_contradictions']) - 5} more")
+        nc_prov_warns = [
+            w for w in res.get("provenance_warnings", []) if w.get("mode") == "no-contradictions"
+        ]
+        for pw in nc_prov_warns[:5]:
+            print(f"  [provenance-unverified] {pw['claim_id']}: {pw['message']}")
+        if len(nc_prov_warns) > 5:
+            print(f"  [provenance-unverified] ... and {len(nc_prov_warns) - 5} more")
     return 0 if res["eligible"] else 1
 
 
@@ -4307,7 +5105,7 @@ def _cmd_plan_review(args: argparse.Namespace) -> int:
             full_pass_threshold=args.full_threshold,
         )
         if args.write:
-            ev = evaluate_ledger(ledger, root, _include_advisories=False)
+            ev = evaluate_ledger(ledger, root, _include_advisories=False, _include_provenance=False)
             ledger.review_snapshots[ev.full_snapshot_hash] = {
                 "created_at": utc_now_iso(),
                 "evidence_hashes": {cid: ev.claims[cid].evidence_hash for cid in ev.topo_order},
@@ -4337,6 +5135,27 @@ def _cmd_plan_review(args: argparse.Namespace) -> int:
             print(f"  [lineage] {lw['message']}")
         if len(plan.get("lineage_warnings", [])) > 5:
             print(f"  [lineage] ... and {len(plan['lineage_warnings']) - 5} more (use --json for full list)")
+        for cw in plan.get("check_warnings", [])[:5]:
+            print(f"  [check] {cw['claim_id']}: {cw['message']}")
+        if len(plan.get("check_warnings", [])) > 5:
+            print(f"  [check] ... and {len(plan['check_warnings']) - 5} more (use --json for full list)")
+        for pc in plan.get("provenance_contradictions", [])[:5]:
+            print(f"  [provenance] {pc['claim_id']}: {pc.get('message', pc.get('code', 'contradiction'))}")
+        if len(plan.get("provenance_contradictions", [])) > 5:
+            print(
+                f"  [provenance] ... and {len(plan['provenance_contradictions']) - 5} more "
+                "(use --json or `verify` for full list)"
+            )
+        nc_prov_warns = [
+            w for w in plan.get("provenance_warnings", []) if w.get("mode") == "no-contradictions"
+        ]
+        for pw in nc_prov_warns[:5]:
+            print(f"  [provenance-unverified] {pw['claim_id']}: {pw['message']}")
+        if len(nc_prov_warns) > 5:
+            print(
+                f"  [provenance-unverified] ... and {len(nc_prov_warns) - 5} more "
+                "(use --json or `verify` for full list)"
+            )
     _print_dry_run_note(args)
     return 0
 
@@ -4394,16 +5213,158 @@ def _cmd_accept_assumption(args: argparse.Namespace) -> int:
     return 0
 
 
+def sync_declared_deps(
+    ledger: ClaimLedger,
+    repo_root: Path,
+    *,
+    claim_ids: list[str] | None = None,
+    include_scripts: bool = True,
+    include_assets: bool = True,
+    include_claims: bool = True,
+) -> dict[str, Any]:
+    """Populate missing ``depends_on`` edges from ``.living/log/declared-steps/``."""
+    root = Path(os.path.abspath(repo_root))
+    order = topological_order(ledger)
+    try:
+        res = claim_declared_dag.sync_declared_dependencies(
+            ledger,
+            root,
+            order,
+            claim_ids=claim_ids,
+            include_scripts=include_scripts,
+            include_assets=include_assets,
+            include_claims=include_claims,
+        )
+    except ValueError as exc:
+        raise ClaimLedgerError(str(exc)) from exc
+    # Verify DAG integrity (no cycles or dangling references) after mutation.
+    topological_order(ledger)
+    return res
+
+
+def blast_radius(
+    ledger: ClaimLedger,
+    repo_root: Path,
+    targets: list[str],
+    *,
+    param_keys: list[str] | None = None,
+) -> dict[str, Any]:
+    """Compute forward blast radius across declared workflow steps and the claim DAG."""
+    root = Path(os.path.abspath(repo_root))
+    order = topological_order(ledger)
+    try:
+        return claim_declared_dag.compute_blast_radius(
+            ledger,
+            root,
+            order,
+            targets,
+            param_keys=param_keys,
+        )
+    except ValueError as exc:
+        raise ClaimLedgerError(str(exc)) from exc
+
+
 def _cmd_flag_asset(args: argparse.Namespace) -> int:
     root, path = _resolve_root_and_path(args)
-    _, asset = mutate_ledger(
+    updated_ledger, asset = mutate_ledger(
         path,
         root,
         lambda ledger: ledger.flag_data_asset(args.asset, caveat=args.caveat, flagged_by=args.by),
         write=args.write,
     )
+    br: dict[str, Any] | None = None
+    br_error: str | None = None
+    try:
+        br = blast_radius(updated_ledger, root, [asset.id])
+    except ClaimLedgerError as exc:
+        br_error = str(exc)
+    if getattr(args, "json", False):
+        payload: dict[str, Any] = {"asset": asset.to_dict(), "blast_radius": br}
+        if br_error is not None:
+            payload["blast_radius_error"] = br_error
+        print(json.dumps(payload, indent=2))
+        _print_dry_run_note(args)
+        return 0
     print(f"flagged data_asset {asset.id}: {asset.caveat} (by {asset.flagged_by})")
+    if br_error is not None:
+        print(f"  [warning] blast radius unavailable: {br_error}")
+    elif br is not None:
+        if br["affected_claims"] or br["affected_steps"]:
+            claims_str = ", ".join(br["affected_claims"]) or "(none)"
+            print(
+                f"  blast radius: {len(br['affected_steps'])} declared step(s), "
+                f"{len(br['affected_outputs'])} output(s), "
+                f"{len(br['affected_claims'])} claim(s) [{claims_str}]"
+            )
+        if br.get("truncated"):
+            print("  [warning] declared-workflow blast radius was truncated; downstream impact list is incomplete")
     _print_dry_run_note(args)
+    return 0
+
+
+def _cmd_sync_declared_deps(args: argparse.Namespace) -> int:
+    root, path = _resolve_root_and_path(args)
+    claim_ids = _parse_claim_id_args(args.claim)
+
+    def _op(ledger: ClaimLedger) -> dict[str, Any]:
+        return sync_declared_deps(
+            ledger,
+            root,
+            claim_ids=claim_ids,
+            include_scripts=not args.no_scripts,
+            include_assets=not args.no_assets,
+            include_claims=not args.no_claims,
+        )
+
+    _, res = mutate_ledger(path, root, _op, write=args.write)
+    if args.json:
+        print(json.dumps(res, indent=2))
+        _print_dry_run_note(args)
+        return 0
+    if not res["has_declared_steps"]:
+        print("sync-declared-deps: no declared steps found in .living/log/declared-steps/")
+        return 0
+    if not res["updated_claims"]:
+        print("sync-declared-deps: all selected claims already declare discovered upstream edges")
+        for g in res.get("gaps") or []:
+            print(f"  [gap] {g.get('message', g.get('kind', 'declared-steps gap'))}")
+        return 0
+    print(
+        f"sync-declared-deps: {res['total_edges_added']} edge(s) across "
+        f"{len(res['updated_claims'])} claim(s)"
+    )
+    for cid in res["updated_claims"]:
+        ch = res["changes"][cid]
+        parts: list[str] = []
+        if ch.get("claims"):
+            parts.append("claims+=" + ",".join(ch["claims"]))
+        if ch.get("scripts"):
+            parts.append("scripts+=" + ",".join(ch["scripts"]))
+        if ch.get("data_assets"):
+            parts.append("data_assets+=" + ",".join(ch["data_assets"]))
+        print(f"  {cid}: {'; '.join(parts)}")
+    for sk in res.get("skipped") or []:
+        print(f"  [skipped] {sk['message']}")
+    for g in res.get("gaps") or []:
+        print(f"  [gap] {g.get('message', g.get('kind', 'declared-steps gap'))}")
+    _print_dry_run_note(args)
+    return 0
+
+
+def _cmd_blast_radius(args: argparse.Namespace) -> int:
+    root, path = _resolve_root_and_path(args)
+    ledger = load_ledger(path, root)
+    param_keys = [
+        tok.strip()
+        for chunk in (args.param or [])
+        for tok in chunk.split(",")
+        if tok.strip()
+    ]
+    res = blast_radius(ledger, root, args.targets, param_keys=param_keys or None)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(claim_declared_dag.format_blast_radius_report(res))
     return 0
 
 
@@ -4438,6 +5399,191 @@ def _cmd_resolve(args: argparse.Namespace) -> int:
     print(f"marked {args.claim}/{f.id} -> {f.status}")
     _print_dry_run_note(args)
     return 0
+
+
+def _parse_claim_id_args(raw_list: list[str]) -> list[str] | None:
+    if not raw_list:
+        return None
+    out: list[str] = []
+    for chunk in raw_list:
+        for tok in chunk.split(","):
+            s = tok.strip()
+            if s:
+                out.append(s)
+    if not out:
+        raise ClaimLedgerError("--claim requires at least one non-empty claim ID")
+    return out
+
+
+def persist_check_receipts(
+    ledger_path: Path,
+    repo_root: Path,
+    receipts: dict[str, dict[str, Any]],
+    *,
+    expected_checks_by_claim: dict[str, set[str]],
+    pre_receipts_by_claim: dict[str, dict[str, Any] | None],
+) -> ClaimLedger:
+    """Atomically publish check receipts under lock, rejecting stale/overtaking writes."""
+    root = Path(os.path.abspath(repo_root))
+
+    def _persist(fresh: ClaimLedger) -> None:
+        fresh_ev = evaluate_ledger(
+            fresh, root, _include_advisories=False, _include_provenance=False
+        )
+        # Validate every target claim BEFORE mutating so publication is all-or-nothing.
+        for cid, receipt in receipts.items():
+            fresh_claim = fresh.get_claim(cid)
+            if set(fresh_claim.checks) != expected_checks_by_claim.get(cid, set()):
+                raise ClaimLedgerError(
+                    f"claim {cid}: depends_on.checks changed concurrently while checks ran; "
+                    "refusing to publish stale receipt"
+                )
+            expected_ev = (
+                receipt.get("evidence_hash_after")
+                if receipt.get("status") == "mutated"
+                else receipt.get("evidence_hash")
+            )
+            current_ev = fresh_ev.claims[cid].evidence_hash
+            if current_ev != expected_ev:
+                raise ClaimLedgerError(
+                    f"claim {cid}: evidence changed concurrently while checks ran "
+                    f"(receipt={expected_ev}, current={current_ev}); refusing to publish stale receipt"
+                )
+            existing = fresh.check_receipts.get(cid)
+            prior = pre_receipts_by_claim.get(cid)
+            if existing is not None and existing != prior:
+                ex_ns = existing.get("ran_at_ns")
+                new_ns = receipt.get("ran_at_ns")
+                ex_ran = existing.get("ran_at")
+                new_ran = receipt.get("ran_at")
+                ex_passed = existing.get("status") == "passed"
+                new_passed = receipt.get("status") == "passed"
+                if (
+                    isinstance(ex_ns, int)
+                    and not isinstance(ex_ns, bool)
+                    and isinstance(new_ns, int)
+                    and not isinstance(new_ns, bool)
+                ):
+                    newer = new_ns > ex_ns or (new_ns == ex_ns and ex_passed and not new_passed)
+                elif isinstance(ex_ran, str) and isinstance(new_ran, str):
+                    newer = new_ran > ex_ran or (new_ran == ex_ran and ex_passed and not new_passed)
+                else:
+                    newer = False
+                if not newer:
+                    raise ClaimLedgerError(
+                        f"claim {cid}: a newer or concurrent check receipt was published while "
+                        "checks ran; refusing to overwrite newer evidence"
+                    )
+        for cid, receipt in receipts.items():
+            fresh.check_receipts[cid] = copy.deepcopy(receipt)
+
+    updated, _ = mutate_ledger(ledger_path, root, _persist, write=True)
+    return updated
+
+
+def _cmd_run_checks(args: argparse.Namespace) -> int:
+    root, path = _resolve_root_and_path(args)
+    ledger = load_ledger(path, root)
+    claim_ids = _parse_claim_id_args(args.claim)
+    order = topological_order(ledger)
+    cmap = ledger.claim_map()
+    if claim_ids is not None:
+        preview_targets = [cid for cid in claim_ids if cid in cmap]
+    else:
+        preview_targets = [cid for cid in order if cmap[cid].checks]
+    pre_checks = {cid: set(cmap[cid].checks) for cid in preview_targets}
+    pre_receipts = {cid: copy.deepcopy(ledger.check_receipts.get(cid)) for cid in preview_targets}
+
+    res = run_ledger_checks(
+        ledger,
+        root,
+        claim_ids=claim_ids,
+        runner=args.runner,
+        python_exe=args.python,
+        rscript_exe=args.rscript,
+        timeout_s=args.timeout,
+        ledger_path=path,
+    )
+    if args.write and res["receipts"]:
+        persist_check_receipts(
+            path,
+            root,
+            res["receipts"],
+            expected_checks_by_claim=pre_checks,
+            pre_receipts_by_claim=pre_receipts,
+        )
+
+    if args.json:
+        print(json.dumps(res, indent=2))
+        if res["receipts"]:
+            _print_dry_run_note(args)
+    else:
+        if not res["ran_claims"]:
+            print("claim_ledger run-checks: no claims declare depends_on.checks")
+        else:
+            print(
+                f"claim_ledger run-checks  analysis={res['analysis'] or '(unnamed)'}  "
+                f"claims={len(res['ran_claims'])}"
+            )
+            for cid in res["ran_claims"]:
+                rec = res["receipts"][cid]
+                print(
+                    f"  {cid:<8} {rec['status']:<9} "
+                    f"({len(rec['checks'])} check(s), {rec['duration_ms']}ms, "
+                    f"evidence={rec['evidence_hash'][:19]})"
+                )
+                for entry in rec["checks"]:
+                    counts = []
+                    if entry.get("passed_count") is not None:
+                        counts.append(f"{entry['passed_count']} passed")
+                    if entry.get("failed_count"):
+                        counts.append(f"{entry['failed_count']} failed")
+                    if entry.get("skipped_count"):
+                        counts.append(f"{entry['skipped_count']} skipped")
+                    extra = f" [{', '.join(counts)}]" if counts else ""
+                    reason = f" ({entry['failure_reason']})" if entry.get("failure_reason") else ""
+                    print(
+                        f"             - {entry['path']} [{entry['runner']}]: "
+                        f"{entry['status']} (exit={entry['exit_code']}){extra}{reason}"
+                    )
+                if rec.get("mutated_artifacts"):
+                    print(f"             ! mutated artifacts: {', '.join(rec['mutated_artifacts'])}")
+            _print_dry_run_note(args)
+    return 0 if res["all_passed"] else 1
+
+
+def _cmd_verify(args: argparse.Namespace) -> int:
+    root, path = _resolve_root_and_path(args)
+    ledger = load_ledger(path, root)
+    claim_ids = _parse_claim_id_args(args.claim)
+    res = verify_ledger(
+        ledger,
+        root,
+        claim_ids=claim_ids,
+        provenance_mode=args.provenance_mode,
+        check_mode=args.check_mode,
+        state_dir=args.state_dir,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(f"claim_ledger verify  analysis={res['analysis'] or '(unnamed)'}  passed={res['passed']}")
+        any_checks = any(
+            res["checks"][cid]["status"] != "not_applicable" for cid in res["selected_claims"]
+        )
+        if any_checks:
+            print("Check receipts:")
+            for cid in res["selected_claims"]:
+                chk = res["checks"][cid]
+                if chk["status"] == "not_applicable":
+                    continue
+                print(f"  {cid:<8} [{chk['status']}] (mode={chk['mode']})")
+                for r in chk.get("blocking_reasons") or []:
+                    print(f"             ! {r}")
+                for w in chk.get("advisory_warnings") or []:
+                    print(f"             ~ {w['message']}")
+        print(claim_provenance_verifier.format_provenance_report(res["provenance"]))
+    return 0 if res["passed"] else 1
 
 
 def _add_common_flags(p: argparse.ArgumentParser) -> None:
@@ -4503,6 +5649,7 @@ def main(argv: list[str] | None = None) -> int:
     p_flag.add_argument("--by", required=True)
     _add_common_flags(p_flag)
     p_flag.add_argument("--write", action="store_true")
+    p_flag.add_argument("--json", action="store_true")
     p_flag.set_defaults(func=_cmd_flag_asset)
 
     p_unflag = sub.add_parser(
@@ -4526,6 +5673,116 @@ def main(argv: list[str] | None = None) -> int:
     _add_common_flags(p_res)
     p_res.add_argument("--write", action="store_true")
     p_res.set_defaults(func=_cmd_resolve)
+
+    p_run = sub.add_parser(
+        "run-checks",
+        help="execute declared depends_on.checks and record snapshot-bound receipts",
+    )
+    p_run.add_argument(
+        "--claim",
+        action="append",
+        default=[],
+        help="comma-separated claim ID(s) to run checks for (default: all claims declaring depends_on.checks)",
+    )
+    p_run.add_argument(
+        "--runner",
+        default="auto",
+        choices=claim_check_runner.RUNNERS,
+        help="check runner mode (default: auto)",
+    )
+    p_run.add_argument("--python", help="explicit Python executable to run .py checks")
+    p_run.add_argument("--rscript", help="explicit Rscript executable to run .R checks")
+    p_run.add_argument(
+        "--timeout",
+        type=float,
+        default=claim_check_runner.DEFAULT_CHECK_TIMEOUT_S,
+        help="per-check timeout in seconds",
+    )
+    _add_common_flags(p_run)
+    p_run.add_argument("--write", action="store_true", help="persist receipts atomically into claims.json")
+    p_run.add_argument("--json", action="store_true")
+    p_run.set_defaults(func=_cmd_run_checks)
+
+    p_ver = sub.add_parser(
+        "verify",
+        help="read-only check-receipt and mechanical table/value provenance verification",
+    )
+    p_ver.add_argument(
+        "--claim",
+        action="append",
+        default=[],
+        help="comma-separated claim ID(s) to verify (default: all claims)",
+    )
+    p_ver.add_argument(
+        "--provenance-mode",
+        choices=PROVENANCE_MODES,
+        default=None,
+        help="override provenance enforcement mode for this verification run",
+    )
+    p_ver.add_argument(
+        "--check-mode",
+        choices=CHECK_RECEIPT_MODES,
+        default=None,
+        help="override check-receipt enforcement mode for this verification run",
+    )
+    p_ver.add_argument(
+        "--state-dir",
+        type=Path,
+        default=None,
+        help="override Mycelium state directory for read-only lineage lookup",
+    )
+    _add_common_flags(p_ver)
+    p_ver.add_argument("--json", action="store_true")
+    p_ver.set_defaults(func=_cmd_verify)
+
+    p_sync = sub.add_parser(
+        "sync-declared-deps",
+        help="walk .living/log/declared-steps/ backward to auto-populate missing depends_on edges",
+    )
+    p_sync.add_argument(
+        "--claim",
+        action="append",
+        default=[],
+        help="comma-separated claim ID(s) to sync (default: all claims)",
+    )
+    p_sync.add_argument(
+        "--no-scripts",
+        action="store_true",
+        help="do not add discovered upstream scripts/workflow files to depends_on.scripts",
+    )
+    p_sync.add_argument(
+        "--no-assets",
+        action="store_true",
+        help="do not add discovered upstream registered data_assets to depends_on.data_assets",
+    )
+    p_sync.add_argument(
+        "--no-claims",
+        action="store_true",
+        help="do not add discovered upstream claims (from intermediate tables) to depends_on.claims",
+    )
+    _add_common_flags(p_sync)
+    p_sync.add_argument("--write", action="store_true", help="persist updated ledger atomically")
+    p_sync.add_argument("--json", action="store_true")
+    p_sync.set_defaults(func=_cmd_sync_declared_deps)
+
+    p_br = sub.add_parser(
+        "blast-radius",
+        help="walk .living/log/declared-steps/ forward to compute affected steps, outputs, and claims",
+    )
+    p_br.add_argument(
+        "targets",
+        nargs="+",
+        help="data_asset ID(s), repo-relative file path(s), or '<params_file>:<dotted.key>' selector(s)",
+    )
+    p_br.add_argument(
+        "--param",
+        action="append",
+        default=[],
+        help="optional comma-separated DVC dotted parameter key(s) to filter stages reading params.yaml",
+    )
+    _add_common_flags(p_br)
+    p_br.add_argument("--json", action="store_true")
+    p_br.set_defaults(func=_cmd_blast_radius)
 
     args = parser.parse_args(argv)
     try:
