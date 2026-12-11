@@ -649,7 +649,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   turn (no hook) counted it as its reflection and Stop accepted silently.
   Stop now keeps a baseline only when its comparison found no changed file at
   all; any other turn, a notes-only one included, leaves the next turn a
-  fresh snapshot (Claude Code and Codex).
+  fresh snapshot (Claude Code and Codex). For a session scoped to a
+  subproject, the notes folders Stop accepts as its reflection (the
+  repository root's, and those on the session's path) count as changes in
+  that comparison, so a note written to the root's `.living/` is not missed.
 
 - **Stop no longer blocks forever when `.living/` is not updated.** Only a
   `.living/` update lifted the ".living/ not updated" block, so an agent the

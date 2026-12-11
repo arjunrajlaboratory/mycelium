@@ -1788,6 +1788,16 @@ def collect_changes(
     # the session's subproject (see ``_session_scope_roots``).
     activity = _activity_paths(repo_root, activity_file)
     scope_roots = _session_scope_roots(baseline)
+    if scope_roots:
+        # The notes folders Stop accepts as this session's reflection (the
+        # root's and those on the session's path, see ``living_changed``) are
+        # in scope too: a note written there is a change, so Stop never
+        # carries a baseline from before it into the next turn.
+        scope_roots = (
+            *scope_roots,
+            ".living",
+            *(f"{root}/.living" for root in _baseline_nested_roots(baseline)),
+        )
     changed: set[str] = set(activity)
     # One comparator, so one content budget and one decision per path, for
     # both the worktree comparison and the commit history below.
