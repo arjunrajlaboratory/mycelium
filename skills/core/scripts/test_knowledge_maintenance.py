@@ -264,6 +264,80 @@ def test_writer_refuses_unknown_ids_mixed_arguments_and_unsafe_candidate_files(t
     assert _store_titles(_store(home)) == []
 
 
+def _due(store: Path) -> None:
+    store.mkdir(exist_ok=True)
+    (store / ".last-audit").write_text(f"{int(time.time()) - 48 * 3600} daily-audit\n")
+
+
+def _file_ids(cfile: Path) -> dict[str, str]:
+    return {row["id"]: row["title"] for row in json.loads(cfile.read_text())["candidates"]}
+
+
+def test_ids_name_the_learning_its_project_and_the_store(tmp_path, home):
+    # An id from one store's or one project's notice must not select a
+    # candidate in another's file; the same learning, project and store keep
+    # their id from day to day.
+    repo = _repo(tmp_path / "repo", "# Learnings\n" + _learning(_days_ago(1), "Units need conversion."))
+    other = _repo(tmp_path / "other", "# Learnings\n" + _learning(_days_ago(1), "Units need conversion"))
+    cfile = tmp_path / "state" / "candidates.json"
+    cfile.parent.mkdir()
+    ids = {}
+    for name, root in (("a", repo), ("b", repo), ("a again", repo), ("other", other)):
+        store = tmp_path / ("store-" + name.split()[0])
+        _due(store)
+        res = _cli(store, root, "--candidates-file", str(cfile))
+        assert res.returncode == 0, res.stderr
+        [ids[name]] = _file_ids(cfile)
+    assert ids["a"] == ids["a again"]
+    assert len({ids["a"], ids["b"], ids["other"]}) == 3
+    # The file now lists the other project's candidate: store A's id is refused.
+    res = _promote(cfile, ids["a"], repo, home)
+    assert res.returncode == 2 and "not in" in res.stderr
+
+
+def test_a_candidates_file_in_the_store_or_on_the_notice_is_refused(tmp_path, home):
+    # A candidates file inside the knowledge store (directly or through a
+    # symlink) or on the notice itself is neither written nor removed; the
+    # audit still completes and stamps.
+    store = tmp_path / "store"
+    _due(store)
+    (store / "INDEX.md").write_text("# Index\n")
+    repo = _repo(tmp_path / "repo", "# Learnings\n" + _learning(_days_ago(1), "A lesson"))
+    empty = _repo(tmp_path / "empty")
+    link = tmp_path / "link.json"
+    link.symlink_to(store / ".audit-log.md")
+    for target, root in ((store / ".audit-log.md", repo), (link, repo),
+                         (store / "INDEX.md", empty), (store / "new.json", repo)):
+        _due(store)
+        before = (store / "INDEX.md").read_text()
+        res = _cli(store, root, "--candidates-file", str(target))
+        assert res.returncode == 0, res.stderr
+        assert _stamp_is_fresh(store / ".last-audit")
+        assert (store / "INDEX.md").read_text().startswith(before.splitlines()[0])
+        assert (store / ".audit-log.md").read_text().startswith("# Knowledge Audit Log\n")
+        assert not (store / "new.json").exists()
+        assert "KNOWLEDGE PROMOTION" not in res.stdout
+    notice = tmp_path / "notice.txt"
+    _due(store)
+    res = _cli(store, repo, "--notice-file", str(notice), "--candidates-file", str(notice))
+    assert res.returncode == 0, res.stderr
+    assert _stamp_is_fresh(store / ".last-audit")
+    assert not notice.exists() or "KNOWLEDGE PROMOTION" not in notice.read_text()
+
+
+def test_writer_refuses_a_candidates_file_inside_the_store(tmp_path, home):
+    store = _store(home)
+    repo = _repo(tmp_path / "repo")
+    cfile = store / "candidates.json"
+    cfile.write_text(json.dumps({"version": 1, "candidates": [
+        {"id": "abcdef12", "title": "A lesson", "source_root": str(repo),
+         "global_dir": str(store)}]}))
+    cfile.chmod(0o600)
+    res = _promote(cfile, "abcdef12", repo, home)
+    assert res.returncode == 2 and "store" in res.stderr, res.stderr
+    assert _store_titles(store) == []
+
+
 def test_an_unwritable_audit_log_does_not_stop_the_audit(tmp_path, home):
     # Appending to the log is best effort: the stamp and the notice still
     # land, so the audit is not due again at every start.

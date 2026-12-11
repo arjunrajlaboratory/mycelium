@@ -283,17 +283,36 @@ def write_stamp(knowledge_dir: Path, now: int) -> None:
     atomic_write_text(stamp, f"{now} daily-audit\n", root=knowledge_dir.parent)
 
 
-def candidate_ids(candidates: list[tuple[str, str, Path, str]]) -> list[str]:
-    """A short id per candidate, from its title key: the same learning keeps
-    its id from one day's audit to the next."""
+def candidate_ids(candidates: list[tuple[str, str, Path, str]],
+                  knowledge_dir: Path) -> list[str]:
+    """A short id per candidate, from its title key, its source root and the
+    store audited: the same learning in the same project and store keeps its
+    id from one day's audit to the next, and an id from another store's or
+    project's notice selects nothing. The list holds one candidate per title
+    key, so the inputs differ and widening a shared prefix always ends."""
     ids: list[str] = []
-    for _when, _title, _path, key in candidates:
-        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+    for _when, _title, path, key in candidates:
+        seed = "\0".join((key, str(path.parent.parent), str(knowledge_dir)))
+        digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()
         width = 8
         while digest[:width] in ids:
             width += 1
         ids.append(digest[:width])
     return ids
+
+
+def candidates_file_refusal(path: Path, knowledge_dir: Path,
+                            notice_file: Path | None) -> str | None:
+    """Why ``path`` must not be written or removed as the candidates file:
+    it lies in the knowledge store (followed through symlinks) or is the
+    notice itself. None when it may be."""
+    real = Path(os.path.realpath(path))
+    store = Path(os.path.realpath(knowledge_dir))
+    if real == store or store in real.parents:
+        return f"{path} is inside the knowledge store {knowledge_dir}"
+    if notice_file is not None and real == Path(os.path.realpath(notice_file)):
+        return f"{path} is the notice file"
+    return None
 
 
 def write_candidates(path: Path, knowledge_dir: Path,
@@ -351,12 +370,12 @@ def promotion(candidates: list[tuple[str, str, Path, str]], ids: list[str], days
 
 
 def notice(candidates: list[tuple[str, str, Path, str]], stale: int, days: int,
-           stale_days: int, candidates_file: Path | None = None,
+           stale_days: int, knowledge_dir: Path, candidates_file: Path | None = None,
            previous_stale: int | None = None, ids: list[str] | None = None) -> str:
     parts: list[str] = []
     if candidates:
-        parts.append(promotion(candidates, ids or candidate_ids(candidates), days,
-                               candidates_file))
+        parts.append(promotion(candidates, ids or candidate_ids(candidates, knowledge_dir),
+                               days, candidates_file))
     # Most stores keep a steady number of old entries; say so only when it rose.
     if stale and (previous_stale is None or stale > previous_stale):
         lead = "" if parts else "KNOWLEDGE AUDIT: "
@@ -490,8 +509,18 @@ def audit(knowledge_dir: Path, scan_root: Path, days: int, stale_days: int,
 
     if candidates_file is None and notice_file is not None:
         candidates_file = notice_file.parent / CANDIDATES_NAME
+    offered = found
     listed = found[:SHOWN_CANDIDATES]
-    ids = candidate_ids(listed)
+    ids = candidate_ids(listed, knowledge_dir)
+    if candidates_file is not None:
+        refusal = candidates_file_refusal(candidates_file, knowledge_dir, notice_file)
+        if refusal is not None:
+            # Neither written nor removed. Without a file the promotion cannot
+            # be acted on, so the notice leaves it out; the candidates come
+            # back with the next audit, and this one still completes.
+            sys.stderr.write(f"knowledge_audit: not writing candidates: {refusal}\n")
+            candidates_file = None
+            offered = listed = []
     # The file before the notice, so a notice that is shown can always be acted on.
     if candidates_file is not None:
         if listed:
@@ -501,7 +530,7 @@ def audit(knowledge_dir: Path, scan_root: Path, days: int, stale_days: int,
                 candidates_file.unlink()
             except FileNotFoundError:
                 pass
-    line = notice(found, len(stale), days, stale_days, candidates_file,
+    line = notice(offered, len(stale), days, stale_days, knowledge_dir, candidates_file,
                   previous_stale_count(log_text), ids)
     emit(line, notice_file)
     index_status = "no INDEX.md present"

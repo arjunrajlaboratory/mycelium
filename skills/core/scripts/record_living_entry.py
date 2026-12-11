@@ -632,6 +632,10 @@ def load_promotion_candidate(path: Path, candidate_id: str) -> dict[str, str]:
             if not all(isinstance(row.get(k), str) and row.get(k)
                        for k in ("title", "source_root", "global_dir")):
                 raise ValueError(f"Malformed candidate {candidate_id!r} in {path}")
+            store = Path(os.path.realpath(row["global_dir"]))
+            real = Path(os.path.realpath(path))
+            if real == store or store in real.parents:
+                raise ValueError(f"Refusing --candidates-file inside the knowledge store {store}: {path}")
             return row
     raise ValueError(f"--candidate {candidate_id!r} is not in {path}")
 

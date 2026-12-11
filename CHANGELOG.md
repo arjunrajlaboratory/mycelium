@@ -73,8 +73,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ... --promoted-by 'backfill by mycelium'` and skips the rest, with no
   user input. The audit writes the listed candidates (up to 10; the rest
   come back the next day) to a JSON file next to the notice in the
-  repository's private state (0600): each one's id, exact title, source
-  root and the store it audited. The notice shows them as plain
+  repository's private state (0600): each one's id (from the title, source
+  root and store, so an id from another store's or project's notice selects
+  nothing, and the same learning keeps it day to day), exact title, source
+  root and the store it audited. A candidates file inside the store or on
+  the notice is neither written nor removed; that audit leaves promotion out
+  and still completes. The notice shows them as plain
   `(id) title` for the agent to judge, and the writer's new `--candidate`
   reads the title, source root and store from that file (refusing an id
   that is not in it, a symlinked file or directory, or one another user
