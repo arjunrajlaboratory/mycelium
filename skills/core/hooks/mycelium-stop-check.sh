@@ -131,7 +131,8 @@ mycelium_stop_reopen_for_shell_changes() {
     return $?
   fi
   python3 "$helper" snapshot --repo-root "$REPO_ROOT" \
-    ${SESSION_CWD:+--session-dir "$SESSION_CWD"} --output "$carried.tmp" \
+    ${SESSION_CWD:+--session-dir "$SESSION_CWD"} --previous-baseline "$carried" \
+    --output "$carried.tmp" \
     >/dev/null 2>&1 && mv -f "$carried.tmp" "$carried" \
     && printf '%s\n' "$(date +%s)" > "$state_dir/next-turn-start-ts.tmp"
   rm -f "$carried.tmp"
@@ -877,8 +878,16 @@ mycelium_prepare_carried_baseline() {
   mycelium__carry_is_scoped || return 0
   [[ "$TURN_HAD_WORK" == 0 ]] && return 0
   [[ -f "$helper" ]] || return 1
+  # The turn's own baseline carries the session's subproject scope forward,
+  # so a `cd` during the turn cannot narrow what the next turn checks.
+  local previous_args=()
+  if [[ -f "$STATE_DIR/session-file-baseline.json" \
+    && ! -L "$STATE_DIR/session-file-baseline.json" ]]; then
+    previous_args=(--previous-baseline "$STATE_DIR/session-file-baseline.json")
+  fi
   python3 "$helper" snapshot --repo-root "$REPO_ROOT" \
-    ${SESSION_CWD:+--session-dir "$SESSION_CWD"} --output "$next" \
+    ${SESSION_CWD:+--session-dir "$SESSION_CWD"} \
+    ${previous_args[@]+"${previous_args[@]}"} --output "$next" \
     >/dev/null 2>&1 && [[ -f "$next" && ! -L "$next" ]] || {
     rm -f "$next"
     return 1
