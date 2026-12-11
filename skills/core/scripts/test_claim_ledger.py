@@ -4759,3 +4759,51 @@ def test_codex_r3_pr2_positive_proof_scope_embedded_tables_fallback_legacy_and_s
     plan15 = cl.plan_review(ledger15, repo15, analysis_dir="analysis/demo")
     assert plan15["dirty_claims"] == ["C3"]
     assert plan15["recommended_dispatch"] == "verification_re_review"
+
+    # 18. Valid GFM tables with `#Cell` rows (e.g. `#Patients | 220`), blockquote tables,
+    #     and pipe-free single-cell body rows MUST invalidate non_prose_hash and fail snapshot
+    #     freshness when mutated after `plan-review --write`.
+    for case_name, table_block, old_val, new_val in [
+        (
+            "hash_cell",
+            "Metric | Value\n--- | ---\n#Patients | 220\np | 0.01\n",
+            "p | 0.01",
+            "p | 0.99",
+        ),
+        (
+            "blockquote_table",
+            "> Metric | Value\n> --- | ---\n> p | 0.01\n",
+            "> p | 0.01",
+            "> p | 0.99",
+        ),
+        (
+            "pipe_free_body_row",
+            "Metric | Note\n--- | ---\n0.01\n",
+            "\n0.01\n",
+            "\n0.99\n",
+        ),
+    ]:
+        repo_t, ledger_t = _basic_repo(tmp_path / f"r8_table_{case_name}")
+        rep_t = repo_t / "analysis" / "demo" / "REPORT.md"
+        rep_t.write_text(rep_t.read_text(encoding="utf-8") + "\n" + table_block, encoding="utf-8")
+        cl.save_ledger(ledger_t, repo_t / ".living" / "claims.json", repo_t)
+        assert cl.main(["plan-review", "--repo", str(repo_t), "--analysis-dir", "analysis/demo", "--write"]) == 0
+        ledger_t = cl.load_ledger(repo_t / ".living" / "claims.json", repo_t)
+        snap_t = cl.evaluate_ledger(ledger_t, repo_t).full_snapshot_hash
+        # Mutate the table number AFTER taking the review snapshot, leaving claim prose unchanged.
+        rep_t.write_text(rep_t.read_text(encoding="utf-8").replace(old_val, new_val), encoding="utf-8")
+        rev_t = _write(
+            repo_t / ".living" / "outputs" / "reviews" / f"r8_{case_name}.md",
+            _valid_review(
+                snapshot=snap_t,
+                scope="analysis directory `analysis/demo`; focus: C1",
+                subagents_run="7 specialists in 5 sub-agents (scoped review)",
+                findings_body="No findings.\n",
+            ),
+        )
+        res_t = cl.ingest_review(ledger_t, rev_t, repo_t, clear_claims=["C1"])
+        assert res_t["cleared_claims"] == [], (case_name, res_t)
+        assert any(
+            s["claim_id"] == "C1" and "non_prose_changed_since_snapshot" in s["reason"]
+            for s in res_t["clear_skipped"]
+        ), (case_name, res_t)

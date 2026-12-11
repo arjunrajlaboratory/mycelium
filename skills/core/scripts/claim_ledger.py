@@ -173,6 +173,10 @@ _SCOPE_FOCUS_CLAUSE_RE = re.compile(
     re.IGNORECASE,
 )
 _TABLE_DELIM_CELL_RE = re.compile(r"^:?-{1,}:?$")
+_TABLE_ATX_HEADING_RE = re.compile(r"^#{1,6}(?:[ \t]|$)")
+_THEMATIC_BREAK_RE = re.compile(r"^(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$")
+_LIST_ITEM_RE = re.compile(r"^(?:[-*+]|\d+[.)])[ \t]+")
+_BQ_PREFIX_RE = re.compile(r"^[ \t]*>[ \t]?")
 _SPECIALIST_COUNT_RE = re.compile(r"^\s*(?:all\s+)?(\d+)\s+specialists?\b", re.IGNORECASE)
 _ZERO_SKIP_PHRASE_RE = re.compile(
     r"\b(?:0|zero|no|none)\s+(?:specialists?\s+|sub-?agents?\s+)?(?:self-)?skipped\b"
@@ -3867,6 +3871,19 @@ def _check_specialist_coverage(meta: _ReviewReportMeta) -> str | None:
     return None
 
 
+def _strip_blockquote_prefix(line: str) -> tuple[int, str]:
+    """Strip leading CommonMark blockquote markers and return ``(depth, inner)``."""
+    depth = 0
+    rest = line
+    while True:
+        m = _BQ_PREFIX_RE.match(rest)
+        if not m:
+            break
+        depth += 1
+        rest = rest[m.end():]
+    return depth, rest
+
+
 def _is_gfm_table_delimiter(line: str) -> bool:
     stripped = line.strip()
     if "|" not in stripped:
@@ -3881,7 +3898,8 @@ def _is_gfm_table_delimiter(line: str) -> bool:
 
 
 def _mark_gfm_table_lines(tagged_lines: list[tuple[str, bool]]) -> set[int]:
-    """Identify unfenced GFM Markdown table rows via delimiter rows, ignoring pipe-bearing prose."""
+    """Identify unfenced GFM Markdown table rows (including blockquote tables, ``#Cell`` rows,
+    pipe-free single-cell body rows, and leading-pipe rows) while ignoring pipe-bearing prose."""
     table_lines: set[int] = set()
     n = len(tagged_lines)
     idx = 0
@@ -3890,25 +3908,33 @@ def _mark_gfm_table_lines(tagged_lines: list[tuple[str, bool]]) -> set[int]:
         if is_fenced:
             idx += 1
             continue
-        if (
-            idx > 0
-            and _is_gfm_table_delimiter(line)
-            and not tagged_lines[idx - 1][1]
-            and "|" in tagged_lines[idx - 1][0]
-            and tagged_lines[idx - 1][0].strip()
-        ):
-            table_lines.add(idx - 1)
+        bq_depth, inner = _strip_blockquote_prefix(line)
+        if inner.lstrip().startswith("|"):
             table_lines.add(idx)
-            j = idx + 1
-            while j < n:
-                row, row_fenced = tagged_lines[j]
-                row_stripped = row.strip()
-                if row_fenced or not row_stripped or row_stripped.startswith(("#", ">")) or "|" not in row_stripped:
-                    break
-                table_lines.add(j)
-                j += 1
-            idx = j
-            continue
+        if idx > 0 and _is_gfm_table_delimiter(inner) and not tagged_lines[idx - 1][1]:
+            prev_bq, prev_inner = _strip_blockquote_prefix(tagged_lines[idx - 1][0])
+            if prev_bq == bq_depth and "|" in prev_inner and prev_inner.strip():
+                table_lines.add(idx - 1)
+                table_lines.add(idx)
+                j = idx + 1
+                while j < n:
+                    row, row_fenced = tagged_lines[j]
+                    if row_fenced:
+                        break
+                    row_bq, row_inner = _strip_blockquote_prefix(row)
+                    row_stripped = row_inner.strip()
+                    if (
+                        row_bq != bq_depth
+                        or not row_stripped
+                        or _TABLE_ATX_HEADING_RE.match(row_stripped)
+                        or _THEMATIC_BREAK_RE.fullmatch(row_stripped)
+                        or _LIST_ITEM_RE.match(row_stripped)
+                    ):
+                        break
+                    table_lines.add(j)
+                    j += 1
+                idx = j
+                continue
         idx += 1
     return table_lines
 
