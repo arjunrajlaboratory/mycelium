@@ -4782,6 +4782,18 @@ def test_codex_r3_pr2_positive_proof_scope_embedded_tables_fallback_legacy_and_s
             "\n0.01\n",
             "\n0.99\n",
         ),
+        (
+            "blockquote_list_table",
+            "> - Metric | Value\n>   --- | ---\n>   p | 0.01\n",
+            "p | 0.01",
+            "p | 0.99",
+        ),
+        (
+            "detached_pipe_row",
+            "Metric | Value\n--- | ---\n\np | 0.01\n",
+            "p | 0.01",
+            "p | 0.99",
+        ),
     ]:
         repo_t, ledger_t = _basic_repo(tmp_path / f"r8_table_{case_name}")
         rep_t = repo_t / "analysis" / "demo" / "REPORT.md"
@@ -4807,3 +4819,53 @@ def test_codex_r3_pr2_positive_proof_scope_embedded_tables_fallback_legacy_and_s
             s["claim_id"] == "C1" and "non_prose_changed_since_snapshot" in s["reason"]
             for s in res_t["clear_skipped"]
         ), (case_name, res_t)
+
+    # 19. Git revision scope (`commit HEAD~1`) must NOT grant --full or independent coverage,
+    #     and explicit main-session / thread-limit fallback wording must withhold dispatched_subagents.
+    repo19, ledger19 = _basic_repo(tmp_path / "r9_git_rev_and_main_session")
+    snap19 = cl.evaluate_ledger(ledger19, repo19).full_snapshot_hash
+    rev19_scoped = _write(
+        repo19 / ".living" / "outputs" / "reviews" / "r9_rev_scoped.md",
+        _valid_review(
+            snapshot=snap19,
+            scope="analysis/demo at commit `HEAD~1`; focus: C3",
+            subagents_run="7 specialists in 5 sub-agents (scoped review)",
+            findings_body="No findings.\n",
+        ),
+    )
+    res19_s = cl.ingest_review(ledger19, rev19_scoped, repo19)
+    assert ledger19.ingested_reviews[res19_s["review_hash"]]["covered_claims"] == []
+
+    rev19_full = _write(
+        repo19 / ".living" / "outputs" / "reviews" / "r9_rev_full.md",
+        _valid_review(
+            snapshot=snap19,
+            scope="Whole analysis analysis/demo at commit `HEAD~1`",
+            subagents_run="7 specialists in 5 sub-agents",
+            findings_body="No findings.\n",
+        ),
+    )
+    res19_f = cl.ingest_review(ledger19, rev19_full, repo19, is_full_review=True)
+    assert res19_f["full_review_recorded"] is False
+    assert ledger19.ingested_reviews[res19_f["review_hash"]]["covered_claims"] == []
+
+    rev19_main = _write(
+        repo19 / ".living" / "outputs" / "reviews" / "r9_main_session.md",
+        _valid_review(
+            snapshot=snap19,
+            scope="analysis directory `analysis/demo`; focus: C1",
+            subagents_run="7 specialists in 4 sub-agents (agent thread limit of 4 reached; results-and-claims ran in the main session)",
+            findings_body="No findings.\n",
+        ),
+    )
+    res19_m = cl.ingest_review(ledger19, rev19_main, repo19, clear_claims=["C1"])
+    assert ledger19.ingested_reviews[res19_m["review_hash"]]["dispatched_subagents"] is False
+    # Prose-only edit to C1 after a main-session fallback MUST still recommend subagents.
+    rep19 = repo19 / "analysis" / "demo" / "REPORT.md"
+    rep19.write_text(
+        rep19.read_text(encoding="utf-8").replace(
+            "Cohort covers 220 patients.", "Cohort includes 220 patients."
+        ),
+        encoding="utf-8",
+    )
+    assert cl.plan_review(ledger19, repo19, analysis_dir="analysis/demo")["recommended_dispatch"] == "subagents"

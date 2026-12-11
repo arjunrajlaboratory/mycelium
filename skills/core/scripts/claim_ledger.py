@@ -131,7 +131,12 @@ _SCOPED_SCOPE_RE = re.compile(
     re.IGNORECASE,
 )
 _DIFF_SCOPE_RE = re.compile(
-    r"\b(?:pr\s*#?\d+|pull\s+request|commit\s+range|commit\s+[`'\"]?[0-9a-f]{6,}|"
+    r"\b(?:pr\s*#?\d+|pull\s+request|commit\s+range|"
+    r"(?:commit|rev(?:ision)?|ref)\s+[`'\"]?(?:[0-9a-f]{6,}|HEAD(?:[~^]\d*)*)|"
+    r"at\s+[`'\"]?HEAD(?:[~^]\d*)*|"
+    r"HEAD[~^]\d*|"
+    r"(?:HEAD(?:[~^]\d*)*|origin/[A-Za-z0-9._/-]+|main|master|[0-9a-f]{7,})\.\.\.?"
+    r"(?:HEAD(?:[~^]\d*)*|origin/[A-Za-z0-9._/-]+|main|master|[0-9a-f]{7,})|"
     r"working\s+tree|branch\s+vs|pasted\s+diff|git\s+diff)\b",
     re.IGNORECASE,
 )
@@ -154,6 +159,12 @@ _ZERO_INLINE_PHRASE_RE = re.compile(
     re.IGNORECASE,
 )
 _INLINE_SUBAGENTS_RE = re.compile(r"\bin[\s-]?line\b", re.IGNORECASE)
+_NON_INDEPENDENT_DISPATCH_RE = re.compile(
+    r"\b(?:thread\s+limit|(?:main|parent|authoring)\s+(?:session|thread|agent|context)|"
+    r"sub-?agents?\s+(?:are\s+)?unavailable|unavailable\s+on\s+this\s+host|"
+    r"lacks\s+(?:native\s+)?(?:coding\s+)?sub-?agents?|fallback)\b",
+    re.IGNORECASE,
+)
 _CANONICAL_FALLBACK_CLAUSE_RE = re.compile(
     r"(?:^|[(;,:])\s*(?:"
     r"(?:native\s+)?(?:coding\s+)?sub-?agents?(?:\s+are)?\s+unavailable(?:\s+on\s+this\s+host)?"
@@ -3897,9 +3908,23 @@ def _is_gfm_table_delimiter(line: str) -> bool:
     return bool(cells) and all(_TABLE_DELIM_CELL_RE.fullmatch(c) for c in cells)
 
 
+def _has_pipe_outside_parens(line: str) -> bool:
+    """Return True if *line* contains a ``|`` outside balanced parentheses (ignoring inline ``P(Y | X)``)."""
+    depth = 0
+    for ch in line:
+        if ch == "(":
+            depth += 1
+        elif ch == ")" and depth > 0:
+            depth -= 1
+        elif ch == "|" and depth == 0:
+            return True
+    return False
+
+
 def _mark_gfm_table_lines(tagged_lines: list[tuple[str, bool]]) -> set[int]:
-    """Identify unfenced GFM Markdown table rows (including blockquote tables, ``#Cell`` rows,
-    pipe-free single-cell body rows, and leading-pipe rows) while ignoring pipe-bearing prose."""
+    """Identify unfenced table-like lines fail-closed: all delimiter-anchored GFM tables
+    (including blockquote tables, ``#Cell`` rows, and pipe-free single-cell body rows) plus
+    any unfenced line containing ``|`` outside parentheses (ignoring prose like ``P(Y | X)``)."""
     table_lines: set[int] = set()
     n = len(tagged_lines)
     idx = 0
@@ -3909,7 +3934,7 @@ def _mark_gfm_table_lines(tagged_lines: list[tuple[str, bool]]) -> set[int]:
             idx += 1
             continue
         bq_depth, inner = _strip_blockquote_prefix(line)
-        if inner.lstrip().startswith("|"):
+        if _has_pipe_outside_parens(inner):
             table_lines.add(idx)
         if idx > 0 and _is_gfm_table_delimiter(inner) and not tagged_lines[idx - 1][1]:
             prev_bq, prev_inner = _strip_blockquote_prefix(tagged_lines[idx - 1][0])
@@ -3941,7 +3966,7 @@ def _mark_gfm_table_lines(tagged_lines: list[tuple[str, bool]]) -> set[int]:
 
 def _header_dispatched_subagents(meta: _ReviewReportMeta) -> bool:
     """Return True iff *meta* affirmatively records full applicable specialist coverage in
-    independent sub-agents with no in-line or thread-limit fallback."""
+    independent sub-agents with no in-line, main-session, or thread-limit fallback."""
     header = meta.subagents_run
     if not header or _check_specialist_coverage(meta) is not None:
         return False
@@ -3952,6 +3977,8 @@ def _header_dispatched_subagents(meta: _ReviewReportMeta) -> bool:
         return False
     stripped_inline = _ZERO_INLINE_PHRASE_RE.sub("", header)
     if _INLINE_SUBAGENTS_RE.search(stripped_inline):
+        return False
+    if _NON_INDEPENDENT_DISPATCH_RE.search(stripped_inline):
         return False
     return True
 
