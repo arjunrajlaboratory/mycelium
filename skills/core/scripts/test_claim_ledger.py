@@ -6999,3 +6999,46 @@ def test_claim_ledger_modular_architecture_is_acyclic_and_cli_bootstraps(tmp_pat
     payload = json.loads(proc.stdout)
     assert payload["analysis"] == "demo"
     assert payload["topo_order"] == ["C1", "C2", "C3"]
+
+    # Runtime acyclicity: using claim_model.ClaimLedger.from_dict({}) in a fresh interpreter must
+    # NOT transitively import claim_ledger, claim_prose_anchors, claim_dag_eval, or claim_review_ingest.
+    iso = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                f"import sys; sys.path.insert(0, {str(scripts_dir)!r}); "
+                "import claim_model; claim_model.ClaimLedger.from_dict({}); "
+                "bad = [m for m in ('claim_ledger','claim_prose_anchors','claim_dag_eval','claim_review_ingest') if m in sys.modules]; "
+                "assert not bad, bad"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert iso.returncode == 0, iso.stdout + iso.stderr
+
+    # Facade monkeypatch forwarding: patching atomic_write_text, _sha256_file, and compute_claim_hash
+    # on claim_ledger intercepts save_ledger, _hash_or_unreadable, and evaluate_ledger cleanly.
+    target_json = repo / ".living" / "mocked.json"
+    with patch.object(cl, "atomic_write_text") as mock_write:
+        cl.save_ledger(cl.ClaimLedger(), target_json, repo)
+    assert mock_write.call_count == 1
+    assert not target_json.exists()
+
+    with patch.object(cl, "_sha256_file", return_value="sha256:" + "f" * 64) as mock_sha:
+        dig = cl._hash_or_unreadable(repo / "analysis" / "demo" / "01_cov.py", "01_cov.py", None, [])
+    assert dig == "sha256:" + "f" * 64 and mock_sha.call_count == 1
+
+    orig_cch = cl.compute_claim_hash
+    cch_calls = 0
+
+    def _counting_cch(*args, **kwargs):
+        nonlocal cch_calls
+        cch_calls += 1
+        return orig_cch(*args, **kwargs)
+
+    with patch.object(cl, "compute_claim_hash", side_effect=_counting_cch):
+        cl.evaluate_ledger(ledger, repo)
+    assert cch_calls == len(ledger.claims)

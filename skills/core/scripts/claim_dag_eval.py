@@ -1447,6 +1447,7 @@ def evaluate_ledger(
     _value_file_hashes_out: dict[str, dict[str, str | None]] | None = None,
     _sha256_file_fn: Callable[[Path, dict[Path, str] | None], str] | None = None,
     _run_provenance_fn: Callable[..., dict[str, Any]] | None = None,
+    _compute_claim_hash_fn: Callable[..., tuple[str, str, list[str], str | None]] | None = None,
 ) -> EvaluationResult:
     """Deterministically evaluate claim states, hashes, DAG propagation, and report coverage."""
     sha256_fn = _sha256_file_fn or _sha256_file
@@ -1516,22 +1517,39 @@ def evaluate_ledger(
 
     for cid in order:
         c = cmap[cid]
-        chash, ehash, missing, anchor = compute_claim_hash(
-            c,
-            ledger,
-            root,
-            upstream_states=eff_states,
-            upstream_hashes=cur_hashes,
-            upstream_evidence_hashes=ev_hashes,
-            upstream_non_prose_hashes=np_hashes,
-            file_cache=file_cache,
-            report_cache=report_cache,
-            resolved_line_out=resolved_lines,
-            check_hashes_out=check_hashes_by_claim,
-            value_file_hashes_out=_value_file_hashes_out,
-            non_prose_hashes_out=np_hashes,
-            _sha256_file_fn=sha256_fn,
-        )
+        if _compute_claim_hash_fn is not None:
+            chash, ehash, missing, anchor = _compute_claim_hash_fn(
+                c,
+                ledger,
+                root,
+                upstream_states=eff_states,
+                upstream_hashes=cur_hashes,
+                upstream_evidence_hashes=ev_hashes,
+                upstream_non_prose_hashes=np_hashes,
+                file_cache=file_cache,
+                report_cache=report_cache,
+                resolved_line_out=resolved_lines,
+                check_hashes_out=check_hashes_by_claim,
+                value_file_hashes_out=_value_file_hashes_out,
+                non_prose_hashes_out=np_hashes,
+            )
+        else:
+            chash, ehash, missing, anchor = compute_claim_hash(
+                c,
+                ledger,
+                root,
+                upstream_states=eff_states,
+                upstream_hashes=cur_hashes,
+                upstream_evidence_hashes=ev_hashes,
+                upstream_non_prose_hashes=np_hashes,
+                file_cache=file_cache,
+                report_cache=report_cache,
+                resolved_line_out=resolved_lines,
+                check_hashes_out=check_hashes_by_claim,
+                value_file_hashes_out=_value_file_hashes_out,
+                non_prose_hashes_out=np_hashes,
+                _sha256_file_fn=sha256_fn,
+            )
         cur_hashes[cid] = chash
         ev_hashes[cid] = ehash
         hash_synced = bool(c.cleared_hash and c.cleared_hash == chash)
@@ -2125,6 +2143,7 @@ def verify_ledger(
     state_dir: Path | None = None,
     _sha256_file_fn: Callable[[Path, dict[Path, str] | None], str] | None = None,
     _run_provenance_fn: Callable[..., dict[str, Any]] | None = None,
+    _compute_claim_hash_fn: Callable[..., tuple[str, str, list[str], str | None]] | None = None,
 ) -> dict[str, Any]:
     """Read-only verification of check receipts + mechanical table/value provenance."""
     if provenance_mode is not None and provenance_mode not in PROVENANCE_MODES:
@@ -2163,18 +2182,31 @@ def verify_ledger(
     check_hashes_by_claim: dict[str, dict[str, str | None]] = {}
     for cid in order:
         c = cmap[cid]
-        chash, ehash, _, _ = compute_claim_hash(
-            c,
-            ledger,
-            root,
-            upstream_states=eff_states,
-            upstream_hashes=cur_hashes,
-            upstream_evidence_hashes=ev_hashes,
-            file_cache=file_cache,
-            report_cache=report_cache,
-            check_hashes_out=check_hashes_by_claim,
-            _sha256_file_fn=_sha256_file_fn,
-        )
+        if _compute_claim_hash_fn is not None:
+            chash, ehash, _, _ = _compute_claim_hash_fn(
+                c,
+                ledger,
+                root,
+                upstream_states=eff_states,
+                upstream_hashes=cur_hashes,
+                upstream_evidence_hashes=ev_hashes,
+                file_cache=file_cache,
+                report_cache=report_cache,
+                check_hashes_out=check_hashes_by_claim,
+            )
+        else:
+            chash, ehash, _, _ = compute_claim_hash(
+                c,
+                ledger,
+                root,
+                upstream_states=eff_states,
+                upstream_hashes=cur_hashes,
+                upstream_evidence_hashes=ev_hashes,
+                file_cache=file_cache,
+                report_cache=report_cache,
+                check_hashes_out=check_hashes_by_claim,
+                _sha256_file_fn=_sha256_file_fn,
+            )
         cur_hashes[cid] = chash
         ev_hashes[cid] = ehash
         eff_states[cid] = c.declared_state
@@ -2304,9 +2336,11 @@ def persist_check_receipts(
     expected_checks_by_claim: dict[str, set[str]],
     pre_receipts_by_claim: dict[str, dict[str, Any] | None],
     _evaluate_ledger_fn: Callable[..., EvaluationResult] | None = None,
+    _mutate_ledger_fn: Callable[..., tuple[ClaimLedger, Any]] | None = None,
 ) -> ClaimLedger:
     """Atomically publish check receipts under lock, rejecting stale/overtaking writes."""
     eval_fn = _evaluate_ledger_fn or evaluate_ledger
+    mut_fn = _mutate_ledger_fn or mutate_ledger
     root = Path(os.path.abspath(repo_root))
 
     def _persist(fresh: ClaimLedger) -> None:
@@ -2360,5 +2394,5 @@ def persist_check_receipts(
         for cid, receipt in receipts.items():
             fresh.check_receipts[cid] = copy.deepcopy(receipt)
 
-    updated, _ = mutate_ledger(ledger_path, root, _persist, write=True)
+    updated, _ = mut_fn(ledger_path, root, _persist, write=True)
     return updated

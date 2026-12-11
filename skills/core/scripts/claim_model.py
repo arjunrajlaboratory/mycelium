@@ -1134,13 +1134,22 @@ def load_ledger(path: Path, repo_root: Path) -> ClaimLedger:
     return ClaimLedger.from_dict(data)
 
 
-def save_ledger(ledger: ClaimLedger, path: Path, repo_root: Path) -> None:
+def save_ledger(
+    ledger: ClaimLedger,
+    path: Path,
+    repo_root: Path,
+    *,
+    _durable_path_lock_fn: Callable[..., Any] | None = None,
+    _atomic_write_text_fn: Callable[..., Any] | None = None,
+) -> None:
+    lock_fn = _durable_path_lock_fn or durable_path_lock
+    write_fn = _atomic_write_text_fn or atomic_write_text
     target = _require_regular_ledger_path(path, repo_root)
     root = Path(os.path.abspath(repo_root))
     content = _serialize_ledger(ledger)
     try:
-        with durable_path_lock(target, root=root):
-            atomic_write_text(target, content, root=root)
+        with lock_fn(target, root=root):
+            write_fn(target, content, root=root)
     except (LockError, OSError) as exc:
         raise ClaimLedgerError(str(exc)) from exc
 
@@ -1151,19 +1160,25 @@ def mutate_ledger(
     mutator: Callable[[ClaimLedger], T],
     *,
     write: bool = True,
+    _load_ledger_fn: Callable[[Path, Path], ClaimLedger] | None = None,
+    _durable_path_lock_fn: Callable[..., Any] | None = None,
+    _atomic_write_text_fn: Callable[..., Any] | None = None,
 ) -> tuple[ClaimLedger, T]:
     """Run a ledger read-modify-write transaction under a single durable lock."""
+    load_fn = _load_ledger_fn or load_ledger
+    lock_fn = _durable_path_lock_fn or durable_path_lock
+    write_fn = _atomic_write_text_fn or atomic_write_text
     target = _require_regular_ledger_path(path, repo_root)
     root = Path(os.path.abspath(repo_root))
     if not write:
-        ledger = load_ledger(target, root)
+        ledger = load_fn(target, root)
         result = mutator(ledger)
         return ledger, result
     try:
-        with durable_path_lock(target, root=root):
-            ledger = load_ledger(target, root)
+        with lock_fn(target, root=root):
+            ledger = load_fn(target, root)
             result = mutator(ledger)
-            atomic_write_text(target, _serialize_ledger(ledger), root=root)
+            write_fn(target, _serialize_ledger(ledger), root=root)
             return ledger, result
     except (LockError, OSError) as exc:
         raise ClaimLedgerError(str(exc)) from exc
