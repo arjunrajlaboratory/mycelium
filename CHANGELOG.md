@@ -199,6 +199,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Develop skill: design gate, review stopping rule, and supporting tools
+  (`skills/develop`, `skills/codex-review`, `tools/`, `mycelium_guards.py`).**
+  Maintainer-facing; Mycelium projects are unaffected.
+  - The develop skill classifies each change into seven risk families
+    (`references/risk-families.md`) and requires written design decisions
+    before code: the adversary and supported grammar for imitated tools, the
+    result for absent or stale evidence, the canonical home of each rule. The
+    regression patterns gain an index by family, so an agent reads the
+    relevant patterns instead of all 56.
+  - New workflow steps: an adversarial fresh-context review before external
+    review, a review-round table with a stopping rule (two rounds in the same
+    family and module, or a finding caused by the last fix, sends the change
+    back to the design gate), and a definition of "ready" that requires
+    observed exit statuses, green CI on the head commit, and a live host run
+    for host-boundary changes.
+  - `codex-review` sweeps the flagged input's class, not only other sites of
+    the same mistake, and stops patching when rounds do not converge.
+  - `tools/corpus_flip_check.py` runs each kept reviewer input through the
+    base and candidate versions of a classifier and lists every changed
+    answer, including hangs, crashes, and inputs the branch deleted. It fails
+    closed: a corpus is clean only when both versions answered every input.
+    `skills/core/scripts/testdata/corpora/` holds the corpora, seeded with 59
+    inputs for the lineage detector's `is_analysis`.
+  - `tools/develop_lint.py` flags, in lines a branch adds, paths compared as
+    text, new local atomic writers, and rule sentences copied between skill
+    documents.
+  - `skills/core/scripts/mycelium_guards.py` adds a three-way `Verdict` that
+    cannot be used as a bool, `same_file` and `is_within` by device and inode
+    (`is_within` answers only for paths that exist as written), and a shared
+    `Deadline` for hooks.
+
 - **Declared-step DAG verification, dependency sync, blast radius & workflow
   coverage (`claim_declared_dag.py`, `claim_provenance_verifier.py`,
   `claim_ledger.py`, `claim-ledger.md`).** Extends the claim ledger over
