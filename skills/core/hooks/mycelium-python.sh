@@ -38,21 +38,24 @@ mycelium__limit_seconds() {
 }
 
 # Runs "$1" -I -S -c ... from / with stdin closed, for at most "$2" seconds.
-# The candidate runs as its own process group (set -m), and a watchdog inside
-# that group kills the whole group (kill 0) when the limit passes. That reaches
-# a shim's children too, which would otherwise hold the output pipe open, and it
-# still fires if the caller is killed first (the PreToolUse wrapper's watchdog
-# SIGKILLs its own group, which no longer contains the candidate). Once the
-# candidate exits, the group is killed so the watchdog and any leftover child go
-# with it. The function body is a subshell, so set -m and cd never leak.
+# The probe runs as its own process group (set -m): a leader subshell, the
+# candidate as its child, and a watchdog inside the same group that kills the
+# whole group (kill 0) when the limit passes. That reaches a shim's children
+# too, which would otherwise hold the output pipe open, and it still fires if
+# the caller is killed first (the PreToolUse wrapper's watchdog SIGKILLs its
+# own group, which no longer contains the candidate). When the candidate exits
+# in time, the leader stops the watchdog with TERM and reaps it, so a healthy
+# probe leaves no zombie even where PID 1 never reaps; the final group kill
+# then only removes what a shim left running. The function body is a subshell,
+# so set -m and cd never leak.
 #
 # The group is a background group, so when the hook has a controlling terminal
 # a member that touches it would stop the whole group, watchdog included. The
-# group therefore ignores TTIN, TTOU and TSTP before anything is forked: the
-# candidate inherits that through exec, so a terminal read fails (EIO) instead
-# of stopping. The timer is a system sleep, never one found through a relative
-# PATH entry. Known limit: a helper that leaves the group (setsid) while
-# holding stdout keeps the probe waiting until it exits.
+# group therefore ignores TTIN, TTOU and TSTP before anything is forked, and the
+# candidate inherits that, so a terminal read fails (EIO) instead of stopping.
+# The timer is a system sleep, never one found through a relative PATH entry.
+# Known limit: a helper that leaves the group (setsid) while holding stdout
+# keeps the probe waiting until it exits.
 mycelium__run_bounded_probe() (
   candidate="$1"
   limit="$2"
@@ -72,10 +75,32 @@ mycelium__run_bounded_probe() (
   set -m
   (
     trap '' TTIN TTOU TSTP
+    dog=""
     if [[ -n "$timer" ]]; then
-      ( "$timer" "$limit" && kill -KILL 0 ) </dev/null >/dev/null 2>&1 &
+      (
+        # TERM may arrive before nap is set, so it only raises a flag that
+        # is checked once nap exists; a trapped TERM also ends the wait.
+        stop=""
+        trap 'stop=1' TERM
+        "$timer" "$limit" &
+        nap=$!
+        [[ -z "$stop" ]] && wait "$nap"
+        if [[ -n "$stop" ]]; then
+          kill -KILL "$nap" 2>/dev/null
+          wait "$nap" 2>/dev/null
+          exit 0
+        fi
+        kill -KILL 0
+      ) </dev/null >/dev/null 2>&1 &
+      dog=$!
     fi
-    exec "$candidate" -I -S -c 'import sys; sys.exit(1) if sys.version_info < (3, 11) else print(sys.executable)' </dev/null 2>/dev/null
+    "$candidate" -I -S -c 'import sys; sys.exit(1) if sys.version_info < (3, 11) else print(sys.executable)' </dev/null 2>/dev/null
+    status=$?
+    if [[ -n "$dog" ]]; then
+      kill -TERM "$dog" 2>/dev/null
+      wait "$dog" 2>/dev/null
+    fi
+    exit "$status"
   ) &
   pid=$!
   set +m

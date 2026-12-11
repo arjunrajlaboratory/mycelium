@@ -613,16 +613,20 @@ def test_portable_python_resolver_never_runs_a_timer_from_path(tmp_path, shell):
 @pytest.mark.parametrize("shell", RESOLVER_SHELLS)
 def test_portable_python_resolver_successful_probe_leaves_no_watchdog(tmp_path, shell):
     # A probe that answers at once must not leave its watchdog timer behind.
+    # The timer is recognised by its unusual limit; timers that were already
+    # running before this call (another checkout's test) are not ours.
+    def timers() -> set[str]:
+        out = subprocess.run(["pgrep", "-f", "sleep 97$"], capture_output=True, text=True).stdout
+        return set(out.split())
+
+    before = timers()
     good = _good_python(tmp_path / "good_bin", "python3")
     env = {"PATH": str(good.parent), "HOME": str(tmp_path), "MYCELIUM_PYTHON": str(good),
            "MYCELIUM__PYTHON_PROBE_SECONDS": "97"}
     res, _ = _run_resolver(shell, env)
     assert res.returncode == 0, res.stderr
     deadline = time.monotonic() + 2.0
-    while True:
-        left = subprocess.run(["pgrep", "-f", "sleep 97$"], capture_output=True, text=True).stdout.split()
-        if not left or time.monotonic() > deadline:
-            break
+    while (left := timers() - before) and time.monotonic() < deadline:
         time.sleep(0.05)
     for p in left:
         try:
@@ -630,6 +634,37 @@ def test_portable_python_resolver_successful_probe_leaves_no_watchdog(tmp_path, 
         except OSError:
             pass
     assert not left, f"watchdog timers left running: {left}"
+
+
+@pytest.mark.parametrize("shell", RESOLVER_SHELLS)
+def test_portable_python_resolver_bounds_candidate_that_stops_its_group(tmp_path, shell):
+    # A shim's child that stops the whole probe group by a terminal signal
+    # (here sent directly, so no terminal is needed) must not stop the
+    # watchdog: the probe still ends at its limit and the next candidate wins.
+    stop_dir = tmp_path / "stop_bin"
+    stop_dir.mkdir()
+    pid_log = tmp_path / "pids"
+    stopper = stop_dir / "python3"
+    stopper.write_text(
+        "#!/bin/sh\n"
+        "[ \"$1\" = --warm ] && exit 0\n"
+        "/bin/sleep 30 &\n"
+        f"echo \"$$ $!\" >> '{pid_log}'\n"
+        "kill -TTIN 0\n"
+        "kill -TTOU 0\n"
+        "wait\n"
+    )
+    stopper.chmod(0o755)
+    _warm(stopper, "--warm")
+    good = _good_python(tmp_path / "good_bin", "python3.11")
+    env = {"PATH": f"{stop_dir}:{good.parent}", "HOME": str(tmp_path), **PROBE_KNOBS,
+           "MYCELIUM__PYTHON_SEARCH_SECONDS": "10"}
+    res, elapsed = _run_resolver(shell, env)
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.strip() == str(Path(sys.executable))
+    assert _logged_pids(pid_log), "the stopping candidate was never probed"
+    assert elapsed < 6.0, elapsed
+    _assert_no_strays(pid_log)
 
 
 @pytest.mark.parametrize("shell", RESOLVER_SHELLS)
@@ -659,30 +694,40 @@ def test_portable_python_resolver_bounds_candidate_that_reads_the_terminal(tmp_p
     if child == 0:  # pragma: no cover - runs in the forked child
         os.execve(shell, [shell, str(PYTHON_RESOLVER)], env)
     output = b""
+    status = None
     try:
+        # Poll for the child's exit, not for EOF: the pty can report EOF or
+        # EIO before the child is reaped.
         while time.monotonic() - t0 < 15:
-            ready, _, _ = select.select([fd], [], [], 0.2)
+            ready, _, _ = select.select([fd], [], [], 0.1)
             if ready:
                 try:
-                    chunk = os.read(fd, 4096)
+                    output += os.read(fd, 4096)
                 except OSError:
-                    break
-                if not chunk:
-                    break
-                output += chunk
-            done, status = os.waitpid(child, os.WNOHANG)
+                    pass
+            done, raw = os.waitpid(child, os.WNOHANG)
             if done:
+                status = raw
                 break
-        else:
-            status = None
     finally:
         elapsed = time.monotonic() - t0
-        if status is None or not os.WIFEXITED(status):
+        if status is None:
             try:
                 os.killpg(child, signal.SIGKILL)
             except OSError:
                 pass
             os.waitpid(child, 0)
+        while True:
+            ready, _, _ = select.select([fd], [], [], 0)
+            if not ready:
+                break
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            output += chunk
         os.close(fd)
     assert status is not None and os.WIFEXITED(status), f"resolver hung for {elapsed:.1f}s"
     assert os.WEXITSTATUS(status) == 0, output

@@ -28,9 +28,12 @@ something new and durable, add it here in the same PR.
 - macOS has no `timeout` binary. To bound a child in hook code, start it as
   its own process group (`set -m` around a backgrounded subshell, inside a
   subshell function so job control does not leak), and put the watchdog in
-  that group: `( sleep N && kill -KILL 0 ) &` before `exec`ing the child. Killing
+  that group: a subshell that runs the timer and then `kill -KILL 0`. Killing
   only the child's PID is not enough: a shim's own children keep a `$(...)`
-  pipe open. A watchdog outside the group dies with its caller when the
+  pipe open. When the child finishes in time, cancel the watchdog (TERM that
+  only sets a flag, checked once the timer's PID is known) and `wait` for it,
+  instead of killing the group: a killed watchdog is reparented, and where
+  PID 1 never reaps (some containers) every healthy call leaves zombies. A watchdog outside the group dies with its caller when the
   PreToolUse wrapper SIGKILLs its group, leaving the child running forever.
   Wrap `wait` in `{ wait "$pid"; } 2>/dev/null`, or bash prints `Killed: 9`.
   The new group is a background group: if the hook has a controlling
