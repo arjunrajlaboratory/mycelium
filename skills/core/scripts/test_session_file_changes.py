@@ -794,12 +794,13 @@ def test_rename_past_the_capped_dir_sample_is_seen(
     assert collect_changes(repo, baseline) == ["big/"]
 
 
-def test_capped_dir_summary_from_an_older_runtime_never_invents_a_change(
+def test_capped_dir_summary_from_an_older_runtime_counts_as_changed_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # A session resumed after an upgrade holds the old walk-based summary.
-    # It cannot be compared with the new one, so Stop falls back to the
-    # directory's own metadata, as for a listing that ran out of time.
+    # A session resumed after an upgrade holds the old summary. It cannot be
+    # compared with the new one, and the directory's own metadata misses an
+    # edit made in place, so the folder counts as changed until the next
+    # baseline, which holds a current summary.
     monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
     repo = _repo(tmp_path)
     big = repo / "big"
@@ -811,9 +812,41 @@ def test_capped_dir_summary_from_an_older_runtime_never_invents_a_change(
     baseline["overflow_dirs"]["big/"]["summary"] = {
         "visited": 10, "truncated": True, "digest": "0" * 64,
     }
-    assert collect_changes(repo, baseline) == []
-    (big / "f_99.txt").write_text("new\n")
     assert collect_changes(repo, baseline) == ["big/"]
+    assert collect_changes(repo, build_snapshot(repo)) == []
+
+
+@pytest.mark.parametrize("format_", [3, 2])
+def test_an_in_place_edit_across_a_summary_format_change_is_seen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, format_: int
+) -> None:
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    repo = _repo(tmp_path)
+    big = repo / "big"
+    big.mkdir()
+    for idx in range(11):
+        (big / f"f_{idx:02d}.py").write_text("x = 1\n")
+    baseline = build_snapshot(repo)
+    baseline["overflow_dirs"]["big/"]["summary"]["format"] = format_
+    (big / "f_00.py").write_text("x = 2\n")
+    assert collect_changes(repo, baseline) == ["big/"]
+
+
+def test_a_capped_folder_with_no_metadata_counts_as_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import session_file_changes as sfc
+
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "3")
+    repo = _repo(tmp_path)
+    lab = repo / "lab"
+    (lab / ".living").mkdir(parents=True)
+    for idx in range(6):
+        (lab / f"f{idx}.txt").write_text("x\n")
+    baseline = build_snapshot(repo)
+    entry = baseline["overflow_dirs"]["lab/"]
+    assert sfc._overflow_change({**entry, "stat": None}, entry) == "work"
+    assert sfc._overflow_change(entry, {**entry, "stat": None}) == "work"
 
 
 @pytest.mark.parametrize("vanishes", ["new", "kept"])

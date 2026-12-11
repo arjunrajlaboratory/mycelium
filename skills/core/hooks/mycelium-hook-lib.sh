@@ -1272,7 +1272,12 @@ mycelium__take_moved_from() {
         carried="$other (could not compare with this session's baseline)"$'\n'
       else
         while IFS= read -r entry; do
-          [[ -n "$entry" ]] && carried="$carried$other/$entry"$'\n'
+          # Notes (any .living/ folder, any spelling) are reflection, never
+          # work that owes one, as in Stop's own count.
+          case "$entry" in
+            ""|.[Ll][Ii][Vv][Ii][Nn][Gg]/*|*/.[Ll][Ii][Vv][Ii][Nn][Gg]/*) continue ;;
+          esac
+          carried="$carried$other/$entry"$'\n'
         done <<<"$changes"
       fi
       if [[ -f "$run/moved-checkout-changes.tmp" \

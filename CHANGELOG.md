@@ -36,13 +36,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   own session state, host scratch files, local settings) no longer count
   toward Stop, tracked ones included (`.claude/settings.json`,
   `.claude/commands/`), as the edit-tool tracker already treated them, and
-  they no longer move the fingerprint of a capped untracked folder. Notes in
-  a capped folder are fingerprinted apart from its project files, so they
-  never crowd project files out of the sample, and a change to notes alone is
-  reported as notes, never as work. A project
-  file moved into one of these folders still counts by its old path, and a
-  file or folder only named like one (`claude/`, `.claude-notes/`, a file
-  named `.codex`) still counts. Based on the subproject half of #209.
+  they no longer move the fingerprint of a capped untracked folder. Notes in a
+  capped folder are fingerprinted apart from its project files, so they never
+  crowd project files out of the sample, and a change to notes alone is
+  reported as notes, never as work. A project file moved into one of these
+  folders still counts by its old path, and a file or folder only named like
+  one (`claude/`, `.claude-notes/`, a file named `.codex`) still counts. Based
+  on the subproject half of #209. The capped-folder fingerprint changed
+  format, so after upgrading, a session already running Stop once reports each
+  such folder as changed and then compares current fingerprints: an older
+  fingerprint can no longer be compared with a new one, and falling back to
+  the folder's own metadata missed edits made in place.
 
 ### Changed
 

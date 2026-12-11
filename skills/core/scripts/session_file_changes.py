@@ -408,8 +408,11 @@ def _overflow_change(before: Any, after: Any) -> str | None:
         return "work"
     if _stale_listing_summary(b_sum) or _stale_listing_summary(a_sum):
         return "work"
+    b_stat, a_stat = before.get("stat"), after.get("stat")
+    if not (isinstance(b_stat, dict) and isinstance(a_stat, dict)):
+        return "work"
     for field in ("mode", "ino"):
-        if before["stat"].get(field) != after["stat"].get(field):
+        if b_stat.get(field) != a_stat.get(field):
             return "work"
     project = {k: v for k, v in b_sum.items() if k not in _NOTES_SUMMARY_KEYS}
     if project != {k: v for k, v in a_sum.items() if k not in _NOTES_SUMMARY_KEYS}:
@@ -433,9 +436,11 @@ def _overflow_changed(before: Any, after: Any) -> bool:
         return True
     # A git-listing summary written by an older runtime (``visited``, or
     # ``listed`` without the current format) cannot be compared with a new
-    # one: treat it like a listing that ran out of time, never as a change.
+    # one, and the directory's own metadata misses an edit made in place. So
+    # it counts as a change: one triage after an upgrade, after which the
+    # next baseline holds a current summary.
     if _stale_listing_summary(b_sum) or _stale_listing_summary(a_sum):
-        b_sum = a_sum = {"unknown": True}
+        return True
     # A summary covers only what git lists: additions, deletions and metadata
     # edits of untracked files. The directory's own mtime and size also move
     # for ignored files (a rotated log) and tracked-file operations (a

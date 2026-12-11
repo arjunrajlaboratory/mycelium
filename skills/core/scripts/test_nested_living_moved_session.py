@@ -470,3 +470,19 @@ def test_a_submodule_inside_the_subproject_drops_the_scope(tmp_path, host, in_fo
          {"cwd": str(vendor), "session_id": SID,
           "hook_event_name": "Stop", "stop_hook_active": False})
     assert not scope.exists()
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+def test_notes_left_in_the_old_checkout_are_not_carried_as_work(tmp_path, host, in_folder):
+    main, worktree = _checkouts(tmp_path)
+    start_cwd = main / "sub" if in_folder else main
+    start = _run(host, "mycelium-health.sh", start_cwd,
+                 {"cwd": str(main / "sub"), "session_id": SID,
+                  "source": "startup", "hook_event_name": "SessionStart"})
+    assert start.returncode == 0, start.stderr
+    # Only notes change in the old checkout, then the session moves.
+    _note(main / "sub" / ".living")
+    sub = worktree / "sub"
+    stop = _stop(host, sub if in_folder else worktree,
+                 {"cwd": str(sub), "session_id": SID}, active=False)
+    assert not _blocked(stop), stop.stdout
