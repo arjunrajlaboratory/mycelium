@@ -4790,3 +4790,163 @@ def test_codex_r3_block_boundaries_indented_code_scope_strip_backtick_comma_and_
     by_id15 = {pf.id: pf for pf in cl.parse_review_report(rev15, repo15)}
     assert by_id15["F1"].declared_claims == ["C1"]
     assert by_id15["F2"].declared_kind == "epistemic"
+
+    # 15. Soft-wrapped 'no\ndecision yet', wrapped backticked yes rationale, lazy blockquote,
+    #     pipe-free GFM table row, HTML comment snapshot, nested list column restoration,
+    #     5-space code-in-list-item, exact semicolon ID 'C1;', wrapped backticked claims '`C1,\nC2`',
+    #     unindented compact scope continuation, and questioned 'no?'.
+    repo16, ledger16 = _basic_repo(tmp_path / "r8_commonmark_edge_cases")
+    snap16 = cl.evaluate_ledger(ledger16, repo16).full_snapshot_hash
+
+    # 15a: soft-wrapped 'no\ndecision yet' stays unmapped; 'no?' stays unmapped; wrapped yes rationale blocks.
+    rev16a = _write(
+        repo16 / ".living" / "outputs" / "reviews" / "r8a.md",
+        _valid_review(
+            snapshot=snap16,
+            findings_body=(
+                "### Code quality\n"
+                "#### Major\n"
+                "##### F1. Wrapped undecided no\n"
+                "**Blocking**: no\n"
+                "decision yet\n\n"
+                "##### F2. Questioned non-blocking\n"
+                "**Blocking**: no?\n\n"
+                "##### F3. Five-space code in list item must not mark hygiene\n"
+                "-     **Blocking**: no\n\n"
+                "##### F4. Pipe-free GFM table row must stay inside evidence table\n"
+                "Item | Value\n"
+                "--- | ---\n"
+                "**Blocking**: no\n\n"
+                "#### Minor\n"
+                "##### F5. Wrapped backticked yes rationale + nested list restoration\n"
+                "1.  Evidence:\n"
+                "    - Nested note.\n\n"
+                "    **Claims:** `C1,\n"
+                "    C2`\n"
+                "    **Blocking:** yes (`rationale\n"
+                "    continued`)\n"
+            ),
+            tally_overrides={"Code quality": (4, 1)},
+        ),
+    )
+    sum16a = cl.ingest_review(ledger16, rev16a, repo16, clear_claims=["C1", "C2"])
+    assert {u["id"] for u in sum16a["unmapped_majors"]} == {"F1", "F2", "F3", "F4"}
+    assert "C1" not in sum16a["cleared_claims"]
+    assert "C2" not in sum16a["cleared_claims"]
+    by16a = {pf.id: pf for pf in cl.parse_review_report(rev16a, repo16)}
+    assert by16a["F5"].declared_claims == ["C1", "C2"]
+    assert by16a["F5"].declared_kind == "epistemic"
+
+    # 15b: Lazy blockquote continuation + HTML comment snapshot ignored + unindented compact scope continuation rejected.
+    rev16b = _write(
+        repo16 / ".living" / "outputs" / "reviews" / "r8b.md",
+        (
+            "# Review — comment & lazy quote — 2026-12-11\n\n"
+            f"<!--\n**Claim ledger snapshot**: `{snap16}`\n-->\n"
+            "**Scope**: Whole repository\n"
+            "**Sub-agents run**: 7 specialists in 5 sub-agents\n\n"
+            "## Findings\n\n"
+            "### Statistics & causal inference\n"
+            "#### Major\n"
+            "##### F1. Lazy blockquote before real C1 tag\n"
+            "> Previous review:\n"
+            "**Claims**: C2\n\n"
+            "**Claims**: C1\n\n"
+            "## Finding tally\n\n"
+            "| Category | Major | Minor | Total |\n"
+            "| --- | ---: | ---: | ---: |\n"
+            "| Empirical claims & results | 0 | 0 | 0 |\n"
+            "| Statistics & causal inference | 1 | 0 | 1 |\n"
+            "| Data pipeline & leakage | 0 | 0 | 0 |\n"
+            "| Bioinformatics | 0 | 0 | 0 |\n"
+            "| LLM coding antipatterns | 0 | 0 | 0 |\n"
+            "| Documentation & schema fidelity | 0 | 0 | 0 |\n"
+            "| Code quality | 0 | 0 | 0 |\n"
+            "| **Total** | **1** | **0** | **1** |\n"
+        ),
+    )
+    parsed16b, meta16b = cl._parse_review_report_with_meta(rev16b, repo16)
+    assert meta16b.snapshot is None
+    assert parsed16b[0].declared_claims == ["C1"]
+
+    rev16c = _write(
+        repo16 / ".living" / "outputs" / "reviews" / "r8c.md",
+        _valid_review(snapshot=snap16).replace(
+            f"**Scope**: Whole repository\n**Claim ledger snapshot:** {snap16}",
+            f"**Claim ledger snapshot:** {snap16} | **Scope**: Whole repository\n(focus: C1)",
+        ),
+    )
+    res16c = cl.ingest_review(ledger16, rev16c, repo16, is_full_review=True)
+    assert res16c["full_review_recorded"] is False
+
+    # 15c: Exact registered semicolon claim ID 'C1;' takes precedence over stripping ';'.
+    repo17, ledger17 = _basic_repo(tmp_path / "r8_exact_semi_id")
+    ledger17.claims.append(
+        cl.Claim(
+            id="C1;",
+            title="Legacy semicolon claim ID",
+            report="analysis/demo/REPORT.md",
+            scripts=["analysis/demo/01_cov.py"],
+        )
+    )
+    rep17 = repo17 / "analysis" / "demo" / "REPORT.md"
+    rep17.write_text(
+        rep17.read_text(encoding="utf-8") + "\n<!-- claim:C1; -->\n### 4. Semicolon claim\nDetails.\n",
+        encoding="utf-8",
+    )
+    snap17 = cl.evaluate_ledger(ledger17, repo17).full_snapshot_hash
+    rev17 = _write(
+        repo17 / ".living" / "outputs" / "reviews" / "r8_semi_id.md",
+        _valid_review(
+            snapshot=snap17,
+            findings_body=(
+                "### Statistics & causal inference\n"
+                "#### Major\n"
+                "##### F1. Blocks exact registered ID C1;\n"
+                "**Claims:** C1;\n"
+            ),
+            tally_overrides={"Statistics & causal inference": (1, 0)},
+        ),
+    )
+    sum17 = cl.ingest_review(ledger17, rev17, repo17, clear_claims=["C1", "C1;"])
+    assert "C1;" not in sum17["cleared_claims"]
+    assert "C1" in sum17["cleared_claims"]
+
+    # 15d: Blank blockquote separator `>` ends quote; standalone soft-wrapped Scope `(focus: C1)`
+    #      rejects --full; 6-space continuation after 5-space list code stays code; same-indent
+    #      `Details.` in a list item does not swallow `**Blocking:** no`, while `(pending)` fails closed.
+    rev16d = _write(
+        repo16 / ".living" / "outputs" / "reviews" / "r8d.md",
+        _valid_review(
+            snapshot=snap16,
+            findings_body=(
+                "### Code quality\n"
+                "#### Major\n"
+                "##### F1. Blank blockquote line ends quote before live Claims tag\n"
+                "> Quoted context\n"
+                ">\n"
+                "**Claims**: C1\n\n"
+                "##### F2. Multi-line 5-space indented code inside list item\n"
+                "-     code line 1\n"
+                "      **Blocking**: no\n\n"
+                "##### F3. Parenthetical soft-wrapped no fails closed\n"
+                "**Blocking**: no\n"
+                "(pending human review)\n\n"
+                "##### F4. Same-indent Details in list item does not swallow Blocking no\n"
+                "1.  Notes.\n\n"
+                "    **Blocking:** no\n"
+                "    Details.\n"
+            ),
+            tally_overrides={"Code quality": (4, 0)},
+        ).replace(
+            "**Scope**: Whole repository",
+            "**Scope**: Whole repository\n(focus: C1)",
+        ),
+    )
+    by16d = {pf.id: pf for pf in cl.parse_review_report(rev16d, repo16)}
+    assert by16d["F1"].declared_claims == ["C1"]
+    assert by16d["F2"].declared_kind is None
+    assert by16d["F3"].declared_kind is None
+    assert by16d["F4"].declared_kind == "hygiene"
+    res16d = cl.ingest_review(ledger16, rev16d, repo16, is_full_review=True)
+    assert res16d["full_review_recorded"] is False
