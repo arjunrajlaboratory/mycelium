@@ -979,13 +979,33 @@ def seal_sidecar_file(
     parent_fd, name = _open_parent_and_name_nofollow(
         sidecar_path, root=root, label="review report sidecar"
     )
+    parent_fd_st = os.fstat(parent_fd)
     report_name = report_path.name if report_path is not None else None
+
+    def _assert_parent_unchanged() -> None:
+        check_fd, _ = _open_parent_and_name_nofollow(
+            sidecar_path, root=root, label="review report sidecar"
+        )
+        try:
+            cur_parent_st = os.fstat(check_fd)
+        finally:
+            os.close(check_fd)
+        if (cur_parent_st.st_dev, cur_parent_st.st_ino) != (
+            parent_fd_st.st_dev,
+            parent_fd_st.st_ino,
+        ):
+            raise ReviewSidecarError(
+                f"Review sidecar parent directory {sidecar_path.parent} changed concurrently during sealing"
+            )
+
     try:
         if fcntl is not None:
             try:
                 fcntl.flock(parent_fd, fcntl.LOCK_EX)
-            except OSError:
-                pass
+            except OSError as exc:
+                raise ReviewSidecarError(
+                    f"Cannot acquire lock on parent directory while sealing {sidecar_path}: {exc}"
+                ) from exc
         orig_bytes, st = _read_regular_from_dirfd(
             parent_fd,
             name,
@@ -1062,6 +1082,7 @@ def seal_sidecar_file(
                     raise ReviewSidecarError(
                         f"Review report {report_path} changed concurrently during sealing; re-run --seal-sidecar"
                     )
+            _assert_parent_unchanged()
             os.replace(tmp_name, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
             replaced = True
         except Exception:
@@ -1071,6 +1092,7 @@ def seal_sidecar_file(
                 except OSError:
                     pass
             raise
+        _assert_parent_unchanged()
         if report_name is not None and report_path is not None:
             post_rep_bytes, _ = _read_regular_from_dirfd(
                 parent_fd,

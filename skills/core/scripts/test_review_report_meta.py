@@ -13,6 +13,8 @@ import pytest
 import review_report_meta as rrm
 import validate_review_report as vrr
 
+pytestmark = pytest.mark.platform
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 VALIDATOR_SCRIPT = SCRIPT_DIR / "validate_review_report.py"
 SAMPLE_SNAP = "sha256:" + "a" * 64
@@ -340,6 +342,49 @@ def test_bare_filename_in_cwd_validates_and_seals(
     dig, errs = vrr.seal_report_sidecar(report)
     assert errs == [] and dig is not None
     assert vrr.validate_report(report, require_sidecar=True) == []
+
+
+def test_sealing_fails_closed_on_lock_error_and_parent_directory_swap(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    # 1. Locking failure fails closed without modifying the sidecar.
+    rep_dir = tmp_path / "lock_dir"
+    rep_dir.mkdir()
+    report = rep_dir / "review.md"
+    report.write_text(_sample_report(), encoding="utf-8")
+    sidecar = rrm.sidecar_path_for(report)
+    orig = (json.dumps(_valid_sidecar_dict(report_sha256=None), indent=2) + "\n").encode("utf-8")
+    sidecar.write_bytes(orig)
+    if rrm.fcntl is not None:
+        with patch.object(rrm.fcntl, "flock", side_effect=OSError("ENOTSUP")):
+            dig_lock, errs_lock = vrr.seal_report_sidecar(report)
+        assert dig_lock is None and any("lock" in e.lower() for e in errs_lock), errs_lock
+        assert sidecar.read_bytes() == orig
+
+    # 2. Replacing the parent directory mid-seal fails closed instead of reporting success.
+    swap_dir = tmp_path / "reviews"
+    swap_dir.mkdir()
+    swap_rep = swap_dir / "review.md"
+    swap_rep.write_text(_sample_report(), encoding="utf-8")
+    swap_sc = rrm.sidecar_path_for(swap_rep)
+    swap_sc.write_bytes(orig)
+    moved = tmp_path / "moved_reviews"
+    real_read = rrm._read_regular_from_dirfd
+    reads = 0
+
+    def _swap_during_precheck(*args, **kwargs):
+        nonlocal reads
+        if kwargs.get("label") == "review report":
+            reads += 1
+            if reads == 2:
+                swap_dir.rename(moved)
+                swap_dir.mkdir()
+                swap_rep.write_text(_sample_report() + "\nreplacement\n", encoding="utf-8")
+        return real_read(*args, **kwargs)
+
+    with patch.object(rrm, "_read_regular_from_dirfd", side_effect=_swap_during_precheck):
+        dig_swap, errs_swap = vrr.seal_report_sidecar(swap_rep)
+    assert dig_swap is None and any("parent directory" in e.lower() for e in errs_swap), errs_swap
 
 
 def test_symlinked_or_missing_required_sidecar_fails_closed(tmp_path: Path) -> None:

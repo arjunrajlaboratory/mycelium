@@ -6183,13 +6183,24 @@ def ingest_review(
             return "out_of_scope:not_in_focus"
         return None
 
+    def _same_review_report_path(stored_rel: str | None) -> bool:
+        if not stored_rel:
+            return False
+        if stored_rel == rev_rel:
+            return True
+        try:
+            stored_target = _resolve_contained_path(stored_rel, root_abs)
+            return os.path.samefile(stored_target, target_rev)
+        except (UnsafePathError, OSError):
+            return False
+
     # If a sidecar's scope was narrowed (or changed to diff / wrong_analysis), revoke any prior
     # clearance that this exact review report previously stamped on now-out-of-scope claims.
     if report_meta.sidecar is not None:
         revoked_any = False
         for claim_obj in ledger.claims:
             if (
-                claim_obj.cleared_by_review == rev_rel
+                _same_review_report_path(claim_obj.cleared_by_review)
                 and _sidecar_claim_scope_error(claim_obj.id) is not None
             ):
                 claim_obj.cleared_hash = None
@@ -6439,15 +6450,15 @@ def ingest_review(
                 covered_now -= set(report_meta.sidecar.scope.cleared_claims)
 
     # Unconditionally supersede any prior ingested_reviews records for this same report path
-    # (even when re-ingesting an already-known digest) so correcting or reverting a review/sidecar
-    # cannot leave ghost independent-review credit from another digest of the same file.
+    # (including case-insensitive filesystem aliases, and even when re-ingesting an already-known
+    # digest) so correcting or reverting a review/sidecar cannot leave ghost independent-review credit.
     stale_keys = [
         h for h, rec in ledger.ingested_reviews.items()
-        if h != rev_hash and rec.get("report") == rev_rel
+        if h != rev_hash and _same_review_report_path(rec.get("report"))
     ]
     for stale_h in stale_keys:
         ledger.ingested_reviews.pop(stale_h, None)
-    if not full_recorded and ledger.last_full_review_report == rev_rel:
+    if not full_recorded and _same_review_report_path(ledger.last_full_review_report):
         if prior_review is None or prior_review.get("full_snapshot_hash") != ledger.last_full_review_hash:
             ledger.last_full_review_at = None
             ledger.last_full_review_report = None

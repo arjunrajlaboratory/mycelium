@@ -6883,3 +6883,36 @@ def test_structured_json_review_sidecar_codex_hardening_invariants(tmp_path: Pat
         for s in res8c["clear_skipped"]
     ), res8c["clear_skipped"]
     assert "C2" in ledger8.ingested_reviews[res8c["review_hash"]]["covered_claims"]
+
+    # 10. [P1] Case-insensitive filesystem alias (e.g. review.md -> Review.md on APFS) still
+    #     triggers both clearance revocation and ingested_reviews supersession.
+    alias8 = rev8.with_name("R_Narrow.md")
+    if alias8.exists():
+        _seal(
+            rev8,
+            {
+                "schema_version": rrm.SCHEMA_VERSION,
+                "report_sha256": None,
+                "snapshot": snap8,
+                "scope": {"kind": "whole_analysis", "analysis": "demo"},
+                "dispatch": {"mode": "subagents", "specialists_run": 7, "subagents_used": 5},
+                "findings": [],
+            },
+        )
+        res_alias1 = cl.ingest_review(ledger8, rev8, repo8, clear_claims=["C1", "C2"], is_full_review=True)
+        assert set(res_alias1["cleared_claims"]) == {"C1", "C2"}
+        _seal(
+            rev8,
+            {
+                "schema_version": rrm.SCHEMA_VERSION,
+                "report_sha256": None,
+                "snapshot": snap8,
+                "scope": {"kind": "scoped", "analysis": "demo", "focus_claims": ["C1"]},
+                "dispatch": {"mode": "subagents", "specialists_run": 7, "subagents_used": 5},
+                "findings": [],
+            },
+        )
+        cl.ingest_review(ledger8, alias8, repo8, clear_claims=["C1"])
+        assert ledger8.get_claim("C2").cleared_hash is None
+        assert res_alias1["review_hash"] not in ledger8.ingested_reviews
+        assert cl.gate_crystallize(ledger8, repo8, ["C2"])["allowed"] == []
