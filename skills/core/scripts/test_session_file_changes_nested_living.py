@@ -776,17 +776,46 @@ def test_an_accepted_capped_root_gets_no_credit_for_a_notes_folder_below_it(
     assert _collect(repo, baseline) == ["projects/.living/", "projects/lab/.living/"]
 
 
-def test_notes_folders_past_the_per_folder_limit_count_as_work(
+def test_notes_folders_past_the_per_folder_limit_stay_notes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Only so many notes folders are fingerprinted one by one. A change in a
-    # further one is still seen: as the capped folder, never dropped.
+    # Only so many notes folders are fingerprinted one by one. The further
+    # ones share one notes digest, apart from project files: a change there
+    # is notes of some folder under the capped one (owner unknown, so never
+    # credited to a subproject session), and never work.
     monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
     monkeypatch.setattr(sfc, "_NOTES_FOLDERS_PER_DIR", 1)
     repo = _repo(tmp_path)
     lab, other = _capped_projects(repo)
     baseline = sfc.build_snapshot(repo, [str(lab)])
-    assert list(baseline["overflow_dirs"]["projects/"]["summary"]["notes"]) == [
-        "projects/lab/.living"]
+    summary = baseline["overflow_dirs"]["projects/"]["summary"]
+    assert list(summary["notes"]) == ["projects/lab/.living"]
+    assert summary["notes_more"]["projects/*/.living"][0] == 3
+    scope = sfc._deepest(baseline["nested_living_roots"])
     _append(other / ".living" / "learnings.md")
-    assert _collect(repo, baseline) == ["projects/"]
+    changes = sfc.collect_session_changes(repo, baseline, scope_roots=scope)
+    assert (changes.work, changes.notes, changes.other_notes) == (
+        [], [], ["projects/*/.living/"])
+    # Project work beside it is still work.
+    (lab / "0.py").write_text("x = 20\n")
+    assert sfc.collect_session_changes(repo, baseline, scope_roots=scope).work == ["projects/"]
+
+
+def test_a_note_in_the_last_of_257_subprojects_is_never_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    repo = _repo(tmp_path)
+    for idx in range(257):
+        notes = repo / "projects" / f"p{idx:03d}" / ".living"
+        notes.mkdir(parents=True)
+        (notes / "learnings.md").write_text("# L\n")
+    baseline = sfc.build_snapshot(repo, [str(repo)])
+    assert list(baseline["overflow_dirs"]) == ["projects/"]
+    assert _collect(repo, baseline) == []
+    _append(repo / "projects" / "p256" / ".living" / "learnings.md")
+    changes = sfc.collect_session_changes(repo, baseline)
+    assert changes.work == [] and changes.all_paths() == ["projects/*/.living/"]
+    _append(repo / "projects" / "p000" / ".living" / "learnings.md")
+    assert sfc.collect_session_changes(repo, baseline).all_paths() == [
+        "projects/*/.living/", "projects/p000/.living/"]

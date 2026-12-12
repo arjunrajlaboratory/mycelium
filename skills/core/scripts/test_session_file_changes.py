@@ -1201,7 +1201,8 @@ def test_capped_dir_fingerprint_holds_no_path_list(
     (big / ".living" / "learnings.md").write_text("# L\n")
     summary = build_snapshot(repo)["overflow_dirs"]["big/"]["summary"]
     assert summary["listed"] == 40 and len(summary["digest"]) == 32
-    assert set(summary) == {"format", "listed", "digest", "notes"}
+    assert set(summary) == {"format", "listed", "digest", "notes", "notes_more"}
+    assert summary["notes_more"] == {"big/*/.living": [0, "0" * 32]}
     # Notes are kept per notes folder: a count and a digest for each.
     assert list(summary["notes"]) == ["big/.living"]
     count, digest = summary["notes"]["big/.living"]
@@ -1404,3 +1405,46 @@ def test_a_listed_path_longer_than_the_path_limit_is_read(
     assert collect_changes(repo, baseline) == []
     _rewrite_deep(big, rel, b"x = 300\n")
     assert collect_changes(repo, baseline) == ["big/"]
+
+
+def test_a_recount_time_limit_keeps_the_directories_already_counted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Stop recounts the directories the snapshot listed file by file, in one
+    # batch. When the batch runs out of time inside ``bb/``, the count of
+    # ``aa/`` was already complete: it stays listed and untouched, instead of
+    # the whole batch counting as grown past the cap.
+    import session_file_changes as sfc
+
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "5")
+    repo = _repo(tmp_path)
+    for name, count in (("aa", 1), ("bb", 4), ("cc", 1)):
+        (repo / name).mkdir()
+        for idx in range(count):
+            (repo / name / f"{idx}.py").write_text("x = 1\n")
+    baseline = build_snapshot(repo)
+    assert baseline["overflow_dirs"] == {}
+
+    real_stream = sfc._stream_untracked
+    stalled: list[bytes] = []
+
+    def stalling_stream(root: Path, chunk: Any, timeout: Any, owners: Any, visit: Any, **kw: Any):
+        def slow_visit(owner: str, raw: bytes) -> None:
+            if owner == "bb" and not stalled:
+                stalled.append(raw)
+                time.sleep(4.0)
+            visit(owner, raw)
+
+        return real_stream(root, chunk, timeout, owners, slow_visit, **kw)
+
+    monkeypatch.setattr(sfc, "_stream_untracked", stalling_stream)
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_EXPANDED_RECOUNT_TIMEOUT_MS", "2000")
+    counts, kept = sfc._untracked_under(
+        repo, ["aa", "bb", "cc"], keep_budget=None, limit=5, call_timeout=2.0)
+    assert counts["aa"] == 1 and kept["aa"] == ["aa/0.py"]
+    assert counts["bb"] is sfc._OUT_OF_TIME and counts["cc"] is sfc._OUT_OF_TIME
+    assert "bb" not in kept and "cc" not in kept
+
+    stalled.clear()
+    changes = collect_changes(repo, baseline)
+    assert stalled and "aa/" not in changes and "aa/0.py" not in changes

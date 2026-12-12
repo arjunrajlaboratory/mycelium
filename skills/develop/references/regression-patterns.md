@@ -1606,3 +1606,9 @@ capped folder (`projects/.living/`) when it happened in
 at the grain the decision needs (per folder, per notes folder), and make a
 deadline real: check it before each read and before publishing, and run reads
 that can stall where the caller can stop waiting for them.
+Apply one completion rule to every consumer of the same listing: the recount
+and the fingerprint both read a sorted git listing, and each needs "this
+directory was finished before time ran out" (`_ListingProgress`). And a
+memory bound may merge evidence only with evidence of the same kind: notes
+folders past the per-folder limit share a notes digest, never the project
+digest, or a note becomes work at the boundary.

@@ -523,7 +523,7 @@ def _stale_listing_summary(summary: dict[str, Any]) -> bool:
     return from_listing and summary.get("format") != _UNTRACKED_SUMMARY_FORMAT
 
 
-_NOTES_SUMMARY_KEYS = ("notes",)
+_NOTES_SUMMARY_KEYS = ("notes", "notes_more")
 
 
 def _overflow_change(before: Any, after: Any) -> str | None:
@@ -565,15 +565,26 @@ def _overflow_notes_changed(before: Any, after: Any) -> list[str]:
     the notes folders inside it, so a change is reported under the folder it
     happened in and classified from there.
     """
-    b_notes = before.get("summary", {}).get("notes") if isinstance(before, dict) else None
-    a_notes = after.get("summary", {}).get("notes") if isinstance(after, dict) else None
-    if not (isinstance(b_notes, dict) and isinstance(a_notes, dict)):
+    b_sum = before.get("summary") if isinstance(before, dict) else None
+    a_sum = after.get("summary") if isinstance(after, dict) else None
+    if not (isinstance(b_sum, dict) and isinstance(a_sum, dict)):
         return []
-    return sorted(
-        folder
-        for folder in set(b_notes) | set(a_notes)
-        if isinstance(folder, str) and folder and b_notes.get(folder) != a_notes.get(folder)
-    )
+    changed: set[str] = set()
+    # ``notes``: one entry per notes folder. ``notes_more``: the notes
+    # folders past ``_NOTES_FOLDERS_PER_DIR`` together, under a label that
+    # is itself a notes path (``<capped folder>/*/.living``).
+    for key in _NOTES_SUMMARY_KEYS:
+        b_notes, a_notes = b_sum.get(key), a_sum.get(key)
+        if not (isinstance(b_notes, dict) and isinstance(a_notes, dict)):
+            return []
+        changed.update(
+            folder
+            for folder in set(b_notes) | set(a_notes)
+            if isinstance(folder, str)
+            and _is_notes_path(folder + "/")
+            and b_notes.get(folder) != a_notes.get(folder)
+        )
+    return sorted(changed)
 
 
 def _overflow_changed(before: Any, after: Any) -> bool:
@@ -1007,11 +1018,40 @@ def _stream_untracked(
     return "ok" if returncode == 0 else "failed"
 
 
-_UNTRACKED_SUMMARY_FORMAT = 6
-# Notes folders fingerprinted one by one per capped directory. Past this, the
-# further ones are folded into the project digest: a change there is then
-# reported as the directory (work), never dropped, and memory stays bounded.
+_UNTRACKED_SUMMARY_FORMAT = 7
+# Notes folders fingerprinted one by one per capped directory, so memory
+# stays bounded. The further ones share one notes digest (``notes_more``),
+# still apart from project files: notes are never work, however many folders
+# hold them. Whose notes changed is then unknown, so the change is reported
+# under ``<capped folder>/*/.living/``: a notes path that no session owns (a
+# session rooted in a subproject gets no credit for it; one whose scope
+# holds the capped folder counts it like any notes in its scope).
 _NOTES_FOLDERS_PER_DIR = 256
+_NOTES_MORE_OWNER = "*"
+
+
+class _ListingProgress:
+    """Which directories a sorted git listing has finished.
+
+    git lists the paths of each directory together, in byte order of the
+    directory's prefix. Once the listing is inside one directory, every
+    directory whose prefix sorts before it is complete, the ones with no
+    path included. A listing cut off by a time limit therefore still
+    answers for those; only the directory it was in, and the later ones,
+    are unknown. One that ever moved backwards answers for none.
+    """
+
+    def __init__(self) -> None:
+        self.reached: bytes | None = None
+        self.ordered = True
+
+    def enter(self, prefix: bytes) -> None:
+        if self.reached is not None and prefix < self.reached:
+            self.ordered = False
+        self.reached = prefix
+
+    def finished(self, prefix: bytes) -> bool:
+        return self.ordered and self.reached is not None and prefix < self.reached
 
 
 class _ChunkSummaries:
@@ -1025,14 +1065,12 @@ class _ChunkSummaries:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.closed = False
-        # owner -> [listed paths, sum of hashes, {notes folder: [count, sum]}]
+        # owner -> [listed paths, sum of hashes, {notes folder: [count, sum]},
+        #           [count, sum] of the notes folders past the limit]
         self.totals: dict[str, list[Any]] = {}
         self.unreadable: set[str] = set()
-        # The directory prefix the untracked listing is in, and whether it
-        # only ever moved forward (it is sorted, so a directory it has left
-        # is finished).
-        self.reached: bytes | None = None
-        self.ordered = True
+        # Where the untracked listing is; None until it has begun.
+        self.progress = _ListingProgress()
         self.outcome: str | None = None
 
     def add(self, owner: str, raw: bytes, entry: int | None) -> None:
@@ -1042,20 +1080,22 @@ class _ChunkSummaries:
             if entry is None:
                 self.unreadable.add(owner)
                 return
-            total = self.totals.setdefault(owner, [0, 0, {}])
+            total = self.totals.setdefault(owner, [0, 0, {}, [0, 0]])
             location = path_class.notes_location(os.fsdecode(raw))
-            folder = location[1] if location else None
-            if folder is not None and (
-                folder in total[2] or len(total[2]) < _NOTES_FOLDERS_PER_DIR
-            ):
-                total = total[2].setdefault(folder, [0, 0])
+            if location is not None:
+                folder = location[1]
+                if folder in total[2] or len(total[2]) < _NOTES_FOLDERS_PER_DIR:
+                    total = total[2].setdefault(folder, [0, 0])
+                else:
+                    total = total[3]
             total[0] += 1
             total[1] = (total[1] + entry) % _DIGEST_MODULUS
 
     def summary(self, rel_dir: str) -> dict[str, Any]:
         if rel_dir in self.unreadable:
             return {"error": True}
-        count, total, notes = self.totals.get(rel_dir, (0, 0, {}))
+        count, total, notes, more = self.totals.get(rel_dir, (0, 0, {}, (0, 0)))
+        more_label = f"{rel_dir}/{_NOTES_MORE_OWNER}/{path_class.NOTES_DIR}"
         return {
             "format": _UNTRACKED_SUMMARY_FORMAT,
             "listed": count,
@@ -1064,6 +1104,7 @@ class _ChunkSummaries:
                 folder: [n_count, f"{n_total:032x}"]
                 for folder, (n_count, n_total) in sorted(notes.items())
             },
+            "notes_more": {more_label: [more[0], f"{more[1]:032x}"]},
         }
 
 
@@ -1112,9 +1153,7 @@ def _untracked_summaries(
             if untracked:
                 prefix = prefixes[owner]
                 with state.lock:
-                    if state.reached is not None and prefix < state.reached:
-                        state.ordered = False
-                    state.reached = prefix
+                    state.progress.enter(prefix)
             state.add(owner, raw, _entry_hash(raw, reader))
 
         try:
@@ -1154,16 +1193,12 @@ def _untracked_summaries(
             # A read still running when the wait ended was in the untracked
             # listing only if that listing had begun.
             outcome = state.outcome if finished else (
-                "partial" if state.reached is not None else "timeout"
+                "partial" if state.progress.reached is not None else "timeout"
             )
             for rel_dir in chunk:
                 if outcome == "ok":
                     summaries[rel_dir] = state.summary(rel_dir)
-                elif outcome == "partial" and (
-                    state.ordered
-                    and state.reached is not None
-                    and prefixes[rel_dir] < state.reached
-                ):
+                elif outcome == "partial" and state.progress.finished(prefixes[rel_dir]):
                     summaries[rel_dir] = state.summary(rel_dir)
                 elif outcome == "failed":
                     summaries[rel_dir] = {"error": True}
@@ -1187,8 +1222,11 @@ def _untracked_under(
     ``limit``, None past ``limit`` or when git failed, and ``_OUT_OF_TIME``
     when git had not finished by ``deadline`` (a ``time.monotonic()`` value
     shared by all batches) or within ``call_timeout`` seconds of a batch's
-    start. git runs in its own process group, killed as a whole at the time
-    limit, so neither git nor a child holding its output can stall the read.
+    start. A directory the listing had already finished by then keeps its
+    count (``_ListingProgress``, as for ``_untracked_summaries``); only the
+    one it was in and the later ones of the batch are out of time. git runs
+    in its own process group, killed as a whole at the time limit, so
+    neither git nor a child holding its output can stall the read.
 
     git's listing is read as it streams; no directory holds more than
     ``limit`` + 1 paths in memory. With ``keep_budget`` None the paths of
@@ -1207,6 +1245,7 @@ def _untracked_under(
     ordered = sorted(counts)
     rank = {rel_dir: index for index, rel_dir in enumerate(ordered)}
     owners = {os.fsencode(rel_dir) + b"/": rel_dir for rel_dir in ordered}
+    prefixes = {rel_dir: prefix for prefix, rel_dir in owners.items()}
     largest: list[tuple[int, int, str]] = []  # heap of (-count, -rank, dir)
 
     def finish(owner: str, raws: list[bytes]) -> None:
@@ -1242,12 +1281,19 @@ def _untracked_under(
         if deadline is not None:
             timeout = min(timeout, deadline - time.monotonic())
         run: list[Any] = [None, []]  # owner of the current run, its kept paths
+        progress = _ListingProgress()
 
-        def visit(owner: str, raw: bytes, run: list[Any] = run) -> None:
+        def visit(
+            owner: str,
+            raw: bytes,
+            run: list[Any] = run,
+            progress: _ListingProgress = progress,
+        ) -> None:
             if owner != run[0]:
                 if run[0] is not None:
                     finish(run[0], run[1])
                 run[0], run[1] = owner, []
+                progress.enter(prefixes[owner])
             counts[owner] += 1
             if counts[owner] <= limit:
                 run[1].append(raw)
@@ -1256,7 +1302,9 @@ def _untracked_under(
         if outcome == "ok" and run[0] is not None:
             finish(run[0], run[1])
         if outcome == "timeout":
-            fail(chunk, _OUT_OF_TIME)
+            fail(
+                [d for d in chunk if not progress.finished(prefixes[d])], _OUT_OF_TIME
+            )
         elif outcome == "failed":
             fail(chunk, None)
     for rel_dir, count in counts.items():

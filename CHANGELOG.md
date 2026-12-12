@@ -123,7 +123,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fingerprinted per notes folder and a notes-only change is reported under
   the folder it happened in (`projects/lab/.living/`), not under the capped
   folder (`projects/.living/`), so a subproject's own notes count as its
-  notes and a sibling's do not. A file whose full path is longer than the
+  notes and a sibling's do not. Past 256 notes folders in one such folder,
+  the further ones share one notes fingerprint, reported as
+  `<folder>/*/.living/`: still notes, never work, and credited to no
+  subproject. When Stop recounts the folders it had listed file by file and
+  the batch runs out of time, the folders already counted keep their
+  listing instead of all counting as grown. A file whose full path is longer than the
   system's path limit (1,024 bytes on macOS) is read relative to the
   repository instead of making the folder count as changed on every
   comparison. The fingerprint format changed again, so a session already
