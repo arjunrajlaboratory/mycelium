@@ -38,8 +38,9 @@ def _write(path: Path, text: str) -> Path:
 
 # Variables that change where (or whether) Python reads and writes bytecode caches. Tests that
 # seed a stale `.pyc` must set these themselves: a seed written under an inherited
-# PYTHONPYCACHEPREFIX lands in the prefix tree, where an `-I` launcher never looks.
-_BYTECODE_ENV_VARS = ("PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX")
+# PYTHONPYCACHEPREFIX lands in the prefix tree, where an `-I` launcher never looks, and one
+# written under PYTHONOPTIMIZE is named `.opt-N.pyc`, which the sanitized check never reads.
+_BYTECODE_ENV_VARS = ("PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX", "PYTHONOPTIMIZE")
 
 
 def _clear_bytecode_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -48,20 +49,28 @@ def _clear_bytecode_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _compile_stale_pyc_beside(source: Path) -> Path:
-    """Write `source`'s `.pyc` into the adjacent `__pycache__`, ignoring `sys.pycache_prefix`.
+    """Write `source`'s unoptimized, timestamp-validated `.pyc` into the adjacent `__pycache__`.
 
-    `py_compile.compile` alone follows the test process's prefix (fixed at interpreter start,
-    so `monkeypatch` cannot change it)."""
+    `py_compile.compile` alone follows the test process's `sys.pycache_prefix` (read from the
+    environment only at interpreter start, so `monkeypatch` does not change it) and its
+    optimization level, and under SOURCE_DATE_EPOCH it writes a checked-hash `.pyc` that an
+    edit invalidates, so the seed would not be stale."""
     import importlib.util
     import py_compile
 
     saved = sys.pycache_prefix
     sys.pycache_prefix = None
     try:
-        cfile = importlib.util.cache_from_source(str(source))
+        cfile = importlib.util.cache_from_source(str(source), optimization="")
     finally:
         sys.pycache_prefix = saved
-    py_compile.compile(str(source), cfile=cfile, doraise=True)
+    py_compile.compile(
+        str(source),
+        cfile=cfile,
+        doraise=True,
+        optimize=0,
+        invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP,
+    )
     return Path(cfile)
 
 
@@ -2408,9 +2417,10 @@ def test_r5_p1_2_pytest_ignores_stale_assertion_rewrite_pyc(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """[R5-P1-2] `_NO_PYC_SITECUSTOMIZE` intercepts `_pytest.assertion.rewrite._read_pyc` so a
-    stale pytest rewrite `.pyc` with matching size & integer mtime cannot pass a modified test."""
-    # The seed and the checked run must agree on where rewrite caches live: an inherited
-    # PYTHONPYCACHEPREFIX would hide the seeded `.pyc` and make the run pass trivially.
+    stale pytest rewrite `.pyc` that the installed pytest would accept cannot pass a modified
+    test."""
+    # The seed and the checked run must agree on where rewrite caches live: under an inherited
+    # PYTHONPYCACHEPREFIX the checked run would never look at the seeded `.pyc`.
     _clear_bytecode_env(monkeypatch)
     chk = _write(
         tmp_path / "tests" / "test_rw_stale.py",
@@ -2436,6 +2446,30 @@ def test_r5_p1_2_pytest_ignores_stale_assertion_rewrite_pyc(
     assert len(failing_src.encode("utf-8")) == orig_st.st_size
     chk.write_text(failing_src, encoding="utf-8")
     os.utime(chk, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+    # Recent pytest (9.2 checked) writes checked-hash rewrite caches (flags 0b11) and rejects a
+    # hash mismatch, so a same-size, same-mtime edit alone is never served stale. Forge the cache
+    # an attacker or a hash collision would leave: the old rewritten code under the new source's
+    # hash. Older pytest validated by size and mtime, so there the seed is already stale.
+    import importlib.util
+
+    seeded = pycs[0].read_bytes()
+    if seeded[4:8] == b"\x03\x00\x00\x00":
+        new_hash = importlib.util.source_hash(failing_src.encode("utf-8"))[:8]
+        pycs[0].write_bytes(seeded[:8] + new_hash + seeded[16:])
+
+    # 0. Control: without the guard, this pytest serves the stale cache, or the test proves nothing.
+    control = subprocess.check_output(
+        [
+            sys.executable,
+            "-c",
+            "import pathlib, _pytest.assertion.rewrite as rw; "
+            f"print(rw._read_pyc(pathlib.Path({str(chk)!r}), pathlib.Path({str(pycs[0])!r})) is not None)",
+        ],
+        env=dict(os.environ),
+        text=True,
+    )
+    if control.strip() != "True":
+        pytest.skip("the installed pytest rejects every stale rewrite cache this test can build")
 
     # 1. Directly verify `_NO_PYC_SITECUSTOMIZE` forces `_pytest.assertion.rewrite._read_pyc` -> None!
     sc_dir = tmp_path / "_sc_probe"
@@ -3108,13 +3142,19 @@ def test_no_pyc_guard_holds_under_inherited_pycache_prefix(
     caches, and the no-pyc guard never reads a cache for in-repo source. A stale `.pyc` in the
     prefix tree, where the check interpreter looks, must not earn a pass on any Python runner."""
     prefix = tmp_path / "pycache_prefix"
-    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
+    _clear_bytecode_env(monkeypatch)  # PYTHONOPTIMIZE too: the checks run unoptimized
     monkeypatch.setenv("PYTHONPYCACHEPREFIX", str(prefix))
 
     helper_path = _write(tmp_path / "helper_pfx.py", "def val():\n    return 1\n")
     # Seed with a child interpreter so the `.pyc` lands where one reading this env looks.
+    # TIMESTAMP explicitly: under SOURCE_DATE_EPOCH py_compile defaults to a checked hash.
     subprocess.run(
-        [sys.executable, "-c", f"import py_compile; py_compile.compile({str(helper_path)!r}, doraise=True)"],
+        [
+            sys.executable,
+            "-c",
+            f"import py_compile; py_compile.compile({str(helper_path)!r}, doraise=True, "
+            "invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)",
+        ],
         check=True,
         env=dict(os.environ),
     )
@@ -3125,7 +3165,7 @@ def test_no_pyc_guard_holds_under_inherited_pycache_prefix(
     os.utime(helper_path, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
     # The seed is live: an unguarded interpreter with this env still sees the old value.
     stale = subprocess.run(
-        [sys.executable, "-c", "import helper_pfx; print(helper_pfx.val())"],
+        [sys.executable, "-c", "import sys; sys.path.insert(0, '.'); import helper_pfx; print(helper_pfx.val())"],
         cwd=str(tmp_path),
         env=dict(os.environ),
         capture_output=True,

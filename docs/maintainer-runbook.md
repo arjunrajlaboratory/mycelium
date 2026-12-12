@@ -138,14 +138,21 @@ something new and durable, add it here in the same PR.
 - A test that depends on bytecode caches sets its own bytecode environment.
   `PYTHONDONTWRITEBYTECODE` (some agent shells export it) and
   `PYTHONPYCACHEPREFIX` (the release gate sets it) change where Python reads
-  and writes `.pyc` files. A test that seeds a stale `.pyc` clears both with
-  `monkeypatch.delenv` and in any seeding subprocess's env. A `-I` launcher
-  ignores the env and reads the `__pycache__` beside the source, while
-  `py_compile` in the test process follows `sys.pycache_prefix`, which is
-  fixed at interpreter start (see `_compile_stale_pyc_beside` in
-  `test_claim_check_runner.py`). A test that asserts no `__pycache__` is
-  written pins `sys.pycache_prefix = None` too, or a prefix lets it pass
-  without testing anything. Run such tests once with each variable set.
+  and writes `.pyc` files, and `PYTHONOPTIMIZE` renames them `.opt-N.pyc`.
+  A test that seeds a stale `.pyc` clears all three with `monkeypatch.delenv`
+  and in any seeding subprocess's env. A `-I` launcher ignores the env and
+  reads the `__pycache__` beside the source, while `py_compile` in the test
+  process follows `sys.pycache_prefix`, which Python reads from the
+  environment only at interpreter start, so `monkeypatch` does not change it.
+  Under `SOURCE_DATE_EPOCH`, `py_compile` writes checked-hash `.pyc` files
+  that an edit invalidates, so pass `invalidation_mode=TIMESTAMP` (see
+  `_compile_stale_pyc_beside` in `test_claim_check_runner.py`). Recent
+  pytest (9.2 checked) writes checked-hash rewrite caches, so a same-size,
+  same-mtime edit is never served stale: a test of the rewrite guard forges
+  a cache pytest accepts and proves it with an unguarded control. A test
+  that asserts no `__pycache__` is written pins `sys.pycache_prefix = None`
+  too, or a prefix lets it pass without testing anything. Run such tests
+  once with each variable set.
   The claim-check runner passes an inherited prefix through to checks on
   purpose: its no-pyc guard compiles in-repo source and never reads a
   cache, and `run_claim_checks` sets `PYTHONDONTWRITEBYTECODE=1` itself.
