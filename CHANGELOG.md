@@ -135,7 +135,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   notes and a sibling's do not. Past 256 notes folders in one such folder,
   the further ones share one notes fingerprint, reported as
   `<folder>/*/.living/`: still notes, never work, and credited to no
-  subproject, even one whose folder is literally named `*`. A notes folder
+  subproject, even one whose folder is literally named `*` (when that folder's
+own notes and a folder past the limit change in the same turn, neither is
+credited). A notes folder
   that only moved into or out of the first 256 (another folder's arrival
   reorders them) is not credited either. Loose files in several folders
   share one time limit instead of one each, and a read error that comes in

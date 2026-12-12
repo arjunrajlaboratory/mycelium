@@ -1337,6 +1337,24 @@ def test_stalled_loose_groups_share_one_time_limit(
     assert elapsed < 1.5
 
 
+def test_a_stalled_first_read_keeps_the_folder_before_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Reaching zz/ proves aa/ finished, even if zz/'s first read stalls.
+    import session_file_changes as sfc
+
+    repo = _repo(tmp_path)
+    for folder in ("aa", "zz"):
+        (repo / folder).mkdir()
+        for idx in range(3):
+            (repo / folder / f"{idx}.py").write_text("x = 1\n")
+    _slow_reads(monkeypatch, lambda raw: 0.8 if raw.endswith(b"zz/0.py") else 0.0)
+    summaries = sfc._untracked_summaries(repo, ["aa", "zz"], 0.35)
+
+    assert "digest" in summaries["aa"]
+    assert summaries["zz"] == {"unknown": True}
+
+
 def test_a_listing_that_starts_late_publishes_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

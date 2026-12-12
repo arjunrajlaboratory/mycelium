@@ -1239,14 +1239,16 @@ def _untracked_summaries(
             if state.late or time.monotonic() >= deadline:
                 state.late = True
                 return
+            if untracked:
+                # Reaching this path already proves the folders before it
+                # finished, whether or not its own read returns in time.
+                prefix = prefixes[owner]
+                with state.lock:
+                    state.progress.enter(prefix)
             entry = _entry_hash(raw, reader)
             if time.monotonic() >= deadline:
                 state.late = True
                 return
-            if untracked:
-                prefix = prefixes[owner]
-                with state.lock:
-                    state.progress.enter(prefix)
             state.add(owner, raw, entry)
 
         try:
@@ -1528,6 +1530,7 @@ class _ContentComparator:
             "MYCELIUM_COLLECT_CONTENT_BUDGET_BYTES", COLLECT_CONTENT_BUDGET_BYTES
         )
         self._forms: dict[str, str] = {}
+        self._object_format: str | None = None
         self.files_left = _env_int(
             "MYCELIUM_COLLECT_CONTENT_BUDGET_FILES", COLLECT_CONTENT_BUDGET_FILES
         )
@@ -1613,42 +1616,71 @@ class _ContentComparator:
     def staged_forms(self, paths: list[str]) -> dict[str, str]:
         """The index entry git would write for each path's file on disk.
 
-        ``"<mode> <object id>"``, as staging the file now would record it,
-        clean filters and line-ending rules included (``git hash-object``).
-        One git process for all of them. Only regular files within this
-        comparator's budget are hashed; a path left out proves nothing.
+        ``"<mode> <object id>"``, as staging the file now would record it.
+        Regular files are hashed by git itself (``hash-object
+        --stdin-paths``, so clean filters and line-ending rules apply), in
+        one process with a time limit, each name C-quoted as that input
+        reads it; a file that changed size, identity or type while git read
+        it proves nothing. A symlink's entry is computed from its target.
+        Callers pass only paths whose file already proved to hold the
+        baseline's bytes (``keeps_baseline_bytes``, which charged the
+        budget); a path left out of the result proves nothing.
         """
-        wanted = []
+        regular: list[tuple[str, os.stat_result]] = []
         for path in sorted(set(paths)):
-            if path in self._forms or "\n" in path or "\r" in path:
+            if path in self._forms:
                 continue
             try:
                 stat = (self.repo_root / path).lstat()
             except OSError:
                 continue
-            if not stat_module.S_ISREG(stat.st_mode):
-                continue
-            if self.files_left <= 0 or stat.st_size > self.bytes_left:
-                continue
-            self.files_left -= 1
-            self.bytes_left -= stat.st_size
-            wanted.append((path, "100755" if stat.st_mode & 0o100 else "100644"))
-        if wanted:
+            if stat_module.S_ISLNK(stat.st_mode):
+                oid = self._symlink_oid(path)
+                if oid is not None:
+                    self._forms[path] = f"120000 {oid}"
+            elif stat_module.S_ISREG(stat.st_mode):
+                regular.append((path, stat))
+        if regular:
             try:
                 result = subprocess.run(
                     ["git", "-C", str(self.repo_root), "hash-object", "--stdin-paths"],
-                    input=os.fsencode("\n".join(path for path, _ in wanted) + "\n"),
+                    input=b"".join(_c_quoted(path) + b"\n" for path, _ in regular),
                     check=False,
                     capture_output=True,
                     env=_git_env(),
+                    timeout=_HASH_TIMEOUT_S,
                 )
                 oids = result.stdout.decode("ascii", errors="replace").split()
-                if result.returncode == 0 and len(oids) == len(wanted):
-                    for (path, mode), oid in zip(wanted, oids):
+                if result.returncode == 0 and len(oids) == len(regular):
+                    for (path, before), oid in zip(regular, oids):
+                        try:
+                            after = (self.repo_root / path).lstat()
+                        except OSError:
+                            continue
+                        if (after.st_mode, after.st_size, after.st_ino, after.st_mtime_ns) != (
+                            before.st_mode, before.st_size, before.st_ino, before.st_mtime_ns
+                        ):
+                            continue
+                        mode = "100755" if before.st_mode & 0o100 else "100644"
                         self._forms[path] = f"{mode} {oid}"
-            except OSError:
+            except (OSError, subprocess.TimeoutExpired):
                 pass
         return {path: self._forms[path] for path in paths if path in self._forms}
+
+    def _symlink_oid(self, path: str) -> str | None:
+        try:
+            target = os.fsencode(os.readlink(self.repo_root / path))
+        except OSError:
+            return None
+        if self._object_format is None:
+            self._object_format = (
+                _run_git(self.repo_root, "rev-parse", "--show-object-format")
+                .decode("ascii", errors="replace").strip() or "sha1"
+            )
+        if self._object_format not in ("sha1", "sha256"):
+            return None
+        header = b"blob %d\0" % len(target)
+        return hashlib.new(self._object_format, header + target).hexdigest()
 
     def git_holds_baseline(
         self, path: str, before: Any, entry: str | None, forms: dict[str, str]
@@ -1676,8 +1708,12 @@ class _ContentComparator:
             return False
         mode, _, oid = entry.partition(" ")
         form_mode, _, form_oid = form.partition(" ")
-        reference = staged_then.partition(" ")[0] if isinstance(staged_then, str) else form_mode
-        return oid == form_oid and mode == reference
+        # The mode staged at the baseline, or the baseline file's own (its
+        # mode is part of what keeps_baseline_bytes proved).
+        modes = {form_mode}
+        if isinstance(staged_then, str):
+            modes.add(staged_then.partition(" ")[0])
+        return oid == form_oid and mode in modes
 
     def _keeps_baseline_bytes(self, path: str, before: Any) -> bool:
         if not isinstance(before, dict) or "stat" not in before:
@@ -2300,15 +2336,41 @@ def _activity_paths(repo_root: Path, activity_file: Path | None) -> set[str]:
     }
 
 
-def _given_content_since(repo_root: Path, base: str | None, paths: list[str]) -> set[str]:
-    """Of ``paths``, those a commit since ``base`` added or changed.
+# git hash-object reads names one per line and unquotes a line that starts
+# with a double quote; every name is therefore quoted, so none is misread.
+_HASH_TIMEOUT_S = 10.0
+
+
+def _c_quoted(path: str) -> bytes:
+    out = bytearray(b'"')
+    for byte in os.fsencode(path):
+        if byte in (0x22, 0x5C):
+            out += b"\\" + bytes([byte])
+        elif byte < 0x20 or byte == 0x7F:
+            out += b"\\%03o" % byte
+        else:
+            out.append(byte)
+    return bytes(out + b'"')
+
+
+def _given_content_since(
+    repo_root: Path, base: str | None, paths: list[str], start_ts: int | None = None
+) -> set[str]:
+    """Of ``paths``, those a commit since the baseline added or changed.
 
     For paths HEAD no longer holds: a file committed and then deleted again
-    was still work. Without a base every path counts as given content.
+    was still work. With the session's start time, every commit made since
+    then counts, on any branch or only in the reflog (a temporary branch
+    left behind); otherwise those in ``base..HEAD``. With neither, every
+    path counts as given content.
     """
     if not paths:
         return set()
-    if not base:
+    if start_ts is not None:
+        selection = ["--reflog", "--all", f"--since=@{start_ts}"]
+    elif base:
+        selection = [f"{base}..HEAD"]
+    else:
         return set(paths)
     given: set[str] = set()
     for start in range(0, len(paths), 256):
@@ -2317,7 +2379,7 @@ def _given_content_since(repo_root: Path, base: str | None, paths: list[str]) ->
             _decode_paths(
                 _run_git(
                     repo_root, "log", "--no-renames", "--diff-filter=ACMRT", "--name-only",
-                    "-z", "--format=", f"{base}..HEAD", "--", *chunk, strict=True,
+                    "-z", "--format=", *selection, "--", *chunk, strict=True,
                 )
             )
         )
@@ -2577,11 +2639,24 @@ def collect_session_changes(
         # index entries is judged by the file alone, as before.
         recorded = [p for p in candidates if _index_known(baseline_files.get(p))]
         head_objects = _head_objects(repo_root, recorded)
-        forms = comparator.staged_forms(recorded) if comparator is not None else {}
+        forms = (
+            comparator.staged_forms(
+                [
+                    p
+                    for p in recorded
+                    if head_objects.get(p) is not None
+                    and head_objects[p] != baseline_files[p].get("index")
+                    and comparator.keeps_baseline_bytes(p, baseline_files[p])
+                ]
+            )
+            if comparator is not None
+            else {}
+        )
         given_content = _given_content_since(
             repo_root,
             baseline.get("head") if baseline else None,
             [p for p in recorded if p not in head_objects],
+            start_ts,
         )
         for path in candidates:
             before = baseline_files.get(path)
@@ -2889,7 +2964,12 @@ def _settle(delta: _Delta, comparator: _ContentComparator, wanted: Callable[[str
     """
     chosen = [path for path in sorted(delta.suspects) if wanted(path)]
     forms = comparator.staged_forms(
-        [path for path in chosen if delta.suspects[path] == _INDEX_MOVED]
+        [
+            path
+            for path in chosen
+            if delta.suspects[path] == _INDEX_MOVED
+            and comparator.keeps_baseline_bytes(path, delta.before.get(path))
+        ]
     )
     optional: list[tuple[tuple[int, int], str]] = []
     required: list[str] = []

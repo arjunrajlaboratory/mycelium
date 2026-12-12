@@ -468,6 +468,95 @@ def test_many_staged_files_cost_a_fixed_number_of_git_processes(
     assert len(git_calls) < 30, [c[3:5] for c in git_calls]
 
 
+def test_code_committed_on_a_temporary_branch_after_a_staged_move_is_work(
+    tmp_path: Path,
+) -> None:
+    repo = _repo(tmp_path)
+    _git(repo, "mv", "sub/work.py", "sub/lib.py")
+    start = int(time.time()) - 5
+    baseline = sfc.build_snapshot(repo)
+    _git(repo, "commit", "-q", "--amend", "--no-edit")
+    _git(repo, "checkout", "-q", "-b", "scratch")
+    (repo / "sub" / "work.py").write_text("x = 'temporary'\n")
+    _git(repo, "add", "sub/work.py")
+    _git(repo, "commit", "-q", "-m", "temporary work")
+    _git(repo, "checkout", "-q", "-")
+
+    changes = sfc.collect_session_changes(repo, baseline, start_ts=start)
+    assert "sub/work.py" in changes.work
+
+
+@pytest.mark.parametrize("name", ['"work.py"', '"unmatched', "line\nbreak"])
+def test_names_git_would_unquote_are_hashed_as_written(tmp_path: Path, name: str) -> None:
+    # At the root, so the name is the line's first character.
+    repo = _repo(tmp_path)
+    (repo / "work.py").write_text("x = 'a different file'\n")
+    _git(repo, "add", "work.py")
+    _git(repo, "commit", "-q", "-m", "a file the unquoted name would mean")
+    (repo / name).write_text("x = 'untracked'\n")
+    (repo / "plain.py").write_text("x = 'untracked too'\n")
+    baseline = sfc.build_snapshot(repo)
+    _git(repo, "add", "-A")
+
+    assert _classes(repo, baseline, tmp_path)["work"] == []
+
+
+def test_staging_an_unchanged_symlink_is_no_work(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    os.symlink("work.py", repo / "sub" / "link.py")
+    baseline = sfc.build_snapshot(repo)
+    _git(repo, "add", "sub/link.py")
+
+    assert _classes(repo, baseline, tmp_path)["work"] == []
+
+
+def test_staging_an_executable_bit_set_before_the_session_is_no_work(
+    tmp_path: Path,
+) -> None:
+    repo = _repo(tmp_path)
+    _git(repo, "config", "core.fileMode", "true")
+    os.chmod(repo / "sub" / "work.py", 0o755)
+    baseline = sfc.build_snapshot(repo)
+    _git(repo, "add", "sub/work.py")
+
+    assert _classes(repo, baseline, tmp_path)["work"] == []
+
+
+def test_staging_within_a_tight_budget_reads_each_file_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _repo(tmp_path)
+    (repo / "sub" / "six.py").write_text("x = 1\n")
+    baseline = sfc.build_snapshot(repo)
+    _git(repo, "add", "sub/six.py")
+    monkeypatch.setenv("MYCELIUM_COLLECT_CONTENT_BUDGET_BYTES", "10")
+
+    assert sfc.collect_session_changes(repo, baseline).work == []
+
+
+def test_committing_what_was_staged_hashes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The staged entry already proves it; hashing would run clean filters.
+    repo = _repo(tmp_path)
+    for idx in range(5):
+        (repo / "sub" / f"f{idx}.py").write_text(f"x = {idx}\n")
+    _git(repo, "add", "-A")
+    baseline = sfc.build_snapshot(repo)
+    _git(repo, "commit", "-q", "-m", "staged ones")
+    real_run = subprocess.run
+    hashed: list[Any] = []
+
+    def counting_run(args: Any, *a: Any, **k: Any) -> Any:
+        if isinstance(args, list) and "hash-object" in args:
+            hashed.append(args)
+        return real_run(args, *a, **k)
+
+    monkeypatch.setattr(sfc.subprocess, "run", counting_run)
+    assert sfc.collect_session_changes(repo, baseline).work == []
+    assert hashed == []
+
+
 def test_a_siblings_edit_of_a_pre_staged_move_makes_the_baseline_stale(
     tmp_path: Path,
 ) -> None:
