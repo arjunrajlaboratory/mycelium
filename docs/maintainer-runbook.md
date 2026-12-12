@@ -60,6 +60,12 @@ something new and durable, add it here in the same PR.
   `test_antigravity_auto_host.py` checks after every test for processes that
   name the test's `tmp_path`, kills their groups (SIGCONT, then SIGKILL) and
   fails the test; do the same in a new module that spawns process groups.
+- Pass `-ww` to every `ps` whose `command` or `args` column is read through a
+  pipe. Under pytest on Linux, procps cut `ps -A -o pid=,command=` to 80
+  columns, while the same call from a plain process was not cut, so the
+  failure shows up only in CI. A check that slows or kills only when `ps`
+  matches should also prove that it matched (a marker file), or it passes
+  without testing anything.
 - Bound a hook's Python by its **first start**, not by its work. The Claude
   Code and Codex hooks run the read-only payload decoder (or, where nothing
   is decoded first, `python3 -I -S -c pass`) under that timer and exit 0 when
