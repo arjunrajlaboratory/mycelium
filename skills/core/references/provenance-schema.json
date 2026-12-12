@@ -1355,7 +1355,8 @@
           "anyOf": [
             {
               "type": "string",
-              "minLength": 1
+              "minLength": 1,
+              "pattern": "\\S"
             },
             {
               "type": "object",
@@ -1364,19 +1365,375 @@
                 "enum": [
                   "row",
                   "column",
+                  "index_col",
+                  "where",
                   "key",
+                  "pointer",
                   "sheet",
                   "cell",
                   "query"
                 ]
-              }
+              },
+              "properties": {
+                "row": {
+                  "oneOf": [
+                    {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  ],
+                  "description": "0-based data-row index (integer, never combined with index_col) or unique key in index_col / column 0 (string). Note: JSON Schema Draft 2020-12 treats integral floats like 0.0 as type 'integer' and does not inspect in-memory Python lone surrogates (\\ud800-\\udfff) disallowed by RFC 8259 §8.1, whereas Mycelium's Python runtime validators strictly require integer types and valid UTF-8 scalar strings."
+                },
+                "column": {
+                  "oneOf": [
+                    {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  ],
+                  "description": "Column name (required for evaluated CSV/TSV/JSON record lookups) or 0-based numeric column selector for unevaluated formats (e.g. .xlsx, .parquet)."
+                },
+                "index_col": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "where": {
+                  "type": "object",
+                  "minProperties": 1,
+                  "propertyNames": {
+                    "minLength": 1
+                  },
+                  "additionalProperties": {
+                    "type": [
+                      "string",
+                      "number",
+                      "boolean"
+                    ]
+                  }
+                },
+                "key": {
+                  "oneOf": [
+                    {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  ],
+                  "description": "JSON key or dotted/indexed path (required string for evaluated .json files) or numeric key selector for unevaluated formats (e.g. .h5ad)."
+                },
+                "pointer": {
+                  "type": "string",
+                  "pattern": "^(/([^~/]|~[01])*)+$"
+                },
+                "sheet": {
+                  "oneOf": [
+                    {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  ],
+                  "description": "Worksheet name or 0-based sheet index for unevaluated spreadsheet formats (.xlsx). Note: Python runtime validators strictly require integer values (not integral floats like 0.0)."
+                },
+                "cell": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "query": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "allOf": [
+                {
+                  "if": {
+                    "required": [
+                      "query"
+                    ]
+                  },
+                  "then": {
+                    "maxProperties": 1
+                  }
+                },
+                {
+                  "not": {
+                    "required": [
+                      "row",
+                      "where"
+                    ]
+                  }
+                },
+                {
+                  "if": {
+                    "required": [
+                      "index_col"
+                    ]
+                  },
+                  "then": {
+                    "required": [
+                      "row"
+                    ],
+                    "properties": {
+                      "row": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    }
+                  }
+                },
+                {
+                  "not": {
+                    "required": [
+                      "key",
+                      "pointer"
+                    ]
+                  }
+                },
+                {
+                  "if": {
+                    "required": [
+                      "cell"
+                    ]
+                  },
+                  "then": {
+                    "not": {
+                      "anyOf": [
+                        {
+                          "required": [
+                            "row"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "column"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "where"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "index_col"
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "anyOf": [
+                      {
+                        "required": [
+                          "key"
+                        ]
+                      },
+                      {
+                        "required": [
+                          "pointer"
+                        ]
+                      }
+                    ]
+                  },
+                  "then": {
+                    "not": {
+                      "anyOf": [
+                        {
+                          "required": [
+                            "row"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "column"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "where"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "index_col"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "cell"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "sheet"
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                }
+              ]
             }
           ]
+        },
+        "role": {
+          "type": "string",
+          "enum": [
+            "value",
+            "dependency"
+          ],
+          "description": "Whether a scalar locator is compared against the registered value ('value') or only checked for existence/uniqueness ('dependency'). Defaults to 'value' on single source and 'dependency' inside sources."
         },
         "hashed_at": {
           "type": "string"
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "path": {
+                "type": "string",
+                "pattern": "[^/]\\.([cC][sS][vV]|[tT][sS][vV]|[tT][aA][bB])(?:/+\\.)*/*(?![\\r\\n])$"
+              },
+              "locator": {
+                "type": "object",
+                "not": {
+                  "required": [
+                    "query"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "path",
+              "locator"
+            ]
+          },
+          "then": {
+            "properties": {
+              "locator": {
+                "not": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "key"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "pointer"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "sheet"
+                      ]
+                    }
+                  ]
+                },
+                "properties": {
+                  "column": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "cell": {
+                    "type": "string",
+                    "pattern": "^[ \\t\\r\\n]*[A-Za-z]{1,8}[1-9][0-9]{0,11}[ \\t\\r\\n]*$"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "path": {
+                "type": "string",
+                "pattern": "[^/]\\.[jJ][sS][oO][nN](?:/+\\.)*/*(?![\\r\\n])$"
+              },
+              "locator": {
+                "type": "object",
+                "not": {
+                  "required": [
+                    "query"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "path",
+              "locator"
+            ]
+          },
+          "then": {
+            "properties": {
+              "locator": {
+                "not": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "cell"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "sheet"
+                      ]
+                    }
+                  ]
+                },
+                "properties": {
+                  "key": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "column": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "allOf": [
+                  {
+                    "if": {
+                      "required": [
+                        "row"
+                      ],
+                      "properties": {
+                        "row": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "then": {
+                      "required": [
+                        "index_col"
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ]
     },
     "report_number": {
       "description": "A `numbers[*]` entry of a report `.manifest.json` (key `id`) or a `values[*]` entry of an analysis fragment (key `key`).",
@@ -1436,6 +1793,11 @@
         "namespace",
         "values"
       ],
+      "not": {
+        "required": [
+          "numbers"
+        ]
+      },
       "properties": {
         "namespace": {
           "type": "string"
@@ -1467,13 +1829,18 @@
             "source-missing",
             "source-invalid",
             "source-unreadable",
-            "unchecked-value"
+            "locator-missing",
+            "locator-ambiguous",
+            "locator-value-mismatch",
+            "unchecked-value",
+            "locator-unchecked"
           ]
         },
         "severity": {
           "enum": [
             "error",
-            "warning"
+            "warning",
+            "info"
           ]
         },
         "id": {},
@@ -1482,6 +1849,36 @@
             "string",
             "null"
           ]
+        },
+        "locator": {},
+        "registered_value": {
+          "type": [
+            "number",
+            "string",
+            "boolean"
+          ]
+        },
+        "registered_value_truncated": {
+          "type": "boolean"
+        },
+        "registered_value_length": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "source_value": {},
+        "source_value_truncated": {
+          "type": "boolean"
+        },
+        "source_value_length": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "matches": {
+          "type": "integer",
+          "minimum": 2
+        },
+        "reason": {
+          "type": "string"
         },
         "expected": {
           "$ref": "#/$defs/sha256"

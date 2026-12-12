@@ -186,6 +186,55 @@ credited). A notes folder
 
 ### Changed
 
+- **Structured value-locator evaluation in `check_report_values.py`
+  (`check_report_values.py`, `register_value.py`, `claim_provenance_verifier.py`,
+  `check_html_report.py`, `sync_html_report.py`, `check_linter_versions.py`,
+  `render_report_values_tex.py`, `provenance-schema.json`,
+  `report-values-guide.md`, `skills/analyze/SKILL.md`).**
+  - Evaluates structured dict locators against the verified bytes of `.csv`,
+    `.tsv`, `.tab`, and `.json` sources using descriptor-pinned (`dir_fd` +
+    `O_DIRECTORY | O_NOFOLLOW` + `O_NOFOLLOW | O_NONBLOCK`) single-pass reading
+    backed by a shared physical-inode `SnapshotRegistry` spanning both
+    multi-group `check_numbers()` runs (blocking hard-link and case-alias races)
+    and full claim provenance verdicts (table lineage plus explicit and
+    auto-discovered value bindings), with independent unresolved-root rewalks
+    (including public `register_value()` calls through symlinked roots) and
+    bounded O(1) active-file memory (10 MiB / 200k-row / 2M-cell parse caps,
+    single-pass 200-char UTF-8 diagnostic truncation) while preserving exact
+    finding order.
+  - Supports `row` (0-based integer index or unique string key with optional
+    `index_col`), composite multi-key `where` (O(1) duplicate-aware header
+    index), physical A1 `cell`, and region-only (`column`/`row`/`where`) lookups
+    via a strict linear-time RFC-4180 CSV/TSV parser enforcing uniform logical
+    row widths and rejecting unescaped mid-field quotes, sharing an unambiguous
+    linear-time ASCII numeric grammar with `sync_html_report.py`, plus `key`
+    (O(n) literal or dot/index path), RFC-6901 `pointer`, and record-list
+    lookups on JSON files (`parse_float=Decimal` with `InvalidOperation`
+    handling and order-independent duplicate-key checks).
+  - Emits `locator-missing`, `locator-ambiguous`, and `locator-value-mismatch`
+    error findings (blocking HTML report sync/checking and mapping to
+    `contradiction` in `claim_provenance_verifier.py`), validates every
+    registered entry `value` as a finite UTF-8 scalar independent of locator or
+    role, enforces format-aware locator parity across `register_value.py`,
+    `check_report_values.py`, and `provenance-schema.json`, and rejects
+    duplicate keys, `NaN`/`Infinity`, overflowing floats (`1e999`), and
+    excessive nesting across all seven manifest/fragment readers and rewriters
+    (`check_report_values.py`, `check_html_report.py`, `sync_html_report.py`,
+    `claim_provenance_verifier.py`, `check_linter_versions.py`,
+    `render_report_values_tex.py`, and `register_value.py`, preserving original
+    bytes on rejection and retaining blocking contradictions when an
+    auto-discovered fragment fails strict parsing; legacy `numbers.json`
+    fragments containing `NaN`/`Infinity` must be removed or moved aside and
+    regenerated cleanly).
+  - Adds optional source `"role"` (`"value"` vs `"dependency"`, defaulting to
+    `"value"` on single `source` and `"dependency"` in multi-source `sources`;
+    ignored cleanly by `record_ids`) and `--report-unchecked-locators` for
+    optional `info`-level reporting of legacy string locators, standalone
+    `query` locators, unsupported formats (preserving legacy numeric
+    `sheet`/`row`/`column`/`key` selectors for `.xlsx`, `.parquet`, `.h5ad`),
+    or oversized files. Structured dict validation now rejects booleans,
+    negative numeric selectors, contradictory key combinations, and `index_col`
+    paired with an integer `row`.
 - **Modularized `claim_ledger.py` into focused acyclic library modules
   (`claim_model.py`, `claim_prose_anchors.py`, `claim_dag_eval.py`,
   `claim_review_ingest.py`, `claim_ledger.py`).**

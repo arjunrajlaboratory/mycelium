@@ -64,6 +64,10 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from check_report_values import (  # noqa: E402  (one strict numeric grammar)
+    _LEADING_ZERO_RX as _LEADING_ZERO_RE,
+    _STRICT_NUMBER_RX as _NUMBER_RE,
+)
 from render_report_values_tex import round_half_up, round_significant  # noqa: E402  (one rounding rule)
 
 RASTER_TYPES = {
@@ -539,11 +543,10 @@ def figure_markup(path: Path, figure_id: str, alt: str) -> str:
 
 
 # One strict notion of "a number in a data file": digits with an optional
-# sign, decimal point, and exponent. Python's int()/float()/Decimal() also
+# sign, decimal point, and exponent (shared with check_report_values.py via
+# _NUMBER_RE / _LEADING_ZERO_RE). Python's int()/float()/Decimal() also
 # accept "1_1", " 7 ", "infinity" — spellings that in a CSV are labels.
-_NUMBER_RE = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?")
-_INTEGER_RE = re.compile(r"[+-]?\d+")
-_LEADING_ZERO_RE = re.compile(r"[+-]?0\d")
+_INTEGER_RE = re.compile(r"[+-]?[0-9]+")
 _NON_FINITE = {"nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"}
 
 
@@ -971,13 +974,18 @@ def main(argv: list[str] | None = None) -> int:
     if report.is_symlink():
         print(f"refusing to rewrite a symlinked report: {report}", file=sys.stderr)
         return 2
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import check_report_values
+
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
+        manifest = check_report_values.load_json_strict_keys(
+            manifest_path.read_text(encoding="utf-8")
+        )
+        if not isinstance(manifest, dict):
+            raise ValueError("manifest must be a JSON object")
+        check_report_values.number_entries(manifest)
+    except (OSError, ValueError) as exc:
         print(f"{manifest_path}: invalid JSON: {exc}", file=sys.stderr)
-        return 2
-    if not isinstance(manifest, dict):
-        print(f"{manifest_path}: manifest must be a JSON object", file=sys.stderr)
         return 2
 
     source = report.read_text(encoding="utf-8")
@@ -991,8 +999,6 @@ def main(argv: list[str] | None = None) -> int:
         print(f"wrote reviewer copy {out}")
         return 0
     base = Path(args.root) if args.root else report.parent
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import check_report_values
 
     repo_root = check_report_values.resolve_repo_root(
         manifest_path.parent, Path(args.repo_root) if args.repo_root else None)

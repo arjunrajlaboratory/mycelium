@@ -293,3 +293,21 @@ def test_version_token_drops_trailing_punctuation(tmp_path, monkeypatch, capsys,
     code, out = run(monkeypatch, capsys, ["scitexlintr>=0.2"], path, {"scitexlintr": "0.2.1"})
     assert code == 0
     assert "scitexlintr 0.2.1 (latest 0.2.1): ok" in out
+
+
+@pytest.mark.parametrize("raw_manifest", [
+    '{"numbers": [{"id": "n", "value": 99, "source": {"role": "value", "role": "dependency"}}]}\n',
+    '{"numbers": [{"id": "n", "value": NaN}]}\n',
+    '{"numbers": [{"id": "n", "value": 1e999}]}\n',
+    '{"numbers": [], "values": [{"key": "y", "value": 2}]}\n',
+])
+def test_record_rejects_duplicate_keys_and_non_finite_manifest(
+    tmp_path, monkeypatch, capsys, no_metadata, raw_manifest
+):
+    path = fake_cli(tmp_path, "scitexlintr", "scitexlintr 0.2.0")
+    manifest = tmp_path / ".manifest.json"
+    manifest.write_text(raw_manifest, encoding="utf-8")
+    code, out = run(monkeypatch, capsys, ["--record", str(manifest), "scitexlintr>=0.2"], path)
+    assert code == 1
+    assert "cannot record linter versions" in out
+    assert manifest.read_text(encoding="utf-8") == raw_manifest

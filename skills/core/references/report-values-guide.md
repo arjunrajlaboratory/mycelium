@@ -117,7 +117,26 @@ register_value(
 ```
 
 - `path`: relative paths resolve against the current working directory, as `open()` does. The path is stored relative to the project root (the nearest ancestor with `.living/`).
-- `locator`: required. It says where in the file the number comes from, either a non-empty string or a dict with any of `row`, `column`, `key`, `sheet`, `cell`, `query`. It is recorded as declared and is not evaluated.
+- `locator`: required. It says where in the file the number comes from — either a non-empty string (legacy, recorded as declared and not evaluated) or a structured dict that `check_report_values.py` evaluates directly on `.csv`, `.tsv`, `.tab`, and `.json` files:
+  - **CSV / TSV / TAB** (strict RFC-4180 quoting and uniform column counts across every non-empty row — unescaped mid-field quotes such as `pass"ing` and ragged rows such as `passing,1,234` fail with `source-unreadable`; blank lines are ignored for logical `row`/`where` indexing to match `sync_html_report.py` and `pandas.read_csv`, while physical A1 `cell` addressing preserves physical grid lines):
+    - `{"row": <0-based int or unique key string>, "column": "<col>"}` (integer `row` is always a 0-based positional data-row index; string `row` looks up a unique match in column 0 or optional `"index_col": "<col>"`; `index_col` requires a string `row` — use `where` for numeric keys; `"column"` must be a header name string)
+    - `{"where": {"<col>": <val>, ...}, "column": "<col>"}` for composite multi-key tables
+    - `{"cell": "B2"}` (spreadsheet A1 notation, 1-based physical row including header)
+    - Region-only locators (`{"column": "<col>"}`, `{"row": ...}`, `{"where": {...}}`) check column/row existence and uniqueness without equating a scalar value.
+    - Numeric matching uses the same strict ASCII linear-time grammar as `sync_html_report.py` (ASCII digits only — no Unicode digits like `"００７"`, no leading-zero IDs like `"007"`, no underscores like `"1_000"`, no whitespace padding, no `NaN`/`Infinity`).
+  - **JSON** (source decimals are parsed with `Decimal` for exact integer equality; duplicate object keys on any traversed path fail with `locator-ambiguous`; non-standard `NaN`/`Infinity` tokens in unrelated sibling fields do not abort lookup, but a locator targeting a non-finite value fails under both `"value"` and `"dependency"` roles; extreme out-of-range exponents report `source-unreadable`):
+    - `{"key": "a.b.c"}` (string dot-separated path with optional `[idx]` list indexing, or a literal top-level key)
+    - `{"pointer": "/a/b/0/c"}` (RFC-6901 JSON Pointer; unambiguous for keys containing `.`, `/`, or `~`)
+    - Top-level JSON arrays of row objects also accept `{"row": <0-based int>, "column": "<field>"}`, `{"where": {...}, "column": "<field>"}`, `{"column": "<field>"}`, and string `row` **with** explicit `"index_col"` — unlike CSV/TSV, JSON object keys have no positional column 0, so a string `row` on a JSON array requires `index_col` (or `where`):
+      ```python
+      source={"path": "outputs/arms.json",
+              "locator": {"row": "Drug", "index_col": "arm", "column": "net_bits"}}
+      # or equivalently:
+      source={"path": "outputs/arms.json",
+              "locator": {"where": {"arm": "Drug"}, "column": "net_bits"}}
+      ```
+  - Standalone `{"query": "..."}` locators (mutually exclusive with structured selectors), unsupported/binary formats (`.yaml`, `.parquet`, `.h5ad`, `.xlsx` — which preserve legacy non-negative integer `sheet`, `row`, `column`, and `key` selectors), and sources exceeding the locator parse guard (default: 10 MiB / 200,000 CSV rows / 2,000,000 CSV cells) verify the file's SHA-256 hash only without scalar locator evaluation (pass `--report-unchecked-locators` to list them as `info` notes). CSV/TSV fields exceeding 131,072 characters fail with `source-unreadable`.
+- `role` (optional): `"value"` or `"dependency"`. For a scalar locator, `"value"` verifies that the resolved cell/field matches the registered `value`; `"dependency"` verifies that the locator exists and is unique without equating it to `value`. Defaults to `"value"` on a single `source` and `"dependency"` inside a multi-file `sources` list. Every registered entry must carry a finite scalar `value` (`int`, `float`, `bool`, or `str`; `NaN`, `Infinity`, `null`, missing values, objects, and arrays fail regardless of locator or role). All manifest and fragment readers/rewriters (`register_value`, `check_report_values`, `check_html_report`, `sync_html_report`, `check_linter_versions --record`, `render_report_values_tex`, and `claim_provenance_verifier`) enforce strict JSON parsing (rejecting duplicate keys, `NaN`/`Infinity`, and overflowing floats like `1e999` before modifying any file). If an older fragment contains non-finite values, delete or move it aside and re-run the analysis to regenerate a clean fragment.
 - `provenance`: when you don't give one, it becomes `"<path>:<locator>"`.
 
 The entry gains a `source` object:
@@ -128,12 +147,15 @@ The entry gains a `source` object:
            "locator": {"row": "passing", "column": "count"}, "hashed_at": "…Z"}
 ```
 
-`check_report_values.py` (`skills/core/scripts/`) recomputes each source's hash. It flags these as errors:
+`check_report_values.py` (`skills/core/scripts/`) recomputes each source's hash and evaluates structured dict locators against the verified bytes on disk. It flags these as errors:
 
 - `stale-value`: the file changed;
 - `source-missing`: the file is gone;
-- `source-invalid`: a bad path, hash or locator;
-- `source-unreadable`: the file cannot be hashed.
+- `source-invalid`: a bad path, hash, locator, role, or non-finite registered value;
+- `source-unreadable`: the file cannot be hashed or parsed (not a regular file, malformed CSV/JSON, invalid UTF-8, CSV field > 131,072 chars, or dependency locator resolving to `NaN`/`Infinity`);
+- `locator-missing`: a structured locator targets a row, column, key, pointer, or cell that does not exist;
+- `locator-ambiguous`: a structured locator matched more than one header column, row, duplicate JSON key, or both a literal and nested JSON key path;
+- `locator-value-mismatch`: the scalar at the locator disagrees with the registered `value` (strict types on JSON — `true != 1`, `"1" != 1`, exact `Decimal` integer comparison; strict ASCII numeric parsing on CSV/TSV with `rel_tol=1e-9, abs_tol=1e-12` for floats; oversized string diagnostic payloads are truncated at 200 characters with `source_value_truncated` / `source_value_length` recorded).
 
 A number with neither a `source` nor a `sources` field is an `unchecked-value` warning. A field that is present but `null`, a `null` member of `sources`, or a `numbers` entry that is not an object is a `source-invalid` error: a broken link is never read as an unlinked number. The HTML report gate and `sync_html_report.py` run the same check (`sync_html_report.py` runs it once, for both its warnings and its errors), and the TeX gate runs it as an explicit step. Each source file is hashed once per check, however many numbers name it.
 
