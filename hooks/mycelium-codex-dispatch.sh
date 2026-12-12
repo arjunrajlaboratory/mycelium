@@ -107,18 +107,36 @@ _cwd_is_top_level() {
   (( ${#opens} - ${#closes} == 1 ))
 }
 SESSION_CWD=""
-if [[ "$HOOK_NAME" == "mycelium-active-recall.sh" ]] && _cwd_is_top_level \
-  && [[ "$INPUT" =~ \"cwd\"[[:space:]]*:[[:space:]]*\"([^\"\\]+)\" ]]; then
-  SESSION_CWD="${BASH_REMATCH[1]}"
-else
-SESSION_CWD=$(printf '%s' "$INPUT" | python3 -c '
+# This decoder is the first python3 the plugin starts for every Codex hook, in
+# every project. Its start is bounded (mycelium-python.sh), and the verdict
+# goes to the hook in MYCELIUM__PYTHON_STATE, so a python3 that never starts
+# costs one limit, not one per call. Only this dispatcher sets that variable.
+unset MYCELIUM__PYTHON_STATE
+CWD_DECODER='
 import json, sys
 try:
     value = json.load(sys.stdin)
 except Exception:
     value = {}
 print(value.get("cwd") or "")
-' 2>/dev/null || true)
+'
+if [[ "$HOOK_NAME" == "mycelium-active-recall.sh" ]] && _cwd_is_top_level \
+  && [[ "$INPUT" =~ \"cwd\"[[:space:]]*:[[:space:]]*\"([^\"\\]+)\" ]]; then
+  SESSION_CWD="${BASH_REMATCH[1]}"
+elif [[ -r "$ROOT/skills/core/hooks/mycelium-python.sh" ]] \
+  && source "$ROOT/skills/core/hooks/mycelium-python.sh" 2>/dev/null; then
+  _DECODE_STATUS=0
+  SESSION_CWD=$(printf '%s' "$INPUT" \
+    | mycelium__run_bounded "$(mycelium__python_start_limit)" python3 -c "$CWD_DECODER") \
+    || _DECODE_STATUS=$?
+  if mycelium__python_start_status "$_DECODE_STATUS"; then
+    SESSION_CWD=""
+  fi
+  if [[ -n "${MYCELIUM__PYTHON_STATE:-}" ]]; then
+    export MYCELIUM__PYTHON_STATE
+  fi
+else
+SESSION_CWD=$(printf '%s' "$INPUT" | python3 -c "$CWD_DECODER" 2>/dev/null || true)
 fi
 if [[ -z "$SESSION_CWD" || ! -d "$SESSION_CWD" ]]; then
   SESSION_CWD=$(pwd)

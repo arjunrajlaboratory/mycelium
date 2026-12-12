@@ -51,6 +51,7 @@ MYCELIUM_POST_TOOL_EVENT_KIND=lineage
     'get:agent_id' 'get:agent_type' 'exit:' 'opt:tool_use_id' 'opt:hook_event_name' \
     'get:tool_input.run_in_background' 'opt:error' 'get:tool_response.backgroundTaskId' \
     'opt:transcript_path'
+  if mycelium_python_stalled; then exit 0; fi
 
   COMMAND=$(mycelium_json_get 'tool_input.command' INPUT)
   if [[ -z "$COMMAND" ]]; then exit 0; fi

@@ -8,6 +8,10 @@
 # replaced, including the variables that helper assigned.
 MYCELIUM__HOOKS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
 MYCELIUM__STATE_PY="$MYCELIUM__HOOKS_DIR/mycelium_hook_state.py"
+# The bounded runner and mycelium_python_stalled: each hook bounds the first
+# python3 it starts (see mycelium-python.sh).
+# shellcheck source=/dev/null
+source "$MYCELIUM__HOOKS_DIR/mycelium-python.sh"
 # Results of the marker and owner ops (states: absent, invalid, valid).
 MYCELIUM_MARKER_STATE=""
 MYCELIUM_MARKER_LOG=""
@@ -2269,6 +2273,9 @@ except Exception:
     pass
 for slot, status, output in records:
     out.write(slot.encode() + b"\0" + str(status).encode() + b"\0" + output + b"\0")
+# Last: bash keeps the records only once it has read this one, so output cut
+# short (an interpreter killed when its start ran out of time) is never used.
+out.write(b"end:\0" + b"0\0" + b"\0")
 out.flush()
 '
 
@@ -2331,6 +2338,22 @@ mycelium__payload_slot_var() {
   MYCELIUM__PC_VAR="MYCELIUM__PC_SLOT_$slot"
 }
 
+# Runs the preload decoder on stdin. It is the first python3 most hooks
+# start, and it writes nothing, so its start is bounded (mycelium-python.sh):
+# when time runs out it adds a `stall:` record instead.
+mycelium__preload_python() {
+  local status=0
+  if ! mycelium__python_start_bounded || [[ "${MYCELIUM__PYTHON_STATE:-}" == ok ]]; then
+    python3 -c "$MYCELIUM__PY_PRELOAD" "$@"
+    return
+  fi
+  mycelium__run_bounded "$(mycelium__python_start_limit)" \
+    python3 -c "$MYCELIUM__PY_PRELOAD" "$@" || status=$?
+  if (( status == 137 )); then
+    printf '%s\0%s\0\0' 'stall:' 0
+  fi
+}
+
 # mycelium_payload_preload VAR SLOT...: decode the named fields of the payload
 # held in variable VAR in a single Python process, keeping the exact stdout
 # and exit status each decoder would have produced. Slots are `get:PATH`,
@@ -2385,21 +2408,56 @@ mycelium_payload_preload() {
   fi
 
   MYCELIUM__PC_ENC=""
+  # A python3 already found stalled is not started again; the hook's
+  # mycelium_python_stalled check then ends it.
+  if mycelium__python_start_bounded && [[ "${MYCELIUM__PYTHON_STATE:-}" == stalled ]]; then
+    [[ "$restore_nocasematch" == false ]] || shopt -s nocasematch
+    return 0
+  fi
+  # Records are kept only once the decoder's closing `end:` record arrives:
+  # output cut short is dropped whole, and each read then decodes on its own.
+  # A `stall:` record that is a record of its own (the start ran out of time
+  # before any output) is the stall verdict; after partial output it cannot
+  # be told apart, so the hook's own stall check decides.
+  local -a kept_vars=() kept_outputs=() kept_statuses=()
+  local enc="" ended=false
   while IFS= read -r -d '' slot \
     && IFS= read -r -d '' status \
     && IFS= read -r -d '' output; do
-    if [[ "$slot" == "env:" ]]; then
-      MYCELIUM__PC_ENC="$output"
-      continue
-    fi
+    case "$slot" in
+      env:)
+        enc="$output"
+        continue
+        ;;
+      end:)
+        ended=true
+        break
+        ;;
+      stall:)
+        if (( ${#kept_vars[@]} == 0 )) && [[ -z "$enc" ]]; then
+          mycelium__python_start_status 137 || true
+        fi
+        break
+        ;;
+    esac
     mycelium__payload_slot_ok "$slot" || continue
     [[ "$status" =~ ^[0-9]+$ ]] || continue
     mycelium__payload_slot_var "$slot"
-    var="$MYCELIUM__PC_VAR"
-    printf -v "${var}_O" '%s' "$output"
-    printf -v "${var}_S" '%s' "$status"
+    kept_vars+=("$MYCELIUM__PC_VAR")
+    kept_outputs+=("$output")
+    kept_statuses+=("$status")
   done < <(printf '%s' "${!__mycelium_name}" \
-    | python3 -c "$MYCELIUM__PY_PRELOAD" "${argv[@]}" 2>/dev/null)
+    | mycelium__preload_python "${argv[@]}" 2>/dev/null)
+  if [[ "$ended" == true ]]; then
+    mycelium__python_start_status 0 || true
+    MYCELIUM__PC_ENC="$enc"
+    local i=0
+    while (( i < ${#kept_vars[@]} )); do
+      printf -v "${kept_vars[$i]}_O" '%s' "${kept_outputs[$i]}"
+      printf -v "${kept_vars[$i]}_S" '%s' "${kept_statuses[$i]}"
+      i=$((i + 1))
+    done
+  fi
 
   MYCELIUM__PC_RAW="${!__mycelium_name}"
   MYCELIUM__PC_READY=true
@@ -2486,9 +2544,11 @@ mycelium_json_get() {
       # stdout and report whatever it would.
       mycelium__payload_write && return "$MYCELIUM__PC_STATUS"
     fi
+    mycelium__python_known_stalled && return 1
     printf '%s' "${!2}" | python3 -c "$MYCELIUM__PY_JSON_GET" "$__mycelium_path"
     return
   fi
+  mycelium__python_known_stalled && return 1
   python3 -c "$MYCELIUM__PY_JSON_GET" "$__mycelium_path"
 }
 
@@ -2501,10 +2561,12 @@ mycelium_json_get_optional_string() {
     if mycelium__payload_cached "opt:$__mycelium_path" "$2"; then
       mycelium__payload_write && return "$MYCELIUM__PC_STATUS"
     fi
+    mycelium__python_known_stalled && return 1
     printf '%s' "${!2}" \
       | python3 -c "$MYCELIUM__PY_JSON_OPTIONAL_STRING" "$__mycelium_path"
     return
   fi
+  mycelium__python_known_stalled && return 1
   python3 -c "$MYCELIUM__PY_JSON_OPTIONAL_STRING" "$__mycelium_path"
 }
 
@@ -2516,9 +2578,11 @@ mycelium_bash_exit() {
     if mycelium__payload_cached "exit:" "$1"; then
       mycelium__payload_write && return "$MYCELIUM__PC_STATUS"
     fi
+    mycelium__python_known_stalled && return 1
     printf '%s' "${!1}" | python3 -c "$MYCELIUM__PY_BASH_EXIT"
     return
   fi
+  mycelium__python_known_stalled && return 1
   python3 -c "$MYCELIUM__PY_BASH_EXIT"
 }
 
@@ -2570,6 +2634,7 @@ mycelium_edit_status() {
   if mycelium__payload_cached "edit:" "$1"; then
     mycelium__payload_write && return "$MYCELIUM__PC_STATUS"
   fi
+  mycelium__python_known_stalled && return 1
   printf '%s' "${!1}" | python3 -c "$MYCELIUM__PY_EDIT_STATUS"
 }
 
@@ -2587,6 +2652,10 @@ mycelium_session_start_cwd() {
       echo ""
       return 0
     fi
+  fi
+  if mycelium__python_known_stalled; then
+    echo ""
+    return 0
   fi
   echo "${!1}" | python3 -c "$MYCELIUM__PY_START_CWD" 2>/dev/null || echo ""
 }
