@@ -1309,6 +1309,51 @@ def test_loose_file_reads_stop_at_their_time_limit(
     assert sfc._bounded_paths_summary(repo, paths[:1], 0.02) == {"unknown": True}
 
 
+def test_stalled_loose_groups_share_one_time_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Each group's own limit added up: six stalled groups waited six times.
+    import session_file_changes as sfc
+
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "1")
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_EXPANDED_RECOUNT_TIMEOUT_MS", "300")
+    repo = _repo(tmp_path)
+    for group in range(6):
+        folder = repo / f"g{group}"
+        folder.mkdir()
+        (folder / "tracked.py").write_text("x = 1\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "groups")
+    for group in range(6):
+        for idx in range(2):
+            (repo / f"g{group}" / f"loose{idx}.py").write_text("x = 2\n")
+    _slow_reads(monkeypatch, lambda raw: 3.0)
+    started = time.monotonic()
+    _, overflow = sfc.read_worktree_state_bounded(repo)
+    elapsed = time.monotonic() - started
+
+    assert sorted(overflow) == [f"g{group}/" for group in range(6)]
+    assert all(entry["summary"] == {"unknown": True} for entry in overflow.values())
+    assert elapsed < 1.5
+
+
+def test_a_read_error_after_the_time_limit_is_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Reported as an error it counted the folder as changed every time.
+    import session_file_changes as sfc
+
+    repo = _repo(tmp_path)
+    (repo / "a.py").write_text("x = 1\n")
+
+    def late_error(raw: bytes, *args: Any) -> None:
+        time.sleep(0.16)
+        return None
+
+    monkeypatch.setattr(sfc, "_entry_hash", late_error)
+    assert sfc._bounded_paths_summary(repo, ["a.py"], 0.1) == {"unknown": True}
+
+
 @pytest.mark.parametrize("kind", ["loose", "listing"])
 def test_one_stalled_read_cannot_outlive_the_time_limit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str

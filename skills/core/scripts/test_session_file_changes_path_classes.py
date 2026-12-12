@@ -293,6 +293,69 @@ def test_staged_work_at_a_moved_files_old_path_is_work(tmp_path: Path) -> None:
     assert _classes(repo, baseline, tmp_path)["work"] == ["sub/work.py"]
 
 
+def test_a_staged_rewrite_of_a_moved_file_with_its_file_restored_is_work(
+    tmp_path: Path,
+) -> None:
+    # The index holds new code; the file on disk is put back as it was.
+    repo = _repo(tmp_path)
+    _git(repo, "mv", "sub/work.py", "sub/moved.py")
+    baseline = sfc.build_snapshot(repo)
+    original = (repo / "sub" / "moved.py").read_bytes()
+    (repo / "sub" / "moved.py").write_text("x = 'staged rewrite'\n")
+    _git(repo, "add", "sub/moved.py")
+    (repo / "sub" / "moved.py").write_bytes(original)
+
+    assert _classes(repo, baseline, tmp_path)["work"] == ["sub/moved.py"]
+
+
+def test_new_code_committed_at_a_moved_files_old_path_is_work(tmp_path: Path) -> None:
+    # Committed, then its file removed: absent on disk, as at the baseline.
+    repo = _repo(tmp_path)
+    _git(repo, "mv", "sub/work.py", "sub/moved.py")
+    baseline = sfc.build_snapshot(repo)
+    (repo / "sub" / "work.py").write_text("x = 'committed replacement'\n")
+    _git(repo, "add", "sub/work.py")
+    _git(repo, "commit", "-q", "-m", "replacement")
+    (repo / "sub" / "work.py").unlink()
+
+    assert "sub/work.py" in _classes(repo, baseline, tmp_path)["work"]
+
+
+def test_staging_or_committing_the_baselines_own_edit_is_no_work(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    (repo / "sub" / "work.py").write_text("x = 'edited before the session'\n")
+    _git(repo, "add", "sub/work.py")
+    (repo / "sub" / "work.py").write_text("x = 'edited again, unstaged'\n")
+    baseline = sfc.build_snapshot(repo)
+    _git(repo, "add", "sub/work.py")
+    assert _classes(repo, baseline, tmp_path)["work"] == []
+    _git(repo, "commit", "-q", "-m", "the baseline's edit")
+    assert _classes(repo, baseline, tmp_path)["work"] == []
+
+
+def test_committing_what_was_staged_before_the_session_is_no_work(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    (repo / "sub" / "work.py").write_text("x = 'staged before'\n")
+    _git(repo, "add", "sub/work.py")
+    (repo / "sub" / "work.py").write_text("x = 'unstaged on top'\n")
+    baseline = sfc.build_snapshot(repo)
+    _git(repo, "commit", "-q", "-m", "what was staged")
+
+    assert _classes(repo, baseline, tmp_path)["work"] == []
+
+
+def test_committing_other_content_with_the_file_restored_is_work(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    (repo / "sub" / "work.py").write_text("x = 'dirty at the baseline'\n")
+    baseline = sfc.build_snapshot(repo)
+    kept = (repo / "sub" / "work.py").read_bytes()
+    (repo / "sub" / "work.py").write_text("x = 'committed instead'\n")
+    _git(repo, "commit", "-q", "-am", "other content")
+    (repo / "sub" / "work.py").write_bytes(kept)
+
+    assert _classes(repo, baseline, tmp_path)["work"] == ["sub/work.py"]
+
+
 def test_a_siblings_edit_of_a_pre_staged_move_makes_the_baseline_stale(
     tmp_path: Path,
 ) -> None:

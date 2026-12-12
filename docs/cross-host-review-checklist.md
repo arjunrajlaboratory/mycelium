@@ -437,6 +437,12 @@ hook, filesystem, or lifecycle boundaries.
       change.
 - [ ] Pre-existing dirty and untracked files use a content identity, so a
       same-size rewrite whose mtime is restored still counts as session work.
+- [ ] Staged and committed content is judged by the object git holds, never
+      by the file on disk: a snapshot records each changed path's index
+      object, and new index or commit content is excused only when it is the
+      object staged at the baseline or the bytes the file held then. Paths
+      decoded for the shell (`encode_line`) are decoded again before any
+      filesystem check.
 - [ ] A capped untracked folder's fingerprint covers the name and metadata
       of every path git lists in it, never a sample: an in-place edit of any
       file (first, last, past the cap, notes or project) is reported. The

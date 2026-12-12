@@ -801,6 +801,58 @@ def test_notes_folders_past_the_per_folder_limit_stay_notes(
     assert sfc.collect_session_changes(repo, baseline, scope_roots=scope).work == ["projects/"]
 
 
+def _labs(repo: Path, names: list[str]) -> None:
+    for name in names:
+        notes = repo / "projects" / name / ".living"
+        notes.mkdir(parents=True)
+        (notes / "learnings.md").write_text("# L\n")
+        (repo / "projects" / name / "run.py").write_text("x = 1\n")
+
+
+def test_a_notes_folder_pushed_past_the_per_folder_limit_gets_no_credit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Another folder's arrival reorders which notes folders are tracked one
+    # by one; the displaced folder changed nothing.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "5")
+    monkeypatch.setattr(sfc, "_NOTES_FOLDERS_PER_DIR", 2)
+    repo = _repo(tmp_path)
+    _labs(repo, ["lab1", "lab2", "lab3"])
+    baseline = sfc.build_snapshot(repo, [str(repo / "projects" / "lab2")])
+    assert list(baseline["overflow_dirs"]["projects/"]["summary"]["notes"]) == [
+        "projects/lab1/.living", "projects/lab2/.living"]
+    scope = sfc._deepest(baseline["nested_living_roots"])
+    notes = repo / "projects" / "lab0" / ".living"
+    notes.mkdir(parents=True)
+    (notes / "learnings.md").write_text("# L\n")
+
+    changes = sfc.collect_session_changes(repo, baseline, scope_roots=scope)
+    assert (changes.work, changes.notes, changes.other_notes) == (
+        [], [], ["projects/*/.living/"])
+
+
+def test_a_real_folder_named_like_the_overflow_label_gets_no_credit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "5")
+    monkeypatch.setattr(sfc, "_NOTES_FOLDERS_PER_DIR", 1)
+    repo = _repo(tmp_path)
+    _labs(repo, ["*", "lab1", "lab2"])
+    baseline = sfc.build_snapshot(repo, [str(repo / "projects" / "*")])
+    scope = sfc._deepest(baseline["nested_living_roots"])
+    assert scope == ("projects/*",)
+    _append(repo / "projects" / "lab2" / ".living" / "learnings.md")
+
+    changes = sfc.collect_session_changes(repo, baseline, scope_roots=scope)
+    assert (changes.work, changes.notes, changes.other_notes) == (
+        [], [], ["projects/*/.living/"])
+    # Its own notes, tracked by name, are still its own.
+    baseline = sfc.build_snapshot(repo, [str(repo / "projects" / "*")])
+    _append(repo / "projects" / "*" / ".living" / "learnings.md")
+    changes = sfc.collect_session_changes(repo, baseline, scope_roots=scope)
+    assert changes.notes == ["projects/*/.living/"]
+
+
 def test_a_note_in_the_last_of_257_subprojects_is_never_work(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

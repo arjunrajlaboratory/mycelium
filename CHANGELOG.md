@@ -68,6 +68,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     cap, another session's new log gave an idle session a log and registry
     row of its own.
   - An idle Stop that needed a fresh baseline took the snapshot twice.
+  - Stop judged staged and committed content by the file on disk. New code
+    staged at a moved file and then undone on disk, or committed at a moved
+    file's old path and then deleted, was accepted without a reflection, and
+    so was committing other content and putting the file back. Snapshots now
+    record the object the index holds for each changed path (`git status
+    --porcelain=v2`), and staged or committed content counts as no change
+    only when it is what was staged before the session or the bytes the
+    file held then. A re-stage that keeps the same status letters is now
+    seen too. Baselines written before this release are judged as before.
   - The read tracker logs a read of notes in any spelling of the folder, and
     a read by a relative path from inside a notes folder.
   `session_file_changes.py collect` keeps its output; the new `--classes`
@@ -126,7 +135,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   notes and a sibling's do not. Past 256 notes folders in one such folder,
   the further ones share one notes fingerprint, reported as
   `<folder>/*/.living/`: still notes, never work, and credited to no
-  subproject. When Stop recounts the folders it had listed file by file and
+  subproject, even one whose folder is literally named `*`. A notes folder
+  that only moved into or out of the first 256 (another folder's arrival
+  reorders them) is not credited either. Loose files in several folders
+  share one time limit instead of one each, and a read error that comes in
+  after the limit counts as unknown rather than as a change. When Stop recounts the folders it had listed file by file and
   the batch runs out of time, the folders already counted keep their
   listing instead of all counting as grown. A file whose full path is longer than the
   system's path limit (1,024 bytes on macOS) is read relative to the

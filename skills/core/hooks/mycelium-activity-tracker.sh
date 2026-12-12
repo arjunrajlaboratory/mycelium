@@ -155,11 +155,16 @@ while IFS= read -r LABELLED; do
   FILE_PATH=${LABELLED#*$'\t'}
   [[ "$LABEL" != "$LABELLED" && -n "$FILE_PATH" ]] || continue
   case "$LABEL" in
+    # Reflection paths are only compared on disk, so they are decoded here
+    # (path_class.encode_line doubles every backslash in a name and writes
+    # only \\, \n and \r, exactly what %b turns back); edit-work paths stay
+    # encoded for the activity file.
     reflection-dir)
-      REFLECTION_DIR=$FILE_PATH
+      printf -v REFLECTION_DIR '%b' "$FILE_PATH"
       continue ;;
     reflection)
-      CALL_REFLECTION_PATHS+=("$FILE_PATH")
+      printf -v DECODED_PATH '%b' "$FILE_PATH"
+      CALL_REFLECTION_PATHS+=("$DECODED_PATH")
       CALL_REFLECTION_DIRS+=("$REFLECTION_DIR")
       continue ;;
     edit-work) ;;

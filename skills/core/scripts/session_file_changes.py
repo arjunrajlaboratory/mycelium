@@ -26,7 +26,7 @@ import sys
 import tempfile
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable
 
@@ -342,24 +342,63 @@ def _raw_inside(raw: bytes, markers: tuple[bytes, ...]) -> bool:
     folder = raw if raw.endswith(b"/") else raw.rpartition(b"/")[0] + b"/"
     wrapped = b"/" + folder
     return any(marker in wrapped for marker in markers)
-def _parse_porcelain_records(payload: bytes) -> list[tuple[str, str, str | None]]:
-    """Split ``git status --porcelain=v1 -z`` output into (status, path, previous)."""
+_NO_OBJECT = "0" * 40
+
+
+def _parse_porcelain_records(
+    payload: bytes,
+) -> list[tuple[str, str, str | None, str | None]]:
+    """Split ``git status --porcelain=v2 -z`` output into records.
+
+    Each is (status, path, previous, index): the two-letter status as v1
+    spells it (``.`` read as a blank), the path, the old path of a rename or
+    copy, and the object id the index holds for the path, or None when it
+    holds none (untracked, deleted from the index, unmerged). The index id is
+    what lets a comparison see staged content change under unchanged status
+    letters, or a staged rewrite hidden by restoring the file on disk.
+    """
     fields = payload.split(b"\0")
-    records: list[tuple[str, str, str | None]] = []
+    records: list[tuple[str, str, str | None, str | None]] = []
     index = 0
     while index < len(fields):
         record = fields[index]
         index += 1
-        if not record or len(record) < 4:
+        if not record:
             continue
-        status = record[:2].decode("ascii", errors="replace")
-        path = _decode_path(record[3:])
-        previous_path = None
-        if "R" in status or "C" in status:
-            if index < len(fields) and fields[index]:
-                previous_path = _decode_path(fields[index])
-                index += 1
-        records.append((status, path, previous_path))
+        kind = record[:2]
+        if kind in (b"? ", b"! "):
+            status = "??" if kind == b"? " else "!!"
+            records.append((status, _decode_path(record[2:]), None, None))
+            continue
+        if kind == b"1 ":
+            parts = record.split(b" ", 8)
+            previous_path = None
+        elif kind == b"2 ":
+            parts = record.split(b" ", 9)
+            previous_path = (
+                _decode_path(fields[index]) if index < len(fields) and fields[index] else None
+            )
+            index += 1
+        elif kind == b"u ":
+            parts = record.split(b" ", 10)
+            if len(parts) == 11:
+                status = parts[1].decode("ascii", errors="replace").replace(".", " ")
+                records.append((status, _decode_path(parts[10]), None, None))
+            continue
+        else:
+            continue
+        if len(parts) < 9:
+            continue
+        status = parts[1].decode("ascii", errors="replace").replace(".", " ")
+        oid = parts[7].decode("ascii", errors="replace")
+        records.append(
+            (
+                status,
+                _decode_path(parts[-1]),
+                previous_path,
+                None if oid == _NO_OBJECT or not oid.strip("0") else oid,
+            )
+        )
     return records
 
 
@@ -511,7 +550,9 @@ def _bounded_paths_summary(
 
     if budget_s <= 0 or not _finishes_within(budget_s + _READ_GRACE_S, work):
         return {"unknown": True}
-    if not result or ("digest" in result[0] and time.monotonic() >= deadline):
+    # Anything finished after the limit is unknown, a read error included:
+    # an error reported late would count the folder as changed every time.
+    if not result or time.monotonic() >= deadline:
         return {"unknown": True}
     return result[0]
 
@@ -557,7 +598,9 @@ def _overflow_change(before: Any, after: Any) -> str | None:
     return "notes"
 
 
-def _overflow_notes_changed(before: Any, after: Any) -> list[str]:
+def _overflow_notes_changed(
+    before: Any, after: Any, unowned: set[str] | None = None
+) -> list[str]:
     """The notes folders whose evidence differs between two overflow entries.
 
     Each is the folder itself as git spells it (``projects/lab/.living``),
@@ -572,18 +615,40 @@ def _overflow_notes_changed(before: Any, after: Any) -> list[str]:
     changed: set[str] = set()
     # ``notes``: one entry per notes folder. ``notes_more``: the notes
     # folders past ``_NOTES_FOLDERS_PER_DIR`` together, under a label that
-    # is itself a notes path (``<capped folder>/*/.living``).
-    for key in _NOTES_SUMMARY_KEYS:
-        b_notes, a_notes = b_sum.get(key), a_sum.get(key)
-        if not (isinstance(b_notes, dict) and isinstance(a_notes, dict)):
-            return []
-        changed.update(
-            folder
-            for folder in set(b_notes) | set(a_notes)
-            if isinstance(folder, str)
-            and _is_notes_path(folder + "/")
-            and b_notes.get(folder) != a_notes.get(folder)
-        )
+    # is itself a notes path (``<capped folder>/*/.living``) and that no
+    # session owns (``_Delta.unowned``).
+    b_notes, a_notes = b_sum.get("notes"), a_sum.get("notes")
+    b_more, a_more = b_sum.get("notes_more"), a_sum.get("notes_more")
+    if not all(isinstance(m, dict) for m in (b_notes, a_notes, b_more, a_more)):
+        return []
+
+    def spills(more: dict[str, Any]) -> bool:
+        return any(isinstance(v, list) and v and v[0] for v in more.values())
+
+    b_spills, a_spills = spills(b_more), spills(a_more)
+    membership_moved = False
+    for folder in set(b_notes) | set(a_notes):
+        if not (isinstance(folder, str) and _is_notes_path(folder + "/")):
+            continue
+        if folder in b_notes and folder in a_notes:
+            if b_notes[folder] != a_notes[folder]:
+                changed.add(folder)
+        elif (folder in b_notes and a_spills) or (folder in a_notes and b_spills):
+            # The folder may only have moved into or out of the folders
+            # tracked one by one (another folder's arrival or departure
+            # reorders them), so it is no evidence about this folder.
+            membership_moved = True
+        else:
+            changed.add(folder)
+    for label in set(b_more) | set(a_more):
+        if isinstance(label, str) and _is_notes_path(label + "/") and (
+            membership_moved or b_more.get(label) != a_more.get(label)
+        ):
+            changed.add(label)
+            if unowned is not None:
+                # Reported for the folders past the limit, whoever they are:
+                # a real folder spelled like the label owns none of it.
+                unowned.add(label)
     return sorted(changed)
 
 
@@ -682,7 +747,7 @@ def read_worktree_state_bounded(
     payload = _run_git(
         repo_root,
         "status",
-        "--porcelain=v1",
+        "--porcelain=v2",
         "-z",
         "--untracked-files=normal",
         strict=True,
@@ -698,7 +763,9 @@ def read_worktree_state_bounded(
     split_overflow_files: dict[str, list[str]] = {}
     split_overflow_dirs: dict[str, list[str]] = {}
 
-    for status, path, previous_path in _parse_porcelain_records(payload):
+    for status, path, previous_path, index_oid in _parse_porcelain_records(payload):
+        if status == "!!":
+            continue
         if _is_runtime_path(path):
             if previous_path is not None and not _is_runtime_path(previous_path):
                 # A project file moved into a runtime folder: its old path
@@ -707,6 +774,7 @@ def read_worktree_state_bounded(
                     "status": status,
                     "previous_path": None,
                     "stat": _metadata(repo_root, previous_path),
+                    "index": None,
                 }
             continue
         if status != "??":
@@ -714,6 +782,7 @@ def read_worktree_state_bounded(
                 "status": status,
                 "previous_path": previous_path,
                 "stat": _metadata(repo_root, path.rstrip("/") if path.endswith("/") else path),
+                "index": index_oid,
             }
             continue
 
@@ -746,6 +815,9 @@ def read_worktree_state_bounded(
             candidate_dirs.append((path, rel_dir))
 
     summarize: list[str] = []  # capped directories, fingerprinted at the end
+    # Loose groups share one time limit: each group's own would add up, one
+    # stalled read per group, past a host's hook timeout.
+    loose_deadline: list[float] = []
 
     def _overflow_entry(
         rel_dir: str,
@@ -763,7 +835,11 @@ def read_worktree_state_bounded(
             "summary": None,
         }
         if kind == "loose_dir" and paths is not None:
-            entry["summary"] = _bounded_paths_summary(repo_root, paths, recount_timeout_s)
+            if not loose_deadline:
+                loose_deadline.append(time.monotonic() + recount_timeout_s)
+            entry["summary"] = _bounded_paths_summary(
+                repo_root, paths, loose_deadline[0] - time.monotonic()
+            )
         else:
             # Fingerprinted from git's listing in one batch at the end.
             summarize.append(rel_dir)
@@ -1516,6 +1592,55 @@ class _ContentComparator:
         self._kept[path] = kept
         return kept
 
+    def blob_is_baseline(self, oid: str | None, before: Any) -> bool:
+        """True when git object ``oid`` holds the bytes the baseline's file held.
+
+        For staged or committed content whose status moved: staging or
+        committing the very edit the baseline already had is not new work,
+        anything else is. ``oid`` None means git holds no file there, which
+        matches only a baseline with no file either. Reads share this
+        comparator's budget; past it nothing is proven, so the path counts
+        as changed. The file mode is not compared.
+        """
+        if not isinstance(before, dict) or "stat" not in before:
+            return False
+        old = before["stat"]
+        if oid is None:
+            return old is None
+        if not isinstance(old, dict):
+            return False
+        expected = old.get("content")
+        if not isinstance(expected, dict) or expected.get("kind") not in ("file", "symlink"):
+            return False
+        try:
+            return self._blob_matches(oid, expected)
+        except Exception:  # noqa: BLE001 - a decision must never abort Stop
+            return False
+
+    def _blob_matches(self, oid: str, expected: dict[str, Any]) -> bool:
+        size_out = _run_git(self.repo_root, "cat-file", "-s", oid).strip()
+        if not size_out.isdigit():
+            return False
+        size = int(size_out)
+        if expected["kind"] == "file":
+            if expected.get("size") != size:
+                return False
+            if self.files_left <= 0 or size > self.bytes_left:
+                return False
+            self.files_left -= 1
+            self.bytes_left -= size
+        result = subprocess.run(
+            ["git", "-C", str(self.repo_root), "cat-file", "blob", oid],
+            check=False,
+            capture_output=True,
+            env=_git_env(),
+        )
+        if result.returncode != 0 or len(result.stdout) != size:
+            return False
+        if expected["kind"] == "symlink":
+            return os.fsdecode(result.stdout) == expected.get("target")
+        return hashlib.sha256(result.stdout).hexdigest() == expected.get("sha256")
+
     def _keeps_baseline_bytes(self, path: str, before: Any) -> bool:
         if not isinstance(before, dict) or "stat" not in before:
             return False
@@ -2137,6 +2262,20 @@ def _activity_paths(repo_root: Path, activity_file: Path | None) -> set[str]:
     }
 
 
+def _head_objects(repo_root: Path, paths: list[str]) -> dict[str, str]:
+    """The object id HEAD holds for each of ``paths``; a path it lacks is left out."""
+    found: dict[str, str] = {}
+    for start in range(0, len(paths), 256):
+        chunk = paths[start : start + 256]
+        payload = _run_git(repo_root, "ls-tree", "-z", "HEAD", "--", *chunk, strict=True)
+        for record in payload.split(b"\0"):
+            meta, sep, raw = record.partition(b"\t")
+            parts = meta.split(b" ")
+            if sep and len(parts) == 3:
+                found[_decode_path(raw)] = parts[2].decode("ascii", errors="replace")
+    return found
+
+
 def _committed_paths(
     repo_root: Path,
     baseline_head: str | None,
@@ -2337,9 +2476,10 @@ def collect_session_changes(
     # Changed paths that are no part of this session. They are never listed;
     # they only say the baseline is no longer the tree (``baseline_stale``).
     outside: set[str] = set()
+    unowned: set[str] = set()
     try:
         _collect_worktree_changes(
-            repo_root, baseline, comparator, changed, start_ts, scope_roots, outside
+            repo_root, baseline, comparator, changed, start_ts, scope_roots, outside, unowned
         )
     except GitFailed as exc:
         if failures is None:
@@ -2359,16 +2499,31 @@ def collect_session_changes(
         # staged then is recorded as deleted, and keeps that state.
         baseline_files = _unpaired(baseline.get("files", {})) if baseline else {}
         outside.update(path for path in committed if not _seen(path, scope_roots))
-        changed.update(
+        candidates = [
             path
-            for path in committed
-            if _seen(path, scope_roots)
-            and (
-                path in changed
-                or comparator is None
-                or not comparator.keeps_baseline_bytes(path, baseline_files.get(path))
-            )
+            for path in sorted(committed)
+            if _seen(path, scope_roots) and path not in changed and comparator is not None
+        ]
+        # The file on disk speaks only for itself. What was committed is
+        # read from the commit: the baseline's staged object, or its file's
+        # bytes, or (for a path with neither) no file at all. A snapshot that
+        # recorded no index ids is judged by the file alone, as before.
+        head_objects = _head_objects(
+            repo_root, [p for p in candidates if _index_known(baseline_files.get(p))]
         )
+        for path in candidates:
+            before = baseline_files.get(path)
+            assert comparator is not None
+            if not comparator.keeps_baseline_bytes(path, before):
+                changed.add(path)
+            elif _index_known(before):
+                committed_object = head_objects.get(path)
+                staged_then = before.get("index")
+                if not (
+                    (staged_then is not None and committed_object == staged_then)
+                    or comparator.blob_is_baseline(committed_object, before)
+                ):
+                    changed.add(path)
     except GitFailed as exc:
         if failures is None:
             raise
@@ -2394,13 +2549,15 @@ def collect_session_changes(
         if kind == path_class.PROJECT:
             work.append(path)
             continue
-        location = path_class.notes_location(path)
-        owner = location[0] if location else ""
-        if (
-            path in activity
-            or _in_scope(path, scope_roots)
-            or _scope_key(owner) in accepted_notes
-        ):
+        if path in unowned:
+            # Notes past the per-folder limit of a capped folder: they belong
+            # to whichever session the capped folder itself belongs to.
+            mine = _in_scope(path[: -len(f"{_NOTES_MORE_OWNER}/{path_class.NOTES_DIR}/")], scope_roots)
+        else:
+            location = path_class.notes_location(path)
+            owner = location[0] if location else ""
+            mine = _in_scope(path, scope_roots) or _scope_key(owner) in accepted_notes
+        if path in activity or mine:
             notes.append(path)
         else:
             other_notes.append(path)
@@ -2424,6 +2581,7 @@ def _unpaired(files: Any) -> dict[str, Any]:
     if not isinstance(files, dict):
         return state
     sources: list[str] = []
+    records_index = any(isinstance(e, dict) and "index" in e for e in files.values())
     for path, entry in files.items():
         if not isinstance(entry, dict):
             state[path] = entry  # malformed: the comparison counts it as changed
@@ -2445,8 +2603,39 @@ def _unpaired(files: Any) -> dict[str, Any]:
         else:
             state[path] = entry
     for source in sources:
-        state.setdefault(source, {"status": "D ", "previous_path": None, "stat": None})
+        synthetic: dict[str, Any] = {"status": "D ", "previous_path": None, "stat": None}
+        if records_index:
+            synthetic["index"] = None  # the index holds no file at a move's old path
+        state.setdefault(source, synthetic)
     return state
+
+
+def _index_known(entry: Any) -> bool:
+    """The snapshot recorded what the index holds for this path."""
+    return isinstance(entry, dict) and ("index" in entry or entry.get("status") == "??")
+
+
+def _staged_evidence(before: Any, after: Any) -> str | None:
+    """What the index says about a path, from the object ids both snapshots record.
+
+    None when it says nothing: an id is missing from either snapshot (one
+    written before ids were recorded, or a path clean in one of them), the
+    index holds the same object as at the baseline, or it now holds no file.
+    ``_CHANGED`` when it holds new content and the baseline had no file to
+    compare it with. ``_INDEX_MOVED`` when it holds new content that may be
+    the baseline file's own bytes (staged or committed since), which only a
+    read of the object can say (``blob_is_baseline``).
+    """
+    if not (_index_known(before) and _index_known(after)):
+        return None
+    old, new = before.get("index"), after.get("index")
+    if new is None or old == new:
+        return None
+    stat = before.get("stat")
+    content = stat.get("content") if isinstance(stat, dict) else None
+    if isinstance(content, dict) and content.get("kind") in ("file", "symlink"):
+        return _INDEX_MOVED
+    return _CHANGED
 
 
 def _move_ends(*states: Any) -> dict[str, set[str]]:
@@ -2488,6 +2677,9 @@ def _index_unproven(before: Any, after: Any) -> bool:
 
 # How a path's difference is known (``_Delta.suspects``).
 _STATUS_MOVED = "status-moved"
+# The index holds a new object: is it the baseline file's bytes, and is the
+# file on disk still the baseline's?
+_INDEX_MOVED = "index-moved"
 
 
 @dataclass
@@ -2510,6 +2702,9 @@ class _Delta:
     dirs: dict[str, Any]
     ends: dict[str, set[str]]
     sourced: set[str]
+    # Labels for notes past the per-folder limit (``_overflow_notes_changed``):
+    # notes, but no session's own, whatever folder shares their spelling.
+    unowned: set[str] = field(default_factory=set)
 
     def unsettled(self) -> set[str]:
         """Suspects that count as differing until a read says otherwise."""
@@ -2563,7 +2758,11 @@ def _worktree_delta(
         elif kind == "notes":
             # Notes alone changed: each notes folder that changed, by its
             # own path.
-            delta.changed.update(f"{folder}/" for folder in _overflow_notes_changed(old, new))
+            labels: set[str] = set()
+            delta.changed.update(
+                f"{folder}/" for folder in _overflow_notes_changed(old, new, labels)
+            )
+            delta.unowned.update(f"{label}/" for label in labels)
     delta.changed.update(delta.dirs)
     for path in sorted(set(before) | set(after)):
         old, new = before.get(path), after.get(path)
@@ -2580,6 +2779,13 @@ def _worktree_delta(
             and old.get("status") == "??"
             and any(_path_in_overflow(path, d, current_overflow[d]) for d in appeared)
         ):
+            continue
+        staged = _staged_evidence(old, new)
+        if staged == _CHANGED:
+            delta.changed.add(path)
+            continue
+        if staged == _INDEX_MOVED:
+            delta.suspects[path] = _INDEX_MOVED
             continue
         decision = comparator.classify(old, new)
         if decision == _CHANGED:
@@ -2611,6 +2817,13 @@ def _settle(delta: _Delta, comparator: _ContentComparator, wanted: Callable[[str
             del delta.suspects[path]
             if not comparator.keeps_baseline_bytes(path, delta.before.get(path)):
                 delta.changed.add(path)
+        elif kind == _INDEX_MOVED:
+            del delta.suspects[path]
+            old = delta.before.get(path)
+            if not comparator.blob_is_baseline(
+                delta.after[path].get("index"), old
+            ) or not comparator.keeps_baseline_bytes(path, old):
+                delta.changed.add(path)
         elif kind == _MUST_VERIFY:
             required.append(path)
         else:
@@ -2633,6 +2846,7 @@ def _collect_worktree_changes(
     start_ts: int | None = None,
     scope_roots: tuple[str, ...] = (),
     outside: set[str] | None = None,
+    unowned: set[str] | None = None,
 ) -> None:
     """Add the worktree's changes against the baseline to ``changed`` or ``outside``.
 
@@ -2676,6 +2890,8 @@ def _collect_worktree_changes(
         return any(_in_scope(end, scope_roots) for end in delta.ends.get(path, ()))
 
     _settle(delta, comparator, mine)
+    if unowned is not None:
+        unowned.update(delta.unowned)
     outside.update(delta.unsettled())
     admitted = {path for path in delta.changed if mine(path)}
     outside.update(delta.changed - admitted)
