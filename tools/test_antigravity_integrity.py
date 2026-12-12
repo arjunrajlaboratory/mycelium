@@ -244,13 +244,18 @@ def test_workspace_readiness_reports_refusals_startup_makes_when_writing(tmp_pat
 
 
 @pytest.mark.parametrize('kind', ['dangling', 'file'])
-def test_workspace_readiness_reports_every_living_the_adapter_rejects(tmp_path, kind):
+def test_workspace_readiness_reports_every_living_the_adapter_rejects(tmp_path, kind, monkeypatch):
     """roots_for rejects any .living link (dangling too) and a .living file,
     failing every native event, so doctor must not call it "no opt-in"."""
     import subprocess
     import importlib.util
+    scripts = package.SOURCE_ROOT / 'skills/core/scripts'
+    # The hook imports its siblings by bare name, as it does when run as a
+    # script; give it that path here rather than relying on an earlier test
+    # having left them in sys.modules.
+    monkeypatch.syspath_prepend(str(scripts))
     spec = importlib.util.spec_from_file_location(
-        'antigravity_hooks_for_doctor', package.SOURCE_ROOT / 'skills/core/scripts/antigravity_hooks.py')
+        'antigravity_hooks_for_doctor', scripts / 'antigravity_hooks.py')
     hooks = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(hooks)
     repo = tmp_path / 'proj'
