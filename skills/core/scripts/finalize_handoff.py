@@ -32,11 +32,10 @@ HANDOFF_SCHEMAS = (
 # that asks for the handoff carries this sentence verbatim (pinned by
 # test_handoff_contract.py); the validator requires only the ## headings.
 HANDOFF_OPTIONAL_SUBSECTIONS_RULE = (
-    'Optionally, end `## Key decisions made` with a `### Locked decisions` '
-    'subsection (choices the next session must not reopen without new '
-    "evidence or the user's agreement) and `## Blockers & surprises` with a "
-    '`### Dead ends — do not redo` subsection (approaches tried and '
-    'abandoned, and why); Stop accepts a handoff without them.'
+    "The `### Locked decisions` subsection (under `## Key decisions made`) "
+    "and the `### Dead ends — do not redo` subsection (under "
+    "`## Blockers & surprises`) are optional; Stop accepts a handoff "
+    "without them."
 )
 _STATUS_BLOCK = re.compile(
     rf"{re.escape(STATUS_BEGIN)}.*?{re.escape(STATUS_END)}\n*", re.DOTALL

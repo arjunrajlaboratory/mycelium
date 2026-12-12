@@ -68,11 +68,14 @@ def _occurrences(text: str) -> int:
 def _shipped_texts():
     for top in ("skills", "hooks"):
         for path in sorted((PLUGIN_ROOT / top).rglob("*")):
+            # Judge the checkout-relative path: a checkout that itself sits
+            # under a directory named testdata must still be swept.
+            parts = path.relative_to(PLUGIN_ROOT).parts
             if (
                 not path.is_file()
                 or path.name.startswith("test_")
-                or "testdata" in path.parts
-                or "__pycache__" in path.parts
+                or "testdata" in parts
+                or "__pycache__" in parts
                 or path == CANONICAL
                 or MAINTAINER_DOCS in path.parents
                 or path.suffix not in {".md", ".sh", ".py", ".template", ".json", ".toml"}
@@ -87,8 +90,16 @@ def test_rule_names_the_required_headings_and_both_subsections() -> None:
         assert f"`{heading}`" in RULE
     for subsection in SUBSECTIONS:
         assert f"`{subsection}`" in RULE
-    assert RULE.startswith("Optionally,")
-    assert "Stop accepts a handoff without them." in RULE
+    assert "are optional; Stop accepts a handoff without them." in RULE
+
+
+def test_rule_stays_short_for_the_session_start_budget() -> None:
+    # SessionStart's handoff directive is usually its longest, and
+    # hook_budget.py cuts the longest directive to its first sentence once the
+    # context passes 6000 characters, dropping the body, Current-state and
+    # fallback guidance Stop acceptance depends on. Every character the rule
+    # adds brings that cut closer.
+    assert len(RULE) <= 210, len(RULE)
 
 
 @pytest.mark.parametrize("relative", DOCUMENTS)
@@ -97,16 +108,34 @@ def test_each_handoff_instruction_carries_the_rule_verbatim(relative: str) -> No
     assert _occurrences(text) >= 1, relative
 
 
-# Any way of naming a subsection, short forms included ("### Dead ends").
-_NAMES_A_SUBSECTION = re.compile(r"locked decisions|dead ends", re.IGNORECASE)
+# A subsection named as a heading, short forms included ("### Dead ends").
+# Ordinary prose ("note dead ends worth revisiting") is not a handoff heading.
+_NAMES_A_SUBSECTION = re.compile(r"###\s*(?:locked decisions|dead ends)", re.IGNORECASE)
 _FENCED_BLOCK = re.compile(r"^ *```.*?^ *```", re.MULTILINE | re.DOTALL)
+_WHY = (
+    "names a handoff subsection outside HANDOFF_OPTIONAL_SUBSECTIONS_RULE; "
+    "the subsections are optional, so state them only with that sentence"
+)
+
+
+def _is_handoff_example(block: str) -> bool:
+    """A fenced sample handoff: all five headings as heading lines.
+
+    A prompt the audit launcher sends (child-task-prompt.md's ```text body)
+    names the headings inline, so it is not an example and is checked."""
+    lines = {line.strip() for line in block.splitlines()}
+    return all(heading in lines for heading in HEADINGS)
+
+
+def _handoff_examples(text: str) -> list[str]:
+    return [block for block in _FENCED_BLOCK.findall(text) if _is_handoff_example(block)]
 
 
 def _prose(path: Path, text: str) -> str:
-    """The text outside the rule: fenced examples (markdown) and every copy of
-    the rule removed. Nothing left may describe the subsections."""
-    if path.suffix in {".md", ".template"}:
-        text = _FENCED_BLOCK.sub(" ", text)
+    """The text an agent reads as instruction: sample handoffs and every copy
+    of the rule removed. Nothing left may name a subsection."""
+    for example in _handoff_examples(text):
+        text = text.replace(example, " ")
     return _flat(text).replace(_flat(RULE), " ")
 
 
@@ -116,7 +145,7 @@ def test_every_shipped_text_naming_a_subsection_states_it_is_optional() -> None:
     for path, text in _shipped_texts():
         if _NAMES_A_SUBSECTION.search(_flat(text)):
             naming.append(path.relative_to(PLUGIN_ROOT).as_posix())
-            assert _occurrences(text) >= 1, path
+            assert _occurrences(text) >= 1, f"{path} {_WHY}"
     assert set(DOCUMENTS) <= set(naming)
 
 
@@ -127,20 +156,40 @@ def test_no_text_describes_the_subsections_outside_the_rule() -> None:
     # text may mention the subsections at all.
     for path, text in _shipped_texts():
         match = _NAMES_A_SUBSECTION.search(_prose(path, text))
-        assert match is None, (path, match and match.group(0))
+        assert match is None, f"{path}: {match and match.group(0)!r} {_WHY}"
 
 
-def test_documented_example_marks_the_subsections_optional() -> None:
-    skill = (PLUGIN_ROOT / "skills/core/SKILL.md").read_text(encoding="utf-8")
-    examples = [
-        block for block in _FENCED_BLOCK.findall(skill)
-        if "## Key decisions made" in block
-    ]
-    assert len(examples) == 1
-    lines = [line.strip() for line in examples[0].splitlines()]
-    for subsection in SUBSECTIONS:
-        body = lines[lines.index(subsection) + 1]
-        assert body.startswith("- [Optional."), body
+def test_every_sample_handoff_marks_the_subsections_optional() -> None:
+    # Sample handoffs are exempt from the check above, so each one that shows
+    # a subsection must mark its body optional.
+    examples = {
+        path: _handoff_examples(text) for path, text in _shipped_texts()
+    }
+    skill = PLUGIN_ROOT / "skills/core/SKILL.md"
+    assert len(examples[skill]) == 1
+    for path, blocks in examples.items():
+        for block in blocks:
+            lines = [line.strip() for line in block.splitlines()]
+            for index, line in enumerate(lines):
+                if _NAMES_A_SUBSECTION.match(line):
+                    body = lines[index + 1]
+                    assert body.startswith("- [Optional."), (path, body)
+
+
+def test_the_dispatched_audit_prompt_is_checked_not_exempted() -> None:
+    # The launcher extracts child-task-prompt.md's ```text block and sends it;
+    # a contradiction there reaches the agent.
+    prompt = (
+        PLUGIN_ROOT / "skills/lifecycle-audit/references/child-task-prompt.md"
+    ).read_text(encoding="utf-8")
+    body = re.search(r"```text\n(.*?)```", prompt, re.S).group(1)
+    assert not _is_handoff_example(body)
+    assert _occurrences(body) == 1
+    contradicted = prompt.replace(
+        "Then end your turn again", "Always include ### Locked decisions. Then end your turn again"
+    )
+    assert contradicted != prompt
+    assert _NAMES_A_SUBSECTION.search(_prose(Path("child-task-prompt.md"), contradicted))
 
 
 def test_validator_accepts_the_handoff_with_and_without_the_subsections() -> None:
@@ -160,7 +209,7 @@ def test_validator_accepts_the_handoff_with_and_without_the_subsections() -> Non
 def test_session_start_and_post_action_carry_the_rule(tmp_path) -> None:
     repo = _repo(tmp_path)
     session_id = "handoff-contract-root"
-    _run_state(repo, "codex", session_id)
+    state = _run_state(repo, "codex", session_id)
 
     started = _run_hook(
         "mycelium-health.sh",
@@ -173,6 +222,11 @@ def test_session_start_and_post_action_carry_the_rule(tmp_path) -> None:
         line for line in context.splitlines() if "SESSION HANDOFF PATH" in line
     )
     assert handoff_line.count(RULE) == 1
+    # 649 characters before the rule, 855 with it. hook_budget.py cuts the
+    # longest SessionStart directive to its first sentence first, so growth
+    # here costs the Stop-critical guidance in projects near the 6000 limit.
+    without_path = handoff_line.replace(f"{state}/last-session.md", "/last-session.md")
+    assert len(without_path) <= 870, len(without_path)
     for subsection in SUBSECTIONS:
         assert context.count(subsection) == 1
 

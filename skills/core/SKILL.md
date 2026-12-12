@@ -144,7 +144,7 @@ What the criterion covers, as applicable:
    - [Actionable items with specific commands where relevant]
    ```
 
-   Keep exactly these five `##` headings in order, with at least one bullet in each section (a `###` heading alone is not content; write `- None.` under an empty subsection). Optionally, end `## Key decisions made` with a `### Locked decisions` subsection (choices the next session must not reopen without new evidence or the user's agreement) and `## Blockers & surprises` with a `### Dead ends — do not redo` subsection (approaches tried and abandoned, and why); Stop accepts a handoff without them. Stop replaces malformed handoffs with a generic fallback.
+   Keep exactly these five `##` headings in order, with at least one bullet in each section (a `###` heading alone is not content; write `- None.` under an empty subsection). The `### Locked decisions` subsection (under `## Key decisions made`) and the `### Dead ends — do not redo` subsection (under `## Blockers & surprises`) are optional; Stop accepts a handoff without them. Stop replaces malformed handoffs with a generic fallback.
 
 ---
 
