@@ -483,12 +483,18 @@ agent to tell the user), and stays in the finalized session log.
 The auto-lint Stop summary (`MYCELIUM AUTO-LINT SUMMARY: ...`, which Claude
 Code shows when a turn ends) takes the same route, but the adapter carries it
 itself: an accepted Stop queues it in the conversation's `native-state.json`
-(`stop_notices`, keyed `<conversation>-turn-<n>-lint`, the newest four), and
-every `PreInvocation` injects it, asking the agent to tell the user, until the
-host's transcript records the injection. Queuing waits at most one second for
-the conversation lock, inside the shared Stop budget, and a notice that cannot
-be queued is dropped without changing the Stop. With several workspace roots,
-each summary and each edit-time advisory header names its root.
+(`stop_notices`, keyed `<conversation>-turn-<n>-lint-<root hash>`, so one
+root's delivery never acknowledges another's), and every `PreInvocation` of the
+next turn injects it, asking the agent to tell the user, until the host's
+transcript records the injection. That turn's Stop drops it either way, so a
+host that stopped recording injections does not get it on every later call.
+Queuing waits at most one second for the conversation lock, inside the shared
+Stop budget, and a notice that cannot be queued is dropped without changing
+the Stop. Known limit: the summary marks its findings as reported before the
+notice is queued, so a notice dropped then (a Stop killed between the two, or
+a lock still held after the wait) is lost; the findings stay in the session's
+`auto-lint-events.jsonl`. With several workspace roots, each summary and each
+edit-time advisory header names its root.
 
 Known limit: the pending note is acknowledged too early on Antigravity. The
 shared SessionStart hook removes it once its output is written, and here that

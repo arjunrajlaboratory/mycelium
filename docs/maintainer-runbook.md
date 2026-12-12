@@ -621,7 +621,10 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
   reminder injected more than once means the acknowledgement no longer
   matches. Model records that quote a token never count.
   The auto-lint Stop summary is queued the same way, at an accepted Stop,
-  as `stop_notices` with tokens `<cid>-turn-<n>-lint`. To check it live,
+  as `stop_notices` with tokens `<cid>-turn-<n>-lint-<root hash>` (one per
+  root: a shared token let one root's delivery acknowledge another's
+  notice). Unlike post-action reminders it has no retry count, so the next
+  turn's Stop drops it whether or not it was acknowledged. To check it live,
   run a turn that leaves a finding open, then a second turn with
   `--conversation <cid>`: the token should appear in one or two
   `SYSTEM_SDK` records of the second turn and in none after it, and the

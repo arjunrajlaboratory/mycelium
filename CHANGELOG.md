@@ -13,11 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Antigravity Stop answers `{}`, so the `MYCELIUM AUTO-LINT SUMMARY` line
   that Claude Code shows when a turn ends reached only the host's log. The
   adapter now keeps it in the conversation's native state
-  (`stop_notices`, the newest four) and injects it at the next turn's
+  (`stop_notices`, one per root) and injects it at the next turn's
   PreInvocation, asking the agent to tell the user. It is re-sent until the
   host's transcript records the injection, as post-action reminders are,
-  and a Stop that sees that record clears it too, so a one-call turn does
-  not pass it on again. Queuing it waits at most one second for the
+  and that turn's Stop drops it either way, so it is never carried into a
+  further turn. Queuing it waits at most one second for the
   conversation lock, inside the shared Stop budget; a notice that cannot be
   queued is dropped, and Stop's answer never changes. In a workspace with
   several roots, each summary and each edit-time advisory header

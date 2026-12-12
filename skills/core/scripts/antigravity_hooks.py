@@ -1062,24 +1062,45 @@ def read_state(path, cid):
             turn["uncertain"] = True  # this migration is the known cause
             turn.setdefault("uncertain_cause", turn["reason"])
         turn.setdefault("pending_commands", {})
-    notices = state.get("stop_notices")
-    if notices is not None:
-        token_pattern = re.compile(re.escape(cid) + r"-turn-[0-9]+-lint")
+    if "stop_notices" in state:
+        # Telemetry: a damaged queue is dropped or trimmed, never fatal.
+        notices = state.pop("stop_notices")
+        token_pattern = re.compile(re.escape(cid) + r"-turn-[0-9]{1,12}-lint-[0-9a-f]{8}")
         kept = ({token: message for token, message in notices.items()
                  if isinstance(token, str) and token_pattern.fullmatch(token) and
                  isinstance(message, str) and 0 < len(message) <= MAX_STOP_NOTICE_CHARS}
                 if isinstance(notices, dict) else {})
         if kept:
-            state["stop_notices"] = kept
-        else:
-            state.pop("stop_notices")
+            newest = sorted(kept, key=stop_notice_turn)[-MAX_STOP_NOTICES:]
+            state["stop_notices"] = {token: kept[token] for token in newest}
     state["schema"] = STATE_SCHEMA
     return state
 
 
+def stop_notice_token(cid, user_step, root):
+    """The token of one work cycle's queued Stop notice for ROOT: ``<cid>-turn-<n>-lint-<root>``,
+    the root a hash of its path, so one root's delivery never acknowledges another's notice."""
+    digest = hashlib.sha256(os.fsencode(str(root))).hexdigest()[:8]
+    return f"{cid}-turn-{user_step}-lint-{digest}"
+
+
 def stop_notice_turn(token):
-    """The user step a queued Stop notice token belongs to (``<cid>-turn-<n>-lint``)."""
+    """The user step a queued Stop notice token belongs to (validated: at most 12 digits)."""
     return int(token.rsplit("-turn-", 1)[1].split("-", 1)[0])
+
+
+def expire_stop_notices(state, user_step):
+    """At a Stop of work cycle USER_STEP, drop notices from earlier cycles: this cycle's
+    PreInvocations were their delivery, so one the transcript never recorded is not re-sent on
+    every call of every later turn (a host that stopped recording injections, say)."""
+    notices = state.get("stop_notices")
+    if not notices:
+        return
+    for token in [t for t in notices if stop_notice_turn(t) < user_step]:
+        print(f"Mycelium Antigravity: Stop notice {token} expired unacknowledged", file=sys.stderr)
+        del notices[token]
+    if not notices:
+        state.pop("stop_notices")
 
 
 def acknowledge_stop_notices(state, records):
@@ -1744,9 +1765,11 @@ def _dispatch(event, payload, plugin_root, host):
                     prefixes = ()
                     try:
                         relative = Path(path).relative_to(root).as_posix()
+                        # Every header this root's advisory for the file can have had, so it
+                        # is replaced across a change of label (roots added or removed).
                         prefixes = tuple(dict.fromkeys(
                             f"MYCELIUM AUTO-LINT (scilintr — {name}{relative}):"
-                            for name in ("", f"{label}: " if label else "")))
+                            for name in ("", f"{root.name}: ", f"{root}: ")))
                     except ValueError:
                         pass
                     result = run_hook(
@@ -2206,6 +2229,8 @@ def _dispatch(event, payload, plugin_root, host):
                 # A queued Stop notice the host's transcript records as injected is done; the
                 # Stop of a turn with one model call is the first event to see that record.
                 acknowledge_stop_notices(state, records)
+                if event == "Stop":
+                    expire_stop_notices(state, user_step)
             if app:
                 for step_key, binding in list(turn["app_pending"].items()):
                     settle_app_command(step_key, binding["command"], binding["call_id"])
@@ -2459,7 +2484,7 @@ def _dispatch(event, payload, plugin_root, host):
                         for sid in sessions:
                             state_path = root / ".mycelium" / "sessions" / sid / "auto-lint-state.json"
                             if state_path.is_file() and not state_path.is_symlink():
-                                stop_lint.append((root, sid, f"{cid}-turn-{user_step}-lint",
+                                stop_lint.append((root, sid, stop_notice_token(cid, user_step, root),
                                                   root_label(root, roots)))
                     except Exception:
                         pass
