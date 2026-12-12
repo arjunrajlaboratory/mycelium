@@ -37,14 +37,61 @@ if [[ ! -x "$SCRIPT" ]]; then
   exit 127
 fi
 
+_RECALL_OFF=""
 if [[ "$HOOK_NAME" == "mycelium-active-recall.sh" && "${MYCELIUM_ACTIVE_RECALL:-1}" != "1" ]]; then
-  exit 0
+  _RECALL_OFF=1
 fi
 if [[ "$HOOK_NAME" == "mycelium-auto-lint.sh" && "${MYCELIUM_AUTO_LINT:-1}" != "1" ]]; then
   exit 0
 fi
 
 INPUT=$(cat)
+
+# Codex shows the model nothing an accepted Stop says (`systemMessage`), and
+# `codex exec` shows the user nothing either, so Stop queues its auto-lint
+# summary under the repository's .mycelium/stop-notices/ (stop_notices.py).
+# The session's next UserPromptSubmit, which reaches this dispatcher as the
+# recall hook, or the project's next SessionStart (the health hook) adds it
+# to that hook's context, and the agent tells the user. It is delivered even
+# where active recall is off; with nothing queued, that path stays as before:
+# no Python, no git.
+_NOTICE_EVENT=""
+_NOTICE_SID=""
+if [[ "$INPUT" =~ \"session_id\"[[:space:]]*:[[:space:]]*\"([A-Za-z0-9._-]{1,128})\" ]]; then
+  _NOTICE_SID="${BASH_REMATCH[1]}"
+  [[ "$_NOTICE_SID" != . && "$_NOTICE_SID" != .. ]] || _NOTICE_SID=""
+fi
+if [[ "$HOOK_NAME" == "mycelium-active-recall.sh" && -n "$_NOTICE_SID" ]] \
+  && [[ "$INPUT" =~ \"(hook_event_name|hookEventName)\"[[:space:]]*:[[:space:]]*\"UserPromptSubmit\" ]]; then
+  _NOTICE_EVENT=UserPromptSubmit
+elif [[ "$HOOK_NAME" == "mycelium-health.sh" ]]; then
+  _NOTICE_EVENT=SessionStart
+fi
+# _notice_queued_near DIR: a notice for this session sits in .mycelium/ of DIR
+# or a directory above it, up to the first holding .git (a cheap pre-check;
+# the delivery itself reads only the Git root's).
+_notice_queued_near() {
+  local dir="$1" parent=""
+  [[ "$dir" == /* ]] || return 1
+  while [[ -n "$dir" ]]; do
+    [[ -f "$dir/.mycelium/stop-notices/$_NOTICE_SID.txt" ]] && return 0
+    [[ -e "$dir/.git" || -L "$dir/.git" || "$dir" == / ]] && return 1
+    parent="${dir%/*}"
+    [[ -n "$parent" ]] || parent=/
+    [[ "$parent" != "$dir" ]] || return 1
+    dir="$parent"
+  done
+  return 1
+}
+if [[ -n "$_RECALL_OFF" ]]; then
+  _NOTICE_CWD="$PWD"
+  if [[ "$INPUT" =~ \"cwd\"[[:space:]]*:[[:space:]]*\"([^\"\\]+)\" ]]; then
+    _NOTICE_CWD="${BASH_REMATCH[1]}"
+  fi
+  if [[ "$_NOTICE_EVENT" != UserPromptSubmit ]] || ! _notice_queued_near "$_NOTICE_CWD"; then
+    exit 0
+  fi
+fi
 if [[ "$HOOK_NAME" == "mycelium-auto-lint.sh" ]]; then
   if [[ -z "$INPUT" ]] || ! [[ "$INPUT" =~ \.(py|[Rr])([^A-Za-z0-9_]|$) ]]; then
     exit 0
@@ -195,4 +242,59 @@ fi
 export MYCELIUM_HOOK_HOST=codex
 export MYCELIUM_PLUGIN_ROOT="$ROOT"
 cd "$REPO_ROOT"
+# _notice_pending: REPO_ROOT holds a notice _NOTICE_EVENT delivers (the
+# session's own; at SessionStart any session's). stop_notices.py checks again
+# what it reads (owner, file type, size) before it uses or removes anything.
+_notice_pending() {
+  local dir="$REPO_ROOT/.mycelium/stop-notices"
+  [[ -n "$_NOTICE_EVENT" && -n "$_NOTICE_SID" ]] || return 1
+  [[ -d "$REPO_ROOT/.mycelium" && ! -L "$REPO_ROOT/.mycelium" && -d "$dir" && ! -L "$dir" ]] || return 1
+  if [[ "$_NOTICE_EVENT" != SessionStart ]]; then
+    [[ -f "$dir/$_NOTICE_SID.txt" && ! -L "$dir/$_NOTICE_SID.txt" ]]
+    return
+  fi
+  # Only the quoted directory is literal here: a path such as "Project [2024]"
+  # must not be read as a pattern.
+  local file="" name=""
+  for file in "$dir"/*.txt; do
+    name="${file##*/}"
+    [[ -f "$file" && ! -L "$file" && -O "$file" ]] || continue
+    [[ "$name" =~ ^[A-Za-z0-9._-]{1,128}\.txt$ ]] && return 0
+  done
+  return 1
+}
+if [[ "${MYCELIUM__PYTHON_STATE:-}" != stalled ]] && _notice_pending; then
+  _HOOK_OUT=""
+  _HOOK_STATUS=0
+  if [[ -z "$_RECALL_OFF" ]]; then
+    _HOOK_OUT=$(printf '%s' "$INPUT" | "$SCRIPT") || _HOOK_STATUS=$?
+  fi
+  if (( _HOOK_STATUS != 0 )); then
+    [[ -z "$_HOOK_OUT" ]] || printf '%s\n' "$_HOOK_OUT"
+    exit "$_HOOK_STATUS"
+  fi
+  # The helper answers with the hook's output, with or without the notices.
+  # Exactly one of its answer and the unchanged output is written: a helper
+  # killed after it answered must not add a second JSON document.
+  _DELIVER=(python3 -I "$ROOT/skills/core/scripts/stop_notices.py" deliver
+    --root "$REPO_ROOT" --session-id "$_NOTICE_SID" --event "$_NOTICE_EVENT")
+  if ! declare -F mycelium__run_bounded >/dev/null \
+    && [[ -r "$ROOT/skills/core/hooks/mycelium-python.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "$ROOT/skills/core/hooks/mycelium-python.sh" 2>/dev/null || true
+  fi
+  if declare -F mycelium__run_bounded >/dev/null; then
+    _DELIVER=(mycelium__run_bounded "$(mycelium__python_start_limit)" "${_DELIVER[@]}")
+  fi
+  _DELIVERED=""
+  if _DELIVERED=$(printf '%s' "$_HOOK_OUT" | "${_DELIVER[@]}") && [[ -n "$_DELIVERED" ]]; then
+    printf '%s\n' "$_DELIVERED"
+  elif [[ -n "$_HOOK_OUT" ]]; then
+    printf '%s\n' "$_HOOK_OUT"
+  fi
+  exit 0
+fi
+if [[ -n "$_RECALL_OFF" ]]; then
+  exit 0
+fi
 printf '%s' "$INPUT" | "$SCRIPT"

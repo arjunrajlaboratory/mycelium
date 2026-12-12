@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Codex users and agents now get the auto-lint Stop summary.** Codex keeps
+  an accepted Stop's `systemMessage` out of the model's context, and
+  `codex exec` shows it nowhere (not in `--json`, the terminal or the
+  rollout), so the `MYCELIUM AUTO-LINT SUMMARY` line that Claude Code shows
+  when a turn ends was lost there. On Codex, Stop now also queues the summary
+  in `.mycelium/stop-notices/<session>.txt`, and the next turn carries it: the
+  session's next prompt (UserPromptSubmit, even with active recall off) or the
+  project's next session start adds it first in that hook's context and asks
+  the agent to tell the user. It is removed once that context is written, a
+  later Stop of the session replaces it or, when the findings are gone,
+  removes it, and a notice older than a week is pruned. Stop's own message is
+  unchanged, and Claude Code and Antigravity are unaffected. No new hook is
+  registered, so no new Codex trust approval is needed.
+
 - **Antigravity users now see the auto-lint Stop summary.** An accepted
   Antigravity Stop answers `{}`, so the `MYCELIUM AUTO-LINT SUMMARY` line
   that Claude Code shows when a turn ends reached only the host's log. The
