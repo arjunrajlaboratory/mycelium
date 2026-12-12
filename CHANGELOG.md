@@ -11,6 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The release gate covers Antigravity.** `tools/release_gate.py` now
+  requires a lifecycle audit on the Antigravity CLI (`agy`, run headless)
+  and on the Antigravity App (or a recorded App waiver), alongside Claude
+  Code and Codex. It also builds the Antigravity Marketplace bundle and
+  runs `agy plugin validate --strict` on it before tagging. Its runner no
+  longer inherits `PYTHONDONTWRITEBYTECODE`, which some agent shells set
+  and which failed the claim-check runner's stale-`.pyc` tests.
+
 - **Claude Code: ask once about the Claude Science core plugin
   (`setup_claude_science.py`, `claude-science.md`).** The core plugin
   (`claude-science@claudeai-claude-science`) runs analysis in its own cells

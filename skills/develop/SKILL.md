@@ -236,9 +236,13 @@ its results mean anything, and every step has been got wrong at least once:
    branch — see pattern 35 before stacking anything.
 2. **Refresh and hash-verify the install.** Pattern 1's refresh, then the hash
    comparison. Skipping this makes every later step certify the wrong tree.
-3. **Host audits, after the refresh.** `$mycelium:lifecycle-audit` on both
-   hosts. The gate requires evidence for Claude *and* Codex, or
-   `--waive-host-audits REASON` for both — it rejects one-sided evidence.
+3. **Host audits, after the refresh.** `$mycelium:lifecycle-audit` on every
+   host. The gate requires evidence for Claude Code, Codex and the
+   Antigravity CLI (`agy`, headless, so run it yourself), and for the
+   Antigravity App (the maintainer drives it once per release) or a recorded
+   `--waive-antigravity-app-audit REASON`. `--waive-host-audits REASON`
+   waives them all and rejects any evidence alongside it. The gate also
+   validates the Antigravity bundle with `agy`, so install the CLI first.
 4. **Run the gate from a clean disposable clone.** It refuses a dirty or
    untracked tree with no bypass.
 5. **Tag last**, only after the gate passes, and tag the exact commit the gate

@@ -2,19 +2,23 @@
 """Mycelium cross-host release gate (issue #67).
 
 One documented entry point that validates and prepares a release candidate
-for both Claude Code and Codex from one immutable tree. It never mutates the
+for Claude Code, Codex and Antigravity from one immutable tree. It never mutates the
 repository: a dirty or untracked working tree is a hard failure (release
 from a clean disposable clone or worktree instead), version or changelog
 drift fails before any test runs, the full validation ladder runs
 fail-fast, and the final evidence summary identifies the exact commit,
-semantic version, cachebuster, test results, artifact comparison, host-audit
-status, and intended tag.
+semantic version, cachebuster, test results, artifact comparison, the
+Antigravity bundle check, host-audit status, and intended tag.
 
 Usage:
     python3 tools/release_gate.py --version 0.7.0 \
         [--installed-root ~/.claude/plugins/cache/mycelium/mycelium/0.7.0] \
         [--claude-audit-evidence PATH --codex-audit-evidence PATH \
+         --antigravity-cli-audit-evidence PATH \
+         (--antigravity-app-audit-evidence PATH \
+          | --waive-antigravity-app-audit REASON) \
          | --waive-host-audits REASON] \
+        [--waive-antigravity-bundle-validation REASON] \
         [--skip-knowledge-map] [--output ../release-evidence.md]
 
 The evidence summary must be written outside the candidate tree; an
@@ -31,6 +35,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -79,6 +84,11 @@ def default_runner(command: list[str], cwd: Path) -> subprocess.CompletedProcess
     # Compilation byproducts must never land inside the candidate the gate
     # certifies immutable: redirect all bytecode to a temp cache prefix.
     env = dict(os.environ, PYTHONPYCACHEPREFIX=_BYTECODE_PREFIX)
+    # Bytecode now lands outside the candidate, so writing it is safe, and
+    # some tests need it: the claim-check runner's stale-.pyc tests fail when
+    # an agent shell exports PYTHONDONTWRITEBYTECODE, since pytest then
+    # writes no assertion-rewrite bytecode.
+    env.pop("PYTHONDONTWRITEBYTECODE", None)
     return subprocess.run(
         command, cwd=cwd, capture_output=True, text=True, check=False, env=env
     )
@@ -237,6 +247,65 @@ def run_fresh_init(repo: Path, runner, report: GateReport) -> None:
     report.record("fresh-init", "PASS init + validate_structure in a temp repo")
 
 
+RELEASE_ASSET_URL = (
+    "https://github.com/arjunrajlaboratory/mycelium/releases/download/"
+    "mycelium--v{version}/mycelium-{version}.zip"
+)
+
+
+def validate_antigravity_bundle(repo: Path, version: str, runner,
+                                report: GateReport,
+                                waiver: str | None = None,
+                                which=shutil.which) -> None:
+    """Build the Antigravity Marketplace bundle and validate it with `agy`.
+
+    The release workflow builds the same archive after the tag; this proves
+    before tagging that it builds and that Antigravity's own strict validator
+    accepts it. The archive and catalog go to a temporary directory, and
+    `agy` runs there too, so nothing is written inside the candidate.
+    """
+    with tempfile.TemporaryDirectory(prefix="mycelium-gate-bundle-") as tmpdir:
+        tmp = Path(tmpdir)
+        archive = tmp / f"mycelium-{version}.zip"
+        command = [
+            sys.executable, str(repo / "tools" / "antigravity.py"), "bundle",
+            "--output", str(archive),
+            "--url", RELEASE_ASSET_URL.format(version=version),
+            "--marketplace-out", str(tmp / "antigravity-marketplace.json"),
+        ]
+        result = runner(command, repo)
+        if result.returncode != 0:
+            raise GateFailure(
+                "Antigravity bundle build failed:\n"
+                f"{result.stdout}\n{result.stderr}"
+            )
+        if waiver:
+            report.record(
+                "antigravity-bundle",
+                f"PASS bundle built; `agy plugin validate --strict` WAIVED: "
+                f"{waiver}",
+            )
+            return
+        if which("agy") is None:
+            raise GateFailure(
+                "`agy` is not on PATH, so the Antigravity bundle cannot be "
+                "validated; install the Antigravity CLI, or pass "
+                "--waive-antigravity-bundle-validation REASON"
+            )
+        validate = ["agy", "plugin", "validate", "--strict", str(archive)]
+        result = runner(validate, tmp)
+        if result.returncode != 0:
+            raise GateFailure(
+                "`agy plugin validate --strict` rejected the bundle:\n"
+                f"{result.stdout}\n{result.stderr}"
+            )
+        report.record(
+            "antigravity-bundle",
+            f"PASS bundle built and `agy plugin validate --strict` accepted "
+            f"mycelium-{version}.zip",
+        )
+
+
 def _file_digest(path: Path) -> str:
     digest = hashlib.sha256()
     digest.update(path.read_bytes())
@@ -307,22 +376,44 @@ def compare_installed(repo: Path, installed_root: Path,
     )
 
 
+def _require_evidence(label: str, path: str) -> None:
+    evidence = Path(path)
+    if not evidence.is_file() or evidence.stat().st_size == 0:
+        raise GateFailure(f"{label} audit evidence {evidence} is missing or empty")
+
+
 def resolve_host_audits(args: argparse.Namespace, report: GateReport) -> None:
+    """Require a natural-dispatch lifecycle audit on every supported host.
+
+    Claude Code, Codex and the Antigravity CLI (`agy`, which runs headless)
+    need evidence. The Antigravity App needs a person at its window, so it
+    takes evidence or its own recorded waiver. --waive-host-audits waives
+    them all at once and excludes any evidence.
+    """
+    evidence_flags = (
+        ("Claude", "--claude-audit-evidence", args.claude_audit_evidence),
+        ("Codex", "--codex-audit-evidence", args.codex_audit_evidence),
+        ("Antigravity CLI", "--antigravity-cli-audit-evidence",
+         args.antigravity_cli_audit_evidence),
+    )
+    app_evidence = args.antigravity_app_audit_evidence
+    app_waiver = args.waive_antigravity_app_audit
     if args.waive_host_audits:
-        if args.claude_audit_evidence or args.codex_audit_evidence:
-            raise GateFailure(
-                "provide audit evidence or a waiver, not both"
-            )
+        if any(value for _, _, value in evidence_flags) or app_evidence \
+                or app_waiver:
+            raise GateFailure("provide audit evidence or a waiver, not both")
         report.host_audit = f"WAIVED: {args.waive_host_audits}"
         return
-    missing = [
-        flag
-        for flag, value in (
-            ("--claude-audit-evidence", args.claude_audit_evidence),
-            ("--codex-audit-evidence", args.codex_audit_evidence),
+    if app_evidence and app_waiver:
+        raise GateFailure(
+            "provide Antigravity App audit evidence or a waiver, not both"
         )
-        if value is None
-    ]
+    missing = [flag for _, flag, value in evidence_flags if value is None]
+    if not app_evidence and not app_waiver:
+        missing.append(
+            "--antigravity-app-audit-evidence (or "
+            "--waive-antigravity-app-audit REASON)"
+        )
     if missing:
         raise GateFailure(
             "natural-dispatch host audits are a required release step: pass "
@@ -330,17 +421,15 @@ def resolve_host_audits(args: argparse.Namespace, report: GateReport) -> None:
             + " (paths to lifecycle-audit evidence), or explicitly "
             "--waive-host-audits REASON"
         )
-    for label, evidence in (
-        ("Claude", Path(args.claude_audit_evidence)),
-        ("Codex", Path(args.codex_audit_evidence)),
-    ):
-        if not evidence.is_file() or evidence.stat().st_size == 0:
-            raise GateFailure(
-                f"{label} audit evidence {evidence} is missing or empty"
-            )
-    report.host_audit = (
-        f"Claude: {args.claude_audit_evidence}; "
-        f"Codex: {args.codex_audit_evidence}"
+    for label, _, value in evidence_flags:
+        _require_evidence(label, value)
+    if app_evidence:
+        _require_evidence("Antigravity App", app_evidence)
+        app = f"Antigravity App: {app_evidence}"
+    else:
+        app = f"Antigravity App: WAIVED: {app_waiver}"
+    report.host_audit = "; ".join(
+        [f"{label}: {value}" for label, _, value in evidence_flags] + [app]
     )
 
 
@@ -402,6 +491,10 @@ def run_gate(args: argparse.Namespace, repo: Path, runner) -> GateReport:
 
     run_ladder(repo, runner, args.skip_knowledge_map, report)
     run_fresh_init(repo, runner, report)
+    validate_antigravity_bundle(
+        repo, args.version, runner, report,
+        waiver=args.waive_antigravity_bundle_validation,
+    )
 
     if args.installed_root:
         compare_installed(repo, Path(args.installed_root).expanduser(), report)
@@ -428,7 +521,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--installed-root", default=None)
     parser.add_argument("--claude-audit-evidence", default=None)
     parser.add_argument("--codex-audit-evidence", default=None)
+    parser.add_argument("--antigravity-cli-audit-evidence", default=None)
+    parser.add_argument("--antigravity-app-audit-evidence", default=None)
+    parser.add_argument("--waive-antigravity-app-audit", default=None,
+                        metavar="REASON")
     parser.add_argument("--waive-host-audits", default=None, metavar="REASON")
+    parser.add_argument("--waive-antigravity-bundle-validation", default=None,
+                        metavar="REASON")
     parser.add_argument("--skip-knowledge-map", action="store_true")
     parser.add_argument("--output", type=Path, default=None)
     return parser.parse_args(argv)

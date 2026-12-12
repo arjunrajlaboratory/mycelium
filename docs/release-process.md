@@ -12,8 +12,12 @@ python3 tools/release_gate.py --version X.Y.Z \
   --installed-root ~/.claude/plugins/cache/mycelium/mycelium/X.Y.Z \
   --claude-audit-evidence ../audits/claude-lifecycle.md \
   --codex-audit-evidence ../audits/codex-lifecycle.md \
+  --antigravity-cli-audit-evidence ../audits/agy-lifecycle.md \
+  --antigravity-app-audit-evidence ../audits/antigravity-app-lifecycle.md \
   --output ../release-evidence.md
 ```
+
+`agy` must be on `PATH` (see step 5 below).
 
 The evidence summary (and audit evidence you collect) live outside the
 candidate tree: an in-repository `--output` path is rejected up front, since
@@ -34,15 +38,35 @@ What it enforces, in order (fail-fast):
    smoke in a temporary repository. Use `--skip-knowledge-map` only when the
    separately provisioned knowledge-map dependencies are unavailable, and
    say so in the release notes.
-5. **Installed-artifact identity** — with `--installed-root`, every packaged
+5. **Antigravity bundle** — builds the Antigravity Marketplace archive
+   (`tools/antigravity.py bundle`) in a temporary directory, exactly as the
+   release workflow will after the tag, and runs `agy plugin validate
+   --strict` on it. A missing `agy` fails the gate; pass
+   `--waive-antigravity-bundle-validation "reason"` only where the CLI
+   cannot be installed (the archive is still built), and say so in the
+   release notes.
+6. **Installed-artifact identity** — with `--installed-root`, every packaged
    file (`skills/`, `hooks/`, `.claude-plugin/`, `.codex-plugin/`) must be
    hash-identical between the candidate and the installed plugin, so a host
    smoke can never silently exercise a stale artifact. Without the flag the
    summary records the step as SKIPPED.
-6. **Host audits** — natural-dispatch lifecycle audits
-   (`$mycelium:lifecycle-audit`) on both Claude Code and Codex are a
-   required release step: pass both evidence files, or explicitly
-   `--waive-host-audits "reason"`; the choice is recorded in the evidence
+7. **Host audits** — natural-dispatch lifecycle audits
+   (`$mycelium:lifecycle-audit`) are a required release step on every
+   supported host, each with its own evidence file:
+   - Claude Code and Codex (`--claude-audit-evidence`,
+     `--codex-audit-evidence`).
+   - The Antigravity CLI (`--antigravity-cli-audit-evidence`). `agy` runs
+     headless, so the releasing agent runs this audit itself, following
+     `skills/lifecycle-audit/references/antigravity-cli.md`. Record
+     `agy --version`: the CLI auto-updates (`agy update` updates it by hand).
+   - The Antigravity App (`--antigravity-app-audit-evidence`). The App needs
+     a maintainer at its window, so it runs once per release, with any
+     App-only checks (approvals in Request Review mode) batched into that
+     run. When an App run cannot happen, `--waive-antigravity-app-audit
+     "reason"` records why; the CLI audit does not certify the App.
+
+   `--waive-host-audits "reason"` waives every host at once and cannot be
+   combined with any evidence. The choice is recorded in the evidence
    summary.
 
 The gate prints (and with `--output` writes) a release-evidence summary
@@ -81,7 +105,8 @@ three assets to the published GitHub Release without touching
 - `antigravity-marketplace.json` — Antigravity Marketplace catalog entry with
   `source: {url, sha256}` pointing at the release `.zip`.
 
-To verify locally before tagging (requires `agy` on `PATH`):
+The gate's Antigravity bundle step builds and validates this archive before
+tagging. To repeat it by hand:
 
 ```bash
 python3 tools/antigravity.py bundle \
