@@ -107,24 +107,74 @@ _cwd_is_top_level() {
   (( ${#opens} - ${#closes} == 1 ))
 }
 SESSION_CWD=""
-if [[ "$HOOK_NAME" == "mycelium-active-recall.sh" ]] && _cwd_is_top_level \
-  && [[ "$INPUT" =~ \"cwd\"[[:space:]]*:[[:space:]]*\"([^\"\\]+)\" ]]; then
-  SESSION_CWD="${BASH_REMATCH[1]}"
-else
-SESSION_CWD=$(printf '%s' "$INPUT" | python3 -c '
+# This decoder is the first python3 the plugin starts for every Codex hook, in
+# every project. Its start is bounded (mycelium-python.sh), and the verdict
+# goes to the hook in MYCELIUM__PYTHON_STATE, so a python3 that never starts
+# costs one limit, not one per call. Only this dispatcher sets that variable.
+unset MYCELIUM__PYTHON_STATE
+CWD_DECODER='
 import json, sys
 try:
     value = json.load(sys.stdin)
 except Exception:
     value = {}
 print(value.get("cwd") or "")
-' 2>/dev/null || true)
+'
+if [[ "$HOOK_NAME" == "mycelium-active-recall.sh" ]] && _cwd_is_top_level \
+  && [[ "$INPUT" =~ \"cwd\"[[:space:]]*:[[:space:]]*\"([^\"\\]+)\" ]]; then
+  SESSION_CWD="${BASH_REMATCH[1]}"
+elif [[ -r "$ROOT/skills/core/hooks/mycelium-python.sh" ]] \
+  && source "$ROOT/skills/core/hooks/mycelium-python.sh" 2>/dev/null; then
+  _DECODE_STATUS=0
+  SESSION_CWD=$(printf '%s' "$INPUT" \
+    | mycelium__run_bounded "$(mycelium__python_start_limit)" python3 -c "$CWD_DECODER") \
+    || _DECODE_STATUS=$?
+  if mycelium__python_start_status "$_DECODE_STATUS"; then
+    SESSION_CWD=""
+  fi
+  if [[ -n "${MYCELIUM__PYTHON_STATE:-}" ]]; then
+    export MYCELIUM__PYTHON_STATE
+  fi
+else
+SESSION_CWD=$(printf '%s' "$INPUT" | python3 -c "$CWD_DECODER" 2>/dev/null || true)
 fi
 if [[ -z "$SESSION_CWD" || ! -d "$SESSION_CWD" ]]; then
   SESSION_CWD=$(pwd)
 fi
 
 REPO_ROOT=$(git -C "$SESSION_CWD" rev-parse --show-toplevel 2>/dev/null || true)
+# A refused hook still ends a subproject scope this session recorded in
+# another checkout of the repository (mycelium_drop_scope_outside). It only
+# removes files there; nothing is written in this checkout. Only this
+# checkout's own run state, a linked worktree or submodule (`.git` is a
+# file), a checkout with linked worktrees, or one inside another repository
+# (a submodule cloned in place) can hold such a scope, so a plain repository
+# costs a few file tests and nothing else.
+_may_hold_a_scope() {
+  local dir="$REPO_ROOT"
+  [[ -e "$REPO_ROOT/${MYCELIUM_STATE_DIR:-.mycelium}/run/codex" \
+    || -f "$REPO_ROOT/.git" || -d "$REPO_ROOT/.git/worktrees" ]] && return 0
+  while [[ "$dir" == /*/* ]]; do
+    dir="${dir%/*}"
+    [[ -e "$dir/.git" ]] && return 0
+  done
+  return 1
+}
+
+_drop_scope_elsewhere() {
+  if [[ -n "$REPO_ROOT" && ( "$HOOK_NAME" == mycelium-health.sh \
+    || "$HOOK_NAME" == mycelium-stop-check.sh ) ]] && _may_hold_a_scope; then
+    (
+      INPUT="$INPUT"
+      export MYCELIUM_HOOK_HOST=codex
+      # shellcheck source=/dev/null
+      source "$ROOT/skills/core/hooks/mycelium-hook-lib.sh"
+      HOST_SESSION_ID=$(mycelium_json_get_optional_string 'session_id' INPUT) || exit 0
+      STATE_DIR="" mycelium_drop_scope_outside "$REPO_ROOT" "$SESSION_CWD"
+    ) >/dev/null 2>&1 || true
+  fi
+}
+
 if [[ -n "$REPO_ROOT" && -L "$REPO_ROOT/.living" && -d "$REPO_ROOT/.living" \
   && "$HOOK_NAME" == mycelium-health.sh ]]; then
   # The opt-in itself is a symlink to a directory: refuse as before (nothing
@@ -134,9 +184,11 @@ if [[ -n "$REPO_ROOT" && -L "$REPO_ROOT/.living" && -d "$REPO_ROOT/.living" \
   REASON='.living is itself a symlink. Mycelium does not keep lifecycle state in a tree that holds symlinks, so session tracking is off until it is removed or moved out of .living/.'
   printf 'Mycelium: lifecycle tracking is off: %s\n' "$REASON" >&2
   printf '{"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "MYCELIUM WARNING: Session lifecycle tracking is off for this session: %s"}}\n' "$REASON"
+  _drop_scope_elsewhere
   exit 0
 fi
 if [[ -z "$REPO_ROOT" || -L "$REPO_ROOT/.living" || ! -d "$REPO_ROOT/.living" ]]; then
+  _drop_scope_elsewhere
   exit 0
 fi
 

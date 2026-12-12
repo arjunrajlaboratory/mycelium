@@ -235,10 +235,12 @@ AUTO_LINT_CASES: list[tuple[str, str | None, str, int]] = [
     ("no linters.json", None, "a.py", 0),
     ("linters disabled", '{"linters": {"scilintr": false, "scilintr-r": false}}', "a.py", 0),
     ("undecided top-level", "{}", "b.R", 0),
-    ("opted in (py)", '{"linters": {"scilintr": true}}', "a.py", 1),
-    ("opted in (R, top-level)", '{"scilintr-r" :\n true}', "b.R", 1),
+    # Opted in: a bounded bare start (a python3 that never starts must not
+    # hold the edit), then the linter's own interpreter.
+    ("opted in (py)", '{"linters": {"scilintr": true}}', "a.py", 2),
+    ("opted in (R, top-level)", '{"scilintr-r" :\n true}', "b.R", 2),
     # An escape the shell does not decode: Python decides.
-    ("escaped key", '{"scil\\u0069ntr": true}', "a.py", 1),
+    ("escaped key", '{"scil\\u0069ntr": true}', "a.py", 2),
 ]
 
 
@@ -293,4 +295,4 @@ def test_auto_lint_reads_the_opt_in_of_the_payload_cwd(tmp_path):
     payload = dict(payload, cwd=str(other), tool_input={"file_path": str(other / "a.py")})
     result, (launches, _) = _run("mycelium-auto-lint.sh", payload, env, repo, log)
     assert result.returncode == 0, result.stderr
-    assert launches == 1
+    assert launches == 2  # the bounded bare start, then the linter

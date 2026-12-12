@@ -24,6 +24,7 @@ MYCELIUM_POST_TOOL_EVENT_KIND=read
 {
   INPUT=$(cat)
   mycelium_payload_preload INPUT 'get:tool_input.file_path' 'get:cwd' 'opt:session_id'
+  if mycelium_python_stalled; then exit 0; fi
 
   # Extract the file path from tool input
   FILE_PATH=$(mycelium_json_get 'tool_input.file_path' INPUT)
