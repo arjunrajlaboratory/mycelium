@@ -76,8 +76,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     --porcelain=v2`), and staged or committed content counts as no change
     only when it is what was staged before the session or the bytes the
     file held then. Each commit the session made, on any branch, is checked
-    on its own, so content committed and then reverted, or left on another
-    branch, still counts. A re-stage that keeps the same status letters is now
+    on its own, so content committed and then reverted, left on another
+    branch, or applied with `git am`, still counts; without a reflog to
+    replay, committed content at a path whose staged entry was recorded
+    always counts. A re-stage that keeps the same status letters is now
     seen too. Baselines written before this release are judged as before.
   - The read tracker logs a read of notes in any spelling of the folder, and
     a read by a relative path from inside a notes folder.

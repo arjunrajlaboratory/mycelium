@@ -285,6 +285,7 @@ def _session_reflog_change_paths(
         "rebase (squash):",
         "rebase (fixup):",
         "rebase (continue):",
+        "am:",
     )
     for current_head, action in session_records:
         if action.startswith(content_actions):
@@ -310,7 +311,7 @@ _REFLOG_CONTENT_ACTIONS = (
     "commit:", "commit (initial):", "commit (amend):", "commit (merge):",
     "merge ", "merge:", "cherry-pick:", "revert:", "rebase (pick):",
     "rebase (reword):", "rebase (edit):", "rebase (squash):",
-    "rebase (fixup):", "rebase (continue):",
+    "rebase (fixup):", "rebase (continue):", "am:",
 )
 
 
@@ -326,6 +327,8 @@ def _session_transition_entries(
     id>"``), a deletion with an empty entry. A baseline with no commit yet
     starts from the empty tree. None when the reflog cannot be aligned.
     """
+    if baseline_head is None and baseline_reflog_entries is None:
+        baseline_reflog_entries = 0  # no commit yet, so no reflog yet
     if not isinstance(baseline_reflog_entries, int):
         return None
     records = _head_reflog(repo_root)
@@ -392,6 +395,10 @@ def _raw_inside(raw: bytes, markers: tuple[bytes, ...]) -> bool:
     folder = raw if raw.endswith(b"/") else raw.rpartition(b"/")[0] + b"/"
     wrapped = b"/" + folder
     return any(marker in wrapped for marker in markers)
+# A status record whose index entry cannot be read off it (see below).
+_UNKNOWN_INDEX = "unknown"
+
+
 def _parse_porcelain_records(
     payload: bytes,
 ) -> list[tuple[str, str, str | None, str | None]]:
@@ -438,6 +445,11 @@ def _parse_porcelain_records(
         if len(parts) < 9:
             continue
         status = parts[1].decode("ascii", errors="replace").replace(".", " ")
+        if kind == b"2 " and status[:1] not in "RC":
+            # A rename git found only in the work tree: the record's index
+            # fields need not describe the destination's own entry.
+            records.append((status, _decode_path(parts[-1]), previous_path, _UNKNOWN_INDEX))
+            continue
         oid = parts[7].decode("ascii", errors="replace")
         mode = parts[4].decode("ascii", errors="replace")
         records.append(
@@ -837,8 +849,9 @@ def read_worktree_state_bounded(
                 "status": status,
                 "previous_path": previous_path,
                 "stat": _metadata(repo_root, path.rstrip("/") if path.endswith("/") else path),
-                "index": index_oid,
             }
+            if index_oid != _UNKNOWN_INDEX:
+                entries[path]["index"] = index_oid
             continue
 
         matched_overflow = next(
@@ -2471,7 +2484,11 @@ def _committed_paths(
     baseline_head: str | None,
     baseline_reflog_entries: int | None,
     start_ts: int | None,
+    replay: dict[str, Any] | None = None,
 ) -> set[str]:
+    """Paths the session's commits touched. ``replay``, when given, is
+    ``_session_transition_entries``' answer, used instead of replaying the
+    reflog a second time."""
     current_head = _head(repo_root)
     if current_head is None:
         return set()
@@ -2481,10 +2498,14 @@ def _committed_paths(
             (current_head == baseline_head or not is_descendant)
             and isinstance(baseline_reflog_entries, int)
         ):
-            reflog_paths = _session_reflog_change_paths(
-                repo_root,
-                baseline_head,
-                baseline_reflog_entries,
+            reflog_paths = (
+                set(replay)
+                if replay is not None
+                else _session_reflog_change_paths(
+                    repo_root,
+                    baseline_head,
+                    baseline_reflog_entries,
+                )
             )
             if reflog_paths is not None:
                 return reflog_paths
@@ -2676,18 +2697,6 @@ def collect_session_changes(
             raise
         failures.append(str(exc))
     try:
-        committed = _committed_paths(
-            repo_root,
-            baseline.get("head") if baseline else None,
-            baseline.get("head_reflog_entries") if baseline else None,
-            start_ts,
-        )
-        # A file that was already dirty or untracked at the snapshot and was
-        # committed with exactly those bytes changed status, not content. A
-        # file clean at the snapshot has no recorded bytes and still counts.
-        # Each path by its own state at the baseline: the old path of a move
-        # staged then is recorded as deleted, and keeps that state.
-        baseline_files = _unpaired(baseline.get("files", {})) if baseline else {}
         given = (
             _session_transition_entries(
                 repo_root,
@@ -2697,6 +2706,19 @@ def collect_session_changes(
             if baseline
             else None
         )
+        committed = _committed_paths(
+            repo_root,
+            baseline.get("head") if baseline else None,
+            baseline.get("head_reflog_entries") if baseline else None,
+            start_ts,
+            given,
+        )
+        # A file that was already dirty or untracked at the snapshot and was
+        # committed with exactly those bytes changed status, not content. A
+        # file clean at the snapshot has no recorded bytes and still counts.
+        # Each path by its own state at the baseline: the old path of a move
+        # staged then is recorded as deleted, and keeps that state.
+        baseline_files = _unpaired(baseline.get("files", {})) if baseline else {}
         # Paths any content-producing transition touched (a temporary
         # branch's commits included) are candidates too.
         committed = set(committed) | set(given or ())
@@ -2714,8 +2736,9 @@ def collect_session_changes(
         # with no commit since that gave it one. A snapshot that recorded no
         # index entries is judged by the file alone, as before.
         recorded = [
-            p for p in candidates if _index_known(baseline_files.get(p)) and (given or {}).get(p)
+            p for p in candidates if isinstance(baseline_files.get(p), dict) and (given or {}).get(p)
         ]
+        recorded_set = set(recorded)
         base_entries = (
             _tree_entries(repo_root, baseline.get("head"), recorded)
             if recorded and baseline and baseline.get("head")
@@ -2744,17 +2767,22 @@ def collect_session_changes(
         for path in candidates:
             before = baseline_files.get(path)
             assert comparator is not None
-            if path not in recorded:
-                # No entry recorded at the baseline, or no transition to
-                # judge: the file alone decides, as before.
-                excused = comparator.keeps_baseline_bytes(path, before)
+            if path not in recorded_set:
+                # With an index entry recorded at the baseline but no
+                # replay of the session's commits (no reflog), nothing
+                # proves what was committed: it counts. With no entry
+                # recorded, the file alone decides, as before.
+                excused = (
+                    not _index_known(before) or given is not None
+                ) and comparator.keeps_baseline_bytes(path, before)
             else:
                 # Every entry a commit of the session gave this path must be
                 # the baseline's: staged then, in HEAD then, or what staging
                 # the baseline's file writes. A deletion is the baseline's
                 # when the index or the disk held no file then.
                 excused = all(
-                    before.get("index") is None or before.get("stat") is None
+                    (_index_known(before) and before.get("index") is None)
+                    or before.get("stat") is None
                     if status == "D"
                     else plainly_baseline(path, entry)
                     or comparator.git_holds_baseline(path, before, entry, forms)
@@ -2779,7 +2807,9 @@ def collect_session_changes(
         kind = path_class.classify(path)
         if not path or kind == path_class.RUNTIME:
             continue
-        if _excluded(path, kind == path_class.NOTES, excludes, exclude_prefixes):
+        if path not in unowned and _excluded(
+            path, kind == path_class.NOTES, excludes, exclude_prefixes
+        ):
             continue
         stale = True
         if path not in changed:
@@ -2827,8 +2857,14 @@ def _unpaired(files: Any) -> dict[str, Any]:
         status = str(entry.get("status", ""))
         previous = entry.get("previous_path")
         if isinstance(previous, str) and ("R" in status or "C" in status):
-            if "R" in status:
+            if status[:1] == "R":
                 sources.append(previous)
+            elif "R" in status:
+                # Renamed only in the work tree: the index still holds the
+                # old path, so it is gone from disk, not from the index.
+                state.setdefault(
+                    previous, {"status": " D", "previous_path": None, "stat": None}
+                )
             state[path] = dict(
                 entry,
                 status=status.replace("R", "A").replace("C", "A"),
@@ -2878,6 +2914,31 @@ def _staged_evidence(before: Any, after: Any) -> str | None:
     if isinstance(content, dict) and content.get("kind") in ("file", "symlink"):
         return _INDEX_MOVED
     return _CHANGED
+
+
+def _changed_moves(before: Any, after: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The rename records of each snapshot that the other does not share."""
+
+    def moves(files: Any) -> dict[str, Any]:
+        if not isinstance(files, dict):
+            return {}
+        return {
+            path: entry
+            for path, entry in files.items()
+            if isinstance(entry, dict)
+            and isinstance(entry.get("previous_path"), str)
+            and "R" in str(entry.get("status", ""))
+        }
+
+    old, new = moves(before), moves(after)
+
+    def key(entry: Any) -> Any:
+        return entry.get("previous_path")
+
+    return (
+        {p: e for p, e in old.items() if p not in new or key(new[p]) != key(e)},
+        {p: e for p, e in new.items() if p not in old or key(old[p]) != key(e)},
+    )
 
 
 def _move_ends(*states: Any) -> dict[str, set[str]]:
@@ -2979,7 +3040,9 @@ def _worktree_delta(
         changed=set(),
         suspects={},
         dirs={},
-        ends=_move_ends(raw_before, raw_after),
+        # Only moves the session made or undid: a move already staged at
+        # the baseline and unchanged since brings nothing into scope.
+        ends=_move_ends(*_changed_moves(raw_before, raw_after)),
         # Paths with a record of their own in neither snapshot: all that is
         # known of them is that a move left or rejoined them.
         sourced={p for p in set(before) | set(after) if p not in raw_before and p not in raw_after},

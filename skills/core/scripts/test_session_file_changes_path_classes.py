@@ -14,6 +14,7 @@ import json
 import os
 import re
 import subprocess
+import shutil
 import sys
 import time
 from typing import Any
@@ -695,6 +696,102 @@ def test_antigravity_credit_follows_the_classifier_for_runtime_spellings(
     for path in (".MYCELIUM/config", ".mycelium/config", ".agents/x.md"):
         expected = path_class.is_edit_work(path) and not path.startswith(".agents/")
         assert ag.earns_activity(tmp_path, Path(path)) == expected, path
+
+
+def test_a_work_tree_rename_does_not_lend_the_source_entry_to_its_destination(
+    tmp_path: Path,
+) -> None:
+    repo = _repo(tmp_path)
+    lines = "".join(f"line {idx}\n" for idx in range(20))
+    (repo / "sub" / "work.py").write_text(lines)
+    _git(repo, "commit", "-q", "-am", "twenty lines")
+    (repo / "sub" / "work.py").rename(repo / "sub" / "moved.py")
+    with (repo / "sub" / "moved.py").open("a") as handle:
+        handle.write("appended\n")
+    _git(repo, "add", "-N", "sub/moved.py")
+    baseline = sfc.build_snapshot(repo)
+    assert "index" not in baseline["files"].get("sub/moved.py", {})
+    appended = (repo / "sub" / "moved.py").read_bytes()
+    (repo / "sub" / "moved.py").write_text(lines)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "the rename, without the new line")
+    (repo / "sub" / "moved.py").write_bytes(appended)
+
+    assert _classes(repo, baseline, tmp_path)["work"] != []
+
+
+def test_code_applied_with_git_am_is_work(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    source = tmp_path / "source"
+    _git(tmp_path, "clone", "-q", str(repo), str(source))
+    _git(source, "config", "user.email", "test@example.com")
+    _git(source, "config", "user.name", "Test")
+    _git(source, "rm", "-q", "sub/work.py")
+    _git(source, "commit", "-q", "-m", "gone")
+    (source / "sub" / "work.py").write_text("x = 'from a patch'\n")
+    _git(source, "add", "sub/work.py")
+    _git(source, "commit", "-q", "-m", "patch")
+    patch = tmp_path / "change.patch"
+    patch.write_bytes(subprocess.run(
+        ["git", "-C", str(source), "format-patch", "-1", "--stdout"],
+        check=True, capture_output=True).stdout)
+    _git(repo, "mv", "sub/work.py", "sub/.living/work.md")
+    baseline = sfc.build_snapshot(repo)
+    _git(repo, "commit", "-q", "-m", "the staged move")
+    _git(repo, "am", "-q", str(patch))
+    (repo / "sub" / "work.py").unlink()
+
+    assert "sub/work.py" in _classes(repo, baseline, tmp_path)["work"]
+
+
+def test_a_first_commit_of_other_content_is_work(tmp_path: Path) -> None:
+    repo = tmp_path / "fresh"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test")
+    (repo / "work.py").write_text("old\n")
+    baseline = sfc.build_snapshot(repo)
+    (repo / "work.py").write_text("new\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "first")
+    (repo / "work.py").write_text("old\n")
+
+    assert _classes(repo, baseline, tmp_path)["work"] == ["work.py"]
+
+
+def test_committed_work_counts_without_a_reflog(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _git(repo, "config", "core.logAllRefUpdates", "false")
+    shutil.rmtree(repo / ".git" / "logs")
+    (repo / "plan.md").write_text("plan\n")
+    _git(repo, "add", "plan.md")
+    _git(repo, "commit", "-q", "-m", "plan")
+    _git(repo, "mv", "plan.md", ".living/plan.md")
+    baseline = sfc.build_snapshot(repo)
+    _git(repo, "commit", "-q", "-m", "the staged move")
+    (repo / "plan.md").write_text("new content\n")
+    _git(repo, "add", "plan.md")
+    _git(repo, "commit", "-q", "-m", "new plan")
+    (repo / "plan.md").unlink()
+
+    assert "plan.md" in _classes(repo, baseline, tmp_path)["work"]
+
+
+def test_a_move_staged_before_the_session_brings_nothing_into_scope(
+    tmp_path: Path,
+) -> None:
+    repo = _repo(tmp_path)
+    (repo / "other" / "work.py").write_text("x = 1\n")
+    _git(repo, "add", "other/work.py")
+    _git(repo, "commit", "-q", "-m", "other work")
+    _git(repo, "rm", "-q", "sub/work.py")
+    _git(repo, "mv", "other/work.py", "sub/work.py")
+    baseline = sfc.build_snapshot(repo, [str(repo / "sub")])
+    (repo / "other" / "work.py").write_text("x = 'a sibling recreated it'\n")
+
+    assert _cli(repo, baseline, tmp_path, "--classes", scope=("sub",)) == [
+        "baseline\tstale"]
 
 
 def test_a_siblings_edit_of_a_pre_staged_move_makes_the_baseline_stale(
