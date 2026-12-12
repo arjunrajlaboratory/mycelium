@@ -957,7 +957,10 @@ Follow `docs/release-process.md`. Lessons from past releases:
   checkout. Delete any `.pytest_cache` left by earlier test runs in that clone.
   The gate is fail-fast and a flake costs a full rerun: check machine load
   (`uptime`) before starting, since subprocess timeouts under heavy load have
-  failed it.
+  failed it. Run it with `PYTHONDONTWRITEBYTECODE` unset (`env -u
+  PYTHONDONTWRITEBYTECODE python3 tools/release_gate.py ...`): some agent
+  shells export it, and the claim-check runner's stale-`.pyc` tests then fail
+  because pytest writes no assertion-rewrite bytecode.
 - **Tag explicitly by SHA**, annotated, from the clean clone:
   `git tag -a mycelium--vX.Y.Z -m "Mycelium X.Y.Z" <sha>` after `git fetch`.
   A bare `git tag` tags whatever the local checkout happens to be on. Tags are
