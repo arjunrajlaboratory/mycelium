@@ -1518,6 +1518,23 @@ both ends, each for what it is. Notes count toward a session only where
 its Stop would read them as reflection; any other notes change is reported
 only so the baseline can move past it.
 
+Three further rules follow from the same separation, each found by review
+after the classifier existed:
+
+- *What counts for the session* and *whether the baseline is still the tree*
+  are separate answers. Stop derived the second from the first (its file
+  count), so after a turn in which only a sibling's files changed it carried
+  a stale baseline, and a later turn was charged for the sibling's work or
+  excused for its own. The comparison returns `baseline_stale` on its own
+  (`baseline<TAB>stale`), and it is set by any difference, also outside the
+  session's scope.
+- The labels must survive the transport. Labelled lines split on newlines
+  turned a file named `$'\nhello.py'` into an unlabelled line that every
+  reader skipped. One path is one line (`path_class.encode_line`).
+- git records a move at its new path only. The old path has to be compared
+  on its own, between the two snapshots (gone or in place), not read off
+  whichever entry happens to sit at the new path.
+
 **Regression evidence:** Run the classifier's corpus
 (`testdata/corpora/path_class.classify.jsonl`) through every remaining fast
 copy of the rule (the byte filters of the untracked listing). A test scans
@@ -1526,4 +1543,7 @@ a staged move into notes still blocks; a move out of a sibling's notes does
 not block a scoped session; an idle scoped session beside a sibling's notes
 edit leaves no log, registry row or handoff; and on a case-insensitive
 volume with root notes tracked as `.Living`, a note written through the
-edit tool satisfies Stop on the first try.
+edit tool satisfies Stop on the first try. After an idle scoped Stop beside
+a sibling's change, read the carried baseline and assert the change is in
+it; a second Stop refreshes the baseline by another route and hides the
+defect. Create files named with a newline, a tab and a backslash.

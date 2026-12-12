@@ -655,6 +655,12 @@ def test_a_move_out_of_a_siblings_notes_is_not_this_sessions_work(
     assert not _blocked(stop), stop.stdout
 
 
+def _carried_files(session: Session) -> dict:
+    """The changed files in the baseline the last Stop left for the next turn."""
+    carried = session.run_dir / "next-turn-baseline.json"
+    return json.loads(carried.read_text())["files"]
+
+
 def _log_names(repo: Path) -> list[str]:
     return sorted(p.name for p in (repo / ".living" / "log").iterdir())
 
@@ -684,7 +690,9 @@ def test_an_idle_session_is_not_credited_with_a_siblings_notes(
         assert "idle-session" not in registry.read_text()
         assert "other/.living" not in registry.read_text()
     assert not (session.run_dir / "active-session-log.tmp").exists()
-    # The sibling's note is still behind the next turn's baseline.
+    # The baseline this Stop carries is already past the sibling's note: a
+    # later Stop must not be what moves it there.
+    assert "other/.living/learnings.md" in _carried_files(session)
     assert not _blocked(session.stop())
     _shell_edit_blocks(session, repo)
 
@@ -785,3 +793,123 @@ def test_a_patch_with_work_and_capitalised_root_notes_satisfies_stop(tmp_path):
     _tracker_edit(session, work, repo / ".Living" / "learnings.md")
 
     assert not _blocked(session.stop())
+
+
+# --- the next baseline follows what was observed, not what was attributed ----
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+def test_an_idle_stop_carries_a_baseline_past_a_siblings_move(tmp_path, host, in_folder):
+    # Nothing here is this session's, so its file count is zero; the tree
+    # still differs from the baseline, and the next turn must start from now.
+    repo = _repo(tmp_path)
+    session = Session(repo, host, in_folder, "sub-session")
+    session.start()
+    _git(repo, "mv", "other/.living/decisions.md", "other/decisions.md")
+    assert session.stop().stdout == ""
+
+    _move(session, repo)
+    stop = session.stop()
+
+    assert not _blocked(stop), stop.stdout
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+@pytest.mark.parametrize("with_note", [True, False])
+def test_an_idle_stop_carries_a_baseline_past_a_siblings_work(
+    tmp_path, host, in_folder, with_note
+):
+    repo = _repo(tmp_path)
+    session = Session(repo, host, in_folder, "sub-session")
+    session.start()
+    if with_note:
+        _note(repo / "other" / ".living", "a sibling session's lesson")
+    (repo / "other" / "analysis.py").write_text("a = 1\n")
+    assert session.stop().stdout == ""
+    assert "other/analysis.py" in _carried_files(session)
+
+    # The scope drops; deleting the sibling's file is now this session's work.
+    _move(session, repo / "other")
+    (repo / "other" / "analysis.py").unlink()
+    stop = session.stop()
+
+    assert _blocked(stop), stop.stdout
+    assert "analysis.py" in json.loads(stop.stdout)["reason"]
+
+
+@pytest.mark.parametrize("name", ["\nhello.py", "tab\tname.py", "back\\slash.py"])
+def test_a_shell_made_file_with_an_awkward_name_still_owes_a_reflection(tmp_path, name):
+    repo, session = _scoped_session(tmp_path, "claude", True, "root")
+    session.start()
+    assert not _blocked(session.stop())
+
+    (repo / name).write_text("print('hello')\n")
+    stop = session.stop()
+
+    assert _blocked(stop), stop.stdout
+    reason = json.loads(stop.stdout)["reason"]
+    assert "1 files changed" in reason, reason
+    assert name.strip().split("\t")[-1].split("\\")[-1] in reason
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+def test_a_runtime_file_under_findings_is_no_reflection(tmp_path, host, in_folder):
+    repo, session = _scoped_session(tmp_path, host, in_folder, "root")
+    (repo / "work.py").write_text("x = 0\n")
+    session.start()
+    session.edit()
+    scratch = repo / ".living" / "findings" / ".codex"
+    scratch.mkdir(parents=True)
+    (scratch / "local.json").write_text("{}\n")
+
+    assert _blocked(session.stop())
+
+
+def test_the_mtime_fallback_reads_the_same_reflection_files(tmp_path):
+    # A baseline from before content fingerprints falls back to file times.
+    repo = _repo(tmp_path)
+    old = tmp_path / "old-baseline.json"
+    old.write_text("{}")
+    script = (
+        f'source "{HOOKS_DIR}/mycelium-hook-lib.sh"; '
+        f'mycelium_living_changed "{repo}" "{old}" '
+        f'"{HOOKS_DIR}/../scripts/session_file_changes.py" 0'
+    )
+
+    def changed() -> bool:
+        return subprocess.run(["/bin/bash", "-c", script], cwd=repo).returncode == 0
+
+    assert changed()  # the three knowledge files are newer than time zero
+    for name in ("learnings.md", "decisions.md", "conventions.md"):
+        os.utime(repo / ".living" / name, (0, 0))
+    assert not changed()
+    scratch = repo / ".living" / "findings" / ".codex"
+    scratch.mkdir(parents=True)
+    (scratch / "local.json").write_text("{}\n")
+    assert not changed()
+    (repo / ".living" / "findings" / "result.md").write_text("# finding\n")
+    assert changed()
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+def test_a_read_of_notes_in_any_spelling_is_logged(tmp_path, host, in_folder):
+    repo = _repo(tmp_path)
+    session = Session(repo, host, in_folder, "sub-session")
+    session.start()
+    capital = repo / "sub" / ".Living"
+    capital.mkdir(exist_ok=True)
+    (capital / "decisions.md").write_text("# decisions\n")
+    (repo / "sub" / ".living-notes.md").write_text("not notes\n")
+
+    for path in (capital / "decisions.md", repo / "sub" / ".living-notes.md",
+                 repo / "sub" / "work.py"):
+        result = session.run(
+            "mycelium-read-tracker.sh",
+            {"tool_name": "Read", "hook_event_name": "PostToolUse",
+             "tool_input": {"file_path": str(path)}},
+        )
+        assert result.returncode == 0, result.stderr
+
+    log = session.run_dir / "mycelium-read-access.log"
+    assert [line.split(" ", 1)[1] for line in log.read_text().splitlines()] == [
+        ".living/decisions.md"]

@@ -418,6 +418,17 @@ hook, filesystem, or lifecycle boundaries.
       notes path never puts the other end of a move into a session's scope.
       Notes count toward a session's file list only where its Stop reads them
       as reflection; other notes changes only refresh a baseline.
+- [ ] The next turn's baseline is refreshed whenever the comparison saw any
+      difference from the current one (`baseline_stale`), including changes
+      that are no part of the session. It is never inferred from the
+      session's file count.
+- [ ] Paths cross from Python to shell one per line in a reversible form
+      (`path_class.encode_line`); a newline, tab or backslash in a file name
+      neither drops the path nor splits it.
+- [ ] The old path of a move is compared on its own across both snapshots: a
+      move onto identical bytes still deletes its source, a move already
+      staged at the baseline is not charged again, and undoing one is a
+      change.
 - [ ] Pre-existing dirty and untracked files use a content identity, so a
       same-size rewrite whose mtime is restored still counts as session work.
 - [ ] Session accounting reads a bounded amount of work-tree content:

@@ -87,8 +87,12 @@ def _classes(repo: Path, baseline: dict, tmp_path: Path,
     found: dict[str, list[str]] = {"work": [], "notes": [], "other-notes": []}
     for line in _cli(repo, baseline, tmp_path, "--classes", *extra, scope=scope):
         label, _, path = line.partition("\t")
-        found[label].append(path)
+        if label != "baseline":
+            found[label].append(path)
     return found
+
+
+_classes_only = _classes
 
 
 # --- the classifier itself -------------------------------------------------
@@ -209,6 +213,141 @@ def test_a_move_staged_before_the_session_is_not_its_deletion(tmp_path: Path) ->
     assert found["notes"] == ["sub/.living/analysis-plan.md"]
 
 
+def test_a_move_onto_identical_untracked_notes_is_still_a_deletion(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    (repo / "sub" / ".living" / "work.py").write_text("x = 0\n")
+    baseline = sfc.build_snapshot(repo)
+    _git(repo, "mv", "-f", "sub/work.py", "sub/.living/work.py")
+
+    assert _classes(repo, baseline, tmp_path)["work"] == ["sub/work.py"]
+
+
+def test_a_move_onto_an_identical_untracked_file_is_still_a_deletion(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    (repo / "sub" / "copy.py").write_text("x = 0\n")
+    baseline = sfc.build_snapshot(repo)
+    _git(repo, "mv", "-f", "sub/work.py", "sub/copy.py")
+
+    assert _classes(repo, baseline, tmp_path)["work"] == ["sub/work.py"]
+
+
+def test_reversing_a_move_staged_before_the_session_is_work(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _git(repo, "mv", "sub/work.py", "sub/moved.py")
+    baseline = sfc.build_snapshot(repo)
+    _git(repo, "mv", "sub/moved.py", "sub/work.py")
+
+    # One project file at another project path: one entry, as for any rename.
+    assert _classes(repo, baseline, tmp_path)["work"] == ["sub/moved.py"]
+
+
+def test_reversing_a_move_into_notes_staged_before_the_session_is_work(
+    tmp_path: Path,
+) -> None:
+    repo = _repo(tmp_path)
+    _git(repo, "mv", "analysis-plan.md", ".living/plan.md")
+    baseline = sfc.build_snapshot(repo)
+    _git(repo, "mv", ".living/plan.md", "analysis-plan.md")
+
+    found = _classes(repo, baseline, tmp_path)
+
+    # The file is back in the project; nothing else says so.
+    assert found["work"] == ["analysis-plan.md"]
+    assert found["notes"] == [".living/plan.md"]
+
+
+def test_moving_on_from_a_move_staged_before_the_session_is_no_new_deletion(
+    tmp_path: Path,
+) -> None:
+    repo = _repo(tmp_path)
+    _git(repo, "mv", "analysis-plan.md", ".living/draft.md")
+    baseline = sfc.build_snapshot(repo)
+    _git(repo, "mv", ".living/draft.md", ".living/plan.md")
+
+    found = _classes(repo, baseline, tmp_path)
+
+    assert found["work"] == []
+    assert found["notes"] == [".living/draft.md", ".living/plan.md"]
+
+
+def test_deleting_the_new_path_of_an_earlier_move_charges_only_that_path(
+    tmp_path: Path,
+) -> None:
+    repo = _repo(tmp_path)
+    _git(repo, "mv", "sub/work.py", "sub/moved.py")
+    baseline = sfc.build_snapshot(repo)
+    _git(repo, "rm", "-q", "-f", "sub/moved.py")
+
+    assert _classes(repo, baseline, tmp_path)["work"] == ["sub/moved.py"]
+
+
+# --- labelled output survives any file name ---------------------------------
+
+
+@pytest.mark.parametrize("name", ["\nhello.py", "tab\tname.py", "back\\slash.py",
+                                  "a\\nb.py", "cr\rname.py", "plain.py"])
+def test_labelled_output_is_one_reversible_line_per_path(tmp_path: Path, name: str) -> None:
+    repo = _repo(tmp_path)
+    baseline = sfc.build_snapshot(repo)
+    (repo / name).write_text("x\n")
+
+    lines = _cli(repo, baseline, tmp_path, "--classes")
+
+    assert [line.partition("\t")[0] for line in lines] == ["work", "baseline"]
+    assert path_class.decode_line(lines[0].partition("\t")[2]) == name
+    assert path_class.decode_line(path_class.encode_line(name)) == name
+    assert "\n" not in path_class.encode_line(name)
+
+
+# --- the baseline signal ----------------------------------------------------
+
+
+def _stale(repo: Path, baseline: dict, tmp_path: Path, scope: tuple[str, ...] = ()) -> bool:
+    lines = _cli(repo, baseline, tmp_path, "--classes", scope=scope)
+    return "baseline\tstale" in lines
+
+
+def test_nothing_changed_leaves_the_baseline_exact(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    baseline = sfc.build_snapshot(repo, [str(repo / "sub")])
+    assert _cli(repo, baseline, tmp_path, "--classes", scope=("sub",)) == []
+
+
+@pytest.mark.parametrize("change", ["work", "notes", "other-notes", "sibling-work",
+                                    "sibling-commit"])
+def test_any_observed_change_asks_for_a_fresh_baseline(tmp_path: Path, change: str) -> None:
+    repo = _repo(tmp_path)
+    baseline = sfc.build_snapshot(repo, [str(repo / "sub")])
+    if change == "work":
+        (repo / "sub" / "work.py").write_text("x = 1\n")
+    elif change == "notes":
+        _append(repo / "sub" / ".living" / "learnings.md")
+    elif change == "other-notes":
+        _append(repo / "other" / ".living" / "learnings.md")
+    else:
+        (repo / "other" / "analysis.py").write_text("a = 1\n")
+        if change == "sibling-commit":
+            _git(repo, "add", "other/analysis.py")
+            _git(repo, "commit", "-q", "-m", "sibling")
+
+    assert _stale(repo, baseline, tmp_path, ("sub",))
+    if change.startswith("sibling"):
+        # Seen, but no part of this session.
+        assert _classes_only(repo, baseline, tmp_path, ("sub",)) == {
+            "work": [], "notes": [], "other-notes": []}
+
+
+def test_a_runtime_file_under_findings_is_not_a_reflection_file(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    baseline = sfc.build_snapshot(repo)
+    scratch = repo / ".living" / "findings" / ".codex"
+    scratch.mkdir(parents=True)
+    (scratch / "local.json").write_text("{}\n")
+    assert sfc.living_changed(repo, baseline) is False
+    (repo / ".living" / "findings" / "result.md").write_text("# finding\n")
+    assert sfc.living_changed(repo, baseline) is True
+
+
 # --- only notes this session's Stop reads are attributed to it --------------
 
 
@@ -279,7 +418,10 @@ _OWN_RULES = re.compile(
     r"|\\\.living/"                               # a regular expression on the folder
 )
 _ACCOUNTING_HOOKS = ("mycelium-stop-check.sh", "mycelium-activity-tracker.sh",
-                     "mycelium-hook-lib.sh")
+                     "mycelium-hook-lib.sh", "mycelium-read-tracker.sh")
+# A cheap test that only skips paths which cannot be notes, before the
+# classifier is asked, carries this word on its line.
+_PREFILTER = "path_class decides"
 
 
 @pytest.mark.parametrize("hook", _ACCOUNTING_HOOKS)
@@ -287,10 +429,37 @@ def test_accounting_hooks_do_not_classify_paths_themselves(hook: str) -> None:
     offenders = []
     for number, line in enumerate((HOOKS / hook).read_text().splitlines(), 1):
         code = line.split("#", 1)[0] if line.lstrip().startswith("#") else line
-        if _OWN_RULES.search(code):
+        if _OWN_RULES.search(code) and _PREFILTER not in line:
             offenders.append(f"{hook}:{number}: {line.strip()}")
     assert not offenders, (
         "these lines decide notes/runtime/project with their own pattern; "
         "use path_class.py (collect --classes, mycelium_classify_paths):\n"
         + "\n".join(offenders)
     )
+
+
+def test_the_hooks_do_not_list_the_reflection_files_themselves() -> None:
+    listing = re.compile(r"learnings\.md[\"',) ]+\s*[\"']decisions\.md")
+    for hook in _ACCOUNTING_HOOKS:
+        assert not listing.search((HOOKS / hook).read_text()), hook
+    source = (SCRIPTS / "session_file_changes.py").read_text()
+    assert not listing.search(source)
+
+
+def test_antigravity_credit_always_asks_the_classifier(tmp_path: Path) -> None:
+    import antigravity_hooks as ag
+
+    for relative in ("sub/.living/notes.md", "sub/.Living/notes.md", ".claude/x.json",
+                     "sub/.codex/x.json", ".agents/x.json", ".living/learnings.md",
+                     "pkg/node_modules/x.js"):
+        assert not ag.earns_activity(tmp_path, Path(relative)), relative
+    assert ag.earns_activity(tmp_path, Path("sub/work.py"))
+    # Every credit decision goes through earns_activity; protected_part is
+    # called only there and by the command observer's own rule.
+    source = (SCRIPTS / "antigravity_hooks.py").read_text()
+    callers = re.findall(r"^def (\w+)\(.*?(?=^def |\Z)", source, flags=re.M | re.S)
+    using = []
+    for match in re.finditer(r"^def (\w+)\(.*?(?=^def |\Z)", source, flags=re.M | re.S):
+        if "protected_part(" in match.group(0) and match.group(1) != "protected_part":
+            using.append(match.group(1))
+    assert callers and sorted(using) == ["earns_activity", "edit_unobserved"], using

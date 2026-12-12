@@ -37,9 +37,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     root's notes, the notes folders on the session's path, and notes inside
     its scope); a session with no scope still counts every notes folder, as
     before. Any other notes change only moves the next turn's baseline.
+  - A file created by a shell command with a line break in its name was
+    accepted without a reflection.
+  - A file under `.living/findings/` that sits in a host's runtime folder
+    (`.living/findings/.codex/local.json`) counted as the reflection for a
+    project edit. It no longer does.
+  - Moving a tracked file over an untracked copy with the same content
+    (`git mv -f`) was accepted without a reflection, and so was undoing a
+    move into notes that had been staged before the session. A move staged
+    before the session and then moved on again was charged a second time.
+    The old path of a move is now compared on its own between the session's
+    start and now.
+  - After a turn in which only another session's files changed, Stop kept the
+    old baseline for the next turn, so those changes could later be charged
+    to this session, or hide its own. Stop now takes a fresh baseline
+    whenever the comparison saw any difference, whoever made it.
+  - The read tracker logs a read of notes in any spelling of the folder.
   `session_file_changes.py collect` keeps its output; the new `--classes`
-  flag prefixes each path with `work`, `notes` or `other-notes`. In its plain
-  output a staged move into notes now lists the old path too.
+  flag prefixes each path with `work`, `notes` or `other-notes`, writes a
+  line break or backslash in a name as `\n`, `\r` or `\\`, and ends with
+  `baseline` and `stale` when anything differs from the baseline. In its
+  plain output a staged move into notes now lists the old path too.
 - **A session in a subproject no longer answers for the rest of the
   repository.** When a session starts inside a folder that keeps its own
   `.living/` (one project in a repository that holds several), Stop now counts

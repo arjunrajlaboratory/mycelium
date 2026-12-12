@@ -679,6 +679,9 @@ mycelium_release_note_cache_lock() {
 # stays in the file until an accepting Stop has reported it. Anything a hook
 # appends while this Stop runs is caught by the acceptance checks below.
 SESSION_CHANGES_KNOWN=0
+# 1 when the comparison saw anything differ from the baseline, whether or not
+# it counts for this session; see mycelium__baseline_still_exact.
+BASELINE_STALE=0
 COLLECT_FAILED=0
 # Work a post-tool hook could not record (it timed out on the session lock)
 # is of unknown extent. Stop takes that evidence once; this marker keeps the
@@ -869,12 +872,16 @@ mycelium__carry_is_scoped() {
 }
 
 # The transaction's baseline may be carried as it is only when this Stop's
-# comparison found no changed file at all. A turn with no project work can
-# still have changed a note (a .living/ entry written with no hook): carrying
-# the baseline from before it would let that note differ from the next
-# turn's baseline and count as the reflection that turn's work owes.
+# comparison found nothing changed at all. That is the comparison's own
+# answer (BASELINE_STALE), not this session's file count: a turn with no
+# project work can still have changed a note (a .living/ entry written with
+# no hook), and a sibling session's notes or work are no part of this
+# session's count yet differ from the baseline all the same. Carrying the
+# baseline from before any of them would charge them to a later turn, or let
+# a note count as the reflection that turn's work owes.
 mycelium__baseline_still_exact() {
-  [[ "$TURN_HAD_WORK" == 0 && "${FILES_CHANGED:-}" =~ ^0+$ ]]
+  [[ "$TURN_HAD_WORK" == 0 && "${FILES_CHANGED:-}" =~ ^0+$ \
+    && "${BASELINE_STALE:-0}" == 0 ]]
 }
 
 # Take the successor snapshot of a turn in which anything changed before any
@@ -1388,6 +1395,10 @@ if [[ "$ACTIVE_MARKER_VALID" == true ]]; then
       PROJECT_CHANGED_FILES=$(mycelium_changes_of work <<<"$_CLASSIFIED_CHANGES")
       SESSION_CHANGED_FILES=$(mycelium_changes_of work notes <<<"$_CLASSIFIED_CHANGES" \
         | LC_ALL=C sort -u)
+      if [ "$COLLECT_FAILED" -eq 1 ] \
+        || [ -n "$(mycelium_changes_of baseline <<<"$_CLASSIFIED_CHANGES")" ]; then
+        BASELINE_STALE=1
+      fi
     else
       # Compatibility fallback for an incomplete/older installation.
       SESSION_CHANGED_FILES=$(
@@ -1507,6 +1518,12 @@ if [[ "$ACTIVE_MARKER_VALID" == true ]]; then
       && [ "$FILES_CHANGED" -eq 0 ] \
       && [ "$COLLECT_FAILED" -eq 0 ] \
       && [ "$LINEAGE_EVENT_COUNT" -eq 0 ]; then
+      # Nothing here is this session's, but the tree may still have moved on
+      # (BASELINE_STALE): take the next turn's baseline before any state goes.
+      if ! mycelium_prepare_carried_baseline; then
+        mycelium_block_for_carried_baseline
+        exit 0
+      fi
       rm -f "$LOG_PATH"
       rm -f "$ACTIVE_LOG_FILE"
       rm -f "$ACTIVE_OWNER_FILE"

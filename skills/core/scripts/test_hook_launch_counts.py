@@ -37,8 +37,10 @@ EXPECTED = {
     "post-action (analysis)": (4, 1),
     # payload preload, state runner, lineage event extractor.
     "data tracker": (3, 1),
-    # payload preload, state runner.
-    "read tracker": (2, 1),
+    # payload preload, state runner, and the path classifier (path_class.py),
+    # asked only about a path that may lie in a notes folder; any other read
+    # stops at the preload.
+    "read tracker": (3, 1),
     # payload preload, analysis detector; not analysis, so no state at all.
     "post-action (not analysis)": (2, 0),
     # Stop preload and state runner, the lineage phase's own preload and state

@@ -1381,11 +1381,41 @@ def _fingerprint_candidates(
     repo_root: Path, candidates: Iterable[Path]
 ) -> dict[str, dict[str, Any]]:
     state: dict[str, dict[str, Any]] = {}
-    for path in candidates:
+    for relative, path in _reflection_paths(repo_root, candidates):
         fingerprint = _content_fingerprint(path)
         if fingerprint is not None:
-            state[path.relative_to(repo_root).as_posix()] = fingerprint
+            state[relative] = fingerprint
     return state
+
+
+def _reflection_paths(
+    repo_root: Path, candidates: Iterable[Path]
+) -> Iterable[tuple[str, Path]]:
+    """The candidates that are notes, each with its repository-relative path.
+
+    Walking ``findings/`` can reach what is not notes at all: a host's
+    runtime folder there (``findings/.codex/``) is no reflection.
+    """
+    for path in candidates:
+        relative = path.relative_to(repo_root).as_posix()
+        if path_class.classify(relative) != path_class.RUNTIME:
+            yield relative, path
+
+
+def living_touched_since(repo_root: Path, since_ts: int) -> bool:
+    """True when a root reflection file was modified after ``since_ts`` seconds.
+
+    For a baseline from before content fingerprints (``living_changed``
+    returns None). Nanosecond times avoid a same-second false negative.
+    """
+    threshold_ns = since_ts * 1_000_000_000
+    for _, path in _reflection_paths(repo_root, _living_candidates(repo_root / ".living")):
+        try:
+            if path.is_file() and path.stat().st_mtime_ns > threshold_ns:
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def read_living_state(repo_root: Path) -> dict[str, dict[str, Any]]:
@@ -1907,11 +1937,18 @@ class SessionChanges:
     baseline recorded), or touched by its own tools. ``other_notes``: notes
     anywhere else. They are no part of this session, and are reported only so
     a caller can move its baseline past them. Runtime paths are in none.
+
+    ``baseline_stale`` is separate from all three: the tree or the history
+    differs from the baseline somewhere, in a listed path or in one that is
+    no part of this session (project work outside its scope). The next
+    turn's baseline must then be taken afresh; a caller must not decide that
+    from the lists, which say only what counts for this session.
     """
 
     work: list[str]
     notes: list[str]
     other_notes: list[str]
+    baseline_stale: bool = False
 
     def all_paths(self) -> list[str]:
         return sorted({*self.work, *self.notes, *self.other_notes})
@@ -1995,9 +2032,12 @@ def collect_session_changes(
         if baseline is not None
         else None
     )
+    # Changed paths that are no part of this session. They are never listed;
+    # they only say the baseline is no longer the tree (``baseline_stale``).
+    outside: set[str] = set()
     try:
         _collect_worktree_changes(
-            repo_root, baseline, comparator, changed, start_ts, scope_roots
+            repo_root, baseline, comparator, changed, start_ts, scope_roots, outside
         )
     except GitFailed as exc:
         if failures is None:
@@ -2016,6 +2056,7 @@ def collect_session_changes(
         baseline_files = baseline.get("files", {}) if baseline else {}
         if not isinstance(baseline_files, dict):
             baseline_files = {}
+        outside.update(path for path in committed if not _seen(path, scope_roots))
         changed.update(
             path
             for path in committed
@@ -2038,11 +2079,15 @@ def collect_session_changes(
     work: list[str] = []
     notes: list[str] = []
     other_notes: list[str] = []
-    for path in sorted(changed):
+    stale = False
+    for path in sorted(changed | outside):
         kind = path_class.classify(path)
         if not path or kind == path_class.RUNTIME:
             continue
         if _excluded(path, kind == path_class.NOTES, excludes, exclude_prefixes):
+            continue
+        stale = True
+        if path not in changed:
             continue
         if kind == path_class.PROJECT:
             work.append(path)
@@ -2057,42 +2102,91 @@ def collect_session_changes(
             notes.append(path)
         else:
             other_notes.append(path)
-    return SessionChanges(work, notes, other_notes)
+    return SessionChanges(work, notes, other_notes, stale)
 
 
-def _report_change(
-    changed: set[str], path: str, before: Any, after: Any, in_scope: bool
-) -> None:
-    """Add a changed worktree entry to ``changed``, by each end of a move.
+def _report_change(changed: set[str], path: str, in_scope: bool) -> None:
+    """Add a changed worktree entry's own path to ``changed``.
 
-    ``in_scope`` says the entry lies in the session's scope by either of its
-    paths. A notes path is always reported. A project path is reported only
-    in scope: the entry's own path, and the path a file was renamed from when
-    its new path is not project work (moved into notes, the old path is a
-    project deletion; two project paths stay one entry, as before). A rename
-    the baseline already held is not this session's deletion.
+    ``in_scope`` says the entry lies in the session's scope by either end of
+    a move. A notes path is always reported, a project path only in scope.
+    The path a file was moved from is judged on its own, afterwards
+    (``_report_move_sources``).
     """
-    moved_from = None
-    if (
-        isinstance(after, dict)
-        and "R" in str(after.get("status", ""))
-        and isinstance(after.get("previous_path"), str)
-        and not (isinstance(before, dict) and before.get("previous_path") == after["previous_path"])
+    if _is_notes_path(path) or (
+        in_scope and path_class.classify(path) == path_class.PROJECT
     ):
-        moved_from = after["previous_path"]
-    path_is_project = path_class.classify(path) == path_class.PROJECT
-    if _is_notes_path(path) or (path_is_project and in_scope):
         changed.add(path)
-    if moved_from is None:
-        return
-    if _is_notes_path(moved_from):
-        changed.add(moved_from)
-    elif (
-        in_scope
-        and not path_is_project
-        and path_class.classify(moved_from) == path_class.PROJECT
-    ):
-        changed.add(moved_from)
+
+
+def _moves(files: Any) -> dict[str, str]:
+    """The renames one worktree state records, as old path to new path."""
+    moves: dict[str, str] = {}
+    if not isinstance(files, dict):
+        return moves
+    for path, entry in files.items():
+        if (
+            isinstance(entry, dict)
+            and "R" in str(entry.get("status", ""))
+            and isinstance(entry.get("previous_path"), str)
+        ):
+            moves[entry["previous_path"]] = path
+    return moves
+
+
+def _is_deletion(entry: Any) -> bool:
+    return isinstance(entry, dict) and "D" in str(entry.get("status", ""))
+
+
+def _gone(files: Any, moves: dict[str, str]) -> set[str]:
+    """Paths one worktree state records as no longer there: moved away or deleted."""
+    gone = set(moves)
+    if isinstance(files, dict):
+        gone.update(path for path, entry in files.items() if _is_deletion(entry))
+    return gone
+
+
+def _report_move_sources(
+    changed: set[str],
+    outside: set[str],
+    baseline_files: Any,
+    current: dict[str, dict[str, Any]],
+    scope_roots: tuple[str, ...],
+) -> None:
+    """Judge the path each move left, independently of the path it reached.
+
+    git records a move at its new path only, so the old path has no entry of
+    its own to compare. Its state is read from both snapshots instead: gone
+    (the source of a move, or a recorded deletion) or in place. A path gone
+    now and in place at the baseline was deleted by the move; a path that was
+    a move's source at the baseline and is in place again was restored. A
+    path gone in both is no change, whatever became of the file it turned
+    into. The move is in scope when either end is; a notes source is always
+    reported. One project file moved to another project path stays one
+    entry, the new path, as long as that path is itself reported.
+    """
+    moves_before = _moves(baseline_files)
+    moves_after = _moves(current)
+    gone_before = _gone(baseline_files, moves_before)
+    gone_after = _gone(current, moves_after)
+    candidates = [
+        (source, dest) for source, dest in moves_after.items() if source not in gone_before
+    ] + [
+        (source, dest)
+        for source, dest in moves_before.items()
+        # Still gone, or back with an entry of its own that was compared.
+        if source not in gone_after and source not in current
+    ]
+    for source, dest in candidates:
+        kind = path_class.classify(source)
+        if kind == path_class.NOTES:
+            changed.add(source)
+        elif kind != path_class.PROJECT:
+            continue
+        elif not (_in_scope(source, scope_roots) or _in_scope(dest, scope_roots)):
+            outside.add(source)
+        elif not (dest in changed and path_class.classify(dest) == path_class.PROJECT):
+            changed.add(source)
 
 
 def _collect_worktree_changes(
@@ -2102,14 +2196,20 @@ def _collect_worktree_changes(
     changed: set[str],
     start_ts: int | None = None,
     scope_roots: tuple[str, ...] = (),
+    outside: set[str] | None = None,
 ) -> None:
     """Add the worktree's session-local changes (against the baseline) to ``changed``.
 
     Project changes count in ``scope_roots`` (everywhere when it is empty)
     and notes changes everywhere (``_seen``). A move counts by both of its
     paths: it is in scope when either lies in the scope, and each path is
-    then reported for what it is (``_report_change``).
+    then reported for what it is (``_report_change`` for the new path,
+    ``_report_move_sources`` for the old). A path that differs from the
+    baseline but is no part of this session goes to ``outside``, judged by
+    its metadata alone.
     """
+    if outside is None:
+        outside = set()
     if baseline is not None:
         baseline_files = baseline.get("files", {})
         raw_overflow = baseline.get("overflow_dirs")
@@ -2126,6 +2226,14 @@ def _collect_worktree_changes(
         notes_roots = tuple(_baseline_nested_roots(baseline)) if baseline else ()
         disappeared_overflow = set(baseline_overflow) - set(current_overflow)
         new_overflow = set(current_overflow) - set(baseline_overflow)
+        outside.update(
+            d for d in disappeared_overflow
+            if not _overflow_in_scope(d, baseline_overflow[d], scope_roots, notes_roots)
+        )
+        outside.update(
+            d for d in new_overflow
+            if not _overflow_in_scope(d, current_overflow[d], scope_roots, notes_roots)
+        )
         changed.update(
             d for d in disappeared_overflow
             if _overflow_in_scope(d, baseline_overflow[d], scope_roots, notes_roots)
@@ -2149,10 +2257,16 @@ def _collect_worktree_changes(
                     # counts a path inside a ``.living/`` folder as work), so
                     # the turn is still seen and its baseline moves on.
                     changed.add(f"{shared_overflow.rstrip('/')}/{path_class.NOTES_DIR}/")
+            elif _overflow_change(
+                baseline_overflow[shared_overflow], current_overflow[shared_overflow]
+            ):
+                outside.add(shared_overflow)
         if comparator is None:
             comparator = _ContentComparator(repo_root, baseline, start_ts, None)
         must_verify: list[tuple[str, bool]] = []
         may_verify: list[tuple[tuple[int, int], str, bool]] = []
+        moves_before = _moves(baseline_files)
+        moves_after = _moves(current)
         for path in sorted(set(current) | set(baseline_files)):
             before = baseline_files.get(path)
             after = current.get(path)
@@ -2162,7 +2276,16 @@ def _collect_worktree_changes(
                 if isinstance(entry, dict) and isinstance(entry.get("previous_path"), str)
             ]
             in_scope = any(_in_scope(end, scope_roots) for end in ends)
+            if (before is None and _is_deletion(after) and path in moves_before) or (
+                after is None and _is_deletion(before) and path in moves_after
+            ):
+                # Gone at the baseline and gone now: a move's old path that
+                # became a recorded deletion, or the reverse.
+                continue
             if not in_scope and not any(_is_notes_path(end) for end in ends):
+                # No part of this session. Metadata says whether it moved on.
+                if comparator.classify(before, after) in (_CHANGED, _MUST_VERIFY):
+                    outside.add(path)
                 continue
             if (
                 before is None
@@ -2187,7 +2310,7 @@ def _collect_worktree_changes(
                 # Committed, staged or added with the same bytes: no change.
                 continue
             if decision == _CHANGED:
-                _report_change(changed, path, before, after, in_scope)
+                _report_change(changed, path, in_scope)
             elif decision == _MUST_VERIFY:
                 must_verify.append((path, in_scope))
             elif decision == _MAY_VERIFY:
@@ -2196,27 +2319,20 @@ def _collect_worktree_changes(
             if comparator.content_differs(
                 path, baseline_files[path], current[path], required=True
             ):
-                _report_change(
-                    changed, path, baseline_files[path], current[path], in_scope
-                )
+                _report_change(changed, path, in_scope)
         for _, path, in_scope in sorted(may_verify):
             if comparator.content_differs(
                 path, baseline_files[path], current[path], required=False
             ):
-                _report_change(
-                    changed, path, baseline_files[path], current[path], in_scope
-                )
+                _report_change(changed, path, in_scope)
+        _report_move_sources(changed, outside, baseline_files, current, scope_roots)
     elif start_ts is not None:
         current, current_overflow = read_worktree_state_bounded(repo_root)
         threshold_ns = start_ts * 1_000_000_000
         for path, entry in (*current.items(), *current_overflow.items()):
             stat = entry.get("stat")
-            if (
-                isinstance(stat, dict)
-                and int(stat.get("mtime_ns", 0)) > threshold_ns
-                and _seen(path, scope_roots)
-            ):
-                changed.add(path)
+            if isinstance(stat, dict) and int(stat.get("mtime_ns", 0)) > threshold_ns:
+                (changed if _seen(path, scope_roots) else outside).add(path)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -2266,7 +2382,9 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "print each path after its class and a tab: 'work' (project paths), "
             "'notes' (notes that count for this session) or 'other-notes' "
-            "(notes elsewhere, for refreshing a baseline only); see SessionChanges"
+            "(notes elsewhere); then 'baseline' and 'stale' when anything at all "
+            "differs from the baseline. One line per path, whatever its name: "
+            "see path_class.encode_line and SessionChanges"
         ),
     )
     collect_parser.add_argument(
@@ -2278,6 +2396,11 @@ def _build_parser() -> argparse.ArgumentParser:
     living_parser = subparsers.add_parser("living-changed")
     living_parser.add_argument("--repo-root", type=Path, required=True)
     living_parser.add_argument("--baseline", type=Path, required=True)
+
+    # Exits 0 when a root reflection file is newer than --since, else 1.
+    touched_parser = subparsers.add_parser("living-touched-since")
+    touched_parser.add_argument("--repo-root", type=Path, required=True)
+    touched_parser.add_argument("--since", type=int, required=True)
 
     # Prints the subproject notes roots a baseline recorded, one per line
     # (none when absent or malformed), so a shell caller can tell a notes
@@ -2305,6 +2428,9 @@ def main() -> int:
                 if "\n" not in root:
                     print(root)
         return 0
+
+    if args.command == "living-touched-since":
+        return 0 if living_touched_since(repo_root, args.since) else 1
 
     if args.command == "living-changed":
         changed = living_changed(repo_root, load_snapshot(args.baseline))
@@ -2346,7 +2472,9 @@ def main() -> int:
             ("other-notes", changes.other_notes),
         ):
             for path in paths:
-                print(f"{label}\t{path}")
+                print(f"{label}\t{path_class.encode_line(path)}")
+        if changes.baseline_stale:
+            print("baseline\tstale")
     else:
         for path in changes.all_paths():
             print(path)

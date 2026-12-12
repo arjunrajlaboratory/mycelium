@@ -1510,31 +1510,13 @@ mycelium_living_changed() {
   fi
 
   # Rolling-upgrade fallback for sessions whose baseline predates content
-  # fingerprints. Nanosecond mtimes avoid the old same-second false negative,
-  # and every finding file is checked rather than only the directory mtime.
-  python3 - "$repo_root" "$reminder_ts" <<'PY' >/dev/null 2>&1
-import os
-import sys
-from pathlib import Path
-
-root = Path(sys.argv[1])
-try:
-    threshold_ns = int(sys.argv[2]) * 1_000_000_000
-except ValueError:
-    threshold_ns = 0
-living = root / ".living"
-paths = [living / name for name in ("learnings.md", "decisions.md", "conventions.md")]
-findings = living / "findings"
-if findings.is_dir() and not findings.is_symlink():
-    paths.extend(path for path in findings.rglob("*") if path.is_file())
-for path in paths:
-    try:
-        if path.stat().st_mtime_ns > threshold_ns:
-            raise SystemExit(0)
-    except OSError:
-        pass
-raise SystemExit(1)
-PY
+  # fingerprints: a reflection file modified since the reminder. The helper
+  # chooses the files, as it does for a fingerprinted baseline; without it
+  # nothing can be called reflection.
+  [[ -f "$helper" ]] || return 1
+  [[ "$reminder_ts" =~ ^[0-9]{1,18}$ ]] || reminder_ts=0
+  python3 "$helper" living-touched-since \
+    --repo-root "$repo_root" --since "$reminder_ts" >/dev/null 2>&1
 }
 
 # The post-action protocol is shown once per work cycle, on the cycle's first

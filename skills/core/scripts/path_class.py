@@ -102,6 +102,35 @@ def is_edit_work(path: str) -> bool:
     )
 
 
+_LINE_ESCAPES = {"\\": "\\\\", "\n": "\\n", "\r": "\\r"}
+_LINE_UNESCAPES = {"\\": "\\", "n": "\n", "r": "\r"}
+
+
+def encode_line(path: str) -> str:
+    """``path`` as one line of text: no line break survives, nothing is lost.
+
+    A file name may hold a newline. Callers that pass paths line by line (to
+    a shell hook, say) write this form: a backslash becomes ``\\\\``, a newline
+    ``\\n`` and a carriage return ``\\r``. Every other path is unchanged.
+    """
+    return "".join(_LINE_ESCAPES.get(char, char) for char in path)
+
+
+def decode_line(line: str) -> str:
+    """The path ``encode_line`` wrote; an unknown escape is kept as written."""
+    out: list[str] = []
+    index = 0
+    while index < len(line):
+        char = line[index]
+        if char == "\\" and index + 1 < len(line) and line[index + 1] in _LINE_UNESCAPES:
+            out.append(_LINE_UNESCAPES[line[index + 1]])
+            index += 2
+        else:
+            out.append(char)
+            index += 1
+    return "".join(out)
+
+
 def main() -> int:
     # Bytes in, bytes out: a path need not be valid UTF-8.
     for raw in sys.stdin.buffer.read().split(b"\n"):

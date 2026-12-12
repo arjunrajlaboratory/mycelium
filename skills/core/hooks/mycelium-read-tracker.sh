@@ -32,10 +32,13 @@ MYCELIUM_POST_TOOL_EVENT_KIND=read
     exit 0
   fi
 
-  # Only care about .living/ reads
-  if [[ "$FILE_PATH" != *"/.living/"* ]]; then
+  # Only reads of notes matter. Most reads are not, so skip the ones that
+  # cannot be, in any letter case, before asking the classifier below.
+  shopt -s nocasematch
+  if [[ "$FILE_PATH" != *".living/"* ]]; then  # a pre-filter only: path_class decides
     exit 0
   fi
+  shopt -u nocasematch
 
   # Find repo root — must be a git repo with .living/ present
   SESSION_CWD=$(mycelium_json_get 'cwd' INPUT)
@@ -47,10 +50,25 @@ MYCELIUM_POST_TOOL_EVENT_KIND=read
   mycelium_prepare_locked_post_tool_state "$REPO_ROOT" "$INPUT" || exit 0
   trap mycelium_release_session_lock EXIT
 
-  # Extract the relative .living/... portion of the path
-  # e.g. /Users/mst36/repo/.living/INDEX.md → .living/INDEX.md
-  RELATIVE_PATH="${FILE_PATH#*/.living/}"
-  RELATIVE_PATH=".living/${RELATIVE_PATH}"
+  # The path inside its notes folder, as scripts/path_class.py splits it
+  # (the rule every hook uses for what notes are), written under the usual
+  # folder name: <repo>/sub/.Living/INDEX.md is logged as .living/INDEX.md.
+  # Nothing is logged for a path the classifier does not call notes.
+  RELATIVE_PATH=$(python3 -c '
+import os, sys
+sys.path.insert(0, sys.argv[1])
+import path_class
+path = sys.argv[2]
+if not os.path.isabs(path):
+    path = os.path.join(sys.argv[4], path)
+relative = os.path.relpath(os.path.normpath(path), sys.argv[3]).replace(os.sep, "/")
+while relative.startswith("../"):
+    relative = relative[3:]
+location = path_class.notes_location(relative)
+if location is not None and location[2] and "\n" not in location[2]:
+    print(path_class.NOTES_DIR + "/" + location[2])
+' "$HERE/../scripts" "$FILE_PATH" "$REPO_ROOT" "$SESSION_CWD")
+  [[ -n "$RELATIVE_PATH" ]] || exit 0
 
   # ISO 8601 timestamp (seconds precision, local time with offset)
   TIMESTAMP=$(date +"%Y-%m-%dT%H:%M:%S")
