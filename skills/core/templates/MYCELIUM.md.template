@@ -84,13 +84,14 @@ No domain conventions installed yet. Install with mycelium's `install-convention
 - Use marimo for exploration (start from `$(cat .mycelium/plugin-root)/skills/core/templates/marimo-notebook-header.py`), Python scripts for reproducible pipelines
 - Every analysis must have a `run.sh` or `run.py` that reproduces final outputs
 - **Use the repository's workflow tool for kept results.** Once per session, before running analysis code, run `python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/setup_workflow.py" status` from the repository root. Exit 2 means the repository has not chosen between Snakemake, DVC, and neither: ask the user and follow the instructions it prints before you keep any result. With Snakemake or DVC, ask before the repository's first run through the tool, and have every kept result come from a declared step run through it, as `$(cat .mycelium/plugin-root)/skills/core/references/workflow-guide.md` describes
+- **On Claude Code, check the Claude Science core plugin.** If anything in the session is named `claude-science` (a skill, agent type, tool or MCP server), or you cannot tell, then once per session, before running analysis by any means, run `python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/setup_claude_science.py" status` from the repository root. Exit 2 means that plugin is enabled in this repository and no answer is recorded: ask the user as the output says, and never turn the plugin off without their yes. Whatever the answer, run analysis as scripts through the shell or the workflow tool, not in that plugin's cells: Mycelium does not record what runs there (`$(cat .mycelium/plugin-root)/skills/core/references/claude-science.md`). Other hosts skip this item
 - **Maintain `.living/claims.json` (strongly recommended)** for multi-conclusion or multi-session analyses (`$(cat .mycelium/plugin-root)/skills/core/references/claim-ledger.md`): anchor conclusions (`<!-- claim:C1 -->`), run `python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/claim_ledger.py" plan-review --analysis-dir analysis/<name> --write` before `/mycelium:review`, and run `python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/claim_ledger.py" gate-crystallize <ids>` before promoting findings to `.living/findings/`
 
-### After Every Significant Action (Post-Action Hook Protocol)
+### After Significant Work (Post-Action Hook Protocol)
 
-**This is critical.** After completing any significant step:
+Before a turn that did significant work ends, `.living/` should reflect what the work taught and the handoff should cover the session: the next session starts from these files, and the Stop hook checks that `.living/` changed. When to write them is up to you; once the results are known is usually the right time. The core skill's "Post-Action Hook Protocol" section is the full description; the list below is what it covers.
 
-When the post-action hook asks for a session log entry, add it to the named `.living/log/` file: append to it; never rewrite it (Stop needs its header).
+The post-action hook appends each analysis run's time, command and exit status to the named `.living/log/` session log; add a one-line note of what the runs showed. The log is append-only: append to it; never rewrite it (Stop needs its header).
 
 1. **Update manifests**: Update the relevant manifest (`ANALYSIS_MANIFEST.md`, `DATA_MANIFEST.md`, etc.) with new/changed entries
 2. **Update documentation**: Update or create the UPPER_SNAKE_CASE.md file in the affected subfolder
@@ -155,13 +156,13 @@ receive the line; only the root task should report it.
 
 ### Knowledge Transfer (Cross-Project)
 
-If this project is part of a multi-project portfolio (parent directory has `.living/`), the `mycelium-health.sh` hook checks daily whether cross-project knowledge transfer is due. When triggered, a background subagent scans recent learnings across sibling projects and automatically applies relevant transfers to this project's `.living/learnings.md`. Transfer entries are tagged with `(auto-transferred by mycelium)` for auditability. Audit reports are stored in the parent project's `.living/outputs/knowledge-transfers/`.
+If this project is part of a multi-project portfolio (parent directory has `.living/`), the `mycelium-health.sh` hook checks daily whether cross-project knowledge transfer is due and, when it is, notes that the transfer skill (`/mycelium:transfer` or `$mycelium:transfer`) can run. The transfer scans recent learnings across sibling projects and automatically applies relevant transfers to this project's `.living/learnings.md`. Transfer entries are tagged with `(auto-transferred by mycelium)` for auditability. Audit reports are stored in the parent project's `.living/outputs/knowledge-transfers/`.
 
 ### Subagent-Driven Workflows
 
 When using subagent-driven development (main context coordinates, subagents implement):
-- Subagents receive a tiered post-action directive: Tier 1 (learnings, decisions, findings) fires for all contexts including subagents. Tier 2 (manifests, documentation, crystallization, session summary) is main-context only.
-- After all subagent batches complete, dispatch a **crystallization subagent** to run Tier 2 steps and update `.living/`
+- A subagent that runs analysis gets the same post-action context; it records learnings, decisions and findings only, and the agent that started it does the rest (manifests, documentation, conventions, the handoff).
+- After all subagent batches complete, dispatch a **crystallization subagent** to do the rest and update `.living/`
 - The Stop hook catches sessions where this step is forgotten
 
 ## Data Conventions

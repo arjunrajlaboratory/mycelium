@@ -15,6 +15,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -27,16 +28,19 @@ STATE_MODULE = "mycelium_hook_state.py"
 # hook label -> (total interpreters, state-runner interpreters)
 EXPECTED = {
     # payload preload, state runner, then generate_index, the session
-    # baseline snapshot, and the fence-aware entry counts.
-    "SessionStart": (5, 1),
+    # baseline snapshot, the fence-aware entry counts, and the launcher of
+    # the detached knowledge worker (the worker itself runs after the hook).
+    "SessionStart": (6, 1),
     # payload preload, state runner, edited-path resolution, living snapshot.
     "activity tracker (Edit)": (4, 1),
     # payload preload, analysis detector, state runner, living-changed check.
     "post-action (analysis)": (4, 1),
     # payload preload, state runner, lineage event extractor.
     "data tracker": (3, 1),
-    # payload preload, state runner.
-    "read tracker": (2, 1),
+    # payload preload, state runner, and the path classifier (path_class.py),
+    # asked only about a path that may lie in a notes folder; any other read
+    # stops at the preload.
+    "read tracker": (3, 1),
     # payload preload, analysis detector; not analysis, so no state at all.
     "post-action (not analysis)": (2, 0),
     # Stop preload and state runner, the lineage phase's own preload and state
@@ -70,7 +74,13 @@ def _shim(tmp_path: Path) -> tuple[dict[str, str], Path]:
     env = os.environ.copy()
     env["PATH"] = f"{bin_dir}{os.pathsep}{env['PATH']}"
     env["MYCELIUM_HOOK_HOST"] = "claude"
-    env["MYCELIUM_KNOWLEDGE_DIR"] = str(tmp_path / "knowledge")
+    # An ordinary session: the global store exists and its daily audit ran
+    # recently. The hook launches the knowledge worker either way; the
+    # store's state only changes what the detached worker does.
+    knowledge = tmp_path / "knowledge"
+    knowledge.mkdir()
+    (knowledge / ".last-audit").write_text(f"{int(time.time())} daily-audit\n")
+    env["MYCELIUM_KNOWLEDGE_DIR"] = str(knowledge)
     for name in ("MYCELIUM_STATE_DIR", "MYCELIUM_PLUGIN_ROOT", "CLAUDE_PROJECT_DIR"):
         env.pop(name, None)
     return env, log
@@ -153,7 +163,7 @@ def test_each_hook_starts_the_pinned_number_of_interpreters(tmp_path):
 
     # The hooks still did their jobs.
     assert json.loads(outputs["SessionStart"])["hookSpecificOutput"]["hookEventName"] == "SessionStart"
-    assert "SESSION LOG UPDATE" in json.loads(outputs["post-action (analysis)"])[
+    assert "MYCELIUM POST-ACTION PROTOCOL" in json.loads(outputs["post-action (analysis)"])[
         "hookSpecificOutput"]["additionalContext"]
     assert json.loads(outputs["Stop (blocked)"])["decision"] == "block"
     assert "decision" not in json.loads(outputs["Stop (accepted)"])
@@ -166,7 +176,7 @@ def test_each_hook_starts_the_pinned_number_of_interpreters(tmp_path):
 # The same pin for a session where observation is active (payloads carry
 # `tool_use_id`, as Claude Code and Codex send them).
 EXPECTED_OBSERVED: dict[str, tuple[int, int]] = {
-    "SessionStart": (5, 1),
+    "SessionStart": (6, 1),
     # payload preload, state runner (shared-state check), the observer.
     "observer Pre (Bash)": (3, 1),
     "observer Pre (Edit)": (3, 1),
@@ -227,10 +237,12 @@ AUTO_LINT_CASES: list[tuple[str, str | None, str, int]] = [
     ("no linters.json", None, "a.py", 0),
     ("linters disabled", '{"linters": {"scilintr": false, "scilintr-r": false}}', "a.py", 0),
     ("undecided top-level", "{}", "b.R", 0),
-    ("opted in (py)", '{"linters": {"scilintr": true}}', "a.py", 1),
-    ("opted in (R, top-level)", '{"scilintr-r" :\n true}', "b.R", 1),
+    # Opted in: a bounded bare start (a python3 that never starts must not
+    # hold the edit), then the linter's own interpreter.
+    ("opted in (py)", '{"linters": {"scilintr": true}}', "a.py", 2),
+    ("opted in (R, top-level)", '{"scilintr-r" :\n true}', "b.R", 2),
     # An escape the shell does not decode: Python decides.
-    ("escaped key", '{"scil\\u0069ntr": true}', "a.py", 1),
+    ("escaped key", '{"scil\\u0069ntr": true}', "a.py", 2),
 ]
 
 
@@ -285,4 +297,4 @@ def test_auto_lint_reads_the_opt_in_of_the_payload_cwd(tmp_path):
     payload = dict(payload, cwd=str(other), tool_input={"file_path": str(other / "a.py")})
     result, (launches, _) = _run("mycelium-auto-lint.sh", payload, env, repo, log)
     assert result.returncode == 0, result.stderr
-    assert launches == 1
+    assert launches == 2  # the bounded bare start, then the linter

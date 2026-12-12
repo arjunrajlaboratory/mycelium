@@ -1,0 +1,59 @@
+{"args": ["python analyze.py"], "expect": true, "note": "pinned by test_extract_data_lineage_event.py"}
+{"args": ["python3 -c 'pd.read_parquet(\"x\")'"], "expect": true, "note": "pinned by test_extract_data_lineage_event.py"}
+{"args": ["Rscript foo.R"], "expect": true, "note": "pinned by test_extract_data_lineage_event.py"}
+{"args": ["R --no-save -e 'read.csv(\"x\")'"], "expect": true, "note": "pinned by test_extract_data_lineage_event.py"}
+{"args": ["jupyter execute notebook.ipynb"], "expect": true, "note": "pinned by test_extract_data_lineage_event.py"}
+{"args": ["conda run -n env python script.py"], "expect": true, "note": "pinned by test_extract_data_lineage_event.py"}
+{"args": ["uv run python script.py"], "expect": true, "note": "pinned by test_extract_data_lineage_event.py"}
+{"args": ["uv run --frozen python -c 'pd.read_csv(\"x\")'"], "expect": true, "note": "pinned by test_extract_data_lineage_event.py"}
+{"args": ["poetry run python script.py"], "expect": true, "note": "pinned by test_extract_data_lineage_event.py"}
+{"args": ["cd /tmp && python script.py"], "expect": true, "note": "pinned by test_extract_data_lineage_event.py"}
+{"args": ["ls -la"], "expect": false, "note": "pinned by test_extract_data_lineage_event.py"}
+{"args": ["pip install pandas"], "expect": false, "note": "pinned by test_extract_data_lineage_event.py"}
+{"args": ["pytest tests/"], "expect": false, "note": "pinned by test_extract_data_lineage_event.py"}
+{"args": ["bash run.sh"], "expect": true, "note": "pinned by test_extract_data_lineage_event.py"}
+{"args": ["./run.sh"], "expect": true, "note": "pinned by test_extract_data_lineage_event.py"}
+{"args": ["snakemake -c1"], "expect": true, "note": "pinned by test_extract_data_lineage_event.py"}
+{"args": ["sbatch job.sh"], "expect": true, "note": "pinned by test_extract_data_lineage_event.py"}
+{"args": ["nextflow run main.nf"], "expect": true, "note": "pinned by test_extract_data_lineage_event.py"}
+{"args": ["cat run.sh"], "expect": false, "note": "pinned by test_extract_data_lineage_event.py"}
+{"args": ["git status"], "expect": false, "note": "pinned by test_extract_data_lineage_event.py"}
+{"args": ["python3 'analysis/my run.py'"], "note": "attack list A: quoting: spaced path"}
+{"args": ["py\"thon\"3 run.py"], "note": "attack list A: quoting: joined word"}
+{"args": ["echo 'python run.py'"], "note": "attack list A: quoting: inside a string"}
+{"args": ["# python run.py"], "note": "attack list A: comment"}
+{"args": ["ls # python run.py"], "note": "attack list A: trailing comment"}
+{"args": ["cat <<'EOF' > notes.md\npython run.py\nEOF"], "note": "attack list A: heredoc body"}
+{"args": ["python3 - <<'PY'\nimport pandas\nPY"], "note": "attack list A: heredoc to interpreter"}
+{"args": ["python \\\n  run.py"], "note": "attack list A: backslash-newline"}
+{"args": ["python \\\r\n  run.py"], "note": "attack list A: backslash-CRLF"}
+{"args": ["python run.py\r"], "note": "attack list A: bare CR"}
+{"args": ["false && python run.py"], "note": "attack list A: AND chain after failure"}
+{"args": ["true || python run.py"], "note": "attack list A: OR chain skipped"}
+{"args": ["(cd analysis && python run.py)"], "note": "attack list A: subshell"}
+{"args": ["{ python run.py; } 2>&1 | tee log"], "note": "attack list A: group with pipe"}
+{"args": ["python run.py &"], "note": "attack list A: background"}
+{"args": ["python run.py 2>err.txt"], "note": "attack list A: redirection with I/O number"}
+{"args": ["env -C analysis python run.py"], "note": "attack list A: wrapper: env -C"}
+{"args": ["env -i PATH=/usr/bin python3 run.py"], "note": "attack list A: wrapper: env -i"}
+{"args": ["time python run.py"], "note": "attack list A: wrapper: time"}
+{"args": ["command python run.py"], "note": "attack list A: wrapper: command"}
+{"args": ["nohup python run.py"], "note": "attack list A: wrapper: nohup"}
+{"args": ["exec python run.py"], "note": "attack list A: wrapper: exec"}
+{"args": ["sbatch --wrap 'python run.py'"], "note": "attack list A: wrapper: sbatch --wrap"}
+{"args": ["python --version"], "note": "attack list A: non-executing mode: --version"}
+{"args": ["python -h"], "note": "attack list A: non-executing mode: -h"}
+{"args": ["python -m py_compile run.py"], "note": "attack list A: non-executing: py_compile"}
+{"args": ["bash -n run.sh"], "note": "attack list A: non-executing: bash -n"}
+{"args": ["snakemake -n"], "note": "attack list A: dry run"}
+{"args": ["Rscript --version"], "note": "attack list A: non-executing: Rscript --version"}
+{"args": ["python -m mypkg.pipeline"], "note": "attack list A: module run"}
+{"args": ["python3.11 run.py"], "note": "attack list A: versioned interpreter"}
+{"args": ["/usr/bin/python3 run.py"], "note": "attack list A: absolute interpreter"}
+{"args": ["$PY run.py"], "note": "attack list A: variable interpreter"}
+{"args": ["python run*.py"], "note": "attack list A: glob operand"}
+{"args": ["pythonic run.py"], "note": "attack list A: word boundary: prefix"}
+{"args": ["mypython run.py"], "note": "attack list A: word boundary: suffix"}
+{"args": ["grep python run.py"], "note": "attack list A: interpreter as an operand"}
+{"args": ["python3 run.py\u0000"], "note": "attack list A: NUL byte"}
+{"args": ["R \\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\x"], "note": "attack list A: backslash run (scan time)"}

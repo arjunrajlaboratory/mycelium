@@ -134,6 +134,12 @@ LINTER="$HERE/../scripts/auto_lint.py"
 if [[ ! -f "$LINTER" ]]; then
   exit 0
 fi
+# The first python3 this hook starts does real work, so a bare start is
+# bounded first (mycelium-python.sh).
+# shellcheck source=/dev/null
+if source "$HERE/mycelium-python.sh" 2>/dev/null && mycelium_python_stalled; then
+  exit 0
+fi
 
 _ERR_FILE=$(mktemp "${TMPDIR:-/tmp}/mycelium-lint-err.XXXXXX" 2>/dev/null || true)
 _RC=0

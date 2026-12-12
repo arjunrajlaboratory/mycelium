@@ -20,6 +20,7 @@ source "$HERE/mycelium-hook-lib.sh"
 # blocking once .living/ has been updated, which is the recursion guard.
 INPUT=$(cat)
 mycelium_payload_preload INPUT 'opt:session_id' 'get:cwd'
+if mycelium_python_stalled; then exit 0; fi
 HOST_SESSION_ID=$(mycelium_json_get_optional_string 'session_id' INPUT) || exit 0
 # The working directory the host reported for this session, read once and
 # used twice: the repository root is resolved from it (below), and it is the
@@ -41,6 +42,11 @@ REPO_ROOT=$(mycelium_session_repo_root "$PAYLOAD_CWD" "$HOST_SESSION_ID")
 if [ -z "$REPO_ROOT" ]; then
   exit 0
 fi
+
+# Seen in this checkout: a subproject scope this session recorded in another
+# checkout of the repository no longer holds (mycelium_drop_scope_outside).
+# Done before anything below can return early.
+STATE_DIR="" mycelium_drop_scope_outside "$REPO_ROOT" "$SESSION_CWD"
 # Claude Code runs no foreground tool call past the end of its turn, so this
 # session's calls that never got a Post (denied or interrupted) are closed in
 # the observation journal now; left open, they would mark every later call
@@ -104,29 +110,23 @@ mycelium_stop_reopen_for_shell_changes() {
   local helper="${MYCELIUM_SESSION_CHANGES_HELPER:-$HERE/../scripts/session_file_changes.py}"
   local start_ts=""
   local changed=""
-  local changed_path=""
-  local project_changed=false
   local collect_args=()
   [[ "${MYCELIUM_SESSION_SCOPED:-false}" == true && -n "$state_dir" \
     && "$state_dir" != "${MYCELIUM_SHARED_STATE_DIR:-}" ]] || return 1
   [[ -f "$carried" && ! -L "$carried" && -f "$helper" ]] || return 1
   start_ts=$(head -1 "$state_dir/next-turn-start-ts.tmp" 2>/dev/null || true)
-  collect_args=(collect --repo-root "$REPO_ROOT" --baseline "$carried" \
+  collect_args=(collect --classes --repo-root "$REPO_ROOT" --baseline "$carried" \
+    --scope-file "$state_dir/session-scope.txt" \
     --exclude-prefix ".living/log/" --exclude ".living/INDEX.md")
   if [[ "$start_ts" =~ ^[0-9]{1,18}$ ]]; then
     collect_args+=(--start-ts "$start_ts")
   fi
   changed=$(python3 "$helper" "${collect_args[@]}" 2>/dev/null) || return 1
   [[ -n "$changed" ]] || return 1
-  # Notes in any .living/ folder (the root's, a subproject's) are not
-  # project work, as in the transaction's own count of changed files.
-  while IFS= read -r changed_path; do
-    case "$changed_path" in
-      ""|.living/*|*/.living/*) continue ;;
-    esac
-    project_changed=true
-  done <<<"$changed"
-  if [[ "$project_changed" == true ]]; then
+  # Only project work reopens. Notes in any notes folder (this session's or
+  # another's) are not work, as in the transaction's own count of changed
+  # files; they only move the carried baseline, below.
+  if [[ -n "$(mycelium_changes_of work <<<"$changed")" ]]; then
     mycelium_reopen_post_tool_transaction "$REPO_ROOT" "$INPUT"
     return $?
   fi
@@ -387,6 +387,7 @@ if ! mycelium__state "$REPO_ROOT" "$INPUT" "${_STOP_OPS[@]}"; then
     mycelium_emit_stop_block \
       "STOP BLOCKED — the active session state could not be read. Active state was preserved; retry Stop."
   elif [[ -n "$HOST_SESSION_ID" ]]; then
+    mycelium_drop_scope_outside "$REPO_ROOT" "$SESSION_CWD"
     # This host session has no transaction. A turn whose only work was shell
     # edits (`printf > model.py`) reopens nothing from PostToolUse, so check
     # the baseline the last accepted Stop carried forward; if project files
@@ -414,6 +415,7 @@ if ! mycelium__state "$REPO_ROOT" "$INPUT" "${_STOP_OPS[@]}"; then
   exit 0
 fi
 
+mycelium_drop_scope_outside "$REPO_ROOT" "$SESSION_CWD"
 HANDOFF_PATH="$STATE_DIR/last-session.md"
 
 # Resolve and validate the active transaction before any Stop-side mutation.
@@ -677,6 +679,9 @@ mycelium_release_note_cache_lock() {
 # stays in the file until an accepting Stop has reported it. Anything a hook
 # appends while this Stop runs is caught by the acceptance checks below.
 SESSION_CHANGES_KNOWN=0
+# 1 when the comparison saw anything differ from the baseline, whether or not
+# it counts for this session; see mycelium__baseline_still_exact.
+BASELINE_STALE=0
 COLLECT_FAILED=0
 # Work a post-tool hook could not record (it timed out on the session lock)
 # is of unknown extent. Stop takes that evidence once; this marker keeps the
@@ -855,8 +860,8 @@ mycelium_with_lineage_gap() {
 # not the host session. The next turn's work reopens a transaction from a
 # PostToolUse hook, after its first command already ran, so SessionStart's
 # snapshot at that moment would count that command's changes as pre-existing.
-# Leave the next turn a baseline taken here instead: an idle turn's baseline
-# is still exact (nothing changed against it), and a turn with work gets a
+# Leave the next turn a baseline taken here instead: a turn in which no file
+# changed keeps its baseline, which is still exact, and any other turn gets a
 # fresh snapshot of where it ended. Reopen, resume, and compaction use it,
 # together with the turn's start time (next-turn-start-ts.tmp).
 TURN_HAD_WORK=1
@@ -866,16 +871,33 @@ mycelium__carry_is_scoped() {
     && "$STATE_DIR" != "$MYCELIUM_SHARED_STATE_DIR" ]]
 }
 
-# Take a turn-with-work's successor snapshot before any active state is
-# removed. It fails, and the caller blocks with the transaction intact, when
-# the snapshot cannot be written: accepting without a successor baseline would
-# let the next turn's shell-only edits go unenforced.
+# The transaction's baseline may be carried as it is only when this Stop's
+# comparison found nothing changed at all. That is the comparison's own
+# answer (BASELINE_STALE), not this session's file count: a turn with no
+# project work can still have changed a note (a .living/ entry written with
+# no hook), and a sibling session's notes or work are no part of this
+# session's count yet differ from the baseline all the same. Carrying the
+# baseline from before any of them would charge them to a later turn, or let
+# a note count as the reflection that turn's work owes.
+mycelium__baseline_still_exact() {
+  [[ "$TURN_HAD_WORK" == 0 && "${FILES_CHANGED:-}" =~ ^0+$ \
+    && "${BASELINE_STALE:-0}" == 0 ]]
+}
+
+# Take the successor snapshot of a turn in which anything changed before any
+# active state is removed. It fails, and the caller blocks with the
+# transaction intact, when the snapshot cannot be written: accepting without
+# a successor baseline would let the next turn's shell-only edits go
+# unenforced.
 mycelium_prepare_carried_baseline() {
   local helper="${MYCELIUM_SESSION_CHANGES_HELPER:-$SCRIPT_DIR/scripts/session_file_changes.py}"
   local next="$STATE_DIR/next-turn-baseline.json.next"
+  # Once per Stop: a successor already installed is the one snapshot this
+  # Stop takes.
+  [[ "$BASELINE_CARRIED" == false ]] || return 0
   rm -f "$next"
   mycelium__carry_is_scoped || return 0
-  [[ "$TURN_HAD_WORK" == 0 ]] && return 0
+  mycelium__baseline_still_exact && return 0
   [[ -f "$helper" ]] || return 1
   python3 "$helper" snapshot --repo-root "$REPO_ROOT" \
     ${SESSION_CWD:+--session-dir "$SESSION_CWD"} --output "$next" \
@@ -885,8 +907,8 @@ mycelium_prepare_carried_baseline() {
   }
 }
 
-# Install what the next turn starts from: the prepared snapshot after a turn
-# with work, or this idle turn's own baseline, which is still exact.
+# Install what the next turn starts from: the prepared snapshot, or, after a
+# turn in which no file changed, this turn's own baseline, which is still exact.
 mycelium_carry_baseline_forward() {
   local baseline="$STATE_DIR/session-file-baseline.json"
   local carried="$STATE_DIR/next-turn-baseline.json"
@@ -905,7 +927,8 @@ mycelium_carry_baseline_forward() {
   if [[ -f "$next" && ! -L "$next" ]]; then
     mv -f "$next" "$carried" 2>/dev/null || rm -f "$next"
     rm -f "$baseline"
-  elif [[ "$TURN_HAD_WORK" == 0 && -f "$baseline" && ! -L "$baseline" ]]; then
+  elif mycelium__baseline_still_exact \
+    && [[ -f "$baseline" && ! -L "$baseline" ]]; then
     mv -f "$baseline" "$carried" 2>/dev/null || rm -f "$baseline"
   else
     rm -f "$baseline"
@@ -1387,7 +1410,14 @@ if [[ "$ACTIVE_MARKER_VALID" == true ]]; then
       "$LOG_REPO"/*) ACTIVE_LOG_REL="${LOG_PATH#"$LOG_REPO"/}" ;;
     esac
     if [ -f "$SESSION_CHANGES_SCRIPT" ]; then
-      _CHANGE_ARGS=(collect --repo-root "$LOG_REPO" --baseline "$SESSION_BASELINE_FILE" --activity-file "$ACTIVITY_FILE_CHECK")
+      _CHANGE_ARGS=(collect --classes --repo-root "$LOG_REPO" --baseline "$SESSION_BASELINE_FILE" --activity-file "$ACTIVITY_FILE_CHECK")
+      # The session's subproject scope, if it still has one; a log kept in
+      # another checkout is compared there over the whole repository.
+      if [[ "$LOG_REPO" == "$REPO_ROOT" \
+        && "${MYCELIUM_SESSION_SCOPED:-false}" == true \
+        && "$STATE_DIR" != "${MYCELIUM_SHARED_STATE_DIR:-}" ]]; then
+        _CHANGE_ARGS+=(--scope-file "$STATE_DIR/session-scope.txt")
+      fi
       if [ -n "$START_TS" ] && [ "$START_TS" -gt 0 ] 2>/dev/null; then
         _CHANGE_ARGS+=(--start-ts "$START_TS")
       fi
@@ -1406,15 +1436,28 @@ if [[ "$ACTIVE_MARKER_VALID" == true ]]; then
       # could still see, such as commits, but is never read as an idle turn:
       # Stop then blocks strictly and keeps the transaction.
       _COLLECT_STATUS=0
-      SESSION_CHANGED_FILES=$(python3 "$SESSION_CHANGES_SCRIPT" "${_CHANGE_ARGS[@]}" \
+      _CLASSIFIED_CHANGES=$(python3 "$SESSION_CHANGES_SCRIPT" "${_CHANGE_ARGS[@]}" \
         --require-baseline 2>/dev/null) || _COLLECT_STATUS=$?
       if [ "$_COLLECT_STATUS" -eq 0 ]; then
         SESSION_CHANGES_KNOWN=1
       elif [ "$_COLLECT_STATUS" -eq 3 ]; then
-        SESSION_CHANGED_FILES=$(python3 "$SESSION_CHANGES_SCRIPT" "${_CHANGE_ARGS[@]}" 2>/dev/null) \
+        _CLASSIFIED_CHANGES=$(python3 "$SESSION_CHANGES_SCRIPT" "${_CHANGE_ARGS[@]}" 2>/dev/null) \
           || COLLECT_FAILED=1
       else
         COLLECT_FAILED=1
+      fi
+      # The helper has already said what each path is. Project work owes a
+      # reflection; notes are the reflection, never the work that owes one,
+      # and neither require one nor appear among the files a block names.
+      # The session's file list (registry row, handoff, file count) is its
+      # work and the notes that count for it; another project's notes
+      # ("other-notes") are no part of this session.
+      PROJECT_CHANGED_FILES=$(mycelium_changes_of work <<<"$_CLASSIFIED_CHANGES")
+      SESSION_CHANGED_FILES=$(mycelium_changes_of work notes <<<"$_CLASSIFIED_CHANGES" \
+        | LC_ALL=C sort -u)
+      if [ "$COLLECT_FAILED" -eq 1 ] \
+        || [ -n "$(mycelium_changes_of baseline <<<"$_CLASSIFIED_CHANGES")" ]; then
+        BASELINE_STALE=1
       fi
     else
       # Compatibility fallback for an incomplete/older installation.
@@ -1434,18 +1477,20 @@ if [[ "$ACTIVE_MARKER_VALID" == true ]]; then
           fi
         } | sed '/^[[:space:]]*$/d' | sort -u
       )
+      # Without the classifier nothing can be called notes: every path then
+      # counts as project work.
+      if _CLASSIFIED_CHANGES=$(printf '%s\n' "$SESSION_CHANGED_FILES" \
+        | mycelium_classify_paths 2>/dev/null); then
+        PROJECT_CHANGED_FILES=$(mycelium_changes_of project <<<"$_CLASSIFIED_CHANGES")
+      else
+        PROJECT_CHANGED_FILES=$SESSION_CHANGED_FILES
+      fi
     fi
     FILES_CHANGED=0
     if [ -n "$SESSION_CHANGED_FILES" ]; then
       FILES_CHANGED=$(printf '%s\n' "$SESSION_CHANGED_FILES" | LC_ALL=C grep -c . || true)
       FILES_CHANGED=${FILES_CHANGED:-0}
     fi
-    # Notes (any .living/ folder, the root's or a subproject's) are the
-    # reflection, never the work that owes one: they neither require a
-    # reflection nor appear among the changed files a block names. The
-    # session's full file list still feeds the registry row and handoff.
-    PROJECT_CHANGED_FILES=$(printf '%s\n' "$SESSION_CHANGED_FILES" \
-      | LC_ALL=C grep -v -E '(^|/)\.living/' | LC_ALL=C sed '/^$/d' || true)
     PROJECT_FILES_CHANGED=0
     if [ -n "$PROJECT_CHANGED_FILES" ]; then
       PROJECT_FILES_CHANGED=$(printf '%s\n' "$PROJECT_CHANGED_FILES" | LC_ALL=C grep -c . || true)
@@ -1533,6 +1578,12 @@ if [[ "$ACTIVE_MARKER_VALID" == true ]]; then
       && [ "$FILES_CHANGED" -eq 0 ] \
       && [ "$COLLECT_FAILED" -eq 0 ] \
       && [ "$LINEAGE_EVENT_COUNT" -eq 0 ]; then
+      # Nothing here is this session's, but the tree may still have moved on
+      # (BASELINE_STALE): take the next turn's baseline before any state goes.
+      if ! mycelium_prepare_carried_baseline; then
+        mycelium_block_for_carried_baseline
+        exit 0
+      fi
       rm -f "$LOG_PATH"
       rm -f "$ACTIVE_LOG_FILE"
       rm -f "$ACTIVE_OWNER_FILE"

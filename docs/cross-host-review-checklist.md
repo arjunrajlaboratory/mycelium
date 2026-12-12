@@ -10,7 +10,9 @@ hook, filesystem, or lifecycle boundaries.
 
 ## How to Use This Checklist
 
-1. Record the exact base commit and head commit being reviewed.
+1. Record the exact base commit and head commit being reviewed, and the risk
+   families (`skills/develop/references/risk-families.md`) the change touches,
+   with the design decisions written for each.
 2. Review the complete `base...head` diff, including generated or packaged
    files, rather than only the most recent commit.
 3. Mark every item **Pass**, **Fail**, or **N/A**, with a test, command, or code
@@ -408,8 +410,49 @@ hook, filesystem, or lifecycle boundaries.
       intentional and do not suppress real scientific or source changes.
 - [ ] The final file list is deduplicated without losing the strongest evidence
       for a change.
+- [ ] What a changed path is (runtime state, notes or project work) is decided
+      only by `path_class.classify`. Hooks read labelled output
+      (`collect --classes`, `mycelium_classify_paths`) and match no notes or
+      runtime folder name themselves; any fast copy of the rule runs over the
+      classifier's corpus. A move is classified by both of its paths, and a
+      notes path never puts the other end of a move into a session's scope.
+      Notes count toward a session's file list only where its Stop reads them
+      as reflection; other notes changes only refresh a baseline.
+- [ ] The next turn's baseline is refreshed whenever the comparison saw any
+      difference from the current one (`baseline_stale`), including changes
+      that are no part of the session. It is never inferred from the
+      session's file count.
+- [ ] The tree comparison keeps its steps apart: a per-path delta between
+      the two snapshots (rename records split into their two paths, both
+      status columns read), then staleness from that delta, then
+      classification, scope and exclusions. A rule about attribution never
+      decides whether a path differs, and a path that is nobody's still makes
+      the baseline stale.
+- [ ] Paths cross from Python to shell one per line in a reversible form
+      (`path_class.encode_line`); a newline, tab or backslash in a file name
+      neither drops the path nor splits it.
+- [ ] The old path of a move is compared on its own across both snapshots: a
+      move onto identical bytes still deletes its source, a move already
+      staged at the baseline is not charged again, and undoing one is a
+      change.
 - [ ] Pre-existing dirty and untracked files use a content identity, so a
       same-size rewrite whose mtime is restored still counts as session work.
+- [ ] Staged and committed content is judged by the object git holds, never
+      by the file on disk: a snapshot records each changed path's index
+      object, and new index or commit content is excused only when it is the
+      object staged at the baseline or the bytes the file held then. Paths
+      decoded for the shell (`encode_line`) are decoded again before any
+      filesystem check. Hashing a verified file through git reads it a
+      second time, so content reads can reach twice the comparison budget.
+- [ ] A capped untracked folder's fingerprint covers the name and metadata
+      of every path git lists in it, never a sample: an in-place edit of any
+      file (first, last, past the cap, notes or project) is reported. The
+      work is bounded by a deadline that holds against one stalled read;
+      past it only the unfinished folders are `unknown` (their own metadata
+      is compared) and finished ones keep their fingerprints (regression
+      pattern 58). A notes-only change is reported under the notes folder
+      it happened in, never under the capped folder above it, and a listed
+      path longer than the platform's path limit is still read.
 - [ ] Session accounting reads a bounded amount of work-tree content:
       each snapshot hashes at most its file and byte budget, including when
       an output grows between scanning and reading, and each Stop
@@ -763,6 +806,7 @@ exercise them.
 | `bash run.sh`, `./run.sh`, `snakemake -c1`, `sbatch job.sh`, or `nextflow run main.nf` runs; or `snakemake -n`, `bash -n run.sh`, `sbatch --test-only job.sh`, or `cat run.sh` runs | Runs open the post-action cycle and record their entry script as lineage; non-executing modes and mentions produce neither. |
 | Codex has skipped every Mycelium hook because an upgrade invalidated its approval | The root agent finds no `SESSION HANDOFF PATH:` line in its context and tells the user the hooks are probably not running and to re-trust the `mycelium@mycelium` hooks (from the desktop app on Codex 0.169.0); `hooks/list` confirms `trustStatus` `trusted` before an audit; migration delivers that check to existing projects, and renaming the SessionStart sentinel fails a test. |
 | A hook state check, lock attempt, or encoder moves out of its own interpreter | A differential test runs the moved code and the code it replaced on the same adversarial state and requires identical statuses, variables, output, and filesystem effects; launch counts per hook are pinned. |
+| A project file is moved into a notes folder with `git mv`; a scoped session sees `git mv` out of a sibling subproject's notes; an idle scoped session sees a sibling's notes edit; root notes are tracked as `.Living` on a case-insensitive volume and a note is written with an edit tool | The move's old path is a deleted project file and Stop asks for a reflection. The sibling's move does not block. The idle session leaves no log, registry row or handoff, and its next baseline is past the sibling's note. The note satisfies Stop on the first try and does not restart the work cycle. |
 | Integration stress suite runs in CI | CI invokes `skills/core/tests/test_integration_stress.sh` and fails if it fails. |
 | Stop runs with more than 128 KiB of changed-file or activity path text, including a name with a quote, a name starting with `-` and a path of 255 bytes or more, with SIGPIPE inherited ignored and default | Stop exits 0 with no "Broken pipe": it blocks with the full count and 15 names (the `-` name among them), blocks again on retry, then finalizes after a `.living/` update with `ended:`, the counted registry summary and a published handoff. |
 
@@ -805,9 +849,14 @@ Also perform:
 - [ ] Real-host conclusions come from the automatic event stream and filesystem
       effects; the agent's self-report is checked against, not substituted for,
       those primary observations.
+- [ ] Before merge only (after merge the candidate equals `origin/main` and
+      the comparison is empty): `python3 tools/corpus_flip_check.py --base
+      origin/main` and `python3 tools/develop_lint.py --base origin/main` on
+      the final head, with every changed answer and every finding explained
+      in the PR. `release_gate.py` does not run them.
 - [ ] CI verification against the exact final head commit.
 - [ ] Codex review against the exact final head, with no unresolved P1 or P2
-      findings.
+      findings (except as the merge gate's stopping-rule item allows).
 
 ## Merge Gate
 
@@ -817,5 +866,9 @@ A cross-host lifecycle change is ready to merge only when:
 - [ ] All required regression and stress tests pass locally and in CI.
 - [ ] Fresh install, migration, and natural-dispatch smoke tests pass.
 - [ ] The exact final commit has been reviewed, not merely an earlier revision.
-- [ ] There are no unresolved P1 or P2 findings.
+- [ ] There are no unresolved P1 or P2 findings, or the develop skill's
+      review stopping rule (step 8) fired, the design changed, and each
+      remaining finding is outside the design contract stated in the PR.
+- [ ] The PR records the review-round table: findings per round by risk
+      family and module, and which findings earlier fixes caused.
 - [ ] Any remaining lower-priority risk is recorded and explicitly accepted.

@@ -219,6 +219,22 @@ unreviewed or invalidated conclusions are not silently promoted into
 unchanged and are prompted once when starting a multi-conclusion analysis,
 report, or findings crystallization.
 
+**Claude Science (Claude Code only).** Anthropic's Claude Science plugins
+for Claude Code come in two kinds. The domain plugins (`sci-bio-*`,
+`sci-chem-*`, `sci-biochem-*`) add skills for particular databases and
+methods, and Mycelium leaves them alone. The core plugin,
+`claude-science@claudeai-claude-science`, does not fit a Mycelium project. It runs analysis in its own cells and tells the agent to keep
+analysis out of the shell, while Mycelium's hooks, lineage record and Stop
+check see only shell commands and file edits. Work done in cells is therefore
+missing from Mycelium's record, and both tools use `analysis/<name>/`. We
+strongly recommend turning the core plugin off in Mycelium projects. When
+setup, an analysis, or a session that has the plugin loaded finds it enabled,
+Mycelium explains this and asks once.
+On yes it turns the plugin off for that project only, so it stays on in your
+other projects. The answer is recorded in `.living/claude-science.json`; see
+[`claude-science.md`](skills/core/references/claude-science.md) for the
+reasons, the command, and what has and has not been tested.
+
 **Codex hook approval:** if you did not approve the plugin hooks during
 installation, trust all thirteen Mycelium command hooks now with the four steps
 under "Approve after the first start" above, and confirm with `hooks/list`.
@@ -254,7 +270,7 @@ under the plugin name:
 - `/mycelium:develop` or `$mycelium:develop` — change the Mycelium plugin itself with cross-host TDD, pattern sweeps, and the release checklist
 - `/mycelium:lifecycle-audit` or `$mycelium:lifecycle-audit` — black-box SessionStart/PostToolUse/Stop behavior through a real Claude Code or Codex task
 
-Mycelium's hooks enforce the post-action protocol automatically after every significant action:
+Mycelium's hooks check, before a turn that did significant work ends, that the post-action protocol was followed:
 
 - Manifests are updated
 - Documentation reflects current status
@@ -367,9 +383,9 @@ Mycelium ships eleven hook scripts and registers the supported subset for each h
 
 | Hook | Event | Purpose |
 |------|-------|---------|
-| `mycelium-health.sh` | SessionStart | Loads session resume context, refreshes INDEX.md counts, injects knowledge summaries, triggers daily knowledge audit, checks for pending cross-project transfers, and on `startup` surfaces anomaly-only low-yield `scilintr` rule telemetry alerts when enabled (`MYCELIUM_ADAPTIVE_HEALTH=0` or `MYCELIUM_AUTO_LINT=0` to disable); on `source="compact"`, resets active-recall dedupe/budget and re-injects the active session log pointer and compact knowledge map in place of the resume handoff, session-log rows, findings index, and counts (the per-start directives, such as the handoff path and any due audit or transfer, still appear) |
+| `mycelium-health.sh` | SessionStart | Loads session resume context, refreshes INDEX.md counts, injects knowledge summaries, runs the daily knowledge audit in code and notes learnings that could be promoted, notes a due cross-project transfer, and on `startup` surfaces anomaly-only low-yield `scilintr` rule telemetry alerts when enabled (`MYCELIUM_ADAPTIVE_HEALTH=0` or `MYCELIUM_AUTO_LINT=0` to disable); on `source="compact"`, resets active-recall dedupe/budget and re-injects the active session log pointer and compact knowledge map in place of the resume handoff, session-log rows, findings index, and counts (the per-start directives, such as the handoff path and any due audit or transfer, still appear) |
 | `mycelium-active-recall.sh` | UserPromptSubmit; PreToolUse; PostToolUse (errors & recovery); PostToolUseFailure; Stop | Retrieves relevant repo rules/lessons via FTS5/BM25 (off by default; on after `active_recall.py install-hooks --repo-root .`, see below, or with `MYCELIUM_ACTIVE_RECALL=1`), attributes outcomes into `.mycelium/recall-ledger.json`, and supports opt-in parent/global recall |
-| `mycelium-post-action.sh` | PostToolUse (shell) | Detects code execution (Python/R/Jupyter, plus shell-script, Snakemake, DVC, Slurm `sbatch`, and Nextflow runs) and injects the full 10-step post-action protocol. Debounced per work cycle. |
+| `mycelium-post-action.sh` | PostToolUse (shell) | Detects code execution (Python/R/Jupyter, plus shell-script, Snakemake, DVC, Slurm `sbatch`, and Nextflow runs) appends each run (time, the repo-relative script path without arguments, exit status) to the session log, and once per work cycle gives the agent the post-action facts and completion criterion. |
 | `mycelium-activity-tracker.sh` | PostToolUse (file edits) | Silently tracks file modifications so edit-only sessions are also enforced |
 | `mycelium-auto-lint.sh` | PostToolUse (file edits) | Runs diff-scoped `scilintr` on edited `.py`/`.R`/`.r` analysis files when opted in via `.living/linters.json` (`setup_linters.py enable`) and installed (`MYCELIUM_AUTO_LINT=0` or `setup_linters.py disable` to disable). Fails open |
 | `mycelium-read-tracker.sh` | PostToolUse (Read) | Logs `.living/` file access for consumption telemetry |

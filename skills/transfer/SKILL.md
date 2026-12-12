@@ -1,7 +1,7 @@
 ---
 name: transfer
 description: >
-  Cross-pollinate learnings across Science subprojects by scanning recent
+  Cross-pollinate learnings across a meta-project's subprojects by scanning recent
   .living/learnings.md entries and identifying actionable knowledge transfers.
   Use when user says "transfer knowledge", "cross-pollinate", "sync learnings",
   or "knowledge transfer".
@@ -27,7 +27,7 @@ Glob for all `.living/learnings.md` files under the meta-project root:
 find {meta-project-root} -path "*/.living/learnings.md" -not -path "*/node_modules/*"
 ```
 
-The meta-project is found by walking up from the current repo to find the nearest parent directory that contains a `.living/` folder. If the current directory IS the meta-project (e.g., `Science/`), use it directly.
+The meta-project is found by walking up from the current repo to find the nearest parent directory that contains a `.living/` folder. If the current directory IS the meta-project (it has its own `.living/` and at least two subprojects that each have one), use it directly. A plain folder of repositories without its own `.living/` is not a meta-project: stop and say so.
 
 List all subproject learnings files found. The meta-project's own `.living/learnings.md` is the baseline of already-transferred knowledge — treat it separately.
 
@@ -101,7 +101,7 @@ source: [source project name] (auto-transferred by mycelium)
 - Derive `mitigation_type` by the rule in `skills/core/templates/learning-entry.md`: `structural` if a shipped test, assertion, type constraint, frozenset, or schema validation enforces it; otherwise `convention` if a `.living/conventions.md` entry covers it; otherwise `ambient-awareness`. Judge enforcement in the **target** project, never the source: search the target's code (not only its tests) for a shipped check of any of those kinds, and read the target's own `.living/conventions.md`. A check the source shipped does not protect the target.
 - The `source:` field with `(auto-transferred by mycelium)` tag makes transfers auditable and distinguishable from manual entries
 - Also append each transfer to the meta-project's `.living/learnings.md` if not already present there (the cross-project aggregate), judging enforcement in the meta-project the same way. Derive `mitigation_type` by the rule in `skills/core/templates/learning-entry.md`: `structural` if a shipped test, assertion, type constraint, frozenset, or schema validation enforces it; otherwise `convention` if a `.living/conventions.md` entry covers it; otherwise `ambient-awareness`.
-- Use `printf >> file` to append — do NOT read the full target file first
+- Use `printf >> file` to append. Don't read the whole target file; `tail -30` is enough for the near-duplicate check
 
 ### 5. Generate report
 
@@ -163,7 +163,7 @@ python3 "$PLUGIN_ROOT/skills/core/scripts/federated_recall.py" audit-global --js
 
 - Total runtime target: <2 minutes
 - NEVER read full learnings files — always use `tail -80`
-- Use `printf >> file` to append entries — never read the target's learnings file before writing (reading its `.living/conventions.md` and grepping its tests to derive `mitigation_type` is expected)
+- Use `printf >> file` to append entries. Don't read the target's whole learnings file: `tail -30` for the near-duplicate check below is enough (reading its `.living/conventions.md` and grepping its tests to derive `mitigation_type` is expected)
 - Keep transferred entries concise: one or two sentences per field, with every field of the entry format above
 - The `(auto-transferred by mycelium)` tag in the source field makes transfers auditable
 - If a transfer would be a near-duplicate of an existing recent entry in the target (check with `tail -30`), skip it

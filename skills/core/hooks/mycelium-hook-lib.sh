@@ -8,6 +8,10 @@
 # replaced, including the variables that helper assigned.
 MYCELIUM__HOOKS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
 MYCELIUM__STATE_PY="$MYCELIUM__HOOKS_DIR/mycelium_hook_state.py"
+# The bounded runner and mycelium_python_stalled: each hook bounds the first
+# python3 it starts (see mycelium-python.sh).
+# shellcheck source=/dev/null
+source "$MYCELIUM__HOOKS_DIR/mycelium-python.sh"
 # Results of the marker and owner ops (states: absent, invalid, valid).
 MYCELIUM_MARKER_STATE=""
 MYCELIUM_MARKER_LOG=""
@@ -944,6 +948,128 @@ mycelium_reopen_post_tool_transaction() {
     | "$MYCELIUM__HOOKS_DIR/mycelium-health.sh" >/dev/null 2>&1
 }
 
+# A session started inside a subproject (a folder with its own .living/) is
+# confined to it: Stop counts changes found by comparing the tree or the
+# history only there (session_file_changes.py read_scope_file).
+# SessionStart writes STATE_DIR/session-scope.txt once, at a fresh start, and
+# only when the session starts in a subproject. Every Stop and SessionStart
+# passes the folder the session runs in now. The file is removed for good,
+# and the whole repository counts, as for a session started at the root,
+# the first time that folder lies outside the scope, or once the session is
+# seen in another checkout of the repository: a hook there removes this
+# checkout's file, and a run directory there removes it here. Comparison is
+# exact, so a folder spelled differently drops the scope too: being unscoped
+# only ever makes Stop see more.
+# mycelium_drop_scope_outside REPO_ROOT CWD [force]: with ``force`` the
+# scope is dropped even when CWD lies inside it (CWD is in a submodule).
+# True when every component of RELATIVE below BASE is a real folder (none a
+# link), so a path built from them stays inside BASE.
+mycelium__no_linked_component() {
+  local path="$1"
+  local rest="$2"
+  local part=""
+  while [[ -n "$rest" ]]; do
+    part="${rest%%/*}"
+    [[ "$rest" == */* ]] && rest="${rest#*/}" || rest=""
+    [[ -n "$part" && "$part" != . ]] || continue
+    [[ "$part" != .. ]] || return 1
+    path="$path/$part"
+    [[ -d "$path" && ! -L "$path" ]] || return 1
+  done
+}
+
+# True when MYCELIUM_STATE_DIR is unset or a plain relative path (no empty,
+# "." or ".." component). Only then can every checkout find this session's run
+# directory by the same path, so only then is a subproject scope recorded.
+mycelium__plain_state_override() {
+  local rest="${MYCELIUM_STATE_DIR:-}" part=""
+  [[ "$rest" != /* ]] || return 1
+  while [[ -n "$rest" ]]; do
+    part="${rest%%/*}"
+    [[ "$rest" == */* ]] && rest="${rest#*/}" || rest=""
+    [[ -n "$part" && "$part" != . && "$part" != .. ]] || return 1
+  done
+}
+
+mycelium_drop_scope_outside() {
+  local repo_root="$1"
+  local cwd="$2"
+  local file="${STATE_DIR:-}/session-scope.txt"
+  local override="${MYCELIUM_STATE_DIR:-}"
+  local repo="" here="" rel="" root="" roots="" inside=false
+  local line="" other="" host="" sid="${HOST_SESSION_ID:-}" sibling=""
+  local own=false
+  # This checkout's file: in STATE_DIR when it is this session's own run
+  # directory, or, before the state runner has run (an early check), in the
+  # run directory a relative or default state folder gives.
+  [[ "${MYCELIUM_SESSION_SCOPED:-false}" == true && -n "${STATE_DIR:-}" \
+    && "$STATE_DIR" != "${MYCELIUM_SHARED_STATE_DIR:-}" ]] && own=true
+  repo=$(cd "$repo_root" 2>/dev/null && pwd -P) || repo=""
+  if [[ "$own" != true && -z "${STATE_DIR:-}" && -n "$repo" && "$override" != /* ]] \
+    && mycelium_valid_session_id "$sid" \
+    && mycelium__no_linked_component "$repo" "${override:-.mycelium}/run/$(mycelium_hook_host)/$sid"; then
+    file="$repo/${override:-.mycelium}/run/$(mycelium_hook_host)/$sid/session-scope.txt"
+    own=true
+  fi
+  if [[ "$own" == true && -f "$file" && ! -L "$file" ]]; then
+    # Read once: a concurrent Stop may remove the file meanwhile.
+    roots=$(cat "$file" 2>/dev/null) || roots=""
+    here=$(cd "$cwd" 2>/dev/null && pwd -P) || here=""
+    if [[ -n "$roots" && -n "$repo" && -n "$here" ]]; then
+      rel="$here/"
+      case "$rel" in
+        "$repo/"*)
+          rel="${rel#"$repo"/}"
+          while IFS= read -r root; do
+            [[ -n "$root" ]] || continue
+            case "$rel" in "$root/"*) inside=true ;; esac
+          done <<<"$roots"
+          ;;
+      esac
+    fi
+    # Inside the scope by path, but in a repository of its own there (a
+    # submodule or a nested clone): not this checkout's scope either.
+    if [[ "$inside" == true ]]; then
+      line=$(git -c core.fsmonitor=false -C "$here" rev-parse --show-toplevel 2>/dev/null) || line=""
+      line=$(cd "$line" 2>/dev/null && pwd -P) || line=""
+      [[ "$line" == "$repo" ]] || inside=false
+    fi
+  fi
+  # Other checkouts of this repository (only when it has linked worktrees,
+  # which plain file tests tell): a run directory there means this session
+  # was there; a scope file there was recorded before this checkout saw it.
+  if [[ -n "$repo" && "$override" != /* ]] && mycelium_valid_session_id "$sid" \
+    && { [[ -f "$repo/.git" ]] || [[ -d "$repo/.git/worktrees" ]]; }; then
+    host=$(mycelium_hook_host)
+    while IFS= read -r line; do
+      [[ "$line" == "worktree "* ]] || continue
+      other=$(cd "${line#worktree }" 2>/dev/null && pwd -P) || continue
+      [[ "$other" != "$repo" ]] || continue
+      sibling="$other/${override:-.mycelium}/run/$host/$sid"
+      [[ -e "$sibling" ]] || continue
+      inside=false
+      # Remove only through real folders inside that checkout.
+      if mycelium__no_linked_component "$other" "${override:-.mycelium}/run/$host/$sid"; then
+        rm -f "$sibling/session-scope.txt" 2>/dev/null || true
+      fi
+    done < <(git -C "$repo" worktree list --porcelain 2>/dev/null)
+  fi
+  # A submodule is a checkout of its own: the enclosing checkout's scope
+  # cannot hold the folder the session is in now, even one inside the scope
+  # (``force``). The filesystem monitor is off for this one lookup: it would
+  # run the enclosing checkout's monitor, with no time limit.
+  if [[ -z "${STATE_DIR:-}" && -n "$repo" ]]; then
+    other=$(git -c core.fsmonitor=false -C "$repo" \
+      rev-parse --show-superproject-working-tree 2>/dev/null) || other=""
+    if [[ -n "$other" && "$other" != "$repo" ]]; then
+      mycelium_drop_scope_outside "$other" "$cwd" force
+    fi
+  fi
+  [[ "${3:-}" != force ]] || inside=false
+  [[ "$inside" == true || "$own" != true ]] && return 0
+  rm -f "$file" 2>/dev/null || true
+}
+
 # mycelium_take_moved_transaction REPO_ROOT SID MODE: take over this host
 # session's reservation from a sibling checkout of the same repository.
 #
@@ -1139,7 +1265,7 @@ mycelium__take_moved_from() {
       # reflected (mycelium-reminded.tmp).
       helper="${MYCELIUM_SESSION_CHANGES_HELPER:-$MYCELIUM__HOOKS_DIR/../scripts/session_file_changes.py}"
       start_ts=$(head -1 "$run/session-start-ts.tmp" 2>/dev/null || true)
-      collect_args=(collect --repo-root "$other" \
+      collect_args=(collect --classes --repo-root "$other" \
         --baseline "$run/session-file-baseline.json" \
         --exclude ".living/log/LOG_REGISTRY.md" --exclude-prefix ".living/log/" \
         --exclude ".living/INDEX.md")
@@ -1149,9 +1275,12 @@ mycelium__take_moved_from() {
         || ! changes=$(python3 "$helper" "${collect_args[@]}" 2>/dev/null); then
         carried="$other (could not compare with this session's baseline)"$'\n'
       else
+        # Project work only: notes are reflection, never work that owes
+        # one, as in Stop's own count.
         while IFS= read -r entry; do
-          [[ -n "$entry" ]] && carried="$carried$other/$entry"$'\n'
-        done <<<"$changes"
+          [[ -n "$entry" ]] || continue
+          carried="$carried$other/$entry"$'\n'
+        done < <(mycelium_changes_of work <<<"$changes")
       fi
       if [[ -f "$run/moved-checkout-changes.tmp" \
         && ! -L "$run/moved-checkout-changes.tmp" ]]; then
@@ -1329,6 +1458,37 @@ mycelium_emit_stop_block() {
   mycelium__fast_write "{\"decision\": \"block\", \"reason\": $escaped_reason}"$'\n'
 }
 
+# What a changed path is (project work, notes, runtime state) is decided in
+# scripts/path_class.py and nowhere else. Hooks read its answer through the
+# two helpers below and keep no folder pattern of their own.
+#
+# mycelium_changes_of LABEL...: from labelled lines on stdin (a label, a tab,
+# a path), print the paths whose label is one of LABEL. The lines come from
+# `session_file_changes.py collect --classes` (labels work, notes,
+# other-notes) or from mycelium_classify_paths (project, notes, runtime). A
+# line with no label is skipped.
+mycelium_changes_of() {
+  local line="" label="" want=""
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    label=${line%%$'\t'*}
+    [[ "$label" != "$line" ]] || continue
+    for want in "$@"; do
+      if [[ "$label" == "$want" ]]; then
+        printf '%s\n' "${line#*$'\t'}"
+        break
+      fi
+    done
+  done
+  return 0
+}
+
+# mycelium_classify_paths: label each repository-relative path on stdin (one
+# per line) as project, notes or runtime. Fails, printing nothing usable,
+# when the classifier cannot run; a caller must then not guess.
+mycelium_classify_paths() {
+  python3 -I "$MYCELIUM__HOOKS_DIR/../scripts/path_class.py"
+}
+
 mycelium_living_changed() {
   local repo_root="$1"
   local baseline_file="$2"
@@ -1350,31 +1510,13 @@ mycelium_living_changed() {
   fi
 
   # Rolling-upgrade fallback for sessions whose baseline predates content
-  # fingerprints. Nanosecond mtimes avoid the old same-second false negative,
-  # and every finding file is checked rather than only the directory mtime.
-  python3 - "$repo_root" "$reminder_ts" <<'PY' >/dev/null 2>&1
-import os
-import sys
-from pathlib import Path
-
-root = Path(sys.argv[1])
-try:
-    threshold_ns = int(sys.argv[2]) * 1_000_000_000
-except ValueError:
-    threshold_ns = 0
-living = root / ".living"
-paths = [living / name for name in ("learnings.md", "decisions.md", "conventions.md")]
-findings = living / "findings"
-if findings.is_dir() and not findings.is_symlink():
-    paths.extend(path for path in findings.rglob("*") if path.is_file())
-for path in paths:
-    try:
-        if path.stat().st_mtime_ns > threshold_ns:
-            raise SystemExit(0)
-    except OSError:
-        pass
-raise SystemExit(1)
-PY
+  # fingerprints: a reflection file modified since the reminder. The helper
+  # chooses the files, as it does for a fingerprinted baseline; without it
+  # nothing can be called reflection.
+  [[ -f "$helper" ]] || return 1
+  [[ "$reminder_ts" =~ ^[0-9]{1,18}$ ]] || reminder_ts=0
+  python3 "$helper" living-touched-since \
+    --repo-root "$repo_root" --since "$reminder_ts" >/dev/null 2>&1
 }
 
 # The post-action protocol is shown once per work cycle, on the cycle's first
@@ -2142,6 +2284,9 @@ except Exception:
     pass
 for slot, status, output in records:
     out.write(slot.encode() + b"\0" + str(status).encode() + b"\0" + output + b"\0")
+# Last: bash keeps the records only once it has read this one, so output cut
+# short (an interpreter killed when its start ran out of time) is never used.
+out.write(b"end:\0" + b"0\0" + b"\0")
 out.flush()
 '
 
@@ -2204,6 +2349,22 @@ mycelium__payload_slot_var() {
   MYCELIUM__PC_VAR="MYCELIUM__PC_SLOT_$slot"
 }
 
+# Runs the preload decoder on stdin. It is the first python3 most hooks
+# start, and it writes nothing, so its start is bounded (mycelium-python.sh):
+# when time runs out it adds a `stall:` record instead.
+mycelium__preload_python() {
+  local status=0
+  if ! mycelium__python_start_bounded || [[ "${MYCELIUM__PYTHON_STATE:-}" == ok ]]; then
+    python3 -c "$MYCELIUM__PY_PRELOAD" "$@"
+    return
+  fi
+  mycelium__run_bounded "$(mycelium__python_start_limit)" \
+    python3 -c "$MYCELIUM__PY_PRELOAD" "$@" || status=$?
+  if (( status == 137 )); then
+    printf '%s\0%s\0\0' 'stall:' 0
+  fi
+}
+
 # mycelium_payload_preload VAR SLOT...: decode the named fields of the payload
 # held in variable VAR in a single Python process, keeping the exact stdout
 # and exit status each decoder would have produced. Slots are `get:PATH`,
@@ -2258,21 +2419,56 @@ mycelium_payload_preload() {
   fi
 
   MYCELIUM__PC_ENC=""
+  # A python3 already found stalled is not started again; the hook's
+  # mycelium_python_stalled check then ends it.
+  if mycelium__python_start_bounded && [[ "${MYCELIUM__PYTHON_STATE:-}" == stalled ]]; then
+    [[ "$restore_nocasematch" == false ]] || shopt -s nocasematch
+    return 0
+  fi
+  # Records are kept only once the decoder's closing `end:` record arrives:
+  # output cut short is dropped whole, and each read then decodes on its own.
+  # A `stall:` record that is a record of its own (the start ran out of time
+  # before any output) is the stall verdict; after partial output it cannot
+  # be told apart, so the hook's own stall check decides.
+  local -a kept_vars=() kept_outputs=() kept_statuses=()
+  local enc="" ended=false
   while IFS= read -r -d '' slot \
     && IFS= read -r -d '' status \
     && IFS= read -r -d '' output; do
-    if [[ "$slot" == "env:" ]]; then
-      MYCELIUM__PC_ENC="$output"
-      continue
-    fi
+    case "$slot" in
+      env:)
+        enc="$output"
+        continue
+        ;;
+      end:)
+        ended=true
+        break
+        ;;
+      stall:)
+        if (( ${#kept_vars[@]} == 0 )) && [[ -z "$enc" ]]; then
+          mycelium__python_start_status 137 || true
+        fi
+        break
+        ;;
+    esac
     mycelium__payload_slot_ok "$slot" || continue
     [[ "$status" =~ ^[0-9]+$ ]] || continue
     mycelium__payload_slot_var "$slot"
-    var="$MYCELIUM__PC_VAR"
-    printf -v "${var}_O" '%s' "$output"
-    printf -v "${var}_S" '%s' "$status"
+    kept_vars+=("$MYCELIUM__PC_VAR")
+    kept_outputs+=("$output")
+    kept_statuses+=("$status")
   done < <(printf '%s' "${!__mycelium_name}" \
-    | python3 -c "$MYCELIUM__PY_PRELOAD" "${argv[@]}" 2>/dev/null)
+    | mycelium__preload_python "${argv[@]}" 2>/dev/null)
+  if [[ "$ended" == true ]]; then
+    mycelium__python_start_status 0 || true
+    MYCELIUM__PC_ENC="$enc"
+    local i=0
+    while (( i < ${#kept_vars[@]} )); do
+      printf -v "${kept_vars[$i]}_O" '%s' "${kept_outputs[$i]}"
+      printf -v "${kept_vars[$i]}_S" '%s' "${kept_statuses[$i]}"
+      i=$((i + 1))
+    done
+  fi
 
   MYCELIUM__PC_RAW="${!__mycelium_name}"
   MYCELIUM__PC_READY=true
@@ -2359,9 +2555,11 @@ mycelium_json_get() {
       # stdout and report whatever it would.
       mycelium__payload_write && return "$MYCELIUM__PC_STATUS"
     fi
+    mycelium__python_known_stalled && return 1
     printf '%s' "${!2}" | python3 -c "$MYCELIUM__PY_JSON_GET" "$__mycelium_path"
     return
   fi
+  mycelium__python_known_stalled && return 1
   python3 -c "$MYCELIUM__PY_JSON_GET" "$__mycelium_path"
 }
 
@@ -2374,10 +2572,12 @@ mycelium_json_get_optional_string() {
     if mycelium__payload_cached "opt:$__mycelium_path" "$2"; then
       mycelium__payload_write && return "$MYCELIUM__PC_STATUS"
     fi
+    mycelium__python_known_stalled && return 1
     printf '%s' "${!2}" \
       | python3 -c "$MYCELIUM__PY_JSON_OPTIONAL_STRING" "$__mycelium_path"
     return
   fi
+  mycelium__python_known_stalled && return 1
   python3 -c "$MYCELIUM__PY_JSON_OPTIONAL_STRING" "$__mycelium_path"
 }
 
@@ -2389,10 +2589,53 @@ mycelium_bash_exit() {
     if mycelium__payload_cached "exit:" "$1"; then
       mycelium__payload_write && return "$MYCELIUM__PC_STATUS"
     fi
+    mycelium__python_known_stalled && return 1
     printf '%s' "${!1}" | python3 -c "$MYCELIUM__PY_BASH_EXIT"
     return
   fi
+  mycelium__python_known_stalled && return 1
   python3 -c "$MYCELIUM__PY_BASH_EXIT"
+}
+
+# mycelium_post_tool_bash_exit VAR: the exit status of the Bash call whose
+# PostToolUse or PostToolUseFailure payload is held in variable VAR, read the
+# way each host proves it. Sets MYCELIUM_HOOK_EVENT, MYCELIUM_BACKGROUND_LAUNCH
+# (1 when the hook ran as a background job started, before it ended) and
+# MYCELIUM_BASH_EXIT (a number, or empty when the host gave no status).
+# - A background launch: no status yet, whatever the payload says.
+# - Claude's PostToolUseFailure: "Exit code N" in its error text, else none
+#   (a denied, interrupted or timed-out call carries no code).
+# - Claude's PostToolUse fires only for a successful call and its response
+#   has no exit field, so the event is the evidence: 0. A number decoded from
+#   the response would come from the command's own output.
+# - Other hosts: the structured exit field of the response, when there is one
+#   (Codex's Bash response is empty: no status).
+# Callers preload: opt:hook_event_name, get:tool_input.run_in_background,
+# get:tool_response.backgroundTaskId, opt:error and exit:.
+mycelium_post_tool_bash_exit() {
+  mycelium__payload_name_ok "$1" || return 1
+  MYCELIUM_HOOK_EVENT=$(mycelium_json_get_optional_string 'hook_event_name' "$1") \
+    || MYCELIUM_HOOK_EVENT=""
+  MYCELIUM_BACKGROUND_LAUNCH=0
+  if [[ "$(mycelium_json_get 'tool_input.run_in_background' "$1")" == "True" \
+    || -n "$(mycelium_json_get 'tool_response.backgroundTaskId' "$1")" ]]; then
+    MYCELIUM_BACKGROUND_LAUNCH=1
+  fi
+  MYCELIUM_BASH_EXIT=""
+  if [[ "$MYCELIUM_HOOK_EVENT" == "PostToolUseFailure" ]]; then
+    local failure_text
+    failure_text=$(mycelium_json_get_optional_string 'error' "$1") || failure_text=""
+    if [[ "$failure_text" =~ ^Exit\ code\ (-?[0-9]+) ]]; then
+      MYCELIUM_BASH_EXIT="${BASH_REMATCH[1]}"
+    fi
+  elif [[ "$MYCELIUM_BACKGROUND_LAUNCH" == 1 ]]; then
+    :
+  elif [[ "$(mycelium_hook_host)" == "claude" \
+    && ( -z "$MYCELIUM_HOOK_EVENT" || "$MYCELIUM_HOOK_EVENT" == "PostToolUse" ) ]]; then
+    MYCELIUM_BASH_EXIT=0
+  else
+    MYCELIUM_BASH_EXIT=$(mycelium_bash_exit "$1")
+  fi
 }
 
 # mycelium_edit_status VAR: print true, false, or unknown for the edit whose
@@ -2402,6 +2645,7 @@ mycelium_edit_status() {
   if mycelium__payload_cached "edit:" "$1"; then
     mycelium__payload_write && return "$MYCELIUM__PC_STATUS"
   fi
+  mycelium__python_known_stalled && return 1
   printf '%s' "${!1}" | python3 -c "$MYCELIUM__PY_EDIT_STATUS"
 }
 
@@ -2419,6 +2663,10 @@ mycelium_session_start_cwd() {
       echo ""
       return 0
     fi
+  fi
+  if mycelium__python_known_stalled; then
+    echo ""
+    return 0
   fi
   echo "${!1}" | python3 -c "$MYCELIUM__PY_START_CWD" 2>/dev/null || echo ""
 }

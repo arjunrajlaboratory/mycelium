@@ -25,7 +25,77 @@ something new and durable, add it here in the same PR.
 - macOS ships bash 3.2 as `/bin/bash`. To force the hook suites onto it, put a
   directory containing `bash -> /bin/bash` first on `PATH`. Hook code must work
   on both 3.2 and current bash (regression pattern 43).
-- macOS has no `timeout` binary.
+- macOS has no `timeout` binary. To bound a child in hook code, run it in its
+  own process group: `set -m` around a backgrounded leader subshell, inside a
+  subshell function so job control does not leak. The leader starts a system
+  timer (`/bin/sleep`, never `sleep` from PATH), runs the child in a wrapper
+  that SIGKILLs the timer when the child exits, then waits for the timer:
+  exit 0 means time ran out, so `kill -KILL 0`; otherwise reap the wrapper.
+  Lessons behind each part:
+  - Killing only the child's PID is not enough: a shim's own children keep a
+    `$(...)` pipe open. The group kill reaches them.
+  - A watchdog outside the group dies with its caller when the PreToolUse
+    wrapper SIGKILLs its group, leaving the child running forever.
+  - Do not cancel a watchdog with a trapped signal: a host may start hooks
+    with TERM ignored, which a non-interactive bash cannot trap again. Keep
+    every process the leader's own child, so all are reaped: a killed,
+    reparented watchdog leaves a zombie where PID 1 never reaps.
+  - The group is a background group. If the hook has a controlling terminal
+    and any member touches it, SIGTTIN/SIGTTOU stops the whole group, timer
+    included. Run `trap '' TTIN TTOU TSTP` in the leader before forking
+    (children inherit the ignore, so a terminal read fails with EIO).
+  - A relative PATH entry runs a project file as the timer, and a timer that
+    returns at once kills a valid child.
+  - Send the function's stderr to `/dev/null`: bash prints `Killed: 9`, and
+    now and then a harmless `setpgid` race message.
+  - A background job reads `/dev/null` where job control is off, as it is
+    inside the leader. A child that must read the caller's stdin gets it
+    through a saved descriptor (`exec 9<&0`, then `<&9`).
+  Test under `pty.fork()`, with a launcher that ignores TERM, and with a
+  child that sends `kill -TTIN 0`. See `mycelium__run_bounded` in
+  `skills/core/hooks/mycelium-python.sh`.
+- `subprocess.run(..., timeout=...)` kills only the process it started. A
+  test whose subject makes its own process groups (the Python probe) leaves
+  them behind when it hangs, stopped for hours if the group was stopped.
+  `test_antigravity_auto_host.py` checks after every test for processes that
+  name the test's `tmp_path`, kills their groups (SIGCONT, then SIGKILL) and
+  fails the test; do the same in a new module that spawns process groups.
+- Pass `-ww` to every `ps` whose `command` or `args` column is read through a
+  pipe. Under pytest on Linux, procps cut `ps -A -o pid=,command=` to 80
+  columns, while the same call from a plain process was not cut, so the
+  failure shows up only in CI. A check that slows or kills only when `ps`
+  matches should also prove that it matched (a marker file), or it passes
+  without testing anything.
+- Bound a hook's Python by its **first start**, not by its work. The Claude
+  Code and Codex hooks run the read-only payload decoder (or, where nothing
+  is decoded first, `python3 -I -S -c pass`) under that timer and exit 0 when
+  it runs out; later calls are not bounded, so no write is killed half way.
+  Only the first start in a hook's process tree is bounded: a start that
+  answered exports `MYCELIUM__PYTHON_STATE=ok` to the hooks and phases it
+  runs. A bounded child turns a slow but working interpreter into a failure
+  its parent may act on: Stop read a stalled lineage phase's exit 0 as
+  "consolidated" and deleted the raw events, and exit 1 there blocks Stop.
+  Keep the limit (10 s) well above a slow start, and test with a fake
+  `python3` that sleeps past the limit and then works, not only one that
+  hangs.
+  Bounding the decoder adds no interpreter (the hooks' launch counts are
+  pinned); a separate probe costs one per hook. Claude Code and Codex both
+  let a command hook run ten minutes by default, so without this a `python3`
+  that never starts holds each hook that long, and one that answers after a
+  minute costs a minute per call (two or three calls per hook).
+- An endpoint scanner can hold a newly created executable for most of a
+  second on its first exec, and longer under load. A timing test with a fake
+  interpreter should run the fake once before the timed call.
+- Bash 3.2 and 5 disagree on an escaped quote in a double-quoted pattern
+  replacement: `"${v//x/\'}"` gives `\'` on 3.2 and `'` on 5. Put the
+  replacement in a variable (`q="'"; "${v//x/$q}"`), and run any new
+  string-munging line under both shells (regression pattern 43). The same
+  holds for an escaped slash: `${v//a\/b/c\/d}` leaves `c\/d` in the
+  result on 3.2. Put both the pattern and the replacement in variables.
+- A test that only checks a hook's text under the default `bash` never sees
+  a 3.2 bug. When a hook builds an agent-facing path or command with a
+  pattern replacement, add one test that runs it with `/bin/bash`
+  explicitly (see `test_directive_names_the_private_handoff_under_bash_32`).
 - A symlink anywhere under `.living` turns every base hook off for the project,
   the I/O observer's Post included. A test that needs one (an edit through a
   `.living` link) must create it after the work cycle starts and remove it
@@ -85,14 +155,122 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
   matches a tool name in command text must accept a path before it.
 - Useful flags: `--output-format stream-json --verbose < /dev/null`.
   Allow-list Bash narrowly; `Bash(bash run.sh)` does not cover
-  `bash analysis/x/run.sh`.
+  `bash analysis/x/run.sh`. The stream shows hook output for SessionStart
+  only. For PostToolUse and Stop, add `--include-hook-events`, or read the
+  saved transcript (`~/.claude/projects/<project>/<session-id>.jsonl`,
+  attachments of type `hook_additional_context` and `hook_blocking_error`).
+- **Start from a clean environment when the run should look like a user's
+  terminal.** A `claude -p` started from inside another Claude Code session
+  inherits its `CLAUDE_CODE_*` variables (in one measurement the first
+  request was about 13k tokens larger). Use `env -i` with only `HOME`,
+  `USER`, `PATH`, `TMPDIR`, `LANG`, `TERM` and the `MYCELIUM_*` variables the
+  test needs; keychain sign-in still works.
+- For a new analysis, or new work on an existing one, the `analyze` skill
+  first offers a planning discussion, so a headless prompt ends at that
+  offer unless it says to go ahead without asking. Reruns, debugging,
+  parameter changes, and an analysis whose documentation already records
+  planning as `discussed` or `skipped` get no offer and run straight away
+  (`skills/analyze/references/planning.md`), so immediate execution there is
+  not a regression.
+- Do not edit a shell script while a batch is running it. Bash reads a
+  script as it goes, so an edit shifts what a running copy executes next.
+  Write the change as a new script file.
 - **Skill dispatch is not guaranteed.** With the same prompt, the agent loads
   a skill in most runs but not all: "run the analysis in analysis/x" skipped
-  `analyze` in one of four runs. A rule every analysis session must follow
-  cannot live only in a skill; put it in the post-action directive (which
-  reaches every session after analysis code runs) or `MYCELIUM.md`. To test
-  that path, remove the skill from a copy of the candidate
-  (`rm -r <copy>/skills/analyze`) and run against that copy.
+  `analyze` in one of four runs, and Sonnet skipped it in two of two runs of a
+  plain analysis request. A rule every analysis session must follow cannot
+  live only in a skill, and not only in `MYCELIUM.md` or the post-action
+  directive either (next two items). To test that path, remove the skill from
+  a copy of the candidate (`rm -r <copy>/skills/analyze`) and run against
+  that copy.
+- **`MYCELIUM.md` reaches the agent only when the agent opens it, which it
+  does when the work looks substantial, and sometimes only the top.** Claude
+  Code loads the generated `CLAUDE.md`, whose managed block says to read
+  `MYCELIUM.md` before substantial work; it does not load `MYCELIUM.md`.
+  Measured on 2026-12-09 (Claude Code 2.1.332, Mycelium 0.11.0, 23 headless
+  sessions in fresh projects, natural prompts, hooks and plugin skills on,
+  `CLAUDE.md` confirmed in context):
+
+  | Prompt | Sessions | Opened `MYCELIUM.md` | Loaded a skill |
+  |---|---|---|---|
+  | Quick data question | 5 | 0 | 0 |
+  | Analysis request that stopped at the plan | 3 | 0 | 3 |
+  | Analysis request told to go ahead, Opus | 3 | 3, first 80 lines only | 3 |
+  | Analysis request told to go ahead, Sonnet | 2 | 2, whole file | 0 |
+  | Same request with `analyze` removed | 5 | 5, whole file | n/a |
+  | Small code change | 5 | 5, whole file | 0 |
+
+  Every read was the session's first or second tool call. The first 80
+  lines stop one item into "While Working", so that read misses most
+  standing rules and the hook health check. Runs of one prompt on one model
+  were close to identical (same first command), so read these as per-prompt
+  observations, not independent samples.
+
+  Most rules still got followed: the ten sessions that ran a full analysis
+  all updated the manifest and wrote a `.living` entry, and nine gave the
+  analysis its own folder with an UPPER_SNAKE_CASE.md file and a `run.sh`.
+  The workflow-tool status check ran before the first analysis code in 9 of
+  the 15 sessions that ran code. What fails is a rule only `MYCELIUM.md`
+  carries, in a session that does not open it. With the project's hook
+  registrations removed, 2 of 6 sessions told the user the hooks were not
+  running (code change 2 of 2, question 0 of 2, analysis 0 of 2).
+
+  Two variants were tried and neither is built. With a 1 KB digest of the
+  standing rules inside the `CLAUDE.md` managed block, 6 of 6 hooks-off
+  sessions said so, and with an `@MYCELIUM.md` import there 3 of 3 (some in
+  a message during the session, not the final one). The digest added about
+  400 tokens to every request and the import about 6,300 (a clean first
+  request was 23,700). With the digest and hooks on (7 Opus sessions), the
+  status check ran before the first analysis code in 5 of 5 sessions that
+  ran code, and quick questions took no extra steps, but only 2 of 5 opened
+  `MYCELIUM.md`, top only: rules in the block replace reading the file, so
+  the block would have to hold every rule that must not be missed.
+
+  Until something like that exists, a rule that must reach the agent before
+  any analysis runs, where the post-action directive is too late, goes in
+  the SessionStart context; a copy in `MYCELIUM.md` reaches only sessions
+  that open the file.
+- **The post-action directive does not follow every analysis run.** In the
+  same measurement it appeared in 6 of 15 sessions that ran analysis code.
+  The Stop check blocked 7 of the 15, and all 15 ended with a `.living`
+  entry. Replaying those sessions' commands through
+  `extract_data_lineage_event.py --check-post-action` on `main` two days
+  later (2026-12-11) showed two shapes that are not counted as an execution:
+  a script run in the same command that writes it with a heredoc, which is
+  how agents often write and run a script in one call, and
+  `cd "$PWD"; bash analysis/x/run.sh`. Stop is the hook that reaches every
+  session; treat the post-action directive as a prompt that often arrives,
+  not a guarantee.
+- **A project inside an agent session's scratchpad does not get its
+  `CLAUDE.md` loaded.** Checked on Claude Code 2.1.332 (December 2026): a
+  headless session started in such a folder, whose `CLAUDE.md` held a code
+  word, answered that it had been given none. Hooks and `--plugin-dir`
+  skills still run there, so the run looks normal. A live test of anything
+  that depends on `CLAUDE.md`, or on the agent following its pointer to
+  `MYCELIUM.md`, needs a project folder somewhere else, such as one made
+  with `mktemp -d` under `$TMPDIR`; confirm with a code word in a
+  `CLAUDE.md` there before trusting a run, or compare the first request's
+  input tokens with and without the file. In the read-rate measurement
+  above, a project whose `CLAUDE.md` was not loaded gave 0 of 3 for the
+  skill-led analysis and a partial, self-discovered read in code-change
+  sessions. The
+  first Claude Science live runs were made in a scratchpad before this was
+  known and were repeated in such a folder. The agent ran the check first
+  in both places; with `CLAUDE.md` loaded it then read `MYCELIUM.md` and
+  asked before running anything, and without it the agent ran the analysis
+  in the shell and asked at the end.
+- **A new fixed SessionStart line needs a short first sentence.** Over its
+  cap, the context keeps only the first sentence of each fixed line
+  (`note_advisory`), and a large project with long paths has little room
+  to spare there (`test_session_start_cap.py`): about 250 characters in
+  early December 2026 and about 140 a few days later, after other lines
+  grew. A line that is not registered, or whose first sentence holds
+  absolute paths, pushes the project summary and knowledge map out. Write
+  the first sentence so it says what to do with no path in it, and put the
+  full command second. Better, give the line only to sessions that can need
+  it: the Claude Science line appeared in every Claude Code session until a
+  merge with `main` left it no room, and now appears only when a settings
+  file switches that plugin on.
 - Do not add `--disable-slash-commands` to a run that should exercise
   Mycelium: it disables all skills, plugin skills included, not only typed
   slash commands (`claude --help`: "Disable all skills and commands"). It
@@ -107,8 +285,50 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
   the main checkout while the session works in a worktree" case cannot be
   reproduced from the CLI; only unit tests cover it.
 - Isolate the knowledge layer: launch with `MYCELIUM_KNOWLEDGE_DIR=<scratch>/knowledge`
-  (containing a fresh `.last-audit`), or SessionStart may direct the agent to
-  audit the real `~/.mycelium/knowledge`.
+  (containing a fresh `.last-audit`), or SessionStart audits the real
+  `~/.mycelium/knowledge` (it rewrites that store's stamp and `INDEX.md`
+  counts) and lists its promotion candidates. A missing directory is not
+  created; SessionStart only names the `init_knowledge.py` command. Tests
+  that pin hook interpreter counts need an existing store with a fresh stamp
+  too: every start adds a launcher and a detached worker after the output
+  (the worker checks the store and whether the audit is due). The audit's
+  notice appears at the start after the one that ran it; tests set
+  `MYCELIUM_KNOWLEDGE_AUDIT_WAIT=1` to have the start wait for it (a test
+  helper that strips `MYCELIUM_*` variables must set it again).
+- **Plugin state is per directory.** `claude plugin list --json` reports
+  `enabled` as it applies to the directory it runs in, and
+  `claude plugin disable <id> --scope local` writes one `enabledPlugins`
+  entry into that project's `.claude/settings.local.json` (the file that
+  holds Mycelium's hooks) without touching user settings. `claude plugin
+  enable <id> --scope local` reverses it. To try a per-project plugin change,
+  use a scratch git repository and any installed plugin, then delete the
+  folder. One plugin can appear in the list once per installed scope.
+  The list reads settings files only: a plugin turned on for one launch
+  with `--settings '{"enabledPlugins":{...}}'` loads in that session, while
+  `claude plugin list` run from that session's shell still reports it off.
+  A check built on the list needs the plugin enabled in a settings file.
+  Enabling a plugin with `--scope local` when it is off at user scope also
+  adds a local-scope row to the user's plugin registry, and
+  `claude plugin list` then shows that row in every folder. Remove it from
+  the scratch folder with
+  `claude plugin uninstall <id> --scope local --keep-data`; the user-scope
+  install and the plugin cache stay.
+- **Claude Science cells cannot be exercised from the CLI on macOS.** With
+  its core plugin enabled, `claude -p` connects the plugin's `code` server
+  with no tools (core plugin 0.7.47, December 2026): cells run only in the
+  desktop app's own chats and on Linux lab machines. Such a run shows skill
+  dispatch only. Do not read it as evidence about cells and Mycelium's
+  record; that needs a desktop chat or a Linux machine.
+- **Changing agent-facing hook text.** The canonical lifecycle-audit prompt
+  tells the child exactly what to write to `.living/`, so it proves dispatch
+  and Stop, not whether the text still produces useful entries. For that, also
+  run a natural before/after task: one disposable repository per arm,
+  initialized by that arm's own `init_repo.py` (a `git worktree add --detach`
+  of `origin/main`, and the frozen candidate), a seeded analysis with a real
+  gotcha (a sentinel missing value, a label with trailing whitespace), a
+  natural prompt that does not mention `.living/`, and
+  `--permission-mode auto`. Compare the injected text, the entries written,
+  Stop blocks, turns and cost from the stream's `result` event.
 
 ### Codex
 
@@ -133,6 +353,18 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
   from `modified` to `trusted` across the launch. Don't rely on it. Check
   `hooks/list` after the launch and ask for approval only if it still says
   `modified`.
+- **A Codex launch can reinstall a git-marketplace plugin when its ref has
+  moved.** On Codex CLI 0.177.1 (December 2026), a `codex exec` started two
+  minutes after a PR merged to `main` refreshed the `mycelium@mycelium`
+  install from GitHub `main` in place. The folder kept its name, with the same
+  version and timestamp, but `.codex-marketplace-install.json` now named the
+  new revision. All 13 hooks went from `trusted` to `modified` within two
+  seconds of the launch, so most of that run's hooks were skipped.
+  - Before a live check on the installed build, compare that file's
+    `revision` with `git ls-remote origin refs/heads/main`. If they differ,
+    the first launch will reset trust: ask the user to approve the hooks
+    after that launch, then run the check.
+  - Check `hooks/list` after the run as well as before it.
 - Running hooks writes `__pycache__` files into the installed bundle. A hash
   comparison after a run shows them as extra files; the source files must
   still match.
@@ -428,7 +660,18 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
 - When rounds stop converging, change the design rather than adding another
   heuristic: an exact-grammar reader that refuses everything else, an allowlist
   instead of a blocklist, positive proof instead of gap-by-default, warn-only
-  instead of blocking.
+  instead of blocking. The develop skill's step 8 makes this a rule with a
+  trigger (two rounds in the same family and module, or a finding caused by
+  the previous fix). A survey on 2026-12-11 of about 900 review findings and
+  maintainer-session defects found most review effort spent on branches where
+  this lesson was known but applied late: one provenance branch ran 26 rounds
+  at about three findings per round without reaching zero.
+- Keep each round's reproducers in the module's corpus under
+  `skills/core/scripts/testdata/corpora/` and run `tools/corpus_flip_check.py`
+  before asking for the next round. It lists every answer the fix changed,
+  which catches the fixes that cause the next round's findings. A per-input
+  timeout records a hang as an answer, so a regular expression that backtracks
+  shows up too.
 - **Live-testing changes to `/mycelium:review` itself.** Run
   `claude -p "/mycelium:review <scope> --no-tripwires" --plugin-dir <frozen
   candidate> --settings '{"enabledPlugins":{"mycelium@mycelium":false}}'
@@ -500,6 +743,67 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
   `.claude/settings.local.json`. Pass `--permission-mode default` too: a
   session otherwise inherits the user's default mode, such as `auto`, and the
   call may simply run.
+- **Slow work at SessionStart.** Anything that reads beyond the repository
+  (the global knowledge audit walks other projects and takes the store's
+  lock) must not run inside the health hook's locks (it held up Stop and the
+  tool hooks of a session that had started) and must not be waited on at
+  all: a deadline checked between operations does not bound a stalled read
+  or `fsync` on a network home, and the agy adapter kills a slow startup
+  hook's process group and never retries the startup. That includes a
+  `stat` or a one-line read of the global store: the hook does none.
+  Launch the work after the context is emitted, with `start_new_session`
+  and no descriptor shared with the host, bound it with a hard alarm,
+  leave its stamp unwritten on timeout or failure, and show its result at
+  the next start.
+- **An offer counts as made only once it was emitted.** The SessionStart
+  budgeter can shorten or drop an advisory after the notice was built, so
+  any "already offered" state is recorded after `mycelium_emit_context`,
+  and only when the final context carries the offer. The budgeter cuts the
+  longest advisory to its first sentence (it splits at the first `. `), so
+  make that sentence the whole offer or instruction (what, whether it is
+  optional, where or with which command); then a cut one still works, and
+  recording it does not hide anything. Keep `. ` (as in "e.g. ") out of
+  that sentence before its end. Its
+  last resort keeps the head of the context and can clip even that, so
+  count a notice as shown by its opening, or a tight cap repeats the same
+  clipped line at every start. Prefer
+  no offered-state at all (a daily repeat) when that is good enough.
+- **Hand data to an agent's command by id, not as shell text in prose.**
+  A hook that builds a command line from titles or paths (learning titles
+  hold backticks, `$(...)`, quotes, a leading `--`, a final full stop)
+  cannot make them safe by quoting: the sentence's own punctuation, a
+  budget cut inside a quoted title, or argparse all change what is
+  written, and each fix invites the next review finding. Write the data to
+  a private file and have the command take an id (as the daily audit's
+  `--candidate` does); the agent then only adds its own text. Name the
+  target store in that file too, or an override in one process becomes the
+  default in another.
+- **Byte limits on hook text cut on character boundaries.** `head -c` can
+  split a UTF-8 character; the context then reaches `python3` argv, which
+  decodes the stray byte as a lone surrogate, and a strict JSON decoder
+  rejects the whole SessionStart payload. Test hook output with long
+  non-ASCII input and encode it strictly (`context.encode("utf-8")`).
+- **Check what an automatic agent step really does before demoting it.**
+  Turning a hook's "do this in a background subagent" into an optional
+  offer can quietly end the behaviour: an offer the agent may skip is
+  mostly skipped. Before such a change, look at the evidence that the step
+  ran (for the knowledge audit, the store's `.audit-log.md`, which showed
+  daily promotions) and dry-run the new code on a copy of the real store.
+  Narrow the instruction instead (do the deterministic part in code, hand
+  the agent the list and the command) unless the user decides otherwise.
+- **A new hook registration is not an upgrade.** A plugin update does not
+  rewrite an existing repository's `.claude/settings.local.json`, so a
+  behaviour that needs a new Claude registration never reaches existing
+  projects. Put it under a registration that already exists, and check
+  that the new path cannot create Stop work (`work` in the session state)
+  where `main` did not, including when the session lock is missed.
+- **A log line is never a reason to drop an event.** The session log's
+  label is printed after the detector's verdict, as ASCII bytes, behind a
+  fallback: a `…` printed through a `C`-locale or `ascii` stdout made the
+  detector exit 70, and the hook then skipped the run altogether. Test any
+  agent- or log-facing text with `PYTHONIOENCODING=ascii LC_ALL=C`. (An
+  ascii stdout still loses a non-ASCII *command* in the payload decoder,
+  before any detector runs; that is older and separate.)
 - **Does this command open the post-action reminder?** Ask the detector
   directly, as the hook does:
   `python3 skills/core/scripts/extract_data_lineage_event.py --cwd <project> --ts 2026-01-01T00:00:00+0000 --bash-cmd '<command>' --check-post-action --bash-exit 0`.
@@ -610,4 +914,11 @@ Follow `docs/release-process.md`. Lessons from past releases:
   them. macOS also has a 1024-byte `PATH_MAX` that Linux tests never hit.
 - **Flaky tests** have fallen into four patterns: wall-clock bounds,
   lock-contention assumptions, clock-second races, and APFS filename limits.
-  Fix the pattern, then mutation-check the rewritten test.
+  Fix the pattern, then mutation-check the rewritten test. The macOS shards
+  have run pure-Python code 7–9x slower than a laptop, wall-clock, because
+  `-n auto` puts it beside workers that spawn shells. For a cost guard, time
+  CPU (`time.process_time()`), keep any absolute bound far above that (it only
+  has to catch the old algorithm), and check complexity by a timing ratio:
+  run size N and 4N alternately, keep the best of three for each, and give
+  them disjoint data so the work a linear algorithm does grows exactly 4x
+  (`test_detect_recurrence_cost_grows_linearly`).

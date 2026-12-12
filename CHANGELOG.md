@@ -7,7 +7,571 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **One rule now decides whether a changed file is notes, project work or
+  runtime state.** Stop, the edit tracker, the handover between checkouts and
+  the Antigravity adapters each had their own pattern for this, and they
+  disagreed. They now all ask `skills/core/scripts/path_class.py`: a path
+  inside `.mycelium/`, `.claude/` or `.codex/` is runtime state; otherwise a
+  path inside a folder named `.living` in any letter case is notes; everything
+  else is project work (a file that is merely named `.living` included). This
+  fixes:
+  - On a case-insensitive volume whose root notes folder is tracked as
+    `.Living`, a note written with an edit tool was counted as project work.
+    Each note then restarted the work cycle and reset the count of repeated
+    blocks, so Stop kept blocking however many notes were written. The same
+    notes are now recognized when one patch changes a project file and its
+    note together.
+  - A staged move from the project into a notes folder
+    (`git mv analysis-plan.md sub/.living/analysis-plan.md`) was accepted
+    without a reflection, because only the new path was looked at. The old
+    path now counts as a deleted project file.
+  - A session scoped to one subproject was blocked by a move out of another
+    subproject's notes (`git mv other/.living/decisions.md
+    other/decisions.md`), which is not its work.
+  - An idle session in one subproject was credited with a notes edit that
+    another session made in a sibling subproject: it got a session log, a
+    registry row and a handoff for work it did not do. Notes now count toward
+    a session only where its Stop reads them as reflection (the repository
+    root's notes, the notes folders on the session's path, and notes inside
+    its scope); a session with no scope still counts every notes folder, as
+    before. Any other notes change only moves the next turn's baseline.
+  - A file created by a shell command with a line break in its name was
+    accepted without a reflection.
+  - A file under `.living/findings/` that sits in a host's runtime folder
+    (`.living/findings/.codex/local.json`) counted as the reflection for a
+    project edit. It no longer does.
+  - Moving a tracked file over an untracked copy with the same content
+    (`git mv -f`) was accepted without a reflection, and so was undoing a
+    move into notes that had been staged before the session. A move staged
+    before the session and then moved on again was charged a second time.
+    The old path of a move is now compared on its own between the session's
+    start and now.
+  - After a turn in which only another session's files changed, Stop kept the
+    old baseline for the next turn, so those changes could later be charged
+    to this session, or hide its own. Stop now takes a fresh baseline
+    whenever the comparison saw any difference, whoever made it.
+  - New content staged at the old path of a file moved before the session,
+    with the working copy then removed (`MD`), was accepted without a
+    reflection.
+  - Committing a move that was staged before the session, with no other
+    change, was reported as new work at the old path.
+  - After another session edited or moved on a file whose move was staged
+    before this session started, Stop kept the old baseline.
+  - After an upgrade, a baseline that listed a runtime file under
+    `.living/findings/` made the next Stop see a note update that never
+    happened.
+  - A file with a line break in its name, created with an edit tool and
+    deleted again before Stop, left no activity record.
+  - With an untracked `.living/log/` holding more files than the per-folder
+    cap, another session's new log gave an idle session a log and registry
+    row of its own.
+  - An idle Stop that needed a fresh baseline took the snapshot twice.
+  - Stop judged staged and committed content by the file on disk. New code
+    staged at a moved file and then undone on disk, or committed at a moved
+    file's old path and then deleted, was accepted without a reflection, and
+    so was committing other content and putting the file back. Snapshots now
+    record the object the index holds for each changed path (`git status
+    --porcelain=v2`), and staged or committed content counts as no change
+    only when it is what was staged before the session or the bytes the
+    file held then. Each commit the session made, on any branch, is checked
+    on its own, so content committed and then reverted, left on another
+    branch, or applied with `git am`, still counts; without a reflog to
+    replay, committed content at a path whose staged entry was recorded
+    always counts. A re-stage that keeps the same status letters is now
+    seen too. Baselines written before this release are judged as before.
+  - The read tracker logs a read of notes in any spelling of the folder, and
+    a read by a relative path from inside a notes folder.
+  `session_file_changes.py collect` keeps its output; the new `--classes`
+  flag prefixes each path with `work`, `notes` or `other-notes`, writes a
+  line break or backslash in a name as `\n`, `\r` or `\\`, and ends with
+  `baseline` and `stale` when anything differs from the baseline. In its
+  plain output a staged move into notes now lists the old path too.
+- **A session in a subproject no longer answers for the rest of the
+  repository.** When a session starts inside a folder that keeps its own
+  `.living/` (one project in a repository that holds several), Stop now counts
+  only the changes inside that folder, plus any file the session's own tools
+  touched anywhere. Edits in a sibling project, or another session's work
+  elsewhere in the repository, no longer block it or appear in its block
+  message. A file moved into or out of the subproject counts by either path,
+  in the working tree and in commits; a capped untracked folder that contains
+  the subproject still counts, and notes in the repository root's `.living/`
+  still refresh the next turn's baseline. The scope only ever narrows a
+  session that stays put: it is recorded once, at a fresh start, and dropped
+  for good the first time SessionStart or Stop sees the session in any other
+  folder, in another linked worktree of the repository, or in one of its
+  submodules, including a worktree where the Codex hooks do not run. Then the
+  whole repository counts again, as before this change. A session whose state
+  folder (`MYCELIUM_STATE_DIR`) is absolute or holds `.` or `..` is never
+  scoped. Not tracked: a visit to a separate clone of the repository, or to a
+  folder outside any Git repository. Folder names match without regard to case
+  or Unicode form, and notes folders count in any spelling (`.Living`). The
+  trade-off: while the scope holds, a subproject session's shell writes
+  outside its folder (`../shared_data/`, a root-level `lib/`) are not counted;
+  edits made with the host's edit tools still are.
+- **An edit anywhere in a large untracked folder is seen by Stop.** A folder
+  holding more untracked files than `MYCELIUM_UNTRACKED_DIR_FILE_CAP` (500 by
+  default) is recorded as one entry with a fingerprint. That fingerprint
+  covered the metadata of only the 500 first-sorted paths, so overwriting any
+  later file in place (the last of 501 numbered files, or the last of many
+  untracked notes under `.living/findings/`) went unseen: Stop accepted the
+  turn, and a note edit that was missed left an older note standing in for a
+  later turn's work. The fingerprint now covers the name and metadata of
+  every path git lists in the folder, read as the listing streams and folded
+  into a fixed-size digest; loose untracked files of a tracked folder past
+  the cap are covered the same way. Measured on a loaded machine: about 0.2 s
+  for 5,000 files and 0.4 to 0.5 s for 50,000 (0.1 to 0.2 s before). The
+  listing and the reads share the existing 2 s limit
+  (`MYCELIUM_UNTRACKED_EXPANDED_RECOUNT_TIMEOUT_MS`). A folder too large to
+  finish in that time keeps the earlier fallback, the folder's own metadata,
+  which sees files added or removed directly in it but not an edit made in
+  place; it is not counted as changed, because Stop would then block every
+  turn on a folder nothing touched. When several such folders are read in
+  one batch and time runs out, the ones already read in full keep their
+  fingerprints; only the unfinished ones fall back. The limit also holds
+  against a single read that stalls (a dead network mount): the reads run in
+  a separate thread, at the cost of one thread start per batch, and the
+  check stops waiting at the limit. Notes inside such a folder are
+  fingerprinted per notes folder and a notes-only change is reported under
+  the folder it happened in (`projects/lab/.living/`), not under the capped
+  folder (`projects/.living/`), so a subproject's own notes count as its
+  notes and a sibling's do not. Past 256 notes folders in one such folder,
+  the further ones share one notes fingerprint, reported as
+  `<folder>/*/.living/`: still notes, never work, and credited to no
+  subproject, even one whose folder is literally named `*` (when that folder's
+own notes and a folder past the limit change in the same turn, neither is
+credited). A notes folder
+  that only moved into or out of the first 256 (another folder's arrival
+  reorders them) is not credited either. Loose files in several folders
+  share one time limit instead of one each, and a read error that comes in
+  after the limit counts as unknown rather than as a change. When Stop recounts the folders it had listed file by file and
+  the batch runs out of time, the folders already counted keep their
+  listing instead of all counting as grown. A file whose full path is longer than the
+  system's path limit (1,024 bytes on macOS) is read relative to the
+  repository instead of making the folder count as changed on every
+  comparison. The fingerprint format changed again, so a session already
+  running reports each such folder as changed once.
+- **Host and Mycelium runtime folders are never project changes.** Files under
+  a `.mycelium/`, `.claude/` or `.codex/` folder at any depth (a subproject's
+  own session state, host scratch files, local settings) no longer count
+  toward Stop, tracked ones included (`.claude/settings.json`,
+  `.claude/commands/`), as the edit-tool tracker already treated them, and
+  they no longer move the fingerprint of a capped untracked folder. Notes in a
+  capped folder are fingerprinted apart from its project files, and a change
+  to notes alone is reported as notes, never as work. A project file moved into one of these
+  folders still counts by its old path, and a file or folder only named like
+  one (`claude/`, `.claude-notes/`, a file named `.codex`) still counts. Based
+  on the subproject half of #209. The capped-folder fingerprint changed
+  format, so after upgrading, a session already running Stop once reports each
+  such folder as changed and then compares current fingerprints: an older
+  fingerprint can no longer be compared with a new one, and falling back to
+  the folder's own metadata missed edits made in place.
+
+### Changed
+
+- **Modularized `claim_ledger.py` into focused acyclic library modules
+  (`claim_model.py`, `claim_prose_anchors.py`, `claim_dag_eval.py`,
+  `claim_review_ingest.py`, `claim_ledger.py`).**
+  - Split the ~7.4k-line monolith into strict DAG-ordered libraries covering
+    the data model/containment/locked I/O (`claim_model.py`), fence-aware
+    Markdown conclusion anchors & GFM table scanning (`claim_prose_anchors.py`),
+    DAG evaluation/hashing/missing-edge floor/gates/planner/checks
+    (`claim_dag_eval.py`), and review report validation/sidecar/legacy
+    ingestion (`claim_review_ingest.py`), keeping `claim_ledger.py` as the CLI
+    entrypoint and backward-compatible re-export facade with zero breaking API
+    changes.
+- **Structured review-report JSON sidecar (`review_report_meta.py`,
+  `validate_review_report.py`, `claim_ledger.py`, `skills/review/SKILL.md`,
+  `report-template.md`, `synthesis.md`, `claim-ledger.md`).**
+  - Added exact-grammar `<report>.meta.json` sidecar support
+    (`schema_version: "mycelium-review-meta/0.1"`) shared by
+    `validate_review_report.py` and `claim_ledger.py ingest-review` so review
+    trust decisions (`snapshot`, `scope`, `dispatch`, and per-finding
+    `claims`/`blocking`/`boundary`) are read from strict validated JSON rather
+    than reverse-engineered from Markdown prose.
+  - Sidecars are cryptographically bound to the companion Markdown report via
+    `report_sha256`, reject duplicate JSON keys, `NaN`/`Infinity`, unknown keys,
+    bool-as-int coercions, symlinks, out-of-repo paths, and any `F1..Fk`
+    ID/category/severity mismatch against the Markdown report, and fail closed
+    without falling back to Markdown whenever a sidecar path exists.
+  - Added `--seal-sidecar` (validates both Markdown and sidecar, then atomically
+    stamps `report_sha256`) and `--require-sidecar` to `validate_review_report.py`,
+    and `--require-sidecar` plus `sidecar_used` summary reporting and combined
+    `(report_sha256, sidecar_sha256)` `review_hash` pinning to
+    `claim_ledger.py ingest-review`. Legacy reports without a sidecar continue
+    unchanged.
+- **Review-report claim-tag parsing & ingestion diagnostics (`claim_ledger.py`,
+  `validate_review_report.py`, `report-template.md`, `synthesis.md`,
+  `claim-ledger.md`).**
+  - Replaced regex scanning of `**Claims**:`, `**Blocking**:` / `**Type**:`,
+    and report header fields (`**Claim ledger snapshot**:`, `**Scope**:`,
+    `**Sub-agents run**:`) with a CommonMark block- and inline-code-span-aware
+    metadata parser that accepts colons placed either inside or outside bold
+    (`**Claims:**` and `**Claims**:`), balanced backticks (including padded
+    code spans such as ``**Claims**: ` C1 `, ` C2 ` `` and ``**Claim ledger
+    snapshot**: ` sha256:... ` ``), `non-blocking` alongside `nonblocking`,
+    `-`/`*`/`+` bullets, immediate Markdown soft wraps, comma-wrapped claim
+    lists (including trailing commas inside backticks), trailing sentence
+    punctuation (preferring exact registered claim IDs first), report header
+    table rows, and pipe/semicolon metadata strips — while ignoring fenced and
+    indented code blocks, single- and multiline inline code spans, blockquotes,
+    HTML comments, and prose mentions, and failing closed on unbalanced
+    backticks, incomplete blocking phrases, conflicting duplicate tags, or
+    dangling commas.
+  - `claim_ledger.py ingest-review` now prints an actionable binding hint
+    (`--bind F<n>=<CLAIM_ID>:epistemic` or `**Claims**: <CLAIM_ID>`) for each
+    unmapped Major finding, and both `validate_review_report.py` and
+    `claim_ledger.py` report top-to-bottom ordering with the observed finding ID
+    sequence when IDs are out of order.
+  - Documented optional `**Claims**:` / `**Blocking**:` finding-body tags and
+    top-to-bottom finding numbering in `report-template.md`, `synthesis.md`, and
+    `claim-ledger.md`.
+- **Independent sub-agents for substantive scoped reviews & Antigravity
+  `invoke_subagent` wiring (`skills/review/SKILL.md`, `synthesis.md`,
+  `tools/antigravity.py`, `claim_ledger.py`, `claim-ledger.md`).**
+  - Substantive scoped reviews (`--focus` covering any unreviewed claim or
+    code/table changes) now default to dispatching independent specialist
+    sub-agents instead of running in-line in the authoring session, reserving the
+    in-line shortcut for small targeted verification re-reviews, explicit
+    `--inline`, or hosts without sub-agent tools.
+  - Replaced Claude-specific `Agent` wording in `skills/review/SKILL.md` with
+    host-neutral native sub-agent dispatch and updated `APP_GUIDANCE`,
+    `CLI_GUIDANCE`, and `MARKETPLACE_GUIDANCE` in `tools/antigravity.py` to map
+    review specialists to `invoke_subagent` (`TypeName: "self"` read-only for
+    `results-and-claims`, `TypeName: "research"` for read-only checklists,
+    `Model: "inherit"` / `"flash"` when advertised with fallback to omitting
+    `Model`, and the `browser` non-substitution guard).
+  - `claim_ledger.py ingest-review --full` now requires a positive sub-agent
+    dispatch count (`<N> specialists in <K> sub-agents` with `K >= 1`) and
+    rejects voluntary `in-line` or zero-subagent reports unless `**Sub-agents
+    run**:` includes a canonical affirmative fallback clause (such as
+    `sub-agents are unavailable on this host` or `agent thread limit reached`),
+    while allowing negated inline phrases such as `(none in-line)`.
+    `ingest-review` pins `dispatched_subagents`, `covered_claims`,
+    `non_prose_hashes` (including embedded Markdown results tables in anchored
+    report sections), and finding `review_hash` digests, and `plan-review`
+    reports `unreviewed_dirty_claims` and `recommended_dispatch` (`subagents`
+    vs. `verification_re_review`), requiring positive proof of a prior verified
+    independent sub-agent review covering each dirty claim at its current
+    non-prose evidence hash before recommending a verification shortcut.
+- **The post-action directive states facts and a completion criterion
+  instead of a ten-step procedure.** After the first analysis run of a work
+  cycle, the agent used to get "MYCELIUM POST-ACTION PROTOCOL — MANDATORY
+  … Do Tier 1 NOW" and ten numbered steps. It now gets where each kind of
+  entry goes, the writer and registry commands, the handoff path and
+  headings, the session's real start time (`git log --since=@<epoch>`,
+  read from the session log's `started:` field, instead of a
+  `<session-start>` placeholder), the subagent rule, and one criterion: before the turn ends,
+  `.living/` reflects what the work taught and the handoff covers the
+  session, because the next session starts from them and Stop checks them.
+  When to write is left to the agent. The core skill's "Post-Action Hook
+  Protocol" section (in `SKILL.md`) is now the one full description; it gained the findings
+  step, and the project template no longer describes Tier 1 and Tier 2.
+- **The post-action hook writes the session log line itself.** Each proven
+  analysis run appends a `### HH:MM — ran <script>` heading and an
+  `- Exit: N` line to the session log. The log is committed, so the label
+  is only the repo-relative path of each script the detector verified,
+  never an argument, and ASCII (it can never change the detector's
+  verdict, whatever the locale). The status is read the way the data
+  tracker reads it: `pending (background job)` for a background launch,
+  `unknown` when the host reports none (Codex), never a number from the
+  command's own output. Hook registrations are unchanged: Claude's failed
+  runs stay with the data tracker's lineage record and are not in the
+  session log, so a failed run never creates work for Stop. The per-command "SESSION LOG
+  UPDATE" request is gone; the agent is asked once per cycle for a
+  one-line note of what the runs showed. These lines sit under
+  `.living/log/`, which Stop's `.living/` check excludes, so they never
+  satisfy Stop on the agent's behalf.
+- **SessionStart does the knowledge store's deterministic maintenance
+  itself.** It no longer tells the agent to "dispatch a background capable
+  subagent (max_turns: 15)" for the daily audit or the cross-project
+  transfer, or to do either "silently". No start waits on it, and the
+  hook never touches the global store: SessionStart emits its context and
+  then launches `knowledge_audit.py` in its own session (out of reach of a
+  host that kills the hook's process group), bounded by a hard alarm. The
+  worker does every store check and the due check. It leaves its notice (a
+  missing store, what the audit found, or why it failed) in the
+  repository's private state, and the next start shows it. A missing store
+  gets a one-sentence notice naming the `knowledge-init` command; nothing
+  is created. A store under a symlink,
+  which the global writer and recall refuse (one shared rule), is left
+  alone. A due audit runs `knowledge_audit.py` under the store's write
+  lock: learnings from the last 14 days whose title is not in the store
+  (matched as the writer de-duplicates titles), global entries last
+  validated over 90 days ago, the store's `INDEX.md` domain counts (only
+  when that file exists; an older hand-made counts table is replaced, not
+  duplicated), an entry in the store's `.audit-log.md` (in the format the
+  subagent used: candidates found, stale count, what happened to
+  `INDEX.md`; appended, never rewritten, so a hand edit or bytes that are
+  not UTF-8 stay as they were, and best effort: a log that cannot be
+  appended to never keeps the stamp or the notice from landing), then the
+  stamp, written after the notice is saved. A lock
+  held elsewhere, the deadline, an unreadable domain file or any other
+  failure leaves the audit due.
+- **Global-knowledge promotion stays automatic, with a narrower
+  instruction.** When the audit finds candidates, the next start's
+  context is a `KNOWLEDGE PROMOTION` instruction, not an optional offer:
+  start a background subagent if the host has one (otherwise do it after
+  the current task's work, without interrupting it) that promotes each
+  listed candidate that applies beyond its project with
+  `record_living_entry.py global --candidates-file <file> --candidate <id>
+  ... --promoted-by 'backfill by mycelium'` and skips the rest, with no
+  user input. The audit writes the listed candidates (up to 10; the rest
+  come back the next day) to a JSON file next to the notice in the
+  repository's private state (0600): each one's id (from the title, source
+  root and store, resolved, so an id from another store's or project's
+  notice selects nothing, while the same learning keeps it day to day and
+  through any `..` spelling of the same store), exact title, source
+  root and the store it audited. A candidates file inside the store or on
+  the notice is neither written nor removed; that audit leaves promotion out
+  and still completes. The notice shows them as plain
+  `(id) title` for the agent to judge, and the writer's new `--candidate`
+  reads the title, source root and store from that file (refusing an id
+  that is not in it, a symlinked file or directory, or one another user
+  owns). So no title or path passes through a shell or through text the
+  budget can cut: a title with backticks, `$(...)`, quotes, a leading
+  `--` or a final full stop is written exactly, and a cut list only
+  shortens what is shown. The agent supplies only its own text
+  (`--domain`, `--what`, `--evidence`, `--when-useful`). The first
+  sentence is the whole instruction with the first candidate, because
+  the SessionStart budgeter may cut it to that sentence. SessionStart cuts a notice it reads on a
+  character boundary, so a long non-ASCII notice never splits a character
+  (which reached the JSON encoder as a lone surrogate). The stale-entry count is mentioned only when it rose since the
+  last recorded audit. The cross-project transfer stays an optional offer
+  (`/mycelium:transfer` / `$mycelium:transfer`) whose one sentence is the
+  whole offer. Nothing is marked as offered: a notice is removed once a
+  start's emitted context carried its opening (shown, even if a tight
+  budget clipped it), and a due transfer is recorded as offered for a week
+  only when the context carried all of it; a candidate not promoted comes
+  back with the next day's audit.
+- **Grouped multi-file undeclared input warnings & DVC macOS/sandbox guidance
+  (`claim_declared_dag.py`, `claim_ledger.py`, `setup_workflow.py`,
+  `workflow-guide.md`).**
+  - Both `audit_declared_dependencies` (`declared_undeclared_input`) and
+    `_scan_observed_lineage` (`lineage_undeclared_input`) now collapse 3+
+    undeclared sibling input files under the same non-root directory into one
+    bounded directory-level warning (`grouped: true`, `directory`, `count`,
+    `sample_paths`) per step/script, preventing large multi-file cohorts from
+    flooding `claim_ledger.py check` and `validate_structure.py` while keeping
+    registered `data_assets`, parameter files, root files, and 1–2 file inputs
+    individually listed.
+  - `setup_workflow.py choose dvc` now prints the sandbox-safe
+    `DVC_SITE_CACHE_DIR` / `dvc config --local core.site_cache_dir` command when
+    `core.site_cache_dir` is not yet configured (parsing `.dvc/config.local` and
+    `.dvc/config` safely without following symlinks), and `workflow-guide.md`
+    documents both Codex and Antigravity sandboxes including macOS DVC ignoring
+    `XDG_CACHE_HOME`.
+
 ### Added
+
+- **Claude Code: ask once about the Claude Science core plugin
+  (`setup_claude_science.py`, `claude-science.md`).** The core plugin
+  (`claude-science@claudeai-claude-science`) runs analysis in its own cells
+  and tells the agent to keep analysis out of the shell, so that work is
+  missing from Mycelium's lineage record and Stop check. During setup and
+  once per analysis session on Claude Code,
+  `setup_claude_science.py status` exits 2 when that plugin is enabled in
+  the repository and no choice is recorded. The agent then explains the
+  conflict and asks, strongly recommending off. `choose off` turns the
+  plugin off for that repository only (`claude plugin disable ... --scope
+  local`, which leaves the user's own settings and other projects alone) and
+  `choose keep` leaves it on; either is recorded in
+  `.living/claude-science.json`. Nothing is asked when the plugin is not
+  enabled, on Codex or Antigravity, or when the plugin's state cannot be
+  read, and nothing is changed without the user's answer. The Claude Science
+  domain plugins (`sci-*`) are not affected. Three places tell the agent to
+  run the check. The SessionStart hook adds one line to a Claude Code
+  session when a project or user settings file switches the plugin on and
+  `keep` is not recorded: when anything in the session is named
+  `claude-science`, or the agent cannot tell, it runs the check before any
+  analysis (the hook reads those settings files and does not start the
+  `claude` CLI). The `core` setup step and the
+  `analyze` skill run it always. The rule is also in `MYCELIUM.md`'s "While
+  Working" list; migrating an existing repository inserts it after the
+  generated workflow rule (after the `run.sh` rule when the workflow rule
+  was rewritten) and never rewrites a rule that is already there. Known
+  limit: a plugin turned on only with the `--settings` launch flag loads in
+  the session but is reported as not enabled, so nothing is asked.
+
+- **Develop skill: design gate, review stopping rule, and supporting tools
+  (`skills/develop`, `skills/codex-review`, `tools/`, `mycelium_guards.py`).**
+  Maintainer-facing; Mycelium projects are unaffected.
+  - The develop skill classifies each change into seven risk families
+    (`references/risk-families.md`) and requires written design decisions
+    before code: the adversary and supported grammar for imitated tools, the
+    result for absent or stale evidence, the canonical home of each rule. The
+    regression patterns gain an index by family, so an agent reads the
+    relevant patterns instead of all 56.
+  - New workflow steps: an adversarial fresh-context review before external
+    review, a review-round table with a stopping rule (two rounds in the same
+    family and module, or a finding caused by the last fix, sends the change
+    back to the design gate), and a definition of "ready" that requires
+    observed exit statuses, green CI on the head commit, and a live host run
+    for host-boundary changes.
+  - `codex-review` sweeps the flagged input's class, not only other sites of
+    the same mistake, and stops patching when rounds do not converge.
+  - `tools/corpus_flip_check.py` runs each kept reviewer input through the
+    base and candidate versions of a classifier and lists every changed
+    answer, including hangs, crashes, and inputs the branch deleted. It fails
+    closed: a corpus is clean only when both versions answered every input.
+    `skills/core/scripts/testdata/corpora/` holds the corpora, seeded with 59
+    inputs for the lineage detector's `is_analysis`.
+  - `tools/develop_lint.py` flags, in lines a branch adds, paths compared as
+    text, new local atomic writers, and rule sentences copied between skill
+    documents.
+  - `skills/core/scripts/mycelium_guards.py` adds a three-way `Verdict` that
+    cannot be used as a bool, `same_file` and `is_within` by device and inode
+    (`is_within` answers only for paths that exist as written), and a shared
+    `Deadline` for hooks.
+
+- **Declared-step DAG verification, dependency sync, blast radius & workflow
+  coverage (`claim_declared_dag.py`, `claim_provenance_verifier.py`,
+  `claim_ledger.py`, `claim-ledger.md`).** Extends the claim ledger over
+  committed Snakemake/DVC records (`.living/log/declared-steps/`) and
+  `.living/workflow.json`, strictly read-only on verification paths and 100%
+  backwards-compatible with plain (`workflow.tool == "none"` or absent) repos:
+  - **Multi-hop transitive staleness (`verify`):** Walks chained declared steps
+    upstream across intermediate artifacts (diamond-safe, cycle-safe, bounded),
+    propagating hop >= 2 input, DVC parameter, output, and inter-step handoff
+    drift (`declared_upstream_input_drifted`, `declared_upstream_param_drifted`,
+    `declared_upstream_output_drifted`, `declared_chain_handoff_mismatch`) while
+    degrading unexported clean DVC reruns, upstream `at-export` steps, cycles,
+    and ambiguous multi-producers to `unverified`.
+  - **Backward dependency audit & sync (`check`, `sync-declared-deps`):** Audits
+    missing upstream scripts/workflow files, registered `data_assets`, upstream
+    claims (via intermediate tables), and inputs/params as advisory
+    `dependency_warnings`, and provides transactional `sync-declared-deps`
+    (dry-run default, `--write` opt-in, idempotent, cycle-safe, symlink-safe)
+    to auto-populate `depends_on` edges without duplicating ancestor coverage.
+  - **Forward blast radius (`blast-radius`, `flag-asset`, `check`):** Computes
+    downstream declared steps, outputs, and affected claims (direct,
+    declared-DAG, and transitive via `depends_on.claims`) for any `data_asset`,
+    file path, or DVC `params.yaml` key (`params.yaml:<key>` / `--param <key>`
+    via live `dvc.lock` with safe file-level fallback), and automatically
+    propagates flagged `data_assets` with paths through declared workflows into
+    dependent claims.
+  - **Declared-workflow coverage (`.living/workflow.json`):** When a repo
+    declares `"snakemake"` or `"dvc"` in `.living/workflow.json`, flags claim
+    tables not produced by any declared step as `table_not_in_declared_workflow`
+    (`unverified` in `verify`, blocking `strict`, and advisory warning in
+    `check`), while failing safely on symlinked/malformed `workflow.json` or
+    corrupt declared-step records.
+
+- **Claim-ledger executable check receipts & mechanical provenance verification
+  (`claim_check_runner.py`, `claim_provenance_verifier.py`, `claim_ledger.py`,
+  `validate_structure.py`, `claim-ledger.md`).** Adds opt-in, zero-DSL
+  snapshot-bound verification on top of Mycelium's existing `depends_on.checks`,
+  `lineage_index.py`, `.living/log/declared-steps/`, and `check_report_values.py`
+  while keeping existing `mycelium-claims/0.1` ledgers 100% backwards compatible:
+  - **Snapshot-bound execution receipts (`claim_ledger.py run-checks`):** Runs
+    ordinary project-native `depends_on.checks` (`pytest`, `unittest`, `.py`,
+    `.R`) without `shell=True`, with isolated temp pytest cache & JUnit XML
+    count capture, `PYTHONDONTWRITEBYTECODE=1`, isolated process-group teardown,
+    and transitive artifact + ledger SHA-256/`lstat` identity snapshotting,
+    writing `mycelium-check-receipt/0.1` snapshot-bound execution records under
+    `check_receipts` bound to `evidence_hash` and `evidence_hash_after`
+    (re-validated under the publication lock to reject stale concurrent writes).
+    Fails closed on artifact mutation (including modify-and-restore),
+    zero-passing/all-skipped tests, timeouts, and partial/malformed receipts
+    (because `.living/claims.json` is an editable project file, re-run
+    `run-checks` directly when independent re-execution is required).
+    Opt-in `verification.check_receipts` (`advisory` default vs `required`,
+    ledger or per-claim) blocks clearance and crystallization immediately on any
+    current-snapshot failure or artifact mutation, and requires fresh passing
+    receipts under `required`.
+  - **Read-only mechanical table provenance & report-value binding
+    (`claim_ledger.py verify`):** Evaluates every claim's `tables` and linked
+    `numbers.json`/`.manifest.json` values (`depends_on.value_files` or
+    alias-aware auto-discovered value files, pinned and version-matched during
+    `ingest-review` under opt-in enforcement) directly from freshly read,
+    symlink-safe, non-blocking lineage sources (bypassing cached index files and
+    stamping pre-redaction `call_isolation` plus `pre-run-proven` / `hook-post` /
+    `stop-backfill` `script_sha256_origin`), strictly separating `verified`
+    (sole isolated single-stage observed write with pre-run-proven matching
+    `script_sha256` or tool-verified Snakemake/DVC `matches-run` whose
+    `matches-run` inputs and lock-bound `params-match` parameters (verified via
+    canonical `params_sha256` fingerprints plus full `dvc.lock` out/dep matching)
+    still match live on disk, plus fresh linked values), `unverified` (incomplete/lossy
+    observations, compound/truncated/unproven-redacted shell calls, `hook-post`
+    or `stop-backfill` or legacy script digests, overlaps, `at-export` /
+    `declared-at-export`), and `contradiction` (proven drift: `stale-value`,
+    `changed-outside-record`, undeclared isolated observed producer,
+    `producer_script_drifted`, direct file-edit overwrite, drifted declared
+    workflow output/input/parameter). Opt-in `verification.provenance`
+    (`advisory` default, `no-contradictions` blocking only proven contradictions
+    while keeping `unverified` visible across `check`, `plan-review`,
+    `gate-crystallize`, and `verify`, or `strict` requiring full mechanical
+    proof) integrates across the claim ledger and `validate_structure.py`.
+
+- **Portable Antigravity Marketplace plugin packaging and release workflow
+  (`tools/antigravity.py`, `antigravity_hooks.py`, `release-antigravity.yml`).**
+  - Added `tools/antigravity.py bundle` to build a deterministic, machine-independent
+    unified Antigravity plugin `.zip` (supporting Antigravity App, CLI `agy`, and
+    IDE in one bundle) plus an Antigravity-formatted `antigravity-marketplace.json`
+    (`source: {url, sha256}`) without modifying `.claude-plugin/marketplace.json`
+    or `.codex-plugin/plugin.json`.
+  - Added strict runtime host resolution (`--host auto` in `antigravity_hooks.py`)
+    keyed on exact, non-symlinked native brain directories, preserving per-host
+    state/lock/tool isolation and explicit-host strictness.
+  - Added portable Python 3.11+ runtime discovery (`mycelium-python.sh`),
+    `scripts/shim/python3`, and process-group-watched `PreToolUse` wrapper
+    (`mycelium-antigravity-pre-portable.sh`) with zero baked developer paths.
+  - Added a 512×512 square emblem (`assets/mycelium-logo.png`), complete
+    Antigravity `plugin.json` metadata, and omitted Codex `hooks/hooks.json`
+    from the Marketplace bundle so `agy plugin validate --strict` passes with
+    0 errors and 0 warnings.
+  - Refactored `skills/core/SKILL.md` and `skills/review/SKILL.md` to extract
+    verbose mode runbooks and report templates into `skills/core/references/`,
+    keeping every skill body well below Antigravity's 24,000-byte load limit
+    while preserving full behavior across Claude Code, Codex, and Antigravity
+    (guarded by `test_all_skills_fit_under_antigravity_body_limit`).
+  - Added `.github/workflows/release-antigravity.yml` to build, verify, and
+    attach `mycelium-<version>.zip`, `.sha256`, and `antigravity-marketplace.json`
+    when a `mycelium--v*` GitHub Release is published.
+
+- **Claim-ledger kernel hardening (`claim_ledger.py`, `validate_structure.py`,
+  `claim-ledger.md`).** Tightens three enforcement and dependency-coverage
+  boundaries while preserving 100% hash backwards compatibility with existing
+  `mycelium-claims/0.1` ledgers:
+  - **Human waiver required for epistemic Major `:hygiene` triage:** `Major`
+    findings in epistemic categories (`Empirical claims & results`,
+    `Statistics & causal inference`, `Data pipeline & leakage`,
+    `Bioinformatics`, `LLM coding antipatterns`) can no longer route to
+    `:hygiene` or downgrade via inline `**Blocking:** no` unless explicitly
+    selected with `--bind F<n>=...:hygiene` and signed off via
+    `--waive-hygiene-by "<Human Name>"`, bound to a nonempty `finding_hash`
+    (preserved across unchanged re-ingestion, invalidated on revision, and
+    validated on both ingestion and evaluation; mechanical categories
+    `Documentation & schema fidelity`, `Code quality`, Minor findings, and
+    already-resolved historical hygiene entries remain unaffected).
+  - **Header-verified `--full` passes:** `ingest-review --full` now requires
+    unfenced report header `**Scope**:` (including continuation lines, proving
+    whole-analysis or whole-repository coverage of the ledger's analysis and
+    rejecting incremental diff/PR/commit/working-tree or scoped passes) and
+    `**Sub-agents run**:` (full applicable specialist coverage, allowing
+    documented N/A `bioinformatics` / pure-software `results-and-claims`
+    self-skips while rejecting other numeric or named skips) before updating
+    `last_full_review_hash`, while still clearing dirty claims cleanly on
+    targeted re-reviews.
+  - **Executable proof obligations (`depends_on.checks`):** Claims can declare
+    test/tripwire files under `depends_on.checks`, hashed into `evidence_hash`
+    when non-empty (omitted when empty so existing ledgers keep identical
+    hashes) and covered by containment, symlink, mtime-freshness, AST-import,
+    and lineage-input checks.
+  - **Non-blocking AST & observed-lineage missing-edge warning floor:** `check`,
+    `plan-review`, and `gate-crystallize` scan declared Python `scripts`/`checks`
+    for undeclared in-repo local `.py` imports (including `importlib.import_module`
+    literals and nonempty ancestor/enclosing package `__init__.py` initializers,
+    respecting transitive upstream claim coverage, stdlib/`TYPE_CHECKING`
+    exclusions, and symlink safety) and cross-check `.living/log/data-lineage/*.json`
+    for undeclared table producers (requiring isolated `created`/`modified`
+    script-output evidence for observed warnings and labeling unobserved,
+    overlapping, background, or multi-script-ambiguous outputs as inferred),
+    inferred possible inputs of declared `scripts`/`checks`, and lineage gaps
+    (`skipped`, unavailable/missing observations across both `actions` and
+    `data_commands`, unresolved calls, or unsafe/malformed manifests) as advisory
+    `dependency_warnings` and `lineage_warnings`.
 
 - **Stop names files no declared step lists.** In a repository that chose
   Snakemake or DVC, an accepting Stop adds an advisory `DECLARED STEPS
@@ -322,6 +886,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A note written in a turn with no project work no longer excuses the next
+  turn's work.** When Stop accepted a transaction in which no project file
+  changed (a first turn that only wrote a `.living/` note, or one whose only
+  other record was an inline read) it carried that transaction's baseline,
+  from before the note, to the next turn as if nothing had changed. The note
+  then still differed from that baseline, so a shell-only edit in the next
+  turn (no hook) counted it as its reflection and Stop accepted silently.
+  Stop now keeps a baseline only when its comparison found no changed file at
+  all; any other turn, a notes-only one included, leaves the next turn a
+  fresh snapshot (Claude Code and Codex). For a session scoped to a
+  subproject, the notes folders Stop accepts as its reflection (the
+  repository root's, and those on the session's path) count as changes in
+  that comparison, so a note written to the root's `.living/` is not missed.
+
+- **Claude Code and Codex hooks no longer stall on a `python3` that never
+  starts.** Every hook runs `python3` from `PATH`. One that hung (a blocking
+  version-manager shim, an interpreter on a stalled network mount) held each
+  hook for two or three of its calls in a row, or until the host gave up
+  after ten minutes, on every session start, tool call and Stop; on Codex
+  this reached every project once the plugin was enabled. Each hook now
+  bounds the first `python3` it starts, which writes nothing, to 10 seconds,
+  and when that runs out it exits 0 with nothing written, as it already did
+  when `python3` failed. Session start says so to the user and the agent.
+  Later calls, and the hooks and phases a hook runs itself (Stop's lineage
+  consolidation among them), are not bounded, so a slow but working
+  interpreter only takes longer there and no real work is cut short. The
+  bound adds no Python start to the lifecycle hooks; auto-lint, and active
+  recall on Codex, start one short extra interpreter for it (Claude Code
+  already limits active recall to 15 seconds).
+
+- **Antigravity hooks can no longer stall while looking for Python.**
+  `mycelium-python.sh` ran each candidate interpreter with no time limit, so
+  one that hung (a blocking version-manager shim, an interpreter on a stalled
+  network mount, the macOS `/usr/bin/python3` stub) held up the whole hook,
+  and slow candidates added up. Each probe now ends after 3 seconds, together
+  with any process it started, and the next candidate is tried. The whole
+  search stops after about 10 seconds and then fails as before when nothing is
+  found: a stderr line and a non-zero exit, so the hooks keep their fail-open
+  output. `MYCELIUM_PYTHON` gets the same per-probe limit and still never falls
+  back to another interpreter. Probes no longer read the hook's stdin, and a
+  candidate that touches the terminal fails instead of stopping the hook. The
+  limits use a system `sleep`, never one found through `PATH`, and work on
+  macOS `/bin/bash` 3.2 with no `timeout` binary.
+
 - **Auto-lint stays inside its time budget and keeps every finding apart.**
   Git work for revert detection no longer runs after the hook's budget is
   spent: files not reached are recorded as unmeasured (`timeout`) and their
@@ -372,6 +980,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   minimum. On Antigravity, a cancelled, errored or Stop-exhausted turn no
   longer logs its open lint findings as ignored; they stay open for the next
   accepted Stop, as on Claude Code.
+
 - **Stop no longer blocks forever when `.living/` is not updated.** Only a
   `.living/` update lifted the ".living/ not updated" block, so an agent the
   user had told not to write `.living/` (or whose write a permission prompt

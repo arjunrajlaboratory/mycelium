@@ -20,6 +20,7 @@ pytestmark = pytest.mark.platform
 
 WORKFLOW_PREFIX = "- **Use the repository's workflow tool for kept results.**"
 RUN_SH_PREFIX = "- Every analysis must have a `run.sh` or `run.py`"
+CLAUDE_SCIENCE_PREFIX = "- **On Claude Code, check the Claude Science core plugin.**"
 
 
 @pytest.fixture()
@@ -1104,6 +1105,134 @@ class TestMigrateOne:
             and not line.startswith(RUN_SH_PREFIX)
         ]
         custom = "".join(lines)
+        guidance_path.write_text(custom, encoding="utf-8")
+
+        assert mig.ensure_cross_agent_guidance(fake_repo) is False
+        assert guidance_path.read_text(encoding="utf-8") == custom
+
+    def test_adds_claude_science_check_to_existing_guidance(
+        self, fake_repo: Path
+    ) -> None:
+        # Guidance generated before the Claude Science check existed has no
+        # line for it; the standing rules in MYCELIUM.md should include it.
+        mig.migrate_one(fake_repo)
+        guidance_path = fake_repo / "MYCELIUM.md"
+        canonical = guidance_path.read_text(encoding="utf-8")
+        lines = canonical.splitlines()
+        rule = next(line for line in lines if line.startswith(CLAUDE_SCIENCE_PREFIX))
+        assert "setup_claude_science.py" in rule
+        workflow = next(line for line in lines if line.startswith(WORKFLOW_PREFIX))
+        assert lines.index(rule) == lines.index(workflow) + 1
+        old = canonical.replace(rule + "\n", "", 1)
+        assert CLAUDE_SCIENCE_PREFIX not in old
+        guidance_path.write_text(old, encoding="utf-8")
+
+        assert mig.ensure_cross_agent_guidance(fake_repo, dry_run=True) is True
+        assert guidance_path.read_text(encoding="utf-8") == old
+        assert mig.ensure_cross_agent_guidance(fake_repo) is True
+
+        repaired = guidance_path.read_text(encoding="utf-8")
+        assert repaired == canonical
+        assert mig.ensure_cross_agent_guidance(fake_repo) is False
+
+    def test_guidance_older_than_both_rules_gets_both_in_order(
+        self, fake_repo: Path
+    ) -> None:
+        mig.migrate_one(fake_repo)
+        guidance_path = fake_repo / "MYCELIUM.md"
+        canonical = guidance_path.read_text(encoding="utf-8")
+        old = "".join(
+            line
+            for line in canonical.splitlines(keepends=True)
+            if not line.startswith((WORKFLOW_PREFIX, CLAUDE_SCIENCE_PREFIX))
+        )
+        guidance_path.write_text(old, encoding="utf-8")
+
+        assert mig.ensure_cross_agent_guidance(fake_repo) is True
+        assert guidance_path.read_text(encoding="utf-8") == canonical
+        assert mig.ensure_cross_agent_guidance(fake_repo) is False
+
+    def test_claude_science_check_keeps_a_customized_rule(
+        self, fake_repo: Path
+    ) -> None:
+        mig.migrate_one(fake_repo)
+        guidance_path = fake_repo / "MYCELIUM.md"
+        canonical = guidance_path.read_text(encoding="utf-8")
+        line = next(
+            l for l in canonical.splitlines() if l.startswith(CLAUDE_SCIENCE_PREFIX)
+        )
+        custom = canonical.replace(
+            line, CLAUDE_SCIENCE_PREFIX + " This lab keeps it on.", 1
+        )
+        guidance_path.write_text(custom, encoding="utf-8")
+
+        assert mig.ensure_cross_agent_guidance(fake_repo) is False
+        assert guidance_path.read_text(encoding="utf-8") == custom
+
+    def test_claude_science_check_is_added_beside_a_customized_workflow_rule(
+        self, fake_repo: Path
+    ) -> None:
+        # A repository that rewrote its workflow rule still needs this one;
+        # the customized rule itself must come through unchanged.
+        mig.migrate_one(fake_repo)
+        guidance_path = fake_repo / "MYCELIUM.md"
+        canonical = guidance_path.read_text(encoding="utf-8")
+        lines = canonical.splitlines(keepends=True)
+        custom_workflow = WORKFLOW_PREFIX + " DVC is required here.\n"
+        old_lines = [
+            custom_workflow if line.startswith(WORKFLOW_PREFIX) else line
+            for line in lines
+            if not line.startswith(CLAUDE_SCIENCE_PREFIX)
+        ]
+        guidance_path.write_text("".join(old_lines), encoding="utf-8")
+
+        assert mig.ensure_cross_agent_guidance(fake_repo) is True
+        repaired = guidance_path.read_text(encoding="utf-8").splitlines(keepends=True)
+        rule = next(l for l in lines if l.startswith(CLAUDE_SCIENCE_PREFIX))
+        assert repaired.count(rule) == 1
+        assert repaired.count(custom_workflow) == 1
+        run_sh = next(i for i, l in enumerate(repaired) if l.startswith(RUN_SH_PREFIX))
+        assert repaired[run_sh + 1] == rule
+        assert [l for l in repaired if l != rule] == old_lines
+        assert mig.ensure_cross_agent_guidance(fake_repo) is False
+
+    def test_claude_science_check_ignores_fenced_examples(
+        self, fake_repo: Path
+    ) -> None:
+        # A quoted copy of the rule is not the rule, and a quoted copy of the
+        # line it goes after is not where it goes.
+        mig.migrate_one(fake_repo)
+        guidance_path = fake_repo / "MYCELIUM.md"
+        canonical = guidance_path.read_text(encoding="utf-8")
+        lines = canonical.splitlines(keepends=True)
+        rule = next(l for l in lines if l.startswith(CLAUDE_SCIENCE_PREFIX))
+        workflow = next(l for l in lines if l.startswith(WORKFLOW_PREFIX))
+        old = "".join(l for l in lines if l != rule)
+        example = "Example:\n\n```markdown\n" + workflow + rule + "```\n\n"
+        old = old.replace("## Workflow\n", example + "## Workflow\n", 1)
+        guidance_path.write_text(old, encoding="utf-8")
+
+        assert mig.ensure_cross_agent_guidance(fake_repo) is True
+        repaired = guidance_path.read_text(encoding="utf-8")
+        assert repaired.count(rule) == 2
+        added = repaired.rindex(rule)
+        assert added > repaired.index("```\n\n## Workflow")
+        assert repaired[:added].endswith(workflow)
+        assert repaired[:added] + repaired[added + len(rule):] == old
+
+    def test_claude_science_check_skipped_when_no_generated_line_to_follow(
+        self, fake_repo: Path
+    ) -> None:
+        mig.migrate_one(fake_repo)
+        guidance_path = fake_repo / "MYCELIUM.md"
+        canonical = guidance_path.read_text(encoding="utf-8")
+        custom = "".join(
+            line
+            for line in canonical.splitlines(keepends=True)
+            if not line.startswith(
+                (WORKFLOW_PREFIX, RUN_SH_PREFIX, CLAUDE_SCIENCE_PREFIX)
+            )
+        )
         guidance_path.write_text(custom, encoding="utf-8")
 
         assert mig.ensure_cross_agent_guidance(fake_repo) is False

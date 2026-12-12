@@ -64,6 +64,35 @@ def test_duplicate_or_nonconsecutive_finding_ids_are_rejected(tmp_path: Path) ->
     assert any("consecutive" in error.lower() for error in errors)
 
 
+def test_out_of_order_finding_ids_report_top_to_bottom_order(tmp_path: Path) -> None:
+    report = tmp_path / "review.md"
+    report.write_text(
+        _report()
+        .replace("##### F1.", "##### F2_TMP.")
+        .replace("##### F2.", "##### F1.")
+        .replace("##### F2_TMP.", "##### F2.")
+    )
+
+    errors = validate_report(report)
+
+    assert any(
+        "consecutive" in error.lower() and "top-to-bottom order (got F2, F1)" in error
+        for error in errors
+    ), errors
+
+
+def test_review_templates_document_inline_claim_tags_and_top_to_bottom_numbering() -> None:
+    template = _flat(REVIEW_REFS / "report-template.md")
+    synthesis = _flat(REVIEW_REFS / "synthesis.md")
+    ledger_ref = _flat(PLUGIN_ROOT / "skills" / "core" / "references" / "claim-ledger.md")
+
+    assert "**Claims**:" in template
+    assert "**Blocking**:" in template
+    assert "top-to-bottom" in synthesis.lower()
+    assert "**Claims**:" in synthesis
+    assert "**Claims**:" in ledger_ref
+
+
 def test_missing_category_tally_row_is_rejected(tmp_path: Path) -> None:
     report = tmp_path / "review.md"
     report.write_text(_report().replace("| Bioinformatics | 0 | 0 | 0 |\n", ""))
@@ -553,3 +582,47 @@ def test_llm_failure_modes_runs_on_primary_tier_with_data_pipeline_leakage() -> 
     assert "Hardcoded or stubbed" in llm
     assert "unwired" in synthesis.lower()
     assert "vacuous assertion, guard, or positive-control" in synthesis.lower()
+
+
+def test_substantive_scoped_reviews_default_to_independent_subagents_and_host_neutral_dispatch() -> None:
+    skill_raw = (PLUGIN_ROOT / "skills" / "review" / "SKILL.md").read_text()
+    skill = " ".join(skill_raw.split())
+    synthesis = _flat(REVIEW_REFS / "synthesis.md")
+
+    # No longer blanket-forces all scoped reviews to run in-line.
+    assert "A scoped review runs every checklist **in-line, in this session** unless the user asks for sub-agents" not in skill
+    # Step 2 names host-neutral native coding sub-agents including Antigravity invoke_subagent.
+    step2 = " ".join(skill_raw.split("### Step 2", 1)[1].split("#### Model tiers", 1)[0].split())
+    assert "invoke_subagent" in step2
+    assert "`Agent`" in step2
+    # Invocation options expose explicit --inline opt-in for scoped verification passes.
+    assert "`--inline`" in skill
+    # Scoped review defaults substantive passes (unreviewed claims or code/table changes)
+    # to independent sub-agents, keeping the in-line shortcut for verification re-reviews.
+    scoped = " ".join(
+        skill_raw.split("#### Scoped review", 1)[1].split("With `--focus`", 1)[0].split()
+    )
+    assert "substantive scoped review" in scoped.lower()
+    assert "independent sub-agents" in scoped.lower()
+    assert "verification re-review" in scoped.lower()
+    assert "`--inline`" in scoped
+    # Synthesis scoped-review rules mirror the same distinction.
+    scoped_syn = " ".join(
+        (REVIEW_REFS / "synthesis.md").read_text().split("### Scoped reviews", 1)[1].split("### Step 4", 1)[0].split()
+    )
+    assert "independent sub-agents" in scoped_syn.lower()
+    assert "verification re-review" in scoped_syn.lower()
+
+
+def test_review_docs_and_claim_ledger_document_structured_json_sidecar() -> None:
+    skill = _flat(PLUGIN_ROOT / "skills" / "review" / "SKILL.md")
+    template = _flat(REVIEW_REFS / "report-template.md")
+    synthesis = _flat(REVIEW_REFS / "synthesis.md")
+    ledger_ref = _flat(PLUGIN_ROOT / "skills" / "core" / "references" / "claim-ledger.md")
+
+    for doc in (skill, template, synthesis, ledger_ref):
+        assert ".meta.json" in doc
+    for doc in (skill, template, synthesis):
+        assert "--seal-sidecar" in doc
+    assert "mycelium-review-meta/0.1" in template
+    assert "--require-sidecar" in ledger_ref

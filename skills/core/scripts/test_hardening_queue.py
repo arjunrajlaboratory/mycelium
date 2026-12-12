@@ -202,14 +202,75 @@ def test_detect_recurrence_performance_1300_entries(tmp_path: Path) -> None:
         )
     path.write_text("\n".join(blocks), encoding="utf-8")
 
-    t0 = time.perf_counter()
+    # CPU time, not wall-clock: the macOS job runs this beside other xdist
+    # workers that spawn shells. About 0.08 s on a laptop; the macOS runner
+    # has measured up to 0.7 s wall-clock. The quadratic code this replaced
+    # took about 11 s here, so the bound still catches a return to it. Scaling is checked
+    # separately, by ratio, in the test below.
+    t0 = time.process_time()
     recs = dr.collect_learning_records(path)
     recs = dr._build_tfidf(recs)
     clusters = dr._union_find_cluster(recs, 0.45, 0.4)
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    elapsed = time.process_time() - t0
     assert len(recs) == 1320
     assert isinstance(clusters, list)
-    assert elapsed_ms < 500.0, f"detect_recurrence took {elapsed_ms:.1f} ms (>= 500 ms)"
+    assert elapsed < 5.0, f"detect_recurrence took {elapsed:.2f} s CPU (>= 5 s)"
+
+
+def _write_namespaced_learnings(path: Path, copies: int, dense: bool) -> None:
+    """Write ``copies`` disjoint copies of a 330-entry learnings block.
+
+    Each copy has its own tags and vocabulary, so near-duplicate pairs, and
+    therefore the work a linear algorithm must do, grow exactly with
+    ``copies``. ``dense`` adds a tag shared by every entry of a copy, which
+    pushes ``_candidate_pairs`` onto its unified AllPairs path.
+    """
+    blocks = ["# Learnings\n"]
+    for c in range(copies):
+        extra = f", common-{c}" if dense else ""
+        for i in range(330):
+            topic = i % 28
+            blocks.append(
+                f"### [2026-{(i % 12) + 1:02d}-{(i % 28) + 1:02d}] Entry {c} {i} domain{c}x{topic}\n"
+                f"**Tags**: [topic-{c}-{topic}, module-{c}-{i % 16}, stage-{c}-{i % 11}{extra}]\n"
+                f"**mitigation_type**: ambient-awareness\n"
+                f"Observed drift{c}x{topic} in artifact{c}x{i % 33} during stage{c}x{i % 11} "
+                f"requiring guard{c}x{i % 37} on column{c}x{i % 43}.\n"
+            )
+    path.write_text("\n".join(blocks), encoding="utf-8")
+
+
+@pytest.mark.parametrize("dense", [False, True], ids=["tag-postings", "unified-allpairs"])
+def test_detect_recurrence_cost_grows_linearly(tmp_path: Path, dense: bool) -> None:
+    # A timing ratio, not an absolute time, so the test holds on a slow or
+    # loaded runner. Four times the entries costs about 4.2x; the old
+    # all-pairs similarity loop costs about 18x and the old per-entry file
+    # re-read about 12x (both checked by reintroducing them). Runs alternate
+    # sizes and keep the best CPU time of each, so a burst of load cannot
+    # land on only one side.
+    import gc
+
+    paths = {}
+    for copies in (1, 4):
+        paths[copies] = tmp_path / f"learnings_{copies}.md"
+        _write_namespaced_learnings(paths[copies], copies, dense)
+
+    best = {1: float("inf"), 4: float("inf")}
+    for _ in range(3):
+        for copies, path in paths.items():
+            gc.collect()
+            t0 = time.process_time()
+            recs = dr._build_tfidf(dr.collect_learning_records(path))
+            clusters = dr._union_find_cluster(recs, 0.45, 0.4)
+            best[copies] = min(best[copies], time.process_time() - t0)
+            assert len(recs) == 330 * copies
+            assert clusters
+
+    small, large = max(best[1], 0.005), best[4]
+    assert large < 8 * small, (
+        f"4x the learnings cost {large / small:.1f}x the CPU time "
+        f"({small * 1000:.0f} ms -> {large * 1000:.0f} ms); expected about 4x"
+    )
 
 
 def test_queue_priority_dedup_caching_and_auto_retirement(tmp_path: Path) -> None:

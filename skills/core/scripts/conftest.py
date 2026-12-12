@@ -110,3 +110,12 @@ def pytest_runtest_makereport(item, call):
             "not marked `platform`, so the macOS CI job (pytest -m platform) never "
             "runs it either. Add `pytestmark = pytest.mark.platform` to its module."
         )
+
+
+@pytest.fixture(autouse=True)
+def _knowledge_audit_waits(monkeypatch):
+    """SessionStart launches a due knowledge audit detached, after its output.
+    Across thousands of hook runs those children would outlive their tests and
+    pile up beside the timing-sensitive ones, so a test's start waits for its
+    audit unless the test says otherwise (the detachment tests do)."""
+    monkeypatch.setenv("MYCELIUM_KNOWLEDGE_AUDIT_WAIT", "1")

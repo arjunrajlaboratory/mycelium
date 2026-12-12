@@ -871,3 +871,78 @@ def test_cyclic_symlinked_and_agent_signed_claim_ledgers_are_errors(tmp_path: Pa
     res_utf8 = _claim_ledger_result(t_utf8)
     assert len(res_utf8.errors) == 1
     assert "utf-8" in res_utf8.errors[0].lower()
+
+    # Agent-waived epistemic hygiene Major -> error
+    t_waive = _living(
+        tmp_path / "waive",
+        claims_json=json.dumps({
+            "schema_version": "mycelium-claims/0.1",
+            "claims": [],
+            "hygiene_todos": [{
+                "id": "F1",
+                "severity": "major",
+                "category": "Statistics & causal inference",
+                "summary": "Smuggled major",
+                "review_report": ".living/outputs/reviews/r1.md",
+                "status": "open",
+                "waived_by": "claude-opus",
+            }],
+        }),
+    )
+    res_waive = _claim_ledger_result(t_waive)
+    assert len(res_waive.errors) == 1
+    assert "automated/agent" in res_waive.errors[0].lower()
+
+
+def test_claim_ledger_check_receipt_and_provenance_warnings_in_validate_structure(
+    tmp_path: Path,
+) -> None:
+    import json
+    import claim_ledger
+
+    target = _living(tmp_path)
+    rep = target / "analysis" / "demo" / "REPORT.md"
+    rep.parent.mkdir(parents=True)
+    rep.write_text("## Conclusions\n\n<!-- claim:C1 -->\n### 1. First\nValue = 42.\n", encoding="utf-8")
+    (target / "analysis" / "demo" / "run.py").write_text("print(42)\n", encoding="utf-8")
+    (target / "analysis" / "demo" / "out.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+    (target / "tests").mkdir()
+    (target / "tests" / "test_ok.py").write_text("def test_x():\n    assert True\n", encoding="utf-8")
+    (target / "analysis" / "demo" / "outputs").mkdir()
+    (target / "analysis" / "demo" / "outputs" / "numbers.json").write_text(
+        json.dumps({
+            "schema": "mycelium.numbers.v1",
+            "values": [{
+                "key": "k1",
+                "value": 42,
+                "source": {
+                    "path": "analysis/demo/out.csv",
+                    "sha256": "0" * 64,
+                    "locator": {"row": 1, "column": "b"},
+                },
+            }],
+        }),
+        encoding="utf-8",
+    )
+
+    ledger = claim_ledger.ClaimLedger(
+        analysis="demo",
+        claims=[
+            claim_ledger.Claim(
+                id="C1",
+                title="First",
+                report="analysis/demo/REPORT.md",
+                scripts=["analysis/demo/run.py"],
+                tables=["analysis/demo/out.csv"],
+                checks=["tests/test_ok.py"],
+            )
+        ],
+    )
+    ev = claim_ledger.evaluate_ledger(ledger, target)
+    ledger.claims[0].cleared_hash = ev.claims["C1"].current_hash
+    claim_ledger.save_ledger(ledger, target / ".living" / "claims.json", target)
+
+    res = _claim_ledger_result(target)
+    assert res.errors == []
+    assert any("check-receipt warning" in w for w in res.warnings)
+    assert any("provenance contradiction" in w for w in res.warnings)

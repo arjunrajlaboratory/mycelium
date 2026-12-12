@@ -519,8 +519,10 @@ def test_dvc_params_files_are_inputs(repo):
     step = steps_by_name(repo, "_repository")["s"]
     entry = files(step, "inputs")["params.yaml"]
     # DVC tracks chosen keys, not the bytes: the file gets no hash, only
-    # whether the tracked values still match.
+    # whether the tracked values still match (plus a privacy-preserving
+    # canonical fingerprint of the tracked keys/values).
     assert entry["hash_status"] == "params-match" and entry["sha256"] is None
+    assert entry["params_sha256"] == eds.params_fingerprint({"lr": 0.1})
     assert "params" not in step  # values are not copied
 
 
@@ -1024,3 +1026,58 @@ def test_a_conflicted_record_resolves_to_both_sides_steps(repo, capsys):
     ids = {s["step_id"].rsplit("/", 1)[1] for s in record(repo, "snakemake", "fit")["steps"]}
     assert ids == {"a.csv", "b.csv", "d.csv"}
     assert "git add" in capsys.readouterr().out
+
+
+def test_r10_p3_1_deeply_nested_snakemake_metadata_skips_with_warning(repo, monkeypatch):
+    """[R10-P3-1 + R11-P3-1] Deeply nested (RecursionError) or huge-int (ValueError) Snakemake
+    metadata JSON must produce the existing skip warning independent of `PYTHONINTMAXSTRDIGITS`."""
+    import base64
+    meta = repo / ".snakemake" / "metadata"
+    meta.mkdir(parents=True)
+    name_rec = base64.urlsafe_b64encode(b"analysis/ef/outputs/bad_rec.csv").decode().rstrip("=")
+    (meta / name_rec).write_text("[" * 2500 + "]" * 2500, encoding="utf-8")
+    name_int = base64.urlsafe_b64encode(b"analysis/ef/outputs/bad_int.csv").decode().rstrip("=")
+    (meta / name_int).write_text('{"x": ' + ("9" * 5000) + "}", encoding="utf-8")
+
+    orig_loads = eds.json.loads
+
+    def _raising_loads(text, *args, **kwargs):
+        if text.startswith("[[[["):
+            raise RecursionError("maximum recursion depth exceeded")
+        return orig_loads(text, *args, **kwargs)
+
+    prev_limit = sys.get_int_max_str_digits() if hasattr(sys, "get_int_max_str_digits") else None
+    if prev_limit is not None:
+        sys.set_int_max_str_digits(4300)
+    try:
+        monkeypatch.setattr(eds.json, "loads", _raising_loads)
+        out = eds.export(repo, "snakemake")
+        assert any("bad_rec.csv" in line and "unreadable Snakemake record" in line for line in out), out
+        assert any("bad_int.csv" in line and "unreadable Snakemake record" in line for line in out), out
+    finally:
+        if prev_limit is not None:
+            sys.set_int_max_str_digits(prev_limit)
+
+
+@needs_yaml
+def test_r11_p3_2_reverify_sets_and_clears_drift_reason_hash_mismatch(repo):
+    """[R11-P3-2] Retained steps checked by `_reverify` must set `drift_reason='hash-mismatch'`
+    when bytes change and clear it when bytes are restored."""
+    raw = two_stage_dvc(repo)
+    assert run(repo, "dvc") == 0
+    # Drop `fit` from dvc.lock so `_reverify` retains it on re-export, then edit its output.
+    lock_path = repo / "analysis/ef/dvc.lock"
+    lock_text = lock_path.read_text(encoding="utf-8")
+    lock_path.write_text(lock_text.split("  fit:\n", 1)[0], encoding="utf-8")
+    put(repo, "analysis/ef/outputs/summary.json", '{"changed": true}\n')
+    assert run(repo, "dvc") == 0
+    out_drifted = files(steps_by_name(repo, "ef")["fit"], "outputs")["analysis/ef/outputs/summary.json"]
+    assert out_drifted["hash_status"] == "changed-since-run"
+    assert out_drifted["drift_reason"] == "hash-mismatch"
+
+    # Restoring original bytes clears `drift_reason` and restores `matches-run`.
+    (repo / "analysis/ef/outputs/summary.json").write_bytes(raw["analysis/ef/outputs/summary.json"])
+    assert run(repo, "dvc") == 0
+    out_restored = files(steps_by_name(repo, "ef")["fit"], "outputs")["analysis/ef/outputs/summary.json"]
+    assert out_restored["hash_status"] == "matches-run"
+    assert "drift_reason" not in out_restored
