@@ -784,6 +784,63 @@ def test_portable_python_resolver_bounds_candidate_that_stops_its_group(tmp_path
 
 
 @pytest.mark.parametrize("shell", RESOLVER_SHELLS)
+def test_portable_python_resolver_timer_cannot_be_stopped_while_it_starts(tmp_path, shell):
+    # Bash gives every child it forks the default action for TSTP, TTIN and
+    # TTOU, and puts back an ignore set with `trap ''` only just before the
+    # exec. A candidate whose stop signal reached the watchdog's timer in that
+    # gap stopped it for good, so the probe was never killed (the test above
+    # hung this way on the Linux CI job about one run in ten). The gap is
+    # normally well under a millisecond, so this test holds the timer's child
+    # in it: bash expands PS4 inside the gap, and this PS4 sleeps on the line
+    # that starts the timer. The candidate must not start before the timer
+    # is safe.
+    source = PYTHON_RESOLVER.read_text().splitlines()
+    timer_lines = [n for n, line in enumerate(source, 1) if line.strip().startswith('"$timer" "$limit"')]
+    assert len(timer_lines) == 1, timer_lines
+    held = tmp_path / "timer_held"
+    stop_dir = tmp_path / "stop_bin"
+    stop_dir.mkdir()
+    pid_log = tmp_path / "pids"
+    stopper = stop_dir / "python3"
+    stopper.write_text(
+        "#!/bin/sh\n"
+        "[ \"$1\" = --warm ] && exit 0\n"
+        "/bin/sleep 30 &\n"
+        f"echo \"$$ $!\" >> '{pid_log}'\n"
+        "kill -TTIN 0\n"
+        "kill -TTOU 0\n"
+        "kill -TSTP 0\n"
+        "wait\n"
+    )
+    stopper.chmod(0o755)
+    _warm(stopper, "--warm")
+    good = _good_python(tmp_path / "good_bin", "python3.11")
+    env = {"PATH": f"{stop_dir}:{good.parent}", "HOME": str(tmp_path), **PROBE_KNOBS,
+           "MYCELIUM__PYTHON_SEARCH_SECONDS": "10",
+           "HOLD_LINE": str(timer_lines[0]), "HOLD_MARK": str(held)}
+    # PS4 is set in the script: bash does not take it from the environment
+    # when it runs as root.
+    script = (
+        "PS4='$((_hold = (LINENO == HOLD_LINE)))"
+        "$(if ((_hold)); then : > \"$HOLD_MARK\"; /bin/sleep 1; fi)+ '\n"
+        "set -x\n"
+        "source \"$1\"\n"
+        "mycelium_resolve_python\n"
+    )
+    t0 = time.monotonic()
+    res = subprocess.run([shell, "-c", script, "bash", str(PYTHON_RESOLVER)],
+                         env=env, capture_output=True, text=True, timeout=20)
+    elapsed = time.monotonic() - t0
+    assert res.returncode == 0, res.stderr[-2000:]
+    assert res.stdout.strip() == str(Path(sys.executable))
+    assert held.exists(), "the timer's start line was never traced, so nothing was held"
+    assert _logged_pids(pid_log), "the stopping candidate was never probed"
+    # One held second for each of the two probes, and the first probe's limit.
+    assert elapsed < 9.0, elapsed
+    _assert_no_strays(pid_log)
+
+
+@pytest.mark.parametrize("shell", RESOLVER_SHELLS)
 def test_portable_python_resolver_bounds_candidate_that_reads_the_terminal(tmp_path, shell):
     # When the hook has a controlling terminal, a candidate in its own
     # (background) process group that reads /dev/tty is stopped by SIGTTIN,

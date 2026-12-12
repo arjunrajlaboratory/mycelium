@@ -788,7 +788,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   back to another interpreter. Probes no longer read the hook's stdin, and a
   candidate that touches the terminal fails instead of stopping the hook. The
   limits use a system `sleep`, never one found through `PATH`, and work on
-  macOS `/bin/bash` 3.2 with no `timeout` binary.
+  macOS `/bin/bash` 3.2 with no `timeout` binary. The command under a limit
+  now starts only once the limit's timer is running: before, a stop signal
+  the command sent to its process group could, rarely, reach the timer while
+  bash was still starting it, and the limit then never took effect (the same
+  holds for the `python3` start limit in the Claude Code and Codex hooks).
 
 - **Stop no longer blocks forever when `.living/` is not updated.** Only a
   `.living/` update lifted the ".living/ not updated" block, so an agent the
