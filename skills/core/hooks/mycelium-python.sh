@@ -47,15 +47,17 @@ mycelium__limit_seconds() {
 # Its status is COMMAND's, or 137 when time ran out (a COMMAND that SIGKILL
 # ended looks the same). It changes no directory: callers that need / cd there.
 #
-# COMMAND runs as its own process group (set -m). The group's leader starts a
-# system timer, then COMMAND inside a wrapper that SIGKILLs the timer as soon
-# as COMMAND exits, and waits for the timer. Unless the wrapper killed it (the
-# timer ran out, or could not run at all), the leader kills the whole group
-# (kill 0): that reaches a shim's children too, which would otherwise hold the
-# output pipe open. If the timer was killed, COMMAND finished in time and the
-# leader reaps the wrapper. Every process is the leader's own child, so a
-# command that finishes leaves no zombie even where PID 1 never reaps, and no
-# signal handshake can be lost. If the caller is killed first (the PreToolUse
+# COMMAND runs as its own process group (set -m). The group's leader runs a
+# pipeline of two: a watcher and a wrapper. The watcher starts a system timer
+# and waits for it; the wrapper runs COMMAND and SIGKILLs the timer as soon as
+# COMMAND exits. Unless the wrapper killed it (the timer ran out, or could not
+# run at all), the watcher kills the whole group (kill 0): that reaches a
+# shim's children too, which would otherwise hold the output pipe open. If the
+# timer was killed, COMMAND finished in time, and the leader's status is the
+# wrapper's. Each process is waited for by its own parent (the timer by the
+# watcher, COMMAND by the wrapper, both of those by the leader), so a command
+# that finishes leaves no zombie even where PID 1 never reaps, and no signal
+# handshake can be lost. If the caller is killed first (the PreToolUse
 # wrapper's watchdog SIGKILLs its own group, which does not contain this
 # group), a hanging COMMAND still dies when the timer runs out. The function
 # body is a subshell, so set -m and its stderr never leak.
@@ -63,10 +65,19 @@ mycelium__limit_seconds() {
 # The group is a background group, so when the hook has a controlling terminal
 # a member that touches it would stop the whole group. The leader therefore
 # ignores TTIN, TTOU and TSTP before it forks anything, and its children
-# inherit that, so a terminal read fails (EIO) instead of stopping. Without
-# job control a background job reads /dev/null, so COMMAND reads the caller's
-# stdin through fd 9. The timer is a system sleep, never one found through
-# PATH. Errexit is off inside, whatever the caller set.
+# inherit that, so a terminal read fails (EIO) instead of stopping. But bash
+# gives each child it forks the default action for those signals, and puts
+# the ignore back only just before the exec. A stop signal from COMMAND that
+# reached the timer's child in that gap stopped the timer for good, and
+# COMMAND was never killed. So the wrapper starts COMMAND only once the timer
+# is past the gap, which it learns from the pipe: the watcher writes the
+# timer's PID and closes its end, and the timer's child closes the last copy
+# when it redirects its stdout, after the ignore is back. Nothing else is
+# forked while COMMAND runs. Without job control a background job reads
+# /dev/null, so COMMAND reads the caller's stdin through fd 9. The timer is a
+# system sleep, never one found through PATH. Errexit is off inside, whatever
+# the caller set, and the watcher always exits 0, so the pipeline's status is
+# the wrapper's under pipefail too.
 #
 # Known limits, all needing a command that leaves processes behind: a helper
 # that moves to another process group (setsid, or setpgid as `set -m` does)
@@ -96,23 +107,40 @@ mycelium__run_bounded() (
     if [[ -z "$timer" ]]; then
       exec "$@" <&9 9<&-
     fi
-    "$timer" "$limit" </dev/null >/dev/null 9<&- &
-    nap=$!
-    (
+    {
+      "$timer" "$limit" </dev/null >/dev/null 9<&- &
+      nap=$!
+      printf '%s\n' "$nap"
+      exec >&- 9<&-
+      # Only the wrapper's SIGKILL (137) means COMMAND finished. 0 means
+      # time ran out; any other status means the timer itself failed to run,
+      # and an unbounded command is not allowed either way.
+      wait "$nap"
+      if [[ $? -ne 137 ]]; then
+        kill -KILL 0
+      fi
+      exit 0
+    } | (
+      # The second read returns at end of file: when the watcher has closed
+      # the pipe and the timer's process has replaced its stdout, which bash
+      # does after it restored the ignored signals. COMMAND starts only then.
+      # Anything else (no PID, a line where end of file belongs, a read cut
+      # short) means the timer is not known to be safe, and an unbounded
+      # command is not allowed. An inherited TMOUT would time the reads out,
+      # and one that cannot be unset (readonly) is refused the same way.
+      # A subshell, not a brace group: with lastpipe, a brace group would run
+      # in the leader, and its exit would leave the watcher unwaited.
+      unset TMOUT 2>/dev/null || kill -KILL 0
+      read -r nap
+      read -r ready
+      if [[ $? -ne 1 || -n "$ready" || -z "$nap" || "$nap" == *[!0-9]* ]]; then
+        kill -KILL 0
+      fi
       "$@" <&9 9<&-
       status=$?
       kill -KILL "$nap"
       exit "$status"
-    ) &
-    probe=$!
-    # Only the wrapper's SIGKILL (137) means COMMAND finished. 0 means time
-    # ran out; any other status means the timer itself failed to run, and an
-    # unbounded command is not allowed either way.
-    wait "$nap"
-    if [[ $? -ne 137 ]]; then
-      kill -KILL 0
-    fi
-    wait "$probe"
+    )
   ) &
   pid=$!
   set +m

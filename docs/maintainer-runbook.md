@@ -27,23 +27,54 @@ something new and durable, add it here in the same PR.
   on both 3.2 and current bash (regression pattern 43).
 - macOS has no `timeout` binary. To bound a child in hook code, run it in its
   own process group: `set -m` around a backgrounded leader subshell, inside a
-  subshell function so job control does not leak. The leader starts a system
-  timer (`/bin/sleep`, never `sleep` from PATH), runs the child in a wrapper
-  that SIGKILLs the timer when the child exits, then waits for the timer:
-  exit 0 means time ran out, so `kill -KILL 0`; otherwise reap the wrapper.
-  Lessons behind each part:
+  subshell function so job control does not leak. The leader runs a pipeline
+  of two: a watcher that starts a system timer (`/bin/sleep`, never `sleep`
+  from PATH) and waits for it, where exit 0 means time ran out, so
+  `kill -KILL 0`; and a wrapper that runs the child and SIGKILLs the timer
+  when the child exits. Lessons behind each part:
   - Killing only the child's PID is not enough: a shim's own children keep a
     `$(...)` pipe open. The group kill reaches them.
   - A watchdog outside the group dies with its caller when the PreToolUse
     wrapper SIGKILLs its group, leaving the child running forever.
   - Do not cancel a watchdog with a trapped signal: a host may start hooks
-    with TERM ignored, which a non-interactive bash cannot trap again. Keep
-    every process the leader's own child, so all are reaped: a killed,
-    reparented watchdog leaves a zombie where PID 1 never reaps.
+    with TERM ignored, which a non-interactive bash cannot trap again. Have
+    every process waited for by its own parent inside the group, so all are
+    reaped: a killed, reparented watchdog leaves a zombie where PID 1 never
+    reaps.
   - The group is a background group. If the hook has a controlling terminal
     and any member touches it, SIGTTIN/SIGTTOU stops the whole group, timer
     included. Run `trap '' TTIN TTOU TSTP` in the leader before forking
     (children inherit the ignore, so a terminal read fails with EIO).
+  - That ignore does not cover a child while bash starts it. Bash sets TSTP,
+    TTIN and TTOU back to their default action in each child it forks, and
+    restores an ignore set with `trap ''` only just before the exec (bash
+    3.2, 5.2 and 5.3 all do). A stop signal from the bounded child that
+    reached the timer's process in that gap stopped the timer for good, so
+    nothing was killed and the hook waited as long as the child ran. The gap
+    is under a millisecond: the Linux CI job hung on it twice in a day, a
+    loaded Linux container in up to one run in 70, macOS never. So start the
+    child
+    only when the timer is past the gap. The watcher writes the timer's PID
+    to the pipe and closes its end; the timer's process closes the last copy
+    when it redirects its stdout, which bash does after it restored the
+    signals; the wrapper reads to end of file before it runs the child. Fork
+    nothing else in the group while the child runs.
+  - Check that handshake rather than trust it: a missing PID, a line where
+    end of file belongs, or a read cut short means the child must not run.
+    An inherited `TMOUT` times out every `read`, so unset it first. Make the
+    pipeline's last part a subshell: under `lastpipe` a brace group runs in
+    the leader itself, and its `exit` leaves the watcher unwaited (a zombie
+    wherever PID 1 never reaps; macOS reaps it, so check on Linux).
+  - To test that gap, hold the timer's process in it: bash expands `PS4`
+    inside the gap, so run the function under `set -x` with a `PS4` that
+    sleeps on the timer's line,
+    `$((hold = (LINENO == N)))$(if ((hold)); then /bin/sleep 1; fi)`.
+    `BASH_COMMAND` cannot pick the line, because a command inside `$(...)`
+    replaces it, and `case` with an unpaired `)` inside `$(...)` does not
+    parse on bash 3.2. Set `PS4` in the script, since a root bash ignores it
+    in the environment. A stuck run shows the timer's process stopped (state
+    `T`), still named `bash`, with TSTP, TTIN and TTOU missing from `SigIgn`
+    in `/proc/<pid>/status` (the others in the group have `380000` set).
   - A relative PATH entry runs a project file as the timer, and a timer that
     returns at once kills a valid child.
   - Send the function's stderr to `/dev/null`: bash prints `Killed: 9`, and
@@ -51,8 +82,9 @@ something new and durable, add it here in the same PR.
   - A background job reads `/dev/null` where job control is off, as it is
     inside the leader. A child that must read the caller's stdin gets it
     through a saved descriptor (`exec 9<&0`, then `<&9`).
-  Test under `pty.fork()`, with a launcher that ignores TERM, and with a
-  child that sends `kill -TTIN 0`. See `mycelium__run_bounded` in
+  Test under `pty.fork()`, with a launcher that ignores TERM, with a child
+  that sends `kill -TTIN 0`, and with the timer held in the fork gap while
+  it does. See `mycelium__run_bounded` in
   `skills/core/hooks/mycelium-python.sh`.
 - `subprocess.run(..., timeout=...)` kills only the process it started. A
   test whose subject makes its own process groups (the Python probe) leaves
