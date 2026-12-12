@@ -56,6 +56,11 @@ if [ -z "$REPO_ROOT" ]; then
   exit 0  # Not in a git repo
 fi
 
+# Seen in this checkout: a subproject scope this session recorded in another
+# checkout of the repository no longer holds (mycelium_drop_scope_outside).
+# Done before anything below can return early.
+STATE_DIR="" mycelium_drop_scope_outside "$REPO_ROOT" "$CWD"
+
 # Generated guidance runs `$(cat .mycelium/plugin-root)`. Initialization writes
 # that machine-local pointer in the checkout it ran in, so a linked worktree
 # (issue #144) or a fresh clone has none. Seed a missing pointer with this hook
@@ -662,22 +667,29 @@ LOG_EOF
       && mv -f "$CARRIED_BASELINE_FILE" "$SESSION_BASELINE_FILE" 2>/dev/null; then
       :
     elif [ -f "$SESSION_CHANGES_SCRIPT" ]; then
-      # A resumed or compacted session keeps the subproject scope it had.
-      PREVIOUS_BASELINE_ARGS=()
-      if [[ "$SOURCE" != "startup" && -f "$SESSION_BASELINE_FILE" \
-        && ! -L "$SESSION_BASELINE_FILE" ]]; then
-        # Read before the new snapshot atomically replaces it.
-        PREVIOUS_BASELINE_ARGS=(--previous-baseline "$SESSION_BASELINE_FILE")
+      # A fresh start also records the subproject the session starts in
+      # (mycelium_drop_scope_outside). Any other start keeps the scope it
+      # had, or none: a session that moved here never brings one.
+      SCOPE_ARGS=()
+      if [[ ("$SOURCE" == "startup" || "$SOURCE" == "clear") \
+        && "${MYCELIUM_SESSION_SCOPED:-false}" == true ]] \
+        && mycelium__plain_state_override; then
+        rm -f "$STATE_DIR/session-scope.txt"
+        SCOPE_ARGS=(--scope-output "$STATE_DIR/session-scope.txt")
       fi
       python3 "$SESSION_CHANGES_SCRIPT" snapshot \
         --repo-root "$REPO_ROOT" \
         --session-dir "$CWD" \
-        ${PREVIOUS_BASELINE_ARGS[@]+"${PREVIOUS_BASELINE_ARGS[@]}"} \
+        ${SCOPE_ARGS[@]+"${SCOPE_ARGS[@]}"} \
         --output "$SESSION_BASELINE_FILE" >/dev/null 2>&1 \
-        || rm -f "$SESSION_BASELINE_FILE"
+        || rm -f "$SESSION_BASELINE_FILE" "$STATE_DIR/session-scope.txt"
     fi
   fi
 fi
+
+# Every start, including one that keeps an open transaction (compact,
+# resume), checks the folder the session runs in now against its scope.
+mycelium_drop_scope_outside "$REPO_ROOT" "$CWD"
 
 # A fresh startup never continues an earlier turn, so it drops any carried
 # baseline and start time. Run directories of ended host sessions keep theirs

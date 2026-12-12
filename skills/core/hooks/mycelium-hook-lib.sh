@@ -944,6 +944,128 @@ mycelium_reopen_post_tool_transaction() {
     | "$MYCELIUM__HOOKS_DIR/mycelium-health.sh" >/dev/null 2>&1
 }
 
+# A session started inside a subproject (a folder with its own .living/) is
+# confined to it: Stop counts changes found by comparing the tree or the
+# history only there (session_file_changes.py read_scope_file).
+# SessionStart writes STATE_DIR/session-scope.txt once, at a fresh start, and
+# only when the session starts in a subproject. Every Stop and SessionStart
+# passes the folder the session runs in now. The file is removed for good,
+# and the whole repository counts, as for a session started at the root,
+# the first time that folder lies outside the scope, or once the session is
+# seen in another checkout of the repository: a hook there removes this
+# checkout's file, and a run directory there removes it here. Comparison is
+# exact, so a folder spelled differently drops the scope too: being unscoped
+# only ever makes Stop see more.
+# mycelium_drop_scope_outside REPO_ROOT CWD [force]: with ``force`` the
+# scope is dropped even when CWD lies inside it (CWD is in a submodule).
+# True when every component of RELATIVE below BASE is a real folder (none a
+# link), so a path built from them stays inside BASE.
+mycelium__no_linked_component() {
+  local path="$1"
+  local rest="$2"
+  local part=""
+  while [[ -n "$rest" ]]; do
+    part="${rest%%/*}"
+    [[ "$rest" == */* ]] && rest="${rest#*/}" || rest=""
+    [[ -n "$part" && "$part" != . ]] || continue
+    [[ "$part" != .. ]] || return 1
+    path="$path/$part"
+    [[ -d "$path" && ! -L "$path" ]] || return 1
+  done
+}
+
+# True when MYCELIUM_STATE_DIR is unset or a plain relative path (no empty,
+# "." or ".." component). Only then can every checkout find this session's run
+# directory by the same path, so only then is a subproject scope recorded.
+mycelium__plain_state_override() {
+  local rest="${MYCELIUM_STATE_DIR:-}" part=""
+  [[ "$rest" != /* ]] || return 1
+  while [[ -n "$rest" ]]; do
+    part="${rest%%/*}"
+    [[ "$rest" == */* ]] && rest="${rest#*/}" || rest=""
+    [[ -n "$part" && "$part" != . && "$part" != .. ]] || return 1
+  done
+}
+
+mycelium_drop_scope_outside() {
+  local repo_root="$1"
+  local cwd="$2"
+  local file="${STATE_DIR:-}/session-scope.txt"
+  local override="${MYCELIUM_STATE_DIR:-}"
+  local repo="" here="" rel="" root="" roots="" inside=false
+  local line="" other="" host="" sid="${HOST_SESSION_ID:-}" sibling=""
+  local own=false
+  # This checkout's file: in STATE_DIR when it is this session's own run
+  # directory, or, before the state runner has run (an early check), in the
+  # run directory a relative or default state folder gives.
+  [[ "${MYCELIUM_SESSION_SCOPED:-false}" == true && -n "${STATE_DIR:-}" \
+    && "$STATE_DIR" != "${MYCELIUM_SHARED_STATE_DIR:-}" ]] && own=true
+  repo=$(cd "$repo_root" 2>/dev/null && pwd -P) || repo=""
+  if [[ "$own" != true && -z "${STATE_DIR:-}" && -n "$repo" && "$override" != /* ]] \
+    && mycelium_valid_session_id "$sid" \
+    && mycelium__no_linked_component "$repo" "${override:-.mycelium}/run/$(mycelium_hook_host)/$sid"; then
+    file="$repo/${override:-.mycelium}/run/$(mycelium_hook_host)/$sid/session-scope.txt"
+    own=true
+  fi
+  if [[ "$own" == true && -f "$file" && ! -L "$file" ]]; then
+    # Read once: a concurrent Stop may remove the file meanwhile.
+    roots=$(cat "$file" 2>/dev/null) || roots=""
+    here=$(cd "$cwd" 2>/dev/null && pwd -P) || here=""
+    if [[ -n "$roots" && -n "$repo" && -n "$here" ]]; then
+      rel="$here/"
+      case "$rel" in
+        "$repo/"*)
+          rel="${rel#"$repo"/}"
+          while IFS= read -r root; do
+            [[ -n "$root" ]] || continue
+            case "$rel" in "$root/"*) inside=true ;; esac
+          done <<<"$roots"
+          ;;
+      esac
+    fi
+    # Inside the scope by path, but in a repository of its own there (a
+    # submodule or a nested clone): not this checkout's scope either.
+    if [[ "$inside" == true ]]; then
+      line=$(git -c core.fsmonitor=false -C "$here" rev-parse --show-toplevel 2>/dev/null) || line=""
+      line=$(cd "$line" 2>/dev/null && pwd -P) || line=""
+      [[ "$line" == "$repo" ]] || inside=false
+    fi
+  fi
+  # Other checkouts of this repository (only when it has linked worktrees,
+  # which plain file tests tell): a run directory there means this session
+  # was there; a scope file there was recorded before this checkout saw it.
+  if [[ -n "$repo" && "$override" != /* ]] && mycelium_valid_session_id "$sid" \
+    && { [[ -f "$repo/.git" ]] || [[ -d "$repo/.git/worktrees" ]]; }; then
+    host=$(mycelium_hook_host)
+    while IFS= read -r line; do
+      [[ "$line" == "worktree "* ]] || continue
+      other=$(cd "${line#worktree }" 2>/dev/null && pwd -P) || continue
+      [[ "$other" != "$repo" ]] || continue
+      sibling="$other/${override:-.mycelium}/run/$host/$sid"
+      [[ -e "$sibling" ]] || continue
+      inside=false
+      # Remove only through real folders inside that checkout.
+      if mycelium__no_linked_component "$other" "${override:-.mycelium}/run/$host/$sid"; then
+        rm -f "$sibling/session-scope.txt" 2>/dev/null || true
+      fi
+    done < <(git -C "$repo" worktree list --porcelain 2>/dev/null)
+  fi
+  # A submodule is a checkout of its own: the enclosing checkout's scope
+  # cannot hold the folder the session is in now, even one inside the scope
+  # (``force``). The filesystem monitor is off for this one lookup: it would
+  # run the enclosing checkout's monitor, with no time limit.
+  if [[ -z "${STATE_DIR:-}" && -n "$repo" ]]; then
+    other=$(git -c core.fsmonitor=false -C "$repo" \
+      rev-parse --show-superproject-working-tree 2>/dev/null) || other=""
+    if [[ -n "$other" && "$other" != "$repo" ]]; then
+      mycelium_drop_scope_outside "$other" "$cwd" force
+    fi
+  fi
+  [[ "${3:-}" != force ]] || inside=false
+  [[ "$inside" == true || "$own" != true ]] && return 0
+  rm -f "$file" 2>/dev/null || true
+}
+
 # mycelium_take_moved_transaction REPO_ROOT SID MODE: take over this host
 # session's reservation from a sibling checkout of the same repository.
 #
@@ -1150,7 +1272,12 @@ mycelium__take_moved_from() {
         carried="$other (could not compare with this session's baseline)"$'\n'
       else
         while IFS= read -r entry; do
-          [[ -n "$entry" ]] && carried="$carried$other/$entry"$'\n'
+          # Notes (any .living/ folder, any spelling) are reflection, never
+          # work that owes one, as in Stop's own count.
+          case "$entry" in
+            ""|.[Ll][Ii][Vv][Ii][Nn][Gg]/*|*/.[Ll][Ii][Vv][Ii][Nn][Gg]/*) continue ;;
+          esac
+          carried="$carried$other/$entry"$'\n'
         done <<<"$changes"
       fi
       if [[ -f "$run/moved-checkout-changes.tmp" \
