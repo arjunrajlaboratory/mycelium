@@ -249,6 +249,24 @@ def test_edit_before_the_failure_earns_no_credit(agy):
     assert outcomes(repo) == ["recovered_without_change"], events(repo)
 
 
+@pytest.mark.parametrize("pre_between", [False, True], ids=["same_response", "next_response"])
+def test_edit_made_after_the_passing_rerun_earns_no_credit(agy, pre_between):
+    """Antigravity reports a pass late (the next PreInvocation or Stop), after the model may
+    have edited again. An edit after the pass, in the same response or a later one, is
+    forwarded after it in step order: the re-run started before it, so it is no fix."""
+    repo, payload, db, seen = agy
+    pre(payload, 1)
+    run(repo, payload, db, 1, 1, f"{NAN}\n")
+    pre(payload, 2)
+    run(repo, payload, db, 2, 0, "3 passed\n")
+    if pre_between:
+        pre(payload, 3)
+    edit(repo, payload, db, 3)
+    cli_host("Stop", stop(payload, initialNumSteps=4))
+    assert outcomes(repo) == ["recovered_without_change"], events(repo)
+    assert lesson(repo).get("outcomes", {}).get("verified_crash_resolved", 0) == 0
+
+
 def test_failed_edit_earns_no_credit(agy):
     repo, payload, db, seen = agy
     pre(payload, 1)

@@ -15,7 +15,9 @@ three objective local signals:
 Entries automatically retire when ``mitigation_type`` becomes ``structural``,
 ``Shipped:`` is appended to ``structural_mitigation_candidate``, or ``status``
 becomes inactive (e.g. ``superseded``). Manual dismissals are preserved across
-refreshes.
+refreshes, including refreshes in which their item does not qualify (a branch
+without the learning, an edit in progress, or a candidate a cluster covers); a
+dismissal is dropped only when its learning is present and shipped or retired.
 
 Python 3.9+ stdlib only. Fail-open on symlinks, corrupt state, and lock errors.
 """
@@ -37,6 +39,7 @@ if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
 import detect_recurrence as dr  # noqa: E402
+import generate_index as gi  # noqa: E402
 import hook_budget as hb  # noqa: E402
 import markdown_fences as fences  # noqa: E402
 import memory_index as mi  # noqa: E402
@@ -215,11 +218,7 @@ def _extract_learnings_metadata(learnings_path: Path, repo_root: Path) -> list[d
             if raw_status.startswith("archived"):
                 status = "archived"
 
-        tags = [
-            t.strip()
-            for t in str(entry.get("tags_raw") or "").split(",")
-            if t.strip()
-        ]
+        tags = gi.parse_tag_values(str(entry.get("tags_raw") or ""))
         mitigation_type = dr.normalize_mitigation_type(str(entry.get("mitigation_type") or ""))
 
         cand = _extract_candidate_text(body)
@@ -263,12 +262,41 @@ def _is_covered(rec: dict[str, Any], covered: set[str]) -> bool:
     return bool(_entry_keys(rec) & covered)
 
 
-def _sort_key(item: dict[str, Any]) -> tuple[int, float, str]:
+def _sort_key(item: dict[str, Any]) -> tuple[int, float, int, str]:
     return (
         -int(item.get("priority", 0)),
         -float(item.get("score", 0.0)),
+        -_date_sort_score(str(item.get("date") or "")),
         str(item.get("entry_id") or item.get("id") or ""),
     )
+
+
+def _str_list(value: Any) -> list[str]:
+    """The non-empty strings of a JSON list field; anything else in the queue file is ignored."""
+    if not isinstance(value, list):
+        return []
+    return [v.strip() for v in value if isinstance(v, str) and v.strip()]
+
+
+def _item_entry_keys(item: dict[str, Any]) -> set[str]:
+    """Return unique entry identifiers represented by one queue/dismissed record.
+
+    Stable identities first: ``L-N`` is a position that a branch switch or merge
+    reassigns, so it is only a fallback for records that carry nothing else.
+    """
+    for list_field in ("member_stable_ids", "member_ids"):
+        keys = set(_str_list(item.get(list_field)))
+        if keys:
+            return keys
+    for field in ("stable_id", "canonical_key", "entry_id", "id"):
+        val = str(item.get(field) or "").strip()
+        if val:
+            return {val}
+    return set()
+
+
+def _strict_nonneg_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
 
 
 _POSITIONAL_RV_ID_RE = re.compile(r"^rv:L-\d+$")
@@ -299,6 +327,44 @@ def _migrate_positional_dismissals(
         out.pop(key, None)
         out[item["id"]] = {**meta, "id": item["id"], "entry_id": item.get("entry_id", "")}
     return out
+
+
+def _dismissal_identities(key: str, meta: Any) -> tuple[set[str], set[str]]:
+    """Stable ids and canonical keys a dismissal names; never a positional ``L-N``."""
+    sids: set[str] = set()
+    ckeys: set[str] = set()
+    if isinstance(meta, dict):
+        sids.update(_str_list([meta.get("stable_id"), *_str_list(meta.get("member_stable_ids"))]))
+        if str(meta.get("canonical_key") or "").strip():
+            ckeys.add(str(meta["canonical_key"]).strip())
+    prefix, _, rest = str(key).partition(":")
+    if rest and prefix == "uc":
+        sids.add(rest)
+    elif rest and prefix == "rv" and not _POSITIONAL_RV_ID_RE.match(str(key)):
+        ckeys.add(rest)
+    return sids, ckeys
+
+
+def _dismissal_retired(
+    key: str,
+    meta: Any,
+    by_sid: dict[str, dict[str, Any]],
+    by_ckey: dict[str, dict[str, Any]],
+) -> bool:
+    """True only on a positive signal: a learning the dismissal names is here, shipped or retired.
+
+    A learning that is merely absent (another branch, an edit in progress) or whose item
+    is covered by another source says nothing about the dismissal, which is kept.
+    """
+    sids, ckeys = _dismissal_identities(key, meta)
+    named = [by_sid[s] for s in sids if s in by_sid] + [by_ckey[c] for c in ckeys if c in by_ckey]
+    for rec in named:
+        status = str(rec.get("status") or "active").lower()
+        if status != "active":
+            return True
+        if rec.get("has_shipped") or str(rec.get("mitigation_type") or "").lower() == "structural":
+            return True
+    return False
 
 
 def _build_queue_data(
@@ -503,9 +569,46 @@ def _build_queue_data(
 
     all_items.sort(key=_sort_key)
 
-    dismissed_clean = _migrate_positional_dismissals(dict(existing_dismissed), all_items)
+    # Older positional dismissals follow their learning first. A dismissal is kept
+    # whether or not its item qualifies on this refresh: an item is also absent on a
+    # branch without its learning, mid-edit, or while a cluster covers it, and must
+    # come back dismissed. Only a positive signal (its learning shipped or retired)
+    # drops it. Counts below cover only the items that exist now.
+    all_item_ids = {str(it["id"]) for it in all_items}
+    dismissed_clean = {
+        k: v
+        for k, v in _migrate_positional_dismissals(dict(existing_dismissed), all_items).items()
+        if k in all_item_ids or not _dismissal_retired(k, v, by_sid, by_ckey)
+    }
     active_items = [it for it in all_items if it["id"] not in dismissed_clean]
     total_pending = len(active_items)
+    dismissed_count = sum(1 for it in all_items if it["id"] in dismissed_clean)
+
+    pending_entry_keys: set[str] = set()
+    for it in active_items:
+        pending_entry_keys.update(_item_entry_keys(it))
+    dismissed_entry_keys: set[str] = set()
+    for it in all_items:
+        if it["id"] in dismissed_clean:
+            dismissed_entry_keys.update(_item_entry_keys(it))
+    dismissed_entry_keys -= pending_entry_keys
+    pending_entry_count = len(pending_entry_keys)
+    dismissed_entry_count = len(dismissed_entry_keys)
+
+    shipped_count = sum(
+        1
+        for r in records
+        if str(r.get("status") or "active").lower() not in _INACTIVE_STATUSES
+        and (
+            bool(r.get("has_shipped"))
+            or str(r.get("mitigation_type") or "").lower() == "structural"
+        )
+    )
+    counts_by_source = {
+        "recall_violated": sum(1 for it in active_items if it.get("source") == "recall_violated"),
+        "recurring_cluster": sum(1 for it in active_items if it.get("source") == "recurring_cluster"),
+        "unshipped_candidate": sum(1 for it in active_items if it.get("source") == "unshipped_candidate"),
+    }
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -513,6 +616,12 @@ def _build_queue_data(
         "learnings_sig": learnings_sig,
         "ledger_sig": ledger_sig,
         "recurrence_total_entries": len(records),
+        "shipped_count": shipped_count,
+        "pending_entry_count": pending_entry_count,
+        "dismissed_entry_count": dismissed_entry_count,
+        # Dismissals of items that exist now; ``dismissed`` also keeps absent ones.
+        "dismissed_count": dismissed_count,
+        "counts_by_source": counts_by_source,
         "total_pending": total_pending,
         "items": active_items[:MAX_STORED_ITEMS],
         "dismissed": dismissed_clean,
@@ -548,6 +657,9 @@ def refresh_queue(repo_root: Path, *, force: bool = False) -> dict[str, Any]:
             and existing.get("learnings_sig") == learnings_sig
             and existing.get("ledger_sig") == ledger_sig
             and isinstance(existing.get("items"), list)
+            and _strict_nonneg_int(existing.get("shipped_count"))
+            and _strict_nonneg_int(existing.get("pending_entry_count"))
+            and _strict_nonneg_int(existing.get("dismissed_entry_count"))
         ):
             return {
                 **existing,
@@ -568,6 +680,9 @@ def refresh_queue(repo_root: Path, *, force: bool = False) -> dict[str, Any]:
                 and existing.get("learnings_sig") == learnings_sig
                 and existing.get("ledger_sig") == ledger_sig
                 and isinstance(existing.get("items"), list)
+                and _strict_nonneg_int(existing.get("shipped_count"))
+                and _strict_nonneg_int(existing.get("pending_entry_count"))
+                and _strict_nonneg_int(existing.get("dismissed_entry_count"))
             ):
                 return {
                     **existing,
@@ -623,6 +738,7 @@ def _find_matching_item(items: list[dict[str, Any]], target_id: str) -> dict[str
     tid = (target_id or "").strip()
     if not tid:
         return None
+    items = [it for it in items if isinstance(it, dict)]
     for it in items:
         if it.get("id") == tid:
             return it
@@ -634,7 +750,7 @@ def _find_matching_item(items: list[dict[str, Any]], target_id: str) -> dict[str
         ):
             return it
     for it in items:
-        if tid in (it.get("member_ids") or []) or tid in (it.get("member_stable_ids") or []):
+        if tid in _str_list(it.get("member_ids")) or tid in _str_list(it.get("member_stable_ids")):
             return it
     return None
 
@@ -652,7 +768,6 @@ def dismiss_item(repo_root: Path, item_id: str, reason: str = "") -> dict[str, A
             return {"ok": False, "error": res.get("error") or "queue_unavailable"}
 
     mycelium_dir = repo_root / ".mycelium"
-    was_truncated = False
     canon_id = ""
     total_pending_out = 0
     try:
@@ -663,7 +778,8 @@ def dismiss_item(repo_root: Path, item_id: str, reason: str = "") -> dict[str, A
             if not isinstance(data, dict) or not isinstance(data.get("items"), list):
                 return {"ok": False, "error": "queue_unavailable"}
             items: list[dict[str, Any]] = list(data["items"])
-            dismissed: dict[str, Any] = dict(data.get("dismissed") or {})
+            raw_dismissed = data.get("dismissed")
+            dismissed: dict[str, Any] = dict(raw_dismissed) if isinstance(raw_dismissed, dict) else {}
             match = _find_matching_item(items, item_id)
             if match is None:
                 return {"ok": False, "error": f"item_not_found:{item_id}"}
@@ -676,30 +792,29 @@ def dismiss_item(repo_root: Path, item_id: str, reason: str = "") -> dict[str, A
                 "stable_id": match.get("stable_id", ""),
                 "canonical_key": match.get("canonical_key", ""),
                 "member_ids": match.get("member_ids", []),
+                "member_stable_ids": match.get("member_stable_ids", []),
                 "title": match.get("title", ""),
                 "reason": reason.strip(),
                 "dismissed_at": _utc_now_iso(),
             }
-            new_items = [it for it in items if it.get("id") != canon_id]
-            prev_pending = int(data.get("total_pending", len(items)) or len(items))
-            was_truncated = prev_pending > len(items)
-            total_pending_out = max(len(new_items), prev_pending - 1)
-            data["items"] = new_items
-            data["dismissed"] = dismissed
-            data["total_pending"] = total_pending_out
-            data["updated_at"] = _utc_now_iso()
+            # Rebuild under the same lock rather than patch counts in place: the counts
+            # cover only items that exist now, and ``dismissed`` also keeps dismissals
+            # of items absent from this checkout, which only a rebuild can tell apart.
+            payload = _build_queue_data(
+                repo_root,
+                _file_sig(repo_root / ".living" / "learnings.md", repo_root),
+                _file_sig(repo_root / LEDGER_RELPATH, repo_root),
+                dismissed,
+            )
             atomic_write_text(
                 queue_path,
-                json.dumps(data, indent=2, sort_keys=True) + "\n",
+                json.dumps(payload, indent=2, sort_keys=True) + "\n",
                 root=coord_root,
             )
+            total_pending_out = int(payload.get("total_pending", 0))
     except (OSError, LockError, ValueError) as exc:
         return {"ok": False, "error": str(exc)}
 
-    if was_truncated:
-        refreshed = refresh_queue(repo_root, force=True)
-        if refreshed.get("ok"):
-            total_pending_out = int(refreshed.get("total_pending", total_pending_out))
     return {
         "ok": True,
         "dismissed_id": canon_id,
@@ -736,7 +851,7 @@ def undismiss_item(repo_root: Path, item_id: str) -> dict[str, Any]:
                         meta.get("entry_id"),
                         meta.get("stable_id"),
                         meta.get("canonical_key"),
-                    ) or tid in (meta.get("member_ids") or []):
+                    ) or tid in _str_list(meta.get("member_ids")):
                         removed_key = key
                         break
             if not removed_key:
@@ -771,8 +886,9 @@ def list_items(
     data = load_queue(repo_root)
     if data is None:
         data = refresh_queue(repo_root)
-    items = list(data.get("items") or [])
-    dismissed = dict(data.get("dismissed") or {})
+    raw_items, raw_dismissed = data.get("items"), data.get("dismissed")
+    items = [it for it in raw_items if isinstance(it, dict)] if isinstance(raw_items, list) else []
+    dismissed = dict(raw_dismissed) if isinstance(raw_dismissed, dict) else {}
     active = [it for it in items if it.get("id") not in dismissed]
     total_pending = int(data.get("total_pending", len(active)) or len(active))
     if limit > 0:
@@ -819,7 +935,7 @@ def format_summary_line(
     for it in active[: max(1, limit)]:
         src_label = tag_map.get(str(it.get("source") or ""), str(it.get("source") or ""))
         if it.get("source") == "recurring_cluster":
-            m_ids = it.get("member_ids") or []
+            m_ids = _str_list(it.get("member_ids"))
             id_part = "+".join(str(x) for x in m_ids[:3]) or str(it.get("id") or "")
             label_title = str(it.get("theme") or it.get("title") or "")
         else:
@@ -906,6 +1022,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.include_dismissed and res.get("dismissed"):
                 print(f"Dismissed items: {len(res['dismissed'])}")
                 for did, meta in sorted(res["dismissed"].items()):
+                    meta = meta if isinstance(meta, dict) else {}
                     print(
                         f"- [dismissed] {did}: {meta.get('title', '')} "
                         f"({meta.get('reason') or 'no reason'})"

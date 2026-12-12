@@ -44,10 +44,8 @@ import markdown_fences as fences  # noqa: E402
 # Constants
 # ---------------------------------------------------------------------------
 _MITIGATION_LINE_RE = re.compile(
-    r"^[\s>]*(?:[-*]\s+)?\*?\*?mitigation_type\*?\*?\s*:\s*(.+?)\s*$", re.IGNORECASE
-)
-_TAGS_BULLET_LINE_RE = re.compile(
-    r"^\s*[-*]\s+\*?\*?Tags\*?\*?\s*:\s*(.+?)\s*$", re.IGNORECASE
+    r"^[\s>]*(?:[-*]\s+)?(?:\*\*mitigation_type\s*:\*\*|\*mitigation_type\s*:\*|\*{0,2}mitigation_type\*{0,2}\s*:)\s*(.+?)\s*$",
+    re.IGNORECASE,
 )
 _COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _MD_STRIP_RE = re.compile(r"\*+|`+|_{1,2}|#+")
@@ -285,12 +283,9 @@ def collect_learning_records(path: Path) -> list[dict]:
             for _, ln, indent in fences.visible_lines(body.splitlines()):
                 if indent >= 4:
                     continue
-                tm = _TAGS_BULLET_LINE_RE.match(ln)
-                if tm:
-                    raw_t = tm.group(1).strip()
-                    if raw_t.startswith("[") and raw_t.endswith("]"):
-                        raw_t = raw_t[1:-1].strip()
-                    tags = [t.strip() for t in raw_t.split(",") if t.strip()]
+                parsed = gi.parse_tag_line(ln)
+                if parsed:
+                    tags = parsed
                     break
         mitigation_type = _extract_mitigation_type(body)
         records.append(
