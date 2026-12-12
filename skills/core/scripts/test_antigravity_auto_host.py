@@ -445,8 +445,10 @@ def _assert_no_strays(pid_log: Path, grace: float = 2.0) -> None:
 
 def _processes_mentioning(text: str) -> list[tuple[int, int, str]]:
     """Live processes (pid, pgid, command) whose command line contains text."""
+    # -ww: without it, Linux procps cuts each line to 80 columns when the
+    # output is a pipe, so a long tmp_path never appears and nothing is found.
     # Other users' processes may have command lines that are not UTF-8.
-    out = subprocess.run(["ps", "-A", "-o", "pid=,pgid=,stat=,command="],
+    out = subprocess.run(["ps", "-ww", "-A", "-o", "pid=,pgid=,stat=,command="],
                          capture_output=True, text=True, errors="replace").stdout
     found = []
     for line in out.splitlines():
