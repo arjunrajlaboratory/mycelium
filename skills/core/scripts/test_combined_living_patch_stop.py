@@ -234,6 +234,27 @@ def test_subproject_combined_patch_satisfies_stop(tmp_path):
     assert res.get("decision") is None, res
 
 
+def test_combined_patch_in_a_subproject_named_with_a_backslash_satisfies_stop(tmp_path):
+    """The tracker passes paths line-encoded; on-disk checks need the real name."""
+    repo = _repo(tmp_path)
+    lab = repo / "lab\\group"
+    living = lab / ".living"
+    living.mkdir(parents=True)
+    for name in ("learnings.md", "decisions.md", "conventions.md"):
+        (living / name).write_text(f"# {name.split('.')[0].title()}\n")
+    (lab / "work.py").write_text("x = 0\n")
+    git = ["git", "-C", str(repo), "-c", "user.email=t@e.invalid", "-c", "user.name=t"]
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "lab"], check=True)
+    _backdate_notes(repo)
+    sid = "backslash-combined"
+    _start(repo, sid, lab)
+    _patch(repo, sid, {"work.py": "x = 1",
+                       ".living/learnings.md": "- 2026-12-05: x starts at 1."}, lab)
+    res = _stop(repo, sid, lab)
+    assert res.get("decision") is None, res
+
+
 def test_subproject_combined_patch_after_a_recorded_cycle_satisfies_stop(tmp_path):
     repo = _repo(tmp_path)
     sub, _ = _projects(repo)

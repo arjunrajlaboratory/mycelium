@@ -78,6 +78,11 @@ repo_root = os.path.realpath(sys.argv[1])
 def bad(reason):
     print(reason)
     raise SystemExit(65)
+sys.path.insert(0, sys.argv[2])
+try:
+    import path_class
+except Exception:
+    bad("the path classifier is unavailable")
 try:
     payload = json.load(sys.stdin)
 except Exception:
@@ -104,10 +109,7 @@ except UnicodeEncodeError:
 if sum(len(e) + 1 for e in encoded) > 256 * 1024:
     bad("file_paths exceed the aggregate byte bound")
 def ignored(rel):
-    for name in (".living", ".mycelium", ".claude", ".codex"):
-        if rel.startswith(name + "/") or "/" + name + "/" in rel:
-            return True
-    return ("/node_modules/" in rel or "/__pycache__/" in rel or rel.endswith(".pyc") or rel.endswith(".lock"))
+    return not path_class.is_edit_work(rel)
 for path in paths:
     if not path or len(path) > 4096 or any(c in path for c in "\0\r\n") or not os.path.isabs(path):
         bad("unrepresentable or relative path")
@@ -124,7 +126,7 @@ if count != len(paths) or digest_in != digest:
 print(len(paths))
 print(json.dumps({"mycelium_activity_batch": {"id": ident, "count": len(paths), "sha256": digest,
                                               "status": "recorded"}}, sort_keys=True))
-' "$REPO_ROOT") || batch_fail "${BATCH_RESULT:-invalid batch}"
+' "$REPO_ROOT" "$HERE/../scripts") || batch_fail "${BATCH_RESULT:-invalid batch}"
   BATCH_COUNT=$(printf '%s\n' "$BATCH_RESULT" | sed -n 1p)
   BATCH_ACK=$(printf '%s\n' "$BATCH_RESULT" | sed -n 2p)
 fi
@@ -135,30 +137,39 @@ fi
 # reopen a live host session whose earlier turn's Stop closed its transaction.
 ELIGIBLE_PATHS=()
 # Reflection files this call itself wrote (a Codex apply_patch can change a
-# project file and .living/ together). Which of them Stop reads is decided
-# under the session lock; see the work-cycle step below.
+# project file and notes together), each with the notes folder that holds it,
+# as the edit spelled it. Which of them Stop reads is decided under the
+# session lock; see the work-cycle step below.
 CALL_REFLECTION_PATHS=()
-LIVING_REFLECTION_RE='(^|/)\.living/((learnings|decisions|conventions)\.md|findings/.+)$'
-while IFS= read -r FILE_PATH; do
-  [[ -z "$FILE_PATH" ]] && continue
-
-  if [[ "$FILE_PATH" =~ $LIVING_REFLECTION_RE ]]; then
-    CALL_REFLECTION_PATHS+=("$FILE_PATH")
-  fi
-  # Avoid circular enforcement and ignore local agent/runtime configuration.
-  if [[ "$FILE_PATH" == .living/* || "$FILE_PATH" == *"/.living/"* ||
-        "$FILE_PATH" == .mycelium/* || "$FILE_PATH" == *"/.mycelium/"* ||
-        "$FILE_PATH" == .claude/* || "$FILE_PATH" == *"/.claude/"* ||
-        "$FILE_PATH" == .codex/* || "$FILE_PATH" == *"/.codex/"* ]]; then
-    continue
-  fi
-
-  if [[ "$FILE_PATH" == *"/node_modules/"* ||
-        "$FILE_PATH" == *"/__pycache__/"* ||
-        "$FILE_PATH" == *".pyc" ||
-        "$FILE_PATH" == *".lock" ]]; then
-    continue
-  fi
+CALL_REFLECTION_DIRS=()
+REFLECTION_DIR=""
+# The reader below labels every edited path with what it is, as
+# scripts/path_class.py decides it (the rule Stop's own comparison uses):
+# "edit-work" for a project path that counts as work, otherwise "project"
+# (dependency or build debris), "notes" or "runtime"; for a notes file Stop
+# reads as reflection, a "reflection-dir" line naming its notes folder, then
+# "reflection" and the path. Only edit-work is recorded: counting notes would
+# be circular, and runtime folders hold agent and host state.
+while IFS= read -r LABELLED; do
+  LABEL=${LABELLED%%$'\t'*}
+  FILE_PATH=${LABELLED#*$'\t'}
+  [[ "$LABEL" != "$LABELLED" && -n "$FILE_PATH" ]] || continue
+  case "$LABEL" in
+    # Reflection paths are only compared on disk, so they are decoded here
+    # (path_class.encode_line doubles every backslash in a name and writes
+    # only \\, \n and \r, exactly what %b turns back); edit-work paths stay
+    # encoded for the activity file.
+    reflection-dir)
+      printf -v REFLECTION_DIR '%b' "$FILE_PATH"
+      continue ;;
+    reflection)
+      printf -v DECODED_PATH '%b' "$FILE_PATH"
+      CALL_REFLECTION_PATHS+=("$DECODED_PATH")
+      CALL_REFLECTION_DIRS+=("$REFLECTION_DIR")
+      continue ;;
+    edit-work) ;;
+    *) continue ;;
+  esac
 
   ELIGIBLE_PATHS+=("$FILE_PATH")
 done < <(printf '%s' "$INPUT" | python3 -c '
@@ -169,6 +180,13 @@ except Exception:
     raise SystemExit(0)
 session_cwd = os.path.realpath(sys.argv[1])
 repo_root = os.path.realpath(sys.argv[2])
+sys.path.insert(0, sys.argv[4])
+try:
+    import path_class
+except Exception:
+    # Nothing can be called work without the classifier; Stop still compares
+    # the repository with the session baseline.
+    raise SystemExit(0)
 
 def emit(raw_path):
     if not isinstance(raw_path, str) or not raw_path:
@@ -180,7 +198,15 @@ def emit(raw_path):
     relative = os.path.relpath(path, repo_root)
     if relative == os.pardir or relative.startswith(os.pardir + os.sep):
         return
-    print(relative)
+    relative = relative.replace(os.sep, "/")
+    kind = "edit-work" if path_class.is_edit_work(relative) else path_class.classify(relative)
+    location = path_class.notes_location(relative)
+    # One path per line, whatever its name holds (path_class.encode_line);
+    # the activity file keeps this form and session_file_changes.py reads it.
+    if location is not None and path_class.is_reflection_file(location[2]):
+        print("reflection-dir\t" + path_class.encode_line(location[1]))
+        kind = "reflection"
+    print(kind + "\t" + path_class.encode_line(relative))
 
 tool_input = payload.get("tool_input") or {}
 path = tool_input.get("file_path")
@@ -194,7 +220,7 @@ if isinstance(command, str):
         match = re.match(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", line)
         if match:
             emit(match.group(1))
-' "$SESSION_CWD" "$REPO_ROOT" "$BATCH")
+' "$SESSION_CWD" "$REPO_ROOT" "$BATCH" "$HERE/../scripts")
 
 # A batch is acknowledged only whole: every validated entry must be eligible
 # here, checked before any state or lifecycle write.
@@ -233,13 +259,12 @@ SESSION_CHANGES_HELPER="${MYCELIUM_SESSION_CHANGES_HELPER:-$HERE/../scripts/sess
 # the baseline it compares against: the cycle's fingerprint, or the turn's
 # snapshot when the cycle has none (or no cycle is open yet). Notes anywhere
 # else, such as another project's, are no reflection for this work.
-LIVING_REFLECTION_AT_ROOT_RE='^\.living/((learnings|decisions|conventions)\.md|findings/.+)$'
-# notes_folder_is_plain REL: REL/.living below the repository is a real
-# directory reached through no symlink, as Stop requires of a subproject's
-# notes (read_nested_living_state skips a linked folder or .living). Checked
-# before any identity comparison, since -ef follows links.
-notes_folder_is_plain() {
-  local rest="$1/.living" current="$REPO_ROOT" part=""
+# notes_dir_is_plain REL: the notes folder REL below the repository is a
+# real directory reached through no symlink, as Stop requires of a
+# subproject's notes (read_nested_living_state skips a linked folder or
+# .living). Checked before any identity comparison, since -ef follows links.
+notes_dir_is_plain() {
+  local rest="$1" current="$REPO_ROOT" part=""
   while [[ -n "$rest" ]]; do
     part=${rest%%/*}
     if [[ "$part" == "$rest" ]]; then
@@ -264,23 +289,27 @@ call_wrote_stop_notes() {
     roots=$(python3 "$SESSION_CHANGES_HELPER" nested-living-roots \
       --repo-root "$REPO_ROOT" --baseline "$baseline" 2>/dev/null) || roots=""
   fi
-  local folder=""
-  for path in "${CALL_REFLECTION_PATHS[@]}"; do
-    [[ "$path" =~ $LIVING_REFLECTION_AT_ROOT_RE ]] && return 0
-    # The folder holding this call's .living/, compared with each recorded
-    # folder by filesystem identity (-ef), not spelling: on a case-insensitive
-    # volume `Sub/.living` is `sub/.living`, and realpath keeps the spelling
-    # it was given. Distinct folders stay distinct whatever their names.
-    folder=${path%%/.living/*}
-    [[ "$folder" != "$path" && -n "$folder" ]] || continue
-    [[ "${path#"$folder/"}" =~ $LIVING_REFLECTION_AT_ROOT_RE ]] || continue
+  local notes_dir="" index=0
+  for (( index = 0; index < ${#CALL_REFLECTION_PATHS[@]}; index++ )); do
+    path=${CALL_REFLECTION_PATHS[$index]}
+    notes_dir=${CALL_REFLECTION_DIRS[$index]}
+    # The notes folder this call wrote in is compared with the ones Stop
+    # reads by filesystem identity (-ef), not spelling: on a case-insensitive
+    # volume `.Living` is `.living` and `Sub/.living` is `sub/.living`, and
+    # realpath keeps the spelling it was given. Distinct folders stay
+    # distinct whatever their names.
+    if [[ "$notes_dir" != */* ]]; then
+      # At the repository root: Stop always reads the root's notes.
+      [[ "$REPO_ROOT/$notes_dir" -ef "$REPO_ROOT/.living" ]] && return 0
+      continue
+    fi
     # Neither side may be linked: Stop reads neither a linked notes folder
     # nor through a linked notes file (it fingerprints the link itself).
-    notes_folder_is_plain "$folder" && [[ ! -L "$REPO_ROOT/$path" ]] || continue
+    notes_dir_is_plain "$notes_dir" && [[ ! -L "$REPO_ROOT/$path" ]] || continue
     while IFS= read -r root; do
       [[ -n "$root" ]] || continue
-      notes_folder_is_plain "$root" || continue
-      [[ "$REPO_ROOT/$folder/.living" -ef "$REPO_ROOT/$root/.living" ]] && return 0
+      notes_dir_is_plain "$root/.living" || continue
+      [[ "$REPO_ROOT/$notes_dir" -ef "$REPO_ROOT/$root/.living" ]] && return 0
     done <<<"$roots"
   done
   return 1
