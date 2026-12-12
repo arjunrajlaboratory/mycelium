@@ -443,6 +443,88 @@ def _assert_no_strays(pid_log: Path, grace: float = 2.0) -> None:
     assert not strays, f"probe left processes running: {strays}"
 
 
+def _processes_mentioning(text: str) -> list[tuple[int, int, str]]:
+    """Live processes (pid, pgid, command) whose command line contains text."""
+    # -ww: without it, Linux procps cuts each line to 80 columns when the
+    # output is a pipe, so a long tmp_path never appears and nothing is found.
+    # Other users' processes may have command lines that are not UTF-8.
+    out = subprocess.run(["ps", "-ww", "-A", "-o", "pid=,pgid=,stat=,command="],
+                         capture_output=True, text=True, errors="replace").stdout
+    found = []
+    for line in out.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) < 4 or text not in parts[3] or parts[2].startswith("Z"):
+            continue
+        pid, pgid = int(parts[0]), int(parts[1])
+        if pid != os.getpid():
+            found.append((pid, pgid, parts[3]))
+    return found
+
+
+def _reap_processes_mentioning(text: str) -> list[str]:
+    """Kill every process whose command line contains text, with its group.
+
+    A probe group can be stopped (SIGTTIN/SIGTTOU), so each group gets
+    SIGCONT and then SIGKILL. A process in pytest's own group is killed alone.
+    Returns a description of what was found.
+    """
+    own_pgid = os.getpgid(0)
+    found = _processes_mentioning(text)
+    for pid, pgid, _ in found:
+        for sig in (signal.SIGCONT, signal.SIGKILL):
+            try:
+                if pgid > 1 and pgid != own_pgid:
+                    os.killpg(pgid, sig)
+                else:
+                    os.kill(pid, sig)
+            except OSError:
+                pass
+    return [f"{pid} (group {pgid}): {command[:160]}" for pid, pgid, command in found]
+
+
+@pytest.fixture(autouse=True)
+def _no_processes_left_in_tmp_path(request):
+    """Fail, and clean up, if a test leaves a process that names its tmp_path.
+
+    subprocess.run's timeout kills only the shell it started, so a resolver
+    that hangs used to leave its probe group behind, stopped, for hours.
+    Processes that end on their own within a few seconds (the PreToolUse
+    wrapper's orphaned probe lives up to its limit) are given that time.
+    """
+    yield
+    tmp_path = request.node.funcargs.get("tmp_path")
+    if tmp_path is None:
+        return
+    marker = str(tmp_path)
+    deadline = time.monotonic() + 5.0
+    while _processes_mentioning(marker) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    leftovers = _reap_processes_mentioning(marker)
+    if leftovers:
+        pytest.fail("test left processes running (now killed):\n" + "\n".join(leftovers))
+
+
+def test_leftover_process_reaper_kills_a_stopped_group(tmp_path):
+    # The reaper must reach a stopped process group of its own (as a hung
+    # probe leaves one) and never pytest's own group.
+    script = tmp_path / "stopped.sh"
+    script.write_text("#!/bin/sh\n/bin/sleep 30 &\nkill -STOP 0\nwait\n")
+    script.chmod(0o755)
+    proc = subprocess.Popen([str(script)], start_new_session=True)
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        state = subprocess.run(["ps", "-o", "stat=", "-p", str(proc.pid)],
+                               capture_output=True, text=True).stdout.strip()
+        if state.startswith("T"):
+            break
+        time.sleep(0.05)
+    assert state.startswith("T"), state
+    found = _reap_processes_mentioning(str(tmp_path))
+    assert any(str(proc.pid) in item for item in found), found
+    proc.wait(timeout=5)
+    assert not _processes_mentioning(str(tmp_path))
+
+
 def _run_resolver(shell: str, env: dict, timeout: float = 20) -> tuple[subprocess.CompletedProcess, float]:
     t0 = time.monotonic()
     res = subprocess.run(

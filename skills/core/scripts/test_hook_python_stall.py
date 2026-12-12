@@ -392,14 +392,20 @@ def test_slow_lineage_phase_is_not_bounded_and_consolidates(tmp_path):
     # Stop's own start answered, so the lineage phase it runs starts python3
     # unbounded: an interpreter that is slow there (longer than the limit)
     # just takes longer. Stop neither blocks nor loses the events.
+    # -ww: procps on Linux can cut piped ps output to 80 columns, which would
+    # drop "lineage-stop" from a long checkout path and skip the slow start;
+    # the marker file proves the slow start happened.
     repo, env, events, stop = _lineage_session(
         tmp_path,
-        "if [ -n \"$SLOW_LINEAGE\" ] && ps -o command= -p $PPID | grep -q lineage-stop; then\n"
+        "if [ -n \"$SLOW_LINEAGE\" ] && ps -ww -o command= -p $PPID | grep -q lineage-stop; then\n"
+        "  : > \"$SLOW_LINEAGE\"\n"
         f"  /bin/sleep {LIMIT + 2}\n"
         "fi\n",
     )
+    slow_start = tmp_path / "slow-lineage-start"
     result, _ = _run([str(HOOKS / "mycelium-stop-check.sh")], stop,
-                     {**env, "SLOW_LINEAGE": "1"}, repo, timeout=180)
+                     {**env, "SLOW_LINEAGE": str(slow_start)}, repo, timeout=180)
+    assert slow_start.exists(), "the lineage phase's python3 start was not slowed"
     assert result.returncode == 0, result.stderr
     out = json.loads(result.stdout)
     assert "decision" not in out, out
