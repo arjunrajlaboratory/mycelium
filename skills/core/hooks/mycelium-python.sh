@@ -120,17 +120,26 @@ mycelium__run_bounded() (
         kill -KILL 0
       fi
       exit 0
-    } | {
+    } | (
       # The second read returns at end of file: when the watcher has closed
       # the pipe and the timer's process has replaced its stdout, which bash
       # does after it restored the ignored signals. COMMAND starts only then.
+      # Anything else (no PID, a line where end of file belongs, a read cut
+      # short) means the timer is not known to be safe, and an unbounded
+      # command is not allowed. An inherited TMOUT would time the reads out.
+      # A subshell, not a brace group: with lastpipe, a brace group would run
+      # in the leader, and its exit would leave the watcher unwaited.
+      unset TMOUT 2>/dev/null
       read -r nap
       read -r ready
+      if [[ $? -ne 1 || -n "$ready" || -z "$nap" || "$nap" == *[!0-9]* ]]; then
+        kill -KILL 0
+      fi
       "$@" <&9 9<&-
       status=$?
       kill -KILL "$nap"
       exit "$status"
-    }
+    )
   ) &
   pid=$!
   set +m

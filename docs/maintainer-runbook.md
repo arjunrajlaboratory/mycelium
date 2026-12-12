@@ -59,6 +59,12 @@ something new and durable, add it here in the same PR.
     when it redirects its stdout, which bash does after it restored the
     signals; the wrapper reads to end of file before it runs the child. Fork
     nothing else in the group while the child runs.
+  - Check that handshake rather than trust it: a missing PID, a line where
+    end of file belongs, or a read cut short means the child must not run.
+    An inherited `TMOUT` times out every `read`, so unset it first. Make the
+    pipeline's last part a subshell: under `lastpipe` a brace group runs in
+    the leader itself, and its `exit` leaves the watcher unwaited (a zombie
+    wherever PID 1 never reaps; macOS reaps it, so check on Linux).
   - To test that gap, hold the timer's process in it: bash expands `PS4`
     inside the gap, so run the function under `set -x` with a `PS4` that
     sleeps on the timer's line,

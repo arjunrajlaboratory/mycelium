@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import shlex
 import signal
 import subprocess
 import sys
@@ -838,6 +839,78 @@ def test_portable_python_resolver_timer_cannot_be_stopped_while_it_starts(tmp_pa
     # One held second for each of the two probes, and the first probe's limit.
     assert elapsed < 9.0, elapsed
     _assert_no_strays(pid_log)
+
+
+def _bounded_script(tmp_path, body: str) -> Path:
+    script = tmp_path / "bounded.sh"
+    script.write_text(f"source {shlex.quote(str(PYTHON_RESOLVER))}\n{body}\n")
+    return script
+
+
+@pytest.mark.parametrize("shell", RESOLVER_SHELLS)
+def test_bounded_runner_waits_for_the_timer_even_with_an_inherited_read_timeout(tmp_path, shell):
+    # The command starts only once the timer is past its fork gap, which the
+    # runner learns from a read that ends at end of file. TMOUT in the
+    # environment gives every `read` a timeout: it must not cut that read
+    # short, or the command starts while the timer can still be stopped.
+    source = PYTHON_RESOLVER.read_text().splitlines()
+    timer_lines = [n for n, line in enumerate(source, 1) if line.strip().startswith('"$timer" "$limit"')]
+    assert len(timer_lines) == 1, timer_lines
+    held = tmp_path / "timer_held"
+    script = tmp_path / "held.sh"
+    script.write_text(
+        "PS4='$((_hold = (LINENO == HOLD_LINE)))"
+        "$(if ((_hold)); then : > \"$HOLD_MARK\"; /bin/sleep 1.5; fi)+ '\n"
+        "set -x\n"
+        f"source {shlex.quote(str(PYTHON_RESOLVER))}\n"
+        "mycelium__run_bounded 1 /bin/sh -c 'kill -TSTP 0; kill -TTIN 0; /bin/sleep 5' 2>/dev/null\n"
+        "echo \"status=$?\"\n"
+    )
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "TMOUT": "1",
+           "HOLD_LINE": str(timer_lines[0]), "HOLD_MARK": str(held)}
+    t0 = time.monotonic()
+    res = subprocess.run([shell, str(script)], env=env, capture_output=True, text=True, timeout=20)
+    elapsed = time.monotonic() - t0
+    assert held.exists(), "the timer's start line was never traced, so nothing was held"
+    assert "status=137" in res.stdout, (res.stdout, res.stderr[-2000:])
+    # The held 1.5 s plus the 1 s limit; an unbounded command takes 5 s.
+    assert elapsed < 4.5, elapsed
+
+
+ZOMBIE_COUNTER = r"""
+import ctypes, os, subprocess, sys, time
+# Become the subreaper, so orphans come to this process and stay zombies
+# (as under a container's PID 1 that never reaps) instead of being reaped.
+if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:
+    sys.exit("prctl(PR_SET_CHILD_SUBREAPER) failed")
+res = subprocess.run(sys.argv[1:], capture_output=True, text=True)
+time.sleep(0.5)
+me, zombies = str(os.getpid()), []
+for name in os.listdir("/proc"):
+    if name.isdigit():
+        try:
+            fields = open(f"/proc/{name}/stat").read().rsplit(")", 1)[1].split()
+        except OSError:
+            continue
+        if fields[0] == "Z" and fields[1] == me:
+            zombies.append(name)
+print(f"rc={res.returncode} out={res.stdout.strip()} zombies={len(zombies)}")
+"""
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="needs PR_SET_CHILD_SUBREAPER")
+@pytest.mark.parametrize("shell", RESOLVER_SHELLS)
+@pytest.mark.parametrize("options", ["", "shopt -s lastpipe"])
+def test_bounded_runner_leaves_no_zombie_when_the_command_finishes(tmp_path, shell, options):
+    # A command that finishes in time leaves no zombie, even where PID 1 never
+    # reaps: each process is waited for by its parent. With lastpipe on, the
+    # pipeline's last part runs in the group's leader itself, and an `exit`
+    # there would leave the watcher unwaited.
+    script = _bounded_script(
+        tmp_path, f"{options}\nmycelium__run_bounded 5 /bin/echo done 2>/dev/null\necho status=$?")
+    res = subprocess.run([sys.executable, "-I", "-c", ZOMBIE_COUNTER, shell, str(script)],
+                         capture_output=True, text=True, timeout=30)
+    assert "rc=0 out=done\nstatus=0 zombies=0" in res.stdout, (res.stdout, res.stderr[-2000:])
 
 
 @pytest.mark.parametrize("shell", RESOLVER_SHELLS)
