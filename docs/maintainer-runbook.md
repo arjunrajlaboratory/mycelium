@@ -155,27 +155,105 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
   matches a tool name in command text must accept a path before it.
 - Useful flags: `--output-format stream-json --verbose < /dev/null`.
   Allow-list Bash narrowly; `Bash(bash run.sh)` does not cover
-  `bash analysis/x/run.sh`.
+  `bash analysis/x/run.sh`. The stream shows hook output for SessionStart
+  only. For PostToolUse and Stop, add `--include-hook-events`, or read the
+  saved transcript (`~/.claude/projects/<project>/<session-id>.jsonl`,
+  attachments of type `hook_additional_context` and `hook_blocking_error`).
+- **Start from a clean environment when the run should look like a user's
+  terminal.** A `claude -p` started from inside another Claude Code session
+  inherits its `CLAUDE_CODE_*` variables (in one measurement the first
+  request was about 13k tokens larger). Use `env -i` with only `HOME`,
+  `USER`, `PATH`, `TMPDIR`, `LANG`, `TERM` and the `MYCELIUM_*` variables the
+  test needs; keychain sign-in still works.
+- For a new analysis, or new work on an existing one, the `analyze` skill
+  first offers a planning discussion, so a headless prompt ends at that
+  offer unless it says to go ahead without asking. Reruns, debugging,
+  parameter changes, and an analysis whose documentation already records
+  planning as `discussed` or `skipped` get no offer and run straight away
+  (`skills/analyze/references/planning.md`), so immediate execution there is
+  not a regression.
+- Do not edit a shell script while a batch is running it. Bash reads a
+  script as it goes, so an edit shifts what a running copy executes next.
+  Write the change as a new script file.
 - **Skill dispatch is not guaranteed.** With the same prompt, the agent loads
   a skill in most runs but not all: "run the analysis in analysis/x" skipped
-  `analyze` in one of four runs. A rule every analysis session must follow
-  cannot live only in a skill; put it in the post-action directive (which
-  reaches every session after analysis code runs) or `MYCELIUM.md`. To test
-  that path, remove the skill from a copy of the candidate
-  (`rm -r <copy>/skills/analyze`) and run against that copy.
-- **`MYCELIUM.md` reaches the agent only when the agent opens it.** Claude
-  Code loads the generated `CLAUDE.md`, which only points to it. A rule that
-  must reach the agent before any analysis runs, where the post-action
-  directive is too late, goes in the SessionStart context; a copy in
-  `MYCELIUM.md` reaches only sessions that open the file.
+  `analyze` in one of four runs, and Sonnet skipped it in two of two runs of a
+  plain analysis request. A rule every analysis session must follow cannot
+  live only in a skill, and not only in `MYCELIUM.md` or the post-action
+  directive either (next two items). To test that path, remove the skill from
+  a copy of the candidate (`rm -r <copy>/skills/analyze`) and run against
+  that copy.
+- **`MYCELIUM.md` reaches the agent only when the agent opens it, which it
+  does when the work looks substantial, and sometimes only the top.** Claude
+  Code loads the generated `CLAUDE.md`, whose managed block says to read
+  `MYCELIUM.md` before substantial work; it does not load `MYCELIUM.md`.
+  Measured on 2026-12-09 (Claude Code 2.1.332, Mycelium 0.11.0, 23 headless
+  sessions in fresh projects, natural prompts, hooks and plugin skills on,
+  `CLAUDE.md` confirmed in context):
+
+  | Prompt | Sessions | Opened `MYCELIUM.md` | Loaded a skill |
+  |---|---|---|---|
+  | Quick data question | 5 | 0 | 0 |
+  | Analysis request that stopped at the plan | 3 | 0 | 3 |
+  | Analysis request told to go ahead, Opus | 3 | 3, first 80 lines only | 3 |
+  | Analysis request told to go ahead, Sonnet | 2 | 2, whole file | 0 |
+  | Same request with `analyze` removed | 5 | 5, whole file | n/a |
+  | Small code change | 5 | 5, whole file | 0 |
+
+  Every read was the session's first or second tool call. The first 80
+  lines stop one item into "While Working", so that read misses most
+  standing rules and the hook health check. Runs of one prompt on one model
+  were close to identical (same first command), so read these as per-prompt
+  observations, not independent samples.
+
+  Most rules still got followed: the ten sessions that ran a full analysis
+  all updated the manifest and wrote a `.living` entry, and nine gave the
+  analysis its own folder with an UPPER_SNAKE_CASE.md file and a `run.sh`.
+  The workflow-tool status check ran before the first analysis code in 9 of
+  the 15 sessions that ran code. What fails is a rule only `MYCELIUM.md`
+  carries, in a session that does not open it. With the project's hook
+  registrations removed, 2 of 6 sessions told the user the hooks were not
+  running (code change 2 of 2, question 0 of 2, analysis 0 of 2).
+
+  Two variants were tried and neither is built. With a 1 KB digest of the
+  standing rules inside the `CLAUDE.md` managed block, 6 of 6 hooks-off
+  sessions said so, and with an `@MYCELIUM.md` import there 3 of 3 (some in
+  a message during the session, not the final one). The digest added about
+  400 tokens to every request and the import about 6,300 (a clean first
+  request was 23,700). With the digest and hooks on (7 Opus sessions), the
+  status check ran before the first analysis code in 5 of 5 sessions that
+  ran code, and quick questions took no extra steps, but only 2 of 5 opened
+  `MYCELIUM.md`, top only: rules in the block replace reading the file, so
+  the block would have to hold every rule that must not be missed.
+
+  Until something like that exists, a rule that must reach the agent before
+  any analysis runs, where the post-action directive is too late, goes in
+  the SessionStart context; a copy in `MYCELIUM.md` reaches only sessions
+  that open the file.
+- **The post-action directive does not follow every analysis run.** In the
+  same measurement it appeared in 6 of 15 sessions that ran analysis code.
+  The Stop check blocked 7 of the 15, and all 15 ended with a `.living`
+  entry. Replaying those sessions' commands through
+  `extract_data_lineage_event.py --check-post-action` on `main` two days
+  later (2026-12-11) showed two shapes that are not counted as an execution:
+  a script run in the same command that writes it with a heredoc, which is
+  how agents often write and run a script in one call, and
+  `cd "$PWD"; bash analysis/x/run.sh`. Stop is the hook that reaches every
+  session; treat the post-action directive as a prompt that often arrives,
+  not a guarantee.
 - **A project inside an agent session's scratchpad does not get its
   `CLAUDE.md` loaded.** Checked on Claude Code 2.1.332 (December 2026): a
   headless session started in such a folder, whose `CLAUDE.md` held a code
-  word, answered that it had been given none. Hooks still run there, so the
-  run looks normal. A live test of anything that depends on `CLAUDE.md`, or
-  on the agent following its pointer to `MYCELIUM.md`, needs a project
-  folder somewhere else, such as one made with `mktemp -d` under `$TMPDIR`;
-  confirm with a code word in a `CLAUDE.md` there before trusting a run. The
+  word, answered that it had been given none. Hooks and `--plugin-dir`
+  skills still run there, so the run looks normal. A live test of anything
+  that depends on `CLAUDE.md`, or on the agent following its pointer to
+  `MYCELIUM.md`, needs a project folder somewhere else, such as one made
+  with `mktemp -d` under `$TMPDIR`; confirm with a code word in a
+  `CLAUDE.md` there before trusting a run, or compare the first request's
+  input tokens with and without the file. In the read-rate measurement
+  above, a project whose `CLAUDE.md` was not loaded gave 0 of 3 for the
+  skill-led analysis and a partial, self-discovered read in code-change
+  sessions. The
   first Claude Science live runs were made in a scratchpad before this was
   known and were repeated in such a folder. The agent ran the check first
   in both places; with `CLAUDE.md` loaded it then read `MYCELIUM.md` and
