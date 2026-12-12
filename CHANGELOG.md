@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **One handoff contract in every instruction.** The post-action reminder
+  listed `### Locked decisions` and `### Dead ends — do not redo` as part of
+  the required headings, while SessionStart, the Stop block and the
+  lifecycle-audit prompt asked only for the five `##` headings and Stop
+  accepted a handoff without the subsections, so an agent following all of
+  them got conflicting instructions (found in the 0.12.0 Claude Code
+  lifecycle audit). The subsections are optional, as they were when 0.10.0
+  added them: SessionStart, the post-action reminder, the Stop block, the
+  core skill, the project `MYCELIUM.md` template and the lifecycle-audit
+  prompt and protocol now all carry the same sentence, defined once as
+  `HANDOFF_OPTIONAL_SUBSECTIONS_RULE` in `finalize_handoff.py`, and
+  `test_handoff_contract.py` fails when any of them, or a new text that
+  names a subsection, says otherwise. Codex and Antigravity run the same
+  hooks, so the text is the same on every host. Stop's check is unchanged.
+  Existing projects need no migration; a `MYCELIUM.md` generated earlier
+  keeps its older wording until it is regenerated.
+
 ## [0.12.0] - 2026-12-12
 
 ### Added
