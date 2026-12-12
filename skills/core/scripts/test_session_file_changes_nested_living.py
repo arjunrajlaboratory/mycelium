@@ -332,6 +332,12 @@ def test_unresolved_repository_path_still_reads_subfolder_notes(
     assert sfc.living_changed(alias, baseline) is True
 
 
+def _collect(repo: Path, baseline: dict, **kwargs) -> list[str]:
+    """Collect as Stop does for a session that started where ``baseline`` was taken."""
+    scope = sfc._deepest(baseline.get("nested_living_roots") or [])
+    return sfc.collect_changes(repo, baseline, scope_roots=scope, **kwargs)
+
+
 def test_collect_scopes_unattributed_changes_to_session_subproject(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -361,11 +367,12 @@ def test_collect_scopes_unattributed_changes_to_session_subproject(
     for idx in range(5):
         (other_overflow / f"f_{idx}.txt").write_text("x\n")
 
-    assert sfc.collect_changes(repo, baseline) == []
+    # Only the sibling's notes are listed (Stop never counts notes as work).
+    assert _collect(repo, baseline) == ["other/.living/decisions.md"]
 
     # Unattributed shell edit inside sub/ IS detected.
     (repo / "sub" / "shell_edit.py").write_text("print(1)\n")
-    assert sfc.collect_changes(repo, baseline) == ["sub/shell_edit.py"]
+    assert _collect(repo, baseline) == ["other/.living/decisions.md", "sub/shell_edit.py"]
 
 
 def test_collect_keeps_explicit_activity_outside_subproject(
@@ -384,7 +391,7 @@ def test_collect_keeps_explicit_activity_outside_subproject(
     activity_file = tmp_path / "activity.tmp"
     activity_file.write_text(f"{repo / 'other' / 'shared.py'}\n", encoding="utf-8")
 
-    assert sfc.collect_changes(repo, baseline, activity_file=activity_file) == [
+    assert _collect(repo, baseline, activity_file=activity_file) == [
         "other/shared.py"
     ]
 
@@ -404,7 +411,7 @@ def test_collect_uses_deepest_nested_root_in_chain(
 
     (repo / "sub" / "sibling.py").write_text("a = 2\n")
     (repo / "sub" / "deep" / "inner.py").write_text("b = 2\n")
-    assert sfc.collect_changes(repo, baseline) == ["sub/deep/inner.py"]
+    assert _collect(repo, baseline) == ["sub/deep/inner.py"]
 
 
 def test_collect_detects_rename_out_of_subproject(
@@ -418,7 +425,7 @@ def test_collect_detects_rename_out_of_subproject(
     baseline = _baseline_from(repo, repo / "sub", monkeypatch)
     _git(repo, "mv", "sub/move_me.py", "other/moved.py")
 
-    assert sfc.collect_changes(repo, baseline) == ["other/moved.py"]
+    assert _collect(repo, baseline) == ["other/moved.py"]
 
 
 def test_collect_own_untracked_overflow_subproject_still_detects_changes(
@@ -438,10 +445,10 @@ def test_collect_own_untracked_overflow_subproject_still_detects_changes(
     assert "untracked_sub/" in baseline["overflow_dirs"]
 
     (untracked_sub / ".mycelium" / "lock").write_text("2\n")
-    assert sfc.collect_changes(repo, baseline) == []
+    assert _collect(repo, baseline) == []
 
     (untracked_sub / "file-000.txt").write_text("changed\n")
-    assert sfc.collect_changes(repo, baseline) == ["untracked_sub/"]
+    assert _collect(repo, baseline) == ["untracked_sub/"]
 
 
 def test_collect_detects_committed_rename_out_of_subproject_and_ancestor_overflow(
@@ -457,7 +464,7 @@ def test_collect_detects_committed_rename_out_of_subproject_and_ancestor_overflo
     _git(repo, "commit", "-q", "-m", "move out of sub")
 
     # Normal git log path must report source path sub/move_me.py even when destination is in other/.
-    assert sfc.collect_changes(repo, baseline) == ["sub/move_me.py"]
+    assert _collect(repo, baseline) == ["sub/move_me.py"]
 
 
     # Ancestor overflow directory covering subproject alpha must remain visible.
@@ -470,54 +477,17 @@ def test_collect_detects_committed_rename_out_of_subproject_and_ancestor_overflo
     alpha_baseline = sfc.build_snapshot(repo, session_dirs=[str(alpha)])
     assert "projects/" in alpha_baseline["overflow_dirs"]
     (alpha / "out-0.txt").write_text("modified\n")
-    assert sfc.collect_changes(repo, alpha_baseline) == ["projects/"]
+    assert _collect(repo, alpha_baseline) == ["projects/"]
 
 
-def _cli_snapshot(repo: Path, session_dir: Path, output: Path, previous: Path | None = None):
+def _cli_snapshot(repo: Path, session_dir: Path, output: Path, scope: Path | None = None):
     args = [sys.executable, str(Path(sfc.__file__)), "snapshot", "--repo-root", str(repo),
             "--session-dir", str(session_dir), "--output", str(output)]
-    if previous is not None:
-        args += ["--previous-baseline", str(previous)]
-    subprocess.run(args, check=True, capture_output=True, cwd=session_dir,
+    if scope is not None:
+        args += ["--scope-output", str(scope)]
+    subprocess.run(args, check=True, capture_output=True, cwd=repo,
                    env={k: v for k, v in os.environ.items() if k != "CLAUDE_PROJECT_DIR"})
     return json.loads(output.read_text())
-
-
-def test_carried_scope_never_narrows(tmp_path: Path) -> None:
-    repo = _repo(tmp_path)
-    _notes(repo / "other")
-    state = tmp_path / "state"
-    state.mkdir()
-
-    # A root session that later runs from sub/ stays unscoped.
-    root = _cli_snapshot(repo, repo, state / "root.json")
-    assert root["scope_roots"] == []
-    after_cd = _cli_snapshot(repo, repo / "sub", state / "cd.json", state / "root.json")
-    assert after_cd["nested_living_roots"] == ["sub"]
-    assert after_cd["scope_roots"] == []
-    (repo / "other" / "unrelated.py").write_text("u = 2\n")
-    assert "other/unrelated.py" in sfc.collect_changes(repo, after_cd)
-
-    # A sub/ session keeps its scope, widens to a second subproject it moves
-    # into, and becomes unscoped once it runs from outside every subproject.
-    sub = _cli_snapshot(repo, repo / "sub", state / "sub.json")
-    assert sub["scope_roots"] == ["sub"]
-    assert _cli_snapshot(repo, repo / "sub", state / "s2.json", state / "sub.json")["scope_roots"] == ["sub"]
-    both = _cli_snapshot(repo, repo / "other", state / "both.json", state / "sub.json")
-    assert both["scope_roots"] == ["other", "sub"]
-    assert _cli_snapshot(repo, repo, state / "out.json", state / "both.json")["scope_roots"] == []
-
-    # A previous baseline that cannot be read, or one from an earlier runtime
-    # without a recorded scope, never narrows to a guess.
-    (state / "bad.json").write_text("{not json")
-    assert _cli_snapshot(repo, repo / "sub", state / "b.json", state / "bad.json")["scope_roots"] == []
-    old = json.loads((state / "sub.json").read_text())
-    del old["scope_roots"]
-    (state / "old.json").write_text(json.dumps(old))
-    assert _cli_snapshot(repo, repo / "sub", state / "o.json", state / "old.json")["scope_roots"] == ["sub"]
-    del old["nested_living_roots"]
-    (state / "older.json").write_text(json.dumps(old))
-    assert _cli_snapshot(repo, repo / "sub", state / "o2.json", state / "older.json")["scope_roots"] == []
 
 
 def test_staged_move_into_a_runtime_folder_still_counts(tmp_path: Path) -> None:
@@ -530,3 +500,156 @@ def test_staged_move_into_a_runtime_folder_still_counts(tmp_path: Path) -> None:
     baseline = sfc.build_snapshot(repo)
     _git(repo, "mv", "docs/x.md", ".claude/x.md")
     assert sfc.collect_changes(repo, baseline) == ["docs/x.md"]
+
+
+def test_scope_file_records_where_the_session_starts(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    state = tmp_path / "state"
+    state.mkdir()
+    _cli_snapshot(repo, repo / "sub" / "deep", state / "b.json", state / "scope.txt")
+    assert (state / "scope.txt").read_text() == "sub\n"
+    assert sfc.read_scope_file(state / "scope.txt") == ("sub",)
+    _cli_snapshot(repo, repo, state / "b.json", state / "scope.txt")
+    assert not (state / "scope.txt").exists()
+    (state / "empty.txt").write_text("")
+    assert sfc.read_scope_file(state / "empty.txt") == ()
+
+    # Missing, emptied, malformed, undecodable or linked: the whole repository.
+    assert sfc.read_scope_file(state / "missing.txt") == ()
+    (state / "sep.txt").write_text("a\u2028b\n")
+    assert sfc.read_scope_file(state / "sep.txt") == ("a\u2028b",)
+    (state / "cr.txt").write_bytes(b"sub\r\n")
+    assert sfc.read_scope_file(state / "cr.txt") == ("sub\r",)
+    for bad in (b"../up\n", b"/abs\n", b"sub/../other\n", b"s\xffb\n"):
+        (state / "bad.txt").write_bytes(bad)
+        assert sfc.read_scope_file(state / "bad.txt") == ()
+    (state / "real.txt").write_text("sub\n")
+    (state / "link.txt").symlink_to(state / "real.txt")
+    assert sfc.read_scope_file(state / "link.txt") == ()
+
+
+def test_scope_comes_from_the_reported_folder_not_the_start_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Claude Code keeps CLAUDE_PROJECT_DIR at the folder the session started in.
+    repo = _repo(tmp_path)
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(repo / "sub"))
+    monkeypatch.chdir(repo / "sub")
+    assert sfc._session_scope_from_anchors(repo, [str(repo)]) == []
+    assert sfc._session_scope_from_anchors(repo, [str(repo / "sub")]) == ["sub"]
+
+
+def test_every_notes_folder_counts_so_a_notes_only_turn_is_seen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _repo(tmp_path)
+    monkeypatch.chdir(repo / "sub")
+    baseline = sfc.build_snapshot(repo, [str(repo / "sub")])
+    _append(repo / ".living" / "learnings.md")
+    _append(repo / "other" / ".living" / "learnings.md")
+    assert _collect(repo, baseline) == [
+        ".living/learnings.md", "other/.living/learnings.md"
+    ]
+
+
+def test_scope_uses_the_folder_spelling_git_reports(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    # The host reports SUB/; git lists sub/. Matching is case-insensitive, so
+    # the session's own work still counts and a sibling's still does not.
+    baseline = sfc.build_snapshot(repo)
+    (repo / "sub" / "work.py").write_text("w\n")
+    (repo / "other" / "work.py").write_text("w\n")
+    assert sfc.collect_changes(repo, baseline, scope_roots=("SUB",)) == ["sub/work.py"]
+    composed, decomposed = "caf\u00e9", "cafe\u0301"
+    assert sfc._in_scope(f"{composed}/x.py", (decomposed,))
+
+
+def _collect_scoped(repo: Path, baseline: dict, scope: tuple[str, ...]) -> list[str]:
+    return sfc.collect_changes(repo, baseline, scope_roots=scope)
+
+
+def test_notes_folders_in_any_spelling_pass_the_scope(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    baseline = sfc.build_snapshot(repo)
+    (repo / "other" / "x").mkdir()
+    (repo / "other" / "x" / ".living").write_text("a file, not notes\n")
+    (repo / "other" / "y" / ".Living").mkdir(parents=True)
+    (repo / "other" / "y" / ".Living" / "n.md").write_text("n\n")
+    _append(repo / "other" / ".living" / "learnings.md")
+    # A notes folder in another spelling counts (it may be the notes folder
+    # on a case-insensitive volume); a file named ``.living`` does not.
+    assert _collect_scoped(repo, baseline, ("sub",)) == [
+        "other/.living/learnings.md", "other/y/.Living/n.md"]
+
+
+def test_a_capped_folder_holding_an_accepted_notes_folder_is_seen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # After /clear, Claude Code's project folder can be an untracked, capped
+    # old project; Stop accepts its notes, so a note there must be seen.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "3")
+    repo = _repo(tmp_path)
+    old = repo / "oldproj"
+    _notes(old)
+    for idx in range(6):
+        (old / f"f{idx}.txt").write_text("x\n")
+    baseline = sfc.build_snapshot(repo, [str(repo / "sub"), str(old)])
+    assert "oldproj/" in baseline["overflow_dirs"]
+    assert "oldproj" in baseline["nested_living_roots"]
+    _append(old / ".living" / "learnings.md")
+    # Seen as notes: Stop never counts them as work.
+    assert _collect_scoped(repo, baseline, ("sub",)) == ["oldproj/.living/"]
+
+
+def test_a_notes_folder_in_another_spelling_counts_in_scope():
+    # On a case-insensitive volume Git may track the notes folder as
+    # ``.Living``; a notes-only turn there must still move the baseline.
+    assert sfc._in_scope(".Living/learnings.md", ("sub",))
+    assert sfc._in_scope("other/.LIVING/decisions.md", ("sub",))
+    assert not sfc._in_scope("other/.Living", ("sub",))
+    assert not sfc._in_scope("other/x.py", ("sub",))
+
+
+def _touch_later(path: Path, text: str) -> None:
+    # A new size, so the change is seen whatever the clock's resolution.
+    assert len(text) != path.stat().st_size
+    path.write_text(text)
+
+
+def test_notes_never_crowd_project_files_out_of_a_capped_fingerprint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The fingerprint samples a capped folder's smallest paths; ``.living/``
+    # sorts first, so notes alone could fill the sample and hide every
+    # project file. Notes get their own sample.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "3")
+    repo = _repo(tmp_path)
+    lab = repo / "lab"
+    _notes(lab)
+    (lab / ".living" / "log").mkdir()
+    for idx in range(6):
+        (lab / ".living" / "log" / f"{idx}.md").write_text("n\n")
+    (lab / "analysis.py").write_text("x = 1\n")
+    baseline = sfc.build_snapshot(repo, [str(repo)])
+    assert "lab/" in baseline["overflow_dirs"]
+    _touch_later(lab / "analysis.py", "x = 20\n")
+    assert _collect(repo, baseline) == ["lab/"]
+
+
+def test_a_notes_only_change_in_a_capped_folder_is_reported_as_notes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A root session writing notes in an untracked, capped subproject: seen
+    # (the baseline moves on) but never project work.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "3")
+    repo = _repo(tmp_path)
+    lab = repo / "lab"
+    _notes(lab)
+    for idx in range(6):
+        (lab / f"f{idx}.txt").write_text("x\n")
+    baseline = sfc.build_snapshot(repo, [str(repo)])
+    assert "lab/" in baseline["overflow_dirs"]
+    _append(lab / ".living" / "learnings.md")
+    assert _collect(repo, baseline) == ["lab/.living/"]
+    _touch_later(lab / "f0.txt", "yy\n")
+    assert _collect(repo, baseline) == ["lab/"]

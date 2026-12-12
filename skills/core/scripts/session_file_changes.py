@@ -20,6 +20,7 @@ import os
 import signal
 import stat as stat_module
 import subprocess
+import unicodedata
 import sys
 import tempfile
 import threading
@@ -297,28 +298,38 @@ def _session_reflog_change_paths(
 # host scratch files there are never project work. A subproject keeps its own
 # ``.mycelium/`` (and often ``.claude/`` or ``.codex/``) beside its notes.
 _RUNTIME_DIRS = frozenset({".mycelium", ".claude", ".codex"})
-_RUNTIME_RAW = tuple(b"/" + os.fsencode(name) + b"/" for name in sorted(_RUNTIME_DIRS))
-# A capped directory's fingerprint also leaves out notes folders: Stop treats
-# a ``.living/`` edit as reflection, never as the work that owes one, and a
-# capped directory is reported as a whole, so notes inside must not move it.
-# Counting and expanding directories still lists notes, so a notes file stays
-# visible as itself.
-_FINGERPRINT_SKIP_RAW = tuple(
-    b"/" + os.fsencode(name) + b"/" for name in sorted(_RUNTIME_DIRS | {".living"})
-)
 
 
 def _is_runtime_path(path: str) -> bool:
-    """Return True if ``path`` is, or lies inside, a host or Mycelium runtime folder."""
-    return any(part in _RUNTIME_DIRS for part in path.rstrip("/").split("/"))
+    """Return True if ``path`` lies inside a host or Mycelium runtime folder.
+
+    Only folder components count: a regular file named ``.codex`` is project
+    work, while git's ``.claude/`` entry for an untracked folder is not.
+    """
+    return any(part in _RUNTIME_DIRS for part in path.split("/")[:-1])
+
+
+_RUNTIME_RAW = tuple(b"/" + os.fsencode(name) + b"/" for name in sorted(_RUNTIME_DIRS))
+
+
+def _raw_is_notes(raw: bytes) -> bool:
+    """True when a path from git's listing lies inside a ``.living`` folder.
+
+    Any spelling counts, as in ``_in_scope``: on a case-insensitive volume
+    ``.Living`` is the notes folder.
+    """
+    return b"/.living/" in b"/" + raw.lower().rpartition(b"/")[0] + b"/"
 
 
 def _raw_inside(raw: bytes, markers: tuple[bytes, ...]) -> bool:
-    """True when a path from git's listing lies inside one of ``markers``."""
-    wrapped = b"/" + raw.rstrip(b"/") + b"/"
+    """True when a path from git's listing lies inside one of ``markers``.
+
+    As in ``_is_runtime_path``, only folders count: git lists an untracked
+    folder with a trailing slash, and a file's own name is never a folder.
+    """
+    folder = raw if raw.endswith(b"/") else raw.rpartition(b"/")[0] + b"/"
+    wrapped = b"/" + folder
     return any(marker in wrapped for marker in markers)
-
-
 def _parse_porcelain_records(payload: bytes) -> list[tuple[str, str, str | None]]:
     """Split ``git status --porcelain=v1 -z`` output into (status, path, previous)."""
     fields = payload.split(b"\0")
@@ -377,6 +388,38 @@ def _stale_listing_summary(summary: dict[str, Any]) -> bool:
     return from_listing and summary.get("format") != _UNTRACKED_SUMMARY_FORMAT
 
 
+_NOTES_SUMMARY_KEYS = ("notes_listed", "notes_truncated", "notes_names", "notes_digest")
+
+
+def _overflow_change(before: Any, after: Any) -> str | None:
+    """How a shared overflow_dirs entry changed: None, ``"notes"`` or ``"work"``.
+
+    ``"notes"`` when only the notes inside it changed (see
+    ``_untracked_summaries``); any other change, or one that cannot be told
+    apart, is ``"work"``.
+    """
+    if not _overflow_changed(before, after):
+        return None
+    b_sum = before.get("summary") if isinstance(before, dict) else None
+    a_sum = after.get("summary") if isinstance(after, dict) else None
+    if not (isinstance(b_sum, dict) and isinstance(a_sum, dict)):
+        return "work"
+    if not all(key in b_sum and key in a_sum for key in _NOTES_SUMMARY_KEYS):
+        return "work"
+    if _stale_listing_summary(b_sum) or _stale_listing_summary(a_sum):
+        return "work"
+    b_stat, a_stat = before.get("stat"), after.get("stat")
+    if not (isinstance(b_stat, dict) and isinstance(a_stat, dict)):
+        return "work"
+    for field in ("mode", "ino"):
+        if b_stat.get(field) != a_stat.get(field):
+            return "work"
+    project = {k: v for k, v in b_sum.items() if k not in _NOTES_SUMMARY_KEYS}
+    if project != {k: v for k, v in a_sum.items() if k not in _NOTES_SUMMARY_KEYS}:
+        return "work"
+    return "notes"
+
+
 def _overflow_changed(before: Any, after: Any) -> bool:
     """Return True if a shared overflow_dirs entry changed between baseline and current."""
     if not isinstance(before, dict) or not isinstance(after, dict):
@@ -393,9 +436,11 @@ def _overflow_changed(before: Any, after: Any) -> bool:
         return True
     # A git-listing summary written by an older runtime (``visited``, or
     # ``listed`` without the current format) cannot be compared with a new
-    # one: treat it like a listing that ran out of time, never as a change.
+    # one, and the directory's own metadata misses an edit made in place. So
+    # it counts as a change: one triage after an upgrade, after which the
+    # next baseline holds a current summary.
     if _stale_listing_summary(b_sum) or _stale_listing_summary(a_sum):
-        b_sum = a_sum = {"unknown": True}
+        return True
     # A summary covers only what git lists: additions, deletions and metadata
     # edits of untracked files. The directory's own mtime and size also move
     # for ignored files (a rotated log) and tracked-file operations (a
@@ -796,8 +841,7 @@ def _stream_untracked(
     return "ok" if returncode == 0 else "failed"
 
 
-# Format 3 leaves runtime and notes folders out of the fingerprint.
-_UNTRACKED_SUMMARY_FORMAT = 3
+_UNTRACKED_SUMMARY_FORMAT = 4
 _NAME_SUM_MODULUS = 1 << 128
 
 
@@ -823,54 +867,58 @@ def _untracked_summaries(
     # fingerprint covers the ``limit`` smallest paths of both runs together, so
     # a file staged inside moves between runs without changing it. Only the
     # first ``limit`` of each run can be among them, which bounds memory.
-    listed: dict[str, int] = {}
+    # Notes (paths inside a ``.living`` folder, any spelling) are kept apart
+    # from project files: their own count, name sum and sample, so notes can
+    # never crowd project files out of the sample, and a change to notes
+    # alone can be reported as notes rather than work (_overflow_change).
+    listed: dict[tuple[str, bool], int] = {}
     # Every listed name counts toward an order-independent sum of name
     # hashes, so a rename anywhere in the directory changes the fingerprint,
     # not only one inside the sampled paths. Only the sample is stat'ed.
-    names: dict[str, int] = {}
-    picks: dict[str, list[bytes]] = {}
-    run_state: dict[str, list[Any]] = {}  # owner -> [last path, paths kept in this run]
+    names: dict[tuple[str, bool], int] = {}
+    picks: dict[tuple[str, bool], list[bytes]] = {}
+    # (owner, notes?) -> [last path, paths kept in this run]
+    run_state: dict[tuple[str, bool], list[Any]] = {}
 
     def visit(owner: str, raw: bytes) -> None:
-        listed[owner] = listed.get(owner, 0) + 1
-        names[owner] = (
-            names.get(owner, 0) + int.from_bytes(hashlib.sha256(raw).digest()[:16], "big")
+        key = (owner, _raw_is_notes(raw))
+        listed[key] = listed.get(key, 0) + 1
+        names[key] = (
+            names.get(key, 0) + int.from_bytes(hashlib.sha256(raw).digest()[:16], "big")
         ) % _NAME_SUM_MODULUS
-        state = run_state.setdefault(owner, [b"", 0])
+        state = run_state.setdefault(key, [b"", 0])
         if raw < state[0]:
             state[1] = 0  # the listing started its next sorted run
         state[0] = raw
         if state[1] < limit:
             state[1] += 1
-            picks.setdefault(owner, []).append(raw)
+            picks.setdefault(key, []).append(raw)
 
     def summarize(rel_dir: str) -> dict[str, Any]:
-        digest = hashlib.sha256()
-        for raw in sorted(picks.pop(rel_dir, []))[:limit]:
-            try:
-                st = os.lstat(os.path.join(root, raw.rstrip(b"/")))
-            except OSError:
-                return {"error": True}
-            digest.update(
-                raw
-                + f"\0{st.st_mode}\0{st.st_size}\0{st.st_mtime_ns}\0{st.st_ctime_ns}\0{st.st_ino}\n".encode()
-            )
-        count = listed.get(rel_dir, 0)
-        return {
-            "format": _UNTRACKED_SUMMARY_FORMAT,
-            "listed": count,
-            "truncated": count > limit,
-            "names": f"{names.get(rel_dir, 0):032x}",
-            "digest": digest.hexdigest(),
-        }
+        summary: dict[str, Any] = {"format": _UNTRACKED_SUMMARY_FORMAT}
+        for notes, prefix in ((False, ""), (True, "notes_")):
+            key = (rel_dir, notes)
+            digest = hashlib.sha256()
+            for raw in sorted(picks.pop(key, []))[:limit]:
+                try:
+                    st = os.lstat(os.path.join(root, raw.rstrip(b"/")))
+                except OSError:
+                    return {"error": True}
+                digest.update(
+                    raw
+                    + f"\0{st.st_mode}\0{st.st_size}\0{st.st_mtime_ns}\0{st.st_ctime_ns}\0{st.st_ino}\n".encode()
+                )
+            count = listed.get(key, 0)
+            summary[prefix + "listed"] = count
+            summary[prefix + "truncated"] = count > limit
+            summary[prefix + "names"] = f"{names.get(key, 0):032x}"
+            summary[prefix + "digest"] = digest.hexdigest()
+        return summary
 
     summaries: dict[str, dict[str, Any]] = {}
     for start in range(0, len(ordered), _UNTRACKED_CHUNK):
         chunk = ordered[start : start + _UNTRACKED_CHUNK]
-        outcome = _stream_untracked(
-            repo_root, chunk, call_timeout, owners, visit,
-            cached=True, skip=_FINGERPRINT_SKIP_RAW,
-        )
+        outcome = _stream_untracked(repo_root, chunk, call_timeout, owners, visit, cached=True)
         for rel_dir in chunk:
             if outcome == "timeout":
                 summaries[rel_dir] = {"unknown": True}
@@ -878,7 +926,8 @@ def _untracked_summaries(
                 summaries[rel_dir] = {"error": True}
             else:
                 summaries[rel_dir] = summarize(rel_dir)
-            picks.pop(rel_dir, None)
+            picks.pop((rel_dir, False), None)
+            picks.pop((rel_dir, True), None)
     return summaries
 
 
@@ -1362,6 +1411,32 @@ def _session_anchors(session_dirs: Iterable[str] = ()) -> list[str]:
     return anchors
 
 
+def _session_scope_from_anchors(
+    repo_root: Path, session_dirs: Iterable[str] = ()
+) -> list[str]:
+    """The subprojects the session runs in now; empty means the repository.
+
+    The anchor is the folder the host reported (``--session-dir``), or the
+    hook's own folder when it reported none. ``CLAUDE_PROJECT_DIR`` names
+    where a session started, not where it runs now, so it is not used. Each
+    anchor contributes the deepest notes root on its path; an anchor in no
+    subproject leaves the whole repository in scope.
+    """
+    anchors = [d for d in session_dirs if d]
+    if not anchors:
+        try:
+            anchors = [os.getcwd()]
+        except OSError:
+            return []
+    roots: set[str] = set()
+    for anchor in anchors:
+        chain = discover_nested_living_roots(repo_root, anchors=[anchor])
+        if not chain:
+            return []
+        roots.update(_deepest(chain))
+    return list(_shallowest(roots))
+
+
 def discover_nested_living_roots(
     repo_root: Path,
     anchors: Iterable[str] | None = None,
@@ -1474,73 +1549,96 @@ def _shallowest(roots: Iterable[str]) -> tuple[str, ...]:
     return tuple(r for r in unique if not any(r.startswith(o + "/") for o in unique))
 
 
-def _session_scope_roots(baseline: dict[str, Any] | None) -> tuple[str, ...]:
-    """The subprojects a session works in; empty means the whole repository.
+def read_scope_file(path: Path | None) -> tuple[str, ...]:
+    """The subprojects a session is confined to; empty means the repository.
 
-    A session started inside ``<repo>/<project>/`` whose folder keeps its own
-    ``.living/`` reflects there, so changes elsewhere in the repository (a
-    sibling project, another session's work) are not its own. A baseline
-    records the scope in ``scope_roots``; one from an earlier runtime has the
-    deepest notes roots on the session's path instead.
+    SessionStart writes the file once, at a fresh start, with the deepest
+    notes roots on the folder the session started in (``snapshot
+    --scope-output``), and only when it started in a subproject. Stop removes
+    it for good the first time it sees the session anywhere else, so a scope
+    can only ever be dropped, never moved. A missing, empty, linked,
+    unreadable or malformed file leaves the whole
+    repository in scope: a session that moved here from another checkout, a
+    resumed session from an earlier runtime, a scope that was dropped.
     """
-    if baseline is None:
+    if path is None:
         return ()
-    if "scope_roots" in baseline:
-        recorded = _valid_root_list(baseline.get("scope_roots"))
-        return tuple(recorded) if recorded else ()
-    return _deepest(_baseline_nested_roots(baseline))
+    try:
+        if path.is_symlink() or not path.is_file():
+            return ()
+        # No newline translation: a folder name may end in "\r".
+        text = path.read_bytes().decode("utf-8")
+    except (OSError, ValueError):
+        return ()
+    # Lines end in "\n" only (as the hooks read them); a folder name with any
+    # other line separator stays one root.
+    roots = _valid_root_list([line for line in text.split("\n") if line])
+    return tuple(roots) if roots else ()
 
 
-def _carried_scope(
-    previous: dict[str, Any] | None, roots: list[str]
-) -> list[str]:
-    """The scope a new baseline records, given the one it follows.
+def _scope_key(path: str) -> str:
+    """A path as it compares for scope: NFC-normalized and case-folded.
 
-    A session's scope is set where it starts and can only widen: the folder a
-    later turn runs from (a ``cd``) never narrows it. A session that was ever
-    unscoped, or now runs outside every subproject, stays unscoped; one that
-    moves between subprojects covers each of them.
+    A host can report a folder in a different case or Unicode form than git
+    lists it (``alpha/`` for ``Alpha/``, decomposed ``é``). Matching more
+    loosely only ever puts more paths in scope, so Stop sees more, never less.
     """
-    current = _deepest(roots)
-    if previous is None:
-        return list(current)
-    before = _session_scope_roots(previous)
-    if not before or not current:
-        return []
-    return list(_shallowest((*before, *current)))
+    return unicodedata.normalize("NFC", path).casefold()
 
 
 def _in_scope(path: str, scope_roots: tuple[str, ...]) -> bool:
-    """True when no scope is set or ``path`` is a scope root or lies inside one."""
+    """True when no scope is set or ``path`` is a scope root or lies inside one.
+
+    Notes in any ``.living/`` folder also count. Stop never treats them as
+    work, but a turn that changed only notes must still be seen, so the next
+    turn's baseline moves past them: any notes folder Stop accepts as
+    reflection (the root's, one on the session's path, one named by the
+    host's project folder) can then never excuse a later turn's work.
+    """
     if not scope_roots:
         return True
-    normalized = path.rstrip("/")
-    return any(normalized == root or normalized.startswith(root + "/") for root in scope_roots)
+    # A path inside a notes folder, in any spelling: on a case-insensitive
+    # volume ``.Living`` is the notes folder. Counting more is safe, since
+    # Stop never treats notes as work; missing one could let it excuse later
+    # work. A file named ``.living`` is not a notes file.
+    if any(_scope_key(part) == ".living" for part in path.split("/")[:-1]):
+        return True
+    normalized = _scope_key(path.rstrip("/"))
+    roots = [_scope_key(root) for root in scope_roots]
+    return any(normalized == root or normalized.startswith(root + "/") for root in roots)
 
 
-def _overflow_in_scope(overflow_dir: str, meta: Any, scope_roots: tuple[str, ...]) -> bool:
+def _overflow_in_scope(
+    overflow_dir: str,
+    meta: Any,
+    scope_roots: tuple[str, ...],
+    notes_roots: tuple[str, ...] = (),
+) -> bool:
     """True when a capped directory is in scope or contains a scope root.
 
     A capped untracked directory above the subproject holds it, so a change
-    inside counts. A capped group of loose files covers only the files
-    directly in its folder, never a subfolder, so it counts only in scope.
+    inside counts. So does one holding a subproject whose notes Stop accepts
+    (``notes_roots``): a notes-only turn there must be seen, as for any other
+    notes. A capped group of loose files covers only the files directly in
+    its folder, never a subfolder, so it counts only in scope.
     """
     if _in_scope(overflow_dir, scope_roots):
         return True
     if isinstance(meta, dict) and meta.get("kind") == "loose_dir":
         return False
-    normalized = overflow_dir.rstrip("/")
+    normalized = _scope_key(overflow_dir.rstrip("/"))
     if normalized in ("", "."):
         return True
-    return any(root.startswith(normalized + "/") for root in scope_roots)
+    return any(
+        _scope_key(root) == normalized or _scope_key(root).startswith(normalized + "/")
+        for root in (*scope_roots, *notes_roots)
+    )
 
 
 def build_snapshot(
     repo_root: Path,
     session_dirs: Iterable[str] = (),
-    previous: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Snapshot the worktree; ``previous`` is the baseline this one follows."""
     # Taken before any path is observed, so every write that lands after a
     # path's metadata was read has a ctime at or beyond this reference.
     started_ns = time.time_ns()
@@ -1557,19 +1655,22 @@ def build_snapshot(
         "overflow_dirs": overflow_dirs,
         "living_files": read_living_state(repo_root),
         **nested,
-        "scope_roots": _carried_scope(previous, nested["nested_living_roots"]),
     }
 
 
 def _write_payload(output: Path, payload: dict[str, Any]) -> None:
+    _write_text(output, json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n")
+
+
+def _write_text(output: Path, text: str) -> None:
+    """Publish ``text`` at ``output`` by atomic replacement (never through a link)."""
     output.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary_name = tempfile.mkstemp(
         prefix=f".{output.name}.", suffix=".tmp", dir=output.parent
     )
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, separators=(",", ":"), sort_keys=True)
-            handle.write("\n")
+            handle.write(text)
         os.replace(temporary_name, output)
     finally:
         try:
@@ -1582,9 +1683,25 @@ def write_snapshot(
     repo_root: Path,
     output: Path,
     session_dirs: Iterable[str] = (),
-    previous: dict[str, Any] | None = None,
+    scope_output: Path | None = None,
 ) -> None:
-    _write_payload(output, build_snapshot(repo_root, session_dirs, previous))
+    _write_payload(output, build_snapshot(repo_root, session_dirs))
+    if scope_output is not None:
+        # Written only for a session that starts in a subproject; no file
+        # means the whole repository.
+        roots = _session_scope_from_anchors(repo_root, session_dirs)
+        text = "".join(f"{root}\n" for root in roots)
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError:
+            roots = []  # a name the hooks cannot read back: no scope
+        if roots:
+            _write_text(scope_output, text)
+        else:
+            try:
+                scope_output.unlink()
+            except FileNotFoundError:
+                pass
 
 
 def write_living_snapshot(
@@ -1609,7 +1726,7 @@ def load_snapshot(path: Path | None) -> dict[str, Any] | None:
         return None
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):  # JSONDecodeError and UnicodeDecodeError
         return None
     if not isinstance(value, dict):
         return None
@@ -1774,8 +1891,12 @@ def collect_changes(
     exclude_prefixes: tuple[str, ...] = (".mycelium/",),
     legacy_reference_ns: int | None = None,
     failures: list[str] | None = None,
+    scope_roots: tuple[str, ...] = (),
 ) -> list[str]:
     """Return a sorted, de-duplicated list of session-local paths.
+
+    With ``scope_roots`` (see ``read_scope_file``), changes seen only by
+    comparing the tree or the history count inside those folders alone.
 
     Under ``collect`` a failed git read raises GitFailed. With ``failures``
     given, each failed part (the worktree comparison, the commit history) is
@@ -1785,19 +1906,8 @@ def collect_changes(
     excludes = excludes or set()
     # Paths this session's own tools touched count wherever they are. Paths
     # seen only by comparing the tree or the history count when they lie in
-    # the session's subproject (see ``_session_scope_roots``).
+    # the session's subproject.
     activity = _activity_paths(repo_root, activity_file)
-    scope_roots = _session_scope_roots(baseline)
-    if scope_roots:
-        # The notes folders Stop accepts as this session's reflection (the
-        # root's and those on the session's path, see ``living_changed``) are
-        # in scope too: a note written there is a change, so Stop never
-        # carries a baseline from before it into the next turn.
-        scope_roots = (
-            *scope_roots,
-            ".living",
-            *(f"{root}/.living" for root in _baseline_nested_roots(baseline)),
-        )
     changed: set[str] = set(activity)
     # One comparator, so one content budget and one decision per path, for
     # both the worktree comparison and the commit history below.
@@ -1877,23 +1987,32 @@ def _collect_worktree_changes(
         )
         # A capped directory that appeared or disappeared is reported once, as
         # the directory; its files are not also reported one by one.
+        notes_roots = tuple(_baseline_nested_roots(baseline)) if baseline else ()
         disappeared_overflow = set(baseline_overflow) - set(current_overflow)
         new_overflow = set(current_overflow) - set(baseline_overflow)
         changed.update(
             d for d in disappeared_overflow
-            if _overflow_in_scope(d, baseline_overflow[d], scope_roots)
+            if _overflow_in_scope(d, baseline_overflow[d], scope_roots, notes_roots)
         )
         changed.update(
             d for d in new_overflow
-            if _overflow_in_scope(d, current_overflow[d], scope_roots)
+            if _overflow_in_scope(d, current_overflow[d], scope_roots, notes_roots)
         )
         for shared_overflow in sorted(set(baseline_overflow) & set(current_overflow)):
             if _overflow_in_scope(
-                shared_overflow, current_overflow[shared_overflow], scope_roots
-            ) and _overflow_changed(
-                baseline_overflow[shared_overflow], current_overflow[shared_overflow]
+                shared_overflow, current_overflow[shared_overflow], scope_roots,
+                notes_roots,
             ):
-                changed.add(shared_overflow)
+                kind = _overflow_change(
+                    baseline_overflow[shared_overflow], current_overflow[shared_overflow]
+                )
+                if kind == "work":
+                    changed.add(shared_overflow)
+                elif kind == "notes":
+                    # Notes alone changed: report them as notes (Stop never
+                    # counts a path inside a ``.living/`` folder as work), so
+                    # the turn is still seen and its baseline moves on.
+                    changed.add(shared_overflow.rstrip("/") + "/.living/")
         if comparator is None:
             comparator = _ContentComparator(repo_root, baseline, start_ts, None)
         must_verify: list[str] = []
@@ -1982,11 +2101,12 @@ def _build_parser() -> argparse.ArgumentParser:
         )
         if name == "snapshot":
             baseline_parser.add_argument(
-                "--previous-baseline",
+                "--scope-output",
                 type=Path,
                 help=(
-                    "the baseline this snapshot follows in the same session; its "
-                    "subproject scope carries forward and can only widen"
+                    "also write the subprojects the session starts in, one per "
+                    "line, or remove the file when it starts in none; see "
+                    "read_scope_file"
                 ),
             )
 
@@ -1997,6 +2117,11 @@ def _build_parser() -> argparse.ArgumentParser:
     collect_parser.add_argument("--start-ts", type=int)
     collect_parser.add_argument("--exclude", action="append", default=[])
     collect_parser.add_argument("--exclude-prefix", action="append", default=[])
+    collect_parser.add_argument(
+        "--scope-file",
+        type=Path,
+        help="the session's scope file; without it the whole repository is in scope",
+    )
     collect_parser.add_argument(
         "--require-baseline",
         action="store_true",
@@ -2020,14 +2145,7 @@ def main() -> int:
     args = _build_parser().parse_args()
     repo_root = args.repo_root.resolve()
     if args.command == "snapshot":
-        previous = (
-            load_snapshot(args.previous_baseline) if args.previous_baseline else None
-        )
-        if args.previous_baseline and previous is None:
-            # A baseline that cannot be read gives no scope to carry: the
-            # whole repository is in scope, never a narrower guess.
-            previous = {}
-        write_snapshot(repo_root, args.output, args.session_dir, previous)
+        write_snapshot(repo_root, args.output, args.session_dir, args.scope_output)
         return 0
     if args.command == "living-snapshot":
         write_living_snapshot(repo_root, args.output, args.session_dir)
@@ -2070,6 +2188,7 @@ def main() -> int:
             exclude_prefixes=(".mycelium/", *args.exclude_prefix),
             legacy_reference_ns=legacy_reference_ns,
             failures=failures,
+            scope_roots=read_scope_file(args.scope_file),
         )
     finally:
         _STRICT_GIT = False

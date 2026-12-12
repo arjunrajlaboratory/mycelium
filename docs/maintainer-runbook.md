@@ -48,8 +48,11 @@ something new and durable, add it here in the same PR.
     returns at once kills a valid child.
   - Send the function's stderr to `/dev/null`: bash prints `Killed: 9`, and
     now and then a harmless `setpgid` race message.
+  - A background job reads `/dev/null` where job control is off, as it is
+    inside the leader. A child that must read the caller's stdin gets it
+    through a saved descriptor (`exec 9<&0`, then `<&9`).
   Test under `pty.fork()`, with a launcher that ignores TERM, and with a
-  child that sends `kill -TTIN 0`. See `mycelium__run_bounded_probe` in
+  child that sends `kill -TTIN 0`. See `mycelium__run_bounded` in
   `skills/core/hooks/mycelium-python.sh`.
 - `subprocess.run(..., timeout=...)` kills only the process it started. A
   test whose subject makes its own process groups (the Python probe) leaves
@@ -57,6 +60,23 @@ something new and durable, add it here in the same PR.
   `test_antigravity_auto_host.py` checks after every test for processes that
   name the test's `tmp_path`, kills their groups (SIGCONT, then SIGKILL) and
   fails the test; do the same in a new module that spawns process groups.
+- Bound a hook's Python by its **first start**, not by its work. The Claude
+  Code and Codex hooks run the read-only payload decoder (or, where nothing
+  is decoded first, `python3 -I -S -c pass`) under that timer and exit 0 when
+  it runs out; later calls are not bounded, so no write is killed half way.
+  Only the first start in a hook's process tree is bounded: a start that
+  answered exports `MYCELIUM__PYTHON_STATE=ok` to the hooks and phases it
+  runs. A bounded child turns a slow but working interpreter into a failure
+  its parent may act on: Stop read a stalled lineage phase's exit 0 as
+  "consolidated" and deleted the raw events, and exit 1 there blocks Stop.
+  Keep the limit (10 s) well above a slow start, and test with a fake
+  `python3` that sleeps past the limit and then works, not only one that
+  hangs.
+  Bounding the decoder adds no interpreter (the hooks' launch counts are
+  pinned); a separate probe costs one per hook. Claude Code and Codex both
+  let a command hook run ten minutes by default, so without this a `python3`
+  that never starts holds each hook that long, and one that answers after a
+  minute costs a minute per call (two or three calls per hook).
 - An endpoint scanner can hold a newly created executable for most of a
   second on its first exec, and longer under load. A timing test with a fake
   interpreter should run the fake once before the timed call.

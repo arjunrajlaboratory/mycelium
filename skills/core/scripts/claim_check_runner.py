@@ -433,6 +433,30 @@ _UNITTEST_BOOTSTRAP = "\n".join(
 )
 
 
+def _model() -> Any:
+    """Return active `claim_ledger` when already loaded (preserving facade patches), else `claim_model`.
+
+    Avoids importing `claim_ledger` transitively when callers use `claim_model` directly.
+    """
+    mod = sys.modules.get("claim_ledger")
+    if mod is not None:
+        return mod
+    main_mod = sys.modules.get("__main__")
+    if main_mod is not None and getattr(main_mod, "__file__", None):
+        try:
+            sibling = (Path(__file__).resolve().parent / "claim_ledger.py").resolve()
+            if Path(main_mod.__file__).resolve() == sibling:
+                return main_mod
+        except OSError:
+            pass
+    mod = sys.modules.get("claim_model")
+    if mod is not None:
+        return mod
+    import claim_model as mod  # noqa: PLC0415
+
+    return mod
+
+
 def _cl() -> Any:
     """Return the active `claim_ledger` module without duplicating it under `__main__`."""
     mod = sys.modules.get("claim_ledger")
@@ -507,7 +531,7 @@ def _truncate_tail(text: str, limit: int = MAX_OUTPUT_TAIL_CHARS) -> str:
 
 def _validate_executable(raw_exe: Any, label: str) -> str:
     """Validate an interpreter executable path without resolving venv symlinks."""
-    cl = _cl()
+    cl = _model()
     if isinstance(raw_exe, os.PathLike):
         raw_str = os.fspath(raw_exe)
     elif isinstance(raw_exe, str):
@@ -1418,7 +1442,7 @@ def _inspect_pytest_config_for_check(
     TOML/INI syntax sets `parse_error=True` and pins `cfg_path` so neither `pytest` nor `auto`
     mode falls through to a parent config or plain Python execution.
     """
-    cl = _cl()
+    cl = _model()
     root_real = os.path.realpath(repo_root)
     cur = abs_check.parent
     visited: set[str] = set()
@@ -1568,7 +1592,7 @@ def collect_pytest_config_hashes(
     Returns ``{}`` when no `.py` check is affected by any pytest config or `conftest.py` so
     existing ledgers without pytest configs keep byte-identical evidence hashes.
     """
-    cl = _cl()
+    cl = _model()
     regular_paths: set[Path] = set()
     unsafe_paths: set[Path] = set()
     for chk in claim.checks:
@@ -1805,7 +1829,7 @@ def _resolve_repo_relative_ledger_path(
     repo_root: Path, ledger_path: Path | str | None
 ) -> str | None:
     """Return repo-relative POSIX path for the ledger if contained in `repo_root`, else None."""
-    cl = _cl()
+    cl = _model()
     if ledger_path is None:
         default_rel = Path(cl.DEFAULT_LEDGER_REL)
         if not default_rel.is_absolute():
@@ -1898,7 +1922,7 @@ def _collect_tracked_artifact_paths(
 
 def _snapshot_artifact(rel_path: str, repo_root: Path) -> _ArtifactSnapshot:
     """Return `(state, sha256_or_none, posix_identity_or_none)` without following symlinks."""
-    cl = _cl()
+    cl = _model()
     try:
         target = cl._resolve_contained_path(rel_path, repo_root)
     except cl.UnsafePathError:
@@ -1948,7 +1972,7 @@ def validate_receipt_map(raw: Any, context: str = "check_receipts") -> dict[str,
     types. Full per-receipt schema validation is performed by
     `evaluate_check_receipt` so one corrupt entry does not unload the ledger.
     """
-    cl = _cl()
+    cl = _model()
     if raw is None:
         return {}
     if not isinstance(raw, dict):
@@ -2138,7 +2162,7 @@ def _execute_single_check(
     timeout_s: float,
     env: dict[str, str],
 ) -> dict[str, Any]:
-    cl = _cl()
+    cl = _model()
     t0 = time.monotonic()
 
     # Strict containment + regular-file verification before reading or executing anything.
@@ -3105,7 +3129,7 @@ def evaluate_check_receipt(
     mode: str = "advisory",
 ) -> dict[str, Any]:
     """Pure, deterministic evaluator for a claim's check receipt (no disk I/O or subprocesses)."""
-    cl = _cl()
+    cl = _model()
     if not isinstance(mode, str) or mode not in CHECK_RECEIPT_MODES:
         raise cl.ClaimLedgerError(
             f"Invalid check receipt mode {mode!r}; expected one of {CHECK_RECEIPT_MODES}"
