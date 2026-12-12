@@ -275,6 +275,18 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
   from `modified` to `trusted` across the launch. Don't rely on it. Check
   `hooks/list` after the launch and ask for approval only if it still says
   `modified`.
+- **A Codex launch can reinstall a git-marketplace plugin when its ref has
+  moved.** On Codex CLI 0.177.1 (December 2026), a `codex exec` started two
+  minutes after a PR merged to `main` refreshed the `mycelium@mycelium`
+  install from GitHub `main` in place. The folder kept its name, with the same
+  version and timestamp, but `.codex-marketplace-install.json` now named the
+  new revision. All 13 hooks went from `trusted` to `modified` within two
+  seconds of the launch, so most of that run's hooks were skipped.
+  - Before a live check on the installed build, compare that file's
+    `revision` with `git ls-remote origin refs/heads/main`. If they differ,
+    the first launch will reset trust: ask the user to approve the hooks
+    after that launch, then run the check.
+  - Check `hooks/list` after the run as well as before it.
 - Running hooks writes `__pycache__` files into the installed bundle. A hash
   comparison after a run shows them as extra files; the source files must
   still match.
