@@ -1636,8 +1636,13 @@ with the mode compared against git's own entry or the baseline file's. Names
 go to git's line input C-quoted (it unquotes a leading `"`), under a time
 limit, with each file's identity checked again after git read it; symlinks
 are hashed from their target. Hash only what the recorded entries cannot
-already prove. A path HEAD no longer holds is excused only if no commit made
-since the session started, on any branch or in the reflog, gave it content.
+already prove. Commits are judged one by one, never by the final HEAD:
+every entry a commit of the session gave the path (HEAD's new reflog
+entries and their ancestors, minus the baseline's history; each against its
+parent) must be the baseline's — staged then, in HEAD then, or what staging
+its file writes — and a deletion only where the index or the disk held no
+file. Never bound the session by a timestamp: `--since` includes the
+baseline's own second.
 Anything excused still makes the baseline stale.
 
 **Regression evidence:** Besides a red test for each case fixed, test the

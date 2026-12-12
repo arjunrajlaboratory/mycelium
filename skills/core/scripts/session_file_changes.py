@@ -1531,6 +1531,15 @@ class _ContentComparator:
         )
         self._forms: dict[str, str] = {}
         self._object_format: str | None = None
+        self._trust_exec_bit: bool | None = None
+        # The mode each recorded path had in the index at the baseline.
+        self._index_modes: dict[str, str] = {
+            path: entry["index"].partition(" ")[0]
+            for path, entry in (baseline.get("files") or {}).items()
+            if isinstance(entry, dict) and isinstance(entry.get("index"), str)
+        }
+        # The file identity each keeps_baseline_bytes success read.
+        self._verified: dict[str, tuple[int, int, int, int]] = {}
         self.files_left = _env_int(
             "MYCELIUM_COLLECT_CONTENT_BUDGET_FILES", COLLECT_CONTENT_BUDGET_FILES
         )
@@ -1634,6 +1643,8 @@ class _ContentComparator:
                 stat = (self.repo_root / path).lstat()
             except OSError:
                 continue
+            if self._verified.get(path) != _identity(stat):
+                continue  # not the file keeps_baseline_bytes verified
             if stat_module.S_ISLNK(stat.st_mode):
                 oid = self._symlink_oid(path)
                 if oid is not None:
@@ -1642,16 +1653,30 @@ class _ContentComparator:
                 regular.append((path, stat))
         if regular:
             try:
-                result = subprocess.run(
+                # In a process group of its own: a clean filter git starts is
+                # stopped with it at the time limit.
+                process = subprocess.Popen(
                     ["git", "-C", str(self.repo_root), "hash-object", "--stdin-paths"],
-                    input=b"".join(_c_quoted(path) + b"\n" for path, _ in regular),
-                    check=False,
-                    capture_output=True,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
                     env=_git_env(),
-                    timeout=_HASH_TIMEOUT_S,
+                    start_new_session=True,
                 )
-                oids = result.stdout.decode("ascii", errors="replace").split()
-                if result.returncode == 0 and len(oids) == len(regular):
+                try:
+                    out, _ = process.communicate(
+                        b"".join(_c_quoted(path) + b"\n" for path, _ in regular),
+                        timeout=_HASH_TIMEOUT_S,
+                    )
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    process.wait()
+                    raise
+                oids = out.decode("ascii", errors="replace").split()
+                if process.returncode == 0 and len(oids) == len(regular):
                     for (path, before), oid in zip(regular, oids):
                         try:
                             after = (self.repo_root / path).lstat()
@@ -1661,11 +1686,23 @@ class _ContentComparator:
                             before.st_mode, before.st_size, before.st_ino, before.st_mtime_ns
                         ):
                             continue
-                        mode = "100755" if before.st_mode & 0o100 else "100644"
-                        self._forms[path] = f"{mode} {oid}"
+                        self._forms[path] = f"{self._file_mode(path, before)} {oid}"
             except (OSError, subprocess.TimeoutExpired):
                 pass
         return {path: self._forms[path] for path in paths if path in self._forms}
+
+    def _file_mode(self, path: str, stat: os.stat_result) -> str:
+        """The mode ``git add`` would record for a regular file."""
+        if self._trust_exec_bit is None:
+            self._trust_exec_bit = _run_git(
+                self.repo_root, "config", "--bool", "core.fileMode"
+            ).strip() != b"false"
+        if self._trust_exec_bit:
+            return "100755" if stat.st_mode & 0o100 else "100644"
+        # The executable bit on disk is ignored: git keeps the index's mode,
+        # or 100644 for a new file.
+        mode = self._index_modes.get(path)
+        return mode if mode else "100644"
 
     def _symlink_oid(self, path: str) -> str | None:
         try:
@@ -1739,7 +1776,10 @@ class _ContentComparator:
             self.bytes_left -= new["size"]
         elif kind != "symlink":
             return False
-        return _content_fingerprint(self.repo_root / path, scanned=new) == expected
+        if _content_fingerprint(self.repo_root / path, scanned=new) != expected:
+            return False
+        self._verified[path] = (new["ino"], new["size"], new["mtime_ns"], new["mode"])
+        return True
 
     def content_differs(
         self, path: str, before: dict[str, Any], after: dict[str, Any], required: bool
@@ -2336,6 +2376,10 @@ def _activity_paths(repo_root: Path, activity_file: Path | None) -> set[str]:
     }
 
 
+def _identity(stat: os.stat_result) -> tuple[int, int, int, int]:
+    return (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_mode)
+
+
 # git hash-object reads names one per line and unquotes a line that starts
 # with a double quote; every name is therefore quoted, so none is misread.
 _HASH_TIMEOUT_S = 10.0
@@ -2353,45 +2397,57 @@ def _c_quoted(path: str) -> bytes:
     return bytes(out + b'"')
 
 
-def _given_content_since(
-    repo_root: Path, base: str | None, paths: list[str], start_ts: int | None = None
-) -> set[str]:
-    """Of ``paths``, those a commit since the baseline added or changed.
+def _session_entries(
+    repo_root: Path, base: str | None, reflog_entries: Any, paths: list[str]
+) -> dict[str, list[tuple[str, str]]] | None:
+    """Every entry a commit of the session gave each of ``paths``.
 
-    For paths HEAD no longer holds: a file committed and then deleted again
-    was still work. With the session's start time, every commit made since
-    then counts, on any branch or only in the reflog (a temporary branch
-    left behind); otherwise those in ``base..HEAD``. With neither, every
-    path counts as given content.
+    The session's commits: those HEAD reached since the snapshot (its new
+    reflog entries, a temporary branch's included) and their ancestors,
+    minus everything the baseline's HEAD already held. Each is compared with
+    its parent, so content given and later undone still shows. Per path, a
+    list of (status letter, ``"<mode> <object id>"``); a deletion carries an
+    empty entry. None when the commits cannot be determined.
     """
-    if not paths:
-        return set()
-    if start_ts is not None:
-        selection = ["--reflog", "--all", f"--since=@{start_ts}"]
-    elif base:
-        selection = [f"{base}..HEAD"]
-    else:
-        return set(paths)
-    given: set[str] = set()
+    if not base or not isinstance(reflog_entries, int):
+        return None
+    records = _head_reflog(repo_root)
+    if records is None or len(records) < reflog_entries:
+        return None
+    tips = sorted({oid for oid, _ in records[: len(records) - reflog_entries]} | {"HEAD"})
+    found: dict[str, list[tuple[str, str]]] = {}
     for start in range(0, len(paths), 256):
         chunk = paths[start : start + 256]
-        given.update(
-            _decode_paths(
-                _run_git(
-                    repo_root, "log", "--no-renames", "--diff-filter=ACMRT", "--name-only",
-                    "-z", "--format=", *selection, "--", *chunk, strict=True,
-                )
-            )
+        payload = _run_git(
+            repo_root, "log", "--raw", "--no-abbrev", "--no-renames", "-m", "-z",
+            "--format=", *tips, f"^{base}", "--", *chunk, strict=True,
         )
-    return given
+        fields = payload.split(b"\0")
+        index = 0
+        while index + 1 < len(fields):
+            meta = fields[index].lstrip(b"\n")
+            if not meta.startswith(b":"):
+                index += 1
+                continue
+            parts = meta[1:].split(b" ")
+            path = _decode_path(fields[index + 1])
+            index += 2
+            if len(parts) != 5:
+                continue
+            status = parts[4][:1].decode("ascii", errors="replace")
+            entry = b" ".join((parts[1], parts[3])).decode("ascii", errors="replace")
+            found.setdefault(path, []).append((status, "" if status == "D" else entry))
+    return found
 
 
-def _head_objects(repo_root: Path, paths: list[str]) -> dict[str, str]:
-    """HEAD's entry (``"<mode> <object id>"``) for each of ``paths`` it holds."""
+def _tree_entries(repo_root: Path, tree: str | None, paths: list[str]) -> dict[str, str]:
+    """``tree``'s entry (``"<mode> <object id>"``) for each of ``paths`` it holds."""
     found: dict[str, str] = {}
+    if not tree:
+        return found
     for start in range(0, len(paths), 256):
         chunk = paths[start : start + 256]
-        payload = _run_git(repo_root, "ls-tree", "-z", "HEAD", "--", *chunk, strict=True)
+        payload = _run_git(repo_root, "ls-tree", "-z", tree, "--", *chunk, strict=True)
         for record in payload.split(b"\0"):
             meta, sep, raw = record.partition(b"\t")
             parts = meta.split(b" ")
@@ -2638,36 +2694,60 @@ def collect_session_changes(
         # with no commit since that gave it one. A snapshot that recorded no
         # index entries is judged by the file alone, as before.
         recorded = [p for p in candidates if _index_known(baseline_files.get(p))]
-        head_objects = _head_objects(repo_root, recorded)
+        given = (
+            _session_entries(
+                repo_root,
+                baseline.get("head") if baseline else None,
+                baseline.get("head_reflog_entries") if baseline else None,
+                recorded,
+            )
+            if recorded
+            else {}
+        )
+        base_entries = (
+            _tree_entries(repo_root, baseline.get("head"), recorded)
+            if recorded and baseline and baseline.get("head")
+            else {}
+        )
+
+        def plainly_baseline(path: str, entry: str) -> bool:
+            before = baseline_files[path]
+            return entry in (before.get("index"), base_entries.get(path))
+
         forms = (
             comparator.staged_forms(
                 [
                     p
                     for p in recorded
-                    if head_objects.get(p) is not None
-                    and head_objects[p] != baseline_files[p].get("index")
+                    if given is not None
+                    and any(
+                        status != "D" and not plainly_baseline(p, entry)
+                        for status, entry in given.get(p, ())
+                    )
                     and comparator.keeps_baseline_bytes(p, baseline_files[p])
                 ]
             )
             if comparator is not None
             else {}
         )
-        given_content = _given_content_since(
-            repo_root,
-            baseline.get("head") if baseline else None,
-            [p for p in recorded if p not in head_objects],
-            start_ts,
-        )
         for path in candidates:
             before = baseline_files.get(path)
             assert comparator is not None
             if not _index_known(before):
                 excused = comparator.keeps_baseline_bytes(path, before)
-            elif path in given_content:
-                excused = False
+            elif given is None:
+                excused = False  # the session's commits cannot be told apart
             else:
-                excused = comparator.git_holds_baseline(
-                    path, before, head_objects.get(path), forms
+                # Every entry a commit of the session gave this path must be
+                # the baseline's: staged then, in HEAD then, or what staging
+                # the baseline's file writes. A deletion is the baseline's
+                # when the index or the disk held no file then.
+                excused = all(
+                    before.get("index") is None or before.get("stat") is None
+                    if status == "D"
+                    else plainly_baseline(path, entry)
+                    or comparator.git_holds_baseline(path, before, entry, forms)
+                    for status, entry in given.get(path, ())
                 )
             # Excused or not, git moved on: the baseline is stale.
             (outside if excused else changed).add(path)

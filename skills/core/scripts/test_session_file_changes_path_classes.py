@@ -557,6 +557,79 @@ def test_committing_what_was_staged_hashes_nothing(
     assert hashed == []
 
 
+def test_code_committed_on_a_branch_at_a_pre_staged_moves_new_path_is_work(
+    tmp_path: Path,
+) -> None:
+    # HEAD ends where it began; the feature branch holds the new code.
+    repo = _repo(tmp_path)
+    _git(repo, "mv", "sub/work.py", "sub/new.py")
+    baseline = sfc.build_snapshot(repo)
+    _git(repo, "commit", "-q", "-m", "the staged move")
+    _git(repo, "checkout", "-q", "-b", "feature")
+    (repo / "sub" / "new.py").write_text("x = 'feature work'\n")
+    _git(repo, "commit", "-q", "-am", "feature work")
+    _git(repo, "checkout", "-q", "-")
+
+    assert _classes(repo, baseline, tmp_path)["work"] != []
+
+
+def test_content_committed_and_then_reverted_is_work(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    (repo / "sub" / "work.py").write_text("x = 'dirty'\n")
+    baseline = sfc.build_snapshot(repo)
+    kept = (repo / "sub" / "work.py").read_bytes()
+    (repo / "sub" / "work.py").write_text("x = 'different'\n")
+    _git(repo, "commit", "-q", "-am", "different")
+    (repo / "sub" / "work.py").write_bytes(kept)
+    _git(repo, "commit", "-q", "-am", "back again")
+
+    assert _classes(repo, baseline, tmp_path)["work"] == ["sub/work.py"]
+
+
+def test_committing_a_deletion_staged_before_the_session_is_no_work(
+    tmp_path: Path,
+) -> None:
+    repo = _repo(tmp_path)
+    _git(repo, "rm", "-q", "--cached", "sub/work.py")
+    baseline = sfc.build_snapshot(repo)
+    _git(repo, "commit", "-q", "-m", "the staged deletion")
+
+    assert _classes(repo, baseline, tmp_path)["work"] == []
+
+
+def test_staging_an_executable_without_file_modes_is_no_work(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _git(repo, "config", "core.fileMode", "false")
+    (repo / "sub" / "run.sh").write_text("echo hi\n")
+    os.chmod(repo / "sub" / "run.sh", 0o755)
+    baseline = sfc.build_snapshot(repo)
+    _git(repo, "add", "sub/run.sh")
+    assert _classes(repo, baseline, tmp_path)["work"] == []
+    _git(repo, "commit", "-q", "-m", "script")
+    assert _classes(repo, baseline, tmp_path)["work"] == []
+
+
+def test_a_slow_clean_filter_is_stopped_with_git(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _repo(tmp_path)
+    marker = tmp_path / "filter-finished"
+    _git(repo, "config", "filter.slow.clean", f"sleep 2; touch '{marker}'; cat")
+    (repo / ".gitattributes").write_text("*.dat filter=slow\n")
+    _git(repo, "add", ".gitattributes")
+    _git(repo, "commit", "-q", "-m", "filter")
+    (repo / "sub" / "a.dat").write_text("data\n")
+    baseline = sfc.build_snapshot(repo)
+    subprocess.run(["git", "-C", str(repo), "-c", "filter.slow.clean=cat", "add", "sub/a.dat"],
+                   check=True)
+    monkeypatch.setattr(sfc, "_HASH_TIMEOUT_S", 0.5)
+    started = time.monotonic()
+    sfc.collect_session_changes(repo, baseline)
+    assert time.monotonic() - started < 1.8
+    time.sleep(2.5)
+    assert not marker.exists()
+
+
 def test_a_siblings_edit_of_a_pre_staged_move_makes_the_baseline_stale(
     tmp_path: Path,
 ) -> None:
