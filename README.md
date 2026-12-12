@@ -383,7 +383,7 @@ Mycelium ships eleven hook scripts and registers the supported subset for each h
 
 | Hook | Event | Purpose |
 |------|-------|---------|
-| `mycelium-health.sh` | SessionStart | Loads session resume context, refreshes INDEX.md counts, injects knowledge summaries, runs the daily knowledge audit in code and notes learnings that could be promoted, notes a due cross-project transfer; on `source="compact"`, resets active-recall dedupe/budget and re-injects the active session log pointer and compact knowledge map in place of the resume handoff, session-log rows, findings index, and counts (the per-start directives, such as the handoff path and any due audit or transfer, still appear) |
+| `mycelium-health.sh` | SessionStart | Loads session resume context, refreshes INDEX.md counts, injects knowledge summaries, runs the daily knowledge audit in code and notes learnings that could be promoted, notes a due cross-project transfer, and on `startup` surfaces anomaly-only low-yield `scilintr` rule telemetry alerts when enabled (`MYCELIUM_ADAPTIVE_HEALTH=0` or `MYCELIUM_AUTO_LINT=0` to disable); on `source="compact"`, resets active-recall dedupe/budget and re-injects the active session log pointer and compact knowledge map in place of the resume handoff, session-log rows, findings index, and counts (the per-start directives, such as the handoff path and any due audit or transfer, still appear) |
 | `mycelium-active-recall.sh` | UserPromptSubmit; PreToolUse; PostToolUse (errors & recovery); PostToolUseFailure; Stop | Retrieves relevant repo rules/lessons via FTS5/BM25 (off by default; on after `active_recall.py install-hooks --repo-root .`, see below, or with `MYCELIUM_ACTIVE_RECALL=1`), attributes outcomes into `.mycelium/recall-ledger.json`, and supports opt-in parent/global recall |
 | `mycelium-post-action.sh` | PostToolUse (shell) | Detects code execution (Python/R/Jupyter, plus shell-script, Snakemake, DVC, Slurm `sbatch`, and Nextflow runs) appends each run (time, the repo-relative script path without arguments, exit status) to the session log, and once per work cycle gives the agent the post-action facts and completion criterion. |
 | `mycelium-activity-tracker.sh` | PostToolUse (file edits) | Silently tracks file modifications so edit-only sessions are also enforced |
@@ -400,7 +400,14 @@ The hardening queue (`hardening_queue.py`) has its own switch. When
 `.mycelium/hardening-queue.json`, and a `startup` SessionStart shows its top
 pending items in one line of at most 400 characters. `MYCELIUM_HARDENING_QUEUE=0`
 turns off both the refresh and that line; `MYCELIUM_ACTIVE_RECALL=0` and
-`MYCELIUM_AUTO_LINT=0` do not.
+`MYCELIUM_AUTO_LINT=0` do not. The SessionStart telemetry alert about
+low-yield `scilintr` rules (`adaptive_health.py`) is off when either
+`MYCELIUM_ADAPTIVE_HEALTH=0` or `MYCELIUM_AUTO_LINT=0` is set. It judges only
+recent history: the newest 20 session lint logs changed in the last 30 days,
+and it reads at most 2 MiB of them, newest first, so an old noisy stretch stops
+alerting. `MYCELIUM_TELEMETRY_WINDOW_SESSIONS` and
+`MYCELIUM_TELEMETRY_WINDOW_DAYS` change the window (`0` removes that limit), and
+`MYCELIUM_TELEMETRY_MAX_BYTES` changes the read cap.
 
 Each identified Claude Code or Codex root receives a private runtime directory
 and an exact handoff path in lifecycle context. Concurrent roots share durable
@@ -428,9 +435,12 @@ Claude reports failures separately through `PostToolUseFailure`. On
 Antigravity (`--profile ide`, `--profile app`, or `--profile cli`), local
 active recall (off by default; see below to opt in) runs once
 per turn at `PreInvocation` (prompt and prior transcript tool errors) and
-attributes outcomes at `Stop`; an exit-0 re-run of a failed command is logged
-as a pass, but Antigravity never earns credit because the adapter does not
-forward edit events to recall, so no change is observed.
+attributes outcomes at `Stop`. The adapter forwards each edit it has verified
+finished (in the native step store on the App and CLI, or the finished edit
+call on the IDE) to recall in step order with the failures and re-runs, so a
+failure, then an edit, then the identical command passing earns
+`verified_crash_resolved` credit, as on Claude Code and Codex; an exit-0 re-run
+with no verified edit before it is logged as a pass without credit.
 
 SessionStart snapshots any pre-existing dirty or untracked work. Stop therefore
 records only files changed during the current task, blocks immediately when

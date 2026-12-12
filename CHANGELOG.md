@@ -616,6 +616,26 @@ credited). A notes folder
   writes, and the `declared-write` reason. No existing field changes
   meaning, and a repository with no workflow tool is unchanged.
 
+- **Tier 3 Adaptive Telemetry, Auto-Lint Stop Summary, and Queue Hygiene
+  (`adaptive_health.py`, `auto_lint.py`, `antigravity_hooks.py`, `generate_index.py`,
+  `hardening_queue.py`).** Added `adaptive_health.py` (`report [--json]`, `summary-line`)
+  computing cross-session recall resolution rates (including unresolved reactive
+  injections and schema-v3 mirror fallback), deduplicated `auto_lint` fix/waive/ignore
+  rates with low-yield rule alerts, and hardening conversion metrics. Added `is_any_linter_enabled`
+  in `auto_lint.py` and `build_summary_line` in `adaptive_health.py`, and wired `mycelium-health.sh`
+  to surface anomaly-only `MYCELIUM TELEMETRY ALERT` lines at `SessionStart` via
+  `adaptive_health.py summary-line --only-if-linter-enabled` (zero Python overhead unless
+  `.living/linters.json` is configured and >=2 auto-lint logs exist; opt-out via
+  `MYCELIUM_ADAPTIVE_HEALTH=0` or `MYCELIUM_AUTO_LINT=0`). Added Stop-time
+  `auto_lint.py stop-summary` reporting (scoped to session-touched findings, deduplicated
+  across multi-turn Stops, and re-verified against `git checkout` / live lint state before
+  recording `unresolved_at_stop`), plus `MYCELIUM_AUTO_LINT` Stop summaries in
+  `mycelium-stop-check.sh` and `antigravity_hooks.py` (an Antigravity Stop that
+  ends the work cycle as incomplete also reports it, and runs recall's Stop
+  attribution), fixed bold-colon / inline-comment tag parsing in `generate_index.py`
+  and `hardening_queue.py`, and included active `mitigation_type: structural` entries
+  in `shipped_count`.
+
 - **Tier 2 Automated Hardening Queue (`hardening_queue.py`, `detect_recurrence.py`
   speedup, Stop/Start integration, `/mycelium:harden`).** Replaced repeated
   per-entry file opens and $O(N^2)$ similarity loops in `detect_recurrence.py`
@@ -914,6 +934,57 @@ credited). A notes folder
   bash was still starting it, and the limit then never took effect (the same
   holds for the `python3` start limit in the Claude Code and Codex hooks).
 
+- **Auto-lint stays inside its time budget and keeps every finding apart.**
+  Git work for revert detection no longer runs after the hook's budget is
+  spent: files not reached are recorded as unmeasured (`timeout`) and their
+  findings stay open, and `record_stop_summary` takes a caller deadline and
+  does nothing when none is left. Outcome rows are written in full or kept
+  queued, and a torn line from a failed write no longer corrupts the next
+  row. Matching thousands of identical flagged statements is O(n log n)
+  instead of quadratic. Two findings of one rule on one line, such as a
+  chained `merge`, are tracked and reported separately. Stop finds the
+  records the edit hook wrote when `MYCELIUM_STATE_DIR` is set or the
+  session works in a subproject with its own `.living/` (`stop-summary`
+  takes `--cwd`).
+- **Antigravity runs telemetry only after required work, inside the shared
+  budget.** The auto-lint Stop summary runs once every workspace root's Stop
+  work is saved, with what is left of the shared Stop budget, so a slow
+  linter in one root can no longer defer another root's finalization; a
+  summary that does not fit is skipped and its findings stay open.
+  PreInvocation lint of edits whose callback was missed also stays inside
+  the startup budget. The noisy-rule alert cancels a Stop's "ignored" row
+  only with a later outcome for the same file and rule, never when the byte
+  cap dropped the original row. Tag parsing ignores `Tags:` lines in
+  indented code and HTML comments, so a documented example no longer
+  replaces an entry's tags. Malformed hardening-queue records are ignored
+  instead of failing the refresh or matching the wrong item.
+- **Auto-lint follows each finding by its content, and never loses an
+  outcome.** A finding is tracked through edits by its line together with
+  the lines either side, so an identical line elsewhere in the file can no
+  longer take over the agent's finding, and removing one of two findings no
+  longer records the other as fixed. A finding that only moved is not
+  flagged again, and whether it was shown or reported at a Stop moves with
+  it. Outcome rows are saved with the state before they are appended, so a
+  failed write is retried by the next edit or Stop and never written twice.
+  Auto-lint state is versioned: state written before outcome tracking keeps
+  only the findings the agent was shown, so an upgrade mid-session no longer
+  reports untouched violations as ignored.
+- **Hardening-queue dismissals survive a refresh that cannot see their item,
+  and a stale noisy-rule alert clears.** A dismissal is no longer dropped
+  when its learning is missing on another branch, mid-edit, or covered by a
+  recurrence cluster; only a learning that is present and shipped or retired
+  drops one, and queue counts (including a new `dismissed_count`) cover only
+  items that exist now. The SessionStart noisy-rule alert judges only the
+  newest 20 session lint logs changed in the last 30 days, reading at most 2
+  MiB newest first, so an old noisy stretch stops repeating and start-up
+  cost no longer grows with history (`MYCELIUM_TELEMETRY_WINDOW_SESSIONS`,
+  `MYCELIUM_TELEMETRY_WINDOW_DAYS`, `MYCELIUM_TELEMETRY_MAX_BYTES`); logs
+  outside the window are reported as such, never as zero. A session that
+  only reverted an edit no longer counts toward the alert's two-session
+  minimum. On Antigravity, a cancelled, errored or Stop-exhausted turn no
+  longer logs its open lint findings as ignored; they stay open for the next
+  accepted Stop, as on Claude Code.
+
 - **Stop no longer blocks forever when `.living/` is not updated.** Only a
   `.living/` update lifted the ".living/ not updated" block, so an agent the
   user had told not to write `.living/` (or whose write a permission prompt
@@ -1127,6 +1198,32 @@ credited). A notes folder
   `pending`) and leave earlier findings active. The hardening queue's own
   switch, `MYCELIUM_HARDENING_QUEUE=0`, is now documented, and the Codex docs
   say thirteen plugin hooks, matching `hooks/hooks.json`.
+
+- **Auto-lint's Stop summary now rules only on a fresh measurement and no
+  longer drops findings.** Stop used to read "no difference from `HEAD`" as
+  "the edit was reverted" and silently clear every finding in a file, so
+  committing a file with its finding still in it lost the finding, and a
+  commit that fixed it was not counted as fixed. When a file's first open
+  finding appears, auto-lint now records that file's committed content; Stop
+  calls an edit reverted (`withdrawn_reverted`, its own outcome) only when the
+  file is back to exactly that content, and otherwise lints the file again and
+  reconciles. An edit that writes the file back to that content is likewise
+  recorded as a revert, not as a fix. When the linter is missing, crashes or times out at Stop, or the
+  file was deleted or cannot be read, the findings stay active and one
+  `lint_unmeasured` row (`phase: stop`) is written, instead of an
+  `unresolved_at_stop` taken from the old result or nothing at all. A
+  `withdrawn_reverted` row after an earlier Stop replaces that Stop's
+  `unresolved_at_stop` in the scorecard.
+
+- **The adaptive health scorecard no longer turns "no data" into a
+  confident 0.0% and no longer raises false telemetry alerts.** A missing or
+  unreadable ledger, queue or log now shows as absent or unreadable with an
+  `n/a` rate, an old queue with no shipped count shows `shipped=unknown`,
+  and flagged findings with no outcome yet and linter runs that could not
+  measure are counted. The SessionStart alert no longer counts the pooled
+  log as a session, a session that only flagged a rule (with no outcome for
+  it) no longer counts toward the alert's two-session minimum, and findings
+  that were all waived are not called noisy.
 
 - **`dvc repro` now counts as an analysis run**, as `snakemake` does: it
   opens the post-action reminder and is recorded as one event naming its
