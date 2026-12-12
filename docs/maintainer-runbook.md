@@ -397,6 +397,11 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
     the first launch will reset trust: ask the user to approve the hooks
     after that launch, then run the check.
   - Check `hooks/list` after the run as well as before it.
+  - During a release, ask the user not to merge to `main` between the Codex
+    refresh and the Codex audit. If something merges anyway and changes no
+    packaged file, refresh on purpose (`codex plugin marketplace upgrade`,
+    then `plugin add`), confirm the packaged files still hash-match the
+    candidate, and have the user re-trust before launching (0.12.0).
 - Running hooks writes `__pycache__` files into the installed bundle. A hash
   comparison after a run shows them as extra files; the source files must
   still match.
@@ -423,8 +428,10 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
   DVC and Snakemake both do (their caches); see `workflow-guide.md` for
   the settings. `codex sandbox -c 'sandbox_mode="workspace-write"' --
   <command>` reproduces such a failure without a model turn.
-- `codex exec --json` shows only the `wait` item for subagents, not
-  `spawn_agent`. Confirm subagent probes from `~/.codex/sessions/<date>/rollout-*.jsonl`.
+- `codex exec --json` showed only the `wait` item for subagents, not
+  `spawn_agent`, through 0.177.1; the 0.177.3 stream includes `spawn_agent`
+  (0.12.0 audit). Either way, confirm subagent probes from
+  `~/.codex/sessions/<date>/rollout-*.jsonl`.
 - **Nothing an accepted Stop says reaches the model on Codex.** Codex turns a
   Stop `systemMessage` into a warning on the hook's `hook/completed` event
   and never into context, and `codex exec` (0.177.1) prints it nowhere: not
@@ -957,11 +964,13 @@ Follow `docs/release-process.md`. Lessons from past releases:
   checkout. Delete any `.pytest_cache` left by earlier test runs in that clone.
   The gate is fail-fast and a flake costs a full rerun: check machine load
   (`uptime`) before starting, since subprocess timeouts under heavy load have
-  failed it. Some agent shells export `PYTHONDONTWRITEBYTECODE`, which made
-  the claim-check runner's stale-`.pyc` tests fail (pytest then writes no
-  assertion-rewrite bytecode); the gate's runner now drops it, since its
-  bytecode goes to a temporary prefix anyway. Run the tests by hand with it
-  unset too.
+  failed it. The claim-check runner's stale-`.pyc` tests need Python's
+  ordinary bytecode behaviour: they fail under `PYTHONDONTWRITEBYTECODE`
+  (which some agent shells export) and under `PYTHONPYCACHEPREFIX` (which
+  the gate sets for its other steps). The gate runs its pytest steps with
+  neither; run the tests by hand with both unset too. The bytecode those
+  steps leave in the candidate is gitignored `__pycache__/`, which the
+  clean-tree check does not count.
 - **Antigravity is a release host.** The gate needs a headless `agy`
   lifecycle audit, which the releasing agent runs itself, and an Antigravity
   App audit, which the maintainer drives once per release (or a recorded

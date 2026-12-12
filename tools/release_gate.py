@@ -80,17 +80,40 @@ class GateFailure(Exception):
 _BYTECODE_PREFIX = tempfile.mkdtemp(prefix="mycelium-release-gate-pycache-")
 
 
-def default_runner(command: list[str], cwd: Path) -> subprocess.CompletedProcess:
-    # Compilation byproducts must never land inside the candidate the gate
-    # certifies immutable: redirect all bytecode to a temp cache prefix.
-    env = dict(os.environ, PYTHONPYCACHEPREFIX=_BYTECODE_PREFIX)
-    # Bytecode now lands outside the candidate, so writing it is safe, and
-    # some tests need it: the claim-check runner's stale-.pyc tests fail when
-    # an agent shell exports PYTHONDONTWRITEBYTECODE, since pytest then
-    # writes no assertion-rewrite bytecode.
+def _runs_pytest(command: list[str]) -> bool:
+    return any(
+        command[i:i + 2] == ["-m", "pytest"] for i in range(len(command) - 1)
+    )
+
+
+def command_env(command: list[str]) -> dict[str, str]:
+    """The environment a gate command runs in.
+
+    Python bytecode is redirected to a temporary cache prefix, so compiling
+    leaves no files in the candidate. The test suites are the exception: some
+    tests need Python's ordinary bytecode behaviour (the claim-check runner's
+    stale-.pyc tests look for pytest's assertion-rewrite .pyc next to their
+    test files, in their own temporary directories), and they inherit this
+    environment, so pytest runs get neither the prefix nor
+    PYTHONDONTWRITEBYTECODE, which some agent shells export. The bytecode
+    they write in the candidate is gitignored `__pycache__/`, which the clean
+    and immutability checks do not count and the installed-artifact
+    comparison exempts. Hook tests already wrote it there: they start
+    Python with a stripped environment that never had the prefix.
+    """
+    env = dict(os.environ)
     env.pop("PYTHONDONTWRITEBYTECODE", None)
+    if _runs_pytest(command):
+        env.pop("PYTHONPYCACHEPREFIX", None)
+    else:
+        env["PYTHONPYCACHEPREFIX"] = _BYTECODE_PREFIX
+    return env
+
+
+def default_runner(command: list[str], cwd: Path) -> subprocess.CompletedProcess:
     return subprocess.run(
-        command, cwd=cwd, capture_output=True, text=True, check=False, env=env
+        command, cwd=cwd, capture_output=True, text=True, check=False,
+        env=command_env(command),
     )
 
 
