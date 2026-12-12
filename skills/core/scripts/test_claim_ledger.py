@@ -6947,3 +6947,111 @@ def test_structured_json_review_sidecar_codex_hardening_invariants(tmp_path: Pat
     assert ledger8.get_claim("C2").cleared_hash is not None
     assert res_hl1["review_hash"] in ledger8.ingested_reviews
     assert ledger8.last_full_review_hash == snap8
+
+
+def test_claim_ledger_modular_architecture_is_acyclic_and_cli_bootstraps(tmp_path: Path) -> None:
+    """Verify the split claim-ledger modules form a strict DAG and CLI __main__ execution works."""
+    import ast
+    import subprocess
+    import sys
+
+    scripts_dir = Path(cl.__file__).resolve().parent
+    layers = [
+        "claim_model",
+        "claim_prose_anchors",
+        "claim_dag_eval",
+        "claim_review_ingest",
+        "claim_ledger",
+    ]
+    rank = {name: i for i, name in enumerate(layers)}
+
+    for name in layers:
+        src_path = scripts_dir / f"{name}.py"
+        text = src_path.read_text(encoding="utf-8")
+        if name != "claim_ledger":
+            assert not text.startswith("#!"), f"library module {name}.py must not have a shebang"
+        tree = ast.parse(text, filename=str(src_path))
+        for node in ast.walk(tree):
+            imported: list[str] = []
+            if isinstance(node, ast.Import):
+                imported = [a.name.split(".")[0] for a in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported = [node.module.split(".")[0]]
+            for target in imported:
+                if target in rank:
+                    assert rank[target] < rank[name], (
+                        f"cyclic or inverted layer dependency: {name} imports {target}"
+                    )
+
+    # Execute claim_ledger.py directly as __main__ from an unrelated cwd.
+    repo, ledger = _basic_repo(tmp_path / "cli_boot")
+    cl.save_ledger(ledger, repo / ".living" / "claims.json", repo)
+    unrelated_cwd = tmp_path / "elsewhere"
+    unrelated_cwd.mkdir()
+    proc = subprocess.run(
+        [sys.executable, str(scripts_dir / "claim_ledger.py"), "check", "--repo", str(repo), "--json"],
+        cwd=str(unrelated_cwd),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode in (0, 1), proc.stderr
+    payload = json.loads(proc.stdout)
+    assert payload["analysis"] == "demo"
+    assert payload["topo_order"] == ["C1", "C2", "C3"]
+
+    # Runtime acyclicity: using claim_model.ClaimLedger.from_dict({}) in a fresh interpreter must
+    # NOT transitively import claim_ledger, claim_prose_anchors, claim_dag_eval, or claim_review_ingest.
+    iso = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                f"import sys; sys.path.insert(0, {str(scripts_dir)!r}); "
+                "import claim_model; claim_model.ClaimLedger.from_dict({}); "
+                "bad = [m for m in ('claim_ledger','claim_prose_anchors','claim_dag_eval','claim_review_ingest') if m in sys.modules]; "
+                "assert not bad, bad"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert iso.returncode == 0, iso.stdout + iso.stderr
+
+    # Facade monkeypatch forwarding: patching atomic_write_text, _sha256_file, and compute_claim_hash
+    # on claim_ledger intercepts save_ledger, _hash_or_unreadable, and evaluate_ledger cleanly.
+    target_json = repo / ".living" / "mocked.json"
+    with patch.object(cl, "atomic_write_text") as mock_write:
+        cl.save_ledger(cl.ClaimLedger(), target_json, repo)
+    assert mock_write.call_count == 1
+    assert not target_json.exists()
+
+    with patch.object(cl, "_sha256_file", return_value="sha256:" + "f" * 64) as mock_sha:
+        dig = cl._hash_or_unreadable(repo / "analysis" / "demo" / "01_cov.py", "01_cov.py", None, [])
+    assert dig == "sha256:" + "f" * 64 and mock_sha.call_count == 1
+
+    orig_cch = cl.compute_claim_hash
+    cch_calls = 0
+
+    def _counting_cch(*args, **kwargs):
+        nonlocal cch_calls
+        cch_calls += 1
+        return orig_cch(*args, **kwargs)
+
+    with patch.object(cl, "compute_claim_hash", side_effect=_counting_cch):
+        cl.evaluate_ledger(ledger, repo)
+    assert cch_calls == len(ledger.claims)
+
+    # Check-runner pytest-config hashing (conftest.py) also honors cl._sha256_file patches.
+    chk_repo = tmp_path / "chk_patch"
+    _write(chk_repo / "conftest.py", "def pytest_configure(config): pass\n")
+    _write(chk_repo / "test_one.py", "def test_ok(): assert True\n")
+    chk_claim = cl.Claim(id="C1", title="Check", checks=["test_one.py"])
+    chk_ledger = cl.ClaimLedger(claims=[chk_claim])
+    with patch.object(cl, "_sha256_file", return_value="sha256:" + "e" * 64) as mock_chk_sha:
+        cl.compute_claim_hash(
+            chk_claim, chk_ledger, chk_repo, upstream_states={}, upstream_hashes={}
+        )
+    hashed_names = [call.args[0].name for call in mock_chk_sha.call_args_list]
+    assert "test_one.py" in hashed_names and "conftest.py" in hashed_names, hashed_names
