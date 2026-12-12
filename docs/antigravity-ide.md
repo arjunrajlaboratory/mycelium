@@ -480,6 +480,16 @@ is not shown when the turn ends. The note instead reaches the agent at the
 next user turn's `PreInvocation` (the SessionStart context, which asks the
 agent to tell the user), and stays in the finalized session log.
 
+The auto-lint Stop summary (`MYCELIUM AUTO-LINT SUMMARY: ...`, which Claude
+Code shows when a turn ends) takes the same route, but the adapter carries it
+itself: an accepted Stop queues it in the conversation's `native-state.json`
+(`stop_notices`, keyed `<conversation>-turn-<n>-lint`, the newest four), and
+every `PreInvocation` injects it, asking the agent to tell the user, until the
+host's transcript records the injection. Queuing waits at most one second for
+the conversation lock, inside the shared Stop budget, and a notice that cannot
+be queued is dropped without changing the Stop. With several workspace roots,
+each summary and each edit-time advisory header names its root.
+
 Known limit: the pending note is acknowledged too early on Antigravity. The
 shared SessionStart hook removes it once its output is written, and here that
 output goes to the adapter's `run_hook()` pipe, not to the host. If the
