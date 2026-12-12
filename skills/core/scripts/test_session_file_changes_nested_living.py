@@ -601,13 +601,16 @@ def test_a_capped_folder_holding_an_accepted_notes_folder_is_seen(
     assert _collect_scoped(repo, baseline, ("sub",)) == ["oldproj/.living/"]
 
 
-def test_a_notes_folder_in_another_spelling_counts_in_scope():
+def test_a_notes_folder_in_another_spelling_is_seen_outside_the_scope():
     # On a case-insensitive volume Git may track the notes folder as
     # ``.Living``; a notes-only turn there must still move the baseline.
-    assert sfc._in_scope(".Living/learnings.md", ("sub",))
-    assert sfc._in_scope("other/.LIVING/decisions.md", ("sub",))
-    assert not sfc._in_scope("other/.Living", ("sub",))
-    assert not sfc._in_scope("other/x.py", ("sub",))
+    assert sfc._seen(".Living/learnings.md", ("sub",))
+    assert sfc._seen("other/.LIVING/decisions.md", ("sub",))
+    assert not sfc._seen("other/.Living", ("sub",))
+    assert not sfc._seen("other/x.py", ("sub",))
+    # Being notes does not put a path in the scope: the other end of a move
+    # is judged by where it lies.
+    assert not sfc._in_scope("other/.living/decisions.md", ("sub",))
 
 
 def _touch_later(path: Path, text: str) -> None:
@@ -619,9 +622,9 @@ def _touch_later(path: Path, text: str) -> None:
 def test_notes_never_crowd_project_files_out_of_a_capped_fingerprint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The fingerprint samples a capped folder's smallest paths; ``.living/``
-    # sorts first, so notes alone could fill the sample and hide every
-    # project file. Notes get their own sample.
+    # ``.living/`` sorts first, so when the fingerprint sampled a capped
+    # folder's smallest paths, notes alone could fill the sample and hide
+    # every project file. Notes and project files are fingerprinted apart.
     monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "3")
     repo = _repo(tmp_path)
     lab = repo / "lab"
@@ -653,3 +656,218 @@ def test_a_notes_only_change_in_a_capped_folder_is_reported_as_notes(
     assert _collect(repo, baseline) == ["lab/.living/"]
     _touch_later(lab / "f0.txt", "yy\n")
     assert _collect(repo, baseline) == ["lab/"]
+
+
+def test_a_note_edited_anywhere_in_a_capped_notes_folder_is_seen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The last of many untracked findings was outside the old sample: its
+    # edit was unseen, the carried baseline kept the older note fingerprint,
+    # and a later tracked edit was accepted on the strength of that note.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    repo = _repo(tmp_path)
+    (repo / "sub" / "work.py").write_text("x = 1\n")
+    _git(repo, "add", "sub/work.py")
+    _git(repo, "commit", "-q", "-m", "work")
+    findings = repo / "sub" / ".living" / "findings"
+    findings.mkdir()
+    for idx in range(11):
+        (findings / f"{idx:03d}.md").write_text("# finding\n")
+    baseline = sfc.build_snapshot(repo, [str(repo / "sub")])
+    assert "sub/.living/findings/" in baseline["overflow_dirs"]
+    assert _collect(repo, baseline) == []
+    (findings / "010.md").write_text("# finding, revised\n")
+    seen = _collect(repo, baseline)
+    # Seen, and as notes: every reported path lies inside the notes folder.
+    assert seen and all(path.startswith("sub/.living/") for path in seen)
+    # The turn's next baseline holds the note edit, so it cannot stand in for
+    # notes on a later turn's tracked edit.
+    carried = sfc.build_snapshot(repo, [str(repo / "sub")])
+    (repo / "sub" / "work.py").write_text("x = 20\n")
+    assert _collect(repo, carried) == ["sub/work.py"]
+
+
+def test_a_project_file_past_the_cap_beside_notes_is_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Notes and project files keep separate fingerprints, each over every
+    # listed path: a notes edit past the cap is notes, a project one is work.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "3")
+    repo = _repo(tmp_path)
+    lab = repo / "lab"
+    _notes(lab)
+    (lab / ".living" / "log").mkdir()
+    for idx in range(8):
+        (lab / ".living" / "log" / f"{idx}.md").write_text("n\n")
+        (lab / f"f{idx}.txt").write_text("x\n")
+    baseline = sfc.build_snapshot(repo, [str(repo)])
+    assert "lab/" in baseline["overflow_dirs"]
+    assert _collect(repo, baseline) == []
+    (lab / ".living" / "log" / "7.md").write_text("n, revised\n")
+    assert _collect(repo, baseline) == ["lab/.living/"]
+    (lab / "f7.txt").write_text("yy\n")
+    assert _collect(repo, baseline) == ["lab/"]
+
+
+def _capped_projects(repo: Path) -> tuple[Path, Path]:
+    """An untracked, capped ``projects/`` holding two subprojects with notes."""
+    lab, other = repo / "projects" / "lab", repo / "projects" / "other"
+    _notes(lab)
+    _notes(other)
+    for idx in range(11):
+        (lab / f"{idx}.py").write_text("x = 1\n")
+    return lab, other
+
+
+def test_notes_in_a_capped_ancestor_are_reported_under_their_own_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A session in untracked ``projects/lab`` changed only its own notes.
+    # The capped folder is ``projects/``, and the change was reported as
+    # ``projects/.living/``: a folder that does not exist and is not the
+    # session's, so the turn counted as someone else's notes and a later
+    # project edit was accepted on the stale baseline.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    repo = _repo(tmp_path)
+    lab, other = _capped_projects(repo)
+    baseline = sfc.build_snapshot(repo, [str(lab)])
+    assert list(baseline["overflow_dirs"]) == ["projects/"]
+    scope = sfc._deepest(baseline["nested_living_roots"])
+    assert scope == ("projects/lab",)
+
+    _append(lab / ".living" / "learnings.md")
+    changes = sfc.collect_session_changes(repo, baseline, scope_roots=scope)
+    assert (changes.work, changes.notes, changes.other_notes) == (
+        [], ["projects/lab/.living/"], [])
+
+    # The reverse: a sibling's notes never earn this session's credit.
+    baseline = sfc.build_snapshot(repo, [str(lab)])
+    _append(other / ".living" / "learnings.md")
+    changes = sfc.collect_session_changes(repo, baseline, scope_roots=scope)
+    assert (changes.work, changes.notes, changes.other_notes) == (
+        [], [], ["projects/other/.living/"])
+
+    # Both at once, and a notes folder that appears, are each named.
+    _append(lab / ".living" / "decisions.md")
+    _notes(repo / "projects" / "third")
+    changes = sfc.collect_session_changes(repo, baseline, scope_roots=scope)
+    assert changes.work == [] and changes.notes == ["projects/lab/.living/"]
+    assert changes.other_notes == ["projects/other/.living/", "projects/third/.living/"]
+
+    # A project file beside them is work, whatever the notes did.
+    (lab / "0.py").write_text("x = 20\n")
+    assert sfc.collect_session_changes(repo, baseline, scope_roots=scope).work == ["projects/"]
+
+
+def test_an_accepted_capped_root_gets_no_credit_for_a_notes_folder_below_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # ``projects`` keeps notes of its own and the session started there. A
+    # note written in ``projects/lab/.living`` is not its reflection.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    repo = _repo(tmp_path)
+    lab, _ = _capped_projects(repo)
+    _notes(repo / "projects")
+    baseline = sfc.build_snapshot(repo, [str(repo / "projects")])
+    assert list(baseline["overflow_dirs"]) == ["projects/"]
+    _append(lab / ".living" / "learnings.md")
+    assert _collect(repo, baseline) == ["projects/lab/.living/"]
+    _append(repo / "projects" / ".living" / "learnings.md")
+    assert _collect(repo, baseline) == ["projects/.living/", "projects/lab/.living/"]
+
+
+def test_notes_folders_past_the_per_folder_limit_stay_notes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Only so many notes folders are fingerprinted one by one. The further
+    # ones share one notes digest, apart from project files: a change there
+    # is notes of some folder under the capped one (owner unknown, so never
+    # credited to a subproject session), and never work.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    monkeypatch.setattr(sfc, "_NOTES_FOLDERS_PER_DIR", 1)
+    repo = _repo(tmp_path)
+    lab, other = _capped_projects(repo)
+    baseline = sfc.build_snapshot(repo, [str(lab)])
+    summary = baseline["overflow_dirs"]["projects/"]["summary"]
+    assert list(summary["notes"]) == ["projects/lab/.living"]
+    assert summary["notes_more"]["projects/*/.living"][0] == 3
+    scope = sfc._deepest(baseline["nested_living_roots"])
+    _append(other / ".living" / "learnings.md")
+    changes = sfc.collect_session_changes(repo, baseline, scope_roots=scope)
+    assert (changes.work, changes.notes, changes.other_notes) == (
+        [], [], ["projects/*/.living/"])
+    # Project work beside it is still work.
+    (lab / "0.py").write_text("x = 20\n")
+    assert sfc.collect_session_changes(repo, baseline, scope_roots=scope).work == ["projects/"]
+
+
+def _labs(repo: Path, names: list[str]) -> None:
+    for name in names:
+        notes = repo / "projects" / name / ".living"
+        notes.mkdir(parents=True)
+        (notes / "learnings.md").write_text("# L\n")
+        (repo / "projects" / name / "run.py").write_text("x = 1\n")
+
+
+def test_a_notes_folder_pushed_past_the_per_folder_limit_gets_no_credit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Another folder's arrival reorders which notes folders are tracked one
+    # by one; the displaced folder changed nothing.
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "5")
+    monkeypatch.setattr(sfc, "_NOTES_FOLDERS_PER_DIR", 2)
+    repo = _repo(tmp_path)
+    _labs(repo, ["lab1", "lab2", "lab3"])
+    baseline = sfc.build_snapshot(repo, [str(repo / "projects" / "lab2")])
+    assert list(baseline["overflow_dirs"]["projects/"]["summary"]["notes"]) == [
+        "projects/lab1/.living", "projects/lab2/.living"]
+    scope = sfc._deepest(baseline["nested_living_roots"])
+    notes = repo / "projects" / "lab0" / ".living"
+    notes.mkdir(parents=True)
+    (notes / "learnings.md").write_text("# L\n")
+
+    changes = sfc.collect_session_changes(repo, baseline, scope_roots=scope)
+    assert (changes.work, changes.notes, changes.other_notes) == (
+        [], [], ["projects/*/.living/"])
+
+
+def test_a_real_folder_named_like_the_overflow_label_gets_no_credit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "5")
+    monkeypatch.setattr(sfc, "_NOTES_FOLDERS_PER_DIR", 1)
+    repo = _repo(tmp_path)
+    _labs(repo, ["*", "lab1", "lab2"])
+    baseline = sfc.build_snapshot(repo, [str(repo / "projects" / "*")])
+    scope = sfc._deepest(baseline["nested_living_roots"])
+    assert scope == ("projects/*",)
+    _append(repo / "projects" / "lab2" / ".living" / "learnings.md")
+
+    changes = sfc.collect_session_changes(repo, baseline, scope_roots=scope)
+    assert (changes.work, changes.notes, changes.other_notes) == (
+        [], [], ["projects/*/.living/"])
+    # Its own notes, tracked by name, are still its own.
+    baseline = sfc.build_snapshot(repo, [str(repo / "projects" / "*")])
+    _append(repo / "projects" / "*" / ".living" / "learnings.md")
+    changes = sfc.collect_session_changes(repo, baseline, scope_roots=scope)
+    assert changes.notes == ["projects/*/.living/"]
+
+
+def test_a_note_in_the_last_of_257_subprojects_is_never_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "10")
+    repo = _repo(tmp_path)
+    for idx in range(257):
+        notes = repo / "projects" / f"p{idx:03d}" / ".living"
+        notes.mkdir(parents=True)
+        (notes / "learnings.md").write_text("# L\n")
+    baseline = sfc.build_snapshot(repo, [str(repo)])
+    assert list(baseline["overflow_dirs"]) == ["projects/"]
+    assert _collect(repo, baseline) == []
+    _append(repo / "projects" / "p256" / ".living" / "learnings.md")
+    changes = sfc.collect_session_changes(repo, baseline)
+    assert changes.work == [] and changes.all_paths() == ["projects/*/.living/"]
+    _append(repo / "projects" / "p000" / ".living" / "learnings.md")
+    assert sfc.collect_session_changes(repo, baseline).all_paths() == [
+        "projects/*/.living/", "projects/p000/.living/"]

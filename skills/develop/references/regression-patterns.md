@@ -16,7 +16,7 @@ pattern is added without a family.
 - **A. Imitated grammar**: 5, 13, 15, 18, 21, 26, 29, 33, 36, 41, 43.
   Code predicts what a shell, interpreter, runner, or markup parser will do,
   and each divergence becomes a bug.
-- **B. Unproven pass**: 8, 16, 37, 39, 40, 45, 52, 54, 55.
+- **B. Unproven pass**: 8, 16, 37, 39, 40, 45, 52, 54, 55, 58, 59.
   Missing, partial, stale, or unreadable evidence is counted as success, or a
   failure goes silent.
 - **C. Path identity**: 14, 17, 24, 25, 50, 51.
@@ -25,7 +25,7 @@ pattern is added without a family.
 - **D. State ordering**: 2, 2a, 6, 7, 9, 12, 19, 28, 30, 32, 44, 49, 53.
   Durable state is published, cleaned, or claimed before the side effect it
   describes succeeds.
-- **E. Drifted copies**: 3, 20, 22, 31, 38, 47, 48.
+- **E. Drifted copies**: 3, 20, 22, 31, 38, 47, 48, 57.
   One rule, format, or contract lives in several places that stop agreeing.
 - **F. Host and platform**: 1, 4, 10, 11, 23, 34, 35, 46, 56.
   Behaviour differs between hosts, platforms, or the source and the installed
@@ -1486,3 +1486,169 @@ Put an `.Rprofile`, an `.Renviron`, a `.lintr` with an R expression, and a
 `scilintr/__main__.py` in the repository, each writing a marker, and assert
 that no marker is written. Assert that a relative launcher override still
 runs.
+
+## 57. Each component decides for itself what a changed path is
+
+**Failure:** Whether a changed path is notes, project work or runtime state
+was decided separately by the tree comparison (`session_file_changes.py`),
+two filters in Stop, the moved-checkout handover in the hook library, the
+edit tracker (in shell and again in Python), and the Antigravity adapter.
+The copies drifted. Stop's filters knew only lowercase `.living/` while the
+comparison accepted any spelling, so notes tracked as `.Living` were work to
+one and notes to the other. The edit tracker read `.Living/learnings.md` as
+a project edit, so every note restarted the work cycle and reset Stop's
+count of repeated blocks, and Stop blocked without end. A staged move from
+the project into a notes folder reached the filters only as its new path, so
+the deletion on the project side was lost. A scope test that also answered
+"is this notes?" pulled the other end of a move out of a sibling's notes
+into the session's scope. Every notes folder passed the scope, so an idle
+session was credited with a sibling session's notes. Each was patched at one
+site, and the next review found the same rule at another.
+
+**Invariant:** One function answers "what is this path": `classify` in
+`skills/core/scripts/path_class.py` (runtime, notes or project; folder
+components only; `.living` in any letter case). The comparison reports
+changes already labelled (`collect --classes`: `work`, `notes`,
+`other-notes`), and shell hooks read the labels through
+`mycelium_changes_of` or `mycelium_classify_paths`. No hook that accounts
+for a session's changes may match these folder names itself. "Where is the
+path" (the session's scope) and "what is the path" are separate questions:
+a function that answers one must not answer the other. A move is judged by
+both ends, each for what it is. Notes count toward a session only where
+its Stop would read them as reflection; any other notes change is reported
+only so the baseline can move past it.
+
+Three further rules follow from the same separation, each found by review
+after the classifier existed:
+
+- *What counts for the session* and *whether the baseline is still the tree*
+  are separate answers. Stop derived the second from the first (its file
+  count), so after a turn in which only a sibling's files changed it carried
+  a stale baseline, and a later turn was charged for the sibling's work or
+  excused for its own. The comparison returns `baseline_stale` on its own
+  (`baseline<TAB>stale`), and it is set by any difference, also outside the
+  session's scope.
+- The labels must survive the transport. Labelled lines split on newlines
+  turned a file named `$'\nhello.py'` into an unlabelled line that every
+  reader skipped. One path is one line (`path_class.encode_line`).
+- git records a move at its new path only. The old path has to be compared
+  on its own, between the two snapshots (gone or in place), not read off
+  whichever entry happens to sit at the new path.
+
+A later review showed the comparison itself still answered four questions
+in one loop: which path is this, what does git say of it, whose is it, and
+is the baseline still the tree. Each mix produced a false answer. A check
+for "deleted in either status column" hid new content staged at a moved
+file's old path (`MD`). A path that was no part of the session was dropped
+before it could mark the baseline stale. A committed move was read as its
+old path coming back. The comparison now runs in order: `_worktree_delta`
+compares the two snapshots path by path, with every rename record split
+into the deletion and addition it stands for (`_unpaired`) and nothing known
+about scope or classes; everything that differs makes the baseline stale;
+only then is each path attributed. When a rule needs a fact from an earlier
+step, add it to that step's result. Do not test it again further down.
+
+**Regression evidence:** Run the classifier's corpus
+(`testdata/corpora/path_class.classify.jsonl`) through every remaining fast
+copy of the rule (the byte filters of the untracked listing). A test scans
+the accounting hooks for folder patterns of their own. At the hook level:
+a staged move into notes still blocks; a move out of a sibling's notes does
+not block a scoped session; an idle scoped session beside a sibling's notes
+edit leaves no log, registry row or handoff; and on a case-insensitive
+volume with root notes tracked as `.Living`, a note written through the
+edit tool satisfies Stop on the first try. After an idle scoped Stop beside
+a sibling's change, read the carried baseline and assert the change is in
+it; a second Stop refreshes the baseline by another route and hides the
+defect. Create files named with a newline, a tab and a backslash.
+
+## 58. A bounded sample is treated as proof of equality
+
+**Failure:** To keep Stop fast, a capped untracked folder (more files than
+`MYCELIUM_UNTRACKED_DIR_FILE_CAP`) was fingerprinted from the metadata of
+only its first-sorted `dir_cap` paths, plus a count and a sum of every name.
+Equal fingerprints were then read as "nothing in the folder changed". An
+overwrite of any file outside the sample moved none of the three, so Stop
+accepted the turn: the last of 501 numbered files; any numbered file once a
+`.claude` link sorted ahead of them and pushed it out; the last of many
+untracked notes, whose missed edit left an older note fingerprint standing
+in for a later turn's work. Each review round moved the sample (notes
+sampled apart, names summed) and the next round found the next file outside
+it.
+
+**Invariant:** A comparison may answer "unchanged" only when its evidence
+covers everything it speaks for. When full coverage costs too much, bound
+the work with a deadline, not with a sample, and give the bounded-out case
+its own answer (`unknown`) with a stated, weaker comparison. Never let a
+partial fingerprint compare equal as if it were whole. To cover a large set
+in constant memory, fold each element into an order-independent digest (a
+modular sum of per-element hashes) as the listing streams. Before choosing
+whether `unknown` means changed, check which way it fails for a large stable
+input: here counting it as changed would block every turn, so it compares
+the folder's own metadata instead, and the documentation says what that
+misses.
+
+**Regression evidence:** For a folder just past the cap, overwrite in place
+(changing its size, so no timestamp is relied on) the first, a middle, the last-inside-the-cap
+and the first-past-the-cap file, and assert each is reported. Repeat with an
+entry that sorts first and pushes a file past the cap, with notes and
+project files past the cap separately (notes reported as notes, project
+files as work), and for loose untracked files of a tracked folder. Assert
+that a deadline hit during the per-file reads gives `unknown`, reads no
+further file, and reports no change on an untouched folder. Time the
+fingerprint on 5,000 and 50,000 files before and after.
+
+The same rule covers what the fingerprint is allowed to say about its parts.
+A whole batch marked `unknown` because one folder ran out of time threw away
+complete evidence for the others, and one notes digest for a capped folder
+could say "notes changed" but not whose: the change was reported under the
+capped folder (`projects/.living/`) when it happened in
+`projects/lab/.living/`, so it was credited to the wrong owner. Keep evidence
+at the grain the decision needs (per folder, per notes folder), and make a
+deadline real: check it before each read and before publishing, and run reads
+that can stall where the caller can stop waiting for them.
+Apply one completion rule to every consumer of the same listing: the recount
+and the fingerprint both read a sorted git listing, and each needs "this
+directory was finished before time ran out" (`_ListingProgress`). And a
+memory bound may merge evidence only with evidence of the same kind: notes
+folders past the per-folder limit share a notes digest, never the project
+digest, or a note becomes work at the boundary.
+
+## 59. The file on disk is read as proof of what git staged or committed
+
+**Failure:** Stop excused a path whose git status moved when the file on disk
+still held the baseline's bytes ("committed or staged as it was"). But the
+index and the commits are separate stores: new code staged and then undone
+on disk, new code committed at a moved file's old path and then deleted, or
+other content committed with the file put back all left the disk "as it
+was", so Stop accepted them. The first repair read each staged or committed
+object with two `git cat-file` processes per file. It fixed the false
+accepts and introduced new defects nobody had tested: seven seconds for a
+hundred staged files, unstaging and CRLF normalization reported as work, an
+executable bit ignored, committed work dropped when Stop runs with no
+baseline at all, and excused changes leaving a stale baseline.
+
+**Rule:** Judge each store by its own evidence. A snapshot records the
+index entry (`"<mode> <object id>"`, from `git status --porcelain=v2`) of
+every changed path; staged or committed content is excused only when it is
+that entry, or what staging the baseline's file would write (`git
+hash-object --stdin-paths`, one process for all paths, filters included),
+with the mode compared against git's own entry or the baseline file's. Names
+go to git's line input C-quoted (it unquotes a leading `"`), under a time
+limit, with each file's identity checked again after git read it; symlinks
+are hashed from their target. Hash only what the recorded entries cannot
+already prove. Commits are judged one by one, never by the final HEAD, and
+by the same replay that decides which commits are the session's (one
+definition, used for both the path list and the evidence): every entry a
+content-producing HEAD transition gave the path, each against the HEAD just
+before it (so an amend shows what it changed, a temporary branch counts and a
+checkout gives nothing), must be the baseline's — staged then, in HEAD then, or what staging
+its file writes — and a deletion only where the index or the disk held no
+file. Never bound the session by a timestamp: `--since` includes the
+baseline's own second.
+Anything excused still makes the baseline stale.
+
+**Regression evidence:** Besides a red test for each case fixed, test the
+neighbours the same change can break, and run the full ladder before asking
+for review: no baseline at all; unstaging; a line-ending rule; an exec bit;
+a copy with `status.renames=copies`; and a count of git processes for a
+hundred staged files, asserted as a bound rather than timed.

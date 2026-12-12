@@ -9,6 +9,85 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **One rule now decides whether a changed file is notes, project work or
+  runtime state.** Stop, the edit tracker, the handover between checkouts and
+  the Antigravity adapters each had their own pattern for this, and they
+  disagreed. They now all ask `skills/core/scripts/path_class.py`: a path
+  inside `.mycelium/`, `.claude/` or `.codex/` is runtime state; otherwise a
+  path inside a folder named `.living` in any letter case is notes; everything
+  else is project work (a file that is merely named `.living` included). This
+  fixes:
+  - On a case-insensitive volume whose root notes folder is tracked as
+    `.Living`, a note written with an edit tool was counted as project work.
+    Each note then restarted the work cycle and reset the count of repeated
+    blocks, so Stop kept blocking however many notes were written. The same
+    notes are now recognized when one patch changes a project file and its
+    note together.
+  - A staged move from the project into a notes folder
+    (`git mv analysis-plan.md sub/.living/analysis-plan.md`) was accepted
+    without a reflection, because only the new path was looked at. The old
+    path now counts as a deleted project file.
+  - A session scoped to one subproject was blocked by a move out of another
+    subproject's notes (`git mv other/.living/decisions.md
+    other/decisions.md`), which is not its work.
+  - An idle session in one subproject was credited with a notes edit that
+    another session made in a sibling subproject: it got a session log, a
+    registry row and a handoff for work it did not do. Notes now count toward
+    a session only where its Stop reads them as reflection (the repository
+    root's notes, the notes folders on the session's path, and notes inside
+    its scope); a session with no scope still counts every notes folder, as
+    before. Any other notes change only moves the next turn's baseline.
+  - A file created by a shell command with a line break in its name was
+    accepted without a reflection.
+  - A file under `.living/findings/` that sits in a host's runtime folder
+    (`.living/findings/.codex/local.json`) counted as the reflection for a
+    project edit. It no longer does.
+  - Moving a tracked file over an untracked copy with the same content
+    (`git mv -f`) was accepted without a reflection, and so was undoing a
+    move into notes that had been staged before the session. A move staged
+    before the session and then moved on again was charged a second time.
+    The old path of a move is now compared on its own between the session's
+    start and now.
+  - After a turn in which only another session's files changed, Stop kept the
+    old baseline for the next turn, so those changes could later be charged
+    to this session, or hide its own. Stop now takes a fresh baseline
+    whenever the comparison saw any difference, whoever made it.
+  - New content staged at the old path of a file moved before the session,
+    with the working copy then removed (`MD`), was accepted without a
+    reflection.
+  - Committing a move that was staged before the session, with no other
+    change, was reported as new work at the old path.
+  - After another session edited or moved on a file whose move was staged
+    before this session started, Stop kept the old baseline.
+  - After an upgrade, a baseline that listed a runtime file under
+    `.living/findings/` made the next Stop see a note update that never
+    happened.
+  - A file with a line break in its name, created with an edit tool and
+    deleted again before Stop, left no activity record.
+  - With an untracked `.living/log/` holding more files than the per-folder
+    cap, another session's new log gave an idle session a log and registry
+    row of its own.
+  - An idle Stop that needed a fresh baseline took the snapshot twice.
+  - Stop judged staged and committed content by the file on disk. New code
+    staged at a moved file and then undone on disk, or committed at a moved
+    file's old path and then deleted, was accepted without a reflection, and
+    so was committing other content and putting the file back. Snapshots now
+    record the object the index holds for each changed path (`git status
+    --porcelain=v2`), and staged or committed content counts as no change
+    only when it is what was staged before the session or the bytes the
+    file held then. Each commit the session made, on any branch, is checked
+    on its own, so content committed and then reverted, left on another
+    branch, or applied with `git am`, still counts; without a reflog to
+    replay, committed content at a path whose staged entry was recorded
+    always counts. A re-stage that keeps the same status letters is now
+    seen too. Baselines written before this release are judged as before.
+  - The read tracker logs a read of notes in any spelling of the folder, and
+    a read by a relative path from inside a notes folder.
+  `session_file_changes.py collect` keeps its output; the new `--classes`
+  flag prefixes each path with `work`, `notes` or `other-notes`, writes a
+  line break or backslash in a name as `\n`, `\r` or `\\`, and ends with
+  `baseline` and `stale` when anything differs from the baseline. In its
+  plain output a staged move into notes now lists the old path too.
 - **A session in a subproject no longer answers for the rest of the
   repository.** When a session starts inside a folder that keeps its own
   `.living/` (one project in a repository that holds several), Stop now counts
@@ -31,15 +110,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   trade-off: while the scope holds, a subproject session's shell writes
   outside its folder (`../shared_data/`, a root-level `lib/`) are not counted;
   edits made with the host's edit tools still are.
+- **An edit anywhere in a large untracked folder is seen by Stop.** A folder
+  holding more untracked files than `MYCELIUM_UNTRACKED_DIR_FILE_CAP` (500 by
+  default) is recorded as one entry with a fingerprint. That fingerprint
+  covered the metadata of only the 500 first-sorted paths, so overwriting any
+  later file in place (the last of 501 numbered files, or the last of many
+  untracked notes under `.living/findings/`) went unseen: Stop accepted the
+  turn, and a note edit that was missed left an older note standing in for a
+  later turn's work. The fingerprint now covers the name and metadata of
+  every path git lists in the folder, read as the listing streams and folded
+  into a fixed-size digest; loose untracked files of a tracked folder past
+  the cap are covered the same way. Measured on a loaded machine: about 0.2 s
+  for 5,000 files and 0.4 to 0.5 s for 50,000 (0.1 to 0.2 s before). The
+  listing and the reads share the existing 2 s limit
+  (`MYCELIUM_UNTRACKED_EXPANDED_RECOUNT_TIMEOUT_MS`). A folder too large to
+  finish in that time keeps the earlier fallback, the folder's own metadata,
+  which sees files added or removed directly in it but not an edit made in
+  place; it is not counted as changed, because Stop would then block every
+  turn on a folder nothing touched. When several such folders are read in
+  one batch and time runs out, the ones already read in full keep their
+  fingerprints; only the unfinished ones fall back. The limit also holds
+  against a single read that stalls (a dead network mount): the reads run in
+  a separate thread, at the cost of one thread start per batch, and the
+  check stops waiting at the limit. Notes inside such a folder are
+  fingerprinted per notes folder and a notes-only change is reported under
+  the folder it happened in (`projects/lab/.living/`), not under the capped
+  folder (`projects/.living/`), so a subproject's own notes count as its
+  notes and a sibling's do not. Past 256 notes folders in one such folder,
+  the further ones share one notes fingerprint, reported as
+  `<folder>/*/.living/`: still notes, never work, and credited to no
+  subproject, even one whose folder is literally named `*` (when that folder's
+own notes and a folder past the limit change in the same turn, neither is
+credited). A notes folder
+  that only moved into or out of the first 256 (another folder's arrival
+  reorders them) is not credited either. Loose files in several folders
+  share one time limit instead of one each, and a read error that comes in
+  after the limit counts as unknown rather than as a change. When Stop recounts the folders it had listed file by file and
+  the batch runs out of time, the folders already counted keep their
+  listing instead of all counting as grown. A file whose full path is longer than the
+  system's path limit (1,024 bytes on macOS) is read relative to the
+  repository instead of making the folder count as changed on every
+  comparison. The fingerprint format changed again, so a session already
+  running reports each such folder as changed once.
 - **Host and Mycelium runtime folders are never project changes.** Files under
   a `.mycelium/`, `.claude/` or `.codex/` folder at any depth (a subproject's
   own session state, host scratch files, local settings) no longer count
   toward Stop, tracked ones included (`.claude/settings.json`,
   `.claude/commands/`), as the edit-tool tracker already treated them, and
   they no longer move the fingerprint of a capped untracked folder. Notes in a
-  capped folder are fingerprinted apart from its project files, so they never
-  crowd project files out of the sample, and a change to notes alone is
-  reported as notes, never as work. A project file moved into one of these
+  capped folder are fingerprinted apart from its project files, and a change
+  to notes alone is reported as notes, never as work. A project file moved into one of these
   folders still counts by its old path, and a file or folder only named like
   one (`claude/`, `.claude-notes/`, a file named `.codex`) still counts. Based
   on the subproject half of #209. The capped-folder fingerprint changed

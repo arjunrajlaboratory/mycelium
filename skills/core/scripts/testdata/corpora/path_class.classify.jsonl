@@ -1,0 +1,34 @@
+{"args": [".living/learnings.md"], "expect": "notes", "note": "root notes"}
+{"args": ["sub/.living/decisions.md"], "expect": "notes", "note": "subproject notes"}
+{"args": [".Living/learnings.md"], "expect": "notes", "note": "review: root notes tracked as .Living on a case-insensitive volume"}
+{"args": ["other/.LIVING/findings/a.md"], "expect": "notes", "note": "any letter case"}
+{"args": ["sub/.Living/analysis-plan.md"], "expect": "notes", "note": "review: destination of a staged move into notes"}
+{"args": [".living/"], "expect": "notes", "note": "git lists an untracked notes folder with a trailing slash"}
+{"args": ["oldproj/.living/"], "expect": "notes", "note": "capped folder whose notes alone changed"}
+{"args": [".living"], "expect": "project", "note": "a file named .living is not notes"}
+{"args": ["other/.Living"], "expect": "project", "note": "review: a file named .Living is not notes"}
+{"args": ["x/.living"], "expect": "project", "note": "a file named .living below a folder"}
+{"args": ["analysis-plan.md"], "expect": "project", "note": "review: source of a staged move into notes"}
+{"args": ["other/decisions.md"], "expect": "project", "note": "review: destination of a move out of a sibling's notes"}
+{"args": ["sub/work.py"], "expect": "project", "note": "ordinary work"}
+{"args": ["living/learnings.md"], "expect": "project", "note": "no leading dot"}
+{"args": [".living.bak/learnings.md"], "expect": "project", "note": "a longer folder name"}
+{"args": ["x.living/learnings.md"], "expect": "project", "note": "a suffix match is not the folder"}
+{"args": [".livingroom/a.md"], "expect": "project", "note": "a prefix match is not the folder"}
+{"args": ["sub/.living /a.md"], "expect": "project", "note": "trailing space in the folder name"}
+{"args": [".mycelium/run/claude/s/x.tmp"], "expect": "runtime", "note": "Mycelium state"}
+{"args": [".claude/settings.local.json"], "expect": "runtime", "note": "host configuration"}
+{"args": [".codex/x"], "expect": "runtime", "note": "host configuration"}
+{"args": ["sub/.mycelium/sessions/s1/state.json"], "expect": "runtime", "note": "a subproject's own runtime folder"}
+{"args": ["sub/.claude/"], "expect": "runtime", "note": "git's entry for an untracked runtime folder"}
+{"args": [".codex"], "expect": "project", "note": "a file named .codex is project work"}
+{"args": ["sub/.claude"], "expect": "project", "note": "a file named .claude is project work"}
+{"args": [".Claude/x"], "expect": "project", "note": "runtime folder names are exact"}
+{"args": [".living/.claude/x"], "expect": "runtime", "note": "runtime wins inside notes"}
+{"args": [".claude/.living/learnings.md"], "expect": "runtime", "note": "notes inside a runtime folder are runtime"}
+{"args": ["sub/.living/.living/a.md"], "expect": "notes", "note": "nested notes folders"}
+{"args": ["node_modules/pkg/.living/a.md"], "expect": "notes", "note": "any depth"}
+{"args": [""], "expect": "project", "note": "empty path"}
+{"args": ["/"], "expect": "project", "note": "a bare slash"}
+{"args": ["caf\u00e9/.living/a.md"], "expect": "notes", "note": "non-ASCII owner"}
+{"args": [".L\u0130VING/a.md"], "expect": "project", "note": "dotted capital I does not casefold to i"}

@@ -1265,7 +1265,7 @@ mycelium__take_moved_from() {
       # reflected (mycelium-reminded.tmp).
       helper="${MYCELIUM_SESSION_CHANGES_HELPER:-$MYCELIUM__HOOKS_DIR/../scripts/session_file_changes.py}"
       start_ts=$(head -1 "$run/session-start-ts.tmp" 2>/dev/null || true)
-      collect_args=(collect --repo-root "$other" \
+      collect_args=(collect --classes --repo-root "$other" \
         --baseline "$run/session-file-baseline.json" \
         --exclude ".living/log/LOG_REGISTRY.md" --exclude-prefix ".living/log/" \
         --exclude ".living/INDEX.md")
@@ -1275,14 +1275,12 @@ mycelium__take_moved_from() {
         || ! changes=$(python3 "$helper" "${collect_args[@]}" 2>/dev/null); then
         carried="$other (could not compare with this session's baseline)"$'\n'
       else
+        # Project work only: notes are reflection, never work that owes
+        # one, as in Stop's own count.
         while IFS= read -r entry; do
-          # Notes (any .living/ folder, any spelling) are reflection, never
-          # work that owes one, as in Stop's own count.
-          case "$entry" in
-            ""|.[Ll][Ii][Vv][Ii][Nn][Gg]/*|*/.[Ll][Ii][Vv][Ii][Nn][Gg]/*) continue ;;
-          esac
+          [[ -n "$entry" ]] || continue
           carried="$carried$other/$entry"$'\n'
-        done <<<"$changes"
+        done < <(mycelium_changes_of work <<<"$changes")
       fi
       if [[ -f "$run/moved-checkout-changes.tmp" \
         && ! -L "$run/moved-checkout-changes.tmp" ]]; then
@@ -1460,6 +1458,37 @@ mycelium_emit_stop_block() {
   mycelium__fast_write "{\"decision\": \"block\", \"reason\": $escaped_reason}"$'\n'
 }
 
+# What a changed path is (project work, notes, runtime state) is decided in
+# scripts/path_class.py and nowhere else. Hooks read its answer through the
+# two helpers below and keep no folder pattern of their own.
+#
+# mycelium_changes_of LABEL...: from labelled lines on stdin (a label, a tab,
+# a path), print the paths whose label is one of LABEL. The lines come from
+# `session_file_changes.py collect --classes` (labels work, notes,
+# other-notes) or from mycelium_classify_paths (project, notes, runtime). A
+# line with no label is skipped.
+mycelium_changes_of() {
+  local line="" label="" want=""
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    label=${line%%$'\t'*}
+    [[ "$label" != "$line" ]] || continue
+    for want in "$@"; do
+      if [[ "$label" == "$want" ]]; then
+        printf '%s\n' "${line#*$'\t'}"
+        break
+      fi
+    done
+  done
+  return 0
+}
+
+# mycelium_classify_paths: label each repository-relative path on stdin (one
+# per line) as project, notes or runtime. Fails, printing nothing usable,
+# when the classifier cannot run; a caller must then not guess.
+mycelium_classify_paths() {
+  python3 -I "$MYCELIUM__HOOKS_DIR/../scripts/path_class.py"
+}
+
 mycelium_living_changed() {
   local repo_root="$1"
   local baseline_file="$2"
@@ -1481,31 +1510,13 @@ mycelium_living_changed() {
   fi
 
   # Rolling-upgrade fallback for sessions whose baseline predates content
-  # fingerprints. Nanosecond mtimes avoid the old same-second false negative,
-  # and every finding file is checked rather than only the directory mtime.
-  python3 - "$repo_root" "$reminder_ts" <<'PY' >/dev/null 2>&1
-import os
-import sys
-from pathlib import Path
-
-root = Path(sys.argv[1])
-try:
-    threshold_ns = int(sys.argv[2]) * 1_000_000_000
-except ValueError:
-    threshold_ns = 0
-living = root / ".living"
-paths = [living / name for name in ("learnings.md", "decisions.md", "conventions.md")]
-findings = living / "findings"
-if findings.is_dir() and not findings.is_symlink():
-    paths.extend(path for path in findings.rglob("*") if path.is_file())
-for path in paths:
-    try:
-        if path.stat().st_mtime_ns > threshold_ns:
-            raise SystemExit(0)
-    except OSError:
-        pass
-raise SystemExit(1)
-PY
+  # fingerprints: a reflection file modified since the reminder. The helper
+  # chooses the files, as it does for a fingerprinted baseline; without it
+  # nothing can be called reflection.
+  [[ -f "$helper" ]] || return 1
+  [[ "$reminder_ts" =~ ^[0-9]{1,18}$ ]] || reminder_ts=0
+  python3 "$helper" living-touched-since \
+    --repo-root "$repo_root" --since "$reminder_ts" >/dev/null 2>&1
 }
 
 # The post-action protocol is shown once per work cycle, on the cycle's first

@@ -32,6 +32,7 @@ import uuid
 import antigravity_app_store as app_store
 from init_repo import ensure_safe_project_directory, ensure_safe_regular_file
 from mycelium_locks import atomic_write_text, durable_lock
+import path_class
 
 HOST = "antigravity-ide"  # default profile; existing IDE packages pass no --host
 APP_HOST = "antigravity-app"
@@ -180,8 +181,14 @@ EVENTS = {"PreInvocation", "PostToolUse", "PostInvocation", "Stop"}
 EDITS = {"write_to_file", "replace_file_content", "multi_replace_file_content"}
 # App edit tools with captured typed native evidence (successful built-in edits).
 APP_EDITS = set(app_store.EDIT_TOOLS)
-# Edits here earn no activity credit: agent configuration and Mycelium's own state.
+# Top-level folders whose edits earn no activity credit: agent configuration and Mycelium's own
+# state. Credit is decided by ``earns_activity``, which also asks path_class (the rule every
+# hook uses for notes and runtime folders at any depth); this set adds Antigravity's agent
+# configuration folders, which are project work on the other hosts.
 PROTECTED = {".agents", "_agents", ".agent", ".mycelium", ".living"}
+# What earns_activity adds to path_class: only the agent configuration folders. Notes and
+# runtime folders are path_class's to judge, in the spellings it accepts and no others.
+AGENT_DIRS = {".agents", "_agents", ".agent"}
 # The protected folders the command observer never walks (io_observer.EXCLUDED_DIR_NAMES). An edit
 # of a file there with no other name opens no observer interval, since no command's change list
 # can ever include its bytes. Every other edit is observed, protected or not, wherever its path
@@ -229,6 +236,20 @@ def protected_part(root, relative, names=PROTECTED, by_spelling=True):
                    for name in os.listdir(root))
     except OSError:
         return False  # the name on disk is unproven: observe the edit
+
+
+def earns_activity(root, relative):
+    """Whether an edit at this root-relative path earns activity credit: project work as
+    path_class decides it (never notes, runtime state or build debris, in any spelling and at
+    any depth, as the shared activity tracker judges it) and not inside a protected folder.
+    As in path_class, only folders count: a regular file named `.living` or `.agents` is
+    project work, so ``protected_part`` is asked only about a path below the root's first
+    component. What it adds to the classifier is Antigravity's agent configuration folders
+    (`.agents`, `_agents`, `.agent`); a test holds the two to the same answer elsewhere."""
+    parts = Path(relative).parts
+    if not parts or not path_class.is_edit_work(Path(relative).as_posix()):
+        return False
+    return len(parts) == 1 or not protected_part(root, relative, names=AGENT_DIRS)
 
 
 def edit_unobserved(root, relative):
@@ -398,11 +419,7 @@ def file_sha256(path, limit=app_store.MAX_SCAN_BYTES, deadline=None):
 
 def tracker_ignores(relative):
     """The shared activity tracker's own exclusions, applied to a repository-relative path."""
-    for name in (".living", ".mycelium", ".claude", ".codex"):
-        if relative.startswith(name + "/") or f"/{name}/" in relative:
-            return True
-    return ("/node_modules/" in relative or "/__pycache__/" in relative or
-            relative.endswith(".pyc") or relative.endswith(".lock"))
+    return not path_class.is_edit_work(relative)
 
 
 def integer(value):
@@ -1635,7 +1652,7 @@ def _dispatch(event, payload, plugin_root, host):
             def edit_target(found, step_index):
                 """Whether one verified native edit earns activity credit in this root."""
                 relative = edit_relative(found, step_index)
-                return relative is not None and not protected_part(root, relative)
+                return relative is not None and earns_activity(root, relative)
 
             def observed_target(found, step_index):
                 """(path to name, direct) for one verified native edit observed in this root, else
@@ -1649,7 +1666,7 @@ def _dispatch(event, payload, plugin_root, host):
                 relative = edit_relative(found, step_index)
                 if relative is not None:
                     remember_edit(step_index, found["path"], found.get("completed_ns"))
-                    if not protected_part(root, relative):
+                    if earns_activity(root, relative):
                         apply_hooks([ACTIVITY_HOOK],
                                     dict(data, tool_name="Write", tool_input={"file_path": found["path"]},
                                          tool_response={"success": True}), step_index)
@@ -1757,8 +1774,7 @@ def _dispatch(event, payload, plugin_root, host):
                         # An indirect edit earns no credit by design, so it never waits for one.
                         relative = Path(path).relative_to(root)
                         credited = turn["actions"].get(f"{step}:{ACTIVITY_HOOK}") == "done"
-                        if not credited and not protected_part(root, relative) and \
-                                not tracker_ignores(relative.as_posix()):
+                        if not credited and earns_activity(root, relative):
                             continue
                     spare = app_stop_deadline - time.monotonic() - APP_FINALIZE_RESERVE_SECONDS
                     if spare < APP_RECOVERY_OBSERVE_MIN_SECONDS:
@@ -2242,7 +2258,7 @@ def _dispatch(event, payload, plugin_root, host):
                     if contained_root(raw, roots) == root:  # credit follows the exact spelling
                         relative = Path(raw).relative_to(root)
                         remember_edit(boundary, raw)
-                        if not protected_part(root, relative):
+                        if earns_activity(root, relative):
                             apply_hooks([ACTIVITY_HOOK], dict(data, tool_name="Write", tool_input={
                                 "file_path": raw}, tool_response={"success": True}), boundary)
                     target = observed_edit_roots(raw, roots).get(root)

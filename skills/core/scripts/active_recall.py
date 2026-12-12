@@ -31,6 +31,7 @@ if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
 import hook_budget as hb  # noqa: E402
+import path_class  # noqa: E402
 import memory_index as mi  # noqa: E402
 from mycelium_locks import (  # noqa: E402
     LockError,
@@ -372,10 +373,27 @@ def _is_internal_path(raw_path: str, repo_root: Path | None = None) -> bool:
                 pass
     while s.startswith("./"):
         s = s[2:]
-    low = s.lower()
-    for d in (".living", ".mycelium", ".claude", ".codex", ".agents", ".git"):
-        if low == d or low.startswith(d + "/") or f"/{d}/" in low:
+    # Notes and runtime state, as every hook decides them (path_class), where
+    # only folders count: a regular file named `.living` is project work.
+    # Any other path may name the folder itself (`ls .living`), so it is
+    # judged as one.
+    named = s.rstrip("/")
+    is_file = False
+    if repo_root is not None:
+        try:
+            is_file = (repo_root / named).is_file()
+        except OSError:
+            is_file = False
+    as_folder = named if is_file else named + "/"
+    if path_class.classify(as_folder) != path_class.PROJECT:
+        return True
+    # Recall's own additions: version control and agent configuration, and
+    # the runtime folders in any letter case (a command may spell them so).
+    folded = as_folder.lower()
+    for d in (".mycelium", ".claude", ".codex", ".agents", ".git"):
+        if folded.startswith(d + "/") or f"/{d}/" in folded:
             return True
+    low = s.lower()
     if "/node_modules/" in low or low.startswith("node_modules/"):
         return True
     if "/__pycache__/" in low or low.startswith("__pycache__/"):
