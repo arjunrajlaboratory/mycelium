@@ -27,13 +27,22 @@ id changes.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation, localcontext
+import os
 import re
+import stat
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
+
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+from check_report_values import load_json_strict_keys, number_entries  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # id → macro-name transform (mirrors scitexlintr/_manifest.py exactly)
@@ -255,6 +264,9 @@ def format_value(
 
 
 def render(manifest: dict, *, source_label: str | None = None) -> str:
+    if not isinstance(manifest, dict):
+        raise ValueError("manifest must be a JSON object")
+    number_entries(manifest)
     numbers = manifest.get("numbers") or []
     if not isinstance(numbers, list):
         raise ValueError("manifest.numbers must be a list")
@@ -346,8 +358,11 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
+        manifest = load_json_strict_keys(manifest_path.read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict):
+            raise ValueError("root must be a JSON object")
+        number_entries(manifest)
+    except (OSError, ValueError) as exc:
         print(f"{manifest_path}: invalid JSON: {exc}", file=sys.stderr)
         return 2
 
@@ -355,14 +370,41 @@ def main(argv: list[str] | None = None) -> int:
         out_path = Path(args.output)
     else:
         out_path = manifest_path.parent / "build" / "report_values.tex"
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-
     try:
         rendered = render(manifest, source_label=str(manifest_path))
-    except ValueError as exc:
+        encoded = rendered.encode("utf-8")
+    except (ValueError, UnicodeEncodeError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
-    out_path.write_text(rendered, encoding="utf-8")
+    target = out_path.resolve() if out_path.is_symlink() else out_path
+    try:
+        st = os.stat(target)
+    except FileNotFoundError:
+        umask = os.umask(0)
+        os.umask(umask)
+        mode = 0o666 & ~umask
+    except OSError as exc:
+        print(f"cannot stat output {out_path}: {exc}", file=sys.stderr)
+        return 1
+    else:
+        if not stat.S_ISREG(st.st_mode):
+            print(
+                f"refusing to overwrite non-regular output {out_path}",
+                file=sys.stderr,
+            )
+            return 1
+        mode = stat.S_IMODE(st.st_mode)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(encoded)
+        os.chmod(tmp, mode)
+        os.replace(tmp, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
     n_numbers = len(manifest.get("numbers") or [])
     print(f"wrote {out_path} ({n_numbers} value(s))")
     return 0

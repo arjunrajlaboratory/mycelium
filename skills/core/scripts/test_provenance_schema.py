@@ -152,6 +152,10 @@ def test_a_v1_manifest_validates_as_v1_not_v2() -> None:
         ("file_record", {"path": "/a", "sha256": "NOT-A-HASH"}),
         ("value_source", {"path": "x.csv", "sha256": "a" * 64}),
         ("value_source", {"path": "x.csv", "sha256": "a" * 64, "locator": {"colour": "red"}}),
+        ("value_source", {"path": "x.csv", "sha256": "a" * 64, "locator": {"row": -1}}),
+        ("value_source", {"path": "x.csv", "sha256": "a" * 64, "locator": {"where": {}}}),
+        ("value_source", {"path": "x.csv", "sha256": "a" * 64, "locator": {"pointer": "no-slash"}}),
+        ("value_source", {"path": "x.csv", "sha256": "a" * 64, "locator": "x", "role": "primary"}),
         ("observation", {"kind": "observation", "observation_id": "c", "status": "fine"}),
         ("sample_ledger", {"schema": "mycelium.sample_ledger.v1", "file": "s.tsv"}),
         ("report_finding", {"schema": "mycelium.report_finding.v1", "code": "ok",
@@ -240,3 +244,182 @@ def test_declared_step_records_and_their_index_results_validate(tmp_path: Path) 
                    li.query_event(index, "declared:" + doc["steps"][0]["step_id"]),
                    li.query_hash(index, texp.sha(raw[out]))):
         assert valid("index_query_result", json.loads(json.dumps(result, default=str))) == []
+
+
+def test_locator_findings_and_new_locator_sources_validate(tmp_path: Path) -> None:
+    import check_report_values as crv
+
+    root = tmp_path / "loc_schema"
+    (root / ".living").mkdir(parents=True)
+    csv_p = root / "t.csv"
+    csv_p.write_text("arm,count\nA,10\nA,20\nB,30\n", encoding="utf-8")
+    csv_sha = hashlib.sha256(csv_p.read_bytes()).hexdigest()
+    json_p = root / "s.json"
+    json_p.write_text('{"x": {"y": 42}}\n', encoding="utf-8")
+    json_sha = hashlib.sha256(json_p.read_bytes()).hexdigest()
+
+    sources = [
+        {"path": "t.csv", "sha256": csv_sha,
+         "locator": {"where": {"arm": "B"}, "column": "count"}, "role": "value"},
+        {"path": "t.csv", "sha256": csv_sha,
+         "locator": {"row": "B", "index_col": "arm", "column": "count"}, "role": "dependency"},
+        {"path": "s.json", "sha256": json_sha, "locator": {"pointer": "/x/y"}},
+    ]
+    for src in sources:
+        assert valid("value_source", src) == [], src
+
+    findings = crv.check_numbers([
+        {"id": "mm", "value": 99, "source": {
+            "path": "t.csv", "sha256": csv_sha, "locator": {"where": {"arm": "B"}, "column": "count"}}},
+        {"id": "miss", "value": 1, "source": {
+            "path": "s.json", "sha256": json_sha, "locator": {"pointer": "/x/missing"}}},
+        {"id": "amb", "value": 10, "source": {
+            "path": "t.csv", "sha256": csv_sha, "locator": {"row": "A", "column": "count"}}},
+        {"id": "leg", "value": 1, "source": {
+            "path": "t.csv", "sha256": csv_sha, "locator": "row=B,col=count"}},
+    ], root, include_unchecked_locators=True)
+    assert {f["code"] for f in findings} == {
+        "locator-value-mismatch", "locator-missing", "locator-ambiguous", "locator-unchecked"
+    }
+    for finding in findings:
+        assert valid("report_finding", finding) == [], finding
+
+    # [P3-14 + R3 P2-3] Three-way format-aware parity corpus: schema, check_report_values,
+    # register_value, AND live check_numbers() agree on every supported & unsupported format!
+    import register_value as rv
+
+    xlsx_p = root / "book.xlsx"
+    xlsx_p.write_bytes(b"fake-xlsx")
+    xlsx_sha = hashlib.sha256(xlsx_p.read_bytes()).hexdigest()
+    pq_p = root / "tbl.parquet"
+    pq_p.write_bytes(b"fake-parquet")
+    pq_sha = hashlib.sha256(pq_p.read_bytes()).hexdigest()
+    h5_p = root / "adata.h5ad"
+    h5_p.write_bytes(b"fake-h5ad")
+    h5_sha = hashlib.sha256(h5_p.read_bytes()).hexdigest()
+    rec_p = root / "records.json"
+    rec_p.write_text('[{"arm": "B", "count": 30}]\n', encoding="utf-8")
+    rec_sha = hashlib.sha256(rec_p.read_bytes()).hexdigest()
+
+    valid_format_cases = [
+        ("t.csv", csv_sha, "legacy text"),
+        ("t.csv", csv_sha, {"row": 0, "column": "count"}),
+        ("t.csv", csv_sha, {"row": "B", "column": "count"}),
+        ("t.csv", csv_sha, {"row": "B", "index_col": "arm", "column": "count"}),
+        ("t.csv", csv_sha, {"where": {"arm": "B"}, "column": "count"}),
+        ("t.csv", csv_sha, {"cell": "B2"}),
+        ("t.csv", csv_sha, {"query": "arm == 'B'"}),
+        ("s.json", json_sha, {"key": "x.y"}),
+        ("s.json", json_sha, {"pointer": "/x/y"}),
+        ("s.json", json_sha, {"pointer": "/a~1b/c~0d"}),
+        ("records.json", rec_sha, {"row": 0, "column": "count"}),
+        ("records.json", rec_sha, {"row": "B", "index_col": "arm", "column": "count"}),
+        ("records.json", rec_sha, {"where": {"arm": "B"}, "column": "count"}),
+        ("book.xlsx", xlsx_sha, {"sheet": 0, "cell": "B2"}),
+        ("book.xlsx", xlsx_sha, {"sheet": "Summary", "cell": "B2"}),
+        ("book.xlsx", xlsx_sha, {"sheet": 0, "row": 1, "column": 2}),
+        ("tbl.parquet", pq_sha, {"column": 2}),
+        ("adata.h5ad", h5_sha, {"key": 1}),
+    ]
+    invalid_format_cases = [
+        ("t.csv", csv_sha, ""),
+        ("t.csv", csv_sha, "   "),
+        ("t.csv", csv_sha, {}),
+        ("t.csv", csv_sha, {"colour": "red"}),
+        ("t.csv", csv_sha, {"row": -1}),
+        ("t.csv", csv_sha, {"row": True}),
+        ("t.csv", csv_sha, {"row": 1.5}),
+        ("t.csv", csv_sha, {"column": -1}),
+        ("t.csv", csv_sha, {"column": True}),
+        ("t.csv", csv_sha, {"key": -1}),
+        ("t.csv", csv_sha, {"key": False}),
+        ("book.xlsx", xlsx_sha, {"sheet": -1, "cell": "B2"}),
+        ("book.xlsx", xlsx_sha, {"sheet": True, "cell": "B2"}),
+        ("book.xlsx", xlsx_sha, {"sheet": 0.5, "cell": "B2"}),
+        ("t.csv", csv_sha, {"index_col": "arm"}),
+        ("t.csv", csv_sha, {"row": 0, "index_col": "arm", "column": "count"}),
+        ("t.csv", csv_sha, {"row": 0, "where": {"arm": "B"}}),
+        ("s.json", json_sha, {"key": "x", "pointer": "/x"}),
+        ("s.json", json_sha, {"pointer": "no-slash"}),
+        ("s.json", json_sha, {"pointer": "/bad~2escape"}),
+        ("s.json", json_sha, {"pointer": "/trailing~"}),
+        ("t.csv", csv_sha, {"cell": "B2", "column": "count"}),
+        ("s.json", json_sha, {"key": "x", "column": "count"}),
+        ("t.csv", csv_sha, {"query": "arm == 'B'", "row": 0, "column": "count"}),
+        ("t.csv", csv_sha, {"where": {}}),
+        # Format-specific mismatches rejected across schema, registration, and evaluation:
+        ("t.csv", csv_sha, {"row": 0, "column": 1}),
+        ("t.csv/", csv_sha, {"column": 2}),
+        ("t.csv", csv_sha, {"sheet": 0, "cell": "B2"}),
+        ("t.csv", csv_sha, {"cell": "not_a1"}),
+        ("t.csv", csv_sha, {"key": "x"}),
+        ("s.json", json_sha, {"key": 1}),
+        ("s.json/.", json_sha, {"key": 1}),
+        ("s.json", json_sha, {"cell": "A1"}),
+        ("records.json", rec_sha, {"row": "B"}),
+        ("records.json", rec_sha, {"row": 0, "column": 1}),
+    ]
+    for path_s, sha_s, loc in valid_format_cases:
+        src = {"path": path_s, "sha256": sha_s, "locator": loc}
+        assert valid("value_source", src) == [], f"schema rejected valid {(path_s, loc)!r}"
+        assert crv._valid_locator_for_path(loc, path_s)[0] is True, f"crv rejected {(path_s, loc)!r}"
+        assert rv._valid_locator_for_path(loc, path_s)[0] is True, f"rv rejected {(path_s, loc)!r}"
+        res_f = crv.check_numbers([{"id": "p", "value": 1, "source": src}], root)
+        assert not any(f["code"] == "source-invalid" for f in res_f), (path_s, loc, res_f)
+    for path_s, sha_s, loc in invalid_format_cases:
+        src = {"path": path_s, "sha256": sha_s, "locator": loc}
+        assert valid("value_source", src) != [], f"schema accepted invalid {(path_s, loc)!r}"
+        assert crv._valid_locator_for_path(loc, path_s)[0] is False, f"crv accepted {(path_s, loc)!r}"
+        assert rv._valid_locator_for_path(loc, path_s)[0] is False, f"rv accepted {(path_s, loc)!r}"
+        (res_f,) = crv.check_numbers([{"id": "p", "value": 1, "source": src}], root)
+        assert res_f["code"] == "source-invalid", (path_s, loc, res_f)
+        assert valid("report_finding", res_f) == [], res_f
+
+    # [R4 P3-2] Trailing newline in a path name (`a.csv\n`) is NOT a `.csv` suffix in either
+    # schema or Python validators.
+    nl_src = {"path": "a.csv\n", "sha256": csv_sha, "locator": {"column": 2}}
+    assert valid("value_source", nl_src) == []
+    assert crv._valid_locator_for_path({"column": 2}, "a.csv\n")[0] is True
+    assert rv._valid_locator_for_path({"column": 2}, "a.csv\n")[0] is True
+
+    # [P3-10 + R4 P3-2] Documented Draft 2020-12 / RFC 8259 distinctions: JSON Schema treats
+    # integral floats (0.0, 1.0) as "integer" and does not inspect Python in-memory lone
+    # surrogates (\ud800), whereas both Python runtime validators strictly reject both.
+    for path_s, sha_s, special_loc in (
+        ("t.csv", csv_sha, {"row": 0.0}),
+        ("book.xlsx", xlsx_sha, {"sheet": 1.0, "cell": "B2"}),
+        ("tbl.parquet", pq_sha, {"column": 2.0}),
+        ("adata.h5ad", h5_sha, {"key": 1.0}),
+        ("s.json", json_sha, {"key": "\ud800"}),
+        ("t.csv", csv_sha, {"where": {"x": "\ud800"}}),
+    ):
+        src = {"path": path_s, "sha256": sha_s, "locator": special_loc}
+        assert valid("value_source", src) == [], f"expected Draft 2020-12 match for {special_loc!r}"
+        assert crv._valid_locator(special_loc) is False
+        assert rv._valid_locator_dict(special_loc) is False
+
+    # [R3 P2-2 + P3-3] Truncated mismatch findings and non-string path findings validate cleanly!
+    big_p = root / "big.json"
+    big_p.write_text(json.dumps({"x": "Z" * 1000}), encoding="utf-8")
+    big_sha = hashlib.sha256(big_p.read_bytes()).hexdigest()
+    (trunc_f,) = crv.check_numbers([
+        {"id": "t", "value": 0, "source": {"path": "big.json", "sha256": big_sha, "locator": {"key": "x"}}},
+    ], root)
+    assert trunc_f["source_value_truncated"] is True and trunc_f["source_value_length"] == 1000
+    assert valid("report_finding", trunc_f) == [], trunc_f
+
+    (non_str_path_f,) = crv.check_numbers([
+        {"id": "x", "value": 1, "source": {"path": 123, "sha256": "0" * 64, "locator": {"row": 0}}},
+    ], root)
+    assert non_str_path_f["path"] is None
+    assert valid("report_finding", non_str_path_f) == [], non_str_path_f
+
+    # [R5 P2-2 + P2-3] `report_fragment` rejects ambiguous `numbers` + `values`,
+    # and the value_source suffix regex is strictly linear on consecutive slashes!
+    import time
+
+    assert valid("report_fragment", {"namespace": "qc", "numbers": [], "values": []}) != []
+    t_rx = time.monotonic()
+    slash_src = {"path": "a.csv" + "/" * 1000 + "x", "sha256": csv_sha, "locator": {"key": "v"}}
+    assert valid("value_source", slash_src) == []
+    assert (time.monotonic() - t_rx) < 0.25

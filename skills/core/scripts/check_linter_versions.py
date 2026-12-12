@@ -36,6 +36,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -43,6 +44,11 @@ import urllib.request
 from dataclasses import dataclass
 from importlib import metadata
 from pathlib import Path
+
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+from check_report_values import load_json_strict_keys, number_entries  # noqa: E402
 
 _SPEC_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)(?:>=([0-9]+(?:\.[0-9]+)*))?$")
 # The whole version token, suffix included ("0.2.0rc1", "0.2.0.post1").
@@ -226,9 +232,13 @@ def describe(result: Result) -> list[str]:
 
 def record(manifest_path: Path, results: list[Result]) -> None:
     target = manifest_path.resolve()  # write through a symlink, not over it
-    data = json.loads(target.read_text(encoding="utf-8"))
+    st = target.stat()
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"{manifest_path} is not a regular file")
+    data = load_json_strict_keys(target.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"{manifest_path} must contain a JSON object")
+    number_entries(data)
     linters = data.get("linters")
     if not isinstance(linters, dict):
         linters = {}
@@ -236,11 +246,11 @@ def record(manifest_path: Path, results: list[Result]) -> None:
         if result.version:
             linters[result.name] = result.version
     data["linters"] = linters
-    mode = target.stat().st_mode & 0o7777
+    mode = st.st_mode & 0o7777
     fd, tmp = tempfile.mkstemp(prefix=".manifest.", dir=target.parent, text=True)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(data, handle, indent=2, ensure_ascii=False)
+            json.dump(data, handle, indent=2, ensure_ascii=False, allow_nan=False)
             handle.write("\n")
         os.chmod(tmp, mode)  # mkstemp creates 0600; keep the manifest's mode
         os.replace(tmp, target)

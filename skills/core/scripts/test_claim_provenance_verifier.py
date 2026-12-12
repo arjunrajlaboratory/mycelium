@@ -290,7 +290,7 @@ def make_number_entry(
         entry["source"] = {
             "path": source_path,
             "sha256": source_sha256,
-            "locator": locator if locator is not None else {"row": "r1", "column": "val"},
+            "locator": locator if locator is not None else "row=r1,col=val",
         }
     return entry
 
@@ -1175,8 +1175,8 @@ def test_auto_discovered_report_manifest_and_sources_list(repo: Path) -> None:
                     "id": "ratio",
                     "value": 0.5,
                     "sources": [
-                        {"path": "outputs/t1.csv", "sha256": t1_sha, "locator": {"row": "1"}},
-                        {"path": "outputs/t2.csv", "sha256": sha_text("b,OLD\n"), "locator": {"row": "1"}},
+                        {"path": "outputs/t1.csv", "sha256": t1_sha, "locator": "row=1"},
+                        {"path": "outputs/t2.csv", "sha256": sha_text("b,OLD\n"), "locator": "row=1"},
                     ],
                 }
             ]
@@ -8934,3 +8934,898 @@ def test_benign_setuptools_distutils_precedence_pth_allowed_and_tampered_rejecte
         )
     finally:
         hook_ev._TRUSTED_SETUPTOOLS_DISTUTILS_HACK_SHA256 = orig_trusted
+
+
+def test_piece4_structured_locator_errors_produce_contradictions_and_info_is_nonblocking(
+    repo: Path,
+) -> None:
+    """[Piece 4] Structured dict locators on CSV/JSON: matching stays verified, while
+    locator-missing / locator-ambiguous / locator-value-mismatch produce `contradiction`
+    (blocking no-contradictions & strict modes) even when file SHA-256 is fresh."""
+    _, s_sha = write_file(repo, "analysis/ef/scripts/run.py", "print('ok')\n")
+    _, csv_sha = write_file(
+        repo,
+        "analysis/ef/outputs/results.csv",
+        "metric,count\npassing,812\npassing,900\nunique,40\n",
+    )
+    _, json_sha = write_file(
+        repo,
+        "analysis/ef/outputs/summary.json",
+        json.dumps({"headline": {"auc": 0.3766}}),
+    )
+    write_store(
+        repo,
+        [
+            make_obs(
+                repo,
+                "c1",
+                created=[
+                    ("analysis/ef/outputs/results.csv", csv_sha),
+                    ("analysis/ef/outputs/summary.json", json_sha),
+                ],
+                pre=1,
+                post=2,
+            )
+        ],
+    )
+    write_manifest(
+        repo,
+        "m1",
+        actions=[make_action(repo, "e1", "c1", script="analysis/ef/scripts/run.py", script_sha256=s_sha)],
+    )
+    ledger = cl.ClaimLedger(
+        analysis="ef",
+        claims=[
+            cl.Claim(
+                id="C1",
+                title="Verified structured locators",
+                scripts=["analysis/ef/scripts/run.py"],
+                tables=["analysis/ef/outputs/results.csv", "analysis/ef/outputs/summary.json"],
+            )
+        ],
+    )
+
+    # 1. Exact matching structured locators -> verified!
+    write_file(
+        repo,
+        "analysis/ef/outputs/numbers.json",
+        json.dumps({
+            "values": [
+                make_number_entry(
+                    "n_unique", 40,
+                    source_path="analysis/ef/outputs/results.csv",
+                    source_sha256=csv_sha,
+                    locator={"row": "unique", "column": "count"},
+                ),
+                make_number_entry(
+                    "auc", 0.3766,
+                    source_path="analysis/ef/outputs/summary.json",
+                    source_sha256=json_sha,
+                    locator={"pointer": "/headline/auc"},
+                ),
+            ]
+        }),
+    )
+    res_ok = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_ok["claims"]["C1"]["status"] == "verified"
+
+    # 2. Fresh SHA-256 + wrong scalar -> contradiction (`report_value_locator_value_mismatch`)!
+    write_file(
+        repo,
+        "analysis/ef/outputs/numbers.json",
+        json.dumps({
+            "values": [
+                make_number_entry(
+                    "auc", 0.91,
+                    source_path="analysis/ef/outputs/summary.json",
+                    source_sha256=json_sha,
+                    locator={"key": "headline.auc"},
+                ),
+            ]
+        }),
+    )
+    res_mm = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    assert res_mm["claims"]["C1"]["status"] == "contradiction"
+    assert res_mm["claims"]["C1"]["contradictions"][0]["code"] == "report_value_locator_value_mismatch"
+    assert res_mm["claims"]["C1"]["contradictions"][0]["locator"] == {"key": "headline.auc"}
+
+    # 3. Missing locator -> contradiction (`report_value_locator_missing`).
+    write_file(
+        repo,
+        "analysis/ef/outputs/numbers.json",
+        json.dumps({
+            "values": [
+                make_number_entry(
+                    "ghost", 40,
+                    source_path="analysis/ef/outputs/results.csv",
+                    source_sha256=csv_sha,
+                    locator={"row": "no_such_row", "column": "count"},
+                ),
+            ]
+        }),
+    )
+    res_miss = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    assert res_miss["claims"]["C1"]["status"] == "contradiction"
+    assert res_miss["claims"]["C1"]["contradictions"][0]["code"] == "report_value_locator_missing"
+
+    # 4. Ambiguous locator (2 rows named 'passing') -> contradiction (`report_value_locator_ambiguous`).
+    write_file(
+        repo,
+        "analysis/ef/outputs/numbers.json",
+        json.dumps({
+            "values": [
+                make_number_entry(
+                    "dup", 812,
+                    source_path="analysis/ef/outputs/results.csv",
+                    source_sha256=csv_sha,
+                    locator={"row": "passing", "column": "count"},
+                ),
+            ]
+        }),
+    )
+    res_amb = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    assert res_amb["claims"]["C1"]["status"] == "contradiction"
+    assert res_amb["claims"]["C1"]["contradictions"][0]["code"] == "report_value_locator_ambiguous"
+
+    # 5. Info-level findings (`locator-unchecked`) never downgrade verified to unverified!
+    c_list, u_list = cpv._map_crv_findings(
+        [{"schema": "mycelium.report_finding.v1", "code": "locator-unchecked",
+          "severity": "info", "id": "legacy", "path": "a.csv", "message": "not evaluated"}],
+        value_file_label="outputs/numbers.json",
+    )
+    assert c_list == [] and u_list == []
+
+    # 6. [P2-11] Duplicate JSON key inside explicit numbers.json (`"role":"value","role":"dependency"`)
+    # is rejected as `value_file_invalid` contradiction rather than silently honoring the last role!
+    write_file(
+        repo,
+        "analysis/ef/outputs/dup_role.json",
+        '{"values": [{"key": "auc", "value": 0.91, "source": {'
+        f'"path": "analysis/ef/outputs/summary.json", "sha256": "{json_sha}", '
+        '"locator": {"key": "headline.auc"}, "role": "value", "role": "dependency"}}]}\n',
+    )
+    ledger_dup = cl.ClaimLedger(
+        analysis="ef",
+        claims=[
+            cl.Claim(
+                id="C1",
+                title="Dup role manifest",
+                scripts=["analysis/ef/scripts/run.py"],
+                tables=["analysis/ef/outputs/summary.json"],
+                value_files=["analysis/ef/outputs/dup_role.json"],
+            )
+        ],
+    )
+    res_dup = cpv.verify_ledger_provenance(ledger_dup, repo, default_mode="no-contradictions")
+    assert res_dup["claims"]["C1"]["status"] == "contradiction"
+    assert res_dup["claims"]["C1"]["contradictions"][0]["code"] == "value_file_invalid"
+
+    # 7. [R2 P2-6] Null-valued binding with dependency or region locator is a contradiction (never verified!).
+    write_file(
+        repo,
+        "analysis/ef/outputs/null_val.json",
+        json.dumps({
+            "values": [{
+                "key": "bad_null",
+                "value": None,
+                "source": {
+                    "path": "analysis/ef/outputs/results.csv",
+                    "sha256": csv_sha,
+                    "locator": {"column": "count"},
+                    "role": "dependency",
+                },
+            }]
+        }),
+    )
+    ledger_null = cl.ClaimLedger(
+        analysis="ef",
+        claims=[
+            cl.Claim(
+                id="C1",
+                title="Null registered value",
+                scripts=["analysis/ef/scripts/run.py"],
+                tables=["analysis/ef/outputs/results.csv"],
+                value_files=["analysis/ef/outputs/null_val.json"],
+            )
+        ],
+    )
+    res_null = cpv.verify_ledger_provenance(ledger_null, repo, default_mode="strict")
+    assert res_null["claims"]["C1"]["status"] == "contradiction"
+    assert res_null["claims"]["C1"]["contradictions"][0]["code"] == "report_value_source_invalid"
+
+    # 8. [R2 P2-8] Lone surrogate in auto-discovered numbers.json source path never crashes
+    # discover_claim_value_files() or verify_ledger_provenance() with UnicodeEncodeError!
+    write_file(
+        repo,
+        "analysis/ef/outputs/numbers.json",
+        '{"values": [{"key": "sur", "value": 1, "source": '
+        '{"path": "bad\\ud800.csv", "sha256": "' + ("a" * 64) + '", "locator": "x"}}]}\n',
+    )
+    discovered = cpv.discover_claim_value_files(ledger.claims[0], ledger, repo)
+    assert isinstance(discovered, list)
+    res_sur = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_sur["claims"]["C1"]["status"] in ("verified", "unverified", "contradiction")
+    # Explicit value file containing surrogate source path reports clean contradiction without crashing.
+    ledger_sur_exp = cl.ClaimLedger(
+        analysis="ef",
+        claims=[
+            cl.Claim(
+                id="C1",
+                title="Explicit surrogate source path",
+                scripts=["analysis/ef/scripts/run.py"],
+                tables=["analysis/ef/outputs/results.csv"],
+                value_files=["analysis/ef/outputs/numbers.json"],
+            )
+        ],
+    )
+    res_sur_exp = cpv.verify_ledger_provenance(ledger_sur_exp, repo, default_mode="strict")
+    assert res_sur_exp["claims"]["C1"]["status"] == "contradiction"
+    assert res_sur_exp["claims"]["C1"]["contradictions"][0]["code"] == "report_value_source_invalid"
+    cpv.format_provenance_report(res_sur_exp).encode("utf-8")
+
+    # 9. [R3 P1-2] Strict JSON rejection on an auto-discovered numbers.json containing
+    # identifiable entries targeting this claim's table MUST preserve blocking contradictions
+    # (never downgrade to unverified in no-contradictions mode or drop value_file_hashes)!
+    for label_case, raw_auto in (
+        (
+            "unrelated_nan",
+            '{"values": [{"key": "old", "value": 5, "source": '
+            '{"path": "analysis/ef/outputs/results.csv", "sha256": "' + ("0" * 64) + '", '
+            '"locator": {"row": 0, "column": "count"}}}, '
+            '{"key": "other", "value": NaN}]}\n',
+        ),
+        (
+            "unrelated_1e999",
+            '{"values": [{"key": "old", "value": 5, "source": '
+            '{"path": "analysis/ef/outputs/results.csv", "sha256": "' + ("0" * 64) + '", '
+            '"locator": {"row": 0, "column": "count"}}}, '
+            '{"key": "other", "value": 1e999}]}\n',
+        ),
+        (
+            "dup_role_on_bound_entry",
+            '{"values": [{"key": "n_unique", "value": 999, "source": '
+            f'{{"path": "analysis/ef/outputs/results.csv", "sha256": "{csv_sha}", '
+            '"locator": {"row": "unique", "column": "count"}, '
+            '"role": "value", "role": "dependency"}}]}\n',
+        ),
+    ):
+        _, auto_sha = write_file(repo, "analysis/ef/outputs/numbers.json", raw_auto)
+        disc_auto = cpv.discover_claim_value_files(ledger.claims[0], ledger, repo)
+        assert "analysis/ef/outputs/numbers.json" in disc_auto, label_case
+        res_auto = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+        claim_r = res_auto["claims"]["C1"]
+        assert claim_r["status"] == "contradiction", (label_case, claim_r)
+        assert len(claim_r["blocking_reasons"]) >= 1, (label_case, claim_r)
+        assert claim_r["value_file_hashes"].get("analysis/ef/outputs/numbers.json") == f"sha256:{auto_sha}"
+        contra_codes = {c["code"] for c in claim_r["contradictions"]}
+        assert "value_file_invalid" in contra_codes, (label_case, contra_codes)
+        if label_case in ("unrelated_nan", "unrelated_1e999"):
+            assert "report_value_stale_value" in contra_codes, (label_case, contra_codes)
+
+    # 10. [R3 P2-4] format_provenance_report() encodes cleanly to UTF-8 even with surrogate index_col!
+    write_file(
+        repo,
+        "analysis/ef/outputs/records_sur.json",
+        '[{"v": 1}]\n',
+    )
+    rec_sur_sha = hashlib.sha256(b'[{"v": 1}]\n').hexdigest()
+    write_file(
+        repo,
+        "analysis/ef/outputs/sur_idx.json",
+        '{"values": [{"key": "s", "value": 1, "source": '
+        f'{{"path": "analysis/ef/outputs/records_sur.json", "sha256": "{rec_sur_sha}", '
+        '"locator": {"row": "missing", "index_col": "\\ud800"}}}]}\n',
+    )
+    ledger_sur_idx = cl.ClaimLedger(
+        analysis="ef",
+        claims=[
+            cl.Claim(
+                id="C1",
+                title="Surrogate index_col",
+                scripts=["analysis/ef/scripts/run.py"],
+                tables=["analysis/ef/outputs/results.csv"],
+                value_files=["analysis/ef/outputs/sur_idx.json"],
+            )
+        ],
+    )
+    res_sur_idx = cpv.verify_ledger_provenance(ledger_sur_idx, repo, default_mode="strict")
+    assert res_sur_idx["claims"]["C1"]["status"] == "contradiction"
+    cpv.format_provenance_report(res_sur_idx).encode("utf-8")
+
+
+def test_codex_r4_strict_recovery_cross_file_snapshots_and_utf8_report(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R4 P1-2, P1-3, P2-2, P3-3, P3-4] Verify collision-free non-recursive strict
+    recovery (shadowed duplicate `values: {}`, 5000-digit int, `__mycelium_dup_pairs__`,
+    550-deep nested metadata, `id: NaN`), shared cross-binding SnapshotRegistry across
+    explicit + auto value files, and full-report UTF-8 sanitization."""
+    _, s_sha = write_file(repo, "analysis/ef/scripts/run.py", "print('ok')\n")
+    _, csv_v1_sha = write_file(repo, "analysis/ef/outputs/results.csv", "v\n42\n")
+    write_store(
+        repo,
+        [make_obs(repo, "c1", created=[("analysis/ef/outputs/results.csv", csv_v1_sha)], pre=1, post=2)],
+    )
+    write_manifest(
+        repo,
+        "m1",
+        actions=[make_action(repo, "e1", "c1", script="analysis/ef/scripts/run.py", script_sha256=s_sha)],
+    )
+    ledger = cl.ClaimLedger(
+        analysis="ef",
+        claims=[
+            cl.Claim(
+                id="C1",
+                title="R4 hardening",
+                scripts=["analysis/ef/scripts/run.py"],
+                tables=["analysis/ef/outputs/results.csv"],
+            )
+        ],
+    )
+
+    # 1. [P1-2 + P2-2 + P3-3] All strict-rejected auto-discovered variants MUST preserve
+    # discovery, value_file_hashes, blocking contradiction, and valid allow_nan=False JSON!
+    deep_meta = "[" * 550 + "]" * 550
+    big_int = "9" * 5000
+    variants = [
+        (
+            "shadowed_dup_values_dict",
+            '{"values": [{"key": "k", "value": 43, "source": '
+            f'{{"path": "analysis/ef/outputs/results.csv", "sha256": "{csv_v1_sha}", '
+            '"locator": {"row": 0, "column": "v"}}}], "values": {}}\n',
+        ),
+        (
+            "unrelated_5000_digit_int",
+            '{"values": [{"key": "k", "value": 43, "source": '
+            f'{{"path": "analysis/ef/outputs/results.csv", "sha256": "{csv_v1_sha}", '
+            '"locator": {"row": 0, "column": "v"}}}, '
+            f'{{"key": "big", "value": {big_int}}}]}}\n',
+        ),
+        (
+            "user_magic_key_collision",
+            '{"__mycelium_dup_pairs__": 0, "values": [{"__mycelium_dup_pairs__": 0, '
+            '"key": "k", "value": 43, "source": {"__mycelium_dup_pairs__": 0, '
+            f'"path": "analysis/ef/outputs/results.csv", "sha256": "{csv_v1_sha}", '
+            '"locator": {"row": 0, "column": "v"}}}, {"key": "other", "value": NaN}]}\n',
+        ),
+        (
+            "deep_nested_metadata_550",
+            '{"values": [{"key": "k", "value": 43, "meta": ' + deep_meta + ', "source": '
+            f'{{"path": "analysis/ef/outputs/results.csv", "sha256": "{csv_v1_sha}", '
+            '"locator": {"row": 0, "column": "v"}}}, {"key": "other", "value": NaN}]}\n',
+        ),
+        (
+            "nan_entry_id_json_safe",
+            '{"values": [{"id": NaN, "value": 43, "source": '
+            f'{{"path": "analysis/ef/outputs/results.csv", "sha256": "{csv_v1_sha}", '
+            '"locator": {"row": 0, "column": "v"}}}]}\n',
+        ),
+    ]
+    for label_v, raw_auto in variants:
+        _, auto_sha = write_file(repo, "analysis/ef/outputs/numbers.json", raw_auto)
+        disc = cpv.discover_claim_value_files(ledger.claims[0], ledger, repo)
+        assert "analysis/ef/outputs/numbers.json" in disc, label_v
+        res = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+        claim_r = res["claims"]["C1"]
+        assert claim_r["status"] == "contradiction", (label_v, claim_r)
+        assert len(claim_r["blocking_reasons"]) >= 1, (label_v, claim_r)
+        assert claim_r["value_file_hashes"].get("analysis/ef/outputs/numbers.json") == f"sha256:{auto_sha}"
+        # Machine-readable JSON output MUST be strictly valid (no literal NaN)!
+        json.dumps(res, allow_nan=False)
+
+    # 2. [P1-3] Cross-value-file snapshot consistency: explicit.json (v1) + auto numbers.json (v2)
+    # with table replaced between their check_numbers() calls MUST report contradiction (never verified)!
+    csv_v2_bytes = b"v\n43\n"
+    csv_v2_sha = hashlib.sha256(csv_v2_bytes).hexdigest()
+    write_file(
+        repo,
+        "analysis/ef/outputs/explicit.json",
+        json.dumps({
+            "values": [
+                make_number_entry(
+                    "k1", 42,
+                    source_path="analysis/ef/outputs/results.csv",
+                    source_sha256=csv_v1_sha,
+                    locator={"row": 0, "column": "v"},
+                )
+            ]
+        }),
+    )
+    write_file(
+        repo,
+        "analysis/ef/outputs/numbers.json",
+        json.dumps({
+            "values": [
+                make_number_entry(
+                    "k2", 43,
+                    source_path="analysis/ef/outputs/results.csv",
+                    source_sha256=csv_v2_sha,
+                    locator={"row": 0, "column": "v"},
+                )
+            ]
+        }),
+    )
+    ledger_two = cl.ClaimLedger(
+        analysis="ef",
+        claims=[
+            cl.Claim(
+                id="C1",
+                title="Two value files",
+                scripts=["analysis/ef/scripts/run.py"],
+                tables=["analysis/ef/outputs/results.csv"],
+                value_files=["analysis/ef/outputs/explicit.json"],
+            )
+        ],
+    )
+    real_check_numbers = cpv.crv.check_numbers
+    calls = {"n": 0}
+
+    def _swap_after_explicit(*args, **kwargs):
+        out = real_check_numbers(*args, **kwargs)
+        calls["n"] += 1
+        if calls["n"] == 1:
+            t_p = repo / "analysis" / "ef" / "outputs" / "results.csv"
+            t_p.write_bytes(csv_v2_bytes)
+            st = os.stat(t_p)
+            os.utime(t_p, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))
+        return out
+
+    monkeypatch.setattr(cpv.crv, "check_numbers", _swap_after_explicit)
+    res_cross = cpv.verify_ledger_provenance(ledger_two, repo, default_mode="strict")
+    monkeypatch.undo()
+    assert res_cross["claims"]["C1"]["status"] == "contradiction", res_cross["claims"]["C1"]
+    assert res_cross["claims"]["C1"]["blocking_reasons"]
+
+    # 3. [P3-4] Surrogate in claim ID encodes cleanly across the entire format_provenance_report()!
+    ledger_sur_cid = cl.ClaimLedger(
+        analysis="ef",
+        claims=[
+            cl.Claim(
+                id="C1\ud800",
+                title="Surrogate claim id",
+                scripts=["analysis/ef/scripts/run.py"],
+                tables=["analysis/ef/outputs/results.csv"],
+            )
+        ],
+    )
+    res_sur_cid = cpv.verify_ledger_provenance(ledger_sur_cid, repo, default_mode="strict")
+    cpv.format_provenance_report(res_sur_cid).encode("utf-8")
+
+    # 4. [R5 P1-1] Value files themselves participate in the shared SnapshotRegistry:
+    # replacing numbers.json immediately after check_numbers() returns MUST fail strict verification!
+    _, csv_fresh_sha = write_file(repo, "analysis/ef/outputs/results.csv", "v\n42\n")
+    write_store(
+        repo,
+        [make_obs(repo, "c1", created=[("analysis/ef/outputs/results.csv", csv_fresh_sha)], pre=1, post=2)],
+    )
+    nf_v1 = json.dumps({
+        "values": [
+            make_number_entry(
+                "k1", 42,
+                source_path="analysis/ef/outputs/results.csv",
+                source_sha256=csv_fresh_sha,
+                locator={"row": 0, "column": "v"},
+            )
+        ]
+    })
+    nf_v2 = json.dumps({
+        "values": [
+            make_number_entry(
+                "k1", 43,
+                source_path="analysis/ef/outputs/results.csv",
+                source_sha256=csv_fresh_sha,
+                locator={"row": 0, "column": "v"},
+            )
+        ]
+    })
+    write_file(repo, "analysis/ef/outputs/numbers.json", nf_v1)
+    real_cn = cpv.crv.check_numbers
+    vf_swapped = {"done": False}
+
+    def _replace_numbers_json_after_check(*args, **kwargs):
+        out = real_cn(*args, **kwargs)
+        if not vf_swapped["done"]:
+            vf_swapped["done"] = True
+            tmp_nf = repo / "analysis" / "ef" / "outputs" / "numbers.json.tmp"
+            tmp_nf.write_text(nf_v2, encoding="utf-8")
+            os.replace(tmp_nf, repo / "analysis" / "ef" / "outputs" / "numbers.json")
+        return out
+
+    monkeypatch.setattr(cpv.crv, "check_numbers", _replace_numbers_json_after_check)
+    res_vf_swap = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    monkeypatch.undo()
+    assert res_vf_swap["claims"]["C1"]["status"] == "contradiction", res_vf_swap["claims"]["C1"]
+    assert res_vf_swap["claims"]["C1"]["blocking_reasons"]
+
+    # 5. [R5 P2-2] Auto-discovered fragment containing BOTH `numbers: []` and `values: [...]`
+    # preserves blocking contradiction (never shadowed by empty `numbers`)!
+    both_raw = json.dumps({
+        "namespace": "ef",
+        "numbers": [],
+        "values": [
+            make_number_entry(
+                "k_bad", 43,
+                source_path="analysis/ef/outputs/results.csv",
+                source_sha256=csv_fresh_sha,
+                locator={"row": 0, "column": "v"},
+            )
+        ],
+    })
+    write_file(repo, "analysis/ef/outputs/numbers.json", both_raw)
+    assert "analysis/ef/outputs/numbers.json" in cpv.discover_claim_value_files(ledger.claims[0], ledger, repo)
+    res_both = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    assert res_both["claims"]["C1"]["status"] == "contradiction"
+    assert res_both["claims"]["C1"]["blocking_reasons"]
+
+    # 6. [R5 P2-4] Duplicate-source strict-rejection recovery matches paths in O(n), not O(n^2)!
+    dup_fields = ",".join(['"source":{"path":"ignored.csv"}'] * 800)
+    write_file(
+        repo,
+        "analysis/ef/outputs/numbers.json",
+        '{"values":[{"key":"a","value":42,' + dup_fields + '}]}\n',
+    )
+    match_calls = {"n": 0}
+    real_match = cpv._source_path_matches_tables
+
+    def _count_match(*args, **kwargs):
+        match_calls["n"] += 1
+        return real_match(*args, **kwargs)
+
+    monkeypatch.setattr(cpv, "_source_path_matches_tables", _count_match)
+    cpv.discover_claim_value_files(ledger.claims[0], ledger, repo)
+    monkeypatch.undo()
+    assert match_calls["n"] <= 10, f"expected linear/deduped path matching, got {match_calls['n']} calls"
+
+    # 7. [R6 P1-1] Auto-discovered negative match (`{"values": []}`) atomically replaced right
+    # after `_load_value_file_cached` returns MUST fail strict verification (both single-claim
+    # AND two-claim shared-cache)!
+    write_file(repo, "analysis/ef/outputs/numbers.json", '{"values": []}\n')
+    real_load_vf = cpv._load_value_file_cached
+    neg_swapped = {"done": False}
+
+    def _swap_negative_discovery(raw_path, repo_root, cache):
+        res = real_load_vf(raw_path, repo_root, cache)
+        if not neg_swapped["done"] and str(raw_path).endswith("numbers.json"):
+            neg_swapped["done"] = True
+            tmp_nf = repo / "analysis" / "ef" / "outputs" / "numbers.json.tmp"
+            tmp_nf.write_text(nf_v2, encoding="utf-8")
+            os.replace(tmp_nf, repo / "analysis" / "ef" / "outputs" / "numbers.json")
+        return res
+
+    monkeypatch.setattr(cpv, "_load_value_file_cached", _swap_negative_discovery)
+    res_neg = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    monkeypatch.undo()
+    assert res_neg["claims"]["C1"]["status"] == "contradiction", res_neg["claims"]["C1"]
+    assert res_neg["claims"]["C1"]["blocking_reasons"]
+
+    # Two-claim shared-cache test: replace numbers.json during Claim 1 -> BOTH C1 and C2 fail!
+    write_file(repo, "analysis/ef/outputs/numbers.json", '{"values": []}\n')
+    ledger_two_claims = cl.ClaimLedger(
+        analysis="ef",
+        claims=[
+            cl.Claim(
+                id="C1",
+                title="First",
+                scripts=["analysis/ef/scripts/run.py"],
+                tables=["analysis/ef/outputs/results.csv"],
+            ),
+            cl.Claim(
+                id="C2",
+                title="Second",
+                scripts=["analysis/ef/scripts/run.py"],
+                tables=["analysis/ef/outputs/results.csv"],
+            ),
+        ],
+    )
+    neg_swapped["done"] = False
+    monkeypatch.setattr(cpv, "_load_value_file_cached", _swap_negative_discovery)
+    res_two = cpv.verify_ledger_provenance(ledger_two_claims, repo, default_mode="strict")
+    monkeypatch.undo()
+    assert res_two["claims"]["C1"]["status"] == "contradiction", res_two["claims"]["C1"]
+    assert res_two["claims"]["C2"]["status"] == "contradiction", res_two["claims"]["C2"]
+
+    # Absent auto-discovered value file created mid-verdict is also caught by SnapshotRegistry!
+    nf_path = repo / "analysis" / "ef" / "outputs" / "numbers.json"
+    nf_path.unlink()
+    created_mid = {"done": False}
+
+    def _create_absent_after_probe(raw_path, repo_root, cache):
+        res = real_load_vf(raw_path, repo_root, cache)
+        if not created_mid["done"] and str(raw_path).endswith("numbers.json"):
+            created_mid["done"] = True
+            nf_path.write_text(nf_v2, encoding="utf-8")
+        return res
+
+    monkeypatch.setattr(cpv, "_load_value_file_cached", _create_absent_after_probe)
+    res_absent = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    monkeypatch.undo()
+    assert res_absent["claims"]["C1"]["status"] == "contradiction", res_absent["claims"]["C1"]
+    assert res_absent["claims"]["C1"]["blocking_reasons"]
+
+    # 8. [R6 P2-2] Strict-rejection recovery deduplicates duplicate sources and bounds
+    # diagnostic output (1,000 duplicate matching sources + 1,000-char id -> small linear output)!
+    dup_matching = ",".join(['"source":{"path":"analysis/ef/outputs/results.csv"}'] * 1000)
+    write_file(
+        repo,
+        "analysis/ef/outputs/numbers.json",
+        '{"values":[{"id":"' + ("x" * 1000) + '","value":1,' + dup_matching + '}]}\n',
+    )
+    res_amp = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_amp["claims"]["C1"]["status"] == "contradiction"
+    assert len(res_amp["claims"]["C1"]["contradictions"]) <= 5
+    serialized_amp = json.dumps(res_amp)
+    assert len(serialized_amp) < 25_000, f"amplified output size: {len(serialized_amp)} bytes"
+
+    # 9. [R7 P2-2] Duplicate elements INSIDE a single `sources` array are deduplicated & slot-budgeted,
+    # and lone-surrogate IDs are sanitized BEFORE 200-char truncation!
+    valid_src = (
+        f'{{"path":"analysis/ef/outputs/results.csv","root":"repo",'
+        f'"sha256":"{csv_fresh_sha}","locator":{{"row":0,"column":"v"}},"role":"value"}}'
+    )
+    dup_arr = ",".join([valid_src] * 1000)
+    write_file(
+        repo,
+        "analysis/ef/outputs/numbers.json",
+        '{"values":[{"id":"' + ("\\ud800" * 300) + '","value":99,"sources":[' + dup_arr + ']}],"values":[]}\n',
+    )
+    res_arr = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_arr["claims"]["C1"]["status"] == "contradiction"
+    assert len(res_arr["claims"]["C1"]["contradictions"]) <= 5
+    serialized_arr = json.dumps(res_arr)
+    assert len(serialized_arr) < 25_000, f"amplified array output size: {len(serialized_arr)} bytes"
+    for c_item in res_arr["claims"]["C1"]["contradictions"]:
+        if c_item.get("number_id") is not None:
+            assert len(c_item["number_id"]) <= 200, len(c_item["number_id"])
+
+    # 10. [R7 P1-4] Negative source-alias membership probe MUST be bound into SnapshotRegistry:
+    # (a) Absent future alias published by directory rename right after negative probe -> contradiction!
+    staging_dir = repo / "analysis" / "ef" / "staging"
+    published_dir = repo / "analysis" / "ef" / "published"
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    os.link(repo / "analysis" / "ef" / "outputs" / "results.csv", staging_dir / "alias.csv")
+    write_file(
+        repo,
+        "analysis/ef/outputs/numbers.json",
+        json.dumps({
+            "values": [
+                make_number_entry(
+                    "k_pub",
+                    99,
+                    source_path="analysis/ef/published/alias.csv",
+                    source_sha256=csv_fresh_sha,
+                    locator={"row": 0, "column": "v"},
+                )
+            ]
+        }),
+    )
+    real_sp_match = cpv._source_path_matches_tables
+    pub_done = {"flag": False}
+
+    def _publish_after_negative_probe(*args, **kwargs):
+        matched_flag = real_sp_match(*args, **kwargs)
+        if not matched_flag and not pub_done["flag"] and str(args[0]).endswith("published/alias.csv"):
+            pub_done["flag"] = True
+            staging_dir.rename(published_dir)
+        return matched_flag
+
+    monkeypatch.setattr(cpv, "_source_path_matches_tables", _publish_after_negative_probe)
+    res_pub = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    monkeypatch.undo()
+    assert res_pub["claims"]["C1"]["status"] == "contradiction", res_pub["claims"]["C1"]
+    assert res_pub["claims"]["C1"]["blocking_reasons"]
+
+    # (b) Existing unrelated file atomically replaced by hard link to table right after negative probe!
+    other_file = repo / "analysis" / "ef" / "published" / "other.csv"
+    other_file.write_text("v\n1\n", encoding="utf-8")
+    link_tmp = repo / "analysis" / "ef" / "published" / "other.link.tmp"
+    os.link(repo / "analysis" / "ef" / "outputs" / "results.csv", link_tmp)
+    write_file(
+        repo,
+        "analysis/ef/outputs/numbers.json",
+        json.dumps({
+            "values": [
+                make_number_entry(
+                    "k_other",
+                    99,
+                    source_path="analysis/ef/published/other.csv",
+                    source_sha256=csv_fresh_sha,
+                    locator={"row": 0, "column": "v"},
+                )
+            ]
+        }),
+    )
+    rep_done = {"flag": False}
+
+    def _replace_with_hardlink_after_probe(*args, **kwargs):
+        matched_flag = real_sp_match(*args, **kwargs)
+        if not matched_flag and not rep_done["flag"] and str(args[0]).endswith("published/other.csv"):
+            rep_done["flag"] = True
+            os.replace(link_tmp, other_file)
+        return matched_flag
+
+    monkeypatch.setattr(cpv, "_source_path_matches_tables", _replace_with_hardlink_after_probe)
+    res_rep = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    monkeypatch.undo()
+    assert res_rep["claims"]["C1"]["status"] == "contradiction", res_rep["claims"]["C1"]
+    assert res_rep["claims"]["C1"]["blocking_reasons"]
+
+    # 11. [R8 P1-1] Nonregular negative probes (symlink, FIFO, directory) on BOTH source aliases
+    # AND auto-discovered `numbers.json` catch mid-verdict swaps to regular files!
+    for kind in ("symlink", "fifo", "dir"):
+        if kind == "fifo" and not hasattr(os, "mkfifo"):
+            continue
+        alias_rel = f"analysis/ef/published/nonreg_{kind}.csv"
+        alias_p = repo / alias_rel
+        if alias_p.is_dir() and not alias_p.is_symlink():
+            alias_p.rmdir()
+        elif alias_p.exists() or alias_p.is_symlink():
+            alias_p.unlink()
+        if kind == "symlink":
+            alias_p.symlink_to(repo / "analysis" / "ef" / "outputs" / "results.csv")
+        elif kind == "fifo":
+            os.mkfifo(alias_p)
+        else:
+            alias_p.mkdir()
+        write_file(
+            repo,
+            "analysis/ef/outputs/numbers.json",
+            json.dumps({
+                "values": [
+                    make_number_entry(
+                        f"k_nr_{kind}",
+                        99,
+                        source_path=alias_rel,
+                        source_sha256=csv_fresh_sha,
+                        locator={"row": 0, "column": "v"},
+                    )
+                ]
+            }),
+        )
+        swapped_nr = {"done": False}
+
+        def _swap_nonreg_to_hardlink(*args, **kwargs):
+            matched_flag = real_sp_match(*args, **kwargs)
+            if not matched_flag and not swapped_nr["done"] and str(args[0]).endswith(f"nonreg_{kind}.csv"):
+                swapped_nr["done"] = True
+                if alias_p.is_dir() and not alias_p.is_symlink():
+                    alias_p.rmdir()
+                else:
+                    alias_p.unlink()
+                os.link(repo / "analysis" / "ef" / "outputs" / "results.csv", alias_p)
+            return matched_flag
+
+        monkeypatch.setattr(cpv, "_source_path_matches_tables", _swap_nonreg_to_hardlink)
+        res_nr = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+        monkeypatch.undo()
+        assert res_nr["claims"]["C1"]["status"] == "contradiction", (kind, res_nr["claims"]["C1"])
+
+    # Auto-discovered `numbers.json` starting as a symlink and swapped to a contradictory fragment!
+    nf_sym = repo / "analysis" / "ef" / "outputs" / "numbers.json"
+    nf_sym.unlink()
+    nf_sym.symlink_to(repo / "analysis" / "ef" / "outputs" / "results.csv")
+    sym_vf_done = {"flag": False}
+
+    def _swap_sym_vf(raw_path, repo_root, cache):
+        res = real_load_vf(raw_path, repo_root, cache)
+        if not sym_vf_done["flag"] and str(raw_path).endswith("numbers.json"):
+            sym_vf_done["flag"] = True
+            nf_sym.unlink()
+            nf_sym.write_text(nf_v2, encoding="utf-8")
+        return res
+
+    monkeypatch.setattr(cpv, "_load_value_file_cached", _swap_sym_vf)
+    res_sym_vf = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    monkeypatch.undo()
+    assert res_sym_vf["claims"]["C1"]["status"] == "contradiction", res_sym_vf["claims"]["C1"]
+
+    # 12. [R8 P1-2] Transiently renaming the table's parent dir during `_build_table_match_keys`
+    # and restoring it before discovery MUST NOT lose the table's inode or produce `verified`!
+    hl_alias = repo / "analysis" / "ef" / "published" / "hl_table.csv"
+    if hl_alias.exists():
+        hl_alias.unlink()
+    os.link(repo / "analysis" / "ef" / "outputs" / "results.csv", hl_alias)
+    write_file(
+        repo,
+        "analysis/ef/outputs/numbers.json",
+        json.dumps({
+            "values": [
+                make_number_entry(
+                    "k_hl_blink",
+                    99,
+                    source_path="analysis/ef/published/hl_table.csv",
+                    source_sha256=csv_fresh_sha,
+                    locator={"row": 0, "column": "v"},
+                )
+            ]
+        }),
+    )
+    real_build_keys = cpv._build_table_match_keys
+    out_dir = repo / "analysis" / "ef" / "outputs"
+    out_hidden = repo / "analysis" / "ef" / "outputs_hidden"
+
+    def _blink_outputs_during_keys(*args, **kwargs):
+        out_dir.rename(out_hidden)
+        try:
+            return real_build_keys(*args, **kwargs)
+        finally:
+            out_hidden.rename(out_dir)
+
+    monkeypatch.setattr(cpv, "_build_table_match_keys", _blink_outputs_during_keys)
+    res_blink = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    monkeypatch.undo()
+    assert res_blink["claims"]["C1"]["status"] == "contradiction", res_blink["claims"]["C1"]
+
+    # 13. [R8 P2-1] A static unchanged unreadable (chmod 000) unrelated CSV MUST NOT cause a
+    # false `source_changed_during_verification` contradiction!
+    if os.geteuid() != 0:
+        unreadable_csv = repo / "analysis" / "ef" / "published" / "unreadable_unrelated.csv"
+        unreadable_csv.write_text("v\n1\n", encoding="utf-8")
+        unreadable_sha = sha_text("v\n1\n")
+        unreadable_csv.chmod(0o000)
+        try:
+            write_file(
+                repo,
+                "analysis/ef/outputs/numbers.json",
+                json.dumps({
+                    "values": [
+                        make_number_entry(
+                            "k_unreadable_other",
+                            1,
+                            source_path="analysis/ef/published/unreadable_unrelated.csv",
+                            source_sha256=unreadable_sha,
+                            locator={"row": 0, "column": "v"},
+                        )
+                    ]
+                }),
+            )
+            res_unr = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+            assert res_unr["claims"]["C1"]["status"] == "verified", res_unr["claims"]["C1"]
+        finally:
+            unreadable_csv.chmod(0o644)
+
+    # 14. [R9 P1-1 & P1-2] Unreadable (chmod 000) auto-discovered `numbers.json` replaced
+    # mid-verdict becomes a contradiction, AND an interrupted read (`changed while read`)
+    # is never cached against the replacement's identity across claims!
+    if os.geteuid() != 0:
+        nf_unr = repo / "analysis" / "ef" / "outputs" / "numbers.json"
+        nf_unr.write_text('{"values": []}\n', encoding="utf-8")
+        nf_unr.chmod(0o000)
+        swapped_unr = {"done": False}
+        try:
+            def _swap_unr_vf(raw_path, repo_root, cache):
+                res = real_load_vf(raw_path, repo_root, cache)
+                if not swapped_unr["done"] and str(raw_path).endswith("numbers.json"):
+                    swapped_unr["done"] = True
+                    tmp_u = repo / "analysis" / "ef" / "outputs" / "numbers.json.tmp"
+                    tmp_u.write_text(nf_v2, encoding="utf-8")
+                    os.replace(tmp_u, nf_unr)
+                return res
+
+            monkeypatch.setattr(cpv, "_load_value_file_cached", _swap_unr_vf)
+            res_u_swap = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+            monkeypatch.undo()
+            assert res_u_swap["claims"]["C1"]["status"] == "contradiction", res_u_swap["claims"]["C1"]
+        finally:
+            if nf_unr.exists():
+                nf_unr.chmod(0o644)
+
+    # Interrupted read (`changed while read`) returns contradiction for C1 AND is NOT cached for C2!
+    nf_int = repo / "analysis" / "ef" / "outputs" / "numbers.json"
+    nf_int.write_text('{"values": []}\n', encoding="utf-8")
+    real_read_bytes = cpv._read_contained_regular_bytes
+    int_done = {"flag": False}
+
+    def _interrupt_read(raw_path, repo_root):
+        if not int_done["flag"] and str(raw_path).endswith("numbers.json"):
+            int_done["flag"] = True
+            tmp_i = repo / "analysis" / "ef" / "outputs" / "numbers.json.tmp"
+            tmp_i.write_text(nf_v2, encoding="utf-8")
+            os.replace(tmp_i, nf_int)
+            return None, None, "unreadable", "changed while read"
+        return real_read_bytes(raw_path, repo_root)
+
+    monkeypatch.setattr(cpv, "_read_contained_regular_bytes", _interrupt_read)
+    res_int = cpv.verify_ledger_provenance(ledger_two_claims, repo, default_mode="no-contradictions")
+    monkeypatch.undo()
+    assert res_int["claims"]["C1"]["status"] == "contradiction", res_int["claims"]["C1"]
+    assert res_int["claims"]["C2"]["status"] == "contradiction", res_int["claims"]["C2"]

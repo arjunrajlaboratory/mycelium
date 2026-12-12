@@ -486,7 +486,9 @@ def _value_findings(manifest_path: Path, repo_root: str | None,
     import check_report_values
 
     try:
-        document = json.loads(manifest_path.read_text(encoding="utf-8"))
+        document = check_report_values.load_json_strict_keys(
+            manifest_path.read_text(encoding="utf-8")
+        )
         entries = check_report_values.number_entries(document)
     except FileNotFoundError:
         return [], f"not found: {manifest_path}"

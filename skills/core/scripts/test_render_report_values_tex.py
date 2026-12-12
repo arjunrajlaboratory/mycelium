@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 import sys
 from pathlib import Path
 
@@ -287,3 +289,73 @@ def test_ids_that_cannot_form_a_tex_macro_are_a_clear_error() -> None:
 ])
 def test_significant_figures_round_integer_places_too(value, sig, expected) -> None:
     assert rrv.round_significant(value, sig) == expected
+
+
+@pytest.mark.parametrize("raw_manifest", [
+    '{"numbers": [{"id": "n", "value": 1, "source": {"role": "value", "role": "dependency"}}]}\n',
+    '{"numbers": [{"id": "n", "value": NaN}]}\n',
+    '{"numbers": [{"id": "n", "value": 1e999}]}\n',
+    '[]\n',
+])
+def test_cli_rejects_duplicate_keys_non_finite_and_non_object_manifest(
+    tmp_path: Path, raw_manifest: str
+) -> None:
+    manifest_path = tmp_path / "reports" / ".manifest.json"
+    manifest_path.parent.mkdir(parents=True)
+    manifest_path.write_text(raw_manifest, encoding="utf-8")
+    assert rrv.main([str(manifest_path)]) == 2
+    assert not (tmp_path / "reports" / "build" / "report_values.tex").exists()
+
+
+def test_cli_lone_surrogate_preserves_existing_tex_output(tmp_path: Path) -> None:
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text('{"numbers": [{"id": "x", "value": "\\ud800"}]}\n', encoding="utf-8")
+    out_path = tmp_path / "out.tex"
+    out_path.write_text("keep", encoding="utf-8")
+    assert rrv.main([str(manifest_path), "-o", str(out_path)]) == 1
+    assert out_path.read_text(encoding="utf-8") == "keep"
+
+
+def test_cli_preserves_output_symlink_and_writes_target_atomically(tmp_path: Path) -> None:
+    actual = tmp_path / "actual.tex"
+    actual.write_text("original", encoding="utf-8")
+    link = tmp_path / "out.tex"
+    link.symlink_to(actual)
+
+    bad_manifest = tmp_path / "bad.json"
+    bad_manifest.write_text('{"numbers": [{"id": "x", "value": "\\ud800"}]}\n', encoding="utf-8")
+    assert rrv.main([str(bad_manifest), "-o", str(link)]) == 1
+    assert link.is_symlink()
+    assert actual.read_text(encoding="utf-8") == "original"
+
+    good_manifest = tmp_path / "good.json"
+    good_manifest.write_text('{"numbers": [{"id": "n_samples", "value": 48}]}\n', encoding="utf-8")
+    assert rrv.main([str(good_manifest), "-o", str(link)]) == 0
+    assert link.is_symlink()
+    assert "\\newcommand{\\NSamples}{48}" in actual.read_text(encoding="utf-8")
+
+
+def test_cli_refuses_non_regular_fifo_output_through_symlink(tmp_path: Path) -> None:
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("mkfifo not supported")
+    fifo = tmp_path / "target.tex"
+    os.mkfifo(fifo)
+    link = tmp_path / "out.tex"
+    link.symlink_to(fifo)
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text('{"numbers": [{"id": "count", "value": 42}]}\n', encoding="utf-8")
+    assert rrv.main([str(manifest), "-o", str(link)]) == 1
+    assert stat.S_ISFIFO(os.lstat(fifo).st_mode)
+    assert link.is_symlink()
+
+
+def test_ambiguous_numbers_and_values_manifest_is_rejected(tmp_path: Path) -> None:
+    amb = {"numbers": [], "values": [{"key": "y", "value": 2}]}
+    with pytest.raises(ValueError, match="both 'numbers' and 'values'"):
+        rrv.render(amb)
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps(amb) + "\n", encoding="utf-8")
+    out_path = tmp_path / "out.tex"
+    out_path.write_text("keep", encoding="utf-8")
+    assert rrv.main([str(manifest), "-o", str(out_path)]) == 2
+    assert out_path.read_text(encoding="utf-8") == "keep"

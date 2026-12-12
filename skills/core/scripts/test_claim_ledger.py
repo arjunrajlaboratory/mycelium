@@ -3147,11 +3147,11 @@ def test_provenance_modes_verify_cli_and_fable_c2_non_blocking(
             "schema": "mycelium.numbers.v1",
             "values": [{
                 "key": "cov_n",
-                "value": 2,
+                "value": 1,
                 "source": {
                     "path": "analysis/demo/out_cov.csv",
                     "sha256": table_sha,
-                    "locator": {"row": 1, "column": "y"},
+                    "locator": {"row": 0, "column": "covered"},
                 },
             }],
         }),
@@ -3198,11 +3198,11 @@ def test_provenance_modes_verify_cli_and_fable_c2_non_blocking(
             "schema": "mycelium.numbers.v1",
             "values": [{
                 "key": "cov_n",
-                "value": 2,
+                "value": 1,
                 "source": {
                     "path": "analysis/demo/out_cov.csv",
                     "sha256": "0" * 64,
-                    "locator": {"row": 1, "column": "y"},
+                    "locator": {"row": 0, "column": "covered"},
                 },
             }],
         }),
@@ -3268,7 +3268,7 @@ def test_codex_verification_round1_overrides_conjectures_stale_publish_auto_valu
             "values": [{
                 "key": "n_val",
                 "value": 1,
-                "source": {"path": table_rel, "sha256": table_sha, "locator": {"row": 1}},
+                "source": {"path": table_rel, "sha256": table_sha, "locator": {"row": 0}},
             }]
         }),
     )
@@ -3284,7 +3284,7 @@ def test_codex_verification_round1_overrides_conjectures_stale_publish_auto_valu
             "values": [{
                 "key": "n_val",
                 "value": 999,
-                "source": {"path": table_rel, "sha256": table_sha, "locator": {"row": 1}},
+                "source": {"path": table_rel, "sha256": table_sha, "locator": {"row": 0}},
             }]
         }),
     )
@@ -3418,7 +3418,7 @@ def test_codex_verification_round2_same_second_failure_value_race_and_nonblockin
     t_sha = hashlib.sha256((r2 / rel_t).read_bytes()).hexdigest()
     num_p = _write(
         r2 / "analysis" / "demo" / "outputs" / "numbers.json",
-        json.dumps({"values": [{"key": "k", "value": 1, "source": {"path": rel_t, "sha256": t_sha, "locator": {"row": 1}}}]}),
+        json.dumps({"values": [{"key": "k", "value": 1, "source": {"path": rel_t, "sha256": t_sha, "locator": {"row": 0}}}]}),
     )
     ev0 = cl.evaluate_ledger(l2, r2)
     rev = _write(
@@ -3431,7 +3431,7 @@ def test_codex_verification_round2_same_second_failure_value_race_and_nonblockin
         # Mutate numbers.json RIGHT AFTER ev_pre hashed V1, before provenance runs!
         _write(
             num_p,
-            json.dumps({"values": [{"key": "k", "value": 2, "source": {"path": rel_t, "sha256": t_sha, "locator": {"row": 1}}}]}),
+            json.dumps({"values": [{"key": "k", "value": 2, "source": {"path": rel_t, "sha256": t_sha, "locator": {"row": 0}}}]}),
         )
         return orig_verify(*args, **kwargs)
 
@@ -3474,7 +3474,7 @@ def test_r3_p2_1_ingest_review_catches_value_file_restored_after_provenance(
                 {
                     "key": "k_stale",
                     "value": 999,
-                    "source": {"path": rel_t1, "sha256": bad_sha, "locator": {"row": 1}},
+                    "source": {"path": rel_t1, "sha256": bad_sha, "locator": {"row": 0}},
                 }
             ]
         }
@@ -3521,7 +3521,7 @@ def test_r3_p2_1_ingest_review_catches_value_file_restored_after_provenance(
                 {
                     "key": "k_stale",
                     "value": 999,
-                    "source": {"path": rel_t2, "sha256": bad_sha, "locator": {"row": 1}},
+                    "source": {"path": rel_t2, "sha256": bad_sha, "locator": {"row": 0}},
                 }
             ]
         }
@@ -3588,7 +3588,7 @@ def test_r4_p2_3_and_p2_4_clear_loop_cache_eviction_and_full_review_race_blockin
                 {
                     "key": "k_ok",
                     "value": 1,
-                    "source": {"path": rel_t2, "sha256": t2_sha, "locator": {"row": 1}},
+                    "source": {"path": rel_t2, "sha256": t2_sha, "locator": {"row": 0}},
                 }
             ]
         }
@@ -3599,7 +3599,7 @@ def test_r4_p2_3_and_p2_4_clear_loop_cache_eviction_and_full_review_race_blockin
                 {
                     "key": "k_ok",
                     "value": 1,
-                    "source": {"path": rel_t2, "sha256": "0" * 64, "locator": {"row": 1}},
+                    "source": {"path": rel_t2, "sha256": "0" * 64, "locator": {"row": 0}},
                 }
             ]
         }
@@ -3647,7 +3647,7 @@ def test_r4_p2_3_and_p2_4_clear_loop_cache_eviction_and_full_review_race_blockin
                 {
                     "key": "k_bad",
                     "value": 999,
-                    "source": {"path": rel_t1, "sha256": "0" * 64, "locator": {"row": 1}},
+                    "source": {"path": rel_t1, "sha256": "0" * 64, "locator": {"row": 0}},
                 }
             ]
         }
@@ -3702,10 +3702,10 @@ def test_r5_p2_1_and_p2_2_ev_final_rollback_and_dot_slash_value_file_normalizati
     rel_t1 = "analysis/demo/out_cov.csv"
     t1_sha = hashlib.sha256((repo_r / rel_t1).read_bytes()).hexdigest()
     good_payload = json.dumps(
-        {"values": [{"key": "k", "value": 1, "source": {"path": rel_t1, "sha256": t1_sha, "locator": {"row": 1}}}]}
+        {"values": [{"key": "k", "value": 1, "source": {"path": rel_t1, "sha256": t1_sha, "locator": {"row": 0}}}]}
     )
     stale_payload = json.dumps(
-        {"values": [{"key": "k", "value": 1, "source": {"path": rel_t1, "sha256": "0" * 64, "locator": {"row": 1}}}]}
+        {"values": [{"key": "k", "value": 1, "source": {"path": rel_t1, "sha256": "0" * 64, "locator": {"row": 0}}}]}
     )
     num_r = _write(repo_r / "analysis" / "demo" / "outputs" / "numbers.json", good_payload)
     orig_st_r = num_r.stat()
@@ -3757,7 +3757,7 @@ def test_r5_p2_1_and_p2_2_ev_final_rollback_and_dot_slash_value_file_normalizati
     _write(
         repo_d / "numbers.json",
         json.dumps(
-            {"values": [{"key": "k", "value": 1, "source": {"path": rel_t1, "sha256": t1_d_sha, "locator": {"row": 1}}}]}
+            {"values": [{"key": "k", "value": 1, "source": {"path": rel_t1, "sha256": t1_d_sha, "locator": {"row": 0}}}]}
         ),
     )
     ledger_d.get_claim("C1").value_files.append("./numbers.json")
@@ -3791,10 +3791,10 @@ def test_r6_p2_1_late_upstream_race_on_standing_claim_rolls_back_downstream_clea
     rel_t1 = "analysis/demo/out_cov.csv"
     t1_sha = hashlib.sha256((repo / rel_t1).read_bytes()).hexdigest()
     good_payload = json.dumps(
-        {"values": [{"key": "k", "value": 1, "source": {"path": rel_t1, "sha256": t1_sha, "locator": {"row": 1}}}]}
+        {"values": [{"key": "k", "value": 1, "source": {"path": rel_t1, "sha256": t1_sha, "locator": {"row": 0}}}]}
     )
     stale_payload = json.dumps(
-        {"values": [{"key": "k", "value": 1, "source": {"path": rel_t1, "sha256": "0" * 64, "locator": {"row": 1}}}]}
+        {"values": [{"key": "k", "value": 1, "source": {"path": rel_t1, "sha256": "0" * 64, "locator": {"row": 0}}}]}
     )
     num_p = _write(repo / "analysis" / "demo" / "outputs" / "numbers.json", good_payload)
     orig_st = num_p.stat()

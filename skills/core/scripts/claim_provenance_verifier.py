@@ -146,6 +146,10 @@ def _normalize_repo_rel_posix(raw: Any) -> str | None:
     s = raw.strip()
     if not s or "\x00" in s or "<v>" in s or "://" in s:
         return None
+    try:
+        s.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
     norm = s.replace("\\", "/")
     if norm.startswith("/"):
         return None
@@ -188,6 +192,10 @@ def _frame_lineage_path(
         if norm:
             return norm
     if not isinstance(raw, str) or not raw or "<v>" in raw or "://" in raw or "\x00" in raw:
+        return None
+    try:
+        raw.encode("utf-8")
+    except UnicodeEncodeError:
         return None
     if not os.path.isabs(raw):
         return _normalize_repo_rel_posix(raw)
@@ -251,6 +259,10 @@ def _safe_repo_path(root: Path, base: str, raw: str) -> tuple[str | None, str | 
     """Resolve ``raw`` relative to ``base`` inside ``root`` without traversing symlinks."""
     if not isinstance(raw, str) or not raw or "\x00" in raw or "://" in raw:
         return None, "external"
+    try:
+        raw.encode("utf-8")
+    except UnicodeEncodeError:
+        return None, "external"
     joined = posixpath.join(base.replace(os.sep, "/"), raw.replace(os.sep, "/"))
     if posixpath.isabs(joined):
         root_abs = Path(os.path.abspath(root)).as_posix()
@@ -294,6 +306,10 @@ def _validate_contained_rel_parts(
         return None, None, "unsafe", "path must be a string"
     if "\x00" in raw_path:
         return None, None, "unsafe", "path contains NUL byte"
+    try:
+        raw_path.encode("utf-8")
+    except UnicodeEncodeError:
+        return None, None, "unsafe", "path is not valid UTF-8"
     s = raw_path.strip()
     if not s:
         return None, None, "unsafe", "empty path"
@@ -304,15 +320,11 @@ def _validate_contained_rel_parts(
         return None, None, "unsafe", f"path must be repo-relative, not absolute: {raw_path!r}"
     if ".." in p.parts:
         return None, None, "unsafe", f"path must not contain '..': {raw_path!r}"
-    root_abs = Path(os.path.abspath(repo_root))
-    candidate = Path(os.path.abspath(root_abs / p))
-    try:
-        rel = candidate.relative_to(root_abs)
-    except ValueError:
-        return None, None, "unsafe", f"path escapes repository root: {raw_path!r}"
-    if not rel.parts:
+    root_abs = crv._root_for_traversal(repo_root)
+    rel_parts = tuple(part for part in p.parts if part and part != ".")
+    if not rel_parts:
         return None, None, "unsafe", f"path refers to repository root: {raw_path!r}"
-    return root_abs, rel.parts, None, None
+    return root_abs, rel_parts, None, None
 
 
 def _is_symlink_open_error(exc: OSError) -> bool:
@@ -504,10 +516,11 @@ def _stable_sha256_regular(path: Path) -> tuple[str | None, dict[str, int] | Non
 class _FileHashCache:
     """Stable read-only hash cache for regular files (pinned ``dir_fd``, ``O_NOFOLLOW | O_NONBLOCK``)."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, snapshot_registry: Any | None = None) -> None:
         self._digests: dict[
             tuple[str, str, tuple[int, int, int, int, int]], tuple[str, dict[str, int]]
         ] = {}
+        self._snapshot_registry = snapshot_registry
 
     def digest_with_identity_contained(
         self,
@@ -526,7 +539,8 @@ class _FileHashCache:
             return None, None, err_kind, err_detail
         root_abs, rel_parts, _, _ = _validate_contained_rel_parts(raw_path, repo_root)
         assert root_abs is not None and rel_parts is not None
-        cache_scope = os.path.realpath(root_abs) + "/" + "/".join(rel_parts)
+        rel_key = "/".join(rel_parts)
+        cache_scope = os.path.realpath(root_abs) + "/" + rel_key
         fallback = root_abs.joinpath(*rel_parts)
         ident = _identity_tuple(before)
         try:
@@ -537,6 +551,16 @@ class _FileHashCache:
                 except OSError:
                     on_path = None
                 if on_path is not None and _identity_tuple(on_path) == ident:
+                    if self._snapshot_registry is not None:
+                        if algo == "sha256":
+                            if not self._snapshot_registry.record_or_check(
+                                rel_key=rel_key, ident=ident, digest=cached[0], parts=rel_parts
+                            ):
+                                return None, None, "unreadable", "changed while read"
+                        elif not self._snapshot_registry.record_probe(
+                            rel_key=rel_key, parts=rel_parts, state=("regular", ident)
+                        ):
+                            return None, None, "unreadable", "changed while read"
                     return cached[0], cached[1], None, None
 
             h = hashlib.sha256() if algo == "sha256" else hashlib.md5()
@@ -556,6 +580,16 @@ class _FileHashCache:
             ):
                 return None, None, "unreadable", "changed while read"
             digest = h.hexdigest()
+            if self._snapshot_registry is not None:
+                if algo == "sha256":
+                    if not self._snapshot_registry.record_or_check(
+                        rel_key=rel_key, ident=ident, digest=digest, parts=rel_parts
+                    ):
+                        return None, None, "unreadable", "changed while read"
+                elif not self._snapshot_registry.record_probe(
+                    rel_key=rel_key, parts=rel_parts, state=("regular", ident)
+                ):
+                    return None, None, "unreadable", "changed while read"
             ident_dict = _identity_dict(before)
             self._digests[(cache_scope, algo, ident)] = (digest, ident_dict)
             return digest, ident_dict, None, None
@@ -1869,7 +1903,7 @@ def _build_safe_index_readonly(
     - Opens every regular source file with ``O_RDONLY | O_NONBLOCK | O_NOFOLLOW`` and
       checks ``S_ISREG`` on the descriptor so FIFOs/special files never block.
     """
-    root = Path(os.path.abspath(repo_root))
+    root = crv._root_for_traversal(repo_root)
     root_real = os.path.realpath(root)
     sources: dict[str, Any] = {}
     manifest_meta: dict[str, dict[str, Any]] = {}
@@ -2168,7 +2202,7 @@ def _load_manifest_action_metadata(
     repo_root: Path,
 ) -> tuple[dict[str, dict[str, Any]], _CallMetadataIndex]:
     """Scan ``.living/log/data-lineage/*.json`` safely and return ``(event_meta, call_meta)``."""
-    root = Path(os.path.abspath(repo_root))
+    root = crv._root_for_traversal(repo_root)
     root_real = os.path.realpath(root)
     meta_by_event: dict[str, dict[str, Any]] = {}
     call_meta = _CallMetadataIndex()
@@ -6813,17 +6847,56 @@ def _build_table_match_keys(
     tables_norm: set[str],
     repo_root: Path,
     root_real: str,
+    *,
+    snapshot_registry: Any | None = None,
+    root_dev_ino: tuple[int, int] | None = None,
 ) -> tuple[set[str], set[tuple[int, int]]]:
-    """Build ``(path_keys, dev_ino_keys)`` for alias-safe matching against ``tables_norm``."""
+    """Build ``(path_keys, dev_ino_keys)`` for alias-safe matching against ``tables_norm``.
+
+    Anchors ``dev_ino_keys`` on verified table snapshots already recorded in
+    ``snapshot_registry`` and cross-checks fresh probes against them so a
+    transient rename during membership setup can never drop a table's inode
+    identity or produce a false verified verdict.
+    """
+    root_orig = crv._root_for_traversal(repo_root)
     path_keys: set[str] = set()
     dev_ino_keys: set[tuple[int, int]] = set()
     for rel in tables_norm:
         path_keys.add(rel)
+        prev_ident = (
+            snapshot_registry.observed_regular_ident(rel)
+            if snapshot_registry is not None
+            else None
+        )
+        if prev_ident is not None:
+            dev_ino_keys.add((prev_ident[0], prev_ident[1]))
+        _rabs, rel_parts, _vk, _vd = _validate_contained_rel_parts(rel, repo_root)
         fd, parent_fd, _leaf, st, err_kind, _ = _open_contained_regular_fd(rel, repo_root)
         if err_kind is not None or fd is None or parent_fd is None or st is None:
+            if snapshot_registry is not None:
+                if prev_ident is not None:
+                    snapshot_registry.conflicted_rel_key.add(rel)
+                elif rel_parts is not None:
+                    state = crv._probe_contained_state(
+                        root_orig, rel_parts, rel, expected_root_dev_ino=root_dev_ino
+                    )
+                    snapshot_registry.record_probe(
+                        rel_key=rel, parts=rel_parts, state=state, root_dev_ino=root_dev_ino
+                    )
             continue
         os.close(fd)
         os.close(parent_fd)
+        cur_ident = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        if snapshot_registry is not None:
+            if prev_ident is not None and prev_ident != cur_ident:
+                snapshot_registry.conflicted_rel_key.add(rel)
+            elif rel_parts is not None:
+                snapshot_registry.record_probe(
+                    rel_key=rel,
+                    parts=rel_parts,
+                    state=("regular", cur_ident),
+                    root_dev_ino=root_dev_ino,
+                )
         spelled = io_observer.canonical_spelling(root_real, rel)
         if spelled:
             spelled_norm = _normalize_repo_rel_posix(spelled)
@@ -6840,6 +6913,9 @@ def _source_path_matches_tables(
     repo_root: Path,
     root_real: str,
     probe_cache: dict[str, tuple[str | None, tuple[int, int] | None]],
+    *,
+    snapshot_registry: Any | None = None,
+    root_dev_ino: tuple[int, int] | None = None,
 ) -> bool:
     sp = _normalize_repo_rel_posix(raw_src_path)
     if not sp:
@@ -6847,15 +6923,40 @@ def _source_path_matches_tables(
     if sp in path_keys:
         return True
     if sp not in probe_cache:
-        fd, parent_fd, _leaf, st, err_kind, _ = _open_contained_regular_fd(sp, repo_root)
-        if err_kind is None and fd is not None and parent_fd is not None and st is not None:
-            os.close(fd)
-            os.close(parent_fd)
-            spelled = io_observer.canonical_spelling(root_real, sp)
-            spelled_norm = _normalize_repo_rel_posix(spelled) if spelled else None
-            probe_cache[sp] = (spelled_norm, (st.st_dev, st.st_ino))
-        else:
+        _rabs, sp_parts, _vk, _vd = _validate_contained_rel_parts(sp, repo_root)
+        if sp_parts is None:
             probe_cache[sp] = (None, None)
+        else:
+            root_orig = crv._root_for_traversal(repo_root)
+            state = crv._probe_contained_state(
+                root_orig, sp_parts, sp, expected_root_dev_ino=root_dev_ino
+            )
+            if state[0] == "regular" and state[1] is not None:
+                ident = state[1]
+                dev_ino_val = (ident[0], ident[1])
+                spelled = io_observer.canonical_spelling(root_real, sp)
+                spelled_norm = _normalize_repo_rel_posix(spelled) if spelled else None
+                probe_cache[sp] = (spelled_norm, dev_ino_val)
+                if (
+                    snapshot_registry is not None
+                    and not (spelled_norm is not None and spelled_norm in path_keys)
+                    and dev_ino_val not in dev_ino_keys
+                ):
+                    snapshot_registry.record_probe(
+                        rel_key=sp,
+                        parts=sp_parts,
+                        state=state,
+                        root_dev_ino=root_dev_ino,
+                    )
+            else:
+                probe_cache[sp] = (None, None)
+                if snapshot_registry is not None:
+                    snapshot_registry.record_probe(
+                        rel_key=sp,
+                        parts=sp_parts,
+                        state=state,
+                        root_dev_ino=root_dev_ino,
+                    )
     spelled_norm, dev_ino = probe_cache[sp]
     if spelled_norm is not None and spelled_norm in path_keys:
         return True
@@ -6871,6 +6972,9 @@ def _entry_matches_tables(
     repo_root: Path,
     root_real: str,
     probe_cache: dict[str, tuple[str | None, tuple[int, int] | None]],
+    *,
+    snapshot_registry: Any | None = None,
+    root_dev_ino: tuple[int, int] | None = None,
 ) -> bool:
     """Return True if a registered value entry references any table in ``path_keys``/``dev_ino_keys``."""
     if not isinstance(entry, dict) or (not path_keys and not dev_ino_keys):
@@ -6878,66 +6982,363 @@ def _entry_matches_tables(
     source = entry.get("source")
     if isinstance(source, dict):
         if _source_path_matches_tables(
-            source.get("path"), path_keys, dev_ino_keys, repo_root, root_real, probe_cache
+            source.get("path"),
+            path_keys,
+            dev_ino_keys,
+            repo_root,
+            root_real,
+            probe_cache,
+            snapshot_registry=snapshot_registry,
+            root_dev_ino=root_dev_ino,
         ):
             return True
     sources = entry.get("sources")
     if isinstance(sources, list):
         for item in sources:
             if isinstance(item, dict) and _source_path_matches_tables(
-                item.get("path"), path_keys, dev_ino_keys, repo_root, root_real, probe_cache
+                item.get("path"),
+                path_keys,
+                dev_ino_keys,
+                repo_root,
+                root_real,
+                probe_cache,
+                snapshot_registry=snapshot_registry,
+                root_dev_ino=root_dev_ino,
             ):
                 return True
     return False
 
 
+class _RawJsonObject:
+    """Collision-free wrapper holding raw ``(key, value)`` pairs from permissive
+    recovery parsing. Cannot collide with any JSON property name and never
+    mutates user dicts."""
+
+    __slots__ = ("pairs",)
+
+    def __init__(self, pairs: list[tuple[str, Any]]) -> None:
+        self.pairs = pairs
+
+
+def _recovery_parse_int(token: str) -> Any:
+    # Tolerate >4300-digit integers that raise ValueError under Python 3.11+'s
+    # int_max_str_digits limit; returning None guarantees strict JSON safety and
+    # still fails entry value validation if placed in `value`.
+    if len(token) > 1000:
+        return None
+    try:
+        return int(token)
+    except ValueError:
+        return None
+
+
+def _recovery_parse_float(token: str) -> Any:
+    val = float(token)
+    return val if math.isfinite(val) else None
+
+
+def _recovery_parse_constant(_token: str) -> Any:
+    return None
+
+
+def _recovery_scalar(val: Any) -> Any:
+    """Return a strict-JSON-safe scalar (never NaN/Inf, never _RawJsonObject/container)."""
+    if val is None or isinstance(val, (bool, int)):
+        return val
+    if isinstance(val, float):
+        return val if math.isfinite(val) else None
+    if isinstance(val, str):
+        return val
+    return None
+
+
+def _recovery_locator(raw_loc: Any) -> Any:
+    """Shallow, bounded materialization of a locator (string or dict) without
+    recursively copying arbitrary deep metadata."""
+    if isinstance(raw_loc, str):
+        return raw_loc
+    if not isinstance(raw_loc, _RawJsonObject):
+        return None
+    out: dict[str, Any] = {}
+    for k, v in raw_loc.pairs:
+        if k == "where":
+            if isinstance(v, _RawJsonObject):
+                where_d: dict[str, Any] = {}
+                for wk, wv in v.pairs:
+                    where_d[wk] = _recovery_scalar(wv)
+                out["where"] = where_d
+            else:
+                out["where"] = None
+        else:
+            out[k] = _recovery_scalar(v)
+    return out
+
+
+def _recovery_source(raw_src: Any) -> tuple[dict[str, Any] | None, list[Any]]:
+    """Materialize a single source object and collect ALL raw ``path`` values
+    (including shadowed duplicates)."""
+    if not isinstance(raw_src, _RawJsonObject):
+        return None, []
+    out: dict[str, Any] = {}
+    paths: list[Any] = []
+    for k, v in raw_src.pairs:
+        if k == "path":
+            paths.append(v)
+            out["path"] = _recovery_scalar(v)
+        elif k in ("sha256", "role"):
+            out[k] = _recovery_scalar(v)
+        elif k == "locator":
+            out["locator"] = _recovery_locator(v)
+    return out, paths
+
+
+def _probe_strict_rejected_value_file(
+    raw_text: str,
+) -> list[tuple[list[dict[str, Any]], list[Any]]] | None:
+    """When ``load_json_strict_keys`` rejects a candidate auto-discovered value file
+    (e.g. duplicate key, legacy ``NaN``, overflowing ``1e999``, >4300-digit int,
+    or both ``numbers`` and ``values``), perform a non-recursive, collision-free
+    structural probe so identifiable bindings targeting a claim's tables still
+    preserve blocking contradictions instead of downgrading to ``unverified``.
+
+    Returns one ``(entry_variants, deduped_raw_source_paths)`` tuple per original
+    entry so membership is checked O(1) times per entry (never quadratically over
+    duplicate source candidates), or ``None`` if genuinely unparseable.
+    """
+    try:
+        doc = json.loads(
+            raw_text,
+            object_pairs_hook=_RawJsonObject,
+            parse_int=_recovery_parse_int,
+            parse_float=_recovery_parse_float,
+            parse_constant=_recovery_parse_constant,
+        )
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(doc, _RawJsonObject):
+        return None
+
+    # Collect EVERY list under any top-level `numbers`/`values` pair — never bail
+    # out just because a trailing duplicate key is `{}` or non-list!
+    raw_lists: list[list[Any]] = [
+        v for k, v in doc.pairs if k in ("numbers", "values") and isinstance(v, list)
+    ]
+    if not raw_lists:
+        return None
+
+    probed: list[tuple[list[dict[str, Any]], list[Any]]] = []
+    max_variants_per_entry = 8
+    max_sources_per_variant = 8
+
+    def _bound_recovery_id(val: Any) -> Any:
+        if isinstance(val, str):
+            safe = _safe_utf8_diag(val)
+            if len(safe) > 200:
+                return safe[:197] + "..."
+            return safe
+        return val
+
+    def _cand_sig(obj: Any) -> str:
+        try:
+            return json.dumps(obj, sort_keys=True, ensure_ascii=True, allow_nan=False)
+        except (TypeError, ValueError):
+            return repr(obj)
+
+    for entries_list in raw_lists:
+        for raw_entry in entries_list:
+            if not isinstance(raw_entry, _RawJsonObject):
+                continue
+            entry_id: Any = None
+            has_id = False
+            entry_key: Any = None
+            has_key = False
+            entry_val: Any = None
+            has_val = False
+            source_candidates: list[dict[str, Any]] = []
+            seen_source_sigs: set[str] = set()
+            sources_candidates: list[list[Any]] = []
+            seen_sources_sigs: set[str] = set()
+            all_paths: list[Any] = []
+            seen_str_paths: set[str] = set()
+
+            def _add_paths(ps: list[Any]) -> None:
+                for p in ps:
+                    if isinstance(p, str) and p not in seen_str_paths:
+                        seen_str_paths.add(p)
+                        all_paths.append(p)
+
+            for k, v in raw_entry.pairs:
+                if k == "id":
+                    has_id = True
+                    entry_id = _bound_recovery_id(_recovery_scalar(v))
+                elif k == "key":
+                    has_key = True
+                    entry_key = _bound_recovery_id(_recovery_scalar(v))
+                elif k == "value":
+                    has_val = True
+                    entry_val = _recovery_scalar(v)
+                elif k == "source":
+                    src_obj, src_paths = _recovery_source(v)
+                    _add_paths(src_paths)
+                    if src_obj is not None and len(source_candidates) < max_variants_per_entry:
+                        sig = _cand_sig(src_obj)
+                        if sig not in seen_source_sigs:
+                            seen_source_sigs.add(sig)
+                            source_candidates.append(src_obj)
+                elif k == "sources" and isinstance(v, list):
+                    mat_list: list[Any] = []
+                    seen_item_sigs: set[str] = set()
+                    for item in v:
+                        src_obj, src_paths = _recovery_source(item)
+                        _add_paths(src_paths)
+                        if len(mat_list) < max_sources_per_variant:
+                            elem = src_obj if src_obj is not None else None
+                            item_sig = _cand_sig(elem)
+                            if item_sig not in seen_item_sigs:
+                                seen_item_sigs.add(item_sig)
+                                mat_list.append(elem)
+                    if len(sources_candidates) < max_variants_per_entry:
+                        sig = _cand_sig(mat_list)
+                        if sig not in seen_sources_sigs:
+                            seen_sources_sigs.add(sig)
+                            sources_candidates.append(mat_list)
+
+            base: dict[str, Any] = {}
+            if has_id:
+                base["id"] = entry_id
+            if has_key:
+                base["key"] = entry_key
+            if has_val:
+                base["value"] = entry_val
+
+            variants: list[dict[str, Any]] = []
+            for src_obj in source_candidates:
+                if len(variants) >= max_variants_per_entry:
+                    break
+                variants.append({**base, "source": src_obj})
+            for src_list in sources_candidates:
+                if len(variants) >= max_variants_per_entry:
+                    break
+                variants.append({**base, "sources": src_list})
+            if not variants:
+                variants.append(base)
+            probed.append((variants, all_paths))
+    return probed if probed else None
+
+
+def _ident_dict_to_tuple(ident_dict: dict[str, int] | None) -> tuple[int, int, int, int, int] | None:
+    if not isinstance(ident_dict, dict):
+        return None
+    try:
+        return (
+            int(ident_dict["dev"]),
+            int(ident_dict["ino"]),
+            int(ident_dict["size"]),
+            int(ident_dict["mtime_ns"]),
+            int(ident_dict["ctime_ns"]),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 def _load_value_file_cached(
     raw_path: Any,
     repo_root: Path,
-    cache: dict[str, tuple[list[Any] | None, str | None, str | None, str | None]],
-) -> tuple[list[Any] | None, str | None, str | None, str | None]:
+    cache: dict[str, tuple[Any, ...]],
+) -> tuple[
+    list[Any] | None,
+    str | None,
+    str | None,
+    str | None,
+    list[tuple[list[dict[str, Any]], list[Any]]] | None,
+    tuple[int, int, int, int, int] | None,
+    tuple[str, ...] | None,
+    tuple[str, tuple[int, int, int, int, int] | None] | None,
+]:
     """Atomically read, hash, parse, and extract ``number_entries`` from a contained value file.
 
-    Returns ``(entries, sha256_prefixed, err_kind, err_detail)`` where ``sha256_prefixed``
-    is ``"sha256:<64-hex>"`` computed from the exact bytes read via pinned ``dir_fd`` +
-    ``O_NOFOLLOW | O_NONBLOCK`` + ``fstat(S_ISREG)``.
+    Returns ``(entries, sha256_prefixed, err_kind, err_detail, strict_probe,
+    ident_tuple, rel_parts, probe_state)`` so callers can bind the value file's
+    exact physical identity, digest, or non-regular/absent probe state into the
+    shared claim ``SnapshotRegistry``.
     """
     cache_key = _normalize_repo_rel_posix(raw_path) if isinstance(raw_path, str) else None
     if cache_key is not None and cache_key in cache:
-        return cache[cache_key]
+        cached = cache[cache_key]
+        cached_parts = cached[6]
+        cached_probe_state = cached[7]
+        if cached_parts is not None and cached_probe_state is not None:
+            cur_state = crv._probe_contained_state(
+                crv._root_for_traversal(repo_root), cached_parts, cache_key
+            )
+            if cur_state == cached_probe_state:
+                return cached  # type: ignore[return-value]
+        cache.pop(cache_key, None)
 
-    raw_bytes, _ident, err_kind, err_detail = _read_contained_regular_bytes(raw_path, repo_root)
+    root_abs, rel_parts, _vk, _vd = _validate_contained_rel_parts(raw_path, repo_root)
+    raw_bytes, ident_dict, err_kind, err_detail = _read_contained_regular_bytes(raw_path, repo_root)
+    ident_tuple = _ident_dict_to_tuple(ident_dict)
     if err_kind is not None or raw_bytes is None:
-        res: tuple[list[Any] | None, str | None, str | None, str | None] = (
+        probe_state: tuple[str, tuple[int, int, int, int, int] | None] | None = None
+        if err_kind == "unreadable" and err_detail == "changed while read":
+            probe_state = ("root-changed", None)
+        elif root_abs is not None and rel_parts is not None:
+            probe_state = crv._probe_contained_state(
+                root_abs, rel_parts, cache_key or str(raw_path)
+            )
+            # If the object already flipped to regular/present between open and probe,
+            # mark as changed so discovery cannot accept a stale negative outcome.
+            if (err_kind == "missing" and probe_state[0] != "absent") or (
+                err_kind == "unsafe" and probe_state[0] == "regular"
+            ):
+                probe_state = ("root-changed", None)
+        res: tuple[Any, ...] = (
             None,
             None,
             err_kind or "unreadable",
             err_detail,
+            None,
+            None,
+            rel_parts,
+            probe_state,
         )
-        if cache_key is not None:
+        if cache_key is not None and (probe_state is None or probe_state[0] != "root-changed"):
             cache[cache_key] = res
-        return res
+        return res  # type: ignore[return-value]
 
+    reg_state: tuple[str, tuple[int, int, int, int, int] | None] | None = (
+        ("regular", ident_tuple) if ident_tuple is not None else None
+    )
     digest = "sha256:" + hashlib.sha256(raw_bytes).hexdigest()
     try:
         raw_text = raw_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
-        res = (None, digest, "invalid", f"invalid UTF-8: {exc}")
+        res = (None, digest, "invalid", f"invalid UTF-8: {exc}", None, ident_tuple, rel_parts, reg_state)
         if cache_key is not None:
             cache[cache_key] = res
-        return res
+        return res  # type: ignore[return-value]
     try:
-        doc = json.loads(raw_text)
+        doc = crv.load_json_strict_keys(raw_text)
         entries = crv.number_entries(doc)
     except (ValueError, RecursionError) as exc:
-        res = (None, digest, "invalid", f"invalid JSON or number schema: {exc}")
+        probe = _probe_strict_rejected_value_file(raw_text)
+        res = (
+            None,
+            digest,
+            "invalid",
+            f"invalid JSON or number schema: {exc}",
+            probe,
+            ident_tuple,
+            rel_parts,
+            reg_state,
+        )
         if cache_key is not None:
             cache[cache_key] = res
-        return res
-    res = (entries, digest, None, None)
+        return res  # type: ignore[return-value]
+    res = (entries, digest, None, None, None, ident_tuple, rel_parts, reg_state)
     if cache_key is not None:
         cache[cache_key] = res
-    return res
+    return res  # type: ignore[return-value]
 
 
 def discover_claim_value_files(
@@ -6951,7 +7352,7 @@ def discover_claim_value_files(
     auto-discovered standard Mycelium value files containing at least one entry matching
     ``claim.tables`` via normalized path, canonical spelling, or contained ``(st_dev, st_ino)``.
     """
-    root = Path(os.path.abspath(repo_root))
+    root = crv._root_for_traversal(repo_root)
     root_real = os.path.realpath(root)
     discovered: set[str] = set()
 
@@ -6975,22 +7376,65 @@ def discover_claim_value_files(
     if claim_tables_norm:
         path_keys, dev_ino_keys = _build_table_match_keys(claim_tables_norm, root, root_real)
         probe_cache: dict[str, tuple[str | None, tuple[int, int] | None]] = {}
-        value_file_cache: dict[str, tuple[list[Any] | None, str | None, str | None, str | None]] = {}
+        value_file_cache: dict[str, tuple[Any, ...]] = {}
         for cand in _discover_value_file_candidates(claim, ledger, path_keys):
             if cand in discovered:
                 continue
-            entries, _digest, err_kind, _err_detail = _load_value_file_cached(
-                cand, root, value_file_cache
+            entries, _digest, err_kind, _err_detail, strict_probe, _ident, _parts, _pstate = (
+                _load_value_file_cached(cand, root, value_file_cache)
             )
-            if err_kind is not None or entries is None:
-                continue
-            if any(
-                _entry_matches_tables(e, path_keys, dev_ino_keys, root, root_real, probe_cache)
-                for e in entries
-            ):
-                discovered.add(cand)
+            if err_kind is None and entries is not None:
+                if any(
+                    _entry_matches_tables(e, path_keys, dev_ino_keys, root, root_real, probe_cache)
+                    for e in entries
+                ):
+                    discovered.add(cand)
+            elif strict_probe:
+                if any(
+                    any(
+                        _source_path_matches_tables(
+                            sp, path_keys, dev_ino_keys, root, root_real, probe_cache
+                        )
+                        for sp in raw_paths
+                    )
+                    for _variants, raw_paths in strict_probe
+                ):
+                    discovered.add(cand)
 
     return sorted(discovered)
+
+
+def _safe_utf8_diag(text: Any) -> str:
+    return str(text).encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def _record_value_file_snapshot(
+    snapshot_registry: Any | None,
+    *,
+    rel_key: str | None,
+    ident: tuple[int, int, int, int, int] | None,
+    digest: str | None,
+    parts: tuple[str, ...] | None,
+    root_dev_ino: tuple[int, int] | None = None,
+) -> bool:
+    if (
+        snapshot_registry is None
+        or rel_key is None
+        or ident is None
+        or digest is None
+        or parts is None
+    ):
+        return True
+    raw_hex = digest[len("sha256:"):] if digest.startswith("sha256:") else digest
+    return bool(
+        snapshot_registry.record_or_check(
+            rel_key=rel_key,
+            ident=ident,
+            digest=raw_hex,
+            parts=parts,
+            root_dev_ino=root_dev_ino,
+        )
+    )
 
 
 def _map_crv_findings(
@@ -6998,21 +7442,31 @@ def _map_crv_findings(
     *,
     value_file_label: str,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Map ``check_report_values`` findings to ``(contradictions, unverified)``."""
+    """Map ``check_report_values`` findings to ``(contradictions, unverified)``.
+
+    Error findings (including ``locator-missing``, ``locator-ambiguous``, and
+    ``locator-value-mismatch``) map to ``contradiction``; warning findings
+    (``unchecked-value``) map to ``unverified``; ``info`` findings
+    (``locator-unchecked``) are advisory only.
+    """
     contradictions: list[dict[str, Any]] = []
     unverified: list[dict[str, Any]] = []
     for f in findings:
         raw_code = str(f.get("code") or "unknown")
         sev = str(f.get("severity") or "error")
+        if sev == "info":
+            continue
         num_id = f.get("id")
-        target = f"{value_file_label}#{num_id}" if num_id is not None else value_file_label
-        msg = str(f.get("message") or raw_code)
-        extra = {
+        target = _safe_utf8_diag(f"{value_file_label}#{num_id}" if num_id is not None else value_file_label)
+        msg = _safe_utf8_diag(f.get("message") or raw_code)
+        extra: dict[str, Any] = {
             "value_file": value_file_label,
             "number_id": num_id,
             "source_path": f.get("path"),
             "crv_code": raw_code,
         }
+        if "locator" in f:
+            extra["locator"] = f["locator"]
         if sev == "error":
             code = "report_value_" + raw_code.replace("-", "_")
             contradictions.append(_issue("contradiction", code, target, msg, **extra))
@@ -7034,8 +7488,10 @@ def _verify_value_bindings(
     explicit_value_files: list[str],
     repo_root: Path,
     root_real: str,
-    value_file_cache: dict[str, tuple[list[Any] | None, str | None, str | None, str | None]],
+    value_file_cache: dict[str, tuple[Any, ...]],
     source_probe_cache: dict[str, tuple[str | None, tuple[int, int] | None]],
+    snapshot_registry: Any | None = None,
+    root_dev_ino: tuple[int, int] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, str], list[dict[str, Any]], list[dict[str, Any]]]:
     """Verify explicit and auto-discovered report-value files for ``claim``."""
     bindings: list[dict[str, Any]] = []
@@ -7050,13 +7506,36 @@ def _verify_value_bindings(
             continue
         if norm_vf:
             seen_explicit.add(norm_vf)
-        label = norm_vf or str(raw_vf)
+        label = norm_vf or _safe_utf8_diag(raw_vf)
 
-        entries, digest, err_kind, err_detail = _load_value_file_cached(
-            raw_vf, repo_root, value_file_cache
+        entries, digest, err_kind, err_detail, _strict_probe, vf_ident, vf_parts, _vf_pstate = (
+            _load_value_file_cached(raw_vf, repo_root, value_file_cache)
         )
         if digest is not None and norm_vf is not None:
             value_file_hashes[norm_vf] = digest
+        vf_consistent = _record_value_file_snapshot(
+            snapshot_registry,
+            rel_key=norm_vf,
+            ident=vf_ident,
+            digest=digest,
+            parts=vf_parts,
+            root_dev_ino=root_dev_ino,
+        )
+        if not vf_consistent:
+            msg = _safe_utf8_diag(
+                f"explicit value_file {label!r} changed while verification was in progress"
+            )
+            contradictions.append(
+                _issue("contradiction", "source_changed_during_verification", label, msg, value_file=label, source_path=label)
+            )
+            bindings.append({
+                "path": label,
+                "discovery": "explicit",
+                "status": "contradiction",
+                "checked_entries": 0,
+                "findings": [{"code": "source_changed_during_verification", "severity": "error", "message": msg}],
+            })
+            continue
 
         if err_kind is not None or entries is None:
             if err_kind == "unsafe":
@@ -7067,7 +7546,9 @@ def _verify_value_bindings(
                 code = "value_file_invalid"
             else:
                 code = "value_file_unreadable"
-            msg = f"explicit value_file {label!r} is {err_kind or 'unreadable'} ({err_detail})"
+            msg = _safe_utf8_diag(
+                f"explicit value_file {label!r} is {err_kind or 'unreadable'} ({err_detail})"
+            )
             contradictions.append(_issue("contradiction", code, label, msg, value_file=label))
             bindings.append({
                 "path": label,
@@ -7078,7 +7559,9 @@ def _verify_value_bindings(
             })
             continue
 
-        findings = crv.check_numbers(entries, repo_root, explain=False)
+        findings = crv.check_numbers(
+            entries, repo_root, explain=False, snapshot_registry=snapshot_registry
+        )
         c_list, u_list = _map_crv_findings(findings, value_file_label=label)
         contradictions.extend(c_list)
         unverified.extend(u_list)
@@ -7092,18 +7575,142 @@ def _verify_value_bindings(
         })
 
     # Auto-discover standard value files only when the claim has tables to match against.
+    max_recovery_source_slots_total = 64
     if claim_tables_norm:
-        path_keys, dev_ino_keys = _build_table_match_keys(claim_tables_norm, repo_root, root_real)
+        root_orig = crv._root_for_traversal(repo_root)
+        path_keys, dev_ino_keys = _build_table_match_keys(
+            claim_tables_norm,
+            repo_root,
+            root_real,
+            snapshot_registry=snapshot_registry,
+            root_dev_ino=root_dev_ino,
+        )
         for cand in _discover_value_file_candidates(claim, ledger, path_keys):
             if cand in seen_explicit:
                 continue
-            entries, digest, err_kind, err_detail = _load_value_file_cached(
-                cand, repo_root, value_file_cache
+            entries, digest, err_kind, err_detail, strict_probe, vf_ident, vf_parts, vf_pstate = (
+                _load_value_file_cached(cand, repo_root, value_file_cache)
             )
             if err_kind in ("missing", "unsafe"):
+                # Bind the exact pre-return on-disk probe state (absent, symlink,
+                # FIFO, dir, or linked ancestor) for every lexically valid candidate
+                # path so a mid-verdict swap to a contradictory fragment is caught.
+                if snapshot_registry is not None and vf_parts is not None and vf_pstate is not None:
+                    if not snapshot_registry.record_probe(
+                        rel_key=cand,
+                        parts=vf_parts,
+                        state=vf_pstate,
+                        root_dev_ino=root_dev_ino,
+                    ):
+                        msg = _safe_utf8_diag(
+                            f"auto-discovered value file {cand} changed while verification was in progress"
+                        )
+                        contradictions.append(
+                            _issue("contradiction", "source_changed_during_verification", cand, msg, value_file=cand, source_path=cand)
+                        )
                 continue
+
+            # Bind EVERY candidate's snapshot or probe state (including negative
+            # matches, strict-rejected files, unreadable files, and interrupted
+            # reads) into the claim's SnapshotRegistry before deciding whether it
+            # matches, so mid-verdict replacements can never escape detection.
+            if vf_ident is not None and digest is not None:
+                vf_consistent = _record_value_file_snapshot(
+                    snapshot_registry,
+                    rel_key=cand,
+                    ident=vf_ident,
+                    digest=digest,
+                    parts=vf_parts,
+                    root_dev_ino=root_dev_ino,
+                )
+            elif snapshot_registry is not None and vf_parts is not None and vf_pstate is not None:
+                vf_consistent = snapshot_registry.record_probe(
+                    rel_key=cand,
+                    parts=vf_parts,
+                    state=vf_pstate,
+                    root_dev_ino=root_dev_ino,
+                )
+            else:
+                vf_consistent = True
+            if not vf_consistent:
+                msg = _safe_utf8_diag(
+                    f"auto-discovered value file {cand} changed while verification was in progress"
+                )
+                contradictions.append(
+                    _issue("contradiction", "source_changed_during_verification", cand, msg, value_file=cand, source_path=cand)
+                )
+                bindings.append({
+                    "path": cand,
+                    "discovery": "auto",
+                    "status": "contradiction",
+                    "checked_entries": 0,
+                    "findings": [{"code": "source_changed_during_verification", "severity": "error", "message": msg}],
+                })
+                continue
+
             if err_kind is not None or entries is None:
-                msg = f"auto-discovered value file {cand} could not be parsed ({err_detail})"
+                if strict_probe:
+                    matched_any_probed = False
+                    matched_probed: list[dict[str, Any]] = []
+                    used_slots = 0
+                    for variants, raw_paths in strict_probe:
+                        if any(
+                            _source_path_matches_tables(
+                                sp,
+                                path_keys,
+                                dev_ino_keys,
+                                repo_root,
+                                root_real,
+                                source_probe_cache,
+                                snapshot_registry=snapshot_registry,
+                                root_dev_ino=root_dev_ino,
+                            )
+                            for sp in raw_paths
+                        ):
+                            matched_any_probed = True
+                            for variant in variants:
+                                v_sources = variant.get("sources")
+                                slot_cost = len(v_sources) if isinstance(v_sources, list) and v_sources else 1
+                                if used_slots + slot_cost > max_recovery_source_slots_total:
+                                    break
+                                matched_probed.append(variant)
+                                used_slots += slot_cost
+                    if matched_any_probed:
+                        if digest is not None:
+                            value_file_hashes[cand] = digest
+                        strict_msg = _safe_utf8_diag(
+                            f"auto-discovered value file {cand} failed strict JSON validation "
+                            f"({err_detail})"
+                        )
+                        contradictions.append(
+                            _issue(
+                                "contradiction",
+                                "value_file_invalid",
+                                cand,
+                                strict_msg,
+                                value_file=cand,
+                            )
+                        )
+                        findings = crv.check_numbers(
+                            matched_probed, repo_root, explain=False, snapshot_registry=snapshot_registry
+                        )
+                        c_list, u_list = _map_crv_findings(findings, value_file_label=cand)
+                        contradictions.extend(c_list)
+                        unverified.extend(u_list)
+                        bindings.append({
+                            "path": cand,
+                            "discovery": "auto",
+                            "status": "contradiction",
+                            "checked_entries": len(matched_probed),
+                            "findings": [
+                                {"code": "value_file_invalid", "severity": "error", "message": strict_msg},
+                                *findings,
+                            ],
+                        })
+                        continue
+                msg = _safe_utf8_diag(
+                    f"auto-discovered value file {cand} could not be parsed ({err_detail})"
+                )
                 unverified.append(
                     _issue("unverified", "value_file_malformed", cand, msg, value_file=cand)
                 )
@@ -7122,14 +7729,23 @@ def _verify_value_bindings(
                 e
                 for e in entries
                 if _entry_matches_tables(
-                    e, path_keys, dev_ino_keys, repo_root, root_real, source_probe_cache
+                    e,
+                    path_keys,
+                    dev_ino_keys,
+                    repo_root,
+                    root_real,
+                    source_probe_cache,
+                    snapshot_registry=snapshot_registry,
+                    root_dev_ino=root_dev_ino,
                 )
             ]
             if not matched:
                 continue
             if digest is not None:
                 value_file_hashes[cand] = digest
-            findings = crv.check_numbers(matched, repo_root, explain=False)
+            findings = crv.check_numbers(
+                matched, repo_root, explain=False, snapshot_registry=snapshot_registry
+            )
             c_list, u_list = _map_crv_findings(findings, value_file_label=cand)
             contradictions.extend(c_list)
             unverified.extend(u_list)
@@ -7191,7 +7807,7 @@ def verify_ledger_provenance(
                     f"expected one of {PROVENANCE_MODES}"
                 )
 
-    root = Path(os.path.abspath(repo_root))
+    root = crv._root_for_traversal(repo_root)
     root_real = os.path.realpath(root)
     cmap = _claim_map(ledger)
     if order is None:
@@ -7228,8 +7844,7 @@ def verify_ledger_provenance(
 
     hash_cache = _FileHashCache()
     yaml_cache: dict[str, tuple[Any, str | None]] = {}
-    value_file_cache: dict[str, tuple[list[Any] | None, str | None, str | None, str | None]] = {}
-    source_probe_cache: dict[str, tuple[str | None, tuple[int, int] | None]] = {}
+    value_file_cache: dict[str, tuple[Any, ...]] = {}
 
     claims_out: dict[str, dict[str, Any]] = {}
     status_counts = {
@@ -7290,6 +7905,14 @@ def verify_ledger_provenance(
                 for p in (s, _canonical_repo_rel(s, root_real))
                 if p
             }
+        claim_snapshot_registry = crv.SnapshotRegistry()
+        hash_cache._snapshot_registry = claim_snapshot_registry
+        source_probe_cache: dict[str, tuple[str | None, tuple[int, int] | None]] = {}
+        try:
+            _rst = os.stat(root)
+            claim_root_dev_ino: tuple[int, int] | None = (_rst.st_dev, _rst.st_ino)
+        except OSError:
+            claim_root_dev_ino = None
         table_records: list[dict[str, Any]] = []
         contradictions: list[dict[str, Any]] = []
         unverified: list[dict[str, Any]] = []
@@ -7335,9 +7958,30 @@ def verify_ledger_provenance(
             root_real=root_real,
             value_file_cache=value_file_cache,
             source_probe_cache=source_probe_cache,
+            snapshot_registry=claim_snapshot_registry,
+            root_dev_ino=claim_root_dev_ino,
         )
         contradictions.extend(v_contra)
         unverified.extend(v_unv)
+
+        # Final cross-binding consistency re-check across all source files touched
+        # during this claim's table verification and value bindings (catches mid-verdict
+        # swaps including atomic os.replace across case/Unicode aliases).
+        for changed_rel in claim_snapshot_registry.changed_observed_paths(root):
+            already_flagged = any(
+                c.get("source_path") == changed_rel or c.get("target") == changed_rel
+                for c in contradictions
+            )
+            if not already_flagged:
+                contradictions.append(
+                    _issue(
+                        "contradiction",
+                        "source_changed_during_verification",
+                        changed_rel,
+                        f"source {changed_rel} changed while verification was in progress",
+                        source_path=changed_rel,
+                    )
+                )
 
         if contradictions:
             status = "contradiction"
@@ -7440,13 +8084,17 @@ def format_provenance_report(result: dict[str, Any]) -> str:
         )
         for item in contras:
             lines.append(
-                f"    CONTRADICTION [{item.get('code', '?')}] {item.get('target', '?')}: "
-                f"{item.get('message', '')}"
+                _safe_utf8_diag(
+                    f"    CONTRADICTION [{item.get('code', '?')}] {item.get('target', '?')}: "
+                    f"{item.get('message', '')}"
+                )
             )
         for item in unvs:
             lines.append(
-                f"    UNVERIFIED [{item.get('code', '?')}] {item.get('target', '?')}: "
-                f"{item.get('message', '')}"
+                _safe_utf8_diag(
+                    f"    UNVERIFIED [{item.get('code', '?')}] {item.get('target', '?')}: "
+                    f"{item.get('message', '')}"
+                )
             )
 
     workflow = result.get("workflow")
@@ -7478,4 +8126,4 @@ def format_provenance_report(result: dict[str, Any]) -> str:
             f"writes={coverage.get('writes', 0)}, "
             f"gaps={gap_text}"
         )
-    return "\n".join(lines)
+    return _safe_utf8_diag("\n".join(lines))
