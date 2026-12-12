@@ -153,8 +153,13 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
   request was about 13k tokens larger). Use `env -i` with only `HOME`,
   `USER`, `PATH`, `TMPDIR`, `LANG`, `TERM` and the `MYCELIUM_*` variables the
   test needs; keychain sign-in still works.
-- The `analyze` skill stops for plan approval, so a headless analysis prompt
-  ends at the plan unless it says to go ahead without asking.
+- For a new analysis, or new work on an existing one, the `analyze` skill
+  first offers a planning discussion, so a headless prompt ends at that
+  offer unless it says to go ahead without asking. Reruns, debugging,
+  parameter changes, and an analysis whose documentation already records
+  planning as `discussed` or `skipped` get no offer and run straight away
+  (`skills/analyze/references/planning.md`), so immediate execution there is
+  not a regression.
 - Do not edit a shell script while a batch is running it. Bash reads a
   script as it goes, so an edit shifts what a running copy executes next.
   Write the change as a new script file.
