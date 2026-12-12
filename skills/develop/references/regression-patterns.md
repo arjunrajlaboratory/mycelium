@@ -1535,6 +1535,19 @@ after the classifier existed:
   on its own, between the two snapshots (gone or in place), not read off
   whichever entry happens to sit at the new path.
 
+A later review showed the comparison itself still answered four questions
+in one loop: which path is this, what does git say of it, whose is it, and
+is the baseline still the tree. Each mix produced a false answer. A check
+for "deleted in either status column" hid new content staged at a moved
+file's old path (`MD`). A path that was no part of the session was dropped
+before it could mark the baseline stale. A committed move was read as its
+old path coming back. The comparison now runs in order: `_worktree_delta`
+compares the two snapshots path by path, with every rename record split
+into the deletion and addition it stands for (`_unpaired`) and nothing known
+about scope or classes; everything that differs makes the baseline stale;
+only then is each path attributed. When a rule needs a fact from an earlier
+step, add it to that step's result. Do not test it again further down.
+
 **Regression evidence:** Run the classifier's corpus
 (`testdata/corpora/path_class.classify.jsonl`) through every remaining fast
 copy of the rule (the byte filters of the untracked listing). A test scans

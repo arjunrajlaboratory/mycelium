@@ -238,9 +238,15 @@ def protected_part(root, relative, names=PROTECTED, by_spelling=True):
 def earns_activity(root, relative):
     """Whether an edit at this root-relative path earns activity credit: project work as
     path_class decides it (never notes, runtime state or build debris, in any spelling and at
-    any depth, as the shared activity tracker judges it) and outside the protected folders."""
-    return path_class.is_edit_work(Path(relative).as_posix()) and \
-        not protected_part(root, relative)
+    any depth, as the shared activity tracker judges it) and not inside a protected folder.
+    As in path_class, only folders count: a regular file named `.living` or `.agents` is
+    project work, so ``protected_part`` is asked only about a path below the root's first
+    component. What it adds to the classifier is Antigravity's agent configuration folders
+    (`.agents`, `_agents`, `.agent`); a test holds the two to the same answer elsewhere."""
+    parts = Path(relative).parts
+    if not parts or not path_class.is_edit_work(Path(relative).as_posix()):
+        return False
+    return len(parts) == 1 or not protected_part(root, relative)
 
 
 def edit_unobserved(root, relative):

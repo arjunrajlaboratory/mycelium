@@ -52,7 +52,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     old baseline for the next turn, so those changes could later be charged
     to this session, or hide its own. Stop now takes a fresh baseline
     whenever the comparison saw any difference, whoever made it.
-  - The read tracker logs a read of notes in any spelling of the folder.
+  - New content staged at the old path of a file moved before the session,
+    with the working copy then removed (`MD`), was accepted without a
+    reflection.
+  - Committing a move that was staged before the session, with no other
+    change, was reported as new work at the old path.
+  - After another session edited or moved on a file whose move was staged
+    before this session started, Stop kept the old baseline.
+  - After an upgrade, a baseline that listed a runtime file under
+    `.living/findings/` made the next Stop see a note update that never
+    happened.
+  - A file with a line break in its name, created with an edit tool and
+    deleted again before Stop, left no activity record.
+  - With an untracked `.living/log/` holding more files than the per-folder
+    cap, another session's new log gave an idle session a log and registry
+    row of its own.
+  - An idle Stop that needed a fresh baseline took the snapshot twice.
+  - The read tracker logs a read of notes in any spelling of the folder, and
+    a read by a relative path from inside a notes folder.
   `session_file_changes.py collect` keeps its output; the new `--classes`
   flag prefixes each path with `work`, `notes` or `other-notes`, writes a
   line break or backslash in a name as `\n`, `\r` or `\\`, and ends with

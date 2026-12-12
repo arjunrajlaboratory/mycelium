@@ -422,6 +422,12 @@ hook, filesystem, or lifecycle boundaries.
       difference from the current one (`baseline_stale`), including changes
       that are no part of the session. It is never inferred from the
       session's file count.
+- [ ] The tree comparison keeps its steps apart: a per-path delta between
+      the two snapshots (rename records split into their two paths, both
+      status columns read), then staleness from that delta, then
+      classification, scope and exclusions. A rule about attribution never
+      decides whether a path differs, and a path that is nobody's still makes
+      the baseline stale.
 - [ ] Paths cross from Python to shell one per line in a reversible form
       (`path_class.encode_line`); a newline, tab or backslash in a file name
       neither drops the path nor splits it.

@@ -913,3 +913,162 @@ def test_a_read_of_notes_in_any_spelling_is_logged(tmp_path, host, in_folder):
     log = session.run_dir / "mycelium-read-access.log"
     assert [line.split(" ", 1)[1] for line in log.read_text().splitlines()] == [
         ".living/decisions.md"]
+
+
+# --- the comparison is a per-path delta before anything is attributed -------
+
+
+def _commit_file(repo: Path, relative: str, text: str = "v = 0\n") -> None:
+    (repo / relative).write_text(text)
+    _git(repo, "add", relative)
+    _git(repo, "commit", "-q", "-m", f"add {relative}")
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+@pytest.mark.parametrize("scope", ["sub", "root"])
+def test_staged_work_at_the_old_path_of_an_earlier_move_owes_a_reflection(
+    tmp_path, host, in_folder, scope
+):
+    # Before the session the file moved into notes. The session puts new
+    # content at the old path in the index and removes the working copy:
+    # "MD". The deleted working copy must not hide the staged work.
+    repo, session = _scoped_session(tmp_path, host, in_folder, scope)
+    _git(repo, "mv", "sub/work.py", "sub/.living/plan.md")
+    session.start()
+
+    _git(repo, "reset", "-q", "HEAD", "--", "sub/work.py")
+    (repo / "sub" / "work.py").write_text("x = 'new work'\n")
+    _git(repo, "add", "sub/work.py")
+    (repo / "sub" / "work.py").unlink()
+    stop = session.stop()
+
+    assert _blocked(stop), stop.stdout
+    assert "work.py" in json.loads(stop.stdout)["reason"]
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+def test_a_siblings_second_move_is_behind_the_carried_baseline(tmp_path, host, in_folder):
+    repo = _repo(tmp_path)
+    _git(repo, "mv", "other/.living/decisions.md", "other/decisions.md")
+    session = Session(repo, host, in_folder, "sub-session")
+    session.start()
+
+    _git(repo, "mv", "other/decisions.md", "other/draft.md")
+    assert session.stop().stdout == ""
+    assert "other/draft.md" in _carried_files(session)
+
+    # At the root, undoing the sibling's move is this session's own work.
+    _move(session, repo)
+    _git(repo, "mv", "other/draft.md", "other/decisions.md")
+    stop = session.stop()
+
+    assert _blocked(stop), stop.stdout
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+def test_committing_a_move_staged_before_the_session_is_not_work(tmp_path, host, in_folder):
+    repo = _repo(tmp_path)
+    _commit_file(repo, "old.py")
+    _git(repo, "mv", "old.py", "sub/new.py")
+    session = Session(repo, host, in_folder, "sub-session")
+    session.start()
+
+    _git(repo, "commit", "-q", "-m", "the move, as staged")
+    stop = session.stop()
+
+    assert not _blocked(stop), stop.stdout
+
+
+def test_an_edit_tool_file_with_a_line_break_in_its_name_is_recorded(tmp_path):
+    repo, session = _scoped_session(tmp_path, "claude", True, "root")
+    session.start()
+    made = repo / "\nfile.py"
+    made.write_text("x = 1\n")
+
+    _tracker_edit(session, made)
+    made.unlink()
+    stop = session.stop()
+
+    assert _blocked(stop), stop.stdout
+    activity = session.run_dir / "mycelium-session-activity.tmp"
+    assert activity.read_text() == "\\nfile.py\n"
+
+
+CAP = {"MYCELIUM_UNTRACKED_DIR_FILE_CAP": "5"}
+
+
+def _capped_log_session(root: Path, host: str, in_folder: bool) -> Session:
+    root.mkdir()
+    repo = _repo(root)
+    log = repo / ".living" / "log"
+    log.mkdir()
+    for index in range(8):
+        (log / f"2026-01-0{index + 1}-001-old.md").write_text("old log\n")
+    session = Session(repo, host, in_folder, "idle-session")
+    start = session.run("mycelium-health.sh",
+                        {"source": "startup", "hook_event_name": "SessionStart"},
+                        extra_env=CAP)
+    assert start.returncode == 0, start.stderr
+    return session
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+def test_another_sessions_log_in_a_capped_log_folder_is_not_this_sessions(
+    tmp_path, host, in_folder
+):
+    quiet = _capped_log_session(tmp_path / "quiet", host, in_folder)
+    stop = {"hook_event_name": "Stop", "stop_hook_active": False}
+    assert quiet.run("mycelium-stop-check.sh", stop, extra_env=CAP).stdout == ""
+    session = _capped_log_session(tmp_path / "busy", host, in_folder)
+    log = session.repo / ".living" / "log"
+
+    (log / "2026-12-11-009-other.md").write_text("another session's log\n")
+    result = session.run("mycelium-stop-check.sh", stop, extra_env=CAP)
+
+    assert result.stdout == "", result.stdout
+    assert _log_names(session.repo) == sorted(
+        [*_log_names(quiet.repo), "2026-12-11-009-other.md"])
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+def test_a_stale_idle_stop_takes_one_successor_snapshot(tmp_path, host, in_folder):
+    repo = _repo(tmp_path)
+    session = Session(repo, host, in_folder, "idle-session")
+    session.start()
+    calls = tmp_path / "helper-calls.txt"
+    wrapper = tmp_path / "helper.py"
+    wrapper.write_text(
+        "import runpy, sys\n"
+        f"open({str(calls)!r}, 'a').write(sys.argv[1] + '\\n')\n"
+        f"sys.argv[0] = {str(HOOKS_DIR.parent / 'scripts' / 'session_file_changes.py')!r}\n"
+        "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+    )
+    _note(repo / "other" / ".living", "a sibling session's lesson")
+
+    result = session.run("mycelium-stop-check.sh",
+                         {"hook_event_name": "Stop", "stop_hook_active": False},
+                         extra_env={"MYCELIUM_SESSION_CHANGES_HELPER": str(wrapper)})
+
+    assert result.stdout == "", result.stdout
+    assert calls.read_text().split().count("snapshot") == 1, calls.read_text()
+    assert not (session.run_dir / "next-turn-baseline.json.next").exists()
+    assert "other/.living/learnings.md" in _carried_files(session)
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+def test_a_relative_read_inside_a_notes_folder_is_logged(tmp_path, host, in_folder):
+    repo = _repo(tmp_path)
+    session = Session(repo, host, in_folder, "sub-session")
+    session.start()
+
+    result = session.run(
+        "mycelium-read-tracker.sh",
+        {"tool_name": "Read", "hook_event_name": "PostToolUse",
+         "cwd": str(repo / "sub" / ".living"),
+         "tool_input": {"file_path": "decisions.md"}},
+    )
+
+    assert result.returncode == 0, result.stderr
+    log = session.run_dir / "mycelium-read-access.log"
+    assert [line.split(" ", 1)[1] for line in log.read_text().splitlines()] == [
+        ".living/decisions.md"]

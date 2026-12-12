@@ -1635,6 +1635,15 @@ def _reflection_paths(
             yield relative, path
 
 
+def _reflection_entries(recorded: dict[str, Any]) -> dict[str, Any]:
+    """A recorded reflection map without the paths ``_reflection_paths`` leaves out."""
+    return {
+        path: fingerprint
+        for path, fingerprint in recorded.items()
+        if not isinstance(path, str) or path_class.classify(path) != path_class.RUNTIME
+    }
+
+
 def living_touched_since(repo_root: Path, since_ts: int) -> bool:
     """True when a root reflection file was modified after ``since_ts`` seconds.
 
@@ -2024,7 +2033,11 @@ def living_changed(repo_root: Path, baseline: dict[str, Any] | None) -> bool | N
     """Return lifecycle-content change state, or None for an old baseline."""
     if baseline is None or not isinstance(baseline.get("living_files"), dict):
         return None
-    if read_living_state(repo_root) != baseline["living_files"]:
+    # Both maps hold reflection files only, as this runtime chooses them: a
+    # baseline written by an earlier one may list a path that no longer
+    # counts (a runtime folder under ``findings/``), and dropping it from one
+    # side alone would read as an update.
+    if read_living_state(repo_root) != _reflection_entries(baseline["living_files"]):
         return True
     # Subfolder notes are compared over the folder list the baseline recorded,
     # never one re-derived now, so a session that moves between folders cannot
@@ -2037,6 +2050,7 @@ def living_changed(repo_root: Path, baseline: dict[str, Any] | None) -> bool | N
     # A disappeared or rejected folder has no current evidence of reflection.
     # Require a new or changed artifact in a folder we can still inspect.
     current = read_nested_living_state(repo_root, roots)
+    nested = _reflection_entries(nested)
     return any(fingerprint != nested.get(path) for path, fingerprint in current.items())
 
 
@@ -2057,14 +2071,21 @@ def _normalize_repo_path(repo_root: Path, raw_path: str) -> str | None:
 def _activity_paths(repo_root: Path, activity_file: Path | None) -> set[str]:
     if activity_file is None:
         return set()
+    # One path per line, as the edit tracker writes them
+    # (path_class.encode_line): a name may hold a line break of its own.
     try:
-        lines = activity_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = activity_file.read_bytes().split(b"\n")
     except OSError:
         return set()
     return {
         normalized
         for line in lines
-        if (normalized := _normalize_repo_path(repo_root, line)) is not None
+        if (
+            normalized := _normalize_repo_path(
+                repo_root, path_class.decode_line(os.fsdecode(line))
+            )
+        )
+        is not None
     }
 
 
@@ -2286,9 +2307,9 @@ def collect_session_changes(
         # A file that was already dirty or untracked at the snapshot and was
         # committed with exactly those bytes changed status, not content. A
         # file clean at the snapshot has no recorded bytes and still counts.
-        baseline_files = baseline.get("files", {}) if baseline else {}
-        if not isinstance(baseline_files, dict):
-            baseline_files = {}
+        # Each path by its own state at the baseline: the old path of a move
+        # staged then is recorded as deleted, and keeps that state.
+        baseline_files = _unpaired(baseline.get("files", {})) if baseline else {}
         outside.update(path for path in committed if not _seen(path, scope_roots))
         changed.update(
             path
@@ -2338,88 +2359,222 @@ def collect_session_changes(
     return SessionChanges(work, notes, other_notes, stale)
 
 
-def _report_change(changed: set[str], path: str, in_scope: bool) -> None:
-    """Add a changed worktree entry's own path to ``changed``.
+def _unpaired(files: Any) -> dict[str, Any]:
+    """One worktree state with every rename record split into its two paths.
 
-    ``in_scope`` says the entry lies in the session's scope by either end of
-    a move. A notes path is always reported, a project path only in scope.
-    The path a file was moved from is judged on its own, afterwards
-    (``_report_move_sources``).
+    git shows a staged move as one record at the new path that names the old
+    one, and whether it pairs two paths at all depends on how alike their
+    contents are. The same index and tree can therefore read as ``R old ->
+    new`` in one snapshot and as ``D old`` beside ``A new`` in the next. So
+    that every path has a state of its own to compare, each record is read as
+    the pair it stands for: the new path added (``R`` and ``C`` become ``A``
+    in either status column), the old path deleted in the index with no file
+    (``"D "``, only for a rename; a copy leaves its source alone). A path
+    with a record of its own keeps it.
     """
-    if _is_notes_path(path) or (
-        in_scope and path_class.classify(path) == path_class.PROJECT
-    ):
-        changed.add(path)
-
-
-def _moves(files: Any) -> dict[str, str]:
-    """The renames one worktree state records, as old path to new path."""
-    moves: dict[str, str] = {}
+    state: dict[str, Any] = {}
     if not isinstance(files, dict):
-        return moves
+        return state
+    sources: list[str] = []
     for path, entry in files.items():
-        if (
-            isinstance(entry, dict)
-            and "R" in str(entry.get("status", ""))
-            and isinstance(entry.get("previous_path"), str)
-        ):
-            moves[entry["previous_path"]] = path
-    return moves
-
-
-def _is_deletion(entry: Any) -> bool:
-    return isinstance(entry, dict) and "D" in str(entry.get("status", ""))
-
-
-def _gone(files: Any, moves: dict[str, str]) -> set[str]:
-    """Paths one worktree state records as no longer there: moved away or deleted."""
-    gone = set(moves)
-    if isinstance(files, dict):
-        gone.update(path for path, entry in files.items() if _is_deletion(entry))
-    return gone
-
-
-def _report_move_sources(
-    changed: set[str],
-    outside: set[str],
-    baseline_files: Any,
-    current: dict[str, dict[str, Any]],
-    scope_roots: tuple[str, ...],
-) -> None:
-    """Judge the path each move left, independently of the path it reached.
-
-    git records a move at its new path only, so the old path has no entry of
-    its own to compare. Its state is read from both snapshots instead: gone
-    (the source of a move, or a recorded deletion) or in place. A path gone
-    now and in place at the baseline was deleted by the move; a path that was
-    a move's source at the baseline and is in place again was restored. A
-    path gone in both is no change, whatever became of the file it turned
-    into. The move is in scope when either end is; a notes source is always
-    reported. One project file moved to another project path stays one
-    entry, the new path, as long as that path is itself reported.
-    """
-    moves_before = _moves(baseline_files)
-    moves_after = _moves(current)
-    gone_before = _gone(baseline_files, moves_before)
-    gone_after = _gone(current, moves_after)
-    candidates = [
-        (source, dest) for source, dest in moves_after.items() if source not in gone_before
-    ] + [
-        (source, dest)
-        for source, dest in moves_before.items()
-        # Still gone, or back with an entry of its own that was compared.
-        if source not in gone_after and source not in current
-    ]
-    for source, dest in candidates:
-        kind = path_class.classify(source)
-        if kind == path_class.NOTES:
-            changed.add(source)
-        elif kind != path_class.PROJECT:
+        if not isinstance(entry, dict):
+            state[path] = entry  # malformed: the comparison counts it as changed
             continue
-        elif not (_in_scope(source, scope_roots) or _in_scope(dest, scope_roots)):
-            outside.add(source)
-        elif not (dest in changed and path_class.classify(dest) == path_class.PROJECT):
-            changed.add(source)
+        status = str(entry.get("status", ""))
+        previous = entry.get("previous_path")
+        if isinstance(previous, str) and ("R" in status or "C" in status):
+            if "R" in status:
+                sources.append(previous)
+            state[path] = dict(
+                entry,
+                status=status.replace("R", "A").replace("C", "A"),
+                previous_path=None,
+            )
+        elif "R" in status and previous is None and entry.get("stat") is None:
+            # The old path of a move into a runtime folder, recorded alone
+            # (read_worktree_state_bounded).
+            state[path] = dict(entry, status="D ")
+        else:
+            state[path] = entry
+    for source in sources:
+        state.setdefault(source, {"status": "D ", "previous_path": None, "stat": None})
+    return state
+
+
+def _move_ends(*states: Any) -> dict[str, set[str]]:
+    """For each end of a recorded move, in any of ``states``, its other ends."""
+    ends: dict[str, set[str]] = {}
+    for files in states:
+        if not isinstance(files, dict):
+            continue
+        for path, entry in files.items():
+            if not isinstance(entry, dict):
+                continue
+            previous = entry.get("previous_path")
+            if isinstance(previous, str) and "R" in str(entry.get("status", "")):
+                ends.setdefault(path, set()).add(previous)
+                ends.setdefault(previous, set()).add(path)
+    return ends
+
+
+def _index_unproven(before: Any, after: Any) -> bool:
+    """True when the index now holds content the file on disk cannot vouch for.
+
+    A path whose status moved is excused when its file still holds the
+    baseline's bytes (``keeps_baseline_bytes``), or is still absent. That
+    speaks for the index only while the index agrees with the file (second
+    status column blank), holds nothing of its own (unstaged, a deletion,
+    untracked) or did not move. ``MD`` after ``D `` is none of these: new
+    content was staged and the file then removed.
+    """
+    if not isinstance(after, dict):
+        return False
+    status = str(after.get("status", "")).ljust(2)
+    index, worktree = status[0], status[1]
+    if index in " D?!":
+        return False
+    if isinstance(before, dict) and str(before.get("status", "")).ljust(2)[0] == index:
+        return False
+    return worktree != " "
+
+
+# How a path's difference is known (``_Delta.suspects``).
+_STATUS_MOVED = "status-moved"
+
+
+@dataclass
+class _Delta:
+    """What differs between a baseline and the tree, path by path.
+
+    Nothing here knows about a session: no scope, no notes or project, no
+    exclusion. ``changed`` holds the paths (and capped folders) proven to
+    differ. ``suspects`` holds paths whose metadata cannot settle it without
+    reading the file: a status that moved (same bytes or not?), metadata
+    that must be verified, metadata that may be. ``dirs`` gives the recorded
+    entry of each capped folder in ``changed``, for the scope test. ``ends``
+    ties the two paths of every move either snapshot recorded.
+    """
+
+    before: dict[str, Any]
+    after: dict[str, Any]
+    changed: set[str]
+    suspects: dict[str, str]
+    dirs: dict[str, Any]
+    ends: dict[str, set[str]]
+    sourced: set[str]
+
+    def unsettled(self) -> set[str]:
+        """Suspects that count as differing until a read says otherwise."""
+        return {p for p, kind in self.suspects.items() if kind != _MAY_VERIFY}
+
+
+def _worktree_delta(
+    repo_root: Path, baseline: dict[str, Any], comparator: _ContentComparator
+) -> _Delta:
+    """Compare the tree with ``baseline``, every path on its own."""
+    raw_before = baseline.get("files", {})
+    raw_overflow = baseline.get("overflow_dirs")
+    baseline_overflow = raw_overflow if isinstance(raw_overflow, dict) else {}
+    raw_after, current_overflow = read_worktree_state_bounded(
+        repo_root,
+        baseline_overflow=baseline_overflow,
+        baseline_files=raw_before,
+        expanded_prefixes=_expanded_dir_prefixes(raw_before),
+        expanded_loose_parents=_expanded_loose_parents(raw_before),
+    )
+    before = _unpaired(raw_before)
+    after = _unpaired(raw_after)
+    raw_before = raw_before if isinstance(raw_before, dict) else {}
+    delta = _Delta(
+        before=before,
+        after=after,
+        changed=set(),
+        suspects={},
+        dirs={},
+        ends=_move_ends(raw_before, raw_after),
+        # Paths with a record of their own in neither snapshot: all that is
+        # known of them is that a move left or rejoined them.
+        sourced={p for p in set(before) | set(after) if p not in raw_before and p not in raw_after},
+    )
+    # A capped directory that appeared or disappeared is one change, the
+    # directory; its files are not also compared one by one.
+    disappeared = set(baseline_overflow) - set(current_overflow)
+    appeared = set(current_overflow) - set(baseline_overflow)
+    for directory in disappeared:
+        delta.dirs[directory] = baseline_overflow[directory]
+    for directory in appeared:
+        delta.dirs[directory] = current_overflow[directory]
+    for directory in sorted(set(baseline_overflow) & set(current_overflow)):
+        old, new = baseline_overflow[directory], current_overflow[directory]
+        kind = _overflow_change(old, new)
+        if kind == "work" or (kind == "notes" and _is_notes_path(directory)):
+            # A capped folder inside a notes folder (``.living/log/``) keeps
+            # its own path, the most specific one known, so a caller's
+            # exclusion of it still matches.
+            delta.dirs[directory] = new
+        elif kind == "notes":
+            # Notes alone changed: each notes folder that changed, by its
+            # own path.
+            delta.changed.update(f"{folder}/" for folder in _overflow_notes_changed(old, new))
+    delta.changed.update(delta.dirs)
+    for path in sorted(set(before) | set(after)):
+        old, new = before.get(path), after.get(path)
+        if (
+            old is None
+            and isinstance(new, dict)
+            and new.get("status") == "??"
+            and any(_path_in_overflow(path, d, baseline_overflow[d]) for d in disappeared)
+        ):
+            continue
+        if (
+            new is None
+            and isinstance(old, dict)
+            and old.get("status") == "??"
+            and any(_path_in_overflow(path, d, current_overflow[d]) for d in appeared)
+        ):
+            continue
+        decision = comparator.classify(old, new)
+        if decision == _CHANGED:
+            if _status_moved(old, new) and not _index_unproven(old, new):
+                # Committed, staged or added: no change if the bytes are the
+                # baseline's, which only a read can say.
+                delta.suspects[path] = _STATUS_MOVED
+            else:
+                delta.changed.add(path)
+        elif decision in (_MUST_VERIFY, _MAY_VERIFY):
+            delta.suspects[path] = decision
+    return delta
+
+
+def _settle(delta: _Delta, comparator: _ContentComparator, wanted: Callable[[str], bool]) -> None:
+    """Read the suspects a caller needs decided, within the comparator's budget.
+
+    A settled path moves to ``changed`` or is dropped. Reads run in a fixed
+    order (status moves, then required checks, then optional ones by
+    priority), so consecutive Stops verify the same files. Suspects nobody
+    asked about stay: see ``_Delta.unsettled``.
+    """
+    chosen = [path for path in sorted(delta.suspects) if wanted(path)]
+    optional: list[tuple[tuple[int, int], str]] = []
+    required: list[str] = []
+    for path in chosen:
+        kind = delta.suspects[path]
+        if kind == _STATUS_MOVED:
+            del delta.suspects[path]
+            if not comparator.keeps_baseline_bytes(path, delta.before.get(path)):
+                delta.changed.add(path)
+        elif kind == _MUST_VERIFY:
+            required.append(path)
+        else:
+            optional.append((_content_priority(delta.before[path], racy=False), path))
+    for path in required:
+        del delta.suspects[path]
+        if comparator.content_differs(path, delta.before[path], delta.after[path], required=True):
+            delta.changed.add(path)
+    for _, path in sorted(optional):
+        del delta.suspects[path]
+        if comparator.content_differs(path, delta.before[path], delta.after[path], required=False):
+            delta.changed.add(path)
 
 
 def _collect_worktree_changes(
@@ -2431,148 +2586,63 @@ def _collect_worktree_changes(
     scope_roots: tuple[str, ...] = (),
     outside: set[str] | None = None,
 ) -> None:
-    """Add the worktree's session-local changes (against the baseline) to ``changed``.
+    """Add the worktree's changes against the baseline to ``changed`` or ``outside``.
 
-    Project changes count in ``scope_roots`` (everywhere when it is empty)
-    and notes changes everywhere (``_seen``). A move counts by both of its
-    paths: it is in scope when either lies in the scope, and each path is
-    then reported for what it is (``_report_change`` for the new path,
-    ``_report_move_sources`` for the old). A path that differs from the
-    baseline but is no part of this session goes to ``outside``, judged by
-    its metadata alone.
+    In three steps that do not look at each other's concerns:
+
+    1. ``_worktree_delta`` compares the two snapshots path by path, both
+       ends of every move and both status columns included. It knows no
+       scope and no classes.
+    2. Every path that differs, or may until a read says otherwise, goes to
+       ``changed`` or ``outside``; together they are the difference from the
+       baseline (``SessionChanges.baseline_stale``).
+    3. Only which of the two is a question of attribution: a notes path is
+       always this session's to see (``changed``), a project path when it or
+       the other end of its move lies in ``scope_roots``, a capped folder by
+       ``_overflow_in_scope``. Content is read only for those.
     """
     if outside is None:
         outside = set()
-    if baseline is not None:
-        baseline_files = baseline.get("files", {})
-        raw_overflow = baseline.get("overflow_dirs")
-        baseline_overflow = raw_overflow if isinstance(raw_overflow, dict) else {}
-        current, current_overflow = read_worktree_state_bounded(
-            repo_root,
-            baseline_overflow=baseline_overflow,
-            baseline_files=baseline_files,
-            expanded_prefixes=_expanded_dir_prefixes(baseline_files),
-            expanded_loose_parents=_expanded_loose_parents(baseline_files),
-        )
-        # A capped directory that appeared or disappeared is reported once, as
-        # the directory; its files are not also reported one by one.
-        notes_roots = tuple(_baseline_nested_roots(baseline)) if baseline else ()
-        disappeared_overflow = set(baseline_overflow) - set(current_overflow)
-        new_overflow = set(current_overflow) - set(baseline_overflow)
-        outside.update(
-            d for d in disappeared_overflow
-            if not _overflow_in_scope(d, baseline_overflow[d], scope_roots, notes_roots)
-        )
-        outside.update(
-            d for d in new_overflow
-            if not _overflow_in_scope(d, current_overflow[d], scope_roots, notes_roots)
-        )
-        changed.update(
-            d for d in disappeared_overflow
-            if _overflow_in_scope(d, baseline_overflow[d], scope_roots, notes_roots)
-        )
-        changed.update(
-            d for d in new_overflow
-            if _overflow_in_scope(d, current_overflow[d], scope_roots, notes_roots)
-        )
-        for shared_overflow in sorted(set(baseline_overflow) & set(current_overflow)):
-            if _overflow_in_scope(
-                shared_overflow, current_overflow[shared_overflow], scope_roots,
-                notes_roots,
-            ):
-                kind = _overflow_change(
-                    baseline_overflow[shared_overflow], current_overflow[shared_overflow]
-                )
-                if kind == "work":
-                    changed.add(shared_overflow)
-                elif kind == "notes":
-                    # Notes alone changed: report each notes folder that
-                    # changed, by its own path (Stop never counts a path
-                    # inside a ``.living/`` folder as work), so the turn is
-                    # still seen and its baseline moves on.
-                    changed.update(
-                        f"{folder}/"
-                        for folder in _overflow_notes_changed(
-                            baseline_overflow[shared_overflow],
-                            current_overflow[shared_overflow],
-                        )
-                    )
-            elif _overflow_change(
-                baseline_overflow[shared_overflow], current_overflow[shared_overflow]
-            ):
-                outside.add(shared_overflow)
-        if comparator is None:
-            comparator = _ContentComparator(repo_root, baseline, start_ts, None)
-        must_verify: list[tuple[str, bool]] = []
-        may_verify: list[tuple[tuple[int, int], str, bool]] = []
-        moves_before = _moves(baseline_files)
-        moves_after = _moves(current)
-        for path in sorted(set(current) | set(baseline_files)):
-            before = baseline_files.get(path)
-            after = current.get(path)
-            ends = [path] + [
-                entry["previous_path"]
-                for entry in (before, after)
-                if isinstance(entry, dict) and isinstance(entry.get("previous_path"), str)
-            ]
-            in_scope = any(_in_scope(end, scope_roots) for end in ends)
-            if (before is None and _is_deletion(after) and path in moves_before) or (
-                after is None and _is_deletion(before) and path in moves_after
-            ):
-                # Gone at the baseline and gone now: a move's old path that
-                # became a recorded deletion, or the reverse.
-                continue
-            if not in_scope and not any(_is_notes_path(end) for end in ends):
-                # No part of this session. Metadata says whether it moved on.
-                if comparator.classify(before, after) in (_CHANGED, _MUST_VERIFY):
-                    outside.add(path)
-                continue
-            if (
-                before is None
-                and isinstance(after, dict)
-                and after.get("status") == "??"
-                and any(_path_in_overflow(path, d, baseline_overflow[d]) for d in disappeared_overflow)
-            ):
-                continue
-            if (
-                after is None
-                and isinstance(before, dict)
-                and before.get("status") == "??"
-                and any(_path_in_overflow(path, d, current_overflow[d]) for d in new_overflow)
-            ):
-                continue
-            decision = comparator.classify(before, after)
-            if (
-                decision == _CHANGED
-                and _status_moved(before, after)
-                and comparator.keeps_baseline_bytes(path, before)
-            ):
-                # Committed, staged or added with the same bytes: no change.
-                continue
-            if decision == _CHANGED:
-                _report_change(changed, path, in_scope)
-            elif decision == _MUST_VERIFY:
-                must_verify.append((path, in_scope))
-            elif decision == _MAY_VERIFY:
-                may_verify.append((_content_priority(before, racy=False), path, in_scope))
-        for path, in_scope in must_verify:
-            if comparator.content_differs(
-                path, baseline_files[path], current[path], required=True
-            ):
-                _report_change(changed, path, in_scope)
-        for _, path, in_scope in sorted(may_verify):
-            if comparator.content_differs(
-                path, baseline_files[path], current[path], required=False
-            ):
-                _report_change(changed, path, in_scope)
-        _report_move_sources(changed, outside, baseline_files, current, scope_roots)
-    elif start_ts is not None:
+    if baseline is None:
+        if start_ts is None:
+            return
         current, current_overflow = read_worktree_state_bounded(repo_root)
         threshold_ns = start_ts * 1_000_000_000
         for path, entry in (*current.items(), *current_overflow.items()):
             stat = entry.get("stat")
             if isinstance(stat, dict) and int(stat.get("mtime_ns", 0)) > threshold_ns:
                 (changed if _seen(path, scope_roots) else outside).add(path)
+        return
+    if comparator is None:
+        comparator = _ContentComparator(repo_root, baseline, start_ts, None)
+    delta = _worktree_delta(repo_root, baseline, comparator)
+    notes_roots = tuple(_baseline_nested_roots(baseline))
+
+    def mine(path: str) -> bool:
+        if path in delta.dirs:
+            return _overflow_in_scope(path, delta.dirs[path], scope_roots, notes_roots)
+        if _is_notes_path(path) or _in_scope(path, scope_roots):
+            return True
+        # A move counts by both of its paths, by where they lie: a notes
+        # path at the other end brings nothing into the scope.
+        return any(_in_scope(end, scope_roots) for end in delta.ends.get(path, ()))
+
+    _settle(delta, comparator, mine)
+    outside.update(delta.unsettled())
+    admitted = {path for path in delta.changed if mine(path)}
+    outside.update(delta.changed - admitted)
+    for path in sorted(admitted):
+        if path in delta.sourced and not _is_notes_path(path) and any(
+            end in admitted
+            and end not in delta.dirs
+            and path_class.classify(end) == path_class.PROJECT
+            for end in delta.ends.get(path, ())
+        ):
+            # One project file moved to another project path is one entry,
+            # the path that holds the file. It still made the baseline stale.
+            outside.add(path)
+            continue
+        changed.add(path)
 
 
 def _build_parser() -> argparse.ArgumentParser:

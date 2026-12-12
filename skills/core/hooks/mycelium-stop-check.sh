@@ -892,6 +892,9 @@ mycelium__baseline_still_exact() {
 mycelium_prepare_carried_baseline() {
   local helper="${MYCELIUM_SESSION_CHANGES_HELPER:-$SCRIPT_DIR/scripts/session_file_changes.py}"
   local next="$STATE_DIR/next-turn-baseline.json.next"
+  # Once per Stop: a successor already installed is the one snapshot this
+  # Stop takes.
+  [[ "$BASELINE_CARRIED" == false ]] || return 0
   rm -f "$next"
   mycelium__carry_is_scoped || return 0
   mycelium__baseline_still_exact && return 0

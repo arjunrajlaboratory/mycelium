@@ -32,6 +32,12 @@ MYCELIUM_POST_TOOL_EVENT_KIND=read
     exit 0
   fi
 
+  # A relative path is read from the session's folder, which may itself be
+  # a notes folder.
+  SESSION_CWD=$(mycelium_json_get 'cwd' INPUT)
+  [[ -z "$SESSION_CWD" ]] && SESSION_CWD=$(pwd)
+  [[ "$FILE_PATH" == /* ]] || FILE_PATH="$SESSION_CWD/$FILE_PATH"
+
   # Only reads of notes matter. Most reads are not, so skip the ones that
   # cannot be, in any letter case, before asking the classifier below.
   shopt -s nocasematch
@@ -41,8 +47,6 @@ MYCELIUM_POST_TOOL_EVENT_KIND=read
   shopt -u nocasematch
 
   # Find repo root — must be a git repo with .living/ present
-  SESSION_CWD=$(mycelium_json_get 'cwd' INPUT)
-  [[ -z "$SESSION_CWD" ]] && SESSION_CWD=$(pwd)
   REPO_ROOT=$(git -C "$SESSION_CWD" rev-parse --show-toplevel 2>/dev/null || echo "")
   if [[ -z "$REPO_ROOT" ]]; then
     exit 0

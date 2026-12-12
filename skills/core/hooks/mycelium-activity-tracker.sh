@@ -196,10 +196,12 @@ def emit(raw_path):
     relative = relative.replace(os.sep, "/")
     kind = "edit-work" if path_class.is_edit_work(relative) else path_class.classify(relative)
     location = path_class.notes_location(relative)
+    # One path per line, whatever its name holds (path_class.encode_line);
+    # the activity file keeps this form and session_file_changes.py reads it.
     if location is not None and path_class.is_reflection_file(location[2]):
-        print("reflection-dir\t" + location[1])
+        print("reflection-dir\t" + path_class.encode_line(location[1]))
         kind = "reflection"
-    print(kind + "\t" + relative)
+    print(kind + "\t" + path_class.encode_line(relative))
 
 tool_input = payload.get("tool_input") or {}
 path = tool_input.get("file_path")

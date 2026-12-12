@@ -281,6 +281,109 @@ def test_deleting_the_new_path_of_an_earlier_move_charges_only_that_path(
     assert _classes(repo, baseline, tmp_path)["work"] == ["sub/moved.py"]
 
 
+def test_staged_work_at_a_moved_files_old_path_is_work(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _git(repo, "mv", "sub/work.py", "sub/.living/plan.md")
+    baseline = sfc.build_snapshot(repo)
+    _git(repo, "reset", "-q", "HEAD", "--", "sub/work.py")
+    (repo / "sub" / "work.py").write_text("x = 'new work'\n")
+    _git(repo, "add", "sub/work.py")
+    (repo / "sub" / "work.py").unlink()
+
+    assert _classes(repo, baseline, tmp_path)["work"] == ["sub/work.py"]
+
+
+def test_a_siblings_edit_of_a_pre_staged_move_makes_the_baseline_stale(
+    tmp_path: Path,
+) -> None:
+    repo = _repo(tmp_path)
+    _git(repo, "mv", "other/.living/decisions.md", "other/decisions.md")
+    baseline = sfc.build_snapshot(repo, [str(repo / "sub")])
+    (repo / "other" / "decisions.md").write_text("# decisions\nedited by a sibling\n")
+
+    lines = _cli(repo, baseline, tmp_path, "--classes", scope=("sub",))
+
+    assert lines == ["baseline\tstale"]
+
+
+def test_a_siblings_second_move_makes_the_baseline_stale(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _git(repo, "mv", "other/.living/decisions.md", "other/decisions.md")
+    baseline = sfc.build_snapshot(repo, [str(repo / "sub")])
+    _git(repo, "mv", "other/decisions.md", "other/draft.md")
+
+    assert _cli(repo, baseline, tmp_path, "--classes", scope=("sub",)) == [
+        "baseline\tstale"]
+
+
+def test_committing_a_pre_staged_move_restores_nothing(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _git(repo, "mv", "analysis-plan.md", "sub/plan.md")
+    baseline = sfc.build_snapshot(repo, [str(repo / "sub")])
+    _git(repo, "commit", "-q", "-m", "the move, as staged")
+
+    assert _classes(repo, baseline, tmp_path, ("sub",)) == {
+        "work": [], "notes": [], "other-notes": []}
+
+
+def test_git_pairing_a_move_differently_is_no_change(tmp_path: Path) -> None:
+    # The same tree and index, shown by git once as a rename and once as a
+    # deletion beside an addition, compare equal path by path.
+    repo = _repo(tmp_path)
+    _git(repo, "mv", "sub/work.py", "sub/moved.py")
+    baseline = sfc.build_snapshot(repo)
+    raw = baseline["files"].pop("sub/moved.py")
+    baseline["files"]["sub/moved.py"] = dict(raw, status="A ", previous_path=None)
+    baseline["files"]["sub/work.py"] = {"status": "D ", "previous_path": None, "stat": None}
+
+    assert _cli(repo, baseline, tmp_path, "--classes") == []
+
+
+def test_an_old_baselines_runtime_reflection_entry_is_no_update(tmp_path: Path) -> None:
+    # A baseline from before runtime folders under findings/ were left out.
+    repo = _repo(tmp_path)
+    scratch = repo / ".living" / "findings" / ".codex"
+    scratch.mkdir(parents=True)
+    (scratch / "local.json").write_text("{}\n")
+    baseline = sfc.build_snapshot(repo)
+    baseline["living_files"][".living/findings/.codex/local.json"] = {
+        "kind": "file", "size": 3, "sha256": "0" * 64}
+
+    assert sfc.living_changed(repo, baseline) is False
+
+
+def test_the_activity_file_is_read_as_it_is_written(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    baseline = sfc.build_snapshot(repo)
+    activity = tmp_path / "activity.tmp"
+    activity.write_text(path_class.encode_line("\nfile.py") + "\nsub/work.py\n")
+
+    found = sfc.collect_session_changes(repo, baseline, activity_file=activity)
+
+    assert found.work == ["\nfile.py", "sub/work.py"]
+
+
+def test_a_capped_folder_inside_notes_is_reported_by_its_own_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MYCELIUM_UNTRACKED_DIR_FILE_CAP", "5")
+    repo = _repo(tmp_path)
+    log = repo / ".living" / "log"
+    log.mkdir()
+    for index in range(8):
+        (log / f"old-{index}.md").write_text("old\n")
+    baseline = sfc.build_snapshot(repo)
+    assert ".living/log/" in baseline["overflow_dirs"]
+    (log / "another.md").write_text("another session\n")
+
+    seen = sfc.collect_session_changes(repo, baseline)
+    hidden = sfc.collect_session_changes(
+        repo, baseline, exclude_prefixes=(".mycelium/", ".living/log/"))
+
+    assert seen.notes == [".living/log/"]
+    assert (hidden.notes, hidden.baseline_stale) == ([], False)
+
+
 # --- labelled output survives any file name ---------------------------------
 
 
@@ -463,3 +566,45 @@ def test_antigravity_credit_always_asks_the_classifier(tmp_path: Path) -> None:
         if "protected_part(" in match.group(0) and match.group(1) != "protected_part":
             using.append(match.group(1))
     assert callers and sorted(using) == ["earns_activity", "edit_unobserved"], using
+
+
+def test_antigravity_credit_agrees_with_the_classifier_outside_agent_folders(
+    tmp_path: Path,
+) -> None:
+    import antigravity_hooks as ag
+
+    for path, _ in _corpus():
+        if not path.strip("/") or path.endswith("/"):
+            continue
+        assert ag.earns_activity(tmp_path, Path(path)) == path_class.is_edit_work(path), path
+    # A regular file named like a protected folder is project work.
+    for name in (".living", ".mycelium", ".agents"):
+        (tmp_path / name).write_text("a file\n")
+        assert ag.earns_activity(tmp_path, Path(name)), name
+        (tmp_path / name).unlink()
+    # Antigravity's own configuration folders are its one addition.
+    assert not ag.earns_activity(tmp_path, Path(".agents/rules.md"))
+
+
+def test_active_recall_asks_the_classifier_what_is_internal(tmp_path: Path) -> None:
+    import active_recall
+
+    for path, expected in _corpus():
+        if not path.strip("/") or path.endswith("/"):
+            continue
+        if expected != "project":
+            assert active_recall._is_internal_path(path, tmp_path), path
+    # Recall adds its own: version control, agent configuration, build debris.
+    for path in (".git/config", ".agents/x.md", "node_modules/x.js", "a/b.pyc"):
+        assert active_recall._is_internal_path(path, tmp_path), path
+    assert not active_recall._is_internal_path("sub/work.py", tmp_path)
+    # A regular file named like the notes folder is project work; the folder
+    # itself is not.
+    (tmp_path / "x").mkdir()
+    (tmp_path / "x" / ".living").write_text("a file\n")
+    assert not active_recall._is_internal_path("x/.living", tmp_path)
+    (tmp_path / ".mycelium").write_text("a file\n")
+    assert not active_recall._is_internal_path(".mycelium", tmp_path)
+    (tmp_path / ".living").mkdir()
+    assert active_recall._is_internal_path(".living", tmp_path)
+    assert active_recall._is_internal_path(".living")
