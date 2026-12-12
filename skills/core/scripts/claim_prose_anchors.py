@@ -17,6 +17,7 @@ from claim_model import (
 )
 
 _ANCHOR_RE = re.compile(r"<!--\s*claim\s*:\s*([A-Za-z0-9_.-]+)\s*-->")
+_ANCHOR_BODY_RE = re.compile(r"^\s*claim\s*:\s*([A-Za-z0-9_.-]+)\s*$")
 _ATX_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 _NUM_HEADING_RE = re.compile(r"^(#{1,6})\s+(\d+)\.\s+(.*)$")
 _NUM_LIST_RE = re.compile(r"^(\d+)\.\s+\*\*(.+)")
@@ -45,25 +46,43 @@ def _load_tagged_report(
     return tagged
 
 
-def _conclusion_section_ranges(tagged: list[tuple[str, bool]]) -> list[tuple[int, int]]:
+def _live_anchors_by_line(live_comments_by_line: list[list[str]]) -> list[list[str]]:
+    out: list[list[str]] = []
+    for comments in live_comments_by_line:
+        ids: list[str] = []
+        for body in comments:
+            m = _ANCHOR_BODY_RE.match(body)
+            if m:
+                ids.append(m.group(1))
+        out.append(ids)
+    return out
+
+
+def _conclusion_section_ranges(
+    tagged: list[tuple[str, bool]],
+    visible_lines: list[str] | None = None,
+) -> list[tuple[int, int]]:
     """Return `(start, end)` line spans of `## ...Conclusion...` sections, if any."""
     ranges: list[tuple[int, int]] = []
     n = len(tagged)
+    if visible_lines is None:
+        raw_lines = [line for line, _ in tagged]
+        visible_lines, _ = fences.visible_structure_for_anchors(raw_lines, tagged)
     idx = 0
     while idx < n:
-        line, is_fenced = tagged[idx]
+        _, is_fenced = tagged[idx]
         if is_fenced:
             idx += 1
             continue
-        mh = _ATX_HEADING_RE.match(line)
+        vis = visible_lines[idx]
+        mh = _ATX_HEADING_RE.match(vis)
         if mh and len(mh.group(1)) <= 2 and "conclusion" in mh.group(2).lower():
             level = len(mh.group(1))
             end = n
             for j in range(idx + 1, n):
-                l_j, f_j = tagged[j]
-                if f_j:
+                if tagged[j][1]:
                     continue
-                mh_j = _ATX_HEADING_RE.match(l_j)
+                mh_j = _ATX_HEADING_RE.match(visible_lines[j])
                 if mh_j and len(mh_j.group(1)) <= level:
                     end = j
                     break
@@ -89,71 +108,72 @@ def extract_claim_section(
     return text, method
 
 
-def _extract_claim_section_located(
-    report_path: Path,
+def _extract_claim_section_from_tagged(
+    tagged: list[tuple[str, bool]],
     claim: Claim,
     *,
-    report_cache: dict[Path, list[tuple[str, bool]]] | None = None,
-) -> tuple[str | None, str | None, int | None]:
-    """Extract `(section_text, anchor_method, resolved_line_index)` for a claim."""
-    tagged = _load_tagged_report(report_path, report_cache)
-    if tagged is None:
-        return None, None, None
+    visible_lines: list[str] | None = None,
+    live_anchors: list[list[str]] | None = None,
+) -> tuple[str | None, str | None, int | None, int | None]:
+    """Extract ``(section_text, anchor_method, resolved_line_idx, start_line_idx)``
+    from pre-tagged ``(line, is_fenced)`` tuples using CommonMark visibility."""
     raw_lines = [line for line, _ in tagged]
+    if visible_lines is None or live_anchors is None:
+        vis, live_comments = fences.visible_structure_for_anchors(raw_lines, tagged)
+        visible_lines = vis
+        live_anchors = _live_anchors_by_line(live_comments)
 
     target_anchors = {claim.id}
     if claim.section:
         target_anchors.add(claim.section)
     anchor_hits: list[tuple[int, str]] = []
-    for idx, (line, is_fenced) in enumerate(tagged):
-        if is_fenced:
-            continue
-        m = _ANCHOR_RE.search(line)
-        if m and m.group(1) in target_anchors:
-            anchor_hits.append((idx, m.group(1)))
+    for idx, anc_ids in enumerate(live_anchors):
+        for aid in anc_ids:
+            if aid in target_anchors:
+                anchor_hits.append((idx, aid))
 
     if len(anchor_hits) > 1:
-        return None, "ambiguous_anchor", None
+        return None, "ambiguous_anchor", None, None
     if len(anchor_hits) == 1:
         idx, anchor_id = anchor_hits[0]
-        line = raw_lines[idx]
+        vis_line = visible_lines[idx]
         start_idx = idx
         anchor_level = 2
         scan_start = idx + 1
         is_list_anchor = False
-        mh_self = _ATX_HEADING_RE.match(line)
+        mh_self = _ATX_HEADING_RE.match(vis_line)
         if mh_self:
             anchor_level = len(mh_self.group(1))
-        elif _NUM_LIST_RE.match(line):
+        elif _NUM_LIST_RE.match(vis_line):
             is_list_anchor = True
         else:
             next_heading: tuple[int, int] | None = None
             next_list_idx: int | None = None
             for k in range(idx + 1, len(tagged)):
-                l_k, f_k = tagged[k]
-                if f_k:
+                if tagged[k][1]:
                     break
-                if not l_k.strip():
+                if live_anchors[k]:
+                    break
+                vis_k = visible_lines[k]
+                if not vis_k.strip():
                     continue
-                if _ANCHOR_RE.search(l_k):
-                    break
-                mh_next = _ATX_HEADING_RE.match(l_k)
+                mh_next = _ATX_HEADING_RE.match(vis_k)
                 if mh_next:
                     next_heading = (k, len(mh_next.group(1)))
-                elif _NUM_LIST_RE.match(l_k):
+                elif _NUM_LIST_RE.match(vis_k):
                     next_list_idx = k
                 break
 
             prev_heading: tuple[int, int] | None = None
             for p in range(idx - 1, -1, -1):
-                l_p, f_p = tagged[p]
-                if f_p:
+                if tagged[p][1]:
                     break
-                if not l_p.strip():
+                if live_anchors[p]:
+                    break
+                vis_p = visible_lines[p]
+                if not vis_p.strip():
                     continue
-                if _ANCHOR_RE.search(l_p):
-                    break
-                mh_prev = _ATX_HEADING_RE.match(l_p)
+                mh_prev = _ATX_HEADING_RE.match(vis_p)
                 if mh_prev:
                     prev_level = len(mh_prev.group(1))
                     # Ignore enclosing section containers like `## Conclusions` when checking trailing placement.
@@ -162,7 +182,7 @@ def _extract_claim_section_located(
                 break
 
             if prev_heading is not None and (next_heading is not None or next_list_idx is not None):
-                return None, "ambiguous_anchor_placement", None
+                return None, "ambiguous_anchor_placement", None, None
             if next_heading is not None:
                 next_idx, next_level = next_heading
                 anchor_level = next_level
@@ -176,22 +196,22 @@ def _extract_claim_section_located(
                 anchor_level = prev_level
         end = len(tagged)
         for j in range(scan_start, len(tagged)):
-            l_j, f_j = tagged[j]
-            if f_j:
+            if tagged[j][1]:
                 continue
-            if _ANCHOR_RE.search(l_j):
+            if live_anchors[j]:
                 end = j
                 break
+            vis_j = visible_lines[j]
             if is_list_anchor:
-                if _NUM_LIST_RE.match(l_j) or _ATX_HEADING_RE.match(l_j) or l_j.strip() == "---":
+                if _NUM_LIST_RE.match(vis_j) or _ATX_HEADING_RE.match(vis_j) or vis_j.strip() == "---":
                     end = j
                     break
             else:
-                mh_j = _ATX_HEADING_RE.match(l_j)
+                mh_j = _ATX_HEADING_RE.match(vis_j)
                 if mh_j and len(mh_j.group(1)) <= anchor_level:
                     end = j
                     break
-        return "\n".join(raw_lines[start_idx:end]).strip(), f"anchor:{anchor_id}", idx
+        return "\n".join(raw_lines[start_idx:end]).strip(), f"anchor:{anchor_id}", idx, start_idx
 
     sec_num: str | None = None
     if claim.section and claim.section.strip().isdigit():
@@ -202,14 +222,16 @@ def _extract_claim_section_located(
             sec_num = m_id.group(1)
 
     if sec_num is not None:
-        conc_ranges = _conclusion_section_ranges(tagged)
+        conc_ranges = _conclusion_section_ranges(tagged, visible_lines=visible_lines)
         if not conc_ranges:
             has_h2_sections = any(
-                not f and (mh := _ATX_HEADING_RE.match(ln)) is not None and len(mh.group(1)) == 2
-                for ln, f in tagged
+                not tagged[i][1]
+                and (mh := _ATX_HEADING_RE.match(visible_lines[i])) is not None
+                and len(mh.group(1)) == 2
+                for i in range(len(tagged))
             )
             if has_h2_sections:
-                return None, "unscoped_numbered_section", None
+                return None, "unscoped_numbered_section", None, None
             search_ranges = [(0, len(tagged))]
         else:
             search_ranges = conc_ranges
@@ -217,51 +239,93 @@ def _extract_claim_section_located(
         heading_matches: list[tuple[int, int]] = []
         for start, stop in search_ranges:
             for idx in range(start, stop):
-                line, is_fenced = tagged[idx]
-                if is_fenced:
+                if tagged[idx][1]:
                     continue
-                mh = _NUM_HEADING_RE.match(line)
+                mh = _NUM_HEADING_RE.match(visible_lines[idx])
                 if mh and mh.group(2) == sec_num:
                     heading_matches.append((idx, len(mh.group(1))))
         if len(heading_matches) > 1:
-            return None, "ambiguous_heading_num", None
+            return None, "ambiguous_heading_num", None, None
         if len(heading_matches) == 1:
             idx, level = heading_matches[0]
             end = len(tagged)
             for j in range(idx + 1, len(tagged)):
-                l_j, f_j = tagged[j]
-                if f_j:
+                if tagged[j][1]:
                     continue
-                mh_j = _ATX_HEADING_RE.match(l_j)
+                mh_j = _ATX_HEADING_RE.match(visible_lines[j])
                 if mh_j and len(mh_j.group(1)) <= level:
                     end = j
                     break
-            return "\n".join(raw_lines[idx:end]).strip(), f"heading_num:{sec_num}", idx
+            return "\n".join(raw_lines[idx:end]).strip(), f"heading_num:{sec_num}", idx, idx
 
         list_matches: list[int] = []
         for start, stop in search_ranges:
             for idx in range(start, stop):
-                line, is_fenced = tagged[idx]
-                if is_fenced:
+                if tagged[idx][1]:
                     continue
-                ml = _NUM_LIST_RE.match(line)
+                ml = _NUM_LIST_RE.match(visible_lines[idx])
                 if ml and ml.group(1) == sec_num:
                     list_matches.append(idx)
         if len(list_matches) > 1:
-            return None, "ambiguous_list_num", None
+            return None, "ambiguous_list_num", None, None
         if len(list_matches) == 1:
             idx = list_matches[0]
             end = len(tagged)
             for j in range(idx + 1, len(tagged)):
-                l_j, f_j = tagged[j]
-                if f_j:
+                if tagged[j][1]:
                     continue
-                if _NUM_LIST_RE.match(l_j) or _ATX_HEADING_RE.match(l_j) or l_j.strip() == "---":
+                vis_j = visible_lines[j]
+                if _NUM_LIST_RE.match(vis_j) or _ATX_HEADING_RE.match(vis_j) or vis_j.strip() == "---":
                     end = j
                     break
-            return "\n".join(raw_lines[idx:end]).strip(), f"list_num:{sec_num}", idx
+            return "\n".join(raw_lines[idx:end]).strip(), f"list_num:{sec_num}", idx, idx
 
-    return None, None, None
+    return None, None, None, None
+
+
+def extract_claim_section_from_text(
+    text: str,
+    claim: Claim,
+) -> tuple[str | None, str | None, int | None, bool]:
+    """Extract ``(section_text, anchor_method, start_line_1based, has_any_claim_anchor)``
+    from already-read Markdown *text* without re-reading disk.
+
+    Raises ``ClaimLedgerError`` if *text* contains an unclosed code fence.
+    """
+    raw_lines = text.splitlines()
+    unclosed = fences.unclosed_fence_line(raw_lines)
+    if unclosed is not None:
+        raise ClaimLedgerError(f"Unclosed code fence at line {unclosed}")
+    tagged = list(fences.mark_fenced(raw_lines))
+    visible_lines, live_comments = fences.visible_structure_for_anchors(raw_lines, tagged)
+    live_anchors = _live_anchors_by_line(live_comments)
+    has_any_anchor = any(bool(a) for a in live_anchors)
+    sec_text, method, _resolved, start_idx = _extract_claim_section_from_tagged(
+        tagged, claim, visible_lines=visible_lines, live_anchors=live_anchors
+    )
+    if sec_text is not None and start_idx is not None:
+        # Dedent common indentation when a claim anchor lives inside an indented list continuation
+        # (reconstruct from raw lines before `.strip()` so line 0 and following lines share indent).
+        import textwrap
+
+        raw_slice_lines = raw_lines[start_idx : start_idx + len(sec_text.splitlines())]
+        if raw_slice_lines and raw_slice_lines[0][:1] in (" ", "\t"):
+            sec_text = textwrap.dedent("\n".join(raw_slice_lines)).strip()
+    return sec_text, method, (start_idx + 1 if start_idx is not None else None), has_any_anchor
+
+
+def _extract_claim_section_located(
+    report_path: Path,
+    claim: Claim,
+    *,
+    report_cache: dict[Path, list[tuple[str, bool]]] | None = None,
+) -> tuple[str | None, str | None, int | None]:
+    """Extract `(section_text, anchor_method, resolved_line_index)` for a claim."""
+    tagged = _load_tagged_report(report_path, report_cache)
+    if tagged is None:
+        return None, None, None
+    sec_text, method, resolved, _start_idx = _extract_claim_section_from_tagged(tagged, claim)
+    return sec_text, method, resolved
 
 
 def scan_report_conclusions(
@@ -274,76 +338,74 @@ def scan_report_conclusions(
     if tagged is None:
         return []
 
-    conc_ranges = _conclusion_section_ranges(tagged)
+    raw_lines = [line for line, _ in tagged]
+    visible_lines, live_comments = fences.visible_structure_for_anchors(raw_lines, tagged)
+    live_anchors = _live_anchors_by_line(live_comments)
+
+    conc_ranges = _conclusion_section_ranges(tagged, visible_lines=visible_lines)
     if conc_ranges:
         search_ranges = conc_ranges
     else:
         has_h2_sections = any(
-            not f and (mh := _ATX_HEADING_RE.match(ln)) is not None and len(mh.group(1)) == 2
-            for ln, f in tagged
+            not tagged[i][1]
+            and (mh := _ATX_HEADING_RE.match(visible_lines[i])) is not None
+            and len(mh.group(1)) == 2
+            for i in range(len(tagged))
         )
         search_ranges = [] if has_h2_sections else [(0, len(tagged))]
     entries: list[tuple[str, set[int]]] = []
     consumed_numbered_lines: set[int] = set()
 
-    # 1. Collect all HTML anchors and pair each with its exact line and any paired numbered heading/list line.
-    for idx, (line, is_fenced) in enumerate(tagged):
-        if is_fenced:
+    # 1. Collect all live HTML anchors and pair each with its exact line and any paired numbered heading/list line.
+    for idx, anc_ids in enumerate(live_anchors):
+        if not anc_ids:
             continue
-        m_anc = _ANCHOR_RE.search(line)
-        if not m_anc:
-            continue
-        anchor_id = m_anc.group(1)
-        loc_lines = {idx}
-        paired = False
-        if _NUM_HEADING_RE.match(line) or _NUM_LIST_RE.match(line):
-            consumed_numbered_lines.add(idx)
-            paired = True
-        else:
-            for k in range(idx + 1, len(tagged)):
-                l_k, f_k = tagged[k]
-                if f_k:
-                    break
-                if not l_k.strip():
-                    continue
-                if _ANCHOR_RE.search(l_k):
-                    break
-                if _NUM_HEADING_RE.match(l_k) or _NUM_LIST_RE.match(l_k):
-                    loc_lines.add(k)
-                    consumed_numbered_lines.add(k)
-                    paired = True
-                break
-            if not paired:
-                for p in range(idx - 1, -1, -1):
-                    l_p, f_p = tagged[p]
-                    if f_p:
+        vis_line = visible_lines[idx]
+        for anchor_id in anc_ids:
+            loc_lines = {idx}
+            paired = False
+            if _NUM_HEADING_RE.match(vis_line) or _NUM_LIST_RE.match(vis_line):
+                consumed_numbered_lines.add(idx)
+                paired = True
+            else:
+                for k in range(idx + 1, len(tagged)):
+                    if tagged[k][1] or live_anchors[k]:
                         break
-                    if not l_p.strip():
+                    vis_k = visible_lines[k]
+                    if not vis_k.strip():
                         continue
-                    if _ANCHOR_RE.search(l_p):
-                        break
-                    if _NUM_HEADING_RE.match(l_p):
-                        loc_lines.add(p)
-                        consumed_numbered_lines.add(p)
+                    if _NUM_HEADING_RE.match(vis_k) or _NUM_LIST_RE.match(vis_k):
+                        loc_lines.add(k)
+                        consumed_numbered_lines.add(k)
+                        paired = True
                     break
-        entries.append((anchor_id, loc_lines))
+                if not paired:
+                    for p in range(idx - 1, -1, -1):
+                        if tagged[p][1] or live_anchors[p]:
+                            break
+                        vis_p = visible_lines[p]
+                        if not vis_p.strip():
+                            continue
+                        if _NUM_HEADING_RE.match(vis_p):
+                            loc_lines.add(p)
+                            consumed_numbered_lines.add(p)
+                        break
+            entries.append((anchor_id, loc_lines))
 
     # 2. Collect unanchored numbered headings and numbered list conclusions per conclusion section.
     for start, stop in search_ranges:
         sec_headings: list[tuple[str, set[int]]] = []
         sec_lists: list[tuple[str, set[int]]] = []
         for idx in range(start, stop):
-            if idx in consumed_numbered_lines:
+            if idx in consumed_numbered_lines or tagged[idx][1]:
                 continue
-            line, is_fenced = tagged[idx]
-            if is_fenced:
-                continue
-            mh = _NUM_HEADING_RE.match(line)
+            vis_line = visible_lines[idx]
+            mh = _NUM_HEADING_RE.match(vis_line)
             if mh:
                 sec_headings.append((mh.group(2), {idx}))
                 continue
             if conc_ranges:
-                ml = _NUM_LIST_RE.match(line)
+                ml = _NUM_LIST_RE.match(vis_line)
                 if ml:
                     sec_lists.append((ml.group(1), {idx}))
         entries.extend(sec_headings if sec_headings else sec_lists)

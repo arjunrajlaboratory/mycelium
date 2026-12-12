@@ -303,6 +303,42 @@ If a value changes between runs, the linter detects drift and `scitexlintr --wri
 
 The PDF was never wrong (LaTeX always printed the macro's current expansion); the source is now also right.
 
+## Binding values and method specs in Markdown reports (`check_md_report.py`)
+
+Working analysis reports (`analysis/<name>/REPORT.md` or `<ANALYSIS>.md`) do not wait for a LaTeX build to catch prose drift. `skills/core/scripts/check_md_report.py` binds inline snapshots directly inside Markdown using invisible HTML comments that render cleanly in GitHub, VS Code, Obsidian, and Pandoc:
+
+```markdown
+We retained <!-- val:n_cells -->1,248<!-- /val --> cells
+(<!-- val:pass_rate unit=percent precision=1 -->91.3%<!-- /val --> passing QC),
+with median score <!-- val:median_score fmt=.2f -->3.25<!-- /val -->
+and p = <!-- val:p_value sig=3 -->4.20e-4<!-- /val -->.
+
+Primary covariate model: <!-- spec:primary_covariates -->sample_id + log(UMI) + log(n_genes)<!-- /spec -->.
+Clone identifier format: <!-- spec:clone_key wrap=code -->`{arm}_rep{rep}:{raw_id}`<!-- /spec -->.
+Thresholds from config: minimum <!-- param:qc.min_genes sep=, -->1,000<!-- /param -->
+genes; covariates <!-- param:analysis/qc/params.yaml:primary.covariates join=" + " -->sample_id + log_umi + log_n_genes<!-- /param -->.
+```
+
+Three marker kinds are supported:
+
+- `<!-- val:<key> [attrs] -->snapshot<!-- /val -->`: resolves `<key>` (or `<namespace>.<key>`) from `outputs/numbers.json` or `reports/.manifest.json`. Supports optional formatting attributes `fmt=.2f` / `fmt=,.2f`, `unit=percent|decimal` with `precision=N`, `sig=N`, `sep=,`, and `wrap=code`. Unformatted integers accept optional comma grouping (e.g., `1,248` for `1248`) and preserve it on `--write`. When a `.manifest.json` entry already declares `unit`/`precision` and the marker omits formatting attributes, those defaults apply automatically.
+- `<!-- spec:<key> [wrap=code] -->verbatim text<!-- /spec -->`: verifies structured method descriptions (covariate lists, filter formulas, clone-key templates, citation strings) verbatim against a registered string value in `outputs/numbers.json` / `.manifest.json`. Rejects numeric/boolean values and numeric formatting attributes.
+- `<!-- param:[<repo/rel/path.yaml>:]<dotted.key> [attrs] -->snapshot<!-- /param -->`: reads scalar or list parameters from `params.yaml` (auto-discovered from the analysis directory and repository root, or qualified explicitly via `<path>:<key>`). Supports `.yaml`/`.yml` (strict duplicate-key rejection when PyYAML or `ruamel.yaml` is installed) and pure-stdlib `.json`. Lists join with `", "` by default or `join="..."` (e.g., `join=" + "`).
+
+### Running the checker and syncing snapshots
+
+```bash
+# Check snapshots (auto-discovers sibling outputs/numbers.json, .manifest.json, and params.yaml)
+python3 skills/core/scripts/check_md_report.py analysis/qc/REPORT.md --check-sources
+
+# Atomically rewrite mismatched snapshots in place (refuses to write on structural/missing-key/source errors or warnings)
+python3 skills/core/scripts/check_md_report.py analysis/qc/REPORT.md --write
+```
+
+- Fenced code blocks and CommonMark inline code spans (backtick runs) are skipped so examples in documentation never trigger false positives; unclosed fences fail closed (`md-unclosed-fence`).
+- Nested, unclosed, stray, uppercase, or fence-crossing marker tags fail closed (`md-nested-tag`, `md-unclosed-tag`, `md-malformed-tag`).
+- **`claim_ledger.py verify` integration:** When a claim in `.living/claims.json` points `report` at a Markdown file containing `<!-- val:/spec:/param: -->` spans inside that claim's anchored section (or full file if the report has no claim anchors), `claim_ledger.py verify` checks those spans automatically alongside table provenance and verifies any newly referenced `numbers.json` source hashes/locators. Any mismatch or malformed marker raises a provenance `contradiction` (blocking clearance under `no-contradictions` and `strict`). Run `check_md_report.py <REPORT.md>` directly to also verify markers placed in shared unanchored sections (such as `## Methods`) outside individual claim sections. Plain Markdown reports with no markers remain a silent no-op.
+
 ## Naming conventions
 
 - `key` is snake_case: `n_samples`, `fdr_threshold`, `contrast_phrase`. The id→macro transform (documented in scitexlintr's `_manifest.py`) is deterministic:
