@@ -97,3 +97,6 @@ trigger-eval-workspace/
 
 # Local calibration/example material — proprietary, never commit
 comparison_files/
+
+# Private maintainer notes, kept locally and never committed
+specs/
