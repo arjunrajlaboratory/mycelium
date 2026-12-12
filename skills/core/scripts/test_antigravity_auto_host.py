@@ -863,7 +863,7 @@ def test_bounded_runner_waits_for_the_timer_even_with_an_inherited_read_timeout(
         "$(if ((_hold)); then : > \"$HOLD_MARK\"; /bin/sleep 1.5; fi)+ '\n"
         "set -x\n"
         f"source {shlex.quote(str(PYTHON_RESOLVER))}\n"
-        "mycelium__run_bounded 1 /bin/sh -c 'kill -TSTP 0; kill -TTIN 0; /bin/sleep 5' 2>/dev/null\n"
+        "mycelium__run_bounded 1 /bin/sh -c 'echo started; kill -TSTP 0; kill -TTIN 0; /bin/sleep 5' 2>/dev/null\n"
         "echo \"status=$?\"\n"
     )
     env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "TMOUT": "1",
@@ -872,7 +872,8 @@ def test_bounded_runner_waits_for_the_timer_even_with_an_inherited_read_timeout(
     res = subprocess.run([shell, str(script)], env=env, capture_output=True, text=True, timeout=20)
     elapsed = time.monotonic() - t0
     assert held.exists(), "the timer's start line was never traced, so nothing was held"
-    assert "status=137" in res.stdout, (res.stdout, res.stderr[-2000:])
+    # The command must have run (a handshake that refused it would also give 137).
+    assert "started\nstatus=137" in res.stdout, (res.stdout, res.stderr[-2000:])
     # The held 1.5 s plus the 1 s limit; an unbounded command takes 5 s.
     assert elapsed < 4.5, elapsed
 
@@ -889,10 +890,11 @@ me, zombies = str(os.getpid()), []
 for name in os.listdir("/proc"):
     if name.isdigit():
         try:
-            fields = open(f"/proc/{name}/stat").read().rsplit(")", 1)[1].split()
-        except OSError:
+            with open(f"/proc/{name}/stat", "rb") as f:
+                fields = f.read().rsplit(b")", 1)[1].split()
+        except (OSError, IndexError):
             continue
-        if fields[0] == "Z" and fields[1] == me:
+        if fields[0] == b"Z" and fields[1] == me.encode():
             zombies.append(name)
 print(f"rc={res.returncode} out={res.stdout.strip()} zombies={len(zombies)}")
 """
