@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Antigravity users now see the auto-lint Stop summary.** An accepted
+  Antigravity Stop answers `{}`, so the `MYCELIUM AUTO-LINT SUMMARY` line
+  that Claude Code shows when a turn ends reached only the host's log. The
+  adapter now keeps it in the conversation's native state
+  (`stop_notices`, one per root) and injects it at the next turn's
+  PreInvocation, asking the agent to tell the user. It is re-sent until the
+  host's transcript records the injection, as post-action reminders are,
+  and that turn's Stop drops it either way, so it is never carried into a
+  further turn. Queuing it waits at most one second for the
+  conversation lock, inside the shared Stop budget; a notice that cannot be
+  queued is dropped, and Stop's answer never changes. In a workspace with
+  several roots, each summary and each edit-time advisory header
+  (`MYCELIUM AUTO-LINT (scilintr — <root>: analysis/run.py)`) names its
+  root: by folder name, or by path when two roots share one.
+  The App, the IDE and the `agy` CLI all get this.
+
 - **One rule now decides whether a changed file is notes, project work or
   runtime state.** Stop, the edit tracker, the handover between checkouts and
   the Antigravity adapters each had their own pattern for this, and they

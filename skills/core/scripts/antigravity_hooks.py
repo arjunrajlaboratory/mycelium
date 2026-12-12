@@ -31,7 +31,7 @@ import uuid
 
 import antigravity_app_store as app_store
 from init_repo import ensure_safe_project_directory, ensure_safe_regular_file
-from mycelium_locks import atomic_write_text, durable_lock
+from mycelium_locks import LockError, atomic_write_text, durable_lock
 import path_class
 
 HOST = "antigravity-ide"  # default profile; existing IDE packages pass no --host
@@ -165,6 +165,18 @@ APP_RECOVERY_OBSERVE_MIN_SECONDS = 1  # one edit observation (a few hashes, no w
 # the summary takes that deadline, or else its whole own bound (its lint budget plus this
 # state-lock wait). Otherwise it is skipped and the findings stay open for a later Stop.
 STOP_LINT_MIN_SECONDS = 1.0
+# An accepted Antigravity Stop answers `{}`, so nothing it says reaches the user or the model.
+# Its auto-lint summary is queued in the conversation's native state (`stop_notices`) and
+# injected at the next PreInvocation, re-sent until the host's transcript records it, as
+# post-action reminders are. The queue keeps the newest few; its write waits at most this
+# long for the conversation lock (less when the shared Stop budget has less left).
+MAX_STOP_NOTICES = 4
+STOP_NOTICE_LOCK_SECONDS = 1.0
+MAX_STOP_NOTICE_CHARS = 4000
+STOP_NOTICE = ("[Mycelium reminder {token}] Your previous turn ended with auto-lint findings left "
+               "open. The {label} does not show the user anything when a turn ends, so they have not "
+               "seen this. Tell the user in one or two sentences near the start of your reply, then "
+               "carry on with their request:\n{lines}")
 ACTIVITY_HOOK = "mycelium-activity-tracker.sh"
 # Set only by this adapter, only for its Stop-recovery batch. The shared tracker
 # chooses batch mode from this flag plus the App host, never from payload text.
@@ -1050,8 +1062,67 @@ def read_state(path, cid):
             turn["uncertain"] = True  # this migration is the known cause
             turn.setdefault("uncertain_cause", turn["reason"])
         turn.setdefault("pending_commands", {})
+    if "stop_notices" in state:
+        # Telemetry: a damaged queue is dropped or trimmed, never fatal.
+        notices = state.pop("stop_notices")
+        token_pattern = re.compile(re.escape(cid) + r"-turn-[0-9]{1,12}-lint-[0-9a-f]{8}")
+        kept = ({token: message for token, message in notices.items()
+                 if isinstance(token, str) and token_pattern.fullmatch(token) and
+                 isinstance(message, str) and 0 < len(message) <= MAX_STOP_NOTICE_CHARS}
+                if isinstance(notices, dict) else {})
+        if kept:
+            newest = sorted(kept, key=stop_notice_turn)[-MAX_STOP_NOTICES:]
+            state["stop_notices"] = {token: kept[token] for token in newest}
     state["schema"] = STATE_SCHEMA
     return state
+
+
+def stop_notice_token(cid, user_step, root):
+    """The token of one work cycle's queued Stop notice for ROOT: ``<cid>-turn-<n>-lint-<root>``,
+    the root a hash of its path, so one root's delivery never acknowledges another's notice."""
+    digest = hashlib.sha256(os.fsencode(str(root))).hexdigest()[:8]
+    return f"{cid}-turn-{user_step}-lint-{digest}"
+
+
+def stop_notice_turn(token):
+    """The user step a queued Stop notice token belongs to (validated: at most 12 digits)."""
+    return int(token.rsplit("-turn-", 1)[1].split("-", 1)[0])
+
+
+def expire_stop_notices(state, user_step):
+    """At a Stop of work cycle USER_STEP, drop notices from earlier cycles: this cycle's
+    PreInvocations were their delivery, so one the transcript never recorded is not re-sent on
+    every call of every later turn (a host that stopped recording injections, say)."""
+    notices = state.get("stop_notices")
+    if not notices:
+        return
+    for token in [t for t in notices if stop_notice_turn(t) < user_step]:
+        print(f"Mycelium Antigravity: Stop notice {token} expired unacknowledged", file=sys.stderr)
+        del notices[token]
+    if not notices:
+        state.pop("stop_notices")
+
+
+def acknowledge_stop_notices(state, records):
+    """Drop queued Stop notices the host's own transcript records as injected."""
+    notices = state.get("stop_notices")
+    if not notices:
+        return
+    for record in records:
+        for token in record.get("delivered_reminders", []):
+            notices.pop(token, None)
+    if not notices:
+        state.pop("stop_notices")
+
+
+def root_label(root, roots):
+    """How to name ROOT beside a message of its own: nothing in a one-root workspace, its folder
+    name when no other root shares it, else its whole path."""
+    if len(roots) < 2:
+        return ""
+    names = [Path(r).name for r in roots]
+    name = Path(root).name
+    return name if name and names.count(name) == 1 else str(root)
 
 
 def _extract_knowledge_map(root, max_chars=3000):
@@ -1233,11 +1304,14 @@ def dispatch(event, payload, plugin_root=PLUGIN, host=HOST):
         _ACTIVE_HOST.reset(token)
 
 
-def run_stop_lint_summaries(jobs, deadline):
-    """Run the deferred auto-lint Stop summaries ``(root, session_id)`` inside ``deadline``.
+def run_stop_lint_summaries(jobs, deadline, cid=None):
+    """Run the deferred auto-lint Stop summaries inside ``deadline`` and queue them for the user.
 
-    Called once every root's required Stop work is saved. Best effort: a summary that does
-    not fit is skipped, never started, so the host's Stop timeout cannot cut a later write.
+    Each job is ``(root, session_id, token, label)``: ``token`` names the work cycle's queued
+    notice and ``label`` the root when the workspace has several. Called once every root's
+    required Stop work is saved. Best effort: a summary that does not fit is skipped, never
+    started, so the host's Stop timeout cannot cut a later write; a notice that cannot be
+    queued is dropped (the findings are already logged as unresolved at Stop).
     """
     if not jobs:
         return
@@ -1245,18 +1319,56 @@ def run_stop_lint_summaries(jobs, deadline):
         import auto_lint as _al
     except Exception:
         return
-    for root, sid in jobs:
+    found = {}
+    for root, sid, token, label in jobs:
         if deadline is not None and deadline - time.monotonic() < STOP_LINT_MIN_SECONDS:
             print("Mycelium auto-lint Stop summary skipped: no Stop time left; "
                   "its findings stay open for the next Stop", file=sys.stderr)
-            return
+            break
         try:
             summary = (_al.record_stop_summary(root, sid, deadline=deadline) or {}).get(
                 "summary_line") or ""
             if summary:
+                if label:
+                    summary = re.sub(r"^MYCELIUM AUTO-LINT SUMMARY:",
+                                     lambda _m: f"MYCELIUM AUTO-LINT SUMMARY ({label}):", summary)
                 print(summary, file=sys.stderr)
+                found.setdefault((root, token), []).append(summary)
         except Exception:
             pass
+    for (root, token), lines in found.items():
+        try:
+            queue_stop_notice(root, cid, token, "\n".join(lines), deadline)
+        except Exception as exc:
+            print(f"Mycelium auto-lint Stop summary not queued for the next turn: {one_line(exc, 300)}",
+                  file=sys.stderr)
+
+
+def queue_stop_notice(root, cid, token, lines, deadline):
+    """Keep one work cycle's Stop notice in ROOT's native state for the next PreInvocation.
+
+    Waits for the conversation lock no longer than STOP_NOTICE_LOCK_SECONDS, nor past the
+    shared Stop ``deadline`` (one attempt when none is left). Raises on any failure; the
+    caller drops the notice."""
+    host = active_host()
+    message = STOP_NOTICE.format(token=token, label=profile(host)["label"], lines=lines)
+    if len(message) > MAX_STOP_NOTICE_CHARS:
+        message = message[:MAX_STOP_NOTICE_CHARS - 3] + "..."
+    timeout = STOP_NOTICE_LOCK_SECONDS
+    if deadline is not None:
+        timeout = max(0.0, min(timeout, deadline - time.monotonic()))
+    directory = preflight(root, cid)
+    with durable_lock(root, f"{profile(host)['lock']}-{cid}.lock", timeout=timeout):
+        directory = preflight(root, cid)
+        state = read_state(directory / "native-state.json", cid)
+        notices = state.setdefault("stop_notices", {})
+        notices[token] = message
+        for old in sorted(notices, key=stop_notice_turn)[:-MAX_STOP_NOTICES]:
+            del notices[old]
+        text = json.dumps(state, ensure_ascii=False, sort_keys=True) + "\n"
+        if len(text.encode()) > MAX_STATE_BYTES:
+            raise ValueError("Native state safety bound reached")
+        atomic_write_text(directory / "native-state.json", text, root=root, default_mode=0o600)
 
 
 def _dispatch(event, payload, plugin_root, host):
@@ -1347,7 +1459,8 @@ def _dispatch(event, payload, plugin_root, host):
         if candidates:
             stop_receipt_path(root, f"{cid}-turn-{max(candidates)}")
     injected, reasons = [], []
-    stop_lint = []  # (root, session id): lint Stop summaries, run after every root is saved
+    # (root, session id, notice token, root label): lint Stop summaries, run after every root is saved
+    stop_lint = []
     for root in roots:
         if event == "PostToolUse" and root not in targets:
             continue
@@ -1646,9 +1759,17 @@ def _dispatch(event, payload, plugin_root, host):
                 turn["actions"][action] = "done"
                 save()
                 try:
-                    rel_prefix = None
+                    # In a workspace with several roots the same relative path can be in each,
+                    # so each advisory header names its root.
+                    label = root_label(root, roots)
+                    prefixes = ()
                     try:
-                        rel_prefix = f"MYCELIUM AUTO-LINT (scilintr — {Path(path).relative_to(root).as_posix()}):"
+                        relative = Path(path).relative_to(root).as_posix()
+                        # Every header this root's advisory for the file can have had, so it
+                        # is replaced across a change of label (roots added or removed).
+                        prefixes = tuple(dict.fromkeys(
+                            f"MYCELIUM AUTO-LINT (scilintr — {name}{relative}):"
+                            for name in ("", f"{root.name}: ", f"{root}: ")))
                     except ValueError:
                         pass
                     result = run_hook(
@@ -1667,9 +1788,13 @@ def _dispatch(event, payload, plugin_root, host):
                         kill_group=True,
                     )
                     advisory = context(result)
+                    if advisory and label:
+                        advisory = re.sub(r"^MYCELIUM AUTO-LINT \(scilintr — ",
+                                          lambda _m: f"MYCELIUM AUTO-LINT (scilintr — {label}: ",
+                                          advisory, flags=re.MULTILINE)
                     changed = False
-                    if rel_prefix:
-                        filtered = [c for c in turn["context"] if not c.startswith(rel_prefix)]
+                    if prefixes:
+                        filtered = [c for c in turn["context"] if not c.startswith(prefixes)]
                         if len(filtered) != len(turn["context"]):
                             turn["context"] = filtered
                             changed = True
@@ -2100,6 +2225,12 @@ def _dispatch(event, payload, plugin_root, host):
                 except Exception:
                     pass
 
+            if event in ("PreInvocation", "Stop"):
+                # A queued Stop notice the host's transcript records as injected is done; the
+                # Stop of a turn with one model call is the first event to see that record.
+                acknowledge_stop_notices(state, records)
+                if event == "Stop":
+                    expire_stop_notices(state, user_step)
             if app:
                 for step_key, binding in list(turn["app_pending"].items()):
                     settle_app_command(step_key, binding["command"], binding["call_id"])
@@ -2226,7 +2357,10 @@ def _dispatch(event, payload, plugin_root, host):
                             f"for this project's scientific conventions. Use the current {label} model and native "
                             "tools; do not launch Claude Code, Codex, or Gemini CLI as a substitute. "
                             f"Private handoff: {root}/.mycelium/run/{host}/{session_id}/last-session.md.")
+                notices = state.get("stop_notices") or {}
                 injected.append(guidance + "\n" + "\n".join(turn["context"]) +
+                                "".join("\n" + notices[token]
+                                        for token in sorted(notices, key=stop_notice_turn)) +
                                 ("\nMycelium could not start lifecycle tracking for this work cycle: " +
                                  one_line(turn["uncertain_cause"]) + " Correct the cause, then start a new "
                                  "explicit request."
@@ -2350,7 +2484,8 @@ def _dispatch(event, payload, plugin_root, host):
                         for sid in sessions:
                             state_path = root / ".mycelium" / "sessions" / sid / "auto-lint-state.json"
                             if state_path.is_file() and not state_path.is_symlink():
-                                stop_lint.append((root, sid))
+                                stop_lint.append((root, sid, stop_notice_token(cid, user_step, root),
+                                                  root_label(root, roots)))
                     except Exception:
                         pass
 
@@ -2477,7 +2612,7 @@ def _dispatch(event, payload, plugin_root, host):
                     save()
                     finalize_stop_telemetry(accepted=turn["status"] == "accepted")
                 save()
-    run_stop_lint_summaries(stop_lint, app_stop_deadline)
+    run_stop_lint_summaries(stop_lint, app_stop_deadline, cid)
     if event == "PreInvocation" and injected:
         return {"injectSteps": [{"ephemeralMessage": "\n\n".join(injected)}]}
     if event == "Stop" and reasons:
