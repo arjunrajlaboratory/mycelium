@@ -957,7 +957,17 @@ Follow `docs/release-process.md`. Lessons from past releases:
   checkout. Delete any `.pytest_cache` left by earlier test runs in that clone.
   The gate is fail-fast and a flake costs a full rerun: check machine load
   (`uptime`) before starting, since subprocess timeouts under heavy load have
-  failed it.
+  failed it. Some agent shells export `PYTHONDONTWRITEBYTECODE`, which made
+  the claim-check runner's stale-`.pyc` tests fail (pytest then writes no
+  assertion-rewrite bytecode); the gate's runner now drops it, since its
+  bytecode goes to a temporary prefix anyway. Run the tests by hand with it
+  unset too.
+- **Antigravity is a release host.** The gate needs a headless `agy`
+  lifecycle audit, which the releasing agent runs itself, and an Antigravity
+  App audit, which the maintainer drives once per release (or a recorded
+  `--waive-antigravity-app-audit` reason). It also validates the Marketplace
+  bundle with `agy plugin validate --strict`, so `agy` must be installed.
+  Update it with `agy update` before the audit and record `agy --version`.
 - **Tag explicitly by SHA**, annotated, from the clean clone:
   `git tag -a mycelium--vX.Y.Z -m "Mycelium X.Y.Z" <sha>` after `git fetch`.
   A bare `git tag` tags whatever the local checkout happens to be on. Tags are

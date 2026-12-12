@@ -297,6 +297,9 @@ def _audit_args(**overrides):
     base = {
         "claude_audit_evidence": None,
         "codex_audit_evidence": None,
+        "antigravity_cli_audit_evidence": None,
+        "antigravity_app_audit_evidence": None,
+        "waive_antigravity_app_audit": None,
         "waive_host_audits": None,
     }
     base.update(overrides)
@@ -328,6 +331,173 @@ def test_waiver_and_evidence_are_mutually_exclusive(tmp_path: Path) -> None:
         )
 
 
+def _evidence(tmp_path: Path, *names: str) -> dict[str, str]:
+    paths = {}
+    for name in names:
+        path = tmp_path / f"{name}.md"
+        path.write_text("evidence\n")
+        paths[f"{name}_audit_evidence"] = str(path)
+    return paths
+
+
+def test_antigravity_cli_audit_is_required(tmp_path: Path) -> None:
+    args = _audit_args(
+        **_evidence(tmp_path, "claude", "codex", "antigravity_app")
+    )
+    with pytest.raises(gate.GateFailure,
+                       match="--antigravity-cli-audit-evidence"):
+        gate.resolve_host_audits(args, gate.GateReport(version="0.7.0"))
+
+
+def test_antigravity_app_audit_needs_evidence_or_its_own_waiver(
+    tmp_path: Path,
+) -> None:
+    evidence = _evidence(tmp_path, "claude", "codex", "antigravity_cli")
+    with pytest.raises(gate.GateFailure,
+                       match="--antigravity-app-audit-evidence"):
+        gate.resolve_host_audits(
+            _audit_args(**evidence), gate.GateReport(version="0.7.0")
+        )
+
+    report = gate.GateReport(version="0.7.0")
+    gate.resolve_host_audits(
+        _audit_args(**evidence,
+                    waive_antigravity_app_audit="App unchanged since 0.11.0"),
+        report,
+    )
+    assert "Antigravity CLI: " in report.host_audit
+    assert "Antigravity App: WAIVED: App unchanged since 0.11.0" in report.host_audit
+
+
+def test_all_four_host_audits_are_recorded(tmp_path: Path) -> None:
+    evidence = _evidence(
+        tmp_path, "claude", "codex", "antigravity_cli", "antigravity_app"
+    )
+    report = gate.GateReport(version="0.7.0")
+    gate.resolve_host_audits(_audit_args(**evidence), report)
+    for label in ("Claude: ", "Codex: ", "Antigravity CLI: ",
+                  "Antigravity App: "):
+        assert label in report.host_audit
+    assert "WAIVED" not in report.host_audit
+
+
+def test_app_evidence_and_app_waiver_are_mutually_exclusive(
+    tmp_path: Path,
+) -> None:
+    evidence = _evidence(
+        tmp_path, "claude", "codex", "antigravity_cli", "antigravity_app"
+    )
+    with pytest.raises(gate.GateFailure, match="not both"):
+        gate.resolve_host_audits(
+            _audit_args(**evidence, waive_antigravity_app_audit="x"),
+            gate.GateReport(version="0.7.0"),
+        )
+
+
+def test_global_waiver_excludes_antigravity_evidence(tmp_path: Path) -> None:
+    with pytest.raises(gate.GateFailure, match="not both"):
+        gate.resolve_host_audits(
+            _audit_args(**_evidence(tmp_path, "antigravity_cli"),
+                        waive_host_audits="x"),
+            gate.GateReport(version="0.7.0"),
+        )
+
+
+def test_empty_antigravity_evidence_fails(tmp_path: Path) -> None:
+    evidence = _evidence(
+        tmp_path, "claude", "codex", "antigravity_cli", "antigravity_app"
+    )
+    Path(evidence["antigravity_cli_audit_evidence"]).write_text("")
+    with pytest.raises(gate.GateFailure, match="Antigravity CLI .*missing or empty"):
+        gate.resolve_host_audits(
+            _audit_args(**evidence), gate.GateReport(version="0.7.0")
+        )
+
+
+# ---------- Antigravity bundle ----------
+
+
+def _bundle_runner(calls, *, build_rc=0, validate_rc=0):
+    def runner(command, cwd):
+        calls.append((list(command), Path(cwd)))
+        if command[0] == "agy":
+            return _result(validate_rc, stdout="validator output")
+        return _result(build_rc, stderr="build output")
+    return runner
+
+
+def test_bundle_is_built_outside_the_candidate_and_validated(
+    tmp_path: Path,
+) -> None:
+    repo = _repo(tmp_path)
+    calls: list = []
+    report = gate.GateReport(version="0.7.0")
+    gate.validate_antigravity_bundle(
+        repo, "0.7.0", _bundle_runner(calls), report, which=lambda _: "/x/agy"
+    )
+    (build, build_cwd), (validate, validate_cwd) = calls
+    assert build[1:3] == [str(repo / "tools" / "antigravity.py"), "bundle"]
+    archive = Path(build[build.index("--output") + 1])
+    assert archive.name == "mycelium-0.7.0.zip"
+    assert repo not in archive.parents
+    assert "mycelium--v0.7.0/mycelium-0.7.0.zip" in build[build.index("--url") + 1]
+    assert validate == ["agy", "plugin", "validate", "--strict", str(archive)]
+    # agy runs in the temporary directory, never inside the candidate.
+    assert validate_cwd == archive.parent
+    assert report.checks[-1][0] == "antigravity-bundle"
+    assert report.checks[-1][1].startswith("PASS")
+
+
+def test_bundle_build_failure_fails_the_gate(tmp_path: Path) -> None:
+    calls: list = []
+    with pytest.raises(gate.GateFailure, match="bundle build failed"):
+        gate.validate_antigravity_bundle(
+            _repo(tmp_path), "0.7.0", _bundle_runner(calls, build_rc=1),
+            gate.GateReport(version="0.7.0"), which=lambda _: "/x/agy",
+        )
+    assert len(calls) == 1
+
+
+def test_bundle_rejected_by_agy_fails_the_gate(tmp_path: Path) -> None:
+    with pytest.raises(gate.GateFailure, match="rejected the bundle"):
+        gate.validate_antigravity_bundle(
+            _repo(tmp_path), "0.7.0", _bundle_runner([], validate_rc=1),
+            gate.GateReport(version="0.7.0"), which=lambda _: "/x/agy",
+        )
+
+
+def test_missing_agy_fails_unless_waived(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    with pytest.raises(gate.GateFailure, match="not on PATH"):
+        gate.validate_antigravity_bundle(
+            repo, "0.7.0", _bundle_runner([]),
+            gate.GateReport(version="0.7.0"), which=lambda _: None,
+        )
+    calls: list = []
+    report = gate.GateReport(version="0.7.0")
+    gate.validate_antigravity_bundle(
+        repo, "0.7.0", _bundle_runner(calls), report,
+        waiver="no agy on this runner", which=lambda _: None,
+    )
+    # The bundle is still built; only agy's validation is waived.
+    assert len(calls) == 1
+    assert "WAIVED: no agy on this runner" in report.checks[-1][1]
+
+
+def test_runner_allows_bytecode_even_if_the_shell_forbids_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    result = gate.default_runner(
+        [sys.executable, "-c",
+         "import os, sys; print(sys.dont_write_bytecode, "
+         "os.environ.get('PYTHONPYCACHEPREFIX'))"],
+        tmp_path,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.split() == ["False", gate._BYTECODE_PREFIX]
+
+
 def test_empty_audit_evidence_fails(tmp_path: Path) -> None:
     claude = tmp_path / "claude.md"
     claude.write_text("evidence\n")
@@ -338,6 +508,8 @@ def test_empty_audit_evidence_fails(tmp_path: Path) -> None:
             _audit_args(
                 claude_audit_evidence=str(claude),
                 codex_audit_evidence=str(codex),
+                **_evidence(tmp_path, "antigravity_cli"),
+                waive_antigravity_app_audit="unit test",
             ),
             gate.GateReport(version="0.7.0"),
         )
@@ -417,7 +589,11 @@ def test_run_gate_reproves_cleanliness_after_the_ladder(tmp_path: Path) -> None:
         installed_root=None,
         claude_audit_evidence=None,
         codex_audit_evidence=None,
+        antigravity_cli_audit_evidence=None,
+        antigravity_app_audit_evidence=None,
+        waive_antigravity_app_audit=None,
         waive_host_audits="unit test",
+        waive_antigravity_bundle_validation="unit test",
         skip_knowledge_map=True,
         output=None,
     )
