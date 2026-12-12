@@ -11,6 +11,13 @@ Validate the finished report before reporting or writing a handoff:
 python3 "<plugin-root>/skills/core/scripts/validate_review_report.py" <report>
 ```
 
+When writing the companion `<report>.meta.json` sidecar (recommended in all
+claim-ledger repos), validate and stamp `report_sha256` atomically in one step:
+
+```bash
+python3 "<plugin-root>/skills/core/scripts/validate_review_report.py" --seal-sidecar <report>
+```
+
 ## Report Structure
 
 ```markdown
@@ -108,3 +115,70 @@ Print the path of the written file at the end. In chat, surface the
 validator-confirmed count of Major findings per category and the
 "Key decisions" list so the user sees the shape of the report without opening
 the file.
+
+## Companion Structured Sidecar (`<report>.meta.json`)
+
+For repos with `.living/claims.json`, emit `<report-stem>.meta.json` next to
+`<report>.md` and seal it with `validate_review_report.py --seal-sidecar <report>`.
+When present, `claim_ledger.py ingest-review` reads trust metadata strictly from
+this exact JSON grammar (failing closed if `report_sha256` is stale or any field
+is invalid, never silently falling back to Markdown prose parsing):
+
+```json
+{
+  "schema_version": "mycelium-review-meta/0.1",
+  "report_sha256": null,
+  "snapshot": "sha256:<64-hex-digest-from-plan-review-or-null>",
+  "scope": {
+    "kind": "whole_repo | whole_analysis | scoped | diff",
+    "analysis": "my_analysis",
+    "focus_claims": ["C9"],
+    "cleared_claims": ["C1", "C2"],
+    "focus_paths": []
+  },
+  "dispatch": {
+    "mode": "subagents | inline | fallback_unavailable | fallback_thread_limit",
+    "specialists_run": 7,
+    "subagents_used": 5,
+    "self_skipped": [],
+    "skipped_specialists": []
+  },
+  "findings": [
+    {
+      "id": "F1",
+      "category": "Documentation & schema fidelity",
+      "severity": "major",
+      "claims": ["C9"],
+      "blocking": true,
+      "boundary": false
+    }
+  ]
+}
+```
+
+Rules enforced by `review_report_meta.py`:
+- `scope.kind`: `"whole_repo"` requires `analysis: null` and empty focus/cleared
+  lists; `"whole_analysis"` requires a non-empty `analysis` matching
+  `claims.json`'s `analysis` and empty focus/cleared lists; `"scoped"` names
+  `analysis` (when `claims.json` sets one) plus at least one entry in
+  `focus_claims` or repo-relative `focus_paths` (and optional `cleared_claims`,
+  disjoint from `focus_claims`). `ingest-review` enforces sidecar scope on both
+  claim clearance (`--clear`) and independent review coverage.
+- `dispatch.mode`: `"subagents"` requires `subagents_used >= 1` (`subagents_used`
+  may exceed `specialists_run` when `results-and-claims` splits into Half A and
+  Half B); `"inline"` and `"fallback_unavailable"` require `subagents_used == 0`;
+  `specialists_run` counts only executed specialists, **excluding** `self_skipped`
+  and `skipped_specialists` (`specialists_run + len(self_skipped) + len(skipped_specialists) <= 7`,
+  so set `specialists_run: 6` when `bioinformatics` self-skips as `no_biology`);
+  `"self_skipped"` allows only `{"specialist": "bioinformatics", "reason": "no_biology"}`
+  and `{"specialist": "results-and-claims", "reason": "no_empirical"}` (when that
+  category has 0 findings).
+- `report_sha256`: leave `null` before sealing. `--seal-sidecar` refuses to
+  silently re-stamp a sidecar already sealed for a different report digest —
+  verify sidecar metadata after editing `<report>.md` and reset `report_sha256`
+  to `null` before re-sealing.
+- `findings`: exact 1-to-1 match in top-to-bottom order (`F1..Fk`) with the
+  Markdown report's finding IDs, categories, and lowercase severities
+  (`"major"` | `"minor"`). `blocking` is `true`, `false`, or `null` (default by
+  severity). `--seal-sidecar` stamps `report_sha256` only after both Markdown
+  and sidecar validation pass.

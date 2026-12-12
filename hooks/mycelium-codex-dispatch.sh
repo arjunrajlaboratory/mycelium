@@ -143,6 +143,38 @@ if [[ -z "$SESSION_CWD" || ! -d "$SESSION_CWD" ]]; then
 fi
 
 REPO_ROOT=$(git -C "$SESSION_CWD" rev-parse --show-toplevel 2>/dev/null || true)
+# A refused hook still ends a subproject scope this session recorded in
+# another checkout of the repository (mycelium_drop_scope_outside). It only
+# removes files there; nothing is written in this checkout. Only this
+# checkout's own run state, a linked worktree or submodule (`.git` is a
+# file), a checkout with linked worktrees, or one inside another repository
+# (a submodule cloned in place) can hold such a scope, so a plain repository
+# costs a few file tests and nothing else.
+_may_hold_a_scope() {
+  local dir="$REPO_ROOT"
+  [[ -e "$REPO_ROOT/${MYCELIUM_STATE_DIR:-.mycelium}/run/codex" \
+    || -f "$REPO_ROOT/.git" || -d "$REPO_ROOT/.git/worktrees" ]] && return 0
+  while [[ "$dir" == /*/* ]]; do
+    dir="${dir%/*}"
+    [[ -e "$dir/.git" ]] && return 0
+  done
+  return 1
+}
+
+_drop_scope_elsewhere() {
+  if [[ -n "$REPO_ROOT" && ( "$HOOK_NAME" == mycelium-health.sh \
+    || "$HOOK_NAME" == mycelium-stop-check.sh ) ]] && _may_hold_a_scope; then
+    (
+      INPUT="$INPUT"
+      export MYCELIUM_HOOK_HOST=codex
+      # shellcheck source=/dev/null
+      source "$ROOT/skills/core/hooks/mycelium-hook-lib.sh"
+      HOST_SESSION_ID=$(mycelium_json_get_optional_string 'session_id' INPUT) || exit 0
+      STATE_DIR="" mycelium_drop_scope_outside "$REPO_ROOT" "$SESSION_CWD"
+    ) >/dev/null 2>&1 || true
+  fi
+}
+
 if [[ -n "$REPO_ROOT" && -L "$REPO_ROOT/.living" && -d "$REPO_ROOT/.living" \
   && "$HOOK_NAME" == mycelium-health.sh ]]; then
   # The opt-in itself is a symlink to a directory: refuse as before (nothing
@@ -152,9 +184,11 @@ if [[ -n "$REPO_ROOT" && -L "$REPO_ROOT/.living" && -d "$REPO_ROOT/.living" \
   REASON='.living is itself a symlink. Mycelium does not keep lifecycle state in a tree that holds symlinks, so session tracking is off until it is removed or moved out of .living/.'
   printf 'Mycelium: lifecycle tracking is off: %s\n' "$REASON" >&2
   printf '{"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "MYCELIUM WARNING: Session lifecycle tracking is off for this session: %s"}}\n' "$REASON"
+  _drop_scope_elsewhere
   exit 0
 fi
 if [[ -z "$REPO_ROOT" || -L "$REPO_ROOT/.living" || ! -d "$REPO_ROOT/.living" ]]; then
+  _drop_scope_elsewhere
   exit 0
 fi
 

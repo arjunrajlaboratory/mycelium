@@ -612,3 +612,17 @@ def test_substantive_scoped_reviews_default_to_independent_subagents_and_host_ne
     )
     assert "independent sub-agents" in scoped_syn.lower()
     assert "verification re-review" in scoped_syn.lower()
+
+
+def test_review_docs_and_claim_ledger_document_structured_json_sidecar() -> None:
+    skill = _flat(PLUGIN_ROOT / "skills" / "review" / "SKILL.md")
+    template = _flat(REVIEW_REFS / "report-template.md")
+    synthesis = _flat(REVIEW_REFS / "synthesis.md")
+    ledger_ref = _flat(PLUGIN_ROOT / "skills" / "core" / "references" / "claim-ledger.md")
+
+    for doc in (skill, template, synthesis, ledger_ref):
+        assert ".meta.json" in doc
+    for doc in (skill, template, synthesis):
+        assert "--seal-sidecar" in doc
+    assert "mycelium-review-meta/0.1" in template
+    assert "--require-sidecar" in ledger_ref

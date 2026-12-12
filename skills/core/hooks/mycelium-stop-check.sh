@@ -42,6 +42,11 @@ REPO_ROOT=$(mycelium_session_repo_root "$PAYLOAD_CWD" "$HOST_SESSION_ID")
 if [ -z "$REPO_ROOT" ]; then
   exit 0
 fi
+
+# Seen in this checkout: a subproject scope this session recorded in another
+# checkout of the repository no longer holds (mycelium_drop_scope_outside).
+# Done before anything below can return early.
+STATE_DIR="" mycelium_drop_scope_outside "$REPO_ROOT" "$SESSION_CWD"
 # Claude Code runs no foreground tool call past the end of its turn, so this
 # session's calls that never got a Post (denied or interrupted) are closed in
 # the observation journal now; left open, they would mark every later call
@@ -113,6 +118,7 @@ mycelium_stop_reopen_for_shell_changes() {
   [[ -f "$carried" && ! -L "$carried" && -f "$helper" ]] || return 1
   start_ts=$(head -1 "$state_dir/next-turn-start-ts.tmp" 2>/dev/null || true)
   collect_args=(collect --repo-root "$REPO_ROOT" --baseline "$carried" \
+    --scope-file "$state_dir/session-scope.txt" \
     --exclude-prefix ".living/log/" --exclude ".living/INDEX.md")
   if [[ "$start_ts" =~ ^[0-9]{1,18}$ ]]; then
     collect_args+=(--start-ts "$start_ts")
@@ -123,7 +129,9 @@ mycelium_stop_reopen_for_shell_changes() {
   # project work, as in the transaction's own count of changed files.
   while IFS= read -r changed_path; do
     case "$changed_path" in
-      ""|.living/*|*/.living/*) continue ;;
+      # Any spelling: on a case-insensitive volume .Living is the notes
+      # folder, as session_file_changes.py counts it.
+      ""|.[Ll][Ii][Vv][Ii][Nn][Gg]/*|*/.[Ll][Ii][Vv][Ii][Nn][Gg]/*) continue ;;
     esac
     project_changed=true
   done <<<"$changed"
@@ -132,8 +140,7 @@ mycelium_stop_reopen_for_shell_changes() {
     return $?
   fi
   python3 "$helper" snapshot --repo-root "$REPO_ROOT" \
-    ${SESSION_CWD:+--session-dir "$SESSION_CWD"} --previous-baseline "$carried" \
-    --output "$carried.tmp" \
+    ${SESSION_CWD:+--session-dir "$SESSION_CWD"} --output "$carried.tmp" \
     >/dev/null 2>&1 && mv -f "$carried.tmp" "$carried" \
     && printf '%s\n' "$(date +%s)" > "$state_dir/next-turn-start-ts.tmp"
   rm -f "$carried.tmp"
@@ -389,6 +396,7 @@ if ! mycelium__state "$REPO_ROOT" "$INPUT" "${_STOP_OPS[@]}"; then
     mycelium_emit_stop_block \
       "STOP BLOCKED — the active session state could not be read. Active state was preserved; retry Stop."
   elif [[ -n "$HOST_SESSION_ID" ]]; then
+    mycelium_drop_scope_outside "$REPO_ROOT" "$SESSION_CWD"
     # This host session has no transaction. A turn whose only work was shell
     # edits (`printf > model.py`) reopens nothing from PostToolUse, so check
     # the baseline the last accepted Stop carried forward; if project files
@@ -416,6 +424,7 @@ if ! mycelium__state "$REPO_ROOT" "$INPUT" "${_STOP_OPS[@]}"; then
   exit 0
 fi
 
+mycelium_drop_scope_outside "$REPO_ROOT" "$SESSION_CWD"
 HANDOFF_PATH="$STATE_DIR/last-session.md"
 
 # Resolve and validate the active transaction before any Stop-side mutation.
@@ -889,16 +898,8 @@ mycelium_prepare_carried_baseline() {
   mycelium__carry_is_scoped || return 0
   mycelium__baseline_still_exact && return 0
   [[ -f "$helper" ]] || return 1
-  # The turn's own baseline carries the session's subproject scope forward,
-  # so a `cd` during the turn cannot narrow what the next turn checks.
-  local previous_args=()
-  if [[ -f "$STATE_DIR/session-file-baseline.json" \
-    && ! -L "$STATE_DIR/session-file-baseline.json" ]]; then
-    previous_args=(--previous-baseline "$STATE_DIR/session-file-baseline.json")
-  fi
   python3 "$helper" snapshot --repo-root "$REPO_ROOT" \
-    ${SESSION_CWD:+--session-dir "$SESSION_CWD"} \
-    ${previous_args[@]+"${previous_args[@]}"} --output "$next" \
+    ${SESSION_CWD:+--session-dir "$SESSION_CWD"} --output "$next" \
     >/dev/null 2>&1 && [[ -f "$next" && ! -L "$next" ]] || {
     rm -f "$next"
     return 1
@@ -1352,6 +1353,13 @@ if [[ "$ACTIVE_MARKER_VALID" == true ]]; then
     esac
     if [ -f "$SESSION_CHANGES_SCRIPT" ]; then
       _CHANGE_ARGS=(collect --repo-root "$LOG_REPO" --baseline "$SESSION_BASELINE_FILE" --activity-file "$ACTIVITY_FILE_CHECK")
+      # The session's subproject scope, if it still has one; a log kept in
+      # another checkout is compared there over the whole repository.
+      if [[ "$LOG_REPO" == "$REPO_ROOT" \
+        && "${MYCELIUM_SESSION_SCOPED:-false}" == true \
+        && "$STATE_DIR" != "${MYCELIUM_SHARED_STATE_DIR:-}" ]]; then
+        _CHANGE_ARGS+=(--scope-file "$STATE_DIR/session-scope.txt")
+      fi
       if [ -n "$START_TS" ] && [ "$START_TS" -gt 0 ] 2>/dev/null; then
         _CHANGE_ARGS+=(--start-ts "$START_TS")
       fi
@@ -1409,7 +1417,7 @@ if [[ "$ACTIVE_MARKER_VALID" == true ]]; then
     # reflection nor appear among the changed files a block names. The
     # session's full file list still feeds the registry row and handoff.
     PROJECT_CHANGED_FILES=$(printf '%s\n' "$SESSION_CHANGED_FILES" \
-      | LC_ALL=C grep -v -E '(^|/)\.living/' | LC_ALL=C sed '/^$/d' || true)
+      | LC_ALL=C grep -v -E '(^|/)\.[Ll][Ii][Vv][Ii][Nn][Gg]/' | LC_ALL=C sed '/^$/d' || true)
     PROJECT_FILES_CHANGED=0
     if [ -n "$PROJECT_CHANGED_FILES" ]; then
       PROJECT_FILES_CHANGED=$(printf '%s\n' "$PROJECT_CHANGED_FILES" | LC_ALL=C grep -c . || true)

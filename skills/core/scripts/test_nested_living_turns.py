@@ -403,3 +403,204 @@ def test_notes_only_turn_after_cd_does_not_narrow_a_root_session(tmp_path, host)
     stop3 = session.stop()
     assert _blocked(stop3), stop3.stdout
     assert "made.py" in stop3.stdout
+
+
+def _move(session: Session, folder: Path) -> None:
+    """The session now runs from ``folder`` (Claude's hook follows the cd)."""
+    session.folder = folder
+    if session.host == "claude":
+        session.hook_cwd = folder
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+@pytest.mark.parametrize("target", ["other", ""])
+def test_an_idle_move_widens_scope_before_later_work(tmp_path, host, in_folder, target):
+    repo = _repo(tmp_path)
+    session = Session(repo, host, in_folder, "idle-move")
+    session.start()
+    assert not _blocked(session.stop())
+
+    # An idle turn after moving to another subproject (or the root).
+    _move(session, repo / target if target else repo)
+    assert not _blocked(session.stop())
+
+    # A later shell-only write there is this session's work.
+    made = (repo / target / "made.py") if target else (repo / "made.py")
+    made.write_text("y = 1\n")
+    stop = session.stop()
+    assert _blocked(stop), stop.stdout
+    assert "made.py" in stop.stdout
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+def test_a_root_notes_only_turn_cannot_excuse_later_subproject_work(
+    tmp_path, host, in_folder
+):
+    session = Session(_repo(tmp_path), host, in_folder, "root-notes-sub")
+    session.start()
+    assert not _blocked(_working_turn(session, "turn one"))
+
+    # Turn 2 writes only a note in the repository root's .living/.
+    _note(session.repo / ".living", "turn two")
+    assert not _blocked(session.stop())
+    time.sleep(1.1)
+
+    # Turn 3: a shell-only edit in sub/ owes its own reflection.
+    (session.folder / "work.py").write_text("x = 99\n")
+    stop = session.stop()
+    assert _blocked(stop), stop.stdout
+    assert "work.py" in stop.stdout
+
+
+def test_codex_session_folder_spelled_differently_still_scopes_its_work(tmp_path):
+    repo = _repo(tmp_path)
+    if not (repo / "SUB").exists():
+        pytest.skip("needs a case-insensitive volume")
+    session = Session(repo, "codex", False, "case-alias")
+    session.folder = repo / "SUB"  # as the host reported it
+    session.start()
+    (repo / "sub" / "work.py").write_text("x = 5\n")
+    stop = session.stop()
+    assert _blocked(stop), stop.stdout
+    assert "work.py" in stop.stdout
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+def test_an_idle_visit_outside_the_subproject_drops_the_scope_for_good(
+    tmp_path, host, in_folder
+):
+    repo = _repo(tmp_path)
+    session = Session(repo, host, in_folder, "idle-visit")
+    session.start()
+    assert not _blocked(session.stop())
+    _move(session, repo)
+    assert not _blocked(session.stop())  # an idle turn at the root
+    _move(session, repo / "sub")
+    assert not _blocked(session.stop())
+
+    (repo / "other" / "later.py").write_text("y = 1\n")
+    stop = session.stop()
+    assert _blocked(stop), stop.stdout
+    assert "later.py" in stop.stdout
+    assert not (session.run_dir / "session-scope.txt").exists()
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+def test_a_notes_only_turn_in_a_capped_subproject_cannot_excuse_later_work(
+    tmp_path, host, in_folder
+):
+    repo = _repo(tmp_path)
+    lab = repo / "lab"
+    (lab / ".living").mkdir(parents=True)
+    for name in ("learnings.md", "decisions.md", "conventions.md"):
+        (lab / ".living" / name).write_text(f"# {name}\n")
+    for idx in range(8):
+        (lab / f"part-{idx:03d}.txt").write_text("row\n")
+    env = {"MYCELIUM_UNTRACKED_DIR_FILE_CAP": "5"}
+    session = Session(repo, host, in_folder, "capped-notes")
+    _move(session, lab)
+    session.run("mycelium-health.sh",
+                {"source": "startup", "hook_event_name": "SessionStart"}, env)
+    stop = lambda: session.run(  # noqa: E731
+        "mycelium-stop-check.sh",
+        {"hook_event_name": "Stop", "stop_hook_active": False}, env)
+    assert not _blocked(stop())
+
+    _note(lab / ".living", "notes only")
+    first = stop()
+    if _blocked(first):  # the folder is reported as a whole: one block
+        assert not _blocked(stop())
+    time.sleep(1.1)
+
+    (lab / "part-000.txt").write_text("changed\n")
+    later = stop()
+    assert _blocked(later), later.stdout
+
+
+def test_a_cleared_session_cannot_reuse_a_note_from_its_old_folder(tmp_path):
+    # After /clear Claude Code keeps CLAUDE_PROJECT_DIR at the old folder, so
+    # its notes satisfy Stop; a notes-only turn there must still be seen.
+    repo = _repo(tmp_path)
+    env = {"CLAUDE_PROJECT_DIR": str(repo / "other")}
+    session = Session(repo, "claude", True, "cleared")
+    assert session.run("mycelium-health.sh",
+                       {"source": "clear", "hook_event_name": "SessionStart"},
+                       env).returncode == 0
+    stop = lambda: session.run(  # noqa: E731
+        "mycelium-stop-check.sh",
+        {"hook_event_name": "Stop", "stop_hook_active": False}, env)
+    assert not _blocked(stop())
+    _note(repo / "other" / ".living", "notes only")
+    assert not _blocked(stop())
+    time.sleep(1.1)
+    (repo / "sub" / "work.py").write_text("x = 7\n")
+    later = stop()
+    assert _blocked(later), later.stdout
+    assert "work.py" in later.stdout
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+def test_a_compact_outside_the_subproject_drops_the_scope(tmp_path, host, in_folder):
+    repo = _repo(tmp_path)
+    session = Session(repo, host, in_folder, "compact-out")
+    session.start()
+    session.edit()  # opens this turn's transaction
+    _move(session, repo)
+    assert session.run("mycelium-health.sh",
+                       {"source": "compact", "hook_event_name": "SessionStart"}
+                       ).returncode == 0
+    _move(session, repo / "sub")
+    assert not (session.run_dir / "session-scope.txt").exists()
+    (repo / "other" / "sibling.py").write_text("s = 1\n")
+    stop = session.stop()
+    assert _blocked(stop), stop.stdout
+    assert "sibling.py" in stop.stdout
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+@pytest.mark.parametrize("hook", ["start", "stop"])
+def test_a_refused_hook_outside_the_subproject_still_drops_the_scope(
+    tmp_path, host, in_folder, hook
+):
+    repo = _repo(tmp_path)
+    session = Session(repo, host, in_folder, "refused-here")
+    session.start()
+    assert (session.run_dir / "session-scope.txt").exists()
+    # A link in the root's notes folder makes the hooks refuse to run.
+    learnings = repo / ".living" / "learnings.md"
+    saved = learnings.read_text()
+    learnings.unlink()
+    learnings.symlink_to(tmp_path / "elsewhere.md")
+    _move(session, repo)
+    if hook == "start":
+        session.run("mycelium-health.sh",
+                    {"source": "compact", "hook_event_name": "SessionStart"})
+    else:
+        session.run("mycelium-stop-check.sh",
+                    {"hook_event_name": "Stop", "stop_hook_active": False})
+    learnings.unlink()
+    learnings.write_text(saved)
+    assert not (session.run_dir / "session-scope.txt").exists()
+
+
+@pytest.mark.parametrize("host,in_folder", HOSTS)
+def test_notes_tracked_as_dot_living_capitalised_are_never_work(tmp_path, host, in_folder):
+    repo = _repo(tmp_path)
+    probe = tmp_path / "Probe"
+    probe.mkdir()
+    if not (tmp_path / "probe").exists():
+        pytest.skip("needs a case-insensitive volume")
+    subprocess.run(["git", "-C", str(repo), "mv", ".living", ".Living-tmp"], check=True)
+    subprocess.run(["git", "-C", str(repo), "mv", ".Living-tmp", ".Living"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t",
+         "commit", "-q", "-m", "capitalise notes"],
+        check=True,
+    )
+    session = Session(repo, host, in_folder, "capital-notes")
+    session.start()
+    assert not _blocked(session.stop())
+    assert not _blocked(session.stop())
+    # A sibling's notes edit is notes, not this session's work.
+    _note(repo / "other" / ".living", "sibling note")
+    assert not _blocked(session.stop())
