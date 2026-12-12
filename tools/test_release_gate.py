@@ -498,6 +498,38 @@ def test_runner_allows_bytecode_even_if_the_shell_forbids_it(
     assert result.stdout.split() == ["False", gate._BYTECODE_PREFIX]
 
 
+def test_pytest_ladder_steps_get_ordinary_bytecode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Tests that check pytest's own .pyc files fail under a cache prefix."""
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    monkeypatch.setenv("PYTHONPYCACHEPREFIX", str(tmp_path / "shell-prefix"))
+    commands = gate.ladder_commands(_repo(tmp_path), skip_knowledge_map=False)
+    pytest_steps = [c for c in commands if gate._runs_pytest(c)]
+    assert len(pytest_steps) == 3
+    for command in pytest_steps:
+        env = gate.command_env(command)
+        assert "PYTHONPYCACHEPREFIX" not in env
+        assert "PYTHONDONTWRITEBYTECODE" not in env
+    for command in commands:
+        if command[0] == sys.executable and not gate._runs_pytest(command):
+            assert gate.command_env(command)["PYTHONPYCACHEPREFIX"] == (
+                gate._BYTECODE_PREFIX
+            )
+
+
+def test_pytest_writes_assertion_rewrite_bytecode_under_the_gate_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PYTHONPYCACHEPREFIX", str(tmp_path / "shell-prefix"))
+    (tmp_path / "test_probe.py").write_text("def test_probe():\n    pass\n")
+    command = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+               str(tmp_path / "test_probe.py")]
+    result = gate.default_runner(command, tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert list((tmp_path / "__pycache__").glob("test_probe*pytest*.pyc"))
+
+
 def test_empty_audit_evidence_fails(tmp_path: Path) -> None:
     claude = tmp_path / "claude.md"
     claude.write_text("evidence\n")
