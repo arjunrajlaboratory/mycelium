@@ -186,6 +186,9 @@ APP_EDITS = set(app_store.EDIT_TOOLS)
 # hook uses for notes and runtime folders at any depth); this set adds Antigravity's agent
 # configuration folders, which are project work on the other hosts.
 PROTECTED = {".agents", "_agents", ".agent", ".mycelium", ".living"}
+# What earns_activity adds to path_class: only the agent configuration folders. Notes and
+# runtime folders are path_class's to judge, in the spellings it accepts and no others.
+AGENT_DIRS = {".agents", "_agents", ".agent"}
 # The protected folders the command observer never walks (io_observer.EXCLUDED_DIR_NAMES). An edit
 # of a file there with no other name opens no observer interval, since no command's change list
 # can ever include its bytes. Every other edit is observed, protected or not, wherever its path
@@ -246,7 +249,7 @@ def earns_activity(root, relative):
     parts = Path(relative).parts
     if not parts or not path_class.is_edit_work(Path(relative).as_posix()):
         return False
-    return len(parts) == 1 or not protected_part(root, relative)
+    return len(parts) == 1 or not protected_part(root, relative, names=AGENT_DIRS)
 
 
 def edit_unobserved(root, relative):

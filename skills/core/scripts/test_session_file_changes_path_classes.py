@@ -609,25 +609,92 @@ def test_staging_an_executable_without_file_modes_is_no_work(tmp_path: Path) -> 
     assert _classes(repo, baseline, tmp_path)["work"] == []
 
 
-def test_a_slow_clean_filter_is_stopped_with_git(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_slow_clean_filter_is_stopped_with_git(tmp_path: Path) -> None:
+    # git hash-object runs the filter; the time limit stops both.
     repo = _repo(tmp_path)
     marker = tmp_path / "filter-finished"
     _git(repo, "config", "filter.slow.clean", f"sleep 2; touch '{marker}'; cat")
     (repo / ".gitattributes").write_text("*.dat filter=slow\n")
-    _git(repo, "add", ".gitattributes")
-    _git(repo, "commit", "-q", "-m", "filter")
     (repo / "sub" / "a.dat").write_text("data\n")
     baseline = sfc.build_snapshot(repo)
-    subprocess.run(["git", "-C", str(repo), "-c", "filter.slow.clean=cat", "add", "sub/a.dat"],
-                   check=True)
-    monkeypatch.setattr(sfc, "_HASH_TIMEOUT_S", 0.5)
-    started = time.monotonic()
-    sfc.collect_session_changes(repo, baseline)
-    assert time.monotonic() - started < 1.8
+    comparator = sfc._ContentComparator(repo, baseline, None, None)
+    assert comparator.keeps_baseline_bytes("sub/a.dat", baseline["files"]["sub/a.dat"])
+    original = sfc._HASH_TIMEOUT_S
+    sfc._HASH_TIMEOUT_S = 0.5
+    try:
+        started = time.monotonic()
+        assert comparator.staged_forms(["sub/a.dat"]) == {}
+        assert time.monotonic() - started < 1.5
+    finally:
+        sfc._HASH_TIMEOUT_S = original
     time.sleep(2.5)
     assert not marker.exists()
+
+
+def test_an_amend_that_restores_an_older_version_is_work(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    (repo / "sub" / "work.py").write_text("x = 'second version'\n")
+    _git(repo, "commit", "-q", "-am", "second version")
+    _git(repo, "mv", "sub/work.py", "sub/.living/work.md")
+    baseline = sfc.build_snapshot(repo)
+    _git(repo, "restore", "--source=HEAD^", "--staged", "sub/work.py")
+    _git(repo, "commit", "-q", "--amend", "--no-edit")
+
+    assert "sub/work.py" in _classes(repo, baseline, tmp_path)["work"]
+
+
+def test_a_new_file_left_on_a_temporary_branch_is_work(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    baseline = sfc.build_snapshot(repo)
+    _git(repo, "checkout", "-q", "-b", "scratch")
+    (repo / "sub" / "scratch.py").write_text("x = 'temporary'\n")
+    _git(repo, "add", "sub/scratch.py")
+    _git(repo, "commit", "-q", "-m", "temporary")
+    _git(repo, "checkout", "-q", "-")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "empty")
+
+    assert "sub/scratch.py" in _classes(repo, baseline, tmp_path)["work"]
+
+
+def test_visiting_an_existing_branch_is_no_work(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _git(repo, "checkout", "-q", "-b", "older")
+    (repo / "sub" / "work.py").write_text("x = 'older branch'\n")
+    _git(repo, "commit", "-q", "-am", "older")
+    _git(repo, "checkout", "-q", "-")
+    (repo / "sub" / "work.py").write_text("x = 'dirty'\n")
+    _git(repo, "add", "sub/work.py")
+    baseline = sfc.build_snapshot(repo)
+    _git(repo, "commit", "-q", "-m", "what was staged")
+    _git(repo, "checkout", "-q", "older")
+    _git(repo, "checkout", "-q", "-")
+
+    assert _classes(repo, baseline, tmp_path)["work"] == []
+
+
+def test_the_first_commit_of_the_baselines_files_is_no_work(tmp_path: Path) -> None:
+    repo = tmp_path / "fresh"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test")
+    (repo / "work.py").write_text("x = 0\n")
+    baseline = sfc.build_snapshot(repo)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "first")
+
+    assert _classes(repo, baseline, tmp_path)["work"] == []
+
+
+def test_antigravity_credit_follows_the_classifier_for_runtime_spellings(
+    tmp_path: Path,
+) -> None:
+    import antigravity_hooks as ag
+
+    (tmp_path / ".mycelium").mkdir()
+    for path in (".MYCELIUM/config", ".mycelium/config", ".agents/x.md"):
+        expected = path_class.is_edit_work(path) and not path.startswith(".agents/")
+        assert ag.earns_activity(tmp_path, Path(path)) == expected, path
 
 
 def test_a_siblings_edit_of_a_pre_staged_move_makes_the_baseline_stale(

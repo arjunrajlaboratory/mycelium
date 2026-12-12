@@ -1636,10 +1636,12 @@ with the mode compared against git's own entry or the baseline file's. Names
 go to git's line input C-quoted (it unquotes a leading `"`), under a time
 limit, with each file's identity checked again after git read it; symlinks
 are hashed from their target. Hash only what the recorded entries cannot
-already prove. Commits are judged one by one, never by the final HEAD:
-every entry a commit of the session gave the path (HEAD's new reflog
-entries and their ancestors, minus the baseline's history; each against its
-parent) must be the baseline's — staged then, in HEAD then, or what staging
+already prove. Commits are judged one by one, never by the final HEAD, and
+by the same replay that decides which commits are the session's (one
+definition, used for both the path list and the evidence): every entry a
+content-producing HEAD transition gave the path, each against the HEAD just
+before it (so an amend shows what it changed, a temporary branch counts and a
+checkout gives nothing), must be the baseline's — staged then, in HEAD then, or what staging
 its file writes — and a deletion only where the index or the disk held no
 file. Never bound the session by a timestamp: `--since` includes the
 baseline's own second.

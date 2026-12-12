@@ -442,7 +442,8 @@ hook, filesystem, or lifecycle boundaries.
       object, and new index or commit content is excused only when it is the
       object staged at the baseline or the bytes the file held then. Paths
       decoded for the shell (`encode_line`) are decoded again before any
-      filesystem check.
+      filesystem check. Hashing a verified file through git reads it a
+      second time, so content reads can reach twice the comparison budget.
 - [ ] A capped untracked folder's fingerprint covers the name and metadata
       of every path git lists in it, never a sample: an in-place edit of any
       file (first, last, past the cap, notes or project) is reported. The

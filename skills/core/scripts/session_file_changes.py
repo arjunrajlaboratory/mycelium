@@ -306,6 +306,56 @@ def _session_reflog_change_paths(
     return changed
 
 
+_REFLOG_CONTENT_ACTIONS = (
+    "commit:", "commit (initial):", "commit (amend):", "commit (merge):",
+    "merge ", "merge:", "cherry-pick:", "revert:", "rebase (pick):",
+    "rebase (reword):", "rebase (edit):", "rebase (squash):",
+    "rebase (fixup):", "rebase (continue):",
+)
+
+
+def _session_transition_entries(
+    repo_root: Path, baseline_head: str | None, baseline_reflog_entries: Any
+) -> dict[str, list[tuple[str, str]]] | None:
+    """Every entry the session's content-producing HEAD transitions gave a path.
+
+    The same replay as ``_session_reflog_change_paths``: each commit, amend,
+    merge or pick is compared with the HEAD just before it (so an amend
+    shows what it changed, a temporary branch's commits count, and a mere
+    checkout gives nothing). Per path, (status letter, ``"<mode> <object
+    id>"``), a deletion with an empty entry. A baseline with no commit yet
+    starts from the empty tree. None when the reflog cannot be aligned.
+    """
+    if not isinstance(baseline_reflog_entries, int):
+        return None
+    records = _head_reflog(repo_root)
+    if records is None:
+        return {} if baseline_head is None and baseline_reflog_entries == 0 else None
+    if len(records) < baseline_reflog_entries:
+        return None
+    previous = baseline_head or _run_git(
+        repo_root, "hash-object", "-t", "tree", os.devnull
+    ).decode("ascii", errors="replace").strip()
+    found: dict[str, list[tuple[str, str]]] = {}
+    for current, action in reversed(records[: len(records) - baseline_reflog_entries]):
+        if action.startswith(_REFLOG_CONTENT_ACTIONS):
+            fields = _run_git(
+                repo_root, "diff", "--raw", "--no-abbrev", "--no-renames", "-z",
+                previous, current, strict=True,
+            ).split(b"\0")
+            for index in range(0, len(fields) - 1, 2):
+                parts = fields[index].lstrip(b":").split(b" ")
+                if len(parts) != 5:
+                    continue
+                status = parts[4][:1].decode("ascii", errors="replace")
+                entry = b" ".join((parts[1], parts[3])).decode("ascii", errors="replace")
+                found.setdefault(_decode_path(fields[index + 1]), []).append(
+                    (status, "" if status == "D" else entry)
+                )
+        previous = current
+    return found
+
+
 # What a path is (runtime state, notes, or project work) is decided in
 # ``path_class.py`` and nowhere else. A subproject keeps its own
 # ``.mycelium/`` (and often ``.claude/`` or ``.codex/``) beside its notes.
@@ -1539,7 +1589,7 @@ class _ContentComparator:
             if isinstance(entry, dict) and isinstance(entry.get("index"), str)
         }
         # The file identity each keeps_baseline_bytes success read.
-        self._verified: dict[str, tuple[int, int, int, int]] = {}
+        self._verified: dict[str, tuple[int, int, int, int, int]] = {}
         self.files_left = _env_int(
             "MYCELIUM_COLLECT_CONTENT_BUDGET_FILES", COLLECT_CONTENT_BUDGET_FILES
         )
@@ -1682,9 +1732,7 @@ class _ContentComparator:
                             after = (self.repo_root / path).lstat()
                         except OSError:
                             continue
-                        if (after.st_mode, after.st_size, after.st_ino, after.st_mtime_ns) != (
-                            before.st_mode, before.st_size, before.st_ino, before.st_mtime_ns
-                        ):
+                        if _identity(after) != _identity(before):
                             continue
                         self._forms[path] = f"{self._file_mode(path, before)} {oid}"
             except (OSError, subprocess.TimeoutExpired):
@@ -1778,7 +1826,9 @@ class _ContentComparator:
             return False
         if _content_fingerprint(self.repo_root / path, scanned=new) != expected:
             return False
-        self._verified[path] = (new["ino"], new["size"], new["mtime_ns"], new["mode"])
+        self._verified[path] = (
+            new["ino"], new["size"], new["mtime_ns"], new["ctime_ns"], new["mode"]
+        )
         return True
 
     def content_differs(
@@ -2376,8 +2426,9 @@ def _activity_paths(repo_root: Path, activity_file: Path | None) -> set[str]:
     }
 
 
-def _identity(stat: os.stat_result) -> tuple[int, int, int, int]:
-    return (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_mode)
+def _identity(stat: os.stat_result) -> tuple[int, int, int, int, int]:
+    # ctime too: an in-place rewrite can restore the mtime, never the ctime.
+    return (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_mode)
 
 
 # git hash-object reads names one per line and unquotes a line that starts
@@ -2395,49 +2446,6 @@ def _c_quoted(path: str) -> bytes:
         else:
             out.append(byte)
     return bytes(out + b'"')
-
-
-def _session_entries(
-    repo_root: Path, base: str | None, reflog_entries: Any, paths: list[str]
-) -> dict[str, list[tuple[str, str]]] | None:
-    """Every entry a commit of the session gave each of ``paths``.
-
-    The session's commits: those HEAD reached since the snapshot (its new
-    reflog entries, a temporary branch's included) and their ancestors,
-    minus everything the baseline's HEAD already held. Each is compared with
-    its parent, so content given and later undone still shows. Per path, a
-    list of (status letter, ``"<mode> <object id>"``); a deletion carries an
-    empty entry. None when the commits cannot be determined.
-    """
-    if not base or not isinstance(reflog_entries, int):
-        return None
-    records = _head_reflog(repo_root)
-    if records is None or len(records) < reflog_entries:
-        return None
-    tips = sorted({oid for oid, _ in records[: len(records) - reflog_entries]} | {"HEAD"})
-    found: dict[str, list[tuple[str, str]]] = {}
-    for start in range(0, len(paths), 256):
-        chunk = paths[start : start + 256]
-        payload = _run_git(
-            repo_root, "log", "--raw", "--no-abbrev", "--no-renames", "-m", "-z",
-            "--format=", *tips, f"^{base}", "--", *chunk, strict=True,
-        )
-        fields = payload.split(b"\0")
-        index = 0
-        while index + 1 < len(fields):
-            meta = fields[index].lstrip(b"\n")
-            if not meta.startswith(b":"):
-                index += 1
-                continue
-            parts = meta[1:].split(b" ")
-            path = _decode_path(fields[index + 1])
-            index += 2
-            if len(parts) != 5:
-                continue
-            status = parts[4][:1].decode("ascii", errors="replace")
-            entry = b" ".join((parts[1], parts[3])).decode("ascii", errors="replace")
-            found.setdefault(path, []).append((status, "" if status == "D" else entry))
-    return found
 
 
 def _tree_entries(repo_root: Path, tree: str | None, paths: list[str]) -> dict[str, str]:
@@ -2680,6 +2688,18 @@ def collect_session_changes(
         # Each path by its own state at the baseline: the old path of a move
         # staged then is recorded as deleted, and keeps that state.
         baseline_files = _unpaired(baseline.get("files", {})) if baseline else {}
+        given = (
+            _session_transition_entries(
+                repo_root,
+                baseline.get("head") or None,
+                baseline.get("head_reflog_entries"),
+            )
+            if baseline
+            else None
+        )
+        # Paths any content-producing transition touched (a temporary
+        # branch's commits included) are candidates too.
+        committed = set(committed) | set(given or ())
         outside.update(path for path in committed if not _seen(path, scope_roots))
         candidates = [
             path for path in sorted(committed) if _seen(path, scope_roots) and path not in changed
@@ -2693,17 +2713,9 @@ def collect_session_changes(
         # baseline's file would write, or (for a path with neither) no file,
         # with no commit since that gave it one. A snapshot that recorded no
         # index entries is judged by the file alone, as before.
-        recorded = [p for p in candidates if _index_known(baseline_files.get(p))]
-        given = (
-            _session_entries(
-                repo_root,
-                baseline.get("head") if baseline else None,
-                baseline.get("head_reflog_entries") if baseline else None,
-                recorded,
-            )
-            if recorded
-            else {}
-        )
+        recorded = [
+            p for p in candidates if _index_known(baseline_files.get(p)) and (given or {}).get(p)
+        ]
         base_entries = (
             _tree_entries(repo_root, baseline.get("head"), recorded)
             if recorded and baseline and baseline.get("head")
@@ -2719,10 +2731,9 @@ def collect_session_changes(
                 [
                     p
                     for p in recorded
-                    if given is not None
-                    and any(
+                    if any(
                         status != "D" and not plainly_baseline(p, entry)
-                        for status, entry in given.get(p, ())
+                        for status, entry in (given or {}).get(p, ())
                     )
                     and comparator.keeps_baseline_bytes(p, baseline_files[p])
                 ]
@@ -2733,10 +2744,10 @@ def collect_session_changes(
         for path in candidates:
             before = baseline_files.get(path)
             assert comparator is not None
-            if not _index_known(before):
+            if path not in recorded:
+                # No entry recorded at the baseline, or no transition to
+                # judge: the file alone decides, as before.
                 excused = comparator.keeps_baseline_bytes(path, before)
-            elif given is None:
-                excused = False  # the session's commits cannot be told apart
             else:
                 # Every entry a commit of the session gave this path must be
                 # the baseline's: staged then, in HEAD then, or what staging
@@ -2747,7 +2758,7 @@ def collect_session_changes(
                     if status == "D"
                     else plainly_baseline(path, entry)
                     or comparator.git_holds_baseline(path, before, entry, forms)
-                    for status, entry in given.get(path, ())
+                    for status, entry in (given or {}).get(path, ())
                 )
             # Excused or not, git moved on: the baseline is stale.
             (outside if excused else changed).add(path)
