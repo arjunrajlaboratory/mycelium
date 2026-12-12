@@ -36,6 +36,35 @@ def _write(path: Path, text: str) -> Path:
     return path
 
 
+# Variables that change where (or whether) Python reads and writes bytecode caches. Tests that
+# seed a stale `.pyc` must set these themselves: a seed written under an inherited
+# PYTHONPYCACHEPREFIX lands in the prefix tree, where an `-I` launcher never looks.
+_BYTECODE_ENV_VARS = ("PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX")
+
+
+def _clear_bytecode_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in _BYTECODE_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+
+
+def _compile_stale_pyc_beside(source: Path) -> Path:
+    """Write `source`'s `.pyc` into the adjacent `__pycache__`, ignoring `sys.pycache_prefix`.
+
+    `py_compile.compile` alone follows the test process's prefix (fixed at interpreter start,
+    so `monkeypatch` cannot change it)."""
+    import importlib.util
+    import py_compile
+
+    saved = sys.pycache_prefix
+    sys.pycache_prefix = None
+    try:
+        cfile = importlib.util.cache_from_source(str(source))
+    finally:
+        sys.pycache_prefix = saved
+    py_compile.compile(str(source), cfile=cfile, doraise=True)
+    return Path(cfile)
+
+
 def _make_executable_shim(path: Path, body: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
@@ -2375,16 +2404,21 @@ def test_r4_p2_5_unittest_bootstrap_sets_package_spec_for_importlib_resources(tm
     assert rec["checks"][0]["passed_count"] == 1
 
 
-def test_r5_p1_2_pytest_ignores_stale_assertion_rewrite_pyc(tmp_path: Path) -> None:
+def test_r5_p1_2_pytest_ignores_stale_assertion_rewrite_pyc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """[R5-P1-2] `_NO_PYC_SITECUSTOMIZE` intercepts `_pytest.assertion.rewrite._read_pyc` so a
     stale pytest rewrite `.pyc` with matching size & integer mtime cannot pass a modified test."""
+    # The seed and the checked run must agree on where rewrite caches live: an inherited
+    # PYTHONPYCACHEPREFIX would hide the seeded `.pyc` and make the run pass trivially.
+    _clear_bytecode_env(monkeypatch)
     chk = _write(
         tmp_path / "tests" / "test_rw_stale.py",
         "def test_live():\n    assert 1 == 1\n",
     )
     # Run ordinary pytest once to create `__pycache__/test_rw_stale.*pytest*.pyc`
-    # (clear PYTHONDONTWRITEBYTECODE so seeding is deterministic under `-B`/no-pyc runners).
-    seed_env = {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"}
+    # (bytecode variables are cleared above, so the seed lands beside the source).
+    seed_env = dict(os.environ)
     r_seed = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", str(chk)],
         cwd=str(tmp_path),
@@ -2963,15 +2997,15 @@ def test_r21_p2_5_temporary_pytest_config_rewrite_and_restore_caught_as_mutated(
 
 
 def test_r21_p2_6_isolated_python_launcher_fails_closed_on_stale_pyc(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """[R21-P2-6] A `-I` Python launcher that skips `PYTHONPATH`/`sitecustomize.py` must fail
     closed with `no_pyc_guard_not_loaded` for both `pytest` and `python` runners so stale `.pyc`
     bytecode for a same-size, same-mtime edited helper can never earn a passing receipt."""
-    import py_compile
-
+    _clear_bytecode_env(monkeypatch)
     helper_path = _write(tmp_path / "helper_r21.py", "def val():\n    return 1\n")
-    py_compile.compile(str(helper_path), doraise=True)
+    # Beside the source: the `-I` launcher ignores PYTHONPYCACHEPREFIX and reads `__pycache__`.
+    _compile_stale_pyc_beside(helper_path)
     st_before = helper_path.stat()
     # Same-size, same-mtime edit so stale `.pyc` appears up-to-date to default Python import!
     helper_path.write_text("def val():\n    return 2\n", encoding="utf-8")
@@ -3017,14 +3051,16 @@ def test_r21_p2_6_isolated_python_launcher_fails_closed_on_stale_pyc(
     ), rec_iso_py
 
 
-def test_r22_p2_1_warmup_launcher_cannot_forge_guard_sentinel(tmp_path: Path) -> None:
+def test_r22_p2_1_warmup_launcher_cannot_forge_guard_sentinel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """[R22-P2-1] A launcher that runs a warm-up normal Python process before executing the real
     check under `-I` must NOT be able to forge the no-pyc guard sentinel for either `pytest` or
     `python` runners."""
-    import py_compile
-
+    _clear_bytecode_env(monkeypatch)
     helper_path = _write(tmp_path / "helper_r22.py", "def val():\n    return 1\n")
-    py_compile.compile(str(helper_path), doraise=True)
+    # Beside the source: the `-I` launcher ignores PYTHONPYCACHEPREFIX and reads `__pycache__`.
+    _compile_stale_pyc_beside(helper_path)
     st_before = helper_path.stat()
     helper_path.write_text("def val():\n    return 2\n", encoding="utf-8")
     os.utime(helper_path, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
@@ -3063,6 +3099,60 @@ def test_r22_p2_1_warmup_launcher_cannot_forge_guard_sentinel(tmp_path: Path) ->
     rec_py2 = ccr.run_claim_checks(c_py, ledger_py, root_py, runner="python", python_exe=str(wu_strip))
     assert rec_py2["status"] == "failed", rec_py2
     assert rec_py2["checks"][0]["failure_reason"] == "no_pyc_guard_not_loaded", rec_py2
+
+
+def test_no_pyc_guard_holds_under_inherited_pycache_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An inherited PYTHONPYCACHEPREFIX is passed through to checks on purpose: it only moves the
+    caches, and the no-pyc guard never reads a cache for in-repo source. A stale `.pyc` in the
+    prefix tree, where the check interpreter looks, must not earn a pass on any Python runner."""
+    prefix = tmp_path / "pycache_prefix"
+    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
+    monkeypatch.setenv("PYTHONPYCACHEPREFIX", str(prefix))
+
+    helper_path = _write(tmp_path / "helper_pfx.py", "def val():\n    return 1\n")
+    # Seed with a child interpreter so the `.pyc` lands where one reading this env looks.
+    subprocess.run(
+        [sys.executable, "-c", f"import py_compile; py_compile.compile({str(helper_path)!r}, doraise=True)"],
+        check=True,
+        env=dict(os.environ),
+    )
+    assert list(prefix.rglob("helper_pfx.*.pyc")), "expected the seed in the prefix tree"
+    assert not (tmp_path / "__pycache__").exists()
+    st_before = helper_path.stat()
+    helper_path.write_text("def val():\n    return 2\n", encoding="utf-8")
+    os.utime(helper_path, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+    # The seed is live: an unguarded interpreter with this env still sees the old value.
+    stale = subprocess.run(
+        [sys.executable, "-c", "import helper_pfx; print(helper_pfx.val())"],
+        cwd=str(tmp_path),
+        env=dict(os.environ),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert stale.stdout.strip() == "1", stale
+
+    _write(
+        tmp_path / "tests" / "test_pfx.py",
+        "import sys\nfrom pathlib import Path\n"
+        "sys.path.insert(0, str(Path(__file__).resolve().parents[1]))\n"
+        "import helper_pfx\n\ndef test_val():\n    assert helper_pfx.val() == 1\n",
+    )
+    _write(
+        tmp_path / "checks" / "check_pfx.py",
+        "import sys\nsys.path.insert(0, '.')\nimport helper_pfx\nassert helper_pfx.val() == 1\n",
+    )
+    root_p, ledger_p, c_p = _basic_repo(tmp_path, checks=["tests/test_pfx.py"])
+    rec_p = ccr.run_claim_checks(c_p, ledger_p, root_p, runner="pytest")
+    assert rec_p["status"] == "failed", rec_p
+    assert rec_p["checks"][0]["failed_count"] == 1, rec_p
+
+    root_py, ledger_py, c_py = _basic_repo(tmp_path, checks=["checks/check_pfx.py"])
+    rec_py = ccr.run_claim_checks(c_py, ledger_py, root_py, runner="python")
+    assert rec_py["status"] == "failed", rec_py
+    assert rec_py["checks"][0]["failure_reason"] == "nonzero_exit:1", rec_py
 
 
 def test_r22_p2_2_optimized_python_launcher_fails_closed_all_runners(tmp_path: Path) -> None:

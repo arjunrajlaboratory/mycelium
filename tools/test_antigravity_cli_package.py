@@ -189,6 +189,8 @@ def test_edit_record_census_leaves_no_bytecode_beside_the_reader(tmp_path, monke
     reader.write_bytes((package.SOURCE_ROOT / package.STORE_READER).read_bytes())
     monkeypatch.setattr(package, "SOURCE_ROOT", checkout)
     monkeypatch.setattr(sys, "dont_write_bytecode", False)
+    # An inherited PYTHONPYCACHEPREFIX would send any .pyc to the prefix tree and pass vacuously.
+    monkeypatch.setattr(sys, "pycache_prefix", None)
     assert package.app_edit_records("cli")["status"] == "unavailable"
     assert sorted(p.name for p in reader.parent.iterdir()) == [reader.name]
     assert sys.dont_write_bytecode is False
