@@ -1085,9 +1085,16 @@ _mycelium_auto_lint_stop_summary() {
     done
   fi
   [ -n "$_found" ] || return 0
+  # Codex shows the model nothing a Stop says, and `codex exec` shows the user
+  # nothing either, so there the summary is also queued for the session's next
+  # turn (stop_notices.py; the Codex dispatcher delivers it).
+  local _queue=()
+  if [ -n "$_target_root" ] && [ -n "$_sid" ] && [ "$(mycelium_hook_host)" = "codex" ]; then
+    _queue=(--queue-notice-root "$_target_root")
+  fi
   if [ -n "$_target_root" ]; then
     python3 -I "$_al_script" stop-summary --repo "$_target_root" --cwd "${SESSION_CWD:-$_target_root}" \
-      --session-id "$_sid" --max-chars 350 2>/dev/null || true
+      --session-id "$_sid" --max-chars 350 ${_queue[@]+"${_queue[@]}"} 2>/dev/null || true
   else
     python3 -I "$_al_script" stop-summary --cwd "$SESSION_CWD" \
       --session-id "$_sid" --max-chars 350 2>/dev/null || true

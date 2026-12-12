@@ -2067,6 +2067,13 @@ def main() -> None:
     p_stop.add_argument("--session-id", default="")
     p_stop.add_argument("--max-chars", type=int, default=350)
     p_stop.add_argument("--json", action="store_true")
+    p_stop.add_argument(
+        "--queue-notice-root",
+        type=Path,
+        default=None,
+        help="Codex only: keep the summary under this root for the session's next turn "
+        "(stop_notices.py), or drop a queued one when there is none.",
+    )
 
     args = parser.parse_args()
     if args.cmd == "hook":
@@ -2089,6 +2096,16 @@ def main() -> None:
             cwd=args.cwd,
             max_chars=args.max_chars,
         )
+        if args.queue_notice_root is not None:
+            # Codex never shows the model, nor in `codex exec` the user, what Stop says.
+            try:
+                import stop_notices
+
+                stop_notices.queue_notice(
+                    args.queue_notice_root, args.session_id, res.get("summary_line") or ""
+                )
+            except Exception:
+                pass
         if args.json:
             sys.stdout.write(json.dumps(res, indent=2) + "\n")
         elif res.get("summary_line"):

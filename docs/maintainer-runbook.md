@@ -425,6 +425,23 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
   <command>` reproduces such a failure without a model turn.
 - `codex exec --json` shows only the `wait` item for subagents, not
   `spawn_agent`. Confirm subagent probes from `~/.codex/sessions/<date>/rollout-*.jsonl`.
+- **Nothing an accepted Stop says reaches the model on Codex.** Codex turns a
+  Stop `systemMessage` into a warning on the hook's `hook/completed` event
+  and never into context, and `codex exec` (0.177.1) prints it nowhere: not
+  in `--json`, the terminal, the rollout or `thread_history_1.sqlite`. The
+  TUI and desktop app, which read `hook/completed`, are unchecked. So
+  anything Stop must get across goes into the next turn's context instead.
+  The auto-lint summary does: Stop queues it in
+  `.mycelium/stop-notices/<session>.txt` (`stop_notices.py`), and the
+  dispatcher adds it to the session's next UserPromptSubmit (routed through
+  the recall hook, which it reaches even with recall off) or the project's
+  next SessionStart. To check it live, end one turn with an unaddressed
+  finding, confirm the file exists, then `codex exec resume` the thread: the
+  rollout's `developer` message for that turn carries the notice, the reply
+  mentions the findings, and the file is gone. The other accepted-Stop lines
+  (".living/ updated", lineage gaps, access and declared-steps notes, the
+  recall advisory) still reach no one on Codex; the `LIVING UPDATE SKIPPED`
+  warning reaches only the next session, through its SessionStart note.
 
 ### Antigravity
 
