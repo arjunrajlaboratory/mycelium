@@ -16,7 +16,7 @@ pattern is added without a family.
 - **A. Imitated grammar**: 5, 13, 15, 18, 21, 26, 29, 33, 36, 41, 43.
   Code predicts what a shell, interpreter, runner, or markup parser will do,
   and each divergence becomes a bug.
-- **B. Unproven pass**: 8, 16, 37, 39, 40, 45, 52, 54, 55, 58.
+- **B. Unproven pass**: 8, 16, 37, 39, 40, 45, 52, 54, 55, 58, 59.
   Missing, partial, stale, or unreadable evidence is counted as success, or a
   failure goes silent.
 - **C. Path identity**: 14, 17, 24, 25, 50, 51.
@@ -1612,3 +1612,32 @@ directory was finished before time ran out" (`_ListingProgress`). And a
 memory bound may merge evidence only with evidence of the same kind: notes
 folders past the per-folder limit share a notes digest, never the project
 digest, or a note becomes work at the boundary.
+
+## 59. The file on disk is read as proof of what git staged or committed
+
+**Failure:** Stop excused a path whose git status moved when the file on disk
+still held the baseline's bytes ("committed or staged as it was"). But the
+index and the commits are separate stores: new code staged and then undone
+on disk, new code committed at a moved file's old path and then deleted, or
+other content committed with the file put back all left the disk "as it
+was", so Stop accepted them. The first repair read each staged or committed
+object with two `git cat-file` processes per file. It fixed the false
+accepts and introduced new defects nobody had tested: seven seconds for a
+hundred staged files, unstaging and CRLF normalization reported as work, an
+executable bit ignored, committed work dropped when Stop runs with no
+baseline at all, and excused changes leaving a stale baseline.
+
+**Rule:** Judge each store by its own evidence. A snapshot records the
+index entry (`"<mode> <object id>"`, from `git status --porcelain=v2`) of
+every changed path; staged or committed content is excused only when it is
+that entry, or what staging the baseline's file would write (`git
+hash-object --stdin-paths`, one process for all paths, filters included),
+with the mode compared against git's own entry. A path HEAD no longer holds
+is excused only if no commit since the baseline gave it content. Anything
+excused still makes the baseline stale.
+
+**Regression evidence:** Besides a red test for each case fixed, test the
+neighbours the same change can break, and run the full ladder before asking
+for review: no baseline at all; unstaging; a line-ending rule; an exec bit;
+a copy with `status.renames=copies`; and a count of git processes for a
+hundred staged files, asserted as a bound rather than timed.

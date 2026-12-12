@@ -1337,6 +1337,33 @@ def test_stalled_loose_groups_share_one_time_limit(
     assert elapsed < 1.5
 
 
+def test_a_listing_that_starts_late_publishes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The limit counts from before git starts: a slow start left reads
+    # past it that were published as evidence.
+    import session_file_changes as sfc
+
+    repo = _repo(tmp_path)
+    big = repo / "big"
+    big.mkdir()
+    for idx in range(12):
+        (big / f"{idx:03d}.py").write_text("x = 1\n")
+    real_popen = sfc.subprocess.Popen
+
+    starts: list[int] = []
+
+    def slow_popen(*args: Any, **kwargs: Any) -> Any:
+        starts.append(1)
+        if len(starts) == 2:  # the untracked listing, after the index one
+            time.sleep(0.19)
+        return real_popen(*args, **kwargs)
+
+    monkeypatch.setattr(sfc.subprocess, "Popen", slow_popen)
+    monkeypatch.setattr(sfc, "_entry_hash", lambda raw, *args: None)  # unreadable
+    assert sfc._untracked_summaries(repo, ["big"], 0.17)["big"] == {"unknown": True}
+
+
 def test_a_read_error_after_the_time_limit_is_unknown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

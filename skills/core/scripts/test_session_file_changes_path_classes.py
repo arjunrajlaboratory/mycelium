@@ -15,6 +15,8 @@ import os
 import re
 import subprocess
 import sys
+import time
+from typing import Any
 from pathlib import Path
 
 import pytest
@@ -354,6 +356,116 @@ def test_committing_other_content_with_the_file_restored_is_work(tmp_path: Path)
     (repo / "sub" / "work.py").write_bytes(kept)
 
     assert _classes(repo, baseline, tmp_path)["work"] == ["sub/work.py"]
+
+
+def test_a_commit_with_no_baseline_is_work(tmp_path: Path) -> None:
+    # Stop falls back to collecting with no baseline; commits still count.
+    repo = _repo(tmp_path)
+    start = int(time.time()) - 5
+    (repo / "sub" / "work.py").write_text("x = 'committed'\n")
+    _git(repo, "commit", "-q", "-am", "work")
+
+    changes = sfc.collect_session_changes(repo, None, start_ts=start)
+    assert "sub/work.py" in changes.work
+
+
+def test_code_committed_then_deleted_at_a_moved_files_old_path_is_work(
+    tmp_path: Path,
+) -> None:
+    repo = _repo(tmp_path)
+    _git(repo, "mv", "sub/work.py", "sub/moved.py")
+    baseline = sfc.build_snapshot(repo)
+    _git(repo, "commit", "-q", "-m", "the staged move")
+    (repo / "sub" / "work.py").write_text("x = 'new code'\n")
+    _git(repo, "add", "sub/work.py")
+    _git(repo, "commit", "-q", "-m", "new code")
+    _git(repo, "rm", "-q", "sub/work.py")
+    _git(repo, "commit", "-q", "-m", "gone again")
+
+    assert "sub/work.py" in _classes(repo, baseline, tmp_path)["work"]
+
+
+def test_committing_an_executable_bit_is_work(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    (repo / "sub" / "work.py").write_text("x = 'dirty'\n")
+    baseline = sfc.build_snapshot(repo)
+    _git(repo, "add", "--chmod=+x", "sub/work.py")
+    _git(repo, "commit", "-q", "-m", "executable")
+
+    assert _classes(repo, baseline, tmp_path)["work"] == ["sub/work.py"]
+
+
+def test_unstaging_a_staged_edit_is_no_work_but_moves_the_baseline(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    (repo / "sub" / "work.py").write_text("x = 'staged'\n")
+    _git(repo, "add", "sub/work.py")
+    baseline = sfc.build_snapshot(repo)
+    _git(repo, "restore", "--staged", "sub/work.py")
+
+    assert _cli(repo, baseline, tmp_path, "--classes") == ["baseline\tstale"]
+
+
+def test_staging_the_baselines_file_moves_the_baseline(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    (repo / "sub" / "work.py").write_text("x = 'A'\n")
+    _git(repo, "add", "sub/work.py")
+    (repo / "sub" / "work.py").write_text("x = 'B'\n")
+    baseline = sfc.build_snapshot(repo)
+    _git(repo, "add", "sub/work.py")
+
+    assert _cli(repo, baseline, tmp_path, "--classes") == ["baseline\tstale"]
+
+
+def test_staging_unchanged_bytes_under_a_line_ending_rule_is_no_work(
+    tmp_path: Path,
+) -> None:
+    repo = _repo(tmp_path)
+    (repo / ".gitattributes").write_text("*.txt text eol=crlf\n")
+    _git(repo, "add", ".gitattributes")
+    _git(repo, "commit", "-q", "-m", "attributes")
+    (repo / "sub" / "notes.txt").write_bytes(b"one\r\ntwo\r\n")
+    baseline = sfc.build_snapshot(repo)
+    _git(repo, "add", "sub/notes.txt")
+    assert _classes(repo, baseline, tmp_path)["work"] == []
+    _git(repo, "commit", "-q", "-m", "notes")
+    assert _classes(repo, baseline, tmp_path)["work"] == []
+
+
+def test_a_copy_into_a_runtime_folder_keeps_the_sources_own_record(
+    tmp_path: Path,
+) -> None:
+    repo = _repo(tmp_path)
+    _git(repo, "config", "status.renames", "copies")
+    (repo / "z" / ".codex").mkdir(parents=True)
+    (repo / "z" / ".codex" / "copy.py").write_text("x = 0\n")
+    (repo / "sub" / "work.py").write_text("x = 'modified'\n")
+    _git(repo, "add", "-A")
+    baseline = sfc.build_snapshot(repo)
+    assert baseline["files"]["sub/work.py"]["index"] is not None
+
+
+def test_many_staged_files_cost_a_fixed_number_of_git_processes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Two git processes per file took seconds for a hundred files.
+    repo = _repo(tmp_path)
+    for idx in range(100):
+        (repo / "sub" / f"f{idx:03d}.py").write_text(f"x = {idx}\n")
+    baseline = sfc.build_snapshot(repo)
+    _git(repo, "add", "-A")
+    real_run = subprocess.run
+    git_calls: list[list[str]] = []
+
+    def counting_run(args: Any, *a: Any, **k: Any) -> Any:
+        if isinstance(args, list) and args and args[0] == "git":
+            git_calls.append(args)
+        return real_run(args, *a, **k)
+
+    monkeypatch.setattr(sfc.subprocess, "run", counting_run)
+    assert sfc.collect_session_changes(repo, baseline).work == []
+    _git(repo, "commit", "-q", "-m", "all of them")
+    assert sfc.collect_session_changes(repo, baseline).work == []
+    assert len(git_calls) < 30, [c[3:5] for c in git_calls]
 
 
 def test_a_siblings_edit_of_a_pre_staged_move_makes_the_baseline_stale(
