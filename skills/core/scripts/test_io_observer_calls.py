@@ -722,6 +722,15 @@ def test_background_detector_reads_shell_text_around_heredocs(command: str) -> N
         "Rscript -IB - <<'EOF'\nx <- a & b\nEOF",
         "R <<'EOF' -IB\nx <- a & b\nEOF",
         "Rscript <<'EOF' -IB -\nx <- a & b\nEOF",
+        # Codex review round 1: script reader writing a shell script run on a
+        # later line, and option-bearing env/uv wrappers.
+        "python3 -IB - <<'PY' > worker\nprint('sleep 10 &')\nPY\nsh worker",
+        "python3 <<'PY' -IB - > worker\nprint('sleep 10 &')\nPY\nsh worker",
+        "Rscript - <<'EOF' > worker\ncat('sleep 10 &\\n')\nEOF\nsh worker",
+        "env -S'sh -s -- '/python3 -IB - <<'PY'\nsleep 10 &\nPY",
+        "env X=1 -S'sh -s -- '/python3 -IB - <<'PY'\nsleep 10 &\nPY",
+        "env -u FOO python3 -IB - <<'PY'\nsleep 10 &\nPY",
+        "uv run -S'sh -s -- '/python3 -IB - <<'PY'\nsleep 10 &\nPY",
     ],
 )
 def test_background_detector_reads_what_the_shell_runs(command: str) -> None:

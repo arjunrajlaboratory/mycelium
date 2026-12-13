@@ -1379,6 +1379,43 @@ def codex_transcript_completed(transcript: Any, session: str, calls: set[str]) -
     return completed - doubtful
 
 
+def _reconcile_lock_path(obs_path: Path) -> Path:
+    """Per-session lock file serializing `.unresolved` stand-in publication
+    between concurrent Stop hooks and stale-snapshot sweeps. Distinct from
+    ``obs_path``'s own `.lock` so `append_line` never deadlocks nested."""
+    return obs_path.with_name(obs_path.name + ".reconcile")
+
+
+def _host_completed_observation(
+    *,
+    host: str,
+    session: str,
+    call: str,
+    agent: str | None,
+    bound: dict[str, Any] | None,
+    repo_root: str | None,
+) -> dict[str, Any]:
+    return {
+        "kind": "observation",
+        "version": OBSERVATION_VERSION,
+        "observation_id": f"{host}:{call}",
+        "host": host,
+        "host_session_id": session,
+        "agent_id": agent,
+        "tool": "Bash",
+        "status": "unavailable",
+        "reason": "call-unresolved",
+        "detail": (
+            "the host transcript shows this call completed without a Post hook "
+            "(for example, a yielded command session)"
+        ),
+        "observed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "changes": None,
+        "journal": bound,
+        "repo_root": repo_root,
+    }
+
+
 def close_codex_completed(
     state_dir: Path,
     *,
@@ -1582,48 +1619,58 @@ def close_codex_completed(
         snap = entry_path.with_name(entry_path.name[: -len(".unresolved")] + ".snap")
         to_publish.append((call, bound, repo_root, stand_in_agent, snap))
 
-    # Steps 3 & 4: publish bounded observation, then mark `.unresolved`
-    # `published: True` and clear the open marker.
+    # Steps 3 & 4: serialize stand-in re-read + observation publish +
+    # `published: True` rewrite + open-marker clear under a per-session
+    # reconciliation lock so concurrent parent/subagent Stops (or sweeps)
+    # cannot publish duplicate observations.
+    obs_path = observations_path(state_dir, host, session)
+    reconcile_lock = _reconcile_lock_path(obs_path)
+    skipped_already_published: set[str] = set()
     with lock_deadline(time.monotonic() + LOCK_WAIT_SECONDS):
         for call, bound, repo_root, call_agent, stand_in_snap in to_publish:
-            record = {
-                "kind": "observation",
-                "version": OBSERVATION_VERSION,
-                "observation_id": f"{host}:{call}",
-                "host": host,
-                "host_session_id": session,
-                "agent_id": call_agent,
-                "tool": "Bash",
-                "status": "unavailable",
-                "reason": "call-unresolved",
-                "detail": (
-                    "the host transcript shows this call completed without a Post hook "
-                    "(for example, a yielded command session)"
-                ),
-                "observed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                "changes": None,
-                "journal": bound,
-                "repo_root": repo_root,
-            }
+            record = _host_completed_observation(
+                host=host,
+                session=session,
+                call=call,
+                agent=call_agent,
+                bound=bound,
+                repo_root=repo_root,
+            )
             with contextlib.suppress(OSError):
-                append_line(observations_path(state_dir, host, session), record, io_root=io_root)
-                if stand_in_snap is not None and _io_dir_chain_safe(io_root, stand_in_snap.parent):
-                    stand_in_path = stand_in_snap.with_name(
-                        stand_in_snap.name[: -len(".snap")] + ".unresolved"
-                    )
-                    existing = _read_unresolved_stand_in(stand_in_path) or {}
-                    updated = {
-                        **existing,
-                        "call": call,
-                        "reason": "host-completed",
-                        "journal": bound,
-                        "repo_root": repo_root,
-                        "published": True,
-                        **({"agent": call_agent} if call_agent is not None else {}),
-                    }
-                    _write_unresolved_stand_in(stand_in_snap, updated)
-                clear_open_marker(state_dir, host, session, call)
-    return [call for call, _, _, _, _ in to_publish]
+                _check_dir(io_root, obs_path.parent)
+                with _locked(reconcile_lock):
+                    stand_in_path: Path | None = None
+                    existing: dict[str, Any] = {}
+                    if stand_in_snap is not None and _io_dir_chain_safe(io_root, stand_in_snap.parent):
+                        stand_in_path = stand_in_snap.with_name(
+                            stand_in_snap.name[: -len(".snap")] + ".unresolved"
+                        )
+                        current = _read_unresolved_stand_in(stand_in_path)
+                        if current is None or current.get("published") is not False:
+                            # Already published by a concurrent Stop or swept
+                            # after publishing; avoid duplicate observation.
+                            clear_open_marker(state_dir, host, session, call)
+                            skipped_already_published.add(call)
+                            continue
+                        existing = current
+                    append_line(obs_path, record, io_root=io_root)
+                    if stand_in_path is not None and _io_dir_chain_safe(io_root, stand_in_path.parent):
+                        updated = {
+                            **existing,
+                            "call": call,
+                            "reason": "host-completed",
+                            "journal": bound,
+                            "repo_root": repo_root,
+                            "published": True,
+                            **({"agent": call_agent} if call_agent is not None else {}),
+                        }
+                        _write_unresolved_stand_in(stand_in_snap, updated)
+                    clear_open_marker(state_dir, host, session, call)
+    return [
+        call
+        for call, _, _, _, _ in to_publish
+        if call not in skipped_already_published
+    ]
 
 
 def close_denied(state_dir: Path, *, host: str, session: str, transcript: Any,
@@ -3315,10 +3362,17 @@ def _reader_kind(words: list[str]) -> str | None:
     reading its program or input from the heredoc (not one given a program in
     its options), or None otherwise."""
     idx = 0
-    if idx < len(words) and ">" not in words[idx] and "\0" not in os.path.basename(words[idx]):
+    if (
+        idx < len(words)
+        and ">" not in words[idx]
+        and "\0" not in words[idx]
+        and not words[idx].startswith("-")
+    ):
         first_name = os.path.basename(words[idx])
         if first_name == "env":
             idx += 1
+            if idx < len(words) and words[idx].startswith("-"):
+                return None
             while (idx < len(words)
                    and _ASSIGNMENT_WORD_RX.match(words[idx])
                    and ">" not in words[idx]):
@@ -3330,7 +3384,7 @@ def _reader_kind(words: list[str]) -> str | None:
     if idx >= len(words):
         return None
     cmd = words[idx]
-    if ">" in cmd or "\0" in os.path.basename(cmd):
+    if ">" in cmd or "\0" in cmd or cmd.startswith("-"):
         return None
     name = os.path.basename(cmd)
     if name in ("cat", "tee"):
@@ -3498,7 +3552,7 @@ def _heredoc_read_as_data(
         script_family = kind if kind in ("python", "r") else None
         if kind is None or not _plain_tail(tail, script_reader=script_family):
             return False
-        if kind == "data" and later_shell_line > body.last:
+        if later_shell_line > body.last:
             return False
         if body.quoted:
             return True
@@ -4342,11 +4396,80 @@ def sweep_stale_snapshots(
                             os.unlink(path)
                     continue
                 if snap_entry.name.endswith(".unresolved"):
+                    if now - info.st_mtime < SNAPSHOT_MAX_AGE_SECONDS:
+                        continue
+                    data = _read_unresolved_stand_in(path)
+                    if (
+                        data is not None
+                        and data.get("published") is False
+                        and data.get("reason") == "host-completed"
+                    ):
+                        # Unpublished host-completed stand-in (e.g. a subagent
+                        # Stop whose append failed and was never retried within
+                        # 24 h): publish its gap under the per-session reconcile
+                        # lock before unlinking.
+                        obs_path = (
+                            state_dir / "io" / "obs" / host_entry.name
+                            / f"{session_entry.name}.ndjson"
+                        )
+                        reconcile_lock = _reconcile_lock_path(obs_path)
+                        try:
+                            _check_dir(state_dir / "io", obs_path.parent)
+                            with _locked(reconcile_lock):
+                                current = _read_unresolved_stand_in(path)
+                                if current is None:
+                                    continue
+                                published_now = False
+                                if (
+                                    current.get("published") is False
+                                    and current.get("reason") == "host-completed"
+                                ):
+                                    call_id = (
+                                        current["call"]
+                                        if isinstance(current.get("call"), str) and current["call"]
+                                        else snap_entry.name[: -len(".unresolved")]
+                                    )
+                                    raw_agent = current.get("agent")
+                                    agent_id = (
+                                        raw_agent
+                                        if isinstance(raw_agent, str)
+                                        and raw_agent
+                                        and "\0" not in raw_agent
+                                        else None
+                                    )
+                                    bound = (
+                                        current.get("journal")
+                                        if isinstance(current.get("journal"), dict)
+                                        else None
+                                    )
+                                    root = (
+                                        current.get("repo_root")
+                                        if isinstance(current.get("repo_root"), str)
+                                        else None
+                                    )
+                                    record = _host_completed_observation(
+                                        host=host_entry.name,
+                                        session=session_entry.name,
+                                        call=call_id,
+                                        agent=agent_id,
+                                        bound=bound,
+                                        repo_root=root,
+                                    )
+                                    append_line(obs_path, record, io_root=state_dir / "io")
+                                    clear_open_marker(
+                                        state_dir, host_entry.name, session_entry.name, call_id
+                                    )
+                                    published_now = True
+                                os.unlink(path)
+                                if published_now:
+                                    swept += 1
+                        except OSError:
+                            continue
+                        continue
                     # Its gap is already in the observation store; this
                     # stand-in only waited for a manifest to list it.
-                    if now - info.st_mtime >= SNAPSHOT_MAX_AGE_SECONDS:
-                        with contextlib.suppress(OSError):
-                            os.unlink(path)
+                    with contextlib.suppress(OSError):
+                        os.unlink(path)
                     continue
                 if not snap_entry.name.endswith(".snap"):
                     continue
@@ -4563,6 +4686,10 @@ def main(argv: list[str] | None = None) -> int:
             # Codex calls can outlive a turn as yielded PTY sessions, so never
             # run blind `turn_end()`. Close only open non-detached Bash calls
             # whose own rollout transcript proves they exited.
+            # Missing `agent_id` or explicit JSON `null` (`raw_agent is None`)
+            # denotes a main-agent Stop (matching `hook()`); any present
+            # non-null malformed `agent_id` (empty, NUL, or non-string) fails
+            # closed and never falls back to the main agent.
             if isinstance(payload, dict) and payload.get("session_id") == args.session:
                 raw_agent = payload.get("agent_id")
                 if raw_agent is None or (

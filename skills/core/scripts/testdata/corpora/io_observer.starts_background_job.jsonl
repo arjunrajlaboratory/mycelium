@@ -193,3 +193,10 @@
 {"args": ["Rscript -IB - <<'EOF'\nx <- a & b\nEOF"], "expect": true, "note": "Rscript flag attack: python flag cluster rejected for Rscript"}
 {"args": ["R <<'EOF' -IB\nx <- a & b\nEOF"], "expect": true, "note": "R tail flag attack: python flag cluster in tail rejected for R"}
 {"args": ["Rscript <<'EOF' -IB -\nx <- a & b\nEOF"], "expect": true, "note": "Rscript tail flag attack: python flag cluster in tail rejected for Rscript"}
+{"args": ["python3 -IB - <<'PY' > worker\nprint('sleep 10 &')\nPY\nsh worker"], "expect": true, "note": "PR C codex R1 P1: python heredoc writing worker run by later sh line"}
+{"args": ["python3 <<'PY' -IB - > worker\nprint('sleep 10 &')\nPY\nsh worker"], "expect": true, "note": "PR C codex R1 P1: python tail-flag heredoc writing worker run by later sh line"}
+{"args": ["Rscript - <<'EOF' > worker\ncat('sleep 10 &\\n')\nEOF\nsh worker"], "expect": true, "note": "PR C codex R1 P1: Rscript heredoc writing worker run by later sh line"}
+{"args": ["env -S'sh -s -- '/python3 -IB - <<'PY'\nsleep 10 &\nPY"], "expect": true, "note": "PR C codex R1 P2: env -S option basename masquerading as python3"}
+{"args": ["env X=1 -S'sh -s -- '/python3 -IB - <<'PY'\nsleep 10 &\nPY"], "expect": true, "note": "PR C codex R1 P2: env assignment then -S option masquerading as python3"}
+{"args": ["env -u FOO python3 -IB - <<'PY'\nsleep 10 &\nPY"], "expect": true, "note": "PR C codex R1 P2: option-bearing env wrapper rejected"}
+{"args": ["uv run -S'sh -s -- '/python3 -IB - <<'PY'\nsleep 10 &\nPY"], "expect": true, "note": "PR C codex R1 P2: uv run option basename masquerading as python3"}

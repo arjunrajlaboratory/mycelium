@@ -240,3 +240,86 @@ def test_stop_hook_reconciles_subagent_yielded_call_without_touching_parent_or_s
     (next_obs,) = [r for r in obs_after if r.get("observation_id") == "codex:call_next"]
     assert next_obs["status"] == "no-known-overlap"
     assert next_obs["overlapping"] == []
+
+
+def test_concurrent_parent_and_subagent_stop_processes_do_not_duplicate_observation(
+    tmp_path: Path,
+) -> None:
+    repo, main_transcript, env = _setup_repo(tmp_path)
+    sub1 = "019b9999-cccc-3333-4444-555555555555"
+    sub1_transcript = main_transcript.with_name("rollout-sub1-race.jsonl")
+    sub1_transcript.write_text("")
+
+    _run_hook(repo, main_transcript, env, "mycelium-health.sh",
+              {"hook_event_name": "SessionStart", "source": "startup"})
+    _bash(repo, sub1_transcript, env, "PreToolUse", "call_race_proc", "python3 sub1.py",
+          agent_id=sub1)
+    _append_transcript(
+        sub1_transcript,
+        _item_completed("call_race_proc", thread_id=sub1, exit_code=0),
+    )
+
+    state = repo / ".mycelium"
+    snap = io.snapshot_path(state, "codex", SID, "call_race_proc")
+    stand_in = snap.with_name("call_race_proc.unresolved")
+    # Seed the Step 2 state (`published: False`) as if subagent Stop failed mid-Step-3
+    # and now both subagent Stop and parent Stop race as separate OS processes.
+    stand_in.write_text(
+        json.dumps(
+            {
+                "call": "call_race_proc",
+                "reason": "host-completed",
+                "agent": sub1,
+                "journal": {
+                    "id": "j1",
+                    "pre_seq": 1,
+                    "post_seq": 2,
+                    "expired": True,
+                    "end_reason": "host-completed",
+                },
+                "repo_root": os.path.realpath(repo),
+                "published": False,
+            }
+        )
+    )
+    snap.unlink()
+
+    cmd = [
+        sys.executable,
+        str(HERE / "io_observer.py"),
+        "turn-end",
+        "--state-dir",
+        str(state),
+        "--host",
+        "codex",
+        "--session",
+        SID,
+        "--stop-payload-stdin",
+    ]
+    sub_payload = json.dumps(
+        {"session_id": SID, "agent_id": sub1, "transcript_path": str(sub1_transcript)}
+    )
+    parent_payload = json.dumps(
+        {"session_id": SID, "transcript_path": str(main_transcript)}
+    )
+
+    # Launch both Stop processes simultaneously to exercise real cross-process flock.
+    p_sub = subprocess.Popen(
+        cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, env=env,
+    )
+    p_parent = subprocess.Popen(
+        cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, env=env,
+    )
+    _, err_sub = p_sub.communicate(sub_payload, timeout=30)
+    _, err_parent = p_parent.communicate(parent_payload, timeout=30)
+    assert p_sub.returncode == 0, err_sub
+    assert p_parent.returncode == 0, err_parent
+
+    obs_records = io._read_lines(io.observations_path(state, "codex", SID))
+    assert len(obs_records) == 1
+    assert obs_records[0]["observation_id"] == "codex:call_race_proc"
+    assert obs_records[0]["agent_id"] == sub1
+    assert json.loads(stand_in.read_text())["published"] is True
+    assert not io._open_marker_path(state, "codex", SID, "call_race_proc").exists()
