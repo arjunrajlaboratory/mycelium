@@ -736,6 +736,15 @@ def transcript_records(path):
         if record.get("source") == "SYSTEM_SDK" and record.get("type") in INJECTED_RECORD_TYPES:
             retained["delivered_reminders"] = re.findall(
                 r"\[Mycelium reminder ([A-Za-z0-9-]+)\]", str(record.get("content", "")))
+        # Persistent context delivery (guidance, turn["context"], unresolved_commands):
+        # ONLY host-authenticated SYSTEM_SDK SYSTEM_MESSAGE with status DONE and string content
+        # stays in prompt history across invocations. Older hosts recording EPHEMERAL_MESSAGE
+        # drop the injection after one model call and must keep receiving context every time;
+        # model, user, tool, non-DONE, or malformed records never suppress delivery.
+        if (record.get("source") == "SYSTEM_SDK" and record.get("type") == "SYSTEM_MESSAGE"
+                and record.get("status") == "DONE" and isinstance(record.get("content"), str)):
+            retained["delivered_context"] = re.findall(
+                r"\[Mycelium context ([A-Za-z0-9_:-]+)\]", record["content"])
         if record.get("type") == "CHECKPOINT" and record.get("status") == "DONE":
             if "compaction" in str(record.get("content", ""))[:300].lower():
                 retained["compaction"] = True
@@ -991,7 +1000,9 @@ def read_state(path, cid):
                 not isinstance(turn.get("uncertain"), bool) or
                 ("active_recall_step" in turn and turn["active_recall_step"] is not None and not integer(turn["active_recall_step"])) or
                 ("active_recall_err_step" in turn and turn["active_recall_err_step"] is not None and not integer(turn["active_recall_err_step"])) or
-                ("active_recall_pass_step" in turn and turn["active_recall_pass_step"] is not None and not integer(turn["active_recall_pass_step"]))):
+                ("active_recall_pass_step" in turn and turn["active_recall_pass_step"] is not None and not integer(turn["active_recall_pass_step"])) or
+                ("lint_steps" in turn and (not isinstance(turn["lint_steps"], dict) or
+                 any(not isinstance(k, str) or not integer(v) for k, v in turn["lint_steps"].items())))):
             raise ValueError("Invalid native work-cycle state")
         pending = turn.get("pending_commands", {})
         reminders = turn.setdefault("reminders", {})
@@ -1458,7 +1469,7 @@ def _dispatch(event, payload, plugin_root, host):
         candidates = [n for n in observed_turns + [int(k) for k in prior["turns"]] if n <= boundary]
         if candidates:
             stop_receipt_path(root, f"{cid}-turn-{max(candidates)}")
-    injected, reasons = [], []
+    injected, emitted_context_tokens, reasons = [], [], []
     # (root, session id, notice token, root label): lint Stop summaries, run after every root is saved
     stop_lint = []
     for root in roots:
@@ -1535,6 +1546,7 @@ def _dispatch(event, payload, plugin_root, host):
                         turn["uncertain"] = False
                         turn.pop("uncertain_cause", None)
                     turn["context"] = []
+                    turn.pop("lint_steps", None)
                     save()
                     continue
                 mark_uncertain(turn, "Stop finalization: an earlier Stop check ended before "
@@ -1793,14 +1805,24 @@ def _dispatch(event, payload, plugin_root, host):
                                           lambda _m: f"MYCELIUM AUTO-LINT (scilintr — {label}: ",
                                           advisory, flags=re.MULTILINE)
                     changed = False
+                    lint_steps = turn.get("lint_steps")
                     if prefixes:
                         filtered = [c for c in turn["context"] if not c.startswith(prefixes)]
                         if len(filtered) != len(turn["context"]):
                             turn["context"] = filtered
                             changed = True
+                        if lint_steps:
+                            for old_key in [k for k in lint_steps if k in prefixes]:
+                                del lint_steps[old_key]
+                                changed = True
                     if advisory and advisory not in turn["context"]:
                         turn["context"].append(advisory)
                         changed = True
+                    if advisory:
+                        lint_key = next((p for p in prefixes if advisory.startswith(p)), advisory.splitlines()[0])
+                        if (turn.get("lint_steps") or {}).get(lint_key) != step_index:
+                            turn.setdefault("lint_steps", {})[lint_key] = step_index
+                            changed = True
                     if changed:
                         save()
                 except Exception as exc:
@@ -2247,8 +2269,8 @@ def _dispatch(event, payload, plugin_root, host):
                     for r in records
                     if r.get("compaction") and int(r["step_index"]) <= boundary
                 ]
+                latest_compact = max(compaction_steps) if compaction_steps else -1
                 if compaction_steps:
-                    latest_compact = max(compaction_steps)
                     prev_compact = state.get("last_compaction_step")
                     if prev_compact is None or latest_compact > int(prev_compact):
                         state["last_compaction_step"] = latest_compact
@@ -2352,38 +2374,88 @@ def _dispatch(event, payload, plugin_root, host):
                     except Exception:
                         pass
                 save()  # Persist acknowledgement, active recall, and any singleton migration.
+                state_compact = state.get("last_compaction_step")
+                if state_compact is not None and int(state_compact) <= boundary:
+                    latest_compact = max(latest_compact, int(state_compact))
+                compact_epoch = latest_compact if latest_compact >= 0 else 0
+                delivered_ctx = {
+                    token
+                    for record in records
+                    if user_step <= int(record["step_index"]) <= boundary
+                    and int(record["step_index"]) > latest_compact
+                    for token in record.get("delivered_context", [])
+                }
+                rtag = hashlib.sha256(os.fsencode(str(root))).hexdigest()[:8]
+                base_token = f"{cid}-r{rtag}-t{user_step}-c{compact_epoch}-base"
                 label = profile(host)["label"]
                 guidance = (f"MYCELIUM — {label}. Project: {root}. Read {root}/MYCELIUM.md "
                             f"for this project's scientific conventions. Use the current {label} model and native "
                             "tools; do not launch Claude Code, Codex, or Gemini CLI as a substitute. "
                             f"Private handoff: {root}/.mycelium/run/{host}/{session_id}/last-session.md.")
                 notices = state.get("stop_notices") or {}
-                injected.append(guidance + "\n" + "\n".join(turn["context"]) +
-                                "".join("\n" + notices[token]
-                                        for token in sorted(notices, key=stop_notice_turn)) +
-                                ("\nMycelium could not start lifecycle tracking for this work cycle: " +
-                                 one_line(turn["uncertain_cause"]) + " Correct the cause, then start a new "
-                                 "explicit request."
-                                 if turn.get("actions", {}).get("startup") == "running" and
-                                 turn.get("uncertain_cause", "").startswith("startup: ") else
-                                 "\nMycelium capture failed and this work cycle cannot be finalized: " +
-                                 one_line(turn["last_hook_error"]) + " Inspect retained native-state.json; start a new "
-                                 "explicit request after correcting the cause."
-                                 if turn.get("last_hook_error") else
-                                 "\nMycelium cannot finalize this work cycle: " +
-                                 one_line(turn["uncertain_cause"]) + " Inspect retained native-state.json."
-                                 if turn.get("uncertain") and turn.get("uncertain_cause") else "") +
-                                ("\n" + "\n".join(turn["reminders"].values()) if turn["reminders"] else "") +
-                                ("\nMycelium is waiting for terminal native evidence for command steps " +
-                                 ", ".join(turn["pending_commands"]) + ". Output provenance is not finalized."
-                                 if turn["pending_commands"] else "") +
-                                ("\nMycelium is waiting for the " + label + " to finish command steps " +
-                                 ", ".join(turn["app_pending"]) + ". Output provenance is not finalized."
-                                 if turn.get("app_pending") else "") +
-                                ("\nMycelium cannot verify where or how command steps " +
-                                 ", ".join(turn["unresolved_commands"]) + " ran in the " + label + ". Their "
-                                 "output provenance is unrecorded and will be logged as unverified when this work cycle ends."
-                                 if turn.get("unresolved_commands") else ""))
+                parts = []
+                seen_ctx_tokens = set()
+                if base_token not in delivered_ctx:
+                    emitted_context_tokens.append(base_token)
+                    parts.append(guidance)
+                lint_steps = turn.get("lint_steps") or {}
+                for item in turn["context"]:
+                    if not item or not item.strip():
+                        continue
+                    lint_rev = next((lint_steps[p] for p in lint_steps if item.startswith(p)), None)
+                    hash_input = f"lint-step:{lint_rev}\n{item}" if lint_rev is not None else item
+                    item_hash = hashlib.sha256(hash_input.encode("utf-8")).hexdigest()[:12]
+                    ctx_token = f"{cid}-r{rtag}-t{user_step}-c{compact_epoch}-ctx-{item_hash}"
+                    if ctx_token not in delivered_ctx and ctx_token not in seen_ctx_tokens:
+                        seen_ctx_tokens.add(ctx_token)
+                        emitted_context_tokens.append(ctx_token)
+                        parts.append(item)
+                for token in sorted(notices, key=stop_notice_turn):
+                    parts.append(notices[token])
+                if (turn.get("actions", {}).get("startup") == "running" and
+                        turn.get("uncertain_cause", "").startswith("startup: ")):
+                    parts.append(
+                        "Mycelium could not start lifecycle tracking for this work cycle: "
+                        + one_line(turn["uncertain_cause"])
+                        + " Correct the cause, then start a new explicit request."
+                    )
+                elif turn.get("last_hook_error"):
+                    parts.append(
+                        "Mycelium capture failed and this work cycle cannot be finalized: "
+                        + one_line(turn["last_hook_error"])
+                        + " Inspect retained native-state.json; start a new explicit request after correcting the cause."
+                    )
+                elif turn.get("uncertain") and turn.get("uncertain_cause"):
+                    parts.append(
+                        "Mycelium cannot finalize this work cycle: "
+                        + one_line(turn["uncertain_cause"])
+                        + " Inspect retained native-state.json."
+                    )
+                if turn["reminders"]:
+                    parts.extend(turn["reminders"].values())
+                if turn["pending_commands"]:
+                    parts.append(
+                        "Mycelium is waiting for terminal native evidence for command steps "
+                        + ", ".join(turn["pending_commands"]) + ". Output provenance is not finalized."
+                    )
+                if turn.get("app_pending"):
+                    parts.append(
+                        "Mycelium is waiting for the " + label + " to finish command steps "
+                        + ", ".join(turn["app_pending"]) + ". Output provenance is not finalized."
+                    )
+                if turn.get("unresolved_commands"):
+                    unres_key = ",".join(sorted(turn["unresolved_commands"]))
+                    unres_hash = hashlib.sha256(unres_key.encode("utf-8")).hexdigest()[:12]
+                    unres_token = f"{cid}-r{rtag}-t{user_step}-c{compact_epoch}-unres-{unres_hash}"
+                    if unres_token not in delivered_ctx:
+                        emitted_context_tokens.append(unres_token)
+                        parts.append(
+                            "Mycelium cannot verify where or how command steps "
+                            + ", ".join(turn["unresolved_commands"]) + " ran in the " + label
+                            + ". Their output provenance is unrecorded and will be logged as unverified when this work cycle ends."
+                        )
+                if parts:
+                    injected.append("\n".join(parts))
             elif event == "PostToolUse" and app:
                 hooks = []
                 if app_kind == "read":
@@ -2606,6 +2678,7 @@ def _dispatch(event, payload, plugin_root, host):
                 else:
                     turn["status"] = "accepted"
                     turn["context"] = []
+                    turn.pop("lint_steps", None)
                 if turn["status"] in ("accepted", "incomplete"):
                     # The work cycle ends here (a retried block does not end it). Its outcome
                     # is saved before any telemetry runs.
@@ -2614,7 +2687,11 @@ def _dispatch(event, payload, plugin_root, host):
                 save()
     run_stop_lint_summaries(stop_lint, app_stop_deadline, cid)
     if event == "PreInvocation" and injected:
-        return {"injectSteps": [{"ephemeralMessage": "\n\n".join(injected)}]}
+        body = "\n\n".join(injected)
+        if emitted_context_tokens:
+            header = " ".join(f"[Mycelium context {tok}]" for tok in emitted_context_tokens)
+            body = f"{header}\n{body}"
+        return {"injectSteps": [{"ephemeralMessage": body}]}
     if event == "Stop" and reasons:
         return {"decision": "continue", "reason": "\n\n".join(reasons)}
     return {}
