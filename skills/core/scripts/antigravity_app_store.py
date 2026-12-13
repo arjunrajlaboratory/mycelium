@@ -525,17 +525,20 @@ def unposted_command_states(cid, steps, *, root=None, deadline=None):
 
     ``not_done_map`` is {step: NotDone} for rows the host definitely reported as not done with
     supported command arguments (read from one snapshot of the store). ``active_steps`` is the
-    set of requested steps that may still be running: rows in PENDING_STATUSES (RUNNING), or
-    steps whose status could not be checked because the store was unavailable, the deadline
-    expired, or the step/byte/duplicate bounds were hit.
+    set of requested steps not proven to have reached a terminal state: every requested step
+    starts in ``active_steps`` and is removed only when its row is read cleanly and proves
+    either DONE or a terminal (non-in-progress) NotDone for this exact conversation, step, and
+    built-in ``run_command``. Missing rows, RUNNING/in-progress rows, undecodable/Unverified
+    rows, duplicate/oversized rows, steps past bounds, deadline expiry, and store errors all
+    stay in ``active_steps`` (fail closed).
     """
     all_steps = sorted({s for s in steps if isinstance(s, int) and not isinstance(s, bool) and s >= 0})
     if not all_steps:
         return {}, set()
+    active = set(all_steps)
     kept = all_steps[:MAX_EXACT_STEPS]
-    unchecked = set(all_steps[MAX_EXACT_STEPS:])
     if deadline is not None and time.monotonic() >= deadline:
-        return {}, set(all_steps)
+        return {}, active
 
     def read(connection):
         if deadline is not None:
@@ -543,24 +546,20 @@ def unposted_command_states(cid, steps, *, root=None, deadline=None):
         # Count and size each index first, reading no payload: a duplicated index is rejected
         # unread, and the batch stops before its payloads pass the byte bound.
         sizes = {}
-        over_bound = set()
         for idx, copies, size in connection.execute(
                 "SELECT idx, count(*), max(length(step_payload)) FROM steps "
                 f"WHERE idx IN ({', '.join('?' * len(kept))}) GROUP BY idx", kept):
             if copies == 1 and isinstance(size, int) and size <= MAX_PAYLOAD:
                 sizes[idx] = size
-            else:
-                over_bound.add(idx)
         chosen, total = [], 0
-        for index, step in enumerate(kept):
+        for step in kept:
             if step in sizes:
                 if total + sizes[step] > MAX_UNPOSTED_BYTES:
-                    over_bound.update(s for s in kept[index:] if s in sizes)
                     break
                 total += sizes[step]
                 chosen.append(step)
         if not chosen:
-            return {}, over_bound
+            return {}
         rows = {}
         cursor = connection.execute(
             "SELECT idx, step_type, status, step_format, length(step_payload), "
@@ -568,27 +567,28 @@ def unposted_command_states(cid, steps, *, root=None, deadline=None):
             f"WHERE idx IN ({', '.join('?' * len(chosen))}) LIMIT ?", (MAX_PAYLOAD, *chosen, len(chosen)))
         for row in cursor:  # one row per chosen index: a private snapshot cannot change between queries
             rows.setdefault(row[0], []).append(row[1:])
-        return rows, over_bound
+        return rows
 
     try:
-        rows, over_bound = _session(cid, read, root, deadline)
+        rows = _session(cid, read, root, deadline)
     except Unverified:
-        return {}, set(all_steps)
-    active = unchecked | over_bound
+        return {}, active
     found = {}
-    ordered = sorted(rows)
-    for index, step in enumerate(ordered):
+    for step in sorted(rows):
         if deadline is not None and time.monotonic() > deadline:
-            active.update(ordered[index:])
             break
         try:
             status, payload = _checked_row(rows[step])
-            _decode_tool(cid, step, status, payload, {"run_command"}, RUN_COMMAND_TYPE)
+            result = _decode_tool(cid, step, status, payload, {"run_command"}, RUN_COMMAND_TYPE)[3]
+            if not _flag(result, 2) and not _flag(result, 8):
+                active.discard(step)
         except Pending:
-            active.add(step)
+            pass
         except NotDone as not_done:
             if command_args_supported(not_done.call_args):
                 found[step] = not_done
+            if not_done.status not in IN_PROGRESS_STATUSES:
+                active.discard(step)
         except Unverified:
             pass
     return found, active

@@ -464,6 +464,28 @@ def test_command_cwd_with_embedded_nul_is_rejected(home):
         db.close()
 
 
+def test_unposted_command_states_fails_closed_unless_proven_terminal(home):
+    """Only rows proven DONE or terminal NotDone (e.g. CANCELED/ERROR) leave `active`;
+    missing, RUNNING, WAITING, and partial/undecodable rows stay active."""
+    home, repo = home
+    db = Store(home)
+    try:
+        db.put(5, command_payload(str(repo), step=5))  # DONE -> inactive
+        db.put(6, command_payload(str(repo), step=6, status=6, completed=False, typed=False, block=False))  # CANCELED -> inactive
+        db.put(7, command_payload(str(repo), step=7, status=7, completed=False, typed=False, block=False))  # ERROR -> inactive
+        db.put(8, command_payload(str(repo), step=8, status=2, completed=False, typed=False, block=False))  # RUNNING -> active
+        db.put(9, command_payload(str(repo), step=9, status=9, completed=False, typed=False, block=False))  # WAITING -> active + not_done
+        db.put(10, b"\x08\x84\x01", status=2)  # partial/undecodable -> active
+        # step 11: missing row -> active
+        db.put(12, command_payload(str(repo), step=12, timed_out=True))  # DONE + timed_out -> active
+        db.put(13, command_payload(str(repo), step=13, unknown=True))  # DONE + unknown_exit -> active
+        found, active = store.unposted_command_states(CID, [5, 6, 7, 8, 9, 10, 11, 12, 13])
+        assert set(found) == {6, 7, 9}
+        assert active == {8, 9, 10, 11, 12, 13}
+    finally:
+        db.close()
+
+
 # ---- Rejected evidence stays unresolved, never reaches lineage -----------------------------------
 
 def assert_unresolved(repo, calls, step="5"):

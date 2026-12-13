@@ -47,8 +47,8 @@ prompt. Each run writes `~/.gemini/antigravity-cli/cli.log`, kept afterwards as
 `~/.gemini/antigravity-cli/log/cli-<timestamp>.log`; it records hook loading
 and every hook failure, which the event stream does not show.
 
-Keep `--sandbox`: commands are credited only from a sandboxed step record.
-Never pass `--dangerously-skip-permissions`. Print mode never prompts. In
+Keep `--sandbox`: commands without explicit `BypassSandbox: true` are credited
+only from a sandboxed step record. Never pass `--dangerously-skip-permissions`. Print mode never prompts. In
 its default `auto` mode nothing needs approval; under `--mode accept-edits`
 a tool call that needs approval is refused, the turn ends, and the run still
 exits 0 (see [Approvals](#approvals)). Read the stream for refused calls
