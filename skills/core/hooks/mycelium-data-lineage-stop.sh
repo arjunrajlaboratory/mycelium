@@ -162,7 +162,7 @@ mycelium__write_access_note() {
   rm -f "$note_file" 2>/dev/null || return 0
   [[ "$EXIT_CODE" -eq 0 ]] || return 0
   grep -Eqi '\.(csv|tsv|csv\.gz|tsv\.gz|parquet|h5ad)"' "$OUT_FILE" 2>/dev/null || return 0
-  grep -Eq '"observed_change": "(created|modified)"' "$OUT_FILE" 2>/dev/null || return 0
+  grep -Eq '"observed_change":[[:space:]]*"(created|modified)"' "$OUT_FILE" 2>/dev/null || return 0
   since=$(head -1 "$STATE_DIR/session-start-ts.tmp" 2>/dev/null) || since=""
   [[ "$since" =~ ^[0-9]+$ ]] || since=""
   if [[ -n "${MYCELIUM_SHARED_STATE_DIR:-}" && -d "$MYCELIUM_SHARED_STATE_DIR" ]]; then
@@ -189,7 +189,7 @@ mycelium__write_declared_note() {
   # A regular file only: never read it here (a FIFO would stall Stop); the
   # helper reads it under its own deadline.
   [[ -f "$REPO_ROOT/.living/workflow.json" && ! -L "$REPO_ROOT/.living/workflow.json" ]] || return 0
-  grep -Eq '"(created|modified|rewritten)": \[$' "$OUT_FILE" 2>/dev/null || return 0
+  grep -Eq '"(created|modified|rewritten)":[[:space:]]*\[([^]]|$)' "$OUT_FILE" 2>/dev/null || return 0
   if [[ -n "${MYCELIUM_SHARED_STATE_DIR:-}" && -d "$MYCELIUM_SHARED_STATE_DIR" ]]; then
     seen=(--seen "$MYCELIUM_SHARED_STATE_DIR/declared-note-seen.tsv")
   fi
