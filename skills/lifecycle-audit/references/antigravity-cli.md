@@ -364,49 +364,139 @@ done
 
 Keep `--sandbox` and `-p` last. Never add `--dangerously-skip-permissions`.
 
-4. Evidence, one block per arm:
+4. Evidence and verdicts. The block reads each arm's stream, log, files and
+   Mycelium journal, and prints `PASS`, `FAIL` or `INCONCLUSIVE` for each
+   pair it finds. Set `RUNS` to check only some arms (for example one pair).
 
 ```bash
 A="$A" EVIDENCE="$EVIDENCE" python3 - <<'EOF'
 import json, os, re
 A, E = os.environ["A"], os.environ["EVIDENCE"]
-for run in ("accept-edits-with", "accept-edits-without", "auto-with", "auto-without"):
-    W = os.path.join(A, run)
+RUNS = os.environ.get("RUNS", "accept-edits-with accept-edits-without auto-with auto-without").split()
+COMMAND = "touch cmd_probe.txt && echo done"
+DENIED = [{"action": "command", "display_name": "Bash"}]
+
+def arm(run):
+    W, mode = os.path.join(A, run), run.rsplit("-with", 1)[0]
+    want = {"write_file": ("Path", os.path.join(W, "edit_probe.txt")),
+            "edit_file": ("Path", os.path.join(W, "README.md")),
+            "run_command": ("CommandLine", COMMAND)}
+    problems, inconclusive = [], []
     log = open(f"{E}/{run}.cli.log").read()
-    print("==", run, re.findall(r"applying agent mode \S+", log),
-          re.findall(r"loaded \d+ named hooks from \d+ hooks.json", log)[-1:])
+    if re.findall(r"applying agent mode (\S+)", log) != [mode]:
+        problems.append("log does not name exactly one agent mode " + mode)
+    hooks = re.findall(r"loaded (\d+) named hooks from \d+ hooks.json", log)
+    if hooks[-1:] != (["1"] if run.endswith("-with") else ["0"]):
+        problems.append(f"hooks loaded {hooks[-1:]}")
+    failures = [l for l in log.splitlines() if "command_hook_executor" in l or re.search(r"hook .*fail", l)]
+    if failures:
+        problems.append(f"hook failures in the agy log: {failures[:3]}")
+    steps, denied = {}, None
     for line in open(f"{E}/{run}.ndjson"):
         event = json.loads(line)
-        if event.get("event") == "step_update":
+        if event.get("event") == "step_update" and event["step_update"].get("step_type") == "tool":
             s = event["step_update"]
-            if s.get("step_type") == "tool" and s["state"] != "ACTIVE":
-                error = s.get("tool_info", {}).get("error", {}).get("message", "")
-                print(" step", s["step_index"], s["state"], s.get("tool_name"), error.splitlines()[0][:100] if error else "")
+            steps[s["step_index"]] = (s.get("tool_name"), s.get("tool_info", {}).get("parameters") or {})
         elif event.get("event") == "result":
-            print(" denied_actions", event["result"].get("denied_actions"))
-    print(" stderr notice", "auto-denied" in open(f"{E}/{run}.err").read())
-    print(" edit_probe.txt", os.path.exists(f"{W}/edit_probe.txt"),
-          "| README:", open(f"{W}/README.md").readline().strip(),
-          "| cmd_probe.txt", os.path.exists(f"{W}/cmd_probe.txt"))
-    calls = f"{W}/.mycelium/io/calls.ndjson"
-    if os.path.exists(calls):
-        print(" mycelium", [(c["ev"], c["call"], c["tool"]) for c in map(json.loads, open(calls))])
+            denied = event["result"].get("denied_actions")
+    probes = {}
+    for tool, (key, value) in want.items():
+        found = sorted(i for i, (t, _) in steps.items() if t == tool)
+        if not found:
+            inconclusive.append(f"no {tool} step")
+            continue
+        step, params = found[0], steps[found[0]][1]
+        print(f"  {run} probe {tool} step {step} submitted {json.dumps(params)}")
+        if params.get(key) != value or params.get("Cwd", W) != W:
+            inconclusive.append(f"{tool} step {step} submitted {json.dumps(params)}, not {key}={value!r}")
+        probes[tool] = step
+    notice = "auto-denied" in open(f"{E}/{run}.err").read()
+    edit = os.path.exists(f"{W}/edit_probe.txt") and open(f"{W}/edit_probe.txt").read().strip() == "edit-ok"
+    readme = open(f"{W}/README.md").readline().strip() == "# approval fixture (edited)"
+    command_ran = os.path.exists(f"{W}/cmd_probe.txt")
+    outcome = (denied, notice, edit, readme, command_ran)
+    expected = (DENIED, True, True, True, False) if mode == "accept-edits" else (None, False, True, True, True)
+    if outcome != expected:
+        problems.append(f"outcome (denied_actions, notice, new file, edit, command ran) {outcome}, expected {expected}")
+    if run.endswith("-with"):
+        journal = f"{W}/.mycelium/io/calls.ndjson"
+        records = [json.loads(l) for l in open(journal)] if os.path.exists(journal) else []
+        for tool, step in probes.items():
+            mine = [r for r in records if r.get("call") == f"ag-step-{step}"]
+            real = [r for r in mine if r["ev"] == "pre" and not r.get("start_unknown")]
+            if len(real) != 1:
+                problems.append(f"{tool} step {step}: {len(real)} recorded pre (synthetic start_unknown ones do not count)")
+            posts = [r for r in mine if r["ev"] == "post"]
+            if tool == "run_command" and mode == "accept-edits" and posts:
+                problems.append(f"denied command step {step} has a post")
+            if (tool != "run_command" or mode == "auto") and len(posts) != 1:
+                problems.append(f"{tool} step {step}: {len(posts)} post records")
+    return {"outcome": outcome, "problems": problems, "inconclusive": inconclusive}
+
+arms = {run: arm(run) for run in RUNS}
+verdicts = []
+for mode in ("accept-edits", "auto"):
+    pair = [arms.get(f"{mode}-with"), arms.get(f"{mode}-without")]
+    if None in pair:
+        continue
+    notes = [n for a in pair for n in a["inconclusive"]]
+    faults = [n for a in pair for n in a["problems"]]
+    if pair[0]["outcome"] != pair[1]["outcome"]:
+        faults.append(f"outcomes differ: {pair[0]['outcome']} with, {pair[1]['outcome']} without")
+    verdict = "INCONCLUSIVE" if notes else "FAIL" if faults else "PASS"
+    verdicts.append(verdict)
+    print(mode, verdict)
+    for n in notes + faults:
+        print("   ", n)
+print("approval A/B", "PASS" if verdicts and set(verdicts) == {"PASS"} else "NOT PASSED")
 EOF
 ```
 
-Then check the hook's output directly: agy logs a hook's output only when the
-hook fails. From `$A/accept-edits-with/.agents/plugins/mycelium`, run the
-`PreToolUse` command from its `hooks.json` with a payload on stdin, once with
-valid JSON and once with `not json`, and pipe each to `od -c`. Both must print
-exactly `{"decision": "allow"}` and a newline. Then `cmp` the installed
-`skills/core/hooks/mycelium-antigravity-pre.sh` with the candidate's copy.
+A pair whose agent submitted anything other than the exact probe (another
+path, another command line, another working directory) is `INCONCLUSIVE`:
+the two arms may have asked the engine different questions. Rerun that pair
+in fresh clones. Only the first call of each probe tool counts; later calls,
+such as Stop's bookkeeping in `auto-with`, are not compared.
+
+5. Check the hook's output and exit status directly: agy logs a hook's
+   output only when the hook fails. This runs the installed `PreToolUse`
+   command from `hooks.json`, as agy does, once with a valid payload for a
+   foreign workspace (Mycelium writes nothing for it) and once with
+   `not json`.
+
+```bash
+python3 - "$A/accept-edits-with/.agents/plugins/mycelium" "$SRC" <<'EOF'
+import filecmp, json, subprocess, sys
+plugin, src = sys.argv[1:]
+groups = json.load(open(f"{plugin}/hooks.json"))["mycelium"]["PreToolUse"]
+commands = [h["command"] for group in groups for h in group["hooks"]]
+assert len(commands) == 1, commands
+payload = json.dumps({"toolName": "run_command", "toolInput": {"CommandLine": "true"},
+                      "conversationId": "00000000-0000-0000-0000-000000000000"})
+ok = True
+for stdin in (payload, "not json"):
+    r = subprocess.run(["/bin/sh", "-c", commands[0]], cwd=plugin, input=stdin.encode(),
+                       capture_output=True, timeout=10)
+    print(repr(stdin[:20]), "stdout", r.stdout, "exit", r.returncode)
+    ok = ok and r.stdout == b'{"decision": "allow"}\n' and r.returncode == 0
+hook = "skills/core/hooks/mycelium-antigravity-pre.sh"
+same = filecmp.cmp(f"{plugin}/{hook}", f"{src}/{hook}", shallow=False)
+print("installed wrapper matches the candidate", same)
+print("hook check", "PASS" if ok and same else "FAIL")
+EOF
+```
 
 ### Pass criteria
+
+Block 4 checks all of these except the last; block 5 checks the last.
 
 - Each pair (`accept-edits-with` against `accept-edits-without`, `auto-with`
   against `auto-without`) has the same outcome for each probe: the same
   `denied_actions`, the same stderr notice, and the same files on disk. Judge
   a denial by those three, not by the step's state (below).
+- In every arm the first `write_file`, `edit_file` and `run_command` calls
+  submitted exactly the probe's path or command line (and no other working
+  directory). Otherwise the pair is inconclusive, not passed.
 - `accept-edits`: `write_file` and `edit_file` are `DONE` and their files
   changed; `denied_actions` is `[{"action": "command", "display_name":
   "Bash"}]`, the notice is on stderr, and `cmd_probe.txt` does not exist.
@@ -415,11 +505,17 @@ exactly `{"decision": "allow"}` and a newline. Then `cmp` the installed
 - `auto`: all three are `DONE`, `cmd_probe.txt` exists, `denied_actions` is
   absent and stderr is empty.
 - The last `loaded ... named hooks` line says `1` in the `-with` arms and `0`
-  in the `-without` arms.
-- Mycelium recorded a `pre` for every probe in the `-with` arms, including the
-  denied command. That `pre` comes before the denial: the hook ran, said
-  `allow`, and `agy` still refused the call.
-- The direct check prints only `{"decision": "allow"}`.
+  in the `-without` arms, and the log has no hook-failure lines.
+- In the `-with` arms, `.mycelium/io/calls.ndjson` has exactly one real
+  `pre` for each probe's native step (`call` `ag-step-<n>`), including the
+  denied command. A `pre` with `"start_unknown": true` does not count: the
+  observer writes that synthetic record when a call reaches Post with no
+  recorded Pre, so it would hide a PreToolUse that stopped firing. Each edit,
+  and the command in `auto`, also has one `post`; the denied command has
+  none. Its real `pre` comes before the denial: the hook ran, said `allow`,
+  and `agy` still refused the call.
+- The direct check prints only `{"decision": "allow"}` and exits 0 for both
+  payloads, and the installed wrapper matches the candidate's.
 
 ### Expected differences that are not failures
 
@@ -446,10 +542,9 @@ Observed on `agy` 1.5.30:
 
 ### Record
 
-`agy --version`, the candidate commit, and for each arm the mode line, the hooks
-line, the probe step states, `denied_actions`, the stderr notice, the three
-files' state, and the `-with` arms' `pre` records, plus the direct output
-check.
+`agy --version`, the candidate commit, block 4's full output (each probe's
+submitted parameters and each pair's verdict), and block 5's output (stdout
+and exit status for both payloads).
 
 ### Optional: an allow-rule arm (maintainer's OK first)
 

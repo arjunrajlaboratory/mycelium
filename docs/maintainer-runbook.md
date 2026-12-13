@@ -592,9 +592,12 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
   each with the candidate installed and with a hook-less workspace plugin
   named `mycelium` in its place. The shadow is needed because a global
   `~/.gemini/config/plugins/mycelium` would otherwise run in the control.
-  Outcomes must match pairwise. Mycelium's PreToolUse fires before `agy`'s
-  permission check (the denied command has a `pre` record and no `post`), so
-  the run shows that its `allow` grants nothing. It covers `agy`'s permission
+  Outcomes must match pairwise, and so must the submitted calls: a pair
+  whose agent rewrote a probe is inconclusive. Mycelium's PreToolUse fires
+  before `agy`'s permission check (the denied command has a `pre` record and
+  no `post`), so the run shows that its `allow` grants nothing. Count only
+  real `pre` records: the observer writes a synthetic one with
+  `start_unknown` when a call reaches Post without a Pre. It covers `agy`'s permission
   engine, not the App's approval UI. Judge a denial by `denied_actions`, the
   stderr notice and the missing side effect: on 1.5.30 a denied step's last
   `step_update` once said `DONE` (the store said cancelled) in the control.
