@@ -32,7 +32,7 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Optional
 
 if TYPE_CHECKING:
     from claim_ledger import Claim, ClaimLedger
@@ -1822,7 +1822,7 @@ def _parse_unittest_counts(
 
 
 _FileIdentity = tuple[int, int, int, int, int]
-_ArtifactSnapshot = tuple[str, str | None, _FileIdentity | None]
+_ArtifactSnapshot = tuple[str, Optional[str], Optional[_FileIdentity]]
 
 
 def _resolve_repo_relative_ledger_path(
