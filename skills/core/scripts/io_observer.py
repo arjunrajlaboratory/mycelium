@@ -2351,6 +2351,11 @@ def post(
         }
     if own is not None and own.background:
         background = True
+    has_unresolved_stand_in = False
+    if _io_dir_chain_safe(state_dir / "io", snap_file.parent):
+        stand_in = snap_file.with_name(snap_file.name[: -len(".snap")] + ".unresolved")
+        with contextlib.suppress(OSError):
+            has_unresolved_stand_in = stat.S_ISREG(os.lstat(stand_in).st_mode)
     confirmed_expired = (
         (
             own is not None
@@ -2359,6 +2364,7 @@ def post(
             and own.end_reason in CONFIRMED_EXPIRE_REASONS
         )
         or journal_meta.get("was_confirmed_expired") is True
+        or has_unresolved_stand_in
     )
     if confirmed_expired:
         # The journal already closed this call at an earlier Stop; a late Post
@@ -3621,10 +3627,12 @@ def _is_safe_simple_command(raw_stmt: str) -> bool:
         assign = _WAIT_PREFIX_ASSIGN_START_RX.match(raw_stmt, pos)
         if assign is None:
             break
-        after = _scan_safe_word(
-            raw_stmt, assign.end(), allow_empty=True, allow_leading_eq=True
-        )
+        rhs_start = assign.end()
+        after = _scan_safe_word(raw_stmt, rhs_start, allow_empty=True, allow_leading_eq=False)
         if after is None:
+            return False
+        rhs = raw_stmt[rhs_start:after]
+        if rhs.startswith(("=", "~")) or _launches_job(rhs):
             return False
         pos = skip_ws(after)
     if pos >= length:
@@ -3665,7 +3673,8 @@ def _is_safe_simple_command(raw_stmt: str) -> bool:
         after = _scan_safe_word(raw_stmt, arg_start)
         if after is None:
             return False
-        if _arg_looks_like_shell_or_launcher(raw_stmt[arg_start:after]):
+        arg_token = raw_stmt[arg_start:after]
+        if _arg_looks_like_shell_or_launcher(arg_token) or _launches_job(arg_token):
             return False
         pos = skip_ws(after)
     return True
@@ -3739,7 +3748,10 @@ def _all_ampersands_waited(reading: ShellReading) -> bool:
                 saw_final_wait = True
             continue
         if idx < first_bg_idx and not is_bg and _WAIT_LEADING_ASSIGN_RX.fullmatch(raw_stmt):
-            continue
+            _, _, rhs = raw_stmt.partition("=")
+            if not rhs.startswith(("=", "~")) and not _launches_job(rhs):
+                continue
+            return False
         if not _is_safe_simple_command(raw_stmt):
             return False
     return saw_final_wait

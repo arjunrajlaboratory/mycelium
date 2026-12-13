@@ -956,6 +956,10 @@ def test_background_detector_allows_synchronous_bare_wait(command: str) -> None:
         "uv run 'bash' -c 'sleep 10 &' & wait",
         "sleep 1 & echo ~no_such_project_user_12345/out; wait",
         "sleep 1 & echo =missingcommand; wait",
+        # Codex CLI review R3: quoted job launch arg, zsh assignment RHS =cmd.
+        'uv run "$SHELL" -c \'sleep 0.4 && touch later &\' & wait',
+        "sleep 1 & X==missingcmd echo ok; wait",
+        "X==missingcmd; sleep 1 & wait",
     ],
 )
 def test_background_detector_fails_closed_on_unsafe_wait_patterns(command: str) -> None:

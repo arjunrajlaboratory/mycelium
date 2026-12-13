@@ -169,3 +169,6 @@
 {"args": ["uv run 'bash' -c 'sleep 10 &' & wait"], "expect": true, "note": "sync wait codex R2 P1: wrapper command passing quoted bash -c as argument"}
 {"args": ["sleep 1 & echo ~no_such_project_user_12345/out; wait"], "expect": true, "note": "sync wait codex R2 P2: zsh unquoted ~user expansion aborts before wait"}
 {"args": ["sleep 1 & echo =missingcommand; wait"], "expect": true, "note": "sync wait codex R2 P2: zsh =cmd expansion aborts before wait"}
+{"args": ["uv run \"$SHELL\" -c 'sleep 0.4 && touch later &' & wait"], "expect": true, "note": "sync wait codex R3 P1: quoted argument embedding background job launch"}
+{"args": ["sleep 1 & X==missingcmd echo ok; wait"], "expect": true, "note": "sync wait codex R3 P2: zsh prefix assignment RHS starting with = aborts before wait"}
+{"args": ["X==missingcmd; sleep 1 & wait"], "expect": true, "note": "sync wait codex R3 P2: zsh leading assignment RHS starting with ="}
