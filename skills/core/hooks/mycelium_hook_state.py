@@ -55,6 +55,7 @@ Output is a sequence of NUL-terminated fields:
     marker STATE PATH TS FORMAT
     owner STATE ID
     reason TEXT           why the next `fail` happened (diagnostic only)
+    unsafe INDEX          precedes `fail INDEX` when state or `.living` failed a safety check
     ok INDEX | fail INDEX | busy INDEX
     end
 
@@ -82,6 +83,10 @@ LOCK_NAMES = {"stop": "mycelium-stop.lock", "session": "mycelium-session.lock"}
 
 class OpFailed(Exception):
     """The op's bash counterpart would have returned nonzero."""
+
+
+class UnsafeState(OpFailed):
+    """State or `.living` failed a safety check (symlink, escape, non-regular)."""
 
 
 class Busy(Exception):
@@ -621,11 +626,11 @@ class State:
         if islink(living_dir):
             if explain:
                 emit("reason", symlink_reason(repo_root, living_dir, "."))
-            raise OpFailed
+            raise UnsafeState
         if isdir(living_dir) and contains_symlink(living_dir):
             if explain:
                 emit("reason", symlink_reason(repo_root, living_dir))
-            raise OpFailed
+            raise UnsafeState
 
         requested = self.requested_state or repo_root + "/.mycelium"
         try:
@@ -658,12 +663,12 @@ class State:
             raise
         self.assign("STATE_DIR", state_dir)
         if not state_dir.startswith(repo_root + "/"):
-            raise OpFailed
+            raise UnsafeState
         self.assign("MYCELIUM_SHARED_STATE_DIR", state_dir)
         if contains_symlink(state_dir):
             if explain:
                 emit("reason", symlink_reason(repo_root, state_dir))
-            raise OpFailed
+            raise UnsafeState
         if mode == "check":
             self.check_shared_writes(repo_root, state_dir, explain)
             for run in (state_dir + "/run", state_dir + "/run/" + self.host):
@@ -671,7 +676,7 @@ class State:
                     if explain:
                         emit("reason", f"{shown_path(os.path.relpath(run, repo_root))} is not a "
                                        "directory, so session tracking is off until it is removed.")
-                    raise OpFailed
+                    raise UnsafeState
             return
         if mode in {"read-only", "bootstrap"}:
             return
@@ -690,9 +695,9 @@ class State:
         try:
             relative = candidate.relative_to(root)
         except ValueError:
-            raise OpFailed from None
+            raise UnsafeState from None
         if not relative.parts:
-            raise OpFailed
+            raise UnsafeState
         # Reject every existing symlink or non-directory component before
         # mkdir, so creation cannot follow a repository-controlled link.
         current = root
@@ -703,13 +708,13 @@ class State:
             except FileNotFoundError:
                 continue
             except OSError:
-                raise OpFailed from None
+                raise UnsafeState from None
             if stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
-                raise OpFailed
+                raise UnsafeState
         try:
             candidate.resolve(strict=False).relative_to(root)
         except (OSError, RuntimeError, ValueError):
-            raise OpFailed from None
+            raise UnsafeState from None
         result = str(candidate).rstrip("\n")
         if not result:
             raise OpFailed
@@ -724,7 +729,7 @@ class State:
                 emit("reason", f"{shown_path(os.path.relpath(managed, repo_root))} is not a regular "
                                "file. Mycelium does not write through it, so session tracking is "
                                "off until it is removed.")
-            raise OpFailed
+            raise UnsafeState
 
         for managed in (state_dir + "/.gitignore", state_dir + "/last-session.md"):
             if (exists(managed) or islink(managed)) and (
@@ -892,12 +897,12 @@ class State:
                 raise OpFailed from None
             else:
                 if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
-                    raise OpFailed
+                    raise UnsafeState
         try:
             candidate = current.resolve(strict=True)
             candidate.relative_to(shared_path)
         except (OSError, RuntimeError, ValueError):
-            raise OpFailed from None
+            raise UnsafeState from None
         run_dir = str(candidate).rstrip("\n")
         if not run_dir:
             raise OpFailed
@@ -1028,6 +1033,10 @@ class State:
                     raise OpFailed
             except Busy:
                 emit("busy", str(index))
+                break
+            except UnsafeState:
+                emit("unsafe", str(index))
+                emit("fail", str(index))
                 break
             except Exception:
                 emit("fail", str(index))
