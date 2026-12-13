@@ -2040,11 +2040,14 @@ sys.stdout.write(value)
 '
 
 MYCELIUM__PY_BASH_EXIT='
-import json, re, sys
+import json, os, re, stat, sys
 try:
-    response = json.load(sys.stdin).get("tool_response")
+    payload = json.load(sys.stdin)
 except Exception:
-    response = None
+    payload = None
+if not isinstance(payload, dict):
+    payload = {}
+response = payload.get("tool_response")
 
 keys = ("exit_code", "exitCode", "return_code", "returncode")
 
@@ -2054,7 +2057,9 @@ def find_structured(value):
             candidate = value.get(key)
             if isinstance(candidate, int) and not isinstance(candidate, bool):
                 return candidate
-        for candidate in value.values():
+        for key, candidate in value.items():
+            if key in ("stdout", "stderr"):
+                continue
             found = find_structured(candidate)
             if found is not None:
                 return found
@@ -2120,9 +2125,197 @@ def find_textual(value):
             return int(match.group(1))
     return None
 
-result = find_structured(response)
-if result is None:
-    result = find_textual(response)
+def find_codex_transcript(data):
+    tid = data.get("tool_use_id")
+    tpath = data.get("transcript_path")
+    if (
+        not isinstance(tid, str)
+        or tid in (".", "..")
+        or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", tid)
+    ):
+        return None, False
+    aid = data.get("agent_id")
+    sid = data.get("session_id")
+    if aid is not None and aid != "":
+        if not isinstance(aid, str):
+            return None, False
+        expected_tid = aid
+    elif isinstance(sid, str) and sid:
+        expected_tid = sid
+    else:
+        return None, False
+    if (
+        not isinstance(tpath, str)
+        or "\0" in tpath
+        or not os.path.isabs(tpath)
+        or not tpath.endswith(".jsonl")
+    ):
+        return None, False
+    if any(part in (".", "..") for part in tpath.split(os.sep)):
+        return None, False
+    codex_home = os.environ.get("CODEX_HOME")
+    if codex_home:
+        if "\0" in codex_home or not os.path.isabs(codex_home):
+            return None, False
+        sessions_dir = os.path.join(codex_home, "sessions")
+    else:
+        home = os.path.expanduser("~")
+        if not home or "\0" in home or not os.path.isabs(home):
+            return None, False
+        sessions_dir = os.path.join(home, ".codex", "sessions")
+    if os.path.islink(sessions_dir) or not os.path.isdir(sessions_dir):
+        return None, False
+    sessions_root = os.path.realpath(sessions_dir)
+    if not os.path.isdir(sessions_root):
+        return None, False
+    if os.path.islink(tpath):
+        return None, False
+    rel_parts = [os.path.basename(tpath)]
+    cur = os.path.dirname(tpath)
+    contained_dir = None
+    while True:
+        try:
+            if os.path.islink(cur):
+                return None, False
+            if os.path.samefile(cur, sessions_root):
+                contained_dir = cur
+                break
+        except OSError:
+            return None, False
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return None, False
+        rel_parts.append(os.path.basename(cur))
+        cur = parent
+    if contained_dir is None or not rel_parts or any(not p for p in rel_parts):
+        return None, False
+    rel_parts.reverse()
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    dfd = None
+    fd = None
+    try:
+        dfd = os.open(contained_dir, dir_flags)
+        if not os.path.samestat(os.fstat(dfd), os.stat(sessions_root)):
+            return None, False
+        for part in rel_parts[:-1]:
+            nxt = os.open(part, dir_flags, dir_fd=dfd)
+            os.close(dfd)
+            dfd = nxt
+        fd = os.open(
+            rel_parts[-1],
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+            dir_fd=dfd,
+        )
+        os.close(dfd)
+        dfd = None
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return None, False
+        tail_bytes = 2 * 1024 * 1024
+        start = max(0, info.st_size - tail_bytes - 1)
+        os.lseek(fd, start, os.SEEK_SET)
+        chunks = []
+        left = info.st_size - start
+        while left > 0:
+            chunk = os.read(fd, min(left, 1 << 20))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            left -= len(chunk)
+    except (OSError, ValueError):
+        return None, False
+    finally:
+        if dfd is not None:
+            try:
+                os.close(dfd)
+            except OSError:
+                pass
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    lines = b"".join(chunks).split(b"\n")
+    if start > 0:
+        lines = lines[1:]
+    needle = tid.encode("utf-8")
+    found_code = None
+    found_status = None
+    doubtful = False
+    for raw in lines:
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        has_lifecycle = (
+            b"CommandExecution" in stripped
+            or b"item_completed" in stripped
+            or b"item_started" in stripped
+        )
+        if not has_lifecycle and needle not in stripped:
+            continue
+        try:
+            line = json.loads(stripped)
+        except (ValueError, RecursionError):
+            doubtful = True
+            continue
+        if not isinstance(line, dict) or line.get("type") != "event_msg":
+            continue
+        body = line.get("payload")
+        if not isinstance(body, dict):
+            continue
+        ptype = body.get("type")
+        if ptype not in ("item_completed", "item_started"):
+            continue
+        item = body.get("item")
+        if not isinstance(item, dict) or item.get("type") != "CommandExecution":
+            continue
+        if item.get("id") != tid:
+            continue
+        if ptype == "item_started":
+            if found_code is not None:
+                doubtful = True
+            continue
+        status = item.get("status")
+        code = item.get("exit_code")
+        valid = (
+            body.get("thread_id") == expected_tid
+            and isinstance(status, str)
+            and status in ("completed", "failed")
+            and isinstance(code, int)
+            and not isinstance(code, bool)
+        )
+        if valid:
+            if found_code is not None and (found_status, found_code) != (status, code):
+                doubtful = True
+            else:
+                found_status = status
+                found_code = code
+        else:
+            doubtful = True
+    if doubtful:
+        return None, True
+    return found_code, False
+
+if os.environ.get("MYCELIUM_HOOK_HOST") == "codex":
+    code, doubtful = find_codex_transcript(payload)
+    if code is not None:
+        result = code
+    elif doubtful:
+        result = None
+    elif isinstance(response, (dict, list)):
+        result = find_structured(response)
+        if result is None and payload.get("transcript_path") in (None, ""):
+            result = find_textual(response)
+    elif payload.get("transcript_path") in (None, ""):
+        result = find_structured(response)
+        if result is None:
+            result = find_textual(response)
+    else:
+        result = None
+else:
+    result = find_structured(response)
+    if result is None:
+        result = find_textual(response)
 if result is not None:
     print(result)
 '
@@ -2325,6 +2518,7 @@ out.flush()
 
 MYCELIUM__PC_RAW=""
 MYCELIUM__PC_ENC=""
+MYCELIUM__PC_HOST=""
 MYCELIUM__PC_READY=false
 # Above this many bytes, comparing the payload on every cached read costs more
 # than starting a decoder, so large payloads keep one interpreter per field.
@@ -2387,12 +2581,17 @@ mycelium__payload_slot_var() {
 # when time runs out it adds a `stall:` record instead.
 mycelium__preload_python() {
   local status=0
+  local host=""
+  host="$(mycelium_hook_host)"
   if ! mycelium__python_start_bounded || [[ "${MYCELIUM__PYTHON_STATE:-}" == ok ]]; then
-    python3 -c "$MYCELIUM__PY_PRELOAD" "$@"
+    MYCELIUM_HOOK_HOST="$host" python3 -c "$MYCELIUM__PY_PRELOAD" "$@"
     return
   fi
-  mycelium__run_bounded "$(mycelium__python_start_limit)" \
-    python3 -c "$MYCELIUM__PY_PRELOAD" "$@" || status=$?
+  (
+    export MYCELIUM_HOOK_HOST="$host"
+    mycelium__run_bounded "$(mycelium__python_start_limit)" \
+      python3 -c "$MYCELIUM__PY_PRELOAD" "$@"
+  ) || status=$?
   if (( status == 137 )); then
     printf '%s\0%s\0\0' 'stall:' 0
   fi
@@ -2417,6 +2616,9 @@ mycelium_payload_preload() {
   fi
   MYCELIUM__PC_READY=false
   MYCELIUM__PC_RAW=""
+  MYCELIUM__PC_HOST=""
+  local __mycelium_host=""
+  __mycelium_host="$(mycelium_hook_host)"
   for var in $MYCELIUM__PC_SLOT_VARS; do
     unset "${var}_S" "${var}_O"
   done
@@ -2504,6 +2706,7 @@ mycelium_payload_preload() {
   fi
 
   MYCELIUM__PC_RAW="${!__mycelium_name}"
+  MYCELIUM__PC_HOST="$__mycelium_host"
   MYCELIUM__PC_READY=true
   [[ "$restore_nocasematch" == false ]] || shopt -s nocasematch
   return 0
@@ -2516,18 +2719,21 @@ mycelium__payload_cached() {
   local __mycelium_slot="$1"
   local __mycelium_name="$2"
   local __mycelium_var="" __mycelium_status="" __mycelium_output=""
-  local __mycelium_same=false
+  local __mycelium_same=false __mycelium_restore_nocasematch=false
 
   [[ "$MYCELIUM__PC_READY" == true ]] || return 1
   mycelium__payload_name_ok "$__mycelium_name" || return 1
   mycelium__payload_slot_ok "$__mycelium_slot" || return 1
   if shopt -q nocasematch; then
+    __mycelium_restore_nocasematch=true
     shopt -u nocasematch
-    [[ "${!__mycelium_name}" == "$MYCELIUM__PC_RAW" ]] && __mycelium_same=true
-    shopt -s nocasematch
-  else
-    [[ "${!__mycelium_name}" == "$MYCELIUM__PC_RAW" ]] && __mycelium_same=true
   fi
+  if [[ "$__mycelium_slot" == "exit:" && "$(mycelium_hook_host)" != "$MYCELIUM__PC_HOST" ]]; then
+    [[ "$__mycelium_restore_nocasematch" == false ]] || shopt -s nocasematch
+    return 1
+  fi
+  [[ "${!__mycelium_name}" == "$MYCELIUM__PC_RAW" ]] && __mycelium_same=true
+  [[ "$__mycelium_restore_nocasematch" == false ]] || shopt -s nocasematch
   [[ "$__mycelium_same" == true ]] || return 1
   mycelium__payload_slot_var "$__mycelium_slot"
   __mycelium_var="$MYCELIUM__PC_VAR"
@@ -2623,11 +2829,11 @@ mycelium_bash_exit() {
       mycelium__payload_write && return "$MYCELIUM__PC_STATUS"
     fi
     mycelium__python_known_stalled && return 1
-    printf '%s' "${!1}" | python3 -c "$MYCELIUM__PY_BASH_EXIT"
+    printf '%s' "${!1}" | MYCELIUM_HOOK_HOST="$(mycelium_hook_host)" python3 -c "$MYCELIUM__PY_BASH_EXIT"
     return
   fi
   mycelium__python_known_stalled && return 1
-  python3 -c "$MYCELIUM__PY_BASH_EXIT"
+  MYCELIUM_HOOK_HOST="$(mycelium_hook_host)" python3 -c "$MYCELIUM__PY_BASH_EXIT"
 }
 
 # mycelium_post_tool_bash_exit VAR: the exit status of the Bash call whose
@@ -2641,8 +2847,12 @@ mycelium_bash_exit() {
 # - Claude's PostToolUse fires only for a successful call and its response
 #   has no exit field, so the event is the evidence: 0. A number decoded from
 #   the response would come from the command's own output.
-# - Other hosts: the structured exit field of the response, when there is one
-#   (Codex's Bash response is empty: no status).
+# - Codex: structured response exit field when present, else the verified
+#   `item_completed` `CommandExecution` exit_code in Codex's rollout
+#   transcript (`transcript_path` under `$CODEX_HOME/sessions` or
+#   `~/.codex/sessions`), else legacy headers when no transcript_path is given.
+# - Other hosts: the structured exit field or header of the response, when
+#   there is one.
 # Callers preload: opt:hook_event_name, get:tool_input.run_in_background,
 # get:tool_response.backgroundTaskId, opt:error and exit:.
 mycelium_post_tool_bash_exit() {
