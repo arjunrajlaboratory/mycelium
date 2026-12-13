@@ -2780,11 +2780,66 @@ def _apply_cd(segment: list[str], cwd: Path, cdpath: bool = False) -> Path:
     return target if status is True else cwd
 
 
+_AND_REDIR_SHIELD = chr(0xE000 + ord("&"))
+
+
+def _shield_and_redirections(fragment: str) -> tuple[str, bool]:
+    """Shield unquoted ``&>`` / ``&>>`` so ``_shell_tokens`` keeps them as
+    redirection words instead of splitting ``&`` into a background operator."""
+    if "&>" not in fragment or _AND_REDIR_SHIELD in fragment:
+        return fragment, False
+    out: list[str] = []
+    quote: str | None = None
+    changed = False
+    index = 0
+    length = len(fragment)
+    while index < length:
+        char = fragment[index]
+        if quote is None:
+            if char == "\\" and index + 1 < length:
+                out.append(fragment[index : index + 2])
+                index += 2
+                continue
+            if char in {"'", '"'}:
+                quote = char
+                out.append(char)
+                index += 1
+                continue
+            if (
+                char == "&"
+                and index + 1 < length
+                and fragment[index + 1] == ">"
+                and (index == 0 or fragment[index - 1] not in "<>&|")
+            ):
+                out.append(_AND_REDIR_SHIELD)
+                changed = True
+                index += 1
+                continue
+            out.append(char)
+            index += 1
+        elif quote == "'":
+            if char == "'":
+                quote = None
+            out.append(char)
+            index += 1
+        else:
+            if char == "\\" and index + 1 < length:
+                out.append(fragment[index : index + 2])
+                index += 2
+                continue
+            if char == '"':
+                quote = None
+            out.append(char)
+            index += 1
+    return ("".join(out), True) if changed else (fragment, False)
+
+
 def _shell_tokens(fragment: str) -> list[str] | None:
     """Tokenize shell control punctuation while preserving quoted content."""
     fragment = _strip_unquoted_shell_comments(fragment)
     if fragment is None:
         return None
+    fragment, shielded = _shield_and_redirections(fragment)
     try:
         lexer = shlex.shlex(fragment, posix=True, punctuation_chars=";&|()\n")
         lexer.whitespace = " \t\r"
@@ -2808,7 +2863,7 @@ def _shell_tokens(fragment: str) -> list[str] | None:
                     tokens.append(token[index])
                     index += 1
         else:
-            tokens.append(token)
+            tokens.append(token.replace(_AND_REDIR_SHIELD, "&") if shielded else token)
     return tokens
 
 
@@ -3663,9 +3718,9 @@ def _segment_cwd_is_modeled(
         return True
     name = stripped[0]
     if any(c in name for c in ("<", ">")):
-        base_name = name.split("<", 1)[0].split(">", 1)[0]
+        base_name = name.split("<", 1)[0].split(">", 1)[0].rstrip("&")
         if base_name in ({"cd"} | builtins | _BUILTIN_LAUNCHER_PREFIXES):
-            # Attached redirection (`cd<<EOF sub`, `cd<in sub`): unmodeled.
+            # Attached redirection (`cd<<EOF sub`, `cd<in sub`, `cd&>/dev/null sub`): unmodeled.
             return False
     if had_redirection and name in (
         {"cd"} | builtins | _BUILTIN_LAUNCHER_PREFIXES
@@ -3739,6 +3794,17 @@ def _shell_token_cuts(command: str) -> list[int]:
     while index < len(command):
         char = command[index]
         if quote is None:
+            if (
+                char == "&"
+                and command[index + 1 : index + 2] == ">"
+                and (index == 0 or command[index - 1] not in "<>&|")
+            ):
+                if after_punctuation:
+                    cuts.append(index)
+                    after_punctuation = False
+                at_word_start = False
+                index += 1
+                continue
             if char in _SHELL_TOKEN_PUNCTUATION:
                 after_punctuation = True
                 at_word_start = True
@@ -4858,6 +4924,55 @@ _HEREDOC_UNSUPPORTED_BRACE_OR_KEYWORD_RX = re.compile(
 _HEREDOC_DISALLOWED_BUILTINS = frozenset(
     {"source", ".", "eval", "exec", "set", "exit", "return", "repeat"}
 )
+_PARAM_ERROR_EXPANSION_RX = re.compile(
+    r"\$\{(?:[A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*#?$!-]):?\?"
+)
+
+
+def _line_has_param_error_expansion(nc_line: str) -> bool:
+    """True when ``nc_line`` (comments already stripped) contains an active
+    ``${VAR:?err}`` or ``${VAR?err}`` expansion outside single quotes."""
+    if "?" not in nc_line or "${" not in nc_line:
+        return False
+    # Strip single-quoted literals while keeping double-quoted and unquoted text.
+    active: list[str] = []
+    quote: str | None = None
+    index = 0
+    length = len(nc_line)
+    while index < length:
+        char = nc_line[index]
+        if quote is None:
+            if char == "\\" and index + 1 < length:
+                active.append("  ")
+                index += 2
+                continue
+            if char == "'":
+                quote = "'"
+                active.append(" ")
+                index += 1
+                continue
+            if char == '"':
+                quote = '"'
+                active.append('"')
+                index += 1
+                continue
+            active.append(char)
+            index += 1
+        elif quote == "'":
+            if char == "'":
+                quote = None
+            active.append(" ")
+            index += 1
+        else:
+            if char == "\\" and index + 1 < length:
+                active.append("  ")
+                index += 2
+                continue
+            if char == '"':
+                quote = None
+            active.append(char)
+            index += 1
+    return bool(_PARAM_ERROR_EXPANSION_RX.search("".join(active)))
 
 
 @functools.lru_cache(maxsize=4)
@@ -5020,10 +5135,12 @@ def _shell_text_for_execution_proof(bash_cmd: str) -> str | None:
     if len(blanked) != len(bash_cmd):
         return None
     unquoted_blanked = _unquoted_shell_text(blanked)
-    if unquoted_blanked is None:
+    no_comments_blanked = _command_without_comments(blanked)
+    if unquoted_blanked is None or no_comments_blanked is None:
         return None
     unquoted_lines = unquoted_blanked.split("\n")
-    if len(unquoted_lines) != len(reading.lines):
+    no_comments_lines = no_comments_blanked.split("\n")
+    if len(unquoted_lines) != len(reading.lines) or len(no_comments_lines) != len(reading.lines):
         return None
     for ln, raw_line in enumerate(reading.lines):
         masked_line = reading.masked[ln]
@@ -5034,12 +5151,23 @@ def _shell_text_for_execution_proof(bash_cmd: str) -> str | None:
             continue
         if raw_line.endswith("\\"):
             return None
-        if masked_line.rstrip(" \t").endswith(("&&", "||", "|", "|&")):
-            return None
         u_line = unquoted_lines[ln]
+        nc_line = no_comments_lines[ln]
+        # Fail closed when `read_shell` treated a `#` after escaped whitespace
+        # (`report\ #1; exit 0`) as a comment while POSIX comment stripping did not.
+        if any(ch == "#" and masked_line[idx] != "#" for idx, ch in enumerate(u_line)):
+            return None
+        if (
+            masked_line.rstrip(" \t").endswith(("&&", "||", "|", "|&"))
+            or u_line.rstrip(" \t").endswith(("&&", "||", "|", "|&"))
+            or nc_line.rstrip(" \t").endswith(("&&", "||", "|", "|&"))
+        ):
+            return None
         if "<<<" in u_line or "<<<" in masked_line:
             return None
         if _HEREDOC_UNSUPPORTED_BRACE_OR_KEYWORD_RX.search(u_line):
+            return None
+        if _line_has_param_error_expansion(nc_line):
             return None
         u_matches = list(_HEREDOC_OP_RX.finditer(u_line))
         expected = bodies_per_line.get(ln, 0)
@@ -5057,7 +5185,7 @@ def _shell_text_for_execution_proof(bash_cmd: str) -> str | None:
                 pos += 1
             if pos >= len(raw_line) or raw_line[pos] == "#":
                 return None
-        if _line_has_disallowed_shell_command(top_line, raw_line):
+        if _line_has_disallowed_shell_command(top_line, nc_line):
             return None
     return blanked
 

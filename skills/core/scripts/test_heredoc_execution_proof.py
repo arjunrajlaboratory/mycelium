@@ -450,6 +450,12 @@ def test_managed_helper_after_apostrophe_heredoc_stays_ignored(repo: Path) -> No
         ("cd<<EOF sub\nhi\nEOF\npython3 a.py", 0),
         ("true <<'EOF' && python3 a.py\nhi\nEOF", 1),
         ("cd sub<<'EOF' || python3 a.py\nhi\nEOF", 0),
+        # Escaped whitespace + `#` hiding control flow from read_shell's comment scan
+        ("cat <<EOF >report\\ #1; exit 0\nhello\nEOF\npython3 a.py", 0),
+        ("cat <<EOF >report\\ #1 ||\nhello\nEOF\npython3 a.py", 0),
+        # Parameter-error expansion (`${VAR:?err}`, `${VAR?err}`) can abort shell
+        ('cat <<EOF\nhello\nEOF\n: "${REQUIRED:?error}"\npython3 a.py', 1),
+        ("cat <<EOF\nhello\nEOF\necho ${REQUIRED?missing}\npython3 a.py", 1),
         # Compound constructs (`! {`, `repeat 0 {`, `if`) alongside heredoc
         ("cat <<'EOF' || ! {\nhi\nEOF\npython3 a.py\n}", 0),
         ("cat <<'EOF'\nhi\nEOF\nrepeat 0 {\npython3 a.py\n}", 0),
@@ -469,15 +475,30 @@ def test_ambiguous_or_unsupported_heredoc_fails_closed(
     [
         "<<'EOF' cd sub; python3 a.py\nhi\nEOF",
         "0<<EOF cd sub\nhi\nEOF\npython3 a.py",
+        "cat <<EOF\nhello\nEOF\ncd sub &>/dev/null\npython3 a.py",
+        "cat <<EOF\nhello\nEOF\ncd sub &>>/dev/null\npython3 a.py",
+        "cat <<EOF\nhello\nEOF\n&>/dev/null cd sub\npython3 a.py",
+        "cat <<EOF\nhello\nEOF\ncd&>/dev/null sub\npython3 a.py",
     ],
 )
-def test_leading_heredoc_before_cd_marks_cwd_unknown(repo: Path, cmd: str) -> None:
+def test_redirected_cd_with_heredoc_marks_cwd_unknown(repo: Path, cmd: str) -> None:
     detections = _proven_scripts(cmd, repo, bash_exit=0)
     assert len(detections) == 1
     script, _inline, io_cwd = detections[0]
     assert isinstance(script, ev.UnresolvedScript)
     assert script.cwd_unknown is True
     assert io_cwd is None
+
+
+def test_single_quoted_param_error_and_default_expansion_still_allowed(repo: Path) -> None:
+    cmd = (
+        "cat <<'EOF'\n"
+        "${REQUIRED:?inside quoted heredoc}\n"
+        "EOF\n"
+        "echo '${REQUIRED:?inside single quotes}' \"${OPTIONAL:-default}\"\n"
+        "python3 a.py"
+    )
+    assert [d[0] for d in _proven_scripts(cmd, repo)] == [repo / "a.py"]
 
 
 def test_heredoc_only_python_still_emits_data_command(repo: Path) -> None:
@@ -607,16 +628,19 @@ def test_heredoc_execution_proof_scales_linearly(repo: Path) -> None:
         assert [d[0] for d in _proven_scripts(cmd, repo, bash_exit=0)] == [repo / "a.py"]
         return time.perf_counter() - t0
 
-    # Warm up and measure 10x input growth: linear is ~10x (quadratic would be ~100x).
+    # Warm up and measure input growth with tight ceilings that fail on O(N^2)
+    # backtracking (the old regex takes ~1.6s at n=16000; linear takes <0.1s).
     _measure_blank_lines(50)
-    t_small_blank = _measure_blank_lines(400)
-    t_large_blank = _measure_blank_lines(4000)
-    assert t_large_blank < max(t_small_blank * 30, 1.0), (t_small_blank, t_large_blank)
+    t_small_blank = _measure_blank_lines(4000)
+    t_large_blank = _measure_blank_lines(16000)
+    assert t_large_blank < 0.5, (t_small_blank, t_large_blank)
+    assert t_large_blank < max(t_small_blank * 10, 0.25), (t_small_blank, t_large_blank)
 
     _measure_many_openers(50)
-    t_small_open = _measure_many_openers(150)
-    t_large_open = _measure_many_openers(1500)
-    assert t_large_open < max(t_small_open * 30, 1.0), (t_small_open, t_large_open)
+    t_small_open = _measure_many_openers(300)
+    t_large_open = _measure_many_openers(3000)
+    assert t_large_open < 0.5, (t_small_open, t_large_open)
+    assert t_large_open < max(t_small_open * 15, 0.25), (t_small_open, t_large_open)
 
 
 def test_script_sha256_origin_hook_post_when_heredoc_rewrites_script(repo: Path) -> None:
