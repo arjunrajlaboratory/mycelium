@@ -257,7 +257,7 @@ RX_RUNNER_COMMAND = re.compile(
     rf"(?<![A-Za-z0-9_.-])(?P<runner_exe>"
     rf"{_shell_executable_pattern(r'(?:bash|sh|zsh|dash|ksh|snakemake|sbatch|nextflow|dvc)')})"
 )
-_SHELL_SCRIPT_PATH = _shell_path_pattern(r"\.sh")
+_SHELL_SCRIPT_PATH = _shell_path_pattern(r"\.(?:sh|bash)")
 RX_SHELL_SCRIPT_COMMAND = re.compile(
     rf"(?<![A-Za-z0-9_.-])(?P<runner_exe>{_SHELL_SCRIPT_PATH})"
 )
@@ -794,6 +794,7 @@ _SHELL_PREFIX_WORDS_SET = frozenset({
     "time", "!", "noglob", "nocorrect", "builtin", "command",
 })
 _PREFIX_ASSIGNMENT_RX = re.compile(rf"{_SHELL_NAME}=")
+_PREFIX_ASSIGNMENT_OR_APPEND_RX = re.compile(rf"{_SHELL_NAME}\+?=")
 _VARIABLE_UNTRACKABLE_RX = re.compile(
     rf"{_BARE_WORD_BEFORE}(?:{_VARIABLE_UNTRACKABLE_WORDS}){_BARE_WORD_AFTER}"
     rf"|(?<![A-Za-z0-9_])IFS(?![A-Za-z0-9_])"
@@ -808,7 +809,7 @@ _VARIABLE_UNTRACKABLE_RX = re.compile(
 # forgets too, which only costs a detection.
 _VARIABLE_VOID_ALL_WORDS = (
     r"eval|source|builtin|command|trap|alias|let|\."
-    r"|read|mapfile|readarray|getopts|wait|printf|print"
+    r"|read|mapfile|readarray|getopts|wait|printf|print|exit|return"
 )
 _VARIABLE_VOID_ALL_RX = re.compile(
     rf"{_BARE_WORD_BEFORE}(?:{_VARIABLE_VOID_ALL_WORDS}){_BARE_WORD_AFTER}"
@@ -860,9 +861,6 @@ _DVC_VAR_WORD_RX = re.compile(
     rf"|\$(?:\{{(?P<b>{_SHELL_NAME})\}}|(?P<n>{_SHELL_NAME}))"
     r"(?P<rest>[/:][A-Za-z0-9_./+@%,:=-]*)?)$"
 )
-_DVC_RUNNER_VAR_RX = re.compile(
-    rf"(?<![A-Za-z0-9_.-])(?P<dvc_exe>{_shell_executable_pattern('dvc')})"
-)
 _DIRECT_OR_DVC_VAR_PRECHECK_RX = re.compile(
     r'(?:^|[\s;&|=])"?\$(?:\{[A-Za-z_]|[A-Za-z_])'
 )
@@ -894,11 +892,11 @@ def _parse_var_word(
 
 def _scan_simple_command_token_spans(
     safe_raw: str, start: int, limit: int
-) -> tuple[list[tuple[int, int]], int] | None:
+) -> tuple[list[tuple[int, int]] | None, int]:
     """Return ``([(start, end), ...], end_pos)`` for every non-redirection word
     of one simple command starting at ``start`` (bounded by ``limit``), or
-    ``None`` when the syntax cannot be tokenized without line-continuation
-    drift."""
+    ``(None, furthest_pos)`` when the syntax cannot be tokenized without
+    line-continuation drift."""
     spans: list[tuple[int, int]] = []
     pos = start
     try:
@@ -926,16 +924,16 @@ def _scan_simple_command_token_spans(
                 else:
                     end = _shell_word_end(safe_raw, pos)
                 if end is None or end > limit or "\\\n" in safe_raw[pos:end]:
-                    return None
+                    return None, pos
                 pos = end
                 continue
             end = _shell_word_end(safe_raw, pos)
             if end is None or end > limit or "\\\n" in safe_raw[pos:end]:
-                return None
+                return None, pos
             spans.append((pos, end))
             pos = end
     except RecursionError:
-        return None
+        return None, pos
     return spans, pos
 
 
@@ -946,10 +944,9 @@ def _export_targets_explicit_names(
     command only names explicit unquoted shell identifiers (optionally with
     values that cannot word-split or glob into extra arguments). Every named
     LHS is already visible to ``mentions``."""
-    scanned = _scan_simple_command_token_spans(safe_raw, start, limit)
-    if scanned is None:
-        return False, start
-    spans, end_pos = scanned
+    spans, end_pos = _scan_simple_command_token_spans(safe_raw, start, limit)
+    if spans is None:
+        return False, max(start, end_pos)
     for tok_start, tok_end in spans:
         tok_raw = safe_raw[tok_start:tok_end]
         tok_masked = masked[tok_start:tok_end]
@@ -1051,7 +1048,7 @@ def _simple_command_head(
                 continue
             if tok_raw == "export" and not saw_assign and not saw_redir:
                 return ("export", None)
-            assign = _PREFIX_ASSIGNMENT_RX.match(tok_masked)
+            assign = _PREFIX_ASSIGNMENT_OR_APPEND_RX.match(tok_masked)
             if assign is not None and tok_raw[: assign.end()] == tok_masked[: assign.end()]:
                 saw_assign = True
                 pos = end
@@ -1068,6 +1065,7 @@ def _resolve_dvc_var_replacements(
     safe_raw: str,
     masked: str,
     safe_limit: int,
+    truncated_at_safe_limit: bool,
     cwd: Path,
     values: dict[str, str | None],
 ) -> list[tuple[int, int, str]]:
@@ -1078,11 +1076,13 @@ def _resolve_dvc_var_replacements(
     effective_cwd = _command_effective_cwd(command, dvc_pos, cwd)
     if effective_cwd is None:
         return []
-    scanned = _scan_simple_command_token_spans(safe_raw, dvc_pos, safe_limit)
-    if scanned is None:
+    spans, end_pos = _scan_simple_command_token_spans(safe_raw, dvc_pos, safe_limit)
+    if spans is None or len(spans) < 2:
         return []
-    spans, _end_pos = scanned
-    if len(spans) < 2:
+    # If `safe_limit` truncated the command before a shell terminator, trailing
+    # options such as `--dry` / `--queue` / `--name=$FLAGS` may be hidden past
+    # `safe_limit`, so refuse expansion conservatively.
+    if truncated_at_safe_limit and end_pos >= safe_limit:
         return []
     arg_spans = spans[1:]
     raw_args = [safe_raw[s:e] for s, e in arg_spans]
@@ -1335,17 +1335,8 @@ def _expand_script_variables(command: str, cwd: Path) -> str:
             word = _decode_shell_word(match.group(group))
             if word is not None and basename.fullmatch(Path(word).name) is not None:
                 uses.append((match.start(), "interpreter", (match, suffixes)))
-    dvc_matches: list[int] = []
-    if "dvc" in command:
-        for match in _scan_word_pattern(_DVC_RUNNER_VAR_RX, command):
-            raw_dvc = match.group("dvc_exe")
-            if _PREFIX_ASSIGNMENT_RX.match(raw_dvc):
-                continue
-            word = _decode_shell_word(raw_dvc)
-            if word is not None and Path(word).name == "dvc":
-                dvc_matches.append(match.start())
     has_direct_or_dvc_var = bool(_DIRECT_OR_DVC_VAR_PRECHECK_RX.search(command))
-    if not uses and not dvc_matches and not has_direct_or_dvc_var:
+    if not uses and not has_direct_or_dvc_var:
         return command
     without_heredocs = _blank_heredoc_bodies(command)
     if "<<" in command:
@@ -1357,6 +1348,7 @@ def _expand_script_variables(command: str, cwd: Path) -> str:
     if nested_off == 0:
         return command
     safe_limit = nested_off if nested_off is not None else len(without_heredocs)
+    truncated_at_safe_limit = safe_limit < len(without_heredocs)
     safe_raw = without_heredocs[:safe_limit]
     masked = _unquoted_shell_text(safe_raw)
     visible = _strip_unquoted_shell_comments(safe_raw)
@@ -1384,13 +1376,33 @@ def _expand_script_variables(command: str, cwd: Path) -> str:
                     and _DIRECT_SCRIPT_VAR_WORD_RX.match(tok_raw)
                 ):
                     uses.append((cmd_pos, "direct_script", (cmd_pos, cmd_end, tok_raw)))
-    for dvc_pos in dvc_matches:
-        if (
-            dvc_pos < safe_limit
-            and masked[dvc_pos] == command[dvc_pos]
-            and visible[dvc_pos] == command[dvc_pos]
-        ):
-            uses.append((dvc_pos, "dvc", dvc_pos))
+                elif "dvc" in command:
+                    decoded_head = _decode_shell_word(tok_raw)
+                    head_name = Path(decoded_head).name if decoded_head else ""
+                    if (
+                        head_name == "dvc"
+                        and masked[cmd_pos] == command[cmd_pos]
+                        and visible[cmd_pos] == command[cmd_pos]
+                    ):
+                        uses.append((cmd_pos, "dvc", cmd_pos))
+                    elif head_name in _EXECUTION_WRAPPERS:
+                        w_spans, _w_end = _scan_simple_command_token_spans(
+                            safe_raw, cmd_pos, safe_limit
+                        )
+                        if w_spans:
+                            for w_start, w_end in w_spans[1:]:
+                                w_raw = safe_raw[w_start:w_end]
+                                if _PREFIX_ASSIGNMENT_OR_APPEND_RX.match(w_raw):
+                                    continue
+                                w_dec = _decode_shell_word(w_raw)
+                                if (
+                                    w_dec is not None
+                                    and Path(w_dec).name == "dvc"
+                                    and masked[w_start] == command[w_start]
+                                    and visible[w_start] == command[w_start]
+                                ):
+                                    uses.append((w_start, "dvc", w_start))
+                                    break
     if not uses:
         return command
     mentions = [(m.start(1), m.group(1)) for m in _VAR_MENTION_RX.finditer(masked)]
@@ -1541,8 +1553,14 @@ def _expand_script_variables(command: str, cwd: Path) -> str:
                                 if resolved_ok:
                                     try:
                                         if script.is_file():
+                                            rewritten = (
+                                                "./" + operand
+                                                if not Path(operand).is_absolute()
+                                                and _PREFIX_ASSIGNMENT_OR_APPEND_RX.match(operand)
+                                                else operand
+                                            )
                                             out.append(command[last:cmd_pos])
-                                            out.append(shlex.quote(operand))
+                                            out.append(shlex.quote(rewritten))
                                             last = cmd_end
                                             expanded_direct = True
                                     except (OSError, ValueError):
@@ -1555,7 +1573,14 @@ def _expand_script_variables(command: str, cwd: Path) -> str:
             if depth or control or limit < last:
                 continue
             replacements = _resolve_dvc_var_replacements(
-                limit, command, safe_raw, masked, safe_limit, cwd, values
+                limit,
+                command,
+                safe_raw,
+                masked,
+                safe_limit,
+                truncated_at_safe_limit,
+                cwd,
+                values,
             )
             for rep_start, rep_end, rep_text in replacements:
                 if rep_start >= last and rep_end <= safe_limit:
@@ -4873,7 +4898,7 @@ def _runner_word(match: re.Match[str]) -> str | None:
     name = Path(word).name
     if name in _SHELL_RUNNER_NAMES or name in _PIPELINE_RUNNER_NAMES:
         return word
-    if name.endswith(".sh") and "/" in word:
+    if name.endswith((".sh", ".bash")) and "/" in word:
         return word
     return None
 

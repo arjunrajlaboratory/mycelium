@@ -2090,6 +2090,32 @@ class Index:
                 script = ev.get("script")
                 name = os.path.basename(script) if isinstance(script, str) else ""
                 if tool == "dvc" and name == "dvc.yaml":
+                    if ev.get("checkout") == "foreign":
+                        continue
+                    if isinstance(workflow_file, str) and workflow_file:
+                        wf_norm = _declared_path(workflow_file)
+                        if wf_norm is None:
+                            continue
+                        script_rel = ev.get("script_rel")
+                        if isinstance(script_rel, str):
+                            script_rel = _declared_path(script_rel)
+                        elif os.path.isabs(script):
+                            s_key, s_frame = _frame(
+                                script, None, ev.get("repo_root"), self.root_real
+                            )
+                            script_rel = s_key if s_frame == "repo" else None
+                        else:
+                            script_rel = _declared_path(script)
+                        if script_rel is None:
+                            continue
+                        import mycelium_guards
+
+                        ev_path = os.path.join(self.root_real, script_rel)
+                        wf_path = os.path.join(self.root_real, wf_norm)
+                        same = mycelium_guards.same_file(ev_path, wf_path)
+                        if same is True or (same is None and script_rel == wf_norm):
+                            return True
+                        continue
                     return True
                 if tool == "snakemake" and (name in ("Snakefile", "snakefile")
                                             or name.endswith(".smk")):
