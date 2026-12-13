@@ -427,7 +427,7 @@ AGY_APPROVAL_FAILURES = ("approval A/B NOT PASSED", "hook check FAIL")
 # An App waiver names the App version last audited ("App 2.39.0"), so a new
 # App version shows up as needing its own run. Another version in the reason
 # (agy's, the plugin's) does not count.
-_APP_VERSION = re.compile(r"\bApp v?\d+\.\d+(?:\.\d+)?\b")
+_APP_VERSION = re.compile(r"\bApp v?\d+\.\d+\.\d+\b")
 
 
 def _require_agy_approvals(path: str) -> None:

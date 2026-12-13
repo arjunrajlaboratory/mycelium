@@ -466,6 +466,9 @@ def test_agy_evidence_with_a_failed_run_is_refused(
     # Versions of something other than the App do not count.
     "App unchanged; agy 1.5.30 approval A/B passed",
     "App unchanged since Mycelium 0.11.0",
+    # A partial version cannot show a patch-level App update.
+    "App 2.39 last audited",
+    "App 2.39.x unchanged",
 ])
 def test_app_waiver_must_name_the_app_version(
     tmp_path: Path, reason: str,
