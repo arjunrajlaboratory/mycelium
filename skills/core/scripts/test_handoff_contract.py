@@ -95,10 +95,9 @@ def test_rule_names_the_required_headings_and_both_subsections() -> None:
 
 def test_rule_stays_short_for_the_session_start_budget() -> None:
     # SessionStart's handoff directive is usually its longest, and
-    # hook_budget.py cuts the longest directive to its first sentence once the
-    # context passes 6000 characters, dropping the body, Current-state and
-    # fallback guidance Stop acceptance depends on. Every character the rule
-    # adds brings that cut closer.
+    # hook_budget.py swaps it for its compact form (which drops this rule)
+    # once the context passes 6000 characters. Every character the rule adds
+    # brings that swap closer.
     assert len(RULE) <= 210, len(RULE)
 
 
@@ -222,9 +221,10 @@ def test_session_start_and_post_action_carry_the_rule(tmp_path) -> None:
         line for line in context.splitlines() if "SESSION HANDOFF PATH" in line
     )
     assert handoff_line.count(RULE) == 1
-    # 649 characters before the rule, 855 with it. hook_budget.py cuts the
-    # longest SessionStart directive to its first sentence first, so growth
-    # here costs the Stop-critical guidance in projects near the 6000 limit.
+    # 649 characters before the rule, 855 with it. hook_budget.py shortens
+    # the longest SessionStart directive first (the handoff to its compact
+    # form), so growth here costs the full guidance in projects near the
+    # 6000 limit.
     without_path = handoff_line.replace(f"{state}/last-session.md", "/last-session.md")
     assert len(without_path) <= 870, len(without_path)
     for subsection in SUBSECTIONS:

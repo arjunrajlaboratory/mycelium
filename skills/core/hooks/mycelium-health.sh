@@ -29,14 +29,19 @@ fi
 # Initialize message accumulator
 MESSAGES=""
 SYSTEM_MESSAGE=""
-# Fixed directives the budgeter may shorten to their first sentence when the
-# context is over its cap (the handoff path, a due transfer, the audit's
-# notice), joined by the ASCII unit separator.
-# note_advisory OFFSET records the block appended to MESSAGES since OFFSET.
+# Fixed directives the budgeter may shorten when the context is over its cap
+# (the handoff path, a due transfer, the audit's notice), joined by the ASCII
+# unit separator. note_advisory OFFSET [SHORT] records the block appended to
+# MESSAGES since OFFSET. With SHORT, the budgeter uses that compact form
+# (after an ASCII record separator); without it, the block's first sentence.
 _ADVISORY_PIECES=""
 note_advisory() {
   local block="${MESSAGES:$1}"
-  _ADVISORY_PIECES="${_ADVISORY_PIECES}${block%"$MYCELIUM_NL$MYCELIUM_NL"}"$'\x1f'
+  _ADVISORY_PIECES="${_ADVISORY_PIECES}${block%"$MYCELIUM_NL$MYCELIUM_NL"}"
+  if [[ -n "${2:-}" ]]; then
+    _ADVISORY_PIECES="${_ADVISORY_PIECES}"$'\x1e'"$2"
+  fi
+  _ADVISORY_PIECES="${_ADVISORY_PIECES}"$'\x1f'
 }
 NOW_TS=$(date +%s)
 
@@ -130,7 +135,9 @@ fi
 if [[ "${MYCELIUM_SESSION_SCOPED:-false}" == true ]]; then
   _ADVISORY_AT=${#MESSAGES}
   MESSAGES="${MESSAGES}SESSION HANDOFF PATH: Write the complete five-section handoff for this root task to ${STATE_DIR}/last-session.md, using exactly these headings in this order, each with content: \`## What was worked on\`, \`## Key decisions made\`, \`## Blockers & surprises\`, \`## Current state\`, \`## Next steps\`. Each section needs at least one line of prose or a bullet besides its subheadings; write \`- None.\` when there is nothing to report. The \`### Locked decisions\` subsection (under \`## Key decisions made\`) and the \`### Dead ends — do not redo\` subsection (under \`## Blockers & surprises\`) are optional; Stop accepts a handoff without them. \`## Current state\` describes the project, not Stop status. Use these headings; a handoff that does not match a supported heading schema is replaced by a generic fallback at Stop. Accepted Stop will publish it to the shared resume pointer.${MYCELIUM_NL}${MYCELIUM_NL}"
-  note_advisory "$_ADVISORY_AT"
+  # The budgeter's compact form keeps every rule Stop acceptance depends on,
+  # in less room than the first-sentence cut it replaces.
+  note_advisory "$_ADVISORY_AT" "SESSION HANDOFF PATH: Write ${STATE_DIR}/last-session.md with headings, in order: \`## What was worked on\`, \`## Key decisions made\`, \`## Blockers & surprises\`, \`## Current state\` (of the project), \`## Next steps\`. Each needs a line or \`- None.\`, else Stop falls back to a generic handoff. [details omitted to fit the SessionStart budget]"
 fi
 
 # Clean up stale sentinels from a crashed previous session BEFORE the
