@@ -884,6 +884,7 @@ EXTRACTOR_DIAG_PREFIX = "MYCELIUM_EXTRACTOR_DIAG="
 _EXTRACTOR_DIAG_COMPONENT = "extract_data_lineage_event"
 _EXTRACTOR_DIAG_MAX_BYTES = 512
 _EXTRACTOR_STDERR_TAIL_BYTES = 8192
+_MAX_SHIPPED_SCRIPT_BYTES = 2 * 1024 * 1024
 _EXTRACTOR_DIAG_KEYS = frozenset({
     "component",
     "exception_class",
@@ -892,11 +893,10 @@ _EXTRACTOR_DIAG_KEYS = frozenset({
     "function",
     "fingerprint",
 })
-_DIAG_EXC_RX = re.compile(r"^[A-Z][A-Za-z0-9_]{0,63}\Z")
 _DIAG_FUNC_RX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}\Z")
 _DIAG_FP_RX = re.compile(r"^[0-9a-f]{12}\Z")
 _DIAG_DETAIL_RX = re.compile(
-    r"^exit ([0-9]{1,3}): ([A-Z][A-Za-z0-9_]{0,63}) at "
+    r"^exit ([0-9]{1,3}): ([A-Za-z][A-Za-z0-9_.]{0,63}) at "
     r"(unknown|[A-Za-z0-9_.-]{1,64}\.py):([0-9]{1,7}) in "
     r"([A-Za-z_][A-Za-z0-9_]{0,63}) \[fp:([0-9a-f]{12})\]\Z"
 )
@@ -908,49 +908,186 @@ _DIAG_FUNC_ALIASES = {
     "<genexpr>": "genexpr",
     "<lambda>": "lambda",
 }
-_SHIPPED_SCRIPTS_CACHE: frozenset[str] | None = None
+_DIAG_SYNTHETIC_FUNCTIONS = frozenset({"unknown", *_DIAG_FUNC_ALIASES.values()})
+
+# Fixed static allowlist of exception names permitted in structured crash
+# diagnostics. Contains all concrete Python builtin BaseException subclasses
+# (Python 3.9–3.13) plus stdlib/parser exceptions reachable from the extractor
+# and the ``UnknownException`` fallback. Arbitrary ``*Error`` class names are
+# never allowed so private identifiers cannot smuggle through class names.
+_ALLOWED_EXCEPTION_CLASSES = frozenset({
+    "ArithmeticError",
+    "AssertionError",
+    "AttributeError",
+    "BaseException",
+    "BaseExceptionGroup",
+    "BlockingIOError",
+    "BrokenPipeError",
+    "BufferError",
+    "BytesWarning",
+    "CalledProcessError",
+    "ChildProcessError",
+    "ConnectionAbortedError",
+    "ConnectionError",
+    "ConnectionRefusedError",
+    "ConnectionResetError",
+    "DeprecationWarning",
+    "EOFError",
+    "EncodingWarning",
+    "EnvironmentError",
+    "Exception",
+    "ExceptionGroup",
+    "FileExistsError",
+    "FileNotFoundError",
+    "FloatingPointError",
+    "FutureWarning",
+    "GeneratorExit",
+    "IOError",
+    "ImportError",
+    "ImportWarning",
+    "IndentationError",
+    "IndexError",
+    "InterruptedError",
+    "IsADirectoryError",
+    "JSONDecodeError",
+    "KeyError",
+    "KeyboardInterrupt",
+    "LookupError",
+    "MemoryError",
+    "ModuleNotFoundError",
+    "NameError",
+    "NotADirectoryError",
+    "NotImplementedError",
+    "OSError",
+    "OverflowError",
+    "PatternError",
+    "PendingDeprecationWarning",
+    "PermissionError",
+    "ProcessLookupError",
+    "PythonFinalizationError",
+    "RecursionError",
+    "ReferenceError",
+    "ResourceWarning",
+    "RuntimeError",
+    "RuntimeWarning",
+    "StopAsyncIteration",
+    "StopIteration",
+    "SubprocessError",
+    "SyntaxError",
+    "SyntaxWarning",
+    "SystemError",
+    "SystemExit",
+    "TOMLDecodeError",
+    "TabError",
+    "TimeoutError",
+    "TimeoutExpired",
+    "TypeError",
+    "UnboundLocalError",
+    "UnicodeDecodeError",
+    "UnicodeEncodeError",
+    "UnicodeError",
+    "UnicodeTranslateError",
+    "UnicodeWarning",
+    "UnknownException",
+    "UserWarning",
+    "ValueError",
+    "Warning",
+    "YAMLError",
+    "ZeroDivisionError",
+    "re.error",
+})
+
+# Fixed static module inventory for extractor crash diagnostics. Using a closed
+# constant avoids filesystem enumeration during Stop while covering every
+# shipped module reachable from ``extract_data_lineage_event.py``.
+_EXTRACTOR_DIAG_ALLOWED_MODULES = frozenset({
+    "extract_data_lineage_event.py",
+    "hook_budget.py",
+    "io_observer.py",
+    "lineage_redact.py",
+    "markdown_fences.py",
+    "mycelium_guards.py",
+    "mycelium_locks.py",
+    "path_class.py",
+})
+
+_SHIPPED_MODULE_FUNCTIONS_CACHE: dict[str, frozenset[str]] = {}
 
 
-def _shipped_script_names() -> frozenset[str]:
-    """Closed set of shipped non-test `.py` basenames in this scripts directory."""
-    global _SHIPPED_SCRIPTS_CACHE
-    if _SHIPPED_SCRIPTS_CACHE is None:
-        from pathlib import Path
+def _allowed_functions_for_module(module: str) -> frozenset[str]:
+    """Cached AST lookup of shipped function/class names for a static module."""
+    if module == "unknown":
+        return frozenset({"unknown"})
+    if module not in _EXTRACTOR_DIAG_ALLOWED_MODULES:
+        return frozenset()
+    cached = _SHIPPED_MODULE_FUNCTIONS_CACHE.get(module)
+    if cached is not None:
+        return cached
 
-        here = Path(__file__).resolve().parent
-        names = set()
-        try:
-            for entry in here.iterdir():
-                if (
-                    entry.is_file()
-                    and entry.suffix == ".py"
-                    and not entry.name.startswith("test_")
-                    and entry.name != "conftest.py"
-                ):
-                    names.add(entry.name)
-        except OSError:
-            pass
-        names.add("extract_data_lineage_event.py")
-        _SHIPPED_SCRIPTS_CACHE = frozenset(names)
-    return _SHIPPED_SCRIPTS_CACHE
+    import ast
+    import stat as stat_mod
+    from pathlib import Path
+
+    script_path = Path(__file__).resolve().parent / module
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    fd = -1
+    try:
+        fd = os.open(str(script_path), flags)
+        st = os.fstat(fd)
+        if not stat_mod.S_ISREG(st.st_mode) or st.st_size > _MAX_SHIPPED_SCRIPT_BYTES:
+            return frozenset({"unknown"})
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_SHIPPED_SCRIPT_BYTES:
+                return frozenset({"unknown"})
+            chunks.append(chunk)
+        tree = ast.parse(b"".join(chunks).decode("utf-8"), filename=module)
+    except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
+        return frozenset({"unknown"})
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    defined = {
+        node.name
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        and _DIAG_FUNC_RX.match(node.name)
+    }
+    allowed = frozenset(defined) | _DIAG_SYNTHETIC_FUNCTIONS
+    _SHIPPED_MODULE_FUNCTIONS_CACHE[module] = allowed
+    return allowed
 
 
 def _is_safe_exception_class(name: Any) -> bool:
-    if not isinstance(name, str) or not _DIAG_EXC_RX.match(name):
-        return False
-    if name.endswith(("Error", "Exception", "Warning", "Interrupt", "Exit")):
-        return True
-    import builtins
-
-    obj = getattr(builtins, name, None)
-    return isinstance(obj, type) and issubclass(obj, BaseException)
+    return isinstance(name, str) and name in _ALLOWED_EXCEPTION_CLASSES
 
 
-def _safe_function_name(name: Any) -> str:
+def _normalize_exception_class(exc: BaseException) -> str:
+    cls = type(exc)
+    if cls.__module__ in {"re", "sre_constants"} and cls.__name__ == "error":
+        return "re.error"
+    name = cls.__name__
+    return name if name in _ALLOWED_EXCEPTION_CLASSES else "UnknownException"
+
+
+def _safe_function_name(name: Any, module: str) -> str:
     if not isinstance(name, str) or not name:
         return "unknown"
     mapped = _DIAG_FUNC_ALIASES.get(name, name)
-    return mapped if _DIAG_FUNC_RX.match(mapped) else "unknown"
+    return mapped if mapped in _allowed_functions_for_module(module) else "unknown"
 
 
 def extractor_crash_fingerprint(
@@ -973,17 +1110,17 @@ def build_extractor_crash_diagnostic(
 ) -> dict[str, Any]:
     """Build a bounded, privacy-safe crash diagnostic from an exception.
 
-    Never captures exception text, command arguments, or non-Mycelium paths.
+    Never captures exception text, command arguments, non-Mycelium paths,
+    custom exception names, or non-shipped function names. Unknown values are
+    normalized before computing the fingerprint.
     """
     import traceback
     from pathlib import Path
 
     import mycelium_guards
 
-    exc_name = type(exc).__name__
-    exc_class = exc_name if _is_safe_exception_class(exc_name) else "Exception"
+    exc_class = _normalize_exception_class(exc)
     script_dir = Path(__file__).resolve().parent
-    shipped = _shipped_script_names()
 
     module = "unknown"
     line = 0
@@ -994,7 +1131,7 @@ def build_extractor_crash_diagnostic(
         if not fname:
             continue
         base = os.path.basename(fname)
-        if base not in shipped:
+        if base not in _EXTRACTOR_DIAG_ALLOWED_MODULES:
             continue
         try:
             in_scripts = mycelium_guards.same_file(Path(fname).parent, script_dir) is True
@@ -1004,7 +1141,7 @@ def build_extractor_crash_diagnostic(
             module = base
             raw_line = frame.lineno if isinstance(frame.lineno, int) else 0
             line = max(0, min(raw_line, 9999999))
-            function = _safe_function_name(frame.name)
+            function = _safe_function_name(frame.name, base)
             break
 
     fp = extractor_crash_fingerprint(component, exc_class, module, line, function)
@@ -1038,12 +1175,14 @@ def format_extractor_crash_detail(exit_status: int, diag: Any) -> str | None:
     if not _is_safe_exception_class(exc_class):
         return None
     if not isinstance(module, str) or (
-        module != "unknown" and module not in _shipped_script_names()
+        module != "unknown" and module not in _EXTRACTOR_DIAG_ALLOWED_MODULES
     ):
         return None
     if isinstance(line, bool) or not isinstance(line, int) or not (0 <= line <= 9999999):
         return None
-    if not isinstance(function, str) or not _DIAG_FUNC_RX.match(function):
+    if module == "unknown" and line != 0:
+        return None
+    if not isinstance(function, str) or function not in _allowed_functions_for_module(module):
         return None
     if not isinstance(fp, str) or not _DIAG_FP_RX.match(fp):
         return None
@@ -1121,7 +1260,8 @@ def commit_safe_extractor_crash_detail(text: Any) -> str | None:
     """Allowlist validator for `extractor-failed` skip details at Stop commit time.
 
     Returns ``text`` unchanged iff it strictly matches the structured crash
-    diagnostic grammar with a shipped module basename and matching fingerprint;
+    diagnostic grammar with an allowlisted exception class, static shipped
+    module basename, shipped function symbol, and matching fingerprint;
     otherwise returns ``None`` so the caller falls back to ``commit_safe_prose``.
     """
     if not isinstance(text, str) or not text or len(text) > _EXTRACTOR_DIAG_MAX_BYTES:

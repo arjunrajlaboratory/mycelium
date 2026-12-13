@@ -1210,3 +1210,238 @@ def test_strict_capture_still_exits_70_and_cleans_temp_file(tmp_path: Path) -> N
     assert "extractor exited 70" in result.stderr
     assert "boom" in result.stderr
     assert list(custom_tmp.glob("mycelium-extractor-err.*")) == []
+
+
+def test_extractor_crash_diagnostic_rejects_forged_function_and_custom_exception(
+    tmp_path: Path,
+) -> None:
+    """Arbitrary function names (PRIVATE_CASE_714) and custom *Error classes
+    (PatientExampleError) must be normalized/rejected and never survive into
+    committed manifests, even with a matching SHA-256 fingerprint."""
+    import extract_data_lineage as stop_mod
+    import lineage_redact as lr
+
+    # 1. Forged non-existent function name with valid matching fingerprint.
+    fp_func = lr.extractor_crash_fingerprint(
+        "extract_data_lineage_event",
+        "ValueError",
+        "extract_data_lineage_event.py",
+        12,
+        "PRIVATE_CASE_714",
+    )
+    forged_func_diag = {
+        "component": "extract_data_lineage_event",
+        "exception_class": "ValueError",
+        "module": "extract_data_lineage_event.py",
+        "line": 12,
+        "function": "PRIVATE_CASE_714",
+        "fingerprint": fp_func,
+    }
+    forged_func_detail = (
+        f"exit 70: ValueError at extract_data_lineage_event.py:12 in PRIVATE_CASE_714 [fp:{fp_func}]"
+    )
+    assert lr.format_extractor_crash_detail(70, forged_func_diag) is None
+    assert (
+        lr.parse_extractor_crash_stderr(
+            lr.EXTRACTOR_DIAG_PREFIX + json.dumps(forged_func_diag) + "\n", 70
+        )
+        is None
+    )
+    assert lr.commit_safe_extractor_crash_detail(forged_func_detail) is None
+    committed_func = stop_mod.commit_skip({
+        "ts": "2026-12-13T00:00:00Z",
+        "kind": "skip",
+        "skip_id": "k-func",
+        "skip_reason": "extractor-failed",
+        "detail": forged_func_detail,
+        "bash_cmd": "python3 analysis.py",
+    })
+    assert "PRIVATE_CASE_714" not in committed_func["detail"]
+
+    # 2. Forged function name under module='unknown' with valid matching fingerprint.
+    fp_unk = lr.extractor_crash_fingerprint(
+        "extract_data_lineage_event",
+        "ValueError",
+        "unknown",
+        0,
+        "PRIVATE_CASE_714",
+    )
+    assert (
+        lr.commit_safe_extractor_crash_detail(
+            f"exit 70: ValueError at unknown:0 in PRIVATE_CASE_714 [fp:{fp_unk}]"
+        )
+        is None
+    )
+
+    # 3. Forged custom *Error exception class with valid matching fingerprint.
+    fp_exc = lr.extractor_crash_fingerprint(
+        "extract_data_lineage_event",
+        "PatientExampleError",
+        "extract_data_lineage_event.py",
+        12,
+        "main",
+    )
+    forged_exc_diag = {
+        "component": "extract_data_lineage_event",
+        "exception_class": "PatientExampleError",
+        "module": "extract_data_lineage_event.py",
+        "line": 12,
+        "function": "main",
+        "fingerprint": fp_exc,
+    }
+    forged_exc_detail = (
+        f"exit 70: PatientExampleError at extract_data_lineage_event.py:12 in main [fp:{fp_exc}]"
+    )
+    assert lr.format_extractor_crash_detail(70, forged_exc_diag) is None
+    assert (
+        lr.parse_extractor_crash_stderr(
+            lr.EXTRACTOR_DIAG_PREFIX + json.dumps(forged_exc_diag) + "\n", 70
+        )
+        is None
+    )
+    assert lr.commit_safe_extractor_crash_detail(forged_exc_detail) is None
+    committed_exc = stop_mod.commit_skip({
+        "ts": "2026-12-13T00:00:00Z",
+        "kind": "skip",
+        "skip_id": "k-exc",
+        "skip_reason": "extractor-failed",
+        "detail": forged_exc_detail,
+        "bash_cmd": "python3 analysis.py",
+    })
+    assert "PatientExampleError" not in committed_exc["detail"]
+
+    # 4. build_extractor_crash_diagnostic normalizes unknown exception classes to
+    # UnknownException BEFORE fingerprinting.
+    class PatientExampleError(Exception):
+        pass
+
+    try:
+        raise PatientExampleError("private message")
+    except PatientExampleError as exc:
+        diag = lr.build_extractor_crash_diagnostic(exc)
+
+    assert diag["exception_class"] == "UnknownException"
+    assert "PatientExampleError" not in json.dumps(diag)
+    rendered = lr.format_extractor_crash_detail(70, diag)
+    assert rendered is not None
+    assert lr.commit_safe_extractor_crash_detail(rendered) == rendered
+
+    # Stdlib re.error (lowercase __name__ == 'error' on Python <3.13) normalizes
+    # to 're.error' (or 'PatternError' on 3.13+) and round-trips through commit allowlist.
+    import re as re_mod
+
+    try:
+        re_mod.compile("[")
+    except re_mod.error as re_exc:
+        re_diag = lr.build_extractor_crash_diagnostic(re_exc)
+    assert re_diag["exception_class"] in {"re.error", "PatternError"}
+    re_rendered = lr.format_extractor_crash_detail(70, re_diag)
+    assert re_rendered is not None
+    assert lr.commit_safe_extractor_crash_detail(re_rendered) == re_rendered
+
+    # 5. End-to-end through mycelium-data-tracker.sh and Stop for both forged
+    # function name and custom *Error exception class.
+    repo = _repo(tmp_path)
+    sid = "forged-diag-session"
+    _start("claude", repo, sid)
+    scripts_dir = Path(__file__).resolve().parent
+
+    forged_fn_helper = tmp_path / "forged_fn_helper.py"
+    forged_fn_helper.write_text(
+        f"import json, sys\n"
+        f"sys.path.insert(0, {str(scripts_dir)!r})\n"
+        f"import lineage_redact as lr\n"
+        f"fp = lr.extractor_crash_fingerprint(\n"
+        f"    'extract_data_lineage_event', 'ValueError', 'extract_data_lineage_event.py', 12, 'PRIVATE_CASE_714'\n"
+        f")\n"
+        f"payload = {{\n"
+        f"    'component': 'extract_data_lineage_event',\n"
+        f"    'exception_class': 'ValueError',\n"
+        f"    'module': 'extract_data_lineage_event.py',\n"
+        f"    'line': 12,\n"
+        f"    'function': 'PRIVATE_CASE_714',\n"
+        f"    'fingerprint': fp,\n"
+        f"}}\n"
+        f"sys.stderr.write(lr.EXTRACTOR_DIAG_PREFIX + json.dumps(payload) + '\\n')\n"
+        f"sys.exit(70)\n"
+    )
+    r1 = _bash(
+        "claude",
+        repo,
+        sid,
+        "python3 analysis.py",
+        "mycelium-data-tracker.sh",
+        extra_env={"MYCELIUM_DATA_HELPER": str(forged_fn_helper)},
+    )
+    assert r1.returncode == 0, r1.stderr
+
+    custom_exc_helper = tmp_path / "custom_exc_helper.py"
+    custom_exc_helper.write_text(
+        f"import sys\n"
+        f"sys.path.insert(0, {str(scripts_dir)!r})\n"
+        f"import extract_data_lineage_event as ev\n"
+        f"class PatientExampleError(Exception):\n"
+        f"    pass\n"
+        f"def _boom(*a, **k):\n"
+        f"    raise PatientExampleError('secret')\n"
+        f"ev.build_event_for_detection = _boom\n"
+        f"sys.exit(ev._main_guarded())\n"
+    )
+    r2 = _bash(
+        "claude",
+        repo,
+        sid,
+        "python3 analysis.py",
+        "mycelium-data-tracker.sh",
+        extra_env={"MYCELIUM_DATA_HELPER": str(custom_exc_helper)},
+    )
+    assert r2.returncode == 0, r2.stderr
+
+    _stop("claude", repo, sid)
+    manifests = list((repo / ".living" / "log" / "data-lineage").glob("*.json"))
+    assert len(manifests) == 1
+    manifest_text = manifests[0].read_text()
+    assert "PRIVATE_CASE_714" not in manifest_text
+    assert "PatientExampleError" not in manifest_text
+    manifest = json.loads(manifest_text)
+    details = [s["detail"] for s in manifest["skipped"]]
+    assert "exit 70" in details
+    assert any("UnknownException at extract_data_lineage_event.py:" in d for d in details), details
+
+
+def test_extractor_crash_allowed_modules_covers_shipped_imports() -> None:
+    """Static crash-diagnostic module allowlist stays in sync with shipped scripts."""
+    import ast
+    import lineage_redact as lr
+
+    scripts_dir = Path(__file__).resolve().parent
+    allowed = lr._EXTRACTOR_DIAG_ALLOWED_MODULES
+    assert isinstance(allowed, frozenset)
+    for mod_file in allowed:
+        assert (scripts_dir / mod_file).is_file(), f"missing shipped script {mod_file}"
+
+    shipped = {
+        p.stem: p
+        for p in scripts_dir.glob("*.py")
+        if not p.name.startswith("test_") and p.name != "conftest.py"
+    }
+    seen: set[str] = set()
+    stack = ["extract_data_lineage_event"]
+    while stack:
+        mod = stack.pop()
+        if mod in seen or mod not in shipped:
+            continue
+        seen.add(mod)
+        tree = ast.parse(shipped[mod].read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".")[0]
+                    if top in shipped and top not in seen:
+                        stack.append(top)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                top = node.module.split(".")[0]
+                if top in shipped and top not in seen:
+                    stack.append(top)
+    missing = {f"{m}.py" for m in seen} - allowed
+    assert missing == set(), f"extractor imports missing from _EXTRACTOR_DIAG_ALLOWED_MODULES: {missing}"
