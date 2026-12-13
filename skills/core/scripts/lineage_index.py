@@ -64,6 +64,7 @@ import json
 import os
 import posixpath
 import re
+import shlex
 import stat
 import sys
 import tempfile
@@ -77,14 +78,16 @@ if str(HERE) not in sys.path:
 
 import io_observer  # noqa: E402
 
-BUILDER_VERSION = 7  # 4: slim overlaps keep their background flag; 5: edits keep single_path;
-#                     6: declared-step records; 7: dir members & verified wrapper join
+BUILDER_VERSION = 8  # 4: slim overlaps keep their background flag; 5: edits keep single_path;
+#                     6: declared-step records; 7: dir members & verified wrapper join;
+#                     8: wrapper argv & partial-step verification
 DECLARED_SCHEMA = "mycelium.declared_steps.v1"
 INDEX_SCHEMA = "mycelium.lineage_index.v1"
 QUERY_SCHEMA = "mycelium.lineage_query.v1"
 DEFAULT_MAX_BYTES = 4 * 1024**3
 _MAX_WRAPPER_BYTES = 256 * 1024
 _WRAPPER_SUFFIXES = (".sh", ".bash", ".zsh")
+_STEP_TRUNCATED_MARK = "\u2026[truncated]"
 LOCK_TIMEOUT_SECONDS = 2.0
 MANIFEST_DIR = Path(".living") / "log" / "data-lineage"
 DECLARED_DIR = Path(".living") / "log" / "declared-steps"
@@ -276,6 +279,75 @@ def _frame(raw: Any, rel: Any, record_root: Any, root_real: str,
 # Per-source contributions
 
 
+def _valid_step_tokens(raw: Any, *, allow_empty: bool) -> list[str] | None:
+    """Return a copy of ``raw`` iff it is a list of non-truncated strings."""
+    if not isinstance(raw, list) or (not allow_empty and not raw):
+        return None
+    if not all(isinstance(a, str) and not a.endswith(_STEP_TRUNCATED_MARK) for a in raw):
+        return None
+    return list(raw)
+
+
+def _unwrap_canonical_shlex_quote(token: str) -> str:
+    """Unwrap ``token`` iff it is the exact canonical ``shlex.quote`` form of one word."""
+    if len(token) >= 2 and token[0] == "'" and token[-1] == "'":
+        try:
+            parts = shlex.split(token, comments=False, posix=True)
+        except ValueError:
+            return token
+        if len(parts) == 1 and shlex.quote(parts[0]) == token:
+            return parts[0]
+    return token
+
+
+def _is_supported_shell_bin(token: str) -> bool:
+    """Whether ``token`` names ``sh``, ``bash``, or ``zsh`` (raw or canonically shlex-quoted)."""
+    if not token or token.endswith("/") or "\x00" in token:
+        return False
+    unquoted = _unwrap_canonical_shlex_quote(token)
+    if not unquoted or unquoted.endswith("/") or "\x00" in unquoted:
+        return False
+    return os.path.basename(unquoted) in ("sh", "bash", "zsh")
+
+
+def _argv_script_matches(
+    token: str,
+    script_rel: str,
+    root_real: str,
+    *,
+    under_shell: bool,
+) -> bool:
+    """Whether an ``argv`` script operand names ``script_rel`` without contradiction.
+
+    Accepts raw or canonically ``shlex.quote``-wrapped tokens. Rejects empty
+    strings, trailing slashes, redacted ``<v>`` components, ``..`` / ``.``
+    segments (beyond leading ``./`` on relative paths), and leading ``-``
+    when invoked under a shell (``sh``/``bash``/``zsh`` parse it as an option).
+    """
+    if not token or "\x00" in token:
+        return False
+    unquoted = _unwrap_canonical_shlex_quote(token)
+    if not unquoted or "\x00" in unquoted or unquoted.endswith("/"):
+        return False
+    if under_shell and unquoted.startswith("-"):
+        return False
+    if os.path.isabs(unquoted):
+        if any(part in (".", "..", "<v>") for part in unquoted.split("/") if part):
+            return False
+        framed, frame = _frame(unquoted, None, None, root_real)
+        return frame == "repo" and framed == script_rel
+    rel = unquoted
+    while rel.startswith("./"):
+        rel = rel[2:]
+    if not rel or rel.startswith("/") or rel.endswith("/"):
+        return False
+    parts = rel.split("/")
+    if any(not part or part in (".", "..", "<v>") for part in parts):
+        return False
+    script_parts = script_rel.split("/")
+    return len(parts) <= len(script_parts) and parts == script_parts[-len(parts):]
+
+
 def _event_ref(record: dict[str, Any], *, kind: str, manifest: str, session_id: Any,
                ident: str, synthetic: bool) -> dict[str, Any]:
     host_session = record.get("host_session_id") or record.get("observation_session")
@@ -308,15 +380,31 @@ def _event_ref(record: dict[str, Any], *, kind: str, manifest: str, session_id: 
     call_iso = record.get("call_isolation")
     if call_iso in ("single-stage", "unisolated"):
         ref["call_isolation"] = call_iso
-    step_obj = record.get("step")
-    if isinstance(step_obj, dict):
-        raw_sargs = step_obj.get("script_args")
-        if isinstance(raw_sargs, list) and all(isinstance(a, str) for a in raw_sargs):
-            ref["script_args"] = list(raw_sargs)
-        else:
-            raw_argv = step_obj.get("argv")
-            if isinstance(raw_argv, list) and raw_argv and all(isinstance(a, str) for a in raw_argv):
-                ref["script_argv"] = list(raw_argv)
+    if "step" in record:
+        step_obj = record.get("step")
+        if isinstance(step_obj, dict):
+            # Per provenance-schema.json, `partial` and `truncated` are only
+            # permitted as `const: true` when present; any presence disqualifies.
+            step_partial = ("partial" in step_obj) or ("truncated" in step_obj)
+            if "script_args" in step_obj:
+                sargs = _valid_step_tokens(step_obj.get("script_args"), allow_empty=True)
+                if sargs is not None:
+                    ref["script_args"] = sargs
+                else:
+                    step_partial = True
+            if "argv" in step_obj:
+                sargv = _valid_step_tokens(step_obj.get("argv"), allow_empty=False)
+                if sargv is not None:
+                    ref["script_argv"] = sargv
+                else:
+                    step_partial = True
+            elif any(k in step_obj for k in ("executable", "interpreter", "wrappers")):
+                # Modern runner record missing `argv`: cannot prove no args were passed.
+                step_partial = True
+            if step_partial:
+                ref["script_step_partial"] = True
+        elif step_obj is not None:
+            ref["script_step_partial"] = True
     if synthetic:
         ref["synthetic"] = True
     return ref
@@ -2200,19 +2288,36 @@ class Index:
         if not script_rel.lower().endswith(_WRAPPER_SUFFIXES):
             return False
         script_args: list[str] | None = None
-        raw_sargs = ev.get("script_args")
-        if isinstance(raw_sargs, list) and all(isinstance(a, str) for a in raw_sargs):
-            script_args = raw_sargs
-        else:
-            raw_argv = ev.get("script_argv")
-            if isinstance(raw_argv, list) and raw_argv and all(isinstance(a, str) for a in raw_argv):
-                script_base = os.path.basename(script_rel)
-                if os.path.basename(raw_argv[0]) == script_base:
-                    script_args = raw_argv[1:]
+        if ev.get("script_step_partial"):
+            script_args = None
+        elif "script_argv" in ev:
+            raw_argv = _valid_step_tokens(ev.get("script_argv"), allow_empty=False)
+            has_sargs = "script_args" in ev
+            raw_sargs = (
+                _valid_step_tokens(ev.get("script_args"), allow_empty=True) if has_sargs else None
+            )
+            if raw_argv is not None and (not has_sargs or raw_sargs is not None):
+                argv_args: list[str] | None = None
+                if _argv_script_matches(
+                    raw_argv[0], script_rel, self.root_real, under_shell=False
+                ):
+                    argv_args = raw_argv[1:]
                 elif (len(raw_argv) >= 2
-                      and os.path.basename(raw_argv[0]) in ("sh", "bash", "zsh")
-                      and os.path.basename(raw_argv[1]) == script_base):
-                    script_args = raw_argv[2:]
+                      and _is_supported_shell_bin(raw_argv[0])
+                      and _argv_script_matches(
+                          raw_argv[1], script_rel, self.root_real, under_shell=True
+                      )):
+                    argv_args = raw_argv[2:]
+                if argv_args is None:
+                    script_args = None
+                elif raw_sargs and raw_sargs != argv_args:
+                    script_args = None
+                else:
+                    script_args = argv_args
+        else:
+            raw_sargs = _valid_step_tokens(ev.get("script_args"), allow_empty=True)
+            if raw_sargs is not None:
+                script_args = raw_sargs
         args_key = tuple(script_args) if script_args is not None else None
         memo_key = (script_rel, script_sha, tool, workflow_file, step_name, args_key)
         cached = self._wrapper_runs_memo.get(memo_key)
