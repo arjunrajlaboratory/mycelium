@@ -520,7 +520,9 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
 - **The `agy` CLI is its own host, not an App stand-in.** It has its own
   profile (`--profile cli`, host `antigravity-cli`, data root
   `~/.gemini/antigravity-cli`). A CLI audit certifies the CLI only; it never
-  replaces an App audit. `agy -p` never prompts, so it cannot test approvals.
+  replaces an App audit. `agy -p` never prompts, so it cannot test the App's
+  approval UI; it can test `agy`'s own permission engine against Mycelium's
+  hook (the approval A/B in the CLI's section below).
 
 ### Antigravity CLI (`agy`)
 
@@ -534,10 +536,11 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
   the check end to end, with no one at a window. Run a candidate and its base
   commit as an A/B pair. Drive a second turn with `--conversation <cid> -p
   ...`, taking the ID from the first run's `init` event. Run the App once per
-  release, or after an App update, and for anything `agy -p` cannot show,
-  such as approvals, permission modes, and the App's UI. A change to the
+  release, or after an App update, and for anything `agy -p` cannot show:
+  the App's approval UI (Request Review dialogs, "Always Allow" grants), its
+  permission-mode settings, and the rest of its UI. A change to the
   PreToolUse handler still needs the App approval check that the review
-  checklist requires before it ships.
+  checklist requires before it ships; run the headless approval A/B first.
 
 - **Edits credited by Stop recovery arrive after every command of the turn.**
   On `agy` an edit's activity often reaches Mycelium only at Stop, so lifecycle
@@ -577,7 +580,31 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
 - **Print mode refuses silently.** A tool call needing approval is
   soft-denied, and the run still exits 0. Read the `stream-json` events
   (`step_update` carries each step's tool, arguments and state) before
-  blaming dispatch.
+  blaming dispatch. Which calls need approval depends on the mode: in the
+  default `auto` mode commands run; under `--mode accept-edits` edits run and
+  a command is auto-denied, with a notice on stderr and `denied_actions` in
+  the final `result`, and the turn ends there, before Stop. The `init`
+  event's `permission_mode` reads `request-review` in every mode; the log's
+  `Print mode: applying agent mode <mode>` names the real one.
+- **Headless approval A/B.** The "Approvals" section of
+  `skills/lifecycle-audit/references/antigravity-cli.md` runs one prompt (a
+  new file, an edit, an unapproved `touch`) under `accept-edits` and `auto`,
+  each with the candidate installed and with a hook-less workspace plugin
+  named `mycelium` in its place. The shadow is needed because a global
+  `~/.gemini/config/plugins/mycelium` would otherwise run in the control.
+  Outcomes must match pairwise, and so must the submitted calls: a pair
+  whose agent rewrote a probe is inconclusive. Mycelium's PreToolUse fires
+  before `agy`'s permission check (the denied command has a `pre` record and
+  no `post`), so the run shows that its `allow` grants nothing. Count only
+  real `pre` records: the observer writes a synthetic one with
+  `start_unknown` when a call reaches Post without a Pre. It covers `agy`'s permission
+  engine, not the App's approval UI. Judge a denial by `denied_actions`, the
+  stderr notice and the missing side effect: on 1.5.30 a denied step's last
+  `step_update` once said `DONE` (the store said cancelled) in the control.
+  Rules for allowing commands live in `~/.gemini/antigravity-cli/settings.json`,
+  the user's own file: never edit it for an audit. `agy --settings` takes
+  settings for one session, never saved; an allow-rule arm with it needs the
+  maintainer's OK.
 - **Hook failures are in the run's log**, not the stream:
   `~/.gemini/antigravity-cli/cli.log` for the latest run, kept as
   `~/.gemini/antigravity-cli/log/cli-<timestamp>.log`. Look for

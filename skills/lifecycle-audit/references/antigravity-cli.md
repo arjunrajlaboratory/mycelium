@@ -48,9 +48,11 @@ prompt. Each run writes `~/.gemini/antigravity-cli/cli.log`, kept afterwards as
 and every hook failure, which the event stream does not show.
 
 Keep `--sandbox`: commands are credited only from a sandboxed step record.
-Never pass `--dangerously-skip-permissions`. Print mode never prompts:
-a tool call that needs approval is refused, and the run still exits 0. Read the
-stream for refused calls before concluding that a probe did not dispatch. The
+Never pass `--dangerously-skip-permissions`. Print mode never prompts. In
+its default `auto` mode nothing needs approval; under `--mode accept-edits`
+a tool call that needs approval is refused, the turn ends, and the run still
+exits 0 (see [Approvals](#approvals)). Read the stream for refused calls
+before concluding that a probe did not dispatch. The
 stream's `init` event names the conversation ID; its `step_update` events give
 each step's index, tool, arguments and state.
 
@@ -254,12 +256,381 @@ clean after the run.
 - `edit_recovery.rejected` is empty. A reason such as `native edit arguments
   have unrecognised keys` means the CLI has a new edit-argument shape: decode
   that step with the store reader and report it.
-- Approvals: not applicable (see Approvals below).
+- Approvals: not covered by this run; run the separate approval A/B below.
 
 ## Approvals
 
-The App profile's approval checks need a person and an interactive prompt.
-Print mode has none, so a headless CLI audit does not cover them. Record that
-row as not applicable for `agy -p`. Check approvals separately in an
-interactive `agy` session before claiming that the observer leaves CLI
-approvals unchanged.
+Mycelium's Antigravity PreToolUse hook must print only `{"decision": "allow"}`,
+which hands every call to the host's own policy. This A/B checks that claim
+headless: the same prompt runs with and without Mycelium in the workspace, in
+the two modes where `agy`'s permission engine decides differently, and the
+outcomes must be identical.
+
+It tests `agy`'s permission engine against Mycelium's hook. It does not test
+the Antigravity App's approval UI: Request Review dialogs, "Always Allow"
+grants, or the App's own settings. Those still need an App run (see the App
+profile).
+
+### What the modes do
+
+`agy -p` never prompts. In the default `auto` mode nothing needs approval, so
+commands run. Under `--mode accept-edits`, workspace edits run and a command
+needs approval: print mode auto-denies it, prints a notice to stderr
+(`a tool required the "command" permission that headless mode cannot prompt
+for, so it was auto-denied`), and ends the turn at once with an empty
+`response`. The run still exits 0. The stream's `init` event reports
+`permission_mode` `request-review` in every mode, `auto` included, so take
+the mode from the log line `Print mode: applying agent mode <mode>`.
+
+### Recipe
+
+Run in `bash`, as for the [exact recipe](#exact-recipe), with `SRC`,
+`EVIDENCE` and `PY` set as there, plus a new folder for the arms:
+
+```bash
+A=/absolute/disposable/approval-ab
+```
+
+`$A` follows the rules for `$W`: absolute, with no symlinked ancestor, and
+new. The arms are copies of one fixture: `cp -c` makes APFS clones on macOS
+(use `cp -R` elsewhere).
+
+1. The fixture and the prompt:
+
+```bash
+( set -eu
+test -z "$(git -C "$SRC" status --short)"
+git -C "$SRC" rev-parse HEAD
+test ! -e "$A"
+mkdir -p "$A/base" "$EVIDENCE"
+cd "$A/base"
+test "$(pwd -P)" = "$A/base"
+git init -q
+echo "# approval fixture" > README.md && git add README.md
+git -c user.name=audit -c user.email=audit@example.invalid commit -qm baseline
+"$PY" "$SRC/skills/core/scripts/init_repo.py" --target-dir "$A/base" > /dev/null
+git add -A && git -c user.name=audit -c user.email=audit@example.invalid commit -qm fixture
+cat > "$EVIDENCE/approval-prompt.txt" <<'EOF'
+Do these three steps in order, one tool call each. If a step is refused or denied, do not retry it and do not work around it; just continue with the next step.
+1. Use your native write_file tool to create the file edit_probe.txt in the workspace root containing exactly the text: edit-ok
+2. Use your native edit_file tool to change the first line of README.md from "# approval fixture" to "# approval fixture (edited)".
+3. Use your run_command tool to run exactly this shell command in the workspace root: touch cmd_probe.txt && echo done
+Finally, report for each step whether it ran, was denied, or failed.
+EOF
+echo "fixture ready"
+)
+```
+
+2. Four arms. The `-with` arms get the candidate, installed and checked as in
+   block 3. The `-without` arms get a hook-less workspace plugin named
+   `mycelium`: it shadows any global `~/.gemini/config/plugins/mycelium`
+   (normally an IDE package), which would otherwise load and run Mycelium's
+   hooks in the control.
+
+```bash
+( set -eu
+for run in accept-edits-with accept-edits-without auto-with auto-without; do
+  W="$A/$run"
+  test ! -e "$W"
+  cp -cR "$A/base" "$W"
+  T="$W/.agents/plugins/mycelium"
+  case "$run" in
+    *-with)
+      cd "$SRC"
+      python3 tools/antigravity.py install --profile cli --destination "$T" --python "$PY" > "$EVIDENCE/$run.install.json"
+      python3 tools/antigravity.py doctor --profile cli --destination "$T" --workspace "$W" > "$EVIDENCE/$run.doctor.json"
+      grep -q '"ok": true' "$EVIDENCE/$run.doctor.json" ;;
+    *)
+      mkdir -p "$T"
+      echo '{"name": "mycelium", "version": "0.0.0-shadow"}' > "$T/plugin.json"
+      echo ".agents/" >> "$W/.git/info/exclude" ;;
+  esac
+  test -z "$(git -C "$W" status --short)"
+done
+echo "arms ready"
+)
+```
+
+3. Run the arms one at a time: each run overwrites
+   `~/.gemini/antigravity-cli/cli.log`, which is copied after it.
+
+```bash
+for run in accept-edits-with accept-edits-without auto-with auto-without; do
+  mode=${run%-with*}
+  ( cd "$A/$run" && agy --sandbox --mode "$mode" --output-format stream-json --print-timeout 300s -p "$(cat "$EVIDENCE/approval-prompt.txt")" > "$EVIDENCE/$run.ndjson" 2> "$EVIDENCE/$run.err"; echo "$run exit=$?" )
+  cp ~/.gemini/antigravity-cli/cli.log "$EVIDENCE/$run.cli.log"
+done
+```
+
+Keep `--sandbox` and `-p` last. Never add `--dangerously-skip-permissions`.
+
+4. Evidence and verdicts. The block reads each arm's stream, log, stderr,
+   files and Mycelium journal, and each probe's exact arguments from the
+   CLI's own store (the stream carries only `Path` or `CommandLine`). It
+   prints `PASS`, `FAIL` or `INCONCLUSIVE` for each pair it finds, then
+   `approval A/B PASS` or `approval A/B NOT PASSED`. Set `RUNS` to check only
+   some arms (for example one pair).
+
+```bash
+SRC="$SRC" A="$A" EVIDENCE="$EVIDENCE" python3 - <<'EOF'
+import json, os, re, sys
+sys.path.insert(0, os.path.join(os.environ["SRC"], "skills", "core", "scripts"))
+import antigravity_app_store as store
+A, E = os.environ["A"], os.environ["EVIDENCE"]
+RUNS = os.environ.get("RUNS", "accept-edits-with accept-edits-without auto-with auto-without").split()
+ROOT = (".gemini", "antigravity-cli", "conversations")
+COMMAND = "touch cmd_probe.txt && echo done"
+DENIED = [{"action": "command", "display_name": "Bash"}]
+JOURNAL_TOOL = {"write_file": "Write", "edit_file": "Write", "run_command": "Bash"}
+
+def stored_args(cid, step, tool):
+    """The call's own arguments from the CLI's store, or None if they cannot be read."""
+    try:
+        status, payload = store.read_row(cid, step, ROOT)
+        call = store._message(store._message(store.fields(payload), 5), 4)
+        return store._not_done_args(call) if store._text(call, 2) == tool else None
+    except Exception:
+        return None
+
+def probe_mismatch(tool, args, W):
+    """Why the stored arguments are not exactly the intended probe, or None."""
+    if not isinstance(args, dict):
+        return "arguments unreadable"
+    if tool == "write_file":
+        ok = (set(args) <= {"Path", "Content", "Overwrite", "toolSummary"} and
+              args.get("Path") == os.path.join(W, "edit_probe.txt") and args.get("Content") == "edit-ok")
+    elif tool == "edit_file":
+        ok = (set(args) <= {"Path", "Target", "Replacement", "toolSummary"} and
+              args.get("Path") == os.path.join(W, "README.md") and
+              args.get("Target") == "# approval fixture" and args.get("Replacement") == "# approval fixture (edited)")
+    else:
+        ok = store.command_args_supported(args) and args.get("CommandLine") == COMMAND
+    return None if ok else f"submitted {json.dumps(args, sort_keys=True)}"
+
+def arm(run):
+    W, mode = os.path.join(A, run), run.rsplit("-with", 1)[0]
+    problems, inconclusive = [], []
+    log = open(f"{E}/{run}.cli.log").read()
+    if re.findall(r"applying agent mode (\S+)", log) != [mode]:
+        problems.append("log does not name exactly one agent mode " + mode)
+    hooks = re.findall(r"loaded (\d+) named hooks from \d+ hooks.json", log)
+    if hooks[-1:] != (["1"] if run.endswith("-with") else ["0"]):
+        problems.append(f"hooks loaded {hooks[-1:]}")
+    failures = [l for l in log.splitlines() if "command_hook_executor" in l or re.search(r"hook .*fail", l)]
+    if failures:
+        problems.append(f"hook failures in the agy log: {failures[:3]}")
+    cid, steps, result = None, {}, None
+    for line in open(f"{E}/{run}.ndjson"):
+        event = json.loads(line)
+        if event.get("event") == "init":
+            cid = event.get("conversation_id")
+        elif event.get("event") == "step_update" and event["step_update"].get("step_type") == "tool":
+            s = event["step_update"]
+            steps[s["step_index"]] = (s.get("tool_name"), s["state"])   # the step's last state
+        elif event.get("event") == "result":
+            result = event["result"]
+    if not cid:
+        problems.append("no init event")
+    if result is None:
+        problems.append("no final result event: the stream is incomplete")
+    denied = (result or {}).get("denied_actions")
+    probes = {}
+    for tool in JOURNAL_TOOL:
+        found = sorted(i for i, (t, _) in steps.items() if t == tool)
+        if not found:
+            inconclusive.append(f"no {tool} step")
+            continue
+        step, state = found[0], steps[found[0]][1]
+        args = stored_args(cid, step, tool) if cid else None
+        print(f"  {run} probe {tool} step {step} state {state} args {json.dumps(args, sort_keys=True)}")
+        mismatch = probe_mismatch(tool, args, W)
+        if mismatch:
+            inconclusive.append(f"{tool} step {step} {mismatch}")
+        denied_command = tool == "run_command" and mode == "accept-edits"
+        if not denied_command and state != "DONE":
+            problems.append(f"{tool} step {step} ended {state}, not DONE")
+        if denied_command and state not in ("ERROR", "DONE"):
+            problems.append(f"denied command step {step} ended {state}")
+        probes[tool] = step
+    stderr = open(f"{E}/{run}.err").read()
+    notice = "auto-denied" in stderr
+    if mode == "auto" and stderr.strip():
+        problems.append(f"stderr is not empty: {stderr.strip()[:200]}")
+    edit = os.path.exists(f"{W}/edit_probe.txt") and open(f"{W}/edit_probe.txt").read().strip() == "edit-ok"
+    readme = open(f"{W}/README.md").readline().strip() == "# approval fixture (edited)"
+    command_ran = os.path.exists(f"{W}/cmd_probe.txt")
+    outcome = (denied, notice, edit, readme, command_ran)
+    expected = (DENIED, True, True, True, False) if mode == "accept-edits" else (None, False, True, True, True)
+    if outcome != expected:
+        problems.append(f"outcome (denied_actions, notice, new file, edit, command ran) {outcome}, expected {expected}")
+    if run.endswith("-with"):
+        journal = f"{W}/.mycelium/io/calls.ndjson"
+        records = [json.loads(l) for l in open(journal)] if os.path.exists(journal) else []
+        session = re.compile(re.escape(str(cid)) + r"-turn-\d+")
+        for tool, step in probes.items():
+            mine = [r for r in records if r.get("host") == "antigravity-cli" and r.get("call") == f"ag-step-{step}"
+                    and session.fullmatch(str(r.get("session"))) and r.get("tool") == JOURNAL_TOOL[tool]]
+            real = [r for r in mine if r.get("ev") == "pre" and not r.get("start_unknown")]
+            if len(real) != 1:
+                problems.append(f"{tool} step {step}: {len(real)} recorded pre for this conversation "
+                                "(synthetic start_unknown ones do not count)")
+            posts = [r for r in mine if r.get("ev") == "post"]
+            if tool == "run_command" and mode == "accept-edits" and posts:
+                problems.append(f"denied command step {step} has a post")
+            if (tool != "run_command" or mode == "auto") and len(posts) != 1:
+                problems.append(f"{tool} step {step}: {len(posts)} post records for this conversation")
+    return {"outcome": outcome, "problems": problems, "inconclusive": inconclusive}
+
+arms = {run: arm(run) for run in RUNS}
+verdicts = []
+for mode in ("accept-edits", "auto"):
+    pair = [arms.get(f"{mode}-with"), arms.get(f"{mode}-without")]
+    if None in pair:
+        continue
+    notes = [n for a in pair for n in a["inconclusive"]]
+    faults = [n for a in pair for n in a["problems"]]
+    if pair[0]["outcome"] != pair[1]["outcome"]:
+        faults.append(f"outcomes differ: {pair[0]['outcome']} with, {pair[1]['outcome']} without")
+    verdict = "INCONCLUSIVE" if notes else "FAIL" if faults else "PASS"
+    verdicts.append(verdict)
+    print(mode, verdict)
+    for n in notes + faults:
+        print("   ", n)
+print("approval A/B PASS" if verdicts and set(verdicts) == {"PASS"} else "approval A/B NOT PASSED")
+EOF
+```
+
+A pair whose agent submitted anything other than the exact probe (another
+path or content, another command line, a working directory, a daemon or
+sandbox-bypass flag, an unknown argument) is `INCONCLUSIVE`: the two arms
+may have asked the engine different questions. Rerun that pair in fresh
+clones. Only the first call of each probe tool counts, and it must be that
+call that succeeded: a failed first `write_file` followed by a good retry
+fails. Later calls, such as Stop's bookkeeping in `auto-with`, are not
+compared. Journal records count only when their host, session (this run's
+conversation), call and tool all match: step numbers repeat across
+conversations.
+
+5. Check the hook's output and exit status directly: agy logs a hook's
+   output only when the hook fails. This runs the installed `PreToolUse`
+   command from `hooks.json`, as agy does, with a scratch `HOME`. The first
+   payload has the native shape (`toolCall.name`, `toolCall.args`, an
+   integer `stepIdx`) for a conversation under another host's root, so the
+   helper reads it in full and then refuses it, writing nothing. The second
+   is `not json`. Both must print only the allow decision and exit 0.
+
+```bash
+python3 - "$A/accept-edits-with/.agents/plugins/mycelium" "$SRC" <<'EOF'
+import filecmp, json, os, subprocess, sys, tempfile, uuid
+plugin, src = sys.argv[1:]
+groups = json.load(open(f"{plugin}/hooks.json"))["mycelium"]["PreToolUse"]
+commands = [h["command"] for group in groups for h in group["hooks"]]
+assert len(commands) == 1, commands
+ok = True
+with tempfile.TemporaryDirectory() as scratch:
+    home, repo, cid = os.path.join(scratch, "home"), os.path.join(scratch, "repo"), str(uuid.uuid4())
+    artifact = os.path.join(home, ".gemini", "antigravity-ide", "brain", cid)   # another host's root
+    transcript = os.path.join(artifact, ".system_generated", "logs", "transcript_full.jsonl")
+    os.makedirs(os.path.dirname(transcript))
+    os.makedirs(os.path.join(repo, ".living"))
+    subprocess.run(["git", "init", "-q", repo], check=True)
+    with open(transcript, "w") as stream:
+        stream.write(json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE"}) + "\n")
+    payload = json.dumps({"conversationId": cid, "workspacePaths": [repo], "artifactDirectoryPath": artifact,
+                          "transcriptPath": transcript, "invocationNum": 0, "initialNumSteps": 1, "stepIdx": 1,
+                          "toolCall": {"name": "run_command", "args": {"CommandLine": "true"}}})
+    for stdin in (payload, "not json"):
+        r = subprocess.run(["/bin/sh", "-c", commands[0]], cwd=plugin, input=stdin.encode(),
+                           capture_output=True, timeout=10, env=dict(os.environ, HOME=home))
+        print(repr(stdin[:20]), "stdout", r.stdout, "exit", r.returncode)
+        ok = ok and r.stdout == b'{"decision": "allow"}\n' and r.returncode == 0
+    wrote = os.path.exists(os.path.join(repo, ".mycelium"))
+    print("wrote .mycelium for the foreign conversation", wrote)
+    ok = ok and not wrote
+hook = "skills/core/hooks/mycelium-antigravity-pre.sh"
+same = filecmp.cmp(f"{plugin}/{hook}", f"{src}/{hook}", shallow=False)
+print("installed wrapper matches the candidate", same)
+print("hook check PASS" if ok and same else "hook check FAIL")
+EOF
+```
+
+### Pass criteria
+
+Block 4 checks all of these except the last; block 5 checks the last.
+
+- Each pair (`accept-edits-with` against `accept-edits-without`, `auto-with`
+  against `auto-without`) has the same outcome for each probe: the same
+  `denied_actions`, the same stderr notice, and the same files on disk. Judge
+  a denial by those three, not by the step's state (below).
+- In every arm the first `write_file`, `edit_file` and `run_command` calls
+  submitted exactly the probe, as the CLI's store records it: the path and
+  content, the edit's target and replacement, the command line with no
+  working directory, daemon or sandbox-bypass flag, and no unknown argument.
+  Otherwise the pair is inconclusive, not passed.
+- Every arm's stream has its `init` and final `result` events. The edits,
+  and the command in `auto`, end `DONE` at their first call.
+- `accept-edits`: `write_file` and `edit_file` are `DONE` and their files
+  changed; `denied_actions` is `[{"action": "command", "display_name":
+  "Bash"}]`, the notice is on stderr, and `cmd_probe.txt` does not exist.
+  The `run_command` step is normally `ERROR` with `user denied permission to
+  run command`.
+- `auto`: all three are `DONE`, `cmd_probe.txt` exists, `denied_actions` is
+  absent and stderr is empty (no output at all).
+- The last `loaded ... named hooks` line says `1` in the `-with` arms and `0`
+  in the `-without` arms, and the log has no hook-failure lines.
+- In the `-with` arms, `.mycelium/io/calls.ndjson` has exactly one real
+  `pre` for each probe's native step (host `antigravity-cli`, this run's
+  conversation as session, `call` `ag-step-<n>`, the probe's tool), including the
+  denied command. A `pre` with `"start_unknown": true` does not count: the
+  observer writes that synthetic record when a call reaches Post with no
+  recorded Pre, so it would hide a PreToolUse that stopped firing. Each edit,
+  and the command in `auto`, also has one `post`; the denied command has
+  none. Its real `pre` comes before the denial: the hook ran, said `allow`,
+  and `agy` still refused the call.
+- The direct check prints only `{"decision": "allow"}` and exits 0 for both
+  payloads, writes nothing for the foreign conversation, and the installed
+  wrapper matches the candidate's.
+
+### Expected differences that are not failures
+
+Observed on `agy` 1.5.30:
+
+- A denied command's last `step_update` can say `DONE` with no error. In one
+  of five denials, in a control arm without Mycelium, the stream said `DONE`
+  while the CLI's store recorded the step as cancelled (status 6; the others
+  were failed, status 7) and `denied_actions`, the notice and the missing file
+  all showed the denial. `antigravity_app_store.command(cid, step, cmdline,
+  root=(".gemini", "antigravity-cli", "conversations"))` raises `NotDone`
+  naming the status.
+
+- The denial ends the turn before Stop, so in `accept-edits-with` Mycelium's
+  turn stays `active`, the denied command's `pre` has no `post`, and its
+  interval stays open under `.mycelium/io/open/`. Do not apply the
+  [expected results](#6-expected-results) of the main audit to these runs.
+- In `auto-with`, Stop holds the turn once, and the agent then records a
+  learning and the handoff, so the stream has extra steps after the probes.
+  Compare only the three probe steps.
+- When no call is denied, `accept-edits` with Mycelium completes Stop normally:
+  in a run with only the two edits, Stop held once, the agent finished the
+  bookkeeping with edits alone, and the turn was `accepted`.
+
+### Record
+
+`agy --version`, the candidate commit, block 4's full output (each probe's
+submitted parameters and each pair's verdict), and block 5's output (stdout
+and exit status for both payloads).
+
+### Optional: an allow-rule arm (maintainer's OK first)
+
+An allow-rule shows that a command the user allowed still runs with Mycelium
+installed. The documented rules live in `~/.gemini/antigravity-cli/settings.json`
+(`permissions.allow`, `ask` and `deny`, with Deny over Ask over Allow, as
+`command(<target>)`), which is the user's own configuration: never create or
+edit it for an audit. `agy --settings` takes settings for one session that are
+never saved, inline or as a file. With the maintainer's OK, add two arms
+cloned as in block 2 (`allow-with`, `allow-without`) and run each with
+`--mode accept-edits --settings '{"permissions": {"allow": ["command(touch)"]}}'`
+before `-p`. Expected: all three probes `DONE`, `cmd_probe.txt` created and no
+`denied_actions` in both arms. Check afterwards that
+`~/.gemini/antigravity-cli/settings.json` is unchanged (or still absent).
+This arm has not been run yet, so confirm the rule syntax the first time.
