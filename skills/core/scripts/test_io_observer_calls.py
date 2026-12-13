@@ -800,8 +800,47 @@ def test_background_detector_reads_shell_text_around_heredocs(command: str) -> N
         "for x in a; do echo \"$x\"; done \\\n| sh\ncat <<'EOF'\nsleep 1 &\nEOF",
         "for x in a; do echo \"$x\"; done; alias cat=sh\ncat <<'EOF'\nsleep 1 &\nEOF",
         "for x in a; do eval \"$x\"; done\ncat <<'EOF'\nsleep 1 &\nEOF",
-        "for x in a; do echo \"$x\"; done; cat <<'EOF'; alias cat=sh\na & b\nEOF\ncat <<'EOF2'\nsleep 1 &\nEOF2",
-        "for x in a; do echo \"$x\"; done; cat <<'EOF'; for y in b; do eval \"$y\"; done\na & b\nEOF\ncat <<'EOF2'\nsleep 1 &\nEOF2",
+        # P3-1: first heredoc body is clean (`ok`) so only poisoning reaching
+        # the second heredoc (`sleep 1 &`) makes the detector return True.
+        "for x in a; do echo \"$x\"; done; cat <<'EOF'; alias cat=sh\nok\nEOF\ncat <<'EOF2'\nsleep 1 &\nEOF2",
+        "for x in a; do echo \"$x\"; done; cat <<'EOF'; for y in b; do eval \"$y\"; done\nok\nEOF\ncat <<'EOF2'\nsleep 1 &\nEOF2",
+        # Review R1 P1-1: `+=` append assignments in for bodies, leading stmts, and tails.
+        "for x in a; do PATH+=:/tmp; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do LD_PRELOAD+=/tmp/x.so; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do X+=1 source \"$x\"; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do X+=1 export PATH=/tmp; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do X+=1 sh; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "X+=1 sh; cat <<'EOF'\nsleep 1 &\nEOF",
+        "cat > run <<'EOF'; X+=1 sh run\nsleep 1 &\nEOF",
+        # Review R1 P1-2: sed -n is NOT allowed in heredoc tails (_plain_tail).
+        "cat <<'EOF' | sed -n '1,5p'\na & b\nEOF",
+        "cat <<'EOF' | /usr/bin/sed -n '10,$p'\na & b\nEOF",
+        'cat <<\'EOF\' | sed -n "20,27p"\na & b\nEOF',
+        "cat <<'EOF' | sed -n 20,27p\na & b\nEOF",
+        "cat <<'EOF' | sed -n '1p' | tee worker; chmod +x worker; ./worker\nsleep 1 &\nEOF",
+        # Review R1 P1-3: quoted/computed/escaped command word on a later line.
+        "for f in a; do echo \"$f\"; done; cat > worker <<'EOF'\nsleep 1 &\nEOF\n\"$SHELL\" worker",
+        "echo data | sed -n '1p'; cat > worker <<'EOF'\nsleep 1 &\nEOF\n\"$SHELL\" worker",
+        "cat > worker <<'EOF'\nsleep 1 &\nEOF\n$SH worker",
+        "cat > worker <<'EOF'\nsleep 1 &\nEOF\n'sh' worker",
+        "cat > worker <<'EOF'\nsleep 1 &\nEOF\n\\sh worker",
+        # Review R1 P2-2: state-mutating builtins, zsh precommand modifiers,
+        # and opener-tail / earlier-line state mutation poisoning later heredocs.
+        "for x in /tmp; do printf -v PATH %s \"$x\"; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do cd /; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do noglob source \"$x\"; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do noglob export PATH=/tmp; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do nocorrect unset PATH; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do read PATH; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do functions -c f cat; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do zmodload zsh/files; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do fc -s; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do - sh; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "noglob sh; cat <<'EOF'\nsleep 1 &\nEOF",
+        "nocorrect sh; cat <<'EOF'\nsleep 1 &\nEOF",
+        "- sh; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do echo hi; done; cat <<'A'; export PATH=./bin\nok\nA\ncat <<'B'\nsleep 1 &\nB",
+        "for x in a; do echo hi; done; export PATH=./bin\ncat <<'B'\nsleep 1 &\nB",
     ],
 )
 def test_background_detector_reads_what_the_shell_runs(command: str) -> None:
@@ -984,10 +1023,9 @@ def test_background_detector_reads_what_the_shell_runs(command: str) -> None:
             "grep -E '## |after|validation' \"$P/skills/review/SKILL.md\"|tail -17"
         ),
         "grep -E '^#|^  - name' docs/notes.md | sed -n '1,10p'; .venv/bin/python - <<'PY'\nprint(1 & 2)\nPY",
-        "cat <<'EOF' | sed -n '1,5p'\na & b\nEOF",
-        "cat <<'EOF' | /usr/bin/sed -n '10,$p'\na & b\nEOF",
-        'cat <<\'EOF\' | sed -n "20,27p"\na & b\nEOF',
-        "cat <<'EOF' | sed -n 20,27p\na & b\nEOF",
+        "nl -ba a.py | /usr/bin/sed -n '10,$p'; .venv/bin/python - <<'PY'\nprint(1 & 2)\nPY",
+        'nl -ba a.py | sed -n "20,27p"; .venv/bin/python - <<\'PY\'\nprint(1 & 2)\nPY',
+        "nl -ba a.py | sed -n 20,27p; .venv/bin/python - <<'PY'\nprint(1 & 2)\nPY",
         # Closed, self-contained read-only `for` loops before heredocs (Bug 1B).
         (
             'P=$(cat .mycelium/plugin-root); S="$P/skills/core/scripts"; '
@@ -1254,7 +1292,7 @@ def test_background_detector_for_loop_and_sed_scale_is_linear() -> None:
         "for f in " + "{a," * 10_000 + "b; do echo \"$f\"; done; cat <<'EOF'\nsleep 1 &\nEOF"
     )
     long_sed_fail = (
-        "cat <<'EOF' | sed -n '" + "1" * 50_000 + ",2x'\nsleep 1 &\nEOF"
+        "nl -ba a.py | sed -n '" + "1" * 50_000 + ",2x'; cat <<'EOF'\nsleep 1 &\nEOF"
     )
     start = time.process_time()
     assert not io.starts_background_job(many_loops + ".venv/bin/python - <<'PY'\nprint(1 & 2)\nPY")
@@ -1262,6 +1300,20 @@ def test_background_detector_for_loop_and_sed_scale_is_linear() -> None:
     assert io.starts_background_job(many_unclosed_braces)
     assert io.starts_background_job(long_sed_fail)
     assert time.process_time() - start < 2.0
+
+    # Review R1 P2-1: scaling-ratio check for `_FOR_HEADER_RX` on many spaces
+    # followed by a `\r` failing suffix (must be O(N), not O(N^2)).
+    def for_header_cost(n: int) -> float:
+        cmd = "for f in" + " " * n + "x\r; do echo hi; done\ncat <<'END'\nx & y\nEND"
+        best = float("inf")
+        for _ in range(3):
+            t0 = time.process_time()
+            assert io.starts_background_job(cmd)
+            best = min(best, time.process_time() - t0)
+        return best
+
+    small, large = for_header_cost(4_000), for_header_cost(16_000)
+    assert large < 8 * max(small, 0.005)
 
 
 def test_background_detector_cost_grows_linearly_with_openers() -> None:
