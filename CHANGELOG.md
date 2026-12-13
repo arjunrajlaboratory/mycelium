@@ -25,6 +25,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   permission engine, not the Antigravity App's approval UI, which still needs
   an App run. No plugin code changed.
 
+### Changed
+
+- **The release gate checks Antigravity approvals headless every release.**
+  `tools/release_gate.py` now refuses Antigravity CLI audit evidence that
+  lacks the approval A/B's printed `approval A/B PASS` and `hook check PASS`
+  lines, or that records a failed run. The A/B (lifecycle-audit
+  `references/antigravity-cli.md`, "Approvals") shows that Mycelium's
+  PreToolUse hook grants and blocks nothing in `agy`'s permission engine.
+  The maintainer-driven Antigravity App audit now runs when the App updates
+  or the Antigravity PreToolUse hook changes, not every release; a
+  `--waive-antigravity-app-audit` reason must name the App version last
+  audited, as `App X.Y.Z`. `docs/release-process.md`, the develop skill, the runbook and the
+  review checklist say the same.
+
 ### Fixed
 
 - **A SessionStart context over its budget keeps the handoff rules Stop

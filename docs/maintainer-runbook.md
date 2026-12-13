@@ -1026,9 +1026,12 @@ Follow `docs/release-process.md`. Lessons from past releases:
   those steps leave in the candidate is gitignored `__pycache__/`, which the
   clean-tree check does not count.
 - **Antigravity is a release host.** The gate needs a headless `agy`
-  lifecycle audit, which the releasing agent runs itself, and an Antigravity
-  App audit, which the maintainer drives once per release (or a recorded
-  `--waive-antigravity-app-audit` reason). It also validates the Marketplace
+  lifecycle audit with its approval A/B, which the releasing agent runs
+  itself, and an Antigravity App audit, which the maintainer drives when the
+  App updates or the Antigravity PreToolUse hook changes. Otherwise record
+  `--waive-antigravity-app-audit` with a reason naming the App version last
+  audited. 0.12.0 waived the App because App 2.39.0's approval behaviour
+  looked unreliable; the agy A/B now carries the per-release approval check. It also validates the Marketplace
   bundle with `agy plugin validate --strict`, so `agy` must be installed.
   Update it with `agy update` before the audit and record `agy --version`.
 - **Tag explicitly by SHA**, annotated, from the clean clone:

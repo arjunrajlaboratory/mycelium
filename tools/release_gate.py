@@ -420,13 +420,47 @@ def _require_evidence(label: str, path: str) -> None:
         raise GateFailure(f"{label} audit evidence {evidence} is missing or empty")
 
 
+# The verdict lines the agy approval A/B prints (lifecycle-audit
+# references/antigravity-cli.md, "Approvals"): evidence blocks 4 and 5.
+AGY_APPROVAL_VERDICTS = ("approval A/B PASS", "hook check PASS")
+AGY_APPROVAL_FAILURES = ("approval A/B NOT PASSED", "hook check FAIL")
+# An App waiver names the App version last audited, so a new App version
+# shows up as needing its own run.
+_APP_VERSION = re.compile(r"\b\d+\.\d+(?:\.\d+)?\b")
+
+
+def _require_agy_approvals(path: str) -> None:
+    """The agy audit must include a passing approval A/B and hook check."""
+    lines = {
+        line.strip()
+        for line in Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
+    }
+    failed = [verdict for verdict in AGY_APPROVAL_FAILURES if verdict in lines]
+    if failed:
+        raise GateFailure(
+            f"Antigravity CLI audit evidence {path} records "
+            + " and ".join(repr(verdict) for verdict in failed)
+            + "; rerun the approval A/B until it passes"
+        )
+    missing = [verdict for verdict in AGY_APPROVAL_VERDICTS if verdict not in lines]
+    if missing:
+        raise GateFailure(
+            f"Antigravity CLI audit evidence {path} lacks "
+            + " and ".join(repr(verdict) for verdict in missing)
+            + ": include the approval A/B's block 4 and 5 output "
+            "(lifecycle-audit references/antigravity-cli.md, Approvals)"
+        )
+
+
 def resolve_host_audits(args: argparse.Namespace, report: GateReport) -> None:
     """Require a natural-dispatch lifecycle audit on every supported host.
 
     Claude Code, Codex and the Antigravity CLI (`agy`, which runs headless)
     need evidence. The Antigravity App needs a person at its window, so it
-    takes evidence or its own recorded waiver. --waive-host-audits waives
-    them all at once and excludes any evidence.
+    takes evidence or its own recorded waiver, which names the App version
+    last audited. The agy evidence must show a passing approval A/B, the
+    headless check that Mycelium's PreToolUse hook grants and blocks nothing.
+    --waive-host-audits waives them all at once and excludes any evidence.
     """
     evidence_flags = (
         ("Claude", "--claude-audit-evidence", args.claude_audit_evidence),
@@ -456,6 +490,12 @@ def resolve_host_audits(args: argparse.Namespace, report: GateReport) -> None:
         raise GateFailure(
             "provide Antigravity App audit evidence or a waiver, not both"
         )
+    if app_waiver and not _APP_VERSION.search(app_waiver):
+        raise GateFailure(
+            "--waive-antigravity-app-audit must name the Antigravity App "
+            "version last audited (for example 'App 2.39.0 last audited; "
+            "agy approval A/B passed')"
+        )
     missing = [flag for _, flag, value in evidence_flags if value is None]
     if not app_evidence and not app_waiver:
         missing.append(
@@ -484,6 +524,7 @@ def resolve_host_audits(args: argparse.Namespace, report: GateReport) -> None:
                 f"file ({value}); each host needs its own evidence"
             )
         seen[identity] = label
+    _require_agy_approvals(args.antigravity_cli_audit_evidence)
     if app_evidence:
         app = f"Antigravity App: {app_evidence}"
     else:
