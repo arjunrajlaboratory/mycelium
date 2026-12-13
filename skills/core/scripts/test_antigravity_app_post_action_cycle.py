@@ -83,4 +83,4 @@ def test_the_protocol_reaches_the_queued_reminder_once_per_work_cycle(app_repo, 
     first = run_command(payload, db, repo, 5)
     assert first.count(PROTOCOL) == 1, first[:300]
     second = run_command(payload, db, repo, 6)
-    assert second and PROTOCOL not in second  # guidance still queued, the protocol not repeated
+    assert second == "" and PROTOCOL not in second  # neither protocol nor workflow prompt repeated

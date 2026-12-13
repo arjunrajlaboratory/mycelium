@@ -276,13 +276,15 @@ MYCELIUM_POST_TOOL_EVENT_KIND=lineage
   elif [[ -n "$EXTRACTOR_OUT" ]]; then
     # The extractor names each detected script it could not read (gone or
     # unreadable when the hook ran): an unknown execution, recorded as a gap.
+    # Prefix the bounded failure reason before redaction so committed manifests
+    # keep the class (`unresolved-variable`, `missing-file`, ...) without paths.
     while IFS= read -r UNREADABLE_LINE; do
       [[ -n "$UNREADABLE_LINE" ]] || continue
-      UNREADABLE_PATH=$(python3 -c \
-        'import json, sys; print(json.loads(sys.argv[1])["unreadable_script"])' \
+      UNREADABLE_DETAIL=$(python3 -c \
+        'import json, sys; d = json.loads(sys.argv[1]); p = d["unreadable_script"]; r = d.get("unreadable_reason"); print(f"{r}: {p}" if isinstance(r, str) and r else p)' \
         "$UNREADABLE_LINE" 2>/dev/null) || continue
       mycelium_record_lineage_skip "$EVENTS_FILE" "$TS" "$COMMAND" \
-        "script-unreadable" "$UNREADABLE_PATH" \
+        "script-unreadable" "$UNREADABLE_DETAIL" \
         ${AGENT_FLAGS[@]+"${AGENT_FLAGS[@]}"} ${EXIT_FLAGS[@]+"${EXIT_FLAGS[@]}"}
     done <<<"$EXTRACTOR_OUT"
   fi

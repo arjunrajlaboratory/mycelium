@@ -301,6 +301,7 @@ if [ -f "$ACTIVE_LOG_FILE" ]; then
     rm -f "$STATE_DIR/handoff-check-blocked.tmp" 2>/dev/null || true
     rm -f "$STATE_DIR/data-lineage-session-id.tmp"
     rm -f "$STATE_DIR/mycelium-reminded.tmp"
+    mycelium_clear_workflow_prompted
     # Never fatal, as at an accepted Stop: a directory here must not stop
     # the recovery half-way.
     rm -f "$STATE_DIR/living-block-repeat.tmp" 2>/dev/null || true
@@ -334,6 +335,7 @@ fi
 # can carry the moved transaction's marker in.
 if [ ! -f "$ACTIVE_LOG_FILE" ]; then
   rm -f "$STATE_DIR/handoff-check-blocked.tmp" 2>/dev/null || true
+  mycelium_clear_workflow_prompted
 fi
 
 # A session that moved here from a sibling checkout of this repository (a
@@ -380,7 +382,10 @@ fi
 # sources; the Antigravity adapter always sends startup, and an unknown or
 # missing source changes nothing.
 case "$SOURCE" in
-  compact | resume | clear) mycelium_clear_protocol_shown ;;
+  compact | resume | clear)
+    mycelium_clear_protocol_shown
+    mycelium_clear_workflow_prompted
+    ;;
 esac
 
 # --- Scheduled-job stamp parsing (knowledge audit and transfer) ---

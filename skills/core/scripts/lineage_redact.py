@@ -829,6 +829,7 @@ input/output detected resolve dynamically delegate through imports
 analysis stage stage(s recorded separately listed exit checked reopen refused
 failed missing extractor helper unreadable lock unavailable redaction omitted
 observation observations session sessions completed reported treat changes -
+unresolved-variable missing-file not-a-regular-file permission-denied io-error
 """.split())
 
 

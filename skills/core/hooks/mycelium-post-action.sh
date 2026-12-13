@@ -215,14 +215,18 @@ if [[ -n "$LIVING_DIRECTIVE" ]]; then
   LIVING_DIRECTIVE="${LIVING_DIRECTIVE}${MYCELIUM_NL}${MYCELIUM_NL}CONCURRENT WRITER SAFETY: Mutate LOG_REGISTRY.md only with python3 $(mycelium_shell_word "${HERE}/../scripts/upsert_registry_row.py"). Mutate FINDINGS_REGISTRY.md and TODO_REGISTRY.md only with python3 $(mycelium_shell_word "${HERE}/../scripts/upsert_table_row.py"). Do not use an unlocked read/edit/write sequence for a shared table."
 fi
 
-# Part 3: workflow-tool choice (no debounce). The choice otherwise lives only
-# in the analyze skill and MYCELIUM.md, which a session can skip. It is not
-# tied to the once-per-cycle reminder above: an edit can start that cycle
-# silently, and a scratch run would otherwise use it up.
+# Part 3: workflow-tool choice (debounced once per unresolved state per root
+# session). The choice otherwise lives only in the analyze skill and
+# MYCELIUM.md, which a session can skip. It is independent of the work-cycle
+# reminder above (so an edit opening a cycle never consumes it), and once
+# emitted for RC 2 (undecided) or RC 3 (unreadable) it is recorded under
+# $STATE_DIR/workflow-prompted.tmp only after emission succeeds. Transitions
+# (0 chosen, 2 <-> 3), compaction/resume/clear, and session end clear it.
 # Classify the recorded choice with bash builtins only (hooks pin their Python
 # launches): 0 chosen, 2 undecided, 3 unreadable. This mirrors
 # setup_workflow.py's load() loosely; the agent runs the real status check.
 WORKFLOW_DIRECTIVE=""
+SHOULD_MARK_WORKFLOW=false
 WORKFLOW_HELPER="$HERE/../scripts/setup_workflow.py"
 WORKFLOW_FILE="$LIVING_DIR/workflow.json"
 WORKFLOW_TOOL_RE='"tool"[[:space:]]*:[[:space:]]*"(snakemake|dvc|none)"'
@@ -242,12 +246,16 @@ else
     WORKFLOW_RC=3
   fi
 fi
-if [[ -f "$WORKFLOW_HELPER" ]]; then
+if [[ "$WORKFLOW_RC" == 0 ]]; then
+  mycelium_clear_workflow_prompted
+elif [[ -f "$WORKFLOW_HELPER" ]] && ! mycelium_workflow_prompted_for "$WORKFLOW_RC"; then
   WORKFLOW_STATUS_CMD="python3 $(mycelium_shell_word "$WORKFLOW_HELPER") --target-dir $(mycelium_shell_word "$REPO_ROOT") status"
   if [[ "$WORKFLOW_RC" == 2 ]]; then
     WORKFLOW_DIRECTIVE="WORKFLOW TOOL (read before the protocol below): This repository has not chosen how to track analysis steps. Run ${WORKFLOW_STATUS_CMD} and ask the user what it says to ask (Snakemake, DVC, or neither) before keeping any result. Until they answer, treat what this command wrote as provisional: do not cite it in findings, registered values, or reports. If they choose Snakemake or DVC, rerun the analysis through a declared step before keeping its outputs. A quick look that keeps nothing needs no choice. A subagent does not ask the user: it reports this to the agent that started it."
+    SHOULD_MARK_WORKFLOW=true
   elif [[ "$WORKFLOW_RC" == 3 ]]; then
     WORKFLOW_DIRECTIVE="WORKFLOW TOOL (read before the protocol below): .living/workflow.json does not hold a readable workflow choice. Run ${WORKFLOW_STATUS_CMD}, tell the user what it reports, and repair the file with them before keeping any result. Until then, treat what this command wrote as provisional; if the repaired choice is Snakemake or DVC, rerun the analysis through a declared step before keeping its outputs. A subagent does not ask the user: it reports this to the agent that started it."
+    SHOULD_MARK_WORKFLOW=true
   fi
 fi
 
@@ -289,5 +297,8 @@ _EMIT_STATUS=0
 mycelium_emit_context "PostToolUse" "$COMBINED" || _EMIT_STATUS=$?
 if (( _EMIT_STATUS == 0 )) && [[ -n "$LIVING_DIRECTIVE" && "$SHOULD_REMIND" == true ]]; then
   mycelium_mark_protocol_shown || true
+fi
+if (( _EMIT_STATUS == 0 )) && [[ -n "$WORKFLOW_DIRECTIVE" && "$SHOULD_MARK_WORKFLOW" == true ]]; then
+  mycelium_mark_workflow_prompted "$WORKFLOW_RC" || true
 fi
 exit "$_EMIT_STATUS"

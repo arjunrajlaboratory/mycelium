@@ -404,6 +404,7 @@ def test_handoff_guidance_names_the_exact_required_headings(tmp_path):
 
     headings = HANDOFF_SCHEMAS[0]
     repo = _repo(tmp_path)
+    (repo / "analysis.py").write_text("print('ok')\n")
     session_id = "handoff-heading-guidance-root"
     _run_state(repo, "codex", session_id)
 
