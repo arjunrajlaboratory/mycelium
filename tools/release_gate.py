@@ -90,12 +90,12 @@ def command_env(command: list[str]) -> dict[str, str]:
     """The environment a gate command runs in.
 
     Python bytecode is redirected to a temporary cache prefix, so compiling
-    leaves no files in the candidate. The test suites are the exception: some
-    tests need Python's ordinary bytecode behaviour (the claim-check runner's
-    stale-.pyc tests look for pytest's assertion-rewrite .pyc next to their
-    test files, in their own temporary directories), and they inherit this
-    environment, so pytest runs get neither the prefix nor
-    PYTHONDONTWRITEBYTECODE, which some agent shells export. The bytecode
+    leaves no files in the candidate. The test suites are the exception:
+    pytest runs get neither the prefix nor PYTHONDONTWRITEBYTECODE, which
+    some agent shells export, so they run with Python's ordinary bytecode
+    behaviour, as a developer runs them. (Tests that depend on bytecode set
+    their own environment; in 0.12.0 the claim-check runner's stale-.pyc
+    tests did not, and failed under the prefix.) The bytecode
     they write in the candidate is gitignored `__pycache__/`, which the clean
     and immutability checks do not count and the installed-artifact
     comparison exempts. Hook tests already wrote it there: they start
