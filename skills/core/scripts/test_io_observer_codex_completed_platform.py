@@ -185,3 +185,141 @@ def test_mid_turn_item_completed_before_post_is_not_closed_prematurely(tmp_path:
     assert polled_obs["changes"] is not None
     assert [c["path"] for c in polled_obs["changes"]["created"]] == ["out/res.csv"]
     assert polled_obs["reason"] != "own-interval-expired"
+
+
+def test_stop_hook_reconciles_subagent_yielded_call_without_touching_parent_or_sibling(
+    tmp_path: Path,
+) -> None:
+    repo, main_transcript, env = _setup_repo(tmp_path)
+    sub1 = "019b9999-aaaa-3333-4444-555555555555"
+    sub2 = "019b9999-bbbb-3333-4444-555555555555"
+    sub1_transcript = main_transcript.with_name("rollout-sub1.jsonl")
+    sub1_transcript.write_text("")
+
+    _run_hook(repo, main_transcript, env, "mycelium-health.sh",
+              {"hook_event_name": "SessionStart", "source": "startup"})
+
+    # Parent has an open yielded call, sibling SUB2 has an open call, and SUB1
+    # has a yielded call that finishes in SUB1's rollout transcript without Post.
+    _bash(repo, main_transcript, env, "PreToolUse", "call_parent_open", "python3 parent.py")
+    _bash(repo, sub1_transcript, env, "PreToolUse", "call_sub1_yielded", "python3 sub1.py",
+          agent_id=sub1)
+    _bash(repo, main_transcript, env, "PreToolUse", "call_sub2_open", "python3 sub2.py",
+          agent_id=sub2)
+
+    _append_transcript(sub1_transcript, _item_completed("call_sub1_yielded", thread_id=sub1, exit_code=0))
+
+    # Subagent SUB1 fires Stop with parent's session_id, agent_id=sub1, and sub1's transcript.
+    _run_hook(repo, sub1_transcript, env, "mycelium-stop-check.sh",
+              {"hook_event_name": "Stop", "stop_hook_active": False, "agent_id": sub1})
+
+    state = repo / ".mycelium"
+    intervals = io._intervals(io._journal_records(io.journal_path(state)))
+    assert intervals[io.interval_key("codex", SID, "call_sub1_yielded")].end_reason == "host-completed"
+    assert intervals[io.interval_key("codex", SID, "call_parent_open")].post_seq is None
+    assert intervals[io.interval_key("codex", SID, "call_sub2_open")].post_seq is None
+
+    obs_records = io._read_lines(io.observations_path(state, "codex", SID))
+    (sub1_obs,) = [r for r in obs_records if r.get("observation_id") == "codex:call_sub1_yielded"]
+    assert sub1_obs["agent_id"] == sub1
+    assert sub1_obs["status"] == "unavailable"
+    assert sub1_obs["reason"] == "call-unresolved"
+
+    # Close parent and sub2 normally so next turn has zero open calls.
+    _bash(repo, main_transcript, env, "PostToolUse", "call_parent_open", "python3 parent.py",
+          tool_response={"exit_code": 0})
+    _bash(repo, main_transcript, env, "PostToolUse", "call_sub2_open", "python3 sub2.py",
+          agent_id=sub2, tool_response={"exit_code": 0})
+
+    # Next turn's Bash call must NOT overlap with SUB1's reconciled yielded call.
+    _bash(repo, main_transcript, env, "PreToolUse", "call_next", "echo ok > out/after_sub1.txt")
+    (repo / "out" / "after_sub1.txt").write_text("ok\n")
+    _bash(repo, main_transcript, env, "PostToolUse", "call_next", "echo ok > out/after_sub1.txt",
+          tool_response={"exit_code": 0})
+    obs_after = io._read_lines(io.observations_path(state, "codex", SID))
+    (next_obs,) = [r for r in obs_after if r.get("observation_id") == "codex:call_next"]
+    assert next_obs["status"] == "no-known-overlap"
+    assert next_obs["overlapping"] == []
+
+
+def test_concurrent_parent_and_subagent_stop_processes_do_not_duplicate_observation(
+    tmp_path: Path,
+) -> None:
+    repo, main_transcript, env = _setup_repo(tmp_path)
+    sub1 = "019b9999-cccc-3333-4444-555555555555"
+    sub1_transcript = main_transcript.with_name("rollout-sub1-race.jsonl")
+    sub1_transcript.write_text("")
+
+    _run_hook(repo, main_transcript, env, "mycelium-health.sh",
+              {"hook_event_name": "SessionStart", "source": "startup"})
+    _bash(repo, sub1_transcript, env, "PreToolUse", "call_race_proc", "python3 sub1.py",
+          agent_id=sub1)
+    _append_transcript(
+        sub1_transcript,
+        _item_completed("call_race_proc", thread_id=sub1, exit_code=0),
+    )
+
+    state = repo / ".mycelium"
+    snap = io.snapshot_path(state, "codex", SID, "call_race_proc")
+    stand_in = snap.with_name("call_race_proc.unresolved")
+    # Seed the Step 2 state (`published: False`) as if subagent Stop failed mid-Step-3
+    # and now both subagent Stop and parent Stop race as separate OS processes.
+    stand_in.write_text(
+        json.dumps(
+            {
+                "call": "call_race_proc",
+                "reason": "host-completed",
+                "agent": sub1,
+                "journal": {
+                    "id": "j1",
+                    "pre_seq": 1,
+                    "post_seq": 2,
+                    "expired": True,
+                    "end_reason": "host-completed",
+                },
+                "repo_root": os.path.realpath(repo),
+                "published": False,
+            }
+        )
+    )
+    snap.unlink()
+
+    cmd = [
+        sys.executable,
+        str(HERE / "io_observer.py"),
+        "turn-end",
+        "--state-dir",
+        str(state),
+        "--host",
+        "codex",
+        "--session",
+        SID,
+        "--stop-payload-stdin",
+    ]
+    sub_payload = json.dumps(
+        {"session_id": SID, "agent_id": sub1, "transcript_path": str(sub1_transcript)}
+    )
+    parent_payload = json.dumps(
+        {"session_id": SID, "transcript_path": str(main_transcript)}
+    )
+
+    # Launch both Stop processes simultaneously to exercise real cross-process flock.
+    p_sub = subprocess.Popen(
+        cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, env=env,
+    )
+    p_parent = subprocess.Popen(
+        cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, env=env,
+    )
+    _, err_sub = p_sub.communicate(sub_payload, timeout=30)
+    _, err_parent = p_parent.communicate(parent_payload, timeout=30)
+    assert p_sub.returncode == 0, err_sub
+    assert p_parent.returncode == 0, err_parent
+
+    obs_records = io._read_lines(io.observations_path(state, "codex", SID))
+    assert len(obs_records) == 1
+    assert obs_records[0]["observation_id"] == "codex:call_race_proc"
+    assert obs_records[0]["agent_id"] == sub1
+    assert json.loads(stand_in.read_text())["published"] is True
+    assert not io._open_marker_path(state, "codex", SID, "call_race_proc").exists()

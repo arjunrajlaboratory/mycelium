@@ -172,3 +172,31 @@
 {"args": ["uv run \"$SHELL\" -c 'sleep 0.4 && touch later &' & wait"], "expect": true, "note": "sync wait codex R3 P1: quoted argument embedding background job launch"}
 {"args": ["sleep 1 & X==missingcmd echo ok; wait"], "expect": true, "note": "sync wait codex R3 P2: zsh prefix assignment RHS starting with = aborts before wait"}
 {"args": ["X==missingcmd; sleep 1 & wait"], "expect": true, "note": "sync wait codex R3 P2: zsh leading assignment RHS starting with ="}
+{"args": [".venv/bin/python -IB - <<'PY'\nx = a & b\nPY"], "expect": false, "note": "python flag cluster: -IB before stdin heredoc"}
+{"args": ["P=$(cat .mycelium/plugin-root); cd analysis; .venv/bin/python -IB - arg <<'PY'\nx = a & b\nPY"], "expect": false, "note": "python flag cluster: plugin-root + cd + -IB with script operand"}
+{"args": ["python3 -uBq - <<'PY'\nx = a & b\nPY"], "expect": false, "note": "python flag cluster: -uBq before stdin heredoc"}
+{"args": ["python3 -OO - <<'PY'\nx = a & b\nPY"], "expect": false, "note": "python flag cluster: -OO before stdin heredoc"}
+{"args": ["python3 <<'PY' -IB -\nx = a & b\nPY"], "expect": false, "note": "python flag cluster: -IB in tail after heredoc operator"}
+{"args": ["R --vanilla --no-save <<'EOF'\nx <- a & b\nEOF"], "expect": false, "note": "R allowlisted long flags before heredoc"}
+{"args": ["python3 -IBc 'a & b' <<'PY'\nx = a & b\nPY"], "expect": true, "note": "python flag cluster attack: -c inside cluster"}
+{"args": ["python3 -Im http.server <<'PY'\nx = a & b\nPY"], "expect": true, "note": "python flag cluster attack: -m inside cluster"}
+{"args": ["python3 -IBX dev <<'PY'\nx = a & b\nPY"], "expect": true, "note": "python flag cluster attack: -X inside cluster"}
+{"args": ["python3 -IBW ignore <<'PY'\nx = a & b\nPY"], "expect": true, "note": "python flag cluster attack: -W inside cluster"}
+{"args": ["python3 -IBi - <<'PY'\nx = a & b\nPY"], "expect": true, "note": "python flag cluster attack: -i inside cluster"}
+{"args": ["python3 -I- - <<'PY'\nx = a & b\nPY"], "expect": true, "note": "python flag cluster attack: trailing dash inside cluster"}
+{"args": ["python3 -- - <<'PY'\nx = a & b\nPY"], "expect": true, "note": "python flag cluster attack: double-dash option terminator"}
+{"args": ["python3 --vanilla - <<'PY'\nx = a & b\nPY"], "expect": true, "note": "python flag cluster attack: R-only long flag passed to python"}
+{"args": ["python3 <<'PY' -IBc 'import os,sys; os.system(sys.stdin.read())'\nsleep 10 &\nPY"], "expect": true, "note": "python flag cluster attack: -IBc in tail after heredoc operator"}
+{"args": ["R -IB <<'EOF'\nx <- a & b\nEOF"], "expect": true, "note": "R flag attack: python flag cluster rejected for R"}
+{"args": ["R -qs <<'EOF'\nx <- a & b\nEOF"], "expect": true, "note": "R flag attack: R short flags do not cluster"}
+{"args": ["R -u <<'EOF'\nx <- a & b\nEOF"], "expect": true, "note": "R flag attack: python-only short flag rejected for R"}
+{"args": ["Rscript -IB - <<'EOF'\nx <- a & b\nEOF"], "expect": true, "note": "Rscript flag attack: python flag cluster rejected for Rscript"}
+{"args": ["R <<'EOF' -IB\nx <- a & b\nEOF"], "expect": true, "note": "R tail flag attack: python flag cluster in tail rejected for R"}
+{"args": ["Rscript <<'EOF' -IB -\nx <- a & b\nEOF"], "expect": true, "note": "Rscript tail flag attack: python flag cluster in tail rejected for Rscript"}
+{"args": ["python3 -IB - <<'PY' > worker\nprint('sleep 10 &')\nPY\nsh worker"], "expect": true, "note": "PR C codex R1 P1: python heredoc writing worker run by later sh line"}
+{"args": ["python3 <<'PY' -IB - > worker\nprint('sleep 10 &')\nPY\nsh worker"], "expect": true, "note": "PR C codex R1 P1: python tail-flag heredoc writing worker run by later sh line"}
+{"args": ["Rscript - <<'EOF' > worker\ncat('sleep 10 &\\n')\nEOF\nsh worker"], "expect": true, "note": "PR C codex R1 P1: Rscript heredoc writing worker run by later sh line"}
+{"args": ["env -S'sh -s -- '/python3 -IB - <<'PY'\nsleep 10 &\nPY"], "expect": true, "note": "PR C codex R1 P2: env -S option basename masquerading as python3"}
+{"args": ["env X=1 -S'sh -s -- '/python3 -IB - <<'PY'\nsleep 10 &\nPY"], "expect": true, "note": "PR C codex R1 P2: env assignment then -S option masquerading as python3"}
+{"args": ["env -u FOO python3 -IB - <<'PY'\nsleep 10 &\nPY"], "expect": true, "note": "PR C codex R1 P2: option-bearing env wrapper rejected"}
+{"args": ["uv run -S'sh -s -- '/python3 -IB - <<'PY'\nsleep 10 &\nPY"], "expect": true, "note": "PR C codex R1 P2: uv run option basename masquerading as python3"}

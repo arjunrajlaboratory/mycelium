@@ -1004,3 +1004,582 @@ def test_late_background_launch_blocked_by_unresolved_stand_in_even_after_compac
     assert late["changes"] is None
     assert not snap.exists()
     assert not io.done_snapshot_path(snap).exists()
+
+
+# ---------- Codex subagent Stop reconciliation ----------
+
+SUB1 = "019b1111-aaaa-3333-4444-555555555555"
+SUB2 = "019b1111-bbbb-3333-4444-555555555555"
+
+
+def test_close_codex_completed_subagent_closes_only_own_calls_and_records_agent_id(
+    project: Path, tmp_path: Path
+) -> None:
+    _pre(project, "call_parent")
+    _pre(project, "call_sub1", agent=SUB1)
+    _pre(project, "call_sub2", agent=SUB2)
+
+    sub1_transcript = _transcript(
+        tmp_path,
+        _item_completed("call_sub1", thread_id=SUB1),
+        _item_completed("call_parent", thread_id=SUB1),
+        _item_completed("call_sub2", thread_id=SUB1),
+        name="2026/rollout-sub1.jsonl",
+    )
+    closed = io.close_codex_completed(
+        _state(project),
+        host="codex",
+        session=SID,
+        transcript=str(sub1_transcript),
+        agent=SUB1,
+    )
+    assert closed == ["call_sub1"]
+
+    intervals = io._intervals(io._journal_records(io.journal_path(_state(project))))
+    assert intervals[io.interval_key("codex", SID, "call_sub1")].end_reason == "host-completed"
+    assert intervals[io.interval_key("codex", SID, "call_parent")].post_seq is None
+    assert intervals[io.interval_key("codex", SID, "call_sub2")].post_seq is None
+
+    snap_sub1 = io.snapshot_path(_state(project), "codex", SID, "call_sub1")
+    stand_in_sub1 = snap_sub1.with_name("call_sub1.unresolved")
+    assert not snap_sub1.exists()
+    assert not io._open_marker_path(_state(project), "codex", SID, "call_sub1").exists()
+    stand_in_data = json.loads(stand_in_sub1.read_text())
+    assert stand_in_data["agent"] == SUB1
+    assert stand_in_data["published"] is True
+
+    obs_records = io._read_lines(io.observations_path(_state(project), "codex", SID))
+    assert len(obs_records) == 1
+    assert obs_records[0]["observation_id"] == "codex:call_sub1"
+    assert obs_records[0]["agent_id"] == SUB1
+    assert obs_records[0]["status"] == "unavailable"
+    assert obs_records[0]["reason"] == "call-unresolved"
+    assert obs_records[0]["journal"]["end_reason"] == "host-completed"
+
+
+def test_close_codex_completed_subagent_wrong_thread_id_fails_closed(
+    project: Path, tmp_path: Path
+) -> None:
+    _pre(project, "call_sub1", agent=SUB1)
+    # Transcript records parent's SID or sibling SUB2 instead of SUB1 -> fail closed.
+    bad_transcript = _transcript(
+        tmp_path,
+        _item_completed("call_sub1", thread_id=SID),
+        _item_completed("call_sub1", thread_id=SUB2),
+        name="2026/rollout-bad-thread.jsonl",
+    )
+    assert (
+        io.close_codex_completed(
+            _state(project),
+            host="codex",
+            session=SID,
+            transcript=str(bad_transcript),
+            agent=SUB1,
+        )
+        == []
+    )
+    intervals = io._intervals(io._journal_records(io.journal_path(_state(project))))
+    assert intervals[io.interval_key("codex", SID, "call_sub1")].post_seq is None
+
+
+def test_close_codex_completed_subagent_next_turn_has_no_overlap(
+    project: Path, tmp_path: Path
+) -> None:
+    _pre(project, "call_sub1", agent=SUB1)
+    sub1_transcript = _transcript(
+        tmp_path,
+        _item_completed("call_sub1", thread_id=SUB1),
+        name="2026/rollout-sub1-next.jsonl",
+    )
+    assert io.close_codex_completed(
+        _state(project),
+        host="codex",
+        session=SID,
+        transcript=str(sub1_transcript),
+        agent=SUB1,
+    ) == ["call_sub1"]
+
+    _pre(project, "call_next")
+    (project / "out" / "after_sub.txt").write_text("AFTER_SUB")
+    obs = _post(project, "call_next")
+    assert obs["status"] == "no-known-overlap"
+    assert obs["overlapping"] == []
+
+
+def test_lineage_index_bounds_reconciled_subagent_yielded_call(
+    project: Path, tmp_path: Path
+) -> None:
+    # Write W1 before subagent yielded call; write W2 after subagent Stop reconciles it.
+    _pre(project, "call_W1")
+    (project / "out" / "before_sub.txt").write_text("BEFORE_SUB")
+    assert _post(project, "call_W1")["status"] == "no-known-overlap"
+
+    _pre(project, "call_sub_Y", agent=SUB1)
+    sub1_transcript = _transcript(
+        tmp_path,
+        _item_completed("call_sub_Y", thread_id=SUB1),
+        name="2026/rollout-sub1-lineage.jsonl",
+    )
+    assert io.close_codex_completed(
+        _state(project),
+        host="codex",
+        session=SID,
+        transcript=str(sub1_transcript),
+        agent=SUB1,
+    ) == ["call_sub_Y"]
+
+    _pre(project, "call_W2")
+    (project / "out" / "after_sub_lineage.txt").write_text("AFTER_SUB_LINEAGE")
+    obs_w2 = _post(project, "call_W2")
+    assert obs_w2["status"] == "no-known-overlap"
+    assert obs_w2["overlapping"] == []
+
+    index = li.load(project, write=False)
+    rec_before = li.query_hash(index, _sha("BEFORE_SUB"), disk=False)["paths"][0]["writes"][0]["record"]
+    assert rec_before["status"] == "unknown"
+    assert "coverage-unproven" in rec_before["reasons"]
+
+    rec_after = li.query_hash(index, _sha("AFTER_SUB_LINEAGE"), disk=False)["paths"][0]["writes"][0]["record"]
+    assert rec_after["status"] == "current-in-record"
+    assert "open_calls" not in rec_after
+
+
+@pytest.mark.parametrize(
+    "bad_agent",
+    [
+        pytest.param("", id="empty-string"),
+        pytest.param(["sub1"], id="list"),
+        pytest.param({"id": "sub1"}, id="dict"),
+        pytest.param(123, id="int"),
+        pytest.param(True, id="bool"),
+        pytest.param("sub\x001", id="nul-byte"),
+    ],
+)
+def test_turn_end_cli_and_helper_fail_closed_on_malformed_agent_id(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_agent: object
+) -> None:
+    _pre(project, "call_main")
+    _pre(project, "call_sub1", agent=SUB1)
+    transcript = _transcript(
+        tmp_path,
+        _item_completed("call_main", thread_id=SID),
+        _item_completed("call_sub1", thread_id=SUB1),
+        name="2026/rollout-malformed.jsonl",
+    )
+
+    # Direct helper must never downgrade a malformed agent to main-agent (None).
+    assert (
+        io.close_codex_completed(
+            _state(project),
+            host="codex",
+            session=SID,
+            transcript=str(transcript),
+            agent=bad_agent,  # type: ignore[arg-type]
+        )
+        == []
+    )
+
+    # CLI turn-end must fail closed and never treat malformed agent_id as main-agent.
+    stop_payload = {
+        "session_id": SID,
+        "agent_id": bad_agent,
+        "transcript_path": str(transcript),
+    }
+    monkeypatch.setattr(sys, "stdin", stdio.StringIO(json.dumps(stop_payload)))
+    assert (
+        io.main(
+            [
+                "turn-end",
+                "--state-dir",
+                str(_state(project)),
+                "--host",
+                "codex",
+                "--session",
+                SID,
+                "--stop-payload-stdin",
+            ]
+        )
+        == 0
+    )
+    intervals = io._intervals(io._journal_records(io.journal_path(_state(project))))
+    assert intervals[io.interval_key("codex", SID, "call_main")].post_seq is None
+    assert intervals[io.interval_key("codex", SID, "call_sub1")].post_seq is None
+
+
+def test_turn_end_cli_reconciles_subagent_stop_isolated_from_parent_and_sibling(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _pre(project, "call_main")
+    _pre(project, "call_sub1", agent=SUB1)
+    _pre(project, "call_sub2", agent=SUB2)
+    main_transcript = _transcript(
+        tmp_path,
+        _item_completed("call_main", thread_id=SID),
+        name="2026/rollout-main.jsonl",
+    )
+    sub1_transcript = _transcript(
+        tmp_path,
+        _item_completed("call_sub1", thread_id=SUB1),
+        name="2026/rollout-sub1-cli.jsonl",
+    )
+
+    # Subagent Stop closes only SUB1's call.
+    sub1_payload = {
+        "session_id": SID,
+        "agent_id": SUB1,
+        "transcript_path": str(sub1_transcript),
+    }
+    monkeypatch.setattr(sys, "stdin", stdio.StringIO(json.dumps(sub1_payload)))
+    assert (
+        io.main(
+            [
+                "turn-end",
+                "--state-dir",
+                str(_state(project)),
+                "--host",
+                "codex",
+                "--session",
+                SID,
+                "--stop-payload-stdin",
+            ]
+        )
+        == 0
+    )
+    intervals = io._intervals(io._journal_records(io.journal_path(_state(project))))
+    assert intervals[io.interval_key("codex", SID, "call_sub1")].end_reason == "host-completed"
+    assert intervals[io.interval_key("codex", SID, "call_main")].post_seq is None
+    assert intervals[io.interval_key("codex", SID, "call_sub2")].post_seq is None
+
+    # Main-agent Stop (agent_id absent) closes only main's call; SUB2 stays open.
+    main_payload = {
+        "session_id": SID,
+        "transcript_path": str(main_transcript),
+    }
+    monkeypatch.setattr(sys, "stdin", stdio.StringIO(json.dumps(main_payload)))
+    assert (
+        io.main(
+            [
+                "turn-end",
+                "--state-dir",
+                str(_state(project)),
+                "--host",
+                "codex",
+                "--session",
+                SID,
+                "--stop-payload-stdin",
+            ]
+        )
+        == 0
+    )
+    intervals = io._intervals(io._journal_records(io.journal_path(_state(project))))
+    assert intervals[io.interval_key("codex", SID, "call_main")].end_reason == "host-completed"
+    assert intervals[io.interval_key("codex", SID, "call_sub2")].post_seq is None
+
+    obs_by_id = {
+        r["observation_id"]: r
+        for r in io._read_lines(io.observations_path(_state(project), "codex", SID))
+    }
+    assert obs_by_id["codex:call_sub1"]["agent_id"] == SUB1
+    assert obs_by_id["codex:call_main"]["agent_id"] is None
+
+
+def test_parent_stop_recovers_stranded_unpublished_subagent_stand_in(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _pre(project, "call_sub1", agent=SUB1)
+    snap = io.snapshot_path(_state(project), "codex", SID, "call_sub1")
+    stand_in = snap.with_name("call_sub1.unresolved")
+    marker = io._open_marker_path(_state(project), "codex", SID, "call_sub1")
+    sub1_transcript = _transcript(
+        tmp_path,
+        _item_completed("call_sub1", thread_id=SUB1),
+        name="2026/rollout-sub1-retry.jsonl",
+    )
+    empty_transcript = _transcript(tmp_path, name="2026/rollout-empty.jsonl")
+
+    real_append = io.append_line
+    calls_seen = {"n": 0}
+
+    def flaky_append(*args, **kwargs):
+        calls_seen["n"] += 1
+        if calls_seen["n"] == 1:
+            raise OSError("transient disk error")
+        return real_append(*args, **kwargs)
+
+    monkeypatch.setattr(io, "append_line", flaky_append)
+
+    # Subagent Stop fails during append_line -> leaves published: False + agent: SUB1.
+    io.close_codex_completed(
+        _state(project),
+        host="codex",
+        session=SID,
+        transcript=str(sub1_transcript),
+        agent=SUB1,
+    )
+    assert not snap.exists()
+    assert marker.exists()
+    stand_in_data = json.loads(stand_in.read_text())
+    assert stand_in_data["published"] is False
+    assert stand_in_data["agent"] == SUB1
+    assert io._read_lines(io.observations_path(_state(project), "codex", SID)) == []
+
+    # Sibling subagent SUB2 Stop must NOT steal/race SUB1's pending stand-in.
+    assert (
+        io.close_codex_completed(
+            _state(project),
+            host="codex",
+            session=SID,
+            transcript=str(empty_transcript),
+            agent=SUB2,
+        )
+        == []
+    )
+    assert json.loads(stand_in.read_text())["published"] is False
+    assert marker.exists()
+
+    # Parent (main-agent) Stop recovers SUB1's stranded stand-in with agent_id=SUB1!
+    retried = io.close_codex_completed(
+        _state(project),
+        host="codex",
+        session=SID,
+        transcript=str(empty_transcript),
+        agent=None,
+    )
+    assert retried == ["call_sub1"]
+    assert not marker.exists()
+    final_data = json.loads(stand_in.read_text())
+    assert final_data["published"] is True
+    assert final_data["agent"] == SUB1
+    obs_records = io._read_lines(io.observations_path(_state(project), "codex", SID))
+    assert len(obs_records) == 1
+    assert obs_records[0]["observation_id"] == "codex:call_sub1"
+    assert obs_records[0]["agent_id"] == SUB1
+    assert obs_records[0]["journal"]["end_reason"] == "host-completed"
+
+
+def test_pending_stand_in_with_corrupt_agent_field_fails_closed(
+    project: Path, tmp_path: Path
+) -> None:
+    _pre(project, "call_corrupt", agent=SUB1)
+    snap = io.snapshot_path(_state(project), "codex", SID, "call_corrupt")
+    stand_in = snap.with_name("call_corrupt.unresolved")
+    stand_in.write_text(
+        json.dumps(
+            {
+                "call": "call_corrupt",
+                "reason": "host-completed",
+                "agent": ["bad"],
+                "published": False,
+                "journal": None,
+                "repo_root": os.path.realpath(project),
+            }
+        )
+    )
+    empty_transcript = _transcript(tmp_path, name="2026/rollout-empty-corrupt.jsonl")
+    assert (
+        io.close_codex_completed(
+            _state(project),
+            host="codex",
+            session=SID,
+            transcript=str(empty_transcript),
+            agent=None,
+        )
+        == []
+    )
+    assert io._read_lines(io.observations_path(_state(project), "codex", SID)) == []
+
+
+def test_turn_end_cli_treats_explicit_json_null_agent_id_as_main_agent(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _pre(project, "call_main")
+    _pre(project, "call_sub1", agent=SUB1)
+    transcript = _transcript(
+        tmp_path,
+        _item_completed("call_main", thread_id=SID),
+        _item_completed("call_sub1", thread_id=SUB1),
+        name="2026/rollout-null-agent.jsonl",
+    )
+    stop_payload = {
+        "session_id": SID,
+        "agent_id": None,
+        "transcript_path": str(transcript),
+    }
+    monkeypatch.setattr(sys, "stdin", stdio.StringIO(json.dumps(stop_payload)))
+    assert (
+        io.main(
+            [
+                "turn-end",
+                "--state-dir",
+                str(_state(project)),
+                "--host",
+                "codex",
+                "--session",
+                SID,
+                "--stop-payload-stdin",
+            ]
+        )
+        == 0
+    )
+    intervals = io._intervals(io._journal_records(io.journal_path(_state(project))))
+    assert intervals[io.interval_key("codex", SID, "call_main")].end_reason == "host-completed"
+    assert intervals[io.interval_key("codex", SID, "call_sub1")].post_seq is None
+    obs_records = io._read_lines(io.observations_path(_state(project), "codex", SID))
+    assert len(obs_records) == 1
+    assert obs_records[0]["observation_id"] == "codex:call_main"
+    assert obs_records[0]["agent_id"] is None
+
+
+def test_reconcile_lock_serializes_stand_in_publication_without_duplicates(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import contextlib
+
+    _pre(project, "call_race", agent=SUB1)
+    snap = io.snapshot_path(_state(project), "codex", SID, "call_race")
+    stand_in = snap.with_name("call_race.unresolved")
+    marker = io._open_marker_path(_state(project), "codex", SID, "call_race")
+    sub1_transcript = _transcript(
+        tmp_path,
+        _item_completed("call_race", thread_id=SUB1),
+        name="2026/rollout-race-sub1.jsonl",
+    )
+    empty_transcript = _transcript(tmp_path, name="2026/rollout-race-empty.jsonl")
+
+    obs_path = io.observations_path(_state(project), "codex", SID)
+    expected_reconcile_lock = io._reconcile_lock_path(obs_path)
+
+    real_locked = io._locked
+    real_append = io.append_line
+    held_locks: list[Path] = []
+    lock_events: list[str] = []
+
+    @contextlib.contextmanager
+    def tracking_locked(lock_path: Path):
+        with real_locked(lock_path):
+            held_locks.append(lock_path)
+            if lock_path == expected_reconcile_lock:
+                lock_events.append("enter-reconcile")
+            try:
+                yield
+            finally:
+                if lock_path == expected_reconcile_lock:
+                    lock_events.append("exit-reconcile")
+                held_locks.pop()
+
+    def verifying_append(*args, **kwargs):
+        assert expected_reconcile_lock in held_locks
+        lock_events.append("append")
+        return real_append(*args, **kwargs)
+
+    monkeypatch.setattr(io, "_locked", tracking_locked)
+    monkeypatch.setattr(io, "append_line", verifying_append)
+
+    # First Stop publishes under the reconcile lock and marks `published: True`.
+    assert (
+        io.close_codex_completed(
+            _state(project),
+            host="codex",
+            session=SID,
+            transcript=str(sub1_transcript),
+            agent=SUB1,
+        )
+        == ["call_race"]
+    )
+    assert lock_events == ["enter-reconcile", "append", "exit-reconcile"]
+    assert json.loads(stand_in.read_text())["published"] is True
+    assert not marker.exists()
+
+    # Simulate a racing parent Stop that had already scanned `pending_stand_ins()`
+    # before `published: True` landed and now enters Steps 3–4 after the lock opens:
+    # force it through the re-read-under-lock check by stubbing `_read_unresolved_stand_in`
+    # to report `published: False` on the lock-free scan only, then the real `published: True`
+    # inside the reconcile lock.
+    real_read = io._read_unresolved_stand_in
+    reads = {"n": 0}
+
+    def stale_scan_read(path: Path):
+        reads["n"] += 1
+        data = real_read(path)
+        if reads["n"] == 1 and data is not None:
+            return {**data, "published": False}
+        return data
+
+    lock_events.clear()
+    monkeypatch.setattr(io, "_read_unresolved_stand_in", stale_scan_read)
+    assert (
+        io.close_codex_completed(
+            _state(project),
+            host="codex",
+            session=SID,
+            transcript=str(empty_transcript),
+            agent=None,
+        )
+        == []
+    )
+    assert lock_events == ["enter-reconcile", "exit-reconcile"]
+    obs_records = io._read_lines(obs_path)
+    assert len(obs_records) == 1
+    assert obs_records[0]["observation_id"] == "codex:call_race"
+    assert obs_records[0]["agent_id"] == SUB1
+
+
+def test_sweep_stale_snapshots_publishes_unpublished_host_completed_stand_in_before_unlink(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _pre(project, "call_sub_stranded", agent=SUB1)
+    snap = io.snapshot_path(_state(project), "codex", SID, "call_sub_stranded")
+    stand_in = snap.with_name("call_sub_stranded.unresolved")
+    marker = io._open_marker_path(_state(project), "codex", SID, "call_sub_stranded")
+    sub1_transcript = _transcript(
+        tmp_path,
+        _item_completed("call_sub_stranded", thread_id=SUB1),
+        name="2026/rollout-sweep-sub1.jsonl",
+    )
+
+    real_append = io.append_line
+    should_fail = {"on": True}
+
+    def flaky_append(*args, **kwargs):
+        if should_fail["on"]:
+            raise OSError("transient disk error")
+        return real_append(*args, **kwargs)
+
+    monkeypatch.setattr(io, "append_line", flaky_append)
+
+    # Subagent Stop fails during Step 3 -> unpublished stand-in remains.
+    io.close_codex_completed(
+        _state(project),
+        host="codex",
+        session=SID,
+        transcript=str(sub1_transcript),
+        agent=SUB1,
+    )
+    assert not snap.exists()
+    assert stand_in.exists()
+    assert json.loads(stand_in.read_text())["published"] is False
+    assert marker.exists()
+
+    future = time.time() + io.SNAPSHOT_MAX_AGE_SECONDS + 60
+
+    # If append_line fails during 24h sweep, stand-in and open marker must NOT be deleted!
+    assert io.sweep_stale_snapshots(_state(project), now=future) == 0
+    assert stand_in.exists()
+    assert marker.exists()
+    assert io._read_lines(io.observations_path(_state(project), "codex", SID)) == []
+
+    # Once append_line succeeds, 24h sweep publishes the observation with agent_id,
+    # clears the open marker, and unlinks the expired stand-in.
+    should_fail["on"] = False
+    assert io.sweep_stale_snapshots(_state(project), now=future) == 1
+    assert not stand_in.exists()
+    assert not marker.exists()
+    obs_records = io._read_lines(io.observations_path(_state(project), "codex", SID))
+    assert len(obs_records) == 1
+    obs = obs_records[0]
+    assert obs["observation_id"] == "codex:call_sub_stranded"
+    assert obs["agent_id"] == SUB1
+    assert obs["status"] == "unavailable"
+    assert obs["reason"] == "call-unresolved"
+    assert obs["journal"]["end_reason"] == "host-completed"
+    assert obs["repo_root"] == os.path.realpath(project)

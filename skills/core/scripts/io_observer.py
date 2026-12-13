@@ -1379,6 +1379,43 @@ def codex_transcript_completed(transcript: Any, session: str, calls: set[str]) -
     return completed - doubtful
 
 
+def _reconcile_lock_path(obs_path: Path) -> Path:
+    """Per-session lock file serializing `.unresolved` stand-in publication
+    between concurrent Stop hooks and stale-snapshot sweeps. Distinct from
+    ``obs_path``'s own `.lock` so `append_line` never deadlocks nested."""
+    return obs_path.with_name(obs_path.name + ".reconcile")
+
+
+def _host_completed_observation(
+    *,
+    host: str,
+    session: str,
+    call: str,
+    agent: str | None,
+    bound: dict[str, Any] | None,
+    repo_root: str | None,
+) -> dict[str, Any]:
+    return {
+        "kind": "observation",
+        "version": OBSERVATION_VERSION,
+        "observation_id": f"{host}:{call}",
+        "host": host,
+        "host_session_id": session,
+        "agent_id": agent,
+        "tool": "Bash",
+        "status": "unavailable",
+        "reason": "call-unresolved",
+        "detail": (
+            "the host transcript shows this call completed without a Post hook "
+            "(for example, a yielded command session)"
+        ),
+        "observed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "changes": None,
+        "journal": bound,
+        "repo_root": repo_root,
+    }
+
+
 def close_codex_completed(
     state_dir: Path,
     *,
@@ -1386,10 +1423,12 @@ def close_codex_completed(
     session: str,
     transcript: Any,
     exclude: str | None = None,
+    agent: str | None = None,
 ) -> list[str]:
-    """Close this Codex session's open main-agent, non-background, non-detached
-    Bash calls (whose Pre affirmatively checked a non-empty command) that its
-    own rollout transcript shows exited without a Post hook.
+    """Close this Codex session's open non-background, non-detached Bash calls
+    for ``agent`` (`None` for the main agent, or a subagent thread id; whose
+    Pre affirmatively checked a non-empty command) that its own rollout
+    transcript shows exited without a Post hook.
 
     Durable 4-step protocol:
       1. Append `expire` (`reason: "host-completed"`) to the journal under lock.
@@ -1402,10 +1441,14 @@ def close_codex_completed(
          `published: True` and clear the open marker.
 
     Also scans for any existing `.unresolved` stand-ins with `published: False`
-    from an earlier Stop whose `append_line` failed and retries steps 3–4.
+    from an earlier Stop whose `append_line` failed and retries steps 3–4 (a
+    subagent Stop retries only its own stand-ins; a main-agent Stop also
+    recovers any subagent stand-in stranded when that subagent exited).
     Called only at Stop (`turn-end`). Returns the closed/retried call ids.
     """
     if host != "codex":
+        return []
+    if agent is not None and (not isinstance(agent, str) or not agent or "\0" in agent):
         return []
     path = journal_path(state_dir)
     io_root = state_dir / "io"
@@ -1416,7 +1459,7 @@ def close_codex_completed(
             for i in _intervals(records).values()
             if (
                 i.post_seq is None
-                and i.agent is None
+                and i.agent == agent
                 and not i.background
                 and not i.detached
                 and i.command_checked
@@ -1427,8 +1470,8 @@ def close_codex_completed(
             )
         }
 
-    def pending_stand_ins() -> list[tuple[str, dict[str, Any] | None, str | None, Path]]:
-        found: list[tuple[str, dict[str, Any] | None, str | None, Path]] = []
+    def pending_stand_ins() -> list[tuple[str, dict[str, Any] | None, str | None, str | None, Path]]:
+        found: list[tuple[str, dict[str, Any] | None, str | None, str | None, Path]] = []
         pre_dir = io_root / "pre" / _safe_component(host) / _safe_component(session)
         if not _io_dir_chain_safe(io_root, pre_dir):
             return found
@@ -1449,16 +1492,33 @@ def close_codex_completed(
                 call = data.get("call")
                 if not isinstance(call, str) or not call or call == exclude:
                     continue
+                raw_stand_in_agent = data.get("agent")
+                if raw_stand_in_agent is None:
+                    stand_in_agent: str | None = None
+                elif (
+                    isinstance(raw_stand_in_agent, str)
+                    and raw_stand_in_agent
+                    and "\0" not in raw_stand_in_agent
+                ):
+                    stand_in_agent = raw_stand_in_agent
+                else:
+                    continue
+                # A subagent Stop retries only its own pending stand-ins so
+                # sibling subagents cannot race each other; a main-agent Stop
+                # also recovers any subagent stand-in stranded at subagent exit.
+                if agent is not None and stand_in_agent != agent:
+                    continue
                 bound = data.get("journal") if isinstance(data.get("journal"), dict) else None
                 root = data.get("repo_root") if isinstance(data.get("repo_root"), str) else None
-                found.append((call, bound, root, entry_path))
+                found.append((call, bound, root, stand_in_agent, entry_path))
         return found
 
     done: set[str] = set()
     if path.exists() and _io_dir_chain_safe(io_root, path.parent):
         open_calls = open_candidates(_journal_records(path))  # lock-free: a hint only
         if open_calls:
-            done = codex_transcript_completed(transcript, session, set(open_calls))
+            transcript_thread = agent if agent is not None else session
+            done = codex_transcript_completed(transcript, transcript_thread, set(open_calls))
     retries = pending_stand_ins()
     if not done and not retries:
         return []
@@ -1487,6 +1547,7 @@ def close_codex_completed(
                     "session": session,
                     "wall_ns": now_ns,
                     "reason": "host-completed",
+                    **({"agent": agent} if agent is not None else {}),
                     **({"jid": jid} if jid else {}),
                 }
                 lines.append(json.dumps(record, sort_keys=True) + "\n")
@@ -1514,7 +1575,7 @@ def close_codex_completed(
     # Step 2: immediately write `.unresolved` (`published: False`) and drop
     # `.snap` so retry state outlives journal compaction and no late Post can
     # reuse the stale snapshot.
-    to_publish: list[tuple[str, dict[str, Any] | None, str | None, Path | None]] = []
+    to_publish: list[tuple[str, dict[str, Any] | None, str | None, str | None, Path | None]] = []
     seen_calls: set[str] = set()
     for call in newly_closed:
         seen_calls.add(call)
@@ -1537,6 +1598,7 @@ def close_codex_completed(
                     "journal": bound,
                     "repo_root": repo_root,
                     "published": False,
+                    **({"agent": agent} if agent is not None else {}),
                 },
             )
             stand_in_snap = snap
@@ -1548,55 +1610,67 @@ def close_codex_completed(
             # and still attempt best-effort observation publication below.
             repo_root = None
             stand_in_snap = None
-        to_publish.append((call, bound, repo_root, stand_in_snap))
+        to_publish.append((call, bound, repo_root, agent, stand_in_snap))
 
-    for call, bound, repo_root, entry_path in retries:
+    for call, bound, repo_root, stand_in_agent, entry_path in retries:
         if call in seen_calls:
             continue
         seen_calls.add(call)
         snap = entry_path.with_name(entry_path.name[: -len(".unresolved")] + ".snap")
-        to_publish.append((call, bound, repo_root, snap))
+        to_publish.append((call, bound, repo_root, stand_in_agent, snap))
 
-    # Steps 3 & 4: publish bounded observation, then mark `.unresolved`
-    # `published: True` and clear the open marker.
+    # Steps 3 & 4: serialize stand-in re-read + observation publish +
+    # `published: True` rewrite + open-marker clear under a per-session
+    # reconciliation lock so concurrent parent/subagent Stops (or sweeps)
+    # cannot publish duplicate observations.
+    obs_path = observations_path(state_dir, host, session)
+    reconcile_lock = _reconcile_lock_path(obs_path)
+    skipped_already_published: set[str] = set()
     with lock_deadline(time.monotonic() + LOCK_WAIT_SECONDS):
-        for call, bound, repo_root, stand_in_snap in to_publish:
-            record = {
-                "kind": "observation",
-                "version": OBSERVATION_VERSION,
-                "observation_id": f"{host}:{call}",
-                "host": host,
-                "host_session_id": session,
-                "tool": "Bash",
-                "status": "unavailable",
-                "reason": "call-unresolved",
-                "detail": (
-                    "the host transcript shows this call completed without a Post hook "
-                    "(for example, a yielded command session)"
-                ),
-                "observed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                "changes": None,
-                "journal": bound,
-                "repo_root": repo_root,
-            }
+        for call, bound, repo_root, call_agent, stand_in_snap in to_publish:
+            record = _host_completed_observation(
+                host=host,
+                session=session,
+                call=call,
+                agent=call_agent,
+                bound=bound,
+                repo_root=repo_root,
+            )
             with contextlib.suppress(OSError):
-                append_line(observations_path(state_dir, host, session), record, io_root=io_root)
-                if stand_in_snap is not None and _io_dir_chain_safe(io_root, stand_in_snap.parent):
-                    stand_in_path = stand_in_snap.with_name(
-                        stand_in_snap.name[: -len(".snap")] + ".unresolved"
-                    )
-                    existing = _read_unresolved_stand_in(stand_in_path) or {}
-                    updated = {
-                        **existing,
-                        "call": call,
-                        "reason": "host-completed",
-                        "journal": bound,
-                        "repo_root": repo_root,
-                        "published": True,
-                    }
-                    _write_unresolved_stand_in(stand_in_snap, updated)
-                clear_open_marker(state_dir, host, session, call)
-    return [call for call, _, _, _ in to_publish]
+                _check_dir(io_root, obs_path.parent)
+                with _locked(reconcile_lock):
+                    stand_in_path: Path | None = None
+                    existing: dict[str, Any] = {}
+                    if stand_in_snap is not None and _io_dir_chain_safe(io_root, stand_in_snap.parent):
+                        stand_in_path = stand_in_snap.with_name(
+                            stand_in_snap.name[: -len(".snap")] + ".unresolved"
+                        )
+                        current = _read_unresolved_stand_in(stand_in_path)
+                        if current is None or current.get("published") is not False:
+                            # Already published by a concurrent Stop or swept
+                            # after publishing; avoid duplicate observation.
+                            clear_open_marker(state_dir, host, session, call)
+                            skipped_already_published.add(call)
+                            continue
+                        existing = current
+                    append_line(obs_path, record, io_root=io_root)
+                    if stand_in_path is not None and _io_dir_chain_safe(io_root, stand_in_path.parent):
+                        updated = {
+                            **existing,
+                            "call": call,
+                            "reason": "host-completed",
+                            "journal": bound,
+                            "repo_root": repo_root,
+                            "published": True,
+                            **({"agent": call_agent} if call_agent is not None else {}),
+                        }
+                        _write_unresolved_stand_in(stand_in_snap, updated)
+                    clear_open_marker(state_dir, host, session, call)
+    return [
+        call
+        for call, _, _, _, _ in to_publish
+        if call not in skipped_already_published
+    ]
 
 
 def close_denied(state_dir: Path, *, host: str, session: str, transcript: Any,
@@ -3196,11 +3270,13 @@ def _has_poison(text: str) -> bool:
     return False
 _ASSIGNMENT_WORD_RX = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 _SCRIPT_READER_RX = re.compile(r"python[0-9.]*|Rscript|R")
-# Interpreter options that take no value and no program.
-_SCRIPT_READER_FLAGS = frozenset({
-    "-", "-u", "-B", "-I", "-s", "-S", "-E", "-O", "-OO", "-q", "-b", "-v",
-    "--vanilla", "--no-save", "--no-restore", "--no-echo", "--quiet", "--slave",
-    "--no-environ", "--no-site-file", "--no-init-file",
+# Safe single-letter Python options that take no argument and never execute
+# inline code or load a module (excludes -c, -m, -W, -X, -i, -P, -d, -h, -V).
+_PYTHON_SAFE_SHORT_FLAG_CHARS = frozenset("uBIsSEOqbv")
+# R / Rscript options that take no value and no program.
+_R_SCRIPT_READER_FLAGS = frozenset({
+    "-", "-q", "-s", "--vanilla", "--no-save", "--no-restore", "--no-echo",
+    "--quiet", "--slave", "--no-environ", "--no-site-file", "--no-init-file",
 })
 _SHELL_WORD_RX = re.compile(
     r"(?:ba|z|da|k|c|tc|fi)?sh|ssh|su|sudo|doas|docker|podman|kubectl|srun|salloc|at|batch"
@@ -3241,10 +3317,27 @@ def _plain_command(text: str) -> list[str] | None:
     return words
 
 
-def _script_reader_args_safe(args: list[str]) -> bool:
+def _script_reader_flag_safe(word: str, family: str) -> bool:
+    """True when option token ``word`` is a safe no-arg flag for the named
+    script interpreter family (`"python"` or `"r"`)."""
+    if family == "python":
+        if word == "-":
+            return True
+        return (
+            len(word) >= 2
+            and word[0] == "-"
+            and word[1] != "-"
+            and all(ch in _PYTHON_SAFE_SHORT_FLAG_CHARS for ch in word[1:])
+        )
+    if family == "r":
+        return word in _R_SCRIPT_READER_FLAGS
+    return False
+
+
+def _script_reader_args_safe(args: list[str], *, family: str) -> bool:
     """True when every non-redirection token in a script interpreter's argv is
-    an allowlisted flag or a plain non-option operand (no quoted/variable
-    token that could spell `-c`/`-e`)."""
+    an allowlisted flag for ``family`` or a plain non-option operand (no
+    quoted/variable token that could spell `-c`/`-e`)."""
     idx = 0
     while idx < len(args):
         word = args[idx]
@@ -3258,21 +3351,28 @@ def _script_reader_args_safe(args: list[str]) -> bool:
             continue
         if "\0" in word or ">" in word:
             return False
-        if word.startswith("-") and word not in _SCRIPT_READER_FLAGS:
+        if word.startswith("-") and not _script_reader_flag_safe(word, family):
             return False
         idx += 1
     return True
 
 
 def _reader_kind(words: list[str]) -> str | None:
-    """`'data'` for `cat`/`tee`, `'script'` for a script interpreter reading
-    its program or input from the heredoc (not one given a program in its
-    options), or None otherwise."""
+    """`'data'` for `cat`/`tee`, `'python'` or `'r'` for a script interpreter
+    reading its program or input from the heredoc (not one given a program in
+    its options), or None otherwise."""
     idx = 0
-    if idx < len(words) and ">" not in words[idx] and "\0" not in os.path.basename(words[idx]):
+    if (
+        idx < len(words)
+        and ">" not in words[idx]
+        and "\0" not in words[idx]
+        and not words[idx].startswith("-")
+    ):
         first_name = os.path.basename(words[idx])
         if first_name == "env":
             idx += 1
+            if idx < len(words) and words[idx].startswith("-"):
+                return None
             while (idx < len(words)
                    and _ASSIGNMENT_WORD_RX.match(words[idx])
                    and ">" not in words[idx]):
@@ -3284,13 +3384,15 @@ def _reader_kind(words: list[str]) -> str | None:
     if idx >= len(words):
         return None
     cmd = words[idx]
-    if ">" in cmd or "\0" in os.path.basename(cmd):
+    if ">" in cmd or "\0" in cmd or cmd.startswith("-"):
         return None
     name = os.path.basename(cmd)
     if name in ("cat", "tee"):
         return "data"
-    if _SCRIPT_READER_RX.fullmatch(name) is not None and _script_reader_args_safe(words[idx + 1:]):
-        return "script"
+    if _SCRIPT_READER_RX.fullmatch(name) is not None:
+        family = "python" if name.startswith("python") else "r"
+        if _script_reader_args_safe(words[idx + 1:], family=family):
+            return family
     return None
 
 
@@ -3396,7 +3498,7 @@ def _tail_statement_safe(stmt: str) -> bool:
     return True
 
 
-def _plain_tail(tail: str, *, script_reader: bool = False) -> bool:
+def _plain_tail(tail: str, *, script_reader: str | None = None) -> bool:
     """True when the opener line's text after the heredoc operator is the
     TAIL of the plain form: words and redirections, then pipes into text
     filters only, then an optional `;`/`&&` list of plain non-shell commands."""
@@ -3411,7 +3513,9 @@ def _plain_tail(tail: str, *, script_reader: bool = False) -> bool:
     first, *stages = pipeline.split("|")
     if not _PIPE_STAGE_RX.fullmatch(first):
         return False
-    if script_reader and not _script_reader_args_safe(first.split()):
+    if script_reader is not None and not _script_reader_args_safe(
+        first.split(), family=script_reader
+    ):
         return False
     return _valid_filter_stages(stages)
 
@@ -3445,9 +3549,10 @@ def _heredoc_read_as_data(
         final_cmd = _SIMPLE_WORD_RX.sub("\0", _strip_prefix_assignments(final))
         words = _plain_command(_AMPERSAND_REDIRECT_RX.sub(">", final_cmd))
         kind = _reader_kind(words) if words is not None else None
-        if kind is None or not _plain_tail(tail, script_reader=kind == "script"):
+        script_family = kind if kind in ("python", "r") else None
+        if kind is None or not _plain_tail(tail, script_reader=script_family):
             return False
-        if kind == "data" and later_shell_line > body.last:
+        if later_shell_line > body.last:
             return False
         if body.quoted:
             return True
@@ -4291,11 +4396,80 @@ def sweep_stale_snapshots(
                             os.unlink(path)
                     continue
                 if snap_entry.name.endswith(".unresolved"):
+                    if now - info.st_mtime < SNAPSHOT_MAX_AGE_SECONDS:
+                        continue
+                    data = _read_unresolved_stand_in(path)
+                    if (
+                        data is not None
+                        and data.get("published") is False
+                        and data.get("reason") == "host-completed"
+                    ):
+                        # Unpublished host-completed stand-in (e.g. a subagent
+                        # Stop whose append failed and was never retried within
+                        # 24 h): publish its gap under the per-session reconcile
+                        # lock before unlinking.
+                        obs_path = (
+                            state_dir / "io" / "obs" / host_entry.name
+                            / f"{session_entry.name}.ndjson"
+                        )
+                        reconcile_lock = _reconcile_lock_path(obs_path)
+                        try:
+                            _check_dir(state_dir / "io", obs_path.parent)
+                            with _locked(reconcile_lock):
+                                current = _read_unresolved_stand_in(path)
+                                if current is None:
+                                    continue
+                                published_now = False
+                                if (
+                                    current.get("published") is False
+                                    and current.get("reason") == "host-completed"
+                                ):
+                                    call_id = (
+                                        current["call"]
+                                        if isinstance(current.get("call"), str) and current["call"]
+                                        else snap_entry.name[: -len(".unresolved")]
+                                    )
+                                    raw_agent = current.get("agent")
+                                    agent_id = (
+                                        raw_agent
+                                        if isinstance(raw_agent, str)
+                                        and raw_agent
+                                        and "\0" not in raw_agent
+                                        else None
+                                    )
+                                    bound = (
+                                        current.get("journal")
+                                        if isinstance(current.get("journal"), dict)
+                                        else None
+                                    )
+                                    root = (
+                                        current.get("repo_root")
+                                        if isinstance(current.get("repo_root"), str)
+                                        else None
+                                    )
+                                    record = _host_completed_observation(
+                                        host=host_entry.name,
+                                        session=session_entry.name,
+                                        call=call_id,
+                                        agent=agent_id,
+                                        bound=bound,
+                                        repo_root=root,
+                                    )
+                                    append_line(obs_path, record, io_root=state_dir / "io")
+                                    clear_open_marker(
+                                        state_dir, host_entry.name, session_entry.name, call_id
+                                    )
+                                    published_now = True
+                                os.unlink(path)
+                                if published_now:
+                                    swept += 1
+                        except OSError:
+                            continue
+                        continue
                     # Its gap is already in the observation store; this
                     # stand-in only waited for a manifest to list it.
-                    if now - info.st_mtime >= SNAPSHOT_MAX_AGE_SECONDS:
-                        with contextlib.suppress(OSError):
-                            os.unlink(path)
+                    with contextlib.suppress(OSError):
+                        os.unlink(path)
                     continue
                 if not snap_entry.name.endswith(".snap"):
                     continue
@@ -4512,10 +4686,23 @@ def main(argv: list[str] | None = None) -> int:
             # Codex calls can outlive a turn as yielded PTY sessions, so never
             # run blind `turn_end()`. Close only open non-detached Bash calls
             # whose own rollout transcript proves they exited.
+            # Missing `agent_id` or explicit JSON `null` (`raw_agent is None`)
+            # denotes a main-agent Stop (matching `hook()`); any present
+            # non-null malformed `agent_id` (empty, NUL, or non-string) fails
+            # closed and never falls back to the main agent.
             if isinstance(payload, dict) and payload.get("session_id") == args.session:
-                with contextlib.suppress(Exception):
-                    close_codex_completed(args.state_dir, host=args.host, session=args.session,
-                                          transcript=payload.get("transcript_path"))
+                raw_agent = payload.get("agent_id")
+                if raw_agent is None or (
+                    isinstance(raw_agent, str) and bool(raw_agent) and "\0" not in raw_agent
+                ):
+                    with contextlib.suppress(Exception):
+                        close_codex_completed(
+                            args.state_dir,
+                            host=args.host,
+                            session=args.session,
+                            transcript=payload.get("transcript_path"),
+                            agent=raw_agent,
+                        )
             return 0
         if isinstance(payload, dict) and payload.get("session_id") == args.session:
             # Refused calls close as denied before the rest close as turn-ended.
