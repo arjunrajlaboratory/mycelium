@@ -367,16 +367,36 @@ def test_app_pre_and_post_produce_an_observed_sole_write(app_project):
     assert write["record"]["status"] == "current-in-record", write
 
 
-def test_app_bypass_or_daemon_command_takes_no_snapshot_but_is_journaled_background(app_project):
+def test_app_bypass_sandbox_and_notification_timeout_produce_an_observed_sole_write(app_project):
+    from test_antigravity_app_native import command_payload
     home, repo, payload, db, session = app_project
-    for step, extra in ((5, {"BypassSandbox": True}), (6, {"IsDaemon": True})):
+    call = app_command_call(5)
+    call["toolCall"]["args"].update({"BypassSandbox": True, "NotificationTimeoutSeconds": 300})
+    result, _ = run_wrapper(json.dumps(dict(payload, **call)), host=ag.APP_HOST, env={"HOME": str(home)})
+    assert result.stdout == ALLOW
+    run_analysis(repo)
+    db.put(5, command_payload(str(repo), step=5, command="python3 analysis.py",
+                              args=call["toolCall"]["args"], sandboxed=None))
+    ag.dispatch("PostToolUse", dict(payload, error="", **call), host=ag.APP_HOST)
+    (obs,) = io._read_lines(io.observations_path(repo / ".mycelium", ag.APP_HOST, session))
+    assert obs["observation_id"] == f"{ag.APP_HOST}:{ag.observer_call_id(5)}"
+    assert obs["status"] == "no-known-overlap", obs
+    write = index_status(repo, "out.csv")
+    assert write["attribution"] == "sole"
+    assert write["record"]["status"] == "current-in-record", write
+
+
+def test_app_unsupported_or_daemon_command_takes_no_snapshot_but_is_journaled_background(app_project):
+    home, repo, payload, db, session = app_project
+    for step, extra in ((5, {"BypassSandbox": 0}), (6, {"IsDaemon": True}),
+                        (7, {"NotificationTimeoutSeconds": 0})):
         call = app_command_call(step)
         call["toolCall"]["args"].update(extra)
         assert ag.pre_tool_use(dict(payload, **call), ag.APP_HOST) == []
     assert not list((repo / ".mycelium/io").rglob("*.snap"))
     pres = [r for r in io._read_lines(repo / ".mycelium/io/calls.ndjson") if r.get("ev") == "pre"]
     assert [(r["call"], r["background"]) for r in pres] == [
-        (ag.observer_call_id(5), True), (ag.observer_call_id(6), True)]
+        (ag.observer_call_id(5), True), (ag.observer_call_id(6), True), (ag.observer_call_id(7), True)]
 
 
 def test_app_edit_pre_and_post_record_a_successful_edit(app_project):
@@ -429,7 +449,22 @@ def test_app_command_with_a_pre_and_no_post_keeps_the_hosts_reason(app_project, 
         assert turn["unverified_provenance"]["5"] == reason
 
 
-@pytest.mark.parametrize("case", ["running", "done", "another-tool", "bypass", "no-row"])
+def test_app_bypass_sandbox_command_with_pre_and_no_post_keeps_hosts_reason(app_project):
+    from test_antigravity_app_native import command_payload
+    home, repo, payload, db, session = app_project
+    call = app_command_call(5, "sleep 120")
+    call["toolCall"]["args"].update({"BypassSandbox": True, "NotificationTimeoutSeconds": 300})
+    ag.pre_tool_use(dict(payload, **call), ag.APP_HOST)
+    db.put(5, command_payload(str(repo), step=5, command="sleep 120", args=call["toolCall"]["args"],
+                              status=6, completed=False, typed=False, block=False))
+    result = app_stop(payload)
+    assert "still running" not in json.dumps(result)
+    turn = app_turn(repo)
+    reason = turn["unresolved_commands"]["5"]
+    assert "the host reported as not done" in reason and "native step was cancelled (status 6)" in reason
+
+
+@pytest.mark.parametrize("case", ["running", "done", "another-tool", "daemon", "bad-timeout", "no-row"])
 def test_app_command_with_a_pre_and_no_post_records_nothing_without_a_definite_host_status(app_project, case):
     """RUNNING may be a background job (Stop never waits on it); DONE, another tool's row, a row
     whose own command is unsupported, or no row at all say nothing about why no Post came."""
@@ -440,8 +475,10 @@ def test_app_command_with_a_pre_and_no_post_records_nothing_without_a_definite_h
                                               block=False),
            "done": lambda: command_payload(str(repo), step=5),
            "another-tool": lambda: edit_payload(str(repo / "a.md"), step=5, name="read_file", status=6),
-           "bypass": lambda: command_payload(str(repo), step=5, status=6, typed=False, block=False, args={
-               "CommandLine": "python3 analysis.py", "BypassSandbox": True}),
+           "daemon": lambda: command_payload(str(repo), step=5, status=6, typed=False, block=False, args={
+               "CommandLine": "python3 analysis.py", "IsDaemon": True}),
+           "bad-timeout": lambda: command_payload(str(repo), step=5, status=6, typed=False, block=False, args={
+               "CommandLine": "python3 analysis.py", "NotificationTimeoutSeconds": 0}),
            "no-row": None}[case]
     if row:
         db.put(5, row())
@@ -666,7 +703,7 @@ def assert_not_sole(repo, path="out.csv"):
     return write
 
 
-@pytest.mark.parametrize("extra", [{"IsDaemon": True}, {"BypassSandbox": True}, {"UnknownArg": 1}])
+@pytest.mark.parametrize("extra", [{"IsDaemon": True}, {"BypassSandbox": 0}, {"UnknownArg": 1}])
 def test_app_unobserved_command_writes_are_not_credited_to_the_next_call(app_project, extra):
     # Review of #173: a daemon (or sandbox-bypassing) command left no interval, so its later
     # write was credited, sole and current-in-record, to the next foreground call.

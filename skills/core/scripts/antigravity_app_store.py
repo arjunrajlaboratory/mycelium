@@ -74,19 +74,26 @@ RUN_COMMAND_TYPE = "type.googleapis.com/exa.cortex.core.tools.RunCommand"
 # tells the model the edit was not tracked, and `tools/antigravity.py doctor
 # --profile app` reports what the App's own stores contain (edit_shape_report).
 FILE_EDIT_TYPE = "type.googleapis.com/exa.cortex.core.tools.FileEdit"
-# Observed App run_command arguments. BypassSandbox is accepted only as false; the
-# typed result must still prove the command ran in the sandbox.
-# App 2.32.1 models may also send explicit false IsDaemon; a daemon or bypass stays unsupported.
-COMMAND_ARGS = frozenset({"CommandLine", "WaitMsBeforeAsync", "toolSummary", "BypassSandbox", "IsDaemon"})
+# Observed App run_command arguments (App 2.36+ adds NotificationTimeoutSeconds and
+# allows BypassSandbox: true; IsDaemon remains unsupported except as explicit false).
+COMMAND_ARGS = frozenset({
+    "CommandLine", "WaitMsBeforeAsync", "NotificationTimeoutSeconds",
+    "toolSummary", "BypassSandbox", "IsDaemon",
+})
 # FileEdit kinds from the App's descriptor: CREATE=1, OVERWRITE=2, EDIT=3. Each
 # edit tool is accepted only with its captured argument keys and kinds.
 EDIT_CREATE, EDIT_OVERWRITE, EDIT_EDIT = 1, 2, 3
 # write_file's Append argument was captured from agy 1.5.20 and from the App's own store as
 # exactly {Path, Content, Append: true} (Content a string), recorded as an OVERWRITE of its Path.
 APPEND_ARGS = frozenset({"Path", "Content", "Append"})
+# App 2.36+ batch edit_file carries exactly {Path, Edits: [{Target: str, Replacement: str}, ...]}
+# as an EDIT FileEdit whose path field matches Path.
+BATCH_EDIT_ARGS = frozenset({"Path", "Edits"})
+BATCH_EDIT_ITEM_KEYS = frozenset({"Target", "Replacement"})
+MAX_BATCH_EDITS = 1000
 EDIT_TOOLS = {"write_file": (frozenset({"Path", "Content", "Overwrite", "Append"}),
                              frozenset({EDIT_CREATE, EDIT_OVERWRITE})),
-              "edit_file": (frozenset({"Path", "Replacement", "Target"}), frozenset({EDIT_EDIT}))}
+              "edit_file": (frozenset({"Path", "Replacement", "Target", "Edits"}), frozenset({EDIT_EDIT}))}
 # Step metadata (step_payload field 5) timestamps, each a protobuf Timestamp {1: seconds,
 # 2: nanos}. Field 8 is completed_at (present on every terminal row). Field 32 is when the
 # host started executing the call: on agy 1.5.22 and App rows, in a batch the host ran in
@@ -131,7 +138,7 @@ def _not_done_args(call):
     """A not-done row's call arguments, so a caller can check the row is its call; else None."""
     try:
         args = json.loads(_text(call, 3, limit=MAX_TEXT))
-    except (Unverified, TypeError, ValueError):
+    except (Unverified, TypeError, ValueError, RecursionError):
         return None
     return args if isinstance(args, dict) else None
 
@@ -426,10 +433,19 @@ def _checked_row(rows):
 
 
 def command_args_supported(args):
-    """Only the observed argument keys, a command line, and no sandbox bypass or daemon request."""
-    return (isinstance(args, dict) and set(args) <= COMMAND_ARGS and isinstance(args.get("CommandLine"), str) and
-            bool(args["CommandLine"]) and args.get("BypassSandbox", False) is False and
-            args.get("IsDaemon", False) is False)
+    """Only the observed argument keys, a command line, valid optional flags, and no daemon request."""
+    if not (isinstance(args, dict) and set(args) <= COMMAND_ARGS
+            and isinstance(args.get("CommandLine"), str) and bool(args["CommandLine"])):
+        return False
+    if type(args.get("BypassSandbox", False)) is not bool:
+        return False
+    if args.get("IsDaemon", False) is not False:
+        return False
+    if "NotificationTimeoutSeconds" in args:
+        timeout = args["NotificationTimeoutSeconds"]
+        if type(timeout) is not int or timeout <= 0:
+            return False
+    return True
 
 
 def _decode_tool(cid, step, status, payload, tool_names, expected_type):
@@ -477,7 +493,7 @@ def _decode_tool(cid, step, status, payload, tool_names, expected_type):
     limit = MAX_EDIT_ARGS if name in EDIT_TOOLS and expected_type == FILE_EDIT_TYPE else MAX_TEXT
     try:
         args = json.loads(_text(call, 3, limit=limit))
-    except (TypeError, ValueError) as error:
+    except (TypeError, ValueError, RecursionError) as error:
         raise Unverified("native tool arguments are not JSON") from error
     if not isinstance(args, dict):
         raise Unverified("native tool arguments are not an object")
@@ -573,10 +589,14 @@ def command(cid, step, expected, *, root=None):
     if not command_args_supported(args) or args.get("CommandLine") != expected:
         raise Unverified("native command arguments differ from the hook call")
     exit_code = _int32(_one(result, 1, 0, required=False) or 0)
-    sandbox = _message(result, 3)
+    bypass = args.get("BypassSandbox", False) is True
+    sandbox = _message(result, 3, required=not bypass)
     if _flag(result, 2) or _flag(result, 8):
         raise Unverified("native command timed out or has an unknown exit")
-    if not _flag(sandbox, 1) or _flag(result, 4):
+    if _flag(result, 4):
+        raise Unverified("native command used trusted CLI execution")
+    sandboxed = False if sandbox is None else _flag(sandbox, 1)
+    if not bypass and not sandboxed:
         raise Unverified("native command did not run in the App sandbox")
     command_line, cwd = _text(result, 6), _text(result, 7)
     if command_line != expected:
@@ -598,8 +618,9 @@ def _edit_from(cid, step, status, payload, tool_names, expected_path=None):
 
     Only captured shapes are supported: write_file {Path, Content, Overwrite} as
     CREATE or OVERWRITE, write_file {Path, Content, Append: true} as OVERWRITE (agy
-    1.5.20 and the App), and edit_file {Path, Replacement, Target} as EDIT, each a
-    built-in, terminal, typed FileEdit whose kind (field 1) and path (field 2)
+    1.5.20 and the App), edit_file {Path, Replacement, Target} as EDIT, and batch
+    edit_file {Path, Edits: [{Target, Replacement}, ...]} as EDIT (App 2.36+), each
+    a built-in, terminal, typed FileEdit whose kind (field 1) and path (field 2)
     match the tool and its exact canonical ``Path`` argument. A callback also
     binds the hook's own path (``expected_path``).
     """
@@ -609,7 +630,9 @@ def _edit_from(cid, step, status, payload, tool_names, expected_path=None):
     path = args.get("Path")
     if set(args) - keys:
         raise UnrecognizedShape("native edit arguments have unrecognised keys")
-    if not isinstance(path, str) or (expected_path is not None and path != expected_path):
+    if not isinstance(path, str):
+        raise UnrecognizedShape("native edit arguments have no text Path")
+    if expected_path is not None and path != expected_path:
         raise Unverified("native edit arguments differ from the hook call")
     kind = _one(result, 1, 0, required=False)
     if kind not in kinds:
@@ -618,6 +641,14 @@ def _edit_from(cid, step, status, payload, tool_names, expected_path=None):
     if append is not False and (append is not True or set(args) != APPEND_ARGS or kind != EDIT_OVERWRITE
                                 or not isinstance(args["Content"], str)):
         raise UnrecognizedShape("native append arguments do not match a captured append")
+    if name == "edit_file" and "Edits" in args:
+        edits = args["Edits"]
+        if (set(args) != BATCH_EDIT_ARGS or not isinstance(edits, list)
+                or not 1 <= len(edits) <= MAX_BATCH_EDITS
+                or not all(isinstance(item, dict) and set(item) == BATCH_EDIT_ITEM_KEYS
+                           and isinstance(item["Target"], str) and isinstance(item["Replacement"], str)
+                           for item in edits)):
+            raise UnrecognizedShape("native batch edit arguments do not match a captured edit")
     try:
         recorded = _text(result, 2)
     except Unverified as error:  # absent, repeated or non-text path field: format drift

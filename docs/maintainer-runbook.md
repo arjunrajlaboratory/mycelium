@@ -497,9 +497,10 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
   every run: it auto-updates.
 - **Permission modes test different things.** Use **Request Review** to test
   approvals (Default mode may not prompt at all, depending on the user's allow
-  list). But commands run under Request Review carry no sandbox record in the
-  App's step store, so their lineage stays unresolved by design; check lineage
-  in a separate **Default**-mode run.
+  list). But commands run under Request Review without explicit
+  `BypassSandbox: true` carry no sandbox record in the App's step store, so
+  their lineage stays unresolved by design; check lineage in a separate
+  **Default**-mode run.
 - **Diagnose before blaming dispatch.** Read the App's own step record with
   `antigravity_app_store.command(cid, step, cmdline)` or `.edit(...)` (a
   read-only snapshot). It names the exact field or argument that failed, such
@@ -580,11 +581,11 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
   and never follow that subshell with `&&` or `||`: bash ignores `set -e`
   inside a command whose status is tested. Test the failure paths, not only
   the clean run (`zsh -f -i < block.sh` reproduces a paste).
-- **Keep the sandbox on.** Commands are credited only from a sandboxed step
-  record. The CLI's settings may already enable it, so that runs without the
-  flag leave sandboxed records too, but pass `--sandbox` anyway so the recipe
-  does not depend on those settings. Never pass
-  `--dangerously-skip-permissions`.
+- **Keep the sandbox on.** Commands without explicit `BypassSandbox: true` are
+  credited only from a sandboxed step record. The CLI's settings may already
+  enable it, so that runs without the flag leave sandboxed records too, but
+  pass `--sandbox` anyway so the recipe does not depend on those settings.
+  Never pass `--dangerously-skip-permissions`.
 - **Print mode refuses silently.** A tool call needing approval is
   soft-denied, and the run still exits 0. Read the `stream-json` events
   (`step_update` carries each step's tool, arguments and state) before
