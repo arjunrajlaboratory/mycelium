@@ -238,9 +238,11 @@ its results mean anything, and every step has been got wrong at least once:
    comparison. Skipping this makes every later step certify the wrong tree.
 3. **Host audits, after the refresh.** `$mycelium:lifecycle-audit` on every
    host. The gate requires evidence for Claude Code, Codex and the
-   Antigravity CLI (`agy`, headless, so run it yourself), and for the
-   Antigravity App (the maintainer drives it once per release) or a recorded
-   `--waive-antigravity-app-audit REASON`. `--waive-host-audits REASON`
+   Antigravity CLI (`agy`, headless, so run it yourself, including its
+   approval A/B), and for the Antigravity App (the maintainer drives it when
+   the App updates or the Antigravity PreToolUse hook changes) or a recorded
+   `--waive-antigravity-app-audit REASON` naming the App version last
+   audited. `--waive-host-audits REASON`
    waives them all and rejects any evidence alongside it. The gate also
    validates the Antigravity bundle with `agy`, so install the CLI first.
 4. **Run the gate from a clean disposable clone.** It refuses a dirty or

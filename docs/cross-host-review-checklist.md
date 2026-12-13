@@ -69,8 +69,10 @@ hook, filesystem, or lifecycle boundaries.
       every path, including a crash, a hang past its bound and a malformed
       payload, and never `auto_approve`, `deny`, `ask`, `overwrite` or
       `permissionOverrides`; the wrapper, not the Python helper, prints it.
-      A change to this handler needs a live App check that prompts, "Always
-      Allow" grants and denials are unchanged.
+      A change to this handler needs the headless `agy` approval A/B
+      (lifecycle-audit `references/antigravity-cli.md`, "Approvals") and a
+      live App check that prompts, "Always Allow" grants and denials are
+      unchanged.
 - [ ] The active-recall PreToolUse handler (`mycelium-active-recall.sh`, on
       Claude and Codex) is not observation only, and the observer's rules above
       do not cover it. It exits 0 on every path and never emits a permission
