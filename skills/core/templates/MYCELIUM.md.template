@@ -158,13 +158,22 @@ receive the line; only the root task should report it.
 `SESSION HANDOFF PATH:` originally appeared, Codex can refresh a
 GitHub-marketplace plugin in place when its tracked branch (`main`) advances,
 flipping all thirteen `mycelium@mycelium` hooks from `trusted` to `modified`
-and silently skipping every hook afterwards. If you run analysis work in a
-fresh work cycle and receive no post-action hook context or see no automatic
-`.living/log/` session log created or updated, tell the user immediately that
-Mycelium's hooks appear to have stopped firing and ask them to re-trust the
-`mycelium@mycelium` hooks (quit the Codex desktop app, reopen it, trust only
-`mycelium@mycelium`, then quit and reopen again). Do **not** silently fall back
-to writing manual session logs in `.living/log/` as if hooks were running—manual
+and silently skipping every hook afterwards. Only recognized analysis script or
+pipeline runs (`python script.py`, `Rscript`, `bash run.sh`, `dvc repro`,
+`snakemake`) trigger `mycelium-post-action.sh`; inline one-liners (`python -c`),
+tests, linting, and dry runs are excluded. Post-action hook context is debounced
+to the first recognized run of a work cycle (until `.living/` is updated),
+whereas every recognized run still creates or appends to an automatic
+`.living/log/` session log. If a recognized run produces no automatic
+`.living/log/` session-log creation or append—or the first recognized run of a
+work cycle receives no post-action hook context—confirm hook trust via
+`codex app-server` `hooks/list` before attributing the failure to revoked trust,
+tell the user immediately that Mycelium's hooks appear to have stopped firing,
+and ask them to re-trust the `mycelium@mycelium` hooks using the approval order
+above (quit and reopen the desktop app, trust only `mycelium@mycelium`, quit and
+reopen the app and restart open CLI sessions, confirm `trustStatus` `trusted`
+via `hooks/list`, and start a fresh task). Do **not** silently fall back to
+writing manual session logs in `.living/log/` as if hooks were running—manual
 logs omit automatic data lineage, duration/file accounting, and Stop
 enforcement.
 

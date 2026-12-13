@@ -36,8 +36,10 @@ incomplete approval can look complete in `/hooks`. The generated
 task, for the `SESSION HANDOFF PATH:` line that SessionStart injects and to
 warn the user when it is missing. When the `mycelium` GitHub marketplace tracks
 `main`, a mid-thread auto-refresh can also reset hook trust while a long-lived
-thread is open; `MYCELIUM.md` instructs the agent to warn the user to re-trust
-rather than silently writing manual session logs.
+thread is open; `MYCELIUM.md` instructs the agent to watch recognized script or
+pipeline runs (excluding inline one-liners, and accounting for post-action
+context debouncing), check `hooks/list`, and warn the user to re-trust rather
+than silently writing manual session logs.
 Codex matches shell and unified-exec work under `Bash`, and its activity tracker
 parses `apply_patch` headers. The plugin registry and dispatcher resolve the
 live `PLUGIN_ROOT` and refresh `.mycelium/plugin-root` automatically, so cache
@@ -94,4 +96,4 @@ If any check fails, run `python3 skills/core/scripts/migrate_existing_repos.py -
 | `ENVIRONMENTS_INSTALLATIONS.md` not found | Run `init` mode or create it manually following `skills/core/references/environment-setup.md`. |
 | Crystallize finds no patterns | This is normal for young repos. Continue logging learnings and decisions — patterns emerge over time. |
 | Install-convention can't find a domain | Check `network/conventions/` for available packs. File a `new-domain-request` issue if your domain isn't covered. |
-| Codex hooks stopped firing mid-thread (no automatic session log or post-action directive) | Usually an upstream merge to `main` triggered a Codex marketplace auto-refresh, flipping hook trust from `trusted` to `modified`. Ask the user to re-trust only the `mycelium@mycelium` hooks (quit desktop app, reopen, trust, quit and reopen) rather than writing manual session logs; optionally pin the marketplace with `--ref <tag>` (see `README.md`). |
+| Codex hooks stopped firing mid-thread (recognized script/pipeline runs stop appending to `.living/log/` or first run of a work cycle gets no post-action directive) | Usually an upstream merge to `main` triggered a Codex marketplace auto-refresh, flipping hook trust from `trusted` to `modified` (inline one-liners such as `python -c` are intentionally excluded, and post-action context is debounced after the first recognized run per cycle while `.living/log/` appends still occur on every recognized run). Check `codex app-server` `hooks/list` to confirm `trustStatus`, then ask the user to re-trust only `mycelium@mycelium` using the four-step procedure in step 14 of `Mode: init` in `modes-setup.md` (quit/reopen desktop app, trust only `mycelium@mycelium`, quit/reopen desktop app and restart open CLI sessions, confirm `trustStatus` `trusted` via `hooks/list`, and start a fresh task) instead of writing manual session logs; optionally pin the marketplace with `--ref mycelium--v<X.Y.Z>` (see `README.md`). |

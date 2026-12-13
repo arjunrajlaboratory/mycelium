@@ -444,9 +444,16 @@ def test_generated_guidance_warns_against_mid_thread_hook_drop_and_manual_logs(t
     assert "mid-thread" in section.lower()
     assert "`main`" in section
     assert "`trusted`" in section and "`modified`" in section
+    assert "recognized analysis script or pipeline runs" in section
+    assert "one-liners" in section and "`python -c`" in section
+    assert "debounced" in section
     assert "no post-action hook context" in section
     assert "`.living/log/`" in section
+    assert "`hooks/list`" in section
+    assert "`trustStatus` `trusted`" in section
     assert "re-trust the `mycelium@mycelium` hooks" in section
+    assert "restart open CLI sessions" in section
+    assert "start a fresh task" in section
     assert "manual session logs" in section
 
     # Refreshing an older MYCELIUM.md delivers the mid-thread warning while
@@ -462,6 +469,7 @@ def test_generated_guidance_warns_against_mid_thread_hook_drop_and_manual_logs(t
     refreshed = init_repo.refresh_generated_guidance(old_guidance, canonical)
     refreshed_section = " ".join(_managed_enforcement_section(refreshed).split())
     assert "mid-thread" in refreshed_section.lower()
+    assert "recognized analysis script or pipeline runs" in refreshed_section
     assert "re-trust the `mycelium@mycelium` hooks" in refreshed_section
     assert "manual session logs" in refreshed_section
     assert "Custom pre-section note." in refreshed
@@ -475,20 +483,30 @@ def test_readme_documents_main_auto_refresh_and_ref_pinning():
     assert ".codex-marketplace-install.json" in readme
     assert "`trusted` to `modified`" in readme
     assert "mid-thread" in readme
-    assert "codex plugin marketplace add arjunrajlaboratory/mycelium --ref" in readme
+    assert "codex plugin marketplace add arjunrajlaboratory/mycelium --ref mycelium--v" in readme
+    assert "--ref v0." not in readme
+    assert "migrate_existing_repos.py" in readme
 
 
 def test_hooks_reference_covers_mid_thread_codex_hook_drop():
-    ref = " ".join(
-        (PLUGIN_ROOT / "skills/core/references/hooks-and-verification.md")
-        .read_text(encoding="utf-8")
-        .split()
+    raw = (PLUGIN_ROOT / "skills/core/references/hooks-and-verification.md").read_text(
+        encoding="utf-8"
     )
-    assert "mid-thread" in ref
-    assert "manual session logs" in ref
-    assert "Codex hooks stopped firing mid-thread" in ref
-    assert "`mycelium@mycelium`" in ref
-    assert "--ref" in ref
+    rows = [
+        line for line in raw.splitlines() if line.startswith("| Codex hooks stopped firing mid-thread")
+    ]
+    assert len(rows) == 1
+    row = rows[0]
+    assert "recognized script/pipeline runs" in row
+    assert "one-liners" in row and "`python -c`" in row
+    assert "debounced" in row
+    assert "`.living/log/`" in row
+    assert "`hooks/list`" in row
+    assert "`mycelium@mycelium`" in row
+    assert "restart open CLI sessions" in row
+    assert "start a fresh task" in row
+    assert "manual session logs" in row
+    assert "--ref mycelium--v" in row
 
 
 def test_readme_documents_claude_update_and_restart():

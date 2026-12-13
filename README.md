@@ -130,18 +130,20 @@ tracks `main` (the default), Codex can auto-refresh the installed plugin in
 place whenever commits merge to `main`, changing
 `.codex-marketplace-install.json` and resetting all thirteen hooks from
 `trusted` to `modified` even mid-thread. To avoid unscheduled trust resets
-between releases, pin the marketplace to a release tag with `--ref` (if
-`mycelium` is already configured, remove it first with
+between releases, pin the marketplace to a release tag (`mycelium--v<X.Y.Z>`)
+with `--ref` (if `mycelium` is already configured, remove it first with
 `codex plugin marketplace remove mycelium`):
 
 ```bash
-codex plugin marketplace add arjunrajlaboratory/mycelium --ref v0.12.0
+codex plugin marketplace add arjunrajlaboratory/mycelium --ref mycelium--v0.12.0
 codex plugin add mycelium@mycelium
 ```
 
 Follow the four approval steps above, and update the pinned ref when you choose
 to upgrade. If you stay on `main`, re-trust the `mycelium@mycelium` hooks using
-the four steps above whenever upstream merges refresh the plugin.
+the four steps above whenever upstream merges refresh the plugin. Already-initialized
+projects pick up the updated `MYCELIUM.md` mid-thread hook check after running
+`migrate_existing_repos.py` (see "Updating Mycelium in Codex" below).
 
 **Local Claude development install:**
 

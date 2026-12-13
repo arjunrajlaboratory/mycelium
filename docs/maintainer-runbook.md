@@ -434,8 +434,9 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
     multi-day thread, agents noticed no automatic session log appeared and
     silently wrote manual logs with blank metadata (`Duration` and `Files
     Changed`). `MYCELIUM.md` now instructs agents to warn the user to re-trust
-    `mycelium@mycelium` instead of writing manual logs, and `README.md`
-    documents `--ref` pinning.
+    `mycelium@mycelium` instead of writing manual logs (existing initialized
+    projects receive the refreshed section via `migrate_existing_repos.py`), and
+    `README.md` documents `--ref mycelium--v<X.Y.Z>` pinning.
 - Running hooks writes `__pycache__` files into the installed bundle. A hash
   comparison after a run shows them as extra files; the source files must
   still match.
