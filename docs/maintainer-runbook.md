@@ -535,8 +535,9 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
   next call's PreToolUse. An agent can run
   the check end to end, with no one at a window. Run a candidate and its base
   commit as an A/B pair. Drive a second turn with `--conversation <cid> -p
-  ...`, taking the ID from the first run's `init` event. Run the App once per
-  release, or after an App update, and for anything `agy -p` cannot show:
+  ...`, taking the ID from the first run's `init` event. Run the App after an
+  App update, when the Antigravity PreToolUse hook changes (the release process
+  then calls for App evidence, not a waiver), and for anything `agy -p` cannot show:
   the App's approval UI (Request Review dialogs, "Always Allow" grants), its
   permission-mode settings, and the rest of its UI. A change to the
   PreToolUse handler still needs the App approval check that the review

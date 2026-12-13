@@ -36,8 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The maintainer-driven Antigravity App audit now runs when the App updates
   or the Antigravity PreToolUse hook changes, not every release; a
   `--waive-antigravity-app-audit` reason must name the App version last
-  audited, as `App X.Y.Z`. `docs/release-process.md`, the develop skill, the runbook and the
-  review checklist say the same.
+  audited, as `App X.Y.Z`. `docs/release-process.md`, the develop skill,
+  the runbook and the review checklist say the same.
 
 ### Fixed
 
