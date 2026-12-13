@@ -2851,6 +2851,10 @@ def test_r2_p1_4_joined_workflow_blocks_compound_manifest_gap_and_wrong_workflow
         "ctime_ns": ok_st.st_ctime_ns,
     }
 
+    _, t_wrong_smk_sha = write_file(repo, "analysis/ef/outputs/wrong_smk.csv", "WRONG_SMK\n")
+    write_file(repo, "analysis/other/Snakefile", "rule all:\n    output: 'out.csv'\n")
+    write_file(repo, "analysis/ef/Snakefile", "rule all:\n    output: 'out.csv'\n")
+
     write_store(
         repo,
         [
@@ -2863,6 +2867,13 @@ def test_r2_p1_4_joined_workflow_blocks_compound_manifest_gap_and_wrong_workflow
                 pre=5,
                 post=6,
                 identity_by_path={"analysis/ef/outputs/ok.csv": ok_ident},
+            ),
+            make_obs(
+                repo,
+                "c_wrong_smk",
+                created=[("analysis/ef/outputs/wrong_smk.csv", t_wrong_smk_sha)],
+                pre=7,
+                post=8,
             ),
         ],
     )
@@ -2879,7 +2890,7 @@ def test_r2_p1_4_joined_workflow_blocks_compound_manifest_gap_and_wrong_workflow
                 script_sha256=None,
                 bash_cmd="dvc repro analysis/ef/dvc.yaml && echo hack > analysis/ef/outputs/comp.csv",
             ),
-            # 2. Isolated call running WRONG workflow file with same basename (`analysis/other/dvc.yaml`)
+            # 2. Isolated call running WRONG DVC workflow file with same basename (`analysis/other/dvc.yaml`)
             make_action(
                 repo,
                 "e_wrong",
@@ -2896,6 +2907,15 @@ def test_r2_p1_4_joined_workflow_blocks_compound_manifest_gap_and_wrong_workflow
                 script="analysis/ef/dvc.yaml",
                 script_sha256=None,
                 bash_cmd="dvc repro analysis/ef/dvc.yaml",
+            ),
+            # 4. Isolated call running WRONG Snakemake workflow file with same basename (`analysis/other/Snakefile`)
+            make_action(
+                repo,
+                "e_wrong_smk",
+                "c_wrong_smk",
+                script="analysis/other/Snakefile",
+                script_sha256=None,
+                bash_cmd="snakemake -s analysis/other/Snakefile -c1",
             ),
         ],
     )
@@ -2918,17 +2938,43 @@ def test_r2_p1_4_joined_workflow_blocks_compound_manifest_gap_and_wrong_workflow
         tool="dvc",
         source="analysis/ef/dvc.yaml",
     )
+    write_declared_record(
+        repo,
+        [
+            make_declared_step(
+                step_id="snakemake:analysis/ef/Snakefile:s_wrong_smk",
+                outputs=[make_declared_file("analysis/ef/outputs/wrong_smk.csv", "WRONG_SMK\n", "matches-run")],
+            ),
+        ],
+        tool="snakemake",
+        source="analysis/ef/Snakefile",
+    )
 
     ledger = cl.ClaimLedger(
         claims=[
             cl.Claim(id="C_COMP", title="Compound joined workflow", tables=["analysis/ef/outputs/comp.csv"]),
-            cl.Claim(id="C_WRONG", title="Wrong same-basename workflow", tables=["analysis/ef/outputs/wrong_wf.csv"]),
+            cl.Claim(id="C_WRONG", title="Wrong same-basename DVC workflow", tables=["analysis/ef/outputs/wrong_wf.csv"]),
+            cl.Claim(id="C_WRONG_SMK", title="Wrong same-basename Snakemake workflow", tables=["analysis/ef/outputs/wrong_smk.csv"]),
             cl.Claim(id="C_OK", title="Exact isolated workflow", tables=["analysis/ef/outputs/ok.csv"]),
         ]
     )
 
     _assert_unverified_three_modes(ledger, repo, "C_COMP", "compound_or_unisolated_shell_call")
-    _assert_unverified_three_modes(ledger, repo, "C_WRONG", "joined_workflow_file_mismatch")
+    # Cross-workflow DVC runs are now refused at the lineage_index join layer, so
+    # `analysis/other/dvc.yaml` never joins `dvc:analysis/ef/dvc.yaml:s_wrong` and
+    # fails verification as a contradiction across all three modes.
+    wrong_writes = [
+        w for w in li.query_path(li.load(repo), "analysis/ef/outputs/wrong_wf.csv")["writes"]
+        if w["evidence"] == "observed"
+    ]
+    assert len(wrong_writes) == 1
+    assert wrong_writes[0].get("declared_steps") in (None, [])
+    for mode in ("advisory", "no-contradictions", "strict"):
+        res_wrong = cpv.verify_ledger_provenance(ledger, repo, default_mode=mode)["claims"]["C_WRONG"]
+        assert res_wrong["status"] == "contradiction", (mode, res_wrong)
+    # Defense-in-depth: a joined workflow with mismatched `workflow_file` still
+    # triggers `joined_workflow_file_mismatch` across all three modes.
+    _assert_unverified_three_modes(ledger, repo, "C_WRONG_SMK", "joined_workflow_file_mismatch")
     assert cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")["claims"]["C_OK"]["status"] == "verified"
 
     # 4. Now inject a manifest coverage gap (unreadable/corrupt manifest JSON): even the isolated
