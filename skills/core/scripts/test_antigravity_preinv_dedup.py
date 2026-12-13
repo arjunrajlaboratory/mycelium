@@ -939,3 +939,143 @@ def test_uncertain_pending_reminders_stop_notices_duplicates_and_bounds(
     turn20 = _msg(ag.dispatch("PreInvocation", dict(payload, initialNumSteps=21), host=ag.HOST))
     assert "MYCELIUM — Antigravity IDE" in turn20
     assert forged_future_tok in turn20
+
+
+def test_multi_root_followup_notice_keeps_project_attribution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex P2: when len(roots) > 1 and guidance was already acknowledged, follow-up notices
+    (errors, unresolved_commands, new context items) must still identify their project root."""
+    _, repos, transcript, payload = _setup_host(tmp_path, monkeypatch, extra_repos=1)
+    repo_a, repo_b = repos
+
+    # Acknowledge both roots in Step 1.
+    msg1 = _msg(ag.dispatch("PreInvocation", payload, host=ag.APP_HOST))
+    _append_transcript(
+        transcript,
+        {"step_index": 1, "source": "SYSTEM_SDK", "type": "SYSTEM_MESSAGE", "status": "DONE", "content": msg1},
+    )
+    assert ag.dispatch("PreInvocation", dict(payload, initialNumSteps=2), host=ag.APP_HOST) == {}
+
+    # Root B alone encounters a hook error -> follow-up must attribute it to repo_b, not repo_a.
+    state_b = _load_state(repo_b)
+    state_b["turns"]["0"]["last_hook_error"] = "tracker failed"
+    _save_state(repo_b, state_b)
+
+    followup = _msg(ag.dispatch("PreInvocation", dict(payload, initialNumSteps=2), host=ag.APP_HOST))
+    assert f"MYCELIUM — Project: {repo_b.name} ({repo_b}):" in followup
+    assert "tracker failed" in followup
+    assert str(repo_a) not in followup
+    assert "MYCELIUM SESSION START BANNER" not in followup
+    assert "MYCELIUM — Antigravity App." not in followup
+
+    # Also test same-basename multi-root workspaces (root_label == str(root), no duplicate path).
+    same_a = _init_repo(tmp_path / "dir1" / "shared")
+    same_b = _init_repo(tmp_path / "dir2" / "shared")
+    same_payload = dict(payload, workspacePaths=[str(same_a), str(same_b)], initialNumSteps=10)
+    _append_transcript(
+        transcript,
+        {"step_index": 10, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE"},
+    )
+    msg_same = _msg(ag.dispatch("PreInvocation", dict(same_payload, initialNumSteps=11), host=ag.APP_HOST))
+    _append_transcript(
+        transcript,
+        {"step_index": 11, "source": "SYSTEM_SDK", "type": "SYSTEM_MESSAGE", "status": "DONE", "content": msg_same},
+    )
+    state_sb = _load_state(same_b)
+    state_sb["turns"]["10"]["unresolved_commands"]["12"] = ag.APP_UNRESOLVED
+    _save_state(same_b, state_sb)
+    followup_same = _msg(ag.dispatch("PreInvocation", dict(same_payload, initialNumSteps=13), host=ag.APP_HOST))
+    assert f"MYCELIUM — Project: {same_b}:" in followup_same
+    assert f"({same_b})" not in followup_same
+    assert str(same_a) not in followup_same
+
+
+@pytest.mark.parametrize(
+    "bad_key",
+    [
+        "",
+        "arbitrary-prefix",
+        "MYCELIUM AUTO-LINT (scilintr — ):",
+        "MYCELIUM AUTO-LINT (scilintr — run.py):\nextra line",
+    ],
+)
+def test_read_state_rejects_malformed_lint_steps_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_key: str
+) -> None:
+    """Codex P3-4: malformed lint_steps keys (including empty string) must be rejected by read_state."""
+    _, repos, _, payload = _setup_host(tmp_path, monkeypatch)
+    ag.dispatch("PreInvocation", payload, host=ag.APP_HOST)
+    state = _load_state(repos[0])
+    state["turns"]["0"]["lint_steps"] = {bad_key: 2}
+    _save_state(repos[0], state)
+    with pytest.raises(ValueError, match="Invalid native work-cycle state"):
+        ag.read_state(_state_path(repos[0]), CID)
+
+
+def test_lint_steps_o1_lookup_scales_linearly_with_many_advisories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex P3-3: O(1) header lookup per advisory avoids quadratic scans over large lint_steps."""
+    _, repos, transcript, payload = _setup_host(tmp_path, monkeypatch, startup_context="")
+    ag.dispatch("PreInvocation", payload, host=ag.APP_HOST)
+
+    state = _load_state(repos[0])
+    lint_steps = {}
+    for idx in range(400):
+        header = f"MYCELIUM AUTO-LINT (scilintr — mod_{idx}.py):"
+        state["turns"]["0"]["context"].append(f"{header}\n- L1 [unchecked-merge]: missing validate")
+        lint_steps[header] = idx + 2
+    state["turns"]["0"]["lint_steps"] = lint_steps
+    _save_state(repos[0], state)
+
+    msg1 = _msg(ag.dispatch("PreInvocation", payload, host=ag.APP_HOST))
+    assert "mod_0.py" in msg1 and "mod_399.py" in msg1
+    _append_transcript(
+        transcript,
+        {"step_index": 1, "source": "SYSTEM_SDK", "type": "SYSTEM_MESSAGE", "status": "DONE", "content": msg1},
+    )
+    assert ag.dispatch("PreInvocation", dict(payload, initialNumSteps=2), host=ag.APP_HOST) == {}
+
+
+def test_oversized_header_middle_truncation_fails_safe_and_converges(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex P3-2: if a large batch of tokens exceeds a 1,200-byte preserved transcript head,
+    truncated tokens fail safe by re-delivering in a smaller delta and converge to {}."""
+    _, repos, transcript, payload = _setup_host(tmp_path, monkeypatch, startup_context="")
+    ag.dispatch("PreInvocation", payload, host=ag.APP_HOST)
+
+    state = _load_state(repos[0])
+    for idx in range(20):
+        state["turns"]["0"]["context"].append(f"ITEM-{idx:02d}: " + ("payload " * 25))
+    _save_state(repos[0], state)
+
+    msg1 = _msg(ag.dispatch("PreInvocation", payload, host=ag.APP_HOST))
+    header1 = msg1.splitlines()[0]
+    assert len(header1) > 1500
+    assert "ITEM-00:" in msg1 and "ITEM-19:" in msg1
+
+    # Host truncates the middle of msg1, keeping only first 1,200 bytes + last 1,200 bytes:
+    # the first ~11 tokens fit in the head, while the tail of header1 is truncated away.
+    trunc1 = msg1[:1200] + "\n<truncated 5000 bytes>\n" + msg1[-1200:]
+    _append_transcript(
+        transcript,
+        {"step_index": 1, "source": "SYSTEM_SDK", "type": "SYSTEM_MESSAGE", "status": "DONE", "content": trunc1},
+    )
+
+    # 2nd PreInvocation re-delivers ONLY the truncated subset (NOT guidance or ITEM-00).
+    msg2 = _msg(ag.dispatch("PreInvocation", dict(payload, initialNumSteps=2), host=ag.APP_HOST))
+    assert "MYCELIUM — Antigravity App" not in msg2
+    assert "ITEM-00:" not in msg2
+    assert "ITEM-19:" in msg2
+    header2 = msg2.splitlines()[0]
+    assert len(header2) < 1200
+
+    # Even with the same 1,200-byte head truncation, all remaining tokens fit and acknowledge.
+    trunc2 = msg2[:1200] + "\n<truncated 2000 bytes>\n" + msg2[-1200:] if len(msg2) > 2400 else msg2
+    _append_transcript(
+        transcript,
+        {"step_index": 2, "source": "SYSTEM_SDK", "type": "SYSTEM_MESSAGE", "status": "DONE", "content": trunc2},
+    )
+    assert ag.dispatch("PreInvocation", dict(payload, initialNumSteps=3), host=ag.APP_HOST) == {}

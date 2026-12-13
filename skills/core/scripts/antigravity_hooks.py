@@ -556,6 +556,21 @@ def roots_for(payload):
 _USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 _ADDITIONAL_METADATA_RE = re.compile(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", re.DOTALL)
 _CLI_TIMESTAMP_RE = re.compile(r"^(?:Created At|Completed At): [^\n]*\n?", re.MULTILINE)
+_LINT_ADVISORY_HEADER_RE = re.compile(r"\A(MYCELIUM AUTO-LINT \(scilintr — [^\r\n]+?\):)")
+
+
+def _lint_advisory_header(text):
+    """Extract the leading scilintr advisory header line in O(1), or None for non-lint text."""
+    if not isinstance(text, str):
+        return None
+    match = _LINT_ADVISORY_HEADER_RE.match(text)
+    return match.group(1) if match else None
+
+
+def _valid_lint_step_key(key):
+    """True only for a single-line, bounded, non-empty scilintr advisory header key."""
+    return (isinstance(key, str) and 0 < len(key) <= 4096
+            and _LINT_ADVISORY_HEADER_RE.fullmatch(key) is not None)
 # The transcript record types a host gives the messages this adapter injects (see transcript_records).
 INJECTED_RECORD_TYPES = frozenset({"EPHEMERAL_MESSAGE", "SYSTEM_MESSAGE"})
 # The host's own exit line heads a command record's content, after its timestamp lines
@@ -1002,7 +1017,7 @@ def read_state(path, cid):
                 ("active_recall_err_step" in turn and turn["active_recall_err_step"] is not None and not integer(turn["active_recall_err_step"])) or
                 ("active_recall_pass_step" in turn and turn["active_recall_pass_step"] is not None and not integer(turn["active_recall_pass_step"])) or
                 ("lint_steps" in turn and (not isinstance(turn["lint_steps"], dict) or
-                 any(not isinstance(k, str) or not integer(v) for k, v in turn["lint_steps"].items())))):
+                 any(not _valid_lint_step_key(k) or not integer(v) for k, v in turn["lint_steps"].items())))):
             raise ValueError("Invalid native work-cycle state")
         pending = turn.get("pending_commands", {})
         reminders = turn.setdefault("reminders", {})
@@ -1819,8 +1834,11 @@ def _dispatch(event, payload, plugin_root, host):
                         turn["context"].append(advisory)
                         changed = True
                     if advisory:
-                        lint_key = next((p for p in prefixes if advisory.startswith(p)), advisory.splitlines()[0])
-                        if (turn.get("lint_steps") or {}).get(lint_key) != step_index:
+                        lint_key = next(
+                            (p for p in prefixes if advisory.startswith(p)),
+                            _lint_advisory_header(advisory),
+                        )
+                        if lint_key and (turn.get("lint_steps") or {}).get(lint_key) != step_index:
                             turn.setdefault("lint_steps", {})[lint_key] = step_index
                             changed = True
                     if changed:
@@ -2402,7 +2420,8 @@ def _dispatch(event, payload, plugin_root, host):
                 for item in turn["context"]:
                     if not item or not item.strip():
                         continue
-                    lint_rev = next((lint_steps[p] for p in lint_steps if item.startswith(p)), None)
+                    lint_header = _lint_advisory_header(item) if lint_steps else None
+                    lint_rev = lint_steps.get(lint_header) if lint_header else None
                     hash_input = f"lint-step:{lint_rev}\n{item}" if lint_rev is not None else item
                     item_hash = hashlib.sha256(hash_input.encode("utf-8")).hexdigest()[:12]
                     ctx_token = f"{cid}-r{rtag}-t{user_step}-c{compact_epoch}-ctx-{item_hash}"
@@ -2455,6 +2474,10 @@ def _dispatch(event, payload, plugin_root, host):
                             + ". Their output provenance is unrecorded and will be logged as unverified when this work cycle ends."
                         )
                 if parts:
+                    if len(roots) > 1 and base_token in delivered_ctx:
+                        rlabel = root_label(root, roots)
+                        scope = rlabel if rlabel == str(root) else f"{rlabel} ({root})"
+                        parts.insert(0, f"MYCELIUM — Project: {scope}:")
                     injected.append("\n".join(parts))
             elif event == "PostToolUse" and app:
                 hooks = []
@@ -2689,6 +2712,11 @@ def _dispatch(event, payload, plugin_root, host):
     if event == "PreInvocation" and injected:
         body = "\n\n".join(injected)
         if emitted_context_tokens:
+            # Place all tokens on one compact top header line before the body so middle
+            # truncation (`<truncated ... bytes>`) in transcript.jsonl preserves them. If an
+            # unusually large batch ever exceeds the host's preserved head prefix, any
+            # truncated tokens fail safe by remaining unacknowledged and re-delivering in a
+            # smaller delta on the next PreInvocation until every token is acknowledged.
             header = " ".join(f"[Mycelium context {tok}]" for tok in emitted_context_tokens)
             body = f"{header}\n{body}"
         return {"injectSteps": [{"ephemeralMessage": body}]}
