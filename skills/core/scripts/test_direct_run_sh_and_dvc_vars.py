@@ -559,6 +559,15 @@ def _observe_call(
         )
         == 0
     )
+    # Advance the Pre snapshot clock past io_observer.is_racy's fine (10ms) and
+    # coarse (2s) windows so pre-existing scripts created in the fixture are
+    # deterministically pre-run-proven on both Linux and macOS CI filesystems.
+    snap_path = io_observer.snapshot_path(state_dir, "codex", session, call_id)
+    loaded = io_observer.read_snapshot(snap_path)
+    assert loaded is not None
+    snap, meta = loaded
+    meta["taken_ns"] = int(meta.get("taken_ns") or 0) + 5_000_000_000
+    io_observer.write_snapshot(snap_path, snap, meta, io_root=state_dir / "io")
     (repo / out_rel).write_text(out_body, encoding="utf-8")
     post_res = subprocess.run(
         [
