@@ -335,12 +335,12 @@ sys.exit(1 if repo_opted_out(Path(sys.argv[2])) else 0)
 # of those points means a harmless duplicate or late delivery.
 if [[ -n "$HOST_SESSION_ID" ]]; then
   _STOP_OPS=(
-    prepare:read-only select:read-only require-marker
+    prepare:read-only+reason select:read-only require-marker
     lock:stop
-    prepare:write
-    prepare:read-only select:read-only require-marker
+    prepare:write+reason
+    prepare:read-only+reason select:read-only require-marker
     lock:session
-    prepare:read-only select:read-only require-marker
+    prepare:read-only+reason select:read-only require-marker
     marker owner
   )
   _STOP_LOCK_OP=4
@@ -349,9 +349,9 @@ if [[ -n "$HOST_SESSION_ID" ]]; then
   _STOP_READ_OP=13
 else
   _STOP_OPS=(
-    prepare:bootstrap select:read-only
+    prepare:bootstrap+reason select:read-only
     lock:stop
-    prepare:write
+    prepare:write+reason
     lock:session
     marker owner
   )
@@ -368,6 +368,8 @@ fi
 trap '${_MYCELIUM_NOTE_CACHE_LOCK:+mycelium_release_note_cache_lock}; mycelium_release_session_lock; mycelium_release_stop_lock; _mycelium_codex_active_recall_stop' EXIT
 if ! mycelium__state "$REPO_ROOT" "$INPUT" "${_STOP_OPS[@]}"; then
   _STOP_FAILED="$MYCELIUM__STATE_FAILED"
+  _STOP_UNSAFE="$MYCELIUM__STATE_UNSAFE"
+  _STOP_REASON="$MYCELIUM__STATE_REASON"
   mycelium__state_release_held
   if (( _STOP_FAILED == _STOP_LOCK_OP )); then
     # A concurrent owner may still fail or be interrupted, so accepting this
@@ -375,9 +377,12 @@ if ! mycelium__state "$REPO_ROOT" "$INPUT" "${_STOP_OPS[@]}"; then
     # to retry.
     mycelium_emit_stop_block \
       "STOP BLOCKED — the lifecycle transaction lock remained busy. Active state was preserved; wait for the other lifecycle hook to finish, then retry Stop."
-  elif (( _STOP_FAILED == _STOP_PREPARE_OP )); then
-    mycelium_emit_stop_block \
-      "STOP BLOCKED — shared lifecycle state preparation failed. Active state was preserved; repair the unsafe state and retry Stop."
+  elif (( _STOP_FAILED == _STOP_PREPARE_OP || _STOP_UNSAFE > 0 )); then
+    _STOP_UNSAFE_MSG="STOP BLOCKED — shared lifecycle state preparation failed. Active state was preserved; repair the unsafe state and retry Stop."
+    if [[ -n "$_STOP_REASON" ]]; then
+      _STOP_UNSAFE_MSG="STOP BLOCKED — shared lifecycle state preparation failed (${_STOP_REASON}). Active state was preserved; repair the unsafe state and retry Stop."
+    fi
+    mycelium_emit_stop_block "$_STOP_UNSAFE_MSG"
   elif (( _STOP_FAILED == _STOP_SESSION_LOCK_OP )); then
     mycelium_emit_stop_block \
       "STOP BLOCKED — the session event lock remained busy. Active state was preserved; wait for the in-flight hook to finish, then retry Stop."
@@ -521,31 +526,13 @@ fi
 LINEAGE_GAP_MSG=""
 if [[ -s "$STATE_DIR/mycelium-data-events.tmp" ]] \
   && grep -q '"kind": "skip"' "$STATE_DIR/mycelium-data-events.tmp" 2>/dev/null; then
-  LINEAGE_GAP_MSG=$(python3 - "$STATE_DIR/mycelium-data-events.tmp" <<'PY' 2>/dev/null || true
-import collections, json, sys
-reasons = collections.Counter()
-seen = set()
-with open(sys.argv[1], encoding="utf-8", errors="replace") as handle:
-    for line in handle:
-        try:
-            record = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(record, dict) and record.get("kind") == "skip":
-            skip_id = record.get("skip_id")
-            if skip_id in seen:
-                continue
-            if skip_id:
-                seen.add(skip_id)
-            reasons[str(record.get("skip_reason") or "unknown")] += 1
-if reasons:
-    total = sum(reasons.values())
-    detail = ", ".join(f"{reason} x{count}" for reason, count in sorted(reasons.items()))
-    print(
-        f"LINEAGE GAP: {total} data command(s) so far this session were not recorded "
-        f"({detail}). They are listed under `skipped` in this session's "
-        ".living/log/data-lineage manifest; treat their provenance as unknown."
-    )
+  LINEAGE_GAP_MSG=$(python3 - "$STATE_DIR/mycelium-data-events.tmp" "$HERE/../scripts" <<'PY' 2>/dev/null || true
+import sys
+sys.path.insert(0, sys.argv[2])
+import extract_data_lineage
+msg = extract_data_lineage.format_lineage_gap_from_stream(sys.argv[1])
+if msg:
+    print(msg)
 PY
 )
 fi
@@ -1380,30 +1367,56 @@ if [[ "$ACTIVE_MARKER_VALID" == true ]]; then
   fi
 
   if [[ "$ACTIVE_MARKER_VALID" == true && -f "$LOG_PATH" ]]; then
-    # Compute session duration. Prefer the frontmatter `started:` field
+    # Resolve session start timestamp. Prefer the frontmatter `started:` field
     # (set when the SessionStart hook created this log) over
     # session-start-ts.tmp, which can be stale across crashed sessions and
     # produce nonsense durations like 14794 minutes for a 55-second session.
+    # The end clock and duration are sampled once right before finalization
+    # commits so `ended:`, `duration_minutes:`, footer, and registry agree.
     LOG_REPO="$REPO_ROOT"
     START_FILE="$STATE_DIR/session-start-ts.tmp"
-    NOW_TS=$(date +%s)
     DURATION_MIN=0
     START_TS=""
 
+    # Strictly parse YYYY-MM-DDTHH:MM:SS±HHMM into a positive Unix epoch without
+    # spawning Python. BSD `date -j -f` normalizes impossible calendar dates
+    # (e.g. 2026-02-31 -> 2026-03-03) and accepts out-of-range offsets (+2500),
+    # so validate the offset with regex and require the UTC local-part to
+    # round-trip back to the exact input string (matching mycelium-health.sh).
+    _mycelium_parse_strict_iso_epoch() {
+      local stamp="$1"
+      [[ "$stamp" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-]([01][0-9]|2[0-3])[0-5][0-9]$ ]] || return 1
+      local local_part="${stamp:0:19}"
+      local sign="${stamp:19:1}"
+      local off_h="${stamp:20:2}"
+      local off_m="${stamp:22:2}"
+      local utc_local_ts="" roundtrip=""
+      if utc_local_ts=$(date -u -j -f "%Y-%m-%dT%H:%M:%S" "$local_part" +%s 2>/dev/null); then
+        roundtrip=$(date -u -r "$utc_local_ts" +%Y-%m-%dT%H:%M:%S 2>/dev/null) || roundtrip=""
+      elif utc_local_ts=$(date -u -d "${local_part}Z" +%s 2>/dev/null); then
+        roundtrip=$(date -u -d "@$utc_local_ts" +%Y-%m-%dT%H:%M:%S 2>/dev/null) || roundtrip=""
+      else
+        return 1
+      fi
+      [[ "$roundtrip" == "$local_part" ]] || return 1
+      local off_sec=$(( (10#$off_h * 60 + 10#$off_m) * 60 ))
+      local epoch=""
+      if [[ "$sign" == "+" ]]; then
+        epoch=$(( utc_local_ts - off_sec ))
+      else
+        epoch=$(( utc_local_ts + off_sec ))
+      fi
+      (( epoch > 0 )) || return 1
+      printf '%s\n' "$epoch"
+    }
+
     FM_STARTED=$({ grep -m1 '^started:' "$LOG_PATH" 2>/dev/null || true; } | sed 's/^started:[[:space:]]*//; s/[[:space:]]*$//')
     if [ -n "$FM_STARTED" ]; then
-      # Try BSD date (macOS) first, then GNU date (Linux). Frontmatter format
-      # is e.g. 2026-04-26T06:43:53-0400.
-      START_TS=$(date -j -f "%Y-%m-%dT%H:%M:%S%z" "$FM_STARTED" +%s 2>/dev/null \
-                 || date -d "$FM_STARTED" +%s 2>/dev/null \
-                 || echo "")
+      # Frontmatter format is e.g. 2026-04-26T06:43:53-0400.
+      START_TS=$(_mycelium_parse_strict_iso_epoch "$FM_STARTED" || echo "")
     fi
     if [ -z "$START_TS" ] && [ -f "$START_FILE" ]; then
       START_TS=$(cat "$START_FILE" 2>/dev/null || echo "")
-    fi
-    if [ -n "$START_TS" ] && [ "$START_TS" -gt 0 ] 2>/dev/null; then
-      DURATION_MIN=$(( (NOW_TS - START_TS) / 60 ))
-      [ "$DURATION_MIN" -lt 0 ] && DURATION_MIN=0
     fi
 
     # Build one unique, session-local file set. SessionStart snapshots the
@@ -1697,8 +1710,54 @@ print(value if isinstance(value, str) and "\n" not in value else "unknown")
       BRANCH=$(printf '%s' "$BRANCH" | mycelium_registry_cell)
       SUMMARY=$(printf '%s' "$SUMMARY" | mycelium_registry_cell)
       LOG_BASENAME=$(basename "$LOG_PATH")
+      # Sample the finalization clock ONCE so LOG_REGISTRY, fallback handoff,
+      # frontmatter `ended:`, `duration_minutes:`, footer time, and `--accepted-at`
+      # all derive from the exact same instant (no minute-boundary drift).
+      # If a prior attempt already pinned a valid timestamp in
+      # handoff-finalization-pending.tmp, reuse that exact instant on retry.
+      HANDOFF_PENDING_FILE="$STATE_DIR/handoff-finalization-pending.tmp"
+      if [[ ( -e "$HANDOFF_PENDING_FILE" || -L "$HANDOFF_PENDING_FILE" ) \
+        && ( ! -f "$HANDOFF_PENDING_FILE" || -L "$HANDOFF_PENDING_FILE" ) ]]; then
+        mycelium_emit_stop_block \
+          "STOP BLOCKED — handoff retry state is unsafe. Active state was preserved for repair."
+        exit 0
+      fi
+      NOW_TS=""
+      NOW_ENDED=""
+      NOW_TIME_SHORT=""
+      NOW_DATE=""
+      _PINNED_VALID=false
+      if [ -f "$HANDOFF_PENDING_FILE" ] && [ ! -L "$HANDOFF_PENDING_FILE" ]; then
+        _PINNED_LINES=$(awk 'END { print NR }' "$HANDOFF_PENDING_FILE" 2>/dev/null || true)
+        if [ "$_PINNED_LINES" = 2 ]; then
+          _PINNED_ENDED=$(sed -n '1p' "$HANDOFF_PENDING_FILE" 2>/dev/null || true)
+          _PINNED_SHORT=$(sed -n '2p' "$HANDOFF_PENDING_FILE" 2>/dev/null || true)
+          if [[ "$_PINNED_ENDED" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-]([01][0-9]|2[0-3])[0-5][0-9]$ \
+            && "$_PINNED_SHORT" =~ ^[0-9]{2}:[0-9]{2}$ \
+            && "$_PINNED_SHORT" == "${_PINNED_ENDED:11:5}" ]]; then
+            _PINNED_TS=$(_mycelium_parse_strict_iso_epoch "$_PINNED_ENDED" || echo "")
+            if [ -n "$_PINNED_TS" ] && [ "$_PINNED_TS" -gt 0 ] 2>/dev/null; then
+              NOW_TS="$_PINNED_TS"
+              NOW_ENDED="$_PINNED_ENDED"
+              NOW_TIME_SHORT="$_PINNED_SHORT"
+              NOW_DATE="${_PINNED_ENDED%%T*}"
+              _PINNED_VALID=true
+            fi
+          fi
+        fi
+      fi
+      if [[ "$_PINNED_VALID" != true ]]; then
+        _NOW_CLOCK=$(date '+%s %Y-%m-%dT%H:%M:%S%z %H:%M %Y-%m-%d')
+        IFS=' ' read -r NOW_TS NOW_ENDED NOW_TIME_SHORT NOW_DATE <<< "$_NOW_CLOCK"
+      fi
+      DURATION_MIN=0
+      if [ -n "$START_TS" ] && [ "$START_TS" -gt 0 ] 2>/dev/null \
+        && [ -n "$NOW_TS" ] && [ "$NOW_TS" -gt 0 ] 2>/dev/null; then
+        DURATION_MIN=$(( (NOW_TS - START_TS) / 60 ))
+        [ "$DURATION_MIN" -lt 0 ] && DURATION_MIN=0
+      fi
       # Atomic upsert via the script resolved at the top of this hook ($UPSERT_SCRIPT).
-      NEW_ROW="| $(date +%Y-%m-%d) | ${SESSION_ID} | ${PROJECT_SLUG} | ${BRANCH} | ${DURATION_MIN}m | ${FILES_CHANGED} | ${SUMMARY} | | complete | | [log](${LOG_BASENAME}) |"
+      NEW_ROW="| ${NOW_DATE} | ${SESSION_ID} | ${PROJECT_SLUG} | ${BRANCH} | ${DURATION_MIN}m | ${FILES_CHANGED} | ${SUMMARY} | | complete | | [log](${LOG_BASENAME}) |"
       REGISTRY_OK=false
       if [ -f "$LOG_DIR/LOG_REGISTRY.md" ]; then
         if [ -f "$UPSERT_SCRIPT" ]; then
@@ -1777,7 +1836,7 @@ print(value if isinstance(value, str) and "\n" not in value else "unknown")
           exit 0
         }
         if ! cat > "$_SESSION_TMP" << LAST_SESSION_EOF
-SESSION RESUME — Last session ($(date '+%Y-%m-%d %H:%M')):
+SESSION RESUME — Last session (${NOW_DATE} ${NOW_TIME_SHORT}):
 
 ## What was worked on
 - Completed the session work recorded in the finalized session log.
@@ -1823,26 +1882,9 @@ LAST_SESSION_EOF
       # narrow state where the log committed but handoff publication did not.
       # It also pins the timestamp so a retry cannot make frontmatter/footer
       # disagree about when Stop was accepted.
-      HANDOFF_PENDING_FILE="$STATE_DIR/handoff-finalization-pending.tmp"
-      ENDED=""
-      END_TIME_SHORT=""
-      if [[ ( -e "$HANDOFF_PENDING_FILE" || -L "$HANDOFF_PENDING_FILE" ) \
-        && ( ! -f "$HANDOFF_PENDING_FILE" || -L "$HANDOFF_PENDING_FILE" ) ]]; then
-        mycelium_emit_stop_block \
-          "STOP BLOCKED — handoff retry state is unsafe. Active state was preserved for repair."
-        exit 0
-      fi
-      if [ -f "$HANDOFF_PENDING_FILE" ] && [ ! -L "$HANDOFF_PENDING_FILE" ]; then
-        _HANDOFF_PENDING_LINES=$(awk 'END { print NR }' "$HANDOFF_PENDING_FILE" 2>/dev/null || true)
-        if [ "$_HANDOFF_PENDING_LINES" = 2 ]; then
-          ENDED=$(sed -n '1p' "$HANDOFF_PENDING_FILE" 2>/dev/null || true)
-          END_TIME_SHORT=$(sed -n '2p' "$HANDOFF_PENDING_FILE" 2>/dev/null || true)
-        fi
-      fi
-      if [[ ! "$ENDED" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-][0-9]{4}$ \
-        || ! "$END_TIME_SHORT" =~ ^[0-9]{2}:[0-9]{2}$ ]]; then
-        ENDED=$(date +%Y-%m-%dT%H:%M:%S%z)
-        END_TIME_SHORT=$(date +%H:%M)
+      ENDED="$NOW_ENDED"
+      END_TIME_SHORT="$NOW_TIME_SHORT"
+      if [[ "$_PINNED_VALID" != true ]]; then
         _HANDOFF_PENDING_TMP=$(mktemp "$STATE_DIR/.handoff-finalization-pending.tmp.XXXXXX") || {
           mycelium_emit_stop_block \
             "STOP BLOCKED — session handoff finalization could not reserve retry state. Active state was preserved."
