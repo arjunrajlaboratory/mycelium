@@ -1531,6 +1531,16 @@ def _manifest_contribution_from_doc(
             foreign = isinstance(own_root, str) and os.path.realpath(own_root) != root_real
             if foreign:
                 ref["checkout"] = "foreign"
+            raw_script = record.get("script")
+            if not foreign and isinstance(raw_script, str) and raw_script:
+                if os.path.isabs(raw_script):
+                    s_key, s_frame = li._frame(raw_script, None, own_root, root_real)
+                    if s_frame == "repo" and s_key is not None and li._declared_path(s_key) is not None:
+                        ref["script_rel"] = s_key
+                else:
+                    s_key = li._declared_path(raw_script)
+                    if s_key is not None:
+                        ref["script_rel"] = s_key
             if (
                 not foreign
                 and ref["call"] is None
@@ -1701,6 +1711,9 @@ def _declared_contribution_from_doc(
         elif prior != raw_step_copy:
             prior["conflict"] = True
 
+        wf_file = text(step.get("workflow_file"))
+        tool_name = text(step.get("tool"))
+        step_name = text(step.get("step"))
         ref = {
             "event_id": ident,
             "kind": "declared_step",
@@ -1719,9 +1732,9 @@ def _declared_contribution_from_doc(
             "observation_status": None,
             "call": None,
             "workflow": {
-                "tool": text(step.get("tool")),
-                "step": text(step.get("step")),
-                "file": text(step.get("workflow_file")),
+                "tool": tool_name,
+                "step": step_name,
+                "file": wf_file,
             },
             "declared_outputs": [],
         }
@@ -1740,8 +1753,16 @@ def _declared_contribution_from_doc(
                 )
                 if rel is None or status is None or status in li._DECLARED_NO_PATH:
                     continue
+                is_dir = li._is_declared_directory_record(file_rec)
+                members = file_rec.get("members") if is_dir else None
+                has_verified_members = isinstance(members, list)
                 if direction == "outputs":
-                    ref["declared_outputs"].append({"path": rel, "hash_status": status})
+                    decl_rec: dict[str, Any] = {"path": rel, "hash_status": status}
+                    if has_verified_members:
+                        decl_rec["members_verified"] = True
+                    ref["declared_outputs"].append(decl_rec)
+                    if is_dir and not has_verified_members:
+                        out["declared_dir_outputs"].append({"event_id": ident, "path": rel})
                 origin = li._DECLARED_ORIGIN.get(status)
                 digest = file_rec.get("sha256")
                 digest = (
@@ -1769,8 +1790,67 @@ def _declared_contribution_from_doc(
                         "path": rel,
                         "sha256": digest,
                         "hash_origin": origin,
-                        "tool": text(step.get("tool")),
+                        "tool": tool_name,
+                        "workflow_file": wf_file,
+                        "step": step_name,
                     })
+                if has_verified_members:
+                    for member in members:
+                        if not isinstance(member, dict):
+                            continue
+                        m_status = text(member.get("hash_status"))
+                        m_raw_rel = li._declared_path(member.get("path"))
+                        m_rel = (
+                            (_canonical_repo_rel(m_raw_rel, root_real) or m_raw_rel)
+                            if m_raw_rel is not None
+                            else None
+                        )
+                        if (
+                            m_rel is None
+                            or m_status is None
+                            or m_status in li._DECLARED_NO_PATH
+                            or not li._strict_child_path(m_rel, rel)
+                        ):
+                            continue
+                        m_origin = li._DECLARED_ORIGIN.get(m_status)
+                        m_digest = member.get("sha256")
+                        m_digest = (
+                            m_digest
+                            if m_origin
+                            and isinstance(m_digest, str)
+                            and len(m_digest) == 64
+                            and set(m_digest) <= _SHA256_CHARS
+                            else None
+                        )
+                        if direction == "inputs":
+                            out["reads"].append({
+                                "event_id": ident,
+                                "path": m_rel,
+                                "frame": "repo",
+                                "sha256": m_digest,
+                                "hash_origin": m_origin if m_digest else "unknown",
+                                "hash_status": m_status,
+                                "pre_run_proven": None,
+                                "source": "declared",
+                                "via_directory": rel,
+                            })
+                        else:
+                            ref["declared_outputs"].append({
+                                "path": m_rel,
+                                "hash_status": m_status,
+                                "via_directory": rel,
+                            })
+                            if m_digest:
+                                out["declared_outputs"].append({
+                                    "event_id": ident,
+                                    "path": m_rel,
+                                    "sha256": m_digest,
+                                    "hash_origin": m_origin,
+                                    "tool": tool_name,
+                                    "workflow_file": wf_file,
+                                    "step": step_name,
+                                    "via_directory": rel,
+                                })
     return out
 
 

@@ -28,6 +28,75 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   contradictions on snapshot drift, malformed tags, or stale referenced value
   sources while keeping plain unmarked Markdown reports backward-compatible.
 
+- **A headless approval check for the Antigravity CLI audit.** The `agy`
+  lifecycle-audit profile said approvals could not be checked with `agy -p`.
+  That holds only in its default `auto` mode: under `--mode accept-edits`,
+  `agy` auto-denies an unapproved command and reports it. The profile now has
+  an approval A/B that runs one prompt (a new file, an edit, an unapproved
+  command) in both modes, with the candidate installed and with a hook-less
+  stand-in. Its evidence script requires the same submitted calls, the same
+  denials and the same files in both arms, and a real Mycelium `pre` record
+  (not a synthetic `start_unknown` one) for every call, including the denied
+  one. A separate step checks that the installed hook prints only `allow`
+  and exits 0. On `agy` 1.5.30 the
+  outcomes matched in every pair, so the PreToolUse hook's `allow` grants
+  nothing. The maintainer runbook gives the gotchas. The check covers `agy`'s
+  permission engine, not the Antigravity App's approval UI, which still needs
+  an App run. No plugin code changed.
+
+### Changed
+
+- **The release gate checks Antigravity approvals headless every release.**
+  `tools/release_gate.py` now refuses Antigravity CLI audit evidence that
+  lacks the approval A/B's printed `approval A/B PASS` and `hook check PASS`
+  lines, or that records a failed run. The A/B (lifecycle-audit
+  `references/antigravity-cli.md`, "Approvals") shows that Mycelium's
+  PreToolUse hook grants and blocks nothing in `agy`'s permission engine.
+  The maintainer-driven Antigravity App audit now runs when the App updates
+  or the Antigravity PreToolUse hook changes, not every release; a
+  `--waive-antigravity-app-audit` reason must name the App version last
+  audited, as `App X.Y.Z`. `docs/release-process.md`, the develop skill,
+  the runbook and the review checklist say the same.
+
+### Fixed
+
+- **A SessionStart context over its budget keeps the handoff rules Stop
+  checks.** Past 6000 characters the budgeter cut the handoff-path directive
+  (usually the longest) to its first sentence, which lists the five headings
+  but dropped the `- None.` rule, the note that `## Current state` describes
+  the project, and the warning that a non-matching handoff is replaced by a
+  generic fallback at Stop. The hook now supplies a compact form of that
+  directive with the path, the headings in order and those rules, in less
+  room than the first-sentence cut took (324 characters besides the path,
+  against 327 for the cut and 853 for the full directive), and
+  `hook_budget.py` uses it in place of the cut; the other directives are still cut to their first sentence.
+  Codex and Antigravity run the same hook, so the text is the same on every
+  host.
+
+- **One handoff contract in every instruction.** The post-action reminder
+  listed `### Locked decisions` and `### Dead ends — do not redo` as part of
+  the required headings, while SessionStart, the Stop block and the
+  lifecycle-audit prompt asked only for the five `##` headings and Stop
+  accepted a handoff without the subsections, so an agent following all of
+  them got conflicting instructions (found in the 0.12.0 Claude Code
+  lifecycle audit). The subsections are optional, as they were when 0.10.0
+  added them: SessionStart, the post-action reminder, the Stop block, the
+  core skill, the project `MYCELIUM.md` template and the lifecycle-audit
+  prompt and protocol now all carry the same sentence, defined once as
+  `HANDOFF_OPTIONAL_SUBSECTIONS_RULE` in `finalize_handoff.py`, and
+  `test_handoff_contract.py` fails when any of them, or a new text that
+  names a subsection, says otherwise. Codex and Antigravity run the same
+  hooks, so the text is the same on every host. Stop's check is unchanged.
+  Existing projects need no migration; a `MYCELIUM.md` generated earlier
+  keeps its older wording until it is regenerated.
+
+- **The release gate checks its own arguments first and closes three
+  loopholes.** Host-audit flags, waivers and a missing `agy` now fail
+  before the test suites run, not after them. One evidence file can no
+  longer stand for two hosts (the same file under another path or a hard
+  link included). A blank waiver reason is refused. `agy` is run by the
+  absolute path found on `PATH`.
+
 ## [0.12.0] - 2026-12-12
 
 ### Added

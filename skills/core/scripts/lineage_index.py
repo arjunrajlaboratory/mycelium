@@ -62,6 +62,8 @@ import contextlib
 import hashlib
 import json
 import os
+import posixpath
+import re
 import stat
 import sys
 import tempfile
@@ -75,12 +77,14 @@ if str(HERE) not in sys.path:
 
 import io_observer  # noqa: E402
 
-BUILDER_VERSION = 6  # 4: slim overlaps keep their background flag; 5: edits keep single_path;
-#                     6: declared-step records
+BUILDER_VERSION = 7  # 4: slim overlaps keep their background flag; 5: edits keep single_path;
+#                     6: declared-step records; 7: dir members & verified wrapper join
 DECLARED_SCHEMA = "mycelium.declared_steps.v1"
 INDEX_SCHEMA = "mycelium.lineage_index.v1"
 QUERY_SCHEMA = "mycelium.lineage_query.v1"
 DEFAULT_MAX_BYTES = 4 * 1024**3
+_MAX_WRAPPER_BYTES = 256 * 1024
+_WRAPPER_SUFFIXES = (".sh", ".bash", ".zsh")
 LOCK_TIMEOUT_SECONDS = 2.0
 MANIFEST_DIR = Path(".living") / "log" / "data-lineage"
 DECLARED_DIR = Path(".living") / "log" / "declared-steps"
@@ -292,6 +296,27 @@ def _event_ref(record: dict[str, Any], *, kind: str, manifest: str, session_id: 
         "observation_status": record.get("observation_status"),
         "call": _obs_key(host_session, record.get("observation_id")),
     }
+    script_sha = record.get("script_sha256")
+    if isinstance(script_sha, str) and len(script_sha) == 64 \
+            and set(script_sha.lower()) <= _SHA256_CHARS:
+        ref["script_sha256"] = script_sha.lower()
+    if record.get("script_sha256_of") == "sanitized":
+        ref["script_sha256_of"] = "sanitized"
+    sha_origin = record.get("script_sha256_origin")
+    if isinstance(sha_origin, str) and sha_origin:
+        ref["script_sha256_origin"] = sha_origin
+    call_iso = record.get("call_isolation")
+    if call_iso in ("single-stage", "unisolated"):
+        ref["call_isolation"] = call_iso
+    step_obj = record.get("step")
+    if isinstance(step_obj, dict):
+        raw_sargs = step_obj.get("script_args")
+        if isinstance(raw_sargs, list) and all(isinstance(a, str) for a in raw_sargs):
+            ref["script_args"] = list(raw_sargs)
+        else:
+            raw_argv = step_obj.get("argv")
+            if isinstance(raw_argv, list) and raw_argv and all(isinstance(a, str) for a in raw_argv):
+                ref["script_argv"] = list(raw_argv)
     if synthetic:
         ref["synthetic"] = True
     return ref
@@ -310,18 +335,39 @@ def _read_origin(record: dict[str, Any]) -> str:
 
 def _empty() -> dict[str, Any]:
     return {"events": [], "reads": [], "candidates": [], "observations": [], "gaps": [],
-            "pending_gaps": [], "ends": [], "declared_outputs": []}
+            "pending_gaps": [], "ends": [], "declared_outputs": [],
+            "declared_dir_outputs": []}
+
+
+def _is_declared_directory_record(file_rec: dict[str, Any]) -> bool:
+    """Whether ``file_rec`` represents a declared directory output (not a regular file
+    replaced on disk by a directory)."""
+    if file_rec.get("hash_status") != "directory":
+        return False
+    if isinstance(file_rec.get("recorded"), dict):
+        return False
+    th = file_rec.get("tool_hash")
+    if isinstance(th, dict) and th:
+        return any(isinstance(v, str) and v.endswith(".dir") for v in th.values())
+    return False
 
 
 def _declared_path(raw: Any) -> str | None:
     """A declared file's repository-relative path, or None for one that is
     absolute, climbs out, or names a URL."""
-    if not isinstance(raw, str) or not raw or "://" in raw or os.path.isabs(raw):
+    if not isinstance(raw, str) or not raw or "://" in raw or os.path.isabs(raw) or "\x00" in raw:
         return None
     parts = raw.split("/")
     if any(part in ("", ".", "..") for part in parts):
         return None
     return raw
+
+
+def _strict_child_path(candidate: str, parent_dir: str) -> bool:
+    """Whether normalized repo-relative ``candidate`` lies strictly inside ``parent_dir``."""
+    cand_parts = candidate.split("/")
+    dir_parts = parent_dir.split("/")
+    return len(cand_parts) > len(dir_parts) and cand_parts[:len(dir_parts)] == dir_parts
 
 
 def _declared_contribution(path: Path, name: str) -> dict[str, Any]:
@@ -346,14 +392,17 @@ def _declared_contribution(path: Path, name: str) -> dict[str, Any]:
         if not isinstance(step, dict) or not isinstance(step.get("step_id"), str):
             continue
         ident = f"declared:{step['step_id']}"
+        wf_file = text(step.get("workflow_file"))
+        tool_name = text(step.get("tool"))
+        step_name = text(step.get("step"))
         ref = {
             "event_id": ident, "kind": "declared_step", "manifest": None, "source": name,
             "session_id": None, "host": None, "host_session_id": None, "agent_id": None,
             "ts": None, "ts_ns": None, "script": None, "bash_exit": None,
             "tool_outcome": None, "observation_id": None, "observation_status": None,
             "call": None,
-            "workflow": {"tool": text(step.get("tool")), "step": text(step.get("step")),
-                         "file": text(step.get("workflow_file"))},
+            "workflow": {"tool": tool_name, "step": step_name,
+                         "file": wf_file},
             # Every output the step declares, with or without a usable hash
             # (a folder, a file changed since the run).
             "declared_outputs": [],
@@ -368,8 +417,17 @@ def _declared_contribution(path: Path, name: str) -> dict[str, Any]:
                 rel = _declared_path(file_rec.get("path"))
                 if rel is None or status is None or status in _DECLARED_NO_PATH:
                     continue
+                members = file_rec.get("members") if _is_declared_directory_record(file_rec) else None
+                has_verified_members = isinstance(members, list)
                 if direction == "outputs":
-                    ref["declared_outputs"].append({"path": rel, "hash_status": status})
+                    decl_rec: dict[str, Any] = {"path": rel, "hash_status": status}
+                    if has_verified_members:
+                        decl_rec["members_verified"] = True
+                    ref["declared_outputs"].append(decl_rec)
+                    if _is_declared_directory_record(file_rec) and not has_verified_members:
+                        out["declared_dir_outputs"].append({
+                            "event_id": ident, "path": rel,
+                        })
                 origin = _DECLARED_ORIGIN.get(status)
                 digest = file_rec.get("sha256")
                 digest = digest if origin and isinstance(digest, str) and len(digest) == 64 \
@@ -383,7 +441,44 @@ def _declared_contribution(path: Path, name: str) -> dict[str, Any]:
                 elif digest:
                     out["declared_outputs"].append({
                         "event_id": ident, "path": rel, "sha256": digest,
-                        "hash_origin": origin, "tool": text(step.get("tool"))})
+                        "hash_origin": origin, "tool": tool_name,
+                        "workflow_file": wf_file, "step": step_name})
+                if has_verified_members:
+                    for member in members:
+                        if not isinstance(member, dict):
+                            continue
+                        m_status = text(member.get("hash_status"))
+                        m_rel = _declared_path(member.get("path"))
+                        if (m_rel is None or m_status is None
+                                or m_status in _DECLARED_NO_PATH
+                                or not _strict_child_path(m_rel, rel)):
+                            continue
+                        m_origin = _DECLARED_ORIGIN.get(m_status)
+                        m_digest = member.get("sha256")
+                        m_digest = (
+                            m_digest
+                            if m_origin and isinstance(m_digest, str) and len(m_digest) == 64
+                            and set(m_digest) <= _SHA256_CHARS
+                            else None
+                        )
+                        if direction == "inputs":
+                            out["reads"].append({
+                                "event_id": ident, "path": m_rel, "frame": "repo",
+                                "sha256": m_digest,
+                                "hash_origin": m_origin if m_digest else "unknown",
+                                "hash_status": m_status,
+                                "pre_run_proven": None, "source": "declared",
+                                "via_directory": rel})
+                        else:
+                            ref["declared_outputs"].append({
+                                "path": m_rel, "hash_status": m_status,
+                                "via_directory": rel})
+                            if m_digest:
+                                out["declared_outputs"].append({
+                                    "event_id": ident, "path": m_rel, "sha256": m_digest,
+                                    "hash_origin": m_origin, "tool": tool_name,
+                                    "workflow_file": wf_file, "step": step_name,
+                                    "via_directory": rel})
     return out
 
 
@@ -427,6 +522,16 @@ def _manifest_contribution(path: Path, name: str, root_real: str) -> dict[str, A
             foreign = isinstance(own_root, str) and os.path.realpath(own_root) != root_real
             if foreign:
                 ref["checkout"] = "foreign"
+            raw_script = record.get("script")
+            if not foreign and isinstance(raw_script, str) and raw_script:
+                if os.path.isabs(raw_script):
+                    s_key, s_frame = _frame(raw_script, None, own_root, root_real)
+                    if s_frame == "repo" and s_key is not None and _declared_path(s_key) is not None:
+                        ref["script_rel"] = s_key
+                else:
+                    s_key = _declared_path(raw_script)
+                    if s_key is not None:
+                        ref["script_rel"] = s_key
             if not foreign and ref["call"] is None and \
                     record.get("observation_status") == "unavailable":
                 # The observer failed outright for this call (no id): its
@@ -580,6 +685,967 @@ def contribution(root: Path, state_dir: Path, name: str) -> dict[str, Any]:
     if name.startswith("declared:"):
         return _declared_contribution(path, name)
     return _store_contribution(path, name)
+
+
+# --------------------------------------------------------------------------
+# Verified shell wrapper recognition (Risk Family A/B/C/G)
+#
+# Narrow, fail-closed grammar for project `run.sh` wrappers (see
+# `skills/core/references/workflow-guide.md`). Any construct outside this
+# grammar, any disk/hash mismatch, or any uncertain `io_observer.read_shell`
+# result returns False so the declared output stays unjoined.
+
+_ASSIGN_NAME_RX = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
+_IDENT_RX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_DIRNAME_SELF = r"""dirname\s+(?:"\$0"|\$0|"\$\{BASH_SOURCE\[0\]\}"|\$\{BASH_SOURCE\[0\]\}|"\$\{BASH_SOURCE\}"|\$\{BASH_SOURCE\})"""
+_DIRNAME_EXPR_RX = re.compile(
+    rf"""^"?\$\(\s*(?:cd\s+"?\$\(\s*{_DIRNAME_SELF}\s*\)(?P<sub1>/[^\s"'`$();&|<>]*)?"?\s*&&\s*pwd|{_DIRNAME_SELF})\s*\)(?P<sub2>/[^\s"'`$();&|<>]*)?"?$"""
+)
+_VAR_DIR_EXPR_RX = re.compile(
+    r"""^"?\$(?:\{(?P<v1>[A-Za-z_][A-Za-z0-9_]*)\}|(?P<v2>[A-Za-z_][A-Za-z0-9_]*))(?P<sub>/[^\s"'`$();&|<>]*)?"?$"""
+)
+_FORBIDDEN_ASSIGN_VARS = frozenset({
+    "CDPATH", "IFS", "BASH_ENV", "ENV", "PROMPT_COMMAND",
+})
+_SAFE_SET_SHORT = frozenset("euEx")
+_SAFE_SET_OPTIONS = frozenset({"pipefail", "errexit", "nounset", "errtrace"})
+_SAFE_DVC_FORWARDED_ARGS = frozenset({"-f", "--force", "-q", "--quiet", "-v", "--verbose"})
+_SAFE_SNAKEMAKE_FORWARDED_ARGS = frozenset({"-f", "--force", "-F", "--forceall"})
+_PLUGIN_ROOT_ARG_RX = re.compile(
+    r"""^"?(?:\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)/)?\.mycelium/plugin-root"?$"""
+)
+_EXPORT_SCRIPT_ARG_RX = re.compile(
+    r"""^"?(?:\$\(\s*cat\s+"?(?:\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)/)?\.mycelium/plugin-root"?\s*\)|\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)|[^\s"'`$();&|<>]+)/skills/core/scripts/export_declared_steps\.py"?$"""
+)
+_MAX_PAREN_DEPTH = 16
+_DVC_GLOBAL_LONG = {
+    "--quiet": False, "--verbose": False, "--help": False, "--version": False,
+    "--cd": True, "--wait-for-lock": False, "--cprofile": False, "--cprofile-dump": True,
+    "--yappi": False, "--yappi-separate-threads": False, "--viztracer": False,
+    "--viztracer-depth": True, "--viztracer-async": False, "--instrument": False,
+    "--instrument-open": False, "--pdb": False,
+}
+_DVC_GLOBAL_SHORT = {"q": False, "v": False, "h": False, "V": False}
+_DVC_REPRO_LONG = {
+    "--force": False, "--interactive": False, "--single-item": False, "--pipeline": False,
+    "--all-pipelines": False, "--recursive": False, "--downstream": False,
+    "--force-downstream": False, "--pull": False, "--allow-missing": False, "--dry": False,
+    "--keep-going": False, "--ignore-errors": False, "--glob": False, "--no-commit": False,
+    "--no-run-cache": False, "--help": False,
+}
+_DVC_REPRO_SHORT = {"f": False, "i": False, "s": False, "p": False, "P": False,
+                    "R": False, "k": False, "h": False}
+_DVC_EXP_RUN_LONG = {
+    **_DVC_REPRO_LONG, "--name": True, "--set-param": True, "--queue": False,
+    "--run-all": False, "--jobs": True, "--temp": False, "--copy-paths": True,
+    "--message": True, "--no-hydra": False,
+}
+_DVC_EXP_RUN_SHORT = {**_DVC_REPRO_SHORT, "n": True, "S": True, "j": True, "C": True, "m": True}
+_DVC_GROUP_LONG = {"--quiet": False, "--verbose": False, "--help": False}
+_DVC_GROUP_SHORT = {"q": False, "v": False, "h": False}
+_SNAKEMAKE_NON_EXEC_LONG = frozenset({
+    "--dry-run", "--dryrun", "--help", "--version", "--lint", "--summary",
+    "--detailed-summary", "--dag", "--rulegraph", "--filegraph", "--list",
+    "--list-rules", "--list-target-rules", "--list-input-changes", "--list-code-changes",
+    "--list-params-changes", "--list-untracked", "--touch", "--unlock",
+    "--cleanup-metadata", "--cleanup-shadow", "--delete-all-output",
+    "--delete-temp-output", "--export-cwl", "--generate-unit-tests", "--report",
+    "--archive", "--edit-notebook",
+})
+_SNAKEMAKE_NON_EXEC_SHORT = frozenset({"n", "h", "v", "l", "S", "D"})
+
+
+def _read_verified_wrapper(root_real: str, script_rel: str, expected_sha256: str) -> str | None:
+    """Read a non-symlink repo shell wrapper iff its live bytes match ``expected_sha256``."""
+    if _declared_path(script_rel) is None or not script_rel.lower().endswith(_WRAPPER_SUFFIXES):
+        return None
+    rel, _ = io_observer.repo_relative_unfollowed(os.path.join(root_real, script_rel), root_real)
+    if rel is None:
+        return None
+    full = os.path.join(root_real, rel)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(full, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_WRAPPER_BYTES:
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, _MAX_WRAPPER_BYTES - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_WRAPPER_BYTES:
+                return None
+            chunks.append(chunk)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    raw = b"".join(chunks)
+    if b"\x00" in raw or hashlib.sha256(raw).hexdigest() != expected_sha256:
+        return None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    text = text.replace("\r\n", "\n")
+    if "\r" in text or "\u0085" in text or "\u2028" in text or "\u2029" in text:
+        return None
+    return text
+
+
+def _scan_shell_tokens(text: str) -> list[tuple[str, str, str]] | None:
+    """Tokenize heredoc-blanked shell text into ``(value, kind, raw)`` tuples.
+
+    ``kind`` is ``'literal'``, ``'argv_pass'``, ``'opaque'``, ``'op'``, or ``'redir'``.
+    Returns ``None`` on unterminated quotes/substitutions.
+    """
+    tokens: list[tuple[str, str, str]] = []
+    n = len(text)
+    i = 0
+
+    def _scan_dollar_paren(pos: int) -> int:
+        # Iterative bounded scan starting right after `$(`; rejects newlines,
+        # backticks, `#` comments, and excessive nesting (fails closed).
+        stack: list[str | None] = [None]
+        while pos < n and stack:
+            ch = text[pos]
+            if ch in ("\n", "`"):
+                return -1
+            quote = stack[-1]
+            if quote == "'":
+                if ch == "'":
+                    stack[-1] = None
+                pos += 1
+            elif quote == '"':
+                if ch == "\\" and pos + 1 < n:
+                    if text[pos + 1] == "\n":
+                        return -1
+                    pos += 2
+                elif ch == '"':
+                    stack[-1] = None
+                    pos += 1
+                elif ch == "$" and pos + 1 < n and text[pos + 1] == "(":
+                    if len(stack) >= _MAX_PAREN_DEPTH:
+                        return -1
+                    stack.append(None)
+                    pos += 2
+                else:
+                    pos += 1
+            else:
+                if ch == "\\" and pos + 1 < n:
+                    if text[pos + 1] == "\n":
+                        return -1
+                    pos += 2
+                elif ch == "#":
+                    return -1
+                elif ch in ("'", '"'):
+                    stack[-1] = ch
+                    pos += 1
+                elif ch == "(":
+                    if len(stack) >= _MAX_PAREN_DEPTH:
+                        return -1
+                    stack.append(None)
+                    pos += 1
+                elif ch == ")":
+                    stack.pop()
+                    pos += 1
+                else:
+                    pos += 1
+        return pos if not stack else -1
+
+    while i < n:
+        ch = text[i]
+        if ch in (" ", "\t"):
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n and text[i + 1] == "\n":
+            i += 2
+            continue
+        if ch == "#":
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "\n":
+            tokens.append(("\n", "op", "\n"))
+            i += 1
+            continue
+        if ch in (";", "&", "|", "(", ")"):
+            if text[i:i + 2] in ("&&", "||", "|&", ";;"):
+                op = text[i:i + 2]
+                tokens.append((op, "op", op))
+                i += 2
+            elif ch == "&" and i + 1 < n and text[i + 1] == ">":
+                op = "&>>" if text[i:i + 3] == "&>>" else "&>"
+                tokens.append((op, "redir", op))
+                i += len(op)
+            else:
+                tokens.append((ch, "op", ch))
+                i += 1
+            continue
+        # Redirection operator (optional leading fd digits, e.g. `2>&1`, `2>err`).
+        j = i
+        while j < n and text[j].isdigit():
+            j += 1
+        if j < n and text[j] in ("<", ">"):
+            op_start = i
+            k = j + 1
+            if text[j:j + 3] in ("<<<", "<<-"):
+                k = j + 3
+            elif text[j:j + 2] in (">>", "<<", ">&", "<&", ">|", "<>"):
+                k = j + 2
+            op = text[op_start:k]
+            tokens.append((op, "redir", op))
+            i = k
+            continue
+        # Scan one shell word.
+        start = i
+        buf: list[str] = []
+        opaque = False
+        while i < n:
+            c = text[i]
+            if c in (" ", "\t", "\n", ";", "&", "|", "(", ")", "<", ">"):
+                break
+            if c == "\\":
+                if i + 1 >= n:
+                    return None
+                if text[i + 1] == "\n":
+                    i += 2
+                    continue
+                buf.append(text[i + 1])
+                i += 2
+                continue
+            if c == "'":
+                end = text.find("'", i + 1)
+                if end < 0:
+                    return None
+                buf.append(text[i + 1:end])
+                i = end + 1
+                continue
+            if c == '"':
+                i += 1
+                while i < n and text[i] != '"':
+                    dc = text[i]
+                    if dc == "\\" and i + 1 < n:
+                        nxt_c = text[i + 1]
+                        if nxt_c == "\n":
+                            i += 2
+                            continue
+                        if nxt_c in ('"', "\\", "$", "`"):
+                            buf.append(nxt_c)
+                        else:
+                            buf.append("\\" + nxt_c)
+                        i += 2
+                        continue
+                    if dc == "$":
+                        opaque = True
+                        if i + 1 < n and text[i + 1] == "(":
+                            end_sub = _scan_dollar_paren(i + 2)
+                            if end_sub < 0:
+                                return None
+                            buf.append(text[i:end_sub])
+                            i = end_sub
+                            continue
+                    elif dc == "`":
+                        return None
+                    buf.append(dc)
+                    i += 1
+                if i >= n or text[i] != '"':
+                    return None
+                i += 1
+                continue
+            if c == "`":
+                return None
+            if c == "$":
+                opaque = True
+                if i + 1 < n and text[i + 1] == "(":
+                    end_sub = _scan_dollar_paren(i + 2)
+                    if end_sub < 0:
+                        return None
+                    buf.append(text[i:end_sub])
+                    i = end_sub
+                    continue
+                if i + 1 < n and text[i + 1] == "'":
+                    # ANSI-C quoting `$'...'` -> treat as opaque.
+                    i += 2
+                    while i < n and text[i] != "'":
+                        i += 2 if text[i] == "\\" and i + 1 < n else 1
+                    if i >= n:
+                        return None
+                    i += 1
+                    continue
+                buf.append(c)
+                i += 1
+                continue
+            if c in ("*", "?", "["):
+                opaque = True
+            buf.append(c)
+            i += 1
+        raw = text[start:i]
+        val = "".join(buf)
+        if raw in ('"$@"', '"${@}"', "$@", "${@}"):
+            tokens.append((val, "argv_pass", raw))
+        else:
+            tokens.append((val, "opaque" if opaque else "literal", raw))
+    return tokens
+
+
+def _resolve_repo_rel_dir(base_dir: str | None, raw_rel: str) -> str | None:
+    """Resolve a literal relative directory against ``base_dir`` inside the repo, or None."""
+    if base_dir is None or not raw_rel or raw_rel.startswith("/") or raw_rel.startswith("~") \
+            or "\x00" in raw_rel:
+        return None
+    joined = posixpath.normpath(posixpath.join(base_dir, raw_rel) if base_dir else raw_rel)
+    if joined == ".":
+        return ""
+    if joined == ".." or joined.startswith("../") or joined.startswith("/"):
+        return None
+    return joined
+
+
+def _resolve_dir_expr(
+    raw: str, script_dir: str, dir_vars: dict[str, str]
+) -> str | None:
+    """Resolve supported `$(dirname "$0")[/rel]` or `$VAR[/rel]` directory expressions."""
+    m = _DIRNAME_EXPR_RX.match(raw)
+    if m:
+        cur: str | None = script_dir
+        for grp in ("sub1", "sub2"):
+            sub = m.group(grp)
+            if sub:
+                cur = _resolve_repo_rel_dir(cur, sub.lstrip("/"))
+        return cur
+    mv = _VAR_DIR_EXPR_RX.match(raw)
+    if mv:
+        vname = mv.group("v1") or mv.group("v2")
+        if vname not in dir_vars:
+            return None
+        cur = dir_vars[vname]
+        sub = mv.group("sub")
+        if sub:
+            cur = _resolve_repo_rel_dir(cur, sub.lstrip("/"))
+        return cur
+    return None
+
+
+def _is_safe_assignment(raw: str) -> tuple[str, str] | None:
+    """Validate ``VAR=RHS`` in a single-purpose wrapper; reject shell-altering vars and command subst."""
+    m = _ASSIGN_NAME_RX.match(raw)
+    if not m:
+        return None
+    vname, rhs = m.group(1), m.group(2)
+    if vname in _FORBIDDEN_ASSIGN_VARS:
+        return None
+    if _DIRNAME_EXPR_RX.match(rhs):
+        return vname, rhs
+    if "$(" in rhs or "`" in rhs or "<(" in rhs or ">(" in rhs:
+        return None
+    return vname, rhs
+
+
+def _is_safe_set_cmd(words: list[tuple[str, str, str]]) -> bool:
+    """Allow only benign shell error-handling options (`set -e`, `set -euo pipefail`, etc.)."""
+    if len(words) < 2 or words[0] != ("set", "literal", "set"):
+        return False
+    idx = 1
+    while idx < len(words):
+        val, kind, _ = words[idx]
+        if kind != "literal" or not val.startswith("-") or len(val) < 2 or val == "--":
+            return False
+        flags = val[1:]
+        for pos, ch in enumerate(flags):
+            if ch == "o":
+                if pos != len(flags) - 1:
+                    return False
+                if idx + 1 >= len(words) or words[idx + 1][1] != "literal" \
+                        or words[idx + 1][0] not in _SAFE_SET_OPTIONS:
+                    return False
+                idx += 1
+            elif ch not in _SAFE_SET_SHORT:
+                return False
+        idx += 1
+    return True
+
+
+def _is_safe_redir(op: str, target: tuple[str, str, str] | None) -> bool:
+    """Allow only stderr/stdout duplication or `/dev/null` redirections; forbid file writes."""
+    if target is None or target[1] != "literal":
+        return False
+    tval = target[0]
+    if op in (">&", "1>&", "2>&") and tval in ("1", "2"):
+        return True
+    if op in (">", "1>", "2>", "&>", ">>", "1>>", "2>>", "&>>") and tval == "/dev/null":
+        return True
+    return False
+
+
+def _is_export_declared_steps_cmd(words: list[tuple[str, str, str]], tool: str) -> bool:
+    """Whether ``words`` is strictly a `python[3] .../export_declared_steps.py [--root ...] <tool>` call."""
+    if not words or words[0][1] != "literal":
+        return False
+    prog = os.path.basename(words[0][0])
+    if prog not in ("python", "python3") or len(words) < 3:
+        return False
+    if not _EXPORT_SCRIPT_ARG_RX.match(words[1][2]):
+        return False
+    rest = words[2:]
+    idx = 0
+    if len(rest) >= 2 and rest[0] == ("--root", "literal", "--root"):
+        root_tok = rest[1]
+        if "$(" in root_tok[2] or "`" in root_tok[2] or "<(" in root_tok[2] or ">(" in root_tok[2]:
+            return False
+        idx = 2
+    if len(rest) != idx + 1:
+        return False
+    return rest[idx] == (tool, "literal", tool)
+
+
+def _is_benign_fallback_cmd(words: list[tuple[str, str, str]]) -> bool:
+    """Allow only `true`, `:`, or literal `echo ...` after `||` on an export trailer."""
+    if not words or words[0][1] != "literal":
+        return False
+    head = words[0][0]
+    if head in ("true", ":") and len(words) == 1:
+        return True
+    if head == "echo":
+        return all(
+            "$(" not in w[2] and "`" not in w[2] and "<(" not in w[2] and ">(" not in w[2]
+            for w in words[1:]
+        )
+    return False
+
+
+def _is_export_trailer_statements(
+    remaining: list[tuple[str, list[tuple[str, str, str]]]], tool: str
+) -> bool:
+    """Allow only an optional `export_declared_steps.py` trailer at the end of a wrapper."""
+    if not remaining:
+        return True
+    p0, w0 = remaining[0]
+    # Direct or `&&`-chained `export_declared_steps.py` call (with optional `|| true` / `|| echo ...`).
+    if p0 in ("\n", ";", "&&") and _is_export_declared_steps_cmd(w0, tool):
+        if len(remaining) == 1:
+            return True
+        if len(remaining) == 2 and remaining[1][0] == "||" \
+                and _is_benign_fallback_cmd(remaining[1][1]):
+            return True
+        return False
+    # Standard `if [ -f .mycelium/plugin-root ]; then ... export_declared_steps.py ...; fi` trailer.
+    if p0 not in ("\n", ";") or not w0 or w0[0] != ("if", "literal", "if"):
+        return False
+    cond = w0[1:]
+    cond_ok = (
+        (len(cond) == 4 and cond[0][2] == "[" and cond[1] == ("-f", "literal", "-f")
+         and cond[3][2] == "]" and _PLUGIN_ROOT_ARG_RX.match(cond[2][2]))
+        or (len(cond) == 4 and cond[0][2] == "[["
+            and cond[1] == ("-f", "literal", "-f") and cond[3][2] == "]]"
+            and _PLUGIN_ROOT_ARG_RX.match(cond[2][2]))
+        or (len(cond) == 3 and cond[0] == ("test", "literal", "test")
+            and cond[1] == ("-f", "literal", "-f") and _PLUGIN_ROOT_ARG_RX.match(cond[2][2]))
+    )
+    if not cond_ok or len(remaining) < 3:
+        return False
+    p1, w1 = remaining[1]
+    if p1 not in ("\n", ";") or not w1 or w1[0] != ("then", "literal", "then"):
+        return False
+    body_stmts: list[tuple[str, list[tuple[str, str, str]]]] = []
+    if len(w1) > 1:
+        body_stmts.append(("\n", w1[1:]))
+        rest_start = 2
+    else:
+        rest_start = 2
+    p_last, w_last = remaining[-1]
+    if p_last not in ("\n", ";") or w_last != [("fi", "literal", "fi")]:
+        return False
+    body_stmts.extend(remaining[rest_start:-1])
+    if not body_stmts:
+        return False
+    if body_stmts[0][0] not in ("\n", ";") or not _is_export_declared_steps_cmd(body_stmts[0][1], tool):
+        return False
+    if len(body_stmts) == 1:
+        return True
+    if len(body_stmts) == 2 and body_stmts[1][0] == "||" \
+            and _is_benign_fallback_cmd(body_stmts[1][1]):
+        return True
+    return False
+
+
+def _dvc_parse_tokens(
+    tokens: list[tuple[str, str, str]],
+    long_opts: dict[str, bool],
+    short_opts: dict[str, bool],
+    *,
+    stop_at_positional: bool,
+    allow_argv_pass: bool = False,
+    script_args: list[str] | None = None,
+) -> tuple[list[str], list[tuple[str, str, str]], int] | None:
+    """Parse one DVC argparse level from shell tokens; returns None on dry/help/unknown flags."""
+    options: list[str] = []
+    positionals: list[tuple[str, str, str]] = []
+    idx = 0
+    while idx < len(tokens):
+        val, kind, raw = tokens[idx]
+        if kind == "argv_pass":
+            if not allow_argv_pass or script_args is None:
+                return None
+            if not all(arg in _SAFE_DVC_FORWARDED_ARGS for arg in script_args):
+                return None
+            idx += 1
+            continue
+        if kind != "literal":
+            if stop_at_positional:
+                return None
+            positionals.append((val, kind, raw))
+            idx += 1
+            continue
+        if val == "--":
+            after_dd = tokens[idx + 1:]
+            for t in after_dd:
+                if t[1] == "argv_pass" and script_args != []:
+                    return None
+            positionals.extend(after_dd)
+            return options, positionals, len(tokens)
+        if val.startswith("--"):
+            name, has_val, opt_val = val.partition("=")
+            matches = [o for o in long_opts if o.startswith(name)]
+            if name in long_opts:
+                resolved = name
+            elif len(matches) == 1:
+                resolved = matches[0]
+            else:
+                return None
+            if resolved in ("--help", "--version"):
+                return None
+            takes_value = long_opts[resolved]
+            if takes_value and not has_val:
+                if idx + 1 >= len(tokens) or tokens[idx + 1][1] != "literal":
+                    return None
+                opt_val = tokens[idx + 1][0]
+            options.append(resolved)
+            if resolved == "--cd":
+                options.append("--cd=" + opt_val)
+            idx += 2 if takes_value and not has_val else 1
+            continue
+        if val.startswith("-") and len(val) > 1:
+            consumed = 1
+            for offset, letter in enumerate(val[1:]):
+                if letter in ("h", "V") and letter in short_opts:
+                    return None
+                if letter not in short_opts:
+                    return None
+                options.append("-" + letter)
+                if short_opts[letter]:
+                    if offset == len(val) - 2:
+                        if idx + 1 >= len(tokens) or tokens[idx + 1][1] != "literal":
+                            return None
+                        consumed = 2
+                    break
+            idx += consumed
+            continue
+        if stop_at_positional:
+            return options, positionals + [(val, kind, raw)], idx
+        positionals.append((val, kind, raw))
+        idx += 1
+    return options, positionals, idx
+
+
+def _dvc_stage_matches(selector: str, step_name: str | None) -> bool:
+    if not step_name:
+        return False
+    return selector == step_name or ("@" not in selector and step_name.startswith(selector + "@"))
+
+
+def _dvc_command_matches(
+    args: list[tuple[str, str, str]],
+    cwd: str | None,
+    workflow_file: str | None,
+    step_name: str | None = None,
+    script_args: list[str] | None = None,
+) -> bool:
+    if not workflow_file:
+        return False
+    top = _dvc_parse_tokens(
+        args, _DVC_GLOBAL_LONG, _DVC_GLOBAL_SHORT,
+        stop_at_positional=True, allow_argv_pass=False, script_args=script_args,
+    )
+    if top is None:
+        return False
+    top_opts, _, top_idx = top
+    rest = args[top_idx:]
+    if not rest or rest[0][1] != "literal":
+        return False
+    subcmd = rest[0][0]
+    if subcmd == "repro":
+        level = _dvc_parse_tokens(
+            rest[1:], _DVC_REPRO_LONG, _DVC_REPRO_SHORT,
+            stop_at_positional=False, allow_argv_pass=True, script_args=script_args,
+        )
+    elif subcmd in ("exp", "experiments"):
+        grp = _dvc_parse_tokens(
+            rest[1:], _DVC_GROUP_LONG, _DVC_GROUP_SHORT,
+            stop_at_positional=True, allow_argv_pass=False, script_args=script_args,
+        )
+        if grp is None:
+            return False
+        sub = rest[1 + grp[2]:]
+        if not sub or sub[0][1] != "literal" or sub[0][0] != "run":
+            return False
+        level = _dvc_parse_tokens(
+            sub[1:], _DVC_EXP_RUN_LONG, _DVC_EXP_RUN_SHORT,
+            stop_at_positional=False, allow_argv_pass=True, script_args=script_args,
+        )
+    else:
+        return False
+    if level is None:
+        return False
+    opts = set(level[0])
+    if "--dry" in opts or "--temp" in opts or ("--queue" in opts and "--run-all" not in opts):
+        return False
+    eff_cwd = cwd
+    for opt in top_opts:
+        if opt.startswith("--cd="):
+            eff_cwd = _resolve_repo_rel_dir(eff_cwd, opt.split("=", 1)[1])
+    targets = [t for t in level[1] if t[1] != "argv_pass"]
+    if any(t[1] != "literal" for t in targets):
+        return False
+    if opts & {"--all-pipelines", "-P", "--run-all"}:
+        return eff_cwd is not None
+    wf_dir = posixpath.dirname(workflow_file)
+    if opts & {"--recursive", "-R"}:
+        if not targets:
+            return eff_cwd is not None and (eff_cwd == "" or _strict_child_path(workflow_file, eff_cwd))
+        for val, _, _ in targets:
+            resolved = _resolve_repo_rel_dir(eff_cwd, val)
+            if resolved is not None and (
+                resolved == "" or resolved == wf_dir or _strict_child_path(workflow_file, resolved)
+            ):
+                return True
+        return False
+    if not targets:
+        return eff_cwd is not None and eff_cwd == wf_dir
+    for val, _, _ in targets:
+        if not val:
+            continue
+        if ":" in val:
+            path_part, stage_part = val.rsplit(":", 1)
+            if not stage_part:
+                continue
+            resolved = _resolve_repo_rel_dir(eff_cwd, path_part) if path_part else eff_cwd
+            if resolved is None:
+                continue
+            if (resolved == workflow_file or resolved == wf_dir) \
+                    and _dvc_stage_matches(stage_part, step_name):
+                return True
+            continue
+        if "/" not in val and val != "dvc.yaml" and val != ".":
+            # Subdirectory in eff_cwd matching wf_dir, or bare stage name when in wf_dir.
+            resolved_dir = _resolve_repo_rel_dir(eff_cwd, val)
+            if resolved_dir == wf_dir:
+                return True
+            if eff_cwd is not None and eff_cwd == wf_dir and _dvc_stage_matches(val, step_name):
+                return True
+            continue
+        resolved = _resolve_repo_rel_dir(eff_cwd, val)
+        if resolved is None:
+            continue
+        if resolved == workflow_file or resolved == wf_dir:
+            return True
+    return False
+
+
+def _snakemake_command_matches(
+    args: list[tuple[str, str, str]],
+    cwd: str | None,
+    workflow_file: str | None,
+    script_args: list[str] | None = None,
+) -> bool:
+    if not workflow_file:
+        return False
+    eff_cwd = cwd
+    snakefile: str | None = None
+    idx = 0
+    while idx < len(args):
+        val, kind, _ = args[idx]
+        if kind == "argv_pass":
+            if script_args is None or not all(
+                arg in _SAFE_SNAKEMAKE_FORWARDED_ARGS for arg in script_args
+            ):
+                return False
+            idx += 1
+            continue
+        if kind != "literal":
+            return False
+        if val == "--":
+            # Positional targets after `--` must be literal (or empty forwarded `$@`).
+            for _t_val, t_kind, _ in args[idx + 1:]:
+                if t_kind == "argv_pass":
+                    if script_args != []:
+                        return False
+                elif t_kind != "literal":
+                    return False
+            break
+        if val.startswith("--"):
+            name, has_val, opt_val = val.partition("=")
+            if len(name) >= 3 and any(opt.startswith(name) for opt in _SNAKEMAKE_NON_EXEC_LONG):
+                return False
+            if name == "--snakefile" or name == "--directory":
+                if not has_val:
+                    if idx + 1 >= len(args) or args[idx + 1][1] != "literal" \
+                            or args[idx + 1][0].startswith("-"):
+                        return False
+                    opt_val = args[idx + 1][0]
+                    idx += 2
+                else:
+                    idx += 1
+                if name == "--snakefile":
+                    snakefile = opt_val
+                else:
+                    eff_cwd = _resolve_repo_rel_dir(eff_cwd, opt_val)
+                continue
+            if len(name) >= 3 and ("--snakefile".startswith(name) or "--directory".startswith(name)):
+                return False
+            idx += 1
+            continue
+        if val.startswith("-") and len(val) > 1:
+            consumed = 1
+            for offset, letter in enumerate(val[1:]):
+                if letter in _SNAKEMAKE_NON_EXEC_SHORT:
+                    return False
+                if letter in ("s", "d"):
+                    rest_val = val[2 + offset:]
+                    if not rest_val:
+                        if idx + 1 >= len(args) or args[idx + 1][1] != "literal" \
+                                or args[idx + 1][0].startswith("-"):
+                            return False
+                        rest_val = args[idx + 1][0]
+                        consumed = 2
+                    if letter == "s":
+                        snakefile = rest_val
+                    else:
+                        eff_cwd = _resolve_repo_rel_dir(eff_cwd, rest_val)
+                    break
+                if letter in ("c", "j"):
+                    rest_val = val[2 + offset:]
+                    if rest_val and (rest_val.isdigit() or rest_val == "all"):
+                        break
+                    if not rest_val and idx + 1 < len(args) and args[idx + 1][1] == "literal" \
+                            and (args[idx + 1][0].isdigit() or args[idx + 1][0] == "all"):
+                        consumed = 2
+                        break
+            idx += consumed
+            continue
+        idx += 1
+    if snakefile is not None:
+        resolved_sf = _resolve_repo_rel_dir(eff_cwd, snakefile)
+        if resolved_sf is None:
+            return False
+        return resolved_sf == workflow_file
+    if eff_cwd is None:
+        return False
+    default_candidates = {
+        _resolve_repo_rel_dir(eff_cwd, name)
+        for name in ("Snakefile", "snakefile", "workflow/Snakefile", "workflow/snakefile")
+    }
+    return workflow_file in default_candidates
+
+
+def _unwrap_launcher(
+    cmd: list[tuple[str, str, str]],
+) -> list[tuple[str, str, str]] | None:
+    """Strip safe leading env assignments and supported transparent launchers, or return None."""
+    i = 0
+    while i < len(cmd) and _ASSIGN_NAME_RX.match(cmd[i][2]) and cmd[i][1] != "argv_pass":
+        if _is_safe_assignment(cmd[i][2]) is None:
+            return None
+        i += 1
+    cmd = cmd[i:]
+    if not cmd or cmd[0][1] != "literal":
+        return None
+    for _ in range(4):
+        if not cmd or cmd[0][1] != "literal":
+            return None
+        base = os.path.basename(cmd[0][0])
+        if base in ("exec", "time", "command"):
+            if len(cmd) < 2 or (cmd[1][1] == "literal" and cmd[1][0].startswith("-")):
+                return None
+            cmd = cmd[1:]
+            continue
+        if base == "env":
+            j = 1
+            while j < len(cmd) and _ASSIGN_NAME_RX.match(cmd[j][2]) and cmd[j][1] != "argv_pass":
+                if _is_safe_assignment(cmd[j][2]) is None:
+                    return None
+                j += 1
+            if j >= len(cmd) or cmd[j][1] != "literal" or cmd[j][0].startswith("-"):
+                return None
+            cmd = cmd[j:]
+            continue
+        if base in ("uv", "poetry", "pixi") and len(cmd) >= 3 \
+                and cmd[1][1] == "literal" and cmd[1][0] == "run":
+            cmd = cmd[2:]
+            continue
+        if base == "conda" and len(cmd) >= 3 and cmd[1][1] == "literal" and cmd[1][0] == "run":
+            j = 2
+            while j < len(cmd) and cmd[j][1] == "literal" and cmd[j][0].startswith("-"):
+                flag = cmd[j][0]
+                if flag in ("-n", "--name", "-p", "--prefix"):
+                    if j + 1 >= len(cmd) or cmd[j + 1][1] != "literal":
+                        return None
+                    j += 2
+                elif flag.startswith(("--name=", "--prefix=")) or flag == "--no-capture-output":
+                    j += 1
+                else:
+                    return None
+            cmd = cmd[j:]
+            continue
+        break
+    return cmd if cmd and cmd[0][1] == "literal" else None
+
+
+def _wrapper_runs_tool(
+    script_text: str,
+    script_rel: str,
+    tool: str,
+    workflow_file: str | None,
+    step_name: str | None = None,
+    script_args: list[str] | None = None,
+) -> bool:
+    """Whether verified shell wrapper ``script_text`` is a strictly unconditional,
+    single-purpose wrapper invoking ``tool`` for ``workflow_file`` (and ``step_name``).
+
+    Allowed statements before the single workflow invocation:
+    - benign `set` options (`set -e`, `set -u`, `set -euo pipefail`, ...)
+    - plain variable assignments (`VAR=...`) and `export VAR[=...]` with no arbitrary command subst
+    - `cd` resolving strictly inside the repository
+    Followed by the single unconditional `dvc repro` / `dvc exp run` / `snakemake` command,
+    and optionally a trailing `export_declared_steps.py` call (directly, via `&&`, or in the
+    standard `if [ -f .mycelium/plugin-root ]; then ...; fi` trailer).
+    Any other command, conditional guard before the tool, heredoc, file-writing redirection,
+    or unsupported construct fails closed (returns False).
+    """
+    reading = io_observer.read_shell(script_text)
+    if reading.unterminated or reading.uncertain or reading.bodies:
+        return False
+    tokens = _scan_shell_tokens("\n".join(reading.lines))
+    if tokens is None:
+        return False
+    # Fail closed on unsupported control operators (`|`, `|&`, `&`, `(`, `)`, `;;`).
+    for val, kind, _ in tokens:
+        if kind == "op" and val not in ("\n", ";", "&&", "||"):
+            return False
+    # Split into `(preceding_op, words)` top-level statements; reject unsafe redirections.
+    statements: list[tuple[str, list[tuple[str, str, str]]]] = []
+    prec_op = "start"
+    cur: list[tuple[str, str, str]] = []
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        val, kind, _ = tok
+        if kind == "op":
+            if cur:
+                statements.append((prec_op, cur))
+                cur = []
+            prec_op = val
+            idx += 1
+            continue
+        if kind == "redir":
+            target = tokens[idx + 1] if idx + 1 < len(tokens) and tokens[idx + 1][1] != "op" else None
+            if not _is_safe_redir(val, target):
+                return False
+            idx += 2
+            continue
+        cur.append(tok)
+        idx += 1
+    if cur:
+        statements.append((prec_op, cur))
+
+    script_dir = posixpath.dirname(script_rel)
+    cwd: str | None = ""
+    dir_vars: dict[str, str] = {}
+
+    for stmt_idx, (p_op, words) in enumerate(statements):
+        if not words:
+            continue
+        # No conditional guard (`&&` or `||`) may precede boilerplate or the workflow command.
+        if p_op not in ("start", "\n", ";"):
+            return False
+        # 1. Pure variable assignments (`REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"`).
+        if all(_ASSIGN_NAME_RX.match(w[2]) and w[1] != "argv_pass" for w in words):
+            for w in words:
+                parsed = _is_safe_assignment(w[2])
+                if parsed is None:
+                    return False
+                vname, rhs = parsed
+                resolved = _resolve_dir_expr(rhs, script_dir, dir_vars)
+                if resolved is not None:
+                    dir_vars[vname] = resolved
+                else:
+                    dir_vars.pop(vname, None)
+            continue
+        head_val, head_kind, _ = words[0]
+        # 2. Benign `set` options.
+        if head_kind == "literal" and head_val == "set":
+            if not _is_safe_set_cmd(words):
+                return False
+            continue
+        # 3. Safe `export VAR[=...]` statements.
+        if head_kind == "literal" and head_val == "export":
+            if len(words) < 2:
+                return False
+            for w in words[1:]:
+                if w[1] == "argv_pass":
+                    return False
+                if _ASSIGN_NAME_RX.match(w[2]):
+                    parsed = _is_safe_assignment(w[2])
+                    if parsed is None:
+                        return False
+                    vname, rhs = parsed
+                    resolved = _resolve_dir_expr(rhs, script_dir, dir_vars)
+                    if resolved is not None:
+                        dir_vars[vname] = resolved
+                    else:
+                        dir_vars.pop(vname, None)
+                elif w[1] == "literal" and _IDENT_RX.match(w[0]) and w[0] not in _FORBIDDEN_ASSIGN_VARS:
+                    continue
+                else:
+                    return False
+            continue
+        # 4. Safe `cd <repo-relative>` statement.
+        if head_kind == "literal" and head_val == "cd":
+            if len(words) != 2:
+                return False
+            arg_val, arg_kind, arg_raw = words[1]
+            if arg_kind == "literal":
+                cwd = None if arg_val.startswith("-") else _resolve_repo_rel_dir(cwd, arg_val)
+            else:
+                cwd = _resolve_dir_expr(arg_raw, script_dir, dir_vars)
+            if cwd is None:
+                return False
+            continue
+        # 5. The single unconditional workflow-tool invocation.
+        cmd = _unwrap_launcher(words)
+        if not cmd:
+            return False
+        prog = os.path.basename(cmd[0][0])
+        args = cmd[1:]
+        if prog in ("python", "python3") and len(args) >= 2 \
+                and args[0] == ("-m", "literal", "-m") and args[1][1] == "literal":
+            prog = args[1][0]
+            args = args[2:]
+        matched = False
+        if tool == "dvc" and prog == "dvc":
+            matched = _dvc_command_matches(args, cwd, workflow_file, step_name, script_args)
+        elif tool == "snakemake" and prog == "snakemake":
+            matched = _snakemake_command_matches(args, cwd, workflow_file, script_args)
+        if not matched:
+            return False
+        return _is_export_trailer_statements(statements[stmt_idx + 1:], tool)
+    return False
 
 
 # --------------------------------------------------------------------------
@@ -742,10 +1808,17 @@ class Index:
         self.events: dict[str, dict[str, Any]] = {}
         self.reads: list[dict[str, Any]] = []
         self.writes: list[dict[str, Any]] = []
+        self.declared_dir_outputs: list[dict[str, Any]] = []
         self.gaps: list[dict[str, Any]] = []
         self.observations: dict[str, dict[str, Any]] = {}
         self.journal_now: dict[str, Any] = {}
         self._disk_memo: dict[str, tuple[Any, str | None, str | None]] = {}
+        self._wrapper_text_memo: dict[tuple[str, str], str | None] = {}
+        self._wrapper_runs_memo: dict[
+            tuple[str, str, str, str | None, str | None, tuple[str, ...] | None], bool
+        ] = {}
+        self._canon_memo: dict[str, str] = {}
+        self._dir_listing_memo: dict[str, tuple[set[str], list[str]]] = {}
         # The journal that proves coverage: its id, and where compaction cut
         # (nothing that started before the floor can be proven complete).
         self.journal_id: str | None = None
@@ -784,6 +1857,52 @@ class Index:
 
     # -- building ----------------------------------------------------------
 
+    def _canon_existing(self, rel: str) -> str:
+        """Canonicalize an existing repo-relative path to its on-disk directory spelling
+        (matching `query_path` on case-insensitive filesystems) without following symlinks."""
+        cached = self._canon_memo.get(rel)
+        if cached is not None:
+            return cached
+        if _declared_path(rel) is None:
+            self._canon_memo[rel] = rel
+            return rel
+        parts = rel.split("/")
+        current = self.root_real
+        out: list[str] = []
+        for idx, part in enumerate(parts):
+            candidate = os.path.join(current, part)
+            if os.path.islink(candidate) or not os.path.lexists(candidate):
+                out.extend(parts[idx:])
+                break
+            names = self._dir_listing_memo.get(current)
+            if names is None:
+                try:
+                    raw_names = os.listdir(current)
+                except OSError:
+                    self._canon_memo[rel] = rel
+                    return rel
+                names = (set(raw_names), raw_names)
+                self._dir_listing_memo[current] = names
+            name_set, raw_names = names
+            if part in name_set:
+                chosen = part
+            else:
+                folded = _fold(part)
+                matches = [n for n in raw_names if _fold(n) == folded]
+                if len(matches) != 1:
+                    self._canon_memo[rel] = rel
+                    return rel
+                chosen = matches[0]
+            if os.path.islink(os.path.join(current, chosen)):
+                out.extend(parts[idx:])
+                break
+            out.append(chosen)
+            current = os.path.join(current, chosen)
+        spelled = "/".join(out)
+        result = spelled if _declared_path(spelled) is not None else rel
+        self._canon_memo[rel] = result
+        return result
+
     def _aggregate(self) -> None:
         candidates: list[dict[str, Any]] = []
         declared_outputs: list[dict[str, Any]] = []
@@ -793,11 +1912,41 @@ class Index:
         for name in sorted(self.sources):
             part = self.sources[name].get("contribution") or {}
             for ref in part.get("events", []):
+                if ref.get("kind") == "declared_step" and isinstance(ref.get("declared_outputs"), list):
+                    canon_outs = []
+                    for d_out in ref["declared_outputs"]:
+                        if isinstance(d_out, dict) and isinstance(d_out.get("path"), str):
+                            item = dict(d_out)
+                            item["path"] = self._canon_existing(item["path"])
+                            if isinstance(item.get("via_directory"), str):
+                                item["via_directory"] = self._canon_existing(item["via_directory"])
+                            canon_outs.append(item)
+                        else:
+                            canon_outs.append(d_out)
+                    ref = {**ref, "declared_outputs": canon_outs}
                 self.events.setdefault(ref["event_id"], ref)
             for read in part.get("reads", []):
+                if read.get("source") == "declared" and isinstance(read.get("path"), str):
+                    read = {**read, "path": self._canon_existing(read["path"])}
+                    if isinstance(read.get("via_directory"), str):
+                        read["via_directory"] = self._canon_existing(read["via_directory"])
                 reads.setdefault((read["event_id"], read["path"], read.get("sha256")), read)
             candidates.extend(part.get("candidates", []))
-            declared_outputs.extend(part.get("declared_outputs", []))
+            for d_out in part.get("declared_outputs", []):
+                if isinstance(d_out, dict) and isinstance(d_out.get("path"), str):
+                    d_copy = {**d_out, "path": self._canon_existing(d_out["path"])}
+                    if isinstance(d_copy.get("via_directory"), str):
+                        d_copy["via_directory"] = self._canon_existing(d_copy["via_directory"])
+                    declared_outputs.append(d_copy)
+                else:
+                    declared_outputs.append(d_out)
+            for dir_out in part.get("declared_dir_outputs", []):
+                if isinstance(dir_out, dict) and isinstance(dir_out.get("path"), str):
+                    self.declared_dir_outputs.append(
+                        {**dir_out, "path": self._canon_existing(dir_out["path"])}
+                    )
+                else:
+                    self.declared_dir_outputs.append(dir_out)
             self.gaps.extend(part.get("gaps", []))
             pending_gaps.extend(part.get("pending_gaps", []))
             for end in part.get("ends", []):
@@ -924,17 +2073,26 @@ class Index:
                     and isinstance(write.get("sha256"), str):
                 observed.setdefault((write["path"], write["sha256"]), []).append(write)
 
-        def ran_tool(write: dict[str, Any], tool: Any) -> bool:
-            # The call's recorded event ran the tool on a workflow file: a
-            # copy of the same bytes (`cp` of a collaborator's output) is no
-            # evidence of the step's run, and must not take its place.
+        def ran_tool(
+            write: dict[str, Any], tool: Any, workflow_file: str | None, step_name: str | None
+        ) -> bool:
+            # The call's recorded event ran the tool on a workflow file (or a
+            # byte-verified, pre-run-proven, single-stage shell wrapper whose
+            # script unconditionally invokes the tool on that workflow): a copy
+            # of the same bytes (`cp` of a collaborator's output) is no evidence
+            # of the step's run, and must not take its place.
             for event_id in write.get("events") or []:
-                script = (self.events.get(event_id) or {}).get("script")
+                ev = self.events.get(event_id) or {}
+                script = ev.get("script")
                 name = os.path.basename(script) if isinstance(script, str) else ""
                 if tool == "dvc" and name == "dvc.yaml":
                     return True
                 if tool == "snakemake" and (name in ("Snakefile", "snakefile")
                                             or name.endswith(".smk")):
+                    return True
+                if tool in ("dvc", "snakemake") and self._event_wrapper_ran_tool(
+                    ev, tool, workflow_file, step_name
+                ):
                     return True
             return False
         seen: set[tuple[str, str, str]] = set()
@@ -944,24 +2102,105 @@ class Index:
                 continue
             seen.add(key)
             matches = observed.get((out["path"], out["sha256"]))
+            wf_file = out.get("workflow_file")
+            step_name = out.get("step")
+            if wf_file is None or step_name is None:
+                wf_info = (self.events.get(out["event_id"]) or {}).get("workflow")
+                if isinstance(wf_info, dict):
+                    if wf_file is None and isinstance(wf_info.get("file"), str):
+                        wf_file = wf_info["file"]
+                    if step_name is None and isinstance(wf_info.get("step"), str):
+                        step_name = wf_info["step"]
             # Matching bytes name the run only when one observed call wrote
             # them; with several, nothing says which was the step's.
             if matches and len({w.get("call") for w in matches}) == 1 \
-                    and all(ran_tool(w, out.get("tool")) for w in matches):
+                    and all(ran_tool(w, out.get("tool"), wf_file, step_name) for w in matches):
                 for write in matches:
                     steps = write.setdefault("declared_steps", [])
                     if all(s["event_id"] != out["event_id"] for s in steps):
                         # The observation is the evidence for the write; the
                         # declaration's own trust in these bytes is kept.
-                        steps.append({"event_id": out["event_id"],
-                                      "hash_origin": out["hash_origin"]})
+                        joined_entry: dict[str, Any] = {
+                            "event_id": out["event_id"],
+                            "hash_origin": out["hash_origin"],
+                        }
+                        if out.get("via_directory"):
+                            joined_entry["via_directory"] = out["via_directory"]
+                        steps.append(joined_entry)
                 continue
-            self.writes.append({
+            declared_write: dict[str, Any] = {
                 "path": out["path"], "frame": "repo", "sha256": out["sha256"],
                 "hash_origin": out["hash_origin"], "action": "written",
                 "evidence": "declared", "call": None, "events": [out["event_id"]],
                 "attribution": "declared", "journal": None, "ts": None, "ts_ns": None,
-            })
+            }
+            if out.get("via_directory"):
+                declared_write["via_directory"] = out["via_directory"]
+            self.writes.append(declared_write)
+
+    def _event_wrapper_ran_tool(
+        self,
+        ev: dict[str, Any],
+        tool: str,
+        workflow_file: str | None,
+        step_name: str | None = None,
+    ) -> bool:
+        if ev.get("checkout") == "foreign" or ev.get("script_sha256_of") == "sanitized":
+            return False
+        if ev.get("script_sha256_origin") != "pre-run-proven":
+            return False
+        if ev.get("call_isolation") != "single-stage":
+            return False
+        script_sha = ev.get("script_sha256")
+        if not (isinstance(script_sha, str) and len(script_sha) == 64
+                and set(script_sha) <= _SHA256_CHARS):
+            return False
+        script_rel = ev.get("script_rel")
+        if not isinstance(script_rel, str):
+            raw_script = ev.get("script")
+            if not isinstance(raw_script, str) or not raw_script:
+                return False
+            if os.path.isabs(raw_script):
+                s_key, s_frame = _frame(raw_script, None, None, self.root_real)
+                script_rel = s_key if s_frame == "repo" else None
+            else:
+                script_rel = _declared_path(raw_script)
+        if not isinstance(script_rel, str) or _declared_path(script_rel) is None:
+            return False
+        if not script_rel.lower().endswith(_WRAPPER_SUFFIXES):
+            return False
+        script_args: list[str] | None = None
+        raw_sargs = ev.get("script_args")
+        if isinstance(raw_sargs, list) and all(isinstance(a, str) for a in raw_sargs):
+            script_args = raw_sargs
+        else:
+            raw_argv = ev.get("script_argv")
+            if isinstance(raw_argv, list) and raw_argv and all(isinstance(a, str) for a in raw_argv):
+                script_base = os.path.basename(script_rel)
+                if os.path.basename(raw_argv[0]) == script_base:
+                    script_args = raw_argv[1:]
+                elif (len(raw_argv) >= 2
+                      and os.path.basename(raw_argv[0]) in ("sh", "bash", "zsh")
+                      and os.path.basename(raw_argv[1]) == script_base):
+                    script_args = raw_argv[2:]
+        args_key = tuple(script_args) if script_args is not None else None
+        memo_key = (script_rel, script_sha, tool, workflow_file, step_name, args_key)
+        cached = self._wrapper_runs_memo.get(memo_key)
+        if cached is not None:
+            return cached
+        text_key = (script_rel, script_sha)
+        if text_key not in self._wrapper_text_memo:
+            self._wrapper_text_memo[text_key] = _read_verified_wrapper(
+                self.root_real, script_rel, script_sha
+            )
+        text = self._wrapper_text_memo[text_key]
+        result = (
+            _wrapper_runs_tool(text, script_rel, tool, workflow_file, step_name, script_args)
+            if text is not None
+            else False
+        )
+        self._wrapper_runs_memo[memo_key] = result
+        return result
 
     def _never_ran(self, other: dict[str, Any], journal: dict[str, Any] | None) -> bool:
         """Whether an observation's overlapping call is one the current
@@ -1439,6 +2678,13 @@ def _headline(record: str, disk: str | None, action: str | None) -> str:
     return "unknown"
 
 
+def _slim_event_ref(event: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Event reference for nested per-write/per-read summaries (omits bulky `declared_outputs`)."""
+    if event is None or "declared_outputs" not in event:
+        return event
+    return {k: v for k, v in event.items() if k != "declared_outputs"}
+
+
 def _write_summary(write: dict[str, Any], index: Index) -> dict[str, Any]:
     journal = write.get("journal") or None
     return {
@@ -1451,9 +2697,13 @@ def _write_summary(write: dict[str, Any], index: Index) -> dict[str, Any]:
         **({"candidates": write["candidates"]} if write.get("candidates") else {}),
         "incomplete": bool(write.get("incomplete")), "source": write.get("source"),
         "tool": write.get("tool"), "tool_outcome": write.get("tool_outcome"),
-        "events": [index.events.get(e, {"event_id": e}) for e in write.get("events") or []],
-        **({"declared_steps": [{**index.events.get(s["event_id"], {"event_id": s["event_id"]}),
-                                "declared_hash_origin": s["hash_origin"]}
+        "events": [_slim_event_ref(index.events.get(e, {"event_id": e}))
+                   for e in write.get("events") or []],
+        **({"via_directory": write["via_directory"]} if write.get("via_directory") else {}),
+        **({"declared_steps": [{**(_slim_event_ref(index.events.get(s["event_id"], {"event_id": s["event_id"]})) or {}),
+                                "declared_hash_origin": s["hash_origin"],
+                                **({"via_directory": s["via_directory"]}
+                                   if s.get("via_directory") else {})}
                                for s in write["declared_steps"]]}
            if write.get("declared_steps") else {}),
         "journal": journal, "order_basis": "journal" if journal else "clock",
@@ -1512,7 +2762,7 @@ def query_hash(index: Index, sha256: str, *, disk: bool = True,
     for read in sorted(readers, key=lambda r: order.get(r.get("hash_origin"), 4)):
         entry = paths.setdefault(read["path"], {"path": read["path"], "writes": [],
                                                 "readers": []})
-        entry["readers"].append({**read, "event": index.events.get(read["event_id"])})
+        entry["readers"].append({**read, "event": _slim_event_ref(index.events.get(read["event_id"]))})
     for entry in paths.values():
         if not entry["writes"]:
             entry["record"] = _no_write_record(index)
@@ -1547,19 +2797,86 @@ def query_path(index: Index, path: str, *, disk: bool = True,
     writes = index.writes_at(path)
     readers = [r for r in index.reads if r["path"] == path]
     # Outputs a step declares with no hash to place (a folder, a file
-    # changed since the run) are still named.
-    declared = [{"event": ref, "hash_status": out["hash_status"]}
-                for ref in index.events.values() if ref.get("kind") == "declared_step"
-                for out in ref.get("declared_outputs") or [] if out.get("path") == path
-                and not any(path == w["path"] and ref["event_id"] in (w.get("events") or [])
-                            for w in writes)]
+    # changed since the run) are still named, along with unverified declared
+    # directory outputs whose folder contains `path` (never through symlinks or
+    # escaping paths, and never fabricating a file-level sha256).
+    declared: list[dict[str, Any]] = []
+    exact_step_ids: set[str] = set()
+    for ref in index.events.values():
+        if ref.get("kind") != "declared_step":
+            continue
+        eid = ref["event_id"]
+        if any(path == w["path"] and eid in (w.get("events") or []) for w in writes):
+            continue
+        for out in ref.get("declared_outputs") or []:
+            if out.get("path") == path:
+                item: dict[str, Any] = {"event": _slim_event_ref(ref), "hash_status": out["hash_status"]}
+                if out.get("via_directory"):
+                    item["via_directory"] = out["via_directory"]
+                declared.append(item)
+                exact_step_ids.add(eid)
+    safe_path = _declared_path(path)
+    if safe_path is not None and index.declared_dir_outputs:
+        safe_rel, _ = io_observer.repo_relative_unfollowed(
+            os.path.join(index.root_real, safe_path), index.root_real
+        )
+        safe_ok = safe_rel is not None
+        if safe_ok:
+            try:
+                st_path = os.lstat(os.path.join(index.root_real, safe_rel))
+                if not stat.S_ISREG(st_path.st_mode):
+                    safe_ok = False
+            except FileNotFoundError:
+                pass
+            except OSError:
+                safe_ok = False
+        if safe_ok:
+            joined_step_ids = {
+                s["event_id"]
+                for w in writes
+                for s in (w.get("declared_steps") or [])
+                if isinstance(s, dict) and isinstance(s.get("event_id"), str)
+            }
+            covered_step_ids = exact_step_ids | joined_step_ids | {
+                eid for w in writes for eid in (w.get("events") or [])
+            }
+            for dir_out in index.declared_dir_outputs:
+                eid = dir_out.get("event_id")
+                out_dir = _declared_path(dir_out.get("path"))
+                if not isinstance(eid, str) or eid in covered_step_ids or out_dir is None:
+                    continue
+                if not _strict_child_path(safe_path, out_dir):
+                    continue
+                dir_rel, _ = io_observer.repo_relative_unfollowed(
+                    os.path.join(index.root_real, out_dir), index.root_real
+                )
+                if dir_rel is None:
+                    continue
+                try:
+                    st_dir = os.lstat(os.path.join(index.root_real, dir_rel))
+                    if not stat.S_ISDIR(st_dir.st_mode):
+                        continue
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    continue
+                ref = index.events.get(eid)
+                if ref is None:
+                    continue
+                declared.append({
+                    "event": _slim_event_ref(ref),
+                    "hash_status": "directory",
+                    "matched_directory": out_dir,
+                })
+                covered_step_ids.add(eid)
     history = [{**_write_summary(w, index), **index.write_status(w, disk=disk,
                                                                  max_bytes=max_bytes)}
                for w in writes]
     result: dict[str, Any] = {
         "schema": QUERY_SCHEMA, "selector": {"path": selector},
         "found": bool(writes or readers or declared), "writes": history,
-        "readers": [{**r, "event": index.events.get(r["event_id"])} for r in readers],
+        "readers": [{**r, "event": _slim_event_ref(index.events.get(r["event_id"]))}
+                    for r in readers],
         **({"declared_outputs": declared} if declared else {}),
         "coverage": _coverage(index),
     }
@@ -1642,7 +2959,8 @@ def _write_lines(write: dict[str, Any], indent: str) -> None:
     for event in write.get("declared_steps") or []:
         label = _step_label(event)
         if label:
-            print(f"{indent}declared by {label} [{event.get('declared_hash_origin')}]")
+            via = f" via {event['via_directory']}" if event.get("via_directory") else ""
+            print(f"{indent}declared by {label} [{event.get('declared_hash_origin')}]{via}")
 
 
 def _print_text(result: dict[str, Any]) -> None:
@@ -1673,7 +2991,8 @@ def _print_text(result: dict[str, Any]) -> None:
         print(f"  read by {read['event_id']} [{read.get('hash_origin')}]"
               f" {_step_label(read.get('event')) or ''}".rstrip())
     for item in result.get("declared_outputs", []):
-        print(f"  declared by {_step_label(item.get('event'))} [{item.get('hash_status')}]")
+        where = f" (in {item['matched_directory']})" if item.get("matched_directory") else ""
+        print(f"  declared by {_step_label(item.get('event'))} [{item.get('hash_status')}]{where}")
     gaps = result.get("coverage", {}).get("gaps") or {}
     if gaps:
         print("  gaps in the record: " + ", ".join(f"{k}={v}" for k, v in sorted(gaps.items())))

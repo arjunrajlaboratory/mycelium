@@ -1145,6 +1145,434 @@ echo "TEST 26: Edits between Stops still count toward the .living/ block cap"
 }
 
 # ─────────────────────────────────────────────────────────────────
+# TEST 27: LINEAGE GAP counts distinct affected calls, not per-script skip rows
+# ─────────────────────────────────────────────────────────────────
+echo ""
+echo "TEST 27: LINEAGE GAP counts distinct calls when one call emits multiple skip records"
+{
+  REPO=$(make_repo)
+  mkdir -p "$REPO/.living"
+  init_log_registry "$REPO"
+  LOG_PATH="$REPO/.living/log/2026-12-12-001-test.md"
+  mkdir -p "$(dirname "$LOG_PATH")"
+  NOW=$(date +%s)
+  RECENT_ISO=$(date -r "$NOW" '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null \
+               || date -d "@$NOW" '+%Y-%m-%dT%H:%M:%S%z')
+  cat > "$LOG_PATH" <<LOG_EOF
+---
+session_id: 2026-12-12-001
+project: test
+branch: main
+started: ${RECENT_ISO}
+ended:
+duration_minutes:
+files_changed:
+---
+
+## Session Log
+LOG_EOF
+  echo "$NOW" > "$REPO/.mycelium/session-start-ts.tmp"
+  printf '%s\n%s\n' "$LOG_PATH" "$NOW" > "$REPO/.mycelium/active-session-log.tmp"
+  echo "src/foo.py" > "$REPO/.mycelium/mycelium-session-activity.tmp"
+  touch "$REPO/.living/learnings.md"
+  python3 "$HERE/../scripts/session_file_changes.py" snapshot \
+    --repo-root "$REPO" \
+    --output "$REPO/.mycelium/living-reminder-baseline.json"
+  echo "$NOW" > "$REPO/.mycelium/mycelium-reminded.tmp"
+  printf '\nSkip accounting test recorded.\n' >> "$REPO/.living/learnings.md"
+
+  # 3 skip records from 2 distinct Bash calls (+ 1 duplicate skip_id)
+  cat > "$REPO/.mycelium/mycelium-data-events.tmp" <<'SKIP_EOF'
+{"ts": "2026-12-12T15:01:00Z", "kind": "skip", "skip_id": "s1", "skip_reason": "script-unreadable", "host": "codex", "host_session_id": "hs1", "observation_id": "codex:call-1", "detail": "a.py"}
+{"ts": "2026-12-12T15:01:00Z", "kind": "skip", "skip_id": "s2", "skip_reason": "script-unreadable", "host": "codex", "host_session_id": "hs1", "observation_id": "codex:call-1", "detail": "b.py"}
+{"ts": "2026-12-12T15:01:00Z", "kind": "skip", "skip_id": "s2", "skip_reason": "script-unreadable", "host": "codex", "host_session_id": "hs1", "observation_id": "codex:call-1", "detail": "b.py"}
+{"ts": "2026-12-12T15:02:00Z", "kind": "skip", "skip_id": "s3", "skip_reason": "extractor-failed", "host": "codex", "host_session_id": "hs1", "observation_id": "codex:call-2", "detail": "exit 1"}
+SKIP_EOF
+
+  run_hook "$REPO"
+
+  if [ "$HOOK_EXIT" -eq 0 ] \
+    && echo "$HOOK_OUTPUT" | grep -q 'LINEAGE GAP: 2 data command(s) (3 skip record(s))' \
+    && echo "$HOOK_OUTPUT" | grep -q 'extractor-failed x1, script-unreadable x2'; then
+    pass "Stop reports 2 distinct affected calls (3 skip records), not 3 data commands"
+  else
+    fail "Expected 'LINEAGE GAP: 2 data command(s) (3 skip record(s))'" \
+      "exit=$HOOK_EXIT output='$(echo "$HOOK_OUTPUT" | head -c 400)'"
+  fi
+  rm -rf "$REPO"
+}
+
+# ─────────────────────────────────────────────────────────────────
+# TEST 28: ended:, duration_minutes:, footer, and registry use one clock sample
+# ─────────────────────────────────────────────────────────────────
+echo ""
+echo "TEST 28: ended:, duration_minutes:, footer, and registry agree across a minute boundary"
+{
+  REPO=$(make_repo)
+  mkdir -p "$REPO/.living"
+  init_log_registry "$REPO"
+  LOG_PATH="$REPO/.living/log/2026-12-12-002-test.md"
+  mkdir -p "$(dirname "$LOG_PATH")"
+
+  # Do repo + snapshot setup BEFORE computing START_EPOCH so line 1389 runs
+  # while elapsed < 60s, and a 4.5s delay in session_file_changes.py pushes
+  # ended: past the 60s boundary. Sampling NOW_TS before the delay writes
+  # ended - started >= 60s alongside duration_minutes: 0.
+  touch "$REPO/.living/learnings.md"
+  python3 "$HERE/../scripts/session_file_changes.py" snapshot \
+    --repo-root "$REPO" \
+    --output "$REPO/.mycelium/living-reminder-baseline.json"
+  printf '\nClock consistency test recorded.\n' >> "$REPO/.living/learnings.md"
+
+  SLOW_HELPER="$REPO/.slow_session_changes.py"
+  cat > "$SLOW_HELPER" <<PY_EOF
+import subprocess, sys, time
+if len(sys.argv) > 1 and sys.argv[1] == "collect":
+    time.sleep(4.5)
+raise SystemExit(subprocess.call([sys.executable, "$HERE/../scripts/session_file_changes.py", *sys.argv[1:]]))
+PY_EOF
+
+  START_EPOCH=$(( $(date +%s) - 57 ))
+  START_ISO=$(date -r "$START_EPOCH" '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null \
+              || date -d "@$START_EPOCH" '+%Y-%m-%dT%H:%M:%S%z')
+  cat > "$LOG_PATH" <<LOG_EOF
+---
+session_id: 2026-12-12-002
+project: test
+branch: main
+started: ${START_ISO}
+ended:
+duration_minutes:
+files_changed:
+---
+
+## Session Log
+LOG_EOF
+  echo "$START_EPOCH" > "$REPO/.mycelium/session-start-ts.tmp"
+  printf '%s\n%s\n' "$LOG_PATH" "$START_EPOCH" > "$REPO/.mycelium/active-session-log.tmp"
+  echo "src/foo.py" > "$REPO/.mycelium/mycelium-session-activity.tmp"
+  echo "$START_EPOCH" > "$REPO/.mycelium/mycelium-reminded.tmp"
+
+  HOOK_OUTPUT=$(MYCELIUM_SESSION_CHANGES_HELPER="$SLOW_HELPER" \
+    bash "$HOOK_PATH" <<< "{\"cwd\": \"$REPO\", \"stop_hook_active\": false}" 2>&1)
+  HOOK_EXIT=$?
+
+  ENDED_VAL=$(grep '^ended:' "$LOG_PATH" 2>/dev/null | sed 's/^ended:[[:space:]]*//')
+  DUR_VAL=$(grep '^duration_minutes:' "$LOG_PATH" 2>/dev/null | awk '{print $2}')
+  ENDED_EPOCH=$(date -j -f "%Y-%m-%dT%H:%M:%S%z" "$ENDED_VAL" +%s 2>/dev/null \
+                || date -d "$ENDED_VAL" +%s 2>/dev/null || echo "")
+  EXPECTED_DUR=$(( (ENDED_EPOCH - START_EPOCH) / 60 ))
+  ENDED_HHMM=$(printf '%s' "$ENDED_VAL" | sed -E 's/^.*T([0-9]{2}:[0-9]{2}):.*$/\1/')
+
+  if [ "$HOOK_EXIT" -eq 0 ] \
+    && [ -n "$ENDED_EPOCH" ] \
+    && [ "$EXPECTED_DUR" -ge 1 ] \
+    && [ "$DUR_VAL" = "$EXPECTED_DUR" ] \
+    && grep -q "^### ${ENDED_HHMM} — Session ended (${EXPECTED_DUR}m," "$LOG_PATH" \
+    && grep -q "| 2026-12-12-002 | test | main | ${EXPECTED_DUR}m |" "$REPO/.living/log/LOG_REGISTRY.md"; then
+    pass "ended: ($ENDED_VAL), duration_minutes: ($DUR_VAL), footer, and registry all agree (${EXPECTED_DUR}m)"
+  else
+    fail "Clock fields disagreed across Stop finalization" \
+      "exit=$HOOK_EXIT started=$START_ISO ended=$ENDED_VAL dur=$DUR_VAL expected=$EXPECTED_DUR hhmm=$ENDED_HHMM"
+  fi
+  rm -rf "$REPO"
+}
+
+# ─────────────────────────────────────────────────────────────────
+# TEST 29: handoff-finalization-pending.tmp pinned retry & corrupt-sentinel healing
+# ─────────────────────────────────────────────────────────────────
+echo ""
+echo "TEST 29: Pinned retry timestamp is reused consistently; corrupt sentinel is healed from one clock"
+{
+  # Part A: valid pinned sentinel from 3 minutes after start (10 minutes ago)
+  REPO=$(make_repo)
+  mkdir -p "$REPO/.living"
+  init_log_registry "$REPO"
+  LOG_PATH="$REPO/.living/log/2026-12-12-003-test.md"
+  mkdir -p "$(dirname "$LOG_PATH")"
+  NOW=$(date +%s)
+  START_EPOCH=$(( NOW - 600 ))
+  PINNED_EPOCH=$(( START_EPOCH + 185 ))
+  START_ISO=$(date -r "$START_EPOCH" '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null \
+              || date -d "@$START_EPOCH" '+%Y-%m-%dT%H:%M:%S%z')
+  PINNED_ISO=$(date -r "$PINNED_EPOCH" '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null \
+               || date -d "@$PINNED_EPOCH" '+%Y-%m-%dT%H:%M:%S%z')
+  PINNED_HHMM="${PINNED_ISO:11:5}"
+  PINNED_DATE="${PINNED_ISO%%T*}"
+  cat > "$LOG_PATH" <<LOG_EOF
+---
+session_id: 2026-12-12-003
+project: test
+branch: main
+started: ${START_ISO}
+ended:
+duration_minutes:
+files_changed:
+---
+
+## Session Log
+LOG_EOF
+  echo "$START_EPOCH" > "$REPO/.mycelium/session-start-ts.tmp"
+  printf '%s\n%s\n' "$LOG_PATH" "$START_EPOCH" > "$REPO/.mycelium/active-session-log.tmp"
+  printf '%s\n%s\n' "$PINNED_ISO" "$PINNED_HHMM" > "$REPO/.mycelium/handoff-finalization-pending.tmp"
+  echo "src/foo.py" > "$REPO/.mycelium/mycelium-session-activity.tmp"
+  touch "$REPO/.living/learnings.md"
+  python3 "$HERE/../scripts/session_file_changes.py" snapshot \
+    --repo-root "$REPO" \
+    --output "$REPO/.mycelium/living-reminder-baseline.json"
+  echo "$START_EPOCH" > "$REPO/.mycelium/mycelium-reminded.tmp"
+  printf '\nPinned retry test.\n' >> "$REPO/.living/learnings.md"
+
+  run_hook "$REPO"
+
+  PART_A_OK=false
+  if [ "$HOOK_EXIT" -eq 0 ] \
+    && grep -q "^ended: ${PINNED_ISO}$" "$LOG_PATH" \
+    && grep -q '^duration_minutes: 3$' "$LOG_PATH" \
+    && grep -q "^### ${PINNED_HHMM} — Session ended (3m," "$LOG_PATH" \
+    && grep -q "| ${PINNED_DATE} | 2026-12-12-003 | test | main | 3m |" "$REPO/.living/log/LOG_REGISTRY.md"; then
+    PART_A_OK=true
+  fi
+  rm -rf "$REPO"
+
+  # Part B: corrupt regex-matching sentinel (impossible date/time) must NOT
+  # leak into ended: or disagree with LOG_REGISTRY.md
+  REPO=$(make_repo)
+  mkdir -p "$REPO/.living"
+  init_log_registry "$REPO"
+  LOG_PATH="$REPO/.living/log/2026-12-12-004-test.md"
+  mkdir -p "$(dirname "$LOG_PATH")"
+  NOW=$(date +%s)
+  START_ISO=$(date -r "$NOW" '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null \
+              || date -d "@$NOW" '+%Y-%m-%dT%H:%M:%S%z')
+  cat > "$LOG_PATH" <<LOG_EOF
+---
+session_id: 2026-12-12-004
+project: test
+branch: main
+started: ${START_ISO}
+ended:
+duration_minutes:
+files_changed:
+---
+
+## Session Log
+LOG_EOF
+  echo "$NOW" > "$REPO/.mycelium/session-start-ts.tmp"
+  printf '%s\n%s\n' "$LOG_PATH" "$NOW" > "$REPO/.mycelium/active-session-log.tmp"
+  printf '2026-02-31T25:99:99+0000\n25:99\n' > "$REPO/.mycelium/handoff-finalization-pending.tmp"
+  echo "src/foo.py" > "$REPO/.mycelium/mycelium-session-activity.tmp"
+  touch "$REPO/.living/learnings.md"
+  python3 "$HERE/../scripts/session_file_changes.py" snapshot \
+    --repo-root "$REPO" \
+    --output "$REPO/.mycelium/living-reminder-baseline.json"
+  echo "$NOW" > "$REPO/.mycelium/mycelium-reminded.tmp"
+  printf '\nCorrupt sentinel healing test.\n' >> "$REPO/.living/learnings.md"
+
+  run_hook "$REPO"
+
+  ENDED_B=$(grep '^ended:' "$LOG_PATH" 2>/dev/null | sed 's/^ended:[[:space:]]*//')
+  HHMM_B="${ENDED_B:11:5}"
+  DATE_B="${ENDED_B%%T*}"
+  PART_B_OK=false
+  if [ "$HOOK_EXIT" -eq 0 ] \
+    && [ "$ENDED_B" != "2026-02-31T25:99:99+0000" ] \
+    && grep -q "^### ${HHMM_B} — Session ended (" "$LOG_PATH" \
+    && grep -q "| ${DATE_B} | 2026-12-12-004 |" "$REPO/.living/log/LOG_REGISTRY.md"; then
+    PART_B_OK=true
+  fi
+  rm -rf "$REPO"
+
+  if [[ "$PART_A_OK" == true && "$PART_B_OK" == true ]]; then
+    pass "Valid pinned retry sentinel reused consistently; corrupt sentinel healed cleanly"
+  else
+    fail "Pinned retry / corrupt sentinel handling failed" \
+      "part_a=$PART_A_OK part_b=$PART_B_OK ended_b=$ENDED_B"
+  fi
+}
+
+# ─────────────────────────────────────────────────────────────────
+# TEST 30: BSD-normalized impossible calendar dates & invalid offsets rejected
+# ─────────────────────────────────────────────────────────────────
+echo ""
+echo "TEST 30: Impossible calendar date (2026-02-31) and invalid offset (+2500) in retry sentinel are rejected and healed"
+{
+  ALL_OK=true
+  BAD_DETAILS=""
+  for BAD_STAMP in "2026-02-31T11:00:00+0000" "2026-03-03T11:00:00+2500"; do
+    REPO=$(make_repo)
+    mkdir -p "$REPO/.living"
+    init_log_registry "$REPO"
+    LOG_PATH="$REPO/.living/log/2026-03-03-001-test.md"
+    mkdir -p "$(dirname "$LOG_PATH")"
+    cat > "$LOG_PATH" <<'LOG_EOF'
+---
+session_id: 2026-03-03-001
+project: test
+branch: main
+started: 2026-03-03T10:57:00+0000
+ended:
+duration_minutes:
+files_changed:
+---
+
+## Session Log
+LOG_EOF
+    echo "1772535420" > "$REPO/.mycelium/session-start-ts.tmp"
+    printf '%s\n%s\n' "$LOG_PATH" "1772535420" > "$REPO/.mycelium/active-session-log.tmp"
+    printf '%s\n11:00\n' "$BAD_STAMP" > "$REPO/.mycelium/handoff-finalization-pending.tmp"
+    echo "src/foo.py" > "$REPO/.mycelium/mycelium-session-activity.tmp"
+    touch "$REPO/.living/learnings.md"
+    python3 "$HERE/../scripts/session_file_changes.py" snapshot \
+      --repo-root "$REPO" \
+      --output "$REPO/.mycelium/living-reminder-baseline.json"
+    echo "1772535420" > "$REPO/.mycelium/mycelium-reminded.tmp"
+    printf '\nCalendar validation test.\n' >> "$REPO/.living/learnings.md"
+
+    run_hook "$REPO"
+
+    ENDED_VAL=$(grep '^ended:' "$LOG_PATH" 2>/dev/null | sed 's/^ended:[[:space:]]*//')
+    HHMM_VAL="${ENDED_VAL:11:5}"
+    DATE_VAL="${ENDED_VAL%%T*}"
+    if [ "$HOOK_EXIT" -ne 0 ] \
+      || [ -z "$ENDED_VAL" ] \
+      || [ "$ENDED_VAL" = "$BAD_STAMP" ] \
+      || ! grep -q "^### ${HHMM_VAL} — Session ended (" "$LOG_PATH" \
+      || ! grep -q "| ${DATE_VAL} | 2026-03-03-001 |" "$REPO/.living/log/LOG_REGISTRY.md"; then
+      ALL_OK=false
+      BAD_DETAILS="${BAD_DETAILS} [${BAD_STAMP} -> exit=${HOOK_EXIT} ended=${ENDED_VAL}]"
+    fi
+    rm -rf "$REPO"
+  done
+
+  if [[ "$ALL_OK" == true ]]; then
+    pass "Impossible calendar date (2026-02-31) and invalid offset (+2500) rejected and healed cleanly"
+  else
+    fail "Impossible calendar date / invalid offset leaked into finalized log" "$BAD_DETAILS"
+  fi
+}
+
+# ─────────────────────────────────────────────────────────────────
+# TEST 31: Symlinked retry sentinel explicitly blocks Stop (legacy & scoped)
+# ─────────────────────────────────────────────────────────────────
+echo ""
+echo "TEST 31: Symlinked handoff-finalization-pending.tmp produces explicit Stop block (legacy & scoped)"
+{
+  # Part A: legacy (unscoped) session with symlinked retry sentinel
+  REPO=$(make_repo)
+  mkdir -p "$REPO/.living"
+  init_log_registry "$REPO"
+  LOG_PATH="$REPO/.living/log/2026-12-12-005-test.md"
+  mkdir -p "$(dirname "$LOG_PATH")"
+  NOW=$(date +%s)
+  START_ISO=$(date -r "$NOW" '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null \
+              || date -d "@$NOW" '+%Y-%m-%dT%H:%M:%S%z')
+  cat > "$LOG_PATH" <<LOG_EOF
+---
+session_id: 2026-12-12-005
+project: test
+branch: main
+started: ${START_ISO}
+ended:
+duration_minutes:
+files_changed:
+---
+
+## Session Log
+LOG_EOF
+  echo "$NOW" > "$REPO/.mycelium/session-start-ts.tmp"
+  printf '%s\n%s\n' "$LOG_PATH" "$NOW" > "$REPO/.mycelium/active-session-log.tmp"
+  echo "src/foo.py" > "$REPO/.mycelium/mycelium-session-activity.tmp"
+  touch "$REPO/.living/learnings.md"
+  python3 "$HERE/../scripts/session_file_changes.py" snapshot \
+    --repo-root "$REPO" \
+    --output "$REPO/.mycelium/living-reminder-baseline.json"
+  echo "$NOW" > "$REPO/.mycelium/mycelium-reminded.tmp"
+  printf '\nSymlink sentinel legacy test.\n' >> "$REPO/.living/learnings.md"
+  printf '%s\n%s\n' "$START_ISO" "${START_ISO:11:5}" > "$REPO/.mycelium/real-pending.tmp"
+  ln -s "$REPO/.mycelium/real-pending.tmp" "$REPO/.mycelium/handoff-finalization-pending.tmp"
+
+  run_hook "$REPO"
+  LEGACY_OK=false
+  if [ "$HOOK_EXIT" -eq 0 ] \
+    && echo "$HOOK_OUTPUT" | grep -q '"decision"' \
+    && echo "$HOOK_OUTPUT" | grep -q '"block"' \
+    && echo "$HOOK_OUTPUT" | grep -q 'STOP BLOCKED' \
+    && [ -f "$REPO/.mycelium/active-session-log.tmp" ]; then
+    LEGACY_OK=true
+  fi
+  LEGACY_OUT="$HOOK_OUTPUT"
+  rm -rf "$REPO"
+
+  # Part B: scoped (session_id) session with symlinked retry sentinel
+  REPO=$(make_repo)
+  mkdir -p "$REPO/.living"
+  init_log_registry "$REPO"
+  LOG_PATH="$REPO/.living/log/2026-12-12-006-test.md"
+  mkdir -p "$(dirname "$LOG_PATH")"
+  SCOPED_DIR="$REPO/.mycelium/run/claude/sess-symlink-1"
+  mkdir -p "$SCOPED_DIR"
+  cat > "$LOG_PATH" <<LOG_EOF
+---
+session_id: 2026-12-12-006
+project: test
+branch: main
+started: ${START_ISO}
+ended:
+duration_minutes:
+files_changed:
+---
+
+## Session Log
+LOG_EOF
+  echo "$NOW" > "$SCOPED_DIR/session-start-ts.tmp"
+  printf '%s\n%s\nowner-id-v1\n' "$LOG_PATH" "$NOW" > "$SCOPED_DIR/active-session-log.tmp"
+  printf '%s\n' "sess-symlink-1" > "$SCOPED_DIR/active-session-owner-id.tmp"
+  echo "src/foo.py" > "$SCOPED_DIR/mycelium-session-activity.tmp"
+  touch "$REPO/.living/learnings.md"
+  python3 "$HERE/../scripts/session_file_changes.py" snapshot \
+    --repo-root "$REPO" \
+    --output "$SCOPED_DIR/living-reminder-baseline.json"
+  echo "$NOW" > "$SCOPED_DIR/mycelium-reminded.tmp"
+  printf '\nSymlink sentinel scoped test.\n' >> "$REPO/.living/learnings.md"
+  printf '%s\n%s\n' "$START_ISO" "${START_ISO:11:5}" > "$SCOPED_DIR/real-pending.tmp"
+  ln -s "$SCOPED_DIR/real-pending.tmp" "$SCOPED_DIR/handoff-finalization-pending.tmp"
+
+  HOOK_OUTPUT=$(bash "$HOOK_PATH" <<< "{\"cwd\": \"$REPO\", \"session_id\": \"sess-symlink-1\", \"stop_hook_active\": false}" 2>&1)
+  HOOK_EXIT=$?
+  SCOPED_OK=false
+  if [ "$HOOK_EXIT" -eq 0 ] \
+    && echo "$HOOK_OUTPUT" | grep -q '"decision"' \
+    && echo "$HOOK_OUTPUT" | grep -q '"block"' \
+    && echo "$HOOK_OUTPUT" | grep -q 'STOP BLOCKED' \
+    && [ -f "$SCOPED_DIR/active-session-log.tmp" ]; then
+    SCOPED_OK=true
+  fi
+  SCOPED_OUT="$HOOK_OUTPUT"
+  rm -rf "$REPO"
+
+  # Part C: absent .mycelium/ with a scoped session_id still exits 0 silently
+  REPO=$(make_repo)
+  mkdir -p "$REPO/.living"
+  rm -rf "$REPO/.mycelium"
+  HOOK_OUTPUT=$(bash "$HOOK_PATH" <<< "{\"cwd\": \"$REPO\", \"session_id\": \"sess-absent-1\", \"stop_hook_active\": false}" 2>&1)
+  HOOK_EXIT=$?
+  ABSENT_OK=false
+  if [ "$HOOK_EXIT" -eq 0 ] && [ -z "$HOOK_OUTPUT" ]; then
+    ABSENT_OK=true
+  fi
+  ABSENT_OUT="$HOOK_OUTPUT"
+  rm -rf "$REPO"
+
+  if [[ "$LEGACY_OK" == true && "$SCOPED_OK" == true && "$ABSENT_OK" == true ]]; then
+    pass "Symlinked retry sentinel blocks explicitly in legacy and scoped sessions; absent state still exits silently"
+  else
+    fail "Symlinked retry sentinel handling failed" \
+      "legacy=$LEGACY_OK('$LEGACY_OUT') scoped=$SCOPED_OK('$SCOPED_OUT') absent=$ABSENT_OK('$ABSENT_OUT')"
+  fi
+}
+
+# ─────────────────────────────────────────────────────────────────
 # Summary
 # ─────────────────────────────────────────────────────────────────
 echo ""

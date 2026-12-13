@@ -25,6 +25,13 @@ something new and durable, add it here in the same PR.
 - macOS ships bash 3.2 as `/bin/bash`. To force the hook suites onto it, put a
   directory containing `bash -> /bin/bash` first on `PATH`. Hook code must work
   on both 3.2 and current bash (regression pattern 43).
+- macOS GUI hosts (Codex Desktop, etc.) launch hooks under launchd's minimal
+  `PATH`, where bare `python3` resolves to Apple's `/usr/bin/python3` (3.9.6).
+  Shipped hook helpers must therefore stay Python 3.9-safe at runtime (no
+  unguarded 3.10+ AST/stdlib calls such as `ast.Match*`, `zip(..., strict=True)`,
+  `os.path.realpath(..., strict=True)`, or runtime-evaluated `X | Y` unions).
+  Run `skills/core/scripts/test_python_floor.py` and smoke-test extractor changes
+  directly under `/usr/bin/python3`.
 - macOS has no `timeout` binary. To bound a child in hook code, run it in its
   own process group: `set -m` around a backgrounded leader subshell, inside a
   subshell function so job control does not leak. The leader runs a pipeline
@@ -135,6 +142,27 @@ something new and durable, add it here in the same PR.
   alias of a path need a volume that folds them (the macOS default does; CI's
   Ubuntu job does not), so they skip elsewhere and run in the macOS
   `-m platform` job.
+- A test that depends on bytecode caches sets its own bytecode environment.
+  `PYTHONDONTWRITEBYTECODE` (some agent shells export it) and
+  `PYTHONPYCACHEPREFIX` (the release gate sets it) change where Python reads
+  and writes `.pyc` files, and `PYTHONOPTIMIZE` renames them `.opt-N.pyc`.
+  A test that seeds a stale `.pyc` clears all three with `monkeypatch.delenv`
+  and in any seeding subprocess's env. A `-I` launcher ignores the env and
+  reads the `__pycache__` beside the source, while `py_compile` in the test
+  process follows `sys.pycache_prefix`, which Python reads from the
+  environment only at interpreter start, so `monkeypatch` does not change it.
+  Under `SOURCE_DATE_EPOCH`, `py_compile` writes checked-hash `.pyc` files
+  that an edit invalidates, so pass `invalidation_mode=TIMESTAMP` (see
+  `_compile_stale_pyc_beside` in `test_claim_check_runner.py`). Recent
+  pytest (9.2 checked) writes checked-hash rewrite caches, so a same-size,
+  same-mtime edit is never served stale: a test of the rewrite guard forges
+  a cache pytest accepts and proves it with an unguarded control. A test
+  that asserts no `__pycache__` is written pins `sys.pycache_prefix = None`
+  too, or a prefix lets it pass without testing anything. Run such tests
+  once with each variable set.
+  The claim-check runner passes an inherited prefix through to checks on
+  purpose: its no-pyc guard compiles in-repo source and never reads a
+  cache, and `run_claim_checks` sets `PYTHONDONTWRITEBYTECODE=1` itself.
 - To test Stop with Git path bytes that APFS cannot create, stage the raw
   path with `git update-index -z --index-info` and commit it after
   SessionStart. Run Stop in a UTF-8 locale. The commit supplies the path
@@ -492,7 +520,9 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
 - **The `agy` CLI is its own host, not an App stand-in.** It has its own
   profile (`--profile cli`, host `antigravity-cli`, data root
   `~/.gemini/antigravity-cli`). A CLI audit certifies the CLI only; it never
-  replaces an App audit. `agy -p` never prompts, so it cannot test approvals.
+  replaces an App audit. `agy -p` never prompts, so it cannot test the App's
+  approval UI; it can test `agy`'s own permission engine against Mycelium's
+  hook (the approval A/B in the CLI's section below).
 
 ### Antigravity CLI (`agy`)
 
@@ -505,11 +535,13 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
   next call's PreToolUse. An agent can run
   the check end to end, with no one at a window. Run a candidate and its base
   commit as an A/B pair. Drive a second turn with `--conversation <cid> -p
-  ...`, taking the ID from the first run's `init` event. Run the App once per
-  release, or after an App update, and for anything `agy -p` cannot show,
-  such as approvals, permission modes, and the App's UI. A change to the
+  ...`, taking the ID from the first run's `init` event. Run the App after an
+  App update, when the Antigravity PreToolUse hook changes (the release process
+  then calls for App evidence, not a waiver), and for anything `agy -p` cannot show:
+  the App's approval UI (Request Review dialogs, "Always Allow" grants), its
+  permission-mode settings, and the rest of its UI. A change to the
   PreToolUse handler still needs the App approval check that the review
-  checklist requires before it ships.
+  checklist requires before it ships; run the headless approval A/B first.
 
 - **Edits credited by Stop recovery arrive after every command of the turn.**
   On `agy` an edit's activity often reaches Mycelium only at Stop, so lifecycle
@@ -549,7 +581,31 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
 - **Print mode refuses silently.** A tool call needing approval is
   soft-denied, and the run still exits 0. Read the `stream-json` events
   (`step_update` carries each step's tool, arguments and state) before
-  blaming dispatch.
+  blaming dispatch. Which calls need approval depends on the mode: in the
+  default `auto` mode commands run; under `--mode accept-edits` edits run and
+  a command is auto-denied, with a notice on stderr and `denied_actions` in
+  the final `result`, and the turn ends there, before Stop. The `init`
+  event's `permission_mode` reads `request-review` in every mode; the log's
+  `Print mode: applying agent mode <mode>` names the real one.
+- **Headless approval A/B.** The "Approvals" section of
+  `skills/lifecycle-audit/references/antigravity-cli.md` runs one prompt (a
+  new file, an edit, an unapproved `touch`) under `accept-edits` and `auto`,
+  each with the candidate installed and with a hook-less workspace plugin
+  named `mycelium` in its place. The shadow is needed because a global
+  `~/.gemini/config/plugins/mycelium` would otherwise run in the control.
+  Outcomes must match pairwise, and so must the submitted calls: a pair
+  whose agent rewrote a probe is inconclusive. Mycelium's PreToolUse fires
+  before `agy`'s permission check (the denied command has a `pre` record and
+  no `post`), so the run shows that its `allow` grants nothing. Count only
+  real `pre` records: the observer writes a synthetic one with
+  `start_unknown` when a call reaches Post without a Pre. It covers `agy`'s permission
+  engine, not the App's approval UI. Judge a denial by `denied_actions`, the
+  stderr notice and the missing side effect: on 1.5.30 a denied step's last
+  `step_update` once said `DONE` (the store said cancelled) in the control.
+  Rules for allowing commands live in `~/.gemini/antigravity-cli/settings.json`,
+  the user's own file: never edit it for an audit. `agy --settings` takes
+  settings for one session, never saved; an allow-rule arm with it needs the
+  maintainer's OK.
 - **Hook failures are in the run's log**, not the stream:
   `~/.gemini/antigravity-cli/cli.log` for the latest run, kept as
   `~/.gemini/antigravity-cli/log/cli-<timestamp>.log`. Look for
@@ -964,17 +1020,19 @@ Follow `docs/release-process.md`. Lessons from past releases:
   checkout. Delete any `.pytest_cache` left by earlier test runs in that clone.
   The gate is fail-fast and a flake costs a full rerun: check machine load
   (`uptime`) before starting, since subprocess timeouts under heavy load have
-  failed it. The claim-check runner's stale-`.pyc` tests need Python's
-  ordinary bytecode behaviour: they fail under `PYTHONDONTWRITEBYTECODE`
-  (which some agent shells export) and under `PYTHONPYCACHEPREFIX` (which
-  the gate sets for its other steps). The gate runs its pytest steps with
-  neither; run the tests by hand with both unset too. The bytecode those
-  steps leave in the candidate is gitignored `__pycache__/`, which the
+  failed it. The gate runs its pytest steps without `PYTHONPYCACHEPREFIX`
+  (which it sets for its other steps) or `PYTHONDONTWRITEBYTECODE` (which
+  some agent shells export). The tests no longer depend on that (see §1),
+  but it keeps the suite running the way a developer runs it. The bytecode
+  those steps leave in the candidate is gitignored `__pycache__/`, which the
   clean-tree check does not count.
 - **Antigravity is a release host.** The gate needs a headless `agy`
-  lifecycle audit, which the releasing agent runs itself, and an Antigravity
-  App audit, which the maintainer drives once per release (or a recorded
-  `--waive-antigravity-app-audit` reason). It also validates the Marketplace
+  lifecycle audit with its approval A/B, which the releasing agent runs
+  itself, and an Antigravity App audit, which the maintainer drives when the
+  App updates or the Antigravity PreToolUse hook changes. Otherwise record
+  `--waive-antigravity-app-audit` with a reason naming the App version last
+  audited. 0.12.0 waived the App because App 2.39.0's approval behaviour
+  looked unreliable; the agy A/B now carries the per-release approval check. It also validates the Marketplace
   bundle with `agy plugin validate --strict`, so `agy` must be installed.
   Update it with `agy update` before the audit and record `agy --version`.
 - **Tag explicitly by SHA**, annotated, from the clean clone:

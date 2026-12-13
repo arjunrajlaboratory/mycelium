@@ -523,17 +523,23 @@ def _is_managed_utility_path(resolved: Path) -> bool:
     return False
 
 
-# `P=$(cat .mycelium/plugin-root)`, optionally with a literal subdirectory
-# after it (`S="$(cat .mycelium/plugin-root)/skills/core/scripts"`), or a
-# literal absolute path.
-_ROOT_ASSIGNMENT_RX = re.compile(
-    r"""(?:^|[;&|\n(]|&&|\|\|)\s*([A-Za-z_][A-Za-z0-9_]*)="""
+# Same-command variable assignments used to resolve Mycelium's own helpers
+# (`P=$(cat .mycelium/plugin-root); S="$P/skills/core/scripts"; python3 "$S/..."`,
+# double-quoted literals, or bounded multi-hop chains up to `_MAX_ROOT_VAR_HOPS`).
+_MAX_ROOT_VAR_HOPS = 4
+_ROOT_ASSIGNMENT_AT_RX = re.compile(
+    r"""(?:export[ \t]+)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)="""
     # The pointer may be read from a parent of the working directory
     # (`$(cat ../../.mycelium/plugin-root)` from inside an analysis folder).
-    r"""(?:"\$\(cat (?P<up_q>(?:\.\./)*)\.mycelium/plugin-root\)(?P<suffix_q>/[A-Za-z0-9_./-]*)?\""""
-    r"""(?P<suffix_after>/[A-Za-z0-9_./-]*)?"""
-    r"""|\$\(cat (?P<up>(?:\.\./)*)\.mycelium/plugin-root\)(?P<suffix>/[A-Za-z0-9_./-]*)?"""
-    r"""|'?(?P<literal>/[^\s;&|$'"`]+)'?)(?=[\s;&|]|$)"""
+    r"""(?:"""
+    r""""\$\((?P<reader_q>cat|sed[ \t]+-n[ \t]+[']?1p[']?)[ \t]+(?P<up_q>(?:\.\./)*)\.mycelium/plugin-root\)(?P<suffix_q>/[A-Za-z0-9_./-]*)?"(?P<suffix_after>/[A-Za-z0-9_./-]*)?"""
+    r"""|\$\((?P<reader>cat|sed[ \t]+-n[ \t]+['"]?1p['"]?)[ \t]+(?P<up>(?:\.\./)*)\.mycelium/plugin-root\)(?P<suffix>/[A-Za-z0-9_./-]*)?"""
+    r"""|"\$(?:\{(?P<ref_qb>[A-Za-z_][A-Za-z0-9_]*)\}|(?P<ref_qn>[A-Za-z_][A-Za-z0-9_]*))(?P<ref_suffix_q>/[A-Za-z0-9_./-]*)?"(?P<ref_suffix_after>/[A-Za-z0-9_./-]*)?"""
+    r"""|\$(?:\{(?P<ref_b>[A-Za-z_][A-Za-z0-9_]*)\}|(?P<ref_n>[A-Za-z_][A-Za-z0-9_]*))(?P<ref_suffix>/[A-Za-z0-9_./-]*)?"""
+    r"""|'(?P<literal_sq>/[^\n'\x00]+)'"""
+    r"""|"(?P<literal_dq>/[^\n"$`\\\x00]+)" """.rstrip() +
+    r"""|(?P<literal>/[^\s;&|$'"`\\<>()\x00]+)"""
+    r""")"""
 )
 
 
@@ -724,6 +730,16 @@ _SCRIPT_VARIABLE_WORD = (
     r"(?P<rest>/[A-Za-z0-9_./+@%,:=-]*)?)"
     r"(?=$|[\s;&|)<>])"
 )
+_SHELL_RUNNER_VAR_EXE = _shell_executable_pattern(r"(?:bash|sh|zsh|dash|ksh)")
+_SHELL_RUNNER_VAR_FLAGS = (
+    r"(?:(?:"
+    r"-(?![A-Za-z]*[cnsDoO])[A-Za-z]+"
+    r"|\+(?![A-Za-z]*[oO])[A-Za-z]+"
+    r"|--(?:debugger|login|noediting|noprofile|norc|posix|restricted|verbose)"
+    rf"|--(?:rcfile|init-file)\s+{_SHELL_WORD}"
+    rf"|[-+][A-Za-z]*[oO]\s+{_SHELL_WORD}"
+    r")\s+)*(?:(?:--|-)\s+)?"
+)
 # (pattern, executable group, executable basename, script suffixes)
 _SCRIPT_VARIABLE_PATTERNS = (
     (re.compile(rf"{_PYTHON_COMMAND}\s+{_PYTHON_FLAGS}{_SCRIPT_VARIABLE_WORD}"),
@@ -734,6 +750,9 @@ _SCRIPT_VARIABLE_PATTERNS = (
     (re.compile(rf"(?<![A-Za-z0-9_.-])(?P<r_exe>{_R_EXE})\s+"
                 rf"{_R_OPTIONS}(?:-f\s+|--file=){_SCRIPT_VARIABLE_WORD}"),
      "r_exe", re.compile(r"R"), (".R", ".r")),
+    (re.compile(rf"(?<![A-Za-z0-9_.-])(?P<shell_exe>{_SHELL_RUNNER_VAR_EXE})\s+"
+                rf"{_SHELL_RUNNER_VAR_FLAGS}{_SCRIPT_VARIABLE_WORD}"),
+     "shell_exe", re.compile(r"bash|sh|zsh|dash|ksh"), (".sh", ".bash")),
 )
 _BARE_WORD_BEFORE = r"(?<![^\s;&|()`])"
 _BARE_WORD_AFTER = r"(?=[\s;&|()<>]|$)"
@@ -755,6 +774,25 @@ _VARIABLE_UNTRACKABLE_WORDS = (
 # `${S::=b.py}`. Also `export -u S` (zsh: upper-case the value).
 _VARIABLE_ASSIGNING_EXPANSION_RX = re.compile(
     r"\(\(|\$\[|[A-Za-z0-9_]\[|\$\{[^}\n]*:|export[ \t]+-")
+_VARIABLE_UNTRACKABLE_WORDS_SET = frozenset({
+    "function", "declare", "typeset", "local", "readonly", "integer", "float",
+    "setopt", "emulate", "if", "then", "elif", "else", "fi", "for", "while",
+    "until", "do", "done", "case", "esac", "select", "repeat", "coproc", "{", "}",
+})
+_VARIABLE_UNTRACKABLE_STRUCT_RX = re.compile(
+    rf"(?<![A-Za-z0-9_])IFS(?![A-Za-z0-9_])"
+    rf"|\([ \t]*\)|\(\(|\$\[|\{{{_SHELL_NAME}\}}[<>]"
+    rf"|\[\[|[A-Za-z0-9_]\[|::="
+)
+_ROOT_VOID_ALL_WORDS_SET = frozenset({
+    "eval", "source", "exec", "builtin", "command", "trap", "alias", "let", ".",
+    "read", "mapfile", "readarray", "getopts", "wait", "printf", "print",
+})
+_VARIABLE_SETTER_WORDS_SET = frozenset({"export", "unset", "set"})
+_SHELL_PREFIX_WORDS_SET = frozenset({
+    "time", "!", "noglob", "nocorrect", "builtin", "command",
+})
+_PREFIX_ASSIGNMENT_RX = re.compile(rf"{_SHELL_NAME}=")
 _VARIABLE_UNTRACKABLE_RX = re.compile(
     rf"{_BARE_WORD_BEFORE}(?:{_VARIABLE_UNTRACKABLE_WORDS}){_BARE_WORD_AFTER}"
     rf"|(?<![A-Za-z0-9_])IFS(?![A-Za-z0-9_])"
@@ -864,30 +902,35 @@ def _expand_script_variables(command: str, cwd: Path) -> str:
     if not uses:
         return command
     without_heredocs = _blank_heredoc_bodies(command)
-    masked = _unquoted_shell_text(without_heredocs)
-    visible = _strip_unquoted_shell_comments(without_heredocs)
+    if "<<" in command:
+        import io_observer
+
+        if io_observer.read_shell(command).uncertain:
+            return command  # where a heredoc body ends is in doubt
+    nested_off = _first_nested_double_quoted_subst(without_heredocs)
+    if nested_off == 0:
+        return command
+    safe_limit = nested_off if nested_off is not None else len(without_heredocs)
+    safe_raw = without_heredocs[:safe_limit]
+    masked = _unquoted_shell_text(safe_raw)
+    visible = _strip_unquoted_shell_comments(safe_raw)
     if masked is None or visible is None or _VARIABLE_UNTRACKABLE_RX.search(masked):
         return command
     if "$'" in visible or '$"' in visible:
         return command  # ANSI-C and locale quoting are not modelled
     if _VARIABLE_ASSIGNING_EXPANSION_RX.search(visible):
         return command
-    if "<<" in command:
-        import io_observer
-
-        if io_observer.read_shell(command).uncertain:
-            return command  # where a heredoc body ends is in doubt
     if (len(_VARIABLE_ANY_WORD_RX.findall(_SHELL_QUOTING_RX.sub("", visible)))
             != len(_VARIABLE_ANY_WORD_RX.findall(masked))):
         return command  # a quoted or escaped spelling of one of those words
-    starts = _shell_command_starts(command, masked, visible)
+    starts = _shell_command_starts(safe_raw, masked, visible)
     start_offsets = [start[0] for start in starts]
     mentions = [(m.start(1), m.group(1)) for m in _VAR_MENTION_RX.finditer(masked)]
     void_all = [m.start() for m in _VARIABLE_VOID_ALL_RX.finditer(masked)]
     for setter in _VARIABLE_SETTER_RX.finditer(masked):
         following = bisect.bisect_right(start_offsets, setter.start())
-        end = start_offsets[following] if following < len(start_offsets) else len(command)
-        segment = command[setter.start():end]
+        end = start_offsets[following] if following < len(start_offsets) else safe_limit
+        segment = safe_raw[setter.start():end]
         if "$" in segment or segment != masked[setter.start():end]:
             void_all.append(setter.start())
     void_all.sort()
@@ -914,6 +957,8 @@ def _expand_script_variables(command: str, cwd: Path) -> str:
     out: list[str] = []
     last = 0
     for match, suffixes in uses:
+        if match.end("var_word") > safe_limit:
+            continue
         limit = match.start()
         while start_index < len(starts) and starts[start_index][0] <= limit:
             offset, boundary, depth, control = starts[start_index]
@@ -923,24 +968,24 @@ def _expand_script_variables(command: str, cwd: Path) -> str:
                 for name in chained:
                     values[name] = None
                 chained.clear()
-            assignment = _VAR_ASSIGNMENT_AT_RX.match(command, offset)
+            assignment = _VAR_ASSIGNMENT_AT_RX.match(safe_raw, offset)
             if assignment is None:
                 # A redirection may stand first (`2>/dev/null $E args`).
-                if (command[offset] in _COMPUTED_WORD_START
-                        or re.match(r"[0-9]+[<>]", command[offset:offset + 12])):
+                if (safe_raw[offset] in _COMPUTED_WORD_START
+                        or re.match(r"[0-9]+[<>]", safe_raw[offset:offset + 12])):
                     values.clear()
                     chained.clear()
                 continue
             name = assignment.group(1)
             value, in_list = None, False
             if boundary in ("^", ";", "\n", "&&") and depth == 0 and control == 0:
-                value, in_list = _literal_statement(command, assignment.end())
+                value, in_list = _literal_statement(safe_raw, assignment.end())
             if value is None:
                 # Not a plain statement: a prefix assignment may stand before
                 # a computed command word (`X=1 $E args`).
                 following = (starts[start_index][0] if start_index < len(starts)
-                             else len(command))
-                if _COMPUTED_WORD_START.intersection(command[assignment.end():following]):
+                             else safe_limit)
+                if _COMPUTED_WORD_START.intersection(safe_raw[assignment.end():following]):
                     values.clear()
                     chained.clear()
             values[name] = value
@@ -988,48 +1033,427 @@ def _expand_script_variables(command: str, cwd: Path) -> str:
     return "".join(out)
 
 
-def _variable_script_path(command: str, offset: int, raw_path: str,
-                          cwd: Path | None) -> Path | None:
-    """`$P/skills/...` resolved through an assignment earlier in the same
-    command: `P=$(cat .mycelium/plugin-root)` (read from the working
-    directory) or `P=/literal/path`. None for anything else; this is used
-    only to recognize Mycelium's own helpers, never to infer analysis I/O
+_ROOT_VAR_RAW_WORD_RX = re.compile(
+    r"""(?:"\$(?:\{(?P<qb>[A-Za-z_][A-Za-z0-9_]*)\}|(?P<qn>[A-Za-z_][A-Za-z0-9_]*))(?P<qrest>/[^"$`\\\x00]*)"$"""
+    r"""|"\$(?:\{(?P<qpb>[A-Za-z_][A-Za-z0-9_]*)\}|(?P<qpn>[A-Za-z_][A-Za-z0-9_]*))"(?P<qprest>/[^\s;&|$'"`\\<>()\x00]*)$"""
+    r"""|\$(?:\{(?P<b>[A-Za-z_][A-Za-z0-9_]*)\}|(?P<n>[A-Za-z_][A-Za-z0-9_]*))(?P<rest>/[^\s;&|$'"`\\<>()\x00]*)$)"""
+)
+
+
+def _split_raw_var_script_word(path_word: str) -> tuple[str, str, str] | None:
+    """Parse ``(var_name, rest, expansion_mode)`` directly from the raw shell
+    script word before ``shlex.split`` can merge adjacent quoted components
+    (so ``"$S"'_evil/setup_workflow.py'`` cannot splice into ``$S_evil``)."""
+    m = _ROOT_VAR_RAW_WORD_RX.match(path_word)
+    if m is None:
+        return None
+    if m.group("qb") or m.group("qn"):
+        return (m.group("qb") or m.group("qn"), m.group("qrest"), "quoted")
+    if m.group("qpb") or m.group("qpn"):
+        return (m.group("qpb") or m.group("qpn"), m.group("qprest"), "quoted")
+    return (m.group("b") or m.group("n"), m.group("rest"), "unquoted")
+
+
+def _first_nested_double_quoted_subst(text: str) -> int | None:
+    """Return the offset of the opening ``"`` of the first double-quoted string
+    in ``text`` that contains a ``$(...)`` embedding ``"``, ``$``, ````` , ``(``,
+    or an unclosed ``)``.
+
+    Everything strictly before that offset has reliable quote polarity under
+    ``_unquoted_shell_text``; anything at or after it is refused by variable
+    resolvers rather than failing the whole command.
+    """
+    quote: str | None = None
+    dq_start = -1
+    at_word_start = True
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote is None:
+            if ch == "\\" and i + 1 < n:
+                if text[i + 1] != "\n":
+                    at_word_start = False
+                i += 2
+                continue
+            if ch == "#" and at_word_start:
+                while i < n and text[i] != "\n":
+                    i += 1
+                at_word_start = True
+                continue
+            if ch == "'":
+                quote = "'"
+                at_word_start = False
+            elif ch == '"':
+                quote = '"'
+                dq_start = i
+                at_word_start = False
+            else:
+                at_word_start = ch.isspace() or ch in ";|&()"
+        elif quote == "'":
+            if ch == "'":
+                quote = None
+        else:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+            elif ch == "$" and i + 1 < n and text[i + 1] == "(":
+                j = i + 2
+                while j < n and text[j] != ")":
+                    if text[j] in ('"', "$", "`", "("):
+                        return dq_start
+                    if text[j] == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    j += 1
+                if j >= n:
+                    return dq_start
+                i = j
+        i += 1
+    return None
+
+
+def _inspect_root_var_command_start(
+    safe_raw: str,
+    masked: str,
+    s_off: int,
+    seg_end: int,
+) -> str:
+    """Classify the command word at simple-command start ``s_off``.
+
+    Returns ``"untrackable"`` when the command word (even quoted/escaped or
+    after redirections/prefix assignments/`builtin`/`command`) is a shell
+    declaration or control keyword, ``"void"`` when it can mutate arbitrary
+    shell variables (`eval`, `source`, `.`, `exec`, `alias`, `trap`, computed
+    command word, leading redirection, or quoted/expanded `export`/`unset`/`set`),
+    and ``"ok"`` for ordinary commands whose arguments (such as `--target-dir .`
+    or `--title "Preserve source files"`) cannot mutate shell variables.
+    """
+    seg = safe_raw[s_off:seg_end]
+    pos = 0
+    n = len(seg)
+    saw_leading_redir = False
+    saw_void_prefix = False
+    try:
+        while pos < n:
+            while pos < n and seg[pos] in " \t":
+                pos += 1
+            if pos >= n or seg[pos] in ";\n|)#&":
+                break
+            op = None if seg.startswith(("<(", ">("), pos) else _REDIRECTION_OPERATOR_RX.match(seg, pos)
+            if op is not None:
+                saw_leading_redir = True
+                pos = op.end()
+                while pos < n and seg[pos] in " \t":
+                    pos += 1
+                if op.group("op") in {"<<", "<<-"} and seg[pos : pos + 1] in {"'", '"'}:
+                    end = _quoted_delimiter_end(seg, pos)
+                else:
+                    end = _shell_word_end(seg, pos)
+                if end is None:
+                    return "void"
+                pos = end
+                continue
+            end = _shell_word_end(seg, pos)
+            if end is None:
+                return "void"
+            raw_tok = seg[pos:end]
+            tok_masked = masked[s_off + pos : s_off + end]
+            pos = end
+            if _PREFIX_ASSIGNMENT_RX.match(tok_masked):
+                continue
+            dequoted = _SHELL_QUOTING_RX.sub("", raw_tok.replace("\\\n", ""))
+            if dequoted in _VARIABLE_UNTRACKABLE_WORDS_SET:
+                return "untrackable"
+            if dequoted in _SHELL_PREFIX_WORDS_SET:
+                if dequoted in {"builtin", "command"}:
+                    saw_void_prefix = True
+                    while pos < n:
+                        while pos < n and seg[pos] in " \t":
+                            pos += 1
+                        if pos >= n or seg[pos] in ";\n|)#&":
+                            break
+                        f_end = _shell_word_end(seg, pos)
+                        if f_end is None:
+                            return "void"
+                        f_deq = _SHELL_QUOTING_RX.sub("", seg[pos:f_end].replace("\\\n", ""))
+                        if f_deq == "--":
+                            pos = f_end
+                            break
+                        if f_deq.startswith("-") and len(f_deq) > 1:
+                            pos = f_end
+                            continue
+                        break
+                continue
+            if (
+                dequoted in _ROOT_VOID_ALL_WORDS_SET
+                or any(ch in raw_tok for ch in "$`{<>")
+            ):
+                return "void"
+            if dequoted in _VARIABLE_SETTER_WORDS_SET:
+                if "$" in seg or seg != masked[s_off:seg_end]:
+                    return "void"
+                return "void" if (saw_leading_redir or saw_void_prefix) else "ok"
+            return "void" if (saw_leading_redir or saw_void_prefix) else "ok"
+    except RecursionError:
+        return "void"
+    return "void" if (saw_leading_redir or saw_void_prefix) else "ok"
+
+
+def _has_parent_traversal(part: str) -> bool:
+    return bool(part) and ".." in Path(part).parts
+
+
+@functools.lru_cache(maxsize=4)
+def _root_var_command_context(
+    command: str,
+) -> tuple[
+    str,
+    int,
+    tuple[tuple[int, str, int, int], ...],
+    tuple[int, ...],
+    dict[str, tuple[int, ...]],
+    tuple[int, ...],
+    dict[str, tuple[tuple[int, str, int, int, re.Match[str], bool], ...]],
+] | None:
+    """Cached per-command shell parse for ``_variable_script_path``.
+
+    Applies the same safety gates as ``_expand_script_variables`` scoped to the
+    prefix before any nested double-quoted substitution, checks untrackable and
+    void-all builtins strictly at shell command-start positions (so ordinary
+    helper arguments like ``--target-dir .`` or ``--title "Preserve source files"``
+    never void helper variables), and pre-indexes assignments, mentions, and
+    void-all sites so repeated calls stay O(log N) per call.
+    """
+    without_heredocs = _blank_heredoc_bodies(command)
+    if "<<" in command:
+        import io_observer
+
+        if io_observer.read_shell(command).uncertain:
+            return None
+    nested_off = _first_nested_double_quoted_subst(without_heredocs)
+    if nested_off == 0:
+        return None
+    safe_limit = nested_off if nested_off is not None else len(without_heredocs)
+    safe_raw = without_heredocs[:safe_limit]
+    masked = _unquoted_shell_text(safe_raw)
+    visible = _strip_unquoted_shell_comments(safe_raw)
+    if masked is None or visible is None:
+        return None
+    if _VARIABLE_UNTRACKABLE_STRUCT_RX.search(masked):
+        return None
+    if "$'" in visible or '$"' in visible or "`" in visible:
+        return None
+    if _VARIABLE_ASSIGNING_EXPANSION_RX.search(visible):
+        return None
+
+    starts = tuple(_shell_command_starts(safe_raw, masked, visible))
+    start_offsets = tuple(s[0] for s in starts)
+
+    assignments_map: dict[str, list[tuple[int, str, int, int, re.Match[str], bool]]] = {}
+    void_all: list[int] = []
+    for idx, (s_off, s_boundary, s_depth, s_control) in enumerate(starts):
+        m = _ROOT_ASSIGNMENT_AT_RX.match(safe_raw, s_off)
+        if m is not None:
+            end_m = _LITERAL_STATEMENT_END_RX.match(visible, m.end())
+            if end_m is not None:
+                assignments_map.setdefault(m.group("name"), []).append(
+                    (s_off, s_boundary, s_depth, s_control, m, end_m.group().endswith("&&"))
+                )
+                continue
+        seg_end = start_offsets[idx + 1] if idx + 1 < len(start_offsets) else safe_limit
+        verdict = _inspect_root_var_command_start(safe_raw, masked, s_off, seg_end)
+        if verdict == "untrackable":
+            return None
+        if verdict == "void":
+            void_all.append(s_off)
+    void_all.sort()
+
+    mentions_map: dict[str, list[int]] = {}
+    for m in _VAR_MENTION_RX.finditer(masked):
+        mentions_map.setdefault(m.group(1), []).append(m.start(1))
+
+    return (
+        masked,
+        safe_limit,
+        starts,
+        start_offsets,
+        {k: tuple(v) for k, v in mentions_map.items()},
+        tuple(void_all),
+        {k: tuple(v) for k, v in assignments_map.items()},
+    )
+
+
+def _variable_script_path(
+    command: str,
+    offset: int,
+    raw_path: str,
+    cwd: Path | None,
+    *,
+    command_cwd: Path | None = None,
+    raw_word: str | None = None,
+    operand_end: int | None = None,
+) -> Path | None:
+    """`$S/helper.py` resolved through bounded same-command assignments
+    (`P=$(cat .mycelium/plugin-root)`, literal absolute paths, or up to
+    `_MAX_ROOT_VAR_HOPS` variable-to-variable hops like
+    `S="$P/skills/core/scripts"`).
+
+    Returns None for anything outside that grammar, any unmodeled later
+    reassignment/mutation, any path traversal (`..`), or any cycle. Used
+    only to recognize verified Mycelium helpers, never to infer analysis I/O
     (a literal variable naming an analysis script is expanded up front by
     `_expand_script_variables`)."""
-    match = re.fullmatch(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?(/.*)", raw_path)
-    if match is None:
+    if "=" not in command[:offset]:
         return None
-    name, rest = match.groups()
-    prefix = command[:offset]
-    # The value the interpreter receives is the *last* assignment before it:
-    # any later one this resolver cannot model (`P=.`, `P=$OTHER`) voids it.
-    any_assignment = re.compile(
-        rf"(?:^|[;&|\n(]|&&|\|\|)\s*{re.escape(name)}=")
-    last_any = None
-    for found in any_assignment.finditer(prefix):
-        last_any = found.start()
-    if last_any is None:
-        return None
-    modeled = [a for a in _ROOT_ASSIGNMENT_RX.finditer(prefix) if a.group(1) == name]
-    if not modeled or modeled[-1].start() != last_any:
-        return None
-    assignment = modeled[-1]
-    literal = assignment.group("literal")
-    suffix = "".join(assignment.group(g) or "" for g in ("suffix_q", "suffix_after", "suffix"))
-    up = assignment.group("up_q") or assignment.group("up") or ""
-    if literal is not None:
-        value = literal
-    elif cwd is not None:
-        # The bounded, link-refusing pointer reader the accessor path uses,
-        # in the directory the `cat` names (the cwd or a parent of it).
-        base = Path(os.path.normpath(os.path.join(str(cwd), up))) if up else cwd
-        pointer = _pointer_expansion_value(base, "cat")
-        value = pointer + suffix if pointer else None
+    expansion_mode: str | None = None
+    if raw_word is not None:
+        parsed = _split_raw_var_script_word(raw_word)
+        if parsed is None:
+            return None
+        name, rest, expansion_mode = parsed
     else:
-        value = None
-    if not value or "\0" in value or "/../" in f"{suffix}/":
+        match = re.fullmatch(
+            r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))(/.*)",
+            raw_path,
+        )
+        if match is None:
+            return None
+        name = match.group(1) or match.group(2)
+        rest = match.group(3)
+    if "\0" in rest or _has_parent_traversal(rest):
         return None
-    return Path(os.path.realpath(value + rest))
+    ctx = _root_var_command_context(command)
+    if ctx is None:
+        return None
+    masked, safe_limit, starts, start_offsets, mentions_by_name, void_all, assignments_by_name = ctx
+    end_limit = operand_end if operand_end is not None else offset
+    if end_limit > safe_limit:
+        return None
+
+    def _resolve_var(
+        var_name: str,
+        limit: int,
+        visited: frozenset[str],
+        hops: int,
+    ) -> str | None:
+        if (
+            hops > _MAX_ROOT_VAR_HOPS
+            or var_name in visited
+            or var_name in _SHELL_SET_NAMES
+            or var_name.startswith("BASH")
+        ):
+            return None
+        candidates = assignments_by_name.get(var_name)
+        if not candidates:
+            return None
+        # Last modeled assignment strictly before `limit`.
+        idx = bisect.bisect_left([c[0] for c in candidates], limit) - 1
+        if idx < 0:
+            return None
+        a_off, a_boundary, a_depth, a_control, assignment, a_ended_and = candidates[idx]
+        if a_control != 0 or a_boundary not in ("^", ";", "\n", "&&", "("):
+            return None
+        a_end = assignment.end()
+        if a_depth > 0:
+            depth_now = a_depth
+            for ch in masked[a_end:limit]:
+                if ch == "(":
+                    depth_now += 1
+                elif ch == ")":
+                    depth_now -= 1
+                    if depth_now < a_depth:
+                        return None
+        use_cmd_start = _simple_command_start(command, limit)
+        if a_boundary == "&&" or a_ended_and:
+            s_idx = bisect.bisect_right(start_offsets, a_off)
+            while s_idx < len(starts) and starts[s_idx][0] <= limit:
+                _so, s_boundary, s_depth, _sc = starts[s_idx]
+                if s_depth == a_depth and s_boundary != "&&":
+                    return None
+                s_idx += 1
+        var_mentions = mentions_by_name.get(var_name, ())
+        m_idx = bisect.bisect_left(var_mentions, a_end)
+        if m_idx < len(var_mentions) and var_mentions[m_idx] < limit:
+            return None
+        v_idx = bisect.bisect_left(void_all, a_end)
+        if v_idx < len(void_all) and void_all[v_idx] < use_cmd_start:
+            return None
+
+        literal = (
+            assignment.group("literal_sq")
+            or assignment.group("literal_dq")
+            or assignment.group("literal")
+        )
+        ref_name = (
+            assignment.group("ref_qb")
+            or assignment.group("ref_qn")
+            or assignment.group("ref_b")
+            or assignment.group("ref_n")
+        )
+        if literal is not None:
+            if "\0" in literal or _has_parent_traversal(literal):
+                return None
+            value: str | None = literal
+        elif ref_name is not None:
+            ref_suffix = (
+                (assignment.group("ref_suffix_q") or "")
+                + (assignment.group("ref_suffix_after") or "")
+                + (assignment.group("ref_suffix") or "")
+            )
+            if "\0" in ref_suffix or _has_parent_traversal(ref_suffix):
+                return None
+            ref_val = _resolve_var(
+                ref_name, a_off, visited | {var_name}, hops + 1
+            )
+            value = (ref_val + ref_suffix) if ref_val else None
+        else:
+            reader_raw = assignment.group("reader_q") or assignment.group("reader") or "cat"
+            reader = "cat" if reader_raw == "cat" else "sed"
+            suffix = (
+                (assignment.group("suffix_q") or "")
+                + (assignment.group("suffix_after") or "")
+                + (assignment.group("suffix") or "")
+            )
+            if "\0" in suffix or _has_parent_traversal(suffix):
+                return None
+            up = assignment.group("up_q") or assignment.group("up") or ""
+            assign_cwd = cwd
+            if command_cwd is not None:
+                eff_cwd, prefix_modeled = _effective_cwd_state(command, a_off, command_cwd)
+                if not prefix_modeled or _effective_cwd_unknown(command, a_off, command_cwd):
+                    return None
+                assign_cwd = _command_effective_cwd(command, a_off, command_cwd)
+                if assign_cwd is None:
+                    return None
+            if assign_cwd is None:
+                return None
+            try:
+                real_cwd = Path(os.path.realpath(assign_cwd))
+            except (OSError, ValueError):
+                return None
+            base = (
+                Path(os.path.normpath(os.path.join(str(real_cwd), up)))
+                if up
+                else real_cwd
+            )
+            pointer = _pointer_expansion_value(base, reader)
+            value = (pointer + suffix) if pointer else None
+        if not value or not value.startswith("/") or "\0" in value:
+            return None
+        return value
+
+    value = _resolve_var(name, offset, frozenset(), 1)
+    if value is None:
+        return None
+    if expansion_mode == "unquoted" and _UNQUOTED_EXPANSION_UNSAFE_RX.search(value):
+        return None
+    try:
+        return Path(os.path.realpath(value + rest))
+    except (OSError, ValueError):
+        return None
 
 
 IGNORED_SCRIPT_BASENAMES = {"setup.py"}
@@ -1727,8 +2151,8 @@ def _physical_cd_target(target: Path) -> Path | None:
             resolved = resolved.parent
             continue
         try:
-            resolved = Path(os.path.realpath(resolved / part, strict=True))
-        except (OSError, ValueError):
+            resolved = (resolved / part).resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
             return None
     return resolved
 
@@ -3329,10 +3753,12 @@ def _resolve_wrapper_directory(value: str, cwd: Path) -> Path | None:
     if ".." in target.parts:
         if any(c in value for c in "*?["):
             return None
-        try:
-            if os.path.realpath(target, strict=True) != os.path.realpath(lexical, strict=True):
-                return None
-        except (OSError, ValueError):
+        scripts_dir = str(Path(__file__).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import mycelium_guards
+
+        if mycelium_guards.same_file(target, lexical) is not True:
             return None
     target = lexical
     if not target.is_dir() or not os.access(target, os.X_OK):
@@ -3862,9 +4288,14 @@ def _runner_word(match: re.Match[str]) -> str | None:
     """Return a decoded runner command word, or ``None`` for a near miss.
 
     A bare ``x.sh`` is resolved through PATH rather than the cwd, so direct
-    execution counts only for a word containing a directory separator.
+    execution counts only for a word containing a directory separator. An
+    unquoted shell variable assignment (``S=analysis/run.sh``) is never a
+    runner executable.
     """
-    word = _decode_shell_word(match.group("runner_exe"))
+    raw = match.group("runner_exe")
+    if _PREFIX_ASSIGNMENT_RX.match(raw):
+        return None
+    word = _decode_shell_word(raw)
     if word is None:
         return None
     name = Path(word).name
@@ -4776,6 +5207,60 @@ def _is_bundled_plugin_file(canonical: Path) -> bool:
         return False
 
 
+def _raw_shell_words(fragment: str) -> list[str] | None:
+    """Return the raw (still-quoted) non-redirection words of one simple command."""
+    joined = _join_line_continuations(fragment)
+    words: list[str] = []
+    index = 0
+    length = len(joined)
+    try:
+        while index < length:
+            while index < length and joined[index] in " \t":
+                index += 1
+            if index >= length or joined[index] in ";\n|)#&":
+                break
+            operator = None
+            if not joined.startswith(("<(", ">("), index):
+                operator = _REDIRECTION_OPERATOR_RX.match(joined, index)
+            if operator is not None:
+                index = operator.end()
+                while index < length and joined[index] in " \t":
+                    index += 1
+                if operator.group("op") in {"<<", "<<-"} and joined[index : index + 1] in {"'", '"'}:
+                    end = _quoted_delimiter_end(joined, index)
+                else:
+                    end = _shell_word_end(joined, index)
+                if end is None:
+                    return None
+                index = end
+                continue
+            end = _shell_word_end(joined, index)
+            if end is None:
+                return None
+            words.append(joined[index:end])
+            index = end
+    except RecursionError:
+        return None
+    return words
+
+
+def _runner_entry_has_expansion(
+    fragment: str, argv: list[str], entry: str
+) -> bool | None:
+    """Whether the shell word naming ``entry`` in ``fragment`` carries an
+    unquoted or double-quoted shell expansion (not a literal single-quoted or
+    escaped ``$``)."""
+    raw_words = _raw_shell_words(fragment)
+    if raw_words is None or len(raw_words) != len(argv):
+        return None
+    matched = [raw for raw, dec in zip(raw_words, argv) if dec == entry]
+    if not matched:
+        matched = [raw for raw, dec in zip(raw_words, argv) if dec.endswith("=" + entry)]
+    if not matched:
+        return False
+    return any(_expansion(raw)[0] for raw in matched)
+
+
 def _detect_runners(
     bash_cmd: str,
     cwd: Path,
@@ -4785,6 +5270,8 @@ def _detect_runners(
     offsets: list[int] | None = None,
     launch_cwds: list[Path | None] | None = None,
     raw_entries: list[str | None] | None = None,
+    uncollapsed_paths: list[Path | None] | None = None,
+    entry_has_expansion: list[bool | None] | None = None,
 ) -> list[tuple[Path | None, str | None, Path | None]]:
     """Detect proven pipeline-runner and shell-script executions.
 
@@ -4838,6 +5325,10 @@ def _detect_runners(
                     launch_cwds.append(None if cwd_unknown else effective_cwd)
                 if raw_entries is not None:
                     raw_entries.append(None)
+                if uncollapsed_paths is not None:
+                    uncollapsed_paths.append(None)
+                if entry_has_expansion is not None:
+                    entry_has_expansion.append(None)
                 continue
             unresolved = Path(run.entry)
             if not unresolved.is_absolute():
@@ -4860,6 +5351,12 @@ def _detect_runners(
                 launch_cwds.append(None if cwd_unknown else effective_cwd)
             if raw_entries is not None:
                 raw_entries.append(run.entry)
+            if uncollapsed_paths is not None:
+                uncollapsed_paths.append(unresolved)
+            if entry_has_expansion is not None:
+                entry_has_expansion.append(
+                    _runner_entry_has_expansion(fragment, argv, run.entry)
+                )
     return out
 
 
@@ -4894,11 +5391,17 @@ def _detect_scripts_with_cwd(
                form: str | None = None, *, operand: int | None = None,
                launch_cwd: Path | None = None,
                runner_entry: str | None = None,
-               unquoted_glob: bool = False) -> None:
+               unquoted_glob: bool = False,
+               uncollapsed_path: Path | None = None,
+               script_has_expansion: bool | None = None) -> None:
         if invocations is not None:
             entry: dict[str, Any] = {"offset": offset, "kind": kind, "script_word": word}
             if unquoted_glob:
                 entry["script_has_unquoted_glob"] = True
+            if uncollapsed_path is not None:
+                entry["uncollapsed_path"] = uncollapsed_path
+            if script_has_expansion is not None:
+                entry["script_has_expansion"] = script_has_expansion
             if form is not None:
                 # `r-file`: an `R -f`/`R --file=` run, whose script arguments
                 # follow `--args` rather than the script word.
@@ -5035,9 +5538,19 @@ def _detect_scripts_with_cwd(
             if Path(raw_path).name in IGNORED_SCRIPT_BASENAMES:
                 continue
             if "$" in raw_path:
-                # `P=$(cat .mycelium/plugin-root); python3 $P/skills/core/...`
-                # runs a bundled helper: managed, not an unreadable script.
-                via_variable = _variable_script_path(bash_cmd, m.start(), raw_path, effective_cwd)
+                # `P=$(cat .mycelium/plugin-root); S="$P/skills/core/scripts";
+                # python3 "$S/..."` runs a bundled helper: managed, not an
+                # unreadable script. Single-quoted `'$P/...'` and quote-spliced
+                # `"$S"'_evil/...'` are rejected by `_split_raw_var_script_word`.
+                via_variable = _variable_script_path(
+                    bash_cmd,
+                    m.start(),
+                    raw_path,
+                    effective_cwd,
+                    command_cwd=cwd,
+                    raw_word=m.group("path"),
+                    operand_end=m.end("path"),
+                )
                 if via_variable is not None and _is_managed_utility_path(via_variable):
                     continue
             # The accessor dereferences a pointer relative to the effective
@@ -5095,15 +5608,24 @@ def _detect_scripts_with_cwd(
                     if r_script is None
                     else False
                 )
+                has_var_expansion = (
+                    _expansion(m.group("path"))[0]
+                    if r_script is None
+                    else False
+                )
                 out.append((path, None, None if cwd_unknown else effective_cwd))
                 record(m.start(), "script", raw_path,
                        "r-file" if pattern is RX_R_FILE_PATH else None,
                        operand=path_operand,
-                       unquoted_glob=has_unquoted_glob)
+                       unquoted_glob=has_unquoted_glob,
+                       uncollapsed_path=unresolved,
+                       script_has_expansion=has_var_expansion)
                 seen_paths.add(stage_key)
     runner_offsets: list[int] = []
     runner_launch_cwds: list[Path | None] = []
     runner_raw_entries: list[str | None] = []
+    runner_uncollapsed_paths: list[Path | None] = []
+    runner_has_expansions: list[bool | None] = []
     runners = _detect_runners(
         bash_cmd,
         cwd,
@@ -5112,16 +5634,21 @@ def _detect_scripts_with_cwd(
         offsets=runner_offsets,
         launch_cwds=runner_launch_cwds,
         raw_entries=runner_raw_entries,
+        uncollapsed_paths=runner_uncollapsed_paths,
+        entry_has_expansion=runner_has_expansions,
     )
-    for (path, source, io_cwd), offset, launch_cwd, raw_entry in zip(
-            runners, runner_offsets, runner_launch_cwds, runner_raw_entries):
+    for (path, source, io_cwd), offset, launch_cwd, raw_entry, uncollapsed_path, has_exp in zip(
+            runners, runner_offsets, runner_launch_cwds, runner_raw_entries,
+            runner_uncollapsed_paths, runner_has_expansions):
         # Each runner stage is its own run: the same Snakefile with two
         # different config files is two events, each with its own settings.
         stage = _stage_key(bash_cmd, offset)
         if path is not None:
             if (path, stage) not in seen_paths:
                 out.append((path, None, io_cwd))
-                record(offset, "runner", None, launch_cwd=launch_cwd, runner_entry=raw_entry)
+                record(offset, "runner", None, launch_cwd=launch_cwd,
+                       runner_entry=raw_entry, uncollapsed_path=uncollapsed_path,
+                       script_has_expansion=has_exp)
                 seen_paths.add((path, stage))
         elif (source, io_cwd, stage) not in seen_inline:
             out.append((None, source, io_cwd))
@@ -5554,11 +6081,22 @@ def _io_literal_filenames(source: str) -> tuple[set[str], set[str]]:
         for node in ast.walk(tree)
         if isinstance(node, ast.ExceptHandler) and node.name
     )
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
-            locally_bound_roots.add(node.name)
-        elif isinstance(node, ast.MatchMapping) and node.rest:
-            locally_bound_roots.add(node.rest)
+    match_name_nodes = tuple(
+        node_type
+        for node_type in (getattr(ast, "MatchAs", None), getattr(ast, "MatchStar", None))
+        if node_type is not None
+    )
+    match_mapping_nodes = tuple(
+        node_type
+        for node_type in (getattr(ast, "MatchMapping", None),)
+        if node_type is not None
+    )
+    if match_name_nodes or match_mapping_nodes:
+        for node in ast.walk(tree):
+            if match_name_nodes and isinstance(node, match_name_nodes) and node.name:
+                locally_bound_roots.add(node.name)
+            elif match_mapping_nodes and isinstance(node, match_mapping_nodes) and node.rest:
+                locally_bound_roots.add(node.rest)
 
     unresolved = object()
 
@@ -5584,8 +6122,10 @@ def _io_literal_filenames(source: str) -> tuple[set[str], set[str]]:
             values = [static_value(value, resolving) for value in expression.values]
             if any(value is unresolved for value in keys + values):
                 return unresolved
+            if len(keys) != len(values):
+                return unresolved
             try:
-                return dict(zip(keys, values, strict=True))
+                return dict(zip(keys, values))
             except (TypeError, ValueError):
                 return unresolved
         if isinstance(expression, ast.Subscript):
@@ -5990,6 +6530,16 @@ class _StdlibIO:
         self.work = 0
         self.memo: dict[str, _StdPath | None] = {}
         self.namespaces: dict[str, dict[str, Any] | None] = {}
+        self._match_name_nodes = tuple(
+            node_type
+            for node_type in (getattr(ast, "MatchAs", None), getattr(ast, "MatchStar", None))
+            if node_type is not None
+        )
+        self._match_mapping_nodes = tuple(
+            node_type
+            for node_type in (getattr(ast, "MatchMapping", None),)
+            if node_type is not None
+        )
         # ast.walk is breadth-first, so a node's parent and scope are known
         # before the node itself is indexed.
         for node in ast.walk(tree):
@@ -6123,9 +6673,9 @@ class _StdlibIO:
                 self._bind(name, node, weight=2)
         elif isinstance(node, ast.ExceptHandler) and node.name:
             self._bind(node.name, node)
-        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+        elif self._match_name_nodes and isinstance(node, self._match_name_nodes) and node.name:
             self._bind(node.name, node)
-        elif isinstance(node, ast.MatchMapping) and node.rest:
+        elif self._match_mapping_nodes and isinstance(node, self._match_mapping_nodes) and node.rest:
             self._bind(node.rest, node)
 
     def _finish_index(self) -> None:
@@ -8387,15 +8937,21 @@ def build_event_for_detection(
     script_source_embed: str | None = None
 
     if script_path:
-        # A script that does not exist is no evidence of an execution: the
-        # existence check is part of the trust gate (`python #a.py` names a
-        # comment, not a script). main() reports such a path to the tracker,
-        # which records a skip, not an event.
-        if not script_path.exists():
+        # A script that does not exist (or is not a regular file, e.g. a
+        # directory or FIFO) is no evidence of an execution: the existence
+        # check is part of the trust gate (`python #a.py` names a comment, not
+        # a script, and opening a FIFO would block the hook). main() reports
+        # such a path to the tracker, which records a skip with a bounded
+        # reason code, not an event.
+        try:
+            st = script_path.stat()
+        except (OSError, ValueError):
+            return None
+        if not stat.S_ISREG(st.st_mode):
             return None
         try:
             source = script_path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+        except (OSError, ValueError):
             return None
         script_sha = sha256_file(script_path)
         if len(source.encode("utf-8")) < EMBED_LIMIT_BYTES:
@@ -11996,6 +12552,7 @@ def _label_repo_root(cwd: Path) -> Path | None:
 def session_log_label(
     detections: list[tuple[Path | UnresolvedScript | None, str | None, Path | None]],
     cwd: Path,
+    invocations: list[dict[str, Any]] | None = None,
 ) -> str:
     """The run's label for the committed session log.
 
@@ -12011,13 +12568,20 @@ def session_log_label(
     root = _label_repo_root(cwd)
     labels: list[str] = []
     if root is not None:
-        for path, _inline, _cwd in detections:
+        for idx, (path, _inline, _cwd) in enumerate(detections):
             if not isinstance(path, Path):
                 continue
+            inv = invocations[idx] if invocations and idx < len(invocations) else None
+            check_path = (
+                inv.get("uncollapsed_path")
+                if inv and isinstance(inv.get("uncollapsed_path"), Path)
+                else path
+            )
             try:
-                real = Path(os.path.realpath(path))
-                if not real.is_file():
+                st = check_path.stat()
+                if not stat.S_ISREG(st.st_mode):
                     continue
+                real = Path(os.path.realpath(check_path))
                 rel = real.relative_to(root).as_posix()
             except (OSError, ValueError):
                 continue
@@ -12030,12 +12594,14 @@ def session_log_label(
     return line or "analysis command"
 
 
-def _print_session_log_label(detections, cwd: Path) -> None:
+def _print_session_log_label(
+    detections, cwd: Path, invocations: list[dict[str, Any]] | None = None
+) -> None:
     """Print the label for the hook. Formatting or printing it can never
     change the detector's verdict: any failure falls back to a fixed label,
     and output goes out as ASCII bytes whatever the locale."""
     try:
-        label = session_log_label(detections, cwd)
+        label = session_log_label(detections, cwd, invocations)
     except Exception:
         label = "analysis command"
     try:
@@ -12043,6 +12609,85 @@ def _print_session_log_label(detections, cwd: Path) -> None:
         sys.stdout.buffer.flush()
     except Exception:
         pass
+
+
+UNREADABLE_SCRIPT_REASONS = frozenset({
+    "unresolved-variable",
+    "missing-file",
+    "not-a-regular-file",
+    "permission-denied",
+    "io-error",
+})
+
+
+def _classify_unreadable_script(
+    script_path: Path,
+    raw_script_word: str | None = None,
+    *,
+    has_expansion: bool | None = None,
+) -> str:
+    """Return a bounded ASCII reason code explaining why ``script_path`` could
+    not be read as a regular script file. Kept pre-redaction so committed
+    lineage manifests preserve the failure class without leaking paths."""
+    try:
+        st = script_path.stat()
+    except FileNotFoundError:
+        if has_expansion is not None:
+            return "unresolved-variable" if has_expansion else "missing-file"
+        if isinstance(raw_script_word, str):
+            if "$" in raw_script_word:
+                return "unresolved-variable"
+        elif any("$" in part for part in script_path.parts):
+            return "unresolved-variable"
+        return "missing-file"
+    except PermissionError:
+        return "permission-denied"
+    except (OSError, ValueError):
+        return "io-error"
+    if not stat.S_ISREG(st.st_mode):
+        return "not-a-regular-file"
+    try:
+        with script_path.open("rb"):
+            pass
+    except FileNotFoundError:
+        return "missing-file"
+    except PermissionError:
+        return "permission-denied"
+    except (OSError, ValueError):
+        return "io-error"
+    return "io-error"
+
+
+def _detection_passes_post_action(
+    detection: tuple[Path | UnresolvedScript | None, str | None, Path | None],
+    invocation: dict[str, Any] | None = None,
+) -> bool:
+    """True when a detection should open a post-action cycle and log entry.
+
+    A named script ``Path`` must exist as a regular file (stat'd via the
+    uncollapsed operand path when available so symlink-`..` traversal like
+    ``current/../run.py`` resolves the same way the OS kernel resolves it), so
+    phantom paths from unresolved variables (``$S/helper.py``) or nonexistent
+    scripts never fire post-action or log ``analysis command``.
+    ``UnresolvedScript`` (a proven R or unknown-cwd run) and non-file
+    executions (``python -m``, runners whose entry is inline/implicit such as
+    ``sbatch --wrap`` or ``dvc repro``) pass.
+    """
+    script_path, inline_source, _effective_cwd = detection
+    if isinstance(script_path, Path):
+        check_path = (
+            invocation.get("uncollapsed_path")
+            if invocation and isinstance(invocation.get("uncollapsed_path"), Path)
+            else script_path
+        )
+        try:
+            st = check_path.stat()
+        except (OSError, ValueError):
+            return False
+        return stat.S_ISREG(st.st_mode)
+    if isinstance(script_path, UnresolvedScript):
+        return True
+    return bool(inline_source)
 
 
 def main() -> int:
@@ -12151,9 +12796,22 @@ def main() -> int:
             invocations=invocations,
         )
     if args.check_execution or args.check_post_action:
-        if detections:
+        if args.check_post_action:
+            matched_pairs = [
+                (d, invocations[i] if i < len(invocations) else None)
+                for i, d in enumerate(detections)
+                if _detection_passes_post_action(
+                    d, invocations[i] if i < len(invocations) else None
+                )
+            ]
+            matched = [d for d, _inv in matched_pairs]
+            matched_invs = [inv for _d, inv in matched_pairs]
+        else:
+            matched = detections
+            matched_invs = invocations
+        if matched:
             if args.check_post_action and args.log_command:
-                _print_session_log_label(detections, cwd)
+                _print_session_log_label(matched, cwd, matched_invs)
             # The tracker reopens and runs the owned extraction next; it
             # proves inputs against the retired snapshot and deletes it.
             return 0
@@ -12181,7 +12839,7 @@ def main() -> int:
     git_sha = get_git_sha(cwd)
 
     events: list[dict] = []
-    unreadable: list[str] = []
+    unreadable: list[tuple[str, str]] = []
     budget = ConfigBudget()
     hash_budget = _HashBudget()
     # Several runner stages in one call: the n-th runner detection is the
@@ -12316,7 +12974,18 @@ def main() -> int:
             event["step"] = step
             events.append(event)
         elif isinstance(script_path, Path):
-            unreadable.append(str(script_path))
+            raw_word = None
+            has_exp = None
+            if invocation:
+                if invocation.get("kind") == "script":
+                    raw_word = invocation.get("script_word")
+                elif invocation.get("kind") == "runner":
+                    raw_word = invocation.get("runner_entry")
+                has_exp = invocation.get("script_has_expansion")
+            reason = _classify_unreadable_script(
+                script_path, raw_word, has_expansion=has_exp
+            )
+            unreadable.append((str(script_path), reason))
 
     if dropped and events:
         # A loop or generated chain of distinct runs: recording each with the
@@ -12338,9 +13007,12 @@ def main() -> int:
     if args.append_to is not None:
         # A detected script that is gone or unreadable at hook time (often a
         # temporary script the command itself removed) is neither an event
-        # nor nothing: name it on stdout so the tracker records a skip.
-        for path in unreadable:
-            sys.stdout.write(json.dumps({"unreadable_script": path}) + "\n")
+        # nor nothing: name it on stdout with a bounded reason code so the
+        # tracker records a skip whose failure class survives redaction.
+        for path, reason in unreadable:
+            sys.stdout.write(
+                json.dumps({"unreadable_script": path, "unreadable_reason": reason}) + "\n"
+            )
     return 0
 
 
@@ -12354,10 +13026,24 @@ EXIT_INTERNAL_ERROR = 70
 def _main_guarded() -> int:
     try:
         return main()
-    except Exception:  # noqa: BLE001 - any crash must be reported, not read as "no"
+    except Exception as exc:  # noqa: BLE001 - any crash must be reported, not read as "no"
         import traceback
 
         traceback.print_exc()
+        try:
+            scripts_dir = str(Path(__file__).resolve().parent)
+            if scripts_dir not in sys.path:
+                sys.path.insert(0, scripts_dir)
+            import lineage_redact as lr
+
+            diag = lr.build_extractor_crash_diagnostic(exc)
+            sys.stderr.write(
+                f"{lr.EXTRACTOR_DIAG_PREFIX}"
+                f"{json.dumps(diag, sort_keys=True, separators=(',', ':'))}\n"
+            )
+            sys.stderr.flush()
+        except Exception:  # noqa: BLE001 - never let diagnostic formatting mask exit 70
+            pass
         return EXIT_INTERNAL_ERROR
 
 

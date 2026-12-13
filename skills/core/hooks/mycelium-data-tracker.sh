@@ -242,8 +242,13 @@ MYCELIUM_POST_TOOL_EVENT_KIND=lineage
   # the same stream, so the manifest shows the gap instead of nothing.
   EXTRACTOR_STATUS=0
   EXTRACTOR_ERR=/dev/null
-  if [[ "$STRICT_CAPTURE" == "1" ]]; then
-    EXTRACTOR_ERR=$(mktemp "${TMPDIR:-/tmp}/mycelium-extractor-err.XXXXXX")
+  EXTRACTOR_ERR_TMP=$(mktemp "${TMPDIR:-/tmp}/mycelium-extractor-err.XXXXXX" 2>/dev/null) || EXTRACTOR_ERR_TMP=""
+  if [[ -n "$EXTRACTOR_ERR_TMP" ]]; then
+    EXTRACTOR_ERR="$EXTRACTOR_ERR_TMP"
+    trap 'if [[ -n "${EXTRACTOR_ERR_TMP:-}" ]]; then rm -f -- "$EXTRACTOR_ERR_TMP" 2>/dev/null || true; fi; mycelium_release_session_lock' EXIT
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
+    trap 'exit 129' HUP
   fi
   # Identity for the v2 record: host, host session, and the root its paths
   # are framed against. The host is kept even without a session id.
@@ -262,27 +267,51 @@ MYCELIUM_POST_TOOL_EVENT_KIND=lineage
     ${OBSERVATION_FLAGS[@]+"${OBSERVATION_FLAGS[@]}"} 2>"$EXTRACTOR_ERR") || EXTRACTOR_STATUS=$?
   if [[ "$STRICT_CAPTURE" == "1" ]]; then
     EXTRACTOR_DIAG=$(tail -c 1500 "$EXTRACTOR_ERR" 2>/dev/null || true)
-    rm -f "$EXTRACTOR_ERR"
+    if [[ -n "$EXTRACTOR_ERR_TMP" ]]; then
+      rm -f -- "$EXTRACTOR_ERR_TMP" 2>/dev/null || true
+      EXTRACTOR_ERR_TMP=""
+    fi
     if (( EXTRACTOR_STATUS != 0 )); then
       printf 'Mycelium data capture failed: extractor exited %s: %s\n' \
         "$EXTRACTOR_STATUS" "$EXTRACTOR_DIAG" >&3
       exit 70
     fi
+  elif (( EXTRACTOR_STATUS == 0 )) && [[ -n "$EXTRACTOR_ERR_TMP" ]]; then
+    rm -f -- "$EXTRACTOR_ERR_TMP" 2>/dev/null || true
+    EXTRACTOR_ERR_TMP=""
   fi
   if (( EXTRACTOR_STATUS != 0 )); then
+    EXTRACTOR_DETAIL="exit $EXTRACTOR_STATUS"
+    if [[ -n "$EXTRACTOR_ERR_TMP" ]]; then
+      EXTRACTOR_PARSED=$(python3 -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+import lineage_redact as lr
+detail = lr.parse_extractor_crash_stderr_file(sys.argv[2], int(sys.argv[3]))
+if detail:
+    print(detail)
+' "$HERE/../scripts" "$EXTRACTOR_ERR_TMP" "$EXTRACTOR_STATUS" 2>/dev/null || true)
+      if [[ -n "$EXTRACTOR_PARSED" ]]; then
+        EXTRACTOR_DETAIL="$EXTRACTOR_PARSED"
+      fi
+      rm -f -- "$EXTRACTOR_ERR_TMP" 2>/dev/null || true
+      EXTRACTOR_ERR_TMP=""
+    fi
     mycelium_record_lineage_skip "$EVENTS_FILE" "$TS" "$COMMAND" \
-      "extractor-failed" "exit $EXTRACTOR_STATUS" \
+      "extractor-failed" "$EXTRACTOR_DETAIL" \
       ${AGENT_FLAGS[@]+"${AGENT_FLAGS[@]}"} ${EXIT_FLAGS[@]+"${EXIT_FLAGS[@]}"}
   elif [[ -n "$EXTRACTOR_OUT" ]]; then
     # The extractor names each detected script it could not read (gone or
     # unreadable when the hook ran): an unknown execution, recorded as a gap.
+    # Prefix the bounded failure reason before redaction so committed manifests
+    # keep the class (`unresolved-variable`, `missing-file`, ...) without paths.
     while IFS= read -r UNREADABLE_LINE; do
       [[ -n "$UNREADABLE_LINE" ]] || continue
-      UNREADABLE_PATH=$(python3 -c \
-        'import json, sys; print(json.loads(sys.argv[1])["unreadable_script"])' \
+      UNREADABLE_DETAIL=$(python3 -c \
+        'import json, sys; d = json.loads(sys.argv[1]); p = d["unreadable_script"]; r = d.get("unreadable_reason"); print(f"{r}: {p}" if isinstance(r, str) and r else p)' \
         "$UNREADABLE_LINE" 2>/dev/null) || continue
       mycelium_record_lineage_skip "$EVENTS_FILE" "$TS" "$COMMAND" \
-        "script-unreadable" "$UNREADABLE_PATH" \
+        "script-unreadable" "$UNREADABLE_DETAIL" \
         ${AGENT_FLAGS[@]+"${AGENT_FLAGS[@]}"} ${EXIT_FLAGS[@]+"${EXIT_FLAGS[@]}"}
     done <<<"$EXTRACTOR_OUT"
   fi

@@ -10,6 +10,7 @@ import argparse
 import fcntl
 import json
 import os
+import stat
 import subprocess
 import sys
 import threading
@@ -622,3 +623,90 @@ def test_aged_markers_are_deleted_by_the_overlap_scan(tmp_path: Path) -> None:
     os.utime(marker, (ancient, ancient))
     assert io.unjournaled_open_calls(state, {}, "me") == []
     assert not marker.exists()
+
+
+def test_age_expired_interval_clears_its_open_marker(tmp_path: Path) -> None:
+    """When journal_event expires an interval past OPEN_INTERVAL_MAX_SECONDS and
+    compacts it out of the journal, its open marker is cleared too so it cannot
+    resurface as an unjournaled open call on the next observation."""
+    root, state = _repo(tmp_path), _state(tmp_path)
+    start = time.time_ns()
+    io.write_open_marker(state, "codex", "s1", "bg-old", tool="Bash", background=True)
+    io.journal_event(state, "pre", "bg-old", host="codex", session="s1", tool="Bash",
+                     background=True, now_ns=start)
+    marker = io._open_marker_path(state, "codex", "s1", "bg-old")
+    assert marker.exists()
+    later = start + (io.OPEN_INTERVAL_MAX_SECONDS + 5) * 1_000_000_000
+    _, intervals, expired = io.journal_event(
+        state, "pre", "fresh", host="codex", session="s2", tool="Bash", now_ns=later)
+    assert [i.call for i in expired] == ["bg-old"]
+    assert not marker.exists()
+    assert io.unjournaled_open_calls(state, intervals, "fresh") == []
+
+
+def test_age_expired_interval_never_unlinks_symlink_or_fifo_markers(tmp_path: Path) -> None:
+    """_publish_expired refuses to unlink through a symlinked marker directory,
+    or to unlink a symlinked or FIFO marker file."""
+    state = _state(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    victim = outside / "bg-dirlink"
+    victim.write_text("keep")
+
+    start = time.time_ns()
+    # 1. Symlinked session marker directory pointing outside io/open.
+    host_dir = state / "io" / "open" / "codex"
+    host_dir.mkdir(parents=True)
+    os.symlink(outside, host_dir / "s-dirlink")
+    io.journal_event(state, "pre", "bg-dirlink", host="codex", session="s-dirlink",
+                     tool="Bash", background=True, now_ns=start)
+
+    # 2. Symlinked marker file and FIFO marker file inside a real directory.
+    real_dir = host_dir / "s-files"
+    real_dir.mkdir()
+    target = outside / "target"
+    target.write_text("keep-target")
+    os.symlink(target, real_dir / "bg-symlink")
+    os.mkfifo(real_dir / "bg-fifo")
+    io.journal_event(state, "pre", "bg-symlink", host="codex", session="s-files",
+                     tool="Bash", background=True, now_ns=start)
+    io.journal_event(state, "pre", "bg-fifo", host="codex", session="s-files",
+                     tool="Bash", background=True, now_ns=start)
+
+    later = start + (io.OPEN_INTERVAL_MAX_SECONDS + 5) * 1_000_000_000
+    _, _, expired = io.journal_event(
+        state, "pre", "fresh", host="codex", session="s-fresh", tool="Bash", now_ns=later)
+    assert sorted(i.call for i in expired) == ["bg-dirlink", "bg-fifo", "bg-symlink"]
+    assert victim.exists()
+    assert target.exists()
+    assert (real_dir / "bg-symlink").is_symlink()
+    assert stat.S_ISFIFO(os.lstat(real_dir / "bg-fifo").st_mode)
+
+
+def test_plugin_root_heredoc_does_not_poison_session_observations(tmp_path: Path) -> None:
+    """Mycelium's documented P=$(cat .mycelium/plugin-root) prefix before a
+    multi-heredoc command must not open a permanent background interval."""
+    root, state = _repo(tmp_path), _state(tmp_path)
+    cmd = (
+        "P=$(cat .mycelium/plugin-root); S=\"$P/skills/core/scripts\"; "
+        "cat > out.md <<'EOF'\n## Statistics & causal inference\nEOF\n"
+        ".venv/bin/python - <<'PY'\nx = (1 & 2)\nPY"
+    )
+    pre_payload = json.dumps({
+        "hook_event_name": "PreToolUse",
+        "session_id": "s1",
+        "tool_use_id": "exec-1",
+        "tool_name": "Bash",
+        "tool_input": {"command": cmd},
+    })
+    assert io.hook(state, root, "codex", pre_payload) == 0
+    obs1 = io.post(state, host="codex", session="s1", call_id="exec-1", tool="Bash",
+                   repo_root=root, outcome="success", bash_exit=0, bash_cmd=cmd)
+    assert obs1 is not None and obs1["status"] == "no-known-overlap"
+    # A subsequent call in another session must stay clean, not overlap exec-1.
+    io.pre(state, host="codex", session="s2", call_id="exec-2", tool="Bash",
+           repo_root=root, snapshot=True)
+    obs2 = io.post(state, host="codex", session="s2", call_id="exec-2", tool="Bash",
+                   repo_root=root, outcome="success", bash_exit=0, bash_cmd="echo ok")
+    assert obs2 is not None and obs2["status"] == "no-known-overlap"
+    assert obs2["overlapping"] == []

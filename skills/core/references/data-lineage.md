@@ -149,7 +149,7 @@ instead of nothing, so a missing event is never read as "nothing ran":
 | `extractor-missing` | the extractor file is absent; recorded once per session, since no command can be classified | session raw stream, or unowned file |
 | `detector-failed` | with no transaction, the pre-reopen check crashed (`detail`: `exit N`; the detector exits 70 on an internal error, never 1, which means "not analysis") | `.mycelium/lineage-skips-unowned.ndjson` |
 | `no-transaction` | reopening was refused or failed (corrupt marker, busy lifecycle lock) | `.mycelium/lineage-skips-unowned.ndjson` |
-| `script-unreadable` | a detected script was gone or unreadable when the hook ran (`detail`: its path) | session raw stream |
+| `script-unreadable` | a detected script was gone or unreadable when the hook ran (`detail`: `<reason>: <path>`, committed as `<reason>: <v>` with bounded reason codes `unresolved-variable`, `missing-file`, `not-a-regular-file`, `permission-denied`, `io-error`) | session raw stream |
 
 ```json
 {"ts": "...", "kind": "skip", "skip_id": "9f1c...", "skip_reason": "extractor-failed",

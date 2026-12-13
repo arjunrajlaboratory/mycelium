@@ -833,6 +833,7 @@ def test_post_action_directive_names_the_configured_store(tmp_path: Path, isolat
     for name in ("learnings.md", "decisions.md", "conventions.md"):
         _living_at(repo)
         (repo / ".living" / name).write_text(f"# {name}\n", encoding="utf-8")
+    (repo / "analysis.py").write_text("print('ok')\n", encoding="utf-8")
     kdir = tmp_path / "custom-knowledge"
     env = {k: v for k, v in os.environ.items() if not k.startswith("MYCELIUM_")}
     env.update(HOME=str(isolated_home), MYCELIUM_HOOK_HOST="codex", MYCELIUM_KNOWLEDGE_DIR=str(kdir))

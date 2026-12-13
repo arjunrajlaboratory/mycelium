@@ -6,6 +6,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -322,7 +323,7 @@ def test_waiver_is_recorded(tmp_path: Path) -> None:
 def test_waiver_and_evidence_are_mutually_exclusive(tmp_path: Path) -> None:
     evidence = tmp_path / "claude.md"
     evidence.write_text("evidence\n")
-    with pytest.raises(gate.GateFailure, match="not both"):
+    with pytest.raises(gate.GateFailure, match="pass it alone"):
         gate.resolve_host_audits(
             _audit_args(
                 waive_host_audits="x", claude_audit_evidence=str(evidence)
@@ -331,11 +332,18 @@ def test_waiver_and_evidence_are_mutually_exclusive(tmp_path: Path) -> None:
         )
 
 
+# What a passing agy approval A/B prints (antigravity-cli.md, Approvals).
+AGY_EVIDENCE = (
+    "agy 1.5.30\naccept-edits PASS\nauto PASS\napproval A/B PASS\n"
+    "installed wrapper matches the candidate True\nhook check PASS\n"
+)
+
+
 def _evidence(tmp_path: Path, *names: str) -> dict[str, str]:
     paths = {}
     for name in names:
         path = tmp_path / f"{name}.md"
-        path.write_text("evidence\n")
+        path.write_text(AGY_EVIDENCE if name == "antigravity_cli" else "evidence\n")
         paths[f"{name}_audit_evidence"] = str(path)
     return paths
 
@@ -362,11 +370,11 @@ def test_antigravity_app_audit_needs_evidence_or_its_own_waiver(
     report = gate.GateReport(version="0.7.0")
     gate.resolve_host_audits(
         _audit_args(**evidence,
-                    waive_antigravity_app_audit="App unchanged since 0.11.0"),
+                    waive_antigravity_app_audit="App 2.38.1 unchanged since 0.11.0"),
         report,
     )
     assert "Antigravity CLI: " in report.host_audit
-    assert "Antigravity App: WAIVED: App unchanged since 0.11.0" in report.host_audit
+    assert "Antigravity App: WAIVED: App 2.38.1 unchanged since 0.11.0" in report.host_audit
 
 
 def test_all_four_host_audits_are_recorded(tmp_path: Path) -> None:
@@ -395,7 +403,7 @@ def test_app_evidence_and_app_waiver_are_mutually_exclusive(
 
 
 def test_global_waiver_excludes_antigravity_evidence(tmp_path: Path) -> None:
-    with pytest.raises(gate.GateFailure, match="not both"):
+    with pytest.raises(gate.GateFailure, match="pass it alone"):
         gate.resolve_host_audits(
             _audit_args(**_evidence(tmp_path, "antigravity_cli"),
                         waive_host_audits="x"),
@@ -414,13 +422,83 @@ def test_empty_antigravity_evidence_fails(tmp_path: Path) -> None:
         )
 
 
+@pytest.mark.parametrize("content, message", [
+    ("evidence\n", "lacks 'approval A/B PASS' and 'hook check PASS'"),
+    ("approval A/B PASS\n", "lacks 'hook check PASS'"),
+    ("hook check PASS\n", "lacks 'approval A/B PASS'"),
+    # A verdict quoted mid-line (e.g. in prose) is not the printed verdict.
+    ("note: approval A/B PASS and hook check PASS expected\n", "lacks"),
+])
+def test_agy_evidence_needs_the_approval_verdicts(
+    tmp_path: Path, content: str, message: str,
+) -> None:
+    evidence = _evidence(
+        tmp_path, "claude", "codex", "antigravity_cli", "antigravity_app"
+    )
+    Path(evidence["antigravity_cli_audit_evidence"]).write_text(content)
+    with pytest.raises(gate.GateFailure, match=re.escape(message)):
+        gate.resolve_host_audits(
+            _audit_args(**evidence), gate.GateReport(version="0.7.0")
+        )
+
+
+@pytest.mark.parametrize("failure", [
+    "approval A/B NOT PASSED", "hook check FAIL",
+])
+def test_agy_evidence_with_a_failed_run_is_refused(
+    tmp_path: Path, failure: str,
+) -> None:
+    # A failed run pasted beside a later passing one still needs a clean rerun.
+    evidence = _evidence(
+        tmp_path, "claude", "codex", "antigravity_cli", "antigravity_app"
+    )
+    Path(evidence["antigravity_cli_audit_evidence"]).write_text(
+        AGY_EVIDENCE + f"  {failure}\n"
+    )
+    with pytest.raises(gate.GateFailure, match=re.escape(repr(failure))):
+        gate.resolve_host_audits(
+            _audit_args(**evidence), gate.GateReport(version="0.7.0")
+        )
+
+
+@pytest.mark.parametrize("reason", [
+    "App unchanged",
+    # Versions of something other than the App do not count.
+    "App unchanged; agy 1.5.30 approval A/B passed",
+    "App unchanged since Mycelium 0.11.0",
+    # A partial version cannot show a patch-level App update.
+    "App 2.39 last audited",
+    "App 2.39.x unchanged",
+])
+def test_app_waiver_must_name_the_app_version(
+    tmp_path: Path, reason: str,
+) -> None:
+    evidence = _evidence(tmp_path, "claude", "codex", "antigravity_cli")
+    with pytest.raises(gate.GateFailure, match="App version last audited"):
+        gate.resolve_host_audits(
+            _audit_args(**evidence, waive_antigravity_app_audit=reason),
+            gate.GateReport(version="0.7.0"),
+        )
+
+
+def test_app_waiver_naming_the_app_version_is_accepted(tmp_path: Path) -> None:
+    evidence = _evidence(tmp_path, "claude", "codex", "antigravity_cli")
+    report = gate.GateReport(version="0.7.0")
+    gate.resolve_host_audits(
+        _audit_args(**evidence, waive_antigravity_app_audit=(
+            "App 2.39.0 last audited; agy approval A/B passed")),
+        report,
+    )
+    assert "WAIVED: App 2.39.0 last audited" in report.host_audit
+
+
 # ---------- Antigravity bundle ----------
 
 
 def _bundle_runner(calls, *, build_rc=0, validate_rc=0):
     def runner(command, cwd):
         calls.append((list(command), Path(cwd)))
-        if command[0] == "agy":
+        if Path(command[0]).name == "agy":
             return _result(validate_rc, stdout="validator output")
         return _result(build_rc, stderr="build output")
     return runner
@@ -441,7 +519,9 @@ def test_bundle_is_built_outside_the_candidate_and_validated(
     assert archive.name == "mycelium-0.7.0.zip"
     assert repo not in archive.parents
     assert "mycelium--v0.7.0/mycelium-0.7.0.zip" in build[build.index("--url") + 1]
-    assert validate == ["agy", "plugin", "validate", "--strict", str(archive)]
+    # Run by the absolute path found up front, not looked up again from tmp.
+    assert validate == [str(Path("/x/agy").resolve()), "plugin", "validate",
+                        "--strict", str(archive)]
     # agy runs in the temporary directory, never inside the candidate.
     assert validate_cwd == archive.parent
     assert report.checks[-1][0] == "antigravity-bundle"
@@ -495,7 +575,10 @@ def test_runner_allows_bytecode_even_if_the_shell_forbids_it(
         tmp_path,
     )
     assert result.returncode == 0, result.stderr
-    assert result.stdout.split() == ["False", gate._BYTECODE_PREFIX]
+    # One split: a TMPDIR with spaces puts spaces in the prefix.
+    assert result.stdout.rstrip("\n").split(" ", 1) == [
+        "False", gate._BYTECODE_PREFIX
+    ]
 
 
 def test_pytest_ladder_steps_get_ordinary_bytecode(
@@ -541,7 +624,7 @@ def test_empty_audit_evidence_fails(tmp_path: Path) -> None:
                 claude_audit_evidence=str(claude),
                 codex_audit_evidence=str(codex),
                 **_evidence(tmp_path, "antigravity_cli"),
-                waive_antigravity_app_audit="unit test",
+                waive_antigravity_app_audit="App 2.39.0 unit test",
             ),
             gate.GateReport(version="0.7.0"),
         )
@@ -632,6 +715,10 @@ def test_run_gate_reproves_cleanliness_after_the_ladder(tmp_path: Path) -> None:
     report = gate.run_gate(args, repo, runner)
     names = [name for name, _ in report.checks]
     assert "immutability" in names
+    # The bundle is checked, and before the ladder: it needs nothing from it.
+    assert names.index("antigravity-bundle") < names.index("ladder")
+    assert names.index("ladder") < names.index("immutability")
+    assert report.host_audit == "WAIVED: unit test"
     status_calls = [c for c in calls if c[:3] == ["git", "status", "--porcelain"]]
     assert len(status_calls) == 2
 
@@ -686,3 +773,132 @@ def test_summary_identifies_release_facts() -> None:
     # whatever the local checkout is on.
     assert 'git tag -a mycelium--v0.7.0 -m "Mycelium 0.7.0" abc1234' in summary
     assert "git tag mycelium--v0.7.0 " not in summary
+
+
+# ---------- review fixes: fail early, distinct evidence, real reasons ----------
+
+
+def _gate_args(**overrides):
+    base = dict(
+        version="0.7.0",
+        installed_root=None,
+        claude_audit_evidence=None,
+        codex_audit_evidence=None,
+        antigravity_cli_audit_evidence=None,
+        antigravity_app_audit_evidence=None,
+        waive_antigravity_app_audit=None,
+        waive_host_audits=None,
+        waive_antigravity_bundle_validation="unit test",
+        skip_knowledge_map=True,
+        output=None,
+    )
+    base.update(overrides)
+    return SimpleNamespace(**base)
+
+
+def _recording_runner(calls):
+    def runner(command, cwd):
+        calls.append(list(command))
+        if command[:2] == ["git", "rev-parse"]:
+            return _result(stdout="abc1234\n")
+        return _result()
+    return runner
+
+
+def test_missing_audit_evidence_fails_before_any_suite_runs(
+    tmp_path: Path,
+) -> None:
+    calls: list = []
+    with pytest.raises(gate.GateFailure, match="required release step"):
+        gate.run_gate(_gate_args(), _repo(tmp_path), _recording_runner(calls))
+    assert not any("pytest" in " ".join(c) for c in calls)
+    assert not any(c[:1] == ["bash"] for c in calls)
+
+
+def test_missing_agy_fails_before_any_suite_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(gate.shutil, "which", lambda _: None)
+    validate = gate.validate_antigravity_bundle
+    monkeypatch.setattr(
+        gate, "validate_antigravity_bundle",
+        lambda *a, **k: validate(*a, **{**k, "which": lambda _: None}),
+    )
+    calls: list = []
+    with pytest.raises(gate.GateFailure, match="not on PATH"):
+        gate.run_gate(
+            _gate_args(waive_host_audits="unit test",
+                       waive_antigravity_bundle_validation=None),
+            _repo(tmp_path), _recording_runner(calls),
+        )
+    assert not any("pytest" in " ".join(c) for c in calls)
+    # Nothing was even built: `agy` is looked for first.
+    assert not any("antigravity.py" in " ".join(c) for c in calls)
+
+
+@pytest.mark.parametrize("flag", [
+    "waive_host_audits", "waive_antigravity_app_audit",
+])
+def test_blank_audit_waiver_is_refused(tmp_path: Path, flag: str) -> None:
+    evidence = _evidence(tmp_path, "claude", "codex", "antigravity_cli")
+    args = _audit_args(**({} if flag == "waive_host_audits" else evidence),
+                       **{flag: "   "})
+    with pytest.raises(gate.GateFailure, match="needs a reason"):
+        gate.resolve_host_audits(args, gate.GateReport(version="0.7.0"))
+
+
+def test_blank_bundle_waiver_is_refused(tmp_path: Path) -> None:
+    calls: list = []
+    with pytest.raises(gate.GateFailure, match="needs a reason"):
+        gate.validate_antigravity_bundle(
+            _repo(tmp_path), "0.7.0", _bundle_runner(calls),
+            gate.GateReport(version="0.7.0"), waiver=" \t",
+            which=lambda _: None,
+        )
+    assert calls == []
+
+
+def test_blank_waiver_reason_is_refused_on_the_command_line() -> None:
+    args = gate.parse_args(["--version", "0.7.0", "--waive-host-audits", " "])
+    report_args = SimpleNamespace(
+        claude_audit_evidence=None, codex_audit_evidence=None,
+        antigravity_cli_audit_evidence=None,
+        antigravity_app_audit_evidence=None,
+        waive_antigravity_app_audit=None,
+        waive_host_audits=args.waive_host_audits,
+    )
+    with pytest.raises(gate.GateFailure, match="needs a reason"):
+        gate.resolve_host_audits(report_args, gate.GateReport(version="0.7.0"))
+
+
+def test_one_file_cannot_be_evidence_for_two_hosts(tmp_path: Path) -> None:
+    evidence = _evidence(tmp_path, "claude", "codex", "antigravity_cli")
+    with pytest.raises(gate.GateFailure, match="same file"):
+        gate.resolve_host_audits(
+            _audit_args(**evidence, antigravity_app_audit_evidence=evidence[
+                "antigravity_cli_audit_evidence"]),
+            gate.GateReport(version="0.7.0"),
+        )
+
+
+def test_evidence_aliases_are_the_same_file(tmp_path: Path) -> None:
+    evidence = _evidence(tmp_path, "claude", "codex", "antigravity_cli")
+    hard = tmp_path / "hard-link.md"
+    os.link(evidence["codex_audit_evidence"], hard)
+    soft = tmp_path / "sub" / ".." / "claude.md"
+    (tmp_path / "sub").mkdir()
+    for alias, flag in ((hard, "antigravity_app_audit_evidence"),
+                        (soft, "antigravity_app_audit_evidence")):
+        with pytest.raises(gate.GateFailure, match="same file"):
+            gate.resolve_host_audits(
+                _audit_args(**{**evidence, flag: str(alias)}),
+                gate.GateReport(version="0.7.0"),
+            )
+
+
+def test_global_waiver_with_app_waiver_names_the_conflict() -> None:
+    with pytest.raises(gate.GateFailure, match="already waives"):
+        gate.resolve_host_audits(
+            _audit_args(waive_host_audits="x", waive_antigravity_app_audit="y"),
+            gate.GateReport(version="0.7.0"),
+        )

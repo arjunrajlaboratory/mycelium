@@ -423,3 +423,82 @@ def test_locator_findings_and_new_locator_sources_validate(tmp_path: Path) -> No
     slash_src = {"path": "a.csv" + "/" * 1000 + "x", "sha256": csv_sha, "locator": {"key": "v"}}
     assert valid("value_source", slash_src) == []
     assert (time.monotonic() - t_rx) < 0.25
+
+
+def test_malformed_ids_and_capped_observations_produce_schema_valid_v2_manifest(
+    tmp_path: Path,
+) -> None:
+    """Malformed skip_id/event_id and capped/unavailable observations still yield a valid manifest_v2."""
+    import extract_data_lineage as stop
+
+    obs_dir = tmp_path / ".mycelium" / "io" / "obs" / "codex"
+    obs_dir.mkdir(parents=True)
+    (obs_dir / "s1.ndjson").write_text(
+        "\n".join([
+            json.dumps({
+                "kind": "observation",
+                "version": 1,
+                "observation_id": "codex:c1",
+                "host": "codex",
+                "host_session_id": "s1",
+                "status": "no-known-overlap",
+                "observed_at": "2026-12-12T15:08:00Z",
+                "changes": {
+                    "created": [{"path": "out/a.csv"}],
+                    "modified": [],
+                    "deleted": [],
+                    "counts": {"created": 2500, "modified": 0, "deleted": 0},
+                    "capped": True,
+                },
+            }),
+            json.dumps({
+                "kind": "observation",
+                "version": 1,
+                "observation_id": "codex:c2",
+                "host": "codex",
+                "host_session_id": "s1",
+                "status": "unavailable",
+                "observed_at": "2026-12-12T15:09:00Z",
+                "changes": None,
+            }),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    events_file = tmp_path / "events.ndjson"
+    events_file.write_text(
+        "\n".join([
+            json.dumps({"kind": "skip", "skip_id": ["bad"], "skip_reason": "script-unreadable"}),
+            json.dumps({
+                "kind": "data_command",
+                "event_id": {"bad": 1},
+                "signals": ["data-path"],
+                "observation_id": "codex:c1",
+                "observation_session": "s1",
+                "observation_status": "no-known-overlap",
+            }),
+            json.dumps({
+                "kind": "data_command",
+                "event_id": "",
+                "signals": ["observation-unavailable"],
+                "observation_id": "codex:c2",
+                "observation_session": "s1",
+                "observation_status": "unavailable",
+            }),
+            json.dumps({
+                "ts": "2026-12-12T15:00:00Z",
+                "event_id": "",
+                "script": "run.py",
+                "inputs": [],
+                "outputs": [],
+            }),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+
+    manifest = stop.extract(events_file, "sess-malformed", str(tmp_path), tmp_path / ".mycelium" / "io" / "obs")
+    assert valid("manifest_v2", manifest) == []
+    assert manifest["skipped"][0]["skip_id"] is None
+    assert all(isinstance(dc["event_id"], str) and dc["event_id"] for dc in manifest["data_commands"])
+    assert manifest["summary"]["observed_changes_capped"] is True
+    assert manifest["summary"]["observed_changes_incomplete"] is True
+    assert len(manifest["extraction_warnings"]) >= 3

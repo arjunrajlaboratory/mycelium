@@ -27,6 +27,8 @@ Usage:
     migrate_existing_repos.py --repo /path --dry-run
 """
 
+from __future__ import annotations
+
 import argparse
 import json
 import subprocess
