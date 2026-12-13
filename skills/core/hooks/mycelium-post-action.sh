@@ -50,10 +50,8 @@ SESSION_CWD=$(mycelium_json_get 'cwd' INPUT)
 if [[ -z "$SESSION_CWD" || ! -d "$SESSION_CWD" ]]; then
   SESSION_CWD=$(pwd)
 fi
-# Each host's exit evidence, read as the data tracker reads it: a background
-# launch has no status yet, Claude's PostToolUse is itself the proof of exit
-# 0 (never a number from the command's output), and a host without a
-# structured status (Codex) has none.
+# Read each host's exit evidence via the shared helper (see
+# mycelium_post_tool_bash_exit in mycelium-hook-lib.sh).
 mycelium_post_tool_bash_exit INPUT
 BASH_EXIT="$MYCELIUM_BASH_EXIT"
 DETECTOR="${MYCELIUM_EXECUTION_HELPER:-$HERE/../scripts/extract_data_lineage_event.py}"
