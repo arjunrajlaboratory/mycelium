@@ -1253,3 +1253,94 @@ def test_dvc_live_dir_walk_bounds_empty_subdirectory_count(repo, monkeypatch):
     out = files(steps_by_name(repo, "ef")["build"], "outputs")["analysis/ef/outputs"]
     assert out["hash_status"] == "directory"
     assert "members" not in out
+
+
+def test_export_record_budget_keeps_multi_dir_5000_members_under_4mib(repo):
+    import claim_declared_dag as cdd
+
+    def fake_members(prefix: str, count: int) -> list[dict]:
+        digest = "a" * 64
+        md5_hex = "b" * 32
+        return [
+            {
+                "path": f"{prefix}/item_{i:04d}.csv",
+                "sha256": digest,
+                "size_bytes": 12,
+                "hash_status": "matches-run",
+                "tool_hash": {"md5": md5_hex},
+            }
+            for i in range(count)
+        ]
+
+    step_rec = {
+        "step_id": "dvc:analysis/ef/dvc.yaml:big",
+        "tool": "dvc",
+        "step": "big",
+        "workflow_file": "analysis/ef/dvc.yaml",
+        "analysis": "ef",
+        "inputs": [
+            {
+                "path": "data/in_a",
+                "sha256": None,
+                "size_bytes": None,
+                "hash_status": "directory",
+                "tool_hash": {"md5": "1" * 32 + ".dir"},
+                "members": fake_members("data/in_a", 5000),
+            },
+            {
+                "path": "data/in_b",
+                "sha256": None,
+                "size_bytes": None,
+                "hash_status": "directory",
+                "tool_hash": {"md5": "2" * 32 + ".dir"},
+                "members": fake_members("data/in_b", 5000),
+            },
+        ],
+        "outputs": [
+            {
+                "path": "analysis/ef/outputs",
+                "sha256": None,
+                "size_bytes": None,
+                "hash_status": "directory",
+                "tool_hash": {"md5": "3" * 32 + ".dir"},
+                "members": fake_members("analysis/ef/outputs", 5000),
+            },
+        ],
+    }
+    rendered = eds._render("dvc", "analysis/ef/dvc.yaml", [step_rec])
+    assert len(rendered.encode("utf-8")) < 4 * 1024 * 1024
+    doc = json.loads(rendered)
+    for direction in ("inputs", "outputs"):
+        for item in doc["steps"][0][direction]:
+            if "members" in item:
+                assert len(item["members"]) == 5000  # never truncated to empty []
+    rec_path = repo / eds.record_path("dvc", "analysis/ef/dvc.yaml")
+    rec_path.parent.mkdir(parents=True, exist_ok=True)
+    rec_path.write_text(rendered, encoding="utf-8")
+    graph = cdd.load_declared_step_graph(repo)
+    assert not graph.gaps
+    assert "declared:dvc:analysis/ef/dvc.yaml:big" in graph.steps
+
+
+@needs_yaml
+def test_dvc_live_dir_walk_enforces_dir_cap_before_lstat_immediate_subdirs(repo, monkeypatch):
+    members = {"a.csv": b"1\n"}
+    _dvc_dir_pipeline(repo, members, write_cache=False)
+    for i in range(100):
+        (repo / f"analysis/ef/outputs/sub_{i:03d}").mkdir()
+    monkeypatch.setattr(eds, "_MAX_DIR_MEMBERS", 3)
+    real_lstat = os.lstat
+    subdir_lstats = 0
+
+    def counting_lstat(p, *args, **kwargs):
+        nonlocal subdir_lstats
+        if "sub_" in str(p):
+            subdir_lstats += 1
+        return real_lstat(p, *args, **kwargs)
+
+    monkeypatch.setattr(eds.os, "lstat", counting_lstat)
+    assert run(repo, "dvc") == 0
+    assert subdir_lstats == 0
+    out = files(steps_by_name(repo, "ef")["build"], "outputs")["analysis/ef/outputs"]
+    assert out["hash_status"] == "directory"
+    assert "members" not in out

@@ -665,7 +665,28 @@ def build_declared_step_graph(
                     continue
                 canonical_to_display.setdefault(canon_p, norm_p or canon_p)
                 if _is_dir_record(rec):
-                    _add_unique(dir_producers_by_prefix, canon_p, event_id)
+                    members = rec.get("members") if not isinstance(rec.get("recorded"), dict) else None
+                    if isinstance(members, list):
+                        # Verified directory membership: register the directory itself and ONLY
+                        # its exact verified members (not broad prefix containment), so stray files
+                        # inside the directory are never falsely credited as declared outputs.
+                        _add_unique(producers_by_output, canon_p, event_id)
+                        dir_prefix = canon_p + "/"
+                        for member in members:
+                            if not isinstance(member, dict):
+                                continue
+                            m_status = member.get("hash_status")
+                            if not isinstance(m_status, str) or m_status in _DECLARED_NO_PATH:
+                                continue
+                            m_raw_p = member.get("path")
+                            m_norm_p = _normalize_repo_rel_posix(m_raw_p)
+                            m_canon_p = _canonical_repo_rel(m_raw_p, root_real)
+                            if m_canon_p is None or not m_canon_p.startswith(dir_prefix):
+                                continue
+                            canonical_to_display.setdefault(m_canon_p, m_norm_p or m_canon_p)
+                            _add_unique(producers_by_output, m_canon_p, event_id)
+                    else:
+                        _add_unique(dir_producers_by_prefix, canon_p, event_id)
                 else:
                     _add_unique(producers_by_output, canon_p, event_id)
 

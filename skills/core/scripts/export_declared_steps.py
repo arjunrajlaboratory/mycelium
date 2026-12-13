@@ -109,6 +109,7 @@ CURRENT = frozenset({"matches-run", "at-export"})
 _MTIME_SLACK = 1e-6
 _MAX_DIR_MANIFEST_BYTES = 16 * 1024 * 1024
 _MAX_DIR_MEMBERS = 5000
+_MAX_RECORD_BYTES = 3_500_000  # Strictly under downstream 4 MiB reader caps.
 
 
 class ExportError(Exception):
@@ -586,10 +587,14 @@ def _verify_live_dvc_dir_members(
         walk_failed = True
 
     collected: list[tuple[str, str]] = []
-    dirs_seen = 0
+    dirs_queued = 1
     for dirpath, dirnames, filenames in os.walk(dir_path, followlinks=False, onerror=_on_error):
-        dirs_seen += 1
-        if walk_failed or dirs_seen > _MAX_DIR_MEMBERS:
+        if walk_failed:
+            return None
+        dirs_queued += len(dirnames)
+        if dirs_queued > _MAX_DIR_MEMBERS:
+            return None
+        if len(collected) + len(filenames) > _MAX_DIR_MEMBERS:
             return None
         dirnames.sort()
         filenames.sort()
@@ -601,8 +606,6 @@ def _verify_live_dvc_dir_members(
             except OSError:
                 return None
         for fname in filenames:
-            if len(collected) >= _MAX_DIR_MEMBERS:
-                return None
             full = base_dir / fname
             try:
                 if not stat.S_ISREG(os.lstat(full).st_mode):
@@ -1270,7 +1273,13 @@ def _load_records(root: Path, tool: str) -> dict[str, dict[str, Any]]:
     return records
 
 
-def _render(tool: str, source: str, steps: list[dict[str, Any]]) -> str:
+def _render(
+    tool: str,
+    source: str,
+    steps: list[dict[str, Any]],
+    *,
+    warnings: list[str] | None = None,
+) -> str:
     ordered = []
     for step in sorted(steps, key=lambda s: str(s.get("step_id"))):
         step = dict(step)
@@ -1285,7 +1294,32 @@ def _render(tool: str, source: str, steps: list[dict[str, Any]]) -> str:
             step[direction] = entries
         ordered.append(step)
     doc = {"schema": SCHEMA, "tool": tool, "source": source, "steps": ordered}
-    return json.dumps(doc, indent=2, sort_keys=True) + "\n"
+    text = json.dumps(doc, indent=2, sort_keys=True) + "\n"
+    if len(text.encode("utf-8")) > _MAX_RECORD_BYTES:
+        # Budget the complete serialized record across all directories so downstream
+        # readers' 4 MiB per-record cap is never exceeded: drop largest optional
+        # `members` lists cleanly (inputs before outputs) until strictly under budget.
+        candidates: list[tuple[int, int, str, str, dict[str, Any]]] = []
+        for step in ordered:
+            step_id = str(step.get("step_id") or "")
+            for direction in ("inputs", "outputs"):
+                prio = 0 if direction == "inputs" else 1
+                for item in step.get(direction) or []:
+                    if isinstance(item, dict) and isinstance(item.get("members"), list):
+                        est = len(json.dumps(item["members"], indent=2, sort_keys=True).encode("utf-8"))
+                        candidates.append((prio, -est, step_id, str(item.get("path") or ""), item))
+        candidates.sort(key=lambda c: (c[0], c[1], c[2], c[3]))
+        for _prio, _neg_est, _step_id, item_path, item in candidates:
+            item.pop("members", None)
+            if warnings is not None:
+                warnings.append(
+                    f"{source}: omitted optional directory members for {item_path} "
+                    f"to keep record under {_MAX_RECORD_BYTES} bytes"
+                )
+            text = json.dumps(doc, indent=2, sort_keys=True) + "\n"
+            if len(text.encode("utf-8")) <= _MAX_RECORD_BYTES:
+                break
+    return text
 
 
 @contextlib.contextmanager
@@ -1446,7 +1480,7 @@ def export(root: Path, tool: str) -> list[str]:
                                 "this checkout (a sparse checkout?); not written, so the "
                                 "committed record is not replaced")
                 continue
-            text = _render(tool, source, steps)
+            text = _render(tool, source, steps, warnings=warnings)
             if path.exists() and path.read_text(encoding="utf-8") == text:
                 continue
             path.parent.mkdir(parents=True, exist_ok=True)
