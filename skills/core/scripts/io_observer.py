@@ -791,6 +791,16 @@ def journal_event(
             own = intervals.get(own_key)
             if own is not None and own.post_seq is not None and not own.expired:
                 raise AlreadyClosed(call)
+        if event in ("post", "launch") and meta is not None:
+            own = intervals.get(own_key)
+            if (
+                own is not None
+                and own.expired
+                and isinstance(own.end_reason, str)
+                and own.end_reason in CONFIRMED_EXPIRE_REASONS
+            ):
+                meta["was_confirmed_expired"] = True
+                meta["confirmed_end_reason"] = own.end_reason
         for key, interval in intervals.items():
             if interval.post_seq is not None or key == own_key:
                 continue
@@ -986,6 +996,28 @@ def end_finished_background(state_dir: Path, *, host: str, session: str,
                          "journal": {"id": jid, "post_seq": end_seq}},
                         io_root=state_dir / "io")
     return ended
+
+
+def _read_unresolved_stand_in(path: Path) -> dict[str, Any] | None:
+    """Read an `.unresolved` stand-in JSON file without following links or
+    blocking on a FIFO."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        raw = os.read(fd, 65536)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def _write_unresolved_stand_in(snap: Path, payload: dict[str, Any]) -> None:
@@ -1264,37 +1296,43 @@ def codex_transcript_completed(transcript: Any, session: str, calls: set[str]) -
 
     Only reads a regular `.jsonl` file strictly contained under Codex's own
     sessions root (`$CODEX_HOME/sessions` or `~/.codex/sessions`), with no
-    symlinks at or below that root. Runs in a single O(N) pass over lines and
-    fails closed on any torn, malformed, or contradictory lifecycle evidence.
+    symlinks at or below that root. Runs in O(N) independent of ``len(calls)``
+    on intact non-lifecycle lines, and fails closed on torn, malformed, or
+    contradictory lifecycle evidence.
     """
     if not calls or not _is_contained_codex_transcript(transcript):
         return set()
     lines = _read_transcript_tail_lines(transcript)
     if lines is None:
         return set()
-    id_rx = re.compile(b"|".join(re.escape(call.encode("utf-8")) for call in sorted(calls)))
+    needles: dict[str, bytes] | None = None
     completed: set[str] = set()
     seen_completed: dict[str, tuple[str, int]] = {}
     doubtful: set[str] = set()
     for raw in lines:
-        if not raw:
+        stripped = raw.strip()
+        if not stripped:
             continue
         has_lifecycle = (
-            b"CommandExecution" in raw
-            or b"item_completed" in raw
-            or b"item_started" in raw
+            b"CommandExecution" in stripped
+            or b"item_completed" in stripped
+            or b"item_started" in stripped
         )
         if not has_lifecycle:
-            if id_rx.search(raw) is None:
+            # Fast O(len(line)) skip for intact non-lifecycle JSON objects.
+            if stripped.startswith(b"{") and stripped.endswith(b"}"):
                 continue
             try:
-                json.loads(raw)
+                json.loads(stripped)
             except ValueError:
-                for match in id_rx.finditer(raw):
-                    doubtful.add(match.group(0).decode("utf-8"))
+                if needles is None:
+                    needles = {call: call.encode("utf-8") for call in calls}
+                for call, needle in needles.items():
+                    if needle in stripped:
+                        doubtful.add(call)
             continue
         try:
-            line = json.loads(raw)
+            line = json.loads(stripped)
         except ValueError:
             # A torn lifecycle record could belong to any candidate call
             # (including one truncated before its id or with a JSON-escaped id).
@@ -1353,10 +1391,19 @@ def close_codex_completed(
     Bash calls (whose Pre affirmatively checked a non-empty command) that its
     own rollout transcript shows exited without a Post hook.
 
-    Also retries publication for any already-`host-completed` interval whose
-    `.snap` survived a transient observation-write failure on an earlier Stop.
-    Called only at Stop (`turn-end`) so a mid-turn yielded command still gets
-    its real PostToolUse when polled. Returns the closed/published call ids.
+    Durable 4-step protocol:
+      1. Append `expire` (`reason: "host-completed"`) to the journal under lock.
+      2. Immediately write the `.unresolved` stand-in with `published: False`
+         (and unlink any `.snap` file), so `.snap` can never be diffed by a late
+         Post/launch and retry state survives journal compaction.
+      3. Append the bounded `unavailable: call-unresolved` observation under a
+         shared lock deadline.
+      4. After `append_line` succeeds, rewrite `.unresolved` with
+         `published: True` and clear the open marker.
+
+    Also scans for any existing `.unresolved` stand-ins with `published: False`
+    from an earlier Stop whose `append_line` failed and retries steps 3–4.
+    Called only at Stop (`turn-end`). Returns the closed/retried call ids.
     """
     if host != "codex":
         return []
@@ -1380,42 +1427,45 @@ def close_codex_completed(
             )
         }
 
-    def retry_candidates(records: list[dict[str, Any]]) -> dict[str, Interval]:
-        found: dict[str, Interval] = {}
-        for i in _intervals(records).values():
-            if not (
-                i.expired
-                and i.end_reason == "host-completed"
-                and i.agent is None
-                and not i.background
-                and not i.detached
-                and i.tool == "Bash"
-                and i.host == host
-                and i.session == session
-                and i.call != exclude
-            ):
-                continue
-            snap = snapshot_path(state_dir, host, session, i.call)
-            if _io_dir_chain_safe(io_root, snap.parent):
-                with contextlib.suppress(OSError):
-                    if stat.S_ISREG(os.lstat(snap).st_mode):
-                        found[i.call] = i
+    def pending_stand_ins() -> list[tuple[str, dict[str, Any] | None, str | None, Path]]:
+        found: list[tuple[str, dict[str, Any] | None, str | None, Path]] = []
+        pre_dir = io_root / "pre" / _safe_component(host) / _safe_component(session)
+        if not _io_dir_chain_safe(io_root, pre_dir):
+            return found
+        with contextlib.suppress(OSError):
+            for entry in sorted(os.scandir(pre_dir), key=lambda e: e.name):
+                if not entry.name.endswith(".unresolved"):
+                    continue
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                entry_path = Path(entry.path)
+                data = _read_unresolved_stand_in(entry_path)
+                if (
+                    data is None
+                    or data.get("published") is not False
+                    or data.get("reason") != "host-completed"
+                ):
+                    continue
+                call = data.get("call")
+                if not isinstance(call, str) or not call or call == exclude:
+                    continue
+                bound = data.get("journal") if isinstance(data.get("journal"), dict) else None
+                root = data.get("repo_root") if isinstance(data.get("repo_root"), str) else None
+                found.append((call, bound, root, entry_path))
         return found
 
-    if not path.exists() or not _io_dir_chain_safe(io_root, path.parent):
+    done: set[str] = set()
+    if path.exists() and _io_dir_chain_safe(io_root, path.parent):
+        open_calls = open_candidates(_journal_records(path))  # lock-free: a hint only
+        if open_calls:
+            done = codex_transcript_completed(transcript, session, set(open_calls))
+    retries = pending_stand_ins()
+    if not done and not retries:
         return []
-    initial_records = _journal_records(path)  # lock-free: a hint only
-    open_calls = open_candidates(initial_records)
-    done = (
-        codex_transcript_completed(transcript, session, set(open_calls))
-        if open_calls
-        else set()
-    )
-    pending_retries = retry_candidates(initial_records)
-    if not done and not pending_retries:
-        return []
-    closed: list[str] = []
-    bounds: dict[str, dict[str, Any]] = {}
+
+    # Step 1: expire newly completed calls in the journal under lock.
+    newly_closed: list[str] = []
+    bounds: dict[str, dict[str, Any] | None] = {}
     if done:
         with _locked(path):
             records = _journal_records(path)
@@ -1440,15 +1490,18 @@ def close_codex_completed(
                     **({"jid": jid} if jid else {}),
                 }
                 lines.append(json.dumps(record, sort_keys=True) + "\n")
-                closed.append(call)
-                if jid:
-                    bounds[call] = {
+                newly_closed.append(call)
+                bounds[call] = (
+                    {
                         "id": jid,
                         "pre_seq": interval.pre_seq,
                         "post_seq": seq,
                         "expired": True,
                         "end_reason": "host-completed",
                     }
+                    if jid
+                    else None
+                )
             if lines:
                 fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK)
                 try:
@@ -1457,33 +1510,57 @@ def close_codex_completed(
                     _write_all(fd, "".join(lines).encode("utf-8"))
                 finally:
                     os.close(fd)
-    # Include any previously expired `host-completed` intervals whose `.snap`
-    # survived an earlier observation-append failure so Stop retries idempotently.
-    if pending_retries:
-        jid_now = next(
-            (r["jid"] for r in reversed(initial_records) if isinstance(r.get("jid"), str)), None
-        )
-        for call, interval in sorted(pending_retries.items()):
-            if call not in bounds:
-                closed.append(call)
-                if jid_now and isinstance(interval.post_seq, int):
-                    bounds[call] = {
-                        "id": jid_now,
-                        "pre_seq": interval.pre_seq,
-                        "post_seq": interval.post_seq,
-                        "expired": True,
-                        "end_reason": "host-completed",
-                    }
-    with lock_deadline(time.monotonic() + LOCK_WAIT_SECONDS):
-        for call in closed:
-            snap = snapshot_path(state_dir, host, session, call)
+
+    # Step 2: immediately write `.unresolved` (`published: False`) and drop
+    # `.snap` so retry state outlives journal compaction and no late Post can
+    # reuse the stale snapshot.
+    to_publish: list[tuple[str, dict[str, Any] | None, str | None, Path | None]] = []
+    seen_calls: set[str] = set()
+    for call in newly_closed:
+        seen_calls.add(call)
+        bound = bounds.get(call)
+        snap = snapshot_path(state_dir, host, session, call)
+        repo_root: str | None = None
+        stand_in_snap: Path | None = None
+        try:
+            _check_dir(io_root, snap.parent)
             snap_exists = False
-            repo_root: str | None = None
-            if _io_dir_chain_safe(io_root, snap.parent):
+            with contextlib.suppress(OSError):
+                if stat.S_ISREG(os.lstat(snap).st_mode):
+                    snap_exists = True
+                    repo_root = _snapshot_root(snap)
+            _write_unresolved_stand_in(
+                snap,
+                {
+                    "call": call,
+                    "reason": "host-completed",
+                    "journal": bound,
+                    "repo_root": repo_root,
+                    "published": False,
+                },
+            )
+            stand_in_snap = snap
+            if snap_exists:
                 with contextlib.suppress(OSError):
-                    if stat.S_ISREG(os.lstat(snap).st_mode):
-                        snap_exists = True
-                        repo_root = _snapshot_root(snap)
+                    os.unlink(snap)
+        except OSError:
+            # Unsafe/symlinked `pre` directory: leave external target untouched
+            # and still attempt best-effort observation publication below.
+            repo_root = None
+            stand_in_snap = None
+        to_publish.append((call, bound, repo_root, stand_in_snap))
+
+    for call, bound, repo_root, entry_path in retries:
+        if call in seen_calls:
+            continue
+        seen_calls.add(call)
+        snap = entry_path.with_name(entry_path.name[: -len(".unresolved")] + ".snap")
+        to_publish.append((call, bound, repo_root, snap))
+
+    # Steps 3 & 4: publish bounded observation, then mark `.unresolved`
+    # `published: True` and clear the open marker.
+    with lock_deadline(time.monotonic() + LOCK_WAIT_SECONDS):
+        for call, bound, repo_root, stand_in_snap in to_publish:
             record = {
                 "kind": "observation",
                 "version": OBSERVATION_VERSION,
@@ -1499,16 +1576,27 @@ def close_codex_completed(
                 ),
                 "observed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "changes": None,
-                "journal": bounds.get(call),
+                "journal": bound,
                 "repo_root": repo_root,
             }
             with contextlib.suppress(OSError):
                 append_line(observations_path(state_dir, host, session), record, io_root=io_root)
+                if stand_in_snap is not None and _io_dir_chain_safe(io_root, stand_in_snap.parent):
+                    stand_in_path = stand_in_snap.with_name(
+                        stand_in_snap.name[: -len(".snap")] + ".unresolved"
+                    )
+                    existing = _read_unresolved_stand_in(stand_in_path) or {}
+                    updated = {
+                        **existing,
+                        "call": call,
+                        "reason": "host-completed",
+                        "journal": bound,
+                        "repo_root": repo_root,
+                        "published": True,
+                    }
+                    _write_unresolved_stand_in(stand_in_snap, updated)
                 clear_open_marker(state_dir, host, session, call)
-                if snap_exists:
-                    _write_unresolved_stand_in(snap, {"call": call, "reason": "host-completed"})
-                    os.unlink(snap)
-    return closed
+    return [call for call, _, _, _ in to_publish]
 
 
 def close_denied(state_dir: Path, *, host: str, session: str, transcript: Any,
@@ -2263,12 +2351,22 @@ def post(
         }
     if own is not None and own.background:
         background = True
-    if own is not None and own.expired and own.end_reason in CONFIRMED_EXPIRE_REASONS:
+    confirmed_expired = (
+        (
+            own is not None
+            and own.expired
+            and isinstance(own.end_reason, str)
+            and own.end_reason in CONFIRMED_EXPIRE_REASONS
+        )
+        or journal_meta.get("was_confirmed_expired") is True
+    )
+    if confirmed_expired:
         # The journal already closed this call at an earlier Stop; a late Post
-        # must never diff the stale Pre snapshot against later checkout state
-        # or retire it to `.done` for input proofs.
-        if isinstance(observation.get("journal"), dict):
-            observation["journal"]["end_reason"] = own.end_reason
+        # (including a late background `launch`) must never diff a stale Pre
+        # snapshot against later checkout state or retire it to `.done`.
+        if isinstance(observation.get("journal"), dict) and own is not None and own.expired:
+            if isinstance(own.end_reason, str):
+                observation["journal"]["end_reason"] = own.end_reason
         observation["status"] = "unavailable"
         observation["reason"] = "own-interval-expired"
         append_line(observations_path(state_dir, host, session), observation,
@@ -3436,16 +3534,20 @@ def _launches_job(text: str) -> bool:
 _WAIT_EMPTY_STMT_RX = re.compile(r"[ \t]*(?:#[^\n]*)?")
 _WAIT_BARE_RAW_RX = re.compile(r"[ \t]*wait[ \t]*(?:#[^\n]*)?")
 _WAIT_BARE_TOP_RX = re.compile(r"[ \t]*wait[ \t]*")
+# Leading assignments disallow unquoted `~` (zsh `~nosuchuser` aborts).
+_WAIT_PREFIX_VAL_PLAIN = r"[A-Za-z0-9_./=,:@%+-]*"
 _WAIT_LEADING_ASSIGN_RX = re.compile(
-    rf"[ \t]*[A-Za-z_][A-Za-z0-9_]*={_PREFIX_VAL_PLAIN}"
-    rf"(?:{_PREFIX_VAL_SPECIAL}{_PREFIX_VAL_PLAIN})*[ \t]*(?:#[^\n]*)?"
+    rf"[ \t]*[A-Za-z_][A-Za-z0-9_]*={_WAIT_PREFIX_VAL_PLAIN}"
+    rf"(?:{_PREFIX_VAL_SPECIAL}{_WAIT_PREFIX_VAL_PLAIN})*[ \t]*(?:#[^\n]*)?"
 )
 _WAIT_PREFIX_ASSIGN_START_RX = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
-_WAIT_PLAIN_CMD_WORD_RX = re.compile(r"[A-Za-z0-9_./~][A-Za-z0-9_./:@%+~-]*(?=[ \t]|$)")
-# Pairwise-disjoint first chars (`[A-Za-z0-9_./:@%+~=-]`, `'`, `"`, `$`) so
+# Unquoted command word: no `~` (zsh named-dir abort), no `=` (zsh `=cmd` abort).
+_WAIT_PLAIN_CMD_WORD_RX = re.compile(r"[A-Za-z0-9_./][A-Za-z0-9_./:@%+-]*(?=[ \t]|$)")
+# Pairwise-disjoint first chars (`[A-Za-z0-9_./:@%+=-]`, `'`, `"`, `$`) so
 # scanning a composite safe word is strictly deterministic LL(1), O(N).
+# Disallows unquoted `~` so zsh `~nosuchuser` fails closed.
 _WAIT_SAFE_WORD_PART_RX = re.compile(
-    rf"[A-Za-z0-9_./:@%+~=-]+|'[^']*'|{_SIMPLE_DQUOTE}"
+    rf"[A-Za-z0-9_./:@%+=-]+|'[^']*'|{_SIMPLE_DQUOTE}"
     r"|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}"
 )
 _WAIT_FD_DUP_RX = re.compile(r"[0-9]*>&[0-9]+(?=[ \t]|$)")
@@ -3466,12 +3568,17 @@ _WAIT_FORBIDDEN_CMDS = frozenset({
 })
 
 
-def _scan_safe_word(text: str, pos: int, *, allow_empty: bool = False) -> int | None:
+def _scan_safe_word(
+    text: str, pos: int, *, allow_empty: bool = False, allow_leading_eq: bool = False
+) -> int | None:
     """Scan one composite safe word starting at ``pos`` up to whitespace or end
     of statement. Returns the new index, or None if any disallowed character
-    (glob, backslash, `$()`, backtick, `<`, `>`, etc.) appears."""
+    (glob, unquoted `~`, leading `=`, backslash, `$()`, backtick, `<`, `>`,
+    etc.) appears."""
     start = pos
     length = len(text)
+    if not allow_leading_eq and pos < length and text[pos] == "=":
+        return None  # zsh `=cmd` aborts if command is not found
     while pos < length and text[pos] not in " \t":
         matched = _WAIT_SAFE_WORD_PART_RX.match(text, pos)
         if matched is None:
@@ -3482,11 +3589,24 @@ def _scan_safe_word(text: str, pos: int, *, allow_empty: bool = False) -> int | 
     return pos
 
 
+def _arg_looks_like_shell_or_launcher(raw_arg: str) -> bool:
+    """True when a Form B argument token (even simply quoted) names a shell or
+    background launcher word (e.g. `uv run bash -c ...`, `uv run 'sh' ...`)."""
+    unquoted = raw_arg.replace("'", "").replace('"', "")
+    if not unquoted:
+        return False
+    base = os.path.basename(unquoted)
+    return (
+        _SHELL_WORD_RX.fullmatch(base) is not None
+        or _BACKGROUND_WORD_RX.search(unquoted) is not None
+    )
+
+
 def _is_safe_simple_command(raw_stmt: str) -> bool:
     """True when ``raw_stmt`` matches Form B of the synchronous `wait` grammar:
     optional `NAME=<simple>` prefixes, one unquoted non-shell/non-builtin
-    command word, and only safe arguments or safe output redirections. Linear
-    in ``len(raw_stmt)``."""
+    command word, and only safe arguments (none naming a shell or background
+    launcher) or safe output redirections. Linear in ``len(raw_stmt)``."""
     length = len(raw_stmt)
     pos = 0
 
@@ -3501,14 +3621,16 @@ def _is_safe_simple_command(raw_stmt: str) -> bool:
         assign = _WAIT_PREFIX_ASSIGN_START_RX.match(raw_stmt, pos)
         if assign is None:
             break
-        after = _scan_safe_word(raw_stmt, assign.end(), allow_empty=True)
+        after = _scan_safe_word(
+            raw_stmt, assign.end(), allow_empty=True, allow_leading_eq=True
+        )
         if after is None:
             return False
         pos = skip_ws(after)
     if pos >= length:
         return False
     # Command word must be an unquoted plain token (no quotes, escapes, globs,
-    # substitutions, redirections, or `=`).
+    # `~`, `=`, substitutions, or redirections).
     cmd_match = _WAIT_PLAIN_CMD_WORD_RX.match(raw_stmt, pos)
     if cmd_match is None:
         return False
@@ -3539,8 +3661,11 @@ def _is_safe_simple_command(raw_stmt: str) -> bool:
                 return False
             pos = skip_ws(after)
             continue
-        after = _scan_safe_word(raw_stmt, pos)
+        arg_start = pos
+        after = _scan_safe_word(raw_stmt, arg_start)
         if after is None:
+            return False
+        if _arg_looks_like_shell_or_launcher(raw_stmt[arg_start:after]):
             return False
         pos = skip_ws(after)
     return True
@@ -3646,10 +3771,8 @@ def starts_background_job(command: str) -> bool:
     if _BACKGROUND_WORD_RX.search(shell_text):
         return True
     if _BACKGROUND_AMP_RX.search(shell_text):
-        # `_all_ampersands_waited` positively validates every statement (no
-        # heredocs, no shell/launcher commands, bare `wait` after last `&`),
-        # so both True and False settle the result in O(N).
-        return not _all_ampersands_waited(reading)
+        if not _all_ampersands_waited(reading):
+            return True
     if _string_given_to_a_shell_launches(reading):
         return True
     opened: dict[int, int] = {}

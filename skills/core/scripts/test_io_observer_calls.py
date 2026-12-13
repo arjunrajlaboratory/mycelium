@@ -951,6 +951,11 @@ def test_background_detector_allows_synchronous_bare_wait(command: str) -> None:
         "sleep 1 & 2>&-exit; wait",
         "sleep 1 & : <<EOF\n${MISSING_VAR:?boom}\nEOF\nwait",
         "sleep 1 & cat <<'; wait;'\nxyz\n; wait;",
+        # Codex CLI review R2: shell arg to wrapper, zsh ~user and =cmd expansion aborts.
+        "uv run bash -c 'sleep 10 &' & wait",
+        "uv run 'bash' -c 'sleep 10 &' & wait",
+        "sleep 1 & echo ~no_such_project_user_12345/out; wait",
+        "sleep 1 & echo =missingcommand; wait",
     ],
 )
 def test_background_detector_fails_closed_on_unsafe_wait_patterns(command: str) -> None:
@@ -964,11 +969,13 @@ def test_background_detector_wait_check_is_linear() -> None:
     long_param = "a & echo " + "${X" * 20_000 + " " + "?" + "; wait"
     long_slash = "a & " + "/" * 50_000 + "x; wait"
     long_sh_tokens = "sleep 1 & echo " + "sh " * 4_000 + "; wait"
+    long_safe_args = "sleep 1 & echo " + "arg " * 4_000 + "; wait"
     start = time.process_time()
     assert not io.starts_background_job(long_wait)
     assert io.starts_background_job(long_param)
     assert not io.starts_background_job(long_slash)
-    assert not io.starts_background_job(long_sh_tokens)
+    assert io.starts_background_job(long_sh_tokens)
+    assert not io.starts_background_job(long_safe_args)
     assert time.process_time() - start < 4.0
 
 

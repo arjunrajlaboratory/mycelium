@@ -165,3 +165,7 @@
 {"args": ["sleep 1 & 2>&-exit; wait"], "expect": true, "note": "sync wait codex R1 P1: fd-close redirect attached to exit"}
 {"args": ["sleep 1 & : <<EOF\n${MISSING_VAR:?boom}\nEOF\nwait"], "expect": true, "note": "sync wait codex R1 P1: unquoted heredoc expansion aborts"}
 {"args": ["sleep 1 & cat <<'; wait;'\nxyz\n; wait;"], "expect": true, "note": "sync wait codex R1 P1: quoted heredoc delimiter fakes wait"}
+{"args": ["uv run bash -c 'sleep 10 &' & wait"], "expect": true, "note": "sync wait codex R2 P1: wrapper command passing bash -c as argument"}
+{"args": ["uv run 'bash' -c 'sleep 10 &' & wait"], "expect": true, "note": "sync wait codex R2 P1: wrapper command passing quoted bash -c as argument"}
+{"args": ["sleep 1 & echo ~no_such_project_user_12345/out; wait"], "expect": true, "note": "sync wait codex R2 P2: zsh unquoted ~user expansion aborts before wait"}
+{"args": ["sleep 1 & echo =missingcommand; wait"], "expect": true, "note": "sync wait codex R2 P2: zsh =cmd expansion aborts before wait"}

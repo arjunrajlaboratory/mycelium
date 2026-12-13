@@ -301,14 +301,21 @@ def test_codex_transcript_completed_tail_truncation(
 
 
 def test_codex_transcript_completed_scales_linearly_with_256_candidates(tmp_path: Path) -> None:
-    calls = {f"call_{i:04d}" for i in range(256)}
-    filler = [json.dumps({"type": "response_item", "payload": {"text": "x" * 200}})] * 2_000
-    done_lines = [_item_completed(f"call_{i:04d}") for i in range(0, 256, 2)]
+    calls = {f"exec-shared-prefix-{i:04d}" for i in range(256)}
+    filler = [
+        json.dumps(
+            {
+                "type": "response_item",
+                "payload": {"id": "exec-shared-prefix-999999", "text": "x" * 200},
+            }
+        )
+    ] * 4_000
+    done_lines = [_item_completed(f"exec-shared-prefix-{i:04d}") for i in range(0, 256, 2)]
     transcript = _transcript(tmp_path, *filler, *done_lines)
     start = time.process_time()
     found = io.codex_transcript_completed(str(transcript), SID, calls)
     elapsed = time.process_time() - start
-    assert found == {f"call_{i:04d}" for i in range(0, 256, 2)}
+    assert found == {f"exec-shared-prefix-{i:04d}" for i in range(0, 256, 2)}
     assert elapsed < 1.0
 
 
@@ -346,7 +353,10 @@ def test_close_codex_completed_closes_bounded_unresolved_and_stand_in(
     assert not snap.exists()
     stand_in = snap.with_name("call_A.unresolved")
     assert stand_in.exists()
-    assert json.loads(stand_in.read_text()) == {"call": "call_A", "reason": "host-completed"}
+    stand_in_data = json.loads(stand_in.read_text())
+    assert stand_in_data["call"] == "call_A"
+    assert stand_in_data["reason"] == "host-completed"
+    assert stand_in_data["published"] is True
 
     intervals = io._intervals(io._journal_records(io.journal_path(_state(project))))
     interval = intervals[io.interval_key("codex", SID, "call_A")]
@@ -366,11 +376,12 @@ def test_close_codex_completed_closes_bounded_unresolved_and_stand_in(
     assert obs["repo_root"] == os.path.realpath(project)
 
 
-def test_close_codex_completed_retries_idempotently_after_append_failure(
+def test_close_codex_completed_retries_idempotently_across_compaction(
     project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _pre(project, "call_A")
     snap = io.snapshot_path(_state(project), "codex", SID, "call_A")
+    stand_in = snap.with_name("call_A.unresolved")
     marker = io._open_marker_path(_state(project), "codex", SID, "call_A")
     transcript = _transcript(tmp_path, _item_completed("call_A"))
 
@@ -385,52 +396,111 @@ def test_close_codex_completed_retries_idempotently_after_append_failure(
 
     monkeypatch.setattr(io, "append_line", flaky_append)
 
-    # Stop #1: journal expires, but observation append fails -> marker & snap preserved!
+    # Stop #1: journal expires, .snap is immediately unlinked and replaced by
+    # `.unresolved` (`published: False`), while `append_line` fails -> marker stays.
     io.close_codex_completed(
         _state(project), host="codex", session=SID, transcript=str(transcript)
     )
-    assert snap.exists()
+    assert not snap.exists()
     assert marker.exists()
-    assert not snap.with_name("call_A.unresolved").exists()
+    assert stand_in.exists()
+    assert json.loads(stand_in.read_text())["published"] is False
     assert io._read_lines(io.observations_path(_state(project), "codex", SID)) == []
 
-    # Stop #2: retries publication for the already-expired interval, clears marker, writes stand-in.
+    # Trigger journal compaction so `call_A` is dropped from calls.ndjson before Stop #2!
+    _pre(project, "call_stale_other")
+    later_ns = time.time_ns() + (io.OPEN_INTERVAL_MAX_SECONDS + 10) * 1_000_000_000
+    io.journal_event(
+        _state(project), "pre", "call_trigger", host="codex", session=SID, tool="Bash",
+        now_ns=later_ns,
+    )
+    io.journal_event(
+        _state(project), "post", "call_trigger", host="codex", session=SID, tool="Bash",
+        now_ns=later_ns,
+    )
+    assert io.interval_key("codex", SID, "call_A") not in io._intervals(
+        io._journal_records(io.journal_path(_state(project)))
+    )
+
+    # Stop #2: retries publication from `.unresolved` despite compaction!
     retried = io.close_codex_completed(
         _state(project), host="codex", session=SID, transcript=str(transcript)
     )
     assert retried == ["call_A"]
-    assert not snap.exists()
     assert not marker.exists()
-    assert snap.with_name("call_A.unresolved").exists()
-    obs_records = io._read_lines(io.observations_path(_state(project), "codex", SID))
+    assert json.loads(stand_in.read_text())["published"] is True
+    obs_records = [
+        r for r in io._read_lines(io.observations_path(_state(project), "codex", SID))
+        if r.get("observation_id") == "codex:call_A"
+    ]
     assert len(obs_records) == 1
     assert obs_records[0]["journal"]["end_reason"] == "host-completed"
+    assert obs_records[0]["repo_root"] == os.path.realpath(project)
 
-    # Stop #3: idempotent no-op once snap is gone.
+    # Stop #3: idempotent no-op once `published: True` (no duplicate observation).
     assert (
         io.close_codex_completed(
             _state(project), host="codex", session=SID, transcript=str(transcript)
         )
         == []
     )
+    obs_after = [
+        r for r in io._read_lines(io.observations_path(_state(project), "codex", SID))
+        if r.get("observation_id") == "codex:call_A"
+    ]
+    assert len(obs_after) == 1
 
 
-def test_late_post_after_host_completed_never_diffs_surviving_snapshot(
+def test_close_codex_completed_retries_without_snapshot_after_append_failure(
     project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _pre(project, "call_A")
-    snap = io.snapshot_path(_state(project), "codex", SID, "call_A")
-    transcript = _transcript(tmp_path, _item_completed("call_A"))
+    _pre(project, "call_nosnap_retry", snapshot=False)
+    snap = io.snapshot_path(_state(project), "codex", SID, "call_nosnap_retry")
+    stand_in = snap.with_name("call_nosnap_retry.unresolved")
+    marker = io._open_marker_path(_state(project), "codex", SID, "call_nosnap_retry")
+    transcript = _transcript(tmp_path, _item_completed("call_nosnap_retry"))
 
-    # Simulate Stop #1 expiring journal while append_line fails so .snap survives.
-    monkeypatch.setattr(io, "append_line", lambda *a, **kw: (_ for _ in ()).throw(OSError("busy")))
+    real_append = io.append_line
+    calls_seen = {"n": 0}
+
+    def flaky_append(*args, **kwargs):
+        calls_seen["n"] += 1
+        if calls_seen["n"] == 1:
+            raise OSError("transient disk error")
+        return real_append(*args, **kwargs)
+
+    monkeypatch.setattr(io, "append_line", flaky_append)
     io.close_codex_completed(
         _state(project), host="codex", session=SID, transcript=str(transcript)
     )
-    assert snap.exists()
-    monkeypatch.undo()
+    assert stand_in.exists()
+    assert json.loads(stand_in.read_text())["published"] is False
+    assert marker.exists()
 
-    # Later file change happens after Stop.
+    retried = io.close_codex_completed(
+        _state(project), host="codex", session=SID, transcript=str(transcript)
+    )
+    assert retried == ["call_nosnap_retry"]
+    assert json.loads(stand_in.read_text())["published"] is True
+    assert not marker.exists()
+    obs_records = io._read_lines(io.observations_path(_state(project), "codex", SID))
+    assert len(obs_records) == 1
+    assert obs_records[0]["repo_root"] is None
+
+
+def test_late_post_after_host_completed_never_diffs_surviving_snapshot(
+    project: Path, tmp_path: Path
+) -> None:
+    _pre(project, "call_A")
+    snap = io.snapshot_path(_state(project), "codex", SID, "call_A")
+    saved_snap = snap.read_bytes()
+    transcript = _transcript(tmp_path, _item_completed("call_A"))
+    io.close_codex_completed(
+        _state(project), host="codex", session=SID, transcript=str(transcript)
+    )
+    # Synthesize a surviving `.snap` (e.g. crash between Step 1 and Step 2).
+    snap.write_bytes(saved_snap)
+
     (project / "out" / "later.csv").write_text("from-later-turn\n")
     late = _post(project, "call_A")
     assert late["status"] == "unavailable"
@@ -438,6 +508,76 @@ def test_late_post_after_host_completed_never_diffs_surviving_snapshot(
     assert late["changes"] is None
     assert not snap.exists()
     assert not io.done_snapshot_path(snap).exists()
+
+
+def test_late_background_launch_after_host_completed_never_diffs_and_reopens_background(
+    project: Path, tmp_path: Path
+) -> None:
+    _pre(project, "call_Y")
+    snap = io.snapshot_path(_state(project), "codex", SID, "call_Y")
+    saved_snap = snap.read_bytes()
+    transcript = _transcript(tmp_path, _item_completed("call_Y"))
+    assert io.close_codex_completed(
+        _state(project), host="codex", session=SID, transcript=str(transcript)
+    ) == ["call_Y"]
+    # Synthesize a surviving `.snap` to test late background `launch` Post.
+    snap.write_bytes(saved_snap)
+    (project / "out" / "leaked.csv").write_text("from-later-turn\n")
+
+    late = _post(project, "call_Y", background=True)
+    assert late["status"] == "unavailable"
+    assert late["reason"] == "own-interval-expired"
+    assert late["changes"] is None
+    assert not snap.exists()
+    assert not io.done_snapshot_path(snap).exists()
+
+    # The journal `launch` still reopened `call_Y` as an unbounded background job.
+    intervals = io._intervals(io._journal_records(io.journal_path(_state(project))))
+    interval = intervals[io.interval_key("codex", SID, "call_Y")]
+    assert interval.post_seq is None
+    assert interval.expired is False
+    assert interval.end_reason is None
+    assert interval.background is True
+
+    _pre(project, "call_W2")
+    (project / "out" / "after_late_bg.txt").write_text("AFTER_LATE_BG")
+    _post(project, "call_W2")
+    index = li.load(project, write=False)
+    rec = li.query_hash(index, _sha("AFTER_LATE_BG"), disk=False)["paths"][0]["writes"][0]["record"]
+    assert rec["status"] == "unknown"
+
+
+def test_lineage_index_guards_non_string_end_reason(project: Path) -> None:
+    _pre(project, "call_W1")
+    (project / "out" / "a.txt").write_text("A")
+    _post(project, "call_W1")
+    # Inject a corrupted observation record with list-valued `end_reason`.
+    io.append_line(
+        io.observations_path(_state(project), "codex", SID),
+        {
+            "kind": "observation",
+            "version": io.OBSERVATION_VERSION,
+            "observation_id": "codex:call_bad_reason",
+            "host": "codex",
+            "host_session_id": SID,
+            "tool": "Bash",
+            "status": "background",
+            "observed_at": "2026-12-13T00:00:00Z",
+            "changes": {"created": [], "modified": [], "deleted": [], "counts": {}},
+            "journal": {
+                "id": "j1",
+                "pre_seq": 1,
+                "post_seq": 2,
+                "expired": True,
+                "end_reason": ["host-completed"],
+            },
+            "repo_root": os.path.realpath(project),
+        },
+        io_root=_state(project) / "io",
+    )
+    index = li.load(project, write=False)
+    res = li.query_hash(index, _sha("A"), disk=False)
+    assert res["paths"][0]["writes"][0]["record"]["status"] == "unknown"
 
 
 def test_stand_in_replacement_is_atomic_and_preserves_preexisting_hard_link(
@@ -459,7 +599,10 @@ def test_stand_in_replacement_is_atomic_and_preserves_preexisting_hard_link(
     )
     # Atomic os.replace must NOT overwrite the hard-linked victim inode.
     assert victim.read_text() == "ORIGINAL-BYTES"
-    assert json.loads(stand_in.read_text()) == {"call": "call_A", "reason": "host-completed"}
+    stand_in_data = json.loads(stand_in.read_text())
+    assert stand_in_data["call"] == "call_A"
+    assert stand_in_data["reason"] == "host-completed"
+    assert stand_in_data["published"] is True
 
 
 def test_close_codex_completed_without_snapshot_still_writes_bounded_observation(
