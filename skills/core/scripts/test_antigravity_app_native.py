@@ -409,6 +409,61 @@ def test_deeply_nested_json_args_fail_closed_without_recursion_error(home):
         db.close()
 
 
+def test_duplicate_json_keys_in_store_args_are_rejected(home):
+    """P2-2 regression: duplicate JSON keys at any nesting level must be rejected rather than
+    silently keeping the last value."""
+    home, repo = home
+    db = Store(home)
+    target = str(repo / "notes.md")
+    edit_json = (f'{{"Path":{json.dumps(target)},"Edits":[{{"Target":1,"Target":"old",'
+                 f'"Replacement":"new"}}]}}')
+    edit_meta = ld(4, ld(1, "call-dup-edit") + ld(2, "edit_file") + ld(3, edit_json)) + \
+        ld(20, vi(2, 7) + ld(4, CID)) + step_times(None) + vi(38, 1)
+    edit_row = vi(1, 132) + vi(4, 3) + ld(5, edit_meta) + \
+        ld(140, ld(2, ld(6, ld(1, store.FILE_EDIT_TYPE) + ld(2, vi(1, store.EDIT_EDIT) + ld(2, target)))))
+
+    def cmd_row_with_raw_args(step, raw_json, *, status=3):
+        meta = ld(4, ld(1, f"call-dup-{step}") + ld(2, "run_command") + ld(3, raw_json)) + \
+            ld(20, vi(2, step) + ld(4, CID)) + step_times(None) + vi(38, 1)
+        if status != 3:
+            return vi(1, 132) + vi(4, status) + ld(5, meta) + ld(140, ld(2, b""))
+        result = ld(3, vi(1, 1)) + ld(6, COMMAND) + ld(7, str(repo))
+        terminal = ld(1, COMMAND) + ld(2, str(repo)) + vi(3, 0) + ld(4, "ok")
+        response = ld(3, ld(10, ld(3, terminal))) + ld(6, ld(1, store.RUN_COMMAND_TYPE) + ld(2, result))
+        return vi(1, 132) + vi(4, 3) + ld(5, meta) + ld(140, ld(2, response))
+
+    dup_cases = [
+        (8, f'{{"CommandLine":{json.dumps(COMMAND)},"NotificationTimeoutSeconds":0,"NotificationTimeoutSeconds":300}}'),
+        (9, f'{{"CommandLine":{json.dumps(COMMAND)},"BypassSandbox":"bad","BypassSandbox":true}}'),
+        (10, f'{{"CommandLine":{json.dumps(COMMAND)},"IsDaemon":true,"IsDaemon":false}}'),
+    ]
+    try:
+        db.put(7, edit_row)
+        with pytest.raises(store.Unverified, match="duplicate JSON keys"):
+            store.edit(CID, 7, "edit_file", target)
+        for step, raw in dup_cases:
+            db.put(step, cmd_row_with_raw_args(step, raw))
+            with pytest.raises(store.Unverified, match="duplicate JSON keys"):
+                store.command(CID, step, COMMAND)
+            db.put(step + 10, cmd_row_with_raw_args(step + 10, raw, status=6), status=6)
+            assert store.unposted_command_statuses(CID, [step + 10]) == {}
+            with pytest.raises(store.Unverified):
+                store.command(CID, step + 10, COMMAND)
+    finally:
+        db.close()
+
+
+def test_command_cwd_with_embedded_nul_is_rejected(home):
+    home, repo = home
+    db = Store(home)
+    try:
+        db.put(5, command_payload(f"{repo}\x00x"))
+        with pytest.raises(store.Unverified, match="not canonical"):
+            store.command(CID, 5, COMMAND)
+    finally:
+        db.close()
+
+
 # ---- Rejected evidence stays unresolved, never reaches lineage -----------------------------------
 
 def assert_unresolved(repo, calls, step="5"):
@@ -780,7 +835,8 @@ def test_batch_edit_file_accepts_exact_count_boundaries(home, count):
 
 
 @pytest.mark.parametrize("case", [
-    "missing-path", "path-not-str",
+    "missing-path", "path-not-str", "empty-path", "relative-path", "traversal-path", "nul-path",
+    "write-file-nul-path",
     "mixed-target", "mixed-replacement", "mixed-both", "empty-edits", "over-max-edits",
     "edits-none", "edits-dict", "edits-str", "edits-int", "item-not-dict",
     "item-missing-target", "item-missing-replacement", "item-extra-key",
@@ -795,6 +851,11 @@ def test_malformed_batch_edit_file_raises_unrecognized_shape(home, case):
     args = {
         "missing-path": {"Edits": one},
         "path-not-str": {"Path": None, "Edits": one},
+        "empty-path": {"Path": "", "Edits": one},
+        "relative-path": {"Path": "notes.md", "Edits": one},
+        "traversal-path": {"Path": f"{repo}/sub/../notes.md", "Edits": one},
+        "nul-path": {"Path": f"{target}\x00x", "Edits": one},
+        "write-file-nul-path": {"Path": f"{target}\x00x", "Content": "x", "Overwrite": True},
         "mixed-target": {"Path": target, "Edits": one, "Target": "x"},
         "mixed-replacement": {"Path": target, "Edits": one, "Replacement": "y"},
         "mixed-both": {"Path": target, "Edits": one, "Target": "x", "Replacement": "y"},
@@ -815,13 +876,14 @@ def test_malformed_batch_edit_file_raises_unrecognized_shape(home, case):
         "batch-as-create-kind": {"Path": target, "Edits": one},
         "write-file-with-edits": {"Path": target, "Edits": one},
     }[case]
-    name = "write_file" if case == "write-file-with-edits" else "edit_file"
-    kind = (store.EDIT_OVERWRITE if case == "write-file-with-edits" else
+    name = "write_file" if case in ("write-file-with-edits", "write-file-nul-path") else "edit_file"
+    kind = (store.EDIT_OVERWRITE if name == "write_file" else
             store.EDIT_CREATE if case == "batch-as-create-kind" else store.EDIT_EDIT)
+    typed_path = args["Path"] if isinstance(args.get("Path"), str) and args["Path"] else target
     try:
-        db.put(7, edit_payload(target, name=name, kind=kind, args=args))
+        db.put(7, edit_payload(target, name=name, kind=kind, args=args, typed_path=typed_path))
         with pytest.raises(store.UnrecognizedShape):
-            store.edit(CID, 7, name, target)
+            store.edit(CID, 7, name, typed_path)
         report = store.edit_shape_report()
         assert report["status"] == "unrecognized" and report["unrecognized"] == 1
     finally:

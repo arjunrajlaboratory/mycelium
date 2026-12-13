@@ -449,6 +449,39 @@ def test_app_command_with_a_pre_and_no_post_keeps_the_hosts_reason(app_project, 
         assert turn["unverified_provenance"]["5"] == reason
 
 
+@pytest.mark.parametrize("extra", [{"BypassSandbox": True}, {"NotificationTimeoutSeconds": 300}])
+def test_app_unposted_running_command_keeps_interval_open_across_stop(app_project, extra):
+    """P1 regression: a foreground command (e.g. BypassSandbox: true or NotificationTimeoutSeconds)
+    that got PreToolUse, no PostToolUse, and is still STATUS_RUNNING at Stop must keep its observer
+    interval open across Stop so a later turn's foreground command cannot steal sole attribution
+    for its writes."""
+    from test_antigravity_app_native import command_payload
+    home, repo, payload, db, session = app_project
+    bg = app_command_call(5)
+    bg["toolCall"]["args"].update(extra)
+    result, elapsed = run_wrapper(json.dumps(dict(payload, **bg)), host=ag.APP_HOST, env={"HOME": str(home)})
+    assert (result.stdout, result.returncode) == (ALLOW, 0) and elapsed < HARD_BOUND
+    db.put(5, command_payload(str(repo), step=5, command="python3 analysis.py",
+                              args=bg["toolCall"]["args"], status=2, completed=False, typed=False, block=False))
+    stop_result = app_stop(payload)
+    assert "still running" not in json.dumps(stop_result)
+    assert "turn-ended" not in (repo / ".mycelium/io/calls.ndjson").read_text()
+    # Next turn starts while step 5 is still running and writes out.csv beside step 11 (`echo hi`).
+    append(Path(payload["transcriptPath"]), step_index=10, source="USER_EXPLICIT", type="USER_INPUT", status="DONE")
+    turn1 = dict(payload, initialNumSteps=11)
+    ag.dispatch("PreInvocation", turn1, host=ag.APP_HOST)
+    fg = app_command_call(11, command="echo hi")
+    run_wrapper(json.dumps(dict(turn1, **fg)), host=ag.APP_HOST, env={"HOME": str(home)})
+    run_analysis(repo)  # step 5 writes out.csv while step 11 runs
+    db.put(11, command_payload(str(repo), step=11, command="echo hi", call_id="call-fg-11"))
+    ag.dispatch("PostToolUse", dict(turn1, error="", **fg), host=ag.APP_HOST)
+    from test_antigravity_app import CID as APP_CID
+    obs = io._read_lines(io.observations_path(repo / ".mycelium", ag.APP_HOST, f"{APP_CID}-turn-10"))[-1]
+    assert obs["observation_id"] == f"{ag.APP_HOST}:{ag.observer_call_id(11)}"
+    assert [o["call"] for o in obs["overlapping"]] == [ag.observer_call_id(5)], obs
+    assert_not_sole(repo)
+
+
 def test_app_bypass_sandbox_command_with_pre_and_no_post_keeps_hosts_reason(app_project):
     from test_antigravity_app_native import command_payload
     home, repo, payload, db, session = app_project

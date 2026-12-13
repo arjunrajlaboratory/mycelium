@@ -1634,7 +1634,9 @@ def _dispatch(event, payload, plugin_root, host):
                 """A run_command that got a PreToolUse and never a Post (killed, sent to the
                 background and stopped, denied) has no settle; if the host's own row says this
                 exact call did not finish, record that reason as settle_app_command would. Never
-                Pending: a RUNNING row here may be a background job, and Stop does not wait on it."""
+                blocks on Pending: a RUNNING row here may be a background job, and Stop does not
+                wait on it, but returns True when any unposted command may still be running so
+                Stop leaves its observer interval open."""
                 known = (set(turn["unresolved_commands"]) | set(turn["app_pending"]) | set(turn["app_bindings"])
                          | {a.split(":", 1)[0] for a in turn["actions"]})
                 steps = [step for step in unposted_command_steps(root, session_id)
@@ -1646,19 +1648,23 @@ def _dispatch(event, payload, plugin_root, host):
                     lookup_deadline = min(time.monotonic() + APP_UNPOSTED_LOOKUP_SECONDS,
                                           app_stop_deadline - APP_FINALIZE_RESERVE_SECONDS
                                           - app_store.SCAN_SECONDS - APP_RECOVERY_BATCH_MIN_SECONDS)
-                    found = app_store.unposted_command_statuses(cid, wanted, root=native_store,
-                                                                deadline=lookup_deadline)
+                    found, active = app_store.unposted_command_states(cid, wanted, root=native_store,
+                                                                      deadline=lookup_deadline)
                     for step in wanted:
-                        evidence[("unposted", step)] = found.get(step)
+                        evidence[("unposted", step)] = (found.get(step), step in active)
                 changed = False
+                running = False
                 for step in steps:
-                    not_done = evidence[("unposted", step)]
+                    not_done, is_active = evidence[("unposted", step)]
+                    if is_active:
+                        running = True
                     if not_done is not None:
                         turn["unresolved_commands"][str(step)] = HOST_NOT_DONE_TEMPLATE.format(
                             label=label, reason=str(not_done)[:300])
                         changed = True
                 if changed:
                     save()
+                return running
 
             def record_unverified_provenance():
                 """Record, once, every unresolved command not yet in unverified provenance."""
@@ -2489,8 +2495,7 @@ def _dispatch(event, payload, plugin_root, host):
                     except Exception:
                         pass
 
-                if app:
-                    record_unposted_commands()
+                unposted_running = record_unposted_commands() if app else False
                 if payload.get("terminationReason") not in {"NO_TOOL_CALL", "model_stop"} or payload.get("error"):
                     turn["status"] = "incomplete"
                     turn["reason"] = "Native cancellation, limit, or error; lifecycle evidence retained"
@@ -2553,11 +2558,12 @@ def _dispatch(event, payload, plugin_root, host):
                 elif app_stop_deadline is not None and app_stop_deadline <= time.monotonic():
                     result = {"decision": "block", "reason": "No time remains to start Mycelium finalization. Active state was preserved for retry."}
                 else:
-                    if FINAL_PENDING not in turn.get("unresolved_commands", {}).values():
+                    if FINAL_PENDING not in turn.get("unresolved_commands", {}).values() and not unposted_running:
                         # Nothing of this work cycle is still running: close the observer
                         # intervals of calls that got no Post (denied, failed, unrecorded), as
                         # Claude's Stop does, so they stop marking later calls as overlapping. A
-                        # command still running at the final allowance keeps its interval open.
+                        # command still running at Stop (or at the final allowance) keeps its
+                        # interval open so later foreground calls never steal its writes.
                         if observer_turn_end(root, session_id):
                             # Only a confirmed closure suppresses later edit observations: after
                             # a failed one, those intervals are still open and a valid callback

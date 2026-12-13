@@ -257,17 +257,18 @@ Limitations of the App preview:
   Live audits confirmed that shape on App 2.32.1 and 2.33.0. Another App
   version needs fresh native verification before relying on it.
 - Commands are credited only when that record shows a built-in `run_command`
-  that ran in the sandbox, with its working directory inside the project and
-  an explicit exit status. Prefer synchronous commands. A supported
-  asynchronous command stays pending and is credited only after the same
-  native step records a verified terminal result. Do not use `BypassSandbox`
-  or terminal-persistent commands; an explicit `false` for `BypassSandbox` or
-  `IsDaemon` is accepted. A bypassed or daemon command, or one whose evidence
-  is unavailable or inconsistent, is unresolved: no lineage is recorded for it,
-  and at Stop it is recorded as unverified provenance (in the session log, and
-  in `native-state.json` even when a session with no other work keeps no log)
-  instead of holding Stop. A command still running when the bounded Stop
-  allowance ends is recorded the same way.
+  with its working directory inside the project, an explicit exit status, and
+  either a sandboxed run or an explicit `BypassSandbox: true` request (trusted
+  CLI execution is still refused). Prefer synchronous sandboxed commands. A
+  supported asynchronous command stays pending and is credited only after the
+  same native step records a verified terminal result. Do not use daemon or
+  terminal-persistent commands (`IsDaemon: false` is accepted). A daemon
+  command, an unsandboxed command without explicit `BypassSandbox: true`, or
+  one whose evidence is unavailable or inconsistent is unresolved: no lineage
+  is recorded for it, and at Stop it is recorded as unverified provenance (in
+  the session log, and in `native-state.json` even when a session with no
+  other work keeps no log) instead of holding Stop. A command still running
+  when the bounded Stop allowance ends is recorded the same way.
 - Only successful built-in `write_file` and `edit_file` steps count as edits.
   A missed edit callback is recovered once from the step record at a normal
   Stop; other editing routes are not tracked.
@@ -312,8 +313,9 @@ python3 tools/antigravity.py doctor --profile cli \
 Run `agy` from `$WS` with the sandbox on (`agy --sandbox`, or the sandbox
 enabled in the CLI's settings) and ask it to set up Mycelium. Then rerun
 `doctor` with `--workspace "$WS"` to confirm opt-in; before initialization it
-reports `Git root has no .living opt-in`. Commands are credited only from a sandboxed
-step record, as in the App. Update, removal, Git-ignore and backup behavior
+reports `Git root has no .living opt-in`. Commands without explicit
+`BypassSandbox: true` are credited only from a sandboxed step record, as in
+the App. Update, removal, Git-ignore and backup behavior
 are the App profile's, with `--profile cli`. Start a new `agy` conversation
 after any package change.
 
@@ -395,15 +397,15 @@ the IDE; `write_file` and `edit_file` in the App). It observes a call only
 when the PostToolUse path would credit it: the same host-profile proof and
 exact native conversation directory, an opted-in Git root, a supported tool
 shape, and an active work cycle. A late event never starts one, and it never
-writes native state. A command it cannot snapshot but that can still run (an
-App daemon, sandbox bypass or unrecognised argument, an IDE `Cwd` outside the
-project, or a command arriving after its work cycle ended) is journaled
-without a snapshot as a background call in every opted-in root. Calls that run
-beside it are then marked overlapping, so none of them is credited with its
-writes. Turn end leaves such an interval open; only the journal's age bound
-closes it. In the IDE, a command is observed in the root that holds
-its `Cwd`. In the App, a command without `BypassSandbox` or `IsDaemon` is
-snapshotted in every opted-in root, because only the App's step record later
+writes native state. A command it cannot snapshot but that can still run (an App daemon, an
+invalid flag or unrecognised argument, an IDE `Cwd` outside the project, or a
+command arriving after its work cycle ended) is journaled without a snapshot as
+a background call in every opted-in root. Calls that run beside it are then
+marked overlapping, so none of them is credited with its writes. Turn end leaves
+such an interval open; only the journal's age bound closes it. In the IDE, a
+command is observed in the root that holds its `Cwd`. In the App, a supported
+`run_command` (excluding `IsDaemon: true`, invalid flags, or unknown arguments)
+is snapshotted in every opted-in root, because only the App's step record later
 proves where it ran. An edit is observed only outside `.living`, `.mycelium`
 and `.agents`. The observer's call id is `ag-step-<stepIdx>` in the session
 `<conversation>-turn-<user step>`, the same keys the adapter's PostToolUse

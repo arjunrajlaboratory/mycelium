@@ -404,7 +404,8 @@ def probe_mismatch(tool, args, W):
               args.get("Path") == os.path.join(W, "README.md") and
               args.get("Target") == "# approval fixture" and args.get("Replacement") == "# approval fixture (edited)")
     else:
-        ok = store.command_args_supported(args) and args.get("CommandLine") == COMMAND
+        ok = (store.command_args_supported(args) and args.get("CommandLine") == COMMAND
+              and args.get("BypassSandbox", False) is False)
     return None if ok else f"submitted {json.dumps(args, sort_keys=True)}"
 
 def arm(run):
