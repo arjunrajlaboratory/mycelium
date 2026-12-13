@@ -1081,3 +1081,175 @@ def test_r11_p3_2_reverify_sets_and_clears_drift_reason_hash_mismatch(repo):
     out_restored = files(steps_by_name(repo, "ef")["fit"], "outputs")["analysis/ef/outputs/summary.json"]
     assert out_restored["hash_status"] == "matches-run"
     assert "drift_reason" not in out_restored
+
+
+def _dvc_dir_manifest(members: dict[str, bytes]) -> tuple[bytes, str]:
+    """Serialize a DVC .dir manifest JSON and return (raw_bytes, '<md5>.dir')."""
+    entries = [{"md5": md5(data), "relpath": rel} for rel, data in sorted(members.items())]
+    raw = json.dumps(entries, sort_keys=True).encode("utf-8")
+    return raw, f"{md5(raw)}.dir"
+
+
+def _dvc_dir_pipeline(
+    repo: Path,
+    members: dict[str, bytes],
+    *,
+    legacy: bool = False,
+    write_cache: bool = False,
+    nfiles: int | None = None,
+) -> tuple[bytes, str]:
+    manifest_bytes, dir_md5 = _dvc_dir_manifest(members)
+    for rel, data in members.items():
+        put(repo, f"analysis/ef/outputs/{rel}", data)
+    put(repo, "data/raw/a.csv", "a\n")
+    put(repo, "analysis/ef/dvc.yaml", (
+        "stages:\n"
+        "  build:\n"
+        "    wdir: ../..\n"
+        "    cmd: python3 analysis/ef/scripts/build.py\n"
+        "    deps: [data/raw/a.csv]\n"
+        "    outs:\n"
+        "      - analysis/ef/outputs:\n"
+        f"          cache: {'true' if write_cache else 'false'}\n"
+    ))
+    hash_line = "" if legacy else "      hash: md5\n"
+    count = len(members) if nfiles is None else nfiles
+    put(repo, "analysis/ef/dvc.lock", (
+        "schema: '2.0'\nstages:\n  build:\n    cmd: python3 analysis/ef/scripts/build.py\n"
+        "    deps:\n" + lock_entry("data/raw/a.csv", b"a\n", legacy=legacy)
+        + "    outs:\n"
+        + f"    - path: analysis/ef/outputs\n{hash_line}      md5: {dir_md5}\n"
+        + f"      size: {sum(len(v) for v in members.values())}\n"
+        + f"      nfiles: {count}\n"
+    ))
+    if write_cache:
+        digest = dir_md5[:-4]
+        put(repo, f".dvc/cache/files/md5/{digest[:2]}/{digest[2:]}.dir", manifest_bytes)
+    return manifest_bytes, dir_md5
+
+
+@needs_yaml
+def test_dvc_uncached_dir_output_verifies_and_exports_members(repo):
+    members = {
+        "pair_atlas.csv": b"a,b\n1,2\n",
+        "sub/metrics.json": b'{"n": 42}\n',
+        "sub-extra/note.txt": b"hi\n",
+    }
+    _, dir_md5 = _dvc_dir_pipeline(repo, members, write_cache=False)
+    assert run(repo, "dvc") == 0
+    out = files(steps_by_name(repo, "ef")["build"], "outputs")["analysis/ef/outputs"]
+    assert out["hash_status"] == "directory"
+    assert out["sha256"] is None
+    assert out["tool_hash"] == {"md5": dir_md5}
+    exported = {m["path"]: m for m in out["members"]}
+    assert set(exported) == {
+        "analysis/ef/outputs/pair_atlas.csv",
+        "analysis/ef/outputs/sub/metrics.json",
+        "analysis/ef/outputs/sub-extra/note.txt",
+    }
+    for rel, raw in members.items():
+        m = exported[f"analysis/ef/outputs/{rel}"]
+        assert m["hash_status"] == "matches-run"
+        assert m["sha256"] == sha(raw)
+        assert m["size_bytes"] == len(raw)
+        assert m["tool_hash"] == {"md5": md5(raw)}
+
+
+@needs_yaml
+def test_dvc_cached_dir_output_tracks_member_drift_and_deletion(repo):
+    members = {
+        "clean.csv": b"ok\n",
+        "edited.csv": b"orig\n",
+        "gone.csv": b"bye\n",
+    }
+    _dvc_dir_pipeline(repo, members, write_cache=True)
+    put(repo, "analysis/ef/outputs/edited.csv", b"changed\n")
+    (repo / "analysis/ef/outputs/gone.csv").unlink()
+    assert run(repo, "dvc") == 0
+    out = files(steps_by_name(repo, "ef")["build"], "outputs")["analysis/ef/outputs"]
+    exported = {m["path"]: m for m in out["members"]}
+    assert exported["analysis/ef/outputs/clean.csv"]["hash_status"] == "matches-run"
+    assert exported["analysis/ef/outputs/clean.csv"]["sha256"] == sha(b"ok\n")
+    assert exported["analysis/ef/outputs/edited.csv"]["hash_status"] == "changed-since-run"
+    assert exported["analysis/ef/outputs/edited.csv"]["drift_reason"] == "hash-mismatch"
+    assert exported["analysis/ef/outputs/gone.csv"]["hash_status"] == "missing"
+    assert exported["analysis/ef/outputs/gone.csv"]["sha256"] is None
+
+
+@needs_yaml
+def test_dvc_uncached_dir_modified_after_run_omits_members(repo):
+    members = {"a.csv": b"1\n", "b.csv": b"2\n"}
+    _dvc_dir_pipeline(repo, members, write_cache=False)
+    put(repo, "analysis/ef/outputs/a.csv", b"tampered\n")
+    assert run(repo, "dvc") == 0
+    out = files(steps_by_name(repo, "ef")["build"], "outputs")["analysis/ef/outputs"]
+    assert out["hash_status"] == "directory"
+    assert "members" not in out
+
+
+@needs_yaml
+def test_dvc_tampered_cache_dir_manifest_is_rejected(repo):
+    members = {"a.csv": b"1\n"}
+    _, dir_md5 = _dvc_dir_pipeline(repo, members, write_cache=True)
+    digest = dir_md5[:-4]
+    # Tamper both cache manifest and live file so neither matches lock md5.
+    put(repo, f".dvc/cache/files/md5/{digest[:2]}/{digest[2:]}.dir",
+        json.dumps([{"md5": md5(b"fake\n"), "relpath": "a.csv"}]))
+    put(repo, "analysis/ef/outputs/a.csv", b"fake\n")
+    assert run(repo, "dvc") == 0
+    out = files(steps_by_name(repo, "ef")["build"], "outputs")["analysis/ef/outputs"]
+    assert out["hash_status"] == "directory"
+    assert "members" not in out
+
+
+@needs_yaml
+def test_dvc_dir_output_with_symlink_member_or_legacy_dvc2_omits_members(repo, tmp_path_factory):
+    outside = tmp_path_factory.mktemp("outside")
+    (outside / "secret.csv").write_text("secret\n")
+    members = {"a.csv": b"1\n"}
+    _dvc_dir_pipeline(repo, members, write_cache=False)
+    (repo / "analysis/ef/outputs/link.csv").symlink_to(outside / "secret.csv")
+    assert run(repo, "dvc") == 0
+    out = files(steps_by_name(repo, "ef")["build"], "outputs")["analysis/ef/outputs"]
+    assert out["hash_status"] == "directory"
+    assert "members" not in out
+
+    # Legacy DVC 2 (.dir without `hash: md5`) never emits verified members.
+    (repo / "analysis/ef/outputs/link.csv").unlink()
+    _dvc_dir_pipeline(repo, members, legacy=True, write_cache=False)
+    assert run(repo, "dvc") == 0
+    out_legacy = files(steps_by_name(repo, "ef")["build"], "outputs")["analysis/ef/outputs"]
+    assert out_legacy["hash_status"] == "directory"
+    assert "members" not in out_legacy
+
+
+@needs_yaml
+def test_reverify_updates_and_restores_dvc_dir_members(repo):
+    members = {"a.csv": b"orig\n"}
+    _dvc_dir_pipeline(repo, members, write_cache=False)
+    assert run(repo, "dvc") == 0
+    # Remove `build` from lock so re-export retains and reverifies it.
+    put(repo, "analysis/ef/dvc.lock", "schema: '2.0'\nstages: {}\n")
+    put(repo, "analysis/ef/outputs/a.csv", b"edited\n")
+    assert run(repo, "dvc") == 0
+    m = files(steps_by_name(repo, "ef")["build"], "outputs")["analysis/ef/outputs"]["members"][0]
+    assert m["hash_status"] == "changed-since-run"
+    assert m["drift_reason"] == "hash-mismatch"
+    put(repo, "analysis/ef/outputs/a.csv", b"orig\n")
+    assert run(repo, "dvc") == 0
+    m2 = files(steps_by_name(repo, "ef")["build"], "outputs")["analysis/ef/outputs"]["members"][0]
+    assert m2["hash_status"] == "matches-run"
+    assert "drift_reason" not in m2
+
+
+@needs_yaml
+def test_dvc_live_dir_walk_bounds_empty_subdirectory_count(repo, monkeypatch):
+    members = {"a.csv": b"1\n"}
+    _dvc_dir_pipeline(repo, members, write_cache=False)
+    for i in range(6):
+        (repo / f"analysis/ef/outputs/empty_{i}").mkdir()
+    monkeypatch.setattr(eds, "_MAX_DIR_MEMBERS", 3)
+    assert run(repo, "dvc") == 0
+    out = files(steps_by_name(repo, "ef")["build"], "outputs")["analysis/ef/outputs"]
+    assert out["hash_status"] == "directory"
+    assert "members" not in out

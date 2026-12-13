@@ -107,6 +107,8 @@ CURRENT = frozenset({"matches-run", "at-export"})
 # start before any input it reads is replaced, so only float noise is
 # allowed between them.
 _MTIME_SLACK = 1e-6
+_MAX_DIR_MANIFEST_BYTES = 16 * 1024 * 1024
+_MAX_DIR_MEMBERS = 5000
 
 
 class ExportError(Exception):
@@ -323,6 +325,34 @@ def _file_entry(hasher: Hasher, base: str, raw: str, tool_hash: dict[str, str] |
     return entry
 
 
+def _reverify_entry(hasher: Hasher, entry: dict[str, Any]) -> None:
+    if not isinstance(entry.get("path"), str):
+        return
+    recorded = entry.get("recorded") if isinstance(entry.get("recorded"), dict) else None
+    if recorded is None and entry.get("hash_status") in CURRENT \
+            and isinstance(entry.get("sha256"), str):
+        recorded = {"sha256": entry["sha256"], "size_bytes": entry.get("size_bytes"),
+                    "hash_status": entry["hash_status"]}
+    if recorded is None or recorded.get("hash_status") not in CURRENT \
+            or not isinstance(recorded.get("sha256"), str):
+        return
+    rel, status = _repo_path(hasher.root, "", entry["path"])
+    seen = hasher.file(rel) if rel is not None else {"status": status}
+    entry.pop("recorded", None)
+    entry.pop("drift_reason", None)
+    if seen["status"] == "hashed" and seen["sha256"] == recorded["sha256"]:
+        entry.update(sha256=recorded["sha256"], size_bytes=seen["size"],
+                     hash_status=recorded["hash_status"])
+    elif seen["status"] == "hashed":
+        entry.update(sha256=seen["sha256"], size_bytes=seen["size"],
+                     hash_status="changed-since-run",
+                     drift_reason="hash-mismatch",
+                     recorded=recorded)
+    else:
+        entry.update(sha256=None, size_bytes=None, hash_status=seen["status"],
+                     recorded=recorded)
+
+
 def _reverify(hasher: Hasher, step: dict[str, Any]) -> dict[str, Any]:
     """A recorded step, with each hash it vouches for checked against the
     file now. One that changed is `changed-since-run`, one that is gone
@@ -332,32 +362,14 @@ def _reverify(hasher: Hasher, step: dict[str, Any]) -> dict[str, Any]:
     step = json.loads(json.dumps(step))
     for direction in ("inputs", "outputs"):
         for entry in step.get(direction) or []:
-            if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+            if not isinstance(entry, dict):
                 continue
-            recorded = entry.get("recorded") if isinstance(entry.get("recorded"), dict) \
-                else None
-            if recorded is None and entry.get("hash_status") in CURRENT \
-                    and isinstance(entry.get("sha256"), str):
-                recorded = {"sha256": entry["sha256"], "size_bytes": entry.get("size_bytes"),
-                            "hash_status": entry["hash_status"]}
-            if recorded is None or recorded.get("hash_status") not in CURRENT \
-                    or not isinstance(recorded.get("sha256"), str):
-                continue
-            rel, status = _repo_path(hasher.root, "", entry["path"])
-            seen = hasher.file(rel) if rel is not None else {"status": status}
-            entry.pop("recorded", None)
-            entry.pop("drift_reason", None)
-            if seen["status"] == "hashed" and seen["sha256"] == recorded["sha256"]:
-                entry.update(sha256=recorded["sha256"], size_bytes=seen["size"],
-                             hash_status=recorded["hash_status"])
-            elif seen["status"] == "hashed":
-                entry.update(sha256=seen["sha256"], size_bytes=seen["size"],
-                             hash_status="changed-since-run",
-                             drift_reason="hash-mismatch",
-                             recorded=recorded)
-            else:
-                entry.update(sha256=None, size_bytes=None, hash_status=seen["status"],
-                             recorded=recorded)
+            _reverify_entry(hasher, entry)
+            members = entry.get("members")
+            if isinstance(members, list):
+                for member in members:
+                    if isinstance(member, dict):
+                        _reverify_entry(hasher, member)
     return step
 
 
@@ -441,12 +453,220 @@ def _lock_hash(entry: dict[str, Any]) -> tuple[dict[str, str] | None, bool, bool
         return None, True, False
     if md5.endswith(".dir"):
         if _valid_tool_digest("md5", md5, allow_dir=True):
-            return {"md5": md5}, True, True
+            # DVC 3 writes `hash: md5` for plain-bytes member md5s; DVC 2 wrote
+            # none and normalised text line endings before hashing members.
+            return {"md5": md5}, entry.get("hash") == "md5", True
         return {"md5": md5}, False, False
     # DVC 3 writes `hash: md5` for plain-bytes md5; DVC 2 wrote none and
     # hashed text files with line endings normalised. Malformed non-hex md5 is never comparable.
     comparable = entry.get("hash") == "md5" and _valid_tool_digest("md5", md5, allow_dir=False)
     return {"md5": md5}, comparable, False
+
+
+def _safe_member_relpath(raw: Any) -> str | None:
+    """Validate a member relpath inside a DVC .dir manifest."""
+    if not isinstance(raw, str) or not raw or "\x00" in raw or "\\" in raw or raw.startswith("/"):
+        return None
+    parts = raw.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    return raw
+
+
+def _strict_child_path(candidate: str, parent_dir: str) -> bool:
+    cand_parts = candidate.split("/")
+    dir_parts = parent_dir.split("/")
+    return len(cand_parts) > len(dir_parts) and cand_parts[:len(dir_parts)] == dir_parts
+
+
+def _dvc_dir_digest_matches(entries: list[dict[str, str]], expected_md5: str) -> bool:
+    """Whether ``entries`` serializes under DVC's .dir JSON format to ``expected_md5``."""
+    by_rel = sorted(entries, key=lambda e: e["relpath"])
+    by_parts = sorted(entries, key=lambda e: tuple(e["relpath"].split("/")))
+    orders = [by_rel] if by_rel == by_parts else [by_rel, by_parts]
+    has_non_ascii = any(not e["relpath"].isascii() for e in by_rel)
+    ascii_modes = (True, False) if has_non_ascii else (True,)
+    for ordered in orders:
+        for ensure_ascii in ascii_modes:
+            for separators in (None, (",", ":")):
+                payload = json.dumps(
+                    ordered,
+                    sort_keys=True,
+                    ensure_ascii=ensure_ascii,
+                    separators=separators,
+                ).encode("utf-8")
+                if hashlib.md5(payload).hexdigest() == expected_md5:
+                    return True
+    return False
+
+
+def _read_regular_bounded(path: Path, max_bytes: int) -> bytes | None:
+    """Read a non-symlink regular file up to ``max_bytes`` without blocking."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, max_bytes - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return None
+            chunks.append(chunk)
+        return b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _read_verified_dvc_dir_cache(root: Path, expected_md5: str) -> list[tuple[str, str]] | None:
+    """Return ``[(member_relpath, member_md5), ...]`` from a verified local `.dvc/cache` .dir file."""
+    candidates = (
+        f".dvc/cache/files/md5/{expected_md5[:2]}/{expected_md5[2:]}.dir",
+        f".dvc/cache/{expected_md5[:2]}/{expected_md5[2:]}.dir",
+    )
+    for cache_rel in candidates:
+        if _linked(root, cache_rel):
+            continue
+        raw = _read_regular_bounded(root / cache_rel, _MAX_DIR_MANIFEST_BYTES)
+        if raw is None or hashlib.md5(raw).hexdigest() != expected_md5:
+            continue
+        try:
+            doc = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            continue
+        if not isinstance(doc, list) or len(doc) > _MAX_DIR_MEMBERS:
+            continue
+        parsed: list[tuple[str, str]] = []
+        seen_paths: set[str] = set()
+        valid = True
+        for item in doc:
+            if not isinstance(item, dict):
+                valid = False
+                break
+            relpath = _safe_member_relpath(item.get("relpath"))
+            m_md5 = item.get("md5")
+            if (relpath is None or relpath in seen_paths
+                    or not isinstance(m_md5, str)
+                    or not _valid_tool_digest("md5", m_md5, allow_dir=False)):
+                valid = False
+                break
+            seen_paths.add(relpath)
+            parsed.append((relpath, m_md5.lower()))
+        if valid:
+            parsed.sort(key=lambda kv: kv[0])
+            return parsed
+    return None
+
+
+def _verify_live_dvc_dir_members(
+    root: Path,
+    hasher: Hasher,
+    rel: str,
+    expected_md5: str,
+    expected_nfiles: int | None,
+) -> list[dict[str, Any]] | None:
+    """Hash a non-linked live directory and return verified members iff its .dir MD5 matches."""
+    dir_path = _real_dir(root, rel)
+    if dir_path is None:
+        return None
+    walk_failed = False
+
+    def _on_error(_exc: OSError) -> None:
+        nonlocal walk_failed
+        walk_failed = True
+
+    collected: list[tuple[str, str]] = []
+    dirs_seen = 0
+    for dirpath, dirnames, filenames in os.walk(dir_path, followlinks=False, onerror=_on_error):
+        dirs_seen += 1
+        if walk_failed or dirs_seen > _MAX_DIR_MEMBERS:
+            return None
+        dirnames.sort()
+        filenames.sort()
+        base_dir = Path(dirpath)
+        for dname in dirnames:
+            try:
+                if stat.S_ISLNK(os.lstat(base_dir / dname).st_mode):
+                    return None
+            except OSError:
+                return None
+        for fname in filenames:
+            if len(collected) >= _MAX_DIR_MEMBERS:
+                return None
+            full = base_dir / fname
+            try:
+                if not stat.S_ISREG(os.lstat(full).st_mode):
+                    return None
+            except OSError:
+                return None
+            sub_rel = full.relative_to(dir_path).as_posix()
+            if _safe_member_relpath(sub_rel) is None:
+                return None
+            collected.append((sub_rel, f"{rel}/{sub_rel}"))
+    if walk_failed:
+        return None
+    if expected_nfiles is not None and len(collected) != expected_nfiles:
+        return None
+    manifest_entries: list[dict[str, str]] = []
+    members: list[dict[str, Any]] = []
+    for sub_rel, repo_rel in collected:
+        seen = hasher.file(repo_rel)
+        if seen.get("status") != "hashed":
+            return None
+        manifest_entries.append({"md5": seen["md5"], "relpath": sub_rel})
+        members.append({
+            "path": repo_rel,
+            "sha256": seen["sha256"],
+            "size_bytes": seen["size"],
+            "hash_status": "matches-run",
+            "tool_hash": {"md5": seen["md5"]},
+        })
+    if not _dvc_dir_digest_matches(manifest_entries, expected_md5):
+        return None
+    members.sort(key=lambda m: m["path"])
+    return members
+
+
+def _dvc_dir_members(
+    root: Path,
+    hasher: Hasher,
+    rel: str,
+    tool_hash: dict[str, str],
+    comparable: bool,
+    nfiles: Any,
+) -> list[dict[str, Any]] | None:
+    """Return cryptographically verified member entries for a DVC `.dir` output/input, or None."""
+    if not comparable:
+        return None
+    md5_val = tool_hash.get("md5")
+    if not isinstance(md5_val, str) or not md5_val.endswith(".dir") \
+            or not _valid_tool_digest("md5", md5_val, allow_dir=True):
+        return None
+    expected_md5 = md5_val[:-4].lower()
+    cached = _read_verified_dvc_dir_cache(root, expected_md5)
+    if cached is not None:
+        members: list[dict[str, Any]] = []
+        for sub_rel, m_md5 in cached:
+            entry = _file_entry(hasher, rel, sub_rel, {"md5": m_md5}, comparable=True)
+            if not isinstance(entry.get("path"), str) or not _strict_child_path(entry["path"], rel):
+                return None
+            members.append(entry)
+        members.sort(key=lambda m: m["path"])
+        return members
+    expected_nfiles = (
+        nfiles if isinstance(nfiles, int) and not isinstance(nfiles, bool) and nfiles >= 0 else None
+    )
+    return _verify_live_dvc_dir_members(root, hasher, rel, expected_md5, expected_nfiles)
 
 
 _MISSING = object()
@@ -678,9 +898,15 @@ def _dvc_steps(root: Path, hasher: Hasher,
                             _repo_path(root, base, item["path"])
                         if rel is not None and _linked(root, rel):
                             status = "linked"
-                        step[direction].append({
+                        dir_entry: dict[str, Any] = {
                             "path": rel or item["path"], "sha256": None, "size_bytes": None,
-                            "hash_status": status or "directory", "tool_hash": tool_hash})
+                            "hash_status": status or "directory", "tool_hash": tool_hash}
+                        if rel is not None and status is None and tool_hash is not None:
+                            members = _dvc_dir_members(
+                                root, hasher, rel, tool_hash, comparable, item.get("nfiles"))
+                            if members is not None:
+                                dir_entry["members"] = members
+                        step[direction].append(dir_entry)
                         continue
                     step[direction].append(_file_entry(hasher, base, item["path"], tool_hash,
                                                        comparable=comparable,
@@ -1049,8 +1275,14 @@ def _render(tool: str, source: str, steps: list[dict[str, Any]]) -> str:
     for step in sorted(steps, key=lambda s: str(s.get("step_id"))):
         step = dict(step)
         for direction in ("inputs", "outputs"):
-            step[direction] = sorted(step.get(direction) or [],
-                                     key=lambda f: str(f.get("path")))
+            entries = []
+            for item in sorted(step.get(direction) or [], key=lambda f: str(f.get("path"))):
+                if isinstance(item, dict) and isinstance(item.get("members"), list):
+                    item = dict(item)
+                    item["members"] = sorted(
+                        item["members"], key=lambda m: str(m.get("path") if isinstance(m, dict) else ""))
+                entries.append(item)
+            step[direction] = entries
         ordered.append(step)
     doc = {"schema": SCHEMA, "tool": tool, "source": source, "steps": ordered}
     return json.dumps(doc, indent=2, sort_keys=True) + "\n"
