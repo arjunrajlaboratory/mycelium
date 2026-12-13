@@ -20,6 +20,7 @@ HOOK_BUDGET = PLUGIN_ROOT / "skills" / "core" / "scripts" / "hook_budget.py"
 
 sys.path.insert(0, str(HOOK_BUDGET.parent))
 import hook_budget as hb  # noqa: E402
+from finalize_handoff import HANDOFF_SCHEMAS  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -406,13 +407,9 @@ def test_shortening_the_advisories_alone_leaves_the_whole_map() -> None:
     assert "[trimmed" not in out
 
 
-_HANDOFF_HEADINGS = (
-    "`## What was worked on`",
-    "`## Key decisions made`",
-    "`## Blockers & surprises`",
-    "`## Current state`",
-    "`## Next steps`",
-)
+# The schema Stop checks first, so a schema change cannot leave the compact
+# form stale while this test passes.
+_HANDOFF_HEADINGS = tuple(f"`{heading}`" for heading in HANDOFF_SCHEMAS[0])
 
 
 def _assert_keeps_stop_rules(line: str, path: str) -> None:
@@ -423,7 +420,7 @@ def _assert_keeps_stop_rules(line: str, path: str) -> None:
     assert positions == sorted(positions), line
     assert "Each needs a line or `- None.`" in line
     assert "`## Current state` (of the project)" in line
-    assert "other headings get a generic fallback at Stop" in line
+    assert "else Stop falls back to a generic handoff" in line
     assert "[details omitted to fit the SessionStart budget]" in line
 
 
@@ -454,10 +451,10 @@ def test_shortened_handoff_directive_keeps_the_rules_stop_relies_on(tmp_path: Pa
     # (Measured without the state path, which both repeat.)
     short_text, full_text = (ln.replace(state_dir, "") for ln in (short_line, full_line))
     assert len(short_text) <= len(full_text) * 0.6, (len(short_text), len(full_text))
-    # No longer than the first-sentence cut it replaces (to a few characters),
-    # so projects the budget fitted before still fit with their map.
+    # Shorter than the first-sentence cut it replaces, so a context that fit
+    # the cap exactly with the old cut still fits with its whole map.
     first_sentence = hb.shorten_advisory(full_line).replace(state_dir, "")
-    assert len(short_text) <= len(first_sentence) + 5, (len(short_text), len(first_sentence))
+    assert len(short_text) < len(first_sentence), (len(short_text), len(first_sentence))
     assert "[trimmed" not in ctx
     assert ctx.replace(short_line, full_line, 1) == full_ctx
 
