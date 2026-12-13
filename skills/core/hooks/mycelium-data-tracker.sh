@@ -45,6 +45,69 @@ MYCELIUM_HOOK_DIAG_FD=3
 # An event this hook could not record is lineage, not session work.
 MYCELIUM_POST_TOOL_EVENT_KIND=lineage
 
+OBS_POST_RAN=0
+OBS_POST_OK=0
+OBS_DONE_CONSUMED=0
+OBS_HOST=""
+OBS_SHARED=""
+OBS_SID=""
+OBS_CALL=""
+EXTRACTOR_ERR_TMP=""
+
+_mycelium_cleanup_retired_done_snapshot() {
+  if (( OBS_POST_RAN != 1 || OBS_DONE_CONSUMED != 0 )); then
+    return 0
+  fi
+  if [[ -z "${OBS_SHARED:-}" || -z "${OBS_HOST:-}" || -z "${OBS_SID:-}" || -z "${OBS_CALL:-}" ]]; then
+    return 0
+  fi
+  python3 -I -c '
+import contextlib, os, stat, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import io_observer
+state_dir = Path(sys.argv[2])
+if ".." in state_dir.parts:
+    sys.exit(0)
+done = io_observer.done_snapshot_path(
+    io_observer.snapshot_path(state_dir, sys.argv[3], sys.argv[4], sys.argv[5])
+)
+pre_root = state_dir / "io" / "pre"
+try:
+    rel_pre = done.parent.relative_to(pre_root)
+except ValueError:
+    sys.exit(0)
+if len(rel_pre.parts) != 2 or not io_observer._io_dir_chain_safe(state_dir / "io", done.parent):
+    sys.exit(0)
+dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+dfd = None
+try:
+    dfd = os.open(state_dir, dir_flags)
+    for part in ("io", "pre", *rel_pre.parts):
+        nxt = os.open(part, dir_flags, dir_fd=dfd)
+        os.close(dfd)
+        dfd = nxt
+    info = os.stat(done.name, dir_fd=dfd, follow_symlinks=False)
+    if stat.S_ISREG(info.st_mode):
+        os.unlink(done.name, dir_fd=dfd)
+except OSError:
+    pass
+finally:
+    if dfd is not None:
+        with contextlib.suppress(OSError):
+            os.close(dfd)
+' "$HERE/../scripts" "$OBS_SHARED" "$OBS_HOST" "$OBS_SID" "$OBS_CALL" >/dev/null 2>&1 || true
+}
+
+_mycelium_data_tracker_on_exit() {
+  if [[ -n "${EXTRACTOR_ERR_TMP:-}" ]]; then
+    rm -f -- "$EXTRACTOR_ERR_TMP" 2>/dev/null || true
+    EXTRACTOR_ERR_TMP=""
+  fi
+  _mycelium_cleanup_retired_done_snapshot || true
+  mycelium_release_session_lock || true
+}
+
 {
   INPUT=$(cat)
   mycelium_payload_preload INPUT 'get:tool_input.command' 'get:cwd' 'opt:session_id' \
@@ -102,13 +165,14 @@ MYCELIUM_POST_TOOL_EVENT_KIND=lineage
   if [[ -n "$OBS_SID" && -n "$OBS_CALL" && -f "$OBSERVER" ]] \
     && mycelium_valid_session_id "$OBS_SID" \
     && OBS_SHARED=$(mycelium__checked_shared_state_dir "$REPO_ROOT"); then
-    OBS_ARGS=(post --state-dir "$OBS_SHARED" --host "$(mycelium_hook_host)"
+    OBS_HOST="$(mycelium_hook_host)"
+    OBS_ARGS=(post --state-dir "$OBS_SHARED" --host "$OBS_HOST"
       --session "$OBS_SID" --call-id "$OBS_CALL" --tool Bash
       --repo-root "$REPO_ROOT" --outcome "$OUTCOME" --bash-cmd "$COMMAND")
     if [[ -n "$AGENT_ID" ]]; then OBS_ARGS+=(--agent-id "$AGENT_ID"); fi
     # Claude's transcript names calls the host refused (one run beside this
     # one in parallel): they are closed first, so they never count as overlap.
-    if [[ "$(mycelium_hook_host)" == "claude" ]]; then
+    if [[ "$OBS_HOST" == "claude" ]]; then
       OBS_TRANSCRIPT=$(mycelium_json_get_optional_string 'transcript_path' INPUT) \
         || OBS_TRANSCRIPT=""
       if [[ "$OBS_TRANSCRIPT" == /* ]]; then
@@ -128,10 +192,20 @@ MYCELIUM_POST_TOOL_EVENT_KIND=lineage
         OBS_ARGS+=(--task-id "$OBS_TASK_ID")
       fi
     fi
-    OBS_SUMMARY=$(python3 "$OBSERVER" "${OBS_ARGS[@]}" 2>/dev/null) \
-      || OBS_SUMMARY='{"status": "unavailable", "reason": "observer-failed"}'
-    [[ -n "$OBS_SUMMARY" ]] \
-      || OBS_SUMMARY='{"status": "unavailable", "reason": "observer-silent"}'
+    OBS_POST_RAN=1
+    OBS_POST_OK=0
+    trap _mycelium_data_tracker_on_exit EXIT
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
+    trap 'exit 129' HUP
+    OBS_POST_OK=1
+    if ! OBS_SUMMARY=$(python3 "$OBSERVER" "${OBS_ARGS[@]}" 2>/dev/null); then
+      OBS_SUMMARY='{"status": "unavailable", "reason": "observer-failed"}'
+      OBS_POST_OK=0
+    elif [[ -z "$OBS_SUMMARY" ]]; then
+      OBS_SUMMARY='{"status": "unavailable", "reason": "observer-silent"}'
+      OBS_POST_OK=0
+    fi
     OBSERVATION_FLAGS=(--observation-json "$OBS_SUMMARY")
   fi
   # The call's outcome reaches the lineage record even without an exit
@@ -196,6 +270,7 @@ MYCELIUM_POST_TOOL_EVENT_KIND=lineage
       ${EXIT_FLAGS[@]+"${EXIT_FLAGS[@]}"} \
       ${OBSERVATION_FLAGS[@]+"${OBSERVATION_FLAGS[@]}"} >/dev/null 2>&1 || CHECK_STATUS=$?
     if (( CHECK_STATUS == 1 )); then
+      if (( OBS_POST_OK == 1 )); then OBS_DONE_CONSUMED=1; fi
       exit 0
     elif (( CHECK_STATUS != 0 )); then
       mycelium_record_unowned_lineage_skip "$REPO_ROOT" "$INPUT" "$COMMAND" \
@@ -214,7 +289,7 @@ MYCELIUM_POST_TOOL_EVENT_KIND=lineage
       exit 0
     fi
   fi
-  trap mycelium_release_session_lock EXIT
+  trap _mycelium_data_tracker_on_exit EXIT
 
   TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   EVENTS_FILE="$STATE_DIR/mycelium-data-events.tmp"
@@ -245,7 +320,7 @@ MYCELIUM_POST_TOOL_EVENT_KIND=lineage
   EXTRACTOR_ERR_TMP=$(mktemp "${TMPDIR:-/tmp}/mycelium-extractor-err.XXXXXX" 2>/dev/null) || EXTRACTOR_ERR_TMP=""
   if [[ -n "$EXTRACTOR_ERR_TMP" ]]; then
     EXTRACTOR_ERR="$EXTRACTOR_ERR_TMP"
-    trap 'if [[ -n "${EXTRACTOR_ERR_TMP:-}" ]]; then rm -f -- "$EXTRACTOR_ERR_TMP" 2>/dev/null || true; fi; mycelium_release_session_lock' EXIT
+    trap _mycelium_data_tracker_on_exit EXIT
     trap 'exit 143' TERM
     trap 'exit 130' INT
     trap 'exit 129' HUP
@@ -265,6 +340,9 @@ MYCELIUM_POST_TOOL_EVENT_KIND=lineage
     ${AGENT_FLAGS[@]+"${AGENT_FLAGS[@]}"} \
     ${EXIT_FLAGS[@]+"${EXIT_FLAGS[@]}"} \
     ${OBSERVATION_FLAGS[@]+"${OBSERVATION_FLAGS[@]}"} 2>"$EXTRACTOR_ERR") || EXTRACTOR_STATUS=$?
+  if (( EXTRACTOR_STATUS == 0 && OBS_POST_OK == 1 )); then
+    OBS_DONE_CONSUMED=1
+  fi
   if [[ "$STRICT_CAPTURE" == "1" ]]; then
     EXTRACTOR_DIAG=$(tail -c 1500 "$EXTRACTOR_ERR" 2>/dev/null || true)
     if [[ -n "$EXTRACTOR_ERR_TMP" ]]; then
