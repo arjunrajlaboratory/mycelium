@@ -28,6 +28,15 @@ HANDOFF_SCHEMAS = (
         "## Relevant Files",
     ),
 )
+# The one statement of the optional handoff subsections. Every instruction
+# that asks for the handoff carries this sentence verbatim (pinned by
+# test_handoff_contract.py); the validator requires only the ## headings.
+HANDOFF_OPTIONAL_SUBSECTIONS_RULE = (
+    "The `### Locked decisions` subsection (under `## Key decisions made`) "
+    "and the `### Dead ends — do not redo` subsection (under "
+    "`## Blockers & surprises`) are optional; Stop accepts a handoff "
+    "without them."
+)
 _STATUS_BLOCK = re.compile(
     rf"{re.escape(STATUS_BEGIN)}.*?{re.escape(STATUS_END)}\n*", re.DOTALL
 )

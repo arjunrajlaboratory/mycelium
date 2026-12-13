@@ -1295,7 +1295,12 @@ section, a stripped "Stop pending" bullet).
 
 **Invariant:** Every instruction that asks for the handoff names the exact
 canonical headings in order, and a test checks them against
-`finalize_handoff.HANDOFF_SCHEMAS`. A fresh handoff that the validator would
+`finalize_handoff.HANDOFF_SCHEMAS`. Optional structure is stated the same way
+everywhere too: the `### Locked decisions` and `### Dead ends` subsections are
+described only by `finalize_handoff.HANDOFF_OPTIONAL_SUBSECTIONS_RULE`, which
+`test_handoff_contract.py` requires verbatim in every text that names them (the
+0.12.0 reminder listed them among the required headings while Stop ignored
+them). A fresh handoff that the validator would
 reject blocks Stop once per transaction, with a reason that names the missing,
 duplicated, misordered and empty sections and any stripped Stop-status line.
 The marker that spends that block holds the transaction's session ID. A retry

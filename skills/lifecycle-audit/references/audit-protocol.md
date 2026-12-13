@@ -115,6 +115,10 @@ The fresh agent should:
    these exact headings once each, in the listed order, with a nonblank body in
    every section: `## What was worked on`, `## Key decisions made`,
    `## Blockers & surprises`, `## Current state`, and `## Next steps`.
+   The `### Locked decisions` subsection (under `## Key decisions made`) and
+   the `### Dead ends — do not redo` subsection (under
+   `## Blockers & surprises`) are optional; Stop accepts a handoff without
+   them.
 
 ## Evidence table
 
