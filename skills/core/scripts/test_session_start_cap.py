@@ -404,3 +404,104 @@ def test_shortening_the_advisories_alone_leaves_the_whole_map() -> None:
     assert map_piece in out  # "## By tag" included
     assert handoff in out
     assert "[trimmed" not in out
+
+
+_HANDOFF_HEADINGS = (
+    "`## What was worked on`",
+    "`## Key decisions made`",
+    "`## Blockers & surprises`",
+    "`## Current state`",
+    "`## Next steps`",
+)
+
+
+def _assert_keeps_stop_rules(line: str, path: str) -> None:
+    """The rules Stop acceptance depends on, in a shortened handoff directive."""
+    assert line.startswith("SESSION HANDOFF PATH:"), line
+    assert f"{path}/last-session.md" in line
+    positions = [line.index(heading) for heading in _HANDOFF_HEADINGS]
+    assert positions == sorted(positions), line
+    assert "Each needs a line or `- None.`" in line
+    assert "`## Current state` (of the project)" in line
+    assert "other headings get a generic fallback at Stop" in line
+    assert "[details omitted to fit the SessionStart budget]" in line
+
+
+def test_shortened_handoff_directive_keeps_the_rules_stop_relies_on(tmp_path: Path) -> None:
+    # Just over the cap, the handoff directive (the longest fixed advisory) is
+    # the one shortened. Its first sentence only lists the headings; Stop also
+    # needs the `- None.` rule, the Current-state rule and the fallback
+    # warning, so the hook supplies a compact form that keeps them.
+    repo = _deep_dir(tmp_path) / "handoff-repo"
+    _init_git_repo(repo)
+    _write_tagged_learnings(repo, 40)
+
+    full_ctx = _run_health(repo, {"MYCELIUM_SESSION_START_MAX_CHARS": "0"})[
+        "hookSpecificOutput"
+    ]["additionalContext"]
+    full_line = next(ln for ln in full_ctx.splitlines() if ln.startswith("SESSION HANDOFF PATH:"))
+    state_dir = full_line.split(" to ", 1)[1].split("/last-session.md", 1)[0]
+    cap = len(full_ctx) - 100
+
+    ctx = _run_health(repo, {"MYCELIUM_SESSION_START_MAX_CHARS": str(cap)})[
+        "hookSpecificOutput"
+    ]["additionalContext"]
+    assert len(ctx) <= cap
+    short_line = next(ln for ln in ctx.splitlines() if ln.startswith("SESSION HANDOFF PATH:"))
+    _assert_keeps_stop_rules(short_line, state_dir)
+    # Meaningfully shorter, and shortening it alone was enough: nothing else
+    # was trimmed.
+    # (Measured without the state path, which both repeat.)
+    short_text, full_text = (ln.replace(state_dir, "") for ln in (short_line, full_line))
+    assert len(short_text) <= len(full_text) * 0.6, (len(short_text), len(full_text))
+    # No longer than the first-sentence cut it replaces (to a few characters),
+    # so projects the budget fitted before still fit with their map.
+    first_sentence = hb.shorten_advisory(full_line).replace(state_dir, "")
+    assert len(short_text) <= len(first_sentence) + 5, (len(short_text), len(first_sentence))
+    assert "[trimmed" not in ctx
+    assert ctx.replace(short_line, full_line, 1) == full_ctx
+
+
+def test_budget_uses_a_supplied_short_form_and_the_cli_parses_it() -> None:
+    handoff = (
+        "SESSION HANDOFF PATH: Write the handoff to /s/last-session.md using "
+        "`## What was worked on`, `## Next steps`. " + "Detail sentence. " * 40
+    )
+    short = (
+        "SESSION HANDOFF PATH: Write the handoff to /s/last-session.md. Each section "
+        "needs a line or `- None.`. [details omitted to fit the SessionStart budget]"
+    )
+    transfer = "KNOWLEDGE TRANSFER DUE (never run): Dispatch the transfer. " + "Step. " * 60
+    tail = "MYCELIUM SUMMARY: 3 learnings.\n\n"
+    messages = handoff + "\n\n" + transfer + "\n\n" + tail
+    cap = len(messages) - (len(handoff) - len(short)) + 5
+    out, _ = hb.budget_session_start(
+        messages,
+        advisory_pieces=[handoff, transfer],
+        advisory_short_forms={handoff: short},
+        max_context_chars=cap,
+    )
+    assert out == short + "\n\n" + transfer + "\n\n" + tail
+
+    # A short form no shorter than the piece falls back to the first sentence.
+    out, _ = hb.budget_session_start(
+        messages,
+        advisory_pieces=[handoff, transfer],
+        advisory_short_forms={handoff: handoff + "x"},
+        max_context_chars=cap,
+    )
+    assert out.startswith(hb.shorten_advisory(handoff))
+
+    # The hook joins entries with the unit separator and a short form with the
+    # record separator.
+    advisory = f"{handoff}{hb.ADVISORY_SHORT_SEP}{short}{hb.ADVISORY_SEP}{transfer}{hb.ADVISORY_SEP}"
+    raw = "\0".join([messages, "", "", "", "", "", advisory]).encode("utf-8")
+    proc = subprocess.run(
+        [sys.executable, "-I", str(HOOK_BUDGET), "--mode", "session-start", "--max-context", str(cap)],
+        input=raw,
+        capture_output=True,
+        check=True,
+    )
+    fields = proc.stdout.decode("utf-8").split("\0")
+    assert fields[2] == "OK"
+    assert fields[0] == short + "\n\n" + transfer + "\n\n" + tail

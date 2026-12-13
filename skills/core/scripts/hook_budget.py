@@ -14,6 +14,7 @@ import argparse
 import json
 import re
 import sys
+from typing import Mapping
 
 
 DEFAULT_CONTEXT_BUDGET = 6000
@@ -71,6 +72,8 @@ def _split_log_piece(text: str) -> list[str]:
 
 _SENTENCE_END = re.compile(r"\.\s")
 ADVISORY_SEP = "\x1f"
+# Within one advisory entry, separates the directive from its compact form.
+ADVISORY_SHORT_SEP = "\x1e"
 
 
 def shorten_advisory(piece: str) -> str:
@@ -113,6 +116,7 @@ def budget_session_start(
     log_piece: str = "",
     handoff_piece: str = "",
     advisory_pieces: tuple[str, ...] | list[str] = (),
+    advisory_short_forms: Mapping[str, str] | None = None,
     max_context_chars: int = DEFAULT_CONTEXT_BUDGET,
     max_system_chars: int = DEFAULT_SYSTEM_BUDGET,
 ) -> tuple[str, str]:
@@ -147,14 +151,20 @@ def budget_session_start(
         # The fixed directives (handoff path, knowledge audit, transfer) sit
         # near the head of the context, where the head-keeping hard cut would
         # keep them and drop the summary and map behind. Shorten them,
-        # longest first, to their opening sentence before trimming the map
-        # or the handoff, which then shed only what is still over. Older
+        # longest first, to their opening sentence (or to the compact form
+        # the hook supplied, as for the handoff path, whose later sentences
+        # carry rules Stop acceptance depends on) before trimming the map or
+        # the handoff, which then shed only what is still over. Older
         # session-log rows (full copies in .living/log/) go before them.
+        short_forms = advisory_short_forms or {}
         for piece in sorted(advisory_pieces, key=len, reverse=True):
             if len(messages) <= max_context_chars:
                 break
             if piece and piece in messages:
-                messages = messages.replace(piece, shorten_advisory(piece), 1)
+                short = short_forms.get(piece, "")
+                if not short or len(short) >= len(piece):
+                    short = shorten_advisory(piece)
+                messages = messages.replace(piece, short, 1)
 
         if len(messages) > max_context_chars and map_piece and map_piece in messages:
             candidate_map = map_piece
@@ -247,7 +257,14 @@ def main() -> None:
     while len(parts) < 7:
         parts.append("")
     messages, system_message, findings_idx, map_piece, log_piece, handoff_piece = parts[:6]
-    advisory_pieces = [p for p in parts[6].split(ADVISORY_SEP) if p]
+    advisory_pieces: list[str] = []
+    advisory_short_forms: dict[str, str] = {}
+    for entry in parts[6].split(ADVISORY_SEP):
+        piece, _, short = entry.partition(ADVISORY_SHORT_SEP)
+        if piece:
+            advisory_pieces.append(piece)
+            if short:
+                advisory_short_forms[piece] = short
     out_msg, out_sys = budget_session_start(
         messages,
         system_message,
@@ -256,6 +273,7 @@ def main() -> None:
         log_piece=log_piece,
         handoff_piece=handoff_piece,
         advisory_pieces=advisory_pieces,
+        advisory_short_forms=advisory_short_forms,
         max_context_chars=args.max_context,
         max_system_chars=args.max_system,
     )

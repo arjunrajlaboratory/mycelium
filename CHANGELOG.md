@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A SessionStart context over its budget keeps the handoff rules Stop
+  checks.** Past 6000 characters the budgeter cut the handoff-path directive
+  (usually the longest) to its first sentence, which lists the five headings
+  but dropped the `- None.` rule, the note that `## Current state` describes
+  the project, and the warning that a non-matching handoff is replaced by a
+  generic fallback at Stop. The hook now supplies a compact form of that
+  directive with the path, the headings in order and those rules, in about
+  the room the first-sentence cut took (339 characters besides the path,
+  against 864 for the full directive), and `hook_budget.py` uses it in place
+  of the cut; the other directives are still cut to their first sentence.
+  Codex and Antigravity run the same hook, so the text is the same on every
+  host.
+
 - **One handoff contract in every instruction.** The post-action reminder
   listed `### Locked decisions` and `### Dead ends — do not redo` as part of
   the required headings, while SessionStart, the Stop block and the
