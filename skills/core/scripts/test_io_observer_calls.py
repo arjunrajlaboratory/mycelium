@@ -705,6 +705,23 @@ def test_background_detector_reads_shell_text_around_heredocs(command: str) -> N
         "cat > worker <<'EOF' && sh worker\nsleep 10 &\nEOF",
         "cat > worker <<'EOF'\nsleep 10 &\nEOF\ncat worker | bash",
         'cat > worker <<\'EOF\'\nsleep 10 &\nEOF\neval "$(cat worker)"',
+        # Python safe short-flag clusters: fail closed on non-allowlisted flags
+        # and keep R/Rscript strictly isolated from Python short-flag clusters.
+        "python3 -IBc 'a & b' <<'PY'\nx = a & b\nPY",
+        "python3 -Im http.server <<'PY'\nx = a & b\nPY",
+        "python3 -IBX dev <<'PY'\nx = a & b\nPY",
+        "python3 -IBW ignore <<'PY'\nx = a & b\nPY",
+        "python3 -IBi - <<'PY'\nx = a & b\nPY",
+        "python3 -I- - <<'PY'\nx = a & b\nPY",
+        "python3 -- - <<'PY'\nx = a & b\nPY",
+        "python3 --vanilla - <<'PY'\nx = a & b\nPY",
+        "python3 <<'PY' -IBc 'import os,sys; os.system(sys.stdin.read())'\nsleep 10 &\nPY",
+        "R -IB <<'EOF'\nx <- a & b\nEOF",
+        "R -qs <<'EOF'\nx <- a & b\nEOF",
+        "R -u <<'EOF'\nx <- a & b\nEOF",
+        "Rscript -IB - <<'EOF'\nx <- a & b\nEOF",
+        "R <<'EOF' -IB\nx <- a & b\nEOF",
+        "Rscript <<'EOF' -IB -\nx <- a & b\nEOF",
     ],
 )
 def test_background_detector_reads_what_the_shell_runs(command: str) -> None:
@@ -861,6 +878,18 @@ def test_background_detector_reads_what_the_shell_runs(command: str) -> None:
         "cat > file.py <<'PY'\nx = a & b\nPY\npython3 -m pytest",
         "cat > file.py <<'PY'\nx = a & b\nPY\npytest . -q",
         "cat > a.md <<'EOF'\nA & B\nEOF\ngit add . && echo done",
+        # Combined safe no-arg single-letter Python flag clusters.
+        ".venv/bin/python -IB - <<'PY'\nx = a & b\nPY",
+        "P=$(cat .mycelium/plugin-root); cd analysis; .venv/bin/python -IB - arg <<'PY'\nx = a & b\nPY",
+        (
+            "P=$(cat .mycelium/plugin-root); S=\"$P/skills/core/scripts\"; "
+            "R=out; cd analysis; .venv/bin/python -IB - <<'PY'\nx = a & b\nPY"
+        ),
+        "python3 -uBq - <<'PY'\nx = a & b\nPY",
+        "python3 -OO - <<'PY'\nx = a & b\nPY",
+        "python3 -BsE - <<'PY'\nx = a & b\nPY",
+        "python3 <<'PY' -IB -\nx = a & b\nPY",
+        "R --vanilla --no-save <<'EOF'\nx <- a & b\nEOF",
     ],
 )
 def test_background_detector_skips_bodies_read_as_data(command: str) -> None:
