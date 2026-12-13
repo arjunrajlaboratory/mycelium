@@ -9829,3 +9829,666 @@ def test_codex_r4_strict_recovery_cross_file_snapshots_and_utf8_report(
     monkeypatch.undo()
     assert res_int["claims"]["C1"]["status"] == "contradiction", res_int["claims"]["C1"]
     assert res_int["claims"]["C2"]["status"] == "contradiction", res_int["claims"]["C2"]
+
+
+# ---------------------------------------------------------------------------
+# 21. Markdown report value / spec / param binding integration (Piece 1)
+# ---------------------------------------------------------------------------
+
+
+def test_markdown_bindings_verified_and_blocks_spec_and_param_drift(repo: Path) -> None:
+    """Anchored Markdown REPORT.md binds val:/spec:/param: spans into claim provenance."""
+    _, s_sha = write_file(repo, "analysis/qc/scripts/run.py", "print('ok')\n")
+    csv_text = "arm,n_cells,covariates\nprimary,1248,sample_id + log(UMI) + log(n_genes)\n"
+    _, csv_sha = write_file(repo, "analysis/qc/outputs/summary.csv", csv_text)
+    write_file(
+        repo,
+        "analysis/qc/params.yaml",
+        "primary:\n  min_genes: 1000\n  covariates:\n    - sample_id\n    - log_umi\n    - log_n_genes\n",
+    )
+    write_file(
+        repo,
+        "analysis/qc/outputs/numbers.json",
+        json.dumps(
+            {
+                "namespace": "qc",
+                "values": [
+                    make_number_entry(
+                        "n_cells",
+                        1248,
+                        source_path="analysis/qc/outputs/summary.csv",
+                        source_sha256=csv_sha,
+                        locator={"row": "primary", "column": "n_cells"},
+                    ),
+                    make_number_entry(
+                        "primary_covariates",
+                        "sample_id + log(UMI) + log(n_genes)",
+                        source_path="analysis/qc/outputs/summary.csv",
+                        source_sha256=csv_sha,
+                        locator={"row": "primary", "column": "covariates"},
+                    ),
+                ],
+            }
+        ),
+    )
+    write_store(
+        repo,
+        [make_obs(repo, "c1", created=[("analysis/qc/outputs/summary.csv", csv_sha)], pre=1, post=2)],
+    )
+    write_manifest(
+        repo,
+        "m1",
+        actions=[make_action(repo, "e1", "c1", script="analysis/qc/scripts/run.py", script_sha256=s_sha)],
+    )
+    report_path = repo / "analysis/qc/REPORT.md"
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(
+        (
+            "# QC Report\n\n"
+            "## 1. Primary QC <!-- claim:C1 -->\n"
+            "Retained <!-- val:n_cells -->1,248<!-- /val --> cells.\n"
+            "Model: <!-- spec:primary_covariates -->sample_id + log(UMI) + log(n_genes)<!-- /spec -->.\n"
+            "Threshold: <!-- param:primary.min_genes sep=, -->1,000<!-- /param -->.\n"
+            'Covariate config: <!-- param:primary.covariates join=" + " -->sample_id + log_umi + log_n_genes<!-- /param -->.\n'
+        ),
+        encoding="utf-8",
+    )
+
+    ledger = cl.ClaimLedger(
+        claims=[
+            cl.Claim(
+                id="C1",
+                title="Primary QC",
+                report="analysis/qc/REPORT.md",
+                scripts=["analysis/qc/scripts/run.py"],
+                tables=["analysis/qc/outputs/summary.csv"],
+            )
+        ]
+    )
+    res_ok = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    c1 = res_ok["claims"]["C1"]
+    assert c1["status"] == "verified", c1
+    assert c1["blocking_reasons"] == []
+    assert len(c1["markdown_bindings"]) == 1
+    assert c1["markdown_bindings"][0]["status"] == "verified"
+    assert c1["markdown_bindings"][0]["checked_spans"] == 4
+    assert c1["markdown_bindings"][0]["anchor_method"] == "anchor:C1"
+    assert "report_sha256" in c1["markdown_bindings"][0]
+    assert "1 markdown binding(s) checked" in cpv.format_provenance_report(res_ok)
+
+    # Plant F3-style method-spec drift (`%MT` instead of `log(n_genes)`) + param drift -> blocks!
+    report_path.write_text(
+        (
+            "# QC Report\n\n"
+            "## 1. Primary QC <!-- claim:C1 -->\n"
+            "Retained <!-- val:n_cells -->1,248<!-- /val --> cells.\n"
+            "Model: <!-- spec:primary_covariates -->sample_id + log(UMI) + %MT<!-- /spec -->.\n"
+            "Threshold: <!-- param:primary.min_genes sep=, -->500<!-- /param -->.\n"
+        ),
+        encoding="utf-8",
+    )
+    res_drift = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    c1_d = res_drift["claims"]["C1"]
+    assert c1_d["status"] == "contradiction", c1_d
+    assert len(c1_d["blocking_reasons"]) == 2
+    assert all(item["code"] == "md_report_snapshot_mismatch" for item in c1_d["contradictions"])
+    assert {item["marker_target"] for item in c1_d["contradictions"]} == {
+        "primary_covariates",
+        "primary.min_genes",
+    }
+
+    # Ambiguous anchor placement on a report with live markers fails closed as `unverified`
+    # (`md_report_ambiguous_anchor`) rather than silently skipping checks!
+    report_path.write_text(
+        (
+            "# QC Report\n\n"
+            "<!-- claim:C1 -->\n"
+            "## 1. Primary QC\n"
+            "Retained <!-- val:n_cells -->999<!-- /val --> cells.\n"
+        ),
+        encoding="utf-8",
+    )
+    res_ambig = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    c1_a = res_ambig["claims"]["C1"]
+    assert c1_a["status"] == "unverified", c1_a
+    assert any(item["code"] == "md_report_ambiguous_anchor" for item in c1_a["unverified"])
+
+    # Unanchored report with `## Methods` / `## Results` headings (no `## Conclusions`)
+    # still checks full report (`anchor_method == "full_report"`).
+    report_path.write_text(
+        (
+            "# QC Report\n\n"
+            "## Methods\n"
+            "Threshold: <!-- param:primary.min_genes sep=, -->1,000<!-- /param -->.\n\n"
+            "## Results\n"
+            "Retained <!-- val:n_cells -->1,248<!-- /val --> cells.\n"
+        ),
+        encoding="utf-8",
+    )
+    res_unanchored = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    c1_u = res_unanchored["claims"]["C1"]
+    assert c1_u["status"] == "verified", c1_u
+    assert c1_u["markdown_bindings"][0]["anchor_method"] == "full_report"
+    assert c1_u["markdown_bindings"][0]["checked_spans"] == 2
+
+
+def test_markdown_bindings_scoped_per_claim_section_in_multiclaim_report(repo: Path) -> None:
+    """Broken marker in C2's anchored section blocks ONLY C2, leaving C1 verified."""
+    _, s_sha = write_file(repo, "analysis/qc/scripts/run.py", "print('ok')\n")
+    csv_text = "k,v\na,10\nb,20\n"
+    _, csv_sha = write_file(repo, "analysis/qc/outputs/res.csv", csv_text)
+    write_file(
+        repo,
+        "analysis/qc/outputs/numbers.json",
+        json.dumps(
+            {
+                "values": [
+                    make_number_entry(
+                        "val_a",
+                        10,
+                        source_path="analysis/qc/outputs/res.csv",
+                        source_sha256=csv_sha,
+                        locator={"row": "a", "column": "v"},
+                    ),
+                    make_number_entry(
+                        "val_b",
+                        20,
+                        source_path="analysis/qc/outputs/res.csv",
+                        source_sha256=csv_sha,
+                        locator={"row": "b", "column": "v"},
+                    ),
+                ]
+            }
+        ),
+    )
+    write_store(repo, [make_obs(repo, "c1", created=[("analysis/qc/outputs/res.csv", csv_sha)], pre=1, post=2)])
+    write_manifest(
+        repo,
+        "m1",
+        actions=[make_action(repo, "e1", "c1", script="analysis/qc/scripts/run.py", script_sha256=s_sha)],
+    )
+    write_file(
+        repo,
+        "analysis/qc/REPORT.md",
+        (
+            "<!-- claim:C1 -->\n"
+            "## 1. Claim One\n"
+            "Value A is <!-- val:val_a -->10<!-- /val -->.\n\n"
+            "<!-- claim:C2 -->\n"
+            "## 2. Claim Two\n"
+            "Value B is <!-- val:val_b -->999<!-- /val -->.\n"
+        ),
+    )
+    ledger = cl.ClaimLedger(
+        claims=[
+            cl.Claim(
+                id="C1",
+                title="Claim One",
+                report="analysis/qc/REPORT.md",
+                scripts=["analysis/qc/scripts/run.py"],
+                tables=["analysis/qc/outputs/res.csv"],
+            ),
+            cl.Claim(
+                id="C2",
+                title="Claim Two",
+                report="analysis/qc/REPORT.md",
+                scripts=["analysis/qc/scripts/run.py"],
+                tables=["analysis/qc/outputs/res.csv"],
+            ),
+        ]
+    )
+    res = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res["claims"]["C1"]["status"] == "verified", res["claims"]["C1"]
+    assert res["claims"]["C2"]["status"] == "contradiction", res["claims"]["C2"]
+    assert [c["marker_target"] for c in res["claims"]["C2"]["contradictions"]] == ["val_b"]
+
+
+def test_markdown_bindings_check_backing_sources_for_markdown_only_claim_and_unmarked_stays_na(
+    repo: Path,
+) -> None:
+    """Markdown markers check backing numbers.json sources even without claim.tables; unmarked MD stays n/a."""
+    csv_text = "metric,val\nacc,0.95\n"
+    csv_path, csv_sha = write_file(repo, "analysis/qc/outputs/metrics.csv", csv_text)
+    write_file(
+        repo,
+        "analysis/qc/outputs/numbers.json",
+        json.dumps(
+            {
+                "values": [
+                    make_number_entry(
+                        "acc",
+                        0.95,
+                        source_path="analysis/qc/outputs/metrics.csv",
+                        source_sha256=csv_sha,
+                        locator={"row": "acc", "column": "val"},
+                    )
+                ]
+            }
+        ),
+    )
+    write_file(repo, "analysis/qc/PLAIN.md", "# Plain report\n\nAccuracy was 95%.\n")
+    write_file(
+        repo,
+        "analysis/qc/BOUND.md",
+        "# Bound report\n\nAccuracy was <!-- val:acc unit=percent precision=0 -->95%<!-- /val -->.\n",
+    )
+
+    # 1. Plain unmarked Markdown report with no tables/value_files stays `not_applicable`.
+    ledger_plain = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Plain", report="analysis/qc/PLAIN.md")]
+    )
+    res_plain = cpv.verify_ledger_provenance(ledger_plain, repo, default_mode="strict")
+    assert res_plain["claims"]["C1"]["status"] == "not_applicable"
+
+    # 2. Bound Markdown report with no tables/value_files verifies cleanly when CSV matches.
+    ledger_bound = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Bound", report="analysis/qc/BOUND.md")]
+    )
+    res_bound = cpv.verify_ledger_provenance(ledger_bound, repo, default_mode="strict")
+    assert res_bound["claims"]["C1"]["status"] == "verified", res_bound["claims"]["C1"]
+
+    # 3. Mutate backing CSV -> Markdown binding catches `report_value_stale_value` even without claim.tables!
+    csv_path.write_text("metric,val\nacc,0.50\n", encoding="utf-8")
+    res_stale = cpv.verify_ledger_provenance(ledger_bound, repo, default_mode="no-contradictions")
+    c1_s = res_stale["claims"]["C1"]
+    assert c1_s["status"] == "contradiction", c1_s
+    assert any(c["code"] == "report_value_stale_value" for c in c1_s["contradictions"])
+
+
+def test_markdown_bindings_unclosed_fence_and_mid_verdict_report_edit_caught(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unclosed fence raises md_report_unclosed_fence; mid-verdict REPORT.md edit is caught."""
+    write_file(
+        repo,
+        "analysis/qc/outputs/numbers.json",
+        json.dumps({"values": [{"key": "n_cells", "value": 100}]}),
+    )
+    # 1. Unclosed fence fails closed as contradiction.
+    write_file(
+        repo,
+        "analysis/qc/UNCLOSED.md",
+        "# Report\n```python\nx = 1\n<!-- val:n_cells -->100<!-- /val -->\n",
+    )
+    ledger_unc = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Unclosed", report="analysis/qc/UNCLOSED.md")]
+    )
+    res_unc = cpv.verify_ledger_provenance(ledger_unc, repo, default_mode="no-contradictions")
+    assert res_unc["claims"]["C1"]["status"] == "contradiction"
+    assert res_unc["claims"]["C1"]["contradictions"][0]["code"] == "md_report_unclosed_fence"
+
+    # 2. Mid-verdict edit of REPORT.md after read (even for an initially unmarked report!)
+    #    is caught by the claim's SnapshotRegistry before returning `not_applicable`.
+    rep_path, _ = write_file(repo, "analysis/qc/SWAP.md", "# Clean unmarked report\n")
+    real_scan = cpv.cmr.scan_markdown_spans
+    swapped = {"done": False}
+
+    def _mutate_report_during_scan(text: str, *, line_offset: int = 0):
+        if not swapped["done"]:
+            swapped["done"] = True
+            rep_path.write_text("# Clean\n<!-- val:n_cells -->999<!-- /val -->\n", encoding="utf-8")
+        return real_scan(text, line_offset=line_offset)
+
+    monkeypatch.setattr(cpv.cmr, "scan_markdown_spans", _mutate_report_during_scan)
+    ledger_swap = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Swap", report="analysis/qc/SWAP.md")]
+    )
+    res_swap = cpv.verify_ledger_provenance(ledger_swap, repo, default_mode="no-contradictions")
+    monkeypatch.undo()
+    assert res_swap["claims"]["C1"]["status"] == "contradiction", res_swap["claims"]["C1"]
+    assert any(
+        c["code"] == "source_changed_during_verification"
+        for c in res_swap["claims"]["C1"]["contradictions"]
+    )
+
+
+def test_codex_p1_1_markdown_only_claim_clears_review_under_strict_provenance(repo: Path) -> None:
+    """[P1-1] Markdown-only claim (no tables, no explicit value_files) clears review cleanly under strict."""
+    csv_text = "k,n\nprimary,42\n"
+    _, csv_sha = write_file(repo, "analysis/qc/outputs/summary.csv", csv_text)
+    write_file(
+        repo,
+        "analysis/qc/outputs/numbers.json",
+        json.dumps(
+            {
+                "namespace": "qc",
+                "values": [
+                    make_number_entry(
+                        "n",
+                        42,
+                        source_path="analysis/qc/outputs/summary.csv",
+                        source_sha256=csv_sha,
+                        locator={"row": "primary", "column": "n"},
+                    )
+                ],
+            }
+        ),
+    )
+    write_file(
+        repo,
+        "analysis/qc/REPORT.md",
+        "## 1. Primary <!-- claim:C1 -->\nCount is <!-- val:n -->42<!-- /val -->.\n",
+    )
+    ledger = cl.ClaimLedger(
+        analysis="qc",
+        claims=[
+            cl.Claim(
+                id="C1",
+                title="Primary",
+                report="analysis/qc/REPORT.md",
+                provenance_mode="strict",
+            )
+        ],
+    )
+    ledger_path = repo / ".living" / "claims.json"
+    cl.save_ledger(ledger, ledger_path, repo)
+
+    # Shared discovery must include analysis/qc/outputs/numbers.json so plan/ingest snapshots match!
+    assert cpv.discover_claim_value_files(ledger.claims[0], ledger, repo) == [
+        "analysis/qc/outputs/numbers.json"
+    ]
+
+    plan = cl.plan_review(ledger, repo, analysis_dir="analysis/qc")
+    rev_path = repo / ".living" / "outputs" / "reviews" / "rev.md"
+    rev_path.parent.mkdir(parents=True, exist_ok=True)
+    rev_path.write_text(
+        (
+            "# Review\n\n"
+            "**Scope**: full\n"
+            f"**Claim ledger snapshot:** {plan['full_snapshot_hash']}\n"
+            "**Sub-agents run**: 6 specialists in 4 sub-agents\n\n"
+            "## Findings\n\nNo findings.\n\n"
+            "## Finding tally\n\n"
+            "| Category | Major | Minor | Total |\n"
+            "| --- | ---: | ---: | ---: |\n"
+            "| Statistics & causal inference | 0 | 0 | 0 |\n"
+            "| Data pipeline & leakage | 0 | 0 | 0 |\n"
+            "| Bioinformatics | 0 | 0 | 0 |\n"
+            "| LLM coding antipatterns | 0 | 0 | 0 |\n"
+            "| Documentation & schema fidelity | 0 | 0 | 0 |\n"
+            "| Code quality | 0 | 0 | 0 |\n"
+            "| **Total** | **0** | **0** | **0** |\n"
+        ),
+        encoding="utf-8",
+    )
+    ing = cl.ingest_review(
+        ledger,
+        rev_path,
+        repo,
+        clear_claims=["C1"],
+        is_full_review=True,
+    )
+    assert "C1" in ing["cleared_claims"], ing
+    assert ing["clear_skipped"] == [], ing
+    assert ing["state_counts"].get("standing") == 1, ing
+    assert ledger.claims[0].cleared_hash is not None
+
+
+def test_codex_p1_3_p1_6_p2_14_p2_15_agreeing_stale_source_anchor_visibility_unmarked_fence_and_dedup(
+    repo: Path,
+) -> None:
+    """Regressions for Codex P1-3, P1-6, P2-14, and P2-15."""
+    # P1-3: Two agreeing value files (qc.n=5 fresh, extra.n=5 stale) -> unqualified val:n catches stale source!
+    _, ok_sha = write_file(repo, "analysis/qc/outputs/ok.csv", "k,v\nn,5\n")
+    _, old_sha = write_file(repo, "analysis/qc/outputs/stale.csv", "k,v\nn,99\n")
+    write_file(
+        repo,
+        "analysis/qc/outputs/numbers.json",
+        json.dumps(
+            {
+                "namespace": "qc",
+                "values": [
+                    make_number_entry(
+                        "n",
+                        5,
+                        source_path="analysis/qc/outputs/ok.csv",
+                        source_sha256=ok_sha,
+                        locator={"row": "n", "column": "v"},
+                    )
+                ],
+            }
+        ),
+    )
+    write_file(
+        repo,
+        "analysis/qc/reports/.manifest.json",
+        json.dumps(
+            {
+                "numbers": [
+                    {
+                        "id": "extra.n",
+                        "value": 5,
+                        "source": {
+                            "path": "analysis/qc/outputs/stale.csv",
+                            "sha256": sha_text("k,v\nn,5\n"),
+                            "locator": {"row": "n", "column": "v"},
+                        },
+                    }
+                ]
+            }
+        ),
+    )
+    write_file(
+        repo,
+        "analysis/qc/REPORT.md",
+        "## Results <!-- claim:C1 -->\nCount <!-- val:n -->5<!-- /val -->.\n",
+    )
+    ledger_p13 = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Results", report="analysis/qc/REPORT.md")]
+    )
+    res_p13 = cpv.verify_ledger_provenance(ledger_p13, repo, default_mode="no-contradictions")
+    assert res_p13["claims"]["C1"]["status"] == "contradiction", res_p13["claims"]["C1"]
+    assert any(
+        c["code"] == "report_value_stale_value" for c in res_p13["claims"]["C1"]["contradictions"]
+    )
+
+    # P1-6: Inline-code `<!-- claim:C2 -->` and commented `## Fake Heading` MUST NOT truncate C1!
+    write_file(
+        repo,
+        "analysis/qc/reports/.manifest.json",
+        json.dumps(
+            {
+                "numbers": [
+                    {
+                        "id": "qc.n",
+                        "value": 5,
+                        "source": {
+                            "path": "analysis/qc/outputs/ok.csv",
+                            "sha256": ok_sha,
+                            "locator": {"row": "n", "column": "v"},
+                        },
+                    }
+                ]
+            }
+        ),
+    )
+    write_file(
+        repo,
+        "analysis/qc/ANCHOR_VIS.md",
+        (
+            "## Results <!-- claim:C1 -->\n"
+            "See `<!-- claim:C2 -->` for the next section.\n"
+            "<!-- ordinary comment\n"
+            "## Fake Heading\n"
+            "-->\n"
+            "Count <!-- val:n -->999<!-- /val -->.\n"
+        ),
+    )
+    ledger_p16 = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Results", report="analysis/qc/ANCHOR_VIS.md")]
+    )
+    res_p16 = cpv.verify_ledger_provenance(ledger_p16, repo, default_mode="no-contradictions")
+    assert res_p16["claims"]["C1"]["status"] == "contradiction", res_p16["claims"]["C1"]
+    assert any(
+        c["code"] == "md_report_snapshot_mismatch" for c in res_p16["claims"]["C1"]["contradictions"]
+    )
+
+    # P2-14: Plain unmarked Markdown ending in an unclosed fence stays `not_applicable`!
+    write_file(repo, "analysis/qc/PLAIN_FENCE.md", "# Draft\n```python\nx = 1\n")
+    ledger_p214 = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Draft", report="analysis/qc/PLAIN_FENCE.md")]
+    )
+    res_p214 = cpv.verify_ledger_provenance(ledger_p214, repo, default_mode="strict")
+    assert res_p214["claims"]["C1"]["status"] == "not_applicable", res_p214["claims"]["C1"]
+
+    # P2-15: Malformed explicit value_file referenced by Markdown claim produces ONE value_file_invalid!
+    write_file(repo, "analysis/qc/outputs/bad_explicit.json", "{not valid json")
+    write_file(repo, "analysis/qc/EXPLICIT_BAD.md", "Count <!-- val:missing_x -->1<!-- /val -->.\n")
+    ledger_p215 = cl.ClaimLedger(
+        claims=[
+            cl.Claim(
+                id="C1",
+                title="Bad explicit",
+                report="analysis/qc/EXPLICIT_BAD.md",
+                value_files=["analysis/qc/outputs/bad_explicit.json"],
+            )
+        ]
+    )
+    res_p215 = cpv.verify_ledger_provenance(ledger_p215, repo, default_mode="no-contradictions")
+    vf_invalids = [
+        c
+        for c in res_p215["claims"]["C1"]["contradictions"]
+        if c["code"] == "value_file_invalid"
+    ]
+    assert len(vf_invalids) == 1, res_p215["claims"]["C1"]["contradictions"]
+
+
+def test_codex_r2_3_r2_4_r2_8_indented_code_anchor_code_only_line_and_param_snapshot_binding(
+    repo: Path,
+) -> None:
+    """Regressions for Codex Round-2 findings R2-3, R2-4, and R2-8."""
+    _, ok_sha = write_file(repo, "analysis/qc/outputs/ok.csv", "k,v\nn,5\n")
+    write_file(
+        repo,
+        "analysis/qc/outputs/numbers.json",
+        json.dumps(
+            {
+                "namespace": "qc",
+                "values": [
+                    make_number_entry(
+                        "n",
+                        5,
+                        source_path="analysis/qc/outputs/ok.csv",
+                        source_sha256=ok_sha,
+                        locator={"row": "n", "column": "v"},
+                    ),
+                    make_number_entry(
+                        "tag",
+                        "foo",
+                        source_path="analysis/qc/outputs/ok.csv",
+                        source_sha256=ok_sha,
+                        locator={"row": "n", "column": "k"},
+                    ),
+                ],
+            }
+        ),
+    )
+
+    # R2-3: 4-space indented code block containing `<!-- claim:C2 -->` does NOT truncate C1!
+    write_file(
+        repo,
+        "analysis/qc/INDENTED_ANCHOR.md",
+        (
+            "## Results <!-- claim:C1 -->\n"
+            "Count <!-- val:n -->5<!-- /val -->\n\n"
+            "    <!-- claim:C2 -->\n\n"
+            "Count <!-- val:n -->999<!-- /val -->\n"
+        ),
+    )
+    ledger_r23 = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Results", report="analysis/qc/INDENTED_ANCHOR.md")]
+    )
+    res_r23 = cpv.verify_ledger_provenance(ledger_r23, repo, default_mode="strict")
+    assert res_r23["claims"]["C1"]["status"] == "contradiction", res_r23["claims"]["C1"]
+    assert any(
+        c["code"] == "md_report_snapshot_mismatch" for c in res_r23["claims"]["C1"]["contradictions"]
+    )
+
+    # R2-4: Code-only wrap=code line directly beneath a standalone trailing anchor stays non-blank
+    # prose (does NOT trigger ambiguous_anchor_placement)!
+    write_file(
+        repo,
+        "analysis/qc/CODE_ONLY_LINE.md",
+        (
+            "## First\n"
+            "<!-- claim:C1 -->\n"
+            "<!-- val:n wrap=code -->`999`<!-- /val -->\n"
+            "## Second\n"
+        ),
+    )
+    ledger_r24 = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="First", report="analysis/qc/CODE_ONLY_LINE.md")]
+    )
+    res_r24 = cpv.verify_ledger_provenance(ledger_r24, repo, default_mode="strict")
+    assert res_r24["claims"]["C1"]["status"] == "contradiction", res_r24["claims"]["C1"]
+    assert any(
+        c["code"] == "md_report_snapshot_mismatch" for c in res_r24["claims"]["C1"]["contradictions"]
+    )
+
+    # R2-8: Parameter edit changing 0.046 -> 0.054 (both render as 0.05 under fmt=.2f) MUST
+    # change evidence_hash / snapshot so ingesting an old review CANNOT clear C1!
+    params_path, _ = write_file(repo, "analysis/qc/params.yaml", "alpha: 0.046\n")
+    write_file(
+        repo,
+        "analysis/qc/PARAM_SNAP.md",
+        "## 1. Alpha <!-- claim:C1 -->\nAlpha = <!-- param:alpha fmt=.2f -->0.05<!-- /param -->.\n",
+    )
+    ledger_r28 = cl.ClaimLedger(
+        analysis="qc",
+        claims=[
+            cl.Claim(
+                id="C1",
+                title="Alpha",
+                report="analysis/qc/PARAM_SNAP.md",
+                provenance_mode="strict",
+            )
+        ],
+    )
+    assert "analysis/qc/params.yaml" in cpv.discover_claim_value_files(
+        ledger_r28.claims[0], ledger_r28, repo
+    )
+    plan_before = cl.plan_review(ledger_r28, repo, analysis_dir="analysis/qc")
+    rev_path = repo / ".living" / "outputs" / "reviews" / "rev_param.md"
+    rev_path.parent.mkdir(parents=True, exist_ok=True)
+    rev_path.write_text(
+        (
+            "# Review\n\n"
+            "**Scope**: full\n"
+            f"**Claim ledger snapshot:** {plan_before['full_snapshot_hash']}\n"
+            "**Sub-agents run**: 6 specialists in 4 sub-agents\n\n"
+            "## Findings\n\nNo findings.\n\n"
+            "## Finding tally\n\n"
+            "| Category | Major | Minor | Total |\n"
+            "| --- | ---: | ---: | ---: |\n"
+            "| Statistics & causal inference | 0 | 0 | 0 |\n"
+            "| Data pipeline & leakage | 0 | 0 | 0 |\n"
+            "| Bioinformatics | 0 | 0 | 0 |\n"
+            "| LLM coding antipatterns | 0 | 0 | 0 |\n"
+            "| Documentation & schema fidelity | 0 | 0 | 0 |\n"
+            "| Code quality | 0 | 0 | 0 |\n"
+            "| **Total** | **0** | **0** | **0** |\n"
+        ),
+        encoding="utf-8",
+    )
+    # Mutate params.yaml after plan_review (still formats to 0.05 under fmt=.2f!).
+    params_path.write_text("alpha: 0.054\n", encoding="utf-8")
+    plan_after = cl.plan_review(ledger_r28, repo, analysis_dir="analysis/qc")
+    assert plan_after["full_snapshot_hash"] != plan_before["full_snapshot_hash"]
+    ing_stale = cl.ingest_review(
+        ledger_r28, rev_path, repo, clear_claims=["C1"], is_full_review=True
+    )
+    assert "C1" not in ing_stale["cleared_claims"], ing_stale
+    assert ledger_r28.claims[0].cleared_hash is None
+
+    # Re-review at the updated snapshot clears cleanly!
+    rev_path.write_text(
+        rev_path.read_text(encoding="utf-8").replace(
+            plan_before["full_snapshot_hash"], plan_after["full_snapshot_hash"]
+        ),
+        encoding="utf-8",
+    )
+    ing_fresh = cl.ingest_review(
+        ledger_r28, rev_path, repo, clear_claims=["C1"], is_full_review=True
+    )
+    assert "C1" in ing_fresh["cleared_claims"], ing_fresh
+    assert ing_fresh["clear_skipped"] == [], ing_fresh

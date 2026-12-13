@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Markdown report value, method-spec, and `params.yaml` binding
+  (`check_md_report.py`, `claim_provenance_verifier.py`).** Working Markdown
+  reports (`REPORT.md`, `<ANALYSIS>.md`) can now bind quoted numbers,
+  structured method specs (such as covariate lists, filter formulas, or
+  identifier formats), and `params.yaml` / `.json` parameters inline via
+  invisible HTML comment spans (`<!-- val:<key> [attrs] -->...<!-- /val -->`,
+  `<!-- spec:<key> [wrap=code] -->...<!-- /spec -->`, and
+  `<!-- param:[<path>:]<dotted.key> [attrs] -->...<!-- /param -->`).
+  `skills/core/scripts/check_md_report.py` scans unfenced Markdown in linear
+  time (skipping fenced blocks and CommonMark inline code spans while failing
+  closed on unclosed fences and malformed/nested/unclosed markers), checks
+  registered values and strict duplicate-key-checked parameter files, optionally
+  audits backing `numbers.json` sources (`--check-sources`), and atomically
+  updates drifted snapshots in place (`--write`). `claim_ledger.py verify`
+  runs the same check automatically on each claim's anchored Markdown section
+  under the claim's shared `SnapshotRegistry`, raising provenance
+  contradictions on snapshot drift, malformed tags, or stale referenced value
+  sources while keeping plain unmarked Markdown reports backward-compatible.
+
 - **A headless approval check for the Antigravity CLI audit.** The `agy`
   lifecycle-audit profile said approvals could not be checked with `agy -p`.
   That holds only in its default `auto` mode: under `--mode accept-edits`,

@@ -53,6 +53,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+import check_md_report as cmr  # noqa: E402
 import check_report_values as crv  # noqa: E402
 import claim_declared_dag  # noqa: E402
 import export_declared_steps as eds  # noqa: E402
@@ -7421,6 +7422,198 @@ def _load_value_file_cached(
     return res  # type: ignore[return-value]
 
 
+def _collect_markdown_value_file_candidates(
+    claim: Any,
+    ledger: Any,
+    norm_report: str,
+    repo_root: Path,
+    *,
+    explicit_value_files: list[str],
+    verified_value_files: set[str],
+    snapshot_registry: Any | None = None,
+    root_dev_ino: tuple[int, int] | None = None,
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """Shared Markdown-aware value-file discovery used by both evidence hashing and verification.
+
+    Probes every candidate safely through ``O_NOFOLLOW`` containment, recording probes in
+    ``snapshot_registry`` and surfacing unsafe (symlink/FIFO/non-regular) siblings instead
+    of silently omitting them.
+    """
+    cand_vfiles: list[str] = []
+    unsafe_findings: list[dict[str, Any]] = []
+    seen_vf: set[str] = set()
+
+    def _add_vf(p: str) -> None:
+        norm = _normalize_repo_rel_posix(p)
+        if norm and norm not in seen_vf:
+            seen_vf.add(norm)
+            cand_vfiles.append(norm)
+
+    for p in explicit_value_files:
+        _add_vf(p)
+    for p in sorted(verified_value_files):
+        _add_vf(p)
+
+    default_vfs, unsafe_def = cmr.discover_default_value_files_checked(
+        norm_report,
+        repo_root,
+        snapshot_registry=snapshot_registry,
+        root_dev_ino=root_dev_ino,
+    )
+    for p in default_vfs:
+        _add_vf(p)
+    for f in unsafe_def:
+        fp = f.get("path")
+        if not isinstance(fp, str) or fp not in seen_vf:
+            unsafe_findings.append(f)
+            if isinstance(fp, str):
+                seen_vf.add(fp)
+
+    extra_cands = [
+        p
+        for p in _discover_value_file_candidates(claim, ledger, set())
+        if p not in seen_vf
+    ]
+    if extra_cands:
+        extra_reg, unsafe_extra = cmr._probe_discovery_candidates(
+            extra_cands,
+            repo_root,
+            unsafe_code="md-values-invalid",
+            snapshot_registry=snapshot_registry,
+            root_dev_ino=root_dev_ino,
+        )
+        for p in extra_reg:
+            _add_vf(p)
+        unsafe_findings.extend(unsafe_extra)
+
+    return cand_vfiles, unsafe_findings
+
+
+def _collect_markdown_param_files(
+    spans: list[Any],
+    norm_report: str,
+    repo_root: Path,
+    *,
+    default_params: list[str] | None = None,
+) -> list[str]:
+    """Return sorted unique repo-relative existing regular param files referenced by ``param:`` spans."""
+    has_unqualified = False
+    explicit_files: list[str] = []
+    seen: set[str] = set()
+    for span in spans:
+        if getattr(span, "kind", None) != "param":
+            continue
+        explicit_file, _dotted = cmr._split_param_target(span.target)
+        if explicit_file is not None:
+            norm = _normalize_repo_rel_posix(explicit_file)
+            if norm and norm not in seen:
+                seen.add(norm)
+                explicit_files.append(norm)
+        else:
+            has_unqualified = True
+
+    cands: list[str] = []
+    cands.extend(explicit_files)
+    if has_unqualified:
+        d_params = (
+            default_params
+            if default_params is not None
+            else cmr.discover_default_params_files(norm_report, repo_root)
+        )
+        for p in d_params:
+            norm = _normalize_repo_rel_posix(p)
+            if norm and norm not in seen:
+                seen.add(norm)
+                cands.append(norm)
+
+    existing: list[str] = []
+    for cand in cands:
+        fd, parent_fd, _leaf, _st, err_kind, _ = _open_contained_regular_fd(cand, repo_root)
+        if err_kind is None and fd is not None and parent_fd is not None:
+            os.close(fd)
+            os.close(parent_fd)
+            existing.append(cand)
+    return existing
+
+
+def _discover_markdown_value_files_for_claim(
+    claim: Any,
+    ledger: Any,
+    repo_root: Path,
+    *,
+    already_discovered: set[str],
+) -> list[str]:
+    """Return existing contained regular value and parameter files needed by live Markdown markers."""
+    raw_report = getattr(claim, "report", None)
+    if not isinstance(raw_report, str) or not raw_report.strip():
+        return []
+    if Path(raw_report.strip()).suffix.lower() not in (".md", ".markdown"):
+        return []
+    norm_report = _normalize_repo_rel_posix(raw_report)
+    if not norm_report:
+        return []
+    report_text, _sha, _ident, _parts, err_kind, _detail = cmr.read_contained_utf8(
+        norm_report, repo_root
+    )
+    if err_kind is not None or report_text is None:
+        return []
+
+    import claim_prose_anchors as cpa  # noqa: PLC0415
+    from claim_model import ClaimLedgerError  # noqa: PLC0415
+
+    try:
+        sec_text, anchor_method, _start_line, has_any_claim_anchor = (
+            cpa.extract_claim_section_from_text(report_text, claim)
+        )
+    except ClaimLedgerError:
+        return []
+
+    if sec_text is not None:
+        target_text = sec_text
+    elif isinstance(anchor_method, str) and anchor_method.startswith("ambiguous_"):
+        return []
+    elif not has_any_claim_anchor:
+        target_text = report_text
+    else:
+        return []
+
+    spans, _struct = cmr.scan_markdown_spans(target_text)
+    if not spans:
+        return []
+
+    existing: list[str] = []
+    seen_out: set[str] = set(already_discovered)
+
+    if any(s.kind in ("val", "spec") for s in spans):
+        raw_vfs = getattr(claim, "value_files", None)
+        explicit_vfs = list(raw_vfs) if isinstance(raw_vfs, (list, tuple)) else []
+        cands, _unsafe = _collect_markdown_value_file_candidates(
+            claim,
+            ledger,
+            norm_report,
+            repo_root,
+            explicit_value_files=explicit_vfs,
+            verified_value_files=already_discovered,
+        )
+        for cand in cands:
+            if cand in seen_out:
+                continue
+            fd, parent_fd, _leaf, _st, c_err, _ = _open_contained_regular_fd(cand, repo_root)
+            if c_err is None and fd is not None and parent_fd is not None:
+                os.close(fd)
+                os.close(parent_fd)
+                seen_out.add(cand)
+                existing.append(cand)
+
+    if any(s.kind == "param" for s in spans):
+        for pf in _collect_markdown_param_files(spans, norm_report, repo_root):
+            if pf not in seen_out:
+                seen_out.add(pf)
+                existing.append(pf)
+
+    return existing
+
+
 def discover_claim_value_files(
     claim: Any,
     ledger: Any,
@@ -7428,9 +7621,10 @@ def discover_claim_value_files(
 ) -> list[str]:
     """Return sorted unique repo-relative paths of existing contained regular value files for ``claim``.
 
-    Includes explicit ``claim.value_files`` (when existing contained regular files) plus
+    Includes explicit ``claim.value_files`` (when existing contained regular files),
     auto-discovered standard Mycelium value files containing at least one entry matching
-    ``claim.tables`` via normalized path, canonical spelling, or contained ``(st_dev, st_ino)``.
+    ``claim.tables``, and value files discovered for live ``val:``/``spec:`` markers in
+    ``claim.report``.
     """
     root = crv._root_for_traversal(repo_root)
     root_real = os.path.realpath(root)
@@ -7480,6 +7674,11 @@ def discover_claim_value_files(
                     for _variants, raw_paths in strict_probe
                 ):
                     discovered.add(cand)
+
+    for md_vf in _discover_markdown_value_files_for_claim(
+        claim, ledger, root, already_discovered=discovered
+    ):
+        discovered.add(md_vf)
 
     return sorted(discovered)
 
@@ -7572,6 +7771,8 @@ def _verify_value_bindings(
     source_probe_cache: dict[str, tuple[str | None, tuple[int, int] | None]],
     snapshot_registry: Any | None = None,
     root_dev_ino: tuple[int, int] | None = None,
+    checked_entries_by_file: dict[str, set[int]] | None = None,
+    failed_explicit_value_files: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, str], list[dict[str, Any]], list[dict[str, Any]]]:
     """Verify explicit and auto-discovered report-value files for ``claim``."""
     bindings: list[dict[str, Any]] = []
@@ -7602,6 +7803,8 @@ def _verify_value_bindings(
             root_dev_ino=root_dev_ino,
         )
         if not vf_consistent:
+            if failed_explicit_value_files is not None and norm_vf is not None:
+                failed_explicit_value_files.add(norm_vf)
             msg = _safe_utf8_diag(
                 f"explicit value_file {label!r} changed while verification was in progress"
             )
@@ -7618,6 +7821,8 @@ def _verify_value_bindings(
             continue
 
         if err_kind is not None or entries is None:
+            if failed_explicit_value_files is not None and norm_vf is not None:
+                failed_explicit_value_files.add(norm_vf)
             if err_kind == "unsafe":
                 code = "value_file_unsafe_path"
             elif err_kind == "missing":
@@ -7642,6 +7847,8 @@ def _verify_value_bindings(
         findings = crv.check_numbers(
             entries, repo_root, explain=False, snapshot_registry=snapshot_registry
         )
+        if checked_entries_by_file is not None and norm_vf is not None:
+            checked_entries_by_file.setdefault(norm_vf, set()).update(range(len(entries)))
         c_list, u_list = _map_crv_findings(findings, value_file_label=label)
         contradictions.extend(c_list)
         unverified.extend(u_list)
@@ -7805,9 +8012,9 @@ def _verify_value_bindings(
                 })
                 continue
 
-            matched = [
-                e
-                for e in entries
+            matched_pairs = [
+                (idx, e)
+                for idx, e in enumerate(entries)
                 if _entry_matches_tables(
                     e,
                     path_keys,
@@ -7819,13 +8026,18 @@ def _verify_value_bindings(
                     root_dev_ino=root_dev_ino,
                 )
             ]
-            if not matched:
+            if not matched_pairs:
                 continue
+            matched = [e for _, e in matched_pairs]
             if digest is not None:
                 value_file_hashes[cand] = digest
             findings = crv.check_numbers(
                 matched, repo_root, explain=False, snapshot_registry=snapshot_registry
             )
+            if checked_entries_by_file is not None:
+                checked_entries_by_file.setdefault(cand, set()).update(
+                    idx for idx, _ in matched_pairs
+                )
             c_list, u_list = _map_crv_findings(findings, value_file_label=cand)
             contradictions.extend(c_list)
             unverified.extend(u_list)
@@ -7839,6 +8051,332 @@ def _verify_value_bindings(
             })
 
     return bindings, dict(sorted(value_file_hashes.items())), contradictions, unverified
+
+
+def _map_md_findings(
+    findings: list[dict[str, Any]],
+    *,
+    report_label: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Map ``check_md_report`` findings to ``(contradictions, unverified)``."""
+    contradictions: list[dict[str, Any]] = []
+    unverified: list[dict[str, Any]] = []
+    for f in findings:
+        raw_code = str(f.get("code") or "unknown")
+        sev = str(f.get("severity") or "error")
+        if sev == "info":
+            continue
+        suffix = raw_code[3:] if raw_code.startswith("md-") else raw_code
+        code = "md_report_" + suffix.replace("-", "_")
+        f_target = f.get("target")
+        f_line = f.get("line")
+        if f_target:
+            target = _safe_utf8_diag(f"{report_label}#{f_target}")
+        elif f_line is not None:
+            target = _safe_utf8_diag(f"{report_label}:L{f_line}")
+        else:
+            target = _safe_utf8_diag(report_label)
+        msg = _safe_utf8_diag(f.get("message") or raw_code)
+        extra: dict[str, Any] = {
+            "report": report_label,
+            "md_code": raw_code,
+        }
+        if f_line is not None:
+            extra["line"] = f_line
+        if f_target is not None:
+            extra["marker_target"] = f_target
+        if f.get("kind") is not None:
+            extra["marker_kind"] = f["kind"]
+        if f.get("path") is not None:
+            extra["source_path"] = f["path"]
+        if sev == "error":
+            contradictions.append(_issue("contradiction", code, target, msg, **extra))
+        else:
+            unverified.append(_issue("unverified", code, target, msg, **extra))
+    return contradictions, unverified
+
+
+def _verify_markdown_bindings(
+    claim: Any,
+    ledger: Any,
+    *,
+    explicit_value_files: list[str],
+    verified_value_files: set[str],
+    checked_value_entries_by_file: dict[str, set[int]],
+    failed_explicit_value_files: set[str],
+    repo_root: Path,
+    snapshot_registry: Any | None = None,
+    root_dev_ino: tuple[int, int] | None = None,
+    md_params_cache: dict[str, tuple[Any, str | None, str | None]] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, str], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Verify inline ``<!-- val:/spec:/param: -->`` markers in a claim's anchored Markdown report.
+
+    Completely silent no-op when the report is absent, non-Markdown, or contains
+    no Markdown value/spec/param markers (preserving backward compatibility).
+    """
+    raw_report = getattr(claim, "report", None)
+    if not isinstance(raw_report, str) or not raw_report.strip():
+        return [], {}, [], []
+    if Path(raw_report.strip()).suffix.lower() not in (".md", ".markdown"):
+        return [], {}, [], []
+    norm_report = _normalize_repo_rel_posix(raw_report)
+    if not norm_report:
+        return [], {}, [], []
+
+    report_text, rep_sha, _rep_ident, _rep_parts, err_kind, err_detail = cmr.read_contained_utf8(
+        norm_report,
+        repo_root,
+        snapshot_registry=snapshot_registry,
+        root_dev_ino=root_dev_ino,
+    )
+    if err_kind == "missing":
+        return [], {}, [], []
+    if err_kind == "changed":
+        msg = _safe_utf8_diag(
+            f"Markdown report {norm_report!r} changed while verification was in progress"
+        )
+        return (
+            [
+                {
+                    "path": norm_report,
+                    "status": "contradiction",
+                    "checked_spans": 0,
+                    "findings": [{"code": "source_changed_during_verification", "severity": "error", "message": msg}],
+                }
+            ],
+            {},
+            [
+                _issue(
+                    "contradiction",
+                    "source_changed_during_verification",
+                    norm_report,
+                    msg,
+                    report=norm_report,
+                    source_path=norm_report,
+                )
+            ],
+            [],
+        )
+    if err_kind is not None or report_text is None:
+        msg = _safe_utf8_diag(
+            f"Markdown report {norm_report!r} could not be read ({err_detail or err_kind})"
+        )
+        return (
+            [
+                {
+                    "path": norm_report,
+                    "status": "unverified",
+                    "checked_spans": 0,
+                    "findings": [{"code": "md-report-unreadable", "severity": "warning", "message": msg}],
+                }
+            ],
+            {},
+            [],
+            [_issue("unverified", "md_report_unreadable", norm_report, msg, report=norm_report)],
+        )
+
+    # Lazy import avoids claim_model <-> claim_provenance_verifier <-> claim_prose_anchors cycle.
+    import claim_prose_anchors as cpa  # noqa: PLC0415
+    from claim_model import ClaimLedgerError  # noqa: PLC0415
+
+    try:
+        sec_text, anchor_method, start_line_1based, has_any_claim_anchor = (
+            cpa.extract_claim_section_from_text(report_text, claim)
+        )
+    except ClaimLedgerError as exc:
+        # Preserve backward compatibility for plain unmarked Markdown reports that happen to
+        # end in an unclosed code fence, while failing closed if any binding marker might be concealed.
+        if not cmr.has_raw_marker_hint(report_text):
+            return [], {}, [], []
+        msg = _safe_utf8_diag(f"{norm_report}: {exc}")
+        b_unc: dict[str, Any] = {
+            "path": norm_report,
+            "status": "contradiction",
+            "checked_spans": 0,
+            "findings": [{"code": "md-unclosed-fence", "severity": "error", "message": msg}],
+        }
+        if rep_sha:
+            b_unc["report_sha256"] = f"sha256:{rep_sha}"
+        return (
+            [b_unc],
+            {},
+            [_issue("contradiction", "md_report_unclosed_fence", norm_report, msg, report=norm_report)],
+            [],
+        )
+
+    if sec_text is not None:
+        target_text = sec_text
+        line_offset = (start_line_1based - 1) if start_line_1based is not None else 0
+        resolved_anchor_label = anchor_method or "anchor"
+    elif isinstance(anchor_method, str) and anchor_method.startswith("ambiguous_"):
+        # Never silently disable Markdown binding verification when an ambiguous claim anchor
+        # prevents section slicing on a report that actually contains live binding markers.
+        if not cmr.has_markdown_markers(report_text):
+            return [], {}, [], []
+        msg = _safe_utf8_diag(
+            f"{norm_report}: cannot scope Markdown value/spec/param markers for claim "
+            f"{getattr(claim, 'id', '?')!r} because anchor resolution returned {anchor_method!r}"
+        )
+        b_rec: dict[str, Any] = {
+            "path": norm_report,
+            "anchor_method": anchor_method,
+            "status": "unverified",
+            "checked_spans": 0,
+            "findings": [{"code": "md-ambiguous-anchor", "severity": "warning", "message": msg}],
+        }
+        if rep_sha:
+            b_rec["report_sha256"] = f"sha256:{rep_sha}"
+        return (
+            [b_rec],
+            {},
+            [],
+            [_issue("unverified", "md_report_ambiguous_anchor", norm_report, msg, report=norm_report)],
+        )
+    elif not has_any_claim_anchor:
+        # Report uses no `<!-- claim:... -->` anchors at all (including reports with `## Methods` /
+        # `## Results` headings and no `## Conclusions` container): verify all markers in the file.
+        target_text = report_text
+        line_offset = 0
+        resolved_anchor_label = "full_report"
+    else:
+        return [], {}, [], []
+
+    spans, struct_findings = cmr.scan_markdown_spans(target_text, line_offset=line_offset)
+    if not spans and not struct_findings:
+        return [], {}, [], []
+
+    contradictions: list[dict[str, Any]] = []
+    unverified: list[dict[str, Any]] = []
+    extra_hashes: dict[str, str] = {}
+    report_sha256 = f"sha256:{rep_sha}" if rep_sha else None
+
+    needs_values = any(s.kind in ("val", "spec") for s in spans)
+    needs_params = any(s.kind == "param" for s in spans)
+    value_docs: list[tuple[str, dict[str, Any]]] = []
+    raw_entries_by_file: dict[str, list[Any]] = {}
+    discovery_md_findings: list[dict[str, Any]] = []
+    if needs_values:
+        cand_vfiles, unsafe_v = _collect_markdown_value_file_candidates(
+            claim,
+            ledger,
+            norm_report,
+            repo_root,
+            explicit_value_files=explicit_value_files,
+            verified_value_files=verified_value_files,
+            snapshot_registry=snapshot_registry,
+            root_dev_ino=root_dev_ino,
+        )
+        discovery_md_findings.extend(unsafe_v)
+
+        for vrel in cand_vfiles:
+            if vrel in failed_explicit_value_files:
+                # Already surfaced by `_verify_value_bindings`; avoid emitting duplicate contradictions.
+                continue
+            vtext, vsha, _vident, _vparts, verr_kind, verr_detail = cmr.read_contained_utf8(
+                vrel,
+                repo_root,
+                snapshot_registry=snapshot_registry,
+                root_dev_ino=root_dev_ino,
+            )
+            if verr_kind == "missing":
+                continue
+            if verr_kind == "changed":
+                msg = _safe_utf8_diag(
+                    f"value file {vrel!r} referenced by Markdown report {norm_report!r} changed during verification"
+                )
+                contradictions.append(
+                    _issue("contradiction", "source_changed_during_verification", vrel, msg, value_file=vrel, source_path=vrel)
+                )
+                continue
+            if verr_kind is not None or vtext is None:
+                msg = _safe_utf8_diag(
+                    f"value file {vrel!r} for Markdown report {norm_report!r} is unreadable ({verr_detail or verr_kind})"
+                )
+                unverified.append(_issue("unverified", "value_file_malformed", vrel, msg, value_file=vrel))
+                continue
+            if vsha:
+                extra_hashes[vrel] = f"sha256:{vsha}"
+            try:
+                vdoc = crv.load_json_strict_keys(vtext)
+                if not isinstance(vdoc, dict):
+                    raise ValueError("root must be a JSON object")
+                ventries = crv.number_entries(vdoc)
+            except ValueError as exc:
+                msg = _safe_utf8_diag(
+                    f"value file {vrel!r} for Markdown report {norm_report!r} failed strict JSON validation ({exc})"
+                )
+                contradictions.append(_issue("contradiction", "value_file_invalid", vrel, msg, value_file=vrel))
+                continue
+            value_docs.append((vrel, vdoc))
+            raw_entries_by_file[vrel] = ventries
+
+    value_index, idx_errors = cmr.build_value_index(value_docs)
+    default_params, unsafe_p = cmr.discover_default_params_files_checked(
+        norm_report,
+        repo_root,
+        snapshot_registry=snapshot_registry,
+        root_dev_ino=root_dev_ino,
+    )
+    if needs_params:
+        discovery_md_findings.extend(unsafe_p)
+
+    md_findings, _edits, md_summary = cmr.check_markdown_text(
+        target_text,
+        value_index=value_index,
+        repo_root=repo_root,
+        default_params_paths=default_params,
+        params_cache=md_params_cache,
+        snapshot_registry=snapshot_registry,
+        root_dev_ino=root_dev_ino,
+        line_offset=line_offset,
+        report_label=norm_report,
+    )
+    for pf, psha in (md_summary.get("referenced_param_hashes") or {}).items():
+        extra_hashes.setdefault(pf, psha)
+    all_md_findings = discovery_md_findings + idx_errors + md_findings
+    c_md, u_md = _map_md_findings(all_md_findings, report_label=norm_report)
+    contradictions.extend(c_md)
+    unverified.extend(u_md)
+
+    # Verify backing sources for EVERY agreeing (file, entry_index) referenced by Markdown
+    # markers that was not already checked by `_verify_value_bindings`, so agreeing values
+    # across fragments can never conceal a stale source.
+    raw_ref_entries = md_summary.get("referenced_value_entries") or []
+    to_check_by_file: dict[str, list[Any]] = {}
+    seen_entry_pairs: set[tuple[str, int]] = set()
+    for pair in raw_ref_entries:
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            continue
+        vrel, entry_idx = str(pair[0]), int(pair[1])
+        if (vrel, entry_idx) in seen_entry_pairs:
+            continue
+        seen_entry_pairs.add((vrel, entry_idx))
+        if entry_idx in checked_value_entries_by_file.get(vrel, set()):
+            continue
+        entries = raw_entries_by_file.get(vrel, [])
+        if 0 <= entry_idx < len(entries):
+            to_check_by_file.setdefault(vrel, []).append(entries[entry_idx])
+    for vrel, to_check in to_check_by_file.items():
+        src_findings = crv.check_numbers(
+            to_check, repo_root, explain=False, snapshot_registry=snapshot_registry
+        )
+        c_src, u_src = _map_crv_findings(src_findings, value_file_label=vrel)
+        contradictions.extend(c_src)
+        unverified.extend(u_src)
+
+    b_status = "contradiction" if contradictions else ("unverified" if unverified else "verified")
+    binding_rec: dict[str, Any] = {
+        "path": norm_report,
+        "anchor_method": resolved_anchor_label,
+        "status": b_status,
+        "checked_spans": md_summary["checked_spans"],
+        "referenced_value_files": md_summary["referenced_value_files"],
+        "referenced_param_files": md_summary["referenced_param_files"],
+        "findings": all_md_findings,
+    }
+    if report_sha256 is not None:
+        binding_rec["report_sha256"] = report_sha256
+    return [binding_rec], extra_hashes, contradictions, unverified
 
 
 # ---------------------------------------------------------------------------
@@ -7961,13 +8499,19 @@ def verify_ledger_provenance(
             explicit_vfs = list(raw_vf) if isinstance(raw_vf, (list, tuple)) else []
 
         raw_tables = list(getattr(claim, "tables", ()) or ())
-        if not raw_tables and not explicit_vfs:
+        raw_report = getattr(claim, "report", None)
+        has_md_report = isinstance(raw_report, str) and Path(raw_report.strip()).suffix.lower() in (
+            ".md",
+            ".markdown",
+        )
+        if not raw_tables and not explicit_vfs and not has_md_report:
             claims_out[cid] = {
                 "claim_id": cid,
                 "mode": eff_mode,
                 "status": "not_applicable",
                 "tables": [],
                 "value_bindings": [],
+                "markdown_bindings": [],
                 "value_file_hashes": {},
                 "contradictions": [],
                 "unverified": [],
@@ -8029,6 +8573,8 @@ def verify_ledger_provenance(
             contradictions.extend(t_contra)
             unverified.extend(t_unv)
 
+        checked_idxs_by_file: dict[str, set[int]] = {}
+        failed_explicit_vfs: set[str] = set()
         value_bindings, value_file_hashes, v_contra, v_unv = _verify_value_bindings(
             claim,
             ledger,
@@ -8040,13 +8586,39 @@ def verify_ledger_provenance(
             source_probe_cache=source_probe_cache,
             snapshot_registry=claim_snapshot_registry,
             root_dev_ino=claim_root_dev_ino,
+            checked_entries_by_file=checked_idxs_by_file,
+            failed_explicit_value_files=failed_explicit_vfs,
         )
         contradictions.extend(v_contra)
         unverified.extend(v_unv)
 
+        verified_vfiles = {
+            str(b["path"])
+            for b in value_bindings
+            if isinstance(b, dict) and isinstance(b.get("path"), str)
+        }
+
+        md_params_cache: dict[str, tuple[Any, str | None, str | None]] = {}
+        markdown_bindings, md_hashes, m_contra, m_unv = _verify_markdown_bindings(
+            claim,
+            ledger,
+            explicit_value_files=explicit_vfs,
+            verified_value_files=verified_vfiles,
+            checked_value_entries_by_file=checked_idxs_by_file,
+            failed_explicit_value_files=failed_explicit_vfs,
+            repo_root=root,
+            snapshot_registry=claim_snapshot_registry,
+            root_dev_ino=claim_root_dev_ino,
+            md_params_cache=md_params_cache,
+        )
+        for hk, hv in md_hashes.items():
+            value_file_hashes.setdefault(hk, hv)
+        contradictions.extend(m_contra)
+        unverified.extend(m_unv)
+
         # Final cross-binding consistency re-check across all source files touched
-        # during this claim's table verification and value bindings (catches mid-verdict
-        # swaps including atomic os.replace across case/Unicode aliases).
+        # during this claim's table verification, value bindings, and Markdown checks
+        # (catches mid-verdict swaps including atomic os.replace across case/Unicode aliases).
         for changed_rel in claim_snapshot_registry.changed_observed_paths(root):
             already_flagged = any(
                 c.get("source_path") == changed_rel or c.get("target") == changed_rel
@@ -8062,6 +8634,25 @@ def verify_ledger_provenance(
                         source_path=changed_rel,
                     )
                 )
+
+        # If a claim had no tables, no explicit value_files, and no Markdown markers (nor
+        # Markdown report issues), treat it as `not_applicable` for backward compatibility.
+        if not raw_tables and not explicit_vfs and not markdown_bindings and not contradictions and not unverified:
+            claims_out[cid] = {
+                "claim_id": cid,
+                "mode": eff_mode,
+                "status": "not_applicable",
+                "tables": [],
+                "value_bindings": [],
+                "markdown_bindings": [],
+                "value_file_hashes": {},
+                "contradictions": [],
+                "unverified": [],
+                "blocking_reasons": [],
+                "advisory_warnings": [],
+            }
+            status_counts["not_applicable"] += 1
+            continue
 
         if contradictions:
             status = "contradiction"
@@ -8089,7 +8680,8 @@ def verify_ledger_provenance(
             "status": status,
             "tables": table_records,
             "value_bindings": value_bindings,
-            "value_file_hashes": value_file_hashes,
+            "markdown_bindings": markdown_bindings,
+            "value_file_hashes": dict(sorted(value_file_hashes.items())),
             "contradictions": contradictions,
             "unverified": unverified,
             "blocking_reasons": blocking_reasons,
@@ -8147,14 +8739,16 @@ def format_provenance_report(result: dict[str, Any]) -> str:
         blockers = c.get("blocking_reasons") or []
         tables = c.get("tables") or []
         vbinds = c.get("value_bindings") or []
+        mbinds = c.get("markdown_bindings") or []
 
         if status == "not_applicable":
             lines.append(f"  [{tag}] {cid} (mode: {mode}) — no declared tables or value files")
             continue
         if status == "verified":
+            md_note = f", {len(mbinds)} markdown binding(s) checked" if mbinds else ""
             lines.append(
                 f"  [{tag}] {cid} (mode: {mode}) — "
-                f"{len(tables)} table(s) verified, {len(vbinds)} value binding(s) checked"
+                f"{len(tables)} table(s) verified, {len(vbinds)} value binding(s) checked{md_note}"
             )
             continue
 
