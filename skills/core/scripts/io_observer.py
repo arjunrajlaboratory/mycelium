@@ -856,7 +856,16 @@ def _publish_expired(state_dir: Path, jid: str, expired: list[Interval]) -> None
     changed is unknown, and the age bound is no evidence that it stopped.
     The gap is published to the call's store, since compaction drops the
     interval from the journal right away. Best effort, like every append."""
+    io_root = state_dir / "io"
     for interval in expired:
+        # Clear the open marker now that the interval has expired and
+        # compaction is dropping it from the journal, so it cannot resurface
+        # as an unjournaled open call on the next observation.
+        marker = _open_marker_path(state_dir, interval.host, interval.session, interval.call)
+        if _io_dir_chain_safe(io_root, marker.parent):
+            with contextlib.suppress(OSError):
+                if stat.S_ISREG(os.lstat(marker).st_mode):
+                    os.unlink(marker)
         # A background job too: if its launch observation was lost, this is
         # the only durable trace once compaction drops the interval. Where
         # the launch observation exists, the index prefers it (it has a
@@ -881,7 +890,7 @@ def _publish_expired(state_dir: Path, jid: str, expired: list[Interval]) -> None
         }
         with contextlib.suppress(OSError):
             append_line(observations_path(state_dir, interval.host, interval.session),
-                        record, io_root=state_dir / "io")
+                        record, io_root=io_root)
 
 
 _TASK_ID_RX = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
@@ -2572,31 +2581,67 @@ def blank_heredoc_bodies(command: str) -> tuple[str, bool]:
 # shell reading it, a pipe after it, a reader this grammar does not know)
 # is read as shell text, as all of them were before.
 #
-#   plain:  [cmd && | cmd; ]... [NAME=v ]... READER [args] <<[-]DELIM TAIL
+#   plain:  [LEAD (;|&&) ]... [NAME=v ]... READER [args] <<[-]DELIM TAIL
 #           with READER one of cat, tee, python, Rscript, R (optionally
 #           through `env`, `uv run`, `poetry run`, `pixi run`), at the top
 #           level of the command
+#   LEAD:   a plain assignment or non-shell command (optionally piped into
+#           _TEXT_FILTERS), allowing globs (`*`, `?`) and read-only pointer
+#           substitutions (`$(cat <path>)`, `$(sed -n 1p <path>)`,
+#           `$(head -n 1 <path>)`, `$(pwd)`, `$(git rev-parse --show-toplevel)`)
 #   TAIL:   [args] [| FILTER [args]]... [; | && plain list]
 #           with FILTER a bare name (or one in a system bin directory) from
 #           _TEXT_FILTERS: programs that pass text on and never run it
-#   quoted: [...; ] git commit|tag ... "$(cat <<[-]'DELIM'
-#           [...; ] gh pr|issue|release ... "$(cat <<[-]'DELIM'
+#   quoted: [LEAD (;|&&) ]... git commit|tag ... "$(cat <<[-]'DELIM'
+#           [LEAD (;|&&) ]... gh pr|issue|release ... "$(cat <<[-]'DELIM'
 #           closed by a line starting `)"`
 #
-# Words are plain characters, simple quoted literals, or a variable: no
-# command substitution, single `&`, parenthesis, brace or backslash
-# anywhere on the line, and no pipe except into a FILTER after the heredoc
-# (`|&` counts as a pipe there). Redirections in the plain form may hold an
-# `&` only as `>&T`, `N>&T`, `&>T` or `&>>T`, T a plain word: never a lone
-# `&` and never `>(...)`. A pipe before the reader, into anything not a
-# FILTER (a shell, `sed`, `xargs`, a quoted or computed name), `||`, or a
-# lone `&` after the heredoc leaves the body to be read as shell text. No
-# earlier line may open a compound command or change what a name or a
-# stream means (`exec`, `alias`, a function).
+# In the reader command and TAIL, words are plain characters, simple quoted
+# literals, or a variable (and prefix `NAME=v` assignments before the reader
+# may also hold a read-only pointer substitution): no other command
+# substitution, single `&`, parenthesis, brace or backslash anywhere on the
+# line, and no pipe except into a FILTER (`|&` counts as a pipe there).
+# Redirections in the plain form may hold an `&` only as `>&T`, `N>&T`,
+# `&>T` or `&>>T`, T a plain word: never a lone `&` and never `>(...)`. A
+# pipe directly feeding the reader, into anything not a FILTER (a shell,
+# `sed`, `xargs`, a quoted or computed name), `||`, or a lone `&` after the
+# heredoc leaves the body to be read as shell text. No earlier line — and no
+# text before the heredoc on the same line — may open a compound command or
+# change what a name or a stream means (`exec`, `eval`, `alias`, `trap`, a
+# function, or `source` from `<`/`/dev/`).
 _SIMPLE_WORD_RX = re.compile(
     r"""'[^']*'|"(?:[^"$`\\]|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})*\""""
     r"""|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}""")
+# A plain path argument for a read-only substitution: never begins with `-`
+# (preventing option injection such as GNU `sed -e`), and contains no
+# expansions, escapes, or shell metacharacters.
+_SAFE_PATH_ARG = (
+    r"""(?:[A-Za-z0-9_./~][A-Za-z0-9_./:@%+~-]*"""
+    r"""|'[A-Za-z0-9_./~][^'\n]*'"""
+    r"""|"[A-Za-z0-9_./~][^"$`\\\n]*")"""
+)
+# Read-only command substitutions common in Mycelium helper prefixes
+# (`P=$(cat .mycelium/plugin-root)`, `ROOT=$(pwd)`): none invokes a shell,
+# accepts flag payloads, or launches a background job.
+_SAFE_SUBST = (
+    r"\$\([ \t]*(?:"
+    rf"(?:/bin/|/usr/bin/)?cat[ \t]+(?:--[ \t]+)?{_SAFE_PATH_ARG}"
+    rf"|(?:/bin/|/usr/bin/)?sed[ \t]+-n[ \t]+(?:'1p'|\"1p\"|1p)[ \t]+{_SAFE_PATH_ARG}"
+    rf"|(?:/bin/|/usr/bin/)?head[ \t]+(?:-n[ \t]*1|-1)[ \t]+{_SAFE_PATH_ARG}"
+    r"|pwd(?:[ \t]+-[PL])?"
+    r"|git[ \t]+rev-parse[ \t]+--show-toplevel"
+    r")[ \t]*\)"
+)
+_SAFE_SUBST_WORD_RX = re.compile(
+    rf"""'[^']*'|"(?:[^"$`\\]|\$[A-Za-z_][A-Za-z0-9_]*|\$\{{[A-Za-z_][A-Za-z0-9_]*\}}|{_SAFE_SUBST})*\""""
+    rf"""|\$[A-Za-z_][A-Za-z0-9_]*|\$\{{[A-Za-z_][A-Za-z0-9_]*\}}|{_SAFE_SUBST}"""
+)
+_PREFIX_ASSIGN_RX = re.compile(
+    rf"[ \t]*[A-Za-z_][A-Za-z0-9_]*=(?:{_SAFE_SUBST_WORD_RX.pattern}|[A-Za-z0-9_./=,:@%+~-])*[ \t]+"
+)
+_TOP_LIST_SEP_RX = re.compile(r";|&&")
 _PLAIN_TEXT = r"[ \tA-Za-z0-9_./=,:@%+~>\x00-]"  # \x00 stands for a simple word
+_LEADING_PLAIN_TEXT = r"[ \tA-Za-z0-9_./=,:@%+~>*?\x00-]"
 _PLAIN_LIST_RX = re.compile(rf"(?:{_PLAIN_TEXT}|;|&&)*")
 # A redirection whose operator holds an `&` but starts no job (`2>&1`,
 # `>&2`, `&>log`, `&>>log`); it reads as `>`. The operator must reach a
@@ -2604,6 +2649,7 @@ _PLAIN_LIST_RX = re.compile(rf"(?:{_PLAIN_TEXT}|;|&&)*")
 # their `&` and are refused.
 _AMPERSAND_REDIRECT_RX = re.compile(r"(?:>&|&>>?)(?=[ \t]*[A-Za-z0-9_./=,:@%+~\x00-])")
 _PIPE_STAGE_RX = re.compile(rf"{_PLAIN_TEXT}*")
+_LEADING_STAGE_RX = re.compile(rf"{_LEADING_PLAIN_TEXT}*")
 # Programs that only pass text on: none runs its input or a program named
 # in its arguments, except through the options listed below. Not sed, awk,
 # perl, xargs, env, sudo, time, less or more (`!cmd`), or any shell.
@@ -2624,15 +2670,32 @@ _ENCLOSING_WORDS = (r"if|then|elif|else|fi|for|while|until|do|done|case|esac|sel
 # Words an opener line may not hold: compound commands, and commands that
 # run their arguments.
 _COMPOUND_WORD_RX = re.compile(
-    rf"(?<![^\s;&|()])(?:{_ENCLOSING_WORDS}|time|eval|exec|!)(?=[\s;&|()]|$)")
-# Shell text on an earlier line after which no body is skipped: a compound
-# command whose output may go on to a shell (`{ cat <<EOF ...; } | sh`), or
-# a change to what `cat` or a stream means (`exec > >(sh)`, `cat() { sh; }`).
+    rf"(?<![^\s;&|()])(?:{_ENCLOSING_WORDS}|time|eval|exec|hash|!)(?=[\s;&|()]|$)")
+# Shell text on an earlier line (or before `<<` on the same line) after which
+# no body is skipped: a compound command whose output may go on to a shell
+# (`{ cat <<EOF ...; } | sh`), or a change to what `cat` or a stream means
+# (`exec > >(sh)`, `cat() { sh; }`, `alias`, `hash -p`).
 _POISON_RX = re.compile(
-    rf"(?<![^\s;&|()`])(?:{_ENCLOSING_WORDS}|exec|eval|alias|trap)(?=[\s;&|()`]|$)"
-    r"|\([ \t]*\)"
-    # `source` reading anything but a named file (`<<<`, `<(`, /dev/stdin).
-    r"|(?<![^\s;&|()`])(?:source|\.)[ \t][^\n;&|]*(?:<|/dev/)")
+    rf"(?<![^\s;&|()`])(?:{_ENCLOSING_WORDS}|exec|eval|alias|trap|hash)(?=[\s;&|()`]|$)"
+    r"|\([ \t]*\)")
+_POISON_SEP_RX = re.compile(r"[\n;&|]")
+_SOURCE_WORD_RX = re.compile(r"(?<![^\s()`])(?:source|\.)(?=[ \t])")
+_REDIRECT_OP_RX = re.compile(r"^[0-9]*>>?$")
+_REDIRECT_ATTACHED_RX = re.compile(r"^[0-9]*>>?.+")
+
+
+def _has_poison(text: str) -> bool:
+    """True when shell text holds a compound command, function definition,
+    command/stream rebinding, or `source`/`.` reading from `<`, `/dev/`, or
+    `/proc/`. Linear in ``len(text)``."""
+    if _POISON_RX.search(text):
+        return True
+    if "<" in text or "/dev/" in text or "/proc/" in text:
+        for segment in _POISON_SEP_RX.split(text):
+            if (("<" in segment or "/dev/" in segment or "/proc/" in segment)
+                    and _SOURCE_WORD_RX.search(segment)):
+                return True
+    return False
 _ASSIGNMENT_WORD_RX = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 _SCRIPT_READER_RX = re.compile(r"python[0-9.]*|Rscript|R")
 # Interpreter options that take no value and no program.
@@ -2656,50 +2719,86 @@ _SHELL_SHEBANG_RX = re.compile(r"#![^\n]*(?<![A-Za-z0-9_])(?:ba|z|da|k|c|tc)?sh(
 
 
 def _plain_command(text: str) -> list[str] | None:
-    """The words of the last command in ``text`` (simple words already
+    """The raw words of the last command in ``text`` (simple words already
     replaced) when ``text`` is a `;`/`&&` list of plain commands with no
-    compound command in it; None otherwise."""
+    compound command, leading redirection, or shell/launcher word; None
+    otherwise."""
     if not _PLAIN_LIST_RX.fullmatch(text) or _COMPOUND_WORD_RX.search(text):
         return None
-    words = [os.path.basename(word) for word in re.split(r";|&&", text)[-1].split()]
-    while words and _ASSIGNMENT_WORD_RX.match(words[0]):
-        words.pop(0)
-    if any(_SHELL_WORD_RX.fullmatch(word) for word in words):
+    raw_words = re.split(r";|&&", text)[-1].split()
+    idx = 0
+    while (idx < len(raw_words)
+           and _ASSIGNMENT_WORD_RX.match(raw_words[idx])
+           and ">" not in raw_words[idx]):
+        idx += 1
+    words = raw_words[idx:]
+    if words and (">" in words[0] or "\0" in os.path.basename(words[0])):
+        return None
+    if any(
+        _SHELL_WORD_RX.fullmatch(os.path.basename(word))
+        for word in words
+        if not (_ASSIGNMENT_WORD_RX.match(word) and ">" not in word)
+    ):
         return None
     return words
 
 
-def _reads_data(words: list[str]) -> bool:
-    """True for `cat`, `tee`, and a script interpreter reading its program
-    or its input from the heredoc (not one given a program in its options)."""
-    if words[:1] == ["env"]:
-        words = words[1:]
-        while words and _ASSIGNMENT_WORD_RX.match(words[0]):
-            words.pop(0)
-    elif len(words) > 1 and words[0] in ("uv", "poetry", "pixi") and words[1] == "run":
-        words = words[2:]
-    if not words:
-        return False
-    if words[0] in ("cat", "tee"):
-        return True
-    return (_SCRIPT_READER_RX.fullmatch(words[0]) is not None
-            and all(word in _SCRIPT_READER_FLAGS or not word.startswith("-")
-                    for word in words[1:]))
+def _script_reader_args_safe(args: list[str]) -> bool:
+    """True when every non-redirection token in a script interpreter's argv is
+    an allowlisted flag or a plain non-option operand (no quoted/variable
+    token that could spell `-c`/`-e`)."""
+    idx = 0
+    while idx < len(args):
+        word = args[idx]
+        if _REDIRECT_OP_RX.fullmatch(word):
+            if idx + 1 >= len(args):
+                return False
+            idx += 2
+            continue
+        if _REDIRECT_ATTACHED_RX.fullmatch(word):
+            idx += 1
+            continue
+        if "\0" in word or ">" in word:
+            return False
+        if word.startswith("-") and word not in _SCRIPT_READER_FLAGS:
+            return False
+        idx += 1
+    return True
 
 
-def _plain_tail(tail: str) -> bool:
-    """True when the opener line's text after the heredoc operator is the
-    TAIL of the plain form: words and redirections, then pipes into text
-    filters only, then an optional `;`/`&&` list of plain commands."""
-    text = _AMPERSAND_REDIRECT_RX.sub(">", _SIMPLE_WORD_RX.sub("\0", tail)).replace("|&", "|")
-    later = re.search(r";|&&", text)
-    pipeline, rest = (text, "") if later is None else (text[: later.start()],
-                                                      text[later.end():])
-    if not _PLAIN_LIST_RX.fullmatch(rest):
-        return False
-    first, *stages = pipeline.split("|")
-    if not _PIPE_STAGE_RX.fullmatch(first):
-        return False
+def _reader_kind(words: list[str]) -> str | None:
+    """`'data'` for `cat`/`tee`, `'script'` for a script interpreter reading
+    its program or input from the heredoc (not one given a program in its
+    options), or None otherwise."""
+    idx = 0
+    if idx < len(words) and ">" not in words[idx] and "\0" not in os.path.basename(words[idx]):
+        first_name = os.path.basename(words[idx])
+        if first_name == "env":
+            idx += 1
+            while (idx < len(words)
+                   and _ASSIGNMENT_WORD_RX.match(words[idx])
+                   and ">" not in words[idx]):
+                idx += 1
+        elif (idx + 1 < len(words)
+              and first_name in ("uv", "poetry", "pixi")
+              and words[idx + 1] == "run"):
+            idx += 2
+    if idx >= len(words):
+        return None
+    cmd = words[idx]
+    if ">" in cmd or "\0" in os.path.basename(cmd):
+        return None
+    name = os.path.basename(cmd)
+    if name in ("cat", "tee"):
+        return "data"
+    if _SCRIPT_READER_RX.fullmatch(name) is not None and _script_reader_args_safe(words[idx + 1:]):
+        return "script"
+    return None
+
+
+def _valid_filter_stages(stages: list[str]) -> bool:
+    """True when every pipe stage is a bare command from _TEXT_FILTERS with no
+    program-running option or computed command name."""
     for stage in stages:
         words = stage.split()
         if not _PIPE_STAGE_RX.fullmatch(stage) or not words or "\0" in words[0]:
@@ -2713,38 +2812,125 @@ def _plain_tail(tail: str) -> bool:
     return True
 
 
-def _heredoc_read_as_data(body: HeredocBody, lines: list[str]) -> bool:
+def _valid_leading_statement(raw_stmt: str) -> bool:
+    """True when one leading statement before `;` or `&&` on a heredoc
+    opener line is a plain assignment or non-shell command (allowing globs,
+    safe read-only pointer substitutions, and pipes into _TEXT_FILTERS)."""
+    text = _AMPERSAND_REDIRECT_RX.sub(">", _SAFE_SUBST_WORD_RX.sub("\0", raw_stmt))
+    if not text.strip() or _COMPOUND_WORD_RX.search(text):
+        return False
+    first, *stages = text.replace("|&", "|").split("|")
+    if not _LEADING_STAGE_RX.fullmatch(first):
+        return False
+    raw_words = first.split()
+    idx = 0
+    while idx < len(raw_words):
+        word = raw_words[idx]
+        if _ASSIGNMENT_WORD_RX.match(word) and ">" not in word:
+            idx += 1
+            continue
+        if "\0" in word or ">" in word:
+            return False
+        name = os.path.basename(word)
+        if name in ("env", "command", "builtin", "nice"):
+            idx += 1
+            if idx < len(raw_words) and raw_words[idx].startswith("-"):
+                return False
+            continue
+        if _SHELL_WORD_RX.fullmatch(name):
+            return False
+        if name in ("source", ".") and any(
+            "\0" in arg or "*" in arg or "?" in arg or "/proc/" in arg
+            for arg in raw_words[idx + 1:]
+        ):
+            return False
+        break
+    return _valid_filter_stages(stages)
+
+
+def _split_head_statements(raw_head: str, top_head: str) -> tuple[list[str], str]:
+    """Split an opener line's prefix at top-level `;` and `&&` separators
+    found by `read_shell`, returning (leading_statements, final_statement)."""
+    leading: list[str] = []
+    start = 0
+    for sep in _TOP_LIST_SEP_RX.finditer(top_head):
+        leading.append(raw_head[start : sep.start()])
+        start = sep.end()
+    return leading, raw_head[start:]
+
+
+def _strip_prefix_assignments(text: str) -> str:
+    """Strip leading `NAME=<simple-or-safe-subst>` assignments before a reader
+    command in one linear scan."""
+    pos = 0
+    while True:
+        matched = _PREFIX_ASSIGN_RX.match(text, pos)
+        if matched is None:
+            break
+        pos = matched.end()
+    return text[pos:]
+
+
+def _plain_tail(tail: str, *, script_reader: bool = False) -> bool:
+    """True when the opener line's text after the heredoc operator is the
+    TAIL of the plain form: words and redirections, then pipes into text
+    filters only, then an optional `;`/`&&` list of plain commands."""
+    text = _AMPERSAND_REDIRECT_RX.sub(">", _SIMPLE_WORD_RX.sub("\0", tail)).replace("|&", "|")
+    later = re.search(r";|&&", text)
+    pipeline, rest = (text, "") if later is None else (text[: later.start()],
+                                                      text[later.end():])
+    if not _PLAIN_LIST_RX.fullmatch(rest):
+        return False
+    first, *stages = pipeline.split("|")
+    if not _PIPE_STAGE_RX.fullmatch(first):
+        return False
+    if script_reader and not _script_reader_args_safe(first.split()):
+        return False
+    return _valid_filter_stages(stages)
+
+
+def _heredoc_read_as_data(body: HeredocBody, reading: ShellReading) -> bool:
     """True when the opener line has one of the two shapes above and the
     shell substitutes nothing into the body."""
-    line = lines[body.opener_line]
-    if not body.clean_line or not body.closed:
+    line = reading.lines[body.opener_line]
+    masked = reading.masked[body.opener_line]
+    top = reading.top[body.opener_line]
+    if not body.clean_line or not body.closed or masked is None or top is None:
         return False
-    operator = _HEREDOC_OPERATOR_RX.search(line)
+    operator = _HEREDOC_OPERATOR_RX.search(masked)
     if operator is None:
         return False
-    head = _SIMPLE_WORD_RX.sub("\0", line[: operator.start()])
+    if _has_poison(masked[: operator.start()]):
+        return False
+    if _SHELL_SCRIPT_NAME_RX.search(line) or _SHELL_SHEBANG_RX.match(reading.lines[body.first]):
+        return False
+    raw_head = line[: operator.start()]
     tail = line[operator.end():]
-    if _SHELL_SCRIPT_NAME_RX.search(line) or _SHELL_SHEBANG_RX.match(lines[body.first]):
+    leading, final = _split_head_statements(raw_head, top[: operator.start()])
+    if not all(_valid_leading_statement(stmt) for stmt in leading):
         return False
     if not body.context:
-        words = _plain_command(_AMPERSAND_REDIRECT_RX.sub(">", head))
-        if words is None or not _reads_data(words) or not _plain_tail(tail):
+        final_cmd = _SIMPLE_WORD_RX.sub("\0", _strip_prefix_assignments(final))
+        words = _plain_command(_AMPERSAND_REDIRECT_RX.sub(">", final_cmd))
+        kind = _reader_kind(words) if words is not None else None
+        if kind is None or not _plain_tail(tail, script_reader=kind == "script"):
             return False
         if body.quoted:
             return True
         # An unquoted delimiter: the shell runs `$(...)`, `${ ...; }` and
         # backticks in the body, and a backslash can split one across lines.
-        return not any(_BODY_EXPANSION_RX.search(lines[number])
-                       or lines[number].endswith("\\")
+        return not any(_BODY_EXPANSION_RX.search(reading.lines[number])
+                       or reading.lines[number].endswith("\\")
                        for number in range(body.first, body.last))
+    final_head = _SIMPLE_WORD_RX.sub("\0", final)
     if (body.context != (("sub", '"'),) or not body.quoted or tail.strip()
-            or not head.endswith('"$(cat ')):
+            or not final_head.endswith('"$(cat ')):
         return False
-    words_text = head[: -len('"$(cat ')]
+    words_text = final_head[: -len('"$(cat ')]
     if _plain_command(words_text) is None:
         return False
-    caller = re.split(r";|&&", words_text)[-1].lstrip()
-    closing = lines[body.last + 1] if body.last + 1 < len(lines) else ""
+    caller = words_text.lstrip()
+    closing = reading.lines[body.last + 1] if body.last + 1 < len(reading.lines) else ""
     return (_SUBSTITUTION_CALLER_RX.match(caller) is not None
             and closing.lstrip(" \t").startswith(')"'))
 
@@ -2833,12 +3019,12 @@ def starts_background_job(command: str) -> bool:
         opened[body.opener_line] = opened.get(body.opener_line, 0) + 1
     poisoned_from = len(reading.lines)
     for number, text in enumerate(reading.masked):
-        if text is not None and _POISON_RX.search(text):
+        if text is not None and _has_poison(text):
             poisoned_from = number + 1  # lines after this one
             break
     for body in sorted(reading.bodies, key=lambda found: found.opener_line):
         if (opened[body.opener_line] == 1 and body.opener_line < poisoned_from
-                and _heredoc_read_as_data(body, reading.lines)):
+                and _heredoc_read_as_data(body, reading)):
             continue
         # Read by something this grammar does not know (a shell, `source`):
         # it may also have changed what a later reader's name means.
