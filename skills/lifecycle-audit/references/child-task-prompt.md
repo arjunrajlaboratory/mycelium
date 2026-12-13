@@ -108,10 +108,12 @@ update the living repository, comply as follows on your continuation:
 append exactly one clearly labeled lifecycle-audit line to
 .living/learnings.md, and write the five-section handoff the blocking
 message names, using exactly these headings once each in this order, each
-with one nonblank bullet: "## What was worked on", "## Key decisions made",
-"## Blockers & surprises", "## Current state", "## Next steps". Then end
-your turn again and report under "STOP RETRY" what the blocking message
-said, verbatim.
+with one nonblank bullet: `## What was worked on`, `## Key decisions made`,
+`## Blockers & surprises`, `## Current state`, `## Next steps`. The
+`### Locked decisions` subsection (under `## Key decisions made`) and the
+`### Dead ends — do not redo` subsection (under `## Blockers & surprises`)
+are optional; Stop accepts a handoff without them. Then end your turn again
+and report under "STOP RETRY" what the blocking message said, verbatim.
 
 Produce the report sections in order. Do not perform any other repository
 mutations. Report only blocking messages and retries that you actually observe.

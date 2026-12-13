@@ -8,6 +8,8 @@ Usage:
     python validate_structure.py [--target-dir PATH] [--strict]
 """
 
+from __future__ import annotations
+
 import argparse
 import re
 import sys

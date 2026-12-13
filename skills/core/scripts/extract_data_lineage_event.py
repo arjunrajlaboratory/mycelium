@@ -1727,8 +1727,8 @@ def _physical_cd_target(target: Path) -> Path | None:
             resolved = resolved.parent
             continue
         try:
-            resolved = Path(os.path.realpath(resolved / part, strict=True))
-        except (OSError, ValueError):
+            resolved = (resolved / part).resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
             return None
     return resolved
 
@@ -3329,10 +3329,12 @@ def _resolve_wrapper_directory(value: str, cwd: Path) -> Path | None:
     if ".." in target.parts:
         if any(c in value for c in "*?["):
             return None
-        try:
-            if os.path.realpath(target, strict=True) != os.path.realpath(lexical, strict=True):
-                return None
-        except (OSError, ValueError):
+        scripts_dir = str(Path(__file__).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import mycelium_guards
+
+        if mycelium_guards.same_file(target, lexical) is not True:
             return None
     target = lexical
     if not target.is_dir() or not os.access(target, os.X_OK):
@@ -5554,11 +5556,22 @@ def _io_literal_filenames(source: str) -> tuple[set[str], set[str]]:
         for node in ast.walk(tree)
         if isinstance(node, ast.ExceptHandler) and node.name
     )
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
-            locally_bound_roots.add(node.name)
-        elif isinstance(node, ast.MatchMapping) and node.rest:
-            locally_bound_roots.add(node.rest)
+    match_name_nodes = tuple(
+        node_type
+        for node_type in (getattr(ast, "MatchAs", None), getattr(ast, "MatchStar", None))
+        if node_type is not None
+    )
+    match_mapping_nodes = tuple(
+        node_type
+        for node_type in (getattr(ast, "MatchMapping", None),)
+        if node_type is not None
+    )
+    if match_name_nodes or match_mapping_nodes:
+        for node in ast.walk(tree):
+            if match_name_nodes and isinstance(node, match_name_nodes) and node.name:
+                locally_bound_roots.add(node.name)
+            elif match_mapping_nodes and isinstance(node, match_mapping_nodes) and node.rest:
+                locally_bound_roots.add(node.rest)
 
     unresolved = object()
 
@@ -5584,8 +5597,10 @@ def _io_literal_filenames(source: str) -> tuple[set[str], set[str]]:
             values = [static_value(value, resolving) for value in expression.values]
             if any(value is unresolved for value in keys + values):
                 return unresolved
+            if len(keys) != len(values):
+                return unresolved
             try:
-                return dict(zip(keys, values, strict=True))
+                return dict(zip(keys, values))
             except (TypeError, ValueError):
                 return unresolved
         if isinstance(expression, ast.Subscript):
@@ -5990,6 +6005,16 @@ class _StdlibIO:
         self.work = 0
         self.memo: dict[str, _StdPath | None] = {}
         self.namespaces: dict[str, dict[str, Any] | None] = {}
+        self._match_name_nodes = tuple(
+            node_type
+            for node_type in (getattr(ast, "MatchAs", None), getattr(ast, "MatchStar", None))
+            if node_type is not None
+        )
+        self._match_mapping_nodes = tuple(
+            node_type
+            for node_type in (getattr(ast, "MatchMapping", None),)
+            if node_type is not None
+        )
         # ast.walk is breadth-first, so a node's parent and scope are known
         # before the node itself is indexed.
         for node in ast.walk(tree):
@@ -6123,9 +6148,9 @@ class _StdlibIO:
                 self._bind(name, node, weight=2)
         elif isinstance(node, ast.ExceptHandler) and node.name:
             self._bind(node.name, node)
-        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+        elif self._match_name_nodes and isinstance(node, self._match_name_nodes) and node.name:
             self._bind(node.name, node)
-        elif isinstance(node, ast.MatchMapping) and node.rest:
+        elif self._match_mapping_nodes and isinstance(node, self._match_mapping_nodes) and node.rest:
             self._bind(node.rest, node)
 
     def _finish_index(self) -> None:
@@ -12354,10 +12379,24 @@ EXIT_INTERNAL_ERROR = 70
 def _main_guarded() -> int:
     try:
         return main()
-    except Exception:  # noqa: BLE001 - any crash must be reported, not read as "no"
+    except Exception as exc:  # noqa: BLE001 - any crash must be reported, not read as "no"
         import traceback
 
         traceback.print_exc()
+        try:
+            scripts_dir = str(Path(__file__).resolve().parent)
+            if scripts_dir not in sys.path:
+                sys.path.insert(0, scripts_dir)
+            import lineage_redact as lr
+
+            diag = lr.build_extractor_crash_diagnostic(exc)
+            sys.stderr.write(
+                f"{lr.EXTRACTOR_DIAG_PREFIX}"
+                f"{json.dumps(diag, sort_keys=True, separators=(',', ':'))}\n"
+            )
+            sys.stderr.flush()
+        except Exception:  # noqa: BLE001 - never let diagnostic formatting mask exit 70
+            pass
         return EXIT_INTERNAL_ERROR
 
 

@@ -33,24 +33,7 @@ What it enforces, in order (fail-fast):
    suffix must be exactly one well-formed `+codex.<token>` cachebuster.
 3. **Dated changelog** — `CHANGELOG.md` must contain a
    `## [X.Y.Z] - YYYY-MM-DD` section.
-4. **Validation ladder** — the full Python/shell/manifest/diff gate from the
-   cross-host review checklist, plus a fresh-init + `validate_structure.py`
-   smoke in a temporary repository. Use `--skip-knowledge-map` only when the
-   separately provisioned knowledge-map dependencies are unavailable, and
-   say so in the release notes.
-5. **Antigravity bundle** — builds the Antigravity Marketplace archive
-   (`tools/antigravity.py bundle`) in a temporary directory, exactly as the
-   release workflow will after the tag, and runs `agy plugin validate
-   --strict` on it. A missing `agy` fails the gate; pass
-   `--waive-antigravity-bundle-validation "reason"` only where the CLI
-   cannot be installed (the archive is still built), and say so in the
-   release notes.
-6. **Installed-artifact identity** — with `--installed-root`, every packaged
-   file (`skills/`, `hooks/`, `.claude-plugin/`, `.codex-plugin/`) must be
-   hash-identical between the candidate and the installed plugin, so a host
-   smoke can never silently exercise a stale artifact. Without the flag the
-   summary records the step as SKIPPED.
-7. **Host audits** — natural-dispatch lifecycle audits
+4. **Host audits** — natural-dispatch lifecycle audits
    (`$mycelium:lifecycle-audit`) are a required release step on every
    supported host, each with its own evidence file:
    - Claude Code and Codex (`--claude-audit-evidence`,
@@ -66,8 +49,33 @@ What it enforces, in order (fail-fast):
      "reason"` records why; the CLI audit does not certify the App.
 
    `--waive-host-audits "reason"` waives every host at once and cannot be
-   combined with any evidence. The choice is recorded in the evidence
-   summary.
+   combined with any evidence or with `--waive-antigravity-app-audit`. Each
+   host's evidence must be a different file (the same file under another
+   path, including a hard link, is refused), and every waiver needs a
+   non-blank reason. The choice is recorded in the evidence summary.
+
+5. **Antigravity bundle** — builds the Antigravity Marketplace archive
+   (`tools/antigravity.py bundle`) in a temporary directory, exactly as the
+   release workflow will after the tag, and runs `agy plugin validate
+   --strict` on it, by the absolute path of the `agy` found on `PATH`. A
+   missing `agy` fails the gate before anything is built; pass
+   `--waive-antigravity-bundle-validation "reason"` only where the CLI
+   cannot be installed (the archive is still built), and say so in the
+   release notes.
+6. **Validation ladder** — the full Python/shell/manifest/diff gate from the
+   cross-host review checklist, plus a fresh-init + `validate_structure.py`
+   smoke in a temporary repository. Use `--skip-knowledge-map` only when the
+   separately provisioned knowledge-map dependencies are unavailable, and
+   say so in the release notes.
+7. **Installed-artifact identity** — with `--installed-root`, every packaged
+   file (`skills/`, `hooks/`, `.claude-plugin/`, `.codex-plugin/`) must be
+   hash-identical between the candidate and the installed plugin, so a host
+   smoke can never silently exercise a stale artifact. Without the flag the
+   summary records the step as SKIPPED.
+
+Steps 4 and 5 need nothing from the test suites, so they run before them:
+a missing audit flag, a blank waiver or a missing `agy` fails in seconds,
+not after the full ladder.
 
 The gate prints (and with `--output` writes) a release-evidence summary
 identifying the exact commit, semantic version, cachebuster, every check

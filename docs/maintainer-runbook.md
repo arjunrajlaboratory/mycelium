@@ -25,6 +25,13 @@ something new and durable, add it here in the same PR.
 - macOS ships bash 3.2 as `/bin/bash`. To force the hook suites onto it, put a
   directory containing `bash -> /bin/bash` first on `PATH`. Hook code must work
   on both 3.2 and current bash (regression pattern 43).
+- macOS GUI hosts (Codex Desktop, etc.) launch hooks under launchd's minimal
+  `PATH`, where bare `python3` resolves to Apple's `/usr/bin/python3` (3.9.6).
+  Shipped hook helpers must therefore stay Python 3.9-safe at runtime (no
+  unguarded 3.10+ AST/stdlib calls such as `ast.Match*`, `zip(..., strict=True)`,
+  `os.path.realpath(..., strict=True)`, or runtime-evaluated `X | Y` unions).
+  Run `skills/core/scripts/test_python_floor.py` and smoke-test extractor changes
+  directly under `/usr/bin/python3`.
 - macOS has no `timeout` binary. To bound a child in hook code, run it in its
   own process group: `set -m` around a backgrounded leader subshell, inside a
   subshell function so job control does not leak. The leader runs a pipeline
@@ -135,6 +142,27 @@ something new and durable, add it here in the same PR.
   alias of a path need a volume that folds them (the macOS default does; CI's
   Ubuntu job does not), so they skip elsewhere and run in the macOS
   `-m platform` job.
+- A test that depends on bytecode caches sets its own bytecode environment.
+  `PYTHONDONTWRITEBYTECODE` (some agent shells export it) and
+  `PYTHONPYCACHEPREFIX` (the release gate sets it) change where Python reads
+  and writes `.pyc` files, and `PYTHONOPTIMIZE` renames them `.opt-N.pyc`.
+  A test that seeds a stale `.pyc` clears all three with `monkeypatch.delenv`
+  and in any seeding subprocess's env. A `-I` launcher ignores the env and
+  reads the `__pycache__` beside the source, while `py_compile` in the test
+  process follows `sys.pycache_prefix`, which Python reads from the
+  environment only at interpreter start, so `monkeypatch` does not change it.
+  Under `SOURCE_DATE_EPOCH`, `py_compile` writes checked-hash `.pyc` files
+  that an edit invalidates, so pass `invalidation_mode=TIMESTAMP` (see
+  `_compile_stale_pyc_beside` in `test_claim_check_runner.py`). Recent
+  pytest (9.2 checked) writes checked-hash rewrite caches, so a same-size,
+  same-mtime edit is never served stale: a test of the rewrite guard forges
+  a cache pytest accepts and proves it with an unguarded control. A test
+  that asserts no `__pycache__` is written pins `sys.pycache_prefix = None`
+  too, or a prefix lets it pass without testing anything. Run such tests
+  once with each variable set.
+  The claim-check runner passes an inherited prefix through to checks on
+  purpose: its no-pyc guard compiles in-repo source and never reads a
+  cache, and `run_claim_checks` sets `PYTHONDONTWRITEBYTECODE=1` itself.
 - To test Stop with Git path bytes that APFS cannot create, stage the raw
   path with `git update-index -z --index-info` and commit it after
   SessionStart. Run Stop in a UTF-8 locale. The commit supplies the path
@@ -964,12 +992,11 @@ Follow `docs/release-process.md`. Lessons from past releases:
   checkout. Delete any `.pytest_cache` left by earlier test runs in that clone.
   The gate is fail-fast and a flake costs a full rerun: check machine load
   (`uptime`) before starting, since subprocess timeouts under heavy load have
-  failed it. The claim-check runner's stale-`.pyc` tests need Python's
-  ordinary bytecode behaviour: they fail under `PYTHONDONTWRITEBYTECODE`
-  (which some agent shells export) and under `PYTHONPYCACHEPREFIX` (which
-  the gate sets for its other steps). The gate runs its pytest steps with
-  neither; run the tests by hand with both unset too. The bytecode those
-  steps leave in the candidate is gitignored `__pycache__/`, which the
+  failed it. The gate runs its pytest steps without `PYTHONPYCACHEPREFIX`
+  (which it sets for its other steps) or `PYTHONDONTWRITEBYTECODE` (which
+  some agent shells export). The tests no longer depend on that (see §1),
+  but it keeps the suite running the way a developer runs it. The bytecode
+  those steps leave in the candidate is gitignored `__pycache__/`, which the
   clean-tree check does not count.
 - **Antigravity is a release host.** The gate needs a headless `agy`
   lifecycle audit, which the releasing agent runs itself, and an Antigravity

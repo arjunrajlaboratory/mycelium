@@ -90,12 +90,12 @@ def command_env(command: list[str]) -> dict[str, str]:
     """The environment a gate command runs in.
 
     Python bytecode is redirected to a temporary cache prefix, so compiling
-    leaves no files in the candidate. The test suites are the exception: some
-    tests need Python's ordinary bytecode behaviour (the claim-check runner's
-    stale-.pyc tests look for pytest's assertion-rewrite .pyc next to their
-    test files, in their own temporary directories), and they inherit this
-    environment, so pytest runs get neither the prefix nor
-    PYTHONDONTWRITEBYTECODE, which some agent shells export. The bytecode
+    leaves no files in the candidate. The test suites are the exception:
+    pytest runs get neither the prefix nor PYTHONDONTWRITEBYTECODE, which
+    some agent shells export, so they run with Python's ordinary bytecode
+    behaviour, as a developer runs them. (Tests that depend on bytecode set
+    their own environment; in 0.12.0 the claim-check runner's stale-.pyc
+    tests did not, and failed under the prefix.) The bytecode
     they write in the candidate is gitignored `__pycache__/`, which the clean
     and immutability checks do not count and the installed-artifact
     comparison exempts. Hook tests already wrote it there: they start
@@ -276,6 +276,13 @@ RELEASE_ASSET_URL = (
 )
 
 
+def _waiver_reason(flag: str, value: str | None) -> str | None:
+    """A waiver must say why: a blank reason is refused, not treated as absent."""
+    if value is not None and not value.strip():
+        raise GateFailure(f"{flag} needs a reason; it was blank")
+    return value
+
+
 def validate_antigravity_bundle(repo: Path, version: str, runner,
                                 report: GateReport,
                                 waiver: str | None = None,
@@ -285,8 +292,22 @@ def validate_antigravity_bundle(repo: Path, version: str, runner,
     The release workflow builds the same archive after the tag; this proves
     before tagging that it builds and that Antigravity's own strict validator
     accepts it. The archive and catalog go to a temporary directory, and
-    `agy` runs there too, so nothing is written inside the candidate.
+    `agy` runs there too, so nothing is written inside the candidate. `agy`
+    is found before anything is built and run by its absolute path, so a
+    relative PATH entry cannot point somewhere else from the temporary
+    directory.
     """
+    waiver = _waiver_reason("--waive-antigravity-bundle-validation", waiver)
+    agy = None
+    if not waiver:
+        found = which("agy")
+        if found is None:
+            raise GateFailure(
+                "`agy` is not on PATH, so the Antigravity bundle cannot be "
+                "validated; install the Antigravity CLI, or pass "
+                "--waive-antigravity-bundle-validation REASON"
+            )
+        agy = str(Path(found).resolve())
     with tempfile.TemporaryDirectory(prefix="mycelium-gate-bundle-") as tmpdir:
         tmp = Path(tmpdir)
         archive = tmp / f"mycelium-{version}.zip"
@@ -309,13 +330,7 @@ def validate_antigravity_bundle(repo: Path, version: str, runner,
                 f"{waiver}",
             )
             return
-        if which("agy") is None:
-            raise GateFailure(
-                "`agy` is not on PATH, so the Antigravity bundle cannot be "
-                "validated; install the Antigravity CLI, or pass "
-                "--waive-antigravity-bundle-validation REASON"
-            )
-        validate = ["agy", "plugin", "validate", "--strict", str(archive)]
+        validate = [agy, "plugin", "validate", "--strict", str(archive)]
         result = runner(validate, tmp)
         if result.returncode != 0:
             raise GateFailure(
@@ -420,12 +435,22 @@ def resolve_host_audits(args: argparse.Namespace, report: GateReport) -> None:
          args.antigravity_cli_audit_evidence),
     )
     app_evidence = args.antigravity_app_audit_evidence
-    app_waiver = args.waive_antigravity_app_audit
-    if args.waive_host_audits:
-        if any(value for _, _, value in evidence_flags) or app_evidence \
-                or app_waiver:
-            raise GateFailure("provide audit evidence or a waiver, not both")
-        report.host_audit = f"WAIVED: {args.waive_host_audits}"
+    app_waiver = _waiver_reason(
+        "--waive-antigravity-app-audit", args.waive_antigravity_app_audit
+    )
+    all_waiver = _waiver_reason("--waive-host-audits", args.waive_host_audits)
+    if all_waiver:
+        if any(value for _, _, value in evidence_flags) or app_evidence:
+            raise GateFailure(
+                "--waive-host-audits waives every host: pass it alone, "
+                "without audit evidence"
+            )
+        if app_waiver:
+            raise GateFailure(
+                "--waive-host-audits already waives the Antigravity App; "
+                "drop --waive-antigravity-app-audit"
+            )
+        report.host_audit = f"WAIVED: {all_waiver}"
         return
     if app_evidence and app_waiver:
         raise GateFailure(
@@ -444,10 +469,22 @@ def resolve_host_audits(args: argparse.Namespace, report: GateReport) -> None:
             + " (paths to lifecycle-audit evidence), or explicitly "
             "--waive-host-audits REASON"
         )
-    for label, _, value in evidence_flags:
-        _require_evidence(label, value)
+    given = [(label, value) for label, _, value in evidence_flags]
     if app_evidence:
-        _require_evidence("Antigravity App", app_evidence)
+        given.append(("Antigravity App", app_evidence))
+    seen: dict[tuple[int, int], str] = {}
+    for label, value in given:
+        _require_evidence(label, value)
+        stat = Path(value).stat()
+        identity = (stat.st_dev, stat.st_ino)
+        if identity in seen:
+            # Each host's audit is its own run; one file cannot certify two.
+            raise GateFailure(
+                f"{label} and {seen[identity]} audit evidence are the same "
+                f"file ({value}); each host needs its own evidence"
+            )
+        seen[identity] = label
+    if app_evidence:
         app = f"Antigravity App: {app_evidence}"
     else:
         app = f"Antigravity App: WAIVED: {app_waiver}"
@@ -512,12 +549,16 @@ def run_gate(args: argparse.Namespace, repo: Path, runner) -> GateReport:
         raise GateFailure("could not resolve HEAD commit")
     report.commit = commit.stdout.strip()
 
-    run_ladder(repo, runner, args.skip_knowledge_map, report)
-    run_fresh_init(repo, runner, report)
+    # Cheap checks that need nothing from the ladder go first, so a missing
+    # audit flag or a missing `agy` fails in seconds, not after the suites.
+    resolve_host_audits(args, report)
     validate_antigravity_bundle(
         repo, args.version, runner, report,
         waiver=args.waive_antigravity_bundle_validation,
     )
+
+    run_ladder(repo, runner, args.skip_knowledge_map, report)
+    run_fresh_init(repo, runner, report)
 
     if args.installed_root:
         compare_installed(repo, Path(args.installed_root).expanduser(), report)
@@ -533,8 +574,6 @@ def run_gate(args: argparse.Namespace, repo: Path, runner) -> GateReport:
     # started.
     check_clean_tree(repo, runner)
     report.record("immutability", "PASS working tree unchanged after the ladder")
-
-    resolve_host_audits(args, report)
     return report
 
 
