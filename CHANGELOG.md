@@ -26,6 +26,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Existing projects need no migration; a `MYCELIUM.md` generated earlier
   keeps its older wording until it is regenerated.
 
+- **The release gate checks its own arguments first and closes three
+  loopholes.** Host-audit flags, waivers and a missing `agy` now fail
+  before the test suites run, not after them. One evidence file can no
+  longer stand for two hosts (the same file under another path or a hard
+  link included). A blank waiver reason is refused. `agy` is run by the
+  absolute path found on `PATH`.
+
 ## [0.12.0] - 2026-12-12
 
 ### Added
