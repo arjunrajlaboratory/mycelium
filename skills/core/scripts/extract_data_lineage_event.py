@@ -2992,6 +2992,17 @@ def _shield_quoted_punctuation(fragment: str) -> str:
     index = 0
     while index < len(fragment):
         char = fragment[index]
+        if quote is None:
+            if fragment.startswith("<<<", index):
+                out.append("<<<")
+                index += 3
+                continue
+            if fragment.startswith("<<-", index):
+                # Normalize `<<-` to `<<` so shlex does not split `-` into a
+                # separate redirection target and leak the real delimiter into argv.
+                out.append("<<")
+                index += 3
+                continue
         if quote is None and char == "\\" and index + 1 < len(fragment):
             following = fragment[index + 1]
             out.append("\\" + _PUNCTUATION_SHIELD.get(following, following))
@@ -3651,6 +3662,11 @@ def _segment_cwd_is_modeled(
     if not stripped:
         return True
     name = stripped[0]
+    if any(c in name for c in ("<", ">")):
+        base_name = name.split("<", 1)[0].split(">", 1)[0]
+        if base_name in ({"cd"} | builtins | _BUILTIN_LAUNCHER_PREFIXES):
+            # Attached redirection (`cd<<EOF sub`, `cd<in sub`): unmodeled.
+            return False
     if had_redirection and name in (
         {"cd"} | builtins | _BUILTIN_LAUNCHER_PREFIXES
     ):
@@ -4831,63 +4847,122 @@ def _list_operators_after(bash_cmd: str, offset: int) -> list[str] | None:
     return None if has_later_list or ambiguous else operators
 
 
-_TRAILING_BLANK_LINES_RX = re.compile(r"(?:\n[ \t]*)+$")
 _TOP_LIST_SPLIT_RX = re.compile(r"&&|\|\||;|(?<![<>|])&(?![>&])")
 _TOP_PIPE_SPLIT_RX = re.compile(r"(?<!>)\|&?")
+_HEREDOC_OP_RX = re.compile(r"<<-?")
+_HEREDOC_UNSUPPORTED_BRACE_OR_KEYWORD_RX = re.compile(
+    r"(?:^|[ \t;&|!()])\{(?=$|[ \t;\n])"
+    r"|(?:^|[ \t;&|()])\}(?=$|[ \t;&|<>])"
+    r"|(?:^|&&|\|\||[;|\n])[ \t]*(?:(?:!|time)[ \t]+)*repeat\b"
+)
+_HEREDOC_DISALLOWED_BUILTINS = frozenset(
+    {"source", ".", "eval", "exec", "set", "exit", "return", "repeat"}
+)
 
 
-def _opener_reads_heredoc_into_current_shell(
-    top_text: str, raw_text: str
-) -> bool:
-    """True when any pipeline containing ``<<`` on a heredoc opener runs
-    ``source``, ``.``, or ``eval`` (which would execute the heredoc in the
-    current shell) or cannot be decoded cleanly."""
+@functools.lru_cache(maxsize=4)
+def _trim_trailing_blank_lines(text: str) -> str:
+    """Strip trailing empty or spaces/tabs-only lines in O(N) time."""
+    end = len(text)
+    while end > 0:
+        nl = text.rfind("\n", 0, end)
+        if nl < 0:
+            break
+        if text[nl + 1 : end].strip(" \t"):
+            break
+        end = nl
+    return text[:end]
+
+
+def _heredoc_op_has_valid_prefix(raw_line: str, op_start: int) -> bool:
+    """Whether ``<<`` at ``op_start`` is preceded by line start, whitespace,
+    a control separator, or a standalone numeric fd (not ``cd<<EOF``)."""
+    if op_start == 0:
+        return True
+    prev = raw_line[op_start - 1]
+    if prev in " \t;|&(":
+        return True
+    if prev.isdigit():
+        k = op_start - 1
+        while k > 0 and raw_line[k - 1].isdigit():
+            k -= 1
+        return k == 0 or raw_line[k - 1] in " \t;|&("
+    return False
+
+
+def _line_has_disallowed_shell_command(top_line: str, raw_line: str) -> bool:
+    """True when any simple command on a non-body line of a heredoc-containing
+    command invokes a disallowed control/sourcing builtin or cannot be decoded."""
     list_bounds = [0]
-    for match in _TOP_LIST_SPLIT_RX.finditer(top_text):
+    for match in _TOP_LIST_SPLIT_RX.finditer(top_line):
         list_bounds.extend((match.start(), match.end()))
-    list_bounds.append(len(top_text))
+    list_bounds.append(len(top_line))
     for i in range(0, len(list_bounds), 2):
         l_start, l_end = list_bounds[i], list_bounds[i + 1]
-        if "<<" not in top_text[l_start:l_end]:
-            continue
         pipe_bounds = [l_start]
-        for pmatch in _TOP_PIPE_SPLIT_RX.finditer(top_text, l_start, l_end):
+        for pmatch in _TOP_PIPE_SPLIT_RX.finditer(top_line, l_start, l_end):
             pipe_bounds.extend((pmatch.start(), pmatch.end()))
         pipe_bounds.append(l_end)
         for j in range(0, len(pipe_bounds), 2):
             p_start, p_end = pipe_bounds[j], pipe_bounds[j + 1]
-            raw_words = _raw_shell_words(raw_text[p_start:p_end])
+            stage_raw = raw_line[p_start:p_end]
+            if not stage_raw.strip():
+                continue
+            raw_words = _raw_shell_words(stage_raw)
             if raw_words is None:
                 return True
-            decoded: list[str] = []
-            for raw_word in raw_words:
+            idx = 0
+            n_words = len(raw_words)
+            while idx < n_words:
+                raw_word = raw_words[idx]
+                if _PREFIX_ASSIGNMENT_RX.match(raw_word):
+                    idx += 1
+                    continue
                 word = _decode_shell_word(raw_word)
                 if word is None:
                     return True
-                decoded.append(word)
-            stripped = _strip_assignments(decoded)
-            while stripped and stripped[0] == "!":
-                stripped = _strip_assignments(stripped[1:])
-            while stripped and stripped[0] in _BUILTIN_LAUNCHER_PREFIXES:
-                launcher = stripped[0]
-                rest = stripped[1:]
-                if launcher == "time":
-                    if rest[:1] == ["-p"]:
-                        rest = rest[1:]
-                elif launcher == "command":
-                    while rest and rest[0].startswith("-") and rest[0] not in {"-", "--"}:
-                        flags = set(rest[0][1:])
-                        if not flags or flags - {"p", "V", "v"}:
+                if word == "!":
+                    idx += 1
+                    continue
+                if word in _BUILTIN_LAUNCHER_PREFIXES:
+                    launcher = word
+                    idx += 1
+                    if launcher == "time":
+                        while idx < n_words:
+                            opt = _decode_shell_word(raw_words[idx])
+                            if opt == "-p":
+                                idx += 1
+                            elif opt == "--":
+                                idx += 1
+                                break
+                            else:
+                                break
+                    elif launcher == "command":
+                        stopped = False
+                        while idx < n_words:
+                            opt = _decode_shell_word(raw_words[idx])
+                            if opt == "--":
+                                idx += 1
+                                break
+                            if opt and opt.startswith("-") and opt != "-":
+                                flags = set(opt[1:])
+                                if not flags or flags - {"p", "V", "v"}:
+                                    break
+                                if flags & {"V", "v"}:
+                                    stopped = True
+                                    break
+                                idx += 1
+                                continue
                             break
-                        if flags & {"V", "v"}:
-                            rest = []
+                        if stopped:
                             break
-                        rest = rest[1:]
-                if rest[:1] == ["--"]:
-                    rest = rest[1:]
-                stripped = _strip_assignments(rest)
-            if stripped and stripped[0] in {"source", ".", "eval"}:
-                return True
+                    else:  # builtin
+                        if idx < n_words and _decode_shell_word(raw_words[idx]) == "--":
+                            idx += 1
+                    continue
+                if word in _HEREDOC_DISALLOWED_BUILTINS:
+                    return True
+                break
     return False
 
 
@@ -4896,51 +4971,46 @@ def _shell_text_for_execution_proof(bash_cmd: str) -> str | None:
     """Return ``bash_cmd`` with proven-safe heredoc bodies and terminators
     blanked to spaces (exact offsets preserved), or ``None`` to fail closed.
 
-    Reuses the canonical ``io_observer.read_shell`` parser. Fails closed on
-    CR/CRLF, uncertain or unterminated parses, unclosed or nested heredocs
-    (non-empty ``body.context`` or ``not body.clean_line``), opener lines
-    ending in a binary continuation operator (``&&``, ``||``, ``|``),
-    heredocs feeding ``source``/``.``/``eval``, and unquoted heredoc bodies
-    containing shell expansion (``$(``, ``${``, ``$[``, backtick) or a
-    trailing backslash.
+    Reuses the canonical ``io_observer.read_shell`` parser and enforces a
+    narrow, positively accounted heredoc grammar:
+    - Commands whose ``<<`` appears only inside quotes/comments (no bodies and
+      no unquoted ``<<``) return ``bash_cmd`` unchanged (even if quoted text
+      contains ``\\r``).
+    - Commands with any recognized heredoc body must have no ``\\r``, no
+      uncertain/unterminated parse, no multi-line open quote/group, every body
+      closed at top level on a clean opener line, and no ``$``, backtick, or
+      trailing ``\\`` in unquoted heredoc bodies.
+    - Every unquoted ``<<`` on every line must be positively accounted for by
+      a recognized ``HeredocBody`` on that exact line, must not be attached to
+      a preceding command word (``cd<<EOF``), and must not start an unquoted
+      ``#`` delimiter (``cat << #EOF``).
+    - Non-body lines must not end in a continuation (``\\``, ``&&``, ``||``,
+      ``|``, ``|&``), must not contain unquoted brace-group/``repeat``
+      constructs, and must not invoke ``source``, ``.``, ``eval``, ``exec``,
+      ``set``, ``exit``, ``return``, or ``repeat``.
     """
     if "<<" not in bash_cmd:
         return bash_cmd
-    if "\r" in bash_cmd:
-        return None
     import io_observer
 
     reading = io_observer.read_shell(bash_cmd)
     if reading.uncertain or reading.unterminated:
         return None
     if not reading.bodies:
+        unquoted_raw = _unquoted_shell_text(bash_cmd)
+        if unquoted_raw is None or "<<" in unquoted_raw:
+            return None
         return bash_cmd
+    if "\r" in bash_cmd or any(reading.open_at_start):
+        return None
+    bodies_per_line: dict[int, int] = {}
     for body in reading.bodies:
         if not body.closed or body.context or not body.clean_line:
             return None
-        opener_lines = [
-            ln
-            for ln in range(body.opener_line, body.first)
-            if reading.masked[ln] is not None and reading.top[ln] is not None
-        ]
-        if not opener_lines:
-            return None
-        tail_masked = reading.masked[opener_lines[-1]]
-        if tail_masked is None or tail_masked.rstrip(" \t").endswith(("&&", "||", "|")):
-            return None
-        top_text = "\n".join(reading.top[ln] or "" for ln in opener_lines)
-        raw_text = "\n".join(reading.lines[ln] for ln in opener_lines)
-        if _opener_reads_heredoc_into_current_shell(top_text, raw_text):
-            return None
+        bodies_per_line[body.opener_line] = bodies_per_line.get(body.opener_line, 0) + 1
         if not body.quoted:
             for body_line in reading.lines[body.first : body.last]:
-                if (
-                    "$(" in body_line
-                    or "${" in body_line
-                    or "$[" in body_line
-                    or "`" in body_line
-                    or body_line.endswith("\\")
-                ):
+                if "$" in body_line or "`" in body_line or body_line.endswith("\\"):
                     return None
     lines = list(reading.lines)
     for body in reading.bodies:
@@ -4949,6 +5019,46 @@ def _shell_text_for_execution_proof(bash_cmd: str) -> str | None:
     blanked = "\n".join(lines)
     if len(blanked) != len(bash_cmd):
         return None
+    unquoted_blanked = _unquoted_shell_text(blanked)
+    if unquoted_blanked is None:
+        return None
+    unquoted_lines = unquoted_blanked.split("\n")
+    if len(unquoted_lines) != len(reading.lines):
+        return None
+    for ln, raw_line in enumerate(reading.lines):
+        masked_line = reading.masked[ln]
+        top_line = reading.top[ln]
+        if masked_line is None or top_line is None:
+            if unquoted_lines[ln].strip():
+                return None
+            continue
+        if raw_line.endswith("\\"):
+            return None
+        if masked_line.rstrip(" \t").endswith(("&&", "||", "|", "|&")):
+            return None
+        u_line = unquoted_lines[ln]
+        if "<<<" in u_line or "<<<" in masked_line:
+            return None
+        if _HEREDOC_UNSUPPORTED_BRACE_OR_KEYWORD_RX.search(u_line):
+            return None
+        u_matches = list(_HEREDOC_OP_RX.finditer(u_line))
+        expected = bodies_per_line.get(ln, 0)
+        if (
+            len(u_matches) != expected
+            or len(_HEREDOC_OP_RX.findall(masked_line)) != expected
+            or len(_HEREDOC_OP_RX.findall(top_line)) != expected
+        ):
+            return None
+        for match in u_matches:
+            if not _heredoc_op_has_valid_prefix(raw_line, match.start()):
+                return None
+            pos = match.end()
+            while pos < len(raw_line) and raw_line[pos] in " \t":
+                pos += 1
+            if pos >= len(raw_line) or raw_line[pos] == "#":
+                return None
+        if _line_has_disallowed_shell_command(top_line, raw_line):
+            return None
     return blanked
 
 
@@ -4994,7 +5104,7 @@ def _match_is_proven_executed(
     if not before_ops:
         # The first command in an AND-OR list always executes.
         return True
-    trimmed = _TRAILING_BLANK_LINES_RX.sub("", command_without_comments)
+    trimmed = _trim_trailing_blank_lines(command_without_comments)
     if offset >= len(trimmed):
         return False
     after_ops = _list_operators_after(trimmed, offset)
@@ -5965,7 +6075,7 @@ def _raw_shell_words(fragment: str) -> list[str] | None:
         while index < length:
             while index < length and joined[index] in " \t":
                 index += 1
-            if index >= length or joined[index] in ";\n|)#&":
+            if index >= length or joined[index] in ";\n|)#":
                 break
             operator = None
             if not joined.startswith(("<(", ">("), index):
@@ -5982,6 +6092,8 @@ def _raw_shell_words(fragment: str) -> list[str] | None:
                     return None
                 index = end
                 continue
+            if joined[index] == "&":
+                break
             end = _shell_word_end(joined, index)
             if end is None:
                 return None
@@ -9973,7 +10085,7 @@ def _stage_raw_words(fragment: str) -> list[str] | None:
         while True:
             while command[index: index + 1] in {" ", "\t"}:
                 index += 1
-            if index >= len(command) or command[index] in ";\n|)#&":
+            if index >= len(command) or command[index] in ";\n|)#":
                 return words
             operator = None
             if not command.startswith(("<(", ">("), index):
@@ -9991,6 +10103,8 @@ def _stage_raw_words(fragment: str) -> list[str] | None:
                     return None
                 index = end
                 continue
+            if command[index] == "&":
+                return words
             end = _shell_word_end(command, index)
             if end is None:
                 return None
@@ -10368,7 +10482,7 @@ def build_step(
     # The word the detector matched, by position: a startup option may take
     # a value spelled like the operand (`python -X -c -c 'print(1)'`,
     # `python -X fit.py fit.py`), so a search by spelling finds the wrong one.
-    matched = _matched_operand_index(bash_cmd, offset, invocation.get("operand_offset"),
+    matched = _matched_operand_index(shell_cmd, offset, invocation.get("operand_offset"),
                                      len(argv))
     if matched is not None and kind == "inline" and interpreter == "python" \
             and argv[matched - 1] == "-c":
@@ -10464,7 +10578,7 @@ def build_step(
     remote: list[dict[str, Any]] = []
     # bash expands a bare `~` with the command's HOME: when anything before
     # this stage may have set it, the hook's own HOME proves nothing.
-    home_stable = not _home_may_change(bash_cmd[:offset], suffix or "")
+    home_stable = not _home_may_change(shell_cmd[:offset], suffix or "")
     for operand in _config_operands(interpreter, masked[scan_from:]):
         if _is_url(operand.token):
             # A remote config is not a local file: never resolved against
@@ -13764,7 +13878,7 @@ def main() -> int:
                 cur_cd_base = cwd
                 saw_cd_before = False
                 for st_start, st_end in stage_spans:
-                    st_text = args.bash_cmd[st_start:st_end]
+                    st_text = shell_cmd[st_start:st_end]
                     if st_end <= inv_off:
                         st_toks = _tokenize_isolation_stage(st_text)
                         if st_toks and st_toks[0][0] == "cd":

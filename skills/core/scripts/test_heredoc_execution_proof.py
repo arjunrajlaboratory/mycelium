@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -64,6 +65,7 @@ def repo(tmp_path: Path) -> Path:
     ):
         (root / rel).mkdir(parents=True, exist_ok=True)
     (root / "analysis/tradeoff-tests/run.sh").write_text(RUN_SH_BODY, encoding="utf-8")
+    (root / "run.sh").write_text(RUN_SH_BODY, encoding="utf-8")
     (root / "analysis/early-response/dvc.yaml").write_text(DVC_YAML_BODY, encoding="utf-8")
     (root / "scripts/run.py").write_text(
         "import pandas as pd\npd.read_csv('data/in.csv')\n", encoding="utf-8"
@@ -291,7 +293,7 @@ def test_heredoc_on_and_chain_followed_by_later_list_is_not_proven(repo: Path) -
     assert _proven_scripts(cmd, repo, bash_exit=0) == []
 
 
-def test_quoted_heredoc_with_expansion_syntax_and_unquoted_plain_var_are_proven(
+def test_quoted_heredoc_with_expansion_syntax_and_plain_unquoted_heredoc_are_proven(
     repo: Path,
 ) -> None:
     quoted_cmd = (
@@ -307,21 +309,67 @@ def test_quoted_heredoc_with_expansion_syntax_and_unquoted_plain_var_are_proven(
 
     unquoted_plain_cmd = (
         "cat <<EOF\n"
-        "DIR=$D\n"
+        "hello world\n"
         "EOF\n"
         "python3 a.py"
     )
     assert [d[0] for d in _proven_scripts(unquoted_plain_cmd, repo)] == [repo / "a.py"]
 
 
-def test_source_in_earlier_list_item_before_heredoc_is_allowed(repo: Path) -> None:
-    cmd = (
-        "source venv/bin/activate && cat > a.txt <<'EOF'\n"
-        "hi\n"
-        "EOF\n"
-        "python3 a.py"
+def test_quoted_shift_and_crlf_without_heredoc_still_proven(repo: Path) -> None:
+    cmd = "python3 -c 'x = \"1<<2\r\n\"'"
+    detections = _proven_scripts(cmd, repo)
+    assert len(detections) == 1
+    assert detections[0][1] == 'x = "1<<2\r\n"'
+
+
+def test_spaced_dash_heredoc_delimiter_does_not_leak_into_argv_or_seeds(
+    repo: Path,
+) -> None:
+    assert _proven_scripts("bash <<- run.sh\n\techo hi\n\trun.sh", repo) == []
+
+    events_with_seed = _extract_events(
+        repo, "python3 a.py <<- 'EOF' --seed 42\n\thi\n\tEOF"
     )
-    assert [d[0] for d in _proven_scripts(cmd, repo)] == [repo / "a.py"]
+    assert len(events_with_seed) == 1
+    assert "kind" not in events_with_seed[0]
+    assert events_with_seed[0]["step"]["argv"] == ["python3", "a.py", "--seed", "42"]
+    assert events_with_seed[0]["step"].get("seeds") == [{"value": 42, "origin": "argv"}]
+
+    events_delim_seed = _extract_events(
+        repo, "python3 a.py <<- '--seed=42'\nhello\n--seed=42"
+    )
+    assert len(events_delim_seed) == 1
+    assert "kind" not in events_delim_seed[0]
+    assert events_delim_seed[0]["step"]["argv"] == ["python3", "a.py"]
+    assert "seeds" not in events_delim_seed[0]["step"]
+
+
+def test_home_assignment_inside_heredoc_does_not_block_tilde_config_resolution(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    home_dir = tmp_path / "fake-home"
+    home_dir.mkdir()
+    cfg = home_dir / "settings.yaml"
+    cfg.write_text("lr: 0.01\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home_dir))
+    cmd = (
+        "cat <<'EOF'\n"
+        "HOME=example\n"
+        "EOF\n"
+        "python3 a.py --config ~/settings.yaml"
+    )
+    invs: list[dict] = []
+    detections = ev._detect_scripts_with_cwd(
+        cmd, repo, bash_exit=0, require_execution_evidence=True, invocations=invs
+    )
+    assert len(detections) == 1
+    step = ev.build_step(cmd, invs[0], None, detections[0][2])
+    configs = step.get("config_files") or []
+    assert any(
+        c.get("path") == str(cfg) and c.get("sha256") is not None
+        for c in configs
+    ), configs
 
 
 def test_managed_helper_after_apostrophe_heredoc_stays_ignored(repo: Path) -> None:
@@ -351,33 +399,63 @@ def test_managed_helper_after_apostrophe_heredoc_stays_ignored(repo: Path) -> No
         # CRLF line endings
         ("cat <<'EOF'\r\nhello\r\nEOF\r\npython3 a.py", 0),
         ("cat <<'EOF'\nhello\nEOF\r\npython3 a.py", 0),
-        # Unquoted heredoc with side-effecting expansions or line continuation
+        # Unquoted heredoc with any `$` expansion, backtick, or trailing backslash
+        ("cat <<EOF\nDIR=$D\nEOF\npython3 a.py", 0),
+        ("set -eu\ncat <<EOF\n$MISSING\nEOF\npython3 a.py", 1),
         ("cat <<EOF\n$(python3 b.py)\nEOF\npython3 a.py", 0),
         ("cat <<EOF\n$((x=1))\nEOF\npython3 a.py", 0),
         ("cat <<EOF\n${X:=bad}\nEOF\npython3 a.py", 0),
         ("cat <<EOF\n$[x=1]\nEOF\npython3 a.py", 0),
         ("cat <<EOF\n`python3 b.py`\nEOF\npython3 a.py", 0),
         ("cat <<EOF\nline \\\nEOF\npython3 a.py", 0),
+        # Unaccounted unquoted `<<` (escaped-space `#`, `((...))`, `$((...))`, `a[`)
+        ("echo report\\ #1 <<'EOF'\npython3 a.py\nEOF", 0),
+        ("echo report\\ #1 <<'EOF'\npython3 a.py", 0),
+        ("echo report\\ #1 <<'python3 a.py'\npython3 a.py", 0),
+        ("((cat <<'EOF'); (true))\npython3 fake.py\nEOF", 0),
+        ("echo $((cat <<'EOF'); (true))\npython3 fake.py\nEOF", 0),
+        ("echo a[<<'EOF'\npython3 fake.py\nEOF", 0),
+        # Unquoted `#` starting delimiter (bash syntax error)
+        ("cat << #EOF\nhi\n#EOF\npython3 a.py", 0),
+        ("cat <<#EOF\nhi\n#EOF\npython3 a.py", 0),
         # Nested heredoc (non-empty body.context)
         ('git commit -m "$(cat <<\'EOF\'\nmsg\nEOF\n)" && python3 a.py', 0),
         ("(cat <<'EOF'\nhi\nEOF\n); python3 a.py", 0),
-        # source / . feeding heredoc into current shell
+        # Disallowed shell-control / sourcing builtins anywhere in heredoc commands
         ("source /dev/stdin <<'EOF'\ncd sub\nEOF\npython3 a.py", 0),
         (". /dev/stdin <<'EOF'\ncd sub\nEOF\npython3 a.py", 0),
         ("'source' /dev/stdin <<'EOF'\ncd sub\nEOF\npython3 a.py", 0),
         ("builtin source /dev/stdin <<'EOF'\ncd sub\nEOF\npython3 a.py", 0),
+        ("time ! source /dev/stdin <<'EOF'\ncd sub\nEOF\npython3 a.py", 0),
+        ("&>log source /dev/stdin <<'EOF'\nexit 0\nEOF\npython3 a.py", 0),
         ("cat <<'EOF' | source /dev/stdin\ncd sub\nEOF\npython3 a.py", 0),
-        # Binary operator at end of opener line continuing across heredoc body
+        ("source venv/bin/activate && cat > a.txt <<'EOF'\nhi\nEOF\npython3 a.py", 0),
+        ("set -euo pipefail\npython3 - <<'PY'\nraise SystemExit(1)\nPY\npython3 a.py", 1),
+        ("set -euo pipefail\ncat > notes.md <<'EOF'\nit's ok\nEOF\npython3 a.py", 0),
+        ("cat <<'EOF' && exit 0\nhi\nEOF\npython3 a.py", 0),
+        ("exec 0<<'EOF'\nexit 0\nEOF\nsource /dev/stdin\npython3 a.py", 0),
+        # Multiline continuations (`&&`, `||`, `|`, `|&`, `\`) across newlines
         ("cat <<'EOF' &&\nhi\nEOF\npython3 a.py", 1),
         ("cat <<'EOF' ||\nhi\nEOF\npython3 a.py", 0),
         ("cat <<'EOF' |\nhi\nEOF\npython3 a.py", 0),
-        # true/cd with heredoc redirection must not be statically proved
+        ("true ||\npython3 a.py <<'EOF'\nhi\nEOF", 0),
+        ("false &&\npython3 a.py <<'EOF'\nhi\nEOF", 1),
+        ("true || cat <<'EOF' |&\nhi\nEOF\npython3 a.py", 0),
+        ("cat <<'EOF'\nhi\nEOF\ntrue ||\ncd sub\npython3 a.py", 0),
+        ("false <<'EOF' && \\\npython3 a.py\nhi\nEOF", 1),
+        ("true <<'EOF' || \\\npython3 a.py\nhi\nEOF", 0),
+        ("cat <<'EOF' |&\nhi\nEOF\ncd sub\npython3 a.py", 0),
+        ("cat <<'EOF' | \\\n  cd sub\nhi\nEOF\npython3 a.py", 0),
+        # Attached heredoc redirections hiding `cd` or `true`
+        ("cd<<EOF sub\nhi\nEOF\npython3 a.py", 0),
         ("true <<'EOF' && python3 a.py\nhi\nEOF", 1),
         ("cd sub<<'EOF' || python3 a.py\nhi\nEOF", 0),
+        # Compound constructs (`! {`, `repeat 0 {`, `if`) alongside heredoc
+        ("cat <<'EOF' || ! {\nhi\nEOF\npython3 a.py\n}", 0),
+        ("cat <<'EOF'\nhi\nEOF\nrepeat 0 {\npython3 a.py\n}", 0),
+        ("if true; then\ncat <<'EOF'\nhi\nEOF\npython3 a.py\nfi", 0),
         # Here-string remains rejected
         ("cat <<< 'hi'; python3 a.py", 0),
-        # Compound structure alongside heredoc remains rejected
-        ("if true; then\ncat <<'EOF'\nhi\nEOF\npython3 a.py\nfi", 0),
     ],
 )
 def test_ambiguous_or_unsupported_heredoc_fails_closed(
@@ -386,8 +464,14 @@ def test_ambiguous_or_unsupported_heredoc_fails_closed(
     assert _proven_scripts(cmd, repo, bash_exit=bash_exit) == []
 
 
-def test_leading_heredoc_before_cd_marks_cwd_unknown(repo: Path) -> None:
-    cmd = "<<'EOF' cd sub; python3 a.py\nhi\nEOF"
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "<<'EOF' cd sub; python3 a.py\nhi\nEOF",
+        "0<<EOF cd sub\nhi\nEOF\npython3 a.py",
+    ],
+)
+def test_leading_heredoc_before_cd_marks_cwd_unknown(repo: Path, cmd: str) -> None:
     detections = _proven_scripts(cmd, repo, bash_exit=0)
     assert len(detections) == 1
     script, _inline, io_cwd = detections[0]
@@ -484,15 +568,55 @@ def test_match_is_proven_executed_rejects_offsets_inside_heredoc_body_and_termin
     assert ev._match_is_proven_executed(cmd, real_offset, 0, repo) is True
 
 
-def test_set_euo_pipefail_before_heredoc_then_script_is_proven(repo: Path) -> None:
+def test_heredoc_body_cd_p_does_not_downgrade_script_sha256_origin(repo: Path) -> None:
     cmd = (
-        "set -euo pipefail\n"
-        "cat > notes.md <<'EOF'\n"
-        "it's ok\n"
+        "cat <<'EOF'\n"
+        "cd -P sub\n"
+        "cd ..\n"
         "EOF\n"
         "python3 a.py"
     )
-    assert [d[0] for d in _proven_scripts(cmd, repo)] == [repo / "a.py"]
+    obs_json = _observe_call(
+        repo,
+        "sess-1",
+        "call-cdp-body",
+        cmd,
+        "other.py",
+        "x = 1\n",
+    )
+    events = _extract_events(repo, cmd, "--observation-json", obs_json)
+    assert len(events) == 1
+    assert "kind" not in events[0]
+    assert events[0]["script"] == str(repo / "a.py")
+    assert events[0]["script_sha256_origin"] == "pre-run-proven"
+
+
+def test_heredoc_execution_proof_scales_linearly(repo: Path) -> None:
+    def _measure_blank_lines(n: int) -> float:
+        cmd = "true && python3 a.py <<EOF\n" + "\n" * n + "EOF\necho end"
+        ev._shell_text_for_execution_proof.cache_clear()
+        ev._trim_trailing_blank_lines.cache_clear()
+        t0 = time.perf_counter()
+        assert _proven_scripts(cmd, repo, bash_exit=0) == []
+        return time.perf_counter() - t0
+
+    def _measure_many_openers(n: int) -> float:
+        cmd = "cat" + " <<A" * n + "\n" + "A\n" * n + "python3 a.py"
+        ev._shell_text_for_execution_proof.cache_clear()
+        t0 = time.perf_counter()
+        assert [d[0] for d in _proven_scripts(cmd, repo, bash_exit=0)] == [repo / "a.py"]
+        return time.perf_counter() - t0
+
+    # Warm up and measure 10x input growth: linear is ~10x (quadratic would be ~100x).
+    _measure_blank_lines(50)
+    t_small_blank = _measure_blank_lines(400)
+    t_large_blank = _measure_blank_lines(4000)
+    assert t_large_blank < max(t_small_blank * 30, 1.0), (t_small_blank, t_large_blank)
+
+    _measure_many_openers(50)
+    t_small_open = _measure_many_openers(150)
+    t_large_open = _measure_many_openers(1500)
+    assert t_large_open < max(t_small_open * 30, 1.0), (t_small_open, t_large_open)
 
 
 def test_script_sha256_origin_hook_post_when_heredoc_rewrites_script(repo: Path) -> None:
