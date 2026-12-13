@@ -465,8 +465,9 @@ def test_command_cwd_with_embedded_nul_is_rejected(home):
 
 
 def test_unposted_command_states_fails_closed_unless_proven_terminal(home):
-    """Only rows proven DONE or terminal NotDone (e.g. CANCELED/ERROR) leave `active`;
-    missing, RUNNING, WAITING, and partial/undecodable rows stay active."""
+    """Only rows proven DONE (without timeout/unknown exit) or explicitly terminal NotDone
+    (CANCELED, ERROR, INTERRUPTED) leave `active`; UNSPECIFIED, INVALID, CLEARED, RUNNING,
+    WAITING, unknown future statuses, partial/undecodable, and missing rows all stay active."""
     home, repo = home
     db = Store(home)
     try:
@@ -479,9 +480,14 @@ def test_unposted_command_states_fails_closed_unless_proven_terminal(home):
         # step 11: missing row -> active
         db.put(12, command_payload(str(repo), step=12, timed_out=True))  # DONE + timed_out -> active
         db.put(13, command_payload(str(repo), step=13, unknown=True))  # DONE + unknown_exit -> active
-        found, active = store.unposted_command_states(CID, [5, 6, 7, 8, 9, 10, 11, 12, 13])
-        assert set(found) == {6, 7, 9}
-        assert active == {8, 9, 10, 11, 12, 13}
+        db.put(14, command_payload(str(repo), step=14, status=12, completed=False, typed=False, block=False))  # INTERRUPTED -> inactive
+        db.put(15, command_payload(str(repo), step=15, status=0, completed=False, typed=False, block=False))  # UNSPECIFIED -> active
+        db.put(16, command_payload(str(repo), step=16, status=4, completed=False, typed=False, block=False))  # INVALID -> active
+        db.put(17, command_payload(str(repo), step=17, status=5, completed=False, typed=False, block=False))  # CLEARED -> active
+        db.put(18, command_payload(str(repo), step=18, status=13, completed=False, typed=False, block=False))  # unknown status 13 -> active
+        found, active = store.unposted_command_states(CID, list(range(5, 19)))
+        assert set(found) == {6, 7, 9, 14, 15, 16, 17, 18}
+        assert active == {8, 9, 10, 11, 12, 13, 15, 16, 17, 18}
     finally:
         db.close()
 

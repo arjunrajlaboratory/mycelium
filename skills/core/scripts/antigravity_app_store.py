@@ -57,6 +57,10 @@ IN_PROGRESS_STATUSES = frozenset({STATUS_PENDING, STATUS_RUNNING, STATUS_GENERAT
 # never comes, or left QUEUED, may never move, so the other in-progress values are Unverified
 # (recorded as unresolved) rather than holding Stop to its retry limit.
 PENDING_STATUSES = frozenset({STATUS_RUNNING})
+# Explicit allowlist of non-DONE statuses that positively prove a step will not run further.
+# Non-terminal, cleared, invalid, unspecified, and unknown future statuses fail closed and keep
+# observer liveness open.
+TERMINAL_NOT_DONE_STATUSES = frozenset({STATUS_CANCELED, STATUS_ERROR, STATUS_INTERRUPTED})
 KNOWN_STATUSES = DONE_STATUSES | IN_PROGRESS_STATUSES | {
     STATUS_UNSPECIFIED, STATUS_INVALID, STATUS_CLEARED, STATUS_CANCELED, STATUS_ERROR, STATUS_INTERRUPTED}
 _DONE_ORDER = tuple(sorted(DONE_STATUSES))
@@ -587,7 +591,7 @@ def unposted_command_states(cid, steps, *, root=None, deadline=None):
         except NotDone as not_done:
             if command_args_supported(not_done.call_args):
                 found[step] = not_done
-            if not_done.status not in IN_PROGRESS_STATUSES:
+            if not_done.status in TERMINAL_NOT_DONE_STATUSES:
                 active.discard(step)
         except Unverified:
             pass

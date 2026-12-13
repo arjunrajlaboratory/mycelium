@@ -424,10 +424,13 @@ vouches for every other path, because an App edit changes only its one
 verified `Path`. Its own path is hashed only for a `write_file` whose file
 still holds exactly its `Content`, since the observation is made at Stop.
 An `edit_file`, or a file changed since then, is recorded as written with
-its bytes unknown (`write-hash-unknown`). When a work cycle
-reaches Stop finalization, the intervals of calls that never got a Post
-(denied, failed or unrecorded) are closed as `turn-ended`. A command still
-`RUNNING` at the final Stop allowance keeps its interval open. With this, an
+its bytes unknown (`write-hash-unknown`). When a work cycle reaches Stop
+finalization, unposted intervals are closed as `turn-ended` only when every
+open foreground command interval is proven terminal (`DONE` without timeout or
+unknown exit, or cancelled, failed, or interrupted). Any command still running,
+unverified or missing in the native store, or pending at the final Stop
+allowance keeps its interval open so later foreground calls never steal its
+writes. With this, an
 Antigravity run gets the same observed I/O lineage as Claude Code and Codex
 (`lineage_index.py query --path …` → `current-in-record` with sole
 attribution) for synchronous commands that ran in one opted-in root.

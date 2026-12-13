@@ -541,6 +541,50 @@ def test_app_unidentifiable_open_marker_fails_closed_at_stop(app_project):
     assert marker.is_file()
 
 
+def test_app_open_marker_same_step_index_in_second_conversation_is_not_self_excluded(app_project):
+    """Codex round-3 P1: Antigravity reuses `ag-step-5` across conversations. When Conversation 1
+    step 5 leaves only an `io/open/` fallback marker (surviving Stop), Conversation 2 running its
+    own step 5 (`ag-step-5`) must NOT self-exclude Conversation 1's marker as its own call."""
+    from test_antigravity_app_native import OTHER_CID, Store, command_payload
+    home, repo, payload, db, session = app_project
+    bg = app_command_call(5)
+    bg["toolCall"]["args"].update({"BypassSandbox": True})
+    io.write_open_marker(repo / ".mycelium", ag.APP_HOST, session, ag.observer_call_id(5),
+                         tool="Bash", background=False)
+    db.put(5, command_payload(str(repo), step=5, command="python3 analysis.py",
+                              args=bg["toolCall"]["args"], status=2, completed=False, typed=False, block=False))
+    app_stop(payload)
+    # Start a second conversation in the same repo that ALSO runs step 5 (`ag-step-5`).
+    _, payload2 = native(home, repo, parts=APP_ROOT, cid=OTHER_CID)
+    ag.dispatch("PreInvocation", payload2, host=ag.APP_HOST)
+    db2 = Store(home, cid=OTHER_CID)
+    try:
+        fg = app_command_call(5, command="echo hi")
+        run_wrapper(json.dumps(dict(payload2, **fg)), host=ag.APP_HOST, env={"HOME": str(home)})
+        run_analysis(repo)  # Conversation 1's step 5 writes out.csv while Conversation 2's step 5 runs
+        db2.put(5, command_payload(str(repo), step=5, command="echo hi", cascade=OTHER_CID, call_id="call-c2-5"))
+        ag.dispatch("PostToolUse", dict(payload2, error="", **fg), host=ag.APP_HOST)
+    finally:
+        db2.close()
+    obs = io._read_lines(io.observations_path(repo / ".mycelium", ag.APP_HOST, f"{OTHER_CID}-turn-0"))[-1]
+    assert obs["observation_id"] == f"{ag.APP_HOST}:{ag.observer_call_id(5)}"
+    assert any(o["call"] == ag.observer_call_id(5) and o["session"] == session for o in obs["overlapping"]), obs
+    assert_not_sole(repo)
+
+
+def test_unjournaled_open_calls_excludes_only_matching_host_session_and_call(tmp_path):
+    state = tmp_path / ".mycelium"
+    state.mkdir()
+    io.write_open_marker(state, "antigravity-app", "sess-1", "ag-step-5", tool="Bash", background=False)
+    io.write_open_marker(state, "antigravity-app", "sess-2", "ag-step-5", tool="Bash", background=False)
+    io.write_open_marker(state, "antigravity-cli", "sess-1", "ag-step-5", tool="Bash", background=False)
+    found = io.unjournaled_open_calls(state, {}, "ag-step-5", own_host="antigravity-app", own_session="sess-1")
+    assert {(m["host"], m["session"], m["call"]) for m in found} == {
+        ("antigravity-app", "sess-2", "ag-step-5"),
+        ("antigravity-cli", "sess-1", "ag-step-5"),
+    }
+
+
 @pytest.mark.parametrize("row_state", ["done", "canceled", "error"])
 def test_app_proven_terminal_unposted_command_closes_interval_at_stop(app_project, row_state):
     """A command proven DONE or terminal NotDone (CANCELED/ERROR) still closes cleanly at Stop."""

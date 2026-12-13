@@ -2081,7 +2081,13 @@ def clear_open_marker(state_dir: Path, host: str, session: str, call_id: str) ->
 
 
 def unjournaled_open_calls(
-    state_dir: Path, intervals: dict[str, Interval], own_call: str, *, now: float | None = None
+    state_dir: Path,
+    intervals: dict[str, Interval],
+    own_call: str,
+    *,
+    now: float | None = None,
+    own_host: str | None = None,
+    own_session: str | None = None,
 ) -> list[dict[str, Any]]:
     """Open-call markers for calls the journal does not know.
 
@@ -2116,16 +2122,27 @@ def unjournaled_open_calls(
                 data = _read_marker(marker.path)
                 if data is None:
                     continue
-                call = data.get("call") if isinstance(data.get("call"), str) else marker.name
-                marker_host = str(data.get("host") or host_entry.name)
-                marker_session = str(data.get("session") or session_entry.name)
-                if call == own_call or interval_key(marker_host, marker_session,
-                                                    call) in intervals:
+                raw_call = data.get("call") if isinstance(data.get("call"), str) and data["call"] else None
+                raw_host = data.get("host") if isinstance(data.get("host"), str) and data["host"] else None
+                raw_session = data.get("session") if isinstance(data.get("session"), str) and data["session"] else None
+                call = raw_call or marker.name
+                marker_host = raw_host or host_entry.name
+                marker_session = raw_session or session_entry.name
+                same_call = raw_call == own_call if raw_call is not None else marker.name == _safe_component(own_call)
+                same_host = (own_host is None or (
+                    raw_host == own_host if raw_host is not None else host_entry.name == _safe_component(own_host)
+                ))
+                same_session = (own_session is None or (
+                    raw_session == own_session if raw_session is not None
+                    else session_entry.name == _safe_component(own_session)
+                ))
+                if (same_call and same_host and same_session) or interval_key(
+                        marker_host, marker_session, call) in intervals:
                     continue
                 found.append({
                     "call": call,
-                    "host": str(data.get("host") or host_entry.name),
-                    "session": str(data.get("session") or session_entry.name),
+                    "host": marker_host,
+                    "session": marker_session,
                     "tool": str(data.get("tool") or ""),
                     "background": bool(data.get("background")),
                     "open": True,
@@ -2345,7 +2362,10 @@ def post(
     # Open markers are scanned before the journal is read (see
     # `filter_unjournaled`), after the walk so a call starting during the
     # walk is still seen in one of the two.
-    markers = unjournaled_open_calls(state_dir, {}, call_id) if repo_root is not None else []
+    markers = (
+        unjournaled_open_calls(state_dir, {}, call_id, own_host=host, own_session=session)
+        if repo_root is not None else []
+    )
     journal_error: str | None = None
     intervals: dict[str, Interval] = {}
     journal_meta: dict[str, Any] = {}
