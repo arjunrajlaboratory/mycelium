@@ -529,6 +529,11 @@ def commit_skip(skip: dict[str, Any]) -> dict[str, Any]:
     skip["bash_cmd"] = lr.commit_safe_command(skip.get("bash_cmd"), keep)
     if skip.get("skip_reason") == "script-unreadable":
         skip["detail"] = lr.commit_safe_unreadable_detail(skip.get("detail"))
+    elif skip.get("skip_reason") == "extractor-failed":
+        safe_diag = lr.commit_safe_extractor_crash_detail(skip.get("detail"))
+        skip["detail"] = (
+            safe_diag if safe_diag is not None else lr.commit_safe_prose(skip.get("detail"), keep)
+        )
     else:
         skip["detail"] = lr.commit_safe_prose(skip.get("detail"), keep)
     return skip

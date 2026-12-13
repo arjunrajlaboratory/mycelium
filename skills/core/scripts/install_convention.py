@@ -8,6 +8,8 @@ Usage:
     python install_convention.py --name NAME [--target-dir PATH] [--network-dir PATH]
 """
 
+from __future__ import annotations
+
 import argparse
 import re
 import shutil

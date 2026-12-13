@@ -25,6 +25,13 @@ something new and durable, add it here in the same PR.
 - macOS ships bash 3.2 as `/bin/bash`. To force the hook suites onto it, put a
   directory containing `bash -> /bin/bash` first on `PATH`. Hook code must work
   on both 3.2 and current bash (regression pattern 43).
+- macOS GUI hosts (Codex Desktop, etc.) launch hooks under launchd's minimal
+  `PATH`, where bare `python3` resolves to Apple's `/usr/bin/python3` (3.9.6).
+  Shipped hook helpers must therefore stay Python 3.9-safe at runtime (no
+  unguarded 3.10+ AST/stdlib calls such as `ast.Match*`, `zip(..., strict=True)`,
+  `os.path.realpath(..., strict=True)`, or runtime-evaluated `X | Y` unions).
+  Run `skills/core/scripts/test_python_floor.py` and smoke-test extractor changes
+  directly under `/usr/bin/python3`.
 - macOS has no `timeout` binary. To bound a child in hook code, run it in its
   own process group: `set -m` around a backgrounded leader subshell, inside a
   subshell function so job control does not leak. The leader runs a pipeline
