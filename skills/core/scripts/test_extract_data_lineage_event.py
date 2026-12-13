@@ -6475,3 +6475,101 @@ def test_runner_dvc_in_another_checkout_reads_nothing_there(tmp_path: Path) -> N
     # Inside the checkout, `--cd` still names the pipeline.
     (inside,) = _runner_detections("dvc --cd analysis/ef repro", mine)
     assert inside[0] == mine / "analysis" / "ef" / "dvc.yaml"
+
+
+def test_extract_python_io_without_py310_match_ast_nodes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Simulate Python 3.9 where ast lacks MatchAs/MatchStar/MatchMapping."""
+    import ast as ast_mod
+
+    for attr in ("MatchAs", "MatchStar", "MatchMapping"):
+        monkeypatch.delattr(ast_mod, attr, raising=False)
+
+    root = Path(os.path.realpath(tmp_path))
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    (root / "input.csv").write_text("a,b\n1,2\n")
+    (root / "summary.csv").write_text("a,b\n1,2\n")
+    script = root / "report.py"
+    script.write_text(
+        "import pandas as pd\n"
+        "PATHS = {'in': 'input.csv', 'out': 'summary.csv'}\n"
+        "df = pd.read_csv(PATHS['in'])\n"
+        "df.to_csv(PATHS['out'], index=False)\n"
+    )
+    # Directly verify AST helper that previously crashed on MatchAs/MatchStar/MatchMapping
+    # and zip(..., strict=True).
+    assert lineage_event._io_literal_filenames(script.read_text()) == (
+        {"input.csv"},
+        {"summary.csv"},
+    )
+    args = argparse.Namespace(
+        ts="2026-12-13T00:00:00Z",
+        agent_id="",
+        agent_type="",
+        bash_cmd="python3 report.py",
+        bash_exit=0,
+        repo_root=str(root),
+    )
+    event = build_event_for_detection(
+        (script, None), args, root, "abc123", script_args=[], script_word="report.py"
+    )
+    assert event["io_detection"] == "static+repository"
+    assert [Path(r["path"]).name for r in event["inputs"]] == ["input.csv"]
+    assert [Path(r["path"]).name for r in event["outputs"]] == ["summary.csv"]
+
+    # Inline python -c also succeeds without Python 3.10 AST match nodes.
+    inline_args = argparse.Namespace(
+        ts="2026-12-13T00:00:00Z",
+        agent_id="",
+        agent_type="",
+        bash_cmd="python3 -c \"import pandas as pd; pd.read_csv('input.csv')\"",
+        bash_exit=0,
+        repo_root=str(root),
+    )
+    inline_event = build_event_for_detection(
+        (None, "import pandas as pd; pd.read_csv('input.csv')"),
+        inline_args,
+        root,
+        "abc123",
+        script_args=[],
+    )
+    assert [Path(r["path"]).name for r in inline_event["inputs"]] == ["input.csv"]
+
+
+def test_main_guarded_emits_bounded_sanitized_diagnostic_on_crash(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """_main_guarded emits one bounded JSON diagnostic line with no raw paths or secrets."""
+    secret_msg = "/Users/privateuser/secret/project --token SUPER_SECRET_999"
+
+    def _boom() -> int:
+        raise ValueError(secret_msg)
+
+    monkeypatch.setattr(lineage_event, "main", _boom)
+    rc = lineage_event._main_guarded()
+    assert rc == lineage_event.EXIT_INTERNAL_ERROR == 70
+
+    stderr_lines = capsys.readouterr().err.splitlines()
+    diag_lines = [line for line in stderr_lines if line.startswith("MYCELIUM_EXTRACTOR_DIAG=")]
+    assert len(diag_lines) == 1, stderr_lines
+    raw_json = diag_lines[0].split("=", 1)[1]
+    assert len(raw_json) <= 512
+    assert "SUPER_SECRET_999" not in raw_json
+    assert "/Users/privateuser" not in raw_json
+    payload = json.loads(raw_json)
+    assert set(payload.keys()) == {
+        "component",
+        "exception_class",
+        "module",
+        "line",
+        "function",
+        "fingerprint",
+    }
+    assert payload["component"] == "extract_data_lineage_event"
+    assert payload["exception_class"] == "ValueError"
+    assert payload["module"] == "extract_data_lineage_event.py"
+    assert isinstance(payload["line"], int) and payload["line"] > 0
+    assert payload["function"] == "_main_guarded"
+    assert len(payload["fingerprint"]) == 12
+    assert all(ch in "0123456789abcdef" for ch in payload["fingerprint"])
