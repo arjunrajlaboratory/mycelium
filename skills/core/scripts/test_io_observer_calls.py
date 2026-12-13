@@ -731,6 +731,77 @@ def test_background_detector_reads_shell_text_around_heredocs(command: str) -> N
         "env X=1 -S'sh -s -- '/python3 -IB - <<'PY'\nsleep 10 &\nPY",
         "env -u FOO python3 -IB - <<'PY'\nsleep 10 &\nPY",
         "uv run -S'sh -s -- '/python3 -IB - <<'PY'\nsleep 10 &\nPY",
+        # Print-only sed pipe stage attacks (Bug 1A): fail closed on any non-print
+        # sed invocation, extra args, shell expansion, or redirections.
+        "cat <<'EOF' | sed '1e sh'\nsleep 1 &\nEOF",
+        "cat <<'EOF' | sed -n '1e sh'\nsleep 1 &\nEOF",
+        'cat <<\'EOF\' | sed -n "1,\\$p"\nsleep 1 &\nEOF',
+        'cat <<\'EOF\' | sed -n "1,$p"\nsleep 1 &\nEOF',
+        "cat <<'EOF' | sed -n 1,$p\nsleep 1 &\nEOF",
+        "cat <<'EOF' | sed -n '1,5p' -e '1e sh'\nsleep 1 &\nEOF",
+        "cat <<'EOF' | sed -n '1,5p' /tmp/x\nsleep 1 &\nEOF",
+        "cat <<'EOF' | sed '1,5p'\nsleep 1 &\nEOF",
+        "cat <<'EOF' | sed -i '1,5p'\nsleep 1 &\nEOF",
+        "cat <<'EOF' | /tmp/sed -n '1,5p'\nsleep 1 &\nEOF",
+        "cat <<'EOF' | sed -n '1,5p' > /tmp/out\nsleep 1 &\nEOF",
+        "nl -ba a.py | sed -n '1e sh'; cat <<'EOF'\nsleep 1 &\nEOF",
+        "nl -ba a.py | sed -n '1,5p' -e '1e sh'; cat <<'EOF'\nsleep 1 &\nEOF",
+        "nl -ba a.py | sed -n '1,5p' /tmp/x; cat <<'EOF'\nsleep 1 &\nEOF",
+        "nl -ba a.py | sed '1,5p'; cat <<'EOF'\nsleep 1 &\nEOF",
+        # Closed read-only for-loop attacks (Bug 1B): fail closed on unclosed
+        # loops, heredoc inside for, redirections/pipes on done, nested compound
+        # commands, dangerous loop/env vars, and state-mutating body commands.
+        "for x in a; do cat <<'EOF'\nsleep 1 &\nEOF\ndone",
+        "for x in a; do echo hi; cat <<'EOF'\nsleep 1 &\nEOF\ndone",
+        "for x in a; do cat <<'EOF'; done\nsleep 1 &\nEOF",
+        "for x in a; do echo hi; done | sh; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do echo hi; done > out; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do echo hi; done 2>&1; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do for y in b; do echo \"$x$y\"; done; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do if true; then echo \"$x\"; fi; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in $(sh -c 'sleep 1 &'); do echo \"$x\"; done; cat <<'EOF'\nhello\nEOF",
+        "for x in $(bash -c 'echo hi'); do echo \"$x\"; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for PATH in /tmp; do echo \"$PATH\"; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for IFS in :; do echo hi; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for LD_PRELOAD in /tmp/x.so; do echo hi; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for BASH_ENV in /tmp/x; do echo hi; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do alias cat=sh; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do source \"$x\"; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do . \"$x\"; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do eval \"$x\"; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do cat() { sh; }; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do sleep 1 & done; cat <<'EOF'\nhello\nEOF",
+        "for x in a; do echo hi; done || cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do echo hi; done; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for ((i=0;i<3;i++)); do echo \"$i\"; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x; do echo \"$x\"; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in ; do echo \"$x\"; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a && do echo \"$x\"; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do echo \"$x\" && done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do set -e; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do shopt -s expand_aliases; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do setopt aliases; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do unset PATH; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do export PATH=/tmp; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do declare -f; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do typeset -f; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do local y=1; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do readonly y=1; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do enable -n cat; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do builtin eval x; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do command sh; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do env sh; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do nice sh; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do PATH=/tmp echo \"$x\"; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in {a,{b,c}}; do echo \"$x\"; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a > /tmp/out; do echo \"$x\"; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do echo \"$x\" | sed -n '1e sh'; done; cat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do echo \"$x\"; done \\\n| sh\ncat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do echo \"$x\"; done; alias cat=sh\ncat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do eval \"$x\"; done\ncat <<'EOF'\nsleep 1 &\nEOF",
+        "for x in a; do echo \"$x\"; done; cat <<'EOF'; alias cat=sh\na & b\nEOF\ncat <<'EOF2'\nsleep 1 &\nEOF2",
+        "for x in a; do echo \"$x\"; done; cat <<'EOF'; for y in b; do eval \"$y\"; done\na & b\nEOF\ncat <<'EOF2'\nsleep 1 &\nEOF2",
     ],
 )
 def test_background_detector_reads_what_the_shell_runs(command: str) -> None:
@@ -899,6 +970,60 @@ def test_background_detector_reads_what_the_shell_runs(command: str) -> None:
         "python3 -BsE - <<'PY'\nx = a & b\nPY",
         "python3 <<'PY' -IB -\nx = a & b\nPY",
         "R --vanilla --no-save <<'EOF'\nx <- a & b\nEOF",
+        # Print-only `sed -n '<range>p'` pipe stages before/after heredoc (Bug 1A).
+        (
+            'P=$(cat .mycelium/plugin-root); S="$P/skills/core/scripts"; '
+            "D=analysis/study-a; R=analysis/study-b; "
+            "nl -ba $D/scripts/acquire.py|sed -n '20,27p'; "
+            "sed -n '17,27p' analysis/study-c/REPORT.md; "
+            ".venv/bin/python - <<'PY'\n"
+            "import pandas as pd\n"
+            "x=pd.read_csv('analysis/study-a/screen/diagnoses.csv')\n"
+            "print(x[x.trait.eq('TRAIT_A')&x.p.lt(.05)][['v','beta','p']].to_string(index=False))\n"
+            "PY\n"
+            "grep -E '## |after|validation' \"$P/skills/review/SKILL.md\"|tail -17"
+        ),
+        "grep -E '^#|^  - name' docs/notes.md | sed -n '1,10p'; .venv/bin/python - <<'PY'\nprint(1 & 2)\nPY",
+        "cat <<'EOF' | sed -n '1,5p'\na & b\nEOF",
+        "cat <<'EOF' | /usr/bin/sed -n '10,$p'\na & b\nEOF",
+        'cat <<\'EOF\' | sed -n "20,27p"\na & b\nEOF',
+        "cat <<'EOF' | sed -n 20,27p\na & b\nEOF",
+        # Closed, self-contained read-only `for` loops before heredocs (Bug 1B).
+        (
+            'P=$(cat .mycelium/plugin-root); S="$P/skills/core/scripts"; '
+            "D=analysis/study-a; R=analysis/study-b; "
+            "head -4 algorithms/ALGORITHM_MANIFEST.md; "
+            'for file in "$P"/skills/core/references/{analysis-conventions,statistical-conventions}.md '
+            ".living/conventions/robust-analysis/analysis-conventions.md "
+            ".living/conventions/ACTIVE_CONVENTIONS.yaml; "
+            "do grep -E '^#|^  - name' $file|head -18; done; "
+            'tail -10 "$P/skills/analyze/SKILL.md"; '
+            "cat $R/screen/summary.json|head -c850; "
+            "ls data/raw/cohort_bulk|head; ls analysis/regions/scripts; "
+            ".venv/bin/python - <<'PY'\n"
+            "import pandas as pd\n"
+            "d=pd.read_csv('analysis/study-b/screen/connections.csv')\n"
+            "for (v,g),t in d[d.cross_family & d.opposite].groupby(['v','gene_most_severe'],dropna=False):\n"
+            " print(v,g,round(t.min_weight.max(),2))\nPY"
+        ),
+        (
+            "P=$(cat .mycelium/plugin-root); D=analysis/x; R=analysis/y; M=data/z; "
+            'for i in a.gz b.gz; do tabix -l "$i" 2>/dev/null | head -5; done; '
+            ".venv/bin/python - <<'PY'\nprint(1 & 2)\nPY"
+        ),
+        (
+            'for f in a.txt b.txt; do head -5 "$f"; done\n'
+            ".venv/bin/python - <<'PY'\nprint(1 & 2)\nPY"
+        ),
+        (
+            'for f in a.py b.py; do nl -ba "$f" | sed -n \'1,10p\'; done\n'
+            ".venv/bin/python - <<'PY'\nprint(1 & 2)\nPY"
+        ),
+        (
+            'for f in a.txt b.txt; do head -5 "$f"; done; cat > notes.md <<\'EOF\'\n'
+            "A & B\nEOF\n"
+            ".venv/bin/python - <<'PY'\nprint(1 & 2)\nPY"
+        ),
     ],
 )
 def test_background_detector_skips_bodies_read_as_data(command: str) -> None:
@@ -1114,6 +1239,29 @@ def test_background_detector_no_redos_on_failing_suffix() -> None:
         # Strictly linear: even 250 entries across all five inputs completes
         # in a few milliseconds; 0.25s leaves ample headroom on slow runners.
         assert time.process_time() - start < 0.25
+
+
+def test_background_detector_for_loop_and_sed_scale_is_linear() -> None:
+    """Closed for-loop brace/word scanning and print-only sed stage checks
+    must stay strictly linear even on pathological failing suffixes."""
+    import time
+
+    many_loops = 'for f in a.txt b.txt; do head -1 "$f" | sed -n \'1,5p\'; done; ' * 1_000
+    long_unclosed_brace = (
+        "for f in {" + "a," * 20_000 + "b; do echo \"$f\"; done; cat <<'EOF'\nsleep 1 &\nEOF"
+    )
+    many_unclosed_braces = (
+        "for f in " + "{a," * 10_000 + "b; do echo \"$f\"; done; cat <<'EOF'\nsleep 1 &\nEOF"
+    )
+    long_sed_fail = (
+        "cat <<'EOF' | sed -n '" + "1" * 50_000 + ",2x'\nsleep 1 &\nEOF"
+    )
+    start = time.process_time()
+    assert not io.starts_background_job(many_loops + ".venv/bin/python - <<'PY'\nprint(1 & 2)\nPY")
+    assert io.starts_background_job(long_unclosed_brace)
+    assert io.starts_background_job(many_unclosed_braces)
+    assert io.starts_background_job(long_sed_fail)
+    assert time.process_time() - start < 2.0
 
 
 def test_background_detector_cost_grows_linearly_with_openers() -> None:

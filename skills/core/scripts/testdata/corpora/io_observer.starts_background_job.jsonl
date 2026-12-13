@@ -200,3 +200,50 @@
 {"args": ["env X=1 -S'sh -s -- '/python3 -IB - <<'PY'\nsleep 10 &\nPY"], "expect": true, "note": "PR C codex R1 P2: env assignment then -S option masquerading as python3"}
 {"args": ["env -u FOO python3 -IB - <<'PY'\nsleep 10 &\nPY"], "expect": true, "note": "PR C codex R1 P2: option-bearing env wrapper rejected"}
 {"args": ["uv run -S'sh -s -- '/python3 -IB - <<'PY'\nsleep 10 &\nPY"], "expect": true, "note": "PR C codex R1 P2: uv run option basename masquerading as python3"}
+{"args": ["P=$(cat .mycelium/plugin-root); S=\"$P/skills/core/scripts\"; D=analysis/study-a; R=analysis/study-b; nl -ba $D/scripts/acquire.py|sed -n '20,27p'; sed -n '17,27p' analysis/study-c/REPORT.md; .venv/bin/python - <<'PY'\nimport pandas as pd\nx=pd.read_csv('analysis/study-a/screen/diagnoses.csv')\nprint(x[x.trait.eq('TRAIT_A')&x.p.lt(.05)][['v','beta','p']].to_string(index=False))\nPY\ngrep -E '## |after|validation' \"$P/skills/review/SKILL.md\"|tail -17"], "expect": false, "note": "session 011 exec-58c15d86: nl piped to print-only sed -n range before python heredoc"}
+{"args": ["grep -E '^#|^  - name' docs/notes.md | sed -n '1,10p'; .venv/bin/python - <<'PY'\nprint(1 & 2)\nPY"], "expect": false, "note": "quoted pipe inside grep -E followed by print-only sed -n range"}
+{"args": ["cat <<'EOF' | sed -n '1,5p'\na & b\nEOF"], "expect": false, "note": "heredoc piped into print-only sed -n single-quoted range"}
+{"args": ["cat <<'EOF' | /usr/bin/sed -n '10,$p'\na & b\nEOF"], "expect": false, "note": "heredoc piped into system /usr/bin/sed -n range ending at $"}
+{"args": ["cat <<'EOF' | sed -n \"20,27p\"\na & b\nEOF"], "expect": false, "note": "heredoc piped into print-only sed -n double-quoted numeric range"}
+{"args": ["cat <<'EOF' | sed -n 20,27p\na & b\nEOF"], "expect": false, "note": "heredoc piped into print-only sed -n bare numeric range"}
+{"args": ["P=$(cat .mycelium/plugin-root); S=\"$P/skills/core/scripts\"; D=analysis/study-a; R=analysis/study-b; head -4 algorithms/ALGORITHM_MANIFEST.md; for file in \"$P\"/skills/core/references/{analysis-conventions,statistical-conventions}.md .living/conventions/robust-analysis/analysis-conventions.md .living/conventions/ACTIVE_CONVENTIONS.yaml; do grep -E '^#|^  - name' $file|head -18; done; tail -10 \"$P/skills/analyze/SKILL.md\"; cat $R/screen/summary.json|head -c850; ls data/raw/cohort_bulk|head; ls analysis/regions/scripts; .venv/bin/python - <<'PY'\nimport pandas as pd\nd=pd.read_csv('analysis/study-b/screen/connections.csv')\nfor (v,g),t in d[d.cross_family & d.opposite].groupby(['v','gene_most_severe'],dropna=False):\n print(v,g,round(t.min_weight.max(),2))\nPY"], "expect": false, "note": "session 011 exec-371c31ae: closed read-only for loop with brace expansion and quoted pipe before python heredoc"}
+{"args": ["P=$(cat .mycelium/plugin-root); D=analysis/x; R=analysis/y; M=data/z; for i in a.gz b.gz; do tabix -l \"$i\" 2>/dev/null | head -5; done; .venv/bin/python - <<'PY'\nprint(1 & 2)\nPY"], "expect": false, "note": "session 007 exec-75ed0e4b: closed read-only for loop with tabix pipe before python heredoc"}
+{"args": ["for f in a.txt b.txt; do head -5 \"$f\"; done\n.venv/bin/python - <<'PY'\nprint(1 & 2)\nPY"], "expect": false, "note": "earlier-line closed read-only for loop before later-line python heredoc"}
+{"args": ["for f in a.py b.py; do nl -ba \"$f\" | sed -n '1,10p'; done\n.venv/bin/python - <<'PY'\nprint(1 & 2)\nPY"], "expect": false, "note": "earlier-line closed read-only for loop with print-only sed pipe before heredoc"}
+{"args": ["for f in a.txt b.txt; do head -5 \"$f\"; done; cat > notes.md <<'EOF'\nA & B\nEOF\n.venv/bin/python - <<'PY'\nprint(1 & 2)\nPY"], "expect": false, "note": "safe closed for loop before first heredoc does not poison second heredoc"}
+{"args": ["cat <<'EOF' | sed '1e sh'\nsleep 1 &\nEOF"], "expect": true, "note": "sed attack: GNU sed e command without -n"}
+{"args": ["cat <<'EOF' | sed -n '1e sh'\nsleep 1 &\nEOF"], "expect": true, "note": "sed attack: GNU sed -n with e command"}
+{"args": ["cat <<'EOF' | sed -n \"1,\\$p\"\nsleep 1 &\nEOF"], "expect": true, "note": "sed attack: double-quoted backslash-dollar rejected"}
+{"args": ["cat <<'EOF' | sed -n \"1,$p\"\nsleep 1 &\nEOF"], "expect": true, "note": "sed attack: double-quoted variable expansion rejected"}
+{"args": ["cat <<'EOF' | sed -n 1,$p\nsleep 1 &\nEOF"], "expect": true, "note": "sed attack: bare variable expansion rejected"}
+{"args": ["cat <<'EOF' | sed -n '1,5p' -e '1e sh'\nsleep 1 &\nEOF"], "expect": true, "note": "sed attack: extra -e script argument rejected"}
+{"args": ["cat <<'EOF' | sed -n '1,5p' /tmp/x\nsleep 1 &\nEOF"], "expect": true, "note": "sed attack: extra file argument on pipe stage rejected"}
+{"args": ["cat <<'EOF' | sed '1,5p'\nsleep 1 &\nEOF"], "expect": true, "note": "sed attack: missing -n flag rejected"}
+{"args": ["cat <<'EOF' | sed -i '1,5p'\nsleep 1 &\nEOF"], "expect": true, "note": "sed attack: in-place -i flag rejected"}
+{"args": ["cat <<'EOF' | /tmp/sed -n '1,5p'\nsleep 1 &\nEOF"], "expect": true, "note": "sed attack: non-system sed path rejected"}
+{"args": ["cat <<'EOF' | sed -n '1,5p' > /tmp/out\nsleep 1 &\nEOF"], "expect": true, "note": "sed attack: redirection on sed stage rejected"}
+{"args": ["nl -ba a.py | sed -n '1e sh'; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "sed attack: leading statement piped to sed -n '1e sh'"}
+{"args": ["for x in a; do cat <<'EOF'\nsleep 1 &\nEOF\ndone"], "expect": true, "note": "for attack: heredoc inside for loop"}
+{"args": ["for x in a; do echo hi; done | sh; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "for attack: done piped to sh"}
+{"args": ["for x in a; do echo hi; done > out; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "for attack: done with redirection"}
+{"args": ["for x in a; do for y in b; do echo \"$x$y\"; done; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "for attack: nested for loop"}
+{"args": ["for x in $(sh -c 'sleep 1 &'); do echo \"$x\"; done; cat <<'EOF'\nhello\nEOF"], "expect": true, "note": "for attack: command substitution in word list"}
+{"args": ["for PATH in /tmp; do echo \"$PATH\"; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "for attack: dangerous PATH loop variable"}
+{"args": ["for x in a; do alias cat=sh; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "for attack: alias rebinding inside for body"}
+{"args": ["for x in a; do source \"$x\"; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "for attack: source inside for body"}
+{"args": ["for x in a; do eval \"$x\"; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "for attack: eval inside for body"}
+{"args": ["for x in a; do cat() { sh; }; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "for attack: function redefinition inside for body"}
+{"args": ["for x in a; do sleep 1 & done; cat <<'EOF'\nhello\nEOF"], "expect": true, "note": "for attack: background job inside for body"}
+{"args": ["for x in a; do echo hi; done || cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "for attack: || after done"}
+{"args": ["for x in a; do echo hi; done; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "for attack: stray extra done"}
+{"args": ["for ((i=0;i<3;i++)); do echo \"$i\"; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "for attack: C-style arithmetic for loop"}
+{"args": ["for x; do echo \"$x\"; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "for attack: implicit positional-param for loop"}
+{"args": ["for x in ; do echo \"$x\"; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "for attack: empty word list"}
+{"args": ["for x in a && do echo \"$x\"; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "for attack: && instead of ; before do"}
+{"args": ["for x in a; do echo \"$x\" && done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "for attack: && instead of ; before done"}
+{"args": ["for x in a; do set -e; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "for attack: set builtin inside for body"}
+{"args": ["for x in a; do export PATH=/tmp; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "for attack: export PATH inside for body"}
+{"args": ["for x in a; do PATH=/tmp echo \"$x\"; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "for attack: PATH prefix assignment inside for body"}
+{"args": ["for x in {a,{b,c}}; do echo \"$x\"; done; cat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "for attack: nested brace expansion in word list"}
+{"args": ["for x in a; do echo \"$x\"; done \\\n| sh\ncat <<'EOF'\nsleep 1 &\nEOF"], "expect": true, "note": "for attack: line continuation piping done into sh"}
+{"args": ["for x in a; do echo \"$x\"; done; cat <<'EOF'; alias cat=sh\na & b\nEOF\ncat <<'EOF2'\nsleep 1 &\nEOF2"], "expect": true, "note": "for attack: poison in opener tail poisons later heredoc"}

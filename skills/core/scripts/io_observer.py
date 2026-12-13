@@ -3137,13 +3137,17 @@ def blank_heredoc_bodies(command: str) -> tuple[str, bool]:
 #           are treated as interpreter code, not shell text; child processes
 #           spawned inside Python/R code (`os.system`, `subprocess`, R
 #           `system()`) are outside this shell-level detector's contract.
-#   LEAD:   a plain assignment or non-shell command (optionally piped into
-#           _TEXT_FILTERS), allowing globs (`*`, `?`) and read-only pointer
-#           substitutions (`$(cat <path>)`, `$(sed -n 1p <path>)`,
-#           `$(head -n 1 <path>)`, `$(pwd)`, `$(git rev-parse --show-toplevel)`)
+#   LEAD:   a plain assignment, a non-shell command (optionally piped into
+#           _TEXT_FILTERS or print-only `sed -n '<range>p'`), or a strictly
+#           closed single-line read-only `for NAME in WORDS; do BODY; done`
+#           unit, allowing globs (`*`, `?`), non-nested plain brace lists, and
+#           read-only pointer substitutions (`$(cat <path>)`,
+#           `$(sed -n 1p <path>)`, `$(head -n 1 <path>)`, `$(pwd)`,
+#           `$(git rev-parse --show-toplevel)`)
 #   TAIL:   [args] [| FILTER [args]]... [; | && plain list]
 #           with FILTER a bare name (or one in a system bin directory) from
-#           _TEXT_FILTERS: programs that pass text on and never run it
+#           _TEXT_FILTERS (or strict print-only `sed -n '<range>p'`): programs
+#           that pass text on and never run it
 #   quoted: [LEAD (;|&&) ]... git commit|tag ... "$(cat <<[-]'DELIM'
 #           [LEAD (;|&&) ]... gh pr|issue|release ... "$(cat <<[-]'DELIM'
 #           closed by a line starting `)"`
@@ -3206,6 +3210,43 @@ _PREFIX_ASSIGN_RX = re.compile(
     rf"[ \t]*[A-Za-z_][A-Za-z0-9_]*={_PREFIX_VAL_PLAIN}(?:{_PREFIX_VAL_SPECIAL}{_PREFIX_VAL_PLAIN})*[ \t]+"
 )
 _TOP_LIST_SEP_RX = re.compile(r";|&&")
+_TOP_PIPE_SEP_RX = re.compile(r"(?<!\|)\|(?!\|)&?")
+# Print-only `sed -n '<range>p'` pipe stage: strict allowlist of system `sed`
+# with `-n` and a single literal numeric print range (no `-e`, `-f`, `-i`,
+# `e`/`w` commands, extra args, redirections, or shell expansions).
+_SED_PRINT_RANGE_STAGE_RX = re.compile(
+    r"[ \t]*(?:(?:/bin|/usr/bin|/usr/local/bin|/opt/homebrew/bin)/)?sed"
+    r"[ \t]+-n[ \t]+"
+    r"(?:'[0-9]+(?:,(?:[0-9]+|\$))?p'"
+    r'|"[0-9]+(?:,[0-9]+)?p"'
+    r"|[0-9]+(?:,[0-9]+)?p)"
+    r"[ \t]*"
+)
+_FOR_HEADER_RX = re.compile(
+    r"^[ \t]*for[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]+in[ \t]+([^\r\n]+)$"
+)
+_DO_PREFIX_RX = re.compile(r"^[ \t]*do[ \t]+")
+_PLAIN_BRACE_LIST_RX = re.compile(
+    r"\{[A-Za-z0-9_./:@%+~*-]+(?:,[A-Za-z0-9_./:@%+~*-]+)+\}"
+)
+_FOR_WORDS_RX = re.compile(r"[ \tA-Za-z0-9_./=,:@%+~*?\x00-]+")
+_DANGEROUS_LOOP_VARS = frozenset({
+    "PATH", "IFS", "ENV", "BASH_ENV", "FPATH", "CDPATH", "PYTHONPATH",
+    "PYTHONSTARTUP", "PYTHONHOME", "SHELLOPTS", "BASHOPTS", "PROMPT_COMMAND",
+    "PS4", "ZDOTDIR", "HOME", "SHELL", "TMPDIR", "POSIXLY_CORRECT",
+    "GLOBIGNORE", "HISTFILE", "MAILPATH", "EXECIGNORE", "FUNCNEST",
+    "PERL5OPT", "PERL5LIB", "RUBYOPT", "NODE_OPTIONS", "CLASSPATH",
+    "path", "fpath", "cdpath", "mailpath",
+})
+_DANGEROUS_LOOP_VAR_PREFIXES = (
+    "BASH_", "LD_", "DYLD_", "PYTHON", "R_PROFILE", "R_ENVIRON", "ZSH_",
+)
+_FOR_BODY_DISALLOWED_COMMANDS = frozenset({
+    "set", "shopt", "setopt", "unsetopt", "unset", "export", "declare",
+    "typeset", "local", "readonly", "enable", "disable", "emulate",
+    "autoload", "unfunction", "unalias", "builtin", "command", "env",
+    "nice", "source", ".",
+})
 _PLAIN_TEXT = r"[ \tA-Za-z0-9_./=,:@%+~>\x00-]"  # \x00 stands for a simple word
 _LEADING_PLAIN_TEXT = r"[ \tA-Za-z0-9_./=,:@%+~>*?\x00-]"
 _PLAIN_LIST_RX = re.compile(rf"(?:{_PLAIN_TEXT}|;|&&)*")
@@ -3396,10 +3437,41 @@ def _reader_kind(words: list[str]) -> str | None:
     return None
 
 
-def _valid_filter_stages(stages: list[str]) -> bool:
-    """True when every pipe stage is a bare command from _TEXT_FILTERS with no
+class _ListSegment(NamedTuple):
+    raw: str
+    top: str
+    masked: str
+    sep_after: str | None
+
+
+def _is_dangerous_env_var(name: str) -> bool:
+    return name in _DANGEROUS_LOOP_VARS or name.startswith(_DANGEROUS_LOOP_VAR_PREFIXES)
+
+
+def _split_pipe_stages(raw: str, top: str) -> list[str]:
+    """Split ``raw`` at top-level unquoted ``|`` and ``|&`` separators found
+    in ``top`` (never splitting ``||`` or pipes inside quotes/substitutions)."""
+    stages: list[str] = []
+    start = 0
+    for sep in _TOP_PIPE_SEP_RX.finditer(top):
+        stages.append(raw[start : sep.start()])
+        start = sep.end()
+    stages.append(raw[start:])
+    return stages
+
+
+def _valid_filter_stages(
+    raw_stages: list[str],
+    *,
+    word_rx: re.Pattern[str] = _SIMPLE_WORD_RX,
+) -> bool:
+    """True when every pipe stage is either a strict print-only
+    `sed -n '<range>p'` stage or a bare command from _TEXT_FILTERS with no
     program-running option or computed command name."""
-    for stage in stages:
+    for raw_stage in raw_stages:
+        if _SED_PRINT_RANGE_STAGE_RX.fullmatch(raw_stage) is not None:
+            continue
+        stage = _AMPERSAND_REDIRECT_RX.sub(">", word_rx.sub("\0", raw_stage))
         words = stage.split()
         if not _PIPE_STAGE_RX.fullmatch(stage) or not words or "\0" in words[0]:
             return False
@@ -3412,14 +3484,23 @@ def _valid_filter_stages(stages: list[str]) -> bool:
     return True
 
 
-def _valid_leading_statement(raw_stmt: str) -> bool:
+def _valid_leading_statement(
+    raw_stmt: str,
+    top_stmt: str,
+    *,
+    allow_source: bool = True,
+    in_for_body: bool = False,
+) -> bool:
     """True when one leading statement before `;` or `&&` on a heredoc
-    opener line is a plain assignment or non-shell command (allowing globs,
-    safe read-only pointer substitutions, and pipes into _TEXT_FILTERS)."""
-    text = _AMPERSAND_REDIRECT_RX.sub(">", _SAFE_SUBST_WORD_RX.sub("\0", raw_stmt))
-    if not text.strip() or _COMPOUND_WORD_RX.search(text):
+    opener line (or inside a safe closed `for` loop) is a plain assignment
+    or non-shell command (allowing globs, safe read-only pointer
+    substitutions, and pipes into _TEXT_FILTERS or print-only `sed -n`)."""
+    if "\0" in raw_stmt:
         return False
-    first, *stages = text.replace("|&", "|").split("|")
+    raw_first, *raw_stages = _split_pipe_stages(raw_stmt, top_stmt)
+    first = _AMPERSAND_REDIRECT_RX.sub(">", _SAFE_SUBST_WORD_RX.sub("\0", raw_first))
+    if not first.strip(" \t") or _COMPOUND_WORD_RX.search(first):
+        return False
     if not _LEADING_STAGE_RX.fullmatch(first):
         return False
     raw_words = first.split()
@@ -3427,11 +3508,15 @@ def _valid_leading_statement(raw_stmt: str) -> bool:
     while idx < len(raw_words):
         word = raw_words[idx]
         if _ASSIGNMENT_WORD_RX.match(word) and ">" not in word:
+            if in_for_body and _is_dangerous_env_var(word.split("=", 1)[0]):
+                return False
             idx += 1
             continue
         if "\0" in word or ">" in word:
             return False
         name = os.path.basename(word)
+        if in_for_body and name in _FOR_BODY_DISALLOWED_COMMANDS:
+            return False
         if name in ("env", "command", "builtin", "nice"):
             idx += 1
             if idx < len(raw_words) and raw_words[idx].startswith("-"):
@@ -3439,24 +3524,167 @@ def _valid_leading_statement(raw_stmt: str) -> bool:
             continue
         if _SHELL_WORD_RX.fullmatch(name):
             return False
-        if name in ("source", ".") and any(
-            "\0" in arg or "*" in arg or "?" in arg or "/proc/" in arg
-            for arg in raw_words[idx + 1:]
-        ):
-            return False
+        if name in ("source", "."):
+            if not allow_source:
+                return False
+            if any(
+                "\0" in arg or "*" in arg or "?" in arg or "/proc/" in arg
+                for arg in raw_words[idx + 1:]
+            ):
+                return False
         break
-    return _valid_filter_stages(stages)
+    return _valid_filter_stages(raw_stages, word_rx=_SAFE_SUBST_WORD_RX)
 
 
-def _split_head_statements(raw_head: str, top_head: str) -> tuple[list[str], str]:
-    """Split an opener line's prefix at top-level `;` and `&&` separators
-    found by `read_shell`, returning (leading_statements, final_statement)."""
-    leading: list[str] = []
+def _split_top_list(raw: str, top: str, masked: str) -> list[_ListSegment]:
+    """Split ``raw``, ``top``, and ``masked`` at top-level `;` and `&&`
+    separators found by `read_shell`."""
+    segments: list[_ListSegment] = []
     start = 0
-    for sep in _TOP_LIST_SEP_RX.finditer(top_head):
-        leading.append(raw_head[start : sep.start()])
+    for sep in _TOP_LIST_SEP_RX.finditer(top):
+        segments.append(_ListSegment(
+            raw[start : sep.start()],
+            top[start : sep.start()],
+            masked[start : sep.start()],
+            sep.group(),
+        ))
         start = sep.end()
-    return leading, raw_head[start:]
+    segments.append(_ListSegment(raw[start:], top[start:], masked[start:], None))
+    return segments
+
+
+def _valid_for_words(raw_words: str, masked_words: str) -> bool:
+    if "\0" in raw_words or not raw_words.strip(" \t"):
+        return False
+    if _has_poison(masked_words):
+        return False
+    cleaned = _PLAIN_BRACE_LIST_RX.sub("\0", _SAFE_SUBST_WORD_RX.sub("\0", raw_words))
+    return _FOR_WORDS_RX.fullmatch(cleaned) is not None
+
+
+def _consume_safe_for_unit(
+    segments: list[_ListSegment],
+    start: int,
+) -> int | None:
+    """If ``segments[start:]`` begins with a strictly closed single-line
+    read-only ``for NAME in <safe-words>; do <safe-leading-stmts>; done``
+    unit, return the index of the first segment after ``done``; else None."""
+    header = segments[start]
+    if header.sep_after != ";":
+        return None
+    raw_m = _FOR_HEADER_RX.fullmatch(header.raw)
+    top_m = _FOR_HEADER_RX.fullmatch(header.top)
+    if (
+        raw_m is None
+        or top_m is None
+        or raw_m.group(1) != top_m.group(1)
+        or raw_m.start(2) != top_m.start(2)
+    ):
+        return None
+    if _is_dangerous_env_var(raw_m.group(1)):
+        return None
+    raw_words = raw_m.group(2)
+    masked_words = header.masked[raw_m.start(2) : raw_m.end(2)]
+    if not _valid_for_words(raw_words, masked_words):
+        return None
+    do_idx = start + 1
+    if do_idx >= len(segments):
+        return None
+    first_seg = segments[do_idx]
+    raw_do = _DO_PREFIX_RX.match(first_seg.raw)
+    top_do = _DO_PREFIX_RX.match(first_seg.top)
+    if raw_do is None or top_do is None or raw_do.end() != top_do.end():
+        return None
+    offset = raw_do.end()
+    raw_first_body = first_seg.raw[offset:]
+    top_first_body = first_seg.top[offset:]
+    masked_first_body = first_seg.masked[offset:]
+    if _has_poison(masked_first_body) or not _valid_leading_statement(
+        raw_first_body, top_first_body, allow_source=False, in_for_body=True
+    ):
+        return None
+    idx = do_idx + 1
+    while idx < len(segments):
+        seg = segments[idx]
+        if seg.top.strip(" \t") == "done" and seg.raw.strip(" \t") == "done":
+            if segments[idx - 1].sep_after != ";":
+                return None
+            return idx + 1
+        if _has_poison(seg.masked) or not _valid_leading_statement(
+            seg.raw, seg.top, allow_source=False, in_for_body=True
+        ):
+            return None
+        idx += 1
+    return None
+
+
+def _validate_leading_segments(
+    segments: list[_ListSegment],
+    *,
+    require_valid_commands: bool,
+) -> bool:
+    """Validate a sequence of top-level `;`/`&&` segments, allowing strictly
+    closed safe `for ...; do ...; done` units alongside plain non-poisoned
+    statements. When ``require_valid_commands`` is True, every non-`for`
+    segment must also satisfy `_valid_leading_statement`."""
+    idx = 0
+    while idx < len(segments):
+        seg = segments[idx]
+        if _FOR_HEADER_RX.fullmatch(seg.top) is not None:
+            after = _consume_safe_for_unit(segments, idx)
+            if after is None:
+                return False
+            idx = after
+            continue
+        if _has_poison(seg.masked):
+            return False
+        if require_valid_commands and not _valid_leading_statement(seg.raw, seg.top):
+            return False
+        idx += 1
+    return True
+
+
+def _line_poison_is_only_safe_for(
+    number: int,
+    reading: ShellReading,
+    *,
+    opened_count: int,
+) -> bool:
+    """True when all poison tokens on line ``number`` belong exclusively to
+    validated safe closed single-line `for ...; do ...; done` units (and if
+    the line opens a single heredoc, strictly before `<<` with no poison in
+    the final command or tail)."""
+    raw_line = reading.lines[number]
+    masked_line = reading.masked[number]
+    top_line = reading.top[number]
+    if (
+        masked_line is None
+        or top_line is None
+        or reading.open_at_start[number]
+        or raw_line.endswith("\\")
+    ):
+        return False
+    if opened_count == 0:
+        if number + 1 < len(reading.lines) and reading.open_at_start[number + 1]:
+            return False
+        segments = _split_top_list(raw_line, top_line, masked_line)
+        return _validate_leading_segments(segments, require_valid_commands=False)
+    if opened_count != 1:
+        return False
+    operator = _HEREDOC_OPERATOR_RX.search(masked_line)
+    if operator is None:
+        return False
+    if _has_poison(masked_line[operator.end():]):
+        return False
+    segments = _split_top_list(
+        raw_line[: operator.start()],
+        top_line[: operator.start()],
+        masked_line[: operator.start()],
+    )
+    leading, final = segments[:-1], segments[-1]
+    if _has_poison(final.masked):
+        return False
+    return _validate_leading_segments(leading, require_valid_commands=True)
 
 
 def _strip_prefix_assignments(text: str) -> str:
@@ -3498,26 +3726,49 @@ def _tail_statement_safe(stmt: str) -> bool:
     return True
 
 
-def _plain_tail(tail: str, *, script_reader: str | None = None) -> bool:
+def _plain_tail(
+    tail: str,
+    *,
+    top_tail: str | None = None,
+    script_reader: str | None = None,
+) -> bool:
     """True when the opener line's text after the heredoc operator is the
     TAIL of the plain form: words and redirections, then pipes into text
-    filters only, then an optional `;`/`&&` list of plain non-shell commands."""
-    text = _AMPERSAND_REDIRECT_RX.sub(">", _SIMPLE_WORD_RX.sub("\0", tail)).replace("|&", "|")
-    later = re.search(r";|&&", text)
-    pipeline, rest = (text, "") if later is None else (text[: later.start()],
-                                                      text[later.end():])
+    filters (or print-only `sed -n '<range>p'`) only, then an optional
+    `;`/`&&` list of plain non-shell commands."""
+    if "\0" in tail:
+        return False
+    if top_tail is None:
+        tail_reading = read_shell(tail)
+        if (
+            tail_reading.uncertain
+            or tail_reading.unterminated
+            or len(tail_reading.top) != 1
+            or tail_reading.top[0] is None
+        ):
+            return False
+        top_tail = tail_reading.top[0]
+    later = _TOP_LIST_SEP_RX.search(top_tail)
+    if later is None:
+        raw_pipeline, top_pipeline, raw_rest = tail, top_tail, ""
+    else:
+        raw_pipeline = tail[: later.start()]
+        top_pipeline = top_tail[: later.start()]
+        raw_rest = tail[later.end():]
+    rest = _AMPERSAND_REDIRECT_RX.sub(">", _SIMPLE_WORD_RX.sub("\0", raw_rest))
     if not _PLAIN_LIST_RX.fullmatch(rest):
         return False
     if rest and not all(_tail_statement_safe(stmt) for stmt in _TOP_LIST_SEP_RX.split(rest)):
         return False
-    first, *stages = pipeline.split("|")
+    raw_first, *raw_stages = _split_pipe_stages(raw_pipeline, top_pipeline)
+    first = _AMPERSAND_REDIRECT_RX.sub(">", _SIMPLE_WORD_RX.sub("\0", raw_first))
     if not _PIPE_STAGE_RX.fullmatch(first):
         return False
     if script_reader is not None and not _script_reader_args_safe(
         first.split(), family=script_reader
     ):
         return False
-    return _valid_filter_stages(stages)
+    return _valid_filter_stages(raw_stages, word_rx=_SIMPLE_WORD_RX)
 
 
 def _heredoc_read_as_data(
@@ -3536,21 +3787,27 @@ def _heredoc_read_as_data(
     operator = _HEREDOC_OPERATOR_RX.search(masked)
     if operator is None:
         return False
-    if _has_poison(masked[: operator.start()]):
-        return False
     if _SHELL_SCRIPT_NAME_RX.search(line) or _SHELL_SHEBANG_RX.match(reading.lines[body.first]):
         return False
     raw_head = line[: operator.start()]
+    top_head = top[: operator.start()]
+    masked_head = masked[: operator.start()]
     tail = line[operator.end():]
-    leading, final = _split_head_statements(raw_head, top[: operator.start()])
-    if not all(_valid_leading_statement(stmt) for stmt in leading):
+    top_tail = top[operator.end():]
+    segments = _split_top_list(raw_head, top_head, masked_head)
+    leading, final = segments[:-1], segments[-1]
+    if _has_poison(final.masked):
+        return False
+    if not _validate_leading_segments(leading, require_valid_commands=True):
         return False
     if not body.context:
-        final_cmd = _SIMPLE_WORD_RX.sub("\0", _strip_prefix_assignments(final))
+        final_cmd = _SIMPLE_WORD_RX.sub("\0", _strip_prefix_assignments(final.raw))
         words = _plain_command(_AMPERSAND_REDIRECT_RX.sub(">", final_cmd))
         kind = _reader_kind(words) if words is not None else None
         script_family = kind if kind in ("python", "r") else None
-        if kind is None or not _plain_tail(tail, script_reader=script_family):
+        if kind is None or not _plain_tail(
+            tail, top_tail=top_tail, script_reader=script_family
+        ):
             return False
         if later_shell_line > body.last:
             return False
@@ -3561,7 +3818,7 @@ def _heredoc_read_as_data(
         return not any(_BODY_EXPANSION_RX.search(reading.lines[number])
                        or reading.lines[number].endswith("\\")
                        for number in range(body.first, body.last))
-    final_head = _SIMPLE_WORD_RX.sub("\0", final)
+    final_head = _SIMPLE_WORD_RX.sub("\0", final.raw)
     if (body.context != (("sub", '"'),) or not body.quoted or tail.strip()
             or not final_head.endswith('"$(cat ')):
         return False
@@ -3900,7 +4157,13 @@ def starts_background_job(command: str) -> bool:
     for number, text in enumerate(reading.masked):
         if text is None:
             continue
-        if poisoned_from == len(reading.lines) and _has_poison(text):
+        if (
+            poisoned_from == len(reading.lines)
+            and _has_poison(text)
+            and not _line_poison_is_only_safe_for(
+                number, reading, opened_count=opened.get(number, 0)
+            )
+        ):
             poisoned_from = number + 1  # lines after this one
         if _LATER_SHELL_RX.search(text):
             last_shell_line = number
