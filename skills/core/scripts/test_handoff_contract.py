@@ -230,6 +230,7 @@ def test_session_start_and_post_action_carry_the_rule(tmp_path) -> None:
     for subsection in SUBSECTIONS:
         assert context.count(subsection) == 1
 
+    (repo / "analysis.py").write_text("print(1)\n", encoding="utf-8")
     acted = _run_hook(
         "mycelium-post-action.sh",
         repo,

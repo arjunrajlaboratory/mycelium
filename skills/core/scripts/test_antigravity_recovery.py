@@ -73,14 +73,19 @@ def deliver(cycle):
 @pytest.mark.parametrize("deferred", [False, True])
 def test_batched_positive_reminders_survive_until_individual_acknowledgement(cycle, deferred):
     repo, payload, records, write, run, state_path = cycle
+    # Use a dvc workflow choice so step 3 emits the once-per-cycle protocol and
+    # step 5 (`dvc repro`) emits the per-run DECLARED STEPS reminder, producing
+    # two distinct queued reminders even with WORKFLOW TOOL debounced.
+    (repo / ".living" / "workflow.json").write_text('{"workflow": {"tool": "dvc"}}\n')
     posts = []
+    commands = {3: "python3 analysis.py", 5: "dvc repro"}
     for step in (3, 5):
         subprocess.run([sys.executable, str(repo / "analysis.py")], cwd=repo, check=True)
         records.append(dict(step_index=step, source="MODEL", type="RUN_COMMAND",
                             status="RUNNING" if deferred else "DONE", exit_code=0))
         write()
         post = dict(payload, stepIdx=step, error="", toolCall={"name": "run_command", "args": {
-            "Cwd": str(repo), "CommandLine": "python3 analysis.py"}})
+            "Cwd": str(repo), "CommandLine": commands[step]}})
         posts.append(post)
         ag.dispatch("PostToolUse", post)
     if deferred:
@@ -530,12 +535,17 @@ def test_deferred_commands_complete_once_under_one_lock_beyond_one_hook_allowanc
     repo, payload, records, write, run, state_path = cycle
     # A valid configured value inside the shared bound covers the cumulative work.
     monkeypatch.setenv("MYCELIUM_DURABLE_LOCK_TIMEOUT", "120")
+    # Choose DVC so step 3 emits the protocol and steps 5 and 7 (`dvc repro`)
+    # each emit DECLARED STEPS, exercising three distinct queued reminders even
+    # with WORKFLOW TOOL debounced.
+    (repo / ".living" / "workflow.json").write_text('{"workflow": {"tool": "dvc"}}\n')
     steps = (3, 5, 7)
+    commands = {3: "python3 analysis.py", 5: "dvc repro", 7: "dvc repro"}
     for step in steps:
         records.append(dict(step_index=step, source="MODEL", type="RUN_COMMAND", status="RUNNING"))
         write()
         ag.dispatch("PostToolUse", dict(payload, stepIdx=step, error="", toolCall={"name": "run_command",
-            "args": {"Cwd": str(repo), "CommandLine": "python3 analysis.py", "WaitMsBeforeAsync": 0}}))
+            "args": {"Cwd": str(repo), "CommandLine": commands[step], "WaitMsBeforeAsync": 0}}))
     assert sorted(json.loads(state_path.read_text())["turns"]["0"]["pending_commands"]) == ["3", "5", "7"]
     subprocess.run([sys.executable, str(repo / "analysis.py")], cwd=repo, check=True)
     for record in records:

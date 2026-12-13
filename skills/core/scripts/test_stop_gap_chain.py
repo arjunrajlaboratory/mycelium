@@ -7,12 +7,14 @@ Stop handed that LINEAGE GAP to the agent through `additionalContext`, the
 agent took one more turn to inspect it, and that turn's Stop published the
 generic fallback over the handoff accepted minutes earlier.
 
-Replayed here through the real hooks with the same helper command, whose
-skips are the gap: the accepted Stop emits only `systemMessage`, records the
-gap in the session log's end footer, publishes the authored handoff exactly
-as main does, and leaves nothing that opens another transaction. Publication
-itself is unchanged: a later transaction with no handoff of its own still
-publishes the generic fallback, as on main.
+Replayed here through the real hooks with two unreadable scripts (the
+original two-hop helper variable pattern is now recognized as managed
+Mycelium helpers, so this test uses genuine missing scripts to produce the
+same two `script-unreadable` skips): the accepted Stop emits only
+`systemMessage`, records the gap in the session log's end footer, publishes
+the authored handoff exactly as main does, and leaves nothing that opens
+another transaction. Publication itself is unchanged: a later transaction
+with no handoff of its own still publishes the generic fallback, as on main.
 """
 
 from __future__ import annotations
@@ -32,8 +34,7 @@ HOOKS_DIR = HERE.parent / "hooks"
 PLUGIN = HERE.parent.parent.parent
 HOSTS = ["claude", "codex"]
 AUTHORED = "- Built the ratio analysis; the drug arm has 3 genes above 1.3."
-HELPERS = ("P=$(cat .mycelium/plugin-root); S=$P/skills/core/scripts; "
-           "python3 $S/data_contract_check.py --help; python3 $S/register_value.py --help")
+UNREADABLE_SCRIPTS = "python3 missing_a.py --help; python3 missing_b.py --help"
 
 
 def _repo(tmp_path: Path) -> Path:
@@ -150,7 +151,7 @@ def _skips(repo: Path) -> list[dict]:
 def test_the_live_chain_ends_with_one_accepted_stop(tmp_path, host):
     repo = _repo(tmp_path)
     _start(host, repo, "live")
-    _bash(host, repo, "live", HELPERS)
+    _bash(host, repo, "live", UNREADABLE_SCRIPTS)
     first = _accepted_turn(host, repo, "live", "model.py", handoff=True)
 
     # 1. The helper chain's skips are the gap, as in the live run.

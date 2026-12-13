@@ -1552,6 +1552,32 @@ mycelium_mark_protocol_shown() {
   return 1
 }
 
+# The workflow-tool directive is debounced per root session (and per state:
+# 2 = undecided, 3 = unreadable). An edit does not consume it; a state
+# transition observed on an analysis run (2 <-> 3, or 0 chosen),
+# compaction/resume/clear, abandoned cleanup, fresh session, or accepted Stop
+# clears it so the agent is prompted once per distinct unresolved state.
+MYCELIUM_WORKFLOW_PROMPTED_NAME="workflow-prompted.tmp"
+mycelium_clear_workflow_prompted() {
+  rm -f "$STATE_DIR/$MYCELIUM_WORKFLOW_PROMPTED_NAME" 2>/dev/null || true
+}
+mycelium_workflow_prompted_for() {
+  local want="$1" marker="$STATE_DIR/$MYCELIUM_WORKFLOW_PROMPTED_NAME" got=""
+  [[ -f "$marker" && ! -L "$marker" && -r "$marker" ]] || return 1
+  IFS= read -r -d '' got < "$marker" || true
+  [[ "$got" == "$want" || "$got" == "${want}"$'\n' ]]
+}
+mycelium_mark_workflow_prompted() {
+  local rc="$1" marker="$STATE_DIR/$MYCELIUM_WORKFLOW_PROMPTED_NAME" temp=""
+  mycelium_is_plain_state_file_slot "$STATE_DIR" "$marker" || return 1
+  temp=$(mktemp "$STATE_DIR/.workflow-prompted.XXXXXX" 2>/dev/null) || return 1
+  if printf '%s\n' "$rc" > "$temp" 2>/dev/null && mv -f "$temp" "$marker" 2>/dev/null; then
+    return 0
+  fi
+  rm -f "$temp" 2>/dev/null || true
+  return 1
+}
+
 mycelium_refresh_work_cycle() {
   local repo_root="$1"
   local helper="$2"

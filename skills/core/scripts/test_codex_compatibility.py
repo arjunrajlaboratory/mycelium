@@ -1185,6 +1185,7 @@ def test_codex_session_start_uses_nested_context(tmp_path):
 
 def test_codex_post_tool_use_uses_nested_context(tmp_path):
     repo = _repo(tmp_path)
+    (repo / "analysis.py").write_text("print('ok')\n")
     result = _run_hook(
         "mycelium-post-action.sh",
         repo,
@@ -1204,6 +1205,8 @@ def test_codex_post_tool_use_uses_nested_context(tmp_path):
 
 
 def _post_action_context(repo: Path, command: str = "python analysis.py") -> str:
+    if command == "python analysis.py" and not (repo / "analysis.py").exists():
+        (repo / "analysis.py").write_text("print('ok')\n")
     result = _run_hook(
         "mycelium-post-action.sh",
         repo,
@@ -1215,6 +1218,8 @@ def _post_action_context(repo: Path, command: str = "python analysis.py") -> str
         },
     )
     assert result.returncode == 0, result.stderr
+    if not result.stdout.strip():
+        return ""
     return json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
 
 
@@ -1233,14 +1238,32 @@ def test_post_action_asks_for_workflow_tool_when_undecided(tmp_path):
 
 
 def test_post_action_workflow_line_survives_the_bookkeeping_debounce(tmp_path):
-    # The bookkeeping reminder fires once per work cycle (and an edit can
-    # start the cycle silently); the workflow line must not be used up by it.
+    # An edit opening the work cycle silently must not consume the workflow
+    # prompt, while a second analysis run in the same session with the same
+    # undecided state is debounced (and a 2 -> 3 transition re-prompts).
     repo = _repo(tmp_path)
+    (repo / "analysis.py").write_text("print('ok')\n")
+    edit = _run_hook(
+        "mycelium-activity-tracker.sh",
+        repo,
+        {
+            "cwd": str(repo),
+            "tool_name": "Edit",
+            "tool_input": {"file_path": str(repo / "analysis.py")},
+            "tool_response": {"success": True},
+            "turn_id": "turn-wf-edit",
+        },
+    )
+    assert edit.returncode == 0, edit.stderr
     first = _post_action_context(repo)
     assert "MYCELIUM POST-ACTION PROTOCOL" in first
+    assert "WORKFLOW TOOL" in first
     second = _post_action_context(repo)
     assert "MYCELIUM POST-ACTION PROTOCOL" not in second
-    assert "WORKFLOW TOOL" in second
+    assert "WORKFLOW TOOL" not in second
+    (repo / ".living" / "workflow.json").write_text("<<<<<<< HEAD\n", encoding="utf-8")
+    third = _post_action_context(repo)
+    assert "WORKFLOW TOOL" in third and "repair" in third
 
 
 def test_post_action_asks_to_repair_an_unreadable_workflow_choice(tmp_path):
@@ -1277,6 +1300,7 @@ def test_post_action_omits_workflow_tool_line_once_chosen(tmp_path):
 
 def test_post_action_session_log_directive_is_append_only(tmp_path):
     repo = _repo(tmp_path)
+    (repo / "analysis.py").write_text("print('ok')\n")
     start = _run_hook(
         "mycelium-health.sh",
         repo,
@@ -1334,6 +1358,7 @@ def test_claude_session_start_uses_nested_context(tmp_path):
 
 def test_claude_post_tool_use_uses_nested_context(tmp_path):
     repo = _repo(tmp_path)
+    (repo / "analysis.py").write_text("print('ok')\n")
     session_id = "claude-session"
     session_start = _run_claude_hook(
         "mycelium-health.sh",
@@ -1364,6 +1389,7 @@ def test_claude_post_tool_use_uses_nested_context(tmp_path):
 
 def test_codex_post_action_rejects_outside_active_log_marker(tmp_path):
     repo = _repo(tmp_path)
+    (repo / "analysis.py").write_text("print('ok')\n")
     state = repo / ".mycelium"
     state.mkdir()
     outside_log = tmp_path / "outside-session.md"
@@ -2474,6 +2500,7 @@ def test_user_script_named_generate_index_is_still_analysis(tmp_path):
 
 def test_codex_post_tool_use_reads_only_log_path_marker_line(tmp_path):
     repo = _repo(tmp_path)
+    (repo / "analysis.py").write_text("print('ok')\n")
     state = repo / ".mycelium"
     state.mkdir()
     log_path = repo / ".living" / "log" / "session.md"
