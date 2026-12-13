@@ -601,6 +601,10 @@ def normalize_event(
         **_observation_link(raw),
         **_identity(raw),
     }
+    if "event_id" in raw and not (isinstance(raw.get("event_id"), str) and raw["event_id"]):
+        warnings.append(
+            f"event[{idx}]: analysis event had missing or malformed event_id; omitted"
+        )
     if "filters_detected" not in raw:
         # v2 recorders no longer collect it (unevaluated regex text); a
         # historical record keeps whatever it had.
@@ -643,38 +647,88 @@ def _digest_script_file(event: dict, script_path: Path) -> None:
         event["script_sha256_origin"] = "stop-backfill"
 
 
-def normalize_skip(raw: dict[str, Any]) -> dict[str, Any]:
+def normalize_skip(
+    raw: dict[str, Any],
+    warnings: list[str] | None = None,
+    idx: int | None = None,
+) -> dict[str, Any]:
     """Keep a skip record's known fields; it is evidence of a gap, not I/O."""
+    raw_skip_id = raw.get("skip_id")
+    if isinstance(raw_skip_id, str) and raw_skip_id:
+        skip_id: str | None = raw_skip_id
+    else:
+        skip_id = None
+        if raw_skip_id is not None and not isinstance(raw_skip_id, str):
+            if warnings is not None:
+                prefix = f"event[{idx}]: " if idx is not None else ""
+                warnings.append(
+                    f"{prefix}skip record had non-string skip_id; coerced to null"
+                )
+    raw_reason = raw.get("skip_reason")
+    skip_reason = raw_reason if isinstance(raw_reason, str) and raw_reason else "unknown"
+    raw_ts = raw.get("ts")
+    ts = raw_ts if isinstance(raw_ts, str) else None
+    raw_obs_id = raw.get("observation_id")
+    raw_exit = raw.get("bash_exit")
+    bash_exit = (
+        raw_exit if isinstance(raw_exit, int) and not isinstance(raw_exit, bool) else None
+    )
     return {
-        "ts": raw.get("ts"),
-        "skip_id": raw.get("skip_id"),
-        "skip_reason": raw.get("skip_reason") or "unknown",
+        "ts": ts,
+        "skip_id": skip_id,
+        "skip_reason": skip_reason,
         # The call the skip belongs to, when known: the index reconciles a
         # skip with that call's observation instead of counting a gap.
-        **({"observation_id": raw["observation_id"]}
-           if isinstance(raw.get("observation_id"), str) else {}),
-        "detail": raw.get("detail"),
-        "bash_cmd": raw.get("bash_cmd"),
-        "bash_exit": raw.get("bash_exit"),
-        "agent_id": raw.get("agent_id"),
-        "agent_type": raw.get("agent_type"),
+        **({"observation_id": raw_obs_id}
+           if isinstance(raw_obs_id, str) and raw_obs_id else {}),
+        "detail": raw.get("detail") if isinstance(raw.get("detail"), str) else None,
+        "bash_cmd": raw.get("bash_cmd") if isinstance(raw.get("bash_cmd"), str) else None,
+        "bash_exit": bash_exit,
+        "agent_id": raw.get("agent_id") if isinstance(raw.get("agent_id"), str) else None,
+        "agent_type": raw.get("agent_type") if isinstance(raw.get("agent_type"), str) else None,
         **_identity(raw, minted=False),
     }
 
 
-def normalize_data_command(raw: dict[str, Any]) -> dict[str, Any]:
+def normalize_data_command(
+    raw: dict[str, Any],
+    warnings: list[str] | None = None,
+    idx: int | None = None,
+) -> dict[str, Any]:
     """Keep a data command's known fields. Its file records were taken at
     hook time; a hash is filled only where none was recorded, and a path
     recorded as missing stays missing."""
+    raw_event_id = raw.get("event_id")
+    if isinstance(raw_event_id, str) and raw_event_id:
+        event_id = raw_event_id
+    else:
+        canonical = json.dumps(raw, sort_keys=True, default=str, separators=(",", ":"))
+        seed = f"{idx}:{canonical}" if idx is not None else canonical
+        digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
+        event_id = f"malformed-dc-{digest}"
+        if warnings is not None:
+            prefix = f"event[{idx}]: " if idx is not None else ""
+            warnings.append(
+                f"{prefix}data_command had missing or malformed event_id; "
+                f"assigned synthetic id {event_id}"
+            )
+    raw_ts = raw.get("ts")
+    ts = raw_ts if isinstance(raw_ts, str) else None
+    raw_signals = raw.get("signals")
+    signals = list(raw_signals) if isinstance(raw_signals, list) else []
+    raw_exit = raw.get("bash_exit")
+    bash_exit = (
+        raw_exit if isinstance(raw_exit, int) and not isinstance(raw_exit, bool) else None
+    )
     record = {
-        "ts": raw.get("ts"),
-        "event_id": raw.get("event_id"),
-        "agent_id": raw.get("agent_id"),
-        "agent_type": raw.get("agent_type"),
-        "bash_cmd": raw.get("bash_cmd"),
-        "bash_exit": raw.get("bash_exit"),
-        "cwd": raw.get("cwd"),
-        "signals": list(raw.get("signals") or []),
+        "ts": ts,
+        "event_id": event_id,
+        "agent_id": raw.get("agent_id") if isinstance(raw.get("agent_id"), str) else None,
+        "agent_type": raw.get("agent_type") if isinstance(raw.get("agent_type"), str) else None,
+        "bash_cmd": raw.get("bash_cmd") if isinstance(raw.get("bash_cmd"), str) else None,
+        "bash_exit": bash_exit,
+        "cwd": raw.get("cwd") if isinstance(raw.get("cwd"), str) else None,
+        "signals": signals,
         "named_paths": list(raw.get("named_paths") or []),
         "named_paths_truncated": bool(raw.get("named_paths_truncated")),
         "analysis_candidates": list(raw.get("analysis_candidates") or []),
@@ -696,8 +750,17 @@ _IDENTITY_FIELDS = ("host", "host_session_id", "ts_ns", "repo_root")
 
 
 def _identity(raw: dict[str, Any], *, minted: bool = True) -> dict[str, Any]:
-    out = {key: raw[key] for key in _IDENTITY_FIELDS if key in raw}
-    if minted and isinstance(raw.get("event_id"), str):
+    out: dict[str, Any] = {}
+    for key in _IDENTITY_FIELDS:
+        if key not in raw:
+            continue
+        val = raw[key]
+        if key == "ts_ns":
+            if isinstance(val, int) and not isinstance(val, bool):
+                out[key] = val
+        elif val is None or isinstance(val, str):
+            out[key] = val
+    if minted and isinstance(raw.get("event_id"), str) and raw["event_id"]:
         out["event_id"] = raw["event_id"]
     return out
 
@@ -1061,15 +1124,25 @@ def format_lineage_gap_from_stream(events_path: Path | str) -> str:
     )
 
 
-def _summarize_observed_changes(observations: list[dict[str, Any]] | None) -> int:
-    """Count distinct repository paths created, modified, or deleted across observations."""
+def _summarize_observed_changes(
+    observations: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+    """Count distinct listed paths created, modified, or deleted across
+    observations and record whether any observation was capped or incomplete."""
     paths: set[str] = set()
+    capped = False
+    unavailable = False
     for obs in observations or []:
         if not isinstance(obs, dict):
+            unavailable = True
             continue
         changes = obs.get("changes")
-        if not isinstance(changes, dict):
-            continue
+        if not isinstance(changes, dict) or obs.get("status") in ("unavailable", "background"):
+            unavailable = True
+            if not isinstance(changes, dict):
+                continue
+        if changes.get("capped") is True:
+            capped = True
         for kind in ("created", "modified", "deleted"):
             entries = changes.get(kind)
             if not isinstance(entries, list):
@@ -1079,7 +1152,12 @@ def _summarize_observed_changes(observations: list[dict[str, Any]] | None) -> in
                     path = entry.get("path")
                     if isinstance(path, str) and path:
                         paths.add(path)
-    return len(paths)
+    return {
+        "count": len(paths),
+        "capped": capped,
+        "unavailable": unavailable,
+        "incomplete": capped or unavailable,
+    }
 
 
 def _parse_iso_timestamp(value: str) -> float | None:
@@ -1206,6 +1284,7 @@ def build_manifest(
 
     git_sha = next((e.get("git_sha") for e in sorted_events if e.get("git_sha")), None)
 
+    obs_summary = _summarize_observed_changes(observations)
     return {
         "session_id": session_id,
         "repo_root": repo_root,
@@ -1229,7 +1308,9 @@ def build_manifest(
             "skipped_count": len(skipped or []),
             "skipped_call_count": count_skipped_calls(skipped or []),
             "data_command_count": len(data_commands or []),
-            "observed_change_count": _summarize_observed_changes(observations),
+            "observed_change_count": obs_summary["count"],
+            "observed_changes_capped": obs_summary["capped"],
+            "observed_changes_incomplete": obs_summary["incomplete"],
         },
         "skipped": sorted(skipped or [], key=lambda s: str(s.get("ts") or "")),
         "data_commands": sorted(
@@ -1346,7 +1427,7 @@ def extract(
                     if skip_id in seen_skip_ids:
                         continue
                     seen_skip_ids.add(skip_id)
-                skipped.append(normalize_skip(raw))
+                skipped.append(normalize_skip(raw, warnings, idx))
                 continue
             if isinstance(raw, dict) and raw.get("kind") == "data_command":
                 event_id = raw.get("event_id")
@@ -1354,7 +1435,7 @@ def extract(
                     if event_id in seen_event_ids:
                         continue
                     seen_event_ids.add(event_id)
-                data_commands.append(normalize_data_command(raw))
+                data_commands.append(normalize_data_command(raw, warnings, idx))
                 continue
             normalized = normalize_event(raw, warnings, idx)
             if normalized is not None:
@@ -1465,13 +1546,32 @@ def main() -> int:
         skipped_text = f"{skipped_calls} skipped calls ({skipped_count} records)"
     else:
         skipped_text = f"{skipped_count} skipped"
-    obs_count = len(manifest.get("observations") or [])
+    obs_list = manifest.get("observations") or []
+    obs_count = len(obs_list)
     obs_changes = summary.get("observed_change_count", 0)
-    obs_suffix = (
-        f", {obs_count} observations ({obs_changes} changed paths)"
-        if obs_count
-        else ""
-    )
+    obs_capped = bool(summary.get("observed_changes_capped"))
+    obs_incomplete = bool(summary.get("observed_changes_incomplete"))
+    if obs_count:
+        has_unavailable = any(
+            not isinstance(o, dict)
+            or not isinstance(o.get("changes"), dict)
+            or o.get("status") in ("unavailable", "background")
+            for o in obs_list
+        )
+        if obs_capped and has_unavailable:
+            obs_detail = f">={obs_changes} changed paths, capped, incomplete"
+        elif obs_capped:
+            obs_detail = f">={obs_changes} changed paths, capped"
+        elif obs_incomplete:
+            if obs_changes > 0:
+                obs_detail = f">={obs_changes} changed paths, incomplete"
+            else:
+                obs_detail = "changed paths incomplete"
+        else:
+            obs_detail = f"{obs_changes} changed paths"
+        obs_suffix = f", {obs_count} observations ({obs_detail})"
+    else:
+        obs_suffix = ""
     print(
         f"extract_data_lineage: wrote {args.output} "
         f"({manifest['n_actions']} actions, "

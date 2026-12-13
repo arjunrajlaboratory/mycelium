@@ -972,3 +972,229 @@ def test_write_manifest_atomic_handles_non_string_keys_safely(tmp_path: Path) ->
     mod.write_manifest_atomic(out, {1: "a", "observations": [{"k": "v"}]})  # type: ignore[dict-item]
     parsed = json.loads(out.read_text(encoding="utf-8"))
     assert parsed == {"1": "a", "observations": [{"k": "v"}]}
+
+
+def test_malformed_skip_and_data_command_ids_are_coerced_with_warnings(tmp_path: Path) -> None:
+    """Malformed skip_id / event_id are sanitized to schema-valid types and reported in warnings."""
+    events_file = tmp_path / "events.ndjson"
+    _write_events(
+        events_file,
+        [
+            {"kind": "skip", "skip_id": ["bad"], "skip_reason": "script-unreadable"},
+            {"kind": "data_command", "event_id": {"bad": 1}, "signals": ["data-path"]},
+            {"kind": "data_command", "event_id": "", "signals": ["shell-io"]},
+            {"kind": "data_command", "signals": ["data-path"]},
+            {
+                "ts": "2026-12-12T15:00:00Z",
+                "event_id": "",
+                "script": "run.py",
+                "inputs": [],
+                "outputs": [],
+            },
+        ],
+    )
+
+    m = extract(events_file, "sid-malformed", str(tmp_path))
+    assert len(m["skipped"]) == 1
+    assert m["skipped"][0]["skip_id"] is None
+    assert m["skipped"][0]["skip_reason"] == "script-unreadable"
+
+    assert len(m["data_commands"]) == 3
+    ids = [dc["event_id"] for dc in m["data_commands"]]
+    assert all(isinstance(eid, str) and len(eid) > 0 for eid in ids)
+    assert len(set(ids)) == 3
+    assert [dc["signals"] for dc in m["data_commands"]] == [
+        ["data-path"],
+        ["shell-io"],
+        ["data-path"],
+    ]
+
+    # Empty event_id on analysis_event is omitted rather than written as ""
+    assert len(m["actions"]) == 1
+    assert "event_id" not in m["actions"][0]
+
+    # Extraction warnings surface every malformed identifier
+    warnings = m["extraction_warnings"]
+    assert any("skip_id" in w for w in warnings), warnings
+    assert sum("event_id" in w for w in warnings) >= 3, warnings
+
+
+def test_cli_status_tail_qualifies_capped_and_incomplete_observations(tmp_path: Path) -> None:
+    """Capped or unavailable observations are qualified as lower bounds or incomplete, never exact counts."""
+    import subprocess
+
+    # Case 1: capped observation (2500 creations, 1000 listed, capped=True)
+    case1 = tmp_path / "case1"
+    obs_dir1 = case1 / ".mycelium" / "io" / "obs" / "codex"
+    obs_dir1.mkdir(parents=True)
+    listed = [{"path": f"out/f_{i}.csv"} for i in range(1000)]
+    (obs_dir1 / "s1.ndjson").write_text(
+        json.dumps({
+            "kind": "observation",
+            "version": 1,
+            "observation_id": "codex:cap1",
+            "host": "codex",
+            "host_session_id": "s1",
+            "status": "no-known-overlap",
+            "observed_at": "2026-12-12T15:08:00Z",
+            "changes": {
+                "created": listed,
+                "modified": [],
+                "deleted": [],
+                "metadata_only": [],
+                "rewritten": [],
+                "rename_candidates": [],
+                "counts": {"created": 2500, "modified": 0, "deleted": 0},
+                "capped": True,
+            },
+        }) + "\n",
+        encoding="utf-8",
+    )
+    events1 = case1 / "events.ndjson"
+    _write_events(events1, [{
+        "ts": "2026-12-12T15:08:01Z",
+        "kind": "data_command",
+        "event_id": "dc-cap",
+        "signals": ["observed-change"],
+        "observation_id": "codex:cap1",
+        "observation_session": "s1",
+        "observation_status": "no-known-overlap",
+    }])
+    out1 = case1 / "m1.json"
+    proc1 = subprocess.run(
+        [
+            sys.executable,
+            str(Path(__file__).parent / "extract_data_lineage.py"),
+            "--events-file", str(events1),
+            "--output", str(out1),
+            "--session-id", "s-cap",
+            "--repo-root", str(case1),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "1 observations (>=1000 changed paths, capped)" in proc1.stdout, proc1.stdout
+    m1 = json.loads(out1.read_text(encoding="utf-8"))
+    assert m1["summary"]["observed_change_count"] == 1000
+    assert m1["summary"]["observed_changes_capped"] is True
+    assert m1["summary"]["observed_changes_incomplete"] is True
+
+    # Case 2: unavailable observation with changes=None
+    case2 = tmp_path / "case2"
+    obs_dir2 = case2 / ".mycelium" / "io" / "obs" / "codex"
+    obs_dir2.mkdir(parents=True)
+    (obs_dir2 / "s2.ndjson").write_text(
+        json.dumps({
+            "kind": "observation",
+            "version": 1,
+            "observation_id": "codex:unavail",
+            "host": "codex",
+            "host_session_id": "s2",
+            "status": "unavailable",
+            "reason": "deadline",
+            "observed_at": "2026-12-12T15:09:00Z",
+            "changes": None,
+        }) + "\n",
+        encoding="utf-8",
+    )
+    events2 = case2 / "events.ndjson"
+    _write_events(events2, [{
+        "ts": "2026-12-12T15:09:01Z",
+        "kind": "data_command",
+        "event_id": "dc-unavail",
+        "signals": ["observation-unavailable"],
+        "observation_id": "codex:unavail",
+        "observation_session": "s2",
+        "observation_status": "unavailable",
+    }])
+    out2 = case2 / "m2.json"
+    proc2 = subprocess.run(
+        [
+            sys.executable,
+            str(Path(__file__).parent / "extract_data_lineage.py"),
+            "--events-file", str(events2),
+            "--output", str(out2),
+            "--session-id", "s-unavail",
+            "--repo-root", str(case2),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "1 observations (changed paths incomplete)" in proc2.stdout, proc2.stdout
+    m2 = json.loads(out2.read_text(encoding="utf-8"))
+    assert m2["summary"]["observed_change_count"] == 0
+    assert m2["summary"]["observed_changes_capped"] is False
+    assert m2["summary"]["observed_changes_incomplete"] is True
+
+    # Case 3: mix of one complete observation (2 paths) + one unavailable observation
+    case3 = tmp_path / "case3"
+    obs_dir3 = case3 / ".mycelium" / "io" / "obs" / "codex"
+    obs_dir3.mkdir(parents=True)
+    (obs_dir3 / "s3.ndjson").write_text(
+        "\n".join([
+            json.dumps({
+                "kind": "observation",
+                "version": 1,
+                "observation_id": "codex:ok",
+                "host": "codex",
+                "host_session_id": "s3",
+                "status": "no-known-overlap",
+                "observed_at": "2026-12-12T15:10:00Z",
+                "changes": {
+                    "created": [{"path": "out/a.csv"}, {"path": "out/b.csv"}],
+                    "modified": [],
+                    "deleted": [],
+                    "capped": False,
+                },
+            }),
+            json.dumps({
+                "kind": "observation",
+                "version": 1,
+                "observation_id": "codex:miss",
+                "host": "codex",
+                "host_session_id": "s3",
+                "status": "unavailable",
+                "observed_at": "2026-12-12T15:11:00Z",
+                "changes": None,
+            }),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    events3 = case3 / "events.ndjson"
+    _write_events(events3, [
+        {
+            "ts": "2026-12-12T15:10:01Z",
+            "kind": "data_command",
+            "event_id": "dc-ok",
+            "signals": ["observed-change"],
+            "observation_id": "codex:ok",
+            "observation_session": "s3",
+            "observation_status": "no-known-overlap",
+        },
+        {
+            "ts": "2026-12-12T15:11:01Z",
+            "kind": "data_command",
+            "event_id": "dc-miss",
+            "signals": ["observation-unavailable"],
+            "observation_id": "codex:miss",
+            "observation_session": "s3",
+            "observation_status": "unavailable",
+        },
+    ])
+    out3 = case3 / "m3.json"
+    proc3 = subprocess.run(
+        [
+            sys.executable,
+            str(Path(__file__).parent / "extract_data_lineage.py"),
+            "--events-file", str(events3),
+            "--output", str(out3),
+            "--session-id", "s-mix",
+            "--repo-root", str(case3),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "2 observations (>=2 changed paths, incomplete)" in proc3.stdout, proc3.stdout

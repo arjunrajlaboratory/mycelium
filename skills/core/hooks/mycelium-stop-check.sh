@@ -335,12 +335,12 @@ sys.exit(1 if repo_opted_out(Path(sys.argv[2])) else 0)
 # of those points means a harmless duplicate or late delivery.
 if [[ -n "$HOST_SESSION_ID" ]]; then
   _STOP_OPS=(
-    prepare:read-only select:read-only require-marker
+    prepare:read-only+reason select:read-only require-marker
     lock:stop
-    prepare:write
-    prepare:read-only select:read-only require-marker
+    prepare:write+reason
+    prepare:read-only+reason select:read-only require-marker
     lock:session
-    prepare:read-only select:read-only require-marker
+    prepare:read-only+reason select:read-only require-marker
     marker owner
   )
   _STOP_LOCK_OP=4
@@ -349,9 +349,9 @@ if [[ -n "$HOST_SESSION_ID" ]]; then
   _STOP_READ_OP=13
 else
   _STOP_OPS=(
-    prepare:bootstrap select:read-only
+    prepare:bootstrap+reason select:read-only
     lock:stop
-    prepare:write
+    prepare:write+reason
     lock:session
     marker owner
   )
@@ -368,6 +368,8 @@ fi
 trap '${_MYCELIUM_NOTE_CACHE_LOCK:+mycelium_release_note_cache_lock}; mycelium_release_session_lock; mycelium_release_stop_lock; _mycelium_codex_active_recall_stop' EXIT
 if ! mycelium__state "$REPO_ROOT" "$INPUT" "${_STOP_OPS[@]}"; then
   _STOP_FAILED="$MYCELIUM__STATE_FAILED"
+  _STOP_UNSAFE="$MYCELIUM__STATE_UNSAFE"
+  _STOP_REASON="$MYCELIUM__STATE_REASON"
   mycelium__state_release_held
   if (( _STOP_FAILED == _STOP_LOCK_OP )); then
     # A concurrent owner may still fail or be interrupted, so accepting this
@@ -375,9 +377,12 @@ if ! mycelium__state "$REPO_ROOT" "$INPUT" "${_STOP_OPS[@]}"; then
     # to retry.
     mycelium_emit_stop_block \
       "STOP BLOCKED — the lifecycle transaction lock remained busy. Active state was preserved; wait for the other lifecycle hook to finish, then retry Stop."
-  elif (( _STOP_FAILED == _STOP_PREPARE_OP )); then
-    mycelium_emit_stop_block \
-      "STOP BLOCKED — shared lifecycle state preparation failed. Active state was preserved; repair the unsafe state and retry Stop."
+  elif (( _STOP_FAILED == _STOP_PREPARE_OP || _STOP_UNSAFE > 0 )); then
+    _STOP_UNSAFE_MSG="STOP BLOCKED — shared lifecycle state preparation failed. Active state was preserved; repair the unsafe state and retry Stop."
+    if [[ -n "$_STOP_REASON" ]]; then
+      _STOP_UNSAFE_MSG="STOP BLOCKED — shared lifecycle state preparation failed (${_STOP_REASON}). Active state was preserved; repair the unsafe state and retry Stop."
+    fi
+    mycelium_emit_stop_block "$_STOP_UNSAFE_MSG"
   elif (( _STOP_FAILED == _STOP_SESSION_LOCK_OP )); then
     mycelium_emit_stop_block \
       "STOP BLOCKED — the session event lock remained busy. Active state was preserved; wait for the in-flight hook to finish, then retry Stop."
@@ -1373,13 +1378,42 @@ if [[ "$ACTIVE_MARKER_VALID" == true ]]; then
     DURATION_MIN=0
     START_TS=""
 
+    # Strictly parse YYYY-MM-DDTHH:MM:SS±HHMM into a positive Unix epoch without
+    # spawning Python. BSD `date -j -f` normalizes impossible calendar dates
+    # (e.g. 2026-02-31 -> 2026-03-03) and accepts out-of-range offsets (+2500),
+    # so validate the offset with regex and require the UTC local-part to
+    # round-trip back to the exact input string (matching mycelium-health.sh).
+    _mycelium_parse_strict_iso_epoch() {
+      local stamp="$1"
+      [[ "$stamp" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-]([01][0-9]|2[0-3])[0-5][0-9]$ ]] || return 1
+      local local_part="${stamp:0:19}"
+      local sign="${stamp:19:1}"
+      local off_h="${stamp:20:2}"
+      local off_m="${stamp:22:2}"
+      local utc_local_ts="" roundtrip=""
+      if utc_local_ts=$(date -u -j -f "%Y-%m-%dT%H:%M:%S" "$local_part" +%s 2>/dev/null); then
+        roundtrip=$(date -u -r "$utc_local_ts" +%Y-%m-%dT%H:%M:%S 2>/dev/null) || roundtrip=""
+      elif utc_local_ts=$(date -u -d "${local_part}Z" +%s 2>/dev/null); then
+        roundtrip=$(date -u -d "@$utc_local_ts" +%Y-%m-%dT%H:%M:%S 2>/dev/null) || roundtrip=""
+      else
+        return 1
+      fi
+      [[ "$roundtrip" == "$local_part" ]] || return 1
+      local off_sec=$(( (10#$off_h * 60 + 10#$off_m) * 60 ))
+      local epoch=""
+      if [[ "$sign" == "+" ]]; then
+        epoch=$(( utc_local_ts - off_sec ))
+      else
+        epoch=$(( utc_local_ts + off_sec ))
+      fi
+      (( epoch > 0 )) || return 1
+      printf '%s\n' "$epoch"
+    }
+
     FM_STARTED=$({ grep -m1 '^started:' "$LOG_PATH" 2>/dev/null || true; } | sed 's/^started:[[:space:]]*//; s/[[:space:]]*$//')
     if [ -n "$FM_STARTED" ]; then
-      # Try BSD date (macOS) first, then GNU date (Linux). Frontmatter format
-      # is e.g. 2026-04-26T06:43:53-0400.
-      START_TS=$(date -j -f "%Y-%m-%dT%H:%M:%S%z" "$FM_STARTED" +%s 2>/dev/null \
-                 || date -d "$FM_STARTED" +%s 2>/dev/null \
-                 || echo "")
+      # Frontmatter format is e.g. 2026-04-26T06:43:53-0400.
+      START_TS=$(_mycelium_parse_strict_iso_epoch "$FM_STARTED" || echo "")
     fi
     if [ -z "$START_TS" ] && [ -f "$START_FILE" ]; then
       START_TS=$(cat "$START_FILE" 2>/dev/null || echo "")
@@ -1698,12 +1732,10 @@ print(value if isinstance(value, str) and "\n" not in value else "unknown")
         if [ "$_PINNED_LINES" = 2 ]; then
           _PINNED_ENDED=$(sed -n '1p' "$HANDOFF_PENDING_FILE" 2>/dev/null || true)
           _PINNED_SHORT=$(sed -n '2p' "$HANDOFF_PENDING_FILE" 2>/dev/null || true)
-          if [[ "$_PINNED_ENDED" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-][0-9]{4}$ \
+          if [[ "$_PINNED_ENDED" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-]([01][0-9]|2[0-3])[0-5][0-9]$ \
             && "$_PINNED_SHORT" =~ ^[0-9]{2}:[0-9]{2}$ \
             && "$_PINNED_SHORT" == "${_PINNED_ENDED:11:5}" ]]; then
-            _PINNED_TS=$(date -j -f "%Y-%m-%dT%H:%M:%S%z" "$_PINNED_ENDED" +%s 2>/dev/null \
-                         || date -d "$_PINNED_ENDED" +%s 2>/dev/null \
-                         || echo "")
+            _PINNED_TS=$(_mycelium_parse_strict_iso_epoch "$_PINNED_ENDED" || echo "")
             if [ -n "$_PINNED_TS" ] && [ "$_PINNED_TS" -gt 0 ] 2>/dev/null; then
               NOW_TS="$_PINNED_TS"
               NOW_ENDED="$_PINNED_ENDED"
