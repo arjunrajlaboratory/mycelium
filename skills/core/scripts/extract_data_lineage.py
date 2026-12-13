@@ -841,7 +841,7 @@ def _stand_in_claim(path: Path) -> str | None:
     try:
         if not stat_module.S_ISREG(os.fstat(fd).st_mode):
             return None
-        data = json.loads(os.read(fd, 4096) or b"{}")
+        data = json.loads(os.read(fd, 65536) or b"{}")
     except (OSError, ValueError):
         return None
     finally:
@@ -854,13 +854,31 @@ def claim_stand_ins(paths: list[Path], session_id: str) -> None:
     """Mark stand-ins as listed by this manifest (atomic, never through a
     symlink); a later transaction then skips them."""
     import os
+    import stat as stat_module
     import tempfile
 
     for path in paths:
         try:
             if path.is_symlink() or not path.is_file():
                 continue
-            data = {"call": path.name[: -len(".unresolved")], "claimed_by": session_id}
+            existing: dict[str, Any] = {}
+            try:
+                rfd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                try:
+                    if stat_module.S_ISREG(os.fstat(rfd).st_mode):
+                        loaded = json.loads(os.read(rfd, 65536) or b"{}")
+                        if isinstance(loaded, dict):
+                            existing = loaded
+                finally:
+                    os.close(rfd)
+            except (OSError, ValueError):
+                existing = {}
+            call_name = (
+                existing["call"]
+                if isinstance(existing.get("call"), str) and existing["call"]
+                else path.name[: -len(".unresolved")]
+            )
+            data = {**existing, "call": call_name, "claimed_by": session_id}
             fd, temp = tempfile.mkstemp(prefix=".unresolved.", dir=path.parent)
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as handle:

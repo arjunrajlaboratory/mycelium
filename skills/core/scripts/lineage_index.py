@@ -1764,6 +1764,10 @@ def _before(a: dict[str, Any] | None, b: dict[str, Any] | None) -> bool | None:
     return None
 
 
+def _is_confirmed_expire_reason(value: Any) -> bool:
+    return isinstance(value, str) and value in io_observer.CONFIRMED_EXPIRE_REASONS
+
+
 def _ended_before(gap: dict[str, Any] | None, write: dict[str, Any] | None) -> bool:
     """Whether a gap's call provably ended before a write's call started.
     Unlike write order, an expiry bound counts here: the journal closes an
@@ -2265,7 +2269,7 @@ class Index:
             now = self.journal_now.get(io_observer.interval_key(
                 host, str(record.get("host_session_id") or ""), call))
             bound = dict(now or journal or {})
-            if bound.get("expired") and bound.get("end_reason") != "turn-ended":
+            if bound.get("expired") and not _is_confirmed_expire_reason(bound.get("end_reason")):
                 # The journal's timeout is not evidence the job stopped.
                 bound["post_seq"] = None
             end = self.background_ends.get(key)
@@ -2420,7 +2424,7 @@ class Index:
                 continue  # the host refused it before it ran: it changed nothing
             if (isinstance(post, int) and post < start
                     and not (interval.get("expired")
-                             and interval.get("end_reason") != "turn-ended")):
+                             and not _is_confirmed_expire_reason(interval.get("end_reason")))):
                 continue  # ended before this write began (an age expiry is no end)
             observed = self.observations.get(call)
             if observed is None:
@@ -2500,7 +2504,7 @@ class Index:
         if status == "background" or interval.get("background"):
             bound = interval.get("post_seq")
             if bound is None or (interval.get("expired")
-                                 and interval.get("end_reason") != "turn-ended"):
+                                 and not _is_confirmed_expire_reason(interval.get("end_reason"))):
                 return "background-running"
             # Ended, but what it did between launch and end was not seen.
             return "background-unobserved"
