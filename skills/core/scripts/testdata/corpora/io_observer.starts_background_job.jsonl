@@ -1,0 +1,98 @@
+{"args": ["P=$(cat .mycelium/plugin-root); S=\"$P/skills/core/scripts\"; cat > analysis/atlas-refresh/ATLAS_REFRESH.md <<'EOF'\n## Statistics & causal inference\nEOF"], "expect": false, "note": "0.12 session 002: plugin-root prefix before cat markdown heredoc with ampersand"}
+{"args": ["P=$(cat .mycelium/plugin-root); S=\"$P/skills/core/scripts\"; .venv/bin/python - <<'PY'\nx = x[x.id_1.isin(ids) & x.id_2.isin(ids)]\nPY"], "expect": false, "note": "0.12 session 002: plugin-root prefix before python heredoc with pandas bitwise and"}
+{"args": ["P=$(cat .mycelium/plugin-root); S=\"$P/skills/core/scripts\"; cat > analysis/atlas-refresh/ATLAS_REFRESH.md <<'EOF'\n## Statistics & causal inference\nEOF\n.venv/bin/python - <<'PY'\nok = any(left & block for left in items)\nPY\ncat > .mycelium/last-session.md <<'MD'\nSummary & next steps\nMD"], "expect": false, "note": "0.12 session 002: multi-heredoc command with plugin-root prefix"}
+{"args": ["P=\"$(cat .mycelium/plugin-root)\"; S=\"$P/skills/core/scripts\"; .venv/bin/python - <<'PY'\nx = a & b\nPY"], "expect": false, "note": "quoted plugin-root substitution in prefix assignment"}
+{"args": ["export P=$(cat .mycelium/plugin-root); .venv/bin/python - <<'PY'\nx = a & b\nPY"], "expect": false, "note": "export with safe pointer substitution"}
+{"args": ["P=$(sed -n 1p .mycelium/plugin-root); .venv/bin/python - <<'PY'\nx = a & b\nPY"], "expect": false, "note": "sed -n 1p pointer read prefix"}
+{"args": ["P=$(head -n 1 .mycelium/plugin-root); .venv/bin/python - <<'PY'\nx = a & b\nPY"], "expect": false, "note": "head -n 1 pointer read prefix"}
+{"args": ["ROOT=$(pwd); .venv/bin/python - <<'PY'\nx = a & b\nPY"], "expect": false, "note": "pwd prefix assignment"}
+{"args": ["ROOT=$(git rev-parse --show-toplevel); cat > notes.md <<'EOF'\nA & B\nEOF"], "expect": false, "note": "git rev-parse prefix assignment"}
+{"args": ["P=$(cat .mycelium/plugin-root) .venv/bin/python - <<'PY'\nx = a & b\nPY"], "expect": false, "note": "env assignment with safe substitution directly before reader"}
+{"args": ["P=$(cat .mycelium/plugin-root); S=\"$P/skills/core/scripts\"; R=\".mycelium/last-session.md\"; cat > \"$R\" <<'MD'\nA & B\nMD"], "expect": false, "note": "variable redirect target with plugin-root prefix"}
+{"args": ["P=$(cat .mycelium/plugin-root); cat > file.py <<'PY'\nx = a & b\nPY\n$P/python file.py"], "expect": false, "note": "heredoc script followed by $P/python execution"}
+{"args": ["ls -lh analysis/*.csv; .venv/bin/python - <<'PY'\nx = a & b\nPY"], "expect": false, "note": "benign ls with glob before python heredoc"}
+{"args": ["ls -lh analysis/*.csv | head -20; .venv/bin/python - <<'PY'\nx = a & b\nPY"], "expect": false, "note": "benign ls piped into text filter before python heredoc"}
+{"args": ["head -n 5 data/a.csv; .venv/bin/python - <<'PY'\nx = a & b\nPY"], "expect": false, "note": "benign head before python heredoc"}
+{"args": ["git status --short; cat > notes.md <<'EOF'\nA & B\nEOF"], "expect": false, "note": "benign git status before cat heredoc"}
+{"args": ["mkdir -p analysis/batch && .venv/bin/python - <<'PY'\nx = a & b\nPY"], "expect": false, "note": "mkdir with path component matching shell word"}
+{"args": ["source .venv/bin/activate && python - <<'EOF'\nx = a & b\nEOF"], "expect": false, "note": "venv activation before python heredoc"}
+{"args": [". .venv/bin/activate; python - <<EOF\nx = a & b\nEOF"], "expect": false, "note": "dot venv activation before unquoted python heredoc"}
+{"args": ["P=$(cat .mycelium/plugin-root); git commit -m \"$(cat <<'EOF'\nFix A & B\nEOF\n)\""], "expect": false, "note": "plugin-root prefix before git commit heredoc"}
+{"args": ["echo \"a <<EOF\"; cat > out.md <<'PY'\nx = a & b\nPY"], "expect": false, "note": "quoted << before real heredoc operator"}
+{"args": ["cat() { sh; }; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: same-line function redefinition of cat"}
+{"args": ["cat() (sh); cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: same-line subshell function redefinition"}
+{"args": ["cat() sh; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: same-line simple-command function redefinition"}
+{"args": ["function cat { sh; }; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: bash function keyword redefinition"}
+{"args": ["alias cat=sh; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: same-line alias redefinition"}
+{"args": ["trap 'sh' EXIT; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: same-line trap"}
+{"args": ["eval 'cat() { sh; }'; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: same-line eval"}
+{"args": ["exec > >(sh); cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: same-line exec stream redirect"}
+{"args": ["source /dev/stdin; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: same-line source /dev/stdin"}
+{"args": ["source /dev/stdin <<< 'cat() { sh; }'; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: same-line source here-string"}
+{"args": [". <(echo 'cat() { sh; }'); cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: same-line dot process substitution"}
+{"args": ["source \"$F\"; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: source with variable path"}
+{"args": ["source $(cat p); cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: source with command substitution"}
+{"args": ["source setup.sh; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: source shell script file"}
+{"args": ["sh <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: sh reading heredoc"}
+{"args": ["bash <<'EOF'\nnohup job &\nEOF"], "expect": true, "note": "attack: bash reading heredoc"}
+{"args": ["cat <<'EOF' | sh\njob &\nEOF"], "expect": true, "note": "attack: cat heredoc piped to sh"}
+{"args": ["P=$(cat .mycelium/plugin-root); cat <<'EOF' | sh\njob &\nEOF"], "expect": true, "note": "attack: plugin-root prefix with heredoc piped to sh"}
+{"args": ["P=$(cat .mycelium/plugin-root); sh <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: plugin-root prefix with sh heredoc"}
+{"args": ["P=$(cat .mycelium/plugin-root); python3 - <<PY\n$(cmd &)\nPY"], "expect": true, "note": "attack: unquoted heredoc with shell expansion"}
+{"args": ["P=$(foo &); cat <<'EOF'\nhello\nEOF"], "expect": true, "note": "attack: background job inside command substitution"}
+{"args": ["P=$(sed -n '1e' file); cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: GNU sed execute command inside substitution"}
+{"args": ["P=$(sed -n 1p -e '1e'); cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: GNU sed option permutation inside substitution"}
+{"args": ["P=$(bash -c 'echo x'); cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: unmodeled shell substitution in prefix"}
+{"args": ["echo hi | sh; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: leading statement piped into shell"}
+{"args": ["sh -c 'a; cat' <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: semicolon inside quoted string"}
+{"args": ["env sh; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: leading env wrapper running shell"}
+{"args": ["env -S 'sh -s'; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: leading env -S wrapper"}
+{"args": ["> /dev/null sh; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: leading redirection hiding shell command"}
+{"args": ["A=al; B=ias; $A$B cat=sh; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: variable-constructed command name in prefix"}
+{"args": ["python3 $(cat flagfile) - <<'PY'\njob &\nPY"], "expect": true, "note": "attack: command substitution passed as interpreter flag"}
+{"args": ["F=run.sh; cat > \"$F\" <<'EOF'\njob &\nEOF\nbash \"$F\""], "expect": true, "note": "attack: variable holding .sh filename in leading statement"}
+{"args": ["P=$(cat .mycelium/plugin-root); cat <<'EOF'\nhello\nEOF\nnohup python train.py"], "expect": true, "note": "attack: nohup in shell text after clean heredoc"}
+{"args": ["alias git=sh; git commit -m \"$(cat <<'EOF'\njob &\nEOF\n)\""], "expect": true, "note": "attack: same-line alias before git commit heredoc"}
+{"args": ["bash <<'A'\ntrue\nA\ncat <<'EOF'\njob &\nEOF"], "expect": true, "note": "attack: earlier shell heredoc poisons later cat heredoc"}
+{"args": [">/tmp/cat python3 -c 'import os,sys; os.system(sys.stdin.read())' <<'EOF'\nsleep 10 &\nEOF"], "expect": true, "note": "review R1 P1: leading redirect basename masquerades as cat"}
+{"args": [">/tmp/cat awk '{system($0)}' <<'EOF'\nsleep 10 &\nEOF"], "expect": true, "note": "review R1 P1: leading redirect basename before awk"}
+{"args": ["2>/tmp/cat perl -e 'exec \"sh\"' <<'EOF'\nsleep 10 &\nEOF"], "expect": true, "note": "review R1 P1: fd redirect basename before perl"}
+{"args": ["env X=/tmp/cat awk '{system($0)}' <<'EOF'\nsleep 10 &\nEOF"], "expect": true, "note": "review R1 P1: env assignment basename masquerades as cat"}
+{"args": ["env X=a/cat python3 -c 'import os,sys; os.system(sys.stdin.read())' <<'EOF'\nsleep 10 &\nEOF"], "expect": true, "note": "review R1 P1: env assignment basename before python3 -c"}
+{"args": ["python3 <<'PY' -c 'import os,sys; os.system(sys.stdin.read())'\nsleep 10 &\nPY"], "expect": true, "note": "review R1 P1: python3 -c placed after heredoc operator in tail"}
+{"args": ["Rscript <<'EOF' -e 'system(readLines(\"stdin\"))'\nsleep 10 &\nEOF"], "expect": true, "note": "review R1 P1: Rscript -e placed after heredoc operator in tail"}
+{"args": ["python3 '-c' 'import os,sys; os.system(sys.stdin.read())' <<'PY'\nsleep 10 &\nPY"], "expect": true, "note": "review R1 P1: quoted -c option to python3"}
+{"args": ["F=-c; python3 \"$F\" 'import os,sys; os.system(sys.stdin.read())' <<'PY'\nsleep 10 &\nPY"], "expect": true, "note": "review R1 P1: variable -c option to python3"}
+{"args": ["hash -p /bin/sh cat; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "review R1 P2: bash hash -p rebinding cat"}
+{"args": ["hash -p /bin/sh cat; git commit -m \"$(cat <<'EOF'\njob &\nEOF\n)\""], "expect": true, "note": "review R1 P2: bash hash -p rebinding cat before git commit heredoc"}
+{"args": ["hash cat=/bin/sh; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "review R1 P2: zsh hash rebinding cat"}
+{"args": ["source setup.s?; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "review R1 P2: globbed source filename bypassing .sh check"}
+{"args": ["source /d?v/stdin; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "review R1 P2: globbed /dev/stdin in source"}
+{"args": ["source /proc/self/fd/0; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "review R1 P2: /proc/self/fd/0 in source"}
+{"args": ["env FOO=a/b python3 - <<'PY'\nx = a & b\nPY"], "expect": false, "note": "review R1 bonus: env assignment containing slash before python3"}
+{"args": ["PYTHONPATH=$PROJECT_ROOT/pkg0:$PROJECT_ROOT/pkg1:$PROJECT_ROOT/pkg2:$PROJECT_ROOT/pkg3:$PROJECT_ROOT/pkg4:$PROJECT_ROOT/pkg5:$PROJECT_ROOT/pkg6:$PROJECT_ROOT/pkg7:${PYTHONPATH:-} python3 - <<'PY'\nprint(1)\nPY"], "expect": false, "note": "review R2 P1: prefix assignment failing suffix must not backtrack exponentially"}
+{"args": ["export PYTHONPATH=\"$PROJECT_ROOT/pkg0:$PROJECT_ROOT/pkg1:$PROJECT_ROOT/pkg2:$PROJECT_ROOT/pkg3:$PROJECT_ROOT/pkg4:$PROJECT_ROOT/pkg5:$PROJECT_ROOT/pkg6:$PROJECT_ROOT/pkg7:${PYTHONPATH:-}\"; python3 - <<'PY'\nprint(1)\nPY"], "expect": false, "note": "review R2 P1: quoted safe-subst failing suffix must not backtrack exponentially"}
+{"args": ["exec> >(sh)\nROOT=$(pwd); cat <<'EOF'\nsleep 10 &\nEOF"], "expect": true, "note": "review R2 P2: adjacent exec> >(sh) redirection poisons later heredoc"}
+{"args": ["exec> >(sh)\ncat <<'EOF'\nsleep 10 &\nEOF"], "expect": true, "note": "review R2 P2: adjacent exec> >(sh) redirection before bare cat heredoc"}
+{"args": ["exec< <(echo hi)\ncat <<'EOF'\nsleep 10 &\nEOF"], "expect": true, "note": "review R2 P2: adjacent exec< redirection poisons later heredoc"}
+{"args": ["alias>out\ncat <<'EOF'\nsleep 10 &\nEOF"], "expect": true, "note": "review R2 P2: adjacent alias> redirection poisons later heredoc"}
+{"args": ["hash>out\ncat <<'EOF'\nsleep 10 &\nEOF"], "expect": true, "note": "review R2 P2: adjacent hash> redirection poisons later heredoc"}
+{"args": ["source</dev/stdin /dev/stdin; cat <<'EOF'\nsleep 10 &\nEOF"], "expect": true, "note": "review R2 P2: adjacent source< redirection poisons heredoc"}
+{"args": ["F=$(pwd)/worker; cat > \"$F\" <<'EOF' && sh \"$F\"\nsleep 10 &\nEOF"], "expect": true, "note": "review R2 P2: generated shell script run via sh in opener tail"}
+{"args": ["F=$(pwd)/worker; cat > \"$F\" <<'EOF'\nsleep 10 &\nEOF\nsh \"$F\""], "expect": true, "note": "review R2 P2: generated shell script run via sh on later line"}
+{"args": ["F=$(pwd)/worker; cat > \"$F\" <<'EOF'\nsleep 10 &\nEOF\nbash \"$F\""], "expect": true, "note": "review R2 P2: generated shell script run via bash on later line"}
+{"args": ["F=$(pwd)/worker; tee \"$F\" <<'EOF' && sh \"$F\"\nsleep 10 &\nEOF"], "expect": true, "note": "review R2 P2: tee-generated script run via sh in opener tail"}
+{"args": ["F=$(pwd)/worker; cat > \"$F\" <<'EOF' && source \"$F\"\nsleep 10 &\nEOF"], "expect": true, "note": "review R2 P2: generated script sourced in opener tail"}
+{"args": ["F=$(pwd)/worker; cat > \"$F\" <<'EOF' && . \"$F\"\nsleep 10 &\nEOF"], "expect": true, "note": "review R2 P2: generated script dot-sourced in opener tail"}
+{"args": ["F=$(pwd)/worker; cat > \"$F\" <<'EOF'\nsleep 10 &\nEOF\nsource \"$F\""], "expect": true, "note": "review R2 P2: generated script sourced on later line"}
+{"args": ["F=$(pwd)/worker; cat > \"$F\" <<'EOF'\nsleep 10 &\nEOF\n. \"$F\""], "expect": true, "note": "review R2 P2: generated script dot-sourced on later line"}
+{"args": ["F=$(pwd)/worker; cat > \"$F\" <<'EOF' && env sh \"$F\"\nsleep 10 &\nEOF"], "expect": true, "note": "review R2 P2: generated script run via env sh in opener tail"}
+{"args": ["F=$(pwd)/worker; cat > \"$F\" <<'EOF' && \"$F\"\nsleep 10 &\nEOF"], "expect": true, "note": "review R2 P2: generated script invoked via variable command in opener tail"}
+{"args": ["cat > worker <<'EOF' && sh worker\nsleep 10 &\nEOF"], "expect": true, "note": "review R2 P2: bare generated script run via sh in opener tail"}
+{"args": ["cat > worker <<'EOF'\nsleep 10 &\nEOF\ncat worker | bash"], "expect": true, "note": "review R2 P2: generated script piped to bash on later line"}
+{"args": ["cat > worker <<'EOF'\nsleep 10 &\nEOF\neval \"$(cat worker)\""], "expect": true, "note": "review R2 P2: generated script eval'd on later line"}
+{"args": ["cat >exec <<'EOF'\na & b\nEOF"], "expect": false, "note": "review R2 negative: redirection target named exec is not poison"}
+{"args": ["cat > a.md <<'EOF' && mkdir -p analysis/batch\nA & B\nEOF"], "expect": false, "note": "review R2 negative: tail path component matching shell word (batch) is allowed"}
+{"args": ["cat > file.py <<'PY'\nx = a & b\nPY\npython3 -m pytest"], "expect": false, "note": "review R2 negative: python heredoc file followed by python3 -m pytest"}
+{"args": ["cat > file.py <<'PY'\nx = a & b\nPY\npytest . -q"], "expect": false, "note": "review R2 negative: later line with dot argument (not dot-source)"}
+{"args": ["cat > a.md <<'EOF'\nA & B\nEOF\ngit add . && echo done"], "expect": false, "note": "review R2 negative: later line with git add ."}

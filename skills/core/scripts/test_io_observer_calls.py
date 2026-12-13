@@ -631,6 +631,80 @@ def test_background_detector_reads_shell_text_around_heredocs(command: str) -> N
         "sh -cx 'nohup job'",
         "zsh -fc 'job &'",
         "bash -xce 'sleep 1 >/dev/null &'",
+        # Leading-statement adversarial controls on the same opener line.
+        "cat() { sh; }; cat <<'EOF'\njob &\nEOF",
+        "cat() (sh); cat <<'EOF'\njob &\nEOF",
+        "cat() sh; cat <<'EOF'\njob &\nEOF",
+        "function cat { sh; }; cat <<'EOF'\njob &\nEOF",
+        "alias cat=sh; cat <<'EOF'\njob &\nEOF",
+        "trap 'sh' EXIT; cat <<'EOF'\njob &\nEOF",
+        "eval 'cat() { sh; }'; cat <<'EOF'\njob &\nEOF",
+        "exec > >(sh); cat <<'EOF'\njob &\nEOF",
+        "source /dev/stdin; cat <<'EOF'\njob &\nEOF",
+        "source /dev/stdin <<< 'cat() { sh; }'; cat <<'EOF'\njob &\nEOF",
+        ". <(echo 'cat() { sh; }'); cat <<'EOF'\njob &\nEOF",
+        'source "$F"; cat <<\'EOF\'\njob &\nEOF',
+        "source $(cat p); cat <<'EOF'\njob &\nEOF",
+        "source setup.sh; cat <<'EOF'\njob &\nEOF",
+        "P=$(foo &); cat <<'EOF'\nhello\nEOF",
+        "P=$(cat .mycelium/plugin-root &); cat <<'EOF'\nhello\nEOF",
+        "P=$(cat .mycelium/plugin-root); sh <<'EOF'\njob &\nEOF",
+        "P=$(cat .mycelium/plugin-root); cat <<'EOF' | sh\njob &\nEOF",
+        "P=$(cat .mycelium/plugin-root); python3 - <<PY\n$(cmd &)\nPY",
+        "P=$(sed -n '1e' file); cat <<'EOF'\njob &\nEOF",
+        "P=$(sed -n 1p -e '1e'); cat <<'EOF'\njob &\nEOF",
+        "P=$(bash -c 'echo x'); cat <<'EOF'\njob &\nEOF",
+        "P=$(unknown_cmd); cat <<'EOF'\njob &\nEOF",
+        "echo hi | sh; cat <<'EOF'\njob &\nEOF",
+        "sh -c 'a; cat' <<'EOF'\njob &\nEOF",
+        "env sh; cat <<'EOF'\njob &\nEOF",
+        "env -S 'sh -s'; cat <<'EOF'\njob &\nEOF",
+        "> /dev/null sh; cat <<'EOF'\njob &\nEOF",
+        'A=al; B=ias; $A$B cat=sh; cat <<\'EOF\'\njob &\nEOF',
+        "python3 $(cat flagfile) - <<'PY'\njob &\nPY",
+        "F=run.sh; cat > \"$F\" <<'EOF'\njob &\nEOF\nbash \"$F\"",
+        "P=$(cat .mycelium/plugin-root); cat <<'EOF'\nhello\nEOF\nnohup python train.py",
+        'alias git=sh; git commit -m "$(cat <<\'EOF\'\njob &\nEOF\n)"',
+        # Adversarial self-review round 1: leading redirections, env assignments,
+        # post-heredoc/quoted interpreter options, hash rebinding, globbed/proc source.
+        ">/tmp/cat python3 -c 'import os,sys; os.system(sys.stdin.read())' <<'EOF'\nsleep 10 &\nEOF",
+        ">/tmp/cat awk '{system($0)}' <<'EOF'\nsleep 10 &\nEOF",
+        "2>/tmp/cat perl -e 'exec \"sh\"' <<'EOF'\nsleep 10 &\nEOF",
+        "env X=/tmp/cat awk '{system($0)}' <<'EOF'\nsleep 10 &\nEOF",
+        "env X=a/cat python3 -c 'import os,sys; os.system(sys.stdin.read())' <<'EOF'\nsleep 10 &\nEOF",
+        "python3 <<'PY' -c 'import os,sys; os.system(sys.stdin.read())'\nsleep 10 &\nPY",
+        "Rscript <<'EOF' -e 'system(readLines(\"stdin\"))'\nsleep 10 &\nEOF",
+        "python3 '-c' 'import os,sys; os.system(sys.stdin.read())' <<'PY'\nsleep 10 &\nPY",
+        'F=-c; python3 "$F" \'import os,sys; os.system(sys.stdin.read())\' <<\'PY\'\nsleep 10 &\nPY',
+        "hash -p /bin/sh cat; cat <<'EOF'\njob &\nEOF",
+        'hash -p /bin/sh cat; git commit -m "$(cat <<\'EOF\'\njob &\nEOF\n)"',
+        "hash cat=/bin/sh; cat <<'EOF'\njob &\nEOF",
+        "source setup.s?; cat <<'EOF'\njob &\nEOF",
+        "source /d?v/stdin; cat <<'EOF'\njob &\nEOF",
+        "source /proc/self/fd/0; cat <<'EOF'\njob &\nEOF",
+        # Codex review round 2: adjacent exec/poison redirections and generated
+        # shell scripts invoked in the tail or on a later line.
+        "exec> >(sh)\nROOT=$(pwd); cat <<'EOF'\nsleep 10 &\nEOF",
+        "exec> >(sh)\ncat <<'EOF'\nsleep 10 &\nEOF",
+        "exec> >(sh); cat <<'EOF'\nsleep 10 &\nEOF",
+        "exec< <(echo hi)\ncat <<'EOF'\nsleep 10 &\nEOF",
+        "alias>out\ncat <<'EOF'\nsleep 10 &\nEOF",
+        "hash>out\ncat <<'EOF'\nsleep 10 &\nEOF",
+        "source</dev/stdin /dev/stdin; cat <<'EOF'\nsleep 10 &\nEOF",
+        'F=$(pwd)/worker; cat > "$F" <<\'EOF\' && sh "$F"\nsleep 10 &\nEOF',
+        'F=$(pwd)/worker; cat > "$F" <<\'EOF\'; sh "$F"\nsleep 10 &\nEOF',
+        'F=$(pwd)/worker; cat > "$F" <<\'EOF\'\nsleep 10 &\nEOF\nsh "$F"',
+        'F=$(pwd)/worker; cat > "$F" <<\'EOF\'\nsleep 10 &\nEOF\nbash "$F"',
+        'F=$(pwd)/worker; tee "$F" <<\'EOF\' && sh "$F"\nsleep 10 &\nEOF',
+        'F=$(pwd)/worker; cat > "$F" <<\'EOF\' && source "$F"\nsleep 10 &\nEOF',
+        'F=$(pwd)/worker; cat > "$F" <<\'EOF\' && . "$F"\nsleep 10 &\nEOF',
+        'F=$(pwd)/worker; cat > "$F" <<\'EOF\'\nsleep 10 &\nEOF\nsource "$F"',
+        'F=$(pwd)/worker; cat > "$F" <<\'EOF\'\nsleep 10 &\nEOF\n. "$F"',
+        'F=$(pwd)/worker; cat > "$F" <<\'EOF\' && env sh "$F"\nsleep 10 &\nEOF',
+        'F=$(pwd)/worker; cat > "$F" <<\'EOF\' && "$F"\nsleep 10 &\nEOF',
+        "cat > worker <<'EOF' && sh worker\nsleep 10 &\nEOF",
+        "cat > worker <<'EOF'\nsleep 10 &\nEOF\ncat worker | bash",
+        'cat > worker <<\'EOF\'\nsleep 10 &\nEOF\neval "$(cat worker)"',
     ],
 )
 def test_background_detector_reads_what_the_shell_runs(command: str) -> None:
@@ -722,6 +796,71 @@ def test_background_detector_reads_what_the_shell_runs(command: str) -> None:
         "bash -x run.sh 'R & D'",
         "sh -e run.sh 'a & b'",
         "bash --rcfile x run.sh 'a & b'",
+        # Mycelium plugin-root helper pattern and benign leading statements.
+        (
+            "P=$(cat .mycelium/plugin-root); S=\"$P/skills/core/scripts\"; "
+            "cat > analysis/atlas-refresh/ATLAS_REFRESH.md <<'EOF'\n"
+            "## Statistics & causal inference\nEOF"
+        ),
+        (
+            "P=$(cat .mycelium/plugin-root); S=\"$P/skills/core/scripts\"; "
+            ".venv/bin/python - <<'PY'\n"
+            "x = x[x.id_1.isin(ids) & x.id_2.isin(ids)]\nPY"
+        ),
+        (
+            "P=\"$(cat .mycelium/plugin-root)\"; S=\"$P/skills/core/scripts\"; "
+            ".venv/bin/python - <<'PY'\nx = a & b\nPY"
+        ),
+        (
+            "export P=$(cat .mycelium/plugin-root); S=\"$P/skills/core/scripts\"; "
+            ".venv/bin/python - <<'PY'\nx = a & b\nPY"
+        ),
+        (
+            "P=$(sed -n 1p .mycelium/plugin-root); .venv/bin/python - <<'PY'\n"
+            "x = a & b\nPY"
+        ),
+        (
+            "P=$(head -n 1 .mycelium/plugin-root); .venv/bin/python - <<'PY'\n"
+            "x = a & b\nPY"
+        ),
+        "ROOT=$(pwd); .venv/bin/python - <<'PY'\nx = a & b\nPY",
+        "ROOT=$(git rev-parse --show-toplevel); cat > notes.md <<'EOF'\nA & B\nEOF",
+        "P=$(cat .mycelium/plugin-root) .venv/bin/python - <<'PY'\nx = a & b\nPY",
+        # Multi-heredoc command: a recognized first heredoc must not poison later ones.
+        (
+            "P=$(cat .mycelium/plugin-root); S=\"$P/skills/core/scripts\"; "
+            "cat > analysis/atlas-refresh/ATLAS_REFRESH.md <<'EOF'\n"
+            "## Statistics & causal inference\nEOF\n"
+            ".venv/bin/python - <<'PY'\n"
+            "ok = any(left & block for left in items)\nPY\n"
+            "cat > .mycelium/last-session.md <<'MD'\n"
+            "Summary & next steps\nMD"
+        ),
+        (
+            "P=$(cat .mycelium/plugin-root); S=\"$P/skills/core/scripts\"; "
+            "R=\".mycelium/last-session.md\"; cat > \"$R\" <<'MD'\nA & B\nMD"
+        ),
+        (
+            "P=$(cat .mycelium/plugin-root); cat > file.py <<'PY'\n"
+            "x = a & b\nPY\n$P/python file.py"
+        ),
+        "ls -lh analysis/*.csv; .venv/bin/python - <<'PY'\nx = a & b\nPY",
+        "ls -lh analysis/*.csv | head -20; .venv/bin/python - <<'PY'\nx = a & b\nPY",
+        "head -n 5 data/a.csv; .venv/bin/python - <<'PY'\nx = a & b\nPY",
+        "git status --short; cat > notes.md <<'EOF'\nA & B\nEOF",
+        "mkdir -p analysis/batch && .venv/bin/python - <<'PY'\nx = a & b\nPY",
+        (
+            "P=$(cat .mycelium/plugin-root); "
+            'git commit -m "$(cat <<\'EOF\'\nFix A & B\nEOF\n)"'
+        ),
+        'echo "a <<EOF"; cat > out.md <<\'PY\'\nx = a & b\nPY',
+        "env FOO=a/b python3 - <<'PY'\nx = a & b\nPY",
+        # Codex review round 2 paired negative controls.
+        "cat >exec <<'EOF'\na & b\nEOF",
+        "cat > a.md <<'EOF' && mkdir -p analysis/batch\nA & B\nEOF",
+        "cat > file.py <<'PY'\nx = a & b\nPY\npython3 -m pytest",
+        "cat > file.py <<'PY'\nx = a & b\nPY\npytest . -q",
+        "cat > a.md <<'EOF'\nA & B\nEOF\ngit add . && echo done",
     ],
 )
 def test_background_detector_skips_bodies_read_as_data(command: str) -> None:
@@ -733,7 +872,10 @@ def test_background_detector_skips_bodies_read_as_data(command: str) -> None:
     [" &", " 2>&1 &", " & > out", " &| tail", " || tail", " | tail ||", " | tail |",
      " | sh", " | tail | sed p", " &> >(sh)", " >& >(sh)", " | tee >(sh)", " |& bash",
      # A redirection operator that reaches no target word.
-     " &>", " 2>&", " >&; true"],
+     " &>", " 2>&", " >&; true",
+     # Tail statements invoking a shell, source, variable command, or eval.
+     ' && sh "$F"', " ; bash worker", ' && source "$F"', ' && . "$F"',
+     ' && env sh "$F"', ' && "$F"', " && eval x"],
 )
 def test_plain_tail_refuses_jobs_and_shells(tail: str) -> None:
     # The opener line's own `&` is also caught by the shell-text scan; the
@@ -764,9 +906,60 @@ def test_background_detector_cost_is_linear_in_a_long_heredoc() -> None:
     # A long option cluster for a shell.
     assert not io.starts_background_job("bash -" + "x" * 100_000 + " run.sh 'a & b'")
     assert not io.starts_background_job("bash -" + "c" * 50_000 + "x" * 50_000 + "!")
+    # Long leading statements and prefix assignments before a heredoc.
+    assert not io.starts_background_job("P=$(cat .mycelium/plugin-root); " * 1_000 + "cat <<'EOF'\na & b\nEOF")
+    assert not io.starts_background_job("A=1 " * 10_000 + "python3 - <<'PY'\nx = a & b\nPY")
+    assert not io.starts_background_job("A=1 " * 20_000 + "; cat <<'EOF'\nx & y\nEOF")
+    assert not io.starts_background_job("env " * 20_000 + "echo hi; cat <<'EOF'\nx & y\nEOF")
+    assert not io.starts_background_job("env " + "A=1 " * 20_000 + "cat <<'EOF'\nx & y\nEOF")
+    assert not io.starts_background_job("echo " + ". " * 10_000 + "; cat <<'EOF'\nx & y\nEOF")
+    assert not io.starts_background_job("source " * 10_000 + "a; cat <<'EOF'\nx & y\nEOF")
     # About 1 s on a laptop; GitHub's Linux runner is about three times slower.
     # The bound catches a quadratic blow-up, not ordinary machine speed.
     assert time.process_time() - start < 8.0
+
+
+def test_background_detector_no_redos_on_failing_suffix() -> None:
+    """Failing suffixes after repeated variable/substitution segments must run
+    in linear time (no exponential regex backtracking in prefix assignments,
+    safe-subst words, or simple words)."""
+    import time
+
+    for entries in (8, 60, 250):
+        prefix_cmd = (
+            "PYTHONPATH="
+            + ":".join(f"$PROJECT_ROOT/pkg{i}" for i in range(entries))
+            + ":${PYTHONPATH:-} python3 - <<'PY'\nprint(1)\nPY"
+        )
+        quoted_subst_cmd = (
+            'export PYTHONPATH="'
+            + ":".join(f"$PROJECT_ROOT/pkg{i}" for i in range(entries))
+            + ':${PYTHONPATH:-}"; python3 - <<\'PY\'\nprint(1)\nPY'
+        )
+        quoted_pwd_cmd = (
+            'export PYTHONPATH="'
+            + ":".join("$(pwd)/pkg" for _ in range(entries))
+            + ':${PYTHONPATH:-}"; python3 - <<\'PY\'\nprint(1)\nPY'
+        )
+        simple_word_cmd = (
+            'cat "'
+            + ":".join(f"$PROJECT_ROOT/pkg{i}" for i in range(entries))
+            + ':${PYTHONPATH:-}" <<\'EOF\'\nprint(1)\nEOF'
+        )
+        tail_word_cmd = (
+            'cat <<\'EOF\' "'
+            + ":".join(f"$PROJECT_ROOT/pkg{i}" for i in range(entries))
+            + ':${PYTHONPATH:-}"\nprint(1)\nEOF'
+        )
+        start = time.process_time()
+        assert not io.starts_background_job(prefix_cmd)
+        assert not io.starts_background_job(quoted_subst_cmd)
+        assert not io.starts_background_job(quoted_pwd_cmd)
+        assert not io.starts_background_job(simple_word_cmd)
+        assert not io.starts_background_job(tail_word_cmd)
+        # Strictly linear: even 250 entries across all five inputs completes
+        # in a few milliseconds; 0.25s leaves ample headroom on slow runners.
+        assert time.process_time() - start < 0.25
 
 
 def test_background_detector_cost_grows_linearly_with_openers() -> None:
