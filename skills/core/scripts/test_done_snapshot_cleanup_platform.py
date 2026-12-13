@@ -542,3 +542,141 @@ def test_observer_failure_after_rename_still_cleans_done(tmp_path: Path) -> None
     assert res.returncode == 0, res.stderr
     assert not snap.exists()
     assert not done.exists()
+
+
+def test_sigterm_during_cleanup_does_not_strand_session_lock(tmp_path: Path) -> None:
+    """A SIGTERM arriving while fallback `.done` cleanup is running must not strand
+    the session lock (lock is released before cleanup and re-entrant signals are ignored)."""
+    repo = _init_repo(tmp_path)
+    sid, call_id = "s-term-cleanup", "c-term-cleanup"
+    _start_session(repo, sid)
+    snap, done = _pre_snapshot(repo, host="claude", sid=sid, call_id=call_id)
+    crashing = _write_crashing_helper(tmp_path, 70)
+
+    real_py3 = shutil.which("python3")
+    assert real_py3 is not None
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    cleanup_ready = tmp_path / "cleanup.ready"
+    wrapper = bin_dir / "python3"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "-I" ] && [ "$2" = "-c" ]; then\n'
+        f'  printf "ready\\n" > "{cleanup_ready}"\n'
+        "  sleep 1\n"
+        "fi\n"
+        f'exec "{real_py3}" "$@"\n',
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+
+    env = os.environ.copy()
+    env["MYCELIUM_HOOK_HOST"] = "claude"
+    env["MYCELIUM_DATA_HELPER"] = str(crashing)
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+
+    proc = subprocess.Popen(
+        ["/bin/bash", str(HOOKS_DIR / "mycelium-data-tracker.sh")],
+        cwd=repo,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        start_new_session=True,
+    )
+    lock_dir = repo / ".mycelium" / "run" / "claude" / sid / "mycelium-session.lock"
+    try:
+        assert proc.stdin is not None
+        proc.stdin.write(json.dumps(_bash_payload(repo, sid, call_id, "python3 analysis.py")))
+        proc.stdin.close()
+
+        deadline = time.monotonic() + 10.0
+        while not cleanup_ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert cleanup_ready.exists(), "fallback cleanup python3 -I never started"
+        # Session lock must ALREADY be released before fallback cleanup runs.
+        assert not lock_dir.exists(), "session lock was still held during fallback cleanup"
+
+        # Deliver SIGTERM to the bash hook process while cleanup is in flight.
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=10)
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=5)
+    assert not lock_dir.exists(), "session lock was stranded after SIGTERM during cleanup"
+    assert not snap.exists()
+    assert not done.exists()
+
+
+@pytest.mark.parametrize("case", ["empty_json", "stray_line", "hashed_call_empty_json"])
+def test_observer_malformed_or_multiline_output_after_rename_still_cleans_done(
+    tmp_path: Path, case: str
+) -> None:
+    """When io_observer post exits 0 after renaming .snap -> .done but prints `{}`
+    or extra lines before JSON, the extractor cannot unlink `.done`; the tracker must."""
+    repo = _init_repo(tmp_path / case)
+    sid = f"s-{case}"
+    call_id = "call:with:colons" if case == "hashed_call_empty_json" else f"c-{case}"
+    _start_session(repo, sid)
+    snap, done = _pre_snapshot(repo, host="claude", sid=sid, call_id=call_id)
+    state = repo / ".mycelium"
+
+    if case in ("empty_json", "hashed_call_empty_json"):
+        payload_print = "print('{}')\n"
+    else:
+        valid_summary = json.dumps(
+            {
+                "observation_id": f"claude:{call_id}",
+                "host_session_id": sid,
+                "status": "no-known-overlap",
+                "changed": False,
+                "pre_snapshot": str(done),
+                "state_dir": str(state),
+            }
+        )
+        payload_print = f"print('stray observer notice')\nprint({valid_summary!r})\n"
+
+    quirky_observer = tmp_path / f"observer_{case}.py"
+    quirky_observer.write_text(
+        "import os, sys\n"
+        f"os.replace({str(snap)!r}, {str(done)!r})\n"
+        f"{payload_print}"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+
+    res = _run_hook(
+        "mycelium-data-tracker.sh",
+        repo,
+        _bash_payload(repo, sid, call_id, "python3 analysis.py"),
+        extra_env={"MYCELIUM_IO_OBSERVER": str(quirky_observer)},
+    )
+    assert res.returncode == 0, res.stderr
+    assert not snap.exists()
+    assert not done.exists()
+
+
+def test_unowned_extractor_import_crash_exit_1_still_cleans_done(tmp_path: Path) -> None:
+    """If `$HELPER` fails at module import/startup during `--check-execution`, Python
+    exits 1 before `_main_guarded()` runs; the tracker must still clean up `.done`."""
+    repo = _init_repo(tmp_path)
+    sid, call_id = "s-import-crash", "c-import-crash"
+    snap, done = _pre_snapshot(repo, host="claude", sid=sid, call_id=call_id)
+
+    broken_helper = tmp_path / "broken_import_helper.py"
+    broken_helper.write_text(
+        "import nonexistent_mycelium_module_xyz\n",
+        encoding="utf-8",
+    )
+
+    res = _run_hook(
+        "mycelium-data-tracker.sh",
+        repo,
+        _bash_payload(repo, sid, call_id, "python3 analysis.py"),
+        extra_env={"MYCELIUM_DATA_HELPER": str(broken_helper)},
+    )
+    assert res.returncode == 0, res.stderr
+    assert not snap.exists()
+    assert not done.exists()

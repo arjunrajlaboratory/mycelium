@@ -54,6 +54,27 @@ OBS_SID=""
 OBS_CALL=""
 EXTRACTOR_ERR_TMP=""
 
+_mycelium_is_safe_io_component() {
+  local val="${1:-}"
+  [[ "$val" != "." && "$val" != ".." && "$val" =~ ^[A-Za-z0-9._-]{1,128}$ ]]
+}
+
+_mycelium_mark_done_consumed_if_gone() {
+  if (( OBS_POST_RAN != 1 )); then
+    return 0
+  fi
+  if _mycelium_is_safe_io_component "$OBS_HOST" \
+    && _mycelium_is_safe_io_component "$OBS_SID" \
+    && _mycelium_is_safe_io_component "$OBS_CALL" \
+    && [[ -n "$OBS_SHARED" ]]; then
+    if [[ ! -e "$OBS_SHARED/io/pre/$OBS_HOST/$OBS_SID/$OBS_CALL.done" ]]; then
+      OBS_DONE_CONSUMED=1
+    fi
+  elif (( OBS_POST_OK == 1 )); then
+    OBS_DONE_CONSUMED=1
+  fi
+}
+
 _mycelium_cleanup_retired_done_snapshot() {
   if (( OBS_POST_RAN != 1 || OBS_DONE_CONSUMED != 0 )); then
     return 0
@@ -62,8 +83,9 @@ _mycelium_cleanup_retired_done_snapshot() {
     return 0
   fi
   python3 -I -c '
-import contextlib, os, stat, sys
+import contextlib, os, signal, stat, sys
 from pathlib import Path
+signal.alarm(2)
 sys.path.insert(0, sys.argv[1])
 import io_observer
 state_dir = Path(sys.argv[2])
@@ -100,12 +122,16 @@ finally:
 }
 
 _mycelium_data_tracker_on_exit() {
+  # Ignore further signals while exiting so a late TERM/INT/HUP cannot interrupt
+  # lock release or re-enter cleanup, and release the session lock before
+  # spawning any fallback Python cleanup.
+  trap '' TERM INT HUP
   if [[ -n "${EXTRACTOR_ERR_TMP:-}" ]]; then
     rm -f -- "$EXTRACTOR_ERR_TMP" 2>/dev/null || true
     EXTRACTOR_ERR_TMP=""
   fi
-  _mycelium_cleanup_retired_done_snapshot || true
   mycelium_release_session_lock || true
+  _mycelium_cleanup_retired_done_snapshot || true
 }
 
 {
@@ -205,6 +231,11 @@ _mycelium_data_tracker_on_exit() {
     elif [[ -z "$OBS_SUMMARY" ]]; then
       OBS_SUMMARY='{"status": "unavailable", "reason": "observer-silent"}'
       OBS_POST_OK=0
+    elif [[ "$OBS_SUMMARY" == *$'\n'* ]] \
+      || [[ "$OBS_SUMMARY" != \{*\} ]] \
+      || [[ "$OBS_SUMMARY" != *'"pre_snapshot"'* ]] \
+      || [[ "$OBS_SUMMARY" != *'"state_dir"'* ]]; then
+      OBS_POST_OK=0
     fi
     OBSERVATION_FLAGS=(--observation-json "$OBS_SUMMARY")
   fi
@@ -270,7 +301,7 @@ _mycelium_data_tracker_on_exit() {
       ${EXIT_FLAGS[@]+"${EXIT_FLAGS[@]}"} \
       ${OBSERVATION_FLAGS[@]+"${OBSERVATION_FLAGS[@]}"} >/dev/null 2>&1 || CHECK_STATUS=$?
     if (( CHECK_STATUS == 1 )); then
-      if (( OBS_POST_OK == 1 )); then OBS_DONE_CONSUMED=1; fi
+      _mycelium_mark_done_consumed_if_gone
       exit 0
     elif (( CHECK_STATUS != 0 )); then
       mycelium_record_unowned_lineage_skip "$REPO_ROOT" "$INPUT" "$COMMAND" \
@@ -340,8 +371,8 @@ _mycelium_data_tracker_on_exit() {
     ${AGENT_FLAGS[@]+"${AGENT_FLAGS[@]}"} \
     ${EXIT_FLAGS[@]+"${EXIT_FLAGS[@]}"} \
     ${OBSERVATION_FLAGS[@]+"${OBSERVATION_FLAGS[@]}"} 2>"$EXTRACTOR_ERR") || EXTRACTOR_STATUS=$?
-  if (( EXTRACTOR_STATUS == 0 && OBS_POST_OK == 1 )); then
-    OBS_DONE_CONSUMED=1
+  if (( EXTRACTOR_STATUS == 0 )); then
+    _mycelium_mark_done_consumed_if_gone
   fi
   if [[ "$STRICT_CAPTURE" == "1" ]]; then
     EXTRACTOR_DIAG=$(tail -c 1500 "$EXTRACTOR_ERR" 2>/dev/null || true)

@@ -12831,8 +12831,10 @@ def main() -> int:
             "acknowledgement): no output is recorded as written."
         ),
     )
+    global _LAST_PARSED_OBSERVATION
     args = ap.parse_args()
     args.observation = _parse_observation(args.observation_json)
+    _LAST_PARSED_OBSERVATION = args.observation
     # Detection reads `$PY run.py` as the interpreter it was assigned; the
     # record keeps the command as written.
     args.recorded_bash_cmd = args.bash_cmd
@@ -13133,7 +13135,13 @@ def _discard_retired_snapshot_from_argv(argv: list[str] | None = None) -> bool:
     return _discard_retired_snapshot_path(obs.get("pre_snapshot"), obs.get("state_dir"))
 
 
+_OBS_UNSET: object = object()
+_LAST_PARSED_OBSERVATION: Any = _OBS_UNSET
+
+
 def _main_guarded() -> int:
+    global _LAST_PARSED_OBSERVATION
+    _LAST_PARSED_OBSERVATION = _OBS_UNSET
     try:
         return main()
     except Exception as exc:  # noqa: BLE001 - any crash must be reported, not read as "no"
@@ -13155,10 +13163,19 @@ def _main_guarded() -> int:
         except Exception:  # noqa: BLE001 - never let diagnostic formatting mask exit 70
             pass
         try:
-            _discard_retired_snapshot_from_argv()
+            if _LAST_PARSED_OBSERVATION is not _OBS_UNSET:
+                if isinstance(_LAST_PARSED_OBSERVATION, dict):
+                    _discard_retired_snapshot_path(
+                        _LAST_PARSED_OBSERVATION.get("pre_snapshot"),
+                        _LAST_PARSED_OBSERVATION.get("state_dir"),
+                    )
+            else:
+                _discard_retired_snapshot_from_argv()
         except Exception:  # noqa: BLE001 - never let snapshot cleanup mask exit 70
             pass
         return EXIT_INTERNAL_ERROR
+    finally:
+        _LAST_PARSED_OBSERVATION = _OBS_UNSET
 
 
 if __name__ == "__main__":

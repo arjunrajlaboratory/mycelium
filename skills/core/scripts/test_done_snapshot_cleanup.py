@@ -298,6 +298,44 @@ def test_main_guarded_handles_equals_form_and_ignores_spoofed_bash_cmd(
     assert not done.exists()
 
 
+def test_main_guarded_cleans_done_snapshot_with_abbreviated_obs_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Abbreviated `--obs` accepted by argparse must still clean up `.done` on crash."""
+    repo, state = _init_repo_with_analysis(tmp_path)
+    done = _make_done_snapshot(state, call_id="abbr1")
+    summary = json.dumps({"pre_snapshot": str(done), "state_dir": str(state)})
+
+    monkeypatch.setattr(
+        ev,
+        "_detect_scripts_with_cwd",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("abbreviated flag crash")),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "extract_data_lineage_event.py",
+            "--cwd",
+            str(repo),
+            "--ts",
+            "2026-12-13T00:00:00Z",
+            "--bash-cmd",
+            "python3 analysis.py",
+            "--repo-root",
+            str(repo),
+            "--obs",
+            summary,
+        ],
+    )
+
+    rc = ev._main_guarded()
+    err = capsys.readouterr().err
+    assert rc == ev.EXIT_INTERNAL_ERROR == 70
+    assert lr.EXTRACTOR_DIAG_PREFIX in err
+    assert not done.exists()
+
+
 def test_main_guarded_preserves_done_snapshot_on_check_execution_match(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
