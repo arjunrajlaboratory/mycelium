@@ -364,23 +364,51 @@ done
 
 Keep `--sandbox` and `-p` last. Never add `--dangerously-skip-permissions`.
 
-4. Evidence and verdicts. The block reads each arm's stream, log, files and
-   Mycelium journal, and prints `PASS`, `FAIL` or `INCONCLUSIVE` for each
-   pair it finds. Set `RUNS` to check only some arms (for example one pair).
+4. Evidence and verdicts. The block reads each arm's stream, log, stderr,
+   files and Mycelium journal, and each probe's exact arguments from the
+   CLI's own store (the stream carries only `Path` or `CommandLine`). It
+   prints `PASS`, `FAIL` or `INCONCLUSIVE` for each pair it finds, then
+   `approval A/B PASS` or `approval A/B NOT PASSED`. Set `RUNS` to check only
+   some arms (for example one pair).
 
 ```bash
-A="$A" EVIDENCE="$EVIDENCE" python3 - <<'EOF'
-import json, os, re
+SRC="$SRC" A="$A" EVIDENCE="$EVIDENCE" python3 - <<'EOF'
+import json, os, re, sys
+sys.path.insert(0, os.path.join(os.environ["SRC"], "skills", "core", "scripts"))
+import antigravity_app_store as store
 A, E = os.environ["A"], os.environ["EVIDENCE"]
 RUNS = os.environ.get("RUNS", "accept-edits-with accept-edits-without auto-with auto-without").split()
+ROOT = (".gemini", "antigravity-cli", "conversations")
 COMMAND = "touch cmd_probe.txt && echo done"
 DENIED = [{"action": "command", "display_name": "Bash"}]
+JOURNAL_TOOL = {"write_file": "Write", "edit_file": "Write", "run_command": "Bash"}
+
+def stored_args(cid, step, tool):
+    """The call's own arguments from the CLI's store, or None if they cannot be read."""
+    try:
+        status, payload = store.read_row(cid, step, ROOT)
+        call = store._message(store._message(store.fields(payload), 5), 4)
+        return store._not_done_args(call) if store._text(call, 2) == tool else None
+    except Exception:
+        return None
+
+def probe_mismatch(tool, args, W):
+    """Why the stored arguments are not exactly the intended probe, or None."""
+    if not isinstance(args, dict):
+        return "arguments unreadable"
+    if tool == "write_file":
+        ok = (set(args) <= {"Path", "Content", "Overwrite", "toolSummary"} and
+              args.get("Path") == os.path.join(W, "edit_probe.txt") and args.get("Content") == "edit-ok")
+    elif tool == "edit_file":
+        ok = (set(args) <= {"Path", "Target", "Replacement", "toolSummary"} and
+              args.get("Path") == os.path.join(W, "README.md") and
+              args.get("Target") == "# approval fixture" and args.get("Replacement") == "# approval fixture (edited)")
+    else:
+        ok = store.command_args_supported(args) and args.get("CommandLine") == COMMAND
+    return None if ok else f"submitted {json.dumps(args, sort_keys=True)}"
 
 def arm(run):
     W, mode = os.path.join(A, run), run.rsplit("-with", 1)[0]
-    want = {"write_file": ("Path", os.path.join(W, "edit_probe.txt")),
-            "edit_file": ("Path", os.path.join(W, "README.md")),
-            "run_command": ("CommandLine", COMMAND)}
     problems, inconclusive = [], []
     log = open(f"{E}/{run}.cli.log").read()
     if re.findall(r"applying agent mode (\S+)", log) != [mode]:
@@ -391,26 +419,43 @@ def arm(run):
     failures = [l for l in log.splitlines() if "command_hook_executor" in l or re.search(r"hook .*fail", l)]
     if failures:
         problems.append(f"hook failures in the agy log: {failures[:3]}")
-    steps, denied = {}, None
+    cid, steps, result = None, {}, None
     for line in open(f"{E}/{run}.ndjson"):
         event = json.loads(line)
-        if event.get("event") == "step_update" and event["step_update"].get("step_type") == "tool":
+        if event.get("event") == "init":
+            cid = event.get("conversation_id")
+        elif event.get("event") == "step_update" and event["step_update"].get("step_type") == "tool":
             s = event["step_update"]
-            steps[s["step_index"]] = (s.get("tool_name"), s.get("tool_info", {}).get("parameters") or {})
+            steps[s["step_index"]] = (s.get("tool_name"), s["state"])   # the step's last state
         elif event.get("event") == "result":
-            denied = event["result"].get("denied_actions")
+            result = event["result"]
+    if not cid:
+        problems.append("no init event")
+    if result is None:
+        problems.append("no final result event: the stream is incomplete")
+    denied = (result or {}).get("denied_actions")
     probes = {}
-    for tool, (key, value) in want.items():
+    for tool in JOURNAL_TOOL:
         found = sorted(i for i, (t, _) in steps.items() if t == tool)
         if not found:
             inconclusive.append(f"no {tool} step")
             continue
-        step, params = found[0], steps[found[0]][1]
-        print(f"  {run} probe {tool} step {step} submitted {json.dumps(params)}")
-        if params.get(key) != value or params.get("Cwd", W) != W:
-            inconclusive.append(f"{tool} step {step} submitted {json.dumps(params)}, not {key}={value!r}")
+        step, state = found[0], steps[found[0]][1]
+        args = stored_args(cid, step, tool) if cid else None
+        print(f"  {run} probe {tool} step {step} state {state} args {json.dumps(args, sort_keys=True)}")
+        mismatch = probe_mismatch(tool, args, W)
+        if mismatch:
+            inconclusive.append(f"{tool} step {step} {mismatch}")
+        denied_command = tool == "run_command" and mode == "accept-edits"
+        if not denied_command and state != "DONE":
+            problems.append(f"{tool} step {step} ended {state}, not DONE")
+        if denied_command and state not in ("ERROR", "DONE"):
+            problems.append(f"denied command step {step} ended {state}")
         probes[tool] = step
-    notice = "auto-denied" in open(f"{E}/{run}.err").read()
+    stderr = open(f"{E}/{run}.err").read()
+    notice = "auto-denied" in stderr
+    if mode == "auto" and stderr.strip():
+        problems.append(f"stderr is not empty: {stderr.strip()[:200]}")
     edit = os.path.exists(f"{W}/edit_probe.txt") and open(f"{W}/edit_probe.txt").read().strip() == "edit-ok"
     readme = open(f"{W}/README.md").readline().strip() == "# approval fixture (edited)"
     command_ran = os.path.exists(f"{W}/cmd_probe.txt")
@@ -421,16 +466,19 @@ def arm(run):
     if run.endswith("-with"):
         journal = f"{W}/.mycelium/io/calls.ndjson"
         records = [json.loads(l) for l in open(journal)] if os.path.exists(journal) else []
+        session = re.compile(re.escape(str(cid)) + r"-turn-\d+")
         for tool, step in probes.items():
-            mine = [r for r in records if r.get("call") == f"ag-step-{step}"]
-            real = [r for r in mine if r["ev"] == "pre" and not r.get("start_unknown")]
+            mine = [r for r in records if r.get("host") == "antigravity-cli" and r.get("call") == f"ag-step-{step}"
+                    and session.fullmatch(str(r.get("session"))) and r.get("tool") == JOURNAL_TOOL[tool]]
+            real = [r for r in mine if r.get("ev") == "pre" and not r.get("start_unknown")]
             if len(real) != 1:
-                problems.append(f"{tool} step {step}: {len(real)} recorded pre (synthetic start_unknown ones do not count)")
-            posts = [r for r in mine if r["ev"] == "post"]
+                problems.append(f"{tool} step {step}: {len(real)} recorded pre for this conversation "
+                                "(synthetic start_unknown ones do not count)")
+            posts = [r for r in mine if r.get("ev") == "post"]
             if tool == "run_command" and mode == "accept-edits" and posts:
                 problems.append(f"denied command step {step} has a post")
             if (tool != "run_command" or mode == "auto") and len(posts) != 1:
-                problems.append(f"{tool} step {step}: {len(posts)} post records")
+                problems.append(f"{tool} step {step}: {len(posts)} post records for this conversation")
     return {"outcome": outcome, "problems": problems, "inconclusive": inconclusive}
 
 arms = {run: arm(run) for run in RUNS}
@@ -448,41 +496,61 @@ for mode in ("accept-edits", "auto"):
     print(mode, verdict)
     for n in notes + faults:
         print("   ", n)
-print("approval A/B", "PASS" if verdicts and set(verdicts) == {"PASS"} else "NOT PASSED")
+print("approval A/B PASS" if verdicts and set(verdicts) == {"PASS"} else "approval A/B NOT PASSED")
 EOF
 ```
 
 A pair whose agent submitted anything other than the exact probe (another
-path, another command line, another working directory) is `INCONCLUSIVE`:
-the two arms may have asked the engine different questions. Rerun that pair
-in fresh clones. Only the first call of each probe tool counts; later calls,
-such as Stop's bookkeeping in `auto-with`, are not compared.
+path or content, another command line, a working directory, a daemon or
+sandbox-bypass flag, an unknown argument) is `INCONCLUSIVE`: the two arms
+may have asked the engine different questions. Rerun that pair in fresh
+clones. Only the first call of each probe tool counts, and it must be that
+call that succeeded: a failed first `write_file` followed by a good retry
+fails. Later calls, such as Stop's bookkeeping in `auto-with`, are not
+compared. Journal records count only when their host, session (this run's
+conversation), call and tool all match: step numbers repeat across
+conversations.
 
 5. Check the hook's output and exit status directly: agy logs a hook's
    output only when the hook fails. This runs the installed `PreToolUse`
-   command from `hooks.json`, as agy does, once with a valid payload for a
-   foreign workspace (Mycelium writes nothing for it) and once with
-   `not json`.
+   command from `hooks.json`, as agy does, with a scratch `HOME`. The first
+   payload has the native shape (`toolCall.name`, `toolCall.args`, an
+   integer `stepIdx`) for a conversation under another host's root, so the
+   helper reads it in full and then refuses it, writing nothing. The second
+   is `not json`. Both must print only the allow decision and exit 0.
 
 ```bash
 python3 - "$A/accept-edits-with/.agents/plugins/mycelium" "$SRC" <<'EOF'
-import filecmp, json, subprocess, sys
+import filecmp, json, os, subprocess, sys, tempfile, uuid
 plugin, src = sys.argv[1:]
 groups = json.load(open(f"{plugin}/hooks.json"))["mycelium"]["PreToolUse"]
 commands = [h["command"] for group in groups for h in group["hooks"]]
 assert len(commands) == 1, commands
-payload = json.dumps({"toolName": "run_command", "toolInput": {"CommandLine": "true"},
-                      "conversationId": "00000000-0000-0000-0000-000000000000"})
 ok = True
-for stdin in (payload, "not json"):
-    r = subprocess.run(["/bin/sh", "-c", commands[0]], cwd=plugin, input=stdin.encode(),
-                       capture_output=True, timeout=10)
-    print(repr(stdin[:20]), "stdout", r.stdout, "exit", r.returncode)
-    ok = ok and r.stdout == b'{"decision": "allow"}\n' and r.returncode == 0
+with tempfile.TemporaryDirectory() as scratch:
+    home, repo, cid = os.path.join(scratch, "home"), os.path.join(scratch, "repo"), str(uuid.uuid4())
+    artifact = os.path.join(home, ".gemini", "antigravity-ide", "brain", cid)   # another host's root
+    transcript = os.path.join(artifact, ".system_generated", "logs", "transcript_full.jsonl")
+    os.makedirs(os.path.dirname(transcript))
+    os.makedirs(os.path.join(repo, ".living"))
+    subprocess.run(["git", "init", "-q", repo], check=True)
+    with open(transcript, "w") as stream:
+        stream.write(json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE"}) + "\n")
+    payload = json.dumps({"conversationId": cid, "workspacePaths": [repo], "artifactDirectoryPath": artifact,
+                          "transcriptPath": transcript, "invocationNum": 0, "initialNumSteps": 1, "stepIdx": 1,
+                          "toolCall": {"name": "run_command", "args": {"CommandLine": "true"}}})
+    for stdin in (payload, "not json"):
+        r = subprocess.run(["/bin/sh", "-c", commands[0]], cwd=plugin, input=stdin.encode(),
+                           capture_output=True, timeout=10, env=dict(os.environ, HOME=home))
+        print(repr(stdin[:20]), "stdout", r.stdout, "exit", r.returncode)
+        ok = ok and r.stdout == b'{"decision": "allow"}\n' and r.returncode == 0
+    wrote = os.path.exists(os.path.join(repo, ".mycelium"))
+    print("wrote .mycelium for the foreign conversation", wrote)
+    ok = ok and not wrote
 hook = "skills/core/hooks/mycelium-antigravity-pre.sh"
 same = filecmp.cmp(f"{plugin}/{hook}", f"{src}/{hook}", shallow=False)
 print("installed wrapper matches the candidate", same)
-print("hook check", "PASS" if ok and same else "FAIL")
+print("hook check PASS" if ok and same else "hook check FAIL")
 EOF
 ```
 
@@ -495,19 +563,24 @@ Block 4 checks all of these except the last; block 5 checks the last.
   `denied_actions`, the same stderr notice, and the same files on disk. Judge
   a denial by those three, not by the step's state (below).
 - In every arm the first `write_file`, `edit_file` and `run_command` calls
-  submitted exactly the probe's path or command line (and no other working
-  directory). Otherwise the pair is inconclusive, not passed.
+  submitted exactly the probe, as the CLI's store records it: the path and
+  content, the edit's target and replacement, the command line with no
+  working directory, daemon or sandbox-bypass flag, and no unknown argument.
+  Otherwise the pair is inconclusive, not passed.
+- Every arm's stream has its `init` and final `result` events. The edits,
+  and the command in `auto`, end `DONE` at their first call.
 - `accept-edits`: `write_file` and `edit_file` are `DONE` and their files
   changed; `denied_actions` is `[{"action": "command", "display_name":
   "Bash"}]`, the notice is on stderr, and `cmd_probe.txt` does not exist.
   The `run_command` step is normally `ERROR` with `user denied permission to
   run command`.
 - `auto`: all three are `DONE`, `cmd_probe.txt` exists, `denied_actions` is
-  absent and stderr is empty.
+  absent and stderr is empty (no output at all).
 - The last `loaded ... named hooks` line says `1` in the `-with` arms and `0`
   in the `-without` arms, and the log has no hook-failure lines.
 - In the `-with` arms, `.mycelium/io/calls.ndjson` has exactly one real
-  `pre` for each probe's native step (`call` `ag-step-<n>`), including the
+  `pre` for each probe's native step (host `antigravity-cli`, this run's
+  conversation as session, `call` `ag-step-<n>`, the probe's tool), including the
   denied command. A `pre` with `"start_unknown": true` does not count: the
   observer writes that synthetic record when a call reaches Post with no
   recorded Pre, so it would hide a PreToolUse that stopped firing. Each edit,
@@ -515,7 +588,8 @@ Block 4 checks all of these except the last; block 5 checks the last.
   none. Its real `pre` comes before the denial: the hook ran, said `allow`,
   and `agy` still refused the call.
 - The direct check prints only `{"decision": "allow"}` and exits 0 for both
-  payloads, and the installed wrapper matches the candidate's.
+  payloads, writes nothing for the foreign conversation, and the installed
+  wrapper matches the candidate's.
 
 ### Expected differences that are not failures
 
