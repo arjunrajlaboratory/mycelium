@@ -12356,15 +12356,76 @@ def _observation_fields(args: argparse.Namespace) -> dict:
     return fields
 
 
+def _discard_retired_snapshot_path(snapshot: str | None, state_dir: str | None) -> bool:
+    """Safely delete a retired `.done` Pre snapshot under `<state_dir>/io/pre/`.
+
+    Refuses any path that is not a `.done` regular file at
+    `<state_dir>/io/pre/<host>/<session>/<call>.done`, or that traverses `..`
+    or a symlink in `state_dir` or any directory component from `<state_dir>/io`
+    downward. Uses `dir_fd` with `O_NOFOLLOW` to avoid path-swap TOCTOU.
+    """
+    if (
+        not isinstance(snapshot, str)
+        or not snapshot
+        or "\0" in snapshot
+        or not snapshot.endswith(".done")
+        or not isinstance(state_dir, str)
+        or not state_dir
+        or "\0" in state_dir
+    ):
+        return False
+    snap_path = Path(snapshot)
+    state_path = Path(state_dir)
+    if ".." in snap_path.parts or ".." in state_path.parts:
+        return False
+    if not snap_path.name.endswith(".done") or snap_path.name == ".done":
+        return False
+    io_root = state_path / "io"
+    pre_root = io_root / "pre"
+    try:
+        rel_pre = snap_path.parent.relative_to(pre_root)
+    except ValueError:
+        return False
+    if len(rel_pre.parts) != 2 or any(part in ("", ".", "..") for part in rel_pre.parts):
+        return False
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import io_observer
+
+    if not io_observer._io_dir_chain_safe(io_root, snap_path.parent):
+        return False
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    dfd: int | None = None
+    try:
+        dfd = os.open(state_path, dir_flags)
+        for part in ("io", "pre", *rel_pre.parts):
+            nxt = os.open(part, dir_flags, dir_fd=dfd)
+            os.close(dfd)
+            dfd = nxt
+        info = os.stat(snap_path.name, dir_fd=dfd, follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode):
+            return False
+        os.unlink(snap_path.name, dir_fd=dfd)
+        return True
+    except OSError:
+        return False
+    finally:
+        if dfd is not None:
+            with contextlib.suppress(OSError):
+                os.close(dfd)
+
+
 def _discard_retired_snapshot(args: argparse.Namespace) -> None:
     """Delete the call's retired Pre snapshot when nothing will prove
     inputs against it (its observation is already published)."""
-    snapshot = (getattr(args, "observation", None) or {}).get("pre_snapshot")
-    if snapshot and snapshot.endswith(".done"):
-        try:
-            os.unlink(snapshot)
-        except OSError:
-            pass
+    observation = getattr(args, "observation", None)
+    if not isinstance(observation, dict):
+        return
+    _discard_retired_snapshot_path(
+        observation.get("pre_snapshot"),
+        observation.get("state_dir"),
+    )
 
 
 def _label_sources(records: list[dict], source: str) -> list[dict]:
@@ -12381,141 +12442,142 @@ def _apply_input_proofs(events: list[dict], args: argparse.Namespace, cwd: Path)
     state_dir = observation.get("state_dir")
     if not snapshot or not state_dir:
         return
-    root_text = _record_root(args, cwd)
-    if root_text is None:
-        return
-    root = Path(root_text)
+    try:
+        root_text = _record_root(args, cwd)
+        if root_text is None:
+            return
+        root = Path(root_text)
 
-    def proved_records(event: dict) -> list[dict]:
-        # Inputs, and the config files a step named: a config replaced
-        # during the call must not pass as the settings the step read.
-        step = event.get("step") if isinstance(event.get("step"), dict) else {}
-        configs = [c for c in step.get("config_files") or []
-                   if isinstance(c, dict) and c.get("sha256") is not None]
-        return [*event.get("inputs", []), *configs]
+        def proved_records(event: dict) -> list[dict]:
+            # Inputs, and the config files a step named: a config replaced
+            # during the call must not pass as the settings the step read.
+            step = event.get("step") if isinstance(event.get("step"), dict) else {}
+            configs = [c for c in step.get("config_files") or []
+                       if isinstance(c, dict) and c.get("sha256") is not None]
+            return [*event.get("inputs", []), *configs]
 
-    # The config budget was spent in build_step: reuse each config digest
-    # whose file still has the identity it was read with, so the proof pass
-    # reads no config bytes again. A config that changed since is unstable
-    # and is not proved (proving it would mean reading it a second time).
-    reused: dict[tuple[int, int, int, int, int], str] = {}
-    for event in events:
-        step = event.get("step") if isinstance(event.get("step"), dict) else {}
-        for config in step.get("config_files") or []:
-            if not isinstance(config, dict) or config.get("sha256") is None:
-                continue
-            known = _HASHED_CONFIGS.get(config.get("path"))
-            if known is None or known[1] != config["sha256"]:
-                continue  # not a digest this process took: proved as before
-            try:
-                st = os.stat(config["path"], follow_symlinks=False)
-                ident = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
-            except (OSError, ValueError):
-                ident = None
-            if ident != known[0]:
-                config.update(sha256=None, hash_status="unstable", pre_run_proven=False,
-                              proof_reason="changed-after-hash")
-                config.pop("hash_origin", None)
-                continue
-            reused[ident] = known[1]
+        # The config budget was spent in build_step: reuse each config digest
+        # whose file still has the identity it was read with, so the proof pass
+        # reads no config bytes again. A config that changed since is unstable
+        # and is not proved (proving it would mean reading it a second time).
+        reused: dict[tuple[int, int, int, int, int], str] = {}
+        for event in events:
+            step = event.get("step") if isinstance(event.get("step"), dict) else {}
+            for config in step.get("config_files") or []:
+                if not isinstance(config, dict) or config.get("sha256") is None:
+                    continue
+                known = _HASHED_CONFIGS.get(config.get("path"))
+                if known is None or known[1] != config["sha256"]:
+                    continue  # not a digest this process took: proved as before
+                try:
+                    st = os.stat(config["path"], follow_symlinks=False)
+                    ident = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+                except (OSError, ValueError):
+                    ident = None
+                if ident != known[0]:
+                    config.update(sha256=None, hash_status="unstable", pre_run_proven=False,
+                                  proof_reason="changed-after-hash")
+                    config.pop("hash_origin", None)
+                    continue
+                reused[ident] = known[1]
 
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import io_observer
+        scripts_dir = str(Path(__file__).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import io_observer
 
-    root_real = os.path.realpath(root)
+        root_real = os.path.realpath(root)
 
-    def script_proof_path(event: dict) -> str | None:
-        raw_word = event.get("_raw_script_word")
-        raw_uncollapsed = event.get("_raw_script_uncollapsed")
-        has_unquoted_glob = bool(event.get("_script_has_unquoted_glob"))
-        if event.get("_script_identity_unresolved"):
-            return None
-        raw = event.get("script")
-        sha = event.get("script_sha256")
-        if (
-            not isinstance(raw, str)
-            or not raw
-            or not isinstance(sha, str)
-            or not sha
-            or event.get("script_sha256_of") == "sanitized"
-        ):
-            return None
-        if has_unquoted_glob:
-            event["_script_identity_unresolved"] = True
-            return None
-        # Reject lexically-collapsed `..` or symlink-traversing raw script operands:
-        # `symlink_dir/../other.py` collapses differently in abspath vs OS resolution.
-        if isinstance(raw_word, str) and ".." in Path(raw_word).parts:
-            event["_script_identity_unresolved"] = True
-            return None
-        if isinstance(raw_uncollapsed, str):
-            uncol_rel, uncol_reason = io_observer.repo_relative_unfollowed(raw_uncollapsed, root_real)
-            if uncol_rel is None:
-                if uncol_reason in ("parent-traversal", "symlinked-path"):
+        def script_proof_path(event: dict) -> str | None:
+            raw_word = event.get("_raw_script_word")
+            raw_uncollapsed = event.get("_raw_script_uncollapsed")
+            has_unquoted_glob = bool(event.get("_script_has_unquoted_glob"))
+            if event.get("_script_identity_unresolved"):
+                return None
+            raw = event.get("script")
+            sha = event.get("script_sha256")
+            if (
+                not isinstance(raw, str)
+                or not raw
+                or not isinstance(sha, str)
+                or not sha
+                or event.get("script_sha256_of") == "sanitized"
+            ):
+                return None
+            if has_unquoted_glob:
+                event["_script_identity_unresolved"] = True
+                return None
+            # Reject lexically-collapsed `..` or symlink-traversing raw script operands:
+            # `symlink_dir/../other.py` collapses differently in abspath vs OS resolution.
+            if isinstance(raw_word, str) and ".." in Path(raw_word).parts:
+                event["_script_identity_unresolved"] = True
+                return None
+            if isinstance(raw_uncollapsed, str):
+                uncol_rel, uncol_reason = io_observer.repo_relative_unfollowed(raw_uncollapsed, root_real)
+                if uncol_rel is None:
+                    if uncol_reason in ("parent-traversal", "symlinked-path"):
+                        event["_script_identity_unresolved"] = True
+                    return None
+            sp = raw if os.path.isabs(raw) else str(cwd / raw)
+            sp_rel, sp_reason = io_observer.repo_relative_unfollowed(sp, root_real)
+            if sp_rel is None:
+                if sp_reason in ("parent-traversal", "symlinked-path"):
                     event["_script_identity_unresolved"] = True
                 return None
-        sp = raw if os.path.isabs(raw) else str(cwd / raw)
-        sp_rel, sp_reason = io_observer.repo_relative_unfollowed(sp, root_real)
-        if sp_rel is None:
-            if sp_reason in ("parent-traversal", "symlinked-path"):
-                event["_script_identity_unresolved"] = True
-            return None
-        return sp
+            return sp
 
-    paths = [r["path"] for e in events for r in proved_records(e) if r.get("path")]
-    script_paths_by_idx: dict[int, str] = {}
-    for idx, e in enumerate(events):
-        sp = script_proof_path(e)
-        e.pop("_raw_script_word", None)
-        e.pop("_raw_script_uncollapsed", None)
-        e.pop("_script_has_unquoted_glob", None)
-        if sp:
-            script_paths_by_idx[idx] = sp
-            paths.append(sp)
-    paths = list(dict.fromkeys(paths))
-    if not paths:
-        try:
-            os.unlink(snapshot)
-        except OSError:
-            pass
-        return
+        paths = [r["path"] for e in events for r in proved_records(e) if r.get("path")]
+        script_paths_by_idx: dict[int, str] = {}
+        for idx, e in enumerate(events):
+            sp = script_proof_path(e)
+            e.pop("_raw_script_word", None)
+            e.pop("_raw_script_uncollapsed", None)
+            e.pop("_script_has_unquoted_glob", None)
+            if sp:
+                script_paths_by_idx[idx] = sp
+                paths.append(sp)
+        paths = list(dict.fromkeys(paths))
+        if not paths:
+            return
 
-    # Configs hashed this call are offered by identity, so the proof pass
-    # reads none of them again (one config budget, not two).
-    seeded = {":".join(str(part) for part in ident): digest
-              for ident, digest in (reused or {}).items()}
-    proofs = io_observer.prove_inputs(Path(state_dir), Path(snapshot), root, paths,
-                                      known_digests=seeded)
-    for idx, event in enumerate(events):
-        for record in proved_records(event):
-            proof = proofs.get(record.get("path"))
-            if not proof:
-                continue
-            record["pre_run_proven"] = proof["pre_run_proven"]
-            if proof.get("reason"):
-                record["proof_reason"] = proof["reason"]
-            if proof.get("hash_status"):
-                # The protocol's result replaces the unchecked digest,
-                # including when it is null (unstable, pending): a digest
-                # the protocol could not stand behind is not kept.
-                record["hash_status"] = proof["hash_status"]
-                record["sha256"] = proof.get("sha256")
-                if "size_bytes" in proof:
-                    record["size_bytes"] = proof["size_bytes"]
-            elif record.get("sha256"):
-                # No protocol hash was attempted (outside the watched scope,
-                # a symlinked path): the digest is of the content at Post.
-                record["hash_status"] = "hashed-at-post"
-        sp = script_paths_by_idx.get(idx)
-        if sp:
-            sproof = proofs.get(sp)
-            if (
-                sproof
-                and sproof.get("pre_run_proven") is True
-                and isinstance(sproof.get("sha256"), str)
-                and sproof["sha256"] == event.get("script_sha256")
-            ):
-                event["script_sha256_origin"] = "pre-run-proven"
+        # Configs hashed this call are offered by identity, so the proof pass
+        # reads none of them again (one config budget, not two).
+        seeded = {":".join(str(part) for part in ident): digest
+                  for ident, digest in (reused or {}).items()}
+        proofs = io_observer.prove_inputs(Path(state_dir), Path(snapshot), root, paths,
+                                          known_digests=seeded)
+        for idx, event in enumerate(events):
+            for record in proved_records(event):
+                proof = proofs.get(record.get("path"))
+                if not proof:
+                    continue
+                record["pre_run_proven"] = proof["pre_run_proven"]
+                if proof.get("reason"):
+                    record["proof_reason"] = proof["reason"]
+                if proof.get("hash_status"):
+                    # The protocol's result replaces the unchecked digest,
+                    # including when it is null (unstable, pending): a digest
+                    # the protocol could not stand behind is not kept.
+                    record["hash_status"] = proof["hash_status"]
+                    record["sha256"] = proof.get("sha256")
+                    if "size_bytes" in proof:
+                        record["size_bytes"] = proof["size_bytes"]
+                elif record.get("sha256"):
+                    # No protocol hash was attempted (outside the watched scope,
+                    # a symlinked path): the digest is of the content at Post.
+                    record["hash_status"] = "hashed-at-post"
+            sp = script_paths_by_idx.get(idx)
+            if sp:
+                sproof = proofs.get(sp)
+                if (
+                    sproof
+                    and sproof.get("pre_run_proven") is True
+                    and isinstance(sproof.get("sha256"), str)
+                    and sproof["sha256"] == event.get("script_sha256")
+                ):
+                    event["script_sha256_origin"] = "pre-run-proven"
+    finally:
+        _discard_retired_snapshot_path(snapshot, state_dir)
 
 
 def _in_command_order(
@@ -12769,8 +12831,10 @@ def main() -> int:
             "acknowledgement): no output is recorded as written."
         ),
     )
+    global _LAST_PARSED_OBSERVATION
     args = ap.parse_args()
     args.observation = _parse_observation(args.observation_json)
+    _LAST_PARSED_OBSERVATION = args.observation
     # Detection reads `$PY run.py` as the interpreter it was assigned; the
     # record keeps the command as written.
     args.recorded_bash_cmd = args.bash_cmd
@@ -13023,7 +13087,61 @@ def main() -> int:
 EXIT_INTERNAL_ERROR = 70
 
 
+_EXTRACTOR_VALUE_OPTIONS = frozenset({
+    "--cwd",
+    "--ts",
+    "--bash-cmd",
+    "--agent-id",
+    "--agent-type",
+    "--bash-exit",
+    "--append-to",
+    "--data-command-to",
+    "--host",
+    "--host-session-id",
+    "--repo-root",
+    "--outcome",
+})
+
+
+def _extract_observation_json_from_argv(argv: list[str] | None = None) -> str | None:
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    raw: str | None = None
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--":
+            break
+        if tok == "--observation-json":
+            if i + 1 < len(tokens):
+                raw = tokens[i + 1]
+                i += 2
+                continue
+            break
+        if tok.startswith("--observation-json="):
+            raw = tok.split("=", 1)[1]
+            i += 1
+            continue
+        if tok in _EXTRACTOR_VALUE_OPTIONS:
+            i += 2
+            continue
+        i += 1
+    return raw
+
+
+def _discard_retired_snapshot_from_argv(argv: list[str] | None = None) -> bool:
+    obs = _parse_observation(_extract_observation_json_from_argv(argv))
+    if not isinstance(obs, dict):
+        return False
+    return _discard_retired_snapshot_path(obs.get("pre_snapshot"), obs.get("state_dir"))
+
+
+_OBS_UNSET: object = object()
+_LAST_PARSED_OBSERVATION: Any = _OBS_UNSET
+
+
 def _main_guarded() -> int:
+    global _LAST_PARSED_OBSERVATION
+    _LAST_PARSED_OBSERVATION = _OBS_UNSET
     try:
         return main()
     except Exception as exc:  # noqa: BLE001 - any crash must be reported, not read as "no"
@@ -13044,7 +13162,20 @@ def _main_guarded() -> int:
             sys.stderr.flush()
         except Exception:  # noqa: BLE001 - never let diagnostic formatting mask exit 70
             pass
+        try:
+            if _LAST_PARSED_OBSERVATION is not _OBS_UNSET:
+                if isinstance(_LAST_PARSED_OBSERVATION, dict):
+                    _discard_retired_snapshot_path(
+                        _LAST_PARSED_OBSERVATION.get("pre_snapshot"),
+                        _LAST_PARSED_OBSERVATION.get("state_dir"),
+                    )
+            else:
+                _discard_retired_snapshot_from_argv()
+        except Exception:  # noqa: BLE001 - never let snapshot cleanup mask exit 70
+            pass
         return EXIT_INTERNAL_ERROR
+    finally:
+        _LAST_PARSED_OBSERVATION = _OBS_UNSET
 
 
 if __name__ == "__main__":
