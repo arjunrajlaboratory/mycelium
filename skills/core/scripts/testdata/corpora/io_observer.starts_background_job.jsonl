@@ -96,3 +96,63 @@
 {"args": ["cat > file.py <<'PY'\nx = a & b\nPY\npython3 -m pytest"], "expect": false, "note": "review R2 negative: python heredoc file followed by python3 -m pytest"}
 {"args": ["cat > file.py <<'PY'\nx = a & b\nPY\npytest . -q"], "expect": false, "note": "review R2 negative: later line with dot argument (not dot-source)"}
 {"args": ["cat > a.md <<'EOF'\nA & B\nEOF\ngit add . && echo done"], "expect": false, "note": "review R2 negative: later line with git add ."}
+{"args": ["cmd1 & cmd2; wait"], "expect": false, "note": "sync wait: two jobs collected by bare wait"}
+{"args": ["cmd1 & cmd2 & wait"], "expect": false, "note": "sync wait: two background jobs collected by trailing bare wait"}
+{"args": ["P=$(cat .mycelium/plugin-root); S=\"$P/skills/core/scripts\"; .venv/bin/python a.py & .venv/bin/python b.py; wait"], "expect": false, "note": "sync wait: real Codex parallel python command with plugin-root prefix"}
+{"args": ["cmd1 >a.log 2>&1 & cmd2 >b.log 2>&1 & wait"], "expect": false, "note": "sync wait: redirected outputs with 2>&1 and trailing bare wait"}
+{"args": ["cmd1 &\ncmd2 &\nwait # collect"], "expect": false, "note": "sync wait: multiline background jobs collected by commented bare wait"}
+{"args": ["cmd1 & cmd2; wait; echo done"], "expect": false, "note": "sync wait: bare wait followed by foreground command"}
+{"args": ["P=$(cat .mycelium/plugin-root); .venv/bin/python \"${P}/a.py\" & .venv/bin/python \"${P}/b.py\"; wait"], "expect": false, "note": "sync wait: plain braced variable expansion with bare wait"}
+{"args": ["set -e; cmd1 & cmd2; wait"], "expect": true, "note": "sync wait attack: set -e may abort before wait"}
+{"args": ["set -euo pipefail; cmd1 & wait"], "expect": true, "note": "sync wait attack: set -euo pipefail may abort before wait"}
+{"args": ["cmd1 & false && wait"], "expect": true, "note": "sync wait attack: conditional && wait"}
+{"args": ["cmd1 & true || wait"], "expect": true, "note": "sync wait attack: conditional || wait"}
+{"args": ["cmd1 & false &&\nwait"], "expect": true, "note": "sync wait attack: multiline conditional && wait"}
+{"args": ["cmd1 & echo hi |\nwait"], "expect": true, "note": "sync wait attack: multiline pipeline wait in subshell"}
+{"args": ["cmd1 & wait -n"], "expect": true, "note": "sync wait attack: wait -n collects only one job"}
+{"args": ["cmd1 & wait $pid"], "expect": true, "note": "sync wait attack: wait with pid operand"}
+{"args": ["cmd1 & wait \"\""], "expect": true, "note": "sync wait attack: wait with empty double-quoted argument"}
+{"args": ["cmd1 & wait ''"], "expect": true, "note": "sync wait attack: wait with empty single-quoted argument"}
+{"args": ["cmd1 & wait \\ "], "expect": true, "note": "sync wait attack: wait with escaped space argument"}
+{"args": ["cmd1 & wa'it'"], "expect": true, "note": "sync wait attack: quoted wait word"}
+{"args": ["cmd1 & wait | cat"], "expect": true, "note": "sync wait attack: wait in pipeline subshell"}
+{"args": ["cmd1 & (wait)"], "expect": true, "note": "sync wait attack: wait in explicit subshell"}
+{"args": ["(cmd1 &) ; wait"], "expect": true, "note": "sync wait attack: job launched in subshell cannot be waited by parent"}
+{"args": ["$(cmd1 &); wait"], "expect": true, "note": "sync wait attack: job launched in command substitution"}
+{"args": ["`cmd1 &`; wait"], "expect": true, "note": "sync wait attack: job launched in backticks"}
+{"args": ["cmd <(a &); wait"], "expect": true, "note": "sync wait attack: job launched in process substitution"}
+{"args": ["cmd1 > >(sleep 10) & wait"], "expect": true, "note": "sync wait attack: process substitution beside background job"}
+{"args": ["cmd1 & exit 0; wait"], "expect": true, "note": "sync wait attack: exit before wait"}
+{"args": ["cmd1 & exec true; wait"], "expect": true, "note": "sync wait attack: exec replaces shell before wait"}
+{"args": ["cmd1 & nohup cmd2 & wait"], "expect": true, "note": "sync wait attack: nohup background launcher"}
+{"args": ["cmd1 & disown; wait"], "expect": true, "note": "sync wait attack: disown detaches job from wait"}
+{"args": ["sh -c 'sleep 10 &' & wait"], "expect": true, "note": "sync wait attack: nested shell launches detached job"}
+{"args": ["cmd1 & wait; cmd2 &"], "expect": true, "note": "sync wait attack: unwaited background job after wait"}
+{"args": ["cmd1 & wait &"], "expect": true, "note": "sync wait attack: wait itself backgrounded"}
+{"args": ["wait() { :; }; cmd1 & wait"], "expect": true, "note": "sync wait attack: function redefines wait"}
+{"args": ["alias wait=:; cmd1 & wait"], "expect": true, "note": "sync wait attack: alias redefines wait"}
+{"args": ["cmd1 & echo ${UNSET:?boom}; wait"], "expect": true, "note": "sync wait attack: unquoted parameter-abort expansion before wait"}
+{"args": ["cmd1 & echo \"${UNSET:?boom}\"; wait"], "expect": true, "note": "sync wait attack: double-quoted parameter-abort expansion before wait"}
+{"args": ["cmd1 & wait > /dev/null"], "expect": true, "note": "sync wait attack: wait with redirection"}
+{"args": ["if true; then cmd1 & wait; fi"], "expect": true, "note": "sync wait attack: compound if statement"}
+{"args": ["cmd1 & echo foo \\\nwait"], "expect": true, "note": "sync wait attack: backslash line continuation turns wait into argument"}
+{"args": ["cmd1 & echo \"\nwait\n\""], "expect": true, "note": "sync wait attack: wait inside multiline double-quoted string"}
+{"args": [". setup.sh; cmd1 & wait"], "expect": true, "note": "sync wait attack: dot-source may set errexit or exit"}
+{"args": ["source setup.sh; cmd1 & wait"], "expect": true, "note": "sync wait attack: source may set errexit or exit"}
+{"args": ["declare -r X=1; cmd1 & X=2; wait"], "expect": true, "note": "sync wait attack: declare -r may abort"}
+{"args": ["cmd1 &\r\nwait"], "expect": true, "note": "sync wait attack: CRLF line ending"}
+{"args": ["cmd1 &!\nwait"], "expect": true, "note": "sync wait review R1 P1: zsh &! disown operator"}
+{"args": ["cmd1 &|; wait"], "expect": true, "note": "sync wait review R1 P1: zsh &| disown operator"}
+{"args": ["cmd1 &| true\nwait"], "expect": true, "note": "sync wait review R1 P1: zsh &| disown with following statement"}
+{"args": ["setopt errexit; cmd1 & false; wait"], "expect": true, "note": "sync wait review R1 P1: zsh setopt errexit aborts before wait"}
+{"args": ["disable wait; cmd1 & wait"], "expect": true, "note": "sync wait review R1 P1: zsh disable wait builtin"}
+{"args": ["emulate sh -o errexit; cmd1 & false; wait"], "expect": true, "note": "sync wait review R1 P1: zsh emulate -o errexit"}
+{"args": ["autoload wait; cmd1 & wait"], "expect": true, "note": "sync wait review R1 P1: zsh autoload shadows wait"}
+{"args": ["cmd1 & logout; wait"], "expect": true, "note": "sync wait review R1 P1: login shell logout exits before wait"}
+{"args": ["cmd1 & [[\nwait\n]]"], "expect": true, "note": "sync wait review R1 P2: zsh multiline [[ wait ]] evaluates wait as operand"}
+{"args": ["cmd1 & [[ -n\nwait\n]]"], "expect": true, "note": "sync wait review R1 P2: zsh multiline [[ -n wait ]]"}
+{"args": ["cmd1 & echo $((1/0)); wait"], "expect": true, "note": "sync wait review R1 P2: arithmetic division by zero aborts before wait"}
+{"args": ["cmd1 & echo $[1/0]; wait"], "expect": true, "note": "sync wait review R1 P2: legacy arithmetic expansion aborts before wait"}
+{"args": ["cmd1 & ((1/0)); wait"], "expect": true, "note": "sync wait review R1 P2: arithmetic command aborts before wait"}
+{"args": ["cmd1 & echo ${a[\"}\"]?boom}; wait"], "expect": true, "note": "sync wait review R1 P2: quoted brace inside parameter-abort expansion"}
+{"args": ["cmd1 & echo ${1a}; wait"], "expect": true, "note": "sync wait review R1 P2: bad substitution aborts before wait"}

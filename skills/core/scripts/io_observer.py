@@ -607,6 +607,10 @@ OPEN_INTERVAL_MAX_SECONDS = 24 * 3600
 JOURNAL_COMPACT_LINES = 4_000
 
 
+# Expiry reasons that prove the call has actually finished (not an age timeout).
+CONFIRMED_EXPIRE_REASONS = frozenset({"turn-ended", "host-completed"})
+
+
 class Interval(NamedTuple):
     call: str
     host: str
@@ -622,8 +626,10 @@ class Interval(NamedTuple):
     # targets): a closed interval with none on record is a gap.
     observe: bool = False
     # Why an expired interval closed: "turn-ended" (the host's turn is over,
-    # so no foreground call is still running) or "age" (only a bound); for
-    # a background job, "task-finished" when the host showed it ended.
+    # so no foreground call is still running), "host-completed" (the host's
+    # rollout transcript showed the command exited without a Post), or "age"
+    # (only a bound); for a background job, "task-finished" when the host
+    # showed it ended.
     end_reason: str | None = None
     # The host's id for a background job (Claude's backgroundTaskId).
     task: str | None = None
@@ -698,12 +704,13 @@ def _intervals(records: list[dict[str, Any]]) -> dict[str, Interval]:
                                              background=False, end_reason="denied")
         elif event in ("post", "expire") and key in calls and calls[key].post_seq is None:
             current = calls[key]
+            reason = record.get("reason")
             calls[key] = current._replace(
                 post_seq=record["seq"],
                 expired=event == "expire",
                 background=current.background or bool(record.get("background")),
                 observe=current.observe or record.get("observe") is True,
-                end_reason=(("turn-ended" if record.get("reason") == "turn-ended" else "age")
+                end_reason=((reason if reason in CONFIRMED_EXPIRE_REASONS else "age")
                             if event == "expire" else None),
             )
     return calls
@@ -1101,19 +1108,20 @@ def turn_end(state_dir: Path, *, host: str, session: str) -> int:
 TRANSCRIPT_TAIL_BYTES = 8 * 1024 * 1024
 
 
-def transcript_refusals(transcript: Any, session: str, calls: set[str]) -> set[str]:
-    """The ids in ``calls`` that this session's Claude transcript shows the
-    host refused before running. Never follows a link or blocks on a FIFO."""
-    if not calls or not isinstance(transcript, str) or not os.path.isabs(transcript):
-        return set()
+def _read_transcript_tail_lines(transcript: Any) -> list[bytes] | None:
+    """Read up to ``TRANSCRIPT_TAIL_BYTES`` from the end of an absolute regular
+    transcript file as raw lines, dropping a partial first line when seeking
+    past byte 0. Never follows a link or blocks on a FIFO."""
+    if not isinstance(transcript, str) or "\0" in transcript or not os.path.isabs(transcript):
+        return None
     try:
         fd = os.open(transcript, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError:
-        return set()
+    except (OSError, ValueError):
+        return None
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
-            return set()
+            return None
         # One byte before the tail, so a tail that starts on a line's first
         # byte keeps that line (the partial first line is dropped below).
         start = max(0, info.st_size - TRANSCRIPT_TAIL_BYTES - 1)
@@ -1126,12 +1134,23 @@ def transcript_refusals(transcript: Any, session: str, calls: set[str]) -> set[s
             chunks.append(chunk)
             left -= len(chunk)
     except OSError:
-        return set()
+        return None
     finally:
         os.close(fd)
     lines = b"".join(chunks).split(b"\n")
     if start > 0:
         lines = lines[1:]  # the first line may begin mid-record
+    return lines
+
+
+def transcript_refusals(transcript: Any, session: str, calls: set[str]) -> set[str]:
+    """The ids in ``calls`` that this session's Claude transcript shows the
+    host refused before running. Never follows a link or blocks on a FIFO."""
+    if not calls:
+        return set()
+    lines = _read_transcript_tail_lines(transcript)
+    if lines is None:
+        return set()
     needles = {call: call.encode("utf-8") for call in calls}
     refused: set[str] = set()
     doubtful: set[str] = set()
@@ -1159,6 +1178,195 @@ def transcript_refusals(transcript: Any, session: str, calls: set[str]) -> set[s
                    and isinstance(decision, dict) and decision.get("decision") == "reject")
         (refused if refusal else doubtful).update(hits)
     return refused - doubtful
+
+
+# --------------------------------------------------------------------------
+# Codex calls that exited without a Post hook (yielded PTY sessions)
+#
+# When Codex's `exec_command` yields a PTY and the agent never polls the
+# exited session before the turn ends, Codex fires PreToolUse (`Bash`) and
+# never fires PostToolUse, but records `event_msg` / `item_completed` /
+# `CommandExecution` with an integer `exit_code` in its rollout transcript.
+# Reconciliation runs only at Stop (`turn-end`), never mid-turn, because a
+# yielded command can write `item_completed` before the agent polls it and
+# triggers its real PostToolUse.
+
+_CODEX_DONE_STATUSES = frozenset({"completed", "failed"})
+
+
+def codex_transcript_completed(transcript: Any, session: str, calls: set[str]) -> set[str]:
+    """The ids in ``calls`` that this session's Codex rollout transcript shows
+    exited (`event_msg` / `item_completed` / `CommandExecution` with a done
+    status and integer exit code). Never follows a link or blocks on a FIFO."""
+    if not calls:
+        return set()
+    lines = _read_transcript_tail_lines(transcript)
+    if lines is None:
+        return set()
+    needles = {call: call.encode("utf-8") for call in calls}
+    completed: set[str] = set()
+    doubtful: set[str] = set()
+    for raw in lines:
+        named = {call for call, needle in needles.items() if needle in raw}
+        if not named:
+            continue
+        try:
+            line = json.loads(raw)
+        except ValueError:
+            doubtful |= named  # torn or unreadable: proves nothing either way
+            continue
+        if not isinstance(line, dict) or line.get("type") != "event_msg":
+            continue
+        payload = line.get("payload")
+        if not isinstance(payload, dict) or payload.get("type") != "item_completed":
+            continue
+        item = payload.get("item")
+        if not isinstance(item, dict) or item.get("type") != "CommandExecution":
+            continue
+        call_id = item.get("id")
+        if not isinstance(call_id, str) or call_id not in calls:
+            continue
+        exit_code = item.get("exit_code")
+        done = (
+            payload.get("thread_id") == session
+            and item.get("status") in _CODEX_DONE_STATUSES
+            and isinstance(exit_code, int)
+            and not isinstance(exit_code, bool)
+        )
+        (completed if done else doubtful).add(call_id)
+    return completed - doubtful
+
+
+def close_codex_completed(
+    state_dir: Path,
+    *,
+    host: str,
+    session: str,
+    transcript: Any,
+    exclude: str | None = None,
+) -> list[str]:
+    """Close this Codex session's open main-agent, non-background, non-detached
+    Bash calls that its own rollout transcript shows exited without a Post hook.
+
+    Called only at Stop (`turn-end`) so a mid-turn yielded command still gets
+    its real PostToolUse when polled. Returns the closed call ids.
+    """
+    if host != "codex":
+        return []
+    path = journal_path(state_dir)
+    io_root = state_dir / "io"
+
+    def candidates(records: list[dict[str, Any]]) -> dict[str, Interval]:
+        return {
+            i.call: i
+            for i in _intervals(records).values()
+            if (
+                i.post_seq is None
+                and i.agent is None
+                and not i.background
+                and not i.detached
+                and i.tool == "Bash"
+                and i.host == host
+                and i.session == session
+                and i.call != exclude
+            )
+        }
+
+    if not path.exists() or not _io_dir_chain_safe(io_root, path.parent):
+        return []
+    open_calls = candidates(_journal_records(path))  # lock-free: a hint only
+    if not open_calls:
+        return []
+    done = codex_transcript_completed(transcript, session, set(open_calls))
+    if not done:
+        return []
+    closed: list[str] = []
+    bounds: dict[str, dict[str, Any]] = {}
+    with _locked(path):
+        records = _journal_records(path)
+        seq = max((r["seq"] for r in records), default=0)
+        jid = next((r["jid"] for r in reversed(records) if isinstance(r.get("jid"), str)), None)
+        now_ns = time.time_ns()
+        lines = []
+        for call, interval in sorted(candidates(records).items()):
+            if call not in done:
+                continue
+            seq += 1
+            record = {
+                "seq": seq,
+                "ev": "expire",
+                "call": call,
+                "host": host,
+                "session": session,
+                "wall_ns": now_ns,
+                "reason": "host-completed",
+                **({"jid": jid} if jid else {}),
+            }
+            lines.append(json.dumps(record, sort_keys=True) + "\n")
+            closed.append(call)
+            if jid:
+                bounds[call] = {
+                    "id": jid,
+                    "pre_seq": interval.pre_seq,
+                    "post_seq": seq,
+                    "expired": True,
+                    "end_reason": "host-completed",
+                }
+        if lines:
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError("journal is not a regular file")
+                _write_all(fd, "".join(lines).encode("utf-8"))
+            finally:
+                os.close(fd)
+    for call in closed:
+        clear_open_marker(state_dir, host, session, call)
+        snap = snapshot_path(state_dir, host, session, call)
+        snap_exists = False
+        repo_root: str | None = None
+        if _io_dir_chain_safe(io_root, snap.parent):
+            with contextlib.suppress(OSError):
+                if stat.S_ISREG(os.lstat(snap).st_mode):
+                    snap_exists = True
+                    repo_root = _snapshot_root(snap)
+        record = {
+            "kind": "observation",
+            "version": OBSERVATION_VERSION,
+            "observation_id": f"{host}:{call}",
+            "host": host,
+            "host_session_id": session,
+            "tool": "Bash",
+            "status": "unavailable",
+            "reason": "call-unresolved",
+            "detail": (
+                "the host transcript shows this call completed without a Post hook "
+                "(for example, a yielded command session)"
+            ),
+            "observed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "changes": None,
+            "journal": bounds.get(call),
+            "repo_root": repo_root,
+        }
+        with contextlib.suppress(OSError):
+            append_line(observations_path(state_dir, host, session), record, io_root=io_root)
+            if snap_exists:
+                stand_in = snap.with_name(snap.name[: -len(".snap")] + ".unresolved")
+                fd = os.open(
+                    stand_in,
+                    os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_NONBLOCK,
+                    0o644,
+                )
+                try:
+                    if not stat.S_ISREG(os.fstat(fd).st_mode):
+                        raise OSError("stand-in is not a regular file")
+                    _write_all(
+                        fd, json.dumps({"call": call, "reason": "host-completed"}).encode("utf-8")
+                    )
+                finally:
+                    os.close(fd)
+                os.unlink(snap)
+    return closed
 
 
 def close_denied(state_dir: Path, *, host: str, session: str, transcript: Any,
@@ -1558,8 +1766,12 @@ def _read_marker(path: str) -> dict[str, Any] | None:
 
 
 def clear_open_marker(state_dir: Path, host: str, session: str, call_id: str) -> None:
+    marker = _open_marker_path(state_dir, host, session, call_id)
+    if not _io_dir_chain_safe(state_dir / "io", marker.parent):
+        return
     with contextlib.suppress(OSError):
-        os.unlink(_open_marker_path(state_dir, host, session, call_id))
+        if stat.S_ISREG(os.lstat(marker).st_mode):
+            os.unlink(marker)
 
 
 def unjournaled_open_calls(
@@ -3049,6 +3261,117 @@ def _launches_job(text: str) -> bool:
     return bool(_BACKGROUND_AMP_RX.search(text) or _BACKGROUND_WORD_RX.search(text))
 
 
+# Builtins and keywords that can abort the shell before a trailing `wait`,
+# alter job control, or rebind `wait`.
+_WAIT_COMPOUND_RX = re.compile(
+    r"(?:^|[\n;&|()`!])[ \t]*(?:time[ \t]+)?(?:"
+    r"if|then|elif|else|fi|for|foreach|while|until|do|done|end|case|esac"
+    r"|select|repeat|function|coproc)(?=[\s;&|()<>`]|$)"
+    r"|(?<![^\s;&|()`])(?:\{|\}|\[\[|\]\])(?=[\s;&|()`<>]|$)"
+    r"|\([ \t]*\)"
+)
+_WAIT_UNSAFE_WORD_RX = re.compile(
+    r"(?<![^\s;&|()`!])(?:[A-Za-z0-9_.~/-]*/)?"
+    r"(?:set|shopt|setopt|unsetopt|exit|logout|return|kill|source|readonly"
+    r"|shift|break|continue|bg|fg|jobs|suspend|builtin|command|enable|disable"
+    r"|emulate|autoload|zmodload|exec|eval|trap|alias|hash|coproc|function"
+    r"|declare|typeset|local)"
+    r"(?=[\s;&|()<>`]|$)"
+)
+_WAIT_DOT_SOURCE_RX = re.compile(r"(?:^|[\n;&|()`!])[ \t]*\.(?=[ \t<>]|$)")
+_WAIT_LINE_CONT_OP_RX = re.compile(r"(?:&&|\|\||\|&?)[ \t]*$")
+_WAIT_BARE_RAW_RX = re.compile(r"[ \t]*wait[ \t]*(?:#[^\n]*)?")
+_WAIT_BARE_TOP_RX = re.compile(r"[ \t]*wait[ \t]*")
+_PLAIN_PARAM_RX = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}")
+
+
+def _has_unsafe_param_expansion(text: str) -> bool:
+    """True when ``text`` contains any `${...}` other than plain `${NAME}`
+    (rejecting `${VAR:?msg}`, `${1a}`, `${a["}"]?boom}`, and any other
+    complex or shell-aborting parameter expansion). Linear in ``len(text)``."""
+    pos = 0
+    while True:
+        found = text.find("${", pos)
+        if found < 0:
+            return False
+        matched = _PLAIN_PARAM_RX.match(text, found)
+        if matched is None:
+            return True
+        pos = matched.end()
+
+
+def _all_ampersands_waited(reading: ShellReading, shell_text: str) -> bool:
+    """True when every background `&` in ``reading`` sits at the top level of
+    a simple command list (no subshell, substitution, compound command,
+    early-exit/job-control builtin, arithmetic expansion, or non-trivial
+    `${...}` expansion) and is followed by a top-level unconditional bare
+    `wait` statement with no later background `&`. Fails closed (`False`) on
+    any unsupported construct."""
+    if _WAIT_COMPOUND_RX.search(shell_text):
+        return False
+    if _WAIT_UNSAFE_WORD_RX.search(shell_text) or _WAIT_DOT_SOURCE_RX.search(shell_text):
+        return False
+    if ">(" in shell_text or "<(" in shell_text or "((" in shell_text:
+        return False
+    raw_lines: list[str] = []
+    masked_lines: list[str] = []
+    top_lines: list[str] = []
+    for raw, masked, top in zip(reading.lines, reading.masked, reading.top):
+        if masked is None:
+            continue
+        if top is None or len(raw) != len(masked) or len(masked) != len(top):
+            return False
+        if "\r" in raw or raw.endswith("\\"):
+            return False
+        if _WAIT_LINE_CONT_OP_RX.search(top):
+            return False
+        raw_lines.append(raw)
+        masked_lines.append(masked)
+        top_lines.append(top)
+    raw_shell_text = "\n".join(raw_lines)
+    masked_shell_text = "\n".join(masked_lines)
+    top_shell_text = "\n".join(top_lines)
+    if (len(raw_shell_text) != len(masked_shell_text)
+            or len(masked_shell_text) != len(top_shell_text)):
+        return False
+    if "$((" in raw_shell_text or "$[" in raw_shell_text:
+        return False
+    if _has_unsafe_param_expansion(raw_shell_text):
+        return False
+    amp_positions = [match.start() for match in _BACKGROUND_AMP_RX.finditer(masked_shell_text)]
+    if not amp_positions:
+        return False
+    for pos in amp_positions:
+        if top_shell_text[pos] != "&" or not _BACKGROUND_AMP_RX.match(top_shell_text, pos):
+            return False
+        # Zsh `&!` and `&|` launch and disown in one operator, so `wait` does not wait for them.
+        if pos + 1 < len(top_shell_text) and top_shell_text[pos + 1] in "!|":
+            return False
+    amp_set = set(amp_positions)
+    items: list[tuple[int, int, bool]] = []
+    start = 0
+    for idx, char in enumerate(top_shell_text):
+        if char in ";\n":
+            items.append((start, idx, False))
+            start = idx + 1
+        elif char == "&" and idx in amp_set:
+            items.append((start, idx, True))
+            start = idx + 1
+    items.append((start, len(top_shell_text), False))
+    last_bg_idx = -1
+    for idx, (_, _, is_bg) in enumerate(items):
+        if is_bg:
+            last_bg_idx = idx
+    if last_bg_idx < 0:
+        return False
+    for idx in range(last_bg_idx + 1, len(items)):
+        item_start, item_end, _ = items[idx]
+        if (_WAIT_BARE_RAW_RX.fullmatch(raw_shell_text[item_start:item_end])
+                and _WAIT_BARE_TOP_RX.fullmatch(top_shell_text[item_start:item_end])):
+            return True
+    return False
+
+
 def starts_background_job(command: str) -> bool:
     """True when the shell text may leave a job running after the call.
 
@@ -3058,20 +3381,25 @@ def starts_background_job(command: str) -> bool:
 
     The check reads the command's shell text: not quoted data, not
     comments, and not a heredoc body that is provably data (a script being
-    written, with its `&`; see the grammar above). A body not proven to be
-    data is read whole, quotes and all, since whatever runs it has its own
-    quoting. When the reading itself is in doubt (a quote or heredoc that
-    never closes, a construct the reader does not model), every character
-    of the command counts; so does every character of a statement that
-    hands a string to another shell (`eval`, `sh -c`, `ssh`).
+    written, with its `&`; see the grammar above). A top-level simple list
+    whose only background launches are single `&` jobs followed by an
+    unconditional top-level bare `wait` (and no early-exit/rebinding
+    construct) is synchronous. A body not proven to be data is read whole,
+    quotes and all, since whatever runs it has its own quoting. When the
+    reading itself is in doubt (a quote or heredoc that never closes, a
+    construct the reader does not model), every character of the command
+    counts; so does every character of a statement that hands a string to
+    another shell (`eval`, `sh -c`, `ssh`).
     """
     reading = read_shell(command)
     if reading.uncertain or reading.unterminated:
         return _launches_job(command)
     shell_text = "\n".join(text for text in reading.masked if text is not None)
-    if _launches_job(shell_text):
+    if _BACKGROUND_WORD_RX.search(shell_text):
         return True
     if _string_given_to_a_shell_launches(reading):
+        return True
+    if _BACKGROUND_AMP_RX.search(shell_text) and not _all_ampersands_waited(reading, shell_text):
         return True
     opened: dict[int, int] = {}
     for body in reading.bodies:
@@ -3790,6 +4118,15 @@ def main(argv: list[str] | None = None) -> int:
                 payload = json.loads(sys.stdin.read())
             except Exception:  # noqa: BLE001 - nothing here may skip the turn end
                 payload = None
+        if args.host == "codex":
+            # Codex calls can outlive a turn as yielded PTY sessions, so never
+            # run blind `turn_end()`. Close only open non-detached Bash calls
+            # whose own rollout transcript proves they exited.
+            if isinstance(payload, dict) and payload.get("session_id") == args.session:
+                with contextlib.suppress(Exception):
+                    close_codex_completed(args.state_dir, host=args.host, session=args.session,
+                                          transcript=payload.get("transcript_path"))
+            return 0
         if isinstance(payload, dict) and payload.get("session_id") == args.session:
             # Refused calls close as denied before the rest close as turn-ended.
             # Nothing here may keep the turn end below from running.

@@ -47,26 +47,29 @@ fi
 # checkout of the repository no longer holds (mycelium_drop_scope_outside).
 # Done before anything below can return early.
 STATE_DIR="" mycelium_drop_scope_outside "$REPO_ROOT" "$SESSION_CWD"
-# Claude Code runs no foreground tool call past the end of its turn, so this
-# session's calls that never got a Post (denied or interrupted) are closed in
-# the observation journal now; left open, they would mark every later call
-# as overlapping for a day. Codex calls can outlive a turn as background
-# terminals, so Codex keeps them open until completion or expiry. Runs on
-# every Stop path, transaction or not; observation is never session work.
+# Reconcile open observation intervals at Stop. Claude Code runs no foreground
+# tool call past the end of its turn, so its open foreground calls that never
+# got a Post (denied or interrupted) close at turn end. Codex calls can outlive
+# a turn as yielded PTY sessions, so Codex never closes blindly at turn end: it
+# closes only open non-detached Bash calls whose own rollout transcript shows
+# `item_completed` with an integer exit code. Runs on every Stop path,
+# transaction or not; observation is never session work.
 IO_STATE_HINT="${MYCELIUM_STATE_DIR:-$REPO_ROOT/.mycelium}"
 if [[ "$IO_STATE_HINT" != /* ]]; then IO_STATE_HINT="$REPO_ROOT/$IO_STATE_HINT"; fi
 # The `io` directory test comes first and starts no interpreter, so a
 # repository that has never observed a call pays nothing here.
-if [[ "$(mycelium_hook_host)" == "claude" && -n "$HOST_SESSION_ID" \
+IO_HOST=$(mycelium_hook_host)
+if [[ ( "$IO_HOST" == "claude" || "$IO_HOST" == "codex" ) && -n "$HOST_SESSION_ID" \
   && -d "$IO_STATE_HINT/io" \
   && -d "$REPO_ROOT/.living" && ! -L "$REPO_ROOT/.living" ]] \
   && mycelium_valid_session_id "$HOST_SESSION_ID" \
   && IO_SHARED=$(mycelium__checked_shared_state_dir "$REPO_ROOT" 2>/dev/null) \
   && [[ -d "$IO_SHARED/io" && ! -L "$IO_SHARED/io" ]]; then
-  # The Stop payload's background_tasks snapshot ends background jobs the
-  # host shows are over (a job absent from it, or listed as finished).
+  # On Claude, the Stop payload's transcript_path closes refused calls and
+  # background_tasks ends finished background jobs; on Codex, transcript_path
+  # closes completed-without-Post yielded Bash calls.
   printf '%s' "$INPUT" | python3 "${MYCELIUM_IO_OBSERVER:-$HERE/../scripts/io_observer.py}" \
-    turn-end --state-dir "$IO_SHARED" --host claude --session "$HOST_SESSION_ID" \
+    turn-end --state-dir "$IO_SHARED" --host "$IO_HOST" --session "$HOST_SESSION_ID" \
     --stop-payload-stdin >/dev/null 2>&1 || true
 fi
 # Report, and clear, the skips this host session's hooks recorded while it had
