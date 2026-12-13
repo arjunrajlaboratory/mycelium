@@ -1073,7 +1073,7 @@ def _resolve_dvc_var_replacements(
     target or ``--cd`` directory variable using the shared ``_dvc_parse``
     grammar, returning ``[(start, end, replacement), ...]`` only when the
     resolved target names an existing ``dvc.yaml``."""
-    effective_cwd = _command_effective_cwd(command, dvc_pos, cwd)
+    effective_cwd = _command_effective_cwd(safe_raw, dvc_pos, cwd)
     if effective_cwd is None:
         return []
     spans, end_pos = _scan_simple_command_token_spans(safe_raw, dvc_pos, safe_limit)
@@ -1231,7 +1231,7 @@ def _resolve_dvc_var_replacements(
         span_start, span_end = arg_spans[target_idx]
         target_replacement = (span_start, span_end, shlex.quote(target_expanded))
 
-    cwd_unknown = _effective_cwd_unknown(command, dvc_pos, cwd)
+    cwd_unknown = _effective_cwd_unknown(safe_raw, dvc_pos, cwd)
     base: Path | None
     if run_dir is not None:
         if "\0" in run_dir:
@@ -1541,12 +1541,12 @@ def _expand_script_variables(command: str, cwd: Path) -> str:
                             and "/" in operand
                             and operand.endswith((".sh", ".bash"))
                         ):
-                            effective_cwd = _command_effective_cwd(command, cmd_pos, cwd)
+                            effective_cwd = _command_effective_cwd(safe_raw, cmd_pos, cwd)
                             if effective_cwd is not None:
                                 script = Path(operand)
                                 resolved_ok = True
                                 if not script.is_absolute():
-                                    if _effective_cwd_unknown(command, cmd_pos, cwd):
+                                    if _effective_cwd_unknown(safe_raw, cmd_pos, cwd):
                                         resolved_ok = False
                                     else:
                                         script = effective_cwd / script
@@ -1612,8 +1612,8 @@ def _expand_script_variables(command: str, cwd: Path) -> str:
             continue
         script = Path(operand)
         if not script.is_absolute():
-            effective_cwd = _command_effective_cwd(command, limit, cwd)
-            if effective_cwd is None or _effective_cwd_unknown(command, limit, cwd):
+            effective_cwd = _command_effective_cwd(safe_raw, limit, cwd)
+            if effective_cwd is None or _effective_cwd_unknown(safe_raw, limit, cwd):
                 continue
             script = effective_cwd / script
         try:
@@ -1808,6 +1808,7 @@ def _root_var_command_context(
     command: str,
 ) -> tuple[
     str,
+    str,
     int,
     tuple[tuple[int, str, int, int], ...],
     tuple[int, ...],
@@ -1873,6 +1874,7 @@ def _root_var_command_context(
         mentions_map.setdefault(m.group(1), []).append(m.start(1))
 
     return (
+        safe_raw,
         masked,
         safe_limit,
         starts,
@@ -1925,7 +1927,7 @@ def _variable_script_path(
     ctx = _root_var_command_context(command)
     if ctx is None:
         return None
-    masked, safe_limit, starts, start_offsets, mentions_by_name, void_all, assignments_by_name = ctx
+    safe_raw, masked, safe_limit, starts, start_offsets, mentions_by_name, void_all, assignments_by_name = ctx
     end_limit = operand_end if operand_end is not None else offset
     if end_limit > safe_limit:
         return None
@@ -1963,7 +1965,7 @@ def _variable_script_path(
                     depth_now -= 1
                     if depth_now < a_depth:
                         return None
-        use_cmd_start = _simple_command_start(command, limit)
+        use_cmd_start = _simple_command_start(safe_raw, limit)
         if a_boundary == "&&" or a_ended_and:
             s_idx = bisect.bisect_right(start_offsets, a_off)
             while s_idx < len(starts) and starts[s_idx][0] <= limit:
@@ -2019,10 +2021,10 @@ def _variable_script_path(
             up = assignment.group("up_q") or assignment.group("up") or ""
             assign_cwd = cwd
             if command_cwd is not None:
-                eff_cwd, prefix_modeled = _effective_cwd_state(command, a_off, command_cwd)
-                if not prefix_modeled or _effective_cwd_unknown(command, a_off, command_cwd):
+                eff_cwd, prefix_modeled = _effective_cwd_state(safe_raw, a_off, command_cwd)
+                if not prefix_modeled or _effective_cwd_unknown(safe_raw, a_off, command_cwd):
                     return None
-                assign_cwd = _command_effective_cwd(command, a_off, command_cwd)
+                assign_cwd = _command_effective_cwd(safe_raw, a_off, command_cwd)
                 if assign_cwd is None:
                     return None
             if assign_cwd is None:
@@ -2182,17 +2184,20 @@ def _match_has_expected_executable(match: re.Match[str], pattern: re.Pattern) ->
     return word is not None and basename_pattern.fullmatch(Path(word).name) is not None
 
 # The hook receives a shell command string and one overall exit status, not an
-# execution trace. AND/OR lists can be reasoned about conservatively, but shell
-# compound commands and heredocs cannot: an interpreter token may live in a
-# skipped branch, a zero-iteration loop, a function body, or heredoc content.
-# Reject the whole command in those cases rather than fabricate provenance.
+# execution trace. AND/OR lists can be reasoned about conservatively, and
+# closed top-level heredocs are validated and blanked via
+# `_shell_text_for_execution_proof` (using `io_observer.read_shell`), while
+# shell compound commands and here-strings (`<<<`) remain rejected: an
+# interpreter token may live in a skipped branch, a zero-iteration loop, or a
+# function body. Reject the whole command in those cases rather than fabricate
+# provenance.
 _CONTROL_BOUNDARY = r"(?:^|&&|\|\||[;|\n])"
 RX_UNSUPPORTED_SHELL_STRUCTURE = re.compile(
     rf"(?m){_CONTROL_BOUNDARY}[ \t]*"
     r"(?:if|then|elif|else|fi|for|while|until|do|done|case|esac|select|function|coproc)\b"
     rf"|{_CONTROL_BOUNDARY}[ \t]*[A-Za-z_][A-Za-z0-9_]*[ \t]*\([ \t]*\)[ \t]*\{{"
     rf"|{_CONTROL_BOUNDARY}[ \t]*\{{"
-    r"|<<-?"
+    r"|<<<"
 )
 
 
@@ -2707,7 +2712,7 @@ def _simple_cd_status(
         # another operand (`cd nested -P` is "too many arguments" on current
         # bash), so it must land in `arguments` and force the unknown path.
         options_done = True
-    if len(arguments) != 1 or arguments[0] == "-" or "$" in arguments[0]:
+    if len(arguments) != 1 or arguments[0] == "-" or any(c in arguments[0] for c in ("$", "<", ">")):
         return None, cwd
     target = _expanded_static_path(arguments[0])
     if target is None:
@@ -3572,7 +3577,7 @@ _CWD_AFFECTING_BUILTINS = {"pushd", "popd", "source", ".", "eval"}
 # The builtins whose whole job is to move the cwd (`cd` is modeled apart).
 _CWD_DIRECTORY_BUILTINS = {"pushd", "popd"}
 _BUILTIN_LAUNCHER_PREFIXES = {"command", "builtin", "time"}
-_REDIRECTION_TOKEN_RE = re.compile(r"^(?:\d+|&)?(?:>>|>\||<>|>|<)")
+_REDIRECTION_TOKEN_RE = re.compile(r"^(?:\d+|&)?(?:>>|>\||<>|<<-|<<|>|<)")
 
 
 def _strip_redirection_prefix(
@@ -4826,6 +4831,127 @@ def _list_operators_after(bash_cmd: str, offset: int) -> list[str] | None:
     return None if has_later_list or ambiguous else operators
 
 
+_TRAILING_BLANK_LINES_RX = re.compile(r"(?:\n[ \t]*)+$")
+_TOP_LIST_SPLIT_RX = re.compile(r"&&|\|\||;|(?<![<>|])&(?![>&])")
+_TOP_PIPE_SPLIT_RX = re.compile(r"(?<!>)\|&?")
+
+
+def _opener_reads_heredoc_into_current_shell(
+    top_text: str, raw_text: str
+) -> bool:
+    """True when any pipeline containing ``<<`` on a heredoc opener runs
+    ``source``, ``.``, or ``eval`` (which would execute the heredoc in the
+    current shell) or cannot be decoded cleanly."""
+    list_bounds = [0]
+    for match in _TOP_LIST_SPLIT_RX.finditer(top_text):
+        list_bounds.extend((match.start(), match.end()))
+    list_bounds.append(len(top_text))
+    for i in range(0, len(list_bounds), 2):
+        l_start, l_end = list_bounds[i], list_bounds[i + 1]
+        if "<<" not in top_text[l_start:l_end]:
+            continue
+        pipe_bounds = [l_start]
+        for pmatch in _TOP_PIPE_SPLIT_RX.finditer(top_text, l_start, l_end):
+            pipe_bounds.extend((pmatch.start(), pmatch.end()))
+        pipe_bounds.append(l_end)
+        for j in range(0, len(pipe_bounds), 2):
+            p_start, p_end = pipe_bounds[j], pipe_bounds[j + 1]
+            raw_words = _raw_shell_words(raw_text[p_start:p_end])
+            if raw_words is None:
+                return True
+            decoded: list[str] = []
+            for raw_word in raw_words:
+                word = _decode_shell_word(raw_word)
+                if word is None:
+                    return True
+                decoded.append(word)
+            stripped = _strip_assignments(decoded)
+            while stripped and stripped[0] == "!":
+                stripped = _strip_assignments(stripped[1:])
+            while stripped and stripped[0] in _BUILTIN_LAUNCHER_PREFIXES:
+                launcher = stripped[0]
+                rest = stripped[1:]
+                if launcher == "time":
+                    if rest[:1] == ["-p"]:
+                        rest = rest[1:]
+                elif launcher == "command":
+                    while rest and rest[0].startswith("-") and rest[0] not in {"-", "--"}:
+                        flags = set(rest[0][1:])
+                        if not flags or flags - {"p", "V", "v"}:
+                            break
+                        if flags & {"V", "v"}:
+                            rest = []
+                            break
+                        rest = rest[1:]
+                if rest[:1] == ["--"]:
+                    rest = rest[1:]
+                stripped = _strip_assignments(rest)
+            if stripped and stripped[0] in {"source", ".", "eval"}:
+                return True
+    return False
+
+
+@functools.lru_cache(maxsize=4)
+def _shell_text_for_execution_proof(bash_cmd: str) -> str | None:
+    """Return ``bash_cmd`` with proven-safe heredoc bodies and terminators
+    blanked to spaces (exact offsets preserved), or ``None`` to fail closed.
+
+    Reuses the canonical ``io_observer.read_shell`` parser. Fails closed on
+    CR/CRLF, uncertain or unterminated parses, unclosed or nested heredocs
+    (non-empty ``body.context`` or ``not body.clean_line``), opener lines
+    ending in a binary continuation operator (``&&``, ``||``, ``|``),
+    heredocs feeding ``source``/``.``/``eval``, and unquoted heredoc bodies
+    containing shell expansion (``$(``, ``${``, ``$[``, backtick) or a
+    trailing backslash.
+    """
+    if "<<" not in bash_cmd:
+        return bash_cmd
+    if "\r" in bash_cmd:
+        return None
+    import io_observer
+
+    reading = io_observer.read_shell(bash_cmd)
+    if reading.uncertain or reading.unterminated:
+        return None
+    if not reading.bodies:
+        return bash_cmd
+    for body in reading.bodies:
+        if not body.closed or body.context or not body.clean_line:
+            return None
+        opener_lines = [
+            ln
+            for ln in range(body.opener_line, body.first)
+            if reading.masked[ln] is not None and reading.top[ln] is not None
+        ]
+        if not opener_lines:
+            return None
+        tail_masked = reading.masked[opener_lines[-1]]
+        if tail_masked is None or tail_masked.rstrip(" \t").endswith(("&&", "||", "|")):
+            return None
+        top_text = "\n".join(reading.top[ln] or "" for ln in opener_lines)
+        raw_text = "\n".join(reading.lines[ln] for ln in opener_lines)
+        if _opener_reads_heredoc_into_current_shell(top_text, raw_text):
+            return None
+        if not body.quoted:
+            for body_line in reading.lines[body.first : body.last]:
+                if (
+                    "$(" in body_line
+                    or "${" in body_line
+                    or "$[" in body_line
+                    or "`" in body_line
+                    or body_line.endswith("\\")
+                ):
+                    return None
+    lines = list(reading.lines)
+    for body in reading.bodies:
+        for line_no in range(body.first, body.last + 1):
+            lines[line_no] = " " * len(lines[line_no])
+    blanked = "\n".join(lines)
+    if len(blanked) != len(bash_cmd):
+        return None
+    return blanked
+
+
 # Whole-command views every candidate match consults: cache them per command
 # instead of rescanning the command once per match.
 @functools.lru_cache(maxsize=4)
@@ -4835,7 +4961,10 @@ def _command_without_comments(bash_cmd: str) -> str | None:
 
 @functools.lru_cache(maxsize=4)
 def _has_unsupported_shell_structure(bash_cmd: str) -> bool:
-    unquoted_shell = _unquoted_shell_text(bash_cmd)
+    shell_text = _shell_text_for_execution_proof(bash_cmd)
+    if shell_text is None:
+        return True
+    unquoted_shell = _unquoted_shell_text(shell_text)
     return unquoted_shell is None or bool(
         RX_UNSUPPORTED_SHELL_STRUCTURE.search(unquoted_shell)
     )
@@ -4845,22 +4974,30 @@ def _match_is_proven_executed(
     bash_cmd: str, offset: int, bash_exit: int | None, initial_cwd: Path
 ) -> bool:
     """Conservatively decide whether a textual script match actually ran."""
-    command_without_comments = _command_without_comments(bash_cmd)
+    shell_text = _shell_text_for_execution_proof(bash_cmd)
+    if shell_text is None:
+        return False
+    if shell_text[offset : offset + 1] != bash_cmd[offset : offset + 1]:
+        return False
+    command_without_comments = _command_without_comments(shell_text)
     if command_without_comments is None:
         return False
-    if command_without_comments[offset : offset + 1] != bash_cmd[offset : offset + 1]:
+    if command_without_comments[offset : offset + 1] != shell_text[offset : offset + 1]:
         return False
     if _has_unsupported_shell_structure(bash_cmd):
         return False
-    if _command_effective_cwd(bash_cmd, offset, initial_cwd) is None:
+    if _command_effective_cwd(shell_text, offset, initial_cwd) is None:
         return False
-    before_ops, _, before_ambiguous = _control_context_before(bash_cmd, offset)
+    before_ops, _, before_ambiguous = _control_context_before(shell_text, offset)
     if before_ambiguous:
         return False
     if not before_ops:
         # The first command in an AND-OR list always executes.
         return True
-    after_ops = _list_operators_after(bash_cmd, offset)
+    trimmed = _TRAILING_BLANK_LINES_RX.sub("", command_without_comments)
+    if offset >= len(trimmed):
+        return False
+    after_ops = _list_operators_after(trimmed, offset)
     if after_ops is None:
         # The overall exit status belongs to a later list or an unsupported
         # compound construct, so it cannot prove this conditional branch ran.
@@ -4868,7 +5005,7 @@ def _match_is_proven_executed(
     all_ops = before_ops + after_ops
     if all(operator == "&&" for operator in all_ops):
         return bash_exit == 0 or _and_prefix_is_proven_successful(
-            bash_cmd, offset, initial_cwd
+            shell_text, offset, initial_cwd
         )
     if all(operator == "||" for operator in all_ops):
         # A nonzero final status proves every OR alternative ran and failed.
@@ -4876,7 +5013,7 @@ def _match_is_proven_executed(
         # still proven to run when every preceding alternative has a known
         # failure (notably ``cd missing || python a.py``).
         return (bash_exit is not None and bash_exit != 0) or _or_prefix_is_proven_failed(
-            bash_cmd, offset, initial_cwd
+            shell_text, offset, initial_cwd
         )
     return False
 
@@ -5883,6 +6020,7 @@ def _detect_runners(
     raw_entries: list[str | None] | None = None,
     uncollapsed_paths: list[Path | None] | None = None,
     entry_has_expansion: list[bool | None] | None = None,
+    shell_cmd: str | None = None,
 ) -> list[tuple[Path | None, str | None, Path | None]]:
     """Detect proven pipeline-runner and shell-script executions.
 
@@ -5893,35 +6031,43 @@ def _detect_runners(
     ``launch_cwds``, the directory each runner was started in (before any
     `--directory` change; None when unknown) is appended likewise.
     """
+    if shell_cmd is None:
+        shell_cmd = (
+            _shell_text_for_execution_proof(bash_cmd)
+            if require_execution_evidence
+            else bash_cmd
+        )
+        if shell_cmd is None:
+            return []
     out: list[tuple[Path | None, str | None, Path | None]] = []
     for pattern in RUNNER_PATTERNS:
-        for m in _scan_word_pattern(pattern, bash_cmd):
+        for m in _scan_word_pattern(pattern, shell_cmd):
             word = _runner_word(m)
             if word is None:
                 continue
-            effective_cwd = _command_effective_cwd(bash_cmd, m.start(), cwd)
+            effective_cwd = _command_effective_cwd(shell_cmd, m.start(), cwd)
             if effective_cwd is None:
                 continue
             if require_execution_evidence and not _match_is_proven_executed(
                 bash_cmd, m.start(), bash_exit, cwd
             ):
                 continue
-            fragment = _simple_command_suffix(bash_cmd, m.start())
+            fragment = _simple_command_suffix(shell_cmd, m.start())
             if fragment is None:
                 continue
             argv = _simple_command_argv(fragment)
             if not argv or argv[0] != word:
                 continue
-            prefix = _command_prefix_before(bash_cmd, m.start()) or []
+            prefix = _command_prefix_before(shell_cmd, m.start()) or []
             run = _runner_detection(
-                argv, effective_cwd, _runner_environment(bash_cmd, prefix)
+                argv, effective_cwd, _runner_environment(shell_cmd, prefix)
             )
             if run is None:
                 continue
             # An unmodeled directory change (a CDPATH-searched `cd`, `pushd`,
             # `cd -`, ...): the run's directory is a
             # guess, so its relative I/O and entry file prove nothing.
-            cwd_unknown = _effective_cwd_unknown(bash_cmd, m.start(), cwd)
+            cwd_unknown = _effective_cwd_unknown(shell_cmd, m.start(), cwd)
             if run.run_dir_unknown or cwd_unknown:
                 io_cwd = None
             elif run.run_dir is None:
@@ -5993,6 +6139,13 @@ def _detect_scripts_with_cwd(
     and the script word, so the step's settings can be read from that
     stage's own argv.
     """
+    shell_cmd = (
+        _shell_text_for_execution_proof(bash_cmd)
+        if require_execution_evidence
+        else bash_cmd
+    )
+    if shell_cmd is None:
+        return []
     out: list[tuple[Path | UnresolvedScript | None, str | None, Path | None]] = []
     seen_paths: set[tuple[Path, Any]] = set()
     seen_unresolved: set[tuple[UnresolvedScript, Path, str]] = set()
@@ -6036,17 +6189,17 @@ def _detect_scripts_with_cwd(
     inline_patterns = (RX_PYTHON_C, RX_R_E, RX_RSCRIPT_E) if include_inline else ()
     for pattern in inline_patterns:
         inline_language = "python" if pattern is RX_PYTHON_C else "r"
-        for m in _scan_word_pattern(pattern, bash_cmd):
+        for m in _scan_word_pattern(pattern, shell_cmd):
             if not _match_has_expected_executable(m, pattern):
                 continue
             r_argv = None
             if pattern in (RX_R_E, RX_RSCRIPT_E):
                 r_argv = _r_inline_argv(
-                    bash_cmd, m.start(), rscript=pattern is RX_RSCRIPT_E
+                    shell_cmd, m.start(), rscript=pattern is RX_RSCRIPT_E
                 )
                 if r_argv.stopped:
                     continue
-            effective_cwd = _command_effective_cwd(bash_cmd, m.start(), cwd)
+            effective_cwd = _command_effective_cwd(shell_cmd, m.start(), cwd)
             if effective_cwd is None:
                 continue
             if require_execution_evidence and not _match_is_proven_executed(
@@ -6065,15 +6218,15 @@ def _detect_scripts_with_cwd(
             if r_argv is not None and r_argv.expressions:
                 src = "\n".join(r_argv.expressions)
             src = InlineSource(src, inline_language)
-            identity = (src, effective_cwd, _stage_key(bash_cmd, m.start()))
+            identity = (src, effective_cwd, _stage_key(shell_cmd, m.start()))
             if identity not in seen_inline:
-                out.append((None, src, _known_io_cwd(bash_cmd, m.start(), cwd, effective_cwd)))
+                out.append((None, src, _known_io_cwd(shell_cmd, m.start(), cwd, effective_cwd)))
                 record(m.start(), "inline", operand=m.start("source_word"))
                 seen_inline.add(identity)
-    for m in _scan_word_pattern(RX_PYTHON_M, bash_cmd):
+    for m in _scan_word_pattern(RX_PYTHON_M, shell_cmd):
         if not _match_has_expected_executable(m, RX_PYTHON_M):
             continue
-        effective_cwd = _command_effective_cwd(bash_cmd, m.start(), cwd)
+        effective_cwd = _command_effective_cwd(shell_cmd, m.start(), cwd)
         if effective_cwd is None:
             continue
         if require_execution_evidence and not _match_is_proven_executed(
@@ -6084,9 +6237,9 @@ def _detect_scripts_with_cwd(
         if module in IGNORED_PYTHON_MODULES:
             continue
         source = f"# Python module execution: {module}"
-        identity = (source, effective_cwd, _stage_key(bash_cmd, m.start()))
+        identity = (source, effective_cwd, _stage_key(shell_cmd, m.start()))
         if identity not in seen_inline:
-            out.append((None, source, _known_io_cwd(bash_cmd, m.start(), cwd, effective_cwd)))
+            out.append((None, source, _known_io_cwd(shell_cmd, m.start(), cwd, effective_cwd)))
             record(m.start(), "module", module, operand=m.start("module"))
             seen_inline.add(identity)
     for pattern in (
@@ -6096,22 +6249,22 @@ def _detect_scripts_with_cwd(
         RX_R_CMD_BATCH_PATH,
         RX_JUPYTER_SCRIPT_PATH,
     ):
-        for m in _scan_word_pattern(pattern, bash_cmd):
+        for m in _scan_word_pattern(pattern, shell_cmd):
             if not _match_has_expected_executable(m, pattern):
                 continue
             r_script = None
             if pattern is RX_R_FILE_PATH:
-                r_script = _r_file_script(bash_cmd, m)
+                r_script = _r_file_script(shell_cmd, m)
             elif pattern is RX_R_CMD_BATCH_PATH:
-                r_script = _r_batch_script(bash_cmd, m)
+                r_script = _r_batch_script(shell_cmd, m)
             if pattern in (RX_R_FILE_PATH, RX_R_CMD_BATCH_PATH) and r_script is None:
                 continue
             if (
                 pattern is RX_JUPYTER_SCRIPT_PATH
-                and _jupyter_match_has_terminal_option(bash_cmd, m.start())
+                and _jupyter_match_has_terminal_option(shell_cmd, m.start())
             ):
                 continue
-            effective_cwd = _command_effective_cwd(bash_cmd, m.start(), cwd)
+            effective_cwd = _command_effective_cwd(shell_cmd, m.start(), cwd)
             if effective_cwd is None:
                 continue
             if require_execution_evidence and not _match_is_proven_executed(
@@ -6129,11 +6282,11 @@ def _detect_scripts_with_cwd(
                             r_script.text, pattern is RX_R_CMD_BATCH_PATH
                         ),
                         effective_cwd,
-                        _stage_key(bash_cmd, m.start()),
+                        _stage_key(shell_cmd, m.start()),
                     )
                     if unresolved_key not in seen_unresolved:
                         out.append((unresolved_key[0], None,
-                                    _known_io_cwd(bash_cmd, m.start(), cwd, effective_cwd)))
+                                    _known_io_cwd(shell_cmd, m.start(), cwd, effective_cwd)))
                         record(m.start(), "unresolved", r_script.text,
                                "r-file" if pattern is RX_R_FILE_PATH else None)
                         seen_unresolved.add(unresolved_key)
@@ -6169,8 +6322,8 @@ def _detect_scripts_with_cwd(
             # was fully modeled; an unmodeled `pushd`/`source`/flagged-cd
             # form means the pointer's directory is unknown (issue #71).
             expanded = None
-            _, prefix_cwd_modeled = _effective_cwd_state(bash_cmd, m.start(), cwd)
-            cwd_unknown = _effective_cwd_unknown(bash_cmd, m.start(), cwd)
+            _, prefix_cwd_modeled = _effective_cwd_state(shell_cmd, m.start(), cwd)
+            cwd_unknown = _effective_cwd_unknown(shell_cmd, m.start(), cwd)
             if prefix_cwd_modeled and not cwd_unknown:
                 expanded = _accessor_expanded_script_path(
                     m.group("path"), raw_path, effective_cwd
@@ -6188,7 +6341,7 @@ def _detect_scripts_with_cwd(
                         unresolved_key = (
                             UnresolvedScript(raw_path, cwd_unknown=True),
                             effective_cwd,
-                            _stage_key(bash_cmd, m.start()),
+                            _stage_key(shell_cmd, m.start()),
                         )
                         if unresolved_key not in seen_unresolved:
                             out.append((unresolved_key[0], None, None))
@@ -6212,7 +6365,7 @@ def _detect_scripts_with_cwd(
                 continue
             if _is_managed_utility_path(canonical):
                 continue
-            stage_key = (path, _stage_key(bash_cmd, m.start()))
+            stage_key = (path, _stage_key(shell_cmd, m.start()))
             if stage_key not in seen_paths:
                 has_unquoted_glob = (
                     _has_unquoted_glob_or_tilde(m.group("path"))
@@ -6247,13 +6400,14 @@ def _detect_scripts_with_cwd(
         raw_entries=runner_raw_entries,
         uncollapsed_paths=runner_uncollapsed_paths,
         entry_has_expansion=runner_has_expansions,
+        shell_cmd=shell_cmd,
     )
     for (path, source, io_cwd), offset, launch_cwd, raw_entry, uncollapsed_path, has_exp in zip(
             runners, runner_offsets, runner_launch_cwds, runner_raw_entries,
             runner_uncollapsed_paths, runner_has_expansions):
         # Each runner stage is its own run: the same Snakefile with two
         # different config files is two events, each with its own settings.
-        stage = _stage_key(bash_cmd, offset)
+        stage = _stage_key(shell_cmd, offset)
         if path is not None:
             if (path, stage) not in seen_paths:
                 out.append((path, None, io_cwd))
@@ -10186,10 +10340,11 @@ def build_step(
     or tilde the shell would rewrite), they are appended to
     ``literal_args`` so the script's argparse options can be resolved.
     ``literal_only`` stops there, before any config file is hashed."""
+    shell_cmd = _shell_text_for_execution_proof(bash_cmd) or bash_cmd
     if invocation and invocation.get("kind") == "runner" and invocation.get("offset") is None:
         # Only an unambiguous runner stage is used: with several runner
         # words, which stage this detection ran is not known here.
-        found = list(_RUNNER_WORD_RX.finditer(bash_cmd))
+        found = list(_RUNNER_WORD_RX.finditer(shell_cmd))
         if len(found) == 1:
             invocation = {**invocation, "offset": found[0].start(1)}
         elif len(found) > 1:
@@ -10198,13 +10353,13 @@ def build_step(
         kind = (invocation or {}).get("kind") or "unknown"
         return {"partial": True, "reason": f"{kind}-argv-not-captured"}
     offset = invocation["offset"]
-    start = _simple_command_start(bash_cmd, offset)
-    suffix = _simple_command_suffix(bash_cmd, offset)
+    start = _simple_command_start(shell_cmd, offset)
+    suffix = _simple_command_suffix(shell_cmd, offset)
     argv = _simple_command_argv(suffix) if suffix is not None else None
     step: dict[str, Any] = {}
     if not argv:
         return {"partial": True, "reason": "unmodeled-shell-structure"}
-    env, wrappers, prefix_partial = _prefix_settings(bash_cmd[start:offset])
+    env, wrappers, prefix_partial = _prefix_settings(shell_cmd[start:offset])
     interpreter = _interpreter_name(argv[0])
     kind = invocation.get("kind")
     # Where the step's own operands begin.
@@ -13517,10 +13672,11 @@ def main() -> int:
     unreadable: list[tuple[str, str]] = []
     budget = ConfigBudget()
     hash_budget = _HashBudget()
+    shell_cmd = _shell_text_for_execution_proof(args.bash_cmd) or args.bash_cmd
     # Several runner stages in one call: the n-th runner detection is the
     # n-th runner word, but only when the counts agree (a runner name in an
     # echo would otherwise shift every stage).
-    runner_matches = list(_RUNNER_WORD_RX.finditer(args.bash_cmd))
+    runner_matches = list(_RUNNER_WORD_RX.finditer(shell_cmd))
     runner_words = [m.start(1) for m in runner_matches]
     runner_names = {os.path.basename(m.group(1)) for m in runner_matches}
     runner_slots = [i for i, inv in enumerate(invocations) if inv.get("kind") == "runner"]
@@ -13538,7 +13694,7 @@ def main() -> int:
     detections = detections[:MAX_EVENTS_PER_CALL]
     # Single O(N) stage-span index computed once for the capped (<=64) emitted events,
     # avoiding quadratic rescans in `_detect_scripts_with_cwd`.
-    stage_spans = _split_stage_spans(args.bash_cmd)
+    stage_spans = _split_stage_spans(shell_cmd)
     stage_starts = [s for s, _ in stage_spans]
     stage_exp_cache: dict[tuple[int, int], bool] = {}
 
@@ -13553,7 +13709,7 @@ def main() -> int:
         span = stage_spans[idx]
         cached = stage_exp_cache.get(span)
         if cached is None:
-            cached = _has_unquoted_glob_or_tilde(args.bash_cmd[span[0]:span[1]])
+            cached = _has_unquoted_glob_or_tilde(shell_cmd[span[0]:span[1]])
             stage_exp_cache[span] = cached
         return cached
 
