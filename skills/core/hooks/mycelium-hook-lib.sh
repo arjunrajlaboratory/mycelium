@@ -2041,8 +2041,32 @@ sys.stdout.write(value)
 
 MYCELIUM__PY_BASH_EXIT='
 import json, os, re, stat, sys
+
+_BIG_INT = object()
+_ID_RX = re.compile(r"[A-Za-z0-9._-]{1,128}")
+_MAX_EXIT_ABS = 1000000
+
+def bounded_int(text):
+    if len(text) > 32:
+        return _BIG_INT
+    return int(text)
+
+def is_bounded_exit(value):
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and -_MAX_EXIT_ABS <= value <= _MAX_EXIT_ABS
+    )
+
+def valid_id(value):
+    return (
+        isinstance(value, str)
+        and value not in (".", "..")
+        and bool(_ID_RX.fullmatch(value))
+    )
+
 try:
-    payload = json.load(sys.stdin)
+    payload = json.load(sys.stdin, parse_int=bounded_int)
 except Exception:
     payload = None
 if not isinstance(payload, dict):
@@ -2050,62 +2074,73 @@ if not isinstance(payload, dict):
 response = payload.get("tool_response")
 
 keys = ("exit_code", "exitCode", "return_code", "returncode")
+program_output_keys = ("output", "aggregated_output", "formatted_output")
 
-def find_structured(value):
+def find_structured(value, allow_str=True):
     if isinstance(value, dict):
         for key in keys:
             candidate = value.get(key)
-            if isinstance(candidate, int) and not isinstance(candidate, bool):
+            if is_bounded_exit(candidate):
                 return candidate
+        is_text_block = value.get("type") == "input_text"
         for key, candidate in value.items():
             if key in ("stdout", "stderr"):
                 continue
-            found = find_structured(candidate)
+            if key in program_output_keys and isinstance(candidate, str):
+                continue
+            child_allow_str = is_text_block and key == "text"
+            if isinstance(candidate, str) and not child_allow_str:
+                continue
+            found = find_structured(candidate, allow_str=child_allow_str)
             if found is not None:
                 return found
     elif isinstance(value, list):
         for candidate in value:
-            found = find_structured(candidate)
+            found = find_structured(candidate, allow_str=False)
             if found is not None:
                 return found
-    elif isinstance(value, str):
+    elif allow_str and isinstance(value, str):
         # Code-mode local tools expose model-facing output as input_text blocks.
         # Their text can itself be the JSON serialization of the structured
         # command result, so recurse through that serialization.
         try:
-            decoded = json.loads(value)
+            decoded = json.loads(value, parse_int=bounded_int)
         except Exception:
             decoded = None
         if decoded is not None and decoded != value:
-            found = find_structured(decoded)
+            found = find_structured(decoded, allow_str=False)
             if found is not None:
                 return found
     return None
 
-def find_textual(value):
+def find_textual(value, allow_json=True):
     if isinstance(value, dict):
         # stdout and stderr are what the command printed, never a host
         # header: a command whose output starts "Exit code 7" exited 0.
         for key, candidate in value.items():
             if key in ("stdout", "stderr"):
                 continue
-            found = find_textual(candidate)
+            found = find_textual(
+                candidate,
+                allow_json=(allow_json and key not in program_output_keys),
+            )
             if found is not None:
                 return found
     elif isinstance(value, list):
         for candidate in value:
-            found = find_textual(candidate)
+            found = find_textual(candidate, allow_json=allow_json)
             if found is not None:
                 return found
     elif isinstance(value, str):
-        try:
-            decoded = json.loads(value)
-        except Exception:
-            decoded = None
-        if decoded is not None and decoded != value:
-            found = find_textual(decoded)
-            if found is not None:
-                return found
+        if allow_json:
+            try:
+                decoded = json.loads(value, parse_int=bounded_int)
+            except Exception:
+                decoded = None
+            if decoded is not None and decoded != value:
+                found = find_textual(decoded, allow_json=False)
+                if found is not None:
+                    return found
         # Only the hosts own header is exit evidence: a line of the header
         # block before an "Output:" line (Codex puts "Process exited with
         # code N" after Chunk ID and Wall time lines), or, with no such
@@ -2121,29 +2156,32 @@ def find_textual(value):
             match = re.search(r"(?mi)^[ \t]*" + exit_rx, header)
         else:
             match = re.match(r"\s*" + exit_rx, value, re.IGNORECASE)
-        if match:
-            return int(match.group(1))
+        if match and len(match.group(1)) <= 16:
+            parsed = int(match.group(1))
+            if is_bounded_exit(parsed):
+                return parsed
     return None
 
 def find_codex_transcript(data):
     tid = data.get("tool_use_id")
     tpath = data.get("transcript_path")
-    if (
-        not isinstance(tid, str)
-        or tid in (".", "..")
-        or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", tid)
-    ):
+    if not valid_id(tid):
         return None, False
-    aid = data.get("agent_id")
     sid = data.get("session_id")
-    if aid is not None and aid != "":
-        if not isinstance(aid, str):
+    aid = data.get("agent_id")
+    atype = data.get("agent_type")
+    if sid is not None and not valid_id(sid):
+        return None, False
+    if aid is not None:
+        if not valid_id(aid):
             return None, False
         expected_tid = aid
-    elif isinstance(sid, str) and sid:
-        expected_tid = sid
     else:
-        return None, False
+        if atype is not None and atype != "":
+            return None, False
+        if sid is None:
+            return None, False
+        expected_tid = sid
     if (
         not isinstance(tpath, str)
         or "\0" in tpath
@@ -2219,7 +2257,7 @@ def find_codex_transcript(data):
         while left > 0:
             chunk = os.read(fd, min(left, 1 << 20))
             if not chunk:
-                break
+                return None, True
             chunks.append(chunk)
             left -= len(chunk)
     except (OSError, ValueError):
@@ -2250,11 +2288,12 @@ def find_codex_transcript(data):
             b"CommandExecution" in stripped
             or b"item_completed" in stripped
             or b"item_started" in stripped
+            or b"\\u" in stripped
         )
         if not has_lifecycle and needle not in stripped:
             continue
         try:
-            line = json.loads(stripped)
+            line = json.loads(stripped, parse_int=bounded_int)
         except (ValueError, RecursionError):
             doubtful = True
             continue
@@ -2272,7 +2311,7 @@ def find_codex_transcript(data):
         if item.get("id") != tid:
             continue
         if ptype == "item_started":
-            if found_code is not None:
+            if found_code is not None or body.get("thread_id") != expected_tid:
                 doubtful = True
             continue
         status = item.get("status")
@@ -2280,9 +2319,11 @@ def find_codex_transcript(data):
         valid = (
             body.get("thread_id") == expected_tid
             and isinstance(status, str)
-            and status in ("completed", "failed")
-            and isinstance(code, int)
-            and not isinstance(code, bool)
+            and is_bounded_exit(code)
+            and (
+                (status == "completed" and code == 0)
+                or (status == "failed" and code != 0)
+            )
         )
         if valid:
             if found_code is not None and (found_status, found_code) != (status, code):
@@ -2519,6 +2560,8 @@ out.flush()
 MYCELIUM__PC_RAW=""
 MYCELIUM__PC_ENC=""
 MYCELIUM__PC_HOST=""
+MYCELIUM__PC_CODEX_HOME=""
+MYCELIUM__PC_HOME=""
 MYCELIUM__PC_READY=false
 # Above this many bytes, comparing the payload on every cached read costs more
 # than starting a decoder, so large payloads keep one interpreter per field.
@@ -2617,8 +2660,12 @@ mycelium_payload_preload() {
   MYCELIUM__PC_READY=false
   MYCELIUM__PC_RAW=""
   MYCELIUM__PC_HOST=""
+  MYCELIUM__PC_CODEX_HOME=""
+  MYCELIUM__PC_HOME=""
   local __mycelium_host=""
   __mycelium_host="$(mycelium_hook_host)"
+  local __mycelium_codex_home="${CODEX_HOME+1:${CODEX_HOME}}"
+  local __mycelium_home="${HOME+1:${HOME}}"
   for var in $MYCELIUM__PC_SLOT_VARS; do
     unset "${var}_S" "${var}_O"
   done
@@ -2707,6 +2754,8 @@ mycelium_payload_preload() {
 
   MYCELIUM__PC_RAW="${!__mycelium_name}"
   MYCELIUM__PC_HOST="$__mycelium_host"
+  MYCELIUM__PC_CODEX_HOME="$__mycelium_codex_home"
+  MYCELIUM__PC_HOME="$__mycelium_home"
   MYCELIUM__PC_READY=true
   [[ "$restore_nocasematch" == false ]] || shopt -s nocasematch
   return 0
@@ -2728,7 +2777,11 @@ mycelium__payload_cached() {
     __mycelium_restore_nocasematch=true
     shopt -u nocasematch
   fi
-  if [[ "$__mycelium_slot" == "exit:" && "$(mycelium_hook_host)" != "$MYCELIUM__PC_HOST" ]]; then
+  if [[ "$__mycelium_slot" == "exit:" ]] && {
+    [[ "$(mycelium_hook_host)" != "$MYCELIUM__PC_HOST" ]] \
+      || [[ "${CODEX_HOME+1:${CODEX_HOME}}" != "$MYCELIUM__PC_CODEX_HOME" ]] \
+      || [[ "${HOME+1:${HOME}}" != "$MYCELIUM__PC_HOME" ]]
+  }; then
     [[ "$__mycelium_restore_nocasematch" == false ]] || shopt -s nocasematch
     return 1
   fi
@@ -2847,10 +2900,11 @@ mycelium_bash_exit() {
 # - Claude's PostToolUse fires only for a successful call and its response
 #   has no exit field, so the event is the evidence: 0. A number decoded from
 #   the response would come from the command's own output.
-# - Codex: structured response exit field when present, else the verified
-#   `item_completed` `CommandExecution` exit_code in Codex's rollout
-#   transcript (`transcript_path` under `$CODEX_HOME/sessions` or
-#   `~/.codex/sessions`), else legacy headers when no transcript_path is given.
+# - Codex: verified `item_completed` `CommandExecution` exit_code in Codex's
+#   rollout transcript (`transcript_path` under `$CODEX_HOME/sessions` or
+#   `~/.codex/sessions`), else structured response exit field (never from
+#   program output fields or doubtful transcripts), else legacy headers only
+#   when no transcript_path is given.
 # - Other hosts: the structured exit field or header of the response, when
 #   there is one.
 # Callers preload: opt:hook_event_name, get:tool_input.run_in_background,

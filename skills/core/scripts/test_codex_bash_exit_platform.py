@@ -322,6 +322,28 @@ def test_codex_subagent_matches_agent_id_thread_not_parent_session(tmp_path: Pat
     assert preloaded_bad == ""
     assert direct_bad == ""
 
+    # Negative controls (P2-4): agent_type without valid agent_id, invalid agent_id,
+    # and invalid session_id even alongside a valid agent_id all fail closed.
+    for extra in (
+        {"agent_type": "worker"},
+        {"agent_type": "worker", "agent_id": None},
+        {"agent_type": "worker", "agent_id": ""},
+        {"agent_id": ""},
+        {"agent_id": ".."},
+    ):
+        p = _base_codex_payload(transcript, tid, tool_response="", extra=extra)
+        assert _run_bash_exit(p, codex_home=codex_home) == ("", ""), extra
+
+    _write_transcript(
+        transcript,
+        _item_event(tid, thread_id=SUBAGENT_ID, status="failed", exit_code=4),
+    )
+    for bad_sid in (123, "..", "", "bad/sid"):
+        p = _base_codex_payload(
+            transcript, tid, tool_response="", session_id=bad_sid, extra={"agent_id": SUBAGENT_ID}
+        )
+        assert _run_bash_exit(p, codex_home=codex_home) == ("", ""), bad_sid
+
 
 @pytest.mark.parametrize(
     ("name", "records_fn", "payload_overrides"),
@@ -359,6 +381,44 @@ def test_codex_subagent_matches_agent_id_thread_not_parent_session(tmp_path: Pat
         (
             "in-progress-status",
             lambda tid: [_item_event(tid, status="in_progress", exit_code=0)],
+            {},
+        ),
+        (
+            "contradictory-status-failed-exit-zero",
+            lambda tid: [_item_event(tid, status="failed", exit_code=0)],
+            {},
+        ),
+        (
+            "contradictory-status-completed-exit-nonzero",
+            lambda tid: [_item_event(tid, status="completed", exit_code=1)],
+            {},
+        ),
+        (
+            "huge-exit-code-out-of-range",
+            lambda tid: [_item_event(tid, status="failed", exit_code=10**7)],
+            {},
+        ),
+        (
+            "hundred-thousand-digit-exit-code",
+            lambda tid: [
+                '{"type":"event_msg","payload":{"type":"item_completed",'
+                f'"thread_id":"{SID}","item":{{"type":"CommandExecution",'
+                f'"id":"{tid}","status":"failed","exit_code":1{"0" * 100000}}}}}'
+            ],
+            {},
+        ),
+        (
+            "started-wrong-thread-before-completed",
+            lambda tid: [
+                _item_event(
+                    tid,
+                    event_type="item_started",
+                    thread_id="other-thread",
+                    status="in_progress",
+                    include_exit_code=False,
+                ),
+                _item_event(tid, event_type="item_completed", status="completed", exit_code=0),
+            ],
             {},
         ),
         (
@@ -408,7 +468,19 @@ def test_codex_subagent_matches_agent_id_thread_not_parent_session(tmp_path: Pat
                 (
                     '{"type":"event_msg","payload":{"type":"item_\\u0063ompleted",'
                     f'"thread_id":"{SID}","item":{{"type":"Command\\u0045xecution",'
-                    f'"id":"{tid}","status":"failed","exit_code":1}}}}'
+                    f'"id":"{tid}","status":"failed","exit_code":1}}}}}}'
+                ),
+            ],
+            {},
+        ),
+        (
+            "json-escaped-conflicting-keywords-and-id",
+            lambda tid: [
+                _item_event(tid, status="completed", exit_code=0),
+                (
+                    '{"type":"event_msg","payload":{"type":"item_\\u0063ompleted",'
+                    f'"thread_id":"{SID}","item":{{"type":"Command\\u0045xecution",'
+                    f'"id":"\\u0065{tid[1:]}","status":"failed","exit_code":1}}}}}}'
                 ),
             ],
             {},
@@ -420,8 +492,16 @@ def test_codex_subagent_matches_agent_id_thread_not_parent_session(tmp_path: Pat
                 (
                     '{"type":"event_msg","payload":{"type":"item_\\u0073tarted",'
                     f'"thread_id":"{SID}","item":{{"type":"Command\\u0045xecution",'
-                    f'"id":"{tid}","status":"in_progress"}}}}'
+                    f'"id":"{tid}","status":"in_progress"}}}}}}'
                 ),
+            ],
+            {},
+        ),
+        (
+            "torn-unicode-escaped-line",
+            lambda tid: [
+                _item_event(tid, status="completed", exit_code=0),
+                '{"type":"event_msg","payload":{"type":"item_\\u0063ompleted"',
             ],
             {},
         ),
@@ -452,7 +532,14 @@ def test_codex_malformed_or_contradictory_evidence_fails_closed(
 ) -> None:
     codex_home, transcript = _make_codex_home(tmp_path)
     tid = "exec-failclosed-1"
-    _write_transcript(transcript, *records_fn(tid))
+    records = records_fn(tid)
+    if name.startswith("json-escaped-"):
+        # Prove the escaped-keyword fixtures are valid JSON (testing semantic
+        # contradiction rather than a JSON syntax error).
+        for rec in records:
+            if isinstance(rec, str):
+                assert isinstance(json.loads(rec), dict), name
+    _write_transcript(transcript, *records)
     payload = _base_codex_payload(transcript, tid, tool_response="", extra=payload_overrides)
     if payload.get("transcript_path") is None:
         payload.pop("transcript_path", None)
@@ -463,21 +550,32 @@ def test_codex_malformed_or_contradictory_evidence_fails_closed(
     assert direct == "", name
 
 
-def test_codex_duplicate_identical_and_json_escaped_id_succeed(tmp_path: Path) -> None:
+def test_codex_json_escaped_id_standalone_and_duplicate_identical_succeed(tmp_path: Path) -> None:
     codex_home, transcript = _make_codex_home(tmp_path)
-    tid = "exec-dup-1"
-    escaped_record = json.dumps(_item_event(tid, status="failed", exit_code=5)).replace(
-        '"exec-dup-1"', '"\\u0065xec-dup-1"'
+
+    # 1. Standalone escaped-ID record (no unescaped duplicate) + unrelated \u line & huge int.
+    tid_esc = "exec-esc-1"
+    escaped_record = json.dumps(_item_event(tid_esc, status="failed", exit_code=5)).replace(
+        '"exec-esc-1"', '"\\u0065xec-esc-1"'
     )
+    assert json.loads(escaped_record)["payload"]["item"]["id"] == tid_esc
     _write_transcript(
         transcript,
+        '{"type":"note","text":"em dash \\u2014 ok","big":1' + "0" * 50000 + "}",
         escaped_record,
-        _item_event(tid, status="failed", exit_code=5),
     )
-    payload = _base_codex_payload(transcript, tid, tool_response="")
-    preloaded, direct = _run_bash_exit(payload, codex_home=codex_home)
-    assert preloaded == "5"
-    assert direct == "5"
+    payload_esc = _base_codex_payload(transcript, tid_esc, tool_response="")
+    assert _run_bash_exit(payload_esc, codex_home=codex_home) == ("5", "5")
+
+    # 2. Duplicate identical records succeed cleanly.
+    tid_dup = "exec-dup-1"
+    _write_transcript(
+        transcript,
+        _item_event(tid_dup, status="failed", exit_code=5),
+        _item_event(tid_dup, status="failed", exit_code=5),
+    )
+    payload_dup = _base_codex_payload(transcript, tid_dup, tool_response="")
+    assert _run_bash_exit(payload_dup, codex_home=codex_home) == ("5", "5")
 
 
 def test_codex_transcript_containment_rejects_symlinks_outside_traversal_and_fifo(
@@ -579,11 +677,35 @@ def test_codex_dict_stdout_and_list_spoofing_and_non_utf8_lines(tmp_path: Path) 
         payload = _base_codex_payload(transcript, tid, tool_response=spoof)
         assert _run_bash_exit(payload, codex_home=codex_home) == ("3", "3")
 
-    # Missing transcript record: stdout JSON must never spoof exit 0.
-    stdout_spoof_missing = _base_codex_payload(
-        transcript, "exec-missing-tid", tool_response={"stdout": '{"exit_code": 0}', "stderr": ""}
-    )
-    assert _run_bash_exit(stdout_spoof_missing, codex_home=codex_home) == ("", "")
+    # Missing transcript record: stdout/output/bare-list JSON must never spoof exit 0.
+    for spoof in (
+        {"stdout": '{"exit_code": 0}', "stderr": ""},
+        {"output": '{"exit_code": 0}'},
+        {"aggregated_output": '{"exit_code": 0}'},
+        {"formatted_output": '{"exit_code": 0}'},
+        ['{"exit_code": 0}'],
+    ):
+        spoof_missing = _base_codex_payload(transcript, "exec-missing-tid", tool_response=spoof)
+        assert _run_bash_exit(spoof_missing, codex_home=codex_home) == ("", ""), spoof
+
+    # Program-output string under `output` must not shadow real `metadata.exit_code` (both key orders),
+    # and bare string list elements are not decoded unless inside `{"type": "input_text", "text": ...}`.
+    for resp in (
+        {"output": '{"exit_code": 0}', "metadata": {"exit_code": 5}},
+        {"metadata": {"exit_code": 5}, "output": '{"exit_code": 0}'},
+        [{"type": "input_text", "text": '{"exit_code": 5}'}],
+    ):
+        no_tpath = {"hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_response": resp}
+        assert _run_bash_exit(no_tpath, host="codex", codex_home=codex_home) == ("5", "5"), resp
+        _, direct_claude = _run_bash_exit(no_tpath, host="claude", codex_home=codex_home, mode="direct")
+        assert direct_claude == "5", resp
+
+    bare_list_no_tpath = {
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_response": ['{"exit_code": 0}'],
+    }
+    assert _run_bash_exit(bare_list_no_tpath, host="codex", codex_home=codex_home) == ("", "")
 
     # Torn transcript + list envelope: doubtful transcript fails closed even over list.
     _write_transcript(
@@ -690,8 +812,15 @@ def test_unexported_host_var_and_host_flip_cache_isolation(tmp_path: Path) -> No
     assert pre == "6"
     assert direct == "6"
 
-    # Flipping MYCELIUM_HOOK_HOST from claude -> codex after preload must not reuse claude's cache,
+    # Flipping MYCELIUM_HOOK_HOST, CODEX_HOME, or HOME after preload must invalidate the `exit:` cache,
     # and enabling nocasematch with MYCELIUM_HOOK_HOST=CODEX must not falsely match cached codex.
+    other_codex_home = tmp_path / "other_codex_home"
+    (other_codex_home / "sessions").mkdir(parents=True)
+    fake_home = tmp_path / "fake_home"
+    home_transcript = fake_home / ".codex" / "sessions" / "2026" / "rollout-home.jsonl"
+    _write_transcript(home_transcript, _item_event(tid, status="failed", exit_code=8))
+    home_payload = _base_codex_payload(home_transcript, tid, tool_response="")
+
     env = {k: v for k, v in os.environ.items() if not k.startswith("MYCELIUM_")}
     env["CODEX_HOME"] = str(codex_home)
     script = (
@@ -704,10 +833,24 @@ def test_unexported_host_var_and_host_flip_cache_isolation(tmp_path: Path) -> No
         "MYCELIUM_HOOK_HOST=codex\n"
         "CODEX_OUT=$(mycelium_bash_exit INPUT || true)\n"
         "mycelium_payload_preload INPUT 'exit:'\n"
+        f"export CODEX_HOME={shlex.quote(str(other_codex_home))}\n"
+        "OTHER_CH_OUT=$(mycelium_bash_exit INPUT || true)\n"
+        f"export CODEX_HOME={shlex.quote(str(codex_home))}\n"
+        "mycelium_payload_preload INPUT 'exit:'\n"
         "shopt -s nocasematch\n"
         "MYCELIUM_HOOK_HOST=CODEX\n"
         "NOCASE_OUT=$(mycelium_bash_exit INPUT || true)\n"
-        "printf '%s\\t%s\\t%s\\n' \"$CLAUDE_OUT\" \"$CODEX_OUT\" \"$NOCASE_OUT\"\n"
+        "shopt -u nocasematch\n"
+        "MYCELIUM_HOOK_HOST=codex\n"
+        "unset CODEX_HOME\n"
+        f"HOME_INPUT={shlex.quote(json.dumps(home_payload))}\n"
+        f"export HOME={shlex.quote(str(tmp_path / 'empty_home'))}\n"
+        "mycelium_payload_preload HOME_INPUT 'exit:'\n"
+        "EMPTY_HOME_OUT=$(mycelium_bash_exit HOME_INPUT || true)\n"
+        f"export HOME={shlex.quote(str(fake_home))}\n"
+        "REAL_HOME_OUT=$(mycelium_bash_exit HOME_INPUT || true)\n"
+        "printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "
+        "\"$CLAUDE_OUT\" \"$CODEX_OUT\" \"$OTHER_CH_OUT\" \"$NOCASE_OUT\" \"$EMPTY_HOME_OUT\" \"$REAL_HOME_OUT\"\n"
     )
     proc = subprocess.run(
         ["/bin/bash", "-c", script],
@@ -718,7 +861,7 @@ def test_unexported_host_var_and_host_flip_cache_isolation(tmp_path: Path) -> No
         timeout=30,
         check=True,
     )
-    assert proc.stdout.rstrip("\n").split("\t") == ["", "6", ""]
+    assert proc.stdout.rstrip("\n").split("\t") == ["", "6", "", "", "", "8"]
 
 
 def test_codex_legacy_responses_without_transcript_and_structured_dict_still_decode(
