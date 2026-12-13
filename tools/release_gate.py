@@ -424,9 +424,10 @@ def _require_evidence(label: str, path: str) -> None:
 # references/antigravity-cli.md, "Approvals"): evidence blocks 4 and 5.
 AGY_APPROVAL_VERDICTS = ("approval A/B PASS", "hook check PASS")
 AGY_APPROVAL_FAILURES = ("approval A/B NOT PASSED", "hook check FAIL")
-# An App waiver names the App version last audited, so a new App version
-# shows up as needing its own run.
-_APP_VERSION = re.compile(r"\b\d+\.\d+(?:\.\d+)?\b")
+# An App waiver names the App version last audited ("App 2.39.0"), so a new
+# App version shows up as needing its own run. Another version in the reason
+# (agy's, the plugin's) does not count.
+_APP_VERSION = re.compile(r"\bApp v?\d+\.\d+(?:\.\d+)?\b")
 
 
 def _require_agy_approvals(path: str) -> None:
@@ -493,8 +494,8 @@ def resolve_host_audits(args: argparse.Namespace, report: GateReport) -> None:
     if app_waiver and not _APP_VERSION.search(app_waiver):
         raise GateFailure(
             "--waive-antigravity-app-audit must name the Antigravity App "
-            "version last audited (for example 'App 2.39.0 last audited; "
-            "agy approval A/B passed')"
+            "version last audited as 'App X.Y.Z' (for example 'App 2.39.0 "
+            "last audited; agy approval A/B passed')"
         )
     missing = [flag for _, flag, value in evidence_flags if value is None]
     if not app_evidence and not app_waiver:

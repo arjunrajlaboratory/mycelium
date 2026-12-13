@@ -55,7 +55,7 @@ What it enforces, in order (fail-fast):
      agy A/B cannot see: the App's Request Review dialogs, "Always Allow"
      grants and App-side settings. In other releases,
      `--waive-antigravity-app-audit "reason"` records the waiver, and the
-     reason must name the App version last audited (for example "App 2.39.0
+     reason must name the App version last audited as `App X.Y.Z` (for example "App 2.39.0
      last audited; agy approval A/B passed"), so a newer App shows up as
      needing a run. The CLI audit does not certify the App.
 

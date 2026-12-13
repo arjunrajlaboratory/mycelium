@@ -370,11 +370,11 @@ def test_antigravity_app_audit_needs_evidence_or_its_own_waiver(
     report = gate.GateReport(version="0.7.0")
     gate.resolve_host_audits(
         _audit_args(**evidence,
-                    waive_antigravity_app_audit="App unchanged since 0.11.0"),
+                    waive_antigravity_app_audit="App 2.38.1 unchanged since 0.11.0"),
         report,
     )
     assert "Antigravity CLI: " in report.host_audit
-    assert "Antigravity App: WAIVED: App unchanged since 0.11.0" in report.host_audit
+    assert "Antigravity App: WAIVED: App 2.38.1 unchanged since 0.11.0" in report.host_audit
 
 
 def test_all_four_host_audits_are_recorded(tmp_path: Path) -> None:
@@ -461,14 +461,25 @@ def test_agy_evidence_with_a_failed_run_is_refused(
         )
 
 
-def test_app_waiver_must_name_the_app_version(tmp_path: Path) -> None:
+@pytest.mark.parametrize("reason", [
+    "App unchanged",
+    # Versions of something other than the App do not count.
+    "App unchanged; agy 1.5.30 approval A/B passed",
+    "App unchanged since Mycelium 0.11.0",
+])
+def test_app_waiver_must_name_the_app_version(
+    tmp_path: Path, reason: str,
+) -> None:
     evidence = _evidence(tmp_path, "claude", "codex", "antigravity_cli")
     with pytest.raises(gate.GateFailure, match="App version last audited"):
         gate.resolve_host_audits(
-            _audit_args(**evidence,
-                        waive_antigravity_app_audit="App unchanged"),
+            _audit_args(**evidence, waive_antigravity_app_audit=reason),
             gate.GateReport(version="0.7.0"),
         )
+
+
+def test_app_waiver_naming_the_app_version_is_accepted(tmp_path: Path) -> None:
+    evidence = _evidence(tmp_path, "claude", "codex", "antigravity_cli")
     report = gate.GateReport(version="0.7.0")
     gate.resolve_host_audits(
         _audit_args(**evidence, waive_antigravity_app_audit=(
