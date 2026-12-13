@@ -14,6 +14,7 @@ or malformed step inputs whenever the wrapper forwards ``"$@"``.
 from __future__ import annotations
 
 import json
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -37,7 +38,7 @@ from test_lineage_declared_steps import (  # noqa: E402
     wrapper_ran,
     write_record,
 )
-from test_lineage_index import observation, sha, write_store  # noqa: E402
+from test_lineage_index import observation, sha, write_manifest, write_store  # noqa: E402
 
 pytestmark = pytest.mark.platform
 
@@ -143,16 +144,36 @@ def _seed_snakemake_case(repo: Path, wrapper_body: str, step_obj: Any) -> list[d
         {"argv": ["bash", "-x", "./run.sh"], "script_args": []},
         {"argv": ["bash", "--", "./run.sh", "--dry"], "script_args": []},
         {"argv": ["env", "FOO=1", "./run.sh", "--dry"], "script_args": []},
+        {"argv": ["env", "FOO=1", "./run.sh", "--force"], "script_args": []},
         {"argv": ["bash", "<v>"], "script_args": []},
         {"argv": ["analysis/ef/run.sh/", "--force"], "script_args": []},
+        # Contradictory wrapper paths in argv -> must fail closed (P2-3)
+        {"argv": ["bash", "/other/run.sh", "--force"], "script_args": []},
+        {"argv": ["/other/run.sh", "--force"], "script_args": []},
+        {"argv": ["other/run.sh", "--force"], "script_args": []},
+        {"argv": ["../other/run.sh"], "script_args": []},
+        {"argv": ["../ef/run.sh", "--force"], "script_args": []},
+        {"argv": ["<v>/run.sh", "--force"], "script_args": []},
+        {"argv": ["analysis/./ef/run.sh", "--force"], "script_args": []},
+        {"argv": ["extra/analysis/ef/run.sh", "--force"], "script_args": []},
+        # Incomplete modern runner step missing argv -> must fail closed (P2-1)
+        {"executable": "analysis/ef/run.sh", "interpreter": "run.sh", "script_args": []},
+        {"executable": "analysis/ef/run.sh", "script_args": []},
+        {"interpreter": "run.sh", "script_args": []},
         # Disagreement between script_args and argv -> must fail closed
         {"argv": ["./run.sh", "--dry"], "script_args": ["--force"]},
         {"argv": ["./run.sh", "--force"], "script_args": ["--dry"]},
         {"argv": ["./run.sh"], "script_args": ["--dry"]},
         {"argv": ["./run.sh"], "script_args": ["--force"]},
-        # Partial, truncated, or malformed step fields -> must fail closed
+        # Partial, truncated, or malformed step fields -> must fail closed (P2-2)
         {"argv": ["./run.sh"], "script_args": [], "partial": True, "reason": "unparsed-prefix"},
+        {"argv": ["./run.sh"], "script_args": [], "partial": None},
+        {"argv": ["./run.sh"], "script_args": [], "partial": False},
+        {"argv": ["./run.sh"], "script_args": [], "partial": {}},
         {"argv": ["./run.sh", "--force"], "script_args": [], "truncated": True},
+        {"argv": ["./run.sh", "--force"], "script_args": [], "truncated": []},
+        {"argv": ["./run.sh", "--force"], "script_args": [], "truncated": False},
+        {"argv": ["./run.sh", "--force"], "script_args": [], "truncated": None},
         {"argv": ["./run.sh", "x" * 64 + "\u2026[truncated]"], "script_args": []},
         {"argv": ["./run.sh", {"inline": "sha256:abc"}], "script_args": []},
         {"argv": [], "script_args": []},
@@ -175,7 +196,10 @@ def test_dvc_wrapper_argv_rejects_unsafe_unrecognized_disagreeing_or_partial(
     "step_obj",
     [
         {"argv": ["./run.sh"], "script_args": []},
+        {"argv": ["ef/run.sh", "--force"], "script_args": []},
+        {"argv": ["./ef/run.sh", "--force"], "script_args": []},
         {"argv": ["analysis/ef/run.sh"], "script_args": []},
+        {"argv": ["./analysis/ef/run.sh", "--force"], "script_args": []},
         {"argv": ["./run.sh", "--force"], "script_args": []},
         {"argv": ["./run.sh", "-f"], "script_args": []},
         {"argv": ["bash", "./run.sh"], "script_args": []},
@@ -194,6 +218,60 @@ def test_dvc_wrapper_argv_allows_verified_safe_invocations(
     writes = _seed_dvc_case(repo, DVC_WRAPPER_WITH_ARGV, step_obj)
     (write,) = writes
     assert [s["event_id"] for s in write["declared_steps"]] == [EVENT]
+
+
+def test_absolute_and_flag_prefixed_wrapper_paths_verified_strictly(repo: Path) -> None:
+    """[P2-3] Absolute paths must resolve to script_rel inside the repo; flag-prefixed
+    basenames under a shell (`bash -x.sh`) are rejected while `./-x.sh` is accepted."""
+    # Absolute path to same wrapper joins; absolute path to another wrapper in repo does NOT.
+    (repo / OUT).write_text("G\n", encoding="utf-8")
+    write_store(repo, [observation(repo, "c1", created=[(OUT, sha("G\n"))], pre=1, post=2)])
+    write_record(repo, [declared_step([], [entry(OUT, "G\n")])])
+
+    wrapper_ran(
+        repo,
+        "c1",
+        "analysis/ef/run.sh",
+        DVC_WRAPPER_WITH_ARGV,
+        extra_action={"step": {"argv": ["bash", str(repo / "analysis/other/run.sh"), "--force"], "script_args": []}},
+    )
+    assert all("declared_steps" not in w for w in li.query_path(li.load(repo), OUT)["writes"])
+
+    wrapper_ran(
+        repo,
+        "c1",
+        "analysis/ef/run.sh",
+        DVC_WRAPPER_WITH_ARGV,
+        extra_action={"step": {"argv": ["bash", str(repo / "analysis/ef/run.sh"), "--force"], "script_args": []}},
+    )
+    (write,) = li.query_path(li.load(repo), OUT)["writes"]
+    assert [s["event_id"] for s in write["declared_steps"]] == [EVENT]
+
+    # Flag-prefixed script basename `-x.sh`: `bash -x.sh` parses `-x.sh` as options -> reject!
+    flag_wrapper = (
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'dvc repro "$@" analysis/ef/dvc.yaml\n'
+    )
+    wrapper_ran(
+        repo,
+        "c1",
+        "-x.sh",
+        flag_wrapper,
+        extra_action={"step": {"argv": ["bash", "-x.sh", "--force"], "script_args": []}},
+    )
+    assert all("declared_steps" not in w for w in li.query_path(li.load(repo), OUT)["writes"])
+
+    # Explicit `./-x.sh` under bash does NOT start with `-` -> accepted.
+    wrapper_ran(
+        repo,
+        "c1",
+        "-x.sh",
+        flag_wrapper,
+        extra_action={"step": {"argv": ["bash", "./-x.sh", "--force"], "script_args": []}},
+    )
+    (write2,) = li.query_path(li.load(repo), OUT)["writes"]
+    assert [s["event_id"] for s in write2["declared_steps"]] == [EVENT]
 
 
 # ---------------------------------------------------------------------------
@@ -285,38 +363,23 @@ def test_snakemake_wrapper_without_argv_pass_still_joins_when_args_unknown(
 
 
 # ---------------------------------------------------------------------------
-# End-to-end with real extract_data_lineage_event.py + _commit_step redaction
+# End-to-end with real extract_data_lineage_event.py + real edl.commit_event
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "bash_cmd, should_join",
-    [
-        ("analysis/ef/run.sh", True),
-        ("analysis/ef/run.sh --force", True),
-        ("bash analysis/ef/run.sh", True),
-        ("bash analysis/ef/run.sh --force", True),
-        ("analysis/ef/run.sh --dry", False),
-        ("analysis/ef/run.sh --single-item", False),
-        ("bash analysis/ef/run.sh --dry", False),
-        ("bash -e analysis/ef/run.sh --dry", False),
-        ("env FOO=1 analysis/ef/run.sh --dry", False),
-    ],
-)
-@pytest.mark.parametrize("commit_redacted", [False, True])
-def test_end_to_end_real_extractor_step_shape(
-    repo: Path, bash_cmd: str, should_join: bool, commit_redacted: bool
-) -> None:
-    """Real `extract_data_lineage_event.py` step output (both raw and
-    allowlist-v1 commit-redacted) must enforce wrapper argv verification."""
-    run_sh = repo / "analysis/ef/run.sh"
-    run_sh.write_text(DVC_WRAPPER_WITH_ARGV, encoding="utf-8")
+def _run_real_extractor_event(
+    repo: Path,
+    bash_cmd: str,
+    *,
+    commit_redacted: bool,
+    cwd: Path | None = None,
+) -> dict[str, Any]:
     res = subprocess.run(
         [
             sys.executable,
             str(EXTRACTOR),
             "--cwd",
-            str(repo),
+            str(cwd or repo),
             "--ts",
             "2026-12-13T10:00:00Z",
             "--bash-cmd",
@@ -332,19 +395,158 @@ def test_end_to_end_real_extractor_step_shape(
         timeout=30,
     )
     recs = [json.loads(line) for line in res.stdout.splitlines() if line.strip()]
-    assert len(recs) == 1
-    step_obj = recs[0]["step"]
+    assert len(recs) == 1, f"expected 1 event for {bash_cmd!r}, got {len(recs)}"
+    rec = recs[0]
+    # Simulate the Pre-hook snapshot merge that attaches observation + pre-run proof
+    # while preserving the extractor's real `call_isolation`, `script`, `script_sha256`, and `step`.
+    rec["event_id"] = "e-c1"
+    rec["host"] = "claude"
+    rec["host_session_id"] = "s1"
+    rec["repo_root"] = str(repo)
+    rec["observation_id"] = "claude:c1"
+    rec["script_sha256_origin"] = "pre-run-proven"
     if commit_redacted:
-        step_obj = edl._commit_step(step_obj, {str(run_sh), "analysis/ef/run.sh"})
+        rec = edl.commit_event(rec)
+    return rec
 
-    writes = _seed_dvc_case(repo, DVC_WRAPPER_WITH_ARGV, step_obj)
+
+@pytest.mark.parametrize(
+    "bash_cmd, should_join",
+    [
+        ("analysis/ef/run.sh", True),
+        ("analysis/ef/run.sh --force", True),
+        ("bash analysis/ef/run.sh", True),
+        ("bash analysis/ef/run.sh --force", True),
+        ("cd analysis/ef && ./run.sh --force", True),
+        ("env FOO=1 analysis/ef/run.sh --force", True),
+        ("analysis/ef/run.sh --dry", False),
+        ("analysis/ef/run.sh --single-item", False),
+        ("bash analysis/ef/run.sh --dry", False),
+        ("bash -e analysis/ef/run.sh --dry", False),
+        ("env FOO=1 analysis/ef/run.sh --dry", False),
+    ],
+)
+@pytest.mark.parametrize("commit_redacted", [False, True])
+def test_end_to_end_real_extractor_step_shape(
+    repo: Path, bash_cmd: str, should_join: bool, commit_redacted: bool
+) -> None:
+    """Real `extract_data_lineage_event.py` + `edl.commit_event` output (preserving
+    real `call_isolation` and `step`) must enforce wrapper argv verification."""
+    (repo / OUT).write_text("G\n", encoding="utf-8")
+    (repo / "analysis/ef/run.sh").write_text(DVC_WRAPPER_WITH_ARGV, encoding="utf-8")
+    write_store(repo, [observation(repo, "c1", created=[(OUT, sha("G\n"))], pre=1, post=2)])
+    write_record(repo, [declared_step([], [entry(OUT, "G\n")])])
+
+    rec = _run_real_extractor_event(repo, bash_cmd, commit_redacted=commit_redacted)
+    assert rec.get("call_isolation") == "single-stage"
+    write_manifest(repo, "m-c1", actions=[rec])
+
+    writes = li.query_path(li.load(repo), OUT)["writes"]
     if should_join:
         (write,) = writes
         assert [s["event_id"] for s in write["declared_steps"]] == [EVENT]
     else:
         assert all("declared_steps" not in w for w in writes), (
-            f"expected fail-closed for cmd={bash_cmd!r} redacted={commit_redacted} step={step_obj!r}"
+            f"expected fail-closed for cmd={bash_cmd!r} redacted={commit_redacted} step={rec.get('step')!r}"
         )
+
+
+@pytest.mark.parametrize(
+    "wrapper_rel, cmd_kind, should_join",
+    [
+        ("analysis/my dir/run.sh", "rel_force", True),
+        ("analysis/my dir/run.sh", "abs_bash_force", True),
+        ("analysis/my dir/run.sh", "rel_dry", False),
+        ("analysis/caf\u00e9/run.sh", "rel_force", True),
+        ("analysis/caf\u00e9/run.sh", "rel_bash_force", True),
+        ("analysis/caf\u00e9/run.sh", "rel_dry", False),
+    ],
+)
+@pytest.mark.parametrize("commit_redacted", [False, True])
+def test_committed_paths_with_spaces_and_non_ascii_verify_correctly(
+    tmp_path: Path,
+    wrapper_rel: str,
+    cmd_kind: str,
+    should_join: bool,
+    commit_redacted: bool,
+) -> None:
+    """[P2-4] Committed `shlex.quote`-wrapped paths (spaces, non-ASCII, absolute or
+    relative, direct or under bash) still join for safe flags and reject `--dry`."""
+    root = tmp_path / "my project"
+    (root / ".living" / "log" / "data-lineage").mkdir(parents=True)
+    (root / ".mycelium").mkdir()
+    (root / "analysis/ef/outputs").mkdir(parents=True)
+    (root / OUT).write_text("G\n", encoding="utf-8")
+
+    wrapper_path = root / wrapper_rel
+    wrapper_path.parent.mkdir(parents=True, exist_ok=True)
+    wrapper_path.write_text(DVC_WRAPPER_WITH_ARGV, encoding="utf-8")
+
+    if cmd_kind == "rel_force":
+        bash_cmd = f"{shlex.quote(wrapper_rel)} --force"
+    elif cmd_kind == "rel_bash_force":
+        bash_cmd = f"bash {shlex.quote(wrapper_rel)} --force"
+    elif cmd_kind == "abs_bash_force":
+        bash_cmd = f"bash {shlex.quote(str(wrapper_path))} --force"
+    else:
+        bash_cmd = f"{shlex.quote(wrapper_rel)} --dry"
+
+    write_store(root, [observation(root, "c1", created=[(OUT, sha("G\n"))], pre=1, post=2)])
+    write_record(root, [declared_step([], [entry(OUT, "G\n")])])
+    rec = _run_real_extractor_event(root, bash_cmd, commit_redacted=commit_redacted)
+    if commit_redacted:
+        # Confirm commit_event actually shlex-quoted the path token in step["argv"].
+        path_tok = rec["step"]["argv"][1] if rec["step"]["argv"][0] == "bash" else rec["step"]["argv"][0]
+        assert path_tok.startswith("'") and path_tok.endswith("'")
+    write_manifest(root, "m-c1", actions=[rec])
+
+    writes = li.query_path(li.load(root), OUT)["writes"]
+    if should_join:
+        (write,) = writes
+        assert [s["event_id"] for s in write["declared_steps"]] == [EVENT]
+    else:
+        assert all("declared_steps" not in w for w in writes)
+
+
+def test_truncation_marker_and_real_4096_clip_boundary_mark_partial(repo: Path) -> None:
+    """[P3] Directly verify `_event_ref` marks truncation markers as `script_step_partial`,
+    and verify the real 4096-char clipping boundary before and after `commit_event`."""
+    # 1. Isolated unit check of `_event_ref` truncation-marker guard (without `truncated: True`).
+    ref = li._event_ref(
+        {"step": {"argv": ["./run.sh", "a" * 32 + "\u2026[truncated]"], "script_args": []}},
+        kind="action",
+        manifest="m.json",
+        session_id="s1",
+        ident="e1",
+        synthetic=False,
+    )
+    assert ref.get("script_step_partial") is True
+    assert "script_argv" not in ref
+
+    # 2. Real 4096-char clipping boundary via extractor (both raw and commit_event-redacted).
+    (repo / OUT).write_text("G\n", encoding="utf-8")
+    (repo / "analysis/ef/run.sh").write_text(DVC_WRAPPER_WITH_ARGV, encoding="utf-8")
+    write_store(repo, [observation(repo, "c1", created=[(OUT, sha("G\n"))], pre=1, post=2)])
+    write_record(repo, [declared_step([], [entry(OUT, "G\n")])])
+    long_arg = "x" * 4097
+    for commit_redacted in (False, True):
+        rec = _run_real_extractor_event(
+            repo,
+            f"analysis/ef/run.sh {long_arg}",
+            commit_redacted=commit_redacted,
+        )
+        assert rec["step"].get("truncated") is True
+        ref_real = li._event_ref(
+            rec,
+            kind="action",
+            manifest="m.json",
+            session_id="s1",
+            ident="e-c1",
+            synthetic=False,
+        )
+        assert ref_real.get("script_step_partial") is True
+        write_manifest(repo, "m-c1", actions=[rec])
+        assert all("declared_steps" not in w for w in li.query_path(li.load(repo), OUT)["writes"])
 
 
 def test_stale_v7_cache_is_invalidated_for_wrapper_argv_verification(repo: Path) -> None:

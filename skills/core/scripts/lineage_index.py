@@ -64,6 +64,7 @@ import json
 import os
 import posixpath
 import re
+import shlex
 import stat
 import sys
 import tempfile
@@ -287,6 +288,66 @@ def _valid_step_tokens(raw: Any, *, allow_empty: bool) -> list[str] | None:
     return list(raw)
 
 
+def _unwrap_canonical_shlex_quote(token: str) -> str:
+    """Unwrap ``token`` iff it is the exact canonical ``shlex.quote`` form of one word."""
+    if len(token) >= 2 and token[0] == "'" and token[-1] == "'":
+        try:
+            parts = shlex.split(token, comments=False, posix=True)
+        except ValueError:
+            return token
+        if len(parts) == 1 and shlex.quote(parts[0]) == token:
+            return parts[0]
+    return token
+
+
+def _is_supported_shell_bin(token: str) -> bool:
+    """Whether ``token`` names ``sh``, ``bash``, or ``zsh`` (raw or canonically shlex-quoted)."""
+    if not token or token.endswith("/") or "\x00" in token:
+        return False
+    unquoted = _unwrap_canonical_shlex_quote(token)
+    if not unquoted or unquoted.endswith("/") or "\x00" in unquoted:
+        return False
+    return os.path.basename(unquoted) in ("sh", "bash", "zsh")
+
+
+def _argv_script_matches(
+    token: str,
+    script_rel: str,
+    root_real: str,
+    *,
+    under_shell: bool,
+) -> bool:
+    """Whether an ``argv`` script operand names ``script_rel`` without contradiction.
+
+    Accepts raw or canonically ``shlex.quote``-wrapped tokens. Rejects empty
+    strings, trailing slashes, redacted ``<v>`` components, ``..`` / ``.``
+    segments (beyond leading ``./`` on relative paths), and leading ``-``
+    when invoked under a shell (``sh``/``bash``/``zsh`` parse it as an option).
+    """
+    if not token or "\x00" in token:
+        return False
+    unquoted = _unwrap_canonical_shlex_quote(token)
+    if not unquoted or "\x00" in unquoted or unquoted.endswith("/"):
+        return False
+    if under_shell and unquoted.startswith("-"):
+        return False
+    if os.path.isabs(unquoted):
+        if any(part in (".", "..", "<v>") for part in unquoted.split("/") if part):
+            return False
+        framed, frame = _frame(unquoted, None, None, root_real)
+        return frame == "repo" and framed == script_rel
+    rel = unquoted
+    while rel.startswith("./"):
+        rel = rel[2:]
+    if not rel or rel.startswith("/") or rel.endswith("/"):
+        return False
+    parts = rel.split("/")
+    if any(not part or part in (".", "..", "<v>") for part in parts):
+        return False
+    script_parts = script_rel.split("/")
+    return len(parts) <= len(script_parts) and parts == script_parts[-len(parts):]
+
+
 def _event_ref(record: dict[str, Any], *, kind: str, manifest: str, session_id: Any,
                ident: str, synthetic: bool) -> dict[str, Any]:
     host_session = record.get("host_session_id") or record.get("observation_session")
@@ -322,7 +383,9 @@ def _event_ref(record: dict[str, Any], *, kind: str, manifest: str, session_id: 
     if "step" in record:
         step_obj = record.get("step")
         if isinstance(step_obj, dict):
-            step_partial = bool(step_obj.get("partial")) or bool(step_obj.get("truncated"))
+            # Per provenance-schema.json, `partial` and `truncated` are only
+            # permitted as `const: true` when present; any presence disqualifies.
+            step_partial = ("partial" in step_obj) or ("truncated" in step_obj)
             if "script_args" in step_obj:
                 sargs = _valid_step_tokens(step_obj.get("script_args"), allow_empty=True)
                 if sargs is not None:
@@ -335,6 +398,9 @@ def _event_ref(record: dict[str, Any], *, kind: str, manifest: str, session_id: 
                     ref["script_argv"] = sargv
                 else:
                     step_partial = True
+            elif any(k in step_obj for k in ("executable", "interpreter", "wrappers")):
+                # Modern runner record missing `argv`: cannot prove no args were passed.
+                step_partial = True
             if step_partial:
                 ref["script_step_partial"] = True
         elif step_obj is not None:
@@ -2231,13 +2297,16 @@ class Index:
                 _valid_step_tokens(ev.get("script_args"), allow_empty=True) if has_sargs else None
             )
             if raw_argv is not None and (not has_sargs or raw_sargs is not None):
-                script_base = os.path.basename(script_rel)
                 argv_args: list[str] | None = None
-                if os.path.basename(raw_argv[0]) == script_base:
+                if _argv_script_matches(
+                    raw_argv[0], script_rel, self.root_real, under_shell=False
+                ):
                     argv_args = raw_argv[1:]
                 elif (len(raw_argv) >= 2
-                      and os.path.basename(raw_argv[0]) in ("sh", "bash", "zsh")
-                      and os.path.basename(raw_argv[1]) == script_base):
+                      and _is_supported_shell_bin(raw_argv[0])
+                      and _argv_script_matches(
+                          raw_argv[1], script_rel, self.root_real, under_shell=True
+                      )):
                     argv_args = raw_argv[2:]
                 if argv_args is None:
                     script_args = None
