@@ -829,8 +829,36 @@ input/output detected resolve dynamically delegate through imports
 analysis stage stage(s recorded separately listed exit checked reopen refused
 failed missing extractor helper unreadable lock unavailable redaction omitted
 observation observations session sessions completed reported treat changes -
-unresolved-variable missing-file not-a-regular-file permission-denied io-error
 """.split())
+
+# Bounded pre-redaction reason codes emitted for `script-unreadable` skips.
+# Kept strictly separate from COMMIT_PROSE_WORDS so matching tokens or numbers
+# inside a private filename can never leak through commit_safe_prose().
+UNREADABLE_SCRIPT_REASONS = frozenset({
+    "unresolved-variable",
+    "missing-file",
+    "not-a-regular-file",
+    "permission-denied",
+    "io-error",
+})
+
+
+def commit_safe_unreadable_detail(detail: Any) -> Any:
+    """Commit-safe detail for a ``script-unreadable`` skip.
+
+    Emits strictly ``"<reason>: <v>"`` when ``detail`` begins with a validated
+    bounded reason code, bare ``"<reason>"`` if the whole detail is one, or
+    ``"<v>"`` otherwise. Raw filename text never passes through
+    ``commit_safe_prose``.
+    """
+    if not isinstance(detail, str) or not detail:
+        return detail
+    reason, sep, _rest = detail.partition(": ")
+    if sep and reason in UNREADABLE_SCRIPT_REASONS:
+        return f"{reason}: {COMMIT_VALUE}"
+    if detail in UNREADABLE_SCRIPT_REASONS:
+        return detail
+    return COMMIT_VALUE
 
 
 def commit_safe_prose(text: Any, keep_paths: set[str] | None = None,

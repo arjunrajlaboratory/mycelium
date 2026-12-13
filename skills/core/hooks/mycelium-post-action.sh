@@ -221,7 +221,9 @@ fi
 # reminder above (so an edit opening a cycle never consumes it), and once
 # emitted for RC 2 (undecided) or RC 3 (unreadable) it is recorded under
 # $STATE_DIR/workflow-prompted.tmp only after emission succeeds. Transitions
-# (0 chosen, 2 <-> 3), compaction/resume/clear, and session end clear it.
+# observed on an analysis run (0 chosen, 2 <-> 3), compaction/resume/clear,
+# abandoned cleanup, fresh sessions, and accepted Stop clear it (non-analysis
+# commands such as setup_workflow.py exit early before locking).
 # Classify the recorded choice with bash builtins only (hooks pin their Python
 # launches): 0 chosen, 2 undecided, 3 unreadable. This mirrors
 # setup_workflow.py's load() loosely; the agent runs the real status check.

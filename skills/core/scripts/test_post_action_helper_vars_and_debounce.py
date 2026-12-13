@@ -17,6 +17,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent))
 import extract_data_lineage as lineage_stop  # noqa: E402
 import extract_data_lineage_event as ev  # noqa: E402
+import lineage_redact as lr  # noqa: E402
 
 pytestmark = pytest.mark.platform
 
@@ -705,3 +706,237 @@ def test_workflow_directive_debounce_under_macos_bash_32(tmp_path: Path) -> None
 
     second = _post_action_context("claude", repo, sid, cmd, step=2, bash="/bin/bash")
     assert "WORKFLOW TOOL" not in second
+
+
+# ---------------------------------------------------------------------------
+# Review Round 2 (Codex CLI) regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_r2_p1_nested_subst_later_in_command_does_not_disable_earlier_script_var(
+    tmp_path: Path,
+) -> None:
+    repo = _make_repo(tmp_path)
+    cases = [
+        'S=analysis/run.py\npython3 "$S"\necho "Finished $(basename "$S")"',
+        'S=analysis/run.py; python3 "$S" --out "$(dirname "$S")/plot.pdf"',
+    ]
+    for cmd in cases:
+        exe = _run_extractor(repo, cmd, "--check-execution")
+        assert exe.returncode == 0, (cmd, exe.stdout, exe.stderr)
+        post = _run_extractor(repo, cmd, "--check-post-action", "--log-command")
+        assert post.returncode == 0, (cmd, post.stdout, post.stderr)
+        assert post.stdout.strip() == "analysis/run.py", (cmd, post.stdout)
+        out_file = tmp_path / f"events_{abs(hash(cmd))}.jsonl"
+        rec = _run_extractor(repo, cmd, "--append-to", str(out_file))
+        assert rec.returncode == 0
+        assert rec.stdout == "", (cmd, rec.stdout)
+        events = [json.loads(line) for line in out_file.read_text().splitlines() if line.strip()]
+        assert len(events) == 1 and events[0]["script"].endswith("analysis/run.py"), events
+
+    # Sibling in _root_var_command_context: later nested subst does not break helper suppression.
+    helper_cmd = (
+        f'S="{PLUGIN_ROOT}/skills/core/scripts"; '
+        'python3 "$S/setup_workflow.py" --title "$(basename "$S")"'
+    )
+    assert _run_extractor(repo, helper_cmd, "--check-execution").returncode == 1
+    assert _run_extractor(repo, helper_cmd, "--check-post-action").returncode == 1
+
+    # Negative: a nested double-quoted subst BEFORE the use still refuses forged assignments.
+    forged = 'echo "$(echo "foo; S=analysis/run.py; bar")"; python3 "$S"'
+    assert ev._expand_script_variables(forged, repo) == forged
+
+
+def test_r2_p2_1_committed_script_unreadable_detail_never_leaks_filename_words_or_numbers(
+    tmp_path: Path,
+) -> None:
+    # Reason codes must NOT sit in global COMMIT_PROSE_WORDS.
+    for code in ev.UNREADABLE_SCRIPT_REASONS:
+        assert code not in lr.COMMIT_PROSE_WORDS, code
+    assert ev.UNREADABLE_SCRIPT_REASONS == lr.UNREADABLE_SCRIPT_REASONS
+
+    # Reproducer from Codex review: filename containing a reason code and a number.
+    repo = _make_repo(tmp_path, with_workflow=True)
+    sid = "unreadable-no-leak"
+    run_dir = _start("codex", repo, sid)
+    _hook(
+        "codex",
+        "mycelium-data-tracker.sh",
+        repo,
+        {
+            "session_id": sid,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_input": {
+                "command": (
+                    'cp analysis/run.py "Trial missing-file 4201 test.py"; '
+                    'python3 "Trial missing-file 4201 test.py" && '
+                    'rm "Trial missing-file 4201 test.py"'
+                )
+            },
+            "tool_response": {"exit_code": 0},
+        },
+    )
+    events_file = run_dir / "mycelium-data-events.tmp"
+    records = [json.loads(line) for line in events_file.read_text().splitlines() if line.strip()]
+    assert [r["skip_reason"] for r in records] == ["script-unreadable"]
+    committed = lineage_stop.commit_skip(records[0])
+    assert committed["detail"] == "missing-file: <v>", committed
+    for leaked in ("Trial", "4201", "test.py"):
+        assert leaked not in json.dumps(committed)
+
+    # Also test ordinary prose words & numbers in filenames and legacy details.
+    for raw_detail, expected in (
+        ("missing-file: /repo/Private run 4829 final.py", "missing-file: <v>"),
+        ("unresolved-variable: /repo/$SECRET run 1234.py", "unresolved-variable: <v>"),
+        ("Private run 4829 final.py", "<v>"),
+        ("unknown-reason: Private run 4829.py", "<v>"),
+    ):
+        out = lineage_stop.commit_skip(
+            {"skip_reason": "script-unreadable", "detail": raw_detail, "bash_cmd": "python3 x.py"}
+        )
+        assert out["detail"] == expected, (raw_detail, out)
+
+
+def test_r2_p2_2_symlink_dotdot_script_and_runner_pass_post_action(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    (repo / "analysis" / "sub").mkdir()
+    (repo / "analysis" / "run.sh").write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
+    (repo / "analysis" / "run.sh").chmod(0o755)
+    (repo / "current").symlink_to(Path("analysis") / "sub")
+    assert not (repo / "run.py").exists()
+    assert not (repo / "run.sh").exists()
+
+    py_post = _run_extractor(repo, "python3 current/../run.py", "--check-post-action", "--log-command")
+    assert py_post.returncode == 0, (py_post.stdout, py_post.stderr)
+    assert py_post.stdout.strip() == "analysis/run.py"
+
+    sh_post = _run_extractor(repo, "bash current/../run.sh", "--check-post-action", "--log-command")
+    assert sh_post.returncode == 0, (sh_post.stdout, sh_post.stderr)
+    assert sh_post.stdout.strip() == "analysis/run.sh"
+
+    # Negative: non-existent directory before `..` cannot traverse on OS and must NOT pass.
+    bad_dir = _run_extractor(repo, "python3 nonexistent_dir/../analysis/run.py", "--check-post-action")
+    assert bad_dir.returncode == 1
+    bad_target = _run_extractor(repo, "python3 current/../missing.py", "--check-post-action")
+    assert bad_target.returncode == 1
+
+
+def test_r2_p2_3_shell_runner_script_variable_expands_and_passes_post_action(
+    tmp_path: Path,
+) -> None:
+    repo = _make_repo(tmp_path)
+    sh_script = repo / "analysis" / "run.sh"
+    sh_script.write_text("#!/usr/bin/env bash\npython3 analysis/run.py\n", encoding="utf-8")
+    sh_script.chmod(0o755)
+
+    for cmd in (
+        'S=analysis\nbash "$S/run.sh"',
+        'S=analysis; bash "$S/run.sh"',
+        'S=analysis/run.sh; sh "$S"',
+        'S=analysis; bash -euo pipefail "$S/run.sh"',
+    ):
+        post = _run_extractor(repo, cmd, "--check-post-action", "--log-command")
+        assert post.returncode == 0, (cmd, post.stdout, post.stderr)
+        assert post.stdout.strip() == "analysis/run.sh", (cmd, post.stdout)
+        out_file = tmp_path / f"sh_events_{abs(hash(cmd))}.jsonl"
+        rec = _run_extractor(repo, cmd, "--append-to", str(out_file))
+        assert rec.returncode == 0
+        assert rec.stdout == "", (cmd, rec.stdout)
+        events = [json.loads(line) for line in out_file.read_text().splitlines() if line.strip()]
+        assert len(events) == 1 and events[0]["script"].endswith("analysis/run.sh"), events
+
+    # Negative: syntax check (-n), inline (-c), and missing target do not pass post-action.
+    assert _run_extractor(repo, 'S=analysis; bash -n "$S/run.sh"', "--check-post-action").returncode == 1
+    assert _run_extractor(repo, 'S=analysis/run.sh; bash -c "$S"', "--check-post-action").returncode == 1
+    assert _run_extractor(repo, 'S=analysis; bash "$S/missing.sh"', "--check-post-action").returncode == 1
+
+
+def test_r2_p2_4_helper_dot_and_quoted_source_arguments_do_not_void_helper_vars(
+    tmp_path: Path,
+) -> None:
+    repo = _make_repo(tmp_path)
+    (repo / ".mycelium").mkdir(exist_ok=True)
+    (repo / ".mycelium" / "plugin-root").write_text(f"{PLUGIN_ROOT}\n", encoding="utf-8")
+    scripts_dir = PLUGIN_ROOT / "skills" / "core" / "scripts"
+    for cmd in (
+        (
+            f'S="{scripts_dir}"; '
+            'python3 "$S/setup_workflow.py" --target-dir . status; '
+            'python3 "$S/register_value.py" --help'
+        ),
+        (
+            'P=$(cat .mycelium/plugin-root); S="$P/skills/core/scripts"; '
+            'python3 "$S/setup_workflow.py" --target-dir . status; '
+            'python3 "$S/register_value.py" --help'
+        ),
+        (
+            f'S="{scripts_dir}"; '
+            'python3 "$S/record_living_entry.py" decision --title "Preserve source files"'
+        ),
+        (
+            'P=$(cat .mycelium/plugin-root); S="$P/skills/core/scripts"; '
+            'python3 "$S/record_living_entry.py" decision --title "Preserve source files"'
+        ),
+        (
+            f'S="{scripts_dir}"; '
+            'python3 "$S/register_value.py" --type float --mode local --title "if read eval ."'
+        ),
+    ):
+        exe = _run_extractor(repo, cmd, "--check-execution")
+        assert exe.returncode == 1, (cmd, exe.stdout, exe.stderr)
+        post = _run_extractor(repo, cmd, "--check-post-action")
+        assert post.returncode == 1, (cmd, post.stdout, post.stderr)
+        append = _run_extractor(repo, cmd, "--append-to", os.devnull)
+        assert append.returncode == 0 and append.stdout == "", (cmd, append.stdout)
+
+    # Negative: command-start void/untrackable builtins MUST still refuse suppression.
+    for cmd in (
+        f'S="{scripts_dir}"; . ./evil.sh; python3 "$S/setup_workflow.py"',
+        f'S="{scripts_dir}"; source ./evil.sh; python3 "$S/setup_workflow.py"',
+        f'S="{scripts_dir}"; X=1 . ./evil.sh; python3 "$S/setup_workflow.py"',
+        f'S="{scripts_dir}"; alias python3=evil; python3 "$S/setup_workflow.py"',
+        f'S="{scripts_dir}"; trap "S=/evil" DEBUG; python3 "$S/setup_workflow.py"',
+        f're"adonly" S=/evil; S="{scripts_dir}"; python3 "$S/setup_workflow.py"',
+        f'builtin declare -n R=S; S="{scripts_dir}"; R=/evil; python3 "$S/setup_workflow.py"',
+    ):
+        exe = _run_extractor(repo, cmd, "--check-execution")
+        assert exe.returncode == 0, (cmd, exe.stdout, exe.stderr)
+
+    exec_cmd = f'S="{scripts_dir}"; exec 3>/dev/null; python3 "$S/setup_workflow.py"'
+    assert (
+        ev._variable_script_path(
+            exec_cmd,
+            exec_cmd.index("python3"),
+            "$S/setup_workflow.py",
+            repo,
+            command_cwd=repo,
+            raw_word='"$S/setup_workflow.py"',
+        )
+        is None
+    )
+
+
+def test_r2_p3_1_single_quoted_or_escaped_dollar_filename_is_missing_file(
+    tmp_path: Path,
+) -> None:
+    repo = _make_repo(tmp_path)
+    for cmd, expected_reason in (
+        ("python3 'cost$usd.py'", "missing-file"),
+        (r"python3 cost\$usd.py", "missing-file"),
+        (r'python3 "cost\$usd.py"', "missing-file"),
+        ("bash 'cost$usd.sh'", "missing-file"),
+        ('python3 "$UNSET_DIR/foo.py"', "unresolved-variable"),
+        ('bash "$UNSET_DIR/foo.sh"', "unresolved-variable"),
+    ):
+        res = _run_extractor(repo, cmd, "--append-to", os.devnull)
+        assert res.returncode == 0, (cmd, res.stderr)
+        payload = json.loads(res.stdout.strip())
+        assert payload["unreadable_reason"] == expected_reason, (cmd, payload)
+
+
+def test_r2_p3_2_workflow_debounce_comments_document_observed_transition_contract() -> None:
+    post_action_src = (HOOKS_DIR / "mycelium-post-action.sh").read_text(encoding="utf-8")
+    hook_lib_src = (HOOKS_DIR / "mycelium-hook-lib.sh").read_text(encoding="utf-8")
+    assert "observed on an analysis run" in post_action_src
+    assert "observed on an analysis run" in hook_lib_src

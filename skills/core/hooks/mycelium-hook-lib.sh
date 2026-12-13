@@ -1546,8 +1546,9 @@ mycelium_mark_protocol_shown() {
 }
 
 # The workflow-tool directive is debounced per root session (and per state:
-# 2 = undecided, 3 = unreadable). An edit does not consume it; a transition
-# between states, a valid choice, compaction/resume/clear, or session end
+# 2 = undecided, 3 = unreadable). An edit does not consume it; a state
+# transition observed on an analysis run (2 <-> 3, or 0 chosen),
+# compaction/resume/clear, abandoned cleanup, fresh session, or accepted Stop
 # clears it so the agent is prompted once per distinct unresolved state.
 MYCELIUM_WORKFLOW_PROMPTED_NAME="workflow-prompted.tmp"
 mycelium_clear_workflow_prompted() {
