@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A headless approval check for the Antigravity CLI audit.** The `agy`
+  lifecycle-audit profile said approvals could not be checked with `agy -p`.
+  That holds only in its default `auto` mode: under `--mode accept-edits`,
+  `agy` auto-denies an unapproved command and reports it. The profile now has
+  an approval A/B that runs one prompt (a new file, an edit, an unapproved
+  command) in both modes, with the candidate installed and with a hook-less
+  stand-in, and requires the same denials, the same files and a Mycelium
+  `pre` record for every call, including the denied one. On `agy` 1.5.30 the
+  outcomes matched in every pair, so the PreToolUse hook's `allow` grants
+  nothing. The maintainer runbook gives the gotchas. The check covers `agy`'s
+  permission engine, not the Antigravity App's approval UI, which still needs
+  an App run. No plugin code changed.
+
 ### Fixed
 
 - **One handoff contract in every instruction.** The post-action reminder
