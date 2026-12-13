@@ -796,4 +796,3 @@ def test_r2_9_unterminated_inline_comments_on_single_line_scale_linearly() -> No
     assert elapsed < 0.5, f"unterminated inline comments took {elapsed:.3f}s (expected linear time)"
     assert findings == []
     assert len(spans) == 1 and spans[0].target == "ok"
-
