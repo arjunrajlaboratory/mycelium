@@ -70,3 +70,29 @@
 {"args": ["source /d?v/stdin; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "review R1 P2: globbed /dev/stdin in source"}
 {"args": ["source /proc/self/fd/0; cat <<'EOF'\njob &\nEOF"], "expect": true, "note": "review R1 P2: /proc/self/fd/0 in source"}
 {"args": ["env FOO=a/b python3 - <<'PY'\nx = a & b\nPY"], "expect": false, "note": "review R1 bonus: env assignment containing slash before python3"}
+{"args": ["PYTHONPATH=$PROJECT_ROOT/pkg0:$PROJECT_ROOT/pkg1:$PROJECT_ROOT/pkg2:$PROJECT_ROOT/pkg3:$PROJECT_ROOT/pkg4:$PROJECT_ROOT/pkg5:$PROJECT_ROOT/pkg6:$PROJECT_ROOT/pkg7:${PYTHONPATH:-} python3 - <<'PY'\nprint(1)\nPY"], "expect": false, "note": "review R2 P1: prefix assignment failing suffix must not backtrack exponentially"}
+{"args": ["export PYTHONPATH=\"$PROJECT_ROOT/pkg0:$PROJECT_ROOT/pkg1:$PROJECT_ROOT/pkg2:$PROJECT_ROOT/pkg3:$PROJECT_ROOT/pkg4:$PROJECT_ROOT/pkg5:$PROJECT_ROOT/pkg6:$PROJECT_ROOT/pkg7:${PYTHONPATH:-}\"; python3 - <<'PY'\nprint(1)\nPY"], "expect": false, "note": "review R2 P1: quoted safe-subst failing suffix must not backtrack exponentially"}
+{"args": ["exec> >(sh)\nROOT=$(pwd); cat <<'EOF'\nsleep 10 &\nEOF"], "expect": true, "note": "review R2 P2: adjacent exec> >(sh) redirection poisons later heredoc"}
+{"args": ["exec> >(sh)\ncat <<'EOF'\nsleep 10 &\nEOF"], "expect": true, "note": "review R2 P2: adjacent exec> >(sh) redirection before bare cat heredoc"}
+{"args": ["exec< <(echo hi)\ncat <<'EOF'\nsleep 10 &\nEOF"], "expect": true, "note": "review R2 P2: adjacent exec< redirection poisons later heredoc"}
+{"args": ["alias>out\ncat <<'EOF'\nsleep 10 &\nEOF"], "expect": true, "note": "review R2 P2: adjacent alias> redirection poisons later heredoc"}
+{"args": ["hash>out\ncat <<'EOF'\nsleep 10 &\nEOF"], "expect": true, "note": "review R2 P2: adjacent hash> redirection poisons later heredoc"}
+{"args": ["source</dev/stdin /dev/stdin; cat <<'EOF'\nsleep 10 &\nEOF"], "expect": true, "note": "review R2 P2: adjacent source< redirection poisons heredoc"}
+{"args": ["F=$(pwd)/worker; cat > \"$F\" <<'EOF' && sh \"$F\"\nsleep 10 &\nEOF"], "expect": true, "note": "review R2 P2: generated shell script run via sh in opener tail"}
+{"args": ["F=$(pwd)/worker; cat > \"$F\" <<'EOF'\nsleep 10 &\nEOF\nsh \"$F\""], "expect": true, "note": "review R2 P2: generated shell script run via sh on later line"}
+{"args": ["F=$(pwd)/worker; cat > \"$F\" <<'EOF'\nsleep 10 &\nEOF\nbash \"$F\""], "expect": true, "note": "review R2 P2: generated shell script run via bash on later line"}
+{"args": ["F=$(pwd)/worker; tee \"$F\" <<'EOF' && sh \"$F\"\nsleep 10 &\nEOF"], "expect": true, "note": "review R2 P2: tee-generated script run via sh in opener tail"}
+{"args": ["F=$(pwd)/worker; cat > \"$F\" <<'EOF' && source \"$F\"\nsleep 10 &\nEOF"], "expect": true, "note": "review R2 P2: generated script sourced in opener tail"}
+{"args": ["F=$(pwd)/worker; cat > \"$F\" <<'EOF' && . \"$F\"\nsleep 10 &\nEOF"], "expect": true, "note": "review R2 P2: generated script dot-sourced in opener tail"}
+{"args": ["F=$(pwd)/worker; cat > \"$F\" <<'EOF'\nsleep 10 &\nEOF\nsource \"$F\""], "expect": true, "note": "review R2 P2: generated script sourced on later line"}
+{"args": ["F=$(pwd)/worker; cat > \"$F\" <<'EOF'\nsleep 10 &\nEOF\n. \"$F\""], "expect": true, "note": "review R2 P2: generated script dot-sourced on later line"}
+{"args": ["F=$(pwd)/worker; cat > \"$F\" <<'EOF' && env sh \"$F\"\nsleep 10 &\nEOF"], "expect": true, "note": "review R2 P2: generated script run via env sh in opener tail"}
+{"args": ["F=$(pwd)/worker; cat > \"$F\" <<'EOF' && \"$F\"\nsleep 10 &\nEOF"], "expect": true, "note": "review R2 P2: generated script invoked via variable command in opener tail"}
+{"args": ["cat > worker <<'EOF' && sh worker\nsleep 10 &\nEOF"], "expect": true, "note": "review R2 P2: bare generated script run via sh in opener tail"}
+{"args": ["cat > worker <<'EOF'\nsleep 10 &\nEOF\ncat worker | bash"], "expect": true, "note": "review R2 P2: generated script piped to bash on later line"}
+{"args": ["cat > worker <<'EOF'\nsleep 10 &\nEOF\neval \"$(cat worker)\""], "expect": true, "note": "review R2 P2: generated script eval'd on later line"}
+{"args": ["cat >exec <<'EOF'\na & b\nEOF"], "expect": false, "note": "review R2 negative: redirection target named exec is not poison"}
+{"args": ["cat > a.md <<'EOF' && mkdir -p analysis/batch\nA & B\nEOF"], "expect": false, "note": "review R2 negative: tail path component matching shell word (batch) is allowed"}
+{"args": ["cat > file.py <<'PY'\nx = a & b\nPY\npython3 -m pytest"], "expect": false, "note": "review R2 negative: python heredoc file followed by python3 -m pytest"}
+{"args": ["cat > file.py <<'PY'\nx = a & b\nPY\npytest . -q"], "expect": false, "note": "review R2 negative: later line with dot argument (not dot-source)"}
+{"args": ["cat > a.md <<'EOF'\nA & B\nEOF\ngit add . && echo done"], "expect": false, "note": "review R2 negative: later line with git add ."}

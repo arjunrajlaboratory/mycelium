@@ -682,6 +682,29 @@ def test_background_detector_reads_shell_text_around_heredocs(command: str) -> N
         "source setup.s?; cat <<'EOF'\njob &\nEOF",
         "source /d?v/stdin; cat <<'EOF'\njob &\nEOF",
         "source /proc/self/fd/0; cat <<'EOF'\njob &\nEOF",
+        # Codex review round 2: adjacent exec/poison redirections and generated
+        # shell scripts invoked in the tail or on a later line.
+        "exec> >(sh)\nROOT=$(pwd); cat <<'EOF'\nsleep 10 &\nEOF",
+        "exec> >(sh)\ncat <<'EOF'\nsleep 10 &\nEOF",
+        "exec> >(sh); cat <<'EOF'\nsleep 10 &\nEOF",
+        "exec< <(echo hi)\ncat <<'EOF'\nsleep 10 &\nEOF",
+        "alias>out\ncat <<'EOF'\nsleep 10 &\nEOF",
+        "hash>out\ncat <<'EOF'\nsleep 10 &\nEOF",
+        "source</dev/stdin /dev/stdin; cat <<'EOF'\nsleep 10 &\nEOF",
+        'F=$(pwd)/worker; cat > "$F" <<\'EOF\' && sh "$F"\nsleep 10 &\nEOF',
+        'F=$(pwd)/worker; cat > "$F" <<\'EOF\'; sh "$F"\nsleep 10 &\nEOF',
+        'F=$(pwd)/worker; cat > "$F" <<\'EOF\'\nsleep 10 &\nEOF\nsh "$F"',
+        'F=$(pwd)/worker; cat > "$F" <<\'EOF\'\nsleep 10 &\nEOF\nbash "$F"',
+        'F=$(pwd)/worker; tee "$F" <<\'EOF\' && sh "$F"\nsleep 10 &\nEOF',
+        'F=$(pwd)/worker; cat > "$F" <<\'EOF\' && source "$F"\nsleep 10 &\nEOF',
+        'F=$(pwd)/worker; cat > "$F" <<\'EOF\' && . "$F"\nsleep 10 &\nEOF',
+        'F=$(pwd)/worker; cat > "$F" <<\'EOF\'\nsleep 10 &\nEOF\nsource "$F"',
+        'F=$(pwd)/worker; cat > "$F" <<\'EOF\'\nsleep 10 &\nEOF\n. "$F"',
+        'F=$(pwd)/worker; cat > "$F" <<\'EOF\' && env sh "$F"\nsleep 10 &\nEOF',
+        'F=$(pwd)/worker; cat > "$F" <<\'EOF\' && "$F"\nsleep 10 &\nEOF',
+        "cat > worker <<'EOF' && sh worker\nsleep 10 &\nEOF",
+        "cat > worker <<'EOF'\nsleep 10 &\nEOF\ncat worker | bash",
+        'cat > worker <<\'EOF\'\nsleep 10 &\nEOF\neval "$(cat worker)"',
     ],
 )
 def test_background_detector_reads_what_the_shell_runs(command: str) -> None:
@@ -832,6 +855,12 @@ def test_background_detector_reads_what_the_shell_runs(command: str) -> None:
         ),
         'echo "a <<EOF"; cat > out.md <<\'PY\'\nx = a & b\nPY',
         "env FOO=a/b python3 - <<'PY'\nx = a & b\nPY",
+        # Codex review round 2 paired negative controls.
+        "cat >exec <<'EOF'\na & b\nEOF",
+        "cat > a.md <<'EOF' && mkdir -p analysis/batch\nA & B\nEOF",
+        "cat > file.py <<'PY'\nx = a & b\nPY\npython3 -m pytest",
+        "cat > file.py <<'PY'\nx = a & b\nPY\npytest . -q",
+        "cat > a.md <<'EOF'\nA & B\nEOF\ngit add . && echo done",
     ],
 )
 def test_background_detector_skips_bodies_read_as_data(command: str) -> None:
@@ -843,7 +872,10 @@ def test_background_detector_skips_bodies_read_as_data(command: str) -> None:
     [" &", " 2>&1 &", " & > out", " &| tail", " || tail", " | tail ||", " | tail |",
      " | sh", " | tail | sed p", " &> >(sh)", " >& >(sh)", " | tee >(sh)", " |& bash",
      # A redirection operator that reaches no target word.
-     " &>", " 2>&", " >&; true"],
+     " &>", " 2>&", " >&; true",
+     # Tail statements invoking a shell, source, variable command, or eval.
+     ' && sh "$F"', " ; bash worker", ' && source "$F"', ' && . "$F"',
+     ' && env sh "$F"', ' && "$F"', " && eval x"],
 )
 def test_plain_tail_refuses_jobs_and_shells(tail: str) -> None:
     # The opener line's own `&` is also caught by the shell-text scan; the
@@ -885,6 +917,49 @@ def test_background_detector_cost_is_linear_in_a_long_heredoc() -> None:
     # About 1 s on a laptop; GitHub's Linux runner is about three times slower.
     # The bound catches a quadratic blow-up, not ordinary machine speed.
     assert time.process_time() - start < 8.0
+
+
+def test_background_detector_no_redos_on_failing_suffix() -> None:
+    """Failing suffixes after repeated variable/substitution segments must run
+    in linear time (no exponential regex backtracking in prefix assignments,
+    safe-subst words, or simple words)."""
+    import time
+
+    for entries in (8, 60, 250):
+        prefix_cmd = (
+            "PYTHONPATH="
+            + ":".join(f"$PROJECT_ROOT/pkg{i}" for i in range(entries))
+            + ":${PYTHONPATH:-} python3 - <<'PY'\nprint(1)\nPY"
+        )
+        quoted_subst_cmd = (
+            'export PYTHONPATH="'
+            + ":".join(f"$PROJECT_ROOT/pkg{i}" for i in range(entries))
+            + ':${PYTHONPATH:-}"; python3 - <<\'PY\'\nprint(1)\nPY'
+        )
+        quoted_pwd_cmd = (
+            'export PYTHONPATH="'
+            + ":".join("$(pwd)/pkg" for _ in range(entries))
+            + ':${PYTHONPATH:-}"; python3 - <<\'PY\'\nprint(1)\nPY'
+        )
+        simple_word_cmd = (
+            'cat "'
+            + ":".join(f"$PROJECT_ROOT/pkg{i}" for i in range(entries))
+            + ':${PYTHONPATH:-}" <<\'EOF\'\nprint(1)\nEOF'
+        )
+        tail_word_cmd = (
+            'cat <<\'EOF\' "'
+            + ":".join(f"$PROJECT_ROOT/pkg{i}" for i in range(entries))
+            + ':${PYTHONPATH:-}"\nprint(1)\nEOF'
+        )
+        start = time.process_time()
+        assert not io.starts_background_job(prefix_cmd)
+        assert not io.starts_background_job(quoted_subst_cmd)
+        assert not io.starts_background_job(quoted_pwd_cmd)
+        assert not io.starts_background_job(simple_word_cmd)
+        assert not io.starts_background_job(tail_word_cmd)
+        # Strictly linear: even 250 entries across all five inputs completes
+        # in a few milliseconds; 0.25s leaves ample headroom on slow runners.
+        assert time.process_time() - start < 0.25
 
 
 def test_background_detector_cost_grows_linearly_with_openers() -> None:

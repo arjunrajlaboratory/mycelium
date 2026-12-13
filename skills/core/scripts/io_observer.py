@@ -2584,7 +2584,10 @@ def blank_heredoc_bodies(command: str) -> tuple[str, bool]:
 #   plain:  [LEAD (;|&&) ]... [NAME=v ]... READER [args] <<[-]DELIM TAIL
 #           with READER one of cat, tee, python, Rscript, R (optionally
 #           through `env`, `uv run`, `poetry run`, `pixi run`), at the top
-#           level of the command
+#           level of the command. Script interpreters (python, Rscript, R)
+#           are treated as interpreter code, not shell text; child processes
+#           spawned inside Python/R code (`os.system`, `subprocess`, R
+#           `system()`) are outside this shell-level detector's contract.
 #   LEAD:   a plain assignment or non-shell command (optionally piped into
 #           _TEXT_FILTERS), allowing globs (`*`, `?`) and read-only pointer
 #           substitutions (`$(cat <path>)`, `$(sed -n 1p <path>)`,
@@ -2609,9 +2612,15 @@ def blank_heredoc_bodies(command: str) -> tuple[str, bool]:
 # text before the heredoc on the same line — may open a compound command or
 # change what a name or a stream means (`exec`, `eval`, `alias`, `trap`, a
 # function, or `source` from `<`/`/dev/`).
+# Unrolled double-quoted loops: `$[A-Za-z_]` consumes only `$` and the first
+# identifier character (remaining `[A-Za-z0-9_]` belong to `[^"$`\\]*`), so no
+# two alternatives can partition the same characters on a failing suffix.
+_SIMPLE_DQUOTE = (
+    r'"[^"$`\\]*(?:(?:\$[A-Za-z_]|\$\{[A-Za-z_][A-Za-z0-9_]*\})[^"$`\\]*)*"'
+)
 _SIMPLE_WORD_RX = re.compile(
-    r"""'[^']*'|"(?:[^"$`\\]|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})*\""""
-    r"""|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}""")
+    rf"'[^']*'|{_SIMPLE_DQUOTE}|\$[A-Za-z_][A-Za-z0-9_]*|\$\{{[A-Za-z_][A-Za-z0-9_]*\}}"
+)
 # A plain path argument for a read-only substitution: never begins with `-`
 # (preventing option injection such as GNU `sed -e`), and contains no
 # expansions, escapes, or shell metacharacters.
@@ -2632,12 +2641,20 @@ _SAFE_SUBST = (
     r"|git[ \t]+rev-parse[ \t]+--show-toplevel"
     r")[ \t]*\)"
 )
+_SAFE_DQUOTE = (
+    r'"[^"$`\\]*(?:(?:\$[A-Za-z_]|\$\{[A-Za-z_][A-Za-z0-9_]*\}|'
+    + _SAFE_SUBST
+    + r')[^"$`\\]*)*"'
+)
 _SAFE_SUBST_WORD_RX = re.compile(
-    rf"""'[^']*'|"(?:[^"$`\\]|\$[A-Za-z_][A-Za-z0-9_]*|\$\{{[A-Za-z_][A-Za-z0-9_]*\}}|{_SAFE_SUBST})*\""""
-    rf"""|\$[A-Za-z_][A-Za-z0-9_]*|\$\{{[A-Za-z_][A-Za-z0-9_]*\}}|{_SAFE_SUBST}"""
+    rf"'[^']*'|{_SAFE_DQUOTE}|\$[A-Za-z_][A-Za-z0-9_]*|\$\{{[A-Za-z_][A-Za-z0-9_]*\}}|{_SAFE_SUBST}"
+)
+_PREFIX_VAL_PLAIN = r"[A-Za-z0-9_./=,:@%+~-]*"
+_PREFIX_VAL_SPECIAL = (
+    rf"(?:'[^']*'|{_SAFE_DQUOTE}|\$[A-Za-z_]|\$\{{[A-Za-z_][A-Za-z0-9_]*\}}|{_SAFE_SUBST})"
 )
 _PREFIX_ASSIGN_RX = re.compile(
-    rf"[ \t]*[A-Za-z_][A-Za-z0-9_]*=(?:{_SAFE_SUBST_WORD_RX.pattern}|[A-Za-z0-9_./=,:@%+~-])*[ \t]+"
+    rf"[ \t]*[A-Za-z_][A-Za-z0-9_]*={_PREFIX_VAL_PLAIN}(?:{_PREFIX_VAL_SPECIAL}{_PREFIX_VAL_PLAIN})*[ \t]+"
 )
 _TOP_LIST_SEP_RX = re.compile(r";|&&")
 _PLAIN_TEXT = r"[ \tA-Za-z0-9_./=,:@%+~>\x00-]"  # \x00 stands for a simple word
@@ -2670,16 +2687,22 @@ _ENCLOSING_WORDS = (r"if|then|elif|else|fi|for|while|until|do|done|case|esac|sel
 # Words an opener line may not hold: compound commands, and commands that
 # run their arguments.
 _COMPOUND_WORD_RX = re.compile(
-    rf"(?<![^\s;&|()])(?:{_ENCLOSING_WORDS}|time|eval|exec|hash|!)(?=[\s;&|()]|$)")
+    rf"(?<![^\s;&|()])(?:{_ENCLOSING_WORDS}|time|eval|exec|hash|!)(?=[\s;&|()<>]|$)")
 # Shell text on an earlier line (or before `<<` on the same line) after which
 # no body is skipped: a compound command whose output may go on to a shell
 # (`{ cat <<EOF ...; } | sh`), or a change to what `cat` or a stream means
-# (`exec > >(sh)`, `cat() { sh; }`, `alias`, `hash -p`).
+# (`exec > >(sh)`, `exec> >(sh)`, `cat() { sh; }`, `alias`, `hash -p`).
 _POISON_RX = re.compile(
-    rf"(?<![^\s;&|()`])(?:{_ENCLOSING_WORDS}|exec|eval|alias|trap|hash)(?=[\s;&|()`]|$)"
+    rf"(?<![^\s;&|()`])(?:{_ENCLOSING_WORDS}|exec|eval|alias|trap|hash)(?=[\s;&|()`<>]|$)"
     r"|\([ \t]*\)")
 _POISON_SEP_RX = re.compile(r"[\n;&|]")
-_SOURCE_WORD_RX = re.compile(r"(?<![^\s()`])(?:source|\.)(?=[ \t])")
+_SOURCE_WORD_RX = re.compile(r"(?<![^\s()`])(?:source|\.)(?=[ \t<>])")
+# A later line invoking a local shell, `source`/`.`, `eval`, or `exec` may run
+# a file just written by `cat` or `tee` (even without a `.sh` suffix/shebang).
+_LATER_SHELL_RX = re.compile(
+    r"(?<![A-Za-z0-9_.-])(?:(?:ba|z|da|k|c|tc|fi)?sh|source|eval|exec)(?=[\s;&|()`<>]|$)"
+    r"|(?:^|[;&|()`]|(?<![^\s;&|()`])(?:then|do|else|elif|!))[ \t]*\.(?=[ \t])"
+)
 _REDIRECT_OP_RX = re.compile(r"^[0-9]*>>?$")
 _REDIRECT_ATTACHED_RX = re.compile(r"^[0-9]*>>?.+")
 
@@ -2871,15 +2894,44 @@ def _strip_prefix_assignments(text: str) -> str:
     return text[pos:]
 
 
+def _tail_statement_safe(stmt: str) -> bool:
+    """True when one `;`/`&&` statement after a heredoc pipeline on the opener
+    line does not invoke a shell, launcher, `source`/`.`, compound/rebinding
+    command, or computed command."""
+    raw_words = stmt.split()
+    idx = 0
+    while idx < len(raw_words):
+        word = raw_words[idx]
+        if _ASSIGNMENT_WORD_RX.match(word) and ">" not in word:
+            idx += 1
+            continue
+        if "\0" in word or ">" in word:
+            return False
+        if _COMPOUND_WORD_RX.fullmatch(word):
+            return False
+        name = os.path.basename(word)
+        if name in ("env", "command", "builtin", "nice"):
+            idx += 1
+            if idx < len(raw_words) and raw_words[idx].startswith("-"):
+                return False
+            continue
+        if _SHELL_WORD_RX.fullmatch(name) or name in ("source", ".", "eval", "exec", "hash"):
+            return False
+        break
+    return True
+
+
 def _plain_tail(tail: str, *, script_reader: bool = False) -> bool:
     """True when the opener line's text after the heredoc operator is the
     TAIL of the plain form: words and redirections, then pipes into text
-    filters only, then an optional `;`/`&&` list of plain commands."""
+    filters only, then an optional `;`/`&&` list of plain non-shell commands."""
     text = _AMPERSAND_REDIRECT_RX.sub(">", _SIMPLE_WORD_RX.sub("\0", tail)).replace("|&", "|")
     later = re.search(r";|&&", text)
     pipeline, rest = (text, "") if later is None else (text[: later.start()],
                                                       text[later.end():])
     if not _PLAIN_LIST_RX.fullmatch(rest):
+        return False
+    if rest and not all(_tail_statement_safe(stmt) for stmt in _TOP_LIST_SEP_RX.split(rest)):
         return False
     first, *stages = pipeline.split("|")
     if not _PIPE_STAGE_RX.fullmatch(first):
@@ -2889,7 +2941,12 @@ def _plain_tail(tail: str, *, script_reader: bool = False) -> bool:
     return _valid_filter_stages(stages)
 
 
-def _heredoc_read_as_data(body: HeredocBody, reading: ShellReading) -> bool:
+def _heredoc_read_as_data(
+    body: HeredocBody,
+    reading: ShellReading,
+    *,
+    later_shell_line: int = -1,
+) -> bool:
     """True when the opener line has one of the two shapes above and the
     shell substitutes nothing into the body."""
     line = reading.lines[body.opener_line]
@@ -2914,6 +2971,8 @@ def _heredoc_read_as_data(body: HeredocBody, reading: ShellReading) -> bool:
         words = _plain_command(_AMPERSAND_REDIRECT_RX.sub(">", final_cmd))
         kind = _reader_kind(words) if words is not None else None
         if kind is None or not _plain_tail(tail, script_reader=kind == "script"):
+            return False
+        if kind == "data" and later_shell_line > body.last:
             return False
         if body.quoted:
             return True
@@ -3018,13 +3077,17 @@ def starts_background_job(command: str) -> bool:
     for body in reading.bodies:
         opened[body.opener_line] = opened.get(body.opener_line, 0) + 1
     poisoned_from = len(reading.lines)
+    last_shell_line = -1
     for number, text in enumerate(reading.masked):
-        if text is not None and _has_poison(text):
+        if text is None:
+            continue
+        if poisoned_from == len(reading.lines) and _has_poison(text):
             poisoned_from = number + 1  # lines after this one
-            break
+        if _LATER_SHELL_RX.search(text):
+            last_shell_line = number
     for body in sorted(reading.bodies, key=lambda found: found.opener_line):
         if (opened[body.opener_line] == 1 and body.opener_line < poisoned_from
-                and _heredoc_read_as_data(body, reading)):
+                and _heredoc_read_as_data(body, reading, later_shell_line=last_shell_line)):
             continue
         # Read by something this grammar does not know (a shell, `source`):
         # it may also have changed what a later reader's name means.
