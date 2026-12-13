@@ -128,13 +128,13 @@ What the criterion covers, as applicable:
    - [Decision]: [rationale] (see .living/decisions.md for full context)
 
    ### Locked decisions
-   - [Decision the next session must not reopen without new evidence or the user's agreement] ([decisions.md date and exact heading])
+   - [Optional. Decision the next session must not reopen without new evidence or the user's agreement] ([decisions.md date and exact heading])
 
    ## Blockers & surprises
    - [Resolved/Unresolved]: [what happened, resolution or current status]
 
    ### Dead ends — do not redo
-   - [Approach tried and abandoned]: [why it failed, with the evidence or path]
+   - [Optional. Approach tried and abandoned]: [why it failed, with the evidence or path]
 
    ## Current state
    - Branch: X | Tests: N passing | [environment notes]
@@ -144,7 +144,7 @@ What the criterion covers, as applicable:
    - [Actionable items with specific commands where relevant]
    ```
 
-   Keep exactly these five `##` headings in order, with at least one bullet in each section (a `###` heading alone is not content; write `- None.` under an empty subsection). Stop replaces malformed handoffs with a generic fallback.
+   Keep exactly these five `##` headings in order, with at least one bullet in each section (a `###` heading alone is not content; write `- None.` under an empty subsection). The `### Locked decisions` subsection (under `## Key decisions made`) and the `### Dead ends — do not redo` subsection (under `## Blockers & surprises`) are optional; Stop accepts a handoff without them. Stop replaces malformed handoffs with a generic fallback.
 
 ---
 

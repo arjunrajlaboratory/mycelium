@@ -9,6 +9,8 @@ Usage:
     python init_repo.py [--target-dir PATH] [--restructure]
 """
 
+from __future__ import annotations
+
 import argparse
 import json
 import os

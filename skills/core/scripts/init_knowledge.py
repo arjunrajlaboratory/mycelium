@@ -6,6 +6,8 @@ skills/core/templates/knowledge/domains.yaml, using the header template.
 Existing files are never overwritten.
 """
 
+from __future__ import annotations
+
 import argparse
 import os
 import shutil
