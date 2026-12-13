@@ -76,8 +76,11 @@ def command_payload(cwd, *, step=5, exit_code=0, status=3, call_id="call-synthet
     origin = (vi(2, source) if source else b"") + ld(4, cascade)
     metadata = ld(4, ld(1, call_id) + ld(2, name) + ld(3, json.dumps(args))) + ld(20, origin) + \
         (step_times(times) if completed else b"") + (vi(38, builtin) if builtin else b"")
+    sandbox_field = (b"" if sandboxed is None else
+                     sandboxed if isinstance(sandboxed, bytes) else
+                     ld(3, vi(1, 1) if sandboxed else b""))
     result = (vi(1, exit_code) if exit_code else b"") + (vi(2, 1) if timed_out else b"") + \
-        ld(3, vi(1, 1) if sandboxed else b"") + (vi(4, 1) if trusted else b"") + \
+        sandbox_field + (vi(4, 1) if trusted else b"") + \
         ld(6, command if typed_command is None else typed_command) + ld(7, cwd) + (vi(8, 1) if unknown else b"")
     terminal = ld(1, command if block_command is None else block_command) + ld(2, cwd if block_cwd is None else block_cwd) + \
         (vi(3, exit_code if block_exit == "same" else block_exit) if block_exit is not None else b"") + ld(4, stdout)
@@ -294,12 +297,199 @@ def test_native_shaped_async_row_with_bypass_false_verifies_after_exit_7(native)
     assert state_of(repo)["app_bindings"] == {"11": "call_synthetic_async"}
 
 
-@pytest.mark.parametrize("flag", [True, "false", None])
-def test_hook_sandbox_bypass_request_is_unresolved_without_store_read(native, monkeypatch, flag):
+@pytest.mark.parametrize("flag", [0, 1, "true", "false", None, []])
+def test_hook_invalid_sandbox_bypass_flag_is_unresolved_without_store_read(native, monkeypatch, flag):
     home, repo, payload, calls, db = native
-    monkeypatch.setattr(store, "read_row", lambda *a: pytest.fail("bypass request consulted the store"))
+    monkeypatch.setattr(store, "read_row", lambda *a: pytest.fail("invalid bypass flag consulted the store"))
     app("PostToolUse", cmd(payload, BypassSandbox=flag))
     assert_unresolved(repo, calls)
+
+
+@pytest.mark.parametrize("timeout", [True, False, 0, -1, 300.0, 300.5, "300", None, {}, [300]])
+def test_hook_invalid_notification_timeout_is_unresolved_without_store_read(native, monkeypatch, timeout):
+    home, repo, payload, calls, db = native
+    assert store.command_args_supported({"CommandLine": COMMAND, "NotificationTimeoutSeconds": timeout}) is False
+    monkeypatch.setattr(store, "read_row", lambda *a: pytest.fail("invalid timeout consulted the store"))
+    app("PostToolUse", cmd(payload, NotificationTimeoutSeconds=timeout))
+    assert_unresolved(repo, calls)
+
+
+def test_app_2_36_run_command_with_notification_timeout_is_verified(native):
+    """Captured App 2.36+ wire shape: positive integer NotificationTimeoutSeconds on run_command."""
+    home, repo, payload, calls, db = native
+    line = "python3 analysis.py --timeout-test"
+    args = {"CommandLine": line, "WaitMsBeforeAsync": 10000, "NotificationTimeoutSeconds": 300,
+            "toolSummary": "Run analysis with notification timeout"}
+    db.put(13, command_payload(str(repo / "sub"), step=13, command=line, args=args,
+                               call_id="call_synthetic_timeout"))
+    assert app("PostToolUse", post(payload, 13, "run_command", args)) == {}
+    turn = state_of(repo)
+    assert turn.get("unresolved_commands", {}) == {} and turn["app_bindings"] == {"13": "call_synthetic_timeout"}
+    assert data_calls(calls) == [(h, str(repo / "sub"), {"command": line}, {"exit_code": 0}) for h in DATA_HOOKS]
+    assert app("Stop", stop(payload)) == {}
+    assert state_of(repo)["status"] == "accepted"
+
+
+@pytest.mark.parametrize("sandboxed", [None, False, True], ids=["sandbox-absent", "sandbox-false", "sandbox-true"])
+@pytest.mark.parametrize("exit_code", [0, 2])
+def test_app_2_36_bypass_sandbox_command_is_verified(native, sandboxed, exit_code):
+    """Captured App 2.36+ wire shape: BypassSandbox: true with absent (or present) sandbox record,
+    while still verifying exact CommandLine, canonical cwd, exit_code, and matching terminal block."""
+    home, repo, payload, calls, db = native
+    line = "python3 analysis.py --outside-sandbox"
+    args = {"CommandLine": line, "WaitMsBeforeAsync": 10000, "BypassSandbox": True,
+            "NotificationTimeoutSeconds": 300, "IsDaemon": False, "toolSummary": "Run outside sandbox"}
+    db.put(14, command_payload(str(repo / "sub"), step=14, command=line, args=args,
+                               exit_code=exit_code, sandboxed=sandboxed, call_id="call_synthetic_bypass"))
+    assert app("PostToolUse", post(payload, 14, "run_command", args)) == {}
+    turn = state_of(repo)
+    assert turn.get("unresolved_commands", {}) == {} and turn["app_bindings"] == {"14": "call_synthetic_bypass"}
+    assert data_calls(calls) == [(h, str(repo / "sub"), {"command": line}, {"exit_code": exit_code})
+                                 for h in DATA_HOOKS]
+    assert app("Stop", stop(payload)) == {}
+    assert state_of(repo)["status"] == "accepted"
+
+
+def test_bypass_sandbox_with_is_daemon_true_is_rejected(native, monkeypatch):
+    home, repo, payload, calls, db = native
+    monkeypatch.setattr(store, "read_row", lambda *a: pytest.fail("daemon request consulted the store"))
+    app("PostToolUse", cmd(payload, BypassSandbox=True, IsDaemon=True))
+    assert_unresolved(repo, calls)
+
+
+@pytest.mark.parametrize("row_bypass", [None, False])
+def test_hook_bypass_true_cannot_override_store_row_without_sandbox(native, row_bypass):
+    """A hook payload claiming BypassSandbox: true never waives the sandbox proof when the store
+    row itself did not request BypassSandbox: true."""
+    home, repo, payload, calls, db = native
+    row_args = {"CommandLine": COMMAND}
+    if row_bypass is not None:
+        row_args["BypassSandbox"] = row_bypass
+    db.put(5, command_payload(str(repo), step=5, command=COMMAND, args=row_args, sandboxed=None))
+    app("PostToolUse", cmd(payload, BypassSandbox=True))
+    assert_unresolved(repo, calls)
+
+
+def test_deeply_nested_json_args_fail_closed_without_recursion_error(home):
+    """Risk Family G: deeply nested JSON in call.args below MAX_TEXT/MAX_EDIT_ARGS must fail
+    closed as Unverified (or ignored for NotDone), never crash with RecursionError."""
+    home, repo = home
+    db = Store(home)
+    target = str(repo / "notes.md")
+    depth = sys.getrecursionlimit() + 500
+    nested = "[" * depth + "]" * depth
+    edit_json = f'{{"Path":{json.dumps(target)},"Edits":{nested}}}'
+    cmd_json = f'{{"CommandLine":{json.dumps(COMMAND)},"NotificationTimeoutSeconds":{nested}}}'
+    edit_meta = ld(4, ld(1, "call-nest-edit") + ld(2, "edit_file") + ld(3, edit_json)) + \
+        ld(20, vi(2, 7) + ld(4, CID)) + step_times(None) + vi(38, 1)
+    edit_row = vi(1, 132) + vi(4, 3) + ld(5, edit_meta) + \
+        ld(140, ld(2, ld(6, ld(1, store.FILE_EDIT_TYPE) + ld(2, vi(1, store.EDIT_EDIT) + ld(2, target)))))
+    cmd_meta_8 = ld(4, ld(1, "call-nest-cmd-8") + ld(2, "run_command") + ld(3, cmd_json)) + \
+        ld(20, vi(2, 8) + ld(4, CID)) + step_times(None) + vi(38, 1)
+    cmd_meta_9 = ld(4, ld(1, "call-nest-cmd-9") + ld(2, "run_command") + ld(3, cmd_json)) + \
+        ld(20, vi(2, 9) + ld(4, CID)) + step_times(None) + vi(38, 1)
+    cmd_not_done = vi(1, 132) + vi(4, 6) + ld(5, cmd_meta_8) + ld(140, ld(2, b""))
+    cmd_done = vi(1, 132) + vi(4, 3) + ld(5, cmd_meta_9) + \
+        ld(140, ld(2, ld(6, ld(1, store.RUN_COMMAND_TYPE) + ld(2, ld(3, vi(1, 1)) + ld(6, COMMAND) + ld(7, str(repo))))))
+    try:
+        db.put(7, edit_row)
+        db.put(8, cmd_not_done, status=6)
+        db.put(9, cmd_done)
+        with pytest.raises(store.Unverified, match="not JSON"):
+            store.edit(CID, 7, "edit_file", target)
+        recovered = store.recover_edits(CID, -1, 10)
+        assert recovered["edits"] == [] and "7" in recovered["rejected"]
+        assert store.edit_shape_report()["status"] == "no-evidence"
+        assert store.unposted_command_statuses(CID, [8]) == {}
+        with pytest.raises(store.Unverified):
+            store.command(CID, 8, COMMAND)
+        with pytest.raises(store.Unverified, match="not JSON"):
+            store.command(CID, 9, COMMAND)
+    finally:
+        db.close()
+
+
+def test_duplicate_json_keys_in_store_args_are_rejected(home):
+    """P2-2 regression: duplicate JSON keys at any nesting level must be rejected rather than
+    silently keeping the last value."""
+    home, repo = home
+    db = Store(home)
+    target = str(repo / "notes.md")
+    edit_json = (f'{{"Path":{json.dumps(target)},"Edits":[{{"Target":1,"Target":"old",'
+                 f'"Replacement":"new"}}]}}')
+    edit_meta = ld(4, ld(1, "call-dup-edit") + ld(2, "edit_file") + ld(3, edit_json)) + \
+        ld(20, vi(2, 7) + ld(4, CID)) + step_times(None) + vi(38, 1)
+    edit_row = vi(1, 132) + vi(4, 3) + ld(5, edit_meta) + \
+        ld(140, ld(2, ld(6, ld(1, store.FILE_EDIT_TYPE) + ld(2, vi(1, store.EDIT_EDIT) + ld(2, target)))))
+
+    def cmd_row_with_raw_args(step, raw_json, *, status=3):
+        meta = ld(4, ld(1, f"call-dup-{step}") + ld(2, "run_command") + ld(3, raw_json)) + \
+            ld(20, vi(2, step) + ld(4, CID)) + step_times(None) + vi(38, 1)
+        if status != 3:
+            return vi(1, 132) + vi(4, status) + ld(5, meta) + ld(140, ld(2, b""))
+        result = ld(3, vi(1, 1)) + ld(6, COMMAND) + ld(7, str(repo))
+        terminal = ld(1, COMMAND) + ld(2, str(repo)) + vi(3, 0) + ld(4, "ok")
+        response = ld(3, ld(10, ld(3, terminal))) + ld(6, ld(1, store.RUN_COMMAND_TYPE) + ld(2, result))
+        return vi(1, 132) + vi(4, 3) + ld(5, meta) + ld(140, ld(2, response))
+
+    dup_cases = [
+        (8, f'{{"CommandLine":{json.dumps(COMMAND)},"NotificationTimeoutSeconds":0,"NotificationTimeoutSeconds":300}}'),
+        (9, f'{{"CommandLine":{json.dumps(COMMAND)},"BypassSandbox":"bad","BypassSandbox":true}}'),
+        (10, f'{{"CommandLine":{json.dumps(COMMAND)},"IsDaemon":true,"IsDaemon":false}}'),
+    ]
+    try:
+        db.put(7, edit_row)
+        with pytest.raises(store.Unverified, match="duplicate JSON keys"):
+            store.edit(CID, 7, "edit_file", target)
+        for step, raw in dup_cases:
+            db.put(step, cmd_row_with_raw_args(step, raw))
+            with pytest.raises(store.Unverified, match="duplicate JSON keys"):
+                store.command(CID, step, COMMAND)
+            db.put(step + 10, cmd_row_with_raw_args(step + 10, raw, status=6), status=6)
+            assert store.unposted_command_statuses(CID, [step + 10]) == {}
+            with pytest.raises(store.Unverified):
+                store.command(CID, step + 10, COMMAND)
+    finally:
+        db.close()
+
+
+def test_command_cwd_with_embedded_nul_is_rejected(home):
+    home, repo = home
+    db = Store(home)
+    try:
+        db.put(5, command_payload(f"{repo}\x00x"))
+        with pytest.raises(store.Unverified, match="not canonical"):
+            store.command(CID, 5, COMMAND)
+    finally:
+        db.close()
+
+
+def test_unposted_command_states_fails_closed_unless_proven_terminal(home):
+    """Only rows proven DONE (without timeout/unknown exit) or explicitly terminal NotDone
+    (CANCELED, ERROR, INTERRUPTED) leave `active`; UNSPECIFIED, INVALID, CLEARED, RUNNING,
+    WAITING, unknown future statuses, partial/undecodable, and missing rows all stay active."""
+    home, repo = home
+    db = Store(home)
+    try:
+        db.put(5, command_payload(str(repo), step=5))  # DONE -> inactive
+        db.put(6, command_payload(str(repo), step=6, status=6, completed=False, typed=False, block=False))  # CANCELED -> inactive
+        db.put(7, command_payload(str(repo), step=7, status=7, completed=False, typed=False, block=False))  # ERROR -> inactive
+        db.put(8, command_payload(str(repo), step=8, status=2, completed=False, typed=False, block=False))  # RUNNING -> active
+        db.put(9, command_payload(str(repo), step=9, status=9, completed=False, typed=False, block=False))  # WAITING -> active + not_done
+        db.put(10, b"\x08\x84\x01", status=2)  # partial/undecodable -> active
+        # step 11: missing row -> active
+        db.put(12, command_payload(str(repo), step=12, timed_out=True))  # DONE + timed_out -> active
+        db.put(13, command_payload(str(repo), step=13, unknown=True))  # DONE + unknown_exit -> active
+        db.put(14, command_payload(str(repo), step=14, status=12, completed=False, typed=False, block=False))  # INTERRUPTED -> inactive
+        db.put(15, command_payload(str(repo), step=15, status=0, completed=False, typed=False, block=False))  # UNSPECIFIED -> active
+        db.put(16, command_payload(str(repo), step=16, status=4, completed=False, typed=False, block=False))  # INVALID -> active
+        db.put(17, command_payload(str(repo), step=17, status=5, completed=False, typed=False, block=False))  # CLEARED -> active
+        db.put(18, command_payload(str(repo), step=18, status=13, completed=False, typed=False, block=False))  # unknown status 13 -> active
+        found, active = store.unposted_command_states(CID, list(range(5, 19)))
+        assert set(found) == {6, 7, 9, 14, 15, 16, 17, 18}
+        assert active == {8, 9, 10, 11, 12, 13, 15, 16, 17, 18}
+    finally:
+        db.close()
 
 
 # ---- Rejected evidence stays unresolved, never reaches lineage -----------------------------------
@@ -313,6 +503,9 @@ def assert_unresolved(repo, calls, step="5"):
 
 REJECTED = {
     "sandbox-false": dict(sandboxed=False),
+    "sandbox-absent": dict(sandboxed=None),
+    "row-bypass-sandbox-false-sandbox-absent": dict(args={"CommandLine": COMMAND, "BypassSandbox": False},
+                                                    sandboxed=None),
     "trusted-cli": dict(trusted=True),
     "timed-out": dict(timed_out=True),
     "unknown-exit": dict(unknown=True),
@@ -327,11 +520,43 @@ REJECTED = {
     "wrong-call-name": dict(name="read_file"),
     "wrong-call-args": dict(args={"CommandLine": "python3 other.py"}),
     "persistent-or-extra-arg": dict(args={"CommandLine": COMMAND, "Persistent": True}),
-    "row-bypass-sandbox-true": dict(args={"CommandLine": COMMAND, "WaitMsBeforeAsync": 1, "BypassSandbox": True,
-                                          "toolSummary": "synthetic"}),
+    "row-bypass-sandbox-true-trusted": dict(args={"CommandLine": COMMAND, "WaitMsBeforeAsync": 1,
+                                                  "BypassSandbox": True, "toolSummary": "synthetic"},
+                                            sandboxed=None, trusted=True),
+    "row-bypass-sandbox-true-timed-out": dict(args={"CommandLine": COMMAND, "BypassSandbox": True},
+                                              sandboxed=None, timed_out=True),
+    "row-bypass-sandbox-true-unknown-exit": dict(args={"CommandLine": COMMAND, "BypassSandbox": True},
+                                                 sandboxed=None, unknown=True),
+    "row-bypass-sandbox-true-bad-sandbox-flag": dict(args={"CommandLine": COMMAND, "BypassSandbox": True},
+                                                     sandboxed=ld(3, vi(1, 2))),
+    "row-bypass-sandbox-true-bad-sandbox-wire": dict(args={"CommandLine": COMMAND, "BypassSandbox": True},
+                                                     sandboxed=vi(3, 1)),
+    "row-bypass-sandbox-true-corrupt-sandbox": dict(args={"CommandLine": COMMAND, "BypassSandbox": True},
+                                                    sandboxed=ld(3, b"\x80")),
+    "row-bypass-sandbox-true-bad-sandbox-field1-wire": dict(args={"CommandLine": COMMAND, "BypassSandbox": True},
+                                                            sandboxed=ld(3, ld(1, b"1"))),
+    "row-bypass-sandbox-true-dup-sandbox-field1": dict(args={"CommandLine": COMMAND, "BypassSandbox": True},
+                                                       sandboxed=ld(3, vi(1, 1) + vi(1, 1))),
+    "row-bypass-sandbox-true-dup-sandbox": dict(args={"CommandLine": COMMAND, "BypassSandbox": True},
+                                                sandboxed=ld(3, b"") + ld(3, b"")),
+    "row-bypass-sandbox-true-block-exit-disagrees": dict(args={"CommandLine": COMMAND, "BypassSandbox": True},
+                                                         sandboxed=None, exit_code=0, block_exit=1),
+    "row-bypass-sandbox-true-block-cwd-disagrees": dict(args={"CommandLine": COMMAND, "BypassSandbox": True},
+                                                        sandboxed=None, block_cwd="/elsewhere"),
+    "row-bypass-sandbox-true-no-terminal-block": dict(args={"CommandLine": COMMAND, "BypassSandbox": True},
+                                                      sandboxed=None, block=False),
     "row-bypass-sandbox-not-bool": dict(args={"CommandLine": COMMAND, "BypassSandbox": 0}),
+    "row-bypass-sandbox-str": dict(args={"CommandLine": COMMAND, "BypassSandbox": "true"}),
     "row-daemon-true": dict(args={"CommandLine": COMMAND, "IsDaemon": True}),
     "row-daemon-not-bool": dict(args={"CommandLine": COMMAND, "IsDaemon": 0}),
+    "row-notification-timeout-zero": dict(args={"CommandLine": COMMAND, "NotificationTimeoutSeconds": 0}),
+    "row-notification-timeout-negative": dict(args={"CommandLine": COMMAND, "NotificationTimeoutSeconds": -5}),
+    "row-notification-timeout-bool": dict(args={"CommandLine": COMMAND, "NotificationTimeoutSeconds": True}),
+    "row-notification-timeout-float": dict(args={"CommandLine": COMMAND, "NotificationTimeoutSeconds": 300.0}),
+    "row-notification-timeout-str": dict(args={"CommandLine": COMMAND, "NotificationTimeoutSeconds": "300"}),
+    "row-notification-timeout-none": dict(args={"CommandLine": COMMAND, "NotificationTimeoutSeconds": None}),
+    "row-notification-timeout-dict": dict(args={"CommandLine": COMMAND, "NotificationTimeoutSeconds": {}}),
+    "row-notification-timeout-list": dict(args={"CommandLine": COMMAND, "NotificationTimeoutSeconds": [300]}),
     "wrong-conversation": dict(cascade=OTHER_CID),
     "source-step-before": dict(source=4),
     "source-step-after": dict(source=6),
@@ -595,6 +820,102 @@ def edit_event(payload, path, step=7, error="", args=None, name="write_file"):
 
 def replace_args(path):
     return {"Path": path, "Replacement": "new text", "Target": "old text"}
+
+
+def batch_replace_args(path, edits=None):
+    return {"Path": path, "Edits": [{"Target": "old1", "Replacement": "new1"},
+                                    {"Target": "old2", "Replacement": "new2"}] if edits is None else edits}
+
+
+def test_app_2_36_batch_edit_file_is_verified_recovered_and_reported(native):
+    """Captured App 2.36+ wire shape: batch edit_file(Path=..., Edits=[{Target, Replacement}, ...])."""
+    home, repo, payload, calls, db = native
+    target = str(repo / "sub/notes.md")
+    args = batch_replace_args(target)
+    db.put(7, edit_payload(target, name="edit_file", kind=store.EDIT_EDIT, args=args))
+    verified = store.edit(CID, 7, "edit_file", target)
+    assert verified["path"] == target and verified["kind"] == store.EDIT_EDIT
+    assert verified["tool"] == "edit_file" and verified["content_sha256"] is None
+    recovered = store.recover_edits(CID, -1, 10)
+    assert recovered["status"] == "complete" and recovered["rejected"] == {}
+    assert len(recovered["edits"]) == 1 and recovered["edits"][0]["content_sha256"] is None
+    report = store.edit_shape_report()
+    assert report["status"] == "recognized" and report["recognized"] == 1 and report["unrecognized"] == 0
+    app("PostToolUse", edit_event(payload, target, args=args, name="edit_file"))
+    assert [(n, d["tool_input"]) for _, n, d in calls] == [
+        ("mycelium-activity-tracker.sh", {"file_path": target}),
+        ("mycelium-io-observer.sh", {"file_path": target})]
+    assert not [c for c in state_of(repo)["context"] if "does not recognise" in c]
+
+
+@pytest.mark.parametrize("count", [1, store.MAX_BATCH_EDITS])
+def test_batch_edit_file_accepts_exact_count_boundaries(home, count):
+    home, repo = home
+    db = Store(home)
+    target = str(repo / "notes.md")
+    args = batch_replace_args(target, [{"Target": "a", "Replacement": "b"}] * count)
+    try:
+        db.put(7, edit_payload(target, name="edit_file", kind=store.EDIT_EDIT, args=args))
+        verified = store.edit(CID, 7, "edit_file", target)
+        assert verified["path"] == target and verified["content_sha256"] is None
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("case", [
+    "missing-path", "path-not-str", "empty-path", "relative-path", "traversal-path", "nul-path",
+    "write-file-nul-path",
+    "mixed-target", "mixed-replacement", "mixed-both", "empty-edits", "over-max-edits",
+    "edits-none", "edits-dict", "edits-str", "edits-int", "item-not-dict",
+    "item-missing-target", "item-missing-replacement", "item-extra-key",
+    "item-target-not-str", "item-replacement-not-str", "item-second-malformed",
+    "batch-as-create-kind", "write-file-with-edits",
+])
+def test_malformed_batch_edit_file_raises_unrecognized_shape(home, case):
+    home, repo = home
+    db = Store(home)
+    target = str(repo / "notes.md")
+    one = [{"Target": "a", "Replacement": "b"}]
+    args = {
+        "missing-path": {"Edits": one},
+        "path-not-str": {"Path": None, "Edits": one},
+        "empty-path": {"Path": "", "Edits": one},
+        "relative-path": {"Path": "notes.md", "Edits": one},
+        "traversal-path": {"Path": f"{repo}/sub/../notes.md", "Edits": one},
+        "nul-path": {"Path": f"{target}\x00x", "Edits": one},
+        "write-file-nul-path": {"Path": f"{target}\x00x", "Content": "x", "Overwrite": True},
+        "mixed-target": {"Path": target, "Edits": one, "Target": "x"},
+        "mixed-replacement": {"Path": target, "Edits": one, "Replacement": "y"},
+        "mixed-both": {"Path": target, "Edits": one, "Target": "x", "Replacement": "y"},
+        "empty-edits": {"Path": target, "Edits": []},
+        "over-max-edits": {"Path": target, "Edits": [{"Target": "a", "Replacement": "b"}] * 1001},
+        "edits-none": {"Path": target, "Edits": None},
+        "edits-dict": {"Path": target, "Edits": {"Target": "a", "Replacement": "b"}},
+        "edits-str": {"Path": target, "Edits": "old->new"},
+        "edits-int": {"Path": target, "Edits": 1},
+        "item-not-dict": {"Path": target, "Edits": ["bad"]},
+        "item-missing-target": {"Path": target, "Edits": [{"Replacement": "b"}]},
+        "item-missing-replacement": {"Path": target, "Edits": [{"Target": "a"}]},
+        "item-extra-key": {"Path": target, "Edits": [{"Target": "a", "Replacement": "b", "Extra": "c"}]},
+        "item-target-not-str": {"Path": target, "Edits": [{"Target": 123, "Replacement": "b"}]},
+        "item-replacement-not-str": {"Path": target, "Edits": [{"Target": "a", "Replacement": None}]},
+        "item-second-malformed": {"Path": target, "Edits": [{"Target": "a", "Replacement": "b"},
+                                                            {"Target": "c", "Replacement": 4}]},
+        "batch-as-create-kind": {"Path": target, "Edits": one},
+        "write-file-with-edits": {"Path": target, "Edits": one},
+    }[case]
+    name = "write_file" if case in ("write-file-with-edits", "write-file-nul-path") else "edit_file"
+    kind = (store.EDIT_OVERWRITE if name == "write_file" else
+            store.EDIT_CREATE if case == "batch-as-create-kind" else store.EDIT_EDIT)
+    typed_path = args["Path"] if isinstance(args.get("Path"), str) and args["Path"] else target
+    try:
+        db.put(7, edit_payload(target, name=name, kind=kind, args=args, typed_path=typed_path))
+        with pytest.raises(store.UnrecognizedShape):
+            store.edit(CID, 7, name, typed_path)
+        report = store.edit_shape_report()
+        assert report["status"] == "unrecognized" and report["unrecognized"] == 1
+    finally:
+        db.close()
 
 
 @pytest.mark.parametrize("name,kind", [("write_file", store.EDIT_CREATE), ("write_file", store.EDIT_OVERWRITE),

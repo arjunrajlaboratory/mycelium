@@ -57,6 +57,10 @@ IN_PROGRESS_STATUSES = frozenset({STATUS_PENDING, STATUS_RUNNING, STATUS_GENERAT
 # never comes, or left QUEUED, may never move, so the other in-progress values are Unverified
 # (recorded as unresolved) rather than holding Stop to its retry limit.
 PENDING_STATUSES = frozenset({STATUS_RUNNING})
+# Explicit allowlist of non-DONE statuses that positively prove a step will not run further.
+# Non-terminal, cleared, invalid, unspecified, and unknown future statuses fail closed and keep
+# observer liveness open.
+TERMINAL_NOT_DONE_STATUSES = frozenset({STATUS_CANCELED, STATUS_ERROR, STATUS_INTERRUPTED})
 KNOWN_STATUSES = DONE_STATUSES | IN_PROGRESS_STATUSES | {
     STATUS_UNSPECIFIED, STATUS_INVALID, STATUS_CLEARED, STATUS_CANCELED, STATUS_ERROR, STATUS_INTERRUPTED}
 _DONE_ORDER = tuple(sorted(DONE_STATUSES))
@@ -74,19 +78,26 @@ RUN_COMMAND_TYPE = "type.googleapis.com/exa.cortex.core.tools.RunCommand"
 # tells the model the edit was not tracked, and `tools/antigravity.py doctor
 # --profile app` reports what the App's own stores contain (edit_shape_report).
 FILE_EDIT_TYPE = "type.googleapis.com/exa.cortex.core.tools.FileEdit"
-# Observed App run_command arguments. BypassSandbox is accepted only as false; the
-# typed result must still prove the command ran in the sandbox.
-# App 2.32.1 models may also send explicit false IsDaemon; a daemon or bypass stays unsupported.
-COMMAND_ARGS = frozenset({"CommandLine", "WaitMsBeforeAsync", "toolSummary", "BypassSandbox", "IsDaemon"})
+# Observed App run_command arguments (App 2.36+ adds NotificationTimeoutSeconds and
+# allows BypassSandbox: true; IsDaemon remains unsupported except as explicit false).
+COMMAND_ARGS = frozenset({
+    "CommandLine", "WaitMsBeforeAsync", "NotificationTimeoutSeconds",
+    "toolSummary", "BypassSandbox", "IsDaemon",
+})
 # FileEdit kinds from the App's descriptor: CREATE=1, OVERWRITE=2, EDIT=3. Each
 # edit tool is accepted only with its captured argument keys and kinds.
 EDIT_CREATE, EDIT_OVERWRITE, EDIT_EDIT = 1, 2, 3
 # write_file's Append argument was captured from agy 1.5.20 and from the App's own store as
 # exactly {Path, Content, Append: true} (Content a string), recorded as an OVERWRITE of its Path.
 APPEND_ARGS = frozenset({"Path", "Content", "Append"})
+# App 2.36+ batch edit_file carries exactly {Path, Edits: [{Target: str, Replacement: str}, ...]}
+# as an EDIT FileEdit whose path field matches Path.
+BATCH_EDIT_ARGS = frozenset({"Path", "Edits"})
+BATCH_EDIT_ITEM_KEYS = frozenset({"Target", "Replacement"})
+MAX_BATCH_EDITS = 1000
 EDIT_TOOLS = {"write_file": (frozenset({"Path", "Content", "Overwrite", "Append"}),
                              frozenset({EDIT_CREATE, EDIT_OVERWRITE})),
-              "edit_file": (frozenset({"Path", "Replacement", "Target"}), frozenset({EDIT_EDIT}))}
+              "edit_file": (frozenset({"Path", "Replacement", "Target", "Edits"}), frozenset({EDIT_EDIT}))}
 # Step metadata (step_payload field 5) timestamps, each a protobuf Timestamp {1: seconds,
 # 2: nanos}. Field 8 is completed_at (present on every terminal row). Field 32 is when the
 # host started executing the call: on agy 1.5.22 and App rows, in a batch the host ran in
@@ -127,11 +138,30 @@ class NotDone(Unverified):
         self.call_args = call_args  # the call's own arguments (a dict), or None if unreadable
 
 
+def _unique_object_pairs(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise Unverified("native tool arguments contain duplicate JSON keys")
+        out[key] = value
+    return out
+
+
+def _loads_unique_json(text):
+    """Parse one JSON value, rejecting duplicate object keys at every nesting level."""
+    try:
+        return json.loads(text, object_pairs_hook=_unique_object_pairs)
+    except Unverified:
+        raise
+    except (TypeError, ValueError, RecursionError) as error:
+        raise Unverified("native tool arguments are not JSON") from error
+
+
 def _not_done_args(call):
     """A not-done row's call arguments, so a caller can check the row is its call; else None."""
     try:
-        args = json.loads(_text(call, 3, limit=MAX_TEXT))
-    except (Unverified, TypeError, ValueError):
+        args = _loads_unique_json(_text(call, 3, limit=MAX_TEXT))
+    except Unverified:
         return None
     return args if isinstance(args, dict) else None
 
@@ -426,10 +456,19 @@ def _checked_row(rows):
 
 
 def command_args_supported(args):
-    """Only the observed argument keys, a command line, and no sandbox bypass or daemon request."""
-    return (isinstance(args, dict) and set(args) <= COMMAND_ARGS and isinstance(args.get("CommandLine"), str) and
-            bool(args["CommandLine"]) and args.get("BypassSandbox", False) is False and
-            args.get("IsDaemon", False) is False)
+    """Only the observed argument keys, a command line, valid optional flags, and no daemon request."""
+    if not (isinstance(args, dict) and set(args) <= COMMAND_ARGS
+            and isinstance(args.get("CommandLine"), str) and bool(args["CommandLine"])):
+        return False
+    if type(args.get("BypassSandbox", False)) is not bool:
+        return False
+    if args.get("IsDaemon", False) is not False:
+        return False
+    if "NotificationTimeoutSeconds" in args:
+        timeout = args["NotificationTimeoutSeconds"]
+        if type(timeout) is not int or timeout <= 0:
+            return False
+    return True
 
 
 def _decode_tool(cid, step, status, payload, tool_names, expected_type):
@@ -475,10 +514,7 @@ def _decode_tool(cid, step, status, payload, tool_names, expected_type):
     # Arguments are parsed only after tool and result type are identified; only a
     # supported FileEdit gets the larger bound. Their content is never returned.
     limit = MAX_EDIT_ARGS if name in EDIT_TOOLS and expected_type == FILE_EDIT_TYPE else MAX_TEXT
-    try:
-        args = json.loads(_text(call, 3, limit=limit))
-    except (TypeError, ValueError) as error:
-        raise Unverified("native tool arguments are not JSON") from error
+    args = _loads_unique_json(_text(call, 3, limit=limit))
     if not isinstance(args, dict):
         raise Unverified("native tool arguments are not an object")
     return name, call_id, args, fields(_one(typed, 2, 2)), response, source_step
@@ -486,6 +522,80 @@ def _decode_tool(cid, step, status, payload, tool_names, expected_type):
 
 # Payload bytes one unposted-command batch reads at most (the Stop-time edit scan's bound).
 MAX_UNPOSTED_BYTES = 4 * 1024 * 1024
+
+
+def unposted_command_states(cid, steps, *, root=None, deadline=None):
+    """(not_done_map, active_steps) for run_command steps that got a PreToolUse and no PostToolUse.
+
+    ``not_done_map`` is {step: NotDone} for rows the host definitely reported as not done with
+    supported command arguments (read from one snapshot of the store). ``active_steps`` is the
+    set of requested steps not proven to have reached a terminal state: every requested step
+    starts in ``active_steps`` and is removed only when its row is read cleanly and proves
+    either DONE or a terminal (non-in-progress) NotDone for this exact conversation, step, and
+    built-in ``run_command``. Missing rows, RUNNING/in-progress rows, undecodable/Unverified
+    rows, duplicate/oversized rows, steps past bounds, deadline expiry, and store errors all
+    stay in ``active_steps`` (fail closed).
+    """
+    all_steps = sorted({s for s in steps if isinstance(s, int) and not isinstance(s, bool) and s >= 0})
+    if not all_steps:
+        return {}, set()
+    active = set(all_steps)
+    kept = all_steps[:MAX_EXACT_STEPS]
+    if deadline is not None and time.monotonic() >= deadline:
+        return {}, active
+
+    def read(connection):
+        if deadline is not None:
+            connection.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, SCAN_CHECK_STEPS)
+        # Count and size each index first, reading no payload: a duplicated index is rejected
+        # unread, and the batch stops before its payloads pass the byte bound.
+        sizes = {}
+        for idx, copies, size in connection.execute(
+                "SELECT idx, count(*), max(length(step_payload)) FROM steps "
+                f"WHERE idx IN ({', '.join('?' * len(kept))}) GROUP BY idx", kept):
+            if copies == 1 and isinstance(size, int) and size <= MAX_PAYLOAD:
+                sizes[idx] = size
+        chosen, total = [], 0
+        for step in kept:
+            if step in sizes:
+                if total + sizes[step] > MAX_UNPOSTED_BYTES:
+                    break
+                total += sizes[step]
+                chosen.append(step)
+        if not chosen:
+            return {}
+        rows = {}
+        cursor = connection.execute(
+            "SELECT idx, step_type, status, step_format, length(step_payload), "
+            "CASE WHEN length(step_payload) <= ? THEN step_payload END FROM steps "
+            f"WHERE idx IN ({', '.join('?' * len(chosen))}) LIMIT ?", (MAX_PAYLOAD, *chosen, len(chosen)))
+        for row in cursor:  # one row per chosen index: a private snapshot cannot change between queries
+            rows.setdefault(row[0], []).append(row[1:])
+        return rows
+
+    try:
+        rows = _session(cid, read, root, deadline)
+    except Unverified:
+        return {}, active
+    found = {}
+    for step in sorted(rows):
+        if deadline is not None and time.monotonic() > deadline:
+            break
+        try:
+            status, payload = _checked_row(rows[step])
+            result = _decode_tool(cid, step, status, payload, {"run_command"}, RUN_COMMAND_TYPE)[3]
+            if not _flag(result, 2) and not _flag(result, 8):
+                active.discard(step)
+        except Pending:
+            pass
+        except NotDone as not_done:
+            if command_args_supported(not_done.call_args):
+                found[step] = not_done
+            if not_done.status in TERMINAL_NOT_DONE_STATUSES:
+                active.discard(step)
+        except Unverified:
+            pass
+    return found, active
 
 
 def unposted_command_statuses(cid, steps, *, root=None, deadline=None):
@@ -505,57 +615,7 @@ def unposted_command_statuses(cid, steps, *, root=None, deadline=None):
     decoded by then is left out. A step left out keeps the record it would have had without the
     host's reason.
     """
-    steps = sorted({s for s in steps if isinstance(s, int) and not isinstance(s, bool) and s >= 0})
-    steps = steps[:MAX_EXACT_STEPS]
-    if not steps or (deadline is not None and time.monotonic() >= deadline):
-        return {}
-
-    def read(connection):
-        if deadline is not None:
-            connection.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, SCAN_CHECK_STEPS)
-        # Count and size each index first, reading no payload: a duplicated index is rejected
-        # unread, and the batch stops before its payloads pass the byte bound.
-        sizes = {}
-        for idx, copies, size in connection.execute(
-                "SELECT idx, count(*), max(length(step_payload)) FROM steps "
-                f"WHERE idx IN ({', '.join('?' * len(steps))}) GROUP BY idx", steps):
-            if copies == 1 and isinstance(size, int) and size <= MAX_PAYLOAD:
-                sizes[idx] = size
-        chosen, total = [], 0
-        for step in steps:
-            if step in sizes:
-                total += sizes[step]
-                if total > MAX_UNPOSTED_BYTES:
-                    break
-                chosen.append(step)
-        if not chosen:
-            return {}
-        rows = {}
-        cursor = connection.execute(
-            "SELECT idx, step_type, status, step_format, length(step_payload), "
-            "CASE WHEN length(step_payload) <= ? THEN step_payload END FROM steps "
-            f"WHERE idx IN ({', '.join('?' * len(chosen))}) LIMIT ?", (MAX_PAYLOAD, *chosen, len(chosen)))
-        for row in cursor:  # one row per chosen index: a private snapshot cannot change between queries
-            rows.setdefault(row[0], []).append(row[1:])
-        return rows
-
-    try:
-        rows = _session(cid, read, root, deadline)
-    except Unverified:
-        return {}
-    found = {}
-    for step in sorted(rows):
-        if deadline is not None and time.monotonic() > deadline:
-            break
-        try:
-            status, payload = _checked_row(rows[step])
-            _decode_tool(cid, step, status, payload, {"run_command"}, RUN_COMMAND_TYPE)
-        except NotDone as not_done:
-            if command_args_supported(not_done.call_args):
-                found[step] = not_done
-        except (Pending, Unverified):
-            pass
-    return found
+    return unposted_command_states(cid, steps, root=root, deadline=deadline)[0]
 
 
 def command(cid, step, expected, *, root=None):
@@ -573,10 +633,14 @@ def command(cid, step, expected, *, root=None):
     if not command_args_supported(args) or args.get("CommandLine") != expected:
         raise Unverified("native command arguments differ from the hook call")
     exit_code = _int32(_one(result, 1, 0, required=False) or 0)
-    sandbox = _message(result, 3)
+    bypass = args.get("BypassSandbox", False) is True
+    sandbox = _message(result, 3, required=not bypass)
     if _flag(result, 2) or _flag(result, 8):
         raise Unverified("native command timed out or has an unknown exit")
-    if not _flag(sandbox, 1) or _flag(result, 4):
+    if _flag(result, 4):
+        raise Unverified("native command used trusted CLI execution")
+    sandboxed = False if sandbox is None else _flag(sandbox, 1)
+    if not bypass and not sandboxed:
         raise Unverified("native command did not run in the App sandbox")
     command_line, cwd = _text(result, 6), _text(result, 7)
     if command_line != expected:
@@ -587,7 +651,7 @@ def command(cid, step, expected, *, root=None):
     if (_text(block, 1) != command_line or _text(block, 2) != cwd or
             _int32(explicit) != exit_code):
         raise Unverified("typed command result and terminal block disagree")
-    if not cwd or not os.path.isabs(cwd) or os.path.normpath(cwd) != cwd:
+    if not cwd or "\0" in cwd or not os.path.isabs(cwd) or os.path.normpath(cwd) != cwd:
         raise Unverified("native working directory is not canonical")
     return {"call_id": call_id, "cwd": cwd, "exit_code": exit_code, "source_step": source_step,
             "started_ns": _step_time_ns(payload, STEP_STARTED_AT)}
@@ -598,8 +662,9 @@ def _edit_from(cid, step, status, payload, tool_names, expected_path=None):
 
     Only captured shapes are supported: write_file {Path, Content, Overwrite} as
     CREATE or OVERWRITE, write_file {Path, Content, Append: true} as OVERWRITE (agy
-    1.5.20 and the App), and edit_file {Path, Replacement, Target} as EDIT, each a
-    built-in, terminal, typed FileEdit whose kind (field 1) and path (field 2)
+    1.5.20 and the App), edit_file {Path, Replacement, Target} as EDIT, and batch
+    edit_file {Path, Edits: [{Target, Replacement}, ...]} as EDIT (App 2.36+), each
+    a built-in, terminal, typed FileEdit whose kind (field 1) and path (field 2)
     match the tool and its exact canonical ``Path`` argument. A callback also
     binds the hook's own path (``expected_path``).
     """
@@ -609,7 +674,10 @@ def _edit_from(cid, step, status, payload, tool_names, expected_path=None):
     path = args.get("Path")
     if set(args) - keys:
         raise UnrecognizedShape("native edit arguments have unrecognised keys")
-    if not isinstance(path, str) or (expected_path is not None and path != expected_path):
+    if (not isinstance(path, str) or not path or "\0" in path
+            or not os.path.isabs(path) or os.path.normpath(path) != path):
+        raise UnrecognizedShape("native edit arguments have an invalid Path")
+    if expected_path is not None and path != expected_path:
         raise Unverified("native edit arguments differ from the hook call")
     kind = _one(result, 1, 0, required=False)
     if kind not in kinds:
@@ -618,12 +686,20 @@ def _edit_from(cid, step, status, payload, tool_names, expected_path=None):
     if append is not False and (append is not True or set(args) != APPEND_ARGS or kind != EDIT_OVERWRITE
                                 or not isinstance(args["Content"], str)):
         raise UnrecognizedShape("native append arguments do not match a captured append")
+    if name == "edit_file" and "Edits" in args:
+        edits = args["Edits"]
+        if (set(args) != BATCH_EDIT_ARGS or not isinstance(edits, list)
+                or not 1 <= len(edits) <= MAX_BATCH_EDITS
+                or not all(isinstance(item, dict) and set(item) == BATCH_EDIT_ITEM_KEYS
+                           and isinstance(item["Target"], str) and isinstance(item["Replacement"], str)
+                           for item in edits)):
+            raise UnrecognizedShape("native batch edit arguments do not match a captured edit")
     try:
         recorded = _text(result, 2)
     except Unverified as error:  # absent, repeated or non-text path field: format drift
         raise UnrecognizedShape("native edit record has no single text path field") from error
-    if recorded != path or not os.path.isabs(path) or os.path.normpath(path) != path:
-        raise Unverified("native edit path is not canonical or differs from its arguments")
+    if recorded != path:
+        raise Unverified("native edit path differs from its arguments")
     # An append's Content is only the appended text, so it never proves the file's bytes.
     content = args.get("Content") if name == "write_file" and not append else None
     try:

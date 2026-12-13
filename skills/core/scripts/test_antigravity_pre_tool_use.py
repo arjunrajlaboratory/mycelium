@@ -367,16 +367,36 @@ def test_app_pre_and_post_produce_an_observed_sole_write(app_project):
     assert write["record"]["status"] == "current-in-record", write
 
 
-def test_app_bypass_or_daemon_command_takes_no_snapshot_but_is_journaled_background(app_project):
+def test_app_bypass_sandbox_and_notification_timeout_produce_an_observed_sole_write(app_project):
+    from test_antigravity_app_native import command_payload
     home, repo, payload, db, session = app_project
-    for step, extra in ((5, {"BypassSandbox": True}), (6, {"IsDaemon": True})):
+    call = app_command_call(5)
+    call["toolCall"]["args"].update({"BypassSandbox": True, "NotificationTimeoutSeconds": 300})
+    result, _ = run_wrapper(json.dumps(dict(payload, **call)), host=ag.APP_HOST, env={"HOME": str(home)})
+    assert result.stdout == ALLOW
+    run_analysis(repo)
+    db.put(5, command_payload(str(repo), step=5, command="python3 analysis.py",
+                              args=call["toolCall"]["args"], sandboxed=None))
+    ag.dispatch("PostToolUse", dict(payload, error="", **call), host=ag.APP_HOST)
+    (obs,) = io._read_lines(io.observations_path(repo / ".mycelium", ag.APP_HOST, session))
+    assert obs["observation_id"] == f"{ag.APP_HOST}:{ag.observer_call_id(5)}"
+    assert obs["status"] == "no-known-overlap", obs
+    write = index_status(repo, "out.csv")
+    assert write["attribution"] == "sole"
+    assert write["record"]["status"] == "current-in-record", write
+
+
+def test_app_unsupported_or_daemon_command_takes_no_snapshot_but_is_journaled_background(app_project):
+    home, repo, payload, db, session = app_project
+    for step, extra in ((5, {"BypassSandbox": 0}), (6, {"IsDaemon": True}),
+                        (7, {"NotificationTimeoutSeconds": 0})):
         call = app_command_call(step)
         call["toolCall"]["args"].update(extra)
         assert ag.pre_tool_use(dict(payload, **call), ag.APP_HOST) == []
     assert not list((repo / ".mycelium/io").rglob("*.snap"))
     pres = [r for r in io._read_lines(repo / ".mycelium/io/calls.ndjson") if r.get("ev") == "pre"]
     assert [(r["call"], r["background"]) for r in pres] == [
-        (ag.observer_call_id(5), True), (ag.observer_call_id(6), True)]
+        (ag.observer_call_id(5), True), (ag.observer_call_id(6), True), (ag.observer_call_id(7), True)]
 
 
 def test_app_edit_pre_and_post_record_a_successful_edit(app_project):
@@ -429,7 +449,179 @@ def test_app_command_with_a_pre_and_no_post_keeps_the_hosts_reason(app_project, 
         assert turn["unverified_provenance"]["5"] == reason
 
 
-@pytest.mark.parametrize("case", ["running", "done", "another-tool", "bypass", "no-row"])
+def _assert_turn1_overlap_prevents_sole(home, repo, payload, db, expected_call=5):
+    """Run a second turn's `echo hi` while step `expected_call` writes out.csv; prove `echo hi`
+    sees the overlap and never gets sole / current-in-record attribution for out.csv."""
+    from test_antigravity_app import CID as APP_CID
+    from test_antigravity_app_native import command_payload
+    append(Path(payload["transcriptPath"]), step_index=10, source="USER_EXPLICIT", type="USER_INPUT", status="DONE")
+    turn1 = dict(payload, initialNumSteps=11)
+    ag.dispatch("PreInvocation", turn1, host=ag.APP_HOST)
+    fg = app_command_call(11, command="echo hi")
+    run_wrapper(json.dumps(dict(turn1, **fg)), host=ag.APP_HOST, env={"HOME": str(home)})
+    run_analysis(repo)  # step 5 writes out.csv while step 11 runs
+    db.put(11, command_payload(str(repo), step=11, command="echo hi", call_id="call-fg-11"))
+    ag.dispatch("PostToolUse", dict(turn1, error="", **fg), host=ag.APP_HOST)
+    obs = io._read_lines(io.observations_path(repo / ".mycelium", ag.APP_HOST, f"{APP_CID}-turn-10"))[-1]
+    assert obs["observation_id"] == f"{ag.APP_HOST}:{ag.observer_call_id(11)}"
+    assert ag.observer_call_id(expected_call) in [o["call"] for o in obs["overlapping"]], obs
+    assert_not_sole(repo)
+
+
+@pytest.mark.parametrize("extra", [{"BypassSandbox": True}, {"NotificationTimeoutSeconds": 300}])
+@pytest.mark.parametrize("path_case", ["running", "unresolved-then-running", "missing-row", "partial-row"])
+def test_app_unposted_running_command_keeps_interval_open_across_stop(app_project, extra, path_case):
+    """P1 regression: a foreground command (BypassSandbox: true or NotificationTimeoutSeconds) whose
+    observer interval is still open at Stop must keep that interval open whenever its native row is
+    not proven terminal (STATUS_RUNNING, unresolved-at-Post then STATUS_RUNNING, missing row, or
+    partial/undecodable row), so a later turn's foreground command cannot steal sole attribution."""
+    from test_antigravity_app_native import command_payload
+    home, repo, payload, db, session = app_project
+    bg = app_command_call(5)
+    bg["toolCall"]["args"].update(extra)
+    result, elapsed = run_wrapper(json.dumps(dict(payload, **bg)), host=ag.APP_HOST, env={"HOME": str(home)})
+    assert (result.stdout, result.returncode) == (ALLOW, 0) and elapsed < HARD_BOUND
+    if path_case == "unresolved-then-running":
+        # PostToolUse arrives before the native row commits -> step 5 goes into unresolved_commands
+        # without closing its observer interval; then the native row commits as STATUS_RUNNING.
+        ag.dispatch("PostToolUse", dict(payload, error="", **bg), host=ag.APP_HOST)
+        assert "5" in app_turn(repo)["unresolved_commands"]
+        db.put(5, command_payload(str(repo), step=5, command="python3 analysis.py",
+                                  args=bg["toolCall"]["args"], status=2, completed=False, typed=False, block=False))
+    elif path_case == "running":
+        db.put(5, command_payload(str(repo), step=5, command="python3 analysis.py",
+                                  args=bg["toolCall"]["args"], status=2, completed=False, typed=False, block=False))
+    elif path_case == "partial-row":
+        raw = command_payload(str(repo), step=5, command="python3 analysis.py",
+                              args=bg["toolCall"]["args"], status=2, completed=False, typed=False, block=False)
+        db.put(5, raw[:12], status=2)  # truncated/undecodable RUNNING row
+    # path_case == "missing-row": no row written to SQLite yet
+    stop_result = app_stop(payload)
+    assert "still running" not in json.dumps(stop_result)
+    assert "turn-ended" not in (repo / ".mycelium/io/calls.ndjson").read_text()
+    _assert_turn1_overlap_prevents_sole(home, repo, payload, db, expected_call=5)
+
+
+@pytest.mark.parametrize("extra", [{"BypassSandbox": True}, {"NotificationTimeoutSeconds": 300}])
+@pytest.mark.parametrize("row_state", ["running", "missing-row", "partial-row"])
+def test_app_open_marker_from_lock_timeout_survives_stop_when_unproven_terminal(app_project, extra, row_state):
+    """P1 regression (Path 3): when PreToolUse hits a journal lock timeout it leaves only an
+    `io/open/<host>/<session>/` marker (no journal record). Stop must inspect open markers and
+    skip `observer_turn_end()` when the step is not proven terminal, so the marker survives and
+    prevents later turns from stealing sole attribution."""
+    from test_antigravity_app_native import command_payload
+    home, repo, payload, db, session = app_project
+    bg = app_command_call(5)
+    bg["toolCall"]["args"].update(extra)
+    # Simulate PreToolUse hitting a journal lock timeout: write only the fallback open marker.
+    io.write_open_marker(repo / ".mycelium", ag.APP_HOST, session, ag.observer_call_id(5),
+                         tool="Bash", background=False)
+    marker = repo / ".mycelium/io/open" / io._safe_component(ag.APP_HOST) / io._safe_component(session) / ag.observer_call_id(5)
+    assert marker.is_file()
+    if row_state == "running":
+        db.put(5, command_payload(str(repo), step=5, command="python3 analysis.py",
+                                  args=bg["toolCall"]["args"], status=2, completed=False, typed=False, block=False))
+    elif row_state == "partial-row":
+        db.put(5, b"\x08\x84\x01", status=2)
+    stop_result = app_stop(payload)
+    assert "still running" not in json.dumps(stop_result)
+    assert marker.is_file(), "Stop deleted open marker for unproven-terminal command"
+    _assert_turn1_overlap_prevents_sole(home, repo, payload, db, expected_call=5)
+
+
+def test_app_unidentifiable_open_marker_fails_closed_at_stop(app_project):
+    """A corrupt/unidentifiable non-background open marker that turn_end would unlink keeps
+    Stop from calling observer_turn_end()."""
+    home, repo, payload, db, session = app_project
+    marker_dir = repo / ".mycelium/io/open" / io._safe_component(ag.APP_HOST) / io._safe_component(session)
+    marker_dir.mkdir(parents=True, exist_ok=True)
+    marker = marker_dir / "corrupt-marker"
+    marker.write_text("{not valid json", encoding="utf-8")
+    app_stop(payload)
+    assert marker.is_file()
+
+
+def test_app_open_marker_same_step_index_in_second_conversation_is_not_self_excluded(app_project):
+    """Codex round-3 P1: Antigravity reuses `ag-step-5` across conversations. When Conversation 1
+    step 5 leaves only an `io/open/` fallback marker (surviving Stop), Conversation 2 running its
+    own step 5 (`ag-step-5`) must NOT self-exclude Conversation 1's marker as its own call."""
+    from test_antigravity_app_native import OTHER_CID, Store, command_payload
+    home, repo, payload, db, session = app_project
+    bg = app_command_call(5)
+    bg["toolCall"]["args"].update({"BypassSandbox": True})
+    io.write_open_marker(repo / ".mycelium", ag.APP_HOST, session, ag.observer_call_id(5),
+                         tool="Bash", background=False)
+    db.put(5, command_payload(str(repo), step=5, command="python3 analysis.py",
+                              args=bg["toolCall"]["args"], status=2, completed=False, typed=False, block=False))
+    app_stop(payload)
+    # Start a second conversation in the same repo that ALSO runs step 5 (`ag-step-5`).
+    _, payload2 = native(home, repo, parts=APP_ROOT, cid=OTHER_CID)
+    ag.dispatch("PreInvocation", payload2, host=ag.APP_HOST)
+    db2 = Store(home, cid=OTHER_CID)
+    try:
+        fg = app_command_call(5, command="echo hi")
+        run_wrapper(json.dumps(dict(payload2, **fg)), host=ag.APP_HOST, env={"HOME": str(home)})
+        run_analysis(repo)  # Conversation 1's step 5 writes out.csv while Conversation 2's step 5 runs
+        db2.put(5, command_payload(str(repo), step=5, command="echo hi", cascade=OTHER_CID, call_id="call-c2-5"))
+        ag.dispatch("PostToolUse", dict(payload2, error="", **fg), host=ag.APP_HOST)
+    finally:
+        db2.close()
+    obs = io._read_lines(io.observations_path(repo / ".mycelium", ag.APP_HOST, f"{OTHER_CID}-turn-0"))[-1]
+    assert obs["observation_id"] == f"{ag.APP_HOST}:{ag.observer_call_id(5)}"
+    assert any(o["call"] == ag.observer_call_id(5) and o["session"] == session for o in obs["overlapping"]), obs
+    assert_not_sole(repo)
+
+
+def test_unjournaled_open_calls_excludes_only_matching_host_session_and_call(tmp_path):
+    state = tmp_path / ".mycelium"
+    state.mkdir()
+    io.write_open_marker(state, "antigravity-app", "sess-1", "ag-step-5", tool="Bash", background=False)
+    io.write_open_marker(state, "antigravity-app", "sess-2", "ag-step-5", tool="Bash", background=False)
+    io.write_open_marker(state, "antigravity-cli", "sess-1", "ag-step-5", tool="Bash", background=False)
+    found = io.unjournaled_open_calls(state, {}, "ag-step-5", own_host="antigravity-app", own_session="sess-1")
+    assert {(m["host"], m["session"], m["call"]) for m in found} == {
+        ("antigravity-app", "sess-2", "ag-step-5"),
+        ("antigravity-cli", "sess-1", "ag-step-5"),
+    }
+
+
+@pytest.mark.parametrize("row_state", ["done", "canceled", "error"])
+def test_app_proven_terminal_unposted_command_closes_interval_at_stop(app_project, row_state):
+    """A command proven DONE or terminal NotDone (CANCELED/ERROR) still closes cleanly at Stop."""
+    from test_antigravity_app_native import command_payload
+    home, repo, payload, db, session = app_project
+    call = app_command_call(5)
+    call["toolCall"]["args"].update({"BypassSandbox": True, "NotificationTimeoutSeconds": 300})
+    ag.pre_tool_use(dict(payload, **call), ag.APP_HOST)
+    if row_state == "done":
+        db.put(5, command_payload(str(repo), step=5, command="python3 analysis.py",
+                                  args=call["toolCall"]["args"], sandboxed=None))
+    else:
+        status = 6 if row_state == "canceled" else 7
+        db.put(5, command_payload(str(repo), step=5, command="python3 analysis.py",
+                                  args=call["toolCall"]["args"], status=status,
+                                  completed=False, typed=False, block=False))
+    app_stop(payload)
+    assert "turn-ended" in (repo / ".mycelium/io/calls.ndjson").read_text()
+    assert not [p for p in (repo / ".mycelium/io/open").rglob("*") if p.is_file()]
+
+
+def test_app_bypass_sandbox_command_with_pre_and_no_post_keeps_hosts_reason(app_project):
+    from test_antigravity_app_native import command_payload
+    home, repo, payload, db, session = app_project
+    call = app_command_call(5, "sleep 120")
+    call["toolCall"]["args"].update({"BypassSandbox": True, "NotificationTimeoutSeconds": 300})
+    ag.pre_tool_use(dict(payload, **call), ag.APP_HOST)
+    db.put(5, command_payload(str(repo), step=5, command="sleep 120", args=call["toolCall"]["args"],
+                              status=6, completed=False, typed=False, block=False))
+    result = app_stop(payload)
+    assert "still running" not in json.dumps(result)
+    turn = app_turn(repo)
+    reason = turn["unresolved_commands"]["5"]
+    assert "the host reported as not done" in reason and "native step was cancelled (status 6)" in reason
+
+
+@pytest.mark.parametrize("case", ["running", "done", "another-tool", "daemon", "bad-timeout", "no-row"])
 def test_app_command_with_a_pre_and_no_post_records_nothing_without_a_definite_host_status(app_project, case):
     """RUNNING may be a background job (Stop never waits on it); DONE, another tool's row, a row
     whose own command is unsupported, or no row at all say nothing about why no Post came."""
@@ -440,8 +632,10 @@ def test_app_command_with_a_pre_and_no_post_records_nothing_without_a_definite_h
                                               block=False),
            "done": lambda: command_payload(str(repo), step=5),
            "another-tool": lambda: edit_payload(str(repo / "a.md"), step=5, name="read_file", status=6),
-           "bypass": lambda: command_payload(str(repo), step=5, status=6, typed=False, block=False, args={
-               "CommandLine": "python3 analysis.py", "BypassSandbox": True}),
+           "daemon": lambda: command_payload(str(repo), step=5, status=6, typed=False, block=False, args={
+               "CommandLine": "python3 analysis.py", "IsDaemon": True}),
+           "bad-timeout": lambda: command_payload(str(repo), step=5, status=6, typed=False, block=False, args={
+               "CommandLine": "python3 analysis.py", "NotificationTimeoutSeconds": 0}),
            "no-row": None}[case]
     if row:
         db.put(5, row())
@@ -666,7 +860,7 @@ def assert_not_sole(repo, path="out.csv"):
     return write
 
 
-@pytest.mark.parametrize("extra", [{"IsDaemon": True}, {"BypassSandbox": True}, {"UnknownArg": 1}])
+@pytest.mark.parametrize("extra", [{"IsDaemon": True}, {"BypassSandbox": 0}, {"UnknownArg": 1}])
 def test_app_unobserved_command_writes_are_not_credited_to_the_next_call(app_project, extra):
     # Review of #173: a daemon (or sandbox-bypassing) command left no interval, so its later
     # write was credited, sole and current-in-record, to the next foreground call.

@@ -50,10 +50,10 @@ Use this skill with the model currently selected in Antigravity (App, CLI `agy`,
 Native tools replace host-specific read, shell, and edit names in examples (`read_file`,
 `run_command`, `write_file`, `edit_file` in the App and CLI; `view_file`, `run_command`,
 `write_to_file`, and file-edit tools in the IDE — omit `ArtifactMetadata` for repository
-files including `.living` and `.mycelium`). In the App and CLI (`agy --sandbox`), run
-commands synchronously in the sandbox without `BypassSandbox`; output provenance is recorded
-only when the host step record proves an in-project working directory, sandboxed run, and
-exit status. Only native file-edit tools are tracked as edits; missed callbacks are recovered
+files including `.living` and `.mycelium`). In the App and CLI (`agy --sandbox`), prefer
+running commands synchronously in the sandbox without `BypassSandbox`; output provenance is
+recorded only when the host step record proves an in-project working directory, an expected
+execution mode (sandboxed, or explicit `BypassSandbox: true`), and exit status. Only native file-edit tools are tracked as edits; missed callbacks are recovered
 once at Stop from the host step store. When native `invoke_subagent` is available,
 use it for independent review specialists (`TypeName: "self"` with explicit
 read-only instructions for `results-and-claims` empirical recomputations;
@@ -110,10 +110,10 @@ APP_GUIDANCE = """\n## Antigravity App host adapter
 
 Use this skill with the model currently selected in the Antigravity App.
 Native `read_file`, `run_command`, `write_file` and `edit_file` replace
-host-specific read, shell and edit names in examples. Run commands synchronously in the App sandbox
+host-specific read, shell and edit names in examples. Prefer running commands synchronously in the App sandbox
 without `BypassSandbox`. Mycelium records a command's output provenance only
 when the App's own step record proves its working directory inside this
-project, its sandboxed run and its exit status. For any other command, Stop
+project, its execution mode (sandboxed, or explicit `BypassSandbox: true`) and its exit status. For any other command, Stop
 logs its output provenance as unverified; do not rerun a command or wait on it
 for that reason. An asynchronous command holds Stop, for a few attempts at
 most, until the App records its result. Only successful native `write_file` creations,
@@ -139,11 +139,11 @@ CLI_GUIDANCE = """\n## Antigravity CLI host adapter
 
 Use this skill with the model currently selected in the Antigravity CLI (`agy`).
 Native `read_file`, `run_command`, `write_file` and `edit_file` replace
-host-specific read, shell and edit names in examples. Run commands synchronously in the CLI sandbox
+host-specific read, shell and edit names in examples. Prefer running commands synchronously in the CLI sandbox
 (`agy --sandbox`, or the sandbox enabled in the CLI's settings) without
 `BypassSandbox`. Mycelium records a command's output provenance only when the
 CLI's own step record proves its working directory inside this project, its
-sandboxed run and its exit status. For any other command, Stop logs its
+execution mode (sandboxed, or explicit `BypassSandbox: true`) and its exit status. For any other command, Stop logs its
 output provenance as unverified; do not rerun a command or wait on it for that
 reason. An asynchronous command holds Stop, for a few attempts at most, until
 the CLI records its result. Only successful native `write_file` creations, overwrites or

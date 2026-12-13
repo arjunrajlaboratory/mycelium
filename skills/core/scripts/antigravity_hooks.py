@@ -1201,8 +1201,8 @@ def app_tool(payload, roots):
     Only the observed shapes are supported (``read_file``/``Path`` is natively
     confirmed); any other or malformed shape is not tracked and no path is
     guessed. A supported ``run_command`` is settled later from the App's own
-    step store (see antigravity_app_store); a command with any other shape, a
-    sandbox bypass request, a native error, or a tool call that cannot be
+    step store (see antigravity_app_store); a command with any other shape, an
+    unsupported flag, a native error, or a tool call that cannot be
     identified is unresolved in every opted-in root: neither the plugin cwd nor
     a mounted workspace proves where it ran. Edits are tracked only from typed
     native evidence.
@@ -1276,25 +1276,98 @@ def edit_observation_recorded(root, host, session_id, step):
 def unposted_command_steps(root, session_id):
     """Native steps of this work cycle's run_command calls that got a PreToolUse and no Post.
 
-    Read from the I/O observer's journal, where each PreToolUse opened an interval keyed by
-    the step (ag-step-N): one still open, or closed only by expiry, never had its Post. Best
-    effort: an unreadable journal yields none."""
+    Read from the I/O observer's journal (open or expired intervals) and ``io/open/`` fallback
+    markers (written when PreToolUse hit a journal lock timeout). Best effort: unreadable state
+    yields none."""
     try:
         import io_observer
         state_dir = observer_state_dir(root)
-        journal = io_observer.journal_path(state_dir)
-        if not io_observer._io_dir_chain_safe(state_dir / "io", journal.parent) or not journal.is_file():
-            return []
+        io_root = state_dir / "io"
+        host = active_host()
         steps = set()
-        for interval in io_observer._intervals(io_observer._journal_records(journal)).values():
-            match = _OBSERVER_CALL.fullmatch(interval.call)
-            if (match and interval.tool == "Bash" and interval.host == active_host() and
-                    interval.session == session_id and (interval.post_seq is None or interval.expired)):
-                steps.add(int(match.group(1)))
+        journal = io_observer.journal_path(state_dir)
+        if io_observer._io_dir_chain_safe(io_root, journal.parent) and journal.is_file() and not journal.is_symlink():
+            for interval in io_observer._intervals(io_observer._journal_records(journal)).values():
+                match = _OBSERVER_CALL.fullmatch(interval.call)
+                if (match and interval.tool == "Bash" and interval.host == host and
+                        interval.session == session_id and (interval.post_seq is None or interval.expired)):
+                    steps.add(int(match.group(1)))
+        marker_dir = io_root / "open" / io_observer._safe_component(host) / io_observer._safe_component(session_id)
+        if io_observer._io_dir_chain_safe(io_root, marker_dir):
+            for marker in os.scandir(marker_dir):
+                if not marker.is_file(follow_symlinks=False):
+                    continue
+                data = io_observer._read_marker(marker.path)
+                if not data or data.get("tool") != "Bash":
+                    continue
+                call = data.get("call") if isinstance(data.get("call"), str) else marker.name
+                match = _OBSERVER_CALL.fullmatch(call)
+                if match:
+                    steps.add(int(match.group(1)))
         return sorted(steps)
     except Exception as exc:
         print(f"Mycelium Antigravity: unposted calls: {one_line(exc, 300)}", file=sys.stderr)
         return []
+
+
+def open_foreground_command_intervals(root, session_id):
+    """(steps, unknown_open) for non-background, non-agent intervals ``turn_end`` would close.
+
+    Reads both ``journal.jsonl`` and ``io/open/<host>/<session>/`` (markers left by journal lock
+    timeouts). ``Write`` intervals are edits (handled by Stop edit recovery). Any non-background,
+    non-agent ``Bash`` interval yields its step index; any unreadable observer state or
+    unidentifiable non-background open interval/marker that ``turn_end`` would remove sets
+    ``unknown_open = True`` (fail closed so Stop does not close an interval that may still run).
+    """
+    try:
+        import io_observer
+        state_dir = observer_state_dir(root)
+        io_root = state_dir / "io"
+        if not os.path.lexists(io_root):
+            return [], False
+        if io_root.is_symlink() or not io_root.is_dir():
+            return [], True
+        host = active_host()
+        steps = set()
+        unknown_open = False
+        journal = io_observer.journal_path(state_dir)
+        if os.path.lexists(journal):
+            if (not io_observer._io_dir_chain_safe(io_root, journal.parent)
+                    or journal.is_symlink() or not journal.is_file()):
+                return [], True
+            for interval in io_observer._intervals(io_observer._journal_records(journal)).values():
+                if (interval.post_seq is None and not interval.background and interval.agent is None
+                        and interval.host == host and interval.session == session_id):
+                    if interval.tool == "Write":
+                        continue
+                    match = _OBSERVER_CALL.fullmatch(interval.call) if interval.tool == "Bash" else None
+                    if match:
+                        steps.add(int(match.group(1)))
+                    else:
+                        unknown_open = True
+        marker_dir = io_root / "open" / io_observer._safe_component(host) / io_observer._safe_component(session_id)
+        if os.path.lexists(marker_dir):
+            if not io_observer._io_dir_chain_safe(io_root, marker_dir):
+                return sorted(steps), True
+            for marker in os.scandir(marker_dir):
+                if not marker.is_file(follow_symlinks=False):
+                    continue
+                data = io_observer._read_marker(marker.path)
+                if data is None or data.get("background") or data.get("agent"):
+                    continue
+                tool = data.get("tool")
+                if tool == "Write":
+                    continue
+                call = data.get("call") if isinstance(data.get("call"), str) else marker.name
+                match = _OBSERVER_CALL.fullmatch(call) if tool == "Bash" else None
+                if match:
+                    steps.add(int(match.group(1)))
+                else:
+                    unknown_open = True
+        return sorted(steps), unknown_open
+    except Exception as exc:
+        print(f"Mycelium Antigravity: open command intervals: {one_line(exc, 300)}", file=sys.stderr)
+        return [], True
 
 
 def observer_turn_end(root, session_id):
@@ -1658,34 +1731,45 @@ def _dispatch(event, payload, plugin_root, host):
                         save()
 
             def record_unposted_commands():
-                """A run_command that got a PreToolUse and never a Post (killed, sent to the
-                background and stopped, denied) has no settle; if the host's own row says this
-                exact call did not finish, record that reason as settle_app_command would. Never
-                Pending: a RUNNING row here may be a background job, and Stop does not wait on it."""
+                """Check unposted run_command calls and open foreground command intervals at Stop.
+
+                Two distinct concerns share one store snapshot:
+                1. Recording the host's definite NotDone reason in ``unresolved_commands`` for
+                   commands not already accounted for in this turn.
+                2. Checking liveness for every still-open non-background, non-agent ``Bash``
+                   observer interval (both journal intervals and ``io/open/`` fallback markers),
+                   even if already listed in ``unresolved_commands``. Returns True whenever any
+                   open command interval is not proven terminal (or observer state is unreadable
+                   or holds an unidentifiable non-background marker), so Stop skips
+                   ``observer_turn_end`` instead of closing an interval that may still be writing.
+                """
                 known = (set(turn["unresolved_commands"]) | set(turn["app_pending"]) | set(turn["app_bindings"])
                          | {a.split(":", 1)[0] for a in turn["actions"]})
-                steps = [step for step in unposted_command_steps(root, session_id)
-                         if str(step) not in known and step > user_step]
-                wanted = [step for step in steps if ("unposted", step) not in evidence]
+                record_steps = [step for step in unposted_command_steps(root, session_id)
+                                if str(step) not in known and step > user_step]
+                open_steps, unknown_open = open_foreground_command_intervals(root, session_id)
+                all_steps = sorted(set(record_steps) | set(open_steps))
+                wanted = [step for step in all_steps if ("unposted", step) not in evidence]
                 if wanted:
                     # One snapshot for every step (and every root) of this dispatch, inside the
                     # shared Stop budget: each snapshot copies the whole store and its WAL.
                     lookup_deadline = min(time.monotonic() + APP_UNPOSTED_LOOKUP_SECONDS,
                                           app_stop_deadline - APP_FINALIZE_RESERVE_SECONDS
                                           - app_store.SCAN_SECONDS - APP_RECOVERY_BATCH_MIN_SECONDS)
-                    found = app_store.unposted_command_statuses(cid, wanted, root=native_store,
-                                                                deadline=lookup_deadline)
+                    found, active = app_store.unposted_command_states(cid, wanted, root=native_store,
+                                                                      deadline=lookup_deadline)
                     for step in wanted:
-                        evidence[("unposted", step)] = found.get(step)
+                        evidence[("unposted", step)] = (found.get(step), step in active)
                 changed = False
-                for step in steps:
-                    not_done = evidence[("unposted", step)]
+                for step in record_steps:
+                    not_done, _ = evidence[("unposted", step)]
                     if not_done is not None:
                         turn["unresolved_commands"][str(step)] = HOST_NOT_DONE_TEMPLATE.format(
                             label=label, reason=str(not_done)[:300])
                         changed = True
                 if changed:
                     save()
+                return unknown_open or any(evidence[("unposted", step)][1] for step in open_steps)
 
             def record_unverified_provenance():
                 """Record, once, every unresolved command not yet in unverified provenance."""
@@ -2584,8 +2668,7 @@ def _dispatch(event, payload, plugin_root, host):
                     except Exception:
                         pass
 
-                if app:
-                    record_unposted_commands()
+                unposted_running = record_unposted_commands() if app else False
                 if payload.get("terminationReason") not in {"NO_TOOL_CALL", "model_stop"} or payload.get("error"):
                     turn["status"] = "incomplete"
                     turn["reason"] = "Native cancellation, limit, or error; lifecycle evidence retained"
@@ -2648,11 +2731,12 @@ def _dispatch(event, payload, plugin_root, host):
                 elif app_stop_deadline is not None and app_stop_deadline <= time.monotonic():
                     result = {"decision": "block", "reason": "No time remains to start Mycelium finalization. Active state was preserved for retry."}
                 else:
-                    if FINAL_PENDING not in turn.get("unresolved_commands", {}).values():
+                    if FINAL_PENDING not in turn.get("unresolved_commands", {}).values() and not unposted_running:
                         # Nothing of this work cycle is still running: close the observer
                         # intervals of calls that got no Post (denied, failed, unrecorded), as
                         # Claude's Stop does, so they stop marking later calls as overlapping. A
-                        # command still running at the final allowance keeps its interval open.
+                        # command still running at Stop (or at the final allowance) keeps its
+                        # interval open so later foreground calls never steal its writes.
                         if observer_turn_end(root, session_id):
                             # Only a confirmed closure suppresses later edit observations: after
                             # a failed one, those intervals are still open and a valid callback
@@ -2961,7 +3045,7 @@ def _pre_tool_use(payload, host, deadline):
             targets, unobserved = [], list(roots)
         elif app:
             # Where it ran is proven only afterwards, by the App's own step record. A daemon,
-            # sandbox bypass or unrecognised argument is never settled and may outlive the call.
+            # invalid flag, or unrecognised argument is never settled and may outlive the call.
             targets, unobserved = ((list(roots), []) if app_store.command_args_supported(args)
                                    else ([], list(roots)))
         else:
