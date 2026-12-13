@@ -154,6 +154,20 @@ Mycelium initialization so the project's hook registrations are restored, and
 check that hooks are not disabled in Claude Code settings. Subagents may not
 receive the line; only the root task should report it.
 
+**Mid-thread hook drops (Codex).** Even in an existing thread where
+`SESSION HANDOFF PATH:` originally appeared, Codex can refresh a
+GitHub-marketplace plugin in place when its tracked branch (`main`) advances,
+flipping all thirteen `mycelium@mycelium` hooks from `trusted` to `modified`
+and silently skipping every hook afterwards. If you run analysis work in a
+fresh work cycle and receive no post-action hook context or see no automatic
+`.living/log/` session log created or updated, tell the user immediately that
+Mycelium's hooks appear to have stopped firing and ask them to re-trust the
+`mycelium@mycelium` hooks (quit the Codex desktop app, reopen it, trust only
+`mycelium@mycelium`, then quit and reopen again). Do **not** silently fall back
+to writing manual session logs in `.living/log/` as if hooks were running—manual
+logs omit automatic data lineage, duration/file accounting, and Stop
+enforcement.
+
 ### Knowledge Transfer (Cross-Project)
 
 If this project is part of a multi-project portfolio (parent directory has `.living/`), the `mycelium-health.sh` hook checks daily whether cross-project knowledge transfer is due and, when it is, notes that the transfer skill (`/mycelium:transfer` or `$mycelium:transfer`) can run. The transfer scans recent learnings across sibling projects and automatically applies relevant transfers to this project's `.living/learnings.md`. Transfer entries are tagged with `(auto-transferred by mycelium)` for auditability. Audit reports are stored in the parent project's `.living/outputs/knowledge-transfers/`.

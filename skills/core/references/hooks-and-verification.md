@@ -34,7 +34,10 @@ then Codex skips the hooks without any warning inside the task, and an
 incomplete approval can look complete in `/hooks`. The generated
 `MYCELIUM.md` therefore tells the root agent to check once, at the start of the
 task, for the `SESSION HANDOFF PATH:` line that SessionStart injects and to
-warn the user when it is missing.
+warn the user when it is missing. When the `mycelium` GitHub marketplace tracks
+`main`, a mid-thread auto-refresh can also reset hook trust while a long-lived
+thread is open; `MYCELIUM.md` instructs the agent to warn the user to re-trust
+rather than silently writing manual session logs.
 Codex matches shell and unified-exec work under `Bash`, and its activity tracker
 parses `apply_patch` headers. The plugin registry and dispatcher resolve the
 live `PLUGIN_ROOT` and refresh `.mycelium/plugin-root` automatically, so cache
@@ -91,3 +94,4 @@ If any check fails, run `python3 skills/core/scripts/migrate_existing_repos.py -
 | `ENVIRONMENTS_INSTALLATIONS.md` not found | Run `init` mode or create it manually following `skills/core/references/environment-setup.md`. |
 | Crystallize finds no patterns | This is normal for young repos. Continue logging learnings and decisions — patterns emerge over time. |
 | Install-convention can't find a domain | Check `network/conventions/` for available packs. File a `new-domain-request` issue if your domain isn't covered. |
+| Codex hooks stopped firing mid-thread (no automatic session log or post-action directive) | Usually an upstream merge to `main` triggered a Codex marketplace auto-refresh, flipping hook trust from `trusted` to `modified`. Ask the user to re-trust only the `mycelium@mycelium` hooks (quit desktop app, reopen, trust, quit and reopen) rather than writing manual session logs; optionally pin the marketplace with `--ref <tag>` (see `README.md`). |
