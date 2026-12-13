@@ -156,3 +156,12 @@
 {"args": ["cmd1 & ((1/0)); wait"], "expect": true, "note": "sync wait review R1 P2: arithmetic command aborts before wait"}
 {"args": ["cmd1 & echo ${a[\"}\"]?boom}; wait"], "expect": true, "note": "sync wait review R1 P2: quoted brace inside parameter-abort expansion"}
 {"args": ["cmd1 & echo ${1a}; wait"], "expect": true, "note": "sync wait review R1 P2: bad substitution aborts before wait"}
+{"args": ["sleep 1 & echo out/*.csv; wait"], "expect": true, "note": "sync wait codex R1 P1: zsh NOMATCH glob aborts before wait"}
+{"args": ["sleep 1 & 'disown'; wait"], "expect": true, "note": "sync wait codex R1 P1: quoted builtin escapes word check"}
+{"args": ["sleep 1 & \\exit 0; wait"], "expect": true, "note": "sync wait codex R1 P1: backslash-escaped exit builtin"}
+{"args": ["sleep 1 & x[1/0]=oops; wait"], "expect": true, "note": "sync wait codex R1 P1: array subscript arithmetic abort"}
+{"args": ["sleep 1 & $(printf ex)it; wait"], "expect": true, "note": "sync wait codex R1 P1: command substitution constructs exit"}
+{"args": ["bash 2>&1 -c 'sleep 1 &' & wait"], "expect": true, "note": "sync wait codex R1 P1: redirection splits bash -c"}
+{"args": ["sleep 1 & 2>&-exit; wait"], "expect": true, "note": "sync wait codex R1 P1: fd-close redirect attached to exit"}
+{"args": ["sleep 1 & : <<EOF\n${MISSING_VAR:?boom}\nEOF\nwait"], "expect": true, "note": "sync wait codex R1 P1: unquoted heredoc expansion aborts"}
+{"args": ["sleep 1 & cat <<'; wait;'\nxyz\n; wait;"], "expect": true, "note": "sync wait codex R1 P1: quoted heredoc delimiter fakes wait"}

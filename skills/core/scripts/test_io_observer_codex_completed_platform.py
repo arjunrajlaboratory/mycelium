@@ -52,9 +52,11 @@ def _setup_repo(tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:
     for name in ("learnings.md", "decisions.md", "conventions.md"):
         (repo / ".living" / name).write_text(f"# {name}\n")
     (repo / "out").mkdir()
-    transcript = tmp_path / "rollout.jsonl"
+    codex_home = tmp_path / "codex_home"
+    transcript = codex_home / "sessions" / "2026" / "rollout.jsonl"
+    transcript.parent.mkdir(parents=True, exist_ok=True)
     transcript.write_text("")
-    env = {**os.environ, "MYCELIUM_HOOK_HOST": "codex"}
+    env = {**os.environ, "MYCELIUM_HOOK_HOST": "codex", "CODEX_HOME": str(codex_home)}
     return repo, transcript, env
 
 
