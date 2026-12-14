@@ -164,6 +164,10 @@ def _lock_name_for(target: Path, root: Path) -> str:
     return f"{stem[:60]}-{digest}.lock"
 
 
+_LOCK_HOLDER_RE = re.compile(rb"[ \t]*([1-9][0-9]{0,9})(?:[ \t]+([0-9]{1,12}))?[ \t\r\n]*")
+_LOCK_HOLDER_READ_MAX = 128
+
+
 def _timeout_seconds() -> float:
     raw = os.environ.get("MYCELIUM_DURABLE_LOCK_TIMEOUT", "30")
     try:
@@ -171,6 +175,37 @@ def _timeout_seconds() -> float:
     except ValueError:
         value = 30.0
     return value if 0 < value <= 300 else 30.0
+
+
+def _read_lock_holder(descriptor: int) -> tuple[int, int | None] | None:
+    """Safely parse ``(pid, epoch_ts_or_none)`` from an already-validated lock fd."""
+    try:
+        raw = os.pread(descriptor, _LOCK_HOLDER_READ_MAX, 0)
+    except (OSError, AttributeError):
+        return None
+    if len(raw) >= _LOCK_HOLDER_READ_MAX:
+        return None
+    match = _LOCK_HOLDER_RE.fullmatch(raw)
+    if match is None:
+        return None
+    pid = int(match.group(1))
+    ts_bytes = match.group(2)
+    ts = int(ts_bytes) if ts_bytes is not None else None
+    return pid, ts
+
+
+def _format_lock_timeout(lock_path: Path, descriptor: int, wait_s: float) -> str:
+    """Format a timeout LockError with wait duration and validated holder metadata."""
+    detail = f"waited {max(0.0, wait_s):.1f}s"
+    holder = _read_lock_holder(descriptor)
+    if holder is not None:
+        pid, ts = holder
+        now_ts = int(time.time())
+        if ts is not None and 0 < ts <= now_ts:
+            detail += f"; last recorded pid {pid}, age {now_ts - ts}s"
+        else:
+            detail += f"; last recorded pid {pid}"
+    return f"timed out acquiring durable lock: {lock_path} ({detail})"
 
 
 @contextmanager
@@ -193,18 +228,22 @@ def durable_lock(root: Path, name: str, timeout: float | None = None) -> Iterato
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
     flags |= getattr(os, "O_NOFOLLOW", 0)
     descriptor = os.open(lock_path, flags, 0o600)
+    acquired = False
     try:
         opened = os.fstat(descriptor)
         if not stat.S_ISREG(opened.st_mode):
             raise LockError(f"lock is not a regular file: {lock_path}")
-        deadline = time.monotonic() + (timeout if timeout is not None else _timeout_seconds())
+        started = time.monotonic()
+        deadline = started + (timeout if timeout is not None else _timeout_seconds())
         while True:
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
                 break
             except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise LockError(f"timed out acquiring durable lock: {lock_path}")
+                now = time.monotonic()
+                if now >= deadline:
+                    raise LockError(_format_lock_timeout(lock_path, descriptor, now - started))
                 time.sleep(0.05)
         os.ftruncate(descriptor, 0)
         os.write(descriptor, f"{os.getpid()} {int(time.time())}\n".encode())
@@ -212,7 +251,12 @@ def durable_lock(root: Path, name: str, timeout: float | None = None) -> Iterato
         yield lock_path
     finally:
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_UN)
+            if acquired:
+                try:
+                    os.ftruncate(descriptor, 0)
+                except OSError:
+                    pass
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
         finally:
             os.close(descriptor)
 
