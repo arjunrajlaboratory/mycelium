@@ -3724,6 +3724,248 @@ def _dvc_lock_check_zero_params(
     return "ok", None, None
 
 
+def _parse_verified_dvc_dir_manifest(
+    inp: dict[str, Any],
+) -> tuple[str | None, dict[str, tuple[str, str | None]] | None, str | None]:
+    """Validate and cryptographically verify a DVC `.dir` input's exported ``members``.
+
+    Returns ``(norm_path, expected_members, err_reason)`` where ``expected_members`` maps
+    ``sub_rel -> (expected_md5, run_proven_sha256_or_none)`` ONLY when the input has a
+    valid `.dir` MD5 ``tool_hash``, structurally valid/comparable members within
+    ``eds._MAX_DIR_MEMBERS``, and ``eds._dvc_dir_digest_matches`` returns True.
+    """
+    if inp.get("tool_hash_comparable") is False:
+        return None, None, "directory-uncomparable"
+    raw_path = inp.get("path")
+    if not isinstance(raw_path, str) or "\\" in raw_path:
+        return None, None, "directory"
+    norm_path = _normalize_repo_rel_posix(raw_path)
+    if norm_path is None:
+        return None, None, "directory"
+
+    tool_hash = _normalize_tool_hash(inp.get("tool_hash"), allow_dir=True)
+    if (
+        tool_hash is None
+        or len(tool_hash) != 1
+        or "md5" not in tool_hash
+        or not tool_hash["md5"].endswith(".dir")
+    ):
+        return None, None, "directory"
+    expected_dir_md5 = tool_hash["md5"][:-4]
+
+    raw_members = inp.get("members")
+    if not isinstance(raw_members, list):
+        return None, None, "directory"
+    max_members = eds._MAX_DIR_MEMBERS
+    if len(raw_members) > max_members:
+        return None, None, "directory-too-large"
+
+    dir_prefix = norm_path + "/"
+    expected_members: dict[str, tuple[str, str | None]] = {}
+    manifest_entries: list[dict[str, str]] = []
+    for member in raw_members:
+        if not isinstance(member, dict):
+            return None, None, "directory-member-invalid"
+        if member.get("tool_hash_comparable") is False:
+            return None, None, "directory-member-uncomparable"
+        raw_m_path = member.get("path")
+        if not isinstance(raw_m_path, str) or "\\" in raw_m_path:
+            return None, None, "directory-member-path-invalid"
+        m_norm = _normalize_repo_rel_posix(raw_m_path)
+        if m_norm is None or not m_norm.startswith(dir_prefix):
+            return None, None, "directory-member-path-invalid"
+        sub_rel = m_norm[len(dir_prefix):]
+        if eds._safe_member_relpath(sub_rel) != sub_rel or sub_rel in expected_members:
+            return None, None, "directory-member-path-invalid"
+
+        m_th = _normalize_tool_hash(member.get("tool_hash"), allow_dir=False)
+        if m_th is None or len(m_th) != 1 or "md5" not in m_th:
+            return None, None, "directory-member-hash-invalid"
+        m_md5 = m_th["md5"]
+
+        m_status = member.get("hash_status")
+        expected_sha: str | None = None
+        if m_status == "matches-run":
+            expected_sha = _normalize_sha256(member.get("sha256"))
+            if expected_sha is None:
+                return None, None, "directory-member-sha256-invalid"
+        elif m_status in ("changed-since-run", "missing", "directory"):
+            recorded = member.get("recorded")
+            has_recorded_match = False
+            if isinstance(recorded, dict) and recorded.get("hash_status") == "matches-run":
+                rec_sha = _normalize_sha256(recorded.get("sha256"))
+                if rec_sha is not None:
+                    expected_sha = rec_sha
+                    has_recorded_match = True
+            if not has_recorded_match and member.get("tool_hash_comparable") is not True:
+                return None, None, (
+                    "directory-member-unverified"
+                    if m_status == "directory"
+                    else "directory-member-uncomparable"
+                )
+        else:
+            return None, None, "directory-member-unverified"
+
+        expected_members[sub_rel] = (m_md5, expected_sha)
+        manifest_entries.append({"md5": m_md5, "relpath": sub_rel})
+
+    if not eds._dvc_dir_digest_matches(manifest_entries, expected_dir_md5):
+        return None, None, "directory-manifest-mismatch"
+
+    return norm_path, expected_members, None
+
+
+def _verify_dvc_dir_input(
+    inp: dict[str, Any],
+    repo_root: Path,
+    hash_cache: _FileHashCache,
+) -> tuple[str, str | None, str | None]:
+    """Cryptographically verify a DVC `.dir` declared directory input against live disk.
+
+    Returns ``(verdict, reason, code)`` where ``verdict`` is:
+      - ``"verified"``: exported ``members`` match the `.dir` MD5 manifest AND live directory
+        contains the exact same non-symlink regular files with matching bytes.
+      - ``"drifted"``: exported ``members`` cryptographically match the `.dir` MD5 manifest,
+        and live disk disagrees (missing directory, missing/extra member, or modified bytes).
+      - ``"unverified"``: fail-closed on missing/malformed metadata, forged `.dir` manifest,
+        unsafe/duplicate/escaping paths, symlinks, irregular files, I/O errors, or bounds
+        exceeded (``eds._MAX_DIR_MEMBERS`` / ``claim_declared_dag.MAX_WALK_DEPTH``).
+    """
+    norm_path, expected_members, manifest_err = _parse_verified_dvc_dir_manifest(inp)
+    if manifest_err is not None or norm_path is None or expected_members is None:
+        return "unverified", manifest_err or "directory", "declared_input_unverified"
+
+    root_abs, rel_parts, err_kind, _err_detail = _validate_contained_rel_parts(norm_path, repo_root)
+    if err_kind is not None or root_abs is None or rel_parts is None:
+        return "unverified", "unsafe", "declared_input_unverified"
+
+    max_members = eds._MAX_DIR_MEMBERS
+    live_files: dict[str, str] = {}
+    live_inodes: dict[str, tuple[int, int]] = {}
+    dir_idents: dict[tuple[str, ...], tuple[int, int, int, int]] = {}
+    dirs_queued = 1
+    queue: deque[tuple[str, ...]] = deque([()])
+    use_scandir_fd = os.scandir in os.supports_fd
+    max_depth = claim_declared_dag.MAX_WALK_DEPTH
+
+    while queue:
+        sub_parts = queue.popleft()
+        cur_fd, cur_path, sub_err = _open_dir_chain_nofollow(root_abs, rel_parts + sub_parts)
+        if sub_err is not None or cur_fd is None or cur_path is None:
+            if not sub_parts:
+                if sub_err == "missing":
+                    return "drifted", "missing-on-disk", "declared_input_drifted"
+                if sub_err == "irregular":
+                    return "unverified", "not-a-directory", "declared_input_unverified"
+            if sub_err == "linked":
+                return "unverified", "linked", "declared_input_unverified"
+            return "unverified", sub_err or "unreadable", "declared_input_unverified"
+        try:
+            try:
+                cur_st = os.fstat(cur_fd)
+            except OSError:
+                return "unverified", "unreadable", "declared_input_unverified"
+            dir_idents[sub_parts] = (
+                cur_st.st_dev,
+                cur_st.st_ino,
+                cur_st.st_mtime_ns,
+                cur_st.st_ctime_ns,
+            )
+            child_dirs: list[tuple[str, ...]] = []
+            try:
+                with (os.scandir(cur_fd) if use_scandir_fd else os.scandir(cur_path)) as it:
+                    for entry in it:
+                        name = entry.name
+                        try:
+                            name.encode("utf-8")
+                        except UnicodeEncodeError:
+                            return "unverified", "unsafe-member-name", "declared_input_unverified"
+                        try:
+                            st = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            return "unverified", "unreadable", "declared_input_unverified"
+                        if stat.S_ISLNK(st.st_mode):
+                            return "unverified", "linked", "declared_input_unverified"
+                        child_parts = sub_parts + (name,)
+                        sub_rel = "/".join(child_parts)
+                        if eds._safe_member_relpath(sub_rel) != sub_rel:
+                            return "unverified", "unsafe-member-name", "declared_input_unverified"
+                        if stat.S_ISDIR(st.st_mode):
+                            if len(child_parts) > max_depth:
+                                return "unverified", "directory-too-deep", "declared_input_unverified"
+                            dirs_queued += 1
+                            if dirs_queued > max_members:
+                                return "unverified", "directory-too-large", "declared_input_unverified"
+                            child_dirs.append(child_parts)
+                        elif stat.S_ISREG(st.st_mode):
+                            if len(live_files) >= max_members:
+                                return "unverified", "directory-too-large", "declared_input_unverified"
+                            live_files[sub_rel] = f"{norm_path}/{sub_rel}"
+                            live_inodes[sub_rel] = (st.st_dev, st.st_ino)
+                        else:
+                            return "unverified", "irregular", "declared_input_unverified"
+            except OSError:
+                return "unverified", "unreadable", "declared_input_unverified"
+            child_dirs.sort()
+            queue.extend(child_dirs)
+        finally:
+            os.close(cur_fd)
+
+    missing_members = sorted(set(expected_members) - set(live_files))
+    if missing_members:
+        return "drifted", f"missing-member-on-disk:{missing_members[0]}", "declared_input_drifted"
+    extra_members = sorted(set(live_files) - set(expected_members))
+    if extra_members:
+        return "drifted", f"extra-member-on-disk:{extra_members[0]}", "declared_input_drifted"
+
+    for sub_rel in sorted(expected_members):
+        expected_md5, expected_sha = expected_members[sub_rel]
+        m_repo_rel = live_files[sub_rel]
+        live_md5, md5_ident, md5_err, _ = hash_cache.digest_with_identity_contained(
+            m_repo_rel, repo_root, algo="md5"
+        )
+        if md5_err == "missing":
+            return "drifted", f"missing-member-on-disk:{sub_rel}", "declared_input_drifted"
+        if md5_err is not None or live_md5 is None or md5_ident is None:
+            return "unverified", md5_err or "unreadable", "declared_input_unverified"
+        if (md5_ident["dev"], md5_ident["ino"]) != live_inodes[sub_rel]:
+            return "unverified", "changed-while-read", "declared_input_unverified"
+        if live_md5.lower() != expected_md5:
+            return "drifted", f"member-changed-on-disk:{sub_rel}", "declared_input_drifted"
+        if expected_sha is not None:
+            live_sha, sha_ident, sha_err, _ = hash_cache.sha256_with_identity_contained(
+                m_repo_rel, repo_root
+            )
+            if sha_err == "missing":
+                return "drifted", f"missing-member-on-disk:{sub_rel}", "declared_input_drifted"
+            if sha_err is not None or live_sha is None or sha_ident is None:
+                return "unverified", sha_err or "unreadable", "declared_input_unverified"
+            if sha_ident != md5_ident:
+                return "unverified", "changed-while-read", "declared_input_unverified"
+            if live_sha != expected_sha:
+                return "drifted", f"member-changed-on-disk:{sub_rel}", "declared_input_drifted"
+
+    for sub_parts, expected_dir_ident in dir_idents.items():
+        end_fd, _end_path, end_err = _open_dir_chain_nofollow(root_abs, rel_parts + sub_parts)
+        if end_err is not None or end_fd is None:
+            return "unverified", "changed-while-read", "declared_input_unverified"
+        try:
+            end_st = os.fstat(end_fd)
+            if (
+                end_st.st_dev,
+                end_st.st_ino,
+                end_st.st_mtime_ns,
+                end_st.st_ctime_ns,
+            ) != expected_dir_ident:
+                return "unverified", "changed-while-read", "declared_input_unverified"
+        except OSError:
+            return "unverified", "unreadable", "declared_input_unverified"
+        finally:
+            os.close(end_fd)
+
+    return "verified", None, None
+
+
 def _check_declared_step_inputs(
     step_event_id: str,
     *,
@@ -3981,6 +4223,24 @@ def _check_declared_step_inputs(
                         "code": "declared_input_not_tool_verified",
                     })
                     continue
+
+        if status == "directory" and raw_step.get("tool") == "dvc":
+            d_verdict, d_reason, d_code = _verify_dvc_dir_input(inp, repo_root, hash_cache)
+            if d_verdict == "verified":
+                continue
+            if d_verdict == "drifted":
+                drifted.append({
+                    "path": norm_path or rpath,
+                    "hash_status": d_reason or "directory-drifted",
+                    "code": d_code or "declared_input_drifted",
+                })
+                continue
+            unverified.append({
+                "path": norm_path or rpath,
+                "hash_status": d_reason or "directory",
+                "code": d_code or "declared_input_unverified",
+            })
+            continue
 
         # Any other status (`directory`, `missing`, `unreadable`, `linked`, `unresolved`,
         # `external`, `outside-repository`, unknown/missing) cannot verify the input.
@@ -4525,11 +4785,65 @@ def _check_declared_step_chain(
         if not isinstance(raw_inputs, list):
             return [], [], False
 
+        # For DVC directory inputs whose exported `members` cryptographically match the `.dir`
+        # digest, also traverse upstream declared producers of individual member files (not
+        # already covered by a directory producer), synthesizing run-proven SHA-256 values so
+        # neither forged `members` nor dirty export-time `sha256` can cause false contradictions.
+        walk_inputs: list[dict[str, Any]] = []
+        for raw_inp in raw_inputs:
+            if not isinstance(raw_inp, dict):
+                continue
+            walk_inputs.append(raw_inp)
+            if (
+                override_inputs is None
+                and cur_step.get("tool") == "dvc"
+                and raw_inp.get("hash_status") == "directory"
+            ):
+                norm_dir, verified_members, manifest_err = _parse_verified_dvc_dir_manifest(raw_inp)
+                if manifest_err is not None or norm_dir is None or verified_members is None:
+                    continue
+                dir_canon = declared_graph.canonical(norm_dir)
+                if dir_canon is None:
+                    continue
+                dir_producers = set(declared_graph.producers_for_output(dir_canon))
+                dir_pfx = dir_canon + "/"
+                for sub_rel, (m_md5, expected_sha) in sorted(verified_members.items()):
+                    m_repo_rel = f"{norm_dir}/{sub_rel}"
+                    m_canon = declared_graph.canonical(m_repo_rel)
+                    if m_canon is None or not m_canon.startswith(dir_pfx):
+                        continue
+                    m_prods = declared_graph.producers_for_output(m_canon)
+                    if not any(sid not in dir_producers for sid in m_prods):
+                        continue
+                    walk_sha = expected_sha
+                    if walk_sha is None:
+                        live_md5, md5_ident, md5_err, _ = hash_cache.digest_with_identity_contained(
+                            m_repo_rel, repo_root, algo="md5"
+                        )
+                        if (
+                            md5_err is None
+                            and live_md5 is not None
+                            and md5_ident is not None
+                            and live_md5.lower() == m_md5
+                        ):
+                            live_sha, sha_ident, sha_err, _ = (
+                                hash_cache.sha256_with_identity_contained(m_repo_rel, repo_root)
+                            )
+                            if sha_err is None and live_sha is not None and sha_ident == md5_ident:
+                                walk_sha = live_sha
+                    walk_inputs.append({
+                        "path": m_repo_rel,
+                        "hash_status": "matches-run" if walk_sha is not None else "changed-since-run",
+                        "sha256": walk_sha,
+                        "tool_hash": {"md5": m_md5},
+                        "tool_hash_comparable": True,
+                    })
+
         up_drifted: list[dict[str, Any]] = []
         up_unverified: list[dict[str, Any]] = []
         hit_cycle = False
 
-        for inp in raw_inputs:
+        for inp in walk_inputs:
             if not isinstance(inp, dict):
                 continue
             status = inp.get("hash_status")
