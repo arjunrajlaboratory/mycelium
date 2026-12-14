@@ -1479,7 +1479,10 @@ _CODEX_TURN_EVENTS = {b"task_started": False, b"task_complete": True, b"turn_abo
 def _codex_turn_idle(lines: list[bytes]) -> bool:
     """True when the last turn event in these rollout lines is an end (`task_complete` or
     `turn_aborted`), not a `task_started`. No turn event, or a line naming one that is torn
-    or not a JSON object, is not idle."""
+    or not a JSON object, is not idle, and neither is a partial last line (a record still
+    being written may be a new `task_started` cut before its name)."""
+    if lines and lines[-1].strip():
+        return False
     idle: bool | None = None
     for raw in lines:
         stripped = raw.strip()

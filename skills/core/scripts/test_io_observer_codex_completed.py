@@ -1795,3 +1795,13 @@ def test_subagent_sweep_rotates_its_start_so_none_is_starved(
     other = {"call_sub1", "call_sub2"} - {closed}
     assert _end_reason(project, closed) == "host-completed"
     assert _end_reason(project, other.pop()) is None
+
+
+def test_partial_last_rollout_line_is_not_idle(tmp_path: Path) -> None:
+    """Codex review round 3: a record still being written may be a new task_started cut
+    before its name, so a rollout not ending in a newline is not idle."""
+    path = _transcript(tmp_path, _turn("task_complete", SUB1), name="2026/partial.jsonl")
+    assert io.codex_rollout_idle(str(path)) is True
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write('{"type":"event_msg","payload":{"type":"task_star')
+    assert io.codex_rollout_idle(str(path)) is False
