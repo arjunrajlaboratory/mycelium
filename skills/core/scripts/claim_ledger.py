@@ -573,113 +573,27 @@ def _cmd_gate_crystallize(args: argparse.Namespace) -> int:
     return 0 if res["eligible"] else 1
 
 
-class _PlanReviewConflict(Exception):
-    """Internal signal that ledger or artifact state changed before snapshot commit."""
-
-
-def _planning_state(ledger: ClaimLedger) -> dict[str, Any]:
-    """Return planning-relevant ledger state, excluding content-addressed review_snapshots."""
-    state = ledger.to_dict()
-    state.pop("review_snapshots", None)
-    return state
-
-
 def _cmd_plan_review(args: argparse.Namespace) -> int:
     root, path = _resolve_root_and_path(args)
-    if not args.write:
-        try:
-            ledger = load_ledger(path, root)
-            plan = plan_review(
-                ledger,
-                root,
-                analysis_dir=args.analysis_dir,
-                full_pass_threshold=args.full_threshold,
-            )
-        except (LockError, OSError) as exc:
-            raise ClaimLedgerError(str(exc)) from exc
-    else:
-        max_attempts = 3
-        plan = None
-        for attempt in range(max_attempts):
-            try:
-                ledger = load_ledger(path, root)
-                expected_state = _planning_state(ledger)
-                plan = plan_review(
-                    ledger,
-                    root,
-                    analysis_dir=args.analysis_dir,
-                    full_pass_threshold=args.full_threshold,
-                )
-                ev = evaluate_ledger(
-                    ledger,
-                    root,
-                    _include_advisories=False,
-                    _include_provenance=False,
-                )
-            except (LockError, OSError) as exc:
-                raise ClaimLedgerError(str(exc)) from exc
 
-            snap_hash = ev.full_snapshot_hash
-            if snap_hash != plan["full_snapshot_hash"]:
-                if attempt + 1 < max_attempts:
-                    continue
-                raise ClaimLedgerError(
-                    "artifacts changed concurrently while planning review "
-                    f"(plan={plan['full_snapshot_hash']}, snapshot={snap_hash}); re-run plan-review"
-                )
-
-            snap_entry = {
+    def _op(ledger: ClaimLedger) -> dict[str, Any]:
+        plan = plan_review(
+            ledger,
+            root,
+            analysis_dir=args.analysis_dir,
+            full_pass_threshold=args.full_threshold,
+        )
+        if args.write:
+            ev = evaluate_ledger(ledger, root, _include_advisories=False, _include_provenance=False)
+            ledger.review_snapshots[ev.full_snapshot_hash] = {
                 "created_at": utc_now_iso(),
                 "evidence_hashes": {cid: ev.claims[cid].evidence_hash for cid in ev.topo_order},
                 "non_prose_hashes": {cid: ev.claims[cid].non_prose_hash for cid in ev.topo_order},
-                "full_snapshot_hash": snap_hash,
+                "full_snapshot_hash": ev.full_snapshot_hash,
             }
+        return plan
 
-            def _record_snapshot(fresh_ledger: ClaimLedger) -> None:
-                if _planning_state(fresh_ledger) != expected_state:
-                    raise _PlanReviewConflict(
-                        "claim ledger changed concurrently while planning review"
-                    )
-                fresh_ev = evaluate_ledger(
-                    fresh_ledger,
-                    root,
-                    _include_advisories=False,
-                    _include_provenance=False,
-                )
-                if (
-                    fresh_ev.full_snapshot_hash != snap_hash
-                    or {
-                        cid: fresh_ev.claims[cid].non_prose_hash for cid in fresh_ev.topo_order
-                    }
-                    != snap_entry["non_prose_hashes"]
-                ):
-                    raise _PlanReviewConflict(
-                        "artifacts changed concurrently while planning review "
-                        f"(plan={snap_hash}, current={fresh_ev.full_snapshot_hash})"
-                    )
-                existing = fresh_ledger.review_snapshots.get(snap_hash)
-                existing_created = (
-                    existing.get("created_at") if isinstance(existing, dict) else None
-                )
-                if (
-                    isinstance(existing, dict)
-                    and isinstance(existing_created, str)
-                    and bool(existing_created.strip())
-                    and existing.get("evidence_hashes") == snap_entry["evidence_hashes"]
-                    and existing.get("non_prose_hashes") == snap_entry["non_prose_hashes"]
-                    and existing.get("full_snapshot_hash") == snap_entry["full_snapshot_hash"]
-                ):
-                    return
-                fresh_ledger.review_snapshots[snap_hash] = snap_entry
-
-            try:
-                mutate_ledger(path, root, _record_snapshot, write=True)
-                break
-            except _PlanReviewConflict as conflict:
-                if attempt + 1 < max_attempts:
-                    continue
-                raise ClaimLedgerError(f"{conflict}; re-run plan-review") from None
-        assert plan is not None
+    _, plan = mutate_ledger(path, root, _op, write=args.write)
     if args.json:
         print(json.dumps(plan, indent=2))
     else:
