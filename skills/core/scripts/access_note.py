@@ -350,8 +350,13 @@ class _Records:
             if own:
                 self.unknown_roots.add(root)
             return
+        disjoint = document.get("disjoint", [])
+        if not isinstance(disjoint, list):
+            if own:
+                self.unknown_roots.add(root)
+            return
         sites: dict[str, Path | None] = {}
-        for record in records:
+        for record in (*records, *disjoint):
             if not isinstance(record, dict):
                 continue
             run = record.get("run")

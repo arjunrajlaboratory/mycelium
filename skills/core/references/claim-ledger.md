@@ -180,6 +180,28 @@ and evaluates deterministically to one of five effective states:
   positive contradictions while keeping `unverified` visible as flags in
   `check`, `plan-review`, `gate-crystallize`, and `verify`), and `"strict"`
   (requires full mechanical `verified` proof).
+- **Opt-in cohort & split verification (`access_checks`, `claim_access_binding.py`):**
+  Claims may declare an optional `access_checks` list targeting `mycelium.access.v1`
+  records (`<repo-rel/access.json>#<name>`) written by `record_ids` / `record_disjoint`:
+  - `{"kind": "same_set", "records": [...]}` (≥2 refs): asserts identical `axis`,
+    `id_set_sha256`, and `distinct`, plus live `source.sha256` freshness on each
+    referenced record that carries a `source`.
+  - `{"kind": "same_order", "records": [...]}` (≥2 refs): adds `order_sha256` and
+    `count` equality (missing `order_sha256` yields `unverified`).
+  - `{"kind": "count_equals_value", "record": "<path>#<name>", "value_key": "<key>", "value_file": "<optional>", "field": "distinct"|"count"}`:
+    asserts the recorded count matches the registered integer scalar in
+    `numbers.json` / `.manifest.json` and checks that value's backing sources.
+  - `{"kind": "disjoint_certified", "left": "<path>#<name>", "right": "<path>#<name>", "attestation_file": "<optional>"}`:
+    verifies a matching `record_disjoint` attestation whose `left_id_set_sha256`,
+    `right_id_set_sha256`, `left_distinct`, and `right_distinct` match both live
+    records and whose `overlap_count == 0`.
+  Missing `access.json` files, missing records, missing `order_sha256`, or missing
+  attestations yield `unverified` (blocking `strict`, warning in
+  `no-contradictions`/`advisory`); active mismatches, `overlap_count > 0`, stale
+  attestations, stale record sources, or tampered `access.json` files yield
+  `contradiction` (blocking `no-contradictions` and `strict`). Referenced
+  `access.json` files are hashed into `evidence_hash` and pinned into review
+  snapshots under enforcing provenance modes.
 - **Declared-step DAG verification, sync, blast radius & workflow coverage
   (`claim_declared_dag.py`, `sync-declared-deps`, `blast-radius`):** When
   committed Snakemake/DVC records exist under `.living/log/declared-steps/`,

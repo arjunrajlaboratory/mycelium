@@ -2050,8 +2050,71 @@
         }
       }
     },
+    "access_disjoint_record": {
+      "description": "One record_disjoint attestation: exact overlap count and NFC id-set fingerprints of two named populations (never raw ids).",
+      "type": "object",
+      "required": [
+        "left",
+        "right",
+        "axis",
+        "left_distinct",
+        "right_distinct",
+        "left_id_set_sha256",
+        "right_id_set_sha256",
+        "overlap_count"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "left": {
+          "type": "string",
+          "minLength": 1
+        },
+        "right": {
+          "type": "string",
+          "minLength": 1
+        },
+        "axis": {
+          "enum": [
+            "row",
+            "feature"
+          ]
+        },
+        "left_distinct": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "right_distinct": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "left_id_set_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "right_id_set_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "overlap_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "computed_at": {
+          "type": "string"
+        },
+        "run": {
+          "type": "object",
+          "properties": {
+            "pid": {
+              "type": "integer"
+            },
+            "process_started_at": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
     "access_fragment": {
-      "description": "analysis/<ns>/outputs/access.json, written by record_ids (Python) and record_access.R.",
+      "description": "analysis/<ns>/outputs/access.json, written by record_ids / record_disjoint (Python) and record_access.R.",
       "type": "object",
       "required": [
         "schema",
@@ -2070,6 +2133,12 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/access_record"
+          }
+        },
+        "disjoint": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/access_disjoint_record"
           }
         }
       }

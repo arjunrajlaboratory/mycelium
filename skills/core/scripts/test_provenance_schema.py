@@ -181,8 +181,10 @@ def test_access_records_and_multi_source_numbers_validate(tmp_path: Path) -> Non
     script = root / "analysis" / "qc" / "scripts" / "s.py"
     script.write_text(
         f"import sys\nsys.path.insert(0, {str(HERE)!r})\n"
-        "from register_value import register_value, record_ids\n"
+        "from register_value import register_value, record_ids, record_disjoint\n"
         "record_ids('cells', ['a', 'b'], axis='row', role='used', source='t.csv', ordered=True)\n"
+        "record_ids('test_cells', ['c'], axis='row', role='used')\n"
+        "record_disjoint('cells', ['a', 'b'], 'test_cells', ['c'], axis='row')\n"
         "register_value('n', 2, source=[{'path': 't.csv', 'locator': 'rows'},"
         " {'path': 'c.yaml', 'locator': {'key': 'k'}}])\n")
     subprocess.run([sys.executable, str(script)], check=True, cwd=root / "analysis" / "qc")
@@ -191,6 +193,16 @@ def test_access_records_and_multi_source_numbers_validate(tmp_path: Path) -> Non
     assert valid("report_fragment", json.loads((out / "numbers.json").read_text())) == []
     assert valid("access_record", {"name": "x", "axis": "column", "role": "used", "count": 1,
                                    "distinct": 1, "id_set_sha256": "a" * 64}) != []
+    # Reject raw ids or negative overlap_count in access_disjoint_record.
+    assert valid("access_disjoint_record", {
+        "left": "a", "right": "b", "axis": "row", "left_distinct": 1, "right_distinct": 1,
+        "left_id_set_sha256": "a" * 64, "right_id_set_sha256": "b" * 64, "overlap_count": 0,
+        "raw_ids": ["secret"],
+    }) != []
+    assert valid("access_disjoint_record", {
+        "left": "a", "right": "b", "axis": "row", "left_distinct": 1, "right_distinct": 1,
+        "left_id_set_sha256": "a" * 64, "right_id_set_sha256": "b" * 64, "overlap_count": -1,
+    }) != []
 
 
 def test_declared_step_records_and_their_index_results_validate(tmp_path: Path) -> None:

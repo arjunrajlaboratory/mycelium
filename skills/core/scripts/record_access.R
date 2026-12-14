@@ -1,15 +1,16 @@
 # record_access.R: record which rows or features an R analysis step used.
 #
-# The R twin of register_value.py's record_ids(). It stores only a count and
-# a fingerprint of the id set (never the ids) in analysis/<name>/outputs/
-# access.json, by calling the Python helper's command line, so R and Python
-# produce identical records from one implementation.
+# The R twin of register_value.py's record_ids() and record_disjoint(). It stores
+# only counts, overlap counts, and fingerprints of id sets (never the ids) in
+# analysis/<name>/outputs/access.json, by calling the Python helper's command line,
+# so R and Python produce identical records from one implementation.
 #
 # Vendor it next to register_value.py (for example analysis/_lib/), then:
 #
 #   source("analysis/_lib/record_access.R")
 #   record_ids("cells_after_qc", colnames(sce), axis = "row", role = "used")
 #   record_ids("genes_tested", rownames(res), axis = "feature", role = "used")
+#   record_disjoint("train_cells", train_ids, "test_cells", test_ids, axis = "row")
 #
 # ids must be character vectors: numbers format differently across
 # languages, so convert them deliberately (format(x, scientific = FALSE)).
@@ -36,14 +37,18 @@
        started_at = format(Sys.time(), "%Y-%m-%dT%H:%M:%SZ", tz = "UTC"))
 })
 
-record_ids <- function(name, ids, axis, role, source = NULL, namespace = NULL,
-                       ordered = FALSE) {
+.mycelium_validate_ids <- function(ids, caller) {
   if (!is.character(ids)) {
-    stop("record_ids: ids must be a character vector; convert them deliberately ",
+    stop(caller, ": ids must be a character vector; convert them deliberately ",
          "(numbers format differently in R and Python)", call. = FALSE)
   }
-  if (any(is.na(ids)) || any(ids == "")) stop("record_ids: an id is NA or empty", call. = FALSE)
-  if (any(grepl("[\r\n]", ids))) stop("record_ids: an id contains a line break", call. = FALSE)
+  if (any(is.na(ids)) || any(ids == "")) stop(caller, ": an id is NA or empty", call. = FALSE)
+  if (any(grepl("[\r\n]", ids))) stop(caller, ": an id contains a line break", call. = FALSE)
+}
+
+record_ids <- function(name, ids, axis, role, source = NULL, namespace = NULL,
+                       ordered = FALSE) {
+  .mycelium_validate_ids(ids, "record_ids")
   state <- .mycelium_access_state
   project <- .mycelium_project_root(state)
   helper <- .mycelium_register_value_path(state, project)
@@ -74,6 +79,53 @@ record_ids <- function(name, ids, axis, role, source = NULL, namespace = NULL,
   # record-ids command and would exit 0 having written nothing.
   if (!any(grepl("\"id_set_sha256\"", out, fixed = TRUE))) {
     stop(paste(c("record_ids: register_value.py wrote no record; vendor the current",
+                 "register_value.py next to record_access.R", out), collapse = "\n"),
+         call. = FALSE)
+  }
+  invisible(out)
+}
+
+record_disjoint <- function(left_name, left_ids, right_name, right_ids, axis,
+                            namespace = NULL) {
+  .mycelium_validate_ids(left_ids, "record_disjoint")
+  .mycelium_validate_ids(right_ids, "record_disjoint")
+  if (!is.character(left_name) || length(left_name) != 1L || is.na(left_name) || !nzchar(left_name)) {
+    stop("record_disjoint: left_name must be a non-empty string", call. = FALSE)
+  }
+  if (!is.character(right_name) || length(right_name) != 1L || is.na(right_name) || !nzchar(right_name)) {
+    stop("record_disjoint: right_name must be a non-empty string", call. = FALSE)
+  }
+  if (identical(left_name, right_name)) {
+    stop("record_disjoint: left_name and right_name must be distinct", call. = FALSE)
+  }
+  state <- .mycelium_access_state
+  project <- .mycelium_project_root(state)
+  helper <- .mycelium_register_value_path(state, project)
+  root <- .mycelium_analysis_root(state, project, namespace)
+  if (is.null(root) || !dir.exists(root)) {
+    stop("record_disjoint: could not find the analysis/<name> directory; pass namespace=",
+         call. = FALSE)
+  }
+  left_file <- tempfile("mycelium-left-ids-", fileext = ".txt")
+  on.exit(unlink(left_file), add = TRUE)
+  right_file <- tempfile("mycelium-right-ids-", fileext = ".txt")
+  on.exit(unlink(right_file), add = TRUE)
+  writeLines(enc2utf8(left_ids), left_file, useBytes = TRUE)
+  writeLines(enc2utf8(right_ids), right_file, useBytes = TRUE)
+  args <- c(shQuote(helper), "record-disjoint", "--analysis-root", shQuote(root),
+            "--left-name", shQuote(left_name), "--left-ids-file", shQuote(left_file),
+            "--right-name", shQuote(right_name), "--right-ids-file", shQuote(right_file),
+            "--axis", shQuote(axis),
+            "--computed-at", shQuote(.mycelium_computed_at(state, project)),
+            "--run-pid", Sys.getpid(), "--run-started-at", shQuote(state$started_at))
+  python <- Sys.getenv("MYCELIUM_PYTHON", "python3")
+  out <- suppressWarnings(system2(python, args, stdout = TRUE, stderr = TRUE))
+  status <- attr(out, "status")
+  if (!is.null(status) && status != 0) {
+    stop(paste(c("record_disjoint failed:", out), collapse = "\n"), call. = FALSE)
+  }
+  if (!any(grepl("\"overlap_count\"", out, fixed = TRUE))) {
+    stop(paste(c("record_disjoint: register_value.py wrote no attestation; vendor the current",
                  "register_value.py next to record_access.R", out), collapse = "\n"),
          call. = FALSE)
   }

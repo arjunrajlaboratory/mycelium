@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, TypeVar
 
+import claim_access_binding
 import claim_check_runner
 import claim_provenance_verifier
 from mycelium_locks import (
@@ -40,6 +41,8 @@ FINDING_STATUSES = ("open", "resolved", "accepted_contingent")
 ASSET_STATUSES = ("ok", "flagged")
 CHECK_RECEIPT_MODES = claim_check_runner.CHECK_RECEIPT_MODES
 PROVENANCE_MODES = claim_provenance_verifier.PROVENANCE_MODES
+ACCESS_CHECK_KINDS = claim_access_binding.ACCESS_CHECK_KINDS
+ACCESS_COUNT_FIELDS = claim_access_binding.ACCESS_COUNT_FIELDS
 _VERIFICATION_KEYS = frozenset({"check_receipts", "provenance"})
 
 CORE_REVIEW_CATEGORIES = frozenset({
@@ -689,6 +692,117 @@ class FindingLink:
         )
 
 
+def _parse_access_ref_str(raw: Any, ctx: str) -> tuple[str, str, str]:
+    """Validate and return ``(canonical_ref, raw_path, record_name)`` for an access ref."""
+    raw_path, rec_name, err = claim_access_binding.split_access_ref(raw)
+    if err is not None or raw_path is None or rec_name is None:
+        raise ClaimLedgerError(f"{ctx}: {err or 'invalid access record reference'}")
+    return f"{raw_path}#{rec_name}", raw_path, rec_name
+
+
+def _ref_identity_key(raw_path: str, rec_name: str) -> tuple[str, str]:
+    norm = claim_access_binding._normalize_repo_rel_posix(raw_path)
+    return (norm if norm is not None else raw_path, rec_name)
+
+
+def _parse_access_checks(raw: Any, ctx: str) -> list[dict[str, Any]]:
+    """Strictly parse and validate opt-in ``access_checks`` on a claim."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ClaimLedgerError(f"{ctx}: must be a list")
+    parsed: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw):
+        item_ctx = f"{ctx}[{idx}]"
+        if not isinstance(item, dict):
+            raise ClaimLedgerError(f"{item_ctx}: must be a mapping")
+        raw_kind = item.get("kind")
+        if not isinstance(raw_kind, str) or not raw_kind.strip():
+            raise ClaimLedgerError(f"{item_ctx}: missing non-empty string 'kind'")
+        kind = raw_kind.strip().lower()
+        if kind not in ACCESS_CHECK_KINDS:
+            raise ClaimLedgerError(
+                f"{item_ctx}: invalid kind {kind!r} (expected one of {ACCESS_CHECK_KINDS})"
+            )
+
+        out: dict[str, Any] = {"kind": kind}
+        if kind in ("same_set", "same_order"):
+            allowed = frozenset({"kind", "records", "note"})
+            unknown = sorted(set(item) - allowed)
+            if unknown:
+                raise ClaimLedgerError(f"{item_ctx}: unsupported key(s) {unknown} for {kind!r}")
+            raw_recs = item.get("records")
+            if not isinstance(raw_recs, list) or len(raw_recs) < 2:
+                raise ClaimLedgerError(
+                    f"{item_ctx}: {kind!r} requires 'records' list with at least 2 references"
+                )
+            recs_out: list[str] = []
+            seen_keys: set[tuple[str, str]] = set()
+            for r_idx, raw_ref in enumerate(raw_recs):
+                ref_str, rp, rn = _parse_access_ref_str(raw_ref, f"{item_ctx}.records[{r_idx}]")
+                key = _ref_identity_key(rp, rn)
+                if key in seen_keys:
+                    raise ClaimLedgerError(
+                        f"{item_ctx}: duplicate identical record reference {ref_str!r}"
+                    )
+                seen_keys.add(key)
+                recs_out.append(ref_str)
+            out["records"] = recs_out
+        elif kind == "count_equals_value":
+            allowed = frozenset({"kind", "record", "value_key", "value_file", "field", "note"})
+            unknown = sorted(set(item) - allowed)
+            if unknown:
+                raise ClaimLedgerError(f"{item_ctx}: unsupported key(s) {unknown} for {kind!r}")
+            ref_str, _rp, _rn = _parse_access_ref_str(item.get("record"), f"{item_ctx}.record")
+            raw_vkey = item.get("value_key")
+            if not isinstance(raw_vkey, str) or not raw_vkey.strip():
+                raise ClaimLedgerError(f"{item_ctx}: 'value_key' must be a non-empty string")
+            out["record"] = ref_str
+            out["value_key"] = raw_vkey.strip()
+            if "value_file" in item and item["value_file"] is not None:
+                raw_vf = item["value_file"]
+                if not isinstance(raw_vf, str) or not raw_vf.strip():
+                    raise ClaimLedgerError(f"{item_ctx}: 'value_file' must be a non-empty string")
+                out["value_file"] = raw_vf.strip()
+            if "field" in item and item["field"] is not None:
+                raw_field = item["field"]
+                if not isinstance(raw_field, str) or raw_field.strip() not in ACCESS_COUNT_FIELDS:
+                    raise ClaimLedgerError(
+                        f"{item_ctx}: 'field' must be one of {ACCESS_COUNT_FIELDS} "
+                        f"(got {raw_field!r})"
+                    )
+                out["field"] = raw_field.strip()
+        else:  # disjoint_certified
+            allowed = frozenset({"kind", "left", "right", "attestation_file", "note"})
+            unknown = sorted(set(item) - allowed)
+            if unknown:
+                raise ClaimLedgerError(f"{item_ctx}: unsupported key(s) {unknown} for {kind!r}")
+            left_str, lp, ln = _parse_access_ref_str(item.get("left"), f"{item_ctx}.left")
+            right_str, rp, rn = _parse_access_ref_str(item.get("right"), f"{item_ctx}.right")
+            if _ref_identity_key(lp, ln) == _ref_identity_key(rp, rn):
+                raise ClaimLedgerError(
+                    f"{item_ctx}: 'left' and 'right' must refer to distinct records (got {left_str!r})"
+                )
+            out["left"] = left_str
+            out["right"] = right_str
+            if "attestation_file" in item and item["attestation_file"] is not None:
+                raw_att = item["attestation_file"]
+                if not isinstance(raw_att, str) or not raw_att.strip():
+                    raise ClaimLedgerError(
+                        f"{item_ctx}: 'attestation_file' must be a non-empty string"
+                    )
+                out["attestation_file"] = raw_att.strip()
+
+        if "note" in item and item["note"] is not None:
+            raw_note = item["note"]
+            if not isinstance(raw_note, str):
+                raise ClaimLedgerError(f"{item_ctx}: 'note' must be a string")
+            if raw_note.strip():
+                out["note"] = raw_note
+        parsed.append(out)
+    return parsed
+
+
 @dataclass
 class Claim:
     """One tracked scientific conclusion."""
@@ -715,10 +829,11 @@ class Claim:
     value_files: list[str] = field(default_factory=list, kw_only=True)
     check_receipt_mode: str | None = field(default=None, kw_only=True)
     provenance_mode: str | None = field(default=None, kw_only=True)
+    access_checks: list[dict[str, Any]] = field(default_factory=list, kw_only=True)
 
     _KNOWN_KEYS = frozenset({
         "id", "title", "analysis", "report", "section", "declared_state", "depends_on",
-        "verification", "assumptions", "findings", "cleared_hash", "cleared_at",
+        "verification", "access_checks", "assumptions", "findings", "cleared_hash", "cleared_at",
         "cleared_by_review", "cleared_by_review_hash",
     })
 
@@ -737,6 +852,7 @@ class Claim:
             raise ClaimLedgerError(f"claim {cid}: invalid declared_state {state!r}")
         dep = _require_mapping(d.get("depends_on"), f"claim {cid}: depends_on")
         verification = _parse_verification_policy(d.get("verification"), f"claim {cid}: verification")
+        access_checks = _parse_access_checks(d.get("access_checks"), f"claim {cid}: access_checks")
         raw_assumptions = d.get("assumptions")
         if raw_assumptions is not None and not isinstance(raw_assumptions, list):
             raise ClaimLedgerError(f"claim {cid}: assumptions must be a list")
@@ -766,6 +882,7 @@ class Claim:
             data_assets=_require_str_list(dep.get("data_assets"), f"claim {cid}: depends_on.data_assets"),
             check_receipt_mode=verification.get("check_receipts"),
             provenance_mode=verification.get("provenance"),
+            access_checks=access_checks,
             assumptions=assumptions,
             findings=findings,
             cleared_hash=str(d["cleared_hash"]) if d.get("cleared_hash") else None,
@@ -810,6 +927,14 @@ class Claim:
             ver["provenance"] = self.provenance_mode
         if ver:
             out["verification"] = ver
+        if self.access_checks:
+            copied_checks: list[dict[str, Any]] = []
+            for chk in self.access_checks:
+                c_copy = dict(chk)
+                if isinstance(c_copy.get("records"), list):
+                    c_copy["records"] = list(c_copy["records"])
+                copied_checks.append(c_copy)
+            out["access_checks"] = copied_checks
         if self.assumptions:
             out["assumptions"] = [a.to_dict() for a in self.assumptions]
         if self.findings:

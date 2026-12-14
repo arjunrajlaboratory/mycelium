@@ -1696,7 +1696,7 @@ def _upsert_locked(
 # someone else, a QC audit file with its own metadata for example, and is
 # never rewritten.
 ACCESS_SCHEMA = "mycelium.access.v1"
-_ACCESS_DOC_KEYS = frozenset({"schema", "namespace", "records"})
+_ACCESS_DOC_KEYS = frozenset({"schema", "namespace", "records", "disjoint"})
 _ACCESS_AXES = frozenset({"row", "feature"})
 _ACCESS_ROLES = frozenset({"read", "used", "written", "excluded"})
 _PROCESS_STARTED = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1706,20 +1706,15 @@ class AccessRecordError(ValueRegistrationError):
     """Raised on an invalid access declaration."""
 
 
-def id_set_fingerprint(ids: Any) -> tuple[str, int, int, str]:
-    """(sha256 of the id set, count, distinct count, sha256 in given order).
-
-    Ids are compared as NFC-normalized text: the set hash is over the sorted
-    distinct ids joined by newlines, so the same cells in any order give the
-    same fingerprint. An id containing a newline is refused.
-    """
+def _fingerprint_ids(ids: Any, *, caller_label: str = "record_ids") -> tuple[str, int, int, str, set[str]]:
+    """Compute NFC-normalized ID fingerprints and the distinct set in one place."""
     import unicodedata
 
     if isinstance(ids, (str, bytes, bytearray)):
         # A string is iterable, but per character: "cell_1" would be
         # recorded as six one-letter ids.
         raise AccessRecordError(
-            "record_ids: ids must be a collection of ids, not a single "
+            f"{caller_label}: ids must be a collection of ids, not a single "
             f"{type(ids).__name__}; to record one id, wrap it in a list ([id])")
     texts = []
     for item in ids:
@@ -1727,18 +1722,32 @@ def id_set_fingerprint(ids: Any) -> tuple[str, int, int, str]:
             # Numbers format differently across languages (R writes 100000
             # as 1e+05): ids are compared as text the caller chose.
             raise AccessRecordError(
-                "record_ids: ids must be strings; convert them deliberately "
+                f"{caller_label}: ids must be strings; convert them deliberately "
                 f"(got {type(item).__name__})")
         text = unicodedata.normalize("NFC", item)
         if text == "":
-            raise AccessRecordError("record_ids: an id is empty")
+            raise AccessRecordError(f"{caller_label}: an id is empty")
         if "\n" in text or "\r" in text:
-            raise AccessRecordError("record_ids: an id contains a line break")
+            raise AccessRecordError(f"{caller_label}: an id contains a line break")
         texts.append(text)
-    distinct = sorted(set(texts))
+    distinct_set = set(texts)
+    distinct = sorted(distinct_set)
     set_hash = hashlib.sha256("\n".join(distinct).encode("utf-8")).hexdigest()
     order_hash = hashlib.sha256("\n".join(texts).encode("utf-8")).hexdigest()
-    return set_hash, len(texts), len(distinct), order_hash
+    return set_hash, len(texts), len(distinct), order_hash, distinct_set
+
+
+def id_set_fingerprint(ids: Any) -> tuple[str, int, int, str]:
+    """(sha256 of the id set, count, distinct count, sha256 in given order).
+
+    Ids are compared as NFC-normalized text: the set hash is over the sorted
+    distinct ids joined by newlines, so the same cells in any order give the
+    same fingerprint. An id containing a newline is refused.
+    """
+    set_hash, count, distinct, order_hash, _distinct_set = _fingerprint_ids(
+        ids, caller_label="record_ids"
+    )
+    return set_hash, count, distinct, order_hash
 
 
 def record_ids(
@@ -1852,7 +1861,155 @@ def _record_ids_at(name: str, ids: Any, *, axis: str, role: str, source: Any, ns
         records = [r for r in document["records"] if r.get("name") != name]
         records.append(entry)
         records.sort(key=lambda r: r.get("name", ""))
+        existing_disjoint = document.get("disjoint")
         document = {"schema": ACCESS_SCHEMA, "namespace": ns, "records": records}
+        if existing_disjoint:
+            document["disjoint"] = existing_disjoint
+        tx.write_text_atomic(json.dumps(document, indent=2, allow_nan=False) + "\n")
+    return entry
+
+
+def _validate_disjoint(left_name: Any, right_name: Any, axis: Any) -> None:
+    if not isinstance(left_name, str) or not left_name:
+        raise AccessRecordError("record_disjoint: left_name must be a non-empty string")
+    if not isinstance(right_name, str) or not right_name:
+        raise AccessRecordError("record_disjoint: right_name must be a non-empty string")
+    if left_name == right_name:
+        raise AccessRecordError(
+            f"record_disjoint: left_name and right_name must be distinct (got {left_name!r})"
+        )
+    if axis not in _ACCESS_AXES:
+        raise AccessRecordError(f"record_disjoint: axis must be one of {sorted(_ACCESS_AXES)}")
+
+
+def _disjoint_pair_key(entry: dict[str, Any]) -> tuple[str, str, str]:
+    left = str(entry.get("left", ""))
+    right = str(entry.get("right", ""))
+    lo, hi = (left, right) if left <= right else (right, left)
+    return (str(entry.get("axis", "")), lo, hi)
+
+
+def record_disjoint(
+    left_name: str,
+    left_ids: Any,
+    right_name: str,
+    right_ids: Any,
+    *,
+    axis: str,
+    namespace: str | None = None,
+) -> dict[str, Any]:
+    """Record a privacy-preserving pairwise overlap attestation in ``access.json``.
+
+    Computes NFC-normalized ID set fingerprints and the exact intersection size
+    (``overlap_count``) in-process, writing only counts and SHA-256 digests
+    under the ``"disjoint"`` list of ``analysis/<ns>/outputs/access.json``.
+    Raw IDs are never written to disk.
+
+    Re-recording the same unordered ``(axis, {left_name, right_name})`` pair
+    replaces the prior attestation.
+    """
+    _validate_disjoint(left_name, right_name, axis)
+    caller = _caller_frame()
+    caller_snapshot = _capture_caller_snapshot(caller.filename)
+    ns = namespace or _infer_namespace(
+        os.fspath(caller_snapshot[2]) if caller_snapshot[2] is not None else caller.filename
+    )
+    if ns is None:
+        raise AccessRecordError(
+            f"record_disjoint({left_name!r}, {right_name!r}): "
+            "could not infer the analysis namespace; pass namespace="
+        )
+    analysis_root = _find_analysis_root(caller.filename, ns)
+    if analysis_root is None:
+        raise AccessRecordError(
+            f"record_disjoint({left_name!r}, {right_name!r}): could not locate analysis/{ns}/"
+        )
+    root_binding = _build_root_binding(
+        analysis_root,
+        call_site_filename=caller.filename,
+        caller_snapshot=caller_snapshot,
+        require_analysis_ancestor=(namespace is None),
+        error=AccessRecordError,
+    )
+    return _record_disjoint_at(
+        left_name,
+        left_ids,
+        right_name,
+        right_ids,
+        axis=axis,
+        ns=ns,
+        analysis_root=analysis_root,
+        computed_at=_relative_call_site(caller, analysis_root, caller_resolved=caller_snapshot[2]),
+        root_binding=root_binding,
+    )
+
+
+def _record_disjoint_at(
+    left_name: str,
+    left_ids: Any,
+    right_name: str,
+    right_ids: Any,
+    *,
+    axis: str,
+    ns: str,
+    analysis_root: Path,
+    computed_at: str,
+    run: dict[str, Any] | None = None,
+    root_binding: _RootBinding | None = None,
+) -> dict[str, Any]:
+    _validate_disjoint(left_name, right_name, axis)
+    binding = root_binding or _build_root_binding(
+        analysis_root,
+        explicit_analysis_root=analysis_root,
+        error=AccessRecordError,
+    )
+    left_hash, _lc, left_distinct, _lo, left_set = _fingerprint_ids(
+        left_ids, caller_label="record_disjoint"
+    )
+    right_hash, _rc, right_distinct, _ro, right_set = _fingerprint_ids(
+        right_ids, caller_label="record_disjoint"
+    )
+    overlap_count = len(left_set & right_set)
+    entry: dict[str, Any] = {
+        "left": left_name,
+        "right": right_name,
+        "axis": axis,
+        "left_distinct": left_distinct,
+        "right_distinct": right_distinct,
+        "left_id_set_sha256": left_hash,
+        "right_id_set_sha256": right_hash,
+        "overlap_count": overlap_count,
+        "computed_at": computed_at,
+        "run": run or {"pid": os.getpid(), "process_started_at": _PROCESS_STARTED},
+    }
+    target_pair = _disjoint_pair_key(entry)
+    with _REGISTER_LOCK, _pinned_outputs_transaction(
+        binding, "access.json", error=AccessRecordError
+    ) as tx:
+        path = tx.display_path
+        document: dict[str, Any] = {"schema": ACCESS_SCHEMA, "namespace": ns, "records": []}
+        existing_text = tx.read_text()
+        if existing_text is not None:
+            try:
+                document = _load_json_strict_keys(existing_text)
+            except ValueError as exc:
+                raise AccessRecordError(
+                    f"record_disjoint: {path} is not valid JSON: {exc}"
+                ) from exc
+            _check_access_document(path, document, ns, caller_label="record_disjoint")
+        records = list(document["records"])
+        disjoint = [
+            d for d in document.get("disjoint", [])
+            if _disjoint_pair_key(d) != target_pair
+        ]
+        disjoint.append(entry)
+        disjoint.sort(key=_disjoint_pair_key)
+        document = {
+            "schema": ACCESS_SCHEMA,
+            "namespace": ns,
+            "records": records,
+            "disjoint": disjoint,
+        }
         tx.write_text_atomic(json.dumps(document, indent=2, allow_nan=False) + "\n")
     return entry
 
@@ -1895,35 +2052,62 @@ def _access_source(
     return {k: hashed[k] for k in ("path", "root", "sha256", "size_bytes", "hashed_at")}
 
 
-def _check_access_document(path: Path, document: Any, ns: str) -> None:
+def _check_access_document(
+    path: Path,
+    document: Any,
+    ns: str,
+    *,
+    caller_label: str = "record_ids",
+) -> None:
     """Refuse to update an access.json Mycelium did not write: no format
     marker, keys the format does not define, or records it cannot hold."""
     if not isinstance(document, dict):
-        raise AccessRecordError(f"record_ids: {path} root must be a JSON object")
+        raise AccessRecordError(f"{caller_label}: {path} root must be a JSON object")
     if document.get("schema") != ACCESS_SCHEMA:
         raise AccessRecordError(
-            f"record_ids: {path} has no {ACCESS_SCHEMA!r} schema marker, so Mycelium did "
+            f"{caller_label}: {path} has no {ACCESS_SCHEMA!r} schema marker, so Mycelium did "
             "not write it; refusing to overwrite it. Move it aside or record under "
             "another analysis.")
     unknown = set(document) - _ACCESS_DOC_KEYS
     if unknown:
         raise AccessRecordError(
-            f"record_ids: {path} has keys this format does not define {sorted(unknown)}; "
+            f"{caller_label}: {path} has keys this format does not define {sorted(unknown)}; "
             "refusing to overwrite it")
     records = document.get("records")
     if not isinstance(records, list) or not all(
             isinstance(r, dict) and isinstance(r.get("name"), str) for r in records):
-        raise AccessRecordError(f"record_ids: {path} must hold a 'records' list of named records")
+        raise AccessRecordError(
+            f"{caller_label}: {path} must hold a 'records' list of named records"
+        )
+    if "disjoint" in document:
+        disjoint = document.get("disjoint")
+        if not isinstance(disjoint, list) or not all(
+            isinstance(d, dict)
+            and isinstance(d.get("left"), str)
+            and isinstance(d.get("right"), str)
+            and isinstance(d.get("axis"), str)
+            for d in disjoint
+        ):
+            raise AccessRecordError(
+                f"{caller_label}: {path} must hold a 'disjoint' list of named pair attestations"
+            )
     if document.get("namespace") != ns:
-        raise AccessRecordError(f"record_ids: {path} belongs to another namespace")
+        raise AccessRecordError(f"{caller_label}: {path} belongs to another namespace")
+
+
+def _read_ids_file(ids_file: str) -> list[str]:
+    with open(ids_file, encoding="utf-8") as handle:
+        ids = handle.read().split("\n")
+    if ids and ids[-1] == "":
+        ids.pop()  # the final newline ends the last id; every other line is an id
+    return ids
 
 
 def _main(argv: list[str] | None = None) -> int:
     """Command line, so other languages (the R helper) share this one
-    implementation: ``register_value.py record-ids --analysis-root DIR
-    --name N --axis row --role used --ids-file F [--source P] [--ordered]
-    [--computed-at SCRIPT:LINE] [--run-pid PID --run-started-at TIME]``
-    (the two run options go together). Ids are read one per line."""
+    implementation: ``register_value.py record-ids ...`` and
+    ``register_value.py record-disjoint ...`` (the two run options go
+    together). Ids are read one per line."""
     import argparse
 
     parser = argparse.ArgumentParser(prog="register_value.py")
@@ -1940,6 +2124,19 @@ def _main(argv: list[str] | None = None) -> int:
     rec.add_argument("--run-pid", type=int, default=None,
                      help="The calling analysis process (the R session), not this helper.")
     rec.add_argument("--run-started-at", default=None)
+
+    disj = sub.add_parser("record-disjoint")
+    disj.add_argument("--analysis-root", required=True)
+    disj.add_argument("--left-name", required=True)
+    disj.add_argument("--left-ids-file", required=True)
+    disj.add_argument("--right-name", required=True)
+    disj.add_argument("--right-ids-file", required=True)
+    disj.add_argument("--axis", required=True)
+    disj.add_argument("--computed-at", default="unknown")
+    disj.add_argument("--run-pid", type=int, default=None,
+                      help="The calling analysis process (the R session), not this helper.")
+    disj.add_argument("--run-started-at", default=None)
+
     args = parser.parse_args(argv)
     if (args.run_pid is None) != (args.run_started_at is None):
         # The run is one process: a pid without its start time (or the
@@ -1962,6 +2159,12 @@ def _main(argv: list[str] | None = None) -> int:
         print("register_value: --analysis-root must be an existing analysis/<name> directory",
               file=sys.stderr)
         return 2
+    run_info = (
+        {"pid": args.run_pid, "process_started_at": args.run_started_at}
+        if args.run_pid is not None
+        else None
+    )
+    caller_label = "record_disjoint" if args.command == "record-disjoint" else "record_ids"
     try:
         # Establish and pin root identity BEFORE opening --ids-file (which may
         # block on a pipe/FIFO) so a root symlink retarget during ID reading
@@ -1973,18 +2176,38 @@ def _main(argv: list[str] | None = None) -> int:
         bound_ar_st = os.stat(root_binding.phys_root.joinpath(*root_binding.analysis_rel_parts))
         if (bound_ar_st.st_dev, bound_ar_st.st_ino) != (pre_ar_st.st_dev, pre_ar_st.st_ino):
             raise AccessRecordError(
-                f"record_ids: project root {root} changed during registration"
+                f"{caller_label}: project root {root} changed during registration"
             )
-        with open(args.ids_file, encoding="utf-8") as handle:
-            ids = handle.read().split("\n")
-        if ids and ids[-1] == "":
-            ids.pop()  # the final newline ends the last id; every other line is an id
-        entry = _record_ids_at(args.name, ids, axis=args.axis, role=args.role,
-                               source=args.source, ns=phys_root_dir.name, analysis_root=root,
-                               ordered=args.ordered, computed_at=args.computed_at,
-                               run={"pid": args.run_pid, "process_started_at": args.run_started_at}
-                               if args.run_pid is not None else None,
-                               root_binding=root_binding)
+        if args.command == "record-ids":
+            ids = _read_ids_file(args.ids_file)
+            entry = _record_ids_at(
+                args.name,
+                ids,
+                axis=args.axis,
+                role=args.role,
+                source=args.source,
+                ns=phys_root_dir.name,
+                analysis_root=root,
+                ordered=args.ordered,
+                computed_at=args.computed_at,
+                run=run_info,
+                root_binding=root_binding,
+            )
+        else:
+            left_ids = _read_ids_file(args.left_ids_file)
+            right_ids = _read_ids_file(args.right_ids_file)
+            entry = _record_disjoint_at(
+                args.left_name,
+                left_ids,
+                args.right_name,
+                right_ids,
+                axis=args.axis,
+                ns=phys_root_dir.name,
+                analysis_root=root,
+                computed_at=args.computed_at,
+                run=run_info,
+                root_binding=root_binding,
+            )
     except (ValueRegistrationError, OSError) as exc:
         print(f"register_value: {exc}", file=sys.stderr)
         return 1
@@ -1992,8 +2215,8 @@ def _main(argv: list[str] | None = None) -> int:
     return 0
 
 
-__all__ = ["register_value", "record_ids", "snapshot_source", "read_source", "id_set_fingerprint",
-           "ValueRegistrationError", "AccessRecordError"]
+__all__ = ["register_value", "record_ids", "record_disjoint", "snapshot_source", "read_source",
+           "id_set_fingerprint", "ValueRegistrationError", "AccessRecordError"]
 
 
 if __name__ == "__main__":
