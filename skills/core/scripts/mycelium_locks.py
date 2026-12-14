@@ -202,9 +202,9 @@ def _format_lock_timeout(lock_path: Path, descriptor: int, wait_s: float) -> str
         pid, ts = holder
         now_ts = int(time.time())
         if ts is not None and 0 < ts <= now_ts:
-            detail += f"; held by pid {pid}, age {now_ts - ts}s"
+            detail += f"; last recorded pid {pid}, age {now_ts - ts}s"
         else:
-            detail += f"; held by pid {pid}"
+            detail += f"; last recorded pid {pid}"
     return f"timed out acquiring durable lock: {lock_path} ({detail})"
 
 
@@ -228,6 +228,7 @@ def durable_lock(root: Path, name: str, timeout: float | None = None) -> Iterato
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
     flags |= getattr(os, "O_NOFOLLOW", 0)
     descriptor = os.open(lock_path, flags, 0o600)
+    acquired = False
     try:
         opened = os.fstat(descriptor)
         if not stat.S_ISREG(opened.st_mode):
@@ -237,6 +238,7 @@ def durable_lock(root: Path, name: str, timeout: float | None = None) -> Iterato
         while True:
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
                 break
             except BlockingIOError:
                 now = time.monotonic()
@@ -249,7 +251,12 @@ def durable_lock(root: Path, name: str, timeout: float | None = None) -> Iterato
         yield lock_path
     finally:
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_UN)
+            if acquired:
+                try:
+                    os.ftruncate(descriptor, 0)
+                except OSError:
+                    pass
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
         finally:
             os.close(descriptor)
 

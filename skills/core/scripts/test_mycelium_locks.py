@@ -143,12 +143,14 @@ def test_durable_lock_timeout_reports_wait_holder_pid_and_age(tmp_path: Path) ->
     assert msg.startswith(prefix), msg
     suffix = msg[len(prefix):]
     match = re.fullmatch(
-        r" \(waited ([0-9]+\.[0-9])s; held by pid 424242, age ([0-9]+)s\)",
+        r" \(waited ([0-9]+\.[0-9])s; last recorded pid 424242, age ([0-9]+)s\)",
         suffix,
     )
     assert match is not None, f"unexpected timeout suffix: {msg!r}"
     assert float(match.group(1)) >= 0.1
     assert 10 <= int(match.group(2)) <= 20
+    # Timing out as a non-holder must NOT truncate the live holder's metadata.
+    assert lock_path.read_bytes() == f"{holder_pid} {holder_ts}\n".encode()
 
 
 @pytest.mark.parametrize(
@@ -178,9 +180,33 @@ def test_durable_lock_timeout_pid_without_sane_timestamp_omits_age(
     prefix = f"timed out acquiring durable lock: {lock_path}"
     assert msg.startswith(prefix), msg
     assert re.fullmatch(
-        r" \(waited [0-9]+\.[0-9]s; held by pid 424242\)",
+        r" \(waited [0-9]+\.[0-9]s; last recorded pid 424242\)",
         msg[len(prefix):],
     ), msg
+
+
+def test_durable_lock_clears_metadata_on_release_for_clean_handoff(tmp_path: Path) -> None:
+    with locks.durable_lock(tmp_path, "handoff.lock") as lock_path:
+        raw_while_held = lock_path.read_bytes()
+        assert raw_while_held.startswith(f"{os.getpid()} ".encode())
+    assert lock_path.read_bytes() == b""
+
+    # If a successor acquires LOCK_EX and pauses before writing its own PID,
+    # a timing-out contender sees empty metadata instead of the previous owner's PID.
+    holder_fd = _hold_exclusive_lock(lock_path, b"")
+    try:
+        with pytest.raises(locks.LockError) as exc_info:
+            with locks.durable_lock(tmp_path, "handoff.lock", timeout=0.1):
+                raise AssertionError("lock unexpectedly acquired while held")
+    finally:
+        try:
+            fcntl.flock(holder_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(holder_fd)
+
+    msg = str(exc_info.value)
+    assert f"timed out acquiring durable lock: {lock_path} (waited " in msg
+    assert "pid" not in msg
 
 
 @pytest.mark.parametrize(
