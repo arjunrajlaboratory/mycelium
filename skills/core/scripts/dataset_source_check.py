@@ -40,6 +40,7 @@ import datetime
 import json
 import os
 import re
+import stat
 import sys
 import unicodedata
 import urllib.error
@@ -123,10 +124,31 @@ _TWO_AUTHOR_RE = re.compile(
 )
 _YEAR_RE = re.compile(r"(?<![0-9])((?:19|20)[0-9]{2})(?![0-9])")
 _INLINE_DOI_RE = re.compile(
-    r"(?:https?://(?:dx\.)?doi\.org/|doi:\s*)?(10\.[0-9]{4,9}/[^\s,;)\]>\"'`]+)",
+    r"(?:https?://(?:dx\.)?doi\.org/|doi:\s*)?(10\.[0-9]{4,9}/[^\s,;\"'`<>]+)",
     re.IGNORECASE,
 )
 _INLINE_PMID_RE = re.compile(r"\bPMID\s*:?\s*([0-9]{4,12})\b", re.IGNORECASE)
+_INLINE_DOI_ADJ_STR = r"(?:(?i:https?://(?:dx\.)?doi\.org/|doi:\s*))?10\.[0-9]{4,9}/[^\s,;\"'`<>]+"
+_INLINE_PMID_ADJ_STR = r"\b(?i:PMID)\s*:?\s*[0-9]{4,12}\b"
+_ADJ_ATTR_ITEM_STR = (
+    r"(?:"
+    + _ET_AL_RE.pattern
+    + r"|"
+    + _TWO_AUTHOR_RE.pattern
+    + r"|"
+    + _INLINE_DOI_ADJ_STR
+    + r"|"
+    + _INLINE_PMID_ADJ_STR
+    + r")"
+)
+_LEAD_ADJ_RE = re.compile(
+    r"(?:" + _ADJ_ATTR_ITEM_STR + r"[\s,;:\u2013\u2014-]+){0,2}"
+    + _ADJ_ATTR_ITEM_STR
+    + r"[\s,;:\u2013\u2014-]*\Z"
+)
+_TRAIL_ADJ_RE = re.compile(
+    r"^(?:[\s,;:\u2013\u2014-]+" + _ADJ_ATTR_ITEM_STR + r"){1,3}"
+)
 _RAW_CITE_HINT_RE = re.compile(r"<!--\s*/?cite(?:[:\s>]|$)", re.IGNORECASE)
 
 # Safe HTTPS endpoints for optional ingest-time metadata lookup.
@@ -184,19 +206,33 @@ def _norm_author(name: str) -> str:
     return re.sub(r"\s+", " ", cleaned)
 
 
+def _clean_trailing_doi_punct(raw_doi: str) -> str:
+    """Trim trailing prose delimiters while preserving balanced (), [], {} in DOIs."""
+    s = raw_doi.strip()
+    close_to_open = {")": "(", "]": "[", "}": "{"}
+    while s:
+        last = s[-1]
+        if last in ".,;:":
+            s = s[:-1]
+            continue
+        if last in close_to_open:
+            opener = close_to_open[last]
+            if s.count(last) > s.count(opener):
+                s = s[:-1]
+                continue
+        break
+    return s
+
+
 def _norm_doi(raw: str) -> str:
     s = raw.strip()
     s = re.sub(r"^https?://(?:dx\.)?doi\.org/", "", s, flags=re.IGNORECASE)
     s = re.sub(r"^doi:\s*", "", s, flags=re.IGNORECASE)
-    return s.rstrip(".").lower()
+    return _clean_trailing_doi_punct(s).lower()
 
 
 def _norm_acc(acc: str) -> str:
     return acc.strip().upper()
-
-
-def _clean_trailing_doi_punct(raw_doi: str) -> str:
-    return raw_doi.rstrip(".,;:)]>}")
 
 
 @dataclass(frozen=True)
@@ -392,10 +428,13 @@ def _scan_metadata_source_candidates(
     *,
     snapshot_registry: crv.SnapshotRegistry | None = None,
     root_dev_ino: tuple[int, int] | None = None,
-) -> tuple[list[str], list[dict[str, Any]], list[dict[str, Any]]]:
+) -> tuple[list[str], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Safely enumerate ``data/metadata/<dataset>/source.json`` paths without following symlinks.
 
-    Returns ``(rel_paths, contradictions, unverified)``.
+    Returns ``(rel_paths, root_unsafe_issues, scan_contradictions, scan_unverified)``.
+    ``root_unsafe_issues`` separates an optional symlinked ``data`` / ``data/metadata``
+    root from actual opted-in sidecar errors so repositories without sidecars whose
+    ``data`` directory is a symlink remain unaffected.
     """
     root_orig = crv._root_for_traversal(repo_root)
     parent_fd, opened_root, dir_err_kind, dir_detail = crv._open_dir_chain_nofollow(
@@ -410,7 +449,7 @@ def _scan_metadata_source_candidates(
                 snapshot_registry.record_probe(
                     rel_key="data/metadata", parts=("data", "metadata"), state=state, root_dev_ino=root_dev_ino
                 )
-            return [], [], []
+            return [], [], [], []
         if dir_err_kind == "invalid":
             if snapshot_registry is not None:
                 state = crv._probe_contained_state(
@@ -431,8 +470,10 @@ def _scan_metadata_source_candidates(
                     )
                 ],
                 [],
+                [],
             )
         return (
+            [],
             [],
             [],
             [
@@ -449,6 +490,7 @@ def _scan_metadata_source_candidates(
     if root_dev_ino is not None and opened_root != root_dev_ino:
         os.close(parent_fd)
         return (
+            [],
             [],
             [
                 _issue(
@@ -494,7 +536,7 @@ def _scan_metadata_source_candidates(
                     f"cannot enumerate data/metadata: {exc}",
                 )
             )
-            return [], [], unverified
+            return [], [], [], unverified
 
         for subdir_name, _ in sorted(names):
             rel = f"data/metadata/{subdir_name}/source.json"
@@ -508,7 +550,7 @@ def _scan_metadata_source_candidates(
     finally:
         os.close(parent_fd)
 
-    return sorted(candidates), [], unverified
+    return sorted(candidates), [], [], unverified
 
 
 def _claim_has_metadata_scope(claim: Any) -> bool:
@@ -533,26 +575,24 @@ def discover_dataset_source_files_for_claim(
 ) -> list[str]:
     """Return existing contained regular ``source.json`` files relevant to ``claim``.
 
-    Shares exact discovery semantics with :func:`verify_metadata_bindings` so
-    ``claim_dag_eval`` and ``claim_provenance_verifier`` always hash identical sets.
+    Uses the exact same claim-scoped resolution as :func:`verify_metadata_bindings`
+    so ``claim_dag_eval`` and ``claim_provenance_verifier`` always hash identical sets
+    and unrelated sidecars never invalidate unrelated claims.
     """
     if not _claim_has_metadata_scope(claim):
         return []
-    cands, _c, _u = _scan_metadata_source_candidates(repo_root)
-    all_cands: list[str] = list(cands)
-    seen_c: set[str] = set(all_cands)
-    for _aid, raw_sf in _explicit_source_files_for_ledger(ledger, claim=claim):
-        norm = _normalize_repo_rel_posix(raw_sf)
-        if norm and norm not in seen_c:
-            seen_c.add(norm)
-            all_cands.append(norm)
-
-    if not all_cands:
+    _bindings, file_hashes, _c, _u = _evaluate_claim_metadata(
+        claim,
+        ledger,
+        repo_root=repo_root,
+        snapshot_registry=None,
+        root_dev_ino=None,
+    )
+    if not file_hashes:
         return []
-
     out: list[str] = []
     seen_out: set[str] = set(already_discovered)
-    for rel in sorted(all_cands):
+    for rel in sorted(file_hashes):
         if rel in seen_out:
             continue
         fd, parent_fd, _leaf, _st, err_kind, _detail = open_contained_regular_fd_fn(rel, repo_root)
@@ -574,6 +614,17 @@ class _SourceCatalog:
     contradictions: list[dict[str, Any]]
     unverified: list[dict[str, Any]]
     has_any_source_config: bool
+    discovery_root_unsafe: list[dict[str, Any]]
+    discovery_scan_contradictions: list[dict[str, Any]]
+    discovery_scan_unverified: list[dict[str, Any]]
+    explicit_asset_to_path: dict[str, str]
+    path_contradictions: dict[str, list[dict[str, Any]]]
+    path_unverified: dict[str, list[dict[str, Any]]]
+    broken_scanned_paths: list[str]
+    records_by_asset_id: dict[str, list[DatasetSourceRecord]]
+    records_by_accession: dict[str, list[DatasetSourceRecord]]
+    conflicts_by_asset_id: dict[str, list[dict[str, Any]]]
+    conflicts_by_accession: dict[str, list[dict[str, Any]]]
 
 
 def _load_source_catalog(
@@ -584,32 +635,38 @@ def _load_source_catalog(
     root_dev_ino: tuple[int, int] | None = None,
 ) -> _SourceCatalog:
     """Discover, read, hash, validate, and index all ``source.json`` sidecars."""
-    scanned_paths, scan_c, scan_u = _scan_metadata_source_candidates(
+    scanned_paths, root_unsafe, scan_c, scan_u = _scan_metadata_source_candidates(
         repo_root, snapshot_registry=snapshot_registry, root_dev_ino=root_dev_ino
     )
     contradictions: list[dict[str, Any]] = list(scan_c)
     unverified: list[dict[str, Any]] = list(scan_u)
     file_hashes: dict[str, str] = {}
+    path_contradictions: dict[str, list[dict[str, Any]]] = {}
+    path_unverified: dict[str, list[dict[str, Any]]] = {}
+    broken_scanned_paths: list[str] = []
+    explicit_asset_to_path: dict[str, str] = {}
+    scanned_set = set(scanned_paths)
 
     # Preserve deterministic order: scanned data/metadata/*/source.json + explicit DataAsset.source_file
     load_targets: list[tuple[str, str | None]] = [(p, None) for p in scanned_paths]
     seen_targets: set[str] = set(scanned_paths)
-    has_any_config = bool(scanned_paths or explicit_source_files or scan_c)
+    has_any_config = bool(scanned_paths or explicit_source_files or scan_c or scan_u)
 
     for aid, raw_sf in explicit_source_files:
         norm = _normalize_repo_rel_posix(raw_sf)
         if norm is None:
-            contradictions.append(
-                _issue(
-                    "contradiction",
-                    "metadata_source_unsafe_path",
-                    f"data_asset:{aid}",
-                    f"data_asset {aid!r} source_file {raw_sf!r} is not a safe repo-relative path",
-                    asset_id=aid,
-                    source_file=_safe_utf8_diag(raw_sf),
-                )
+            iss = _issue(
+                "contradiction",
+                "metadata_source_unsafe_path",
+                f"data_asset:{aid}",
+                f"data_asset {aid!r} source_file {raw_sf!r} is not a safe repo-relative path",
+                asset_id=aid,
+                source_file=_safe_utf8_diag(raw_sf),
             )
+            contradictions.append(iss)
+            path_contradictions.setdefault(f"data_asset:{aid}", []).append(iss)
             continue
+        explicit_asset_to_path[aid] = norm
         if norm not in seen_targets:
             seen_targets.add(norm)
             load_targets.append((norm, aid))
@@ -619,6 +676,20 @@ def _load_source_catalog(
     by_accession: dict[str, DatasetSourceRecord] = {}
     by_path: dict[str, DatasetSourceRecord] = {}
     loaded_by_dev_ino: dict[tuple[int, int], DatasetSourceRecord] = {}
+    records_by_asset_id: dict[str, list[DatasetSourceRecord]] = {}
+    records_by_accession: dict[str, list[DatasetSourceRecord]] = {}
+    conflicts_by_asset_id: dict[str, list[dict[str, Any]]] = {}
+    conflicts_by_accession: dict[str, list[dict[str, Any]]] = {}
+
+    def _record_path_error(rel_p: str, iss: dict[str, Any], *, is_unverified: bool = False) -> None:
+        if is_unverified:
+            unverified.append(iss)
+            path_unverified.setdefault(rel_p, []).append(iss)
+        else:
+            contradictions.append(iss)
+            path_contradictions.setdefault(rel_p, []).append(iss)
+        if rel_p in scanned_set and rel_p not in broken_scanned_paths:
+            broken_scanned_paths.append(rel_p)
 
     for rel, explicit_aid in load_targets:
         text, sha, ident, _parts, err_kind, err_detail = cmr.read_contained_utf8(
@@ -634,7 +705,8 @@ def _load_source_catalog(
 
         if err_kind == "missing":
             if explicit_aid is not None:
-                unverified.append(
+                _record_path_error(
+                    rel,
                     _issue(
                         "unverified",
                         "metadata_source_missing",
@@ -642,11 +714,13 @@ def _load_source_catalog(
                         f"data_asset {explicit_aid!r} references missing source_file {rel!r}",
                         asset_id=explicit_aid,
                         source_file=rel,
-                    )
+                    ),
+                    is_unverified=True,
                 )
             continue
         if err_kind == "changed":
-            contradictions.append(
+            _record_path_error(
+                rel,
                 _issue(
                     "contradiction",
                     "source_changed_during_verification",
@@ -654,40 +728,44 @@ def _load_source_catalog(
                     err_detail or f"{rel} changed while verification was in progress",
                     source_file=rel,
                     source_path=rel,
-                )
+                ),
             )
             continue
         if err_kind in ("unsafe", "invalid"):
-            contradictions.append(
+            _record_path_error(
+                rel,
                 _issue(
                     "contradiction",
                     "metadata_source_unsafe_path",
                     rel,
                     err_detail or f"{rel} is not a safe contained regular file",
                     source_file=rel,
-                )
+                ),
             )
             continue
         if err_kind is not None or text is None:
             if err_kind == "unreadable" and sha is not None:
-                contradictions.append(
+                _record_path_error(
+                    rel,
                     _issue(
                         "contradiction",
                         "metadata_source_invalid",
                         rel,
                         err_detail or f"{rel} is not valid UTF-8 JSON",
                         source_file=rel,
-                    )
+                    ),
                 )
             else:
-                unverified.append(
+                _record_path_error(
+                    rel,
                     _issue(
                         "unverified",
                         "metadata_source_unreadable",
                         rel,
                         err_detail or f"cannot read {rel}",
                         source_file=rel,
-                    )
+                    ),
+                    is_unverified=True,
                 )
             continue
 
@@ -698,27 +776,29 @@ def _load_source_catalog(
         try:
             doc = crv.load_json_strict_keys(text)
         except (ValueError, RecursionError) as exc:
-            contradictions.append(
+            _record_path_error(
+                rel,
                 _issue(
                     "contradiction",
                     "metadata_source_invalid",
                     rel,
                     f"{rel}: failed strict JSON validation ({exc})",
                     source_file=rel,
-                )
+                ),
             )
             continue
 
         rec, val_err = validate_dataset_source_doc(doc, rel)
         if val_err is not None or rec is None:
-            contradictions.append(
+            _record_path_error(
+                rel,
                 _issue(
                     "contradiction",
                     "metadata_source_invalid",
                     rel,
                     val_err or f"{rel}: invalid dataset source record",
                     source_file=rel,
-                )
+                ),
             )
             continue
 
@@ -739,42 +819,78 @@ def _load_source_catalog(
         records.append(rec_with_ino)
 
         if rec_with_ino.asset_id is not None:
-            prev_aid = by_asset_id.get(rec_with_ino.asset_id)
+            aid_k = rec_with_ino.asset_id
+            records_by_asset_id.setdefault(aid_k, []).append(rec_with_ino)
+            prev_aid = by_asset_id.get(aid_k)
             if prev_aid is not None:
-                contradictions.append(
-                    _issue(
-                        "contradiction",
-                        "metadata_source_conflict",
-                        rec_with_ino.asset_id,
-                        (
-                            f"duplicate dataset source asset_id {rec_with_ino.asset_id!r} "
-                            f"in {prev_aid.path!r} and {rel!r}"
-                        ),
-                        source_file=rel,
-                    )
+                iss = _issue(
+                    "contradiction",
+                    "metadata_source_conflict",
+                    aid_k,
+                    (
+                        f"duplicate dataset source asset_id {aid_k!r} "
+                        f"in {prev_aid.path!r} and {rel!r}"
+                    ),
+                    source_file=rel,
                 )
+                contradictions.append(iss)
+                conflicts_by_asset_id.setdefault(aid_k, []).append(iss)
             else:
-                by_asset_id[rec_with_ino.asset_id] = rec_with_ino
+                by_asset_id[aid_k] = rec_with_ino
 
         for acc in rec_with_ino.all_accessions:
             nacc = _norm_acc(acc)
+            records_by_accession.setdefault(nacc, []).append(rec_with_ino)
             prev_acc = by_accession.get(nacc)
             if prev_acc is not None:
                 if prev_acc.citation_signature() != rec_with_ino.citation_signature():
-                    contradictions.append(
-                        _issue(
-                            "contradiction",
-                            "metadata_source_conflict",
-                            acc,
-                            (
-                                f"conflicting citation metadata for accession {acc!r} "
-                                f"between {prev_acc.path!r} and {rel!r}"
-                            ),
-                            source_file=rel,
-                        )
+                    iss = _issue(
+                        "contradiction",
+                        "metadata_source_conflict",
+                        acc,
+                        (
+                            f"conflicting citation metadata for accession {acc!r} "
+                            f"between {prev_acc.path!r} and {rel!r}"
+                        ),
+                        source_file=rel,
                     )
+                    contradictions.append(iss)
+                    conflicts_by_accession.setdefault(nacc, []).append(iss)
             else:
                 by_accession[nacc] = rec_with_ino
+
+    # Index explicit ledger DataAsset.source_file mappings into by_asset_id so
+    # <!-- cite:<asset_id> --> works even for accession-only sidecars, while
+    # catching conflicting asset_id mappings across distinct sidecar files.
+    for aid, norm_path in explicit_asset_to_path.items():
+        rec = by_path.get(norm_path)
+        if rec is None:
+            continue
+        existing = by_asset_id.get(aid)
+        if existing is not None:
+            same_file = existing.path == rec.path or (
+                existing.dev_ino is not None and existing.dev_ino == rec.dev_ino
+            )
+            if not same_file:
+                iss = _issue(
+                    "contradiction",
+                    "metadata_source_conflict",
+                    aid,
+                    (
+                        f"conflicting asset_id mapping for {aid!r}: data_asset.source_file "
+                        f"points to {rec.path!r}, while {existing.path!r} declares asset_id {aid!r}"
+                    ),
+                    asset_id=aid,
+                    source_file=rec.path,
+                )
+                contradictions.append(iss)
+                conflicts_by_asset_id.setdefault(aid, []).append(iss)
+                if rec not in records_by_asset_id.setdefault(aid, []):
+                    records_by_asset_id[aid].append(rec)
+        else:
+            by_asset_id[aid] = rec
+            if rec not in records_by_asset_id.setdefault(aid, []):
+                records_by_asset_id[aid].append(rec)
 
     return _SourceCatalog(
         records=records,
@@ -785,6 +901,17 @@ def _load_source_catalog(
         contradictions=contradictions,
         unverified=unverified,
         has_any_source_config=has_any_config,
+        discovery_root_unsafe=root_unsafe,
+        discovery_scan_contradictions=scan_c,
+        discovery_scan_unverified=scan_u,
+        explicit_asset_to_path=explicit_asset_to_path,
+        path_contradictions=path_contradictions,
+        path_unverified=path_unverified,
+        broken_scanned_paths=broken_scanned_paths,
+        records_by_asset_id=records_by_asset_id,
+        records_by_accession=records_by_accession,
+        conflicts_by_asset_id=conflicts_by_asset_id,
+        conflicts_by_accession=conflicts_by_accession,
     )
 
 
@@ -1106,21 +1233,22 @@ def _scan_markdown_for_metadata(
 
 
 def _extract_attributions(snippet: str) -> list[tuple[str, int | None]]:
-    """Extract explicit ``<Surname> et al. [YYYY]`` and ``<A> & <B> YYYY`` attributions."""
-    found: list[tuple[str, int | None]] = []
+    """Extract explicit ``<Surname> et al. [YYYY]`` and ``<A> & <B> YYYY`` attributions in document order."""
+    raw_found: list[tuple[int, str, int | None]] = []
     seen_spans: list[tuple[int, int]] = []
     for m in _ET_AL_RE.finditer(snippet):
         author = m.group(1).strip()
         year = int(m.group(2)) if m.group(2) else None
-        found.append((author, year))
+        raw_found.append((m.start(), author, year))
         seen_spans.append((m.start(), m.end()))
     for m in _TWO_AUTHOR_RE.finditer(snippet):
         if any(s <= m.start() < e for s, e in seen_spans):
             continue
         author = m.group(1).strip()
         year = int(m.group(2)) if m.group(2) else None
-        found.append((author, year))
-    return found
+        raw_found.append((m.start(), author, year))
+    raw_found.sort(key=lambda item: item[0])
+    return [(auth, yr) for _pos, auth, yr in raw_found]
 
 
 def _check_snippet_against_source(
@@ -1130,21 +1258,54 @@ def _check_snippet_against_source(
     target_label: str,
     require_citation_present: bool = False,
     allow_other_registered_authors: set[str] | None = None,
+    first_attribution_only: bool = False,
     extra: dict[str, Any] | None = None,
-) -> list[dict[str, Any]]:
-    """Compare explicit author/year/DOI/PMID tokens in ``snippet`` against ``src``."""
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Compare explicit author/year/DOI/PMID tokens in ``snippet`` against ``src``.
+
+    Returns ``(contradictions, unverified)``. Never certifies bibliographic claims
+    when ``src.citation`` is absent (emits ``metadata_citation_unverified_source``).
+    """
     contras: list[dict[str, Any]] = []
+    unverified: list[dict[str, Any]] = []
     cit = src.citation
     extra_kw = dict(extra or {})
 
-    if cit is not None:
+    attributions = _extract_attributions(snippet)
+    if first_attribution_only and len(attributions) > 1:
+        attributions = attributions[:1]
+    inline_dois = [
+        _norm_doi(_clean_trailing_doi_punct(m.group(1)))
+        for m in _INLINE_DOI_RE.finditer(snippet)
+    ]
+    inline_dois = [d for d in inline_dois if d]
+    inline_pmids = [m.group(1) for m in _INLINE_PMID_RE.finditer(snippet)]
+
+    if cit is None:
+        # Accession-only sidecars are valid for metadata_overrides, but cannot certify
+        # explicit <!-- cite:... --> spans or bibliographic attributions/DOIs/PMIDs.
+        if require_citation_present or attributions or inline_dois or inline_pmids:
+            unverified.append(
+                _issue(
+                    "unverified",
+                    "metadata_citation_unverified_source",
+                    target_label,
+                    (
+                        f"{target_label}: cites bibliographic metadata for {src.accession}, "
+                        f"but {src.path} has no 'citation' block"
+                    ),
+                    accession=src.accession,
+                    source_file=src.path,
+                    **extra_kw,
+                )
+            )
+    else:
         exp_author = cit["first_author"]
         exp_author_norm = _norm_author(exp_author)
         exp_year = cit["year"]
         exp_doi_norm = _norm_doi(cit["doi"]) if cit.get("doi") else None
         exp_pmid = cit.get("pmid")
 
-        attributions = _extract_attributions(snippet)
         other_ok = allow_other_registered_authors or set()
         has_expected_author = bool(
             re.search(
@@ -1263,9 +1424,8 @@ def _check_snippet_against_source(
 
         # Cross-check explicit DOIs and PMIDs when present in the snippet.
         if exp_doi_norm is not None:
-            for m in _INLINE_DOI_RE.finditer(snippet):
-                found_doi = _norm_doi(_clean_trailing_doi_punct(m.group(1)))
-                if found_doi and found_doi != exp_doi_norm:
+            for found_doi in inline_dois:
+                if found_doi != exp_doi_norm:
                     contras.append(
                         _issue(
                             "contradiction",
@@ -1281,8 +1441,7 @@ def _check_snippet_against_source(
                         )
                     )
         if exp_pmid is not None:
-            for m in _INLINE_PMID_RE.finditer(snippet):
-                found_pmid = m.group(1)
+            for found_pmid in inline_pmids:
                 if found_pmid != exp_pmid:
                     contras.append(
                         _issue(
@@ -1320,7 +1479,7 @@ def _check_snippet_against_source(
                     )
                 )
 
-    return contras
+    return contras, unverified
 
 
 def _build_registered_accession_regex(catalog: _SourceCatalog) -> re.Pattern[str] | None:
@@ -1335,113 +1494,132 @@ def _build_registered_accession_regex(catalog: _SourceCatalog) -> re.Pattern[str
     return re.compile(pattern, re.IGNORECASE)
 
 
-def _enclosing_bracket_span(text: str, pos: int, end_pos: int) -> tuple[int, int] | None:
-    """Return ``(open_idx, close_idx_incl)`` of innermost ``(...)`` or ``[...]`` enclosing ``[pos, end_pos)``."""
+def _index_bracket_spans(text: str) -> tuple[list[tuple[int, int]], dict[int, int]]:
+    """Index all matched ``(...)`` and ``[...]`` spans in a single O(N) pass.
+
+    Returns ``(sorted_spans, close_by_open)`` where ``sorted_spans`` are
+    ``(open_idx, close_idx_excl)`` sorted outermost-first by ``(open_idx, -close_idx_excl)``.
+    """
     pairs = {")": "(", "]": "["}
-    opens = {"(": ")", "[": "]"}
+    opens = {"(", "["}
     stack: list[tuple[str, int]] = []
+    spans: list[tuple[int, int]] = []
+    close_by_open: dict[int, int] = {}
     for i, ch in enumerate(text):
-        if i >= pos:
-            break
         if ch in opens:
             stack.append((ch, i))
         elif ch in pairs and stack and stack[-1][0] == pairs[ch]:
-            stack.pop()
-    if not stack:
-        return None
-    open_ch, open_idx = stack[-1]
-    want_close = opens[open_ch]
-    depth = 1
-    for j in range(open_idx + 1, len(text)):
-        c = text[j]
-        if c == open_ch:
-            depth += 1
-        elif c == want_close:
-            depth -= 1
-            if depth == 0:
-                if j >= end_pos:
-                    return (open_idx, j + 1)
-                return None
-    return None
+            _, open_idx = stack.pop()
+            end_excl = i + 1
+            spans.append((open_idx, end_excl))
+            close_by_open[open_idx] = end_excl
+    spans.sort(key=lambda pair: (pair[0], -pair[1]))
+    return spans, close_by_open
 
 
 def _extract_paired_context_for_accession(
     block_text: str,
     acc_start: int,
     acc_end: int,
-    reg_acc_re: re.Pattern[str],
+    enc: tuple[int, int] | None,
+    close_by_open: dict[int, int],
+    acc_matches: list[tuple[int, int, str]],
+    acc_starts: list[int],
     catalog: _SourceCatalog,
 ) -> tuple[str, set[str]]:
-    """Return ``(direct_paired_snippet, other_registered_authors_in_snippet)`` for an accession hit.
+    """Return ``(direct_paired_snippet, other_registered_authors_in_snippet)`` in O(1) amortized time.
 
     Intentionally strict to avoid false positives on unrelated method citations in the same
     sentence (e.g. ``We normalized GSE223003 using Harmony (Korsunsky et al., 2019)``):
       1. Enclosing parenthetical/bracketed group ``(Dai et al., 2024; GSE223003)`` or
-         ``(GSE223003, Dai et al. 2024)`` (narrowed to the ``;``-delimited subclause if
-         multiple distinct accessions share the same parens).
-      2. Immediately adjacent leading attribution: ``Dai et al. (2024) (GSE223003)`` or
-         ``Dai et al., 2024 (GSE223003)`` or ``Dai et al. GSE223003``.
-      3. Immediately adjacent trailing parenthetical/comma attribution: ``GSE223003 (Dai et al., 2024)``
-         or ``GSE223003, Dai et al., 2024``.
+         ``Zheng et al. (2023; GSE223003)`` (preserving original author-before-year order,
+         and narrowing to the ``;``-delimited subclause if multiple distinct accessions
+         share the same parens).
+      2. Immediately adjacent leading attribution / DOI / PMID: ``Dai et al. (2024) (GSE223003)``,
+         ``Dai et al. GSE223003``, ``doi:10.1111/x, GSE223003``.
+      3. Immediately adjacent trailing parenthetical or punctuation-separated attribution /
+         DOI / PMID: ``GSE223003 (Dai et al., 2024)``, ``GSE223003, doi:10.1111/wrong``,
+         ``GSE223003, PMID: 99999999``.
     """
+    my_norm = _norm_acc(block_text[acc_start:acc_end])
     snippets: list[str] = []
+    scan_ranges: list[tuple[int, int]] = []
 
-    enc = _enclosing_bracket_span(block_text, acc_start, acc_end)
     if enc is not None:
         es, ee = enc
-        inner = block_text[es + 1 : ee - 1]
-        other_accs = [
-            m for m in reg_acc_re.finditer(inner)
-            if _norm_acc(m.group(1)) != _norm_acc(block_text[acc_start:acc_end])
-        ]
-        if not other_accs:
-            snippets.append(inner)
-            # Also check attribution immediately preceding the opening paren:
-            # e.g. `Dai et al. (2024) (GSE223003)` or `Dai et al. (2024; GSE223003)`.
-            lead_window = block_text[max(0, es - 80) : es]
-            m_lead = re.search(
-                r"(?:" + _ET_AL_RE.pattern + r"|" + _TWO_AUTHOR_RE.pattern + r")[\s,;:\u2013\u2014-]*\Z",
-                lead_window,
-            )
+        lo = bisect.bisect_left(acc_starts, es + 1)
+        hi = bisect.bisect_left(acc_starts, ee - 1)
+        has_other_acc = any(acc_matches[k][2] != my_norm for k in range(lo, hi))
+        if not has_other_acc:
+            # Preserve exact source order when a leading attribution precedes the paren,
+            # e.g. `Zheng et al. (2023; GSE223003)` -> keeps `Zheng et al.` before `2023`.
+            lead_start_lim = max(0, es - 120)
+            lead_window = block_text[lead_start_lim:es]
+            m_lead = _LEAD_ADJ_RE.search(lead_window)
             if m_lead:
-                snippets.append(m_lead.group(0))
+                span_s = es - len(m_lead.group(0))
+                snippets.append(block_text[span_s:ee])
+                scan_ranges.append((span_s, ee))
+            else:
+                snippets.append(block_text[es + 1 : ee - 1])
+                scan_ranges.append((es + 1, ee - 1))
         else:
-            # Multiple accessions share the same parens; only take the `;`-separated clause holding ours.
-            rel_pos = acc_start - (es + 1)
-            semi_before = inner.rfind(";", 0, rel_pos)
-            semi_after = inner.find(";", rel_pos)
-            sub_s = semi_before + 1 if semi_before >= 0 else 0
-            sub_e = semi_after if semi_after >= 0 else len(inner)
-            snippets.append(inner[sub_s:sub_e])
+            # Multiple distinct accessions share the same parens; narrow to the `;`-clause holding ours.
+            semi_before = block_text.rfind(";", es + 1, acc_start)
+            semi_after = block_text.find(";", acc_end, ee - 1)
+            sub_s = semi_before + 1 if semi_before >= 0 else es + 1
+            sub_e = semi_after if semi_after >= 0 else ee - 1
+            sub_lo = bisect.bisect_left(acc_starts, sub_s)
+            sub_hi = bisect.bisect_left(acc_starts, sub_e)
+            sub_has_other = any(acc_matches[k][2] != my_norm for k in range(sub_lo, sub_hi))
+            if sub_has_other and (sub_e - sub_s) > 240:
+                # Bound very long `;`-free multi-accession lists to a local window so runtime stays O(N).
+                sub_s = max(sub_s, acc_start - 120)
+                sub_e = min(sub_e, acc_end + 120)
+            snippets.append(block_text[sub_s:sub_e])
+            scan_ranges.append((sub_s, sub_e))
     else:
-        # Not inside parens: check immediately adjacent leading attribution and trailing parenthetical/clause.
-        lead_window = block_text[max(0, acc_start - 80) : acc_start]
-        m_lead = re.search(
-            r"(?:" + _ET_AL_RE.pattern + r"|" + _TWO_AUTHOR_RE.pattern + r")[\s,;:\u2013\u2014-]*\Z",
-            lead_window,
-        )
+        # Not inside parens: capture immediately adjacent leading and trailing attributions/DOIs/PMIDs.
+        lead_start_lim = max(0, acc_start - 120)
+        lead_window = block_text[lead_start_lim:acc_start]
+        m_lead = _LEAD_ADJ_RE.search(lead_window)
         if m_lead:
-            snippets.append(m_lead.group(0))
-        trail_window = block_text[acc_end : min(len(block_text), acc_end + 120)]
-        # Trailing `(Author et al., 2024)` / `[Author et al., 2024]` directly after accession
-        m_trail_paren = re.match(r"^\s*([(\[][^)\]]{2,100}[)\]])", trail_window)
-        if m_trail_paren:
-            snippets.append(m_trail_paren.group(1))
-        else:
-            # Trailing `, Author et al., 2024` directly after accession
-            m_trail_direct = re.match(
-                r"^[\s,;:\u2013\u2014-]*(?:" + _ET_AL_RE.pattern + r"|" + _TWO_AUTHOR_RE.pattern + r")",
-                trail_window,
-            )
-            if m_trail_direct:
-                snippets.append(m_trail_direct.group(0))
+            span_s = acc_start - len(m_lead.group(0))
+            snippets.append(block_text[span_s:acc_end])
+            scan_ranges.append((span_s, acc_end))
+
+        # Check for balanced trailing `(...)` / `[...]` right after accession (preserving balanced DOI parens).
+        ws_pos = acc_end
+        n_text = len(block_text)
+        while ws_pos < n_text and block_text[ws_pos] in (" ", "\t"):
+            ws_pos += 1
+        trail_after = acc_end
+        if ws_pos in close_by_open:
+            paren_end = close_by_open[ws_pos]
+            if paren_end - ws_pos <= 240:
+                snippets.append(block_text[ws_pos:paren_end])
+                scan_ranges.append((ws_pos, paren_end))
+                trail_after = paren_end
+
+        trail_window = block_text[trail_after : min(n_text, trail_after + 160)]
+        m_trail_direct = _TRAIL_ADJ_RE.match(trail_window)
+        if m_trail_direct:
+            t_end = trail_after + m_trail_direct.end()
+            snippets.append(block_text[trail_after:t_end])
+            scan_ranges.append((trail_after, t_end))
 
     combined = " ; ".join(snippets)
     other_authors: set[str] = set()
-    for m in reg_acc_re.finditer(combined):
-        other_rec = catalog.by_accession.get(_norm_acc(m.group(1)))
-        if other_rec is not None and other_rec.citation is not None:
-            other_authors.add(_norm_author(other_rec.citation["first_author"]))
+    for rs, re_pos in scan_ranges:
+        lo = bisect.bisect_left(acc_starts, rs)
+        hi = bisect.bisect_left(acc_starts, re_pos)
+        for k in range(lo, hi):
+            other_norm = acc_matches[k][2]
+            if other_norm == my_norm:
+                continue
+            other_rec = catalog.by_accession.get(other_norm)
+            if other_rec is not None and other_rec.citation is not None:
+                other_authors.add(_norm_author(other_rec.citation["first_author"]))
     return combined, other_authors
 
 
@@ -1451,10 +1629,19 @@ def _check_markdown_text_against_catalog(
     *,
     report_label: str,
     line_offset: int = 0,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int, set[str]]:
-    """Run all 4 offline grounding rules on Markdown text.
+) -> tuple[
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    int,
+    set[str],
+    set[str],
+    bool,
+    bool,
+]:
+    """Run all 4 offline grounding rules on Markdown text in linear time.
 
-    Returns ``(contradictions, unverified, checked_items, matched_accessions)``.
+    Returns ``(contradictions, unverified, checked_items, matched_accessions,
+    matched_asset_ids, has_unresolved_reference, had_cite_marker)``.
     """
     cite_spans, prose_segments, table_rows, struct_contras = _scan_markdown_for_metadata(
         text, line_offset=line_offset, report_label=report_label
@@ -1462,14 +1649,31 @@ def _check_markdown_text_against_catalog(
     contradictions: list[dict[str, Any]] = list(struct_contras)
     unverified: list[dict[str, Any]] = []
     matched_accs: set[str] = set()
+    matched_asset_ids: set[str] = set()
+    has_unresolved_ref = False
+    had_cite_marker = bool(cite_spans or struct_contras or _RAW_CITE_HINT_RE.search(text))
     checked_items = 0
 
     # Rule 1: Explicit <!-- cite:<target> -->...<!-- /cite --> spans
     for span in cite_spans:
         checked_items += 1
-        src = catalog.by_asset_id.get(span.target) or catalog.by_accession.get(_norm_acc(span.target))
         label = f"{report_label}:L{span.line}#{span.target}"
+        src = catalog.by_asset_id.get(span.target)
+        if src is not None:
+            matched_asset_ids.add(span.target)
+        else:
+            src = catalog.by_accession.get(_norm_acc(span.target))
         if src is None:
+            # If target matches an explicit DataAsset.source_file that failed to load,
+            # record it as a matched asset_id so the caller surfaces the concrete file error.
+            if (
+                span.target in catalog.explicit_asset_to_path
+                or f"data_asset:{span.target}" in catalog.path_contradictions
+                or span.target in catalog.conflicts_by_asset_id
+            ):
+                matched_asset_ids.add(span.target)
+                continue
+            has_unresolved_ref = True
             unverified.append(
                 _issue(
                     "unverified",
@@ -1483,24 +1687,28 @@ def _check_markdown_text_against_catalog(
             )
             continue
         matched_accs.add(_norm_acc(src.accession))
-        contradictions.extend(
-            _check_snippet_against_source(
-                span.snapshot,
-                src,
-                target_label=label,
-                require_citation_present=True,
-                extra={"report": report_label, "line": span.line},
-            )
+        sc_c, sc_u = _check_snippet_against_source(
+            span.snapshot,
+            src,
+            target_label=label,
+            require_citation_present=True,
+            extra={"report": report_label, "line": span.line},
         )
+        contradictions.extend(sc_c)
+        unverified.extend(sc_u)
 
     reg_acc_re = _build_registered_accession_regex(catalog)
 
-    def _scan_unregistered_study_accessions(seg_text: str, seg_line: int) -> None:
+    def _scan_unregistered_study_accessions(
+        seg_text: str, seg_line: int, line_starts: list[int]
+    ) -> None:
+        nonlocal has_unresolved_ref
         for m_pub in _PUBLIC_STUDY_ACCESSION_RE.finditer(seg_text):
             tok = m_pub.group(1)
             ntok = _norm_acc(tok)
             if ntok not in catalog.by_accession:
-                ln_no = seg_line + seg_text.count("\n", 0, m_pub.start())
+                has_unresolved_ref = True
+                ln_no = seg_line + bisect.bisect_right(line_starts, m_pub.start()) - 1
                 unverified.append(
                     _issue(
                         "unverified",
@@ -1516,40 +1724,91 @@ def _check_markdown_text_against_catalog(
                     )
                 )
 
-    def _check_local_pairings(chunk_text: str, chunk_start_ln: int) -> None:
+    def _check_local_pairings(
+        chunk_text: str, chunk_start_ln: int, line_starts: list[int]
+    ) -> None:
         nonlocal checked_items
         if reg_acc_re is None:
             return
-        for m_acc in reg_acc_re.finditer(chunk_text):
-            rec = catalog.by_accession.get(_norm_acc(m_acc.group(1)))
+        acc_matches: list[tuple[int, int, str]] = [
+            (m.start(), m.end(), _norm_acc(m.group(1)))
+            for m in reg_acc_re.finditer(chunk_text)
+        ]
+        if not acc_matches:
+            return
+        acc_starts = [m[0] for m in acc_matches]
+        bracket_spans, close_by_open = _index_bracket_spans(chunk_text)
+        b_idx = 0
+        n_b = len(bracket_spans)
+        active_brackets: list[tuple[int, int]] = []
+        seen_enc_checks: set[tuple[int, int, str]] = set()
+
+        for a_start, a_end, a_norm in acc_matches:
+            rec = catalog.by_accession.get(a_norm)
             if rec is None:
                 continue
             matched_accs.add(_norm_acc(rec.accession))
-            ln_no = chunk_start_ln + chunk_text.count("\n", 0, m_acc.start())
+
+            # Advance O(N) bracket sweep to find innermost enclosing (...) / [...] for [a_start, a_end).
+            while b_idx < n_b and bracket_spans[b_idx][0] < a_start:
+                bs, be = bracket_spans[b_idx]
+                while active_brackets and active_brackets[-1][1] <= bs:
+                    active_brackets.pop()
+                active_brackets.append((bs, be))
+                b_idx += 1
+            while active_brackets and active_brackets[-1][1] <= a_start:
+                active_brackets.pop()
+
+            enc: tuple[int, int] | None = None
+            for k in range(len(active_brackets) - 1, -1, -1):
+                if active_brackets[k][1] >= a_end:
+                    enc = active_brackets[k]
+                    break
+
+            if enc is not None:
+                # Deduplicate repeated identical accession occurrences inside the same single-accession paren.
+                lo = bisect.bisect_left(acc_starts, enc[0] + 1)
+                hi = bisect.bisect_left(acc_starts, enc[1] - 1)
+                if not any(acc_matches[k][2] != a_norm for k in range(lo, hi)):
+                    dedup_key = (enc[0], enc[1], rec.accession)
+                    if dedup_key in seen_enc_checks:
+                        continue
+                    seen_enc_checks.add(dedup_key)
+
+            ln_no = chunk_start_ln + bisect.bisect_right(line_starts, a_start) - 1
             paired_snippet, other_authors = _extract_paired_context_for_accession(
-                chunk_text, m_acc.start(), m_acc.end(), reg_acc_re, catalog
+                chunk_text,
+                a_start,
+                a_end,
+                enc,
+                close_by_open,
+                acc_matches,
+                acc_starts,
+                catalog,
             )
             if paired_snippet.strip():
                 checked_items += 1
-                contradictions.extend(
-                    _check_snippet_against_source(
-                        paired_snippet,
-                        rec,
-                        target_label=f"{report_label}:L{ln_no}#{rec.accession}",
-                        require_citation_present=False,
-                        allow_other_registered_authors=other_authors,
-                        extra={"report": report_label, "line": ln_no},
-                    )
+                sc_c, sc_u = _check_snippet_against_source(
+                    paired_snippet,
+                    rec,
+                    target_label=f"{report_label}:L{ln_no}#{rec.accession}",
+                    require_citation_present=False,
+                    allow_other_registered_authors=other_authors,
+                    extra={"report": report_label, "line": ln_no},
                 )
+                contradictions.extend(sc_c)
+                unverified.extend(sc_u)
 
     # Rule 3 & Rule 4 on non-table prose blocks
     for _seg_start, seg_line, seg_text in prose_segments:
-        _scan_unregistered_study_accessions(seg_text, seg_line)
-        _check_local_pairings(seg_text, seg_line)
+        l_starts = _line_starts(seg_text)
+        _scan_unregistered_study_accessions(seg_text, seg_line, l_starts)
+        _check_local_pairings(seg_text, seg_line, l_starts)
 
     # Rule 3 & Rule 4 on GFM table rows (single-accession rows pair every cell in the row)
     for row_ln, row_text in table_rows:
-        _scan_unregistered_study_accessions(row_text, row_ln)
+        row_starts = [0]
+        _scan_unregistered_study_accessions(row_text, row_ln, row_starts)
         if reg_acc_re is None:
             continue
         unique_recs: dict[str, DatasetSourceRecord] = {}
@@ -1561,19 +1820,27 @@ def _check_markdown_text_against_catalog(
         if len(unique_recs) == 1:
             rec = next(iter(unique_recs.values()))
             checked_items += 1
-            contradictions.extend(
-                _check_snippet_against_source(
-                    row_text,
-                    rec,
-                    target_label=f"{report_label}:L{row_ln}#{rec.accession}",
-                    require_citation_present=False,
-                    extra={"report": report_label, "line": row_ln},
-                )
+            sc_c, sc_u = _check_snippet_against_source(
+                row_text,
+                rec,
+                target_label=f"{report_label}:L{row_ln}#{rec.accession}",
+                require_citation_present=False,
+                extra={"report": report_label, "line": row_ln},
             )
+            contradictions.extend(sc_c)
+            unverified.extend(sc_u)
         elif len(unique_recs) > 1:
-            _check_local_pairings(row_text, row_ln)
+            _check_local_pairings(row_text, row_ln, row_starts)
 
-    return contradictions, unverified, checked_items, matched_accs
+    return (
+        contradictions,
+        unverified,
+        checked_items,
+        matched_accs,
+        matched_asset_ids,
+        has_unresolved_ref,
+        had_cite_marker,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1597,7 +1864,103 @@ def _dedup_issues(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
-def verify_metadata_bindings(
+_METHOD_CLAUSE_BEFORE_ATTR_RE = re.compile(
+    r"(?:normalized|processed|filtered|aligned|integrated|clustered|corrected|scored|imputed|analyzed|mapped)"
+    r"(?:\s+\w+){0,3}\s+(?:using|via|with|by)\s+[A-Za-z0-9_.-]+\s*\(\s*\Z",
+    re.IGNORECASE,
+)
+
+
+def _check_paired_asset_text(
+    text: str,
+    catalog: _SourceCatalog,
+    reg_acc_re: re.Pattern[str] | None,
+    *,
+    target_label: str,
+    asset_id: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int, set[str]]:
+    """Run accession-paired grounding on a single DataAsset text field (description or caveat)."""
+    contras: list[dict[str, Any]] = []
+    unverified: list[dict[str, Any]] = []
+    matched_accs: set[str] = set()
+    checked = 0
+    if reg_acc_re is None or not text.strip():
+        return contras, unverified, checked, matched_accs
+
+    acc_matches: list[tuple[int, int, str]] = [
+        (m.start(), m.end(), _norm_acc(m.group(1)))
+        for m in reg_acc_re.finditer(text)
+    ]
+    if not acc_matches:
+        return contras, unverified, checked, matched_accs
+
+    acc_starts = [m[0] for m in acc_matches]
+    bracket_spans, close_by_open = _index_bracket_spans(text)
+    b_idx = 0
+    n_b = len(bracket_spans)
+    active_brackets: list[tuple[int, int]] = []
+    seen_enc: set[tuple[int, int, str]] = set()
+
+    for a_start, a_end, a_norm in acc_matches:
+        rec = catalog.by_accession.get(a_norm)
+        if rec is None:
+            continue
+        matched_accs.add(_norm_acc(rec.accession))
+        while b_idx < n_b and bracket_spans[b_idx][0] < a_start:
+            bs, be = bracket_spans[b_idx]
+            while active_brackets and active_brackets[-1][1] <= bs:
+                active_brackets.pop()
+            active_brackets.append((bs, be))
+            b_idx += 1
+        while active_brackets and active_brackets[-1][1] <= a_start:
+            active_brackets.pop()
+        enc: tuple[int, int] | None = None
+        for k in range(len(active_brackets) - 1, -1, -1):
+            if active_brackets[k][1] >= a_end:
+                enc = active_brackets[k]
+                break
+        if enc is not None:
+            lo = bisect.bisect_left(acc_starts, enc[0] + 1)
+            hi = bisect.bisect_left(acc_starts, enc[1] - 1)
+            if not any(acc_matches[k][2] != a_norm for k in range(lo, hi)):
+                key = (enc[0], enc[1], rec.accession)
+                if key in seen_enc:
+                    continue
+                seen_enc.add(key)
+
+        paired_snippet, other_authors = _extract_paired_context_for_accession(
+            text, a_start, a_end, enc, close_by_open, acc_matches, acc_starts, catalog
+        )
+        if paired_snippet.strip():
+            checked += 1
+            sc_c, sc_u = _check_snippet_against_source(
+                paired_snippet,
+                rec,
+                target_label=target_label,
+                require_citation_present=False,
+                allow_other_registered_authors=other_authors,
+                extra={"asset_id": asset_id},
+            )
+            contras.extend(sc_c)
+            unverified.extend(sc_u)
+
+    return contras, unverified, checked, matched_accs
+
+
+def _first_attribution_is_method_citation(text: str) -> bool:
+    """Return True if the earliest attribution in ``text`` is immediately introduced as a tool/method."""
+    first_pos: int | None = None
+    for pat in (_ET_AL_RE, _TWO_AUTHOR_RE):
+        m = pat.search(text)
+        if m is not None and (first_pos is None or m.start() < first_pos):
+            first_pos = m.start()
+    if first_pos is None:
+        return False
+    prefix = text[max(0, first_pos - 100) : first_pos]
+    return bool(_METHOD_CLAUSE_BEFORE_ATTR_RE.search(prefix))
+
+
+def _evaluate_claim_metadata(
     claim: Any,
     ledger: Any,
     *,
@@ -1605,96 +1968,82 @@ def verify_metadata_bindings(
     snapshot_registry: crv.SnapshotRegistry | None = None,
     root_dev_ino: tuple[int, int] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, str], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Verify dataset citation & metadata grounding for one claim (100% offline).
-
-    Silent no-op when ``claim`` has neither a Markdown report nor ``data_assets``,
-    or when the repository has no ``data/metadata/*/source.json`` files and no
-    explicit ``DataAsset.source_file`` declarations for ``claim``.
-    """
+    """Claim-scoped offline verification & evidence-file discovery shared by DAG eval and verifier."""
     if not _claim_has_metadata_scope(claim):
         return [], {}, [], []
-    explicit_sfs = _explicit_source_files_for_ledger(ledger, claim=claim)
+
+    # Load all ledger explicit source_file mappings so <!-- cite:<asset_id> --> can resolve
+    # accession-only sidecars via DataAsset.source_file, then scope hashes & issues strictly
+    # to the records actually referenced by this claim.
+    all_explicit_sfs = _explicit_source_files_for_ledger(ledger, claim=None)
     catalog = _load_source_catalog(
         repo_root,
-        explicit_source_files=explicit_sfs,
+        explicit_source_files=all_explicit_sfs,
         snapshot_registry=snapshot_registry,
         root_dev_ino=root_dev_ino,
     )
-    if not catalog.has_any_source_config:
-        return [], {}, [], []
 
-    contradictions: list[dict[str, Any]] = list(catalog.contradictions)
-    unverified: list[dict[str, Any]] = list(catalog.unverified)
+    contradictions: list[dict[str, Any]] = []
+    unverified: list[dict[str, Any]] = []
+    relevant_paths: set[str] = set()
     matched_recs: dict[str, DatasetSourceRecord] = {}
     checked_items = 0
+    has_unresolved_ref = False
+    claim_had_activity = False
+    claim_had_cite_marker = False
+    emitted_asset_ids: set[str] = set()
+    emitted_accs: set[str] = set()
 
-    # Rule 2: Ground claim's declared data_assets descriptions & caveats
-    ledger_assets = getattr(ledger, "data_assets", None) or {}
-    claim_asset_ids = list(getattr(claim, "data_assets", ()) or ())
-    reg_acc_re = _build_registered_accession_regex(catalog)
+    def _mark_record_relevant(rec: DatasetSourceRecord) -> None:
+        relevant_paths.add(rec.path)
+        matched_recs[rec.accession] = rec
+        if rec.asset_id is not None and rec.asset_id not in emitted_asset_ids:
+            emitted_asset_ids.add(rec.asset_id)
+            for sibling in catalog.records_by_asset_id.get(rec.asset_id, ()):
+                relevant_paths.add(sibling.path)
+            contradictions.extend(catalog.conflicts_by_asset_id.get(rec.asset_id, ()))
+        for acc in rec.all_accessions:
+            nacc = _norm_acc(acc)
+            if nacc not in emitted_accs:
+                emitted_accs.add(nacc)
+                for sibling in catalog.records_by_accession.get(nacc, ()):
+                    relevant_paths.add(sibling.path)
+                contradictions.extend(catalog.conflicts_by_accession.get(nacc, ()))
 
-    for aid in claim_asset_ids:
-        asset = ledger_assets.get(aid)
-        if asset is None:
-            continue
-        desc = str(getattr(asset, "description", "") or "")
-        cav = str(getattr(asset, "caveat", "") or "")
-        combined_text = "\n".join(t for t in (desc, cav) if t.strip())
+    def _mark_asset_id_relevant(aid: str) -> None:
+        if f"data_asset:{aid}" in catalog.path_contradictions:
+            contradictions.extend(catalog.path_contradictions[f"data_asset:{aid}"])
+        norm_p = catalog.explicit_asset_to_path.get(aid)
+        if norm_p is not None:
+            relevant_paths.add(norm_p)
+            contradictions.extend(catalog.path_contradictions.get(norm_p, ()))
+            unverified.extend(catalog.path_unverified.get(norm_p, ()))
+        if aid not in emitted_asset_ids:
+            emitted_asset_ids.add(aid)
+            for sibling in catalog.records_by_asset_id.get(aid, ()):
+                relevant_paths.add(sibling.path)
+            contradictions.extend(catalog.conflicts_by_asset_id.get(aid, ()))
+        rec = catalog.by_asset_id.get(aid)
+        if rec is not None:
+            _mark_record_relevant(rec)
 
-        # Determine linked source.json record(s) for this data_asset
-        linked_src: DatasetSourceRecord | None = None
-        raw_sf = getattr(asset, "source_file", None)
-        if isinstance(raw_sf, str) and raw_sf.strip():
-            norm_sf = _normalize_repo_rel_posix(raw_sf)
-            if norm_sf:
-                linked_src = catalog.by_path.get(norm_sf)
-        if linked_src is None:
-            linked_src = catalog.by_asset_id.get(aid)
-        if linked_src is None and reg_acc_re is not None and combined_text:
-            hits = [
-                catalog.by_accession[_norm_acc(m.group(1))]
-                for m in reg_acc_re.finditer(combined_text)
-                if _norm_acc(m.group(1)) in catalog.by_accession
-            ]
-            unique_hits = {r.accession: r for r in hits}
-            if len(unique_hits) == 1:
-                linked_src = next(iter(unique_hits.values()))
+    def _mark_accession_relevant(nacc: str) -> None:
+        if nacc not in emitted_accs:
+            emitted_accs.add(nacc)
+            for sibling in catalog.records_by_accession.get(nacc, ()):
+                relevant_paths.add(sibling.path)
+            contradictions.extend(catalog.conflicts_by_accession.get(nacc, ()))
+        rec = catalog.by_accession.get(nacc)
+        if rec is not None:
+            _mark_record_relevant(rec)
 
-        if linked_src is not None:
-            matched_recs[linked_src.accession] = linked_src
-            if combined_text:
-                checked_items += 1
-                contradictions.extend(
-                    _check_snippet_against_source(
-                        combined_text,
-                        linked_src,
-                        target_label=f"data_asset:{aid}",
-                        require_citation_present=False,
-                        extra={"asset_id": aid},
-                    )
-                )
-
-        # Also check for unregistered public study accessions in data_asset description/caveat.
-        if combined_text:
-            for m_pub in _PUBLIC_STUDY_ACCESSION_RE.finditer(combined_text):
-                tok = m_pub.group(1)
-                if _norm_acc(tok) not in catalog.by_accession:
-                    unverified.append(
-                        _issue(
-                            "unverified",
-                            "metadata_accession_unregistered",
-                            f"data_asset:{aid}#{tok}",
-                            (
-                                f"data_asset {aid!r} mentions study accession {tok!r}, "
-                                "which is not registered in any data/metadata/*/source.json"
-                            ),
-                            asset_id=aid,
-                            accession=tok,
-                        )
-                    )
-
-    # Rules 1, 3, 4: Ground anchored Markdown report section (or full report when unanchored)
+    # Read Markdown report text early if present so we can also detect explicit <!-- cite: -->
+    # markers even when the repo has an unsafe symlinked data/ root.
     raw_report = getattr(claim, "report", None)
+    norm_report: str | None = None
+    report_text: str | None = None
+    rep_err: str | None = None
+    rep_detail: str | None = None
     if (
         isinstance(raw_report, str)
         and raw_report.strip()
@@ -1708,91 +2057,302 @@ def verify_metadata_bindings(
                 snapshot_registry=snapshot_registry,
                 root_dev_ino=root_dev_ino,
             )
-            if rep_err == "changed":
-                contradictions.append(
-                    _issue(
-                        "contradiction",
-                        "source_changed_during_verification",
-                        norm_report,
-                        f"Markdown report {norm_report!r} changed while metadata grounding was in progress",
-                        report=norm_report,
-                        source_path=norm_report,
-                    )
-                )
-            elif rep_err in ("unsafe", "invalid"):
-                contradictions.append(
-                    _issue(
-                        "contradiction",
-                        "metadata_report_unsafe_path",
-                        norm_report,
-                        rep_detail or f"Markdown report {norm_report!r} is not a safe contained regular file",
-                        report=norm_report,
-                    )
-                )
-            elif rep_err is None and report_text is not None:
-                import claim_prose_anchors as cpa  # noqa: PLC0415
-                from claim_model import ClaimLedgerError  # noqa: PLC0415
 
-                target_text: str | None = None
+    # Silent no-op when the repository has no sidecars, no explicit source_file declarations,
+    # and no incomplete/errored discovery scan — UNLESS this claim uses <!-- cite:... -->
+    # while data/ or data/metadata/ is an unsafe symlink.
+    if not catalog.has_any_source_config:
+        if (
+            catalog.discovery_root_unsafe
+            and report_text is not None
+            and _RAW_CITE_HINT_RE.search(report_text)
+        ):
+            root_contras = _dedup_issues(list(catalog.discovery_root_unsafe))
+            binding_rec: dict[str, Any] = {
+                "source_files": [],
+                "matched_accessions": [],
+                "checked_items": 0,
+                "active_overrides": [],
+                "status": "contradiction",
+                "issues": root_contras,
+            }
+            return [binding_rec], {}, root_contras, []
+        return [], {}, [], []
+
+    # Preserve repository-level scan contradictions/unverified (e.g. root changed or scan cap >500).
+    if catalog.discovery_scan_contradictions:
+        contradictions.extend(catalog.discovery_scan_contradictions)
+        claim_had_activity = True
+    if catalog.discovery_scan_unverified:
+        unverified.extend(catalog.discovery_scan_unverified)
+        claim_had_activity = True
+
+    # Rule 2: Ground claim's declared data_assets descriptions & caveats (separately & scoped)
+    ledger_assets = getattr(ledger, "data_assets", None) or {}
+    claim_asset_ids = list(getattr(claim, "data_assets", ()) or ())
+    reg_acc_re = _build_registered_accession_regex(catalog)
+
+    for aid in claim_asset_ids:
+        asset = ledger_assets.get(aid)
+        if asset is None:
+            continue
+        desc = str(getattr(asset, "description", "") or "")
+        cav = str(getattr(asset, "caveat", "") or "")
+
+        # Determine linked source.json record for this data_asset
+        linked_src: DatasetSourceRecord | None = None
+        has_explicit_sf = isinstance(getattr(asset, "source_file", None), str) and bool(
+            str(getattr(asset, "source_file")).strip()
+        )
+        if (
+            has_explicit_sf
+            or aid in catalog.by_asset_id
+            or aid in catalog.conflicts_by_asset_id
+            or f"data_asset:{aid}" in catalog.path_contradictions
+        ):
+            _mark_asset_id_relevant(aid)
+            claim_had_activity = True
+            norm_sf = catalog.explicit_asset_to_path.get(aid)
+            if norm_sf:
+                linked_src = catalog.by_path.get(norm_sf)
+            if linked_src is None:
+                linked_src = catalog.by_asset_id.get(aid)
+
+        if linked_src is None and reg_acc_re is not None and desc.strip():
+            hits = [
+                catalog.by_accession[_norm_acc(m.group(1))]
+                for m in reg_acc_re.finditer(desc)
+                if _norm_acc(m.group(1)) in catalog.by_accession
+            ]
+            unique_hits = {r.accession: r for r in hits}
+            if len(unique_hits) == 1:
+                linked_src = next(iter(unique_hits.values()))
+                _mark_record_relevant(linked_src)
+                claim_had_activity = True
+
+        # Ground description (scoped so method citations like Harmony are never misattributed)
+        if desc.strip():
+            if _RAW_CITE_HINT_RE.search(desc):
+                claim_had_activity = True
+                claim_had_cite_marker = True
+                dc, du, dchk, daccs, daids, dunres, _ = _check_markdown_text_against_catalog(
+                    desc, catalog, report_label=f"data_asset:{aid}"
+                )
+                contradictions.extend(dc)
+                unverified.extend(du)
+                checked_items += dchk
+                if dunres:
+                    has_unresolved_ref = True
+                for nacc in daccs:
+                    _mark_accession_relevant(nacc)
+                for maid in daids:
+                    _mark_asset_id_relevant(maid)
+            elif reg_acc_re is not None and reg_acc_re.search(desc):
+                claim_had_activity = True
+                dc, du, dchk, daccs = _check_paired_asset_text(
+                    desc, catalog, reg_acc_re, target_label=f"data_asset:{aid}", asset_id=aid
+                )
+                contradictions.extend(dc)
+                unverified.extend(du)
+                checked_items += dchk
+                for nacc in daccs:
+                    _mark_accession_relevant(nacc)
+            elif linked_src is not None:
+                # Linked by source_file or asset_id without repeating the accession in description.
+                # Check first attribution only (skipping explicit tool/method clauses) plus DOI/PMID.
+                claim_had_activity = True
+                if not _first_attribution_is_method_citation(desc):
+                    checked_items += 1
+                    sc_c, sc_u = _check_snippet_against_source(
+                        desc,
+                        linked_src,
+                        target_label=f"data_asset:{aid}",
+                        require_citation_present=False,
+                        first_attribution_only=True,
+                        extra={"asset_id": aid},
+                    )
+                    contradictions.extend(sc_c)
+                    unverified.extend(sc_u)
+
+        # Ground caveat separately: only check explicit <!-- cite: --> or accession-paired mentions,
+        # never misattributing method/QC citations (e.g. SoupX) in caveats as dataset authors.
+        if cav.strip():
+            if _RAW_CITE_HINT_RE.search(cav):
+                claim_had_activity = True
+                claim_had_cite_marker = True
+                cc, cu, cchk, caccs, caids, cunres, _ = _check_markdown_text_against_catalog(
+                    cav, catalog, report_label=f"data_asset:{aid}.caveat"
+                )
+                contradictions.extend(cc)
+                unverified.extend(cu)
+                checked_items += cchk
+                if cunres:
+                    has_unresolved_ref = True
+                for nacc in caccs:
+                    _mark_accession_relevant(nacc)
+                for maid in caids:
+                    _mark_asset_id_relevant(maid)
+            elif reg_acc_re is not None and reg_acc_re.search(cav):
+                claim_had_activity = True
+                cc, cu, cchk, caccs = _check_paired_asset_text(
+                    cav, catalog, reg_acc_re, target_label=f"data_asset:{aid}.caveat", asset_id=aid
+                )
+                contradictions.extend(cc)
+                unverified.extend(cu)
+                checked_items += cchk
+                for nacc in caccs:
+                    _mark_accession_relevant(nacc)
+
+        # Check unregistered public study accessions in description and caveat separately.
+        for field_text, field_label in ((desc, f"data_asset:{aid}"), (cav, f"data_asset:{aid}.caveat")):
+            if not field_text.strip():
+                continue
+            for m_pub in _PUBLIC_STUDY_ACCESSION_RE.finditer(field_text):
+                tok = m_pub.group(1)
+                if _norm_acc(tok) not in catalog.by_accession:
+                    claim_had_activity = True
+                    has_unresolved_ref = True
+                    unverified.append(
+                        _issue(
+                            "unverified",
+                            "metadata_accession_unregistered",
+                            f"{field_label}#{tok}",
+                            (
+                                f"data_asset {aid!r} mentions study accession {tok!r}, "
+                                "which is not registered in any data/metadata/*/source.json"
+                            ),
+                            asset_id=aid,
+                            accession=tok,
+                        )
+                    )
+
+    # Rules 1, 3, 4: Ground anchored Markdown report section (or full report when unanchored)
+    if norm_report:
+        if rep_err == "changed":
+            claim_had_activity = True
+            contradictions.append(
+                _issue(
+                    "contradiction",
+                    "source_changed_during_verification",
+                    norm_report,
+                    f"Markdown report {norm_report!r} changed while metadata grounding was in progress",
+                    report=norm_report,
+                    source_path=norm_report,
+                )
+            )
+        elif rep_err in ("unsafe", "invalid"):
+            claim_had_activity = True
+            contradictions.append(
+                _issue(
+                    "contradiction",
+                    "metadata_report_unsafe_path",
+                    norm_report,
+                    rep_detail or f"Markdown report {norm_report!r} is not a safe contained regular file",
+                    report=norm_report,
+                )
+            )
+        elif rep_err is None and report_text is not None:
+            import claim_prose_anchors as cpa  # noqa: PLC0415
+            from claim_model import ClaimLedgerError  # noqa: PLC0415
+
+            target_text: str | None = None
+            line_offset = 0
+            try:
+                sec_text, anchor_method, start_line_1based, has_any_claim_anchor = (
+                    cpa.extract_claim_section_from_text(report_text, claim)
+                )
+            except ClaimLedgerError as exc:
+                if _RAW_CITE_HINT_RE.search(report_text) or _PUBLIC_STUDY_ACCESSION_RE.search(report_text):
+                    claim_had_activity = True
+                    contradictions.append(
+                        _issue(
+                            "contradiction",
+                            "metadata_md_unclosed_fence",
+                            norm_report,
+                            f"{norm_report}: {exc}",
+                            report=norm_report,
+                        )
+                    )
+                sec_text = None
+                anchor_method = None
+                start_line_1based = None
+                has_any_claim_anchor = True
+
+            if sec_text is not None:
+                target_text = sec_text
+                line_offset = (start_line_1based - 1) if start_line_1based is not None else 0
+            elif isinstance(anchor_method, str) and anchor_method.startswith("ambiguous_"):
+                if _RAW_CITE_HINT_RE.search(report_text) or _PUBLIC_STUDY_ACCESSION_RE.search(report_text):
+                    claim_had_activity = True
+                    unverified.append(
+                        _issue(
+                            "unverified",
+                            "metadata_md_ambiguous_anchor",
+                            norm_report,
+                            (
+                                f"{norm_report}: cannot scope metadata/citation grounding for claim "
+                                f"{getattr(claim, 'id', '?')!r} ({anchor_method})"
+                            ),
+                            report=norm_report,
+                        )
+                    )
+            elif not has_any_claim_anchor:
+                target_text = report_text
                 line_offset = 0
-                try:
-                    sec_text, anchor_method, start_line_1based, has_any_claim_anchor = (
-                        cpa.extract_claim_section_from_text(report_text, claim)
-                    )
-                except ClaimLedgerError as exc:
-                    if _RAW_CITE_HINT_RE.search(report_text) or _PUBLIC_STUDY_ACCESSION_RE.search(report_text):
-                        contradictions.append(
-                            _issue(
-                                "contradiction",
-                                "metadata_md_unclosed_fence",
-                                norm_report,
-                                f"{norm_report}: {exc}",
-                                report=norm_report,
-                            )
-                        )
-                    sec_text = None
-                    anchor_method = None
-                    start_line_1based = None
-                    has_any_claim_anchor = True
 
-                if sec_text is not None:
-                    target_text = sec_text
-                    line_offset = (start_line_1based - 1) if start_line_1based is not None else 0
-                elif isinstance(anchor_method, str) and anchor_method.startswith("ambiguous_"):
-                    if _RAW_CITE_HINT_RE.search(report_text) or _PUBLIC_STUDY_ACCESSION_RE.search(report_text):
-                        unverified.append(
-                            _issue(
-                                "unverified",
-                                "metadata_md_ambiguous_anchor",
-                                norm_report,
-                                (
-                                    f"{norm_report}: cannot scope metadata/citation grounding for claim "
-                                    f"{getattr(claim, 'id', '?')!r} ({anchor_method})"
-                                ),
-                                report=norm_report,
-                            )
-                        )
-                elif not has_any_claim_anchor:
-                    target_text = report_text
-                    line_offset = 0
+            if target_text is not None:
+                (
+                    r_c,
+                    r_u,
+                    r_checked,
+                    r_accs,
+                    r_aids,
+                    r_unres,
+                    r_had_cite,
+                ) = _check_markdown_text_against_catalog(
+                    target_text,
+                    catalog,
+                    report_label=norm_report,
+                    line_offset=line_offset,
+                )
+                if r_c or r_u or r_checked or r_accs or r_aids or r_unres or r_had_cite:
+                    claim_had_activity = True
+                if r_unres:
+                    has_unresolved_ref = True
+                if r_had_cite:
+                    claim_had_cite_marker = True
+                contradictions.extend(r_c)
+                unverified.extend(r_u)
+                checked_items += r_checked
+                for nacc in r_accs:
+                    _mark_accession_relevant(nacc)
+                for maid in r_aids:
+                    _mark_asset_id_relevant(maid)
 
-                if target_text is not None:
-                    r_c, r_u, r_checked, r_accs = _check_markdown_text_against_catalog(
-                        target_text,
-                        catalog,
-                        report_label=norm_report,
-                        line_offset=line_offset,
-                    )
-                    contradictions.extend(r_c)
-                    unverified.extend(r_u)
-                    checked_items += r_checked
-                    for nacc in r_accs:
-                        rec = catalog.by_accession.get(nacc)
-                        if rec is not None:
-                            matched_recs[rec.accession] = rec
+    # If this claim had an unresolved dataset reference (unknown cite target or unregistered
+    # accession), any broken/unsafe scanned sidecar under data/metadata/*/source.json could
+    # have defined that dataset, so surface those failures and hash them into this claim.
+    if has_unresolved_ref and catalog.broken_scanned_paths:
+        claim_had_activity = True
+        for bpath in catalog.broken_scanned_paths:
+            relevant_paths.add(bpath)
+            contradictions.extend(catalog.path_contradictions.get(bpath, ()))
+            unverified.extend(catalog.path_unverified.get(bpath, ()))
+
+    if catalog.discovery_root_unsafe and claim_had_cite_marker:
+        claim_had_activity = True
+        contradictions.extend(catalog.discovery_root_unsafe)
 
     contradictions = _dedup_issues(contradictions)
     unverified = _dedup_issues(unverified)
+    relevant_file_hashes = {
+        p: catalog.file_hashes[p]
+        for p in sorted(relevant_paths)
+        if p in catalog.file_hashes
+    }
+
+    if not claim_had_activity and not relevant_file_hashes and not contradictions and not unverified:
+        return [], {}, [], []
 
     active_overrides: list[dict[str, Any]] = []
     for acc in sorted(matched_recs):
@@ -1807,14 +2367,37 @@ def verify_metadata_bindings(
 
     b_status = "contradiction" if contradictions else ("unverified" if unverified else "verified")
     binding_rec: dict[str, Any] = {
-        "source_files": sorted(catalog.file_hashes.keys()),
+        "source_files": sorted(relevant_file_hashes.keys()),
         "matched_accessions": sorted(matched_recs.keys()),
         "checked_items": checked_items,
         "active_overrides": active_overrides,
         "status": b_status,
         "issues": contradictions + unverified,
     }
-    return [binding_rec], catalog.file_hashes, contradictions, unverified
+    return [binding_rec], relevant_file_hashes, contradictions, unverified
+
+
+def verify_metadata_bindings(
+    claim: Any,
+    ledger: Any,
+    *,
+    repo_root: Path,
+    snapshot_registry: crv.SnapshotRegistry | None = None,
+    root_dev_ino: tuple[int, int] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, str], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Verify dataset citation & metadata grounding for one claim (100% offline).
+
+    Silent no-op when ``claim`` has neither a Markdown report nor ``data_assets``,
+    when the repository has no ``source.json`` sidecars or explicit ``source_file``
+    declarations, or when ``claim`` does not reference any dataset sidecars.
+    """
+    return _evaluate_claim_metadata(
+        claim,
+        ledger,
+        repo_root=repo_root,
+        snapshot_registry=snapshot_registry,
+        root_dev_ino=root_dev_ino,
+    )
 
 
 def collect_active_metadata_overrides(
@@ -1882,14 +2465,28 @@ def collect_active_metadata_overrides(
 # ---------------------------------------------------------------------------
 
 
-def parse_geo_soft_quick(soft_text: str) -> dict[str, Any]:
-    """Parse GEO quick SOFT text for PubMed ID, BioProject secondary accession, and title."""
+def parse_geo_soft_quick(
+    soft_text: str,
+    *,
+    expected_accession: str | None = None,
+) -> dict[str, Any]:
+    """Parse GEO quick SOFT text for Series ID, PubMed ID, BioProject secondary accession, and title.
+
+    Requires an explicit ``^SERIES = <accession>`` header (and matching
+    ``expected_accession`` when provided) so HTTP-200 error pages or mismatched
+    responses can never be recorded as verified GEO resolution.
+    """
+    series_ids: list[str] = []
     pmids: list[str] = []
     secondary: list[str] = []
     title: str | None = None
     for raw_line in soft_text.splitlines():
         line = raw_line.strip()
-        if line.startswith("!Series_title = ") and title is None:
+        if line.startswith("^SERIES = "):
+            val = line[len("^SERIES = ") :].strip()
+            if val and val not in series_ids:
+                series_ids.append(val)
+        elif line.startswith("!Series_title = ") and title is None:
             val = line[len("!Series_title = ") :].strip()
             if val:
                 title = val
@@ -1902,7 +2499,19 @@ def parse_geo_soft_quick(soft_text: str) -> dict[str, Any]:
                 tok = m.group(1)
                 if tok not in secondary:
                     secondary.append(tok)
+
+    if not series_ids:
+        raise ValueError("GEO SOFT response does not contain a '^SERIES = <accession>' header")
+    if len(series_ids) > 1:
+        raise ValueError(f"GEO SOFT response returned multiple series headers: {series_ids!r}")
+    series_acc = series_ids[0]
+    if expected_accession is not None and _norm_acc(series_acc) != _norm_acc(expected_accession):
+        raise ValueError(
+            f"GEO SOFT returned series {series_acc!r}, expected {expected_accession!r}"
+        )
+
     return {
+        "series_accession": series_acc,
         "title": title,
         "pmids": pmids,
         "secondary_accessions": secondary,
@@ -2053,15 +2662,22 @@ def fetch_dataset_source(
             "https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?"
             + urllib.parse.urlencode({"acc": acc.upper(), "targ": "self", "form": "text", "view": "quick"})
         )
-        soft_info = parse_geo_soft_quick(getter(geo_url))
+        soft_info = parse_geo_soft_quick(getter(geo_url), expected_accession=acc.upper())
         via_parts.append("geo_soft")
         for sec in soft_info["secondary_accessions"]:
             if _norm_acc(sec) != _norm_acc(acc) and sec not in secondary:
                 secondary.append(sec)
-        if resolved_pmid is None and soft_info["pmids"]:
-            resolved_pmid = soft_info["pmids"][0]
+        if soft_info["pmids"]:
+            if resolved_pmid is None:
+                resolved_pmid = soft_info["pmids"][0]
+            elif resolved_pmid not in soft_info["pmids"]:
+                raise ValueError(
+                    f"Conflicting identifiers: GEO {acc} lists PMID(s) {soft_info['pmids']!r}, "
+                    f"which disagree with requested PMID {resolved_pmid!r}"
+                )
 
     cit_merged: dict[str, Any] = {}
+    pm_cit: dict[str, Any] | None = None
     if resolved_pmid is not None:
         pm_url = (
             "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?"
@@ -2069,16 +2685,45 @@ def fetch_dataset_source(
         )
         pm_doc = json.loads(getter(pm_url))
         pm_cit = parse_pubmed_esummary(pm_doc, resolved_pmid)
+        pm_doi = pm_cit.get("doi")
+        if resolved_doi is not None and pm_doi is not None:
+            if _norm_doi(pm_doi) != _norm_doi(resolved_doi):
+                raise ValueError(
+                    f"Conflicting identifiers: PMID {resolved_pmid!r} resolves to DOI {pm_doi!r}, "
+                    f"which disagrees with requested DOI {resolved_doi!r}"
+                )
         cit_merged.update(pm_cit)
         via_parts.append("pubmed")
-        if resolved_doi is None and pm_cit.get("doi"):
-            resolved_doi = pm_cit["doi"]
+        if resolved_doi is None and pm_doi:
+            resolved_doi = pm_doi
 
     if resolved_doi is not None:
         cr_url = "https://api.crossref.org/works/" + urllib.parse.quote(resolved_doi, safe="")
         cr_doc = json.loads(getter(cr_url))
         cr_cit = parse_crossref_work(cr_doc)
-        # Crossref gives structured family names and authoritative DOI/year; keep PubMed PMID if present.
+        cr_doi = cr_cit.get("doi")
+        if cr_doi is not None and _norm_doi(cr_doi) != _norm_doi(resolved_doi):
+            raise ValueError(
+                f"Conflicting identifiers: Crossref returned DOI {cr_doi!r} "
+                f"for requested DOI {resolved_doi!r}"
+            )
+        if pm_cit is not None and pm_cit.get("doi") is None:
+            # When PubMed omitted a DOI, cross-check bibliographic agreement before combining PMID + Crossref.
+            pm_auth = pm_cit.get("first_author")
+            cr_auth = cr_cit.get("first_author")
+            if pm_auth and cr_auth and _norm_author(pm_auth) != _norm_author(cr_auth):
+                raise ValueError(
+                    f"Conflicting PubMed and Crossref records: PMID {resolved_pmid!r} has "
+                    f"first_author {pm_auth!r}, while DOI {resolved_doi!r} has {cr_auth!r}"
+                )
+            pm_yr = pm_cit.get("year")
+            cr_yr = cr_cit.get("year")
+            if isinstance(pm_yr, int) and isinstance(cr_yr, int) and abs(pm_yr - cr_yr) > 1:
+                raise ValueError(
+                    f"Conflicting PubMed and Crossref records: PMID {resolved_pmid!r} has "
+                    f"year {pm_yr}, while DOI {resolved_doi!r} has {cr_yr}"
+                )
+        # Crossref gives structured family names and authoritative DOI/year; keep verified PubMed PMID.
         cit_merged.update(cr_cit)
         if resolved_pmid is not None:
             cit_merged["pmid"] = resolved_pmid
@@ -2109,11 +2754,111 @@ def fetch_dataset_source(
 # ---------------------------------------------------------------------------
 
 
+def _ensure_contained_parent_dirs(target: Path, root: Path) -> None:
+    """Validate existing ancestors under ``root`` without following symlinks, creating missing parents."""
+    mycelium_locks._real_directory(root)
+    try:
+        relative = target.relative_to(root)
+    except ValueError as exc:
+        raise mycelium_locks.LockError(f"target escapes coordination root: {target}") from exc
+    if not relative.parts:
+        raise mycelium_locks.LockError(f"target equals coordination root: {target}")
+    current = root
+    for part in relative.parts[:-1]:
+        current = current / part
+        try:
+            st = current.lstat()
+        except FileNotFoundError:
+            try:
+                current.mkdir(mode=0o755)
+            except FileExistsError:
+                pass
+            mycelium_locks._real_directory(current)
+            continue
+        if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+            raise mycelium_locks.LockError(f"unsafe non-directory path: {current}")
+
+
+def write_dataset_source_preserving_overrides(
+    doc: dict[str, Any],
+    target: Path,
+    repo_root: Path,
+    *,
+    explicit_asset_id: str | None = None,
+) -> dict[str, Any]:
+    """Safely create parent dirs and atomically write ``source.json``, preserving authored fields.
+
+    If ``target`` already exists, validates it under the durable lock, refuses to overwrite
+    corrupted files or records belonging to a different accession, and preserves authored
+    ``metadata_overrides``, existing ``asset_id`` (unless overridden via ``explicit_asset_id``),
+    and manually added ``secondary_accessions``.
+    """
+    root_abs = Path(os.path.abspath(repo_root))
+    target_abs = Path(os.path.abspath(target))
+    _ensure_contained_parent_dirs(target_abs, root_abs)
+    mycelium_locks.preflight_target(target_abs, root=root_abs)
+    rel_posix = target_abs.relative_to(root_abs).as_posix()
+
+    with mycelium_locks.durable_path_lock(target_abs, root=root_abs):
+        mycelium_locks.preflight_target(target_abs, root=root_abs)
+        merged = dict(doc)
+        existing_text, _sha, _ident, _parts, err_k, err_d = cmr.read_contained_utf8(
+            rel_posix, root_abs, max_bytes=_MAX_SOURCE_JSON_BYTES
+        )
+        if err_k == "missing":
+            pass
+        elif err_k is not None or existing_text is None:
+            raise ValueError(
+                f"refusing to overwrite unreadable or unsafe existing file {rel_posix!r}: {err_d or err_k}"
+            )
+        else:
+            try:
+                existing_doc = crv.load_json_strict_keys(existing_text)
+            except (ValueError, RecursionError) as exc:
+                raise ValueError(
+                    f"refusing to overwrite malformed JSON in existing {rel_posix!r}: {exc}"
+                ) from exc
+            existing_rec, val_err = validate_dataset_source_doc(existing_doc, rel_posix)
+            if val_err is not None or existing_rec is None:
+                raise ValueError(
+                    f"refusing to overwrite invalid existing {rel_posix!r}: {val_err}"
+                )
+            if _norm_acc(existing_rec.accession) != _norm_acc(str(merged.get("accession", ""))):
+                raise ValueError(
+                    f"refusing to overwrite {rel_posix!r}: existing accession {existing_rec.accession!r} "
+                    f"differs from fetched accession {merged.get('accession')!r}"
+                )
+            # Preserve authored metadata_overrides (never wipe documented sample-label corrections).
+            if existing_rec.metadata_overrides:
+                merged["metadata_overrides"] = [dict(ov) for ov in existing_rec.metadata_overrides]
+            # Preserve existing asset_id when the caller did not supply --asset-id.
+            if not explicit_asset_id and existing_rec.asset_id and "asset_id" not in merged:
+                merged["asset_id"] = existing_rec.asset_id
+            # Merge secondary_accessions without losing manually documented aliases.
+            if existing_rec.secondary_accessions:
+                combined_sec: list[str] = list(merged.get("secondary_accessions") or ())
+                seen_sec = {_norm_acc(str(merged["accession"]))} | {_norm_acc(s) for s in combined_sec}
+                for s in existing_rec.secondary_accessions:
+                    ns = _norm_acc(s)
+                    if ns not in seen_sec:
+                        seen_sec.add(ns)
+                        combined_sec.append(s)
+                if combined_sec:
+                    merged["secondary_accessions"] = combined_sec
+
+        _rec, merged_err = validate_dataset_source_doc(merged, rel_posix)
+        if merged_err is not None:
+            raise ValueError(merged_err)
+        rendered = json.dumps(merged, indent=2, allow_nan=False) + "\n"
+        mycelium_locks.atomic_write_text(target_abs, rendered, root=root_abs)
+        return merged
+
+
 def _cmd_validate(args: argparse.Namespace) -> int:
     repo_root = Path(os.path.abspath(args.repo)) if args.repo else Path.cwd().resolve()
     explicit: list[tuple[str, str]] = []
     if args.file:
-        for raw_f in args.file:
+        for idx, raw_f in enumerate(args.file):
             p = Path(raw_f)
             if p.is_absolute():
                 try:
@@ -2123,7 +2868,7 @@ def _cmd_validate(args: argparse.Namespace) -> int:
                     return 2
             else:
                 rel = raw_f
-            explicit.append(("cli", rel))
+            explicit.append((f"cli:{idx}", rel))
     catalog = _load_source_catalog(repo_root, explicit_source_files=explicit)
     payload = {
         "valid": not catalog.contradictions and not catalog.unverified,
@@ -2151,7 +2896,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
     unverified = list(catalog.unverified)
     checked_files: list[str] = []
 
-    if catalog.has_any_source_config:
+    if catalog.has_any_source_config or catalog.discovery_root_unsafe:
         for raw_md in args.markdown or ():
             p = Path(raw_md)
             if p.is_absolute():
@@ -2170,12 +2915,19 @@ def _cmd_check(args: argparse.Namespace) -> int:
             if err_k is not None or text is None:
                 print(f"dataset_source_check: cannot read {norm}: {err_d or err_k}", file=sys.stderr)
                 return 2
+            if not catalog.has_any_source_config:
+                if catalog.discovery_root_unsafe and _RAW_CITE_HINT_RE.search(text):
+                    checked_files.append(norm)
+                    contradictions.extend(catalog.discovery_root_unsafe)
+                continue
             checked_files.append(norm)
-            r_c, r_u, _cnt, _accs = _check_markdown_text_against_catalog(
+            r_c, r_u, _cnt, _accs, _aids, _unres, r_had_cite = _check_markdown_text_against_catalog(
                 text, catalog, report_label=norm
             )
             contradictions.extend(r_c)
             unverified.extend(r_u)
+            if r_had_cite and catalog.discovery_root_unsafe:
+                contradictions.extend(catalog.discovery_root_unsafe)
 
     contradictions = _dedup_issues(contradictions)
     unverified = _dedup_issues(unverified)
@@ -2211,24 +2963,24 @@ def _cmd_fetch(args: argparse.Namespace) -> int:
         print(f"dataset_source_check fetch failed: {exc}", file=sys.stderr)
         return 1
 
-    rendered = json.dumps(doc, indent=2, allow_nan=False) + "\n"
     if args.write:
         repo_root = Path(os.path.abspath(args.repo)) if args.repo else Path.cwd().resolve()
         target = Path(args.write)
         if not target.is_absolute():
             target = repo_root / target
-        target = Path(os.path.abspath(target))
         try:
-            mycelium_locks.preflight_target(target, root=repo_root)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with mycelium_locks.durable_path_lock(target, root=repo_root):
-                mycelium_locks.atomic_write_text(target, rendered, root=repo_root)
+            write_dataset_source_preserving_overrides(
+                doc,
+                target,
+                repo_root,
+                explicit_asset_id=args.asset_id,
+            )
         except (mycelium_locks.LockError, OSError, ValueError) as exc:
             print(f"dataset_source_check: failed to write {target}: {exc}", file=sys.stderr)
             return 2
-        print(f"wrote {target}")
+        print(f"wrote {Path(os.path.abspath(target))}")
         return 0
-    print(rendered, end="")
+    print(json.dumps(doc, indent=2, allow_nan=False))
     return 0
 
 

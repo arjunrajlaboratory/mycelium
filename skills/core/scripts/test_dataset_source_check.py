@@ -289,15 +289,24 @@ def test_symlinked_and_conflicting_source_json_fail_closed(tmp_path: Path) -> No
     p.symlink_to(outside)
 
     rep = repo / "analysis" / "demo" / "REPORT.md"
-    rep.write_text("<!-- claim:C1 -->\nText.\n", encoding="utf-8")
+    rep.write_text(
+        "<!-- claim:C1 -->\nDataset GSE223003 (Zheng et al., 2024).\n\n"
+        "<!-- claim:C2 -->\nSynthetic benchmark with no dataset references.\n",
+        encoding="utf-8",
+    )
     ledger = cm.ClaimLedger(
         analysis="demo",
-        claims=[cm.Claim(id="C1", title="Sym", analysis="demo", report="analysis/demo/REPORT.md")],
+        claims=[
+            cm.Claim(id="C1", title="Sym", analysis="demo", report="analysis/demo/REPORT.md"),
+            cm.Claim(id="C2", title="Unrelated", analysis="demo", report="analysis/demo/REPORT.md"),
+        ],
         verification={"provenance": "no-contradictions"},
     )
-    sym_res = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")["claims"]["C1"]
-    assert sym_res["status"] == "contradiction"
-    assert sym_res["contradictions"][0]["code"] == "metadata_source_unsafe_path"
+    sym_out = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")["claims"]
+    assert sym_out["C1"]["status"] == "contradiction"
+    assert any(c["code"] == "metadata_source_unsafe_path" for c in sym_out["C1"]["contradictions"])
+    # Claim without dataset references stays isolated.
+    assert sym_out["C2"]["status"] == "not_applicable"
 
     # Replace symlink with two conflicting physical source.json files for GSE223003
     p.unlink()
@@ -310,9 +319,10 @@ def test_symlinked_and_conflicting_source_json_fail_closed(tmp_path: Path) -> No
             citation={"first_author": "Dai", "year": 2024},
         ),
     )
-    conf = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")["claims"]["C1"]
-    assert conf["status"] == "contradiction"
-    assert any(c["code"] == "metadata_source_conflict" for c in conf["contradictions"])
+    conf_out = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")["claims"]
+    assert conf_out["C1"]["status"] == "contradiction"
+    assert any(c["code"] == "metadata_source_conflict" for c in conf_out["C1"]["contradictions"])
+    assert conf_out["C2"]["status"] == "not_applicable"
 
 
 def test_plan_review_surfaces_active_metadata_overrides_and_strict_clearance_roundtrip(tmp_path: Path) -> None:
@@ -468,3 +478,430 @@ def test_bibliographic_parsers_and_fetch_pipeline_offline(tmp_path: Path) -> Non
     )
     assert c_bad.returncode == 1
     assert json.loads(c_bad.stdout)["contradictions"][0]["code"] == "metadata_citation_author_mismatch"
+
+
+# ---------------------------------------------------------------------------
+# 5. Regression tests for Codex CLI review findings (P1 & P2)
+# ---------------------------------------------------------------------------
+
+
+def test_accession_only_sidecar_does_not_certify_bibliographic_citations(tmp_path: Path) -> None:
+    """P1: A sidecar omitting `citation` may still carry overrides, but cannot verify citations."""
+    repo = _make_repo(tmp_path)
+    _write_source(
+        repo,
+        "resistrace",
+        {
+            "schema": "mycelium.dataset_source.v1",
+            "accession": "GSE223003",
+            "metadata_overrides": [
+                {
+                    "scope": "NK cell label",
+                    "upstream_label": "NK",
+                    "verified_label": "Kuramochi",
+                    "evidence": "marker check",
+                }
+            ],
+        },
+    )
+    rep = repo / "analysis" / "demo" / "REPORT.md"
+    rep.write_text(
+        "<!-- claim:C1 -->\n"
+        "Explicit <!-- cite:GSE223003 -->Wrong et al., 1992<!-- /cite -->.\n\n"
+        "<!-- claim:C2 -->\n"
+        "Paired GSE223003 (Wrong et al., 1992).\n\n"
+        "<!-- claim:C3 -->\n"
+        "Plain reference to GSE223003 without bibliographic attribution.\n",
+        encoding="utf-8",
+    )
+    ledger = cm.ClaimLedger(
+        analysis="demo",
+        claims=[
+            cm.Claim(id="C1", title="Cite without canonical citation", analysis="demo", report="analysis/demo/REPORT.md"),
+            cm.Claim(id="C2", title="Paired without canonical citation", analysis="demo", report="analysis/demo/REPORT.md"),
+            cm.Claim(id="C3", title="Accession-only metadata override", analysis="demo", report="analysis/demo/REPORT.md"),
+        ],
+        verification={"provenance": "strict"},
+    )
+    out = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")["claims"]
+    assert out["C1"]["status"] == "unverified"
+    assert any(u["code"] == "metadata_citation_unverified_source" for u in out["C1"]["unverified"])
+    assert out["C2"]["status"] == "unverified"
+    assert any(u["code"] == "metadata_citation_unverified_source" for u in out["C2"]["unverified"])
+    assert out["C3"]["status"] == "verified"
+    assert out["C3"]["metadata_bindings"][0]["active_overrides"]
+
+
+def test_fetch_rejects_mismatched_geo_series_and_conflicting_pubmed_crossref(tmp_path: Path) -> None:
+    """P1/P2: Require matching GEO ^SERIES and refuse conflicting GEO/PubMed/Crossref IDs."""
+    # P2: HTTP-200 error page or mismatched ^SERIES must fail
+    with pytest.raises(ValueError, match="\\^SERIES"):
+        dsc.parse_geo_soft_quick("<html>Not found</html>", expected_accession="GSE223003")
+    with pytest.raises(ValueError, match="expected 'GSE223003'"):
+        dsc.parse_geo_soft_quick("^SERIES = GSE999999\n", expected_accession="GSE223003")
+
+    soft_ok = "^SERIES = GSE223003\n!Series_pubmed_id = 38383482\n"
+    pm_with_doi = json.dumps({
+        "result": {
+            "38383482": {
+                "authors": [{"name": "Zheng Y"}],
+                "pubdate": "2024 Feb 21",
+                "articleids": [{"idtype": "doi", "value": "10.1038/s41467-024-45824-9"}],
+            }
+        }
+    })
+    pm_no_doi = json.dumps({
+        "result": {
+            "38383482": {
+                "authors": [{"name": "Zheng Y"}],
+                "pubdate": "2024 Feb 21",
+                "articleids": [],
+            }
+        }
+    })
+    cr_other = json.dumps({
+        "message": {
+            "author": [{"family": "Smith"}],
+            "issued": {"date-parts": [[2019]]},
+            "DOI": "10.1111/other.paper",
+        }
+    })
+    cr_wrong_returned_doi = json.dumps({
+        "message": {
+            "author": [{"family": "Zheng"}],
+            "issued": {"date-parts": [[2024]]},
+            "DOI": "10.1038/different-doi",
+        }
+    })
+
+    # Explicit --doi conflicts with PubMed DOI
+    with pytest.raises(ValueError, match="Conflicting identifiers"):
+        dsc.fetch_dataset_source(
+            accession="GSE223003",
+            doi="10.1111/other.paper",
+            http_get_fn=lambda u: soft_ok if "geo/query" in u else (pm_with_doi if "esummary" in u else cr_other),
+        )
+
+    # Explicit --pmid conflicts with GEO !Series_pubmed_id
+    with pytest.raises(ValueError, match="Conflicting identifiers"):
+        dsc.fetch_dataset_source(
+            accession="GSE223003",
+            pmid="99999999",
+            http_get_fn=lambda u: soft_ok if "geo/query" in u else pm_with_doi,
+        )
+
+    # PubMed without DOI + Crossref for different paper (author/year conflict)
+    with pytest.raises(ValueError, match="Conflicting PubMed and Crossref"):
+        dsc.fetch_dataset_source(
+            accession="GSE223003",
+            pmid="38383482",
+            doi="10.1111/other.paper",
+            http_get_fn=lambda u: soft_ok if "geo/query" in u else (pm_no_doi if "esummary" in u else cr_other),
+        )
+
+    # Crossref returning a different DOI than requested
+    with pytest.raises(ValueError, match="Crossref returned DOI"):
+        dsc.fetch_dataset_source(
+            accession="GSE223003",
+            http_get_fn=lambda u: soft_ok if "geo/query" in u else (pm_with_doi if "esummary" in u else cr_wrong_returned_doi),
+        )
+
+
+def test_fetch_write_creates_missing_dirs_and_preserves_authored_overrides(tmp_path: Path) -> None:
+    """P1/P2: Creating new data/metadata/<dataset>/ works and refreshing preserves metadata_overrides."""
+    repo = _make_repo(tmp_path)
+    target = repo / "data" / "metadata" / "new_study" / "source.json"
+    assert not target.parent.exists()
+
+    initial = _resistrace_source()
+    initial["secondary_accessions"] = ["PRJNA926387", "SRP418000"]
+    dsc.write_dataset_source_preserving_overrides(initial, target, repo, explicit_asset_id=initial["asset_id"])
+    assert target.is_file()
+
+    # Refresh with fresh fetch payload having empty metadata_overrides and no explicit asset_id
+    refreshed_payload = {
+        "schema": "mycelium.dataset_source.v1",
+        "accession": "GSE223003",
+        "secondary_accessions": ["PRJNA926387"],
+        "citation": {"first_author": "Zheng", "year": 2024, "journal": "Nature Communications"},
+        "verified_at": "2026-12-15T00:00:00Z",
+        "verified_via": "geo_soft+pubmed+crossref",
+        "metadata_overrides": [],
+    }
+    merged = dsc.write_dataset_source_preserving_overrides(refreshed_payload, target, repo, explicit_asset_id=None)
+    on_disk = json.loads(target.read_text(encoding="utf-8"))
+    assert on_disk == merged
+    assert on_disk["metadata_overrides"] == initial["metadata_overrides"]
+    assert on_disk["asset_id"] == "resistrace_gse223003"
+    assert set(on_disk["secondary_accessions"]) == {"PRJNA926387", "SRP418000"}
+    assert on_disk["verified_via"] == "geo_soft+pubmed+crossref"
+
+    # Refuses to overwrite a file belonging to a different accession
+    other_doc = {
+        "schema": "mycelium.dataset_source.v1",
+        "accession": "GSE140802",
+        "metadata_overrides": [],
+    }
+    with pytest.raises(ValueError, match="differs from fetched accession"):
+        dsc.write_dataset_source_preserving_overrides(other_doc, target, repo)
+
+    # Refuses to write through a symlinked ancestor
+    ext = tmp_path / "ext"
+    ext.mkdir()
+    sym_repo = _make_repo(tmp_path / "sym")
+    (sym_repo / "data").symlink_to(ext)
+    with pytest.raises(dsc.mycelium_locks.LockError):
+        dsc.write_dataset_source_preserving_overrides(
+            refreshed_payload,
+            sym_repo / "data" / "metadata" / "x" / "source.json",
+            sym_repo,
+        )
+
+
+def test_claim_scoped_source_evidence_hashes_isolate_unrelated_claims(tmp_path: Path) -> None:
+    """P1: Editing an unrelated dataset source.json must not invalidate unrelated cleared claims."""
+    repo = _make_repo(tmp_path)
+    src_a = _write_source(repo, "resistrace", _resistrace_source())
+    src_b = _write_source(
+        repo,
+        "larry",
+        {
+            "schema": "mycelium.dataset_source.v1",
+            "asset_id": "larry_gse140802",
+            "accession": "GSE140802",
+            "citation": {"first_author": "Weinreb", "year": 2020},
+            "verified_via": "manual",
+        },
+    )
+    rep = repo / "analysis" / "demo" / "REPORT.md"
+    rep.write_text(
+        "<!-- claim:C1 -->\n"
+        "ReSisTrace cohort (Zheng et al., 2024; GSE223003).\n\n"
+        "<!-- claim:C2 -->\n"
+        "Pure synthetic simulation without external datasets.\n",
+        encoding="utf-8",
+    )
+    ledger = cm.ClaimLedger(
+        analysis="demo",
+        claims=[
+            cm.Claim(id="C1", title="ReSisTrace", analysis="demo", report="analysis/demo/REPORT.md"),
+            cm.Claim(id="C2", title="Simulation", analysis="demo", report="analysis/demo/REPORT.md"),
+        ],
+        verification={"provenance": "strict"},
+    )
+    ledger_path = repo / ".living" / "claims.json"
+    cm.save_ledger(ledger, ledger_path, repo)
+
+    cli = [sys.executable, str(HERE / "claim_ledger.py")]
+    plan = json.loads(
+        subprocess.run(
+            [*cli, "plan-review", "--repo", str(repo), "--analysis-dir", "analysis/demo", "--write", "--json"],
+            capture_output=True, text=True, check=True,
+        ).stdout
+    )
+    rev_md = _write_clean_review(repo, plan["full_snapshot_hash"])
+    ing = subprocess.run(
+        [*cli, "ingest-review", str(rev_md), "--repo", str(repo), "--clear", "C1,C2", "--full", "--write", "--json"],
+        capture_output=True, text=True,
+    )
+    assert ing.returncode == 0, ing.stdout + ing.stderr
+
+    ev0 = cl.evaluate_ledger(cm.load_ledger(ledger_path, repo), repo)
+    assert ev0.claims["C1"].effective_state == "standing"
+    assert ev0.claims["C2"].effective_state == "standing"
+    c1_hash0 = ev0.claims["C1"].current_hash
+    c2_hash0 = ev0.claims["C2"].current_hash
+
+    # Mutate unrelated larry/source.json: NEITHER C1 nor C2 should reopen or change hash!
+    b_doc = json.loads(src_b.read_text(encoding="utf-8"))
+    b_doc["verified_via"] = "geo_soft+pubmed+crossref"
+    src_b.write_text(json.dumps(b_doc, indent=2) + "\n", encoding="utf-8")
+    ev1 = cl.evaluate_ledger(cm.load_ledger(ledger_path, repo), repo)
+    assert ev1.claims["C1"].effective_state == "standing"
+    assert ev1.claims["C1"].current_hash == c1_hash0
+    assert ev1.claims["C2"].effective_state == "standing"
+    assert ev1.claims["C2"].current_hash == c2_hash0
+
+    # Mutate resistrace/source.json: C1 reopens, C2 stays standing!
+    a_doc = json.loads(src_a.read_text(encoding="utf-8"))
+    a_doc["verified_via"] = "geo_soft+pubmed+crossref"
+    src_a.write_text(json.dumps(a_doc, indent=2) + "\n", encoding="utf-8")
+    ev2 = cl.evaluate_ledger(cm.load_ledger(ledger_path, repo), repo)
+    assert ev2.claims["C1"].effective_state == "open"
+    assert ev2.claims["C2"].effective_state == "standing"
+    assert ev2.claims["C2"].current_hash == c2_hash0
+
+
+def test_leading_paren_year_adjacent_doi_pmid_and_balanced_doi_parens(tmp_path: Path) -> None:
+    """P2: Catch `Zheng et al. (2023; GSE223003)`, `GSE223003, doi:... / PMID:...`, and keep balanced DOI parens."""
+    repo = _make_repo(tmp_path)
+    _write_source(
+        repo,
+        "resistrace",
+        _resistrace_source(
+            citation={
+                "first_author": "Zheng",
+                "authors_short": "Zheng et al.",
+                "year": 2024,
+                "doi": "10.1016/S0140-6736(20)31142-9",
+                "pmid": "38383482",
+            }
+        ),
+    )
+    rep = repo / "analysis" / "demo" / "REPORT.md"
+    rep.write_text(
+        "<!-- claim:C1 -->\n"
+        "Leading year mismatch: Zheng et al. (2023; GSE223003).\n\n"
+        "<!-- claim:C2 -->\n"
+        "Adjacent wrong DOI: GSE223003, doi:10.1111/wrong.paper.\n\n"
+        "<!-- claim:C3 -->\n"
+        "Adjacent wrong PMID: GSE223003, PMID: 99999999.\n\n"
+        "<!-- claim:C4 -->\n"
+        "Balanced DOI parens: Zheng et al. (2024; GSE223003; doi:10.1016/S0140-6736(20)31142-9) "
+        "and GSE223003 (doi:10.1016/S0140-6736(20)31142-9), PMID: 38383482.\n",
+        encoding="utf-8",
+    )
+    ledger = cm.ClaimLedger(
+        analysis="demo",
+        claims=[
+            cm.Claim(id="C1", title="Lead year", analysis="demo", report="analysis/demo/REPORT.md"),
+            cm.Claim(id="C2", title="Adj DOI", analysis="demo", report="analysis/demo/REPORT.md"),
+            cm.Claim(id="C3", title="Adj PMID", analysis="demo", report="analysis/demo/REPORT.md"),
+            cm.Claim(id="C4", title="Balanced DOI", analysis="demo", report="analysis/demo/REPORT.md"),
+        ],
+        verification={"provenance": "strict"},
+    )
+    out = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")["claims"]
+    assert out["C1"]["status"] == "contradiction"
+    assert out["C1"]["contradictions"][0]["code"] == "metadata_citation_year_mismatch"
+    assert out["C2"]["status"] == "contradiction"
+    assert out["C2"]["contradictions"][0]["code"] == "metadata_citation_id_mismatch"
+    assert out["C3"]["status"] == "contradiction"
+    assert out["C3"]["contradictions"][0]["code"] == "metadata_citation_id_mismatch"
+    assert out["C4"]["status"] == "verified", out["C4"]
+
+
+def test_asset_method_citations_no_false_positive_and_explicit_source_file_cite_target(tmp_path: Path) -> None:
+    """P2: Scope method citations in DataAsset descriptions/caveats and resolve <!-- cite:<aid> --> via source_file."""
+    repo = _make_repo(tmp_path)
+    # Accession-only sidecar (no asset_id inside source.json)
+    _write_source(
+        repo,
+        "ex",
+        {
+            "schema": "mycelium.dataset_source.v1",
+            "accession": "GSE223003",
+            "citation": {"first_author": "Zheng", "year": 2024},
+        },
+    )
+    rep = repo / "analysis" / "demo" / "REPORT.md"
+    rep.write_text(
+        "<!-- claim:C1 -->\n"
+        "Referenced via explicit ledger asset_id: <!-- cite:example -->Zheng et al., 2024 (GSE223003)<!-- /cite -->.\n",
+        encoding="utf-8",
+    )
+    ledger = cm.ClaimLedger(
+        analysis="demo",
+        data_assets={
+            "example": cm.DataAsset(
+                id="example",
+                description="GSE223003 (Zheng et al., 2024) normalized with Harmony (Korsunsky et al., 2019)",
+                caveat="Ambient RNA filtered via SoupX (Young & Behjati, 2020)",
+                source_file="data/metadata/ex/source.json",
+            )
+        },
+        claims=[
+            cm.Claim(
+                id="C1",
+                title="Explicit source_file cite",
+                analysis="demo",
+                report="analysis/demo/REPORT.md",
+                data_assets=["example"],
+            )
+        ],
+        verification={"provenance": "strict"},
+    )
+    out = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")["claims"]["C1"]
+    assert out["status"] == "verified", out
+
+    # Conflicting asset_id mapping (another sidecar declares asset_id="example") must fail closed
+    _write_source(
+        repo,
+        "other",
+        {
+            "schema": "mycelium.dataset_source.v1",
+            "asset_id": "example",
+            "accession": "GSE140802",
+            "citation": {"first_author": "Weinreb", "year": 2020},
+        },
+    )
+    conf = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")["claims"]["C1"]
+    assert conf["status"] == "contradiction"
+    assert any(c["code"] == "metadata_source_conflict" for c in conf["contradictions"])
+
+
+def test_symlinked_data_dir_noop_without_sidecars_and_scan_cap_propagated(tmp_path: Path) -> None:
+    """P2: Symlinked data/ without sidecars is a no-op; >500 metadata dirs propagates scan cap."""
+    # 1. Symlinked data/ directory with NO sidecars and NO cite markers -> silent no-op
+    repo1 = _make_repo(tmp_path / "r1")
+    ext_data = tmp_path / "shared_hpc_data"
+    ext_data.mkdir()
+    (repo1 / "data").symlink_to(ext_data)
+    rep1 = repo1 / "analysis" / "demo" / "REPORT.md"
+    rep1.write_text("<!-- claim:C1 -->\nOrdinary report mentioning GSE223003.\n", encoding="utf-8")
+    ledger1 = cm.ClaimLedger(
+        analysis="demo",
+        claims=[cm.Claim(id="C1", title="Symlinked data", analysis="demo", report="analysis/demo/REPORT.md")],
+        verification={"provenance": "strict"},
+    )
+    out1 = cpv.verify_ledger_provenance(ledger1, repo1, default_mode="strict")["claims"]["C1"]
+    assert out1["status"] == "not_applicable", out1
+
+    # Explicit <!-- cite:... --> with symlinked data/ DOES fail closed
+    rep1.write_text("<!-- claim:C1 -->\n<!-- cite:GSE223003 -->Zheng et al., 2024<!-- /cite -->.\n", encoding="utf-8")
+    out1_cite = cpv.verify_ledger_provenance(ledger1, repo1, default_mode="strict")["claims"]["C1"]
+    assert out1_cite["status"] == "contradiction"
+    assert any(c["code"] == "metadata_source_unsafe_path" for c in out1_cite["contradictions"])
+
+    # 2. >500 metadata dirs where sidecar lives in dir #501 -> must propagate metadata_scan_cap_exceeded
+    repo2 = _make_repo(tmp_path / "r2")
+    meta = repo2 / "data" / "metadata"
+    for idx in range(dsc.MAX_METADATA_DIRS + 1):
+        (meta / f"dir_{idx:04d}").mkdir(parents=True)
+    # Place the only sidecar in the last directory returned by os.listdir
+    last_dir = os.listdir(meta)[-1]
+    (meta / last_dir / "source.json").write_text(
+        json.dumps({"schema": dsc.SOURCE_SCHEMA, "accession": "GSE223003", "citation": {"first_author": "Zheng", "year": 2024}}),
+        encoding="utf-8",
+    )
+    rep2 = repo2 / "analysis" / "demo" / "REPORT.md"
+    rep2.write_text("<!-- claim:C1 -->\n<!-- cite:GSE223003 -->Wrong et al., 1999<!-- /cite -->\n", encoding="utf-8")
+    ledger2 = cm.ClaimLedger(
+        analysis="demo",
+        claims=[cm.Claim(id="C1", title="Cap", analysis="demo", report="analysis/demo/REPORT.md")],
+        verification={"provenance": "strict"},
+    )
+    out2 = cpv.verify_ledger_provenance(ledger2, repo2, default_mode="strict")["claims"]["C1"]
+    assert out2["status"] in ("unverified", "contradiction")
+    assert any(u["code"] == "metadata_scan_cap_exceeded" for u in out2["unverified"])
+
+
+def test_linear_time_on_accession_heavy_markdown(tmp_path: Path) -> None:
+    """P2: Repeated accession citations in one prose block must scale linearly (no O(N^2) rescan)."""
+    import time
+
+    repo = _make_repo(tmp_path)
+    _write_source(repo, "resistrace", _resistrace_source())
+    rep = repo / "analysis" / "demo" / "REPORT.md"
+    block = " ".join(["Cohort (Zheng et al., 2024; GSE223003)."] * 2000)
+    rep.write_text(f"<!-- claim:C1 -->\n{block}\n", encoding="utf-8")
+    ledger = cm.ClaimLedger(
+        analysis="demo",
+        claims=[cm.Claim(id="C1", title="Scale", analysis="demo", report="analysis/demo/REPORT.md")],
+        verification={"provenance": "strict"},
+    )
+    t0 = time.monotonic()
+    out = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")["claims"]["C1"]
+    elapsed = time.monotonic() - t0
+    assert out["status"] == "verified"
+    assert elapsed < 1.0, f"expected linear-time scan (<1.0s), took {elapsed:.3f}s"
