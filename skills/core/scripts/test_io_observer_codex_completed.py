@@ -1741,3 +1741,57 @@ def test_main_stop_finds_a_subagent_rollout_in_the_folder_of_its_calls_start_day
                 _turn("task_complete", SUB1), name=f"{day}/rollout-2020-01-02T00-00-00-{SUB1}.jsonl")
     _main_stop(project, monkeypatch, _main(tmp_path))
     assert _end_reason(project, "call_sub1") == "host-completed"
+
+
+def test_require_idle_decides_from_the_same_read_as_the_completion(
+    project: Path, tmp_path: Path
+) -> None:
+    """Codex review round 2: idleness and completion must come from one snapshot, so a
+    subagent turn that starts between two reads cannot be judged idle."""
+    _pre(project, "call_sub1", agent=SUB1)
+    busy = _transcript(tmp_path, _session_meta(SUB1), _turn("task_complete", SUB1),
+                       _turn("task_started", SUB1), _item_completed("call_sub1", thread_id=SUB1),
+                       name=f"{DAY}/rollout-busy-{SUB1}.jsonl")
+    assert io.codex_transcript_completed(str(busy), SUB1, {"call_sub1"}, require_idle=True) == set()
+    assert io.codex_transcript_completed(str(busy), SUB1, {"call_sub1"}) == {"call_sub1"}
+    assert io.close_codex_completed(_state(project), host="codex", session=SID, transcript=str(busy),
+                                    agent=SUB1, require_idle=True) == []
+    with busy.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(_turn("task_complete", SUB1)) + "\n")
+    assert io.close_codex_completed(_state(project), host="codex", session=SID, transcript=str(busy),
+                                    agent=SUB1, require_idle=True) == ["call_sub1"]
+
+
+@pytest.mark.parametrize("record", ['["task_started"]', '"task_complete"'])
+def test_non_object_turn_record_fails_closed_without_stopping_a_sibling(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record: str
+) -> None:
+    _pre(project, "call_sub1", agent=SUB1)
+    _pre(project, "call_sub2", agent=SUB2)
+    _transcript(tmp_path, _session_meta(SUB1), _item_completed("call_sub1", thread_id=SUB1),
+                _turn("task_complete", SUB1), record,
+                name=f"{DAY}/rollout-2026-12-14T01-43-43-{SUB1}.jsonl")
+    _transcript(tmp_path, _session_meta(SUB2), _item_completed("call_sub2", thread_id=SUB2),
+                _turn("task_complete", SUB2), name=f"{DAY}/rollout-2026-12-14T01-43-44-{SUB2}.jsonl")
+    _main_stop(project, monkeypatch, _main(tmp_path))
+    assert _end_reason(project, "call_sub1") is None
+    assert _end_reason(project, "call_sub2") == "host-completed"
+
+
+@pytest.mark.parametrize("millis,closed", [(0, "call_sub1"), (1, "call_sub2")])
+def test_subagent_sweep_rotates_its_start_so_none_is_starved(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, millis: int, closed: str
+) -> None:
+    _pre(project, "call_sub1", agent=SUB1)
+    _pre(project, "call_sub2", agent=SUB2)
+    for agent, call in ((SUB1, "call_sub1"), (SUB2, "call_sub2")):
+        _transcript(tmp_path, _session_meta(agent), _item_completed(call, thread_id=agent),
+                    _turn("task_complete", agent), name=f"{DAY}/rollout-x-{agent}.jsonl")
+    monkeypatch.setattr(io, "MAX_CODEX_SUBAGENTS_PER_STOP", 1)
+    base = 1_797_000_000_000  # milliseconds, divisible by 2
+    monkeypatch.setattr(io.time, "time_ns", lambda: (base + millis) * 1_000_000)
+    io.close_codex_subagents_completed(_state(project), host="codex", session=SID,
+                                       transcript=str(_main(tmp_path)))
+    other = {"call_sub1", "call_sub2"} - {closed}
+    assert _end_reason(project, closed) == "host-completed"
+    assert _end_reason(project, other.pop()) is None

@@ -1289,7 +1289,9 @@ def transcript_refusals(transcript: Any, session: str, calls: set[str]) -> set[s
 _CODEX_DONE_STATUSES = frozenset({"completed", "failed"})
 
 
-def codex_transcript_completed(transcript: Any, session: str, calls: set[str]) -> set[str]:
+def codex_transcript_completed(
+    transcript: Any, session: str, calls: set[str], *, require_idle: bool = False
+) -> set[str]:
     """The ids in ``calls`` that this session's Codex rollout transcript shows
     exited (`event_msg` / `item_completed` / `CommandExecution` with a done
     status and integer exit code).
@@ -1304,6 +1306,9 @@ def codex_transcript_completed(transcript: Any, session: str, calls: set[str]) -
         return set()
     lines = _read_transcript_tail_lines(transcript)
     if lines is None:
+        return set()
+    if require_idle and not _codex_turn_idle(lines):
+        # Decided from this same read, so a turn that starts after it cannot slip past.
         return set()
     needles: dict[str, bytes] | None = None
     completed: set[str] = set()
@@ -1471,14 +1476,10 @@ def codex_subagent_transcript(
 _CODEX_TURN_EVENTS = {b"task_started": False, b"task_complete": True, b"turn_aborted": True}
 
 
-def codex_rollout_idle(transcript: Any) -> bool:
-    """True when a Codex rollout's last turn event is an end (`task_complete` or
-    `turn_aborted`), not a `task_started`: the thread is between turns, so no poll of a
-    yielded command, and so no real PostToolUse, can still come from its current turn.
-    No turn event in the tail, or a torn line naming one, is not idle."""
-    lines = _read_transcript_tail_lines(transcript)
-    if lines is None:
-        return False
+def _codex_turn_idle(lines: list[bytes]) -> bool:
+    """True when the last turn event in these rollout lines is an end (`task_complete` or
+    `turn_aborted`), not a `task_started`. No turn event, or a line naming one that is torn
+    or not a JSON object, is not idle."""
     idle: bool | None = None
     for raw in lines:
         stripped = raw.strip()
@@ -1488,12 +1489,21 @@ def codex_rollout_idle(transcript: Any) -> bool:
             line = json.loads(stripped)
         except ValueError:
             return False
-        payload = line.get("payload") if isinstance(line, dict) else None
+        if not isinstance(line, dict):
+            return False
+        payload = line.get("payload")
         kind = payload.get("type") if isinstance(payload, dict) else None
         if (line.get("type") == "event_msg" and isinstance(kind, str)
                 and kind.encode() in _CODEX_TURN_EVENTS):
             idle = _CODEX_TURN_EVENTS[kind.encode()]
     return idle is True
+
+
+def codex_rollout_idle(transcript: Any) -> bool:
+    """True when a Codex rollout shows its thread between turns (``_codex_turn_idle``), so
+    no poll of a yielded command, and so no real PostToolUse, can still come from a turn."""
+    lines = _read_transcript_tail_lines(transcript)
+    return lines is not None and _codex_turn_idle(lines)
 
 
 def close_codex_subagents_completed(
@@ -1514,21 +1524,31 @@ def close_codex_subagents_completed(
     io_root = state_dir / "io"
     if not path.exists() or not _io_dir_chain_safe(io_root, path.parent):
         return []
+    deadline = time.monotonic() + LOCK_WAIT_SECONDS
     started: dict[str, set[int]] = {}
     for i in _intervals(_journal_records(path)).values():  # lock-free: a hint only
         if (i.post_seq is None and isinstance(i.agent, str) and i.agent
                 and not i.background and not i.detached and i.command_checked
                 and i.tool == "Bash" and i.host == host and i.session == session):
             started.setdefault(i.agent, set()).add(i.pre_wall_ns)
+    agents = sorted(started)
+    if agents:
+        # Start somewhere new each Stop, so agents that stay open cannot starve the rest.
+        offset = time.time_ns() // 1_000_000 % len(agents)
+        agents = (agents[offset:] + agents[:offset])[:MAX_CODEX_SUBAGENTS_PER_STOP]
     closed: list[str] = []
-    deadline = time.monotonic() + LOCK_WAIT_SECONDS
-    for agent in sorted(started)[:MAX_CODEX_SUBAGENTS_PER_STOP]:
-        if time.monotonic() >= deadline:
-            break
-        rollout = codex_subagent_transcript(transcript, session, agent, started[agent])
-        if rollout is not None and codex_rollout_idle(rollout):
-            closed += close_codex_completed(state_dir, host=host, session=session,
-                                            transcript=rollout, agent=agent)
+    with lock_deadline(deadline):  # every lock wait below shares the one budget
+        for agent in agents:
+            if time.monotonic() >= deadline:
+                break
+            try:
+                rollout = codex_subagent_transcript(transcript, session, agent, started[agent])
+                if rollout is not None:
+                    closed += close_codex_completed(state_dir, host=host, session=session,
+                                                    transcript=rollout, agent=agent,
+                                                    require_idle=True)
+            except Exception:  # noqa: BLE001 - one bad rollout must not stop the others
+                continue
     return closed
 
 
@@ -1577,6 +1597,7 @@ def close_codex_completed(
     transcript: Any,
     exclude: str | None = None,
     agent: str | None = None,
+    require_idle: bool = False,
 ) -> list[str]:
     """Close this Codex session's open non-background, non-detached Bash calls
     for ``agent`` (`None` for the main agent, or a subagent thread id; whose
@@ -1671,7 +1692,8 @@ def close_codex_completed(
         open_calls = open_candidates(_journal_records(path))  # lock-free: a hint only
         if open_calls:
             transcript_thread = agent if agent is not None else session
-            done = codex_transcript_completed(transcript, transcript_thread, set(open_calls))
+            done = codex_transcript_completed(transcript, transcript_thread, set(open_calls),
+                                              require_idle=require_idle)
     retries = pending_stand_ins()
     if not done and not retries:
         return []
