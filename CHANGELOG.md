@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Antigravity: the edit-record census reports App 2.36+ argument forms
+  (`antigravity_app_store.py`).** `edit_shape_report()`, and so `doctor`'s
+  `app_edit_records`, now has `wire_shapes`. It counts the completed, supported
+  calls that used a batch `edit_file` (`Edits`), `NotificationTimeoutSeconds`
+  or `BypassSandbox: true`, so a live audit can tell whether it exercised them.
+- **Runbook: targeted live probes** for paths a natural audit rarely reaches:
+  SessionStart budget short forms, Codex yielded calls closed at Stop, and the
+  App 2.36+ argument forms. Each was checked live. A release step now runs
+  them for changed paths the host audits missed.
+
 ## [0.12.1] - 2026-12-13
 
 ### Added

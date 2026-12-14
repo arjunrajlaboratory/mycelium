@@ -848,6 +848,29 @@ def test_app_2_36_batch_edit_file_is_verified_recovered_and_reported(native):
     assert not [c for c in state_of(repo)["context"] if "does not recognise" in c]
 
 
+def test_edit_shape_report_counts_app_2_36_wire_shapes(native):
+    """The census says which App 2.36+ argument forms a live run used, so an audit can tell
+    exercised from unexercised (0). Single edits and plain commands count toward none."""
+    home, repo, payload, calls, db = native
+    report = store.edit_shape_report()
+    assert report["wire_shapes"] == dict.fromkeys(store.WIRE_SHAPES, 0)
+    target = str(repo / "sub/notes.md")
+    db.put(7, edit_payload(target, name="edit_file", kind=store.EDIT_EDIT, args=batch_replace_args(target)))
+    db.put(8, edit_payload(target, step=8, call_id="call-census-single", name="edit_file", kind=store.EDIT_EDIT,
+                           args={"Path": target, "Target": "a", "Replacement": "b"}))
+    plain = {"CommandLine": COMMAND, "WaitMsBeforeAsync": 5000, "toolSummary": "plain"}
+    timeout = dict(plain, CommandLine="echo timeout", NotificationTimeoutSeconds=300)
+    bypass = dict(plain, CommandLine="echo bypass", BypassSandbox=True)
+    unsupported = dict(plain, CommandLine="echo daemon", BypassSandbox=True, IsDaemon=True)
+    for step, args in ((9, plain), (10, timeout), (11, bypass), (12, unsupported)):
+        db.put(step, command_payload(str(repo / "sub"), step=step, command=args["CommandLine"], args=args,
+                                     call_id=f"call_census_{step}"))
+    report = store.edit_shape_report()
+    assert report["status"] == "recognized" and report["recognized"] == 2
+    assert report["wire_shapes"] == {"edit_file_batch": 1, "run_command_notification_timeout": 1,
+                                     "run_command_bypass_sandbox": 1}
+
+
 @pytest.mark.parametrize("count", [1, store.MAX_BATCH_EDITS])
 def test_batch_edit_file_accepts_exact_count_boundaries(home, count):
     home, repo = home
