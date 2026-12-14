@@ -1052,13 +1052,17 @@ def read_state(path, cid):
         if store_root() is not None:
             app_pending = turn.setdefault("app_pending", {})
             bindings = turn.setdefault("app_bindings", {})
-            if (not isinstance(app_pending, dict) or not isinstance(bindings, dict) or any(
+            command_calls = turn.setdefault("app_command_calls", {})
+            if (not isinstance(app_pending, dict) or not isinstance(bindings, dict) or
+                    not isinstance(command_calls, dict) or any(
                     not step.isdigit() or not isinstance(binding, dict) or set(binding) != {"command", "call_id"} or
                     not isinstance(binding["command"], str) or len(binding["command"]) > 65536 or
                     not isinstance(binding["call_id"], str) or not 0 < len(binding["call_id"]) <= 256
                     for step, binding in app_pending.items()) or any(
                     not step.isdigit() or not isinstance(call, str) or not 0 < len(call) <= 256
-                    for step, call in bindings.items())):
+                    for step, call in bindings.items()) or any(
+                    not step.isdigit() or not isinstance(call, str) or not 0 < len(call) <= 256
+                    for step, call in command_calls.items())):
                 raise ValueError("Invalid pending App command binding")
             recovery = turn.get("edit_recovery")
             if recovery is not None and (
@@ -1596,7 +1600,8 @@ def _dispatch(event, payload, plugin_root, host):
                 turn = {"status": "active", "actions": {}, "retries": 0, "context": [],
                         "uncertain": False, "pending_commands": {}, "reminders": {}}
                 if app:
-                    turn.update(unresolved_commands={}, app_pending={}, app_bindings={})
+                    turn.update(unresolved_commands={}, app_pending={}, app_bindings={},
+                                app_command_calls={})
                 state["turns"][key] = turn
                 turn["actions"]["startup"] = "running"
                 save()
@@ -1694,8 +1699,11 @@ def _dispatch(event, payload, plugin_root, host):
                 """Bind one App command step to its exact native call, once, or leave it unresolved."""
                 unresolved, pending, bindings = (turn["unresolved_commands"], turn["app_pending"],
                                                  turn["app_bindings"])
+                command_calls = turn.setdefault("app_command_calls", {})
                 kind, value = app_command(int(step_key), command)
                 if step_key in unresolved:  # historical unresolved state is never upgraded
+                    if isinstance(expected_call, str) and 0 < len(expected_call) <= 256:
+                        command_calls.setdefault(step_key, expected_call)
                     pending.pop(step_key, None)
                     save()
                     return
@@ -1703,6 +1711,16 @@ def _dispatch(event, payload, plugin_root, host):
                 bound = bindings.get(step_key, expected_call)
                 reused = any(c == call and s != step_key for s, c in bindings.items())
                 stale = kind == "verified" and value["source_step"] < user_step
+                # Preserve the earliest native call_id observed for this step (never
+                # overwritten by a replacement row), so Stop liveness checks refuse to
+                # let a replacement call_id close the original command's observer interval.
+                first_call = (
+                    bound if isinstance(bound, str) and 0 < len(bound) <= 256
+                    else call if isinstance(call, str) and 0 < len(call) <= 256 and not reused and not stale
+                    else None
+                )
+                if first_call is not None:
+                    command_calls.setdefault(step_key, first_call)
                 if kind in ("unresolved", "not_done") or (bound and call != bound) or reused or stale:
                     pending.pop(step_key, None)
                     # The host's reason only for the exact call this step is (or was) bound to.
@@ -1749,27 +1767,41 @@ def _dispatch(event, payload, plugin_root, host):
                                 if str(step) not in known and step > user_step]
                 open_steps, unknown_open = open_foreground_command_intervals(root, session_id)
                 all_steps = sorted(set(record_steps) | set(open_steps))
-                wanted = [step for step in all_steps if ("unposted", step) not in evidence]
+                expected_calls = {}
+                for step in all_steps:
+                    step_key = str(step)
+                    expected = (turn.get("app_command_calls", {}).get(step_key)
+                                or turn.get("app_bindings", {}).get(step_key)
+                                or (turn.get("app_pending", {}).get(step_key) or {}).get("call_id"))
+                    if isinstance(expected, str) and expected:
+                        expected_calls[step] = expected
+                wanted = [step for step in all_steps
+                          if ("unposted", step, expected_calls.get(step)) not in evidence]
                 if wanted:
                     # One snapshot for every step (and every root) of this dispatch, inside the
                     # shared Stop budget: each snapshot copies the whole store and its WAL.
                     lookup_deadline = min(time.monotonic() + APP_UNPOSTED_LOOKUP_SECONDS,
                                           app_stop_deadline - APP_FINALIZE_RESERVE_SECONDS
                                           - app_store.SCAN_SECONDS - APP_RECOVERY_BATCH_MIN_SECONDS)
-                    found, active = app_store.unposted_command_states(cid, wanted, root=native_store,
-                                                                      deadline=lookup_deadline)
+                    wanted_expected = {step: expected_calls[step] for step in wanted if step in expected_calls}
+                    found, active = app_store.unposted_command_states(
+                        cid, wanted, root=native_store, deadline=lookup_deadline,
+                        expected_calls=wanted_expected or None,
+                    )
                     for step in wanted:
-                        evidence[("unposted", step)] = (found.get(step), step in active)
+                        evidence[("unposted", step, expected_calls.get(step))] = (found.get(step), step in active)
                 changed = False
                 for step in record_steps:
-                    not_done, _ = evidence[("unposted", step)]
+                    not_done, _ = evidence[("unposted", step, expected_calls.get(step))]
                     if not_done is not None:
                         turn["unresolved_commands"][str(step)] = HOST_NOT_DONE_TEMPLATE.format(
                             label=label, reason=str(not_done)[:300])
                         changed = True
                 if changed:
                     save()
-                return unknown_open or any(evidence[("unposted", step)][1] for step in open_steps)
+                return unknown_open or any(
+                    evidence[("unposted", step, expected_calls.get(step))][1] for step in open_steps
+                )
 
             def record_unverified_provenance():
                 """Record, once, every unresolved command not yet in unverified provenance."""

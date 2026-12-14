@@ -710,3 +710,149 @@ def test_plugin_root_heredoc_does_not_poison_session_observations(tmp_path: Path
                    repo_root=root, outcome="success", bash_exit=0, bash_cmd="echo ok")
     assert obs2 is not None and obs2["status"] == "no-known-overlap"
     assert obs2["overlapping"] == []
+
+
+# ---------- turn_end with unjournaled fallback markers ----------
+
+
+def test_turn_end_records_synthetic_start_unknown_for_unjournaled_marker_and_preserves_overlap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When Command A's Pre timed out on the journal lock (leaving only an io/open marker),
+    and Command B starts while A is open, and A ends via turn_end BEFORE B finishes:
+    turn_end must append a synthetic start_unknown pre + expire(turn-ended) record before
+    unlinking the marker so B still sees A as overlapping, while a later Command C starting
+    strictly after A's turn_end does NOT overlap A."""
+    import lineage_index as li
+
+    root = _repo(tmp_path)
+    state = root / ".mycelium"
+    (state / "io").mkdir(parents=True)
+    monkeypatch.setattr(io, "LOCK_WAIT_SECONDS", 0.05)
+    with open(f"{io.journal_path(state)}.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _pre(state, root, "A", session="s1")  # unjournaled fallback marker only
+    marker = io._open_marker_path(state, "claude", "s1", "A")
+    assert marker.is_file()
+    assert io._journal_records(io.journal_path(state)) == []
+
+    # Conversation B starts while A is still open.
+    _pre(state, root, "B", session="s2")
+    (root / "out.csv").write_text("written by A")
+
+    # A finishes without Post and runs turn_end BEFORE B finishes.
+    assert io.turn_end(state, host="claude", session="s1") == 1
+    assert not marker.exists()
+
+    records = io._journal_records(io.journal_path(state))
+    a_recs = [r for r in records if r.get("call") == "A"]
+    assert [r["ev"] for r in a_recs] == ["pre", "expire"], a_recs
+    assert a_recs[0].get("start_unknown") is True
+    assert a_recs[1].get("reason") == "turn-ended"
+    assert a_recs[0].get("jid") and a_recs[0]["jid"] == a_recs[1]["jid"]
+
+    # A's unresolved observation carries the bounded start_unknown interval (pre_seq == 0).
+    a_obs = io._read_lines(io.observations_path(state, "claude", "s1"))
+    assert len(a_obs) == 1
+    assert a_obs[0]["reason"] == "call-unresolved"
+    assert a_obs[0]["journal"]["pre_seq"] == 0
+    assert a_obs[0]["journal"]["post_seq"] == a_recs[1]["seq"]
+    assert a_obs[0]["journal"]["end_reason"] == "turn-ended"
+
+    # B finishes: MUST see A as overlapping, never sole / current-in-record.
+    b = _post(state, root, "B", session="s2")
+    assert b is not None and b["status"] == "overlap"
+    assert any(o["call"] == "A" for o in b["overlapping"]), b["overlapping"]
+    idx = li.load(root, state_dir=state, write=False)
+    (b_write,) = li.query_path(idx, "out.csv")["writes"]
+    assert b_write["attribution"] != "sole", b_write
+    assert b_write["record"]["status"] != "current-in-record", b_write
+
+    # A later Command C starting strictly AFTER A's turn_end must NOT overlap A.
+    _pre(state, root, "C", session="s3")
+    (root / "later.csv").write_text("written by C")
+    c = _post(state, root, "C", session="s3")
+    assert c is not None and c["status"] == "no-known-overlap"
+    assert c["overlapping"] == [], c["overlapping"]
+    idx2 = li.load(root, state_dir=state, write=False)
+    (c_write,) = li.query_path(idx2, "later.csv")["writes"]
+    assert c_write["attribution"] == "sole", c_write
+    assert c_write["record"]["status"] == "current-in-record", c_write
+
+
+def test_turn_end_preserves_unjournaled_marker_when_journal_lock_times_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fail-closed invariant: if turn_end cannot acquire the journal lock, no fallback marker
+    may be unlinked."""
+    root, state = _repo(tmp_path), _state(tmp_path)
+    (state / "io").mkdir()
+    monkeypatch.setattr(io, "LOCK_WAIT_SECONDS", 0.05)
+    with open(f"{io.journal_path(state)}.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _pre(state, root, "A", session="s1")
+        marker = io._open_marker_path(state, "claude", "s1", "A")
+        assert marker.is_file()
+        with pytest.raises(io.LockTimeout):
+            io.turn_end(state, host="claude", session="s1")
+    assert marker.is_file()
+
+
+def test_turn_end_creates_journal_for_unjournaled_marker_when_journal_absent(
+    tmp_path: Path,
+) -> None:
+    """When calls.ndjson does not exist yet and only an unjournaled fallback marker exists,
+    turn_end creates calls.ndjson with a fresh jid and records the synthetic interval."""
+    root, state = _repo(tmp_path), _state(tmp_path)
+    io.write_open_marker(state, "claude", "s1", "A", tool="Bash", background=False)
+    marker = io._open_marker_path(state, "claude", "s1", "A")
+    assert not io.journal_path(state).exists()
+    assert io.turn_end(state, host="claude", session="s1") == 1
+    assert not marker.exists()
+    assert io.journal_path(state).is_file()
+    records = io._journal_records(io.journal_path(state))
+    assert [r["ev"] for r in records] == ["pre", "expire"]
+    assert records[0]["start_unknown"] is True and records[1]["reason"] == "turn-ended"
+    assert isinstance(records[0].get("jid"), str) and records[0]["jid"] == records[1]["jid"]
+    # A later call shares the journal and does not overlap A.
+    _pre(state, root, "C", session="s2")
+    c = _post(state, root, "C", session="s2")
+    assert c is not None and c["status"] == "no-known-overlap" and c["overlapping"] == []
+
+
+def test_turn_end_synthetic_interval_survives_compaction_while_overlapping_call_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Compaction triggered while Command B is open must keep A's synthetic start_unknown +
+    expire(turn-ended) interval so B still sees A in overlapping."""
+    root, state = _repo(tmp_path), _state(tmp_path)
+    (state / "io").mkdir()
+    monkeypatch.setattr(io, "LOCK_WAIT_SECONDS", 0.05)
+    with open(f"{io.journal_path(state)}.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _pre(state, root, "A", session="s1")
+    _pre(state, root, "B", session="s2")
+    assert io.turn_end(state, host="claude", session="s1") == 1
+    # Force compaction on the next journal_event while B is still open.
+    monkeypatch.setattr(io, "JOURNAL_COMPACT_LINES", 2)
+    io.journal_event(state, "pre", "D", host="claude", session="s3", tool="Bash")
+    io.journal_event(state, "post", "D", host="claude", session="s3", tool="Bash")
+    (root / "out.csv").write_text("from A")
+    b = _post(state, root, "B", session="s2")
+    assert b is not None and b["status"] == "overlap"
+    assert any(o["call"] == "A" for o in b["overlapping"]), b["overlapping"]
+
+
+def test_turn_end_preserves_marker_for_call_promoted_to_background_at_launch(
+    tmp_path: Path,
+) -> None:
+    """A call whose Pre marker had background=False but whose Post promoted it to background
+    via `launch` must not be closed or have its open marker unlinked by turn_end."""
+    root, state = _repo(tmp_path), _state(tmp_path)
+    _pre(state, root, "bg1", session="s1", background=False)
+    io.post(state, host="claude", session="s1", call_id="bg1", tool="Bash",
+            repo_root=root, background=True)
+    marker = io._open_marker_path(state, "claude", "s1", "bg1")
+    assert marker.is_file()
+    assert io.turn_end(state, host="claude", session="s1") == 0
+    assert marker.is_file()

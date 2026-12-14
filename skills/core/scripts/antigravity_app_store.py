@@ -524,7 +524,7 @@ def _decode_tool(cid, step, status, payload, tool_names, expected_type):
 MAX_UNPOSTED_BYTES = 4 * 1024 * 1024
 
 
-def unposted_command_states(cid, steps, *, root=None, deadline=None):
+def unposted_command_states(cid, steps, *, root=None, deadline=None, expected_calls=None):
     """(not_done_map, active_steps) for run_command steps that got a PreToolUse and no PostToolUse.
 
     ``not_done_map`` is {step: NotDone} for rows the host definitely reported as not done with
@@ -532,14 +532,19 @@ def unposted_command_states(cid, steps, *, root=None, deadline=None):
     set of requested steps not proven to have reached a terminal state: every requested step
     starts in ``active_steps`` and is removed only when its row is read cleanly and proves
     either DONE or a terminal (non-in-progress) NotDone for this exact conversation, step, and
-    built-in ``run_command``. Missing rows, RUNNING/in-progress rows, undecodable/Unverified
-    rows, duplicate/oversized rows, steps past bounds, deadline expiry, and store errors all
-    stay in ``active_steps`` (fail closed).
+    built-in ``run_command``. When ``expected_calls`` maps ``step`` to a non-None value, the
+    decoded row's ``call_id`` must also equal that non-empty string (both on DONE and NotDone);
+    a replacement or malformed expectation stays in ``active_steps`` and is excluded from
+    ``not_done_map``. Missing rows, RUNNING/in-progress rows, undecodable/Unverified rows,
+    duplicate/oversized rows, steps past bounds, deadline expiry, and store errors all stay in
+    ``active_steps`` (fail closed).
     """
     all_steps = sorted({s for s in steps if isinstance(s, int) and not isinstance(s, bool) and s >= 0})
     if not all_steps:
         return {}, set()
     active = set(all_steps)
+    if expected_calls is not None and not isinstance(expected_calls, dict):
+        return {}, active
     kept = all_steps[:MAX_EXACT_STEPS]
     if deadline is not None and time.monotonic() >= deadline:
         return {}, active
@@ -581,14 +586,24 @@ def unposted_command_states(cid, steps, *, root=None, deadline=None):
     for step in sorted(rows):
         if deadline is not None and time.monotonic() > deadline:
             break
+        has_expected = expected_calls is not None and step in expected_calls and expected_calls[step] is not None
+        expected_call = expected_calls[step] if has_expected else None
+        if has_expected and (not isinstance(expected_call, str) or not expected_call):
+            continue
         try:
             status, payload = _checked_row(rows[step])
-            result = _decode_tool(cid, step, status, payload, {"run_command"}, RUN_COMMAND_TYPE)[3]
+            _, call_id, _, result, _, _ = _decode_tool(
+                cid, step, status, payload, {"run_command"}, RUN_COMMAND_TYPE
+            )
+            if has_expected and call_id != expected_call:
+                continue
             if not _flag(result, 2) and not _flag(result, 8):
                 active.discard(step)
         except Pending:
             pass
         except NotDone as not_done:
+            if has_expected and not_done.call_id != expected_call:
+                continue
             if command_args_supported(not_done.call_args):
                 found[step] = not_done
             if not_done.status in TERMINAL_NOT_DONE_STATUSES:

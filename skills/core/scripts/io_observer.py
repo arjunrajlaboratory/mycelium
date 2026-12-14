@@ -1081,6 +1081,40 @@ def _is_contained_codex_transcript(transcript: Any) -> bool:
         cur = parent
 
 
+def _eligible_open_markers(
+    io_root: Path, host: str, session: str
+) -> list[tuple[str, str, dict[str, Any]]]:
+    """Return ``(marker_path, call, data)`` for non-background, non-agent regular
+    markers under ``io/open/<safe(host)>/<safe(session)>/``."""
+    marker_dir = io_root / "open" / _safe_component(host) / _safe_component(session)
+    if not _io_dir_chain_safe(io_root, marker_dir):
+        return []
+    try:
+        entries = sorted(os.scandir(marker_dir), key=lambda entry: entry.name)
+    except OSError:
+        return []
+    found: list[tuple[str, str, dict[str, Any]]] = []
+    for marker in entries:
+        try:
+            if not marker.is_file(follow_symlinks=False):
+                continue
+        except OSError:
+            continue
+        data = _read_marker(marker.path)
+        if data is None or data.get("background") or data.get("agent"):
+            continue
+        raw_host = data.get("host")
+        if isinstance(raw_host, str) and raw_host and raw_host != host:
+            continue
+        raw_session = data.get("session")
+        if isinstance(raw_session, str) and raw_session and raw_session != session:
+            continue
+        raw_call = data.get("call")
+        call = raw_call if isinstance(raw_call, str) and raw_call else marker.name
+        found.append((marker.path, call, data))
+    return found
+
+
 def turn_end(state_dir: Path, *, host: str, session: str) -> int:
     """Close a finished turn's foreground calls that never got a Post.
 
@@ -1089,7 +1123,11 @@ def turn_end(state_dir: Path, *, host: str, session: str) -> int:
     still-open, non-background interval of this host session is closed as
     expired, its open marker removed, and a snapshot it left becomes an
     `unavailable: call-unresolved` observation. Background intervals stay
-    open. Returns how many calls were closed.
+    open. Unjournaled foreground fallback markers (Pre lost the journal lock)
+    receive a synthetic `start_unknown` `pre` + `expire(turn-ended)` pair
+    inside the journal lock before any marker is unlinked, so concurrent calls
+    that overlapped them still see the overlap after the marker is gone.
+    Returns how many calls were closed.
     """
     path = journal_path(state_dir)
     io_root = state_dir / "io"
@@ -1097,7 +1135,10 @@ def turn_end(state_dir: Path, *, host: str, session: str) -> int:
     # The journal bound of each call closed here: a confirmed turn end, so
     # a later call's writes are provably after whatever this one hid.
     bounds: dict[str, dict[str, Any]] = {}
-    if path.exists():
+    markers_to_unlink: list[str] = []
+    has_journal = os.path.lexists(path)
+    pre_markers = [] if has_journal else _eligible_open_markers(io_root, host, session)
+    if has_journal or pre_markers:
         _check_dir(io_root, path.parent)
         with _locked(path):
             records = _journal_records(path)
@@ -1106,51 +1147,89 @@ def turn_end(state_dir: Path, *, host: str, session: str) -> int:
                        None)
             now_ns = time.time_ns()
             lines = []
-            for interval in _intervals(records).values():
+            intervals = _intervals(records)
+            for interval in intervals.values():
                 # Main-agent calls only: a background subagent carries the
                 # parent's session and may still be running its calls.
                 if (interval.post_seq is None and not interval.background
                         and interval.agent is None
                         and interval.host == host and interval.session == session):
+                    if jid is None:
+                        jid = uuid.uuid4().hex
                     seq += 1
                     record = {"seq": seq, "ev": "expire", "call": interval.call,
                               "host": interval.host, "session": interval.session,
                               "wall_ns": now_ns, "reason": "turn-ended",
-                              **({"jid": jid} if jid else {})}
+                              "jid": jid}
                     lines.append(json.dumps(record, sort_keys=True) + "\n")
                     closed.append(interval.call)
-                    if jid:
-                        bounds[interval.call] = {"id": jid, "pre_seq": interval.pre_seq,
-                                                 "post_seq": seq, "expired": True,
-                                                 "end_reason": "turn-ended"}
+                    bounds[interval.call] = {"id": jid, "pre_seq": interval.pre_seq,
+                                             "post_seq": seq, "expired": True,
+                                             "end_reason": "turn-ended"}
+            # Unjournaled foreground calls of this session (their Pre lost the
+            # journal lock) cannot be running after the turn either, but they
+            # may have overlapped another conversation's still-open call. Record
+            # a synthetic `start_unknown` interval + `expire(turn-ended)` under
+            # the same journal lock before unlinking any fallback marker.
+            synthesized: set[str] = set()
+            for marker_path, call, data in _eligible_open_markers(io_root, host, session):
+                key = interval_key(host, session, call)
+                existing = intervals.get(key)
+                if existing is not None:
+                    if existing.background or existing.agent is not None:
+                        # A call promoted to background via `launch` (or owned by
+                        # a subagent) keeps its open marker untouched.
+                        continue
+                    markers_to_unlink.append(marker_path)
+                    continue
+                if key not in synthesized:
+                    synthesized.add(key)
+                    if jid is None:
+                        jid = uuid.uuid4().hex
+                    pre_seq = seq + 1
+                    exp_seq = seq + 2
+                    seq = exp_seq
+                    raw_tool = data.get("tool")
+                    tool = raw_tool if isinstance(raw_tool, str) and raw_tool else "Bash"
+                    pre_record = {
+                        "seq": pre_seq, "ev": "pre", "call": call,
+                        "host": host, "session": session, "agent": None,
+                        "tool": tool,
+                        "background": False, "wall_ns": now_ns,
+                        "start_unknown": True, "jid": jid,
+                    }
+                    exp_record = {
+                        "seq": exp_seq, "ev": "expire", "call": call,
+                        "host": host, "session": session, "wall_ns": now_ns,
+                        "reason": "turn-ended", "jid": jid,
+                    }
+                    lines.append(json.dumps(pre_record, sort_keys=True) + "\n")
+                    lines.append(json.dumps(exp_record, sort_keys=True) + "\n")
+                    if call not in closed:
+                        closed.append(call)
+                    bounds[call] = {
+                        "id": jid, "pre_seq": 0, "post_seq": exp_seq,
+                        "expired": True, "end_reason": "turn-ended",
+                    }
+                markers_to_unlink.append(marker_path)
             if lines:
-                fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK)
+                fd = os.open(
+                    path,
+                    os.O_CREAT | os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK,
+                    0o644,
+                )
                 try:
                     if not stat.S_ISREG(os.fstat(fd).st_mode):
                         raise OSError("journal is not a regular file")
                     _write_all(fd, "".join(lines).encode("utf-8"))
                 finally:
                     os.close(fd)
-    # Unjournaled foreground calls of this session (their Pre lost the
-    # journal lock) cannot be running after the turn either.
     marker_dir = io_root / "open" / _safe_component(host) / _safe_component(session)
-    markers = []
-    if _io_dir_chain_safe(io_root, marker_dir):
-        with contextlib.suppress(OSError):
-            markers = list(os.scandir(marker_dir))
-    for marker in markers:
-        if not marker.is_file(follow_symlinks=False):
-            continue
-        data = _read_marker(marker.path)
-        if data is None:
-            continue
-        if data.get("background") or data.get("agent"):
-            continue
-        call = data.get("call") if isinstance(data.get("call"), str) else marker.name
-        if call not in closed:
-            closed.append(call)
-        with contextlib.suppress(OSError):
-            os.unlink(marker.path)
+    if markers_to_unlink and _io_dir_chain_safe(io_root, marker_dir):
+        for marker_path in markers_to_unlink:
+            with contextlib.suppress(OSError):
+                if stat.S_ISREG(os.lstat(marker_path).st_mode):
+                    os.unlink(marker_path)
     for call in closed:
         clear_open_marker(state_dir, host, session, call)
         snap = snapshot_path(state_dir, host, session, call)

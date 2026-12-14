@@ -606,6 +606,86 @@ def test_app_proven_terminal_unposted_command_closes_interval_at_stop(app_projec
     assert not [p for p in (repo / ".mycelium/io/open").rglob("*") if p.is_file()]
 
 
+@pytest.mark.parametrize("initial_status", [2, 9], ids=["pending-running", "not-done-waiting"])
+@pytest.mark.parametrize("replacement_status", [3, 6], ids=["replacement-done", "replacement-canceled"])
+def test_app_replacement_call_id_at_same_step_keeps_original_observer_interval_open_across_stop(
+    app_project, initial_status, replacement_status
+):
+    """When step 5 initially binds call_id='call-orig' and its native row is later replaced by
+    call_id='call-replacement' (even with DONE or CANCELED status), Stop must remember
+    'call-orig' and keep step 5's observer interval open so a later turn cannot steal sole
+    attribution while 'call-orig' may still be writing."""
+    from test_antigravity_app_native import command_payload
+    home, repo, payload, db, session = app_project
+    cmd = app_command_call(5)
+    result, elapsed = run_wrapper(json.dumps(dict(payload, **cmd)), host=ag.APP_HOST, env={"HOME": str(home)})
+    assert (result.stdout, result.returncode) == (ALLOW, 0) and elapsed < HARD_BOUND
+    # Original row at step 5 is RUNNING (2) or WAITING (9) with call_id='call-orig'.
+    db.put(5, command_payload(str(repo), step=5, command="python3 analysis.py",
+                              call_id="call-orig", status=initial_status,
+                              completed=False, typed=False, block=False))
+    ag.dispatch("PostToolUse", dict(payload, error="", **cmd), host=ag.APP_HOST)
+    # Row at step 5 is replaced by a different call_id with terminal status (DONE or CANCELED).
+    if replacement_status == 3:
+        db.put(5, command_payload(str(repo), step=5, command="python3 analysis.py",
+                                  call_id="call-replacement", status=3))
+    else:
+        db.put(5, command_payload(str(repo), step=5, command="python3 analysis.py",
+                                  call_id="call-replacement", status=6,
+                                  completed=False, typed=False, block=False))
+    stop_result = app_stop(payload)
+    assert "still running" not in json.dumps(stop_result)
+    turn = app_turn(repo)
+    assert "5" in turn["unresolved_commands"]
+    assert turn["app_pending"] == {}
+    assert "turn-ended" not in (repo / ".mycelium/io/calls.ndjson").read_text()
+    _assert_turn1_overlap_prevents_sole(home, repo, payload, db, expected_call=5)
+
+
+def test_app_unjournaled_marker_turn_end_still_overlaps_concurrent_conversation(app_project):
+    """End-to-end: Conversation 1 step 5 left only a fallback io/open marker (Pre hit lock
+    timeout), Conversation 2 starts step 5 while Conversation 1 is open, and Conversation 1
+    finishes DONE and runs Stop BEFORE Conversation 2 finishes. Conversation 2 must still see
+    Conversation 1 as overlapping, while a later step 6 starting after Conversation 1's Stop
+    does not overlap it."""
+    from test_antigravity_app_native import OTHER_CID, Store, command_payload
+    home, repo, payload, db, session = app_project
+    # Conversation 1 step 5: simulate Pre hitting journal lock timeout (fallback marker only).
+    io.write_open_marker(repo / ".mycelium", ag.APP_HOST, session, ag.observer_call_id(5),
+                         tool="Bash", background=False)
+    # Conversation 2 starts its own step 5 while Conversation 1 step 5 is open.
+    _, payload2 = native(home, repo, parts=APP_ROOT, cid=OTHER_CID)
+    ag.dispatch("PreInvocation", payload2, host=ag.APP_HOST)
+    db2 = Store(home, cid=OTHER_CID)
+    try:
+        fg5 = app_command_call(5, command="echo hi")
+        run_wrapper(json.dumps(dict(payload2, **fg5)), host=ag.APP_HOST, env={"HOME": str(home)})
+        # Conversation 1 writes out.csv, commits DONE, and finishes Stop BEFORE Conversation 2 posts.
+        run_analysis(repo)
+        db.put(5, command_payload(str(repo), step=5, command="python3 analysis.py", call_id="call-c1-5"))
+        app_stop(payload)
+        # Conversation 2 finishes step 5: MUST see Conversation 1's ag-step-5 as overlapping.
+        db2.put(5, command_payload(str(repo), step=5, command="echo hi", cascade=OTHER_CID, call_id="call-c2-5"))
+        ag.dispatch("PostToolUse", dict(payload2, error="", **fg5), host=ag.APP_HOST)
+        obs5 = io._read_lines(io.observations_path(repo / ".mycelium", ag.APP_HOST, f"{OTHER_CID}-turn-0"))[-1]
+        assert obs5["status"] == "overlap"
+        assert any(o["call"] == ag.observer_call_id(5) and o["session"] == session
+                   for o in obs5["overlapping"]), obs5
+        assert_not_sole(repo)
+        # Conversation 2 runs a LATER step 6 strictly AFTER Conversation 1's Stop: no overlap.
+        fg6 = app_command_call(6, command="echo later")
+        run_wrapper(json.dumps(dict(payload2, **fg6)), host=ag.APP_HOST, env={"HOME": str(home)})
+        (repo / "later.csv").write_text("from step 6\n")
+        db2.put(6, command_payload(str(repo), step=6, command="echo later", cascade=OTHER_CID, call_id="call-c2-6"))
+        ag.dispatch("PostToolUse", dict(payload2, error="", **fg6), host=ag.APP_HOST)
+        obs6 = io._read_lines(io.observations_path(repo / ".mycelium", ag.APP_HOST, f"{OTHER_CID}-turn-0"))[-1]
+        assert obs6["status"] == "no-known-overlap" and obs6["overlapping"] == [], obs6
+        write6 = index_status(repo, "later.csv")
+        assert (write6["attribution"], write6["record"]["status"]) == ("sole", "current-in-record"), write6
+    finally:
+        db2.close()
+
+
 def test_app_bypass_sandbox_command_with_pre_and_no_post_keeps_hosts_reason(app_project):
     from test_antigravity_app_native import command_payload
     home, repo, payload, db, session = app_project

@@ -492,6 +492,35 @@ def test_unposted_command_states_fails_closed_unless_proven_terminal(home):
         db.close()
 
 
+def test_unposted_command_states_enforces_expected_calls(home):
+    """When expected_calls constrains a step to a specific native call_id, a replacement row
+    with a different call_id (whether DONE or terminal NotDone) must keep the step in `active`
+    and stay excluded from `found`; malformed expected call values also fail closed."""
+    home, repo = home
+    db = Store(home)
+    try:
+        db.put(5, command_payload(str(repo), step=5, call_id="call-orig-5"))  # DONE + matches -> inactive
+        db.put(6, command_payload(str(repo), step=6, call_id="call-repl-6"))  # DONE + mismatch -> active
+        db.put(7, command_payload(str(repo), step=7, call_id="call-repl-7", status=6,
+                                  completed=False, typed=False, block=False))  # CANCELED + mismatch -> active, not in found
+        db.put(8, command_payload(str(repo), step=8, call_id="call-orig-8", status=6,
+                                  completed=False, typed=False, block=False))  # CANCELED + matches -> inactive, in found
+        db.put(9, command_payload(str(repo), step=9, call_id="call-free-9"))  # unconstrained DONE -> inactive
+        db.put(10, command_payload(str(repo), step=10, call_id="call-orig-10"))  # malformed expected -> active
+        found, active = store.unposted_command_states(
+            CID,
+            [5, 6, 7, 8, 9, 10],
+            expected_calls={5: "call-orig-5", 6: "call-orig-6", 7: "call-orig-7", 8: "call-orig-8", 10: ""},
+        )
+        assert active == {6, 7, 10}
+        assert set(found) == {8}
+        # Malformed non-dict expected_calls also fails closed.
+        bad_found, bad_active = store.unposted_command_states(CID, [5, 8], expected_calls=["call-orig-5"])
+        assert bad_found == {} and bad_active == {5, 8}
+    finally:
+        db.close()
+
+
 # ---- Rejected evidence stays unresolved, never reaches lineage -----------------------------------
 
 def assert_unresolved(repo, calls, step="5"):
