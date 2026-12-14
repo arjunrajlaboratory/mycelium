@@ -1601,6 +1601,10 @@ def _session_meta(thread: str, session: str = SID, **extra) -> dict:
     return {"type": "session_meta", "payload": payload}
 
 
+def _turn(kind: str, thread: str) -> dict:
+    return {"type": "event_msg", "payload": {"type": kind, "turn_id": f"turn-{thread}"}}
+
+
 def _main_stop(project: Path, monkeypatch: pytest.MonkeyPatch, transcript: Path) -> None:
     payload = {"session_id": SID, "transcript_path": str(transcript)}
     monkeypatch.setattr(sys, "stdin", stdio.StringIO(json.dumps(payload)))
@@ -1623,8 +1627,9 @@ def test_main_stop_closes_completed_subagent_call_from_its_own_rollout(
     _pre(project, "call_sub2", agent=SUB2)
     main = _transcript(tmp_path, {"type": "session_meta", "payload": {"id": SID, "session_id": SID}},
                        name=f"{DAY}/rollout-2026-12-14T01-43-34-{SID}.jsonl")
-    _transcript(tmp_path, _session_meta(SUB1), _item_completed("call_sub1", thread_id=SUB1),
-                _item_started("call_sub1_running", thread_id=SUB1),
+    _transcript(tmp_path, _session_meta(SUB1), _turn("task_started", SUB1),
+                _item_completed("call_sub1", thread_id=SUB1),
+                _item_started("call_sub1_running", thread_id=SUB1), _turn("task_complete", SUB1),
                 name=f"{DAY}/rollout-2026-12-14T01-43-43-{SUB1}.jsonl")
     _main_stop(project, monkeypatch, main)
     assert _end_reason(project, "call_sub1") == "host-completed"
@@ -1651,16 +1656,17 @@ def test_main_stop_subagent_rollout_lookup_fails_closed(
             }.get(case, _session_meta(SUB1))
     name = f"rollout-2026-12-14T01-43-43-{SUB1}.jsonl"
     completed = _item_completed("call_sub1", thread_id=SUB1)
+    ended = _turn("task_complete", SUB1)
     if case == "no-newline":
         path = tmp_path / "codex_home" / "sessions" / DAY / name
         path.write_text(json.dumps(meta)[:-5], encoding="utf-8")
     elif case == "symlink":
-        real = _transcript(tmp_path, meta, completed, name=f"elsewhere/{name}")
+        real = _transcript(tmp_path, meta, completed, ended, name=f"elsewhere/{name}")
         (tmp_path / "codex_home" / "sessions" / DAY / name).symlink_to(real)
     elif case == "other-directory":
-        _transcript(tmp_path, meta, completed, name=f"2020/01/01/{name}")
+        _transcript(tmp_path, meta, completed, ended, name=f"2020/01/01/{name}")
     else:
-        _transcript(tmp_path, meta, completed, name=f"{DAY}/{name}")
+        _transcript(tmp_path, meta, completed, ended, name=f"{DAY}/{name}")
     _main_stop(project, monkeypatch, main)
     assert _end_reason(project, "call_sub1") is None
 
@@ -1670,3 +1676,68 @@ def test_main_stop_ignores_unsafe_subagent_ids(tmp_path: Path) -> None:
                        name=f"{DAY}/rollout-x-{SID}.jsonl")
     for agent in ("", "../x", "a*b", "a/b", "x" * 200, None, 7):
         assert io.codex_subagent_transcript(str(main), SID, agent) is None
+
+
+def _main(tmp_path: Path) -> Path:
+    return _transcript(tmp_path, {"type": "session_meta", "payload": {"id": SID, "session_id": SID}},
+                       name=f"{DAY}/rollout-2026-12-14T01-43-34-{SID}.jsonl")
+
+
+def test_main_stop_waits_while_the_subagent_is_mid_turn_and_its_real_post_still_lands(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A yielded command can exit before its agent polls it. While the subagent is still in
+    its turn, the main Stop must not close the call, or the poll's real Post is lost."""
+    _pre(project, "call_sub1", agent=SUB1)
+    rollout = _transcript(tmp_path, _session_meta(SUB1), _turn("task_complete", SUB1),
+                          _turn("task_started", SUB1), _item_completed("call_sub1", thread_id=SUB1),
+                          name=f"{DAY}/rollout-2026-12-14T01-43-43-{SUB1}.jsonl")
+    _main_stop(project, monkeypatch, _main(tmp_path))
+    assert _end_reason(project, "call_sub1") is None
+    (project / "out" / "made.txt").write_text("x", encoding="utf-8")
+    obs = _post(project, "call_sub1", agent=SUB1)
+    assert obs["status"] != "unavailable", obs
+    assert io.codex_rollout_idle(str(rollout)) is False
+
+
+@pytest.mark.parametrize("end", ["task_complete", "turn_aborted"])
+def test_codex_rollout_idle_reads_the_last_turn_event(tmp_path: Path, end: str) -> None:
+    idle = _transcript(tmp_path, _turn("task_started", SUB1), _turn(end, SUB1), name="2026/idle.jsonl")
+    busy = _transcript(tmp_path, _turn(end, SUB1), _turn("task_started", SUB1), name="2026/busy.jsonl")
+    none = _transcript(tmp_path, _item_completed("c", thread_id=SUB1), name="2026/none.jsonl")
+    torn = _transcript(tmp_path, _turn(end, SUB1), '{"type":"event_msg","payload":{"type":"task_started"',
+                       name="2026/torn.jsonl")
+    assert io.codex_rollout_idle(str(idle)) is True
+    assert [io.codex_rollout_idle(str(p)) for p in (busy, none, torn)] == [False, False, False]
+
+
+@pytest.mark.parametrize("header", ["[]", "null", "7", '"x"'])
+def test_malformed_subagent_header_does_not_stop_a_valid_sibling(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, header: str
+) -> None:
+    _pre(project, "call_sub1", agent=SUB1)
+    _pre(project, "call_sub2", agent=SUB2)
+    _transcript(tmp_path, header, _item_completed("call_sub1", thread_id=SUB1), _turn("task_complete", SUB1),
+                name=f"{DAY}/rollout-2026-12-14T01-43-43-{SUB1}.jsonl")
+    _transcript(tmp_path, _session_meta(SUB2), _item_completed("call_sub2", thread_id=SUB2),
+                _turn("task_complete", SUB2), name=f"{DAY}/rollout-2026-12-14T01-43-44-{SUB2}.jsonl")
+    _main_stop(project, monkeypatch, _main(tmp_path))
+    assert _end_reason(project, "call_sub1") is None
+    assert _end_reason(project, "call_sub2") == "host-completed"
+
+
+def test_main_stop_finds_a_subagent_rollout_in_the_folder_of_its_calls_start_day(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A resumed session: the subagent started on an earlier day than both the parent's
+    rollout folder and today."""
+    then_ns = 1_578_000_000 * 1_000_000_000  # early January 2020
+    real_time_ns = io.time.time_ns
+    monkeypatch.setattr(io.time, "time_ns", lambda: then_ns)
+    _pre(project, "call_sub1", agent=SUB1)
+    monkeypatch.setattr(io.time, "time_ns", real_time_ns)
+    day = time.strftime("%Y/%m/%d", time.localtime(then_ns // 1_000_000_000))
+    _transcript(tmp_path, _session_meta(SUB1), _item_completed("call_sub1", thread_id=SUB1),
+                _turn("task_complete", SUB1), name=f"{day}/rollout-2020-01-02T00-00-00-{SUB1}.jsonl")
+    _main_stop(project, monkeypatch, _main(tmp_path))
+    assert _end_reason(project, "call_sub1") == "host-completed"

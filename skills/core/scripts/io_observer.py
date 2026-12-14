@@ -1418,17 +1418,22 @@ def _codex_session_meta_matches(transcript: str, session: str, agent: str) -> bo
         line = json.loads(head[:end])
     except ValueError:
         return False
-    payload = line.get("payload") if isinstance(line, dict) else None
+    if not isinstance(line, dict):
+        return False
+    payload = line.get("payload")
     return (line.get("type") == "session_meta" and isinstance(payload, dict)
             and payload.get("id") == agent and payload.get("session_id") == session)
 
 
-def codex_subagent_transcript(main_transcript: Any, session: str, agent: Any) -> str | None:
+def codex_subagent_transcript(
+    main_transcript: Any, session: str, agent: Any, started_ns: Any = ()
+) -> str | None:
     """The rollout of Codex subagent thread ``agent`` in ``session``, or None.
 
     Codex writes each subagent's turn to its own `rollout-<time>-<thread id>.jsonl`
-    beside the parent's. Looks only in the main transcript's folder and today's
-    (local and UTC) date folders under the sessions root, and accepts a file only if it is
+    in the date folder of the day it started. Looks only in the main transcript's folder,
+    today's (local and UTC) date folders, and the date folders of ``started_ns`` (the open
+    calls' start times, at most 8) under the sessions root, and accepts a file only if it is
     contained like any Codex transcript and its `session_meta` names this thread and
     session."""
     if not isinstance(agent, str) or not _CODEX_THREAD_RX.fullmatch(agent):
@@ -1439,7 +1444,12 @@ def codex_subagent_transcript(main_transcript: Any, session: str, agent: Any) ->
     if root is None:
         return None
     folders = [Path(main_transcript).parent]
-    for moment in (time.localtime(), time.gmtime()):
+    moments = [time.localtime(), time.gmtime()]
+    for wall_ns in sorted({n for n in started_ns if isinstance(n, int) and n > 0})[:8]:
+        seconds = wall_ns // 1_000_000_000
+        with contextlib.suppress(OverflowError, OSError, ValueError):
+            moments += [time.localtime(seconds), time.gmtime(seconds)]
+    for moment in moments:
         folder = root.joinpath(*time.strftime("%Y %m %d", moment).split())
         if folder not in folders:
             folders.append(folder)
@@ -1458,31 +1468,65 @@ def codex_subagent_transcript(main_transcript: Any, session: str, agent: Any) ->
     return None
 
 
+_CODEX_TURN_EVENTS = {b"task_started": False, b"task_complete": True, b"turn_aborted": True}
+
+
+def codex_rollout_idle(transcript: Any) -> bool:
+    """True when a Codex rollout's last turn event is an end (`task_complete` or
+    `turn_aborted`), not a `task_started`: the thread is between turns, so no poll of a
+    yielded command, and so no real PostToolUse, can still come from its current turn.
+    No turn event in the tail, or a torn line naming one, is not idle."""
+    lines = _read_transcript_tail_lines(transcript)
+    if lines is None:
+        return False
+    idle: bool | None = None
+    for raw in lines:
+        stripped = raw.strip()
+        if not any(tag in stripped for tag in _CODEX_TURN_EVENTS):
+            continue
+        try:
+            line = json.loads(stripped)
+        except ValueError:
+            return False
+        payload = line.get("payload") if isinstance(line, dict) else None
+        kind = payload.get("type") if isinstance(payload, dict) else None
+        if (line.get("type") == "event_msg" and isinstance(kind, str)
+                and kind.encode() in _CODEX_TURN_EVENTS):
+            idle = _CODEX_TURN_EVENTS[kind.encode()]
+    return idle is True
+
+
 def close_codex_subagents_completed(
     state_dir: Path, *, host: str, session: str, transcript: Any
 ) -> list[str]:
     """At a main-agent Stop, close open subagent Bash calls of this session that each
-    subagent's own rollout shows exited (``close_codex_completed`` with that agent).
+    subagent's own rollout shows exited (``close_codex_completed`` with that agent), once
+    that subagent is idle (``codex_rollout_idle``).
 
     Codex 0.177.3 sends no Stop for a subagent, only the main agent's, so without this a
-    subagent's yielded call that exited unpolled stayed open. A call still running, or a
-    subagent whose rollout cannot be found and matched, stays open for a later Stop."""
+    subagent's yielded call that exited unpolled stayed open. A subagent still in a turn may
+    yet poll its command and send the real PostToolUse, so its calls wait. A call still
+    running, a subagent whose rollout cannot be found and matched, and subagents left when
+    the shared budget (LOCK_WAIT_SECONDS) runs out all stay open for a later Stop."""
     if host != "codex":
         return []
     path = journal_path(state_dir)
     io_root = state_dir / "io"
     if not path.exists() or not _io_dir_chain_safe(io_root, path.parent):
         return []
-    agents = sorted({
-        i.agent for i in _intervals(_journal_records(path)).values()  # lock-free: a hint only
+    started: dict[str, set[int]] = {}
+    for i in _intervals(_journal_records(path)).values():  # lock-free: a hint only
         if (i.post_seq is None and isinstance(i.agent, str) and i.agent
-            and not i.background and not i.detached and i.command_checked
-            and i.tool == "Bash" and i.host == host and i.session == session)
-    })
+                and not i.background and not i.detached and i.command_checked
+                and i.tool == "Bash" and i.host == host and i.session == session):
+            started.setdefault(i.agent, set()).add(i.pre_wall_ns)
     closed: list[str] = []
-    for agent in agents[:MAX_CODEX_SUBAGENTS_PER_STOP]:
-        rollout = codex_subagent_transcript(transcript, session, agent)
-        if rollout is not None:
+    deadline = time.monotonic() + LOCK_WAIT_SECONDS
+    for agent in sorted(started)[:MAX_CODEX_SUBAGENTS_PER_STOP]:
+        if time.monotonic() >= deadline:
+            break
+        rollout = codex_subagent_transcript(transcript, session, agent, started[agent])
+        if rollout is not None and codex_rollout_idle(rollout):
             closed += close_codex_completed(state_dir, host=host, session=session,
                                             transcript=rollout, agent=agent)
     return closed

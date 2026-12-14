@@ -468,7 +468,10 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
   `SubagentStop` event, but Mycelium doesn't register it, because a new hook
   needs every user to re-trust. Instead, the main `Stop` finds each open
   subagent's own rollout and closes the yielded calls that rollout shows
-  exited (`close_codex_subagents_completed`). The rollout is
+  exited (`close_codex_subagents_completed`), but only once the subagent is
+  idle, meaning its rollout's last turn event is `task_complete` or
+  `turn_aborted`. Mid-turn, the subagent may still poll the command and send
+  the real PostToolUse. The rollout is
   `rollout-<time>-<thread id>.jsonl` beside the parent's, and its first line
   is `session_meta` with `id` (the thread) and `session_id` (the parent
   session). Its completion records carry the subagent's own `thread_id`. To
