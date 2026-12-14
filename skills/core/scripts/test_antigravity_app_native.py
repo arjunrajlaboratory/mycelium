@@ -504,6 +504,85 @@ def test_unposted_command_states_fails_closed_unless_proven_terminal(home):
         db.close()
 
 
+def test_unposted_command_states_enforces_expected_calls(home):
+    """When expected_calls constrains a step to a specific native call_id, a replacement row
+    with a different call_id (whether DONE or terminal NotDone) must keep the step in `active`
+    and stay excluded from `found`; malformed expected call values also fail closed."""
+    home, repo = home
+    db = Store(home)
+    try:
+        db.put(5, command_payload(str(repo), step=5, call_id="call-orig-5"))  # DONE + matches -> inactive
+        db.put(6, command_payload(str(repo), step=6, call_id="call-repl-6"))  # DONE + mismatch -> active
+        db.put(7, command_payload(str(repo), step=7, call_id="call-repl-7", status=6,
+                                  completed=False, typed=False, block=False))  # CANCELED + mismatch -> active, not in found
+        db.put(8, command_payload(str(repo), step=8, call_id="call-orig-8", status=6,
+                                  completed=False, typed=False, block=False))  # CANCELED + matches -> inactive, in found
+        db.put(9, command_payload(str(repo), step=9, call_id="call-free-9"))  # unconstrained DONE -> inactive
+        db.put(10, command_payload(str(repo), step=10, call_id="call-orig-10"))  # malformed expected -> active
+        found, active = store.unposted_command_states(
+            CID,
+            [5, 6, 7, 8, 9, 10],
+            expected_calls={5: "call-orig-5", 6: "call-orig-6", 7: "call-orig-7", 8: "call-orig-8", 10: ""},
+        )
+        assert active == {6, 7, 10}
+        assert set(found) == {8}
+        # Malformed non-dict expected_calls also fails closed.
+        bad_found, bad_active = store.unposted_command_states(CID, [5, 8], expected_calls=["call-orig-5"])
+        assert bad_found == {} and bad_active == {5, 8}
+    finally:
+        db.close()
+
+
+def test_unposted_command_states_reports_observed_calls(home):
+    """P1 #1 unit: unposted_command_states reports every validated built-in run_command call_id
+    via observed_calls (RUNNING, WAITING, CANCELED, DONE, timed_out, unknown_exit) without
+    reporting a replacement call_id that disagrees with expected_calls."""
+    home, repo = home
+    db = Store(home)
+    try:
+        db.put(5, command_payload(str(repo), step=5, call_id="call-run-5", status=2,
+                                  completed=False, typed=False, block=False))
+        db.put(6, command_payload(str(repo), step=6, call_id="call-wait-6", status=9,
+                                  completed=False, typed=False, block=False))
+        db.put(7, command_payload(str(repo), step=7, call_id="call-to-7", timed_out=True))
+        db.put(8, command_payload(str(repo), step=8, call_id="call-unk-8", unknown=True))
+        db.put(9, command_payload(str(repo), step=9, call_id="call-done-9"))
+        db.put(10, command_payload(str(repo), step=10, call_id="call-repl-10"))
+        observed = {}
+        found, active = store.unposted_command_states(
+            CID,
+            [5, 6, 7, 8, 9, 10],
+            expected_calls={10: "call-orig-10"},
+            observed_calls=observed,
+        )
+        assert active == {5, 6, 7, 8, 10}
+        assert set(found) == {6}
+        assert observed == {
+            5: "call-run-5",
+            6: "call-wait-6",
+            7: "call-to-7",
+            8: "call-unk-8",
+            9: "call-done-9",
+        }
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("flag", [{"timed_out": True}, {"unknown": True}], ids=["timed-out", "unknown-exit"])
+def test_command_unverified_preserves_validated_call_id(home, flag):
+    """P1 #2 unit: when command() rejects a decoded run_command row (timed_out / unknown_exit),
+    the raised Unverified carries the validated call_id so hooks can still preserve it."""
+    home, repo = home
+    db = Store(home)
+    try:
+        db.put(5, command_payload(str(repo), step=5, call_id="call-orig-5", **flag))
+        with pytest.raises(store.Unverified) as excinfo:
+            store.command(CID, 5, COMMAND)
+        assert excinfo.value.call_id == "call-orig-5"
+    finally:
+        db.close()
+
+
 # ---- Rejected evidence stays unresolved, never reaches lineage -----------------------------------
 
 def assert_unresolved(repo, calls, step="5"):

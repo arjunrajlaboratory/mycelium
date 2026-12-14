@@ -120,6 +120,10 @@ MAX_JSON_DEPTH = 64
 class Unverified(Exception):
     """The native store does not prove this exact step."""
 
+    def __init__(self, message="", *, call_id=None):
+        super().__init__(message)
+        self.call_id = call_id
+
 
 class UnrecognizedShape(Unverified):
     """A completed built-in edit's native record does not have the assumed shape.
@@ -528,33 +532,39 @@ def _decode_tool(cid, step, status, payload, tool_names, expected_type):
         # that is not an unrecognised edit shape.
         raise NotDone(f"{_NOT_DONE_REASONS.get(status, 'native step did not complete')} (status {status})",
                       status, call_id, _not_done_args(call))
-    _message(metadata, 8)  # completed_at must be present on a terminal row
     try:
-        response = _message(_message(root, 140), 2)
-        typed = _message(response, 6)
-        type_url = _text(typed, 1)
+        _message(metadata, 8)  # completed_at must be present on a terminal row
+        try:
+            response = _message(_message(root, 140), 2)
+            typed = _message(response, 6)
+            type_url = _text(typed, 1)
+        except Unverified as error:
+            if name in EDIT_TOOLS and expected_type == FILE_EDIT_TYPE:
+                raise UnrecognizedShape(f"native edit result has no typed record ({error})") from error
+            raise
+        if type_url != expected_type:
+            if name in EDIT_TOOLS and expected_type == FILE_EDIT_TYPE:
+                raise UnrecognizedShape("native edit result type is not the assumed FileEdit")
+            raise Unverified("native result has an unexpected type")
+        # Arguments are parsed only after tool and result type are identified; only a
+        # supported FileEdit gets the larger bound. Their content is never returned.
+        limit = MAX_EDIT_ARGS if name in EDIT_TOOLS and expected_type == FILE_EDIT_TYPE else MAX_TEXT
+        args = _loads_unique_json(_text(call, 3, limit=limit))
+        if not isinstance(args, dict):
+            raise Unverified("native tool arguments are not an object")
+        return name, call_id, args, fields(_one(typed, 2, 2)), response, source_step
     except Unverified as error:
-        if name in EDIT_TOOLS and expected_type == FILE_EDIT_TYPE:
-            raise UnrecognizedShape(f"native edit result has no typed record ({error})") from error
+        if error.call_id is None:
+            error.call_id = call_id
         raise
-    if type_url != expected_type:
-        if name in EDIT_TOOLS and expected_type == FILE_EDIT_TYPE:
-            raise UnrecognizedShape("native edit result type is not the assumed FileEdit")
-        raise Unverified("native result has an unexpected type")
-    # Arguments are parsed only after tool and result type are identified; only a
-    # supported FileEdit gets the larger bound. Their content is never returned.
-    limit = MAX_EDIT_ARGS if name in EDIT_TOOLS and expected_type == FILE_EDIT_TYPE else MAX_TEXT
-    args = _loads_unique_json(_text(call, 3, limit=limit))
-    if not isinstance(args, dict):
-        raise Unverified("native tool arguments are not an object")
-    return name, call_id, args, fields(_one(typed, 2, 2)), response, source_step
 
 
 # Payload bytes one unposted-command batch reads at most (the Stop-time edit scan's bound).
 MAX_UNPOSTED_BYTES = 4 * 1024 * 1024
 
 
-def unposted_command_states(cid, steps, *, root=None, deadline=None):
+def unposted_command_states(cid, steps, *, root=None, deadline=None, expected_calls=None,
+                            observed_calls=None):
     """(not_done_map, active_steps) for run_command steps that got a PreToolUse and no PostToolUse.
 
     ``not_done_map`` is {step: NotDone} for rows the host definitely reported as not done with
@@ -562,14 +572,21 @@ def unposted_command_states(cid, steps, *, root=None, deadline=None):
     set of requested steps not proven to have reached a terminal state: every requested step
     starts in ``active_steps`` and is removed only when its row is read cleanly and proves
     either DONE or a terminal (non-in-progress) NotDone for this exact conversation, step, and
-    built-in ``run_command``. Missing rows, RUNNING/in-progress rows, undecodable/Unverified
-    rows, duplicate/oversized rows, steps past bounds, deadline expiry, and store errors all
-    stay in ``active_steps`` (fail closed).
+    built-in ``run_command``. When ``expected_calls`` maps ``step`` to a non-None value, the
+    decoded row's ``call_id`` must also equal that non-empty string (both on DONE and NotDone);
+    a replacement or malformed expectation stays in ``active_steps`` and is excluded from
+    ``not_done_map``. When ``observed_calls`` is provided (a ``dict``), every validated built-in
+    ``run_command`` ``call_id`` observed for ``(cid, step)`` (unless rejected by ``expected_calls``)
+    is recorded as ``observed_calls[step] = call_id``. Missing rows, RUNNING/in-progress rows,
+    undecodable/Unverified rows, duplicate/oversized rows, steps past bounds, deadline expiry,
+    and store errors all stay in ``active_steps`` (fail closed).
     """
     all_steps = sorted({s for s in steps if isinstance(s, int) and not isinstance(s, bool) and s >= 0})
     if not all_steps:
         return {}, set()
     active = set(all_steps)
+    if expected_calls is not None and not isinstance(expected_calls, dict):
+        return {}, active
     kept = all_steps[:MAX_EXACT_STEPS]
     if deadline is not None and time.monotonic() >= deadline:
         return {}, active
@@ -611,20 +628,38 @@ def unposted_command_states(cid, steps, *, root=None, deadline=None):
     for step in sorted(rows):
         if deadline is not None and time.monotonic() > deadline:
             break
+        has_expected = expected_calls is not None and step in expected_calls and expected_calls[step] is not None
+        expected_call = expected_calls[step] if has_expected else None
+        if has_expected and (not isinstance(expected_call, str) or not expected_call):
+            continue
         try:
             status, payload = _checked_row(rows[step])
-            result = _decode_tool(cid, step, status, payload, {"run_command"}, RUN_COMMAND_TYPE)[3]
+            _, call_id, _, result, _, _ = _decode_tool(
+                cid, step, status, payload, {"run_command"}, RUN_COMMAND_TYPE
+            )
+            if has_expected and call_id != expected_call:
+                continue
+            if observed_calls is not None and isinstance(call_id, str) and call_id:
+                observed_calls[step] = call_id
             if not _flag(result, 2) and not _flag(result, 8):
                 active.discard(step)
-        except Pending:
-            pass
+        except Pending as pending:
+            if (observed_calls is not None and isinstance(pending.call_id, str) and pending.call_id
+                    and (not has_expected or pending.call_id == expected_call)):
+                observed_calls[step] = pending.call_id
         except NotDone as not_done:
+            if has_expected and not_done.call_id != expected_call:
+                continue
+            if observed_calls is not None and isinstance(not_done.call_id, str) and not_done.call_id:
+                observed_calls[step] = not_done.call_id
             if command_args_supported(not_done.call_args):
                 found[step] = not_done
             if not_done.status in TERMINAL_NOT_DONE_STATUSES:
                 active.discard(step)
-        except Unverified:
-            pass
+        except Unverified as err:
+            if (observed_calls is not None and isinstance(err.call_id, str) and err.call_id
+                    and (not has_expected or err.call_id == expected_call)):
+                observed_calls[step] = err.call_id
     return found, active
 
 
@@ -658,31 +693,37 @@ def command(cid, step, expected, *, root=None):
     except NotDone as not_done:
         # The host's status describes this hook call only if the row is that exact command.
         if not command_args_supported(not_done.call_args) or not_done.call_args.get("CommandLine") != expected:
-            raise Unverified("native command arguments differ from the hook call") from not_done
+            raise Unverified("native command arguments differ from the hook call",
+                             call_id=not_done.call_id) from not_done
         raise
-    if not command_args_supported(args) or args.get("CommandLine") != expected:
-        raise Unverified("native command arguments differ from the hook call")
-    exit_code = _int32(_one(result, 1, 0, required=False) or 0)
-    bypass = args.get("BypassSandbox", False) is True
-    sandbox = _message(result, 3, required=not bypass)
-    if _flag(result, 2) or _flag(result, 8):
-        raise Unverified("native command timed out or has an unknown exit")
-    if _flag(result, 4):
-        raise Unverified("native command used trusted CLI execution")
-    sandboxed = False if sandbox is None else _flag(sandbox, 1)
-    if not bypass and not sandboxed:
-        raise Unverified("native command did not run in the App sandbox")
-    command_line, cwd = _text(result, 6), _text(result, 7)
-    if command_line != expected:
-        raise Unverified("native command line differs from the hook call")
-    # Structured terminal block; field 4 (stdout) is never decoded.
-    block = _message(_message(_message(response, 3), 10), 3)
-    explicit = _one(block, 3, 0)
-    if (_text(block, 1) != command_line or _text(block, 2) != cwd or
-            _int32(explicit) != exit_code):
-        raise Unverified("typed command result and terminal block disagree")
-    if not cwd or "\0" in cwd or not os.path.isabs(cwd) or os.path.normpath(cwd) != cwd:
-        raise Unverified("native working directory is not canonical")
+    try:
+        if not command_args_supported(args) or args.get("CommandLine") != expected:
+            raise Unverified("native command arguments differ from the hook call")
+        exit_code = _int32(_one(result, 1, 0, required=False) or 0)
+        bypass = args.get("BypassSandbox", False) is True
+        sandbox = _message(result, 3, required=not bypass)
+        if _flag(result, 2) or _flag(result, 8):
+            raise Unverified("native command timed out or has an unknown exit")
+        if _flag(result, 4):
+            raise Unverified("native command used trusted CLI execution")
+        sandboxed = False if sandbox is None else _flag(sandbox, 1)
+        if not bypass and not sandboxed:
+            raise Unverified("native command did not run in the App sandbox")
+        command_line, cwd = _text(result, 6), _text(result, 7)
+        if command_line != expected:
+            raise Unverified("native command line differs from the hook call")
+        # Structured terminal block; field 4 (stdout) is never decoded.
+        block = _message(_message(_message(response, 3), 10), 3)
+        explicit = _one(block, 3, 0)
+        if (_text(block, 1) != command_line or _text(block, 2) != cwd or
+                _int32(explicit) != exit_code):
+            raise Unverified("typed command result and terminal block disagree")
+        if not cwd or "\0" in cwd or not os.path.isabs(cwd) or os.path.normpath(cwd) != cwd:
+            raise Unverified("native working directory is not canonical")
+    except Unverified as error:
+        if error.call_id is None:
+            error.call_id = call_id
+        raise
     return {"call_id": call_id, "cwd": cwd, "exit_code": exit_code, "source_step": source_step,
             "started_ns": _step_time_ns(payload, STEP_STARTED_AT)}
 

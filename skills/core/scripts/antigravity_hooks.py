@@ -1052,13 +1052,20 @@ def read_state(path, cid):
         if store_root() is not None:
             app_pending = turn.setdefault("app_pending", {})
             bindings = turn.setdefault("app_bindings", {})
-            if (not isinstance(app_pending, dict) or not isinstance(bindings, dict) or any(
+            command_calls = turn.setdefault("app_command_calls", {})
+            command_conflicts = turn.setdefault("app_command_conflicts", [])
+            if (not isinstance(app_pending, dict) or not isinstance(bindings, dict) or
+                    not isinstance(command_calls, dict) or not isinstance(command_conflicts, list) or any(
                     not step.isdigit() or not isinstance(binding, dict) or set(binding) != {"command", "call_id"} or
                     not isinstance(binding["command"], str) or len(binding["command"]) > 65536 or
                     not isinstance(binding["call_id"], str) or not 0 < len(binding["call_id"]) <= 256
                     for step, binding in app_pending.items()) or any(
                     not step.isdigit() or not isinstance(call, str) or not 0 < len(call) <= 256
-                    for step, call in bindings.items())):
+                    for step, call in bindings.items()) or any(
+                    not step.isdigit() or not isinstance(call, str) or not 0 < len(call) <= 256
+                    for step, call in command_calls.items()) or any(
+                    not isinstance(step, str) or not step.isdigit()
+                    for step in command_conflicts)):
                 raise ValueError("Invalid pending App command binding")
             recovery = turn.get("edit_recovery")
             if recovery is not None and (
@@ -1502,19 +1509,21 @@ def _dispatch(event, payload, plugin_root, host):
 
     def app_command(step, command):
         """Cached (kind, value) for one App command step; kind is pending, verified, not_done (the
-        host's own row says this call did not finish) or unresolved."""
+        host's own row says this call did not finish) or unresolved (carrying any validated
+        built-in ``run_command`` ``call_id`` when known, else ``None``)."""
         if (step, command) not in evidence:
             try:
                 found = app_store.command(cid, step, command, root=native_store)
                 root = contained_root(found["cwd"], roots)
                 outcome = ("verified", dict(found, root=root)) if root and Path(found["cwd"]).is_dir() else \
-                    ("unresolved", None)
+                    ("unresolved", found.get("call_id"))
             except app_store.Pending as running:
                 outcome = ("pending", running.call_id)
             except app_store.NotDone as not_done:  # this exact call, and the host says it did not finish
                 outcome = ("not_done", {"call_id": not_done.call_id, "reason": str(not_done)[:300]})
-            except app_store.Unverified:
-                outcome = ("unresolved", None)
+            except app_store.Unverified as err:
+                err_call = err.call_id if isinstance(getattr(err, "call_id", None), str) and err.call_id else None
+                outcome = ("unresolved", err_call)
             evidence[(step, command)] = outcome
         return evidence[(step, command)]
 
@@ -1551,12 +1560,38 @@ def _dispatch(event, payload, plugin_root, host):
         app_kind, targets, app_read = app_tool(payload, roots)
     elif event == "PostToolUse":
         targets = ide_targets(payload, roots)
+    # Cross-root command call_id bindings and conflicts for the same (user_step, step)
+    # across mounted roots on PostToolUse, PreInvocation, and Stop, computed before
+    # pending commands settle so no root settles or closes a step whose call_id
+    # disagrees or conflicts with another mounted root.
+    shared_command_calls = {}
+    shared_command_conflicts = set()
     # A later root's receipt must not fail preflight after an earlier root starts.
     for root in roots:
         prior = read_state(directories[root] / "native-state.json", cid)
         candidates = [n for n in observed_turns + [int(k) for k in prior["turns"]] if n <= boundary]
         if candidates:
-            stop_receipt_path(root, f"{cid}-turn-{max(candidates)}")
+            prior_step = max(candidates)
+            stop_receipt_path(root, f"{cid}-turn-{prior_step}")
+            if app and event in ("PostToolUse", "PreInvocation", "Stop"):
+                prior_turn = prior["turns"].get(str(prior_step))
+                if isinstance(prior_turn, dict):
+                    for step_key, c in (prior_turn.get("app_command_calls") or {}).items():
+                        if step_key.isdigit() and isinstance(c, str) and c:
+                            shared_command_calls.setdefault((prior_step, int(step_key)), set()).add(c)
+                    for step_key, c in (prior_turn.get("app_bindings") or {}).items():
+                        if step_key.isdigit() and isinstance(c, str) and c:
+                            shared_command_calls.setdefault((prior_step, int(step_key)), set()).add(c)
+                    for step_key, b in (prior_turn.get("app_pending") or {}).items():
+                        c = b.get("call_id") if isinstance(b, dict) else None
+                        if step_key.isdigit() and isinstance(c, str) and c:
+                            shared_command_calls.setdefault((prior_step, int(step_key)), set()).add(c)
+                    for step_key in prior_turn.get("app_command_conflicts") or ():
+                        if isinstance(step_key, str) and step_key.isdigit():
+                            shared_command_conflicts.add((prior_step, int(step_key)))
+    for scope_key, call_set in shared_command_calls.items():
+        if len(call_set) > 1:
+            shared_command_conflicts.add(scope_key)
     injected, emitted_context_tokens, reasons = [], [], []
     # (root, session id, notice token, root label): lint Stop summaries, run after every root is saved
     stop_lint = []
@@ -1596,7 +1631,8 @@ def _dispatch(event, payload, plugin_root, host):
                 turn = {"status": "active", "actions": {}, "retries": 0, "context": [],
                         "uncertain": False, "pending_commands": {}, "reminders": {}}
                 if app:
-                    turn.update(unresolved_commands={}, app_pending={}, app_bindings={})
+                    turn.update(unresolved_commands={}, app_pending={}, app_bindings={},
+                                app_command_calls={}, app_command_conflicts=[])
                 state["turns"][key] = turn
                 turn["actions"]["startup"] = "running"
                 save()
@@ -1690,19 +1726,126 @@ def _dispatch(event, payload, plugin_root, host):
                                 "delivered at PreInvocation:\n" + reminder)
                     save()
 
+            def is_call_reused(step_key, call_id):
+                """True when ``call_id`` is already associated with a different step of this turn
+                (verified binding, pending call, observed command call, or cross-root call)."""
+                if not isinstance(call_id, str) or not call_id:
+                    return False
+                if any(c == call_id and s != step_key for s, c in turn.get("app_bindings", {}).items()):
+                    return True
+                if any(c == call_id and s != step_key for s, c in turn.get("app_command_calls", {}).items()):
+                    return True
+                if any(
+                    isinstance(b, dict) and b.get("call_id") == call_id and s != step_key
+                    for s, b in turn.get("app_pending", {}).items()
+                ):
+                    return True
+                step_int = int(step_key)
+                return any(
+                    u == user_step and s != step_int and call_id in calls
+                    for (u, s), calls in shared_command_calls.items()
+                )
+
+            def mark_command_conflict(step_key):
+                """Durably mark ``step_key`` conflicted so no replacement row may settle or close it."""
+                conflicts = turn.setdefault("app_command_conflicts", [])
+                if step_key not in conflicts:
+                    conflicts.append(step_key)
+                    conflicts.sort(key=int)
+                shared_command_conflicts.add((user_step, int(step_key)))
+
+            def resolve_command_identity(step_key, expected_call=None):
+                """Authoritative (bound_call, conflicted) for ``step_key`` across this turn and mounted roots."""
+                step_int = int(step_key)
+                known_calls = set(shared_command_calls.get((user_step, step_int), ()))
+                for candidate in (
+                    turn.get("app_command_calls", {}).get(step_key),
+                    turn.get("app_bindings", {}).get(step_key),
+                    (turn.get("app_pending", {}).get(step_key) or {}).get("call_id"),
+                    expected_call,
+                ):
+                    if isinstance(candidate, str) and candidate:
+                        known_calls.add(candidate)
+                conflicted = (
+                    step_key in turn.get("app_command_conflicts", [])
+                    or (user_step, step_int) in shared_command_conflicts
+                    or len(known_calls) > 1
+                )
+                if conflicted:
+                    return None, True
+                return (next(iter(known_calls)) if known_calls else None), False
+
+            def note_error_run_command_call_id(step):
+                """Best-effort native call_id extraction for an error-bearing run_command PostToolUse."""
+                step_key = str(step)
+                bound, conflicted = resolve_command_identity(step_key)
+                if conflicted:
+                    mark_command_conflict(step_key)
+                    return
+                if isinstance(bound, str) and 0 < len(bound) <= 256:
+                    turn.setdefault("app_command_calls", {}).setdefault(step_key, bound)
+                    shared_command_calls.setdefault((user_step, step), set()).add(bound)
+                cache_key = ("error-call-id", step)
+                if cache_key not in evidence:
+                    observed = {}
+                    try:
+                        app_store.unposted_command_states(
+                            cid, [step], root=native_store,
+                            deadline=time.monotonic() + min(APP_UNPOSTED_LOOKUP_SECONDS, 1.5),
+                            observed_calls=observed,
+                        )
+                    except Exception:
+                        pass
+                    evidence[cache_key] = observed.get(step)
+                obs_call = evidence[cache_key]
+                if isinstance(obs_call, str) and 0 < len(obs_call) <= 256:
+                    if is_call_reused(step_key, obs_call) or (bound and obs_call != bound):
+                        mark_command_conflict(step_key)
+                    else:
+                        turn.setdefault("app_command_calls", {}).setdefault(step_key, obs_call)
+                        shared_command_calls.setdefault((user_step, step), set()).add(
+                            turn["app_command_calls"][step_key]
+                        )
+
             def settle_app_command(step_key, command, expected_call=None):
                 """Bind one App command step to its exact native call, once, or leave it unresolved."""
                 unresolved, pending, bindings = (turn["unresolved_commands"], turn["app_pending"],
                                                  turn["app_bindings"])
+                command_calls = turn.setdefault("app_command_calls", {})
+                bound, conflicted = resolve_command_identity(step_key, expected_call)
+                if conflicted:
+                    mark_command_conflict(step_key)
+                    pending.pop(step_key, None)
+                    unresolved.setdefault(step_key, UNRESOLVED_TEMPLATE.format(label=label))
+                    save()
+                    return
                 kind, value = app_command(int(step_key), command)
+                call = (
+                    value if kind in ("pending", "unresolved") and isinstance(value, str) and value
+                    else value["call_id"] if kind in ("verified", "not_done")
+                    else None
+                )
+                reused = is_call_reused(step_key, call)
+                stale = kind == "verified" and value["source_step"] < user_step
+                if reused:
+                    mark_command_conflict(step_key)
+                # Preserve the earliest native call_id observed for this step (never
+                # overwritten by a replacement row), even if the step is already
+                # unresolved or rejected for execution provenance (e.g. timed_out).
+                first_call = (
+                    bound if isinstance(bound, str) and 0 < len(bound) <= 256
+                    else call if isinstance(call, str) and 0 < len(call) <= 256 and not reused and not stale
+                    else None
+                )
+                if first_call is not None:
+                    command_calls.setdefault(step_key, first_call)
+                    shared_command_calls.setdefault((user_step, int(step_key)), set()).add(
+                        command_calls[step_key]
+                    )
                 if step_key in unresolved:  # historical unresolved state is never upgraded
                     pending.pop(step_key, None)
                     save()
                     return
-                call = value if kind == "pending" else value["call_id"] if kind in ("verified", "not_done") else None
-                bound = bindings.get(step_key, expected_call)
-                reused = any(c == call and s != step_key for s, c in bindings.items())
-                stale = kind == "verified" and value["source_step"] < user_step
                 if kind in ("unresolved", "not_done") or (bound and call != bound) or reused or stale:
                     pending.pop(step_key, None)
                     # The host's reason only for the exact call this step is (or was) bound to.
@@ -1749,27 +1892,70 @@ def _dispatch(event, payload, plugin_root, host):
                                 if str(step) not in known and step > user_step]
                 open_steps, unknown_open = open_foreground_command_intervals(root, session_id)
                 all_steps = sorted(set(record_steps) | set(open_steps))
-                wanted = [step for step in all_steps if ("unposted", step) not in evidence]
+                command_calls = turn.setdefault("app_command_calls", {})
+                expected_calls = {}
+                conflicted_steps = set()
+                changed = False
+                for step in all_steps:
+                    step_key = str(step)
+                    expected, conflicted = resolve_command_identity(step_key)
+                    if conflicted:
+                        conflicted_steps.add(step)
+                        if step_key not in turn.get("app_command_conflicts", []):
+                            mark_command_conflict(step_key)
+                            changed = True
+                    elif expected is not None:
+                        expected_calls[step] = expected
+                        shared_command_calls.setdefault((user_step, step), set()).add(expected)
+                        if 0 < len(expected) <= 256 and step_key not in command_calls:
+                            command_calls[step_key] = expected
+                            changed = True
+                query_steps = [step for step in all_steps if step not in conflicted_steps]
+                wanted = [step for step in query_steps
+                          if ("unposted", step, expected_calls.get(step)) not in evidence]
                 if wanted:
                     # One snapshot for every step (and every root) of this dispatch, inside the
                     # shared Stop budget: each snapshot copies the whole store and its WAL.
                     lookup_deadline = min(time.monotonic() + APP_UNPOSTED_LOOKUP_SECONDS,
                                           app_stop_deadline - APP_FINALIZE_RESERVE_SECONDS
                                           - app_store.SCAN_SECONDS - APP_RECOVERY_BATCH_MIN_SECONDS)
-                    found, active = app_store.unposted_command_states(cid, wanted, root=native_store,
-                                                                      deadline=lookup_deadline)
+                    wanted_expected = {step: expected_calls[step] for step in wanted if step in expected_calls}
+                    observed_calls = {}
+                    found, active = app_store.unposted_command_states(
+                        cid, wanted, root=native_store, deadline=lookup_deadline,
+                        expected_calls=wanted_expected or None,
+                        observed_calls=observed_calls,
+                    )
                     for step in wanted:
-                        evidence[("unposted", step)] = (found.get(step), step in active)
-                changed = False
-                for step in record_steps:
-                    not_done, _ = evidence[("unposted", step)]
-                    if not_done is not None:
-                        turn["unresolved_commands"][str(step)] = HOST_NOT_DONE_TEMPLATE.format(
+                        obs_call = observed_calls.get(step)
+                        entry = (found.get(step), step in active, obs_call)
+                        evidence[("unposted", step, expected_calls.get(step))] = entry
+                        if expected_calls.get(step) is None and isinstance(obs_call, str) and obs_call:
+                            evidence[("unposted", step, obs_call)] = entry
+                for step in query_steps:
+                    not_done, _, obs_call = evidence[("unposted", step, expected_calls.get(step))]
+                    step_key = str(step)
+                    reused = is_call_reused(step_key, obs_call)
+                    if reused:
+                        conflicted_steps.add(step)
+                        mark_command_conflict(step_key)
+                        changed = True
+                    elif (isinstance(obs_call, str) and 0 < len(obs_call) <= 256
+                            and step_key not in command_calls):
+                        command_calls[step_key] = obs_call
+                        shared_command_calls.setdefault((user_step, step), set()).add(obs_call)
+                        changed = True
+                    if not reused and step in record_steps and not_done is not None:
+                        turn["unresolved_commands"][step_key] = HOST_NOT_DONE_TEMPLATE.format(
                             label=label, reason=str(not_done)[:300])
                         changed = True
                 if changed:
                     save()
-                return unknown_open or any(evidence[("unposted", step)][1] for step in open_steps)
+                return unknown_open or any(
+                    step in conflicted_steps
+                    or evidence[("unposted", step, expected_calls.get(step))][1]
+                    for step in open_steps
+                )
 
             def record_unverified_provenance():
                 """Record, once, every unresolved command not yet in unverified provenance."""
@@ -2569,6 +2755,11 @@ def _dispatch(event, payload, plugin_root, host):
                     data.update(tool_name="Read", tool_input={"file_path": app_read}, tool_response={})
                     hooks = ["mycelium-read-tracker.sh"]
                 elif app_kind == "unresolved":
+                    call_obj = payload.get("toolCall")
+                    if (isinstance(call_obj, dict) and call_obj.get("name") == "run_command"
+                            and payload.get("error")
+                            and app_store.command_args_supported(call_obj.get("args"))):
+                        note_error_run_command_call_id(boundary)
                     turn["unresolved_commands"][str(boundary)] = UNRESOLVED_TEMPLATE.format(label=label)
                     save()
                 elif app_kind == "command":
