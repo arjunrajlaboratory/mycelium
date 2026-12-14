@@ -3140,7 +3140,7 @@ def _verify_dvc_lock_params_match(
     for params_key, tracked_val in lock_params.items():
         if not isinstance(params_key, str) or not isinstance(tracked_val, dict):
             return False
-        resolved_raw, res_err = _safe_repo_path(repo_root, base, params_key)
+        resolved_raw, res_err = _safe_strict_lock_path(repo_root, base, params_key)
         if res_err is not None or resolved_raw is None:
             return False
         resolved_rel = _canonical_repo_rel(resolved_raw, root_real) or resolved_raw
@@ -3295,7 +3295,7 @@ def _dvc_lock_superseded_and_matches_disk(
     for item in lock_outs_raw:
         if not isinstance(item, dict) or not isinstance(item.get("path"), str):
             continue
-        out_rel_raw, out_err = _safe_repo_path(repo_root, base, item["path"])
+        out_rel_raw, out_err = _safe_strict_lock_path(repo_root, base, item["path"])
         if out_err is not None or out_rel_raw is None:
             continue
         out_rel = _canonical_repo_rel(out_rel_raw, root_real) or out_rel_raw
@@ -3397,7 +3397,7 @@ def _verify_dvc_params_live(
     for params_key, tracked_val in lock_params.items():
         if not isinstance(params_key, str) or not isinstance(tracked_val, dict):
             return "unverifiable", "dvc-lock-param-key-invalid", "declared_param_unverifiable"
-        resolved_raw, res_err = _safe_repo_path(repo_root, base, params_key)
+        resolved_raw, res_err = _safe_strict_lock_path(repo_root, base, params_key)
         if res_err is not None or resolved_raw is None:
             return "unverifiable", f"dvc-lock-param-{res_err or 'invalid'}", "declared_param_lock_mismatch"
         resolved_rel = _canonical_repo_rel(resolved_raw, root_real) or resolved_raw
@@ -3738,6 +3738,31 @@ def _live_file_matches_declared_record(
     return "tool-verified" if is_comparable else "at-export"
 
 
+def _dvc_step_metadata_valid(
+    raw_step: dict[str, Any],
+    *,
+    strict_step_id: bool = True,
+) -> tuple[str | None, str | None]:
+    """Return ``(norm_wf, step_name)`` iff ``raw_step``'s ``workflow_file``, ``step``, and ``step_id`` agree."""
+    raw_wf = raw_step.get("workflow_file")
+    step_name = raw_step.get("step")
+    step_id = raw_step.get("step_id")
+    norm_wf = _strict_declared_rel_posix(raw_wf)
+    if not norm_wf or not isinstance(step_name, str) or not step_name:
+        return None, None
+    expected_id = f"dvc:{norm_wf}:{step_name}"
+    if isinstance(step_id, str) and step_id != expected_id:
+        if strict_step_id:
+            return None, None
+        parts = step_id.split(":", 2)
+        if len(parts) != 3 or parts[0] != "dvc" or parts[2] != step_name:
+            return None, None
+        wf_seg = parts[1]
+        if "/" in wf_seg or wf_seg.endswith((".yaml", ".yml")):
+            return None, None
+    return norm_wf, step_name
+
+
 def _dvc_lock_check_zero_params(
     raw_step: dict[str, Any],
     table_rel: str,
@@ -3758,10 +3783,13 @@ def _dvc_lock_check_zero_params(
     """
     if raw_step.get("tool") != "dvc":
         return "ok", None, None
-    norm_wf = _normalize_repo_rel_posix(raw_step.get("workflow_file"))
-    step_name = raw_step.get("step")
+    has_dir_input = any(
+        isinstance(i, dict) and i.get("hash_status") == "directory"
+        for i in (raw_step.get("inputs") if isinstance(raw_step.get("inputs"), list) else ())
+    )
+    norm_wf, step_name = _dvc_step_metadata_valid(raw_step, strict_step_id=has_dir_input)
     norm_table = _normalize_repo_rel_posix(table_rel)
-    if not norm_wf or not isinstance(step_name, str) or not step_name or not norm_table:
+    if not norm_wf or not step_name or not norm_table:
         return "unverifiable", "missing-workflow-metadata", "declared_param_lock_mismatch"
     folder = posixpath.dirname(norm_wf)
     lock_rel = posixpath.join(folder, "dvc.lock") if folder else "dvc.lock"
@@ -3951,10 +3979,9 @@ def _dvc_lock_binds_dir_dep(
     """
     if raw_step.get("tool") != "dvc":
         return True, None
-    norm_wf = _normalize_repo_rel_posix(raw_step.get("workflow_file"))
-    step_name = raw_step.get("step")
+    norm_wf, step_name = _dvc_step_metadata_valid(raw_step)
     norm_table = _normalize_repo_rel_posix(table_rel)
-    if not norm_wf or not isinstance(step_name, str) or not step_name or not norm_table:
+    if not norm_wf or not step_name or not norm_table:
         return False, "missing-workflow-metadata"
     folder = posixpath.dirname(norm_wf)
     lock_rel = posixpath.join(folder, "dvc.lock") if folder else "dvc.lock"
@@ -5169,6 +5196,42 @@ def _dvc_lock_binds_output_record(
     return False
 
 
+def _annotate_declared_chain_item(
+    item: dict[str, Any],
+    *,
+    upstream_step: str,
+    hop: int,
+    via: list[str],
+    is_drifted: bool,
+) -> dict[str, Any]:
+    """Attach upstream-step hop/via metadata and map direct issue codes to upstream chain codes."""
+    orig_code = str(item.get("code") or "")
+    if orig_code.startswith("declared_upstream_") or orig_code.startswith("declared_chain_"):
+        out = dict(item)
+        out.setdefault("upstream_step", upstream_step)
+        out.setdefault("hop", hop)
+        out.setdefault("via", list(via))
+        return out
+    if is_drifted:
+        new_code = (
+            "declared_upstream_param_drifted"
+            if "param" in orig_code
+            else "declared_upstream_input_drifted"
+        )
+    else:
+        new_code = (
+            "declared_upstream_param_unverifiable"
+            if "param" in orig_code
+            else "declared_upstream_input_unverified"
+        )
+    out = dict(item)
+    out["code"] = new_code
+    out["upstream_step"] = upstream_step
+    out["hop"] = hop
+    out["via"] = list(via)
+    return out
+
+
 def _check_declared_step_chain(
     step_event_id: str,
     *,
@@ -5280,31 +5343,13 @@ def _check_declared_step_chain(
         via: list[str],
         is_drifted: bool,
     ) -> dict[str, Any]:
-        orig_code = str(item.get("code") or "")
-        if orig_code.startswith("declared_upstream_") or orig_code.startswith("declared_chain_"):
-            out = dict(item)
-            out.setdefault("upstream_step", upstream_step)
-            out.setdefault("hop", hop)
-            out.setdefault("via", list(via))
-            return out
-        if is_drifted:
-            new_code = (
-                "declared_upstream_param_drifted"
-                if "param" in orig_code
-                else "declared_upstream_input_drifted"
-            )
-        else:
-            new_code = (
-                "declared_upstream_param_unverifiable"
-                if "param" in orig_code
-                else "declared_upstream_input_unverified"
-            )
-        out = dict(item)
-        out["code"] = new_code
-        out["upstream_step"] = upstream_step
-        out["hop"] = hop
-        out["via"] = list(via)
-        return out
+        return _annotate_declared_chain_item(
+            item,
+            upstream_step=upstream_step,
+            hop=hop,
+            via=via,
+            is_drifted=is_drifted,
+        )
 
     def _walk_upstream(
         cur_step_id: str,
@@ -5411,6 +5456,7 @@ def _check_declared_step_chain(
         up_drifted: list[dict[str, Any]] = []
         up_unverified: list[dict[str, Any]] = []
         hit_cycle = False
+        emitted_stage_findings: set[tuple[str, bool, int]] = set()
 
         for inp in walk_inputs:
             if not isinstance(inp, dict):
@@ -5543,13 +5589,21 @@ def _check_declared_step_chain(
                 })
                 continue
 
+            matched_out_canon = (
+                declared_graph.canonical(out_rec.get("path"))
+                if is_dir_match
+                else canon_in
+            ) or canon_in
+
             # When traversing from a superseded DVC stage's live lock dependencies
             # (`override_inputs is not None`), confirm `chosen_up` is still attributable to this
             # live input before propagating any contradictions (prevents retired producers whose
             # old export still shares `canon_in` from emitting false handoff/input contradictions).
             if override_inputs is not None:
                 if up_step.get("tool") == "dvc":
-                    if not _dvc_lock_stage_lists_output(up_step, canon_in, repo_root, yaml_cache):
+                    if not _dvc_lock_stage_lists_output(
+                        up_step, matched_out_canon, repo_root, yaml_cache
+                    ):
                         up_unverified.append({
                             "path": canon_in,
                             "hash_status": "retired-or-unconfirmed-upstream-producer",
@@ -5582,7 +5636,7 @@ def _check_declared_step_chain(
                 and up_step.get("tool") == "dvc"
                 and _dvc_lock_stage_retired(
                     up_step,
-                    canon_in,
+                    matched_out_canon,
                     repo_root,
                     yaml_cache,
                     dir_cache=dir_cache,
@@ -5870,11 +5924,15 @@ def _check_declared_step_chain(
                             })
 
             # Check `chosen_up`'s own inputs/params + recurse further upstream (memoized per stage
-            # & remaining depth so a multi-output producer is verified once, not once per output).
+            # & remaining depth, emitting stage findings once per stage so multi-output producers
+            # stay O(D) instead of O(N*D)).
             rem_depth = max(0, claim_declared_dag.MAX_WALK_DEPTH - hop)
             memo_key = (chosen_up, is_dir_match, rem_depth)
+            if memo_key in emitted_stage_findings:
+                continue
             cached = step_memo.get(memo_key)
             if cached is not None:
+                emitted_stage_findings.add(memo_key)
                 sub_dr, sub_uv = cached
                 for item in sub_dr:
                     up_drifted.append(
@@ -5922,6 +5980,7 @@ def _check_declared_step_chain(
             )
             if not rec_cycle:
                 step_memo[memo_key] = (ann_dr, ann_uv)
+                emitted_stage_findings.add(memo_key)
             up_drifted.extend(ann_dr)
             up_unverified.extend(ann_uv)
 

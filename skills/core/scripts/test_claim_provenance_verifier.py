@@ -12592,3 +12592,258 @@ def test_r4_p2_5_superseded_stage_drift_annotations_scale_linearly(
     assert c1["status"] == "contradiction", c1
     assert any(c["code"] == "declared_upstream_input_drifted" for c in c1["contradictions"]), c1
     assert returned_items["n"] <= 2 * n, f"expected O(n) returned drift items, got {returned_items['n']}"
+
+
+def test_r5_p1_1_live_dvc_lock_param_key_whitespace_or_backslash_fails_closed(repo: Path) -> None:
+    """[R5-P1-1] Live `dvc.lock` param key `'params.yaml '` or `'sub\\\\params.yaml'` must fail closed."""
+    a_bytes = b"a\n1\n"
+    out_bytes = b"z\n10\n"
+    write_file(repo, "analysis/ef/data/batch/a.csv", a_bytes.decode("utf-8"))
+    write_file(repo, "analysis/ef/outputs/out.csv", out_bytes.decode("utf-8"))
+    write_file(repo, "analysis/ef/sub/params.yaml", "alpha: 0.05\n")
+    _, dir_md5 = _make_dvc_dir_manifest([("a.csv", a_bytes)])
+    out_md5 = hashlib.md5(out_bytes).hexdigest()
+
+    write_file(
+        repo,
+        "analysis/ef/dvc.yaml",
+        (
+            "stages:\n"
+            "  run:\n"
+            "    cmd: python run.py\n"
+            "    deps:\n"
+            "      - data/batch\n"
+            "    params:\n"
+            "      - sub/params.yaml:\n"
+            "          - alpha\n"
+            "    outs:\n"
+            "      - outputs/out.csv\n"
+        ),
+    )
+    lock_tpl = (
+        "schema: '2.0'\n"
+        "stages:\n"
+        "  run:\n"
+        "    cmd: python run.py\n"
+        "    deps:\n"
+        "      - path: data/batch\n"
+        "        hash: md5\n"
+        f"        md5: {dir_md5}\n"
+        f"        size: {len(a_bytes)}\n"
+        "        nfiles: 1\n"
+        "    params:\n"
+        "      {pkey}:\n"
+        "        alpha: 0.05\n"
+        "    outs:\n"
+        "      - path: outputs/out.csv\n"
+        "        hash: md5\n"
+        f"        md5: {out_md5}\n"
+        f"        size: {len(out_bytes)}\n"
+    )
+    write_file(repo, "analysis/ef/dvc.lock", lock_tpl.format(pkey="sub/params.yaml"))
+    eds.export(repo, "dvc")
+
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Lock param key", tables=["analysis/ef/outputs/out.csv"])]
+    )
+    assert cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")["claims"]["C1"]["status"] == "verified"
+
+    for bad_pkey in ("'sub/params.yaml '", '"sub\\\\params.yaml"'):
+        write_file(repo, "analysis/ef/dvc.lock", lock_tpl.format(pkey=bad_pkey))
+        res = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+        assert res["claims"]["C1"]["status"] == "unverified", (bad_pkey, res["claims"]["C1"])
+
+
+def test_r5_p1_2_mismatched_workflow_file_vs_step_id_fails_closed(repo: Path) -> None:
+    """[R5-P1-2] Mutated `workflow_file` disagreeing with `step_id` cannot bypass live `dvc.lock`."""
+    v1_bytes = b"a\n1\n"
+    v2_bytes = b"a\n2\n"
+    out_bytes = b"z\n10\n"
+    write_file(repo, "analysis/ef/data/batch/a.csv", v1_bytes.decode("utf-8"))
+    write_file(repo, "analysis/ef/outputs/out.csv", out_bytes.decode("utf-8"))
+    _, old_dir_md5 = _make_dvc_dir_manifest([("a.csv", v1_bytes)])
+    _, new_dir_md5 = _make_dvc_dir_manifest([("a.csv", v2_bytes)])
+    out_md5 = hashlib.md5(out_bytes).hexdigest()
+
+    write_file(
+        repo,
+        "analysis/ef/dvc.yaml",
+        (
+            "stages:\n"
+            "  run:\n"
+            "    cmd: python run.py\n"
+            "    deps:\n"
+            "      - data/batch\n"
+            "    outs:\n"
+            "      - outputs/out.csv\n"
+        ),
+    )
+    lock_tpl = (
+        "schema: '2.0'\n"
+        "stages:\n"
+        "  run:\n"
+        "    cmd: python run.py\n"
+        "    deps:\n"
+        "      - path: data/batch\n"
+        "        hash: md5\n"
+        "        md5: {dmd5}\n"
+        "        size: {sz}\n"
+        "        nfiles: 1\n"
+        "    outs:\n"
+        "      - path: outputs/out.csv\n"
+        "        hash: md5\n"
+        f"        md5: {out_md5}\n"
+        f"        size: {len(out_bytes)}\n"
+    )
+    write_file(repo, "analysis/ef/dvc.lock", lock_tpl.format(dmd5=old_dir_md5, sz=len(v1_bytes)))
+    eds.export(repo, "dvc")
+
+    # Point `workflow_file` at a nonexistent folder where `dvc.lock` is absent, while real `dvc.lock` moved!
+    write_file(repo, "analysis/ef/dvc.lock", lock_tpl.format(dmd5=new_dir_md5, sz=len(v2_bytes)))
+    rec_path = repo / eds.record_path("dvc", "analysis/ef/dvc.yaml")
+    doc = json.loads(rec_path.read_text(encoding="utf-8"))
+    doc["steps"][0]["workflow_file"] = "analysis/nonexistent/dvc.yaml"
+    rec_path.write_text(json.dumps(doc), encoding="utf-8")
+
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Mismatched workflow_file", tables=["analysis/ef/outputs/out.csv"])]
+    )
+    res = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res["claims"]["C1"]["status"] == "unverified", res["claims"]["C1"]
+
+
+def test_r5_p2_3_active_nested_dir_producer_drift_is_not_treated_as_retired(repo: Path) -> None:
+    """[R5-P2-3] Active producer declaring directory output `data/batch/sub` (matched for member
+    `data/batch/sub/a.csv`) whose raw input drifted must emit `contradiction`, NOT retired/unverified."""
+    raw_v1 = b"raw\n1\n"
+    a_bytes = b"a\n10\n"
+    out_bytes = b"out\n100\n"
+    write_file(repo, "analysis/ef/data/raw.csv", raw_v1.decode("utf-8"))
+    write_file(repo, "analysis/ef/data/batch/sub/a.csv", a_bytes.decode("utf-8"))
+    write_file(repo, "analysis/ef/outputs/final.csv", out_bytes.decode("utf-8"))
+    _, sub_dir_md5 = _make_dvc_dir_manifest([("a.csv", a_bytes)])
+    _, batch_dir_md5 = _make_dvc_dir_manifest([("sub/a.csv", a_bytes)])
+
+    write_file(
+        repo,
+        "analysis/ef/dvc.yaml",
+        (
+            "stages:\n"
+            "  prep:\n"
+            "    cmd: python prep.py\n"
+            "    deps:\n"
+            "      - data/raw.csv\n"
+            "    outs:\n"
+            "      - data/batch/sub\n"
+            "  summarize:\n"
+            "    cmd: python summarize.py\n"
+            "    deps:\n"
+            "      - data/batch\n"
+            "    outs:\n"
+            "      - outputs/final.csv\n"
+        ),
+    )
+    write_file(
+        repo,
+        "analysis/ef/dvc.lock",
+        (
+            "schema: '2.0'\n"
+            "stages:\n"
+            "  prep:\n"
+            "    cmd: python prep.py\n"
+            "    deps:\n"
+            "      - path: data/raw.csv\n"
+            "        hash: md5\n"
+            f"        md5: {hashlib.md5(raw_v1).hexdigest()}\n"
+            f"        size: {len(raw_v1)}\n"
+            "    outs:\n"
+            "      - path: data/batch/sub\n"
+            "        hash: md5\n"
+            f"        md5: {sub_dir_md5}\n"
+            f"        size: {len(a_bytes)}\n"
+            "        nfiles: 1\n"
+            "  summarize:\n"
+            "    cmd: python summarize.py\n"
+            "    deps:\n"
+            "      - path: data/batch\n"
+            "        hash: md5\n"
+            f"        md5: {batch_dir_md5}\n"
+            f"        size: {len(a_bytes)}\n"
+            "        nfiles: 1\n"
+            "    outs:\n"
+            "      - path: outputs/final.csv\n"
+            "        hash: md5\n"
+            f"        md5: {hashlib.md5(out_bytes).hexdigest()}\n"
+            f"        size: {len(out_bytes)}\n"
+        ),
+    )
+    eds.export(repo, "dvc")
+
+    # Mutate `raw.csv` upstream of active nested directory producer `prep` -> MUST emit contradiction!
+    write_file(repo, "analysis/ef/data/raw.csv", "raw\nDRIFTED\n")
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Nested dir producer", tables=["analysis/ef/outputs/final.csv"])]
+    )
+    res = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    c1 = res["claims"]["C1"]
+    assert c1["status"] == "contradiction", c1
+    assert any(c["code"] == "declared_upstream_input_drifted" for c in c1["contradictions"]), c1
+
+
+def test_r5_p2_4_unchanged_lock_multi_output_producer_drift_scales_linearly(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R5-P2-4] Unchanged-lock multi-output producer with 40 outputs x 40 drifted inputs must
+    emit/annotate its cached stage findings ONCE (O(D)), not once per output (O(N*D))."""
+    n = 40
+    out_bytes = b"out\n1\n"
+    write_file(repo, "analysis/ef/outputs/final.csv", out_bytes.decode("utf-8"))
+
+    raw_inputs: list[dict[str, Any]] = []
+    for i in range(n):
+        r_v1 = f"r1\n{i}\n"
+        write_file(repo, f"analysis/ef/data/raw/r_{i:02d}.csv", f"r_drifted\n{i}\n")
+        raw_inputs.append(make_declared_file(f"analysis/ef/data/raw/r_{i:02d}.csv", r_v1, "matches-run"))
+
+    entries: list[tuple[str, bytes]] = []
+    prep_outputs: list[dict[str, Any]] = []
+    for i in range(n):
+        name = f"m_{i:02d}.csv"
+        data = f"m\n{i}\n".encode("utf-8")
+        write_file(repo, f"analysis/ef/data/batch/{name}", data.decode("utf-8"))
+        entries.append((name, data))
+        prep_outputs.append(make_declared_file(f"analysis/ef/data/batch/{name}", data.decode("utf-8"), "matches-run"))
+
+    dir_inp, _, _ = _make_dvc_dir_input_record("analysis/ef/data/batch", entries)
+    write_declared_record(
+        repo,
+        [
+            make_declared_step(
+                step_id="dvc:analysis/ef/dvc.yaml:prep",
+                inputs=raw_inputs,
+                outputs=prep_outputs,
+            ),
+            make_declared_step(
+                step_id="dvc:analysis/ef/dvc.yaml:summarize",
+                inputs=[dir_inp],
+                outputs=[make_declared_file("analysis/ef/outputs/final.csv", out_bytes.decode("utf-8"), "matches-run")],
+            ),
+        ],
+    )
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Unchanged 40x40 drift", tables=["analysis/ef/outputs/final.csv"])]
+    )
+
+    ann_calls = {"n": 0}
+    orig_ann = cpv._annotate_declared_chain_item
+
+    def _counting_ann(*args: Any, **kwargs: Any) -> Any:
+        ann_calls["n"] += 1
+        return orig_ann(*args, **kwargs)
+
+    monkeypatch.setattr(cpv, "_annotate_declared_chain_item", _counting_ann)
+    res = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    c1 = res["claims"]["C1"]
+    assert c1["status"] == "contradiction", c1
+    assert any(c["code"] == "declared_upstream_input_drifted" for c in c1["contradictions"]), c1
+    assert ann_calls["n"] <= 2 * n, f"expected O(n) annotations, got {ann_calls['n']}"
