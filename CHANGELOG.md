@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-13
+
 ### Added
 
 - **Markdown report value, method-spec, and `params.yaml` binding
@@ -58,6 +60,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   audited, as `App X.Y.Z`. `docs/release-process.md`, the develop skill,
   the runbook and the review checklist say the same.
 
+- **The Codex docs warn that hooks can stop partway through a long thread,
+  and show how to pin a release.** When the Codex marketplace tracks `main`,
+  Codex can refresh the installed plugin in place during a long thread. Its
+  hooks then change from trusted to modified and stop firing with no error.
+  The generated `MYCELIUM.md` now tells the agent how to spot this: an
+  analysis run that gets no post-action context and no new log entry. It
+  also gives the recovery steps. The README explains how to pin a release
+  tag with `codex plugin marketplace add arjunrajlaboratory/mycelium --ref
+  mycelium--v<X.Y.Z>`, and the hooks reference has a matching
+  troubleshooting row. Existing projects get the new `MYCELIUM.md` text the
+  next time migration refreshes it. No hook code changed.
+
 ### Fixed
 
 - **A SessionStart context over its budget keeps the handoff rules Stop
@@ -96,6 +110,143 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer stand for two hosts (the same file under another path or a hard
   link included). A blank waiver reason is refused. `agy` is run by the
   absolute path found on `PATH`.
+
+- **Ordinary commands no longer count as background jobs and taint later
+  data observations.** Some common commands looked like background jobs to
+  the I/O observer. Examples are Mycelium's own `P=$(cat
+  .mycelium/plugin-root); S=...` prefix, a `nl file | sed -n '20,27p'` or
+  one-line `for` loop before a heredoc, `python -IB - <<'PY'`, and
+  `cmd1 & cmd2; wait`. A `&` inside the Python or Markdown body was then
+  read as a shell operator. Each false match left an interval open for 24
+  hours, so later calls were marked overlapping and their outputs were not
+  credited. These forms are now recognized as running in the foreground.
+  Anything outside them is still treated as possible background work. An
+  interval that ages out now also clears its open marker. This affects
+  Claude Code, Codex and Antigravity. Nothing to do.
+
+- **Codex Bash calls that finish without a PostToolUse are closed at Stop.**
+  Codex sometimes yields a Bash call and never sends its PostToolUse. That
+  call's observer interval stayed open, so later calls in the session were
+  marked overlapping. At Stop, Mycelium now checks Codex's own session
+  transcript for proof that this exact call completed or failed. If so, it
+  closes the interval and records the call's output provenance as
+  unresolved; it does not guess what the call wrote. The same check runs at
+  a subagent's Stop, for that subagent's calls only. Concurrent parent and
+  subagent Stops cannot record a call twice. Background and detached calls
+  stay open. This affects Codex only.
+
+- **Codex Bash runs now record their real exit code.** Codex's Bash
+  PostToolUse sends only the command's output. The session log therefore
+  showed `Exit: unknown`, and data lineage recorded an unknown outcome, for
+  every Codex Bash run. The hook library now reads the exit code from
+  Codex's own transcript record for that call. If the record is missing,
+  doubtful or contradictory, it falls back to unknown. Text in the
+  command's output can no longer pass for an exit code. No extra Python
+  process is started. This affects Codex only.
+
+- **Hooks run under the macOS system Python 3.9 again.** macOS GUI apps such
+  as Codex Desktop start hooks with a minimal `PATH`, where `python3` is
+  Apple's Python 3.9. The lineage extractor used Python 3.10-only features,
+  so it crashed on every analysis call and lineage recorded only `exit 70`.
+  Every script a hook runs now works on Python 3.9. A test now flags any
+  Python 3.10-only call left unguarded in hook code. When the extractor
+  does crash, the skip record now names the exception class, the file and
+  line, and the function in Mycelium's own code. These come from a fixed
+  allowlist, so no paths or private names leak into manifests. This
+  affects all hosts. Nothing to do.
+
+- **DVC directory outputs and `run.sh` wrappers now join their declared
+  pipeline steps.** A DVC step whose output was a directory got no
+  file-level provenance. A pipeline started through a `run.sh` wrapper
+  never matched its declared step. Members of a directory output now get
+  file-level provenance when the directory's contents match `dvc.lock`.
+  This is checked against the DVC cache or the live directory. Stray files
+  in the directory are not credited. A simple wrapper that runs one `dvc
+  repro`, `dvc exp run` or `snakemake` command now joins its declared step.
+  This needs proof that the wrapper's bytes ran unchanged and that any
+  forwarded arguments were safe. A wrapper given `--dry`, `--dry-run`,
+  unknown or redacted arguments, or a truncated argument list does not
+  join. The lineage index is rebuilt once, automatically. This affects all
+  hosts.
+
+- **Scripts and DVC targets named through shell variables are resolved.**
+  Commands like `D=analysis/x; "$D/run.sh"` or `dvc repro "$D/dvc.yaml"`
+  failed as `script-unreadable: unresolved-variable`, or lost their DVC
+  join. They now resolve to the real file when the variable is set in the
+  same command and the file exists. `dvc --cd "$D"` works too. Unrelated
+  assignments and plain `export` lines no longer clear the variable. A DVC
+  run now credits a declared step only if it ran that step's own
+  `dvc.yaml`, not just any file with the same name. Unusual shell forms are
+  left unresolved. This affects all hosts.
+
+- **An analysis run in the same command as a heredoc is now recorded.**
+  Many commands write a file or run a helper with a heredoc, then run an
+  analysis script, `dvc repro` or `snakemake` in the same call. Every such
+  call failed execution proof as `unmodeled-shell-structure` and recorded
+  no analysis action. Apostrophes, unbalanced quotes or `cd` text in the
+  heredoc body could also break the working-directory scan. Closed
+  top-level heredocs are now set aside before the command is checked. The
+  analysis part is proven as usual. Here-strings, nested or unclosed
+  heredocs, and heredocs fed to `source` or `eval` still fail closed. This
+  affects all hosts.
+
+- **Helper calls through two shell variables are no longer logged as
+  analysis runs.** Helper calls like `P=...; S="$P/skills/core/scripts";
+  python3 "$S/helper.py"` were treated as unknown user scripts. The
+  post-action hook then fired during read-only inspection and logged a fake
+  `ran 'analysis command'` entry. Lineage also recorded an opaque
+  `script-unreadable` skip. These chains now resolve. A script that does
+  not exist no longer triggers post-action. `script-unreadable` skips now
+  give a short reason code, such as `missing-file` or
+  `unresolved-variable`. The "choose a workflow" prompt is shown once per
+  session, not after every analysis run. It reappears after compaction, a
+  resume, or a change of state. This affects all hosts.
+
+- **Stop counts lineage gaps by command and stamps one consistent time.**
+  `LINEAGE GAP:` counted skip records, so one command with two unreadable
+  scripts counted twice. It now counts distinct commands, and gives the
+  record count only when the two differ. Stop now reads the clock once.
+  The log registry, handoff, session frontmatter and footer then all show
+  the same end time and duration. A session with no actions now gets real
+  start and end times instead of `null`. Manifests also count changed
+  paths. Observation entries are written one per line, which makes
+  manifests much smaller and loses nothing. A symlinked Stop state file
+  now blocks Stop and says why, instead of passing silently. This affects
+  all hosts.
+
+- **Leftover pre-run snapshots are cleaned up when lineage extraction
+  fails.** The observer keeps a snapshot of the files from before each
+  call. These snapshots stayed in `.mycelium/io/pre/` whenever the
+  extractor crashed or returned early. The same happened when the
+  data-tracker hook took any early exit or was killed by a signal. Every
+  exit path now removes the snapshot. The cleanup removes only regular
+  files at the exact expected depth and follows no symlinks. The normal
+  path starts no extra process. This affects all hosts. Nothing to do.
+
+- **Antigravity App 2.36 commands and batch edits are tracked, and Stop
+  waits for running commands.** App 2.36 began sending
+  `NotificationTimeoutSeconds` and `BypassSandbox: true` on `run_command`,
+  and multi-edit `edit_file(Path, Edits=[...])` calls. Mycelium rejected
+  all three shapes, so those commands' outputs were logged as unverified
+  and those edits as untracked. They are now accepted. A command is
+  credited only if the App's own step record proves its working directory,
+  exit status, and either a sandboxed run or an explicit bypass. A daemon
+  request is still not tracked. Stop no longer closes the observer
+  interval of a command that is still running or whose state it cannot
+  read, so later calls cannot claim its writes. The guidance still
+  prefers sandboxed runs. This affects the Antigravity App and CLI.
+
+- **Antigravity no longer repeats Mycelium's context on every model call.**
+  On App 2.36+ and `agy` 1.5.25+, injected context now stays in the
+  conversation history. Mycelium still resent the guidance and turn context
+  before every model call, including the roughly 6 KB SessionStart banner,
+  knowledge maps, recall notes and lint advisories. The conversation grew
+  with each call. Each block is now sent once per user turn and tagged.
+  It is sent again only after compaction, a new turn, or a change in its
+  content. A lint advisory is resent after the edit that triggered it.
+  Hosts that do not keep injected messages still get the context every
+  time. Errors, pending commands and open reminders are always sent. This
+  affects Antigravity only. Nothing to do.
 
 ## [0.12.0] - 2026-12-12
 
