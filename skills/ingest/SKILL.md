@@ -42,7 +42,8 @@ Pull a new dataset into the analytical framework, ensuring it is properly docume
    - `schema.yaml` — column descriptions, types, units
    - `provenance.md` — full source details, acquisition method, contact
    - `summary_stats.md` — row counts, column distributions, missing data summary
-   - Use the templates at `skills/core/templates/schema.yaml`, `skills/core/templates/provenance.md`, and `skills/core/templates/summary_stats.md` as starting points.
+   - `source.json` *(recommended for public datasets with accessions/DOIs or known upstream metadata traps)* — canonical citation, accession, and `metadata_overrides` sidecar (`skills/core/templates/source.json`, schema `mycelium.dataset_source.v1`). Resolve bibliographic fields once at ingest with `python3 skills/core/scripts/dataset_source_check.py fetch --accession <ACC> --asset-id <id> --write data/metadata/[dataset-name]/source.json` (or author offline and check with `dataset_source_check.py validate`).
+   - Use the templates at `skills/core/templates/schema.yaml`, `skills/core/templates/provenance.md`, `skills/core/templates/summary_stats.md`, and `skills/core/templates/source.json` as starting points.
    - Required fields: source, date acquired, schema/column descriptions, known issues, access restrictions.
    - **When the data has samples, write a sample ledger.** Write `samples.tsv` with one row per sample: its id, its group, every replication level from coarse to fine (for example line, derivation, preparation, dish, library), and the crossed batch variables (preparation date, sequencing run). Write `samples.ledger.json` to name those columns, starting from `skills/core/templates/samples.ledger.json` and `samples.tsv`. Point `schema.yaml`'s `sample_ledger:` at the spec. Then run:
      `python3 "$(cat .mycelium/plugin-root)/skills/core/scripts/data_contract_check.py" --ledger data/metadata/[dataset-name]/samples.ledger.json`

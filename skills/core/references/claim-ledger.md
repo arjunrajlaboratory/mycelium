@@ -202,6 +202,21 @@ and evaluates deterministically to one of five effective states:
   `contradiction` (blocking `no-contradictions` and `strict`). Referenced
   `access.json` files are hashed into `evidence_hash` and pinned into review
   snapshots under enforcing provenance modes.
+- **Citation & dataset-metadata grounding (`dataset_source_check.py`):**
+  When a repository includes structured `data/metadata/<dataset>/source.json`
+  sidecars (`mycelium.dataset_source.v1`, or explicit `data_assets[*].source_file`),
+  `claim_ledger.py verify` checks citations 100% offline against those records:
+  - Cross-checks explicit `<!-- cite:<asset_id_or_accession> -->...<!-- /cite -->`
+    Markdown spans, `data_assets[*].description` / `caveat`, single-accession
+    GFM table rows, and directly paired prose attributions (same parenthetical or
+    immediately adjacent to a registered accession) for author, year, DOI, and
+    PMID disagreements (`contradiction`), while ignoring unrelated method
+    citations elsewhere in the same sentence.
+  - Flags unregistered public study accessions (`GSE`, `GDS`, `PRJNA/E/D`,
+    `SRP/ERP/DRP`, `E-*`, `phs`, `EGAS/EGAD`, `PXD`) as `unverified`.
+  - Surfaces documented `metadata_overrides` (known upstream sample-label traps)
+    in `claim_ledger.py plan-review` output so reviewers inherit them automatically.
+  - Repositories without `source.json` remain a silent no-op.
 - **Declared-step DAG verification, sync, blast radius & workflow coverage
   (`claim_declared_dag.py`, `sync-declared-deps`, `blast-radius`):** When
   committed Snakemake/DVC records exist under `.living/log/declared-steps/`,

@@ -57,6 +57,7 @@ import check_md_report as cmr  # noqa: E402
 import check_report_values as crv  # noqa: E402
 import claim_access_binding as cab  # noqa: E402
 import claim_declared_dag  # noqa: E402
+import dataset_source_check as dsc  # noqa: E402
 import export_declared_steps as eds  # noqa: E402
 import io_observer  # noqa: E402
 import lineage_index as li  # noqa: E402
@@ -8957,6 +8958,15 @@ def discover_claim_value_files(
     ):
         discovered.add(acc_vf)
 
+    for src_vf in dsc.discover_dataset_source_files_for_claim(
+        claim,
+        ledger,
+        root,
+        already_discovered=discovered,
+        open_contained_regular_fd_fn=_open_contained_regular_fd,
+    ):
+        discovered.add(src_vf)
+
     return sorted(discovered)
 
 
@@ -9786,7 +9796,14 @@ def verify_ledger_provenance(
             ".markdown",
         )
         has_access_checks = bool(getattr(claim, "access_checks", ()))
-        if not raw_tables and not explicit_vfs and not has_md_report and not has_access_checks:
+        has_metadata_scope = has_md_report or bool(getattr(claim, "data_assets", ()))
+        if (
+            not raw_tables
+            and not explicit_vfs
+            and not has_md_report
+            and not has_access_checks
+            and not has_metadata_scope
+        ):
             claims_out[cid] = {
                 "claim_id": cid,
                 "mode": eff_mode,
@@ -9795,6 +9812,7 @@ def verify_ledger_provenance(
                 "value_bindings": [],
                 "markdown_bindings": [],
                 "access_bindings": [],
+                "metadata_bindings": [],
                 "value_file_hashes": {},
                 "contradictions": [],
                 "unverified": [],
@@ -9927,9 +9945,21 @@ def verify_ledger_provenance(
         contradictions.extend(a_contra)
         unverified.extend(a_unv)
 
+        metadata_bindings, meta_hashes, meta_contra, meta_unv = dsc.verify_metadata_bindings(
+            claim,
+            ledger,
+            repo_root=root,
+            snapshot_registry=claim_snapshot_registry,
+            root_dev_ino=claim_root_dev_ino,
+        )
+        for hk, hv in meta_hashes.items():
+            value_file_hashes.setdefault(hk, hv)
+        contradictions.extend(meta_contra)
+        unverified.extend(meta_unv)
+
         # Final cross-binding consistency re-check across all source files touched
-        # during this claim's table verification, value bindings, Markdown checks, and
-        # access checks (catches mid-verdict swaps including atomic os.replace).
+        # during this claim's table verification, value bindings, Markdown checks,
+        # access checks, and dataset-metadata checks.
         for changed_rel in claim_snapshot_registry.changed_observed_paths(root):
             already_flagged = any(
                 c.get("source_path") == changed_rel or c.get("target") == changed_rel
@@ -9946,13 +9976,14 @@ def verify_ledger_provenance(
                     )
                 )
 
-        # If a claim had no tables, no explicit value_files, no Markdown markers (nor
-        # Markdown report issues), and no access_checks, treat it as `not_applicable`.
+        # If a claim had no tables, no explicit value_files, no Markdown markers,
+        # no access_checks, and no active dataset metadata sources, treat as `not_applicable`.
         if (
             not raw_tables
             and not explicit_vfs
             and not markdown_bindings
             and not access_bindings
+            and not metadata_bindings
             and not contradictions
             and not unverified
         ):
@@ -9964,6 +9995,7 @@ def verify_ledger_provenance(
                 "value_bindings": [],
                 "markdown_bindings": [],
                 "access_bindings": [],
+                "metadata_bindings": [],
                 "value_file_hashes": {},
                 "contradictions": [],
                 "unverified": [],
@@ -10001,6 +10033,7 @@ def verify_ledger_provenance(
             "value_bindings": value_bindings,
             "markdown_bindings": markdown_bindings,
             "access_bindings": access_bindings,
+            "metadata_bindings": metadata_bindings,
             "value_file_hashes": dict(sorted(value_file_hashes.items())),
             "contradictions": contradictions,
             "unverified": unverified,
@@ -10061,6 +10094,7 @@ def format_provenance_report(result: dict[str, Any]) -> str:
         vbinds = c.get("value_bindings") or []
         mbinds = c.get("markdown_bindings") or []
         abinds = c.get("access_bindings") or []
+        metabinds = c.get("metadata_bindings") or []
 
         if status == "not_applicable":
             lines.append(f"  [{tag}] {cid} (mode: {mode}) — no declared tables or value files")
@@ -10068,9 +10102,11 @@ def format_provenance_report(result: dict[str, Any]) -> str:
         if status == "verified":
             md_note = f", {len(mbinds)} markdown binding(s) checked" if mbinds else ""
             acc_note = f", {len(abinds)} access check(s) verified" if abinds else ""
+            meta_note = f", {len(metabinds)} metadata binding(s) checked" if metabinds else ""
             lines.append(
                 f"  [{tag}] {cid} (mode: {mode}) — "
-                f"{len(tables)} table(s) verified, {len(vbinds)} value binding(s) checked{md_note}{acc_note}"
+                f"{len(tables)} table(s) verified, {len(vbinds)} value binding(s) checked"
+                f"{md_note}{acc_note}{meta_note}"
             )
             continue
 

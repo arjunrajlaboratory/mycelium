@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Citation and dataset-metadata grounding (`dataset_source_check.py`,
+  `skills/core/templates/source.json`, `claim_model.py`, `claim_dag_eval.py`,
+  `claim_provenance_verifier.py`).** Adds structured
+  `data/metadata/<dataset>/source.json` sidecars (`mycelium.dataset_source.v1`)
+  carrying canonical accessions, bibliographic citations, and documented
+  `metadata_overrides`, with an opt-in ingest-time `fetch` resolver (GEO SOFT /
+  PubMed / Crossref) and 100% offline claim-ledger verification of
+  `<!-- cite: -->` spans, `data_assets` descriptions, and accession-paired
+  citations plus automatic override surfacing in `plan-review`.
 - **Privacy-preserving split disjointness attestations (`record_disjoint`) and
   claim-level `access_checks` verification (`register_value.py`,
   `record_access.R`, `claim_access_binding.py`, `claim_model.py`,

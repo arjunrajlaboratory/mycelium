@@ -40,7 +40,7 @@ ENTRY_POINTS = {
     "manifest_v1", "manifest_v2", "analysis_event", "data_command", "skip", "observation",
     "file_record", "step", "lineage_index", "index_query_result", "report_fragment",
     "report_number", "value_source", "report_finding", "sample_ledger",
-    "declared_steps", "declared_step", "declared_file",
+    "declared_steps", "declared_step", "declared_file", "dataset_source",
 }
 
 
@@ -202,6 +202,20 @@ def test_access_records_and_multi_source_numbers_validate(tmp_path: Path) -> Non
     assert valid("access_disjoint_record", {
         "left": "a", "right": "b", "axis": "row", "left_distinct": 1, "right_distinct": 1,
         "left_id_set_sha256": "a" * 64, "right_id_set_sha256": "b" * 64, "overlap_count": -1,
+    }) != []
+
+    # Validate dataset_source template & reject invalid dataset_source fields.
+    template_source = json.loads((HERE.parent / "templates" / "source.json").read_text())
+    assert valid("dataset_source", template_source) == []
+    assert valid("dataset_source", {
+        "schema": "mycelium.dataset_source.v1",
+        "accession": "GSE223003",
+        "citation": {"first_author": "Zheng", "year": 2024, "pmid": "not-digits"},
+    }) != []
+    assert valid("dataset_source", {
+        "schema": "mycelium.dataset_source.v1",
+        "accession": "GSE223003",
+        "unknown_field": True,
     }) != []
 
 

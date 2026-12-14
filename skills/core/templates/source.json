@@ -1,0 +1,17 @@
+{
+  "schema": "mycelium.dataset_source.v1",
+  "asset_id": "example_dataset_id",
+  "accession": "GSE000000",
+  "secondary_accessions": [],
+  "citation": {
+    "first_author": "Surname",
+    "authors_short": "Surname et al.",
+    "year": 2024,
+    "journal": "Journal Name",
+    "doi": "10.0000/example.doi",
+    "pmid": "00000000"
+  },
+  "verified_at": "2026-01-01T00:00:00Z",
+  "verified_via": "manual",
+  "metadata_overrides": []
+}
