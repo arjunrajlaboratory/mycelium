@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Antigravity: deeply nested tool arguments are refused the same way on every
+  Python (`antigravity_app_store.py`).** The native store reader relied on
+  `json.loads` raising `RecursionError`, which Python 3.14 no longer does at that
+  depth, so such input was rejected with a different reason and counted as an
+  unrecognized edit shape. The reader now caps array and object nesting at 64
+  levels before parsing.
+
 ## [0.12.1] - 2026-12-13
 
 ### Added
