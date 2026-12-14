@@ -1117,36 +1117,63 @@ def _read_journal_strict(path: Path) -> tuple[list[dict[str, Any]], bool]:
     return records, needs_newline
 
 
-def _observation_exists(obs_path: Path, io_root: Path, observation_id: str) -> bool:
-    """True if ``obs_path`` already contains an observation with ``observation_id``.
+def _append_observation_once(
+    obs_path: Path, record: dict[str, Any], *, io_root: Path
+) -> bool:
+    """Append ``record`` to ``obs_path`` under a single lock if no observation
+    with the same ``observation_id`` is already present.
 
-    Raises ``OSError`` if an existing observation file (or its parent chain) is
-    symlinked, non-regular, or unreadable so callers fail closed instead of
-    appending duplicates or deleting retry evidence.
+    Returns True if a new line was appended, False if an observation with the
+    same ``observation_id`` already existed. Raises ``OSError`` (including
+    ``LockTimeout``) on any unsafe path, unreadable existing store, or write
+    failure so callers retain retry evidence. Prepends ``\\n`` if the existing
+    non-empty file lacks a trailing newline (torn prior append) and writes via
+    ``_write_all`` so short writes cannot tear a record.
     """
-    if not os.path.lexists(obs_path):
-        return False
-    if not _io_dir_chain_safe(io_root, obs_path.parent):
-        raise OSError("observation directory chain is unsafe")
-    fd = os.open(obs_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise OSError("observation store is not a regular file")
-        with os.fdopen(fd, "rb") as handle:
-            fd = -1
-            raw = handle.read()
-    finally:
-        if fd >= 0:
-            os.close(fd)
-    for line in raw.splitlines():
+    _check_dir(io_root, obs_path.parent)
+    if record.get("kind") == "observation" and isinstance(record.get("bash_cmd"), str):
+        record = _allowlisted(record)
+    observation_id = record.get("observation_id")
+    line = json.dumps(record, sort_keys=True) + "\n"
+    with _locked(obs_path):
+        needs_newline = False
         try:
-            value = json.loads(line)
-        except ValueError:
-            continue
-        if (isinstance(value, dict) and value.get("kind") == "observation"
-                and value.get("observation_id") == observation_id):
-            return True
-    return False
+            rfd = os.open(obs_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            rfd = -1
+        if rfd >= 0:
+            try:
+                if not stat.S_ISREG(os.fstat(rfd).st_mode):
+                    raise OSError("observation store is not a regular file")
+                with os.fdopen(rfd, "rb") as handle:
+                    rfd = -1
+                    raw = handle.read()
+            finally:
+                if rfd >= 0:
+                    os.close(rfd)
+            for existing_line in raw.splitlines():
+                try:
+                    value = json.loads(existing_line)
+                except ValueError:
+                    continue
+                if (isinstance(value, dict) and value.get("kind") == "observation"
+                        and isinstance(observation_id, str)
+                        and value.get("observation_id") == observation_id):
+                    return False
+            needs_newline = bool(raw) and not raw.endswith(b"\n")
+        wfd = os.open(
+            obs_path,
+            os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+            0o644,
+        )
+        try:
+            if not stat.S_ISREG(os.fstat(wfd).st_mode):
+                raise OSError("observation store is not a regular file")
+            payload = ("\n" if needs_newline else "") + line
+            _write_all(wfd, payload.encode("utf-8"))
+        finally:
+            os.close(wfd)
+    return True
 
 
 def _eligible_open_markers(
@@ -1344,25 +1371,24 @@ def turn_end(state_dir: Path, *, host: str, session: str) -> int:
         if _io_dir_chain_safe(io_root, snap.parent) and snap.exists() and not snap.is_symlink():
             observation_id = f"{host}:{call}"
             try:
-                if not _observation_exists(obs_path, io_root, observation_id):
-                    record = {
-                        "kind": "observation",
-                        "version": OBSERVATION_VERSION,
-                        "observation_id": observation_id,
-                        "host": host,
-                        "host_session_id": session,
-                        "status": "unavailable",
-                        "reason": "call-unresolved",
-                        "detail": "the turn ended without a Post for this call "
-                                  "(denied, interrupted, or the hook did not run)",
-                        "observed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                        "changes": None,
-                        "journal": bounds.get(call),
-                        # The checkout this gap belongs to, from the call's own Pre
-                        # snapshot, so it never clouds another worktree's verdicts.
-                        "repo_root": _snapshot_root(snap),
-                    }
-                    append_line(obs_path, record, io_root=io_root)
+                record = {
+                    "kind": "observation",
+                    "version": OBSERVATION_VERSION,
+                    "observation_id": observation_id,
+                    "host": host,
+                    "host_session_id": session,
+                    "status": "unavailable",
+                    "reason": "call-unresolved",
+                    "detail": "the turn ended without a Post for this call "
+                              "(denied, interrupted, or the hook did not run)",
+                    "observed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "changes": None,
+                    "journal": bounds.get(call),
+                    # The checkout this gap belongs to, from the call's own Pre
+                    # snapshot, so it never clouds another worktree's verdicts.
+                    "repo_root": _snapshot_root(snap),
+                }
+                _append_observation_once(obs_path, record, io_root=io_root)
                 # A small stand-in replaces the snapshot, so the session's
                 # next manifest still lists the call as unresolved (and then
                 # claims it) instead of the gap disappearing here.

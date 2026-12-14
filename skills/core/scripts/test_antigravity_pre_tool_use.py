@@ -975,6 +975,83 @@ def test_app_reused_call_id_marks_step_conflicted_against_later_replacement(app_
     _assert_turn1_overlap_prevents_sole(home, repo, payload, db, expected_call=6)
 
 
+def test_app_multi_root_delayed_post_sees_cross_root_binding_and_refuses_replacement(project, tmp_path):
+    """Round 3 P1: step 5 opens in roots A & B, RUNNING call-orig-5 Post reaches only root A,
+    SQLite replaces step 5 with DONE call-replacement-5 (cwd in root B), and a delayed Post
+    reaches both roots. Cross-root reconciliation on PostToolUse must make root B see
+    call-orig-5, refuse tracker dispatch, and keep step 5's observer interval open."""
+    from test_antigravity_app import CID as APP_CID
+    from test_antigravity_app_native import Store, command_payload
+    home, repo = project
+    second = tmp_path / "second"
+    second.mkdir()
+    subprocess.run(["git", "init", "-q", str(second)], check=True)
+    (second / ".living").mkdir()
+    transcript, payload = native(home, repo, parts=APP_ROOT, cid=APP_CID)
+    payload["workspacePaths"] = [str(repo), str(second)]
+    ag.dispatch("PreInvocation", payload, host=ag.APP_HOST)
+    db = Store(home)
+    try:
+        cmd = app_command_call(5)
+        ag.pre_tool_use(dict(payload, **cmd), ag.APP_HOST)
+        # RUNNING call-orig-5 Post reaches only root A (`repo`).
+        db.put(5, command_payload(str(repo), step=5, command="python3 analysis.py",
+                                  call_id="call-orig-5", status=2,
+                                  completed=False, typed=False, block=False))
+        only_a = dict(payload, workspacePaths=[str(repo)])
+        ag.dispatch("PostToolUse", dict(only_a, error="", **cmd), host=ag.APP_HOST)
+        # SQLite replaces step 5 with DONE call-replacement-5 running in root B (`second`).
+        db.put(5, command_payload(str(second), step=5, command="python3 analysis.py",
+                                  call_id="call-replacement-5", status=3))
+        # Delayed PostToolUse reaches both roots (with root B first or second).
+        ag.dispatch("PostToolUse", dict(payload, error="", **cmd), host=ag.APP_HOST)
+        # Verify root B refused tracker dispatch and kept interval open.
+        st_b = json.loads((second / ".mycelium" / ag.APP_HOST / APP_CID / "native-state.json").read_text())
+        assert "5" in st_b["turns"]["0"]["unresolved_commands"]
+        assert "5:mycelium-data-tracker.sh" not in st_b["turns"]["0"]["actions"]
+        assert st_b["turns"]["0"].get("app_command_calls", {}).get("5") == "call-orig-5"
+        append(transcript, step_index=5, source="MODEL", type="GENERIC", status="DONE")
+        ag.dispatch("Stop", _stop(payload), host=ag.APP_HOST)
+    finally:
+        db.close()
+    for r in (repo, second):
+        events = [rec["ev"] for rec in io._read_lines(r / ".mycelium/io/calls.ndjson")
+                  if rec.get("call") == ag.observer_call_id(5)]
+        assert events == ["pre"], (r, events)
+
+
+def test_app_reused_call_id_from_pending_step_refuses_tracker_and_marks_conflict(app_project):
+    """Round 3 P2: step 5 is RUNNING in app_pending/app_command_calls with call-shared-5
+    (not yet in app_bindings). Step 6 receives DONE with the same call-shared-5: is_call_reused
+    must detect reuse against pending/observed calls, refuse tracker dispatch, and mark step 6
+    conflicted so a later replacement DONE call-fresh-6 cannot close step 6 at Stop."""
+    from test_antigravity_app_native import command_payload
+    home, repo, payload, db, session = app_project
+    cmd5 = app_command_call(5, command="echo first")
+    run_wrapper(json.dumps(dict(payload, **cmd5)), host=ag.APP_HOST, env={"HOME": str(home)})
+    db.put(5, command_payload(str(repo), step=5, command="echo first", call_id="call-shared-5",
+                              status=2, completed=False, typed=False, block=False))
+    ag.dispatch("PostToolUse", dict(payload, error="", **cmd5), host=ag.APP_HOST)
+    assert app_turn(repo)["app_pending"]["5"]["call_id"] == "call-shared-5"
+    assert "5" not in app_turn(repo)["app_bindings"]
+    # Step 6 opens and PostToolUse sees DONE with the SAME call-shared-5.
+    cmd6 = app_command_call(6, command="python3 analysis.py")
+    run_wrapper(json.dumps(dict(payload, **cmd6)), host=ag.APP_HOST, env={"HOME": str(home)})
+    db.put(6, command_payload(str(repo), step=6, command="python3 analysis.py", call_id="call-shared-5"))
+    ag.dispatch("PostToolUse", dict(payload, error="", **cmd6), host=ag.APP_HOST)
+    turn = app_turn(repo)
+    assert "6" in turn["unresolved_commands"]
+    assert "6:mycelium-data-tracker.sh" not in turn["actions"]
+    assert "6" in turn.get("app_command_conflicts", [])
+    # Step 5 finishes normally; step 6 is replaced with DONE call-fresh-6 before Stop.
+    db.put(5, command_payload(str(repo), step=5, command="echo first", call_id="call-shared-5"))
+    db.put(6, command_payload(str(repo), step=6, command="python3 analysis.py", call_id="call-fresh-6"))
+    app_stop(payload)
+    events6 = [r["ev"] for r in io._read_lines(repo / ".mycelium/io/calls.ndjson")
+               if r.get("call") == ag.observer_call_id(6)]
+    assert events6 == ["pre"], events6
+
+
 def test_app_bypass_sandbox_command_with_pre_and_no_post_keeps_hosts_reason(app_project):
     from test_antigravity_app_native import command_payload
     home, repo, payload, db, session = app_project
@@ -1049,7 +1126,7 @@ def put_unposted_commands(payload, db, repo, steps):
         command = f"sleep {step}"
         ag.pre_tool_use(dict(payload, **app_command_call(step, command)), ag.APP_HOST)
         db.put(step, command_payload(str(repo), step=step, command=command, status=6, completed=False,
-                                     typed=False, block=False))
+                                     typed=False, block=False, call_id=f"call-synthetic-{step}"))
 
 
 def test_many_commands_with_a_pre_and_no_post_are_read_from_one_store_snapshot(app_project, monkeypatch):

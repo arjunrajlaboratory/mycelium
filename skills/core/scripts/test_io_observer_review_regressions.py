@@ -1072,3 +1072,97 @@ def test_eligible_open_markers_streams_scandir_without_materializing_full_direct
     found = io._eligible_open_markers(state / "io", "claude", "s1", limit=2)
     assert len(found) == 2
     assert yielded <= 3, f"expected streaming stop near limit=2, consumed {yielded} entries"
+
+
+def test_turn_end_observation_append_is_atomic_newline_safe_and_handles_short_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 3 P2:
+    (a) Torn trailing observation line without '\\n' gets a leading '\\n' so the new
+        observation is parseable, even under short os.write calls.
+    (b) Two concurrent turn_end() calls racing on the same call write exactly ONE
+        observation (dedup happens inside the observation lock).
+    (c) A write error during observation append retains both .snap and the open marker."""
+    root, state = _repo(tmp_path), _state(tmp_path)
+    (state / "io").mkdir()
+    monkeypatch.setattr(io, "LOCK_WAIT_SECONDS", 0.5)
+    # (a) Torn trailing observation line + short os.write (11 bytes per call).
+    with open(f"{io.journal_path(state)}.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _pre(state, root, "A", session="s1")
+    obs_path = io.observations_path(state, "claude", "s1")
+    obs_path.parent.mkdir(parents=True, exist_ok=True)
+    obs_path.write_bytes(b'{"kind": "observation", "observation_id": "claude:torn"')  # no trailing \n
+    real_write = os.write
+
+    def short_write(fd: int, data: bytes) -> int:
+        return real_write(fd, data[:11])
+
+    monkeypatch.setattr(io.os, "write", short_write)
+    try:
+        assert io.turn_end(state, host="claude", session="s1") == 1
+    finally:
+        monkeypatch.setattr(io.os, "write", real_write)
+    a_obs = [r for r in io._read_lines(obs_path) if r.get("observation_id") == "claude:A"]
+    assert len(a_obs) == 1 and a_obs[0]["reason"] == "call-unresolved"
+
+    # (b) Concurrent turn_end() retries on the same call B -> exactly ONE observation.
+    with open(f"{io.journal_path(state)}.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _pre(state, root, "B", session="s1")
+    # Pre-seed the turn-ended journal records so both threads enter observation publication together.
+    jid = next(r["jid"] for r in io._journal_records(io.journal_path(state)) if r.get("jid"))
+    with open(io.journal_path(state), "a", encoding="utf-8") as jh:
+        jh.write(json.dumps({"seq": 50, "ev": "pre", "call": "B", "host": "claude", "session": "s1",
+                             "agent": None, "tool": "Bash", "background": False, "wall_ns": 1,
+                             "start_unknown": True, "jid": jid}) + "\n")
+        jh.write(json.dumps({"seq": 51, "ev": "expire", "call": "B", "host": "claude", "session": "s1",
+                             "wall_ns": 1, "reason": "turn-ended", "jid": jid}) + "\n")
+    barrier = threading.Barrier(2)
+    real_locked = io._locked
+
+    @io.contextlib.contextmanager
+    def synced_locked(p: Path):
+        if p == obs_path:
+            barrier.wait(timeout=5)
+        with real_locked(p):
+            yield
+
+    monkeypatch.setattr(io, "_locked", synced_locked)
+    errors: list[BaseException] = []
+
+    def worker() -> None:
+        try:
+            io.turn_end(state, host="claude", session="s1")
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker), threading.Thread(target=worker)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    monkeypatch.setattr(io, "_locked", real_locked)
+    assert errors == []
+    b_obs = [r for r in io._read_lines(obs_path) if r.get("observation_id") == "claude:B"]
+    assert len(b_obs) == 1, b_obs
+
+    # (c) Write error during observation append retains .snap and open marker.
+    with open(f"{io.journal_path(state)}.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _pre(state, root, "C", session="s1")
+    marker_c = io._open_marker_path(state, "claude", "s1", "C")
+    snap_c = io.snapshot_path(state, "claude", "s1", "C")
+
+    def fail_write_all(fd: int, data: bytes) -> None:
+        if b'"claude:C"' in data:
+            raise OSError("disk full")
+        return real_write_all(fd, data)
+
+    real_write_all = io._write_all
+    monkeypatch.setattr(io, "_write_all", fail_write_all)
+    try:
+        assert io.turn_end(state, host="claude", session="s1") == 0
+    finally:
+        monkeypatch.setattr(io, "_write_all", real_write_all)
+    assert marker_c.is_file() and snap_c.is_file()

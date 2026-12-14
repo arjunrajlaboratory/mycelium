@@ -1561,8 +1561,9 @@ def _dispatch(event, payload, plugin_root, host):
     elif event == "PostToolUse":
         targets = ide_targets(payload, roots)
     # Cross-root command call_id bindings and conflicts for the same (user_step, step)
-    # at Stop, computed before pending commands settle so no root settles or closes a
-    # step whose call_id conflicts with another mounted root.
+    # across mounted roots on PostToolUse, PreInvocation, and Stop, computed before
+    # pending commands settle so no root settles or closes a step whose call_id
+    # disagrees or conflicts with another mounted root.
     shared_command_calls = {}
     shared_command_conflicts = set()
     # A later root's receipt must not fail preflight after an earlier root starts.
@@ -1572,7 +1573,7 @@ def _dispatch(event, payload, plugin_root, host):
         if candidates:
             prior_step = max(candidates)
             stop_receipt_path(root, f"{cid}-turn-{prior_step}")
-            if event == "Stop" and app:
+            if app and event in ("PostToolUse", "PreInvocation", "Stop"):
                 prior_turn = prior["turns"].get(str(prior_step))
                 if isinstance(prior_turn, dict):
                     for step_key, c in (prior_turn.get("app_command_calls") or {}).items():
@@ -1726,10 +1727,23 @@ def _dispatch(event, payload, plugin_root, host):
                     save()
 
             def is_call_reused(step_key, call_id):
-                """True when ``call_id`` is already bound to a different step of this turn."""
-                return (
-                    isinstance(call_id, str) and bool(call_id)
-                    and any(c == call_id and s != step_key for s, c in turn.get("app_bindings", {}).items())
+                """True when ``call_id`` is already associated with a different step of this turn
+                (verified binding, pending call, observed command call, or cross-root call)."""
+                if not isinstance(call_id, str) or not call_id:
+                    return False
+                if any(c == call_id and s != step_key for s, c in turn.get("app_bindings", {}).items()):
+                    return True
+                if any(c == call_id and s != step_key for s, c in turn.get("app_command_calls", {}).items()):
+                    return True
+                if any(
+                    isinstance(b, dict) and b.get("call_id") == call_id and s != step_key
+                    for s, b in turn.get("app_pending", {}).items()
+                ):
+                    return True
+                step_int = int(step_key)
+                return any(
+                    u == user_step and s != step_int and call_id in calls
+                    for (u, s), calls in shared_command_calls.items()
                 )
 
             def mark_command_conflict(step_key):
@@ -1738,13 +1752,12 @@ def _dispatch(event, payload, plugin_root, host):
                 if step_key not in conflicts:
                     conflicts.append(step_key)
                     conflicts.sort(key=int)
-                if event == "Stop":
-                    shared_command_conflicts.add((user_step, int(step_key)))
+                shared_command_conflicts.add((user_step, int(step_key)))
 
             def resolve_command_identity(step_key, expected_call=None):
-                """Authoritative (bound_call, conflicted) for ``step_key`` across this turn and Stop roots."""
+                """Authoritative (bound_call, conflicted) for ``step_key`` across this turn and mounted roots."""
                 step_int = int(step_key)
-                known_calls = set(shared_command_calls.get((user_step, step_int), ())) if event == "Stop" else set()
+                known_calls = set(shared_command_calls.get((user_step, step_int), ()))
                 for candidate in (
                     turn.get("app_command_calls", {}).get(step_key),
                     turn.get("app_bindings", {}).get(step_key),
@@ -1755,7 +1768,7 @@ def _dispatch(event, payload, plugin_root, host):
                         known_calls.add(candidate)
                 conflicted = (
                     step_key in turn.get("app_command_conflicts", [])
-                    or (event == "Stop" and (user_step, step_int) in shared_command_conflicts)
+                    or (user_step, step_int) in shared_command_conflicts
                     or len(known_calls) > 1
                 )
                 if conflicted:
@@ -1787,6 +1800,9 @@ def _dispatch(event, payload, plugin_root, host):
                         mark_command_conflict(step_key)
                     else:
                         turn.setdefault("app_command_calls", {}).setdefault(step_key, obs_call)
+                        shared_command_calls.setdefault((user_step, step), set()).add(
+                            turn["app_command_calls"][step_key]
+                        )
 
             def settle_app_command(step_key, command, expected_call=None):
                 """Bind one App command step to its exact native call, once, or leave it unresolved."""
@@ -1820,10 +1836,9 @@ def _dispatch(event, payload, plugin_root, host):
                 )
                 if first_call is not None:
                     command_calls.setdefault(step_key, first_call)
-                    if event == "Stop":
-                        shared_command_calls.setdefault((user_step, int(step_key)), set()).add(
-                            command_calls[step_key]
-                        )
+                    shared_command_calls.setdefault((user_step, int(step_key)), set()).add(
+                        command_calls[step_key]
+                    )
                 if step_key in unresolved:  # historical unresolved state is never upgraded
                     pending.pop(step_key, None)
                     save()
