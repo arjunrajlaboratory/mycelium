@@ -895,12 +895,12 @@ def edit_shape_report(*, max_conversations=MAX_SHAPE_CONVERSATIONS, max_rows=MAX
             rows, census, commands = _session(cid, lambda connection: (connection.execute(
                 "SELECT idx, status, step_payload FROM steps WHERE step_type = ? AND step_format = ? "
                 f"AND status IN ({_DONE_SQL}) AND length(step_payload) <= ? AND ("
-                # The encoded tool name near the start, so another tool's row that only
-                # mentions an edit tool cannot use up the row limit.
-                + " OR ".join(["instr(substr(step_payload, 1, ?), ?) > 0"] * len(edit_tags))
+                # The encoded tool name, not the bare word, so another tool's row that only
+                # mentions an edit tool cannot use up the row limit. Searched across the whole
+                # (bounded) payload: a long call id can push the name past any fixed window.
+                + " OR ".join(["instr(step_payload, ?) > 0"] * len(edit_tags))
                 + ") ORDER BY idx DESC LIMIT ?",
-                (STEP_GENERIC, STEP_FORMAT, *_DONE_ORDER, MAX_PAYLOAD,
-                 *(v for tag in edit_tags for v in (CENSUS_NAME_WINDOW, tag)), max_rows)).fetchall(),
+                (STEP_GENERIC, STEP_FORMAT, *_DONE_ORDER, MAX_PAYLOAD, *edit_tags, max_rows)).fetchall(),
                 # The status of every edit and command step this reader verifies, so a value
                 # the host adds after an update is visible. Other tools, other step types and
                 # NULL statuses are not read, so they are not counted.
@@ -914,10 +914,9 @@ def edit_shape_report(*, max_conversations=MAX_SHAPE_CONVERSATIONS, max_rows=MAX
                 connection.execute(
                     "SELECT idx, status, step_payload FROM steps WHERE step_type = ? AND step_format = ? "
                     f"AND status IN ({_DONE_SQL}) AND length(step_payload) <= ? "
-                    # The encoded tool name near the start, so another tool's row that only
-                    # mentions run_command cannot use up the row limit.
-                    "AND instr(substr(step_payload, 1, ?), ?) > 0 ORDER BY idx DESC LIMIT ?",
-                    (STEP_GENERIC, STEP_FORMAT, *_DONE_ORDER, MAX_PAYLOAD, CENSUS_NAME_WINDOW,
+                    # The encoded tool name, as for edits above.
+                    "AND instr(step_payload, ?) > 0 ORDER BY idx DESC LIMIT ?",
+                    (STEP_GENERIC, STEP_FORMAT, *_DONE_ORDER, MAX_PAYLOAD,
                      _RUN_COMMAND_NAME_TAG, max_rows)).fetchall()), root)
         except Unverified:
             continue

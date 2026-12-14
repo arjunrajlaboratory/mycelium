@@ -810,8 +810,13 @@ probes ran and what they showed. Each recipe below was checked live on
   session id while still running: do NOT poll it, never call write_stdin.
   Call 2: exec_command with cmd "sleep 6; echo second". Then reply done.`
   Pass when `.mycelium/io/calls.ndjson` shows call 1 with a Pre record, no
-  Post, and an `expire` with `reason: "host-completed"`, and
-  `.mycelium/io/pre/codex/<session>/<call>.unresolved` exists.
+  Post, and an `expire` with `reason: "host-completed"`;
+  `.mycelium/io/pre/codex/<session>/<call>.unresolved` says
+  `"published": true`; the session's observations file
+  (`.mycelium/io/obs/codex/<session>.ndjson`) has `codex:<call>` with
+  `reason: "call-unresolved"`; and the call's open marker under
+  `.mycelium/io/open/codex/<session>/` is gone. An `expire` alone can mean
+  publication failed and is waiting for a retry.
   Run `codex exec` with `</dev/null`: with stdin left open it waits on
   `Reading additional input from stdin...` and the turn never starts.
 - **Codex subagent yielded calls (#264, #275).** Needs #275 in the build
@@ -850,8 +855,9 @@ probes ran and what they showed. Each recipe below was checked live on
     `context`.
 
   In an App audit, read the same counts the same way, for the audit's own
-  conversation: there, 0 means the App never sent that form, so the audit
-  didn't exercise it.
+  conversation. There, 0 means no completed, supported call with that form
+  was among the rows sampled (the newest 200 per tool), so treat the form as
+  not exercised. It doesn't prove the App never sent it.
 
 ## 3. Reviews
 

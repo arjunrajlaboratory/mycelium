@@ -910,6 +910,17 @@ def test_wire_shape_census_edit_limit_ignores_rows_that_only_mention_edit_file(n
     assert report["wire_shapes"]["edit_file_batch"] == 1 and report["recognized"] == 1
 
 
+def test_wire_shape_census_finds_edits_whose_tool_name_sits_past_512_bytes(native):
+    """Codex review round 3: a long call id pushes the encoded tool name past a fixed
+    window; the census must still see the row (and an unsupported one must still warn)."""
+    home, repo, payload, calls, db = native
+    target = str(repo / "sub/notes.md")
+    db.put(7, edit_payload(target, name="edit_file", kind=store.EDIT_EDIT, call_id="c" * 600,
+                           args={"Path": target, "Target": "a", "Replacement": "b", "Extra": 1}))
+    report = store.edit_shape_report()
+    assert report["status"] == "unrecognized" and report["unrecognized"] == 1
+
+
 def test_wire_shape_census_can_scan_one_named_conversation(native):
     """A live probe reads its own conversation's store, not whichever store is newest."""
     home, repo, payload, calls, db = native
