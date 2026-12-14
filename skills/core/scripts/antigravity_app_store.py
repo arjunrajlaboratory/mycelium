@@ -111,6 +111,10 @@ MAX_TEXT = 65536
 # Serialized JSON arguments of a supported, identified FileEdit (they carry file
 # content), bounded within the per-row payload cap.
 MAX_EDIT_ARGS = 768 * 1024
+# Deepest array/object nesting accepted in native tool arguments. Real arguments nest a few
+# levels. The cap is checked before parsing, so deep input is refused the same way on every
+# Python: from 3.14, json.loads no longer raises RecursionError at the interpreter's limit.
+MAX_JSON_DEPTH = 64
 
 
 class Unverified(Exception):
@@ -147,8 +151,34 @@ def _unique_object_pairs(pairs):
     return out
 
 
+def _json_depth_exceeds(text, limit=MAX_JSON_DEPTH):
+    """True when array/object nesting in ``text`` goes deeper than ``limit``.
+
+    Brackets inside JSON strings are skipped. Malformed text is left for json.loads to refuse."""
+    depth, in_string, escaped = 0, False, False
+    for char in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in "[{":
+            depth += 1
+            if depth > limit:
+                return True
+        elif char in "]}":
+            depth -= 1
+    return False
+
+
 def _loads_unique_json(text):
     """Parse one JSON value, rejecting duplicate object keys at every nesting level."""
+    if isinstance(text, str) and _json_depth_exceeds(text):
+        raise Unverified("native tool arguments are not JSON (nested too deeply)")
     try:
         return json.loads(text, object_pairs_hook=_unique_object_pairs)
     except Unverified:
