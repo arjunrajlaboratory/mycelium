@@ -1151,6 +1151,7 @@ def _append_observation_once(
             finally:
                 if rfd >= 0:
                     os.close(rfd)
+            needs_newline = bool(raw) and not raw.endswith(b"\n")
             for existing_line in raw.splitlines():
                 try:
                     value = json.loads(existing_line)
@@ -1159,8 +1160,18 @@ def _append_observation_once(
                 if (isinstance(value, dict) and value.get("kind") == "observation"
                         and isinstance(observation_id, str)
                         and value.get("observation_id") == observation_id):
+                    if needs_newline:
+                        wfd = os.open(
+                            obs_path,
+                            os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK,
+                        )
+                        try:
+                            if not stat.S_ISREG(os.fstat(wfd).st_mode):
+                                raise OSError("observation store is not a regular file")
+                            _write_all(wfd, b"\n")
+                        finally:
+                            os.close(wfd)
                     return False
-            needs_newline = bool(raw) and not raw.endswith(b"\n")
         wfd = os.open(
             obs_path,
             os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,

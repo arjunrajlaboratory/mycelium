@@ -1166,3 +1166,28 @@ def test_turn_end_observation_append_is_atomic_newline_safe_and_handles_short_wr
     finally:
         monkeypatch.setattr(io, "_write_all", real_write_all)
     assert marker_c.is_file() and snap_c.is_file()
+
+
+def test_append_observation_once_repairs_missing_trailing_newline_on_duplicate_id(
+    tmp_path: Path,
+) -> None:
+    """Round 4 #2: if a prior crash left a valid observation JSON line without its trailing
+    '\\n', a retry seeing the duplicate observation_id must still repair the missing '\\n'
+    so the next appended observation is not concatenated onto the same line."""
+    state = _state(tmp_path)
+    obs_path = io.observations_path(state, "claude", "s1")
+    obs_path.parent.mkdir(parents=True, exist_ok=True)
+    rec_a = {
+        "kind": "observation", "version": io.OBSERVATION_VERSION,
+        "observation_id": "claude:A", "host": "claude", "host_session_id": "s1",
+        "status": "unavailable", "reason": "call-unresolved", "changes": None,
+    }
+    # Simulate crash after writing the JSON object but before writing its trailing '\n'.
+    obs_path.write_bytes(json.dumps(rec_a, sort_keys=True).encode("utf-8"))
+    assert io._append_observation_once(obs_path, rec_a, io_root=state / "io") is False
+    assert obs_path.read_bytes().endswith(b"\n")
+    # A subsequent ordinary append_line now lands on its own valid line.
+    rec_b = {**rec_a, "observation_id": "claude:B"}
+    io.append_line(obs_path, rec_b, io_root=state / "io")
+    ids = [r.get("observation_id") for r in io._read_lines(obs_path)]
+    assert ids == ["claude:A", "claude:B"], ids

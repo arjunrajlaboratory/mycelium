@@ -1052,6 +1052,63 @@ def test_app_reused_call_id_from_pending_step_refuses_tracker_and_marks_conflict
     assert events6 == ["pre"], events6
 
 
+def test_app_multi_root_error_post_persists_cross_root_bound_when_store_unreadable(project, tmp_path):
+    """Round 4 #1: root A recorded call-orig-5; an error-bearing PostToolUse reaches both
+    roots while SQLite is missing/unreadable. Root B must still persist call-orig-5 from
+    cross-root shared_command_calls into its own native-state.json."""
+    from test_antigravity_app import CID as APP_CID
+    home, repo = project
+    second = tmp_path / "second"
+    second.mkdir()
+    subprocess.run(["git", "init", "-q", str(second)], check=True)
+    (second / ".living").mkdir()
+    _, payload = native(home, repo, parts=APP_ROOT, cid=APP_CID)
+    payload["workspacePaths"] = [str(repo), str(second)]
+    ag.dispatch("PreInvocation", payload, host=ag.APP_HOST)
+    # Seed call-orig-5 in root A only; no SQLite store exists on disk.
+    sp_a = repo / ".mycelium" / ag.APP_HOST / APP_CID / "native-state.json"
+    st_a = json.loads(sp_a.read_text())
+    st_a["turns"]["0"]["app_command_calls"]["5"] = "call-orig-5"
+    sp_a.write_text(json.dumps(st_a))
+    cmd = app_command_call(5)
+    ag.dispatch("PostToolUse", dict(payload, error="timed out", **cmd), host=ag.APP_HOST)
+    st_b = json.loads((second / ".mycelium" / ag.APP_HOST / APP_CID / "native-state.json").read_text())
+    assert st_b["turns"]["0"].get("app_command_calls", {}).get("5") == "call-orig-5"
+
+
+def test_app_multi_root_stop_reuses_unposted_snapshot_cache_after_discovering_call_id(
+    project, tmp_path, monkeypatch
+):
+    """Round 4 #3: when root 1 looks up unposted step 5 with expected_call=None and discovers
+    call-orig-5, root 2 in the same Stop dispatch must hit the evidence cache under
+    ('unposted', 5, 'call-orig-5') instead of taking a second SQLite store snapshot."""
+    from test_antigravity_app import CID as APP_CID
+    from test_antigravity_app_native import Store, command_payload
+    home, repo = project
+    second = tmp_path / "second"
+    second.mkdir()
+    subprocess.run(["git", "init", "-q", str(second)], check=True)
+    (second / ".living").mkdir()
+    transcript, payload = native(home, repo, parts=APP_ROOT, cid=APP_CID)
+    payload["workspacePaths"] = [str(repo), str(second)]
+    ag.dispatch("PreInvocation", payload, host=ag.APP_HOST)
+    db = Store(home)
+    try:
+        cmd = app_command_call(5)
+        ag.pre_tool_use(dict(payload, **cmd), ag.APP_HOST)
+        db.put(5, command_payload(str(repo), step=5, command="python3 analysis.py",
+                                  call_id="call-orig-5", status=6,
+                                  completed=False, typed=False, block=False))
+        snapshots = count_snapshots(monkeypatch)
+        cancelled_stop(payload)
+        assert len(snapshots) == 1, f"expected 1 store snapshot across 2 roots, got {len(snapshots)}"
+    finally:
+        db.close()
+    for r in (repo, second):
+        st = json.loads((r / ".mycelium" / ag.APP_HOST / APP_CID / "native-state.json").read_text())
+        assert st["turns"]["0"].get("app_command_calls", {}).get("5") == "call-orig-5"
+
+
 def test_app_bypass_sandbox_command_with_pre_and_no_post_keeps_hosts_reason(app_project):
     from test_antigravity_app_native import command_payload
     home, repo, payload, db, session = app_project

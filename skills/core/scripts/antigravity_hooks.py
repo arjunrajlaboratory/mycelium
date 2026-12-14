@@ -1778,6 +1778,13 @@ def _dispatch(event, payload, plugin_root, host):
             def note_error_run_command_call_id(step):
                 """Best-effort native call_id extraction for an error-bearing run_command PostToolUse."""
                 step_key = str(step)
+                bound, conflicted = resolve_command_identity(step_key)
+                if conflicted:
+                    mark_command_conflict(step_key)
+                    return
+                if isinstance(bound, str) and 0 < len(bound) <= 256:
+                    turn.setdefault("app_command_calls", {}).setdefault(step_key, bound)
+                    shared_command_calls.setdefault((user_step, step), set()).add(bound)
                 cache_key = ("error-call-id", step)
                 if cache_key not in evidence:
                     observed = {}
@@ -1791,10 +1798,6 @@ def _dispatch(event, payload, plugin_root, host):
                         pass
                     evidence[cache_key] = observed.get(step)
                 obs_call = evidence[cache_key]
-                bound, conflicted = resolve_command_identity(step_key)
-                if conflicted:
-                    mark_command_conflict(step_key)
-                    return
                 if isinstance(obs_call, str) and 0 < len(obs_call) <= 256:
                     if is_call_reused(step_key, obs_call) or (bound and obs_call != bound):
                         mark_command_conflict(step_key)
@@ -1924,9 +1927,11 @@ def _dispatch(event, payload, plugin_root, host):
                         observed_calls=observed_calls,
                     )
                     for step in wanted:
-                        evidence[("unposted", step, expected_calls.get(step))] = (
-                            found.get(step), step in active, observed_calls.get(step),
-                        )
+                        obs_call = observed_calls.get(step)
+                        entry = (found.get(step), step in active, obs_call)
+                        evidence[("unposted", step, expected_calls.get(step))] = entry
+                        if expected_calls.get(step) is None and isinstance(obs_call, str) and obs_call:
+                            evidence[("unposted", step, obs_call)] = entry
                 for step in query_steps:
                     not_done, _, obs_call = evidence[("unposted", step, expected_calls.get(step))]
                     step_key = str(step)
