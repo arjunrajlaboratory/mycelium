@@ -11757,3 +11757,419 @@ def test_r2_p3_9_strict_tool_hash_comparable_and_recorded_validation(repo: Path)
             ],
         )
     )
+
+
+def test_r3_p1_3_live_dvc_lock_whitespace_dep_path_fails_closed(repo: Path) -> None:
+    """[R3-P1-3] Live `dvc.lock` dep path with trailing whitespace (`'data/batch '`) must NOT
+    normalize silently to `'data/batch'` (neither verifying in strict nor falsely attributing drift)."""
+    v1_bytes = b"a\n1\n"
+    v2_bytes = b"a\n2\n"
+    out_bytes = b"z\n10\n"
+    write_file(repo, "analysis/ef/data/batch/a.csv", v1_bytes.decode("utf-8"))
+    write_file(repo, "analysis/ef/outputs/out.csv", out_bytes.decode("utf-8"))
+    _, dir_md5 = _make_dvc_dir_manifest([("a.csv", v1_bytes)])
+    out_md5 = hashlib.md5(out_bytes).hexdigest()
+
+    write_file(
+        repo,
+        "analysis/ef/dvc.yaml",
+        (
+            "stages:\n"
+            "  run:\n"
+            "    cmd: python run.py\n"
+            "    deps:\n"
+            "      - data/batch\n"
+            "    outs:\n"
+            "      - outputs/out.csv\n"
+        ),
+    )
+    lock_clean = (
+        "schema: '2.0'\n"
+        "stages:\n"
+        "  run:\n"
+        "    cmd: python run.py\n"
+        "    deps:\n"
+        "      - path: data/batch\n"
+        "        hash: md5\n"
+        f"        md5: {dir_md5}\n"
+        f"        size: {len(v1_bytes)}\n"
+        "        nfiles: 1\n"
+        "    outs:\n"
+        "      - path: outputs/out.csv\n"
+        "        hash: md5\n"
+        f"        md5: {out_md5}\n"
+        f"        size: {len(out_bytes)}\n"
+    )
+    write_file(repo, "analysis/ef/dvc.lock", lock_clean)
+    eds.export(repo, "dvc")
+
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Lock whitespace dep", tables=["analysis/ef/outputs/out.csv"])]
+    )
+    assert cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")["claims"]["C1"]["status"] == "verified"
+
+    # Mutate live `dvc.lock` dep path to `"data/batch "` (trailing space!).
+    lock_ws = lock_clean.replace("path: data/batch\n", "path: 'data/batch '\n")
+    write_file(repo, "analysis/ef/dvc.lock", lock_ws)
+    # 1. Even with matching disk bytes, strict mode MUST NOT verify against `"data/batch "`!
+    res_ws_clean = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_ws_clean["claims"]["C1"]["status"] == "unverified", res_ws_clean["claims"]["C1"]
+
+    # 2. When disk bytes change while live `dvc.lock` has `"data/batch "`, must degrade to `unverified`
+    #    (NOT falsely bind `"data/batch "` to `"data/batch"` and emit `declared_input_drifted`)!
+    write_file(repo, "analysis/ef/data/batch/a.csv", v2_bytes.decode("utf-8"))
+    _assert_unverified_three_modes(ledger, repo, "C1", "declared_input_unverified")
+
+
+def test_r3_p2_5_superseded_dir_export_does_not_emit_false_upstream_drift(repo: Path) -> None:
+    """[R3-P2-5] When live `dvc.lock` moved `summarize`'s `.dir` dep to a newer digest, `_walk_upstream`
+    must NOT expand the superseded export's old `.dir` members and emit false `declared_upstream_input_drifted`."""
+    raw_v1 = b"raw\n1\n"
+    raw_v2 = b"raw\n2\n"
+    a_v1 = b"a\n10\n"
+    a_v2 = b"a\n20\n"
+    out_bytes = b"out\n100\n"
+    write_file(repo, "analysis/ef/data/raw.csv", raw_v1.decode("utf-8"))
+    write_file(repo, "analysis/ef/data/batch/a.csv", a_v1.decode("utf-8"))
+    write_file(repo, "analysis/ef/outputs/final.csv", out_bytes.decode("utf-8"))
+
+    _, old_dir_md5 = _make_dvc_dir_manifest([("a.csv", a_v1)])
+    _, new_dir_md5 = _make_dvc_dir_manifest([("a.csv", a_v2)])
+
+    write_file(
+        repo,
+        "analysis/ef/dvc.yaml",
+        (
+            "stages:\n"
+            "  prep:\n"
+            "    cmd: python prep.py\n"
+            "    deps:\n"
+            "      - data/raw.csv\n"
+            "    outs:\n"
+            "      - data/batch/a.csv\n"
+            "  summarize:\n"
+            "    cmd: python summarize.py\n"
+            "    deps:\n"
+            "      - data/batch\n"
+            "    outs:\n"
+            "      - outputs/final.csv\n"
+        ),
+    )
+    write_file(
+        repo,
+        "analysis/ef/dvc.lock",
+        (
+            "schema: '2.0'\n"
+            "stages:\n"
+            "  prep:\n"
+            "    cmd: python prep.py\n"
+            "    deps:\n"
+            "      - path: data/raw.csv\n"
+            "        hash: md5\n"
+            f"        md5: {hashlib.md5(raw_v1).hexdigest()}\n"
+            f"        size: {len(raw_v1)}\n"
+            "    outs:\n"
+            "      - path: data/batch/a.csv\n"
+            "        hash: md5\n"
+            f"        md5: {hashlib.md5(a_v1).hexdigest()}\n"
+            f"        size: {len(a_v1)}\n"
+            "  summarize:\n"
+            "    cmd: python summarize.py\n"
+            "    deps:\n"
+            "      - path: data/batch\n"
+            "        hash: md5\n"
+            f"        md5: {old_dir_md5}\n"
+            f"        size: {len(a_v1)}\n"
+            "        nfiles: 1\n"
+            "    outs:\n"
+            "      - path: outputs/final.csv\n"
+            "        hash: md5\n"
+            f"        md5: {hashlib.md5(out_bytes).hexdigest()}\n"
+            f"        size: {len(out_bytes)}\n"
+        ),
+    )
+    eds.export(repo, "dvc")
+
+    # Now update `raw.csv` -> v2, rename `prep`'s output (so old `prep` export looks drifted on `raw.csv`),
+    # update `batch/a.csv` -> v2, and update live `dvc.lock` cleanly for a rerun (no re-export yet!).
+    write_file(repo, "analysis/ef/data/raw.csv", raw_v2.decode("utf-8"))
+    write_file(repo, "analysis/ef/data/batch/a.csv", a_v2.decode("utf-8"))
+    write_file(repo, "analysis/ef/data/other_out.csv", a_v2.decode("utf-8"))
+    write_file(
+        repo,
+        "analysis/ef/dvc.lock",
+        (
+            "schema: '2.0'\n"
+            "stages:\n"
+            "  prep:\n"
+            "    cmd: python prep.py\n"
+            "    deps:\n"
+            "      - path: data/raw.csv\n"
+            "        hash: md5\n"
+            f"        md5: {hashlib.md5(raw_v2).hexdigest()}\n"
+            f"        size: {len(raw_v2)}\n"
+            "    outs:\n"
+            "      - path: data/other_out.csv\n"
+            "        hash: md5\n"
+            f"        md5: {hashlib.md5(a_v2).hexdigest()}\n"
+            f"        size: {len(a_v2)}\n"
+            "  summarize:\n"
+            "    cmd: python summarize.py\n"
+            "    deps:\n"
+            "      - path: data/batch\n"
+            "        hash: md5\n"
+            f"        md5: {new_dir_md5}\n"
+            f"        size: {len(a_v2)}\n"
+            "        nfiles: 1\n"
+            "    outs:\n"
+            "      - path: outputs/final.csv\n"
+            "        hash: md5\n"
+            f"        md5: {hashlib.md5(out_bytes).hexdigest()}\n"
+            f"        size: {len(out_bytes)}\n"
+        ),
+    )
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Superseded dir + prep", tables=["analysis/ef/outputs/final.csv"])]
+    )
+    _assert_unverified_three_modes(ledger, repo, "C1", "declared_input_unverified")
+
+
+def test_r3_p2_4_apfs_alias_collision_with_producer_does_not_emit_false_handoff_contradiction(
+    repo: Path,
+) -> None:
+    """[R3-P2-4] APFS alias collision (`a.csv` + `A.csv` with different digests) plus a clean producer
+    for `a.csv` must return `unverified` (`directory-member-alias-collision`), NOT `declared_chain_handoff_mismatch`."""
+    a_bytes = b"a\n1\n"
+    a_other = b"a\n2\n"
+    out_bytes = b"out\n9\n"
+    batch_dir = repo / "analysis" / "ef" / "data" / "batch"
+    batch_dir.mkdir(parents=True, exist_ok=True)
+    p_lower = batch_dir / "a.csv"
+    p_lower.write_bytes(a_bytes)
+    p_upper = batch_dir / "A.csv"
+    if not (p_upper.exists() and os.path.samefile(p_lower, p_upper)):
+        pytest.skip("requires case-insensitive filesystem")
+
+    write_file(repo, "analysis/ef/outputs/final.csv", out_bytes.decode("utf-8"))
+    # Exported `.dir` manifest lists BOTH `a.csv` (matching disk/producer) AND `A.csv` (different digest!).
+    coll_inp, _, _ = _make_dvc_dir_input_record(
+        "analysis/ef/data/batch", [("a.csv", a_bytes), ("A.csv", a_other)]
+    )
+    write_declared_record(
+        repo,
+        [
+            make_declared_step(
+                step_id="dvc:analysis/ef/dvc.yaml:prep",
+                inputs=[],
+                outputs=[make_declared_file("analysis/ef/data/batch/a.csv", a_bytes.decode("utf-8"), "matches-run")],
+            ),
+            make_declared_step(
+                step_id="dvc:analysis/ef/dvc.yaml:summarize",
+                inputs=[coll_inp],
+                outputs=[make_declared_file("analysis/ef/outputs/final.csv", out_bytes.decode("utf-8"), "matches-run")],
+            ),
+        ],
+    )
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Alias collision + producer", tables=["analysis/ef/outputs/final.csv"])]
+    )
+    _assert_unverified_three_modes(ledger, repo, "C1", "declared_input_unverified")
+
+
+def test_r3_p2_1_competing_producer_dirty_export_sha_does_not_mask_upstream_drift(repo: Path) -> None:
+    """[R3-P2-1] A competing producer whose `changed-since-run` dirty export-time SHA happens to match
+    the consumer must NOT create ambiguity that masks real drift in the actual matching producer."""
+    raw_v1 = b"raw\n1\n"
+    a_v1 = b"a\n10\n"
+    stale_run_bytes = b"stale\n99\n"
+    out_bytes = b"out\n100\n"
+    write_file(repo, "analysis/ef/data/raw.csv", "raw\nDRIFTED\n")
+    write_file(repo, "analysis/ef/data/batch/a.csv", a_v1.decode("utf-8"))
+    write_file(repo, "analysis/ef/outputs/final.csv", out_bytes.decode("utf-8"))
+
+    dir_inp, _, _ = _make_dvc_dir_input_record("analysis/ef/data/batch", [("a.csv", a_v1)])
+    # `prep_stale` originally ran on `stale_run_bytes` (tool_hash MD5 != a_v1), but at export time
+    # saw `a_v1` on disk, so its `changed-since-run` record carries dirty export-time `sha256 == sha256(a_v1)`!
+    stale_out = {
+        "path": "analysis/ef/data/batch/a.csv",
+        "sha256": hashlib.sha256(a_v1).hexdigest(),
+        "size_bytes": len(a_v1),
+        "hash_status": "changed-since-run",
+        "drift_reason": "hash-mismatch",
+        "tool_hash": {"md5": hashlib.md5(stale_run_bytes).hexdigest()},
+        "tool_hash_comparable": True,
+    }
+    write_declared_record(
+        repo,
+        [
+            make_declared_step(
+                step_id="dvc:analysis/ef/dvc.yaml:prep_real",
+                inputs=[make_declared_file("analysis/ef/data/raw.csv", raw_v1.decode("utf-8"), "matches-run")],
+                outputs=[make_declared_file("analysis/ef/data/batch/a.csv", a_v1.decode("utf-8"), "matches-run")],
+            ),
+            make_declared_step(
+                step_id="dvc:analysis/ef/dvc.yaml:prep_stale",
+                inputs=[],
+                outputs=[stale_out],
+            ),
+            make_declared_step(
+                step_id="dvc:analysis/ef/dvc.yaml:summarize",
+                inputs=[dir_inp],
+                outputs=[make_declared_file("analysis/ef/outputs/final.csv", out_bytes.decode("utf-8"), "matches-run")],
+            ),
+        ],
+    )
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Competing dirty producer", tables=["analysis/ef/outputs/final.csv"])]
+    )
+    res = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    c1 = res["claims"]["C1"]
+    assert c1["status"] == "contradiction", c1
+    assert any(c["code"] == "declared_upstream_input_drifted" for c in c1["contradictions"]), c1
+
+
+def test_r3_p2_8_superseded_multi_output_producer_scales_linearly(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R3-P2-8] Superseded multi-output producer (40 members, changed dep in live `dvc.lock`)
+    inspects live stage ONCE so `_safe_repo_path` scales linearly (not quadratically)."""
+    n_members = 40
+    raw_v1 = b"raw\n1\n"
+    raw_v2 = b"raw\n2\n"
+    out_bytes = b"out\n1\n"
+    write_file(repo, "analysis/ef/data/raw.csv", raw_v1.decode("utf-8"))
+    write_file(repo, "analysis/ef/outputs/final.csv", out_bytes.decode("utf-8"))
+
+    entries: list[tuple[str, bytes]] = []
+    prep_lock_outs: list[str] = []
+    prep_yaml_outs: list[str] = []
+    for i in range(n_members):
+        name = f"m_{i:02d}.csv"
+        data = f"v\n{i}\n".encode("utf-8")
+        write_file(repo, f"analysis/ef/data/batch/{name}", data.decode("utf-8"))
+        entries.append((name, data))
+        prep_yaml_outs.append(f"      - data/batch/{name}\n")
+        prep_lock_outs.append(
+            f"      - path: data/batch/{name}\n"
+            "        hash: md5\n"
+            f"        md5: {hashlib.md5(data).hexdigest()}\n"
+            f"        size: {len(data)}\n"
+        )
+
+    _, dir_md5 = _make_dvc_dir_manifest(entries)
+    write_file(
+        repo,
+        "analysis/ef/dvc.yaml",
+        (
+            "stages:\n"
+            "  prep:\n"
+            "    cmd: python prep.py\n"
+            "    deps:\n"
+            "      - data/raw.csv\n"
+            "    outs:\n"
+            + "".join(prep_yaml_outs)
+            + "  summarize:\n"
+            "    cmd: python summarize.py\n"
+            "    deps:\n"
+            "      - data/batch\n"
+            "    outs:\n"
+            "      - outputs/final.csv\n"
+        ),
+    )
+    lock_tpl = (
+        "schema: '2.0'\n"
+        "stages:\n"
+        "  prep:\n"
+        "    cmd: python prep.py\n"
+        "    deps:\n"
+        "      - path: data/raw.csv\n"
+        "        hash: md5\n"
+        "        md5: {raw_md5}\n"
+        "        size: {raw_sz}\n"
+        "    outs:\n"
+        + "".join(prep_lock_outs)
+        + "  summarize:\n"
+        "    cmd: python summarize.py\n"
+        "    deps:\n"
+        "      - path: data/batch\n"
+        "        hash: md5\n"
+        f"        md5: {dir_md5}\n"
+        f"        size: {sum(len(d) for _, d in entries)}\n"
+        f"        nfiles: {n_members}\n"
+        "    outs:\n"
+        "      - path: outputs/final.csv\n"
+        "        hash: md5\n"
+        f"        md5: {hashlib.md5(out_bytes).hexdigest()}\n"
+        f"        size: {len(out_bytes)}\n"
+    )
+    write_file(
+        repo,
+        "analysis/ef/dvc.lock",
+        lock_tpl.format(raw_md5=hashlib.md5(raw_v1).hexdigest(), raw_sz=len(raw_v1)),
+    )
+    eds.export(repo, "dvc")
+
+    # Supersede `prep` in live `dvc.lock` (changed `raw.csv` dep, matching new disk bytes!).
+    write_file(repo, "analysis/ef/data/raw.csv", raw_v2.decode("utf-8"))
+    write_file(
+        repo,
+        "analysis/ef/dvc.lock",
+        lock_tpl.format(raw_md5=hashlib.md5(raw_v2).hexdigest(), raw_sz=len(raw_v2)),
+    )
+
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Superseded 40-out producer", tables=["analysis/ef/outputs/final.csv"])]
+    )
+
+    safe_calls = {"n": 0}
+    orig_safe = cpv._safe_repo_path
+
+    def _counting_safe(root_p: Path, base: str, raw: str) -> Any:
+        safe_calls["n"] += 1
+        return orig_safe(root_p, base, raw)
+
+    monkeypatch.setattr(cpv, "_safe_repo_path", _counting_safe)
+    res = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res["claims"]["C1"]["status"] == "unverified", res["claims"]["C1"]
+    assert any(
+        u["code"] == "declared_upstream_export_stale" for u in res["claims"]["C1"]["unverified"]
+    ), res["claims"]["C1"]
+    # Linear bound: O(n_members), definitely << n_members**2 (1600)!
+    assert safe_calls["n"] <= 3 * n_members + 20, f"expected linear _safe_repo_path calls, got {safe_calls['n']}"
+
+
+def test_r3_p3_9_explicit_null_metadata_fields_fail_closed(repo: Path) -> None:
+    """[R3-P3-9] Explicit JSON `null` for `tool_hash_comparable` or `recorded` must fail closed."""
+    a_bytes = b"a\n1\n"
+    write_file(repo, "analysis/ef/data/batch/a.csv", a_bytes.decode("utf-8"))
+    write_file(repo, "analysis/ef/outputs/out.csv", "z\n1\n")
+    valid_inp, _, _ = _make_dvc_dir_input_record("analysis/ef/data/batch", [("a.csv", a_bytes)])
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Explicit null metadata", tables=["analysis/ef/outputs/out.csv"])]
+    )
+
+    def _check_unverified(inp: dict[str, Any]) -> None:
+        write_declared_record(
+            repo,
+            [
+                make_declared_step(
+                    step_id="dvc:analysis/ef/dvc.yaml:run",
+                    inputs=[inp],
+                    outputs=[make_declared_file("analysis/ef/outputs/out.csv", "z\n1\n", "matches-run")],
+                )
+            ],
+        )
+        _assert_unverified_three_modes(ledger, repo, "C1", "declared_input_unverified")
+
+    # 1. Explicit `null` on directory `tool_hash_comparable`
+    _check_unverified(dict(valid_inp, tool_hash_comparable=None))
+
+    # 2. Explicit `null` on member `tool_hash_comparable`
+    _check_unverified(
+        dict(valid_inp, members=[dict(valid_inp["members"][0], tool_hash_comparable=None)])
+    )
+
+    # 3. Explicit `null` on member `recorded`
+    _check_unverified(
+        dict(valid_inp, members=[dict(valid_inp["members"][0], recorded=None)])
+    )
