@@ -12173,3 +12173,422 @@ def test_r3_p3_9_explicit_null_metadata_fields_fail_closed(repo: Path) -> None:
     _check_unverified(
         dict(valid_inp, members=[dict(valid_inp["members"][0], recorded=None)])
     )
+
+
+def test_r4_p1_1_live_dvc_lock_backslash_dep_path_fails_closed(repo: Path) -> None:
+    """[R4-P1-1] Live `dvc.lock` dep path with backslash (`data\\batch`) must NOT verify against `data/batch`."""
+    v1_bytes = b"a\n1\n"
+    out_bytes = b"z\n10\n"
+    write_file(repo, "analysis/ef/data/batch/a.csv", v1_bytes.decode("utf-8"))
+    write_file(repo, "analysis/ef/outputs/out.csv", out_bytes.decode("utf-8"))
+    _, dir_md5 = _make_dvc_dir_manifest([("a.csv", v1_bytes)])
+    out_md5 = hashlib.md5(out_bytes).hexdigest()
+
+    write_file(
+        repo,
+        "analysis/ef/dvc.yaml",
+        (
+            "stages:\n"
+            "  run:\n"
+            "    cmd: python run.py\n"
+            "    deps:\n"
+            "      - data/batch\n"
+            "    outs:\n"
+            "      - outputs/out.csv\n"
+        ),
+    )
+    lock_clean = (
+        "schema: '2.0'\n"
+        "stages:\n"
+        "  run:\n"
+        "    cmd: python run.py\n"
+        "    deps:\n"
+        "      - path: data/batch\n"
+        "        hash: md5\n"
+        f"        md5: {dir_md5}\n"
+        f"        size: {len(v1_bytes)}\n"
+        "        nfiles: 1\n"
+        "    outs:\n"
+        "      - path: outputs/out.csv\n"
+        "        hash: md5\n"
+        f"        md5: {out_md5}\n"
+        f"        size: {len(out_bytes)}\n"
+    )
+    write_file(repo, "analysis/ef/dvc.lock", lock_clean)
+    eds.export(repo, "dvc")
+
+    # Mutate live `dvc.lock` dep path to `"data\\batch"` (Windows backslash on POSIX).
+    lock_bs = lock_clean.replace("path: data/batch\n", 'path: "data\\\\batch"\n')
+    write_file(repo, "analysis/ef/dvc.lock", lock_bs)
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Lock backslash dep", tables=["analysis/ef/outputs/out.csv"])]
+    )
+    res = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res["claims"]["C1"]["status"] == "unverified", res["claims"]["C1"]
+
+
+def test_r4_p1_2_missing_dvc_step_or_workflow_file_fails_closed(repo: Path) -> None:
+    """[R4-P1-2] Missing/null `step` or `workflow_file` on a DVC step with `.dir` input must fail closed."""
+    a_bytes = b"a\n1\n"
+    out_bytes = b"z\n1\n"
+    write_file(repo, "analysis/ef/data/batch/a.csv", a_bytes.decode("utf-8"))
+    write_file(repo, "analysis/ef/outputs/out.csv", out_bytes.decode("utf-8"))
+    valid_inp, _, _ = _make_dvc_dir_input_record("analysis/ef/data/batch", [("a.csv", a_bytes)])
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Missing DVC meta", tables=["analysis/ef/outputs/out.csv"])]
+    )
+
+    for bad_field in ("step", "workflow_file"):
+        step = make_declared_step(
+            step_id="dvc:analysis/ef/dvc.yaml:run",
+            inputs=[valid_inp],
+            outputs=[make_declared_file("analysis/ef/outputs/out.csv", out_bytes.decode("utf-8"), "matches-run")],
+        )
+        step[bad_field] = None
+        write_declared_record(repo, [step])
+        res = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+        assert res["claims"]["C1"]["status"] == "unverified", (bad_field, res["claims"]["C1"])
+
+
+def test_r4_p2_3_live_producer_whitespace_dep_degrades_to_unverified(repo: Path) -> None:
+    """[R4-P2-3] Live producer dep `'data/raw.csv '` in `_inspect_live_dvc_lock_stage` must fail closed
+    to `unverified` instead of evaluating against `'data/raw.csv'` and emitting false upstream drift."""
+    raw_v1 = b"raw\n1\n"
+    raw_v2 = b"raw\n2\n"
+    a_bytes = b"a\n10\n"
+    out_bytes = b"out\n100\n"
+    write_file(repo, "analysis/ef/data/raw.csv", raw_v1.decode("utf-8"))
+    write_file(repo, "analysis/ef/data/batch/a.csv", a_bytes.decode("utf-8"))
+    write_file(repo, "analysis/ef/outputs/final.csv", out_bytes.decode("utf-8"))
+    _, dir_md5 = _make_dvc_dir_manifest([("a.csv", a_bytes)])
+
+    write_file(
+        repo,
+        "analysis/ef/dvc.yaml",
+        (
+            "stages:\n"
+            "  prep:\n"
+            "    cmd: python prep.py\n"
+            "    deps:\n"
+            "      - data/raw.csv\n"
+            "    outs:\n"
+            "      - data/batch/a.csv\n"
+            "  summarize:\n"
+            "    cmd: python summarize.py\n"
+            "    deps:\n"
+            "      - data/batch\n"
+            "    outs:\n"
+            "      - outputs/final.csv\n"
+        ),
+    )
+    lock_base = (
+        "schema: '2.0'\n"
+        "stages:\n"
+        "  prep:\n"
+        "    cmd: python prep.py\n"
+        "    deps:\n"
+        "      - path: {raw_path}\n"
+        "        hash: md5\n"
+        "        md5: {raw_md5}\n"
+        "        size: {raw_sz}\n"
+        "    outs:\n"
+        "      - path: data/batch/a.csv\n"
+        "        hash: md5\n"
+        f"        md5: {hashlib.md5(a_bytes).hexdigest()}\n"
+        f"        size: {len(a_bytes)}\n"
+        "  summarize:\n"
+        "    cmd: python summarize.py\n"
+        "    deps:\n"
+        "      - path: data/batch\n"
+        "        hash: md5\n"
+        f"        md5: {dir_md5}\n"
+        f"        size: {len(a_bytes)}\n"
+        "        nfiles: 1\n"
+        "    outs:\n"
+        "      - path: outputs/final.csv\n"
+        "        hash: md5\n"
+        f"        md5: {hashlib.md5(out_bytes).hexdigest()}\n"
+        f"        size: {len(out_bytes)}\n"
+    )
+    write_file(
+        repo,
+        "analysis/ef/dvc.lock",
+        lock_base.format(raw_path="data/raw.csv", raw_md5=hashlib.md5(raw_v1).hexdigest(), raw_sz=len(raw_v1)),
+    )
+    eds.export(repo, "dvc")
+
+    # Supersede `prep`'s live `dvc.lock` dep path with trailing space `'data/raw.csv '` and different md5
+    # while `data/raw.csv` on disk has `raw_v1` (would falsely trigger `changed-on-disk` if stripped!).
+    write_file(
+        repo,
+        "analysis/ef/dvc.lock",
+        lock_base.format(raw_path="'data/raw.csv '", raw_md5=hashlib.md5(raw_v2).hexdigest(), raw_sz=len(raw_v2)),
+    )
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Live whitespace dep", tables=["analysis/ef/outputs/final.csv"])]
+    )
+    _assert_unverified_three_modes(ledger, repo, "C1", "declared_upstream_export_stale")
+
+
+def test_r4_p2_4_retired_member_producer_and_superseded_dir_producer_degrade_cleanly(repo: Path) -> None:
+    """[R4-P2-4] (a) Retired member producer absent from live `dvc.lock` must NOT emit false
+    `declared_upstream_input_drifted` while consumer `.dir` is unchanged; (b) superseded `.dir` input
+    must also suppress upstream traversal of the original directory record itself."""
+    raw_v1 = b"raw\n1\n"
+    raw_v2 = b"raw\n2\n"
+    a_v1 = b"a\n10\n"
+    a_v2 = b"a\n20\n"
+    out_bytes = b"out\n100\n"
+    write_file(repo, "analysis/ef/data/raw.csv", raw_v1.decode("utf-8"))
+    write_file(repo, "analysis/ef/data/batch/a.csv", a_v1.decode("utf-8"))
+    write_file(repo, "analysis/ef/outputs/final.csv", out_bytes.decode("utf-8"))
+    _, old_dir_md5 = _make_dvc_dir_manifest([("a.csv", a_v1)])
+    _, new_dir_md5 = _make_dvc_dir_manifest([("a.csv", a_v2)])
+
+    # Part A: Retired member producer (`prep` removed from live `dvc.lock`, `raw.csv` mutated,
+    # while `summarize` + `data/batch/a.csv` remain unchanged and valid).
+    write_file(
+        repo,
+        "analysis/ef/dvc.yaml",
+        (
+            "stages:\n"
+            "  prep:\n"
+            "    cmd: python prep.py\n"
+            "    deps:\n"
+            "      - data/raw.csv\n"
+            "    outs:\n"
+            "      - data/batch/a.csv\n"
+            "  summarize:\n"
+            "    cmd: python summarize.py\n"
+            "    deps:\n"
+            "      - data/batch\n"
+            "    outs:\n"
+            "      - outputs/final.csv\n"
+        ),
+    )
+    write_file(
+        repo,
+        "analysis/ef/dvc.lock",
+        (
+            "schema: '2.0'\n"
+            "stages:\n"
+            "  prep:\n"
+            "    cmd: python prep.py\n"
+            "    deps:\n"
+            "      - path: data/raw.csv\n"
+            "        hash: md5\n"
+            f"        md5: {hashlib.md5(raw_v1).hexdigest()}\n"
+            f"        size: {len(raw_v1)}\n"
+            "    outs:\n"
+            "      - path: data/batch/a.csv\n"
+            "        hash: md5\n"
+            f"        md5: {hashlib.md5(a_v1).hexdigest()}\n"
+            f"        size: {len(a_v1)}\n"
+            "  summarize:\n"
+            "    cmd: python summarize.py\n"
+            "    deps:\n"
+            "      - path: data/batch\n"
+            "        hash: md5\n"
+            f"        md5: {old_dir_md5}\n"
+            f"        size: {len(a_v1)}\n"
+            "        nfiles: 1\n"
+            "    outs:\n"
+            "      - path: outputs/final.csv\n"
+            "        hash: md5\n"
+            f"        md5: {hashlib.md5(out_bytes).hexdigest()}\n"
+            f"        size: {len(out_bytes)}\n"
+        ),
+    )
+    eds.export(repo, "dvc")
+
+    # Retire `prep` from `dvc.yaml`/`dvc.lock` and edit old `raw.csv` (leaving `batch/a.csv` unchanged).
+    write_file(repo, "analysis/ef/data/raw.csv", raw_v2.decode("utf-8"))
+    write_file(
+        repo,
+        "analysis/ef/dvc.yaml",
+        (
+            "stages:\n"
+            "  summarize:\n"
+            "    cmd: python summarize.py\n"
+            "    deps:\n"
+            "      - data/batch\n"
+            "    outs:\n"
+            "      - outputs/final.csv\n"
+        ),
+    )
+    write_file(
+        repo,
+        "analysis/ef/dvc.lock",
+        (
+            "schema: '2.0'\n"
+            "stages:\n"
+            "  summarize:\n"
+            "    cmd: python summarize.py\n"
+            "    deps:\n"
+            "      - path: data/batch\n"
+            "        hash: md5\n"
+            f"        md5: {old_dir_md5}\n"
+            f"        size: {len(a_v1)}\n"
+            "        nfiles: 1\n"
+            "    outs:\n"
+            "      - path: outputs/final.csv\n"
+            "        hash: md5\n"
+            f"        md5: {hashlib.md5(out_bytes).hexdigest()}\n"
+            f"        size: {len(out_bytes)}\n"
+        ),
+    )
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Retired member producer", tables=["analysis/ef/outputs/final.csv"])]
+    )
+    _assert_unverified_three_modes(ledger, repo, "C1", "declared_upstream_export_stale")
+
+    # Part B: Superseded `.dir` input whose original directory path `data/batch` was produced by
+    # a directory-output stage `prep_dir` whose old `raw.csv` changed -> MUST degrade cleanly,
+    # NOT walk `raw_inp` itself into `prep_dir` and emit `declared_upstream_input_drifted`!
+    write_file(repo, "analysis/ef/data/batch/a.csv", a_v2.decode("utf-8"))
+    dir_out_rec, _, _ = _make_dvc_dir_input_record("analysis/ef/data/batch", [("a.csv", a_v1)])
+    write_declared_record(
+        repo,
+        [
+            make_declared_step(
+                step_id="dvc:analysis/ef/dvc.yaml:prep_dir",
+                inputs=[make_declared_file("analysis/ef/data/raw.csv", raw_v1.decode("utf-8"), "matches-run")],
+                outputs=[dir_out_rec],
+            ),
+            make_declared_step(
+                step_id="dvc:analysis/ef/dvc.yaml:summarize",
+                inputs=[dir_out_rec],
+                outputs=[make_declared_file("analysis/ef/outputs/final.csv", out_bytes.decode("utf-8"), "matches-run")],
+            ),
+        ],
+    )
+    write_file(
+        repo,
+        "analysis/ef/dvc.lock",
+        (
+            "schema: '2.0'\n"
+            "stages:\n"
+            "  summarize:\n"
+            "    cmd: python summarize.py\n"
+            "    deps:\n"
+            "      - path: data/batch\n"
+            "        hash: md5\n"
+            f"        md5: {new_dir_md5}\n"
+            f"        size: {len(a_v2)}\n"
+            "        nfiles: 1\n"
+            "    outs:\n"
+            "      - path: outputs/final.csv\n"
+            "        hash: md5\n"
+            f"        md5: {hashlib.md5(out_bytes).hexdigest()}\n"
+            f"        size: {len(out_bytes)}\n"
+        ),
+    )
+    _assert_unverified_three_modes(ledger, repo, "C1", "declared_input_unverified")
+
+
+def test_r4_p2_5_superseded_stage_drift_annotations_scale_linearly(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R4-P2-5] Superseded producer with 40 outputs x 40 drifted deps must annotate stage-level
+    drift ONCE (O(D)), not once per output (O(N*D))."""
+    n = 40
+    out_bytes = b"out\n1\n"
+    write_file(repo, "analysis/ef/outputs/final.csv", out_bytes.decode("utf-8"))
+
+    raw_yaml_deps: list[str] = []
+    raw_lock_deps_v1: list[str] = []
+    raw_lock_deps_v2: list[str] = []
+    for i in range(n):
+        r_v1 = f"r1\n{i}\n".encode("utf-8")
+        r_v2 = f"r2\n{i}\n".encode("utf-8")
+        write_file(repo, f"analysis/ef/data/raw/r_{i:02d}.csv", r_v1.decode("utf-8"))
+        raw_yaml_deps.append(f"      - data/raw/r_{i:02d}.csv\n")
+        raw_lock_deps_v1.append(
+            f"      - path: data/raw/r_{i:02d}.csv\n"
+            "        hash: md5\n"
+            f"        md5: {hashlib.md5(r_v1).hexdigest()}\n"
+            f"        size: {len(r_v1)}\n"
+        )
+        raw_lock_deps_v2.append(
+            f"      - path: data/raw/r_{i:02d}.csv\n"
+            "        hash: md5\n"
+            f"        md5: {hashlib.md5(r_v2).hexdigest()}\n"
+            f"        size: {len(r_v2)}\n"
+        )
+
+    entries: list[tuple[str, bytes]] = []
+    prep_yaml_outs: list[str] = []
+    prep_lock_outs: list[str] = []
+    for i in range(n):
+        name = f"m_{i:02d}.csv"
+        data = f"m\n{i}\n".encode("utf-8")
+        write_file(repo, f"analysis/ef/data/batch/{name}", data.decode("utf-8"))
+        entries.append((name, data))
+        prep_yaml_outs.append(f"      - data/batch/{name}\n")
+        prep_lock_outs.append(
+            f"      - path: data/batch/{name}\n"
+            "        hash: md5\n"
+            f"        md5: {hashlib.md5(data).hexdigest()}\n"
+            f"        size: {len(data)}\n"
+        )
+
+    _, dir_md5 = _make_dvc_dir_manifest(entries)
+    write_file(
+        repo,
+        "analysis/ef/dvc.yaml",
+        (
+            "stages:\n"
+            "  prep:\n"
+            "    cmd: python prep.py\n"
+            "    deps:\n"
+            + "".join(raw_yaml_deps)
+            + "    outs:\n"
+            + "".join(prep_yaml_outs)
+            + "  summarize:\n"
+            "    cmd: python summarize.py\n"
+            "    deps:\n"
+            "      - data/batch\n"
+            "    outs:\n"
+            "      - outputs/final.csv\n"
+        ),
+    )
+    lock_head = "schema: '2.0'\nstages:\n  prep:\n    cmd: python prep.py\n    deps:\n"
+    lock_mid = "    outs:\n" + "".join(prep_lock_outs) + (
+        "  summarize:\n"
+        "    cmd: python summarize.py\n"
+        "    deps:\n"
+        "      - path: data/batch\n"
+        "        hash: md5\n"
+        f"        md5: {dir_md5}\n"
+        f"        size: {sum(len(d) for _, d in entries)}\n"
+        f"        nfiles: {n}\n"
+        "    outs:\n"
+        "      - path: outputs/final.csv\n"
+        "        hash: md5\n"
+        f"        md5: {hashlib.md5(out_bytes).hexdigest()}\n"
+        f"        size: {len(out_bytes)}\n"
+    )
+    write_file(repo, "analysis/ef/dvc.lock", lock_head + "".join(raw_lock_deps_v1) + lock_mid)
+    eds.export(repo, "dvc")
+
+    # Supersede live `dvc.lock` so all 40 deps expect v2 while disk holds v1 -> 40 drifted deps!
+    write_file(repo, "analysis/ef/dvc.lock", lock_head + "".join(raw_lock_deps_v2) + lock_mid)
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="40x40 superseded drift", tables=["analysis/ef/outputs/final.csv"])]
+    )
+
+    # Count total items yielded across all `_inspect_live_dvc_lock_stage` calls (should be O(n), not O(n^2)!).
+    returned_items = {"n": 0}
+    orig_inspect = cpv._inspect_live_dvc_lock_stage
+
+    def _counting_inspect(*args: Any, **kwargs: Any) -> Any:
+        state, items, recs = orig_inspect(*args, **kwargs)
+        returned_items["n"] += len(items)
+        return state, items, recs
+
+    monkeypatch.setattr(cpv, "_inspect_live_dvc_lock_stage", _counting_inspect)
+    res = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    c1 = res["claims"]["C1"]
+    assert c1["status"] == "contradiction", c1
+    assert any(c["code"] == "declared_upstream_input_drifted" for c in c1["contradictions"]), c1
+    assert returned_items["n"] <= 2 * n, f"expected O(n) returned drift items, got {returned_items['n']}"

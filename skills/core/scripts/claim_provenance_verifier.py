@@ -2921,14 +2921,22 @@ def _canonical_repo_rel(
 
 
 def _safe_strict_lock_path(root: Path, base: str, raw: str) -> tuple[str | None, str | None]:
-    """Resolve a `dvc.lock` path without allowing leading/trailing whitespace or control chars."""
-    if not isinstance(raw, str) or not raw or raw != raw.strip() or "\n" in raw or "\r" in raw:
-        return None, "whitespace"
+    """Resolve a `dvc.lock` path without allowing backslashes, leading/trailing whitespace, or control chars."""
+    if (
+        not isinstance(raw, str)
+        or not raw
+        or raw != raw.strip()
+        or "\\" in raw
+        or "\n" in raw
+        or "\r" in raw
+        or "\x00" in raw
+    ):
+        return None, "invalid-path"
     rel, err = _safe_repo_path(root, base, raw)
     if err is not None or rel is None:
         return None, err
-    if rel != rel.strip() or "\n" in rel or "\r" in rel:
-        return None, "whitespace"
+    if rel != rel.strip() or "\\" in rel or "\n" in rel or "\r" in rel:
+        return None, "invalid-path"
     return rel, None
 
 
@@ -2950,7 +2958,13 @@ def _verify_dvc_lock_stage_bindings(
         if not isinstance(o, dict):
             return "unverifiable", "exported-output-malformed", "declared_param_lock_mismatch", None, None
         raw_o_path = o.get("path")
-        if not isinstance(raw_o_path, str) or raw_o_path != raw_o_path.strip() or "\n" in raw_o_path or "\r" in raw_o_path:
+        if (
+            not isinstance(raw_o_path, str)
+            or raw_o_path != raw_o_path.strip()
+            or "\\" in raw_o_path
+            or "\n" in raw_o_path
+            or "\r" in raw_o_path
+        ):
             return "unverifiable", "exported-output-path-invalid", "declared_param_lock_mismatch", None, None
         out_rel = _canonical_repo_rel(raw_o_path, root_real, dir_cache=dir_cache)
         out_hash = _normalize_tool_hash(o.get("tool_hash"))
@@ -3013,7 +3027,13 @@ def _verify_dvc_lock_stage_bindings(
         if isinstance(hstatus_inp, str) and hstatus_inp in ("params-match", "params-changed"):
             continue
         raw_i_path = inp.get("path")
-        if not isinstance(raw_i_path, str) or raw_i_path != raw_i_path.strip() or "\n" in raw_i_path or "\r" in raw_i_path:
+        if (
+            not isinstance(raw_i_path, str)
+            or raw_i_path != raw_i_path.strip()
+            or "\\" in raw_i_path
+            or "\n" in raw_i_path
+            or "\r" in raw_i_path
+        ):
             return "unverifiable", "exported-dep-path-invalid", "declared_param_lock_mismatch", None, None
         inp_rel = _canonical_repo_rel(raw_i_path, root_real, dir_cache=dir_cache)
         inp_hash = _normalize_tool_hash(inp.get("tool_hash"))
@@ -3742,7 +3762,7 @@ def _dvc_lock_check_zero_params(
     step_name = raw_step.get("step")
     norm_table = _normalize_repo_rel_posix(table_rel)
     if not norm_wf or not isinstance(step_name, str) or not step_name or not norm_table:
-        return "ok", None, None
+        return "unverifiable", "missing-workflow-metadata", "declared_param_lock_mismatch"
     folder = posixpath.dirname(norm_wf)
     lock_rel = posixpath.join(folder, "dvc.lock") if folder else "dvc.lock"
     loader = eds._yaml_loader()
@@ -3935,7 +3955,7 @@ def _dvc_lock_binds_dir_dep(
     step_name = raw_step.get("step")
     norm_table = _normalize_repo_rel_posix(table_rel)
     if not norm_wf or not isinstance(step_name, str) or not step_name or not norm_table:
-        return True, None
+        return False, "missing-workflow-metadata"
     folder = posixpath.dirname(norm_wf)
     lock_rel = posixpath.join(folder, "dvc.lock") if folder else "dvc.lock"
     loader = eds._yaml_loader()
@@ -4490,6 +4510,7 @@ def _check_declared_step_inputs(
             if dir_verify_cache is not None:
                 dir_verify_cache[(step_event_id, id(inp))] = {
                     "verdict": d_verdict if still_bound else "unverified",
+                    "superseded": not still_bound,
                     "expand_upstream": d_verdict in ("verified", "drifted") and still_bound,
                 }
             if d_verdict == "verified":
@@ -4737,7 +4758,7 @@ def _inspect_live_dvc_lock_stage(
                     if stage_binding_cache is not None:
                         stage_binding_cache[params_key] = "abort"
                     return "unchanged", [], []
-                rel_pf, st_pf = _safe_repo_path(repo_root, base, raw_pf)
+                rel_pf, st_pf = _safe_strict_lock_path(repo_root, base, raw_pf)
                 if rel_pf is None or st_pf is not None:
                     if stage_binding_cache is not None:
                         stage_binding_cache[params_key] = "abort"
@@ -4783,7 +4804,7 @@ def _inspect_live_dvc_lock_stage(
                 if not isinstance(item, dict) or not isinstance(item.get("path"), str):
                     outs_all_verified = False
                     continue
-                rel_p, st = _safe_repo_path(repo_root, base, item["path"])
+                rel_p, st = _safe_strict_lock_path(repo_root, base, item["path"])
                 if rel_p is None or st is not None:
                     outs_all_verified = False
                     continue
@@ -4858,7 +4879,7 @@ def _inspect_live_dvc_lock_stage(
                     if not isinstance(item, dict) or not isinstance(item.get("path"), str):
                         deps_all_verified = False
                         continue
-                    rel_p, st = _safe_repo_path(repo_root, base, item["path"])
+                    rel_p, st = _safe_strict_lock_path(repo_root, base, item["path"])
                     if rel_p is None or st is not None:
                         deps_all_verified = False
                         continue
@@ -4921,7 +4942,7 @@ def _inspect_live_dvc_lock_stage(
                 if not isinstance(raw_pf, str) or not isinstance(tracked, dict):
                     deps_all_verified = False
                     continue
-                rel_pf, st = _safe_repo_path(repo_root, base, raw_pf)
+                rel_pf, st = _safe_strict_lock_path(repo_root, base, raw_pf)
                 if rel_pf is None or st is not None:
                     deps_all_verified = False
                     continue
@@ -4979,10 +5000,70 @@ def _inspect_live_dvc_lock_stage(
 
     deps_all_verified, live_dep_or_param_drifted, live_input_recs = cached_live_deps
     if live_dep_or_param_drifted:
-        return "live_drifted", list(live_dep_or_param_drifted), []
+        return "live_drifted", live_dep_or_param_drifted, []
     if outs_all_verified and deps_all_verified:
-        return "clean_rerun", [], list(live_input_recs)
-    return "unverifiable", [], list(live_input_recs)
+        return "clean_rerun", [], live_input_recs
+    return "unverifiable", [], live_input_recs
+
+
+def _dvc_lock_stage_retired(
+    raw_step: dict[str, Any],
+    canon_out: str,
+    repo_root: Path,
+    yaml_cache: dict[str, tuple[Any, str | None]],
+    *,
+    dir_cache: dict[str, tuple[set[str], dict[str, list[str]]] | None] | None = None,
+    stage_binding_cache: dict[tuple[Any, ...], Any] | None = None,
+) -> bool:
+    """Return True iff live ``dvc.lock`` exists and positively proves ``raw_step`` no longer produces ``canon_out``."""
+    if raw_step.get("tool") != "dvc":
+        return False
+    norm_wf = _normalize_repo_rel_posix(raw_step.get("workflow_file"))
+    step_name = raw_step.get("step")
+    if not norm_wf or not isinstance(step_name, str) or not step_name:
+        return False
+    loader = eds._yaml_loader()
+    if loader is None:
+        return False
+    folder = posixpath.dirname(norm_wf)
+    lock_rel = posixpath.join(folder, "dvc.lock") if folder else "dvc.lock"
+    lock_doc, lock_err = _load_yaml_safe_cached(lock_rel, repo_root, loader, yaml_cache)
+    if lock_err is not None or not isinstance(lock_doc, dict):
+        return False
+    locked_stages = lock_doc.get("stages")
+    if not isinstance(locked_stages, dict):
+        return False
+    lock_stage = locked_stages.get(step_name)
+    if lock_stage is None:
+        return True
+    if not isinstance(lock_stage, dict):
+        return False
+    base, base_err = _resolve_dvc_stage_base(norm_wf, step_name, folder, repo_root, loader, yaml_cache)
+    if base_err is not None or base is None:
+        return False
+    stage_key = raw_step.get("event_id") or id(raw_step)
+    out_set_key = ("live_stage_out_set", stage_key, id(lock_stage), base)
+    cached_outs = stage_binding_cache.get(out_set_key) if stage_binding_cache is not None else None
+    if cached_outs is None:
+        raw_outs = lock_stage.get("outs")
+        if not isinstance(raw_outs, list):
+            cached_outs = None
+        else:
+            root_real = os.path.realpath(repo_root)
+            out_paths: set[str] = set()
+            for item in raw_outs:
+                if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+                    continue
+                rel_p, st = _safe_strict_lock_path(repo_root, base, item["path"])
+                if rel_p is None or st is not None:
+                    continue
+                out_paths.add(_canonical_repo_rel(rel_p, root_real, dir_cache=dir_cache) or rel_p)
+            cached_outs = frozenset(out_paths)
+        if stage_binding_cache is not None:
+            stage_binding_cache[out_set_key] = cached_outs if cached_outs is not None else "invalid"
+    if cached_outs is None or cached_outs == "invalid":
+        return False
+    return canon_out not in cached_outs
 
 
 def _dvc_lock_stage_lists_output(
@@ -5022,7 +5103,7 @@ def _dvc_lock_stage_lists_output(
     for item in raw_outs:
         if not isinstance(item, dict) or not isinstance(item.get("path"), str):
             continue
-        rel_p, st = _safe_repo_path(repo_root, base, item["path"])
+        rel_p, st = _safe_strict_lock_path(repo_root, base, item["path"])
         if rel_p is None or st is not None:
             continue
         if (_canonical_repo_rel(rel_p, root_real) or rel_p) == canon_out:
@@ -5144,6 +5225,7 @@ def _check_declared_step_chain(
     # stay linear in the number of edges, plus memoize live-lock checks and producer output indices.
     step_memo: dict[tuple[Any, ...], tuple[list[dict[str, Any]], list[dict[str, Any]]]] = {}
     live_lock_memo: dict[tuple[str, str], tuple[str, list[dict[str, Any]], list[dict[str, Any]]]] = {}
+    emitted_live_stage_drift: set[tuple[str, int]] = set()
     step_outputs_index: dict[
         str, tuple[dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]]]
     ] = {}
@@ -5247,15 +5329,15 @@ def _check_declared_step_chain(
         for raw_inp in raw_inputs:
             if not isinstance(raw_inp, dict):
                 continue
-            walk_inputs.append(raw_inp)
             if (
                 override_inputs is None
                 and cur_step.get("tool") == "dvc"
                 and raw_inp.get("hash_status") == "directory"
             ):
                 # Share the authoritative direct directory verification result (manifest validity,
-                # live `dvc.lock` binding, and alias-collision-free live scan): never expand
-                # superseded or alias-colliding/unverified `.dir` inputs into upstream checks.
+                # live `dvc.lock` binding, and alias-collision-free live scan): when superseded by
+                # live `dvc.lock`, suppress BOTH the directory record itself and member expansion;
+                # when alias-colliding or unverified, keep the directory record without expanding members.
                 dv_res = dir_verify_cache.get((cur_step_id, id(raw_inp)))
                 if dv_res is None:
                     d_verdict, _d_reason, _d_code = _verify_dvc_dir_input(
@@ -5276,9 +5358,13 @@ def _check_declared_step_chain(
                         )
                     dv_res = {
                         "verdict": d_verdict if bound else "unverified",
+                        "superseded": not bound,
                         "expand_upstream": d_verdict in ("verified", "drifted") and bound,
                     }
                     dir_verify_cache[(cur_step_id, id(raw_inp))] = dv_res
+                if dv_res.get("superseded"):
+                    continue
+                walk_inputs.append(raw_inp)
                 if not dv_res.get("expand_upstream"):
                     continue
                 norm_dir, verified_members, manifest_err = _parse_verified_dvc_dir_manifest(raw_inp)
@@ -5317,7 +5403,10 @@ def _check_declared_step_chain(
                         "sha256": walk_sha,
                         "tool_hash": {"md5": m_md5},
                         "tool_hash_comparable": True,
+                        "_from_dvc_dir": True,
                     })
+                continue
+            walk_inputs.append(raw_inp)
 
         up_drifted: list[dict[str, Any]] = []
         up_unverified: list[dict[str, Any]] = []
@@ -5484,9 +5573,38 @@ def _check_declared_step_chain(
                         })
                         continue
 
+            # For a synthesized `.dir` member whose upstream producer was retired from live
+            # `dvc.lock` (stage removed or output renamed away), degrade to stale export instead
+            # of propagating old raw-input drift while the consumer `.dir` manifest is valid.
+            if (
+                override_inputs is None
+                and inp.get("_from_dvc_dir")
+                and up_step.get("tool") == "dvc"
+                and _dvc_lock_stage_retired(
+                    up_step,
+                    canon_in,
+                    repo_root,
+                    yaml_cache,
+                    dir_cache=dir_cache,
+                    stage_binding_cache=stage_binding_cache,
+                )
+            ):
+                up_unverified.append({
+                    "path": canon_in,
+                    "hash_status": "retired-or-unconfirmed-upstream-producer",
+                    "code": "declared_upstream_export_stale",
+                    "upstream_step": chosen_up,
+                    "hop": hop,
+                    "via": next_via,
+                })
+                continue
+
             # For DVC upstream steps, inspect live `dvc.lock` outs, deps, AND params against disk
             # BEFORE treating a superseded export as a clean rerun (`declared_upstream_export_stale`).
             if not is_dir_match and up_step.get("tool") == "dvc":
+                rem_depth_live = max(0, claim_declared_dag.MAX_WALK_DEPTH - hop)
+                if (chosen_up, rem_depth_live) in emitted_live_stage_drift:
+                    continue
                 lk_key = (chosen_up, canon_in)
                 lk_res = live_lock_memo.get(lk_key)
                 if lk_res is None:
@@ -5502,6 +5620,11 @@ def _check_declared_step_chain(
                     live_lock_memo[lk_key] = lk_res
                 lock_state, live_items, live_input_recs = lk_res
                 if lock_state == "live_drifted":
+                    is_stage_wide_drift = bool(live_items) and all(
+                        it.get("code") != "declared_upstream_output_drifted" for it in live_items
+                    )
+                    if is_stage_wide_drift:
+                        emitted_live_stage_drift.add((chosen_up, rem_depth_live))
                     for item in live_items:
                         up_drifted.append(
                             _annotate(
