@@ -823,18 +823,22 @@ probes ran and what they showed. Each recipe below was checked live on
   Edits list holding both replacements; 2) run "wc -l notes.md" with
   NotificationTimeoutSeconds set to 60; 3) run "echo outside > bypass.txt" with
   BypassSandbox set to true.` Pass when:
-  - straight after the probe, with no other conversation on that host in
-    between, `edit_shape_report(root=profile_spec("cli")["store_root"],
-    max_conversations=1)` from the checkout counts at least 1 for
-    `edit_file_batch`, `run_command_notification_timeout` and
-    `run_command_bypass_sandbox`. That scans only the newest conversation,
-    the probe's own: `doctor`'s `app_edit_records` sums the 20 newest, so an
-    earlier audit could supply the counts. Check that `conversations_scanned`
-    is 1. If the status is `unavailable` or `inconclusive`, the probe
-    proved nothing, which is not a pass;
-  - the conversation's `native-state.json` turn has both commands in
-    `app_bindings`, empty `unresolved_commands`, no "does not recognise"
-    context, and `status: accepted`.
+  - `edit_shape_report(root=profile_spec("cli")["store_root"],
+    conversation=<cid>)` from the checkout, where `<cid>` is the probe's
+    `conversation_id` from the stream's `init` event, reports
+    `conversations: [<cid>]` and counts at least 1 for `edit_file_batch`,
+    `run_command_notification_timeout` and `run_command_bypass_sandbox`.
+    Name the conversation: `doctor` sums the 20 newest stores, and the newest
+    by file time need not be the probe's, so an earlier audit could supply
+    the counts. `unavailable` or `inconclusive` proves nothing, which is not
+    a pass. The counts show the forms the host sent, not that each was
+    verified; the next check covers that;
+  - that conversation's `native-state.json` turn has `status: accepted`, both
+    commands in `app_bindings`, empty `unresolved_commands`, and durable
+    credit for the batch edit: `"<step>:mycelium-activity-tracker.sh":
+    "done"` in `actions`, or the step credited in `edit_recovery`. Don't rely
+    on the absence of a "does not recognise" note: an accepted Stop clears
+    `context`.
 
   In an App audit, read the same counts the same way, for the audit's own
   conversation: there, 0 means the App never sent that form, so the audit

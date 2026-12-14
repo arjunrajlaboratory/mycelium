@@ -824,14 +824,18 @@ _CENSUS_NAME_TAGS = tuple(b"\x12" + bytes([len(name)]) + name.encode() for name 
 MAX_SHAPE_ROWS = 200
 
 
-def edit_shape_report(*, max_conversations=MAX_SHAPE_CONVERSATIONS, max_rows=MAX_SHAPE_ROWS, root=None):
-    """Read-only census of completed built-in edit rows in the newest App (or ROOT) stores.
+def edit_shape_report(*, max_conversations=MAX_SHAPE_CONVERSATIONS, max_rows=MAX_SHAPE_ROWS, root=None,
+                      conversation=None):
+    """Read-only census of completed built-in edit rows in the newest App (or ROOT) stores,
+    or only in CONVERSATION's store when one is named (a live probe's own evidence).
 
     status: "unavailable" (no readable store), "no-evidence" (no completed edit
     rows yet), "recognized" (every edit row has the assumed FileEdit shape), or
     "unrecognized" (at least one does not, so such edits go untracked). ``wire_shapes`` counts
-    the recognized edit rows and supported completed run_command rows that used each argument
-    form in WIRE_SHAPES (at most ``max_rows`` command rows per store). ``statuses`` counts
+    the recognized edit rows and completed run_command rows with supported arguments that used
+    each argument form in WIRE_SHAPES (at most ``max_rows`` command rows per store): forms the
+    host sent, not a verification of each command's result. ``conversations`` lists the
+    stores scanned. ``statuses`` counts
     the edit and command tool steps this reader verifies (CENSUS_TOOLS: generic step type and
     format, non-NULL status) by status value; ``unknown_statuses`` lists those values outside the hosts' known enum
     (KNOWN_STATUSES), which this reader would treat as not done.
@@ -839,7 +843,8 @@ def edit_shape_report(*, max_conversations=MAX_SHAPE_CONVERSATIONS, max_rows=MAX
     import uuid
     report = {"status": "unavailable", "conversations_scanned": 0, "edit_rows": 0,
               "recognized": 0, "unrecognized": 0, "reasons": {}, "assumed_type": FILE_EDIT_TYPE,
-              "statuses": {}, "unknown_statuses": [], "wire_shapes": dict.fromkeys(WIRE_SHAPES, 0)}
+              "statuses": {}, "unknown_statuses": [], "wire_shapes": dict.fromkeys(WIRE_SHAPES, 0),
+              "conversations": []}
     directory = Path.home().joinpath(*(root or STORE_ROOT))
     try:
         if directory.is_symlink() or not directory.is_dir():
@@ -847,20 +852,25 @@ def edit_shape_report(*, max_conversations=MAX_SHAPE_CONVERSATIONS, max_rows=MAX
         stores = []
         for entry in directory.iterdir():
             try:
-                if entry.suffix == ".db" and str(uuid.UUID(entry.stem)) == entry.stem and not entry.is_symlink():
+                if (entry.suffix == ".db" and str(uuid.UUID(entry.stem)) == entry.stem and not entry.is_symlink()
+                        and conversation in (None, entry.stem)):
                     stores.append((entry.stat().st_mtime, entry.stem))
             except (ValueError, OSError):
                 continue
     except OSError:
         return report
-    names = tuple(name.encode() for name in EDIT_TOOLS)
+    edit_tags = tuple(b"\x12" + bytes([len(name)]) + name.encode() for name in EDIT_TOOLS)
     for _, cid in sorted(stores, reverse=True)[:max_conversations]:
         try:
             rows, census, commands = _session(cid, lambda connection: (connection.execute(
                 "SELECT idx, status, step_payload FROM steps WHERE step_type = ? AND step_format = ? "
-                f"AND status IN ({_DONE_SQL}) AND length(step_payload) <= ? AND (instr(step_payload, ?) > 0 OR "
-                "instr(step_payload, ?) > 0) ORDER BY idx DESC LIMIT ?",
-                (STEP_GENERIC, STEP_FORMAT, *_DONE_ORDER, MAX_PAYLOAD, *names, max_rows)).fetchall(),
+                f"AND status IN ({_DONE_SQL}) AND length(step_payload) <= ? AND ("
+                # The encoded tool name near the start, so another tool's row that only
+                # mentions an edit tool cannot use up the row limit.
+                + " OR ".join(["instr(substr(step_payload, 1, ?), ?) > 0"] * len(edit_tags))
+                + ") ORDER BY idx DESC LIMIT ?",
+                (STEP_GENERIC, STEP_FORMAT, *_DONE_ORDER, MAX_PAYLOAD,
+                 *(v for tag in edit_tags for v in (CENSUS_NAME_WINDOW, tag)), max_rows)).fetchall(),
                 # The status of every edit and command step this reader verifies, so a value
                 # the host adds after an update is visible. Other tools, other step types and
                 # NULL statuses are not read, so they are not counted.
@@ -882,6 +892,7 @@ def edit_shape_report(*, max_conversations=MAX_SHAPE_CONVERSATIONS, max_rows=MAX
         except Unverified:
             continue
         report["conversations_scanned"] += 1
+        report["conversations"].append(cid)
         for status, count in census:
             key = str(status)
             report["statuses"][key] = report["statuses"].get(key, 0) + count

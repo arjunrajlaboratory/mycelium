@@ -885,6 +885,30 @@ def test_wire_shape_census_row_limit_ignores_rows_that_only_mention_run_command(
     assert report["wire_shapes"]["run_command_notification_timeout"] == 1
 
 
+def test_wire_shape_census_edit_limit_ignores_rows_that_only_mention_edit_file(native):
+    """Codex review round 2: a newer command row naming edit_file must not use up the
+    edit-row limit and hide a real batch edit."""
+    home, repo, payload, calls, db = native
+    target = str(repo / "sub/notes.md")
+    db.put(7, edit_payload(target, name="edit_file", kind=store.EDIT_EDIT, args=batch_replace_args(target)))
+    decoy = {"CommandLine": "echo edit_file", "WaitMsBeforeAsync": 5000}
+    db.put(9, command_payload(str(repo / "sub"), step=9, command="echo edit_file", args=decoy,
+                              call_id="call_census_decoy"))
+    report = store.edit_shape_report(max_rows=1)
+    assert report["wire_shapes"]["edit_file_batch"] == 1 and report["recognized"] == 1
+
+
+def test_wire_shape_census_can_scan_one_named_conversation(native):
+    """A live probe reads its own conversation's store, not whichever store is newest."""
+    home, repo, payload, calls, db = native
+    target = str(repo / "sub/notes.md")
+    db.put(7, edit_payload(target, name="edit_file", kind=store.EDIT_EDIT, args=batch_replace_args(target)))
+    own = store.edit_shape_report(conversation=CID)
+    assert own["conversations"] == [CID] and own["wire_shapes"]["edit_file_batch"] == 1
+    other = store.edit_shape_report(conversation="00000000-0000-4000-8000-000000000000")
+    assert other["status"] == "unavailable" and other["conversations"] == []
+
+
 @pytest.mark.parametrize("count", [1, store.MAX_BATCH_EDITS])
 def test_batch_edit_file_accepts_exact_count_boundaries(home, count):
     home, repo = home
