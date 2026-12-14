@@ -12847,3 +12847,180 @@ def test_r5_p2_4_unchanged_lock_multi_output_producer_drift_scales_linearly(
     assert c1["status"] == "contradiction", c1
     assert any(c["code"] == "declared_upstream_input_drifted" for c in c1["contradictions"]), c1
     assert ann_calls["n"] <= 2 * n, f"expected O(n) annotations, got {ann_calls['n']}"
+
+
+def test_r6_1_nested_dir_producer_with_drifted_dir_input_emits_contradiction(repo: Path) -> None:
+    """[R6-1] Nested directory producer (`data/raw_dir` -> `data/batch/sub`) whose own `.dir`
+    input drifted must check lock binding against its matched output `data/batch/sub` (not child
+    `data/batch/sub/a.csv`) and emit `contradiction`, NOT `unverified`."""
+    raw_v1 = b"raw\n1\n"
+    a_bytes = b"a\n10\n"
+    out_bytes = b"out\n100\n"
+    write_file(repo, "analysis/ef/data/raw_dir/r.csv", raw_v1.decode("utf-8"))
+    write_file(repo, "analysis/ef/data/batch/sub/a.csv", a_bytes.decode("utf-8"))
+    write_file(repo, "analysis/ef/outputs/final.csv", out_bytes.decode("utf-8"))
+    _, raw_dir_md5 = _make_dvc_dir_manifest([("r.csv", raw_v1)])
+    _, sub_dir_md5 = _make_dvc_dir_manifest([("a.csv", a_bytes)])
+    _, batch_dir_md5 = _make_dvc_dir_manifest([("sub/a.csv", a_bytes)])
+
+    write_file(
+        repo,
+        "analysis/ef/dvc.yaml",
+        (
+            "stages:\n"
+            "  prep:\n"
+            "    cmd: python prep.py\n"
+            "    deps:\n"
+            "      - data/raw_dir\n"
+            "    outs:\n"
+            "      - data/batch/sub\n"
+            "  summarize:\n"
+            "    cmd: python summarize.py\n"
+            "    deps:\n"
+            "      - data/batch\n"
+            "    outs:\n"
+            "      - outputs/final.csv\n"
+        ),
+    )
+    write_file(
+        repo,
+        "analysis/ef/dvc.lock",
+        (
+            "schema: '2.0'\n"
+            "stages:\n"
+            "  prep:\n"
+            "    cmd: python prep.py\n"
+            "    deps:\n"
+            "      - path: data/raw_dir\n"
+            "        hash: md5\n"
+            f"        md5: {raw_dir_md5}\n"
+            f"        size: {len(raw_v1)}\n"
+            "        nfiles: 1\n"
+            "    outs:\n"
+            "      - path: data/batch/sub\n"
+            "        hash: md5\n"
+            f"        md5: {sub_dir_md5}\n"
+            f"        size: {len(a_bytes)}\n"
+            "        nfiles: 1\n"
+            "  summarize:\n"
+            "    cmd: python summarize.py\n"
+            "    deps:\n"
+            "      - path: data/batch\n"
+            "        hash: md5\n"
+            f"        md5: {batch_dir_md5}\n"
+            f"        size: {len(a_bytes)}\n"
+            "        nfiles: 1\n"
+            "    outs:\n"
+            "      - path: outputs/final.csv\n"
+            "        hash: md5\n"
+            f"        md5: {hashlib.md5(out_bytes).hexdigest()}\n"
+            f"        size: {len(out_bytes)}\n"
+        ),
+    )
+    eds.export(repo, "dvc")
+
+    # Mutate `data/raw_dir/r.csv` without rerunning `prep` -> MUST emit contradiction!
+    write_file(repo, "analysis/ef/data/raw_dir/r.csv", "raw\nDRIFTED\n")
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Nested dir producer with dir input", tables=["analysis/ef/outputs/final.csv"])]
+    )
+    res = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    c1 = res["claims"]["C1"]
+    assert c1["status"] == "contradiction", c1
+    assert any(c["code"] == "declared_upstream_input_drifted" for c in c1["contradictions"]), c1
+
+
+def test_r6_2_nested_dir_producer_clean_rerun_returns_unverified_not_contradiction(repo: Path) -> None:
+    """[R6-2] Clean rerun of a nested directory producer (updated raw input + matching live
+    `dvc.lock`, unchanged directory output) must degrade to `unverified` (`declared_upstream_export_stale`)
+    rather than false `contradiction`; subsequent drift after the rerun still emits `contradiction`."""
+    raw_v1 = b"raw\n1\n"
+    raw_v2 = b"raw\n2\n"
+    a_bytes = b"a\n10\n"
+    out_bytes = b"out\n100\n"
+    write_file(repo, "analysis/ef/data/raw.csv", raw_v1.decode("utf-8"))
+    write_file(repo, "analysis/ef/data/batch/sub/a.csv", a_bytes.decode("utf-8"))
+    write_file(repo, "analysis/ef/outputs/final.csv", out_bytes.decode("utf-8"))
+    _, sub_dir_md5 = _make_dvc_dir_manifest([("a.csv", a_bytes)])
+    _, batch_dir_md5 = _make_dvc_dir_manifest([("sub/a.csv", a_bytes)])
+
+    write_file(
+        repo,
+        "analysis/ef/dvc.yaml",
+        (
+            "stages:\n"
+            "  prep:\n"
+            "    cmd: python prep.py\n"
+            "    deps:\n"
+            "      - data/raw.csv\n"
+            "    outs:\n"
+            "      - data/batch/sub\n"
+            "  summarize:\n"
+            "    cmd: python summarize.py\n"
+            "    deps:\n"
+            "      - data/batch\n"
+            "    outs:\n"
+            "      - outputs/final.csv\n"
+        ),
+    )
+    lock_tpl = (
+        "schema: '2.0'\n"
+        "stages:\n"
+        "  prep:\n"
+        "    cmd: python prep.py\n"
+        "    deps:\n"
+        "      - path: data/raw.csv\n"
+        "        hash: md5\n"
+        "        md5: {raw_md5}\n"
+        "        size: {raw_sz}\n"
+        "    outs:\n"
+        "      - path: data/batch/sub\n"
+        "        hash: md5\n"
+        f"        md5: {sub_dir_md5}\n"
+        f"        size: {len(a_bytes)}\n"
+        "        nfiles: 1\n"
+        "  summarize:\n"
+        "    cmd: python summarize.py\n"
+        "    deps:\n"
+        "      - path: data/batch\n"
+        "        hash: md5\n"
+        f"        md5: {batch_dir_md5}\n"
+        f"        size: {len(a_bytes)}\n"
+        "        nfiles: 1\n"
+        "    outs:\n"
+        "      - path: outputs/final.csv\n"
+        "        hash: md5\n"
+        f"        md5: {hashlib.md5(out_bytes).hexdigest()}\n"
+        f"        size: {len(out_bytes)}\n"
+    )
+    write_file(
+        repo,
+        "analysis/ef/dvc.lock",
+        lock_tpl.format(raw_md5=hashlib.md5(raw_v1).hexdigest(), raw_sz=len(raw_v1)),
+    )
+    eds.export(repo, "dvc")
+
+    # Clean rerun of `prep`: `raw.csv` updated to v2 and live `dvc.lock` updated to match,
+    # while `data/batch/sub` output is unchanged. Export is stale -> MUST be `unverified`, NOT `contradiction`!
+    write_file(repo, "analysis/ef/data/raw.csv", raw_v2.decode("utf-8"))
+    write_file(
+        repo,
+        "analysis/ef/dvc.lock",
+        lock_tpl.format(raw_md5=hashlib.md5(raw_v2).hexdigest(), raw_sz=len(raw_v2)),
+    )
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Nested dir producer clean rerun", tables=["analysis/ef/outputs/final.csv"])]
+    )
+    res_rerun = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    c1_r = res_rerun["claims"]["C1"]
+    assert c1_r["status"] == "unverified", c1_r
+    assert c1_r["contradictions"] == [], c1_r
+    assert any(u["code"] == "declared_upstream_export_stale" for u in c1_r["unverified"]), c1_r
+
+    # Subsequent drift AFTER the clean rerun (`raw.csv` -> v3 while live `dvc.lock` still holds v2)
+    # MUST still emit `contradiction`!
+    write_file(repo, "analysis/ef/data/raw.csv", "raw\n3-drifted\n")
+    res_drift = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    c1_d = res_drift["claims"]["C1"]
+    assert c1_d["status"] == "contradiction", c1_d
+    assert any(c["code"] == "declared_upstream_input_drifted" for c in c1_d["contradictions"]), c1_d
