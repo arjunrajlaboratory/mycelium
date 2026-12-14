@@ -46,30 +46,33 @@
   if (any(grepl("[\r\n]", ids))) stop(caller, ": an id contains a line break", call. = FALSE)
 }
 
-# Stream raw IDs to Python over an OS pipe (never a temporary file on disk);
+# Stream raw IDs to Python over an OS pipe (never a temporary file on disk)
+# using an explicit byte-length frame so short writes always fail closed;
 # only Python's digest/error stdout is captured via a small output file.
 .mycelium_run_python_pipe <- function(python, args, payload_lines, caller, expected_marker,
                                       empty_msg) {
   out_file <- tempfile("mycelium-out-", fileext = ".txt")
   on.exit(unlink(out_file), add = TRUE)
   cmd <- paste(c(shQuote(python), args, ">", shQuote(out_file), "2>&1"), collapse = " ")
-  payload <- if (length(payload_lines)) {
-    charToRaw(paste0(paste(enc2utf8(payload_lines), collapse = "\n"), "\n"))
-  } else {
-    raw(0)
-  }
+  body_raw <- charToRaw(paste0(paste(enc2utf8(payload_lines), collapse = "\n"), "\n"))
+  header_raw <- charToRaw(paste0(length(body_raw), "\n"))
+  payload <- c(header_raw, body_raw)
   con <- pipe(cmd, open = "wb")
-  status <- tryCatch({
-    if (length(payload)) {
-      tryCatch(writeBin(payload, con), error = function(e) NULL)
+  write_err <- NULL
+  tryCatch(
+    writeBin(payload, con),
+    error = function(e) {
+      write_err <<- conditionMessage(e)
     }
-    suppressWarnings(close(con))
-  }, error = function(e) {
-    tryCatch(suppressWarnings(close(con)), error = function(e2) 1L)
-  })
+  )
+  status <- tryCatch(suppressWarnings(close(con)), error = function(e) 1L)
   out <- if (file.exists(out_file)) readLines(out_file, warn = FALSE) else character()
   if (!is.null(status) && !identical(as.integer(status), 0L)) {
     stop(paste(c(paste0(caller, " failed:"), out), collapse = "\n"), call. = FALSE)
+  }
+  if (!is.null(write_err)) {
+    stop(paste(c(paste0(caller, " failed while streaming IDs: ", write_err), out), collapse = "\n"),
+         call. = FALSE)
   }
   if (!any(grepl(expected_marker, out, fixed = TRUE))) {
     stop(paste(c(paste0(caller, ": register_value.py ", empty_msg, "; vendor the current"),
@@ -90,6 +93,7 @@ record_ids <- function(name, ids, axis, role, source = NULL, namespace = NULL,
     stop("record_ids: could not find the analysis/<name> directory; pass namespace=",
          call. = FALSE)
   }
+  payload_lines <- c(as.character(length(ids)), ids)
   args <- c(shQuote(helper), "record-ids", "--analysis-root", shQuote(root),
             "--name", shQuote(name), "--axis", shQuote(axis), "--role", shQuote(role),
             "--ids-stdin",
@@ -100,7 +104,7 @@ record_ids <- function(name, ids, axis, role, source = NULL, namespace = NULL,
   }
   if (isTRUE(ordered)) args <- c(args, "--ordered")
   python <- Sys.getenv("MYCELIUM_PYTHON", "python3")
-  .mycelium_run_python_pipe(python, args, ids, "record_ids", "\"id_set_sha256\"",
+  .mycelium_run_python_pipe(python, args, payload_lines, "record_ids", "\"id_set_sha256\"",
                             "wrote no record")
 }
 

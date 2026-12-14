@@ -2107,20 +2107,58 @@ def _read_ids_file(ids_file: str) -> list[str]:
         return _split_id_lines(handle.read())
 
 
-def _parse_framed_disjoint_stream(raw_text: str) -> tuple[list[str], list[str]]:
-    """Parse ``<n_left>\\n<left...>\\n<n_right>\\n<right...>\\n`` from stdin without temp files."""
-    lines = _split_id_lines(raw_text)
-    if not lines:
-        raise AccessRecordError("record_disjoint: empty --ids-stdin stream")
-    if not (lines[0].isascii() and lines[0].isdigit()):
-        raise AccessRecordError(f"record_disjoint: invalid left count header {lines[0]!r}")
+def _unpack_framed_stdin_bytes(raw_bytes: bytes, *, caller_label: str) -> list[str]:
+    """Decode ``<byte_len>\\n<exact body bytes ending in \\n>`` and return body lines.
+
+    Never echoes stream contents in error messages so raw IDs cannot leak to stderr.
+    """
+    nl = raw_bytes.find(b"\n")
+    if nl < 0:
+        raise AccessRecordError(f"{caller_label}: truncated --ids-stdin stream (missing header)")
+    hdr_bytes = raw_bytes[:nl]
+    if not hdr_bytes or not all(48 <= b <= 57 for b in hdr_bytes):
+        raise AccessRecordError(f"{caller_label}: invalid --ids-stdin byte-length header")
+    expected_len = int(hdr_bytes.decode("ascii"))
+    body_bytes = raw_bytes[nl + 1 :]
+    if len(body_bytes) != expected_len:
+        raise AccessRecordError(
+            f"{caller_label}: incomplete --ids-stdin stream "
+            f"(expected {expected_len} payload bytes, got {len(body_bytes)})"
+        )
+    if expected_len == 0 or not body_bytes.endswith(b"\n"):
+        raise AccessRecordError(f"{caller_label}: malformed --ids-stdin frame terminator")
+    try:
+        body_text = body_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise AccessRecordError(f"{caller_label}: --ids-stdin is not valid UTF-8: {exc}") from exc
+    return _split_id_lines(body_text)
+
+
+def _parse_framed_ids_stream(raw_bytes: bytes) -> list[str]:
+    """Parse ``<byte_len>\\n<n_ids>\\n<id_1>\\n...<id_n>\\n`` from stdin without temp files."""
+    lines = _unpack_framed_stdin_bytes(raw_bytes, caller_label="record_ids")
+    if not lines or not (lines[0].isascii() and lines[0].isdigit()):
+        raise AccessRecordError("record_ids: invalid --ids-stdin item count header")
+    n_ids = int(lines[0])
+    if len(lines) != 1 + n_ids:
+        raise AccessRecordError(
+            f"record_ids: --ids-stdin item count mismatch (expected {n_ids}, got {len(lines) - 1})"
+        )
+    return lines[1:]
+
+
+def _parse_framed_disjoint_stream(raw_bytes: bytes) -> tuple[list[str], list[str]]:
+    """Parse ``<byte_len>\\n<n_left>\\n<left...>\\n<n_right>\\n<right...>\\n`` from stdin."""
+    lines = _unpack_framed_stdin_bytes(raw_bytes, caller_label="record_disjoint")
+    if not lines or not (lines[0].isascii() and lines[0].isdigit()):
+        raise AccessRecordError("record_disjoint: invalid --ids-stdin left count header")
     n_left = int(lines[0])
     if len(lines) < 1 + n_left + 1:
         raise AccessRecordError("record_disjoint: truncated --ids-stdin stream (left ids)")
     left_ids = lines[1 : 1 + n_left]
     right_hdr = lines[1 + n_left]
     if not (right_hdr.isascii() and right_hdr.isdigit()):
-        raise AccessRecordError(f"record_disjoint: invalid right count header {right_hdr!r}")
+        raise AccessRecordError("record_disjoint: invalid --ids-stdin right count header")
     n_right = int(right_hdr)
     expected_total = 1 + n_left + 1 + n_right
     if len(lines) != expected_total:
@@ -2223,11 +2261,7 @@ def _main(argv: list[str] | None = None) -> int:
             )
         if args.command == "record-ids":
             if args.ids_stdin:
-                try:
-                    raw_stream = sys.stdin.buffer.read().decode("utf-8")
-                except UnicodeDecodeError as exc:
-                    raise AccessRecordError(f"record_ids: --ids-stdin is not valid UTF-8: {exc}") from exc
-                ids = _split_id_lines(raw_stream)
+                ids = _parse_framed_ids_stream(sys.stdin.buffer.read())
             else:
                 ids = _read_ids_file(args.ids_file)
             entry = _record_ids_at(
@@ -2245,13 +2279,7 @@ def _main(argv: list[str] | None = None) -> int:
             )
         else:
             if args.ids_stdin:
-                try:
-                    raw_stream = sys.stdin.buffer.read().decode("utf-8")
-                except UnicodeDecodeError as exc:
-                    raise AccessRecordError(
-                        f"record_disjoint: --ids-stdin is not valid UTF-8: {exc}"
-                    ) from exc
-                left_ids, right_ids = _parse_framed_disjoint_stream(raw_stream)
+                left_ids, right_ids = _parse_framed_disjoint_stream(sys.stdin.buffer.read())
             else:
                 left_ids = _read_ids_file(args.left_ids_file)
                 right_ids = _read_ids_file(args.right_ids_file)

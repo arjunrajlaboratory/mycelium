@@ -9385,6 +9385,7 @@ def _verify_markdown_bindings(
     snapshot_registry: Any | None = None,
     root_dev_ino: tuple[int, int] | None = None,
     md_params_cache: dict[str, tuple[Any, str | None, str | None]] | None = None,
+    crv_findings_by_file: dict[str, list[dict[str, Any]]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, str], list[dict[str, Any]], list[dict[str, Any]]]:
     """Verify inline ``<!-- val:/spec:/param: -->`` markers in a claim's anchored Markdown report.
 
@@ -9638,6 +9639,8 @@ def _verify_markdown_bindings(
         src_findings = crv.check_numbers(
             to_check, repo_root, explain=False, snapshot_registry=snapshot_registry
         )
+        if crv_findings_by_file is not None:
+            crv_findings_by_file.setdefault(vrel, []).extend(src_findings)
         c_src, u_src = _map_crv_findings(src_findings, value_file_label=vrel)
         contradictions.extend(c_src)
         unverified.extend(u_src)
@@ -9879,6 +9882,13 @@ def verify_ledger_provenance(
         }
         verified_vfiles_hashed = {p for p in verified_vfiles if p in value_file_hashes}
 
+        prior_crv_findings_by_file: dict[str, list[dict[str, Any]]] = {}
+        for vb in value_bindings:
+            if isinstance(vb, dict) and isinstance(vb.get("path"), str):
+                vfs = vb.get("findings")
+                if isinstance(vfs, list) and vfs:
+                    prior_crv_findings_by_file.setdefault(vb["path"], []).extend(vfs)
+
         md_params_cache: dict[str, tuple[Any, str | None, str | None]] = {}
         markdown_bindings, md_hashes, m_contra, m_unv = _verify_markdown_bindings(
             claim,
@@ -9891,6 +9901,7 @@ def verify_ledger_provenance(
             snapshot_registry=claim_snapshot_registry,
             root_dev_ino=claim_root_dev_ino,
             md_params_cache=md_params_cache,
+            crv_findings_by_file=prior_crv_findings_by_file,
         )
         for hk, hv in md_hashes.items():
             value_file_hashes.setdefault(hk, hv)
@@ -9907,6 +9918,7 @@ def verify_ledger_provenance(
             repo_root=root,
             discover_value_file_candidates_fn=_discover_value_file_candidates,
             map_crv_findings_fn=_map_crv_findings,
+            prior_crv_findings_by_file=prior_crv_findings_by_file,
             snapshot_registry=claim_snapshot_registry,
             root_dev_ino=claim_root_dev_ino,
         )

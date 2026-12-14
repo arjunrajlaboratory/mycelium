@@ -32,6 +32,7 @@ Pure Python 3.9+ runtime-safe stdlib (reusing ``check_md_report`` and
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import sys
@@ -66,6 +67,7 @@ _ACCESS_DISJOINT_KEYS = frozenset({
     "run",
 })
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
+_EMPTY_SET_SHA256 = hashlib.sha256(b"").hexdigest()
 _MAX_ACCESS_BYTES = 10 * 1024 * 1024  # 10 MiB safety cap
 
 
@@ -120,7 +122,7 @@ def split_access_ref(raw: Any) -> tuple[str | None, str | None, str | None]:
         return None, None, (
             f"access record reference {raw!r} must use '<path/to/access.json>#<record_name>'"
         )
-    path_part, rec_name = raw.rsplit("#", 1)
+    path_part, rec_name = raw.split("#", 1)
     path_clean = path_part.strip()
     if not path_clean:
         return None, None, f"access record reference {raw!r} is missing the file path before '#'"
@@ -413,6 +415,18 @@ def _load_access_file(
         cache[norm] = res
         return res
     if err_kind is not None or text is None:
+        # When sha is present, the file was read cleanly from disk but failed UTF-8/NUL
+        # content decoding — classify as corrupt content (contradiction), not an I/O gap.
+        if err_kind == "unreadable" and sha is not None:
+            res = {
+                "status": "invalid",
+                "path": norm,
+                "dev_ino": dev_ino,
+                "code": "access_file_invalid",
+                "detail": err_detail or f"{norm} is not valid UTF-8 JSON",
+            }
+            cache[norm] = res
+            return res
         res = {
             "status": "unreadable",
             "path": norm,
@@ -608,11 +622,26 @@ def _validate_access_record_fields(rec: dict[str, Any], label: str) -> str | Non
         return f"{label}: 'distinct' must be a non-negative integer"
     if distinct > count:
         return f"{label}: 'distinct' ({distinct}) cannot exceed 'count' ({count})"
-    if not _is_sha256_hex(rec.get("id_set_sha256")):
+    if (count == 0) != (distinct == 0):
+        return (
+            f"{label}: 'count' ({count}) and 'distinct' ({distinct}) must either both be 0 "
+            "or both be positive"
+        )
+    id_sha = rec.get("id_set_sha256")
+    if not _is_sha256_hex(id_sha):
         return f"{label}: 'id_set_sha256' must be a 64-character lowercase hex SHA-256 digest"
+    if distinct == 0 and id_sha != _EMPTY_SET_SHA256:
+        return f"{label}: empty population (distinct=0) must carry empty-set sha256"
+    if distinct > 0 and id_sha == _EMPTY_SET_SHA256:
+        return f"{label}: nonempty population (distinct={distinct}) cannot carry empty-set sha256"
     if "order_sha256" in rec:
-        if not _is_sha256_hex(rec["order_sha256"]):
+        ord_sha = rec["order_sha256"]
+        if not _is_sha256_hex(ord_sha):
             return f"{label}: 'order_sha256' must be a 64-character lowercase hex SHA-256 digest"
+        if count == 0 and ord_sha != _EMPTY_SET_SHA256:
+            return f"{label}: empty population (count=0) must carry empty-set order_sha256"
+        if count > 0 and ord_sha == _EMPTY_SET_SHA256:
+            return f"{label}: nonempty population (count={count}) cannot carry empty-set order_sha256"
     if "source" in rec:
         src = rec["source"]
         if not isinstance(src, dict):
@@ -657,6 +686,10 @@ def _validate_disjoint_entry_fields(dentry: dict[str, Any], label: str) -> str |
         return f"{label}: 'left_id_set_sha256' must be a 64-character lowercase hex SHA-256 digest"
     if not _is_sha256_hex(right_sha):
         return f"{label}: 'right_id_set_sha256' must be a 64-character lowercase hex SHA-256 digest"
+    if (left_dist == 0) != (left_sha == _EMPTY_SET_SHA256):
+        return f"{label}: 'left_distinct' ({left_dist}) disagrees with empty-set sha256"
+    if (right_dist == 0) != (right_sha == _EMPTY_SET_SHA256):
+        return f"{label}: 'right_distinct' ({right_dist}) disagrees with empty-set sha256"
     if left_sha == right_sha and (left_dist > 0 or right_dist > 0):
         if left_dist != right_dist or overlap != left_dist:
             return (
@@ -938,6 +971,7 @@ def verify_access_bindings(
     repo_root: Path,
     discover_value_file_candidates_fn: Callable[[Any, Any, set[str]], list[str]],
     map_crv_findings_fn: Callable[..., tuple[list[dict[str, Any]], list[dict[str, Any]]]],
+    prior_crv_findings_by_file: dict[str, list[dict[str, Any]]] | None = None,
     snapshot_registry: crv.SnapshotRegistry | None = None,
     root_dev_ino: tuple[int, int] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, str], list[dict[str, Any]], list[dict[str, Any]]]:
@@ -981,7 +1015,9 @@ def verify_access_bindings(
         for vrel, idxs in checked_value_entries_by_file.items()
         for idx in idxs
     }
-    entry_source_outcomes: dict[tuple[str, int], tuple[list[dict[str, Any]], list[dict[str, Any]]]] = {}
+    pending_value_source_checks: list[
+        tuple[int, list[cmr.ValueEntryRecord], dict[str, list[Any]]]
+    ] = []
 
     # Value-file loading cache shared across count_equals_value checks for this claim.
     loaded_vfile_cache: dict[str, tuple[dict[str, Any] | None, list[Any] | None, str | None, str | None]] = {}
@@ -998,7 +1034,12 @@ def verify_access_bindings(
         if vsha is not None:
             extra_hashes[vrel] = f"sha256:{vsha}"
         if verr_kind is not None or vtext is None:
-            mapped_err = "unsafe" if verr_kind in ("unsafe", "invalid") else (verr_kind or "unreadable")
+            if verr_kind in ("unsafe", "invalid"):
+                mapped_err = "unsafe"
+            elif verr_kind == "unreadable" and vsha is not None:
+                mapped_err = "json-invalid"
+            else:
+                mapped_err = verr_kind or "unreadable"
             out = (None, None, mapped_err, verr_detail)
             loaded_vfile_cache[vrel] = out
             return out
@@ -1424,7 +1465,13 @@ def verify_access_bindings(
                 else:
                     val_index = auto_val_index
                     entries_by_file = auto_val_entries_by_file
+                    # Propagate automatic value-index discovery/indexing failures into this
+                    # dependent binding's status so machine-readable results cannot certify
+                    # a value selected from a corrupted automatic index.
+                    binding_only_c.extend(auto_val_setup_contras)
+                    binding_only_u.extend(auto_val_setup_unvs)
 
+                deferred_agreeing: list[cmr.ValueEntryRecord] | None = None
                 if val_index is not None:
                     agreeing, _u, _p, resolve_err = cmr._resolve_value_key(vkey, val_index)
                     if resolve_err == "md-unknown-key":
@@ -1451,37 +1498,7 @@ def verify_access_bindings(
                             )
                         )
                     elif agreeing:
-                        # Cache and propagate per-entry backing-source verdicts to EVERY dependent
-                        # access binding so reused/upstream-checked stale entries never falsely
-                        # mark a binding as verified.
-                        for vrec in agreeing:
-                            ekey = (vrec.source_file, vrec.entry_index)
-                            if ekey not in entry_source_outcomes:
-                                elist = entries_by_file.get(vrec.source_file, [])
-                                if 0 <= vrec.entry_index < len(elist):
-                                    src_findings = crv.check_numbers(
-                                        [elist[vrec.entry_index]],
-                                        repo_root,
-                                        explain=False,
-                                        snapshot_registry=snapshot_registry,
-                                    )
-                                    c_src, u_src = map_crv_findings_fn(
-                                        src_findings, value_file_label=vrec.source_file
-                                    )
-                                else:
-                                    c_src, u_src = [], []
-                                entry_source_outcomes[ekey] = (c_src, u_src)
-                                checked_value_entries_by_file.setdefault(vrec.source_file, set()).add(
-                                    vrec.entry_index
-                                )
-                            c_src, u_src = entry_source_outcomes[ekey]
-                            if ekey in upstream_checked_entries:
-                                binding_only_c.extend(c_src)
-                                binding_only_u.extend(u_src)
-                            else:
-                                chk_c.extend(c_src)
-                                chk_u.extend(u_src)
-
+                        deferred_agreeing = agreeing
                         val = agreeing[0].value
                         if isinstance(val, bool) or not isinstance(val, int):
                             chk_c.append(
@@ -1517,6 +1534,7 @@ def verify_access_bindings(
             all_bind_c = chk_c + (binding_only_c if isinstance(raw_vkey, str) and raw_vkey.strip() and isinstance(raw_field, str) and raw_field in ACCESS_COUNT_FIELDS else [])
             all_bind_u = chk_u + (binding_only_u if isinstance(raw_vkey, str) and raw_vkey.strip() and isinstance(raw_field, str) and raw_field in ACCESS_COUNT_FIELDS else [])
             b_status = "contradiction" if all_bind_c else ("unverified" if all_bind_u else "verified")
+            bind_pos = len(bindings)
             bindings.append({
                 "index": idx,
                 "kind": kind,
@@ -1526,6 +1544,14 @@ def verify_access_bindings(
                 "status": b_status,
                 "issues": all_bind_c + all_bind_u,
             })
+            if (
+                isinstance(raw_vkey, str)
+                and raw_vkey.strip()
+                and isinstance(raw_field, str)
+                and raw_field in ACCESS_COUNT_FIELDS
+                and deferred_agreeing
+            ):
+                pending_value_source_checks.append((bind_pos, deferred_agreeing, entries_by_file))
 
         elif kind == "disjoint_certified":
             raw_left = chk.get("left")
@@ -1824,6 +1850,7 @@ def verify_access_bindings(
                     cand_axes = ("row", "feature")
                 for c_axis in cand_axes:
                     pkey = _disjoint_pair_key(c_axis, l_name, r_name)
+                    partial_atts: list[tuple[str, tuple[Any, ...]]] = []
                     for sdoc in search_docs:
                         dentry = sdoc["disjoint"].get(pkey)
                         if dentry is None:
@@ -1849,6 +1876,10 @@ def verify_access_bindings(
                         else:
                             att_l_sha, att_l_dist = dentry["right_id_set_sha256"], dentry["right_distinct"]
                             att_r_sha, att_r_dist = dentry["left_id_set_sha256"], dentry["left_distinct"]
+                        overlap_count = dentry["overlap_count"]
+                        partial_atts.append(
+                            (att_path, (c_axis, att_l_sha, att_l_dist, att_r_sha, att_r_dist, overlap_count))
+                        )
                         if (
                             (l_rec is not None and (att_l_sha != l_rec["id_set_sha256"] or att_l_dist != l_rec["distinct"]))
                             or (r_rec is not None and (att_r_sha != r_rec["id_set_sha256"] or att_r_dist != r_rec["distinct"]))
@@ -1864,7 +1895,6 @@ def verify_access_bindings(
                                     ),
                                 )
                             )
-                        overlap_count = dentry["overlap_count"]
                         if overlap_count > 0:
                             chk_c.append(
                                 _issue(
@@ -1878,6 +1908,19 @@ def verify_access_bindings(
                                     overlap_count=overlap_count,
                                 )
                             )
+                    if len({sig for _p, sig in partial_atts}) > 1:
+                        files_str = ", ".join(p for p, _s in partial_atts)
+                        chk_c.append(
+                            _issue(
+                                "contradiction",
+                                "access_disjoint_ambiguous",
+                                pair_label,
+                                (
+                                    f"disjoint_certified: conflicting disjoint attestations "
+                                    f"for ({l_name!r}, {r_name!r}) across {files_str}"
+                                ),
+                            )
+                        )
 
             b_status = "contradiction" if chk_c else ("unverified" if chk_u else "verified")
             bindings.append({
@@ -1890,5 +1933,72 @@ def verify_access_bindings(
             })
 
         _record_claim_issues(chk_c, chk_u)
+
+    # Batch backing-source verification across all count_equals_value checks so multiple
+    # counts backed by the same CSV/JSON file hash and parse that file only once, while
+    # reusing prior upstream findings with zero redundant reads.
+    if pending_value_source_checks:
+        entry_source_outcomes: dict[tuple[str, int], tuple[list[dict[str, Any]], list[dict[str, Any]]]] = {}
+        batch_by_file: dict[str, list[tuple[cmr.ValueEntryRecord, Any]]] = {}
+        seen_batch_keys: set[tuple[str, int]] = set()
+        for _bpos, agreeing, e_by_file in pending_value_source_checks:
+            for vrec in agreeing:
+                ekey = (vrec.source_file, vrec.entry_index)
+                if ekey in entry_source_outcomes or ekey in seen_batch_keys:
+                    continue
+                if ekey in upstream_checked_entries and prior_crv_findings_by_file is not None:
+                    prior_all = prior_crv_findings_by_file.get(vrec.source_file, [])
+                    matched_f = [
+                        f for f in prior_all if f.get("id") in (vrec.key, vrec.full_id)
+                    ]
+                    entry_source_outcomes[ekey] = map_crv_findings_fn(
+                        matched_f, value_file_label=vrec.source_file
+                    )
+                    continue
+                seen_batch_keys.add(ekey)
+                elist = e_by_file.get(vrec.source_file, [])
+                if 0 <= vrec.entry_index < len(elist):
+                    batch_by_file.setdefault(vrec.source_file, []).append(
+                        (vrec, elist[vrec.entry_index])
+                    )
+                else:
+                    entry_source_outcomes[ekey] = ([], [])
+
+        for vf_label, items in batch_by_file.items():
+            entries_batch = [raw_e for _vrec, raw_e in items]
+            src_findings = crv.check_numbers(
+                entries_batch,
+                repo_root,
+                explain=False,
+                snapshot_registry=snapshot_registry,
+            )
+            for vrec, _raw_e in items:
+                ekey = (vf_label, vrec.entry_index)
+                matched_f = [
+                    f for f in src_findings if f.get("id") in (vrec.key, vrec.full_id)
+                ]
+                entry_source_outcomes[ekey] = map_crv_findings_fn(
+                    matched_f, value_file_label=vf_label
+                )
+                checked_value_entries_by_file.setdefault(vf_label, set()).add(vrec.entry_index)
+
+        for bpos, agreeing, _e_by_file in pending_value_source_checks:
+            brec = bindings[bpos]
+            b_extra_c: list[dict[str, Any]] = []
+            b_extra_u: list[dict[str, Any]] = []
+            for vrec in agreeing:
+                ekey = (vrec.source_file, vrec.entry_index)
+                c_src, u_src = entry_source_outcomes.get(ekey, ([], []))
+                b_extra_c.extend(c_src)
+                b_extra_u.extend(u_src)
+                if ekey not in upstream_checked_entries:
+                    _record_claim_issues(c_src, u_src)
+            if b_extra_c or b_extra_u:
+                brec["issues"].extend(b_extra_c)
+                brec["issues"].extend(b_extra_u)
+                if b_extra_c:
+                    brec["status"] = "contradiction"
+                elif brec["status"] == "verified" and b_extra_u:
+                    brec["status"] = "unverified"
 
     return bindings, dict(sorted(extra_hashes.items())), all_contradictions, all_unverified

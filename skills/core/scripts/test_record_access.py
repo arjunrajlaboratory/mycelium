@@ -712,6 +712,11 @@ def test_the_r_record_disjoint_helper_writes_identical_attestation(tmp_path: Pat
     assert att["computed_at"] == "scripts/split.R"
 
 
+def _frame_stream(lines: list[str]) -> bytes:
+    body = ("\n".join(lines) + "\n").encode("utf-8")
+    return f"{len(body)}\n".encode("ascii") + body
+
+
 def test_cli_ids_stdin_for_record_ids_and_record_disjoint(project: Path) -> None:
     root = project / "analysis" / "qc"
     r1 = subprocess.run(
@@ -729,11 +734,10 @@ def test_cli_ids_stdin_for_record_ids_and_record_disjoint(project: Path) -> None
             "used",
             "--ids-stdin",
         ],
-        input="c1\ncaf\u00e9\n",
+        input=_frame_stream(["2", "c1", "caf\u00e9"]),
         capture_output=True,
-        text=True,
     )
-    assert r1.returncode == 0, r1.stderr
+    assert r1.returncode == 0, r1.stderr.decode("utf-8", "replace")
     r2 = subprocess.run(
         [
             sys.executable,
@@ -749,19 +753,42 @@ def test_cli_ids_stdin_for_record_ids_and_record_disjoint(project: Path) -> None
             "row",
             "--ids-stdin",
         ],
-        input="2\nc1\ncaf\u00e9\n0\n",
+        input=_frame_stream(["2", "c1", "caf\u00e9", "0"]),
         capture_output=True,
-        text=True,
     )
-    assert r2.returncode == 0, r2.stderr
+    assert r2.returncode == 0, r2.stderr.decode("utf-8", "replace")
     doc = access(project)
     assert doc["records"][0]["distinct"] == 2
     assert doc["disjoint"][0]["left_distinct"] == 2
     assert doc["disjoint"][0]["right_distinct"] == 0
     assert doc["disjoint"][0]["overlap_count"] == 0
 
-    # Truncated framed stream must fail closed
-    bad = subprocess.run(
+    # Short write truncating the final ID ("abc\n" -> "ab") must fail closed (never record overlap=0!)
+    full_identical = _frame_stream(["1", "abc", "1", "abc"])
+    truncated = full_identical[:-2]  # drops "c\n", leaving same line count with "ab"
+    short_res = subprocess.run(
+        [
+            sys.executable,
+            str(HERE / "register_value.py"),
+            "record-disjoint",
+            "--analysis-root",
+            str(root),
+            "--left-name",
+            "same_l",
+            "--right-name",
+            "same_r",
+            "--axis",
+            "row",
+            "--ids-stdin",
+        ],
+        input=truncated,
+        capture_output=True,
+    )
+    assert short_res.returncode == 1
+
+    # Undercounted left header where a raw ID lands in right_hdr position must NOT echo raw ID!
+    undercounted = _frame_stream(["1", "ID_ONE", "SECRET_RAW_ID_999", "0"])
+    bad_hdr = subprocess.run(
         [
             sys.executable,
             str(HERE / "register_value.py"),
@@ -776,11 +803,12 @@ def test_cli_ids_stdin_for_record_ids_and_record_disjoint(project: Path) -> None
             "row",
             "--ids-stdin",
         ],
-        input="3\nc1\n",
+        input=undercounted,
         capture_output=True,
-        text=True,
     )
-    assert bad.returncode == 1
+    assert bad_hdr.returncode == 1
+    assert b"SECRET_RAW_ID_999" not in bad_hdr.stderr
+    assert b"SECRET_RAW_ID_999" not in bad_hdr.stdout
 
 
 @pytest.mark.skipif(shutil.which("Rscript") is None, reason="R is not installed")

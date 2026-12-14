@@ -1014,3 +1014,151 @@ def test_reused_stale_value_entry_preserves_binding_contradiction_and_dedups_cla
     # And claim-level stale contradiction should NOT be duplicated!
     stale_contras = [c for c in res["contradictions"] if c["code"] == "report_value_stale_value"]
     assert len(stale_contras) == 1
+
+
+def test_invalid_utf8_access_json_classified_as_contradiction(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    (repo / "analysis" / "qc" / "outputs" / "access.json").write_bytes(b"\xff")
+    res = cpv.verify_ledger_provenance(
+        _ledger_with_checks([{"kind": "same_set", "records": [
+            "analysis/qc/outputs/access.json#a", "analysis/qc/outputs/access.json#b",
+        ]}]),
+        repo,
+        default_mode="no-contradictions",
+    )["claims"]["C1"]
+    assert res["status"] == "contradiction"
+    assert res["contradictions"][0]["code"] == "access_file_invalid"
+    assert res["blocking_reasons"]
+
+
+def test_impossible_empty_population_fingerprints_rejected(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    empty_sha = hashlib.sha256(b"").hexdigest()
+    _write_access(
+        repo,
+        "qc",
+        records=[
+            {"name": "bad_zero", "axis": "row", "role": "used", "count": 12, "distinct": 0, "id_set_sha256": empty_sha},
+            _rec("empty_ok", []),
+        ],
+        disjoint=[{
+            "left": "bad_zero", "right": "empty_ok", "axis": "row",
+            "left_distinct": 0, "right_distinct": 0,
+            "left_id_set_sha256": empty_sha, "right_id_set_sha256": empty_sha,
+            "overlap_count": 0,
+        }],
+    )
+    res = cpv.verify_ledger_provenance(
+        _ledger_with_checks([{
+            "kind": "disjoint_certified",
+            "left": "analysis/qc/outputs/access.json#bad_zero",
+            "right": "analysis/qc/outputs/access.json#empty_ok",
+        }]),
+        repo,
+        default_mode="strict",
+    )["claims"]["C1"]
+    assert res["status"] == "contradiction"
+    assert any(c["code"] == "access_file_invalid" for c in res["contradictions"])
+
+
+def test_conflicting_attestations_detected_when_one_record_missing(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    _write_access(
+        repo, "a",
+        records=[_rec("train", ["c1", "c2"])],
+        disjoint=[_disj("train", ["c1", "c2"], "test", ["c3", "c4"])],
+    )
+    _write_access(
+        repo, "b",
+        records=[],
+        disjoint=[_disj("train", ["c1", "c2"], "test", ["c8", "c9"])],
+    )
+    res = cpv.verify_ledger_provenance(
+        _ledger_with_checks([{
+            "kind": "disjoint_certified",
+            "left": "analysis/a/outputs/access.json#train",
+            "right": "analysis/b/outputs/access.json#test",
+        }]),
+        repo,
+        default_mode="no-contradictions",
+    )["claims"]["C1"]
+    assert res["status"] == "contradiction"
+    assert any(c["code"] == "access_disjoint_ambiguous" for c in res["contradictions"])
+    assert res["blocking_reasons"]
+
+
+def test_auto_value_index_errors_propagate_to_dependent_count_binding(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    tbl = repo / "analysis" / "qc" / "outputs" / "counts.csv"
+    tbl.write_text("metric,n\ncells,2\n", encoding="utf-8")
+    tbl_sha = hashlib.sha256(tbl.read_bytes()).hexdigest()
+    _write_access(repo, "qc", records=[_rec("cells", ["c1", "c2"])])
+    # Duplicate key 'n' in numbers.json -> build_value_index emits md-values-invalid!
+    _write_numbers(
+        repo,
+        "qc",
+        [
+            {"key": "n", "value": 2, "source": {
+                "path": "analysis/qc/outputs/counts.csv", "sha256": tbl_sha,
+                "locator": {"row": "cells", "column": "n"},
+            }},
+            {"key": "n", "value": 99},
+        ],
+    )
+    res = cpv.verify_ledger_provenance(
+        _ledger_with_checks([{
+            "kind": "count_equals_value",
+            "record": "analysis/qc/outputs/access.json#cells",
+            "value_key": "n",
+        }]),
+        repo,
+        default_mode="strict",
+    )["claims"]["C1"]
+    assert res["status"] == "contradiction"
+    assert res["access_bindings"][0]["status"] == "contradiction"
+
+
+def test_count_equals_value_batches_source_verification_and_supports_hash_in_record_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _make_repo(tmp_path)
+    tbl = repo / "analysis" / "qc" / "outputs" / "counts.csv"
+    tbl.write_text("metric,n\na,1\nb,2\nc,3\n", encoding="utf-8")
+    tbl_sha = hashlib.sha256(tbl.read_bytes()).hexdigest()
+    _write_access(
+        repo,
+        "qc",
+        records=[
+            _rec("cohort#1", ["c1"]),
+            _rec("cohort#2", ["c1", "c2"]),
+            _rec("cohort#3", ["c1", "c2", "c3"]),
+        ],
+    )
+    _write_numbers(
+        repo,
+        "qc",
+        [
+            {"key": f"n_{name}", "value": val, "source": {
+                "path": "analysis/qc/outputs/counts.csv", "sha256": tbl_sha,
+                "locator": {"row": name, "column": "n"},
+            }}
+            for name, val in (("a", 1), ("b", 2), ("c", 3))
+        ],
+    )
+    calls = 0
+    real_check = cpv.crv.check_numbers
+
+    def _counting_check(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_check(*args, **kwargs)
+
+    monkeypatch.setattr(cpv.crv, "check_numbers", _counting_check)
+    ledger = _ledger_with_checks([
+        {"kind": "count_equals_value", "record": "analysis/qc/outputs/access.json#cohort#1", "value_key": "n_a"},
+        {"kind": "count_equals_value", "record": "analysis/qc/outputs/access.json#cohort#2", "value_key": "n_b"},
+        {"kind": "count_equals_value", "record": "analysis/qc/outputs/access.json#cohort#3", "value_key": "n_c"},
+    ])
+    res = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")["claims"]["C1"]
+    assert res["status"] == "verified", res
+    assert calls == 1  # All 3 count checks batched into ONE crv.check_numbers call!
