@@ -13024,3 +13024,110 @@ def test_r6_2_nested_dir_producer_clean_rerun_returns_unverified_not_contradicti
     c1_d = res_drift["claims"]["C1"]
     assert c1_d["status"] == "contradiction", c1_d
     assert any(c["code"] == "declared_upstream_input_drifted" for c in c1_d["contradictions"]), c1_d
+
+
+def test_r7_1_canonical_spelling_cached_respects_monkeypatched_io_observer(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[R7-1] `_canonical_spelling_cached` must delegate to `io_observer.canonical_spelling`
+    when monkeypatched (keeps Linux ext4 simulated-APFS tests working)."""
+    write_file(repo, "analysis/ef/outputs/out.csv", "k,v\na,1\n")
+    root_real = os.path.realpath(repo)
+
+    monkeypatch.setattr(
+        cpv.io_observer,
+        "canonical_spelling",
+        lambda _root, rel: "analysis/ef/outputs/Out.csv" if rel == "analysis/ef/outputs/out.csv" else rel,
+    )
+    dir_cache: dict[str, Any] = {}
+    assert (
+        cpv.claim_declared_dag._canonical_spelling_cached(
+            root_real, "analysis/ef/outputs/out.csv", dir_cache
+        )
+        == "analysis/ef/outputs/Out.csv"
+    )
+    assert (
+        cpv._canonical_repo_rel("analysis/ef/outputs/out.csv", root_real, dir_cache=dir_cache)
+        == "analysis/ef/outputs/Out.csv"
+    )
+
+
+def test_r7_2_dvc_stage_with_dir_input_and_dir_output_member_table_verifies(repo: Path) -> None:
+    """[R7-2] DVC stage with BOTH a `.dir` input and a `.dir` output (`outputs` containing
+    `outputs/evidence.csv`, with `wdir: ../..`) must verify in all 3 modes when `table_rel` is
+    a cryptographically verified member inside the `.dir` output, and fail closed when live
+    `dvc.lock`'s `.dir` output digest diverges."""
+    in_a = b"a\n1\n"
+    in_b = b"b\n2\n"
+    ev_bytes = b"signal,score\ns1,0.95\n"
+    extra_bytes = b"note\nok\n"
+    write_file(repo, "analysis/ws/data/batch/a.csv", in_a.decode("utf-8"))
+    write_file(repo, "analysis/ws/data/batch/b.csv", in_b.decode("utf-8"))
+    write_file(repo, "analysis/ws/outputs/evidence.csv", ev_bytes.decode("utf-8"))
+    write_file(repo, "analysis/ws/outputs/extra.csv", extra_bytes.decode("utf-8"))
+    _, batch_md5 = _make_dvc_dir_manifest([("a.csv", in_a), ("b.csv", in_b)])
+    _, out_dir_md5 = _make_dvc_dir_manifest([("evidence.csv", ev_bytes), ("extra.csv", extra_bytes)])
+    _, other_out_dir_md5 = _make_dvc_dir_manifest(
+        [("evidence.csv", b"signal,score\ns1,0.10\n"), ("extra.csv", extra_bytes)]
+    )
+
+    write_file(
+        repo,
+        "analysis/ws/dvc.yaml",
+        (
+            "stages:\n"
+            "  evaluate:\n"
+            "    wdir: ../..\n"
+            "    cmd: python evaluate.py\n"
+            "    deps:\n"
+            "      - analysis/ws/data/batch\n"
+            "    outs:\n"
+            "      - analysis/ws/outputs\n"
+        ),
+    )
+    lock_tpl = (
+        "schema: '2.0'\n"
+        "stages:\n"
+        "  evaluate:\n"
+        "    cmd: python evaluate.py\n"
+        "    deps:\n"
+        "      - path: analysis/ws/data/batch\n"
+        "        hash: md5\n"
+        f"        md5: {batch_md5}\n"
+        f"        size: {len(in_a) + len(in_b)}\n"
+        "        nfiles: 2\n"
+        "    outs:\n"
+        "      - path: analysis/ws/outputs\n"
+        "        hash: md5\n"
+        "        md5: {out_md5}\n"
+        f"        size: {len(ev_bytes) + len(extra_bytes)}\n"
+        "        nfiles: 2\n"
+    )
+    write_file(repo, "analysis/ws/dvc.lock", lock_tpl.format(out_md5=out_dir_md5))
+    eds.export(repo, "dvc")
+
+    ledger = cl.ClaimLedger(
+        claims=[
+            cl.Claim(
+                id="C1",
+                title="Dir input + dir output member table",
+                tables=["analysis/ws/outputs/evidence.csv"],
+            )
+        ]
+    )
+    for mode in ("strict", "no-contradictions", "advisory"):
+        res = cpv.verify_ledger_provenance(ledger, repo, default_mode=mode)
+        c1 = res["claims"]["C1"]
+        assert c1["status"] == "verified", (mode, c1)
+        assert c1["blocking_reasons"] == [], (mode, c1)
+
+    # Mutate live `dvc.lock`'s `.dir` output digest -> MUST fail closed (`unverified`, NOT `verified`)!
+    write_file(repo, "analysis/ws/dvc.lock", lock_tpl.format(out_md5=other_out_dir_md5))
+    res_moved = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_moved["claims"]["C1"]["status"] == "unverified", res_moved["claims"]["C1"]
+
+    # Restore matching `dvc.lock` and tamper `evidence.csv` on disk -> MUST emit `contradiction`!
+    write_file(repo, "analysis/ws/dvc.lock", lock_tpl.format(out_md5=out_dir_md5))
+    write_file(repo, "analysis/ws/outputs/evidence.csv", "signal,score\ns1,0.01\n")
+    res_drift = cpv.verify_ledger_provenance(ledger, repo, default_mode="no-contradictions")
+    assert res_drift["claims"]["C1"]["status"] == "contradiction", res_drift["claims"]["C1"]

@@ -42,6 +42,8 @@ from typing import Any
 import export_declared_steps as eds
 import io_observer
 
+_DEFAULT_CANONICAL_SPELLING = io_observer.canonical_spelling
+
 DECLARED_SCHEMA = "mycelium.declared_steps.v1"
 WORKFLOW_TOOLS_DECLARED = frozenset({"snakemake", "dvc"})
 WORKFLOW_TOOLS_VALID = frozenset({"snakemake", "dvc", "none"})
@@ -212,6 +214,8 @@ def _canonical_spelling_cached(
     dir_cache: dict[str, tuple[set[str], dict[str, list[str]]] | None],
 ) -> str | None:
     """Cached equivalent of ``io_observer.canonical_spelling`` listing each directory at most once."""
+    if io_observer.canonical_spelling is not _DEFAULT_CANONICAL_SPELLING:
+        return io_observer.canonical_spelling(root_real, rel)
     import unicodedata
 
     def fold(name: str) -> str:

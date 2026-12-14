@@ -3049,6 +3049,68 @@ def _verify_dvc_lock_stage_bindings(
     return "ok", None, None, lock_outs, dir_outs
 
 
+def _resolve_verified_dvc_dir_output_member(
+    raw_step: dict[str, Any],
+    canon_table: str,
+    lock_dir_outs: dict[str, dict[str, str]],
+    root_real: str,
+    *,
+    dir_cache: dict[str, tuple[set[str], dict[str, list[str]]] | None] | None = None,
+) -> tuple[str | None, str | None, str | None]:
+    """Resolve ``canon_table`` as a cryptographically `.dir`-verified member of a DVC directory output.
+
+    Returns ``(dir_out, member_md5, None)`` iff ``canon_table`` is a strict child of a unique
+    directory output in ``lock_dir_outs``, the matching exported ``raw_step["outputs"]`` record
+    has the exact same `.dir` ``tool_hash``, its exported ``members`` cryptographically match
+    that `.dir` MD5 manifest, and ``canon_table`` matches a unique verified member.
+    Otherwise returns ``(None, None, reason)`` (fail-closed).
+    """
+    import unicodedata
+
+    matching_dirs = [d for d in lock_dir_outs if canon_table.startswith(d + "/")]
+    if len(matching_dirs) != 1:
+        return None, None, "dvc-lock-output-missing"
+    dir_out = matching_dirs[0]
+    lock_th = lock_dir_outs[dir_out]
+
+    raw_outputs = raw_step.get("outputs")
+    if not isinstance(raw_outputs, list):
+        return None, None, "dvc-lock-output-missing"
+    exp_dir_recs = [
+        ro
+        for ro in raw_outputs
+        if isinstance(ro, dict)
+        and (
+            _canonical_repo_rel(ro.get("path"), root_real, dir_cache=dir_cache)
+            or _normalize_repo_rel_posix(ro.get("path"))
+        )
+        == dir_out
+    ]
+    if len(exp_dir_recs) != 1:
+        return None, None, "dvc-lock-output-missing"
+    dir_rec = exp_dir_recs[0]
+    exp_th = _normalize_tool_hash(dir_rec.get("tool_hash"), allow_dir=True)
+    if exp_th is None or exp_th != lock_th:
+        return None, None, "dvc-lock-output-superseded"
+
+    norm_dir, expected_members, manifest_err = _parse_verified_dvc_dir_manifest(dir_rec)
+    if manifest_err is not None or norm_dir is None or expected_members is None:
+        return None, None, "dvc-lock-output-missing"
+
+    target_fold = unicodedata.normalize("NFC", canon_table).casefold()
+    matched_md5s: list[str] = []
+    for sub_rel, (m_md5, _m_sha) in expected_members.items():
+        full_rel = f"{norm_dir}/{sub_rel}"
+        if unicodedata.normalize("NFC", full_rel).casefold() != target_fold:
+            continue
+        canon_member = _canonical_repo_rel(full_rel, root_real, dir_cache=dir_cache) or full_rel
+        if canon_member == canon_table:
+            matched_md5s.append(m_md5)
+    if len(matched_md5s) != 1:
+        return None, None, "dvc-lock-output-missing"
+    return dir_out, matched_md5s[0], None
+
+
 def _verify_dvc_lock_outs_and_deps(
     raw_step: dict[str, Any],
     lock_stage: dict[str, Any],
@@ -3081,11 +3143,20 @@ def _verify_dvc_lock_outs_and_deps(
     if b_status != "ok" or lock_outs is None or dir_outs is None:
         return b_status, b_reason, b_code
 
-    if canon_table in dir_outs or canon_table not in lock_outs:
+    if canon_table in dir_outs:
         return "unverifiable", "dvc-lock-output-missing", "declared_param_lock_mismatch"
-
-    lock_out_hash = lock_outs[canon_table]
-    algo, expected_lock_digest = next(iter(lock_out_hash.items()))
+    if canon_table not in lock_outs:
+        lock_dir_outs = {d: lock_outs[d] for d in dir_outs if d in lock_outs}
+        _dir_out, member_md5, dir_err = _resolve_verified_dvc_dir_output_member(
+            raw_step, canon_table, lock_dir_outs, root_real, dir_cache=dir_cache
+        )
+        if dir_err is not None or member_md5 is None:
+            return "unverifiable", dir_err or "dvc-lock-output-missing", "declared_param_lock_mismatch"
+        algo = "md5"
+        expected_lock_digest = member_md5
+    else:
+        lock_out_hash = lock_outs[canon_table]
+        algo, expected_lock_digest = next(iter(lock_out_hash.items()))
     if algo not in ("md5", "sha256"):
         return "unverifiable", f"dvc-lock-unsupported-algo:{algo}", "declared_param_lock_mismatch"
     live_digest, _live_ident, live_err_kind, _live_err_detail = (
@@ -4021,15 +4092,30 @@ def _dvc_lock_binds_dir_dep(
     canon_dep = _canonical_repo_rel(norm_dep, root_real, dir_cache=dir_cache) or norm_dep
 
     found_out = False
+    lock_dir_outs: dict[str, dict[str, str]] = {}
     for item in raw_outs:
         if not isinstance(item, dict) or not isinstance(item.get("path"), str):
             continue
         rel_p, st = _safe_strict_lock_path(repo_root, base, item["path"])
         if rel_p is None or st is not None:
             continue
-        if (_canonical_repo_rel(rel_p, root_real, dir_cache=dir_cache) or rel_p) == canon_table:
+        out_canon = _canonical_repo_rel(rel_p, root_real, dir_cache=dir_cache) or rel_p
+        if out_canon == canon_table:
             found_out = True
             break
+        out_th, out_comp, out_is_dir = _dvc_lock_item_hash(item)
+        if out_is_dir and out_comp and out_th is not None:
+            if out_canon in lock_dir_outs and lock_dir_outs[out_canon] != out_th:
+                return False, "dvc-lock-output-duplicate"
+            lock_dir_outs[out_canon] = out_th
+    if not found_out and lock_dir_outs:
+        _dir_out, _m_md5, dir_err = _resolve_verified_dvc_dir_output_member(
+            raw_step, canon_table, lock_dir_outs, root_real, dir_cache=dir_cache
+        )
+        if dir_err is None:
+            found_out = True
+        else:
+            return False, dir_err
     if not found_out:
         return False, "dvc-lock-output-missing"
 
