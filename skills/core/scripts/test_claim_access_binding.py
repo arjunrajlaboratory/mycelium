@@ -792,3 +792,225 @@ def test_mid_verdict_access_json_mutation_caught_by_snapshot_registry(
     c1 = res["claims"]["C1"]
     assert c1["status"] == "contradiction"
     assert any(i["code"] == "source_changed_during_verification" for i in c1["contradictions"])
+
+
+# ---------------------------------------------------------------------------
+# 7. Codex review P1/P2 regressions
+# ---------------------------------------------------------------------------
+
+
+def test_disjoint_rejects_identical_nonempty_sets_but_allows_two_empty_sets(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    fake_zero_att = _disj("a", ["c1", "c2"], "b", ["c1", "c2"])
+    fake_zero_att["overlap_count"] = 0  # forged zero overlap for identical nonempty sets!
+    _write_access(
+        repo,
+        "qc",
+        records=[
+            _rec("a", ["c1", "c2"]),
+            _rec("b", ["c1", "c2"]),
+            _rec("e1", []),
+            _rec("e2", []),
+        ],
+        disjoint=[fake_zero_att, _disj("e1", [], "e2", [])],
+    )
+    bad = cpv.verify_ledger_provenance(
+        _ledger_with_checks([{
+            "kind": "disjoint_certified",
+            "left": "analysis/qc/outputs/access.json#a",
+            "right": "analysis/qc/outputs/access.json#b",
+        }]),
+        repo,
+        default_mode="strict",
+    )["claims"]["C1"]
+    assert bad["status"] == "contradiction"
+    assert any(c["code"] == "access_disjoint_overlap" for c in bad["contradictions"])
+
+    ok_empty = cpv.verify_ledger_provenance(
+        _ledger_with_checks([{
+            "kind": "disjoint_certified",
+            "left": "analysis/qc/outputs/access.json#e1",
+            "right": "analysis/qc/outputs/access.json#e2",
+        }]),
+        repo,
+        default_mode="strict",
+    )["claims"]["C1"]
+    assert ok_empty["status"] == "verified"
+
+
+def test_same_order_catches_count_mismatch_when_order_hash_missing(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    _write_access(
+        repo,
+        "qc",
+        records=[
+            _rec("ord_one", ["x"], ordered=True),
+            _rec("unord_two", ["x", "x"], ordered=False),
+        ],
+    )
+    res = cpv.verify_ledger_provenance(
+        _ledger_with_checks([{
+            "kind": "same_order",
+            "records": [
+                "analysis/qc/outputs/access.json#ord_one",
+                "analysis/qc/outputs/access.json#unord_two",
+            ],
+        }]),
+        repo,
+        default_mode="no-contradictions",
+    )["claims"]["C1"]
+    assert res["status"] == "contradiction"
+    assert any(c["code"] == "access_order_mismatch" for c in res["contradictions"])
+    assert any(u["code"] == "access_order_hash_missing" for u in res["unverified"])
+    assert res["blocking_reasons"]
+
+
+def test_disjoint_surfaces_overlap_even_when_named_records_missing(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    # record_disjoint called alone without record_ids (records: []) with overlap_count=2
+    _write_access(
+        repo,
+        "qc",
+        records=[],
+        disjoint=[_disj("train", ["c1", "c2"], "test", ["c1", "c2", "c3"])],
+    )
+    res = cpv.verify_ledger_provenance(
+        _ledger_with_checks([{
+            "kind": "disjoint_certified",
+            "left": "analysis/qc/outputs/access.json#train",
+            "right": "analysis/qc/outputs/access.json#test",
+        }]),
+        repo,
+        default_mode="no-contradictions",
+    )["claims"]["C1"]
+    assert res["status"] == "contradiction"
+    assert any(c["code"] == "access_disjoint_overlap" and c["overlap_count"] == 2 for c in res["contradictions"])
+    assert res["blocking_reasons"]
+
+
+def test_duplicate_record_via_hard_link_rejected(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    acc = _write_access(repo, "qc", records=[_rec("a", ["c1", "c2"], ordered=True)])
+    hl = acc.parent / "access_alias.json"
+    os.link(acc, hl)
+
+    for chk in (
+        {"kind": "same_set", "records": ["analysis/qc/outputs/access.json#a", "analysis/qc/outputs/access_alias.json#a"]},
+        {"kind": "same_order", "records": ["analysis/qc/outputs/access.json#a", "analysis/qc/outputs/access_alias.json#a"]},
+        {"kind": "disjoint_certified", "left": "analysis/qc/outputs/access.json#a", "right": "analysis/qc/outputs/access_alias.json#a"},
+    ):
+        res = cpv.verify_ledger_provenance(_ledger_with_checks([chk]), repo, default_mode="no-contradictions")["claims"]["C1"]
+        assert res["status"] == "contradiction", chk
+        assert any(c["code"] == "access_check_invalid" for c in res["contradictions"]), res
+
+
+@pytest.mark.parametrize("doc", [
+    # Unhashable axis in record must not raise TypeError
+    {"schema": "mycelium.access.v1", "namespace": "qc", "records": [
+        {"name": "a", "axis": [], "role": "used", "count": 1, "distinct": 1, "id_set_sha256": "a" * 64},
+        _rec("b", ["c1"]),
+    ]},
+    # Unhashable axis in disjoint entry must not raise TypeError
+    {"schema": "mycelium.access.v1", "namespace": "qc", "records": [_rec("a", ["c1"]), _rec("b", ["c1"])],
+     "disjoint": [{"left": "a", "right": "b", "axis": [], "left_distinct": 1, "right_distinct": 1,
+                   "left_id_set_sha256": "a" * 64, "right_id_set_sha256": "b" * 64, "overlap_count": 0}]},
+    # Invalid role enum
+    {"schema": "mycelium.access.v1", "namespace": "qc", "records": [
+        {"name": "a", "axis": "row", "role": "bogus", "count": 1, "distinct": 1, "id_set_sha256": "a" * 64},
+        _rec("b", ["c1"]),
+    ]},
+    # Explicit null source
+    {"schema": "mycelium.access.v1", "namespace": "qc", "records": [
+        {"name": "a", "axis": "row", "role": "used", "count": 1, "distinct": 1,
+         "id_set_sha256": rv.id_set_fingerprint(["c1"])[0], "source": None},
+        _rec("b", ["c1"]),
+    ]},
+    # Explicit null order_sha256
+    {"schema": "mycelium.access.v1", "namespace": "qc", "records": [
+        {"name": "a", "axis": "row", "role": "used", "count": 1, "distinct": 1,
+         "id_set_sha256": rv.id_set_fingerprint(["c1"])[0], "order_sha256": None},
+        _rec("b", ["c1"]),
+    ]},
+    # Forbidden locator key inside access_source
+    {"schema": "mycelium.access.v1", "namespace": "qc", "records": [
+        {"name": "a", "axis": "row", "role": "used", "count": 1, "distinct": 1,
+         "id_set_sha256": rv.id_set_fingerprint(["c1"])[0],
+         "source": {"path": "analysis/qc/cells.csv", "sha256": "a" * 64, "locator": "SECRET_ID"}},
+        _rec("b", ["c1"]),
+    ]},
+])
+def test_unhashable_axis_and_schema_invalid_records_fail_closed(tmp_path: Path, doc: dict) -> None:
+    repo = _make_repo(tmp_path)
+    (repo / "analysis" / "qc" / "outputs" / "access.json").write_text(json.dumps(doc), encoding="utf-8")
+    res = cpv.verify_ledger_provenance(
+        _ledger_with_checks([{"kind": "same_set", "records": [
+            "analysis/qc/outputs/access.json#a", "analysis/qc/outputs/access.json#b",
+        ]}]),
+        repo,
+        default_mode="strict",
+    )["claims"]["C1"]
+    assert res["status"] == "contradiction"
+    assert any(c["code"] == "access_file_invalid" for c in res["contradictions"])
+
+
+def test_symlinked_outputs_parent_dir_classified_as_unsafe_contradiction(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    outside = tmp_path / "outside_outputs"
+    outside.mkdir()
+    (outside / "access.json").write_text(
+        json.dumps({"schema": "mycelium.access.v1", "namespace": "qc", "records": [_rec("a", ["c1"]), _rec("b", ["c1"])]}),
+        encoding="utf-8",
+    )
+    outputs = repo / "analysis" / "qc" / "outputs"
+    outputs.rmdir()
+    outputs.symlink_to(outside, target_is_directory=True)
+
+    res = cpv.verify_ledger_provenance(
+        _ledger_with_checks([{"kind": "same_set", "records": [
+            "analysis/qc/outputs/access.json#a", "analysis/qc/outputs/access.json#b",
+        ]}]),
+        repo,
+        default_mode="no-contradictions",
+    )["claims"]["C1"]
+    assert res["status"] == "contradiction"
+    assert res["contradictions"][0]["code"] == "access_file_unsafe_path"
+    assert res["blocking_reasons"]
+
+
+def test_reused_stale_value_entry_preserves_binding_contradiction_and_dedups_claim_issues(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    tbl = repo / "analysis" / "qc" / "outputs" / "counts.csv"
+    tbl.write_text("metric,n\ncells,2\n", encoding="utf-8")
+    old_sha = hashlib.sha256(tbl.read_bytes()).hexdigest()
+    # Mutate backing CSV so registered n_cells is stale
+    tbl.write_text("metric,n\ncells,9\n", encoding="utf-8")
+
+    _write_access(repo, "qc", records=[_rec("c_a", ["c1", "c2"]), _rec("c_b", ["c1", "c2"])])
+    _write_numbers(
+        repo,
+        "qc",
+        [{
+            "key": "n_cells",
+            "value": 2,
+            "source": {
+                "path": "analysis/qc/outputs/counts.csv",
+                "sha256": old_sha,
+                "locator": {"row": "cells", "column": "n"},
+            },
+        }],
+    )
+    # Value file ALSO explicitly declared in depends_on.value_files (checked upstream) AND reused by 2 checks!
+    ledger = _ledger_with_checks(
+        [
+            {"kind": "count_equals_value", "record": "analysis/qc/outputs/access.json#c_a", "value_key": "n_cells"},
+            {"kind": "count_equals_value", "record": "analysis/qc/outputs/access.json#c_b", "value_key": "n_cells"},
+        ],
+        value_files=["analysis/qc/outputs/numbers.json"],
+    )
+    res = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")["claims"]["C1"]
+    assert res["status"] == "contradiction"
+    # BOTH access_bindings must report contradiction (never falsely "verified"!)
+    assert [b["status"] for b in res["access_bindings"]] == ["contradiction", "contradiction"]
+    # And claim-level stale contradiction should NOT be duplicated!
+    stale_contras = [c for c in res["contradictions"] if c["code"] == "report_value_stale_value"]
+    assert len(stale_contras) == 1

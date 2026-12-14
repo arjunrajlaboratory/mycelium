@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -709,3 +710,118 @@ def test_the_r_record_disjoint_helper_writes_identical_attestation(tmp_path: Pat
     assert att["left_id_set_sha256"] == rv.id_set_fingerprint(["AAAC-1", "AAAG-1"])[0]
     assert att["right_id_set_sha256"] == rv.id_set_fingerprint(["AACT-1", "AATT-1"])[0]
     assert att["computed_at"] == "scripts/split.R"
+
+
+def test_cli_ids_stdin_for_record_ids_and_record_disjoint(project: Path) -> None:
+    root = project / "analysis" / "qc"
+    r1 = subprocess.run(
+        [
+            sys.executable,
+            str(HERE / "register_value.py"),
+            "record-ids",
+            "--analysis-root",
+            str(root),
+            "--name",
+            "stream_cells",
+            "--axis",
+            "row",
+            "--role",
+            "used",
+            "--ids-stdin",
+        ],
+        input="c1\ncaf\u00e9\n",
+        capture_output=True,
+        text=True,
+    )
+    assert r1.returncode == 0, r1.stderr
+    r2 = subprocess.run(
+        [
+            sys.executable,
+            str(HERE / "register_value.py"),
+            "record-disjoint",
+            "--analysis-root",
+            str(root),
+            "--left-name",
+            "stream_cells",
+            "--right-name",
+            "other_cells",
+            "--axis",
+            "row",
+            "--ids-stdin",
+        ],
+        input="2\nc1\ncaf\u00e9\n0\n",
+        capture_output=True,
+        text=True,
+    )
+    assert r2.returncode == 0, r2.stderr
+    doc = access(project)
+    assert doc["records"][0]["distinct"] == 2
+    assert doc["disjoint"][0]["left_distinct"] == 2
+    assert doc["disjoint"][0]["right_distinct"] == 0
+    assert doc["disjoint"][0]["overlap_count"] == 0
+
+    # Truncated framed stream must fail closed
+    bad = subprocess.run(
+        [
+            sys.executable,
+            str(HERE / "register_value.py"),
+            "record-disjoint",
+            "--analysis-root",
+            str(root),
+            "--left-name",
+            "a",
+            "--right-name",
+            "b",
+            "--axis",
+            "row",
+            "--ids-stdin",
+        ],
+        input="3\nc1\n",
+        capture_output=True,
+        text=True,
+    )
+    assert bad.returncode == 1
+
+
+@pytest.mark.skipif(shutil.which("Rscript") is None, reason="R is not installed")
+def test_r_helper_streams_ids_over_pipe_never_writing_ids_to_temp_files(tmp_path: Path) -> None:
+    project = _r_project(tmp_path)
+    # Replace register_value.py with a spy wrapper that checks TMPDIR contains NO raw IDs
+    # while Python is executing, then delegates to the real register_value.py.
+    real_rv = HERE / "register_value.py"
+    spy_dir = tmp_path / "r_tmpdir"
+    spy_dir.mkdir()
+    spy_rv = project / "analysis" / "_lib" / "register_value.py"
+    spy_rv.write_text(
+        "import os, pathlib, runpy, sys\n"
+        f"tdir = pathlib.Path({str(spy_dir)!r})\n"
+        "for p in tdir.rglob('*'):\n"
+        "    if p.is_file():\n"
+        "        data = p.read_bytes()\n"
+        "        assert b'SECRET_BARCODE_' not in data, f'raw ID leaked to temp file {p}'\n"
+        f"runpy.run_path({str(real_rv)!r}, run_name='__main__')\n",
+        encoding="utf-8",
+    )
+    script = project / "analysis" / "qc" / "scripts" / "pipe_check.R"
+    script.write_text(
+        f'Sys.setenv(MYCELIUM_PYTHON = "{sys.executable}")\n'
+        'source("../_lib/record_access.R")\n'
+        'record_ids("empty_set", character(0), axis = "row", role = "used")\n'
+        'record_ids("train", c("SECRET_BARCODE_1", "SECRET_BARCODE_2"), axis = "row", role = "used")\n'
+        'record_disjoint("train", c("SECRET_BARCODE_1", "SECRET_BARCODE_2"), '
+        '"test", c("SECRET_BARCODE_3"), axis = "row")\n',
+        encoding="utf-8",
+    )
+    env = dict(os.environ, TMPDIR=str(spy_dir))
+    result = subprocess.run(
+        ["Rscript", "scripts/pipe_check.R"],
+        capture_output=True,
+        text=True,
+        cwd=project / "analysis" / "qc",
+        env=env,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    doc = json.loads((project / "analysis" / "qc" / "outputs" / "access.json").read_text())
+    assert "SECRET_BARCODE_" not in json.dumps(doc)
+    assert doc["disjoint"][0]["overlap_count"] == 0
+    assert any(r["name"] == "empty_set" and r["count"] == 0 for r in doc["records"])

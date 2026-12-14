@@ -1815,9 +1815,9 @@ def record_ids(
 def _validate_access(name: Any, axis: Any, role: Any) -> None:
     if not isinstance(name, str) or not name:
         raise AccessRecordError("record_ids: name must be a non-empty string")
-    if axis not in _ACCESS_AXES:
+    if not isinstance(axis, str) or axis not in _ACCESS_AXES:
         raise AccessRecordError(f"record_ids: axis must be one of {sorted(_ACCESS_AXES)}")
-    if role not in _ACCESS_ROLES:
+    if not isinstance(role, str) or role not in _ACCESS_ROLES:
         raise AccessRecordError(f"record_ids: role must be one of {sorted(_ACCESS_ROLES)}")
 
 
@@ -1878,7 +1878,7 @@ def _validate_disjoint(left_name: Any, right_name: Any, axis: Any) -> None:
         raise AccessRecordError(
             f"record_disjoint: left_name and right_name must be distinct (got {left_name!r})"
         )
-    if axis not in _ACCESS_AXES:
+    if not isinstance(axis, str) or axis not in _ACCESS_AXES:
         raise AccessRecordError(f"record_disjoint: axis must be one of {sorted(_ACCESS_AXES)}")
 
 
@@ -2095,19 +2095,49 @@ def _check_access_document(
         raise AccessRecordError(f"{caller_label}: {path} belongs to another namespace")
 
 
-def _read_ids_file(ids_file: str) -> list[str]:
-    with open(ids_file, encoding="utf-8") as handle:
-        ids = handle.read().split("\n")
+def _split_id_lines(raw_text: str) -> list[str]:
+    ids = raw_text.split("\n")
     if ids and ids[-1] == "":
         ids.pop()  # the final newline ends the last id; every other line is an id
     return ids
+
+
+def _read_ids_file(ids_file: str) -> list[str]:
+    with open(ids_file, encoding="utf-8") as handle:
+        return _split_id_lines(handle.read())
+
+
+def _parse_framed_disjoint_stream(raw_text: str) -> tuple[list[str], list[str]]:
+    """Parse ``<n_left>\\n<left...>\\n<n_right>\\n<right...>\\n`` from stdin without temp files."""
+    lines = _split_id_lines(raw_text)
+    if not lines:
+        raise AccessRecordError("record_disjoint: empty --ids-stdin stream")
+    if not (lines[0].isascii() and lines[0].isdigit()):
+        raise AccessRecordError(f"record_disjoint: invalid left count header {lines[0]!r}")
+    n_left = int(lines[0])
+    if len(lines) < 1 + n_left + 1:
+        raise AccessRecordError("record_disjoint: truncated --ids-stdin stream (left ids)")
+    left_ids = lines[1 : 1 + n_left]
+    right_hdr = lines[1 + n_left]
+    if not (right_hdr.isascii() and right_hdr.isdigit()):
+        raise AccessRecordError(f"record_disjoint: invalid right count header {right_hdr!r}")
+    n_right = int(right_hdr)
+    expected_total = 1 + n_left + 1 + n_right
+    if len(lines) != expected_total:
+        raise AccessRecordError(
+            f"record_disjoint: --ids-stdin line count mismatch "
+            f"(expected {expected_total}, got {len(lines)})"
+        )
+    right_ids = lines[2 + n_left :]
+    return left_ids, right_ids
 
 
 def _main(argv: list[str] | None = None) -> int:
     """Command line, so other languages (the R helper) share this one
     implementation: ``register_value.py record-ids ...`` and
     ``register_value.py record-disjoint ...`` (the two run options go
-    together). Ids are read one per line."""
+    together). Ids are read one per line (or streamed on stdin via
+    ``--ids-stdin`` so callers never write raw ids to disk)."""
     import argparse
 
     parser = argparse.ArgumentParser(prog="register_value.py")
@@ -2117,7 +2147,9 @@ def _main(argv: list[str] | None = None) -> int:
     rec.add_argument("--name", required=True)
     rec.add_argument("--axis", required=True)
     rec.add_argument("--role", required=True)
-    rec.add_argument("--ids-file", required=True)
+    rec_src = rec.add_mutually_exclusive_group(required=True)
+    rec_src.add_argument("--ids-file", default=None)
+    rec_src.add_argument("--ids-stdin", action="store_true")
     rec.add_argument("--source", default=None)
     rec.add_argument("--ordered", action="store_true")
     rec.add_argument("--computed-at", default="unknown")
@@ -2128,9 +2160,10 @@ def _main(argv: list[str] | None = None) -> int:
     disj = sub.add_parser("record-disjoint")
     disj.add_argument("--analysis-root", required=True)
     disj.add_argument("--left-name", required=True)
-    disj.add_argument("--left-ids-file", required=True)
+    disj.add_argument("--left-ids-file", default=None)
     disj.add_argument("--right-name", required=True)
-    disj.add_argument("--right-ids-file", required=True)
+    disj.add_argument("--right-ids-file", default=None)
+    disj.add_argument("--ids-stdin", action="store_true")
     disj.add_argument("--axis", required=True)
     disj.add_argument("--computed-at", default="unknown")
     disj.add_argument("--run-pid", type=int, default=None,
@@ -2138,6 +2171,16 @@ def _main(argv: list[str] | None = None) -> int:
     disj.add_argument("--run-started-at", default=None)
 
     args = parser.parse_args(argv)
+    if args.command == "record-disjoint":
+        has_files = args.left_ids_file is not None or args.right_ids_file is not None
+        if args.ids_stdin and has_files:
+            print("register_value: --ids-stdin cannot be combined with --left-ids-file/--right-ids-file",
+                  file=sys.stderr)
+            return 2
+        if not args.ids_stdin and (args.left_ids_file is None or args.right_ids_file is None):
+            print("register_value: pass --ids-stdin or both --left-ids-file and --right-ids-file",
+                  file=sys.stderr)
+            return 2
     if (args.run_pid is None) != (args.run_started_at is None):
         # The run is one process: a pid without its start time (or the
         # reverse) cannot identify it, and a null field breaks the schema.
@@ -2166,7 +2209,7 @@ def _main(argv: list[str] | None = None) -> int:
     )
     caller_label = "record_disjoint" if args.command == "record-disjoint" else "record_ids"
     try:
-        # Establish and pin root identity BEFORE opening --ids-file (which may
+        # Establish and pin root identity BEFORE opening --ids-file / stdin (which may
         # block on a pipe/FIFO) so a root symlink retarget during ID reading
         # cannot redirect access.json into another checkout.
         pre_ar_st = os.stat(phys_root_dir)
@@ -2179,7 +2222,14 @@ def _main(argv: list[str] | None = None) -> int:
                 f"{caller_label}: project root {root} changed during registration"
             )
         if args.command == "record-ids":
-            ids = _read_ids_file(args.ids_file)
+            if args.ids_stdin:
+                try:
+                    raw_stream = sys.stdin.buffer.read().decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise AccessRecordError(f"record_ids: --ids-stdin is not valid UTF-8: {exc}") from exc
+                ids = _split_id_lines(raw_stream)
+            else:
+                ids = _read_ids_file(args.ids_file)
             entry = _record_ids_at(
                 args.name,
                 ids,
@@ -2194,8 +2244,17 @@ def _main(argv: list[str] | None = None) -> int:
                 root_binding=root_binding,
             )
         else:
-            left_ids = _read_ids_file(args.left_ids_file)
-            right_ids = _read_ids_file(args.right_ids_file)
+            if args.ids_stdin:
+                try:
+                    raw_stream = sys.stdin.buffer.read().decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise AccessRecordError(
+                        f"record_disjoint: --ids-stdin is not valid UTF-8: {exc}"
+                    ) from exc
+                left_ids, right_ids = _parse_framed_disjoint_stream(raw_stream)
+            else:
+                left_ids = _read_ids_file(args.left_ids_file)
+                right_ids = _read_ids_file(args.right_ids_file)
             entry = _record_disjoint_at(
                 args.left_name,
                 left_ids,

@@ -51,6 +51,20 @@ ACCESS_COUNT_FIELDS = ("distinct", "count")
 
 _ACCESS_DOC_KEYS = frozenset({"schema", "namespace", "records", "disjoint"})
 _ACCESS_AXES = frozenset({"row", "feature"})
+_ACCESS_ROLES = frozenset({"read", "used", "written", "excluded"})
+_ACCESS_SOURCE_KEYS = frozenset({"path", "root", "sha256", "size_bytes", "hashed_at"})
+_ACCESS_DISJOINT_KEYS = frozenset({
+    "left",
+    "right",
+    "axis",
+    "left_distinct",
+    "right_distinct",
+    "left_id_set_sha256",
+    "right_id_set_sha256",
+    "overlap_count",
+    "computed_at",
+    "run",
+})
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
 _MAX_ACCESS_BYTES = 10 * 1024 * 1024  # 10 MiB safety cap
 
@@ -357,13 +371,14 @@ def _load_access_file(
     if norm in cache:
         return cache[norm]
 
-    text, sha, _ident, _parts, err_kind, err_detail = cmr.read_contained_utf8(
+    text, sha, ident, _parts, err_kind, err_detail = cmr.read_contained_utf8(
         norm,
         repo_root,
         max_bytes=_MAX_ACCESS_BYTES,
         snapshot_registry=snapshot_registry,
         root_dev_ino=root_dev_ino,
     )
+    dev_ino: tuple[int, int] | None = (ident[0], ident[1]) if ident is not None else None
     if sha is not None:
         extra_hashes[norm] = f"sha256:{sha}"
 
@@ -371,6 +386,7 @@ def _load_access_file(
         res: dict[str, Any] = {
             "status": "missing",
             "path": norm,
+            "dev_ino": None,
             "code": "access_file_missing",
             "detail": err_detail or f"{norm} does not exist",
         }
@@ -380,15 +396,17 @@ def _load_access_file(
         res = {
             "status": "changed",
             "path": norm,
+            "dev_ino": dev_ino,
             "code": "source_changed_during_verification",
             "detail": err_detail or f"{norm} changed while verification was in progress",
         }
         cache[norm] = res
         return res
-    if err_kind == "unsafe":
+    if err_kind in ("unsafe", "invalid"):
         res = {
             "status": "unsafe",
             "path": norm,
+            "dev_ino": None,
             "code": "access_file_unsafe_path",
             "detail": err_detail or f"{norm} is not a safe regular file inside repository root",
         }
@@ -398,6 +416,7 @@ def _load_access_file(
         res = {
             "status": "unreadable",
             "path": norm,
+            "dev_ino": dev_ino,
             "code": "access_file_unreadable",
             "detail": err_detail or f"cannot read {norm}",
         }
@@ -531,11 +550,13 @@ def _load_access_file(
                 or not isinstance(d_right, str)
                 or not d_right
                 or d_left == d_right
+                or not isinstance(d_axis, str)
                 or d_axis not in _ACCESS_AXES
             ):
                 res = {
                     "status": "invalid",
                     "path": norm,
+                    "dev_ino": dev_ino,
                     "code": "access_file_invalid",
                     "detail": (
                         f"{norm}: disjoint[{idx}] must have distinct non-empty string "
@@ -549,6 +570,7 @@ def _load_access_file(
                 res = {
                     "status": "invalid",
                     "path": norm,
+                    "dev_ino": dev_ino,
                     "code": "access_file_invalid",
                     "detail": (
                         f"{norm}: duplicate disjoint attestation for pair "
@@ -562,6 +584,7 @@ def _load_access_file(
     res = {
         "status": "ok",
         "path": norm,
+        "dev_ino": dev_ino,
         "sha256": f"sha256:{sha}" if sha else None,
         "records": records_by_name,
         "disjoint": disjoint_by_pair,
@@ -571,8 +594,12 @@ def _load_access_file(
 
 
 def _validate_access_record_fields(rec: dict[str, Any], label: str) -> str | None:
-    if rec.get("axis") not in _ACCESS_AXES:
-        return f"{label}: invalid axis {rec.get('axis')!r} (expected 'row' or 'feature')"
+    axis = rec.get("axis")
+    if not isinstance(axis, str) or axis not in _ACCESS_AXES:
+        return f"{label}: invalid axis {axis!r} (expected 'row' or 'feature')"
+    role = rec.get("role")
+    if not isinstance(role, str) or role not in _ACCESS_ROLES:
+        return f"{label}: invalid role {role!r} (expected one of {sorted(_ACCESS_ROLES)})"
     count = rec.get("count")
     distinct = rec.get("distinct")
     if not _is_nonneg_int(count):
@@ -583,31 +610,59 @@ def _validate_access_record_fields(rec: dict[str, Any], label: str) -> str | Non
         return f"{label}: 'distinct' ({distinct}) cannot exceed 'count' ({count})"
     if not _is_sha256_hex(rec.get("id_set_sha256")):
         return f"{label}: 'id_set_sha256' must be a 64-character lowercase hex SHA-256 digest"
-    if "order_sha256" in rec and rec["order_sha256"] is not None:
+    if "order_sha256" in rec:
         if not _is_sha256_hex(rec["order_sha256"]):
             return f"{label}: 'order_sha256' must be a 64-character lowercase hex SHA-256 digest"
-    if "source" in rec and rec["source"] is not None:
+    if "source" in rec:
         src = rec["source"]
         if not isinstance(src, dict):
             return f"{label}: 'source' must be a JSON object"
+        unknown_src = sorted(set(src) - _ACCESS_SOURCE_KEYS)
+        if unknown_src:
+            return f"{label}: 'source' contains unsupported key(s) {unknown_src}"
         if not isinstance(src.get("path"), str) or not src["path"].strip():
             return f"{label}: 'source.path' must be a non-empty string"
         if not _is_sha256_hex(src.get("sha256")):
             return f"{label}: 'source.sha256' must be a 64-character lowercase hex SHA-256 digest"
+        if "root" in src and src["root"] != "repo":
+            return f"{label}: 'source.root' must be 'repo'"
+        if "size_bytes" in src and not _is_nonneg_int(src["size_bytes"]):
+            return f"{label}: 'source.size_bytes' must be a non-negative integer"
+        if "hashed_at" in src and not isinstance(src["hashed_at"], str):
+            return f"{label}: 'source.hashed_at' must be a string"
     return None
 
 
 def _validate_disjoint_entry_fields(dentry: dict[str, Any], label: str) -> str | None:
-    if not _is_nonneg_int(dentry.get("left_distinct")):
+    unknown_keys = sorted(set(dentry) - _ACCESS_DISJOINT_KEYS)
+    if unknown_keys:
+        return f"{label}: contains unsupported key(s) {unknown_keys}"
+    left_dist = dentry.get("left_distinct")
+    right_dist = dentry.get("right_distinct")
+    overlap = dentry.get("overlap_count")
+    if not _is_nonneg_int(left_dist):
         return f"{label}: 'left_distinct' must be a non-negative integer"
-    if not _is_nonneg_int(dentry.get("right_distinct")):
+    if not _is_nonneg_int(right_dist):
         return f"{label}: 'right_distinct' must be a non-negative integer"
-    if not _is_nonneg_int(dentry.get("overlap_count")):
+    if not _is_nonneg_int(overlap):
         return f"{label}: 'overlap_count' must be a non-negative integer"
-    if not _is_sha256_hex(dentry.get("left_id_set_sha256")):
+    if overlap > min(left_dist, right_dist):
+        return (
+            f"{label}: 'overlap_count' ({overlap}) cannot exceed "
+            f"min(left_distinct={left_dist}, right_distinct={right_dist})"
+        )
+    left_sha = dentry.get("left_id_set_sha256")
+    right_sha = dentry.get("right_id_set_sha256")
+    if not _is_sha256_hex(left_sha):
         return f"{label}: 'left_id_set_sha256' must be a 64-character lowercase hex SHA-256 digest"
-    if not _is_sha256_hex(dentry.get("right_id_set_sha256")):
+    if not _is_sha256_hex(right_sha):
         return f"{label}: 'right_id_set_sha256' must be a 64-character lowercase hex SHA-256 digest"
+    if left_sha == right_sha and (left_dist > 0 or right_dist > 0):
+        if left_dist != right_dist or overlap != left_dist:
+            return (
+                f"{label}: identical nonempty id_set_sha256 requires "
+                f"overlap_count == distinct ({left_dist}), got overlap_count={overlap}"
+            )
     return None
 
 
@@ -766,11 +821,19 @@ def _resolve_access_ref(
     verified_sources: dict[tuple[str, str], tuple[list[dict[str, Any]], list[dict[str, Any]]]],
     snapshot_registry: crv.SnapshotRegistry | None = None,
     root_dev_ino: tuple[int, int] | None = None,
-) -> tuple[str | None, str | None, dict[str, Any] | None, list[dict[str, Any]], list[dict[str, Any]]]:
+) -> tuple[
+    str | None,
+    str | None,
+    dict[str, Any] | None,
+    tuple[int, int] | None,
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+]:
     """Resolve one ``<access.json>#<name>`` reference, validating file, record, and source."""
     raw_path, rec_name, split_err = split_access_ref(raw_ref)
     if split_err is not None or raw_path is None or rec_name is None:
         return (
+            None,
             None,
             None,
             None,
@@ -787,6 +850,9 @@ def _resolve_access_ref(
         root_dev_ino=root_dev_ino,
     )
     norm_path = doc_res["path"]
+    dev_ino = doc_res.get("dev_ino")
+    if dev_ino is None and snapshot_registry is not None and isinstance(norm_path, str):
+        dev_ino = snapshot_registry.observed_regular_dev_ino(norm_path)
     ref_label = f"{norm_path}#{rec_name}"
     status = doc_res["status"]
     if status != "ok":
@@ -797,6 +863,7 @@ def _resolve_access_ref(
                 norm_path,
                 rec_name,
                 None,
+                dev_ino,
                 [],
                 [_issue("unverified", code, ref_label, detail, access_file=norm_path)],
             )
@@ -807,6 +874,7 @@ def _resolve_access_ref(
             norm_path,
             rec_name,
             None,
+            dev_ino,
             [_issue("contradiction", code, ref_label, detail, **extra_fields)],
             [],
         )
@@ -817,6 +885,7 @@ def _resolve_access_ref(
             norm_path,
             rec_name,
             None,
+            dev_ino,
             [],
             [
                 _issue(
@@ -836,6 +905,7 @@ def _resolve_access_ref(
             norm_path,
             rec_name,
             None,
+            dev_ino,
             [_issue("contradiction", "access_file_invalid", ref_label, field_err, access_file=norm_path)],
             [],
         )
@@ -849,7 +919,7 @@ def _resolve_access_ref(
         snapshot_registry=snapshot_registry,
         root_dev_ino=root_dev_ino,
     )
-    return norm_path, rec_name, rec, src_c, src_u
+    return norm_path, rec_name, rec, dev_ino, src_c, src_u
 
 
 # ---------------------------------------------------------------------------
@@ -888,6 +958,30 @@ def verify_access_bindings(
     bindings: list[dict[str, Any]] = []
     all_contradictions: list[dict[str, Any]] = []
     all_unverified: list[dict[str, Any]] = []
+    seen_claim_contras: set[tuple[str, str, str]] = set()
+    seen_claim_unvs: set[tuple[str, str, str]] = set()
+
+    def _record_claim_issues(contras: list[dict[str, Any]], unvs: list[dict[str, Any]]) -> None:
+        for item in contras:
+            key = (str(item.get("code")), str(item.get("target")), str(item.get("message")))
+            if key not in seen_claim_contras:
+                seen_claim_contras.add(key)
+                all_contradictions.append(item)
+        for item in unvs:
+            key = (str(item.get("code")), str(item.get("target")), str(item.get("message")))
+            if key not in seen_claim_unvs:
+                seen_claim_unvs.add(key)
+                all_unverified.append(item)
+
+    # Snapshot which value entries were already checked upstream (by _verify_value_bindings /
+    # _verify_markdown_bindings) so we propagate per-entry source verdicts to every dependent
+    # count_equals_value binding WITHOUT duplicating claim-level findings.
+    upstream_checked_entries: set[tuple[str, int]] = {
+        (vrel, idx)
+        for vrel, idxs in checked_value_entries_by_file.items()
+        for idx in idxs
+    }
+    entry_source_outcomes: dict[tuple[str, int], tuple[list[dict[str, Any]], list[dict[str, Any]]]] = {}
 
     # Value-file loading cache shared across count_equals_value checks for this claim.
     loaded_vfile_cache: dict[str, tuple[dict[str, Any] | None, list[Any] | None, str | None, str | None]] = {}
@@ -904,7 +998,8 @@ def verify_access_bindings(
         if vsha is not None:
             extra_hashes[vrel] = f"sha256:{vsha}"
         if verr_kind is not None or vtext is None:
-            out = (None, None, verr_kind or "unreadable", verr_detail)
+            mapped_err = "unsafe" if verr_kind in ("unsafe", "invalid") else (verr_kind or "unreadable")
+            out = (None, None, mapped_err, verr_detail)
             loaded_vfile_cache[vrel] = out
             return out
         try:
@@ -913,7 +1008,7 @@ def verify_access_bindings(
                 raise ValueError("root must be a JSON object")
             ventries = crv.number_entries(vdoc)
         except (ValueError, RecursionError) as exc:
-            out = (None, None, "invalid", f"failed strict JSON validation ({exc})")
+            out = (None, None, "json-invalid", f"failed strict JSON validation ({exc})")
             loaded_vfile_cache[vrel] = out
             return out
         out = (vdoc, ventries, None, None)
@@ -979,7 +1074,7 @@ def verify_access_bindings(
                     )
                 )
                 continue
-            if verr_kind == "invalid":
+            if verr_kind == "json-invalid":
                 auto_val_setup_contras.append(
                     _issue(
                         "contradiction",
@@ -1015,8 +1110,7 @@ def verify_access_bindings(
                     value_file=fp,
                 )
             )
-        all_contradictions.extend(auto_val_setup_contras)
-        all_unverified.extend(auto_val_setup_unvs)
+        _record_claim_issues(auto_val_setup_contras, auto_val_setup_unvs)
 
     for idx, chk in enumerate(raw_checks):
         chk_c: list[dict[str, Any]] = []
@@ -1061,10 +1155,10 @@ def verify_access_bindings(
                 )
             else:
                 resolved: list[tuple[str, dict[str, Any]]] = []
-                seen_pairs: set[tuple[str, str]] = set()
+                seen_keys: set[tuple[Any, ...]] = set()
                 dup_ref = False
                 for raw_ref in raw_refs:
-                    npath, rname, rec, rc, ru = _resolve_access_ref(
+                    npath, rname, rec, dev_ino, rc, ru = _resolve_access_ref(
                         raw_ref,
                         repo_root,
                         access_cache=access_cache,
@@ -1077,9 +1171,14 @@ def verify_access_bindings(
                     chk_c.extend(rc)
                     chk_u.extend(ru)
                     if npath is not None and rname is not None:
-                        if (npath, rname) in seen_pairs:
+                        ref_key: tuple[Any, ...] = (
+                            ("dev_ino", dev_ino, rname)
+                            if dev_ino is not None
+                            else ("path", npath, rname)
+                        )
+                        if ref_key in seen_keys:
                             dup_ref = True
-                        seen_pairs.add((npath, rname))
+                        seen_keys.add(ref_key)
                     if rec is not None and npath is not None and rname is not None:
                         resolved.append((f"{npath}#{rname}", rec))
 
@@ -1126,6 +1225,21 @@ def verify_access_bindings(
                                 )
                             )
                         elif kind == "same_order":
+                            # Compare counts across ALL resolved records first so a proven length
+                            # mismatch is never hidden when one record omits order_sha256.
+                            counts = {r["count"] for _lbl, r in resolved}
+                            if len(counts) > 1:
+                                detail = ", ".join(
+                                    f"{lbl} (count={r['count']})" for lbl, r in resolved
+                                )
+                                chk_c.append(
+                                    _issue(
+                                        "contradiction",
+                                        "access_order_mismatch",
+                                        f"{first_label}..({len(resolved)})",
+                                        f"same_order: record counts disagree: {detail}",
+                                    )
+                                )
                             missing_ord = [
                                 lbl for lbl, r in resolved if not r.get("order_sha256")
                             ]
@@ -1145,10 +1259,8 @@ def verify_access_bindings(
                                 (lbl, r) for lbl, r in resolved if r.get("order_sha256")
                             ]
                             if len(with_ord) >= 2:
-                                ord_sigs = {
-                                    (r["order_sha256"], r["count"]) for _lbl, r in with_ord
-                                }
-                                if len(ord_sigs) > 1:
+                                ord_hashes = {r["order_sha256"] for _lbl, r in with_ord}
+                                if len(ord_hashes) > 1:
                                     detail = ", ".join(
                                         f"{lbl} (count={r['count']}, order_sha256={r['order_sha256'][:12]}...)"
                                         for lbl, r in with_ord
@@ -1158,7 +1270,7 @@ def verify_access_bindings(
                                             "contradiction",
                                             "access_order_mismatch",
                                             f"{first_label}..({len(resolved)})",
-                                            f"same_order: ID ordering or counts disagree: {detail}",
+                                            f"same_order: ID ordering disagrees: {detail}",
                                         )
                                     )
             target_desc = [str(r) for r in raw_refs] if isinstance(raw_refs, (list, tuple)) else []
@@ -1185,7 +1297,7 @@ def verify_access_bindings(
                         "count_equals_value requires a non-empty string 'value_key'",
                     )
                 )
-            elif raw_field not in ACCESS_COUNT_FIELDS:
+            elif not isinstance(raw_field, str) or raw_field not in ACCESS_COUNT_FIELDS:
                 chk_c.append(
                     _issue(
                         "contradiction",
@@ -1196,7 +1308,7 @@ def verify_access_bindings(
                 )
             else:
                 vkey = raw_vkey.strip()
-                npath, rname, rec, rc, ru = _resolve_access_ref(
+                npath, rname, rec, _dev_ino, rc, ru = _resolve_access_ref(
                     raw_ref,
                     repo_root,
                     access_cache=access_cache,
@@ -1209,6 +1321,11 @@ def verify_access_bindings(
                 chk_c.extend(rc)
                 chk_u.extend(ru)
                 ref_label = f"{npath}#{rname}" if (npath and rname) else _safe_utf8_diag(raw_ref)
+
+                # Track issues from upstream-checked value entries so they affect this binding's
+                # machine-readable status without being duplicated into claim-level issues.
+                binding_only_c: list[dict[str, Any]] = []
+                binding_only_u: list[dict[str, Any]] = []
 
                 # Resolve value_key from explicit value_file or claim's auto-discovered value index.
                 val_index: dict[str, list[cmr.ValueEntryRecord]] | None = None
@@ -1228,7 +1345,7 @@ def verify_access_bindings(
                     elif norm_vf in failed_explicit_value_files:
                         # Already flagged as contradiction by _verify_value_bindings; ensure
                         # this check itself reflects contradiction without duplicating claim issues.
-                        chk_c.append(
+                        binding_only_c.append(
                             _issue(
                                 "contradiction",
                                 "access_value_file_failed",
@@ -1270,7 +1387,7 @@ def verify_access_bindings(
                                     value_file=norm_vf,
                                 )
                             )
-                        elif verr_kind == "invalid":
+                        elif verr_kind == "json-invalid":
                             chk_c.append(
                                 _issue(
                                     "contradiction",
@@ -1334,25 +1451,36 @@ def verify_access_bindings(
                             )
                         )
                     elif agreeing:
-                        # Check backing sources for every agreeing (file, entry_index) not already checked.
-                        to_check_by_file: dict[str, list[Any]] = {}
+                        # Cache and propagate per-entry backing-source verdicts to EVERY dependent
+                        # access binding so reused/upstream-checked stale entries never falsely
+                        # mark a binding as verified.
                         for vrec in agreeing:
-                            already = checked_value_entries_by_file.setdefault(vrec.source_file, set())
-                            if vrec.entry_index in already:
-                                continue
-                            already.add(vrec.entry_index)
-                            elist = entries_by_file.get(vrec.source_file, [])
-                            if 0 <= vrec.entry_index < len(elist):
-                                to_check_by_file.setdefault(vrec.source_file, []).append(
-                                    elist[vrec.entry_index]
+                            ekey = (vrec.source_file, vrec.entry_index)
+                            if ekey not in entry_source_outcomes:
+                                elist = entries_by_file.get(vrec.source_file, [])
+                                if 0 <= vrec.entry_index < len(elist):
+                                    src_findings = crv.check_numbers(
+                                        [elist[vrec.entry_index]],
+                                        repo_root,
+                                        explain=False,
+                                        snapshot_registry=snapshot_registry,
+                                    )
+                                    c_src, u_src = map_crv_findings_fn(
+                                        src_findings, value_file_label=vrec.source_file
+                                    )
+                                else:
+                                    c_src, u_src = [], []
+                                entry_source_outcomes[ekey] = (c_src, u_src)
+                                checked_value_entries_by_file.setdefault(vrec.source_file, set()).add(
+                                    vrec.entry_index
                                 )
-                        for vf_label, to_check in to_check_by_file.items():
-                            src_findings = crv.check_numbers(
-                                to_check, repo_root, explain=False, snapshot_registry=snapshot_registry
-                            )
-                            c_src, u_src = map_crv_findings_fn(src_findings, value_file_label=vf_label)
-                            chk_c.extend(c_src)
-                            chk_u.extend(u_src)
+                            c_src, u_src = entry_source_outcomes[ekey]
+                            if ekey in upstream_checked_entries:
+                                binding_only_c.extend(c_src)
+                                binding_only_u.extend(u_src)
+                            else:
+                                chk_c.extend(c_src)
+                                chk_u.extend(u_src)
 
                         val = agreeing[0].value
                         if isinstance(val, bool) or not isinstance(val, int):
@@ -1386,7 +1514,9 @@ def verify_access_bindings(
                                     )
                                 )
 
-            b_status = "contradiction" if chk_c else ("unverified" if chk_u else "verified")
+            all_bind_c = chk_c + (binding_only_c if isinstance(raw_vkey, str) and raw_vkey.strip() and isinstance(raw_field, str) and raw_field in ACCESS_COUNT_FIELDS else [])
+            all_bind_u = chk_u + (binding_only_u if isinstance(raw_vkey, str) and raw_vkey.strip() and isinstance(raw_field, str) and raw_field in ACCESS_COUNT_FIELDS else [])
+            b_status = "contradiction" if all_bind_c else ("unverified" if all_bind_u else "verified")
             bindings.append({
                 "index": idx,
                 "kind": kind,
@@ -1394,7 +1524,7 @@ def verify_access_bindings(
                 "value_key": str(raw_vkey) if raw_vkey is not None else "",
                 "field": str(raw_field),
                 "status": b_status,
-                "issues": chk_c + chk_u,
+                "issues": all_bind_c + all_bind_u,
             })
 
         elif kind == "disjoint_certified":
@@ -1402,7 +1532,7 @@ def verify_access_bindings(
             raw_right = chk.get("right")
             raw_att_file = chk.get("attestation_file")
 
-            l_path, l_name, l_rec, lc, lu = _resolve_access_ref(
+            l_path, l_name, l_rec, l_dev_ino, lc, lu = _resolve_access_ref(
                 raw_left,
                 repo_root,
                 access_cache=access_cache,
@@ -1412,7 +1542,7 @@ def verify_access_bindings(
                 snapshot_registry=snapshot_registry,
                 root_dev_ino=root_dev_ino,
             )
-            r_path, r_name, r_rec, rc, ru = _resolve_access_ref(
+            r_path, r_name, r_rec, r_dev_ino, rc, ru = _resolve_access_ref(
                 raw_right,
                 repo_root,
                 access_cache=access_cache,
@@ -1476,7 +1606,41 @@ def verify_access_bindings(
                             )
                         )
 
-            if l_path and l_name and r_path and r_name and (l_path, l_name) == (r_path, r_name):
+            same_physical_ref = False
+            if l_path and l_name and r_path and r_name:
+                l_id_key: tuple[Any, ...] = (
+                    ("dev_ino", l_dev_ino, l_name)
+                    if l_dev_ino is not None
+                    else ("path", l_path, l_name)
+                )
+                r_id_key: tuple[Any, ...] = (
+                    ("dev_ino", r_dev_ino, r_name)
+                    if r_dev_ino is not None
+                    else ("path", r_path, r_name)
+                )
+                same_physical_ref = l_id_key == r_id_key
+
+            def _collect_search_docs() -> list[dict[str, Any]]:
+                out_docs: list[dict[str, Any]] = []
+                if explicit_att_res is not None:
+                    if explicit_att_res["status"] == "ok":
+                        out_docs.append(explicit_att_res)
+                    return out_docs
+                seen_doc_keys: set[tuple[Any, ...]] = set()
+                for cand_p in (l_path, r_path):
+                    if not cand_p:
+                        continue
+                    doc_r = access_cache.get(cand_p)
+                    if not doc_r or doc_r["status"] != "ok":
+                        continue
+                    d_ino = doc_r.get("dev_ino")
+                    d_key: tuple[Any, ...] = ("dev_ino", d_ino) if d_ino is not None else ("path", cand_p)
+                    if d_key not in seen_doc_keys:
+                        seen_doc_keys.add(d_key)
+                        out_docs.append(doc_r)
+                return out_docs
+
+            if same_physical_ref:
                 chk_c.append(
                     _issue(
                         "contradiction",
@@ -1500,20 +1664,25 @@ def verify_access_bindings(
                     )
                 else:
                     axis = l_rec["axis"]
-                    # Determine which access.json file(s) to search for the disjoint attestation.
-                    search_docs: list[dict[str, Any]] = []
-                    if explicit_att_res is not None:
-                        if explicit_att_res["status"] == "ok":
-                            search_docs.append(explicit_att_res)
-                    else:
-                        seen_search: set[str] = set()
-                        for cand_p in (l_path, r_path):
-                            if cand_p and cand_p not in seen_search:
-                                seen_search.add(cand_p)
-                                doc_r = access_cache.get(cand_p)
-                                if doc_r and doc_r["status"] == "ok":
-                                    search_docs.append(doc_r)
-
+                    identical_nonempty = (
+                        l_rec["id_set_sha256"] == r_rec["id_set_sha256"]
+                        and (l_rec["distinct"] > 0 or r_rec["distinct"] > 0)
+                    )
+                    if identical_nonempty:
+                        chk_c.append(
+                            _issue(
+                                "contradiction",
+                                "access_disjoint_overlap",
+                                pair_label,
+                                (
+                                    f"disjoint_certified: {l_name!r} and {r_name!r} have identical "
+                                    f"nonempty id_set_sha256 (distinct={l_rec['distinct']}), so "
+                                    "their intersection cannot be empty"
+                                ),
+                                overlap_count=l_rec["distinct"],
+                            )
+                        )
+                    search_docs = _collect_search_docs()
                     if not att_file_error:
                         assert l_name is not None and r_name is not None
                         if l_name == r_name:
@@ -1629,7 +1798,7 @@ def verify_access_bindings(
                                                     ),
                                                 )
                                             )
-                                        if overlap_count > 0:
+                                        if overlap_count > 0 and not identical_nonempty:
                                             chk_c.append(
                                                 _issue(
                                                     "contradiction",
@@ -1642,6 +1811,73 @@ def verify_access_bindings(
                                                     overlap_count=overlap_count,
                                                 )
                                             )
+            elif not att_file_error and l_name and r_name and l_name != r_name:
+                # Even when one or both record_ids entries are missing, inspect any matching
+                # disjoint attestation so a positive recorded overlap (or stale resolved side)
+                # is surfaced as a blocking contradiction instead of being hidden behind unverified.
+                search_docs = _collect_search_docs()
+                if l_rec is not None:
+                    cand_axes: tuple[str, ...] = (l_rec["axis"],)
+                elif r_rec is not None:
+                    cand_axes = (r_rec["axis"],)
+                else:
+                    cand_axes = ("row", "feature")
+                for c_axis in cand_axes:
+                    pkey = _disjoint_pair_key(c_axis, l_name, r_name)
+                    for sdoc in search_docs:
+                        dentry = sdoc["disjoint"].get(pkey)
+                        if dentry is None:
+                            continue
+                        att_path = sdoc["path"]
+                        d_err = _validate_disjoint_entry_fields(
+                            dentry, f"{att_path}:disjoint({l_name},{r_name})"
+                        )
+                        if d_err is not None:
+                            chk_c.append(
+                                _issue(
+                                    "contradiction",
+                                    "access_file_invalid",
+                                    pair_label,
+                                    d_err,
+                                    access_file=att_path,
+                                )
+                            )
+                            continue
+                        if dentry["left"] == l_name and dentry["right"] == r_name:
+                            att_l_sha, att_l_dist = dentry["left_id_set_sha256"], dentry["left_distinct"]
+                            att_r_sha, att_r_dist = dentry["right_id_set_sha256"], dentry["right_distinct"]
+                        else:
+                            att_l_sha, att_l_dist = dentry["right_id_set_sha256"], dentry["right_distinct"]
+                            att_r_sha, att_r_dist = dentry["left_id_set_sha256"], dentry["left_distinct"]
+                        if (
+                            (l_rec is not None and (att_l_sha != l_rec["id_set_sha256"] or att_l_dist != l_rec["distinct"]))
+                            or (r_rec is not None and (att_r_sha != r_rec["id_set_sha256"] or att_r_dist != r_rec["distinct"]))
+                        ):
+                            chk_c.append(
+                                _issue(
+                                    "contradiction",
+                                    "access_disjoint_stale_attestation",
+                                    pair_label,
+                                    (
+                                        f"disjoint_certified: attestation for ({l_name!r}, {r_name!r}) "
+                                        "disagrees with resolved record_ids fingerprint"
+                                    ),
+                                )
+                            )
+                        overlap_count = dentry["overlap_count"]
+                        if overlap_count > 0:
+                            chk_c.append(
+                                _issue(
+                                    "contradiction",
+                                    "access_disjoint_overlap",
+                                    pair_label,
+                                    (
+                                        f"disjoint_certified: {l_name!r} and {r_name!r} "
+                                        f"overlap on {overlap_count} {c_axis}(s) (expected 0)"
+                                    ),
+                                    overlap_count=overlap_count,
+                                )
+                            )
 
             b_status = "contradiction" if chk_c else ("unverified" if chk_u else "verified")
             bindings.append({
@@ -1653,7 +1889,6 @@ def verify_access_bindings(
                 "issues": chk_c + chk_u,
             })
 
-        all_contradictions.extend(chk_c)
-        all_unverified.extend(chk_u)
+        _record_claim_issues(chk_c, chk_u)
 
     return bindings, dict(sorted(extra_hashes.items())), all_contradictions, all_unverified
