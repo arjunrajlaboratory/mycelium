@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.2] - 2026-12-14
+
 ### Added
 
 - **Antigravity: the edit-record census reports App 2.36+ argument forms
@@ -35,6 +37,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   depth, so such input was rejected with a different reason and counted as an
   unrecognized edit shape. The reader now caps array and object nesting at 64
   levels before parsing.
+- **Observer: a command whose start missed the journal still counts as
+  overlapping at turn end (`io_observer.py`).** When a PreToolUse lost the
+  journal lock and left only a fallback marker, `turn_end()` deleted the marker
+  without recording anything, so a command running at the same time in another
+  conversation could be credited as the only one running. Turn end now writes a
+  start-unknown interval and a `turn-ended` expiry for such markers before
+  removing them. It deletes no marker unless that write succeeds, and keeps
+  markers whose interval became background.
+- **Antigravity: Stop waits on the command it first saw, even if a later row
+  replaces it at the same step (`antigravity_hooks.py`,
+  `antigravity_app_store.py`).** If a pending command's native row was
+  replaced by a new `call_id` that had already finished, Stop could treat the
+  step as settled while the original command might still be writing. The first
+  `call_id` seen at each step is now kept (`app_command_calls`), and the
+  unposted-command check fails closed when the store's row no longer matches it.
+- **Provenance: DVC directory (`.dir`) inputs are verified instead of always
+  reported unverified (`claim_provenance_verifier.py`).** A declared step's
+  DVC directory input now counts as verified when its exported member list
+  matches the `.dir` digest and the live directory holds exactly those files
+  with matching bytes. It is reported as drifted when a verified manifest
+  disagrees with disk. Forged, incomplete or unreadable metadata, symlinks and
+  irregular files still fail closed. Upstream checks also follow the members of
+  a verified directory input to the steps that produced them.
+
+### Changed
+
+- **Durable-lock timeouts say how long they waited and who held the lock
+  (`mycelium_locks.py`).** The error keeps its
+  `timed out acquiring durable lock: <path>` prefix and adds the wait time and,
+  when the lock file holds valid metadata, the last recorded holder's pid and
+  age. A holder clears that metadata when it releases the lock, so the next
+  timeout does not name a previous owner.
 
 ## [0.12.1] - 2026-12-13
 
