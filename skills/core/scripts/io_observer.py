@@ -1117,53 +1117,86 @@ def _read_journal_strict(path: Path) -> tuple[list[dict[str, Any]], bool]:
     return records, needs_newline
 
 
+def _observation_exists(obs_path: Path, io_root: Path, observation_id: str) -> bool:
+    """True if ``obs_path`` already contains an observation with ``observation_id``.
+
+    Raises ``OSError`` if an existing observation file (or its parent chain) is
+    symlinked, non-regular, or unreadable so callers fail closed instead of
+    appending duplicates or deleting retry evidence.
+    """
+    if not os.path.lexists(obs_path):
+        return False
+    if not _io_dir_chain_safe(io_root, obs_path.parent):
+        raise OSError("observation directory chain is unsafe")
+    fd = os.open(obs_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("observation store is not a regular file")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw = handle.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    for line in raw.splitlines():
+        try:
+            value = json.loads(line)
+        except ValueError:
+            continue
+        if (isinstance(value, dict) and value.get("kind") == "observation"
+                and value.get("observation_id") == observation_id):
+            return True
+    return False
+
+
 def _eligible_open_markers(
     io_root: Path, host: str, session: str, *, limit: int | None = None
 ) -> list[tuple[str, str, dict[str, Any]]]:
     """Return ``(marker_path, call, data)`` for schema-valid main-agent foreground
     regular markers under ``io/open/<safe(host)>/<safe(session)>/``.
 
-    Empty, truncated, or schema-invalid markers are skipped untouched so a
-    crashed background or subagent marker is never mistaken for foreground work.
+    Streams ``os.scandir`` without materializing an unbounded directory listing
+    into memory. Empty, truncated, or schema-invalid markers are skipped untouched
+    so a crashed background or subagent marker is never mistaken for foreground work.
     """
     marker_dir = io_root / "open" / _safe_component(host) / _safe_component(session)
     if not _io_dir_chain_safe(io_root, marker_dir):
         return []
-    try:
-        entries = sorted(os.scandir(marker_dir), key=lambda entry: entry.name)
-    except OSError:
-        return []
     found: list[tuple[str, str, dict[str, Any]]] = []
     max_scan = max(limit * 4, MAX_TURN_END_MARKERS * 4) if limit is not None else None
-    for scanned, marker in enumerate(entries):
-        if limit is not None and len(found) >= limit:
-            break
-        if max_scan is not None and scanned >= max_scan:
-            break
-        try:
-            if not marker.is_file(follow_symlinks=False):
-                continue
-        except OSError:
-            continue
-        data = _read_marker(marker.path)
-        if not isinstance(data, dict):
-            continue
-        raw_call = data.get("call")
-        if not isinstance(raw_call, str) or not raw_call:
-            continue
-        if type(data.get("background")) is not bool:
-            continue
-        if "agent" not in data or (data["agent"] is not None and not isinstance(data["agent"], str)):
-            continue
-        if data["background"] is not False or data["agent"] is not None:
-            continue
-        raw_host = data.get("host")
-        if isinstance(raw_host, str) and raw_host and raw_host != host:
-            continue
-        raw_session = data.get("session")
-        if isinstance(raw_session, str) and raw_session and raw_session != session:
-            continue
-        found.append((marker.path, raw_call, data))
+    try:
+        with os.scandir(marker_dir) as entries:
+            for scanned, marker in enumerate(entries):
+                if limit is not None and len(found) >= limit:
+                    break
+                if max_scan is not None and scanned >= max_scan:
+                    break
+                try:
+                    if not marker.is_file(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                data = _read_marker(marker.path)
+                if not isinstance(data, dict):
+                    continue
+                raw_call = data.get("call")
+                if not isinstance(raw_call, str) or not raw_call:
+                    continue
+                if type(data.get("background")) is not bool:
+                    continue
+                if "agent" not in data or (data["agent"] is not None and not isinstance(data["agent"], str)):
+                    continue
+                if data["background"] is not False or data["agent"] is not None:
+                    continue
+                raw_host = data.get("host")
+                if isinstance(raw_host, str) and raw_host and raw_host != host:
+                    continue
+                raw_session = data.get("session")
+                if isinstance(raw_session, str) and raw_session and raw_session != session:
+                    continue
+                found.append((marker.path, raw_call, data))
+    except OSError:
+        return found
     return found
 
 
@@ -1179,7 +1212,7 @@ def turn_end(state_dir: Path, *, host: str, session: str) -> int:
     receive a synthetic `start_unknown` `pre` + `expire(turn-ended)` pair
     inside the journal lock before any marker is unlinked, so concurrent calls
     that overlapped them still see the overlap after the marker is gone.
-    Returns how many calls were closed.
+    Returns how many calls were closed cleanly.
     """
     path = journal_path(state_dir)
     io_root = state_dir / "io"
@@ -1188,7 +1221,8 @@ def turn_end(state_dir: Path, *, host: str, session: str) -> int:
     # The journal bound of each call closed here: a confirmed turn end, so
     # a later call's writes are provably after whatever this one hid.
     bounds: dict[str, dict[str, Any]] = {}
-    markers_to_unlink: list[str] = []
+    markers_by_call: dict[str, list[str]] = {}
+    stale_markers: list[str] = []
     has_journal = os.path.lexists(path)
     pre_markers = [] if has_journal else _eligible_open_markers(io_root, host, session, limit=1)
     if has_journal or pre_markers:
@@ -1250,7 +1284,11 @@ def turn_end(state_dir: Path, *, host: str, session: str) -> int:
                                 "post_seq": existing.post_seq, "expired": True,
                                 "end_reason": "turn-ended",
                             }
-                    markers_to_unlink.append(marker_path)
+                        markers_by_call.setdefault(call, []).append(marker_path)
+                    elif call in closed_set:
+                        markers_by_call.setdefault(call, []).append(marker_path)
+                    else:
+                        stale_markers.append(marker_path)
                     continue
                 if key not in synthesized:
                     synthesized.add(key)
@@ -1282,7 +1320,7 @@ def turn_end(state_dir: Path, *, host: str, session: str) -> int:
                         "id": jid, "pre_seq": 0, "post_seq": exp_seq,
                         "expired": True, "end_reason": "turn-ended",
                     }
-                markers_to_unlink.append(marker_path)
+                markers_by_call.setdefault(call, []).append(marker_path)
             if lines:
                 fd = os.open(
                     path,
@@ -1296,42 +1334,59 @@ def turn_end(state_dir: Path, *, host: str, session: str) -> int:
                     _write_all(fd, payload.encode("utf-8"))
                 finally:
                     os.close(fd)
+    marker_dir = io_root / "open" / _safe_component(host) / _safe_component(session)
+    marker_dir_safe = _io_dir_chain_safe(io_root, marker_dir)
+    obs_path = observations_path(state_dir, host, session)
+    completed = 0
     for call in closed:
+        obs_ok = True
         snap = snapshot_path(state_dir, host, session, call)
         if _io_dir_chain_safe(io_root, snap.parent) and snap.exists() and not snap.is_symlink():
-            record = {
-                "kind": "observation",
-                "version": OBSERVATION_VERSION,
-                "observation_id": f"{host}:{call}",
-                "host": host,
-                "host_session_id": session,
-                "status": "unavailable",
-                "reason": "call-unresolved",
-                "detail": "the turn ended without a Post for this call "
-                          "(denied, interrupted, or the hook did not run)",
-                "observed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                "changes": None,
-                "journal": bounds.get(call),
-                # The checkout this gap belongs to, from the call's own Pre
-                # snapshot, so it never clouds another worktree's verdicts.
-                "repo_root": _snapshot_root(snap),
-            }
-            with contextlib.suppress(OSError):
-                append_line(observations_path(state_dir, host, session), record,
-                            io_root=io_root)
+            observation_id = f"{host}:{call}"
+            try:
+                if not _observation_exists(obs_path, io_root, observation_id):
+                    record = {
+                        "kind": "observation",
+                        "version": OBSERVATION_VERSION,
+                        "observation_id": observation_id,
+                        "host": host,
+                        "host_session_id": session,
+                        "status": "unavailable",
+                        "reason": "call-unresolved",
+                        "detail": "the turn ended without a Post for this call "
+                                  "(denied, interrupted, or the hook did not run)",
+                        "observed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                        "changes": None,
+                        "journal": bounds.get(call),
+                        # The checkout this gap belongs to, from the call's own Pre
+                        # snapshot, so it never clouds another worktree's verdicts.
+                        "repo_root": _snapshot_root(snap),
+                    }
+                    append_line(obs_path, record, io_root=io_root)
                 # A small stand-in replaces the snapshot, so the session's
                 # next manifest still lists the call as unresolved (and then
                 # claims it) instead of the gap disappearing here.
                 _write_unresolved_stand_in(snap, {"call": call, "reason": "turn-ended"})
                 os.unlink(snap)
+            except OSError:
+                obs_ok = False
+        if not obs_ok:
+            # Keep the open marker and snapshot intact so the next turn_end
+            # retry completes observation publication without losing the gap.
+            continue
+        completed += 1
+        if marker_dir_safe:
+            for marker_path in markers_by_call.get(call, ()):
+                with contextlib.suppress(OSError):
+                    if stat.S_ISREG(os.lstat(marker_path).st_mode):
+                        os.unlink(marker_path)
         clear_open_marker(state_dir, host, session, call)
-    marker_dir = io_root / "open" / _safe_component(host) / _safe_component(session)
-    if markers_to_unlink and _io_dir_chain_safe(io_root, marker_dir):
-        for marker_path in markers_to_unlink:
+    if stale_markers and marker_dir_safe:
+        for marker_path in stale_markers:
             with contextlib.suppress(OSError):
                 if stat.S_ISREG(os.lstat(marker_path).st_mode):
                     os.unlink(marker_path)
-    return len(closed)
+    return completed
 
 
 # --------------------------------------------------------------------------

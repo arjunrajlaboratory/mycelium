@@ -983,3 +983,92 @@ def test_turn_end_respects_max_turn_end_markers_bound(
     assert len(remaining) == 2
     assert io.turn_end(state, host="claude", session="s1") == 2
     assert list((state / "io" / "open" / "claude" / "s1").iterdir()) == []
+
+
+def test_turn_end_retains_marker_on_observation_lock_timeout_and_deduplicates_on_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 2 P2 #5:
+    (a) When observation publication fails (e.g. observation store lock held), turn_end must
+        retain the call's open marker and .snap so a retry completes publication.
+    (b) When a crash occurs after observation append and before .snap / marker unlink, retry
+        must NOT append a duplicate observation and must clean up .snap and marker."""
+    root, state = _repo(tmp_path), _state(tmp_path)
+    (state / "io").mkdir()
+    monkeypatch.setattr(io, "LOCK_WAIT_SECONDS", 0.05)
+    with open(f"{io.journal_path(state)}.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _pre(state, root, "A", session="s1")
+    marker = io._open_marker_path(state, "claude", "s1", "A")
+    snap = io.snapshot_path(state, "claude", "s1", "A")
+    obs_path = io.observations_path(state, "claude", "s1")
+    obs_path.parent.mkdir(parents=True, exist_ok=True)
+    # (a) Hold observation store lock -> publication fails -> marker and .snap MUST survive.
+    with open(f"{obs_path}.lock", "a") as obs_lock:
+        fcntl.flock(obs_lock, fcntl.LOCK_EX)
+        assert io.turn_end(state, host="claude", session="s1") == 0
+    assert marker.is_file(), "open marker deleted despite observation publication failure"
+    assert snap.is_file()
+    assert not obs_path.exists() or io._read_lines(obs_path) == []
+
+    # Retry after lock release publishes observation cleanly without duplicating journal lines.
+    before_journal = len(io._journal_records(io.journal_path(state)))
+    assert io.turn_end(state, host="claude", session="s1") == 1
+    assert len(io._journal_records(io.journal_path(state))) == before_journal
+    assert not marker.exists() and not snap.exists()
+    obs_lines = io._read_lines(obs_path)
+    assert len(obs_lines) == 1 and obs_lines[0]["observation_id"] == "claude:A"
+
+    # (b) Simulate crash immediately after observation append for call B (obs exists, .snap + marker still on disk).
+    with open(f"{io.journal_path(state)}.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _pre(state, root, "B", session="s1")
+    marker_b = io._open_marker_path(state, "claude", "s1", "B")
+    snap_b = io.snapshot_path(state, "claude", "s1", "B")
+    io.append_line(
+        obs_path,
+        {
+            "kind": "observation", "version": io.OBSERVATION_VERSION,
+            "observation_id": "claude:B", "host": "claude", "host_session_id": "s1",
+            "status": "unavailable", "reason": "call-unresolved", "changes": None,
+        },
+        io_root=state / "io",
+    )
+    assert io.turn_end(state, host="claude", session="s1") == 1
+    assert not marker_b.exists() and not snap_b.exists()
+    b_obs = [r for r in io._read_lines(obs_path) if r.get("observation_id") == "claude:B"]
+    assert len(b_obs) == 1, b_obs
+
+
+def test_eligible_open_markers_streams_scandir_without_materializing_full_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 2 P3 #6: _eligible_open_markers must stream os.scandir and stop once limit is
+    reached instead of sorting/materializing every entry in the directory."""
+    state = _state(tmp_path)
+    for idx in range(1, 10):
+        io.write_open_marker(state, "claude", "s1", f"C{idx}", tool="Bash", background=False)
+    real_scandir = os.scandir
+    yielded = 0
+
+    class CountingScandir:
+        def __init__(self, path):
+            self._inner = real_scandir(path)
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._inner.__exit__(*args)
+
+        def __iter__(self):
+            nonlocal yielded
+            for item in self._inner:
+                yielded += 1
+                yield item
+
+    monkeypatch.setattr(io.os, "scandir", CountingScandir)
+    found = io._eligible_open_markers(state / "io", "claude", "s1", limit=2)
+    assert len(found) == 2
+    assert yielded <= 3, f"expected streaming stop near limit=2, consumed {yielded} entries"
