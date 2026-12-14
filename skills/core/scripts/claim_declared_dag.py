@@ -42,6 +42,8 @@ from typing import Any
 import export_declared_steps as eds
 import io_observer
 
+_DEFAULT_CANONICAL_SPELLING = io_observer.canonical_spelling
+
 DECLARED_SCHEMA = "mycelium.declared_steps.v1"
 WORKFLOW_TOOLS_DECLARED = frozenset({"snakemake", "dvc"})
 WORKFLOW_TOOLS_VALID = frozenset({"snakemake", "dvc", "none"})
@@ -206,11 +208,60 @@ def _canonical_spelling_through_symlink(root_real: str, rel_posix: str) -> str:
     return "/".join(out) if out else rel_posix
 
 
+def _canonical_spelling_cached(
+    root_real: str,
+    rel: str,
+    dir_cache: dict[str, tuple[set[str], dict[str, list[str]]] | None],
+) -> str | None:
+    """Cached equivalent of ``io_observer.canonical_spelling`` listing each directory at most once."""
+    if io_observer.canonical_spelling is not _DEFAULT_CANONICAL_SPELLING:
+        return io_observer.canonical_spelling(root_real, rel)
+    import unicodedata
+
+    def fold(name: str) -> str:
+        return unicodedata.normalize("NFC", name).casefold()
+
+    parts = rel.split("/")
+    current = root_real
+    out: list[str] = []
+    for index, part in enumerate(parts):
+        candidate = os.path.join(current, part)
+        if not os.path.lexists(candidate):
+            out.extend(parts[index:])
+            break
+        if current not in dir_cache:
+            try:
+                names = os.listdir(current)
+            except OSError:
+                dir_cache[current] = None
+            else:
+                exact = set(names)
+                by_fold: dict[str, list[str]] = defaultdict(list)
+                for n in names:
+                    by_fold[fold(n)].append(n)
+                dir_cache[current] = (exact, dict(by_fold))
+        cached = dir_cache[current]
+        if cached is None:
+            return None
+        exact, by_fold = cached
+        if part in exact:
+            chosen = part
+        else:
+            matches = by_fold.get(fold(part), ())
+            if len(matches) != 1:
+                return None
+            chosen = matches[0]
+        out.append(chosen)
+        current = os.path.join(current, chosen)
+    return "/".join(out)
+
+
 def _canonical_repo_rel(
     raw: Any,
     repo_root_real: str | None,
     *,
     allow_linked_lexical: bool = False,
+    dir_cache: dict[str, tuple[set[str], dict[str, list[str]]] | None] | None = None,
 ) -> str | None:
     """Normalize ``raw`` using the filesystem's canonical spelling when contained & non-linked.
 
@@ -228,7 +279,11 @@ def _canonical_repo_rel(
                 return None
             spelled_link = _canonical_spelling_through_symlink(repo_root_real, norm)
             return _normalize_repo_rel_posix(spelled_link) or norm
-        spelled = io_observer.canonical_spelling(repo_root_real, norm)
+        spelled = (
+            _canonical_spelling_cached(repo_root_real, norm, dir_cache)
+            if dir_cache is not None
+            else io_observer.canonical_spelling(repo_root_real, norm)
+        )
         if isinstance(spelled, str) and spelled:
             norm_spelled = _normalize_repo_rel_posix(spelled)
             if norm_spelled is not None:
@@ -494,6 +549,12 @@ class DeclaredStepGraph:
     steps_by_workflow_file: dict[str, list[str]] = field(default_factory=dict)
     canonical_to_display: dict[str, str] = field(default_factory=dict)
     gaps: list[dict[str, Any]] = field(default_factory=list)
+    _dir_cache: dict[str, tuple[set[str], dict[str, list[str]]] | None] = field(
+        default_factory=dict, repr=False, compare=False
+    )
+    _canon_cache: dict[str, str | None] = field(
+        default_factory=dict, repr=False, compare=False
+    )
 
     @property
     def has_steps(self) -> bool:
@@ -504,7 +565,15 @@ class DeclaredStepGraph:
         return bool(self.gaps)
 
     def canonical(self, raw_path: Any) -> str | None:
-        return _canonical_repo_rel(raw_path, self.root_real)
+        if not isinstance(raw_path, str):
+            return None
+        if raw_path in self._canon_cache:
+            return self._canon_cache[raw_path]
+        res = _canonical_repo_rel(raw_path, self.root_real, dir_cache=self._dir_cache)
+        self._canon_cache[raw_path] = res
+        if res is not None:
+            self._canon_cache[res] = res
+        return res
 
     def producers_for_output(self, raw_path: str) -> list[str]:
         """Return declared step IDs producing ``raw_path`` directly (file or dir) or via a parent dir output."""
@@ -597,6 +666,25 @@ def build_declared_step_graph(
     steps_by_workflow_file: dict[str, list[str]] = defaultdict(list)
     canonical_to_display: dict[str, str] = {}
     graph_gaps: list[dict[str, Any]] = list(gaps or ())
+    dir_cache: dict[str, tuple[set[str], dict[str, list[str]]] | None] = {}
+    canon_cache: dict[str, str | None] = {}
+
+    def _canon_build(raw_p: Any, *, allow_linked_lexical: bool = False) -> str | None:
+        if not isinstance(raw_p, str):
+            return None
+        if not allow_linked_lexical and raw_p in canon_cache:
+            return canon_cache[raw_p]
+        res = _canonical_repo_rel(
+            raw_p,
+            root_real,
+            allow_linked_lexical=allow_linked_lexical,
+            dir_cache=dir_cache,
+        )
+        if not allow_linked_lexical:
+            canon_cache[raw_p] = res
+            if res is not None:
+                canon_cache[res] = res
+        return res
 
     def _add_unique(mapping: dict[str, list[str]], key: str, value: str) -> None:
         bucket = mapping[key]
@@ -618,7 +706,7 @@ def build_declared_step_graph(
         raw_wf = step.get("workflow_file")
         if isinstance(raw_wf, str) and raw_wf:
             norm_wf = _normalize_repo_rel_posix(raw_wf)
-            canon_wf = _canonical_repo_rel(raw_wf, root_real)
+            canon_wf = _canon_build(raw_wf)
             if canon_wf is not None:
                 canonical_to_display.setdefault(canon_wf, norm_wf or canon_wf)
                 _add_unique(steps_by_workflow_file, canon_wf, event_id)
@@ -640,7 +728,7 @@ def build_declared_step_graph(
                 # Retain lexical input path even if it later became a symlink on disk (never
                 # calling canonical_spelling or listing outside repo) so forward blast-radius and
                 # flagged-asset propagation never silently drop downstream claims.
-                canon_p = _canonical_repo_rel(raw_p, root_real, allow_linked_lexical=True)
+                canon_p = _canon_build(raw_p, allow_linked_lexical=True)
                 if canon_p is None:
                     continue
                 canonical_to_display.setdefault(canon_p, norm_p or canon_p)
@@ -660,7 +748,7 @@ def build_declared_step_graph(
                     continue
                 raw_p = rec.get("path")
                 norm_p = _normalize_repo_rel_posix(raw_p)
-                canon_p = _canonical_repo_rel(raw_p, root_real)
+                canon_p = _canon_build(raw_p)
                 if canon_p is None:
                     continue
                 canonical_to_display.setdefault(canon_p, norm_p or canon_p)
@@ -680,7 +768,7 @@ def build_declared_step_graph(
                                 continue
                             m_raw_p = member.get("path")
                             m_norm_p = _normalize_repo_rel_posix(m_raw_p)
-                            m_canon_p = _canonical_repo_rel(m_raw_p, root_real)
+                            m_canon_p = _canon_build(m_raw_p)
                             if m_canon_p is None or not m_canon_p.startswith(dir_prefix):
                                 continue
                             canonical_to_display.setdefault(m_canon_p, m_norm_p or m_canon_p)
@@ -702,6 +790,8 @@ def build_declared_step_graph(
         steps_by_workflow_file={k: sorted(v) for k, v in steps_by_workflow_file.items()},
         canonical_to_display=canonical_to_display,
         gaps=graph_gaps,
+        _dir_cache=dir_cache,
+        _canon_cache=canon_cache,
     )
 
 
