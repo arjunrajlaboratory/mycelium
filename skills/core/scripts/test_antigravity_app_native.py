@@ -521,6 +521,56 @@ def test_unposted_command_states_enforces_expected_calls(home):
         db.close()
 
 
+def test_unposted_command_states_reports_observed_calls(home):
+    """P1 #1 unit: unposted_command_states reports every validated built-in run_command call_id
+    via observed_calls (RUNNING, WAITING, CANCELED, DONE, timed_out, unknown_exit) without
+    reporting a replacement call_id that disagrees with expected_calls."""
+    home, repo = home
+    db = Store(home)
+    try:
+        db.put(5, command_payload(str(repo), step=5, call_id="call-run-5", status=2,
+                                  completed=False, typed=False, block=False))
+        db.put(6, command_payload(str(repo), step=6, call_id="call-wait-6", status=9,
+                                  completed=False, typed=False, block=False))
+        db.put(7, command_payload(str(repo), step=7, call_id="call-to-7", timed_out=True))
+        db.put(8, command_payload(str(repo), step=8, call_id="call-unk-8", unknown=True))
+        db.put(9, command_payload(str(repo), step=9, call_id="call-done-9"))
+        db.put(10, command_payload(str(repo), step=10, call_id="call-repl-10"))
+        observed = {}
+        found, active = store.unposted_command_states(
+            CID,
+            [5, 6, 7, 8, 9, 10],
+            expected_calls={10: "call-orig-10"},
+            observed_calls=observed,
+        )
+        assert active == {5, 6, 7, 8, 10}
+        assert set(found) == {6}
+        assert observed == {
+            5: "call-run-5",
+            6: "call-wait-6",
+            7: "call-to-7",
+            8: "call-unk-8",
+            9: "call-done-9",
+        }
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("flag", [{"timed_out": True}, {"unknown": True}], ids=["timed-out", "unknown-exit"])
+def test_command_unverified_preserves_validated_call_id(home, flag):
+    """P1 #2 unit: when command() rejects a decoded run_command row (timed_out / unknown_exit),
+    the raised Unverified carries the validated call_id so hooks can still preserve it."""
+    home, repo = home
+    db = Store(home)
+    try:
+        db.put(5, command_payload(str(repo), step=5, call_id="call-orig-5", **flag))
+        with pytest.raises(store.Unverified) as excinfo:
+            store.command(CID, 5, COMMAND)
+        assert excinfo.value.call_id == "call-orig-5"
+    finally:
+        db.close()
+
+
 # ---- Rejected evidence stays unresolved, never reaches lineage -----------------------------------
 
 def assert_unresolved(repo, calls, step="5"):

@@ -686,6 +686,161 @@ def test_app_unjournaled_marker_turn_end_still_overlaps_concurrent_conversation(
         db2.close()
 
 
+@pytest.mark.parametrize("initial_status", [2, 9], ids=["running", "waiting"])
+def test_app_blocked_stop_persists_unposted_call_id_against_later_replacement(
+    app_project, initial_status
+):
+    """P1 #1: an unposted step 5 observed at Stop #1 (which blocks on another pending step 6)
+    must persist its validated call_id into app_command_calls before Stop #1 returns, so if
+    step 5's row is replaced by DONE under another call_id before Stop #2, Stop #2 still keeps
+    step 5's observer interval open."""
+    from test_antigravity_app_native import command_payload
+    home, repo, payload, db, session = app_project
+    # Step 5: PreToolUse only (no PostToolUse), native row RUNNING or WAITING with call-orig-5.
+    cmd5 = app_command_call(5)
+    result, elapsed = run_wrapper(json.dumps(dict(payload, **cmd5)), host=ag.APP_HOST, env={"HOME": str(home)})
+    assert (result.stdout, result.returncode) == (ALLOW, 0) and elapsed < HARD_BOUND
+    db.put(5, command_payload(str(repo), step=5, command="python3 analysis.py",
+                              call_id="call-orig-5", status=initial_status,
+                              completed=False, typed=False, block=False))
+    # Step 6: pending RUNNING command that makes Stop #1 block.
+    cmd6 = app_command_call(6, command="echo wait")
+    run_wrapper(json.dumps(dict(payload, **cmd6)), host=ag.APP_HOST, env={"HOME": str(home)})
+    db.put(6, command_payload(str(repo), step=6, command="echo wait",
+                              call_id="call-step-6", status=2,
+                              completed=False, typed=False, block=False))
+    ag.dispatch("PostToolUse", dict(payload, error="", **cmd6), host=ag.APP_HOST)
+    # Stop #1 blocks on step 6, and must persist step 5's call-orig-5.
+    blocked = app_stop(payload)
+    assert blocked.get("decision") == "continue"
+    assert app_turn(repo).get("app_command_calls", {}).get("5") == "call-orig-5"
+    # Step 6 finishes normally; step 5 is replaced by DONE under call-replacement-5.
+    db.put(6, command_payload(str(repo), step=6, command="echo wait", call_id="call-step-6"))
+    db.put(5, command_payload(str(repo), step=5, command="python3 analysis.py",
+                              call_id="call-replacement-5", status=3))
+    stop2 = ag.dispatch("Stop", dict(payload, fullyIdle=True, terminationReason="NO_TOOL_CALL",
+                                     error="", executionNum=1), host=ag.APP_HOST)
+    assert "still running" not in json.dumps(stop2)
+    assert "turn-ended" not in (repo / ".mycelium/io/calls.ndjson").read_text()
+    _assert_turn1_overlap_prevents_sole(home, repo, payload, db, expected_call=5)
+
+
+def test_app_replayed_post_after_early_unresolved_persists_call_id_against_replacement(app_project):
+    """P1 #2a: Post arrives before SQLite commits step 5 (marking it unresolved), then a
+    replayed Post sees RUNNING call-orig-5. Even though step 5 stays unresolved, its call_id
+    must be recorded so a replacement DONE row cannot close step 5's interval at Stop."""
+    from test_antigravity_app_native import command_payload
+    home, repo, payload, db, session = app_project
+    cmd = app_command_call(5)
+    run_wrapper(json.dumps(dict(payload, **cmd)), host=ag.APP_HOST, env={"HOME": str(home)})
+    # First Post before row exists -> unresolved without call_id.
+    ag.dispatch("PostToolUse", dict(payload, error="", **cmd), host=ag.APP_HOST)
+    assert "5" in app_turn(repo)["unresolved_commands"]
+    # SQLite commits RUNNING call-orig-5, and Post is replayed.
+    db.put(5, command_payload(str(repo), step=5, command="python3 analysis.py",
+                              call_id="call-orig-5", status=2,
+                              completed=False, typed=False, block=False))
+    ag.dispatch("PostToolUse", dict(payload, error="", **cmd), host=ag.APP_HOST)
+    assert app_turn(repo).get("app_command_calls", {}).get("5") == "call-orig-5"
+    # Row is replaced by DONE call-replacement-5 before Stop.
+    db.put(5, command_payload(str(repo), step=5, command="python3 analysis.py",
+                              call_id="call-replacement-5", status=3))
+    app_stop(payload)
+    assert "turn-ended" not in (repo / ".mycelium/io/calls.ndjson").read_text()
+    _assert_turn1_overlap_prevents_sole(home, repo, payload, db, expected_call=5)
+
+
+@pytest.mark.parametrize("flag", [{"timed_out": True}, {"unknown": True}], ids=["timed-out", "unknown-exit"])
+def test_app_timed_out_post_persists_call_id_against_replacement(app_project, flag):
+    """P1 #2b: Post decodes a timed_out/unknown_exit row (Unverified for execution provenance)
+    and must still preserve its validated call_id against a later replacement DONE row."""
+    from test_antigravity_app_native import command_payload
+    home, repo, payload, db, session = app_project
+    cmd = app_command_call(5)
+    run_wrapper(json.dumps(dict(payload, **cmd)), host=ag.APP_HOST, env={"HOME": str(home)})
+    db.put(5, command_payload(str(repo), step=5, command="python3 analysis.py",
+                              call_id="call-orig-5", **flag))
+    ag.dispatch("PostToolUse", dict(payload, error="", **cmd), host=ag.APP_HOST)
+    assert "5" in app_turn(repo)["unresolved_commands"]
+    assert app_turn(repo).get("app_command_calls", {}).get("5") == "call-orig-5"
+    # Replacement row is a clean DONE under call-replacement-5.
+    db.put(5, command_payload(str(repo), step=5, command="python3 analysis.py",
+                              call_id="call-replacement-5", status=3))
+    app_stop(payload)
+    assert "turn-ended" not in (repo / ".mycelium/io/calls.ndjson").read_text()
+    _assert_turn1_overlap_prevents_sole(home, repo, payload, db, expected_call=5)
+
+
+def test_app_multi_root_stop_shares_original_call_id_across_roots(project, tmp_path):
+    """P1 #3a: when Pre opens step 5 in two mounted roots and only root 1 recorded call-orig-5,
+    a replacement DONE call-replacement-5 at Stop must keep step 5's observer interval open in
+    BOTH roots."""
+    from test_antigravity_app import CID as APP_CID
+    from test_antigravity_app_native import Store, command_payload
+    home, repo = project
+    second = tmp_path / "second"
+    second.mkdir()
+    subprocess.run(["git", "init", "-q", str(second)], check=True)
+    (second / ".living").mkdir()
+    transcript, payload = native(home, repo, parts=APP_ROOT, cid=APP_CID)
+    payload["workspacePaths"] = [str(repo), str(second)]
+    ag.dispatch("PreInvocation", payload, host=ag.APP_HOST)
+    db = Store(home)
+    try:
+        cmd = app_command_call(5)
+        ag.pre_tool_use(dict(payload, **cmd), ag.APP_HOST)
+        # Simulate RUNNING call-orig-5 Post reaching only root 1 (repo), not root 2 (second).
+        db.put(5, command_payload(str(repo), step=5, command="python3 analysis.py",
+                                  call_id="call-orig-5", status=2,
+                                  completed=False, typed=False, block=False))
+        single_root_payload = dict(payload, workspacePaths=[str(repo)])
+        ag.dispatch("PostToolUse", dict(single_root_payload, error="", **cmd), host=ag.APP_HOST)
+        # Replacement DONE call-replacement-5 lands before multi-root Stop.
+        db.put(5, command_payload(str(repo), step=5, command="python3 analysis.py",
+                                  call_id="call-replacement-5", status=3))
+        append(transcript, step_index=5, source="MODEL", type="GENERIC", status="DONE")
+        ag.dispatch("Stop", _stop(payload), host=ag.APP_HOST)
+    finally:
+        db.close()
+    assert "turn-ended" not in (repo / ".mycelium/io/calls.ndjson").read_text()
+    assert "turn-ended" not in (second / ".mycelium/io/calls.ndjson").read_text()
+
+
+def test_app_multi_root_stop_conflicting_call_ids_fails_closed_in_both_roots(project, tmp_path):
+    """P1 #3b: if two mounted roots recorded conflicting call_ids for the same step, Stop
+    must fail closed and keep the observer interval open in BOTH roots even when the store row
+    matches one root's call_id."""
+    from test_antigravity_app import CID as APP_CID
+    from test_antigravity_app_native import Store, command_payload
+    home, repo = project
+    second = tmp_path / "second"
+    second.mkdir()
+    subprocess.run(["git", "init", "-q", str(second)], check=True)
+    (second / ".living").mkdir()
+    transcript, payload = native(home, repo, parts=APP_ROOT, cid=APP_CID)
+    payload["workspacePaths"] = [str(repo), str(second)]
+    ag.dispatch("PreInvocation", payload, host=ag.APP_HOST)
+    db = Store(home)
+    try:
+        cmd = app_command_call(5)
+        ag.pre_tool_use(dict(payload, **cmd), ag.APP_HOST)
+        # Seed conflicting call_ids in the two roots' native-state.json files.
+        for r, cid_val in ((repo, "call-root-1"), (second, "call-root-2")):
+            sp = r / ".mycelium" / ag.APP_HOST / APP_CID / "native-state.json"
+            st = json.loads(sp.read_text())
+            st["turns"]["0"].setdefault("app_command_calls", {})["5"] = cid_val
+            sp.write_text(json.dumps(st))
+        # Store row is DONE matching root 1 only.
+        db.put(5, command_payload(str(repo), step=5, command="python3 analysis.py",
+                                  call_id="call-root-1", status=3))
+        append(transcript, step_index=5, source="MODEL", type="GENERIC", status="DONE")
+        ag.dispatch("Stop", _stop(payload), host=ag.APP_HOST)
+    finally:
+        db.close()
+    assert "turn-ended" not in (repo / ".mycelium/io/calls.ndjson").read_text()
+    assert "turn-ended" not in (second / ".mycelium/io/calls.ndjson").read_text()
+
+
 def test_app_bypass_sandbox_command_with_pre_and_no_post_keeps_hosts_reason(app_project):
     from test_antigravity_app_native import command_payload
     home, repo, payload, db, session = app_project

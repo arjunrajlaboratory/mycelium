@@ -856,3 +856,130 @@ def test_turn_end_preserves_marker_for_call_promoted_to_background_at_launch(
     assert marker.is_file()
     assert io.turn_end(state, host="claude", session="s1") == 0
     assert marker.is_file()
+
+
+def test_turn_end_write_only_journal_raises_and_retains_fallback_marker(
+    tmp_path: Path,
+) -> None:
+    """P2 #4a: an unreadable/write-only existing journal must fail closed (raise OSError)
+    instead of treating the journal as empty, resetting seq/jid, and deleting the marker."""
+    root, state = _repo(tmp_path), _state(tmp_path)
+    _pre(state, root, "B", session="s2")
+    io.write_open_marker(state, "claude", "s1", "A", tool="Bash", background=False)
+    marker = io._open_marker_path(state, "claude", "s1", "A")
+    journal = io.journal_path(state)
+    before_bytes = journal.read_bytes()
+    os.chmod(journal, 0o200)
+    try:
+        if os.access(journal, os.R_OK):
+            pytest.skip("root can still read mode 0200 files")
+        with pytest.raises(OSError):
+            io.turn_end(state, host="claude", session="s1")
+    finally:
+        os.chmod(journal, 0o644)
+    assert marker.is_file()
+    assert journal.read_bytes() == before_bytes
+
+
+def test_turn_end_prepends_newline_after_torn_journal_line(
+    tmp_path: Path,
+) -> None:
+    """P2 #4b: if a prior append left a torn trailing line without '\\n', turn_end must
+    prepend '\\n' so its synthetic pre + expire records land on clean lines and preserve overlap."""
+    root, state = _repo(tmp_path), _state(tmp_path)
+    _pre(state, root, "B", session="s2")
+    journal = io.journal_path(state)
+    with open(journal, "ab") as handle:
+        handle.write(b'{"seq": 99, "ev": "pre"')  # torn line without trailing newline
+    io.write_open_marker(state, "claude", "s1", "A", tool="Bash", background=False)
+    marker = io._open_marker_path(state, "claude", "s1", "A")
+    assert io.turn_end(state, host="claude", session="s1") == 1
+    assert not marker.exists()
+    records = io._journal_records(journal)
+    a_recs = [r for r in records if r.get("call") == "A"]
+    assert [r["ev"] for r in a_recs] == ["pre", "expire"], a_recs
+    assert a_recs[0].get("start_unknown") is True
+    (root / "out.csv").write_text("from A")
+    b = _post(state, root, "B", session="s2")
+    assert b is not None and b["status"] == "overlap"
+    assert any(o["call"] == "A" for o in b["overlapping"]), b["overlapping"]
+
+
+def test_turn_end_retry_after_crash_post_journal_append_publishes_unresolved_observation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2 #5: if a crash happens after turn_end appends synthetic pre+expire(turn-ended) to
+    calls.ndjson and before unlinking the marker / writing the unresolved observation, a retry
+    must still publish unavailable: call-unresolved for the surviving .snap without duplicating
+    journal lines."""
+    root, state = _repo(tmp_path), _state(tmp_path)
+    (state / "io").mkdir()
+    monkeypatch.setattr(io, "LOCK_WAIT_SECONDS", 0.05)
+    with open(f"{io.journal_path(state)}.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _pre(state, root, "A", session="s1")  # leaves marker + A.snap, no journal record
+    marker = io._open_marker_path(state, "claude", "s1", "A")
+    snap = io.snapshot_path(state, "claude", "s1", "A")
+    assert marker.is_file() and snap.is_file()
+    # Simulate crash immediately after turn_end appended the synthetic pair to calls.ndjson.
+    jid = "a" * 32
+    journal = io.journal_path(state)
+    journal.write_text(
+        json.dumps({"seq": 1, "ev": "pre", "call": "A", "host": "claude", "session": "s1",
+                    "agent": None, "tool": "Bash", "background": False, "wall_ns": 1,
+                    "start_unknown": True, "jid": jid}, sort_keys=True) + "\n"
+        + json.dumps({"seq": 2, "ev": "expire", "call": "A", "host": "claude", "session": "s1",
+                      "wall_ns": 1, "reason": "turn-ended", "jid": jid}, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    before_lines = len(io._journal_records(journal))
+    assert io.turn_end(state, host="claude", session="s1") == 1
+    assert not marker.exists() and not snap.exists()
+    assert len(io._journal_records(journal)) == before_lines  # no duplicate journal lines
+    obs = io._read_lines(io.observations_path(state, "claude", "s1"))
+    assert len(obs) == 1
+    assert obs[0]["reason"] == "call-unresolved"
+    assert obs[0]["journal"] == {
+        "id": jid, "pre_seq": 0, "post_seq": 2, "expired": True, "end_reason": "turn-ended",
+    }
+    # Second retry is a clean no-op with no duplicate observation.
+    assert io.turn_end(state, host="claude", session="s1") == 0
+    assert len(io._read_lines(io.observations_path(state, "claude", "s1"))) == 1
+
+
+def test_turn_end_leaves_empty_and_malformed_markers_untouched(tmp_path: Path) -> None:
+    """P2 #6: empty, truncated, or schema-invalid open markers must not be treated as confirmed
+    foreground calls or unlinked by turn_end."""
+    state = _state(tmp_path)
+    marker_dir = state / "io" / "open" / "claude" / "s1"
+    marker_dir.mkdir(parents=True)
+    cases = {
+        "empty-file": "",
+        "empty-object": "{}",
+        "partial-json": '{"call": "c1", "background":',
+        "missing-agent": '{"call": "c2", "background": false}',
+        "non-bool-bg": '{"call": "c3", "background": 0, "agent": null}',
+        "empty-call": '{"call": "", "background": false, "agent": null}',
+    }
+    for name, body in cases.items():
+        (marker_dir / name).write_text(body, encoding="utf-8")
+    assert io.turn_end(state, host="claude", session="s1") == 0
+    assert not io.journal_path(state).exists()
+    for name in cases:
+        assert (marker_dir / name).is_file(), name
+
+
+def test_turn_end_respects_max_turn_end_markers_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P3 #7: fallback marker processing under the journal lock is bounded per turn_end call,
+    leaving excess markers intact on disk for subsequent recovery."""
+    state = _state(tmp_path)
+    for idx in range(1, 6):
+        io.write_open_marker(state, "claude", "s1", f"A{idx}", tool="Bash", background=False)
+    monkeypatch.setattr(io, "MAX_TURN_END_MARKERS", 3)
+    assert io.turn_end(state, host="claude", session="s1") == 3
+    remaining = sorted(p.name for p in (state / "io" / "open" / "claude" / "s1").iterdir())
+    assert len(remaining) == 2
+    assert io.turn_end(state, host="claude", session="s1") == 2
+    assert list((state / "io" / "open" / "claude" / "s1").iterdir()) == []

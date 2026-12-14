@@ -605,6 +605,9 @@ def observations_path(state_dir: Path, host: str, session: str) -> Path:
 # turn, where no foreground call can still be running (`turn_end`).
 OPEN_INTERVAL_MAX_SECONDS = 24 * 3600
 JOURNAL_COMPACT_LINES = 4_000
+# Cap per-call fallback marker work under the shared journal lock so a flood
+# of stale markers cannot stall concurrent PreToolUse hooks past their 0.5s budget.
+MAX_TURN_END_MARKERS = 500
 
 
 # Expiry reasons that prove the call has actually finished (not an age timeout).
@@ -1081,11 +1084,48 @@ def _is_contained_codex_transcript(transcript: Any) -> bool:
         cur = parent
 
 
+def _read_journal_strict(path: Path) -> tuple[list[dict[str, Any]], bool]:
+    """Read an existing journal strictly without swallowing read errors.
+
+    Returns ``(records, needs_leading_newline)``. A missing journal returns
+    ``([], False)``. Any existing symlinked, non-regular, or unreadable journal
+    raises ``OSError`` so ``turn_end`` fails closed instead of treating it as
+    empty and deleting fallback markers.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return [], False
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("journal is not a regular file")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw = handle.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    records = []
+    for line in raw.splitlines():
+        try:
+            value = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(value, dict) and isinstance(value.get("seq"), int):
+            records.append(value)
+    needs_newline = bool(raw) and not raw.endswith(b"\n")
+    return records, needs_newline
+
+
 def _eligible_open_markers(
-    io_root: Path, host: str, session: str
+    io_root: Path, host: str, session: str, *, limit: int | None = None
 ) -> list[tuple[str, str, dict[str, Any]]]:
-    """Return ``(marker_path, call, data)`` for non-background, non-agent regular
-    markers under ``io/open/<safe(host)>/<safe(session)>/``."""
+    """Return ``(marker_path, call, data)`` for schema-valid main-agent foreground
+    regular markers under ``io/open/<safe(host)>/<safe(session)>/``.
+
+    Empty, truncated, or schema-invalid markers are skipped untouched so a
+    crashed background or subagent marker is never mistaken for foreground work.
+    """
     marker_dir = io_root / "open" / _safe_component(host) / _safe_component(session)
     if not _io_dir_chain_safe(io_root, marker_dir):
         return []
@@ -1094,14 +1134,28 @@ def _eligible_open_markers(
     except OSError:
         return []
     found: list[tuple[str, str, dict[str, Any]]] = []
-    for marker in entries:
+    max_scan = max(limit * 4, MAX_TURN_END_MARKERS * 4) if limit is not None else None
+    for scanned, marker in enumerate(entries):
+        if limit is not None and len(found) >= limit:
+            break
+        if max_scan is not None and scanned >= max_scan:
+            break
         try:
             if not marker.is_file(follow_symlinks=False):
                 continue
         except OSError:
             continue
         data = _read_marker(marker.path)
-        if data is None or data.get("background") or data.get("agent"):
+        if not isinstance(data, dict):
+            continue
+        raw_call = data.get("call")
+        if not isinstance(raw_call, str) or not raw_call:
+            continue
+        if type(data.get("background")) is not bool:
+            continue
+        if "agent" not in data or (data["agent"] is not None and not isinstance(data["agent"], str)):
+            continue
+        if data["background"] is not False or data["agent"] is not None:
             continue
         raw_host = data.get("host")
         if isinstance(raw_host, str) and raw_host and raw_host != host:
@@ -1109,9 +1163,7 @@ def _eligible_open_markers(
         raw_session = data.get("session")
         if isinstance(raw_session, str) and raw_session and raw_session != session:
             continue
-        raw_call = data.get("call")
-        call = raw_call if isinstance(raw_call, str) and raw_call else marker.name
-        found.append((marker.path, call, data))
+        found.append((marker.path, raw_call, data))
     return found
 
 
@@ -1132,16 +1184,17 @@ def turn_end(state_dir: Path, *, host: str, session: str) -> int:
     path = journal_path(state_dir)
     io_root = state_dir / "io"
     closed: list[str] = []
+    closed_set: set[str] = set()
     # The journal bound of each call closed here: a confirmed turn end, so
     # a later call's writes are provably after whatever this one hid.
     bounds: dict[str, dict[str, Any]] = {}
     markers_to_unlink: list[str] = []
     has_journal = os.path.lexists(path)
-    pre_markers = [] if has_journal else _eligible_open_markers(io_root, host, session)
+    pre_markers = [] if has_journal else _eligible_open_markers(io_root, host, session, limit=1)
     if has_journal or pre_markers:
         _check_dir(io_root, path.parent)
         with _locked(path):
-            records = _journal_records(path)
+            records, needs_newline = _read_journal_strict(path)
             seq = max((r["seq"] for r in records), default=0)
             jid = next((r["jid"] for r in reversed(records) if isinstance(r.get("jid"), str)),
                        None)
@@ -1162,7 +1215,9 @@ def turn_end(state_dir: Path, *, host: str, session: str) -> int:
                               "wall_ns": now_ns, "reason": "turn-ended",
                               "jid": jid}
                     lines.append(json.dumps(record, sort_keys=True) + "\n")
-                    closed.append(interval.call)
+                    if interval.call not in closed_set:
+                        closed_set.add(interval.call)
+                        closed.append(interval.call)
                     bounds[interval.call] = {"id": jid, "pre_seq": interval.pre_seq,
                                              "post_seq": seq, "expired": True,
                                              "end_reason": "turn-ended"}
@@ -1172,7 +1227,9 @@ def turn_end(state_dir: Path, *, host: str, session: str) -> int:
             # a synthetic `start_unknown` interval + `expire(turn-ended)` under
             # the same journal lock before unlinking any fallback marker.
             synthesized: set[str] = set()
-            for marker_path, call, data in _eligible_open_markers(io_root, host, session):
+            for marker_path, call, data in _eligible_open_markers(
+                io_root, host, session, limit=MAX_TURN_END_MARKERS
+            ):
                 key = interval_key(host, session, call)
                 existing = intervals.get(key)
                 if existing is not None:
@@ -1180,6 +1237,19 @@ def turn_end(state_dir: Path, *, host: str, session: str) -> int:
                         # A call promoted to background via `launch` (or owned by
                         # a subagent) keeps its open marker untouched.
                         continue
+                    if existing.expired and existing.end_reason == "turn-ended":
+                        # Crash recovery: a prior turn_end appended the journal
+                        # expiry before crashing prior to unlinking the marker /
+                        # publishing the snapshot's unresolved observation.
+                        if call not in closed_set:
+                            closed_set.add(call)
+                            closed.append(call)
+                        if jid and call not in bounds:
+                            bounds[call] = {
+                                "id": jid, "pre_seq": existing.pre_seq,
+                                "post_seq": existing.post_seq, "expired": True,
+                                "end_reason": "turn-ended",
+                            }
                     markers_to_unlink.append(marker_path)
                     continue
                 if key not in synthesized:
@@ -1205,7 +1275,8 @@ def turn_end(state_dir: Path, *, host: str, session: str) -> int:
                     }
                     lines.append(json.dumps(pre_record, sort_keys=True) + "\n")
                     lines.append(json.dumps(exp_record, sort_keys=True) + "\n")
-                    if call not in closed:
+                    if call not in closed_set:
+                        closed_set.add(call)
                         closed.append(call)
                     bounds[call] = {
                         "id": jid, "pre_seq": 0, "post_seq": exp_seq,
@@ -1221,17 +1292,11 @@ def turn_end(state_dir: Path, *, host: str, session: str) -> int:
                 try:
                     if not stat.S_ISREG(os.fstat(fd).st_mode):
                         raise OSError("journal is not a regular file")
-                    _write_all(fd, "".join(lines).encode("utf-8"))
+                    payload = ("\n" if needs_newline else "") + "".join(lines)
+                    _write_all(fd, payload.encode("utf-8"))
                 finally:
                     os.close(fd)
-    marker_dir = io_root / "open" / _safe_component(host) / _safe_component(session)
-    if markers_to_unlink and _io_dir_chain_safe(io_root, marker_dir):
-        for marker_path in markers_to_unlink:
-            with contextlib.suppress(OSError):
-                if stat.S_ISREG(os.lstat(marker_path).st_mode):
-                    os.unlink(marker_path)
     for call in closed:
-        clear_open_marker(state_dir, host, session, call)
         snap = snapshot_path(state_dir, host, session, call)
         if _io_dir_chain_safe(io_root, snap.parent) and snap.exists() and not snap.is_symlink():
             record = {
@@ -1259,6 +1324,13 @@ def turn_end(state_dir: Path, *, host: str, session: str) -> int:
                 # claims it) instead of the gap disappearing here.
                 _write_unresolved_stand_in(snap, {"call": call, "reason": "turn-ended"})
                 os.unlink(snap)
+        clear_open_marker(state_dir, host, session, call)
+    marker_dir = io_root / "open" / _safe_component(host) / _safe_component(session)
+    if markers_to_unlink and _io_dir_chain_safe(io_root, marker_dir):
+        for marker_path in markers_to_unlink:
+            with contextlib.suppress(OSError):
+                if stat.S_ISREG(os.lstat(marker_path).st_mode):
+                    os.unlink(marker_path)
     return len(closed)
 
 
