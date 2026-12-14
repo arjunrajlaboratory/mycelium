@@ -409,6 +409,18 @@ def test_deeply_nested_json_args_fail_closed_without_recursion_error(home):
         db.close()
 
 
+def test_json_depth_cap_ignores_brackets_inside_strings():
+    """The nesting cap counts only structural brackets, so deep input is refused on every
+    Python (3.14's json.loads no longer raises RecursionError) and quoted brackets pass."""
+    limit = store.MAX_JSON_DEPTH
+    at_limit = "[" * limit + "]" * limit
+    assert store._loads_unique_json(at_limit) is not None
+    with pytest.raises(store.Unverified, match="nested too deeply"):
+        store._loads_unique_json("[" * (limit + 1) + "]" * (limit + 1))
+    quoted = json.dumps({"Target": "[" * 500 + '\\"{' * 50, "Edits": []})
+    assert store._loads_unique_json(quoted)["Edits"] == []
+
+
 def test_duplicate_json_keys_in_store_args_are_rejected(home):
     """P2-2 regression: duplicate JSON keys at any nesting level must be rejected rather than
     silently keeping the last value."""

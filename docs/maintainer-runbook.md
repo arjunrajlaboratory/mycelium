@@ -22,6 +22,15 @@ something new and durable, add it here in the same PR.
 - If the system Python lacks these, make a throwaway venv outside the repository
   and put its `bin` first on `PATH`, so the shell-hook suites use it too. Invoke
   `tools/release_gate.py` with that interpreter. Never install into the repo.
+- CI runs Python 3.11; a local venv may be newer. Python 3.14 changed `json`:
+  `json.loads` no longer raises `RecursionError` at
+  `sys.getrecursionlimit()`-deep nesting, so code that relied on that error to
+  refuse deep input stopped refusing it (the App store reader now caps nesting
+  itself, `MAX_JSON_DEPTH`). A test that passes on 3.11 and fails only on a
+  newer Python is still a real portability bug: fix it, don't skip it. To gate
+  on CI's version, make a 3.11 venv with the same packages as your main venv,
+  unpinned (a pinned freeze can name wheels 3.11 lacks); without `pandas` about
+  30 hook tests fail with `ModuleNotFoundError` (0.12.1).
 - macOS ships bash 3.2 as `/bin/bash`. To force the hook suites onto it, put a
   directory containing `bash -> /bin/bash` first on `PATH`. Hook code must work
   on both 3.2 and current bash (regression pattern 43).
@@ -1017,6 +1026,9 @@ Follow `docs/release-process.md`. Lessons from past releases:
 - **Before bumping**, check that the previous version's tag exists
   (`git ls-remote --tags origin`). A bump merged without its tag lets later PRs
   land changelog entries under an already-dated version.
+- **Check the CHANGELOG covers every merged PR** since the previous tag
+  (`git log --oneline mycelium--vX.Y.Z..main`) before dating it. For 0.12.1,
+  16 of 22 merged PRs had no entry, and the bump PR had to backfill them.
 - **Never reuse a version number after content changes.** The Claude Code plugin
   cache is keyed on the version string: `claude plugin marketplace update` does
   not refresh content, so an unchanged version keeps serving a stale artifact
