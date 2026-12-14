@@ -22,6 +22,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Codex: a subagent's yielded command that exited unpolled is now closed at
+  Stop (`io_observer.py`).** Codex 0.177.3 sends no Stop for a subagent, so
+  the subagent reconciliation from 0.12.1 never ran, and such calls stayed open,
+  which can mark later work as overlapping. The main agent's Stop now finds each
+  open subagent's own rollout, checks that its `session_meta` names that
+  thread and this session, and closes the calls it shows exited once the
+  subagent is between turns (mid-turn, its own PostToolUse may still come).
 - **Antigravity: deeply nested tool arguments are refused the same way on every
   Python (`antigravity_app_store.py`).** The native store reader relied on
   `json.loads` raising `RecursionError`, which Python 3.14 no longer does at that
