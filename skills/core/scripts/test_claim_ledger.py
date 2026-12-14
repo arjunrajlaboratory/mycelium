@@ -7055,3 +7055,151 @@ def test_claim_ledger_modular_architecture_is_acyclic_and_cli_bootstraps(tmp_pat
         )
     hashed_names = [call.args[0].name for call in mock_chk_sha.call_args_list]
     assert "test_one.py" in hashed_names and "conftest.py" in hashed_names, hashed_names
+
+
+def test_plan_review_write_releases_lock_during_compute_and_preserves_concurrent_edits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo, _ = _basic_repo(tmp_path)
+    claims_path = repo / ".living" / "claims.json"
+    orig_plan_review = cl.plan_review
+    lock_probe_succeeded = False
+
+    def _plan_review_with_concurrent_writer(
+        ledger: cl.ClaimLedger,
+        repo_root: Path,
+        *,
+        analysis_dir: str | None = None,
+        full_pass_threshold: float = 0.70,
+    ) -> dict[str, object]:
+        nonlocal lock_probe_succeeded
+        # Probe that another writer CAN acquire the claims.json lock while plan_review runs.
+        with cl.durable_path_lock(claims_path, root=repo_root, timeout=0.1):
+            lock_probe_succeeded = True
+        # Perform a real concurrent mutation via CLI + a concurrent snapshot write.
+        assert (
+            cl.main([
+                "accept-assumption",
+                "C2",
+                "a1",
+                "--by",
+                "Dr. Rivera",
+                "--repo",
+                str(repo_root),
+                "--write",
+            ])
+            == 0
+        )
+        capsys.readouterr()
+
+        def _add_other_snap(fresh: cl.ClaimLedger) -> None:
+            fresh.review_snapshots["sha256:concurrent-other"] = {
+                "created_at": "2026-01-01T00:00:00Z",
+                "evidence_hashes": {"C1": "sha256:other"},
+                "full_snapshot_hash": "sha256:concurrent-other",
+            }
+
+        cl.mutate_ledger(claims_path, repo_root, _add_other_snap, write=True)
+        return orig_plan_review(
+            ledger,
+            repo_root,
+            analysis_dir=analysis_dir,
+            full_pass_threshold=full_pass_threshold,
+        )
+
+    monkeypatch.setattr(cl, "plan_review", _plan_review_with_concurrent_writer)
+    assert cl.main(["plan-review", "--repo", str(repo), "--write", "--json"]) == 0
+    assert lock_probe_succeeded is True
+
+    plan_out = json.loads(capsys.readouterr().out)
+    snap_hash = plan_out["full_snapshot_hash"]
+    saved = json.loads(claims_path.read_text(encoding="utf-8"))
+    # Both the new snapshot AND all concurrent mutations must be present on disk.
+    assert snap_hash in saved["review_snapshots"]
+    assert "sha256:concurrent-other" in saved["review_snapshots"]
+    c2_data = next(c for c in saved["claims"] if c["id"] == "C2")
+    a1_data = next(a for a in c2_data["assumptions"] if a["id"] == "a1")
+    assert a1_data["accepted_by"] == "Dr. Rivera"
+
+
+def test_plan_review_write_is_idempotent_for_existing_snapshot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo, _ = _basic_repo(tmp_path)
+    claims_path = repo / ".living" / "claims.json"
+
+    monkeypatch.setattr(cl, "utc_now_iso", lambda: "2026-06-01T00:00:00Z")
+    assert cl.main(["plan-review", "--repo", str(repo), "--write", "--json"]) == 0
+    snap_hash = json.loads(capsys.readouterr().out)["full_snapshot_hash"]
+    first = json.loads(claims_path.read_text(encoding="utf-8"))["review_snapshots"][snap_hash]
+    assert first["created_at"] == "2026-06-01T00:00:00Z"
+    assert "non_prose_hashes" in first
+
+    # Re-running with identical content must preserve the existing snapshot entry verbatim.
+    monkeypatch.setattr(cl, "utc_now_iso", lambda: "2099-01-01T00:00:00Z")
+    assert cl.main(["plan-review", "--repo", str(repo), "--write", "--json"]) == 0
+    capsys.readouterr()
+    second = json.loads(claims_path.read_text(encoding="utf-8"))["review_snapshots"][snap_hash]
+    assert second == first
+
+    # Legacy snapshot missing non_prose_hashes is upgraded cleanly on write.
+    raw = json.loads(claims_path.read_text(encoding="utf-8"))
+    del raw["review_snapshots"][snap_hash]["non_prose_hashes"]
+    claims_path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+
+    assert cl.main(["plan-review", "--repo", str(repo), "--write", "--json"]) == 0
+    capsys.readouterr()
+    upgraded = json.loads(claims_path.read_text(encoding="utf-8"))["review_snapshots"][snap_hash]
+    assert upgraded["non_prose_hashes"] == first["non_prose_hashes"]
+    assert upgraded["created_at"] == "2099-01-01T00:00:00Z"
+
+    # Whitespace-only created_at is also repaired cleanly on write.
+    raw = json.loads(claims_path.read_text(encoding="utf-8"))
+    raw["review_snapshots"][snap_hash]["created_at"] = "   "
+    claims_path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+
+    monkeypatch.setattr(cl, "utc_now_iso", lambda: "2099-02-02T00:00:00Z")
+    assert cl.main(["plan-review", "--repo", str(repo), "--write", "--json"]) == 0
+    capsys.readouterr()
+    repaired = json.loads(claims_path.read_text(encoding="utf-8"))["review_snapshots"][snap_hash]
+    assert repaired["created_at"] == "2099-02-02T00:00:00Z"
+
+
+def test_plan_review_write_fails_closed_if_artifacts_change_before_snapshot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo, _ = _basic_repo(tmp_path)
+    claims_path = repo / ".living" / "claims.json"
+    before_bytes = claims_path.read_bytes()
+    script_path = repo / "analysis" / "demo" / "01_cov.py"
+    orig_plan_review = cl.plan_review
+
+    def _plan_review_then_mutate_script(
+        ledger: cl.ClaimLedger,
+        repo_root: Path,
+        *,
+        analysis_dir: str | None = None,
+        full_pass_threshold: float = 0.70,
+    ) -> dict[str, object]:
+        plan = orig_plan_review(
+            ledger,
+            repo_root,
+            analysis_dir=analysis_dir,
+            full_pass_threshold=full_pass_threshold,
+        )
+        # Simulate another process editing a tracked script after plan_review hashed it.
+        script_path.write_text(script_path.read_text(encoding="utf-8") + "\n# concurrent edit\n", encoding="utf-8")
+        return plan
+
+    monkeypatch.setattr(cl, "plan_review", _plan_review_then_mutate_script)
+    rc = cl.main(["plan-review", "--repo", str(repo), "--write", "--json"])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "artifacts changed concurrently" in captured.err
+    assert claims_path.read_bytes() == before_bytes

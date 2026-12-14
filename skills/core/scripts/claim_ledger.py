@@ -575,25 +575,43 @@ def _cmd_gate_crystallize(args: argparse.Namespace) -> int:
 
 def _cmd_plan_review(args: argparse.Namespace) -> int:
     root, path = _resolve_root_and_path(args)
+    ledger = load_ledger(path, root)
+    plan = plan_review(
+        ledger,
+        root,
+        analysis_dir=args.analysis_dir,
+        full_pass_threshold=args.full_threshold,
+    )
+    if args.write:
+        ev = evaluate_ledger(ledger, root, _include_advisories=False, _include_provenance=False)
+        snap_hash = ev.full_snapshot_hash
+        if snap_hash != plan["full_snapshot_hash"]:
+            raise ClaimLedgerError(
+                "artifacts changed concurrently while planning review "
+                f"(plan={plan['full_snapshot_hash']}, snapshot={snap_hash}); re-run plan-review"
+            )
+        snap_entry = {
+            "created_at": utc_now_iso(),
+            "evidence_hashes": {cid: ev.claims[cid].evidence_hash for cid in ev.topo_order},
+            "non_prose_hashes": {cid: ev.claims[cid].non_prose_hash for cid in ev.topo_order},
+            "full_snapshot_hash": snap_hash,
+        }
 
-    def _op(ledger: ClaimLedger) -> dict[str, Any]:
-        plan = plan_review(
-            ledger,
-            root,
-            analysis_dir=args.analysis_dir,
-            full_pass_threshold=args.full_threshold,
-        )
-        if args.write:
-            ev = evaluate_ledger(ledger, root, _include_advisories=False, _include_provenance=False)
-            ledger.review_snapshots[ev.full_snapshot_hash] = {
-                "created_at": utc_now_iso(),
-                "evidence_hashes": {cid: ev.claims[cid].evidence_hash for cid in ev.topo_order},
-                "non_prose_hashes": {cid: ev.claims[cid].non_prose_hash for cid in ev.topo_order},
-                "full_snapshot_hash": ev.full_snapshot_hash,
-            }
-        return plan
+        def _record_snapshot(fresh_ledger: ClaimLedger) -> None:
+            existing = fresh_ledger.review_snapshots.get(snap_hash)
+            existing_created = existing.get("created_at") if isinstance(existing, dict) else None
+            if (
+                isinstance(existing, dict)
+                and isinstance(existing_created, str)
+                and bool(existing_created.strip())
+                and existing.get("evidence_hashes") == snap_entry["evidence_hashes"]
+                and existing.get("non_prose_hashes") == snap_entry["non_prose_hashes"]
+                and existing.get("full_snapshot_hash") == snap_entry["full_snapshot_hash"]
+            ):
+                return
+            fresh_ledger.review_snapshots[snap_hash] = snap_entry
 
-    _, plan = mutate_ledger(path, root, _op, write=args.write)
+        mutate_ledger(path, root, _record_snapshot, write=True)
     if args.json:
         print(json.dumps(plan, indent=2))
     else:
