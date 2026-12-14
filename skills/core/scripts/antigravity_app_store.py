@@ -819,6 +819,7 @@ CENSUS_TOOLS = (*EDIT_TOOLS, "run_command")
 # no host sent that form in the stores scanned.
 WIRE_SHAPES = ("edit_file_batch", "run_command_notification_timeout", "run_command_bypass_sandbox")
 CENSUS_NAME_WINDOW = 512
+_RUN_COMMAND_NAME_TAG = b"\x12" + bytes([len("run_command")]) + b"run_command"
 _CENSUS_NAME_TAGS = tuple(b"\x12" + bytes([len(name)]) + name.encode() for name in CENSUS_TOOLS)
 MAX_SHAPE_ROWS = 200
 
@@ -872,9 +873,12 @@ def edit_shape_report(*, max_conversations=MAX_SHAPE_CONVERSATIONS, max_rows=MAX
                      *(v for tag in _CENSUS_NAME_TAGS for v in (CENSUS_NAME_WINDOW, tag)))).fetchall(),
                 connection.execute(
                     "SELECT idx, status, step_payload FROM steps WHERE step_type = ? AND step_format = ? "
-                    f"AND status IN ({_DONE_SQL}) AND length(step_payload) <= ? AND instr(step_payload, ?) > 0 "
-                    "ORDER BY idx DESC LIMIT ?",
-                    (STEP_GENERIC, STEP_FORMAT, *_DONE_ORDER, MAX_PAYLOAD, b"run_command", max_rows)).fetchall()), root)
+                    f"AND status IN ({_DONE_SQL}) AND length(step_payload) <= ? "
+                    # The encoded tool name near the start, so another tool's row that only
+                    # mentions run_command cannot use up the row limit.
+                    "AND instr(substr(step_payload, 1, ?), ?) > 0 ORDER BY idx DESC LIMIT ?",
+                    (STEP_GENERIC, STEP_FORMAT, *_DONE_ORDER, MAX_PAYLOAD, CENSUS_NAME_WINDOW,
+                     _RUN_COMMAND_NAME_TAG, max_rows)).fetchall()), root)
         except Unverified:
             continue
         report["conversations_scanned"] += 1

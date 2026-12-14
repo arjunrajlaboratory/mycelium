@@ -871,6 +871,20 @@ def test_edit_shape_report_counts_app_2_36_wire_shapes(native):
                                      "run_command_bypass_sandbox": 1}
 
 
+def test_wire_shape_census_row_limit_ignores_rows_that_only_mention_run_command(native):
+    """Codex review: another tool's newer row naming run_command in its arguments must not
+    use up the command-row limit and hide a real command."""
+    home, repo, payload, calls, db = native
+    timeout = {"CommandLine": "echo timeout", "WaitMsBeforeAsync": 5000, "NotificationTimeoutSeconds": 60}
+    db.put(9, command_payload(str(repo / "sub"), step=9, command="echo timeout", args=timeout,
+                              call_id="call_census_timeout"))
+    decoy = str(repo / "run_command.txt")
+    db.put(10, edit_payload(decoy, step=10, call_id="call-census-decoy", name="write_file",
+                            args={"Path": decoy, "Content": "run_command", "Overwrite": True}))
+    report = store.edit_shape_report(max_rows=1)
+    assert report["wire_shapes"]["run_command_notification_timeout"] == 1
+
+
 @pytest.mark.parametrize("count", [1, store.MAX_BATCH_EDITS])
 def test_batch_edit_file_accepts_exact_count_boundaries(home, count):
     home, repo = home

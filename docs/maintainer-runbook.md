@@ -805,7 +805,8 @@ probes ran and what they showed. Each recipe below was checked live on
   `.mycelium/io/pre/codex/<session>/<call>.unresolved` exists.
   Run `codex exec` with `</dev/null`: with stdin left open it waits on
   `Reading additional input from stdin...` and the turn never starts.
-- **Codex subagent yielded calls (#264, #275).** Give the same prompt to a
+- **Codex subagent yielded calls (#264, #275).** Needs #275 in the build
+  under test: without it, this probe fails. Give the same prompt to a
   `spawn_agent` subagent. Codex 0.177.3 sends no `Stop` for the subagent, so
   the main agent's `Stop` closes the call from the subagent's own rollout
   (#275; before it, the call stayed open). Pass when the subagent's call 1 has
@@ -814,24 +815,30 @@ probes ran and what they showed. Each recipe below was checked live on
   point `MYCELIUM_IO_OBSERVER` at a wrapper that logs each `turn-end` payload
   and then runs the real `io_observer.py`.
 - **Antigravity App 2.36+ argument forms (#270; checked on agy 1.5.30).** agy
-  sends all three forms when asked. In the agy audit project, prompt:
+  sends all three forms when asked. In a disposable copy of the agy audit
+  project, first create `notes.md` with the lines `alpha line`, `beta line`
+  and `gamma line`, then prompt:
   `three tool calls in order: 1) in notes.md change "alpha" to "ALPHA" and
   "gamma" to "GAMMA" with ONE edit_file call whose arguments are Path plus an
   Edits list holding both replacements; 2) run "wc -l notes.md" with
   NotificationTimeoutSeconds set to 60; 3) run "echo outside > bypass.txt" with
   BypassSandbox set to true.` Pass when:
-  - `doctor`'s `app_edit_records.wire_shapes` counts at least 1 for
+  - straight after the probe, with no other conversation on that host in
+    between, `edit_shape_report(root=profile_spec("cli")["store_root"],
+    max_conversations=1)` from the checkout counts at least 1 for
     `edit_file_batch`, `run_command_notification_timeout` and
-    `run_command_bypass_sandbox`. Use the CLI profile for agy. If `doctor`
-    says `inconclusive` (the installed reader differs from the checkout's),
-    call `edit_shape_report(root=profile_spec("cli")["store_root"])` from the
-    checkout instead;
+    `run_command_bypass_sandbox`. That scans only the newest conversation,
+    the probe's own: `doctor`'s `app_edit_records` sums the 20 newest, so an
+    earlier audit could supply the counts. Check that `conversations_scanned`
+    is 1. If the status is `unavailable` or `inconclusive`, the probe
+    proved nothing, which is not a pass;
   - the conversation's `native-state.json` turn has both commands in
     `app_bindings`, empty `unresolved_commands`, no "does not recognise"
     context, and `status: accepted`.
 
-  In an App audit, read the same counts: 0 means the App never sent that form,
-  so the audit didn't exercise it.
+  In an App audit, read the same counts the same way, for the audit's own
+  conversation: there, 0 means the App never sent that form, so the audit
+  didn't exercise it.
 
 ## 3. Reviews
 
