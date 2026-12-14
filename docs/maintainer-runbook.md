@@ -805,13 +805,14 @@ probes ran and what they showed. Each recipe below was checked live on
   `.mycelium/io/pre/codex/<session>/<call>.unresolved` exists.
   Run `codex exec` with `</dev/null`: with stdin left open it waits on
   `Reading additional input from stdin...` and the turn never starts.
-- **Codex subagent yielded calls (#264): currently FAILS live.** Use the same
-  prompt, given to a `spawn_agent` subagent. The subagent's rollout records the
-  call as completed with exit 0, but on 0.177.3 Codex sends no `Stop` for the
-  subagent, and Mycelium registers no `SubagentStop`, only the main `Stop`
-  with no `agent_id`. So the call stays open in `.mycelium/io/open/codex/`.
-  To see which Stops fire, point `MYCELIUM_IO_OBSERVER` at a wrapper that logs
-  each `turn-end` payload and then runs the real `io_observer.py`.
+- **Codex subagent yielded calls (#264, #275).** Give the same prompt to a
+  `spawn_agent` subagent. Codex 0.177.3 sends no `Stop` for the subagent, so
+  the main agent's `Stop` closes the call from the subagent's own rollout
+  (#275; before it, the call stayed open). Pass when the subagent's call 1 has
+  an `expire` with `reason: "host-completed"` and its `agent` id, and
+  `.mycelium/io/open/codex/<session>/` is empty. To see which Stops fire,
+  point `MYCELIUM_IO_OBSERVER` at a wrapper that logs each `turn-end` payload
+  and then runs the real `io_observer.py`.
 - **Antigravity App 2.36+ argument forms (#270; checked on agy 1.5.30).** agy
   sends all three forms when asked. In the agy audit project, prompt:
   `three tool calls in order: 1) in notes.md change "alpha" to "ALPHA" and
