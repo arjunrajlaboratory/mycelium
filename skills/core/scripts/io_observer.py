@@ -1379,6 +1379,115 @@ def codex_transcript_completed(transcript: Any, session: str, calls: set[str]) -
     return completed - doubtful
 
 
+# A Codex thread id as it appears in a rollout file name (`rollout-<time>-<id>.jsonl`).
+_CODEX_THREAD_RX = re.compile(r"[A-Za-z0-9-]{1,128}")
+# The first rollout line (`session_meta`) carries the base instructions, so it can be long.
+CODEX_SESSION_META_BYTES = 1 << 20
+# Subagents whose rollouts one main-agent Stop looks up.
+MAX_CODEX_SUBAGENTS_PER_STOP = 64
+
+
+def _codex_session_meta_matches(transcript: str, session: str, agent: str) -> bool:
+    """True when the rollout's first line is `session_meta` for thread ``agent`` in
+    session ``session``. Reads at most CODEX_SESSION_META_BYTES; never follows a link."""
+    try:
+        fd = os.open(transcript, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except (OSError, ValueError):
+        return False
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return False
+        chunks, size = [], 0
+        while size <= CODEX_SESSION_META_BYTES:
+            chunk = os.read(fd, 1 << 16)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+            if b"\n" in chunk:
+                break
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    head = b"".join(chunks)
+    end = head.find(b"\n")
+    if end < 0 or end > CODEX_SESSION_META_BYTES:
+        return False
+    try:
+        line = json.loads(head[:end])
+    except ValueError:
+        return False
+    payload = line.get("payload") if isinstance(line, dict) else None
+    return (line.get("type") == "session_meta" and isinstance(payload, dict)
+            and payload.get("id") == agent and payload.get("session_id") == session)
+
+
+def codex_subagent_transcript(main_transcript: Any, session: str, agent: Any) -> str | None:
+    """The rollout of Codex subagent thread ``agent`` in ``session``, or None.
+
+    Codex writes each subagent's turn to its own `rollout-<time>-<thread id>.jsonl`
+    beside the parent's. Looks only in the main transcript's folder and today's
+    (local and UTC) date folders under the sessions root, and accepts a file only if it is
+    contained like any Codex transcript and its `session_meta` names this thread and
+    session."""
+    if not isinstance(agent, str) or not _CODEX_THREAD_RX.fullmatch(agent):
+        return None
+    if not _is_contained_codex_transcript(main_transcript):
+        return None
+    root = _codex_sessions_root()
+    if root is None:
+        return None
+    folders = [Path(main_transcript).parent]
+    for moment in (time.localtime(), time.gmtime()):
+        folder = root.joinpath(*time.strftime("%Y %m %d", moment).split())
+        if folder not in folders:
+            folders.append(folder)
+    suffix = f"-{agent}.jsonl"
+    for folder in folders:
+        try:
+            names = sorted(entry.name for entry in os.scandir(folder)
+                           if entry.name.startswith("rollout-") and entry.name.endswith(suffix))
+        except OSError:
+            continue
+        for name in names:
+            candidate = str(folder / name)
+            if (_is_contained_codex_transcript(candidate)
+                    and _codex_session_meta_matches(candidate, session, agent)):
+                return candidate
+    return None
+
+
+def close_codex_subagents_completed(
+    state_dir: Path, *, host: str, session: str, transcript: Any
+) -> list[str]:
+    """At a main-agent Stop, close open subagent Bash calls of this session that each
+    subagent's own rollout shows exited (``close_codex_completed`` with that agent).
+
+    Codex 0.177.3 sends no Stop for a subagent, only the main agent's, so without this a
+    subagent's yielded call that exited unpolled stayed open. A call still running, or a
+    subagent whose rollout cannot be found and matched, stays open for a later Stop."""
+    if host != "codex":
+        return []
+    path = journal_path(state_dir)
+    io_root = state_dir / "io"
+    if not path.exists() or not _io_dir_chain_safe(io_root, path.parent):
+        return []
+    agents = sorted({
+        i.agent for i in _intervals(_journal_records(path)).values()  # lock-free: a hint only
+        if (i.post_seq is None and isinstance(i.agent, str) and i.agent
+            and not i.background and not i.detached and i.command_checked
+            and i.tool == "Bash" and i.host == host and i.session == session)
+    })
+    closed: list[str] = []
+    for agent in agents[:MAX_CODEX_SUBAGENTS_PER_STOP]:
+        rollout = codex_subagent_transcript(transcript, session, agent)
+        if rollout is not None:
+            closed += close_codex_completed(state_dir, host=host, session=session,
+                                            transcript=rollout, agent=agent)
+    return closed
+
+
 def _reconcile_lock_path(obs_path: Path) -> Path:
     """Per-session lock file serializing `.unresolved` stand-in publication
     between concurrent Stop hooks and stale-snapshot sweeps. Distinct from
@@ -5111,6 +5220,16 @@ def main(argv: list[str] | None = None) -> int:
                             session=args.session,
                             transcript=payload.get("transcript_path"),
                             agent=raw_agent,
+                        )
+                if raw_agent is None:
+                    # Codex sends no Stop for a subagent: the main Stop closes its
+                    # exited calls from the subagent's own rollout.
+                    with contextlib.suppress(Exception):
+                        close_codex_subagents_completed(
+                            args.state_dir,
+                            host=args.host,
+                            session=args.session,
+                            transcript=payload.get("transcript_path"),
                         )
             return 0
         if isinstance(payload, dict) and payload.get("session_id") == args.session:

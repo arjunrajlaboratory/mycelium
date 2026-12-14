@@ -1583,3 +1583,90 @@ def test_sweep_stale_snapshots_publishes_unpublished_host_completed_stand_in_bef
     assert obs["reason"] == "call-unresolved"
     assert obs["journal"]["end_reason"] == "host-completed"
     assert obs["repo_root"] == os.path.realpath(project)
+
+
+# ---------- main-agent Stop closes subagent calls from their own rollouts ----------
+# Codex 0.177.3 sends no Stop for a subagent (live, 2026-12-14): only the main
+# agent's Stop arrives, with no agent_id. The main Stop therefore finds each open
+# subagent's own rollout (`rollout-*-<thread id>.jsonl`, whose first line is
+# `session_meta` naming that thread and this session) and closes the calls that
+# rollout shows exited.
+
+DAY = "2026/12/14"
+
+
+def _session_meta(thread: str, session: str = SID, **extra) -> dict:
+    payload = {"id": thread, "session_id": session, "parent_thread_id": session,
+               "thread_source": "subagent", **extra}
+    return {"type": "session_meta", "payload": payload}
+
+
+def _main_stop(project: Path, monkeypatch: pytest.MonkeyPatch, transcript: Path) -> None:
+    payload = {"session_id": SID, "transcript_path": str(transcript)}
+    monkeypatch.setattr(sys, "stdin", stdio.StringIO(json.dumps(payload)))
+    assert io.main(["turn-end", "--state-dir", str(_state(project)), "--host", "codex",
+                    "--session", SID, "--stop-payload-stdin"]) == 0
+
+
+def _end_reason(project: Path, call: str):
+    intervals = io._intervals(io._journal_records(io.journal_path(_state(project))))
+    interval = intervals[io.interval_key("codex", SID, call)]
+    return interval.end_reason if interval.post_seq is not None else None
+
+
+def test_main_stop_closes_completed_subagent_call_from_its_own_rollout(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _pre(project, "call_main")
+    _pre(project, "call_sub1", agent=SUB1)
+    _pre(project, "call_sub1_running", agent=SUB1)
+    _pre(project, "call_sub2", agent=SUB2)
+    main = _transcript(tmp_path, {"type": "session_meta", "payload": {"id": SID, "session_id": SID}},
+                       name=f"{DAY}/rollout-2026-12-14T01-43-34-{SID}.jsonl")
+    _transcript(tmp_path, _session_meta(SUB1), _item_completed("call_sub1", thread_id=SUB1),
+                _item_started("call_sub1_running", thread_id=SUB1),
+                name=f"{DAY}/rollout-2026-12-14T01-43-43-{SUB1}.jsonl")
+    _main_stop(project, monkeypatch, main)
+    assert _end_reason(project, "call_sub1") == "host-completed"
+    # Still running in the subagent, no subagent rollout, or no completion: stay open.
+    assert _end_reason(project, "call_sub1_running") is None
+    assert _end_reason(project, "call_sub2") is None
+    assert _end_reason(project, "call_main") is None
+    obs = {r["observation_id"]: r for r in io._read_lines(io.observations_path(_state(project), "codex", SID))}
+    assert obs["codex:call_sub1"]["agent_id"] == SUB1
+    assert "codex:call_main" not in obs and "codex:call_sub2" not in obs
+
+
+@pytest.mark.parametrize("case", ["other-session", "other-thread", "not-session-meta", "no-newline",
+                                  "symlink", "other-directory"])
+def test_main_stop_subagent_rollout_lookup_fails_closed(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    _pre(project, "call_sub1", agent=SUB1)
+    main = _transcript(tmp_path, {"type": "session_meta", "payload": {"id": SID, "session_id": SID}},
+                       name=f"{DAY}/rollout-2026-12-14T01-43-34-{SID}.jsonl")
+    meta = {"other-session": _session_meta(SUB1, session="019b9999-2222-3333-4444-555555555555"),
+            "other-thread": _session_meta(SUB2),
+            "not-session-meta": {"type": "turn_context", "payload": {"id": SUB1, "session_id": SID}},
+            }.get(case, _session_meta(SUB1))
+    name = f"rollout-2026-12-14T01-43-43-{SUB1}.jsonl"
+    completed = _item_completed("call_sub1", thread_id=SUB1)
+    if case == "no-newline":
+        path = tmp_path / "codex_home" / "sessions" / DAY / name
+        path.write_text(json.dumps(meta)[:-5], encoding="utf-8")
+    elif case == "symlink":
+        real = _transcript(tmp_path, meta, completed, name=f"elsewhere/{name}")
+        (tmp_path / "codex_home" / "sessions" / DAY / name).symlink_to(real)
+    elif case == "other-directory":
+        _transcript(tmp_path, meta, completed, name=f"2020/01/01/{name}")
+    else:
+        _transcript(tmp_path, meta, completed, name=f"{DAY}/{name}")
+    _main_stop(project, monkeypatch, main)
+    assert _end_reason(project, "call_sub1") is None
+
+
+def test_main_stop_ignores_unsafe_subagent_ids(tmp_path: Path) -> None:
+    main = _transcript(tmp_path, {"type": "session_meta", "payload": {"id": SID, "session_id": SID}},
+                       name=f"{DAY}/rollout-x-{SID}.jsonl")
+    for agent in ("", "../x", "a*b", "a/b", "x" * 200, None, 7):
+        assert io.codex_subagent_transcript(str(main), SID, agent) is None
