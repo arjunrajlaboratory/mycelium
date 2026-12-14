@@ -844,17 +844,28 @@ MAX_SHAPE_CONVERSATIONS = 20
 # longer call IDs. Matching the encoded field, not the bare word, keeps a read_file row whose
 # arguments mention a tool name out of the count.
 CENSUS_TOOLS = (*EDIT_TOOLS, "run_command")
+# Argument forms the App added in 2.36 (#270). edit_shape_report counts how many completed,
+# supported calls used each one, so a live audit can say whether it exercised them: 0 means
+# no host sent that form in the stores scanned.
+WIRE_SHAPES = ("edit_file_batch", "run_command_notification_timeout", "run_command_bypass_sandbox")
 CENSUS_NAME_WINDOW = 512
+_RUN_COMMAND_NAME_TAG = b"\x12" + bytes([len("run_command")]) + b"run_command"
 _CENSUS_NAME_TAGS = tuple(b"\x12" + bytes([len(name)]) + name.encode() for name in CENSUS_TOOLS)
 MAX_SHAPE_ROWS = 200
 
 
-def edit_shape_report(*, max_conversations=MAX_SHAPE_CONVERSATIONS, max_rows=MAX_SHAPE_ROWS, root=None):
-    """Read-only census of completed built-in edit rows in the newest App (or ROOT) stores.
+def edit_shape_report(*, max_conversations=MAX_SHAPE_CONVERSATIONS, max_rows=MAX_SHAPE_ROWS, root=None,
+                      conversation=None):
+    """Read-only census of completed built-in edit rows in the newest App (or ROOT) stores,
+    or only in CONVERSATION's store when one is named (a live probe's own evidence).
 
     status: "unavailable" (no readable store), "no-evidence" (no completed edit
     rows yet), "recognized" (every edit row has the assumed FileEdit shape), or
-    "unrecognized" (at least one does not, so such edits go untracked). ``statuses`` counts
+    "unrecognized" (at least one does not, so such edits go untracked). ``wire_shapes`` counts
+    the recognized edit rows and completed run_command rows with supported arguments that used
+    each argument form in WIRE_SHAPES (at most ``max_rows`` command rows per store): forms the
+    host sent, not a verification of each command's result. ``conversations`` lists the
+    stores scanned. ``statuses`` counts
     the edit and command tool steps this reader verifies (CENSUS_TOOLS: generic step type and
     format, non-NULL status) by status value; ``unknown_statuses`` lists those values outside the hosts' known enum
     (KNOWN_STATUSES), which this reader would treat as not done.
@@ -862,7 +873,8 @@ def edit_shape_report(*, max_conversations=MAX_SHAPE_CONVERSATIONS, max_rows=MAX
     import uuid
     report = {"status": "unavailable", "conversations_scanned": 0, "edit_rows": 0,
               "recognized": 0, "unrecognized": 0, "reasons": {}, "assumed_type": FILE_EDIT_TYPE,
-              "statuses": {}, "unknown_statuses": []}
+              "statuses": {}, "unknown_statuses": [], "wire_shapes": dict.fromkeys(WIRE_SHAPES, 0),
+              "conversations": []}
     directory = Path.home().joinpath(*(root or STORE_ROOT))
     try:
         if directory.is_symlink() or not directory.is_dir():
@@ -870,20 +882,25 @@ def edit_shape_report(*, max_conversations=MAX_SHAPE_CONVERSATIONS, max_rows=MAX
         stores = []
         for entry in directory.iterdir():
             try:
-                if entry.suffix == ".db" and str(uuid.UUID(entry.stem)) == entry.stem and not entry.is_symlink():
+                if (entry.suffix == ".db" and str(uuid.UUID(entry.stem)) == entry.stem and not entry.is_symlink()
+                        and conversation in (None, entry.stem)):
                     stores.append((entry.stat().st_mtime, entry.stem))
             except (ValueError, OSError):
                 continue
     except OSError:
         return report
-    names = tuple(name.encode() for name in EDIT_TOOLS)
+    edit_tags = tuple(b"\x12" + bytes([len(name)]) + name.encode() for name in EDIT_TOOLS)
     for _, cid in sorted(stores, reverse=True)[:max_conversations]:
         try:
-            rows, census = _session(cid, lambda connection: (connection.execute(
+            rows, census, commands = _session(cid, lambda connection: (connection.execute(
                 "SELECT idx, status, step_payload FROM steps WHERE step_type = ? AND step_format = ? "
-                f"AND status IN ({_DONE_SQL}) AND length(step_payload) <= ? AND (instr(step_payload, ?) > 0 OR "
-                "instr(step_payload, ?) > 0) ORDER BY idx DESC LIMIT ?",
-                (STEP_GENERIC, STEP_FORMAT, *_DONE_ORDER, MAX_PAYLOAD, *names, max_rows)).fetchall(),
+                f"AND status IN ({_DONE_SQL}) AND length(step_payload) <= ? AND ("
+                # The encoded tool name, not the bare word, so another tool's row that only
+                # mentions an edit tool cannot use up the row limit. Searched across the whole
+                # (bounded) payload: a long call id can push the name past any fixed window.
+                + " OR ".join(["instr(step_payload, ?) > 0"] * len(edit_tags))
+                + ") ORDER BY idx DESC LIMIT ?",
+                (STEP_GENERIC, STEP_FORMAT, *_DONE_ORDER, MAX_PAYLOAD, *edit_tags, max_rows)).fetchall(),
                 # The status of every edit and command step this reader verifies, so a value
                 # the host adds after an update is visible. Other tools, other step types and
                 # NULL statuses are not read, so they are not counted.
@@ -893,10 +910,18 @@ def edit_shape_report(*, max_conversations=MAX_SHAPE_CONVERSATIONS, max_rows=MAX
                     + " OR ".join(["instr(substr(step_payload, 1, ?), ?) > 0"] * len(_CENSUS_NAME_TAGS))
                     + ") GROUP BY status",
                     (STEP_GENERIC, STEP_FORMAT,
-                     *(v for tag in _CENSUS_NAME_TAGS for v in (CENSUS_NAME_WINDOW, tag)))).fetchall()), root)
+                     *(v for tag in _CENSUS_NAME_TAGS for v in (CENSUS_NAME_WINDOW, tag)))).fetchall(),
+                connection.execute(
+                    "SELECT idx, status, step_payload FROM steps WHERE step_type = ? AND step_format = ? "
+                    f"AND status IN ({_DONE_SQL}) AND length(step_payload) <= ? "
+                    # The encoded tool name, as for edits above.
+                    "AND instr(step_payload, ?) > 0 ORDER BY idx DESC LIMIT ?",
+                    (STEP_GENERIC, STEP_FORMAT, *_DONE_ORDER, MAX_PAYLOAD,
+                     _RUN_COMMAND_NAME_TAG, max_rows)).fetchall()), root)
         except Unverified:
             continue
         report["conversations_scanned"] += 1
+        report["conversations"].append(cid)
         for status, count in census:
             key = str(status)
             report["statuses"][key] = report["statuses"].get(key, 0) + count
@@ -906,14 +931,28 @@ def edit_shape_report(*, max_conversations=MAX_SHAPE_CONVERSATIONS, max_rows=MAX
                 report["unknown_statuses"].sort(key=lambda v: (isinstance(v, str), str(v).zfill(20)))
         for idx, status, payload in rows:
             try:
-                _edit_from(cid, idx, status, payload, EDIT_TOOLS)
+                edit_record = _edit_from(cid, idx, status, payload, EDIT_TOOLS)
                 report["recognized"] += 1
+                if edit_record["tool"] == "edit_file" and "Edits" in _decode_tool(
+                        cid, idx, status, payload, {"edit_file"}, FILE_EDIT_TYPE)[2]:
+                    report["wire_shapes"]["edit_file_batch"] += 1
             except UnrecognizedShape as error:
                 report["unrecognized"] += 1
                 reason = str(error)[:200]
                 report["reasons"][reason] = report["reasons"].get(reason, 0) + 1
             except (Unverified, Pending):
                 continue  # not a completed built-in edit call (another tool, failed, ...)
+        for idx, status, payload in commands:
+            try:
+                args = _decode_tool(cid, idx, status, payload, {"run_command"}, RUN_COMMAND_TYPE)[2]
+            except (Unverified, Pending):
+                continue
+            if not command_args_supported(args):
+                continue
+            if "NotificationTimeoutSeconds" in args:
+                report["wire_shapes"]["run_command_notification_timeout"] += 1
+            if args.get("BypassSandbox") is True:
+                report["wire_shapes"]["run_command_bypass_sandbox"] += 1
     report["edit_rows"] = report["recognized"] + report["unrecognized"]
     if report["conversations_scanned"]:
         report["status"] = ("unrecognized" if report["unrecognized"] else

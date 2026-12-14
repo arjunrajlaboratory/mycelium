@@ -799,6 +799,81 @@ off, to confirm the hook starts no Python and writes nothing under `.mycelium/`.
   to it; otherwise it reports `inconclusive` rather than describing shapes
   the installed hooks may still refuse.
 
+### Targeted probes for paths a natural run rarely reaches
+
+A natural audit prompt doesn't reach some fixed paths, so a release can ship
+them untested live (0.12.1 left #259, #262/#264 and #270 that way). When a
+release changes one of these paths, run its probe after the natural audit, in
+a disposable copy of the audit project. Record in the audit evidence which
+probes ran and what they showed. Each recipe below was checked live on
+2026-12-14.
+
+- **SessionStart budget short forms (#259; any host; checked on Claude Code
+  2.1.346).** The compact handoff directive appears only when the context goes
+  over `MYCELIUM_SESSION_START_MAX_CHARS` (default 6000), and a small audit
+  project doesn't reach that. Take the project's full context length from an
+  earlier run's SessionStart `hook_response`, then launch with the variable set
+  about 100 characters lower. A cap above the full length shortens nothing: a
+  2909-character context passed a 3000 cap untouched. Pass when:
+  - the `SESSION HANDOFF PATH:` line ends `[details omitted to fit the
+    SessionStart budget]` and still names `- None.` and the fallback;
+  - a turn that edits a file ends with Stop accepting the agent's own handoff,
+    not the generic fallback.
+- **Codex yielded calls closed at Stop (#262; Codex 0.177.3).** Prompt it with:
+  `Make exactly two shell tool calls, then stop. Call 1: exec_command with cmd
+  "sleep 3; echo first" and yield_time_ms 500. It will return early with a
+  session id while still running: do NOT poll it, never call write_stdin.
+  Call 2: exec_command with cmd "sleep 6; echo second". Then reply done.`
+  Pass when `.mycelium/io/calls.ndjson` shows call 1 with a Pre record, no
+  Post, and an `expire` with `reason: "host-completed"`;
+  `.mycelium/io/pre/codex/<session>/<call>.unresolved` says
+  `"published": true`; the session's observations file
+  (`.mycelium/io/obs/codex/<session>.ndjson`) has `codex:<call>` with
+  `reason: "call-unresolved"`; and the call's open marker under
+  `.mycelium/io/open/codex/<session>/` is gone. An `expire` alone can mean
+  publication failed and is waiting for a retry.
+  Run `codex exec` with `</dev/null`: with stdin left open it waits on
+  `Reading additional input from stdin...` and the turn never starts.
+- **Codex subagent yielded calls (#264, #275).** Needs #275 in the build
+  under test: without it, this probe fails. Give the same prompt to a
+  `spawn_agent` subagent. Codex 0.177.3 sends no `Stop` for the subagent, so
+  the main agent's `Stop` closes the call from the subagent's own rollout
+  (#275; before it, the call stayed open). Pass when the subagent's call 1 has
+  an `expire` with `reason: "host-completed"` and its `agent` id, and
+  `.mycelium/io/open/codex/<session>/` is empty. To see which Stops fire,
+  point `MYCELIUM_IO_OBSERVER` at a wrapper that logs each `turn-end` payload
+  and then runs the real `io_observer.py`.
+- **Antigravity App 2.36+ argument forms (#270; checked on agy 1.5.30).** agy
+  sends all three forms when asked. In a disposable copy of the agy audit
+  project, first create `notes.md` with the lines `alpha line`, `beta line`
+  and `gamma line`, then prompt:
+  `three tool calls in order: 1) in notes.md change "alpha" to "ALPHA" and
+  "gamma" to "GAMMA" with ONE edit_file call whose arguments are Path plus an
+  Edits list holding both replacements; 2) run "wc -l notes.md" with
+  NotificationTimeoutSeconds set to 60; 3) run "echo outside > bypass.txt" with
+  BypassSandbox set to true.` Pass when:
+  - `edit_shape_report(root=profile_spec("cli")["store_root"],
+    conversation=<cid>)` from the checkout, where `<cid>` is the probe's
+    `conversation_id` from the stream's `init` event, reports
+    `conversations: [<cid>]` and counts at least 1 for `edit_file_batch`,
+    `run_command_notification_timeout` and `run_command_bypass_sandbox`.
+    Name the conversation: `doctor` sums the 20 newest stores, and the newest
+    by file time need not be the probe's, so an earlier audit could supply
+    the counts. `unavailable` or `inconclusive` proves nothing, which is not
+    a pass. The counts show the forms the host sent, not that each was
+    verified; the next check covers that;
+  - that conversation's `native-state.json` turn has `status: accepted`, both
+    commands in `app_bindings`, empty `unresolved_commands`, and durable
+    credit for the batch edit: `"<step>:mycelium-activity-tracker.sh":
+    "done"` in `actions`, or the step credited in `edit_recovery`. Don't rely
+    on the absence of a "does not recognise" note: an accepted Stop clears
+    `context`.
+
+  In an App audit, read the same counts the same way, for the audit's own
+  conversation. There, 0 means no completed, supported call with that form
+  was among the rows sampled (the newest 200 per tool), so treat the form as
+  not exercised. It doesn't prove the App never sent it.
+
 ## 3. Reviews
 
 - Run an independent fresh-context reviewer alongside Codex for hook changes.
@@ -1070,6 +1145,10 @@ Follow `docs/release-process.md`. Lessons from past releases:
   looked unreliable; the agy A/B now carries the per-release approval check. It also validates the Marketplace
   bundle with `agy plugin validate --strict`, so `agy` must be installed.
   Update it with `agy update` before the audit and record `agy --version`.
+- **Probe what the natural audits missed.** Before the gate, list the PRs
+  since the last tag that changed a path the host audits did not exercise.
+  Run the matching targeted probe from §2, or say in the release notes that
+  the path was not checked live.
 - **Tag explicitly by SHA**, annotated, from the clean clone:
   `git tag -a mycelium--vX.Y.Z -m "Mycelium X.Y.Z" <sha>` after `git fetch`.
   A bare `git tag` tags whatever the local checkout happens to be on. Tags are
