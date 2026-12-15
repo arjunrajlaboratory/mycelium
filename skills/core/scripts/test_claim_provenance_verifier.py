@@ -13177,6 +13177,7 @@ def test_joined_declared_step_verifies_when_observed_write_has_repo_gap(repo: Pa
         "c_run",
         script="analysis/ef/run.sh",
         script_sha256=run_sha,
+        bash_cmd="bash analysis/ef/run.sh",
     )
     act["script_argv"] = ["bash", "analysis/ef/run.sh"]
     act["script_sha256_origin"] = "pre-run-proven"
@@ -13274,7 +13275,14 @@ def test_joined_declared_step_verifies_when_current_observed_write_has_overlap(r
         repo,
         "m1",
         actions=[
-            make_action(repo, "e1", "c_dvc", script="analysis/ef/dvc.yaml", script_sha256=None),
+            make_action(
+                repo,
+                "e1",
+                "c_dvc",
+                script="analysis/ef/dvc.yaml",
+                script_sha256=None,
+                bash_cmd="dvc repro analysis/ef/dvc.yaml",
+            ),
         ],
     )
     write_declared_record(
@@ -13458,3 +13466,278 @@ def test_superseded_unverified_observed_write_does_not_block_declared_tool_verif
     res_edit = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
     assert res_edit["claims"]["C1"]["status"] == "unverified", res_edit["claims"]["C1"]
     assert res_edit["claims"]["C1"]["unverified"][0]["code"] == "declared_write_order_unproven_vs_observed"
+
+
+@pytest.mark.parametrize("layer", ["sole", "overlap", "gap"])
+def test_joined_declared_step_parity_across_sole_overlap_and_gap(tmp_path: Path, layer: str) -> None:
+    """Codex CLI review parity invariants: sole, overlap, and historical-gap branches MUST
+    all go through `_evaluate_joined_declared_steps` so shell-call isolation, corrupt
+    manifests, execution-bound workflow script drift, Snakemake workflow identity, multi-step
+    drift precedence, and at-export Snakemake drift behave identically across all three paths."""
+
+    def _fresh_repo(name: str) -> Path:
+        r = tmp_path / f"{layer}_{name}"
+        r.mkdir()
+        (r / ".living" / "log" / "data-lineage").mkdir(parents=True)
+        (r / ".living" / "log" / "declared-steps").mkdir(parents=True)
+        (r / ".mycelium").mkdir(parents=True)
+        return r
+
+    def _write_obs_layer(r: Path, table: str, out_sha: str) -> None:
+        if layer == "overlap":
+            recs = [
+                make_obs(
+                    r,
+                    "c1",
+                    created=[(table, out_sha)],
+                    pre=1,
+                    post=4,
+                    status="overlap",
+                    overlapping=[{"call": "c2", "host": "claude", "session": "s1", "background": False}],
+                ),
+                make_obs(
+                    r,
+                    "c2",
+                    pre=2,
+                    post=3,
+                    status="overlap",
+                    overlapping=[{"call": "c1", "host": "claude", "session": "s1", "background": False}],
+                ),
+            ]
+        else:
+            recs = [make_obs(r, "c1", created=[(table, out_sha)], pre=1, post=4)]
+        write_store(r, recs)
+        if layer == "gap":
+            write_manifest(
+                r,
+                "m_old",
+                actions=[],
+                skipped=[
+                    {
+                        "skip_id": "sk1",
+                        "skip_reason": "script-unreadable",
+                        "ts": "2026-11-22T12:00:00Z",
+                        "bash_cmd": "python3 $UNSET/foo.py",
+                    }
+                ],
+            )
+
+    table = "analysis/ef/outputs/clean.csv"
+    ledger = cl.ClaimLedger(
+        claims=[cl.Claim(id="C1", title="Parity check", tables=[table])]
+    )
+
+    # 1. Compound shell call (`dvc repro && cp ...`) MUST stay unverified (`compound_or_unisolated_shell_call`).
+    r_comp = _fresh_repo("compound")
+    write_file(r_comp, "analysis/ef/dvc.yaml", "stages:\n  prepare:\n    cmd: python prepare.py\n")
+    write_file(r_comp, "analysis/ef/scripts/prepare.py", "print('ok')\n")
+    _, osh = write_file(r_comp, table, "G\n")
+    _write_obs_layer(r_comp, table, osh)
+    write_manifest(
+        r_comp,
+        "m1",
+        actions=[
+            make_action(
+                r_comp,
+                "e1",
+                "c1",
+                script="analysis/ef/dvc.yaml",
+                script_sha256=None,
+                bash_cmd="dvc repro analysis/ef/dvc.yaml && cp backup.csv analysis/ef/outputs/clean.csv",
+            )
+        ],
+    )
+    write_declared_record(
+        r_comp,
+        [
+            make_declared_step(
+                inputs=[make_declared_file("analysis/ef/scripts/prepare.py", "print('ok')\n", "matches-run")],
+                outputs=[make_declared_file(table, "G\n", "matches-run")],
+            )
+        ],
+    )
+    res_comp = cpv.verify_ledger_provenance(ledger, r_comp, default_mode="strict")["claims"]["C1"]
+    assert res_comp["status"] == "unverified", (layer, res_comp)
+    assert res_comp["tables"][0]["code"] == "compound_or_unisolated_shell_call", (layer, res_comp)
+
+    # 2. Corrupt manifest JSON MUST block certification (`compound_or_unisolated_shell_call`).
+    r_corrupt = _fresh_repo("corrupt")
+    write_file(r_corrupt, "analysis/ef/dvc.yaml", "stages:\n  prepare:\n    cmd: python prepare.py\n")
+    write_file(r_corrupt, "analysis/ef/scripts/prepare.py", "print('ok')\n")
+    _, osh = write_file(r_corrupt, table, "G\n")
+    _write_obs_layer(r_corrupt, table, osh)
+    write_manifest(
+        r_corrupt,
+        "m1",
+        actions=[
+            make_action(
+                r_corrupt,
+                "e1",
+                "c1",
+                script="analysis/ef/dvc.yaml",
+                script_sha256=None,
+                bash_cmd="dvc repro analysis/ef/dvc.yaml",
+            )
+        ],
+    )
+    write_declared_record(
+        r_corrupt,
+        [
+            make_declared_step(
+                inputs=[make_declared_file("analysis/ef/scripts/prepare.py", "print('ok')\n", "matches-run")],
+                outputs=[make_declared_file(table, "G\n", "matches-run")],
+            )
+        ],
+    )
+    write_file(r_corrupt, ".living/log/data-lineage/corrupt.json", "{bad json")
+    res_corrupt = cpv.verify_ledger_provenance(ledger, r_corrupt, default_mode="strict")["claims"]["C1"]
+    assert res_corrupt["status"] == "unverified", (layer, res_corrupt)
+    assert res_corrupt["tables"][0]["code"] == "compound_or_unisolated_shell_call", (layer, res_corrupt)
+
+    # 3. Execution-bound workflow script drift (`dvc.yaml` mutated) MUST emit `producer_script_drifted`.
+    r_wfdrift = _fresh_repo("wfdrift")
+    _, wf_sha = write_file(r_wfdrift, "analysis/ef/dvc.yaml", "stages:\n  prepare:\n    cmd: v1\n")
+    write_file(r_wfdrift, "analysis/ef/scripts/prepare.py", "print('ok')\n")
+    _, osh = write_file(r_wfdrift, table, "G\n")
+    _write_obs_layer(r_wfdrift, table, osh)
+    write_manifest(
+        r_wfdrift,
+        "m1",
+        actions=[
+            make_action(
+                r_wfdrift,
+                "e1",
+                "c1",
+                script="analysis/ef/dvc.yaml",
+                script_sha256=wf_sha,
+                script_sha256_origin="pre-run-proven",
+                bash_cmd="dvc repro analysis/ef/dvc.yaml",
+            )
+        ],
+    )
+    write_declared_record(
+        r_wfdrift,
+        [
+            make_declared_step(
+                inputs=[make_declared_file("analysis/ef/scripts/prepare.py", "print('ok')\n", "matches-run")],
+                outputs=[make_declared_file(table, "G\n", "matches-run")],
+            )
+        ],
+    )
+    write_file(r_wfdrift, "analysis/ef/dvc.yaml", "stages:\n  prepare:\n    cmd: v2\n")
+    res_wfdrift = cpv.verify_ledger_provenance(ledger, r_wfdrift, default_mode="strict")["claims"]["C1"]
+    assert res_wfdrift["status"] == "contradiction", (layer, res_wfdrift)
+    assert res_wfdrift["tables"][0]["code"] == "producer_script_drifted", (layer, res_wfdrift)
+
+    # 4. Mismatched Snakemake workflow file (`analysis/other/Snakefile` vs `analysis/ef/Snakefile`)
+    #    MUST emit `joined_workflow_file_mismatch` for both `matches-run` and `at-export` (never false verify/contradict).
+    for h_status, input_live in (("matches-run", "x\n"), ("at-export", "changed\n")):
+        r_smk = _fresh_repo(f"smk_wrong_{h_status}")
+        wf = "analysis/ef/Snakefile"
+        other = "analysis/other/Snakefile"
+        write_file(r_smk, wf, "rule all:\n    output: 'out.csv'\n")
+        _, other_sha = write_file(r_smk, other, "rule all:\n    output: 'out.csv'\n")
+        write_file(r_smk, "in.csv", input_live)
+        _, osh = write_file(r_smk, table, "G\n")
+        _write_obs_layer(r_smk, table, osh)
+        write_manifest(
+            r_smk,
+            "m1",
+            actions=[
+                make_action(
+                    r_smk,
+                    "e1",
+                    "c1",
+                    script=other,
+                    script_sha256=other_sha,
+                    bash_cmd=f"snakemake -s {other} -c1",
+                )
+            ],
+        )
+        write_declared_record(
+            r_smk,
+            [
+                make_declared_step(
+                    step_id=f"snakemake:{wf}:prepare",
+                    inputs=[make_declared_file("in.csv", "x\n", h_status)],
+                    outputs=[make_declared_file(table, "G\n", h_status)],
+                )
+            ],
+            tool="snakemake",
+            source=wf,
+        )
+        res_smk = cpv.verify_ledger_provenance(ledger, r_smk, default_mode="strict")["claims"]["C1"]
+        assert res_smk["status"] == "unverified", (layer, h_status, res_smk)
+        assert res_smk["tables"][0]["code"] == "joined_workflow_file_mismatch", (layer, h_status, res_smk)
+
+    # 5. Exact Snakemake `at-export` with drifted input MUST emit `declared_input_drifted` contradiction.
+    r_smk_ok = _fresh_repo("smk_exact_drift")
+    wf = "analysis/ef/Snakefile"
+    _, wf_sha = write_file(r_smk_ok, wf, "rule all:\n    output: 'out.csv'\n")
+    write_file(r_smk_ok, "in.csv", "changed\n")
+    _, osh = write_file(r_smk_ok, table, "G\n")
+    _write_obs_layer(r_smk_ok, table, osh)
+    write_manifest(
+        r_smk_ok,
+        "m1",
+        actions=[
+            make_action(
+                r_smk_ok,
+                "e1",
+                "c1",
+                script=wf,
+                script_sha256=wf_sha,
+                bash_cmd=f"snakemake -s {wf} -c1",
+            )
+        ],
+    )
+    write_declared_record(
+        r_smk_ok,
+        [
+            make_declared_step(
+                step_id=f"snakemake:{wf}:prepare",
+                inputs=[make_declared_file("in.csv", "x\n", "at-export")],
+                outputs=[make_declared_file(table, "G\n", "at-export")],
+            )
+        ],
+        tool="snakemake",
+        source=wf,
+    )
+    res_smk_ok = cpv.verify_ledger_provenance(ledger, r_smk_ok, default_mode="no-contradictions")["claims"]["C1"]
+    assert res_smk_ok["status"] == "contradiction", (layer, res_smk_ok)
+    assert res_smk_ok["tables"][0]["code"] == "declared_input_drifted", (layer, res_smk_ok)
+
+    # 6. Multi-step DVC drift MUST be caught regardless of step sort order.
+    for swap in (False, True):
+        r_multi = _fresh_repo(f"multi_{swap}")
+        wf = "analysis/ef/dvc.yaml"
+        _, wf_sha = write_file(r_multi, wf, "stages:\n  prepare:\n    cmd: v1\n")
+        write_file(r_multi, "in.csv", "changed\n")
+        _, osh = write_file(r_multi, table, "G\n")
+        _write_obs_layer(r_multi, table, osh)
+        write_manifest(
+            r_multi,
+            "m1",
+            actions=[
+                make_action(
+                    r_multi,
+                    "e1",
+                    "c1",
+                    script=wf,
+                    script_sha256=wf_sha,
+                    bash_cmd=f"dvc repro {wf}",
+                )
+            ],
+        )
+        steps = [
+            make_declared_step(
+                step_id=f"dvc:{wf}:{s}",
+                inputs=[make_declared_file("in.csv", "x\n" if s == "z" else "changed\n", "matches-run")],
+                outputs=[make_declared_file(table, "G\n", "matches-run")],
+            )
+            for s in ("a", "z")
+        ]
+        write_declared_record(r_multi, steps[::-1] if swap else steps)
+        res_multi = cpv.verify_ledger_provenance(ledger, r_multi, default_mode="strict")["claims"]["C1"]
+        assert res_multi["status"] == "contradiction", (layer, swap, res_multi)
+        assert res_multi["tables"][0]["code"] == "declared_input_drifted", (layer, swap, res_multi)

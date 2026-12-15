@@ -1873,7 +1873,7 @@ def _root_var_command_context(
             end_m = _LITERAL_STATEMENT_END_RX.match(visible, m.end())
             if end_m is not None:
                 export_safe = True
-                if m.group(0).startswith("export"):
+                if m.start("name") > s_off:
                     export_safe, _ = _export_targets_explicit_names(
                         safe_raw, masked, s_off + len("export"), seg_end
                     )

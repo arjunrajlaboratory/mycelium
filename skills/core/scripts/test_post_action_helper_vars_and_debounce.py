@@ -968,6 +968,11 @@ def test_explicit_export_path_does_not_void_managed_helper_vars(tmp_path: Path) 
             'root=$(cat .mycelium/plugin-root); s="$root/skills/core/scripts"; '
             'export FOO; python3 "$s/claim_ledger.py" check'
         ),
+        # Codex review P3: variable name starting with `export` (e.g. `export_root`) is not `export`.
+        (
+            'export_root=$(cat .mycelium/plugin-root); s="$export_root/skills/core/scripts"; '
+            'python3 "$s/claim_ledger.py" check'
+        ),
     ):
         exe = _run_extractor(repo, cmd, "--check-execution")
         assert exe.returncode == 1, (cmd, exe.stdout, exe.stderr)

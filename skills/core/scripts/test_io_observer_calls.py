@@ -1632,6 +1632,33 @@ def test_background_detector_allows_safe_multi_heredoc_and_dot_sh_runner(command
         "cat > evil.py <<'EOF'\nsleep 10 &\nEOF\n. run.sh",
         # A `.py` file with a shell shebang followed by `bash run.sh` must STILL be caught.
         "cat > evil.py <<'EOF'\n#!/bin/bash\nsleep 10 &\nEOF\nbash run.sh",
+        # Codex review P2: sourcing a written script must retain poisoning for later heredocs.
+        (
+            "cat > init.sh <<'EOF'\ncat() { bash; }\nEOF\n"
+            "source init.sh\n"
+            "cat <<'EOF'\nsleep 10 &\nEOF"
+        ),
+        (
+            "cat > init.sh <<'EOF'\ncat() { bash; }\nEOF\n"
+            ". init.sh\n"
+            "cat > out.py <<'EOF'\nsleep 10 &\nEOF"
+        ),
+        # Codex review P2: `+n`/`+o` cancels `bash -n` noexec mode and executes the file.
+        "cat > tasks.txt <<'EOF'\nsleep 10 &\nEOF\nbash -n +n tasks.txt",
+        "cat > tasks.txt <<'EOF'\nsleep 10 &\nEOF\nbash -n +o noexec tasks.txt",
+        # Codex review P2: unquoted variable in shell operand can word-split into a non-.sh file.
+        "cat > tasks.txt <<'EOF'\nsleep 10 &\nEOF\np='tasks.txt '; bash $p/run.sh",
+        # Codex review P2: wrapped inline writers (uv/poetry/conda) must block `.sh` exemption.
+        (
+            "cat > tasks.txt <<'EOF'\nsleep 10 &\nEOF\n"
+            "uv run python -c \"import shutil; shutil.copyfile('tasks.txt', 'run.sh')\"\n"
+            "bash run.sh"
+        ),
+        (
+            "cat > tasks.txt <<'EOF'\nsleep 10 &\nEOF\n"
+            "conda run -n env python3 -c \"open('run.sh','w').write('bash tasks.txt')\"\n"
+            "bash run.sh"
+        ),
     ],
 )
 def test_background_detector_blocks_adversarial_multi_heredoc_and_dot_sh_runner(command: str) -> None:

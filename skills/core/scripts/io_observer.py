@@ -4349,6 +4349,11 @@ _ALIAS_OR_WRITE_CMD_RX = re.compile(
     r"(?<![A-Za-z0-9_.-])(?:cp|mv|ln|install|dd|patch|rsync|tar|unzip|sed|awk|perl|ruby|node)(?=[\s;&|()`<>]|$)"
 )
 _TEE_CMD_RX = re.compile(r"(?<![A-Za-z0-9_.-])tee(?=[\s;&|()`<>]|$)")
+_ANY_SOURCE_CMD_RX = re.compile(r"(?<![^\s;&|()`])(?:source|\.)(?=[ \t<>])")
+_SCRIPT_RUNNER_WRAPPERS = frozenset({
+    "uv", "poetry", "pixi", "conda", "mamba", "micromamba", "pipenv", "hatch",
+    "pdm", "npx", "bunx", "docker", "podman", "singularity", "apptainer",
+})
 
 
 def _split_top_token_spans(raw_seg: str, top_seg: str) -> list[tuple[str, str]]:
@@ -4396,7 +4401,7 @@ def _is_safe_path_token(
         has_var = False
     else:
         has_var = "$" in inner
-        if has_var and not allow_vars:
+        if has_var and (not allow_vars or quote != '"'):
             return False
         pos = 0
         last_var_end = 0
@@ -4411,7 +4416,7 @@ def _is_safe_path_token(
             pos = last_var_end
         literal_tail = inner[last_var_end:]
     if require_non_flag:
-        if inner.startswith("-"):
+        if inner.startswith(("-", "+")):
             return False
         if has_var and inner.startswith("$") and "/" not in literal_tail:
             return False
@@ -4568,16 +4573,19 @@ def _classify_plain_shell_segment(tokens: list[str]) -> str:
     if not args:
         return "any"
     if args[0] == "-n":
-        if len(args) < 2:
+        if len(args) == 2:
+            target = args[1]
+        elif len(args) == 3 and args[1] == "--":
+            target = args[2]
+        else:
             return "any"
-        for target in args[1:]:
-            if not (
-                _is_safe_path_token(target, allow_vars=True, allowed_exts=_DOT_SH_EXTS)
-                or _is_safe_path_token(target, allow_vars=False)
-            ):
-                return "any"
+        if not (
+            _is_safe_path_token(target, allow_vars=True, allowed_exts=_DOT_SH_EXTS)
+            or _is_safe_path_token(target, allow_vars=False)
+        ):
+            return "any"
         return "syntax_check"
-    if args[0].startswith("-"):
+    if args[0].startswith(("-", "+")):
         return "any"
     if not _is_safe_path_token(args[0], allow_vars=True, allowed_exts=_DOT_SH_EXTS):
         return "any"
@@ -4637,34 +4645,43 @@ def _classify_later_shell_line(
 
 
 def _segment_runs_inline_script(tokens: list[str]) -> bool:
-    """Linear-time check for inline script execution (`python -c`, `R -e`,
-    `Rscript -e`) in one command segment."""
-    idx = 0
-    while idx < len(tokens):
-        tok = tokens[idx]
-        if _REDIRECT_OP_RX.fullmatch(tok) or tok in ("<", "<<<"):
-            idx += 2
-            continue
-        if _REDIRECT_ATTACHED_RX.fullmatch(tok) or tok.startswith("<"):
-            idx += 1
-            continue
-        if _SHELL_ASSIGNMENT_WORD_RX.match(tok) and ">" not in tok and "<" not in tok:
-            idx += 1
-            continue
-        base = os.path.basename(tok)
-        if base in _LATER_SKIP_WORDS:
-            idx += 1
-            continue
+    """Conservative linear-time check for any script interpreter or package
+    runner (`python`, `R`, `Rscript`, `uv`, `poetry`, `conda`, etc.) in a
+    command segment, allowing only plain `python -m pytest ...` test runs."""
+    for idx, tok in enumerate(tokens):
+        unq = tok.strip("'\"")
+        base = os.path.basename(unq)
         if _SCRIPT_READER_RX.fullmatch(base) is not None:
-            is_python = base.startswith("python")
-            for arg in tokens[idx + 1 :]:
-                if arg == "--":
-                    break
-                if is_python and arg.startswith("-") and not arg.startswith("--") and "c" in arg[1:]:
-                    return True
-                if not is_python and (arg == "-e" or arg.startswith("-e")):
-                    return True
-        return False
+            # Allow only unquoted `python* -m pytest ...` (no `-c`, no other script/module).
+            if (
+                tok == unq
+                and base.startswith("python")
+                and idx + 2 < len(tokens)
+                and tokens[idx + 1] == "-m"
+                and tokens[idx + 2] == "pytest"
+            ):
+                continue
+            return True
+        if base in _SCRIPT_RUNNER_WRAPPERS:
+            # Allow only `<wrapper> run pytest ...` or `<wrapper> run python* -m pytest ...`.
+            if (
+                tok == unq
+                and idx + 2 < len(tokens)
+                and tokens[idx + 1] == "run"
+                and (
+                    tokens[idx + 2] == "pytest"
+                    or (
+                        idx + 4 < len(tokens)
+                        and _SCRIPT_READER_RX.fullmatch(os.path.basename(tokens[idx + 2])) is not None
+                        and tokens[idx + 2].startswith(("python", "/"))
+                        and os.path.basename(tokens[idx + 2]).startswith("python")
+                        and tokens[idx + 3] == "-m"
+                        and tokens[idx + 4] == "pytest"
+                    )
+                )
+            ):
+                continue
+            return True
     return False
 
 
@@ -5236,6 +5253,7 @@ def starts_background_job(command: str) -> bool:
     poisoned_from = len(reading.lines)
     last_any_shell_line = -1
     last_dot_sh_shell_line = -1
+    last_source_or_computed_line = -1
     for number, text in enumerate(reading.masked):
         if text is None:
             continue
@@ -5247,6 +5265,15 @@ def starts_background_job(command: str) -> bool:
             )
         ):
             poisoned_from = number + 1  # lines after this one
+        if (
+            _ANY_SOURCE_CMD_RX.search(text)
+            or reading.open_at_start[number]
+            or (
+                reading.top[number] is not None
+                and _line_has_computed_command(reading.lines[number], reading.top[number])
+            )
+        ):
+            last_source_or_computed_line = number
         shell_kind = _classify_later_shell_line(
             reading.lines[number],
             text,
@@ -5281,10 +5308,12 @@ def starts_background_job(command: str) -> bool:
         # Read by something this grammar does not know (a shell, `source`):
         # it may also have changed what a later reader's name means. A plain
         # `cat`/`tee` writing a `.sh` file with no state mutation or expansion
-        # still has its own body scanned, without poisoning later heredocs.
+        # still has its own body scanned, without poisoning later heredocs —
+        # unless a later `source`/`.` or computed command could load that file.
         if not (
             opened[body.opener_line] == 1
             and body.opener_line < poisoned_from
+            and last_source_or_computed_line <= body.opener_line
             and _heredoc_is_non_poisoning_data_writer(body, reading)
         ):
             poisoned_from = min(poisoned_from, body.opener_line + 1)
