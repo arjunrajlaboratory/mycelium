@@ -13310,9 +13310,10 @@ def test_joined_declared_step_verifies_when_current_observed_write_has_overlap(r
     assert res["claims"]["C1"]["tables"][0]["code"] == "declared_tool_verified"
     assert "sole observed current write" not in res["claims"]["C1"]["tables"][0]["message"]
 
-    # Negative: if the overlapping call ALSO wrote conflicting bytes (or deleted), MUST stay unverified!
+    # Negative 1: if the overlapping call wrote conflicting bytes, MUST stay unverified!
     shutil.rmtree(repo / ".mycelium" / "io", ignore_errors=True)
     li.cache_file(repo, repo / ".mycelium").unlink(missing_ok=True)
+    wrong_sha = hashlib.sha256(b"WRONG\n").hexdigest()
     write_store(
         repo,
         [
@@ -13328,7 +13329,7 @@ def test_joined_declared_step_verifies_when_current_observed_write_has_overlap(r
             make_obs(
                 repo,
                 "c_other",
-                deleted=["analysis/ef/outputs/clean.csv"],
+                created=[("analysis/ef/outputs/clean.csv", wrong_sha)],
                 pre=2,
                 post=3,
                 status="overlap",
@@ -13339,6 +13340,36 @@ def test_joined_declared_step_verifies_when_current_observed_write_has_overlap(r
     res_conflict = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
     assert res_conflict["claims"]["C1"]["status"] == "unverified", res_conflict["claims"]["C1"]
     assert res_conflict["claims"]["C1"]["unverified"][0]["code"] == "declared_write_order_unproven_vs_observed"
+
+    # Negative 2: if an overlapping deletion ended AFTER c_dvc (post=5 > 4), MUST stay unverified!
+    shutil.rmtree(repo / ".mycelium" / "io", ignore_errors=True)
+    li.cache_file(repo, repo / ".mycelium").unlink(missing_ok=True)
+    write_store(
+        repo,
+        [
+            make_obs(
+                repo,
+                "c_dvc",
+                created=[("analysis/ef/outputs/clean.csv", out_sha)],
+                pre=1,
+                post=4,
+                status="overlap",
+                overlapping=[{"call": "c_del_late", "host": "claude", "session": "s1", "background": False}],
+            ),
+            make_obs(
+                repo,
+                "c_del_late",
+                deleted=["analysis/ef/outputs/clean.csv"],
+                pre=2,
+                post=5,
+                status="overlap",
+                overlapping=[{"call": "c_dvc", "host": "claude", "session": "s1", "background": False}],
+            ),
+        ],
+    )
+    res_late_del = cpv.verify_ledger_provenance(ledger, repo, default_mode="strict")
+    assert res_late_del["claims"]["C1"]["status"] == "unverified", res_late_del["claims"]["C1"]
+    assert res_late_del["claims"]["C1"]["unverified"][0]["code"] == "declared_write_order_unproven_vs_observed"
 
 
 def test_joined_declared_step_on_current_sole_wrapper_checks_declared_inputs(repo: Path) -> None:

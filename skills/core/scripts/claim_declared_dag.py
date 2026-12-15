@@ -120,21 +120,43 @@ def _normalize_repo_rel_posix(raw: Any) -> str | None:
     return "/".join(parts)
 
 
-def _path_has_symlink_component(root: str | Path, rel_posix: str) -> bool:
+def _path_has_symlink_component(
+    root: str | Path,
+    rel_posix: str,
+    *,
+    symlink_cache: dict[str, str] | None = None,
+) -> bool:
     """Return True if any existing component of ``rel_posix`` under ``root`` is a symlink."""
-    cur = Path(os.path.abspath(root))
+    base = os.path.abspath(root)
     parts = [p for p in rel_posix.split("/") if p]
+    cur = base
+    rel_prefix = ""
+    last_idx = len(parts) - 1
     for idx, part in enumerate(parts):
-        cur = cur / part
-        try:
-            st = os.lstat(cur)
-        except (FileNotFoundError, NotADirectoryError):
+        cur = os.path.join(cur, part)
+        rel_prefix = part if not rel_prefix else f"{rel_prefix}/{part}"
+        kind = symlink_cache.get(rel_prefix) if symlink_cache is not None else None
+        if kind is None:
+            try:
+                st = os.lstat(cur)
+            except (FileNotFoundError, NotADirectoryError):
+                kind = "missing"
+            except OSError:
+                kind = "error"
+            else:
+                if stat.S_ISLNK(st.st_mode):
+                    kind = "link"
+                elif stat.S_ISDIR(st.st_mode):
+                    kind = "dir"
+                else:
+                    kind = "other"
+            if symlink_cache is not None:
+                symlink_cache[rel_prefix] = kind
+        if kind == "missing":
             return False
-        except OSError:
+        if kind in ("link", "error"):
             return True
-        if stat.S_ISLNK(st.st_mode):
-            return True
-        if idx < len(parts) - 1 and not stat.S_ISDIR(st.st_mode):
+        if idx < last_idx and kind != "dir":
             return False
     return False
 
@@ -262,6 +284,7 @@ def _canonical_repo_rel(
     *,
     allow_linked_lexical: bool = False,
     dir_cache: dict[str, tuple[set[str], dict[str, list[str]]] | None] | None = None,
+    symlink_cache: dict[str, str] | None = None,
 ) -> str | None:
     """Normalize ``raw`` using the filesystem's canonical spelling when contained & non-linked.
 
@@ -274,7 +297,7 @@ def _canonical_repo_rel(
     if norm is None:
         return None
     if repo_root_real:
-        if _path_has_symlink_component(repo_root_real, norm):
+        if _path_has_symlink_component(repo_root_real, norm, symlink_cache=symlink_cache):
             if not allow_linked_lexical:
                 return None
             spelled_link = _canonical_spelling_through_symlink(repo_root_real, norm)
@@ -667,6 +690,7 @@ def build_declared_step_graph(
     canonical_to_display: dict[str, str] = {}
     graph_gaps: list[dict[str, Any]] = list(gaps or ())
     dir_cache: dict[str, tuple[set[str], dict[str, list[str]]] | None] = {}
+    symlink_cache: dict[str, str] = {}
     canon_cache: dict[str, str | None] = {}
 
     def _canon_build(raw_p: Any, *, allow_linked_lexical: bool = False) -> str | None:
@@ -679,6 +703,7 @@ def build_declared_step_graph(
             root_real,
             allow_linked_lexical=allow_linked_lexical,
             dir_cache=dir_cache,
+            symlink_cache=symlink_cache,
         )
         if not allow_linked_lexical:
             canon_cache[raw_p] = res

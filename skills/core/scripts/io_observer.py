@@ -4349,8 +4349,11 @@ _ANY_SOURCE_CMD_RX = re.compile(r"(?<![^\s;&|()`])(?:source|\.)(?=[ \t<>])")
 _READONLY_BESIDE_DOT_SH_CMDS = frozenset({
     "ls", "pwd", "wc", "head", "tail", "cat", "grep", "egrep", "fgrep",
     "diff", "stat", "file", "du", "df", "echo", "date", "uname", "which",
-    "pytest",
+    "pytest", "scilintr",
 })
+_SAFE_SUBST_ASSIGN_RX = re.compile(
+    rf"^[A-Za-z_][A-Za-z0-9_]*=(?:{_SAFE_SUBST}|\"{_SAFE_SUBST}\")$"
+)
 _READONLY_GIT_SUBCMDS = frozenset({
     "status", "diff", "log", "rev-parse", "show", "branch",
 })
@@ -4659,6 +4662,11 @@ def _segment_is_safe_beside_dot_sh(
     """Strict positive allowlist for every non-heredoc-opener command segment
     when evaluating the `.sh`-runner exemption. Only commands proven not to
     create, modify, or alias shell scripts or mutate shell startup env pass."""
+    stripped_seg = raw_seg.strip(" \t")
+    if _SAFE_SUBST_ASSIGN_RX.fullmatch(stripped_seg) is not None:
+        name = stripped_seg.split("=", 1)[0]
+        if not _is_dangerous_env_var(name):
+            return True
     pairs = _split_top_token_spans(raw_seg, top_seg)
     if not pairs:
         return True
@@ -4870,7 +4878,7 @@ def _command_may_alias_or_write_shell_script(
                 raw_line[start : sep.start()],
                 top_line[start : sep.start()],
                 prev_sep=prev_sep,
-                allow_redir_vars=False,
+                allow_redir_vars=True,
             ):
                 return True
             prev_sep = sep.group()
@@ -4879,7 +4887,7 @@ def _command_may_alias_or_write_shell_script(
             raw_line[start:],
             top_line[start:],
             prev_sep=prev_sep,
-            allow_redir_vars=False,
+            allow_redir_vars=True,
         ):
             return True
     return False
